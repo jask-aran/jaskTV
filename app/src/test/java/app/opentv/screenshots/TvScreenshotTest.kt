@@ -1,6 +1,7 @@
 package app.opentv.screenshots
 
 import androidx.compose.foundation.background
+import androidx.compose.material.icons.filled.Star
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
@@ -24,6 +25,13 @@ import app.opentv.ui.VodViewModel.HomeStyle
 import app.opentv.ui.VodViewModel.HomeTitle
 import app.opentv.ui.channels.MyTvPrototype
 import app.opentv.ui.JaskChromeFrame
+import app.opentv.ui.library.JaskLibraryContent
+import app.opentv.ui.library.LibraryViewModel
+import app.opentv.ui.vod.HeroFacts
+import app.opentv.ui.vod.JaskActionTile
+import app.opentv.ui.vod.JaskCredits
+import app.opentv.ui.vod.JaskHero
+import app.opentv.ui.vod.JaskPlayPill
 import app.opentv.ui.vod.JaskPosterCard
 import app.opentv.ui.vod.JaskTheme
 import app.opentv.ui.vod.PosterFacts
@@ -65,6 +73,26 @@ class TvScreenshotTest {
         }
     }
 
+    @Test fun library() = shoot("tv-library") {
+        JaskChromeFrame(JaskDestination.LIBRARY, {}, "", {}, {}, emptyList()) {
+            JaskLibraryContent("", FixtureActivity, FixtureWatchlist, {}, {}, {}, {}, downloadsPage = {}, classicPage = {})
+        }
+    }
+
+    @Test fun titlePage() = shoot("tv-title-page") {
+        androidx.compose.foundation.lazy.LazyColumn(Modifier.fillMaxSize()) {
+            item {
+                JaskHero("Inception", null, null,
+                    HeroFacts(rank = 1, rating = 8.4, quality = "4K", text = listOf("2010", "2h 28m", "Sci-Fi"), scores = listOf("IMDb" to "8.8", "RT" to "87%")),
+                    androidx.compose.ui.graphics.Color(0xFF141312), onBack = {}, blurb = FixtureTitles[0].overview) {
+                    JaskPlayPill("Play", progress = 0.4f) {}
+                    JaskActionTile(androidx.compose.material.icons.Icons.Filled.Star, "Watchlist") {}
+                }
+            }
+            item { JaskCredits("Action, Sci-Fi", "Leonardo DiCaprio, Elliot Page, Tom Hardy", "Christopher Nolan") }
+        }
+    }
+
     @Test fun myTvGuide() = shoot("tv-my-tv-guide") { MyTvPrototype(width = 960) }
 
     @Test fun posterCards() = shoot("tv-poster-cards") {
@@ -96,3 +124,20 @@ internal val FixtureHome = CatalogueHome(
         HomeSection("wide", "Top rated", HomeStyle.WIDE, FixtureTitles.take(5)),
     ),
 )
+
+private fun activity(i: Int, name: String, code: String?, progress: Float, left: Int, new: Boolean = false) = LibraryViewModel.Activity(
+    mediaKey = "a$i", title = name, episodeCode = code, episodeName = code?.let { "Episode name $i" }, chips = listOf("2024", "EN"),
+    seasonProgress = code?.let { "Ep $i of 10" }, wideArt = null, poster = null, progress = progress, remainingMinutes = left, upNext = false,
+    newEpisode = new, durationMillis = 3_000_000, movieId = if (code == null) i.toLong() else null, seriesRowId = if (code != null) i.toLong() else null,
+    updatedAt = 1_800_000_000_000L - i * 3_600_000L)
+
+internal val FixtureActivity = LibraryViewModel.LibraryActivity(
+    continueWatching = listOf(activity(1, "Severance", "S2 · E4", 0.45f, 28, new = true), activity(2, "Dune: Part Two", null, 0.7f, 41),
+        activity(3, "The Bear", "S3 · E1", 0.1f, 50), activity(4, "Arrival", null, 0.3f, 80)),
+    watched = listOf(activity(5, "Whiplash", null, 1f, 0)),
+)
+
+internal val FixtureWatchlist = FixtureTitles.take(5).map {
+    LibraryViewModel.WatchItem(key = it.key, movie = null, series = null, title = it.title, poster = null, year = it.year, rating = it.rating,
+        language = "en", overview = it.overview, chips = listOf("${it.year}", "EN"))
+}

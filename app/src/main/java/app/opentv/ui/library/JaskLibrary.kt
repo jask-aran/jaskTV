@@ -70,6 +70,28 @@ internal fun JaskLibrary(
     val scope = rememberCoroutineScope()
     val activity by vm.activity.collectAsState()
     val watchlist by vm.watchlist.collectAsState()
+    JaskLibraryContent(query, activity, watchlist,
+        onOpen = { item -> scope.launch {
+            item.movieId?.let { id -> vm.movieRow(id)?.let(onOpenMovie) }
+            item.seriesRowId?.let { id -> vm.seriesRow(id)?.let(onOpenSeries) }
+        } },
+        onWatched = vm::markWatched, onForget = vm::forget,
+        onOpenSaved = { entry -> entry.movie?.let(onOpenMovie); entry.series?.let(onOpenSeries) },
+        downloadsPage = { app.opentv.ui.downloads.DownloadsScreen(onPlay = onResume) },
+        classicPage = { LibraryScreen(onPlayChannel, onOpenMovie, onOpenSeries, onResume) })
+}
+
+/**
+ * The Library page drawn from plain data, so it can be rendered without a ViewModel or database (the
+ * screenshot loop in AGENTS.md feeds it fixtures). [JaskLibrary] is the live wiring.
+ */
+@Composable
+internal fun JaskLibraryContent(
+    query: String, activity: LibraryViewModel.LibraryActivity, watchlist: List<LibraryViewModel.WatchItem>,
+    onOpen: (LibraryViewModel.Activity) -> Unit, onWatched: (LibraryViewModel.Activity) -> Unit,
+    onForget: (LibraryViewModel.Activity) -> Unit, onOpenSaved: (LibraryViewModel.WatchItem) -> Unit,
+    downloadsPage: @Composable () -> Unit, classicPage: @Composable () -> Unit,
+) {
     var downloads by rememberSaveable { mutableStateOf(false) }
     var classic by rememberSaveable { mutableStateOf(false) }
     var resumeType by rememberSaveable { mutableStateOf(LibraryType.ALL) }
@@ -96,8 +118,7 @@ internal fun JaskLibrary(
                     color = Color.White, style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
             }
             CompositionLocalProvider(LocalJaskFilterRequest provides 0) {
-                if (classic) LibraryScreen(onPlayChannel, onOpenMovie, onOpenSeries, onResume)
-                else app.opentv.ui.downloads.DownloadsScreen(onPlay = onResume)
+                if (classic) classicPage() else downloadsPage()
             }
         }
         return
@@ -123,10 +144,7 @@ internal fun JaskLibrary(
     val watched = activity.watched.filter { matches(it.searchText) }
     app.opentv.ui.JaskAmbientFrom(activity.continueWatching.firstOrNull()?.let { it.wideArt ?: it.poster } ?: watchlist.firstOrNull()?.poster)
 
-    fun open(item: LibraryViewModel.Activity) = scope.launch {
-        item.movieId?.let { id -> vm.movieRow(id)?.let(onOpenMovie) }
-        item.seriesRowId?.let { id -> vm.seriesRow(id)?.let(onOpenSeries) }
-    }
+    fun open(item: LibraryViewModel.Activity) = onOpen(item)
 
     val resumeLabel = stringResource(R.string.vod_continue_watching)
     val watchlistLabel = stringResource(R.string.jask_watchlist)
@@ -150,7 +168,7 @@ internal fun JaskLibrary(
         if (resume.isEmpty()) note("n-resume", if (searching) noMatches else "Nothing in progress.")
         val shownResume = if (resumeAll || searching) resume else resume.take(continueLimit)
         items(shownResume, key = { "r-" + it.mediaKey }) { item ->
-            ContinueCard(item, onOpen = { open(item) }, onWatched = { vm.markWatched(item) }, onRemove = { vm.forget(item) })
+            ContinueCard(item, onOpen = { open(item) }, onWatched = { onWatched(item) }, onRemove = { onForget(item) })
         }
         if (!searching) expander("x-resume", resume.size, continueLimit, resumeAll) { resumeAll = it }
 
@@ -159,7 +177,7 @@ internal fun JaskLibrary(
         if (saved.isEmpty()) note("n-watchlist", if (searching) noMatches else "Tap ☆ on any movie or show to save it here.")
         val shownSaved = if (listAll || searching) saved else saved.take(watchlistLimit)
         items(shownSaved, key = { "w-" + it.key }) { entry ->
-            WatchRow(entry) { entry.movie?.let(onOpenMovie); entry.series?.let(onOpenSeries) }
+            WatchRow(entry) { onOpenSaved(entry) }
         }
         if (!searching) expander("x-watchlist", saved.size, watchlistLimit, listAll) { listAll = it }
 
