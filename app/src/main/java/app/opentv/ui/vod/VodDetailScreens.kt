@@ -494,6 +494,12 @@ fun SeriesDetailScreen(
         val savedKeys = remember(saved) { saved.map { it.download.mediaKey }.toSet() }
         val savedEps = remember(episodes, savedKeys) { episodes.filter { "ep:${it.id}" in savedKeys }.sortedWith(compareBy({ it.season }, { it.episodeNumber })) }
         var downloadedOnly by remember(s.id) { mutableStateOf(false) }
+        // Every playlist copy of the show and its episodes (the one shown first), for Sources and Download: the same
+        // episode can be 4K in one playlist and 720p in another. Asked of each provider only once a sheet opens.
+        val copies = remember(pool, s.id) { pool.sortedWith(compareBy({ it.id != s.id }, { englishFirst(it.name) })) }
+        var copyEpisodes by remember(s.id) { mutableStateOf<Map<Long, List<Episode>>>(emptyMap()) }
+        fun copyOf(v: Series, ep: Episode): Episode? = if (v.id == s.id) ep
+            else copyEpisodes[v.id]?.firstOrNull { it.season == ep.season && it.episodeNumber == ep.episodeNumber }
         var episodeMode by remember { mutableStateOf(SourceMode.DOWNLOAD) }
         var showDownload by remember { mutableStateOf(false) }
         // A torrent row for [ep]: an episode's own file, or that episode's file inside a season or series pack.
@@ -505,6 +511,12 @@ fun SeriesDetailScreen(
                 play = { (inPack ?: viewModel.playableRelease(r))?.let { url -> onPlayEpisode("ep:${ep.id}", url, episodeTitle(ep)); true } ?: false },
                 download = if (pack != PackScope.EPISODE && inPack == null) null else ({
                     if (inPack != null) viewModel.downloadUrl(inPack, episodeDownload(s, ep)) else viewModel.downloadRelease(r, episodeDownload(s, ep)) }))
+        }
+        val wantCopies = sourcesFor != null || showDownload
+        LaunchedEffect(wantCopies, copies.map { it.id }) {
+            if (wantCopies) copies.filter { it.id != s.id && it.id !in copyEpisodes }.forEach { v ->
+                copyEpisodes = copyEpisodes + (v.id to runCatching { viewModel.episodesOf(v) }.getOrDefault(emptyList()))
+            }
         }
         // Drawn inside the page's surface host (below), so the sheets get its glass, not the plain fallback sheet.
         val showSheets: @Composable () -> Unit = {
@@ -535,8 +547,17 @@ fun SeriesDetailScreen(
             LaunchedEffect(ep.id) { if (torrentRoute != null) found = runCatching { viewModel.findEpisodeReleases(s, ep.season, ep.episodeNumber) }.getOrDefault(emptyList()) }
             val best = remember(found) { found?.filter { packScope(it.name) == PackScope.EPISODE }?.let { bestForDevice(it, episode = true) } }
             SourcesSheet(episodeTitle(ep), title, episodeMode, null, { sourcesFor = null }) {
-                SourcesPanel(mode = episodeMode, provider = listOf(SourceRow(providerName(s), "This episode", recommended = providerRecommended(episodeMode),
-                    play = { sourcesFor = null; play(ep); true }, download = { viewModel.downloadProvider(episodeDownload(s, ep)) })),
+                val rows = copies.mapNotNull { v -> copyOf(v, ep)?.let { v to it } }
+                FetchEpisodeTech(rows.map { it.second })
+                SourcesPanel(mode = episodeMode, provider = rows.map { (v, e) ->
+                    val (label, detail) = versionLines(v.name, "", providerName(v))
+                    // The file's picture, codec and size, then whose copy it is. Downloads keep this episode's key, so
+                    // the page's marks and progress find it whichever copy it came from.
+                    SourceRow(label, listOfNotNull(ProviderTech.episodeLine(e.id)?.takeIf(String::isNotBlank), detail.takeIf(String::isNotBlank)).joinToString(" · "),
+                        recommended = if (v.id == s.id) providerRecommended(episodeMode) else null,
+                        play = { sourcesFor = null; if (v.id == s.id) play(ep) else onPlayEpisode("ep:${ep.id}", e.streamUrl, episodeTitle(ep)); true },
+                        download = { viewModel.downloadProvider(episodeDownload(s, ep).copy(sourceUrl = e.streamUrl, tag = v.sourceTag)) })
+                },
                     torrentRoute = torrentRoute, torrents = found?.map { torrentRow(it, ep, best) })
             }
         }
@@ -574,15 +595,26 @@ fun SeriesDetailScreen(
                     (if (have > 0) " ($have already on this device)" else "") + ". For one episode, hold it.",
                     color = Color(0xFFBDBDBD), style = MaterialTheme.typography.labelMedium, modifier = Modifier.padding(top = 8.dp))
             }) {
-                // The season's size from the provider, so its row can be weighed against the torrents.
-                var providerSize by remember(targets) { mutableStateOf<String?>(null) }
-                if (single == null) LaunchedEffect(targets) { providerSize = ProviderTech.seasonSize(context, targets) }
+                // Each copy's files for these episodes, and what they add up to, so the rows can be weighed against
+                // each other and the torrents.
+                val copyRows = copies.mapNotNull { v -> targets.mapNotNull { ep -> copyOf(v, ep)?.let { ep to it } }.takeIf { it.isNotEmpty() }?.let { v to it } }
+                var copySizes by remember(targets) { mutableStateOf<Map<Long, String?>>(emptyMap()) }
+                LaunchedEffect(targets, copyRows.map { it.first.id }) {
+                    copyRows.filter { it.first.id !in copySizes }.forEach { (v, pairs) ->
+                        copySizes = copySizes + (v.id to ProviderTech.seasonSize(context, pairs.map { it.second }))
+                    }
+                }
+                FetchEpisodeTech(copyRows.map { it.second.first().second })
                 val best = remember(found, targets.size) { found?.let { bestForDevice(it, episode = true, episodes = if (single != null) 1 else targets.size) } }
                 SourcesPanel(mode = SourceMode.DOWNLOAD,
-                    provider = if (targets.isEmpty()) emptyList() else listOf(SourceRow(providerName(s),
-                        if (single != null) "This episode" else "${targets.size} episodes, one after another" + (providerSize?.let { " · $it" } ?: ""),
-                        recommended = providerRecommended(SourceMode.DOWNLOAD),
-                        download = { viewModel.downloadAll(targets.map { episodeDownload(s, it) }) })),
+                    provider = if (targets.isEmpty()) emptyList() else copyRows.map { (v, pairs) ->
+                        val (label, detail) = versionLines(v.name, "", providerName(v))
+                        val count = if (pairs.size == targets.size) "${targets.size} episodes" else "${pairs.size} of ${targets.size} episodes"
+                        SourceRow(label, listOfNotNull(ProviderTech.episodePicture(pairs.first().second.id)?.takeIf(String::isNotBlank), count,
+                            copySizes[v.id], detail.takeIf(String::isNotBlank)).joinToString(" · "),
+                            recommended = if (v.id == s.id) providerRecommended(SourceMode.DOWNLOAD) else null,
+                            download = { viewModel.downloadAll(pairs.map { (ep, e) -> episodeDownload(s, ep).copy(sourceUrl = e.streamUrl, tag = v.sourceTag) }) })
+                    },
                     torrentRoute = torrentRoute,
                     providerNone = if (targets.isEmpty()) "They're all on this device already." else "None of your playlists has these.",
                     torrents = if (targets.isEmpty()) emptyList() else found?.map { r ->

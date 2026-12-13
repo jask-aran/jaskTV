@@ -282,21 +282,32 @@ fun englishFirst(rawName: String): Int {
  * file (no download). Kept for this run of the app, so reopening Sources doesn't ask again.
  */
 object ProviderTech {
-    private val known = androidx.compose.runtime.mutableStateMapOf<Long, String>()
+    private val known = androidx.compose.runtime.mutableStateMapOf<String, String>()
+    /** The same without the size: for a season row, where one file's size would mislead. */
+    private val picture = androidx.compose.runtime.mutableStateMapOf<String, String>()
 
-    fun line(movieId: Long): String? = known[movieId]
+    fun line(movieId: Long): String? = known["m:$movieId"]
+    fun episodeLine(episodeId: Long): String? = known["e:$episodeId"]
+    fun episodePicture(episodeId: Long): String? = picture["e:$episodeId"]
 
-    suspend fun fetch(context: android.content.Context, movie: app.opentv.data.model.Movie) {
-        if (movie.id in known) return
-        known[movie.id] = "" // asked; blank until (or unless) something comes back
+    suspend fun fetch(context: android.content.Context, movie: app.opentv.data.model.Movie) =
+        fetchFile(context, "m:${movie.id}", movie.streamUrl, movie.sourceId, movieStreamId = movie.streamId)
+
+    /** An episode's file, for its row in an episode's or season's Sources (one per playlist copy of the show). */
+    suspend fun fetch(context: android.content.Context, episode: app.opentv.data.model.Episode) =
+        fetchFile(context, "e:${episode.id}", episode.streamUrl, episode.sourceId, movieStreamId = null)
+
+    private suspend fun fetchFile(context: android.content.Context, key: String, url: String, sourceId: Long, movieStreamId: String?) {
+        if (key in known) return
+        known[key] = "" // asked; blank until (or unless) something comes back
         val graph = app.opentv.core.ServiceLocator.get(context)
-        val source = graph.sourceRepository.byId(movie.sourceId) ?: return
+        val source = graph.sourceRepository.byId(sourceId) ?: return
         // The file itself first: its size, and for MKV (most provider films) its picture size and codec, from the
         // first 256 KB. Many panels give neither in get_vod_info (strong8k: no video block, bitrate 0, HEAD → 520).
-        if (!app.opentv.data.repo.DownloadEngine.mayConnect(movie.streamUrl)) { known.remove(movie.id); return } // a download holds it; ask next time
-        val head = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { fileHead(graph.httpClient, movie.streamUrl, source.userAgent) }
-        val tech = if (head?.height == null && source.kind == app.opentv.data.model.SourceKind.XTREAM)
-            runCatching { graph.xtreamApi.movieTech(source, movie.streamId) }.getOrNull() else null
+        if (!app.opentv.data.repo.DownloadEngine.mayConnect(url)) { known.remove(key); return } // a download holds it; ask next time
+        val head = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { fileHead(graph.httpClient, url, source.userAgent) }
+        val tech = if (movieStreamId != null && head?.height == null && source.kind == app.opentv.data.model.SourceKind.XTREAM)
+            runCatching { graph.xtreamApi.movieTech(source, movieStreamId) }.getOrNull() else null
         val width = head?.width ?: tech?.width
         val height = head?.height ?: tech?.height
         val codec = head?.codec ?: tech?.videoCodec
@@ -306,9 +317,9 @@ object ProviderTech {
             height?.let { h -> val w = width ?: 0; when { w >= 3200 || h >= 2000 -> "4K"; w >= 1800 || h >= 1000 -> "1080p"; w >= 1200 || h >= 700 -> "720p"; else -> "${h}p" } },
             "HDR".takeIf { head?.hdr == true || tech?.hdr == true },
             codec?.let { when (it.lowercase()) { "hevc", "h265" -> "HEVC"; "h264", "avc" -> "H.264"; "av1" -> "AV1"; else -> it.uppercase() } },
-            tech?.channels?.takeIf { it >= 6 }?.let { if (it >= 8) "7.1" else "5.1" },
-            size)
-        known[movie.id] = parts.joinToString(" · ")
+            tech?.channels?.takeIf { it >= 6 }?.let { if (it >= 8) "7.1" else "5.1" })
+        picture[key] = parts.joinToString(" · ")
+        known[key] = (parts + listOfNotNull(size)).joinToString(" · ")
     }
 
     private val seasons = java.util.concurrent.ConcurrentHashMap<String, String>()
@@ -369,4 +380,11 @@ object ProviderTech {
 fun FetchProviderTech(movies: List<app.opentv.data.model.Movie>) {
     val context = androidx.compose.ui.platform.LocalContext.current
     androidx.compose.runtime.LaunchedEffect(movies.map { it.id }) { movies.take(8).forEach { ProviderTech.fetch(context, it) } }
+}
+
+/** The same for episode files: the one episode (or a season's first) in each playlist copy of a show. */
+@androidx.compose.runtime.Composable
+fun FetchEpisodeTech(episodes: List<app.opentv.data.model.Episode>) {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    androidx.compose.runtime.LaunchedEffect(episodes.map { it.id }) { episodes.take(8).forEach { ProviderTech.fetch(context, it) } }
 }

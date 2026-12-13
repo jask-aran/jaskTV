@@ -5,6 +5,8 @@
  */
 package app.opentv.ui
 
+import kotlinx.coroutines.flow.first
+
 import app.opentv.account.CoreDirectory
 import app.opentv.data.repo.providerBrowseKey
 import android.app.Application
@@ -780,6 +782,12 @@ class VodViewModel(app: Application) : AndroidViewModel(app) {
 
     fun episodes(series: Series) =
         graph.catalogRepository.observeEpisodes(series.sourceId, series.seriesId)
+
+    /** [series]'s episodes, asked of its provider first if not stored yet: Sources lists the same episode in every copy. */
+    suspend fun episodesOf(series: Series): List<app.opentv.data.model.Episode> {
+        graph.sourceRepository.byId(series.sourceId)?.let { runCatching { graph.catalogRepository.ensureEpisodes(it, series.seriesId) } }
+        return graph.catalogRepository.observeEpisodes(series.sourceId, series.seriesId).first()
+    }
 
     /** For the series detail screen: look the series up by row id. */
     fun seriesById(id: Long): kotlinx.coroutines.flow.Flow<Series?> =
