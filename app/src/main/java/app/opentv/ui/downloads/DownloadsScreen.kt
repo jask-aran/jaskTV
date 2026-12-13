@@ -71,7 +71,8 @@ import kotlinx.coroutines.launch
  * from the file; the bin deletes it (and cancels it if it's still downloading).
  */
 @Composable
-fun DownloadsScreen(onPlay: (mediaKey: String, url: String, title: String) -> Unit, onBack: (() -> Unit)? = null) {
+fun DownloadsScreen(onPlay: (mediaKey: String, url: String, title: String) -> Unit, onBack: (() -> Unit)? = null,
+    bottomPadding: androidx.compose.ui.unit.Dp = 0.dp) {
     val context = LocalContext.current
     val repo = remember { ServiceLocator.get(context).downloadRepository }
     val items by remember { repo.observe() }.collectAsState(initial = emptyList())
@@ -106,7 +107,7 @@ fun DownloadsScreen(onPlay: (mediaKey: String, url: String, title: String) -> Un
                 Text(stringResource(R.string.dl_empty), textAlign = TextAlign.Center, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         } else {
-            LazyColumn(contentPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = 12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            LazyColumn(contentPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = 12.dp + bottomPadding), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 item(key = "used") {
                     Text(usedLine, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(horizontal = 4.dp))

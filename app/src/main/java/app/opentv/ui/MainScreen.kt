@@ -185,8 +185,11 @@ fun MainScreen(
                 val stored by remember { app.opentv.core.ServiceLocator.get(context).database.sources().observeAll() }
                     .collectAsState(initial = null)
                 if (stored?.isEmpty() == true) app.opentv.ui.settings.JaskWelcome(onAddSource)
-                else if (downloadsOpen) Box(Modifier.fillMaxSize().padding(LocalJaskContentPadding.current)) {
-                    app.opentv.ui.downloads.DownloadsScreen(onPlay = onResume, onBack = { downloadsOpen = false })
+                // Below the header; the list itself runs on under the bottom bar (its last rows scroll clear of it).
+                else if (downloadsOpen) LocalJaskContentPadding.current.let { pad ->
+                    Box(Modifier.fillMaxSize().padding(top = pad.calculateTopPadding())) {
+                        app.opentv.ui.downloads.DownloadsScreen(onPlay = onResume, onBack = { downloadsOpen = false }, bottomPadding = pad.calculateBottomPadding())
+                    }
                 }
                 else when (destination) {
                     JaskDestination.MOVIES -> MoviesScreen(onOpenMovie, onResume, {},
