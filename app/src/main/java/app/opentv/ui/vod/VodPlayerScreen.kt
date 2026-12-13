@@ -489,6 +489,7 @@ fun VodPlayerScreen(
             val reading by app.opentv.ui.player.rememberStreamReading(controller)
             val buffering = state is PlaybackState.Buffering
             AnimatedVisibility(visible = controlsVisible, enter = fadeIn(), exit = fadeOut(), modifier = Modifier.fillMaxSize()) {
+                androidx.compose.runtime.CompositionLocalProvider(app.opentv.ui.LocalJaskBackdrop provides app.opentv.ui.JaskOverVideo) { // player glass: translucent white
                 Box(Modifier.fillMaxSize()) {
                     JaskPlayerScrims()
                     val top = Modifier.windowInsetsPadding(PlayerChromeInsets.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Top))
@@ -576,6 +577,7 @@ fun VodPlayerScreen(
                     }
                     if (vodPanel == VodPanel.TRACKS) app.opentv.ui.player.JaskTracksMenu(controller, tracks, panelFocus,
                         Modifier.align(Alignment.BottomEnd).then(bottom).padding(end = if (touch) 28.dp else 48.dp, bottom = if (touch) 64.dp else 112.dp)) { closeTracks() }
+                }
                 }
             }
         } }

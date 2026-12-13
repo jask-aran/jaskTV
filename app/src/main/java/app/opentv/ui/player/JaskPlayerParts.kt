@@ -92,11 +92,12 @@ internal fun JaskPlayerHeader(
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
     LaunchedEffect(Unit) { while (isActive) { delay(15_000); now = System.currentTimeMillis() } }
     val timeFormat = remember(context) { android.text.format.DateFormat.getTimeFormat(context) }
-    Row(modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
+    // Touch: the title sits level with the back button beside it.
+    Row(modifier.fillMaxWidth(), verticalAlignment = if (compact) Alignment.CenterVertically else Alignment.Top) {
         if (leading != null) { leading(); Spacer(Modifier.width(12.dp)) }
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             overline?.invoke()
-            Text(title, color = PlayerInk, fontSize = if (compact) 17.sp else 28.sp, fontWeight = FontWeight.Bold,
+            Text(title, color = PlayerInk, fontSize = if (compact) 20.sp else 28.sp, fontWeight = FontWeight.Bold,
                 maxLines = if (compact) 1 else 2, overflow = TextOverflow.Ellipsis)
             subtitle?.takeIf(String::isNotBlank)?.let {
                 Text(it, color = PlayerMuted, fontSize = if (compact) 13.sp else 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)

@@ -225,9 +225,11 @@ class MainActivity : ComponentActivity() {
                 AppSettings.ThemeMode.SYSTEM -> isTelevision || isSystemInDarkTheme()
             }
             OpenTvTheme(darkTheme = darkTheme, phone = !isTelevision) {
+                // Pages keep clear of a side camera cutout; the player doesn't, so the picture can use that edge too (its
+                // controls stay clear of it through PlayerChromeInsets).
                 Surface(
-                    modifier = Modifier.fillMaxSize().windowInsetsPadding(
-                        androidx.compose.foundation.layout.WindowInsets.displayCutout.only(androidx.compose.foundation.layout.WindowInsetsSides.Horizontal)),
+                    modifier = Modifier.fillMaxSize().then(if (playerOrientationSession.active) Modifier else Modifier.windowInsetsPadding(
+                        androidx.compose.foundation.layout.WindowInsets.displayCutout.only(androidx.compose.foundation.layout.WindowInsetsSides.Horizontal))),
                     color = MaterialTheme.colorScheme.background,
                 ) {
                     val layoutClass = rememberLayoutClass(isTelevision)

@@ -167,6 +167,12 @@ internal class JaskArtBackdrop(frost: ImageBitmap?, val bleedPx: Float, scrim: (
     var coordinates: LayoutCoordinates? = null
 }
 
+/**
+ * Glass over playing video (the players' controls). Video is its own hardware surface, which can't be blurred from
+ * here, so player glass is plain translucent white, the same as the play/pause button (jaskWhiteFill).
+ */
+internal object JaskOverVideo : JaskBackdrop
+
 internal val LocalJaskBackdrop = staticCompositionLocalOf<JaskBackdrop?> { null }
 
 /** True inside a glass host's recorded page: glass there can't sample the page it is part of. */
@@ -254,12 +260,16 @@ internal fun JaskGlassSurface(modifier: Modifier = Modifier, shape: Shape = Roun
     val base = if (showFocus) modifier.jaskFocusLift().onFocusChanged { focused = it.hasFocus } else modifier
     val clipped = if (badge) base.shadow(3.dp, shape, clip = true) else base.clip(shape)
     val fill = { fallback(badge, inRecording, ambient?.wash ?: Color.Black) }
+    val overVideo = backdrop === JaskOverVideo
     val behind = when {
+        overVideo -> Modifier.background(Color.White.copy(alpha = 0.2f))
         backdrop is JaskLiveBackdrop && material == JaskMaterial.LIVE -> Modifier.liveFrost(backdrop)
         backdrop is JaskArtBackdrop -> Modifier.artFrost(backdrop, fill)
         else -> Modifier.drawBehind { drawRect(fill()) }
     }
-    Box(clipped.then(behind).background(if (badge) BadgeSheen else ChromeSheen).then(if (focused) Modifier.background(FocusWash) else Modifier).border(1.dp, if (badge) BadgeRim else ChromeRim, shape),
+    Box(clipped.then(behind).then(if (overVideo) Modifier else Modifier.background(if (badge) BadgeSheen else ChromeSheen))
+        .then(if (focused) Modifier.background(FocusWash) else Modifier)
+        .then(if (overVideo) Modifier else Modifier.border(1.dp, if (badge) BadgeRim else ChromeRim, shape)),
         content = content)
 }
 

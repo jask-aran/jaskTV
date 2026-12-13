@@ -575,6 +575,7 @@ fun PlayerScreen(
             val reading by rememberStreamReading(controller)
             val buffering = state is PlaybackState.Buffering
             AnimatedVisibility(visible = controlsVisible, enter = fadeIn(), exit = fadeOut(), modifier = Modifier.fillMaxSize()) {
+                androidx.compose.runtime.CompositionLocalProvider(app.opentv.ui.LocalJaskBackdrop provides app.opentv.ui.JaskOverVideo) { // player glass: translucent white
                 Box(Modifier.fillMaxSize()) {
                     JaskPlayerScrims()
                     val top = Modifier.windowInsetsPadding(PlayerChromeInsets.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Top))
@@ -637,6 +638,7 @@ fun PlayerScreen(
                             (context.findActivity() as? app.opentv.MainActivity)?.enterPipNow(); interaction++
                         }
                     }
+                }
                 }
             }
         } }
