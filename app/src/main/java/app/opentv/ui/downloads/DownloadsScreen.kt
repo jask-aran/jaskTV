@@ -28,6 +28,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.DownloadDone
+import androidx.compose.material.icons.filled.SignalCellularAlt
+import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
@@ -69,7 +71,7 @@ import kotlinx.coroutines.launch
  * from the file; the bin deletes it (and cancels it if it's still downloading).
  */
 @Composable
-fun DownloadsScreen(onPlay: (mediaKey: String, url: String, title: String) -> Unit) {
+fun DownloadsScreen(onPlay: (mediaKey: String, url: String, title: String) -> Unit, onBack: (() -> Unit)? = null) {
     val context = LocalContext.current
     val repo = remember { ServiceLocator.get(context).downloadRepository }
     val items by remember { repo.observe() }.collectAsState(initial = emptyList())
@@ -88,23 +90,28 @@ fun DownloadsScreen(onPlay: (mediaKey: String, url: String, title: String) -> Un
     val doneFilms = films.filter { it.state == DownloadRepository.State.DONE }
     val doneEpisodes = episodes.filter { it.state == DownloadRepository.State.DONE }
     Column(Modifier.fillMaxSize()) {
-        Text(
-            stringResource(
-                R.string.dl_used,
-                Formatter.formatShortFileSize(context, used),
-                Formatter.formatShortFileSize(context, repo.freeBytes()),
-            ),
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
-        )
-        AllFilesAccessRow(repo)
+        // One compact row: back, the heading, and the Wi-Fi switch. Space used and the All files notice scroll with the list.
+        Row(Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 4.dp, bottom = 4.dp),
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            if (onBack != null) app.opentv.ui.settings.JaskPill("‹", onClick = onBack)
+            Text(stringResource(R.string.jask_library_downloads), color = androidx.compose.ui.graphics.Color.White,
+                style = MaterialTheme.typography.titleLarge, fontWeight = androidx.compose.ui.text.font.FontWeight.Bold,
+                modifier = Modifier.weight(1f), maxLines = 1)
+            MobileDataChip(repo)
+        }
+        val usedLine = stringResource(R.string.dl_used, Formatter.formatShortFileSize(context, used), Formatter.formatShortFileSize(context, repo.freeBytes()))
         if (items.isEmpty()) {
+            AllFilesAccessRow(repo)
             Box(Modifier.fillMaxSize().padding(32.dp), contentAlignment = Alignment.Center) {
                 Text(stringResource(R.string.dl_empty), textAlign = TextAlign.Center, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         } else {
-            LazyColumn(contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            LazyColumn(contentPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = 12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                item(key = "used") {
+                    Text(usedLine, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 4.dp))
+                }
+                item(key = "allfiles") { AllFilesAccessRow(repo) }
                 fun heading(key: String, text: String) = item(key = key) {
                     Text(text, style = MaterialTheme.typography.titleMedium, color = androidx.compose.ui.graphics.Color.White,
                         modifier = Modifier.padding(top = 8.dp, bottom = 2.dp))
@@ -386,18 +393,30 @@ private fun AllFilesAccessRow(repo: DownloadRepository) {
         listOf(own, list).firstOrNull { it.resolveActivity(context.packageManager) != null }
     } ?: return // a TV without the Settings page: grant it over adb (appops set <package> MANAGE_EXTERNAL_STORAGE allow)
     Row(
-        Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)
-            .background(androidx.compose.ui.graphics.Color.White.copy(alpha = 0.07f), RoundedCornerShape(14.dp))
-            .padding(horizontal = 16.dp, vertical = 12.dp),
+        Modifier.fillMaxWidth().background(androidx.compose.ui.graphics.Color.White.copy(alpha = 0.07f), RoundedCornerShape(12.dp))
+            .padding(start = 14.dp, end = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Column(Modifier.weight(1f)) {
-            Text("See every download in Download/jaskTV", color = androidx.compose.ui.graphics.Color.White, style = MaterialTheme.typography.titleSmall)
-            Text("Including ones another jaskTV install saved. Android asks for All files access for that.",
-                color = androidx.compose.ui.graphics.Color.White.copy(alpha = 0.7f), style = MaterialTheme.typography.bodySmall)
-        }
+        Text("Show downloads from your other jaskTV installs too", color = androidx.compose.ui.graphics.Color.White,
+            style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
         TextButton(onClick = { runCatching { context.startActivity(intent) } }, modifier = Modifier.jaskFocusRing()) {
             Text("Allow", color = androidx.compose.ui.graphics.Color.White)
         }
+    }
+}
+
+/**
+ * Whether downloads may use mobile data, as a chip beside the heading: "Wi-Fi only" (the default; a season is tens of
+ * GB) or "Wi-Fi + mobile". Tap to switch.
+ */
+@Composable
+private fun MobileDataChip(repo: DownloadRepository) {
+    var on by remember { mutableStateOf(repo.mobileData) }
+    Row(Modifier.jaskFocusRing().height(36.dp).clip(RoundedCornerShape(50))
+        .background(androidx.compose.ui.graphics.Color.White.copy(alpha = if (on) 0.2f else 0.08f))
+        .clickable { on = !on; repo.mobileData = on }.padding(horizontal = 12.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        Icon(if (on) Icons.Filled.SignalCellularAlt else Icons.Filled.Wifi, null, Modifier.size(16.dp), tint = androidx.compose.ui.graphics.Color.White)
+        Text(if (on) "Wi-Fi + mobile" else "Wi-Fi only", color = androidx.compose.ui.graphics.Color.White, style = MaterialTheme.typography.labelLarge, maxLines = 1)
     }
 }

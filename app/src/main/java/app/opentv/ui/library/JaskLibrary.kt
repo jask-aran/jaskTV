@@ -57,7 +57,7 @@ private const val WATCHLIST_LIMIT = 5
  * Touch Library: Continue watching (anything you're part-way through, or the next episode of a show
  * you're following, whether or not it's on the Watchlist), then the Watchlist. Each section has its
  * own type switch and sort inline with its heading and shows a few entries until expanded. Tapping
- * opens the media page, never the player. Downloads are a separate view behind the header button;
+ * opens the media page, never the player. Downloads are their own page (the header's Downloads button, on every tab);
  * Watched history is one collapsed line at the end.
  */
 @Composable
@@ -70,7 +70,6 @@ internal fun JaskLibrary(
     val scope = rememberCoroutineScope()
     val activity by vm.activity.collectAsState()
     val watchlist by vm.watchlist.collectAsState()
-    var downloads by rememberSaveable { mutableStateOf(false) }
     var classic by rememberSaveable { mutableStateOf(false) }
     var resumeType by rememberSaveable { mutableStateOf(LibraryType.ALL) }
     var resumeSort by rememberSaveable { mutableStateOf(ContinueSort.RECENT) }
@@ -79,25 +78,20 @@ internal fun JaskLibrary(
     var listSort by rememberSaveable { mutableStateOf(WatchlistSort.TITLE) }
     var listAll by rememberSaveable { mutableStateOf(false) }
     var history by rememberSaveable { mutableStateOf(false) }
-    // The header button toggles the Downloads view.
-    val filterRequest = LocalJaskFilterRequest.current
-    var seenRequest by rememberSaveable { mutableStateOf(filterRequest) }
-    LaunchedEffect(filterRequest) { if (filterRequest != seenRequest) { seenRequest = filterRequest; downloads = !downloads } }
     val padding = LocalJaskContentPadding.current
 
-    if (downloads || classic) {
-        BackHandler { downloads = false; classic = false }
+    if (classic) {
+        BackHandler { classic = false }
         Column(Modifier.fillMaxSize().padding(padding)) {
             // The same header as Live TV's sub-pages (Local stations): a glass back pill, then a large heading.
             Column(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 12.dp)) {
-                app.opentv.ui.settings.JaskPill("‹ " + stringResource(R.string.nav_saved_simple)) { downloads = false; classic = false }
+                app.opentv.ui.settings.JaskPill("‹ " + stringResource(R.string.nav_saved_simple)) { classic = false }
                 Spacer(Modifier.height(18.dp))
-                Text(if (classic) stringResource(R.string.jask_library_classic) else stringResource(R.string.jask_library_downloads),
+                Text(stringResource(R.string.jask_library_classic),
                     color = Color.White, style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
             }
             CompositionLocalProvider(LocalJaskFilterRequest provides 0) {
-                if (classic) LibraryScreen(onPlayChannel, onOpenMovie, onOpenSeries, onResume)
-                else app.opentv.ui.downloads.DownloadsScreen(onPlay = onResume)
+                LibraryScreen(onPlayChannel, onOpenMovie, onOpenSeries, onResume)
             }
         }
         return

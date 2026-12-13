@@ -134,6 +134,9 @@ fun MainScreen(
         var destination by rememberSaveable { mutableStateOf(
             JaskDestination.entries.firstOrNull { it.name.equals(jaskStartDestination, true) }.also { jaskStartDestination = null } ?: JaskDestination.MOVIES) }
         var filterRequest by remember { mutableStateOf(0) }
+        // Downloads over whichever tab you're on (header button); choosing a tab or Back closes it.
+        var downloadsOpen by rememberSaveable { mutableStateOf(false) }
+        BackHandler(downloadsOpen) { downloadsOpen = false }
         var showInventory by rememberSaveable { mutableStateOf(false) }
         // The header search field filters the current destination in place; there is no search route.
         val browseQuery by vodViewModel.browseQuery.collectAsState()
@@ -159,22 +162,21 @@ fun MainScreen(
         val vodSource by vodViewModel.selectedVodSource.collectAsState()
         val showUnavailable by vodViewModel.showUnavailable.collectAsState()
         CompositionLocalProvider(LocalJaskFilterRequest provides filterRequest,
-            app.opentv.ui.vod.LocalJaskPlayUrl provides { key, url, title -> onResume(key, url, title) }) {
+            app.opentv.ui.vod.LocalJaskPlayUrl provides { key, url, title -> onResume(key, url, title) },
+            LocalJaskOpenDownloads provides { downloadsOpen = true }) {
             JaskChromeFrame(destination, { if (it != destination) clearQueries(); if (!isTv) focusManager.clearFocus()
-                    destination = it; showInventory = false; filterRequest = 0 },
+                    destination = it; showInventory = false; filterRequest = 0; downloadsOpen = false },
                 query = query, onQuery = setQuery, onFilter = { filterRequest++ },
                 accountMenu = accountMenu(activeProfileName, vodViewModel, sources, vodSource, showUnavailable, isSyncing,
                     onOpenProfiles = onOpenProfiles, onOpenSettings = onOpenSettings, onOpenGuide = onOpenGuide, onAddSource = onAddSource,
                     onRefresh = { if (destination == JaskDestination.MOVIES || destination == JaskDestination.SHOWS) vodViewModel.refreshVod() else onRefresh() },
                     onInventory = { showInventory = true; destination = JaskDestination.SHOWS }),
-                // Browsing scope lives in the account popover; only Library has a header button (Downloads).
+                // Browsing scope lives in the account popover; Live and Sports have a header button (their filters).
                 filterIcon = when (destination) {
-                    JaskDestination.LIBRARY -> androidx.compose.material.icons.Icons.Filled.DownloadForOffline
                     JaskDestination.LIVE, JaskDestination.SPORTS -> androidx.compose.material.icons.Icons.Filled.Tune
                     else -> null
                 },
                 filterLabel = when (destination) {
-                    JaskDestination.LIBRARY -> stringResource(R.string.jask_library_downloads)
                     JaskDestination.LIVE, JaskDestination.SPORTS -> "Regions, sports and channels"
                     else -> null
                 }) {
@@ -183,6 +185,9 @@ fun MainScreen(
                 val stored by remember { app.opentv.core.ServiceLocator.get(context).database.sources().observeAll() }
                     .collectAsState(initial = null)
                 if (stored?.isEmpty() == true) app.opentv.ui.settings.JaskWelcome(onAddSource)
+                else if (downloadsOpen) Box(Modifier.fillMaxSize().padding(LocalJaskContentPadding.current)) {
+                    app.opentv.ui.downloads.DownloadsScreen(onPlay = onResume, onBack = { downloadsOpen = false })
+                }
                 else when (destination) {
                     JaskDestination.MOVIES -> MoviesScreen(onOpenMovie, onResume, {},
                         hasSources, isSyncing, vodViewModel)

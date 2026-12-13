@@ -75,6 +75,8 @@ internal enum class JaskDestination(val label: Int, val icon: androidx.compose.u
 }
 internal val LocalJaskTouchShell = staticCompositionLocalOf { false }
 internal val LocalJaskFilterRequest = staticCompositionLocalOf { 0 }
+/** Opens the Downloads page over the current tab (MainScreen); null where there is none (the header hides its button). */
+internal val LocalJaskOpenDownloads = staticCompositionLocalOf<(() -> Unit)?> { null }
 internal val LocalJaskContentPadding = staticCompositionLocalOf { PaddingValues(0.dp) }
 /** Lets a destination (e.g. My TV's "Find channels") put the cursor in the header search field. */
 internal val LocalJaskSearchFocus = staticCompositionLocalOf { androidx.compose.ui.focus.FocusRequester() }
@@ -694,6 +696,7 @@ internal fun JaskHeader(onFilter: () -> Unit, onAccount: () -> Unit, modifier: M
         // Background work (account sync, provider downloads, guide, TMDB): a spinner that opens the details. First in the
         // row: it comes and goes, and appearing between the other buttons moved them under your finger.
         JaskSyncButton()
+        JaskDownloadsButton()
         if (filterIcon != null) JaskGlassSurface(Modifier.size(48.dp), RoundedCornerShape(50), showFocus = true) {
             IconButton(onFilter, Modifier.jaskFocusRing().then(Modifier.fillMaxSize())) {
                 Icon(filterIcon, filterLabel ?: stringResource(R.string.catalogue_filters), Modifier.size(20.dp), tint = Color(0xFFF0F0F0))
@@ -774,3 +777,22 @@ internal fun JaskBottomBar(current: JaskDestination, onSelect: (JaskDestination)
 
 /** Whether search's in-app TV keyboard is up (one search bar at a time, so one shared state). */
 internal val JaskTvKeyboardOpen = androidx.compose.runtime.mutableStateOf(false)
+
+/**
+ * Downloads, from every tab: shown once anything has been downloaded on this device. While one is running, a ring
+ * round the button fills with its progress.
+ */
+@Composable
+internal fun JaskDownloadsButton() {
+    val open = LocalJaskOpenDownloads.current ?: return
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val repo = remember { app.opentv.core.ServiceLocator.get(context).downloadRepository }
+    val items by remember { repo.observe() }.collectAsState(initial = emptyList())
+    if (items.isEmpty()) return
+    val running = items.firstOrNull { it.state == app.opentv.data.repo.DownloadRepository.State.RUNNING }
+    Box(contentAlignment = Alignment.Center) {
+        JaskGlassCircle(Icons.Filled.DownloadForOffline, stringResource(R.string.jask_library_downloads)) { open() }
+        if (running != null) androidx.compose.material3.CircularProgressIndicator(progress = { running.progress.coerceIn(0f, 1f) },
+            modifier = Modifier.size(48.dp), color = Color.White, strokeWidth = 2.dp, trackColor = Color.Transparent)
+    }
+}

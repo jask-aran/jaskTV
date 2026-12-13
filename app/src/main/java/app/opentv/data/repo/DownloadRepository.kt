@@ -427,6 +427,8 @@ class DownloadRepository(
                     delay(1_000); continue
                 }
                 if (!online()) { DownloadEngine.busyHost = null; publish(Live(Phase.NO_NETWORK, part.length(), notes.get(id)?.optLong("total") ?: 0, why = "Waiting for a connection")); delay(3_000); continue }
+                // Mobile data off for downloads (the default): wait for Wi-Fi (or any unmetered network).
+                if (!mobileData && metered()) { DownloadEngine.busyHost = null; publish(Live(Phase.NO_NETWORK, part.length(), notes.get(id)?.optLong("total") ?: 0, why = "Waiting for Wi-Fi")); delay(3_000); continue }
                 val before = part.length()
                 val outcome = runCatching { attempt(download, part, final, host, ::publish) }
                 DownloadEngine.busyHost = null
@@ -450,7 +452,9 @@ class DownloadRepository(
                 if (error is kotlinx.coroutines.CancellationException) throw error
                 if (part.length() > before) failures = 0
                 failures++
-                val why = describe(error)
+                // A torrent comes through jasktv-core at home: unreachable means away from the home network, not a provider fault.
+                val why = if ("link=" in download.sourceUrl && (error is java.net.ConnectException || error is java.net.UnknownHostException ||
+                        error is java.net.SocketTimeoutException || error is java.net.NoRouteToHostException)) "Waiting for your home network" else describe(error)
                 // Gone for good (404/410): stop after a few tries. Anything else (refused because the account's one
                 // connection is in use elsewhere, busy, offline) keeps waiting: the queue mustn't fail while the TV watches.
                 val gone = error is HttpFail && (error.code == 404 || error.code == 410)
@@ -545,6 +549,17 @@ class DownloadRepository(
         null -> "Something went wrong"
         else -> e.message?.takeIf { it.length < 60 } ?: "The connection dropped"
     }
+
+    private val prefs by lazy { context.getSharedPreferences("jask-downloads", Context.MODE_PRIVATE) }
+
+    /** Whether downloads may use mobile data (off by default: a season is tens of GB). */
+    var mobileData: Boolean
+        get() = prefs.getBoolean("mobileData", false)
+        set(value) { prefs.edit().putBoolean("mobileData", value).apply() }
+
+    private fun metered(): Boolean = runCatching {
+        (context.getSystemService(Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager).isActiveNetworkMetered
+    }.getOrDefault(false)
 
     private fun online(): Boolean = runCatching {
         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
