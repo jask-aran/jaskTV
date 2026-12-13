@@ -589,7 +589,10 @@ private fun OpenTvApp(isTelevision: Boolean) {
                 app.opentv.ui.settings.JaskGuidesPage(onBack = { navController.popBackStack() })
             }
 
-            composable(Routes.PLAYER) { entry ->
+            // Leaving the player removes it at once: the video is its own hardware surface, which ignores the default
+            // fade, so it stayed over the page (after the rotation back to portrait) until the fade ended.
+            composable(Routes.PLAYER, exitTransition = { androidx.compose.animation.ExitTransition.None },
+                popExitTransition = { androidx.compose.animation.ExitTransition.None }) { entry ->
                 val channelId = entry.arguments?.getString("channelId")?.toLongOrNull()
                 PlayerScreen(
                     channelId = channelId,
@@ -666,7 +669,10 @@ private fun OpenTvApp(isTelevision: Boolean) {
                 }
             }
 
-            composable(Routes.VOD_PLAYER) { entry ->
+            // Leaving the player removes it at once: the video is its own hardware surface, which ignores the default
+            // fade, so it stayed over the page (after the rotation back to portrait) until the fade ended.
+            composable(Routes.VOD_PLAYER, exitTransition = { androidx.compose.animation.ExitTransition.None },
+                popExitTransition = { androidx.compose.animation.ExitTransition.None }) { entry ->
                 // Already decoded by Navigation — see Routes.vodPlayer.
                 fun arg(name: String) = entry.arguments?.getString(name).orEmpty()
                 VodPlayerScreen(
