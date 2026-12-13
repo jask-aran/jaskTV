@@ -50,4 +50,11 @@ if [ -d "$WIN/tree/app/build/outputs/apk" ]; then
   mkdir -p "$SRC/app/build/outputs"
   rsync -a "$WIN/tree/app/build/outputs/apk/" "$SRC/app/build/outputs/apk/"
 fi
+# Screen renders (tools/shots.sh).
+for m in app desktop; do
+  if [ -d "$WIN/tree/$m/build/shots" ]; then
+    mkdir -p "$SRC/$m/build/shots"
+    rsync -a "$WIN/tree/$m/build/shots/" "$SRC/$m/build/shots/"
+  fi
+done
 exit $status

@@ -26,8 +26,13 @@ documentfile = "1.0.1"
 coil = "2.7.0"
 coil3 = "3.0.4"
 navigation = "2.8.4"
+robolectric = "4.18.1"
+junit = "4.13.2"
 
 [libraries]
+# Screen renders (tools/shots.sh): Robolectric draws composables to PNG on the JVM, no device.
+robolectric = { group = "org.robolectric", name = "robolectric", version.ref = "robolectric" }
+junit = { group = "junit", name = "junit", version.ref = "junit" }
 androidx-credentials = { group = "androidx.credentials", name = "credentials", version.ref = "credentials" }
 androidx-credentials-play-services = { group = "androidx.credentials", name = "credentials-play-services-auth", version.ref = "credentials" }
 gms-code-scanner = { group = "com.google.android.gms", name = "play-services-code-scanner", version.ref = "codeScanner" }

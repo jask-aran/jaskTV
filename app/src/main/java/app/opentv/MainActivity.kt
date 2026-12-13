@@ -186,6 +186,8 @@ class MainActivity : ComponentActivity() {
         app.opentv.ui.channels.readScreenLines(this)
         // Debug app only: `--ez jaskHealthClear true` forgets what live streams have done (emulator test plays).
         if (BuildConfig.APPLICATION_ID.endsWith(".debug") && intent?.getBooleanExtra("jaskHealthClear", false) == true) app.opentv.livetv.StreamHealth.clear()
+        // Debug app only: `--es jaskStart library` opens on that destination (tools/ui.sh).
+        if (BuildConfig.APPLICATION_ID.endsWith(".debug")) intent?.getStringExtra("jaskStart")?.let { app.opentv.ui.jaskStartDestination = it }
         super.onCreate(savedInstanceState)
         app.opentv.ui.JaskSounds.attach(this)
         if (savedInstanceState == null) handlePairLink(intent)

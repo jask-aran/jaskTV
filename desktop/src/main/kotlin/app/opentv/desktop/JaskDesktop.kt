@@ -75,8 +75,8 @@ enum class Destination(val label: String, val icon: ImageVector) {
 
 /** The jaskTV desktop app: sidebar, ambient waves background, Movies/Shows homes, search and media pages. */
 @Composable
-fun JaskDesktopApp(onPlay: (url: String, title: String) -> Unit) {
-    var destination by remember { mutableStateOf(Destination.MOVIES) }
+fun JaskDesktopApp(onPlay: (url: String, title: String) -> Unit, start: Destination = Destination.MOVIES) {
+    var destination by remember { mutableStateOf(start) }
     var query by remember { mutableStateOf("") }
     var open by remember { mutableStateOf<Title?>(null) }
     var art by remember { mutableStateOf<String?>(null) }

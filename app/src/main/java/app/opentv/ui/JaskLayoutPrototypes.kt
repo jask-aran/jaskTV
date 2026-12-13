@@ -13,10 +13,10 @@ import app.opentv.ui.vod.JaskTheme
 
 /** Fixture-only previews reuse the production chrome and card, without a network or a ViewModel. */
 @Composable
-internal fun JaskLayoutPrototype(widthDp: Int) {
+internal fun JaskLayoutPrototype(widthDp: Int, layout: LayoutClass = if (widthDp < 600) LayoutClass.PHONE else LayoutClass.TABLET) {
     var selected by remember { mutableStateOf(JaskDestination.MOVIES) }
     val titles = listOf("Inception", "The Thing", "Spirited Away", "Arrival", "The Grand Budapest Hotel", "Dune", "Past Lives", "The Apartment", "Perfect Days", "The Red Turtle", "Moonlight", "The Handmaiden")
-    CompositionLocalProvider(LocalLayoutClass provides if (widthDp < 600) LayoutClass.PHONE else LayoutClass.TABLET) {
+    CompositionLocalProvider(LocalLayoutClass provides layout) {
         JaskTheme {
             JaskChromeFrame(selected, { selected = it }, "", {}, {}, emptyList()) {
                 LazyVerticalGrid(columns = if (widthDp < 600) GridCells.Fixed(2) else GridCells.Adaptive(176.dp),

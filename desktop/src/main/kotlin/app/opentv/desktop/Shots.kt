@@ -1,0 +1,38 @@
+package app.opentv.desktop
+
+import androidx.compose.runtime.snapshots.Snapshot
+import androidx.compose.ui.ImageComposeScene
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.use
+import org.jetbrains.skia.EncodedImageFormat
+import java.io.File
+import kotlin.system.exitProcess
+
+/**
+ * Screen renders without a window (`:desktop:shots`, run by `tools/shots.sh desktop`): draws each
+ * desktop screen, with the real data in JASKTV_HOME, to <dir>/desktop-<screen>.png. Not a test.
+ * Args: output dir, optional comma-separated name filter.
+ */
+fun main(args: Array<String>) {
+    val dir = File(args.getOrNull(0) ?: "build/shots").apply { mkdirs() }
+    val only = args.getOrNull(1).orEmpty().split(',').map { it.trim() }.filter { it.isNotEmpty() }
+    val screens = listOf(Destination.MOVIES, Destination.SHOWS, Destination.LIBRARY)
+        .map { "desktop-" + it.name.lowercase() to it }
+        .filter { (name, _) -> only.isEmpty() || only.any { it in name } }
+    for ((name, destination) in screens) {
+        // The main window's default size (Main.kt), at 1x.
+        ImageComposeScene(1440, 900, Density(1f)) { JaskDesktopApp(onPlay = { _, _ -> }, start = destination) }.use { scene ->
+            // Catalogue loads and artwork arrive asynchronously: keep drawing frames until they have landed.
+            val start = System.nanoTime()
+            var image = scene.render(0)
+            while (System.nanoTime() - start < 8_000_000_000L) {
+                Thread.sleep(100)
+                Snapshot.sendApplyNotifications()
+                image = scene.render(System.nanoTime() - start)
+            }
+            File(dir, "$name.png").writeBytes(image.encodeToData(EncodedImageFormat.PNG)!!.bytes)
+            println("shot $name ${image.width}x${image.height}")
+        }
+    }
+    exitProcess(0)
+}

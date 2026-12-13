@@ -16,7 +16,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 
 /** Fixed fixture clock: screenshots remain comparable, never represent actual broadcasts. */
 @Composable
-internal fun MyTvPrototype(width: Int, empty: Boolean = false) {
+internal fun MyTvPrototype(width: Int, empty: Boolean = false, layout: LayoutClass = if (width < 600) LayoutClass.PHONE else LayoutClass.TABLET) {
     val clock = 1_800_000_000_000L
     val channels = remember { listOf("BBC One", "Sky Sports F1", "National Geographic", "Channel without guide").mapIndexed { i, name ->
         val c = Channel(id = i.toLong() + 1, sourceId = 1, streamId = "$i", name = name,
@@ -32,7 +32,7 @@ internal fun MyTvPrototype(width: Int, empty: Boolean = false) {
                 Programme(id = row.primary.id * 10, feedId = 1, epgChannelId = "fixture", startUtcMillis = clock - 15 * 60_000, endUtcMillis = clock + 30 * 60_000, title = "Current programme"),
                 Programme(id = row.primary.id * 10 + 1, feedId = 1, epgChannelId = "fixture", startUtcMillis = clock + 30 * 60_000, endUtcMillis = clock + 90 * 60_000, title = "Next programme")) }
     } }
-    CompositionLocalProvider(LocalLayoutClass provides if (width < 600) LayoutClass.PHONE else LayoutClass.TABLET) {
+    CompositionLocalProvider(LocalLayoutClass provides layout) {
         JaskTheme {
             JaskChromeFrame(JaskDestination.LIVE, {}, "", {}, {}, emptyList()) {
                 Column(Modifier.fillMaxSize().padding(LocalJaskContentPadding.current)) {

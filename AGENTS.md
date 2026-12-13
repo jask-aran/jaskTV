@@ -14,6 +14,7 @@ Use the real code and design names. When the user describes a component, state i
 
 - Continue in the existing Kotlin/Compose stack and WSL workspace. Preserve playback, sources, downloads, Library and sync.
 - **Short loops.** Change → one build → install → look. The repo has no tests by the user's choice (2026-11-18); don't add test suites, multi-round A/Bs or long measurement runs. Anything over about 2 minutes: say how long it will take and ask first.
+- **UI loop.** `tools/shots.sh [filter]` draws Android fixture screens (TV, phone, tablet) to `app/build/shots/` with Robolectric, about 30 s, no device; `tools/shots.sh desktop` draws the desktop app with its real data to `desktop/build/shots/`. Look at the PNGs before installing. Add screens to `app/src/test/.../shots/ShotList.kt` as fixture composables (no ViewModel or network). These are renders, not tests (user OK'd 2026-12-14). `tools/ui.sh [phone|tv-emu|phone-emu] [destination]` builds the perf app, installs, opens on that destination (`--es jaskStart`) and screenshots.
 - Preserve other work in the shared working tree. Stage focused, understood changes; do not reset or indiscriminately commit the whole tree. Commit or push only when asked.
 - Keep credentials, stream URLs and private provider data in ignored `.local/` (mode 700, secrets 600). Never put secrets in documentation, source, logs or commits, and never print them to the session.
 - Project Markdown is only README.md and AGENTS.md. Don't create others; keep this file short.

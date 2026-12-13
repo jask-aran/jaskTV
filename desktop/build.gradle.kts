@@ -80,3 +80,18 @@ tasks.register<JavaExec>("smoke") {
     errorOutput = FileOutputStream(transcript, true)
 }
 
+
+/**
+ * Screen renders without opening a window: `tools/shots.sh desktop` (or `:desktop:shots -Pshots=library`).
+ * Draws each desktop screen with the real data in JASKTV_HOME to desktop/build/shots/<screen>.png.
+ */
+tasks.register<JavaExec>("shots") {
+    group = "verification"
+    dependsOn(tasks.named("classes"))
+    classpath = sourceSets["main"].runtimeClasspath
+    mainClass.set("app.opentv.desktop.ShotsKt")
+    args(layout.buildDirectory.dir("shots").get().asFile.absolutePath, providers.gradleProperty("shots").getOrElse(""))
+    systemProperty("java.awt.headless", "true")
+    providers.gradleProperty("jasktvHome").orNull?.let { environment("JASKTV_HOME", it) }
+    outputs.upToDateWhen { false }
+}

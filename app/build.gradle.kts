@@ -90,6 +90,20 @@ android {
         buildConfig = true
     }
 
+    // Screen renders only (tools/shots.sh), not a test suite: app/src/test/.../shots draws fixture screens to PNG.
+    testOptions {
+        unitTests.isIncludeAndroidResources = true
+        unitTests.all { test ->
+            test.systemProperty("robolectric.graphicsMode", "NATIVE")
+            test.systemProperty("kotlinx.coroutines.debug", "off") // on by default under -ea; renames threads every resume
+            test.systemProperty("robolectric.pixelCopyRenderMode", "hardware")
+            test.systemProperty("shots.dir", layout.buildDirectory.dir("shots").get().asFile.absolutePath)
+            test.systemProperty("shots.only", providers.gradleProperty("shots").getOrElse(""))
+            test.outputs.upToDateWhen { false }
+            test.maxHeapSize = "3g"
+        }
+    }
+
     packaging {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
@@ -157,5 +171,8 @@ dependencies {
     // SMB/CIFS client for recording to a NAS (Synology etc.) and playing those recordings
     // back in-app over the network. Pure-Java SMB2/3, no native bits.
     implementation("com.hierynomus:smbj:0.12.2")
+
+    testImplementation(libs.junit)
+    testImplementation(libs.robolectric)
 
 }

@@ -102,6 +102,9 @@ import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material3.FilterChip
 import androidx.compose.material.icons.filled.Star
 
+/** Debug launch extra `jaskStart` (MainActivity): the destination the next MainScreen opens on, once. */
+internal var jaskStartDestination: String? = null
+
 /**
  * The shell: a slim navigation rail down the left over a content area. The rail sits collapsed as
  * an icon strip and expands to show labels the moment focus lands in it — the TiviMate-style side
@@ -128,7 +131,8 @@ fun MainScreen(
     onOpenGuide: () -> Unit = onOpenSettings,
 ) {
     app.opentv.ui.vod.JaskTheme {
-        var destination by rememberSaveable { mutableStateOf(JaskDestination.MOVIES) }
+        var destination by rememberSaveable { mutableStateOf(
+            JaskDestination.entries.firstOrNull { it.name.equals(jaskStartDestination, true) }.also { jaskStartDestination = null } ?: JaskDestination.MOVIES) }
         var filterRequest by remember { mutableStateOf(0) }
         var showInventory by rememberSaveable { mutableStateOf(false) }
         // The header search field filters the current destination in place; there is no search route.
