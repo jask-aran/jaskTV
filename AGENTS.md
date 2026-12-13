@@ -32,7 +32,16 @@ Use the real code and design names. When the user describes a component, state i
   - CI uses the GitHub secrets `KEYSTORE_BASE64`, `KEYSTORE_PASSWORD`, `KEY_ALIAS` and `KEY_PASSWORD`.
   - Releases are tags `vX.Y.Z` on `jask-aran/jaskTV`; the app's updater reads `update.json` from the latest release (release builds only).
 - **Desktop (Windows):** `tools/winbuild.sh :desktop:createDistributable`, then run `C:\Users\jaska\jaskTV-build\run-desktop.bat` (data in `jaskTV-build\desktop-home`). It uses libmpv; `desktop/libs/mpv/windows-x64/libmpv-2.dll` is gitignored.
+- **Cloud sessions (no emulator):** see "UI preview loop" below. Needs an Android SDK (`ANDROID_HOME`, platform 35 and build-tools 35.0.0 via `sdkmanager`). If `repo.maven.apache.org` answers 429, add a machine-local `~/.gradle/init.d` script that puts `https://maven-central.storage-download.googleapis.com/maven2/` first (do not commit it). With plenty of RAM, `-Pkotlin.compiler.execution.strategy=daemon` restores incremental Kotlin.
 - `app/src/main/baseline-prof.txt`: an ART profile generated on 2026-11-18. It showed no measurable gain on the emulator; the generator module was removed.
+
+## UI preview loop (no emulator)
+
+`tools/shots.sh` renders TV screens to PNG on the JVM (Robolectric native graphics + Roborazzi, 960x540 dp at 2x, TV layout class) into `app/build/outputs/roborazzi/`; open the PNGs to look. About 20 s warm, a few minutes cold. It is a look-at-it harness, not a test suite: it asserts nothing (the "no tests" rule above still stands).
+
+- Add a screen: a `@Test` in `app/src/test/java/app/opentv/screenshots/TvScreenshotTest.kt` calling `shoot("name") { ... }` with fixture data. Only composables that take plain data work; anything reading a ViewModel needs a fixture seam first. Single test: `tools/shots.sh --tests '*TvScreenshotTest.moviesHome'`.
+- Rendered on SDK 32, so the animated AGSL page background falls back to the flat page (the app's own path for API < 33). Artwork is not loaded (no network), so posters and heroes are empty frames. No focus, animation or real fonts/timing: use it for layout, spacing and text, not feel.
+- Roborazzi is built with a newer Kotlin than 2.0.21; test compilation passes `-Xskip-metadata-version-check` (see `app/build.gradle.kts`). Remove that flag when Kotlin is upgraded.
 
 ## Devices
 
