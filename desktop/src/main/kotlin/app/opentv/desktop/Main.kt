@@ -6,7 +6,6 @@
 package app.opentv.desktop
 
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Density
 import androidx.compose.foundation.layout.fillMaxSize
@@ -53,11 +52,11 @@ fun main() = application {
         System.getenv("JASKTV_FRAMES")?.let { path -> FrameLog(java.io.File(path), System.getProperty("skiko.renderApi") ?: "default") }
         var playing by remember { mutableStateOf<Playing?>(null) }
         val fullscreen = window.placement == WindowPlacement.Fullscreen
-        // Laid out for a window about 1500dp wide; a wider one scales everything up (to 1.4×), so a maximised window on a
-        // 1440p screen at 100% reads at the size the layout was drawn for, not as small cards in a sea of space.
-        BoxWithConstraints(Modifier.fillMaxSize()) {
+        // Laid out for a screen about 1500dp wide; a wider screen scales everything up (to 1.4×), so on a 1440p screen
+        // at 100% the layout reads at the size it was drawn for. Fixed from the screen, never the window: resizing the
+        // window lays the page out again at the same size.
         val base = LocalDensity.current
-        val scale = (maxWidth.value / 1500f).coerceIn(1f, 1.4f)
+        val scale = remember { (java.awt.Toolkit.getDefaultToolkit().screenSize.width / 1500f).coerceIn(1f, 1.4f) }
         CompositionLocalProvider(LocalDensity provides Density(base.density * scale, base.fontScale)) {
         Box(Modifier.fillMaxSize()) {
             JaskDesktopApp(onPlay = { playing = it })
@@ -74,7 +73,6 @@ fun main() = application {
             }
             // Over the player too, but not in fullscreen.
             if (!fullscreen) WindowFrame(window, onClose = ::exitApplication)
-        }
         }
         }
     }

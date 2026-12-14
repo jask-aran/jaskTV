@@ -55,6 +55,9 @@ impl Matcher {
         Ok(Arc::new(Matcher { may_match: std::sync::atomic::AtomicBool::new(false), from_devices, db: Mutex::new(db), link, provider, gate: Mutex::new((now, now)), state: Mutex::new(json!({})) }))
     }
 
+    /// Read access to the match tables (the client API joins them with the playlists' lists).
+    pub fn with_db<R>(&self, f: impl FnOnce(&rusqlite::Connection) -> R) -> R { f(&self.db.lock().unwrap()) }
+
     pub fn status(&self) -> Value {
         let mut v = self.state.lock().unwrap().clone();
         let db = self.db.lock().unwrap();

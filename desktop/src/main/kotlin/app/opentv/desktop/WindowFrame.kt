@@ -7,7 +7,6 @@ package app.opentv.desktop
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -51,30 +50,27 @@ fun FrameWindowScope.WindowFrame(state: WindowState, onClose: () -> Unit) {
         state.placement = if (maximised) WindowPlacement.Floating else WindowPlacement.Maximized
     }
     Box(Modifier.fillMaxSize()) {
-        // Drag strip: the top 34dp, left of the buttons. Moves the window in screen coordinates (as the resize edges
-        // do); dragging a maximised window restores it under the pointer first. Double-click maximises.
+        // Drag strip: the top 34dp, left of the buttons. A press hands the move to Windows (as its own title bar
+        // does), so the window follows the pointer at the screen's rate and snaps to edges. A maximised window is
+        // restored under the pointer first. Double-click maximises.
         Box(Modifier.fillMaxWidth().height(34.dp).padding(end = 138.dp)
             .pointerInput(Unit) { detectTapGestures(onDoubleTap = { toggleMaximised() }) }
             .pointerInput(Unit) {
                 awaitEachGesture {
                     awaitFirstDown(requireUnconsumed = false)
                     val from = MouseInfo.getPointerInfo()?.location ?: return@awaitEachGesture
-                    var origin = window.location
-                    var restored = state.placement != WindowPlacement.Maximized
+                    if (state.placement != WindowPlacement.Maximized) { NativeFrame.begin(window, NativeFrame.CAPTION); return@awaitEachGesture }
+                    // Maximised: wait for a real drag (a double-click must still reach the tap detector), then restore.
                     while (true) {
                         val event = awaitPointerEvent()
-                        if (event.changes.none { it.pressed }) break
+                        if (event.changes.none { it.pressed }) return@awaitEachGesture
                         val now = MouseInfo.getPointerInfo()?.location ?: continue
-                        if (!restored) {
-                            if (now.distance(from) < 6) continue
-                            // Keep the pointer at the same fraction across the restored window's width.
-                            val fraction = (from.x - window.x).toDouble() / window.width
-                            state.placement = WindowPlacement.Floating
-                            origin = java.awt.Point((from.x - fraction * state.size.width.value).toInt(), window.y)
-                            restored = true
-                        }
-                        window.setLocation(origin.x + now.x - from.x, origin.y + now.y - from.y)
-                        event.changes.forEach { it.consume() }
+                        if (now.distance(from) < 6) continue
+                        val fraction = (from.x - window.x).toDouble() / window.width
+                        state.placement = WindowPlacement.Floating
+                        window.setLocation((now.x - fraction * state.size.width.value).toInt(), window.y)
+                        NativeFrame.begin(window, NativeFrame.CAPTION)
+                        return@awaitEachGesture
                     }
                 }
             })
@@ -115,25 +111,43 @@ private fun FrameWindowScope.ResizeEdges() {
     }
 }
 
-/** Drags the window's edges (screen coordinates, so the window moving under the pointer doesn't feed back). */
+/** An edge or corner: a press hands the resize to Windows (its own sizing loop, as with a normal frame). */
 @Composable
 private fun Modifier.resizer(left: Boolean = false, top: Boolean = false, right: Boolean = false, bottom: Boolean = false, cursor: Int): Modifier {
     val window = (LocalFrameWindow.current ?: return this)
+    val hit = when {
+        top && left -> NativeFrame.TOPLEFT; top && right -> NativeFrame.TOPRIGHT; bottom && left -> NativeFrame.BOTTOMLEFT
+        bottom && right -> NativeFrame.BOTTOMRIGHT; left -> NativeFrame.LEFT; right -> NativeFrame.RIGHT; top -> NativeFrame.TOP
+        else -> NativeFrame.BOTTOM
+    }
     return pointerHoverIcon(PointerIcon(Cursor(cursor))).pointerInput(Unit) {
-        var start = window.bounds
-        var from = MouseInfo.getPointerInfo().location
-        detectDragGestures(onDragStart = { start = window.bounds; from = MouseInfo.getPointerInfo().location }) { change, _ ->
-            change.consume()
-            val now = MouseInfo.getPointerInfo()?.location ?: return@detectDragGestures
-            val (dx, dy) = now.x - from.x to now.y - from.y
-            val (minW, minH) = 960 to 600
-            var (x, y, w, h) = listOf(start.x, start.y, start.width, start.height)
-            if (right) w = maxOf(minW, start.width + dx)
-            if (bottom) h = maxOf(minH, start.height + dy)
-            if (left) { w = maxOf(minW, start.width - dx); x = start.x + start.width - w }
-            if (top) { h = maxOf(minH, start.height - dy); y = start.y + start.height - h }
-            window.setBounds(x, y, w, h)
-        }
+        awaitEachGesture { awaitFirstDown(requireUnconsumed = false).consume(); NativeFrame.begin(window, hit) }
+    }
+}
+
+/**
+ * Windows' own move and resize for the undecorated window: the same message a press on a title bar or frame edge
+ * sends (WM_NCLBUTTONDOWN with the hit-test code), posted so the app's thread keeps drawing while Windows runs the
+ * loop. Elsewhere (Linux, macOS) nothing happens.
+ */
+private object NativeFrame {
+    const val CAPTION = 2; const val LEFT = 10; const val RIGHT = 11; const val TOP = 12; const val TOPLEFT = 13
+    const val TOPRIGHT = 14; const val BOTTOM = 15; const val BOTTOMLEFT = 16; const val BOTTOMRIGHT = 17
+    @Suppress("FunctionName")
+    private interface User32 : com.sun.jna.Library {
+        fun ReleaseCapture(): Boolean
+        fun PostMessageW(hwnd: com.sun.jna.Pointer, msg: Int, wParam: com.sun.jna.Pointer?, lParam: com.sun.jna.Pointer?): Boolean
+    }
+    private val user32: User32? by lazy {
+        if (!System.getProperty("os.name").startsWith("Windows")) null
+        else runCatching { com.sun.jna.Native.load("user32", User32::class.java) }.getOrNull()
+    }
+    fun begin(window: java.awt.Window, hit: Int) {
+        val u = user32 ?: return
+        val hwnd = runCatching { com.sun.jna.Native.getWindowPointer(window) }.getOrNull() ?: return
+        val p = MouseInfo.getPointerInfo()?.location ?: return
+        u.ReleaseCapture()
+        u.PostMessageW(hwnd, 0x00A1 /* WM_NCLBUTTONDOWN */, com.sun.jna.Pointer(hit.toLong()), com.sun.jna.Pointer(((p.y and 0xFFFF).toLong() shl 16) or (p.x and 0xFFFF).toLong()))
     }
 }
 

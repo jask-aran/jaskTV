@@ -38,6 +38,8 @@ pub struct Synced {
     pub playlists: std::collections::BTreeMap<String, serde_json::Value>,
     /// "st": settings, by name ("tmdbKey", "stremioAddons", …).
     pub settings: std::collections::BTreeMap<String, serde_json::Value>,
+    /// "wp": where each profile is in each provider film and episode ("<profile>|movie|<playlist>|<id>": {p, d, t}).
+    pub positions: std::collections::BTreeMap<String, serde_json::Value>,
     seq: i64,
     stamps: std::collections::HashMap<(String, String), String>,
     /// Core's own record as last written or read back (to write only on change).
@@ -309,6 +311,9 @@ impl Link {
         Some((self.client.as_ref()?.base().to_string(), token))
     }
 
+    /// A position a client just saved, kept at once (the account copy follows from [put_record]).
+    pub fn remember_position(&self, key: &str, value: serde_json::Value) { self.synced.lock().unwrap().positions.insert(key.to_string(), value); }
+
     /// Writes one record [coll]/[key] (a command's result). Err: not signed in or refused.
     pub fn put_record(&self, coll: &str, key: &str, value: serde_json::Value) -> Result<(), String> {
         let client = self.client.as_ref().ok_or("no account server")?;
@@ -433,7 +438,7 @@ impl Link {
                 if let (true, Some(v)) = (mine, r.value) { if v.get("done").is_none_or(|d| d.is_null()) { synced.commands.push((r.key, v)); } }
                 continue;
             }
-            let map = match r.coll.as_str() { "pl" => &mut synced.playlists, "st" => &mut synced.settings, _ => continue };
+            let map = match r.coll.as_str() { "pl" => &mut synced.playlists, "st" => &mut synced.settings, "wp" => &mut synced.positions, _ => continue };
             match r.value { Some(v) => { map.insert(r.key, v); } None => { map.remove(&r.key); } }
         }
         synced.seq = seq;

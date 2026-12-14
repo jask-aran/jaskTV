@@ -8,6 +8,7 @@
 //! (`/s/<secret>/…`, which Stremio and players can use) or an `Authorization: Bearer <secret>` header.
 //! A small threaded server, no async runtime. Builds for Linux and Windows (build.sh).
 
+mod api;
 mod deltas;
 mod images;
 mod library;
@@ -115,7 +116,7 @@ fn fail(message: &str) -> ! {
     std::process::exit(1)
 }
 
-struct Core { account_panel: String, shared: Arc<shared::Shared>, guides: Arc<guides::Guides>, status_now: std::sync::atomic::AtomicBool, search: Search, link: Arc<Link>, provider: Arc<provider::Provider>, matcher: Arc<matcher::Matcher>, services: Arc<services::Services>, lan: Arc<lanpeer::LanPeer>, images: Arc<images::Images>, meta: meta::Meta, library: Option<Arc<library::Library>>, media: Option<Arc<media::Media>> }
+struct Core { account_panel: String, shared: Arc<shared::Shared>, guides: Arc<guides::Guides>, status_now: std::sync::atomic::AtomicBool, search: Search, link: Arc<Link>, provider: Arc<provider::Provider>, matcher: Arc<matcher::Matcher>, services: Arc<services::Services>, lan: Arc<lanpeer::LanPeer>, images: Arc<images::Images>, meta: meta::Meta, library: Option<Arc<library::Library>>, media: Option<Arc<media::Media>>, api: Arc<api::Api> }
 
 /// Windows hands a program's open handles to the programs it starts. Core's output is usually core.log, and services
 /// started with it kept the file open after core stopped, so the next core couldn't write it and failed to start.
@@ -250,7 +251,8 @@ fn main() {
     if let Some(l) = &library { eprintln!("  library: {}", l.dir().display()); }
     let media = library.as_ref().map(|l| Arc::new(media::Media::new(l.dir())));
     let account_panel = if cfg.account_server.is_empty() { String::new() } else { format!("{}/panel/", cfg.account_server.trim_end_matches('/')) };
-    let core = Arc::new(Core { account_panel, shared, guides, status_now: std::sync::atomic::AtomicBool::new(false), search: Search::new(cfg, services.clone()), link, provider, matcher, services, lan, images, meta: meta::Meta::new(base_dir().join("cache").join("meta")), library, media });
+    let core = Arc::new(Core { account_panel, shared, guides, status_now: std::sync::atomic::AtomicBool::new(false), search: Search::new(cfg, services.clone()), link, provider, matcher, services, lan, images, meta: meta::Meta::new(base_dir().join("cache").join("meta")), library, media, api: api::Api::new(base_dir().join("cache").join("api")) });
+    { let core = core.clone(); std::thread::spawn(move || core.api.clone().run(core)); }
     if let Some(l) = core.library.clone() { std::thread::spawn(move || l.run()); }
     // Your own media: scanned at start and every half hour (new files appear on their own).
     { let core = core.clone(); std::thread::spawn(move || loop { core.scan_media(); std::thread::sleep(Duration::from_secs(1800)); }); }
@@ -373,6 +375,39 @@ impl Core {
                         ["services"] => self.shell("services", note, &self.services_page()),
                         _ => self.shell("overview", note, &self.overview_page()),
                     })
+                }
+            }
+            // The client API (api.rs): this PC's clients without the secret, like the media list below.
+            (["api", rest @ ..], _) if authorised || local => {
+                let cors = |r: Reply| r.with_header(header("Access-Control-Allow-Origin", "*")).with_header(header("Access-Control-Allow-Headers", "*"))
+                    .with_header(header("Access-Control-Allow-Methods", "GET, POST, OPTIONS"));
+                if *request.method() == tiny_http::Method::Options { let _ = request.respond(cors(Response::from_string("").with_status_code(204))); return; }
+                let mut body = Vec::new();
+                if *request.method() == tiny_http::Method::Post {
+                    let _ = std::io::Read::read_to_end(&mut std::io::Read::take(request.as_reader(), 256 * 1024), &mut body);
+                }
+                let rest: Vec<&str> = rest.to_vec();
+                match self.api.handle(self, &rest, &query, (!body.is_empty()).then_some(&body[..])) {
+                    Some((code, v)) => cors(json_response(v).with_status_code(code)),
+                    None => cors(Response::from_string("no such API").with_status_code(404)),
+                }
+            }
+            // The web client: static files from web/ beside the server (index.html, the app's wasm and scripts).
+            (["web", rest @ ..], _) if authorised || local => {
+                let rel: Vec<&str> = rest.iter().copied().filter(|p| !p.is_empty() && *p != "." && *p != "..").collect();
+                let mut file = base_dir().join("web");
+                for p in &rel { file.push(p); }
+                if rel.is_empty() || file.is_dir() { file.push("index.html"); }
+                match std::fs::File::open(&file) {
+                    Ok(f) => {
+                        let kind = match file.extension().and_then(|e| e.to_str()).unwrap_or("") {
+                            "html" => "text/html; charset=utf-8", "js" | "mjs" => "text/javascript", "wasm" => "application/wasm", "css" => "text/css",
+                            "json" => "application/json", "png" => "image/png", "svg" => "image/svg+xml", "ttf" => "font/ttf", "woff2" => "font/woff2",
+                            _ => "application/octet-stream" };
+                        let _ = request.respond(Response::from_file(f).with_header(header("Content-Type", kind)).with_header(header("Cache-Control", "no-cache")));
+                        return;
+                    }
+                    Err(_) => Response::from_string("not found").with_status_code(404),
                 }
             }
             (["media"], _) if authorised || local => match &self.media { Some(m) => json_response(m.list()), None => Response::from_string("no media").with_status_code(404) },

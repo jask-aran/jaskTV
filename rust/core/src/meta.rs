@@ -24,7 +24,7 @@ impl Meta {
     /// TMDB's answer for [path] (e.g. "movie/550") with [query] (its own parameters; any api_key in it is dropped).
     pub fn tmdb(&self, path: &str, query: &str, key: &str) -> Option<Vec<u8>> {
         let ok = path.len() < 120 && !path.contains("..")
-            && ["movie/", "tv/", "collection/", "person/", "search/movie", "search/tv"].iter().any(|p| path.starts_with(p))
+            && ["movie/", "tv/", "collection/", "person/", "search/movie", "search/tv", "trending/"].iter().any(|p| path.starts_with(p))
             && path.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-'));
         if !ok || key.is_empty() { return None; }
         let mut params: Vec<&str> = query.split('&').filter(|p| !p.is_empty() && !p.starts_with("api_key=")).collect();
