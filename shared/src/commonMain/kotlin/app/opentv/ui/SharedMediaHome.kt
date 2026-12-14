@@ -118,6 +118,7 @@ fun SharedMediaHomeScreen(
     wash: () -> Color = { Color(0xFF141312) },
     onOpen: (SharedMediaCard) -> Unit,
     onFeaturedChange: (SharedMediaCard) -> Unit = {},
+    afterHero: (LazyGridScope.() -> Unit)? = null,
 ) {
     val grid = rememberLazyGridState()
     val wide = LocalLayoutClass.current.isWide
@@ -134,7 +135,7 @@ fun SharedMediaHomeScreen(
             horizontalArrangement = Arrangement.spacedBy(10.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            sharedMediaHome(home, wide, viewportHeight, wash, onOpen, onFeaturedChange)
+            sharedMediaHome(home, wide, viewportHeight, wash, onOpen, onFeaturedChange, afterHero = afterHero)
         }
     }
 }
@@ -153,6 +154,7 @@ fun LazyGridScope.sharedMediaHome(
     poster: HomePoster = { card, open -> SharedMediaPosterCard(card, onClick = open) },
     badges: HomeHeroBadges = { card, center -> SharedHeroFacts(card, center) },
     headerSpace: @Composable () -> Unit = { Spacer(Modifier.height(72.dp)) },
+    afterHero: (LazyGridScope.() -> Unit)? = null,
 ) {
     if (home.featured.isNotEmpty()) {
         item(key = "home-featured", span = { GridItemSpan(maxLineSpan) }) {
@@ -161,6 +163,7 @@ fun LazyGridScope.sharedMediaHome(
     } else {
         item(key = "home-top", span = { GridItemSpan(maxLineSpan) }) { headerSpace() }
     }
+    afterHero?.invoke(this)
     home.sections.forEachIndexed { index, shelf ->
         item(key = "home-h-${shelf.key}", span = { GridItemSpan(maxLineSpan) }) {
             Text(shelf.title, color = Color(0xFFF4F4F4), style = MaterialTheme.typography.titleMedium,

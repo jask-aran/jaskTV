@@ -99,6 +99,10 @@ internal fun JaskLibrary(
     val watchlist by vm.watchlist.collectAsState()
     val serverFiles by ServerMediaLibrary.files.collectAsState()
     LaunchedEffect(Unit) { ServerMediaLibrary.refresh() }
+    val downloadItems by vm.downloads.collectAsState(emptyList())
+    val downloaded = remember(downloadItems) {
+        downloadItems.filter { it.state == app.opentv.data.repo.DownloadRepository.State.DONE }.map { it.download }
+    }
     var classic by rememberSaveable { mutableStateOf(false) }
     val gridState = rememberLazyGridState()
 
@@ -141,6 +145,16 @@ internal fun JaskLibrary(
         },
         onOpenClassic = { classic = true },
         gridState = gridState,
+        downloads = downloaded,
+        onOpenDownload = { d ->
+            scope.launch {
+                when (val target = vm.downloadTarget(d)) {
+                    is Movie -> onOpenMovie(target)
+                    is Series -> onOpenSeries(target)
+                    else -> Toast.makeText(context, "Open it from Downloads", Toast.LENGTH_SHORT).show()
+                }
+            }
+        },
     )
 }
 
@@ -159,6 +173,8 @@ internal fun JaskLibraryContent(
     onPlayUnidentified: (ServerMediaLibrary.File) -> Unit,
     onOpenClassic: () -> Unit,
     gridState: LazyGridState = rememberLazyGridState(),
+    downloads: List<app.opentv.data.model.Download> = emptyList(),
+    onOpenDownload: (app.opentv.data.model.Download) -> Unit = {},
 ) {
     var resumeType by rememberSaveable { mutableStateOf(LibraryType.ALL) }
     var resumeSort by rememberSaveable { mutableStateOf(ContinueSort.RECENT) }
@@ -269,6 +285,22 @@ internal fun JaskLibraryContent(
             }
         }
 
+        // Downloaded to this device: films as they are, a show once with how many episodes are saved.
+        val local = downloads.filter { matches(it.seriesTitle ?: it.title) }
+            .groupBy { if (it.kind == "EPISODE") "show:" + (it.seriesTitle ?: it.title) else it.mediaKey }.values.toList()
+        if (local.isNotEmpty()) {
+            item(key = "downloaded", span = { GridItemSpan(maxLineSpan) }) {
+                LibraryShelf("Downloaded", local, { it.first().mediaKey }, if (layout == LayoutClass.TABLET) 106.dp else 92.dp,
+                    emptyList(), entryShelf = resume.isEmpty() && saved.isEmpty()) { group ->
+                    val d = group.first()
+                    val show = d.kind == "EPISODE"
+                    JaskPosterCard(if (show) d.seriesTitle ?: d.title else d.title, d.posterUrl, PosterFacts(),
+                        subtitle = if (show) "${group.size} episode" + (if (group.size == 1) "" else "s") else "",
+                        focusKey = "downloaded:${d.mediaKey}") { onOpenDownload(d) }
+                }
+            }
+        }
+
         item(key = "owned-controls", span = { GridItemSpan(maxLineSpan) }) {
             LibraryControls(ownedType, { ownedType = it }, ownedSort, { ownedSort = it }, entry = resume.isEmpty() && saved.isEmpty())
         }
@@ -337,7 +369,7 @@ private fun <T> LibraryShelf(title: String, entries: List<T>, entryKey: (T) -> S
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
             JaskSectionTitle(title)
             var showOptions by remember { mutableStateOf(false) }
-            Box {
+            if (options.isNotEmpty()) Box {
                 JaskGlassCircle(Icons.Filled.Tune, "$title options", size = 34.dp) { showOptions = true }
                 JaskMenu(showOptions, { showOptions = false }, options)
             }

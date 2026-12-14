@@ -25,6 +25,7 @@ import app.opentv.ui.LayoutClass
 import app.opentv.ui.LocalLayoutClass
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material.icons.Icons
@@ -166,15 +167,25 @@ fun SeriesScreen(
         val serverTmdb = remember(serverTitles) { serverTitles.mapNotNull { it.tmdbId }.toSet() }
         LaunchedEffect(Unit) { ServerMediaLibrary.refresh() }
         val openTitle = rememberHomeOpener { title -> viewModel.openHomeShow(title)?.let(onOpenSeries) }
-        val homeFeed = rememberHomeFeed(home, openTitle)
+        val browse = rememberBrowseFilter(movies = false, serverTitles, {}, onOpenSeries)
+        val homeFeed = rememberHomeFeed(home, openTitle, afterHero = { browse.bar(this) })
         if (query.isNotBlank()) {
             JaskSearchResults(hits, stringResource(R.string.jask_no_matches, query.trim()), openTitle)
             return
         }
-        val header: (androidx.compose.foundation.lazy.grid.LazyGridScope.(Int) -> Unit)? = if (homeFeed != null || serverTitles.isNotEmpty()) { columns ->
-            homeFeed?.invoke(this, columns)
-            serverMediaShelf(serverTitles, columns, {}, onOpenSeries)
-        } else null
+        val header: (androidx.compose.foundation.lazy.grid.LazyGridScope.(Int) -> Unit)? = when {
+            browse.active -> { _ ->
+                item(key = "browse-top", span = { androidx.compose.foundation.lazy.grid.GridItemSpan(maxLineSpan) }) {
+                    androidx.compose.foundation.layout.Spacer(Modifier.statusBarsPadding().height(64.dp))
+                }
+                browse.bar(this); browse.grid(this)
+            }
+            homeFeed != null || serverTitles.isNotEmpty() -> { columns ->
+                homeFeed?.invoke(this, columns)
+                serverMediaShelf(serverTitles, columns, {}, onOpenSeries)
+            }
+            else -> null
+        }
         // The home is its shelves only (no "All shows" grid under them): the full catalogue query isn't run at all.
         val pages = if (header != null) androidx.compose.runtime.remember { kotlinx.coroutines.flow.flowOf(androidx.paging.PagingData.empty<app.opentv.ui.VodViewModel.ShowCard>()) }
             .collectAsLazyPagingItems() else viewModel.seriesPages.collectAsLazyPagingItems()

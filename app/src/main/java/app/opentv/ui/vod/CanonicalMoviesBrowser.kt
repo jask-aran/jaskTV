@@ -90,11 +90,20 @@ private fun CanonicalMoviesContent(vm: VodViewModel, onOpen: (Movie) -> Unit,
         val serverTmdb = remember(serverTitles) { serverTitles.mapNotNull { it.tmdbId }.toSet() }
         LaunchedEffect(Unit) { ServerMediaLibrary.refresh() }
         val openTitle = rememberHomeOpener { title -> vm.openHomeMovie(title)?.let(onOpen) }
-        val homeFeed = rememberHomeFeed(home, openTitle)
-        val header: (androidx.compose.foundation.lazy.grid.LazyGridScope.(Int) -> Unit)? = if ((homeFeed != null || serverTitles.isNotEmpty()) && shell && query.isBlank()) { columns ->
-            homeFeed?.invoke(this, columns)
-            serverMediaShelf(serverTitles, columns, onOpen, {})
-        } else null
+        val browse = rememberBrowseFilter(movies = true, serverTitles, onOpen, {})
+        val homeFeed = rememberHomeFeed(home, openTitle, afterHero = { browse.bar(this) })
+        val header: (androidx.compose.foundation.lazy.grid.LazyGridScope.(Int) -> Unit)? = when {
+            !shell || query.isNotBlank() -> null
+            browse.active -> { _ ->
+                item(key = "browse-top", span = { androidx.compose.foundation.lazy.grid.GridItemSpan(maxLineSpan) }) { Spacer(Modifier.statusBarsPadding().height(64.dp)) }
+                browse.bar(this); browse.grid(this)
+            }
+            homeFeed != null || serverTitles.isNotEmpty() -> { columns ->
+                homeFeed?.invoke(this, columns)
+                serverMediaShelf(serverTitles, columns, onOpen, {})
+            }
+            else -> null
+        }
         val hits by vm.movieSearch.collectAsState()
         if (shell && query.isNotBlank()) {
             JaskSearchResults(hits, stringResource(R.string.jask_no_matches, query.trim()), openTitle)

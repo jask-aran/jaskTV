@@ -57,6 +57,12 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.opentv.ui.SharedMediaCard
+import app.opentv.ui.SharedBrowse
+import app.opentv.ui.SharedBrowseBar
+import app.opentv.ui.SharedBrowseEmpty
+import app.opentv.ui.SharedHave
+import app.opentv.ui.SharedSortable
+import app.opentv.ui.sortedFor
 import app.opentv.ui.SharedMediaHome
 import app.opentv.ui.SharedMediaHomeScreen
 import app.opentv.ui.LayoutClass
@@ -84,7 +90,7 @@ enum class Destination(val label: String, val icon: ImageVector) {
 
 /** The jaskTV desktop app: sidebar, ambient waves background, Movies/Shows homes, search and media pages. */
 @Composable
-fun JaskDesktopApp(onPlay: (url: String, title: String) -> Unit, start: Destination = Destination.MOVIES) {
+fun JaskDesktopApp(onPlay: (url: String, title: String) -> Unit, start: Destination = Destination.MOVIES, startHave: SharedHave = SharedHave.ALL) {
     var destination by remember { mutableStateOf(start) }
     var query by remember { mutableStateOf("") }
     var open by remember { mutableStateOf<Title?>(null) }
@@ -98,8 +104,8 @@ fun JaskDesktopApp(onPlay: (url: String, title: String) -> Unit, start: Destinat
                 when {
                     title != null -> MediaPage(title, onBack = { open = null }, onArt = { art = it }, onPlay = onPlay)
                     query.isNotBlank() -> SearchResults(query, onOpen = { open = it }, onArt = { art = it })
-                    destination == Destination.MOVIES -> HomeScreen("movies", { DesktopCatalogue.movies() }, { open = it }, { art = it })
-                    destination == Destination.SHOWS -> HomeScreen("shows", { DesktopCatalogue.shows() }, { open = it }, { art = it })
+                    destination == Destination.MOVIES -> HomeScreen("movies", { DesktopCatalogue.movies() }, { open = it }, { art = it }, startHave)
+                    destination == Destination.SHOWS -> HomeScreen("shows", { DesktopCatalogue.shows() }, { open = it }, { art = it }, startHave)
                     destination == Destination.LIBRARY -> LibraryScreen(onOpen = { open = it }, onArt = { art = it })
                     else -> Placeholder("Live TV comes next on desktop.")
                 }
@@ -161,7 +167,7 @@ private fun Sidebar(current: Destination, query: String, onQuery: (String) -> Un
 // ---- Movies / Shows home --------------------------------------------------------------------
 
 @Composable
-private fun HomeScreen(key: String, load: suspend () -> Home, onOpen: (Title) -> Unit, onArt: (String?) -> Unit) {
+private fun HomeScreen(key: String, load: suspend () -> Home, onOpen: (Title) -> Unit, onArt: (String?) -> Unit, startHave: SharedHave = SharedHave.ALL) {
     var home by remember(key) { mutableStateOf<Home?>(null) }
     var error by remember(key) { mutableStateOf<String?>(null) }
     LaunchedEffect(key) { runCatching { load() }.onSuccess { home = it }.onFailure { error = it.message ?: it.toString(); it.printStackTrace() } }
@@ -178,9 +184,27 @@ private fun HomeScreen(key: String, load: suspend () -> Home, onOpen: (Title) ->
             all = h.all.map { it.shared() },
         )
     }
-    SharedMediaHomeScreen(shared, wash = { Canvas },
-        onOpen = { originals[it.key]?.let(onOpen) },
-        onFeaturedChange = { onArt(it.backdrop ?: it.poster) })
+    var browse by remember(key) { mutableStateOf(SharedBrowse(startHave)) }
+    var owned by remember(key) { mutableStateOf<List<Pair<Title, Long>>>(emptyList()) }
+    LaunchedEffect(key) { owned = withContext(Dispatchers.IO) { ServerMedia.titles() }.filter { it.first.isShow == (key == "shows") } }
+    val counts = mapOf(SharedHave.SERVER to owned.size, SharedHave.DOWNLOADED to null)
+    val bar: androidx.compose.foundation.lazy.grid.LazyGridScope.() -> Unit = {
+        item(key = "browse-bar", span = { GridItemSpan(maxLineSpan) }) { SharedBrowseBar(browse, counts, { browse = it }) }
+    }
+    if (!browse.active) {
+        SharedMediaHomeScreen(shared, wash = { Canvas },
+            onOpen = { originals[it.key]?.let(onOpen) },
+            onFeaturedChange = { onArt(it.backdrop ?: it.poster) }, afterHero = bar)
+        return
+    }
+    val list = remember(owned, browse) { owned.map { (t, added) -> SharedSortable(t, t.title, t.year, t.rating, added) }.sortedFor(browse.sort) }
+    LaunchedEffect(list.firstOrNull()?.key) { list.firstOrNull()?.let { onArt(it.backdrop ?: it.poster) } }
+    LazyVerticalGrid(GridCells.Adaptive(150.dp), Modifier.fillMaxSize(), contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 28.dp, bottom = 48.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        bar()
+        if (list.isEmpty()) item(span = { GridItemSpan(maxLineSpan) }) { SharedBrowseEmpty("Nothing here yet.") }
+        items(list, key = { it.key }) { t -> PosterCard(t) { onOpen(t) } }
+    }
 }
 
 @Composable

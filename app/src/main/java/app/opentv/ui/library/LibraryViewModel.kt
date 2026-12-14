@@ -119,6 +119,14 @@ class LibraryViewModel(app: Application) : AndroidViewModel(app) {
     suspend fun movieRow(id: Long): Movie? = db.movies().byId(id) ?: ServerMediaLibrary.movieById(id)
     suspend fun seriesRow(id: Long): Series? = db.series().byId(id) ?: ServerMediaLibrary.seriesById(id)
 
+    /** The film or show a finished download belongs to ("movie:12" or "ep:34"), to open its page. */
+    suspend fun downloadTarget(d: app.opentv.data.model.Download): Any? = when {
+        d.mediaKey.startsWith("movie:") -> d.mediaKey.removePrefix("movie:").toLongOrNull()?.let { movieRow(it) }
+        d.mediaKey.startsWith("ep:") -> d.mediaKey.removePrefix("ep:").toLongOrNull()?.let { db.episodes().byId(it) }
+            ?.let { e -> db.series().byProviderId(e.sourceId, e.seriesId) }
+        else -> null
+    }
+
     private suspend fun canonicalMovie(raw: Movie): CanonicalMovie? {
         val dao = db.canonicalMovies()
         val link = dao.match(raw.sourceId, raw.streamId) ?: return null

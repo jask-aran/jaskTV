@@ -16,12 +16,12 @@ import kotlin.system.exitProcess
 fun main(args: Array<String>) {
     val dir = File(args.getOrNull(0) ?: "build/shots").apply { mkdirs() }
     val only = args.getOrNull(1).orEmpty().split(',').map { it.trim() }.filter { it.isNotEmpty() }
-    val screens = listOf(Destination.MOVIES, Destination.SHOWS, Destination.LIBRARY)
-        .map { "desktop-" + it.name.lowercase() to it }
-        .filter { (name, _) -> only.isEmpty() || only.any { it in name } }
-    for ((name, destination) in screens) {
+    val screens = (listOf(Destination.MOVIES, Destination.SHOWS, Destination.LIBRARY).map { Triple("desktop-" + it.name.lowercase(), it, app.opentv.ui.SharedHave.ALL) } +
+        listOf(Destination.MOVIES, Destination.SHOWS).map { Triple("desktop-" + it.name.lowercase() + "-server", it, app.opentv.ui.SharedHave.SERVER) })
+        .filter { (name, _, _) -> only.isEmpty() || only.any { it in name } }
+    for ((name, destination, have) in screens) {
         // The main window's default size (Main.kt), at 1x.
-        ImageComposeScene(1440, 900, Density(1f)) { JaskDesktopApp(onPlay = { _, _ -> }, start = destination) }.use { scene ->
+        ImageComposeScene(1440, 900, Density(1f)) { JaskDesktopApp(onPlay = { _, _ -> }, start = destination, startHave = have) }.use { scene ->
             // Catalogue loads and artwork arrive asynchronously: keep drawing frames until they have landed.
             val start = System.nanoTime()
             var image = scene.render(0)

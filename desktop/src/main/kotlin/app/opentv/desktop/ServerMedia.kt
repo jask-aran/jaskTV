@@ -33,7 +33,7 @@ object ServerMedia {
             http.newCall(Request.Builder().url("$BASE/media").build()).execute().use { r -> Json.parseToJsonElement(r.body!!.string()).jsonObject["files"]!!.jsonArray.map { parse(it.jsonObject) } }
         }.getOrElse { System.err.println("ServerMedia: $it"); return emptyList() }
         fun url(f: File) = "$BASE/media/${f.id}/" + URLEncoder.encode(f.filename ?: "video.mkv", "UTF-8").replace("+", "%20")
-        return files.groupBy { if (it.kind == "episode") "show:" + (it.tmdb?.toString() ?: it.guess_title.lowercase()) else "own:" + it.id }
+        return files.groupBy { if (it.kind == "episode") "show:" + (it.tmdb?.toString() ?: it.guess_title.lowercase()) else "own:" + (it.tmdb?.toString() ?: it.id) }
             .map { (key, group) ->
                 val f = group.first()
                 val show = f.kind == "episode"

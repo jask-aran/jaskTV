@@ -54,7 +54,8 @@ private fun HomeTitle.sharedCard() = SharedMediaCard(key, title, poster, backdro
     rank, network, networkLogo, status, quality, available, comingSoon)
 
 @Composable
-internal fun rememberHomeFeed(home: CatalogueHome?, onOpen: (HomeTitle) -> Unit): (LazyGridScope.(Int) -> Unit)? {
+internal fun rememberHomeFeed(home: CatalogueHome?, onOpen: (HomeTitle) -> Unit,
+    afterHero: (LazyGridScope.() -> Unit)? = null): (LazyGridScope.(Int) -> Unit)? {
     if (home == null) return null
     val ambient = LocalJaskAmbient.current
     val viewportHeight = LocalConfiguration.current.screenHeightDp.dp
@@ -75,7 +76,7 @@ internal fun rememberHomeFeed(home: CatalogueHome?, onOpen: (HomeTitle) -> Unit)
                 JaskPosterCard(title.title, title.poster, title.facts(), onClick = open)
             },
             badges = { card, center -> HomeBadges(originals.getValue(card.key), center) },
-            headerSpace = { Spacer(Modifier.statusBarsPadding().height(64.dp)) })
+            headerSpace = { Spacer(Modifier.statusBarsPadding().height(64.dp)) }, afterHero = afterHero)
     }
 }
 
