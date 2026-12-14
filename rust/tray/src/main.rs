@@ -143,20 +143,19 @@ mod win {
         let menu = Menu::new();
         let headline = MenuItem::new("Checking…", false, None);
         let details: Vec<MenuItem> = (0..5).map(|_| MenuItem::new("", false, None)).collect();
-        let page = MenuItem::new("Open status page", true, None);
-        let panel = MenuItem::new("Open Control Panel", !core.panel.is_empty(), None);
+        let page = MenuItem::new("Server dashboard", true, None);
+        let panel = MenuItem::new("Account dashboard", !core.panel.is_empty(), None);
         let refresh = MenuItem::new("Refresh lists now", true, None);
         let r_prowlarr = MenuItem::new("Restart Prowlarr", true, None);
         let r_torr = MenuItem::new("Restart TorrServer", true, None);
         let log = MenuItem::new("Open log", true, None);
         let folder = MenuItem::new("Open folder", true, None);
         let login = CheckMenuItem::new("Start at login", true, autostart(), None);
-        let close = MenuItem::new("Close tray (core keeps running)", true, None);
+        let close = MenuItem::new("Close tray (the server keeps running)", true, None);
         let _ = menu.append(&headline);
         for d in &details { let _ = menu.append(d); }
-        let _ = menu.append_items(&[&PredefinedMenuItem::separator(), &page, &panel, &PredefinedMenuItem::separator(), &refresh, &r_prowlarr, &r_torr,
-            &PredefinedMenuItem::separator(), &log, &folder, &login, &close]);
-        let tray = TrayIconBuilder::new().with_menu(Box::new(menu)).with_tooltip("jasktv-core").with_icon(icon(Health::Down)).build().expect("tray icon");
+        let _ = menu.append_items(&[&PredefinedMenuItem::separator(), &page, &panel, &PredefinedMenuItem::separator(), &log, &folder, &login, &close]);
+        let tray = TrayIconBuilder::new().with_menu(Box::new(menu)).with_tooltip("jaskTV server").with_icon(icon(Health::Down)).build().expect("tray icon");
 
         let mut shown: Option<Health> = None;
         let mut checked = Instant::now() - Duration::from_secs(60);

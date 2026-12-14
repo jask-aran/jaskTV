@@ -47,6 +47,8 @@ pub struct Media {
     path: PathBuf,
     state: Mutex<State>,
     scanning: AtomicBool,
+    /// Asked to scan while one ran: one more pass after it, so a folder added mid-scan isn't missed.
+    again: AtomicBool,
     progress: Mutex<String>,
 }
 
@@ -150,7 +152,7 @@ impl Media {
     pub fn new(dir: &Path) -> Self {
         let path = dir.join("media.json");
         let state = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-        Media { path, state: Mutex::new(state), scanning: AtomicBool::new(false), progress: Mutex::new(String::new()) }
+        Media { path, state: Mutex::new(state), scanning: AtomicBool::new(false), again: AtomicBool::new(false), progress: Mutex::new(String::new()) }
     }
 
     fn save(&self, s: &State) {
@@ -203,7 +205,16 @@ impl Media {
 
     /// Looks through every folder for new, changed and removed files, then matches the new ones to TMDB.
     pub fn scan(&self, tmdb: &dyn Fn(&str, &str) -> Option<Value>) {
-        if self.scanning.swap(true, Ordering::SeqCst) { return; }
+        if self.scanning.swap(true, Ordering::SeqCst) { self.again.store(true, Ordering::SeqCst); return; }
+        loop {
+            self.again.store(false, Ordering::SeqCst);
+            self.scan_once(tmdb);
+            if !self.again.load(Ordering::SeqCst) { break; }
+        }
+        self.scanning.store(false, Ordering::SeqCst);
+    }
+
+    fn scan_once(&self, tmdb: &dyn Fn(&str, &str) -> Option<Value>) {
         *self.progress.lock().unwrap() = "Looking through folders…".into();
         let folders = self.folders();
         let mut found: Vec<(PathBuf, u64, PathBuf, bool)> = Vec::new();
@@ -242,7 +253,6 @@ impl Media {
         self.save(&s);
         drop(s);
         *self.progress.lock().unwrap() = String::new();
-        self.scanning.store(false, Ordering::SeqCst);
     }
 
     /// Sets a file's match by hand (a TMDB id and kind); for an episode, every file of the same guessed show follows.

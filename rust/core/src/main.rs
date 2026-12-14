@@ -67,6 +67,9 @@ pub struct Config {
     pub library_dir: String,
 }
 
+/// The startup script: runs the server, and again when an update asked for a restart (restart.flag).
+pub const RUN_CORE_CMD: &str = "@echo off\r\ncd /d \"%~dp0\"\r\n:run\r\njasktv-core.exe 1>> core.log 2>&1\r\nif exist restart.flag (del restart.flag & goto run)\r\n";
+
 pub fn base_dir() -> std::path::PathBuf {
     std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())).unwrap_or_else(|| ".".into())
 }
@@ -111,7 +114,7 @@ fn fail(message: &str) -> ! {
     std::process::exit(1)
 }
 
-struct Core { shared: Arc<shared::Shared>, guides: Arc<guides::Guides>, status_now: std::sync::atomic::AtomicBool, search: Search, link: Arc<Link>, provider: Arc<provider::Provider>, matcher: Arc<matcher::Matcher>, services: Arc<services::Services>, lan: Arc<lanpeer::LanPeer>, images: Arc<images::Images>, meta: meta::Meta, library: Option<Arc<library::Library>>, media: Option<Arc<media::Media>> }
+struct Core { account_panel: String, shared: Arc<shared::Shared>, guides: Arc<guides::Guides>, status_now: std::sync::atomic::AtomicBool, search: Search, link: Arc<Link>, provider: Arc<provider::Provider>, matcher: Arc<matcher::Matcher>, services: Arc<services::Services>, lan: Arc<lanpeer::LanPeer>, images: Arc<images::Images>, meta: meta::Meta, library: Option<Arc<library::Library>>, media: Option<Arc<media::Media>> }
 
 /// Windows hands a program's open handles to the programs it starts. Core's output is usually core.log, and services
 /// started with it kept the file open after core stopped, so the next core couldn't write it and failed to start.
@@ -243,7 +246,8 @@ fn main() {
         if cfg.library_dir.is_empty() { base_dir().join("library") } else { cfg.library_dir.clone().into() })));
     if let Some(l) = &library { eprintln!("  library: {}", l.dir().display()); }
     let media = library.as_ref().map(|l| Arc::new(media::Media::new(l.dir())));
-    let core = Arc::new(Core { shared, guides, status_now: std::sync::atomic::AtomicBool::new(false), search: Search::new(cfg, services.clone()), link, provider, matcher, services, lan, images, meta: meta::Meta::new(base_dir().join("cache").join("meta")), library, media });
+    let account_panel = if cfg.account_server.is_empty() { String::new() } else { format!("{}/panel/", cfg.account_server.trim_end_matches('/')) };
+    let core = Arc::new(Core { account_panel, shared, guides, status_now: std::sync::atomic::AtomicBool::new(false), search: Search::new(cfg, services.clone()), link, provider, matcher, services, lan, images, meta: meta::Meta::new(base_dir().join("cache").join("meta")), library, media });
     if let Some(l) = core.library.clone() { std::thread::spawn(move || l.run()); }
     // Your own media: scanned at start and every half hour (new files appear on their own).
     { let core = core.clone(); std::thread::spawn(move || loop { core.scan_media(); std::thread::sleep(Duration::from_secs(1800)); }); }
@@ -315,7 +319,9 @@ impl Core {
         let local = request.remote_addr().is_some_and(|a| a.ip().is_loopback());
         let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
         let response = match (parts.as_slice(), authorised) {
-            ([""], _) if !authorised => html(self.setup_page()),
+            // The server's address is its dashboard (on this machine, or with the secret); elsewhere, sign-in and status.
+            ([""], _) if authorised || local => html(self.shell("overview", query.get("note").map(String::as_str).unwrap_or(""), &self.overview_page())),
+            ([""], _) => html(self.setup_page()),
             (["health"], _) => json_response(self.health(authorised)),
             (["admin", rest @ ..], _) if authorised || local => {
                 let rest: Vec<&str> = rest.to_vec();
@@ -339,6 +345,25 @@ impl Core {
                     Response::from_string("").with_status_code(303).with_header(header("Location", &back))
                 } else {
                     let note = query.get("note").map(String::as_str).unwrap_or("");
+                    match (rest.as_slice(), &self.media) {
+                        (["library.json"], Some(m)) => {
+                            let _ = request.respond(json_response(json!({ "files": m.list_full(), "folders": m.folders(), "status": m.status() })));
+                            return;
+                        }
+                        (["search"], _) => {
+                            // TMDB candidates for identifying a title by hand: id, title, year, poster.
+                            let kind = if query.get("kind").map(String::as_str) == Some("tv") { "tv" } else { "movie" };
+                            let q = format!("query={}", search::enc(query.get("q").map(String::as_str).unwrap_or("")));
+                            let found: Value = self.meta.tmdb(&format!("search/{kind}"), &q, &self.tmdb_key()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+                            let list: Vec<Value> = found["results"].as_array().cloned().unwrap_or_default().iter().take(18).map(|v| json!({
+                                "id": v["id"], "title": v["title"].as_str().or(v["name"].as_str()),
+                                "year": v["release_date"].as_str().or(v["first_air_date"].as_str()).and_then(|d| d.get(..4)),
+                                "poster": v["poster_path"].as_str().map(|p| format!("https://image.tmdb.org/t/p/w185{p}")) })).collect();
+                            let _ = request.respond(json_response(Value::Array(list)));
+                            return;
+                        }
+                        _ => {}
+                    }
                     html(match rest.as_slice() {
                         ["library"] => self.shell("library", note, &self.admin_page()),
                         ["downloads"] => self.shell("downloads", note, &self.downloads_page()),
@@ -542,58 +567,12 @@ impl Core {
     /// The server's own page for your media: folders (films or shows), scanning, and every title with its TMDB
     /// match; a wrong or missing match is fixed by pasting a TMDB id or address. Opens from this machine without
     /// the secret (the tray's "Open"), from elsewhere only with it.
+    /// Your library, like Plex's: a poster grid of films and shows (unidentified ones flagged), each opening its
+    /// details with its files and a TMDB search to identify it; folders and scanning above. Drawn in the browser
+    /// from admin/library.json.
     fn admin_page(&self) -> String {
-        let Some(m) = &self.media else { return "<p>This server has no library.</p>".into() };
-        let st = m.status();
-        let files = m.list_full();
-        let e = |t: &str| escape(t);
-        let mut out = String::new();
-        if self.tmdb_key().is_empty() { out += "<p class=warn>No TMDB key yet: set one in jaskTV on any device (Settings → TMDB); it syncs here. Until then nothing is matched.</p>"; }
-        out += "<h2>Folders</h2><table>";
-        for f in m.folders() {
-            let n = files.iter().filter(|x| x.path.starts_with(&f.path)).count();
-            out += &format!("<tr><td><code>{}</code></td><td>{}</td><td class=dim>{n} files</td><td><form method=post action=admin/folder/remove><input type=hidden name=back value=library>\
-                <input type=hidden name=path value=\"{}\"><button>Remove</button></form></td></tr>", e(&f.path), if f.kind == "shows" { "Shows" } else { "Films" }, e(&f.path));
-        }
-        out += "</table><form method=post action=admin/folder class=row><input type=hidden name=back value=library><input name=path placeholder='E:\\Movies' required size=34>\
-            <select name=kind><option value=movies>Films</option><option value=shows>Shows</option></select><button>Add folder</button></form>";
-        out += &format!("<form method=post action=admin/scan class=row><input type=hidden name=back value=library><button>Scan now</button> <span class=dim>{} files, {} matched{}{}</span></form>",
-            st["files"], st["matched"], if st["scanning"].as_bool() == Some(true) { " · " } else { "" }, e(st["progress"].as_str().unwrap_or("")));
-        // Titles: films one row each, shows one row per show (with how many episodes).
-        let fix = |id: &str, kind: &str| format!("<form method=post action=admin/match class=fix><input type=hidden name=back value=library><input type=hidden name=id value={id}>\
-            <input type=hidden name=kind value={kind}><input name=tmdb placeholder='TMDB id or address' size=22><button>Fix</button></form>");
-        let row = |f: &media::MediaFile, label: String, extra: String| {
-            let poster = f.poster.as_deref().map(|p| format!("<img src=\"{}\" loading=lazy>", e(&p.replace("/w342/", "/w92/")))).unwrap_or_else(|| "<div class=noimg></div>".into());
-            let matched = match (&f.title, f.tmdb) {
-                (Some(t), Some(id)) => format!("<b>{}</b>{} <a class=dim href=\"https://www.themoviedb.org/{}/{id}\" target=_blank>TMDB {id}</a>{}",
-                    e(t), f.year.map(|y| format!(" ({y})")).unwrap_or_default(), if f.kind == "episode" { "tv" } else { "movie" }, if f.manual { " <span class=dim>· set by hand</span>" } else { "" }),
-                _ => "<span class=warn>Not matched</span>".into(),
-            };
-            format!("<tr><td>{poster}</td><td>{matched}<div class=dim>{label}</div>{extra}</td><td>{}</td></tr>", fix(&f.id, &f.kind))
-        };
-        let mut films: Vec<&media::MediaFile> = files.iter().filter(|f| f.kind == "movie").collect();
-        films.sort_by_key(|f| (f.tmdb.is_some(), f.title.clone().unwrap_or_else(|| f.guess_title.clone()).to_lowercase()));
-        out += &format!("<h2>Films · {}</h2><table class=titles>", films.len());
-        for f in films {
-            let name = std::path::Path::new(&f.path).file_name().and_then(|n| n.to_str()).unwrap_or("");
-            out += &row(f, format!("{} · {:.1} GB", e(name), f.size as f64 / 1e9), String::new());
-        }
-        out += "</table>";
-        let mut shows: Vec<(String, Vec<&media::MediaFile>)> = Vec::new();
-        for f in files.iter().filter(|f| f.kind == "episode") {
-            match shows.iter_mut().find(|(k, _)| *k == f.guess_title) { Some((_, v)) => v.push(f), None => shows.push((f.guess_title.clone(), vec![f])) }
-        }
-        shows.sort_by_key(|(k, v)| (v[0].tmdb.is_some(), k.to_lowercase()));
-        out += &format!("<h2>Shows · {}</h2><table class=titles>", shows.len());
-        for (k, v) in &shows {
-            let seasons: std::collections::BTreeSet<i32> = v.iter().filter_map(|f| f.season).collect();
-            let label = format!("Folder “{}” · {} episodes · season{} {}", e(k), v.len(), if seasons.len() == 1 { "" } else { "s" },
-                seasons.iter().map(i32::to_string).collect::<Vec<_>>().join(", "));
-            out += &row(v[0], label, String::new());
-        }
-        out += "</table>";
-        if st["scanning"].as_bool() == Some(true) { out += "<script>setTimeout(()=>location.replace('library'),3000)</script>"; }
-        out
+        let warn = if self.tmdb_key().is_empty() { "<p class=warn>No TMDB key yet: set one in jaskTV on any device (Settings → TMDB); it syncs here.</p>" } else { "" };
+        format!("{warn}{}", include_str!("library_page.html"))
     }
 
     /// The server's pages share one frame: a header with the pages, and a note from the last action.
@@ -612,46 +591,68 @@ impl Core {
             header{{display:flex;align-items:center;gap:18px;margin-bottom:14px;flex-wrap:wrap}}.tab{{text-decoration:none;color:#a19d97;padding:6px 12px;border-radius:999px}}\
             .tab.on{{background:#2b2a27;color:#fff}}.cards{{display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:10px}}\
             .card{{background:#1d1c1a;border:1px solid #2a2927;border-radius:12px;padding:12px 14px}}.card b{{display:block;font-size:20px;margin-top:2px}}\
-            progress{{width:100%;accent-color:#ddd}}</style><header><h1>jaskTV server</h1><nav>{nav}</nav></header>{note}{body}",
-            if page == "overview" { "./" } else { "../" })
+            progress{{width:100%;accent-color:#ddd}}</style><header><h1>jaskTV server</h1><nav>{nav}</nav>{}</header>{note}{body}",
+            if page == "overview" { "./" } else { "../" },
+            if self.account_panel.is_empty() { String::new() } else { format!("<a class=tab style=margin-left:auto href=\"{}\" target=_blank>Account dashboard ↗</a>", escape(&self.account_panel)) })
     }
 
+    /// Everything this server knows and does, and nothing that's a device's job (playlist catalogues matched to TMDB
+    /// belong to devices): the account it's on, the library it shares, the devices it sees, the settings it has from
+    /// them, the services it runs, and its caches.
     fn overview_page(&self) -> String {
         let h = self.health(true);
         let e = |t: &str| escape(t);
+        let mut out = String::new();
+        // Not signed in: the sign-in (QR and code) comes first, it's the one thing to do.
+        if matches!(self.link.status(), Status::Pairing { .. }) {
+            let page = self.setup_page();
+            if let Some(i) = page.find("<h2>") { out += &page[i..]; }
+        }
+        let on = |b: bool, yes: &str, no: &str| if b { format!("<span class=ok>● {yes}</span>") } else { format!("<span class=warn>● {no}</span>") };
         let account = match self.link.status() {
-            Status::SignedIn { email } => format!("<span class=ok>Signed in</span><div class=dim>{}</div>", e(&email)),
-            Status::Pairing { .. } => "<span class=warn>Waiting to be signed in</span><div class=dim><a href=/>Sign in</a></div>".into(),
-            Status::Waiting(m) => format!("<span class=warn>{}</span>", e(&m)),
-            Status::Standalone => "<span class=dim>Not on an account</span>".into(),
+            Status::SignedIn { email } => format!("{}<div class=dim>{} · syncs settings and lets your devices find this server</div>", on(true, "Signed in", ""), e(&email)),
+            Status::Pairing { .. } => format!("{}<div class=dim>See above</div>", on(false, "", "Not signed in")),
+            Status::Waiting(m) => on(false, "", &e(&m)),
+            Status::Standalone => "<span class=dim>Not on a jaskTV account: devices reach it by its address</span>".into(),
         };
         let media = self.media.as_ref().map(|m| m.status()).unwrap_or_default();
         let downloads = self.library.as_ref().map(|l| l.list()).unwrap_or_default();
         let queue = downloads["items"].as_array().map(|a| a.iter().filter(|i| i["state"] != "done").count()).unwrap_or(0);
-        let free = downloads["free"].as_u64().map(|f| format!("{:.0} GB free", f as f64 / 1e9)).unwrap_or_default();
-        let services = h["services"].as_object().map(|o| o.iter().map(|(k, v)| format!("{k} {}", if v["running"] == true { "<span class=ok>●</span>" } else { "<span class=warn>●</span>" })).collect::<Vec<_>>().join(" · ")).unwrap_or_default();
-        let card = |t: &str, v: String| format!("<div class=card><span class=dim>{t}</span><b>{v}</b></div>");
-        let mut out = String::from("<div class=cards>");
-        out += &format!("<div class=card><span class=dim>Account</span><div>{account}</div></div>");
-        out += &card("Your library", format!("{} files<div class=dim>{} matched · <a href=admin/library>manage</a></div>", media["files"], media["matched"]));
-        out += &card("Downloads", format!("{queue} in progress<div class=dim>{free} · <a href=admin/downloads>see all</a></div>"));
-        out += &card("Playlists", format!("{}<div class=dim>TMDB key {}</div>", h["synced"]["playlists"], if h["synced"]["tmdbKey"] == true { "set" } else { "missing" }));
-        out += &card("Matching", format!("{}<div class=dim>films matched to TMDB</div>", h["matching"]["films_matched"]));
-        out += &format!("<div class=card><span class=dim>Services</span><div>{services}</div><div class=dim><a href=admin/services>manage</a></div></div>");
+        let kept = downloads["items"].as_array().map(|a| a.iter().filter(|i| i["state"] == "done").count()).unwrap_or(0);
+        let devices = self.lan.linked();
+        let settings: Vec<String> = self.link.synced(|s| s.settings.keys().cloned().collect());
+        let size = |p: std::path::PathBuf| { fn walk(p: &std::path::Path, n: &mut u64, depth: u8) {
+            if depth > 6 { return; } let Ok(rd) = std::fs::read_dir(p) else { return };
+            for e in rd.flatten() { match e.metadata() { Ok(m) if m.is_dir() => walk(&e.path(), n, depth + 1), Ok(m) => *n += m.len(), _ => {} } } }
+            let mut n = 0; walk(&p, &mut n, 0); format!("{:.1} GB", n as f64 / 1e9) };
+        let svc = |k: &str, what: &str| { let v = &h["services"][k]; format!("<tr><td><b>{what}</b> <span class=dim>{k} {}</span></td><td>{}</td></tr>", e(v["version"].as_str().unwrap_or("")), on(v["running"] == true, "Running", "Stopped")) };
+        let card = |t: &str, v: String| format!("<div class=card><span class=dim>{t}</span><div style=margin-top:4px>{v}</div></div>");
+        out += "<div class=cards>";
+        out += &card("jaskTV account", account);
+        out += &card("Library it shares", format!("<b>{}</b><div class=dim>files, {} identified · <a href=admin/library>open</a></div>", media["files"], media["matched"]));
+        out += &card("Kept for devices", format!("<b>{kept}</b><div class=dim>{queue} downloading · {} · <a href=admin/downloads>open</a></div>",
+            downloads["free"].as_u64().map(|f| format!("{:.0} GB free", f as f64 / 1e9)).unwrap_or_default()));
+        out += &card("Devices it sees", if devices.is_empty() { "<span class=dim>None on this network right now</span>".into() } else { devices.iter().map(|d| format!("<div>{}</div>", e(d))).collect::<String>() });
         out += "</div>";
+        out += "<h2>What it runs</h2><table>";
+        out += &svc("torrserver", "Torrent streaming");
+        out += &svc("prowlarr", "Torrent search");
+        out += &format!("<tr><td><b>Matching</b> <span class=dim>titles to TMDB for your devices, shared through the account</span></td><td>{}</td></tr>",
+            on(h["matching"].is_object(), "Running", "Off"));
+        out += &format!("<tr><td><b>Library</b> <span class=dim>scans {} folders every 30 minutes</span></td><td>{}</td></tr>",
+            media["folders"].as_array().map(|a| a.len()).unwrap_or(0), on(true, "Running", ""));
+        out += "</table><p class=dim><a href=admin/services>Manage services</a></p>";
+        out += &format!("<h2>Caches</h2><table><tr><td>Posters and backdrops</td><td>{}</td></tr><tr><td>Title details (TMDB, scores)</td><td>{}</td></tr><tr><td>Playlist lists for devices</td><td>{}</td></tr><tr><td>Torrent data</td><td>{}</td></tr></table>",
+            size(base_dir().join("cache").join("images")), size(base_dir().join("cache").join("meta")), size(base_dir().join("cache").join("provider")), size(base_dir().join("services").join("torrserver")));
+        out += &format!("<h2>Settings from your devices</h2><p>{}</p><p class=dim>Synced through the account; values (keys and passwords) aren't shown.</p>",
+            if settings.is_empty() { "<span class=dim>None yet</span>".into() } else { settings.iter().map(|k| format!("<code>{}</code>", e(k))).collect::<Vec<_>>().join(" · ") });
         // Updating: the build staged beside the server, one click.
         out += &format!("<h2>Version</h2><p>This server runs <b>{}</b>.</p>", env!("CARGO_PKG_VERSION"));
         match update::staged_version() {
-            Some(v) => {
-                let when = std::fs::metadata(update::staged()).and_then(|m| m.modified()).ok()
-                    .and_then(|t| t.elapsed().ok()).map(|d| format!(", built {} min ago", d.as_secs() / 60)).unwrap_or_default();
-                out += &format!("<form method=post action=admin/update class=row><span>Update ready: <b>{}</b>{when}</span>\
-                    <button>Update and restart</button>\
-                    <span class=dim>Restarts the server and its services (about 10 seconds); the previous build is kept.</span></form>", e(&v));
-            }
+            Some(v) => out += &format!("<form method=post action=admin/update class=row><span>Update ready: <b>{}</b></span><button>Update and restart</button>\
+                <span class=dim>About 10 seconds; the previous build is kept.</span></form>", e(&v)),
             None => out += "<p class=dim>No update waiting.</p>",
         }
-        out += "<form method=post action=admin/refresh-lists class=row><button>Refresh playlists now</button></form>";
         out
     }
 
@@ -727,7 +728,7 @@ impl Core {
             <title>jaskTV server</title><style>body{{font:16px/1.5 system-ui,sans-serif;max-width:560px;margin:40px auto;padding:0 16px;\
             background:#141413;color:#ecebe8}}h1{{font-size:22px}}.qr svg{{background:#fff;padding:12px;border-radius:12px}}\
             .code{{font-family:ui-monospace,monospace;letter-spacing:.1em}}.dim{{color:#a19d97;font-size:14px}}code{{color:#a19d97}}</style>\
-            <h1>jaskTV server {}</h1>{body}<p><a href=admin style=color:#a19d97>Open the dashboard →</a></p>", env!("CARGO_PKG_VERSION"))
+            <h1>jaskTV server {}</h1>{body}", env!("CARGO_PKG_VERSION"))
     }
 }
 
@@ -863,7 +864,7 @@ fn install_service(role: &str) {
         let dir = base_dir();
         // The launcher keeps core's output in core.log (a boot task has no console).
         let launcher = dir.join("run-core.cmd");
-        std::fs::write(&launcher, "@echo off\r\ncd /d \"%~dp0\"\r\njasktv-core.exe 1>> core.log 2>&1\r\n").unwrap_or_else(|e| fail(&e.to_string()));
+        std::fs::write(&launcher, RUN_CORE_CMD).unwrap_or_else(|e| fail(&e.to_string()));
         let run = |args: &[&str]| std::process::Command::new(args[0]).args(&args[1..]).stdout(std::process::Stdio::null())
             .status().is_ok_and(|s| s.success());
         let task = format!("cmd.exe /c \"\"{}\"\"", launcher.display());

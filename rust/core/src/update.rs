@@ -1,7 +1,6 @@
 //! Updating the server from its own web page. A new build is staged beside the server as
-//! jasktv-core-update(.exe); Update stops the services, hands over to a small detached script that swaps the files
-//! once this server has exited and starts it again (on Windows through its startup task, so it stays SYSTEM; on
-//! Linux by running the new binary in this one's place). The previous build is kept as jasktv-core-old.
+//! jasktv-core-update(.exe); Update stops the services, swaps the files and restarts (on Windows the startup
+//! script's loop starts the new build, so it stays SYSTEM; on Linux the new binary runs in this one's place). The previous build is kept as jasktv-core-old.
 
 use std::path::PathBuf;
 
@@ -27,20 +26,14 @@ pub fn apply(stop_services: impl FnOnce()) -> String {
     if staged_version().is_none() { return "No working update is staged".into(); }
     stop_services();
     #[cfg(windows)] {
-        use std::os::windows::process::CommandExt;
-        // Waits for this server to exit (its file unlocks), swaps, and starts the task again.
-        let script = dir.join("update-swap.cmd");
-        let body = format!("@echo off\r\nfor /l %%i in (1,1,30) do (\r\n  move /Y \"{c}\" \"{o}\" >nul 2>&1 && goto swapped\r\n  ping -n 2 127.0.0.1 >nul\r\n)\r\nschtasks /Run /TN jasktv-core >nul\r\nexit /b 1\r\n:swapped\r\nmove /Y \"{n}\" \"{c}\" >nul\r\nschtasks /Run /TN jasktv-core >nul\r\n",
-            c = cur.display(), o = old.display(), n = new.display());
-        if let Err(e) = std::fs::write(&script, body) { return format!("couldn't write the update script: {e}"); }
-        let mut c = std::process::Command::new("cmd.exe");
-        c.args(["/c", &script.display().to_string()]).current_dir(&dir);
-        // Detached, in its own group, out of the task's job so it outlives this server.
-        let spawned = c.creation_flags(0x0000_0008 | 0x0000_0200 | 0x0100_0000 | 0x0800_0000).spawn()
-            .or_else(|_| c.creation_flags(0x0000_0008 | 0x0000_0200 | 0x0800_0000).spawn());
-        if let Err(e) = spawned { return format!("couldn't start the update: {e}"); }
-        eprintln!("jasktv-core: updating; restarting in a moment");
-        std::thread::sleep(std::time::Duration::from_millis(300));
+        // Windows lets a running program's file be renamed: move this build aside, put the new one in its place,
+        // leave a marker and exit. The startup script (run-core.cmd) runs the server in a loop and starts it again
+        // when the marker is there, inside the same task, so nothing has to outlive this process.
+        let _ = std::fs::remove_file(&old);
+        if let Err(e) = std::fs::rename(&cur, &old) { return format!("couldn't move this build aside: {e}"); }
+        if let Err(e) = std::fs::rename(&new, &cur) { let _ = std::fs::rename(&old, &cur); return format!("couldn't put the update in place: {e}"); }
+        if let Err(e) = std::fs::write(dir.join("restart.flag"), "update") { return format!("updated, but couldn't ask for a restart: {e}"); }
+        eprintln!("jasktv-core: updated; restarting");
         std::process::exit(0);
     }
     #[cfg(not(windows))] {
