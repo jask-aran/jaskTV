@@ -1,0 +1,312 @@
+//! Your own media: folders of films and shows on this machine that the jaskTV server scans, identifies from file
+//! and folder names, matches to TMDB and serves to devices at home, like Plex or Jellyfin's library.
+//!
+//! State lives in media.json beside the server's library: the folders, and every file with what was guessed from
+//! its name and what it was matched to. A match set by hand is kept across scans.
+
+use regex_lite::Regex;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+#[derive(Serialize, Deserialize, Clone, Default)]
+#[serde(default)]
+pub struct MediaFile {
+    pub id: String,
+    pub path: String,
+    pub size: u64,
+    /// "movie" or "episode".
+    pub kind: String,
+    /// What the name says: title (the show's for an episode), year, season, episode.
+    pub guess_title: String,
+    pub guess_year: Option<i32>,
+    /// The name before the episode number in the file's own name, tried when the folder's name finds nothing.
+    pub alt_title: String,
+    pub season: Option<i32>,
+    pub episode: Option<i32>,
+    /// The TMDB match (the show's id for an episode), its title, year and poster path.
+    pub tmdb: Option<i64>,
+    pub title: Option<String>,
+    pub year: Option<i32>,
+    pub poster: Option<String>,
+    pub backdrop: Option<String>,
+    pub overview: Option<String>,
+    /// Set by hand on the server's page: scans leave it alone.
+    pub manual: bool,
+    pub added: i64,
+}
+
+#[derive(Serialize, Deserialize, Default)]
+#[serde(default)]
+struct State { folders: Vec<Folder>, files: Vec<MediaFile>, scanned: i64 }
+
+pub struct Media {
+    path: PathBuf,
+    state: Mutex<State>,
+    scanning: AtomicBool,
+    progress: Mutex<String>,
+}
+
+const VIDEO: &[&str] = &["mkv", "mp4", "m4v", "avi", "ts", "m2ts", "webm", "mov", "wmv", "mpg"];
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
+}
+
+fn id_for(path: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let h = Sha256::digest(path.as_bytes());
+    h[..8].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+struct Res { bare: Regex, year_bracket: Regex, extra: Regex, episode: Regex, cross: Regex, absolute: Regex, season_num: Regex, year: Regex, junk: Regex, brackets: Regex }
+fn res() -> &'static Res {
+    static R: OnceLock<Res> = OnceLock::new();
+    R.get_or_init(|| Res {
+        bare: Regex::new(r"(?:^|\s)(\d{1,3})(?:v\d)?(?:\s|$)").unwrap(),
+        year_bracket: Regex::new(r"\[((?:19|20)\d\d)\]").unwrap(),
+        extra: Regex::new(r"(?i)\b(NCOP|NCED|creditless|OP\d*|ED\d*|PV\d*|preview|trailer|menu)\b(?:\s*\d+)?\s*(?:\[|\(|$)").unwrap(),
+        episode: Regex::new(r"(?i)\bS(\d{1,2})[ ._-]?E(\d{1,3})").unwrap(),
+        cross: Regex::new(r"(?i)\b(\d{1,2})x(\d{2,3})\b").unwrap(),
+        year: Regex::new(r"\b(19[2-9]\d|20[0-4]\d)\b").unwrap(),
+        junk: Regex::new(r"(?i)\b(2160p|1080p|720p|576p|480p|4k|uhd|hdr10?|dv|bluray|blu-ray|bdrip|brrip|web-?dl|webrip|web|hdtv|dvdrip|remux|x264|x265|h\.?264|h\.?265|hevc|avc|aac|ac3|dts|atmos|ddp?5\.1|10bit|proper|repack|extended|unrated|imax|multi|complete)\b").unwrap(),
+        absolute: Regex::new(r"(?i)(?:\s-\s|\b(?:episode|ep|e)\s?)(\d{1,4})(?:v\d)?\b").unwrap(),
+        season_num: Regex::new(r"(?i)^(?:season|series|staffel|saison|s)\s*(\d{1,2})$").unwrap(),
+        brackets: Regex::new(r"\[[^\]]*\]|\{[^}]*\}").unwrap(),
+    })
+}
+
+/// What a file's name and folders say. [shows]: the folder holds shows (the show is its top folder under [root]);
+/// otherwise films. "The.Bear.S02E03.1080p.WEB.mkv" → S2 E3; "[Group] Bocchi the Rock! - 05 [1080p].mkv" → E5;
+/// "Dune.Part.Two.2024.2160p.mkv" → ("Dune Part Two", 2024).
+thread_local! { static ALT: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) }; }
+
+/// The show's name as the last guessed file says it ("Bakemonogatari" in a folder named "Bakemonogateri").
+pub fn last_alt() -> String { ALT.with(|a| a.borrow().clone()) }
+
+pub fn guess(path: &Path, root: &Path, shows: bool) -> (String, Option<i32>, Option<i32>, Option<i32>) {
+    let r = res();
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    let name = clean(stem);
+    let cut = |s: &str| -> (String, Option<i32>) {
+        // The title is what comes before the year or the first quality word.
+        let mut end = s.len();
+        let mut year = None;
+        if let Some(m) = r.year.find_iter(s).filter(|m| m.start() > 0).last() { end = m.start(); year = m.as_str().parse().ok(); }
+        if let Some(m) = r.junk.find(s) { if m.start() < end { end = m.start(); } }
+        (s[..end].trim().trim_end_matches(|c: char| c == '(' || c == '-' || c == ' ').trim().to_string(), year)
+    };
+    if shows {
+        // The show: its top folder under the library folder (else the name before the episode number).
+        let top = path.strip_prefix(root).ok().and_then(|rel| { let mut c = rel.components(); let first = c.next()?; c.next()?; Some(first) })
+            .and_then(|c| c.as_os_str().to_str()).map(clean);
+        let (mut season, mut episode) = (None, None);
+        let mut before = name.clone();
+        if let Some(c) = r.episode.captures(&name).or_else(|| r.cross.captures(&name)) {
+            season = c[1].parse().ok(); episode = c[2].parse().ok(); before = name[..c.get(0).unwrap().start()].to_string();
+        } else if let Some(c) = r.absolute.captures(&name) {
+            episode = c[1].parse().ok(); before = name[..c.get(0).unwrap().start()].to_string();
+        } else if let Some(c) = r.bare.captures_iter(&name).find(|c| !r.year.is_match(&c[1])) {
+            // "Bakemonogatari 01", "01 The Lord's Greatest Gift": a lone number is the episode.
+            let m = c.get(1).unwrap();
+            episode = m.as_str().parse().ok(); before = name[..m.start()].to_string();
+        }
+        // "Season 2" folders say the season when the name doesn't.
+        if season.is_none() {
+            season = path.ancestors().skip(1).take(3).filter_map(|a| a.file_name()?.to_str()).find_map(|n| r.season_num.captures(n).and_then(|c| c[1].parse().ok()))
+                .or(episode.map(|_| 1));
+        }
+        let (title, year) = match top { Some(t) => cut(&t), None => cut(&before) };
+        ALT.with(|a| *a.borrow_mut() = cut(&before).0);
+        return (title, year, season, episode);
+    }
+    let (mut title, mut year) = cut(&name);
+    // A film file named "movie.mkv" or "Star.Wars.Despecialized…": the folder under the library names it better when
+    // the file's name is short.
+    if title.len() < 3 {
+        if let Some(d) = path.parent().filter(|d| *d != root) {
+            let (t, y) = cut(&clean(d.file_name().and_then(|s| s.to_str()).unwrap_or(""))); title = t; year = year.or(y);
+        }
+    }
+    (title, year, None, None)
+}
+
+fn clean(s: &str) -> String {
+    let s = res().year_bracket.replace_all(s, " $1 ");
+    let s = res().brackets.replace_all(&s, " ");
+    let s: String = s.chars().map(|c| if matches!(c, '.' | '_') { ' ' } else { c }).collect();
+    s.split_whitespace().collect::<Vec<_>>().join(" ").trim_matches(|c: char| c == '-' || c == '(' || c == ' ').to_string()
+}
+
+#[derive(Serialize, Deserialize, Clone, Default)]
+#[serde(default)]
+pub struct Folder { pub path: String, /// "movies" or "shows".
+    pub kind: String }
+
+impl Media {
+    pub fn new(dir: &Path) -> Self {
+        let path = dir.join("media.json");
+        let state = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        Media { path, state: Mutex::new(state), scanning: AtomicBool::new(false), progress: Mutex::new(String::new()) }
+    }
+
+    fn save(&self, s: &State) {
+        let tmp = self.path.with_extension("json.tmp");
+        if let Ok(t) = serde_json::to_string(s) { if std::fs::write(&tmp, t).is_ok() { let _ = std::fs::rename(&tmp, &self.path); } }
+    }
+
+    pub fn folders(&self) -> Vec<Folder> { self.state.lock().unwrap().folders.clone() }
+
+    pub fn add_folder(&self, folder: &str, kind: &str) -> Result<(), String> {
+        let folder = folder.trim().trim_matches('"').trim_end_matches(['/', '\\']).to_string();
+        let folder = if folder.ends_with(':') { format!("{folder}\\") } else { folder };
+        if !Path::new(&folder).is_dir() { return Err(format!("{folder} isn't a folder this server can see")); }
+        let kind = if kind == "shows" { "shows" } else { "movies" }.to_string();
+        let mut s = self.state.lock().unwrap();
+        s.folders.retain(|f| f.path != folder);
+        s.folders.push(Folder { path: folder, kind });
+        self.save(&s);
+        Ok(())
+    }
+
+    /// Stops watching a folder; its files leave the library (the files themselves are untouched).
+    pub fn remove_folder(&self, folder: &str) {
+        let mut s = self.state.lock().unwrap();
+        s.folders.retain(|f| f.path != folder);
+        s.files.retain(|f| !f.path.starts_with(folder));
+        self.save(&s);
+    }
+
+    pub fn status(&self) -> Value {
+        let s = self.state.lock().unwrap();
+        let matched = s.files.iter().filter(|f| f.tmdb.is_some()).count();
+        json!({ "folders": s.folders, "files": s.files.len(), "matched": matched, "scanned": s.scanned,
+            "scanning": self.scanning.load(Ordering::SeqCst), "progress": *self.progress.lock().unwrap() })
+    }
+
+    /// Every file, for devices (paths left out: devices play by id).
+    pub fn list(&self) -> Value {
+        let s = self.state.lock().unwrap();
+        let files: Vec<Value> = s.files.iter().map(|f| { let mut v = serde_json::to_value(f).unwrap_or(Value::Null); v.as_object_mut().map(|o| o.remove("path")); v }).collect();
+        json!({ "files": files })
+    }
+
+    /// Every file with its path, for the server's own page.
+    pub fn list_full(&self) -> Vec<MediaFile> { self.state.lock().unwrap().files.clone() }
+
+    pub fn file(&self, id: &str) -> Option<PathBuf> {
+        self.state.lock().unwrap().files.iter().find(|f| f.id == id).map(|f| PathBuf::from(&f.path))
+    }
+
+    /// Looks through every folder for new, changed and removed files, then matches the new ones to TMDB.
+    pub fn scan(&self, tmdb: &dyn Fn(&str, &str) -> Option<Value>) {
+        if self.scanning.swap(true, Ordering::SeqCst) { return; }
+        *self.progress.lock().unwrap() = "Looking through folders…".into();
+        let folders = self.folders();
+        let mut found: Vec<(PathBuf, u64, PathBuf, bool)> = Vec::new();
+        for f in &folders {
+            let mut here = Vec::new();
+            walk(Path::new(&f.path), &mut here, 0);
+            found.extend(here.into_iter().map(|(p, n)| (p, n, PathBuf::from(&f.path), f.kind == "shows")));
+        }
+        let known: HashMap<String, MediaFile> = self.state.lock().unwrap().files.iter().map(|f| (f.path.clone(), f.clone())).collect();
+        let mut files: Vec<MediaFile> = Vec::with_capacity(found.len());
+        for (p, size, root, shows) in found {
+            let key = p.to_string_lossy().to_string();
+            if let Some(k) = known.get(&key) { if k.size == size || k.manual { let mut k = k.clone(); k.size = size; files.push(k); continue; } }
+            ALT.with(|a| a.borrow_mut().clear());
+            let (title, year, season, episode) = guess(&p, &root, shows);
+            let alt_title = last_alt();
+            files.push(MediaFile { id: id_for(&key), path: key, size, kind: if shows { "episode" } else { "movie" }.into(),
+                guess_title: title, guess_year: year, alt_title, season, episode, added: now_ms(), ..Default::default() });
+        }
+        // Match what isn't matched yet; one TMDB search per film, one per show.
+        let mut shows: HashMap<String, Option<Value>> = HashMap::new();
+        let todo: Vec<usize> = files.iter().enumerate().filter(|(_, f)| f.tmdb.is_none() && !f.manual && !f.guess_title.is_empty()).map(|(i, _)| i).collect();
+        for (n, i) in todo.iter().enumerate() {
+            *self.progress.lock().unwrap() = format!("Matching to TMDB: {} of {}", n + 1, todo.len());
+            let f = &files[*i];
+            let hit = if f.kind == "episode" {
+                let k = format!("{}|{:?}", f.guess_title.to_lowercase(), f.guess_year);
+                shows.entry(k).or_insert_with(|| search(tmdb, "tv", &f.guess_title, f.guess_year)
+                    .or_else(|| (!f.alt_title.is_empty() && f.alt_title != f.guess_title).then(|| search(tmdb, "tv", &f.alt_title, f.guess_year)).flatten())).clone()
+            } else { search(tmdb, "movie", &f.guess_title, f.guess_year) };
+            if let Some(h) = hit { apply(&mut files[*i], &h); }
+        }
+        let mut s = self.state.lock().unwrap();
+        s.files = files;
+        s.scanned = now_ms();
+        self.save(&s);
+        drop(s);
+        *self.progress.lock().unwrap() = String::new();
+        self.scanning.store(false, Ordering::SeqCst);
+    }
+
+    /// Sets a file's match by hand (a TMDB id and kind); for an episode, every file of the same guessed show follows.
+    pub fn set_match(&self, id: &str, kind: &str, tmdb_id: i64, tmdb: &dyn Fn(&str, &str) -> Option<Value>) -> Result<String, String> {
+        let path = if kind == "tv" { format!("tv/{tmdb_id}") } else { format!("movie/{tmdb_id}") };
+        let hit = tmdb(&path, "").ok_or("TMDB doesn't know that id (or the server has no TMDB key yet)")?;
+        let mut s = self.state.lock().unwrap();
+        let show = s.files.iter().find(|f| f.id == id).map(|f| (f.kind.clone(), f.guess_title.clone())).ok_or("no such file")?;
+        let mut changed = 0;
+        for f in s.files.iter_mut().filter(|f| f.id == id || (show.0 == "episode" && f.kind == "episode" && f.guess_title == show.1)) {
+            apply(f, &hit); f.manual = true; changed += 1;
+        }
+        self.save(&s);
+        Ok(format!("{} matched to {}", if changed == 1 { "1 file".to_string() } else { format!("{changed} files") },
+            hit["title"].as_str().or(hit["name"].as_str()).unwrap_or("?")))
+    }
+
+    /// Forgets a hand-set match so the next scan matches it again.
+    pub fn unmatch(&self, id: &str) {
+        let mut s = self.state.lock().unwrap();
+        if let Some(f) = s.files.iter_mut().find(|f| f.id == id) { f.tmdb = None; f.title = None; f.year = None; f.poster = None; f.manual = false; }
+        self.save(&s);
+    }
+}
+
+fn apply(f: &mut MediaFile, h: &Value) {
+    f.tmdb = h["id"].as_i64();
+    f.title = h["title"].as_str().or(h["name"].as_str()).map(Into::into);
+    f.year = h["release_date"].as_str().or(h["first_air_date"].as_str()).and_then(|d| d.get(..4)).and_then(|y| y.parse().ok());
+    f.poster = h["poster_path"].as_str().map(|p| format!("https://image.tmdb.org/t/p/w342{p}"));
+    f.backdrop = h["backdrop_path"].as_str().map(|p| format!("https://image.tmdb.org/t/p/w780{p}"));
+    f.overview = h["overview"].as_str().map(Into::into);
+}
+
+/// TMDB's best result for a title: the first whose year is within one of [year] when there is one, else the first.
+fn search(tmdb: &dyn Fn(&str, &str) -> Option<Value>, kind: &str, title: &str, year: Option<i32>) -> Option<Value> {
+    let q = crate::search::enc(title);
+    let run = |y: Option<i32>| -> Vec<Value> {
+        let extra = match (kind, y) { ("movie", Some(y)) => format!("&year={y}"), ("tv", Some(y)) => format!("&first_air_date_year={y}"), _ => String::new() };
+        tmdb(&format!("search/{kind}"), &format!("query={q}{extra}")).and_then(|v| v["results"].as_array().cloned()).unwrap_or_default()
+    };
+    let mut results = run(year);
+    if results.is_empty() && year.is_some() { results = run(None); }
+    let year_of = |v: &Value| v["release_date"].as_str().or(v["first_air_date"].as_str()).and_then(|d| d.get(..4)).and_then(|y| y.parse::<i32>().ok());
+    match year {
+        Some(y) => results.iter().find(|r| year_of(r).is_some_and(|ry| (ry - y).abs() <= 1)).or(results.first()).cloned(),
+        None => results.first().cloned(),
+    }
+}
+
+fn walk(dir: &Path, out: &mut Vec<(PathBuf, u64)>, depth: u32) {
+    if depth > 8 { return; }
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for e in entries.flatten() {
+        let p = e.path();
+        let Ok(meta) = e.metadata() else { continue };
+        let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if name.starts_with('.') || ["sample", "samples", "extra", "extras", "featurettes", "behind the scenes", "deleted scenes", "trailers", "nc", "ncop", "nced", "menu"].contains(&name.to_lowercase().as_str()) { continue; }
+        if meta.is_dir() { walk(&p, out, depth + 1); continue; }
+        let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+        // Samples and extras are small; a real film or episode is over 40 MB.
+        if VIDEO.contains(&ext.as_str()) && meta.len() > 40_000_000 && !name.to_lowercase().contains("sample") && !res().extra.is_match(&clean(p.file_stem().and_then(|s| s.to_str()).unwrap_or(""))) { out.push((p, meta.len())); }
+    }
+}
+
+
+pub fn walk_pub(dir: &Path, out: &mut Vec<(PathBuf, u64)>) { walk(dir, out, 0) }

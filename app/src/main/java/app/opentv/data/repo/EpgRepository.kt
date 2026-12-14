@@ -341,7 +341,7 @@ class EpgRepository(
             feed.url == app.opentv.account.NetworkGuide.URL -> {
                 val keys = sourceDao.enabled().filter { it.kind == app.opentv.data.model.SourceKind.XTREAM }.map { app.opentv.account.sync.LanCatalogue.sourceKey(it) }
                 keys.firstNotNullOfOrNull { app.opentv.account.NetworkGuide.open(it, http) }
-                    ?: throw IllegalStateException("No core or account copy of the network guide yet.")
+                    ?: throw IllegalStateException("No server or account copy of the network guide yet.")
             }
             feed.url != null -> {
                 val response = http.newCall(Request.Builder().url(feed.url!!).build()).execute()

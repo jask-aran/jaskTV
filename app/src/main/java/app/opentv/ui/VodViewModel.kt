@@ -612,7 +612,7 @@ class VodViewModel(app: Application) : AndroidViewModel(app) {
      * to tell the user.
      */
     suspend fun downloadRelease(release: app.opentv.torrent.Release, template: Download): String {
-        val url = playableRelease(release) ?: return "Couldn't start that copy (is the core at home running?)"
+        val url = playableRelease(release) ?: return "Couldn't start that copy (is the jaskTV server at home running?)"
         if (toCore()) return app.opentv.account.CoreLibrary.add(template.copy(sourceUrl = url), release.summary.substringBefore(" · "))
         return when (val r = graph.downloadRepository.enqueue(template.copy(sourceUrl = url, tag = release.summary.substringBefore(" · ")))) {
             is app.opentv.data.repo.DownloadRepository.Start.NoSpace -> "Not enough space on this device"

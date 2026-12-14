@@ -32,7 +32,7 @@ import java.util.concurrent.TimeUnit
  */
 object CoreDirectory {
     @Serializable data class Record(
-        val name: String = "jasktv-core", val version: String = "", val addresses: List<String> = emptyList(),
+        val name: String = "jaskTV server", val version: String = "", val addresses: List<String> = emptyList(),
         val port: Int = 7000, val secret: String = "", val capabilities: List<String> = emptyList(),
         /** "full" (the home core) or "helper" (matching and lists only, e.g. on a VPS for when the home core is off). */
         val role: String = "full",

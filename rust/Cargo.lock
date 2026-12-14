@@ -1035,6 +1035,7 @@ dependencies = [
  "mdns-sd",
  "qrcode",
  "quick-xml",
+ "regex-lite",
  "rusqlite",
  "serde",
  "serde_json",

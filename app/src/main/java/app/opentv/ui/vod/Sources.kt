@@ -71,7 +71,7 @@ fun SourcesPanel(provider: List<SourceRow>, torrentRoute: String?, torrents: Lis
     fun act(row: SourceRow) {
         if (busy != null) return
         val action: (suspend () -> String?)? = when (mode) {
-            SourceMode.WATCH -> row.play?.let { p -> { if (p()) null else "Couldn't play that copy (is the core at home running?)" } }
+            SourceMode.WATCH -> row.play?.let { p -> { if (p()) null else "Couldn't play that copy (is the jaskTV server at home running?)" } }
             SourceMode.DOWNLOAD -> row.download?.let { d -> app.opentv.core.NotificationPermission.askIfNeeded(context); { d() } }
         }
         if (action == null) return
@@ -91,10 +91,10 @@ fun SourcesPanel(provider: List<SourceRow>, torrentRoute: String?, torrents: Lis
         (if (all || shown.size <= 4) shown else shown.take(3)).forEach { r -> SourceLine(r, busy == r, mode) { act(r) } }
         if (!all && shown.size > 4) ShowAllLine("Show all ${shown.size} versions") { all = true }
         Group("Prowlarr" + (torrentRoute?.let { " · through $it" } ?: ""),
-            if (torrentRoute == null && !app.opentv.account.CoreDirectory.checked.collectAsState().value) "Looking for jasktv-core on this network…"
-            else if (torrentRoute == null) "Needs a jasktv-core on this network (its Prowlarr finds torrents, its TorrServer fetches them). None is reachable from here."
-            else if (mode == SourceMode.DOWNLOAD) "Torrents${torrentsOf?.let { " of $it" }.orEmpty()} fetched by the core as they save: stay on the home network until they finish."
-            else "Torrents${torrentsOf?.let { " of $it" }.orEmpty()}, streamed through the core's TorrServer.")
+            if (torrentRoute == null && !app.opentv.account.CoreDirectory.checked.collectAsState().value) "Looking for your jaskTV server on this network…"
+            else if (torrentRoute == null) "Needs your jaskTV server on this network (it finds and fetches torrents). It isn't reachable from here."
+            else if (mode == SourceMode.DOWNLOAD) "Torrents${torrentsOf?.let { " of $it" }.orEmpty()} fetched by your jaskTV server as they save: stay on the home network until they finish."
+            else "Torrents${torrentsOf?.let { " of $it" }.orEmpty()}, streamed through your jaskTV server.")
         when {
             torrentRoute == null -> Unit
             torrents == null -> Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(vertical = 10.dp)) {

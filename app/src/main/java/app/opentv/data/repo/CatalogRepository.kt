@@ -844,7 +844,7 @@ class CatalogRepository(
                 writes.finish()
                 // Shows gone from the provider aren't deleted on a whole copy either (playback history points at them).
                 copy.commit()
-                timed(if (copy.delta) "series (changes from core)" else "series", started, rows, writing)
+                timed(if (copy.delta) "series (changes from your server)" else "series", started, rows, writing)
             }
         }
         if (moviesOn) {
@@ -867,7 +867,7 @@ class CatalogRepository(
                 // Changes only: the inventory gains the changed films and loses the removed ones; whole: it becomes the list.
                 if (copy.delta) identities?.changeInventory(source.id, present, copy.removed) else identities?.syncInventory(source.id, present)
                 copy.commit()
-                timed(if (copy.delta) "movies (changes from core)" else "movies", started, rows, writing)
+                timed(if (copy.delta) "movies (changes from your server)" else "movies", started, rows, writing)
                 Log.i(TAG, "VOD timing ${source.id} movie inventory: ${System.currentTimeMillis() - t} ms")
             }
         }

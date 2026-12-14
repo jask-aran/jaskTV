@@ -453,7 +453,7 @@ fn device_name() -> String {
         .or_else(|| std::fs::read_to_string("/etc/hostname").ok().map(|h| h.trim().to_string()))
         .or_else(|| std::env::var("HOSTNAME").ok())
         .filter(|h| !h.is_empty()).unwrap_or_else(|| "this machine".into());
-    format!("jasktv-core on {host}")
+    format!("jaskTV server on {host}")
 }
 
 /// The machine's address on its main network: the one used to reach the outside. A UDP "connect" sends nothing.

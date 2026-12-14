@@ -48,7 +48,7 @@ object CoreLibrary {
 
     /** Asks core to fetch [d] into its storage. Returns what to tell the user. */
     suspend fun add(d: Download, label: String? = null): String = withContext(Dispatchers.IO) {
-        val c = core() ?: return@withContext "No jasktv-core with storage on this network"
+        val c = core() ?: return@withContext "No jaskTV server with storage on this network"
         val body = buildJsonObject {
             put("kind", if (d.season != null) "episode" else "movie")
             put("title", d.seriesTitle ?: d.title)
