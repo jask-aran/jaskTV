@@ -8,6 +8,7 @@ package app.opentv.ui
 import kotlinx.coroutines.flow.first
 
 import app.opentv.account.CoreDirectory
+import app.opentv.account.ServerMediaLibrary
 import app.opentv.data.repo.providerBrowseKey
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
@@ -110,6 +111,13 @@ class VodViewModel(app: Application) : AndroidViewModel(app) {
         if (!link.manual && link.evidence != raw.identityEvidence()) return emptyList()
         val title = link.tmdbId?.let { canonical.title(it) } ?: return emptyList()
         return canonical.versions(title.tmdbId).map { it.withCanonical(title) }
+    }
+
+    /** Provider copies matched to the same TMDB film as a server-library title. */
+    suspend fun movieVersionsForTmdb(tmdbId: Long): List<Movie> {
+        val id = tmdbId.takeIf { it in 1..Int.MAX_VALUE.toLong() }?.toInt() ?: return emptyList()
+        val title = canonical.title(id)
+        return canonical.versions(id).map { movie -> title?.let(movie::withCanonical) ?: movie }
     }
 
     /** One card in the Continue Watching shelf — a movie or episode with somewhere left to go. */
@@ -465,8 +473,18 @@ class VodViewModel(app: Application) : AndroidViewModel(app) {
     suspend fun seriesBrowseVariants(groupKey: String) = graph.database.series().browseVariants(groupKey, selectedVodSource.value)
 
     @OptIn(ExperimentalCoroutinesApi::class)
-    fun seriesPositions(series: Series): kotlinx.coroutines.flow.Flow<List<PlaybackPosition>> = settings.activeProfileId
-        .flatMapLatest { graph.playbackPositions.observeSeries(it, series.sourceId, series.seriesId) }
+    fun seriesPositions(series: Series): kotlinx.coroutines.flow.Flow<List<PlaybackPosition>> {
+        if (ServerMediaLibrary.isLibrarySeries(series)) {
+            val tmdbId = series.tmdbId?.toLongOrNull() ?: return flowOf(emptyList())
+            return settings.activeProfileId.flatMapLatest { profile ->
+                ServerMediaLibrary.files.flatMapLatest { files ->
+                    val keys = ServerMediaLibrary.episodes(tmdbId, files).map { "ep:${it.id}" }.toSet()
+                    graph.playbackPositions.observeRecent(profile).map { rows -> rows.filter { it.mediaKey in keys } }
+                }
+            }
+        }
+        return settings.activeProfileId.flatMapLatest { graph.playbackPositions.observeSeries(it, series.sourceId, series.seriesId) }
+    }
 
     private val seasonPosterCache = java.util.concurrent.ConcurrentHashMap<Long, Map<Int, String>>()
     suspend fun seasonPosters(series: Series): Map<Int, String> =
@@ -474,7 +492,11 @@ class VodViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Every provider version of this show (all sources), for the detail page's Source control. */
     suspend fun seriesVersions(series: Series): List<Series> =
-        graph.database.series().browseVariants(series.providerBrowseKey(), null)
+        (if (ServerMediaLibrary.isLibrarySeries(series)) {
+            val id = series.tmdbId?.toLongOrNull()
+            if (id != null && id in 1..Int.MAX_VALUE.toLong()) graph.database.series().browseVariants("tv-hint:${id.toInt()}", null)
+            else emptyList()
+        } else graph.database.series().browseVariants(series.providerBrowseKey(), null))
             .ifEmpty { listOf(series) }
 
     /**
@@ -781,14 +803,18 @@ class VodViewModel(app: Application) : AndroidViewModel(app) {
      * minutes on a large provider, and most of it is never looked at.
      */
     fun loadEpisodes(series: Series) {
+        if (ServerMediaLibrary.isLibrarySeries(series)) return
         viewModelScope.launch {
             val source = graph.sourceRepository.byId(series.sourceId) ?: return@launch
             graph.catalogRepository.ensureEpisodes(source, series.seriesId)
         }
     }
 
-    fun episodes(series: Series) =
-        graph.catalogRepository.observeEpisodes(series.sourceId, series.seriesId)
+    fun episodes(series: Series) = if (ServerMediaLibrary.isLibrarySeries(series)) {
+        val tmdbId = series.tmdbId?.toLongOrNull()
+        if (tmdbId == null) flowOf(emptyList())
+        else ServerMediaLibrary.files.map { ServerMediaLibrary.episodes(tmdbId, it) }
+    } else graph.catalogRepository.observeEpisodes(series.sourceId, series.seriesId)
 
     /** [series]'s episodes, asked of its provider first if not stored yet: Sources lists the same episode in every copy. */
     suspend fun episodesOf(series: Series): List<app.opentv.data.model.Episode> {
@@ -798,13 +824,13 @@ class VodViewModel(app: Application) : AndroidViewModel(app) {
 
     /** For the series detail screen: look the series up by row id. */
     fun seriesById(id: Long): kotlinx.coroutines.flow.Flow<Series?> =
-        kotlinx.coroutines.flow.flow { emit(graph.catalogRepository.series(id)) }
+        kotlinx.coroutines.flow.flow { emit(graph.catalogRepository.series(id) ?: ServerMediaLibrary.seriesById(id)) }
 
     /** An always-empty episode flow, so the detail screen has something before a series loads. */
     val noEpisodes: kotlinx.coroutines.flow.Flow<List<app.opentv.data.model.Episode>> =
         kotlinx.coroutines.flow.flowOf(emptyList())
 
-    suspend fun movieById(id: Long): Movie? = graph.catalogRepository.movie(id)
+    suspend fun movieById(id: Long): Movie? = graph.catalogRepository.movie(id) ?: ServerMediaLibrary.movieById(id)
 
     // ---- Detail screens -------------------------------------------------------------------------
     // Thin wrappers over the repository's detail feeds. The screens drive them from `produceState`
@@ -814,7 +840,7 @@ class VodViewModel(app: Application) : AndroidViewModel(app) {
     /** Loads a movie, lazily enriching backdrop/cast/genre on first open. See CatalogRepository.movieDetail. */
     suspend fun movieDetail(id: Long): Movie? {
         val versions = canonicalVersions(id)
-        return versions.firstOrNull { it.id == id } ?: graph.catalogRepository.movieDetail(id)
+        return versions.firstOrNull { it.id == id } ?: graph.catalogRepository.movieDetail(id) ?: ServerMediaLibrary.movieById(id)
     }
 
     /**
@@ -834,6 +860,7 @@ class VodViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Loads a series, lazily enriching backdrop/cast/genre on first open. See CatalogRepository.seriesDetail. */
     suspend fun seriesDetail(id: Long): Series? = graph.catalogRepository.seriesDetail(id)?.let { withCanonicalShow(it) }
+        ?: ServerMediaLibrary.seriesById(id)
 
     /**
      * "More like this" for the movie detail screen. Catalogue (TMDB-matched) movies: other matched

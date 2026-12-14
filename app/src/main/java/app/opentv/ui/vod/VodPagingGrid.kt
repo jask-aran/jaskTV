@@ -120,14 +120,16 @@ private fun MovieVariantsDialog(
 internal fun PagedSeriesGrid(items: LazyPagingItems<app.opentv.ui.VodViewModel.ShowCard>, filterKey: String,
     onOpen: (Series) -> Unit, loadVariants: suspend (String) -> List<Series>, emptyText: String? = null,
     pickDefault: suspend (List<Series>) -> Series? = { it.firstOrNull() },
-    header: (androidx.compose.foundation.lazy.grid.LazyGridScope.(columns: Int) -> Unit)? = null, showEmpty: Boolean = true) {
+    header: (androidx.compose.foundation.lazy.grid.LazyGridScope.(columns: Int) -> Unit)? = null, showEmpty: Boolean = true,
+    ownedTmdbIds: Set<Long> = emptySet()) {
     // A tap always opens the show's page; its Source control switches between provider versions.
     val scope = rememberCoroutineScope()
     PagedVodGrid(items, filterKey, { it.group.groupKey }, poster = { it.group.primary.posterUrl?.let(::cardPoster) }, emptyText = emptyText, header = header, showEmpty = showEmpty) { card ->
         val group = card.group
         val show = card.show
         JaskPosterCard(cleanShowTitle(group.primary.name), group.primary.posterUrl, PosterFacts(rating = show?.rating ?: group.primary.rating,
-            status = show?.statusLabel, quality = group.bestQuality, networkLogo = show?.networkLogo, network = show?.network)) {
+            status = show?.statusLabel, quality = group.bestQuality, networkLogo = show?.networkLogo, network = show?.network,
+            extra = if (group.primary.tmdbId?.toLongOrNull()?.let { it in ownedTmdbIds } == true) listOf("Yours") else emptyList())) {
             if (group.variantCount > 1) scope.launch { onOpen(pickDefault(loadVariants(group.groupKey)) ?: group.primary) }
             else onOpen(group.primary)
         }

@@ -184,7 +184,10 @@ fun MainScreen(
                 val context = androidx.compose.ui.platform.LocalContext.current
                 val stored by remember { app.opentv.core.ServiceLocator.get(context).database.sources().observeAll() }
                     .collectAsState(initial = null)
-                if (stored?.isEmpty() == true) app.opentv.ui.settings.JaskWelcome(onAddSource)
+                val serverFiles by app.opentv.account.ServerMediaLibrary.files.collectAsState()
+                val servers by app.opentv.account.CoreDirectory.available.collectAsState()
+                val hasServerLibrary = serverFiles.isNotEmpty() || servers.any { "library" in it.capabilities }
+                if (stored?.isEmpty() == true && !hasServerLibrary) app.opentv.ui.settings.JaskWelcome(onAddSource)
                 // Below the header; the list itself runs on under the bottom bar (its last rows scroll clear of it).
                 else if (downloadsOpen) LocalJaskContentPadding.current.let { pad ->
                     Box(Modifier.fillMaxSize().padding(top = pad.calculateTopPadding())) {

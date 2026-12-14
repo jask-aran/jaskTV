@@ -37,6 +37,7 @@ import app.opentv.R
 import app.opentv.data.model.Channel
 import app.opentv.data.model.Movie
 import app.opentv.data.model.Series
+import app.opentv.account.ServerMediaLibrary
 import app.opentv.ui.LocalJaskContentPadding
 import app.opentv.ui.JaskMenu
 import app.opentv.ui.JaskMenuItem
@@ -49,6 +50,7 @@ import kotlinx.coroutines.launch
 internal enum class LibraryType(val label: String) { ALL("All"), MOVIES("Movies"), SHOWS("TV") }
 private enum class ContinueSort(val label: String) { RECENT("Last watched"), NEW("New episodes first"), LEFT("Least time left") }
 private enum class WatchlistSort(val label: String) { TITLE("A–Z"), NEWEST("Newest"), RATING("Rating") }
+private enum class OwnedSort(val label: String) { RECENT("Recently added"), TITLE("A–Z") }
 
 private const val CONTINUE_LIMIT = 4
 private const val WATCHLIST_LIMIT = 5
@@ -70,6 +72,8 @@ internal fun JaskLibrary(
     val scope = rememberCoroutineScope()
     val activity by vm.activity.collectAsState()
     val watchlist by vm.watchlist.collectAsState()
+    val serverFiles by ServerMediaLibrary.files.collectAsState()
+    LaunchedEffect(Unit) { ServerMediaLibrary.refresh() }
     var classic by rememberSaveable { mutableStateOf(false) }
     var resumeType by rememberSaveable { mutableStateOf(LibraryType.ALL) }
     var resumeSort by rememberSaveable { mutableStateOf(ContinueSort.RECENT) }
@@ -78,6 +82,8 @@ internal fun JaskLibrary(
     var listSort by rememberSaveable { mutableStateOf(WatchlistSort.TITLE) }
     var listAll by rememberSaveable { mutableStateOf(false) }
     var history by rememberSaveable { mutableStateOf(false) }
+    var ownedType by rememberSaveable { mutableStateOf(LibraryType.ALL) }
+    var ownedSort by rememberSaveable { mutableStateOf(OwnedSort.RECENT) }
     val padding = LocalJaskContentPadding.current
 
     if (classic) {
@@ -115,6 +121,22 @@ internal fun JaskLibrary(
         }
     }
     val watched = activity.watched.filter { matches(it.searchText) }
+    val owned = remember(serverFiles) {
+        (ServerMediaLibrary.titles(serverFiles, movie = true) + ServerMediaLibrary.titles(serverFiles, movie = false))
+            .filter { it.tmdbId != null }
+    }.filter { (ownedType == LibraryType.ALL || (ownedType == LibraryType.MOVIES) == it.isMovie) && matches(it.title) }
+        .let { list -> when (ownedSort) {
+            OwnedSort.RECENT -> list.sortedByDescending { it.added }
+            OwnedSort.TITLE -> list.sortedBy { it.title.lowercase() }
+        } }
+    val unknownType = when (ownedType) { LibraryType.ALL -> null; LibraryType.MOVIES -> true; LibraryType.SHOWS -> false }
+    val unidentified = remember(serverFiles) { ServerMediaLibrary.unmatched(serverFiles) }
+        .filter { unknownType == null || it.isMovie == unknownType }
+        .filter { matches(it.displayTitle) }
+        .let { list -> when (ownedSort) {
+            OwnedSort.RECENT -> list.sortedByDescending { it.added }
+            OwnedSort.TITLE -> list.sortedBy { it.displayTitle.lowercase() }
+        } }
     app.opentv.ui.JaskAmbientFrom(activity.continueWatching.firstOrNull()?.let { it.wideArt ?: it.poster } ?: watchlist.firstOrNull()?.poster)
 
     fun open(item: LibraryViewModel.Activity) = scope.launch {
@@ -133,7 +155,7 @@ internal fun JaskLibrary(
     fun whole(limit: Int) = if (columns == 1) limit else ((limit + columns - 1) / columns) * columns
     val continueLimit = whole(CONTINUE_LIMIT); val watchlistLimit = whole(WATCHLIST_LIMIT)
     LazyVerticalGrid(
-        columns = GridCells.Adaptive(340.dp),
+        columns = GridCells.Adaptive(150.dp),
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(start = side, end = side,
             top = padding.calculateTopPadding() + 4.dp, bottom = padding.calculateBottomPadding() + 8.dp),
@@ -143,7 +165,7 @@ internal fun JaskLibrary(
             ContinueSort.entries.map { it.label }, resumeSort.ordinal) { resumeSort = ContinueSort.entries[it] }
         if (resume.isEmpty()) note("n-resume", if (searching) noMatches else "Nothing in progress.")
         val shownResume = if (resumeAll || searching) resume else resume.take(continueLimit)
-        items(shownResume, key = { "r-" + it.mediaKey }) { item ->
+        items(shownResume, key = { "r-" + it.mediaKey }, span = { GridItemSpan(maxLineSpan) }) { item ->
             ContinueCard(item, onOpen = { open(item) }, onWatched = { vm.markWatched(item) }, onRemove = { vm.forget(item) })
         }
         if (!searching) expander("x-resume", resume.size, continueLimit, resumeAll) { resumeAll = it }
@@ -152,10 +174,36 @@ internal fun JaskLibrary(
             WatchlistSort.entries.map { it.label }, listSort.ordinal) { listSort = WatchlistSort.entries[it] }
         if (saved.isEmpty()) note("n-watchlist", if (searching) noMatches else "Tap ☆ on any movie or show to save it here.")
         val shownSaved = if (listAll || searching) saved else saved.take(watchlistLimit)
-        items(shownSaved, key = { "w-" + it.key }) { entry ->
+        items(shownSaved, key = { "w-" + it.key }, span = { GridItemSpan(maxLineSpan) }) { entry ->
             WatchRow(entry) { entry.movie?.let(onOpenMovie); entry.series?.let(onOpenSeries) }
         }
         if (!searching) expander("x-watchlist", saved.size, watchlistLimit, listAll) { listAll = it }
+
+        sectionHeader("h-owned", "Your library · ${owned.size}", ownedType, { ownedType = it },
+            OwnedSort.entries.map { it.label }, ownedSort.ordinal) { ownedSort = OwnedSort.entries[it] }
+        if (owned.isEmpty()) note("n-owned", when {
+            searching -> noMatches
+            serverFiles.isEmpty() -> "Add personal folders and scan them from your jaskTV server."
+            else -> "No identified films or shows yet."
+        })
+        items(owned, key = { "server-${it.key}" }) { entry ->
+            JaskPosterCard(entry.title, entry.poster, app.opentv.ui.vod.PosterFacts(extra = listOf("Yours"))) {
+                if (entry.isMovie) ServerMediaLibrary.movie(entry)?.let(onOpenMovie)
+                else ServerMediaLibrary.series(entry)?.let(onOpenSeries)
+            }
+        }
+
+        if (unidentified.isNotEmpty()) {
+            item(key = "h-unidentified", span = { GridItemSpan(maxLineSpan) }) {
+                Text("Not identified · ${unidentified.size}", style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold, color = Color(0xFFF4F4F4), modifier = Modifier.padding(top = 14.dp))
+            }
+            items(unidentified, key = { "unmatched-${it.id}" }) { file ->
+                JaskPosterCard(file.displayTitle, file.poster, app.opentv.ui.vod.PosterFacts(extra = listOf("Yours", "Not identified"))) {
+                    ServerMediaLibrary.playUrl(file)?.let { url -> onResume("server:${file.id}", url, file.displayTitle) }
+                }
+            }
+        }
 
         if (watched.isNotEmpty()) {
             item(key = "h-watched", span = { GridItemSpan(maxLineSpan) }) {

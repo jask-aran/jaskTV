@@ -64,7 +64,7 @@ enum class SourceMode { WATCH, DOWNLOAD }
 fun SourcesPanel(provider: List<SourceRow>, torrentRoute: String?, torrents: List<SourceRow>?, mode: SourceMode, modifier: Modifier = Modifier,
     providerNone: String = "None of your playlists has this.", playlist: String? = null,
     /** What the torrents are of, when that isn't the sheet's title (a show's Sources: the episode Play starts). */
-    torrentsOf: String? = null) {
+    torrentsOf: String? = null, library: List<SourceRow> = emptyList()) {
     val context = androidx.compose.ui.platform.LocalContext.current
     val scope = rememberCoroutineScope()
     var busy by remember { mutableStateOf<SourceRow?>(null) }
@@ -84,12 +84,17 @@ fun SourcesPanel(provider: List<SourceRow>, torrentRoute: String?, torrents: Lis
     }
     val usable = { r: SourceRow -> if (mode == SourceMode.WATCH) r.play != null else r.download != null }
     Column(modifier) {
-        Group("Your playlists" + (playlist?.let { " · $it" } ?: ""), if (provider.none(usable)) providerNone else null)
+        Group("Your playlists" + (playlist?.let { " · $it" } ?: ""), if (provider.none(usable) && library.none(usable)) providerNone else null)
         // Many versions (languages, regions): the first few, then the rest on request.
         var all by remember { mutableStateOf(false) }
         val shown = provider.filter(usable)
         (if (all || shown.size <= 4) shown else shown.take(3)).forEach { r -> SourceLine(r, busy == r, mode) { act(r) } }
         if (!all && shown.size > 4) ShowAllLine("Show all ${shown.size} versions") { all = true }
+        val owned = library.filter(usable)
+        if (owned.isNotEmpty()) {
+            Group("Your library", null)
+            owned.forEach { r -> SourceLine(r, busy == r, mode) { act(r) } }
+        }
         Group("Prowlarr" + (torrentRoute?.let { " · through $it" } ?: ""),
             if (torrentRoute == null && !app.opentv.account.CoreDirectory.checked.collectAsState().value) "Looking for your jaskTV server on this network…"
             else if (torrentRoute == null) "Needs your jaskTV server on this network (it finds and fetches torrents). It isn't reachable from here."

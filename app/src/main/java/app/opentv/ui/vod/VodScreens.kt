@@ -84,6 +84,7 @@ import app.opentv.R
 import app.opentv.data.model.Movie
 import app.opentv.data.model.Series
 import app.opentv.data.model.Source
+import app.opentv.account.ServerMediaLibrary
 import app.opentv.data.parser.displayTitle
 import app.opentv.data.parser.sourceTag
 import app.opentv.ui.VodViewModel
@@ -160,6 +161,10 @@ fun SeriesScreen(
         // Source and availability scope live in the account popover; there is no filter sheet here.
         val home by viewModel.showHome.collectAsState()
         val hits by viewModel.showSearch.collectAsState()
+        val serverFiles by ServerMediaLibrary.files.collectAsState()
+        val serverTitles = remember(serverFiles) { ServerMediaLibrary.titles(serverFiles, movie = false).filter { it.tmdbId != null } }
+        val serverTmdb = remember(serverTitles) { serverTitles.mapNotNull { it.tmdbId }.toSet() }
+        LaunchedEffect(Unit) { ServerMediaLibrary.refresh() }
         val openTitle = rememberHomeOpener { title -> viewModel.openHomeShow(title)?.let(onOpenSeries) }
         val watchlist = androidx.compose.runtime.remember(viewModel) { HomeWatchlist(viewModel::homeOnWatchlist, viewModel::toggleHomeWatchlist) }
         if (query.isNotBlank()) {
@@ -167,14 +172,15 @@ fun SeriesScreen(
             return
         }
         val h = home
-        val header: (androidx.compose.foundation.lazy.grid.LazyGridScope.(Int) -> Unit)? = if (h != null) { columns ->
-            jaskHome(h, columns, watchlist, openTitle)
+        val header: (androidx.compose.foundation.lazy.grid.LazyGridScope.(Int) -> Unit)? = if (h != null || serverTitles.isNotEmpty()) { columns ->
+            if (h != null) jaskHome(h, columns, watchlist, openTitle)
+            serverMediaShelf(serverTitles, columns, {}, onOpenSeries)
         } else null
         // The home is its shelves only (no "All shows" grid under them): the full catalogue query isn't run at all.
         val pages = if (header != null) androidx.compose.runtime.remember { kotlinx.coroutines.flow.flowOf(androidx.paging.PagingData.empty<app.opentv.ui.VodViewModel.ShowCard>()) }
             .collectAsLazyPagingItems() else viewModel.seriesPages.collectAsLazyPagingItems()
         PagedSeriesGrid(pages, "$source/$category/$query", onOpenSeries, viewModel::seriesBrowseVariants, pickDefault = viewModel::defaultSeriesVersion,
-            emptyText = null, header = header, showEmpty = header == null)
+            ownedTmdbIds = serverTmdb, emptyText = null, header = header, showEmpty = header == null)
         return
     }
     BackHandler(inventory && category == null) { onCloseInventory() }

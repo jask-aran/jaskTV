@@ -43,6 +43,7 @@ import androidx.paging.compose.collectAsLazyPagingItems
 import app.opentv.R
 import app.opentv.catalogue.CatalogueSort
 import app.opentv.data.model.Movie
+import app.opentv.account.ServerMediaLibrary
 import app.opentv.ui.VodViewModel
 import coil.compose.AsyncImage
 import kotlinx.coroutines.launch
@@ -85,10 +86,15 @@ private fun CanonicalMoviesContent(vm: VodViewModel, onOpen: (Movie) -> Unit,
         }
         val home by vm.movieHome.collectAsState()
         val h = home
+        val serverFiles by ServerMediaLibrary.files.collectAsState()
+        val serverTitles = remember(serverFiles) { ServerMediaLibrary.titles(serverFiles, movie = true).filter { it.tmdbId != null } }
+        val serverTmdb = remember(serverTitles) { serverTitles.mapNotNull { it.tmdbId }.toSet() }
+        LaunchedEffect(Unit) { ServerMediaLibrary.refresh() }
         val openTitle = rememberHomeOpener { title -> vm.openHomeMovie(title)?.let(onOpen) }
         val watchlist = remember(vm) { HomeWatchlist(vm::homeOnWatchlist, vm::toggleHomeWatchlist) }
-        val header: (androidx.compose.foundation.lazy.grid.LazyGridScope.(Int) -> Unit)? = if (h != null && shell && query.isBlank()) { columns ->
-            jaskHome(h, columns, watchlist, openTitle)
+        val header: (androidx.compose.foundation.lazy.grid.LazyGridScope.(Int) -> Unit)? = if ((h != null || serverTitles.isNotEmpty()) && shell && query.isBlank()) { columns ->
+            if (h != null) jaskHome(h, columns, watchlist, openTitle)
+            serverMediaShelf(serverTitles, columns, onOpen, {})
         } else null
         val hits by vm.movieSearch.collectAsState()
         if (shell && query.isNotBlank()) {
@@ -100,7 +106,8 @@ private fun CanonicalMoviesContent(vm: VodViewModel, onOpen: (Movie) -> Unit,
             .collectAsLazyPagingItems() else vm.canonicalMoviePages.collectAsLazyPagingItems()
         PagedVodGrid(pages, "$source/$query/$options", { it.title.tmdbId }, poster = { it.title.posterUrl?.let(::cardPoster) }, emptyText = if (query.isNotBlank()) stringResource(R.string.jask_no_matches, query.trim()) else stringResource(if (vm.metadataConfigured) R.string.vod_paging_empty else R.string.catalogue_empty),
             header = header, showEmpty = header == null) { card ->
-            JaskPosterCard(card.title.title, card.title.posterUrl, PosterFacts(rating = card.title.rating, quality = card.bestQuality)) {
+            JaskPosterCard(card.title.title, card.title.posterUrl, PosterFacts(rating = card.title.rating, quality = card.bestQuality,
+                extra = if (card.title.tmdbId.toLong() in serverTmdb) listOf("Yours") else emptyList())) {
                 scope.launch { vm.defaultMovieVersion(vm.canonicalVersions(card.movieId))?.let(onOpen) }
             }
         }

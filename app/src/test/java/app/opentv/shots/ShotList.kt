@@ -13,5 +13,7 @@ object ShotList {
         Shot("mytv-phone", Device.PHONE) { MyTvPrototype(384) },
         Shot("mytv-phone-empty", Device.PHONE) { MyTvPrototype(384, empty = true) },
         Shot("mytv-tablet", Device.TABLET) { MyTvPrototype(1280) },
+        Shot("library-phone", Device.PHONE) { LibraryPrototype() },
+        Shot("library-tv", Device.TV) { LibraryPrototype() },
     )
 }

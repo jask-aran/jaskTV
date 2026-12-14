@@ -81,6 +81,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import app.opentv.R
+import app.opentv.account.ServerMediaLibrary
 import app.opentv.data.model.Episode
 import app.opentv.data.model.Download
 import app.opentv.core.ServiceLocator
@@ -127,11 +128,16 @@ fun MovieDetailScreen(
     onOpenPersonId: (Int, String) -> Unit = { _, name -> onOpenPerson(name) },
 ) = JaskTheme {
     val nav = remember { TitleNav(onOpenMovieId, onOpenSeriesId, onOpenPersonId) }
+    val context = LocalContext.current
     val providers by viewModel.sources.collectAsState()
+    val serverFiles by ServerMediaLibrary.files.collectAsState()
+    LaunchedEffect(Unit) { ServerMediaLibrary.refresh() }
     // Coming Back to a page shows what it last showed at once (DetailMemory) while it loads afresh underneath.
     val kept = remember(movieId) { DetailMemory.movies[movieId] }
     var versionNames by remember(movieId) { mutableStateOf<Map<Long, String>>(kept?.versionNames ?: emptyMap()) }
     var versions by remember(movieId) { mutableStateOf<List<Movie>>(kept?.versions ?: emptyList()) }
+    var selectedOwnedId by remember(movieId) { mutableStateOf<String?>(null) }
+    var choseVersion by remember(movieId) { mutableStateOf(false) }
     var movie by remember(movieId) { mutableStateOf<Movie?>(kept?.movie) }
     var moreLike by remember(movieId) { mutableStateOf<List<Movie>>(kept?.moreLike ?: emptyList()) }
     var resumeExists by remember(movieId) { mutableStateOf(kept?.resumeExists ?: false) }
@@ -148,13 +154,15 @@ fun MovieDetailScreen(
     val wideLayout = LocalLayoutClass.current.isWide
 
     LaunchedEffect(movieId) {
-        versions = viewModel.canonicalVersions(movieId)
+        val asked = viewModel.movieDetail(movieId)
+        val fromTmdb = asked?.tmdbId?.toLongOrNull()?.let { viewModel.movieVersionsForTmdb(it) }.orEmpty()
+        versions = fromTmdb.ifEmpty { viewModel.canonicalVersions(movieId) }
         versionNames = versions.associate { it.id to viewModel.rawMovieName(it.id) }
         // Open on the version you were watching; otherwise an English one when the one asked for is another language.
-        val asked = viewModel.movieDetail(movieId)
         val watching = versions.firstOrNull { viewModel.resumePosition("movie:${it.id}")?.let { p -> !p.isFinished } == true }
         val loaded = when {
             asked == null -> null
+            asked.sourceId == 0L && versions.isNotEmpty() -> viewModel.defaultMovieVersion(versions)?.copy(id = asked.id) ?: asked
             watching != null -> viewModel.movieDetail(watching.id) ?: asked
             englishFirst(versionNames[asked.id].orEmpty()) < 2 -> asked
             else -> versions.minByOrNull { englishFirst(versionNames[it.id].orEmpty()) }
@@ -171,6 +179,12 @@ fun MovieDetailScreen(
     }
 
     val m = movie ?: run { LoadingDetail(); return@JaskTheme }
+    val ownedFiles = remember(serverFiles, m.tmdbId) {
+        m.tmdbId?.toLongOrNull()?.let { ServerMediaLibrary.movieFiles(it, serverFiles) }.orEmpty()
+    }
+    LaunchedEffect(m.id, ownedFiles) {
+        if (!choseVersion && selectedOwnedId == null) selectedOwnedId = ownedFiles.firstOrNull()?.id
+    }
 
     // Land focus on the primary action once the page is up, so a d-pad has somewhere to be.
     // TV only: on touch, taking focus scrolled the page back to its top (coming Back from a title further down).
@@ -184,7 +198,10 @@ fun MovieDetailScreen(
         // the page, in the player and on the download, whether the row is the catalogue's copy or the provider's own.
         val title = cleanShowTitle(m.name)
         // Played with that title (onPlay would title the player with the provider's name, year included).
-        val playFilm = { v: Movie -> onPlayUrl("movie:${v.id}", v.streamUrl, title) }
+        val playFilm = { v: Movie ->
+            val owned = ownedFiles.firstOrNull { it.id == selectedOwnedId }
+            onPlayUrl("movie:${v.id}", owned?.let(ServerMediaLibrary::playUrl) ?: v.streamUrl, title)
+        }
         val tint = rememberArtworkTint(m.backdropUrl ?: m.posterUrl)
         var progress by remember(m.id) { mutableStateOf<Float?>(null) }
         var minutesLeft by remember(m.id) { mutableStateOf<Long?>(null) }
@@ -204,8 +221,9 @@ fun MovieDetailScreen(
         val scores = rememberScores(details?.imdbId)
         val related = remember(details) { details?.let { it.collection + it.recommendations }.orEmpty() }
         val local = rememberOnSources(related, viewModel)
-        val pool = versions.ifEmpty { listOf(m) }
-        val selected = pool.indexOfFirst { it.id == m.id }.coerceAtLeast(0)
+        val pool = versions.ifEmpty { if (m.sourceId == 0L) emptyList() else listOf(m) }
+        val selected = if (selectedOwnedId != null) ownedFiles.indexOfFirst { it.id == selectedOwnedId }.coerceAtLeast(0)
+            else ownedFiles.size + pool.indexOfFirst { it.streamId == m.streamId }.coerceAtLeast(0)
         val unknownSource = stringResource(R.string.rec_source_unknown)
         val qualityUnknown = stringResource(R.string.catalogue_quality_unknown)
         val quality = { v: Movie -> app.opentv.data.parser.MovieBrowseKey.from(versionNames[v.id].orEmpty(), v.year).qualityLabel }
@@ -213,7 +231,9 @@ fun MovieDetailScreen(
         var sourceSheet by remember { mutableStateOf(false) }
         val selectVersion = { index: Int ->
             val version = pool[index]
-            movie = version
+            selectedOwnedId = null
+            choseVersion = true
+            movie = version.copy(id = m.id)
             scope.launch { resumeExists = viewModel.resumePosition("movie:${version.id}")?.let { !it.isFinished } == true }
             Unit
         }
@@ -255,7 +275,7 @@ fun MovieDetailScreen(
                                 JaskPlayPill(minutesLeft?.takeIf { resumeExists }?.let { "$playLabel · " + if (it >= 60) "${it / 60}h ${it % 60}m left" else "${it}m left" } ?: playLabel, progress) { playFilm(m) }
                                 Spacer(Modifier.width(8.dp))
                                 // Counts your playlists' versions, as the sheet's "Show all N versions" does (torrents arrive later and aren't counted).
-                                JaskSourceButton("Sources", pool.size) { sourcesMode = SourceMode.WATCH }
+                                JaskSourceButton("Sources", pool.size + ownedFiles.size) { sourcesMode = SourceMode.WATCH }
                             }
                             Row(Modifier.fillMaxWidth().padding(top = 14.dp), horizontalArrangement = Arrangement.SpaceEvenly) {
                                 JaskActionTile(if (m.favourite) Icons.Filled.Star else Icons.Outlined.StarOutline, if (m.favourite) "On watchlist" else "Watchlist", active = m.favourite) {
@@ -274,7 +294,7 @@ fun MovieDetailScreen(
                         }) {
                         val playLabel = stringResource(if (resumeExists) R.string.vod_resume else R.string.vod_watch_now)
                         JaskPlayPill(minutesLeft?.takeIf { resumeExists }?.let { "$playLabel · " + if (it >= 60) "${it / 60}h ${it % 60}m left" else "${it}m left" } ?: playLabel, progress) { playFilm(m) }
-                        JaskSourceButton("Sources", pool.size) { sourcesMode = SourceMode.WATCH }
+                        JaskSourceButton("Sources", pool.size + ownedFiles.size) { sourcesMode = SourceMode.WATCH }
                         app.opentv.ui.JaskGlassCircle(if (m.favourite) Icons.Filled.Star else Icons.Outlined.StarOutline,
                             stringResource(R.string.jask_watchlist), active = m.favourite) {
                             viewModel.toggleMovieFavourite(m); movie = m.copy(favourite = !m.favourite)
@@ -317,11 +337,18 @@ fun MovieDetailScreen(
             }
         } }) {
             app.opentv.ui.JaskBarScrim(Modifier.align(Alignment.BottomCenter), top = false)
-            if (sourceSheet) SourceSheet(pool.map { version ->
+            if (sourceSheet) SourceSheet(ownedFiles.map { file ->
+                SourceOption("Your library", android.text.format.Formatter.formatShortFileSize(context, file.size))
+            } + pool.map { version ->
                 val q = quality(version)
                 SourceOption(providerName(version), listOf(if (q.isBlank()) qualityUnknown else "$q (inferred)", versionNames[version.id].orEmpty())
                     .filter(String::isNotBlank).joinToString(" · "))
-            }, selected, { selectVersion(it) }) { sourceSheet = false }
+            }, selected, { index ->
+                if (index < ownedFiles.size) {
+                    selectedOwnedId = ownedFiles[index].id
+                    choseVersion = true
+                } else selectVersion(index - ownedFiles.size)
+            }) { sourceSheet = false }
             // Sources: every copy (your playlists, then Prowlarr's torrents through a core), to watch or to download.
             sourcesMode?.let { mode ->
                 SourcesSheet(title, null, mode, null, { sourcesMode = null }) {
@@ -341,9 +368,17 @@ fun MovieDetailScreen(
                                 .map { (i, v) -> val (label, detail) = versionLines(versionNames[v.id].orEmpty(), quality(v), providerName(v))
                                     // The copy's picture, codec and size (from the provider), then whose it is.
                                     SourceRow(label, listOfNotNull(ProviderTech.line(v.id)?.takeIf(String::isNotBlank), detail.takeIf(String::isNotBlank)).joinToString(" · "),
-                                    recommended = if (v.id == m.id) providerRecommended(mode) else null,
-                                    play = { selectVersion(i); playFilm(v); true },
+                                    recommended = if (v.id == m.id && ownedFiles.isEmpty()) providerRecommended(mode) else null,
+                                    play = { selectedOwnedId = null; choseVersion = true; selectVersion(i); onPlayUrl("movie:${m.id}", v.streamUrl, title); true },
                                     download = { viewModel.downloadProvider(template.copy(sourceUrl = v.streamUrl, tag = v.sourceTag)) }) },
+                            library = ownedFiles.mapIndexed { index, file ->
+                                SourceRow("Your library", android.text.format.Formatter.formatShortFileSize(context, file.size),
+                                    recommended = if (index == 0) "Recommended: stored on your home server" else null,
+                                    play = { val url = ServerMediaLibrary.playUrl(file) ?: return@SourceRow false
+                                        selectedOwnedId = file.id; choseVersion = true; onPlayUrl("movie:${m.id}", url, title); true },
+                                    download = { val url = ServerMediaLibrary.playUrl(file) ?: return@SourceRow "Your jaskTV server isn't reachable"
+                                        viewModel.downloadProvider(template.copy(sourceUrl = url, tag = "Your library")) })
+                            },
                             torrentRoute = torrentRoute,
                             torrents = torrents?.map { r -> SourceRow(r.name, torrentDetail(r), recommended = if (r == best && pool.isEmpty()) recommendReason(r) else if (r == best) "Best torrent for this device" else null,
                                 play = { viewModel.playableRelease(r)?.let { url -> onPlayUrl("movie:${m.id}", url, title); true } ?: false },
@@ -400,6 +435,8 @@ fun SeriesDetailScreen(
     var castBack by androidx.compose.runtime.saveable.rememberSaveable(seriesId) { mutableStateOf<String?>(null) }
     var versions by remember(seriesId) { mutableStateOf<List<Series>>(kept?.versions ?: emptyList()) }
     val providers by viewModel.sources.collectAsState()
+    val serverFiles by ServerMediaLibrary.files.collectAsState()
+    LaunchedEffect(Unit) { ServerMediaLibrary.refresh() }
 
     LaunchedEffect(seriesId) {
         // Opens on an English version when the one asked for is tagged as another language (as films do).
@@ -459,12 +496,16 @@ fun SeriesDetailScreen(
         // "S1 E1 · A Beating Heart": the sheets', the player's and the menu's title for an episode (never the provider's
         // "(2025) (US) - S01E01 - …").
         fun episodeTitle(ep: Episode) = "S${ep.season} E${ep.episodeNumber} · " + cleanEpisodeTitle(episodeDisplayTitle(ep.title, s.name), ep.episodeNumber)
-        fun play(ep: app.opentv.data.model.Episode) {
-            onPlayEpisode("ep:${ep.id}", ep.streamUrl, episodeTitle(ep))
-        }
         var tmdbShow by remember(s.id) { mutableStateOf<app.opentv.catalogue.CanonicalShow?>(null) }
         LaunchedEffect(s.id) { tmdbShow = viewModel.canonicalShow(s) }
         val showTmdb = s.tmdbId?.trim()?.toIntOrNull() ?: tmdbShow?.tmdbId
+        val ownedShowFiles = remember(serverFiles, showTmdb) {
+            showTmdb?.let { id -> serverFiles.filter { it.isEpisode && it.tmdb == id.toLong() }.sortedByDescending { it.added } }.orEmpty()
+        }
+        fun play(ep: app.opentv.data.model.Episode) {
+            val owned = ownedShowFiles.firstOrNull { it.season == ep.season && it.episode == ep.episodeNumber }
+            onPlayEpisode("ep:${ep.id}", owned?.let(ServerMediaLibrary::playUrl) ?: ep.streamUrl, episodeTitle(ep))
+        }
         app.opentv.ui.JaskAmbientFrom(s.backdropUrl ?: s.posterUrl)
         val details = rememberTitleDetails(movie = false, tmdbId = showTmdb)
         val scores = rememberScores(details?.imdbId)
@@ -480,7 +521,9 @@ fun SeriesDetailScreen(
             }
         }
         val unknownSource = stringResource(R.string.rec_source_unknown)
-        val pool = versions.ifEmpty { listOf(s) }
+        // A library-only show has no provider version to select here; its owned episodes are offered in each episode's
+        // Sources sheet instead of appearing as a fake playlist copy.
+        val pool = (versions.ifEmpty { listOf(s) }).filter { it.sourceId != 0L }
         val providerName = { v: Series -> providers.firstOrNull { it.id == v.sourceId }?.name ?: unknownSource }
         var sourceSheet by remember { mutableStateOf(false) }
         // Sources for one episode (its download icon), and the show's Download (an episode, a season or the whole show),
@@ -496,7 +539,7 @@ fun SeriesDetailScreen(
         var downloadedOnly by remember(s.id) { mutableStateOf(false) }
         // Every playlist copy of the show and its episodes (the one shown first), for Sources and Download: the same
         // episode can be 4K in one playlist and 720p in another. Asked of each provider only once a sheet opens.
-        val copies = remember(pool, s.id) { pool.sortedWith(compareBy({ it.id != s.id }, { englishFirst(it.name) })) }
+        val copies = remember(pool, s.id) { pool.filter { it.sourceId != 0L }.sortedWith(compareBy({ it.id != s.id }, { englishFirst(it.name) })) }
         var copyEpisodes by remember(s.id) { mutableStateOf<Map<Long, List<Episode>>>(emptyMap()) }
         fun copyOf(v: Series, ep: Episode): Episode? = if (v.id == s.id) ep
             else copyEpisodes[v.id]?.firstOrNull { it.season == ep.season && it.episodeNumber == ep.episodeNumber }
@@ -548,17 +591,29 @@ fun SeriesDetailScreen(
             val best = remember(found) { found?.filter { packScope(it.name) == PackScope.EPISODE }?.let { bestForDevice(it, episode = true) } }
             SourcesSheet(episodeTitle(ep), title, episodeMode, null, { sourcesFor = null }) {
                 val rows = copies.mapNotNull { v -> copyOf(v, ep)?.let { v to it } }
+                val libraryRows = ownedShowFiles.filter { it.season == ep.season && it.episode == ep.episodeNumber }.mapIndexed { index, file ->
+                    SourceRow("Your library", android.text.format.Formatter.formatShortFileSize(context, file.size),
+                        recommended = if (index == 0) "Recommended: stored on your home server" else null,
+                        play = {
+                            val url = ServerMediaLibrary.playUrl(file) ?: return@SourceRow false
+                            onPlayEpisode("ep:${ep.id}", url, episodeTitle(ep)); true
+                        },
+                        download = {
+                            val url = ServerMediaLibrary.playUrl(file) ?: return@SourceRow "Your jaskTV server isn't reachable"
+                            viewModel.downloadProvider(episodeDownload(s, ep).copy(sourceUrl = url, tag = "Your library"))
+                        })
+                }
                 FetchEpisodeTech(rows.map { it.second })
                 SourcesPanel(mode = episodeMode, provider = rows.map { (v, e) ->
                     val (label, detail) = versionLines(v.name, "", providerName(v))
                     // The file's picture, codec and size, then whose copy it is. Downloads keep this episode's key, so
                     // the page's marks and progress find it whichever copy it came from.
                     SourceRow(label, listOfNotNull(ProviderTech.episodeLine(e.id)?.takeIf(String::isNotBlank), detail.takeIf(String::isNotBlank)).joinToString(" · "),
-                        recommended = if (v.id == s.id) providerRecommended(episodeMode) else null,
-                        play = { sourcesFor = null; if (v.id == s.id) play(ep) else onPlayEpisode("ep:${ep.id}", e.streamUrl, episodeTitle(ep)); true },
+                        recommended = if (v.id == s.id && libraryRows.isEmpty()) providerRecommended(episodeMode) else null,
+                        play = { sourcesFor = null; onPlayEpisode("ep:${ep.id}", e.streamUrl, episodeTitle(ep)); true },
                         download = { viewModel.downloadProvider(episodeDownload(s, ep).copy(sourceUrl = e.streamUrl, tag = v.sourceTag)) })
                 },
-                    torrentRoute = torrentRoute, torrents = found?.map { torrentRow(it, ep, best) })
+                    torrentRoute = torrentRoute, torrents = found?.map { torrentRow(it, ep, best) }, library = libraryRows)
             }
         }
         if (showDownload) {
@@ -598,6 +653,17 @@ fun SeriesDetailScreen(
                 // Each copy's files for these episodes, and what they add up to, so the rows can be weighed against
                 // each other and the torrents.
                 val copyRows = copies.mapNotNull { v -> targets.mapNotNull { ep -> copyOf(v, ep)?.let { ep to it } }.takeIf { it.isNotEmpty() }?.let { v to it } }
+                val serverPairs = targets.mapNotNull { ep ->
+                    ownedShowFiles.firstOrNull { it.season == ep.season && it.episode == ep.episodeNumber }?.let { ep to it }
+                }
+                val serverLibraryRows = if (serverPairs.isEmpty()) emptyList() else listOf(SourceRow("Your library",
+                    "${serverPairs.size} of ${targets.size} episodes · ${android.text.format.Formatter.formatShortFileSize(context, serverPairs.sumOf { it.second.size })}",
+                    recommended = if (serverPairs.size == targets.size) "Recommended: already stored on your home server" else null,
+                    download = {
+                        viewModel.downloadAll(serverPairs.mapNotNull { (ep, file) ->
+                            ServerMediaLibrary.playUrl(file)?.let { url -> episodeDownload(s, ep).copy(sourceUrl = url, tag = "Your library") }
+                        })
+                    }))
                 var copySizes by remember(targets) { mutableStateOf<Map<Long, String?>>(emptyMap()) }
                 LaunchedEffect(targets, copyRows.map { it.first.id }) {
                     copyRows.filter { it.first.id !in copySizes }.forEach { (v, pairs) ->
@@ -612,11 +678,12 @@ fun SeriesDetailScreen(
                         val count = if (pairs.size == targets.size) "${targets.size} episodes" else "${pairs.size} of ${targets.size} episodes"
                         SourceRow(label, listOfNotNull(ProviderTech.episodePicture(pairs.first().second.id)?.takeIf(String::isNotBlank), count,
                             copySizes[v.id], detail.takeIf(String::isNotBlank)).joinToString(" · "),
-                            recommended = if (v.id == s.id) providerRecommended(SourceMode.DOWNLOAD) else null,
+                            recommended = if (v.id == s.id && serverPairs.size != targets.size) providerRecommended(SourceMode.DOWNLOAD) else null,
                             download = { viewModel.downloadAll(pairs.map { (ep, e) -> episodeDownload(s, ep).copy(sourceUrl = e.streamUrl, tag = v.sourceTag) }) })
                     },
                     torrentRoute = torrentRoute,
                     providerNone = if (targets.isEmpty()) "They're all on this device already." else "None of your playlists has these.",
+                    library = serverLibraryRows,
                     torrents = if (targets.isEmpty()) emptyList() else found?.map { r ->
                         if (single != null) torrentRow(r, single, best)
                         else SourceRow(r.name, torrentDetail(r, "${targets.size} episodes from this pack"), recommended = if (r == best) "Best pack for this device" else null,
@@ -694,7 +761,7 @@ fun SeriesDetailScreen(
                                         pos?.takeIf { resuming && it.durationMillis > 0 }?.let { it.positionMillis.toFloat() / it.durationMillis }) { play(ep) }
                                 }
                                 Spacer(Modifier.width(8.dp))
-                                JaskSourceButton("Sources", pool.size) { sourceSheet = true }
+                                if (pool.isNotEmpty()) JaskSourceButton("Sources", pool.size) { sourceSheet = true }
                             }
                             Row(Modifier.fillMaxWidth().padding(top = 14.dp), horizontalArrangement = Arrangement.SpaceEvenly) {
                                 JaskActionTile(if (s.favourite) Icons.Filled.Star else Icons.Outlined.StarOutline, if (s.favourite) "On watchlist" else "Watchlist", active = s.favourite) {
@@ -711,7 +778,7 @@ fun SeriesDetailScreen(
                             JaskPlayPill((if (resuming) "Resume" else "Play") + " S${ep.season} · E${ep.episodeNumber}",
                                 pos?.takeIf { resuming && it.durationMillis > 0 }?.let { it.positionMillis.toFloat() / it.durationMillis }) { play(ep) }
                         }
-                        JaskSourceButton("Sources", pool.size) { sourceSheet = true }
+                        if (pool.isNotEmpty()) JaskSourceButton("Sources", pool.size) { sourceSheet = true }
                         app.opentv.ui.JaskGlassCircle(if (s.favourite) Icons.Filled.Star else Icons.Outlined.StarOutline,
                             stringResource(R.string.jask_watchlist), active = s.favourite) {
                             viewModel.toggleSeriesFavourite(s); series = s.copy(favourite = !s.favourite)
