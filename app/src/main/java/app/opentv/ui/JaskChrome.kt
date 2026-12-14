@@ -694,7 +694,11 @@ internal fun JaskHeader(onFilter: () -> Unit, onAccount: () -> Unit, modifier: M
         Spacer(Modifier.weight(1f))
         // Background work (account sync, provider downloads, guide, TMDB): a spinner that opens the details. First in the
         // row: it comes and goes, and appearing between the other buttons moved them under your finger.
-        JaskSyncButton()
+        // Takes no room in the row: it hangs to the left of the next button, so its coming and going never moves them.
+        Box(Modifier.layout { m, c ->
+            val p = m.measure(c.copy(minWidth = 0))
+            layout(0, p.height) { p.place(-p.width, 0) }
+        }) { JaskSyncButton() }
         JaskDownloadsButton()
         if (filterIcon != null) JaskGlassSurface(Modifier.size(48.dp), RoundedCornerShape(50), showFocus = true) {
             IconButton(onFilter, Modifier.jaskFocusRing().then(Modifier.fillMaxSize())) {
