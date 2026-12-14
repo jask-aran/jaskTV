@@ -1,0 +1,30 @@
+# jaskTV in Rune (github.com/anomalyco/rune): a thin client of the jaskTV server's /api, the same code natively on
+# Windows and in the browser (WebAssembly, served by the server at /web/). Builds as a member of a Rune checkout's
+# workspace (examples/jasktv), sharing its patches, profile and compiled Rune: see tools/rune.sh.
+[package]
+name = "jasktv"
+version = "0.1.0"
+edition.workspace = true
+license = "GPL-3.0-or-later"
+
+[lib]
+name = "jasktv_rune"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "jasktv"
+path = "src/main.rs"
+
+[dependencies]
+rune = { workspace = true, default-features = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+ureq = { version = "3", default-features = false }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = { workspace = true }
+wasm-bindgen-futures = { workspace = true }
+js-sys = { workspace = true }
+web-sys = { workspace = true, features = ["Window", "Request", "RequestInit", "Response", "Headers", "Location"] }
