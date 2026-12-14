@@ -59,7 +59,8 @@ import androidx.compose.ui.unit.sp
 import app.opentv.ui.SharedMediaCard
 import app.opentv.ui.SharedMediaHome
 import app.opentv.ui.SharedMediaHomeScreen
-import app.opentv.ui.SharedMediaImage
+import app.opentv.ui.LayoutClass
+import app.opentv.ui.LocalLayoutClass
 import app.opentv.ui.SharedMediaShelf
 import app.opentv.ui.SharedMediaShelfStyle
 import app.opentv.ui.SharedMediaPosterCard
@@ -88,6 +89,7 @@ fun JaskDesktopApp(onPlay: (url: String, title: String) -> Unit, start: Destinat
     var query by remember { mutableStateOf("") }
     var open by remember { mutableStateOf<Title?>(null) }
     var art by remember { mutableStateOf<String?>(null) }
+    CompositionLocalProvider(LocalLayoutClass provides LayoutClass.TABLET) {
     MaterialTheme(colorScheme = darkColorScheme(background = Canvas, surface = Color(0xFF1B1A19), primary = Ink, onPrimary = Canvas)) {
         Row(Modifier.fillMaxSize().background(Canvas)) {
             Sidebar(destination, query, { query = it }) { destination = it; open = null; query = "" }
@@ -104,6 +106,8 @@ fun JaskDesktopApp(onPlay: (url: String, title: String) -> Unit, start: Destinat
             }
         }
     }
+}
+
 }
 
 // ---- Sidebar -------------------------------------------------------------------------------
@@ -165,7 +169,7 @@ private fun HomeScreen(key: String, load: suspend () -> Home, onOpen: (Title) ->
     if (h == null) { if (error != null) Placeholder("Couldn't load: $error") else Loading(); return }
     val originals = remember(h) { (h.featured + h.sections.flatMap { it.items } + h.all).associateBy { it.key } }
     val shared = remember(h) {
-        fun Title.shared() = SharedMediaCard(key, title, poster, backdrop, year, rating, overview, rank, network, networkLogo, status, quality)
+        fun Title.shared() = SharedMediaCard(this.key, title, poster, backdrop, year, rating, overview, rank, network, networkLogo, status, quality)
         SharedMediaHome(
             featured = h.featured.map { it.shared() },
             sections = h.sections.map { section -> SharedMediaShelf(section.title.lowercase(), section.title,
@@ -174,10 +178,7 @@ private fun HomeScreen(key: String, load: suspend () -> Home, onOpen: (Title) ->
             all = h.all.map { it.shared() },
         )
     }
-    val image: SharedMediaImage = { url, imageModifier, contentScale, alignment, alpha ->
-        AsyncImage(desktopImageUrl(url), null, contentScale = contentScale, alignment = alignment, modifier = imageModifier, alpha = alpha)
-    }
-    SharedMediaHomeScreen(shared, image, wide = true,
+    SharedMediaHomeScreen(shared, wash = { Canvas },
         onOpen = { originals[it.key]?.let(onOpen) },
         onFeaturedChange = { onArt(it.backdrop ?: it.poster) })
 }
@@ -213,23 +214,15 @@ private fun qualityBadge(rank: Int): String? = when { rank >= 500 -> "8K"; rank 
 /** The shared poster card is used by Movies, Shows, Search and Library on desktop. */
 @Composable
 fun PosterCard(t: Title, onClick: () -> Unit) {
-    val card = t.sharedCard()
-    SharedMediaPosterCard(card, image = { url, imageModifier, contentScale, alignment, alpha ->
-        AsyncImage(desktopImageUrl(url), null, contentScale = contentScale, alignment = alignment, modifier = imageModifier, alpha = alpha)
-    }, onClick = onClick)
+    SharedMediaPosterCard(t.sharedCard(), onClick = onClick)
 }
 
 @Composable
 private fun WideCard(t: Title, modifier: Modifier, onClick: () -> Unit) {
-    SharedMediaWideCard(t.sharedCard(), image = { url, imageModifier, contentScale, alignment, alpha ->
-        AsyncImage(desktopImageUrl(url), null, contentScale = contentScale, alignment = alignment, modifier = imageModifier, alpha = alpha)
-    }, modifier = modifier, onClick = onClick)
+    SharedMediaWideCard(t.sharedCard(), modifier, onClick)
 }
 
 private fun Title.sharedCard() = SharedMediaCard(key, title, poster, backdrop, year, rating, overview, rank, network, networkLogo, status, quality)
-
-/** The desktop cards can use larger TMDB poster variants than the old w342-sized thumbnails. */
-private fun desktopImageUrl(url: String?): String? = url?.replace("/t/p/w500/", "/t/p/w780/")
 
 // ---- Search, Library -------------------------------------------------------------------------
 

@@ -29,7 +29,7 @@ import androidx.compose.foundation.gestures.animateScrollBy
  * entered as a whole and decides where focus lands inside it. Rows not drawn yet are scrolled in first. Up from the
  * first slot on the page is left alone, so it reaches the header as before.
  */
-internal class JaskSlots(private val grid: LazyGridState, private val scope: CoroutineScope) {
+class JaskSlots(private val grid: LazyGridState, private val scope: CoroutineScope) {
     private val requesters = HashMap<Any, FocusRequester>()
     private var pending: kotlinx.coroutines.Job? = null
     /** The lazy key of the slot holding focus. */
@@ -39,7 +39,7 @@ internal class JaskSlots(private val grid: LazyGridState, private val scope: Cor
     fun unregister(key: Any, requester: FocusRequester) { if (requesters[key] === requester) requesters.remove(key) }
 
     /** Focuses the slot for [key] if it is drawn. */
-    fun request(key: Any): Boolean = requesters[key]?.let { runCatching { it.requestFocus() }.getOrDefault(false) } ?: false
+    fun request(key: Any): Boolean = requesters[key]?.let { runCatching { requestJaskSlotFocus(it) }.getOrDefault(false) } ?: false
 
     /** Handles Down (+1) or Up (-1). False: not ours to handle (let focus move as usual). */
     fun move(dir: Int): Boolean {
@@ -88,10 +88,10 @@ internal class JaskSlots(private val grid: LazyGridState, private val scope: Cor
         row.firstOrNull { it.column == column } ?: row.filter { it.column < column }.maxByOrNull { it.column } ?: row.minByOrNull { it.column }
 }
 
-internal val LocalJaskSlots = staticCompositionLocalOf<JaskSlots?> { null }
+val LocalJaskSlots = staticCompositionLocalOf<JaskSlots?> { null }
 
 /** The grid side: TV only. Put on the LazyVerticalGrid. */
-internal fun Modifier.jaskSlotKeys(slots: JaskSlots?): Modifier = if (slots == null) this else onPreviewKeyEvent { e ->
+fun Modifier.jaskSlotKeys(slots: JaskSlots?): Modifier = if (slots == null) this else onPreviewKeyEvent { e ->
     if (e.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
     when (e.key) {
         Key.DirectionDown -> slots.move(+1)
@@ -105,9 +105,11 @@ internal fun Modifier.jaskSlotKeys(slots: JaskSlots?): Modifier = if (slots == n
  * enters it as a focus group, so put this on the item's outer focus group (a shelf's [jaskShelf] row, a card).
  */
 @Composable
-internal fun Modifier.jaskSlot(key: Any): Modifier {
+fun Modifier.jaskSlot(key: Any): Modifier {
     val slots = LocalJaskSlots.current ?: return this
     val requester = remember { FocusRequester() }
     DisposableEffect(slots, key) { slots.register(key, requester); onDispose { slots.unregister(key, requester) } }
     return focusRequester(requester).onFocusChanged { if (it.hasFocus) slots.focused = key }
 }
+
+internal expect fun requestJaskSlotFocus(requester: FocusRequester): Boolean

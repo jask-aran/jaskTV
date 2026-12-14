@@ -85,15 +85,14 @@ private fun CanonicalMoviesContent(vm: VodViewModel, onOpen: (Movie) -> Unit,
                 placeholder = { Text(stringResource(R.string.catalogue_search)) })
         }
         val home by vm.movieHome.collectAsState()
-        val h = home
         val serverFiles by ServerMediaLibrary.files.collectAsState()
         val serverTitles = remember(serverFiles) { ServerMediaLibrary.titles(serverFiles, movie = true).filter { it.tmdbId != null } }
         val serverTmdb = remember(serverTitles) { serverTitles.mapNotNull { it.tmdbId }.toSet() }
         LaunchedEffect(Unit) { ServerMediaLibrary.refresh() }
         val openTitle = rememberHomeOpener { title -> vm.openHomeMovie(title)?.let(onOpen) }
-        val watchlist = remember(vm) { HomeWatchlist(vm::homeOnWatchlist, vm::toggleHomeWatchlist) }
-        val header: (androidx.compose.foundation.lazy.grid.LazyGridScope.(Int) -> Unit)? = if ((h != null || serverTitles.isNotEmpty()) && shell && query.isBlank()) { columns ->
-            if (h != null) jaskHome(h, columns, watchlist, openTitle)
+        val homeFeed = rememberHomeFeed(home, openTitle)
+        val header: (androidx.compose.foundation.lazy.grid.LazyGridScope.(Int) -> Unit)? = if ((homeFeed != null || serverTitles.isNotEmpty()) && shell && query.isBlank()) { columns ->
+            homeFeed?.invoke(this, columns)
             serverMediaShelf(serverTitles, columns, onOpen, {})
         } else null
         val hits by vm.movieSearch.collectAsState()

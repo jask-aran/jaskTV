@@ -166,14 +166,13 @@ fun SeriesScreen(
         val serverTmdb = remember(serverTitles) { serverTitles.mapNotNull { it.tmdbId }.toSet() }
         LaunchedEffect(Unit) { ServerMediaLibrary.refresh() }
         val openTitle = rememberHomeOpener { title -> viewModel.openHomeShow(title)?.let(onOpenSeries) }
-        val watchlist = androidx.compose.runtime.remember(viewModel) { HomeWatchlist(viewModel::homeOnWatchlist, viewModel::toggleHomeWatchlist) }
+        val homeFeed = rememberHomeFeed(home, openTitle)
         if (query.isNotBlank()) {
             JaskSearchResults(hits, stringResource(R.string.jask_no_matches, query.trim()), openTitle)
             return
         }
-        val h = home
-        val header: (androidx.compose.foundation.lazy.grid.LazyGridScope.(Int) -> Unit)? = if (h != null || serverTitles.isNotEmpty()) { columns ->
-            if (h != null) jaskHome(h, columns, watchlist, openTitle)
+        val header: (androidx.compose.foundation.lazy.grid.LazyGridScope.(Int) -> Unit)? = if (homeFeed != null || serverTitles.isNotEmpty()) { columns ->
+            homeFeed?.invoke(this, columns)
             serverMediaShelf(serverTitles, columns, {}, onOpenSeries)
         } else null
         // The home is its shelves only (no "All shows" grid under them): the full catalogue query isn't run at all.

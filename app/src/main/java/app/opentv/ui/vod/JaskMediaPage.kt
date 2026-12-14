@@ -1,5 +1,8 @@
 package app.opentv.ui.vod
 
+import app.opentv.ui.HeroOverlap
+import app.opentv.ui.heroOverhang
+import app.opentv.ui.heroScrims
 import androidx.compose.foundation.gestures.detectTapGestures
 import kotlinx.coroutines.launch
 import androidx.compose.foundation.focusable
@@ -122,20 +125,6 @@ internal fun Modifier.jaskPageBackground(tint: Color, list: LazyListState, heroH
     }
 }
 
-/** Wide heroes: how far the art carries on under the content below, and how far it starts below the top. */
-internal val HeroOverlap = 210.dp
-internal val HeroShift = 44.dp
-
-/**
- * Reports a height [overlap] shorter than the content measures, so the content draws on under the
- * next items of a list (which are drawn later, on top). Touches only reach the reported part.
- */
-internal fun Modifier.heroOverhang(overlap: androidx.compose.ui.unit.Dp) = this.then(Modifier.layout { measurable, constraints ->
-    val extra = overlap.roundToPx()
-    val placeable = measurable.measure(constraints.copy(maxHeight = androidx.compose.ui.unit.Constraints.Infinity))
-    layout(placeable.width, (placeable.height - extra).coerceAtLeast(0)) { placeable.place(0, 0) }
-})
-
 /** Fades this content out from [startPx] down to its bottom edge (the art under the shelf). */
 internal fun Modifier.heroFadeOut(startPx: Float) = graphicsLayer {
     compositingStrategy = androidx.compose.ui.graphics.CompositingStrategy.Offscreen
@@ -143,22 +132,6 @@ internal fun Modifier.heroFadeOut(startPx: Float) = graphicsLayer {
     drawContent()
     drawRect(Brush.verticalGradient(0f to Color.Black, 0.45f to Color.Black.copy(alpha = 0.6f), 1f to Color.Transparent,
         startY = startPx, endY = size.height), blendMode = androidx.compose.ui.graphics.BlendMode.DstIn)
-}
-
-/**
- * Wide hero scrims over art that starts [shiftPx] down: a dark band above the art under the header,
- * a left scrim behind the text, a little darkening for the title near [heroPx], then [ink] (the
- * page's colour) only in the part under the next row.
- */
-internal fun androidx.compose.ui.graphics.drawscope.DrawScope.heroScrims(heroPx: Float, shiftPx: Float, ink: Color) {
-    drawRect(Color(0xFF0C0B0A), size = androidx.compose.ui.geometry.Size(size.width, shiftPx + 1f))
-    drawRect(Brush.verticalGradient(0f to Color(0xFF0C0B0A), 0.35f to Color.Black.copy(alpha = 0.45f), 1f to Color.Transparent,
-        startY = shiftPx, endY = shiftPx + heroPx * 0.35f))
-    drawRect(Brush.horizontalGradient(0f to Color.Black.copy(alpha = 0.6f), 0.45f to Color.Black.copy(alpha = 0.15f), 0.7f to Color.Transparent))
-    val start = heroPx * 0.55f
-    val f = ((heroPx - start) / (size.height - start)).coerceIn(0.01f, 0.99f)
-    drawRect(Brush.verticalGradient(0f to Color.Transparent, f to Color.Black.copy(alpha = 0.22f), 1f to ink.copy(alpha = 0.55f),
-        startY = start, endY = size.height))
 }
 
 /** TMDB's largest backdrop: phones crop a wide image to a near-square hero, so w1280 looked soft. */

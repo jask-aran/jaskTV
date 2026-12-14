@@ -24,12 +24,15 @@ kotlin {
     }
 
     sourceSets {
+        androidMain.dependencies { implementation(libs.coil.compose) }
+        jvmMain.dependencies { implementation(libs.coil3.compose) }
         commonMain.dependencies {
             api(compose.runtime)
             api(compose.foundation)
             api(compose.ui)
             api(compose.animation)
             api(compose.material3)
+            api(compose.materialIconsExtended)
             api(libs.room.runtime)
             api(libs.room.paging)
             api(libs.androidx.paging.common)
@@ -56,6 +59,7 @@ room {
 }
 
 dependencies {
+    add("androidMainImplementation", platform(libs.androidx.compose.bom))
     add("kspAndroid", libs.room.compiler)
     add("kspJvm", libs.room.compiler)
 }

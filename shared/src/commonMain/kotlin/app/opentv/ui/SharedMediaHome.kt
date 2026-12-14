@@ -5,16 +5,21 @@
  */
 package app.opentv.ui
 
-import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
+import androidx.compose.foundation.focusGroup
+import androidx.compose.foundation.lazy.LazyListPrefetchStrategy
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.lazy.grid.LazyGridScope
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material3.Icon
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
@@ -22,7 +27,7 @@ import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
@@ -34,22 +39,40 @@ import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.focus.FocusDirection
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.ColorMatrix
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Shape
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 /** Shared visual data for a catalogue card. Android and desktop adapt their own repositories to this shape. */
 @Immutable
@@ -67,6 +90,7 @@ data class SharedMediaCard(
     val status: String? = null,
     val quality: Int = 0,
     val available: Boolean = true,
+    val comingSoon: String? = null,
 )
 
 @Immutable
@@ -83,212 +107,306 @@ enum class SharedMediaShelfStyle { POSTERS, WIDE }
 data class SharedMediaHome(
     val featured: List<SharedMediaCard>,
     val sections: List<SharedMediaShelf>,
-    val allTitle: String,
-    val all: List<SharedMediaCard>,
+    val allTitle: String = "",
+    val all: List<SharedMediaCard> = emptyList(),
 )
 
-/** The shell supplies its platform image loader; the shared catalogue owns sizing, placement and transitions. */
-typealias SharedMediaImage = @Composable (
-    String?, Modifier, ContentScale, Alignment, Float,
-) -> Unit
-
-/** Shared catalogue home for wide layouts and a reusable feed for the Android paged grid. */
 @Composable
 fun SharedMediaHomeScreen(
     home: SharedMediaHome,
-    image: SharedMediaImage,
     modifier: Modifier = Modifier,
-    wide: Boolean = true,
+    wash: () -> Color = { Color(0xFF141312) },
     onOpen: (SharedMediaCard) -> Unit,
     onFeaturedChange: (SharedMediaCard) -> Unit = {},
 ) {
     val grid = rememberLazyGridState()
+    val wide = LocalLayoutClass.current.isWide
     LaunchedEffect(home.featured.isEmpty(), home.all.firstOrNull()?.key) {
         if (home.featured.isEmpty()) home.all.firstOrNull()?.let(onFeaturedChange)
     }
-    LazyVerticalGrid(
-        columns = if (wide) GridCells.Adaptive(168.dp) else GridCells.Fixed(3),
-        state = grid,
-        modifier = modifier.fillMaxSize(),
-        contentPadding = PaddingValues(start = if (wide) 40.dp else 16.dp, end = if (wide) 40.dp else 16.dp,
-            bottom = if (wide) 48.dp else 24.dp),
-        horizontalArrangement = Arrangement.spacedBy(if (wide) 18.dp else 10.dp),
-        verticalArrangement = Arrangement.spacedBy(if (wide) 14.dp else 10.dp),
-    ) {
-        if (home.featured.isNotEmpty()) {
-            item(key = "shared-home-featured", span = { GridItemSpan(maxLineSpan) }) {
-                SharedFeatured(home.featured, image, wide, onOpen, onFeaturedChange)
-            }
+    BoxWithConstraints(modifier.fillMaxSize()) {
+        val viewportHeight = maxHeight
+        LazyVerticalGrid(
+            columns = if (wide) GridCells.Adaptive(150.dp) else GridCells.Fixed(3),
+            state = grid,
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 48.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            sharedMediaHome(home, wide, viewportHeight, wash, onOpen, onFeaturedChange)
         }
-        home.sections.forEach { shelf ->
-            item(key = "shared-home-heading-${shelf.key}", span = { GridItemSpan(maxLineSpan) }) {
-                Text(shelf.title, color = SharedInk, style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(top = 8.dp, bottom = 2.dp))
+    }
+}
+
+typealias HomePoster = @Composable (SharedMediaCard, () -> Unit) -> Unit
+typealias HomeHeroBadges = @Composable (SharedMediaCard, Boolean) -> Unit
+
+/** The same feed inside a platform's grid. Android's grid also hosts paged results and the server library. */
+fun LazyGridScope.sharedMediaHome(
+    home: SharedMediaHome,
+    wide: Boolean,
+    viewportHeight: Dp,
+    wash: () -> Color,
+    onOpen: (SharedMediaCard) -> Unit,
+    onFeaturedChange: (SharedMediaCard) -> Unit,
+    poster: HomePoster = { card, open -> SharedMediaPosterCard(card, onClick = open) },
+    badges: HomeHeroBadges = { card, center -> SharedHeroFacts(card, center) },
+    headerSpace: @Composable () -> Unit = { Spacer(Modifier.height(72.dp)) },
+) {
+    if (home.featured.isNotEmpty()) {
+        item(key = "home-featured", span = { GridItemSpan(maxLineSpan) }) {
+            SharedFeatured(home.featured, Modifier.homeBleed(16.dp), viewportHeight, wash, onOpen, onFeaturedChange, badges)
+        }
+    } else {
+        item(key = "home-top", span = { GridItemSpan(maxLineSpan) }) { headerSpace() }
+    }
+    home.sections.forEachIndexed { index, shelf ->
+        item(key = "home-h-${shelf.key}", span = { GridItemSpan(maxLineSpan) }) {
+            Text(shelf.title, color = Color(0xFFF4F4F4), style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(top = if (index == 0 && home.featured.isNotEmpty()) 0.dp else 10.dp))
+        }
+        when {
+            wide -> item(key = "home-shelf-${shelf.key}", span = { GridItemSpan(maxLineSpan) }) {
+                SharedHomeShelf(shelf, poster, onOpen)
             }
-            if (wide) {
-                item(key = "shared-home-shelf-${shelf.key}", span = { GridItemSpan(maxLineSpan) }) {
-                    LazyRow(horizontalArrangement = Arrangement.spacedBy(16.dp), contentPadding = PaddingValues(vertical = 4.dp)) {
-                        items(shelf.items, key = { it.key }) { card ->
-                            if (shelf.style == SharedMediaShelfStyle.WIDE) {
-                                SharedMediaWideCard(card, image, Modifier.width(340.dp)) { onOpen(card) }
-                            } else {
-                                SharedMediaPosterCard(card, image, Modifier.width(176.dp)) { onOpen(card) }
-                            }
-                        }
+            shelf.style == SharedMediaShelfStyle.POSTERS -> items(shelf.items.take(6), key = { "home-${shelf.key}-${it.key}" }) { card ->
+                poster(card) { onOpen(card) }
+            }
+            else -> shelf.items.take(4).chunked(2).forEachIndexed { row, pair ->
+                item(key = "home-${shelf.key}-row$row", span = { GridItemSpan(maxLineSpan) }) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        pair.forEach { card -> SharedMediaWideCard(card, Modifier.weight(1f)) { onOpen(card) } }
+                        repeat(2 - pair.size) { Spacer(Modifier.weight(1f)) }
                     }
                 }
-            } else if (shelf.style == SharedMediaShelfStyle.POSTERS) {
-                items(shelf.items.take(6), key = { "${shelf.key}-${it.key}" }) { card ->
-                    SharedMediaPosterCard(card, image) { onOpen(card) }
-                }
-            } else {
-                shelf.items.take(4).chunked(2).forEachIndexed { row, pair ->
-                    item(key = "shared-home-wide-${shelf.key}-$row", span = { GridItemSpan(maxLineSpan) }) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            pair.forEach { card -> SharedMediaWideCard(card, image, Modifier.weight(1f)) { onOpen(card) } }
-                            repeat(2 - pair.size) { Spacer(Modifier.weight(1f)) }
-                        }
-                    }
-                }
             }
         }
-        if (home.all.isNotEmpty()) {
-            item(key = "shared-home-all-heading", span = { GridItemSpan(maxLineSpan) }) {
-                Text(home.allTitle, color = SharedInk, style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(top = 12.dp, bottom = 2.dp))
-            }
-            items(home.all, key = { "all-${it.key}" }) { card ->
-                SharedMediaPosterCard(card, image) { onOpen(card) }
-            }
+    }
+    if (home.all.isNotEmpty()) {
+        item(key = "home-all", span = { GridItemSpan(maxLineSpan) }) {
+            Text(home.allTitle, color = SharedInk, style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(top = 12.dp))
         }
+        items(home.all, key = { "all-${it.key}" }) { card -> poster(card) { onOpen(card) } }
     }
 }
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun SharedFeatured(
-    titles: List<SharedMediaCard>,
-    image: SharedMediaImage,
-    wide: Boolean,
-    onOpen: (SharedMediaCard) -> Unit,
-    onFeaturedChange: (SharedMediaCard) -> Unit,
-) {
-    val pager = rememberPagerState { titles.size }
-    LaunchedEffect(pager.settledPage, titles.size) {
-        val current = titles[pager.settledPage.coerceIn(0, titles.lastIndex)]
-        onFeaturedChange(current)
-        if (titles.size > 1) {
-            delay(12_000)
-            if (!pager.isScrollInProgress) pager.animateScrollToPage((pager.settledPage + 1) % titles.size, animationSpec = tween(900))
+private fun SharedHomeShelf(shelf: SharedMediaShelf, poster: HomePoster, onOpen: (SharedMediaCard) -> Unit) {
+    val prefetch = remember { LazyListPrefetchStrategy(nestedPrefetchItemCount = 12) }
+    val state = rememberLazyListState(prefetchStrategy = prefetch)
+    val tv = LocalLayoutClass.current == LayoutClass.TV
+    val focus = rememberJaskShelfFocus(state)
+    val modifier = Modifier.homeBleed(16.dp).then(if (tv) Modifier.jaskSlot("home-shelf-${shelf.key}").jaskShelf(focus) else Modifier)
+    LazyRow(modifier, state = state, contentPadding = PaddingValues(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+        itemsIndexed(shelf.items, key = { _, card -> "shelf-${shelf.key}-${card.key}" }) { index, card ->
+            val entry = if (tv) Modifier.jaskShelfItem(focus, index) else Modifier
+            if (shelf.style == SharedMediaShelfStyle.WIDE) {
+                SharedMediaWideCard(card, entry.width(340.dp)) { onOpen(card) }
+            } else {
+                Box(entry.width(158.dp)) { poster(card) { onOpen(card) } }
+            }
         }
     }
-    Box(Modifier.fillMaxWidth().height(if (wide) 520.dp else 390.dp)) {
-        HorizontalPager(pager, Modifier.fillMaxSize(), key = { titles[it].key }, beyondViewportPageCount = 1) { page ->
-            val title = titles[page]
-            Box(Modifier.fillMaxSize().clickable { onOpen(title) }) {
-                image(heroUrl(title.backdrop ?: title.poster), Modifier.fillMaxSize(), ContentScale.Crop, Alignment.TopCenter, 1f)
-                Box(Modifier.fillMaxSize().background(Brush.horizontalGradient(
-                    0f to Color.Black.copy(alpha = .12f), .36f to Color.Black.copy(alpha = .82f),
-                    .75f to Color.Black.copy(alpha = .34f), 1f to Color.Transparent)))
-                Box(Modifier.fillMaxSize().background(Brush.verticalGradient(.48f to Color.Transparent, 1f to Color.Black.copy(alpha = .72f))))
+}
+
+/** Lets a full-span grid item ignore the grid's side padding. */
+fun Modifier.homeBleed(side: Dp): Modifier = layout { measurable, constraints ->
+    val extra = (side * 2).roundToPx()
+    val width = constraints.maxWidth + extra
+    val placeable = measurable.measure(constraints.copy(minWidth = width, maxWidth = width))
+    layout(constraints.maxWidth, placeable.height) { placeable.place(-extra / 2, 0) }
+}
+
+@OptIn(ExperimentalFoundationApi::class, androidx.compose.ui.ExperimentalComposeUiApi::class)
+@Composable
+fun SharedFeatured(
+    titles: List<SharedMediaCard>,
+    modifier: Modifier,
+    viewportHeight: Dp,
+    wash: () -> Color,
+    onOpen: (SharedMediaCard) -> Unit,
+    onFeaturedChange: (SharedMediaCard) -> Unit = {},
+    badges: HomeHeroBadges = { card, center -> SharedHeroFacts(card, center) },
+) {
+    if (titles.isEmpty()) return
+    val wide = LocalLayoutClass.current.isWide
+    val tv = LocalLayoutClass.current == LayoutClass.TV
+    val pager = rememberPagerState { titles.size }
+    val scope = rememberCoroutineScope()
+    val featuredChange by rememberUpdatedState(onFeaturedChange)
+    val current = titles[pager.currentPage.coerceIn(0, titles.lastIndex)]
+    val settled = titles[pager.settledPage.coerceIn(0, titles.lastIndex)]
+    LaunchedEffect(settled) { featuredChange(settled) }
+    var heroFocused by remember { mutableStateOf(false) }
+    LaunchedEffect(pager.settledPage, titles.size, heroFocused) {
+        if (!heroFocused && titles.size > 1) {
+            delay(14_000)
+            if (!pager.isScrollInProgress) pager.animateScrollToPage((pager.settledPage + 1) % titles.size, animationSpec = tween(1_100))
+        }
+    }
+    val height = (viewportHeight * 0.74f).coerceIn(340.dp, 680.dp)
+    val density = LocalDensity.current
+    val heroPx = with(density) { height.toPx() }
+    val tail = with(density) { 200.dp.toPx() }
+    var top by remember { mutableFloatStateOf(0f) }
+    val visible = { ((heroPx + top) / (heroPx * .6f)).coerceIn(0f, 1f) }
+    val bounds = if (wide) Modifier.heroOverhang(HeroOverlap).height(height + HeroOverlap)
+        .onGloballyPositioned { top = it.positionInRoot().y }
+    else Modifier.aspectRatio(0.9f).drawBehind {
+        val ink = wash()
+        drawRect(Brush.verticalGradient(listOf(ink, ink.copy(alpha = 0f)), startY = size.height - 1f, endY = size.height + tail),
+            topLeft = Offset(0f, size.height - 1f), size = Size(size.width, tail))
+    }
+    Box(modifier.fillMaxWidth().then(bounds)) {
+        HorizontalPager(pager, Modifier.fillMaxSize().then(if (wide) Modifier.graphicsLayer { alpha = visible() } else Modifier),
+            key = { titles[it].key }, beyondViewportPageCount = 1) { page ->
+            val card = titles[page]
+            val art = card.backdrop ?: card.poster
+            Box(Modifier.fillMaxSize()) {
                 if (wide) {
-                    Row(Modifier.align(Alignment.BottomStart).fillMaxWidth().padding(start = 44.dp, end = 44.dp, bottom = 36.dp),
-                        verticalAlignment = Alignment.Bottom) {
-                        Column(Modifier.weight(1f).widthIn(max = 600.dp)) {
-                            Text(title.title, color = Color.White, style = MaterialTheme.typography.displaySmall,
-                                fontWeight = FontWeight.Bold, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                            Spacer(Modifier.height(10.dp))
-                            Text(sharedFacts(title), color = Color(0xFFDADADA), style = MaterialTheme.typography.bodyMedium,
-                                maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            title.overview?.takeIf(String::isNotBlank)?.let {
-                                Spacer(Modifier.height(12.dp))
-                                Text(it, color = Color(0xFFDADADA), style = MaterialTheme.typography.bodyMedium,
-                                    maxLines = 3, overflow = TextOverflow.Ellipsis)
-                            }
-                        }
-                        Spacer(Modifier.width(32.dp))
-                        SharedHeroDetailsButton { onOpen(title) }
+                    Box(Modifier.fillMaxSize().drawWithContent {
+                        drawContent()
+                        val ink = wash()
+                        val start = heroPx - 24.dp.toPx()
+                        drawRect(Brush.verticalGradient(0f to ink.copy(alpha = 0f), .45f to ink.copy(alpha = .4f), 1f to ink,
+                            startY = start, endY = size.height), topLeft = Offset(0f, start))
+                    }) {
+                        JaskImage(art, null, Modifier.fillMaxSize().padding(top = HeroShift), ContentScale.Crop,
+                            Alignment.TopCenter, size = JaskImageSize.HERO)
+                        Box(Modifier.fillMaxSize().drawBehind { heroScrims(heroPx, HeroShift.toPx(), wash()) })
                     }
                 } else {
-                    Column(Modifier.align(Alignment.BottomCenter).widthIn(max = 520.dp)
-                        .padding(start = 20.dp, end = 20.dp, bottom = 22.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                        Text(title.title, color = Color.White, style = MaterialTheme.typography.headlineMedium,
-                            fontWeight = FontWeight.Bold, maxLines = 2, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center)
-                        Spacer(Modifier.height(8.dp))
-                        Text(sharedFacts(title), color = Color(0xFFDADADA), style = MaterialTheme.typography.bodyMedium,
-                            maxLines = 1, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center)
-                        title.overview?.takeIf(String::isNotBlank)?.let {
-                            Spacer(Modifier.height(8.dp))
-                            Text(it, color = Color(0xFFCFCFCF), style = MaterialTheme.typography.bodySmall,
-                                maxLines = 2, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center)
-                        }
+                    JaskImage(art, null, Modifier.fillMaxSize(), ContentScale.Crop, Alignment.TopCenter, size = JaskImageSize.HERO)
+                    Box(Modifier.fillMaxSize().background(Brush.verticalGradient(
+                        0f to Color.Black.copy(alpha = .55f), .2f to Color.Transparent, .55f to Color.Transparent,
+                        .8f to Color.Black.copy(alpha = .18f), 1f to Color.Transparent)))
+                    Box(Modifier.fillMaxSize().drawBehind {
+                        val ink = wash()
+                        drawRect(Brush.verticalGradient(.5f to ink.copy(alpha = 0f), .8f to ink.copy(alpha = .75f), 1f to ink))
+                    })
+                }
+                Box(Modifier.fillMaxWidth().then(if (wide) Modifier.height(height) else Modifier.fillMaxHeight())
+                    .focusProperties { canFocus = false }.clickable { onOpen(card) })
+            }
+        }
+        // Only the artwork slides. Text and controls keep their position, including d-pad focus.
+        val textAlpha = remember { Animatable(1f) }
+        LaunchedEffect(current.key) { textAlpha.snapTo(0f); textAlpha.animateTo(1f, tween(260)) }
+        Box(Modifier.fillMaxWidth().then(if (wide) Modifier.height(height) else Modifier.fillMaxHeight())) {
+            if (wide) {
+                Row(Modifier.align(Alignment.BottomStart).fillMaxWidth().padding(start = 44.dp, end = 44.dp, bottom = 36.dp),
+                    verticalAlignment = Alignment.Bottom) {
+                    Column(Modifier.weight(1f).graphicsLayer { alpha = textAlpha.value * visible() }) {
+                        Column(Modifier.widthIn(max = 600.dp)) { SharedHeroText(current, center = false, badges) }
                     }
+                    Spacer(Modifier.width(32.dp))
+                    val focus = if (tv) Modifier.jaskSlot("home-featured").onFocusChanged { heroFocused = it.hasFocus }
+                        .focusProperties {
+                            exit = { direction ->
+                                val step = when (direction) {
+                                    FocusDirection.Left -> -1
+                                    FocusDirection.Right -> 1
+                                    else -> 0
+                                }
+                                if (step == 0) FocusRequester.Default else {
+                                    if (titles.size > 1) scope.launch {
+                                        val next = (pager.currentPage + step + titles.size) % titles.size
+                                        pager.animateScrollToPage(next, animationSpec = tween(450))
+                                    }
+                                    FocusRequester.Cancel
+                                }
+                            }
+                        }.focusGroup() else Modifier.onFocusChanged { heroFocused = it.hasFocus }
+                    Box(focus) { SharedHeroDetailsButton { onOpen(current) } }
+                }
+            } else {
+                Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(start = 24.dp, end = 24.dp, bottom = 18.dp)
+                    .graphicsLayer { alpha = textAlpha.value }, horizontalAlignment = Alignment.CenterHorizontally) {
+                    SharedHeroText(current, center = true, badges)
                 }
             }
         }
         if (titles.size > 1) Row(Modifier.align(if (wide) Alignment.BottomStart else Alignment.BottomCenter)
-            .padding(start = if (wide) 10.dp else 0.dp, bottom = 12.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            repeat(titles.size) { i ->
-                Box(Modifier.size(if (i == pager.currentPage) 22.dp else 7.dp, 7.dp).clip(RoundedCornerShape(50))
-                    .background(if (i == pager.currentPage) Color.White else Color.White.copy(alpha = .35f)))
+            .padding(start = if (wide) 44.dp else 0.dp, bottom = if (wide) HeroOverlap + 14.dp else 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            repeat(titles.size) { page ->
+                val selected = page == pager.currentPage
+                Box(Modifier.size(if (selected) 7.dp else 5.dp).clip(CircleShape)
+                    .background(if (selected) Color.White else Color.White.copy(alpha = .4f)))
             }
         }
+    }
+}
+
+@Composable
+private fun SharedHeroText(card: SharedMediaCard, center: Boolean, badges: HomeHeroBadges) {
+    val alignment = if (center) TextAlign.Center else TextAlign.Start
+    Text(card.title, color = Color.White,
+        style = if (center) MaterialTheme.typography.headlineMedium else MaterialTheme.typography.displaySmall,
+        fontWeight = FontWeight.Bold, maxLines = 2, overflow = TextOverflow.Ellipsis, textAlign = alignment)
+    Spacer(Modifier.height(if (center) 8.dp else 10.dp))
+    badges(card, center)
+    card.overview?.takeIf(String::isNotBlank)?.let {
+        Spacer(Modifier.height(if (center) 8.dp else 12.dp))
+        Text(it, color = Color(0xFFDADADA),
+            style = if (center) MaterialTheme.typography.bodySmall else MaterialTheme.typography.bodyMedium,
+            maxLines = if (center) 2 else 3, overflow = TextOverflow.Ellipsis, textAlign = alignment)
     }
 }
 
 @Composable
 private fun SharedHeroDetailsButton(onClick: () -> Unit) {
     val shape = RoundedCornerShape(50)
-    Text("Details", color = Color.White, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold,
-        modifier = Modifier.height(52.dp).clip(shape).background(Color.White.copy(alpha = .2f))
-            .border(1.dp, Color.White.copy(alpha = .25f), shape).clickable(onClick = onClick)
-            .padding(horizontal = 26.dp, vertical = 14.dp))
-}
-
-@Composable
-fun SharedMediaPosterCard(card: SharedMediaCard, image: SharedMediaImage, modifier: Modifier = Modifier, onClick: () -> Unit) {
-    val interaction = remember { MutableInteractionSource() }
-    val focused by interaction.collectIsFocusedAsState()
-    val hovered by interaction.collectIsHoveredAsState()
-    val active = focused || hovered
-    val scale by animateFloatAsState(if (active) 1.035f else 1f, tween(100), label = "sharedPosterScale")
-    val shape = RoundedCornerShape(10.dp)
-    Column(Modifier.fillMaxWidth().hoverable(interaction)
-        .clickable(interactionSource = interaction, indication = null, onClick = onClick)
-        .graphicsLayer { scaleX = scale; scaleY = scale }.then(modifier).padding(top = 7.dp)) {
-        Box(Modifier.fillMaxWidth().aspectRatio(2f / 3f).shadow(if (active) 14.dp else 5.dp, shape).clip(shape)
-            .background(SharedCard).drawWithContent {
-                drawContent()
-                if (active) drawRoundRect(Color.White.copy(alpha = .95f), style = Stroke(2.dp.toPx()),
-                    cornerRadius = androidx.compose.ui.geometry.CornerRadius(10.dp.toPx()))
-            }) {
-            image(card.poster, Modifier.fillMaxSize(), ContentScale.Crop, Alignment.Center, if (card.available) 1f else .62f)
-            SharedPosterBadges(card, image, Modifier.matchParentSize())
-        }
-        Text(card.title, color = if (card.available) SharedInk else SharedDim, style = MaterialTheme.typography.labelLarge,
-            minLines = 2, maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 6.dp))
+    Row(Modifier.jaskFocusLift(key = "hero:open").jaskFocusEntry().height(52.dp).clip(shape).jaskWhiteFill(shape)
+        .clickable(onClick = onClick).padding(horizontal = 26.dp), verticalAlignment = Alignment.CenterVertically) {
+        Icon(Icons.Outlined.Info, null, tint = Color.White, modifier = Modifier.size(24.dp))
+        Spacer(Modifier.width(6.dp))
+        Text("Details", color = Color.White, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
     }
 }
 
 @Composable
-private fun SharedPosterBadges(card: SharedMediaCard, image: SharedMediaImage, modifier: Modifier = Modifier) {
+private fun SharedHeroFacts(card: SharedMediaCard, center: Boolean) {
+    val text = listOfNotNull(card.rank?.let { "#$it this week" }, card.year?.toString(), card.network, card.status,
+        card.rating?.takeIf { it > 0 }?.let { "★ ${ratingText(it)}" }, sharedQuality(card.quality),
+        card.comingSoon ?: "Not on your sources".takeUnless { card.available }).joinToString("  ·  ")
+    if (text.isNotEmpty()) Text(text, color = SharedMuted, style = MaterialTheme.typography.bodyMedium,
+        maxLines = 1, overflow = TextOverflow.Ellipsis, textAlign = if (center) TextAlign.Center else TextAlign.Start)
+}
+
+@Composable
+fun SharedMediaPosterCard(card: SharedMediaCard, modifier: Modifier = Modifier, onClick: () -> Unit) {
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    val shape = RoundedCornerShape(8.dp)
+    Column(modifier.fillMaxWidth().hoverable(interaction).jaskCard(interaction, key = "poster:${card.title}:${card.poster}", onClick = onClick)
+        .padding(start = 2.dp, end = 2.dp, bottom = 2.dp, top = 7.dp)) {
+        Box(Modifier.fillMaxWidth().aspectRatio(2f / 3f).shadow(if (hovered) 12.dp else 5.dp, shape).clip(shape)
+            .background(SharedCard).jaskCardArt(interaction, 8.dp)) {
+            JaskImage(card.poster, null, Modifier.fillMaxSize(), ContentScale.Crop,
+                alpha = if (card.available) 1f else .7f, colorFilter = UnavailableFilter.takeUnless { card.available }, size = JaskImageSize.POSTER)
+            SharedPosterBadges(card, Modifier.matchParentSize())
+        }
+        Text(card.title, color = if (card.available) SharedInk else SharedDim, style = MaterialTheme.typography.labelLarge,
+            minLines = 2, maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 5.dp))
+    }
+}
+
+@Composable
+private fun SharedPosterBadges(card: SharedMediaCard, modifier: Modifier = Modifier) {
     Box(modifier) {
-        card.rank?.let { BadgeText("#$it", Modifier.align(Alignment.TopStart).padding(5.dp)) }
+        card.rank?.let { BadgeText("$it", Modifier.align(Alignment.TopStart).padding(5.dp)) }
         val quality = sharedQuality(card.quality)
-        if (!quality.isNullOrBlank() || !card.network.isNullOrBlank() || !card.networkLogo.isNullOrBlank() || !card.available) {
-            val label = if (!card.available) "Not available" else listOfNotNull(quality, card.network).joinToString(" · ")
-            if (label.isNotBlank()) BadgeText(label, Modifier.align(Alignment.TopEnd).padding(5.dp))
-        }
+        val label = if (!card.available) card.comingSoon ?: "Not on your sources" else listOfNotNull(quality, card.network).joinToString(" · ")
+        if (label.isNotBlank()) BadgeText(label, Modifier.align(Alignment.TopEnd).padding(5.dp))
         card.networkLogo?.takeIf(String::isNotBlank)?.let {
-            image(it, Modifier.align(Alignment.TopEnd).padding(top = 30.dp, end = 8.dp).widthIn(max = 54.dp).height(13.dp),
-                ContentScale.Fit, Alignment.Center, 1f)
+            JaskImage(it, null, Modifier.align(Alignment.TopEnd).padding(top = 30.dp, end = 8.dp).widthIn(max = 54.dp).height(13.dp))
         }
-        val foot = listOfNotNull(card.year?.toString(), card.status,
-            card.rating?.takeIf { it > 0 }?.let { "★ ${ratingText(it)}" })
-        if (foot.isNotEmpty()) Text(foot.joinToString(" · "), color = Color.White, style = MaterialTheme.typography.labelSmall,
-            maxLines = 1, overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.align(Alignment.BottomStart).padding(6.dp).clip(RoundedCornerShape(6.dp))
-                .background(Color.Black.copy(alpha = .68f)).padding(horizontal = 5.dp, vertical = 3.dp))
+        val foot = listOfNotNull(card.year?.toString(), card.status, card.rating?.takeIf { it > 0 }?.let { "★ ${ratingText(it)}" })
+        if (foot.isNotEmpty()) BadgeText(foot.joinToString(" · "), Modifier.align(Alignment.BottomStart).padding(6.dp))
     }
 }
 
@@ -300,29 +418,19 @@ private fun BadgeText(text: String, modifier: Modifier = Modifier) {
 }
 
 @Composable
-fun SharedMediaWideCard(card: SharedMediaCard, image: SharedMediaImage, modifier: Modifier = Modifier, onClick: () -> Unit) {
+fun SharedMediaWideCard(card: SharedMediaCard, modifier: Modifier = Modifier, onClick: () -> Unit) {
     val interaction = remember { MutableInteractionSource() }
-    val focused by interaction.collectIsFocusedAsState()
-    val hovered by interaction.collectIsHoveredAsState()
-    val active = focused || hovered
-    val scale by animateFloatAsState(if (active) 1.025f else 1f, tween(100), label = "sharedWideScale")
-    val shape: Shape = RoundedCornerShape(12.dp)
-    Box(Modifier.aspectRatio(16f / 9f).shadow(if (active) 14.dp else 4.dp, shape).clip(shape).background(SharedCard)
-        .hoverable(interaction).clickable(interactionSource = interaction, indication = null, onClick = onClick)
-        .graphicsLayer { scaleX = scale; scaleY = scale }.then(modifier)
-        .drawWithContent {
-            drawContent()
-            if (active) drawRoundRect(Color.White.copy(alpha = .95f), style = Stroke(2.dp.toPx()),
-                cornerRadius = androidx.compose.ui.geometry.CornerRadius(12.dp.toPx()))
-        }) {
-        image(card.backdrop ?: card.poster, Modifier.fillMaxSize(), ContentScale.Crop, Alignment.Center, if (card.available) 1f else .65f)
-        Box(Modifier.fillMaxSize().background(Brush.verticalGradient(.38f to Color.Transparent, 1f to Color.Black.copy(alpha = .84f))))
-        SharedPosterBadges(card, image, Modifier.matchParentSize())
-        Column(Modifier.align(Alignment.BottomStart).fillMaxWidth().padding(12.dp)) {
-            Text(card.title, color = SharedInk, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold,
+    Box(modifier.jaskCard(interaction, key = "wide:${card.key}", onClick = onClick).aspectRatio(16f / 9f)
+        .clip(RoundedCornerShape(10.dp)).background(SharedCard).jaskCardArt(interaction)) {
+        JaskImage(card.backdrop ?: card.poster, null, Modifier.fillMaxSize(), ContentScale.Crop,
+            alpha = if (card.available) 1f else .7f, colorFilter = UnavailableFilter.takeUnless { card.available }, size = JaskImageSize.BACKDROP)
+        Box(Modifier.fillMaxSize().background(Brush.verticalGradient(.45f to Color.Transparent, 1f to Color.Black.copy(alpha = .8f))))
+        if (!card.available) BadgeText(card.comingSoon ?: "Not on your sources", Modifier.align(Alignment.TopEnd).padding(6.dp))
+        Column(Modifier.align(Alignment.BottomStart).padding(8.dp)) {
+            Text(card.title, color = SharedInk, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold,
                 maxLines = 1, overflow = TextOverflow.Ellipsis)
-            val subtitle = listOfNotNull(card.network, card.status, card.year?.toString(), card.rating?.takeIf { it > 0 }?.let { "★ ${ratingText(it)}" })
-                .joinToString(" · ")
+            val subtitle = listOfNotNull(card.network, card.status, card.year?.toString().takeIf { card.network == null },
+                card.rating?.takeIf { it > 0 }?.let { "★ ${ratingText(it)}" }).joinToString(" · ")
             if (subtitle.isNotBlank()) Text(subtitle, color = SharedMuted, style = MaterialTheme.typography.labelSmall,
                 maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
@@ -332,14 +440,10 @@ fun SharedMediaWideCard(card: SharedMediaCard, image: SharedMediaImage, modifier
 private val SharedInk = Color(0xFFF4F1ED)
 private val SharedMuted = Color(0xFFD0D0D0)
 private val SharedDim = Color(0xFFA9A49F)
-private val SharedCard = Color(0xFF26231F)
+private val SharedCard = Color(0xFF282522)
+private val UnavailableFilter = ColorFilter.colorMatrix(ColorMatrix().apply { setToSaturation(.25f) })
 
-private fun sharedFacts(card: SharedMediaCard): String = listOfNotNull(
-    card.rank?.let { "#$it this week" }, card.year?.toString(), card.network, card.status,
-    card.rating?.takeIf { it > 0 }?.let { "★ ${ratingText(it)}" }, sharedQuality(card.quality),
-).joinToString("  ·  ")
-
-private fun ratingText(value: Double) = ((value * 10.0 + 0.5).toInt() / 10.0).toString()
+private fun ratingText(value: Double) = ((value * 10 + .5).toInt() / 10.0).toString()
 
 private fun sharedQuality(rank: Int): String? = when {
     rank >= 500 -> "8K"
@@ -348,5 +452,3 @@ private fun sharedQuality(rank: Int): String? = when {
     rank >= 100 -> "SD"
     else -> null
 }
-
-private fun heroUrl(url: String?): String? = url?.replace("/t/p/w1280/", "/t/p/original/")?.replace("/w1280/", "/original/")

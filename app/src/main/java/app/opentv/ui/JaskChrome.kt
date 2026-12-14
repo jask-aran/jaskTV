@@ -406,7 +406,13 @@ internal fun JaskMediaAmbient(content: @Composable () -> Unit) {
 @Composable
 internal fun JaskAmbientFrom(url: String?) {
     val ambient = LocalJaskAmbient.current ?: return
-    LaunchedEffect(url) { if (url != null) { ambient.art = url; JaskLastArt = url } }
+    LaunchedEffect(url) { ambient.showArtwork(url) }
+}
+
+internal fun JaskAmbient.showArtwork(url: String?) {
+    if (url == null) return
+    art = url
+    JaskLastArt = url
 }
 
 /** Dims the area behind the status bar (top) or navigation bar (bottom) so content shows through but the bar stays legible. */
