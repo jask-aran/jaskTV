@@ -313,13 +313,21 @@ internal fun JaskHero(title: String, artUrl: String?, fallbackArt: String?, fact
 @Composable
 private fun HeroTitle(title: String, logo: String?, wide: Boolean) {
     var failed by remember(logo) { mutableStateOf(false) }
-    // While the logo loads, the title as text in the logo's space, so the page never opens without a name.
-    if (logo != null && !failed) coil.compose.SubcomposeAsyncImage(logo, title, contentScale = ContentScale.Fit,
-        alignment = if (wide) Alignment.BottomStart else Alignment.BottomCenter, onError = { failed = true },
-        loading = { Box(Modifier.fillMaxSize(), contentAlignment = if (wide) Alignment.BottomStart else Alignment.BottomCenter) {
-            Text(title, color = Color.White, style = if (wide) MaterialTheme.typography.displaySmall else MaterialTheme.typography.headlineMedium,
-                fontWeight = FontWeight.Bold, maxLines = 2, overflow = TextOverflow.Ellipsis, textAlign = if (wide) TextAlign.Start else TextAlign.Center) } },
-        modifier = Modifier.padding(horizontal = if (wide) 0.dp else 24.dp).widthIn(max = if (wide) 460.dp else 320.dp).height(if (wide) 140.dp else 96.dp))
+    var shown by remember(logo) { mutableStateOf(false) }
+    // While the logo loads, the title as text in the logo's space, so the page never opens without a name; once the
+    // logo arrives the two cross-fade rather than the text snapping to art.
+    val logoAlpha by androidx.compose.animation.core.animateFloatAsState(if (shown) 1f else 0f,
+        androidx.compose.animation.core.tween(260), label = "logoAlpha")
+    if (logo != null && !failed) Box(Modifier.padding(horizontal = if (wide) 0.dp else 24.dp).widthIn(max = if (wide) 460.dp else 320.dp)
+        .height(if (wide) 140.dp else 96.dp), contentAlignment = if (wide) Alignment.BottomStart else Alignment.BottomCenter) {
+        if (logoAlpha < 1f) Text(title, color = Color.White, style = if (wide) MaterialTheme.typography.displaySmall else MaterialTheme.typography.headlineMedium,
+            fontWeight = FontWeight.Bold, maxLines = 2, overflow = TextOverflow.Ellipsis, textAlign = if (wide) TextAlign.Start else TextAlign.Center,
+            modifier = Modifier.graphicsLayer { alpha = 1f - logoAlpha })
+        coil.compose.AsyncImage(logo, title, contentScale = ContentScale.Fit,
+            alignment = if (wide) Alignment.BottomStart else Alignment.BottomCenter,
+            onSuccess = { shown = true }, onError = { failed = true },
+            modifier = Modifier.matchParentSize().graphicsLayer { alpha = logoAlpha })
+    }
     else if (wide) Text(title, color = Color.White, style = MaterialTheme.typography.displaySmall, fontWeight = FontWeight.Bold,
         maxLines = 2, overflow = TextOverflow.Ellipsis)
     else Text(title, color = Color.White, style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold,
