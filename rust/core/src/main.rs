@@ -409,7 +409,11 @@ impl Core {
                             "html" => "text/html; charset=utf-8", "js" | "mjs" => "text/javascript", "wasm" => "application/wasm", "css" => "text/css",
                             "json" => "application/json", "png" => "image/png", "svg" => "image/svg+xml", "ttf" => "font/ttf", "woff2" => "font/woff2",
                             _ => "application/octet-stream" };
-                        let _ = request.respond(Response::from_file(f).with_header(header("Content-Type", kind)).with_header(header("Cache-Control", "no-cache")));
+                        // The loader names app.js and app_bg.wasm with ?v=<content hash>, and snippets/ folders are named by
+                        // their content: those never change under one URL, so the browser keeps them (and the compiled wasm).
+                        let fixed = query.contains_key("v") || rel.first() == Some(&"snippets");
+                        let cache = if fixed { "public, max-age=31536000, immutable" } else { "no-cache" };
+                        let _ = request.respond(Response::from_file(f).with_header(header("Content-Type", kind)).with_header(header("Cache-Control", cache)));
                         return;
                     }
                     Err(_) => Response::from_string("not found").with_status_code(404),
