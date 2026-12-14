@@ -460,7 +460,7 @@ fn device_name() -> String {
 /// What a core of [role] offers devices. A helper doesn't stream (no torrents, no Stremio add-on).
 pub fn capabilities(role: &str) -> Vec<&'static str> {
     let mut c = vec!["xtream-cache", "guide", "guide-extra", "tmdb", "images", "deltas", "meta"];
-    if role != "helper" { c.extend(["live-cache", "releases", "play", "stremio"]); }
+    if role != "helper" { c.extend(["live-cache", "releases", "play", "stremio", "library"]); }
     c
 }
 

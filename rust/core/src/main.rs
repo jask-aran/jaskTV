@@ -10,6 +10,7 @@
 
 mod deltas;
 mod images;
+mod library;
 mod lanpeer;
 mod link;
 mod matcher;
@@ -60,6 +61,8 @@ pub struct Config {
     pub advertise: Vec<String>,
     /// An https:// address that reaches core from anywhere (e.g. a Cloudflare Tunnel to a helper on a VPS).
     pub public_url: String,
+    /// Where core keeps the films and episodes it downloads for the home network. Blank: "library" beside core.
+    pub library_dir: String,
 }
 
 fn base_dir() -> std::path::PathBuf {
@@ -105,7 +108,7 @@ fn fail(message: &str) -> ! {
     std::process::exit(1)
 }
 
-struct Core { helper: bool, shared: Arc<shared::Shared>, guides: Arc<guides::Guides>, status_now: std::sync::atomic::AtomicBool, search: Search, link: Arc<Link>, provider: Arc<provider::Provider>, matcher: Arc<matcher::Matcher>, services: Arc<services::Services>, lan: Arc<lanpeer::LanPeer>, images: Arc<images::Images>, meta: meta::Meta }
+struct Core { helper: bool, shared: Arc<shared::Shared>, guides: Arc<guides::Guides>, status_now: std::sync::atomic::AtomicBool, search: Search, link: Arc<Link>, provider: Arc<provider::Provider>, matcher: Arc<matcher::Matcher>, services: Arc<services::Services>, lan: Arc<lanpeer::LanPeer>, images: Arc<images::Images>, meta: meta::Meta, library: Option<Arc<library::Library>> }
 
 /// Windows hands a program's open handles to the programs it starts. Core's output is usually core.log, and services
 /// started with it kept the file open after core stopped, so the next core couldn't write it and failed to start.
@@ -225,8 +228,13 @@ fn main() {
         std::thread::spawn(move || services.run());
     }
     let helper = cfg.role == "helper";
+    // Only a full core stores copies for the home network.
+    let library = (!helper).then(|| Arc::new(library::Library::new(
+        if cfg.library_dir.is_empty() { base_dir().join("library") } else { cfg.library_dir.clone().into() })));
+    if let Some(l) = &library { eprintln!("  library: {}", l.dir().display()); }
     if helper { eprintln!("  role: helper (matching, lists, guide, posters; no torrents or streaming)"); }
-    let core = Arc::new(Core { helper, shared, guides, status_now: std::sync::atomic::AtomicBool::new(false), search: Search::new(cfg, services.clone()), link, provider, matcher, services, lan, images, meta: meta::Meta::new(base_dir().join("cache").join("meta")) });
+    let core = Arc::new(Core { helper, shared, guides, status_now: std::sync::atomic::AtomicBool::new(false), search: Search::new(cfg, services.clone()), link, provider, matcher, services, lan, images, meta: meta::Meta::new(base_dir().join("cache").join("meta")), library });
+    if let Some(l) = core.library.clone() { std::thread::spawn(move || l.run()); }
     // Core's status as an account record ("cst", under core's id), for the control panel: it reads it even when core
     // is off or out of reach (showing when it was last seen). Written when something changed (at most every 2 minutes)
     // and at least every 15 minutes.
@@ -272,7 +280,7 @@ fn main() {
 type Reply = Response<std::io::Cursor<Vec<u8>>>;
 
 impl Core {
-    fn handle(&self, request: Request) {
+    fn handle(&self, mut request: Request) {
         let (raw_path, query) = match request.url().split_once('?') {
             Some((p, q)) => (decode(p), parse_query(q)),
             None => (decode(request.url()), HashMap::new()),
@@ -384,6 +392,27 @@ impl Core {
             (["action", "restart", name], true) => match services::Kind::from_name(name).ok_or_else(|| "unknown service".to_string()).and_then(|k| self.services.restart(k)) {
                 Ok(m) => json_response(json!({ "ok": true, "message": m })),
                 Err(e) => json_response(json!({ "ok": false, "message": e })),
+            },
+            // The home library: what core has stored, copies to fetch, and the files themselves (with seeking).
+            (["library"], true) => match &self.library {
+                Some(l) if *request.method() == tiny_http::Method::Post => {
+                    let mut body = String::new();
+                    let _ = std::io::Read::read_to_string(&mut std::io::Read::take(request.as_reader(), 64 * 1024), &mut body);
+                    match serde_json::from_str::<Value>(&body).map_err(|e| e.to_string()).and_then(|b| l.add(&b)) {
+                        Ok(id) => json_response(json!({ "ok": true, "id": id })),
+                        Err(e) => json_response(json!({ "ok": false, "message": e })).with_status_code(400),
+                    }
+                }
+                Some(l) => json_response(l.list()),
+                None => Response::from_string("this core has no library").with_status_code(404),
+            },
+            (["library", id, "remove"], true) => match &self.library {
+                Some(l) if l.remove(id) => json_response(json!({ "ok": true })),
+                _ => Response::from_string("not found").with_status_code(404),
+            },
+            (["library", id, _name], true) => match self.library.as_ref().and_then(|l| l.file(id)) {
+                Some((file, _)) => { library::serve(request, &file); return; }
+                None => Response::from_string("not found").with_status_code(404),
             },
             (["manifest.json"] | ["stream", ..] | ["play", ..], true) if self.helper => Response::from_string("this core is a helper: it doesn't stream").with_status_code(404),
             (["manifest.json"], true) => json_response(self.search.manifest()),
