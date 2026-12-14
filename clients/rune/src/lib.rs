@@ -286,7 +286,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     s.clock = now;
     let mut changed = false;
     // The waves move on a 30 Hz clock that redraws only the background, not the view.
-    if s.play.is_none() { s.waves_time.set((now % 10_000.0) as f32); }
+    if s.play.is_none() && ui::waves_mode() == "live" { s.waves_time.set((now % 10_000.0) as f32); }
     let art = s.current_art();
     if art != s.art {
         s.art = art.clone();
@@ -322,7 +322,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         tx.wake_after(std::time::Duration::from_millis(250));
         changed = true;
     } else {
-        tx.wake_after(std::time::Duration::from_millis(33));
+        tx.wake_after(std::time::Duration::from_millis(if ui::waves_mode() == "live" { 33 } else { 400 }));
     }
     changed
 }

@@ -69,7 +69,8 @@ fn bayer8(a: vec2<f32>) -> f32 { return bayer2(0.25 * a) * 0.0625 + bayer2(0.5 *
 fn fs_main(in: RuneShaderIn) -> @location(0) vec4<f32> {
     let view = u_rune.size * u_rune.scale;
     let xy = in.uv * view;
-    let time = u_rune.params[0].x;
+    var time = u_rune.params[0].x;
+    if (time < 0.0) { time = u_rune.time; }
     let cell = floor(xy / 2.0);
     let p = cell * 2.0 / view.y;
     let q = p * 2.2 + 0.45 * vec2<f32>(sin(p.y * 2.6 + time * 0.2), cos(p.x * 2.1 - time * 0.16));
@@ -85,12 +86,25 @@ fn fs_main(in: RuneShaderIn) -> @location(0) vec4<f32> {
 }
 "#;
 
+/// `JASKTV_WAVES`: off, clock (Rune's frame clock) or live (a 30 Hz Live value, the default). For measuring.
+pub fn waves_mode() -> &'static str {
+    static MODE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    #[cfg(not(target_arch = "wasm32"))]
+    let env = std::env::var("JASKTV_WAVES").ok();
+    #[cfg(target_arch = "wasm32")]
+    let env: Option<String> = None;
+    MODE.get_or_init(|| env.unwrap_or_else(|| "live".into()))
+}
+
 thread_local! { static WAVES: ShaderSpec = ShaderSpec::new(WAVES_WGSL); }
 
 /// The desktop app's moving background: dithered waves in four tones of the current art's colour.
 fn waves(s: &State) -> El {
-    let shader = WAVES.with(|spec| ElementShader::new(spec))
-        .live_f32(&s.waves_time).uniform_f32(0.0).uniform_f32(0.0).uniform_f32(0.0)
+    let mode = waves_mode();
+    if mode == "off" { return el().key("waves").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(Color::BLACK); }
+    let shader = WAVES.with(|spec| ElementShader::new(spec));
+    let shader = if mode == "clock" { shader.with_clock().uniform_f32(-1.0) } else { shader.live_f32(&s.waves_time) };
+    let shader = shader.uniform_f32(0.0).uniform_f32(0.0).uniform_f32(0.0)
         .live_vec4(&s.inks[0]).live_vec4(&s.inks[1]).live_vec4(&s.inks[2]).live_vec4(&s.inks[3]);
     el().key("waves").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(Color::BLACK).shader(shader)
 }

@@ -27,6 +27,7 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.pager.HorizontalPager
@@ -126,8 +127,8 @@ fun SharedMediaHomeScreen(
     onOpen: (SharedMediaCard) -> Unit,
     onFeaturedChange: (SharedMediaCard) -> Unit = {},
     afterHero: (LazyGridScope.() -> Unit)? = null,
+    grid: LazyGridState = rememberLazyGridState(),
 ) {
-    val grid = rememberLazyGridState()
     val wide = LocalLayoutClass.current.isWide
     LaunchedEffect(home.featured.isEmpty(), home.all.firstOrNull()?.key) {
         if (home.featured.isEmpty()) home.all.firstOrNull()?.let(onFeaturedChange)

@@ -180,12 +180,7 @@ private fun HomeScreen(key: String, onOpen: (Title) -> Unit, onArt: (String?) ->
         SharedMediaHome(
             featured = h.featured.map { it.shared() },
             sections = h.sections.map { section -> SharedMediaShelf(section.title.lowercase(), section.title,
-                if (section.wide) SharedMediaShelfStyle.WIDE else SharedMediaShelfStyle.POSTERS, section.items.map { it.shared() }) }
-                .let { list ->
-                    if (owned.isEmpty()) list
-                    else list.take(1) + SharedMediaShelf("server-recent", "Recently added to your server", SharedMediaShelfStyle.POSTERS,
-                        owned.take(20).map { it.first.shared().copy(owned = false) }) + list.drop(1)
-                },
+                if (section.wide) SharedMediaShelfStyle.WIDE else SharedMediaShelfStyle.POSTERS, section.items.map { it.shared() }) },
             allTitle = if (key == "shows") "All shows" else "All movies",
             all = h.all.map { it.shared() },
         )
@@ -204,9 +199,11 @@ private fun HomeScreen(key: String, onOpen: (Title) -> Unit, onArt: (String?) ->
         }
     }
     if (!browse.active) {
+        val grid = androidx.compose.foundation.lazy.grid.rememberLazyGridState()
+        Bench.scroll(grid)
         SharedMediaHomeScreen(shared, wash = { Canvas },
             onOpen = { originals[it.key]?.let(onOpen) },
-            onFeaturedChange = { onArt(it.backdrop ?: it.poster) }, afterHero = bar)
+            onFeaturedChange = { onArt(it.backdrop ?: it.poster) }, afterHero = bar, grid = grid)
         return
     }
     LaunchedEffect(list.firstOrNull()?.key) { list.firstOrNull()?.let { onArt(it.backdrop ?: it.poster) } }
