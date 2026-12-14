@@ -25,9 +25,11 @@ kotlin {
 
     sourceSets {
         commonMain.dependencies {
-            implementation(compose.runtime)
-            implementation(compose.foundation)
-            implementation(compose.ui)
+            api(compose.runtime)
+            api(compose.foundation)
+            api(compose.ui)
+            api(compose.animation)
+            api(compose.material3)
             api(libs.room.runtime)
             api(libs.room.paging)
             api(libs.androidx.paging.common)

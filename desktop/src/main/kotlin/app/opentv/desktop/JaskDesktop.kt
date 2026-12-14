@@ -56,6 +56,14 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import app.opentv.ui.SharedMediaCard
+import app.opentv.ui.SharedMediaHome
+import app.opentv.ui.SharedMediaHomeScreen
+import app.opentv.ui.SharedMediaImage
+import app.opentv.ui.SharedMediaShelf
+import app.opentv.ui.SharedMediaShelfStyle
+import app.opentv.ui.SharedMediaPosterCard
+import app.opentv.ui.SharedMediaWideCard
 import coil3.compose.AsyncImage
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -155,92 +163,28 @@ private fun HomeScreen(key: String, load: suspend () -> Home, onOpen: (Title) ->
     LaunchedEffect(key) { runCatching { load() }.onSuccess { home = it }.onFailure { error = it.message ?: it.toString(); it.printStackTrace() } }
     val h = home
     if (h == null) { if (error != null) Placeholder("Couldn't load: $error") else Loading(); return }
-    val grid = rememberLazyGridState()
-    LazyVerticalGrid(GridCells.Adaptive(168.dp), state = grid, modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(start = 40.dp, end = 40.dp, bottom = 48.dp),
-        horizontalArrangement = Arrangement.spacedBy(18.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-        item(span = { GridItemSpan(maxLineSpan) }) {
-            if (h.featured.isNotEmpty()) Hero(h.featured, onOpen, onArt) else { Spacer(Modifier.height(32.dp)); onArt(h.all.firstOrNull()?.backdrop) }
-        }
-        h.sections.forEach { s ->
-            item(span = { GridItemSpan(maxLineSpan) }) { Shelf(s, onOpen) }
-        }
-        item(span = { GridItemSpan(maxLineSpan) }) { SectionTitle(if (key == "shows") "All shows" else "All movies", Modifier.padding(top = 12.dp)) }
-        items(h.all, key = { "all-" + it.key }) { PosterCard(it) { onOpen(it) } }
+    val originals = remember(h) { (h.featured + h.sections.flatMap { it.items } + h.all).associateBy { it.key } }
+    val shared = remember(h) {
+        fun Title.shared() = SharedMediaCard(key, title, poster, backdrop, year, rating, overview, rank, network, networkLogo, status, quality)
+        SharedMediaHome(
+            featured = h.featured.map { it.shared() },
+            sections = h.sections.map { section -> SharedMediaShelf(section.title.lowercase(), section.title,
+                if (section.wide) SharedMediaShelfStyle.WIDE else SharedMediaShelfStyle.POSTERS, section.items.map { it.shared() }) },
+            allTitle = if (key == "shows") "All shows" else "All movies",
+            all = h.all.map { it.shared() },
+        )
     }
+    val image: SharedMediaImage = { url, imageModifier, contentScale, alignment, alpha ->
+        AsyncImage(desktopImageUrl(url), null, contentScale = contentScale, alignment = alignment, modifier = imageModifier, alpha = alpha)
+    }
+    SharedMediaHomeScreen(shared, image, wide = true,
+        onOpen = { originals[it.key]?.let(onOpen) },
+        onFeaturedChange = { onArt(it.backdrop ?: it.poster) })
 }
 
 @Composable
 private fun SectionTitle(text: String, modifier: Modifier = Modifier) =
     Text(text, color = Ink, fontSize = 20.sp, fontWeight = FontWeight.SemiBold, modifier = modifier)
-
-/** A titled horizontal row with arrow buttons (mouse users can't swipe). */
-@Composable
-private fun Shelf(s: Section, onOpen: (Title) -> Unit) {
-    val list = rememberLazyListState()
-    val scope = rememberCoroutineScope()
-    Column(Modifier.padding(top = 6.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            SectionTitle(s.title, Modifier.weight(1f))
-            ArrowButton(Icons.Default.ChevronLeft) { scope.launch { list.animateScrollBy(-900f) } }
-            Spacer(Modifier.width(8.dp))
-            ArrowButton(Icons.Default.ChevronRight) { scope.launch { list.animateScrollBy(900f) } }
-        }
-        Spacer(Modifier.height(10.dp))
-        LazyRow(state = list, horizontalArrangement = Arrangement.spacedBy(18.dp), contentPadding = PaddingValues(end = 8.dp)) {
-            items(s.items, key = { it.key }) { t ->
-                if (s.wide) WideCard(t, Modifier.width(380.dp)) { onOpen(t) }
-                else Box(Modifier.width(176.dp)) { PosterCard(t) { onOpen(t) } }
-            }
-        }
-    }
-}
-
-@Composable
-private fun ArrowButton(icon: ImageVector, onClick: () -> Unit) {
-    Box(Modifier.size(34.dp).clip(CircleShape).background(Color.White.copy(alpha = .1f)).clickable(onClick = onClick), contentAlignment = Alignment.Center) {
-        Icon(icon, null, tint = Ink, modifier = Modifier.size(22.dp))
-    }
-}
-
-/** Full-width featured hero: art on the right fading into the page, text and actions on the left. */
-@OptIn(ExperimentalFoundationApi::class)
-@Composable
-private fun Hero(titles: List<Title>, onOpen: (Title) -> Unit, onArt: (String?) -> Unit) {
-    val pager = rememberPagerState { titles.size }
-    LaunchedEffect(pager.settledPage) {
-        onArt(titles[pager.settledPage].backdrop)
-        delay(12_000)
-        if (titles.size > 1) pager.animateScrollToPage((pager.settledPage + 1) % titles.size, animationSpec = tween(900))
-    }
-    Box(Modifier.fillMaxWidth().height(540.dp).padding(top = 0.dp)) {
-        HorizontalPager(pager, Modifier.fillMaxSize().clip(RoundedCornerShape(bottomStart = 0.dp))) { page ->
-            val t = titles[page]
-            Box(Modifier.fillMaxSize().clickable { onOpen(t) }) {
-                AsyncImage(t.backdrop?.replace("/w1280/", "/original/"), null, contentScale = ContentScale.Crop,
-                    alignment = Alignment.TopCenter, modifier = Modifier.fillMaxSize().fadeEdges())
-                Column(Modifier.align(Alignment.BottomStart).fillMaxWidth(0.5f).padding(start = 8.dp, bottom = 46.dp)) {
-                    Text(t.title, color = Color.White, fontSize = 44.sp, fontWeight = FontWeight.Black, lineHeight = 46.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                    Spacer(Modifier.height(10.dp))
-                    Text(listOfNotNull(t.rank?.let { "#$it this week" }, t.year?.toString(), t.network, t.status, rating(t.rating)).joinToString("  ·  "),
-                        color = Color(0xFFDADADA), fontSize = 15.sp)
-                    t.overview?.let { Spacer(Modifier.height(12.dp)); Text(it, color = Color(0xFFCFCFCF), fontSize = 15.sp, maxLines = 3, overflow = TextOverflow.Ellipsis, lineHeight = 21.sp) }
-                    Spacer(Modifier.height(20.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        PillButton("Watch now", Icons.Default.PlayArrow, primary = true) { onOpen(t) }
-                        PillButton("Details", Icons.Outlined.Info, primary = false) { onOpen(t) }
-                    }
-                }
-            }
-        }
-        Row(Modifier.align(Alignment.BottomStart).padding(start = 8.dp, bottom = 18.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            repeat(titles.size) { i ->
-                Box(Modifier.size(if (i == pager.currentPage) 22.dp else 7.dp, 7.dp).clip(RoundedCornerShape(50))
-                    .background(if (i == pager.currentPage) Color.White else Color.White.copy(alpha = .35f)))
-            }
-        }
-    }
-}
 
 /** Art fades out to the left (behind the text) and at the bottom, into the waves page. */
 private fun Modifier.fadeEdges() = graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen).drawWithContent {
@@ -266,80 +210,26 @@ private fun rating(r: Double?) = r?.takeIf { it > 0 }?.let { "★ " + String.for
 
 private fun qualityBadge(rank: Int): String? = when { rank >= 500 -> "8K"; rank >= 400 -> "4K"; rank >= 200 -> "HD"; rank >= 100 -> "SD"; else -> null }
 
-/** Poster with the phone's badges: rank circle and quality/network pill overhanging the top corners. */
+/** The shared poster card is used by Movies, Shows, Search and Library on desktop. */
 @Composable
 fun PosterCard(t: Title, onClick: () -> Unit) {
-    val hover = remember { MutableInteractionSource() }
-    val hovered by hover.collectIsHoveredAsState()
-    val o = 7.dp
-    Column(Modifier.fillMaxWidth().hoverable(hover).clickable(hover, null, onClick = onClick).padding(top = o + 1.dp)) {
-        Box(Modifier.fillMaxWidth().aspectRatio(2f / 3f).graphicsLayer { val s = if (hovered) 1.04f else 1f; scaleX = s; scaleY = s }) {
-            Box(Modifier.matchParentSize().shadow(if (hovered) 18.dp else 6.dp, RoundedCornerShape(10.dp)).clip(RoundedCornerShape(10.dp)).background(Color(0xFF26231F))
-                .then(if (hovered) Modifier.border(2.dp, Color.White.copy(alpha = .8f), RoundedCornerShape(10.dp)) else Modifier)) {
-                AsyncImage(t.poster, null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
-                Row(Modifier.align(Alignment.BottomStart).padding(7.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    t.rating?.takeIf { it > 0 }?.let { r ->
-                        Row(Modifier.clip(RoundedCornerShape(6.dp)).background(Color(0xB3000000)).padding(horizontal = 5.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Icon(Icons.Default.Star, null, tint = Color(0xFFF5C518), modifier = Modifier.size(12.dp))
-                            Spacer(Modifier.width(3.dp))
-                            Text(String.format(Locale.getDefault(), "%.1f", r), color = Color.White, fontSize = 11.sp)
-                        }
-                    }
-                    t.status?.let { Chip(it) }
-                    if (t.networkLogo.isNullOrBlank()) t.network?.let { Chip(it) }
-                }
-            }
-            t.rank?.let { rank ->
-                Badge(t.poster, Modifier.align(Alignment.TopStart).offset(-o, -o).size(30.dp), CircleShape) {
-                    Text("$rank", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp, modifier = Modifier.align(Alignment.Center))
-                }
-            }
-            val q = qualityBadge(t.quality)
-            val logo = t.networkLogo?.takeIf(String::isNotBlank)
-            if (q != null || logo != null) Badge(t.poster, Modifier.align(Alignment.TopEnd).offset(o, -o).height(24.dp), RoundedCornerShape(50)) {
-                Row(Modifier.fillMaxHeight().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    q?.let { Text(it, color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Bold,
-                        modifier = Modifier.border(1.dp, Color.White.copy(alpha = .8f), RoundedCornerShape(3.dp)).padding(horizontal = 3.dp)) }
-                    logo?.let { AsyncImage(it, t.network, contentScale = ContentScale.Fit, colorFilter = ColorFilter.tint(Color.White),
-                        modifier = Modifier.height(12.dp).widthIn(max = 44.dp)) }
-                }
-            }
-        }
-        Text(t.title, color = Ink, fontSize = 14.sp, fontWeight = FontWeight.Medium, maxLines = 2, overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.padding(top = 8.dp))
-    }
+    val card = t.sharedCard()
+    SharedMediaPosterCard(card, image = { url, imageModifier, contentScale, alignment, alpha ->
+        AsyncImage(desktopImageUrl(url), null, contentScale = contentScale, alignment = alignment, modifier = imageModifier, alpha = alpha)
+    }, onClick = onClick)
 }
-
-/** Frosted badge: the poster blurred behind a light/dark glaze and a hairline. */
-@Composable
-private fun Badge(image: String?, modifier: Modifier, shape: androidx.compose.ui.graphics.Shape, content: @Composable BoxScope.() -> Unit) {
-    Box(modifier.shadow(4.dp, shape).clip(shape)) {
-        AsyncImage(image, null, contentScale = ContentScale.Crop, modifier = Modifier.matchParentSize().blur(8.dp))
-        Box(Modifier.matchParentSize().background(Brush.verticalGradient(listOf(Color.White.copy(alpha = .18f), Color.Black.copy(alpha = .42f)))))
-        Box(Modifier.matchParentSize().border(1.dp, Brush.verticalGradient(listOf(Color.White.copy(alpha = .5f), Color.White.copy(alpha = .1f))), shape))
-        content()
-    }
-}
-
-@Composable
-private fun Chip(text: String) = Text(text, color = Color.White, fontSize = 11.sp, maxLines = 1,
-    modifier = Modifier.clip(RoundedCornerShape(6.dp)).background(Color(0xB3000000)).padding(horizontal = 6.dp, vertical = 2.dp))
 
 @Composable
 private fun WideCard(t: Title, modifier: Modifier, onClick: () -> Unit) {
-    val hover = remember { MutableInteractionSource() }
-    val hovered by hover.collectIsHoveredAsState()
-    Box(modifier.aspectRatio(16f / 9f).shadow(if (hovered) 16.dp else 4.dp, RoundedCornerShape(12.dp)).clip(RoundedCornerShape(12.dp))
-        .background(Color(0xFF26231F)).hoverable(hover).clickable(onClick = onClick)
-        .then(if (hovered) Modifier.border(2.dp, Color.White.copy(alpha = .8f), RoundedCornerShape(12.dp)) else Modifier)) {
-        AsyncImage(t.backdrop ?: t.poster, null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
-        Box(Modifier.fillMaxSize().background(Brush.verticalGradient(0.45f to Color.Transparent, 1f to Color.Black.copy(alpha = .85f))))
-        Column(Modifier.align(Alignment.BottomStart).padding(14.dp)) {
-            Text(t.title, color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text(listOfNotNull(t.network, t.status, t.year?.toString(), rating(t.rating)).joinToString("  ·  "), color = Color(0xFFD0D0D0), fontSize = 12.sp)
-        }
-    }
+    SharedMediaWideCard(t.sharedCard(), image = { url, imageModifier, contentScale, alignment, alpha ->
+        AsyncImage(desktopImageUrl(url), null, contentScale = contentScale, alignment = alignment, modifier = imageModifier, alpha = alpha)
+    }, modifier = modifier, onClick = onClick)
 }
+
+private fun Title.sharedCard() = SharedMediaCard(key, title, poster, backdrop, year, rating, overview, rank, network, networkLogo, status, quality)
+
+/** The desktop cards can use larger TMDB poster variants than the old w342-sized thumbnails. */
+private fun desktopImageUrl(url: String?): String? = url?.replace("/t/p/w500/", "/t/p/w780/")
 
 // ---- Search, Library -------------------------------------------------------------------------
 
