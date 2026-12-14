@@ -6,6 +6,7 @@
 package app.opentv.desktop
 
 import androidx.compose.foundation.layout.Box
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Density
 import androidx.compose.foundation.layout.fillMaxSize
@@ -19,12 +20,13 @@ import androidx.compose.ui.window.rememberWindowState
 
 fun main() = application {
     // Artwork: kept on disk in the app's data folder (1 GB), so posters and heroes seen before load at once on the next
-    // run, and up to 1 GB decoded in memory so switching pages never re-decodes.
+    // run. Decoded pictures live outside the Java heap; 160 MB of them covers a few pages, and the disk copy makes the
+    // rest quick to decode again (1 GB here held the process near 800 MB).
     coil3.compose.setSingletonImageLoaderFactory { context ->
         coil3.ImageLoader.Builder(context)
             .diskCache { coil3.disk.DiskCache.Builder().directory(okio.Path.Companion.run { java.io.File(DesktopGraph.home, "image-cache").toOkioPath() })
                 .maxSizeBytes(1L shl 30).build() }
-            .memoryCache { coil3.memory.MemoryCache.Builder().maxSizeBytes(1L shl 30).build() }
+            .memoryCache { coil3.memory.MemoryCache.Builder().maxSizeBytes(160L shl 20).build() }
             // TMDB art through the jaskTV server on this PC when it answers: it keeps every image it fetches, so other
             // devices (and a fresh install) get it from the home network. TMDB itself otherwise.
             .components { add(coil3.network.okhttp.OkHttpNetworkFetcherFactory(callFactory = {
@@ -48,6 +50,7 @@ fun main() = application {
         icon = @Suppress("DEPRECATION") androidx.compose.ui.res.painterResource("jasktv.png"),
         state = window,
         undecorated = true,
+        onPreviewKeyEvent = { WavesClock.stir(); false },
     ) {
         System.getenv("JASKTV_FRAMES")?.let { path -> FrameLog(java.io.File(path), System.getProperty("skiko.renderApi") ?: "default") }
         var playing by remember { mutableStateOf<Playing?>(null) }
@@ -58,7 +61,15 @@ fun main() = application {
         val base = LocalDensity.current
         val scale = remember { (java.awt.Toolkit.getDefaultToolkit().screenSize.width / 1500f).coerceIn(1f, 1.4f) }
         CompositionLocalProvider(LocalDensity provides Density(base.density * scale, base.fontScale)) {
-        Box(Modifier.fillMaxSize()) {
+        Box(Modifier.fillMaxSize().pointerInput(Unit) {
+            // Watches presses and scrolls on their way down (never consuming them) to wake the background.
+            awaitPointerEventScope {
+                while (true) {
+                    val e = awaitPointerEvent(androidx.compose.ui.input.pointer.PointerEventPass.Initial)
+                    if (e.type == androidx.compose.ui.input.pointer.PointerEventType.Press || e.type == androidx.compose.ui.input.pointer.PointerEventType.Scroll) WavesClock.stir()
+                }
+            }
+        }) {
             JaskDesktopApp(onPlay = { playing = it })
             playing?.let { p ->
                 key(p) {

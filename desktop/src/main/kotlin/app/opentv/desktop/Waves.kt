@@ -15,6 +15,8 @@ import androidx.compose.ui.graphics.ShaderBrush
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.toArgb
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import okhttp3.Request
 import org.jetbrains.skia.RuntimeEffect
@@ -46,6 +48,13 @@ half4 main(float2 xy) {
 }
 """
 
+/** When the waves rest: [stir] on presses, scrolls and keys keeps them moving for 8 s more. */
+object WavesClock {
+    @Volatile var until = System.nanoTime() + 8_000_000_000L
+    val awake = kotlinx.coroutines.flow.MutableStateFlow(true)
+    fun stir() { until = System.nanoTime() + 8_000_000_000L; if (!awake.value) awake.value = true }
+}
+
 private val effect: RuntimeEffect? by lazy { runCatching { RuntimeEffect.makeForShader(WAVES) }.onFailure { it.printStackTrace() }.getOrNull() }
 
 /** Dithered waves in the vivid hue of [art] (TMDB image URL); black until one is decoded. */
@@ -59,8 +68,18 @@ fun Modifier.wavesBackground(art: String?): Modifier {
     val accent by animateColorAsState(target, tween(300), label = "accent")
     var time by remember { mutableFloatStateOf(0f) }
     LaunchedEffect(Unit) {
-        var last = 0L
-        while (true) withFrameNanos { now -> if (now - last > 33_000_000L) { last = now; time = (now / 1_000_000L % 10_000_000L) / 1000f } }
+        // 30 steps a second for a few seconds after the user does something, then nothing: an idle window draws no
+        // frames. Their own clock stops while they rest, so they pick up where they stopped.
+        while (true) {
+            WavesClock.awake.first { it }
+            var prev = System.nanoTime()
+            while (System.nanoTime() < WavesClock.until) {
+                delay(33)
+                val now = System.nanoTime(); time += ((now - prev) / 1e9f).coerceAtMost(0.1f); prev = now
+            }
+            WavesClock.awake.value = false
+            if (System.nanoTime() < WavesClock.until) WavesClock.awake.value = true
+        }
     }
     val fx = effect ?: return drawBehind { drawRect(Color.Black) }
     return drawBehind {

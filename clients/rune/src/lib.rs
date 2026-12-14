@@ -91,6 +91,9 @@ pub struct State {
     pub art: Option<String>,
     pub accents: HashMap<String, [f32; 3]>,
     pub waves_time: rune::Live<f32>,
+    /// The waves move until this time (seconds on `clock`), then rest so an idle window draws nothing.
+    pub waves_until: f64,
+    waves_last: f64,
     pub inks: [rune::Live<[f32; 4]>; 4],
     /// The UI's size, from the screen's width like the desktop app (1 to 1.4).
     pub zoom: f32,
@@ -146,7 +149,14 @@ impl State {
         });
     }
 
+    /// Something visible changed: the background drifts for a few seconds, then comes to rest.
+    pub fn stir(&mut self, tx: &mut Tx) {
+        self.waves_until = self.clock + 8.0;
+        tx.wake_after(std::time::Duration::from_millis(16));
+    }
+
     pub fn select(&mut self, d: Dest, tx: &mut Tx) {
+        self.stir(tx);
         self.dest = d;
         self.open.clear();
         self.query = TextEdit::new("");
@@ -158,6 +168,7 @@ impl State {
     }
 
     pub fn open_card(&mut self, card: Card, tx: &mut Tx) {
+        self.stir(tx);
         let tmdb = card.tmdb;
         let show = card.show;
         self.open.push(Open { card, page: None, season: 1, guide: vec![] });
@@ -222,6 +233,7 @@ impl State {
     }
 
     pub fn back(&mut self, tx: &mut Tx) {
+        self.stir(tx);
         self.open.pop();
         tx.scroll_to_y("page", 0.0);
     }
@@ -285,8 +297,11 @@ fn save_position(p: &Play) {
 fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     s.clock = now;
     let mut changed = false;
-    // The waves move on a 30 Hz clock that redraws only the background, not the view.
-    if s.play.is_none() && ui::waves_mode() == "live" { s.waves_time.set((now % 10_000.0) as f32); }
+    // The waves move on a 30 Hz clock that redraws only the background, not the view, and only for a few seconds
+    // after something changes; their own clock stops while they rest, so they pick up where they stopped.
+    let moving = s.play.is_none() && ui::waves_mode() == "live" && now < s.waves_until;
+    if moving { s.waves_time.set(s.waves_time.get() + (now - s.waves_last).min(0.1) as f32); }
+    s.waves_last = now;
     let art = s.current_art();
     if art != s.art {
         s.art = art.clone();
@@ -321,8 +336,11 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         if ended { s.next(); }
         tx.wake_after(std::time::Duration::from_millis(250));
         changed = true;
-    } else {
-        tx.wake_after(std::time::Duration::from_millis(if ui::waves_mode() == "live" { 33 } else { 400 }));
+    } else if now < s.waves_until && ui::waves_mode() == "live" {
+        tx.wake_after(std::time::Duration::from_millis(33));
+    } else if s.open.is_empty() && s.dest.home().is_some() {
+        // Asleep until the hero's next turn.
+        tx.wake_after(std::time::Duration::from_secs_f64((s.hero_at + 14.05 - now).max(0.05)));
     }
     changed
 }
@@ -333,6 +351,7 @@ pub fn enc(s: &str) -> String {
 
 fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     use rune::Key;
+    if s.play.is_none() { s.stir(tx); }
     if s.play.is_some() {
         let p = s.play.as_mut().unwrap();
         p.shown_until = s.clock + 3.0;
@@ -365,11 +384,15 @@ pub fn start() {
     let mut spec = AppSpec::without_init("jaskTV", (1440.0, 900.0), ui::view);
     spec.min_size = Some((960.0, 600.0));
     spec.setup = Some(|s: &mut State, waker: Waker| {
-        s.images.cache = Some(ImageCache::new(waker.clone()));
+        // Posters keep only their small encoded bytes once they're on the GPU (decoded again if a texture is lost),
+        // so hundreds of them don't hold hundreds of MB of pixels in system memory.
+        let limits = rune::ImageLimits::new().with_gpu_only(true).with_first_frame_only(true);
+        s.images.cache = Some(ImageCache::new(waker.clone()).with_default_limits(limits));
         s.waker = Some(waker);
     });
     spec.poll = Some(poll);
-    let app = App::new(spec).titlebar(Titlebar::new(40.0)).on_key_capture(on_key);
+    let app = App::new(spec).titlebar(Titlebar::new(40.0)).on_key_capture(on_key)
+        .on_focus(|s: &mut State, focused: bool, tx: &mut Tx| if focused && s.play.is_none() { s.stir(tx); });
     let handle = app.handle();
     let ready = handle.clone();
     app.init(move || State {
@@ -398,6 +421,8 @@ pub fn start() {
         art: None,
         accents: HashMap::new(),
         waves_time: rune::Live::new(0.0),
+        waves_until: 8.0,
+        waves_last: 0.0,
         inks: std::array::from_fn(|_| rune::Live::new([0.0, 0.0, 0.0, 1.0])),
         zoom: 1.0,
     })

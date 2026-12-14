@@ -1,7 +1,8 @@
 //! The screens. Sizes and colours follow the Compose desktop app (desktop/…/DesktopChrome.kt, JaskDesktop.kt and the
 //! shared SharedMediaHome.kt), so the two read the same side by side.
 
-use rune::{Align, Color, Cursor, Cx, El, ElementShader, Phase, ScrollSpec, ShaderSpec, Side, SurfaceFit, TextStyle, Tx, col, el, icon, row, text, text_input};
+use std::borrow::Cow;
+use rune::{Align, Color, Cursor, Cx, El, ElementShader, GrowthSpec, Phase, ScrollSpec, ShaderSpec, Side, SurfaceFit, TextStyle, Tx, col, el, icon, row, text, text_input};
 
 use crate::icons;
 use crate::model::*;
@@ -324,6 +325,25 @@ fn card_grid(s: &State, cards: &[Card], w: f32, key: &str) -> El {
         .children(cards.iter().enumerate().map(|(i, card)| poster_card(s, card, width, format!("{key}-{i}-{}", card.key))))
 }
 
+/// A long card grid that builds (and so fetches posters for) only the rows near the screen.
+fn lazy_grid<F>(key: &str, count: usize, w: f32, card: F) -> El
+where F: for<'a> Fn(&'a State, usize) -> Option<&'a Card> + 'static {
+    let usable = w - PAGE_START - 32.0;
+    let cols = ((usable + 12.0) / (150.0 + 12.0)).floor().max(2.0);
+    let width = (usable - (cols - 1.0) * 12.0) / cols;
+    let n = cols as usize;
+    let (rows_key, cards_key) = (key.to_string(), key.to_string());
+    col().key(key).w_full().growth(GrowthSpec::default()).virtual_rows(count.div_ceil(n), width * 1.5 + 52.0,
+        move |_: &State, r| Cow::Owned(format!("{rows_key}-r{r}-{n}")),
+        move |s: &State, r| {
+            let mut line = row().w_full().gap(12.0).pl(PAGE_START + 16.0).pr(16.0).pb(12.0);
+            for j in r * n..(r + 1) * n {
+                if let Some(c) = card(s, j) { line = line.child(poster_card(s, c, width, format!("{cards_key}-{j}-{}", c.key))); }
+            }
+            line
+        })
+}
+
 // ---- Movies / Shows home ---------------------------------------------------------------------------------------
 
 fn home_page(s: &State, i: usize, w: f32, h: f32) -> El {
@@ -349,7 +369,7 @@ fn home_page(s: &State, i: usize, w: f32, h: f32) -> El {
     }
     if !home.all.is_empty() {
         page = page.child(section_title(&home.all_title).pl(PAGE_START + 16.0).pt(12.0))
-            .child(card_grid(s, &home.all, w, &format!("all{i}")));
+            .child(lazy_grid(&format!("all{i}"), home.all.len(), w, move |s, n| s.homes[i].as_ref().and_then(|h| h.all.get(n))));
     }
     page
 }
