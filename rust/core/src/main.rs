@@ -87,7 +87,8 @@ fn load_config(arg: Option<String>) -> Config {
     env("JASKTV_TORRSERVER_URL", &mut c.torrserver_url);
     env("JASKTV_TORRSERVER_PUBLIC_URL", &mut c.torrserver_public_url);
     if c.listen.is_empty() { c.listen = "0.0.0.0:7000".into(); }
-    if c.role != "helper" { c.role = "full".into(); } else { c.services.clear(); }
+    // One kind of server: an old "helper" config is read as a full one.
+    c.role = "full".into();
     if c.advertise.is_empty() {
         if let Some((host, _)) = c.listen.rsplit_once(':') {
             let host = host.trim_matches(|ch| ch == '[' || ch == ']');
@@ -109,7 +110,7 @@ fn fail(message: &str) -> ! {
     std::process::exit(1)
 }
 
-struct Core { helper: bool, shared: Arc<shared::Shared>, guides: Arc<guides::Guides>, status_now: std::sync::atomic::AtomicBool, search: Search, link: Arc<Link>, provider: Arc<provider::Provider>, matcher: Arc<matcher::Matcher>, services: Arc<services::Services>, lan: Arc<lanpeer::LanPeer>, images: Arc<images::Images>, meta: meta::Meta, library: Option<Arc<library::Library>>, media: Option<Arc<media::Media>> }
+struct Core { shared: Arc<shared::Shared>, guides: Arc<guides::Guides>, status_now: std::sync::atomic::AtomicBool, search: Search, link: Arc<Link>, provider: Arc<provider::Provider>, matcher: Arc<matcher::Matcher>, services: Arc<services::Services>, lan: Arc<lanpeer::LanPeer>, images: Arc<images::Images>, meta: meta::Meta, library: Option<Arc<library::Library>>, media: Option<Arc<media::Media>> }
 
 /// Windows hands a program's open handles to the programs it starts. Core's output is usually core.log, and services
 /// started with it kept the file open after core stopped, so the next core couldn't write it and failed to start.
@@ -236,14 +237,11 @@ fn main() {
         let services = services.clone();
         std::thread::spawn(move || services.run());
     }
-    let helper = cfg.role == "helper";
-    // Only a full core stores copies for the home network.
-    let library = (!helper).then(|| Arc::new(library::Library::new(
+    let library = Some(Arc::new(library::Library::new(
         if cfg.library_dir.is_empty() { base_dir().join("library") } else { cfg.library_dir.clone().into() })));
     if let Some(l) = &library { eprintln!("  library: {}", l.dir().display()); }
     let media = library.as_ref().map(|l| Arc::new(media::Media::new(l.dir())));
-    if helper { eprintln!("  role: helper (matching, lists, guide, posters; no torrents or streaming)"); }
-    let core = Arc::new(Core { helper, shared, guides, status_now: std::sync::atomic::AtomicBool::new(false), search: Search::new(cfg, services.clone()), link, provider, matcher, services, lan, images, meta: meta::Meta::new(base_dir().join("cache").join("meta")), library, media });
+    let core = Arc::new(Core { shared, guides, status_now: std::sync::atomic::AtomicBool::new(false), search: Search::new(cfg, services.clone()), link, provider, matcher, services, lan, images, meta: meta::Meta::new(base_dir().join("cache").join("meta")), library, media });
     if let Some(l) = core.library.clone() { std::thread::spawn(move || l.run()); }
     // Your own media: scanned at start and every half hour (new files appear on their own).
     { let core = core.clone(); std::thread::spawn(move || loop { core.scan_media(); std::thread::sleep(Duration::from_secs(1800)); }); }
@@ -445,7 +443,6 @@ impl Core {
                 Some(file) => { library::serve(request, &file); return; }
                 None => Response::from_string("not found").with_status_code(404),
             },
-            (["manifest.json"] | ["stream", ..] | ["play", ..], true) if self.helper => Response::from_string("this core is a helper: it doesn't stream").with_status_code(404),
             (["manifest.json"], true) => json_response(self.search.manifest()),
             (["stream", kind, id], true) => json_response(self.search.streams(kind, id, &base)),
             (["play", _], true) => match self.search.play(&query, &host) {
@@ -470,7 +467,7 @@ impl Core {
             s.settings.get("tmdbKey").and_then(Value::as_str).is_some_and(|k| !k.is_empty())));
         json!({ "core": true, "version": env!("CARGO_PKG_VERSION"), "account": account,
             "synced": { "playlists": playlists, "tmdbKey": tmdb_key }, "provider": self.provider.status(),
-            "prowlarr": prowlarr, "torrserver": torrserver, "matching": self.matcher.status(), "shared": self.shared.status(), "services": self.services.status(), "lan_linked": self.lan.linked(), "capabilities": link::capabilities(if self.helper { "helper" } else { "full" }), "role": if self.helper { "helper" } else { "full" } })
+            "prowlarr": prowlarr, "torrserver": torrserver, "matching": self.matcher.status(), "shared": self.shared.status(), "services": self.services.status(), "lan_linked": self.lan.linked(), "capabilities": link::capabilities("full"), "role": "full" })
     }
 
     fn tmdb_key(&self) -> String {
@@ -485,7 +482,7 @@ impl Core {
 
     /// A form on the server's page: add or remove a folder, scan, set or clear a match. Returns what to tell you.
     fn admin_action(&self, what: &[&str], form: &HashMap<String, String>) -> String {
-        let Some(m) = &self.media else { return "This server has no library (a helper)".into() };
+        let Some(m) = &self.media else { return "This server has no library".into() };
         let get = |k: &str| form.get(k).map(String::as_str).unwrap_or("");
         match what {
             ["folder"] => match m.add_folder(get("path"), get("kind")) {
@@ -521,7 +518,7 @@ impl Core {
     /// match; a wrong or missing match is fixed by pasting a TMDB id or address. Opens from this machine without
     /// the secret (the tray's "Open"), from elsewhere only with it.
     fn admin_page(&self, note: &str) -> String {
-        let Some(m) = &self.media else { return "<p>This server has no library (it's a helper).</p>".into() };
+        let Some(m) = &self.media else { return "<p>This server has no library.</p>".into() };
         let st = m.status();
         let files = m.list_full();
         let e = |t: &str| escape(t);
