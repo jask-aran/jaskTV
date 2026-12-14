@@ -45,6 +45,13 @@ pub struct MediaFile {
     pub still: Option<String>,
     pub ep_overview: Option<String>,
     pub details: bool,
+    /// Opening titles and end credits, [start, end] in seconds, and the file's length: found by `skips` from
+    /// chapters or audio shared with neighbouring episodes. `skips` is the detection version that last looked (0:
+    /// not yet), so improved detection looks again.
+    pub intro: Option<[f64; 2]>,
+    pub credits: Option<[f64; 2]>,
+    pub duration: Option<f64>,
+    pub skips: u32,
 }
 
 impl MediaFile {
@@ -54,6 +61,9 @@ impl MediaFile {
     }
     fn take_details(&mut self, k: &MediaFile) {
         (self.ep_title, self.still, self.ep_overview, self.details) = (k.ep_title.clone(), k.still.clone(), k.ep_overview.clone(), k.details);
+    }
+    fn take_skips(&mut self, k: &MediaFile) {
+        (self.intro, self.credits, self.duration, self.skips) = (k.intro, k.credits, k.duration, k.skips);
     }
     fn clear_details(&mut self) {
         (self.genres, self.rating, self.ep_title, self.still, self.ep_overview, self.details) = (Vec::new(), None, None, None, None, false);
@@ -71,6 +81,9 @@ pub struct Media {
     /// Asked to scan while one ran: one more pass after it, so a folder added mid-scan isn't missed.
     again: AtomicBool,
     progress: Mutex<String>,
+    /// Where fingerprints for intro and credits detection are cached.
+    dir: PathBuf,
+    detecting: AtomicBool,
 }
 
 const VIDEO: &[&str] = &["mkv", "mp4", "m4v", "avi", "ts", "m2ts", "webm", "mov", "wmv", "mpg"];
@@ -173,7 +186,8 @@ impl Media {
     pub fn new(dir: &Path) -> Self {
         let path = dir.join("media.json");
         let state = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-        Media { path, state: Mutex::new(state), scanning: AtomicBool::new(false), again: AtomicBool::new(false), progress: Mutex::new(String::new()) }
+        Media { path, state: Mutex::new(state), scanning: AtomicBool::new(false), again: AtomicBool::new(false), progress: Mutex::new(String::new()),
+            dir: dir.to_path_buf(), detecting: AtomicBool::new(false) }
     }
 
     fn save(&self, s: &State) {
@@ -206,7 +220,11 @@ impl Media {
     pub fn status(&self) -> Value {
         let s = self.state.lock().unwrap();
         let matched = s.files.iter().filter(|f| f.tmdb.is_some()).count();
+        let intros = s.files.iter().filter(|f| f.intro.is_some()).count();
+        let credits = s.files.iter().filter(|f| f.credits.is_some()).count();
+        let checked = s.files.iter().filter(|f| f.skips >= crate::skips::VERSION).count();
         json!({ "folders": s.folders, "files": s.files.len(), "matched": matched, "scanned": s.scanned,
+            "intros": intros, "credits": credits, "skips_checked": checked, "skips_tools": crate::skips::tools().is_some(),
             "scanning": self.scanning.load(Ordering::SeqCst), "progress": *self.progress.lock().unwrap() })
     }
 
@@ -235,6 +253,9 @@ impl Media {
             if !self.again.load(Ordering::SeqCst) { break; }
         }
         self.scanning.store(false, Ordering::SeqCst);
+        // Then, on this same thread, intros and credits for files not looked at yet (slow the first time: about 3 s
+        // an episode; a scan asked for meanwhile runs on its own thread).
+        self.find_skips();
     }
 
     fn scan_once(&self, tmdb: &dyn Fn(&str, &str) -> Option<Value>) {
@@ -269,6 +290,7 @@ impl Media {
             // Names are read again every scan (the reading improves); a match is kept while the reading is the same.
             if let (Some(k), Some(f)) = (known.get(&key), files.last_mut()) {
                 f.added = k.added;
+                if k.size == f.size { f.take_skips(k); }
                 if k.kind == f.kind && k.guess_title == f.guess_title && k.guess_year == f.guess_year {
                     f.take_match(k);
                     if k.season == f.season && k.episode == f.episode { f.take_details(k); }
@@ -302,6 +324,84 @@ impl Media {
         s.scanned = now_ms();
         self.save(&s);
         drop(s);
+        *self.progress.lock().unwrap() = String::new();
+    }
+
+    /// Finds the intro and credits of every file not yet looked at by this version of the detection: chapters
+    /// first, else audio shared with up to two episodes either side of it in the same show. Films get chapters only.
+    pub fn find_skips(&self) {
+        if self.detecting.swap(true, Ordering::SeqCst) { return; }
+        if crate::skips::tools().is_some() { self.skips_pass(); }
+        self.detecting.store(false, Ordering::SeqCst);
+    }
+
+    fn skips_pass(&self) {
+        use crate::skips;
+        let files = self.list_full();
+        let todo: std::collections::HashSet<&str> = files.iter().filter(|f| f.skips < skips::VERSION).map(|f| f.id.as_str()).collect();
+        if todo.is_empty() { return; }
+        let cache = self.dir.join("fingerprints");
+        let total = todo.len();
+        let mut done = 0usize;
+        let mut note = |what: &str, done: usize| *self.progress.lock().unwrap() = format!("Finding intros and credits: {what} ({done} of {total})");
+        // Results land as each show (or film) finishes, so a long first pass is useful as it goes.
+        let store = |found: Vec<(String, u64, Option<[f64; 2]>, Option<[f64; 2]>, Option<f64>)>| {
+            let mut s = self.state.lock().unwrap();
+            for (id, size, intro, credits, duration) in found {
+                if let Some(f) = s.files.iter_mut().find(|f| f.id == id && f.size == size) {
+                    (f.intro, f.credits, f.duration, f.skips) = (intro, credits, duration, skips::VERSION);
+                }
+            }
+            self.save(&s);
+        };
+        for f in files.iter().filter(|f| f.kind == "movie" && todo.contains(f.id.as_str())) {
+            note(f.title.as_deref().unwrap_or(&f.guess_title), done);
+            let p = skips::probe(Path::new(&f.path));
+            let (intro, credits) = p.as_ref().map(skips::from_chapters).unwrap_or((None, None));
+            store(vec![(f.id.clone(), f.size, intro, credits, p.map(|p| p.duration))]);
+            done += 1;
+        }
+        let mut shows: HashMap<String, Vec<&MediaFile>> = HashMap::new();
+        for f in files.iter().filter(|f| f.kind == "episode") {
+            let key = f.tmdb.map(|t| format!("tmdb:{t}")).unwrap_or_else(|| format!("name:{}", f.guess_title.to_lowercase()));
+            shows.entry(key).or_default().push(f);
+        }
+        for eps in shows.values_mut() {
+            if !eps.iter().any(|f| todo.contains(f.id.as_str())) { continue; }
+            // In airing order, specials last.
+            eps.sort_by_key(|f| (f.season == Some(0), f.season.unwrap_or(1), f.episode.unwrap_or(0)));
+            let name = eps[0].title.clone().unwrap_or_else(|| eps[0].guess_title.clone());
+            let wanted: Vec<usize> = (0..eps.len()).filter(|&i| todo.contains(eps[i].id.as_str())).collect();
+            let near = |i: usize| i.saturating_sub(2)..(i + 3).min(eps.len());
+            let mut probes: HashMap<usize, Option<skips::Probe>> = HashMap::new();
+            let mut prints: HashMap<usize, Option<skips::Prints>> = HashMap::new();
+            for &i in &wanted { for j in near(i) {
+                if prints.contains_key(&j) { continue; }
+                note(&name, done);
+                let p = skips::probe(Path::new(&eps[j].path));
+                let fp = p.as_ref().and_then(|p| skips::prints_for(&cache, &eps[j].id, eps[j].size, Path::new(&eps[j].path), p.duration));
+                probes.insert(j, p); prints.insert(j, fp);
+            } }
+            let mut pairs: HashMap<(usize, usize), skips::Pair> = HashMap::new();
+            let mut found = Vec::new();
+            for &i in &wanted {
+                let (mut intros, mut credits, mut compared) = (Vec::new(), Vec::new(), 0);
+                for j in near(i).filter(|&j| j != i) {
+                    let (lo, hi) = (i.min(j), i.max(j));
+                    let pair = *pairs.entry((lo, hi)).or_insert_with(|| match (&prints[&lo], &prints[&hi]) {
+                        (Some(a), Some(b)) => skips::compare(a, b), _ => (None, None, None, None) });
+                    if prints[&lo].is_some() && prints[&hi].is_some() { compared += 1; }
+                    let (my_intro, my_credits) = if i == lo { (pair.0, pair.2) } else { (pair.1, pair.3) };
+                    intros.extend(my_intro); credits.extend(my_credits);
+                }
+                let (intro, credits) = (skips::pick(&intros, compared), skips::pick(&credits, compared));
+                let probe = probes.get(&i).and_then(|p| p.as_ref());
+                let (ch_intro, ch_credits) = probe.map(skips::from_chapters).unwrap_or((None, None));
+                found.push((eps[i].id.clone(), eps[i].size, ch_intro.or(intro), ch_credits.or(credits), probe.map(|p| p.duration)));
+                done += 1;
+            }
+            store(found);
+        }
         *self.progress.lock().unwrap() = String::new();
     }
 

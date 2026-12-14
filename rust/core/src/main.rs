@@ -21,6 +21,7 @@ mod provider;
 mod search;
 mod services;
 mod shared;
+mod skips;
 mod guides;
 mod meta;
 
@@ -139,7 +140,9 @@ fn main() {
         let mut out = Vec::new(); media::walk_pub(&root, &mut out);
         for (p, _) in out { let g = media::guess(&p, &root, a.get(3).map(String::as_str) == Some("shows"));
             println!("{:<40} {:?} S{:?}E{:?}  <- {}", g.0, g.1, g.2, g.3, p.strip_prefix(&root).unwrap_or(&p).display()); }
-        return; } }
+        return; }
+      // `jasktv-core skips <file>…`: finds intros and credits in these files, as neighbouring episodes.
+      if a.get(1).map(String::as_str) == Some("skips") { skips::cli(&a[2..]); return; } }
     #[cfg(windows)]
     keep_output_to_core();
     let mut args = std::env::args().skip(1).peekable();
@@ -654,6 +657,12 @@ impl Core {
         out += &svc("Prowlarr", "prowlarr", if sites.is_empty() { "no torrent sites".into() } else { e(&sites.join(", ")) });
         out += &svc("TorrServer", "torrserver", if h["services"]["torrserver"]["running"] == true { "streaming torrents".into() } else { "stopped".into() });
         out += &format!("<div class=row><span><span class=\"dot ok\"></span>&nbsp; Library scan</span><span class=v>{} folders · every 30 min</span></div>", media["folders"].as_array().map(|a| a.len()).unwrap_or(0));
+        let n = |k: &str| media[k].as_i64().unwrap_or(0);
+        out += &format!("<div class=row><span><span class=\"dot {}\"></span>&nbsp; Skip intro &amp; credits</span><span class=v>{}</span></div>",
+            if media["skips_tools"] == true { "ok" } else { "warn" },
+            if media["skips_tools"] != true { "needs ffmpeg on this PC".to_string() }
+            else if n("skips_checked") < n("files") { format!("looking: {} of {} files", num(n("skips_checked")), num(n("files"))) }
+            else { format!("{} intros · {} credits", num(n("intros")), num(n("credits"))) });
         out += &format!("<div class=actions>{}{}{}{}{}</div>", btn("refresh-lists", "Refresh lists"), btn("scan", "Scan library"), btn("restart/prowlarr", "Restart Prowlarr"), btn("restart/torrserver", "Restart TorrServer"), btn("trackers", "Add missing trackers"));
         out += "</div></div></div>";
 

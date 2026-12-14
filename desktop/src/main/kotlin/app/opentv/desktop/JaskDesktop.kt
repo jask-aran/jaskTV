@@ -349,7 +349,7 @@ private fun LibraryScreen(onOpen: (Title) -> Unit, onArt: (String?) -> Unit) {
 /** One of your own episodes, with the rest of the show after it as up next. */
 private fun ownEpisode(t: Title, index: Int): Playing {
     fun of(f: OwnedFile) = Playing(f.url, f.name?.takeUnless { Regex("(?i)^(episode|ep\\.?)\\s*\\d+$").matches(it.trim()) }
-        ?.let { "${f.label} · $it" } ?: f.label, f.mediaKey, subtitle = t.title)
+        ?.let { "${f.label} · $it" } ?: f.label, f.mediaKey, subtitle = t.title, intro = f.intro, credits = f.credits)
     val files = t.files
     return of(files[index]).copy(next = files.drop(index + 1).map(::of))
 }
@@ -419,7 +419,7 @@ private fun MediaPage(t: Title, onArt: (String?) -> Unit, onPlay: (Playing) -> U
                                     onPlay(when {
                                         first != null && streamUrl == null -> providerEpisode(t, episodes, 0)
                                         own != null && t.isShow -> ownEpisode(t, t.files.indexOf(own))
-                                        else -> Playing(it, t.title, key)
+                                        else -> Playing(it, t.title, key, intro = own?.intro?.takeIf { _ -> streamUrl == null }, credits = own?.credits?.takeIf { _ -> streamUrl == null })
                                     })
                                 }
                             }

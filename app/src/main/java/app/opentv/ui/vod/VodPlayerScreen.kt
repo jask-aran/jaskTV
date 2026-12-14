@@ -56,6 +56,8 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.SkipNext
+import app.opentv.ui.jaskFocusRing
 import androidx.compose.material.icons.filled.Audiotrack
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Cast
@@ -333,6 +335,29 @@ fun VodPlayerScreen(
         onBack()
     }
 
+    // Skip intro / skip credits: your own files on the jaskTV server, where the server found them (from chapters, or
+    // audio shared with neighbouring episodes). Credits that run to the end leave the player (the episode counts as
+    // watched, and its page offers the next one); credits with a scene after them skip to that scene.
+    val serverFiles by app.opentv.account.ServerMediaLibrary.files.collectAsState()
+    val ownFile = remember(streamUrl, serverFiles) { app.opentv.account.ServerMediaLibrary.fileForUrl(streamUrl) }
+    val seconds = positionMs / 1000.0
+    fun List<Double>?.has(s: Double) = this != null && size == 2 && s >= this[0] && s < this[1] - 1.0
+    val skip: Pair<String, List<Double>>? = when {
+        ownFile?.intro.has(seconds) -> "Skip intro" to ownFile!!.intro!!
+        ownFile?.credits.has(seconds) -> "Skip credits" to ownFile!!.credits!!
+        else -> null
+    }
+    fun skipNow() {
+        val (label, range) = skip ?: return
+        val toEnd = durationMs > 0 && range[1] * 1000 >= durationMs - 2_000
+        if (label == "Skip credits" && toEnd) {
+            val dur = durationMs
+            CoroutineScope(Dispatchers.IO + kotlinx.coroutines.NonCancellable).launch { savePosition(dur, dur) }
+            onBack(); return
+        }
+        controller.seekTo((range[1] * 1000).toLong()); positionMs = (range[1] * 1000).toLong()
+    }
+
     // Poll position/duration for the seek bar while the film plays.
     LaunchedEffect(Unit) {
         while (isActive) {
@@ -411,6 +436,10 @@ fun VodPlayerScreen(
                     }
                     down && (event.key == Key.MediaRewind || event.key == Key.MediaSkipBackward) -> {
                         if (growingRec) seekRelative(-15_000L) else controller.seekBackward(); reveal(); true
+                    }
+                    // Controls hidden while Skip intro shows: OK presses it (as on Netflix), the rest reveal the controls.
+                    down && !controlsVisible && skip != null && (event.key == Key.DirectionCenter || event.key == Key.Enter || event.key == Key.NumPadEnter) -> {
+                        skipNow(); true
                     }
                     // Controls hidden: left/right skip back/forward (and show where), as TV players do.
                     down && !controlsVisible && event.key == Key.DirectionLeft -> {
@@ -580,8 +609,34 @@ fun VodPlayerScreen(
                 }
                 }
             }
+            // Skip intro / credits: bottom right, over the picture whether or not the controls show (above them when
+            // they do). Not while a menu is open over that corner.
+            AnimatedVisibility(skip != null && vodPanel == VodPanel.NONE, enter = fadeIn(), exit = fadeOut(),
+                modifier = Modifier.align(Alignment.BottomEnd)
+                    .windowInsetsPadding(PlayerChromeInsets.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom))
+                    .padding(end = if (touch) 28.dp else 48.dp, bottom = when {
+                        controlsVisible -> if (touch) 76.dp else 150.dp
+                        else -> if (touch) 28.dp else 48.dp
+                    })) {
+                var label by remember { mutableStateOf("") }
+                skip?.let { label = it.first }
+                SkipPill(label, hint = !touch && !controlsVisible) { skipNow(); interaction++ }
+            }
         } }
     }
 }
 
 private enum class VodPanel { NONE, TRACKS, INFO, COPIES }
+
+/** Skip intro / Skip credits: a light pill, the one solid thing over the picture. [hint]: the TV's "press OK". */
+@Composable
+private fun SkipPill(label: String, hint: Boolean, onClick: () -> Unit) {
+    Row(Modifier.jaskFocusRing().height(48.dp).clip(androidx.compose.foundation.shape.RoundedCornerShape(50))
+        .background(Color(0xFFEDEDED)).clickable(onClick = onClick).padding(start = 18.dp, end = 22.dp),
+        verticalAlignment = Alignment.CenterVertically) {
+        Icon(Icons.Filled.SkipNext, null, tint = Color(0xFF141312), modifier = Modifier.size(22.dp))
+        Spacer(Modifier.width(8.dp))
+        Text(label, color = Color(0xFF141312), style = MaterialTheme.typography.titleSmall, fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold)
+        if (hint) Text("  ·  OK", color = Color(0xFF141312).copy(alpha = .55f), style = MaterialTheme.typography.titleSmall)
+    }
+}

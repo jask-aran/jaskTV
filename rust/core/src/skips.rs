@@ -1,0 +1,352 @@
+//! Skip intro and skip credits: where each episode's opening titles and end credits are, in seconds, found once
+//! per file on this server and served with the library so players can offer "Skip intro" / "Skip credits".
+//!
+//! Two ways, best first:
+//!  - Chapters named for them ("Opening", "OP", "Intro"; "Ending", "ED", "Credits"), as many anime releases have.
+//!  - Audio shared by neighbouring episodes of a show: the same opening song near the start of both, the same
+//!    ending song near the end. ffmpeg decodes the audio (no chromaprint needed: the essentials build lacks it);
+//!    each 128 ms gets a 32-bit fingerprint of how its spectrum's shape changes, and two episodes are slid past
+//!    each other to find the longest stretch where they agree.
+//!
+//! Films only get chapters: there's no second film to compare with.
+
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::OnceLock;
+
+/// Bumped when detection improves, so every file is looked at again.
+pub const VERSION: u32 = 4;
+/// Bumped only when the fingerprints themselves change (cached ones are thrown away: hours of decoding).
+const PRINTS_VERSION: u32 = 1;
+
+const RATE: usize = 8000;
+const FRAME: usize = 2048;
+const HOP: usize = 1024;
+/// Seconds per fingerprint.
+pub const STEP: f64 = HOP as f64 / RATE as f64;
+/// Where to look: the first 40% (at most 10 minutes) for the intro, the last 30% (at most 6) for the credits.
+const START_MAX: f64 = 600.0;
+const END_MAX: f64 = 360.0;
+/// An intro or credits lasts at least 15 s; an intro at most 3 minutes (longer shared audio is a duplicate file).
+const MIN_LEN: f64 = 15.0;
+const INTRO_MAX: f64 = 180.0;
+const CREDITS_MAX: f64 = 330.0;
+/// Two frames agree when their fingerprints differ in at most this many of 32 bits; judged over [WINDOW] frames
+/// (3 s), carried across up to [BRIDGE] (5 s) of silence or slips.
+const CLOSE: u32 = 10;
+const WINDOW: usize = 24;
+const BRIDGE: usize = 40;
+
+fn hide_window(cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000 | 0x0000_4000); // CREATE_NO_WINDOW, BELOW_NORMAL_PRIORITY_CLASS: playback first
+    }
+    #[cfg(not(windows))]
+    let _ = cmd;
+}
+
+/// ffmpeg and ffprobe: on the PATH, else where Chocolatey puts them. None: neither found, detection waits.
+pub fn tools() -> Option<&'static (String, String)> {
+    static TOOLS: OnceLock<Option<(String, String)>> = OnceLock::new();
+    TOOLS.get_or_init(|| {
+        let works = |p: &str| { let mut c = Command::new(p); c.arg("-version").stdout(Stdio::null()).stderr(Stdio::null()); hide_window(&mut c); c.status().is_ok_and(|s| s.success()) };
+        let dirs = ["", "C:\\ProgramData\\chocolatey\\bin\\", "/usr/bin/", "/usr/local/bin/"];
+        dirs.iter().map(|d| (format!("{d}ffmpeg"), format!("{d}ffprobe"))).find(|(f, p)| works(f) && works(p))
+    }).as_ref()
+}
+
+/// A file's length and chapters (start, end, title).
+pub struct Probe { pub duration: f64, pub chapters: Vec<(f64, f64, String)> }
+
+pub fn probe(path: &Path) -> Option<Probe> {
+    let (_, ffprobe) = tools()?;
+    let mut c = Command::new(ffprobe);
+    c.args(["-v", "error", "-show_entries", "format=duration", "-show_chapters", "-of", "json"]).arg(path);
+    hide_window(&mut c);
+    let out = c.output().ok()?;
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    let duration = v["format"]["duration"].as_str()?.parse::<f64>().ok().filter(|d| *d > 0.0)?;
+    let num = |x: &serde_json::Value| x.as_str().and_then(|s| s.parse::<f64>().ok());
+    let chapters = v["chapters"].as_array().map(|a| a.iter().filter_map(|c| Some((num(&c["start_time"])?, num(&c["end_time"])?,
+        c["tags"]["title"].as_str().unwrap_or("").trim().to_string()))).collect()).unwrap_or_default();
+    Some(Probe { duration, chapters })
+}
+
+/// The intro and credits that chapters name, if any.
+pub fn from_chapters(p: &Probe) -> (Option<[f64; 2]>, Option<[f64; 2]>) {
+    let norm = |t: &str| t.to_lowercase().replace(['_', '-'], " ").split_whitespace().collect::<Vec<_>>().join(" ");
+    // "Intro" last: some releases use it for the cold open before the opening song.
+    let is_opening = |t: &str| { let t = norm(t); matches!(t.as_str(), "op" | "opening" | "opening credits" | "opening titles"
+        | "opening theme" | "opening song" | "title sequence" | "main titles" | "main title" | "theme song")
+        || (t.starts_with("op") && t[2..].trim().parse::<u32>().is_ok()) || t.starts_with("opening ") };
+    let is_intro = |t: &str| norm(t) == "intro";
+    let is_credits = |t: &str| { let t = norm(t); matches!(t.as_str(), "ed" | "ending" | "credits" | "end credits" | "ending credits"
+        | "closing credits" | "ending theme" | "ending song" | "end titles" | "outro")
+        || (t.starts_with("ed") && t[2..].trim().parse::<u32>().is_ok()) || t.starts_with("ending ") };
+    let sane = |(s, e): (f64, f64), max: f64| (e - s >= 5.0 && e - s <= max).then_some([s, e]);
+    let early = |c: &&(f64, f64, String)| c.0 < p.duration * 0.5;
+    let intro = p.chapters.iter().filter(early).find(|c| is_opening(&c.2)).or_else(|| p.chapters.iter().filter(early).find(|c| is_intro(&c.2)))
+        .and_then(|c| sane((c.0, c.1), 300.0));
+    let credits = p.chapters.iter().rev().find(|c| is_credits(&c.2) && c.0 > p.duration * 0.5).and_then(|c| sane((c.0, c.1), 900.0));
+    (intro, credits)
+}
+
+/// Fingerprints of `len` seconds from `from`; 0 marks a silent frame (it never agrees with anything).
+pub fn fingerprint(path: &Path, from: f64, len: f64) -> Option<Vec<u32>> {
+    let (ffmpeg, _) = tools()?;
+    let mut c = Command::new(ffmpeg);
+    c.args(["-v", "error", "-nostdin", "-ss", &format!("{from:.3}"), "-t", &format!("{len:.3}"), "-i"]).arg(path)
+        .args(["-map", "0:a:0", "-vn", "-sn", "-dn", "-ac", "1", "-ar", &RATE.to_string(), "-f", "s16le", "-"])
+        .stdout(Stdio::piped()).stderr(Stdio::null()).stdin(Stdio::null());
+    hide_window(&mut c);
+    let mut child = c.spawn().ok()?;
+    let mut bytes = Vec::with_capacity((len as usize + 1) * RATE * 2);
+    child.stdout.take()?.read_to_end(&mut bytes).ok()?;
+    let _ = child.wait();
+    let pcm: Vec<f32> = bytes.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]) as f32).collect();
+    if pcm.len() < FRAME * 4 { return None; }
+    Some(prints(&pcm))
+}
+
+/// 34 band edges, log-spaced from 250 Hz to 3.5 kHz, as FFT bins.
+fn bands() -> &'static [usize; 34] {
+    static B: OnceLock<[usize; 34]> = OnceLock::new();
+    B.get_or_init(|| {
+        let mut b = [0usize; 34];
+        let (lo, hi) = (250f64.ln(), 3500f64.ln());
+        for (i, x) in b.iter_mut().enumerate() {
+            let f = (lo + (hi - lo) * i as f64 / 33.0).exp();
+            *x = (f / (RATE as f64 / FRAME as f64)).round() as usize;
+        }
+        b
+    })
+}
+
+fn prints(pcm: &[f32]) -> Vec<u32> {
+    let window: Vec<f32> = (0..FRAME).map(|i| 0.5 - 0.5 * (2.0 * std::f32::consts::PI * i as f32 / FRAME as f32).cos()).collect();
+    let edges = bands();
+    let mut out = Vec::new();
+    let mut prev: Option<[f32; 33]> = None;
+    let (mut re, mut im) = (vec![0f32; FRAME], vec![0f32; FRAME]);
+    let mut at = 0;
+    while at + FRAME <= pcm.len() {
+        let frame = &pcm[at..at + FRAME];
+        let rms = (frame.iter().map(|x| x * x).sum::<f32>() / FRAME as f32).sqrt();
+        for i in 0..FRAME { re[i] = frame[i] * window[i]; im[i] = 0.0; }
+        fft(&mut re, &mut im);
+        let mut e = [0f32; 33];
+        for b in 0..33 {
+            e[b] = (edges[b]..edges[b + 1].max(edges[b] + 1)).map(|k| re[k] * re[k] + im[k] * im[k]).sum::<f32>();
+        }
+        let fp = match prev {
+            // Quieter than about -46 dBFS: silence, which every episode shares, so it can't count as agreement.
+            Some(p) if rms > 160.0 => {
+                let mut bits = 0u32;
+                for b in 0..32 { if (e[b] - e[b + 1]) - (p[b] - p[b + 1]) > 0.0 { bits |= 1 << b; } }
+                if bits == 0 { 1 } else { bits }
+            }
+            _ => 0,
+        };
+        out.push(fp);
+        prev = Some(e);
+        at += HOP;
+    }
+    out
+}
+
+/// In-place radix-2 FFT (FRAME is a power of two).
+fn fft(re: &mut [f32], im: &mut [f32]) {
+    let n = re.len();
+    let mut j = 0;
+    for i in 1..n {
+        let mut bit = n >> 1;
+        while j & bit != 0 { j ^= bit; bit >>= 1; }
+        j |= bit;
+        if i < j { re.swap(i, j); im.swap(i, j); }
+    }
+    let mut len = 2;
+    while len <= n {
+        let ang = -2.0 * std::f32::consts::PI / len as f32;
+        let (wr, wi) = (ang.cos(), ang.sin());
+        for start in (0..n).step_by(len) {
+            let (mut cr, mut ci) = (1f32, 0f32);
+            for k in 0..len / 2 {
+                let (a, b) = (start + k, start + k + len / 2);
+                let (tr, ti) = (re[b] * cr - im[b] * ci, re[b] * ci + im[b] * cr);
+                re[b] = re[a] - tr; im[b] = im[a] - ti;
+                re[a] += tr; im[a] += ti;
+                (cr, ci) = (cr * wr - ci * wi, cr * wi + ci * wr);
+            }
+        }
+        len <<= 1;
+    }
+}
+
+/// The longest stretch two fingerprint runs share: (start in a, start in b, frames), at least `min` frames and at
+/// most `max` (longer: the same episode twice, not an intro).
+///
+/// For each way of lining the two up, each frame pair agrees (differs in at most [CLOSE] bits; unrelated audio
+/// does by chance about 2.5% of the time), disagrees, or is silent in either (neither). A moment is shared when at
+/// least half the sounding pairs in the [WINDOW] around it agree; a stretch carries across silence and short
+/// slips for up to [BRIDGE] frames, and starts and ends on frames that agree.
+pub fn shared(a: &[u32], b: &[u32], min: usize, max: usize) -> Option<(usize, usize, usize)> {
+    let mut best: Option<(usize, usize, usize)> = None;
+    // 1 agree, -1 disagree, 0 silent.
+    let mut v: Vec<i8> = Vec::new();
+    let (mut agrees, mut sounds) = (Vec::new(), Vec::new());
+    for shift in -(b.len() as isize - 1)..=(a.len() as isize - 1) {
+        let (i0, j0) = if shift >= 0 { (shift as usize, 0) } else { (0, (-shift) as usize) };
+        let len = (a.len() - i0).min(b.len() - j0);
+        if len < min || len < best.map_or(0, |x| x.2) { continue; }
+        v.clear();
+        v.extend((0..len).map(|k| { let (x, y) = (a[i0 + k], b[j0 + k]);
+            if x == 0 || y == 0 { 0 } else if (x ^ y).count_ones() <= CLOSE { 1 } else { -1 } }));
+        // Cheap check first: a shared stretch of `min` frames has a good share of them agreeing.
+        if v.iter().filter(|&&x| x == 1).count() < min / 3 { continue; }
+        agrees.clear(); sounds.clear(); agrees.push(0u32); sounds.push(0u32);
+        for &x in &v { agrees.push(agrees.last().unwrap() + (x == 1) as u32); sounds.push(sounds.last().unwrap() + (x != 0) as u32); }
+        let half = WINDOW / 2;
+        let mut start: Option<usize> = None;
+        let mut last = 0usize;
+        for k in 0..=len {
+            let shared_here = k < len && {
+                let (lo, hi) = (k.saturating_sub(half), (k + half).min(len));
+                let (ag, so) = (agrees[hi] - agrees[lo], sounds[hi] - sounds[lo]);
+                so >= 4 && ag * 2 >= so
+            };
+            if shared_here && v[k] == 1 {
+                if start.is_none() { start = Some(k); }
+                last = k;
+            } else if let Some(s) = start {
+                if k == len || k - last > BRIDGE {
+                    let n = last + 1 - s;
+                    if n >= min && n > best.map_or(0, |x| x.2) { best = Some((i0 + s, j0 + s, n)); }
+                    start = None;
+                }
+            }
+        }
+    }
+    best.filter(|x| x.2 <= max)
+}
+
+/// One file's fingerprints near its start and end, cached on disk (keyed by id and size) so a new episode only
+/// costs its own decoding.
+pub struct Prints { pub duration: f64, pub head: Vec<u32>, pub tail_from: f64, pub tail: Vec<u32> }
+
+pub fn prints_for(cache: &Path, id: &str, size: u64, path: &Path, duration: f64) -> Option<Prints> {
+    let file = cache.join(format!("{id}-{size}-v{PRINTS_VERSION}.fp"));
+    if let Ok(b) = std::fs::read(&file) { if let Some(p) = decode(&b) { return Some(p); } }
+    let head_len = (duration * 0.4).min(START_MAX);
+    let tail_len = (duration * 0.3).min(END_MAX);
+    let tail_from = (duration - tail_len).max(0.0);
+    let head = fingerprint(path, 0.0, head_len)?;
+    let tail = fingerprint(path, tail_from, tail_len)?;
+    let p = Prints { duration, head, tail_from, tail };
+    let _ = std::fs::create_dir_all(cache);
+    let _ = std::fs::write(&file, encode(&p));
+    Some(p)
+}
+
+fn encode(p: &Prints) -> Vec<u8> {
+    let mut b = Vec::new();
+    b.extend(p.duration.to_le_bytes()); b.extend(p.tail_from.to_le_bytes());
+    b.extend((p.head.len() as u32).to_le_bytes()); b.extend((p.tail.len() as u32).to_le_bytes());
+    for x in p.head.iter().chain(&p.tail) { b.extend(x.to_le_bytes()); }
+    b
+}
+
+fn decode(b: &[u8]) -> Option<Prints> {
+    let f = |o: usize| -> Option<f64> { Some(f64::from_le_bytes(b.get(o..o + 8)?.try_into().ok()?)) };
+    let u = |o: usize| -> Option<u32> { Some(u32::from_le_bytes(b.get(o..o + 4)?.try_into().ok()?)) };
+    let (duration, tail_from) = (f(0)?, f(8)?);
+    let (h, t) = (u(16)? as usize, u(20)? as usize);
+    if b.len() != 24 + 4 * (h + t) { return None; }
+    let all: Vec<u32> = (0..h + t).map(|i| u(24 + 4 * i)).collect::<Option<_>>()?;
+    Some(Prints { duration, tail_from, head: all[..h].to_vec(), tail: all[h..].to_vec() })
+}
+
+/// What two neighbouring episodes share: (a's intro, b's intro, a's credits, b's credits), in seconds.
+pub type Pair = (Option<[f64; 2]>, Option<[f64; 2]>, Option<[f64; 2]>, Option<[f64; 2]>);
+
+pub fn compare(a: &Prints, b: &Prints) -> Pair {
+    let frames = |s: f64| (s / STEP).round() as usize;
+    let at = |from: f64, i: usize, n: usize, dur: f64| {
+        let (mut s, mut e) = (from + i as f64 * STEP, from + (i + n) as f64 * STEP);
+        // Within 3 s of either end of the file: from or to that end.
+        if s < 3.0 { s = 0.0; }
+        if dur - e < 15.0 { e = dur; }
+        [round(s), round(e)]
+    };
+    let (mut ia, mut ib, mut ca, mut cb) = (None, None, None, None);
+    if let Some((i, j, n)) = shared(&a.head, &b.head, frames(MIN_LEN), frames(INTRO_MAX)) {
+        ia = Some(at(0.0, i, n, a.duration)); ib = Some(at(0.0, j, n, b.duration));
+    }
+    if let Some((i, j, n)) = shared(&a.tail, &b.tail, frames(MIN_LEN), frames(CREDITS_MAX)) {
+        ca = Some(at(a.tail_from, i, n, a.duration)); cb = Some(at(b.tail_from, j, n, b.duration));
+    }
+    (ia, ib, ca, cb)
+}
+
+fn round(x: f64) -> f64 { (x * 10.0).round() / 10.0 }
+
+/// From what each neighbour shares with an episode, its intro (or credits): the stretch most of them agree on
+/// (starts within 4 s), its longest version.
+///
+/// A full opening or ending song (75 s or more) needs one neighbour: some episodes lack it. Anything shorter needs
+/// two neighbours that share all of it (their stretches the same length, within 3 s): a real intro is the same
+/// whole piece each time, while a recurring piece of score under different scenes, or a "previously on" recap,
+/// matches for lengths that differ (checked against frames of A Place Further than the Universe, and against
+/// Rick and Morty, whose 30 s intro only some neighbours share in full).
+pub fn pick(found: &[[f64; 2]], compared: usize) -> Option<[f64; 2]> {
+    let len = |r: &[f64; 2]| r[1] - r[0];
+    let mut best: Option<(usize, [f64; 2])> = None;
+    for a in found {
+        let like: Vec<&[f64; 2]> = found.iter().filter(|b| (b[0] - a[0]).abs() <= 4.0).collect();
+        let longest = **like.iter().max_by(|x, y| len(x).total_cmp(&len(y))).unwrap();
+        // How many of them agree on the length too.
+        let whole = like.iter().map(|m| like.iter().filter(|o| (len(o) - len(m)).abs() <= 3.0).count()).max().unwrap_or(0);
+        if best.map_or(true, |(n, r)| whole > n || (whole == n && len(&longest) > len(&r))) { best = Some((whole, longest)); }
+    }
+    let (n, r) = best?;
+    (len(&r) >= 75.0 || n >= 2 || compared <= 1).then_some(r)
+}
+
+/// `jasktv-core skips <file>…`: detection on these files in order (as neighbouring episodes), printed.
+pub fn cli(files: &[String]) {
+    if tools().is_none() { eprintln!("no ffmpeg/ffprobe found"); return; }
+    let cache = std::env::temp_dir().join("jasktv-skips-cli");
+    let mut prints = Vec::new();
+    for f in files {
+        let p = PathBuf::from(f);
+        let t = std::time::Instant::now();
+        let Some(pr) = probe(&p) else { eprintln!("can't read {f}"); return; };
+        let (ci, cc) = from_chapters(&pr);
+        let fp = prints_for(&cache, &format!("{:x}", f.len() * 31 + f.bytes().map(|b| b as usize).sum::<usize>()), std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0), &p, pr.duration);
+        eprintln!("{:.1}s  {}  dur {:.0}s  chapters intro {:?} credits {:?}", t.elapsed().as_secs_f64(), p.file_name().unwrap().to_string_lossy(), pr.duration, ci, cc);
+        prints.push(fp);
+    }
+    let mut best: Vec<(Option<[f64; 2]>, Option<[f64; 2]>)> = vec![(None, None); prints.len()];
+    for i in 0..prints.len() {
+        let Some(a) = &prints[i] else { continue };
+        let (mut intros, mut credits, mut compared) = (Vec::new(), Vec::new(), 0);
+        for j in i.saturating_sub(2)..(i + 3).min(prints.len()) {
+            let Some(b) = prints[j].as_ref().filter(|_| j != i) else { continue };
+            let (ia, _, ca, _) = compare(a, b);
+            compared += 1;
+            intros.extend(ia); credits.extend(ca);
+        }
+        best[i] = (pick(&intros, compared), pick(&credits, compared));
+    }
+    for (i, (intro, credits)) in best.iter().enumerate() {
+        let name = PathBuf::from(&files[i]).file_name().unwrap().to_string_lossy().to_string();
+        println!("{i:>2}  intro {:<20} credits {:<20} {}", fmt(*intro), fmt(*credits), name);
+    }
+}
+
+fn fmt(r: Option<[f64; 2]>) -> String {
+    let t = |x: f64| format!("{}:{:04.1}", (x / 60.0) as u32, x % 60.0);
+    r.map(|[a, b]| format!("{}–{}", t(a), t(b))).unwrap_or("—".into())
+}

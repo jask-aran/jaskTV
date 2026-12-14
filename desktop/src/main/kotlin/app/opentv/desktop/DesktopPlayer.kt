@@ -69,8 +69,20 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import java.util.prefs.Preferences
 
-/** Something to play: its URL, title, the key its position is saved under, and what comes after it (a show's next episodes). */
-data class Playing(val url: String, val title: String, val key: String?, val subtitle: String? = null, val next: List<Playing> = emptyList())
+/**
+ * Something to play: its URL, title, the key its position is saved under, what comes after it (a show's next
+ * episodes), and where its opening titles and end credits are (your own files: the server finds them).
+ */
+data class Playing(val url: String, val title: String, val key: String?, val subtitle: String? = null, val next: List<Playing> = emptyList(),
+    val intro: Skip? = null, val credits: Skip? = null)
+
+/** A stretch to offer skipping, in seconds into the file. */
+data class Skip(val start: Double, val end: Double) {
+    operator fun contains(seconds: Double) = seconds >= start && seconds < end - 1.0
+}
+
+/** Render-only: start this many seconds in (the skip intro render). */
+internal var ShotSeek: Double? = null
 
 /** Player choices that carry over between films and sessions, like the phone's settings. */
 private object PlayerPrefs {
@@ -111,7 +123,7 @@ private val HiddenPointer: PointerIcon by lazy {
  *
  * Mouse: click the picture to play or pause, double-click for fullscreen, scroll to change volume.
  * Keys: Space/K play·pause · ←/→ 10 s · J/L 30 s · ↑/↓ volume · M mute · C subtitles on/off · F fullscreen ·
- * N next episode · I stream info · [ ] speed · 0–9 jump to 0–90 % · Esc closes a menu, leaves fullscreen, then goes back.
+ * N next episode · S skip intro / credits · I stream info · [ ] speed · 0–9 jump to 0–90 % · Esc closes a menu, leaves fullscreen, then goes back.
  */
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
@@ -153,6 +165,7 @@ private fun PlayerFor(p: Playing, fullscreen: Boolean, onFullscreen: () -> Unit,
         val saved = p.key?.let { k -> withContext(Dispatchers.IO) { positions.get(1L, k) } }
         while (e2.durationMillis <= 0) delay(200)
         if (saved != null && !saved.isFinished && saved.positionMillis > 30_000) e2.seekTo(saved.positionMillis - 3_000)
+        ShotSeek?.let { e2.seekTo((it * 1000).toLong()) }
         while (true) { delay(5_000); withContext(Dispatchers.IO) { runCatching { save() } } }
     }
     val state = e?.state?.collectAsState()?.value
@@ -188,10 +201,27 @@ private fun PlayerFor(p: Playing, fullscreen: Boolean, onFullscreen: () -> Unit,
     }
     fun playNext() { val n = next ?: return; runCatching { save() }; onNext(n) }
 
-    // Up next: in the last 30 s of an episode, a card counts down 10 s and plays the next one.
+    // Skip intro / skip credits: while in the stretch the server found. Credits that run to the end of the file
+    // bring up Up next instead (when there's a next episode); credits with a scene after them skip to that scene.
+    val seconds = position / 1000.0
+    val creditsToEnd = p.credits != null && duration > 0 && p.credits.end >= duration / 1000.0 - 2.0
+    val skip: Pair<String, Skip>? = when {
+        p.intro != null && seconds in p.intro -> "Skip intro" to p.intro
+        p.credits != null && seconds in p.credits && !(creditsToEnd && next != null) -> "Skip credits" to p.credits
+        else -> null
+    }
+    fun skipNow() {
+        val (label, s) = skip ?: return
+        if (label == "Skip credits" && creditsToEnd) { e?.seekTo(duration - 500); return }
+        e?.seekTo((s.end * 1000).toLong()); flash(Icons.Filled.FastForward, label.removePrefix("Skip ").replaceFirstChar { it.uppercase() } + " skipped")
+    }
+
+    // Up next: from the start of the end credits (else the last 30 s) of an episode, a card counts down 10 s and
+    // plays the next one.
     val remaining = if (duration > 0) duration - position else Long.MAX_VALUE
     val ended = state is PlaybackState.Idle && duration > 0 && position >= duration - 2_000
-    val upNext = next != null && duration > 60_000 && (remaining < 30_000 || ended)
+    val inEndCredits = creditsToEnd && seconds >= p.credits!!.start
+    val upNext = next != null && duration > 60_000 && (remaining < 30_000 || ended || inEndCredits)
     var upNextCancelled by remember { mutableStateOf(false) }
     var countdown by remember { mutableStateOf(10) }
     LaunchedEffect(upNext, upNextCancelled) {
@@ -227,6 +257,7 @@ private fun PlayerFor(p: Playing, fullscreen: Boolean, onFullscreen: () -> Unit,
                 k.key == Key.C -> toggleSubtitles()
                 k.key == Key.F -> onFullscreen()
                 k.key == Key.N -> playNext()
+                k.key == Key.S && skip != null -> skipNow()
                 k.key == Key.I -> panel = if (panel == Panel.INFO) Panel.NONE else Panel.INFO
                 k.key == Key.LeftBracket -> { speed = Speeds.lastOrNull { it < speed } ?: speed; flash(Icons.Filled.Speed, "${speed}×") }
                 k.key == Key.RightBracket -> { speed = Speeds.firstOrNull { it > speed } ?: speed; flash(Icons.Filled.Speed, "${speed}×") }
@@ -335,6 +366,14 @@ private fun PlayerFor(p: Playing, fullscreen: Boolean, onFullscreen: () -> Unit,
                     Panel.NONE -> Unit
                 }
             }
+        }
+        // Skip intro / credits: bottom right, above the controls whether or not they're showing (as Up next).
+        androidx.compose.animation.AnimatedVisibility(skip != null && !upNext,
+            Modifier.align(Alignment.BottomEnd).padding(end = 28.dp, bottom = if (shown) 120.dp else 40.dp),
+            enter = androidx.compose.animation.fadeIn(tween(200)), exit = androidx.compose.animation.fadeOut(tween(200))) {
+            var label by remember { mutableStateOf("") }
+            skip?.let { label = it.first }
+            TooltipArea("$label (S)") { SkipPill(label) { skipNow() } }
         }
         // Up next sits above the controls whether or not they're showing.
         if (upNext && next != null) UpNextCard(next, if (upNextCancelled || !PlayerPrefs.autoplayNext) null else countdown,
@@ -565,6 +604,20 @@ private fun InfoCard(mpv: MpvPlayerEngine?, modifier: Modifier) {
                 Text(v, color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Medium)
             }
         }
+    }
+}
+
+/** The skip intro / skip credits button: a white pill, the one solid thing over the video. */
+@Composable
+private fun SkipPill(label: String, onClick: () -> Unit) {
+    val source = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
+    val hovered by source.collectIsHoveredAsState()
+    Row(Modifier.height(48.dp).clip(RoundedCornerShape(50)).background(Color.White.copy(alpha = if (hovered) 1f else .92f))
+        .hoverable(source).clickable(interactionSource = source, indication = null, onClick = onClick)
+        .padding(start = 20.dp, end = 24.dp), verticalAlignment = Alignment.CenterVertically) {
+        Icon(Icons.Filled.SkipNext, null, tint = Color.Black, modifier = Modifier.size(22.dp))
+        Spacer(Modifier.width(8.dp))
+        Text(label, color = Color.Black, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
     }
 }
 

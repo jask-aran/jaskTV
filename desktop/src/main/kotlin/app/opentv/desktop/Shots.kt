@@ -58,6 +58,23 @@ fun main(args: Array<String>) {
             println("shot desktop-player")
         }
     }
+    if (only.isEmpty() || only.any { it in "desktop-player-intro" }) {
+        // Five seconds into an episode's intro, controls hidden: the Skip intro pill on its own.
+        PinControls = false; ShotPanel = "NONE"
+        val own = ServerMedia.titles().map { it.first }.firstOrNull { t -> t.isShow && t.files.any { it.intro != null } }
+        val file = own?.files?.firstOrNull { it.intro != null }
+        ShotSeek = file?.intro?.start?.plus(5)
+        ImageComposeScene(1440, 900, Density(1f)) {
+            Player(Playing(file?.url ?: "http://127.0.0.1:7000/none", file?.let { "${it.label} · ${it.name}" } ?: "", null, subtitle = own?.title,
+                intro = file?.intro, credits = file?.credits), fullscreen = false, onFullscreen = {}, onClose = {})
+        }.use { scene ->
+            var image = scene.render(0)
+            repeat(60) { Thread.sleep(100); Snapshot.sendApplyNotifications(); image = scene.render(it * 100_000_000L) }
+            File(dir, "desktop-player-intro.png").writeBytes(image.encodeToData(EncodedImageFormat.PNG)!!.bytes)
+            println("shot desktop-player-intro ${own?.title} ${file?.label} ${file?.intro}")
+        }
+        ShotSeek = null
+    }
     if (only.isEmpty() || only.any { it in "desktop-player-tracks" }) {
         // The player with its controls showing; the video itself may be missing where libmpv isn't loaded.
         PinControls = true; ShotPanel = "TRACKS"

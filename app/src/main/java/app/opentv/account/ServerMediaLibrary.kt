@@ -51,6 +51,9 @@ object ServerMediaLibrary {
         val ep_title: String? = null,
         val still: String? = null,
         val ep_overview: String? = null,
+        /** Opening titles and end credits, [start, end] in seconds, as the server found them (null: none found). */
+        val intro: List<Double>? = null,
+        val credits: List<Double>? = null,
     ) {
         val isMovie get() = kind == "movie"
         val isEpisode get() = kind == "episode"
@@ -170,6 +173,12 @@ object ServerMediaLibrary {
         return "${server.base}/s/${server.secret}/media/${file.id}/${Uri.encode(file.displayTitle)}"
     }
 
+    /** The library file a server stream URL plays (its id is the path segment after /media/), for skip intro. */
+    fun fileForUrl(url: String): File? {
+        val id = Regex("/media/([^/?#]+)/").find(url)?.groupValues?.get(1) ?: return null
+        return _files.value.firstOrNull { it.id == id }
+    }
+
     fun playableEpisode(ep: Episode, tmdbId: Long): File? = episodeFiles(tmdbId, ep.season, ep.episodeNumber).firstOrNull()
 
     private fun asMovie(title: Title, file: File): Movie = Movie(
@@ -189,8 +198,9 @@ object ServerMediaLibrary {
     private fun asEpisode(file: File, tmdbId: Long): Episode = Episode(
         id = virtualId("episode:${file.id}"), sourceId = 0, seriesId = "server:$tmdbId", episodeId = file.id,
         season = file.season ?: 1, episodeNumber = file.episode ?: 1,
-        title = file.episode_title?.takeIf(String::isNotBlank) ?: "Episode ${file.episode ?: 1}",
-        plot = null, durationSeconds = null, stillUrl = null, streamUrl = playUrl(file).orEmpty(),
+        // TMDB's episode name, synopsis and still when the server has them.
+        title = file.ep_title?.takeIf(String::isNotBlank) ?: file.episode_title?.takeIf(String::isNotBlank) ?: "Episode ${file.episode ?: 1}",
+        plot = file.ep_overview, durationSeconds = null, stillUrl = file.still, streamUrl = playUrl(file).orEmpty(),
     )
 
     private fun virtualId(key: String): Long {
