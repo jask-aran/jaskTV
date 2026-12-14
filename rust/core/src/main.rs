@@ -380,7 +380,8 @@ impl Core {
                 Some(file) => { library::serve(request, &file); return; }
                 None => Response::from_string("not found").with_status_code(404),
             },
-            (_, false) => Response::from_string("jasktv-core: this needs core's access secret (see the setup page)").with_status_code(401),
+            // Artwork and title details are open to this PC (the desktop app), like the media list above.
+            (_, false) if !(local && matches!(parts.first(), Some(&"img") | Some(&"meta"))) => Response::from_string("jasktv-core: this needs core's access secret (see the setup page)").with_status_code(401),
             // A playlist's cached list (films, series, their categories), byte for byte as the provider sent it.
             // What was removed from a list since ?since= (ids), for a device applying changes.
             (["xtream", source, action, "removed"], true) => {
@@ -436,7 +437,7 @@ impl Core {
                 return;
             }
             // Title details (TMDB) and review scores (OMDb), fetched once with the account's keys and kept for every device.
-            (["meta", "tmdb", ..], true) => {
+            (["meta", "tmdb", ..], _) if authorised || local => {
                 let raw = request.url().split_once('?').map(|(_, q)| q.to_string()).unwrap_or_default();
                 let key = self.link.synced(|s| s.settings.get("tmdbKey").and_then(Value::as_str).unwrap_or("").trim().to_string());
                 match self.meta.tmdb(path.trim_start_matches('/').trim_start_matches("meta/tmdb/"), &raw, &key) {
@@ -444,15 +445,15 @@ impl Core {
                     None => Response::from_string("not available").with_status_code(404),
                 }
             }
-            (["meta", "omdb"], true) => {
+            (["meta", "omdb"], _) if authorised || local => {
                 let key = self.link.synced(|s| s.settings.get("omdbKey").and_then(Value::as_str).unwrap_or("").trim().to_string());
                 match query.get("i").and_then(|i| self.meta.omdb(i, &key)) {
                     Some(body) => Response::from_data(body).with_header(header("Content-Type", "application/json")),
                     None => Response::from_string("not available").with_status_code(404),
                 }
             }
-            // A TMDB poster or backdrop, from core's cache.
-            (["img", ..], true) => match self.images.get(path.trim_start_matches('/').trim_start_matches("img/")) {
+            // A TMDB poster or backdrop, from core's cache (this PC's desktop app asks without the secret).
+            (["img", ..], _) if authorised || local => match self.images.get(path.trim_start_matches('/').trim_start_matches("img/")) {
                 Some((file, kind)) => match std::fs::File::open(file) {
                     Ok(f) => {
                         let _ = request.respond(Response::from_file(f).with_header(header("Content-Type", kind))

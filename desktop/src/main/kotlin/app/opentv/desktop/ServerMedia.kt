@@ -20,7 +20,7 @@ data class OwnedFile(val label: String, val season: Int?, val episode: Int?, val
  * without the access secret). The phone's ServerMediaLibrary does the same over the network.
  */
 object ServerMedia {
-    private const val BASE = "http://127.0.0.1:7000"
+    const val BASE = "http://127.0.0.1:7000"
     private data class File(
         val id: String, val kind: String = "movie", val tmdb: Long? = null, val title: String? = null, val year: Int? = null,
         val season: Int? = null, val episode: Int? = null, val poster: String? = null, val backdrop: String? = null,

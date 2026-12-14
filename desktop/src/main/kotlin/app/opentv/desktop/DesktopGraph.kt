@@ -50,8 +50,8 @@ object DesktopGraph {
             .build()
     }
 
-    /** Title details for the title page (logo, cast, age rating, More like this), from TMDB with this PC's key. */
-    val titleMeta: app.opentv.catalogue.TitleMeta by lazy { app.opentv.catalogue.TitleMeta(http, settings) }
+    /** Title details for the title page (logo, cast, age rating, More like this): from the jaskTV server's cache on this PC, else TMDB with this PC's key. */
+    val titleMeta: app.opentv.catalogue.TitleMeta by lazy { app.opentv.catalogue.TitleMeta(http, settings) { ServerMedia.BASE to "" } }
     val rankings: TmdbRankings by lazy { TmdbRankings(http, settings, File(home, "rankings")) }
 
     /** One-time import of an Android `shared_prefs/<name>.xml` into `<name>.properties`. */

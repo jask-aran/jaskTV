@@ -18,6 +18,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
+import androidx.compose.material.icons.outlined.Dns
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.PlayArrow
@@ -206,14 +208,28 @@ private fun ServerStatus() {
         }
     }
     val s = server
-    TooltipArea(when { !checked -> "Looking for the jaskTV server…"; s == null -> "No jaskTV server running on this PC"
-        else -> "jaskTV server: ${s.first} movies, ${s.second} shows" }) {
-        Row(Modifier.fillMaxWidth().height(40.dp).clip(RoundedCornerShape(14.dp)).background(Color.White.copy(alpha = .05f)).padding(horizontal = 14.dp),
-            verticalAlignment = Alignment.CenterVertically) {
-            Box(Modifier.size(8.dp).clip(CircleShape).background(when { !checked -> Color(0xFF8A8A8A); s != null -> Color(0xFF7BD88F); else -> Color(0xFFE5806B) }))
-            Spacer(Modifier.width(10.dp))
-            Text(when { !checked -> "Looking for server…"; s == null -> "No server"; else -> "${s.first} movies · ${s.second} shows" },
-                color = Color(0xFFD8D8D8), fontSize = 12.sp, fontWeight = FontWeight.Medium)
+    // The server's row: what it is, whether it's up, what it holds; clicking opens its dashboard in the browser.
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    TooltipArea(if (s != null) "Open the server's dashboard" else "Start the jaskTV server from the tray to see your own media") {
+        Row(Modifier.fillMaxWidth().height(52.dp).clip(RoundedCornerShape(14.dp)).background(Color.White.copy(alpha = if (hovered) .08f else 0f))
+            .hoverable(interaction).pointerHoverIcon(PointerIcon.Hand)
+            .clickable(interaction, null) { runCatching { java.awt.Desktop.getDesktop().browse(java.net.URI(ServerMedia.BASE)) } }
+            .padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Box(Modifier.size(34.dp)) {
+                Box(Modifier.fillMaxSize().clip(RoundedCornerShape(10.dp)).background(Color.White.copy(alpha = .08f)), contentAlignment = Alignment.Center) {
+                    Icon(Icons.Outlined.Dns, null, tint = Color(0xFFD0D0D0), modifier = Modifier.size(18.dp))
+                }
+                Box(Modifier.align(Alignment.BottomEnd).offset(3.dp, 3.dp).size(11.dp).clip(CircleShape).background(Color(0xFF151517)).padding(2.dp)
+                    .clip(CircleShape).background(when { !checked -> Color(0xFF8A8A8A); s != null -> Color(0xFF7BD88F); else -> Color(0xFFE5806B) }))
+            }
+            Spacer(Modifier.width(12.dp))
+            Column(Modifier.weight(1f)) {
+                Text("Your server", color = Color(0xFFF0F0F0), fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                Text(when { !checked -> "Looking…"; s == null -> "Not running"; else -> "${s.first} films · ${s.second} shows" },
+                    color = Color.White.copy(alpha = .55f), fontSize = 11.sp, maxLines = 1)
+            }
+            if (hovered && s != null) Icon(Icons.AutoMirrored.Filled.OpenInNew, null, tint = Color(0xFF9A9A9A), modifier = Modifier.size(15.dp))
         }
     }
 }

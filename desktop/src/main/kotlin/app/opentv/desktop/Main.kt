@@ -26,6 +26,18 @@ fun main() = application {
             .diskCache { coil3.disk.DiskCache.Builder().directory(okio.Path.Companion.run { java.io.File(DesktopGraph.home, "image-cache").toOkioPath() })
                 .maxSizeBytes(1L shl 30).build() }
             .memoryCache { coil3.memory.MemoryCache.Builder().maxSizeBytes(1L shl 30).build() }
+            // TMDB art through the jaskTV server on this PC when it answers: it keeps every image it fetches, so other
+            // devices (and a fresh install) get it from the home network. TMDB itself otherwise.
+            .components { add(coil3.network.okhttp.OkHttpNetworkFetcherFactory(callFactory = {
+                okhttp3.OkHttpClient.Builder().dispatcher(okhttp3.Dispatcher().apply { maxRequests = 32; maxRequestsPerHost = 16 })
+                    .addInterceptor { chain ->
+                        val request = chain.request()
+                        if (request.url.host != "image.tmdb.org") return@addInterceptor chain.proceed(request)
+                        val viaServer = request.newBuilder().url("${ServerMedia.BASE}/img${request.url.encodedPath}").build()
+                        runCatching { chain.proceed(viaServer) }.getOrNull()?.let { if (it.isSuccessful) return@addInterceptor it else it.close() }
+                        chain.proceed(request)
+                    }.build()
+            })) }
             .build()
     }
     val window = rememberWindowState(width = 1440.dp, height = 900.dp)
