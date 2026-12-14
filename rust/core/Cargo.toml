@@ -1,6 +1,6 @@
 [package]
 name = "jasktv-core"
-version = "0.2.0"
+version = "0.3.0"
 description = "jaskTV's home server: signs in to your account, finds and streams copies, and (later) matches and caches for every device"
 edition.workspace = true
 license.workspace = true

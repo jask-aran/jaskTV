@@ -153,6 +153,13 @@ impl Services {
         Some(added.len())
     }
 
+    /// Stops every service this server started (before it updates itself).
+    pub fn stop_all(&self) {
+        let mut children = self.children.lock().unwrap();
+        for (_, c) in children.iter_mut() { let _ = c.kill(); let _ = c.wait(); }
+        children.clear();
+    }
+
     pub fn manages(&self, k: Kind) -> bool { self.kinds.contains(&k) }
 
     fn home(&self, k: Kind) -> PathBuf { self.dir.join(k.name()) }

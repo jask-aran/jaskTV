@@ -12,6 +12,7 @@ mod deltas;
 mod images;
 mod library;
 mod media;
+mod update;
 mod lanpeer;
 mod link;
 mod matcher;
@@ -66,7 +67,7 @@ pub struct Config {
     pub library_dir: String,
 }
 
-fn base_dir() -> std::path::PathBuf {
+pub fn base_dir() -> std::path::PathBuf {
     std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())).unwrap_or_else(|| ".".into())
 }
 
@@ -127,6 +128,7 @@ fn keep_output_to_core() {
 }
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--version") { println!("{}", env!("CARGO_PKG_VERSION")); return; }
     // `jasktv-core media-guess <folder> <movies|shows>`: what the library would make of each file's name.
     { let a: Vec<String> = std::env::args().collect();
       if a.get(1).map(String::as_str) == Some("media-guess") {
@@ -321,10 +323,29 @@ impl Core {
                     let mut body = String::new();
                     let _ = std::io::Read::read_to_string(&mut std::io::Read::take(request.as_reader(), 64 * 1024), &mut body);
                     let form: HashMap<String, String> = parse_query(&body);
-                    let note = self.admin_action(&rest, &form);
-                    let back = format!("{}admin?note={}", if path == raw_path { "/".to_string() } else { format!("{prefix}/") }, search::enc(&note));
+                    let note = if rest.as_slice() == ["update"] {
+                        // Answer first, then restart: the page reloads itself once the new build is up.
+                        match update::staged_version() {
+                            Some(v) => {
+                                let services = self.services.clone();
+                                std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(800)); let e = update::apply(|| services.stop_all()); eprintln!("update: {e}"); });
+                                format!("Updating to {v}; the server is back in about 10 seconds")
+                            }
+                            None => "No working update is staged".into(),
+                        }
+                    } else { self.admin_action(&rest, &form) };
+                    let page = form.get("back").map(String::as_str).filter(|b| ["library", "downloads", "services"].contains(b)).map(|b| format!("/{b}")).unwrap_or_default();
+                    let back = format!("{}admin{page}?note={}", if path == raw_path { "/".to_string() } else { format!("{prefix}/") }, search::enc(&note));
                     Response::from_string("").with_status_code(303).with_header(header("Location", &back))
-                } else { html(self.admin_page(query.get("note").map(String::as_str).unwrap_or(""))) }
+                } else {
+                    let note = query.get("note").map(String::as_str).unwrap_or("");
+                    html(match rest.as_slice() {
+                        ["library"] => self.shell("library", note, &self.admin_page()),
+                        ["downloads"] => self.shell("downloads", note, &self.downloads_page()),
+                        ["services"] => self.shell("services", note, &self.services_page()),
+                        _ => self.shell("overview", note, &self.overview_page()),
+                    })
+                }
             }
             (_, false) => Response::from_string("jasktv-core: this needs core's access secret (see the setup page)").with_status_code(401),
             // A playlist's cached list (films, series, their categories), byte for byte as the provider sent it.
@@ -482,8 +503,8 @@ impl Core {
 
     /// A form on the server's page: add or remove a folder, scan, set or clear a match. Returns what to tell you.
     fn admin_action(&self, what: &[&str], form: &HashMap<String, String>) -> String {
-        let Some(m) = &self.media else { return "This server has no library".into() };
         let get = |k: &str| form.get(k).map(String::as_str).unwrap_or("");
+        let Some(m) = &self.media else { return "This server has no library".into() };
         match what {
             ["folder"] => match m.add_folder(get("path"), get("kind")) {
                 Ok(()) => { self.spawn_scan(); format!("Added {}; scanning", get("path")) }
@@ -501,6 +522,10 @@ impl Core {
                     .unwrap_or_else(|e| e),
                 _ => "Paste a TMDB id or its address".into(),
             },
+            ["restart", name] => match services::Kind::from_name(name).ok_or_else(|| "unknown service".to_string()).and_then(|k| self.services.restart(k)) { Ok(m) | Err(m) => m },
+            ["trackers"] => self.services.add_starter_trackers().unwrap_or_else(|e| e),
+            ["refresh-lists"] => { self.provider.refresh_now(); "Refreshing every playlist now".into() }
+            ["download", "remove"] => match &self.library { Some(l) if l.remove(get("id")) => "Removed".into(), _ => "Not found".into() },
             ["unmatch"] => { m.unmatch(get("id")); "Cleared; the next scan matches it again".into() }
             _ => "Unknown action".into(),
         }
@@ -517,26 +542,25 @@ impl Core {
     /// The server's own page for your media: folders (films or shows), scanning, and every title with its TMDB
     /// match; a wrong or missing match is fixed by pasting a TMDB id or address. Opens from this machine without
     /// the secret (the tray's "Open"), from elsewhere only with it.
-    fn admin_page(&self, note: &str) -> String {
+    fn admin_page(&self) -> String {
         let Some(m) = &self.media else { return "<p>This server has no library.</p>".into() };
         let st = m.status();
         let files = m.list_full();
         let e = |t: &str| escape(t);
         let mut out = String::new();
-        if !note.is_empty() { out += &format!("<p class=note>{}</p>", e(note)); }
         if self.tmdb_key().is_empty() { out += "<p class=warn>No TMDB key yet: set one in jaskTV on any device (Settings → TMDB); it syncs here. Until then nothing is matched.</p>"; }
         out += "<h2>Folders</h2><table>";
         for f in m.folders() {
             let n = files.iter().filter(|x| x.path.starts_with(&f.path)).count();
-            out += &format!("<tr><td><code>{}</code></td><td>{}</td><td class=dim>{n} files</td><td><form method=post action=admin/folder/remove>\
+            out += &format!("<tr><td><code>{}</code></td><td>{}</td><td class=dim>{n} files</td><td><form method=post action=admin/folder/remove><input type=hidden name=back value=library>\
                 <input type=hidden name=path value=\"{}\"><button>Remove</button></form></td></tr>", e(&f.path), if f.kind == "shows" { "Shows" } else { "Films" }, e(&f.path));
         }
-        out += "</table><form method=post action=admin/folder class=row><input name=path placeholder='E:\\Movies' required size=34>\
+        out += "</table><form method=post action=admin/folder class=row><input type=hidden name=back value=library><input name=path placeholder='E:\\Movies' required size=34>\
             <select name=kind><option value=movies>Films</option><option value=shows>Shows</option></select><button>Add folder</button></form>";
-        out += &format!("<form method=post action=admin/scan class=row><button>Scan now</button> <span class=dim>{} files, {} matched{}{}</span></form>",
+        out += &format!("<form method=post action=admin/scan class=row><input type=hidden name=back value=library><button>Scan now</button> <span class=dim>{} files, {} matched{}{}</span></form>",
             st["files"], st["matched"], if st["scanning"].as_bool() == Some(true) { " · " } else { "" }, e(st["progress"].as_str().unwrap_or("")));
         // Titles: films one row each, shows one row per show (with how many episodes).
-        let fix = |id: &str, kind: &str| format!("<form method=post action=admin/match class=fix><input type=hidden name=id value={id}>\
+        let fix = |id: &str, kind: &str| format!("<form method=post action=admin/match class=fix><input type=hidden name=back value=library><input type=hidden name=id value={id}>\
             <input type=hidden name=kind value={kind}><input name=tmdb placeholder='TMDB id or address' size=22><button>Fix</button></form>");
         let row = |f: &media::MediaFile, label: String, extra: String| {
             let poster = f.poster.as_deref().map(|p| format!("<img src=\"{}\" loading=lazy>", e(&p.replace("/w342/", "/w92/")))).unwrap_or_else(|| "<div class=noimg></div>".into());
@@ -568,15 +592,115 @@ impl Core {
             out += &row(v[0], label, String::new());
         }
         out += "</table>";
+        if st["scanning"].as_bool() == Some(true) { out += "<script>setTimeout(()=>location.replace('library'),3000)</script>"; }
+        out
+    }
+
+    /// The server's pages share one frame: a header with the pages, and a note from the last action.
+    fn shell(&self, page: &str, note: &str, body: &str) -> String {
+        let nav: String = [("overview", "Overview", ""), ("library", "Library", "/library"), ("downloads", "Downloads", "/downloads"), ("services", "Services", "/services")]
+            .iter().map(|(k, label, href)| format!("<a class=\"tab{}\" href=\"admin{href}\">{label}</a>", if *k == page { " on" } else { "" })).collect();
+        let mut note = if note.is_empty() { String::new() } else { format!("<p class=note>{}</p>", escape(note)) };
+        if note.contains("Updating to") { note += "<script>setTimeout(()=>location.replace('admin'),10000)</script>"; }
         format!("<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>\
-            <title>jaskTV server · Library</title><style>body{{font:15px/1.45 system-ui,sans-serif;max-width:900px;margin:32px auto;padding:0 16px;\
-            background:#141413;color:#ecebe8}}h1{{font-size:22px}}h2{{font-size:17px;margin-top:28px}}table{{border-collapse:collapse;width:100%}}\
+            <title>jaskTV server</title><base href=\"{}\"><style>body{{font:15px/1.45 system-ui,sans-serif;max-width:920px;margin:28px auto;padding:0 16px;\
+            background:#141413;color:#ecebe8}}h1{{font-size:20px;margin:0}}h2{{font-size:16px;margin-top:26px}}table{{border-collapse:collapse;width:100%}}\
             td{{padding:6px 8px;border-bottom:1px solid #2a2927;vertical-align:middle}}.titles img,.noimg{{width:40px;height:60px;border-radius:4px;object-fit:cover;background:#2a2927;display:block}}\
-            .dim{{color:#a19d97;font-size:13px}}.warn{{color:#f0b37e}}.note{{background:#26251f;padding:8px 12px;border-radius:8px}}a{{color:#a19d97}}\
+            .dim{{color:#a19d97;font-size:13px}}.warn{{color:#f0b37e}}.ok{{color:#9fd39f}}.note{{background:#26251f;padding:8px 12px;border-radius:8px}}a{{color:#a19d97}}\
             input,select,button{{font:inherit;background:#232220;color:#ecebe8;border:1px solid #3a3936;border-radius:8px;padding:5px 9px}}\
-            button{{cursor:pointer}}button:hover{{background:#302f2c}}.row{{margin:10px 0;display:flex;gap:8px;align-items:center}}.fix{{display:flex;gap:6px}}code{{color:#cfccc6}}</style>\
-            <h1>jaskTV server · Library</h1><p class=dim>Your own films and shows, served to jaskTV on every device at home.</p>{out}\
-            {}", if st["scanning"].as_bool() == Some(true) { "<script>setTimeout(()=>location.replace('admin'),3000)</script>" } else { "" })
+            button{{cursor:pointer}}button:hover{{background:#302f2c}}.row{{margin:10px 0;display:flex;gap:8px;align-items:center;flex-wrap:wrap}}.fix{{display:flex;gap:6px}}code{{color:#cfccc6}}\
+            header{{display:flex;align-items:center;gap:18px;margin-bottom:14px;flex-wrap:wrap}}.tab{{text-decoration:none;color:#a19d97;padding:6px 12px;border-radius:999px}}\
+            .tab.on{{background:#2b2a27;color:#fff}}.cards{{display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:10px}}\
+            .card{{background:#1d1c1a;border:1px solid #2a2927;border-radius:12px;padding:12px 14px}}.card b{{display:block;font-size:20px;margin-top:2px}}\
+            progress{{width:100%;accent-color:#ddd}}</style><header><h1>jaskTV server</h1><nav>{nav}</nav></header>{note}{body}",
+            if page == "overview" { "./" } else { "../" })
+    }
+
+    fn overview_page(&self) -> String {
+        let h = self.health(true);
+        let e = |t: &str| escape(t);
+        let account = match self.link.status() {
+            Status::SignedIn { email } => format!("<span class=ok>Signed in</span><div class=dim>{}</div>", e(&email)),
+            Status::Pairing { .. } => "<span class=warn>Waiting to be signed in</span><div class=dim><a href=/>Sign in</a></div>".into(),
+            Status::Waiting(m) => format!("<span class=warn>{}</span>", e(&m)),
+            Status::Standalone => "<span class=dim>Not on an account</span>".into(),
+        };
+        let media = self.media.as_ref().map(|m| m.status()).unwrap_or_default();
+        let downloads = self.library.as_ref().map(|l| l.list()).unwrap_or_default();
+        let queue = downloads["items"].as_array().map(|a| a.iter().filter(|i| i["state"] != "done").count()).unwrap_or(0);
+        let free = downloads["free"].as_u64().map(|f| format!("{:.0} GB free", f as f64 / 1e9)).unwrap_or_default();
+        let services = h["services"].as_object().map(|o| o.iter().map(|(k, v)| format!("{k} {}", if v["running"] == true { "<span class=ok>●</span>" } else { "<span class=warn>●</span>" })).collect::<Vec<_>>().join(" · ")).unwrap_or_default();
+        let card = |t: &str, v: String| format!("<div class=card><span class=dim>{t}</span><b>{v}</b></div>");
+        let mut out = String::from("<div class=cards>");
+        out += &format!("<div class=card><span class=dim>Account</span><div>{account}</div></div>");
+        out += &card("Your library", format!("{} files<div class=dim>{} matched · <a href=admin/library>manage</a></div>", media["files"], media["matched"]));
+        out += &card("Downloads", format!("{queue} in progress<div class=dim>{free} · <a href=admin/downloads>see all</a></div>"));
+        out += &card("Playlists", format!("{}<div class=dim>TMDB key {}</div>", h["synced"]["playlists"], if h["synced"]["tmdbKey"] == true { "set" } else { "missing" }));
+        out += &card("Matching", format!("{}<div class=dim>films matched to TMDB</div>", h["matching"]["films_matched"]));
+        out += &format!("<div class=card><span class=dim>Services</span><div>{services}</div><div class=dim><a href=admin/services>manage</a></div></div>");
+        out += "</div>";
+        // Updating: the build staged beside the server, one click.
+        out += &format!("<h2>Version</h2><p>This server runs <b>{}</b>.</p>", env!("CARGO_PKG_VERSION"));
+        match update::staged_version() {
+            Some(v) => {
+                let when = std::fs::metadata(update::staged()).and_then(|m| m.modified()).ok()
+                    .and_then(|t| t.elapsed().ok()).map(|d| format!(", built {} min ago", d.as_secs() / 60)).unwrap_or_default();
+                out += &format!("<form method=post action=admin/update class=row><span>Update ready: <b>{}</b>{when}</span>\
+                    <button>Update and restart</button>\
+                    <span class=dim>Restarts the server and its services (about 10 seconds); the previous build is kept.</span></form>", e(&v));
+            }
+            None => out += "<p class=dim>No update waiting.</p>",
+        }
+        out += "<form method=post action=admin/refresh-lists class=row><button>Refresh playlists now</button></form>";
+        out
+    }
+
+    fn downloads_page(&self) -> String {
+        let Some(l) = &self.library else { return "<p>No downloads.</p>".into() };
+        let list = l.list();
+        let e = |t: &str| escape(t);
+        let mut out = format!("<p class=dim>Copies your devices asked this server to keep. Saved in <code>{}</code> · {}</p><table class=titles>",
+            e(&l.dir().display().to_string()), list["free"].as_u64().map(|f| format!("{:.0} GB free", f as f64 / 1e9)).unwrap_or_default());
+        let items = list["items"].as_array().cloned().unwrap_or_default();
+        if items.is_empty() { out += "<tr><td class=dim>Nothing yet. On a phone or TV: Download → Save to Home library.</td></tr>"; }
+        for i in items {
+            let title = match (i["season"].as_i64(), i["episode"].as_i64()) {
+                (Some(s), Some(ep)) => format!("{} · S{s} E{ep}", i["title"].as_str().unwrap_or("")),
+                _ => i["title"].as_str().unwrap_or("").to_string(),
+            };
+            let (got, size) = (i["got"].as_u64().unwrap_or(0), i["size"].as_u64().unwrap_or(0));
+            let state = match i["state"].as_str().unwrap_or("") {
+                "done" => format!("Saved · {:.1} GB", size as f64 / 1e9),
+                "running" if size > 0 => format!("<progress value={got} max={size}></progress> {:.1} of {:.1} GB", got as f64 / 1e9, size as f64 / 1e9),
+                "running" => format!("Saving · {:.1} GB", got as f64 / 1e9),
+                "failed" => format!("<span class=warn>{}</span>", e(i["error"].as_str().unwrap_or("Failed"))),
+                _ => "Waiting its turn".into(),
+            };
+            let poster = i["poster"].as_str().map(|p| format!("<img src=\"{}\">", e(p))).unwrap_or_else(|| "<div class=noimg></div>".into());
+            out += &format!("<tr><td>{poster}</td><td><b>{}</b> <span class=dim>{}</span><div>{state}</div></td><td><form method=post action=admin/download/remove>\
+                <input type=hidden name=back value=downloads><input type=hidden name=id value=\"{}\"><button>Delete</button></form></td></tr>",
+                e(&title), e(i["label"].as_str().unwrap_or("")), e(i["id"].as_str().unwrap_or("")));
+        }
+        out += "</table><script>setTimeout(()=>location.replace('admin/downloads'),5000)</script>";
+        out
+    }
+
+    fn services_page(&self) -> String {
+        let h = self.health(true);
+        let mut out = String::from("<p class=dim>Programs this server runs for torrents: Prowlarr finds them, TorrServer streams and fetches them.</p><table>");
+        if let Some(o) = h["services"].as_object() {
+            for (k, v) in o {
+                out += &format!("<tr><td><b>{k}</b> <span class=dim>{}</span></td><td>{}</td><td><form method=post action=admin/restart/{k}>\
+                    <input type=hidden name=back value=services><button>Restart</button></form></td></tr>",
+                    escape(v["version"].as_str().unwrap_or("")), if v["running"] == true { "<span class=ok>Running</span>" } else { "<span class=warn>Stopped</span>" });
+            }
+        }
+        out += "</table>";
+        let indexers = self.services.prowlarr_indexers();
+        out += &format!("<h2>Torrent sites · {}</h2><table>", indexers.len());
+        for i in &indexers { out += &format!("<tr><td>{}</td></tr>", escape(i["name"].as_str().unwrap_or("?"))); }
+        out += "</table><form method=post action=admin/trackers class=row><input type=hidden name=back value=services><button>Add the starter sites</button></form>";
+        out
     }
 
     /// The page at core's address: sign-in while it isn't signed in, then where it stands. Never shows the secret.
@@ -603,7 +727,7 @@ impl Core {
             <title>jaskTV server</title><style>body{{font:16px/1.5 system-ui,sans-serif;max-width:560px;margin:40px auto;padding:0 16px;\
             background:#141413;color:#ecebe8}}h1{{font-size:22px}}.qr svg{{background:#fff;padding:12px;border-radius:12px}}\
             .code{{font-family:ui-monospace,monospace;letter-spacing:.1em}}.dim{{color:#a19d97;font-size:14px}}code{{color:#a19d97}}</style>\
-            <h1>jaskTV server {}</h1>{body}<p><a href=admin style=color:#a19d97>Library →</a></p>", env!("CARGO_PKG_VERSION"))
+            <h1>jaskTV server {}</h1>{body}<p><a href=admin style=color:#a19d97>Open the dashboard →</a></p>", env!("CARGO_PKG_VERSION"))
     }
 }
 
