@@ -81,6 +81,9 @@ impl Provider {
     /// Keys of the Xtream playlists core keeps lists for.
     pub fn sources(&self) -> Vec<String> { self.playlists().into_iter().map(|p| p.key).collect() }
 
+    /// Each playlist's key and name, for showing its lists.
+    pub fn names(&self) -> std::collections::HashMap<String, String> { self.playlists().into_iter().map(|p| (p.key, p.name)).collect() }
+
     fn playlists(&self) -> Vec<Playlist> {
         self.link.synced(|s| s.playlists.values().filter_map(|p| {
             let text = |k: &str| p.get(k).and_then(Value::as_str).unwrap_or("").to_string();

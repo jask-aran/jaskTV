@@ -70,7 +70,7 @@ fn res() -> &'static Res {
     R.get_or_init(|| Res {
         bare: Regex::new(r"(?:^|\s)(\d{1,3})(?:v\d)?(?:\s|$)").unwrap(),
         year_bracket: Regex::new(r"\[((?:19|20)\d\d)\]").unwrap(),
-        extra: Regex::new(r"(?i)\b(NCOP|NCED|creditless|OP\d*|ED\d*|PV\d*|preview|trailer|menu)\b(?:\s*\d+)?\s*(?:\[|\(|$)").unwrap(),
+        extra: Regex::new(r"(?i)\b(NCOP\d*|NCED\d*|creditless|OP\d*|ED\d*|PV\d*|preview|trailer|menu)\b(?:\s*\d+)?\s*(?:\[|\(|$)").unwrap(),
         episode: Regex::new(r"(?i)\bS(\d{1,2})[ ._-]?E(\d{1,3})").unwrap(),
         cross: Regex::new(r"(?i)\b(\d{1,2})x(\d{2,3})\b").unwrap(),
         year: Regex::new(r"\b(19[2-9]\d|20[0-4]\d)\b").unwrap(),
@@ -227,18 +227,44 @@ impl Media {
         let mut files: Vec<MediaFile> = Vec::with_capacity(found.len());
         for (p, size, root, shows) in found {
             let key = p.to_string_lossy().to_string();
-            if let Some(k) = known.get(&key) { if k.size == size || k.manual { let mut k = k.clone(); k.size = size; files.push(k); continue; } }
+            // A hand match always stands.
+            if let Some(k) = known.get(&key).filter(|k| k.manual) { let mut k = k.clone(); k.size = size; files.push(k); continue; }
             ALT.with(|a| a.borrow_mut().clear());
-            let (title, year, season, episode) = guess(&p, &root, shows);
+            let (mut title, mut year, mut season, mut episode) = guess(&p, &root, shows);
+            // A TV-show folder can hold films too (anime folders often do): a file there with no episode number is a
+            // movie, named as a movie would be.
+            // A file there with no episode number is one of the show's specials (OVAs, pilots: season 0), unless its
+            // name says it's a film ("Movie", "Film", or a year), which anime folders often hold.
+            let film = Regex::new(r"(?i)\b(movie|film|gekijouban)\b|\b(19|20)\d\d\b").unwrap();
+            let stem = clean(p.file_stem().and_then(|s| s.to_str()).unwrap_or(""));
+            let shows = shows && (episode.is_some() || !film.is_match(&stem));
+            if shows && episode.is_none() { season = Some(0); }
+            if !shows { (title, year, season, episode) = guess(&p, &root, false); }
             let alt_title = last_alt();
-            files.push(MediaFile { id: id_for(&key), path: key, size, kind: if shows { "episode" } else { "movie" }.into(),
+            files.push(MediaFile { id: id_for(&key), path: key.clone(), size, kind: if shows { "episode" } else { "movie" }.into(),
                 guess_title: title, guess_year: year, alt_title, season, episode, added: now_ms(), ..Default::default() });
+            // Names are read again every scan (the reading improves); a match is kept while the reading is the same.
+            if let (Some(k), Some(f)) = (known.get(&key), files.last_mut()) {
+                f.added = k.added;
+                if k.kind == f.kind && k.guess_title == f.guess_title && k.guess_year == f.guess_year {
+                    (f.tmdb, f.title, f.year, f.poster, f.backdrop, f.overview) = (k.tmdb, k.title.clone(), k.year, k.poster.clone(), k.backdrop.clone(), k.overview.clone());
+                }
+            }
         }
         // Match what isn't matched yet; one TMDB search per film, one per show.
         let mut shows: HashMap<String, Option<Value>> = HashMap::new();
         let todo: Vec<usize> = files.iter().enumerate().filter(|(_, f)| f.tmdb.is_none() && !f.manual && !f.guess_title.is_empty()).map(|(i, _)| i).collect();
         for (n, i) in todo.iter().enumerate() {
             *self.progress.lock().unwrap() = format!("Matching to TMDB: {} of {}", n + 1, todo.len());
+            let f = &files[*i];
+            // Another file of the same show that's already matched (its specials, a new episode) follows it.
+            let sibling = (f.kind == "episode").then(|| files.iter().find(|o| o.kind == "episode" && o.tmdb.is_some() && o.guess_title == f.guess_title)).flatten();
+            if let Some(o) = sibling {
+                let (tmdb_id, title, year, poster, backdrop, overview) = (o.tmdb, o.title.clone(), o.year, o.poster.clone(), o.backdrop.clone(), o.overview.clone());
+                let f = &mut files[*i];
+                (f.tmdb, f.title, f.year, f.poster, f.backdrop, f.overview) = (tmdb_id, title, year, poster, backdrop, overview);
+                continue;
+            }
             let f = &files[*i];
             let hit = if f.kind == "episode" {
                 let k = format!("{}|{:?}", f.guess_title.to_lowercase(), f.guess_year);
@@ -288,7 +314,27 @@ fn apply(f: &mut MediaFile, h: &Value) {
 }
 
 /// TMDB's best result for a title: the first whose year is within one of [year] when there is one, else the first.
+/// Tries the whole name, then the parts a release name is made of: "Jujutsu Kaisen - Movie 01 - Jujutsu Kaisen 0"
+/// finds nothing whole, but its last part is the film's TMDB title. Parts like "Movie 01" or "Part 2" alone are skipped.
 fn search(tmdb: &dyn Fn(&str, &str) -> Option<Value>, kind: &str, title: &str, year: Option<i32>) -> Option<Value> {
+    let filler = Regex::new(r"(?i)^(movie|film|the movie|part|vol(ume)?|ova|special|sp|chapter)\s*\d*$").unwrap();
+    // Edition words aren't part of a film's name: "Star Wars Despecialized Edition v2.5" is Star Wars.
+    let edition = Regex::new(r"(?i)\b(despecialized|special|extended|remastered|restored|uncut|unrated|theatrical|director'?s|cut|edition|version|v\d+([. ]\d+)*)\b").unwrap();
+    let plain = edition.replace_all(title, " ").split_whitespace().collect::<Vec<_>>().join(" ");
+    let title = if kind == "movie" && plain.len() > 1 { plain.as_str() } else { title };
+    let mut tries: Vec<String> = vec![title.to_string()];
+    let parts: Vec<&str> = title.split(" - ").map(str::trim).filter(|p| !p.is_empty() && !filler.is_match(p)).collect();
+    if parts.len() > 1 {
+        tries.push(parts.join(" "));
+        tries.extend(parts.iter().rev().map(|p| p.to_string()));
+    }
+    let stripped = Regex::new(r"(?i)\b(movie|the movie)\s*\d+\b").unwrap().replace_all(title, " ").split_whitespace().collect::<Vec<_>>().join(" ");
+    if stripped != title { tries.push(stripped); }
+    let mut seen = std::collections::HashSet::new();
+    tries.into_iter().filter(|t| t.len() > 1 && seen.insert(t.to_lowercase())).find_map(|t| search_one(tmdb, kind, &t, year))
+}
+
+fn search_one(tmdb: &dyn Fn(&str, &str) -> Option<Value>, kind: &str, title: &str, year: Option<i32>) -> Option<Value> {
     let q = crate::search::enc(title);
     let run = |y: Option<i32>| -> Vec<Value> {
         let extra = match (kind, y) { ("movie", Some(y)) => format!("&year={y}"), ("tv", Some(y)) => format!("&first_air_date_year={y}"), _ => String::new() };

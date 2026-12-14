@@ -537,7 +537,7 @@ impl Core {
             },
             ["folder", "remove"] => { m.remove_folder(get("path")); format!("Removed {} (its files are untouched)", get("path")) }
             ["scan"] => { self.spawn_scan(); "Scanning".into() }
-            ["match"] => match get("tmdb").trim().trim_start_matches("https://www.themoviedb.org/").split(['/', '-']).filter(|p| !p.is_empty()).collect::<Vec<_>>().as_slice() {
+            ["match"] => match get("tmdb").trim().split(['?', '#']).next().unwrap_or("").trim_start_matches("https://www.themoviedb.org/").split(['/', '-']).filter(|p| !p.is_empty()).collect::<Vec<_>>().as_slice() {
                 // A TMDB id, or a TMDB address ("movie/603-the-matrix", "tv/1396").
                 [kind @ ("movie" | "tv"), id, ..] => id.parse().map_err(|_| "That isn't a TMDB id".to_string())
                     .and_then(|id| m.set_match(get("id"), kind, id, &|p, q| self.meta.tmdb(p, q, &self.tmdb_key()).and_then(|b| serde_json::from_slice(&b).ok())))
@@ -575,82 +575,96 @@ impl Core {
         format!("{warn}{}", include_str!("library_page.html"))
     }
 
-    /// The server's pages share one frame: a header with the pages, and a note from the last action.
+    /// The server's pages share one frame and the account dashboard's look (same colours, cards, type): a header with
+    /// the pages, and a note from the last action.
     fn shell(&self, page: &str, note: &str, body: &str) -> String {
         let nav: String = [("overview", "Overview", ""), ("library", "Library", "/library"), ("downloads", "Downloads", "/downloads"), ("services", "Services", "/services")]
-            .iter().map(|(k, label, href)| format!("<a class=\"tab{}\" href=\"admin{href}\">{label}</a>", if *k == page { " on" } else { "" })).collect();
-        let mut note = if note.is_empty() { String::new() } else { format!("<p class=note>{}</p>", escape(note)) };
+            .iter().map(|(k, label, href)| format!("<a href=\"admin{href}\"{}>{label}</a>", if *k == page { " aria-current=page" } else { "" })).collect();
+        let mut note = if note.is_empty() { String::new() } else { format!("<div class=notice>{}</div>", escape(note)) };
         if note.contains("Updating to") { note += "<script>setTimeout(()=>location.replace('admin'),10000)</script>"; }
-        format!("<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>\
-            <title>jaskTV server</title><base href=\"{}\"><style>body{{font:15px/1.45 system-ui,sans-serif;max-width:920px;margin:28px auto;padding:0 16px;\
-            background:#141413;color:#ecebe8}}h1{{font-size:20px;margin:0}}h2{{font-size:16px;margin-top:26px}}table{{border-collapse:collapse;width:100%}}\
-            td{{padding:6px 8px;border-bottom:1px solid #2a2927;vertical-align:middle}}.titles img,.noimg{{width:40px;height:60px;border-radius:4px;object-fit:cover;background:#2a2927;display:block}}\
-            .dim{{color:#a19d97;font-size:13px}}.warn{{color:#f0b37e}}.ok{{color:#9fd39f}}.note{{background:#26251f;padding:8px 12px;border-radius:8px}}a{{color:#a19d97}}\
-            input,select,button{{font:inherit;background:#232220;color:#ecebe8;border:1px solid #3a3936;border-radius:8px;padding:5px 9px}}\
-            button{{cursor:pointer}}button:hover{{background:#302f2c}}.row{{margin:10px 0;display:flex;gap:8px;align-items:center;flex-wrap:wrap}}.fix{{display:flex;gap:6px}}code{{color:#cfccc6}}\
-            header{{display:flex;align-items:center;gap:18px;margin-bottom:14px;flex-wrap:wrap}}.tab{{text-decoration:none;color:#a19d97;padding:6px 12px;border-radius:999px}}\
-            .tab.on{{background:#2b2a27;color:#fff}}.cards{{display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:10px}}.kv td{{padding:3px 4px;font-size:13px;border:0}}.kv td:first-child{{color:#a19d97;width:45%}}.kv td:last-child{{word-break:break-word}}\
-            .card{{background:#1d1c1a;border:1px solid #2a2927;border-radius:12px;padding:12px 14px}}.card b{{display:block;font-size:20px;margin-top:2px}}\
-            progress{{width:100%;accent-color:#ddd}}</style><header><h1>jaskTV server</h1><nav>{nav}</nav>{}</header>{note}{body}",
-            if page == "overview" { "./" } else { "../" },
-            if self.account_panel.is_empty() { String::new() } else { format!("<a class=tab style=margin-left:auto href=\"{}\" target=_blank>Account dashboard ↗</a>", escape(&self.account_panel)) })
+        let who = match self.link.status() { Status::SignedIn { email } => escape(&email), _ => String::new() };
+        let account = if self.account_panel.is_empty() { String::new() } else { format!("<a class=ghostlink href=\"{}\" target=_blank>Account dashboard ↗</a>", escape(&self.account_panel)) };
+        format!("<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>jaskTV server</title><base href=\"{}\">\
+            <style>{}</style><header><h1>jaskTV server</h1><nav>{nav}</nav><div class=who>{who}{account}</div></header><main>{note}{body}</main>",
+            if page == "overview" { "./" } else { "../" }, STYLE)
     }
 
-    /// Everything this server knows and does, and nothing that's a device's job (playlist catalogues matched to TMDB
-    /// belong to devices): the account it's on, the library it shares, the devices it sees, the settings it has from
-    /// them, the services it runs, and its caches.
+    /// Everything this server knows and does, in the account dashboard's cards: the server itself (addresses, the
+    /// provider lists it keeps for devices, TMDB matching, Prowlarr and TorrServer, with their actions), the library
+    /// it shares, what it keeps for devices, the devices it sees, its caches and the settings it has from devices.
     fn overview_page(&self) -> String {
         let h = self.health(true);
         let e = |t: &str| escape(t);
+        let num = |n: i64| { let s = n.to_string(); let mut o = String::new(); for (i, c) in s.chars().enumerate() { if i > 0 && (s.len() - i) % 3 == 0 { o.push(','); } o.push(c); } o };
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
+        let ago = |at: i64| { if at <= 0 { return "never".to_string(); } let m = (now - at) / 60_000; match m { 0 => "just now".into(), 1..=59 => format!("{m} min ago"), 60..=2879 => format!("{} h ago", m / 60), _ => format!("{} d ago", m / 1440) } };
         let mut out = String::new();
-        // Not signed in: the sign-in (QR and code) comes first, it's the one thing to do.
         if matches!(self.link.status(), Status::Pairing { .. }) {
             let page = self.setup_page();
-            if let Some(i) = page.find("<h2>") { out += &page[i..]; }
+            if let Some(i) = page.find("<h2>") { out += &format!("<div class=card style=margin-top:14px>{}</div>", &page[i..]); }
         }
-        let on = |b: bool, yes: &str, no: &str| if b { format!("<span class=ok>● {yes}</span>") } else { format!("<span class=warn>● {no}</span>") };
-        let account = match self.link.status() {
-            Status::SignedIn { email } => format!("{}<div class=dim>{} · syncs settings and lets your devices find this server</div>", on(true, "Signed in", ""), e(&email)),
-            Status::Pairing { .. } => format!("{}<div class=dim>See above</div>", on(false, "", "Not signed in")),
-            Status::Waiting(m) => on(false, "", &e(&m)),
-            Status::Standalone => "<span class=dim>Not on a jaskTV account: devices reach it by its address</span>".into(),
+        let btn = |action: &str, label: &str| format!("<form method=post action=admin/{action}><button class=ghost>{label}</button></form>");
+
+        // This server.
+        let names = self.provider.names();
+        let list_name = |a: &str| match a { "get_vod_streams" => Some("Movies"), "get_series" => Some("TV shows"), "get_live_streams" => Some("Live channels"), "xmltv" => Some("Guide"), _ => None };
+        let mut lists = String::new();
+        if let Some(o) = h["provider"].as_object() {
+            for (k, v) in o {
+                let Some((src, action)) = k.split_once('/') else { continue };
+                let Some(label) = list_name(action) else { continue };
+                let size = if action == "xmltv" { format!("{:.1} MB", v["bytes"].as_u64().unwrap_or(0) as f64 / 1e6) } else { num(v["items"].as_i64().unwrap_or(0)) };
+                lists += &format!("<tr><td>{} · {label}</td><td class=n>{size}</td><td class=\"n muted\">{}</td></tr>", e(names.get(src).map(String::as_str).unwrap_or("Playlist")), ago(v["fetched_at"].as_i64().unwrap_or(0)));
+                if let Some(err) = v["last_error"].as_str() { lists += &format!("<tr><td colspan=3 class=err>{}</td></tr>", e(err)); }
+            }
+        }
+        let m = &h["matching"];
+        let (fm, fc, sc) = (m["films_matched"].as_i64().unwrap_or(0), m["films_checked"].as_i64().unwrap_or(0), m["shows_checked"].as_i64().unwrap_or(0));
+        let pct = if fc > 0 { 100 * fm / fc } else { 0 };
+        let builder = h["shared"]["builder"]["name"].as_str().map(|n| format!("<div class=sub style=margin-top:8px>{} builds the account's TMDB match table; every other server and device copies it.</div>", e(n))).unwrap_or_default();
+        let svc = |name: &str, k: &str, detail: String| { let v = &h["services"][k]; format!("<div class=row><span><span class=\"dot {}\"></span>&nbsp; {name} <span class=muted>{}</span></span><span class=v>{detail}</span></div>", if v["running"] == true { "ok" } else { "bad" }, e(v["version"].as_str().unwrap_or(""))) };
+        let sites: Vec<String> = self.services.prowlarr_indexers().iter().filter(|i| i["enabled"] != false).filter_map(|i| i["name"].as_str().map(String::from)).collect();
+        let addrs: String = link::lan_addresses().iter().map(|a| format!("<span class=chip>{}</span>", e(a))).collect();
+        // At a glance: small tiles, one line each.
+        let (who, who_dot) = match self.link.status() {
+            Status::SignedIn { email } => (e(&email), "ok"), Status::Pairing { .. } => ("Not signed in".into(), "warn"),
+            Status::Waiting(m) => (e(&m), "warn"), Status::Standalone => ("No account".into(), ""),
         };
         let media = self.media.as_ref().map(|m| m.status()).unwrap_or_default();
         let downloads = self.library.as_ref().map(|l| l.list()).unwrap_or_default();
-        let queue = downloads["items"].as_array().map(|a| a.iter().filter(|i| i["state"] != "done").count()).unwrap_or(0);
-        let kept = downloads["items"].as_array().map(|a| a.iter().filter(|i| i["state"] == "done").count()).unwrap_or(0);
+        let items = downloads["items"].as_array().cloned().unwrap_or_default();
+        let (kept, queue) = (items.iter().filter(|i| i["state"] == "done").count(), items.iter().filter(|i| i["state"] != "done").count());
         let devices = self.lan.linked();
+        let tile = |label: &str, value: String, href: &str| format!("<a class=tile href=\"{href}\"><span>{label}</span><b>{value}</b></a>");
+        out += "<div class=strip>";
+        out += &tile("jaskTV account", format!("<span class=\"dot {who_dot}\"></span> {who}"), &self.account_panel);
+        out += &tile("Library", format!("{} files · {} identified", num(media["files"].as_i64().unwrap_or(0)), num(media["matched"].as_i64().unwrap_or(0))), "admin/library");
+        out += &tile("Kept for devices", format!("{kept} saved{}", if queue > 0 { format!(" · {queue} downloading") } else { String::new() }), "admin/downloads");
+        out += &tile("Devices connected", if devices.is_empty() { "None right now".into() } else { e(&devices.join(", ")) }, "#");
+        out += &tile("Free space", downloads["free"].as_u64().map(|f| format!("{:.0} GB", f as f64 / 1e9)).unwrap_or("—".into()), "admin/downloads");
+        out += "</div>";
+
+        // The server's own work: lists and matching on the left, services on the right.
+        out += &format!("<div class=card style=margin-top:14px><h3><span class=\"dot ok\"></span>{} <span class=sub style=font-weight:400>v{} · {}</span></h3><div class=chips>{addrs}</div><div class=cols><div>",
+            e(&link::device_name()), env!("CARGO_PKG_VERSION"), if update::staged_version().is_some() { "<form method=post action=admin/update style=display:inline><button class=ghost>Update ready · install</button></form>" } else { "up to date" });
+        out += &if lists.is_empty() { "<div class=sub style=margin-top:12px>No provider lists yet: add a playlist on a device.</div>".to_string() } else { format!("<table><tr><th>Lists it keeps for devices</th><th class=n>Items</th><th class=n>Fetched</th></tr>{lists}</table>") };
+        if fc > 0 { out += &format!("<div class=row style=margin-top:6px><span>TMDB matching</span><span class=v>{} of {} movies · {} TV shows</span></div><div class=bar><i style=width:{pct}%></i></div>", num(fm), num(fc), num(sc)); }
+        out += &builder;
+        out += "</div><div>";
+        out += &svc("Prowlarr", "prowlarr", if sites.is_empty() { "no torrent sites".into() } else { e(&sites.join(", ")) });
+        out += &svc("TorrServer", "torrserver", if h["services"]["torrserver"]["running"] == true { "streaming torrents".into() } else { "stopped".into() });
+        out += &format!("<div class=row><span><span class=\"dot ok\"></span>&nbsp; Library scan</span><span class=v>{} folders · every 30 min</span></div>", media["folders"].as_array().map(|a| a.len()).unwrap_or(0));
+        out += &format!("<div class=actions>{}{}{}{}{}</div>", btn("refresh-lists", "Refresh lists"), btn("scan", "Scan library"), btn("restart/prowlarr", "Restart Prowlarr"), btn("restart/torrserver", "Restart TorrServer"), btn("trackers", "Add missing trackers"));
+        out += "</div></div></div>";
+
+        // Caches: one line.
         let size = |p: std::path::PathBuf| { fn walk(p: &std::path::Path, n: &mut u64, depth: u8) {
             if depth > 6 { return; } let Ok(rd) = std::fs::read_dir(p) else { return };
             for e in rd.flatten() { match e.metadata() { Ok(m) if m.is_dir() => walk(&e.path(), n, depth + 1), Ok(m) => *n += m.len(), _ => {} } } }
             let mut n = 0; walk(&p, &mut n, 0); format!("{:.1} GB", n as f64 / 1e9) };
-        let svc = |k: &str, what: &str| { let v = &h["services"][k]; format!("<tr><td><b>{what}</b> <span class=dim>{k} {}</span></td><td>{}</td></tr>", e(v["version"].as_str().unwrap_or("")), on(v["running"] == true, "Running", "Stopped")) };
-        let card = |t: &str, v: String| format!("<div class=card><span class=dim>{t}</span><div style=margin-top:4px>{v}</div></div>");
-        out += "<div class=cards>";
-        out += &card("jaskTV account", account);
-        out += &card("Library it shares", format!("<b>{}</b><div class=dim>files, {} identified · <a href=admin/library>open</a></div>", media["files"], media["matched"]));
-        out += &card("Kept for devices", format!("<b>{kept}</b><div class=dim>{queue} downloading · {} · <a href=admin/downloads>open</a></div>",
-            downloads["free"].as_u64().map(|f| format!("{:.0} GB free", f as f64 / 1e9)).unwrap_or_default()));
-        out += &card("Devices it sees", if devices.is_empty() { "<span class=dim>None on this network right now</span>".into() } else { devices.iter().map(|d| format!("<div>{}</div>", e(d))).collect::<String>() });
-        out += "</div>";
-        out += "<h2>What it runs</h2><table>";
-        out += &svc("torrserver", "Torrent streaming");
-        out += &svc("prowlarr", "Torrent search");
-        out += &format!("<tr><td><b>Matching</b> <span class=dim>titles to TMDB for your devices, shared through the account</span></td><td>{}</td></tr>",
-            on(h["matching"].is_object(), "Running", "Off"));
-        out += &format!("<tr><td><b>Library</b> <span class=dim>scans {} folders every 30 minutes</span></td><td>{}</td></tr>",
-            media["folders"].as_array().map(|a| a.len()).unwrap_or(0), on(true, "Running", ""));
-        out += "</table><p class=dim><a href=admin/services>Manage services</a></p>";
-        out += &format!("<h2>Caches</h2><table><tr><td>Posters and backdrops</td><td>{}</td></tr><tr><td>Title details (TMDB, scores)</td><td>{}</td></tr><tr><td>Playlist lists for devices</td><td>{}</td></tr><tr><td>Torrent data</td><td>{}</td></tr></table>",
+        out += &format!("<div class=chips style=margin:12px\\ 4px><span class=muted style=font-size:12px>Caches</span><span class=chip>Posters {}</span><span class=chip>Title details {}</span><span class=chip>Provider lists {}</span><span class=chip>Torrents {}</span></div>",
             size(base_dir().join("cache").join("images")), size(base_dir().join("cache").join("meta")), size(base_dir().join("cache").join("provider")), size(base_dir().join("services").join("torrserver")));
         out += &settings_section(&self.link.synced(|s| s.settings.clone()));
-        // Updating: the build staged beside the server, one click.
-        out += &format!("<h2>Version</h2><p>This server runs <b>{}</b>.</p>", env!("CARGO_PKG_VERSION"));
-        match update::staged_version() {
-            Some(v) => out += &format!("<form method=post action=admin/update class=row><span>Update ready: <b>{}</b></span><button>Update and restart</button>\
-                <span class=dim>About 10 seconds; the previous build is kept.</span></form>", e(&v)),
-            None => out += "<p class=dim>No update waiting.</p>",
-        }
         out
     }
 
@@ -730,45 +744,109 @@ impl Core {
     }
 }
 
-/// The settings your devices sync, as people read them: grouped (everywhere, then per kind of device), values in
-/// words, and anything that is a credential masked to its last four characters.
+/// The look shared with the account dashboard (server/panel): neutral glass cards on a dark gradient.
+const STYLE: &str = ":root{--bg:#0b0c0e;--panel:rgba(255,255,255,.055);--panel-2:rgba(255,255,255,.09);--line:rgba(255,255,255,.09);--ink:#f2f3f5;--ink-2:#a9adb5;--ink-3:#6f747d;--ok:#d9dde3;--warn:#e8c37a;--bad:#ee8b84;--radius:18px;color-scheme:dark}\
+*{box-sizing:border-box}html,body{margin:0;color:var(--ink);font:15px/1.45 system-ui,-apple-system,'Segoe UI',Roboto,sans-serif}\
+body{background:radial-gradient(1200px 600px at 15% -10%,#22252b 0%,transparent 60%),radial-gradient(900px 500px at 100% 0%,#1a1c21 0%,transparent 55%),var(--bg);min-height:100vh}\
+header{display:flex;align-items:center;gap:14px;padding:20px 24px 6px;max-width:1180px;margin:0 auto;flex-wrap:wrap}header h1{font-size:20px;font-weight:750;letter-spacing:-.01em;margin:0}\
+nav{display:flex;gap:4px;background:var(--panel);border:1px solid var(--line);border-radius:999px;padding:4px}nav a{color:var(--ink-2);padding:7px 14px;border-radius:999px;text-decoration:none;font-weight:600;font-size:14px}\
+nav a[aria-current=page]{background:var(--panel-2);color:var(--ink)}.who{margin-left:auto;color:var(--ink-2);font-size:13px;display:flex;gap:12px;align-items:center}\
+main{max-width:1180px;margin:0 auto;padding:4px 24px 56px}h2{font-size:13px;font-weight:650;color:var(--ink-2);text-transform:uppercase;letter-spacing:.08em;margin:26px 4px 12px}\
+.grid{display:grid;gap:14px;grid-template-columns:repeat(auto-fill,minmax(340px,1fr))}.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:18px;backdrop-filter:blur(18px)}\
+.card h3{margin:0;font-size:17px;font-weight:700;display:flex;align-items:center;gap:10px}.sub{color:var(--ink-2);font-size:13px;margin-top:2px}.big{font-size:28px;font-weight:750;margin-top:6px}\
+.chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}.chip{background:var(--panel-2);border:1px solid var(--line);border-radius:999px;padding:2px 10px;font-size:12px;color:var(--ink-2)}\
+.dot{width:9px;height:9px;border-radius:50%;background:var(--ink-3);flex:none;display:inline-block}.dot.ok{background:var(--ok);box-shadow:0 0 10px rgba(255,255,255,.35)}.dot.warn{background:var(--warn)}.dot.bad{background:var(--bad)}\
+table{width:100%;border-collapse:collapse;margin-top:12px;font-size:13px}td,th{text-align:left;padding:6px 4px;border-top:1px solid var(--line);vertical-align:middle}th{color:var(--ink-3);font-weight:600}\
+td.n,th.n{text-align:right;font-variant-numeric:tabular-nums}.err,.warn{color:var(--bad)}.muted,.dim{color:var(--ink-3)}.ok{color:var(--ok)}\
+.row{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:9px 0;border-top:1px solid var(--line);font-size:14px}.row .v{color:var(--ink-2);text-align:right;overflow-wrap:anywhere}\
+.actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:14px}.actions form{margin:0}\
+input,select{background:rgba(0,0,0,.35);border:1px solid var(--line);color:var(--ink);border-radius:12px;padding:8px 12px;font:inherit}input:focus,select:focus{outline:none;border-color:rgba(255,255,255,.4)}\
+button{background:var(--ink);color:#0b0c0e;border:0;border-radius:999px;padding:9px 16px;font:600 14px system-ui,sans-serif;cursor:pointer}\
+button.ghost,.ghostlink{background:var(--panel-2);color:var(--ink);border:1px solid var(--line);padding:6px 12px;font-size:13px;border-radius:999px;text-decoration:none}button.danger{background:transparent;color:var(--bad);border:1px solid rgba(238,139,132,.35);padding:6px 12px;font-size:13px}\
+.bar{height:6px;background:var(--panel-2);border-radius:99px;overflow:hidden;margin-top:6px}.bar>i{display:block;height:100%;background:var(--ink-2)}progress{width:100%;accent-color:#ccc}\
+.notice{background:var(--panel-2);border:1px solid var(--line);border-radius:12px;padding:10px 14px;margin:14px 0;font-size:14px}a{color:var(--ink-2)}code{color:var(--ink-2)}\
+.kv td{border-top:1px solid var(--line);padding:5px 4px}.kv td:first-child{color:var(--ink-2);width:45%}.kv td:last-child{overflow-wrap:anywhere}\
+.titles img,.noimg{width:40px;height:60px;border-radius:6px;object-fit:cover;background:var(--panel-2);display:block}\
+.masonry{columns:3 320px;column-gap:14px}.masonry .card{break-inside:avoid;margin-bottom:14px}.card .row:first-of-type{border-top:0}.strip{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px;margin-top:16px}.tile{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:10px 14px;text-decoration:none;color:var(--ink);display:block}.tile:hover{background:var(--panel-2)}.tile>span{display:block;color:var(--ink-3);font-size:12px}.tile b{display:block;font-size:14px;font-weight:600;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.cols{display:grid;grid-template-columns:1.3fr 1fr;gap:28px}@media(max-width:860px){.cols{grid-template-columns:1fr}}@media(max-width:560px){header,main{padding-left:16px;padding-right:16px}.grid{grid-template-columns:1fr}.who{margin-left:0;width:100%}}";
+
+/// The settings your devices sync, as people read them: by topic with plain names and values, the per-device ones
+/// as one Phone / Tablet / TV table, credentials masked to their last four characters, and internal state (recent
+/// searches) left out.
 fn settings_section(settings: &std::collections::BTreeMap<String, Value>) -> String {
-    fn secret(name: &str) -> bool {
-        let n = name.to_ascii_lowercase();
-        ["key", "password", "pass", "secret", "token", "auth", "cookie"].iter().any(|w| n.ends_with(w) || n.contains(&format!("{w}_")))
-    }
     fn mask(v: &str) -> String {
         let tail: String = v.chars().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect();
-        if v.chars().count() <= 6 { "set".into() } else { format!("set ••••{tail}") }
+        if v.chars().count() <= 6 { "Set".into() } else { format!("Set · ••••{tail}") }
     }
-    fn words(name: &str, v: &Value) -> String {
-        match v {
-            Value::Null => "—".into(),
+    // "YEAR" → "Year", "PROVIDER" → "Provider".
+    fn word(t: &str) -> String {
+        if t.chars().all(|c| c.is_ascii_uppercase() || c == '_') && t.len() > 3 { let l = t.replace('_', " ").to_lowercase(); let mut c = l.chars(); c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default() } else { t.to_string() }
+    }
+    let raw = |k: &str| settings.get(k).map(|v| match v { Value::String(t) if t.starts_with('[') || t.starts_with('{') => serde_json::from_str(t).unwrap_or(v.clone()), _ => v.clone() });
+    let text = |k: &str| -> Option<String> {
+        let v = raw(k)?;
+        Some(match &v {
+            Value::Null => return None,
             Value::Bool(b) => if *b { "On".into() } else { "Off".into() },
-            Value::String(t) if secret(name) => mask(t),
-            Value::String(t) if t.is_empty() => "—".into(),
-            Value::String(t) => t.clone(),
+            Value::String(t) if t.trim().is_empty() => return None,
+            Value::String(t) => word(t),
             Value::Number(n) => n.to_string(),
-            Value::Array(a) if a.is_empty() => "none".into(),
-            Value::Array(a) => a.iter().map(|x| match x { Value::Object(o) => o.get("name").or(o.get("title")).and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| format!("{} fields", o.len())), _ => words(name, x) }).collect::<Vec<_>>().join(", "),
-            Value::Object(o) => o.iter().map(|(k, x)| format!("{k}: {}", if secret(k) || secret(name) && k.contains("pass") { match x { Value::String(t) => mask(t), _ => "set".into() } } else { words(k, x) })).collect::<Vec<_>>().join(" · "),
-        }
+            Value::Array(a) => { let items: Vec<String> = a.iter().filter_map(|x| match x { Value::String(t) if !t.is_empty() => Some(word(t)), Value::Object(o) => o.get("name").and_then(Value::as_str).map(String::from), _ => None }).collect();
+                if items.is_empty() { return None } items.join(", ") }
+            Value::Object(o) => o.get("name").and_then(Value::as_str).map(String::from).unwrap_or_else(|| "Set".into()),
+        })
+    };
+    let secret = |k: &str| raw(k).and_then(|v| v.as_str().map(String::from)).filter(|t| !t.is_empty()).map(|t| mask(&t));
+    let count = |k: &str, what: &str| raw(k).and_then(|v| v.as_array().map(|a| a.len())).filter(|n| *n > 0).map(|n| format!("{n} {what}"));
+    let mins = |k: &str| text(k).map(|t| format!("{t} min"));
+    let mut used: std::collections::HashSet<String> = ["recentSearches"].iter().map(|s| s.to_string()).collect();
+    let mut topic = |title: &str, rows: Vec<(&str, &str, Option<String>)>| -> String {
+        let rows: String = rows.into_iter().filter_map(|(k, label, v)| { used.insert(k.to_string()); v.map(|v| format!("<div class=row><span>{}</span><span class=v>{}</span></div>", escape(label), escape(&v))) }).collect();
+        if rows.is_empty() { String::new() } else { format!("<div class=card><h3>{}</h3>{rows}</div>", escape(title)) }
+    };
+    let resize = text("resizeMode").map(|m| match m.as_str() { "0" => "Fit".into(), "3" => "Fill".into(), "4" => "Stretch".into(), o => o.to_string() });
+    let nas = raw("nas").and_then(|v| v.as_array().and_then(|a| a.iter().find_map(|x| x.as_str().filter(|t| !t.is_empty()).map(String::from))));
+    let mut cards = String::new();
+    cards += &topic("Browsing", vec![
+        ("moviesEnabled", "Movies tab", text("moviesEnabled")), ("seriesEnabled", "TV shows tab", text("seriesEnabled")), ("liveEnabled", "Live TV tab", text("liveEnabled")),
+        ("catalogueLanguages", "Languages", text("catalogueLanguages").or(Some("All".into()))), ("catalogueSort", "Sort", text("catalogueSort")),
+        ("catalogueUnavailable", "Titles not on your playlists", text("catalogueUnavailable")), ("catalogueUnknown", "Titles TMDB doesn't know", text("catalogueUnknown")),
+        ("hiddenCategories", "Hidden categories", count("hiddenCategories", "hidden")), ("shownCategories", "Chosen categories", count("shownCategories", "chosen")),
+    ]);
+    cards += &topic("Live TV", vec![
+        ("liveRegions", "Regions", text("liveRegions")), ("channelLayout", "Channels", text("channelLayout")), ("phoneLiveLayout", "Channels on phones", text("phoneLiveLayout")),
+        ("channelSort", "Channel order", text("channelSort")), ("resumeLastChannel", "Resume last channel", text("resumeLastChannel")), ("livePause", "Pause live TV", text("livePause")),
+        ("guidePreviewVideo", "Guide preview", text("guidePreviewVideo")), ("guidePreviewSound", "Guide preview sound", text("guidePreviewSound")),
+    ]);
+    cards += &topic("Sports", vec![("followedSports", "Following", text("followedSports"))]);
+    cards += &topic("Recording", vec![
+        ("recordPadStart", "Start early", mins("recordPadStart")), ("recordPadEnd", "End late", mins("recordPadEnd")), ("recordAutoSwitch", "Switch to recordings", text("recordAutoSwitch")),
+        ("nas", "Network folder", nas), ("nasAutoSync", "Sync recordings", text("nasAutoSync")),
+    ]);
+    cards += &topic("Playback", vec![("resizeMode", "Picture", resize), ("subtitles", "Subtitles", text("subtitles")), ("language", "Audio language", text("language").or(Some("Default".into())))]);
+    cards += &topic("Appearance", vec![("theme", "Theme", text("theme"))]);
+    cards += &topic("Services", vec![
+        ("tmdbKey", "TMDB key", secret("tmdbKey")), ("omdbKey", "OMDb key", secret("omdbKey")), ("prowlarrUrl", "Prowlarr", text("prowlarrUrl").or(Some("This server's".into()))),
+        ("prowlarrKey", "Prowlarr key", secret("prowlarrKey")), ("torrServerUrl", "TorrServer", text("torrServerUrl").or(Some("This server's".into()))),
+        ("stremioAddons", "Stremio add-ons", text("stremioAddons").or(Some("None".into()))),
+    ]);
+    // Per kind of device: one table, a column each.
+    let kinds = [("phone", "Phone"), ("tablet", "Tablet"), ("tv", "TV")];
+    let mut names: Vec<String> = settings.keys().filter_map(|k| k.split_once('.').filter(|(d, _)| kinds.iter().any(|(x, _)| x == d)).map(|(_, n)| n.to_string())).collect();
+    names.sort(); names.dedup();
+    for k in settings.keys().filter(|k| k.contains('.')) { used.insert(k.clone()); }
+    let label = |n: &str| match n { "autoRotate" => "Rotate with the device".to_string(), "glass" => "Glass".into(), "uiScale" => "Size".into(), o => o.to_string() };
+    if !names.is_empty() {
+        cards += &format!("<div class=card><h3>Per device</h3><table><tr><th></th>{}</tr>{}</table></div>",
+            kinds.iter().map(|(_, l)| format!("<th>{l}</th>")).collect::<String>(),
+            names.iter().map(|n| format!("<tr><td class=muted>{}</td>{}</tr>", escape(&label(n)), kinds.iter().map(|(d, _)| format!("<td>{}</td>", escape(&text(&format!("{d}.{n}")).map(|t| word(&t)).unwrap_or("—".into())))).collect::<String>())).collect::<String>());
     }
-    // A JSON string holding JSON (some devices store lists that way) is read as what it holds.
-    let value = |v: &Value| match v { Value::String(t) if t.starts_with('[') || t.starts_with('{') => serde_json::from_str(t).unwrap_or(v.clone()), _ => v.clone() };
-    let label = |k: &str| { let mut out = String::new(); for (i, c) in k.chars().enumerate() { if c.is_uppercase() && i > 0 { out.push(' '); } out.push(if i == 0 { c.to_ascii_uppercase() } else { c.to_ascii_lowercase() }); } out };
-    if settings.is_empty() { return "<h2>Settings from your devices</h2><p class=dim>None yet.</p>".into(); }
-    let mut groups: Vec<(&str, Vec<(String, String)>)> = vec![("Everywhere", vec![]), ("Phones", vec![]), ("Tablets", vec![]), ("TVs", vec![])];
-    for (k, v) in settings {
-        let (g, name) = match k.split_once('.') { Some(("phone", n)) => (1, n), Some(("tablet", n)) => (2, n), Some(("tv", n)) => (3, n), _ => (0, k.as_str()) };
-        groups[g].1.push((label(name), words(name, &value(v))));
+    // Anything newer than this page: listed plainly so nothing is hidden.
+    let other: Vec<(String, String)> = settings.keys().filter(|k| !used.contains(*k)).map(|k| (k.clone(), if k.to_lowercase().contains("key") || k.to_lowercase().contains("pass") { secret(k).unwrap_or("Set".into()) } else { text(k).unwrap_or("—".into()) })).collect();
+    if !other.is_empty() {
+        cards += &format!("<div class=card><h3>Other</h3>{}</div>", other.iter().map(|(k, v)| format!("<div class=row><span>{}</span><span class=v>{}</span></div>", escape(k), escape(v))).collect::<String>());
     }
-    let mut out = String::from("<h2>Settings from your devices</h2><div class=cards style=grid-template-columns:repeat(auto-fill,minmax(300px,1fr))>");
-    for (g, rows) in groups.iter().filter(|(_, r)| !r.is_empty()) {
-        out += &format!("<div class=card><span class=dim>{g}</span><table class=kv>{}</table></div>",
-            rows.iter().map(|(k, v)| format!("<tr><td>{}</td><td title=\"{}\">{}</td></tr>", escape(k), escape(v), escape(&if v.chars().count() > 60 { format!("{}…", v.chars().take(60).collect::<String>()) } else { v.clone() }))).collect::<String>());
-    }
-    out + "</div><p class=dim>Synced through your jaskTV account. Keys and passwords show only their last four characters.</p>"
+    if cards.is_empty() { return "<h2>Settings from your devices</h2><div class=card><div class=sub>None yet.</div></div>".into(); }
+    format!("<h2>Settings from your devices</h2><div class=masonry>{cards}</div><p class=muted style=\"margin:10px 4px;font-size:12px\">Synced through your jaskTV account. Keys show only their last four characters.</p>")
 }
 
 /// A few bits to keep two exports at once from sharing a file name.

@@ -448,7 +448,7 @@ fn missing(what: &str) -> jasktv_engine::account::AccountError {
 fn now_ms() -> i64 { SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0) }
 
 /// "jasktv-core on <machine>".
-fn device_name() -> String {
+pub fn device_name() -> String {
     let host = std::env::var("COMPUTERNAME").ok()
         .or_else(|| std::fs::read_to_string("/etc/hostname").ok().map(|h| h.trim().to_string()))
         .or_else(|| std::env::var("HOSTNAME").ok())

@@ -28,7 +28,7 @@ dialog::backdrop{background:#000a}
 .x{float:right;border:0;background:none;font-size:20px;color:#a19d97}
 </style>
 <div class=bar>
-  <div class=seg id=kinds><button data-k=movie class=on>Films</button><button data-k=show>Shows</button><button data-k=unmatched>Not identified</button></div>
+  <div class=seg id=kinds><button data-k=movie class=on>Movies</button><button data-k=show>TV shows</button><button data-k=unmatched>Not identified</button></div>
   <input id=filter placeholder="Filter" size=16>
   <select id=sort><option value=added>Recently added</option><option value=az>A–Z</option><option value=year>Year</option></select>
   <span style="flex:1"></span>
@@ -57,8 +57,8 @@ function titles(){
   return [...m.values()];
 }
 function render(){
-  $('#folders').innerHTML=data.folders.map(f=>`<span class=chip>${f.kind==='shows'?'Shows':'Films'} · <code>${esc(f.path)}</code><button title="Stop using this folder" data-rm="${esc(f.path)}">✕</button></span>`).join('')+
-    `<form id=add class=chip style="padding:3px 4px 3px 10px"><input name=path placeholder="E:\\Movies" size=18 required style="border:0;background:none;padding:2px"><select name=kind style="border:0"><option value=movies>Films</option><option value=shows>Shows</option></select><button>Add folder</button></form>`;
+  $('#folders').innerHTML=data.folders.map(f=>`<span class=chip>${f.kind==='shows'?'TV shows':'Movies'} · <code>${esc(f.path)}</code><button title="Stop using this folder" data-rm="${esc(f.path)}">✕</button></span>`).join('')+
+    `<form id=add class=chip style="padding:3px 4px 3px 10px"><input name=path placeholder="E:\\Movies" size=18 required style="border:0;background:none;padding:2px"><select name=kind style="border:0"><option value=movies>Movies</option><option value=shows>TV shows</option></select><button>Add folder</button></form>`;
   let list=titles().filter(t=>kind==='unmatched'?!t.tmdb:(t.kind===kind));
   const q=$('#filter').value.toLowerCase(); if(q) list=list.filter(t=>t.title.toLowerCase().includes(q));
   const s=$('#sort').value; list.sort(s==='az'?(a,b)=>a.title.localeCompare(b.title):s==='year'?(a,b)=>(b.year||0)-(a.year||0):(a,b)=>b.added-a.added);
@@ -72,7 +72,7 @@ function open(t){
   const rows=t.files.slice().sort((a,b)=>(a.season-b.season)||(a.episode-b.episode)||a.path.localeCompare(b.path))
     .map(f=>`<tr><td>${eps?`S${f.season??'?'} E${f.episode??'?'}`:''}</td><td><code>${esc(f.path)}</code></td><td class=dim>${gb(f.size)}</td></tr>`).join('');
   d.innerHTML=`<div class=hero style="--bd:${t.backdrop?`url('${esc(t.backdrop)}')`:'#1a1918'}"><div class=art style="${t.poster?`background-image:url('${esc(t.poster)}')`:''}"></div>
-    <div style="flex:1"><button class=x onclick="this.closest('dialog').close()">✕</button><span class=dim>${eps?'Show':'Film'}${t.manual?' · identified by hand':''}</span>
+    <div style="flex:1"><button class=x onclick="this.closest('dialog').close()">✕</button><span class=dim>${eps?'TV show':'Movie'}${t.manual?' · identified by hand':''}</span>
     <h3>${esc(t.title)} ${t.year?`<span class=dim style="font-size:16px">(${t.year})</span>`:''}</h3>
     ${t.tmdb?`<a class=dim target=_blank href="https://www.themoviedb.org/${eps?'tv':'movie'}/${t.tmdb}">TMDB ${t.tmdb}</a>`:'<span class=warn>Not identified</span>'}
     <p style="font-size:13.5px;color:#cfccc6;max-height:7.5em;overflow:auto">${esc(t.overview||'')}</p></div></div>
