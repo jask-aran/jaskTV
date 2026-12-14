@@ -239,6 +239,9 @@ private fun SearchResults(query: String, onOpen: (Title) -> Unit, onArt: (String
     }
 }
 
+private enum class OwnType(val label: String) { MOVIES("Movies"), SHOWS("TV shows"), ALL("All") }
+
+/** Library, as on the phone: Continue watching as a row, then your own media from the jaskTV server as a poster grid. */
 @Composable
 private fun LibraryScreen(onOpen: (Title) -> Unit, onArt: (String?) -> Unit) {
     var items by remember { mutableStateOf<List<Pair<Title, Float>>?>(null) }
@@ -265,20 +268,48 @@ private fun LibraryScreen(onOpen: (Title) -> Unit, onArt: (String?) -> Unit) {
                 }
             }
         }
-        onArt(items?.firstOrNull()?.first?.backdrop)
     }
+    var owned by remember { mutableStateOf<List<Title>?>(null) }
+    LaunchedEffect(Unit) { owned = withContext(Dispatchers.IO) { ServerMedia.titles().map { it.first } } }
+    LaunchedEffect(items, owned) { onArt(items?.firstOrNull()?.first?.backdrop ?: owned?.firstOrNull()?.backdrop) }
+    var type by remember { mutableStateOf(OwnType.ALL) }
     val list = items ?: return Loading()
-    LazyVerticalGrid(GridCells.Adaptive(420.dp), Modifier.fillMaxSize(), contentPadding = PaddingValues(40.dp),
-        horizontalArrangement = Arrangement.spacedBy(18.dp), verticalArrangement = Arrangement.spacedBy(18.dp)) {
-        item(span = { GridItemSpan(maxLineSpan) }) { SectionTitle("Continue watching") }
-        if (list.isEmpty()) item(span = { GridItemSpan(maxLineSpan) }) { Text("Nothing in progress.", color = Dim) }
-        items(list, key = { it.first.key }) { (t, p) ->
-            Column {
-                WideCard(t, Modifier.fillMaxWidth()) { onOpen(t) }
-                Box(Modifier.padding(top = 8.dp).fillMaxWidth().height(4.dp).clip(RoundedCornerShape(2.dp)).background(Color.White.copy(alpha = .15f))) {
-                    Box(Modifier.fillMaxHeight().fillMaxWidth(p.coerceIn(0f, 1f)).background(Color.White))
+    val mine = owned.orEmpty().filter { type == OwnType.ALL || it.isShow == (type == OwnType.SHOWS) }
+    LazyVerticalGrid(GridCells.Adaptive(168.dp), Modifier.fillMaxSize(), contentPadding = PaddingValues(start = 40.dp, end = 40.dp, top = 28.dp, bottom = 48.dp),
+        horizontalArrangement = Arrangement.spacedBy(18.dp), verticalArrangement = Arrangement.spacedBy(22.dp)) {
+        if (list.isNotEmpty()) {
+            item(span = { GridItemSpan(maxLineSpan) }) { SectionTitle("Continue watching") }
+            item(span = { GridItemSpan(maxLineSpan) }) {
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                    items(list, key = { it.first.key }) { (t, p) ->
+                        Column(Modifier.width(300.dp)) {
+                            WideCard(t, Modifier.fillMaxWidth()) { onOpen(t) }
+                            Box(Modifier.padding(top = 8.dp).fillMaxWidth().height(3.dp).clip(RoundedCornerShape(2.dp)).background(Color.White.copy(alpha = .15f))) {
+                                Box(Modifier.fillMaxHeight().fillMaxWidth(p.coerceIn(0f, 1f)).background(Color.White))
+                            }
+                        }
+                    }
                 }
             }
+        }
+        item(span = { GridItemSpan(maxLineSpan) }) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                SectionTitle("Your library")
+                Row(Modifier.clip(RoundedCornerShape(50)).background(Color.White.copy(alpha = .08f)).padding(4.dp)) {
+                    OwnType.entries.forEach { o ->
+                        Text(o.label, color = if (o == type) Color.White else Dim, fontSize = 14.sp, fontWeight = FontWeight.Medium,
+                            modifier = Modifier.clip(RoundedCornerShape(50)).background(if (o == type) Color.White.copy(alpha = .16f) else Color.Transparent)
+                                .clickable { type = o }.padding(horizontal = 14.dp, vertical = 6.dp))
+                    }
+                }
+            }
+        }
+        when {
+            owned == null -> item(span = { GridItemSpan(maxLineSpan) }) { Text("Loading your library…", color = Dim) }
+            owned!!.isEmpty() -> item(span = { GridItemSpan(maxLineSpan) }) {
+                Text("No jaskTV server with a library on this PC. Add folders on the server dashboard (http://localhost:7000/admin/library).", color = Dim)
+            }
+            else -> items(mine, key = { it.key }) { t -> PosterCard(t) { onOpen(t) } }
         }
     }
 }
@@ -293,6 +324,7 @@ private fun MediaPage(t: Title, onBack: () -> Unit, onArt: (String?) -> Unit, on
     LaunchedEffect(t.key) {
         withContext(Dispatchers.IO) {
             val db = DesktopGraph.database
+            t.files.takeIf { !t.isShow }?.firstOrNull()?.let { streamUrl = it.url }
             t.movieId?.let { streamUrl = db.movies().byId(it)?.streamUrl }
             t.seriesId?.let { id -> db.series().byId(id)?.let { s -> episodes = db.episodes().forSeries(s.sourceId, s.seriesId).sortedWith(compareBy({ it.season }, { it.episodeNumber })) } }
         }
@@ -317,11 +349,25 @@ private fun MediaPage(t: Title, onBack: () -> Unit, onArt: (String?) -> Unit, on
                         t.overview?.let { Spacer(Modifier.height(12.dp)); Text(it, color = Color(0xFFD0D0D0), fontSize = 15.sp, lineHeight = 22.sp, maxLines = 5, overflow = TextOverflow.Ellipsis) }
                         Spacer(Modifier.height(20.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                            val url = streamUrl ?: episodes.firstOrNull()?.streamUrl
+                            val url = streamUrl ?: episodes.firstOrNull()?.streamUrl ?: t.files.firstOrNull()?.url
                             PillButton(if (t.isShow) "Play S${episodes.firstOrNull()?.season ?: 1} E${episodes.firstOrNull()?.episodeNumber ?: 1}" else "Watch now",
                                 Icons.Default.PlayArrow, primary = true) { url?.let { onPlay(it, t.title) } }
                             PillButton("Watchlist", Icons.Outlined.BookmarkBorder, primary = false) {}
                         }
+                    }
+                }
+            }
+        }
+        if (t.isShow && t.files.isNotEmpty()) {
+            t.files.groupBy { it.season ?: 1 }.toSortedMap().forEach { (season, eps) ->
+                item(span = { GridItemSpan(maxLineSpan) }) { SectionTitle(if (season == 0) "Specials" else "Season $season", Modifier.padding(top = 8.dp)) }
+                items(eps, key = { "own-${it.url}" }) { e ->
+                    Column(Modifier.clip(RoundedCornerShape(12.dp)).clickable { onPlay(e.url, "${t.title} · ${e.label}") }) {
+                        Box(Modifier.fillMaxWidth().aspectRatio(16f / 9f).clip(RoundedCornerShape(12.dp)).background(Color(0xFF26231F))) {
+                            AsyncImage(t.backdrop, null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+                        }
+                        Text(if (season == 0) "Special ${e.episode ?: ""}".trim() else "Episode ${e.episode ?: "?"}", color = Ink, fontWeight = FontWeight.Medium,
+                            modifier = Modifier.padding(top = 8.dp))
                     }
                 }
             }

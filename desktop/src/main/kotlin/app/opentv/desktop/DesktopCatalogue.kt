@@ -20,6 +20,8 @@ data class Title(
     val movieId: Long? = null, val seriesId: Long? = null,
     val network: String? = null, val networkLogo: String? = null, val status: String? = null, val quality: Int = 0,
     val isShow: Boolean = false,
+    /** Your own files on the jaskTV server (films: one; shows: every episode you have). */
+    val files: List<OwnedFile> = emptyList(),
 )
 
 data class Section(val title: String, val wide: Boolean, val items: List<Title>)

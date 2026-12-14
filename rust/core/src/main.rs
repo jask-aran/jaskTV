@@ -372,6 +372,11 @@ impl Core {
                     })
                 }
             }
+            (["media"], _) if authorised || local => match &self.media { Some(m) => json_response(m.list()), None => Response::from_string("no media").with_status_code(404) },
+            (["media", id, _name], _) if authorised || local => match self.media.as_ref().and_then(|m| m.file(id)) {
+                Some(file) => { library::serve(request, &file); return; }
+                None => Response::from_string("not found").with_status_code(404),
+            },
             (_, false) => Response::from_string("jasktv-core: this needs core's access secret (see the setup page)").with_status_code(401),
             // A playlist's cached list (films, series, their categories), byte for byte as the provider sent it.
             // What was removed from a list since ?since= (ids), for a device applying changes.
@@ -484,11 +489,6 @@ impl Core {
                 None => Response::from_string("not found").with_status_code(404),
             },
             // Your own media, for devices: every file with its match, and each file (with seeking).
-            (["media"], true) => match &self.media { Some(m) => json_response(m.list()), None => Response::from_string("no media").with_status_code(404) },
-            (["media", id, _name], true) => match self.media.as_ref().and_then(|m| m.file(id)) {
-                Some(file) => { library::serve(request, &file); return; }
-                None => Response::from_string("not found").with_status_code(404),
-            },
             (["manifest.json"], true) => json_response(self.search.manifest()),
             (["stream", kind, id], true) => json_response(self.search.streams(kind, id, &base)),
             (["play", _], true) => match self.search.play(&query, &host) {

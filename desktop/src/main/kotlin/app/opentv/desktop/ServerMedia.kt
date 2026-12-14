@@ -1,0 +1,46 @@
+package app.opentv.desktop
+
+import kotlinx.serialization.json.*
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import java.net.URLEncoder
+import java.util.concurrent.TimeUnit
+
+/** One of your own files on the jaskTV server, playable by its URL. */
+data class OwnedFile(val label: String, val season: Int?, val episode: Int?, val url: String)
+
+/**
+ * Your own media from the jaskTV server on this PC (localhost: the server lets this machine read its library
+ * without the access secret). The phone's ServerMediaLibrary does the same over the network.
+ */
+object ServerMedia {
+    private const val BASE = "http://127.0.0.1:7000"
+    private data class File(
+        val id: String, val kind: String = "movie", val tmdb: Long? = null, val title: String? = null, val year: Int? = null,
+        val season: Int? = null, val episode: Int? = null, val poster: String? = null, val backdrop: String? = null,
+        val overview: String? = null, val guess_title: String = "", val added: Long = 0, val filename: String? = null,
+    )
+    private fun JsonObject.str(k: String) = (this[k] as? JsonPrimitive)?.takeIf { it.isString }?.content
+    private fun JsonObject.long(k: String) = (this[k] as? JsonPrimitive)?.longOrNull
+    private fun parse(o: JsonObject) = File(o.str("id") ?: "", o.str("kind") ?: "movie", o.long("tmdb"), o.str("title"), o.long("year")?.toInt(),
+        o.long("season")?.toInt(), o.long("episode")?.toInt(), o.str("poster"), o.str("backdrop"), o.str("overview"),
+        o.str("guess_title") ?: "", o.long("added") ?: 0, o.str("filename"))
+    private val http = OkHttpClient.Builder().connectTimeout(2, TimeUnit.SECONDS).readTimeout(10, TimeUnit.SECONDS).build()
+
+    /** Your titles, newest first: a film per file, a show per series with its episodes. Empty when no server answers. */
+    fun titles(): List<Pair<Title, Long>> {
+        val files = runCatching {
+            http.newCall(Request.Builder().url("$BASE/media").build()).execute().use { r -> Json.parseToJsonElement(r.body!!.string()).jsonObject["files"]!!.jsonArray.map { parse(it.jsonObject) } }
+        }.getOrElse { System.err.println("ServerMedia: $it"); return emptyList() }
+        fun url(f: File) = "$BASE/media/${f.id}/" + URLEncoder.encode(f.filename ?: "video.mkv", "UTF-8").replace("+", "%20")
+        return files.groupBy { if (it.kind == "episode") "show:" + (it.tmdb?.toString() ?: it.guess_title.lowercase()) else "own:" + it.id }
+            .map { (key, group) ->
+                val f = group.first()
+                val show = f.kind == "episode"
+                val owned = group.sortedWith(compareBy({ it.season ?: 0 }, { it.episode ?: 0 })).map {
+                    OwnedFile(if (show) "S${it.season ?: 1} E${it.episode ?: 0}" else (it.filename ?: "File"), it.season, it.episode, url(it))
+                }
+                Title("own-$key", f.title ?: f.guess_title, f.poster, f.backdrop, f.year, null, f.overview, isShow = show, files = owned) to group.maxOf { it.added }
+            }.sortedByDescending { it.second }
+    }
+}
