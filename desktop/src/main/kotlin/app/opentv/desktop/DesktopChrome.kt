@@ -20,6 +20,8 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -103,7 +105,7 @@ fun GlassCircle(icon: ImageVector, label: String, size: Dp = 46.dp, onClick: () 
  */
 @Composable
 fun DesktopSidebar(current: Destination, onSelect: (Destination) -> Unit, query: String, onQuery: (String) -> Unit,
-    searchFocus: FocusRequester, modifier: Modifier = Modifier) {
+    searchFocus: FocusRequester, watching: List<Watching> = emptyList(), onResume: (Watching) -> Unit = {}, modifier: Modifier = Modifier) {
     val shape = RoundedCornerShape(24.dp)
     Column(modifier.width(SidebarWidth).fillMaxHeight().backdropBlur(48.dp, 24.dp).clip(shape)
         .background(Color(0xFF18181A).copy(alpha = .42f))
@@ -116,7 +118,15 @@ fun DesktopSidebar(current: Destination, onSelect: (Destination) -> Unit, query:
             NavItem(d, d == current && query.isEmpty(), "Ctrl+${i + 1}") { onSelect(d) }
             Spacer(Modifier.height(4.dp))
         }
-        Spacer(Modifier.weight(1f))
+        // Keep watching: what you're part way through, resumed in one click. As many as fit above the server status.
+        if (watching.isNotEmpty()) {
+            Text("KEEP WATCHING", color = Color.White.copy(alpha = .45f), fontSize = 11.sp, fontWeight = FontWeight.SemiBold,
+                letterSpacing = 1.2.sp, modifier = Modifier.padding(start = 12.dp, top = 22.dp, bottom = 8.dp))
+            BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
+                val fits = ((maxHeight.value - 8f) / 62f).toInt().coerceAtLeast(0)
+                Column { watching.take(fits).forEach { w -> KeepWatchingRow(w) { onResume(w) }; Spacer(Modifier.height(4.dp)) } }
+            }
+        } else Spacer(Modifier.weight(1f))
         ServerStatus()
     }
 }
@@ -204,6 +214,34 @@ private fun ServerStatus() {
             Spacer(Modifier.width(10.dp))
             Text(when { !checked -> "Looking for server…"; s == null -> "No server"; else -> "${s.first} movies · ${s.second} shows" },
                 color = Color(0xFFD8D8D8), fontSize = 12.sp, fontWeight = FontWeight.Medium)
+        }
+    }
+}
+
+/** One Keep watching row: a still with your progress under it, the title, and the episode or time left. */
+@Composable
+private fun KeepWatchingRow(w: Watching, onClick: () -> Unit) {
+    val hover = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
+    val hovered by hover.collectIsHoveredAsState()
+    TooltipArea(if (w.play != null) "Resume" else "Open") {
+        Row(Modifier.fillMaxWidth().height(58.dp).clip(RoundedCornerShape(12.dp))
+            .background(Color.White.copy(alpha = if (hovered) .08f else 0f))
+            .hoverable(hover).clickable(hover, null, onClick = onClick).padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Box(Modifier.width(72.dp).height(41.dp).clip(RoundedCornerShape(7.dp)).background(Color(0xFF26231F))) {
+                coil3.compose.AsyncImage(w.art ?: w.title.poster, null, contentScale = androidx.compose.ui.layout.ContentScale.Crop, modifier = Modifier.fillMaxSize())
+                if (hovered && w.play != null) Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = .35f)), contentAlignment = Alignment.Center) {
+                    Icon(Icons.Filled.PlayArrow, null, tint = Color.White, modifier = Modifier.size(20.dp))
+                }
+                Box(Modifier.align(Alignment.BottomStart).fillMaxWidth().height(3.dp).background(Color.Black.copy(alpha = .45f))) {
+                    Box(Modifier.fillMaxHeight().fillMaxWidth(w.progress.coerceIn(0.02f, 1f)).background(Color.White))
+                }
+            }
+            Spacer(Modifier.width(10.dp))
+            Column(Modifier.weight(1f)) {
+                Text(w.name, color = Color(0xFFF2F2F2), fontSize = 13.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(listOfNotNull(w.detail, w.left).joinToString(" · "), color = Color.White.copy(alpha = .55f), fontSize = 11.sp,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
         }
     }
 }

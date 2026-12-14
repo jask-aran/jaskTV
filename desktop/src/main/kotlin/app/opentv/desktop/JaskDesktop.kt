@@ -59,6 +59,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.input.key.*
 import app.opentv.ui.SharedMediaCard
+import app.opentv.catalogue.tmdbHint
 import app.opentv.ui.homeBleed
 import app.opentv.ui.SharedBrowse
 import app.opentv.ui.SharedBrowseBar
@@ -102,6 +103,17 @@ fun JaskDesktopApp(onPlay: (Playing) -> Unit, start: Destination = Destination.M
     var destination by remember { mutableStateOf(start) }
     var query by remember { mutableStateOf("") }
     var open by remember { mutableStateOf(startOpen) }
+    // Both homes and your server's titles load at start, so the first switch to either doesn't wait.
+    LaunchedEffect(Unit) {
+        launch { HomeCache.refreshOwned() }
+        launch { HomeCache.refresh("movies") }
+        launch { HomeCache.refresh("shows") }
+    }
+    // Keep watching, in the sidebar: re-read whenever the player closes or your server's titles arrive.
+    LaunchedEffect(PlaybackEnded.count, HomeCache.owned) {
+        runCatching { continueWatching(HomeCache.owned.orEmpty().map { it.first }) }.onSuccess { HomeCache.watching = it }
+    }
+    val watching = HomeCache.watching
     var art by remember { mutableStateOf<String?>(null) }
     val searchFocus = remember { androidx.compose.ui.focus.FocusRequester() }
     var searchRequest by remember { mutableStateOf(0) }
@@ -127,13 +139,14 @@ fun JaskDesktopApp(onPlay: (Playing) -> Unit, start: Destination = Destination.M
                     app.opentv.ui.LocalSharedPageStart provides PageStart) { when {
                     title != null -> key(title.key) { MediaPage(title, onArt = { art = it }, onPlay = onPlay, onOpen = { open = it }) }
                     query.isNotBlank() -> SearchResults(query, onOpen = { open = it }, onArt = { art = it })
-                    destination == Destination.MOVIES -> HomeScreen("movies", { DesktopCatalogue.movies() }, { open = it }, { art = it }, startHave)
-                    destination == Destination.SHOWS -> HomeScreen("shows", { DesktopCatalogue.shows() }, { open = it }, { art = it }, startHave)
+                    destination == Destination.MOVIES -> HomeScreen("movies", { open = it }, { art = it }, startHave)
+                    destination == Destination.SHOWS -> HomeScreen("shows", { open = it }, { art = it }, startHave)
                     destination == Destination.LIBRARY -> LibraryScreen(onOpen = { open = it }, onArt = { art = it })
                     else -> Placeholder("Live TV comes next on desktop.")
                 } }
             }
             DesktopSidebar(destination, ::select, query, { query = it; if (it.isNotEmpty()) open = null }, searchFocus,
+                watching, onResume = { w -> w.play?.let(onPlay) ?: run { query = ""; open = w.title } },
                 Modifier.padding(start = SidebarGap, top = SidebarGap, bottom = SidebarGap))
             if (title != null) Box(Modifier.padding(start = PageStart + 20.dp, top = 20.dp)) {
                 TooltipArea("Back (Esc)") { GlassCircle(Icons.AutoMirrored.Filled.ArrowBack, "Back", onClick = { open = null }) }
@@ -147,21 +160,19 @@ fun JaskDesktopApp(onPlay: (Playing) -> Unit, start: Destination = Destination.M
 // ---- Movies / Shows home --------------------------------------------------------------------
 
 @Composable
-private fun HomeScreen(key: String, load: suspend () -> Home, onOpen: (Title) -> Unit, onArt: (String?) -> Unit, startHave: SharedHave = SharedHave.ALL) {
-    var home by remember(key) { mutableStateOf<Home?>(null) }
+private fun HomeScreen(key: String, onOpen: (Title) -> Unit, onArt: (String?) -> Unit, startHave: SharedHave = SharedHave.ALL) {
+    // Shown at once from the session's copy; refreshed quietly on each visit.
     var error by remember(key) { mutableStateOf<String?>(null) }
-    LaunchedEffect(key) { runCatching { load() }.onSuccess { home = it }.onFailure { error = it.message ?: it.toString(); it.printStackTrace() } }
-    val h = home
+    LaunchedEffect(key) { HomeCache.refresh(key).onFailure { error = it.message ?: it.toString(); it.printStackTrace() } }
+    LaunchedEffect(key) { HomeCache.refreshOwned() }
+    val h = HomeCache.homes[key]
     if (h == null) { if (error != null) Placeholder("Couldn't load: $error") else Loading(); return }
-    var owned by remember(key) { mutableStateOf<List<Pair<Title, Long>>>(emptyList()) }
-    LaunchedEffect(key) { owned = withContext(Dispatchers.IO) { ServerMedia.titles() }.filter { it.first.isShow == (key == "shows") } }
+    val allOwned = HomeCache.owned
+    val owned = remember(allOwned, key) { allOwned.orEmpty().filter { it.first.isShow == (key == "shows") } }
     val ownedKeys = remember(owned) { owned.map { ownKey(it.first.title, it.first.year) }.toSet() }
     // The featured titles' logo art, fetched once each (TMDB details, which the title page then reuses).
-    var logos by remember(key) { mutableStateOf<Map<String, String>>(emptyMap()) }
-    LaunchedEffect(h) {
-        h.featured.forEach { f -> f.tmdbId?.let { id -> (if (f.isShow) DesktopGraph.titleMeta.show(id) else DesktopGraph.titleMeta.movie(id))?.logo }
-            ?.let { logos = logos + (f.key to it) } }
-    }
+    LaunchedEffect(h) { HomeCache.fetchLogos(h.featured) }
+    val logos = HomeCache.logos.toMap()
     val originals = remember(h, owned) { (h.featured + h.sections.flatMap { it.items } + h.all + owned.map { it.first }).associateBy { it.key } }
     val shared = remember(h, ownedKeys, logos) {
         fun Title.shared() = SharedMediaCard(this.key, title, poster, backdrop, year, rating, overview, rank, network, networkLogo, status, quality,
@@ -268,46 +279,89 @@ private fun SearchResults(query: String, onOpen: (Title) -> Unit, onArt: (String
 
 private enum class OwnType(val label: String) { ALL("All"), MOVIES("Movies"), SHOWS("TV shows") }
 
+/**
+ * The session's copies of what pages show: both homes, your server's titles, the hero logos and Keep watching.
+ * Pages draw from these at once and refresh them in the background, so switching Movies, Shows and Library never
+ * shows a spinner after the first load.
+ */
+object HomeCache {
+    val homes = mutableStateMapOf<String, Home>()
+    var owned by mutableStateOf<List<Pair<Title, Long>>?>(null)
+    val logos = mutableStateMapOf<String, String>()
+    var watching by mutableStateOf<List<Watching>>(emptyList())
+
+    suspend fun refresh(key: String): Result<Home> =
+        runCatching { if (key == "shows") DesktopCatalogue.shows() else DesktopCatalogue.movies() }.onSuccess { if (homes[key] != it) homes[key] = it }
+
+    suspend fun refreshOwned() {
+        withContext(Dispatchers.IO) { ServerMedia.titles(quiet = true) }?.let { if (owned != it) owned = it }
+    }
+
+    suspend fun fetchLogos(titles: List<Title>) = titles.forEach { f ->
+        if (f.key in logos) return@forEach
+        f.tmdbId?.let { id -> (if (f.isShow) DesktopGraph.titleMeta.show(id) else DesktopGraph.titleMeta.movie(id))?.logo }?.let { logos[f.key] = it }
+    }
+}
+
+/** Something you stopped part way through: what it is, where you are, and how to pick it up (null: open its page). */
+data class Watching(val key: String, val title: Title, val name: String, val detail: String?, val art: String?, val progress: Float,
+    val left: String?, val play: Playing?)
+
+/**
+ * What you're part way through, newest first: provider films and episodes, and your own files on the jaskTV server
+ * ([mine]: the server's titles). Feeds Library's Continue watching and the sidebar's Keep watching.
+ */
+suspend fun continueWatching(mine: List<Title>): List<Watching> = withContext(Dispatchers.IO) {
+    val db = DesktopGraph.database
+    db.positions().forProfile(1L).sortedByDescending { it.updatedAtMillis }.filter { !it.isFinished }.mapNotNull { pos ->
+        val progress = if (pos.durationMillis > 0) pos.positionMillis.toFloat() / pos.durationMillis else 0f
+        val left = (pos.durationMillis - pos.positionMillis).takeIf { pos.durationMillis > 0 && it > 0 }?.let { ms ->
+            val m = (ms / 60_000).toInt().coerceAtLeast(1); if (m >= 60) "${m / 60}h ${m % 60}m left" else "${m}m left" }
+        // Your own files: the title they belong to, opened on the same page as from the library grid.
+        if (pos.mediaKey.startsWith("own:")) {
+            val fileId = pos.mediaKey.removePrefix("own:")
+            return@mapNotNull mine.firstNotNullOfOrNull { t ->
+                val i = t.files.indexOfFirst { it.id == fileId }.takeIf { it >= 0 } ?: return@firstNotNullOfOrNull null
+                val f = t.files[i]
+                Watching(pos.mediaKey, t, t.title, f.label.takeIf { t.isShow }, f.still ?: t.backdrop, progress, left,
+                    if (t.isShow) ownEpisode(t, i) else Playing(f.url, t.title, f.mediaKey, intro = f.intro, credits = f.credits))
+            }
+        }
+        val (kind, id) = pos.mediaKey.split(":", limit = 2).let { it[0] to (it.getOrNull(1)?.toLongOrNull() ?: return@mapNotNull null) }
+        when (kind) {
+            "movie" -> db.movies().byId(id)?.let { m ->
+                val link = db.canonicalMovies().match(m.sourceId, m.streamId)
+                val c = link?.tmdbId?.let { db.canonicalMovies().title(it) }
+                val t = Title("movie:${c?.tmdbId ?: m.id}", c?.title ?: DesktopCatalogue.cleanTitle(m.name), c?.posterUrl ?: m.posterUrl,
+                    c?.backdropUrl ?: m.backdropUrl, c?.year ?: m.year, c?.rating ?: m.rating, c?.synopsis ?: m.plot, tmdbId = c?.tmdbId, movieId = m.id)
+                Watching(pos.mediaKey, t, t.title, null, t.backdrop, progress, left, m.streamUrl?.let { Playing(it, t.title, pos.mediaKey) })
+            }
+            "ep" -> db.episodes().byId(id)?.let { e ->
+                db.series().byProviderId(e.sourceId, e.seriesId)?.let { s ->
+                    // The show's TMDB name when it's matched ("Silo", not the provider's "-A+ - Silo (2023)").
+                    val show = s.tmdbHint()?.let { db.canonicalShows().validated(it) }
+                    val t = Title("series:${s.id}", show?.title ?: DesktopCatalogue.cleanTitle(s.name), show?.posterUrl ?: s.posterUrl,
+                        show?.backdropUrl ?: s.backdropUrl, show?.year ?: s.year, show?.rating ?: s.rating, show?.synopsis ?: s.plot,
+                        tmdbId = s.tmdbHint(), seriesId = s.id, isShow = true)
+                    val episodes = db.episodes().forSeries(s.sourceId, s.seriesId).sortedWith(compareBy({ it.season }, { it.episodeNumber }))
+                    val i = episodes.indexOfFirst { it.id == e.id }
+                    Watching(pos.mediaKey, t, t.title, "S${e.season} E${e.episodeNumber}", e.stillUrl ?: s.backdropUrl, progress, left,
+                        if (i >= 0) providerEpisode(t, episodes, i) else null)
+                }
+            }
+            else -> null
+        }
+    }
+}
+
 /** Library, as on the phone: Continue watching as a row, then your own media from the jaskTV server as a poster grid. */
 @Composable
 private fun LibraryScreen(onOpen: (Title) -> Unit, onArt: (String?) -> Unit) {
-    var items by remember { mutableStateOf<List<Pair<Title, Float>>?>(null) }
-    var ownedAdded by remember { mutableStateOf<List<Pair<Title, Long>>?>(null) }
-    LaunchedEffect(PlaybackEnded.count) {
-        val mine = withContext(Dispatchers.IO) { ServerMedia.titles(quiet = true) }
-        ownedAdded = mine.orEmpty()
-        items = withContext(Dispatchers.IO) {
-            val db = DesktopGraph.database
-            db.positions().forProfile(1L).sortedByDescending { it.updatedAtMillis }.filter { !it.isFinished }.mapNotNull { pos ->
-                val progress = if (pos.durationMillis > 0) pos.positionMillis.toFloat() / pos.durationMillis else 0f
-                // Your own files: the title they belong to, opened on the same page as from the library grid.
-                if (pos.mediaKey.startsWith("own:")) {
-                    val fileId = pos.mediaKey.removePrefix("own:")
-                    return@mapNotNull mine.orEmpty().firstNotNullOfOrNull { (t, _) ->
-                        t.files.firstOrNull { it.id == fileId }?.let { f ->
-                            t.copy(key = "lib-" + pos.mediaKey, title = if (t.isShow) "${t.title}  ·  ${f.label}" else t.title) to progress
-                        }
-                    }
-                }
-                val (kind, id) = pos.mediaKey.split(":", limit = 2).let { it[0] to (it.getOrNull(1)?.toLongOrNull() ?: return@mapNotNull null) }
-                when (kind) {
-                    "movie" -> db.movies().byId(id)?.let { m ->
-                        val link = db.canonicalMovies().match(m.sourceId, m.streamId)
-                        val c = link?.tmdbId?.let { db.canonicalMovies().title(it) }
-                        Title("lib-" + pos.mediaKey, c?.title ?: DesktopCatalogue.cleanTitle(m.name), c?.posterUrl ?: m.posterUrl, c?.backdropUrl ?: m.backdropUrl,
-                            c?.year ?: m.year, c?.rating ?: m.rating, c?.synopsis ?: m.plot, movieId = m.id) to progress
-                    }
-                    "ep" -> db.episodes().byId(id)?.let { e ->
-                        db.series().byProviderId(e.sourceId, e.seriesId)?.let { s ->
-                            Title("lib-" + pos.mediaKey, DesktopCatalogue.cleanTitle(s.name) + "  ·  S${e.season} E${e.episodeNumber}", s.posterUrl,
-                                e.stillUrl ?: s.backdropUrl, s.year, s.rating, e.plot ?: s.plot, seriesId = s.id, isShow = true) to progress
-                        }
-                    }
-                    else -> null
-                }
-            }
-        }
-    }
+    LaunchedEffect(Unit) { HomeCache.refreshOwned() }
+    val ownedAdded = HomeCache.owned
+    val items: List<Pair<Title, Float>>? = remember(HomeCache.watching) { HomeCache.watching.map { w ->
+        w.title.copy(key = "lib-" + w.key, title = listOfNotNull(w.name, w.detail).joinToString("  ·  "), backdrop = w.art ?: w.title.backdrop) to w.progress
+    } }
     val owned = ownedAdded?.map { it.first }
     var sort by remember { mutableStateOf(SharedSort.ADDED) }
     LaunchedEffect(items, owned) { onArt(items?.firstOrNull()?.first?.backdrop ?: owned?.firstOrNull()?.backdrop) }
@@ -357,7 +411,7 @@ private fun LibraryScreen(onOpen: (Title) -> Unit, onArt: (String?) -> Unit) {
 }
 
 /** One of your own episodes, with the rest of the show after it as up next. */
-private fun ownEpisode(t: Title, index: Int): Playing {
+internal fun ownEpisode(t: Title, index: Int): Playing {
     fun of(f: OwnedFile) = Playing(f.url, f.name?.takeUnless { Regex("(?i)^(episode|ep\\.?)\\s*\\d+$").matches(it.trim()) }
         ?.let { "${f.label} · $it" } ?: f.label, f.mediaKey, subtitle = t.title, intro = f.intro, credits = f.credits)
     val files = t.files
@@ -365,7 +419,7 @@ private fun ownEpisode(t: Title, index: Int): Playing {
 }
 
 /** A provider episode, with the ones after it as up next. */
-private fun providerEpisode(t: Title, episodes: List<app.opentv.data.model.Episode>, index: Int): Playing {
+internal fun providerEpisode(t: Title, episodes: List<app.opentv.data.model.Episode>, index: Int): Playing {
     fun of(e: app.opentv.data.model.Episode) = Playing(e.streamUrl, "S${e.season} E${e.episodeNumber} · ${e.title}", "ep:${e.id}", subtitle = t.title)
     return of(episodes[index]).copy(next = episodes.drop(index + 1).map(::of))
 }

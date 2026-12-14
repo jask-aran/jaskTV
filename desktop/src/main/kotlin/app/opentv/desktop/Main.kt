@@ -19,6 +19,15 @@ import androidx.compose.ui.window.application
 import androidx.compose.ui.window.rememberWindowState
 
 fun main() = application {
+    // Artwork: kept on disk in the app's data folder (1 GB), so posters and heroes seen before load at once on the next
+    // run, and up to 1 GB decoded in memory so switching pages never re-decodes.
+    coil3.compose.setSingletonImageLoaderFactory { context ->
+        coil3.ImageLoader.Builder(context)
+            .diskCache { coil3.disk.DiskCache.Builder().directory(okio.Path.Companion.run { java.io.File(DesktopGraph.home, "image-cache").toOkioPath() })
+                .maxSizeBytes(1L shl 30).build() }
+            .memoryCache { coil3.memory.MemoryCache.Builder().maxSizeBytes(1L shl 30).build() }
+            .build()
+    }
     val window = rememberWindowState(width = 1440.dp, height = 900.dp)
     // No Windows title bar: the app's own surface reaches the top, with its window buttons drawn on it (WindowFrame).
     Window(
