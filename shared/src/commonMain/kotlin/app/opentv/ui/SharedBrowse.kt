@@ -52,7 +52,8 @@ fun <T> List<SharedSortable<T>>.sortedFor(sort: SharedSort): List<T> = when (sor
  * filter is on). A count of null hides that chip (the platform has no such place, e.g. desktop downloads).
  */
 @Composable
-fun SharedBrowseBar(browse: SharedBrowse, counts: Map<SharedHave, Int?>, onChange: (SharedBrowse) -> Unit, modifier: Modifier = Modifier) {
+fun SharedBrowseBar(browse: SharedBrowse, counts: Map<SharedHave, Int?>, onChange: (SharedBrowse) -> Unit, modifier: Modifier = Modifier,
+    extra: @Composable () -> Unit = {}) {
     Row(modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(vertical = 4.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
         SharedHave.entries.forEach { have ->
@@ -62,6 +63,23 @@ fun SharedBrowseBar(browse: SharedBrowse, counts: Map<SharedHave, Int?>, onChang
             }
         }
         if (browse.active) SharedSortMenu(browse.sort) { onChange(browse.copy(sort = it)) }
+        if (browse.active) extra()
+    }
+}
+
+/** A genre chip: "All genres" or the one picked, with a menu of [genres]. */
+@Composable
+fun SharedGenreMenu(genres: List<String>, selected: String?, onSelect: (String?) -> Unit) {
+    if (genres.isEmpty()) return
+    var open by remember { mutableStateOf(false) }
+    Box {
+        SharedChip(selected ?: "All genres", selected = selected != null, dropdown = true) { open = true }
+        DropdownMenu(open, onDismissRequest = { open = false }) {
+            (listOf<String?>(null) + genres).forEach { g ->
+                DropdownMenuItem(text = { Text(g ?: "All genres", fontWeight = if (g == selected) FontWeight.SemiBold else FontWeight.Normal) },
+                    onClick = { open = false; onSelect(g) })
+            }
+        }
     }
 }
 

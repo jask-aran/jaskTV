@@ -37,6 +37,27 @@ pub struct MediaFile {
     /// Set by hand on the server's page: scans leave it alone.
     pub manual: bool,
     pub added: i64,
+    /// From TMDB's details, fetched once per match: genres and score, and for an episode its own name, still and
+    /// synopsis. `details` says they were fetched (an episode TMDB doesn't list stays without them).
+    pub genres: Vec<String>,
+    pub rating: Option<f64>,
+    pub ep_title: Option<String>,
+    pub still: Option<String>,
+    pub ep_overview: Option<String>,
+    pub details: bool,
+}
+
+impl MediaFile {
+    fn take_match(&mut self, k: &MediaFile) {
+        (self.tmdb, self.title, self.year, self.poster, self.backdrop, self.overview) = (k.tmdb, k.title.clone(), k.year, k.poster.clone(), k.backdrop.clone(), k.overview.clone());
+        (self.genres, self.rating) = (k.genres.clone(), k.rating);
+    }
+    fn take_details(&mut self, k: &MediaFile) {
+        (self.ep_title, self.still, self.ep_overview, self.details) = (k.ep_title.clone(), k.still.clone(), k.ep_overview.clone(), k.details);
+    }
+    fn clear_details(&mut self) {
+        (self.genres, self.rating, self.ep_title, self.still, self.ep_overview, self.details) = (Vec::new(), None, None, None, None, false);
+    }
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -249,7 +270,8 @@ impl Media {
             if let (Some(k), Some(f)) = (known.get(&key), files.last_mut()) {
                 f.added = k.added;
                 if k.kind == f.kind && k.guess_title == f.guess_title && k.guess_year == f.guess_year {
-                    (f.tmdb, f.title, f.year, f.poster, f.backdrop, f.overview) = (k.tmdb, k.title.clone(), k.year, k.poster.clone(), k.backdrop.clone(), k.overview.clone());
+                    f.take_match(k);
+                    if k.season == f.season && k.episode == f.episode { f.take_details(k); }
                 }
             }
         }
@@ -262,9 +284,8 @@ impl Media {
             // Another file of the same show that's already matched (its specials, a new episode) follows it.
             let sibling = (f.kind == "episode").then(|| files.iter().find(|o| o.kind == "episode" && o.tmdb.is_some() && o.guess_title == f.guess_title)).flatten();
             if let Some(o) = sibling {
-                let (tmdb_id, title, year, poster, backdrop, overview) = (o.tmdb, o.title.clone(), o.year, o.poster.clone(), o.backdrop.clone(), o.overview.clone());
-                let f = &mut files[*i];
-                (f.tmdb, f.title, f.year, f.poster, f.backdrop, f.overview) = (tmdb_id, title, year, poster, backdrop, overview);
+                let o = o.clone();
+                files[*i].take_match(&o);
                 continue;
             }
             let f = &files[*i];
@@ -275,6 +296,7 @@ impl Media {
             } else { search(tmdb, "movie", &f.guess_title, f.guess_year) };
             if let Some(h) = hit { apply(&mut files[*i], &h); }
         }
+        details(&mut files, tmdb, &self.progress);
         let mut s = self.state.lock().unwrap();
         s.files = files;
         s.scanned = now_ms();
@@ -291,8 +313,11 @@ impl Media {
         let show = s.files.iter().find(|f| f.id == id).map(|f| (f.kind.clone(), f.guess_title.clone())).ok_or("no such file")?;
         let mut changed = 0;
         for f in s.files.iter_mut().filter(|f| f.id == id || (show.0 == "episode" && f.kind == "episode" && f.guess_title == show.1)) {
-            apply(f, &hit); f.manual = true; changed += 1;
+            apply(f, &hit); f.clear_details(); f.manual = true; changed += 1;
         }
+        let mut files = std::mem::take(&mut s.files);
+        details(&mut files, tmdb, &self.progress);
+        s.files = files;
         self.save(&s);
         Ok(format!("{} matched to {}", if changed == 1 { "1 file".to_string() } else { format!("{changed} files") },
             hit["title"].as_str().or(hit["name"].as_str()).unwrap_or("?")))
@@ -301,8 +326,41 @@ impl Media {
     /// Forgets a hand-set match so the next scan matches it again.
     pub fn unmatch(&self, id: &str) {
         let mut s = self.state.lock().unwrap();
-        if let Some(f) = s.files.iter_mut().find(|f| f.id == id) { f.tmdb = None; f.title = None; f.year = None; f.poster = None; f.manual = false; }
+        if let Some(f) = s.files.iter_mut().find(|f| f.id == id) { f.tmdb = None; f.title = None; f.year = None; f.poster = None; f.manual = false; f.clear_details(); }
         self.save(&s);
+    }
+}
+
+/// Fills in genres and score (one TMDB call per film or show) and each episode's name, still and synopsis (one call
+/// per season), for matched files that don't have them yet.
+fn details(files: &mut [MediaFile], tmdb: &dyn Fn(&str, &str) -> Option<Value>, progress: &Mutex<String>) {
+    let todo: Vec<usize> = files.iter().enumerate().filter(|(_, f)| f.tmdb.is_some() && !f.details).map(|(i, _)| i).collect();
+    if todo.is_empty() { return; }
+    let mut titles: HashMap<String, Option<Value>> = HashMap::new();
+    let mut seasons: HashMap<(i64, i32), Option<Value>> = HashMap::new();
+    for (n, i) in todo.iter().enumerate() {
+        *progress.lock().unwrap() = format!("Fetching details: {} of {}", n + 1, todo.len());
+        let f = &files[*i];
+        let id = f.tmdb.unwrap();
+        let path = if f.kind == "episode" { format!("tv/{id}") } else { format!("movie/{id}") };
+        let title = titles.entry(path.clone()).or_insert_with(|| tmdb(&path, "")).clone();
+        let season = (f.kind == "episode").then(|| f.season.unwrap_or(1)).map(|n| {
+            seasons.entry((id, n)).or_insert_with(|| tmdb(&format!("tv/{id}/season/{n}"), "")).clone()
+        }).flatten();
+        let f = &mut files[*i];
+        if let Some(t) = &title {
+            f.genres = t["genres"].as_array().map(|g| g.iter().filter_map(|x| x["name"].as_str().map(Into::into)).collect()).unwrap_or_default();
+            f.rating = t["vote_average"].as_f64().filter(|r| *r > 0.0);
+        }
+        if let (Some(sv), Some(ep)) = (&season, f.episode) {
+            if let Some(e) = sv["episodes"].as_array().and_then(|a| a.iter().find(|e| e["episode_number"].as_i64() == Some(ep as i64))) {
+                f.ep_title = e["name"].as_str().filter(|s| !s.is_empty()).map(Into::into);
+                f.still = e["still_path"].as_str().map(|p| format!("https://image.tmdb.org/t/p/w300{p}"));
+                f.ep_overview = e["overview"].as_str().filter(|s| !s.is_empty()).map(Into::into);
+            }
+        }
+        // Fetched (or TMDB had nothing): don't ask again until the match changes. A failed call is tried next scan.
+        f.details = title.is_some();
     }
 }
 

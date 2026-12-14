@@ -7,7 +7,8 @@ import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 
 /** One of your own files on the jaskTV server, playable by its URL. */
-data class OwnedFile(val label: String, val season: Int?, val episode: Int?, val url: String, val id: String = "") {
+data class OwnedFile(val label: String, val season: Int?, val episode: Int?, val url: String, val id: String = "",
+    val name: String? = null, val still: String? = null, val overview: String? = null) {
     /** The key playback positions are saved under. */
     val mediaKey get() = "own:$id"
 }
@@ -22,12 +23,16 @@ object ServerMedia {
         val id: String, val kind: String = "movie", val tmdb: Long? = null, val title: String? = null, val year: Int? = null,
         val season: Int? = null, val episode: Int? = null, val poster: String? = null, val backdrop: String? = null,
         val overview: String? = null, val guess_title: String = "", val added: Long = 0, val filename: String? = null,
+        val genres: List<String> = emptyList(), val rating: Double? = null,
+        val epTitle: String? = null, val still: String? = null, val epOverview: String? = null,
     )
     private fun JsonObject.str(k: String) = (this[k] as? JsonPrimitive)?.takeIf { it.isString }?.content
     private fun JsonObject.long(k: String) = (this[k] as? JsonPrimitive)?.longOrNull
     private fun parse(o: JsonObject) = File(o.str("id") ?: "", o.str("kind") ?: "movie", o.long("tmdb"), o.str("title"), o.long("year")?.toInt(),
         o.long("season")?.toInt(), o.long("episode")?.toInt(), o.str("poster"), o.str("backdrop"), o.str("overview"),
-        o.str("guess_title") ?: "", o.long("added") ?: 0, o.str("filename"))
+        o.str("guess_title") ?: "", o.long("added") ?: 0, o.str("filename"),
+        (o["genres"] as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.content }.orEmpty(), (o["rating"] as? JsonPrimitive)?.doubleOrNull,
+        o.str("ep_title"), o.str("still"), o.str("ep_overview"))
     private val http = OkHttpClient.Builder().connectTimeout(2, TimeUnit.SECONDS).readTimeout(10, TimeUnit.SECONDS).build()
 
     /** Your titles, newest first: a film per file, a show per series with its episodes. Empty when no server answers. */
@@ -44,9 +49,9 @@ object ServerMedia {
                 val f = group.first()
                 val show = f.kind == "episode"
                 val owned = group.sortedWith(compareBy({ it.season ?: 0 }, { it.episode ?: 0 })).map {
-                    OwnedFile(if (show) "S${it.season ?: 1} E${it.episode ?: 0}" else (it.filename ?: "File"), it.season, it.episode, url(it), it.id)
+                    OwnedFile(if (show) "S${it.season ?: 1} E${it.episode ?: 0}" else (it.filename ?: "File"), it.season, it.episode, url(it), it.id, it.epTitle, it.still, it.epOverview)
                 }
-                Title("own-$key", f.title ?: f.guess_title, f.poster, f.backdrop, f.year, null, f.overview, isShow = show, files = owned) to group.maxOf { it.added }
+                Title("own-$key", f.title ?: f.guess_title, f.poster, f.backdrop, f.year, f.rating, f.overview, isShow = show, files = owned, genres = f.genres) to group.maxOf { it.added }
             }.sortedByDescending { it.second }
     }
 }

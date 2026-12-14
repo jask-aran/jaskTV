@@ -65,6 +65,7 @@ import app.opentv.ui.SharedSortable
 import app.opentv.ui.SharedChip
 import app.opentv.ui.SharedSort
 import app.opentv.ui.SharedSortMenu
+import app.opentv.ui.SharedGenreMenu
 import app.opentv.ui.sortedFor
 import app.opentv.ui.SharedMediaHome
 import app.opentv.ui.SharedMediaHomeScreen
@@ -93,10 +94,11 @@ enum class Destination(val label: String, val icon: ImageVector) {
 
 /** The jaskTV desktop app: sidebar, ambient waves background, Movies/Shows homes, search and media pages. */
 @Composable
-fun JaskDesktopApp(onPlay: (url: String, title: String, key: String?) -> Unit, start: Destination = Destination.MOVIES, startHave: SharedHave = SharedHave.ALL) {
+fun JaskDesktopApp(onPlay: (url: String, title: String, key: String?) -> Unit, start: Destination = Destination.MOVIES, startHave: SharedHave = SharedHave.ALL,
+    startOpen: Title? = null) {
     var destination by remember { mutableStateOf(start) }
     var query by remember { mutableStateOf("") }
-    var open by remember { mutableStateOf<Title?>(null) }
+    var open by remember { mutableStateOf(startOpen) }
     var art by remember { mutableStateOf<String?>(null) }
     CompositionLocalProvider(LocalLayoutClass provides LayoutClass.TABLET) {
     MaterialTheme(colorScheme = darkColorScheme(background = Canvas, surface = Color(0xFF1B1A19), primary = Ink, onPrimary = Canvas)) {
@@ -217,8 +219,16 @@ private fun HomeScreen(key: String, load: suspend () -> Home, onOpen: (Title) ->
     }
     var browse by remember(key) { mutableStateOf(SharedBrowse(startHave)) }
     val counts = mapOf(SharedHave.SERVER to owned.size, SharedHave.DOWNLOADED to null)
+    var genre by remember(key) { mutableStateOf<String?>(null) }
+    val genres = remember(owned) { owned.flatMap { it.first.genres }.groupingBy { it }.eachCount().entries.sortedByDescending { it.value }.map { it.key } }
+    val list = remember(owned, browse, genre) {
+        owned.filter { genre == null || genre in it.first.genres }
+            .map { (t, added) -> SharedSortable(t, t.title, t.year, t.rating, added) }.sortedFor(browse.sort)
+    }
     val bar: androidx.compose.foundation.lazy.grid.LazyGridScope.() -> Unit = {
-        item(key = "browse-bar", span = { GridItemSpan(maxLineSpan) }) { SharedBrowseBar(browse, counts, { browse = it }) }
+        item(key = "browse-bar", span = { GridItemSpan(maxLineSpan) }) {
+            SharedBrowseBar(browse, counts, { browse = it }) { SharedGenreMenu(genres, genre) { genre = it } }
+        }
     }
     if (!browse.active) {
         SharedMediaHomeScreen(shared, wash = { Canvas },
@@ -226,7 +236,6 @@ private fun HomeScreen(key: String, load: suspend () -> Home, onOpen: (Title) ->
             onFeaturedChange = { onArt(it.backdrop ?: it.poster) }, afterHero = bar)
         return
     }
-    val list = remember(owned, browse) { owned.map { (t, added) -> SharedSortable(t, t.title, t.year, t.rating, added) }.sortedFor(browse.sort) }
     LaunchedEffect(list.firstOrNull()?.key) { list.firstOrNull()?.let { onArt(it.backdrop ?: it.poster) } }
     LazyVerticalGrid(GridCells.Adaptive(150.dp), Modifier.fillMaxSize(), contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 28.dp, bottom = 48.dp),
         horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -342,8 +351,10 @@ private fun LibraryScreen(onOpen: (Title) -> Unit, onArt: (String?) -> Unit) {
     LaunchedEffect(items, owned) { onArt(items?.firstOrNull()?.first?.backdrop ?: owned?.firstOrNull()?.backdrop) }
     var type by remember { mutableStateOf(OwnType.ALL) }
     val list = items ?: return Loading()
-    val mine = remember(ownedAdded, type, sort) {
-        ownedAdded.orEmpty().filter { type == OwnType.ALL || it.first.isShow == (type == OwnType.SHOWS) }
+    var genre by remember { mutableStateOf<String?>(null) }
+    val genres = remember(ownedAdded) { ownedAdded.orEmpty().flatMap { it.first.genres }.groupingBy { it }.eachCount().entries.sortedByDescending { it.value }.map { it.key } }
+    val mine = remember(ownedAdded, type, sort, genre) {
+        ownedAdded.orEmpty().filter { (type == OwnType.ALL || it.first.isShow == (type == OwnType.SHOWS)) && (genre == null || genre in it.first.genres) }
             .map { (t, added) -> SharedSortable(t, t.title, t.year, t.rating, added) }.sortedFor(sort)
     }
     LazyVerticalGrid(GridCells.Adaptive(168.dp), Modifier.fillMaxSize(), contentPadding = PaddingValues(start = 40.dp, end = 40.dp, top = 28.dp, bottom = 48.dp),
@@ -368,6 +379,7 @@ private fun LibraryScreen(onOpen: (Title) -> Unit, onArt: (String?) -> Unit) {
                 SectionTitle("Your library")
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     OwnType.entries.forEach { o -> SharedChip(o.label, o == type) { type = o } }
+                    SharedGenreMenu(genres, genre) { genre = it }
                     SharedSortMenu(sort) { sort = it }
                 }
             }
@@ -439,7 +451,6 @@ private fun MediaPage(t: Title, onBack: () -> Unit, onArt: (String?) -> Unit, on
                                 t.isShow && own != null -> "Play ${own.label}"
                                 else -> "Watch now"
                             }, Icons.Default.PlayArrow, primary = true) { url?.let { onPlay(it, t.title, key) } }
-                            PillButton("Watchlist", Icons.Outlined.BookmarkBorder, primary = false) {}
                         }
                     }
                 }
@@ -451,15 +462,18 @@ private fun MediaPage(t: Title, onBack: () -> Unit, onArt: (String?) -> Unit, on
                 items(eps, key = { "own-${it.url}" }) { e ->
                     Column(Modifier.clip(RoundedCornerShape(12.dp)).clickable { onPlay(e.url, "${t.title} · ${e.label}", e.mediaKey) }) {
                         Box(Modifier.fillMaxWidth().aspectRatio(16f / 9f).clip(RoundedCornerShape(12.dp)).background(Color(0xFF26231F))) {
-                            AsyncImage(t.backdrop, null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+                            AsyncImage(e.still ?: t.backdrop, null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
                             ownPositions[e.mediaKey]?.takeIf { it.durationMillis > 0 }?.let { pos ->
                                 Box(Modifier.align(Alignment.BottomStart).fillMaxWidth().height(3.dp).background(Color.White.copy(alpha = .2f))) {
                                     Box(Modifier.fillMaxHeight().fillMaxWidth(if (pos.isFinished) 1f else pos.positionMillis.toFloat() / pos.durationMillis).background(Color.White))
                                 }
                             }
                         }
-                        Text(if (season == 0) "Special ${e.episode ?: ""}".trim() else "Episode ${e.episode ?: "?"}", color = Ink, fontWeight = FontWeight.Medium,
-                            modifier = Modifier.padding(top = 8.dp))
+                        val number = if (season == 0) "Special ${e.episode ?: ""}".trim() else "${e.episode ?: "?"}"
+                        val name = e.name?.takeUnless { Regex("(?i)^(episode|ep\\.?)\\s*\\d+$").matches(it.trim()) }
+                        Text(if (name != null) "$number. $name" else if (season == 0) number else "Episode $number", color = Ink,
+                            fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 8.dp))
+                        e.overview?.let { Text(it, color = Dim, fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis) }
                     }
                 }
             }

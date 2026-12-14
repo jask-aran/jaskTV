@@ -34,6 +34,15 @@ fun main(args: Array<String>) {
             println("shot $name ${image.width}x${image.height}")
         }
     }
+    if (only.isEmpty() || only.any { it in "desktop-show" }) {
+        val show = ServerMedia.titles().map { it.first }.firstOrNull { it.isShow && it.title.startsWith("Violet") }
+        ImageComposeScene(1440, 900, Density(1f)) { JaskDesktopApp(onPlay = { _, _, _ -> }, start = Destination.LIBRARY, startOpen = show) }.use { scene ->
+            var image = scene.render(0)
+            repeat(50) { Thread.sleep(100); Snapshot.sendApplyNotifications(); image = scene.render(it * 100_000_000L) }
+            File(dir, "desktop-show.png").writeBytes(image.encodeToData(EncodedImageFormat.PNG)!!.bytes)
+            println("shot desktop-show")
+        }
+    }
     if (only.isEmpty() || only.any { it in "desktop-player" }) {
         // The player with its controls showing; the video itself may be missing where libmpv isn't loaded.
         val own = ServerMedia.titles().firstOrNull { it.first.isShow }?.first
