@@ -262,26 +262,29 @@ internal val UnavailableArt = androidx.compose.ui.graphics.ColorFilter.colorMatr
 
 @Composable
 internal fun JaskPosterCard(title: String, poster: String?, chips: List<String>, onClick: () -> Unit) =
-    JaskPosterCard(title, poster, PosterFacts(extra = chips), onClick)
+    JaskPosterCard(title, poster, PosterFacts(extra = chips), onClick = onClick)
 
 /** The poster size a card uses: TMDB's 342-wide (a card is ~316 px wide on the TV's 1080p UI), not 500 or original. */
 internal fun cardPoster(url: String): String = url.replace("/t/p/w500/", "/t/p/w342/").replace("/t/p/original/", "/t/p/w342/")
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-internal fun JaskPosterCard(title: String, poster: String?, facts: PosterFacts, onClick: () -> Unit) {
+internal fun JaskPosterCard(title: String, poster: String?, facts: PosterFacts, subtitle: String? = null,
+    focusKey: String = "poster:$title:$poster", onClick: () -> Unit) {
     var focused by remember { mutableStateOf(false) }
     val shape = RoundedCornerShape(8.dp)
     // Top padding leaves room for the overhanging badges inside the card's own bounds, so lazy
     // lists never clip them; the sideways overhang falls inside the grid spacing.
-    Column(Modifier.fillMaxWidth().jaskFocusLift(key = "poster:$title:$poster").onFocusChanged { focused = it.isFocused }
+    Column(Modifier.fillMaxWidth().jaskFocusLift(key = focusKey).onFocusChanged { focused = it.isFocused }
         .clickable(interactionSource = null, indication = null, onClick = onClick)
         .padding(start = 2.dp, end = 2.dp, bottom = 2.dp, top = PosterBadgeOverhang + 1.dp)) {
         PosterArt(poster, facts, Modifier.fillMaxWidth().aspectRatio(2f / 3f), shape, focused)
+        // Fixed caption height keeps D-pad Down from jumping to a taller card in the same row.
+        val titleLines = if (subtitle == null) 2 else 1
         Text(title, color = if (facts.noSource) Color(0xFFA9A49F) else Color(0xFFF6F3EF), style = MaterialTheme.typography.labelLarge,
-            // Always two lines tall: every card in a row is then the same height. A taller card (a two-line title)
-            // reached further down, and the d-pad's search counted it as "below", so Down jumped sideways in the row.
-            minLines = 2, maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 5.dp))
+            minLines = titleLines, maxLines = titleLines, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 5.dp))
+        if (subtitle != null) Text(subtitle, color = Color(0xFFBDBDBD), style = MaterialTheme.typography.labelSmall,
+            minLines = 1, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
 

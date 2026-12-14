@@ -192,7 +192,9 @@ impl Media {
     /// Every file, for devices (paths left out: devices play by id).
     pub fn list(&self) -> Value {
         let s = self.state.lock().unwrap();
-        let files: Vec<Value> = s.files.iter().map(|f| { let mut v = serde_json::to_value(f).unwrap_or(Value::Null); v.as_object_mut().map(|o| o.remove("path")); v }).collect();
+        let files: Vec<Value> = s.files.iter().map(|f| { let mut v = serde_json::to_value(f).unwrap_or(Value::Null);
+            if let Some(o) = v.as_object_mut() { o.remove("path"); o.insert("filename".into(), json!(f.path.rsplit(['\\', '/']).next().unwrap_or(""))); }
+            v }).collect();
         json!({ "files": files })
     }
 

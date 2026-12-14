@@ -208,7 +208,7 @@ fun MainScreen(
                         app.opentv.ui.channels.MyTvScreen(query = liveQuery, onPlay = onPlayChannel, sports = true)
                     }
                     JaskDestination.LIBRARY -> Box(Modifier.fillMaxSize()) {
-                        app.opentv.ui.library.JaskLibrary(libraryQuery, vodViewModel, onPlayChannel, onOpenMovie, onOpenSeries, onResume)
+                        app.opentv.ui.library.JaskLibrary(libraryQuery, onPlayChannel, onOpenMovie, onOpenSeries, onResume)
                     }
                 }
             }

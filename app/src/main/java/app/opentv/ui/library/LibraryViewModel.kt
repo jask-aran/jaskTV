@@ -3,6 +3,7 @@ package app.opentv.ui.library
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import app.opentv.account.ServerMediaLibrary
 import app.opentv.catalogue.CanonicalMovie
 import app.opentv.catalogue.CanonicalShow
 import app.opentv.catalogue.identityEvidence
@@ -22,7 +23,7 @@ import kotlinx.coroutines.launch
 import java.util.Locale
 
 /**
- * Touch Library data: Continue watching (part-watched titles, plus the next episode of a show whose
+ * Library data: Continue watching (part-watched titles, plus the next episode of a show whose
  * last episode you finished, whether or not it's on the Watchlist), Watched history, and the
  * Watchlist (starred titles; older collection entries are included so nothing saved disappears).
  * Titles and art come from TMDB when the movie is canonically matched or the show's provider hint
@@ -74,8 +75,10 @@ class LibraryViewModel(app: Application) : AndroidViewModel(app) {
         val facts: app.opentv.ui.vod.PosterFacts = app.opentv.ui.vod.PosterFacts())
 
     val activity: StateFlow<LibraryActivity> = profile
-        .flatMapLatest { pid -> combine(db.positions().observeRecent(pid, 150), refreshed) { positions, _ -> positions } }
-        .mapLatest(::build)
+        .flatMapLatest { pid ->
+            combine(db.positions().observeRecent(pid, 150), refreshed, ServerMediaLibrary.files) { positions, _, files -> positions to files }
+        }
+        .mapLatest { (positions, files) -> build(positions, files) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), LibraryActivity())
 
     val watchlist: StateFlow<List<WatchItem>> = profile.flatMapLatest { pid ->
@@ -113,8 +116,8 @@ class LibraryViewModel(app: Application) : AndroidViewModel(app) {
         db.positions().upsert(PlaybackPosition(profile.value, item.mediaKey, duration, duration, System.currentTimeMillis()))
     }
 
-    suspend fun movieRow(id: Long): Movie? = db.movies().byId(id)
-    suspend fun seriesRow(id: Long): Series? = db.series().byId(id)
+    suspend fun movieRow(id: Long): Movie? = db.movies().byId(id) ?: ServerMediaLibrary.movieById(id)
+    suspend fun seriesRow(id: Long): Series? = db.series().byId(id) ?: ServerMediaLibrary.seriesById(id)
 
     private suspend fun canonicalMovie(raw: Movie): CanonicalMovie? {
         val dao = db.canonicalMovies()
@@ -154,11 +157,20 @@ class LibraryViewModel(app: Application) : AndroidViewModel(app) {
     /** Shows whose provider refresh found episodes you hadn't had locally: those are new to you. */
     private val discovered = java.util.Collections.synchronizedSet(mutableSetOf<String>())
 
-    private suspend fun build(positions: List<PlaybackPosition>): LibraryActivity {
+    private suspend fun build(positions: List<PlaybackPosition>, files: List<ServerMediaLibrary.File>): LibraryActivity {
         val resume = mutableListOf<Activity>()
         val watched = mutableListOf<Activity>()
         val seenShows = HashSet<String>()
         val byKey = positions.associateBy { it.mediaKey }
+        val serverMovies by lazy { ServerMediaLibrary.titles(files, movie = true).mapNotNull(ServerMediaLibrary::movie).associateBy { it.id } }
+        val serverShows by lazy {
+            ServerMediaLibrary.titles(files, movie = false).mapNotNull { title ->
+                val tmdbId = title.tmdbId ?: return@mapNotNull null
+                val series = ServerMediaLibrary.series(title) ?: return@mapNotNull null
+                series.seriesId to (series to ServerMediaLibrary.episodes(tmdbId, title.files))
+            }.toMap()
+        }
+        val serverEpisodes by lazy { serverShows.values.flatMap { it.second }.associateBy { it.id } }
         caughtUp.clear()
         val enabled = enabledSources()
         for (pos in positions) { // newest first
@@ -166,22 +178,24 @@ class LibraryViewModel(app: Application) : AndroidViewModel(app) {
             id ?: continue
             when (kind) {
                 "movie" -> {
-                    val raw = db.movies().byId(id) ?: continue
-                    val title = canonicalMovie(raw)
+                    val raw = (if (id < 0) serverMovies[id] else db.movies().byId(id)) ?: continue
+                    val title = if (id < 0) null else canonicalMovie(raw)
                     val m = title?.let(raw::withCanonical) ?: raw
                     val entry = Activity(pos.mediaKey, title?.title ?: cleanShowTitle(raw.name), null, null,
                         movieChips(m.year, title?.originalLanguage, null), null,
                         m.backdropUrl ?: m.posterUrl, m.posterUrl, progress(pos), remaining(pos), false, false,
-                        pos.durationMillis, raw.id, null, pos.updatedAtMillis, movieFacts(raw, m.rating, enabled, tmdb = title != null))
+                        pos.durationMillis, raw.id, null, pos.updatedAtMillis,
+                        if (id < 0) app.opentv.ui.vod.PosterFacts() else movieFacts(raw, m.rating, enabled, tmdb = title != null))
                     if (pos.isFinished) watched += entry else resume += entry
                 }
                 "ep" -> {
-                    val ep = db.episodes().byId(id) ?: continue
+                    val ep = (if (id < 0) serverEpisodes[id] else db.episodes().byId(id)) ?: continue
                     if (!seenShows.add("${ep.sourceId}:${ep.seriesId}")) continue // only the latest activity per show counts
-                    val raw = db.series().byProviderId(ep.sourceId, ep.seriesId)
-                    val show = raw?.let { canonicalShow(it) }
+                    val serverShow = if (id < 0) serverShows[ep.seriesId] else null
+                    val raw = serverShow?.first ?: db.series().byProviderId(ep.sourceId, ep.seriesId)
+                    val show = if (serverShow != null) null else raw?.let { canonicalShow(it) }
                     val s = raw?.let { r -> show?.let(r::withCanonical) ?: r }
-                    val all = db.episodes().forSeries(ep.sourceId, ep.seriesId)
+                    val all = (serverShow?.second ?: db.episodes().forSeries(ep.sourceId, ep.seriesId))
                         .sortedWith(compareBy<Episode>({ if (it.season == 0) Int.MAX_VALUE else it.season }, { it.episodeNumber }))
                     fun activity(e: Episode, p: PlaybackPosition?, upNext: Boolean, isNew: Boolean): Activity {
                         val inSeason = all.filter { it.season == e.season }
@@ -193,7 +207,7 @@ class LibraryViewModel(app: Application) : AndroidViewModel(app) {
                             inSeason.size.takeIf { it > 1 }?.let { "Ep ${inSeason.indexOfFirst { it.id == e.id } + 1} of $it" },
                             e.stillUrl ?: s?.backdropUrl ?: s?.posterUrl, s?.posterUrl,
                             p?.let(::progress) ?: 0f, p?.let(::remaining), upNext, isNew, p?.durationMillis ?: 0L, null, raw?.id, pos.updatedAtMillis,
-                            showFacts(raw, show, s?.rating, enabled, tmdb = show?.rating != null))
+                            if (serverShow != null) app.opentv.ui.vod.PosterFacts() else showFacts(raw, show, s?.rating, enabled, tmdb = show?.rating != null))
                     }
                     if (!pos.isFinished) { resume += activity(ep, pos, false, false); continue }
                     watched += activity(ep, pos, false, false)
@@ -202,7 +216,7 @@ class LibraryViewModel(app: Application) : AndroidViewModel(app) {
                         val isNew = "${ep.sourceId}:${ep.seriesId}" in discovered ||
                             (show?.statusLabel == "Running" && (raw?.addedMillis ?: 0L) > pos.updatedAtMillis)
                         resume += activity(next, byKey["ep:${next.id}"], true, isNew)
-                    } else if (next == null && raw != null && show?.statusLabel != "Ended" && show?.statusLabel != "Cancelled" &&
+                    } else if (next == null && serverShow == null && raw != null && show?.statusLabel != "Ended" && show?.statusLabel != "Cancelled" &&
                         System.currentTimeMillis() - pos.updatedAtMillis < 90L * DAY) caughtUp += raw
                 }
             }

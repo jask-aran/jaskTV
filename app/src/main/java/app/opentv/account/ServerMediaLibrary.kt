@@ -44,11 +44,15 @@ object ServerMediaLibrary {
         val alt_title: String = "",
         val manual: Boolean = false,
         val added: Long = 0,
+        val filename: String? = null,
     ) {
         val isMovie get() = kind == "movie"
         val isEpisode get() = kind == "episode"
         val identified get() = tmdb != null && !title.isNullOrBlank()
         val displayTitle get() = title?.takeIf(String::isNotBlank) ?: guess_title.ifBlank { alt_title.ifBlank { "Unknown title" } }
+        val displayFilename get() = filename?.takeIf(String::isNotBlank) ?: if (season != null && episode != null) {
+            "$displayTitle · S$season E$episode"
+        } else displayTitle
     }
 
     @Serializable private data class Listing(val files: List<File> = emptyList())
@@ -176,8 +180,8 @@ object ServerMediaLibrary {
     private fun asEpisode(file: File, tmdbId: Long): Episode = Episode(
         id = virtualId("episode:${file.id}"), sourceId = 0, seriesId = "server:$tmdbId", episodeId = file.id,
         season = file.season ?: 1, episodeNumber = file.episode ?: 1,
-        title = file.episode_title?.takeIf(String::isNotBlank) ?: file.displayTitle,
-        plot = file.overview, durationSeconds = null, stillUrl = null, streamUrl = playUrl(file).orEmpty(),
+        title = file.episode_title?.takeIf(String::isNotBlank) ?: "Episode ${file.episode ?: 1}",
+        plot = null, durationSeconds = null, stillUrl = null, streamUrl = playUrl(file).orEmpty(),
     )
 
     private fun virtualId(key: String): Long {

@@ -84,16 +84,18 @@ fun SourcesPanel(provider: List<SourceRow>, torrentRoute: String?, torrents: Lis
     }
     val usable = { r: SourceRow -> if (mode == SourceMode.WATCH) r.play != null else r.download != null }
     Column(modifier) {
-        Group("Your playlists" + (playlist?.let { " · $it" } ?: ""), if (provider.none(usable) && library.none(usable)) providerNone else null)
-        // Many versions (languages, regions): the first few, then the rest on request.
-        var all by remember { mutableStateOf(false) }
-        val shown = provider.filter(usable)
-        (if (all || shown.size <= 4) shown else shown.take(3)).forEach { r -> SourceLine(r, busy == r, mode) { act(r) } }
-        if (!all && shown.size > 4) ShowAllLine("Show all ${shown.size} versions") { all = true }
         val owned = library.filter(usable)
         if (owned.isNotEmpty()) {
             Group("Your library", null)
             owned.forEach { r -> SourceLine(r, busy == r, mode) { act(r) } }
+        }
+        val shown = provider.filter(usable)
+        if (shown.isNotEmpty() || owned.isEmpty()) {
+            Group("Your playlists" + (playlist?.let { " · $it" } ?: ""), providerNone.takeIf { shown.isEmpty() })
+            // Many versions (languages, regions): the first few, then the rest on request.
+            var all by remember { mutableStateOf(false) }
+            (if (all || shown.size <= 4) shown else shown.take(3)).forEach { r -> SourceLine(r, busy == r, mode) { act(r) } }
+            if (!all && shown.size > 4) ShowAllLine("Show all ${shown.size} versions") { all = true }
         }
         Group("Prowlarr" + (torrentRoute?.let { " · through $it" } ?: ""),
             if (torrentRoute == null && !app.opentv.account.CoreDirectory.checked.collectAsState().value) "Looking for your jaskTV server on this network…"

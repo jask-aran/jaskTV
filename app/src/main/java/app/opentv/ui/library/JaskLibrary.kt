@@ -1,97 +1,112 @@
 package app.opentv.ui.library
 
-import app.opentv.ui.jaskFocusRing
-import app.opentv.ui.jaskFocusLift
+import android.text.format.Formatter
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
-import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
-import app.opentv.ui.LayoutClass
-import app.opentv.ui.LocalLayoutClass
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyGridScope
+import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Sort
-import androidx.compose.material3.*
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import app.opentv.R
+import app.opentv.account.ServerMediaLibrary
 import app.opentv.data.model.Channel
 import app.opentv.data.model.Movie
 import app.opentv.data.model.Series
-import app.opentv.account.ServerMediaLibrary
-import app.opentv.ui.LocalJaskContentPadding
+import app.opentv.ui.JaskAmbientFrom
+import app.opentv.ui.JaskGlassCircle
+import app.opentv.ui.JaskGlassSurface
 import app.opentv.ui.JaskMenu
 import app.opentv.ui.JaskMenuItem
+import app.opentv.ui.JaskPageTopEffect
+import app.opentv.ui.LayoutClass
+import app.opentv.ui.LocalJaskContentPadding
 import app.opentv.ui.LocalJaskFilterRequest
-import app.opentv.ui.VodViewModel
+import app.opentv.ui.LocalLayoutClass
+import app.opentv.ui.jaskFocusEntry
+import app.opentv.ui.jaskFocusLift
+import app.opentv.ui.jaskFocusRing
+import app.opentv.ui.jaskShelf
+import app.opentv.ui.jaskShelfItem
+import app.opentv.ui.jaskWheelScroll
+import app.opentv.ui.rememberJaskShelfFocus
+import app.opentv.ui.settings.JaskPill
 import app.opentv.ui.vod.JaskPosterCard
+import app.opentv.ui.vod.JaskSectionTitle
+import app.opentv.ui.vod.PosterFacts
 import coil.compose.AsyncImage
 import kotlinx.coroutines.launch
 
-internal enum class LibraryType(val label: String) { ALL("All"), MOVIES("Movies"), SHOWS("TV") }
+private enum class LibraryType(val label: String) {
+    FILMS("Movies"), SHOWS("TV shows"), ALL("All");
+
+    fun allows(isMovie: Boolean) = this == ALL || (this == FILMS) == isMovie
+}
+
 private enum class ContinueSort(val label: String) { RECENT("Last watched"), NEW("New episodes first"), LEFT("Least time left") }
 private enum class WatchlistSort(val label: String) { TITLE("A–Z"), NEWEST("Newest"), RATING("Rating") }
-private enum class OwnedSort(val label: String) { RECENT("Recently added"), TITLE("A–Z") }
+private enum class OwnedSort(val label: String) { RECENT("Recently added"), TITLE("A–Z"), YEAR("Year") }
 
-private const val CONTINUE_LIMIT = 4
-private const val WATCHLIST_LIMIT = 5
-
-/**
- * Touch Library: Continue watching (anything you're part-way through, or the next episode of a show
- * you're following, whether or not it's on the Watchlist), then the Watchlist. Each section has its
- * own type switch and sort inline with its heading and shows a few entries until expanded. Tapping
- * opens the media page, never the player. Downloads are their own page (the header's Downloads button, on every tab);
- * Watched history is one collapsed line at the end.
- */
 @Composable
 internal fun JaskLibrary(
-    query: String, @Suppress("UNUSED_PARAMETER") vodViewModel: VodViewModel,
-    onPlayChannel: (Channel) -> Unit, onOpenMovie: (Movie) -> Unit, onOpenSeries: (Series) -> Unit,
+    query: String,
+    onPlayChannel: (Channel) -> Unit,
+    onOpenMovie: (Movie) -> Unit,
+    onOpenSeries: (Series) -> Unit,
     onResume: (String, String, String) -> Unit,
 ) {
     val vm: LibraryViewModel = viewModel()
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val activity by vm.activity.collectAsState()
     val watchlist by vm.watchlist.collectAsState()
     val serverFiles by ServerMediaLibrary.files.collectAsState()
     LaunchedEffect(Unit) { ServerMediaLibrary.refresh() }
     var classic by rememberSaveable { mutableStateOf(false) }
-    var resumeType by rememberSaveable { mutableStateOf(LibraryType.ALL) }
-    var resumeSort by rememberSaveable { mutableStateOf(ContinueSort.RECENT) }
-    var resumeAll by rememberSaveable { mutableStateOf(false) }
-    var listType by rememberSaveable { mutableStateOf(LibraryType.ALL) }
-    var listSort by rememberSaveable { mutableStateOf(WatchlistSort.TITLE) }
-    var listAll by rememberSaveable { mutableStateOf(false) }
-    var history by rememberSaveable { mutableStateOf(false) }
-    var ownedType by rememberSaveable { mutableStateOf(LibraryType.ALL) }
-    var ownedSort by rememberSaveable { mutableStateOf(OwnedSort.RECENT) }
-    val padding = LocalJaskContentPadding.current
+    val gridState = rememberLazyGridState()
 
     if (classic) {
         BackHandler { classic = false }
-        Column(Modifier.fillMaxSize().padding(padding)) {
-            // The same header as Live TV's sub-pages (Local stations): a glass back pill, then a large heading.
+        Column(Modifier.fillMaxSize().padding(LocalJaskContentPadding.current)) {
             Column(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 12.dp)) {
-                app.opentv.ui.settings.JaskPill("‹ " + stringResource(R.string.nav_saved_simple)) { classic = false }
+                JaskPill("‹ " + stringResource(R.string.nav_saved_simple)) { classic = false }
                 Spacer(Modifier.height(18.dp))
                 Text(stringResource(R.string.jask_library_classic),
                     color = Color.White, style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
@@ -103,264 +118,342 @@ internal fun JaskLibrary(
         return
     }
 
+    JaskAmbientFrom(activity.continueWatching.firstOrNull()?.let { it.wideArt ?: it.poster } ?: watchlist.firstOrNull()?.poster)
+    JaskLibraryContent(
+        query = query,
+        activity = activity,
+        watchlist = watchlist,
+        serverFiles = serverFiles,
+        onOpenActivity = { item ->
+            scope.launch {
+                item.movieId?.let { vm.movieRow(it)?.let(onOpenMovie) }
+                item.seriesRowId?.let { vm.seriesRow(it)?.let(onOpenSeries) }
+            }
+        },
+        onWatched = { vm.markWatched(it) },
+        onRemove = { vm.forget(it) },
+        onOpenMovie = onOpenMovie,
+        onOpenSeries = onOpenSeries,
+        onPlayUnidentified = { file ->
+            val url = ServerMediaLibrary.playUrl(file)
+            if (url == null) Toast.makeText(context, "Your jaskTV server isn't reachable", Toast.LENGTH_SHORT).show()
+            else onResume("server:${file.id}", url, file.displayTitle)
+        },
+        onOpenClassic = { classic = true },
+        gridState = gridState,
+    )
+}
+
+/** The shelves, personal titles and unidentified files scroll together in one grid. */
+@Composable
+internal fun JaskLibraryContent(
+    query: String,
+    activity: LibraryViewModel.LibraryActivity,
+    watchlist: List<LibraryViewModel.WatchItem>,
+    serverFiles: List<ServerMediaLibrary.File>,
+    onOpenActivity: (LibraryViewModel.Activity) -> Unit,
+    onWatched: (LibraryViewModel.Activity) -> Unit,
+    onRemove: (LibraryViewModel.Activity) -> Unit,
+    onOpenMovie: (Movie) -> Unit,
+    onOpenSeries: (Series) -> Unit,
+    onPlayUnidentified: (ServerMediaLibrary.File) -> Unit,
+    onOpenClassic: () -> Unit,
+    gridState: LazyGridState = rememberLazyGridState(),
+) {
+    var resumeType by rememberSaveable { mutableStateOf(LibraryType.ALL) }
+    var resumeSort by rememberSaveable { mutableStateOf(ContinueSort.RECENT) }
+    var watchType by rememberSaveable { mutableStateOf(LibraryType.ALL) }
+    var watchSort by rememberSaveable { mutableStateOf(WatchlistSort.TITLE) }
+    var ownedType by rememberSaveable { mutableStateOf(LibraryType.ALL) }
+    var ownedSort by rememberSaveable { mutableStateOf(OwnedSort.RECENT) }
+    var history by rememberSaveable { mutableStateOf(false) }
+
+    BackHandler(ownedType != LibraryType.ALL) { ownedType = LibraryType.ALL }
+    JaskPageTopEffect(gridState) { gridState.animateScrollToItem(0) }
+
     val needle = query.trim()
-    fun matches(text: String) = needle.isEmpty() || text.contains(needle, ignoreCase = true)
-    fun LibraryType.allows(isMovie: Boolean) = this == LibraryType.ALL || (this == LibraryType.MOVIES) == isMovie
-    val resume = activity.continueWatching.filter { resumeType.allows(it.isMovie) && matches(it.searchText) }.let { list ->
-        when (resumeSort) {
-            ContinueSort.RECENT -> list
-            ContinueSort.NEW -> list.sortedByDescending { it.newEpisode } // stable: keeps last-watched order within each group
-            ContinueSort.LEFT -> list.sortedBy { it.remainingMinutes ?: Int.MAX_VALUE }
-        }
-    }
-    val saved = watchlist.filter { listType.allows(it.movie != null) && matches(it.title) }.let { list ->
-        when (listSort) {
-            WatchlistSort.TITLE -> list.sortedBy { it.title.lowercase() }
-            WatchlistSort.NEWEST -> list.sortedWith(compareByDescending<LibraryViewModel.WatchItem> { it.year ?: 0 }.thenBy { it.title.lowercase() })
-            WatchlistSort.RATING -> list.sortedWith(compareByDescending<LibraryViewModel.WatchItem> { it.rating ?: 0.0 }.thenBy { it.title.lowercase() })
-        }
-    }
-    val watched = activity.watched.filter { matches(it.searchText) }
-    val owned = remember(serverFiles) {
-        (ServerMediaLibrary.titles(serverFiles, movie = true) + ServerMediaLibrary.titles(serverFiles, movie = false))
-            .filter { it.tmdbId != null }
-    }.filter { (ownedType == LibraryType.ALL || (ownedType == LibraryType.MOVIES) == it.isMovie) && matches(it.title) }
-        .let { list -> when (ownedSort) {
-            OwnedSort.RECENT -> list.sortedByDescending { it.added }
-            OwnedSort.TITLE -> list.sortedBy { it.title.lowercase() }
-        } }
-    val unknownType = when (ownedType) { LibraryType.ALL -> null; LibraryType.MOVIES -> true; LibraryType.SHOWS -> false }
-    val unidentified = remember(serverFiles) { ServerMediaLibrary.unmatched(serverFiles) }
-        .filter { unknownType == null || it.isMovie == unknownType }
-        .filter { matches(it.displayTitle) }
-        .let { list -> when (ownedSort) {
-            OwnedSort.RECENT -> list.sortedByDescending { it.added }
-            OwnedSort.TITLE -> list.sortedBy { it.displayTitle.lowercase() }
-        } }
-    app.opentv.ui.JaskAmbientFrom(activity.continueWatching.firstOrNull()?.let { it.wideArt ?: it.poster } ?: watchlist.firstOrNull()?.poster)
-
-    fun open(item: LibraryViewModel.Activity) = scope.launch {
-        item.movieId?.let { id -> vm.movieRow(id)?.let(onOpenMovie) }
-        item.seriesRowId?.let { id -> vm.seriesRow(id)?.let(onOpenSeries) }
-    }
-
-    val resumeLabel = stringResource(R.string.vod_continue_watching)
-    val watchlistLabel = stringResource(R.string.jask_watchlist)
     val searching = needle.isNotEmpty()
-    val noMatches = stringResource(R.string.jask_no_matches, needle)
-    // Rows are at least 340dp: one column on phones, two or more on tablets and desktops. The
-    // collapsed sections show whole rows (6 cards in 3 columns rather than 4 with one left over).
-    val side = if (LocalLayoutClass.current == LayoutClass.PHONE) 16.dp else 28.dp
-    val columns = ((LocalConfiguration.current.screenWidthDp - 2 * side.value + 12) / (340 + 12)).toInt().coerceAtLeast(1)
-    fun whole(limit: Int) = if (columns == 1) limit else ((limit + columns - 1) / columns) * columns
-    val continueLimit = whole(CONTINUE_LIMIT); val watchlistLimit = whole(WATCHLIST_LIMIT)
+    fun matches(text: String) = text.contains(needle, ignoreCase = true)
+    val resume = remember(activity.continueWatching, needle, resumeType, resumeSort) {
+        val entries = activity.continueWatching.filter { resumeType.allows(it.isMovie) && matches(it.searchText) }
+        when (resumeSort) {
+            ContinueSort.RECENT -> entries
+            ContinueSort.NEW -> entries.sortedByDescending { it.newEpisode }
+            ContinueSort.LEFT -> entries.sortedBy { it.remainingMinutes ?: Int.MAX_VALUE }
+        }
+    }
+    val saved = remember(watchlist, needle, watchType, watchSort) {
+        val entries = watchlist.filter { watchType.allows(it.movie != null) && matches(it.title) }
+        when (watchSort) {
+            WatchlistSort.TITLE -> entries.sortedBy { it.title.lowercase() }
+            WatchlistSort.NEWEST -> entries.sortedWith(compareByDescending<LibraryViewModel.WatchItem> { it.year ?: Int.MIN_VALUE }
+                .thenBy { it.title.lowercase() })
+            WatchlistSort.RATING -> entries.sortedWith(compareByDescending<LibraryViewModel.WatchItem> { it.rating ?: 0.0 }
+                .thenBy { it.title.lowercase() })
+        }
+    }
+    val watched = remember(activity.watched, needle) { activity.watched.filter { matches(it.searchText) } }
+    val titles = remember(serverFiles) {
+        val identified = serverFiles.filter(ServerMediaLibrary.File::identified)
+        ServerMediaLibrary.titles(identified, movie = true) + ServerMediaLibrary.titles(identified, movie = false)
+    }
+    val owned = remember(titles, needle, ownedType, ownedSort) {
+        val entries = titles.filter { ownedType.allows(it.isMovie) && matches(it.title) }
+        when (ownedSort) {
+            OwnedSort.RECENT -> entries.sortedByDescending { it.added }
+            OwnedSort.TITLE -> entries.sortedBy { it.title.lowercase() }
+            OwnedSort.YEAR -> entries.sortedWith(compareByDescending<ServerMediaLibrary.Title> { it.year ?: Int.MIN_VALUE }
+                .thenBy { it.title.lowercase() })
+        }
+    }
+    val unidentified = remember(serverFiles, needle, ownedType, ownedSort) {
+        val entries = ServerMediaLibrary.unmatched(serverFiles).filter {
+            ownedType.allows(it.isMovie) && (matches(it.displayFilename) || matches(it.displayTitle))
+        }
+        when (ownedSort) {
+            OwnedSort.RECENT -> entries
+            OwnedSort.TITLE -> entries.sortedBy { it.displayFilename.lowercase() }
+            OwnedSort.YEAR -> entries.sortedWith(compareByDescending<ServerMediaLibrary.File> { it.guess_year ?: Int.MIN_VALUE }
+                .thenBy { it.displayFilename.lowercase() })
+        }
+    }
+    val layout = LocalLayoutClass.current
+    val width = LocalConfiguration.current.screenWidthDp
+    val columns = when (layout) {
+        LayoutClass.PHONE -> 3
+        LayoutClass.TABLET -> if (width >= 1000) 6 else 5
+        LayoutClass.TV -> if (width >= 1100) 7 else 6
+    }
+    val padding = LocalJaskContentPadding.current
+    val side = if (layout == LayoutClass.PHONE) 16.dp else 28.dp
+
     LazyVerticalGrid(
-        columns = GridCells.Adaptive(150.dp),
-        modifier = Modifier.fillMaxSize(),
+        columns = GridCells.Fixed(columns),
+        state = gridState,
+        modifier = Modifier.fillMaxSize().jaskWheelScroll(gridState),
         contentPadding = PaddingValues(start = side, end = side,
-            top = padding.calculateTopPadding() + 4.dp, bottom = padding.calculateBottomPadding() + 8.dp),
-        horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp),
+            top = padding.calculateTopPadding() + 6.dp, bottom = padding.calculateBottomPadding() + 12.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        sectionHeader("h-resume", resumeLabel, resumeType, { resumeType = it; resumeAll = false },
-            ContinueSort.entries.map { it.label }, resumeSort.ordinal) { resumeSort = ContinueSort.entries[it] }
-        if (resume.isEmpty()) note("n-resume", if (searching) noMatches else "Nothing in progress.")
-        val shownResume = if (resumeAll || searching) resume else resume.take(continueLimit)
-        items(shownResume, key = { "r-" + it.mediaKey }, span = { GridItemSpan(maxLineSpan) }) { item ->
-            ContinueCard(item, onOpen = { open(item) }, onWatched = { vm.markWatched(item) }, onRemove = { vm.forget(item) })
+        item(key = "title", span = { GridItemSpan(maxLineSpan) }) {
+            Text(stringResource(R.string.nav_saved_simple), color = Color.White, style = MaterialTheme.typography.headlineMedium,
+                fontWeight = FontWeight.Bold)
         }
-        if (!searching) expander("x-resume", resume.size, continueLimit, resumeAll) { resumeAll = it }
-
-        sectionHeader("h-watchlist", watchlistLabel, listType, { listType = it; listAll = false },
-            WatchlistSort.entries.map { it.label }, listSort.ordinal) { listSort = WatchlistSort.entries[it] }
-        if (saved.isEmpty()) note("n-watchlist", if (searching) noMatches else "Tap ☆ on any movie or show to save it here.")
-        val shownSaved = if (listAll || searching) saved else saved.take(watchlistLimit)
-        items(shownSaved, key = { "w-" + it.key }, span = { GridItemSpan(maxLineSpan) }) { entry ->
-            WatchRow(entry) { entry.movie?.let(onOpenMovie); entry.series?.let(onOpenSeries) }
+        if (activity.continueWatching.isNotEmpty() && (!searching || resume.isNotEmpty())) {
+            item(key = "continue", span = { GridItemSpan(maxLineSpan) }) {
+                val title = stringResource(R.string.vod_continue_watching)
+                val options = shelfOptions(resumeType, { resumeType = it }, ContinueSort.entries.map { it.label }, resumeSort.ordinal) {
+                    resumeSort = ContinueSort.entries[it]
+                }
+                LibraryShelf(title, resume, { it.mediaKey }, if (layout == LayoutClass.PHONE) 172.dp else 202.dp,
+                    options, entryShelf = true) { item ->
+                    ContinueCard(item, onOpen = { onOpenActivity(item) }, onWatched = { onWatched(item) }, onRemove = { onRemove(item) })
+                }
+            }
         }
-        if (!searching) expander("x-watchlist", saved.size, watchlistLimit, listAll) { listAll = it }
+        if (watchlist.isNotEmpty() && (!searching || saved.isNotEmpty())) {
+            item(key = "watchlist", span = { GridItemSpan(maxLineSpan) }) {
+                val title = stringResource(R.string.jask_watchlist)
+                val options = shelfOptions(watchType, { watchType = it }, WatchlistSort.entries.map { it.label }, watchSort.ordinal) {
+                    watchSort = WatchlistSort.entries[it]
+                }
+                LibraryShelf(title, saved, { it.key }, if (layout == LayoutClass.TABLET) 106.dp else 92.dp,
+                    options, entryShelf = resume.isEmpty()) { entry ->
+                    JaskPosterCard(entry.title, entry.poster, entry.facts, subtitle = entry.year?.toString().orEmpty(),
+                        focusKey = "watchlist:${entry.key}") {
+                        entry.movie?.let(onOpenMovie)
+                        entry.series?.let(onOpenSeries)
+                    }
+                }
+            }
+        }
 
-        sectionHeader("h-owned", "Your library · ${owned.size}", ownedType, { ownedType = it },
-            OwnedSort.entries.map { it.label }, ownedSort.ordinal) { ownedSort = OwnedSort.entries[it] }
-        if (owned.isEmpty()) note("n-owned", when {
-            searching -> noMatches
-            serverFiles.isEmpty() -> "Add personal folders and scan them from your jaskTV server."
-            else -> "No identified films or shows yet."
-        })
-        items(owned, key = { "server-${it.key}" }) { entry ->
-            JaskPosterCard(entry.title, entry.poster, app.opentv.ui.vod.PosterFacts(extra = listOf("Yours"))) {
+        item(key = "owned-controls", span = { GridItemSpan(maxLineSpan) }) {
+            LibraryControls(ownedType, { ownedType = it }, ownedSort, { ownedSort = it }, entry = resume.isEmpty() && saved.isEmpty())
+        }
+        if (owned.isEmpty() && unidentified.isEmpty()) {
+            item(key = "owned-empty", span = { GridItemSpan(maxLineSpan) }) {
+                val message = when {
+                    searching -> stringResource(R.string.jask_no_matches, needle)
+                    serverFiles.isEmpty() -> "Add folders on your jaskTV server to see them here."
+                    ownedType == LibraryType.FILMS -> "No films in your library."
+                    ownedType == LibraryType.SHOWS -> "No shows in your library."
+                    else -> "No identified films or shows."
+                }
+                Text(message, color = Color(0xFFBDBDBD), style = MaterialTheme.typography.bodyMedium)
+            }
+        }
+        items(owned, key = { if (it.isMovie) "film:${it.key}" else "show:${it.key}" }) { entry ->
+            JaskPosterCard(entry.title, entry.poster, PosterFacts(), subtitle = ownedSubtitle(entry),
+                focusKey = if (entry.isMovie) "owned-film:${entry.key}" else "owned-show:${entry.key}") {
                 if (entry.isMovie) ServerMediaLibrary.movie(entry)?.let(onOpenMovie)
                 else ServerMediaLibrary.series(entry)?.let(onOpenSeries)
             }
         }
 
         if (unidentified.isNotEmpty()) {
-            item(key = "h-unidentified", span = { GridItemSpan(maxLineSpan) }) {
-                Text("Not identified · ${unidentified.size}", style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold, color = Color(0xFFF4F4F4), modifier = Modifier.padding(top = 14.dp))
+            item(key = "unidentified-title", span = { GridItemSpan(maxLineSpan) }) {
+                Box(Modifier.padding(top = 8.dp)) { JaskSectionTitle("Not identified") }
             }
-            items(unidentified, key = { "unmatched-${it.id}" }) { file ->
-                JaskPosterCard(file.displayTitle, file.poster, app.opentv.ui.vod.PosterFacts(extra = listOf("Yours", "Not identified"))) {
-                    ServerMediaLibrary.playUrl(file)?.let { url -> onResume("server:${file.id}", url, file.displayTitle) }
-                }
+            items(unidentified, key = { "unidentified:${it.id}" }, span = { GridItemSpan(maxLineSpan) }) { file ->
+                UnidentifiedFileRow(file) { onPlayUnidentified(file) }
             }
         }
 
         if (watched.isNotEmpty()) {
-            item(key = "h-watched", span = { GridItemSpan(maxLineSpan) }) {
-                Row(Modifier.jaskFocusLift(1.02f).fillMaxWidth().padding(top = 14.dp).clip(RoundedCornerShape(8.dp)).clickable { history = !history }
-                    .padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text("Watched history", style = MaterialTheme.typography.titleSmall, color = Color(0xFFBDBDBD), modifier = Modifier.weight(1f))
-                    Text(if (history) "Hide" else "${watched.size} ›", style = MaterialTheme.typography.labelLarge, color = Color(0xFF9E9E9E))
+            item(key = "history-title", span = { GridItemSpan(maxLineSpan) }) {
+                Row(Modifier.jaskFocusLift(1.02f).fillMaxWidth().clip(RoundedCornerShape(8.dp))
+                    .clickable { history = !history }.padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text("Watched history", style = MaterialTheme.typography.titleSmall, color = Color(0xFFD0D0D0), modifier = Modifier.weight(1f))
+                    Text(if (history) "Hide" else "${watched.size} ›", style = MaterialTheme.typography.labelLarge, color = Color(0xFFB8B8B8))
                 }
             }
-            if (history || searching) item(key = "watched", span = { GridItemSpan(maxLineSpan) }) {
-                @OptIn(ExperimentalLayoutApi::class)
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp), maxItemsInEachRow = 4) {
-                    watched.take(24).forEach { item ->
-                        Box(Modifier.weight(1f)) {
-                            JaskPosterCard(item.title, item.poster ?: item.wideArt, listOfNotNull(item.episodeCode, "✓")) { open(item) }
-                        }
-                    }
-                    repeat((4 - watched.take(24).size % 4) % 4) { Spacer(Modifier.weight(1f)) }
-                }
+            if (history || searching) items(watched.take(24), key = { "history:${it.mediaKey}" }) { item ->
+                JaskPosterCard(item.title, item.poster ?: item.wideArt, PosterFacts(extra = listOfNotNull(item.episodeCode, "✓")),
+                    focusKey = "watched:${item.mediaKey}") { onOpenActivity(item) }
             }
         }
         item(key = "classic", span = { GridItemSpan(maxLineSpan) }) {
-            TextButton(onClick = { classic = true }, modifier = Modifier.jaskFocusRing()) { Text(stringResource(R.string.jask_library_classic), color = Color(0xFF8A8A8A)) }
-        }
-    }
-}
-
-/** Section title with its type switch and sort on the same line. */
-private fun LazyGridScope.sectionHeader(key: String, title: String, type: LibraryType, onType: (LibraryType) -> Unit,
-    sorts: List<String>, sort: Int, onSort: (Int) -> Unit) {
-    item(key = key, span = { GridItemSpan(maxLineSpan) }) {
-        Row(Modifier.fillMaxWidth().padding(top = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, color = Color(0xFFF4F4F4),
-                maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-            TypeSwitch(type, onType)
-            var open by remember { mutableStateOf(false) }
-            Spacer(Modifier.width(8.dp))
-            Box {
-                app.opentv.ui.JaskGlassCircle(Icons.AutoMirrored.Filled.Sort, "Sort: ${sorts[sort]}", size = 34.dp) { open = true }
-                JaskMenu(open, { open = false }, sorts.mapIndexed { i, label -> JaskMenuItem(label, checked = i == sort) { onSort(i) } })
+            TextButton(onClick = onOpenClassic, modifier = Modifier.jaskFocusRing()) {
+                Text(stringResource(R.string.jask_library_classic), color = Color(0xFFB8B8B8))
             }
         }
     }
 }
 
-/** Compact All / Movies / TV switch on glass, selection styled like the tab rail. */
+private fun shelfOptions(type: LibraryType, onType: (LibraryType) -> Unit, sorts: List<String>, sort: Int,
+    onSort: (Int) -> Unit): List<JaskMenuItem> = buildList {
+    LibraryType.entries.forEach { value -> add(JaskMenuItem(value.label, checked = value == type) { onType(value) }) }
+    sorts.forEachIndexed { index, label ->
+        add(JaskMenuItem(label, checked = index == sort, divider = index == 0) { onSort(index) })
+    }
+}
+
 @Composable
-internal fun TypeSwitch(type: LibraryType, onType: (LibraryType) -> Unit) {
-    app.opentv.ui.JaskGlassSurface(Modifier.height(34.dp), RoundedCornerShape(50), showFocus = true) {
-        Row(Modifier.fillMaxHeight().padding(3.dp), verticalAlignment = Alignment.CenterVertically) {
-            LibraryType.entries.forEach { t ->
-                val selected = t == type
-                Box(Modifier.fillMaxHeight().jaskFocusLift(1.06f).clip(RoundedCornerShape(50)).background(if (selected) Color(0x38FFFFFF) else Color.Transparent)
-                    .clickable { onType(t) }.padding(horizontal = 11.dp), contentAlignment = Alignment.Center) {
-                    Text(t.label, color = if (selected) Color.White else Color(0xFFB8B8B8), style = MaterialTheme.typography.labelMedium,
-                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal)
+private fun <T> LibraryShelf(title: String, entries: List<T>, entryKey: (T) -> String, cardWidth: Dp, options: List<JaskMenuItem>,
+    entryShelf: Boolean, card: @Composable (T) -> Unit) {
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+            JaskSectionTitle(title)
+            var showOptions by remember { mutableStateOf(false) }
+            Box {
+                JaskGlassCircle(Icons.Filled.Tune, "$title options", size = 34.dp) { showOptions = true }
+                JaskMenu(showOptions, { showOptions = false }, options)
+            }
+        }
+        if (entries.isEmpty()) {
+            Text("No titles in this view.", color = Color(0xFFBDBDBD), style = MaterialTheme.typography.bodySmall)
+        } else {
+            val state = rememberLazyListState()
+            val focus = rememberJaskShelfFocus(state)
+            LazyRow(Modifier.fillMaxWidth().jaskShelf(focus), state = state,
+                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 6.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                itemsIndexed(entries, key = { _, entry -> entryKey(entry) }) { index, entry ->
+                    val entryFocus = if (entryShelf && index == 0) Modifier.jaskFocusEntry() else Modifier
+                    Box(Modifier.width(cardWidth).then(entryFocus).jaskShelfItem(focus, index)) { card(entry) }
                 }
             }
         }
     }
 }
 
-private fun LazyGridScope.note(key: String, text: String) {
-    item(key = key, span = { GridItemSpan(maxLineSpan) }) {
-        Text(text, color = Color(0xFF9E9E9E), style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(vertical = 4.dp))
+@Composable
+private fun LibraryControls(type: LibraryType, onType: (LibraryType) -> Unit, sort: OwnedSort, onSort: (OwnedSort) -> Unit, entry: Boolean) {
+    Column(Modifier.fillMaxWidth().padding(top = 2.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        JaskSectionTitle("Your library")
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+            val pill = RoundedCornerShape(50)
+            JaskGlassSurface(Modifier.height(40.dp), pill) {
+                Row(Modifier.fillMaxHeight().padding(3.dp).selectableGroup(), verticalAlignment = Alignment.CenterVertically) {
+                    LibraryType.entries.forEach { value ->
+                        val selected = value == type
+                        val entryFocus = if (entry && selected) Modifier.jaskFocusEntry() else Modifier
+                        Box(Modifier.fillMaxHeight().then(entryFocus).jaskFocusLift(1.05f, key = "library-type:${value.name}").clip(pill)
+                            .background(if (selected) Color.White.copy(alpha = .20f) else Color.Transparent)
+                            .selectable(selected = selected, role = Role.Tab, onClick = { onType(value) }).padding(horizontal = 12.dp),
+                            contentAlignment = Alignment.Center) {
+                            Text(value.label, color = if (selected) Color.White else Color(0xFFC8C8C8),
+                                style = MaterialTheme.typography.labelLarge, fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                maxLines = 1)
+                        }
+                    }
+                }
+            }
+            Spacer(Modifier.width(8.dp))
+            var showSort by remember { mutableStateOf(false) }
+            Box {
+                JaskGlassSurface(Modifier.height(40.dp).jaskFocusLift(1.04f, key = "library-sort"), pill) {
+                    Row(Modifier.fillMaxHeight().clickable { showSort = true }.padding(horizontal = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Icon(Icons.AutoMirrored.Filled.Sort, "Sort", Modifier.size(16.dp), tint = Color.White)
+                        Text(sort.label, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelLarge)
+                    }
+                }
+                JaskMenu(showSort, { showSort = false }, OwnedSort.entries.map { value ->
+                    JaskMenuItem(value.label, checked = value == sort) { onSort(value) }
+                })
+            }
+        }
     }
 }
 
-private fun LazyGridScope.expander(key: String, total: Int, limit: Int, expanded: Boolean, onChange: (Boolean) -> Unit) {
-    if (total <= limit) return
-    item(key = key, span = { GridItemSpan(maxLineSpan) }) {
-        Text(if (expanded) "Show less" else "Show all $total", color = Color(0xFFD8D8D8), style = MaterialTheme.typography.labelLarge,
-            modifier = Modifier.jaskFocusLift(1.04f).clip(RoundedCornerShape(8.dp)).clickable { onChange(!expanded) }.padding(vertical = 6.dp, horizontal = 2.dp))
+private fun ownedSubtitle(title: ServerMediaLibrary.Title): String {
+    val episodes = if (title.isMovie) null else title.files.mapNotNull { file ->
+        val season = file.season ?: return@mapNotNull null
+        val episode = file.episode ?: return@mapNotNull null
+        season to episode
+    }.distinct().size
+    return listOfNotNull(title.year?.toString(), episodes?.let { if (it == 1) "1 episode" else "$it episodes" }).joinToString(" · ")
+}
+
+@Composable
+private fun UnidentifiedFileRow(file: ServerMediaLibrary.File, onPlay: () -> Unit) {
+    val context = LocalContext.current
+    Row(Modifier.fillMaxWidth().jaskFocusLift(1.02f, key = "library-file:${file.id}")
+        .clip(RoundedCornerShape(10.dp)).background(Color.White.copy(alpha = .06f)).clickable(onClick = onPlay)
+        .heightIn(min = 44.dp).padding(horizontal = 10.dp, vertical = 6.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+        Icon(Icons.Filled.PlayArrow, "Play", Modifier.size(20.dp), tint = Color.White)
+        Text(file.displayFilename, modifier = Modifier.weight(1f), color = Color(0xFFF6F3EF),
+            style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        if (file.size > 0) Text(Formatter.formatShortFileSize(context, file.size), color = Color(0xFFBDBDBD),
+            style = MaterialTheme.typography.labelMedium, maxLines = 1)
     }
 }
 
-/**
- * One title you're currently watching: cover art, then the still of the episode it thinks you're
- * up to (a movie's backdrop), then the title, where you are, the same facts as the grids, and
- * progress. Tapping opens the media page. Long-press: mark watched or remove.
- */
-@OptIn(ExperimentalFoundationApi::class)
+/** The landscape Continue watching card. Hold opens the watched and remove actions. */
 @Composable
 internal fun ContinueCard(item: LibraryViewModel.Activity, onOpen: () -> Unit, onWatched: () -> Unit, onRemove: () -> Unit) {
     var menu by remember { mutableStateOf(false) }
     val removeLabel = stringResource(R.string.jask_remove_from_continue)
-    Row(Modifier.fillMaxWidth().height(104.dp).clip(RoundedCornerShape(12.dp)).background(Color(0xFF1E1C1B))
+    val shape = RoundedCornerShape(10.dp)
+    Box(Modifier.fillMaxWidth().jaskFocusLift(1.04f, key = "continue:${item.mediaKey}")
+        .aspectRatio(16f / 9f).clip(shape).background(Color(0xFF282522))
         .combinedClickable(onClick = onOpen, onLongClick = { menu = true })) {
-        app.opentv.ui.vod.PosterArt(item.poster ?: item.wideArt, item.facts.copy(rating = null, status = null, network = null),
-            Modifier.fillMaxHeight().aspectRatio(2f / 3f), androidx.compose.ui.graphics.RectangleShape, compact = true, inset = true)
-        Box(Modifier.fillMaxHeight().aspectRatio(1.3f).background(Color(0xFF282522))) {
-            AsyncImage(item.wideArt ?: item.poster, null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
-            when {
-                item.newEpisode -> Badge("NEW EPISODE", Color(0xFFF2F2F2), Color.Black)
-                item.upNext -> Badge("UP NEXT", Color.Black.copy(alpha = 0.6f), Color.White)
-            }
-            JaskMenu(menu, { menu = false }, listOf(
-                JaskMenuItem("Mark as watched") { onWatched() },
-                JaskMenuItem(removeLabel) { onRemove() }))
+        AsyncImage(item.wideArt ?: item.poster, null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+        Box(Modifier.matchParentSize().background(Brush.verticalGradient(0.2f to Color.Transparent, 1f to Color.Black.copy(alpha = .94f))))
+        val remaining = item.remainingMinutes?.let { if (it >= 60) "${it / 60}h ${it % 60}m left" else "${it}m left" }
+        val status = when {
+            item.newEpisode -> "New episode"
+            item.upNext -> "Up next"
+            else -> remaining
         }
-        Column(Modifier.weight(1f).fillMaxHeight().padding(start = 10.dp, end = 10.dp, top = 8.dp, bottom = 8.dp)) {
-            Text(item.title, color = Color(0xFFF6F3EF), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold,
+        Column(Modifier.align(Alignment.BottomStart).padding(start = 10.dp, end = 10.dp, bottom = 9.dp)) {
+            Text(item.title, color = Color.White, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold,
                 maxLines = 1, overflow = TextOverflow.Ellipsis)
-            if (item.episodeCode != null) {
-                Text(buildString { append(item.episodeCode); item.episodeName?.let { append("  "); append(it) } },
-                    color = Color(0xFFD6D6D6), style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            }
-            Spacer(Modifier.height(4.dp))
-            // One plain line, as on the Watchlist: shows "Network · Running", movies "year · language" and the score
-            // (shows leave the score out: the card is narrow and the network and status matter more there).
-            if (item.facts.noSource) app.opentv.ui.vod.UnavailableMark()
-            else app.opentv.ui.vod.JaskFactsLine(item.chips, item.facts.rating.takeIf { item.isMovie }, item.facts.ratingSource, small = true)
-            Spacer(Modifier.weight(1f))
-            val status = when {
-                item.remainingMinutes != null -> item.remainingMinutes.let { if (it >= 60) "${it / 60}h ${it % 60}m left" else "${it}m left" }
-                item.newEpisode -> "New episode"
-                item.upNext -> "Up next"
-                else -> null
-            }
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(listOfNotNull(status, item.seasonProgress).joinToString(" · "), color = Color(0xFFA8A8A8),
-                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp), maxLines = 1, overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f))
-                if (item.progress >= 0.01f) Text("${(item.progress * 100).toInt()}%", color = Color(0xFFA8A8A8),
-                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp))
-            }
-            Spacer(Modifier.height(4.dp))
-            Box(Modifier.fillMaxWidth().height(3.dp).clip(RoundedCornerShape(2.dp)).background(Color.White.copy(alpha = 0.16f))) {
-                Box(Modifier.fillMaxHeight().fillMaxWidth(item.progress).background(Color(0xFFF2F2F2)))
-            }
-        }
-    }
-}
-
-@Composable
-private fun BoxScope.Badge(text: String, background: Color, color: Color) {
-    Text(text, color = color, style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp, letterSpacing = 0.6.sp), fontWeight = FontWeight.Bold,
-        modifier = Modifier.align(Alignment.TopStart).padding(5.dp).clip(RoundedCornerShape(4.dp)).background(background)
-            .padding(horizontal = 5.dp, vertical = 2.dp))
-}
-
-/** Watchlist entry: poster, title, the grid facts and the description, so you can choose from it directly. */
-@Composable
-private fun WatchRow(entry: LibraryViewModel.WatchItem, onOpen: () -> Unit) {
-    Row(Modifier.fillMaxWidth().jaskFocusLift(1.03f).height(126.dp).clip(RoundedCornerShape(12.dp)).background(Color(0xFF1E1C1B)).clickable(onClick = onOpen)) {
-        app.opentv.ui.vod.PosterArt(entry.poster, entry.facts.copy(rating = null, status = null, network = null),
-            Modifier.fillMaxHeight().aspectRatio(2f / 3f), androidx.compose.ui.graphics.RectangleShape, compact = true, inset = true)
-        Column(Modifier.weight(1f).padding(horizontal = 12.dp, vertical = 9.dp)) {
-            Text(entry.title, color = Color(0xFFF6F3EF), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold,
+            val subtitle = listOfNotNull(item.episodeCode, item.episodeName, status).joinToString(" · ")
+            if (subtitle.isNotEmpty()) Text(subtitle, color = Color(0xFFD8D8D8), style = MaterialTheme.typography.labelSmall,
                 maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Spacer(Modifier.height(4.dp))
-            app.opentv.ui.vod.JaskFactsLine(entry.chips, entry.facts.rating, entry.facts.ratingSource)
-            if (entry.facts.noSource) { Spacer(Modifier.height(5.dp)); app.opentv.ui.vod.UnavailableMark() }
-            entry.overview?.takeIf(String::isNotBlank)?.let {
-                Spacer(Modifier.height(6.dp))
-                Text(it, color = Color(0xFFB0B0B0), style = MaterialTheme.typography.bodySmall, maxLines = 3, overflow = TextOverflow.Ellipsis)
+        }
+        if (item.progress > 0f) {
+            Box(Modifier.align(Alignment.BottomStart).fillMaxWidth().height(3.dp).background(Color.White.copy(alpha = .24f))) {
+                Box(Modifier.fillMaxHeight().fillMaxWidth(item.progress.coerceIn(0f, 1f)).background(Color.White))
             }
         }
+        JaskMenu(menu, { menu = false }, listOf(
+            JaskMenuItem("Mark as watched", onClick = onWatched),
+            JaskMenuItem(removeLabel, onClick = onRemove),
+        ))
     }
 }

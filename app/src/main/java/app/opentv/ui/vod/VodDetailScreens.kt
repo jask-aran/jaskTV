@@ -199,8 +199,10 @@ fun MovieDetailScreen(
         val title = cleanShowTitle(m.name)
         // Played with that title (onPlay would title the player with the provider's name, year included).
         val playFilm = { v: Movie ->
-            val owned = ownedFiles.firstOrNull { it.id == selectedOwnedId }
-            onPlayUrl("movie:${v.id}", owned?.let(ServerMediaLibrary::playUrl) ?: v.streamUrl, title)
+            val owned = ownedFiles.firstOrNull { it.id == selectedOwnedId } ?: ownedFiles.firstOrNull().takeUnless { choseVersion }
+            val url = owned?.let(ServerMediaLibrary::playUrl) ?: v.streamUrl
+            if (url.isBlank()) android.widget.Toast.makeText(context, "Your jaskTV server isn't reachable", android.widget.Toast.LENGTH_SHORT).show()
+            else onPlayUrl("movie:${v.id}", url, title)
         }
         val tint = rememberArtworkTint(m.backdropUrl ?: m.posterUrl)
         var progress by remember(m.id) { mutableStateOf<Float?>(null) }
@@ -349,7 +351,7 @@ fun MovieDetailScreen(
                     choseVersion = true
                 } else selectVersion(index - ownedFiles.size)
             }) { sourceSheet = false }
-            // Sources: every copy (your playlists, then Prowlarr's torrents through a core), to watch or to download.
+            // Sources: personal files first, then playlists and Prowlarr releases.
             sourcesMode?.let { mode ->
                 SourcesSheet(title, null, mode, null, { sourcesMode = null }) {
                         LaunchedEffect(m.id, torrentRoute) {
@@ -372,7 +374,7 @@ fun MovieDetailScreen(
                                     play = { selectedOwnedId = null; choseVersion = true; selectVersion(i); onPlayUrl("movie:${m.id}", v.streamUrl, title); true },
                                     download = { viewModel.downloadProvider(template.copy(sourceUrl = v.streamUrl, tag = v.sourceTag)) }) },
                             library = ownedFiles.mapIndexed { index, file ->
-                                SourceRow("Your library", android.text.format.Formatter.formatShortFileSize(context, file.size),
+                                SourceRow(file.filename ?: "Stored copy", android.text.format.Formatter.formatShortFileSize(context, file.size),
                                     recommended = if (index == 0) "Recommended: stored on your home server" else null,
                                     play = { val url = ServerMediaLibrary.playUrl(file) ?: return@SourceRow false
                                         selectedOwnedId = file.id; choseVersion = true; onPlayUrl("movie:${m.id}", url, title); true },
@@ -449,6 +451,7 @@ fun SeriesDetailScreen(
         suspend fun watched(v: Series) = runCatching { viewModel.seriesPositions(v).first().isNotEmpty() }.getOrDefault(false)
         val loaded = when {
             asked == null -> null
+            ServerMediaLibrary.isLibrarySeries(asked) -> asked
             watched(asked) -> asked
             else -> all.firstOrNull { it.id != asked.id && watched(it) }?.let { viewModel.withCanonicalShow(it) }
                 ?: if (englishFirst(rawName) == 2) all.filter { englishFirst(it.name) < 2 }.minByOrNull { englishFirst(it.name) }
@@ -468,6 +471,7 @@ fun SeriesDetailScreen(
     val episodes by episodesFlow.collectAsState(initial = emptyList())
 
     if (s == null) { LoadingDetail(); return }
+    val librarySeries = ServerMediaLibrary.isLibrarySeries(s)
 
     if (LocalLayoutClass.current == app.opentv.ui.LayoutClass.TV) LaunchedEffect(s.id) {
         delay(60)
@@ -504,7 +508,10 @@ fun SeriesDetailScreen(
         }
         fun play(ep: app.opentv.data.model.Episode) {
             val owned = ownedShowFiles.firstOrNull { it.season == ep.season && it.episode == ep.episodeNumber }
-            onPlayEpisode("ep:${ep.id}", owned?.let(ServerMediaLibrary::playUrl) ?: ep.streamUrl, episodeTitle(ep))
+            val url = if (librarySeries) owned?.let(ServerMediaLibrary::playUrl).orEmpty()
+                else owned?.let(ServerMediaLibrary::playUrl) ?: ep.streamUrl
+            if (url.isBlank()) android.widget.Toast.makeText(context, "Your jaskTV server isn't reachable", android.widget.Toast.LENGTH_SHORT).show()
+            else onPlayEpisode("ep:${ep.id}", url, episodeTitle(ep))
         }
         app.opentv.ui.JaskAmbientFrom(s.backdropUrl ?: s.posterUrl)
         val details = rememberTitleDetails(movie = false, tmdbId = showTmdb)
@@ -514,6 +521,7 @@ fun SeriesDetailScreen(
         // Saveable: the season you opened is still open when you come back from playing one of its episodes.
         var chosenSeason by androidx.compose.runtime.saveable.rememberSaveable(s.id) { mutableStateOf<Int?>(null) }
         val shownSeason = chosenSeason?.takeIf { it in seasons } ?: next?.first?.season ?: seasonOrder.firstOrNull()
+        val expandedSeason = if (librarySeries) shownSeason else chosenSeason
         val summaries = remember(seasons, positions, seasonPosters) {
             seasonOrder.map { n ->
                 val eps = seasons[n].orEmpty()
@@ -804,15 +812,24 @@ fun SeriesDetailScreen(
                     }
                 }
                 if (shownSeason != null && !(downloadedOnly && !wideHero)) {
-                    // Phone: season posters, closed; tapping one opens its episodes (Play already knows where you're up to).
+                    // Phone opens the current season of a library show so the available episodes are visible.
                     if (!wideHero) item(key = "seasons") {
                         Column(Modifier.padding(top = 10.dp)) {
-                            Box(Modifier.padding(start = jaskSide(), bottom = 6.dp)) { JaskSectionTitle(if (summaries.size == 1) "1 season" else "${summaries.size} seasons") }
-                            JaskSeasonStrip(summaries, chosenSeason ?: -1, s.posterUrl) { chosenSeason = if (chosenSeason == it) null else it }
+                            Box(Modifier.padding(start = jaskSide(), bottom = 6.dp)) {
+                                JaskSectionTitle(when {
+                                    librarySeries -> "Episodes in your library"
+                                    summaries.size == 1 -> "1 season"
+                                    else -> "${summaries.size} seasons"
+                                })
+                            }
+                            JaskSeasonStrip(summaries, expandedSeason ?: -1, s.posterUrl) {
+                                chosenSeason = if (!librarySeries && chosenSeason == it) null else it
+                            }
                         }
                     }
                     val episodeCell: @Composable (Episode, Modifier, Boolean) -> Unit = { raw, mod, cell ->
                         val ep = seasonMeta[raw.episodeNumber]?.let { t -> raw.copy(stillUrl = raw.stillUrl ?: t.still,
+                            title = if (librarySeries && raw.title == "Episode ${raw.episodeNumber}") t.name ?: raw.title else raw.title,
                             plot = raw.plot?.takeIf(String::isNotBlank) ?: t.overview,
                             durationSeconds = raw.durationSeconds?.takeIf { it > 0 } ?: t.runtimeMinutes?.let { it * 60 }) } ?: raw
                         JaskEpisodeRow(ep, s.name, byKey["ep:${ep.id}"], isNext = next?.first?.id == ep.id, onPlay = { play(ep) }, modifier = mod, cell = cell,
@@ -827,6 +844,7 @@ fun SeriesDetailScreen(
                             Row(Modifier.fillMaxWidth().padding(start = jaskSide(), end = jaskSide(), top = 12.dp), horizontalArrangement = Arrangement.spacedBy(24.dp)) {
                                 if (summaries.size > 1) JaskSeasonList(summaries, shownSeason, s.posterUrl, Modifier.width(240.dp)) { chosenSeason = it }
                                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    if (librarySeries) JaskSectionTitle("Episodes in your library")
                                     if (summaries.size == 1) Text("${summaries.first().episodes} episodes", color = Color.White,
                                         style = MaterialTheme.typography.titleSmall)
                                     seasons[shownSeason].orEmpty().filter { !downloadedOnly || "ep:${it.id}" in savedKeys }.chunked(2).forEach { pair ->
@@ -838,7 +856,7 @@ fun SeriesDetailScreen(
                                 }
                             }
                         }
-                    } else if (chosenSeason != null) items(seasons[shownSeason].orEmpty(), key = { it.id }) { ep -> episodeCell(ep, Modifier, false) }
+                    } else if (expandedSeason != null) items(seasons[shownSeason].orEmpty(), key = { it.id }) { ep -> episodeCell(ep, Modifier, false) }
                 }
                 if (details != null) {
                     item(key = "cast") { JaskCastRow(details.cast, details.crew, castBack?.takeIf { it.startsWith("cast|") }?.substringAfter('|'), { castBack = it?.let { k -> "cast|$k" } }) { p -> onOpenPersonId(p.id, p.name) } }
