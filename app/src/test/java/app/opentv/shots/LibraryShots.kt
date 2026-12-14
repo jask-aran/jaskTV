@@ -184,7 +184,7 @@ private class LibraryFixture(val art: FixtureArt) {
 }
 
 /** Local poster and landscape art. The title seeds the palette and shapes, so the same card looks the same in every render. */
-private class FixtureArt(cache: File) {
+internal class FixtureArt(cache: File) {
     private val directory = File(cache, "library-fixture-art").apply { mkdirs() }
     private val palettes = listOf(
         intArrayOf(0xff142133.toInt(), 0xff356a8d.toInt(), 0xffdbc395.toInt()),

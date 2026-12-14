@@ -45,6 +45,12 @@ object ServerMediaLibrary {
         val manual: Boolean = false,
         val added: Long = 0,
         val filename: String? = null,
+        /** From TMDB's details on the server: genres and score, and an episode's own name, still and synopsis. */
+        val genres: List<String> = emptyList(),
+        val rating: Double? = null,
+        val ep_title: String? = null,
+        val still: String? = null,
+        val ep_overview: String? = null,
     ) {
         val isMovie get() = kind == "movie"
         val isEpisode get() = kind == "episode"
@@ -69,6 +75,8 @@ object ServerMediaLibrary {
         val overview: String?,
         val added: Long,
         val files: List<File>,
+        val genres: List<String> = emptyList(),
+        val rating: Double? = null,
     )
 
     private val json = Json { ignoreUnknownKeys = true }
@@ -120,7 +128,8 @@ object ServerMediaLibrary {
         }.map { (key, copies) ->
             val newest = copies.maxByOrNull { it.added } ?: copies.first()
             Title(key, movie, newest.tmdb, newest.displayTitle, newest.year ?: newest.guess_year, newest.poster,
-                newest.backdrop, newest.overview, copies.maxOf { it.added }, copies.sortedByDescending { it.added })
+                newest.backdrop, newest.overview, copies.maxOf { it.added }, copies.sortedByDescending { it.added },
+                newest.genres, newest.rating)
         }.sortedByDescending { it.added }
     }
 

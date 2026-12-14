@@ -345,7 +345,10 @@ internal fun JaskChromeFrame(
                 JaskMenu(accountOpen, { accountOpen = false }, accountMenu)
             }
             if (wide) JaskBottomBar(current, onSelect, query, onQuery, searchEnabled, searching, { searching = it },
-                downToPage.then(navFade).onFocusChanged { chromeFocus.barHasFocus = it.hasFocus }.align(Alignment.TopCenter).statusBarsPadding().padding(top = 7.dp).widthIn(max = 460.dp))
+                downToPage.then(navFade).onFocusChanged { chromeFocus.barHasFocus = it.hasFocus }.align(Alignment.TopCenter).statusBarsPadding().padding(top = 7.dp)
+                    // Centred between the wordmark and the header's buttons: at most 460dp, less on a narrow tablet (at 720dp
+                    // a full-width bar ran over both), keeping about 176dp clear on each side.
+                    .widthIn(max = minOf(460, androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp - 2 * 176).coerceAtLeast(300).dp))
             else JaskBottomBar(current, onSelect, query, onQuery, searchEnabled, searching, { searching = it },
                 navFade.align(Alignment.BottomCenter).windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime))
                     .padding(horizontal = 16.dp, vertical = 12.dp))

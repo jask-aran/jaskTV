@@ -14,6 +14,13 @@ object ShotList {
         Shot("mytv-phone", Device.PHONE) { MyTvPrototype(384) },
         Shot("mytv-phone-empty", Device.PHONE) { MyTvPrototype(384, empty = true) },
         Shot("mytv-tablet", Device.TABLET) { MyTvPrototype(1280) },
+        Shot("filter-phone", Device.PHONE) { BrowseFilterPrototype(app.opentv.ui.SharedHave.SERVER) },
+        Shot("filter-phone-genre", Device.PHONE) { BrowseFilterPrototype(app.opentv.ui.SharedHave.SERVER, "Drama") },
+        Shot("filter-tablet", Device.TABLET) { BrowseFilterPrototype(app.opentv.ui.SharedHave.SERVER) },
+        Shot("filter-tv", Device.TV) { BrowseFilterPrototype(app.opentv.ui.SharedHave.SERVER) },
+        Shot("filter-tv-focus", Device.TV, keys = listOf(android.view.KeyEvent.KEYCODE_DPAD_DOWN, android.view.KeyEvent.KEYCODE_DPAD_DOWN, android.view.KeyEvent.KEYCODE_DPAD_RIGHT)) {
+            BrowseFilterPrototype(app.opentv.ui.SharedHave.SERVER)
+        },
         Shot("library-phone", Device.PHONE) { LibraryPrototype() },
         Shot("library-tablet", Device.TABLET) { LibraryPrototype() },
         Shot("library-tv", Device.TV) { LibraryPrototype() },
