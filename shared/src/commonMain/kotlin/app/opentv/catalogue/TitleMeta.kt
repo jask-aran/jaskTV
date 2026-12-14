@@ -1,6 +1,5 @@
 package app.opentv.catalogue
 
-import app.opentv.account.CoreDirectory
 import app.opentv.core.AppSettings
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -50,7 +49,12 @@ data class PersonDetails(val id: Int, val name: String, val photo: String?, val 
  * account's keys and keeps it for every device), else TMDB and OMDb directly with this device's keys. Answers are
  * also kept in memory for this run, so going back to a page costs nothing.
  */
-class TitleMeta(private val http: OkHttpClient, private val settings: AppSettings) {
+/**
+ * [metaCore] finds a jaskTV core that answers "meta" (its base URL and secret), so a device without its own TMDB key
+ * still gets details; the desktop passes none and uses its own key.
+ */
+class TitleMeta(private val http: OkHttpClient, private val settings: AppSettings,
+    private val metaCore: () -> Pair<String, String>? = { null }) {
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
     private val memo = object : LinkedHashMap<String, Any?>(64, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Any?>?) = size > 120
@@ -144,8 +148,8 @@ class TitleMeta(private val http: OkHttpClient, private val settings: AppSetting
 
     /** From a core with "meta", or null (none answering, or it couldn't get it). */
     private fun core(path: String): String? {
-        val core = CoreDirectory.endpoint("meta") ?: return null
-        val request = Request.Builder().url("${core.base}/$path").header("Authorization", "Bearer ${core.secret}").build()
+        val (base, secret) = metaCore() ?: return null
+        val request = Request.Builder().url("$base/$path").header("Authorization", "Bearer $secret").build()
         return runCatching { http.newCall(request).execute().use { if (it.isSuccessful) it.body?.string() else null } }.getOrNull()
     }
 

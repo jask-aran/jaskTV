@@ -58,7 +58,7 @@ object ServerMedia {
                 val owned = group.sortedWith(compareBy({ it.season ?: 0 }, { it.episode ?: 0 })).map {
                     OwnedFile(if (show) "S${it.season ?: 1} E${it.episode ?: 0}" else (it.filename ?: "File"), it.season, it.episode, url(it), it.id, it.epTitle, it.still, it.epOverview, it.intro, it.credits)
                 }
-                Title("own-$key", f.title ?: f.guess_title, f.poster, f.backdrop, f.year, f.rating, f.overview, isShow = show, files = owned, genres = f.genres) to group.maxOf { it.added }
+                Title("own-$key", f.title ?: f.guess_title, f.poster, f.backdrop, f.year, f.rating, f.overview, isShow = show, tmdbId = f.tmdb?.toInt(), files = owned, genres = f.genres) to group.maxOf { it.added }
             }.sortedByDescending { it.second }
     }
 }

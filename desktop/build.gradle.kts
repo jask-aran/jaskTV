@@ -47,6 +47,8 @@ compose.desktop {
             packageName = "jaskTV"
             // DMG requires a major version >= 1; the Android app's 0.1.0 is not valid here.
             packageVersion = "1.0.0"
+            windows { iconFile.set(project.file("icons/jasktv.ico")) }
+            linux { iconFile.set(project.file("src/main/resources/jasktv.png")) }
 
             // Copied into the packaged app's `resources` directory, so a portable build carries
             // its own libmpv instead of depending on an installed mpv.

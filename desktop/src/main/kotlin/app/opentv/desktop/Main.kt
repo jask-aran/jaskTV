@@ -6,6 +6,9 @@
 package app.opentv.desktop
 
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Density
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
@@ -17,13 +20,24 @@ import androidx.compose.ui.window.rememberWindowState
 
 fun main() = application {
     val window = rememberWindowState(width = 1440.dp, height = 900.dp)
+    // No Windows title bar: the app's own surface reaches the top, with its window buttons drawn on it (WindowFrame).
     Window(
         onCloseRequest = ::exitApplication,
         title = "jaskTV",
+        // The taskbar's icon: the Android launcher's "TV" (the installed exe's is icons/jasktv.ico).
+        icon = @Suppress("DEPRECATION") androidx.compose.ui.res.painterResource("jasktv.png"),
         state = window,
+        undecorated = true,
     ) {
+        System.getenv("JASKTV_FRAMES")?.let { path -> FrameLog(java.io.File(path), System.getProperty("skiko.renderApi") ?: "default") }
         var playing by remember { mutableStateOf<Playing?>(null) }
         val fullscreen = window.placement == WindowPlacement.Fullscreen
+        // Laid out for a window about 1500dp wide; a wider one scales everything up (to 1.4×), so a maximised window on a
+        // 1440p screen at 100% reads at the size the layout was drawn for, not as small cards in a sea of space.
+        BoxWithConstraints(Modifier.fillMaxSize()) {
+        val base = LocalDensity.current
+        val scale = (maxWidth.value / 1500f).coerceIn(1f, 1.4f)
+        CompositionLocalProvider(LocalDensity provides Density(base.density * scale, base.fontScale)) {
         Box(Modifier.fillMaxSize()) {
             JaskDesktopApp(onPlay = { playing = it })
             playing?.let { p ->
@@ -36,6 +50,36 @@ fun main() = application {
                         PlaybackEnded.count++
                     }
                 }
+            }
+            // Over the player too, but not in fullscreen.
+            if (!fullscreen) WindowFrame(window, onClose = ::exitApplication)
+        }
+        }
+        }
+    }
+}
+
+/**
+ * Diagnostics, only with JASKTV_FRAMES=<file>: every 5 s appends the renderer and the gaps between frames (median,
+ * 95th percentile, worst, and how many ran over 20 ms). The waves ask for a frame every vsync, so long gaps are
+ * frames that took too long to draw.
+ */
+@Composable
+private fun FrameLog(file: java.io.File, renderer: String) {
+    LaunchedEffect(Unit) {
+        val gaps = ArrayList<Long>()
+        var last = 0L
+        var since = 0L
+        while (true) withFrameNanos { now ->
+            if (last != 0L) gaps += (now - last) / 1000
+            last = now
+            if (since == 0L) since = now
+            if (now - since > 5_000_000_000L && gaps.isNotEmpty()) {
+                val sorted = gaps.sorted()
+                fun ms(us: Long) = "%.1f".format(us / 1000.0)
+                file.appendText("$renderer frames=${sorted.size} p50=${ms(sorted[sorted.size / 2])} p95=${ms(sorted[sorted.size * 95 / 100])} " +
+                    "max=${ms(sorted.last())} over20=${sorted.count { it > 20_000 }}\n")
+                gaps.clear(); since = now
             }
         }
     }

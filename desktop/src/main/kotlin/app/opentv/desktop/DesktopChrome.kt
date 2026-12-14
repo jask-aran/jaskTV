@@ -41,6 +41,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import androidx.compose.ui.graphics.nativeCanvas
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -53,12 +56,34 @@ private val GlassRim = Brush.verticalGradient(listOf(Color.White.copy(alpha = .3
 fun Modifier.desktopGlass(shape: Shape = RoundedCornerShape(50)): Modifier =
     clip(shape).background(GlassFill).background(GlassSheen).border(1.dp, GlassRim, shape)
 
-/** Space above every page's content (the sidebar is beside it, not over it). */
-val HeaderSpace: Dp = 20.dp
+/** Space above every page's content: clear of the window buttons at the top right. */
+val HeaderSpace: Dp = 40.dp
 
-/** The sidebar's width, and its gap to the window's edges. */
+/** The sidebar's width, and its gap to the window's edges. Pages run on under it and start at [PageStart]. */
 val SidebarWidth: Dp = 236.dp
 val SidebarGap: Dp = 12.dp
+val PageStart: Dp = SidebarGap + SidebarWidth
+
+/** Diagnostics: JASKTV_NO_GLASS=1 draws the sidebar without its blur. */
+private val NoGlass = System.getenv("JASKTV_NO_GLASS") != null
+
+/**
+ * Frosted glass: blurs whatever is already drawn under this element (Skia's backdrop filter on a saved layer), then
+ * its own content draws on top. Works because the page and the sidebar draw into the same canvas.
+ */
+fun Modifier.backdropBlur(radius: Dp, corner: Dp): Modifier = if (NoGlass) this else drawWithContent {
+    val sigma = radius.toPx() / 2f
+    drawIntoCanvas { canvas ->
+        val n = canvas.nativeCanvas
+        val count = n.save()
+        n.clipRRect(org.jetbrains.skia.RRect.makeXYWH(0f, 0f, size.width, size.height, corner.toPx()), true)
+        n.saveLayer(org.jetbrains.skia.Canvas.SaveLayerRec(org.jetbrains.skia.Rect.makeWH(size.width, size.height), null,
+            org.jetbrains.skia.ImageFilter.makeBlur(sigma, sigma, org.jetbrains.skia.FilterTileMode.CLAMP), null,
+            org.jetbrains.skia.Canvas.SaveLayerFlags()))
+        n.restoreToCount(count)
+    }
+    drawContent()
+}
 
 /** A glass circle button with a hover lift, like the phone's JaskGlassCircle. */
 @Composable
@@ -79,7 +104,11 @@ fun GlassCircle(icon: ImageVector, label: String, size: Dp = 46.dp, onClick: () 
 @Composable
 fun DesktopSidebar(current: Destination, onSelect: (Destination) -> Unit, query: String, onQuery: (String) -> Unit,
     searchFocus: FocusRequester, modifier: Modifier = Modifier) {
-    Column(modifier.width(SidebarWidth).fillMaxHeight().desktopGlass(RoundedCornerShape(24.dp)).padding(horizontal = 14.dp, vertical = 22.dp)) {
+    val shape = RoundedCornerShape(24.dp)
+    Column(modifier.width(SidebarWidth).fillMaxHeight().backdropBlur(48.dp, 24.dp).clip(shape)
+        .background(Color(0xFF18181A).copy(alpha = .42f))
+        .background(Brush.verticalGradient(listOf(Color.White.copy(alpha = .09f), Color.White.copy(alpha = .02f), Color.White.copy(alpha = .04f))))
+        .border(1.dp, GlassRim, shape).padding(horizontal = 14.dp, vertical = 22.dp)) {
         Box(Modifier.padding(start = 10.dp, bottom = 22.dp)) { Wordmark() }
         SearchField(current, query, onQuery, searchFocus)
         Spacer(Modifier.height(18.dp))

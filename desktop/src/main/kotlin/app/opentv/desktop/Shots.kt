@@ -43,6 +43,16 @@ fun main(args: Array<String>) {
             println("shot desktop-show")
         }
     }
+    if (only.isEmpty() || only.any { it in "desktop-title" }) {
+        // A catalogue film's title page (TMDB details: logo, facts, cast, More like this), drawn tall to show the sections.
+        val film = kotlinx.coroutines.runBlocking { DesktopCatalogue.movies() }.featured.firstOrNull()
+        ImageComposeScene(1440, 1800, Density(1f)) { JaskDesktopApp(onPlay = { }, start = Destination.MOVIES, startOpen = film) }.use { scene ->
+            var image = scene.render(0)
+            repeat(60) { Thread.sleep(100); Snapshot.sendApplyNotifications(); image = scene.render(it * 100_000_000L) }
+            File(dir, "desktop-title.png").writeBytes(image.encodeToData(EncodedImageFormat.PNG)!!.bytes)
+            println("shot desktop-title")
+        }
+    }
     if (only.isEmpty() || only.any { it in "desktop-player" }) {
         // The player with its controls showing; the video itself may be missing where libmpv isn't loaded.
         PinControls = true

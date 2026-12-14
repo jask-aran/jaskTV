@@ -66,6 +66,8 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.BlendMode
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -94,6 +96,8 @@ data class SharedMediaCard(
     val comingSoon: String? = null,
     /** On your jaskTV server: a small mark on the poster. */
     val owned: Boolean = false,
+    /** The title's logo art (TMDB): the hero shows it in place of the name when it loads. */
+    val logo: String? = null,
 )
 
 @Immutable
@@ -134,7 +138,7 @@ fun SharedMediaHomeScreen(
             columns = if (wide) GridCells.Adaptive(150.dp) else GridCells.Fixed(3),
             state = grid,
             modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 48.dp),
+            contentPadding = PaddingValues(start = 16.dp + LocalSharedPageStart.current, end = 16.dp, bottom = 48.dp),
             horizontalArrangement = Arrangement.spacedBy(10.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
@@ -161,7 +165,8 @@ fun LazyGridScope.sharedMediaHome(
 ) {
     if (home.featured.isNotEmpty()) {
         item(key = "home-featured", span = { GridItemSpan(maxLineSpan) }) {
-            SharedFeatured(home.featured, Modifier.homeBleed(16.dp), viewportHeight, wash, onOpen, onFeaturedChange, badges)
+            val start = LocalSharedPageStart.current
+            SharedFeatured(home.featured, Modifier.homeBleed(16.dp + start, 16.dp), viewportHeight, wash, onOpen, onFeaturedChange, badges)
         }
     } else {
         item(key = "home-top", span = { GridItemSpan(maxLineSpan) }) { headerSpace() }
@@ -205,8 +210,9 @@ private fun SharedHomeShelf(shelf: SharedMediaShelf, poster: HomePoster, onOpen:
     val state = rememberLazyListState(prefetchStrategy = prefetch)
     val tv = LocalLayoutClass.current == LayoutClass.TV
     val focus = rememberJaskShelfFocus(state)
-    val modifier = Modifier.homeBleed(16.dp).then(if (tv) Modifier.jaskSlot("home-shelf-${shelf.key}").jaskShelf(focus) else Modifier)
-    LazyRow(modifier, state = state, contentPadding = PaddingValues(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+    val start = LocalSharedPageStart.current
+    val modifier = Modifier.homeBleed(16.dp + start, 16.dp).then(if (tv) Modifier.jaskSlot("home-shelf-${shelf.key}").jaskShelf(focus) else Modifier)
+    LazyRow(modifier, state = state, contentPadding = PaddingValues(start = 16.dp + start, end = 16.dp), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
         itemsIndexed(shelf.items, key = { _, card -> "shelf-${shelf.key}-${card.key}" }) { index, card ->
             val entry = if (tv) Modifier.jaskShelfItem(focus, index) else Modifier
             if (shelf.style == SharedMediaShelfStyle.WIDE) {
@@ -219,11 +225,14 @@ private fun SharedHomeShelf(shelf: SharedMediaShelf, poster: HomePoster, onOpen:
 }
 
 /** Lets a full-span grid item ignore the grid's side padding. */
-fun Modifier.homeBleed(side: Dp): Modifier = layout { measurable, constraints ->
-    val extra = (side * 2).roundToPx()
-    val width = constraints.maxWidth + extra
+fun Modifier.homeBleed(side: Dp): Modifier = homeBleed(side, side)
+
+/** As [homeBleed], by different amounts each side (the desktop's page runs on under its sidebar). */
+fun Modifier.homeBleed(start: Dp, end: Dp): Modifier = layout { measurable, constraints ->
+    val (left, right) = start.roundToPx() to end.roundToPx()
+    val width = constraints.maxWidth + left + right
     val placeable = measurable.measure(constraints.copy(minWidth = width, maxWidth = width))
-    layout(constraints.maxWidth, placeable.height) { placeable.place(-extra / 2, 0) }
+    layout(constraints.maxWidth, placeable.height) { placeable.place(-left, 0) }
 }
 
 @OptIn(ExperimentalFoundationApi::class, androidx.compose.ui.ExperimentalComposeUiApi::class)
@@ -254,6 +263,7 @@ fun SharedFeatured(
         }
     }
     val height = LocalSharedHeroSize.current.let { (viewportHeight * it.fraction).coerceIn(it.min, it.max) }
+    val fadeOut = LocalSharedHeroSize.current.fadeOut
     val density = LocalDensity.current
     val heroPx = with(density) { height.toPx() }
     val tail = with(density) { 200.dp.toPx() }
@@ -273,12 +283,17 @@ fun SharedFeatured(
             val art = card.backdrop ?: card.poster
             Box(Modifier.fillMaxSize()) {
                 if (wide) {
-                    Box(Modifier.fillMaxSize().drawWithContent {
+                    Box(Modifier.fillMaxSize().then(if (fadeOut) Modifier.graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen) else Modifier)
+                        .drawWithContent {
                         drawContent()
                         val ink = wash()
                         val start = heroPx - 24.dp.toPx()
                         drawRect(Brush.verticalGradient(0f to ink.copy(alpha = 0f), .45f to ink.copy(alpha = .4f), 1f to ink,
                             startY = start, endY = size.height), topLeft = Offset(0f, start))
+                        // The art's foot fades out instead of ending in the wash, so a moving page (the desktop's waves)
+                        // shows no edge where the hero stops.
+                        if (fadeOut) drawRect(Brush.verticalGradient(0f to Color.Black, 1f to Color.Transparent, startY = start, endY = size.height),
+                            blendMode = BlendMode.DstIn)
                     }) {
                         JaskImage(art, null, Modifier.fillMaxSize().padding(top = HeroShift), ContentScale.Crop,
                             Alignment.TopCenter, size = JaskImageSize.HERO)
@@ -295,7 +310,8 @@ fun SharedFeatured(
                     })
                 }
                 Box(Modifier.fillMaxWidth().then(if (wide) Modifier.height(height) else Modifier.fillMaxHeight())
-                    .focusProperties { canFocus = false }.clickable { onOpen(card) })
+                    // No hover or press tint: over the whole artwork it reads as the hero dimming.
+                    .focusProperties { canFocus = false }.clickable(remember { MutableInteractionSource() }, null) { onOpen(card) })
             }
         }
         // Only the artwork slides. Text and controls keep their position, including d-pad focus.
@@ -303,7 +319,7 @@ fun SharedFeatured(
         LaunchedEffect(current.key) { textAlpha.snapTo(0f); textAlpha.animateTo(1f, tween(260)) }
         Box(Modifier.fillMaxWidth().then(if (wide) Modifier.height(height) else Modifier.fillMaxHeight())) {
             if (wide) {
-                Row(Modifier.align(Alignment.BottomStart).fillMaxWidth().padding(start = 44.dp, end = 44.dp, bottom = 36.dp),
+                Row(Modifier.align(Alignment.BottomStart).fillMaxWidth().padding(start = 44.dp + LocalSharedPageStart.current, end = 44.dp, bottom = 36.dp),
                     verticalAlignment = Alignment.Bottom) {
                     // The fade is read in composition (a few frames per page change): read only in a graphicsLayer or draw
                     // lambda, the desktop never redrew it after the first frame and the title stayed invisible.
@@ -339,7 +355,7 @@ fun SharedFeatured(
             }
         }
         if (titles.size > 1) Row(Modifier.align(if (wide) Alignment.BottomStart else Alignment.BottomCenter)
-            .padding(start = if (wide) 44.dp else 0.dp, bottom = if (wide) HeroOverlap + 14.dp else 4.dp),
+            .padding(start = if (wide) 44.dp + LocalSharedPageStart.current else 0.dp, bottom = if (wide) HeroOverlap + 14.dp else 4.dp),
             horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             repeat(titles.size) { page ->
                 val selected = page == pager.currentPage
@@ -353,9 +369,20 @@ fun SharedFeatured(
 @Composable
 private fun SharedHeroText(card: SharedMediaCard, center: Boolean, badges: HomeHeroBadges) {
     val alignment = if (center) TextAlign.Center else TextAlign.Start
-    Text(card.title, color = Color.White,
+    val name = @Composable { m: Modifier -> Text(card.title, color = Color.White,
         style = if (center) MaterialTheme.typography.headlineMedium else MaterialTheme.typography.displaySmall,
-        fontWeight = FontWeight.Bold, maxLines = 2, overflow = TextOverflow.Ellipsis, textAlign = alignment)
+        fontWeight = FontWeight.Bold, maxLines = 2, overflow = TextOverflow.Ellipsis, textAlign = alignment, modifier = m) }
+    var failed by remember(card.logo) { mutableStateOf(false) }
+    var shown by remember(card.logo) { mutableStateOf(false) }
+    if (card.logo == null || failed) name(Modifier)
+    else Box(Modifier.widthIn(max = if (center) 280.dp else 440.dp).fillMaxWidth().height(if (center) 88.dp else 130.dp),
+        contentAlignment = if (center) Alignment.BottomCenter else Alignment.BottomStart) {
+        // The name holds the logo's place until it has loaded.
+        if (!shown) name(Modifier)
+        JaskImage(card.logo, card.title, Modifier.matchParentSize(), ContentScale.Fit,
+            if (center) Alignment.BottomCenter else Alignment.BottomStart, alpha = if (shown) 1f else 0f,
+            onResult = { ok -> if (ok) shown = true else failed = true })
+    }
     Spacer(Modifier.height(if (center) 8.dp else 10.dp))
     badges(card, center)
     card.overview?.takeIf(String::isNotBlank)?.let {
@@ -467,5 +494,11 @@ private fun sharedQuality(rank: Int): String? = when {
 }
 
 /** The wide hero's height: a share of the viewport's, within bounds. The desktop asks for a shorter one than the TV's. */
-data class SharedHeroSize(val fraction: Float = .74f, val min: androidx.compose.ui.unit.Dp = 340.dp, val max: androidx.compose.ui.unit.Dp = 680.dp)
+data class SharedHeroSize(val fraction: Float = .74f, val min: Dp = 340.dp, val max: Dp = 680.dp, val fadeOut: Boolean = false)
 val LocalSharedHeroSize = androidx.compose.runtime.staticCompositionLocalOf { SharedHeroSize() }
+
+/**
+ * Where a wide page's content starts: 0 on TV and phone; the desktop's sidebar width, so the hero and shelves run
+ * on under its glass while text and the first poster start beside it.
+ */
+val LocalSharedPageStart = androidx.compose.runtime.staticCompositionLocalOf { 0.dp }

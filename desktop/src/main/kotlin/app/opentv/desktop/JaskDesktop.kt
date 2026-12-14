@@ -39,6 +39,7 @@ import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
@@ -107,8 +108,8 @@ fun JaskDesktopApp(onPlay: (Playing) -> Unit, start: Destination = Destination.M
     fun select(d: Destination) { destination = d; open = null; query = "" }
     CompositionLocalProvider(LocalLayoutClass provides LayoutClass.TABLET) {
     MaterialTheme(colorScheme = darkColorScheme(background = Canvas, surface = Color(0xFF1B1A19), primary = Ink, onPrimary = Canvas)) {
-        // Keys that work anywhere: Ctrl+1–4 tabs, Ctrl+F or / search, Esc back from a title.
-        Box(Modifier.fillMaxSize().background(Canvas).wavesBackground(art).onPreviewKeyEvent { k ->
+        // Keys that work anywhere: Ctrl+1–4 tabs, Ctrl+F search, Esc back from a title.
+        Box(Modifier.fillMaxSize().background(Canvas).onPreviewKeyEvent { k ->
             if (k.type != androidx.compose.ui.input.key.KeyEventType.KeyDown) return@onPreviewKeyEvent false
             val digit = listOf(Key.One, Key.Two, Key.Three, Key.Four).indexOf(k.key)
             when {
@@ -120,23 +121,22 @@ fun JaskDesktopApp(onPlay: (Playing) -> Unit, start: Destination = Destination.M
             }
         }) {
             val title = open
-            Row(Modifier.fillMaxSize()) {
-                DesktopSidebar(destination, ::select, query, { query = it; if (it.isNotEmpty()) open = null }, searchFocus,
-                    Modifier.padding(start = SidebarGap, top = SidebarGap, bottom = SidebarGap))
-                // Pages, a little shorter hero than the TV's (the desktop window is wider than it is tall).
-                Box(Modifier.weight(1f).fillMaxHeight()) {
-                    CompositionLocalProvider(app.opentv.ui.LocalSharedHeroSize provides app.opentv.ui.SharedHeroSize(.52f, 300.dp, 480.dp)) { when {
-                        title != null -> MediaPage(title, onArt = { art = it }, onPlay = onPlay)
-                        query.isNotBlank() -> SearchResults(query, onOpen = { open = it }, onArt = { art = it })
-                        destination == Destination.MOVIES -> HomeScreen("movies", { DesktopCatalogue.movies() }, { open = it }, { art = it }, startHave)
-                        destination == Destination.SHOWS -> HomeScreen("shows", { DesktopCatalogue.shows() }, { open = it }, { art = it }, startHave)
-                        destination == Destination.LIBRARY -> LibraryScreen(onOpen = { open = it }, onArt = { art = it })
-                        else -> Placeholder("Live TV comes next on desktop.")
-                    } }
-                    if (title != null) Box(Modifier.padding(start = 20.dp, top = 20.dp)) {
-                        TooltipArea("Back (Esc)") { GlassCircle(Icons.AutoMirrored.Filled.ArrowBack, "Back", onClick = { open = null }) }
-                    }
-                }
+            // The page fills the window and runs on under the sidebar's glass (its content starts at PageStart).
+            Box(Modifier.fillMaxSize().wavesBackground(art)) {
+                CompositionLocalProvider(app.opentv.ui.LocalSharedHeroSize provides app.opentv.ui.SharedHeroSize(.52f, 300.dp, 480.dp, fadeOut = true),
+                    app.opentv.ui.LocalSharedPageStart provides PageStart) { when {
+                    title != null -> key(title.key) { MediaPage(title, onArt = { art = it }, onPlay = onPlay, onOpen = { open = it }) }
+                    query.isNotBlank() -> SearchResults(query, onOpen = { open = it }, onArt = { art = it })
+                    destination == Destination.MOVIES -> HomeScreen("movies", { DesktopCatalogue.movies() }, { open = it }, { art = it }, startHave)
+                    destination == Destination.SHOWS -> HomeScreen("shows", { DesktopCatalogue.shows() }, { open = it }, { art = it }, startHave)
+                    destination == Destination.LIBRARY -> LibraryScreen(onOpen = { open = it }, onArt = { art = it })
+                    else -> Placeholder("Live TV comes next on desktop.")
+                } }
+            }
+            DesktopSidebar(destination, ::select, query, { query = it; if (it.isNotEmpty()) open = null }, searchFocus,
+                Modifier.padding(start = SidebarGap, top = SidebarGap, bottom = SidebarGap))
+            if (title != null) Box(Modifier.padding(start = PageStart + 20.dp, top = 20.dp)) {
+                TooltipArea("Back (Esc)") { GlassCircle(Icons.AutoMirrored.Filled.ArrowBack, "Back", onClick = { open = null }) }
             }
             LaunchedEffect(searchRequest) { if (searchRequest > 0) runCatching { searchFocus.requestFocus() } }
         }
@@ -156,10 +156,16 @@ private fun HomeScreen(key: String, load: suspend () -> Home, onOpen: (Title) ->
     var owned by remember(key) { mutableStateOf<List<Pair<Title, Long>>>(emptyList()) }
     LaunchedEffect(key) { owned = withContext(Dispatchers.IO) { ServerMedia.titles() }.filter { it.first.isShow == (key == "shows") } }
     val ownedKeys = remember(owned) { owned.map { ownKey(it.first.title, it.first.year) }.toSet() }
+    // The featured titles' logo art, fetched once each (TMDB details, which the title page then reuses).
+    var logos by remember(key) { mutableStateOf<Map<String, String>>(emptyMap()) }
+    LaunchedEffect(h) {
+        h.featured.forEach { f -> f.tmdbId?.let { id -> (if (f.isShow) DesktopGraph.titleMeta.show(id) else DesktopGraph.titleMeta.movie(id))?.logo }
+            ?.let { logos = logos + (f.key to it) } }
+    }
     val originals = remember(h, owned) { (h.featured + h.sections.flatMap { it.items } + h.all + owned.map { it.first }).associateBy { it.key } }
-    val shared = remember(h, ownedKeys) {
+    val shared = remember(h, ownedKeys, logos) {
         fun Title.shared() = SharedMediaCard(this.key, title, poster, backdrop, year, rating, overview, rank, network, networkLogo, status, quality,
-            owned = ownKey(title, year) in ownedKeys)
+            owned = ownKey(title, year) in ownedKeys, logo = logos[this.key])
         SharedMediaHome(
             featured = h.featured.map { it.shared() },
             sections = h.sections.map { section -> SharedMediaShelf(section.title.lowercase(), section.title,
@@ -193,7 +199,7 @@ private fun HomeScreen(key: String, load: suspend () -> Home, onOpen: (Title) ->
         return
     }
     LaunchedEffect(list.firstOrNull()?.key) { list.firstOrNull()?.let { onArt(it.backdrop ?: it.poster) } }
-    LazyVerticalGrid(GridCells.Adaptive(150.dp), Modifier.fillMaxSize(), contentPadding = PaddingValues(start = 24.dp, end = 24.dp, top = HeaderSpace + 8.dp, bottom = 48.dp),
+    LazyVerticalGrid(GridCells.Adaptive(150.dp), Modifier.fillMaxSize(), contentPadding = PaddingValues(start = PageStart + 24.dp, end = 24.dp, top = HeaderSpace + 8.dp, bottom = 48.dp),
         horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         bar()
         if (list.isEmpty()) item(span = { GridItemSpan(maxLineSpan) }) { SharedBrowseEmpty("Nothing here yet.") }
@@ -253,7 +259,7 @@ private fun SearchResults(query: String, onOpen: (Title) -> Unit, onArt: (String
     LaunchedEffect(query) { delay(200); hits = DesktopCatalogue.search(query.trim()); onArt(hits?.firstOrNull()?.backdrop) }
     val h = hits ?: return Loading()
     if (h.isEmpty()) return Placeholder("Nothing matches “$query”")
-    LazyVerticalGrid(GridCells.Adaptive(168.dp), Modifier.fillMaxSize(), contentPadding = PaddingValues(start = 40.dp, end = 40.dp, top = HeaderSpace + 8.dp, bottom = 40.dp),
+    LazyVerticalGrid(GridCells.Adaptive(168.dp), Modifier.fillMaxSize(), contentPadding = PaddingValues(start = PageStart + 40.dp, end = 40.dp, top = HeaderSpace + 8.dp, bottom = 40.dp),
         horizontalArrangement = Arrangement.spacedBy(18.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
         item(span = { GridItemSpan(maxLineSpan) }) { SectionTitle("Results for “$query”") }
         items(h, key = { it.key }) { PosterCard(it) { onOpen(it) } }
@@ -313,7 +319,7 @@ private fun LibraryScreen(onOpen: (Title) -> Unit, onArt: (String?) -> Unit) {
         ownedAdded.orEmpty().filter { (type == OwnType.ALL || it.first.isShow == (type == OwnType.SHOWS)) && (genre == null || genre in it.first.genres) }
             .map { (t, added) -> SharedSortable(t, t.title, t.year, t.rating, added) }.sortedFor(sort)
     }
-    LazyVerticalGrid(GridCells.Adaptive(168.dp), Modifier.fillMaxSize(), contentPadding = PaddingValues(start = 40.dp, end = 40.dp, top = HeaderSpace + 8.dp, bottom = 48.dp),
+    LazyVerticalGrid(GridCells.Adaptive(168.dp), Modifier.fillMaxSize(), contentPadding = PaddingValues(start = PageStart + 40.dp, end = 40.dp, top = HeaderSpace + 8.dp, bottom = 48.dp),
         horizontalArrangement = Arrangement.spacedBy(18.dp), verticalArrangement = Arrangement.spacedBy(22.dp)) {
         if (list.isNotEmpty()) {
             item(span = { GridItemSpan(maxLineSpan) }) { SectionTitle("Continue watching") }
@@ -370,8 +376,13 @@ object PlaybackEnded { var count by mutableStateOf(0) }
 // ---- Media page ---------------------------------------------------------------------------------
 
 @Composable
-private fun MediaPage(t: Title, onArt: (String?) -> Unit, onPlay: (Playing) -> Unit) {
-    LaunchedEffect(t.key) { onArt(t.backdrop ?: t.poster) }
+private fun MediaPage(t: Title, onArt: (String?) -> Unit, onPlay: (Playing) -> Unit, onOpen: (Title) -> Unit) {
+    val meta = DesktopGraph.titleMeta
+    // TMDB's details (logo, tagline, age rating, runtime, cast, More like this), as the phone's media page shows them.
+    var details by remember(t.key) { mutableStateOf(t.tmdbId?.let { meta.known(!t.isShow, it) }) }
+    LaunchedEffect(t.key) { t.tmdbId?.let { id -> (if (t.isShow) meta.show(id) else meta.movie(id))?.let { details = it } } }
+    val d = details
+    LaunchedEffect(t.key, d?.backdrop) { onArt(t.backdrop ?: d?.backdrop ?: t.poster) }
     var episodes by remember(t.key) { mutableStateOf<List<app.opentv.data.model.Episode>>(emptyList()) }
     var streamUrl by remember(t.key) { mutableStateOf<String?>(null) }
     // Where you are in your own files: the Play button picks up the last one you watched.
@@ -385,49 +396,59 @@ private fun MediaPage(t: Title, onArt: (String?) -> Unit, onPlay: (Playing) -> U
             t.seriesId?.let { id -> db.series().byId(id)?.let { s -> episodes = db.episodes().forSeries(s.sourceId, s.seriesId).sortedWith(compareBy({ it.season }, { it.episodeNumber })) } }
         }
     }
-    LazyVerticalGrid(GridCells.Adaptive(300.dp), Modifier.fillMaxSize(), contentPadding = PaddingValues(start = 40.dp, end = 40.dp, bottom = 48.dp),
+    // A show with nothing to play still shows its episodes, season by season, from TMDB.
+    val playable = episodes.isNotEmpty() || t.files.isNotEmpty()
+    var guideSeason by remember(t.key) { mutableStateOf(1) }
+    var guide by remember(t.key) { mutableStateOf<List<app.opentv.catalogue.EpisodeMeta>>(emptyList()) }
+    LaunchedEffect(t.key, guideSeason, playable) { if (t.isShow && !playable) t.tmdbId?.let { guide = meta.season(it, guideSeason) } }
+    val scope = rememberCoroutineScope()
+    val openRef: (app.opentv.catalogue.TitleRef) -> Unit = { ref -> scope.launch { onOpen(DesktopCatalogue.resolve(ref)) } }
+
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+    val heroHeight = (maxHeight * .74f).coerceIn(440.dp, 680.dp)
+    LazyVerticalGrid(GridCells.Adaptive(300.dp), Modifier.fillMaxSize(), contentPadding = PaddingValues(start = PageStart + 48.dp, end = 48.dp, bottom = 56.dp),
         horizontalArrangement = Arrangement.spacedBy(16.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
         item(span = { GridItemSpan(maxLineSpan) }) {
-            Box(Modifier.fillMaxWidth().height(460.dp)) {
-                AsyncImage((t.backdrop ?: t.poster)?.replace("/w1280/", "/original/"), null, contentScale = ContentScale.Crop,
-                    alignment = Alignment.TopCenter, modifier = Modifier.homeBleed(40.dp).fillMaxSize().fadeEdges())
-                Row(Modifier.align(Alignment.BottomStart).padding(bottom = 30.dp), verticalAlignment = Alignment.Bottom) {
-                    AsyncImage(t.poster, null, contentScale = ContentScale.Crop,
-                        modifier = Modifier.width(170.dp).aspectRatio(2f / 3f).shadow(18.dp, RoundedCornerShape(12.dp)).clip(RoundedCornerShape(12.dp)))
-                    Spacer(Modifier.width(28.dp))
-                    Column(Modifier.widthIn(max = 720.dp)) {
-                        Text(t.title, color = Color.White, fontSize = 46.sp, fontWeight = FontWeight.Black, lineHeight = 48.sp)
-                        Spacer(Modifier.height(8.dp))
-                        Text(listOfNotNull(t.year?.toString(), t.network, t.status, rating(t.rating), qualityBadge(t.quality)).joinToString("  ·  "),
-                            color = Color(0xFFDADADA), fontSize = 15.sp)
-                        t.overview?.let { Spacer(Modifier.height(12.dp)); Text(it, color = Color(0xFFD0D0D0), fontSize = 15.sp, lineHeight = 22.sp, maxLines = 5, overflow = TextOverflow.Ellipsis) }
-                        Spacer(Modifier.height(20.dp))
-                        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                            val first = episodes.firstOrNull()
-                            val own = t.files.filter { ownPositions[it.mediaKey]?.isFinished == false }
-                                .maxByOrNull { ownPositions[it.mediaKey]!!.updatedAtMillis }
-                                ?: t.files.firstOrNull { ownPositions[it.mediaKey]?.isFinished != true } ?: t.files.firstOrNull()
-                            val (url, key) = when {
-                                streamUrl != null && t.movieId != null -> streamUrl to "movie:${t.movieId}"
-                                first != null -> first.streamUrl to "ep:${first.id}"
-                                own != null -> own.url to own.mediaKey
-                                else -> null to null
-                            }
-                            PillButton(when {
-                                first != null -> "Play S${first.season} E${first.episodeNumber}"
-                                own != null && ownPositions[own.mediaKey]?.isFinished == false -> if (t.isShow) "Resume ${own.label}" else "Resume"
-                                t.isShow && own != null -> "Play ${own.label}"
-                                else -> "Watch now"
-                            }, Icons.Default.PlayArrow, primary = true) {
-                                url?.let {
-                                    onPlay(when {
-                                        first != null && streamUrl == null -> providerEpisode(t, episodes, 0)
-                                        own != null && t.isShow -> ownEpisode(t, t.files.indexOf(own))
-                                        else -> Playing(it, t.title, key, intro = own?.intro?.takeIf { _ -> streamUrl == null }, credits = own?.credits?.takeIf { _ -> streamUrl == null })
-                                    })
-                                }
-                            }
+            Box(Modifier.fillMaxWidth().height(heroHeight)) {
+                AsyncImage((t.backdrop ?: d?.backdrop ?: t.poster)?.replace(Regex("/w\\d+/"), "/original/"), null, contentScale = ContentScale.Crop,
+                    alignment = Alignment.TopCenter, modifier = Modifier.homeBleed(48.dp + PageStart, 48.dp).fillMaxSize().fadeEdges())
+                Column(Modifier.align(Alignment.BottomStart).padding(bottom = 28.dp).widthIn(max = 720.dp)) {
+                    TitleArt(t.title, d?.logo)
+                    d?.tagline?.let {
+                        Spacer(Modifier.height(12.dp))
+                        Text(it, color = Color.White.copy(alpha = .78f), fontSize = 17.sp, fontStyle = androidx.compose.ui.text.font.FontStyle.Italic)
+                    }
+                    Spacer(Modifier.height(14.dp))
+                    TitleFacts(t, d)
+                    (d?.overview ?: t.overview)?.takeIf(String::isNotBlank)?.let {
+                        Spacer(Modifier.height(14.dp))
+                        Text(it, color = Color(0xFFDADADA), fontSize = 16.sp, lineHeight = 24.sp, maxLines = 4, overflow = TextOverflow.Ellipsis)
+                    }
+                    Spacer(Modifier.height(24.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        val first = episodes.firstOrNull()
+                        val own = t.files.filter { ownPositions[it.mediaKey]?.isFinished == false }
+                            .maxByOrNull { ownPositions[it.mediaKey]!!.updatedAtMillis }
+                            ?: t.files.firstOrNull { ownPositions[it.mediaKey]?.isFinished != true } ?: t.files.firstOrNull()
+                        val (url, key) = when {
+                            streamUrl != null && t.movieId != null -> streamUrl to "movie:${t.movieId}"
+                            first != null -> first.streamUrl to "ep:${first.id}"
+                            own != null -> own.url to own.mediaKey
+                            else -> null to null
                         }
+                        if (url != null) PillButton(when {
+                            first != null -> "Play S${first.season} E${first.episodeNumber}"
+                            own != null && ownPositions[own.mediaKey]?.isFinished == false -> if (t.isShow) "Resume ${own.label}" else "Resume"
+                            t.isShow && own != null -> "Play ${own.label}"
+                            else -> "Watch now"
+                        }, Icons.Default.PlayArrow, primary = true) {
+                            onPlay(when {
+                                first != null && streamUrl == null -> providerEpisode(t, episodes, 0)
+                                own != null && t.isShow -> ownEpisode(t, t.files.indexOf(own))
+                                else -> Playing(url, t.title, key, intro = own?.intro?.takeIf { _ -> streamUrl == null }, credits = own?.credits?.takeIf { _ -> streamUrl == null })
+                            })
+                        }
+                        else Text("Not in your library or on your server", color = Dim, fontSize = 14.sp, modifier = Modifier.padding(vertical = 12.dp))
                     }
                 }
             }
@@ -436,20 +457,11 @@ private fun MediaPage(t: Title, onArt: (String?) -> Unit, onPlay: (Playing) -> U
             t.files.groupBy { it.season ?: 1 }.toSortedMap().forEach { (season, eps) ->
                 item(span = { GridItemSpan(maxLineSpan) }) { SectionTitle(if (season == 0) "Specials" else "Season $season", Modifier.padding(top = 8.dp)) }
                 items(eps, key = { "own-${it.url}" }) { e ->
-                    Column(Modifier.clip(RoundedCornerShape(12.dp)).clickable { onPlay(ownEpisode(t, t.files.indexOf(e))) }) {
-                        Box(Modifier.fillMaxWidth().aspectRatio(16f / 9f).clip(RoundedCornerShape(12.dp)).background(Color(0xFF26231F))) {
-                            AsyncImage(e.still ?: t.backdrop, null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
-                            ownPositions[e.mediaKey]?.takeIf { it.durationMillis > 0 }?.let { pos ->
-                                Box(Modifier.align(Alignment.BottomStart).fillMaxWidth().height(3.dp).background(Color.White.copy(alpha = .2f))) {
-                                    Box(Modifier.fillMaxHeight().fillMaxWidth(if (pos.isFinished) 1f else pos.positionMillis.toFloat() / pos.durationMillis).background(Color.White))
-                                }
-                            }
-                        }
-                        val number = if (season == 0) "Special ${e.episode ?: ""}".trim() else "${e.episode ?: "?"}"
-                        val name = e.name?.takeUnless { Regex("(?i)^(episode|ep\\.?)\\s*\\d+$").matches(it.trim()) }
-                        Text(if (name != null) "$number. $name" else if (season == 0) number else "Episode $number", color = Ink,
-                            fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 8.dp))
-                        e.overview?.let { Text(it, color = Dim, fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis) }
+                    val number = if (season == 0) "Special ${e.episode ?: ""}".trim() else "${e.episode ?: "?"}"
+                    val name = e.name?.takeUnless { Regex("(?i)^(episode|ep\\.?)\\s*\\d+$").matches(it.trim()) }
+                    EpisodeCard(e.still ?: t.backdrop, if (name != null) "$number. $name" else if (season == 0) number else "Episode $number", e.overview,
+                        ownPositions[e.mediaKey]?.takeIf { it.durationMillis > 0 }?.let { if (it.isFinished) 1f else it.positionMillis.toFloat() / it.durationMillis }) {
+                        onPlay(ownEpisode(t, t.files.indexOf(e)))
                     }
                 }
             }
@@ -458,15 +470,161 @@ private fun MediaPage(t: Title, onArt: (String?) -> Unit, onPlay: (Playing) -> U
             episodes.groupBy { it.season }.forEach { (season, eps) ->
                 item(span = { GridItemSpan(maxLineSpan) }) { SectionTitle(if (season == 0) "Specials" else "Season $season", Modifier.padding(top = 8.dp)) }
                 items(eps, key = { "ep-${it.id}" }) { e ->
-                    Column(Modifier.clip(RoundedCornerShape(12.dp)).clickable { onPlay(providerEpisode(t, episodes, episodes.indexOf(e))) }) {
-                        Box(Modifier.fillMaxWidth().aspectRatio(16f / 9f).clip(RoundedCornerShape(12.dp)).background(Color(0xFF26231F))) {
-                            AsyncImage(e.stillUrl ?: t.backdrop, null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
-                        }
-                        Text("${e.episodeNumber}. ${e.title}", color = Ink, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.padding(top = 8.dp))
-                        e.plot?.let { Text(it, color = Dim, fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis) }
+                    EpisodeCard(e.stillUrl ?: t.backdrop, "${e.episodeNumber}. ${e.title}", e.plot) { onPlay(providerEpisode(t, episodes, episodes.indexOf(e))) }
+                }
+            }
+        }
+        val seasons = d?.seasons ?: 0
+        if (t.isShow && !playable && seasons > 0) {
+            item(span = { GridItemSpan(maxLineSpan) }) {
+                Column(Modifier.padding(top = 8.dp)) {
+                    SectionTitle("Episodes")
+                    Spacer(Modifier.height(12.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        (1..seasons).forEach { n -> SeasonChip("Season $n", n == guideSeason) { guideSeason = n } }
                     }
                 }
+            }
+            items(guide, key = { "guide-${it.season}-${it.number}" }) { e ->
+                EpisodeCard(e.still ?: t.backdrop, "${e.number}. ${e.name ?: "Episode ${e.number}"}", e.overview, onClick = null)
+            }
+        }
+        if (d != null) {
+            if (d.cast.isNotEmpty()) item(span = { GridItemSpan(maxLineSpan) }) {
+                Column(Modifier.padding(top = 12.dp)) {
+                    SectionTitle("Cast")
+                    Spacer(Modifier.height(14.dp))
+                    LazyRow(Modifier.homeBleed(48.dp + PageStart, 48.dp), contentPadding = PaddingValues(start = 48.dp + PageStart, end = 48.dp),
+                        horizontalArrangement = Arrangement.spacedBy(18.dp)) {
+                        items(d.cast, key = { "cast-${it.id}" }) { p -> CastCard(p) }
+                    }
+                }
+            }
+            if (d.collection.size > 1) item(span = { GridItemSpan(maxLineSpan) }) { RefShelf(d.collectionName ?: "The collection", d.collection, openRef) }
+            if (d.recommendations.isNotEmpty()) item(span = { GridItemSpan(maxLineSpan) }) { RefShelf("More like this", d.recommendations, openRef) }
+            item(span = { GridItemSpan(maxLineSpan) }) { AboutTitle(d) }
+        }
+    }
+    }
+}
+
+/** The title as its logo art (TMDB), or as text while it loads, when there's none, or when it fails. */
+@Composable
+private fun TitleArt(title: String, logo: String?) {
+    var failed by remember(logo) { mutableStateOf(false) }
+    var shown by remember(logo) { mutableStateOf(false) }
+    val alpha by androidx.compose.animation.core.animateFloatAsState(if (shown) 1f else 0f, tween(260), label = "logo")
+    val text = @Composable { m: Modifier -> Text(title, color = Color.White, fontSize = 52.sp, fontWeight = FontWeight.Black, lineHeight = 54.sp,
+        maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = m) }
+    if (logo == null || failed) { text(Modifier); return }
+    Box(Modifier.widthIn(max = 480.dp).fillMaxWidth().height(150.dp), contentAlignment = Alignment.BottomStart) {
+        if (alpha < 1f) text(Modifier.graphicsLayer { this.alpha = 1f - alpha })
+        AsyncImage(logo, title, contentScale = ContentScale.Fit, alignment = Alignment.BottomStart,
+            onSuccess = { shown = true }, onError = { failed = true }, modifier = Modifier.matchParentSize().graphicsLayer { this.alpha = alpha })
+    }
+}
+
+/** Year · age rating · runtime or seasons · genres · score · quality · network · status, on one line. */
+@Composable
+private fun TitleFacts(t: Title, d: app.opentv.catalogue.TitleDetails?) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        d?.ageRating?.let {
+            Text(it, color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.border(1.dp, Color.White.copy(alpha = .55f), RoundedCornerShape(4.dp)).padding(horizontal = 6.dp, vertical = 1.dp))
+            Spacer(Modifier.width(12.dp))
+        }
+        val length = d?.runtimeMinutes?.takeIf { !t.isShow }?.let { if (it >= 60) "${it / 60}h ${it % 60}m" else "${it}m" }
+            ?: d?.seasons?.takeIf { t.isShow }?.let { if (it == 1) "1 season" else "$it seasons" }
+        val facts = listOfNotNull(t.year?.toString(), length, d?.genres?.take(3)?.joinToString(", ")?.ifBlank { null },
+            rating(d?.tmdbScore ?: t.rating), qualityBadge(t.quality), t.network ?: d?.networks?.firstOrNull(), t.status ?: d?.status)
+        Text(facts.joinToString("  ·  "), color = Color(0xFFE2E2E2), fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
+}
+
+@Composable
+private fun EpisodeCard(art: String?, title: String, overview: String?, progress: Float? = null, onClick: (() -> Unit)?) {
+    val hover = remember { MutableInteractionSource() }
+    val hovered by hover.collectIsHoveredAsState()
+    Column(Modifier.clip(RoundedCornerShape(12.dp)).hoverable(hover).then(if (onClick != null) Modifier.clickable(hover, null, onClick = onClick) else Modifier)) {
+        Box(Modifier.fillMaxWidth().aspectRatio(16f / 9f).clip(RoundedCornerShape(12.dp)).background(Color(0xFF26231F))
+            .border(if (hovered && onClick != null) 2.dp else 0.dp, if (hovered && onClick != null) Color.White.copy(alpha = .85f) else Color.Transparent, RoundedCornerShape(12.dp))) {
+            AsyncImage(art, null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+            progress?.let { p ->
+                Box(Modifier.align(Alignment.BottomStart).fillMaxWidth().height(3.dp).background(Color.White.copy(alpha = .2f))) {
+                    Box(Modifier.fillMaxHeight().fillMaxWidth(p).background(Color.White))
+                }
+            }
+        }
+        Text(title, color = Ink, fontWeight = FontWeight.Medium, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 10.dp))
+        overview?.let { Text(it, color = Dim, fontSize = 13.sp, lineHeight = 18.sp, maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 2.dp)) }
+    }
+}
+
+@Composable
+private fun SeasonChip(label: String, selected: Boolean, onClick: () -> Unit) {
+    val shape = RoundedCornerShape(50)
+    Text(label, color = if (selected) Color.Black else Color.White, fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
+        modifier = Modifier.clip(shape).background(if (selected) Color.White else Color.White.copy(alpha = .1f))
+            .border(1.dp, Color.White.copy(alpha = if (selected) 0f else .18f), shape).clickable(onClick = onClick).padding(horizontal = 16.dp, vertical = 8.dp))
+}
+
+@Composable
+private fun CastCard(p: app.opentv.catalogue.CreditPerson) {
+    Column(Modifier.width(112.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+        Box(Modifier.size(104.dp).clip(CircleShape).background(Color(0xFF2A2825)), contentAlignment = Alignment.Center) {
+            if (p.photo != null) AsyncImage(p.photo, p.name, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+            else Text(p.name.split(" ").mapNotNull { it.firstOrNull()?.uppercase() }.take(2).joinToString(""), color = Dim, fontSize = 24.sp, fontWeight = FontWeight.SemiBold)
+        }
+        Text(p.name, color = Ink, fontSize = 14.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 10.dp))
+        p.role?.let { Text(it, color = Dim, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+    }
+}
+
+/** A row of titles TMDB links to this one; opening one finds it in your library if it's there. */
+@Composable
+private fun RefShelf(title: String, refs: List<app.opentv.catalogue.TitleRef>, onOpen: (app.opentv.catalogue.TitleRef) -> Unit) {
+    Column(Modifier.padding(top = 12.dp)) {
+        SectionTitle(title)
+        Spacer(Modifier.height(14.dp))
+        LazyRow(Modifier.homeBleed(48.dp + PageStart, 48.dp), contentPadding = PaddingValues(start = 48.dp + PageStart, end = 48.dp),
+            horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+            items(refs, key = { "ref-${it.key}" }) { r ->
+                Box(Modifier.width(158.dp)) {
+                    PosterCard(Title(r.key, r.title, r.poster, null, r.year, r.rating, null, isShow = !r.movie)) { onOpen(r) }
+                }
+            }
+        }
+    }
+}
+
+/** Who made it, what's next for a show, and one representative review. */
+@Composable
+private fun AboutTitle(d: app.opentv.catalogue.TitleDetails) {
+    val rows = listOfNotNull(
+        d.crew.groupBy { it.role }.entries.firstOrNull()?.let { (role, people) -> (role ?: "By") to people.joinToString(", ") { it.name } },
+        d.genres.takeIf { it.isNotEmpty() }?.let { "Genres" to it.joinToString(", ") },
+        d.nextEpisode?.let { "Next episode" to it },
+        d.networks.takeIf { it.isNotEmpty() }?.let { "On" to it.joinToString(", ") },
+        d.votes?.takeIf { it > 0 }?.let { "TMDB" to (rating(d.tmdbScore)?.let { r -> "$r from $it votes" } ?: "$it votes") },
+    )
+    if (rows.isEmpty() && d.review == null) return
+    Row(Modifier.padding(top = 20.dp).fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(48.dp)) {
+        Column(Modifier.weight(1f)) {
+            SectionTitle("About")
+            Spacer(Modifier.height(12.dp))
+            rows.forEach { (label, value) ->
+                Row(Modifier.padding(vertical = 5.dp)) {
+                    Text(label, color = Dim, fontSize = 14.sp, modifier = Modifier.width(130.dp))
+                    Text(value, color = Ink, fontSize = 14.sp)
+                }
+            }
+        }
+        d.review?.let { r ->
+            Column(Modifier.weight(1f).clip(RoundedCornerShape(16.dp)).background(Color.White.copy(alpha = .06f))
+                .border(1.dp, Color.White.copy(alpha = .1f), RoundedCornerShape(16.dp)).padding(20.dp)) {
+                Text("“${r.text}”", color = Color(0xFFDADADA), fontSize = 14.sp, lineHeight = 21.sp, maxLines = 8, overflow = TextOverflow.Ellipsis)
+                Spacer(Modifier.height(10.dp))
+                Text(listOfNotNull(r.author, r.rating?.let { "★ %.0f/10".format(it) }).joinToString("  ·  "), color = Dim, fontSize = 13.sp)
             }
         }
     }
@@ -475,7 +633,7 @@ private fun MediaPage(t: Title, onArt: (String?) -> Unit, onPlay: (Playing) -> U
 // ---- Small states ---------------------------------------------------------------------------------
 
 @Composable
-private fun Loading() = Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator(color = Ink) }
+private fun Loading() = Box(Modifier.fillMaxSize().padding(start = PageStart), contentAlignment = Alignment.Center) { CircularProgressIndicator(color = Ink) }
 
 @Composable
-private fun Placeholder(text: String) = Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Text(text, color = Dim, fontSize = 16.sp) }
+private fun Placeholder(text: String) = Box(Modifier.fillMaxSize().padding(start = PageStart), contentAlignment = Alignment.Center) { Text(text, color = Dim, fontSize = 16.sp) }

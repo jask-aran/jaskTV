@@ -100,7 +100,8 @@ object ServiceLocator {
         }
 
         /** Title details for the media page (cast, logos, ratings, collections), through core when there is one. */
-        val titleMeta: app.opentv.catalogue.TitleMeta by lazy { app.opentv.catalogue.TitleMeta(httpClient, settings) }
+        val titleMeta: app.opentv.catalogue.TitleMeta by lazy { app.opentv.catalogue.TitleMeta(httpClient, settings) {
+            app.opentv.account.CoreDirectory.endpoint("meta")?.let { it.base to it.secret } } }
 
         val omdbClient: app.opentv.data.remote.OmdbClient by lazy {
             app.opentv.data.remote.OmdbClient(httpClient, settings)

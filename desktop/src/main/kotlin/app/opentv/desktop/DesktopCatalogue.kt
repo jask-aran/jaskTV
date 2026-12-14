@@ -20,6 +20,8 @@ data class Title(
     val movieId: Long? = null, val seriesId: Long? = null,
     val network: String? = null, val networkLogo: String? = null, val status: String? = null, val quality: Int = 0,
     val isShow: Boolean = false,
+    /** TMDB's id for it (films and shows), for the title page's details. */
+    val tmdbId: Int? = null,
     /** Your own files on the jaskTV server (films: one; shows: every episode you have). */
     val files: List<OwnedFile> = emptyList(),
     val genres: List<String> = emptyList(),
@@ -37,12 +39,12 @@ object DesktopCatalogue {
         val ids = lists.values.flatten().map { it.id }.distinct()
         val local = ids.chunked(500).flatMap { db.canonicalMovies().availableByIds(it) }.associate { c ->
             val t = c.title
-            t.tmdbId to Title("movie:${t.tmdbId}", t.title, t.posterUrl, t.backdropUrl, t.year, t.rating, t.synopsis,
+            t.tmdbId to Title("movie:${t.tmdbId}", t.title, t.posterUrl, t.backdropUrl, t.year, t.rating, t.synopsis, tmdbId = t.tmdbId,
                 movieId = c.movieId, quality = c.bestQuality)
         }
         val all = page(db.canonicalMovies().browseTitle(null, "", "", true), 400).map { c ->
             val t = c.title
-            Title("movie:${t.tmdbId}", t.title, t.posterUrl, t.backdropUrl, t.year, t.rating, t.synopsis, movieId = c.movieId, quality = c.bestQuality)
+            Title("movie:${t.tmdbId}", t.title, t.posterUrl, t.backdropUrl, t.year, t.rating, t.synopsis, tmdbId = t.tmdbId, movieId = c.movieId, quality = c.bestQuality)
         }
         arrange(lists, local, "New releases", all)
     }
@@ -55,27 +57,42 @@ object DesktopCatalogue {
         val local = groups.mapNotNull { (id, g) ->
             val show = known[id] ?: return@mapNotNull null
             id to Title("show:$id", show.title ?: g.primary.name, show.posterUrl ?: g.primary.posterUrl, show.backdropUrl, show.year,
-                show.rating, show.synopsis, seriesId = g.primary.id, network = show.network, networkLogo = show.networkLogo,
+                show.rating, show.synopsis, tmdbId = id, seriesId = g.primary.id, network = show.network, networkLogo = show.networkLogo,
                 status = show.statusLabel, quality = g.bestQuality, isShow = true)
         }.toMap()
         val all = page(db.series().browseGroups(null, null, ""), 400).map { g ->
             val show = g.primary.tmdbHint()?.let { db.canonicalShows().validated(it) }
             val s = show?.let(g.primary::withCanonical) ?: g.primary
-            Title(g.groupKey, cleanTitle(s.name), s.posterUrl, s.backdropUrl, s.year, s.rating, s.plot, seriesId = g.primary.id,
+            Title(g.groupKey, cleanTitle(s.name), s.posterUrl, s.backdropUrl, s.year, s.rating, s.plot, tmdbId = g.primary.tmdbHint(), seriesId = g.primary.id,
                 network = show?.network, networkLogo = show?.networkLogo, status = show?.statusLabel, quality = g.bestQuality, isShow = true)
         }
         arrange(lists, local, "Airing now", all)
     }
 
+    /** A title TMDB mentions (cast, collection, "More like this"): the one in your library when it's there, else bare. */
+    suspend fun resolve(ref: app.opentv.catalogue.TitleRef): Title = withContext(Dispatchers.IO) {
+        if (ref.movie) db.canonicalMovies().availableByIds(listOf(ref.tmdbId)).firstOrNull()?.let { c -> val t = c.title
+            return@withContext Title("movie:${t.tmdbId}", t.title, t.posterUrl, t.backdropUrl, t.year, t.rating, t.synopsis, tmdbId = t.tmdbId,
+                movieId = c.movieId, quality = c.bestQuality)
+        }
+        else db.series().groupsForHints(listOf(ref.tmdbId)).firstOrNull()?.let { g -> val show = db.canonicalShows().validated(ref.tmdbId)
+            return@withContext Title("show:${ref.tmdbId}", show?.title ?: g.primary.name, show?.posterUrl ?: g.primary.posterUrl, show?.backdropUrl,
+                show?.year, show?.rating, show?.synopsis, tmdbId = ref.tmdbId, seriesId = g.primary.id, network = show?.network,
+                networkLogo = show?.networkLogo, status = show?.statusLabel, quality = g.bestQuality, isShow = true)
+        }
+        Title((if (ref.movie) "movie:" else "show:") + ref.tmdbId, ref.title, ref.poster, null, ref.year, ref.rating, null, tmdbId = ref.tmdbId,
+            isShow = !ref.movie)
+    }
+
     suspend fun search(query: String): List<Title> = withContext(Dispatchers.IO) {
         val movies = page(db.canonicalMovies().browseTitle(null, query, "", true), 60).map { c ->
             val t = c.title
-            Title("movie:${t.tmdbId}", t.title, t.posterUrl, t.backdropUrl, t.year, t.rating, t.synopsis, movieId = c.movieId, quality = c.bestQuality)
+            Title("movie:${t.tmdbId}", t.title, t.posterUrl, t.backdropUrl, t.year, t.rating, t.synopsis, tmdbId = t.tmdbId, movieId = c.movieId, quality = c.bestQuality)
         }
         val shows = db.series().searchGroups(null, query, 60).map { g ->
             val show = g.primary.tmdbHint()?.let { db.canonicalShows().validated(it) }
             val s = show?.let(g.primary::withCanonical) ?: g.primary
-            Title(g.groupKey, cleanTitle(s.name), s.posterUrl, s.backdropUrl, s.year, s.rating, s.plot, seriesId = g.primary.id,
+            Title(g.groupKey, cleanTitle(s.name), s.posterUrl, s.backdropUrl, s.year, s.rating, s.plot, tmdbId = g.primary.tmdbHint(), seriesId = g.primary.id,
                 network = show?.network, networkLogo = show?.networkLogo, status = show?.statusLabel, quality = g.bestQuality, isShow = true)
         }
         (movies + shows).sortedWith(compareBy<Title>({ !it.title.startsWith(query, ignoreCase = true) }, { -(it.rating ?: 0.0) }))
