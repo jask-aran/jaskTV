@@ -94,7 +94,7 @@ enum class Destination(val label: String, val icon: ImageVector) {
     LIVE("Live TV", Icons.Outlined.LiveTv), LIBRARY("Library", Icons.Outlined.CollectionsBookmark),
 }
 
-/** The jaskTV desktop app: sidebar, ambient waves background, Movies/Shows homes, search and media pages. */
+/** The jaskTV desktop app: glass sidebar, ambient waves background, Movies/Shows homes, search and media pages. */
 @Composable
 fun JaskDesktopApp(onPlay: (Playing) -> Unit, start: Destination = Destination.MOVIES, startHave: SharedHave = SharedHave.ALL,
     startOpen: Title? = null) {
@@ -120,24 +120,28 @@ fun JaskDesktopApp(onPlay: (Playing) -> Unit, start: Destination = Destination.M
             }
         }) {
             val title = open
-            Box(Modifier.fillMaxSize()) { when {
-                title != null -> MediaPage(title, onArt = { art = it }, onPlay = onPlay)
-                query.isNotBlank() -> SearchResults(query, onOpen = { open = it }, onArt = { art = it })
-                destination == Destination.MOVIES -> HomeScreen("movies", { DesktopCatalogue.movies() }, { open = it }, { art = it }, startHave)
-                destination == Destination.SHOWS -> HomeScreen("shows", { DesktopCatalogue.shows() }, { open = it }, { art = it }, startHave)
-                destination == Destination.LIBRARY -> LibraryScreen(onOpen = { open = it }, onArt = { art = it })
-                else -> Placeholder("Live TV comes next on desktop.")
-            } }
-            // A soft shade under the floating header, so it reads over posters as they scroll beneath.
-            Box(Modifier.fillMaxWidth().height(HeaderSpace + 24.dp).background(Brush.verticalGradient(listOf(Canvas.copy(alpha = .78f), Color.Transparent))))
-            key(searchRequest) {
-                DesktopHeader(destination, ::select, query, { query = it; if (it.isNotEmpty()) open = null }, searchFocus,
-                    onBack = if (open != null) ({ open = null }) else null, startSearching = searchRequest > 0)
+            Row(Modifier.fillMaxSize()) {
+                DesktopSidebar(destination, ::select, query, { query = it; if (it.isNotEmpty()) open = null }, searchFocus,
+                    Modifier.padding(start = SidebarGap, top = SidebarGap, bottom = SidebarGap))
+                // Pages, a little shorter hero than the TV's (the desktop window is wider than it is tall).
+                Box(Modifier.weight(1f).fillMaxHeight()) {
+                    CompositionLocalProvider(app.opentv.ui.LocalSharedHeroSize provides app.opentv.ui.SharedHeroSize(.52f, 300.dp, 480.dp)) { when {
+                        title != null -> MediaPage(title, onArt = { art = it }, onPlay = onPlay)
+                        query.isNotBlank() -> SearchResults(query, onOpen = { open = it }, onArt = { art = it })
+                        destination == Destination.MOVIES -> HomeScreen("movies", { DesktopCatalogue.movies() }, { open = it }, { art = it }, startHave)
+                        destination == Destination.SHOWS -> HomeScreen("shows", { DesktopCatalogue.shows() }, { open = it }, { art = it }, startHave)
+                        destination == Destination.LIBRARY -> LibraryScreen(onOpen = { open = it }, onArt = { art = it })
+                        else -> Placeholder("Live TV comes next on desktop.")
+                    } }
+                    if (title != null) Box(Modifier.padding(start = 20.dp, top = 20.dp)) {
+                        TooltipArea("Back (Esc)") { GlassCircle(Icons.AutoMirrored.Filled.ArrowBack, "Back", onClick = { open = null }) }
+                    }
+                }
             }
+            LaunchedEffect(searchRequest) { if (searchRequest > 0) runCatching { searchFocus.requestFocus() } }
         }
     }
-}
-
+    }
 }
 
 // ---- Movies / Shows home --------------------------------------------------------------------
@@ -384,12 +388,12 @@ private fun MediaPage(t: Title, onArt: (String?) -> Unit, onPlay: (Playing) -> U
     LazyVerticalGrid(GridCells.Adaptive(300.dp), Modifier.fillMaxSize(), contentPadding = PaddingValues(start = 40.dp, end = 40.dp, bottom = 48.dp),
         horizontalArrangement = Arrangement.spacedBy(16.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
         item(span = { GridItemSpan(maxLineSpan) }) {
-            Box(Modifier.fillMaxWidth().height(560.dp)) {
+            Box(Modifier.fillMaxWidth().height(460.dp)) {
                 AsyncImage((t.backdrop ?: t.poster)?.replace("/w1280/", "/original/"), null, contentScale = ContentScale.Crop,
                     alignment = Alignment.TopCenter, modifier = Modifier.homeBleed(40.dp).fillMaxSize().fadeEdges())
                 Row(Modifier.align(Alignment.BottomStart).padding(bottom = 30.dp), verticalAlignment = Alignment.Bottom) {
                     AsyncImage(t.poster, null, contentScale = ContentScale.Crop,
-                        modifier = Modifier.width(200.dp).aspectRatio(2f / 3f).shadow(18.dp, RoundedCornerShape(12.dp)).clip(RoundedCornerShape(12.dp)))
+                        modifier = Modifier.width(170.dp).aspectRatio(2f / 3f).shadow(18.dp, RoundedCornerShape(12.dp)).clip(RoundedCornerShape(12.dp)))
                     Spacer(Modifier.width(28.dp))
                     Column(Modifier.widthIn(max = 720.dp)) {
                         Text(t.title, color = Color.White, fontSize = 46.sp, fontWeight = FontWeight.Black, lineHeight = 48.sp)

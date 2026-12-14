@@ -253,7 +253,7 @@ fun SharedFeatured(
             if (!pager.isScrollInProgress) pager.animateScrollToPage((pager.settledPage + 1) % titles.size, animationSpec = tween(1_100))
         }
     }
-    val height = (viewportHeight * 0.74f).coerceIn(340.dp, 680.dp)
+    val height = LocalSharedHeroSize.current.let { (viewportHeight * it.fraction).coerceIn(it.min, it.max) }
     val density = LocalDensity.current
     val heroPx = with(density) { height.toPx() }
     val tail = with(density) { 200.dp.toPx() }
@@ -465,3 +465,7 @@ private fun sharedQuality(rank: Int): String? = when {
     rank >= 100 -> "SD"
     else -> null
 }
+
+/** The wide hero's height: a share of the viewport's, within bounds. The desktop asks for a shorter one than the TV's. */
+data class SharedHeroSize(val fraction: Float = .74f, val min: androidx.compose.ui.unit.Dp = 340.dp, val max: androidx.compose.ui.unit.Dp = 680.dp)
+val LocalSharedHeroSize = androidx.compose.runtime.staticCompositionLocalOf { SharedHeroSize() }

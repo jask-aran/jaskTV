@@ -53,8 +53,12 @@ private val GlassRim = Brush.verticalGradient(listOf(Color.White.copy(alpha = .3
 fun Modifier.desktopGlass(shape: Shape = RoundedCornerShape(50)): Modifier =
     clip(shape).background(GlassFill).background(GlassSheen).border(1.dp, GlassRim, shape)
 
-/** Space the floating header takes at the top of every page. */
-val HeaderSpace: Dp = 84.dp
+/** Space above every page's content (the sidebar is beside it, not over it). */
+val HeaderSpace: Dp = 20.dp
+
+/** The sidebar's width, and its gap to the window's edges. */
+val SidebarWidth: Dp = 236.dp
+val SidebarGap: Dp = 12.dp
 
 /** A glass circle button with a hover lift, like the phone's JaskGlassCircle. */
 @Composable
@@ -68,63 +72,66 @@ fun GlassCircle(icon: ImageVector, label: String, size: Dp = 46.dp, onClick: () 
 }
 
 /**
- * The desktop header, in the phone's design: wordmark left, the tab capsule in the middle with search at its end,
- * the server's status right. Mouse first: tabs carry their names and light on hover. Keys: Ctrl+1–4 switch tabs,
- * Ctrl+F or / opens search, Esc closes it.
+ * The desktop sidebar: a floating glass panel down the left (the phone's chrome glass, not a black bar). Wordmark,
+ * search, the four destinations with their names, and the server's status at the foot. Mouse first: everything
+ * lights on hover and says its shortcut. Keys: Ctrl+1–4 switch, Ctrl+F searches, Esc clears the search.
  */
 @Composable
-fun DesktopHeader(current: Destination, onSelect: (Destination) -> Unit, query: String, onQuery: (String) -> Unit,
-    searchFocus: FocusRequester, onBack: (() -> Unit)?, modifier: Modifier = Modifier, startSearching: Boolean = false) {
-    var searching by remember { mutableStateOf(startSearching) }
-    LaunchedEffect(query) { if (query.isNotEmpty()) searching = true }
-    LaunchedEffect(searching) { if (searching) runCatching { delay(30); searchFocus.requestFocus() } }
-    Box(modifier.fillMaxWidth().height(HeaderSpace).padding(horizontal = 24.dp)) {
-        Row(Modifier.align(Alignment.CenterStart), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-            if (onBack != null) GlassCircle(Icons.AutoMirrored.Filled.ArrowBack, "Back (Esc)", onClick = onBack)
-            Wordmark()
+fun DesktopSidebar(current: Destination, onSelect: (Destination) -> Unit, query: String, onQuery: (String) -> Unit,
+    searchFocus: FocusRequester, modifier: Modifier = Modifier) {
+    Column(modifier.width(SidebarWidth).fillMaxHeight().desktopGlass(RoundedCornerShape(24.dp)).padding(horizontal = 14.dp, vertical = 22.dp)) {
+        Box(Modifier.padding(start = 10.dp, bottom = 22.dp)) { Wordmark() }
+        SearchField(current, query, onQuery, searchFocus)
+        Spacer(Modifier.height(18.dp))
+        Destination.entries.forEachIndexed { i, d ->
+            NavItem(d, d == current && query.isEmpty(), "Ctrl+${i + 1}") { onSelect(d) }
+            Spacer(Modifier.height(4.dp))
         }
-        Row(Modifier.align(Alignment.Center), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            if (searching) {
-                Row(Modifier.width(520.dp).height(52.dp).desktopGlass().padding(horizontal = 18.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Outlined.Search, null, tint = Color(0xFFF2F2F2), modifier = Modifier.size(20.dp))
-                    Spacer(Modifier.width(10.dp))
-                    Box(Modifier.weight(1f)) {
-                        if (query.isEmpty()) Text(when (current) {
-                            Destination.SHOWS -> "Search shows"; Destination.LIBRARY -> "Search your library"; else -> "Search movies and shows"
-                        }, color = Color(0xFFB5B5B5), fontSize = 15.sp)
-                        BasicTextField(query, onQuery, singleLine = true,
-                            textStyle = LocalTextStyle.current.copy(color = Color(0xFFF5F5F5), fontSize = 15.sp), cursorBrush = SolidColor(Color.White),
-                            modifier = Modifier.fillMaxWidth().focusRequester(searchFocus).onPreviewKeyEvent { k ->
-                                if (k.type == KeyEventType.KeyDown && k.key == Key.Escape) { onQuery(""); searching = false; true } else false
-                            })
-                    }
-                    Box(Modifier.size(28.dp).clip(CircleShape).pointerHoverIcon(PointerIcon.Hand).clickable { onQuery(""); searching = false },
-                        contentAlignment = Alignment.Center) { Icon(Icons.Filled.Close, "Close search", tint = Color(0xFFD0D0D0), modifier = Modifier.size(18.dp)) }
-                }
-            } else {
-                Row(Modifier.height(52.dp).desktopGlass().padding(4.dp), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Destination.entries.forEachIndexed { i, d -> Tab(d, d == current, "Ctrl+${i + 1}") { onSelect(d) } }
-                }
-                GlassCircle(Icons.Outlined.Search, "Search (Ctrl+F)", size = 52.dp) { searching = true }
-            }
-        }
-        Box(Modifier.align(Alignment.CenterEnd)) { ServerStatus() }
+        Spacer(Modifier.weight(1f))
+        ServerStatus()
     }
 }
 
 @Composable
-private fun Tab(d: Destination, selected: Boolean, shortcut: String, onClick: () -> Unit) {
+private fun SearchField(current: Destination, query: String, onQuery: (String) -> Unit, focus: FocusRequester) {
+    var focused by remember { mutableStateOf(false) }
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
-    val fill by animateColorAsState(when { selected -> Color.White.copy(alpha = .19f); hovered -> Color.White.copy(alpha = .08f); else -> Color.Transparent }, tween(140))
-    TooltipArea(shortcut) {
-        Row(Modifier.fillMaxHeight().clip(RoundedCornerShape(50)).background(fill).hoverable(interaction).pointerHoverIcon(PointerIcon.Hand)
-            .clickable(onClick = onClick).padding(horizontal = 18.dp), verticalAlignment = Alignment.CenterVertically) {
-            Icon(d.icon, null, tint = if (selected) Color.White else Color(0xFFB0B0B0), modifier = Modifier.size(20.dp))
-            Spacer(Modifier.width(8.dp))
-            Text(d.label, color = if (selected) Color.White else Color(0xFFC4C4C4), fontSize = 14.sp,
-                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium)
+    val shape = RoundedCornerShape(50)
+    Row(Modifier.fillMaxWidth().height(42.dp).clip(shape)
+        .background(Color.White.copy(alpha = if (focused) .14f else if (hovered) .1f else .07f))
+        .border(1.dp, Color.White.copy(alpha = if (focused) .35f else .1f), shape)
+        .hoverable(interaction).pointerHoverIcon(PointerIcon.Text).clickable(interaction, null) { runCatching { focus.requestFocus() } }
+        .padding(horizontal = 14.dp), verticalAlignment = Alignment.CenterVertically) {
+        Icon(Icons.Outlined.Search, null, tint = Color(0xFFD8D8D8), modifier = Modifier.size(18.dp))
+        Spacer(Modifier.width(9.dp))
+        Box(Modifier.weight(1f)) {
+            if (query.isEmpty()) Text(if (focused) when (current) { Destination.LIBRARY -> "Your library"; else -> "Movies and shows" } else "Search",
+                color = Color(0xFFA8A8A8), fontSize = 14.sp)
+            BasicTextField(query, onQuery, singleLine = true,
+                textStyle = LocalTextStyle.current.copy(color = Color(0xFFF5F5F5), fontSize = 14.sp), cursorBrush = SolidColor(Color.White),
+                modifier = Modifier.fillMaxWidth().focusRequester(focus).onFocusChanged { focused = it.isFocused }.onPreviewKeyEvent { k ->
+                    if (k.type == KeyEventType.KeyDown && k.key == Key.Escape && query.isNotEmpty()) { onQuery(""); true } else false
+                })
         }
+        if (query.isNotEmpty()) Box(Modifier.size(24.dp).clip(CircleShape).pointerHoverIcon(PointerIcon.Hand).clickable { onQuery("") },
+            contentAlignment = Alignment.Center) { Icon(Icons.Filled.Close, "Clear search", tint = Color(0xFFD0D0D0), modifier = Modifier.size(16.dp)) }
+        else if (!focused) Text("Ctrl+F", color = Color(0xFF8A8A8A), fontSize = 11.sp)
+    }
+}
+
+@Composable
+private fun NavItem(d: Destination, selected: Boolean, shortcut: String, onClick: () -> Unit) {
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    val fill by animateColorAsState(when { selected -> Color.White.copy(alpha = .17f); hovered -> Color.White.copy(alpha = .08f); else -> Color.Transparent }, tween(140))
+    Row(Modifier.fillMaxWidth().height(44.dp).clip(RoundedCornerShape(14.dp)).background(fill).hoverable(interaction).pointerHoverIcon(PointerIcon.Hand)
+        .clickable(onClick = onClick).padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+        Icon(d.icon, null, tint = if (selected) Color.White else Color(0xFFB0B0B0), modifier = Modifier.size(20.dp))
+        Spacer(Modifier.width(12.dp))
+        Text(d.label, color = if (selected) Color.White else Color(0xFFC8C8C8), fontSize = 14.sp,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium, modifier = Modifier.weight(1f))
+        if (hovered) Text(shortcut, color = Color(0xFF8A8A8A), fontSize = 11.sp)
     }
 }
 
@@ -146,7 +153,7 @@ private fun Wordmark() {
     else Text("jaskTV", color = Color.White, fontWeight = FontWeight.Black, fontSize = 22.sp)
 }
 
-/** The jaskTV server this PC reads its own media from, as a glass pill: a dot, then what it holds. */
+/** The jaskTV server this PC reads its own media from, at the sidebar's foot: a dot, then what it holds. */
 @Composable
 private fun ServerStatus() {
     var server by remember { mutableStateOf<Pair<Int, Int>?>(null) }
@@ -162,10 +169,12 @@ private fun ServerStatus() {
     val s = server
     TooltipArea(when { !checked -> "Looking for the jaskTV server…"; s == null -> "No jaskTV server running on this PC"
         else -> "jaskTV server: ${s.first} movies, ${s.second} shows" }) {
-        Row(Modifier.height(46.dp).desktopGlass().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.fillMaxWidth().height(40.dp).clip(RoundedCornerShape(14.dp)).background(Color.White.copy(alpha = .05f)).padding(horizontal = 14.dp),
+            verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.size(8.dp).clip(CircleShape).background(when { !checked -> Color(0xFF8A8A8A); s != null -> Color(0xFF7BD88F); else -> Color(0xFFE5806B) }))
-            Spacer(Modifier.width(9.dp))
-            Text(if (s == null) "Server" else "${s.first + s.second} titles", color = Color(0xFFEDEDED), fontSize = 13.sp, fontWeight = FontWeight.Medium)
+            Spacer(Modifier.width(10.dp))
+            Text(when { !checked -> "Looking for server…"; s == null -> "No server"; else -> "${s.first} movies · ${s.second} shows" },
+                color = Color(0xFFD8D8D8), fontSize = 12.sp, fontWeight = FontWeight.Medium)
         }
     }
 }
