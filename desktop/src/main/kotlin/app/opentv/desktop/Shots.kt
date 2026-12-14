@@ -21,7 +21,7 @@ fun main(args: Array<String>) {
         .filter { (name, _, _) -> only.isEmpty() || only.any { it in name } }
     for ((name, destination, have) in screens) {
         // The main window's default size (Main.kt), at 1x.
-        ImageComposeScene(1440, 900, Density(1f)) { JaskDesktopApp(onPlay = { _, _ -> }, start = destination, startHave = have) }.use { scene ->
+        ImageComposeScene(1440, 900, Density(1f)) { JaskDesktopApp(onPlay = { _, _, _ -> }, start = destination, startHave = have) }.use { scene ->
             // Catalogue loads and artwork arrive asynchronously: keep drawing frames until they have landed.
             val start = System.nanoTime()
             var image = scene.render(0)
@@ -32,6 +32,19 @@ fun main(args: Array<String>) {
             }
             File(dir, "$name.png").writeBytes(image.encodeToData(EncodedImageFormat.PNG)!!.bytes)
             println("shot $name ${image.width}x${image.height}")
+        }
+    }
+    if (only.isEmpty() || only.any { it in "desktop-player" }) {
+        // The player with its controls showing; the video itself may be missing where libmpv isn't loaded.
+        val own = ServerMedia.titles().firstOrNull { it.first.isShow }?.first
+        val file = own?.files?.getOrNull(2)
+        ImageComposeScene(1440, 900, Density(1f)) {
+            Player(Playing(file?.url ?: "http://127.0.0.1:7000/none", "${own?.title} · ${file?.label}", null), onFullscreen = {}, onClose = {})
+        }.use { scene ->
+            var image = scene.render(0)
+            repeat(25) { Thread.sleep(100); Snapshot.sendApplyNotifications(); image = scene.render(it * 100_000_000L) }
+            File(dir, "desktop-player.png").writeBytes(image.encodeToData(EncodedImageFormat.PNG)!!.bytes)
+            println("shot desktop-player")
         }
     }
     exitProcess(0)

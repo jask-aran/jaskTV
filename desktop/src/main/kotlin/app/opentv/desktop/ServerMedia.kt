@@ -7,7 +7,10 @@ import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 
 /** One of your own files on the jaskTV server, playable by its URL. */
-data class OwnedFile(val label: String, val season: Int?, val episode: Int?, val url: String)
+data class OwnedFile(val label: String, val season: Int?, val episode: Int?, val url: String, val id: String = "") {
+    /** The key playback positions are saved under. */
+    val mediaKey get() = "own:$id"
+}
 
 /**
  * Your own media from the jaskTV server on this PC (localhost: the server lets this machine read its library
@@ -28,17 +31,20 @@ object ServerMedia {
     private val http = OkHttpClient.Builder().connectTimeout(2, TimeUnit.SECONDS).readTimeout(10, TimeUnit.SECONDS).build()
 
     /** Your titles, newest first: a film per file, a show per series with its episodes. Empty when no server answers. */
-    fun titles(): List<Pair<Title, Long>> {
+    fun titles(): List<Pair<Title, Long>> = titles(quiet = false).orEmpty()
+
+    /** As [titles], but null when the server doesn't answer (the sidebar's status). */
+    fun titles(quiet: Boolean): List<Pair<Title, Long>>? {
         val files = runCatching {
             http.newCall(Request.Builder().url("$BASE/media").build()).execute().use { r -> Json.parseToJsonElement(r.body!!.string()).jsonObject["files"]!!.jsonArray.map { parse(it.jsonObject) } }
-        }.getOrElse { System.err.println("ServerMedia: $it"); return emptyList() }
+        }.getOrElse { if (!quiet) System.err.println("ServerMedia: $it"); return null }
         fun url(f: File) = "$BASE/media/${f.id}/" + URLEncoder.encode(f.filename ?: "video.mkv", "UTF-8").replace("+", "%20")
         return files.groupBy { if (it.kind == "episode") "show:" + (it.tmdb?.toString() ?: it.guess_title.lowercase()) else "own:" + (it.tmdb?.toString() ?: it.id) }
             .map { (key, group) ->
                 val f = group.first()
                 val show = f.kind == "episode"
                 val owned = group.sortedWith(compareBy({ it.season ?: 0 }, { it.episode ?: 0 })).map {
-                    OwnedFile(if (show) "S${it.season ?: 1} E${it.episode ?: 0}" else (it.filename ?: "File"), it.season, it.episode, url(it))
+                    OwnedFile(if (show) "S${it.season ?: 1} E${it.episode ?: 0}" else (it.filename ?: "File"), it.season, it.episode, url(it), it.id)
                 }
                 Title("own-$key", f.title ?: f.guess_title, f.poster, f.backdrop, f.year, null, f.overview, isShow = show, files = owned) to group.maxOf { it.added }
             }.sortedByDescending { it.second }

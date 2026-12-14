@@ -57,31 +57,35 @@ fun SharedBrowseBar(browse: SharedBrowse, counts: Map<SharedHave, Int?>, onChang
         horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
         SharedHave.entries.forEach { have ->
             val count = if (have == SharedHave.ALL) null else counts[have] ?: return@forEach
-            BrowseChip(if (count == null) have.label else "${have.label}  $count", browse.have == have) {
+            SharedChip(if (count == null) have.label else "${have.label}  $count", browse.have == have) {
                 onChange(browse.copy(have = have))
             }
         }
-        if (browse.active) {
-            var open by remember { mutableStateOf(false) }
-            Box {
-                BrowseChip(browse.sort.label, selected = false, dropdown = true) { open = true }
-                DropdownMenu(open, onDismissRequest = { open = false }) {
-                    SharedSort.entries.forEach { sort ->
-                        DropdownMenuItem(text = { Text(sort.label, fontWeight = if (sort == browse.sort) FontWeight.SemiBold else FontWeight.Normal) },
-                            onClick = { open = false; onChange(browse.copy(sort = sort)) })
-                    }
-                }
+        if (browse.active) SharedSortMenu(browse.sort) { onChange(browse.copy(sort = it)) }
+    }
+}
+
+/** The Sort chip and its menu. */
+@Composable
+fun SharedSortMenu(sort: SharedSort, onSort: (SharedSort) -> Unit) {
+    var open by remember { mutableStateOf(false) }
+    Box {
+        SharedChip(sort.label, selected = false, dropdown = true) { open = true }
+        DropdownMenu(open, onDismissRequest = { open = false }) {
+            SharedSort.entries.forEach { s ->
+                DropdownMenuItem(text = { Text(s.label, fontWeight = if (s == sort) FontWeight.SemiBold else FontWeight.Normal) },
+                    onClick = { open = false; onSort(s) })
             }
         }
     }
 }
 
 @Composable
-private fun BrowseChip(label: String, selected: Boolean, dropdown: Boolean = false, onClick: () -> Unit) {
+fun SharedChip(label: String, selected: Boolean, dropdown: Boolean = false, onClick: () -> Unit) {
     val shape = RoundedCornerShape(50)
     Row(Modifier.height(34.dp).clip(shape)
-        .background(if (selected) Color.White else Color.White.copy(alpha = .10f))
-        .border(1.dp, if (selected) Color.Transparent else Color.White.copy(alpha = .14f), shape)
+        .background(if (selected) Color.White else Color(0xCC1A1A1A))
+        .border(1.dp, if (selected) Color.Transparent else Color.White.copy(alpha = .16f), shape)
         .clickable(onClick = onClick).padding(start = 14.dp, end = if (dropdown) 8.dp else 14.dp),
         verticalAlignment = Alignment.CenterVertically) {
         Text(label, color = if (selected) Color.Black else Color(0xFFEDEDED), style = MaterialTheme.typography.labelLarge,

@@ -19,6 +19,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.grid.LazyGridScope
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material3.Icon
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyRow
@@ -91,6 +92,8 @@ data class SharedMediaCard(
     val quality: Int = 0,
     val available: Boolean = true,
     val comingSoon: String? = null,
+    /** On your jaskTV server: a small mark on the poster. */
+    val owned: Boolean = false,
 )
 
 @Immutable
@@ -407,6 +410,10 @@ private fun SharedPosterBadges(card: SharedMediaCard, modifier: Modifier = Modif
         if (label.isNotBlank()) BadgeText(label, Modifier.align(Alignment.TopEnd).padding(5.dp))
         card.networkLogo?.takeIf(String::isNotBlank)?.let {
             JaskImage(it, null, Modifier.align(Alignment.TopEnd).padding(top = 30.dp, end = 8.dp).widthIn(max = 54.dp).height(13.dp))
+        }
+        if (card.owned) Box(Modifier.align(Alignment.BottomEnd).padding(6.dp).size(20.dp).clip(CircleShape).background(Color.White),
+            contentAlignment = Alignment.Center) {
+            Icon(Icons.Filled.Check, "On your server", tint = Color.Black, modifier = Modifier.size(14.dp))
         }
         val foot = listOfNotNull(card.year?.toString(), card.status, card.rating?.takeIf { it > 0 }?.let { "★ ${ratingText(it)}" })
         if (foot.isNotEmpty()) BadgeText(foot.joinToString(" · "), Modifier.align(Alignment.BottomStart).padding(6.dp))
