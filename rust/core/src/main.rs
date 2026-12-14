@@ -589,7 +589,7 @@ impl Core {
             input,select,button{{font:inherit;background:#232220;color:#ecebe8;border:1px solid #3a3936;border-radius:8px;padding:5px 9px}}\
             button{{cursor:pointer}}button:hover{{background:#302f2c}}.row{{margin:10px 0;display:flex;gap:8px;align-items:center;flex-wrap:wrap}}.fix{{display:flex;gap:6px}}code{{color:#cfccc6}}\
             header{{display:flex;align-items:center;gap:18px;margin-bottom:14px;flex-wrap:wrap}}.tab{{text-decoration:none;color:#a19d97;padding:6px 12px;border-radius:999px}}\
-            .tab.on{{background:#2b2a27;color:#fff}}.cards{{display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:10px}}\
+            .tab.on{{background:#2b2a27;color:#fff}}.cards{{display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:10px}}.kv td{{padding:3px 4px;font-size:13px;border:0}}.kv td:first-child{{color:#a19d97;width:45%}}.kv td:last-child{{word-break:break-word}}\
             .card{{background:#1d1c1a;border:1px solid #2a2927;border-radius:12px;padding:12px 14px}}.card b{{display:block;font-size:20px;margin-top:2px}}\
             progress{{width:100%;accent-color:#ddd}}</style><header><h1>jaskTV server</h1><nav>{nav}</nav>{}</header>{note}{body}",
             if page == "overview" { "./" } else { "../" },
@@ -620,7 +620,6 @@ impl Core {
         let queue = downloads["items"].as_array().map(|a| a.iter().filter(|i| i["state"] != "done").count()).unwrap_or(0);
         let kept = downloads["items"].as_array().map(|a| a.iter().filter(|i| i["state"] == "done").count()).unwrap_or(0);
         let devices = self.lan.linked();
-        let settings: Vec<String> = self.link.synced(|s| s.settings.keys().cloned().collect());
         let size = |p: std::path::PathBuf| { fn walk(p: &std::path::Path, n: &mut u64, depth: u8) {
             if depth > 6 { return; } let Ok(rd) = std::fs::read_dir(p) else { return };
             for e in rd.flatten() { match e.metadata() { Ok(m) if m.is_dir() => walk(&e.path(), n, depth + 1), Ok(m) => *n += m.len(), _ => {} } } }
@@ -644,8 +643,7 @@ impl Core {
         out += "</table><p class=dim><a href=admin/services>Manage services</a></p>";
         out += &format!("<h2>Caches</h2><table><tr><td>Posters and backdrops</td><td>{}</td></tr><tr><td>Title details (TMDB, scores)</td><td>{}</td></tr><tr><td>Playlist lists for devices</td><td>{}</td></tr><tr><td>Torrent data</td><td>{}</td></tr></table>",
             size(base_dir().join("cache").join("images")), size(base_dir().join("cache").join("meta")), size(base_dir().join("cache").join("provider")), size(base_dir().join("services").join("torrserver")));
-        out += &format!("<h2>Settings from your devices</h2><p>{}</p><p class=dim>Synced through the account; values (keys and passwords) aren't shown.</p>",
-            if settings.is_empty() { "<span class=dim>None yet</span>".into() } else { settings.iter().map(|k| format!("<code>{}</code>", e(k))).collect::<Vec<_>>().join(" · ") });
+        out += &settings_section(&self.link.synced(|s| s.settings.clone()));
         // Updating: the build staged beside the server, one click.
         out += &format!("<h2>Version</h2><p>This server runs <b>{}</b>.</p>", env!("CARGO_PKG_VERSION"));
         match update::staged_version() {
@@ -730,6 +728,47 @@ impl Core {
             .code{{font-family:ui-monospace,monospace;letter-spacing:.1em}}.dim{{color:#a19d97;font-size:14px}}code{{color:#a19d97}}</style>\
             <h1>jaskTV server {}</h1>{body}", env!("CARGO_PKG_VERSION"))
     }
+}
+
+/// The settings your devices sync, as people read them: grouped (everywhere, then per kind of device), values in
+/// words, and anything that is a credential masked to its last four characters.
+fn settings_section(settings: &std::collections::BTreeMap<String, Value>) -> String {
+    fn secret(name: &str) -> bool {
+        let n = name.to_ascii_lowercase();
+        ["key", "password", "pass", "secret", "token", "auth", "cookie"].iter().any(|w| n.ends_with(w) || n.contains(&format!("{w}_")))
+    }
+    fn mask(v: &str) -> String {
+        let tail: String = v.chars().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect();
+        if v.chars().count() <= 6 { "set".into() } else { format!("set ••••{tail}") }
+    }
+    fn words(name: &str, v: &Value) -> String {
+        match v {
+            Value::Null => "—".into(),
+            Value::Bool(b) => if *b { "On".into() } else { "Off".into() },
+            Value::String(t) if secret(name) => mask(t),
+            Value::String(t) if t.is_empty() => "—".into(),
+            Value::String(t) => t.clone(),
+            Value::Number(n) => n.to_string(),
+            Value::Array(a) if a.is_empty() => "none".into(),
+            Value::Array(a) => a.iter().map(|x| match x { Value::Object(o) => o.get("name").or(o.get("title")).and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| format!("{} fields", o.len())), _ => words(name, x) }).collect::<Vec<_>>().join(", "),
+            Value::Object(o) => o.iter().map(|(k, x)| format!("{k}: {}", if secret(k) || secret(name) && k.contains("pass") { match x { Value::String(t) => mask(t), _ => "set".into() } } else { words(k, x) })).collect::<Vec<_>>().join(" · "),
+        }
+    }
+    // A JSON string holding JSON (some devices store lists that way) is read as what it holds.
+    let value = |v: &Value| match v { Value::String(t) if t.starts_with('[') || t.starts_with('{') => serde_json::from_str(t).unwrap_or(v.clone()), _ => v.clone() };
+    let label = |k: &str| { let mut out = String::new(); for (i, c) in k.chars().enumerate() { if c.is_uppercase() && i > 0 { out.push(' '); } out.push(if i == 0 { c.to_ascii_uppercase() } else { c.to_ascii_lowercase() }); } out };
+    if settings.is_empty() { return "<h2>Settings from your devices</h2><p class=dim>None yet.</p>".into(); }
+    let mut groups: Vec<(&str, Vec<(String, String)>)> = vec![("Everywhere", vec![]), ("Phones", vec![]), ("Tablets", vec![]), ("TVs", vec![])];
+    for (k, v) in settings {
+        let (g, name) = match k.split_once('.') { Some(("phone", n)) => (1, n), Some(("tablet", n)) => (2, n), Some(("tv", n)) => (3, n), _ => (0, k.as_str()) };
+        groups[g].1.push((label(name), words(name, &value(v))));
+    }
+    let mut out = String::from("<h2>Settings from your devices</h2><div class=cards style=grid-template-columns:repeat(auto-fill,minmax(300px,1fr))>");
+    for (g, rows) in groups.iter().filter(|(_, r)| !r.is_empty()) {
+        out += &format!("<div class=card><span class=dim>{g}</span><table class=kv>{}</table></div>",
+            rows.iter().map(|(k, v)| format!("<tr><td>{}</td><td title=\"{}\">{}</td></tr>", escape(k), escape(v), escape(&if v.chars().count() > 60 { format!("{}…", v.chars().take(60).collect::<String>()) } else { v.clone() }))).collect::<String>());
+    }
+    out + "</div><p class=dim>Synced through your jaskTV account. Keys and passwords show only their last four characters.</p>"
 }
 
 /// A few bits to keep two exports at once from sharing a file name.
