@@ -317,13 +317,12 @@ internal fun JaskChromeFrame(
             val navFade = Modifier.graphicsLayer { alpha = .72f + .28f * chromeAlpha }
             // Dim behind the status bar and header so the brand and clock read over artwork; cheap, no blur. Stays
             // partly while the header is away, so the dimmed navigation still reads over art scrolling under it.
-            // Touch, scrolled down: content runs under the header, so its band is denser and reaches past the buttons
-            // (titles like "What's on" read through the light one). At the top, and on TV, the light band over the art.
+            // Touch keeps the light band whether scrolled or not (a denser band that snapped in on scroll looked janky).
             Box(Modifier.graphicsLayer { alpha = .7f + .3f * chromeAlpha }.align(Alignment.TopCenter).fillMaxWidth()
-                .height(statusBar + if (wide) (if (away || scrolledAway) 128.dp else 88.dp) else 112.dp).background(
+                .height(statusBar + if (wide) (if (away) 128.dp else 88.dp) else 112.dp).background(
                 // TV with focus down the page is the same case: rows scroll up under the header.
                 // scrolledAway is only ever set on touch (phones and tablets); away is the TV case.
-                if (scrolledAway || away) Brush.verticalGradient(0f to Color(0xFF0E0D0C).copy(alpha = .97f), .6f to Color(0xFF0E0D0C).copy(alpha = .9f),
+                if (away) Brush.verticalGradient(0f to Color(0xFF0E0D0C).copy(alpha = .97f), .6f to Color(0xFF0E0D0C).copy(alpha = .9f),
                     .8f to Color(0xFF0E0D0C).copy(alpha = .5f), 1f to Color.Transparent)
                 else Brush.verticalGradient(
                 if (wide) listOf(Color(0xFF141312).copy(alpha = .9f), Color(0xFF141312).copy(alpha = .55f), Color.Transparent)
