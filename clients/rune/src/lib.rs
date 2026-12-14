@@ -428,8 +428,12 @@ pub fn start() {
     })
     .on_ready(move |_| {
         // The desktop app's scale: the screen's width over 1500 points, between 1 and 1.4.
-        let zoom = rune::displays().into_iter().find(|d| d.primary)
-            .map(|d| ((d.size.0 as f64 / d.scale.max(1.0)) / 1500.0).clamp(1.0, 1.4) as f32).unwrap_or(1.0);
+        #[cfg(not(target_arch = "wasm32"))]
+        let width = rune::displays().into_iter().find(|d| d.primary).map(|d| d.size.0 as f64 / d.scale.max(1.0));
+        // In a browser: the screen's width in CSS pixels.
+        #[cfg(target_arch = "wasm32")]
+        let width = web_sys::window().and_then(|w| w.screen().ok()).and_then(|s| s.width().ok()).map(f64::from);
+        let zoom = width.map(|w| (w / 1500.0).clamp(1.0, 1.4) as f32).unwrap_or(1.0);
         ready.update(move |s, tx| { tx.instant(); s.zoom = zoom; s.load_home(0); s.load_home(1); s.load_library(); })
     })
     .run();

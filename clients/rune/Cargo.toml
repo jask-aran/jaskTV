@@ -33,4 +33,4 @@ ureq = { version = "3", default-features = false }
 wasm-bindgen = { workspace = true }
 wasm-bindgen-futures = { workspace = true }
 js-sys = { workspace = true }
-web-sys = { workspace = true, features = ["Window", "Request", "RequestInit", "Response", "Headers", "Location"] }
+web-sys = { workspace = true, features = ["Window", "Request", "RequestInit", "Response", "Headers", "Location", "Screen"] }

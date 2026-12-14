@@ -19,6 +19,7 @@ if [ "${1:-}" = web ]; then
   grep -q '"examples/jasktv"' "$local_rune/Cargo.toml" || sed -i 's|    "examples/hello",|    "examples/hello",\n    "examples/jasktv",|' "$local_rune/Cargo.toml"
   out=/mnt/c/Users/jaska/jaskTV-build/core/web
   (cd "$local_rune" && CARGO_BUILD_JOBS=${JOBS:-6} scripts/web-build.sh jasktv --out "$PWD/target/jasktv-web" "${@:2}") || exit 1
+  python3 tools/rune-web-fix.py "$local_rune/target/jasktv-web" || exit 1
   mkdir -p "$out" && rsync -a --delete "$local_rune/target/jasktv-web/" "$out/" && echo "web client in $out (http://localhost:7000/web/)"
   exit 0
 fi
