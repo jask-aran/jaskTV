@@ -44,6 +44,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -78,6 +79,11 @@ fun DownloadsScreen(onPlay: (mediaKey: String, url: String, title: String) -> Un
     val items by remember { repo.observe() }.collectAsState(initial = emptyList())
     var confirmDelete by remember { mutableStateOf<Download?>(null) }
     val scope = rememberCoroutineScope()
+    // The home library on jasktv-core, looked at every few seconds while this page is open (its downloads move).
+    var home by remember { mutableStateOf<app.opentv.account.CoreLibrary.Listing?>(null) }
+    var confirmHome by remember { mutableStateOf<app.opentv.account.CoreLibrary.Item?>(null) }
+    LaunchedEffect(Unit) { while (true) { home = app.opentv.account.CoreLibrary.list(); kotlinx.coroutines.delay(3000) } }
+    val homeName = app.opentv.account.CoreLibrary.core()?.name
 
     val films = items.filter { it.download.kind == KIND_MOVIE }
     val episodes = items.filter { it.download.kind == KIND_EPISODE }
@@ -101,7 +107,7 @@ fun DownloadsScreen(onPlay: (mediaKey: String, url: String, title: String) -> Un
             MobileDataChip(repo)
         }
         val usedLine = stringResource(R.string.dl_used, Formatter.formatShortFileSize(context, used), Formatter.formatShortFileSize(context, repo.freeBytes()))
-        if (items.isEmpty()) {
+        if (items.isEmpty() && home?.items.isNullOrEmpty()) {
             AllFilesAccessRow(repo)
             Box(Modifier.fillMaxSize().padding(32.dp), contentAlignment = Alignment.Center) {
                 Text(stringResource(R.string.dl_empty), textAlign = TextAlign.Center, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -136,8 +142,31 @@ fun DownloadsScreen(onPlay: (mediaKey: String, url: String, title: String) -> Un
                         DownloadRow(item, onPlay = { play(item, onPlay) }, onDelete = { confirmDelete = item.download })
                     }
                 }
+                // What core keeps for every device at home: plays from core on the home network.
+                val homeItems = home?.items.orEmpty()
+                if (homeItems.isNotEmpty()) {
+                    heading("h:home", "Home library" + (homeName?.let { " · $it" } ?: ""))
+                    items(homeItems, key = { "c" + it.id }) { c ->
+                        HomeRow(c, onPlay = { app.opentv.account.CoreLibrary.playUrl(c)?.let { url ->
+                            onPlay("core:${c.id}", url, homeTitle(c)) } }, onDelete = { confirmHome = c })
+                    }
+                }
             }
         }
+    }
+
+    confirmHome?.let { c ->
+        AlertDialog(
+            onDismissRequest = { confirmHome = null },
+            text = { Text("Delete ${homeTitle(c)} from the home library? Every device loses it.") },
+            confirmButton = {
+                TextButton(onClick = { scope.launch { app.opentv.account.CoreLibrary.remove(c.id); home = app.opentv.account.CoreLibrary.list() }; confirmHome = null },
+                    modifier = Modifier.jaskFocusRing()) { Text(stringResource(R.string.dl_delete)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmHome = null }, modifier = Modifier.jaskFocusRing()) { Text(stringResource(R.string.common_cancel)) }
+            },
+        )
     }
 
     confirmDelete?.let { d ->
@@ -159,6 +188,43 @@ fun DownloadsScreen(onPlay: (mediaKey: String, url: String, title: String) -> Un
 private fun play(item: DownloadRepository.Item, onPlay: (String, String, String) -> Unit) {
     val file = item.fileUri ?: return
     if (item.state == DownloadRepository.State.DONE) onPlay(item.download.mediaKey, file, item.download.title)
+}
+
+private fun homeTitle(c: app.opentv.account.CoreLibrary.Item) =
+    if (c.season != null && c.episode != null) "${c.title} · S${c.season} E${c.episode}" else c.title
+
+/** A copy in core's home library: its poster, title, size and where it came from, and how its download is going. */
+@Composable
+private fun HomeRow(c: app.opentv.account.CoreLibrary.Item, onPlay: () -> Unit, onDelete: () -> Unit) {
+    val context = LocalContext.current
+    val done = c.state == "done"
+    Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(androidx.compose.ui.graphics.Color.White.copy(alpha = 0.07f))
+        .clickable(enabled = done, onClick = onPlay).padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
+        AsyncImage(model = c.poster, contentDescription = null, modifier = Modifier.size(width = 40.dp, height = 58.dp).clip(RoundedCornerShape(6.dp)))
+        Spacer(Modifier.width(12.dp))
+        Column(Modifier.weight(1f)) {
+            Text(homeTitle(c), style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis, color = androidx.compose.ui.graphics.Color.White)
+            val about = listOfNotNull(c.size.takeIf { it > 0 }?.let { Formatter.formatShortFileSize(context, it) }, c.label.takeIf(String::isNotBlank)).joinToString(" · ")
+            if (about.isNotBlank()) Text(about, style = MaterialTheme.typography.bodySmall, color = androidx.compose.ui.graphics.Color.White.copy(alpha = 0.6f), maxLines = 1)
+            val status = when (c.state) {
+                "done" -> "On the home library"
+                "failed" -> c.error ?: "Failed"
+                "running" -> if (c.size > 0) "Saving · ${Formatter.formatShortFileSize(context, c.got)} of ${Formatter.formatShortFileSize(context, c.size)}" else "Saving · ${Formatter.formatShortFileSize(context, c.got)}"
+                else -> "Waiting its turn"
+            }
+            Text(status, style = MaterialTheme.typography.bodySmall, color = if (c.state == "failed") MaterialTheme.colorScheme.error
+                else androidx.compose.ui.graphics.Color.White.copy(alpha = if (done) 0.5f else 0.9f))
+            if (c.state == "running") {
+                Spacer(Modifier.height(6.dp))
+                if (c.size > 0) LinearProgressIndicator(progress = { c.got.toFloat() / c.size }, modifier = Modifier.fillMaxWidth(),
+                    color = androidx.compose.ui.graphics.Color.White.copy(alpha = 0.85f), drawStopIndicator = {})
+                else LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = androidx.compose.ui.graphics.Color.White.copy(alpha = 0.85f))
+            }
+        }
+        IconButton(onClick = onDelete, modifier = Modifier.jaskFocusRing()) {
+            Icon(Icons.Filled.Delete, contentDescription = stringResource(R.string.dl_delete), tint = androidx.compose.ui.graphics.Color.White.copy(alpha = 0.7f))
+        }
+    }
 }
 
 @Composable

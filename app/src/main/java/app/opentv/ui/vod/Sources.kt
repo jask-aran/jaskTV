@@ -173,7 +173,19 @@ fun SourcesSheet(title: String, subtitle: String?, mode: SourceMode, onMode: ((S
                 app.opentv.ui.settings.JaskChoicePill("Watch", selected = mode == SourceMode.WATCH) { onMode(SourceMode.WATCH) }
                 app.opentv.ui.settings.JaskChoicePill("Download", selected = mode == SourceMode.DOWNLOAD) { onMode(SourceMode.DOWNLOAD) }
             }
-            Text(if (mode == SourceMode.DOWNLOAD) "Download · saves to this device" else "Watch · streams now", color = Color(0xFF9E9E9E), style = MaterialTheme.typography.labelMedium, modifier = Modifier.padding(top = 6.dp))
+            val cores by app.opentv.account.CoreDirectory.available.collectAsState()
+            val core = cores.firstOrNull { "library" in it.capabilities }
+            val dest by app.opentv.account.CoreLibrary.destination.collectAsState()
+            // Save to: this device, or core's storage (the home library every device can play from).
+            if (mode == SourceMode.DOWNLOAD && core != null) Row(Modifier.padding(top = 10.dp), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Save to", color = Color(0xFF9E9E9E), style = MaterialTheme.typography.labelMedium)
+                app.opentv.ui.settings.JaskChoicePill("This device", selected = dest == app.opentv.account.CoreLibrary.Destination.DEVICE) {
+                    app.opentv.account.CoreLibrary.destination.value = app.opentv.account.CoreLibrary.Destination.DEVICE }
+                app.opentv.ui.settings.JaskChoicePill("Home library", selected = dest == app.opentv.account.CoreLibrary.Destination.CORE) {
+                    app.opentv.account.CoreLibrary.destination.value = app.opentv.account.CoreLibrary.Destination.CORE }
+            }
+            else Text(if (mode == SourceMode.DOWNLOAD) "Download · saves to this device" else "Watch · streams now", color = Color(0xFF9E9E9E), style = MaterialTheme.typography.labelMedium, modifier = Modifier.padding(top = 6.dp))
             top()
             content()
             Spacer(Modifier.padding(bottom = 14.dp))

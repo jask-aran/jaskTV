@@ -583,9 +583,15 @@ class VodViewModel(app: Application) : AndroidViewModel(app) {
     /** Saves [template] from [url] (one episode's file inside a torrent pack, through core). */
     suspend fun downloadUrl(url: String, template: Download): String = downloadProvider(template.copy(sourceUrl = url))
 
+    /** The Download sheet's "Save to" says core, and a core with storage is here. */
+    private fun toCore() = app.opentv.account.CoreLibrary.destination.value == app.opentv.account.CoreLibrary.Destination.CORE &&
+        app.opentv.account.CoreLibrary.core() != null
+
     /** Queues several downloads (a season, a show): they go one at a time. */
     suspend fun downloadAll(downloads: List<Download>): String {
         if (downloads.isEmpty()) return "Nothing to download"
+        if (toCore()) { downloads.forEach { app.opentv.account.CoreLibrary.add(it) }
+            return "Saving ${downloads.size} episodes to ${app.opentv.account.CoreLibrary.core()?.name}, one at a time" }
         var last: app.opentv.data.repo.DownloadRepository.Start? = null
         for (d in downloads) { last = graph.downloadRepository.enqueue(d); if (last is app.opentv.data.repo.DownloadRepository.Start.NoSpace) break }
         return if (last is app.opentv.data.repo.DownloadRepository.Start.NoSpace) "Not enough space on this device for all of them"
@@ -594,7 +600,7 @@ class VodViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Saves a provider copy to this device. Returns what to tell the user. */
     suspend fun downloadProvider(download: Download): String =
-        when (graph.downloadRepository.enqueue(download)) {
+        if (toCore()) app.opentv.account.CoreLibrary.add(download) else when (graph.downloadRepository.enqueue(download)) {
             is app.opentv.data.repo.DownloadRepository.Start.NoSpace -> "Not enough space on this device"
             app.opentv.data.repo.DownloadRepository.Start.Queued -> "Queued: ${download.title}"
             else -> "Downloading ${download.title}"
@@ -607,6 +613,7 @@ class VodViewModel(app: Application) : AndroidViewModel(app) {
      */
     suspend fun downloadRelease(release: app.opentv.torrent.Release, template: Download): String {
         val url = playableRelease(release) ?: return "Couldn't start that copy (is the core at home running?)"
+        if (toCore()) return app.opentv.account.CoreLibrary.add(template.copy(sourceUrl = url), release.summary.substringBefore(" · "))
         return when (val r = graph.downloadRepository.enqueue(template.copy(sourceUrl = url, tag = release.summary.substringBefore(" · ")))) {
             is app.opentv.data.repo.DownloadRepository.Start.NoSpace -> "Not enough space on this device"
             app.opentv.data.repo.DownloadRepository.Start.Queued -> "Queued: ${template.title}"
