@@ -53,7 +53,6 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import app.opentv.data.model.PlaybackPosition
 import app.opentv.desktop.mpv.MpvPlayerEngine
 import app.opentv.desktop.mpv.MpvPlayerEngineFactory
 import app.opentv.player.PlaybackRequest
@@ -74,7 +73,9 @@ import java.util.prefs.Preferences
  * episodes), and where its opening titles and end credits are (your own files: the server finds them).
  */
 data class Playing(val url: String, val title: String, val key: String?, val subtitle: String? = null, val next: List<Playing> = emptyList(),
-    val intro: Skip? = null, val credits: Skip? = null)
+    val intro: Skip? = null, val credits: Skip? = null,
+    /** Where to start, ms (the server's saved position). */
+    val start: Long? = null)
 
 /** A stretch to offer skipping, in seconds into the file. */
 data class Skip(val start: Double, val end: Double) {
@@ -139,14 +140,13 @@ private fun PlayerFor(p: Playing, fullscreen: Boolean, onFullscreen: () -> Unit,
     val engine = remember { runCatching { MpvPlayerEngineFactory().create(scope) } }
     val e = engine.getOrNull()
     val mpv = e as? MpvPlayerEngine
-    val positions = remember { DesktopGraph.database.positions() }
     val next = p.next.firstOrNull()?.let { it.copy(next = p.next.drop(1)) }
     fun save() {
         val e2 = e ?: return
         val key = p.key ?: return
         val pos = e2.positionMillis; val dur = e2.durationMillis
         if (dur <= 0 || pos < 5_000) return
-        kotlinx.coroutines.runBlocking(Dispatchers.IO) { positions.upsert(PlaybackPosition(1L, key, pos, dur, System.currentTimeMillis())) }
+        Thread { Api.savePosition(key, pos, dur) }.start()
     }
     var volume by remember { mutableStateOf(PlayerPrefs.volume) }
     var muted by remember { mutableStateOf(false) }
@@ -162,11 +162,11 @@ private fun PlayerFor(p: Playing, fullscreen: Boolean, onFullscreen: () -> Unit,
     // Resume once the length is known; then save every 5 s.
     LaunchedEffect(e) {
         val e2 = e ?: return@LaunchedEffect
-        val saved = p.key?.let { k -> withContext(Dispatchers.IO) { positions.get(1L, k) } }
         while (e2.durationMillis <= 0) delay(200)
-        if (saved != null && !saved.isFinished && saved.positionMillis > 30_000) e2.seekTo(saved.positionMillis - 3_000)
+        val saved = p.start?.let { Position(it, e2.durationMillis) }
+        if (saved != null && !saved.finished && saved.p > 30_000) e2.seekTo(saved.p - 3_000)
         ShotSeek?.let { e2.seekTo((it * 1000).toLong()) }
-        while (true) { delay(5_000); withContext(Dispatchers.IO) { runCatching { save() } } }
+        while (true) { delay(5_000); runCatching { save() } }
     }
     val state = e?.state?.collectAsState()?.value
     val status = e?.status?.collectAsState()?.value

@@ -1,7 +1,7 @@
 //! The screens. Sizes and colours follow the Compose desktop app (desktop/…/DesktopChrome.kt, JaskDesktop.kt and the
 //! shared SharedMediaHome.kt), so the two read the same side by side.
 
-use rune::{Color, Cursor, Cx, El, Phase, ScrollSpec, SurfaceFit, TextStyle, Tx, col, el, icon, row, text, text_input};
+use rune::{Align, Color, Cursor, Cx, El, ElementShader, Phase, ScrollSpec, ShaderSpec, Side, SurfaceFit, TextStyle, Tx, col, el, icon, row, text, text_input};
 
 use crate::icons;
 use crate::model::*;
@@ -33,6 +33,7 @@ fn art(s: &State, src: Option<&str>, size: &str, b: El) -> El {
 }
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
+    cx.zoom(s.zoom);
     let (w, h) = cx.window_size();
     cx.caption_color(Color::WHITE);
     if let Some(p) = &s.play { return player(s, p, w, h); }
@@ -44,6 +45,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             Dest::Live => message("Live TV comes next on desktop."),
         } };
     let mut root = el().w_full().h_full().fill(c(CANVAS))
+        .child(waves(s))
         .child(col().key("page").w_full().h_full().scroll(ScrollSpec { stick_bottom: false }).child(page))
         // The top strip moves the window (Windows' caption buttons sit over its right end).
         .child(el().key("drag").pin(Some(PAGE_START), Some(0.0), Some(140.0), None).h(HEADER).window_drag())
@@ -52,7 +54,106 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         root = root.child(glass_circle(&icons::BACK, "Back (Esc)", 46.0).key("back").absolute(PAGE_START + 20.0, 20.0)
             .on_press(|s: &mut State, tx: &mut Tx| s.back(tx)));
     }
+    if let Some(m) = s.menu {
+        // A press anywhere else closes the dropdown.
+        root = root.child(el().key("menu-catch").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).on_press(|s: &mut State| s.menu = None))
+            .child(menu(s, m));
+    }
     root
+}
+
+const WAVES_WGSL: &str = r#"
+fn bayer2(a0: vec2<f32>) -> f32 { let a = floor(a0); return fract(a.x / 2.0 + a.y * a.y * 0.75); }
+fn bayer8(a: vec2<f32>) -> f32 { return bayer2(0.25 * a) * 0.0625 + bayer2(0.5 * a) * 0.25 + bayer2(a); }
+@fragment
+fn fs_main(in: RuneShaderIn) -> @location(0) vec4<f32> {
+    let view = u_rune.size * u_rune.scale;
+    let xy = in.uv * view;
+    let time = u_rune.params[0].x;
+    let cell = floor(xy / 2.0);
+    let p = cell * 2.0 / view.y;
+    let q = p * 2.2 + 0.45 * vec2<f32>(sin(p.y * 2.6 + time * 0.2), cos(p.x * 2.1 - time * 0.16));
+    let field = sin(q.x * 1.9 + time * 0.12) + sin(q.y * 2.7 - time * 0.1) + sin((q.x + q.y) * 1.3 + time * 0.07)
+        + sin(length(q - vec2<f32>(1.6, 0.9)) * 3.1 - time * 0.17);
+    let tone = min(3.0, floor(clamp(field * 0.125 + 0.5, 0.0, 1.0) * 3.0 + bayer8(cell)));
+    var ink = u_rune.params[1];
+    if (tone >= 0.5) { ink = u_rune.params[2]; }
+    if (tone >= 1.5) { ink = u_rune.params[3]; }
+    if (tone >= 2.5) { ink = u_rune.params[4]; }
+    let down = xy.y / view.y;
+    return rune_from_srgb(vec4<f32>(ink.rgb * (1.0 - 0.6 * smoothstep(0.25, 1.0, down)), 1.0));
+}
+"#;
+
+thread_local! { static WAVES: ShaderSpec = ShaderSpec::new(WAVES_WGSL); }
+
+/// The desktop app's moving background: dithered waves in four tones of the current art's colour.
+fn waves(s: &State) -> El {
+    let shader = WAVES.with(|spec| ElementShader::new(spec))
+        .live_f32(&s.waves_time).uniform_f32(0.0).uniform_f32(0.0).uniform_f32(0.0)
+        .live_vec4(&s.inks[0]).live_vec4(&s.inks[1]).live_vec4(&s.inks[2]).live_vec4(&s.inks[3]);
+    el().key("waves").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(Color::BLACK).shader(shader)
+}
+
+/// The open dropdown, under its button.
+fn menu(s: &State, m: &'static str) -> El {
+    let options: Vec<(String, bool)> = match m {
+        "sort" => SORTS.iter().enumerate().map(|(i, l)| (l.to_string(), s.lib_sort == i as u8)).collect(),
+        _ => std::iter::once(("All genres".to_string(), s.lib_genre.is_none()))
+            .chain(genres(s).into_iter().map(|g| { let on = s.lib_genre.as_deref() == Some(&g); (g, on) })).collect(),
+    };
+    col().key(format!("menu-{m}")).anchored(format!("dd-{m}"), Side::Bottom, Align::Start, 6.0).w(220.0).padding(6.0).radius(14.0)
+        .backdrop_blur(24.0).fill(c(0x1C1C1E).alpha(0.92)).border(1.0, white(0.14)).box_shadow(rune::Shadow::core_animation(0.0, 10.0, 15.0, black(0.45)))
+        .children(options.into_iter().enumerate().map(move |(i, (l, on))| {
+            row().key(format!("opt-{m}-{i}")).w_full().h(34.0).px(12.0).radius(9.0).items_center().cursor(Cursor::Pointer)
+                .fill(if on { white(0.14) } else { white(0.0) }).hover_fill(white(0.1))
+                .on_press(move |s: &mut State| {
+                    if m == "sort" { s.lib_sort = i as u8; } else { s.lib_genre = if i == 0 { None } else { genres(s).get(i - 1).cloned() }; }
+                    s.menu = None;
+                })
+                .child(label(l, 13.0, if on { 600.0 } else { 500.0 }, Color::WHITE))
+        }))
+}
+
+const SORTS: [&str; 4] = ["Recently added", "A–Z", "Newest", "Top rated"];
+
+/// The cards the genre and sort apply to: your server's films or shows on a home, else the library.
+fn filterable(s: &State) -> Vec<Card> {
+    match s.dest.home_index() {
+        Some(i) if s.server_view[i] => s.homes[i].as_ref().map(|h| h.owned.iter().filter(|c| c.show == (i == 1)).cloned().collect()).unwrap_or_default(),
+        _ => s.library.as_ref().map(|l| l.owned.iter().filter(|c| match s.lib_type { 1 => !c.show, 2 => c.show, _ => true }).cloned().collect()).unwrap_or_default(),
+    }
+}
+
+/// Their genres, most common first.
+fn genres(s: &State) -> Vec<String> {
+    let mut counts: Vec<(String, usize)> = Vec::new();
+    for g in filterable(s).iter().flat_map(|c| c.genres.clone()) {
+        match counts.iter_mut().find(|(n, _)| *n == g) { Some((_, k)) => *k += 1, None => counts.push((g, 1)) }
+    }
+    counts.sort_by(|a, b| b.1.cmp(&a.1));
+    counts.into_iter().map(|(g, _)| g).collect()
+}
+
+/// Filtered by genre and sorted, as the dropdowns say.
+fn sorted(s: &State, mut cards: Vec<Card>) -> Vec<Card> {
+    if let Some(g) = &s.lib_genre { cards.retain(|c| c.genres.contains(g)); }
+    match s.lib_sort {
+        1 => cards.sort_by_key(|c| c.title.to_lowercase()),
+        2 => cards.sort_by_key(|c| -c.year.unwrap_or(0)),
+        3 => cards.sort_by(|a, b| b.rating.unwrap_or(0.0).total_cmp(&a.rating.unwrap_or(0.0))),
+        _ => cards.sort_by_key(|c| -c.added),
+    }
+    cards
+}
+
+/// A chip that opens a dropdown.
+fn dropdown(s: &State, m: &'static str, text_: String) -> El {
+    let open = s.menu == Some(m);
+    row().key(format!("dd-{m}")).h(32.0).pl(14.0).pr(10.0).gap(4.0).radius(16.0).items_center().cursor(Cursor::Pointer)
+        .fill(if open { white(0.2) } else { white(0.1) }).hover_fill(white(0.18))
+        .on_press(move |s: &mut State| s.menu = if s.menu == Some(m) { None } else { Some(m) })
+        .child(label(text_, 13.0, 600.0, Color::WHITE)).child(label("▾", 11.0, 600.0, white(0.8)))
 }
 
 fn message(m: &str) -> El {
@@ -150,41 +251,47 @@ fn server_row(s: &State) -> El {
 
 // ---- cards ----------------------------------------------------------------------------------------------------
 
-fn poster_card(s: &State, card: &Card, width: f32, key: String) -> El {
-    let mut poster = art(s, card.poster.as_deref(), "w342", el().w(width).h(width * 1.5).radius(10.0).clip_rounded(10.0).fill(c(0x26231F)));
-    if let Some(rank) = card.rank.filter(|r| *r <= 10) {
-        poster = poster.child(label(rank.to_string(), 30.0, 800.0, Color::WHITE).absolute(10.0, width * 1.5 - 44.0));
-    }
-    if let Some(q) = quality(card.quality) {
-        poster = poster.child(el().pin(None, Some(8.0), Some(8.0), None).px(6.0).py(2.0).radius(5.0).fill(black(0.6))
-            .child(label(q, 10.0, 700.0, Color::WHITE)));
-    }
-    if card.owned {
-        poster = poster.child(el().pin(Some(8.0), Some(8.0), None, None).size(10.0, 10.0).radius(5.0).fill(c(0x7BD88F)).help("On your server"));
-    }
-    let meta = [card.year.map(|y| y.to_string()), rating(card.rating)].into_iter().flatten().collect::<Vec<_>>().join("  ·  ");
-    let open = card.clone();
-    col().key(key).w(width).gap(6.0).cursor(Cursor::Pointer).hover_scale(1.03)
-        .on_press(move |s: &mut State, tx: &mut Tx| s.open_card(open.clone(), tx))
-        .child(poster)
-        .child(label(card.title.clone(), 13.0, 600.0, c(INK)).truncate())
-        .child(label(meta, 11.0, 400.0, c(DIM)).truncate())
+fn badge(t: impl Into<String>) -> El {
+    el().px(6.0).py(4.0).radius(6.0).fill(black(0.72)).child(label(t, 11.0, 600.0, Color::WHITE).truncate())
 }
 
+/// A poster: rank top left, quality top right, year · rating at its foot, a check when it's on your server; the
+/// title under it on two lines.
+fn poster_card(s: &State, card: &Card, width: f32, key: String) -> El {
+    let ph = width * 1.5;
+    let mut poster = art(s, card.poster.as_deref(), "w342", el().w(width).h(ph).radius(8.0).clip_rounded(8.0).fill(c(0x26231F)));
+    if let Some(rank) = card.rank { poster = poster.child(badge(rank.to_string()).absolute(5.0, 5.0)); }
+    let top = [quality(card.quality).map(String::from), card.network.clone()].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+    if !top.is_empty() { poster = poster.child(badge(top).pin(None, Some(5.0), Some(5.0), None)); }
+    let foot = [card.year.map(|y| y.to_string()), card.status.clone(), rating(card.rating)].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+    if !foot.is_empty() { poster = poster.child(badge(foot).pin(Some(6.0), None, None, Some(6.0))); }
+    if card.owned || card.mine {
+        poster = poster.child(el().pin(None, None, Some(6.0), Some(6.0)).size(20.0, 20.0).radius(10.0).fill(Color::WHITE).center().help("On your server")
+            .child(label("✓", 12.0, 800.0, Color::BLACK)));
+    }
+    let open = card.clone();
+    col().key(key).w(width).pt(7.0).cursor(Cursor::Pointer).hover_scale(1.04)
+        .on_press(move |s: &mut State, tx: &mut Tx| s.open_card(open.clone(), tx))
+        .child(poster.box_shadow(rune::Shadow::core_animation(0.0, 3.0, 5.0, black(0.4))))
+        .child(label(card.title.clone(), 14.0, 500.0, c(INK)).wrap().max_lines(2).h(40.0).pt(5.0))
+}
+
+/// A 16:9 card: art, a dark foot, the title and network · status · rating.
 fn wide_card(s: &State, card: &Card, width: f32, key: String, progress: Option<f64>) -> El {
     let h = width * 9.0 / 16.0;
-    let mut img = art(s, card.backdrop.as_deref().or(card.poster.as_deref()), "w780", el().w(width).h(h).radius(12.0).clip_rounded(12.0).fill(c(0x26231F)))
+    let sub = [card.network.clone(), card.status.clone(), card.year.filter(|_| card.network.is_none()).map(|y| y.to_string()), rating(card.rating)]
+        .into_iter().flatten().collect::<Vec<_>>().join(" · ");
+    let mut img = art(s, card.backdrop.as_deref().or(card.poster.as_deref()), "w780", el().w(width).h(h).radius(10.0).clip_rounded(10.0).fill(c(0x26231F)))
         .child(el().pin(Some(0.0), Some(h * 0.45), Some(0.0), Some(0.0)).gradient(black(0.0), black(0.8)))
-        .child(col().pin(Some(14.0), None, Some(14.0), Some(12.0)).gap(2.0)
-            .child(label(card.title.clone(), 16.0, 700.0, Color::WHITE).truncate())
-            .child(label([card.year.map(|y| y.to_string()), card.network.clone(), rating(card.rating)].into_iter().flatten().collect::<Vec<_>>().join("  ·  "),
-                11.0, 400.0, white(0.75)).truncate()));
+        .child(col().pin(Some(8.0), None, Some(8.0), Some(8.0)).gap(1.0)
+            .child(label(card.title.clone(), 14.0, 600.0, c(INK)).truncate())
+            .child(label(sub, 11.0, 500.0, c(DIM)).truncate()));
     if let Some(p) = progress {
         img = img.child(el().pin(Some(0.0), None, Some(0.0), Some(0.0)).h(3.0).fill(white(0.15))
             .child(el().h_full().w(width * (p as f32).clamp(0.0, 1.0)).fill(Color::WHITE)));
     }
     let open = card.clone();
-    el().key(key).w(width).cursor(Cursor::Pointer).hover_scale(1.02)
+    el().key(key).w(width).cursor(Cursor::Pointer).hover_scale(1.03)
         .on_press(move |s: &mut State, tx: &mut Tx| s.open_card(open.clone(), tx)).child(img)
 }
 
@@ -209,12 +316,16 @@ fn home_page(s: &State, i: usize, w: f32, h: f32) -> El {
     let Some(home) = &s.homes[i] else {
         return if s.server == Some(false) { message("The jaskTV server isn't answering on this PC.") } else { message("Loading…") };
     };
-    let mut page = col().w_full().pb(48.0).gap(12.0);
-    if !home.featured.is_empty() {
-        page = page.child(hero(s, home, i, w, h));
-    } else {
-        page = page.child(el().h(72.0));
+    let owned = home.owned.iter().filter(|c| c.show == (i == 1)).count();
+    if s.server_view[i] {
+        let cards = sorted(s, filterable(s));
+        return col().w_full().pt(HEADER + 8.0).pb(48.0).gap(16.0)
+            .child(browse_chips(s, i, owned).pl(PAGE_START + 16.0))
+            .child(card_grid(s, &cards, w, &format!("server{i}")));
     }
+    let mut page = col().w_full().pb(48.0).gap(12.0);
+    if !home.featured.is_empty() { page = page.child(hero(s, home, i, w, h)); } else { page = page.child(el().h(72.0)); }
+    page = page.child(browse_chips(s, i, owned).pl(PAGE_START + 16.0).pb(4.0));
     for shelf in &home.shelves {
         page = page.child(section_title(&shelf.title).pl(PAGE_START + 16.0).pt(10.0));
         let cards: Vec<El> = shelf.items.iter().enumerate().map(|(n, card)| if shelf.style == "wide" {
@@ -229,41 +340,57 @@ fn home_page(s: &State, i: usize, w: f32, h: f32) -> El {
     page
 }
 
+/// All, or only what's on your server (with its sort and genre).
+fn browse_chips(s: &State, i: usize, owned: usize) -> El {
+    let server = s.server_view[i];
+    let mut r = row().gap(8.0).items_center()
+        .child(chip(format!("have-all-{i}"), "All", !server).on_press(move |s: &mut State, tx: &mut Tx| { s.server_view[i] = false; s.menu = None; tx.scroll_to_y("page", 0.0); }))
+        .child(chip(format!("have-server-{i}"), &format!("On your server  {owned}"), server)
+            .on_press(move |s: &mut State, tx: &mut Tx| { s.server_view[i] = true; s.menu = None; tx.scroll_to_y("page", 0.0); }));
+    if server {
+        r = r.child(dropdown(s, "sort", SORTS[s.lib_sort as usize % 4].to_string()))
+            .child(dropdown(s, "genre", s.lib_genre.clone().unwrap_or_else(|| "All genres".into())));
+    }
+    r
+}
+
+/// The hero: the featured title's art across the top, its logo, facts and overview, Details on the right.
 fn hero(s: &State, home: &Home, i: usize, w: f32, h: f32) -> El {
     let height = (h * 0.52).clamp(300.0, 480.0);
     let n = s.hero[i] % home.featured.len();
     let card = &home.featured[n];
     let backdrop = art(s, card.backdrop.as_deref().or(card.poster.as_deref()), "w1280", el().w_full().h_full()).key(format!("hero-art-{}", card.key))
         .transition(rune::Transition::opacity());
-    let facts = [card.year.map(|y| y.to_string()), rating(card.rating), (!card.genres.is_empty()).then(|| card.genres.iter().take(3).cloned().collect::<Vec<_>>().join(", "))]
-        .into_iter().flatten().collect::<Vec<_>>().join("   ·   ");
+    let facts = [card.rank.map(|r| format!("#{r} this week")), card.year.map(|y| y.to_string()), card.network.clone(), card.status.clone(),
+        rating(card.rating), quality(card.quality).map(String::from)].into_iter().flatten().collect::<Vec<_>>().join("  ·  ");
+    let mut text_block = col().max_w(600.0).child(title_art(s, card.logo.as_deref(), &card.title, 440.0, 130.0)).child(el().h(10.0));
+    if !facts.is_empty() { text_block = text_block.child(label(facts, 14.0, 500.0, c(0xC9C5C0)).truncate()); }
+    if let Some(o) = &card.overview { text_block = text_block.child(label(o.clone(), 14.0, 400.0, c(0xDADADA)).wrap().max_lines(3).pt(12.0)); }
     let open = card.clone();
-    let info = card.clone();
-    let mut text_block = col().gap(14.0).max_w(600.0).child(title_art(s, card.logo.as_deref(), &card.title, 480.0, 130.0));
-    if !facts.is_empty() { text_block = text_block.child(label(facts, 14.0, 500.0, white(0.85))); }
-    if let Some(o) = &card.overview { text_block = text_block.child(label(o.clone(), 15.0, 400.0, white(0.8)).wrap().max_lines(3).w(560.0)); }
-    text_block = text_block.child(row().gap(12.0).pt(4.0)
-        .child(pill("Play", &icons::PLAY, true).on_press(move |s: &mut State, tx: &mut Tx| s.open_card(open.clone(), tx)))
-        .child(pill("More info", &icons::INFO, false).on_press(move |s: &mut State, tx: &mut Tx| s.open_card(info.clone(), tx))));
-    let dots = row().gap(8.0).children((0..home.featured.len()).map(|d| {
-        el().key(format!("dot-{d}")).size(if d == n { 22.0 } else { 8.0 }, 8.0).radius(4.0).fill(if d == n { Color::WHITE } else { white(0.35) })
+    let details = row().key("hero-details").h(52.0).px(26.0).gap(6.0).radius(26.0).items_center().cursor(Cursor::Pointer)
+        .backdrop_blur(20.0).fill(white(0.16)).border_gradient(1.0, white(0.42), white(0.12)).hover_fill(white(0.24))
+        .on_press(move |s: &mut State, tx: &mut Tx| s.open_card(open.clone(), tx))
+        .child(icon(&icons::INFO, 22.0).color(Color::WHITE)).child(label("Details", 14.0, 600.0, Color::WHITE));
+    let dots = row().gap(6.0).items_center().children((0..home.featured.len()).map(|d| {
+        let sz = if d == n { 7.0 } else { 5.0 };
+        el().key(format!("dot-{d}")).size(sz, sz).radius(sz / 2.0).fill(if d == n { Color::WHITE } else { white(0.4) })
             .cursor(Cursor::Pointer).on_press(move |s: &mut State| { s.hero[i] = d; s.hero_at = s.clock; })
     }));
     let _ = w;
-    el().key(format!("hero-{i}")).w_full().h(height + 40.0)
+    el().key(format!("hero-{i}")).w_full().h(height + 24.0)
         .child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).child(backdrop)
-            .mask_linear(std::f32::consts::PI, [(0.0, 1.0), (0.78, 1.0), (1.0, 0.0)]))
-        // Scrims: dark behind the text on the left and at the foot, so it reads over any artwork.
+            .mask_linear(std::f32::consts::PI, [(0.0, 1.0), (0.7, 1.0), (1.0, 0.0)]))
         .child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-            .linear_gradient(std::f32::consts::FRAC_PI_2, [(0.0, c(CANVAS).alpha(0.92)), (0.35, c(CANVAS).alpha(0.55)), (0.7, c(CANVAS).alpha(0.0))]))
+            .linear_gradient(std::f32::consts::FRAC_PI_2, [(0.0, black(0.75)), (0.35, black(0.45)), (0.7, black(0.0))]))
         .child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-            .linear_gradient(std::f32::consts::PI, [(0.0, black(0.35)), (0.2, black(0.0)), (0.6, black(0.0)), (1.0, c(CANVAS).alpha(0.9))]))
-        .child(el().pin(Some(PAGE_START), Some(0.0), Some(0.0), Some(40.0)).on_press(move |s: &mut State, tx: &mut Tx| {
+            .linear_gradient(std::f32::consts::PI, [(0.0, black(0.35)), (0.2, black(0.0)), (1.0, black(0.0))]))
+        .child(el().pin(Some(PAGE_START), Some(0.0), Some(0.0), Some(24.0)).on_press(move |s: &mut State, tx: &mut Tx| {
             let card = s.homes[i].as_ref().and_then(|h| h.featured.get(s.hero[i] % h.featured.len().max(1)).cloned());
             if let Some(c) = card { s.open_card(c, tx); }
         }))
-        .child(text_block.pin(Some(PAGE_START + 44.0), None, None, Some(76.0)))
-        .child(dots.pin(None, None, Some(44.0), Some(84.0)))
+        .child(row().pin(Some(PAGE_START + 44.0), None, Some(44.0), Some(24.0 + 36.0)).items_end().gap(32.0)
+            .child(text_block.grow(1.0).shrink()).child(details))
+        .child(dots.pin(Some(PAGE_START + 44.0), None, None, Some(24.0 + 14.0)))
 }
 
 /// The title's logo art (left-aligned, at its own shape), or its name until the logo loads.
@@ -318,34 +445,16 @@ fn library_page(s: &State, w: f32) -> El {
         page = page.child(shelf_row(cards, "continue".into()));
     }
     page = page.child(row().gap(16.0).items_center().pl(PAGE_START + 16.0).pt(10.0).child(section_title("Your library"))
-        .child(row().gap(8.0).children(["All", "Movies", "TV shows"].iter().enumerate().map(|(i, l)|
-            chip(format!("type-{i}"), l, s.lib_type == i as u8).on_press(move |s: &mut State| s.lib_type = i as u8))))
-        .child(el().w(1.0).h(22.0).fill(white(0.15)))
-        .child(row().gap(8.0).children(["Recently added", "A–Z", "Newest", "Top rated"].iter().enumerate().map(|(i, l)|
-            chip(format!("sort-{i}"), l, s.lib_sort == i as u8).on_press(move |s: &mut State| s.lib_sort = i as u8)))));
+        .child(row().gap(8.0).items_center()
+            .children(["All", "Movies", "TV shows"].iter().enumerate().map(|(i, l)|
+                chip(format!("type-{i}"), l, s.lib_type == i as u8).on_press(move |s: &mut State| { s.lib_type = i as u8; s.lib_genre = None; })))
+            .child(dropdown(s, "genre", s.lib_genre.clone().unwrap_or_else(|| "All genres".into())))
+            .child(dropdown(s, "sort", SORTS[s.lib_sort as usize % 4].to_string()))));
     if lib.owned.is_empty() {
         return page.child(label("No jaskTV server with a library on this PC. Add folders on the server dashboard (http://localhost:7000/admin/library).",
             14.0, 400.0, c(DIM)).pl(PAGE_START + 16.0));
     }
-    // Genres, most common first.
-    let mut counts: Vec<(String, usize)> = Vec::new();
-    for g in lib.owned.iter().flat_map(|c| c.genres.iter()) {
-        match counts.iter_mut().find(|(n, _)| n == g) { Some((_, k)) => *k += 1, None => counts.push((g.clone(), 1)) }
-    }
-    counts.sort_by(|a, b| b.1.cmp(&a.1));
-    let genre = s.lib_genre.clone();
-    page = page.child(row().gap(8.0).pl(PAGE_START + 16.0).flex_wrap()
-        .child(chip("genre-all".into(), "All genres", genre.is_none()).on_press(|s: &mut State| s.lib_genre = None))
-        .children(counts.iter().take(10).map(|(g, _)| { let g2 = g.clone();
-            chip(format!("genre-{g}"), g, genre.as_deref() == Some(g)).on_press(move |s: &mut State| s.lib_genre = Some(g2.clone())) })));
-    let mut mine: Vec<Card> = lib.owned.iter().filter(|c| match s.lib_type { 1 => !c.show, 2 => c.show, _ => true })
-        .filter(|c| genre.as_ref().is_none_or(|g| c.genres.contains(g))).cloned().collect();
-    match s.lib_sort {
-        1 => mine.sort_by_key(|c| c.title.to_lowercase()),
-        2 => mine.sort_by_key(|c| -c.year.unwrap_or(0)),
-        3 => mine.sort_by(|a, b| b.rating.unwrap_or(0.0).total_cmp(&a.rating.unwrap_or(0.0))),
-        _ => mine.sort_by_key(|c| -c.added),
-    }
+    let mine = sorted(s, filterable(s));
     page.child(card_grid(s, &mine, w, "mine"))
 }
 
@@ -440,42 +549,35 @@ fn play_buttons(page: Option<&TitlePage>, card: &Card) -> El {
     }
 }
 
-fn episodes(s: &State, eps: &[Episode], season: i64, w: f32) -> El {
-    let mut seasons: Vec<i64> = eps.iter().map(|e| e.season).collect();
-    seasons.dedup();
-    seasons.sort();
-    seasons.dedup();
-    let current = if seasons.contains(&season) { season } else { seasons.first().copied().unwrap_or(1) };
-    let chips = row().gap(8.0).pl(PAGE_START + 44.0).children(seasons.iter().map(|n| {
-        let n = *n;
-        let on = n == current;
-        el().key(format!("season-{n}")).h(34.0).px(14.0).radius(17.0).center().fill(if on { Color::WHITE } else { white(0.1) }).cursor(Cursor::Pointer)
-            .hover_fill(if on { Color::WHITE } else { white(0.18) })
-            .on_press(move |s: &mut State| if let Some(o) = s.open.last_mut() { o.season = n; })
-            .child(label(format!("Season {n}"), 13.0, 600.0, if on { Color::BLACK } else { Color::WHITE }))
-    }));
+fn episodes(s: &State, eps: &[Episode], _season: i64, w: f32) -> El {
     let title = s.open.last().map(|o| o.card.title.clone()).unwrap_or_default();
-    let list: Vec<&Episode> = eps.iter().filter(|e| e.season == current).collect();
     let usable = w - PAGE_START - 88.0;
     let cols = ((usable + 16.0) / (300.0 + 16.0)).floor().max(1.0);
     let width = (usable - (cols - 1.0) * 16.0) / cols;
     let all: Vec<Playing> = eps.iter().map(|e| Playing { url: e.url.clone(), media_key: e.media_key.clone(), subtitle: Some(title.clone()),
         title: format!("{} · {}", e.label, e.name.clone().unwrap_or_default()), intro: e.intro, credits: e.credits, start: e.position.as_ref().map(|p| p.p), next: vec![] }).collect();
-    let cards = row().w_full().flex_wrap().gap(16.0).pl(PAGE_START + 44.0).pr(44.0).children(list.into_iter().map(|e| {
-        let at = eps.iter().position(|x| x.media_key == e.media_key).unwrap_or(0);
-        let (item, next) = (all[at].clone(), all[at + 1..].to_vec());
-        let progress = e.position.as_ref().filter(|p| p.d > 0).map(|p| (p.p as f64 / p.d as f64) as f32);
-        let mut still = art(s, e.still.as_deref(), "w300", el().w(width).h(width * 9.0 / 16.0).radius(10.0).clip_rounded(10.0).fill(c(0x26231F)));
-        if let Some(p) = progress {
-            still = still.child(el().pin(Some(0.0), None, Some(0.0), Some(0.0)).h(3.0).fill(black(0.5)).child(el().h_full().w(width * p.clamp(0.0, 1.0)).fill(Color::WHITE)));
-        }
-        col().key(format!("ep-{}", e.media_key)).w(width).gap(6.0).cursor(Cursor::Pointer).hover_scale(1.02)
-            .on_press(move |s: &mut State| s.play(item.clone(), next.clone()))
-            .child(still)
-            .child(label(format!("{} · {}", e.label, e.name.clone().unwrap_or_default()), 14.0, 600.0, c(INK)).truncate())
-            .child(label(e.overview.clone().unwrap_or_default(), 12.0, 400.0, c(DIM)).wrap().max_lines(2))
-    }));
-    col().w_full().gap(14.0).pt(6.0).child(section_title("Episodes").pl(PAGE_START + 44.0)).child(chips).child(cards)
+    let mut seasons: Vec<i64> = eps.iter().map(|e| e.season).collect();
+    seasons.sort();
+    seasons.dedup();
+    let mut out = col().w_full().gap(14.0).pt(6.0);
+    for season in seasons {
+        out = out.child(section_title(&if season == 0 { "Specials".to_string() } else { format!("Season {season}") }).key(format!("season-{season}")).pl(PAGE_START + 44.0).pt(8.0));
+        out = out.child(row().w_full().flex_wrap().gap(16.0).pl(PAGE_START + 44.0).pr(44.0).children(eps.iter().enumerate().filter(|(_, e)| e.season == season).map(|(at, e)| {
+            let (item, next) = (all[at].clone(), all[at + 1..].to_vec());
+            let progress = e.position.as_ref().filter(|p| p.d > 0).map(|p| if p.p as f64 / p.d as f64 > 0.95 { 1.0 } else { p.p as f32 / p.d as f32 });
+            let mut still = art(s, e.still.as_deref(), "w300", el().w(width).h(width * 9.0 / 16.0).radius(12.0).clip_rounded(12.0).fill(c(0x26231F)));
+            if let Some(p) = progress {
+                still = still.child(el().pin(Some(0.0), None, Some(0.0), Some(0.0)).h(3.0).fill(black(0.5)).child(el().h_full().w(width * p.clamp(0.0, 1.0)).fill(Color::WHITE)));
+            }
+            let name = e.name.clone().filter(|n| !n.trim().to_lowercase().starts_with("episode"));
+            col().key(format!("ep-{}", e.media_key)).w(width).gap(6.0).cursor(Cursor::Pointer).hover_scale(1.02)
+                .on_press(move |s: &mut State| s.play(item.clone(), next.clone()))
+                .child(still)
+                .child(label(match name { Some(n) => format!("{}. {n}", e.episode), None => format!("Episode {}", e.episode) }, 14.0, 600.0, c(INK)).truncate())
+                .child(label(e.overview.clone().unwrap_or_default(), 12.0, 400.0, c(DIM)).wrap().max_lines(2))
+        })));
+    }
+    out
 }
 
 fn guide(s: &State, open: &crate::Open, d: Option<&Details>) -> El {

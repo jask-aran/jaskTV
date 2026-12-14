@@ -308,51 +308,12 @@ data class Watching(val key: String, val title: Title, val name: String, val det
     val left: String?, val play: Playing?)
 
 /**
- * What you're part way through, newest first: provider films and episodes, and your own files on the jaskTV server
- * ([mine]: the server's titles). Feeds Library's Continue watching and the sidebar's Keep watching.
+ * What you're part way through on any device signed in to the account, newest first (the server's /api/watching:
+ * provider films and episodes, and your own files on the jaskTV server). Feeds Library's Continue watching and the
+ * sidebar's Keep watching.
  */
-suspend fun continueWatching(mine: List<Title>): List<Watching> = withContext(Dispatchers.IO) {
-    val db = DesktopGraph.database
-    db.positions().forProfile(1L).sortedByDescending { it.updatedAtMillis }.filter { !it.isFinished }.mapNotNull { pos ->
-        val progress = if (pos.durationMillis > 0) pos.positionMillis.toFloat() / pos.durationMillis else 0f
-        val left = (pos.durationMillis - pos.positionMillis).takeIf { pos.durationMillis > 0 && it > 0 }?.let { ms ->
-            val m = (ms / 60_000).toInt().coerceAtLeast(1); if (m >= 60) "${m / 60}h ${m % 60}m left" else "${m}m left" }
-        // Your own files: the title they belong to, opened on the same page as from the library grid.
-        if (pos.mediaKey.startsWith("own:")) {
-            val fileId = pos.mediaKey.removePrefix("own:")
-            return@mapNotNull mine.firstNotNullOfOrNull { t ->
-                val i = t.files.indexOfFirst { it.id == fileId }.takeIf { it >= 0 } ?: return@firstNotNullOfOrNull null
-                val f = t.files[i]
-                Watching(pos.mediaKey, t, t.title, f.label.takeIf { t.isShow }, f.still ?: t.backdrop, progress, left,
-                    if (t.isShow) ownEpisode(t, i) else Playing(f.url, t.title, f.mediaKey, intro = f.intro, credits = f.credits))
-            }
-        }
-        val (kind, id) = pos.mediaKey.split(":", limit = 2).let { it[0] to (it.getOrNull(1)?.toLongOrNull() ?: return@mapNotNull null) }
-        when (kind) {
-            "movie" -> db.movies().byId(id)?.let { m ->
-                val link = db.canonicalMovies().match(m.sourceId, m.streamId)
-                val c = link?.tmdbId?.let { db.canonicalMovies().title(it) }
-                val t = Title("movie:${c?.tmdbId ?: m.id}", c?.title ?: DesktopCatalogue.cleanTitle(m.name), c?.posterUrl ?: m.posterUrl,
-                    c?.backdropUrl ?: m.backdropUrl, c?.year ?: m.year, c?.rating ?: m.rating, c?.synopsis ?: m.plot, tmdbId = c?.tmdbId, movieId = m.id)
-                Watching(pos.mediaKey, t, t.title, null, t.backdrop, progress, left, m.streamUrl?.let { Playing(it, t.title, pos.mediaKey) })
-            }
-            "ep" -> db.episodes().byId(id)?.let { e ->
-                db.series().byProviderId(e.sourceId, e.seriesId)?.let { s ->
-                    // The show's TMDB name when it's matched ("Silo", not the provider's "-A+ - Silo (2023)").
-                    val show = s.tmdbHint()?.let { db.canonicalShows().validated(it) }
-                    val t = Title("series:${s.id}", show?.title ?: DesktopCatalogue.cleanTitle(s.name), show?.posterUrl ?: s.posterUrl,
-                        show?.backdropUrl ?: s.backdropUrl, show?.year ?: s.year, show?.rating ?: s.rating, show?.synopsis ?: s.plot,
-                        tmdbId = s.tmdbHint(), seriesId = s.id, isShow = true)
-                    val episodes = db.episodes().forSeries(s.sourceId, s.seriesId).sortedWith(compareBy({ it.season }, { it.episodeNumber }))
-                    val i = episodes.indexOfFirst { it.id == e.id }
-                    Watching(pos.mediaKey, t, t.title, "S${e.season} E${e.episodeNumber}", e.stillUrl ?: s.backdropUrl, progress, left,
-                        if (i >= 0) providerEpisode(t, episodes, i) else null)
-                }
-            }
-            else -> null
-        }
-    }
-}
+@Suppress("UNUSED_PARAMETER")
+suspend fun continueWatching(mine: List<Title>): List<Watching> = Api.watching()
 
 /** Library, as on the phone: Continue watching as a row, then your own media from the jaskTV server as a poster grid. */
 @Composable
@@ -410,18 +371,18 @@ private fun LibraryScreen(onOpen: (Title) -> Unit, onArt: (String?) -> Unit) {
     }
 }
 
-/** One of your own episodes, with the rest of the show after it as up next. */
-internal fun ownEpisode(t: Title, index: Int): Playing {
-    fun of(f: OwnedFile) = Playing(f.url, f.name?.takeUnless { Regex("(?i)^(episode|ep\\.?)\\s*\\d+$").matches(it.trim()) }
-        ?.let { "${f.label} · $it" } ?: f.label, f.mediaKey, subtitle = t.title, intro = f.intro, credits = f.credits)
-    val files = t.files
-    return of(files[index]).copy(next = files.drop(index + 1).map(::of))
+/** An episode (yours or a provider's), with the ones after it as up next. */
+internal fun episodePlaying(t: Title, episodes: List<Episode>, index: Int): Playing {
+    fun of(e: Episode) = Playing(e.url, e.name?.takeUnless { Regex("(?i)^(episode|ep\\.?)\\s*\\d+$").matches(it.trim()) }
+        ?.let { "${e.label} · $it" } ?: e.label, e.mediaKey, subtitle = t.title, intro = e.intro, credits = e.credits, start = e.position?.p)
+    return of(episodes[index]).copy(next = episodes.drop(index + 1).map(::of))
 }
 
-/** A provider episode, with the ones after it as up next. */
-internal fun providerEpisode(t: Title, episodes: List<app.opentv.data.model.Episode>, index: Int): Playing {
-    fun of(e: app.opentv.data.model.Episode) = Playing(e.streamUrl, "S${e.season} E${e.episodeNumber} · ${e.title}", "ep:${e.id}", subtitle = t.title)
-    return of(episodes[index]).copy(next = episodes.drop(index + 1).map(::of))
+/** The episode to carry on with: the one you're part way through, or the one after the last you finished, else the first. */
+internal fun nextUp(episodes: List<Episode>): Int {
+    val last = episodes.indexOfLast { (it.position?.p ?: 0) > 0 }
+    if (last < 0) return 0
+    return if (episodes[last].position!!.finished) (last + 1).coerceAtMost(episodes.lastIndex) else last
 }
 
 /** Bumped when the player closes, so pages under it re-read saved positions. */
@@ -437,21 +398,15 @@ private fun MediaPage(t: Title, onArt: (String?) -> Unit, onPlay: (Playing) -> U
     LaunchedEffect(t.key) { t.tmdbId?.let { id -> (if (t.isShow) meta.show(id) else meta.movie(id))?.let { details = it } } }
     val d = details
     LaunchedEffect(t.key, d?.backdrop) { onArt(t.backdrop ?: d?.backdrop ?: t.poster) }
-    var episodes by remember(t.key) { mutableStateOf<List<app.opentv.data.model.Episode>>(emptyList()) }
-    var streamUrl by remember(t.key) { mutableStateOf<String?>(null) }
-    // Where you are in your own files: the Play button picks up the last one you watched.
-    var ownPositions by remember(t.key) { mutableStateOf<Map<String, app.opentv.data.model.PlaybackPosition>>(emptyMap()) }
-    LaunchedEffect(t.key, PlaybackEnded.count) {
-        withContext(Dispatchers.IO) {
-            val db = DesktopGraph.database
-            if (t.files.isNotEmpty()) ownPositions = db.positions().forProfile(1L).filter { it.mediaKey.startsWith("own:") }.associateBy { it.mediaKey }
-            t.files.takeIf { !t.isShow }?.firstOrNull()?.let { streamUrl = it.url }
-            t.movieId?.let { streamUrl = db.movies().byId(it)?.streamUrl }
-            t.seriesId?.let { id -> db.series().byId(id)?.let { s -> episodes = db.episodes().forSeries(s.sourceId, s.seriesId).sortedWith(compareBy({ it.season }, { it.episodeNumber })) } }
-        }
-    }
+    // What you can play of it and where you are in each, from the server (the account's positions).
+    var page by remember(t.key) { mutableStateOf<TitlePage?>(null) }
+    LaunchedEffect(t.key, PlaybackEnded.count) { Api.page(t)?.let { page = it } }
+    val own: List<Episode> = page?.own?.takeIf { it.isNotEmpty() } ?: t.files.map { f ->
+        Episode(f.season ?: 0, f.episode ?: 0, f.label, f.name, f.overview, f.still, f.url, f.mediaKey, null, f.intro, f.credits) }
+    val episodes = page?.episodes.orEmpty()
+    val copies = page?.copies.orEmpty()
     // A show with nothing to play still shows its episodes, season by season, from TMDB.
-    val playable = episodes.isNotEmpty() || t.files.isNotEmpty()
+    val playable = episodes.isNotEmpty() || own.isNotEmpty() || copies.isNotEmpty()
     var guideSeason by remember(t.key) { mutableStateOf(1) }
     var guide by remember(t.key) { mutableStateOf<List<app.opentv.catalogue.EpisodeMeta>>(emptyList()) }
     LaunchedEffect(t.key, guideSeason, playable) { if (t.isShow && !playable) t.tmdbId?.let { guide = meta.season(it, guideSeason) } }
@@ -480,51 +435,32 @@ private fun MediaPage(t: Title, onArt: (String?) -> Unit, onPlay: (Playing) -> U
                     }
                     Spacer(Modifier.height(24.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        val first = episodes.firstOrNull()
-                        val own = t.files.filter { ownPositions[it.mediaKey]?.isFinished == false }
-                            .maxByOrNull { ownPositions[it.mediaKey]!!.updatedAtMillis }
-                            ?: t.files.firstOrNull { ownPositions[it.mediaKey]?.isFinished != true } ?: t.files.firstOrNull()
-                        val (url, key) = when {
-                            streamUrl != null && t.movieId != null -> streamUrl to "movie:${t.movieId}"
-                            first != null -> first.streamUrl to "ep:${first.id}"
-                            own != null -> own.url to own.mediaKey
-                            else -> null to null
+                        val eps = if (t.isShow) own.ifEmpty { episodes } else emptyList()
+                        val film = if (!t.isShow) own.firstOrNull() ?: copies.firstOrNull() else null
+                        val resumable = { e: Episode -> (e.position?.p ?: 0) > 5_000 && e.position?.finished != true }
+                        val choice: Pair<String, Playing>? = when {
+                            eps.isNotEmpty() -> nextUp(eps).let { i -> "${if (resumable(eps[i])) "Resume" else "Play"} ${eps[i].label}" to episodePlaying(t, eps, i) }
+                            film != null -> (if (resumable(film)) "Resume" else "Watch now") to
+                                Playing(film.url, t.title, film.mediaKey, intro = film.intro, credits = film.credits, start = film.position?.p)
+                            else -> null
                         }
-                        if (url != null) PillButton(when {
-                            first != null -> "Play S${first.season} E${first.episodeNumber}"
-                            own != null && ownPositions[own.mediaKey]?.isFinished == false -> if (t.isShow) "Resume ${own.label}" else "Resume"
-                            t.isShow && own != null -> "Play ${own.label}"
-                            else -> "Watch now"
-                        }, Icons.Default.PlayArrow, primary = true) {
-                            onPlay(when {
-                                first != null && streamUrl == null -> providerEpisode(t, episodes, 0)
-                                own != null && t.isShow -> ownEpisode(t, t.files.indexOf(own))
-                                else -> Playing(url, t.title, key, intro = own?.intro?.takeIf { _ -> streamUrl == null }, credits = own?.credits?.takeIf { _ -> streamUrl == null })
-                            })
-                        }
+                        if (choice != null) PillButton(choice.first, Icons.Default.PlayArrow, primary = true) { onPlay(choice.second) }
                         else Text("Not in your library or on your server", color = Dim, fontSize = 14.sp, modifier = Modifier.padding(vertical = 12.dp))
                     }
                 }
             }
         }
-        if (t.isShow && t.files.isNotEmpty()) {
-            t.files.groupBy { it.season ?: 1 }.toSortedMap().forEach { (season, eps) ->
+        val list = if (t.isShow) own.ifEmpty { episodes } else emptyList()
+        if (list.isNotEmpty()) {
+            list.groupBy { it.season }.toSortedMap().forEach { (season, eps) ->
                 item(span = { GridItemSpan(maxLineSpan) }) { SectionTitle(if (season == 0) "Specials" else "Season $season", Modifier.padding(top = 8.dp)) }
-                items(eps, key = { "own-${it.url}" }) { e ->
-                    val number = if (season == 0) "Special ${e.episode ?: ""}".trim() else "${e.episode ?: "?"}"
+                items(eps, key = { "ep-${it.mediaKey}" }) { e ->
+                    val number = if (season == 0) "Special ${e.episode}" else "${e.episode}"
                     val name = e.name?.takeUnless { Regex("(?i)^(episode|ep\\.?)\\s*\\d+$").matches(it.trim()) }
                     EpisodeCard(e.still ?: t.backdrop, if (name != null) "$number. $name" else if (season == 0) number else "Episode $number", e.overview,
-                        ownPositions[e.mediaKey]?.takeIf { it.durationMillis > 0 }?.let { if (it.isFinished) 1f else it.positionMillis.toFloat() / it.durationMillis }) {
-                        onPlay(ownEpisode(t, t.files.indexOf(e)))
+                        e.position?.takeIf { it.d > 0 }?.let { if (it.finished) 1f else it.progress }) {
+                        onPlay(episodePlaying(t, list, list.indexOf(e)))
                     }
-                }
-            }
-        }
-        if (episodes.isNotEmpty()) {
-            episodes.groupBy { it.season }.forEach { (season, eps) ->
-                item(span = { GridItemSpan(maxLineSpan) }) { SectionTitle(if (season == 0) "Specials" else "Season $season", Modifier.padding(top = 8.dp)) }
-                items(eps, key = { "ep-${it.id}" }) { e ->
-                    EpisodeCard(e.stillUrl ?: t.backdrop, "${e.episodeNumber}. ${e.title}", e.plot) { onPlay(providerEpisode(t, episodes, episodes.indexOf(e))) }
                 }
             }
         }

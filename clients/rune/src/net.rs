@@ -90,6 +90,20 @@ pub fn post(path: &str, body: String) {
     wasm_bindgen_futures::spawn_local(async move { let _ = web::fetch_bytes(&target, Some(body)).await; });
 }
 
+/// Any bytes from the server (natively on the image threads; in the browser with fetch).
+pub fn bytes(handle: &AppHandle<State>, target: String, apply: impl FnOnce(&mut State, Option<Vec<u8>>) + Send + 'static) {
+    #[cfg(not(target_arch = "wasm32"))]
+    image_bytes(handle, target, apply);
+    #[cfg(target_arch = "wasm32")]
+    {
+        let handle = handle.clone();
+        wasm_bindgen_futures::spawn_local(async move {
+            let bytes = web::fetch_bytes(&target, None).await.ok();
+            handle.update(move |s, _| apply(s, bytes));
+        });
+    }
+}
+
 /// Image bytes (natively; the browser loads images itself through `ImageCache::url`).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn image_bytes(handle: &AppHandle<State>, target: String, apply: impl FnOnce(&mut State, Option<Vec<u8>>) + Send + 'static) {

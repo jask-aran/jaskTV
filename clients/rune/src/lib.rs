@@ -20,7 +20,8 @@ pub enum Dest { Movies, Shows, Live, Library }
 impl Dest {
     pub const ALL: [Dest; 4] = [Dest::Movies, Dest::Shows, Dest::Live, Dest::Library];
     pub fn label(self) -> &'static str { match self { Dest::Movies => "Movies", Dest::Shows => "Shows", Dest::Live => "Live TV", Dest::Library => "Library" } }
-    fn home(self) -> Option<usize> { match self { Dest::Movies => Some(0), Dest::Shows => Some(1), _ => None } }
+    fn home(self) -> Option<usize> { self.home_index() }
+    pub fn home_index(self) -> Option<usize> { match self { Dest::Movies => Some(0), Dest::Shows => Some(1), _ => None } }
 }
 
 /// A title page, with what the server says about it once it arrives.
@@ -77,10 +78,22 @@ pub struct State {
     pub clock: f64,
     pub waker: Option<Waker>,
     pub fullscreen: bool,
-    /// Library filters: 0 all, 1 films, 2 shows; a genre; 0 recently added, 1 A–Z, 2 newest, 3 top rated.
+    /// Library filters: 0 all, 1 films, 2 shows; a genre; 0 recently added, 1 A–Z, 2 newest, 3 top rated (the same
+    /// genre and sort serve the homes' "On your server" grids).
     pub lib_type: u8,
     pub lib_genre: Option<String>,
     pub lib_sort: u8,
+    /// Movies and Shows: showing only what's on your server instead of the home.
+    pub server_view: [bool; 2],
+    /// The open dropdown ("sort", "genre").
+    pub menu: Option<&'static str>,
+    /// The ambient background: the art it's tinted from, the waves' clock and their four inks.
+    pub art: Option<String>,
+    pub accents: HashMap<String, [f32; 3]>,
+    pub waves_time: rune::Live<f32>,
+    pub inks: [rune::Live<[f32; 4]>; 4],
+    /// The UI's size, from the screen's width like the desktop app (1 to 1.4).
+    pub zoom: f32,
 }
 
 /// Posters and backdrops by URL: fetched once each (natively from the server's /img cache), decoded by Rune.
@@ -179,6 +192,35 @@ impl State {
         });
     }
 
+    /// The art the background takes its colour from: the open title, the hero, the first search result or the first
+    /// thing you're watching.
+    fn current_art(&self) -> Option<String> {
+        let pick = |c: &Card| c.poster.clone().or(c.backdrop.clone());
+        if let Some(o) = self.open.last() { return pick(&o.card); }
+        if let Some(r) = &self.results { return r.first().and_then(pick); }
+        match self.dest {
+            Dest::Movies | Dest::Shows => {
+                let i = self.dest.home()?;
+                let h = self.homes[i].as_ref()?;
+                if self.server_view[i] { return h.owned.iter().filter(|c| (i == 1) == c.show).find_map(pick); }
+                h.featured.get(self.hero[i] % h.featured.len().max(1)).and_then(pick)
+            }
+            Dest::Library => self.watching.first().and_then(|w| pick(&w.card)),
+            Dest::Live => None,
+        }
+    }
+
+    /// Tints the background from `url`'s accent colour (worked out once per picture).
+    fn tint(&mut self, url: String) {
+        if let Some(a) = self.accents.get(&url) { set_inks(&self.inks, *a); return; }
+        let small = net::image(&url, "w92");
+        net::bytes(&self.handle, small, move |s: &mut State, bytes| {
+            let accent = bytes.and_then(|b| accent_of(&b)).unwrap_or([0x3A as f32 / 255.0, 0x5A as f32 / 255.0, 0x8C as f32 / 255.0]);
+            s.accents.insert(url.clone(), accent);
+            if s.art.as_deref() == Some(&url) { set_inks(&s.inks, accent); }
+        });
+    }
+
     pub fn back(&mut self, tx: &mut Tx) {
         self.open.pop();
         tx.scroll_to_y("page", 0.0);
@@ -243,6 +285,13 @@ fn save_position(p: &Play) {
 fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     s.clock = now;
     let mut changed = false;
+    // The waves move on a 30 Hz clock that redraws only the background, not the view.
+    if s.play.is_none() { s.waves_time.set((now % 10_000.0) as f32); }
+    let art = s.current_art();
+    if art != s.art {
+        s.art = art.clone();
+        if let Some(url) = art { s.tint(url); }
+    }
     // Search as you type, a beat after the last key.
     let q = s.query.text.trim().to_string();
     if q != s.searched {
@@ -273,7 +322,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         tx.wake_after(std::time::Duration::from_millis(250));
         changed = true;
     } else {
-        tx.wake_after(std::time::Duration::from_millis(400));
+        tx.wake_after(std::time::Duration::from_millis(33));
     }
     changed
 }
@@ -344,7 +393,66 @@ pub fn start() {
         lib_type: 0,
         lib_genre: None,
         lib_sort: 0,
+        server_view: [false, false],
+        menu: None,
+        art: None,
+        accents: HashMap::new(),
+        waves_time: rune::Live::new(0.0),
+        inks: std::array::from_fn(|_| rune::Live::new([0.0, 0.0, 0.0, 1.0])),
+        zoom: 1.0,
     })
-    .on_ready(move |_| ready.update(|s, tx| { tx.instant(); s.load_home(0); s.load_home(1); s.load_library(); }))
+    .on_ready(move |_| {
+        // The desktop app's scale: the screen's width over 1500 points, between 1 and 1.4.
+        let zoom = rune::displays().into_iter().find(|d| d.primary)
+            .map(|d| ((d.size.0 as f64 / d.scale.max(1.0)) / 1500.0).clamp(1.0, 1.4) as f32).unwrap_or(1.0);
+        ready.update(move |s, tx| { tx.instant(); s.zoom = zoom; s.load_home(0); s.load_home(1); s.load_library(); })
+    })
     .run();
+}
+
+/// The picture's strongest colour, as the desktop app finds it: hue buckets weighted by saturation² × brightness,
+/// the winner's average, pushed to full brightness.
+fn accent_of(bytes: &[u8]) -> Option<[f32; 3]> {
+    let img = image::load_from_memory(bytes).ok()?.to_rgb8();
+    let (w, h) = img.dimensions();
+    let mut buckets = [[0f32; 4]; 18];
+    let (sx, sy) = ((w / 32).max(1), (h / 32).max(1));
+    for y in (0..h).step_by(sy as usize) {
+        for x in (0..w).step_by(sx as usize) {
+            let p = img.get_pixel(x, y).0;
+            let (r, g, b) = (p[0] as f32, p[1] as f32, p[2] as f32);
+            let (hue, sat, val) = hsv(r / 255.0, g / 255.0, b / 255.0);
+            if val < 0.15 || sat < 0.12 { continue; }
+            let wt = sat * sat * val;
+            let k = &mut buckets[((hue * 18.0) as usize).min(17)];
+            k[0] += wt; k[1] += wt * r; k[2] += wt * g; k[3] += wt * b;
+        }
+    }
+    let best = buckets.iter().max_by(|a, b| a[0].total_cmp(&b[0]))?;
+    if best[0] <= 0.4 { return Some([0x3A as f32 / 255.0, 0x5A as f32 / 255.0, 0x8C as f32 / 255.0]); }
+    let (hue, sat, _) = hsv(best[1] / best[0] / 255.0, best[2] / best[0] / 255.0, best[3] / best[0] / 255.0);
+    Some(rgb(hue, sat.clamp(0.55, 0.9), 1.0))
+}
+
+fn hsv(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
+    let (max, min) = (r.max(g).max(b), r.min(g).min(b));
+    let d = max - min;
+    let sector = if d == 0.0 { 0.0 } else if max == r { ((g - b) / d).rem_euclid(6.0) } else if max == g { (b - r) / d + 2.0 } else { (r - g) / d + 4.0 };
+    let h = sector / 6.0;
+    (h, if max == 0.0 { 0.0 } else { d / max }, max)
+}
+
+fn rgb(h: f32, s: f32, v: f32) -> [f32; 3] {
+    let i = (h.rem_euclid(1.0) * 6.0).floor();
+    let f = h.rem_euclid(1.0) * 6.0 - i;
+    let (p, q, t) = (v * (1.0 - s), v * (1.0 - f * s), v * (1.0 - (1.0 - f) * s));
+    match i as i32 { 0 => [v, t, p], 1 => [q, v, p], 2 => [p, v, t], 3 => [p, q, v], 4 => [t, p, v], _ => [v, p, q] }
+}
+
+/// The waves' four tones from the accent: near black up to a bright, slightly shifted version of it.
+fn set_inks(inks: &[rune::Live<[f32; 4]>; 4], accent: [f32; 3]) {
+    let (h, s, _) = hsv(accent[0], accent[1], accent[2]);
+    let tone = |dh: f32, s: f32, v: f32| { let c = rgb((h * 360.0 + dh + 360.0) % 360.0 / 360.0, s.clamp(0.0, 1.0), v); [c[0], c[1], c[2], 1.0] };
+    let tones = [tone(0.0, s, 0.03), tone(-6.0, s, 0.17), tone(4.0, s * 0.95, 0.36), tone(14.0, s * 0.7, 0.62)];
+    for (live, t) in inks.iter().zip(tones) { live.set(t); }
 }
