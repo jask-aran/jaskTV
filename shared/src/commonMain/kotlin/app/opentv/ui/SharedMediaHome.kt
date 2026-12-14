@@ -305,7 +305,10 @@ fun SharedFeatured(
             if (wide) {
                 Row(Modifier.align(Alignment.BottomStart).fillMaxWidth().padding(start = 44.dp, end = 44.dp, bottom = 36.dp),
                     verticalAlignment = Alignment.Bottom) {
-                    Column(Modifier.weight(1f).graphicsLayer { alpha = textAlpha.value * visible() }) {
+                    // The fade is read in composition (a few frames per page change): read only in a graphicsLayer or draw
+                    // lambda, the desktop never redrew it after the first frame and the title stayed invisible.
+                    val fade = textAlpha.value
+                    Column(Modifier.weight(1f).graphicsLayer { alpha = fade * visible() }) {
                         Column(Modifier.widthIn(max = 600.dp)) { SharedHeroText(current, center = false, badges) }
                     }
                     Spacer(Modifier.width(32.dp))

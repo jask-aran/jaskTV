@@ -21,7 +21,7 @@ fun main(args: Array<String>) {
         .filter { (name, _, _) -> only.isEmpty() || only.any { it in name } }
     for ((name, destination, have) in screens) {
         // The main window's default size (Main.kt), at 1x.
-        ImageComposeScene(1440, 900, Density(1f)) { JaskDesktopApp(onPlay = { _, _, _ -> }, start = destination, startHave = have) }.use { scene ->
+        ImageComposeScene(1440, 900, Density(1f)) { JaskDesktopApp(onPlay = { }, start = destination, startHave = have) }.use { scene ->
             // Catalogue loads and artwork arrive asynchronously: keep drawing frames until they have landed.
             val start = System.nanoTime()
             var image = scene.render(0)
@@ -36,7 +36,7 @@ fun main(args: Array<String>) {
     }
     if (only.isEmpty() || only.any { it in "desktop-show" }) {
         val show = ServerMedia.titles().map { it.first }.firstOrNull { it.isShow && it.title.startsWith("Violet") }
-        ImageComposeScene(1440, 900, Density(1f)) { JaskDesktopApp(onPlay = { _, _, _ -> }, start = Destination.LIBRARY, startOpen = show) }.use { scene ->
+        ImageComposeScene(1440, 900, Density(1f)) { JaskDesktopApp(onPlay = { }, start = Destination.LIBRARY, startOpen = show) }.use { scene ->
             var image = scene.render(0)
             repeat(50) { Thread.sleep(100); Snapshot.sendApplyNotifications(); image = scene.render(it * 100_000_000L) }
             File(dir, "desktop-show.png").writeBytes(image.encodeToData(EncodedImageFormat.PNG)!!.bytes)
@@ -45,15 +45,32 @@ fun main(args: Array<String>) {
     }
     if (only.isEmpty() || only.any { it in "desktop-player" }) {
         // The player with its controls showing; the video itself may be missing where libmpv isn't loaded.
+        PinControls = true
         val own = ServerMedia.titles().firstOrNull { it.first.isShow }?.first
         val file = own?.files?.getOrNull(2)
         ImageComposeScene(1440, 900, Density(1f)) {
-            Player(Playing(file?.url ?: "http://127.0.0.1:7000/none", "${own?.title} · ${file?.label}", null), onFullscreen = {}, onClose = {})
+            Player(Playing(file?.url ?: "http://127.0.0.1:7000/none", file?.let { "${it.label} · ${it.name}" } ?: "", null, subtitle = own?.title,
+                next = own?.files.orEmpty().drop(3).take(2).map { Playing(it.url, "${it.label} · ${it.name}", null) }), fullscreen = false, onFullscreen = {}, onClose = {})
         }.use { scene ->
             var image = scene.render(0)
-            repeat(25) { Thread.sleep(100); Snapshot.sendApplyNotifications(); image = scene.render(it * 100_000_000L) }
+            repeat(40) { Thread.sleep(100); Snapshot.sendApplyNotifications(); image = scene.render(it * 100_000_000L) }
             File(dir, "desktop-player.png").writeBytes(image.encodeToData(EncodedImageFormat.PNG)!!.bytes)
             println("shot desktop-player")
+        }
+    }
+    if (only.isEmpty() || only.any { it in "desktop-player-tracks" }) {
+        // The player with its controls showing; the video itself may be missing where libmpv isn't loaded.
+        PinControls = true; ShotPanel = "TRACKS"
+        val own = ServerMedia.titles().firstOrNull { it.first.isShow }?.first
+        val file = own?.files?.getOrNull(2)
+        ImageComposeScene(1440, 900, Density(1f)) {
+            Player(Playing(file?.url ?: "http://127.0.0.1:7000/none", file?.let { "${it.label} · ${it.name}" } ?: "", null, subtitle = own?.title,
+                next = own?.files.orEmpty().drop(3).take(2).map { Playing(it.url, "${it.label} · ${it.name}", null) }), fullscreen = false, onFullscreen = {}, onClose = {})
+        }.use { scene ->
+            var image = scene.render(0)
+            repeat(40) { Thread.sleep(100); Snapshot.sendApplyNotifications(); image = scene.render(it * 100_000_000L) }
+            File(dir, "desktop-player-tracks.png").writeBytes(image.encodeToData(EncodedImageFormat.PNG)!!.bytes)
+            println("shot desktop-player-tracks")
         }
     }
     exitProcess(0)

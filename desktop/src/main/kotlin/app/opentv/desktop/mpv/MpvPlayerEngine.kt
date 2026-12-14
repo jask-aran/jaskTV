@@ -15,6 +15,7 @@ import app.opentv.player.PlaybackStatus
 import app.opentv.player.PlayerEngine
 import app.opentv.player.PlayerSurfaceHost
 import app.opentv.player.PlayerTrack
+import app.opentv.player.PlayerStats
 import app.opentv.player.PlayerTrackType
 import app.opentv.player.VideoScale
 import app.opentv.player.VideoSizeInfo
@@ -277,6 +278,33 @@ class MpvPlayerEngine : PlayerEngine {
     }
 
     override fun disableText() = setTrack("sid", "no")
+
+    /** Playback speed (1.0 normal); mpv keeps the pitch. */
+    fun setSpeed(speed: Double) { if (running) setProperty("speed", speed.toString()) }
+
+    /** Subtitle delay in seconds (positive shows them later). */
+    fun setSubtitleDelay(seconds: Double) { if (running) setProperty("sub-delay", seconds.toString()) }
+
+    /** What mpv reports about the file now playing, for the stream info card. */
+    override fun stats(): PlayerStats {
+        if (!running) return PlayerStats()
+        return runCatching {
+            PlayerStats(
+                width = propertyLong("width")?.toInt() ?: 0,
+                height = propertyLong("height")?.toInt() ?: 0,
+                frameRate = propertyDouble("container-fps")?.toFloat() ?: 0f,
+                measuredFrameRate = propertyDouble("estimated-vf-fps")?.toFloat() ?: 0f,
+                videoCodec = propertyString("video-codec"),
+                audioCodec = propertyString("audio-codec-name"),
+                audioChannels = propertyLong("audio-params/channel-count")?.toInt() ?: 0,
+                audioBitrate = propertyLong("audio-bitrate")?.toInt() ?: 0,
+                declaredBitrate = propertyLong("video-bitrate")?.toInt() ?: 0,
+                droppedFrames = propertyLong("frame-drop-count")?.toInt() ?: 0,
+                bufferAheadMillis = ((propertyDouble("demuxer-cache-duration") ?: 0.0) * 1000).toLong(),
+                format = propertyString("file-format"),
+            )
+        }.getOrDefault(PlayerStats())
+    }
 
     private fun setTrack(property: String, value: String) {
         lib.mpv_set_property_string(handle, property, value)
