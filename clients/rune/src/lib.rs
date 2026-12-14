@@ -31,15 +31,31 @@ pub struct Open {
     pub guide: Vec<GuideEpisode>,
 }
 
-/// Something playing: the player, what it is, and what comes after it.
+/// Something playing. The server plays it (`/api/stream`, fragmented MP4 from a point in the file), so a seek
+/// starts a new stream there: `offset` is where the current one starts, and the time in the file is `offset` plus
+/// the player's own time.
 pub struct Play {
-    pub player: Player,
+    /// None while the server looks at the file.
+    pub player: Option<Player>,
     pub item: Playing,
     pub queue: Vec<Playing>,
+    pub offset: f64,
+    /// Seconds, from the server's probe; 0 until then.
+    pub duration: f64,
     pub saved_at: f64,
-    pub seeked: bool,
     /// Controls show until this time (on the poll clock); moving the pointer brings them back.
     pub shown_until: f64,
+    /// Where the seek bar is being dragged to.
+    pub scrub: Option<f64>,
+    pub error: Option<String>,
+}
+
+impl Play {
+    pub fn time(&self) -> f64 { self.offset + self.player.as_ref().map(|p| p.time()).unwrap_or(0.0) }
+    pub fn playing(&self) -> bool { self.player.as_ref().is_some_and(|p| p.is_playing()) }
+    pub fn toggle(&mut self) {
+        if let Some(p) = &self.player { if p.is_playing() { p.pause(); } else { p.play(); } }
+    }
 }
 
 pub struct State {
@@ -61,6 +77,10 @@ pub struct State {
     pub clock: f64,
     pub waker: Option<Waker>,
     pub fullscreen: bool,
+    /// Library filters: 0 all, 1 films, 2 shows; a genre; 0 recently added, 1 A–Z, 2 newest, 3 top rated.
+    pub lib_type: u8,
+    pub lib_genre: Option<String>,
+    pub lib_sort: u8,
 }
 
 /// Posters and backdrops by URL: fetched once each (natively from the server's /img cache), decoded by Rune.
@@ -135,6 +155,9 @@ impl State {
                 let Ok(page) = r else { return };
                 let Some(open) = s.open.get_mut(depth - 1) else { return };
                 let nothing = page.episodes.is_empty() && page.own.is_empty();
+                // Open on the season you're up to.
+                let eps = if !page.own.is_empty() { &page.own } else { &page.episodes };
+                if let Some(e) = eps.iter().rev().find(|e| e.position.as_ref().is_some_and(|x| x.p > 0)) { open.season = e.season; }
                 open.page = Some(page);
                 if show && nothing { s.load_guide(depth - 1, 1); }
             });
@@ -162,14 +185,40 @@ impl State {
     }
 
     pub fn play(&mut self, item: Playing, queue: Vec<Playing>) {
-        let player = Player::url(net::url(&item.url));
-        if let Some(w) = &self.waker { player.set_waker(w.clone()); }
+        if let Some(old) = self.play.take().and_then(|p| p.player) { old.pause(); }
+        let start = item.start.filter(|ms| *ms > 5_000).map(|ms| ms as f64 / 1000.0).unwrap_or(0.0);
+        let key = item.media_key.clone();
+        self.play = Some(Play { player: None, item, queue, offset: start, duration: 0.0, saved_at: self.clock, shown_until: self.clock + 3.0,
+            scrub: None, error: None });
+        net::get(&self.handle, &format!("/api/probe?k={}", enc(&key)), move |s: &mut State, r: Result<Probe, String>, _| {
+            let Some(p) = s.play.as_mut().filter(|p| p.item.media_key == key) else { return };
+            match r {
+                Ok(probe) => {
+                    p.duration = probe.duration;
+                    let start = if start < probe.duration - 30.0 { start } else { 0.0 };
+                    s.seek_to(start);
+                }
+                Err(e) => p.error = Some(format!("The server couldn't open this ({e}).")),
+            }
+        });
+    }
+
+    /// Plays from `at` seconds into the file: a new stream from the server, starting there.
+    pub fn seek_to(&mut self, at: f64) {
+        let waker = self.waker.clone();
+        let Some(p) = &mut self.play else { return };
+        let at = if p.duration > 0.0 { at.clamp(0.0, (p.duration - 2.0).max(0.0)) } else { at.max(0.0) };
+        if let Some(old) = p.player.take() { old.pause(); }
+        let player = Player::url(net::url(&format!("/api/stream?k={}&t={at:.1}", enc(&p.item.media_key))));
+        if let Some(w) = waker { player.set_waker(w); }
         player.play();
-        self.play = Some(Play { player, item, queue, saved_at: self.clock, seeked: false, shown_until: self.clock + 3.0 });
+        p.player = Some(player);
+        p.offset = at;
+        p.error = None;
     }
 
     pub fn stop(&mut self) {
-        if let Some(p) = self.play.take() { save_position(&p); p.player.pause(); }
+        if let Some(p) = self.play.take() { save_position(&p); if let Some(pl) = p.player { pl.pause(); } }
         self.load_library();
         for i in 0..2 { if self.homes[i].is_some() { self.load_home(i); } }
     }
@@ -177,7 +226,7 @@ impl State {
     pub fn next(&mut self) {
         let Some(p) = self.play.take() else { return };
         save_position(&p);
-        p.player.pause();
+        if let Some(pl) = &p.player { pl.pause(); }
         let mut queue = p.queue;
         if queue.is_empty() { self.load_library(); return; }
         let item = queue.remove(0);
@@ -186,7 +235,7 @@ impl State {
 }
 
 fn save_position(p: &Play) {
-    let (t, d) = (p.player.time(), p.player.duration().unwrap_or(0.0));
+    let (t, d) = (p.time(), p.duration);
     if t < 5.0 || p.item.media_key.is_empty() { return; }
     net::post("/api/position", serde_json::json!({ "key": p.item.media_key, "p": (t * 1000.0) as i64, "d": (d * 1000.0) as i64 }).to_string());
 }
@@ -216,13 +265,10 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         }
     }
     if let Some(p) = &mut s.play {
-        // Resume where you were, once the file has opened.
-        if !p.seeked && p.player.duration().is_some() {
-            p.seeked = true;
-            if let Some(ms) = p.item.start.filter(|ms| *ms > 5_000) { p.player.seek(ms as f64 / 1000.0); }
-        }
         if now - p.saved_at > 10.0 { p.saved_at = now; save_position(p); }
-        let ended = p.player.duration().is_some_and(|d| d > 0.0 && p.player.time() >= d - 0.5) && !p.player.is_playing();
+        let state = p.player.as_ref().map(|pl| pl.state());
+        if let Some(rune::PlayerState::Failed(e)) = &state { if p.error.is_none() { p.error = Some(format!("This didn't play: {e}")); } }
+        let ended = matches!(state, Some(rune::PlayerState::Ended)) || (p.duration > 0.0 && p.time() >= p.duration - 0.5 && !p.playing() && p.player.is_some());
         if ended { s.next(); }
         tx.wake_after(std::time::Duration::from_millis(250));
         changed = true;
@@ -238,14 +284,16 @@ pub fn enc(s: &str) -> String {
 
 fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     use rune::Key;
-    if let Some(p) = &mut s.play {
+    if s.play.is_some() {
+        let p = s.play.as_mut().unwrap();
         p.shown_until = s.clock + 3.0;
+        let t = p.time();
         match &ev.key {
             Key::Escape => { if s.fullscreen { s.fullscreen = false; tx.set_full_screen(false); } else { s.stop(); } return true; }
-            Key::Text(t) if t == " " || t.eq_ignore_ascii_case("k") => { if p.player.is_playing() { p.player.pause(); } else { p.player.play(); } return true; }
-            Key::Text(t) if t.eq_ignore_ascii_case("f") => { s.fullscreen = !s.fullscreen; tx.set_full_screen(s.fullscreen); return true; }
-            Key::Left => { p.player.seek((p.player.time() - 10.0).max(0.0)); return true; }
-            Key::Right => { p.player.seek(p.player.time() + 10.0); return true; }
+            Key::Text(k) if k == " " || k.eq_ignore_ascii_case("k") => { p.toggle(); return true; }
+            Key::Text(k) if k.eq_ignore_ascii_case("f") => { s.fullscreen = !s.fullscreen; tx.set_full_screen(s.fullscreen); return true; }
+            Key::Left => { s.seek_to(t - 10.0); return true; }
+            Key::Right => { s.seek_to(t + 10.0); return true; }
             _ => return false,
         }
     }
@@ -293,6 +341,9 @@ pub fn start() {
         clock: 0.0,
         waker: None,
         fullscreen: false,
+        lib_type: 0,
+        lib_genre: None,
+        lib_sort: 0,
     })
     .on_ready(move |_| ready.update(|s, tx| { tx.instant(); s.load_home(0); s.load_home(1); s.load_library(); }))
     .run();

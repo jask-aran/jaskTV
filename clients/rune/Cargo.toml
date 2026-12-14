@@ -15,6 +15,10 @@ crate-type = ["cdylib", "rlib"]
 name = "jasktv"
 path = "src/main.rs"
 
+[features]
+# Rune's agent tooling (--snap, --window-script, --trace …) in a release build, for checking and measuring.
+tooling = ["rune/tooling"]
+
 [dependencies]
 rune = { workspace = true, default-features = true }
 serde = { workspace = true, features = ["derive"] }

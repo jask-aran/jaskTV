@@ -378,6 +378,11 @@ impl Core {
                 }
             }
             // The client API (api.rs): this PC's clients without the secret, like the media list below.
+            (["api", "stream"], _) if authorised || local => {
+                let start: f64 = query.get("t").and_then(|t| t.parse().ok()).unwrap_or(0.0);
+                self.api.stream(self, request, query.get("k").map(String::as_str).unwrap_or(""), start);
+                return;
+            }
             (["api", rest @ ..], _) if authorised || local => {
                 let cors = |r: Reply| r.with_header(header("Access-Control-Allow-Origin", "*")).with_header(header("Access-Control-Allow-Headers", "*"))
                     .with_header(header("Access-Control-Allow-Methods", "GET, POST, OPTIONS"));

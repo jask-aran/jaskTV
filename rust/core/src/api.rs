@@ -32,6 +32,8 @@ pub struct Api {
     own: Mutex<serde_json::Map<String, Value>>,
     rankings: Mutex<HashMap<&'static str, (Instant, Arc<Vec<(&'static str, Vec<i64>)>>)>>,
     series: Mutex<HashMap<String, (Instant, Arc<Value>)>>,
+    /// What ffprobe said about a media key's file: {duration, video, audio, width, height}.
+    probes: Mutex<HashMap<String, Value>>,
 }
 
 struct Login { uid: String, url: String, user: String, pass: String, agent: String }
@@ -60,6 +62,13 @@ struct Index {
 struct VodRow { #[serde(default)] name: Value, #[serde(default)] stream_id: Value, #[serde(default)] container_extension: Value, #[serde(default)] added: Value }
 #[derive(Deserialize)]
 struct SeriesRow { #[serde(default)] name: Value, #[serde(default)] series_id: Value, #[serde(default)] tmdb: Value, #[serde(default)] last_modified: Value, #[serde(default)] cover: Value }
+
+fn no_window(cmd: &mut std::process::Command) {
+    #[cfg(windows)]
+    { use std::os::windows::process::CommandExt; cmd.creation_flags(0x0800_0000); } // CREATE_NO_WINDOW
+    #[cfg(not(windows))]
+    let _ = cmd;
+}
 
 fn text(v: &Value) -> String { match v { Value::String(s) => s.clone(), Value::Number(n) => n.to_string(), _ => String::new() } }
 fn num(v: &Value) -> i64 { match v { Value::Number(n) => n.as_i64().unwrap_or(0), Value::String(s) => s.trim().parse().unwrap_or(0), _ => 0 } }
@@ -96,7 +105,7 @@ impl Api {
         let _ = std::fs::create_dir_all(&dir);
         let own = std::fs::read(dir.join("positions.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         Arc::new(Api { index: RwLock::new(None), building: AtomicBool::new(false), dir, own: Mutex::new(own),
-            rankings: Mutex::new(HashMap::new()), series: Mutex::new(HashMap::new()) })
+            rankings: Mutex::new(HashMap::new()), series: Mutex::new(HashMap::new()), probes: Mutex::new(HashMap::new()) })
     }
 
     /// Keeps the join fresh: at start, then every ten minutes (the lists change a few times a day).
@@ -134,12 +143,106 @@ impl Api {
             },
             ["season", id, n] => (200, season(core, id, n)),
             ["scores", imdb] => (200, scores(core, imdb)),
+            ["probe"] => match query.get("k").and_then(|k| self.probe(core, &ix, k)) {
+                Some(v) => (200, v),
+                None => (404, json!({ "error": "can't open that" })),
+            },
             ["position"] => match body.and_then(|b| serde_json::from_slice::<Value>(b).ok()) {
                 Some(v) => match self.save_position(core, &ix, &v) { Ok(()) => (200, json!({ "ok": true })), Err(e) => (400, json!({ "error": e })) },
                 None => (400, json!({ "error": "expected {key, p, d}" })),
             },
             _ => return None,
         })
+    }
+
+    // ---- playback -----------------------------------------------------------------------------------------------
+
+    /// Where a media key's file is: a provider URL with the playlist's user agent, or a file on this PC.
+    fn source(&self, core: &Core, ix: &Index, key: &str) -> Option<(String, Option<String>)> {
+        if let Some(id) = key.strip_prefix("own:") {
+            return core.media.as_ref()?.file(id).map(|p| (p.to_string_lossy().into_owned(), None));
+        }
+        let mut parts = key.splitn(3, '|');
+        let (kind, uid, rest) = (parts.next()?, parts.next()?, parts.next()?);
+        let li = ix.logins.iter().position(|l| l.uid == uid)?;
+        let l = &ix.logins[li];
+        let agent = (!l.agent.is_empty()).then(|| l.agent.clone());
+        match kind {
+            "movie" => {
+                let tmdb = ix.by_stream.get(&(li, rest.to_string()))?;
+                let copy = ix.films.get(tmdb)?.iter().find(|c| c.login == li && c.stream == rest)?;
+                Some((format!("{}/movie/{}/{}/{}.{}", l.url, l.user, l.pass, copy.stream, copy.ext), agent))
+            }
+            "ep" => {
+                let (series, id) = rest.split_once('/')?;
+                let info = self.series_info(core, ix, li, series, false)?;
+                let lists: Vec<&Value> = match &info["episodes"] { Value::Object(m) => m.values().collect(), Value::Array(a) => a.iter().collect(), _ => vec![] };
+                let e = lists.into_iter().filter_map(Value::as_array).flatten().find(|e| text(&e["id"]) == id)?;
+                let ext = Some(text(&e["container_extension"])).filter(|x| !x.is_empty()).unwrap_or_else(|| "mkv".into());
+                Some((format!("{}/series/{}/{}/{id}.{ext}", l.url, l.user, l.pass), agent))
+            }
+            _ => None,
+        }
+    }
+
+    /// A media key's length and codecs, from ffprobe (once per key).
+    fn probe(&self, core: &Core, ix: &Index, key: &str) -> Option<Value> {
+        if let Some(v) = self.probes.lock().unwrap().get(key) { return Some(v.clone()); }
+        let (input, agent) = self.source(core, ix, key)?;
+        let (_, ffprobe) = crate::skips::tools()?;
+        let mut c = std::process::Command::new(ffprobe);
+        c.args(["-v", "error", "-show_entries", "format=duration:stream=codec_type,codec_name,width,height", "-of", "json"]);
+        if let Some(a) = &agent { c.args(["-user_agent", a]); }
+        c.arg(&input).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        no_window(&mut c);
+        let out: Value = serde_json::from_slice(&c.output().ok()?.stdout).ok()?;
+        let streams = out["streams"].as_array().cloned().unwrap_or_default();
+        let first = |kind: &str| streams.iter().find(|s| s["codec_type"] == kind).cloned().unwrap_or(Value::Null);
+        let (v, a) = (first("video"), first("audio"));
+        let duration: f64 = out["format"]["duration"].as_str().and_then(|d| d.parse().ok())?;
+        let probe = json!({ "duration": duration, "video": v["codec_name"], "audio": a["codec_name"], "width": v["width"], "height": v["height"] });
+        self.probes.lock().unwrap().insert(key.to_string(), probe.clone());
+        Some(probe)
+    }
+
+    /// Plays a media key as fragmented MP4 from `start` seconds: the video as it is, the sound as stereo AAC, so a
+    /// browser or Media Foundation can play what the provider sends as MKV, TS, AC3 or DTS. ffmpeg runs for as long
+    /// as the client reads; the answer goes from its own thread, so long plays don't hold the server's workers.
+    pub fn stream(&self, core: &Core, request: tiny_http::Request, key: &str, start: f64) {
+        let source = self.index().and_then(|ix| self.source(core, &ix, key));
+        let (Some((input, agent)), Some((ffmpeg, _))) = (source, crate::skips::tools()) else {
+            let _ = request.respond(tiny_http::Response::from_string("can't open that").with_status_code(404));
+            return;
+        };
+        let mut c = std::process::Command::new(ffmpeg);
+        c.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
+        if input.starts_with("http") {
+            c.args(["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5"]);
+            if let Some(a) = &agent { c.args(["-user_agent", a]); }
+        }
+        if start > 0.5 { c.args(["-ss", &format!("{start:.3}")]); }
+        c.args(["-i", &input]);
+        // Media Foundation and Safari want HEVC tagged hvc1 in MP4 (ffmpeg's default is hev1).
+        if self.probes.lock().unwrap().get(key).is_some_and(|p| p["video"] == "hevc") { c.args(["-tag:v", "hvc1"]); }
+        c.args(["-map", "0:v:0", "-map", "0:a:0?", "-c:v", "copy", "-c:a", "aac", "-ac", "2", "-b:a", "192k", "-sn", "-dn",
+            "-f", "mp4", "-movflags", "frag_keyframe+empty_moov+default_base_moof", "pipe:1"]);
+        c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null());
+        no_window(&mut c);
+        let Ok(mut child) = c.spawn() else {
+            let _ = request.respond(tiny_http::Response::from_string("ffmpeg didn't start").with_status_code(500));
+            return;
+        };
+        let out = child.stdout.take().unwrap();
+        std::thread::spawn(move || {
+            let headers = vec![
+                tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"video/mp4"[..]).unwrap(),
+                tiny_http::Header::from_bytes(&b"Cache-Control"[..], &b"no-store"[..]).unwrap(),
+                tiny_http::Header::from_bytes(&b"Access-Control-Allow-Origin"[..], &b"*"[..]).unwrap(),
+            ];
+            let _ = request.respond(tiny_http::Response::new(tiny_http::StatusCode(200), headers, out, None, None));
+            let _ = child.kill();
+            let _ = child.wait();
+        });
     }
 
     // ---- homes --------------------------------------------------------------------------------------------------

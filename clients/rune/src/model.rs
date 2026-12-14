@@ -147,3 +147,8 @@ pub struct TitlePage {
 #[derive(Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(default, rename_all = "camelCase")]
 pub struct GuideEpisode { pub season: i64, pub episode: i64, pub name: Option<String>, pub overview: Option<String>, pub still: Option<String>, pub air_date: Option<String> }
+
+/// /api/probe: the file behind a media key.
+#[derive(Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct Probe { pub duration: f64, pub video: Option<String>, pub audio: Option<String>, pub width: Option<i64>, pub height: Option<i64> }

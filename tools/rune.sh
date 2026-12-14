@@ -11,10 +11,19 @@ mkdir -p "$rune/examples/jasktv"
 rsync -a --delete clients/rune/ "$rune/examples/jasktv/" --exclude target
 grep -q '"examples/jasktv"' "$rune/Cargo.toml" || sed -i 's|    "examples/hello",|    "examples/hello",\n    "examples/jasktv",|' "$rune/Cargo.toml"
 if [ "${1:-}" = web ]; then
+  # The web build runs in WSL, from the Rune checkout in .local/rune (same pinned revision as the Windows one), with
+  # Rune's own scripts/web-build.sh (wasm-bindgen, its index.html), into the server's web/ folder.
+  local_rune=.local/rune
+  mkdir -p "$local_rune/examples/jasktv"
+  rsync -a --delete clients/rune/ "$local_rune/examples/jasktv/" --exclude target
+  grep -q '"examples/jasktv"' "$local_rune/Cargo.toml" || sed -i 's|    "examples/hello",|    "examples/hello",\n    "examples/jasktv",|' "$local_rune/Cargo.toml"
   out=/mnt/c/Users/jaska/jaskTV-build/core/web
-  (cd /mnt/c && cmd.exe /c "cd /d $win_rune && %USERPROFILE%\.cargo\bin\cargo.exe build --release --lib --target wasm32-unknown-unknown -p jasktv 2>&1") | grep -E "^(error|warning: unused)|^\s+-->|Finished" || true
-  echo "wasm built; run wasm-bindgen next"
+  (cd "$local_rune" && CARGO_BUILD_JOBS=${JOBS:-6} scripts/web-build.sh jasktv --out "$PWD/target/jasktv-web" "${@:2}") || exit 1
+  mkdir -p "$out" && rsync -a --delete "$local_rune/target/jasktv-web/" "$out/" && echo "web client in $out (http://localhost:7000/web/)"
   exit 0
 fi
-(cd /mnt/c && cmd.exe /c "cd /d $win_rune && %USERPROFILE%\.cargo\bin\cargo.exe build --release -p jasktv 2>&1") | grep -vE "^\s+Compiling|^\s+Checking" | tail -${TAIL:-60}
-cp "$rune/target/release/jasktv.exe" /mnt/c/Users/jaska/jaskTV-build/jasktv-rune.exe 2>/dev/null && echo "copied to jaskTV-build/jasktv-rune.exe"
+# `tools/rune.sh tooling` builds with Rune's agent tooling (--snap, --window-script, --trace) as jasktv-rune-tooling.exe.
+features=""; name=jasktv-rune
+[ "${1:-}" = tooling ] && features="--features tooling" && name=jasktv-rune-tooling
+(cd /mnt/c && cmd.exe /c "cd /d $win_rune && %USERPROFILE%\.cargo\bin\cargo.exe build --release -p jasktv $features 2>&1") | grep -vE "^\s+Compiling|^\s+Checking" | tail -${TAIL:-60} || true
+cp "$rune/target/release/jasktv.exe" "/mnt/c/Users/jaska/jaskTV-build/$name.exe" 2>/dev/null && echo "copied to jaskTV-build/$name.exe"
