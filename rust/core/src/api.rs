@@ -34,6 +34,9 @@ pub struct Api {
     series: Mutex<HashMap<String, (Instant, Arc<Value>)>>,
     /// What ffprobe said about a media key's file: {duration, video, audio, width, height}.
     probes: Mutex<HashMap<String, Value>>,
+    /// Where a provider URL redirects to, for a few minutes: each request ffmpeg makes to the provider's own URL is
+    /// two round trips (the redirect, then the file), and a seek in an MKV makes about six requests.
+    redirects: Mutex<HashMap<String, (Instant, String)>>,
 }
 
 struct Login { uid: String, url: String, user: String, pass: String, agent: String }
@@ -105,7 +108,8 @@ impl Api {
         let _ = std::fs::create_dir_all(&dir);
         let own = std::fs::read(dir.join("positions.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         Arc::new(Api { index: RwLock::new(None), building: AtomicBool::new(false), dir, own: Mutex::new(own),
-            rankings: Mutex::new(HashMap::new()), series: Mutex::new(HashMap::new()), probes: Mutex::new(HashMap::new()) })
+            rankings: Mutex::new(HashMap::new()), series: Mutex::new(HashMap::new()), probes: Mutex::new(HashMap::new()),
+            redirects: Mutex::new(HashMap::new()) })
     }
 
     /// Keeps the join fresh: at start, then every ten minutes (the lists change a few times a day).
@@ -205,6 +209,20 @@ impl Api {
         Some(probe)
     }
 
+    /// The URL a provider URL redirects to (followed once, kept 5 minutes), or the URL itself.
+    fn redirected(&self, input: &str, agent: Option<&str>) -> String {
+        if let Some((at, to)) = self.redirects.lock().unwrap().get(input) { if at.elapsed() < Duration::from_secs(300) { return to.clone(); } }
+        let mut b = ureq::AgentBuilder::new().redirects(0).timeout_connect(Duration::from_secs(5)).timeout(Duration::from_secs(8));
+        if let Some(a) = agent { b = b.user_agent(a); }
+        let to = match b.build().get(input).set("Range", "bytes=0-0").call() {
+            Ok(r) if (300..400).contains(&r.status()) => r.header("Location").filter(|l| l.starts_with("http")).map(str::to_string),
+            _ => None,
+        };
+        let Some(to) = to else { return input.to_string() };
+        self.redirects.lock().unwrap().insert(input.to_string(), (Instant::now(), to.clone()));
+        to
+    }
+
     /// Plays a media key as fragmented MP4 from `start` seconds: the video as it is, the sound as stereo AAC, so a
     /// browser or Media Foundation can play what the provider sends as MKV, TS, AC3 or DTS. ffmpeg runs for as long
     /// as the client reads; the answer goes from its own thread, so long plays don't hold the server's workers.
@@ -220,6 +238,7 @@ impl Api {
             c.args(["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5"]);
             if let Some(a) = &agent { c.args(["-user_agent", a]); }
         }
+        let input = if input.starts_with("http") { self.redirected(&input, agent.as_deref()) } else { input };
         if start > 0.5 { c.args(["-ss", &format!("{start:.3}")]); }
         c.args(["-i", &input]);
         // Media Foundation and Safari want HEVC tagged hvc1 in MP4 (ffmpeg's default is hev1).
