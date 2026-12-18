@@ -26,14 +26,17 @@ rune = { workspace = true, default-features = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 # The ambient background's accent colour, from a small poster (as the desktop app picks it).
-image = { workspace = true, features = ["jpeg", "png", "webp"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 ureq = { version = "3", default-features = false }
+# jaskTV's core, run inside the app so it works with no server (net::start). tools/rune.sh points this path at its
+# synced copy of rust/ when it builds inside the Rune checkout.
+jasktv-core = { path = "../../rust/core" }
 
 # The player's engine on Windows: FFmpeg (native/jp.c, built by build.rs) decoding into a D3D11 device of our own.
 [target.'cfg(windows)'.dependencies]
-windows = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_System_LibraryLoader", "Win32_UI_WindowsAndMessaging"] }
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_System_LibraryLoader", "Win32_UI_WindowsAndMessaging"] }
 
 [build-dependencies]
 cc = "1"
@@ -41,6 +44,6 @@ winresource = "=0.1.34"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen = { workspace = true }
-wasm-bindgen-futures = { workspace = true }
+wasm-bindgen-futures = "0.4"
 js-sys = { workspace = true }
 web-sys = { workspace = true, features = ["Window", "Request", "RequestInit", "Response", "Headers", "Location", "Screen"] }

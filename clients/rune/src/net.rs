@@ -7,11 +7,52 @@ use serde::de::DeserializeOwned;
 
 use crate::State;
 
-/// The server's address. Natively the server on this PC (or `JASKTV_SERVER`); in the browser, the page's own origin
-/// (the server serves the web client).
+/// The core this app talks to, set once at start (`start`).
+#[cfg(not(target_arch = "wasm32"))]
+static BASE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// The account server a fresh embedded core joins (the home core's, until accounts move).
+#[cfg(not(target_arch = "wasm32"))]
+const ACCOUNT_SERVER: &str = "https://jasktv-account-staging.jaskarann-singhh.workers.dev";
+
+/// Natively, starts the core this app talks to: `JASKTV_SERVER` when set (a core elsewhere), else core embedded in
+/// this app, with its data in %APPDATA%\jaskTV\core, so the app works with no server anywhere. A core that isn't
+/// signed in to the account opens its setup page in the browser.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn start() {
+    if BASE.get().is_some() { return; }
+    let base = match std::env::var("JASKTV_SERVER") {
+        Ok(s) if !s.trim().is_empty() => s.trim().trim_end_matches('/').to_string(),
+        _ => {
+            let dir = std::env::var_os("APPDATA").map(std::path::PathBuf::from).unwrap_or_else(|| ".".into()).join("jaskTV").join("core");
+            let config = dir.join("jasktv-core.json");
+            if !config.exists() {
+                let _ = std::fs::create_dir_all(&dir);
+                let _ = std::fs::write(&config, format!("{{\n  \"account_server\": \"{ACCOUNT_SERVER}\"\n}}\n"));
+            }
+            match jasktv_core::embedded(dir) {
+                Ok(url) => { eprintln!("jasktv: core running in this app at {url}"); url }
+                Err(e) => { eprintln!("jasktv: couldn't start core in this app ({e}); using the one on this PC"); "http://127.0.0.1:7000".into() }
+            }
+        }
+    };
+    let _ = BASE.set(base.clone());
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        let health: Option<serde_json::Value> = ureq::get(&format!("{base}/health")).call().ok()
+            .and_then(|mut r| r.body_mut().read_to_vec().ok()).and_then(|b| serde_json::from_slice(&b).ok());
+        if health.as_ref().and_then(|h| h["account"].as_str()) != Some("signed_in") {
+            #[cfg(windows)]
+            let _ = std::process::Command::new("rundll32").args(["url.dll,FileProtocolHandler", &format!("{base}/")]).spawn();
+        }
+    });
+}
+
+/// The core's address. Natively the one `start` chose; in the browser, the page's own origin (core serves the web
+/// client).
 pub fn base() -> String {
     #[cfg(not(target_arch = "wasm32"))]
-    { std::env::var("JASKTV_SERVER").unwrap_or_else(|_| "http://127.0.0.1:7000".into()).trim_end_matches('/').to_string() }
+    { BASE.get().cloned().unwrap_or_else(|| "http://127.0.0.1:7000".into()) }
     #[cfg(target_arch = "wasm32")]
     { String::new() }
 }

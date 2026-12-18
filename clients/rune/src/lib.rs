@@ -774,6 +774,8 @@ pub fn start() {
         // so hundreds of them don't hold hundreds of MB of pixels in system memory.
         let limits = rune::ImageLimits::new().with_gpu_only(true).with_first_frame_only(true);
         s.images.cache = Some(ImageCache::new(waker.clone()).with_default_limits(limits));
+        #[cfg(not(target_arch = "wasm32"))]
+        net::start();
         s.waker = Some(waker);
         s.load_home(0);
         s.load_home(1);

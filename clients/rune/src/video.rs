@@ -9,6 +9,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rune::native_surface::windows::{D3d11FrameBridge, adapter_luid};
+// Rune takes its own COM wrappers; ours come from the `windows` crate. Both are the same raw COM pointers.
+use rune::gpu::win_com::{DxWrapper, ID3D11Device as RuneDevice, ID3D11DeviceContext as RuneContext, ID3D11Texture2D as RuneTexture};
 use rune::native_surface::{ColorInfo, Matrix, Transfer};
 use rune::{AudioOutput, AudioOutputSpec, NativeSurface, SampleFormat, Waker};
 use windows::Win32::Foundation::{HMODULE, LUID};
@@ -442,7 +444,9 @@ fn start_playing(url: &str, start: f64, surface: NativeSurface, waker: Option<Wa
     log(t0, "found the file");
     let (device, context) = device()?;
     log(t0, "made the D3D11 device");
-    let bridge = D3d11FrameBridge::new(&device)?;
+    let raw_device = device.as_raw();
+    // SAFETY: `device` is live for this call; the bridge AddRefs what it keeps.
+    let bridge = D3d11FrameBridge::new(unsafe { RuneDevice::from_raw_borrowed(&raw_device) }.ok_or("no D3D11 device")?)?;
     let c_url = CString::new(url).map_err(|_| "bad URL")?;
     let mut info = JpInfo::default();
     let mut err = [0 as c_char; 256];
@@ -499,6 +503,9 @@ fn color(transfer: i32, primaries: i32, matrix: i32, height: i32) -> ColorInfo {
 }
 
 fn video_loop(s: &Shared, mut bridge: D3d11FrameBridge, context: ID3D11DeviceContext, _device: ID3D11Device) {
+    let raw_context = context.as_raw();
+    // SAFETY: `context` outlives this loop.
+    let Some(rune_context) = (unsafe { RuneContext::from_raw_borrowed(&raw_context) }) else { s.fail("no D3D11 context"); return };
     let mut said = None;
     let mut pending: Option<JpVideo> = None;
     let mut id = 0u64;
@@ -545,9 +552,9 @@ fn video_loop(s: &Shared, mut bridge: D3d11FrameBridge, context: ID3D11DeviceCon
         }
         drop(c);
         // The cloned AVFrame owns this texture through the GPU copy.
-        let tex = unsafe { ID3D11Texture2D::from_raw_borrowed(&v.texture) };
+        let tex = unsafe { RuneTexture::from_raw_borrowed(&v.texture) };
         let crop = [0, 0, (v.width as u32) & !1, (v.height as u32) & !1];
-        let frame = tex.map(|tex| bridge.import_slice_rect(&context, tex, v.slice as u32, crop));
+        let frame = tex.map(|tex| bridge.import_slice_rect(rune_context, tex, v.slice as u32, crop));
         let (pts, serial) = (v.pts, v.serial);
         // The colour tags live on the pictures: many files leave the container's empty (an HDR10 MKV said
         // "unspecified" there, and showed its raw PQ signal as SDR, grey and flat).

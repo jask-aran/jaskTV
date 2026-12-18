@@ -9,6 +9,10 @@ rune=/mnt/c/Users/jaska/jaskTV-build/rune
 win_rune='C:\Users\jaska\jaskTV-build\rune'
 mkdir -p "$rune/examples/jasktv"
 rsync -a --delete clients/rune/ "$rune/examples/jasktv/" --exclude target
+# The client runs core inside itself (rust/core): a copy of rust/ beside the Rune checkout, which the copied
+# Cargo.toml points at (its own workspace, so core keeps its settings).
+rsync -a --delete rust/ /mnt/c/Users/jaska/jaskTV-build/jasktv-rust/ --exclude target --exclude dist
+sed -i 's|path = "../../rust/core"|path = "../../../jasktv-rust/core"|' "$rune/examples/jasktv/Cargo.toml"
 grep -q '"examples/jasktv"' "$rune/Cargo.toml" || sed -i 's|    "examples/hello",|    "examples/hello",\n    "examples/jasktv",|' "$rune/Cargo.toml"
 if [ "${1:-}" = web ]; then
   # The web build runs in WSL, from the Rune checkout in .local/rune (same pinned revision as the Windows one), with
@@ -16,6 +20,7 @@ if [ "${1:-}" = web ]; then
   local_rune=.local/rune
   mkdir -p "$local_rune/examples/jasktv"
   rsync -a --delete clients/rune/ "$local_rune/examples/jasktv/" --exclude target
+  sed -i "s|path = \"../../rust/core\"|path = \"$PWD/rust/core\"|" "$local_rune/examples/jasktv/Cargo.toml"
   grep -q '"examples/jasktv"' "$local_rune/Cargo.toml" || sed -i 's|    "examples/hello",|    "examples/hello",\n    "examples/jasktv",|' "$local_rune/Cargo.toml"
   out=/mnt/c/Users/jaska/jaskTV-build/core/web
   (cd "$local_rune" && CARGO_BUILD_JOBS=${JOBS:-6} scripts/web-build.sh jasktv --out "$PWD/target/jasktv-web" "${@:2}") || exit 1
