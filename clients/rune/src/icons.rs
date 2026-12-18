@@ -26,6 +26,7 @@ icon!(ASPECT, r#"<path d="M2 5h20v14H2zM6 12V9h4m4 6h4v-3" fill="none" stroke="c
 #[cfg(engine)]
 icon!(CAPTIONS, r#"<path d="M2 5h20v14H2zM10 10H6v4h4m8-4h-4v4h4" fill="none" stroke="currentColor" stroke-width="2"/>"#);
 icon!(SPEED, r#"<path d="M4.5 17a8.5 8.5 0 1 1 15 0" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round"/><path d="M12 13l4-5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><circle cx="12" cy="13" r="1.6" fill="currentColor"/>"#);
+icon!(MOON, r#"<path d="M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5Z" stroke="currentColor" stroke-width="2" stroke-linejoin="round" fill="none"/>"#);
 icon!(NEXT, r#"<path d="M6 5l9 7-9 7z" fill="currentColor"/><rect x="16" y="5" width="2.5" height="14" rx="1" fill="currentColor"/>"#);
 icon!(FULLSCREEN, r#"<path d="M4 9V5a1 1 0 0 1 1-1h4M15 4h4a1 1 0 0 1 1 1v4M20 15v4a1 1 0 0 1-1 1h-4M9 20H5a1 1 0 0 1-1-1v-4" stroke="currentColor" stroke-width="1.8" fill="none" stroke-linecap="round"/>"#);
 icon!(CHEVRON_LEFT, r#"<path d="M15 5l-7 7 7 7" stroke="currentColor" stroke-width="2.2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#);

@@ -238,6 +238,8 @@ pub struct State {
     pub clock: f64,
     pub waker: Option<Waker>,
     pub fullscreen: bool,
+    /// The sleep timer: when (on `clock`) playback pauses, and how many minutes it was set for.
+    pub sleep: Option<(f64, u32)>,
     /// Library filters: 0 all, 1 films, 2 shows; a genre; 0 recently added, 1 A–Z, 2 newest, 3 top rated (the same
     /// genre and sort serve the homes' "On your server" grids).
     pub lib_type: u8,
@@ -764,6 +766,12 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             if p.stats_open { changed_stats = true; }
         }
     }
+    if let Some((at, _)) = s.sleep {
+        if now >= at {
+            s.sleep = None;
+            if let Some(p) = &mut s.play { if p.playing() { p.toggle(); } p.shown_until = now + 3.0; }
+        } else if s.play.is_some() { tx.wake_after(std::time::Duration::from_secs(30)); }
+    }
     if let Some(p) = &mut s.play {
         let shown = p.controls_shown(now, p.playing());
         if shown != p.was_shown { p.was_shown = shown; tx.animated(); }
@@ -1059,6 +1067,7 @@ pub fn start() {
         clock: 0.0,
         waker: None,
         fullscreen: false,
+        sleep: None,
         lib_type: 0,
         lib_genre: None,
         lib_sort: 0,

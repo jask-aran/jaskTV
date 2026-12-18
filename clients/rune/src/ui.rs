@@ -200,7 +200,7 @@ fn browse(s: &State, w: f32, h: f32) -> El {
     } else { col().key("page").w_full().h_full().scroll(ScrollSpec { stick_bottom: false }).child(page) };
     #[cfg(target_os = "android")]
     let content = content.pb(foot());
-    let mut root = el().w_full().h_full().fill(c(CANVAS)).tv_scope()
+    let root = el().w_full().h_full().fill(c(CANVAS)).tv_scope()
         .child(waves(s))
         .child(content)
         // A shade along the top, so the caption buttons read over bright art (as the Compose app's top fade).
@@ -436,7 +436,7 @@ fn sidebar(s: &State, h: f32) -> El {
 fn bars(s: &State, root: El) -> El {
     let small = compact();
     let on = |d: Dest| d == s.dest && s.searched.is_empty() && s.open.is_empty();
-    let mut tabs = glass(row().key("tabs").h(54.0).radius(27.0).p(4.0).gap(2.0).items_center(), 36.0, 0.42)
+    let mut tabs = glass(row().key("tabs").h(54.0).radius(27.0).padding(4.0).gap(2.0).items_center(), 36.0, 0.42)
         .gradient(white(0.09), white(0.03)).border_gradient(1.0, white(0.38), white(0.12));
     for (i, d) in Dest::ALL.iter().copied().enumerate() {
         let sel = on(d);
@@ -1428,7 +1428,13 @@ fn player(s: &State, p: &Play, w: f32, h: f32) -> El {
     let picture = || el().key("video").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .cursor(if shown { Cursor::Default } else { Cursor::Hidden })
         .on_press(|s: &mut State| if let Some(p) = &mut s.play {
-            if p.panels_open() { p.close_panels(); } else { p.toggle(); }
+            // A tap on a phone shows or hides the controls (play is the big button in the middle), as the Compose app.
+            if p.panels_open() { p.close_panels(); }
+            else if cfg!(target_os = "android") {
+                let on = p.controls_shown(s.clock, p.playing());
+                p.shown_until = if on { s.clock } else { s.clock + 3.0 };
+                return;
+            } else { p.toggle(); }
             p.shown_until = s.clock + 3.0;
         });
     #[cfg(engine)]
@@ -1533,13 +1539,21 @@ fn player(s: &State, p: &Play, w: f32, h: f32) -> El {
                 .child(el().pin(Some(0.0), Some(0.0), None, Some(0.0)).w(bar_w * fraction.clamp(0.0, 1.0)).radius(2.0).fill(Color::WHITE))
         });
     let compact = w < 900.0;
-    let mut buttons = row().gap(if compact { 6.0 } else { 10.0 }).items_center()
+    let buttons = row().gap(if compact { 6.0 } else { 10.0 }).items_center();
+    // On Android, play and the ten-second skips sit large in the middle of the picture, as the Compose app's
+    // transport does (and easy to reach with a thumb); the desktop keeps them at the start of the bottom row.
+    #[cfg(target_os = "android")]
+    { root = root.child(centre_transport(p, playing)); }
+    #[cfg(not(target_os = "android"))]
+    let mut buttons = buttons
         .child(row().key("pause").h(48.0).pl(14.0).pr(20.0).radius(24.0).gap(6.0).items_center()
             .fill(white(0.22)).hover_fill(white(0.32)).border(1.0, white(0.18))
             .cursor(Cursor::Pointer).help("Play or pause (Space)")
             .tv_first().on_press(|s: &mut State| if let Some(p) = &mut s.play { p.toggle(); })
             .child(icon(if playing { &icons::PAUSE } else { &icons::PLAY }, 26.0).color(Color::WHITE))
             .child(label(if playing { "Pause" } else { "Play" }, 15.0, 600.0, Color::WHITE)));
+    #[cfg(target_os = "android")]
+    let mut buttons = buttons;
     if p.is_live() {
         for (word, step) in [("CH −", -1), ("CH +", 1)] {
             buttons = buttons.child(el().h(44.0).px(14.0).radius(22.0).center().fill(white(0.22))
@@ -1547,7 +1561,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32) -> El {
                 .tv().on_press(move |s: &mut State| s.channel(step))
                 .child(label(word, 14.0, 600.0, Color::WHITE)));
         }
-    } else {
+    } else if !cfg!(target_os = "android") {
         for (image, help, delta) in [(&icons::REWIND, "Back 10 s (←)", -10.0), (&icons::FORWARD, "Forward 10 s (→)", 10.0)] {
             buttons = buttons.child(player_circle(image, help, 44.0).tv().on_press(move |s: &mut State| {
                 if let Some(p) = &s.play { s.seek_to(p.time() + delta); }
@@ -1578,6 +1592,19 @@ fn player(s: &State, p: &Play, w: f32, h: f32) -> El {
         };
         buttons = buttons.child(speed.key("speed").tv().on_press(|s: &mut State| if let Some(p) = &mut s.play { p.toggle_menu(PlayerMenu::Speed); }));
     }
+    // The sleep timer: each press steps 15, 30, 60, 90 minutes, then off; set, it shows the minutes left.
+    let sleep = match s.sleep {
+        Some((at, _)) => row().h(44.0).px(14.0).gap(6.0).radius(22.0).items_center().fill(white(0.32)).border(1.0, white(0.3))
+            .cursor(Cursor::Pointer).help("Sleep timer")
+            .child(icon(&icons::MOON, 18.0).color(Color::WHITE))
+            .child(label(format!("{} min", ((at - s.clock) / 60.0).ceil().max(1.0) as i64), 14.0, 600.0, Color::WHITE)),
+        None => player_circle(&icons::MOON, "Sleep timer", 44.0),
+    };
+    buttons = buttons.child(sleep.key("sleep").tv().on_press(|s: &mut State| {
+        let next = match s.sleep.map(|(_, m)| m) { None => Some(15), Some(15) => Some(30), Some(30) => Some(60), Some(60) => Some(90), _ => None };
+        s.sleep = next.map(|m| (s.clock + m as f64 * 60.0, m));
+        if let Some(p) = &mut s.play { p.shown_until = s.clock + 3.0; }
+    }));
     buttons = buttons
         .child(player_circle(&icons::ASPECT, if p.fill { "Fit" } else { "Fill" }, 44.0)
             .tv().on_press(|s: &mut State| if let Some(p) = &mut s.play { p.fill = !p.fill; }));
@@ -1633,6 +1660,22 @@ fn player(s: &State, p: &Play, w: f32, h: f32) -> El {
         if let Some(v) = &p.video { root = root.child(tracks_panel(v.as_ref(), h)); }
     }
     root
+}
+
+/// Back ten seconds, play or pause, forward ten seconds: large, in the middle of the picture (play alone on live TV).
+#[cfg(target_os = "android")]
+fn centre_transport(p: &Play, playing: bool) -> El {
+    let skip = |image: &'static rune::Icon, help: &str, key: &str, delta: f64| glass_circle(image, help, 64.0).key(key.to_string())
+        .tv().on_press(move |s: &mut State| { if let Some(p) = &s.play { s.seek_to(p.time() + delta); } });
+    let play = glass(el().key("pause").size(88.0, 88.0).radius(44.0).center(), 16.0, 0.55).gradient(white(0.2), black(0.2))
+        .border_gradient(1.0, white(0.45), white(0.15)).cursor(Cursor::Pointer).help(if playing { "Pause" } else { "Play" })
+        .tv_first().on_press(|s: &mut State| if let Some(p) = &mut s.play { p.toggle(); p.shown_until = s.clock + 3.0; })
+        .child(icon(if playing { &icons::PAUSE } else { &icons::PLAY }, 40.0).color(Color::WHITE));
+    let mut r = row().gap(48.0).items_center();
+    if p.is_live() { r = r.child(play); } else {
+        r = r.child(skip(&icons::REWIND, "Back 10 s", "rewind", -10.0)).child(play).child(skip(&icons::FORWARD, "Forward 10 s", "forward", 10.0));
+    }
+    col().key("transport").transition(rune::Transition::opacity()).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center().child(r)
 }
 
 /// Stream info, laid out as the Android player's: a header with how healthily it plays, the stream's own bitrate
