@@ -160,6 +160,17 @@ impl Api {
     pub fn handle(&self, core: &Core, parts: &[&str], query: &HashMap<String, String>, body: Option<&[u8]>) -> Option<(u16, Value)> {
         // Your other devices and their remote (lanpeer.rs): answered before the catalogue is ready.
         match parts {
+            // Resolve the receiving device's own copy before releasing a single-stream provider.
+            ["devices", "resolve"] if core.link.in_app() => {
+                let item = body.and_then(|b| serde_json::from_slice::<crate::CastItem>(b).ok());
+                let ready = item.and_then(|item| item.media_key()).is_some_and(|key| {
+                    if let Some((uid, _)) = key.strip_prefix("live|").and_then(|s| s.split_once('|')) {
+                        return core.link.synced(|s| s.playlists.get(uid).is_some_and(|p| p["enabled"] != false && p["kind"] == "XTREAM"));
+                    }
+                    self.index().and_then(|ix| self.source(core, &ix, &key)).is_some()
+                });
+                return Some((200, json!({"ready":ready})));
+            }
             ["devices"] => return Some((200, core.lan.devices())),
             ["devices", id, "command"] => return Some(match body.and_then(|b| serde_json::from_slice::<Value>(b).ok()) {
                 Some(c) if c["type"].is_string() => if core.lan.command(id, c) { (200, json!({ "sent": true })) }

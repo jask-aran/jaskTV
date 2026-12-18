@@ -15,6 +15,8 @@ mod images;
 mod library;
 mod media;
 mod update;
+mod handoff;
+pub use handoff::CastItem;
 mod lanpeer;
 pub use lanpeer::{on_remote_command, set_presence};
 mod link;
@@ -451,6 +453,13 @@ impl Core {
                 return;
             }
             (["api", rest @ ..], _) if authorised || local => {
+                // Embedded device controls are for the native client only. A website must not
+                // be able to read presence or send commands through the loopback API.
+                if self.link.in_app() && rest.first() == Some(&"devices") &&
+                    (!local || !host.starts_with("127.0.0.1:") || request.headers().iter().any(|h| h.field.equiv("Origin") || h.field.equiv("Sec-Fetch-Site"))) {
+                    let _ = request.respond(Response::from_string("native client only").with_status_code(403));
+                    return;
+                }
                 let cors = |r: Reply| r.with_header(header("Access-Control-Allow-Origin", "*")).with_header(header("Access-Control-Allow-Headers", "*"))
                     .with_header(header("Access-Control-Allow-Methods", "GET, POST, OPTIONS"));
                 if *request.method() == tiny_http::Method::Options { let _ = request.respond(cors(Response::from_string("").with_status_code(204))); return; }
