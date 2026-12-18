@@ -10,6 +10,8 @@ pub mod prefs;
 mod video;
 mod ui;
 mod components;
+#[cfg(windows)]
+mod devices;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -177,6 +179,8 @@ pub struct Pairing {
 }
 
 pub struct State {
+    #[cfg(windows)]
+    pub(crate) devices: devices::Devices,
     pub handle: AppHandle<State>,
     /// Core's sign-in: None until it answers.
     pub account: Option<Account>,
@@ -571,6 +575,8 @@ impl State {
     }
 
     pub fn play(&mut self, item: Playing, queue: Vec<Playing>) {
+        #[cfg(windows)]
+        devices::playback_changed(self);
         if let Some(old) = self.play.take().and_then(|p| p.player) { old.pause(); }
         let start = item.start.filter(|ms| *ms > 5_000).map(|ms| ms as f64 / 1000.0).unwrap_or(0.0);
         #[cfg(windows)]
@@ -633,6 +639,8 @@ impl State {
     /// Leaves the player, and full screen with it: the window's frame (caption buttons, resize edges, snap) only
     /// comes back when Rune leaves full screen.
     pub fn stop(&mut self, tx: &mut Tx) {
+        #[cfg(windows)]
+        devices::playback_changed(self);
         if self.fullscreen { self.fullscreen = false; tx.set_full_screen(false); }
         if let Some(p) = self.play.take() { save_position(&p); if let Some(pl) = p.player { pl.pause(); } }
         self.load_library();
@@ -679,6 +687,8 @@ fn save_position(p: &Play) {
 
 fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     s.clock = now;
+    #[cfg(windows)]
+    if net::embedded() { devices::poll(s, tx); }
     let mut changed_stats = false;
     #[cfg(windows)]
     if let Some(p) = &mut s.play {
@@ -820,6 +830,8 @@ pub fn enc(s: &str) -> String {
 
 fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     use rune::Key;
+    #[cfg(windows)]
+    if s.devices.open { return false; }
     if s.play.is_none() { s.stir(tx); }
     if s.play.is_some() {
         let p = s.play.as_mut().unwrap();
@@ -866,6 +878,8 @@ pub fn start() {
         s.images.cache = Some(ImageCache::new(waker.clone()).with_default_limits(limits));
         #[cfg(not(target_arch = "wasm32"))]
         net::start();
+        #[cfg(windows)]
+        if net::embedded() { devices::start(s); }
         s.waker = Some(waker);
         s.load_home(0);
         s.load_home(1);
@@ -900,13 +914,19 @@ pub fn start() {
     });
     spec.poll = Some(poll);
     let app = App::new(spec).titlebar(Titlebar::new(40.0)).on_key_capture(on_key)
-        .on_focus(|s: &mut State, focused: bool, tx: &mut Tx| if focused && s.play.is_none() { s.stir(tx); });
+        .on_focus(|s: &mut State, focused: bool, tx: &mut Tx| {
+            #[cfg(windows)]
+            { s.devices.focused = focused; }
+            if focused && s.play.is_none() { s.stir(tx); }
+        });
     // The exe's own icon (build.rs embeds assets/jasktv.ico as resource 1) on the window and the taskbar.
     #[cfg(windows)]
     rune::set_app_icon_resource(1);
     let handle = app.handle();
     let ready = handle.clone();
     app.init(move || State {
+        #[cfg(windows)]
+        devices: Default::default(),
         handle,
         dest: Dest::Movies,
         query: TextEdit::new(""),

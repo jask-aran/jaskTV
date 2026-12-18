@@ -24,12 +24,16 @@ const MAX_FRAME: u64 = 8 * 1024 * 1024;
 // Private to the embedding process. No HTTP endpoint can impersonate an incoming command.
 static RECEIVE: OnceLock<Box<dyn Fn(Value) + Send + Sync>> = OnceLock::new();
 static LOCAL: Mutex<Value> = Mutex::new(Value::Null);
+static CHANGED: std::sync::Condvar = std::sync::Condvar::new();
 
 pub fn on_remote_command(receive: impl Fn(Value) + Send + Sync + 'static) {
     let _ = RECEIVE.set(Box::new(receive));
 }
 
-pub fn set_presence(playing: Value) { *LOCAL.lock().unwrap() = playing; }
+pub fn set_presence(playing: Value) {
+    *LOCAL.lock().unwrap() = playing;
+    CHANGED.notify_all();
+}
 
 pub struct LanPeer {
     link: Arc<Link>, matcher: Arc<Matcher>, unproven: AtomicUsize, rtt: Mutex<HashMap<String, i64>>,
@@ -54,6 +58,7 @@ impl LanPeer {
 
     /// Sends a remote command (the app's RemoteCommand: key, playPause, seek, volume, cast …) to a linked device.
     pub fn command(&self, device: &str, command: Value) -> bool {
+        if !self.allowed(device) { return false; }
         let Some((me, key)) = self.link.identity() else { return false };
         let Some((out, theirs)) = self.writers.lock().unwrap().get(device).cloned() else { return false };
         let f = json!({ "from": me, "at": now(), "sid": theirs, "to": device, "command": command });
@@ -194,7 +199,6 @@ impl LanPeer {
                             if id == me || id.is_empty() || known.len() >= 128 { continue; }
                             if let Some(ip) = info.get_addresses().iter().find(|ip| ip.is_ipv4()) {
                                 known.insert(info.get_fullname().to_string(), (id.to_string(), std::net::SocketAddr::new(*ip, info.get_port())));
-
                             }
                         }
                         mdns_sd::ServiceEvent::ServiceRemoved(_, name) => { known.remove(&name); }
@@ -317,12 +321,14 @@ impl LanPeer {
                         p["device"] = json!(me);
                         p["deviceKind"] = json!("desktop");
                         p["name"] = json!(name);
-                        p["remote"] = json!(true);
+                        if p["at"].is_null() { p["at"] = json!(t); }
                         f["presence"] = p;
                     }
                     let line = crypto::seal(&key, "lan", "frame", &f.to_string());
                     if writeln!(out.lock().unwrap(), "{line}").is_err() { break; }
-                    std::thread::sleep(Duration::from_secs(5));
+                    if this.link.in_app() {
+                        let _wait = CHANGED.wait_timeout(LOCAL.lock().unwrap(), Duration::from_secs(5));
+                    } else { std::thread::sleep(Duration::from_secs(5)); }
                 }
                 let _ = out.lock().unwrap().shutdown(std::net::Shutdown::Both);
             });
