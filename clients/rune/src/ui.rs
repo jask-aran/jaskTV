@@ -775,7 +775,7 @@ fn hero(s: &State, home: &Home, i: usize, w: f32, h: f32) -> El {
         .key(format!("hero-art-{}", card.key)).transition(rune::Transition::opacity());
     let facts = [card.rank.map(|r| format!("#{r} this week")), card.year.map(|y| y.to_string()), card.network.clone(), card.status.clone(),
         rating(card.rating), quality(card.quality).map(String::from)].into_iter().flatten().collect::<Vec<_>>().join("  ·  ");
-    let mut text_block = col().max_w(600.0).child(title_art(s, card.logo.as_deref(), &card.title, 440.0, 130.0)).child(el().h(10.0));
+    let mut text_block = col().max_w(600.0f32.min(w - 48.0)).child(title_art(s, card.logo.as_deref(), &card.title, (w - 64.0).clamp(200.0, 440.0), 130.0)).child(el().h(10.0));
     if !facts.is_empty() { text_block = text_block.child(label(facts, 14.0, 500.0, c(0xC9C5C0)).truncate()); }
     if let Some(o) = &card.overview { text_block = text_block.child(label(o.clone(), 14.0, 400.0, c(0xDADADA)).wrap().max_lines(3).pt(12.0)); }
     let open = card.clone();
