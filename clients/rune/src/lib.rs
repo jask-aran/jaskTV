@@ -701,6 +701,8 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     // Sign-in and Home: every 3 s until signed in with a Home that has something (the phone may approve at any
     // moment; core may still be copying lists), else every 30.
     let waiting = !s.signed_in() || s.account.is_none() || s.homes.iter().any(|h| h.as_ref().is_none_or(|h| h.all.is_empty() && h.shelves.is_empty()));
+    // A wake of its own: nothing else may redraw an empty Home.
+    if waiting { tx.wake_after(std::time::Duration::from_secs(3)); }
     if now - s.account_at > if waiting { 3.0 } else { 30.0 } {
         s.account_at = now;
         s.check_account();
@@ -766,10 +768,12 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                     tx.wake_after(std::time::Duration::from_millis(250));
                     return true;
                 }
-                // FFmpeg couldn't open or decode it here: the server's stream instead.
-                eprintln!("jasktv: FFmpeg didn't play this ({why}); using the server's stream");
-                let at = p.time();
-                s.fall_back(at);
+                // FFmpeg plays anything a converted stream could, and the provider's limits are the same either
+                // way: say what went wrong instead of switching paths.
+                eprintln!("jasktv: FFmpeg couldn't play this ({why})");
+                p.error = Some(if why.contains("5XX") { "The provider is busy: another stream is using your connection. Try again in a moment.".into() }
+                    else { format!("Couldn't play this ({why})") });
+                p.video = None;
                 tx.wake_after(std::time::Duration::from_millis(250));
                 return true;
             }

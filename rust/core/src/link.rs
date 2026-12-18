@@ -103,7 +103,37 @@ impl Link {
         let link = Arc::new(Link { path, saved: Mutex::new(saved), status: Mutex::new(status), client, port,
             synced: Mutex::new(Synced::default()), clock: Mutex::new(Some(clock)), role: role.to_string(), advertise, public_url: Mutex::new(String::new()), in_app: Default::default() });
         if fresh { link.save(); }
+        link.load_synced();
         link
+    }
+
+    /// The account's playlists, settings and account-wide records as last read, kept beside the state file (with
+    /// the same owner-only access: playlists hold credentials), so a start has them at once instead of after the
+    /// account catches up.
+    fn synced_path(&self) -> PathBuf { self.path.with_file_name("synced.json") }
+
+    fn load_synced(&self) {
+        let Ok(text) = std::fs::read_to_string(self.synced_path()) else { return };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { return };
+        let mut s = self.synced.lock().unwrap();
+        let map = |k: &str| v[k].as_object().map(|o| o.iter().map(|(a, b)| (a.clone(), b.clone())).collect()).unwrap_or_default();
+        s.playlists = map("pl");
+        s.settings = map("st");
+        for r in v["shared"].as_array().into_iter().flatten() {
+            if let (Some(c), Some(k)) = (r[0].as_str(), r[1].as_str()) { s.shared.insert((c.to_string(), k.to_string()), r[2].clone()); }
+        }
+    }
+
+    fn save_synced(&self) {
+        let v = {
+            let s = self.synced.lock().unwrap();
+            json!({ "pl": s.playlists, "st": s.settings,
+                "shared": s.shared.iter().map(|((c, k), v)| json!([c, k, v])).collect::<Vec<_>>() })
+        };
+        let text = v.to_string();
+        if std::fs::read_to_string(self.synced_path()).is_ok_and(|old| old == text) { return; }
+        let tmp = self.synced_path().with_extension("tmp");
+        if std::fs::write(&tmp, text).is_ok() { restrict(&tmp); let _ = std::fs::rename(&tmp, self.synced_path()); }
     }
 
     pub fn access_secret(&self) -> String { self.saved.lock().unwrap().access_secret.clone() }
@@ -182,6 +212,7 @@ impl Link {
         let result = client.sign_out(&token).map(|_| ()).map_err(|e| e.to_string());
         { let mut s = self.saved.lock().unwrap(); *s = Saved { access_secret: crypto::random_secret(24), tag: s.tag.clone(), ..Default::default() }; }
         self.save();
+        let _ = std::fs::remove_file(self.synced_path());
         result
     }
 
@@ -234,6 +265,7 @@ impl Link {
                     *s = Saved { access_secret: crypto::random_secret(24), tag: s.tag.clone(), ..Default::default() };
                     drop(s);
                     self.save();
+                    let _ = std::fs::remove_file(self.synced_path());
                     continue;
                 }
                 Err(e) => eprintln!("jasktv-core: couldn't update its record in your account: {e}"),
@@ -410,6 +442,7 @@ impl Link {
         let clock_guard = self.clock.lock().unwrap();
         let clock = clock_guard.as_ref().expect("clock");
         self.catch_up(client, &token, &key, clock)?;
+        self.save_synced();
         if self.in_app() { return Ok(()); }
         let urls: Vec<String> = Some(self.public_url.lock().unwrap().clone()).filter(|u| !u.is_empty()).into_iter().collect();
         let record = json!({

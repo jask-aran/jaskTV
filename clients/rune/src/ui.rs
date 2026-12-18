@@ -487,7 +487,7 @@ where F: for<'a> Fn(&'a State, usize) -> Option<&'a Card> + 'static {
 
 fn home_page(s: &State, i: usize, w: f32, h: f32) -> El {
     let Some(home) = &s.homes[i] else {
-        return if s.server == Some(false) { message("The jaskTV server isn't answering on this PC.") } else { message("Loading…") };
+        return if s.server == Some(false) { message("Loading…") } else { message("Loading…") };
     };
     let owned = home.owned.iter().filter(|c| c.show == (i == 1)).count();
     if s.server_view[i] {
