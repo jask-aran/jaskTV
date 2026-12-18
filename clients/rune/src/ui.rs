@@ -56,14 +56,19 @@ const GAP: f32 = 12.0;
 /// (or any wide screen) has tabs across the top, as the Compose app does, and a phone held upright has its tabs along
 /// the bottom (`foot` keeps the pages clear of them).
 #[derive(Clone, Copy)]
-struct Chrome { start: f32, header: f32, foot: f32, compact: bool }
-thread_local! { static CHROME: std::cell::Cell<Chrome> = const { std::cell::Cell::new(Chrome { start: GAP + SIDEBAR_W, header: 40.0, foot: 0.0, compact: false }) }; }
+struct Chrome { start: f32, header: f32, foot: f32, compact: bool, tv: bool }
+thread_local! { static CHROME: std::cell::Cell<Chrome> = const { std::cell::Cell::new(Chrome { start: GAP + SIDEBAR_W, header: 40.0, foot: 0.0, compact: false, tv: false }) }; }
 pub(crate) fn page_start() -> f32 { CHROME.with(|c| c.get().start) }
 fn header() -> f32 { CHROME.with(|c| c.get().header) }
 #[cfg(target_os = "android")]
 fn foot() -> f32 { CHROME.with(|c| c.get().foot) }
 #[cfg(target_os = "android")]
 fn compact() -> bool { CHROME.with(|c| c.get().compact) }
+/// A TV (no touch screen) rather than a phone or tablet.
+#[cfg(target_os = "android")]
+fn on_tv() -> bool { CHROME.with(|c| c.get().tv) }
+#[cfg(not(target_os = "android"))]
+fn on_tv() -> bool { false }
 /// The top bar's height on a wide Android screen, and the header and bottom bar on an upright phone.
 #[cfg(target_os = "android")]
 const TOP_BAR: f32 = 68.0;
@@ -165,6 +170,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     GLASS.store(s.prefs.glass.min(2), std::sync::atomic::Ordering::Relaxed);
     let (w, h) = cx.window_size();
     cx.caption_color(Color::WHITE);
+    // A phone browses upright and turns on its side to play.
+    #[cfg(target_os = "android")]
+    crate::android::set_playing(s.play.is_some());
     if let Some(p) = &s.play {
         let root = player(s, p, w, h);
         #[cfg(engine)]
@@ -175,9 +183,11 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     #[cfg(target_os = "android")]
     {
         let [t, r, b, l] = cx.safe_area();
-        // Upright on a phone, tabs go along the bottom; on a TV or a wide screen, across the top.
-        CHROME.with(|c| c.set(if w - l - r < 600.0 { Chrome { start: 0.0, header: PHONE_HEADER, foot: PHONE_FOOT, compact: true } }
-            else { Chrome { start: 32.0, header: TOP_BAR, foot: 0.0, compact: false } }));
+        // Upright on a phone, tabs go along the bottom; on a TV or a wide screen, across the top. A TV is the one
+        // without a touch screen, and keeps a wider margin for overscan.
+        let tv = !cx.touch_controls();
+        CHROME.with(|c| c.set(if !tv && w - l - r < 600.0 { Chrome { start: 0.0, header: PHONE_HEADER, foot: PHONE_FOOT, compact: true, tv } }
+            else { Chrome { start: if tv { 32.0 } else { 16.0 }, header: TOP_BAR, foot: 0.0, compact: false, tv } }));
         if t + r + b + l > 0.0 {
             return el().w_full().h_full().fill(c(CANVAS)).pt(t).pr(r).pb(b).pl(l).child(browse(s, w - l - r, h - t - b));
         }
@@ -1256,7 +1266,9 @@ fn sources_sheet(s: &State, card: &Card, page: &TitlePage, sheet: crate::Sources
         .child(chips);
     if let Some(note) = &s.source_note { head = head.child(label(note.clone(), 12.0, 500.0, c(0xCFCFCF)).px(28.0).pb(8.0)); }
 
-    let width = (w - page_start() - 80.0).clamp(560.0, 980.0);
+    // As wide as it reads well, down to the screen's width less a margin on a phone.
+    let avail = w - page_start();
+    let width = (avail - 80.0).clamp((avail - 16.0).min(560.0), 980.0);
     let panel = glass(col().key("sources-sheet").w(width).radius(20.0), 28.0, 0.9)
         .gradient(white(0.05), black(0.2)).border_gradient(1.0, white(0.3), white(0.1))
         .role("dialog").label("Sources").modal(true, State::dismiss_sources).directional_focus()
@@ -1899,8 +1911,10 @@ fn sign_in_page(s: &State, w: f32, h: f32) -> El {
         }
         None => col().child(label("Getting a code for your phone…", 14.0, 400.0, c(DIM))),
     };
+    // A phone or tablet signs in with email first and needs no code to scan; the QR is for a TV.
+    let fw = 300.0f32.min(w - 48.0).max(200.0);
     let field = |edit: &rune::TextEdit, key: &'static str, hint: &str, pick: fn(&mut State) -> &mut rune::TextEdit| {
-        row().w(300.0).h(44.0).radius(22.0).px(18.0).items_center().fill(white(0.07)).border(1.0, white(0.12)).cursor(Cursor::Text)
+        row().w(fw).h(44.0).radius(22.0).px(18.0).items_center().fill(white(0.07)).border(1.0, white(0.12)).cursor(Cursor::Text)
             .child(text_input(edit, TextStyle::new(14.0, 400.0)).key(key).label(hint).placeholder(hint, c(0x8A8A8A))
                 .color(c(0xF5F5F5)).grow(1.0).shrink().on_edit(pick))
     };
@@ -1908,11 +1922,18 @@ fn sign_in_page(s: &State, w: f32, h: f32) -> El {
         .child(label("With email and password", 18.0, 700.0, Color::WHITE))
         .child(field(&s.email, "sign-email", "Email", |s| &mut s.email))
         .child(field(&s.password, "sign-password", "Password", |s| &mut s.password))
-        .child(el().key("sign-in").w(300.0).h(44.0).radius(22.0).center().cursor(Cursor::Pointer)
+        .child(el().key("sign-in").w(fw).h(44.0).radius(22.0).center().cursor(Cursor::Pointer)
             .fill(white(0.22)).hover_fill(white(0.32)).border(1.0, white(0.18))
             .tv().on_press(|s: &mut State| if !s.signing_in { s.sign_in() })
             .child(label(if s.signing_in { "Signing in…" } else { "Sign in" }, 14.0, 600.0, Color::WHITE)));
-    if let Some(n) = &s.sign_in_note { form = form.child(label(n.clone(), 13.0, 400.0, c(0xFF9A8A))); }
+    if let Some(n) = &s.sign_in_note { form = form.child(label(n.clone(), 13.0, 400.0, c(0xFF9A8A)).wrap().max_w(fw)); }
+    if !on_tv() && cfg!(target_os = "android") {
+        let body = col().w(w).min_h(h).items_center().justify_center().gap(28.0).py(32.0).px(24.0)
+            .child(label("Sign in to jaskTV", 26.0, 800.0, Color::WHITE))
+            .child(form);
+        return el().w_full().h_full().fill(c(CANVAS))
+            .child(col().key("sign-scroll").w_full().h_full().scroll(ScrollSpec { stick_bottom: false }).child(body));
+    }
     el().w_full().h_full().fill(c(CANVAS))
         .child(el().key("drag").pin(Some(0.0), Some(0.0), Some(140.0), None).h(header()).window_drag())
         .child(col().w(w).h(h).center().gap(36.0)

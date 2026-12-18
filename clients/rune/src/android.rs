@@ -30,8 +30,11 @@ const CALL_OBJECT_METHOD_A: usize = 36;
 const CALL_VOID_METHOD_A: usize = 63;
 const GET_STATIC_METHOD_ID: usize = 113;
 const CALL_STATIC_OBJECT_METHOD_A: usize = 116;
+const CALL_STATIC_VOID_METHOD_A: usize = 143;
 const NEW_STRING_UTF: usize = 167;
 const EXCEPTION_CHECK: usize = 228;
+const VM_ATTACH: usize = 4;
+const VM_DETACH: usize = 5;
 const VM_GET_ENV: usize = 6;
 const JNI_VERSION_1_6: c_int = 0x0001_0006;
 
@@ -131,6 +134,69 @@ unsafe fn multicast_lock(vm: *mut c_void) -> Result<(), String> {
         global(env, lock);
         for o in [lock, wifi, app] { j.drop_local(o); }
         Ok(())
+    }
+}
+
+/// Tells JaskActivity whether the player is up, so a phone turns on its side to play and back upright after. Only
+/// calls Java when it changes, from a short-lived thread of its own (attached and detached around the call).
+pub(crate) fn set_playing(on: bool) {
+    use std::sync::atomic::AtomicU8;
+    static LAST: AtomicU8 = AtomicU8::new(2);
+    if LAST.swap(on as u8, Ordering::AcqRel) == on as u8 { return; }
+    let vm = java_vm() as usize;
+    if vm == 0 { return; }
+    std::thread::spawn(move || {
+        // SAFETY: `vm` is the process JavaVM kept by JNI_OnLoad; this thread attaches itself for the call.
+        if let Err(e) = unsafe { tell_activity(vm as *mut c_void, on) } { eprintln!("jasktv: rotation not changed ({e})"); }
+    });
+}
+
+unsafe fn tell_activity(vm: *mut c_void, on: bool) -> Result<(), String> {
+    unsafe {
+        let vm = vm as *mut *const *const c_void;
+        let attach: unsafe extern "C" fn(*mut *const *const c_void, *mut Env, *mut c_void) -> c_int =
+            std::mem::transmute_copy::<*const c_void, _>(&*(*vm).add(VM_ATTACH));
+        let detach: unsafe extern "C" fn(*mut *const *const c_void) -> c_int =
+            std::mem::transmute_copy::<*const c_void, _>(&*(*vm).add(VM_DETACH));
+        let mut env: Env = std::ptr::null_mut();
+        if attach(vm, &mut env, std::ptr::null_mut()) != 0 || env.is_null() { return Err("could not attach".into()); }
+        let out = (|| {
+            let j = Jni(env);
+            let app = current_application(&j)?;
+            // An attached native thread sees only the system classes, so the app's own class comes from its loader.
+            let loader = j.call_object(app, c"getClassLoader", c"()Ljava/lang/ClassLoader;", &[])?;
+            let name = j.string(c"app.jasktv.rune.JaskActivity");
+            let class = j.call_object(loader, c"loadClass", c"(Ljava/lang/String;)Ljava/lang/Class;", &[JValue { l: name }])?;
+            j.drop_local(name);
+            let get_static: unsafe extern "C" fn(Env, Obj, *const c_char, *const c_char) -> *mut c_void = j.slot(GET_STATIC_METHOD_ID);
+            let id = get_static(env, class, c"setPlaying".as_ptr(), c"(Z)V".as_ptr());
+            j.check("setPlaying")?;
+            let call: unsafe extern "C" fn(Env, Obj, *mut c_void, *const JValue) = j.slot(CALL_STATIC_VOID_METHOD_A);
+            call(env, class, id, [JValue { z: on as u8 }].as_ptr());
+            j.check("setPlaying()")?;
+            for o in [class, loader, app] { j.drop_local(o); }
+            Ok(())
+        })();
+        detach(vm);
+        out
+    }
+}
+
+/// `ActivityThread.currentApplication()`.
+unsafe fn current_application(j: &Jni) -> Result<Obj, String> {
+    unsafe {
+        let find: unsafe extern "C" fn(Env, *const c_char) -> Obj = j.slot(FIND_CLASS);
+        let thread = find(j.0, c"android/app/ActivityThread".as_ptr());
+        j.check("ActivityThread")?;
+        let get_static: unsafe extern "C" fn(Env, Obj, *const c_char, *const c_char) -> *mut c_void = j.slot(GET_STATIC_METHOD_ID);
+        let current = get_static(j.0, thread, c"currentApplication".as_ptr(), c"()Landroid/app/Application;".as_ptr());
+        j.check("currentApplication")?;
+        let call_static: unsafe extern "C" fn(Env, Obj, *mut c_void, *const JValue) -> Obj = j.slot(CALL_STATIC_OBJECT_METHOD_A);
+        let app = call_static(j.0, thread, current, std::ptr::null());
+        j.check("currentApplication()")?;
+        j.drop_local(thread);
+        if app.is_null() { return Err("no Application yet".into()); }
+        Ok(app)
     }
 }
 

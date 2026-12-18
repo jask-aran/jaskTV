@@ -482,7 +482,7 @@ fn station_row(s: &State, i: usize, width: f32) -> El {
 
 pub(super) fn page(s: &State, w: f32, h: f32) -> El {
     let g = &s.live;
-    let width = (w - page_start() - 44.0).max(380.0);
+    let width = (w - page_start() - 44.0).max(300.0);
     let height = (h - super::header() - 26.0).max(230.0);
     let span = millis(width - TILE);
     let left = g.left();

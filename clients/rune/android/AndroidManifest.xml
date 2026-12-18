@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- The Rune client as an Android (TV) app: Rune's own host activity loads libjasktv_rune.so. Built by
+<!-- The Rune client as an Android (TV) app: Rune's host activity (JaskActivity adds the rotation rules) loads libjasktv_rune.so. Built by
      tools/rune-android.sh, which also packages libmpv and FFmpeg beside it. A separate package from the Media3 app
      (app/), so both install side by side. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
@@ -32,7 +32,7 @@
             android:name="androidx.window.extensions"
             android:required="false" />
         <activity
-            android:name="dev.rune.RuneActivity"
+            android:name="app.jasktv.rune.JaskActivity"
             android:exported="true"
             android:screenOrientation="fullUser"
             android:windowSoftInputMode="adjustNothing"

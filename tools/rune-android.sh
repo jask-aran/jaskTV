@@ -72,7 +72,9 @@ rm -f "$out/apk/lib/$abi/libplayer.so" # mpv-android's own JNI glue; this app dr
 "$build_tools/aapt2" compile --dir clients/rune/android/res -o "$out/res/res.zip"
 "$build_tools/aapt2" link -I "$platform/android.jar" --manifest clients/rune/android/AndroidManifest.xml \
   "$out/res/res.zip" -o "$out/unaligned.apk"
-kotlinc -cp "$platform/android.jar" -jvm-target 11 -d "$out/classes.jar" "$rune"/crates/rune/android/src/main/java/dev/rune/*.kt 2>&1 | grep -v "^warning" || true
+kotlinc -cp "$platform/android.jar" -jvm-target 11 -d "$out/classes.jar" "$rune"/crates/rune/android/src/main/java/dev/rune/*.kt \
+  clients/rune/android/src/*.kt 2>&1 | grep -v "^warning" || true
+unzip -l "$out/classes.jar" | grep -q app/jasktv/rune/JaskActivity.class || { echo "kotlinc did not build JaskActivity" >&2; exit 1; }
 stdlib=$(dirname "$(dirname "$(readlink -f "$(command -v kotlinc)")")")/lib/kotlin-stdlib.jar
 "$build_tools/d8" --lib "$platform/android.jar" --min-api $min_api --output "$out/dex" "$out/classes.jar" "$stdlib"
 cp "$out"/dex/classes*.dex "$out/apk/"
