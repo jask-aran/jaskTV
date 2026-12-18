@@ -252,6 +252,9 @@ pub struct State {
     /// The ambient background: the art it's tinted from, the waves' clock and their four inks.
     pub art: Option<String>,
     pub accents: HashMap<String, [f32; 3]>,
+    /// TV focus memory: the card last focused in each row (by row key), and the row focus last left.
+    pub row_focus: HashMap<String, String>,
+    pub row_left: Option<String>,
     pub waves_time: rune::Live<f32>,
     /// The waves move until this time (seconds on `clock`), then rest so an idle window draws nothing.
     pub waves_until: f64,
@@ -1075,6 +1078,8 @@ pub fn start() {
         menu: None,
         art: None,
         accents: HashMap::new(),
+        row_focus: HashMap::new(),
+        row_left: None,
         waves_time: rune::Live::new(0.0),
         waves_until: 8.0,
         waves_last: 0.0,
