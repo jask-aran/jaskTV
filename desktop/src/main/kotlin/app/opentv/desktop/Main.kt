@@ -6,27 +6,38 @@
 package app.opentv.desktop
 
 import androidx.compose.foundation.layout.Box
-import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.unit.Density
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Window
 import androidx.compose.ui.window.WindowPlacement
 import androidx.compose.ui.window.application
 import androidx.compose.ui.window.rememberWindowState
+import app.opentv.ui.LocalJaskImageContext
+import coil3.compose.LocalPlatformContext
 
-fun main() = application {
-    // Artwork: kept on disk in the app's data folder (1 GB), so posters and heroes seen before load at once on the next
-    // run. Decoded pictures live outside the Java heap; 160 MB of them covers a few pages, and the disk copy makes the
-    // rest quick to decode again (1 GB here held the process near 800 MB).
+fun main() {
+    // Let Skiko draw in step with Windows during live resize.
+    System.setProperty("skiko.rendering.windows.direct3DSynchronousLiveResize", "true")
+    // Skiko uses timed waits between frames. At 144 Hz a frame is just under 7 ms.
+    if (System.getProperty("os.name").startsWith("Windows"))
+        runCatching { com.sun.jna.Native.load("winmm", WinMm::class.java).timeBeginPeriod(1) }
+    app()
+}
+
+@Suppress("FunctionName")
+private interface WinMm : com.sun.jna.Library { fun timeBeginPeriod(ms: Int): Int }
+
+private fun app() = application {
+    // Keep decoded artwork in memory while browsing and the downloaded files on disk between runs.
     coil3.compose.setSingletonImageLoaderFactory { context ->
         coil3.ImageLoader.Builder(context)
             .diskCache { coil3.disk.DiskCache.Builder().directory(okio.Path.Companion.run { java.io.File(DesktopGraph.home, "image-cache").toOkioPath() })
                 .maxSizeBytes(1L shl 30).build() }
-            .memoryCache { coil3.memory.MemoryCache.Builder().maxSizeBytes(160L shl 20).build() }
+            .memoryCache { coil3.memory.MemoryCache.Builder().maxSizeBytes(512L shl 20).build() }
             // TMDB art through the jaskTV server on this PC when it answers: it keeps every image it fetches, so other
             // devices (and a fresh install) get it from the home network. TMDB itself otherwise.
             .components { add(coil3.network.okhttp.OkHttpNetworkFetcherFactory(callFactory = {
@@ -42,15 +53,13 @@ fun main() = application {
             .build()
     }
     val window = rememberWindowState(width = 1440.dp, height = 900.dp)
-    // No Windows title bar: the app's own surface reaches the top, with its window buttons drawn on it (WindowFrame).
     Window(
         onCloseRequest = ::exitApplication,
         title = "jaskTV",
         // The taskbar's icon: the Android launcher's "TV" (the installed exe's is icons/jasktv.ico).
         icon = @Suppress("DEPRECATION") androidx.compose.ui.res.painterResource("jasktv.png"),
         state = window,
-        undecorated = true,
-        onPreviewKeyEvent = { WavesClock.stir(); false },
+        undecorated = false,
     ) {
         System.getenv("JASKTV_FRAMES")?.let { path -> FrameLog(java.io.File(path), System.getProperty("skiko.renderApi") ?: "default") }
         var playing by remember { mutableStateOf<Playing?>(null) }
@@ -60,39 +69,31 @@ fun main() = application {
         // window lays the page out again at the same size.
         val base = LocalDensity.current
         val scale = remember { (java.awt.Toolkit.getDefaultToolkit().screenSize.width / 1500f).coerceIn(1f, 1.4f) }
-        CompositionLocalProvider(LocalDensity provides Density(base.density * scale, base.fontScale)) {
-        Box(Modifier.fillMaxSize().pointerInput(Unit) {
-            // Watches presses and scrolls on their way down (never consuming them) to wake the background.
-            awaitPointerEventScope {
-                while (true) {
-                    val e = awaitPointerEvent(androidx.compose.ui.input.pointer.PointerEventPass.Initial)
-                    if (e.type == androidx.compose.ui.input.pointer.PointerEventType.Press || e.type == androidx.compose.ui.input.pointer.PointerEventType.Scroll) WavesClock.stir()
-                }
-            }
-        }) {
-            JaskDesktopApp(onPlay = { playing = it })
-            playing?.let { p ->
-                key(p) {
-                    Player(p, fullscreen, onFullscreen = {
-                        window.placement = if (fullscreen) WindowPlacement.Floating else WindowPlacement.Fullscreen
-                    }) {
-                        if (window.placement == WindowPlacement.Fullscreen) window.placement = WindowPlacement.Floating
-                        playing = null
-                        PlaybackEnded.count++
+        CompositionLocalProvider(
+            LocalDensity provides Density(base.density * scale, base.fontScale),
+            LocalJaskImageContext provides LocalPlatformContext.current,
+        ) {
+            Box(Modifier.fillMaxSize()) {
+                JaskDesktopApp(onPlay = { playing = it })
+                playing?.let { p ->
+                    key(p) {
+                        Player(p, fullscreen, onFullscreen = {
+                            window.placement = if (fullscreen) WindowPlacement.Floating else WindowPlacement.Fullscreen
+                        }) {
+                            if (window.placement == WindowPlacement.Fullscreen) window.placement = WindowPlacement.Floating
+                            playing = null
+                            PlaybackEnded.count++
+                        }
                     }
                 }
             }
-            // Over the player too, but not in fullscreen.
-            if (!fullscreen) WindowFrame(window, onClose = ::exitApplication)
-        }
         }
     }
 }
 
 /**
  * Diagnostics, only with JASKTV_FRAMES=<file>: every 5 s appends the renderer and the gaps between frames (median,
- * 95th percentile, worst, and how many ran over 20 ms). The waves ask for a frame every vsync, so long gaps are
- * frames that took too long to draw.
+ * 95th percentile, worst, and how many ran over 20 ms).
  */
 @Composable
 private fun FrameLog(file: java.io.File, renderer: String) {

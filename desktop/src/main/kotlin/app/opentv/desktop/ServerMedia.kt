@@ -42,6 +42,15 @@ object ServerMedia {
     }
     private val http = OkHttpClient.Builder().connectTimeout(2, TimeUnit.SECONDS).readTimeout(10, TimeUnit.SECONDS).build()
 
+    /** Matching status from core, when the server exposes it. */
+    fun matchingSummary(): String? = runCatching {
+        http.newCall(Request.Builder().url("$BASE/api/matching").build()).execute().use { r ->
+            if (!r.isSuccessful) return@use null
+            val status = Json.parseToJsonElement(r.body!!.string()).jsonObject
+            listOfNotNull(status.str("film_summary"), status.str("show_summary")).joinToString("\n").ifBlank { null }
+        }
+    }.getOrNull()
+
     /** Your titles, newest first: a film per file, a show per series with its episodes. Empty when no server answers. */
     fun titles(): List<Pair<Title, Long>> = titles(quiet = false).orEmpty()
 

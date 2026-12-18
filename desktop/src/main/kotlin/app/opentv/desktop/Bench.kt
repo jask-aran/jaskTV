@@ -40,7 +40,10 @@ object Bench {
             File("$out.started").writeText("started\n")
             delay(6_000) // the artwork lands
             val frames = ArrayList<Long>()
-            val ticker = launch { var last = 0L; while (isActive) withFrameNanos { if (last != 0L) frames += it - last; last = it } }
+            val slow = StringBuilder() // wall-clock end (epoch ms) and length of each frame over 10.5 ms, to line up with a profile
+            val ticker = launch { var last = 0L; while (isActive) withFrameNanos {
+                if (last != 0L) { frames += it - last; if (it - last > 10_500_000) slow.append("%d %.1f\n".format(System.currentTimeMillis(), (it - last) / 1e6)) }
+                last = it } }
             delay(3_000)
             val idle = frames.size
             grid.animateScrollBy(px, tween(3_000, easing = LinearEasing))
@@ -61,6 +64,7 @@ object Bench {
                 "memory: heap used %d MB, process RSS see Task Manager".format((rt.totalMemory() - rt.freeMemory()) / 1_048_576),
             ).joinToString("\n")
             File(out).writeText(report + "\n")
+            File("$out.slow").writeText(slow.toString())
             println(report)
             kotlin.system.exitProcess(0)
         }

@@ -5,7 +5,6 @@
  */
 package app.opentv.desktop
 
-import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -18,73 +17,66 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyGridScope
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.gestures.animateScrollBy
-import androidx.compose.foundation.pager.HorizontalPager
-import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.lazy.layout.LazyLayoutCacheWindow
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.ChevronLeft
-import androidx.compose.material.icons.filled.ChevronRight
+import androidx.compose.material.icons.filled.Bookmarks
+import androidx.compose.material.icons.filled.LiveTv
 import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.Star
-import androidx.compose.material.icons.outlined.*
+import androidx.compose.material.icons.filled.Theaters
+import androidx.compose.material.icons.filled.VideoLibrary
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.draw.drawWithContent
-import androidx.compose.ui.draw.shadow
-import androidx.compose.ui.graphics.*
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.key.*
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.res.loadXmlImageVector
-import androidx.compose.ui.res.useResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.Density
-import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.input.key.*
-import app.opentv.ui.SharedMediaCard
-import app.opentv.catalogue.tmdbHint
-import app.opentv.ui.homeBleed
+import app.opentv.ui.LayoutClass
+import app.opentv.ui.LocalLayoutClass
+import app.opentv.ui.LocalSharedHeroSize
+import app.opentv.ui.LocalSharedPageStart
 import app.opentv.ui.SharedBrowse
 import app.opentv.ui.SharedBrowseBar
 import app.opentv.ui.SharedBrowseEmpty
-import app.opentv.ui.SharedHave
-import app.opentv.ui.SharedSortable
 import app.opentv.ui.SharedChip
-import app.opentv.ui.SharedSort
-import app.opentv.ui.SharedSortMenu
 import app.opentv.ui.SharedGenreMenu
-import app.opentv.ui.sortedFor
+import app.opentv.ui.SharedHave
+import app.opentv.ui.SharedHeroSize
+import app.opentv.ui.SharedMediaCard
 import app.opentv.ui.SharedMediaHome
 import app.opentv.ui.SharedMediaHomeScreen
-import app.opentv.ui.LayoutClass
-import app.opentv.ui.LocalLayoutClass
+import app.opentv.ui.SharedMediaPosterCard
 import app.opentv.ui.SharedMediaShelf
 import app.opentv.ui.SharedMediaShelfStyle
-import app.opentv.ui.SharedMediaPosterCard
 import app.opentv.ui.SharedMediaWideCard
+import app.opentv.ui.SharedSort
+import app.opentv.ui.SharedSortMenu
+import app.opentv.ui.SharedSortable
+import app.opentv.ui.homeBleed
+import app.opentv.ui.sortedFor
 import coil3.compose.AsyncImage
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import org.xml.sax.InputSource
 import java.util.Locale
 
 private val Canvas = Color(0xFF0B0B0C)
@@ -92,11 +84,11 @@ private val Ink = Color(0xFFF4F1ED)
 private val Dim = Color(0xFFA9A49F)
 
 enum class Destination(val label: String, val icon: ImageVector) {
-    MOVIES("Movies", Icons.Outlined.Movie), SHOWS("Shows", Icons.Outlined.Tv),
-    LIVE("Live TV", Icons.Outlined.LiveTv), LIBRARY("Library", Icons.Outlined.CollectionsBookmark),
+    MOVIES("Movies", Icons.Filled.Theaters), SHOWS("Shows", Icons.Filled.VideoLibrary),
+    LIVE("Live TV", Icons.Filled.LiveTv), LIBRARY("Library", Icons.Filled.Bookmarks),
 }
 
-/** The jaskTV desktop app: glass sidebar, ambient waves background, Movies/Shows homes, search and media pages. */
+/** The desktop sidebar floats over the page, whose content starts at [PageStart]. */
 @Composable
 fun JaskDesktopApp(onPlay: (Playing) -> Unit, start: Destination = Destination.MOVIES, startHave: SharedHave = SharedHave.ALL,
     startOpen: Title? = null) {
@@ -111,18 +103,17 @@ fun JaskDesktopApp(onPlay: (Playing) -> Unit, start: Destination = Destination.M
     }
     // Keep watching, in the sidebar: re-read whenever the player closes or your server's titles arrive.
     LaunchedEffect(PlaybackEnded.count, HomeCache.owned) {
-        runCatching { continueWatching(HomeCache.owned.orEmpty().map { it.first }) }.onSuccess { HomeCache.watching = it }
+        runCatching { Api.watching() }.onSuccess { HomeCache.watching = it }
     }
     val watching = HomeCache.watching
-    var art by remember { mutableStateOf<String?>(null) }
-    val searchFocus = remember { androidx.compose.ui.focus.FocusRequester() }
+    val searchFocus = remember { FocusRequester() }
     var searchRequest by remember { mutableStateOf(0) }
     fun select(d: Destination) { destination = d; open = null; query = "" }
     CompositionLocalProvider(LocalLayoutClass provides LayoutClass.TABLET) {
     MaterialTheme(colorScheme = darkColorScheme(background = Canvas, surface = Color(0xFF1B1A19), primary = Ink, onPrimary = Canvas)) {
         // Keys that work anywhere: Ctrl+1–4 tabs, Ctrl+F search, Esc back from a title.
         Box(Modifier.fillMaxSize().background(Canvas).onPreviewKeyEvent { k ->
-            if (k.type != androidx.compose.ui.input.key.KeyEventType.KeyDown) return@onPreviewKeyEvent false
+            if (k.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
             val digit = listOf(Key.One, Key.Two, Key.Three, Key.Four).indexOf(k.key)
             when {
                 k.isCtrlPressed && digit >= 0 -> { select(Destination.entries[digit]); true }
@@ -133,17 +124,18 @@ fun JaskDesktopApp(onPlay: (Playing) -> Unit, start: Destination = Destination.M
             }
         }) {
             val title = open
-            // The page fills the window and runs on under the sidebar's glass (its content starts at PageStart).
-            Box(Modifier.fillMaxSize().wavesBackground(art)) {
-                CompositionLocalProvider(app.opentv.ui.LocalSharedHeroSize provides app.opentv.ui.SharedHeroSize(.52f, 300.dp, 480.dp, fadeOut = true),
-                    app.opentv.ui.LocalSharedPageStart provides PageStart) { when {
-                    title != null -> key(title.key) { MediaPage(title, onArt = { art = it }, onPlay = onPlay, onOpen = { open = it }) }
-                    query.isNotBlank() -> SearchResults(query, onOpen = { open = it }, onArt = { art = it })
-                    destination == Destination.MOVIES -> HomeScreen("movies", { open = it }, { art = it }, startHave)
-                    destination == Destination.SHOWS -> HomeScreen("shows", { open = it }, { art = it }, startHave)
-                    destination == Destination.LIBRARY -> LibraryScreen(onOpen = { open = it }, onArt = { art = it })
+            CompositionLocalProvider(
+                LocalSharedHeroSize provides SharedHeroSize(.52f, 300.dp, 480.dp, topInset = 0.dp),
+                LocalSharedPageStart provides PageStart,
+            ) {
+                when {
+                    title != null -> key(title.key) { MediaPage(title, onPlay) { open = it } }
+                    query.isNotBlank() -> SearchResults(query) { open = it }
+                    destination == Destination.MOVIES -> HomeScreen("movies", startHave) { open = it }
+                    destination == Destination.SHOWS -> HomeScreen("shows", startHave) { open = it }
+                    destination == Destination.LIBRARY -> LibraryScreen { open = it }
                     else -> Placeholder("Live TV comes next on desktop.")
-                } }
+                }
             }
             DesktopSidebar(destination, ::select, query, { query = it; if (it.isNotEmpty()) open = null }, searchFocus,
                 watching, onResume = { w -> w.play?.let(onPlay) ?: run { query = ""; open = w.title } },
@@ -159,8 +151,13 @@ fun JaskDesktopApp(onPlay: (Playing) -> Unit, start: Destination = Destination.M
 
 // ---- Movies / Shows home --------------------------------------------------------------------
 
+/** Compose the next screen of rows ahead of time and keep half a screen for a change of direction. */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun HomeScreen(key: String, onOpen: (Title) -> Unit, onArt: (String?) -> Unit, startHave: SharedHave = SharedHave.ALL) {
+private fun rememberPosterGridState() = rememberLazyGridState(remember { LazyLayoutCacheWindow(1f, .5f) })
+
+@Composable
+private fun HomeScreen(key: String, startHave: SharedHave, onOpen: (Title) -> Unit) {
     // Shown at once from the session's copy; refreshed quietly on each visit.
     var error by remember(key) { mutableStateOf<String?>(null) }
     LaunchedEffect(key) { HomeCache.refresh(key).onFailure { error = it.message ?: it.toString(); it.printStackTrace() } }
@@ -172,42 +169,39 @@ private fun HomeScreen(key: String, onOpen: (Title) -> Unit, onArt: (String?) ->
     val ownedKeys = remember(owned) { owned.map { ownKey(it.first.title, it.first.year) }.toSet() }
     // The featured titles' logo art, fetched once each (TMDB details, which the title page then reuses).
     LaunchedEffect(h) { HomeCache.fetchLogos(h.featured) }
-    val logos = HomeCache.logos.toMap()
     val originals = remember(h, owned) { (h.featured + h.sections.flatMap { it.items } + h.all + owned.map { it.first }).associateBy { it.key } }
-    val shared = remember(h, ownedKeys, logos) {
-        fun Title.shared() = SharedMediaCard(this.key, title, poster, backdrop, year, rating, overview, rank, network, networkLogo, status, quality,
-            owned = ownKey(title, year) in ownedKeys, logo = logos[this.key])
-        SharedMediaHome(
-            featured = h.featured.map { it.shared() },
-            sections = h.sections.map { section -> SharedMediaShelf(section.title.lowercase(), section.title,
-                if (section.wide) SharedMediaShelfStyle.WIDE else SharedMediaShelfStyle.POSTERS, section.items.map { it.shared() }) },
-            allTitle = if (key == "shows") "All shows" else "All movies",
-            all = h.all.map { it.shared() },
-        )
-    }
     var browse by remember(key) { mutableStateOf(SharedBrowse(startHave)) }
     val counts = mapOf(SharedHave.SERVER to owned.size, SharedHave.DOWNLOADED to null)
     var genre by remember(key) { mutableStateOf<String?>(null) }
     val genres = remember(owned) { owned.flatMap { it.first.genres }.groupingBy { it }.eachCount().entries.sortedByDescending { it.value }.map { it.key } }
-    val list = remember(owned, browse, genre) {
-        owned.filter { genre == null || genre in it.first.genres }
-            .map { (t, added) -> SharedSortable(t, t.title, t.year, t.rating, added) }.sortedFor(browse.sort)
-    }
-    val bar: androidx.compose.foundation.lazy.grid.LazyGridScope.() -> Unit = {
+    val bar: LazyGridScope.() -> Unit = {
         item(key = "browse-bar", span = { GridItemSpan(maxLineSpan) }) {
             SharedBrowseBar(browse, counts, { browse = it }) { SharedGenreMenu(genres, genre) { genre = it } }
         }
     }
     if (!browse.active) {
-        val grid = androidx.compose.foundation.lazy.grid.rememberLazyGridState()
+        // Only the featured cards change as their logos arrive. Keep the shelves and grid intact.
+        fun Title.card() = sharedCard(owned = ownKey(title, year) in ownedKeys)
+        val shared = SharedMediaHome(
+            featured = h.featured.map { it.card().copy(logo = HomeCache.logos[it.key]) },
+            sections = remember(h, ownedKeys) {
+                h.sections.map { section -> SharedMediaShelf(section.title.lowercase(), section.title,
+                    if (section.wide) SharedMediaShelfStyle.WIDE else SharedMediaShelfStyle.POSTERS, section.items.map { it.card() }) }
+            },
+            allTitle = if (key == "shows") "All shows" else "All movies",
+            all = remember(h, ownedKeys) { h.all.map { it.card() } },
+        )
+        val grid = rememberPosterGridState()
         Bench.scroll(grid)
-        SharedMediaHomeScreen(shared, wash = { Canvas },
-            onOpen = { originals[it.key]?.let(onOpen) },
-            onFeaturedChange = { onArt(it.backdrop ?: it.poster) }, afterHero = bar, grid = grid)
+        SharedMediaHomeScreen(shared, wash = { Canvas }, onOpen = { originals[it.key]?.let(onOpen) }, afterHero = bar, grid = grid)
         return
     }
-    LaunchedEffect(list.firstOrNull()?.key) { list.firstOrNull()?.let { onArt(it.backdrop ?: it.poster) } }
-    LazyVerticalGrid(GridCells.Adaptive(150.dp), Modifier.fillMaxSize(), contentPadding = PaddingValues(start = PageStart + 24.dp, end = 24.dp, top = HeaderSpace + 8.dp, bottom = 48.dp),
+    val list = remember(owned, browse, genre) {
+        owned.filter { genre == null || genre in it.first.genres }
+            .map { (t, added) -> SharedSortable(t, t.title, t.year, t.rating, added) }.sortedFor(browse.sort)
+    }
+    LazyVerticalGrid(GridCells.Adaptive(150.dp), Modifier.fillMaxSize(), state = rememberPosterGridState(),
+        contentPadding = PaddingValues(start = PageStart + 24.dp, end = 24.dp, top = 24.dp, bottom = 48.dp),
         horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         bar()
         if (list.isEmpty()) item(span = { GridItemSpan(maxLineSpan) }) { SharedBrowseEmpty("Nothing here yet.") }
@@ -219,11 +213,16 @@ private fun HomeScreen(key: String, onOpen: (Title) -> Unit, onArt: (String?) ->
 private fun SectionTitle(text: String, modifier: Modifier = Modifier) =
     Text(text, color = Ink, fontSize = 20.sp, fontWeight = FontWeight.SemiBold, modifier = modifier)
 
-/** Art fades out to the left (behind the text) and at the bottom, into the waves page. */
-private fun Modifier.fadeEdges() = graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen).drawWithContent {
-    drawContent()
-    drawRect(Brush.horizontalGradient(0f to Color.Black.copy(alpha = .15f), 0.45f to Color.Black, 1f to Color.Black), blendMode = BlendMode.DstIn)
-    drawRect(Brush.verticalGradient(0.55f to Color.Black, 1f to Color.Transparent), blendMode = BlendMode.DstIn)
+/** Fade the artwork into the page behind the text and at the bottom. */
+private fun Modifier.fadeEdges() = drawWithCache {
+    val clear = Canvas.copy(alpha = 0f)
+    val left = Brush.horizontalGradient(0f to Canvas.copy(alpha = .85f), .45f to clear)
+    val bottom = Brush.verticalGradient(.55f to clear, 1f to Canvas)
+    onDrawWithContent {
+        drawContent()
+        drawRect(left)
+        drawRect(bottom)
+    }
 }
 
 @Composable
@@ -257,17 +256,18 @@ private fun WideCard(t: Title, modifier: Modifier, onClick: () -> Unit) {
     SharedMediaWideCard(t.sharedCard(), modifier, onClick)
 }
 
-private fun Title.sharedCard() = SharedMediaCard(key, title, poster, backdrop, year, rating, overview, rank, network, networkLogo, status, quality)
+private fun Title.sharedCard(owned: Boolean = false) =
+    SharedMediaCard(key, title, poster, backdrop, year, rating, overview, rank, network, networkLogo, status, quality, owned = owned)
 
 // ---- Search, Library -------------------------------------------------------------------------
 
 @Composable
-private fun SearchResults(query: String, onOpen: (Title) -> Unit, onArt: (String?) -> Unit) {
+private fun SearchResults(query: String, onOpen: (Title) -> Unit) {
     var hits by remember { mutableStateOf<List<Title>?>(null) }
-    LaunchedEffect(query) { delay(200); hits = DesktopCatalogue.search(query.trim()); onArt(hits?.firstOrNull()?.backdrop) }
+    LaunchedEffect(query) { delay(200); hits = DesktopCatalogue.search(query.trim()) }
     val h = hits ?: return Loading()
     if (h.isEmpty()) return Placeholder("Nothing matches “$query”")
-    LazyVerticalGrid(GridCells.Adaptive(168.dp), Modifier.fillMaxSize(), contentPadding = PaddingValues(start = PageStart + 40.dp, end = 40.dp, top = HeaderSpace + 8.dp, bottom = 40.dp),
+    LazyVerticalGrid(GridCells.Adaptive(168.dp), Modifier.fillMaxSize(), contentPadding = PaddingValues(start = PageStart + 40.dp, end = 40.dp, top = 24.dp, bottom = 40.dp),
         horizontalArrangement = Arrangement.spacedBy(18.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
         item(span = { GridItemSpan(maxLineSpan) }) { SectionTitle("Results for “$query”") }
         items(h, key = { it.key }) { PosterCard(it) { onOpen(it) } }
@@ -304,34 +304,24 @@ object HomeCache {
 data class Watching(val key: String, val title: Title, val name: String, val detail: String?, val art: String?, val progress: Float,
     val left: String?, val play: Playing?)
 
-/**
- * What you're part way through on any device signed in to the account, newest first (the server's /api/watching:
- * provider films and episodes, and your own files on the jaskTV server). Feeds Library's Continue watching and the
- * sidebar's Keep watching.
- */
-@Suppress("UNUSED_PARAMETER")
-suspend fun continueWatching(mine: List<Title>): List<Watching> = Api.watching()
-
 /** Library, as on the phone: Continue watching as a row, then your own media from the jaskTV server as a poster grid. */
 @Composable
-private fun LibraryScreen(onOpen: (Title) -> Unit, onArt: (String?) -> Unit) {
+private fun LibraryScreen(onOpen: (Title) -> Unit) {
     LaunchedEffect(Unit) { HomeCache.refreshOwned() }
     val ownedAdded = HomeCache.owned
-    val items: List<Pair<Title, Float>>? = remember(HomeCache.watching) { HomeCache.watching.map { w ->
+    val list = remember(HomeCache.watching) { HomeCache.watching.map { w ->
         w.title.copy(key = "lib-" + w.key, title = listOfNotNull(w.name, w.detail).joinToString("  ·  "), backdrop = w.art ?: w.title.backdrop) to w.progress
     } }
-    val owned = ownedAdded?.map { it.first }
     var sort by remember { mutableStateOf(SharedSort.ADDED) }
-    LaunchedEffect(items, owned) { onArt(items?.firstOrNull()?.first?.backdrop ?: owned?.firstOrNull()?.backdrop) }
     var type by remember { mutableStateOf(OwnType.ALL) }
-    val list = items ?: return Loading()
     var genre by remember { mutableStateOf<String?>(null) }
     val genres = remember(ownedAdded) { ownedAdded.orEmpty().flatMap { it.first.genres }.groupingBy { it }.eachCount().entries.sortedByDescending { it.value }.map { it.key } }
     val mine = remember(ownedAdded, type, sort, genre) {
         ownedAdded.orEmpty().filter { (type == OwnType.ALL || it.first.isShow == (type == OwnType.SHOWS)) && (genre == null || genre in it.first.genres) }
             .map { (t, added) -> SharedSortable(t, t.title, t.year, t.rating, added) }.sortedFor(sort)
     }
-    LazyVerticalGrid(GridCells.Adaptive(168.dp), Modifier.fillMaxSize(), contentPadding = PaddingValues(start = PageStart + 40.dp, end = 40.dp, top = HeaderSpace + 8.dp, bottom = 48.dp),
+    LazyVerticalGrid(GridCells.Adaptive(168.dp), Modifier.fillMaxSize(), state = rememberPosterGridState(),
+        contentPadding = PaddingValues(start = PageStart + 40.dp, end = 40.dp, top = 24.dp, bottom = 48.dp),
         horizontalArrangement = Arrangement.spacedBy(18.dp), verticalArrangement = Arrangement.spacedBy(22.dp)) {
         if (list.isNotEmpty()) {
             item(span = { GridItemSpan(maxLineSpan) }) { SectionTitle("Continue watching") }
@@ -359,8 +349,8 @@ private fun LibraryScreen(onOpen: (Title) -> Unit, onArt: (String?) -> Unit) {
             }
         }
         when {
-            owned == null -> item(span = { GridItemSpan(maxLineSpan) }) { Text("Loading your library…", color = Dim) }
-            owned!!.isEmpty() -> item(span = { GridItemSpan(maxLineSpan) }) {
+            ownedAdded == null -> item(span = { GridItemSpan(maxLineSpan) }) { Text("Loading your library…", color = Dim) }
+            ownedAdded.isEmpty() -> item(span = { GridItemSpan(maxLineSpan) }) {
                 Text("No jaskTV server with a library on this PC. Add folders on the server dashboard (http://localhost:7000/admin/library).", color = Dim)
             }
             else -> items(mine, key = { it.key }) { t -> PosterCard(t) { onOpen(t) } }
@@ -388,13 +378,12 @@ object PlaybackEnded { var count by mutableStateOf(0) }
 // ---- Media page ---------------------------------------------------------------------------------
 
 @Composable
-private fun MediaPage(t: Title, onArt: (String?) -> Unit, onPlay: (Playing) -> Unit, onOpen: (Title) -> Unit) {
+private fun MediaPage(t: Title, onPlay: (Playing) -> Unit, onOpen: (Title) -> Unit) {
     val meta = DesktopGraph.titleMeta
     // TMDB's details (logo, tagline, age rating, runtime, cast, More like this), as the phone's media page shows them.
     var details by remember(t.key) { mutableStateOf(t.tmdbId?.let { meta.known(!t.isShow, it) }) }
     LaunchedEffect(t.key) { t.tmdbId?.let { id -> (if (t.isShow) meta.show(id) else meta.movie(id))?.let { details = it } } }
     val d = details
-    LaunchedEffect(t.key, d?.backdrop) { onArt(t.backdrop ?: d?.backdrop ?: t.poster) }
     // What you can play of it and where you are in each, from the server (the account's positions).
     var page by remember(t.key) { mutableStateOf<TitlePage?>(null) }
     LaunchedEffect(t.key, PlaybackEnded.count) { Api.page(t)?.let { page = it } }

@@ -19,17 +19,16 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
-import androidx.compose.material.icons.outlined.Dns
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.outlined.Dns
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
@@ -37,20 +36,25 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.key.*
 import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.draw.drawWithContent
-import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
-import androidx.compose.ui.graphics.nativeCanvas
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import org.jetbrains.skia.Canvas
+import org.jetbrains.skia.FilterTileMode
+import org.jetbrains.skia.ImageFilter
+import org.jetbrains.skia.RRect
+import org.jetbrains.skia.Rect
 
 /** The phone's chrome glass (JaskGlassSurface's fallback look): dark translucent fill, top-lit sheen, specular rim. */
 private val GlassFill = Color(0xD92A2A2A)
@@ -60,33 +64,27 @@ private val GlassRim = Brush.verticalGradient(listOf(Color.White.copy(alpha = .3
 fun Modifier.desktopGlass(shape: Shape = RoundedCornerShape(50)): Modifier =
     clip(shape).background(GlassFill).background(GlassSheen).border(1.dp, GlassRim, shape)
 
-/** Space above every page's content: clear of the window buttons at the top right. */
-val HeaderSpace: Dp = 40.dp
-
 /** The sidebar's width, and its gap to the window's edges. Pages run on under it and start at [PageStart]. */
 val SidebarWidth: Dp = 236.dp
 val SidebarGap: Dp = 12.dp
 val PageStart: Dp = SidebarGap + SidebarWidth
 
-/** Diagnostics: JASKTV_NO_GLASS=1 draws the sidebar without its blur. */
-private val NoGlass = System.getenv("JASKTV_NO_GLASS") != null
-
-/**
- * Frosted glass: blurs whatever is already drawn under this element (Skia's backdrop filter on a saved layer), then
- * its own content draws on top. Works because the page and the sidebar draw into the same canvas.
- */
-fun Modifier.backdropBlur(radius: Dp, corner: Dp): Modifier = if (NoGlass) this else drawWithContent {
+/** Reuse the sidebar's clip and blur filter while the page scrolls under it. */
+private fun Modifier.backdropBlur(radius: Dp, corner: Dp): Modifier = drawWithCache {
     val sigma = radius.toPx() / 2f
-    drawIntoCanvas { canvas ->
-        val n = canvas.nativeCanvas
-        val count = n.save()
-        n.clipRRect(org.jetbrains.skia.RRect.makeXYWH(0f, 0f, size.width, size.height, corner.toPx()), true)
-        n.saveLayer(org.jetbrains.skia.Canvas.SaveLayerRec(org.jetbrains.skia.Rect.makeWH(size.width, size.height), null,
-            org.jetbrains.skia.ImageFilter.makeBlur(sigma, sigma, org.jetbrains.skia.FilterTileMode.CLAMP), null,
-            org.jetbrains.skia.Canvas.SaveLayerFlags()))
-        n.restoreToCount(count)
+    val clip = RRect.makeXYWH(0f, 0f, size.width, size.height, corner.toPx())
+    val layer = Canvas.SaveLayerRec(Rect.makeWH(size.width, size.height), null,
+        ImageFilter.makeBlur(sigma, sigma, FilterTileMode.CLAMP), null, Canvas.SaveLayerFlags())
+    onDrawWithContent {
+        drawIntoCanvas { canvas ->
+            val n = canvas.nativeCanvas
+            val count = n.save()
+            n.clipRRect(clip, true)
+            n.saveLayer(layer)
+            n.restoreToCount(count)
+        }
+        drawContent()
     }
-    drawContent()
 }
 
 /** A glass circle button with a hover lift, like the phone's JaskGlassCircle. */
@@ -129,6 +127,7 @@ fun DesktopSidebar(current: Destination, onSelect: (Destination) -> Unit, query:
                 Column { watching.take(fits).forEach { w -> KeepWatchingRow(w) { onResume(w) }; Spacer(Modifier.height(4.dp)) } }
             }
         } else Spacer(Modifier.weight(1f))
+        DevicesRow()
         ServerStatus()
     }
 }
@@ -144,7 +143,7 @@ private fun SearchField(current: Destination, query: String, onQuery: (String) -
         .border(1.dp, Color.White.copy(alpha = if (focused) .35f else .1f), shape)
         .hoverable(interaction).pointerHoverIcon(PointerIcon.Text).clickable(interaction, null) { runCatching { focus.requestFocus() } }
         .padding(horizontal = 14.dp), verticalAlignment = Alignment.CenterVertically) {
-        Icon(Icons.Outlined.Search, null, tint = Color(0xFFD8D8D8), modifier = Modifier.size(18.dp))
+        Icon(Icons.Filled.Search, null, tint = Color(0xFFD8D8D8), modifier = Modifier.size(18.dp))
         Spacer(Modifier.width(9.dp))
         Box(Modifier.weight(1f)) {
             if (query.isEmpty()) Text(if (focused) when (current) { Destination.LIBRARY -> "Your library"; else -> "Movies and shows" } else "Search",
@@ -198,11 +197,13 @@ private fun Wordmark() {
 @Composable
 private fun ServerStatus() {
     var server by remember { mutableStateOf<Pair<Int, Int>?>(null) }
+    var matching by remember { mutableStateOf<String?>(null) }
     var checked by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) {
         while (true) {
             val titles = withContext(Dispatchers.IO) { ServerMedia.titles(quiet = true) }
             server = titles?.let { list -> list.count { !it.first.isShow } to list.count { it.first.isShow } }
+            matching = if (titles != null) withContext(Dispatchers.IO) { ServerMedia.matchingSummary() } else null
             checked = true
             delay(60_000)
         }
@@ -211,7 +212,7 @@ private fun ServerStatus() {
     // The server's row: what it is, whether it's up, what it holds; clicking opens its dashboard in the browser.
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
-    TooltipArea(if (s != null) "Open the server's dashboard" else "Start the jaskTV server from the tray to see your own media") {
+    TooltipArea(if (s != null) listOfNotNull("Open the server's dashboard", matching).joinToString("\n") else "Start the jaskTV server from the tray to see your own media") {
         Row(Modifier.fillMaxWidth().height(52.dp).clip(RoundedCornerShape(14.dp)).background(Color.White.copy(alpha = if (hovered) .08f else 0f))
             .hoverable(interaction).pointerHoverIcon(PointerIcon.Hand)
             .clickable(interaction, null) { runCatching { java.awt.Desktop.getDesktop().browse(java.net.URI(ServerMedia.BASE)) } }
