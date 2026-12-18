@@ -73,9 +73,16 @@ pub struct Link {
     role: String,
     advertise: Vec<String>,
     public_url: Mutex<String>,
+    /// Core inside an app (the desktop client): it joins the account as that device ("desktop") and only reads it,
+    /// never writing a server record, so no other device takes it for a jaskTV server.
+    in_app: std::sync::atomic::AtomicBool,
 }
 
 impl Link {
+    pub fn set_in_app(&self) { self.in_app.store(true, std::sync::atomic::Ordering::SeqCst); }
+    fn in_app(&self) -> bool { self.in_app.load(std::sync::atomic::Ordering::SeqCst) }
+    fn device_kind(&self) -> &'static str { if self.in_app() { "desktop" } else { "core" } }
+
     pub fn load(path: PathBuf, account_server: &str, port: u16, role: &str, advertise: Vec<String>) -> Arc<Link> {
         let mut saved: Saved = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
         let fresh = saved.access_secret.is_empty();
@@ -94,7 +101,7 @@ impl Link {
         if saved.tag.is_empty() { saved.tag = crypto::random_secret(6); } // 6 bytes → 8 base64url characters
         let clock = StampClock::new(&saved.tag);
         let link = Arc::new(Link { path, saved: Mutex::new(saved), status: Mutex::new(status), client, port,
-            synced: Mutex::new(Synced::default()), clock: Mutex::new(Some(clock)), role: role.to_string(), advertise, public_url: Mutex::new(String::new()) });
+            synced: Mutex::new(Synced::default()), clock: Mutex::new(Some(clock)), role: role.to_string(), advertise, public_url: Mutex::new(String::new()), in_app: Default::default() });
         if fresh { link.save(); }
         link
     }
@@ -128,7 +135,7 @@ impl Link {
     pub fn login(&self, email: &str, password: &str) -> Result<String, String> {
         let client = self.client.as_ref().ok_or("account_server isn't set in core's config")?;
         let keys = crypto::password_keys(email, password);
-        let signed = client.login(email, &keys.login_key, &device_name(), "core").map_err(|e| e.to_string())?;
+        let signed = client.login(email, &keys.login_key, &device_name(), self.device_kind()).map_err(|e| e.to_string())?;
         let me = client.me(&signed.token).map_err(|e| e.to_string())?;
         let unlocked = me["vault"].as_str().and_then(crypto::vault_password_part)
             .and_then(|part| crypto::unwrap_with_key(part, &keys.wrap_key));
@@ -238,7 +245,7 @@ impl Link {
     fn pair(&self, client: &AccountClient) {
         let key = PairKey::new();
         let public = key.public_text();
-        let start = match client.pair_start(&public, &device_name(), "core") {
+        let start = match client.pair_start(&public, &device_name(), self.device_kind()) {
             Ok(s) => s,
             Err(e) => {
                 self.set_status(Status::Waiting(format!("Can't start sign-in: {e}. Trying again shortly.")));
@@ -380,6 +387,7 @@ impl Link {
         let clock_guard = self.clock.lock().unwrap();
         let clock = clock_guard.as_ref().expect("clock");
         self.catch_up(client, &token, &key, clock)?;
+        if self.in_app() { return Ok(()); }
         let urls: Vec<String> = Some(self.public_url.lock().unwrap().clone()).filter(|u| !u.is_empty()).into_iter().collect();
         let record = json!({
             "name": device_name(),

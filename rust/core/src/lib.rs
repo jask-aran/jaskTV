@@ -234,6 +234,7 @@ pub fn cli() {
 fn serve(cfg: Config, server: Arc<Server>, port: u16, embedded: bool) {
     let link = Link::load(base_dir().join("jasktv-core-state.json"), &cfg.account_server, port, &cfg.role, cfg.advertise.clone());
     link.set_public_url(cfg.public_url.trim_end_matches('/'));
+    if embedded { link.set_in_app(); }
     eprintln!("jasktv-core {} listening on {}", env!("CARGO_PKG_VERSION"), cfg.listen);
     eprintln!("  setup page: http://<this machine>:{port}/");
     eprintln!("  access secret: `jasktv-core secret` prints it (for Stremio: http://<this machine>:{port}/s/<secret>/manifest.json)");
@@ -294,7 +295,7 @@ fn serve(cfg: Config, server: Arc<Server>, port: u16, embedded: bool) {
     // Core's status as an account record ("cst", under core's id), for the control panel: it reads it even when core
     // is off or out of reach (showing when it was last seen). Written when something changed (at most every 2 minutes)
     // and at least every 15 minutes.
-    {
+    if !embedded {
         let core = core.clone();
         std::thread::spawn(move || {
             let (mut last, mut written) = (Value::Null, std::time::Instant::now() - Duration::from_secs(3600));
@@ -363,8 +364,32 @@ impl Core {
             // The server's address is its dashboard (on this machine, or with the secret); elsewhere, sign-in and status.
             ([""], _) if authorised || local => html(self.shell("overview", query.get("note").map(String::as_str).unwrap_or(""), &self.overview_page())),
             ([""], _) => html(self.setup_page()),
-            (["health"], _) => json_response(self.health(authorised)),
+            (["health"], _) => {
+                let mut h = self.health(authorised);
+                // An app on this machine (the desktop client running core inside it) shows the phone sign-in itself:
+                // the code to type, what the phone should show, and the QR code as rows of modules ('1' dark).
+                if local { if let Status::Pairing { code, link, fingerprint } = self.link.status() {
+                    let rows: Vec<String> = qrcode::QrCode::new(link.as_bytes()).map(|q| {
+                        let w = q.width();
+                        q.to_colors().chunks(w).map(|r| r.iter().map(|c| if *c == qrcode::Color::Dark { '1' } else { '0' }).collect()).collect()
+                    }).unwrap_or_default();
+                    h["pairing"] = json!({ "code": code, "fingerprint": fingerprint, "qr": rows });
+                } }
+                json_response(h)
+            }
             (["api", "matching"], _) if authorised || local => json_response(self.matcher.status()),
+            // Signing core in to the account from an app (the desktop client's sign-in screen): {email, password}.
+            (["account", "login"], _) if (authorised || local) && *request.method() == tiny_http::Method::Post => {
+                let mut body = String::new();
+                let _ = std::io::Read::read_to_string(&mut std::io::Read::take(request.as_reader(), 16 * 1024), &mut body);
+                let v: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                let (email, password) = (v["email"].as_str().unwrap_or("").trim(), v["password"].as_str().unwrap_or(""));
+                if email.is_empty() || password.is_empty() { json_response(json!({ "error": "Enter your email and password" })) }
+                else { match self.link.login(email, password) {
+                    Ok(_) => { self.status_now.store(true, std::sync::atomic::Ordering::SeqCst); json_response(json!({ "ok": true })) }
+                    Err(e) => json_response(json!({ "error": e })),
+                } }
+            }
             (["admin", rest @ ..], _) if authorised || local => {
                 let rest: Vec<&str> = rest.to_vec();
                 if *request.method() == tiny_http::Method::Post {

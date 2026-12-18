@@ -112,6 +112,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let (w, h) = cx.window_size();
     cx.caption_color(Color::WHITE);
     if let Some(p) = &s.play { return player(s, p, w, h); }
+    if !s.signed_in() { return sign_in_page(s, w, h); }
     let page = if let Some(open) = s.open.last() { title_page(s, open, w, h) }
         else if s.results.is_some() || !s.searched.is_empty() { search_page(s, w) }
         else { match s.dest {
@@ -1537,4 +1538,57 @@ fn button(key: &'static str, text_: &str, press: fn(&mut State, &mut Tx)) -> El 
     el().key(key).h(32.0).px(14.0).radius(16.0).center().cursor(Cursor::Pointer).fill(white(0.12)).hover_fill(white(0.2)).border(1.0, white(0.12))
         .on_press(move |s: &mut State, tx: &mut Tx| press(s, tx))
         .child(label(text_, 13.0, 600.0, Color::WHITE))
+}
+
+// ---- Sign in ---------------------------------------------------------------------------------------------------
+
+/// Signing this app's core in to the account: from the phone (as a TV signs in), or with email and password.
+fn sign_in_page(s: &State, w: f32, h: f32) -> El {
+    let a = s.account.clone().unwrap_or_default();
+    let phone = match &a.pairing {
+        Some(p) => {
+            let n = p.qr.len().max(1) as f32;
+            let m = (232.0 / n).floor().max(2.0);
+            // Each row's dark runs as one block each, on white with a quiet margin.
+            let qr = p.qr.iter().enumerate().fold(col().px(4.0 * m).py(4.0 * m).fill(Color::WHITE).radius(12.0), |q, (y, line)| {
+                let mut r = row().h(m);
+                let bytes = line.as_bytes();
+                let mut x = 0;
+                while x < bytes.len() {
+                    let dark = bytes[x] == b'1';
+                    let start = x;
+                    while x < bytes.len() && (bytes[x] == b'1') == dark { x += 1; }
+                    let cell = el().key(format!("qr-{y}-{start}")).size((x - start) as f32 * m, m);
+                    r = r.child(if dark { cell.fill(c(0x111111)) } else { cell });
+                }
+                q.child(r)
+            });
+            col().gap(16.0).items_center()
+                .child(label("With your phone", 18.0, 700.0, Color::WHITE))
+                .child(label("jaskTV → Settings → Account → Sign in a TV, then scan this code", 13.0, 400.0, c(DIM)))
+                .child(qr)
+                .child(label(format!("or enter  {} {}", &p.code[..4.min(p.code.len())], &p.code[4.min(p.code.len())..]), 16.0, 600.0, Color::WHITE))
+                .child(label(format!("Your phone should show {}", p.fingerprint), 12.0, 400.0, c(DIM)))
+        }
+        None => col().child(label("Getting a code for your phone…", 14.0, 400.0, c(DIM))),
+    };
+    let field = |edit: &rune::TextEdit, key: &'static str, hint: &str, pick: fn(&mut State) -> &mut rune::TextEdit| {
+        row().w(300.0).h(44.0).radius(22.0).px(18.0).items_center().fill(white(0.07)).border(1.0, white(0.12)).cursor(Cursor::Text)
+            .child(text_input(edit, TextStyle::new(14.0, 400.0)).key(key).label(hint).placeholder(hint, c(0x8A8A8A))
+                .color(c(0xF5F5F5)).grow(1.0).shrink().on_edit(pick))
+    };
+    let mut form = col().gap(12.0).items_center()
+        .child(label("With email and password", 18.0, 700.0, Color::WHITE))
+        .child(field(&s.email, "sign-email", "Email", |s| &mut s.email))
+        .child(field(&s.password, "sign-password", "Password", |s| &mut s.password))
+        .child(el().key("sign-in").w(300.0).h(44.0).radius(22.0).center().cursor(Cursor::Pointer)
+            .fill(white(0.22)).hover_fill(white(0.32)).border(1.0, white(0.18))
+            .on_press(|s: &mut State| if !s.signing_in { s.sign_in() })
+            .child(label(if s.signing_in { "Signing in…" } else { "Sign in" }, 14.0, 600.0, Color::WHITE)));
+    if let Some(n) = &s.sign_in_note { form = form.child(label(n.clone(), 13.0, 400.0, c(0xFF9A8A))); }
+    el().w_full().h_full().fill(c(CANVAS))
+        .child(el().key("drag").pin(Some(0.0), Some(0.0), Some(140.0), None).h(HEADER).window_drag())
+        .child(col().w(w).h(h).center().gap(36.0)
+            .child(label("Sign in to jaskTV", 28.0, 800.0, Color::WHITE))
+            .child(row().gap(64.0).items_center().child(phone).child(el().w(1.0).h(280.0).fill(white(0.12))).child(form)))
 }

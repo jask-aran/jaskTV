@@ -36,16 +36,7 @@ pub fn start() {
             }
         }
     };
-    let _ = BASE.set(base.clone());
-    std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_secs(1));
-        let health: Option<serde_json::Value> = ureq::get(&format!("{base}/health")).call().ok()
-            .and_then(|mut r| r.body_mut().read_to_vec().ok()).and_then(|b| serde_json::from_slice(&b).ok());
-        if health.as_ref().and_then(|h| h["account"].as_str()) != Some("signed_in") {
-            #[cfg(windows)]
-            let _ = std::process::Command::new("rundll32").args(["url.dll,FileProtocolHandler", &format!("{base}/")]).spawn();
-        }
-    });
+    let _ = BASE.set(base);
 }
 
 /// The core's address. Natively the one `start` chose; in the browser, the page's own origin (core serves the web

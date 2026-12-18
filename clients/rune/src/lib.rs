@@ -154,8 +154,34 @@ impl Play {
     }
 }
 
+/// Whether the core this app runs is in the account, from its /health: the sign-in screen shows until it is.
+#[derive(Clone, Default, serde::Deserialize, PartialEq)]
+pub struct Account {
+    #[serde(default)]
+    pub account: String,
+    #[serde(default)]
+    pub pairing: Option<Pairing>,
+}
+
+/// Signing in from the phone, as a TV does: the code to enter (or the QR to scan) and what the phone should show.
+#[derive(Clone, Default, serde::Deserialize, PartialEq)]
+pub struct Pairing {
+    pub code: String,
+    pub fingerprint: String,
+    /// The QR code, one string per row, '1' for a dark module.
+    #[serde(default)]
+    pub qr: Vec<String>,
+}
+
 pub struct State {
     pub handle: AppHandle<State>,
+    /// Core's sign-in: None until it answers.
+    pub account: Option<Account>,
+    pub account_at: f64,
+    pub email: TextEdit,
+    pub password: TextEdit,
+    pub sign_in_note: Option<String>,
+    pub signing_in: bool,
     pub dest: Dest,
     pub query: TextEdit,
     pub searched: String,
@@ -259,6 +285,34 @@ impl Images {
 }
 
 impl State {
+    pub fn signed_in(&self) -> bool { self.account.as_ref().is_none_or(|a| a.account != "signing_in") }
+
+    /// Asks core whether it's in the account; once it joins, Home loads.
+    fn check_account(&mut self) {
+        net::get(&self.handle, "/health", |s: &mut State, r: Result<Account, String>, _| {
+            let Ok(a) = r else { return };
+            let joined = !s.signed_in() && a.account != "signing_in";
+            if s.account.as_ref() != Some(&a) { s.account = Some(a); }
+            if joined { s.sign_in_note = None; s.load_home(0); s.load_home(1); }
+        });
+    }
+
+    /// Signs core in with the account's email and password.
+    pub fn sign_in(&mut self) {
+        let (email, password) = (self.email.text.trim().to_string(), self.password.text.clone());
+        if email.is_empty() || password.is_empty() { self.sign_in_note = Some("Enter your email and password".into()); return; }
+        self.signing_in = true;
+        self.sign_in_note = None;
+        net::post_then(&self.handle, "/account/login", serde_json::json!({ "email": email, "password": password }).to_string(), |s: &mut State, r, _| {
+            s.signing_in = false;
+            match r {
+                Ok(v) if v["ok"] == true => { s.password = TextEdit::new("").secure(); s.check_account(); }
+                Ok(v) => s.sign_in_note = Some(v["error"].as_str().unwrap_or("Couldn't sign in").to_string()),
+                Err(e) => s.sign_in_note = Some(format!("Couldn't sign in ({e})")),
+            }
+        });
+    }
+
     fn load_home(&mut self, i: usize) {
         let kind = if i == 1 { "shows" } else { "movies" };
         net::get(&self.handle, &format!("/api/home/{kind}"), move |s: &mut State, r: Result<Home, String>, _| match r {
@@ -639,6 +693,13 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         if let Some((_, card)) = s.hover.take() { s.title(card); }
     }
     let mut changed = false;
+    // Core's sign-in: every 3 s while it's out of the account (the phone may approve at any moment), else every 30.
+    if now - s.account_at > if s.signed_in() && s.account.is_some() { 30.0 } else { 3.0 } {
+        s.account_at = now;
+        s.check_account();
+        // Home again while it isn't there (core may still be fetching the account's playlists).
+        if s.signed_in() { for i in 0..2 { if s.homes[i].is_none() { s.load_home(i); } } }
+    }
     // The waves move on a 30 Hz clock that redraws only the background, not the view, and only for a few seconds
     // after something changes; their own clock stops while they rest, so they pick up where they stopped.
     let moving = s.play.is_none() && s.waves_mode() == "live";
@@ -819,6 +880,8 @@ pub fn start() {
         handle,
         dest: Dest::Movies,
         query: TextEdit::new(""),
+        account: None, account_at: -10.0, email: TextEdit::new(""), password: TextEdit::new("").secure(),
+        sign_in_note: None, signing_in: false,
         searched: String::new(),
         results: None,
         homes: [None, None],
