@@ -763,13 +763,14 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             p.opened |= !v.loading();
             if let Some(why) = v.failed() {
                 // The provider busy (5xx: another stream holds its connection, or the last one hasn't closed yet):
-                // direct play again shortly, for up to about 10 s, rather than the server's stream.
-                if why.contains("5XX") && p.busy_tries < 6 {
+                // direct play again shortly, for up to about 20 s, rather than the server's stream.
+                if why.contains("5XX") && p.busy_tries < 10 {
                     p.busy_tries += 1;
                     eprintln!("jasktv: the provider is busy ({why}); trying again ({})", p.busy_tries);
                     let at = p.time();
                     let url = net::url(&format!("/api/direct?k={}", enc(&p.item.media_key)));
-                    p.video = Some(video::Video::open(url, at, waker.clone(), prefs.clone()));
+                    // 2 s apart, about 20 s in all: providers can take that long to let go of a closed stream.
+                    p.video = Some(video::Video::open_after(url, at, waker.clone(), prefs.clone(), std::time::Duration::from_secs(2)));
                     tx.wake_after(std::time::Duration::from_millis(250));
                     return true;
                 }

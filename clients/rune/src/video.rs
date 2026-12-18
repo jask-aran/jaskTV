@@ -207,6 +207,11 @@ impl Video {
     /// Starts opening `url` (a server URL that redirects to the file, or the file) at `start` seconds, off the UI
     /// thread. `waker` redraws the app when a picture or a state change lands.
     pub fn open(url: String, start: f64, waker: Option<Waker>, prefs: crate::prefs::Prefs) -> Video {
+        Self::open_after(url, start, waker, prefs, Duration::ZERO)
+    }
+
+    /// Opens after `delay` (a provider that was busy may need a few seconds to let go of the last connection).
+    pub fn open_after(url: String, start: f64, waker: Option<Waker>, prefs: crate::prefs::Prefs, delay: Duration) -> Video {
         let surface = NativeSurface::new();
         if let Some(w) = &waker { surface.set_waker(w.clone()); }
         let quit = Arc::new(AtomicBool::new(false));
@@ -214,6 +219,8 @@ impl Video {
         let v = Video { gain: gain.clone(), quit: quit.clone(), shared: Arc::new(Mutex::new(None)), surface: surface.clone(), opening_error: Arc::new(Mutex::new(None)), start };
         let (slot, failed) = (Arc::downgrade(&v.shared), v.opening_error.clone());
         std::thread::spawn(move || {
+            std::thread::sleep(delay);
+            if quit.load(Ordering::Relaxed) { return; }
             let opened = start_playing(&url, start, surface, waker.clone(), quit, gain, prefs);
             match opened {
                 Ok(shared) => match slot.upgrade() {
