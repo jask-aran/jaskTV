@@ -1,5 +1,8 @@
 // jaskTV's video engine for the Rune client on Windows: FFmpeg reads the file straight from its URL,
-// decodes the picture on the GPU (D3D11VA, into the app's D3D11 device) and the sound to 48 kHz stereo float. The
+// decodes the picture and the sound to 48 kHz stereo float. The picture takes the fastest path the GPU and FFmpeg
+// allow, chosen per file in pick_format: D3D11VA into the app's D3D11 device (no copies), else NVIDIA's NVDEC (the
+// only one of FFmpeg's Windows decoders that takes 12-bit HEVC and VP9; its pictures are copied back to memory),
+// else FFmpeg's software decoders on every core. The last two hand Rust plain 4:2:0 planes (jp_copy_planes). The
 // app keeps the clock, shows the pictures and plays the sound. One thread here reads packets ahead into two bounded
 // queues; the app's video and audio threads pull decoded frames. A seek bumps a serial: queued packets and decoder
 // state from before it are dropped. The first decoded keyframe anchors playback.
@@ -18,6 +21,7 @@
 #include <libavcodec/avcodec.h>
 #include <libavutil/hwcontext.h>
 #include <libavutil/hwcontext_d3d11va.h>
+#include <libavutil/pixdesc.h>
 #include <libavutil/log.h>
 #include <libavutil/mastering_display_metadata.h>
 #include <libswresample/swresample.h>
@@ -43,6 +47,9 @@ typedef struct JpVideo {
     // content peak in cd/m² (MaxCLL, else the mastering display's peak; 0 unknown).
     int transfer, primaries, matrix, full_range;
     float peak_nits;
+    // 0: `texture`/`slice` is a D3D11 picture. 1: a picture in memory or on NVDEC; jp_copy_planes writes it out as
+    // NV12 (`wide` 0) or as P010's layout (`wide` 1: 16-bit samples, high bits; 10- and 12-bit alike).
+    int kind, wide;
 } JpVideo;
 
 typedef struct JpTrack {
@@ -97,6 +104,17 @@ typedef struct Jp {
     double seek_to;
     int vserial, aserial, failed;
     double start;
+    // The picture decoder. vpar/vtb rebuild it in software. Until it gives its first picture (`decided`), the
+    // packets sent to it are kept in `replay`, so a switch to software (want_sw, set by pick_format) starts the
+    // new decoder from the same keyframe; `redo` holds those packets until they are sent again.
+    ID3D11Device *d3d;
+    AVCodecParameters *vpar;
+    AVRational vtb;
+    AVBufferRef *cuda;
+    int cuda_tried, want_sw, is_sw, decided;
+    Queue replay, redo;
+    // How pictures are being decoded, for the stats: 0 not yet, 1 D3D11VA, 2 NVDEC, 3 software on `threads` threads.
+    volatile LONG path, threads;
 } Jp;
 
 static void q_put(Jp *j, Queue *q, const AVPacket *p) {
@@ -107,6 +125,14 @@ static void q_put(Jp *j, Queue *q, const AVPacket *p) {
     n->next = NULL;
     if (q->tail) q->tail->next = n; else q->head = n;
     q->tail = n; q->count++; q->bytes += p ? p->size : 0;
+}
+
+static void q_push_front(Queue *q, AVPacket *p) {
+    Node *n = (Node *)av_malloc(sizeof(Node));
+    if (!n) { av_packet_free(&p); return; }
+    n->pkt = p; n->next = q->head; q->head = n;
+    if (!q->tail) q->tail = n;
+    q->count++; q->bytes += p ? p->size : 0;
 }
 
 static AVPacket *q_take(Queue *q) {
@@ -123,9 +149,77 @@ static void q_clear(Queue *q) {
     q->eof = 0;
 }
 
-static enum AVPixelFormat pick_d3d11(AVCodecContext *c, const enum AVPixelFormat *fmts) {
-    for (const enum AVPixelFormat *p = fmts; *p != AV_PIX_FMT_NONE; p++) if (*p == AV_PIX_FMT_D3D11) return *p;
-    return AV_PIX_FMT_NONE;
+// NVDEC on the NVIDIA GPU that drives the app's D3D11 adapter when the driver says which one that is, else on the
+// first NVIDIA GPU (its pictures are copied back to memory either way). NULL without an NVIDIA driver.
+typedef int (__stdcall *CuInit)(unsigned);
+typedef int (__stdcall *CuD3D11GetDevice)(int *, IDXGIAdapter *);
+static const GUID jp_iid_dxgi_device = {0x54ec77fa, 0x1377, 0x44e6, {0x8c, 0x32, 0x88, 0xfd, 0x5f, 0x44, 0xc8, 0x4c}};
+
+static AVBufferRef *open_cuda(ID3D11Device *dev) {
+    HMODULE cu = LoadLibraryA("nvcuda.dll");
+    if (!cu) return NULL;
+    CuInit init = (CuInit)(void *)GetProcAddress(cu, "cuInit");
+    CuD3D11GetDevice get = (CuD3D11GetDevice)(void *)GetProcAddress(cu, "cuD3D11GetDevice");
+    AVBufferRef *ref = NULL;
+    if (init && init(0) == 0) {
+        IDXGIDevice *dx = NULL; IDXGIAdapter *ad = NULL;
+        int d = -1;
+        char name[16] = "";
+        if (get && SUCCEEDED(ID3D11Device_QueryInterface(dev, &jp_iid_dxgi_device, (void **)&dx))
+            && SUCCEEDED(IDXGIDevice_GetAdapter(dx, &ad)) && get(&d, ad) == 0 && d >= 0) snprintf(name, sizeof name, "%d", d);
+        if (ad) IDXGIAdapter_Release(ad);
+        if (dx) IDXGIDevice_Release(dx);
+        if (av_hwdevice_ctx_create(&ref, AV_HWDEVICE_TYPE_CUDA, name[0] ? name : NULL, NULL, 0) < 0) ref = NULL;
+    }
+    FreeLibrary(cu);  // FFmpeg holds its own reference while the device lives.
+    return ref;
+}
+
+// NVDEC writes into frames of our own: the decoder's device is the D3D11 one, which FFmpeg would refuse for CUDA.
+static int cuda_frames(Jp *j, AVCodecContext *c) {
+    if (!j->cuda_tried) { j->cuda_tried = 1; j->cuda = open_cuda(j->d3d); }
+    if (!j->cuda) return -1;
+    AVBufferRef *frames = NULL;
+    if (avcodec_get_hw_frames_parameters(c, j->cuda, AV_PIX_FMT_CUDA, &frames) < 0) return -1;
+    // The decoder's own references plus a few in flight; each picture is copied out and freed straight away.
+    ((AVHWFramesContext *)frames->data)->initial_pool_size += 4;
+    if (av_hwframe_ctx_init(frames) < 0) { av_buffer_unref(&frames); return -1; }
+    c->hw_frames_ctx = frames;
+    return 0;
+}
+
+// FFmpeg offers the formats it can decode this stream to, hardware first. FFmpeg 8.1's D3D11VA takes HEVC only
+// up to Main10 and AV1 only Main (8/10-bit 4:2:0): 12-bit and 4:2:2/4:4:4 never offer it. If the chosen hardware
+// fails to start, FFmpeg asks again without it. Software sets want_sw: jp_next_video then rebuilds the decoder
+// with threads (this one was opened for hardware, single-threaded, and AV1's hardware decoder has no software
+// fallback at all).
+static enum AVPixelFormat pick_format(AVCodecContext *c, const enum AVPixelFormat *fmts) {
+    Jp *j = (Jp *)c->opaque;
+    const enum AVPixelFormat *p;
+    av_buffer_unref(&c->hw_frames_ctx);
+    for (p = fmts; *p != AV_PIX_FMT_NONE; p++) if (*p == AV_PIX_FMT_D3D11) return *p;
+    for (p = fmts; *p != AV_PIX_FMT_NONE; p++) if (*p == AV_PIX_FMT_CUDA && cuda_frames(j, c) == 0) return *p;
+    j->want_sw = 1;
+    for (p = fmts; *p != AV_PIX_FMT_NONE; p++) {}
+    const AVPixFmtDescriptor *d = p > fmts ? av_pix_fmt_desc_get(p[-1]) : NULL;
+    return d && !(d->flags & AV_PIX_FMT_FLAG_HWACCEL) ? p[-1] : AV_PIX_FMT_NONE;
+}
+
+// FFmpeg's software decoder for the picture, on every core (frame and slice threads; FFmpeg's default is one).
+static int open_software(Jp *j) {
+    const AVCodec *vc = j->vpar->codec_id == AV_CODEC_ID_AV1 ? avcodec_find_decoder_by_name("libdav1d") : NULL;
+    if (!vc) vc = avcodec_find_decoder(j->vpar->codec_id);
+    AVCodecContext *c = vc ? avcodec_alloc_context3(vc) : NULL;
+    if (!c || avcodec_parameters_to_context(c, j->vpar) < 0) { avcodec_free_context(&c); return -1; }
+    c->pkt_timebase = j->vtb;
+    c->thread_count = 0;
+    c->thread_type = FF_THREAD_FRAME | FF_THREAD_SLICE;
+    if (avcodec_open2(c, vc, NULL) < 0) { avcodec_free_context(&c); return -1; }
+    avcodec_free_context(&j->vdec);
+    j->vdec = c;
+    j->is_sw = 1; j->want_sw = 0;
+    InterlockedExchange(&j->threads, c->thread_count);
+    return 0;
 }
 
 static void err_text(char *err, int len, const char *what, int code) {
@@ -358,6 +452,9 @@ __declspec(dllexport) void jp_close(Jp *j) {
     if (j->adec) avcodec_free_context(&j->adec);
     if (j->vdec) avcodec_free_context(&j->vdec);
     if (j->hwdev) av_buffer_unref(&j->hwdev);
+    if (j->cuda) av_buffer_unref(&j->cuda);
+    q_clear(&j->replay); q_clear(&j->redo);
+    avcodec_parameters_free(&j->vpar);
     if (j->audio_params) {
         for (unsigned i = 0; i < j->stream_count; i++) avcodec_parameters_free(&j->audio_params[i]);
     }
@@ -413,7 +510,19 @@ __declspec(dllexport) void *jp_open(const char *url, double at, void *d3d11_devi
     if (vs->codecpar->width == 0 || (ai >= 0 && j->ic->streams[ai]->codecpar->sample_rate == 0)) { avformat_find_stream_info(j->ic, NULL); timing(t0, "find_stream_info"); }
     j->start = j->ic->start_time != AV_NOPTS_VALUE ? (double)j->ic->start_time / AV_TIME_BASE : 0.0;
 
-    const AVCodec *vc = avcodec_find_decoder(vs->codecpar->codec_id);
+    j->vpar = avcodec_parameters_alloc();
+    if (!j->vpar || avcodec_parameters_copy(j->vpar, vs->codecpar) < 0) goto fail;
+    j->vtb = vs->time_base;
+    j->d3d = (ID3D11Device *)d3d11_device;
+    // JASKTV_DECODER=software skips the GPU, to compare.
+    const char *want = getenv("JASKTV_DECODER");
+    if (want && !strcmp(want, "software")) {
+        if (open_software(j) < 0) { err_text(err, errlen, "the picture decoder didn't open", 0); goto fail; }
+        goto decoder_ready;
+    }
+    // FFmpeg's own AV1 decoder is the one with D3D11VA; avcodec_find_decoder returns libdav1d (software) first.
+    const AVCodec *vc = vs->codecpar->codec_id == AV_CODEC_ID_AV1 ? avcodec_find_decoder_by_name("av1") : NULL;
+    if (!vc) vc = avcodec_find_decoder(vs->codecpar->codec_id);
     if (!vc) { err_text(err, errlen, "no decoder for the picture", 0); goto fail; }
     j->vdec = avcodec_alloc_context3(vc);
     if (!j->vdec || avcodec_parameters_to_context(j->vdec, vs->codecpar) < 0) goto fail;
@@ -427,11 +536,13 @@ __declspec(dllexport) void *jp_open(const char *url, double at, void *d3d11_devi
     if (r < 0) { err_text(err, errlen, "the GPU decoder didn't start", r); goto fail; }
     j->vdec->hw_device_ctx = av_buffer_ref(j->hwdev);
     if (!j->vdec->hw_device_ctx) goto fail;
-    j->vdec->get_format = pick_d3d11;
+    j->vdec->opaque = j;
+    j->vdec->get_format = pick_format;
     // Pictures the app holds (queued to show, on screen) on top of the decoder's own references.
     j->vdec->extra_hw_frames = 10;
     r = avcodec_open2(j->vdec, vc, NULL);
     if (r < 0) { err_text(err, errlen, "the picture decoder didn't open", r); goto fail; }
+decoder_ready:
     timing(t0, "video decoder open");
     j->stream_count = j->ic->nb_streams;
     j->audio_params = calloc(j->stream_count, sizeof *j->audio_params);
@@ -485,6 +596,17 @@ static int take(Jp *j, Queue *q, int ms, AVPacket **out, int serial) {
     return got;
 }
 
+// A picture jp_copy_planes can write out: planar or two-plane YUV in memory, 8 to 16 bits, any chroma subsampling.
+static int writable(const AVFrame *f, int *wide) {
+    const AVPixFmtDescriptor *d = av_pix_fmt_desc_get(f->format);
+    if (f->format == AV_PIX_FMT_CUDA && f->hw_frames_ctx) d = av_pix_fmt_desc_get(((AVHWFramesContext *)f->hw_frames_ctx->data)->sw_format);
+    if (!d || (d->flags & (AV_PIX_FMT_FLAG_RGB | AV_PIX_FMT_FLAG_BE | AV_PIX_FMT_FLAG_PAL | AV_PIX_FMT_FLAG_BITSTREAM))) return 0;
+    if ((d->flags & AV_PIX_FMT_FLAG_HWACCEL) || d->nb_components < 3 || d->comp[0].depth < 8 || d->comp[0].depth > 16) return 0;
+    if (d->comp[0].plane != 0 || d->comp[1].plane == 0 || d->log2_chroma_w > 1 || d->log2_chroma_h > 1) return 0;
+    *wide = d->comp[0].depth > 8;
+    return 1;
+}
+
 // The next picture: 1 (fills *out), 0 (none yet), -1 (the end), -2 (decoder error).
 __declspec(dllexport) int jp_next_video(Jp *j, JpVideo *out, int ms) {
     for (int spins = 0; spins < 64; spins++) {
@@ -493,14 +615,26 @@ __declspec(dllexport) int jp_next_video(Jp *j, JpVideo *out, int ms) {
         ReleaseSRWLockShared(&j->lock);
         out->serial = serial;
         if (failed) return -2;
-        if (serial != j->vserial) { avcodec_flush_buffers(j->vdec); j->vserial = serial; }
+        if (serial != j->vserial) {
+            avcodec_flush_buffers(j->vdec); j->vserial = serial;
+            q_clear(&j->replay); q_clear(&j->redo);
+        }
         int r = avcodec_receive_frame(j->vdec, j->vframe);
         if (r == 0) {
+            if (!j->decided) { j->decided = 1; q_clear(&j->replay); }
             int64_t ts = j->vframe->best_effort_timestamp != AV_NOPTS_VALUE ? j->vframe->best_effort_timestamp : j->vframe->pts;
             double pts = ts == AV_NOPTS_VALUE ? 0.0 : ts * av_q2d(j->time_bases[j->vi]) - j->start;
-            if (j->vframe->format != AV_PIX_FMT_D3D11) { av_frame_unref(j->vframe); return -2; }
-            out->texture = j->vframe->data[0];
-            out->slice = (int)(intptr_t)j->vframe->data[1];
+            int wide = 0;
+            if (j->vframe->format == AV_PIX_FMT_D3D11) {
+                out->kind = 0;
+                out->texture = j->vframe->data[0];
+                out->slice = (int)(intptr_t)j->vframe->data[1];
+                InterlockedExchange(&j->path, 1);
+            } else if (writable(j->vframe, &wide)) {
+                out->kind = 1; out->wide = wide;
+                out->texture = NULL; out->slice = 0;
+                InterlockedExchange(&j->path, j->vframe->format == AV_PIX_FMT_CUDA ? 2 : 3);
+            } else { av_frame_unref(j->vframe); return -2; }
             out->width = j->vframe->width; out->height = j->vframe->height;
             out->pts = pts;
             {
@@ -523,13 +657,121 @@ __declspec(dllexport) int jp_next_video(Jp *j, JpVideo *out, int ms) {
         }
         if (r == AVERROR_EOF) return -1;
         if (r != AVERROR(EAGAIN)) return -2;
+        // Packets the old decoder saw first, after a switch to software.
         AVPacket *p = NULL;
-        if (!take(j, &j->vq, ms, &p, serial)) return 0;
+        if (j->redo.head) p = q_take(&j->redo);
+        else if (!take(j, &j->vq, ms, &p, serial)) return 0;
         r = avcodec_send_packet(j->vdec, p);
+        if (j->want_sw && !j->is_sw) {
+            if (open_software(j) < 0) { av_packet_free(&p); return -2; }
+            // Send it all again: the kept packets, this one, then any still waiting.
+            q_push_front(&j->redo, p);
+            if (j->replay.head) {
+                j->replay.tail->next = j->redo.head;
+                j->replay.tail = j->redo.tail;
+                j->replay.count += j->redo.count; j->replay.bytes += j->redo.bytes;
+                j->redo = j->replay;
+                memset(&j->replay, 0, sizeof j->replay);
+            }
+            continue;
+        }
+        if (r == AVERROR(EAGAIN)) { q_push_front(&j->redo, p); continue; }
+        if (!j->decided && !j->is_sw) {
+            if (j->replay.count < 600) q_put(j, &j->replay, p);
+            else { j->decided = 1; q_clear(&j->replay); }
+        }
         av_packet_free(&p);
         if (r < 0) return -2;
     }
     return 0;
+}
+
+static void keep_buffer(void *opaque, uint8_t *data) { (void)opaque; (void)data; }
+
+// Writes a kind-1 picture out as tight 4:2:0 planes at w×h (even, at most the picture's size): NV12 (y w×h bytes, uv
+// w×h/2) or, for `wide`, P010's layout (twice that, 16-bit samples in the high bits). 0 on success.
+static void write_planes(const AVFrame *f, uint8_t *y, uint8_t *uv, int w, int h, int wide) {
+    const AVPixFmtDescriptor *d = av_pix_fmt_desc_get(f->format);
+    const AVComponentDescriptor *cy = &d->comp[0], *cu = &d->comp[1], *cv = &d->comp[2];
+    int bits = cy->depth, up = wide ? 16 - bits : 0, cw = d->log2_chroma_w, ch = d->log2_chroma_h;
+    // Samples are 1 or 2 bytes (step); some formats keep them in high bits already (shift).
+    if (!wide) {
+        for (int r = 0; r < h; r++) {
+            const uint8_t *s = f->data[0] + (size_t)r * f->linesize[0];
+            uint8_t *o = y + (size_t)r * w;
+            if (cy->step == 1) memcpy(o, s, (size_t)w);
+            else for (int c = 0; c < w; c++) o[c] = s[c * cy->step + cy->offset];
+        }
+    } else {
+        for (int r = 0; r < h; r++) {
+            const uint16_t *s = (const uint16_t *)(f->data[0] + (size_t)r * f->linesize[0]) + cy->offset / 2;
+            uint16_t *o = (uint16_t *)y + (size_t)r * w;
+            int st = cy->step / 2;
+            if (cy->shift + bits == 16 && st == 1) memcpy(o, s, (size_t)w * 2);
+            else if (st == 1 && cy->shift == 0) for (int c = 0; c < w; c++) o[c] = (uint16_t)(s[c] << up);
+            else for (int c = 0; c < w; c++) o[c] = (uint16_t)((s[c * st] >> cy->shift) << up);
+        }
+    }
+    // Chroma: each 2×2 block of the picture gets the mean of the source chroma samples it covers (one for 4:2:0).
+    for (int r = 0; r < h / 2; r++) {
+        int r0 = (2 * r) >> ch, r1 = (2 * r + 1) >> ch;
+        const uint8_t *u0 = f->data[cu->plane] + (size_t)r0 * f->linesize[cu->plane], *u1 = f->data[cu->plane] + (size_t)r1 * f->linesize[cu->plane];
+        const uint8_t *v0 = f->data[cv->plane] + (size_t)r0 * f->linesize[cv->plane], *v1 = f->data[cv->plane] + (size_t)r1 * f->linesize[cv->plane];
+        if (!wide) {
+            uint8_t *o = uv + (size_t)r * w;
+            if (cw == 1 && ch == 1) {
+                for (int c = 0; c < w / 2; c++) { o[2 * c] = u0[c * cu->step + cu->offset]; o[2 * c + 1] = v0[c * cv->step + cv->offset]; }
+            } else for (int c = 0; c < w / 2; c++) {
+                int a = (2 * c) >> cw, b = (2 * c + 1) >> cw;
+                o[2 * c] = (uint8_t)((u0[a * cu->step + cu->offset] + u0[b * cu->step + cu->offset] + u1[a * cu->step + cu->offset] + u1[b * cu->step + cu->offset] + 2) >> 2);
+                o[2 * c + 1] = (uint8_t)((v0[a * cv->step + cv->offset] + v0[b * cv->step + cv->offset] + v1[a * cv->step + cv->offset] + v1[b * cv->step + cv->offset] + 2) >> 2);
+            }
+        } else {
+            uint16_t *o = (uint16_t *)uv + (size_t)r * w;
+            #define S(row, comp, i) ((((const uint16_t *)((row) + (comp)->offset))[(i) * ((comp)->step / 2)]) >> (comp)->shift)
+            if (cw == 1 && ch == 1) {
+                if (cu->plane == cv->plane && cu->step == 4 && cu->shift + bits == 16) memcpy(o, u0, (size_t)w * 2);
+                else if (cu->plane != cv->plane && cu->step == 2 && cv->step == 2 && !cu->shift && !cv->shift) {
+                    const uint16_t *u = (const uint16_t *)u0, *v = (const uint16_t *)v0;
+                    for (int c = 0; c < w / 2; c++) { o[2 * c] = (uint16_t)(u[c] << up); o[2 * c + 1] = (uint16_t)(v[c] << up); }
+                } else for (int c = 0; c < w / 2; c++) { o[2 * c] = (uint16_t)(S(u0, cu, c) << up); o[2 * c + 1] = (uint16_t)(S(v0, cv, c) << up); }
+            } else for (int c = 0; c < w / 2; c++) {
+                int a = (2 * c) >> cw, b = (2 * c + 1) >> cw;
+                o[2 * c] = (uint16_t)(((S(u0, cu, a) + S(u0, cu, b) + S(u1, cu, a) + S(u1, cu, b) + 2) >> 2) << up);
+                o[2 * c + 1] = (uint16_t)(((S(v0, cv, a) + S(v0, cv, b) + S(v1, cv, a) + S(v1, cv, b) + 2) >> 2) << up);
+            }
+            #undef S
+        }
+    }
+}
+
+__declspec(dllexport) int jp_copy_planes(void *frame, uint8_t *y, uint8_t *uv, int w, int h, int wide) {
+    AVFrame *f = (AVFrame *)frame;
+    if (f->format != AV_PIX_FMT_CUDA) { write_planes(f, y, uv, w, h, wide); return 0; }
+    AVFrame *t = av_frame_alloc();
+    if (!t) return -1;
+    enum AVPixelFormat sw = ((AVHWFramesContext *)f->hw_frames_ctx->data)->sw_format;
+    int r;
+    // NVDEC's NV12/P010/P016 is already the layout Rust wants: copy straight into its buffers.
+    if ((sw == AV_PIX_FMT_NV12 || sw == AV_PIX_FMT_P010 || sw == AV_PIX_FMT_P016) && f->width == w && f->height == h) {
+        int bpc = sw == AV_PIX_FMT_NV12 ? 1 : 2;
+        t->format = sw; t->width = w; t->height = h;
+        t->data[0] = y; t->linesize[0] = w * bpc;
+        t->data[1] = uv; t->linesize[1] = w * bpc;
+        t->buf[0] = av_buffer_create(y, (size_t)w * h * bpc, keep_buffer, NULL, 0);
+        r = t->buf[0] ? av_hwframe_transfer_data(t, f, 0) : -1;
+    } else {
+        r = av_hwframe_transfer_data(t, f, 0);
+        if (r >= 0) write_planes(t, y, uv, w, h, wide);
+    }
+    av_frame_free(&t);
+    return r < 0 ? -1 : 0;
+}
+
+// How pictures are being decoded: 0 not yet, 1 D3D11VA, 2 NVDEC, 3 software (*threads).
+__declspec(dllexport) int jp_decoder(Jp *j, int *threads) {
+    *threads = (int)j->threads;
+    return (int)j->path;
 }
 
 __declspec(dllexport) void jp_release_video(void *frame) {

@@ -1,17 +1,18 @@
 //! The player's engine on Windows: FFmpeg (native/jp.c) reads the file straight from its URL and decodes the picture
-//! on the GPU and the sound to 48 kHz stereo; this module keeps the clock, hands each picture to Rune as it falls due
-//! (`D3d11FrameBridge` copies the decoder's texture slice into a shared texture on the GPU) and plays the
-//! sound through Rune's audio output, whose heard-sample count is the clock.
+//! (on the GPU where it can) and the sound to 48 kHz stereo; this module keeps the clock, hands each picture to Rune as
+//! it falls due and plays the sound through Rune's audio output, whose heard-sample count is the clock. A D3D11VA
+//! picture stays on the GPU (`D3d11FrameBridge` copies the decoder's texture slice into a shared texture); one from
+//! NVDEC or the software decoder reaches Rune as NV12 or P010 planes in reused buffers (`Planes`).
 
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use rune::native_surface::windows::{D3d11FrameBridge, adapter_luid};
+use rune::native_surface::windows::{D3d11FrameBridge, SharedTexture, adapter_luid};
 // Rune takes its own COM wrappers; ours come from the `windows` crate. Both are the same raw COM pointers.
 use rune::gpu::win_com::{DxWrapper, ID3D11Device as RuneDevice, ID3D11DeviceContext as RuneContext, ID3D11Texture2D as RuneTexture};
-use rune::native_surface::{ColorInfo, Matrix, Transfer};
+use rune::native_surface::{ByteFrame, ColorInfo, Format, Matrix, PlaneRecycler, Transfer};
 use rune::{AudioOutput, AudioOutputSpec, NativeSurface, SampleFormat, Waker};
 use windows::Win32::Foundation::{HMODULE, LUID};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1};
@@ -48,6 +49,9 @@ struct JpVideo {
     matrix: c_int,
     full_range: c_int,
     peak_nits: f32,
+    /// 0: `texture`/`slice` is a D3D11 picture. 1: planes for `jp_copy_planes` (NV12, or P010's layout when `wide`).
+    kind: c_int,
+    wide: c_int,
 }
 
 #[repr(C)]
@@ -77,6 +81,8 @@ unsafe extern "C" {
     fn jp_open(url: *const c_char, at: f64, device: *mut c_void, cancel: extern "C" fn(*mut c_void) -> c_int, token: *mut c_void, info: *mut JpInfo, err: *mut c_char, errlen: c_int) -> *mut c_void;
     fn jp_next_video(j: *mut c_void, out: *mut JpVideo, ms: c_int) -> c_int;
     fn jp_release_video(frame: *mut c_void);
+    fn jp_copy_planes(frame: *mut c_void, y: *mut u8, uv: *mut u8, width: c_int, height: c_int, wide: c_int) -> c_int;
+    fn jp_decoder(j: *mut c_void, threads: *mut c_int) -> c_int;
     fn jp_next_audio(j: *mut c_void, data: *mut *const f32, pts: *mut f64, serial: *mut c_int, ms: c_int) -> c_int;
     fn jp_select_subtitle(j: *mut c_void, index: c_int);
     fn jp_subtitle_at(j: *mut c_void, at: f64, out: *mut Cue) -> c_int;
@@ -343,7 +349,15 @@ impl Video {
         out.push(("Dynamic range", if hdr && peak > 0.0 { format!("{range} · {peak:.0} nits → SDR") } else { range.to_string() }));
         if let Some(t) = s.tracks.iter().find(|t| t.kind == 1 && t.index == track) { out.push(("Audio", t.label.clone())); }
         if i.bit_rate > 0 { out.push(("File bitrate", format!("{:.1} Mb/s", i.bit_rate as f64 / 1e6))); }
-        out.push(("Decoder", "FFmpeg · D3D11".into()));
+        let mut threads = 0;
+        let decoder = match unsafe { jp_decoder(s.j, &mut threads) } {
+            1 => "FFmpeg · D3D11VA (GPU)".to_string(),
+            2 => "FFmpeg · NVDEC (GPU, copied back)".to_string(),
+            3 if threads > 0 => format!("FFmpeg · software, {threads} threads"),
+            3 => "FFmpeg · software".to_string(),
+            _ => "FFmpeg".to_string(),
+        };
+        out.push(("Decoder", decoder));
         out
     }
 
@@ -539,6 +553,38 @@ fn color(transfer: i32, primaries: i32, matrix: i32, height: i32) -> ColorInfo {
     ColorInfo { matrix, transfer, gamut }
 }
 
+/// Plane buffers Rune hands back once it has uploaded a picture, so a 4K picture (24 MB at 16 bits) isn't a fresh
+/// allocation each time.
+#[derive(Default)]
+struct Planes(Mutex<Vec<[Vec<u8>; 2]>>);
+
+impl PlaneRecycler for Planes {
+    fn recycle(&self, planes: [Vec<u8>; 2]) {
+        let mut free = self.0.lock().unwrap();
+        if free.len() < 4 { free.push(planes); }
+    }
+}
+
+impl Planes {
+    /// Writes a kind-1 picture into tight planes of `width`×`height` (even). None if FFmpeg couldn't.
+    fn fill(&self, v: &JpVideo, width: u32, height: u32) -> Option<[Vec<u8>; 2]> {
+        let bpc = if v.wide != 0 { 2 } else { 1 };
+        let sizes = [width as usize * height as usize * bpc, width as usize * (height as usize / 2) * bpc];
+        let mut planes = self.0.lock().unwrap().pop().unwrap_or_default();
+        for (plane, size) in planes.iter_mut().zip(sizes) {
+            plane.clear();
+            plane.reserve_exact(size);
+        }
+        // SAFETY: both planes have room for the sizes jp_copy_planes writes; it writes every byte or fails.
+        let ok = unsafe { jp_copy_planes(v.frame, planes[0].as_mut_ptr(), planes[1].as_mut_ptr(), width as c_int, height as c_int, v.wide) } == 0;
+        if !ok { self.recycle(planes); return None; }
+        for (plane, size) in planes.iter_mut().zip(sizes) { unsafe { plane.set_len(size) }; }
+        Some(planes)
+    }
+}
+
+enum Picture { Shared(SharedTexture), Bytes(ByteFrame) }
+
 fn video_loop(s: &Shared, mut bridge: D3d11FrameBridge, context: ID3D11DeviceContext, _device: ID3D11Device) {
     let raw_context = context.as_raw();
     // SAFETY: `context` outlives this loop.
@@ -546,6 +592,7 @@ fn video_loop(s: &Shared, mut bridge: D3d11FrameBridge, context: ID3D11DeviceCon
     let mut said = None;
     let mut pending: Option<JpVideo> = None;
     let mut id = 0u64;
+    let planes = Arc::new(Planes::default());
     let release = |v: JpVideo| unsafe { jp_release_video(v.frame) };
     while !s.quit.load(Ordering::Relaxed) {
         if pending.is_none() {
@@ -588,15 +635,22 @@ fn video_loop(s: &Shared, mut bridge: D3d11FrameBridge, context: ID3D11DeviceCon
             if delay < -0.06 { s.dropped_frames.fetch_add(1, Ordering::Relaxed); release(v); continue; }
         }
         drop(c);
-        // The cloned AVFrame owns this texture through the GPU copy.
-        let tex = unsafe { RuneTexture::from_raw_borrowed(&v.texture) };
-        let crop = [0, 0, (v.width as u32) & !1, (v.height as u32) & !1];
-        let frame = tex.map(|tex| bridge.import_slice_rect(rune_context, tex, v.slice as u32, crop));
+        let (width, height) = ((v.width as u32) & !1, (v.height as u32) & !1);
         let (pts, serial) = (v.pts, v.serial);
         // The colour tags live on the pictures: many files leave the container's empty (an HDR10 MKV said
         // "unspecified" there, and showed its raw PQ signal as SDR, grey and flat).
         let color = color(v.transfer, v.primaries, v.matrix, v.height);
         let (full, peak) = (v.full_range != 0, v.peak_nits);
+        let frame = if v.kind == 0 {
+            // The cloned AVFrame owns this texture through the GPU copy.
+            let tex = unsafe { RuneTexture::from_raw_borrowed(&v.texture) };
+            tex.map(|tex| bridge.import_slice_rect(rune_context, tex, v.slice as u32, [0, 0, width, height]).map(Picture::Shared))
+        } else {
+            // 12-bit arrives as 16-bit samples in the high bits, the same layout and values as P010, so Rune's
+            // P010 path shows it exactly.
+            let format = match (v.wide != 0, full) { (true, true) => Format::P010Full, (true, false) => Format::P010Video, (false, true) => Format::Nv12Full, (false, false) => Format::Nv12Video };
+            Some(planes.fill(&v, width, height).map(|p| Picture::Bytes(ByteFrame::new(width, height, format, color, p))).ok_or_else(|| "couldn't copy the decoded picture".to_string()))
+        };
         if said != Some((color, full)) {
             said = Some((color, full));
             { let mut c = s.clock.lock().unwrap(); c.hdr = matches!(color.transfer, Transfer::Pq | Transfer::Hlg); c.tags = (v.transfer, v.primaries, v.matrix, peak); }
@@ -606,14 +660,20 @@ fn video_loop(s: &Shared, mut bridge: D3d11FrameBridge, context: ID3D11DeviceCon
         if s.clock.lock().unwrap().serial != serial || s.quit.load(Ordering::Acquire) { continue; }
         let frame = match frame {
             Some(Ok(frame)) => frame,
-            Some(Err(e)) => { s.fail(&format!("D3D11 picture import failed: {e}")); return; }
+            Some(Err(e)) => { s.fail(&format!("picture hand-off failed: {e}")); return; }
             None => { s.fail("missing decoder texture"); return; }
         };
         id += 1;
         s.shown_frames.fetch_add(1, Ordering::Relaxed);
         // Never hand a picture to Rune while holding the clock: the UI reads the clock every frame, and a hand-off
         // that waits on the UI thread would stop both (the player and the whole window froze).
-        if s.surface.push_shared({ let f = frame.with_color(color).with_full_range(full); if peak > 0.0 { f.with_hdr_peak_nits(peak) } else { f } }, id).is_err() {
+        let pushed = match frame {
+            Picture::Shared(frame) => s.surface.push_shared({ let f = frame.with_color(color).with_full_range(full); if peak > 0.0 { f.with_hdr_peak_nits(peak) } else { f } }, id),
+            // Rune takes a peak or a recycler, not both: HDR pictures with a known peak allocate their planes.
+            Picture::Bytes(frame) if peak > 0.0 => s.surface.push_bytes_with_peak_nits(frame, id, peak),
+            Picture::Bytes(frame) => s.surface.push_bytes_with_recycler(frame, id, planes.clone()),
+        };
+        if pushed.is_err() {
             s.fail("couldn't show the picture");
             return;
         }
