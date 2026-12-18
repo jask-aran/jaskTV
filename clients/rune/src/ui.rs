@@ -1435,7 +1435,8 @@ fn player_circle(i: &'static rune::Icon, help: &str, size: f32) -> El {
 fn player(s: &State, p: &Play, w: f32, h: f32) -> El {
     let (t, dur) = (p.time(), p.duration);
     let playing = p.playing();
-    let shown = p.controls_shown(s.clock, playing);
+    // Picture in picture is a small window with no controls of its own.
+    let shown = p.controls_shown(s.clock, playing) && (w >= 400.0 || h >= 300.0);
     let fit = if p.fill { SurfaceFit::Fill } else { SurfaceFit::Fit };
     let mut root = el().key("player").w_full().h_full().fill(Color::BLACK).tv_scope()
         .on_pointer_move(|s: &mut State, _| { if let Some(p) = &mut s.play { p.shown_until = s.clock + 3.0; } });
@@ -1823,6 +1824,9 @@ fn settings_page(s: &State, w: f32) -> El {
             #[cfg(engine)]
             setting("Play next episode automatically", None,
                 toggle("autoplay", p.autoplay, |s, tx| s.set_prefs(|p| p.autoplay = !p.autoplay, tx))),
+            #[cfg(target_os = "android")]
+            setting("Match frame rate", Some("On a TV, switch the screen's refresh rate to suit what's playing"),
+                toggle("match-fps", p.match_frame_rate, |s, tx| s.set_prefs(|p| p.match_frame_rate = !p.match_frame_rate, tx))),
             #[cfg(engine)]
             setting("Audio language", None,
                 segmented("audio-language", &["File's default", "English", "Original"], p.audio_language as usize,

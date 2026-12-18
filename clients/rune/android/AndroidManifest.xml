@@ -36,6 +36,8 @@
             android:exported="true"
             android:screenOrientation="fullUser"
             android:windowSoftInputMode="adjustNothing"
+            android:supportsPictureInPicture="true"
+            android:resizeableActivity="true"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|uiMode|keyboard|keyboardHidden|navigation|density|fontScale|locale|layoutDirection">
             <meta-data
                 android:name="dev.rune.lib_name"

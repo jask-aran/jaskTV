@@ -218,6 +218,8 @@ struct Shared {
     /// Free picture buffers: Rune hands each back (on_release) once it has finished sampling it.
     slots: (Mutex<SlotState>, Condvar),
     shown: AtomicU64,
+    /// Settings: ask a TV for a refresh rate to suit this file.
+    match_fps: AtomicBool,
 }
 
 #[derive(Default)]
@@ -322,8 +324,10 @@ fn start_mpv(surface: NativeSurface, waker: Option<Waker>) -> Result<Arc<Shared>
         update: (Mutex::new(false), Condvar::new()),
         slots: (Mutex::new(SlotState::default()), Condvar::new()),
         shown: AtomicU64::new(0),
+        match_fps: AtomicBool::new(false),
     });
     let owner = Arc::new(Owner(s.clone()));
+    *CURRENT.lock().unwrap() = Arc::downgrade(&owner);
     for (id, name, format) in OBSERVED {
         let n = CString::new(*name).unwrap();
         unsafe { (lib.mpv_observe_property)(h.0, *id, n.as_ptr(), *format) };
@@ -340,7 +344,7 @@ fn start_mpv(surface: NativeSurface, waker: Option<Waker>) -> Result<Arc<Shared>
     }
     {
         let s2 = s.clone();
-        std::thread::Builder::new().name("mpv-events".into()).spawn(move || { event_thread(&s2); drop(owner); }).map_err(|e| e.to_string())?;
+        std::thread::Builder::new().name("mpv-events".into()).spawn(move || { event_thread(&s2, &owner); drop(owner); }).map_err(|e| e.to_string())?;
     }
     Ok(s)
 }
@@ -348,6 +352,7 @@ fn start_mpv(surface: NativeSurface, waker: Option<Waker>) -> Result<Arc<Shared>
 /// Per-file choices: where to start, the volume, and the track preferences from Settings.
 fn configure_for_file(s: &Shared, prefs: &crate::prefs::Prefs, start: f64, volume: f32) {
     let (l, h) = (s.lib, s.h);
+    s.match_fps.store(prefs.match_frame_rate, Ordering::Relaxed);
     h.set_async(l, "start", &format!("{start:.3}"));
     h.set_async(l, "volume", &format!("{:.0}", volume * 100.0));
     // Settings: audio 0 file's default, 1 English, 2 original (left to the file's default: mpv can't tell which
@@ -377,7 +382,7 @@ const OBSERVED: &[(u64, &str, c_int)] = &[
     (14, "audio-codec-name", MPV_FORMAT_STRING),
 ];
 
-fn event_thread(s: &Shared) {
+fn event_thread(s: &Shared, owner: &Arc<Owner>) {
     let (l, h) = (s.lib, s.h);
     let mut polled = std::time::Instant::now();
     while !s.quit.load(Ordering::Acquire) {
@@ -421,7 +426,13 @@ fn event_thread(s: &Shared) {
                     s.st.lock().unwrap().failed = Some(format!("Couldn't play this ({why})"));
                 }
             }
-            MPV_EVENT_FILE_LOADED | MPV_EVENT_PLAYBACK_RESTART => {}
+            MPV_EVENT_FILE_LOADED => {
+                if s.match_fps.load(Ordering::Relaxed) {
+                    let owner = owner.clone();
+                    let _ = std::thread::Builder::new().name("mpv-fps".into()).spawn(move || match_frame_rate(&owner.0));
+                }
+            }
+            MPV_EVENT_PLAYBACK_RESTART => {}
             _ => changed = false,
         }
         // Read-ahead and frame counts for the stats panel (not observable properties), twice a second.
@@ -439,6 +450,45 @@ fn event_thread(s: &Shared) {
         }
         if changed { s.wake(); }
     }
+}
+
+/// The player now open, for pausing it when the app goes to the background.
+static CURRENT: Mutex<std::sync::Weak<Owner>> = Mutex::new(std::sync::Weak::new());
+
+/// Pauses whatever is playing (the app stopped: home, screen off, picture in picture closed).
+pub fn pause_now() {
+    let Some(o) = CURRENT.lock().unwrap().upgrade() else { return };
+    if !o.0.quit.load(Ordering::Acquire) { o.0.h.set_async(o.0.lib, "pause", "yes"); }
+}
+
+/// The frame rate a file declares, else the one mpv measures, snapped to a standard rate (as the old app does).
+fn snap_fps(f: f64) -> Option<f32> {
+    const RATES: [f64; 10] = [23.976, 24.0, 25.0, 29.97, 30.0, 47.952, 48.0, 50.0, 59.94, 60.0];
+    let best = RATES.iter().copied().min_by(|a, b| (a - f).abs().total_cmp(&(b - f).abs()))?;
+    ((best - f).abs() / best < 0.015).then_some(best as f32)
+}
+
+/// Frame-rate matching on a TV: once the rate is known, ask for a display mode that suits it. Switching blanks the
+/// TV for a moment, so playback holds while it re-syncs and starts again from where it was.
+fn match_frame_rate(s: &Shared) {
+    let (l, h) = (s.lib, s.h);
+    let mut fps = None;
+    for _ in 0..40 {
+        if s.quit.load(Ordering::Acquire) { return; }
+        let f = h.get_f64(l, "container-fps").filter(|f| *f > 0.0).or_else(|| h.get_f64(l, "estimated-vf-fps").filter(|f| *f > 0.0));
+        if let Some(f) = f { fps = snap_fps(f); break; }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let Some(fps) = fps else { return };
+    if s.quit.load(Ordering::Acquire) || !crate::android::match_frame_rate(fps) { return; }
+    let was_paused = s.st.lock().unwrap().paused;
+    let at = h.get_f64(l, "time-pos");
+    h.set_async(l, "pause", "yes");
+    // The TV re-syncs its HDMI input after the switch; anything played before then is lost.
+    std::thread::sleep(Duration::from_millis(2500));
+    if s.quit.load(Ordering::Acquire) { return; }
+    if let Some(at) = at { h.command_async(l, &["seek", &format!("{at:.3}"), "absolute"]); }
+    if !was_paused { h.set_async(l, "pause", "no"); }
 }
 
 fn read_tracks(s: &Shared) -> Arc<[Track]> {

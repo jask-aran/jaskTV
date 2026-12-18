@@ -18,10 +18,12 @@ pub struct Prefs {
     pub audio_language: u8,
     /// Off, English, English for non-English audio.
     pub subtitles: u8,
+    /// On a TV, switch the display's refresh rate to suit what's playing.
+    pub match_frame_rate: bool,
 }
 
 impl Default for Prefs {
-    fn default() -> Self { Prefs { size: 0, glass: 1, background: 0, reduce_motion: false, autoplay: true, audio_language: 0, subtitles: 0 } }
+    fn default() -> Self { Prefs { size: 0, glass: 1, background: 0, reduce_motion: false, autoplay: true, audio_language: 0, subtitles: 0, match_frame_rate: true } }
 }
 
 #[cfg(target_os = "android")]

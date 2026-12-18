@@ -30,6 +30,7 @@ const CALL_OBJECT_METHOD_A: usize = 36;
 const CALL_VOID_METHOD_A: usize = 63;
 const GET_STATIC_METHOD_ID: usize = 113;
 const CALL_STATIC_OBJECT_METHOD_A: usize = 116;
+const CALL_STATIC_BOOLEAN_METHOD_A: usize = 119;
 const CALL_STATIC_VOID_METHOD_A: usize = 143;
 const NEW_STRING_UTF: usize = 167;
 const EXCEPTION_CHECK: usize = 228;
@@ -43,7 +44,7 @@ type Obj = *mut c_void;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-union JValue { l: Obj, z: u8, _j: i64 }
+union JValue { l: Obj, z: u8, f: f32, _j: i64 }
 
 struct Jni(Env);
 
@@ -94,6 +95,31 @@ impl Jni {
             self.check(&name.to_string_lossy())
         }
     }
+    unsafe fn static_method(&self, class: Obj, name: &CStr, sig: &CStr) -> Result<*mut c_void, String> {
+        unsafe {
+            let get: unsafe extern "C" fn(Env, Obj, *const c_char, *const c_char) -> *mut c_void = self.slot(GET_STATIC_METHOD_ID);
+            let id = get(self.0, class, name.as_ptr(), sig.as_ptr());
+            self.check(&name.to_string_lossy())?;
+            Ok(id)
+        }
+    }
+    unsafe fn call_static_void(&self, class: Obj, name: &CStr, sig: &CStr, args: &[JValue]) -> Result<(), String> {
+        unsafe {
+            let id = self.static_method(class, name, sig)?;
+            let call: unsafe extern "C" fn(Env, Obj, *mut c_void, *const JValue) = self.slot(CALL_STATIC_VOID_METHOD_A);
+            call(self.0, class, id, args.as_ptr());
+            self.check(&name.to_string_lossy())
+        }
+    }
+    unsafe fn call_static_bool(&self, class: Obj, name: &CStr, sig: &CStr, args: &[JValue]) -> Result<bool, String> {
+        unsafe {
+            let id = self.static_method(class, name, sig)?;
+            let call: unsafe extern "C" fn(Env, Obj, *mut c_void, *const JValue) -> u8 = self.slot(CALL_STATIC_BOOLEAN_METHOD_A);
+            let out = call(self.0, class, id, args.as_ptr());
+            self.check(&name.to_string_lossy())?;
+            Ok(out != 0)
+        }
+    }
     unsafe fn drop_local(&self, obj: Obj) {
         if obj.is_null() { return; }
         unsafe { let f: unsafe extern "C" fn(Env, Obj) = self.slot(DELETE_LOCAL_REF); f(self.0, obj) }
@@ -137,47 +163,59 @@ unsafe fn multicast_lock(vm: *mut c_void) -> Result<(), String> {
     }
 }
 
-/// Tells JaskActivity whether the player is up, so a phone turns on its side to play and back upright after. Only
-/// calls Java when it changes, from a short-lived thread of its own (attached and detached around the call).
+/// Tells JaskActivity whether the player is up, so a phone turns on its side to play and back upright after (and may
+/// go to picture in picture). Only calls Java when it changes, from a short-lived thread of its own.
 pub(crate) fn set_playing(on: bool) {
     use std::sync::atomic::AtomicU8;
     static LAST: AtomicU8 = AtomicU8::new(2);
     if LAST.swap(on as u8, Ordering::AcqRel) == on as u8 { return; }
-    let vm = java_vm() as usize;
-    if vm == 0 { return; }
     std::thread::spawn(move || {
-        // SAFETY: `vm` is the process JavaVM kept by JNI_OnLoad; this thread attaches itself for the call.
-        if let Err(e) = unsafe { tell_activity(vm as *mut c_void, on) } { eprintln!("jasktv: rotation not changed ({e})"); }
+        let r = with_activity(|j, class| unsafe { j.call_static_void(class, c"setPlaying", c"(Z)V", &[JValue { z: on as u8 }]) });
+        if let Err(e) = r { eprintln!("jasktv: rotation not changed ({e})"); }
     });
 }
 
-unsafe fn tell_activity(vm: *mut c_void, on: bool) -> Result<(), String> {
+/// Asks a TV for a refresh rate that is a whole multiple of `fps` (0 gives the choice back). True when the display
+/// is switching, so the caller can hold the picture while the TV re-syncs. Blocks briefly; call off the UI thread.
+pub(crate) fn match_frame_rate(fps: f32) -> bool {
+    with_activity(|j, class| unsafe { j.call_static_bool(class, c"matchFrameRate", c"(F)Z", &[JValue { f: fps }]) })
+        .unwrap_or_else(|e| { eprintln!("jasktv: frame rate not matched ({e})"); false })
+}
+
+/// Called by JaskActivity when it stops (home, screen off, picture in picture closed): pauses the player.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_jasktv_rune_JaskActivityKt_nativeStopped(_env: *mut c_void, _class: *mut c_void) {
+    crate::mpv::pause_now();
+}
+
+/// Runs `f` with JaskActivity's class on this thread, attaching it to the JavaVM for the call when it isn't already.
+fn with_activity<T>(f: impl FnOnce(&Jni, Obj) -> Result<T, String>) -> Result<T, String> {
+    let vm = java_vm() as *mut *const *const c_void;
+    if vm.is_null() { return Err("no JavaVM".into()); }
     unsafe {
-        let vm = vm as *mut *const *const c_void;
+        let get_env: unsafe extern "C" fn(*mut *const *const c_void, *mut Env, c_int) -> c_int =
+            std::mem::transmute_copy::<*const c_void, _>(&*(*vm).add(VM_GET_ENV));
         let attach: unsafe extern "C" fn(*mut *const *const c_void, *mut Env, *mut c_void) -> c_int =
             std::mem::transmute_copy::<*const c_void, _>(&*(*vm).add(VM_ATTACH));
         let detach: unsafe extern "C" fn(*mut *const *const c_void) -> c_int =
             std::mem::transmute_copy::<*const c_void, _>(&*(*vm).add(VM_DETACH));
         let mut env: Env = std::ptr::null_mut();
-        if attach(vm, &mut env, std::ptr::null_mut()) != 0 || env.is_null() { return Err("could not attach".into()); }
+        let attached = get_env(vm, &mut env, JNI_VERSION_1_6) == 0 && !env.is_null();
+        if !attached && (attach(vm, &mut env, std::ptr::null_mut()) != 0 || env.is_null()) { return Err("could not attach".into()); }
         let out = (|| {
             let j = Jni(env);
             let app = current_application(&j)?;
             // An attached native thread sees only the system classes, so the app's own class comes from its loader.
             let loader = j.call_object(app, c"getClassLoader", c"()Ljava/lang/ClassLoader;", &[])?;
             let name = j.string(c"app.jasktv.rune.JaskActivity");
-            let class = j.call_object(loader, c"loadClass", c"(Ljava/lang/String;)Ljava/lang/Class;", &[JValue { l: name }])?;
+            let class = j.call_object(loader, c"loadClass", c"(Ljava/lang/String;)Ljava/lang/Class;", &[JValue { l: name }]);
             j.drop_local(name);
-            let get_static: unsafe extern "C" fn(Env, Obj, *const c_char, *const c_char) -> *mut c_void = j.slot(GET_STATIC_METHOD_ID);
-            let id = get_static(env, class, c"setPlaying".as_ptr(), c"(Z)V".as_ptr());
-            j.check("setPlaying")?;
-            let call: unsafe extern "C" fn(Env, Obj, *mut c_void, *const JValue) = j.slot(CALL_STATIC_VOID_METHOD_A);
-            call(env, class, id, [JValue { z: on as u8 }].as_ptr());
-            j.check("setPlaying()")?;
+            let class = class?;
+            let r = f(&j, class);
             for o in [class, loader, app] { j.drop_local(o); }
-            Ok(())
+            r
         })();
-        detach(vm);
+        if !attached { detach(vm); }
         out
     }
 }
