@@ -247,7 +247,10 @@ impl Video {
 
     /// Why it can't play (FFmpeg couldn't open the file), for falling back to the server's stream.
     pub fn failed(&self) -> Option<String> {
-        self.opening_error.lock().unwrap().clone().or_else(|| self.get().and_then(|s| s.error.lock().unwrap().clone()))
+        // push_shared queues a frame. DX12 imports it later, on the renderer thread.
+        self.opening_error.lock().unwrap().clone()
+            .or_else(|| self.get().and_then(|s| s.error.lock().unwrap().clone()))
+            .or_else(|| self.surface.last_error().map(|e| format!("picture import failed: {e}")))
     }
 
     pub fn loading(&self) -> bool {
@@ -574,7 +577,11 @@ fn video_loop(s: &Shared, mut bridge: D3d11FrameBridge, context: ID3D11DeviceCon
         }
         release(v);
         if s.clock.lock().unwrap().serial != serial || s.quit.load(Ordering::Acquire) { continue; }
-        let Some(Ok(frame)) = frame else { s.fail("couldn't import the picture"); return };
+        let frame = match frame {
+            Some(Ok(frame)) => frame,
+            Some(Err(e)) => { s.fail(&format!("D3D11 picture import failed: {e}")); return; }
+            None => { s.fail("missing decoder texture"); return; }
+        };
         id += 1;
         s.shown_frames.fetch_add(1, Ordering::Relaxed);
         // Never hand a picture to Rune while holding the clock: the UI reads the clock every frame, and a hand-off
