@@ -570,7 +570,8 @@ impl Api {
         core.link.remember_position(&full, record.clone());
         // Written to the account off the request: a slow account server mustn't hold the player.
         let link = core.link.clone();
-        std::thread::spawn(move || { if let Err(e) = link.put_record("wp", &full, record) { eprintln!("api: position not synced: {e}"); } });
+        let lan = core.lan.clone();
+        std::thread::spawn(move || { if let Err(e) = link.put_and_share("wp", &full, record, |r| lan.share(r)) { eprintln!("api: position not synced: {e}"); } });
         Ok(())
     }
 

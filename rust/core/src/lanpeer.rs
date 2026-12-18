@@ -58,10 +58,20 @@ impl LanPeer {
 
     /// Sends a remote command (the app's RemoteCommand: key, playPause, seek, volume, cast …) to a linked device.
     pub fn command(&self, device: &str, command: Value) -> bool {
+        self.send_to(device, json!({"to": device, "command": command}))
+    }
+
+    pub fn share(&self, record: &jasktv_engine::records::WireRecord) {
+        for id in self.linked() { self.send_to(&id, json!({"records":[record]})); }
+    }
+
+    fn send_to(&self, device: &str, mut f: Value) -> bool {
         if !self.allowed(device) { return false; }
         let Some((me, key)) = self.link.identity() else { return false };
         let Some((out, theirs)) = self.writers.lock().unwrap().get(device).cloned() else { return false };
-        let f = json!({ "from": me, "at": now(), "sid": theirs, "to": device, "command": command });
+        f["from"] = json!(me);
+        f["at"] = json!(now());
+        f["sid"] = json!(theirs);
         let line = crypto::seal(&key, "lan", "frame", &f.to_string());
         let mut o = out.lock().unwrap();
         o.write_all(line.as_bytes()).and_then(|_| o.write_all(b"\n")).is_ok()
@@ -342,6 +352,9 @@ impl LanPeer {
             if let Some(t) = f["pong"].as_i64() {
                 let elapsed = now().saturating_sub(t);
                 if (0..20_000).contains(&elapsed) { self.rtt.lock().unwrap().insert(device.clone(), elapsed); }
+            }
+            if self.link.in_app() {
+                if let Some(records) = f["records"].as_array() { self.link.receive_records(key, records); }
             }
             if f["presence"]["device"] == device {
                 let mut p = f["presence"].clone();
