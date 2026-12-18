@@ -962,7 +962,7 @@ fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             _ => return false,
         }
     }
-    if s.dest == Dest::Live && matches!(&ev.key, Key::Escape) && s.live.close_picker() { return true; }
+    if s.dest == Dest::Live && matches!(&ev.key, Key::Escape) && (s.live.close_picker() || (s.open.is_empty() && s.live.leave_guide())) { return true; }
     // Leave Escape, focus and activation to Rune's modal before the page shortcuts see them.
     if s.open.last().is_some_and(|o| o.sources.is_some()) { return false; }
     let ctrl = ev.mods.ctrl || ev.mods.cmd;
