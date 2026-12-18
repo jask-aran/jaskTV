@@ -889,9 +889,16 @@ fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.play.is_none() { s.stir(tx); }
     if s.play.is_some() {
         let p = s.play.as_mut().unwrap();
+        // On a TV remote, arrows and OK seek and pause while the controls are hidden, then move between and press them.
+        #[cfg(target_os = "android")]
+        let hidden = !p.controls_shown(s.clock, p.playing());
         p.shown_until = s.clock + 3.0;
         let t = p.time();
+        #[cfg(target_os = "android")]
+        if !hidden && matches!(&ev.key, Key::Left | Key::Right | Key::Enter) { return false; }
         match &ev.key {
+            #[cfg(target_os = "android")]
+            Key::Enter => { p.toggle(); tx.focus("pause", true); return true; }
             // A TV remote has its own volume keys: there Up and Down move between the player's buttons.
             #[cfg(not(target_os = "android"))]
             Key::Up => { p.adjust_volume(Some(0.05)); return true; }

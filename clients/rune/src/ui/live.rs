@@ -327,7 +327,7 @@ fn picker(g: &Guide, h: f32) -> El {
                     .hover_fill(white(0.12))
                     .cursor(Cursor::Pointer)
                     .child(label(name, 14.0, 500.0, Color::WHITE).truncate())
-                    .on_press(move |s: &mut State, tx: &mut Tx| {
+                    .tv().on_press(move |s: &mut State, tx: &mut Tx| {
                         if group {
                             select_group(s, i, tx);
                         } else {
@@ -376,7 +376,7 @@ fn station_row(s: &State, i: usize, width: f32) -> El {
         .pl(10.0)
         .cursor(Cursor::Pointer)
         .help(details)
-        .on_press(move |s: &mut State| s.tune(i));
+        .tv().on_press(move |s: &mut State| s.tune(i));
     if let Some(img) = ch.logo.as_ref().and_then(|url| s.images.get(&s.handle, url)) {
         station = station.child(el().size(38.0, 38.0).pixels_fit(img.pixels(), SurfaceFit::Fit));
     }
@@ -398,7 +398,7 @@ fn station_row(s: &State, i: usize, width: f32) -> El {
             500.0,
             white(if ch.favourite { 1.0 } else { 0.55 }),
         ))
-        .on_press(move |s: &mut State| s.favourite(i));
+        .tv().on_press(move |s: &mut State| s.favourite(i));
     let tile = row()
         .size(TILE - 6.0, ROW - 6.0)
         .radius(11.0)
@@ -449,7 +449,7 @@ fn station_row(s: &State, i: usize, width: f32) -> El {
                     .cursor(Cursor::Pointer)
                     .hover_fill(white(0.26))
                     .border(1.0, white(0.33))
-                    .on_press(move |s: &mut State| s.tune(i));
+                    .tv().on_press(move |s: &mut State| s.tune(i));
             }
             line = line.child(block);
         }
@@ -472,7 +472,7 @@ fn station_row(s: &State, i: usize, width: f32) -> El {
                 .gap(12.0)
                 .cursor(Cursor::Pointer)
                 .help("Watch live")
-                .on_press(move |s: &mut State| s.tune(i))
+                .tv().on_press(move |s: &mut State| s.tune(i))
                 .child(label(&ch.name, 14.0, 500.0, white(0.85)).truncate().shrink())
                 .child(label(status, 12.0, 400.0, white(0.5))),
         );
@@ -494,7 +494,7 @@ pub(super) fn page(s: &State, w: f32, h: f32) -> El {
         .child(
             chip(&format!("{}  ▾", g.group.title()))
                 .max_w(218.0)
-                .on_press(|s: &mut State| s.live.picker = Some(Picker::Group)),
+                .tv().on_press(|s: &mut State| s.live.picker = Some(Picker::Group)),
         )
         .child(
             label(format!("{} channels", g.rows.len()), 13.0, 500.0, white(0.65))
@@ -506,7 +506,7 @@ pub(super) fn page(s: &State, w: f32, h: f32) -> El {
         controls = controls.child(label("Guide", 14.0, 600.0, white(0.8)).pr(10.0));
     }
     for (name, delta) in [("‹", -span), ("Now", 0), ("›", span)] {
-        controls = controls.child(chip(name).on_press(move |s: &mut State, tx: &mut Tx| {
+        controls = controls.child(chip(name).tv().on_press(move |s: &mut State, tx: &mut Tx| {
             let x = if delta == 0 {
                 px((now() - s.live.origin).div_euclid(30 * MIN) * 30 * MIN)
             } else {
@@ -529,7 +529,7 @@ pub(super) fn page(s: &State, w: f32, h: f32) -> El {
         .items_center()
         .child(
             el().w(TILE)
-                .child(chip(&format!("{}  ▾", day(days))).on_press(|s: &mut State| s.live.picker = Some(Picker::Day))),
+                .child(chip(&format!("{}  ▾", day(days))).tv().on_press(|s: &mut State| s.live.picker = Some(Picker::Day))),
         )
         .child(ruler);
     let mut root = col()

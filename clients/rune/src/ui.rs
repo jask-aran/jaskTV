@@ -15,6 +15,24 @@ use crate::net;
 use crate::PlayerMenu;
 use crate::{Dest, Play, State};
 
+/// On Android, controls a TV remote can reach: `tv` makes a control a focus stop, `tv_scope` lets the arrow keys
+/// move focus to the nearest stop inside it. Elsewhere both leave the element as it is.
+trait Tv { fn tv(self) -> Self; fn tv_scope(self) -> Self; fn tv_first(self) -> Self; }
+impl Tv for El {
+    #[cfg(target_os = "android")]
+    fn tv(self) -> El { self.focusable(true) }
+    #[cfg(target_os = "android")]
+    fn tv_first(self) -> El { self.focusable(true).autofocus() }
+    #[cfg(not(target_os = "android"))]
+    fn tv_first(self) -> El { self }
+    #[cfg(target_os = "android")]
+    fn tv_scope(self) -> El { self.directional_focus() }
+    #[cfg(not(target_os = "android"))]
+    fn tv(self) -> El { self }
+    #[cfg(not(target_os = "android"))]
+    fn tv_scope(self) -> El { self }
+}
+
 pub(crate) const CANVAS: u32 = 0x0B0B0C;
 const INK: u32 = 0xF4F1ED;
 const DIM: u32 = 0xA9A49F;
@@ -110,6 +128,9 @@ fn hover(card: &Card) -> impl Fn(&mut State, bool, &mut Tx) + 'static {
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     cx.zoom(s.zoom);
     cx.reduced_motion(s.prefs.reduce_motion);
+    // A TV remote moves a white ring between controls and OK presses the one it's on.
+    #[cfg(target_os = "android")]
+    { cx.press_on_return(); cx.focus_ring(2.0, 2.0, Color::WHITE); }
     GLASS.store(s.prefs.glass.min(2), std::sync::atomic::Ordering::Relaxed);
     let (w, h) = cx.window_size();
     cx.caption_color(Color::WHITE);
@@ -119,7 +140,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         if s.devices.open { return root.child(crate::devices::sheet(s, h)); }
         return root;
     }
-    if !s.signed_in() { return sign_in_page(s, w, h); }
+    if !s.signed_in() { return sign_in_page(s, w, h).tv_scope(); }
     let page = if let Some(open) = s.open.last() { title_page(s, open, w, h) }
         else if s.results.is_some() || !s.searched.is_empty() { search_page(s, w) }
         else { match s.dest {
@@ -131,7 +152,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let content = if s.dest == Dest::Live && s.open.is_empty() && s.results.is_none() && s.searched.is_empty() {
         page // Live owns both scroll axes and keeps its toolbar outside the viewport.
     } else { col().key("page").w_full().h_full().scroll(ScrollSpec { stick_bottom: false }).child(page) };
-    let mut root = el().w_full().h_full().fill(c(CANVAS))
+    let mut root = el().w_full().h_full().fill(c(CANVAS)).tv_scope()
         .child(waves(s))
         .child(content)
         // A shade along the top, so the caption buttons read over bright art (as the Compose app's top fade).
@@ -223,7 +244,7 @@ fn menu(s: &State, m: &'static str) -> El {
         .children(options.into_iter().enumerate().map(move |(i, (l, on))| {
             row().key(format!("opt-{m}-{i}")).w_full().h(34.0).px(12.0).radius(9.0).items_center().cursor(Cursor::Pointer)
                 .fill(if on { white(0.14) } else { white(0.0) }).hover_fill(white(0.1))
-                .on_press(move |s: &mut State| {
+                .tv().on_press(move |s: &mut State| {
                     if m == "sort" { s.lib_sort = i as u8; } else { s.lib_genre = if i == 0 { None } else { genres(s).get(i - 1).cloned() }; }
                     s.menu = None;
                 })
@@ -268,7 +289,7 @@ fn dropdown(s: &State, m: &'static str, text_: String) -> El {
     let open = s.menu == Some(m);
     row().key(format!("dd-{m}")).h(32.0).pl(14.0).pr(10.0).gap(4.0).radius(16.0).items_center().cursor(Cursor::Pointer)
         .fill(if open { white(0.2) } else { white(0.1) }).hover_fill(white(0.18))
-        .on_press(move |s: &mut State| s.menu = if s.menu == Some(m) { None } else { Some(m) })
+        .tv().on_press(move |s: &mut State| s.menu = if s.menu == Some(m) { None } else { Some(m) })
         .child(label(text_, 13.0, 600.0, Color::WHITE)).child(label("▾", 11.0, 600.0, white(0.8)))
 }
 
@@ -310,7 +331,7 @@ fn sidebar(s: &State, h: f32) -> El {
         bar = bar.child(row().key(format!("nav-{i}")).w_full().h(NAV).radius(14.0).px(12.0).gap(12.0).items_center()
             .fill(if selected { white(0.17) } else { white(0.0) }).hover_fill(if selected { white(0.17) } else { white(0.08) })
             .cursor(Cursor::Pointer).help(format!("Ctrl+{}", i + 1))
-            .on_press(move |s: &mut State, tx: &mut Tx| s.select(d, tx))
+            .tv().on_press(move |s: &mut State, tx: &mut Tx| s.select(d, tx))
             .child(icon(ic, 20.0).color(if selected { Color::WHITE } else { c(0xB0B0B0) }))
             .child(label(d.label(), 14.0, if selected { 600.0 } else { 500.0 }, if selected { Color::WHITE } else { c(0xC8C8C8) })))
             .child(el().h(SPACE));
@@ -319,7 +340,7 @@ fn sidebar(s: &State, h: f32) -> El {
     if net::embedded() {
         bar = bar.child(row().key("nav-devices").w_full().h(NAV).radius(14.0).px(12.0).gap(12.0).items_center()
             .hover_fill(white(0.08)).cursor(Cursor::Pointer).focusable(true).press_on_return()
-            .on_press(|s: &mut State| crate::devices::show(s, None))
+            .tv().on_press(|s: &mut State| crate::devices::show(s, None))
             .child(icon(&icons::TV, 20.0).color(white(0.7))).child(label("Devices",14.0,500.0,white(0.8))))
             .child(el().h(SPACE));
     }
@@ -333,7 +354,7 @@ fn sidebar(s: &State, h: f32) -> El {
             heading = heading.child(el().key("watching-more").h(28.0).px(10.0).radius(14.0).center()
                 .fill(white(0.08)).hover_fill(white(0.16)).cursor(Cursor::Pointer).focus_ring(2.0, 1.0, Color::WHITE)
                 .help("Continue watching in Library").focusable(true).press_on_return()
-                .on_press(move |s: &mut State, tx: &mut Tx| {
+                .tv().on_press(move |s: &mut State, tx: &mut Tx| {
                     s.select(Dest::Library, tx);
                     tx.scroll_into_view_in("continue", format!("cw-{fits}"));
                 })
@@ -349,7 +370,7 @@ fn sidebar(s: &State, h: f32) -> El {
     bar.child(el().grow(1.0))
         .child(row().key("nav-settings").w_full().h(SETTINGS).radius(14.0).px(12.0).gap(12.0).items_center()
             .fill(if on { white(0.17) } else { white(0.0) }).hover_fill(if on { white(0.17) } else { white(0.08) }).cursor(Cursor::Pointer)
-            .help("Ctrl+,").on_press(|s: &mut State, tx: &mut Tx| s.select(Dest::Settings, tx))
+            .help("Ctrl+,").tv().on_press(|s: &mut State, tx: &mut Tx| s.select(Dest::Settings, tx))
             .child(icon(&icons::GEAR, 20.0).color(if on { Color::WHITE } else { c(0xB0B0B0) }))
             .child(label("Settings", 14.0, if on { 600.0 } else { 500.0 }, if on { Color::WHITE } else { c(0xC8C8C8) })))
         .child(el().h(SPACE))
@@ -365,7 +386,7 @@ fn search_field(s: &State) -> El {
         .child(icon(&icons::SEARCH, 18.0).color(c(0xD8D8D8))).child(field);
     if !s.query.text.is_empty() {
         r = r.child(el().size(24.0, 24.0).radius(12.0).center().cursor(Cursor::Pointer).hover_fill(white(0.1)).help("Clear search")
-            .on_press(|s: &mut State| s.query = rune::TextEdit::new("")).child(icon(&icons::CLOSE, 14.0).color(c(0xD0D0D0))));
+            .tv().on_press(|s: &mut State| s.query = rune::TextEdit::new("")).child(icon(&icons::CLOSE, 14.0).color(c(0xD0D0D0))));
     } else {
         r = r.child(label("Ctrl+F", 11.0, 400.0, c(0x8A8A8A)));
     }
@@ -381,7 +402,7 @@ fn keep_watching_row(s: &State, w: &Watching, i: usize) -> El {
     row().key(format!("kw-{i}")).w_full().h(WATCH_H).radius(12.0).px(8.0).gap(10.0).items_center().hover_fill(white(0.08)).cursor(Cursor::Pointer)
         .on_hover_change(hover(&w.card))
         .help(if w.play.is_some() { "Resume" } else { "Open" })
-        .on_press(move |s: &mut State, tx: &mut Tx| match item.play.clone() {
+        .tv().on_press(move |s: &mut State, tx: &mut Tx| match item.play.clone() {
             Some(p) => { let next = p.next.clone(); s.play(p, next); }
             None => s.open_card(item.card.clone(), tx),
         })
@@ -489,7 +510,7 @@ fn poster_card(s: &State, card: &Card, width: f32, key: String) -> El {
     }
     let open = card.clone();
     col().key(key).w(width).pt(O + 1.0).on_hover_change(hover(card)).cursor(Cursor::Pointer).hover_scale(1.04)
-        .on_press(move |s: &mut State, tx: &mut Tx| s.open_card(open.clone(), tx))
+        .tv().on_press(move |s: &mut State, tx: &mut Tx| s.open_card(open.clone(), tx))
         .child(poster)
         .child(label(card.title.clone(), 14.0, 500.0, c(INK)).wrap().max_lines(2).h(40.0).pt(5.0))
 }
@@ -510,7 +531,7 @@ fn wide_card(s: &State, card: &Card, width: f32, key: String, progress: Option<f
     }
     let open = card.clone();
     el().key(key).w(width).cursor(Cursor::Pointer).hover_scale(1.03).on_hover_change(hover(card))
-        .on_press(move |s: &mut State, tx: &mut Tx| s.open_card(open.clone(), tx)).child(img)
+        .tv().on_press(move |s: &mut State, tx: &mut Tx| s.open_card(open.clone(), tx)).child(img)
 }
 
 fn section_title(t: &str) -> El { label(t, 20.0, 600.0, c(INK)) }
@@ -585,9 +606,9 @@ fn home_page(s: &State, i: usize, w: f32, h: f32) -> El {
 fn browse_chips(s: &State, i: usize, owned: usize) -> El {
     let server = s.server_view[i];
     let mut r = row().gap(8.0).items_center()
-        .child(chip(format!("have-all-{i}"), "All", !server).on_press(move |s: &mut State, tx: &mut Tx| { s.server_view[i] = false; s.menu = None; tx.scroll_to_y("page", 0.0); }))
+        .child(chip(format!("have-all-{i}"), "All", !server).tv().on_press(move |s: &mut State, tx: &mut Tx| { s.server_view[i] = false; s.menu = None; tx.scroll_to_y("page", 0.0); }))
         .child(chip(format!("have-server-{i}"), &format!("On your server  {owned}"), server)
-            .on_press(move |s: &mut State, tx: &mut Tx| { s.server_view[i] = true; s.menu = None; tx.scroll_to_y("page", 0.0); }));
+            .tv().on_press(move |s: &mut State, tx: &mut Tx| { s.server_view[i] = true; s.menu = None; tx.scroll_to_y("page", 0.0); }));
     if server {
         r = r.child(dropdown(s, "sort", SORTS[s.lib_sort as usize % 4].to_string()))
             .child(dropdown(s, "genre", s.lib_genre.clone().unwrap_or_else(|| "All genres".into())));
@@ -612,12 +633,12 @@ fn hero(s: &State, home: &Home, i: usize, w: f32, h: f32) -> El {
     let open = card.clone();
     let details = row().key("hero-details").on_hover_change(hover(card)).h(52.0).px(26.0).gap(6.0).radius(26.0).items_center().cursor(Cursor::Pointer)
         .backdrop_blur(20.0).fill(white(0.16)).border_gradient(1.0, white(0.42), white(0.12)).hover_fill(white(0.24))
-        .on_press(move |s: &mut State, tx: &mut Tx| s.open_card(open.clone(), tx))
+        .tv().on_press(move |s: &mut State, tx: &mut Tx| s.open_card(open.clone(), tx))
         .child(icon(&icons::INFO, 22.0).color(Color::WHITE)).child(label("Details", 14.0, 600.0, Color::WHITE));
     let dots = row().gap(6.0).items_center().children((0..home.featured.len()).map(|d| {
         let sz = if d == n { 7.0 } else { 5.0 };
         el().key(format!("dot-{d}")).size(sz, sz).radius(sz / 2.0).fill(if d == n { Color::WHITE } else { white(0.4) })
-            .cursor(Cursor::Pointer).on_press(move |s: &mut State, tx: &mut Tx| { s.hero[i] = d; s.hero_at = s.clock; tx.animated(); })
+            .cursor(Cursor::Pointer).tv().on_press(move |s: &mut State, tx: &mut Tx| { s.hero[i] = d; s.hero_at = s.clock; tx.animated(); })
     }));
     el().key(format!("hero-{i}")).w_full().h(height + 24.0)
         .child(hero_wash(height + 24.0))
@@ -629,7 +650,7 @@ fn hero(s: &State, home: &Home, i: usize, w: f32, h: f32) -> El {
                 .linear_gradient(std::f32::consts::FRAC_PI_2, [(0.0, black(0.75)), (0.35, black(0.45)), (0.7, black(0.0))]))
             .child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
                 .linear_gradient(std::f32::consts::PI, [(0.0, black(0.35)), (0.2, black(0.0)), (1.0, black(0.0))])))
-        .child(el().pin(Some(PAGE_START), Some(0.0), Some(0.0), Some(24.0)).on_press(move |s: &mut State, tx: &mut Tx| {
+        .child(el().pin(Some(PAGE_START), Some(0.0), Some(0.0), Some(24.0)).tv().on_press(move |s: &mut State, tx: &mut Tx| {
             let card = s.homes[i].as_ref().and_then(|h| h.featured.get(s.hero[i] % h.featured.len().max(1)).cloned());
             if let Some(c) = card { s.open_card(c, tx); }
         }))
@@ -682,7 +703,7 @@ fn library_page(s: &State, w: f32) -> El {
             card.backdrop = wt.art.clone().or(card.backdrop);
             let item = wt.clone();
             wide_card(s, &card, 300.0, format!("cw-{n}"), Some(wt.progress))
-                .on_press(move |s: &mut State, tx: &mut Tx| match item.play.clone() {
+                .tv().on_press(move |s: &mut State, tx: &mut Tx| match item.play.clone() {
                     Some(p) => { let next = p.next.clone(); s.play(p, next); }
                     None => s.open_card(item.card.clone(), tx),
                 })
@@ -692,7 +713,7 @@ fn library_page(s: &State, w: f32) -> El {
     page = page.child(row().gap(16.0).items_center().pl(PAGE_START + 16.0).pt(10.0).child(section_title("Your library"))
         .child(row().gap(8.0).items_center()
             .children(["All", "Movies", "TV shows"].iter().enumerate().map(|(i, l)|
-                chip(format!("type-{i}"), l, s.lib_type == i as u8).on_press(move |s: &mut State| { s.lib_type = i as u8; s.lib_genre = None; })))
+                chip(format!("type-{i}"), l, s.lib_type == i as u8).tv().on_press(move |s: &mut State| { s.lib_type = i as u8; s.lib_genre = None; })))
             .child(dropdown(s, "genre", s.lib_genre.clone().unwrap_or_else(|| "All genres".into())))
             .child(dropdown(s, "sort", SORTS[s.lib_sort as usize % 4].to_string()))));
     if lib.owned.is_empty() {
@@ -886,7 +907,7 @@ fn play_buttons(page: &TitlePage, card: &Card, eps: &[(Episode, usize)], width: 
     let sources = glass(row().key("sources").w(150.0).h(48.0).px(14.0).radius(24.0).center(), 28.0, 0.55)
         .gradient(white(0.14), black(0.28)).border_gradient(1.0, white(0.38), white(0.12))
         .hover(white(0.12)).focus_ring(2.0, 2.0, Color::WHITE).cursor(Cursor::Pointer).focusable(true).press_on_return()
-        .on_press(move |s: &mut State| s.show_sources(episode))
+        .tv().on_press(move |s: &mut State| s.show_sources(episode))
         .child(icon(&icons::LAYERS, 18.0).color(c(0xF0F0F0)))
         .child(label("Sources", 14.0, 500.0, Color::WHITE).pl(6.0))
         .child(label(format!(" · {count}"), 14.0, 500.0, c(0xCFCFCF)));
@@ -895,7 +916,7 @@ fn play_buttons(page: &TitlePage, card: &Card, eps: &[(Episode, usize)], width: 
     if let Some(item) = cast {
         return buttons.child(el().key("play-on").w(88.0).h(48.0).radius(24.0).center().fill(white(0.14))
             .hover_fill(white(0.24)).cursor(Cursor::Pointer).focusable(true).press_on_return()
-            .on_press(move |s: &mut State| crate::devices::show(s, Some(item.clone())))
+            .tv().on_press(move |s: &mut State| crate::devices::show(s, Some(item.clone())))
             .child(label("Play on",14.0,600.0,Color::WHITE)));
     }
     buttons
@@ -931,7 +952,7 @@ fn episodes(s: &State, eps: &[(Episode, usize)], season: i64, card: &Card, w: f3
         row().key(format!("season-{n}")).w_full().px(6.0).py(6.0).radius(10.0).items_center().cursor(Cursor::Pointer)
             .fill(if on { white(0.12) } else { white(0.0) }).hover_fill(white(0.08))
             .focus_ring(2.0, 1.0, Color::WHITE).focusable(true).press_on_return()
-            .on_press(move |s: &mut State| { if let Some(o) = s.open.last_mut() { o.season = n; } })
+            .tv().on_press(move |s: &mut State| { if let Some(o) = s.open.last_mut() { o.season = n; } })
             .child(art(s, card.poster.as_deref(), "w185", el().w(40.0).h(60.0).radius(5.0).clip_rounded(5.0).fill(c(0x2A2826))).opacity(if on { 1.0 } else { 0.6 }))
             .child(text)
     }));
@@ -962,7 +983,7 @@ fn episodes(s: &State, eps: &[(Episode, usize)], season: i64, card: &Card, w: f3
         if let Some(o) = e.overview.clone().filter(|o| !o.trim().is_empty()) { text = text.child(label(o, 12.0, 400.0, c(0xA8A8A8)).wrap().max_lines(2)); }
         let mut play = row().grow(1.0).shrink().px(10.0).py(10.0).gap(12.0).radius(12.0).cursor(Cursor::Pointer)
             .hover(white(0.04)).press(white(0.10)).focus_ring(2.0, 1.0, Color::WHITE).focusable(true).press_on_return()
-            .on_press(move |s: &mut State| play_title(s, &item, episode)).child(still).child(text);
+            .tv().on_press(move |s: &mut State| play_title(s, &item, episode)).child(still).child(text);
         let tile = row().key(format!("ep-{}-{}", e.season, e.episode)).w(cell).radius(12.0).fill(white(0.03));
         if *copies == 1 { return tile.child(play); }
         // Rune suppresses the normal press after a hold. The button is a sibling so it can't also start Play.
@@ -973,7 +994,7 @@ fn episodes(s: &State, eps: &[(Episode, usize)], season: i64, card: &Card, w: f3
             .h(36.0).px(9.0).gap(4.0).radius(18.0).items_center().fill(white(0.08)).hover_fill(white(0.18))
             .border_gradient(1.0, white(0.25), white(0.08)).focus_ring(2.0, 1.0, Color::WHITE).cursor(Cursor::Pointer)
             .label(format!("{copies} sources for {}", e.label)).help(format!("Sources · {copies}")).focusable(true).press_on_return()
-            .on_press(move |s: &mut State| s.show_sources(episode))
+            .tv().on_press(move |s: &mut State| s.show_sources(episode))
             .child(icon(&icons::LAYERS, 16.0).color(Color::WHITE))
             .child(label(copies.to_string(), 12.0, 600.0, c(0xE8E8E8)));
         tile.pr(10.0).child(play).child(choose)
@@ -1051,7 +1072,7 @@ fn sources_sheet(s: &State, card: &Card, page: &TitlePage, sheet: crate::Sources
         if i > 0 && *n == 0 && !(i == 3 && searching) { continue; }
         let text_ = if i == 3 && searching { "Torrents · searching…".to_string() } else { format!("{name}  {n}") };
         chips = chips.child(chip(format!("src-filter-{i}"), &text_, s.source_filter as usize == i)
-            .on_press(move |s: &mut State| s.source_filter = i as u8));
+            .tv().on_press(move |s: &mut State| s.source_filter = i as u8));
     }
 
     let mut body = col().w_full().px(16.0).pb(16.0).gap(2.0);
@@ -1168,7 +1189,7 @@ fn guide(s: &State, open: &crate::Open, d: Option<&Details>) -> El {
     let chips = row().gap(8.0).pl(PAGE_START + 44.0).children((1..=seasons).map(|n| {
         let on = n == open.season;
         el().key(format!("gs-{n}")).h(34.0).px(14.0).radius(17.0).center().fill(if on { Color::WHITE } else { white(0.1) }).cursor(Cursor::Pointer)
-            .on_press(move |s: &mut State| { let at = s.open.len() - 1; s.load_guide(at, n); })
+            .tv().on_press(move |s: &mut State| { let at = s.open.len() - 1; s.load_guide(at, n); })
             .child(label(format!("Season {n}"), 13.0, 600.0, if on { Color::BLACK } else { Color::WHITE }))
     }));
     let list = row().w_full().flex_wrap().gap(16.0).pl(PAGE_START + 44.0).pr(44.0).children(open.guide.iter().map(|e| {
@@ -1191,7 +1212,7 @@ fn ref_card(s: &State, r: &TitleRef, key: String) -> El {
     let rr = r.clone();
     let meta = [r.year.map(|y| y.to_string()), rating(r.rating)].into_iter().flatten().collect::<Vec<_>>().join("  ·  ");
     col().key(key).w(150.0).gap(6.0).cursor(Cursor::Pointer).hover_scale(1.03)
-        .on_press(move |s: &mut State, tx: &mut Tx| s.open_ref(&rr, tx))
+        .tv().on_press(move |s: &mut State, tx: &mut Tx| s.open_ref(&rr, tx))
         .child(art(s, r.poster.as_deref(), "w342", el().w(150.0).h(225.0).radius(10.0).clip_rounded(10.0).fill(c(0x26231F))))
         .child(label(r.title.clone(), 13.0, 600.0, c(INK)).truncate())
         .child(label(meta, 11.0, 400.0, c(DIM)))
@@ -1234,7 +1255,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32) -> El {
     let playing = p.playing();
     let shown = p.controls_shown(s.clock, playing);
     let fit = if p.fill { SurfaceFit::Fill } else { SurfaceFit::Fit };
-    let mut root = el().key("player").w_full().h_full().fill(Color::BLACK)
+    let mut root = el().key("player").w_full().h_full().fill(Color::BLACK).tv_scope()
         .on_pointer_move(|s: &mut State, _| { if let Some(p) = &mut s.play { p.shown_until = s.clock + 3.0; } });
     let picture = || el().key("video").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .cursor(if shown { Cursor::Default } else { Cursor::Hidden })
@@ -1275,7 +1296,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32) -> El {
     if let Some((label_, to)) = skip {
         root = root.child(row().key("skip").pin(None, None, Some(28.0), Some(if shown { 120.0 } else { 40.0 })).h(46.0).px(22.0).radius(23.0).items_center().gap(8.0)
             .fill(white(0.92)).cursor(Cursor::Pointer).hover_fill(Color::WHITE)
-            .on_press(move |s: &mut State, tx: &mut Tx| match to { Some(at) => s.seek_to(at), None => s.next(tx) })
+            .tv().on_press(move |s: &mut State, tx: &mut Tx| match to { Some(at) => s.seek_to(at), None => s.next(tx) })
             .child(icon(&icons::NEXT, 16.0).color(Color::BLACK)).child(label(label_, 15.0, 600.0, Color::BLACK)));
     }
     if !shown { return root; }
@@ -1292,7 +1313,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32) -> El {
     let top = row().key("player-top").transition(rune::Transition::opacity()).pin(Some(0.0), Some(0.0), Some(0.0), None).h(180.0 + band).pl(28.0)
         .pr(28.0).pt(22.0 + band).gap(16.0)
         .gradient(black(0.72), black(0.0))
-        .child(player_circle(&icons::BACK, "Back (Esc)", 44.0).on_press(|s: &mut State, tx: &mut Tx| s.stop(tx)))
+        .child(player_circle(&icons::BACK, "Back (Esc)", 44.0).tv().on_press(|s: &mut State, tx: &mut Tx| s.stop(tx)))
         .child(title.child(label(p.item.title.clone(), 20.0, 600.0, Color::WHITE).truncate()));
     #[cfg(engine)]
     let top = {
@@ -1304,13 +1325,13 @@ fn player(s: &State, p: &Play, w: f32, h: f32) -> El {
         }
         let top = if net::embedded() {
             top.child(player_circle(&icons::TV, "Play on / Devices", 44.0)
-                .on_press(|s: &mut State| crate::devices::show(s, None)))
+                .tv().on_press(|s: &mut State| crate::devices::show(s, None)))
         } else { top };
         let top = top.child(clock);
         if let Some(badge) = p.video.as_ref().and_then(|v| v.badge()) {
             top.child(el().key("quality").mt(4.0).h(28.0).px(10.0).center().radius(8.0).fill(black(0.48)).border(1.0, white(0.18))
                 .hover_fill(white(0.16)).cursor(Cursor::Pointer).help("Stream details")
-                .on_press(|s: &mut State| if let Some(p) = &mut s.play { p.stats_open = !p.stats_open; p.player_menu = None; })
+                .tv().on_press(|s: &mut State| if let Some(p) = &mut s.play { p.stats_open = !p.stats_open; p.player_menu = None; })
                 .child(label(badge, 13.0, 600.0, Color::WHITE)))
         } else { top }
     };
@@ -1346,30 +1367,30 @@ fn player(s: &State, p: &Play, w: f32, h: f32) -> El {
         .child(row().key("pause").h(48.0).pl(14.0).pr(20.0).radius(24.0).gap(6.0).items_center()
             .fill(white(0.22)).hover_fill(white(0.32)).border(1.0, white(0.18))
             .cursor(Cursor::Pointer).help("Play or pause (Space)")
-            .on_press(|s: &mut State| if let Some(p) = &mut s.play { p.toggle(); })
+            .tv_first().on_press(|s: &mut State| if let Some(p) = &mut s.play { p.toggle(); })
             .child(icon(if playing { &icons::PAUSE } else { &icons::PLAY }, 26.0).color(Color::WHITE))
             .child(label(if playing { "Pause" } else { "Play" }, 15.0, 600.0, Color::WHITE)));
     if p.is_live() {
         for (word, step) in [("CH −", -1), ("CH +", 1)] {
             buttons = buttons.child(el().h(44.0).px(14.0).radius(22.0).center().fill(white(0.22))
                 .hover_fill(white(0.32)).cursor(Cursor::Pointer).help(if step < 0 { "Previous channel (←)" } else { "Next channel (→)" })
-                .on_press(move |s: &mut State| s.channel(step))
+                .tv().on_press(move |s: &mut State| s.channel(step))
                 .child(label(word, 14.0, 600.0, Color::WHITE)));
         }
     } else {
         for (image, help, delta) in [(&icons::REWIND, "Back 10 s (←)", -10.0), (&icons::FORWARD, "Forward 10 s (→)", 10.0)] {
-            buttons = buttons.child(player_circle(image, help, 44.0).on_press(move |s: &mut State| {
+            buttons = buttons.child(player_circle(image, help, 44.0).tv().on_press(move |s: &mut State| {
                 if let Some(p) = &s.play { s.seek_to(p.time() + delta); }
             }));
         }
     }
     if !p.queue.is_empty() {
-        buttons = buttons.child(player_circle(&icons::NEXT, "Next episode", 44.0).on_press(|s: &mut State, tx: &mut Tx| s.next(tx)));
+        buttons = buttons.child(player_circle(&icons::NEXT, "Next episode", 44.0).tv().on_press(|s: &mut State, tx: &mut Tx| s.next(tx)));
     }
     let volume = format!("{} (M) · {}% (↑/↓)", if p.muted { "Unmute" } else { "Mute" }, (p.volume * 100.0).round());
     buttons = buttons
         .child(player_circle(if p.muted || p.volume == 0.0 { &icons::MUTE } else { &icons::SOUND }, &volume, 44.0)
-            .on_press(|s: &mut State| if let Some(p) = &mut s.play { p.adjust_volume(None); }))
+            .tv().on_press(|s: &mut State| if let Some(p) = &mut s.play { p.adjust_volume(None); }))
         .child(label(if p.is_live() { "● LIVE".to_string() } else { format!("{} / {}", clock_text(at), clock_text(dur)) }, 14.0, 500.0, white(0.9)).pl(6.0))
         .child(el().grow(1.0));
     #[cfg(engine)]
@@ -1379,19 +1400,19 @@ fn player(s: &State, p: &Play, w: f32, h: f32) -> El {
             else { row().h(44.0).px(20.0).gap(8.0).radius(22.0).items_center().fill(white(0.22)).hover_fill(white(0.32))
                 .border(1.0, white(0.18)).cursor(Cursor::Pointer)
                 .child(icon(&icons::CAPTIONS, 18.0).color(Color::WHITE)).child(label("Audio & subtitles", 15.0, 600.0, Color::WHITE)) };
-        buttons = buttons.child(tracks.on_press(|s: &mut State| if let Some(p) = &mut s.play { p.toggle_menu(PlayerMenu::Tracks); }));
+        buttons = buttons.child(tracks.tv().on_press(|s: &mut State| if let Some(p) = &mut s.play { p.toggle_menu(PlayerMenu::Tracks); }));
         let rate = p.video.as_ref().map_or(1.0, |v| v.speed());
         let speed = if rate == 1.0 { player_circle(&icons::SPEED, "Speed", 44.0) } else {
             el().size(44.0, 44.0).radius(22.0).center().fill(white(0.22)).hover_fill(white(0.32)).border(1.0, white(0.18))
                 .cursor(Cursor::Pointer).help("Speed").child(label(format!("{rate}×"), 13.0, 700.0, Color::WHITE))
         };
-        buttons = buttons.child(speed.key("speed").on_press(|s: &mut State| if let Some(p) = &mut s.play { p.toggle_menu(PlayerMenu::Speed); }));
+        buttons = buttons.child(speed.key("speed").tv().on_press(|s: &mut State| if let Some(p) = &mut s.play { p.toggle_menu(PlayerMenu::Speed); }));
     }
     buttons = buttons
         .child(player_circle(&icons::ASPECT, if p.fill { "Fit" } else { "Fill" }, 44.0)
-            .on_press(|s: &mut State| if let Some(p) = &mut s.play { p.fill = !p.fill; }))
+            .tv().on_press(|s: &mut State| if let Some(p) = &mut s.play { p.fill = !p.fill; }))
         .child(player_circle(&icons::FULLSCREEN, if s.fullscreen { "Exit fullscreen (F)" } else { "Fullscreen (F)" }, 44.0)
-            .on_press(|s: &mut State, tx: &mut Tx| { tx.instant(); s.fullscreen = !s.fullscreen; tx.set_full_screen(s.fullscreen); }));
+            .tv().on_press(|s: &mut State, tx: &mut Tx| { tx.instant(); s.fullscreen = !s.fullscreen; tx.set_full_screen(s.fullscreen); }));
     let bottom = col().key("player-bottom").transition(rune::Transition::opacity()).pin(Some(0.0), None, Some(0.0), Some(0.0)).h(h.min(260.0)).px(28.0).pb(22.0).gap(10.0).justify_end()
         .gradient(black(0.0), black(0.75));
     let bottom = if p.is_live() { bottom } else { bottom.child(seek) };
@@ -1424,7 +1445,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32) -> El {
             for rate in [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0] {
                 menu = menu.child(row().key(format!("speed-{rate}")).w_full().items_center().px(18.0).py(9.0)
                     .cursor(Cursor::Pointer).hover_fill(white(0.1))
-                    .on_press(move |s: &mut State| if let Some(p) = &mut s.play {
+                    .tv().on_press(move |s: &mut State| if let Some(p) = &mut s.play {
                         if let Some(v) = &p.video { v.set_speed(rate); }
                         p.player_menu = None;
                         p.shown_until = s.clock + 3.0;
@@ -1508,7 +1529,7 @@ fn tracks_panel(v: &dyn crate::backend::Backend, h: f32) -> El {
             .scroll(ScrollSpec { stick_bottom: false });
         if kind == 2 {
             list = list.child(row().key("subtitle-off").w_full().items_center().px(18.0).py(10.0)
-                .cursor(Cursor::Pointer).hover_fill(white(0.1)).on_press(choose(-1))
+                .cursor(Cursor::Pointer).hover_fill(white(0.1)).tv().on_press(choose(-1))
                 .child(label(if selected < 0 { "✓" } else { "" }, 16.0, 600.0, Color::WHITE).w(26.0))
                 .child(label("Off", 14.0, 500.0, Color::WHITE)));
         } else if selected < 0 {
@@ -1526,7 +1547,7 @@ fn tracks_panel(v: &dyn crate::backend::Backend, h: f32) -> El {
                 .child(label(if index == selected { "✓" } else { "" }, 16.0, 600.0, Color::WHITE).w(26.0))
                 .child(words);
             if enabled {
-                option = option.cursor(Cursor::Pointer).hover_fill(white(0.1)).on_press(choose(index));
+                option = option.cursor(Cursor::Pointer).hover_fill(white(0.1)).tv().on_press(choose(index));
             }
             list = list.child(option);
         }
@@ -1609,7 +1630,7 @@ fn segmented(key: &'static str, options: &'static [&'static str], on: usize, pic
             let sel = i == on;
             el().key(format!("seg-{key}-{i}")).h_full().px(12.0).radius(13.0).center().cursor(Cursor::Pointer)
                 .fill(if sel { white(0.92) } else { white(0.0) }).hover_fill(if sel { white(0.92) } else { white(0.1) })
-                .on_press(move |s: &mut State, tx: &mut Tx| pick(s, i, tx))
+                .tv().on_press(move |s: &mut State, tx: &mut Tx| pick(s, i, tx))
                 .child(label(*o, 12.5, 600.0, if sel { c(0x111111) } else { c(0xD8D8D8) }))
         }))
 }
@@ -1617,13 +1638,13 @@ fn segmented(key: &'static str, options: &'static [&'static str], on: usize, pic
 fn toggle(key: &'static str, on: bool, flip: fn(&mut State, &mut Tx)) -> El {
     el().key(format!("toggle-{key}")).w(44.0).h(26.0).radius(13.0).cursor(Cursor::Pointer)
         .fill(if on { white(0.9) } else { white(0.14) }).border(1.0, white(0.12))
-        .on_press(move |s: &mut State, tx: &mut Tx| flip(s, tx))
+        .tv().on_press(move |s: &mut State, tx: &mut Tx| flip(s, tx))
         .child(el().size(20.0, 20.0).radius(10.0).absolute(if on { 21.0 } else { 3.0 }, 3.0).fill(if on { c(0x111111) } else { white(0.85) }))
 }
 
 fn button(key: &'static str, text_: &str, press: fn(&mut State, &mut Tx)) -> El {
     el().key(key).h(32.0).px(14.0).radius(16.0).center().cursor(Cursor::Pointer).fill(white(0.12)).hover_fill(white(0.2)).border(1.0, white(0.12))
-        .on_press(move |s: &mut State, tx: &mut Tx| press(s, tx))
+        .tv().on_press(move |s: &mut State, tx: &mut Tx| press(s, tx))
         .child(label(text_, 13.0, 600.0, Color::WHITE))
 }
 
@@ -1670,7 +1691,7 @@ fn sign_in_page(s: &State, w: f32, h: f32) -> El {
         .child(field(&s.password, "sign-password", "Password", |s| &mut s.password))
         .child(el().key("sign-in").w(300.0).h(44.0).radius(22.0).center().cursor(Cursor::Pointer)
             .fill(white(0.22)).hover_fill(white(0.32)).border(1.0, white(0.18))
-            .on_press(|s: &mut State| if !s.signing_in { s.sign_in() })
+            .tv().on_press(|s: &mut State| if !s.signing_in { s.sign_in() })
             .child(label(if s.signing_in { "Signing in…" } else { "Sign in" }, 14.0, 600.0, Color::WHITE)));
     if let Some(n) = &s.sign_in_note { form = form.child(label(n.clone(), 13.0, 400.0, c(0xFF9A8A))); }
     el().w_full().h_full().fill(c(CANVAS))
