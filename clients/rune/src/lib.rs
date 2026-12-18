@@ -693,12 +693,14 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         if let Some((_, card)) = s.hover.take() { s.title(card); }
     }
     let mut changed = false;
-    // Core's sign-in: every 3 s while it's out of the account (the phone may approve at any moment), else every 30.
-    if now - s.account_at > if s.signed_in() && s.account.is_some() { 30.0 } else { 3.0 } {
+    // Sign-in and Home: every 3 s until signed in with a Home that has something (the phone may approve at any
+    // moment; core may still be copying lists), else every 30.
+    let waiting = !s.signed_in() || s.account.is_none() || s.homes.iter().any(|h| h.as_ref().is_none_or(|h| h.all.is_empty() && h.shelves.is_empty()));
+    if now - s.account_at > if waiting { 3.0 } else { 30.0 } {
         s.account_at = now;
         s.check_account();
         // Home again while it isn't there (core may still be fetching the account's playlists).
-        if s.signed_in() { for i in 0..2 { if s.homes[i].is_none() { s.load_home(i); } } }
+        if s.signed_in() { for i in 0..2 { if s.homes[i].as_ref().is_none_or(|h| h.all.is_empty() && h.shelves.is_empty()) { s.load_home(i); } } }
     }
     // The waves move on a 30 Hz clock that redraws only the background, not the view, and only for a few seconds
     // after something changes; their own clock stops while they rest, so they pick up where they stopped.

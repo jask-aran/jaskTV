@@ -102,7 +102,9 @@ impl Provider {
             let mut wait = Duration::from_secs(10 * 60);
             // "Refresh lists now" (a command from the control panel): every list is due.
             let forced = self.force.swap(false, std::sync::atomic::Ordering::SeqCst);
-            for p in self.playlists() {
+            let lists = self.playlists();
+            let keys: Vec<String> = lists.iter().map(|p| p.key.clone()).collect();
+            for p in lists {
                 let due: Vec<&str> = all_actions().filter(|a| self.live || !LIVE.contains(a)).filter(|a| {
                     if forced { return true; }
                     let at = self.state.lock().unwrap().get(&format!("{}/{a}", p.key)).map(|s| s.fetched_at).unwrap_or(0);
@@ -117,9 +119,11 @@ impl Provider {
                     Err(e) => { eprintln!("provider ({}): can't check the account: {e}", p.name); wait = wait.min(BUSY_RETRY); }
                 }
             }
-            // Sleeps until the next list is due, waking early for "refresh now".
+            // Sleeps until the next list is due, waking early for "refresh now" or when the account's lists change
+            // (a core that just signed in had none when it last looked).
             let until = std::time::Instant::now() + wait.max(Duration::from_secs(60));
-            while std::time::Instant::now() < until && !self.force.load(std::sync::atomic::Ordering::SeqCst) {
+            while std::time::Instant::now() < until && !self.force.load(std::sync::atomic::Ordering::SeqCst)
+                && self.playlists().iter().map(|p| p.key.as_str()).eq(keys.iter().map(String::as_str)) {
                 std::thread::sleep(Duration::from_secs(2));
             }
         }
@@ -239,7 +243,17 @@ impl Provider {
             if !p.epg_url.trim().is_empty() { p.epg_url.trim().to_string() }
             else { format!("{}/xmltv.php?username={}&password={}", p.url, crate::search::enc(&p.username), crate::search::enc(&p.password)) }
         } else { Self::api_url(p, Some(action)) };
-        let resp = agent.get(&url).call().map_err(redact)?;
+        // Inside a client: the list as a jaskTV server in the account already has it (seconds over the home
+        // network), else the provider.
+        let from_server = if self.link.in_app() {
+            self.link.servers().into_iter().find_map(|(base, secret)| {
+                let a = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(2)).timeout(Duration::from_secs(600)).build();
+                let r = a.get(&format!("{base}/xtream/{}/{action}", p.key)).set("Authorization", &format!("Bearer {secret}")).call().ok()?;
+                eprintln!("provider ({}): {action}: copying from the jaskTV server at {base}", p.name);
+                Some(r)
+            })
+        } else { None };
+        let resp = match from_server { Some(r) => r, None => agent.get(&url).call().map_err(redact)? };
         let tmp = dir.join(format!("{action}.part"));
         let mut out = std::io::BufWriter::new(std::fs::File::create(&tmp).map_err(|e| e.to_string())?);
         let bytes = std::io::copy(&mut resp.into_reader().take(1 << 30), &mut out).map_err(|e| format!("download cut off: {}", e.kind()))?;

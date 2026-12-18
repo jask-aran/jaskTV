@@ -1064,6 +1064,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "jasktv-server"
+version = "0.3.0"
+dependencies = [
+ "jasktv-core",
+]
+
+[[package]]
 name = "jasktv-tray"
 version = "0.2.0"
 dependencies = [

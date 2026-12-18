@@ -80,7 +80,7 @@ pub struct Link {
 
 impl Link {
     pub fn set_in_app(&self) { self.in_app.store(true, std::sync::atomic::Ordering::SeqCst); }
-    fn in_app(&self) -> bool { self.in_app.load(std::sync::atomic::Ordering::SeqCst) }
+    pub fn in_app(&self) -> bool { self.in_app.load(std::sync::atomic::Ordering::SeqCst) }
     fn device_kind(&self) -> &'static str { if self.in_app() { "desktop" } else { "core" } }
 
     pub fn load(path: PathBuf, account_server: &str, port: u16, role: &str, advertise: Vec<String>) -> Arc<Link> {
@@ -295,6 +295,24 @@ impl Link {
 
     /// Catches up with the account's records (keeping playlists and settings), then writes core's own record:
     /// collection "core", key = core's device id, sealed with the account key like every record.
+    /// Every jaskTV server in the account (other than this one) as (address, access secret), home-network
+    /// addresses first, then its public URLs. A client copies lists from these instead of the provider.
+    pub fn servers(&self) -> Vec<(String, String)> {
+        let me = self.saved.lock().unwrap().device_id.clone().unwrap_or_default();
+        let synced = self.synced.lock().unwrap();
+        let mut out = Vec::new();
+        for ((coll, id), rec) in &synced.shared {
+            if coll != "core" || *id == me { continue; }
+            let secret = rec["secret"].as_str().unwrap_or("").to_string();
+            let port = rec["port"].as_i64().unwrap_or(7000);
+            for a in rec["addresses"].as_array().into_iter().flatten().filter_map(serde_json::Value::as_str) {
+                out.push((if a.contains(':') { format!("http://[{a}]:{port}") } else { format!("http://{a}:{port}") }, secret.clone()));
+            }
+            for u in rec["urls"].as_array().into_iter().flatten().filter_map(serde_json::Value::as_str) { out.push((u.trim_end_matches('/').to_string(), secret.clone())); }
+        }
+        out
+    }
+
     /// An account-wide record (see [Synced::shared]), as last read.
     pub fn shared(&self, coll: &str, key: &str) -> Option<serde_json::Value> {
         self.synced.lock().unwrap().shared.get(&(coll.to_string(), key.to_string())).cloned()

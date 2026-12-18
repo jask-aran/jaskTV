@@ -1,0 +1,14 @@
+[package]
+name = "jasktv-server"
+version = "0.3.0"
+description = "The jaskTV server: core (jasktv-core) running at home, always on, helping every client"
+edition.workspace = true
+license.workspace = true
+
+# Still built as jasktv-core(.exe): installed servers, their updater, the tray and run-core.cmd look for that file.
+[[bin]]
+name = "jasktv-core"
+path = "src/main.rs"
+
+[dependencies]
+jasktv-core = { path = "../core" }
