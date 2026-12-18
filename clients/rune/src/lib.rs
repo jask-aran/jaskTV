@@ -81,6 +81,9 @@ pub struct Play {
     pub stream: StreamStats,
     /// Whether the controls showed at the last poll, so hiding them fades (a poll's commit otherwise snaps).
     pub was_shown: bool,
+    /// What the last redraw showed while paused (time in quarter seconds, seconds read ahead), so a paused player
+    /// redraws only when one of them changes.
+    pub drawn: Option<(i64, i64)>,
     /// Keep the last paused server picture until the replacement stream is ready.
     pub previous: Option<Player>,
     pub opened: bool,
@@ -620,7 +623,7 @@ impl State {
         self.play = Some(Play {
             player: None, previous: None, opened: false, item, queue, offset: start, duration: 0.0,
             saved_at: self.clock, shown_until: self.clock + 3.0, scrub: None, hover_at: None, error: None,
-            volume: 1.0, muted: false, fill: false, player_menu: None, stats_open: false, stream: StreamStats::default(), was_shown: true,
+            volume: 1.0, muted: false, fill: false, player_menu: None, stats_open: false, stream: StreamStats::default(), was_shown: true, drawn: None,
             #[cfg(windows)]
             video: Some(video),
             #[cfg(windows)]
@@ -864,7 +867,17 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         // While it opens, the spinner turns smoothly; otherwise four checks a second are enough.
         let opening = s.play.as_ref().is_some_and(|p| p.loading());
         tx.wake_after(std::time::Duration::from_millis(if opening { 16 } else { 250 }));
-        changed = true;
+        // Paused, nothing moves: redraw only when the time (after a seek) or the read-ahead changed, so a paused 4K
+        // window isn't composed and tone-mapped again four times a second.
+        if let Some(p) = &mut s.play {
+            #[cfg(windows)]
+            let read_to = p.video.as_ref().and_then(|v| v.reading()).map_or(0, |r| r.read_to as i64);
+            #[cfg(not(windows))]
+            let read_to = 0;
+            let now_drawn = (!p.playing() && !opening && p.error.is_none()).then(|| ((p.time() * 4.0) as i64, read_to));
+            if now_drawn.is_none() || now_drawn != p.drawn { changed = true; }
+            p.drawn = now_drawn;
+        } else { changed = true; }
     } else if s.waves_mode() == "live" {
         tx.wake_after(std::time::Duration::from_millis(33));
     } else if s.open.is_empty() && s.dest.home().is_some() {

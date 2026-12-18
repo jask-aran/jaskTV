@@ -1,8 +1,9 @@
 // jaskTV's video engine for the Rune client on Windows: FFmpeg reads the file straight from its URL,
 // decodes the picture and the sound to 48 kHz stereo float. The picture takes the fastest path the GPU and FFmpeg
 // allow, chosen per file in pick_format: D3D11VA into the app's D3D11 device (no copies), else NVIDIA's NVDEC (the
-// only one of FFmpeg's Windows decoders that takes 12-bit HEVC and VP9; its pictures are copied back to memory),
-// else FFmpeg's software decoders on every core. The last two hand Rust plain 4:2:0 planes (jp_copy_planes). The
+// only one of FFmpeg's Windows decoders that takes 12-bit HEVC and VP9; its pictures are copied on the GPU into a
+// texture of ours, gpu_picture, else back to memory), else FFmpeg's software decoders on every core. Pictures in
+// memory reach Rust as plain 4:2:0 planes (jp_copy_planes). The
 // app keeps the clock, shows the pictures and plays the sound. One thread here reads packets ahead into two bounded
 // queues; the app's video and audio threads pull decoded frames. A seek bumps a serial: queued packets and decoder
 // state from before it are dropped. The first decoded keyframe anchors playback.
@@ -119,9 +120,14 @@ typedef struct Jp {
     Queue replay, redo;
     // How pictures are being decoded, for the stats: 0 not yet, 1 D3D11VA, 2 NVDEC, 3 software on `threads` threads.
     volatile LONG path, threads;
-    // Behind: the player is dropping late pictures, so the decoder skips the ones nothing refers to (skipping is what
-    // it was last told). Both belong to the video thread.
-    int behind, skipping;
+    // Behind: the player is dropping late pictures, so the decoder skips the ones nothing refers to. The presenting
+    // thread sets it; skipping (what the decoder was last told) belongs to the decoding thread.
+    volatile LONG behind;
+    int skipping;
+    // winmm, holding Windows' timer at 1 ms while the player is open (timeBeginPeriod).
+    HMODULE winmm;
+    // NVDEC pictures copied on the GPU into D3D11 textures (see gpu_picture); NULL until the first one.
+    struct Gpu *gpu;
 } Jp;
 
 static void q_put(Jp *j, Queue *q, const AVPacket *p) {
@@ -195,11 +201,210 @@ static int cuda_frames(Jp *j, AVCodecContext *c) {
     return 0;
 }
 
+#ifndef JP_NO_GPU_COPY
+// NVDEC pictures straight into D3D11 textures, so they never travel to system memory and back (two copies of 25 MB
+// per 4K 12-bit picture, over PCIe each way). CUDA copies the picture's two planes into two plain textures it shares
+// with D3D11 (CUDA can't share NV12 or P010 textures), then a small shader pass writes them into an NV12 or P010
+// texture, which reaches Rune like a D3D11VA picture. Anything failing here falls back to the copy through memory for
+// the rest of the file; JASKTV_NVDEC_COPY=1 asks for that copy from the start.
+typedef int (__stdcall *CuRegister)(void **res, ID3D11Resource *tex, unsigned flags);
+typedef int (__stdcall *CuMapFlags)(void *res, unsigned flags);
+typedef int (__stdcall *CuMap)(unsigned n, void **res, void *stream);
+typedef int (__stdcall *CuArray)(void **array, void *res, unsigned index, unsigned mip);
+typedef int (__stdcall *CuUnregister)(void *res);
+typedef int (__stdcall *CuPush)(void *ctx);
+typedef int (__stdcall *CuPop)(void **ctx);
+// CUDA_MEMCPY2D; memory types 2 (device) and 3 (array).
+typedef struct {
+    size_t src_x, src_y; int src_type; const void *src_host; unsigned long long src_device; void *src_array; size_t src_pitch;
+    size_t dst_x, dst_y; int dst_type; void *dst_host; unsigned long long dst_device; void *dst_array; size_t dst_pitch;
+    size_t width_bytes, height;
+} CuCopy2D;
+typedef int (__stdcall *CuCopy)(const CuCopy2D *copy, void *stream);
+// AVCUDADeviceContext (libavutil/hwcontext_cuda.h needs CUDA's own headers).
+typedef struct { void *ctx, *stream, *internal; } CuDevice;
+typedef HRESULT (WINAPI *Compile)(const void *src, SIZE_T len, const char *name, const void *defines, void *include,
+    const char *entry, const char *target, UINT flags1, UINT flags2, ID3DBlob **code, ID3DBlob **errors);
+
+// Pictures written ahead of the one Rune copies: the app's queue (3), the one waiting for its time and the one
+// being written.
+#define GPU_OUT 6
+typedef struct Gpu {
+    int failed, w, h, sw_format, next;
+    HMODULE cu;
+    CuRegister reg; CuMapFlags map_flags; CuMap map, unmap; CuArray array; CuUnregister unreg; CuPush push; CuPop pop; CuCopy copy;
+    CuDevice *dev;
+    ID3D11DeviceContext *dc;
+    ID3D11Texture2D *src[2]; ID3D11ShaderResourceView *srv[2]; void *res[2];
+    ID3D11Texture2D *out[GPU_OUT]; ID3D11RenderTargetView *rtv[GPU_OUT][2];
+    ID3D11VertexShader *vs; ID3D11PixelShader *ps;
+} Gpu;
+
+static const char gpu_hlsl[] =
+    "struct V { float4 p : SV_Position; };\n"
+    "V vs(uint i : SV_VertexID) { V o; float2 t = float2((i << 1) & 2, i & 2); o.p = float4(t * float2(2, -2) + float2(-1, 1), 0, 1); return o; }\n"
+    "Texture2D<float4> t : register(t0);\n"
+    "float4 ps(V i) : SV_Target { return t.Load(int3(i.p.xy, 0)); }\n";
+
+// Textures and views for a w×h picture; the shaders, CUDA functions and context once.
+static void gpu_release_sized(Gpu *g) {
+    if (g->push && g->dev) g->push(g->dev->ctx);
+    for (int i = 0; i < 2; i++) {
+        if (g->res[i]) { g->unreg(g->res[i]); g->res[i] = NULL; }
+        if (g->srv[i]) { ID3D11ShaderResourceView_Release(g->srv[i]); g->srv[i] = NULL; }
+        if (g->src[i]) { ID3D11Texture2D_Release(g->src[i]); g->src[i] = NULL; }
+    }
+    if (g->pop && g->dev) { void *c; g->pop(&c); }
+    for (int i = 0; i < GPU_OUT; i++) {
+        for (int k = 0; k < 2; k++) if (g->rtv[i][k]) { ID3D11RenderTargetView_Release(g->rtv[i][k]); g->rtv[i][k] = NULL; }
+        if (g->out[i]) { ID3D11Texture2D_Release(g->out[i]); g->out[i] = NULL; }
+    }
+    g->w = g->h = 0;
+}
+
+static void gpu_free(Gpu *g) {
+    if (!g) return;
+    gpu_release_sized(g);
+    if (g->vs) ID3D11VertexShader_Release(g->vs);
+    if (g->ps) ID3D11PixelShader_Release(g->ps);
+    if (g->dc) ID3D11DeviceContext_Release(g->dc);
+    if (g->cu) FreeLibrary(g->cu);
+    free(g);
+}
+
+static int gpu_once(Jp *j, Gpu *g, AVFrame *f) {
+    g->cu = LoadLibraryA("nvcuda.dll");
+    if (!g->cu) return -1;
+    g->reg = (CuRegister)(void *)GetProcAddress(g->cu, "cuGraphicsD3D11RegisterResource");
+    g->map_flags = (CuMapFlags)(void *)GetProcAddress(g->cu, "cuGraphicsResourceSetMapFlags");
+    g->map = (CuMap)(void *)GetProcAddress(g->cu, "cuGraphicsMapResources");
+    g->unmap = (CuMap)(void *)GetProcAddress(g->cu, "cuGraphicsUnmapResources");
+    g->array = (CuArray)(void *)GetProcAddress(g->cu, "cuGraphicsSubResourceGetMappedArray");
+    g->unreg = (CuUnregister)(void *)GetProcAddress(g->cu, "cuGraphicsUnregisterResource");
+    g->push = (CuPush)(void *)GetProcAddress(g->cu, "cuCtxPushCurrent_v2");
+    g->pop = (CuPop)(void *)GetProcAddress(g->cu, "cuCtxPopCurrent_v2");
+    g->copy = (CuCopy)(void *)GetProcAddress(g->cu, "cuMemcpy2DAsync_v2");
+    if (!g->reg || !g->map || !g->unmap || !g->array || !g->unreg || !g->push || !g->pop || !g->copy) return -1;
+    AVHWFramesContext *fc = (AVHWFramesContext *)f->hw_frames_ctx->data;
+    g->dev = (CuDevice *)fc->device_ctx->hwctx;
+    ID3D11Device_GetImmediateContext(j->d3d, &g->dc);
+    HMODULE hc = LoadLibraryA("d3dcompiler_47.dll");
+    Compile compile = hc ? (Compile)(void *)GetProcAddress(hc, "D3DCompile") : NULL;
+    ID3DBlob *vb = NULL, *pb = NULL;
+    int ok = compile && SUCCEEDED(compile(gpu_hlsl, sizeof gpu_hlsl - 1, "jp", NULL, NULL, "vs", "vs_4_0", 0, 0, &vb, NULL))
+        && SUCCEEDED(compile(gpu_hlsl, sizeof gpu_hlsl - 1, "jp", NULL, NULL, "ps", "ps_4_0", 0, 0, &pb, NULL))
+        && SUCCEEDED(ID3D11Device_CreateVertexShader(j->d3d, ID3D10Blob_GetBufferPointer(vb), ID3D10Blob_GetBufferSize(vb), NULL, &g->vs))
+        && SUCCEEDED(ID3D11Device_CreatePixelShader(j->d3d, ID3D10Blob_GetBufferPointer(pb), ID3D10Blob_GetBufferSize(pb), NULL, &g->ps));
+    if (vb) ID3D10Blob_Release(vb);
+    if (pb) ID3D10Blob_Release(pb);
+    if (hc) FreeLibrary(hc);
+    return ok ? 0 : -1;
+}
+
+static int gpu_sized(Jp *j, Gpu *g, int w, int h, int sw_format) {
+    int wide = sw_format != AV_PIX_FMT_NV12;
+    DXGI_FORMAT out = wide ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12;
+    DXGI_FORMAT plane[2] = { wide ? DXGI_FORMAT_R16_UNORM : DXGI_FORMAT_R8_UNORM, wide ? DXGI_FORMAT_R16G16_UNORM : DXGI_FORMAT_R8G8_UNORM };
+    UINT support = 0;
+    if (FAILED(ID3D11Device_CheckFormatSupport(j->d3d, out, &support)) || !(support & D3D11_FORMAT_SUPPORT_RENDER_TARGET)) return -1;
+    for (int i = 0; i < 2; i++) {
+        D3D11_TEXTURE2D_DESC d = { (UINT)(i ? w / 2 : w), (UINT)(i ? h / 2 : h), 1, 1, plane[i], {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0 };
+        if (FAILED(ID3D11Device_CreateTexture2D(j->d3d, &d, NULL, &g->src[i]))) return -1;
+        if (FAILED(ID3D11Device_CreateShaderResourceView(j->d3d, (ID3D11Resource *)g->src[i], NULL, &g->srv[i]))) return -1;
+    }
+    for (int i = 0; i < GPU_OUT; i++) {
+        D3D11_TEXTURE2D_DESC d = { (UINT)w, (UINT)h, 1, 1, out, {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, 0, 0 };
+        if (FAILED(ID3D11Device_CreateTexture2D(j->d3d, &d, NULL, &g->out[i]))) return -1;
+        for (int k = 0; k < 2; k++) {
+            // A planar texture's render target views pick their plane by format: R16 (or R8) the luma, R16G16 the chroma.
+            D3D11_RENDER_TARGET_VIEW_DESC v;
+            memset(&v, 0, sizeof v);
+            v.Format = plane[k]; v.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+            if (FAILED(ID3D11Device_CreateRenderTargetView(j->d3d, (ID3D11Resource *)g->out[i], &v, &g->rtv[i][k]))) return -1;
+        }
+    }
+    if (g->push(g->dev->ctx) != 0) return -1;
+    int r = 0;
+    for (int i = 0; i < 2 && r == 0; i++) {
+        r = g->reg(&g->res[i], (ID3D11Resource *)g->src[i], 0);
+        // CUDA overwrites the whole texture each time.
+        if (r == 0 && g->map_flags) g->map_flags(g->res[i], 2);
+    }
+    void *c; g->pop(&c);
+    if (r != 0) return -1;
+    g->w = w; g->h = h; g->sw_format = sw_format;
+    return 0;
+}
+
+// The picture as an NV12 or P010 texture of ours, or NULL (the caller copies it through memory instead).
+static ID3D11Texture2D *gpu_picture(Jp *j, AVFrame *f) {
+    Gpu *g = j->gpu;
+    if (!g) {
+        g = j->gpu = (Gpu *)calloc(1, sizeof *g);
+        if (!g) return NULL;
+        const char *copy = getenv("JASKTV_NVDEC_COPY");
+        if ((copy && !strcmp(copy, "1")) || gpu_once(j, g, f) < 0) g->failed = 1;
+    }
+    if (g->failed || !f->hw_frames_ctx) return NULL;
+    int w = f->width & ~1, h = f->height & ~1, sw = ((AVHWFramesContext *)f->hw_frames_ctx->data)->sw_format;
+    if (sw != AV_PIX_FMT_NV12 && sw != AV_PIX_FMT_P010 && sw != AV_PIX_FMT_P016) { g->failed = 1; return NULL; }
+    if (w != g->w || h != g->h || sw != g->sw_format) {
+        gpu_release_sized(g);
+        if (gpu_sized(j, g, w, h, sw) < 0) { gpu_release_sized(g); g->failed = 1; return NULL; }
+    }
+    int bpc = sw == AV_PIX_FMT_NV12 ? 1 : 2;
+    if (g->push(g->dev->ctx) != 0) { g->failed = 1; return NULL; }
+    int r = g->map(2, g->res, g->dev->stream);
+    for (int i = 0; i < 2 && r == 0; i++) {
+        void *a = NULL;
+        r = g->array(&a, g->res[i], 0, 0);
+        if (r != 0) break;
+        CuCopy2D c = {0};
+        c.src_type = 2; c.src_device = (unsigned long long)(uintptr_t)f->data[i]; c.src_pitch = (size_t)f->linesize[i];
+        c.dst_type = 3; c.dst_array = a;
+        c.width_bytes = (size_t)w * bpc; c.height = (size_t)(i ? h / 2 : h);
+        r = g->copy(&c, g->dev->stream);
+    }
+    // Unmapping orders the copies before any D3D11 work that follows.
+    if (g->unmap(2, g->res, g->dev->stream) != 0) r = -1;
+    void *c; g->pop(&c);
+    if (r != 0) { g->failed = 1; return NULL; }
+    ID3D11Texture2D *out = g->out[g->next];
+    ID3D11DeviceContext *dc = g->dc;
+    ID3D11DeviceContext_IASetPrimitiveTopology(dc, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ID3D11DeviceContext_IASetInputLayout(dc, NULL);
+    ID3D11DeviceContext_VSSetShader(dc, g->vs, NULL, 0);
+    ID3D11DeviceContext_PSSetShader(dc, g->ps, NULL, 0);
+    ID3D11DeviceContext_RSSetState(dc, NULL);
+    ID3D11DeviceContext_OMSetBlendState(dc, NULL, NULL, 0xffffffff);
+    for (int k = 0; k < 2; k++) {
+        D3D11_VIEWPORT vp = { 0, 0, (float)(k ? w / 2 : w), (float)(k ? h / 2 : h), 0, 1 };
+        ID3D11DeviceContext_RSSetViewports(dc, 1, &vp);
+        ID3D11DeviceContext_OMSetRenderTargets(dc, 1, &g->rtv[g->next][k], NULL);
+        ID3D11DeviceContext_PSSetShaderResources(dc, 0, 1, &g->srv[k]);
+        ID3D11DeviceContext_Draw(dc, 3, 0);
+    }
+    // Leave nothing bound: the context is shared with the decoder and Rune's copies.
+    ID3D11ShaderResourceView *no_srv = NULL;
+    ID3D11DeviceContext_PSSetShaderResources(dc, 0, 1, &no_srv);
+    ID3D11DeviceContext_OMSetRenderTargets(dc, 0, NULL, NULL);
+    ID3D11DeviceContext_VSSetShader(dc, NULL, NULL, 0);
+    ID3D11DeviceContext_PSSetShader(dc, NULL, NULL, 0);
+    g->next = (g->next + 1) % GPU_OUT;
+    return out;
+}
+#else
+typedef struct Gpu Gpu;
+static void gpu_free(Gpu *g) { (void)g; }
+static ID3D11Texture2D *gpu_picture(Jp *j, AVFrame *f) { (void)j; (void)f; return NULL; }
+#endif
+
 // FFmpeg offers the formats it can decode this stream to, hardware first. FFmpeg 8.1's D3D11VA takes HEVC only
 // up to Main10 and AV1 only Main (8/10-bit 4:2:0): 12-bit and 4:2:2/4:4:4 never offer it. If the chosen hardware
 // fails to start, FFmpeg asks again without it. Software sets want_sw: jp_next_video then rebuilds the decoder
 // with threads (this one was opened for hardware, single-threaded, and AV1's hardware decoder has no software
-// fallback at all).
+// fallback at all). It also refuses the picture, so this decoder stops there: taking software here had it decode
+// the first picture alone on one thread before the rebuild decoded it again (about 0.45 s of a 0.95 s open, 4K 12-bit).
 static enum AVPixelFormat pick_format(AVCodecContext *c, const enum AVPixelFormat *fmts) {
     Jp *j = (Jp *)c->opaque;
     const enum AVPixelFormat *p;
@@ -207,9 +412,7 @@ static enum AVPixelFormat pick_format(AVCodecContext *c, const enum AVPixelForma
     for (p = fmts; *p != AV_PIX_FMT_NONE; p++) if (*p == AV_PIX_FMT_D3D11) return *p;
     for (p = fmts; *p != AV_PIX_FMT_NONE; p++) if (*p == AV_PIX_FMT_CUDA && cuda_frames(j, c) == 0) return *p;
     j->want_sw = 1;
-    for (p = fmts; *p != AV_PIX_FMT_NONE; p++) {}
-    const AVPixFmtDescriptor *d = p > fmts ? av_pix_fmt_desc_get(p[-1]) : NULL;
-    return d && !(d->flags & AV_PIX_FMT_FLAG_HWACCEL) ? p[-1] : AV_PIX_FMT_NONE;
+    return AV_PIX_FMT_NONE;
 }
 
 // FFmpeg's software decoder for the picture, on every core (frame and slice threads; FFmpeg's default is one).
@@ -457,6 +660,7 @@ __declspec(dllexport) void jp_close(Jp *j) {
     av_free(j->abuf);
     avfilter_graph_free(&j->tgraph); av_frame_free(&j->tframe); av_free(j->tbuf);
     if (j->adec) avcodec_free_context(&j->adec);
+    gpu_free(j->gpu);
     if (j->vdec) avcodec_free_context(&j->vdec);
     if (j->hwdev) av_buffer_unref(&j->hwdev);
     if (j->cuda) av_buffer_unref(&j->cuda);
@@ -467,6 +671,11 @@ __declspec(dllexport) void jp_close(Jp *j) {
     }
     free(j->audio_params);
     free(j->time_bases);
+    if (j->winmm) {
+        UINT (WINAPI *end)(UINT) = (UINT (WINAPI *)(UINT))(void *)GetProcAddress(j->winmm, "timeEndPeriod");
+        if (end) end(1);
+        FreeLibrary(j->winmm);
+    }
     free(j);
 }
 
@@ -480,6 +689,13 @@ __declspec(dllexport) void *jp_open(const char *url, double at, void *d3d11_devi
     j->ic->interrupt_callback.callback = cancel;
     j->ic->interrupt_callback.opaque = token;
     InitializeSRWLock(&j->lock); InitializeConditionVariable(&j->moved);
+    // Windows sleeps in 15.6 ms steps by default. FFmpeg's D3D11VA decoder waits 2 ms (av_usleep) each time the GPU
+    // says a surface is still busy, which became a whole step; at 1 ms it is close to the 2 ms meant. mpv does the same.
+    j->winmm = LoadLibraryA("winmm.dll");
+    if (j->winmm) {
+        UINT (WINAPI *begin)(UINT) = (UINT (WINAPI *)(UINT))(void *)GetProcAddress(j->winmm, "timeBeginPeriod");
+        if (!begin || begin(1) != 0) { FreeLibrary(j->winmm); j->winmm = NULL; }
+    }
     avformat_network_init();
     AVDictionary *opts = NULL;
     av_dict_set(&opts, "reconnect", "1", 0);
@@ -545,7 +761,8 @@ __declspec(dllexport) void *jp_open(const char *url, double at, void *d3d11_devi
     if (!j->vdec->hw_device_ctx) goto fail;
     j->vdec->opaque = j;
     j->vdec->get_format = pick_format;
-    // Pictures the app holds (queued to show, on screen) on top of the decoder's own references.
+    // Pictures the app holds on top of the decoder's own references: three decoded ahead, one waiting for its time
+    // and two just copied out (freed late so the decoder doesn't reuse a surface the GPU is still reading).
     j->vdec->extra_hw_frames = 10;
     r = avcodec_open2(j->vdec, vc, NULL);
     if (r < 0) { err_text(err, errlen, "the picture decoder didn't open", r); goto fail; }
@@ -625,7 +842,7 @@ __declspec(dllexport) int jp_next_video(Jp *j, JpVideo *out, int ms) {
         if (serial != j->vserial) {
             avcodec_flush_buffers(j->vdec); j->vserial = serial;
             q_clear(&j->replay); q_clear(&j->redo);
-            j->behind = 0;
+            InterlockedExchange(&j->behind, 0);
         }
         int r = avcodec_receive_frame(j->vdec, j->vframe);
         if (r == 0) {
@@ -633,11 +850,17 @@ __declspec(dllexport) int jp_next_video(Jp *j, JpVideo *out, int ms) {
             int64_t ts = j->vframe->best_effort_timestamp != AV_NOPTS_VALUE ? j->vframe->best_effort_timestamp : j->vframe->pts;
             double pts = ts == AV_NOPTS_VALUE ? 0.0 : ts * av_q2d(j->time_bases[j->vi]) - j->start;
             int wide = 0;
+            ID3D11Texture2D *copied = NULL;
             if (j->vframe->format == AV_PIX_FMT_D3D11) {
                 out->kind = 0;
                 out->texture = j->vframe->data[0];
                 out->slice = (int)(intptr_t)j->vframe->data[1];
                 InterlockedExchange(&j->path, 1);
+            } else if (j->vframe->format == AV_PIX_FMT_CUDA && writable(j->vframe, &wide) && (copied = gpu_picture(j, j->vframe))) {
+                // Copied on the GPU: the frame can go back to the decoder now.
+                out->kind = 0; out->wide = wide;
+                out->texture = copied; out->slice = 0;
+                InterlockedExchange(&j->path, 4);
             } else if (writable(j->vframe, &wide)) {
                 out->kind = 1; out->wide = wide;
                 out->texture = NULL; out->slice = 0;
@@ -659,6 +882,7 @@ __declspec(dllexport) int jp_next_video(Jp *j, JpVideo *out, int ms) {
                     if (m->has_luminance) out->peak_nits = (float)av_q2d(m->max_luminance);
                 }
             }
+            if (copied) { out->frame = NULL; av_frame_unref(j->vframe); return 1; }
             out->frame = av_frame_clone(j->vframe);
             av_frame_unref(j->vframe);
             return out->frame ? 1 : -2;
@@ -669,9 +893,10 @@ __declspec(dllexport) int jp_next_video(Jp *j, JpVideo *out, int ms) {
         AVPacket *p = NULL;
         if (j->redo.head) p = q_take(&j->redo);
         else if (!take(j, &j->vq, ms, &p, serial)) return 0;
-        if (j->behind != j->skipping) {
-            j->vdec->skip_frame = j->behind ? AVDISCARD_NONREF : AVDISCARD_DEFAULT;
-            j->skipping = j->behind;
+        int behind = (int)j->behind;
+        if (behind != j->skipping) {
+            j->vdec->skip_frame = behind ? AVDISCARD_NONREF : AVDISCARD_DEFAULT;
+            j->skipping = behind;
         }
         r = avcodec_send_packet(j->vdec, p);
         if (j->want_sw && !j->is_sw) {
@@ -891,10 +1116,11 @@ __declspec(dllexport) int jp_copy_planes(void *frame, uint8_t *y, uint8_t *uv, i
 }
 
 // While `on`, the decoder skips pictures no other picture refers to (mpv's decoder frame drop): when the player keeps
-// dropping late pictures, decoding fewer lets it catch up instead of falling further behind. Video thread only.
-__declspec(dllexport) void jp_behind(Jp *j, int on) { j->behind = on != 0; }
+// dropping late pictures, decoding fewer lets it catch up instead of falling further behind. Any thread.
+__declspec(dllexport) void jp_behind(Jp *j, int on) { InterlockedExchange(&j->behind, on != 0); }
 
-// How pictures are being decoded: 0 not yet, 1 D3D11VA, 2 NVDEC, 3 software (*threads).
+// How pictures are being decoded: 0 not yet, 1 D3D11VA, 2 NVDEC copied through memory, 3 software (*threads),
+// 4 NVDEC copied on the GPU.
 __declspec(dllexport) int jp_decoder(Jp *j, int *threads) {
     *threads = (int)j->threads;
     return (int)j->path;

@@ -1,9 +1,10 @@
 //! The player's engine on Windows, behind `Backend` (backend.rs): FFmpeg (native/jp.c) reads the file straight from its
 //! URL and decodes the picture (on the GPU where it can) and the sound to 48 kHz stereo; this module keeps the clock,
 //! hands each picture to Rune as it falls due and plays the sound through Rune's audio output, whose heard-sample count
-//! is the clock. A D3D11VA picture stays on the GPU (`D3d11FrameBridge` copies the decoder's texture slice into a
-//! shared texture); one from NVDEC or the software decoder reaches Rune as NV12 or P010 planes in reused buffers
-//! (`Planes`), written out as soon as it is decoded.
+//! is the clock. A D3D11VA or NVDEC picture stays on the GPU (`D3d11FrameBridge` copies the decoder's texture slice, or
+//! jp.c's own copy of an NVDEC picture, into a shared texture); one from the software decoder, or from NVDEC when the
+//! GPU copy can't run, reaches Rune as NV12 or P010 planes in reused buffers (`Planes`). A decoding thread works up to
+//! three pictures ahead of the presenting one, which hands each to Rune as it falls due.
 
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -165,7 +166,8 @@ struct Shared {
     _stream: StreamLease,
 }
 
-// SAFETY: each decoder has one worker. jp_seek synchronizes with both via the C queue lock.
+// SAFETY: each decoder has one worker (pictures: the decoding thread). jp_seek synchronizes with them via the C queue
+// lock, and jp_behind is atomic.
 unsafe impl Send for Shared {}
 unsafe impl Sync for Shared {}
 
@@ -337,6 +339,7 @@ impl Video {
         let decoder = match unsafe { jp_decoder(s.j, &mut threads) } {
             1 => "FFmpeg · D3D11VA (GPU)".to_string(),
             2 => "FFmpeg · NVDEC (GPU, copied back)".to_string(),
+            4 => "FFmpeg · NVDEC (GPU, no copy to memory)".to_string(),
             3 if threads > 0 => format!("FFmpeg · software, {threads} threads"),
             3 => "FFmpeg · software".to_string(),
             _ => "FFmpeg".to_string(),
@@ -545,7 +548,7 @@ struct Planes(Mutex<Vec<[Vec<u8>; 2]>>);
 impl PlaneRecycler for Planes {
     fn recycle(&self, planes: [Vec<u8>; 2]) {
         let mut free = self.0.lock().unwrap();
-        if free.len() < 4 { free.push(planes); }
+        if free.len() < 6 { free.push(planes); }
     }
 }
 
@@ -569,57 +572,135 @@ impl Planes {
 
 enum Picture { Shared(SharedTexture), Bytes(ByteFrame) }
 
-fn video_loop(s: &Shared, mut bridge: D3d11FrameBridge, context: ID3D11DeviceContext, _device: ID3D11Device) {
+/// Pictures decoded ahead of the one waiting for its time. One wasn't enough: a 4K 12-bit picture can take longer
+/// to decode than its 42 ms slot, and the next one was late. With three, in a test of the 12-bit sample at 1.25x,
+/// the latest picture went from 50 to 20 ms late and none was dropped (3 of 432 before).
+const AHEAD: usize = 3;
+
+/// What the decoding thread hands the presenting one, in order.
+enum Item {
+    /// A picture, with its planes already written out when it is a picture in memory.
+    Picture(JpVideo, Option<[Vec<u8>; 2]>),
+    /// No more pictures for this seek.
+    End(c_int),
+    /// The decoder failed during this seek.
+    Error(c_int),
+}
+
+// SAFETY: a picture's FFmpeg frame is reference counted, and freeing it is safe on any thread.
+unsafe impl Send for Item {}
+
+#[derive(Default)]
+struct Ahead { items: Mutex<std::collections::VecDeque<Item>>, moved: Condvar, stop: AtomicBool }
+
+impl Ahead {
+    fn stopped(&self, s: &Shared) -> bool { self.stop.load(Ordering::Acquire) || s.quit.load(Ordering::Relaxed) }
+}
+
+/// Stops the decoding thread however the presenting one leaves.
+struct StopOnDrop<'a>(&'a Ahead);
+
+impl Drop for StopOnDrop<'_> {
+    fn drop(&mut self) { self.0.stop.store(true, Ordering::Release); self.0.moved.notify_all(); }
+}
+
+fn video_loop(s: &Shared, bridge: D3d11FrameBridge, context: ID3D11DeviceContext, _device: ID3D11Device) {
+    let planes = Arc::new(Planes::default());
+    let ahead = Ahead::default();
+    std::thread::scope(|scope| {
+        let stop = StopOnDrop(&ahead);
+        let decoder = std::thread::Builder::new().name("jasktv-decode".into()).spawn_scoped(scope, || decode_loop(s, &ahead, &planes));
+        if decoder.is_err() { s.fail("couldn't start the picture decoder"); return; }
+        present(s, &ahead, &planes, bridge, context);
+        drop(stop);
+    });
+    for item in ahead.items.into_inner().unwrap() {
+        if let Item::Picture(v, _) = item { unsafe { jp_release_video(v.frame) } }
+    }
+}
+
+/// Decodes up to AHEAD pictures ahead and writes out the ones in memory, so neither waits on the presenting thread.
+fn decode_loop(s: &Shared, ahead: &Ahead, planes: &Planes) {
+    // The seek whose end (or failure) was already passed on: the decoder keeps saying so until the next seek.
+    let (mut ended, mut failed) = (None, None);
+    while !ahead.stopped(s) {
+        {
+            let mut q = ahead.items.lock().unwrap();
+            while q.len() >= AHEAD && !ahead.stopped(s) { q = ahead.moved.wait_timeout(q, Duration::from_millis(20)).unwrap().0; }
+        }
+        if ahead.stopped(s) { break; }
+        let mut v: JpVideo = unsafe { std::mem::zeroed() };
+        // SAFETY: the player outlives this thread, which is the only one decoding pictures.
+        let item = match unsafe { jp_next_video(s.j, &mut v, 20) } {
+            1 => {
+                let mut prepared = None;
+                if v.kind == 1 {
+                    // Not one that will be dropped as late anyway.
+                    let late = { let c = s.clock.lock().unwrap(); v.serial != c.serial || (c.shown == Some(v.serial) && !c.paused && v.pts - s.position(&c) < -0.06) };
+                    if !late {
+                        prepared = planes.fill(&v, (v.width as u32) & !1, (v.height as u32) & !1);
+                        // The decoder can have its picture back now.
+                        if prepared.is_some() { unsafe { jp_release_video(v.frame) }; v.frame = std::ptr::null_mut(); }
+                    }
+                }
+                Item::Picture(v, prepared)
+            }
+            -1 if ended == Some(v.serial) => { std::thread::sleep(Duration::from_millis(20)); continue; }
+            -1 => { ended = Some(v.serial); Item::End(v.serial) }
+            -2 if failed == Some(v.serial) => { std::thread::sleep(Duration::from_millis(20)); continue; }
+            -2 => { failed = Some(v.serial); Item::Error(v.serial) }
+            _ => continue,
+        };
+        ahead.items.lock().unwrap().push_back(item);
+        ahead.moved.notify_all();
+    }
+}
+
+/// Shows each decoded picture at its time, dropping late ones.
+fn present(s: &Shared, ahead: &Ahead, planes: &Arc<Planes>, mut bridge: D3d11FrameBridge, context: ID3D11DeviceContext) {
     let raw_context = context.as_raw();
     // SAFETY: `context` outlives this loop.
     let Some(rune_context) = (unsafe { RuneContext::from_raw_borrowed(&raw_context) }) else { s.fail("no D3D11 context"); return };
     let mut said = None;
-    let mut pending: Option<JpVideo> = None;
-    // The pending picture's planes when it is a picture in memory, written out as soon as it is decoded, so the copy
-    // happens while the picture waits for its time rather than after (where it made each 4K picture ~10 ms late).
-    let mut prepared: Option<[Vec<u8>; 2]> = None;
+    // The picture waiting for its time, with its planes when it is a picture in memory.
+    let mut pending: Option<(JpVideo, Option<[Vec<u8>; 2]>)> = None;
+    // Decoder surfaces just copied into Rune's texture, freed two pictures later. FFmpeg hands the decoder the surface
+    // freed last, and decoding into one the GPU is still copying from makes D3D11VA wait and retry (E_PENDING).
+    let mut copied = std::collections::VecDeque::with_capacity(3);
     let mut id = 0u64;
     // Late pictures dropped in a row; from two, the decoder skips the pictures nothing refers to until one is on time.
     let (mut late_run, mut behind) = (0u32, false);
-    let planes = Arc::new(Planes::default());
     let release = |v: JpVideo| unsafe { jp_release_video(v.frame) };
     while !s.quit.load(Ordering::Relaxed) {
         if pending.is_none() {
-            let mut v: JpVideo = unsafe { std::mem::zeroed() };
-            // SAFETY: the player outlives this thread.
-            match unsafe { jp_next_video(s.j, &mut v, 20) } {
-                1 => {
-                    if v.kind == 1 {
-                        // Not one that will be dropped as late anyway.
-                        let late = { let c = s.clock.lock().unwrap(); v.serial != c.serial || (c.shown == Some(v.serial) && !c.paused && v.pts - s.position(&c) < -0.06) };
-                        if !late {
-                            prepared = planes.fill(&v, (v.width as u32) & !1, (v.height as u32) & !1);
-                            // The decoder can have its picture back now.
-                            if prepared.is_some() { unsafe { jp_release_video(v.frame) }; v.frame = std::ptr::null_mut(); }
-                        }
-                    }
-                    pending = Some(v);
-                }
-                -1 => {
+            let item = {
+                let mut q = ahead.items.lock().unwrap();
+                if q.is_empty() { q = ahead.moved.wait_timeout(q, Duration::from_millis(20)).unwrap().0; }
+                let item = q.pop_front();
+                if item.is_some() { ahead.moved.notify_all(); }
+                item
+            };
+            match item {
+                None => continue,
+                Some(Item::Picture(v, p)) => pending = Some((v, p)),
+                Some(Item::End(serial)) => {
                     let mut c = s.clock.lock().unwrap();
-                    if c.serial == v.serial && !c.ended {
+                    if c.serial == serial && !c.ended {
                         if c.shown != Some(c.serial) { drop(c); s.fail("no picture after seeking"); return; }
                         c.ended = true;
                         drop(c);
                         s.wake();
-                    } else { drop(c); }
-                    std::thread::sleep(Duration::from_millis(20));
+                    }
                     continue;
                 }
-                -2 => {
-                    if v.serial != s.clock.lock().unwrap().serial { continue; }
+                Some(Item::Error(serial)) => {
+                    if serial != s.clock.lock().unwrap().serial { continue; }
                     s.fail("the picture couldn't be decoded");
                     return;
                 }
-                _ => continue,
             }
         }
-        let v = pending.take().unwrap();
+        let (v, mut prepared) = pending.take().unwrap();
         let c = s.clock.lock().unwrap();
         if v.serial != c.serial { release(v); if let Some(p) = prepared.take() { planes.recycle(p); } continue; }
         let first = c.shown != Some(v.serial);
@@ -628,7 +709,7 @@ fn video_loop(s: &Shared, mut bridge: D3d11FrameBridge, context: ID3D11DeviceCon
             if c.paused || delay > 0.003 {
                 let wait = if c.paused { 0.02 } else { delay.min(0.02) };
                 drop(c);
-                pending = Some(v);
+                pending = Some((v, prepared));
                 std::thread::sleep(Duration::from_secs_f64(wait));
                 continue;
             }
@@ -672,7 +753,10 @@ fn video_loop(s: &Shared, mut bridge: D3d11FrameBridge, context: ID3D11DeviceCon
             { let mut c = s.clock.lock().unwrap(); c.hdr = matches!(color.transfer, Transfer::Pq | Transfer::Hlg); c.tags = (v.transfer, v.primaries, v.matrix, peak); }
             log(s.opened, &format!("colour: trc {} pri {} mtx {} full {full} peak {peak} -> {color:?}", v.transfer, v.primaries, v.matrix));
         }
-        release(v);
+        if v.kind == 0 {
+            copied.push_back(v.frame);
+            if copied.len() > 2 { unsafe { jp_release_video(copied.pop_front().unwrap()) } }
+        } else { release(v); }
         if s.clock.lock().unwrap().serial != serial || s.quit.load(Ordering::Acquire) { continue; }
         let frame = match frame {
             Some(Ok(frame)) => frame,
@@ -706,7 +790,8 @@ fn video_loop(s: &Shared, mut bridge: D3d11FrameBridge, context: ID3D11DeviceCon
             s.wake();
         }
     }
-    if let Some(p) = pending { release(p); }
+    if let Some((v, p)) = pending { release(v); if let Some(p) = p { planes.recycle(p); } }
+    for frame in copied { unsafe { jp_release_video(frame) } }
 }
 
 fn audio_loop(s: &Shared) {
