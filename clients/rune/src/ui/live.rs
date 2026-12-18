@@ -71,6 +71,8 @@ pub(crate) struct Guide {
     error: Option<&'static str>,
     /// The timeline guide is a view behind the Live TV home, as in the Compose app.
     pub(crate) in_guide: bool,
+    /// Categories hidden by the parental controls (empty when unlocked).
+    hidden: Vec<String>,
 }
 
 fn now() -> i64 {
@@ -139,6 +141,24 @@ fn is_event(title: &str) -> bool {
 }
 
 impl Guide {
+    fn set_groups(&mut self, names: std::collections::BTreeSet<String>) {
+        self.groups = vec![Group::All, Group::Favourites, Group::Sports];
+        self.groups.extend(names.into_iter().filter(|n| !self.hidden.contains(n)).map(Group::Category));
+        if matches!(&self.group, Group::Category(n) if self.hidden.contains(n)) {
+            self.group = Group::All;
+        }
+    }
+
+    /// Every category in the guide, for the parental controls.
+    pub(crate) fn categories(&self) -> Vec<String> {
+        let set: std::collections::BTreeSet<&String> = self.data.channels.iter().map(|c| &c.category).collect();
+        set.into_iter().cloned().collect()
+    }
+
+    fn shown(&self, ci: usize) -> bool {
+        !self.hidden.contains(&self.data.channels[ci].category)
+    }
+
     pub(crate) fn leave_guide(&mut self) -> bool {
         std::mem::take(&mut self.in_guide)
     }
@@ -163,6 +183,9 @@ impl Guide {
             .iter()
             .enumerate()
             .filter_map(|(i, c)| {
+                if self.hidden.contains(&c.category) {
+                    return None;
+                }
                 let keep = match &self.group {
                     Group::All => true,
                     Group::Favourites => c.favourite,
@@ -185,6 +208,13 @@ impl Guide {
 
 impl State {
     pub(crate) fn poll_live(&mut self, tx: &mut Tx) -> bool {
+        let hidden = if self.prefs.hidden_unlocked { Vec::new() } else { self.prefs.hidden.clone() };
+        if self.live.hidden != hidden {
+            self.live.hidden = hidden;
+            let names = self.live.data.channels.iter().map(|c| c.category.clone()).collect();
+            self.live.set_groups(names);
+            self.live.filter();
+        }
         let g = &mut self.live;
         let t = now();
         let changed = g.now / MIN != t / MIN;
@@ -220,8 +250,7 @@ impl State {
                                 .iter()
                                 .map(|c| c.category.clone())
                                 .collect::<std::collections::BTreeSet<_>>();
-                            g.groups = vec![Group::All, Group::Favourites, Group::Sports];
-                            g.groups.extend(names.into_iter().map(Group::Category));
+                            g.set_groups(names);
                             g.data = data;
                             g.filter();
                         }
@@ -625,7 +654,7 @@ fn sport_spots(g: &Guide, live: bool) -> Vec<Spot<'_>> {
     let horizon = g.now + 8 * 60 * MIN;
     let mut out: Vec<Spot> = Vec::new();
     for (ci, c) in g.data.channels.iter().enumerate() {
-        if !is_sport(c) {
+        if !is_sport(c) || !g.shown(ci) {
             continue;
         }
         let pick = if live {
@@ -793,7 +822,7 @@ fn home(s: &State, w: f32, _h: f32) -> El {
     }
     let live = sport_spots(g, true);
     let soon = sport_spots(g, false);
-    let favourites: Vec<usize> = g.data.channels.iter().enumerate().filter(|(_, c)| c.favourite).map(|(i, _)| i).collect();
+    let favourites: Vec<usize> = g.data.channels.iter().enumerate().filter(|(i, c)| c.favourite && g.shown(*i)).map(|(i, _)| i).collect();
     let width = (w - inset - 16.0).min(1100.0);
     // The hero: the first live game, else whatever is on your first saved channel.
     let lead = live.first().map(|o| Spot { ci: o.ci, prog: o.prog, more: o.more })

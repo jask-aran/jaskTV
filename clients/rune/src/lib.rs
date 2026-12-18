@@ -255,6 +255,12 @@ pub struct State {
     /// TV focus memory: the card last focused in each row (by row key), and the row focus last left.
     pub row_focus: HashMap<String, String>,
     pub row_left: Option<String>,
+    /// The PIN pad, while it's open.
+    pub pin_entry: Option<ui::PinEntry>,
+    /// The parental controls were unlocked with the PIN this session.
+    pub parental_ok: bool,
+    /// The on-screen keyboard for search on a TV.
+    pub tv_keys: bool,
     pub waves_time: rune::Live<f32>,
     /// The waves move until this time (seconds on `clock`), then rest so an idle window draws nothing.
     pub waves_until: f64,
@@ -962,6 +968,8 @@ fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             _ => return false,
         }
     }
+    if matches!(&ev.key, Key::Escape) && s.pin_entry.take().is_some() { return true; }
+    if matches!(&ev.key, Key::Escape) && std::mem::take(&mut s.tv_keys) { return true; }
     if s.dest == Dest::Live && matches!(&ev.key, Key::Escape) && (s.live.close_picker() || (s.open.is_empty() && s.live.leave_guide())) { return true; }
     // Leave Escape, focus and activation to Rune's modal before the page shortcuts see them.
     if s.open.last().is_some_and(|o| o.sources.is_some()) { return false; }
@@ -1080,6 +1088,9 @@ pub fn start() {
         accents: HashMap::new(),
         row_focus: HashMap::new(),
         row_left: None,
+        pin_entry: None,
+        parental_ok: false,
+        tv_keys: false,
         waves_time: rune::Live::new(0.0),
         waves_until: 8.0,
         waves_last: 0.0,

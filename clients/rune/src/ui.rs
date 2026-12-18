@@ -259,9 +259,164 @@ fn browse(s: &State, w: f32, h: f32) -> El {
             root = root.child(sources_sheet(s, &o.card, page, sheet, w, h));
         }
     }
+    #[cfg(target_os = "android")]
+    if s.tv_keys && on_tv() { root = root.child(tv_keyboard(s, w)); }
+    if let Some(e) = &s.pin_entry { root = root.child(pin_pad(e)); }
     #[cfg(engine)]
     if s.devices.open { return root.child(crate::devices::sheet(s, h)); }
     root
+}
+
+// ---- family PIN --------------------------------------------------------------------------------------------------
+
+#[derive(Clone, PartialEq)]
+pub(crate) enum PinStep { Unlock, New, Confirm(String) }
+
+pub(crate) struct PinEntry { pub step: PinStep, pub digits: String, pub wrong: bool }
+
+impl PinEntry {
+    fn open(step: PinStep) -> Option<PinEntry> { Some(PinEntry { step, digits: String::new(), wrong: false }) }
+}
+
+/// A digit (or None for delete) from the PIN pad. Four digits finish the step.
+fn pin_key(s: &mut State, digit: Option<char>, tx: &mut Tx) {
+    let Some(e) = &mut s.pin_entry else { return };
+    match digit {
+        None => { e.digits.pop(); return; }
+        Some(d) if e.digits.len() < 4 => e.digits.push(d),
+        Some(_) => {}
+    }
+    if e.digits.len() < 4 { return; }
+    let digits = std::mem::take(&mut e.digits);
+    let step = e.step.clone();
+    let saved = s.prefs.pin.clone();
+    match step {
+        PinStep::Unlock if crate::prefs::pin_hash(&digits) == saved => { s.parental_ok = true; s.pin_entry = None; }
+        PinStep::Unlock => { if let Some(e) = &mut s.pin_entry { e.wrong = true; } }
+        PinStep::New => { if let Some(e) = &mut s.pin_entry { e.step = PinStep::Confirm(digits); e.wrong = false; } }
+        PinStep::Confirm(first) if first == digits => {
+            s.pin_entry = None;
+            s.parental_ok = true;
+            s.set_prefs(|p| p.pin = crate::prefs::pin_hash(&digits), tx);
+        }
+        PinStep::Confirm(_) => { if let Some(e) = &mut s.pin_entry { e.step = PinStep::New; e.wrong = true; } }
+    }
+}
+
+/// A number pad for the PIN: works with a remote's arrows as well as touch, unlike a text field.
+fn pin_pad(e: &PinEntry) -> El {
+    let title = match e.step { PinStep::Unlock => "Enter the family PIN", PinStep::New => "Choose a four-digit PIN", PinStep::Confirm(_) => "Enter it again" };
+    let note = match (&e.step, e.wrong) {
+        (PinStep::Unlock, true) => "That PIN isn't right. Try again.",
+        (PinStep::New, true) => "Those didn't match. Choose it again.",
+        _ => "",
+    };
+    let mut dots = row().gap(14.0).h(20.0).items_center();
+    for i in 0..4 {
+        dots = dots.child(el().size(14.0, 14.0).radius(7.0).fill(if i < e.digits.len() { Color::WHITE } else { white(0.2) }));
+    }
+    let key = |k: &str, id: String| el().key(id).size(72.0, 56.0).radius(14.0).center().fill(white(0.1)).hover_fill(white(0.22))
+        .cursor(Cursor::Pointer).child(label(k, 22.0, 600.0, Color::WHITE));
+    let mut grid = col().gap(10.0);
+    for r in 0..4 {
+        let mut line = row().gap(10.0);
+        for c in 0..3 {
+            let n = r * 3 + c;
+            let b = match n {
+                0..=8 => {
+                    let d = char::from(b'1' + n as u8);
+                    let b = key(&d.to_string(), format!("pin-{d}")).tv().on_press(move |s: &mut State, tx: &mut Tx| pin_key(s, Some(d), tx));
+                    if n == 0 { b.tv_first() } else { b }
+                }
+                9 => key("Cancel", "pin-cancel".into()).tv().on_press(|s: &mut State| s.pin_entry = None),
+                10 => key("0", "pin-0".into()).tv().on_press(|s: &mut State, tx: &mut Tx| pin_key(s, Some('0'), tx)),
+                _ => key("⌫", "pin-back".into()).tv().on_press(|s: &mut State, tx: &mut Tx| pin_key(s, None, tx)),
+            };
+            line = line.child(b);
+        }
+        grid = grid.child(line);
+    }
+    let panel = glass(col().key("pin-pad").padding(28.0).gap(16.0).radius(22.0).items_center(), 32.0, 0.6)
+        .border(1.0, white(0.18))
+        .child(label(title, 18.0, 700.0, c(INK)))
+        .child(dots)
+        .child(label(note, 13.0, 500.0, c(0xFF8A8F)).h(18.0))
+        .child(grid);
+    el().key("pin-shade").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(black(0.6)).center()
+        .on_press(|_: &mut State| {})
+        .child(panel.tv_scope())
+}
+
+fn parental_rows(s: &State) -> Vec<El> {
+    let p = &s.prefs;
+    let set = !p.pin.is_empty();
+    if set && !s.parental_ok {
+        return vec![setting("Locked", Some("Enter the family PIN to change these settings"),
+            button("parental-unlock", "Unlock", |s, _| s.pin_entry = PinEntry::open(PinStep::Unlock)))];
+    }
+    let mut pin_buttons = row().gap(8.0)
+        .child(button("pin-set", if set { "Change PIN" } else { "Set PIN" }, |s, _| s.pin_entry = PinEntry::open(PinStep::New)));
+    if set {
+        pin_buttons = pin_buttons.child(button("pin-remove", "Remove PIN", |s, tx| s.set_prefs(|p| p.pin.clear(), tx)));
+    }
+    let mut rows = vec![
+        setting("Family PIN", Some(if set { "A PIN is set. Hidden channels and this section need it." } else { "Locks hidden channels and this section" }), pin_buttons),
+        setting("Show hidden channels", Some("Hidden categories come back in Live TV until you turn this off"),
+            toggle("hidden-unlocked", p.hidden_unlocked, |s, tx| s.set_prefs(|p| p.hidden_unlocked = !p.hidden_unlocked, tx))),
+    ];
+    let categories = s.live.categories();
+    if categories.is_empty() {
+        rows.push(setting("Hidden categories", Some("Open Live TV once to list its categories here"), el()));
+    }
+    for (i, name) in categories.into_iter().enumerate() {
+        let on = p.hidden.contains(&name);
+        let flip = name.clone();
+        let t = el().key(format!("toggle-hide-{i}")).w(44.0).h(26.0).radius(13.0).cursor(Cursor::Pointer)
+            .fill(if on { white(0.9) } else { white(0.14) }).border(1.0, white(0.12))
+            .tv().on_press(move |s: &mut State, tx: &mut Tx| {
+                let name = flip.clone();
+                s.set_prefs(move |p| if let Some(at) = p.hidden.iter().position(|n| *n == name) { p.hidden.remove(at); } else { p.hidden.push(name); }, tx);
+            })
+            .child(el().size(20.0, 20.0).radius(10.0).absolute(if on { 21.0 } else { 3.0 }, 3.0).fill(if on { c(0x111111) } else { white(0.85) }));
+        rows.push(setting(&format!("Hide {name}"), None, t));
+    }
+    rows
+}
+
+// ---- TV keyboard -------------------------------------------------------------------------------------------------
+
+/// The search keyboard on a TV: a grid the remote's arrows move over (a text field needs the system keyboard, which
+/// a remote drives poorly), as the Compose app's JaskTvKeyboard. Results fill the page behind as you type.
+#[cfg(target_os = "android")]
+fn tv_keyboard(s: &State, w: f32) -> El {
+    const KEYS: &str = "abcdefghijklmnopqrstuvwxyz1234567890";
+    const COLS: usize = 12;
+    let typed = if s.query.text.is_empty() { "Search films, shows and people".to_string() } else { s.query.text.clone() };
+    let key = |id: String, k: String, wide: f32| el().key(id).h(46.0).w(wide).radius(10.0).center().fill(white(0.1)).hover_fill(white(0.24))
+        .cursor(Cursor::Pointer).child(label(k, 18.0, 600.0, Color::WHITE));
+    let mut grid = col().gap(8.0);
+    let chars: Vec<char> = KEYS.chars().collect();
+    for line in chars.chunks(COLS) {
+        let mut r = row().gap(8.0);
+        for &ch in line {
+            let b = key(format!("kb-{ch}"), ch.to_string(), 52.0).tv()
+                .on_press(move |s: &mut State| { let t = format!("{}{ch}", s.query.text); s.query = rune::TextEdit::new(t); });
+            r = r.child(if ch == 'a' { b.tv_first() } else { b });
+        }
+        grid = grid.child(r);
+    }
+    let actions = row().gap(8.0)
+        .child(key("kb-space".into(), "Space".into(), 172.0).tv().on_press(|s: &mut State| { let t = format!("{} ", s.query.text); s.query = rune::TextEdit::new(t); }))
+        .child(key("kb-back".into(), "⌫".into(), 112.0).tv().on_press(|s: &mut State| { let mut t = s.query.text.clone(); t.pop(); s.query = rune::TextEdit::new(t); }))
+        .child(key("kb-clear".into(), "Clear".into(), 112.0).tv().on_press(|s: &mut State| s.query = rune::TextEdit::new("")))
+        .child(key("kb-done".into(), "Done".into(), 172.0).tv().on_press(|s: &mut State| s.tv_keys = false));
+    let panel = glass(col().key("tv-keys").padding(22.0).gap(14.0).radius(22.0), 32.0, 0.7).border(1.0, white(0.18))
+        .child(row().h(48.0).px(16.0).radius(12.0).items_center().fill(white(0.08)).gap(10.0)
+            .child(icon(&icons::SEARCH, 20.0).color(c(0xD8D8D8)))
+            .child(label(typed, 18.0, 500.0, if s.query.text.is_empty() { white(0.5) } else { Color::WHITE }).truncate().shrink()))
+        .child(grid).child(actions);
+    let width = 12.0 * 52.0 + 11.0 * 8.0 + 44.0;
+    el().key("tv-keys-wrap").pin(Some(((w - width) / 2.0).max(0.0)), None, None, Some(24.0)).child(panel.tv_scope())
 }
 
 const WAVES_WGSL: &str = r#"
@@ -544,6 +699,15 @@ fn watching_card(s: &State, w: &Watching, n: usize, line: &str) -> El {
 }
 
 fn search_field(s: &State) -> El {
+    #[cfg(target_os = "android")]
+    if on_tv() {
+        let typed = if s.query.text.is_empty() { "Search".to_string() } else { s.query.text.clone() };
+        return row().key("search").w_full().h(SEARCH_H).radius(21.0).px(14.0).gap(9.0).items_center().fill(white(0.07))
+            .hover_fill(white(0.16)).border(1.0, white(0.1)).cursor(Cursor::Pointer)
+            .tv().on_press(|s: &mut State| s.tv_keys = true)
+            .child(icon(&icons::SEARCH, 18.0).color(c(0xD8D8D8)))
+            .child(label(typed, 14.0, 400.0, if s.query.text.is_empty() { c(0xA8A8A8) } else { c(0xF5F5F5) }).truncate().shrink());
+    }
     let field = text_input(&s.query, TextStyle::new(14.0, 400.0)).key("search").label("Search")
         .placeholder("Search", c(0xA8A8A8)).color(c(0xF5F5F5)).grow(1.0).shrink()
         .on_edit(|s: &mut State| &mut s.query);
@@ -1859,6 +2023,7 @@ fn settings_page(s: &State, w: f32) -> El {
             setting("Player", Some(engine), el()),
             setting("Keys", Some("Space or K play and pause · ← → 10 s · ↑ ↓ volume · M mute · F full screen · Esc back"), el()),
         ]))
+        .child(section("Parental controls", parental_rows(s)))
         .child(section("About", vec![
             setting("jaskTV for Windows and the web", Some(concat!("Version ", env!("CARGO_PKG_VERSION"), " · built with Rune")), el()),
         ]))

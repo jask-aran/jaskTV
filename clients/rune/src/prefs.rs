@@ -20,10 +20,26 @@ pub struct Prefs {
     pub subtitles: u8,
     /// On a TV, switch the display's refresh rate to suit what's playing.
     pub match_frame_rate: bool,
+    /// The family PIN, kept as a hash (`pin_hash`), or empty when none is set.
+    pub pin: String,
+    /// Live TV categories hidden behind the PIN.
+    pub hidden: Vec<String>,
+    /// Show hidden categories anyway (set from the parental controls, behind the PIN).
+    pub hidden_unlocked: bool,
+}
+
+/// A hash of a PIN, so the settings file doesn't hold it as written.
+pub fn pin_hash(pin: &str) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in "jasktv-pin:".bytes().chain(pin.bytes()) {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100_0000_01b3);
+    }
+    format!("{h:016x}")
 }
 
 impl Default for Prefs {
-    fn default() -> Self { Prefs { size: 0, glass: 1, background: 0, reduce_motion: false, autoplay: true, audio_language: 0, subtitles: 0, match_frame_rate: true } }
+    fn default() -> Self { Prefs { size: 0, glass: 1, background: 0, reduce_motion: false, autoplay: true, audio_language: 0, subtitles: 0, match_frame_rate: true, pin: String::new(), hidden: Vec::new(), hidden_unlocked: false } }
 }
 
 #[cfg(target_os = "android")]
