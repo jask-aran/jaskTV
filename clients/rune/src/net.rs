@@ -21,6 +21,7 @@ const ACCOUNT_SERVER: &str = "https://jasktv-account-staging.jaskarann-singhh.wo
 #[cfg(not(target_arch = "wasm32"))]
 pub fn start() {
     if BASE.get().is_some() { return; }
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let base = match std::env::var("JASKTV_SERVER") {
         Ok(s) if !s.trim().is_empty() => s.trim().trim_end_matches('/').to_string(),
         _ => {

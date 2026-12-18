@@ -1,6 +1,8 @@
 //! The screens. Sizes and colours follow the Compose desktop app (desktop/…/DesktopChrome.kt, JaskDesktop.kt and the
 //! shared SharedMediaHome.kt), so the two read the same side by side.
 
+pub(crate) mod live;
+
 use std::borrow::Cow;
 use rune::{Align, BackdropBlur, Color, Cursor, Cx, El, ElementShader, GrowthSpec, Phase, ScrollSpec, ShaderSpec, Side, SurfaceFit, TextStyle, Tx, col, el, icon, row, text, text_input};
 
@@ -118,12 +120,15 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         else { match s.dest {
             Dest::Movies | Dest::Shows => home_page(s, if s.dest == Dest::Shows { 1 } else { 0 }, w, h),
             Dest::Library => library_page(s, w),
-            Dest::Live => message("Live TV comes next on desktop."),
+            Dest::Live => live::page(s, w, h),
             Dest::Settings => settings_page(s, w),
         } };
+    let content = if s.dest == Dest::Live && s.open.is_empty() && s.results.is_none() && s.searched.is_empty() {
+        page // Live owns both scroll axes and keeps its toolbar outside the viewport.
+    } else { col().key("page").w_full().h_full().scroll(ScrollSpec { stick_bottom: false }).child(page) };
     let mut root = el().w_full().h_full().fill(c(CANVAS))
         .child(waves(s))
-        .child(col().key("page").w_full().h_full().scroll(ScrollSpec { stick_bottom: false }).child(page))
+        .child(content)
         // A shade along the top, so the caption buttons read over bright art (as the Compose app's top fade).
         .child(el().key("top-shade").pin(Some(0.0), Some(0.0), Some(0.0), None).h(72.0).gradient(black(0.5), black(0.0)))
         // The top strip moves the window (Windows' caption buttons sit over its right end).
@@ -1275,10 +1280,19 @@ fn player(s: &State, p: &Play, w: f32, h: f32) -> El {
             .on_press(|s: &mut State| if let Some(p) = &mut s.play { p.toggle(); })
             .child(icon(if playing { &icons::PAUSE } else { &icons::PLAY }, 26.0).color(Color::WHITE))
             .child(label(if playing { "Pause" } else { "Play" }, 15.0, 600.0, Color::WHITE)));
-    for (image, help, delta) in [(&icons::REWIND, "Back 10 s (←)", -10.0), (&icons::FORWARD, "Forward 10 s (→)", 10.0)] {
-        buttons = buttons.child(player_circle(image, help, 44.0).on_press(move |s: &mut State| {
-            if let Some(p) = &s.play { s.seek_to(p.time() + delta); }
-        }));
+    if p.is_live() {
+        for (word, step) in [("CH −", -1), ("CH +", 1)] {
+            buttons = buttons.child(el().h(44.0).px(14.0).radius(22.0).center().fill(white(0.22))
+                .hover_fill(white(0.32)).cursor(Cursor::Pointer).help(if step < 0 { "Previous channel (←)" } else { "Next channel (→)" })
+                .on_press(move |s: &mut State| s.channel(step))
+                .child(label(word, 14.0, 600.0, Color::WHITE)));
+        }
+    } else {
+        for (image, help, delta) in [(&icons::REWIND, "Back 10 s (←)", -10.0), (&icons::FORWARD, "Forward 10 s (→)", 10.0)] {
+            buttons = buttons.child(player_circle(image, help, 44.0).on_press(move |s: &mut State| {
+                if let Some(p) = &s.play { s.seek_to(p.time() + delta); }
+            }));
+        }
     }
     if !p.queue.is_empty() {
         buttons = buttons.child(player_circle(&icons::NEXT, "Next episode", 44.0).on_press(|s: &mut State, tx: &mut Tx| s.next(tx)));
@@ -1287,10 +1301,11 @@ fn player(s: &State, p: &Play, w: f32, h: f32) -> El {
     buttons = buttons
         .child(player_circle(if p.muted || p.volume == 0.0 { &icons::MUTE } else { &icons::SOUND }, &volume, 44.0)
             .on_press(|s: &mut State| if let Some(p) = &mut s.play { p.adjust_volume(None); }))
-        .child(label(format!("{} / {}", clock_text(at), clock_text(dur)), 14.0, 500.0, white(0.9)).pl(6.0))
+        .child(label(if p.is_live() { "● LIVE".to_string() } else { format!("{} / {}", clock_text(at), clock_text(dur)) }, 14.0, 500.0, white(0.9)).pl(6.0))
         .child(el().grow(1.0));
     #[cfg(windows)]
-    if p.video.is_some() {
+    // Audio track switching seeks to the current position, which a live stream cannot do.
+    if p.video.is_some() && !p.is_live() {
         let tracks = if compact { player_circle(&icons::CAPTIONS, "Audio & subtitles", 44.0) }
             else { row().h(44.0).px(20.0).gap(8.0).radius(22.0).items_center().fill(white(0.22)).hover_fill(white(0.32))
                 .border(1.0, white(0.18)).cursor(Cursor::Pointer)
@@ -1309,7 +1324,9 @@ fn player(s: &State, p: &Play, w: f32, h: f32) -> El {
         .child(player_circle(&icons::FULLSCREEN, if s.fullscreen { "Exit fullscreen (F)" } else { "Fullscreen (F)" }, 44.0)
             .on_press(|s: &mut State, tx: &mut Tx| { tx.instant(); s.fullscreen = !s.fullscreen; tx.set_full_screen(s.fullscreen); }));
     let bottom = col().key("player-bottom").transition(rune::Transition::opacity()).pin(Some(0.0), None, Some(0.0), Some(0.0)).h(h.min(260.0)).px(28.0).pb(22.0).gap(10.0).justify_end()
-        .gradient(black(0.0), black(0.75)).child(seek).child(buttons.w(bar_w));
+        .gradient(black(0.0), black(0.75));
+    let bottom = if p.is_live() { bottom } else { bottom.child(seek) };
+    let bottom = bottom.child(buttons.w(bar_w));
     root = root.child(top).child(bottom);
     if !s.fullscreen {
         root = root.child(el().key("player-drag").pin(Some(0.0), Some(0.0), Some(140.0), None).h(band).window_drag());
