@@ -75,5 +75,8 @@ pub trait Backend {
 /// Starts playing `url` (a server URL that redirects to the file, or the file) at `start` seconds, after `delay` (a
 /// provider that was busy may need a moment to let go of the last connection), with this platform's engine.
 pub fn open(url: String, start: f64, waker: Option<Waker>, prefs: crate::prefs::Prefs, delay: Duration) -> Box<dyn Backend> {
-    Box::new(crate::video::Video::open_after(url, start, waker, prefs, delay))
+    #[cfg(windows)]
+    return Box::new(crate::video::Video::open_after(url, start, waker, prefs, delay));
+    #[cfg(target_os = "android")]
+    return Box::new(crate::mpv::Mpv::open_after(url, start, waker, prefs, delay));
 }

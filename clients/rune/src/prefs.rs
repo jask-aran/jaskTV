@@ -24,7 +24,10 @@ impl Default for Prefs {
     fn default() -> Self { Prefs { size: 0, glass: 1, background: 0, reduce_motion: false, autoplay: true, audio_language: 0, subtitles: 0 } }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(target_os = "android")]
+fn path() -> Option<std::path::PathBuf> { Some(rune::android::files_dir()?.join("rune.json")) }
+
+#[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
 fn path() -> Option<std::path::PathBuf> {
     let base = std::env::var_os("APPDATA").or_else(|| std::env::var_os("XDG_CONFIG_HOME")).map(std::path::PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config")))?;

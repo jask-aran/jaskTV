@@ -8,8 +8,12 @@ mod net;
 pub mod prefs;
 #[cfg(windows)]
 mod video;
-#[cfg(windows)]
+#[cfg(engine)]
 mod backend;
+#[cfg(target_os = "android")]
+mod mpv;
+#[cfg(target_os = "android")]
+pub mod android;
 mod ui;
 mod components;
 #[cfg(windows)]
@@ -53,7 +57,7 @@ struct SourcesSheet {
 /// The stats panel's measurements, sampled once a second while playing.
 #[derive(Default)]
 pub struct StreamStats {
-    #[cfg(windows)] pub last: backend::Reading,
+    #[cfg(engine)] pub last: backend::Reading,
     pub at: f64,
     /// (bytes, video seconds read) points while reading moves forward, for the stream's own bitrate.
     pub media: std::collections::VecDeque<(i64, f64)>,
@@ -100,10 +104,10 @@ pub struct Play {
     pub error: Option<String>,
     /// On Windows, the platform's engine plays the file itself (backend.rs; FFmpeg there); None once it fell back to
     /// the server's remuxed stream (`player`), which restarts at every seek. The browser always uses that stream.
-    #[cfg(windows)]
+    #[cfg(engine)]
     pub video: Option<Box<dyn backend::Backend>>,
     /// Times direct play was tried again after the provider said it was busy (a 5xx: its connection limit).
-    #[cfg(windows)]
+    #[cfg(engine)]
     pub busy_tries: u32,
 }
 
@@ -117,13 +121,13 @@ impl Play {
         self.stats_open = false;
     }
 
-    #[cfg(windows)]
+    #[cfg(engine)]
     fn toggle_menu(&mut self, menu: PlayerMenu) {
         self.player_menu = (self.player_menu != Some(menu)).then_some(menu);
     }
 
     pub fn time(&self) -> f64 {
-        #[cfg(windows)]
+        #[cfg(engine)]
         if let Some(v) = &self.video { return v.time(); }
         self.offset + self.player.as_ref().map(|p| p.time()).unwrap_or(0.0)
     }
@@ -133,12 +137,12 @@ impl Play {
     }
 
     pub fn playing(&self) -> bool {
-        #[cfg(windows)]
+        #[cfg(engine)]
         if let Some(v) = &self.video { return v.playing(); }
         self.player.as_ref().is_some_and(|p| p.is_playing())
     }
     pub fn toggle(&mut self) {
-        #[cfg(windows)]
+        #[cfg(engine)]
         if let Some(v) = &self.video {
             if v.ended() && !self.is_live() { v.seek(0.0); v.set_playing(true); } else { v.set_playing(!v.playing()); }
             return;
@@ -154,14 +158,14 @@ impl Play {
     }
 
     fn apply_volume(&self) {
-        #[cfg(windows)]
+        #[cfg(engine)]
         if let Some(v) = &self.video { v.set_volume(if self.muted { 0.0 } else { self.volume }); }
         if let Some(pl) = &self.player { pl.set_volume(self.volume); pl.set_muted(self.muted); }
     }
 
     /// Only before the file's first picture.
     pub fn loading(&self) -> bool {
-        #[cfg(windows)]
+        #[cfg(engine)]
         if let Some(v) = &self.video { return !self.opened && v.loading(); }
         !self.opened && self.player.as_ref().is_none_or(|pl| matches!(pl.state(), rune::PlayerState::Loading))
     }
@@ -615,18 +619,18 @@ impl State {
         devices::playback_changed(self);
         if let Some(old) = self.play.take().and_then(|p| p.player) { old.pause(); }
         let start = item.start.filter(|ms| *ms > 5_000).map(|ms| ms as f64 / 1000.0).unwrap_or(0.0);
-        #[cfg(windows)]
+        #[cfg(engine)]
         let video = backend::open(net::url(&format!("/api/direct?k={}", enc(&item.media_key))), start, self.waker.clone(), self.prefs.clone(), std::time::Duration::ZERO);
         self.play = Some(Play {
             player: None, previous: None, opened: false, item, queue, offset: start, duration: 0.0,
             saved_at: self.clock, shown_until: self.clock + 3.0, scrub: None, hover_at: None, error: None,
             volume: 1.0, muted: false, fill: false, player_menu: None, stats_open: false, stream: StreamStats::default(), was_shown: true,
-            #[cfg(windows)]
+            #[cfg(engine)]
             video: Some(video),
-            #[cfg(windows)]
+            #[cfg(engine)]
             busy_tries: 0,
         });
-        #[cfg(not(windows))]
+        #[cfg(not(engine))]
         if self.play.as_ref().is_some_and(Play::is_live) {
             let p = self.play.as_mut().unwrap();
             let player = Player::url(net::url(&format!("/api/direct?k={}", enc(&p.item.media_key))));
@@ -638,7 +642,7 @@ impl State {
 
     fn fall_back(&mut self, at: f64) {
         let Some(p) = &mut self.play else { return };
-        #[cfg(windows)]
+        #[cfg(engine)]
         { p.video = None; }
         p.close_panels();
         let key = p.item.media_key.clone();
@@ -660,7 +664,7 @@ impl State {
         let Some(p) = &mut self.play else { return };
         if p.is_live() { return; }
         let at = if p.duration > 0.0 { at.clamp(0.0, (p.duration - 2.0).max(0.0)) } else { at.max(0.0) };
-        #[cfg(windows)]
+        #[cfg(engine)]
         if let Some(v) = &p.video { v.seek(at); return; }
         if let Some(old) = p.player.take() {
             old.pause();
@@ -703,7 +707,7 @@ impl State {
 
 /// One stream sample: bitrate as bits read per second of video read (right even while the read-ahead is full and
 /// reading pauses), download as bits per wall second, drops over the last 10 s.
-#[cfg(windows)]
+#[cfg(engine)]
 fn sample(st: &mut StreamStats, r: backend::Reading, now: f64) {
     st.at = now;
     st.last = r;
@@ -734,7 +738,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     #[cfg(windows)]
     if net::embedded() { devices::poll(s, tx); }
     let mut changed_stats = false;
-    #[cfg(windows)]
+    #[cfg(engine)]
     if let Some(p) = &mut s.play {
         if now - p.stream.at >= 1.0 {
             if let Some(r) = p.video.as_ref().and_then(|v| v.reading()) { sample(&mut p.stream, r, now); }
@@ -807,12 +811,12 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             if n > 1 { s.hero[i] = (s.hero[i] + 1) % n; changed = true; tx.animated(); }
         }
     }
-    #[cfg(windows)]
+    #[cfg(engine)]
     let (waker, prefs) = (s.waker.clone(), s.prefs.clone());
     if let Some(p) = &mut s.play {
         if now - p.saved_at > 10.0 { p.saved_at = now; save_position(p); }
         let state = p.player.as_ref().map(|pl| pl.state());
-        #[cfg(windows)]
+        #[cfg(engine)]
         if let Some(v) = &p.video {
             p.duration = if p.is_live() { 0.0 } else { v.duration() };
             p.opened |= !v.loading();

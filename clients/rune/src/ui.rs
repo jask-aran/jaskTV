@@ -11,7 +11,7 @@ use crate::icons;
 use crate::model::*;
 use crate::model::Copy as MovieCopy;
 use crate::net;
-#[cfg(windows)]
+#[cfg(engine)]
 use crate::PlayerMenu;
 use crate::{Dest, Play, State};
 
@@ -1242,7 +1242,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32) -> El {
             if p.panels_open() { p.close_panels(); } else { p.toggle(); }
             p.shown_until = s.clock + 3.0;
         });
-    #[cfg(windows)]
+    #[cfg(engine)]
     if let Some(v) = &p.video { root = root.child(picture().native_surface(v.surface(), fit)); }
     if let Some(pl) = &p.player {
         root = root.child(picture().video(pl, fit));
@@ -1264,7 +1264,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32) -> El {
     let skip = if let Some(r) = in_range(p.item.intro) { Some(("Skip intro".to_string(), Some(r[1]))) }
         else if let Some(r) = in_range(p.item.credits) { Some((if p.queue.is_empty() { "Skip credits".to_string() } else { "Next episode".to_string() }, if p.queue.is_empty() { Some(r[1]) } else { None })) }
         else if !p.queue.is_empty() && dur > 0.0 && dur - t < 30.0 { Some(("Next episode".to_string(), None)) } else { None };
-    #[cfg(windows)]
+    #[cfg(engine)]
     if let Some(cue) = p.video.as_ref().and_then(|v| v.subtitle_at(t)) {
         let bottom = if shown { 132.0 } else { 40.0 } + if skip.is_some() { 56.0 } else { 0.0 };
         root = root.child(label(cue, 28.0, 600.0, Color::WHITE).key("subtitle")
@@ -1333,9 +1333,9 @@ fn player(s: &State, p: &Play, w: f32, h: f32) -> El {
         })
         .child({
             // What's read ahead, lighter, behind the played part.
-            #[cfg(windows)]
+            #[cfg(engine)]
             let loaded = if dur > 0.0 && p.stream.last.read_to > 0.0 { (p.stream.last.read_to / dur) as f32 } else { 0.0 };
-            #[cfg(not(windows))]
+            #[cfg(not(engine))]
             let loaded = 0.0f32;
             el().w(bar_w).h(4.0).radius(2.0).fill(white(0.2))
                 .child(el().pin(Some(0.0), Some(0.0), None, Some(0.0)).w(bar_w * loaded.clamp(0.0, 1.0)).radius(2.0).fill(white(0.4)))
@@ -1372,7 +1372,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32) -> El {
             .on_press(|s: &mut State| if let Some(p) = &mut s.play { p.adjust_volume(None); }))
         .child(label(if p.is_live() { "● LIVE".to_string() } else { format!("{} / {}", clock_text(at), clock_text(dur)) }, 14.0, 500.0, white(0.9)).pl(6.0))
         .child(el().grow(1.0));
-    #[cfg(windows)]
+    #[cfg(engine)]
     // Audio track switching seeks to the current position, which a live stream cannot do.
     if p.video.is_some() && !p.is_live() {
         let tracks = if compact { player_circle(&icons::CAPTIONS, "Audio & subtitles", 44.0) }
@@ -1411,11 +1411,11 @@ fn player(s: &State, p: &Play, w: f32, h: f32) -> El {
             .fill(black(0.75)).border(1.0, white(0.18))
             .child(label(clock_text(f as f64 * dur), 13.0, 600.0, Color::WHITE)));
     }
-    #[cfg(windows)]
+    #[cfg(engine)]
     if p.stats_open {
         if let Some(v) = &p.video { root = root.child(stats_panel(v.as_ref(), p, t, s.fullscreen)); }
     }
-    #[cfg(windows)]
+    #[cfg(engine)]
     if p.player_menu == Some(PlayerMenu::Speed) {
         if let Some(v) = &p.video {
             let now = v.speed();
@@ -1435,7 +1435,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32) -> El {
             root = root.child(menu);
         }
     }
-    #[cfg(windows)]
+    #[cfg(engine)]
     if p.player_menu == Some(PlayerMenu::Tracks) {
         if let Some(v) = &p.video { root = root.child(tracks_panel(v.as_ref(), h)); }
     }
@@ -1444,7 +1444,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32) -> El {
 
 /// Stream info, laid out as the Android player's: a header with how healthily it plays, the stream's own bitrate
 /// with its last minute drawn, then what is playing.
-#[cfg(windows)]
+#[cfg(engine)]
 fn stats_panel(v: &dyn crate::backend::Backend, p: &Play, t: f64, fullscreen: bool) -> El {
     let st = &p.stream;
     let ahead = (st.last.read_to - t).max(0.0);
@@ -1487,7 +1487,7 @@ fn stats_panel(v: &dyn crate::backend::Backend, p: &Play, t: f64, fullscreen: bo
         .child(header).child(row().w_full().gap(24.0).child(left).child(right))
 }
 
-#[cfg(windows)]
+#[cfg(engine)]
 fn tracks_panel(v: &dyn crate::backend::Backend, h: f32) -> El {
     let tracks = v.tracks();
 
@@ -1566,14 +1566,14 @@ fn settings_page(s: &State, w: f32) -> El {
             setting("Core", Some(&net::base()), button("open-dashboard", "Open dashboard", |_, tx| { let _ = tx.open_url(&net::url("/")); })),
         ]))
         .child(section("Playback", vec![
-            #[cfg(windows)]
+            #[cfg(engine)]
             setting("Play next episode automatically", None,
                 toggle("autoplay", p.autoplay, |s, tx| s.set_prefs(|p| p.autoplay = !p.autoplay, tx))),
-            #[cfg(windows)]
+            #[cfg(engine)]
             setting("Audio language", None,
                 segmented("audio-language", &["File's default", "English", "Original"], p.audio_language as usize,
                     |s, i, tx| s.set_prefs(|p| p.audio_language = i as u8, tx))),
-            #[cfg(windows)]
+            #[cfg(engine)]
             setting("Subtitles", None,
                 segmented("subtitles", &["Off", "English", "When the audio isn't English"], p.subtitles as usize,
                     |s, i, tx| s.set_prefs(|p| p.subtitles = i as u8, tx))),

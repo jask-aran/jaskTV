@@ -31,7 +31,11 @@ pub fn start() {
     let base = match std::env::var("JASKTV_SERVER") {
         Ok(s) if !s.trim().is_empty() => s.trim().trim_end_matches('/').to_string(),
         _ => {
+            #[cfg(not(target_os = "android"))]
             let dir = std::env::var_os("APPDATA").map(std::path::PathBuf::from).unwrap_or_else(|| ".".into()).join("jaskTV").join("core");
+            // Android: the app's private files folder (/data/data/<package>/files/core).
+            #[cfg(target_os = "android")]
+            let dir = rune::android::files_dir().unwrap_or_else(|| ".".into()).join("core");
             let config = dir.join("jasktv-core.json");
             if !config.exists() {
                 let _ = std::fs::create_dir_all(&dir);
