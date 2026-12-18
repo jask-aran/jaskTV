@@ -26,6 +26,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod servers;
 mod sources;
 mod warm;
 
@@ -160,6 +161,7 @@ impl Api {
     pub fn handle(&self, core: &Core, parts: &[&str], query: &HashMap<String, String>, body: Option<&[u8]>) -> Option<(u16, Value)> {
         // Your other devices and their remote (lanpeer.rs): answered before the catalogue is ready.
         match parts {
+            ["servers"] => return Some((200, servers::status(core))),
             ["devices"] => return Some((200, core.lan.devices())),
             ["devices", id, "command"] => return Some(match body.and_then(|b| serde_json::from_slice::<Value>(b).ok()) {
                 Some(c) if c["type"].is_string() => if core.lan.command(id, c) { (200, json!({ "sent": true })) }
