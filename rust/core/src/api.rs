@@ -26,10 +26,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod live;
 mod sources;
 mod warm;
 
 pub struct Api {
+    live: live::Guide,
     warm: warm::Warmer,
     series_loads: crate::flight::Flights<Arc<Value>>,
     index: RwLock<Option<Arc<Index>>>,
@@ -119,7 +121,7 @@ impl Api {
     pub fn new(dir: PathBuf) -> Arc<Self> {
         let _ = std::fs::create_dir_all(&dir);
         let own = std::fs::read(dir.join("positions.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-        Arc::new(Api { warm: warm::Warmer::default(), series_loads: crate::flight::Flights::new(), index: RwLock::new(None), building: AtomicBool::new(false), dir, own: Mutex::new(own),
+        Arc::new(Api { live: Default::default(), warm: warm::Warmer::default(), series_loads: crate::flight::Flights::new(), index: RwLock::new(None), building: AtomicBool::new(false), dir, own: Mutex::new(own),
             rankings: Mutex::new(HashMap::new()), series: Mutex::new(HashMap::new()), probes: Mutex::new(HashMap::new()),
             redirects: Mutex::new(HashMap::new()), torrents: Mutex::new(HashMap::new()), sizes: Mutex::new(HashMap::new()) })
     }
@@ -160,6 +162,8 @@ impl Api {
     pub fn handle(&self, core: &Core, parts: &[&str], query: &HashMap<String, String>, body: Option<&[u8]>) -> Option<(u16, Value)> {
         // Your other devices and their remote (lanpeer.rs): answered before the catalogue is ready.
         match parts {
+            ["live"] => return Some((200, self.live.window(core, query))),
+            ["live", "favourite"] => return Some(live::favourite(core, body)),
             ["devices"] => return Some((200, core.lan.devices())),
             ["devices", id, "command"] => return Some(match body.and_then(|b| serde_json::from_slice::<Value>(b).ok()) {
                 Some(c) if c["type"].is_string() => if core.lan.command(id, c) { (200, json!({ "sent": true })) }
@@ -291,7 +295,9 @@ impl Api {
     /// /media URL), so a player that reads MKV and seeks by byte range (Media Foundation, mpv) plays it as it is.
     pub fn direct(&self, core: &Core, request: tiny_http::Request, key: &str) {
         let host = request.headers().iter().find(|h| h.field.equiv("Host")).map(|h| h.value.as_str().to_string()).unwrap_or_else(|| "127.0.0.1".into());
-        let to = if key.starts_with("tor:") { self.torrent_url(core, key, &host) } else if let Some(id) = key.strip_prefix("own:") { core.media.as_ref().and_then(|m| m.file(id))
+        // Do not probe a live channel first. A second connection can exhaust the playlist's limit.
+        let to = if key.starts_with("live|") { live::direct(core, key) }
+        else if key.starts_with("tor:") { self.torrent_url(core, key, &host) } else if let Some(id) = key.strip_prefix("own:") { core.media.as_ref().and_then(|m| m.file(id))
             .map(|p| format!("/media/{id}/file.{}", p.extension().and_then(|e| e.to_str()).unwrap_or("mkv"))) } else {
             self.index().and_then(|ix| self.source(core, &ix, key)).map(|(input, agent)| self.redirected(&input, agent.as_deref()))
         };
