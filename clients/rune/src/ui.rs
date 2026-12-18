@@ -1326,7 +1326,9 @@ fn player(s: &State, p: &Play, w: f32, h: f32) -> El {
     }
     // Windowed, the row sits below a band that moves the window (Windows' caption buttons sit over its right end),
     // so the clock reaches the corner as in the Compose app.
-    let band = if s.fullscreen { 0.0 } else { 34.0 };
+    // Android has no window to move, so the player always lays out as fullscreen there.
+    let windowed = !s.fullscreen && !cfg!(target_os = "android");
+    let band = if windowed { 34.0 } else { 0.0 };
     let top = row().key("player-top").transition(rune::Transition::opacity()).pin(Some(0.0), Some(0.0), Some(0.0), None).h(180.0 + band).pl(28.0)
         .pr(28.0).pt(22.0 + band).gap(16.0)
         .gradient(black(0.72), black(0.0))
@@ -1427,7 +1429,9 @@ fn player(s: &State, p: &Play, w: f32, h: f32) -> El {
     }
     buttons = buttons
         .child(player_circle(&icons::ASPECT, if p.fill { "Fit" } else { "Fill" }, 44.0)
-            .tv().on_press(|s: &mut State| if let Some(p) = &mut s.play { p.fill = !p.fill; }))
+            .tv().on_press(|s: &mut State| if let Some(p) = &mut s.play { p.fill = !p.fill; }));
+    #[cfg(not(target_os = "android"))]
+    let buttons = buttons
         .child(player_circle(&icons::FULLSCREEN, if s.fullscreen { "Exit fullscreen (F)" } else { "Fullscreen (F)" }, 44.0)
             .tv().on_press(|s: &mut State, tx: &mut Tx| { tx.instant(); s.fullscreen = !s.fullscreen; tx.set_full_screen(s.fullscreen); }));
     let bottom = col().key("player-bottom").transition(rune::Transition::opacity()).pin(Some(0.0), None, Some(0.0), Some(0.0)).h(h.min(260.0)).px(28.0).pb(22.0).gap(10.0).justify_end()
@@ -1435,7 +1439,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32) -> El {
     let bottom = if p.is_live() { bottom } else { bottom.child(seek) };
     let bottom = bottom.child(buttons.w(bar_w));
     root = root.child(top).child(bottom);
-    if !s.fullscreen {
+    if windowed {
         root = root.child(el().key("player-drag").pin(Some(0.0), Some(0.0), Some(140.0), None).h(band).window_drag());
     }
     // The time under the pointer, above the seek bar, with a dot on the bar where it points.
@@ -1451,7 +1455,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32) -> El {
     }
     #[cfg(engine)]
     if p.stats_open {
-        if let Some(v) = &p.video { root = root.child(stats_panel(v.as_ref(), p, t, s.fullscreen)); }
+        if let Some(v) = &p.video { root = root.child(stats_panel(v.as_ref(), p, t, !windowed)); }
     }
     #[cfg(engine)]
     if p.player_menu == Some(PlayerMenu::Speed) {
