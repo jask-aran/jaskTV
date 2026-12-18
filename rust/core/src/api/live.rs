@@ -14,7 +14,8 @@ pub(super) struct Guide(Mutex<HashMap<String, Listing>>);
 
 #[derive(Default)]
 struct Listing {
-    files: Vec<(PathBuf, SystemTime)>,
+    lists: Vec<(PathBuf, SystemTime)>,
+    guides: Vec<(PathBuf, SystemTime)>,
     stations: Vec<Value>,
     categories: HashMap<String, String>,
     schedules: HashMap<String, Vec<Programme>>,
@@ -36,23 +37,30 @@ impl Listing {
             file(crate::provider::GUIDE),
             core.guides.file(source),
         ];
-        let files: Vec<_> = paths
-            .iter()
-            .flatten()
-            .filter_map(|p| Some((p.clone(), p.metadata().ok()?.modified().ok()?)))
-            .collect();
-        if files == self.files {
+        // Event lists can change far more frequently than the much larger XMLTV files.
+        let versions = |paths: &[Option<PathBuf>]| {
+            paths
+                .iter()
+                .flatten()
+                .filter_map(|p| Some((p.clone(), p.metadata().ok()?.modified().ok()?)))
+                .collect::<Vec<_>>()
+        };
+        let lists = versions(&paths[..2]);
+        if lists != self.lists {
+            self.lists = lists;
+            self.stations = rows(paths[0].clone());
+            self.categories = rows(paths[1].clone())
+                .iter()
+                .map(|v| (text(&v["category_id"]), text(&v["category_name"])))
+                .collect();
+        }
+        let guides = versions(&paths[2..]);
+        if guides == self.guides {
             return;
         }
-        *self = Self {
-            files,
-            ..Default::default()
-        };
-        self.stations = rows(paths[0].clone());
-        self.categories = rows(paths[1].clone())
-            .iter()
-            .map(|v| (text(&v["category_id"]), text(&v["category_name"])))
-            .collect();
+        self.guides = guides;
+        self.aliases.clear();
+        self.schedules.clear();
         for path in paths[2..].iter().flatten() {
             // Keep the provider's schedule when the supplementary guide has the same id.
             let mut programmes = HashMap::new();
@@ -109,7 +117,9 @@ impl Listing {
                     }
                     _ => {}
                 },
-                Event::Text(t) if field.is_some() => value.push_str(&t.unescape()?),
+                Event::Text(t) if field.is_some() => {
+                    value.push_str(&t.unescape().unwrap_or_else(|_| String::from_utf8_lossy(&t)))
+                }
                 Event::CData(t) if field.is_some() => value.push_str(&String::from_utf8_lossy(&t)),
                 Event::End(e) => match e.name().as_ref() {
                     b"channel" => channel.clear(),
@@ -156,7 +166,15 @@ impl Guide {
             .unwrap_or(now)
             .clamp(now - 24 * HOUR, now + 72 * HOUR);
         let until = from + 8 * HOUR;
-        let playlists = core.link.synced(|s| s.playlists.clone());
+        let (playlists, channel_marks) = core.link.synced(|s| {
+            let marks = s
+                .shared
+                .iter()
+                .filter(|((kind, _), _)| kind == "cm")
+                .map(|((_, key), value)| (key.clone(), value.clone()))
+                .collect::<HashMap<_, _>>();
+            (s.playlists.clone(), marks)
+        });
         let mut cache = self.0.lock().unwrap();
         let mut channels = Vec::new();
         let mut schedules = Vec::new();
@@ -187,7 +205,7 @@ impl Guide {
                 }
                 let v = slots.get(&id).copied().unwrap_or(station);
                 let key = format!("{uid}|{id}");
-                let marks = core.link.shared("cm", &key).unwrap_or_default();
+                let marks = channel_marks.get(&key).unwrap_or(&Value::Null);
                 if marks["h"] == true {
                     continue;
                 }
@@ -222,7 +240,10 @@ impl Guide {
             }
         }
         cache.retain(|k, _| active.contains(k));
-        json!({"channels":channels,"schedules":schedules,"from":from,"until":until})
+        let mut response = json!({"from":from,"until":until});
+        response["channels"] = Value::Array(channels);
+        response["schedules"] = Value::Array(schedules);
+        response
     }
 }
 
