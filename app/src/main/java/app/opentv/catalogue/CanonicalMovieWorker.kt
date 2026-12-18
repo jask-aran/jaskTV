@@ -32,21 +32,19 @@ class CanonicalMovieWorker(context: Context, params: WorkerParameters) : Corouti
         val dao = graph.database.canonicalMovies()
         val resolver = CanonicalMovieResolver(graph.httpClient, graph.settings)
         val id = "tmdb-movies"
-        app.opentv.core.StatusBus.start(id, "Matching movies to TMDB", app.opentv.core.StatusBus.Origin.TMDB, "Posters, ratings and details")
+        app.opentv.core.StatusBus.start(id, "Checking films against TMDB", app.opentv.core.StatusBus.Origin.TMDB, "Posters, ratings and details")
         val writes = mutableListOf<Pair<CanonicalMovie?, MovieIdentityMatch>>()
         val lock = Mutex()
         var lastWrite = System.currentTimeMillis()
         try {
             MatchingProgress.fromNearby(graph)
-            val counts = MatchingProgress.movies(graph)
-            var checked = counts.first
-            MatchingProgress.report(id, counts)
+            MatchingProgress.report(id, MatchingProgress.movies(graph))
             suspend fun record(title: CanonicalMovie?, links: List<MovieIdentityMatch>) = lock.withLock {
                 links.forEachIndexed { i, link -> writes += (if (i == 0) title else null) to link }
                 // Every write reloads what's on screen (see MatchingProgress.due): a few seconds apart, not every 40 titles.
                 if (MatchingProgress.due(writes.size, lastWrite)) {
-                    dao.recordBatch(writes.toList()); checked += writes.size; writes.clear(); lastWrite = System.currentTimeMillis()
-                    MatchingProgress.report(id, checked to counts.second)
+                    dao.recordBatch(writes.toList()); writes.clear(); lastWrite = System.currentTimeMillis()
+                    MatchingProgress.report(id, MatchingProgress.movies(graph))
                 }
             }
             val batch = nextBatch(graph, dao)
@@ -67,6 +65,7 @@ class CanonicalMovieWorker(context: Context, params: WorkerParameters) : Corouti
                 }.awaitAll()
             }
             lock.withLock { if (writes.isNotEmpty()) { dao.recordBatch(writes.toList()); writes.clear() } }
+            MatchingProgress.report(id, MatchingProgress.movies(graph))
             if (dao.pending(1).isNotEmpty()) {
                 WorkManager.getInstance(applicationContext).enqueueUniqueWork(NAME, ExistingWorkPolicy.APPEND_OR_REPLACE, request())
             }

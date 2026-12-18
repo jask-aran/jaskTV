@@ -13,6 +13,9 @@ typealias JaskImageLoader = @Composable (
     String?, String?, Modifier, ContentScale, Alignment, Float, ColorFilter?, ((Boolean) -> Unit)?,
 ) -> Unit
 
+/** The platform image context for prefetching (desktop: Coil's); null where the platform prefetches its own way. */
+val LocalJaskImageContext = staticCompositionLocalOf<Any?> { null }
+
 /** An artwork loader can be supplied by a fixture without opening a network connection. */
 val LocalJaskImageLoader = staticCompositionLocalOf<JaskImageLoader> {
     { url, description, modifier, scale, alignment, alpha, filter, onResult ->
@@ -40,6 +43,16 @@ private val tmdbSize = Regex("""^(https?://image\.tmdb\.org/t/p/)(?:w\d+|origina
 
 internal fun tmdbImageSize(url: String?, size: String): String? =
     url?.replaceFirst(tmdbSize, "\$1$size/")
+
+/**
+ * A tiny pre-blurred copy of [url]'s poster ([cells] pixels wide), for badge glass to draw its slice of, as the phone's
+ * rememberArtBackdrop does: made once per poster and kept, so a badge costs one small image draw. Null until it's ready
+ * (and on platforms that draw their own).
+ */
+@Composable
+internal expect fun rememberPosterFrost(url: String?, cells: Int): androidx.compose.ui.graphics.ImageBitmap?
+
+internal expect fun prefetchJaskImages(context: Any, urls: List<String>, size: JaskImageSize)
 
 internal expect fun sizedArtworkUrl(url: String?, size: JaskImageSize, layout: LayoutClass): String?
 

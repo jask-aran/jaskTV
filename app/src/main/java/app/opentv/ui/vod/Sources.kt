@@ -12,11 +12,13 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Storage
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -170,7 +172,7 @@ private fun SourceLine(r: SourceRow, busy: Boolean, mode: SourceMode, onTap: () 
  */
 @Composable
 fun SourcesSheet(title: String, subtitle: String?, mode: SourceMode, onMode: ((SourceMode) -> Unit)?, onDismiss: () -> Unit,
-    top: @Composable () -> Unit = {}, content: @Composable () -> Unit) {
+    top: @Composable () -> Unit = {}, chooseDestination: Boolean = true, content: @Composable () -> Unit) {
     app.opentv.ui.JaskSheet(onDismiss) {
         Column(Modifier.padding(horizontal = 20.dp, vertical = 8.dp).heightIn(max = 680.dp).verticalScroll(rememberScrollState())) {
             Text(title, color = Color.White, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold, maxLines = 2, overflow = TextOverflow.Ellipsis)
@@ -184,7 +186,7 @@ fun SourcesSheet(title: String, subtitle: String?, mode: SourceMode, onMode: ((S
             val core = cores.firstOrNull { "library" in it.capabilities }
             val dest by app.opentv.account.CoreLibrary.destination.collectAsState()
             // Save to: this device, or core's storage (the home library every device can play from).
-            if (mode == SourceMode.DOWNLOAD && core != null) Row(Modifier.padding(top = 10.dp), verticalAlignment = Alignment.CenterVertically,
+            if (mode == SourceMode.DOWNLOAD && core != null && chooseDestination) Row(Modifier.padding(top = 10.dp), verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("Save to", color = Color(0xFF9E9E9E), style = MaterialTheme.typography.labelMedium)
                 app.opentv.ui.settings.JaskChoicePill("This device", selected = dest == app.opentv.account.CoreLibrary.Destination.DEVICE) {
@@ -192,7 +194,7 @@ fun SourcesSheet(title: String, subtitle: String?, mode: SourceMode, onMode: ((S
                 app.opentv.ui.settings.JaskChoicePill("Home library", selected = dest == app.opentv.account.CoreLibrary.Destination.CORE) {
                     app.opentv.account.CoreLibrary.destination.value = app.opentv.account.CoreLibrary.Destination.CORE }
             }
-            else Text(if (mode == SourceMode.DOWNLOAD) "Download · saves to this device" else "Watch · streams now", color = Color(0xFF9E9E9E), style = MaterialTheme.typography.labelMedium, modifier = Modifier.padding(top = 6.dp))
+            else Text(if (!chooseDestination && core != null) "Play, download to this phone, or save to your server" else if (mode == SourceMode.DOWNLOAD) "Download · saves to this device" else "Watch · streams now", color = Color(0xFF9E9E9E), style = MaterialTheme.typography.labelMedium, modifier = Modifier.padding(top = 6.dp))
             top()
             content()
             Spacer(Modifier.padding(bottom = 14.dp))
@@ -406,4 +408,164 @@ fun FetchProviderTech(movies: List<app.opentv.data.model.Movie>) {
 fun FetchEpisodeTech(episodes: List<app.opentv.data.model.Episode>) {
     val context = androidx.compose.ui.platform.LocalContext.current
     androidx.compose.runtime.LaunchedEffect(episodes.map { it.id }) { episodes.take(8).forEach { ProviderTech.fetch(context, it) } }
+}
+
+// ---- Sources from the jaskTV server: one list, every action on every copy ----------------------------------------
+
+/** What a file's or torrent's name says, when the server hasn't probed it: codec, bit depth, sound, kind of rip. */
+private fun nameTech(name: String): List<String> {
+    val n = name.lowercase()
+    return listOfNotNull(
+        when { "x265" in n || "hevc" in n || "h265" in n || "h.265" in n -> "HEVC"; "x264" in n || "h264" in n || "h.264" in n -> "H.264"; "av1" in n -> "AV1"; else -> null },
+        "10-bit".takeIf { "10bit" in n || "10-bit" in n },
+        "Atmos".takeIf { "atmos" in n },
+        when { "7.1" in n -> "7.1"; "5.1" in n || "ddp5" in n -> "5.1"; else -> null },
+        when { "remux" in n -> "Remux"; "bluray" in n || "brrip" in n || "bdrip" in n -> "Blu-ray"; "web-dl" in n || "webdl" in n -> "WEB-DL"; "webrip" in n -> "WEBRip"; else -> null },
+    )
+}
+
+private fun resLabel(res: Int) = when (res) { 4 -> "4K"; 3 -> "1080p"; 2 -> "720p"; 1 -> "SD"; else -> "—" }
+
+/**
+ * The Sources list from the jaskTV server ([app.opentv.account.CoreSources]): every copy of the film or episode, from
+ * your server, your playlists and Prowlarr, each with what it is (version, picture, codec, HDR, sound, size, seeders)
+ * and where it's from, and three actions: Play, Download to this phone, and Save to server (which then plays from
+ * there on every device). [mode] only picks what's marked Recommended: the copy to watch, or the one sized for a
+ * phone. Filters across the top; what the server is saving shows at the top with its progress.
+ */
+@Composable
+fun ServerSourcesPanel(show: Boolean, tmdb: Long, season: Int?, episode: Int?, episodeTitle: String?, mode: SourceMode, template: app.opentv.data.model.Download,
+    onPlay: (url: String) -> Unit, toPhone: suspend (app.opentv.data.model.Download) -> String, onNone: @Composable () -> Unit,
+    /** A fixed list instead of asking the server (the screenshot fixtures). */
+    preview: app.opentv.account.CoreSources.Listing? = null) {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val scope = rememberCoroutineScope()
+    var listing by remember(tmdb, season, episode) { mutableStateOf(preview) }
+    var failed by remember(tmdb, season, episode) { mutableStateOf(false) }
+    var filter by remember { mutableStateOf("all") }
+    var busy by remember { mutableStateOf<String?>(null) }
+    val probes = remember { androidx.compose.runtime.mutableStateMapOf<String, app.opentv.account.CoreSources.Probe>() }
+    if (preview == null) androidx.compose.runtime.LaunchedEffect(tmdb, season, episode) {
+        // At once without torrents, then with them (and the playlists' sizes).
+        listing = app.opentv.account.CoreSources.list(show, tmdb, season, episode, full = false)
+        if (listing == null) { failed = true; return@LaunchedEffect }
+        app.opentv.account.CoreSources.list(show, tmdb, season, episode, full = true)?.let { listing = it }
+    }
+    // What each file is: the server probes the first few (a second or two each, then kept).
+    if (preview == null) androidx.compose.runtime.LaunchedEffect(listing?.sources?.size) {
+        listing?.sources.orEmpty().filter { it.origin != "torrent" && it.probe == null && it.key !in probes }.take(8).forEach { s ->
+            launch { app.opentv.account.CoreSources.probe(s.key)?.let { probes[s.key] = it } }
+        }
+    }
+    // Follow what the server is saving.
+    if (preview == null) androidx.compose.runtime.LaunchedEffect(listing?.saving) {
+        if (listing?.saving.orEmpty().any { it.state == "queued" || it.state == "running" }) {
+            kotlinx.coroutines.delay(2000)
+            app.opentv.account.CoreSources.list(show, tmdb, season, episode, full = false)?.let { l -> listing = listing?.copy(saving = l.saving) ?: l }
+        }
+    }
+    if (failed) { onNone(); return }
+    val l = listing
+    if (l == null) {
+        Row(Modifier.padding(vertical = 18.dp), verticalAlignment = Alignment.CenterVertically) {
+            CircularProgressIndicator(Modifier.size(18.dp), color = Color.White, strokeWidth = 2.dp)
+            Text("Finding every copy…", color = Color(0xFFD6D6D6), style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(start = 10.dp))
+        }
+        return
+    }
+    // What "download here" is called on this device.
+    val here = if ((context.resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_TYPE_MASK) ==
+        android.content.res.Configuration.UI_MODE_TYPE_TELEVISION) "This TV" else "Phone"
+    fun say(m: String) = android.widget.Toast.makeText(context, m, android.widget.Toast.LENGTH_LONG).show()
+    val all = l.sources
+    val limit = if (season != null) 4e9 else 8e9
+    val recommended = if (mode == SourceMode.WATCH) all.firstOrNull { it.origin != "torrent" }?.key
+        else (all.firstOrNull { it.origin != "torrent" && it.res in 1..3 && (it.size ?: Double.MAX_VALUE) < limit }
+            ?: all.filter { it.origin == "torrent" && it.res < 4 && (it.seeders ?: 0) >= 3 && (it.size ?: 0.0) < limit }.maxByOrNull { it.res * 100_000 + (it.seeders ?: 0) }
+            ?: all.firstOrNull())?.key
+    Column {
+        val counts = listOf("all" to all.size, "server" to all.count { it.origin == "server" }, "playlist" to all.count { it.origin == "playlist" },
+            "torrent" to all.count { it.origin == "torrent" })
+        Row(Modifier.padding(top = 10.dp).horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            counts.forEach { (k, n) ->
+                val name = when (k) { "all" -> "All"; "server" -> "Your server"; "playlist" -> "Playlists"; else -> "Torrents" }
+                val searching = k == "torrent" && l.torrents == "not asked"
+                if (k == "all" || n > 0 || searching) app.opentv.ui.settings.JaskChoicePill(if (searching) "Torrents · searching…" else "$name  $n", selected = filter == k) { filter = k }
+            }
+        }
+        l.saving.forEach { sv ->
+            val pct = if (sv.size > 0) " · ${(sv.got / sv.size * 100).toInt()}% of ${app.opentv.account.CoreSources.sizeText(sv.size)}" else ""
+            Text(when (sv.state) { "failed" -> "Couldn't save ${sv.label}: ${sv.error.orEmpty()}"; "queued" -> "Waiting to save ${sv.label} to your server"
+                else -> "Saving ${sv.label} to your server$pct" }, color = Color(0xFFE8E8E8), style = MaterialTheme.typography.labelMedium,
+                modifier = Modifier.padding(top = 10.dp).fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(Color.White.copy(alpha = 0.06f)).padding(10.dp))
+        }
+        val shown = all.filter { filter == "all" || it.origin == filter }
+        if (shown.isEmpty()) Text(if (filter == "torrent" && l.torrents == "not asked") "Searching Prowlarr…" else "Nothing here.",
+            color = Color(0xFFBDBDBD), style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(vertical = 14.dp))
+        var last = ""
+        shown.forEach { src ->
+            if (filter == "all" && src.origin != last) {
+                last = src.origin
+                Group(when (last) { "server" -> "On your server"; "playlist" -> "From your playlists"; else -> "Torrents · through your server" }, null)
+            }
+            val probe = src.probe ?: probes[src.key]
+            val res = if (src.res > 0) src.res else when (probe?.width ?: 0) { 0 -> 0; in 3800..Int.MAX_VALUE -> 4; in 1900..3799 -> 3; in 1260..1899 -> 2; else -> 1 }
+            val tech = probe?.line() ?: (nameTech(src.file.orEmpty()) + listOfNotNull(src.size?.let(app.opentv.account.CoreSources::sizeText))).joinToString(" · ")
+            val origin = listOfNotNull(src.from.takeIf(String::isNotBlank), src.seeders?.let { torrentHealth(it.toInt()) }, src.container?.takeIf(String::isNotBlank)).joinToString(" · ")
+            val isRecommended = src.key == recommended
+            Column(Modifier.padding(top = 6.dp).fillMaxWidth().clip(RoundedCornerShape(12.dp))
+                .background(Color.White.copy(alpha = if (isRecommended) 0.11f else 0.04f)).padding(horizontal = 12.dp, vertical = 10.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(resLabel(res), color = Color.White, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold,
+                        modifier = Modifier.width(48.dp).clip(RoundedCornerShape(5.dp)).background(Color.White.copy(alpha = if (res >= 3) 0.18f else 0.08f)).padding(vertical = 3.dp),
+                        textAlign = androidx.compose.ui.text.style.TextAlign.Center)
+                    Spacer(Modifier.width(10.dp))
+                    Text(src.version.ifBlank { "Copy" }, color = Color.White, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+                    if (isRecommended) Text("★ Recommended", color = Color(0xFFE8E8E8), style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(start = 8.dp))
+                    if (src.pack) Text("Season pack", color = Color(0xFFBDBDBD), style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(start = 8.dp))
+                }
+                if (tech.isNotBlank()) Text(tech, color = Color(0xFFDADADA), style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(top = 4.dp))
+                if (origin.isNotBlank()) Text(origin, color = Color(0xFF9E9E9E), style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(top = 2.dp))
+                Row(Modifier.padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    fun run(tag: String, action: suspend () -> String?) {
+                        if (busy != null) return
+                        busy = "$tag${src.key}"
+                        scope.launch { val m = runCatching { action() }.getOrElse { "That didn't start" }; busy = null; if (m != null) say(m) }
+                    }
+                    ActionPill("Play", Icons.Filled.PlayArrow, primary = isRecommended && mode == SourceMode.WATCH, busy = busy == "p${src.key}") {
+                        run("p") { val url = app.opentv.account.CoreSources.directUrl(src.key) ?: return@run "Your jaskTV server isn't reachable"
+                            onPlay(url); null }
+                    }
+                    if (src.device) ActionPill(here + (src.size?.let { " · " + app.opentv.account.CoreSources.sizeText(it) } ?: ""), Icons.Filled.Download,
+                        primary = isRecommended && mode == SourceMode.DOWNLOAD, busy = busy == "d${src.key}") {
+                        run("d") { app.opentv.core.NotificationPermission.askIfNeeded(context)
+                            val url = app.opentv.account.CoreSources.directUrl(src.key) ?: return@run "Your jaskTV server isn't reachable"
+                            toPhone(template.copy(sourceUrl = url, tag = src.version.ifBlank { null })) }
+                    }
+                    if (src.server) ActionPill("Server", Icons.Filled.Storage, primary = false, busy = busy == "s${src.key}") {
+                        run("s") { val m = app.opentv.account.CoreSources.save(src, show, tmdb, season, episode, episodeTitle)
+                            app.opentv.account.CoreSources.list(show, tmdb, season, episode, full = false)?.let { n -> listing = listing?.copy(saving = n.saving) ?: n }; m }
+                    }
+                }
+            }
+        }
+        if (l.torrents == "not asked" && filter == "all") Text("Searching Prowlarr for torrents…", color = Color(0xFF9E9E9E),
+            style = MaterialTheme.typography.labelMedium, modifier = Modifier.padding(top = 12.dp))
+    }
+}
+
+/** A small pill button on a Sources line: Play, Phone (download here), Server (save to the server). */
+@Composable
+private fun ActionPill(label: String, icon: androidx.compose.ui.graphics.vector.ImageVector, primary: Boolean, busy: Boolean, onClick: () -> Unit) {
+    Row(Modifier.jaskFocusLift(1.05f).clip(RoundedCornerShape(50)).background(if (primary) Color.White else Color.White.copy(alpha = 0.12f))
+        .clickable(onClick = onClick).padding(horizontal = 12.dp, vertical = 7.dp), verticalAlignment = Alignment.CenterVertically) {
+        if (busy) CircularProgressIndicator(Modifier.size(14.dp), color = if (primary) Color.Black else Color.White, strokeWidth = 2.dp)
+        else Icon(icon, null, tint = if (primary) Color.Black else Color.White, modifier = Modifier.size(16.dp))
+        Spacer(Modifier.width(6.dp))
+        Text(label, color = if (primary) Color.Black else Color.White, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold, maxLines = 1)
+    }
 }

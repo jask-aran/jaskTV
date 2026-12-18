@@ -21,6 +21,7 @@ object ShotList {
         Shot("filter-tv-focus", Device.TV, keys = listOf(android.view.KeyEvent.KEYCODE_DPAD_DOWN, android.view.KeyEvent.KEYCODE_DPAD_DOWN, android.view.KeyEvent.KEYCODE_DPAD_RIGHT)) {
             BrowseFilterPrototype(app.opentv.ui.SharedHave.SERVER)
         },
+        Shot("posters-tablet", Device.TABLET) { PosterMarksPrototype() },
         Shot("library-phone", Device.PHONE) { LibraryPrototype() },
         Shot("library-tablet", Device.TABLET) { LibraryPrototype() },
         Shot("library-tv", Device.TV) { LibraryPrototype() },
@@ -30,6 +31,9 @@ object ShotList {
         Shot("library-phone-files", Device.PHONE) { LibraryPrototype(LibraryShotPosition.END) },
         Shot("library-phone-show", Device.PHONE) { LibraryShowPrototype() },
         Shot("library-phone-sources", Device.PHONE) { LibrarySourcesPrototype() },
+        Shot("sources-phone", Device.PHONE) { ServerSourcesPrototype() },
+        Shot("sources-phone-download", Device.PHONE) { ServerSourcesPrototype(app.opentv.ui.vod.SourceMode.DOWNLOAD) },
+        Shot("sources-tv", Device.TV) { ServerSourcesPrototype() },
         Shot("library-tv-focus", Device.TV, keys = listOf(
             KeyEvent.KEYCODE_DPAD_DOWN, KeyEvent.KEYCODE_DPAD_RIGHT, KeyEvent.KEYCODE_DPAD_DOWN,
             KeyEvent.KEYCODE_DPAD_DOWN, KeyEvent.KEYCODE_DPAD_DOWN,

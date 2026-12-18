@@ -61,7 +61,7 @@ internal fun JaskSyncButton() {
         val items = buildList {
             add(JaskMenuItem(if (jobs.isNotEmpty()) "Syncing" else if (paused) "Syncing paused" else "Up to date", header = true))
             jobs.forEach { job ->
-                val parts = listOfNotNull(job.origin.label, job.detail, job.progress?.let { "${(it * 100).toInt()}%" }, elapsed(now - job.startedAt))
+                val parts = listOfNotNull(job.origin.label, job.detail, job.progress?.takeUnless { job.origin == StatusBus.Origin.TMDB }?.let { "${(it * 100).toInt()}%" }, elapsed(now - job.startedAt))
                 add(JaskMenuItem(job.title, subtitle = parts.joinToString(" · "), keepOpen = true))
             }
             add(JaskMenuItem("Pause syncing", subtitle = "TV guide keeps updating", toggle = paused, keepOpen = true,

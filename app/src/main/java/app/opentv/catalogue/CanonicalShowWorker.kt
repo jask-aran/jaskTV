@@ -31,23 +31,37 @@ class CanonicalShowWorker(context: Context, params: WorkerParameters) : Coroutin
         val resolver = CanonicalShowResolver(graph.httpClient, graph.settings)
         val writes = mutableListOf<CanonicalShow>()
         var lastWrite = System.currentTimeMillis()
-        app.opentv.core.StatusBus.start("tmdb-shows", "Matching shows to TMDB", app.opentv.core.StatusBus.Origin.TMDB, "Posters, ratings and details")
+        app.opentv.core.StatusBus.start("tmdb-shows", "Preparing TV show metadata", app.opentv.core.StatusBus.Origin.TMDB, "Posters, ratings and details")
         try {
             // Inside the try: cancelled here (Pause syncing) or failing, the job must still end (finally).
             MatchingProgress.fromNearby(graph)
-            MatchingProgress.report("tmdb-shows", MatchingProgress.shows(graph))
             // Titles the home already showed (validated from a list entry) get their detail first; then the provider's
             // hints. In parallel through TmdbGate (~35 requests a second); written every 40.
             val lock = kotlinx.coroutines.sync.Mutex()
+            var checkingHints = false
             suspend fun put(show: CanonicalShow) = lock.withLock {
                 writes += show
-                if (MatchingProgress.due(writes.size, lastWrite)) { dao.putAll(writes.toList()); writes.clear(); lastWrite = System.currentTimeMillis() }
+                if (MatchingProgress.due(writes.size, lastWrite)) {
+                    dao.putAll(writes.toList()); writes.clear(); lastWrite = System.currentTimeMillis()
+                    if (checkingHints) MatchingProgress.report("tmdb-shows", MatchingProgress.shows(graph))
+                }
             }
             kotlinx.coroutines.coroutineScope {
-                dao.needsDetail(200).map { show -> async { put(resolver.detail(show)) } }.awaitAll()
-                dao.pending(600).map { hint -> async { put(resolver.resolve(hint)) } }.awaitAll()
+                val details = dao.needsDetail(200)
+                if (details.isNotEmpty()) {
+                    app.opentv.core.StatusBus.start("tmdb-shows", "Updating TV show details", app.opentv.core.StatusBus.Origin.TMDB)
+                    details.map { show -> async { put(resolver.detail(show)) } }.awaitAll()
+                }
+                val pending = dao.pending(600)
+                if (pending.isNotEmpty()) {
+                    checkingHints = true
+                    app.opentv.core.StatusBus.start("tmdb-shows", "Checking TV shows against TMDB", app.opentv.core.StatusBus.Origin.TMDB)
+                    MatchingProgress.report("tmdb-shows", MatchingProgress.shows(graph))
+                    pending.map { hint -> async { put(resolver.resolve(hint)) } }.awaitAll()
+                }
             }
             if (writes.isNotEmpty()) { dao.putAll(writes.toList()); writes.clear() }
+            if (checkingHints) MatchingProgress.report("tmdb-shows", MatchingProgress.shows(graph))
             if (dao.pending(1).isNotEmpty() || dao.needsDetail(1).isNotEmpty()) WorkManager.getInstance(applicationContext)
                 .enqueueUniqueWork(NAME, ExistingWorkPolicy.APPEND_OR_REPLACE, request())
             Result.success()

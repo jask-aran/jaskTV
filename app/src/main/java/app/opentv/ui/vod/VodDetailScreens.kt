@@ -353,7 +353,8 @@ fun MovieDetailScreen(
             }) { sourceSheet = false }
             // Sources: personal files first, then playlists and Prowlarr releases.
             sourcesMode?.let { mode ->
-                SourcesSheet(title, null, mode, null, { sourcesMode = null }) {
+                SourcesSheet(title, null, mode, null, { sourcesMode = null }, chooseDestination = false) {
+                    val legacy: @Composable () -> Unit = {
                         LaunchedEffect(m.id, torrentRoute) {
                             if (torrentRoute != null && torrents == null) torrents = runCatching {
                                 viewModel.findReleases(m.displayTitle, m.year, m.tmdbId?.trim()?.toIntOrNull(), viewModel.imdbIdFor(m))
@@ -386,7 +387,16 @@ fun MovieDetailScreen(
                                 play = { viewModel.playableRelease(r)?.let { url -> onPlayUrl("movie:${m.id}", url, title); true } ?: false },
                                 download = { viewModel.downloadRelease(r, template) }) },
                             playlist = null)
-
+                    }
+                    // With the jaskTV server reachable: its one list of every copy (the desktop clients' too).
+                    val cores by app.opentv.account.CoreDirectory.available.collectAsState()
+                    val tmdb = m.tmdbId?.trim()?.toLongOrNull()
+                    if (tmdb != null && cores.any { "library" in it.capabilities }) ServerSourcesPanel(show = false, tmdb = tmdb, season = null, episode = null,
+                        episodeTitle = null, mode = mode, template = Download(mediaKey = "movie:${m.id}", kind = KIND_MOVIE, title = title,
+                            posterUrl = m.posterUrl, tag = null, sourceUrl = "", systemId = 0, createdMillis = 0),
+                        onPlay = { url -> sourcesMode = null; selectedOwnedId = null; choseVersion = true; onPlayUrl("movie:${m.id}", url, title) },
+                        toPhone = { d -> viewModel.downloadToPhone(d) }, onNone = legacy)
+                    else legacy()
                 }
             }
 
@@ -597,7 +607,8 @@ fun SeriesDetailScreen(
             var found by remember(ep.id) { mutableStateOf<List<app.opentv.torrent.Release>?>(null) }
             LaunchedEffect(ep.id) { if (torrentRoute != null) found = runCatching { viewModel.findEpisodeReleases(s, ep.season, ep.episodeNumber) }.getOrDefault(emptyList()) }
             val best = remember(found) { found?.filter { packScope(it.name) == PackScope.EPISODE }?.let { bestForDevice(it, episode = true) } }
-            SourcesSheet(episodeTitle(ep), title, episodeMode, null, { sourcesFor = null }) {
+            SourcesSheet(episodeTitle(ep), title, episodeMode, null, { sourcesFor = null }, chooseDestination = false) {
+              val legacy: @Composable () -> Unit = {
                 val rows = copies.mapNotNull { v -> copyOf(v, ep)?.let { v to it } }
                 val libraryRows = ownedShowFiles.filter { it.season == ep.season && it.episode == ep.episodeNumber }.mapIndexed { index, file ->
                     SourceRow("Your library", android.text.format.Formatter.formatShortFileSize(context, file.size),
@@ -622,6 +633,14 @@ fun SeriesDetailScreen(
                         download = { viewModel.downloadProvider(episodeDownload(s, ep).copy(sourceUrl = e.streamUrl, tag = v.sourceTag)) })
                 },
                     torrentRoute = torrentRoute, torrents = found?.map { torrentRow(it, ep, best) }, library = libraryRows)
+              }
+                val cores by app.opentv.account.CoreDirectory.available.collectAsState()
+                val tmdb = s.tmdbId?.trim()?.toLongOrNull()
+                if (tmdb != null && cores.any { "library" in it.capabilities }) ServerSourcesPanel(show = true, tmdb = tmdb, season = ep.season,
+                    episode = ep.episodeNumber, episodeTitle = ep.title, mode = episodeMode, template = episodeDownload(s, ep),
+                    onPlay = { url -> sourcesFor = null; onPlayEpisode("ep:${ep.id}", url, episodeTitle(ep)) },
+                    toPhone = { d -> viewModel.downloadToPhone(d) }, onNone = legacy)
+                else legacy()
             }
         }
         if (showDownload) {

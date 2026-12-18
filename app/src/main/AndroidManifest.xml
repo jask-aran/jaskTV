@@ -44,7 +44,6 @@
       The system still shows its own install screen and, first time, asks the user to allow
       installs from OpenTV — we never install silently.
     -->
-    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
     <!--
       Declared not-required so the same APK installs on phones, tablets, Android TV and

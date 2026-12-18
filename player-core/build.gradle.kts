@@ -2,16 +2,17 @@ import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 plugins {
     alias(libs.plugins.kotlin.multiplatform)
-    alias(libs.plugins.android.library)
+    alias(libs.plugins.android.kmp.library)
     alias(libs.plugins.compose.multiplatform)
     alias(libs.plugins.kotlin.compose)
 }
 
 kotlin {
-    androidTarget {
-        compilerOptions {
-            jvmTarget.set(JvmTarget.JVM_17)
-        }
+    android {
+        namespace = "app.opentv.player.core"
+        compileSdk { version = release(37) { minorApiLevel = 2 } }
+        minSdk = 24
+        compilerOptions { jvmTarget.set(JvmTarget.JVM_17) }
     }
     jvm()
 
@@ -26,16 +27,3 @@ kotlin {
     }
 }
 
-android {
-    namespace = "app.opentv.player.core"
-    compileSdk = 35
-
-    defaultConfig {
-        minSdk = 23
-    }
-
-    compileOptions {
-        sourceCompatibility = JavaVersion.VERSION_17
-        targetCompatibility = JavaVersion.VERSION_17
-    }
-}

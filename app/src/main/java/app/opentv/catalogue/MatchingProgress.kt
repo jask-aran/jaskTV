@@ -45,26 +45,43 @@ internal object MatchingProgress {
         CanonicalShowWorker.enqueue(context)
     }
 
-    /** Movies: (matched, total) over enabled sources. A title counts as matched once it has a current match. */
-    fun movies(graph: app.opentv.core.ServiceLocator.Graph): Pair<Int, Int> = count(graph, """
-        SELECT COUNT(*), SUM(CASE WHEN l.sourceId IS NOT NULL AND (l.manual = 1 OR
-            l.evidence = m.name || char(31) || IFNULL(m.year, '') || char(31) || IFNULL(m.tmdbId, '')) THEN 1 ELSE 0 END)
+    /** Film entries on enabled playlists, using the same inventory and evidence rules as the worker. */
+    fun movies(graph: app.opentv.core.ServiceLocator.Graph): MatchingCounts? = count(graph, """
+        SELECT COUNT(*), COUNT(l.sourceId), COUNT(l.tmdbId)
         FROM movies m LEFT JOIN movie_identity_matches l ON l.sourceId = m.sourceId AND l.streamId = m.streamId
-        WHERE EXISTS (SELECT 1 FROM sources s WHERE s.id = m.sourceId AND s.enabled = 1)""")
+            AND (l.manual = 1 OR l.evidence = m.name || char(31) || IFNULL(m.year, '') || char(31) || IFNULL(m.tmdbId, ''))
+        WHERE EXISTS (SELECT 1 FROM sources s WHERE s.id = m.sourceId AND s.enabled = 1)
+            AND (NOT EXISTS (SELECT 1 FROM movie_inventory_snapshots snap WHERE snap.sourceId = m.sourceId)
+                OR EXISTS (SELECT 1 FROM movie_inventory_snapshots snap JOIN movie_inventory_assets present
+                    ON present.sourceId = snap.sourceId AND present.generation = snap.generation
+                    WHERE snap.sourceId = m.sourceId AND present.streamId = m.streamId))""")
 
-    /** Shows: (matched, total) distinct TMDB ids the provider names. */
-    fun shows(graph: app.opentv.core.ServiceLocator.Graph): Pair<Int, Int> = count(graph, """
-        SELECT COUNT(*), SUM(CASE WHEN EXISTS (SELECT 1 FROM canonical_shows c WHERE c.tmdbId = t.id) THEN 1 ELSE 0 END)
+    /** Distinct provider show hints, including rejected hints which have already been checked. */
+    fun shows(graph: app.opentv.core.ServiceLocator.Graph): MatchingCounts? = count(graph, """
+        SELECT COUNT(*), COUNT(c.tmdbId), COUNT(CASE WHEN c.validated = 1 THEN 1 END)
         FROM (SELECT DISTINCT CAST(tmdbId AS INTEGER) AS id FROM series WHERE trim(tmdbId) != ''
-            AND trim(tmdbId) NOT GLOB '*[^0-9]*' AND CAST(tmdbId AS INTEGER) BETWEEN 1 AND 2147483647) t""")
+            AND trim(tmdbId) NOT GLOB '*[^0-9]*' AND CAST(tmdbId AS INTEGER) BETWEEN 1 AND 2147483647) t
+        LEFT JOIN canonical_shows c ON c.tmdbId = t.id""")
 
-    private fun count(graph: app.opentv.core.ServiceLocator.Graph, sql: String): Pair<Int, Int> = runCatching {
-        graph.database.openHelper.readableDatabase.query(sql).use { c -> if (c.moveToFirst()) c.getInt(1) to c.getInt(0) else 0 to 0 }
-    }.getOrDefault(0 to 0)
+    private fun count(graph: app.opentv.core.ServiceLocator.Graph, sql: String): MatchingCounts? = runCatching {
+        graph.database.openHelper.readableDatabase.query(sql).use { c ->
+            if (c.moveToFirst()) MatchingCounts(c.getInt(0), c.getInt(1), c.getInt(2)) else null
+        }
+    }.getOrNull()
 
-    fun report(id: String, counts: Pair<Int, Int>) {
-        val (done, total) = counts
-        if (total > 0) StatusBus.update(id, detail = "%,d of %,d checked".format(done, total), progress = done.toFloat() / total)
+    fun report(id: String, counts: MatchingCounts?) {
+        if (counts == null || counts.total == 0) return
+        val detail = "%,d of %,d checked".format(counts.checked, counts.total)
+        val rate = counts.matchRate?.let { " · $it% matched" }.orEmpty()
+        StatusBus.update(id, detail = detail + rate, progress = counts.progress)
+    }
+
+    fun summary(counts: MatchingCounts, title: String): String {
+        if (counts.total == 0) return "No $title to check"
+        val check = if (counts.pending == 0) "All %,d checked".format(counts.total)
+            else "%,d of %,d checked".format(counts.checked, counts.total)
+        val rate = counts.matchRate?.let { " · $it% matched" }.orEmpty()
+        return check + rate
     }
 
     /**

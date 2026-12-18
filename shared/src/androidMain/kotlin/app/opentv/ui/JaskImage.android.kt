@@ -22,3 +22,9 @@ internal actual fun platformJaskImage(
     AsyncImage(url, description, modifier, alignment = alignment, contentScale = scale, alpha = alpha, colorFilter = filter,
         onSuccess = { onResult?.invoke(true) }, onError = { onResult?.invoke(false) })
 }
+
+/** Android's grids prefetch their own way (see the browse screens); nothing here. */
+internal actual fun prefetchJaskImages(context: Any, urls: List<String>, size: JaskImageSize) {}
+
+@Composable
+internal actual fun rememberPosterFrost(url: String?, cells: Int): androidx.compose.ui.graphics.ImageBitmap? = null

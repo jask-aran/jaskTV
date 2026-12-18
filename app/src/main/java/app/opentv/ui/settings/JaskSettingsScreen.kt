@@ -383,7 +383,7 @@ fun JaskSettingsScreen(
         app.opentv.ui.JaskBarScrim(Modifier.align(Alignment.TopCenter), top = true)
         when (sheet) {
             "tmdb" -> KeySheet(stringResource(R.string.jask_tmdb_title), stringResource(R.string.settings_tmdb_note), tmdb,
-                { settings.setTmdbApiKey(it) }) { sheet = null }
+                { settings.setTmdbApiKey(it) }, extra = { if (tmdb.isNotBlank()) TmdbMatchingSummary() }) { sheet = null }
             "omdb" -> KeySheet(stringResource(R.string.jask_omdb_title), stringResource(R.string.jask_omdb_note), omdb,
                 { settings.setOmdbApiKey(it) }) { sheet = null }
             "torrserver" -> KeySheet("TorrServer", "Its address on your network, e.g. http://192.168.1.20:8090. Torrents found by Prowlarr or add-ons play through it.",
@@ -507,13 +507,15 @@ private fun LanguageRow(name: String, on: Boolean, onClick: () -> Unit) {
 
 /** Edits one service's API key in place. Keys stay on this device; the field is masked. */
 @Composable
-internal fun KeySheet(title: String, note: String, saved: String, onSave: (String) -> Unit, onDismiss: () -> Unit) {
+internal fun KeySheet(title: String, note: String, saved: String, onSave: (String) -> Unit,
+    extra: @Composable () -> Unit = {}, onDismiss: () -> Unit) {
     var field by remember(saved) { mutableStateOf(saved) }
     JaskSheet(onDismiss) {
         Column(Modifier.padding(horizontal = 20.dp, vertical = 8.dp)) {
             Text(title, color = JaskInk, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
             Spacer(Modifier.height(6.dp))
             Text(note, color = JaskDim, style = MaterialTheme.typography.bodyMedium)
+            extra()
             Spacer(Modifier.height(12.dp))
             OutlinedTextField(field, { field = it.trim() }, singleLine = true, label = { Text(stringResource(R.string.jask_key_label)) },
                 visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth())
@@ -527,6 +529,29 @@ internal fun KeySheet(title: String, note: String, saved: String, onSave: (Strin
     }
 }
 
+
+/** The matching table available on this device, whether built here or copied from core. */
+@Composable
+private fun TmdbMatchingSummary() {
+    val context = LocalContext.current
+    var films by remember { mutableStateOf<app.opentv.catalogue.MatchingCounts?>(null) }
+    var shows by remember { mutableStateOf<app.opentv.catalogue.MatchingCounts?>(null) }
+    androidx.compose.runtime.LaunchedEffect(context) {
+        while (true) {
+            val counts = kotlinx.coroutines.withContext(app.opentv.core.BackgroundWork.matching) {
+                val graph = app.opentv.core.ServiceLocator.get(context)
+                app.opentv.catalogue.MatchingProgress.movies(graph) to app.opentv.catalogue.MatchingProgress.shows(graph)
+            }
+            films = counts.first
+            shows = counts.second
+            kotlinx.coroutines.delay(15_000)
+        }
+    }
+    Spacer(Modifier.height(12.dp))
+    Text("Matching on this device", color = JaskInk, style = MaterialTheme.typography.titleMedium)
+    films?.let { Text("Films · ${app.opentv.catalogue.MatchingProgress.summary(it, "films")}", color = JaskDim, style = MaterialTheme.typography.bodyMedium) }
+    shows?.let { Text("TV show hints · ${app.opentv.catalogue.MatchingProgress.summary(it, "show hints")}", color = JaskDim, style = MaterialTheme.typography.bodyMedium) }
+}
 
 /** This app's version, and updates from GitHub (release app only): check, download progress, install. */
 @Composable

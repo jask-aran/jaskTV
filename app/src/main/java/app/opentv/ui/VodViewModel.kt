@@ -621,6 +621,13 @@ class VodViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** Saves a provider copy to this device. Returns what to tell the user. */
+    /** Downloads to this device, whatever the Save to choice says (the server-backed Sources list has its own Server action). */
+    suspend fun downloadToPhone(download: Download): String = when (graph.downloadRepository.enqueue(download)) {
+        is app.opentv.data.repo.DownloadRepository.Start.NoSpace -> "Not enough space on this device"
+        app.opentv.data.repo.DownloadRepository.Start.Queued -> "Queued: ${download.title}"
+        else -> "Downloading ${download.title}"
+    }
+
     suspend fun downloadProvider(download: Download): String =
         if (toCore()) app.opentv.account.CoreLibrary.add(download) else when (graph.downloadRepository.enqueue(download)) {
             is app.opentv.data.repo.DownloadRepository.Start.NoSpace -> "Not enough space on this device"

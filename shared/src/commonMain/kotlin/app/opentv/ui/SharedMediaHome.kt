@@ -9,74 +9,83 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
-import androidx.compose.foundation.focusGroup
-import androidx.compose.foundation.lazy.LazyListPrefetchStrategy
-import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.lazy.grid.LazyGridScope
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.Info
-import androidx.compose.material.icons.filled.Check
-import androidx.compose.material3.Icon
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyListPrefetchStrategy
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyGridScope
+import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
-import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.remember
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.ColorFilter
-import androidx.compose.ui.graphics.ColorMatrix
-import androidx.compose.ui.layout.layout
-import androidx.compose.ui.layout.onGloballyPositioned
-import androidx.compose.ui.layout.positionInRoot
-import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.BlendMode
-import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.ColorMatrix
+import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onPlaced
+import androidx.compose.ui.layout.positionInParent
+import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /** Shared visual data for a catalogue card. Android and desktop adapt their own repositories to this shape. */
 @Immutable
@@ -130,6 +139,16 @@ fun SharedMediaHomeScreen(
     grid: LazyGridState = rememberLazyGridState(),
 ) {
     val wide = LocalLayoutClass.current.isWide
+    // Logos change independently of the shelves. Queue each shelf's actual artwork off the UI thread.
+    val imageContext = LocalJaskImageContext.current
+    LaunchedEffect(imageContext, home.sections, home.all) {
+        if (imageContext == null) return@LaunchedEffect
+        withContext(Dispatchers.Default) {
+            val (wideShelves, posters) = home.sections.partition { it.style == SharedMediaShelfStyle.WIDE }
+            prefetchJaskImages(imageContext, wideShelves.flatMap { it.items }.mapNotNull { it.backdrop ?: it.poster }.distinct(), JaskImageSize.BACKDROP)
+            prefetchJaskImages(imageContext, (posters.flatMap { it.items } + home.all).mapNotNull { it.poster }.distinct(), JaskImageSize.POSTER)
+        }
+    }
     LaunchedEffect(home.featured.isEmpty(), home.all.firstOrNull()?.key) {
         if (home.featured.isEmpty()) home.all.firstOrNull()?.let(onFeaturedChange)
     }
@@ -263,42 +282,39 @@ fun SharedFeatured(
             if (!pager.isScrollInProgress) pager.animateScrollToPage((pager.settledPage + 1) % titles.size, animationSpec = tween(1_100))
         }
     }
-    val height = LocalSharedHeroSize.current.let { (viewportHeight * it.fraction).coerceIn(it.min, it.max) }
-    val fadeOut = LocalSharedHeroSize.current.fadeOut
+    val hero = LocalSharedHeroSize.current
+    val height = (viewportHeight * hero.fraction).coerceIn(hero.min, hero.max)
     val density = LocalDensity.current
     val heroPx = with(density) { height.toPx() }
     val tail = with(density) { 200.dp.toPx() }
     var top by remember { mutableFloatStateOf(0f) }
     val visible = { ((heroPx + top) / (heroPx * .6f)).coerceIn(0f, 1f) }
+    // Only fade while passing under an in-app header. Desktop scrolls the art with the rest of the page.
+    val fadeUnderHeader = wide && hero.topInset > 0.dp
     val bounds = if (wide) Modifier.heroOverhang(HeroOverlap).height(height + HeroOverlap)
-        .onGloballyPositioned { top = it.positionInRoot().y }
+        .then(if (fadeUnderHeader) Modifier.onGloballyPositioned { top = it.positionInRoot().y } else Modifier)
     else Modifier.aspectRatio(0.9f).drawBehind {
         val ink = wash()
         drawRect(Brush.verticalGradient(listOf(ink, ink.copy(alpha = 0f)), startY = size.height - 1f, endY = size.height + tail),
             topLeft = Offset(0f, size.height - 1f), size = Size(size.width, tail))
     }
     Box(modifier.fillMaxWidth().then(bounds)) {
-        HorizontalPager(pager, Modifier.fillMaxSize().then(if (wide) Modifier.graphicsLayer { alpha = visible() } else Modifier),
+        HorizontalPager(pager, Modifier.fillMaxSize().then(if (fadeUnderHeader) Modifier.graphicsLayer { alpha = visible() } else Modifier),
             key = { titles[it].key }, beyondViewportPageCount = 1) { page ->
             val card = titles[page]
             val art = card.backdrop ?: card.poster
             Box(Modifier.fillMaxSize()) {
                 if (wide) {
-                    Box(Modifier.fillMaxSize().then(if (fadeOut) Modifier.graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen) else Modifier)
-                        .drawWithContent {
+                    Box(Modifier.fillMaxSize().drawWithContent {
                         drawContent()
                         val ink = wash()
                         val start = heroPx - 24.dp.toPx()
                         drawRect(Brush.verticalGradient(0f to ink.copy(alpha = 0f), .45f to ink.copy(alpha = .4f), 1f to ink,
                             startY = start, endY = size.height), topLeft = Offset(0f, start))
-                        // The art's foot fades out instead of ending in the wash, so a moving page (the desktop's waves)
-                        // shows no edge where the hero stops.
-                        if (fadeOut) drawRect(Brush.verticalGradient(0f to Color.Black, 1f to Color.Transparent, startY = start, endY = size.height),
-                            blendMode = BlendMode.DstIn)
                     }) {
-                        JaskImage(art, null, Modifier.fillMaxSize().padding(top = HeroShift), ContentScale.Crop,
+                        JaskImage(art, null, Modifier.fillMaxSize().padding(top = hero.topInset), ContentScale.Crop,
                             Alignment.TopCenter, size = JaskImageSize.HERO)
-                        Box(Modifier.fillMaxSize().drawBehind { heroScrims(heroPx, HeroShift.toPx(), wash()) })
+                        Box(Modifier.fillMaxSize().drawBehind { heroScrims(heroPx, hero.topInset.toPx(), wash()) })
                     }
                 } else {
                     JaskImage(art, null, Modifier.fillMaxSize(), ContentScale.Crop, Alignment.TopCenter, size = JaskImageSize.HERO)
@@ -419,37 +435,104 @@ fun SharedMediaPosterCard(card: SharedMediaCard, modifier: Modifier = Modifier, 
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
     val shape = RoundedCornerShape(8.dp)
+    val glass = card.rank != null || !card.available || sharedQuality(card.quality) != null || !card.networkLogo.isNullOrBlank()
+    var loaded by remember(card.poster) { mutableStateOf(false) }
     Column(modifier.fillMaxWidth().hoverable(interaction).jaskCard(interaction, key = "poster:${card.title}:${card.poster}", onClick = onClick)
         .padding(start = 2.dp, end = 2.dp, bottom = 2.dp, top = 7.dp)) {
-        Box(Modifier.fillMaxWidth().aspectRatio(2f / 3f).shadow(if (hovered) 12.dp else 5.dp, shape).clip(shape)
-            .background(SharedCard).jaskCardArt(interaction, 8.dp)) {
-            JaskImage(card.poster, null, Modifier.fillMaxSize(), ContentScale.Crop,
-                alpha = if (card.available) 1f else .7f, colorFilter = UnavailableFilter.takeUnless { card.available }, size = JaskImageSize.POSTER)
-            SharedPosterBadges(card, Modifier.matchParentSize())
+        // The art is clipped to its corners; the badges sit in the box around it, so the top ones can overhang.
+        Box(Modifier.fillMaxWidth().aspectRatio(2f / 3f)) {
+            Box(Modifier.matchParentSize().shadow(if (hovered) 12.dp else 5.dp, shape, clip = true)
+                .background(SharedCard).jaskCardArt(interaction, 8.dp)) {
+                JaskImage(card.poster, null, Modifier.fillMaxSize(), ContentScale.Crop,
+                    alpha = if (card.available) 1f else .7f, colorFilter = UnavailableFilter.takeUnless { card.available }, size = JaskImageSize.POSTER,
+                    onResult = { loaded = it })
+            }
+            // Both badges sample the same small copy, made from the poster once Coil has decoded it.
+            val frost = if (glass && loaded) rememberPosterFrost(card.poster, 24) else null
+            SharedPosterBadges(card, frost, Modifier.matchParentSize())
         }
         Text(card.title, color = if (card.available) SharedInk else SharedDim, style = MaterialTheme.typography.labelLarge,
             minLines = 2, maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 5.dp))
     }
 }
 
+/**
+ * A poster's marks, as the Android app draws them (PosterArt in CanonicalMoviesBrowser.kt): the rank in a frosted circle
+ * and the quality (outlined "4K") with the network's logo in a frosted pill, both overhanging the top corners by 6dp;
+ * the score with its TMDB tag and the status as dark chips at the foot; a check when it's on your server.
+ */
 @Composable
-private fun SharedPosterBadges(card: SharedMediaCard, modifier: Modifier = Modifier) {
+private fun SharedPosterBadges(card: SharedMediaCard, frost: ImageBitmap?, modifier: Modifier) {
+    val o = 6.dp
+    val chip = Color.Black.copy(alpha = .7f)
+    val small = MaterialTheme.typography.labelSmall
     Box(modifier) {
-        card.rank?.let { BadgeText("$it", Modifier.align(Alignment.TopStart).padding(5.dp)) }
-        val quality = sharedQuality(card.quality)
-        val label = if (!card.available) card.comingSoon ?: "Not on your sources" else listOfNotNull(quality, card.network).joinToString(" · ")
-        if (label.isNotBlank()) BadgeText(label, Modifier.align(Alignment.TopEnd).padding(5.dp))
-        card.networkLogo?.takeIf(String::isNotBlank)?.let {
-            JaskImage(it, null, Modifier.align(Alignment.TopEnd).padding(top = 30.dp, end = 8.dp).widthIn(max = 54.dp).height(13.dp))
+        Row(Modifier.align(Alignment.BottomStart).padding(5.dp), horizontalArrangement = Arrangement.spacedBy(3.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            card.rating?.takeIf { it > 0 }?.let { r ->
+                Row(Modifier.clip(RoundedCornerShape(5.dp)).background(chip).padding(horizontal = 4.dp, vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Text("TMDB", color = Color.Black, style = small.copy(fontSize = 7.sp, lineHeight = 8.sp), fontWeight = FontWeight.Black, maxLines = 1,
+                        modifier = Modifier.clip(RoundedCornerShape(2.dp)).background(Color(0xFF01B4E4)).padding(horizontal = 2.dp))
+                    Spacer(Modifier.width(3.dp))
+                    Text(ratingText(r), color = Color(0xFFF2F2F2), style = small.copy(fontSize = 10.sp, lineHeight = 12.sp), maxLines = 1)
+                }
+            }
+            card.status?.let {
+                Text(it, color = Color(0xFFF2F2F2), style = small.copy(fontSize = 10.sp, lineHeight = 12.sp), maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.clip(RoundedCornerShape(5.dp)).background(chip).padding(horizontal = 5.dp, vertical = 2.dp))
+            }
         }
         if (card.owned) Box(Modifier.align(Alignment.BottomEnd).padding(6.dp).size(20.dp).clip(CircleShape).background(Color.White),
             contentAlignment = Alignment.Center) {
             Icon(Icons.Filled.Check, "On your server", tint = Color.Black, modifier = Modifier.size(14.dp))
         }
-        val foot = listOfNotNull(card.year?.toString(), card.status, card.rating?.takeIf { it > 0 }?.let { "★ ${ratingText(it)}" })
-        if (foot.isNotEmpty()) BadgeText(foot.joinToString(" · "), Modifier.align(Alignment.BottomStart).padding(6.dp))
+        card.rank?.let { rank ->
+            PosterGlass(card, frost, CircleShape, Modifier.align(Alignment.TopStart).offset(-o, -o).size(24.dp)) {
+                Text("$rank", color = Color.White, fontWeight = FontWeight.Bold, style = small.copy(fontSize = 12.sp, lineHeight = 12.sp), modifier = Modifier.align(Alignment.Center))
+            }
+        }
+        val quality = sharedQuality(card.quality)
+        val logo = card.networkLogo?.takeIf(String::isNotBlank)
+        if (!card.available || quality != null || logo != null) {
+            PosterGlass(card, frost, RoundedCornerShape(50), Modifier.align(Alignment.TopEnd).offset(o, -o).height(20.dp)) {
+            Row(Modifier.fillMaxHeight().padding(horizontal = 6.dp),
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                when {
+                    card.comingSoon != null -> Text(card.comingSoon, color = Color.White, style = small.copy(fontSize = 9.sp, lineHeight = 10.sp))
+                    !card.available -> Text("Not on your sources", color = Color(0xFFFFC7BD), style = small.copy(fontSize = 9.sp, lineHeight = 10.sp))
+                    quality != null -> Text(quality, color = Color.White, style = small.copy(fontSize = 9.sp, lineHeight = 10.sp, letterSpacing = 0.3.sp),
+                        fontWeight = FontWeight.Bold, modifier = Modifier.border(1.dp, Color.White.copy(alpha = .8f), RoundedCornerShape(3.dp)).padding(horizontal = 3.dp))
+                }
+                // Network logos as white silhouettes, so dark marks (HBO, ABC) read on the glass.
+                logo?.let { JaskImage(it, card.network, Modifier.height(10.dp).widthIn(max = 34.dp), ContentScale.Fit, colorFilter = ColorFilter.tint(Color.White)) }
+            }
+            }
+        }
     }
 }
+
+/** The badge draws its slice of the blurred poster, with [GlassBleed] for the overhang, then a sheen and rim. */
+@Composable
+private fun PosterGlass(card: SharedMediaCard, frost: ImageBitmap?, shape: Shape, modifier: Modifier, content: @Composable BoxScope.() -> Unit) {
+    // Where this badge sits on the poster, read while drawing (no recomposition when it's placed).
+    val at = remember { floatArrayOf(0f, 0f, 0f, 0f) }
+    val bleed = with(LocalDensity.current) { GlassBleed.toPx() }
+    val filter = UnavailableFilter.takeUnless { card.available }
+    Box(modifier.onPlaced { c ->
+        val p = c.positionInParent(); val s = c.parentLayoutCoordinates?.size
+        at[0] = p.x; at[1] = p.y; at[2] = (s?.width ?: 0).toFloat(); at[3] = (s?.height ?: 0).toFloat()
+    }.shadow(3.dp, shape, clip = true).drawBehind {
+        if (frost == null || at[2] <= 0f) { drawRect(Color.Black.copy(alpha = .45f)); return@drawBehind }
+        drawImage(frost, dstOffset = IntOffset((-at[0] - bleed).toInt(), (-at[1] - bleed).toInt()),
+            dstSize = IntSize((at[2] + 2 * bleed).toInt(), (at[3] + 2 * bleed).toInt()),
+            filterQuality = FilterQuality.Low, colorFilter = filter)
+    }.background(BadgeSheen).border(1.dp, BadgeRim, shape), contentAlignment = Alignment.Center, content = content)
+}
+
+private val GlassBleed = 12.dp
+private val BadgeSheen = Brush.verticalGradient(listOf(Color.White.copy(alpha = .16f), Color.Black.copy(alpha = .38f)))
+private val BadgeRim = Brush.verticalGradient(listOf(Color.White.copy(alpha = .45f), Color.White.copy(alpha = .08f)))
 
 @Composable
 private fun BadgeText(text: String, modifier: Modifier = Modifier) {
@@ -494,8 +577,8 @@ private fun sharedQuality(rank: Int): String? = when {
     else -> null
 }
 
-/** The wide hero's height: a share of the viewport's, within bounds. The desktop asks for a shorter one than the TV's. */
-data class SharedHeroSize(val fraction: Float = .74f, val min: Dp = 340.dp, val max: Dp = 680.dp, val fadeOut: Boolean = false)
+/** The wide hero's height and the space above its art for an in-app header. */
+data class SharedHeroSize(val fraction: Float = .74f, val min: Dp = 340.dp, val max: Dp = 680.dp, val topInset: Dp = HeroShift)
 val LocalSharedHeroSize = androidx.compose.runtime.staticCompositionLocalOf { SharedHeroSize() }
 
 /**
