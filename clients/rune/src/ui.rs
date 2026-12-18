@@ -210,7 +210,7 @@ fn browse(s: &State, w: f32, h: f32) -> El {
     #[cfg(not(target_os = "android"))]
     let mut root = root.child(sidebar(s, h));
     #[cfg(target_os = "android")]
-    let mut root = if s.open.is_empty() { bars(s, root) } else { root };
+    let mut root = if s.open.is_empty() { bars(s, w, root) } else { root };
     if s.server_hover {
         if let ServerState::Connected(server) = &s.server { root = root.child(server_panel(server)); }
     }
@@ -433,7 +433,7 @@ fn sidebar(s: &State, h: f32) -> El {
 /// search beside it, and Devices and Settings on the right, across the top. On an upright phone: the wordmark, search
 /// and the buttons along the top, and the tabs in a pill along the bottom.
 #[cfg(target_os = "android")]
-fn bars(s: &State, root: El) -> El {
+fn bars(s: &State, w: f32, root: El) -> El {
     let small = compact();
     let on = |d: Dest| d == s.dest && s.searched.is_empty() && s.open.is_empty();
     let mut tabs = glass(row().key("tabs").h(54.0).radius(27.0).padding(4.0).gap(2.0).items_center(), 36.0, 0.42)
@@ -461,6 +461,8 @@ fn bars(s: &State, root: El) -> El {
         .tv().on_press(|s: &mut State, tx: &mut Tx| s.select(Dest::Settings, tx));
     buttons = buttons.child(if on(Dest::Settings) { settings.border(2.0, white(0.7)) } else { settings });
     let inset = page_start() + 16.0;
+    // Search takes what's left across a narrow screen (a phone on its side), up to 260.
+    let search_w = (w - 2.0 * inset - 128.0 - (4.0 * 66.0 + 14.0) - 2.0 * size - 10.0 - 6.0 * 14.0).clamp(150.0, 260.0);
     if small {
         root.child(row().key("header").pin(Some(inset), Some(0.0), Some(inset), None).h(header()).gap(12.0).items_center()
                 .child(wordmark.w(96.0)).child(el().grow(1.0).shrink().child(search_field(s))).child(buttons))
@@ -469,7 +471,7 @@ fn bars(s: &State, root: El) -> El {
     } else {
         root.child(row().key("header").pin(Some(inset), Some(0.0), Some(inset), None).h(header()).gap(14.0).items_center()
             .child(wordmark).child(el().grow(1.0))
-            .child(tabs).child(el().w(260.0).child(search_field(s)))
+            .child(tabs).child(el().w(search_w).child(search_field(s)))
             .child(el().grow(1.0)).child(buttons))
     }
 }
