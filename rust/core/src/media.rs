@@ -228,6 +228,21 @@ impl Media {
             "scanning": self.scanning.load(Ordering::SeqCst), "progress": *self.progress.lock().unwrap() })
     }
 
+    /// Count titles as api::owned does, without copying files or constructing cards.
+    pub fn library_counts(&self) -> Value {
+        let state = self.state.lock().unwrap();
+        let mut films = std::collections::HashSet::new();
+        let mut shows = std::collections::HashSet::new();
+        for f in &state.files {
+            if f.kind == "episode" {
+                shows.insert(f.tmdb.map(|id| id.to_string()).unwrap_or_else(|| f.guess_title.to_lowercase()));
+            } else {
+                films.insert(f.tmdb.map(|id| id.to_string()).unwrap_or_else(|| f.id.clone()));
+            }
+        }
+        json!({ "films": films.len(), "shows": shows.len() })
+    }
+
     /// Every file, for devices (paths left out: devices play by id).
     pub fn list(&self) -> Value {
         let s = self.state.lock().unwrap();

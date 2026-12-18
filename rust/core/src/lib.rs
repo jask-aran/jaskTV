@@ -366,6 +366,9 @@ impl Core {
             ([""], _) => html(self.setup_page()),
             (["health"], _) => {
                 let mut h = self.health(authorised);
+                if authorised {
+                    if let Some(media) = &self.media { h["library"] = media.library_counts(); }
+                }
                 // An app on this machine (the desktop client running core inside it) shows the phone sign-in itself:
                 // the code to type, what the phone should show, and the QR code as rows of modules ('1' dark).
                 if local { if let Status::Pairing { code, link, fingerprint } = self.link.status() {
