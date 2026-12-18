@@ -104,6 +104,8 @@ pub struct Play {
 }
 
 impl Play {
+    fn is_live(&self) -> bool { self.item.media_key.starts_with("live|") }
+
     fn panels_open(&self) -> bool { self.player_menu.is_some() || self.stats_open }
 
     fn close_panels(&mut self) {
@@ -134,7 +136,7 @@ impl Play {
     pub fn toggle(&mut self) {
         #[cfg(windows)]
         if let Some(v) = &self.video {
-            if v.ended() { v.seek(0.0); v.set_playing(true); } else { v.set_playing(!v.playing()); }
+            if v.ended() && !self.is_live() { v.seek(0.0); v.set_playing(true); } else { v.set_playing(!v.playing()); }
             return;
         }
         if let Some(p) = &self.player { if p.is_playing() { p.pause(); } else { p.play(); } }
@@ -144,6 +146,10 @@ impl Play {
             self.volume = (self.volume + by).clamp(0.0, 1.0);
             self.muted = false;
         } else { self.muted = !self.muted; }
+        self.apply_volume();
+    }
+
+    fn apply_volume(&self) {
         #[cfg(windows)]
         if let Some(v) = &self.video { v.set_volume(if self.muted { 0.0 } else { self.volume }); }
         if let Some(pl) = &self.player { pl.set_volume(self.volume); pl.set_muted(self.muted); }
@@ -177,6 +183,7 @@ pub struct Pairing {
 }
 
 pub struct State {
+    live: ui::live::Guide,
     pub handle: AppHandle<State>,
     /// Core's sign-in: None until it answers.
     pub account: Option<Account>,
@@ -303,6 +310,7 @@ impl State {
                 s.server = ServerState::Checking;
                 s.server_hover = false;
             }
+            if !s.signed_in() { s.live = Default::default(); }
             if joined { s.sign_in_note = None; s.load_home(0); s.load_home(1); }
             if s.signed_in() && (joined || s.server_due == 0.0) { s.check_servers(); }
         });
@@ -396,6 +404,8 @@ impl State {
     pub fn select(&mut self, d: Dest, tx: &mut Tx) {
         self.stir(tx);
         self.dest = d;
+        self.live.close_picker();
+        if d == Dest::Live { self.poll_live(tx); }
         self.open.clear();
         self.query = TextEdit::new("");
         self.searched.clear();
@@ -609,7 +619,13 @@ impl State {
             busy_tries: 0,
         });
         #[cfg(not(windows))]
-        self.fall_back(start);
+        if self.play.as_ref().is_some_and(Play::is_live) {
+            let p = self.play.as_mut().unwrap();
+            let player = Player::url(net::url(&format!("/api/direct?k={}", enc(&p.item.media_key))));
+            if let Some(w) = self.waker.clone() { player.set_waker(w); }
+            player.play();
+            p.player = Some(player);
+        } else { self.fall_back(start); }
     }
 
     fn fall_back(&mut self, at: f64) {
@@ -634,6 +650,7 @@ impl State {
     pub fn seek_to(&mut self, at: f64) {
         let waker = self.waker.clone();
         let Some(p) = &mut self.play else { return };
+        if p.is_live() { return; }
         let at = if p.duration > 0.0 { at.clamp(0.0, (p.duration - 2.0).max(0.0)) } else { at.max(0.0) };
         #[cfg(windows)]
         if let Some(v) = &p.video { v.seek(at); return; }
@@ -696,6 +713,7 @@ fn sample(st: &mut StreamStats, r: video::Reading, now: f64) {
 }
 
 fn save_position(p: &Play) {
+    if p.is_live() { return; }
     let (t, d) = (p.time(), p.duration);
     if t < 5.0 || p.item.media_key.is_empty() { return; }
     net::post("/api/position", serde_json::json!({ "key": p.item.media_key, "p": (t * 1000.0) as i64, "d": (d * 1000.0) as i64 }).to_string());
@@ -721,8 +739,8 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     } else if s.hover.as_ref().is_some_and(|(due, _)| now >= *due) {
         if let Some((_, card)) = s.hover.take() { s.title(card); }
     }
-    let mut changed = false;
     if s.account.is_some() && s.signed_in() && now >= s.server_due { s.check_servers(); }
+    let mut changed = s.dest == Dest::Live && s.play.is_none() && s.signed_in() && s.poll_live(tx);
     // Sign-in and Home: every 3 s until signed in with a Home that has something (the phone may approve at any
     // moment; core may still be copying lists), else every 30.
     let waiting = !s.signed_in() || s.account.is_none() || s.homes.iter().any(|h| h.as_ref().is_none_or(|h| h.all.is_empty() && h.shelves.is_empty()));
@@ -784,7 +802,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         let state = p.player.as_ref().map(|pl| pl.state());
         #[cfg(windows)]
         if let Some(v) = &p.video {
-            p.duration = v.duration();
+            p.duration = if p.is_live() { 0.0 } else { v.duration() };
             p.opened |= !v.loading();
             if let Some(why) = v.failed() {
                 // The provider busy (5xx: another stream holds its connection, or the last one hasn't closed yet):
@@ -792,10 +810,11 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 if why.contains("5XX") && p.busy_tries < 10 {
                     p.busy_tries += 1;
                     eprintln!("jasktv: the provider is busy ({why}); trying again ({})", p.busy_tries);
-                    let at = p.time();
+                    let at = if p.is_live() { 0.0 } else { p.time() };
                     let url = net::url(&format!("/api/direct?k={}", enc(&p.item.media_key)));
                     // 2 s apart, about 20 s in all: providers can take that long to let go of a closed stream.
                     p.video = Some(video::Video::open_after(url, at, waker.clone(), prefs.clone(), std::time::Duration::from_secs(2)));
+                    p.apply_volume();
                     tx.wake_after(std::time::Duration::from_millis(250));
                     return true;
                 }
@@ -809,7 +828,10 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 return true;
             }
             if v.ended() {
-                if s.prefs.autoplay { s.next(tx); } else { v.set_playing(false); }
+                if p.is_live() {
+                    p.error = Some("The live broadcast ended.".into());
+                    p.video = None;
+                } else if s.prefs.autoplay { s.next(tx); } else { v.set_playing(false); }
                 tx.wake_after(std::time::Duration::from_millis(250));
                 return true;
             }
@@ -859,11 +881,14 @@ fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             Key::Escape => { if s.fullscreen { tx.instant(); s.fullscreen = false; tx.set_full_screen(false); } else { s.stop(tx); } return true; }
             Key::Text(k) if k == " " || k.eq_ignore_ascii_case("k") => { p.toggle(); return true; }
             Key::Text(k) if k.eq_ignore_ascii_case("f") => { tx.instant(); s.fullscreen = !s.fullscreen; tx.set_full_screen(s.fullscreen); return true; }
+            Key::Left if p.is_live() => { s.channel(-1); return true; }
+            Key::Right if p.is_live() => { s.channel(1); return true; }
             Key::Left => { s.seek_to(t - 10.0); return true; }
             Key::Right => { s.seek_to(t + 10.0); return true; }
             _ => return false,
         }
     }
+    if s.dest == Dest::Live && matches!(&ev.key, Key::Escape) && s.live.close_picker() { return true; }
     // Leave Escape, focus and activation to Rune's modal before the page shortcuts see them.
     if s.open.last().is_some_and(|o| o.sources.is_some()) { return false; }
     let ctrl = ev.mods.ctrl || ev.mods.cmd;
@@ -934,6 +959,7 @@ pub fn start() {
     let ready = handle.clone();
     app.init(move || State {
         handle,
+        live: Default::default(),
         dest: Dest::Movies,
         query: TextEdit::new(""),
         account: None, account_at: -10.0, email: TextEdit::new(""), password: TextEdit::new("").secure(),

@@ -305,12 +305,12 @@ fn read_channels(path: &std::path::Path) -> Result<Vec<(String, Vec<String>)>, S
     Ok(out)
 }
 
-fn attr(e: &BytesStart, name: &[u8]) -> Option<String> {
+pub(crate) fn attr(e: &BytesStart, name: &[u8]) -> Option<String> {
     e.attributes().flatten().find(|a| a.key.as_ref() == name).and_then(|a| a.unescape_value().ok().map(|v| v.into_owned()))
 }
 
 /// XMLTV time ("20261119180000 +0000") as epoch ms.
-fn xmltv_ms(t: &str) -> Option<i64> {
+pub(crate) fn xmltv_ms(t: &str) -> Option<i64> {
     let d = t.get(..14)?;
     let n = |a: usize, b: usize| d.get(a..b)?.parse::<i64>().ok();
     let (y, mo, da, h, mi, s) = (n(0, 4)?, n(4, 6)?, n(6, 8)?, n(8, 10)?, n(10, 12)?, n(12, 14)?);
@@ -324,7 +324,7 @@ fn xmltv_ms(t: &str) -> Option<i64> {
     let mut ms = ((days * 24 + h) * 60 + mi) * 60_000 + s * 1000;
     if let Some(off) = t.get(14..).map(str::trim).filter(|o| o.len() == 5) {
         let sign = if off.starts_with('-') { -1 } else { 1 };
-        let oh: i64 = off[1..3].parse().ok()?; let om: i64 = off[3..5].parse().ok()?;
+        let oh: i64 = off.get(1..3)?.parse().ok()?; let om: i64 = off.get(3..5)?.parse().ok()?;
         ms -= sign * (oh * 60 + om) * 60_000;
     }
     Some(ms)

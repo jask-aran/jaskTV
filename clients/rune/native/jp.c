@@ -388,6 +388,13 @@ __declspec(dllexport) void *jp_open(const char *url, double at, void *d3d11_devi
     timing(t0, "avformat_open_input");
     av_dict_free(&opts);
     if (r < 0) { err_text(err, errlen, "FFmpeg couldn't read the file", r); goto fail; }
+    // TS can announce its tracks only after the first packets. HLS also needs the
+    // timestamp origin before the playback clock starts.
+    if (!strcmp(j->ic->iformat->name, "mpegts") || !strcmp(j->ic->iformat->name, "hls")) {
+        j->ic->probesize = 2 << 20;
+        j->ic->max_analyze_duration = AV_TIME_BASE;
+        avformat_find_stream_info(j->ic, NULL);
+    }
     j->vi = av_find_best_stream(j->ic, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
     if (j->vi < 0) { err_text(err, errlen, "no video in the file", 0); goto fail; }
     // The default sound track, else FFmpeg's pick.
