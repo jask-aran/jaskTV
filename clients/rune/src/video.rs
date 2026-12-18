@@ -5,7 +5,7 @@
 
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use rune::native_surface::windows::{D3d11FrameBridge, adapter_luid};
@@ -129,6 +129,29 @@ struct Clock {
     tags: (i32, i32, i32, f32),
 }
 
+// One direct player per process. Dropping Video requests cancellation, but workers
+// may still own Shared. Only the opening thread waits, before even resolving the
+// redirect (which can itself contact the provider).
+static STREAM_ACTIVE: Mutex<bool> = Mutex::new(false);
+static STREAM_CLOSED: Condvar = Condvar::new();
+struct StreamLease;
+
+impl StreamLease {
+    fn acquire() -> Self {
+        let active = STREAM_ACTIVE.lock().unwrap();
+        let mut active = STREAM_CLOSED.wait_while(active, |busy| *busy).unwrap();
+        *active = true;
+        Self
+    }
+}
+
+impl Drop for StreamLease {
+    fn drop(&mut self) {
+        *STREAM_ACTIVE.lock().unwrap() = false;
+        STREAM_CLOSED.notify_one();
+    }
+}
+
 struct Shared {
     j: *mut c_void,
     surface: NativeSurface,
@@ -144,6 +167,8 @@ struct Shared {
     shown_frames: std::sync::atomic::AtomicU64,
     dropped_frames: std::sync::atomic::AtomicU64,
     opened: Instant,
+    // Fields drop after Shared::drop has joined the demuxer and closed AVIO.
+    _stream: StreamLease,
 }
 
 // SAFETY: each decoder has one worker. jp_seek synchronizes with both via the C queue lock.
@@ -449,6 +474,8 @@ fn log(t0: Instant, what: &str) {
 
 fn start_playing(url: &str, start: f64, surface: NativeSurface, waker: Option<Waker>, quit: Arc<AtomicBool>, gain: Arc<AtomicU32>, prefs: crate::prefs::Prefs) -> Result<Arc<Shared>, String> {
     let t0 = Instant::now();
+    let stream = StreamLease::acquire();
+    if quit.load(Ordering::Acquire) { return Err("closed".into()); }
     let url = resolve(url);
     if quit.load(Ordering::Acquire) { return Err("closed".into()); }
     log(t0, "found the file");
@@ -482,7 +509,7 @@ fn start_playing(url: &str, start: f64, surface: NativeSurface, waker: Option<Wa
         .buffer_duration(Duration::from_millis(400)).app_name("jaskTV"))).and_then(Result::ok);
     if let Some(a) = &audio { a.pause(); }
     let shared = Arc::new(Shared {
-        j, surface, audio, quit, gain, opened: t0, tracks: tracks.into(), shown_frames: Default::default(), dropped_frames: Default::default(),
+        _stream: stream, j, surface, audio, quit, gain, opened: t0, tracks: tracks.into(), shown_frames: Default::default(), dropped_frames: Default::default(),
         error: Mutex::new(None), waker,
         clock: Mutex::new(Clock { serial: 0, shown: None, audio_track: info.audio_stream, subtitle_track,
             audio_base: None, base_heard: 0, speed: 1.0, hold: start, wall: None, paused: false, ended: false, hdr: false, tags: (2, 2, 2, 0.0) }), info,
