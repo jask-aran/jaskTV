@@ -1,6 +1,28 @@
 //! What the jaskTV server's /api answers (rust/core/src/api.rs), as the client reads it.
 use serde::Deserialize;
 
+/// Safe subset of an account server's health. Library counts are grouped films and shows.
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct ServerStatus {
+    pub name: String,
+    pub reachable: bool,
+    pub public: Option<bool>,
+    pub library: Option<(u64, u64)>,
+    pub prowlarr: Option<bool>,
+    pub torrserver: Option<bool>,
+    pub lists: usize,
+    pub failed: usize,
+    pub matching: MatchingSummary,
+}
+
+pub enum ServerState {
+    Checking,
+    Unavailable,
+    Offline,
+    Connected(ServerStatus),
+}
+
 /// Compact matching progress and match-rate summaries from core.
 #[derive(Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(default)]

@@ -129,6 +129,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         // The top strip moves the window (Windows' caption buttons sit over its right end).
         .child(el().key("drag").pin(Some(PAGE_START), Some(0.0), Some(140.0), None).h(HEADER).window_drag())
         .child(sidebar(s, h));
+    if s.server_hover {
+        if let ServerState::Connected(server) = &s.server { root = root.child(server_panel(server)); }
+    }
     if !s.open.is_empty() {
         root = root.child(glass_circle(&icons::BACK, "Back (Esc)", 46.0).key("back").absolute(PAGE_START + 20.0, 20.0)
             .on_press(|s: &mut State, tx: &mut Tx| s.back(tx)));
@@ -366,22 +369,54 @@ fn keep_watching_row(s: &State, w: &Watching, i: usize) -> El {
             .child(label(detail, 11.0, 400.0, white(0.55)).truncate()))
 }
 
-fn server_row(s: &State) -> El {
-    let (owned_films, owned_shows) = s.library.as_ref().map(|l| (l.owned.iter().filter(|c| !c.show).count(), l.owned.iter().filter(|c| c.show).count()))
-        .unwrap_or((0, 0));
-    let (dot, sub) = match s.server {
-        None => (c(0x8A8A8A), "Looking…".to_string()),
-        Some(false) => (c(0xE5806B), "Not running".to_string()),
-        Some(true) => (c(0x7BD88F), format!("{owned_films} films · {owned_shows} shows")),
+fn server_labels(state: &ServerState) -> (&str, String) {
+    match state {
+        ServerState::Checking => ("Your server", "Looking…".into()),
+        ServerState::Unavailable => ("Your server", "Status unavailable".into()),
+        ServerState::Offline => ("No server", "Everything runs on this PC".into()),
+        ServerState::Connected(server) => (&server.name, match server.library {
+            Some((0, 0)) => "Empty library".into(),
+            Some((films, shows)) => format!("{films} film{} · {shows} show{}", if films == 1 { "" } else { "s" }, if shows == 1 { "" } else { "s" }),
+            None => "Connected".into(),
+        }),
+    }
+}
+
+fn server_panel(server: &ServerStatus) -> El {
+    let service = |up| match up { Some(true) => "Online", Some(false) => "Unavailable", None => "Unknown" };
+    let route = match server.public { Some(false) => "Home network", Some(true) => "Public URL", None => "Connected" };
+    let lists = match (server.lists, server.failed) {
+        (0, _) => "None yet".into(),
+        (n, 0) => format!("{n} cached"),
+        (n, failed) => format!("{n} lists · {failed} failed to refresh"),
     };
-    row().key("server").w_full().h(SERVER_H).radius(14.0).px(8.0).gap(12.0).items_center().hover_fill(white(0.08)).cursor(Cursor::Pointer)
-        .help("Open the server's dashboard")
-        .on_press(|_: &mut State, tx: &mut Tx| { let _ = tx.open_url(&net::url("/")); })
+    let mut panel = col().key("server-panel").pin(Some(PAGE_START + 10.0), None, None, Some(GAP + 16.0)).w(420.0)
+        .px(20.0).py(16.0).gap(10.0).radius(18.0).fill(c(0x323234).alpha(0.9)).border(1.0, white(0.18))
+        .child(label(&server.name, 17.0, 700.0, Color::WHITE).truncate());
+    for (name, value) in [("Connection", route), ("Prowlarr", service(server.prowlarr)),
+        ("TorrServer", service(server.torrserver)), ("Provider lists", lists.as_str())] {
+        panel = panel.child(row().w_full().gap(10.0)
+            .child(label(name, 13.0, 500.0, white(0.6)).grow(1.0))
+            .child(label(value, 13.0, 500.0, Color::WHITE)));
+    }
+    if server.matching.film_summary.is_empty() && server.matching.show_summary.is_empty() { return panel; }
+    panel = panel.child(label("TMDB matching", 13.0, 600.0, white(0.6)));
+    for summary in [&server.matching.film_summary, &server.matching.show_summary] {
+        if !summary.is_empty() { panel = panel.child(label(summary, 13.0, 500.0, Color::WHITE).w_full().wrap()); }
+    }
+    panel
+}
+
+fn server_row(s: &State) -> El {
+    let (name, sub) = server_labels(&s.server);
+    let dot = if matches!(s.server, ServerState::Connected(_)) { c(0x7BD88F) } else { c(0x8A8A8A) };
+    row().key("server").w_full().h(SERVER_H).radius(14.0).px(8.0).gap(12.0).items_center().hover_fill(white(0.08))
+        .on_hover_change(|s: &mut State, over, _| s.server_hover = over)
         .child(el().size(34.0, 34.0)
             .child(el().size(34.0, 34.0).radius(10.0).center().fill(white(0.08)).child(icon(&icons::SERVER, 18.0).color(c(0xD0D0D0))))
             .child(el().absolute(26.0, 26.0).size(11.0, 11.0).radius(5.5).fill(c(0x151517)).center().child(el().size(7.0, 7.0).radius(3.5).fill(dot))))
         .child(col().grow(1.0).shrink().gap(2.0)
-            .child(label("Your server", 13.0, 500.0, c(0xF0F0F0)))
+            .child(label(name, 13.0, 500.0, c(0xF0F0F0)).truncate())
             .child(label(sub, 11.0, 400.0, white(0.55)).truncate()))
 }
 
@@ -487,7 +522,7 @@ where F: for<'a> Fn(&'a State, usize) -> Option<&'a Card> + 'static {
 
 fn home_page(s: &State, i: usize, w: f32, h: f32) -> El {
     let Some(home) = &s.homes[i] else {
-        return if s.server == Some(false) { message("Loading…") } else { message("Loading…") };
+        return message("Loading…");
     };
     let owned = home.owned.iter().filter(|c| c.show == (i == 1)).count();
     if s.server_view[i] {
@@ -1457,8 +1492,7 @@ fn tracks_panel(v: &crate::video::Video, h: f32) -> El {
 fn settings_page(s: &State, w: f32) -> El {
     let p = &s.prefs;
     let width = (w - PAGE_START - 96.0).clamp(420.0, 760.0);
-    let (films, shows) = s.library.as_ref().map(|l| (l.owned.iter().filter(|c| !c.show).count(), l.owned.iter().filter(|c| c.show).count())).unwrap_or((0, 0));
-    let server = match s.server { None => "Looking…".to_string(), Some(false) => "Not running".into(), Some(true) => format!("Connected · {films} films · {shows} shows") };
+    let (server_name, server_detail) = server_labels(&s.server);
     let matching = s.matching.as_ref().map(|m| format!("{}\n{}", m.film_summary, m.show_summary));
     let size_now = format!("Automatic ({:.0}%)", s.fit_zoom * 100.0);
     let engine = if cfg!(windows) { "FFmpeg 8.1, decoding on the GPU (D3D11), straight from the file" } else { "The server's stream, played by the browser" };
@@ -1476,9 +1510,9 @@ fn settings_page(s: &State, w: f32) -> El {
                 toggle("reduce-motion", p.reduce_motion, |s, tx| s.set_prefs(|p| p.reduce_motion = !p.reduce_motion, tx))),
         ]))
         .child(section("Server", vec![
-            setting("Your server", Some(server.as_str()), button("open-dashboard", "Open dashboard", |_, tx| { let _ = tx.open_url(&net::url("/")); })),
+            setting(server_name, Some(&server_detail), button("refresh-server", "Refresh", |s, _| { if s.server_due.is_finite() { s.check_servers(); } })),
             setting("TMDB matching", matching.as_deref(), button("refresh-matching", "Refresh", |s, _| s.load_matching())),
-            setting("Address", None, label(net::base(), 13.0, 500.0, c(DIM))),
+            setting("Core", Some(&net::base()), button("open-dashboard", "Open dashboard", |_, tx| { let _ = tx.open_url(&net::url("/")); })),
         ]))
         .child(section("Playback", vec![
             #[cfg(windows)]

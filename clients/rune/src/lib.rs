@@ -192,8 +192,10 @@ pub struct State {
     pub homes: [Option<Home>; 2],
     pub library: Option<Library>,
     pub watching: Vec<Watching>,
-    /// The server: None while looking, Some(false) when it doesn't answer.
-    pub server: Option<bool>,
+    pub server: ServerState,
+    server_due: f64,
+    server_request: u64,
+    pub server_hover: bool,
     pub matching: Option<model::MatchingSummary>,
     pub open: Vec<Open>,
     hover: Option<(f64, Card)>,
@@ -296,7 +298,13 @@ impl State {
             let Ok(a) = r else { return };
             let joined = !s.signed_in() && a.account != "signing_in";
             if s.account.as_ref() != Some(&a) { s.account = Some(a); }
+            if !s.signed_in() {
+                s.server_request += 1;
+                s.server = ServerState::Checking;
+                s.server_hover = false;
+            }
             if joined { s.sign_in_note = None; s.load_home(0); s.load_home(1); }
+            if s.signed_in() && (joined || s.server_due == 0.0) { s.check_servers(); }
         });
     }
 
@@ -316,11 +324,27 @@ impl State {
         });
     }
 
+    fn check_servers(&mut self) {
+        // One request at a time, independently of Home and the background animation.
+        self.server_due = f64::INFINITY;
+        self.server_request += 1;
+        let request = self.server_request;
+        net::get(&self.handle, "/api/servers", move |s, r: Result<Vec<ServerStatus>, String>, tx| {
+            if request != s.server_request { return; }
+            s.server = match r {
+                Ok(rows) => rows.into_iter().find(|r| r.reachable)
+                    .map(ServerState::Connected).unwrap_or(ServerState::Offline),
+                Err(_) => ServerState::Unavailable,
+            };
+            s.server_due = tx.clock() + 30.0;
+            tx.wake_at_key(rune::WakeKey::new(0x53525652), s.server_due);
+        });
+    }
+
     fn load_home(&mut self, i: usize) {
         let kind = if i == 1 { "shows" } else { "movies" };
         net::get(&self.handle, &format!("/api/home/{kind}"), move |s: &mut State, r: Result<Home, String>, _| match r {
             Ok(h) => {
-                s.server = Some(true);
                 if s.homes[i].as_ref() != Some(&h) {
                     let ahead = s.dest.home() != Some(i);
                     if let Some(card) = h.featured.first() { s.warm_art(card, None, ahead); }
@@ -328,7 +352,7 @@ impl State {
                     s.homes[i] = Some(h);
                 }
             }
-            Err(e) => { eprintln!("home: {e}"); if s.homes[i].is_none() { s.server = Some(false); } }
+            Err(e) => eprintln!("home: {e}"),
         });
     }
 
@@ -698,6 +722,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         if let Some((_, card)) = s.hover.take() { s.title(card); }
     }
     let mut changed = false;
+    if s.account.is_some() && s.signed_in() && now >= s.server_due { s.check_servers(); }
     // Sign-in and Home: every 3 s until signed in with a Home that has something (the phone may approve at any
     // moment; core may still be copying lists), else every 30.
     let waiting = !s.signed_in() || s.account.is_none() || s.homes.iter().any(|h| h.as_ref().is_none_or(|h| h.all.is_empty() && h.shelves.is_empty()));
@@ -917,7 +942,7 @@ pub fn start() {
         homes: [None, None],
         library: None,
         watching: vec![],
-        server: None,
+        server: ServerState::Checking, server_due: 0.0, server_request: 0, server_hover: false,
         matching: None,
         open: vec![],
         hover: None,
