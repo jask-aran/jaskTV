@@ -11,6 +11,12 @@ use crate::State;
 #[cfg(not(target_arch = "wasm32"))]
 static BASE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
+#[cfg(windows)]
+static EMBEDDED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
+#[cfg(windows)]
+pub fn embedded() -> bool { EMBEDDED.get().is_some() }
+
 /// The account server a fresh embedded core joins (the home core's, until accounts move).
 #[cfg(not(target_arch = "wasm32"))]
 const ACCOUNT_SERVER: &str = "https://jasktv-account-staging.jaskarann-singhh.workers.dev";
@@ -32,7 +38,10 @@ pub fn start() {
                 let _ = std::fs::write(&config, format!("{{\n  \"account_server\": \"{ACCOUNT_SERVER}\"\n}}\n"));
             }
             match jasktv_core::embedded(dir) {
-                Ok(url) => { eprintln!("jasktv: core running in this app at {url}"); url }
+                Ok(url) => {
+                    #[cfg(windows)]
+                    let _ = EMBEDDED.set(());
+                    eprintln!("jasktv: core running in this app at {url}"); url }
                 Err(e) => { eprintln!("jasktv: couldn't start core in this app ({e}); using the one on this PC"); "http://127.0.0.1:7000".into() }
             }
         }
@@ -89,6 +98,14 @@ mod pool {
         Mutex::new(tx)
     }
     /// API requests: few, small, never queued behind images.
+    // Remote presses must arrive in order, even while other workers fetch artwork and titles.
+    pub fn post(path: &str, job: Job) {
+        static REMOTE: OnceLock<Mutex<Sender<Job>>> = OnceLock::new();
+        if path.starts_with("/api/devices/") && path.ends_with("/command") {
+            let _ = REMOTE.get_or_init(|| start(1)).lock().unwrap().send(job);
+        } else { api(job); }
+    }
+
     pub fn api(job: Job) { let _ = JOBS.get_or_init(|| start(4)).lock().unwrap().send(job); }
 
     pub fn image(url: String, ahead: bool, job: Job) {
@@ -158,7 +175,7 @@ pub fn post_then(handle: &AppHandle<State>, path: &str, body: String,
     let target = url(path);
     let handle = handle.clone();
     #[cfg(not(target_arch = "wasm32"))]
-    pool::api(Box::new(move || {
+    pool::post(path, Box::new(move || {
         let result = pool::agent().post(&target).header("Content-Type", "text/plain").send(body.as_bytes()).map_err(|e| e.to_string())
             .and_then(|mut r| r.body_mut().read_to_vec().map_err(|e| e.to_string()))
             .and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string()));

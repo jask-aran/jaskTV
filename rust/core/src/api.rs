@@ -166,6 +166,17 @@ impl Api {
             ["servers"] => return Some((200, servers::status(core))),
             ["live"] => return Some((200, self.live.window(core, query))),
             ["live", "favourite"] => return Some(live::favourite(core, body)),
+            // Resolve the receiving device's own copy before releasing a single-stream provider.
+            ["devices", "resolve"] if core.link.in_app() => {
+                let item = body.and_then(|b| serde_json::from_slice::<crate::CastItem>(b).ok());
+                let ready = item.and_then(|item| item.media_key()).is_some_and(|key| {
+                    if let Some((uid, _)) = key.strip_prefix("live|").and_then(|s| s.split_once('|')) {
+                        return core.link.synced(|s| s.playlists.get(uid).is_some_and(|p| p["enabled"] != false && p["kind"] == "XTREAM"));
+                    }
+                    self.index().and_then(|ix| self.source(core, &ix, &key)).is_some()
+                });
+                return Some((200, json!({"ready":ready})));
+            }
             ["devices"] => return Some((200, core.lan.devices())),
             ["devices", id, "command"] => return Some(match body.and_then(|b| serde_json::from_slice::<Value>(b).ok()) {
                 Some(c) if c["type"].is_string() => if core.lan.command(id, c) { (200, json!({ "sent": true })) }
@@ -567,7 +578,8 @@ impl Api {
         core.link.remember_position(&full, record.clone());
         // Written to the account off the request: a slow account server mustn't hold the player.
         let link = core.link.clone();
-        std::thread::spawn(move || { if let Err(e) = link.put_record("wp", &full, record) { eprintln!("api: position not synced: {e}"); } });
+        let lan = core.lan.clone();
+        std::thread::spawn(move || { if let Err(e) = link.put_and_share("wp", &full, record, |r| lan.share(r)) { eprintln!("api: position not synced: {e}"); } });
         Ok(())
     }
 

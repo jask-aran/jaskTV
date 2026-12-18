@@ -90,6 +90,10 @@ pub struct Link {
 impl Link {
     pub fn set_in_app(&self) { self.in_app.store(true, std::sync::atomic::Ordering::SeqCst); }
     pub fn in_app(&self) -> bool { self.in_app.load(std::sync::atomic::Ordering::SeqCst) }
+    pub fn name(&self) -> String {
+        if self.in_app() { device_name().replacen("jaskTV server", "jaskTV", 1) } else { device_name() }
+    }
+
     fn device_kind(&self) -> &'static str { if self.in_app() { "desktop" } else { "core" } }
 
     pub fn load(path: PathBuf, account_server: &str, port: u16, role: &str, advertise: Vec<String>) -> Arc<Link> {
@@ -175,7 +179,7 @@ impl Link {
     pub fn login(&self, email: &str, password: &str) -> Result<String, String> {
         let client = self.client.as_ref().ok_or("account_server isn't set in core's config")?;
         let keys = crypto::password_keys(email, password);
-        let signed = client.login(email, &keys.login_key, &device_name(), self.device_kind()).map_err(|e| e.to_string())?;
+        let signed = client.login(email, &keys.login_key, &self.name(), self.device_kind()).map_err(|e| e.to_string())?;
         let me = client.me(&signed.token).map_err(|e| e.to_string())?;
         let unlocked = me["vault"].as_str().and_then(crypto::vault_password_part)
             .and_then(|part| crypto::unwrap_with_key(part, &keys.wrap_key));
@@ -288,7 +292,7 @@ impl Link {
     fn pair(&self, client: &AccountClient) {
         let key = PairKey::new();
         let public = key.public_text();
-        let start = match client.pair_start(&public, &device_name(), self.device_kind()) {
+        let start = match client.pair_start(&public, &self.name(), self.device_kind()) {
             Ok(s) => s,
             Err(e) => {
                 self.set_status(Status::Waiting(format!("Can't start sign-in: {e}. Trying again shortly.")));
@@ -399,6 +403,10 @@ impl Link {
 
     /// Writes one record [coll]/[key] (a command's result). Err: not signed in or refused.
     pub fn put_record(&self, coll: &str, key: &str, value: serde_json::Value) -> Result<(), String> {
+        self.put_and_share(coll, key, value, |_| {})
+    }
+
+    pub fn put_and_share(&self, coll: &str, key: &str, value: serde_json::Value, share: impl FnOnce(&records::WireRecord)) -> Result<(), String> {
         let client = self.client.as_ref().ok_or("no account server")?;
         let (token, k) = {
             let s = self.saved.lock().unwrap();
@@ -409,15 +417,28 @@ impl Link {
         let clock = clock_guard.as_ref().ok_or("not signed in")?;
         let held = self.synced.lock().unwrap().stamps.get(&(coll.to_string(), key.to_string())).cloned();
         let mut stamp = clock.next();
-        while held.as_deref().is_some_and(|h| h >= stamp.as_str()) { stamp = clock.next(); }
+        // A nearby device's clock can be ahead. Never spin waiting for its wall time.
+        while held.as_deref().is_some_and(|h| h >= stamp.as_str()) {
+            if self.in_app() && coll == "wp" { return Err("newer position already held".into()); }
+            stamp = clock.next();
+        }
         let sealed = records::seal(&k, coll, key, &stamp, Some(value.clone()));
+        if self.in_app() && coll == "wp" {
+            let mut synced = self.synced.lock().unwrap();
+            let at = (coll.to_string(), key.to_string());
+            if synced.stamps.get(&at).is_some_and(|h| h >= &stamp) { return Ok(()); }
+            synced.stamps.insert(at, stamp.clone());
+            drop(synced);
+            share(&sealed);
+        }
         let result = client.records_put(&token, &[sealed.clone()]).map_err(|e| e.message)?;
         clock.observe_server(result.now);
         if let Some(r) = result.rejected.first() { return Err(r.reason.clone()); }
         let mut synced = self.synced.lock().unwrap();
         if result.accepted.iter().any(|a| a.id == sealed.id) {
             // Taken: this is now the account's copy (catch-up skips what core wrote itself, by its stamp).
-            synced.stamps.insert((coll.to_string(), key.to_string()), stamp);
+            // Nearby updates may already have advanced a position while the request was in flight.
+            if !self.in_app() || coll != "wp" { synced.stamps.insert((coll.to_string(), key.to_string()), stamp); }
             if matches!(coll, "lease" | "snap" | "core" | "cm") { synced.shared.insert((coll.to_string(), key.to_string()), value); }
         }
         // A newer copy at the server (another core wrote it at the same moment): that one is the account's.
@@ -425,6 +446,7 @@ impl Link {
         for w in &result.stale {
             if let Some(r) = records::open(&k, w) {
                 let mut synced = self.synced.lock().unwrap();
+                if r.coll == "wp" { Self::apply_client_record(&mut synced, r); continue; }
                 synced.stamps.insert((r.coll.clone(), r.key.clone()), r.stamp.clone());
                 if let (true, Some(v)) = (matches!(r.coll.as_str(), "lease" | "snap" | "core" | "cm"), r.value) { synced.shared.insert((r.coll, r.key), v); }
             }
@@ -505,11 +527,31 @@ impl Link {
         Ok(())
     }
 
+    /// LAN records have their own seals. They never advance the account pull cursor or run admin commands.
+    pub fn receive_records(&self, key: &AccountKey, batch: &[serde_json::Value]) {
+        for v in batch {
+            let Ok(wire) = serde_json::from_value::<records::WireRecord>(v.clone()) else { continue };
+            let Some(record) = records::open(key, &wire) else { continue };
+            let mut synced = self.synced.lock().unwrap();
+            if !self.identity().is_some_and(|(_, k)| k == *key) { return; }
+            Self::apply_client_record(&mut synced, record);
+        }
+    }
+
+    fn apply_client_record(synced: &mut Synced, r: records::Record) {
+        let map = match r.coll.as_str() { "pl" => &mut synced.playlists, "st" => &mut synced.settings, "wp" => &mut synced.positions, _ => return };
+        let at = (r.coll, r.key.clone());
+        if synced.stamps.get(&at).is_some_and(|held| held >= &r.stamp) { return; }
+        synced.stamps.insert(at, r.stamp);
+        match r.value { Some(v) => { map.insert(r.key, v); } None => { map.remove(&r.key); } }
+    }
+
     fn catch_up(&self, client: &AccountClient, token: &str, key: &AccountKey, clock: &StampClock) -> Result<(), jasktv_engine::account::AccountError> {
         let since = self.synced.lock().unwrap().seq;
         let (got, seq) = client.records_all(token, key, clock, since)?;
         let mut synced = self.synced.lock().unwrap();
         for r in got {
+            if matches!(r.coll.as_str(), "pl" | "st" | "wp") { Self::apply_client_record(&mut synced, r); continue; }
             let at = (r.coll.clone(), r.key.clone());
             if synced.stamps.get(&at).is_some_and(|held| held >= &r.stamp) { continue; }
             synced.stamps.insert(at, r.stamp.clone());
@@ -523,8 +565,6 @@ impl Link {
                 if let (true, Some(v)) = (mine, r.value) { if v.get("done").is_none_or(|d| d.is_null()) { synced.commands.push((r.key, v)); } }
                 continue;
             }
-            let map = match r.coll.as_str() { "pl" => &mut synced.playlists, "st" => &mut synced.settings, "wp" => &mut synced.positions, _ => continue };
-            match r.value { Some(v) => { map.insert(r.key, v); } None => { map.remove(&r.key); } }
         }
         synced.seq = seq;
         Ok(())

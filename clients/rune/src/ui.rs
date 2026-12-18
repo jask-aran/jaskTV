@@ -26,7 +26,7 @@ const HEADER: f32 = 40.0;
 pub(crate) fn c(rgb: u32) -> Color { Color::srgb(rgb) }
 pub(crate) fn white(a: f32) -> Color { Color::WHITE.alpha(a) }
 pub(crate) fn black(a: f32) -> Color { Color::BLACK.alpha(a) }
-fn label(s: impl Into<String>, size: f32, weight: f32, color: Color) -> El { text(s.into()).font(TextStyle::new(size, weight)).color(color) }
+pub(crate) fn label(s: impl Into<String>, size: f32, weight: f32, color: Color) -> El { text(s.into()).font(TextStyle::new(size, weight)).color(color) }
 
 fn rating(r: Option<f64>) -> Option<String> { r.filter(|r| *r > 0.0).map(|r| format!("★ {r:.1}")) }
 fn quality(q: i64) -> Option<&'static str> { match q { q if q >= 500 => Some("8K"), q if q >= 400 => Some("4K"), q if q >= 200 => Some("HD"), q if q >= 100 => Some("SD"), _ => None } }
@@ -113,7 +113,12 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     GLASS.store(s.prefs.glass.min(2), std::sync::atomic::Ordering::Relaxed);
     let (w, h) = cx.window_size();
     cx.caption_color(Color::WHITE);
-    if let Some(p) = &s.play { return player(s, p, w, h); }
+    if let Some(p) = &s.play {
+        let root = player(s, p, w, h);
+        #[cfg(windows)]
+        if s.devices.open { return root.child(crate::devices::sheet(s, h)); }
+        return root;
+    }
     if !s.signed_in() { return sign_in_page(s, w, h); }
     let page = if let Some(open) = s.open.last() { title_page(s, open, w, h) }
         else if s.results.is_some() || !s.searched.is_empty() { search_page(s, w) }
@@ -151,6 +156,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             root = root.child(sources_sheet(s, &o.card, page, sheet, w, h));
         }
     }
+    #[cfg(windows)]
+    if s.devices.open { return root.child(crate::devices::sheet(s, h)); }
     root
 }
 
@@ -282,6 +289,8 @@ fn sidebar(s: &State, h: f32) -> El {
     const HEADING: f32 = 40.0;
     const SPACE: f32 = 4.0;
     let fixed = 2.0 * GAP + LOGO + SEARCH_H + Dest::ALL.len() as f32 * (NAV + SPACE) + SETTINGS + SPACE + SERVER_H;
+    #[cfg(windows)]
+    let fixed = if net::embedded() { fixed + NAV + SPACE } else { fixed };
     // Give up the decorative space first on a short window at high zoom.
     let pad = ((h - fixed - HEADING) / 4.0).clamp(0.0, 22.0);
     let search_gap = pad.min(18.0);
@@ -304,6 +313,14 @@ fn sidebar(s: &State, h: f32) -> El {
             .on_press(move |s: &mut State, tx: &mut Tx| s.select(d, tx))
             .child(icon(ic, 20.0).color(if selected { Color::WHITE } else { c(0xB0B0B0) }))
             .child(label(d.label(), 14.0, if selected { 600.0 } else { 500.0 }, if selected { Color::WHITE } else { c(0xC8C8C8) })))
+            .child(el().h(SPACE));
+    }
+    #[cfg(windows)]
+    if net::embedded() {
+        bar = bar.child(row().key("nav-devices").w_full().h(NAV).radius(14.0).px(12.0).gap(12.0).items_center()
+            .hover_fill(white(0.08)).cursor(Cursor::Pointer).focusable(true).press_on_return()
+            .on_press(|s: &mut State| crate::devices::show(s, None))
+            .child(icon(&icons::TV, 20.0).color(white(0.7))).child(label("Devices",14.0,500.0,white(0.8))))
             .child(el().h(SPACE));
     }
     // Only the gaps between rows count. Put the overflow link in the heading so it never costs a row.
@@ -850,7 +867,12 @@ fn play_buttons(page: &TitlePage, card: &Card, eps: &[(Episode, usize)], width: 
             None => "Watch now".into(),
         },
     };
+    #[cfg(windows)]
+    let cast = jasktv_core::CastItem::from_key(&item.media_key, &item.title, item.start.unwrap_or(0), pos.map_or(0, |p| p.d))
+        .filter(|_| net::embedded());
     let play_width = (width - 150.0 - 8.0).max(0.0);
+    #[cfg(windows)]
+    let play_width = if cast.is_some() { (play_width - 96.0).max(0.0) } else { play_width };
     let mut play = row().key("play").w(play_width).h(48.0).px(12.0).gap(4.0).radius(24.0).center()
         .fill(white(0.20)).hover_fill(white(0.34)).focus_ring(2.0, 2.0, Color::WHITE).cursor(Cursor::Pointer)
         .focusable(true).press_on_return().on_press(move |s: &mut State| play_title(s, &item, episode))
@@ -868,7 +890,15 @@ fn play_buttons(page: &TitlePage, card: &Card, eps: &[(Episode, usize)], width: 
         .child(icon(&icons::LAYERS, 18.0).color(c(0xF0F0F0)))
         .child(label("Sources", 14.0, 500.0, Color::WHITE).pl(6.0))
         .child(label(format!(" · {count}"), 14.0, 500.0, c(0xCFCFCF)));
-    row().w(width).gap(8.0).items_center().child(play).child(sources)
+    let buttons = row().w(width).gap(8.0).items_center().child(play).child(sources);
+    #[cfg(windows)]
+    if let Some(item) = cast {
+        return buttons.child(el().key("play-on").w(88.0).h(48.0).radius(24.0).center().fill(white(0.14))
+            .hover_fill(white(0.24)).cursor(Cursor::Pointer).focusable(true).press_on_return()
+            .on_press(move |s: &mut State| crate::devices::show(s, Some(item.clone())))
+            .child(label("Play on",14.0,600.0,Color::WHITE)));
+    }
+    buttons
 }
 
 fn season_name(n: i64) -> String { if n == 0 { "Specials".into() } else { format!("Season {n}") } }
@@ -1188,7 +1218,7 @@ fn about(d: &Details) -> El {
 
 // ---- the player --------------------------------------------------------------------------------------------------
 
-fn clock_text(t: f64) -> String {
+pub(crate) fn clock_text(t: f64) -> String {
     let t = t.max(0.0) as i64;
     if t >= 3600 { format!("{}:{:02}:{:02}", t / 3600, t / 60 % 60, t % 60) } else { format!("{}:{:02}", t / 60, t % 60) }
 }
@@ -1272,6 +1302,10 @@ fn player(s: &State, p: &Play, w: f32, h: f32) -> El {
             let rate = p.video.as_ref().map_or(1.0, |v| v.speed());
             clock = clock.child(label(format!("Ends at {}", crate::video::wall_time((dur - t) / rate)), 13.0, 400.0, white(0.7)));
         }
+        let top = if net::embedded() {
+            top.child(player_circle(&icons::TV, "Play on / Devices", 44.0)
+                .on_press(|s: &mut State| crate::devices::show(s, None)))
+        } else { top };
         let top = top.child(clock);
         if let Some(badge) = p.video.as_ref().and_then(|v| v.badge()) {
             top.child(el().key("quality").mt(4.0).h(28.0).px(10.0).center().radius(8.0).fill(black(0.48)).border(1.0, white(0.18))

@@ -15,7 +15,10 @@ mod images;
 mod library;
 mod media;
 mod update;
+mod handoff;
+pub use handoff::CastItem;
 mod lanpeer;
+pub use lanpeer::{on_remote_command, set_presence};
 mod link;
 mod matcher;
 mod peers;
@@ -82,8 +85,8 @@ pub fn base_dir() -> std::path::PathBuf {
 }
 
 /// Runs core inside the calling app (the desktop client), so it works with no server anywhere: its data in `dir`,
-/// listening on this machine only (127.0.0.1, a free port), without services (Prowlarr, TorrServer) or announcing
-/// itself on the home network. Returns its address, e.g. `http://127.0.0.1:52144`.
+/// listening on this machine only (127.0.0.1, a free port), without services (Prowlarr, TorrServer).
+/// Only the sealed device link is announced on the home network. Returns its address, e.g. `http://127.0.0.1:52144`.
 pub fn embedded(dir: std::path::PathBuf) -> Result<String, String> {
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     BASE.set(dir).map_err(|_| "core is already running in this app".to_string())?;
@@ -267,7 +270,7 @@ fn serve(cfg: Config, server: Arc<Server>, port: u16, embedded: bool) {
     }
     let lan = lanpeer::LanPeer::new(link.clone(), matcher.clone());
     // A helper isn't on the home network: no announcing, no device links.
-    if !cfg.account_server.is_empty() && cfg.role == "full" && !embedded {
+    if !cfg.account_server.is_empty() && cfg.role == "full" {
         let lan = lan.clone();
         std::thread::spawn(move || lan.run());
     }
@@ -453,6 +456,13 @@ impl Core {
                 return;
             }
             (["api", rest @ ..], _) if authorised || local => {
+                // Embedded device controls are for the native client only. A website must not
+                // be able to read presence or send commands through the loopback API.
+                if self.link.in_app() && rest.first() == Some(&"devices") &&
+                    (!local || !host.starts_with("127.0.0.1:") || request.headers().iter().any(|h| h.field.equiv("Origin") || h.field.equiv("Sec-Fetch-Site"))) {
+                    let _ = request.respond(Response::from_string("native client only").with_status_code(403));
+                    return;
+                }
                 let cors = |r: Reply| r.with_header(header("Access-Control-Allow-Origin", "*")).with_header(header("Access-Control-Allow-Headers", "*"))
                     .with_header(header("Access-Control-Allow-Methods", "GET, POST, OPTIONS"));
                 if *request.method() == tiny_http::Method::Options { let _ = request.respond(cors(Response::from_string("").with_status_code(204))); return; }

@@ -55,6 +55,10 @@ impl Matcher {
         Ok(Arc::new(Matcher { may_match: std::sync::atomic::AtomicBool::new(false), from_devices, db: Mutex::new(db), link, provider, gate: Mutex::new((now, now)), state: Mutex::new(json!({})) }))
     }
 
+    pub fn sources(&self) -> Vec<String> { self.provider.sources() }
+
+    pub fn has_source(&self, source: &str) -> bool { self.provider.sources().iter().any(|s| s == source) }
+
     /// Read access to the match tables (the client API joins them with the playlists' lists).
     pub fn with_db<R>(&self, f: impl FnOnce(&rusqlite::Connection) -> R) -> R { f(&self.db.lock().unwrap()) }
 
@@ -92,7 +96,7 @@ impl Matcher {
         loop {
             // First what devices on the home network matched already (a TV or phone that's been matching for days),
             // so only what nobody has goes to TMDB. Every six hours: each copy has the device export everything.
-            if self.from_devices && copied_at.is_none_or(|t| t.elapsed() > Duration::from_secs(6 * 3600)) {
+            if self.from_devices && !self.link.in_app() && copied_at.is_none_or(|t| t.elapsed() > Duration::from_secs(6 * 3600)) {
                 copied_at = Some(Instant::now());
                 self.copy_from_devices();
             }
@@ -499,8 +503,18 @@ impl Matcher {
     /// Only what changed after [since] (core's clock, from the last export's closing line); the closing line carries
     /// the time to ask from next.
     pub fn export(&self, source: &str, since: i64, mut emit: impl FnMut(&Value) -> bool) {
+        Self::export_rows(&self.db.lock().unwrap(), source, since, &mut emit);
+    }
+
+    /// Never hold the writer while sending over Wi-Fi. Two peers may copy from each other at once.
+    pub fn export_lan(&self, source: &str, mut emit: impl FnMut(&Value) -> bool) {
+        let path = self.with_db(|db| db.path().map(PathBuf::from));
+        let Some(db) = path.and_then(|p| Connection::open_with_flags(p, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok()) else { return };
+        Self::export_rows(&db, source, 0, &mut emit);
+    }
+
+    fn export_rows(db: &Connection, source: &str, since: i64, emit: &mut impl FnMut(&Value) -> bool) {
         let started = now_ms();
-        let db = self.db.lock().unwrap();
         let tables: [(&str, &str, &[&str]); 3] = [
             ("movie_identity_matches", "SELECT 0, streamId, evidence, tmdbId, confidence, provenance, 0, candidateIds FROM movie_identity_matches WHERE source = ?1 AND changed > ?2",
              &["sourceId", "streamId", "evidence", "tmdbId", "confidence", "provenance", "manual", "candidateIds"]),

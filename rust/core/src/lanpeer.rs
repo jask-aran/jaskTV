@@ -15,14 +15,28 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_HELLO: u64 = 64 * 1024;
 const MAX_FRAME: u64 = 8 * 1024 * 1024;
 
+// Private to the embedding process. No HTTP endpoint can impersonate an incoming command.
+static RECEIVE: OnceLock<Box<dyn Fn(Value) + Send + Sync>> = OnceLock::new();
+static LOCAL: Mutex<Value> = Mutex::new(Value::Null);
+static CHANGED: std::sync::Condvar = std::sync::Condvar::new();
+
+pub fn on_remote_command(receive: impl Fn(Value) + Send + Sync + 'static) {
+    let _ = RECEIVE.set(Box::new(receive));
+}
+
+pub fn set_presence(playing: Value) {
+    *LOCAL.lock().unwrap() = playing;
+    CHANGED.notify_all();
+}
+
 pub struct LanPeer {
-    link: Arc<Link>, matcher: Arc<Matcher>, unproven: AtomicUsize, linked: Mutex<Vec<String>>,
+    link: Arc<Link>, matcher: Arc<Matcher>, unproven: AtomicUsize, rtt: Mutex<HashMap<String, i64>>,
     /// Each linked device's writer and its handshake number, so core can send it a remote command.
     writers: Mutex<HashMap<String, (Arc<Mutex<TcpStream>>, String)>>,
     /// The latest presence each device sent over its link (what it's playing), with when it arrived.
@@ -35,18 +49,29 @@ fn now() -> i64 { SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_mill
 
 impl LanPeer {
     pub fn new(link: Arc<Link>, matcher: Arc<Matcher>) -> Arc<Self> {
-        Arc::new(LanPeer { link, matcher, unproven: AtomicUsize::new(0), linked: Mutex::new(Vec::new()), writers: Mutex::new(HashMap::new()),
+        Arc::new(LanPeer { link, matcher, unproven: AtomicUsize::new(0), rtt: Mutex::default(), writers: Mutex::new(HashMap::new()),
             presence: Mutex::new(HashMap::new()), devices: Mutex::new((None, Vec::new())) })
     }
 
     /// Devices linked to core right now.
-    pub fn linked(&self) -> Vec<String> { self.linked.lock().unwrap().clone() }
+    pub fn linked(&self) -> Vec<String> { self.writers.lock().unwrap().keys().cloned().collect() }
 
     /// Sends a remote command (the app's RemoteCommand: key, playPause, seek, volume, cast …) to a linked device.
     pub fn command(&self, device: &str, command: Value) -> bool {
+        self.send_to(device, json!({"to": device, "command": command}))
+    }
+
+    pub fn share(&self, record: &jasktv_engine::records::WireRecord) {
+        for id in self.linked() { self.send_to(&id, json!({"records":[record]})); }
+    }
+
+    fn send_to(&self, device: &str, mut f: Value) -> bool {
+        if !self.allowed(device) { return false; }
         let Some((me, key)) = self.link.identity() else { return false };
         let Some((out, theirs)) = self.writers.lock().unwrap().get(device).cloned() else { return false };
-        let f = json!({ "from": me, "at": now(), "sid": theirs, "to": device, "command": command });
+        f["from"] = json!(me);
+        f["at"] = json!(now());
+        f["sid"] = json!(theirs);
         let line = crypto::seal(&key, "lan", "frame", &f.to_string());
         let mut o = out.lock().unwrap();
         o.write_all(line.as_bytes()).and_then(|_| o.write_all(b"\n")).is_ok()
@@ -56,15 +81,8 @@ impl LanPeer {
     /// linked to core over this network, and its latest presence (what it's playing, within the last 3 minutes).
     pub fn devices(&self) -> Value {
         let (me, _) = self.link.identity().unzip();
-        let stale = self.devices.lock().unwrap().0.is_none_or(|at| at.elapsed() > Duration::from_secs(60));
-        if stale {
-            if let Some((client, token, _, _)) = self.link.file_access() {
-                if let Ok(v) = client.me(&token) {
-                    let list = v["devices"].as_array().cloned().unwrap_or_default();
-                    *self.devices.lock().unwrap() = (Some(Instant::now()), list);
-                }
-            }
-        }
+        if me.is_none() { return json!([]); }
+        if !self.link.in_app() { self.refresh_devices(); }
         let linked = self.linked();
         let presence = self.presence.lock().unwrap().clone();
         let fresh = |p: &Value| now() - p["received"].as_i64().unwrap_or(0) < 3 * 60_000;
@@ -77,16 +95,21 @@ impl LanPeer {
                     "presence": presence.get(id).filter(|p| fresh(p)) })
             }).collect();
         // A device linked here but missing from the list (fetched before it joined): still offer its remote.
+        let devices = self.devices.lock().unwrap();
         for id in &linked {
-            if out.iter().any(|d| d["id"].as_str() == Some(id)) { continue; }
+            if devices.1.iter().any(|d| d["id"] == *id) { continue; }
             let p = presence.get(id);
+            if self.link.in_app() && p.is_none() { continue; }
             out.push(json!({ "id": id, "name": p.map(|p| p["name"].clone()).unwrap_or(json!("Device")),
                 "kind": p.map(|p| p["deviceKind"].clone()).unwrap_or(json!("phone")), "near": true, "presence": p.filter(|p| fresh(p)) }));
         }
         // One row per device: a reinstall leaves an old record with the same name; keep the linked or latest.
         let mut seen: HashMap<(String, String), usize> = HashMap::new();
         let mut rows: Vec<Value> = Vec::new();
-        for d in out {
+        let rtt = self.rtt.lock().unwrap();
+        for mut d in out {
+            if let Some(ms) = d["id"].as_str().and_then(|id| rtt.get(id)) { d["rtt"] = json!(ms); }
+            if d["kind"] == "desktop" && d["presence"]["name"].is_string() { d["name"] = d["presence"]["name"].clone(); }
             let k = (d["kind"].as_str().unwrap_or("").to_string(), d["name"].as_str().unwrap_or("").to_string());
             let score = |d: &Value| (d["near"] == true) as i64 * (1 << 62) + d["lastSeen"].as_i64().unwrap_or(0);
             match seen.get(&k) { Some(&i) => if score(&d) > score(&rows[i]) { rows[i] = d; }, None => { seen.insert(k, rows.len()); rows.push(d); } }
@@ -94,41 +117,147 @@ impl LanPeer {
         Value::Array(rows)
     }
 
-    /// Listens and announces for the life of core (once it's signed in: the account key is the proof both ways).
-    pub fn run(self: Arc<Self>) {
-        let (me, key) = loop {
-            if let Some(k) = self.link.identity() { break k; }
-            std::thread::sleep(Duration::from_secs(10));
-        };
-        let listener = match TcpListener::bind("0.0.0.0:0") { Ok(l) => l, Err(e) => { eprintln!("lan: can't listen: {e}"); return; } };
-        let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
-        // Announced like a device, so the app's discovery finds it.
-        let mdns = mdns_sd::ServiceDaemon::new();
-        if let Ok(daemon) = &mdns {
-            let host = format!("jasktv-core-{}.local.", &me[..8]);
-            let ips: Vec<std::net::IpAddr> = crate::link::lan_addresses().iter().filter_map(|a| a.parse().ok()).collect();
-            let props = [("d", me.as_str())];
-            match mdns_sd::ServiceInfo::new("_jasktv._tcp.local.", &format!("jaskTV-{}", &me[..8]), &host, &ips[..], port, &props[..]) {
-                Ok(info) => { if let Err(e) = daemon.register(info) { eprintln!("lan: can't announce: {e}"); } }
-                Err(e) => eprintln!("lan: can't announce: {e}"),
-            }
-        }
-        eprintln!("lan: listening for devices on port {port}");
-        for stream in listener.incoming().flatten() {
-            if self.unproven.fetch_add(1, Ordering::SeqCst) >= 16 { self.unproven.fetch_sub(1, Ordering::SeqCst); continue; }
-            let (this, me, key) = (self.clone(), me.clone(), key);
-            std::thread::spawn(move || {
-                let mut proven = false;
-                let device = this.serve(stream, &me, &key, &mut proven);
-                if !proven { this.unproven.fetch_sub(1, Ordering::SeqCst); }
-                if let Some(d) = device { this.linked.lock().unwrap().retain(|x| *x != d); }
-            });
-        }
-        drop(mdns);
+    fn allowed(&self, id: &str) -> bool {
+        let devices = self.devices.lock().unwrap();
+        devices.1.is_empty() || devices.1.iter().any(|d| d["id"] == id)
     }
 
-    /// One connection, dialled by a device. Returns the device it linked (to unlist when it closes).
-    fn serve(&self, stream: TcpStream, me: &str, key: &AccountKey, proven: &mut bool) -> Option<String> {
+    fn refresh_devices(&self) {
+        {
+            let mut devices = self.devices.lock().unwrap();
+            if self.link.identity().is_none() { return; }
+            if devices.0.is_some_and(|t| t.elapsed() < Duration::from_secs(60)) { return; }
+            devices.0 = Some(Instant::now());
+        }
+        if let Some((client, token, me, _)) = self.link.file_access() {
+            if let Ok(v) = client.me(&token) {
+                let mut devices = self.devices.lock().unwrap();
+                if self.link.identity().is_some_and(|(id, _)| id == me) {
+                    devices.1 = v["devices"].as_array().cloned().unwrap_or_default();
+                }
+            }
+        }
+    }
+
+    pub fn run(self: Arc<Self>) {
+        if self.link.in_app() {
+            let this = self.clone();
+            std::thread::spawn(move || loop {
+                this.refresh_devices();
+                std::thread::sleep(Duration::from_secs(10));
+            });
+        }
+        loop {
+            if let Some((me, key)) = self.link.identity() {
+                self.listen(&me, &key);
+                for (_, (out, _)) in self.writers.lock().unwrap().drain() {
+                    let _ = out.lock().unwrap().shutdown(std::net::Shutdown::Both);
+                }
+                self.presence.lock().unwrap().clear();
+                *self.devices.lock().unwrap() = Default::default();
+                set_presence(Value::Null);
+            }
+            std::thread::sleep(Duration::from_secs(2));
+        }
+    }
+
+    fn current(&self, me: &str, key: &AccountKey) -> bool {
+        self.link.identity().is_some_and(|(id, k)| id == me && k == *key)
+    }
+
+    fn listen(self: &Arc<Self>, me: &str, key: &AccountKey) {
+        let Ok(listener) = TcpListener::bind("0.0.0.0:0") else { return };
+        if listener.set_nonblocking(true).is_err() { return; }
+        let Ok(addr) = listener.local_addr() else { return };
+        let Ok(daemon) = mdns_sd::ServiceDaemon::new() else { return };
+        let short: String = me.chars().take(8).collect();
+        let host = format!("jasktv-{short}.local.");
+        let props = [("d", me)];
+        if let Ok(info) = mdns_sd::ServiceInfo::new("_jasktv._tcp.local.", &format!("jaskTV-{short}"), &host,
+            "", addr.port(), &props[..]) {
+            if let Err(e) = daemon.register(info.enable_addr_auto()) { eprintln!("lan: can't announce: {e}"); }
+        }
+        let browse = self.link.in_app().then(|| daemon.browse("_jasktv._tcp.local.").ok()).flatten();
+        // A single worker copies each linked peer/source at most every six hours, including
+        // peers and playlists that appeared after startup. Keep network I/O off the listener.
+        let (jobs, requests) = std::sync::mpsc::sync_channel::<(String, std::net::SocketAddr, String)>(16);
+        if self.link.in_app() {
+            let (this, me, key) = (self.clone(), me.to_string(), *key);
+            std::thread::spawn(move || {
+                let mut copied = HashMap::<(String, String), Instant>::new();
+                for (id, addr, source) in requests {
+                    if !this.current(&me, &key) { break; }
+                    let pair = (id.clone(), source.clone());
+                    if copied.get(&pair).is_some_and(|t| t.elapsed().as_secs() < 6 * 3600) || !this.allowed(&id) { continue; }
+                    let result = this.link.copy_from(Some(&id), addr, &source, |chunk| {
+                        if this.current(&me, &key) { this.matcher.import_chunk(&source, chunk, false) } else { 0 }
+                    });
+                    if let Ok((true, _)) = result { copied.insert(pair, Instant::now()); }
+                }
+            });
+        }
+        let mut copy_at = Instant::now();
+        let mut known = HashMap::new();
+        let mut retry = Instant::now();
+        while self.current(me, key) {
+            if let Some(rx) = &browse {
+                while let Ok(event) = rx.try_recv() {
+                    match event {
+                        mdns_sd::ServiceEvent::ServiceResolved(info) => {
+                            let Some(id) = info.get_property_val_str("d") else { continue };
+                            if id == me || id.is_empty() || (known.len() >= 128 && !known.contains_key(info.get_fullname())) { continue; }
+                            if let Some(ip) = info.get_addresses().iter().find(|ip| ip.is_ipv4()) {
+                                let endpoint = (id.to_string(), std::net::SocketAddr::new(*ip, info.get_port()));
+                                if known.get(info.get_fullname()) != Some(&endpoint) {
+                                    known.insert(info.get_fullname().to_string(), endpoint);
+                                    retry = Instant::now();
+                                }
+                            }
+                        }
+                        mdns_sd::ServiceEvent::ServiceRemoved(_, name) => { known.remove(&name); }
+                        _ => {}
+                    }
+                }
+            }
+            if !known.is_empty() && Instant::now() >= copy_at {
+                let linked = self.linked();
+                copy_at = Instant::now() + Duration::from_secs(if linked.is_empty() { 2 } else { 30 });
+                for (id, addr) in known.values().filter(|(id, _)| linked.contains(id)) {
+                    for source in self.matcher.sources() { let _ = jobs.try_send((id.clone(), *addr, source)); }
+                }
+            }
+            if Instant::now() >= retry {
+                retry = Instant::now() + Duration::from_secs(10);
+                for (id, addr) in known.values() {
+                    if self.allowed(id) && !self.writers.lock().unwrap().contains_key(id) {
+                        self.connect(me, key, None, Some((id.clone(), *addr)));
+                    }
+                }
+            }
+            for _ in 0..16 {
+                let Ok((stream, _)) = listener.accept() else { break };
+                self.connect(me, key, Some(stream), None);
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        let _ = daemon.shutdown();
+    }
+
+    fn connect(self: &Arc<Self>, me: &str, key: &AccountKey, stream: Option<TcpStream>, dial: Option<(String, std::net::SocketAddr)>) {
+        if self.unproven.fetch_add(1, Ordering::SeqCst) >= 16 { self.unproven.fetch_sub(1, Ordering::SeqCst); return; }
+        let (this, me, key) = (self.clone(), me.to_string(), *key);
+        std::thread::spawn(move || {
+            let mut proven = false;
+            let stream = stream.or_else(|| TcpStream::connect_timeout(&dial.as_ref()?.1, Duration::from_secs(2)).ok());
+            if let Some(stream) = stream { this.serve(stream, &me, &key, dial.map(|d| d.0), &mut proven); }
+            if !proven { this.unproven.fetch_sub(1, Ordering::SeqCst); }
+        });
+    }
+
+    fn serve(self: &Arc<Self>, stream: TcpStream, me: &str, key: &AccountKey, dial: Option<String>, proven: &mut bool) -> Option<()> {
+        // Accepted sockets may inherit nonblocking mode from the listener on Windows.
+        stream.set_nonblocking(false).ok()?;
+        stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
         stream.set_nodelay(true).ok();
         stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
         let out = Arc::new(Mutex::new(stream.try_clone().ok()?));
@@ -148,31 +277,36 @@ impl LanPeer {
             if n == 0 || !line.ends_with('\n') { return None; }
             serde_json::from_str(&crypto::open(key, "lan", "frame", line.trim_end()).ok()?).ok()
         };
-        // Step 1: their number (and maybe a bulk request). A stranger's frame doesn't open: hang up.
+        // LanLink's three frames. The dialler confirms the listener's fresh nonce.
+        if dial.is_some() {
+            let line = crypto::seal(key, "lan", "frame", &json!({"from":me,"at":now(),"nonce":mine}).to_string());
+            writeln!(out.lock().unwrap(), "{line}").ok()?;
+        }
         let hello = read(&mut reader, MAX_HELLO)?;
         let device = hello["from"].as_str()?.to_string();
         let theirs = hello["nonce"].as_str()?.to_string();
-        if hello.get("sid").is_some_and(|s| !s.is_null()) || device == me { return None; }
-        // Step 2: ours.
-        if !send(&out, &theirs, json!({ "nonce": mine })) { return None; }
-        // Step 3: they confirm with our number.
-        let confirm = read(&mut reader, MAX_HELLO)?;
-        if confirm["sid"].as_str() != Some(mine.as_str()) || confirm["from"].as_str() != Some(device.as_str()) { return None; }
+        if device == me || device.is_empty() || theirs.is_empty() || !self.allowed(&device) { return None; }
+        if let Some(expected) = &dial {
+            if expected != &device || hello["sid"] != mine || !send(&out, &theirs, json!({"ping":now()})) { return None; }
+        } else {
+            if !hello["sid"].is_null() || !send(&out, &theirs, json!({"nonce":mine})) { return None; }
+            let confirm = read(&mut reader, MAX_HELLO)?;
+            if confirm["sid"] != mine || confirm["from"] != device { return None; }
+        }
+        if !self.current(me, key) { return None; }
         *proven = true;
         self.unproven.fetch_sub(1, Ordering::SeqCst);
 
-        if let Some(bulk) = hello.get("bulk").filter(|b| !b.is_null()) {
+        if let Some(bulk) = hello.get("bulk").filter(|b| dial.is_none() && !b.is_null()) {
             let (source, part) = (bulk["source"].as_str().unwrap_or(""), bulk["part"].as_str().unwrap_or(""));
             stream.set_write_timeout(Some(Duration::from_secs(60))).ok();
-            if part == "tmdb" && source.len() == 64 {
+            if part == "tmdb" && source.len() == 64 && self.matcher.has_source(source) {
                 eprintln!("lan: sending TMDB matches to device {:.8}", device);
-                let mut ok = true;
-                self.matcher.export(source, 0, |chunk| {
-                    if chunk.get("done").is_some() { return true; } // the closing line is ours to write, below
-                    ok = send(&out, &theirs, json!({ "chunk": chunk }));
-                    ok
+                self.matcher.export_lan(source, |chunk| {
+                    if !self.current(me, key) { return false; }
+                    let chunk = if chunk.get("done").is_some() { json!({"done":true, "found":true}) } else { chunk.clone() };
+                    send(&out, &theirs, json!({ "chunk": chunk }))
                 });
-                if ok { send(&out, &theirs, json!({ "chunk": { "done": true, "found": true } })); }
             } else {
                 // Channels and the film and series rows are the app's own tables: devices copy those from each other.
                 send(&out, &theirs, json!({ "chunk": { "done": true, "found": false } }));
@@ -180,35 +314,73 @@ impl LanPeer {
             return None;
         }
 
-        // A link: heartbeats both ways until it goes quiet.
-        self.linked.lock().unwrap().push(device.clone());
-        self.writers.lock().unwrap().insert(device.clone(), (out.clone(), theirs.clone()));
-        stream.set_read_timeout(Some(Duration::from_secs(20))).ok();
-        let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        // Simultaneous dials: both ends prefer the connection opened by the lower id.
         {
-            let (out, theirs, alive, me, key) = (out.clone(), theirs.clone(), alive.clone(), me.to_string(), *key);
-            std::thread::spawn(move || while alive.load(Ordering::SeqCst) {
-                std::thread::sleep(Duration::from_secs(5));
-                let f = json!({ "from": me, "at": now(), "sid": theirs, "ping": Instant::now().elapsed().as_millis() as i64 });
-                let line = crypto::seal(&key, "lan", "frame", &f.to_string());
-                let mut o = out.lock().unwrap();
-                if o.write_all(line.as_bytes()).and_then(|_| o.write_all(b"\n")).is_err() { break; }
+            let mut writers = self.writers.lock().unwrap();
+            if writers.contains_key(&device) && dial.is_some() != (me < device.as_str()) { return None; }
+            if let Some((old, _)) = writers.insert(device.clone(), (out.clone(), theirs.clone())) {
+                let _ = old.lock().unwrap().shutdown(std::net::Shutdown::Both);
+            }
+        }
+        stream.set_read_timeout(Some(Duration::from_secs(20))).ok();
+        {
+            let (this, device, out, theirs, me, key) = (self.clone(), device.clone(), out.clone(), theirs.clone(), me.to_string(), *key);
+            std::thread::spawn(move || {
+                let name = this.link.name();
+                while this.current(&me, &key) && this.allowed(&device) && this.active(&device, &out) {
+                    let t = now();
+                    let mut f = json!({"from": me, "at": t, "sid": theirs, "ping": t});
+                    if this.link.in_app() {
+                        let mut p = LOCAL.lock().unwrap().clone();
+                        if !p.is_object() { p = json!({"at":t}); }
+                        p["device"] = json!(me);
+                        p["deviceKind"] = json!("desktop");
+                        p["name"] = json!(name);
+                        if p["at"].is_null() { p["at"] = json!(t); }
+                        f["presence"] = p;
+                    }
+                    let line = crypto::seal(&key, "lan", "frame", &f.to_string());
+                    if writeln!(out.lock().unwrap(), "{line}").is_err() { break; }
+                    if this.link.in_app() {
+                        let _wait = CHANGED.wait_timeout(LOCAL.lock().unwrap(), Duration::from_secs(5));
+                    } else { std::thread::sleep(Duration::from_secs(5)); }
+                }
+                let _ = out.lock().unwrap().shutdown(std::net::Shutdown::Both);
             });
         }
         while let Some(f) = read(&mut reader, MAX_FRAME) {
-            if f["sid"].as_str() != Some(mine.as_str()) || f["from"].as_str() != Some(device.as_str()) { continue; }
-            if let Some(p) = f.get("ping").filter(|p| !p.is_null()) {
+            if !self.current(me, key) || !self.active(&device, &out) || !self.allowed(&device) { break; }
+            if f["sid"] != mine || f["from"] != device { continue; }
+            if let Some(p) = f["ping"].as_i64() {
                 if !send(&out, &theirs, json!({ "pong": p })) { break; }
             }
-            if let Some(p) = f.get("presence").filter(|p| p.is_object()) {
-                let mut p = p.clone();
+            if let Some(t) = f["pong"].as_i64() {
+                let elapsed = now().saturating_sub(t);
+                if (0..20_000).contains(&elapsed) { self.rtt.lock().unwrap().insert(device.clone(), elapsed); }
+            }
+            if self.link.in_app() {
+                if let Some(records) = f["records"].as_array() { self.link.receive_records(key, records); }
+            }
+            if f["presence"]["device"] == device {
+                let mut p = f["presence"].clone();
                 p["received"] = json!(now());
                 self.presence.lock().unwrap().insert(device.clone(), p);
             }
+            if self.link.in_app() && f["to"] == me && f["command"]["type"].is_string() {
+                if let Some(receive) = RECEIVE.get() { receive(f["command"].clone()); }
+            }
         }
-        if self.writers.lock().unwrap().get(&device).is_some_and(|(o, _)| Arc::ptr_eq(o, &out)) { self.writers.lock().unwrap().remove(&device); }
-        alive.store(false, Ordering::SeqCst);
-        let _ = out.lock().unwrap().shutdown(std::net::Shutdown::Both);
-        Some(device)
+        let mut writers = self.writers.lock().unwrap();
+        if writers.get(&device).is_some_and(|(o, _)| Arc::ptr_eq(o, &out)) {
+            writers.remove(&device);
+            self.rtt.lock().unwrap().remove(&device);
+            self.presence.lock().unwrap().remove(&device);
+        }
+        let _ = stream.shutdown(std::net::Shutdown::Both);
+        Some(())
+    }
+
+    fn active(&self, device: &str, out: &Arc<Mutex<TcpStream>>) -> bool {
+        self.writers.lock().unwrap().get(device).is_some_and(|(o, _)| Arc::ptr_eq(o, out))
     }
 }
