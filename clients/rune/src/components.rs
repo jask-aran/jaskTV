@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use rune::{BackdropBlur, Color, Cursor, El, ScrollGlide, ScrollPos, Spring, Tx, col, el, icon, row};
 
 use crate::icons;
-use crate::ui::{PAGE_START, black, c, white};
+use crate::ui::{page_start, black, c, white};
 use crate::State;
 
 // ---- materials -------------------------------------------------------------------------------------------------
@@ -57,7 +57,7 @@ fn at(key: &str) -> [f32; 3] { AT.with(|a| a.borrow().get(key).copied().unwrap_o
 /// A sideways row of cards. The mouse wheel scrolls it while the pointer is over it (at either end the wheel goes
 /// on to the page), trackpads swipe it, and round arrows at its ends, shown on hover where there is more that way,
 /// glide it about a screen of cards.
-pub fn carousel(s: &State, key: String, children: Vec<El>) -> El { carousel_at(s, key, PAGE_START + 16.0, children) }
+pub fn carousel(s: &State, key: String, children: Vec<El>) -> El { carousel_at(s, key, page_start() + 16.0, children) }
 
 /// A carousel whose first card starts `inset` from the window's left edge.
 pub fn carousel_at(s: &State, key: String, inset: f32, children: Vec<El>) -> El {
@@ -84,11 +84,11 @@ fn arrow(key: &str, way: f32) -> El {
     let button = glass_circle(i, help, 44.0).key(format!("{key}-{}", if way < 0.0 { "prev" } else { "next" }))
         .on_press(move |_: &mut State, tx: &mut Tx| {
             let [offset, max, viewport] = at(&k);
-            let to = (offset + way * (viewport - PAGE_START - 120.0).max(240.0)).clamp(0.0, max.min(1e7));
+            let to = (offset + way * (viewport - page_start() - 120.0).max(240.0)).clamp(0.0, max.min(1e7));
             tx.scroll_to_glide(k.clone(), to, 0.0, ScrollGlide::new().spring(Spring::new(0.35, 0.0)));
         });
     // Over the row's ends, centred on the cards (the left one clear of the sidebar).
-    let side = col().pin(if way < 0.0 { Some(PAGE_START + 4.0) } else { None }, Some(0.0), if way < 0.0 { None } else { Some(12.0) }, Some(0.0))
+    let side = col().pin(if way < 0.0 { Some(page_start() + 4.0) } else { None }, Some(0.0), if way < 0.0 { None } else { Some(12.0) }, Some(0.0))
         .center().child(button);
     side
 }
@@ -100,7 +100,7 @@ pub const GRID_GAP: f32 = 14.0;
 /// The grid's columns and card width for a page `w` wide: cards near 176 points (between about 150 and 210), as
 /// many as fit, the row filled edge to edge. A hair under the exact width, so rounding can never push a card over.
 pub fn grid_columns(w: f32) -> (usize, f32) {
-    let usable = w - PAGE_START - 32.0;
+    let usable = w - page_start() - 32.0;
     let cols = ((usable + GRID_GAP) / (176.0 + GRID_GAP)).round().max(2.0);
     let width = ((usable - (cols - 1.0) * GRID_GAP) / cols - 0.5).floor();
     (cols as usize, width)
@@ -108,7 +108,7 @@ pub fn grid_columns(w: f32) -> (usize, f32) {
 
 /// One row of a grid: `cards` side by side at `width`, from the page's left edge.
 pub fn grid_row(cards: Vec<El>) -> El {
-    row().w_full().gap(GRID_GAP).pl(PAGE_START + 16.0).pr(16.0).pb(16.0).children(cards)
+    row().w_full().gap(GRID_GAP).pl(page_start() + 16.0).pr(16.0).pb(16.0).children(cards)
 }
 
 /// Cards in fixed rows across the page (search, Library, "On your server").

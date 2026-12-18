@@ -17,13 +17,22 @@ use crate::{Dest, Play, State};
 
 /// On Android, controls a TV remote can reach: `tv` makes a control a focus stop, `tv_scope` lets the arrow keys
 /// move focus to the nearest stop inside it. Elsewhere both leave the element as it is.
-trait Tv { fn tv(self) -> Self; fn tv_scope(self) -> Self; fn tv_first(self) -> Self; fn tv_follow(self, card: &Card) -> Self; }
+trait Tv { fn tv(self) -> Self; fn tv_scope(self) -> Self; fn tv_first(self) -> Self; fn tv_follow(self, card: &Card, line: Option<&str>) -> Self; }
 impl Tv for El {
     /// The backdrop and details that follow the pointer over a card follow the remote's focus too.
+    /// In a row of cards (`line`), focus also brings the row up to a fixed line just under the bar, as the Compose
+    /// app (and Netflix) does, so moving down the page always shows the focused row in the same place.
     #[cfg(target_os = "android")]
-    fn tv_follow(self, card: &Card) -> El { self.on_focus_change(hover(card)) }
+    fn tv_follow(self, card: &Card, line: Option<&str>) -> El {
+        let follow = hover(card);
+        let line = line.map(str::to_string);
+        self.on_focus_change(move |s: &mut State, on: bool, tx: &mut Tx| {
+            follow(s, on, tx);
+            if on { if let Some(l) = &line { tx.scroll_key_to(l.clone(), header() + 2.0); } }
+        })
+    }
     #[cfg(not(target_os = "android"))]
-    fn tv_follow(self, _card: &Card) -> El { self }
+    fn tv_follow(self, _card: &Card, _line: Option<&str>) -> El { self }
     #[cfg(target_os = "android")]
     fn tv(self) -> El { self.focusable(true) }
     #[cfg(target_os = "android")]
@@ -43,8 +52,25 @@ const INK: u32 = 0xF4F1ED;
 const DIM: u32 = 0xA9A49F;
 const SIDEBAR_W: f32 = 236.0;
 const GAP: f32 = 12.0;
-pub(crate) const PAGE_START: f32 = GAP + SIDEBAR_W;
-const HEADER: f32 = 40.0;
+/// Where pages start and how tall the bar over them is. The desktop keeps the sidebar on the left; on Android a TV
+/// (or any wide screen) has tabs across the top, as the Compose app does, and a phone held upright has its tabs along
+/// the bottom (`foot` keeps the pages clear of them).
+#[derive(Clone, Copy)]
+struct Chrome { start: f32, header: f32, foot: f32, compact: bool }
+thread_local! { static CHROME: std::cell::Cell<Chrome> = const { std::cell::Cell::new(Chrome { start: GAP + SIDEBAR_W, header: 40.0, foot: 0.0, compact: false }) }; }
+pub(crate) fn page_start() -> f32 { CHROME.with(|c| c.get().start) }
+fn header() -> f32 { CHROME.with(|c| c.get().header) }
+#[cfg(target_os = "android")]
+fn foot() -> f32 { CHROME.with(|c| c.get().foot) }
+#[cfg(target_os = "android")]
+fn compact() -> bool { CHROME.with(|c| c.get().compact) }
+/// The top bar's height on a wide Android screen, and the header and bottom bar on an upright phone.
+#[cfg(target_os = "android")]
+const TOP_BAR: f32 = 68.0;
+#[cfg(target_os = "android")]
+const PHONE_HEADER: f32 = 56.0;
+#[cfg(target_os = "android")]
+const PHONE_FOOT: f32 = 76.0;
 
 pub(crate) fn c(rgb: u32) -> Color { Color::srgb(rgb) }
 pub(crate) fn white(a: f32) -> Color { Color::WHITE.alpha(a) }
@@ -149,6 +175,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     #[cfg(target_os = "android")]
     {
         let [t, r, b, l] = cx.safe_area();
+        // Upright on a phone, tabs go along the bottom; on a TV or a wide screen, across the top.
+        CHROME.with(|c| c.set(if w - l - r < 600.0 { Chrome { start: 0.0, header: PHONE_HEADER, foot: PHONE_FOOT, compact: true } }
+            else { Chrome { start: 32.0, header: TOP_BAR, foot: 0.0, compact: false } }));
         if t + r + b + l > 0.0 {
             return el().w_full().h_full().fill(c(CANVAS)).pt(t).pr(r).pb(b).pl(l).child(browse(s, w - l - r, h - t - b));
         }
@@ -169,20 +198,25 @@ fn browse(s: &State, w: f32, h: f32) -> El {
     let content = if s.dest == Dest::Live && s.open.is_empty() && s.results.is_none() && s.searched.is_empty() {
         page // Live owns both scroll axes and keeps its toolbar outside the viewport.
     } else { col().key("page").w_full().h_full().scroll(ScrollSpec { stick_bottom: false }).child(page) };
+    #[cfg(target_os = "android")]
+    let content = content.pb(foot());
     let mut root = el().w_full().h_full().fill(c(CANVAS)).tv_scope()
         .child(waves(s))
         .child(content)
         // A shade along the top, so the caption buttons read over bright art (as the Compose app's top fade).
         .child(el().key("top-shade").pin(Some(0.0), Some(0.0), Some(0.0), None).h(72.0).gradient(black(0.5), black(0.0)))
         // The top strip moves the window (Windows' caption buttons sit over its right end).
-        .child(el().key("drag").pin(Some(PAGE_START), Some(0.0), Some(140.0), None).h(HEADER).window_drag())
-        .child(sidebar(s, h));
+        .child(el().key("drag").pin(Some(page_start()), Some(0.0), Some(140.0), None).h(header()).window_drag());
+    #[cfg(not(target_os = "android"))]
+    let mut root = root.child(sidebar(s, h));
+    #[cfg(target_os = "android")]
+    let mut root = if s.open.is_empty() { bars(s, root) } else { root };
     if s.server_hover {
         if let ServerState::Connected(server) = &s.server { root = root.child(server_panel(server)); }
     }
     if !s.open.is_empty() {
-        root = root.child(glass_circle(&icons::BACK, "Back (Esc)", 46.0).key("back").absolute(PAGE_START + 20.0, 20.0)
-            .on_press(|s: &mut State, tx: &mut Tx| s.back(tx)));
+        root = root.child(glass_circle(&icons::BACK, "Back (Esc)", 46.0).key("back").absolute(page_start() + 20.0, 20.0)
+            .tv().on_press(|s: &mut State, tx: &mut Tx| s.back(tx)));
     }
     if let Some(m) = s.menu {
         // A press anywhere else closes the dropdown.
@@ -320,6 +354,7 @@ const SEARCH_H: f32 = 42.0;
 const WATCH_H: f32 = 58.0;
 const SERVER_H: f32 = 52.0;
 
+#[cfg_attr(target_os = "android", allow(dead_code))]
 fn sidebar(s: &State, h: f32) -> El {
     const LOGO: f32 = 22.0;
     const NAV: f32 = 44.0;
@@ -394,6 +429,87 @@ fn sidebar(s: &State, h: f32) -> El {
         .child(server_row(s))
 }
 
+/// Android's bars, as the Compose app has them. On a TV or wide screen: the wordmark, a glass pill of tabs with
+/// search beside it, and Devices and Settings on the right, across the top. On an upright phone: the wordmark, search
+/// and the buttons along the top, and the tabs in a pill along the bottom.
+#[cfg(target_os = "android")]
+fn bars(s: &State, root: El) -> El {
+    let small = compact();
+    let on = |d: Dest| d == s.dest && s.searched.is_empty() && s.open.is_empty();
+    let mut tabs = glass(row().key("tabs").h(54.0).radius(27.0).p(4.0).gap(2.0).items_center(), 36.0, 0.42)
+        .gradient(white(0.09), white(0.03)).border_gradient(1.0, white(0.38), white(0.12));
+    for (i, d) in Dest::ALL.iter().copied().enumerate() {
+        let sel = on(d);
+        let ic = match d { Dest::Movies => &icons::MOVIE, Dest::Shows => &icons::TV, Dest::Live => &icons::LIVE, Dest::Library => &icons::LIBRARY, Dest::Settings => &icons::GEAR };
+        let tab = row().key(format!("nav-{i}")).h(46.0).radius(23.0).gap(8.0).center()
+            .fill(if sel { white(0.19) } else { white(0.0) }).hover_fill(if sel { white(0.19) } else { white(0.1) })
+            .cursor(Cursor::Pointer).help(d.label())
+            .tv().on_press(move |s: &mut State, tx: &mut Tx| s.select(d, tx))
+            .child(icon(ic, 22.0).color(if sel { Color::WHITE } else { c(0xB0B0B0) }));
+        // Icons only, as in the Compose app: four labels, search and the buttons don't fit across a TV.
+        tabs = tabs.child(if small { tab.grow(1.0) } else { tab.w(66.0) });
+    }
+    let wordmark = el().w(128.0).h(22.0).shrink().clip_corners([0.0; 4])
+        .child(icon(&icons::WORDMARK, 128.0).color(c(0xF4F4F4)).pin(Some(0.0), Some(-53.0), None, None));
+    let size = if small { 42.0 } else { 48.0 };
+    let mut buttons = row().gap(10.0).items_center();
+    #[cfg(engine)]
+    if net::embedded() {
+        buttons = buttons.child(glass_circle(&icons::TV, "Devices", size).key("nav-devices").tv().on_press(|s: &mut State| crate::devices::show(s, None)));
+    }
+    let settings = glass_circle(&icons::GEAR, "Settings", size).key("nav-settings")
+        .tv().on_press(|s: &mut State, tx: &mut Tx| s.select(Dest::Settings, tx));
+    buttons = buttons.child(if on(Dest::Settings) { settings.border(2.0, white(0.7)) } else { settings });
+    let inset = page_start() + 16.0;
+    if small {
+        root.child(row().key("header").pin(Some(inset), Some(0.0), Some(inset), None).h(header()).gap(12.0).items_center()
+                .child(wordmark.w(96.0)).child(el().grow(1.0).shrink().child(search_field(s))).child(buttons))
+            .child(el().key("foot-shade").pin(Some(0.0), None, Some(0.0), Some(0.0)).h(foot() + 24.0).gradient(black(0.0), black(0.7)))
+            .child(el().pin(Some(inset), None, Some(inset), Some(12.0)).child(tabs.w_full()))
+    } else {
+        root.child(row().key("header").pin(Some(inset), Some(0.0), Some(inset), None).h(header()).gap(14.0).items_center()
+            .child(wordmark).child(el().grow(1.0))
+            .child(tabs).child(el().w(260.0).child(search_field(s)))
+            .child(el().grow(1.0)).child(buttons))
+    }
+}
+
+/// On Android the home page carries what the desktop's sidebar lists: the titles you're partway through, as a row.
+#[cfg(target_os = "android")]
+fn keep_watching_shelf(s: &State, i: usize) -> El {
+    let list: Vec<&Watching> = s.watching.iter().filter(|w| w.card.show == (i == 1)).collect();
+    if list.is_empty() { return el(); }
+    let line = format!("line-{i}-watching");
+    let cards = list.iter().enumerate().map(|(n, w)| watching_card(s, w, n, &line)).collect();
+    col().key(line.clone()).w_full().gap(12.0)
+        .child(section_title("Keep watching").pl(page_start() + 16.0).pt(10.0))
+        .child(carousel(s, format!("watching-{i}"), cards))
+}
+
+#[cfg(target_os = "android")]
+fn watching_card(s: &State, w: &Watching, n: usize, line: &str) -> El {
+    const W: f32 = 300.0;
+    let h = W * 9.0 / 16.0;
+    let detail = [w.detail.clone(), w.left.clone()].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+    let img = art(s, w.art.as_deref().or(w.card.backdrop.as_deref()).or(w.card.poster.as_deref()), "w780",
+            el().w(W).h(h).radius(10.0).clip_rounded(10.0).fill(c(0x26231F)))
+        .child(el().pin(Some(0.0), Some(h * 0.45), Some(0.0), Some(0.0)).gradient(black(0.0), black(0.85)))
+        .child(col().pin(Some(10.0), None, Some(10.0), Some(12.0)).gap(1.0)
+            .child(label(w.name.clone(), 14.0, 600.0, c(INK)).truncate())
+            .child(label(detail, 11.0, 500.0, c(DIM)).truncate()))
+        .child(el().pin(Some(0.0), None, Some(0.0), Some(0.0)).h(4.0).fill(white(0.18))
+            .child(el().h_full().w(W * (w.progress as f32).clamp(0.02, 1.0)).fill(Color::WHITE)));
+    let item = w.clone();
+    el().key(format!("watching-{n}")).w(W).cursor(Cursor::Pointer).hover_scale(1.03)
+        .on_hover_change(hover(&w.card)).tv_follow(&w.card, Some(line))
+        .help(if w.play.is_some() { "Resume" } else { "Open" })
+        .tv().on_press(move |s: &mut State, tx: &mut Tx| match item.play.clone() {
+            Some(p) => { let next = p.next.clone(); s.play(p, next); }
+            None => s.open_card(item.card.clone(), tx),
+        })
+        .child(img)
+}
+
 fn search_field(s: &State) -> El {
     let field = text_input(&s.query, TextStyle::new(14.0, 400.0)).key("search").label("Search")
         .placeholder("Search", c(0xA8A8A8)).color(c(0xF5F5F5)).grow(1.0).shrink()
@@ -404,7 +520,7 @@ fn search_field(s: &State) -> El {
     if !s.query.text.is_empty() {
         r = r.child(el().size(24.0, 24.0).radius(12.0).center().cursor(Cursor::Pointer).hover_fill(white(0.1)).help("Clear search")
             .tv().on_press(|s: &mut State| s.query = rune::TextEdit::new("")).child(icon(&icons::CLOSE, 14.0).color(c(0xD0D0D0))));
-    } else {
+    } else if !cfg!(target_os = "android") {
         r = r.child(label("Ctrl+F", 11.0, 400.0, c(0x8A8A8A)));
     }
     r
@@ -417,7 +533,7 @@ fn keep_watching_row(s: &State, w: &Watching, i: usize) -> El {
     let detail = [w.detail.clone(), w.left.clone()].into_iter().flatten().collect::<Vec<_>>().join(" · ");
     let item = w.clone();
     row().key(format!("kw-{i}")).w_full().h(WATCH_H).radius(12.0).px(8.0).gap(10.0).items_center().hover_fill(white(0.08)).cursor(Cursor::Pointer)
-        .on_hover_change(hover(&w.card)).tv_follow(&w.card)
+        .on_hover_change(hover(&w.card)).tv_follow(&w.card, None)
         .help(if w.play.is_some() { "Resume" } else { "Open" })
         .tv().on_press(move |s: &mut State, tx: &mut Tx| match item.play.clone() {
             Some(p) => { let next = p.next.clone(); s.play(p, next); }
@@ -450,7 +566,7 @@ fn server_panel(server: &ServerStatus) -> El {
         (n, 0) => format!("{n} cached"),
         (n, failed) => format!("{n} lists · {failed} failed to refresh"),
     };
-    let mut panel = col().key("server-panel").pin(Some(PAGE_START + 10.0), None, None, Some(GAP + 16.0)).w(420.0)
+    let mut panel = col().key("server-panel").pin(Some(page_start() + 10.0), None, None, Some(GAP + 16.0)).w(420.0)
         .px(20.0).py(16.0).gap(10.0).radius(18.0).fill(c(0x323234).alpha(0.9)).border(1.0, white(0.18))
         .child(label(&server.name, 17.0, 700.0, Color::WHITE).truncate());
     for (name, value) in [("Connection", route), ("Prowlarr", service(server.prowlarr)),
@@ -490,7 +606,7 @@ fn badge(t: impl Into<String>) -> El {
 /// the quality (outlined "4K") with the network's logo in a frosted pill, both overhanging the top corners by 6; the
 /// score with its TMDB tag and the status as dark chips at the foot; a check when it's on your server. The title
 /// under it on two lines.
-fn poster_card(s: &State, card: &Card, width: f32, key: String) -> El {
+fn poster_card(s: &State, card: &Card, width: f32, key: String, line: Option<&str>) -> El {
     const O: f32 = 6.0;
     let ph = width * 1.5;
     let art_el = card_art(s, card, false, el().w(width).h(ph).radius(8.0).clip_rounded(8.0).fill(c(0x26231F)));
@@ -526,14 +642,14 @@ fn poster_card(s: &State, card: &Card, width: f32, key: String) -> El {
         poster = poster.child(pill);
     }
     let open = card.clone();
-    col().key(key).w(width).pt(O + 1.0).on_hover_change(hover(card)).tv_follow(card).cursor(Cursor::Pointer).hover_scale(1.04)
+    col().key(key).w(width).pt(O + 1.0).on_hover_change(hover(card)).tv_follow(card, line).cursor(Cursor::Pointer).hover_scale(1.04)
         .tv().on_press(move |s: &mut State, tx: &mut Tx| s.open_card(open.clone(), tx))
         .child(poster)
         .child(label(card.title.clone(), 14.0, 500.0, c(INK)).wrap().max_lines(2).h(40.0).pt(5.0))
 }
 
 /// A 16:9 card: art, a dark foot, the title and network · status · rating.
-fn wide_card(s: &State, card: &Card, width: f32, key: String, progress: Option<f64>) -> El {
+fn wide_card(s: &State, card: &Card, width: f32, key: String, progress: Option<f64>, line: Option<&str>) -> El {
     let h = width * 9.0 / 16.0;
     let sub = [card.network.clone(), card.status.clone(), card.year.filter(|_| card.network.is_none()).map(|y| y.to_string()), rating(card.rating)]
         .into_iter().flatten().collect::<Vec<_>>().join(" · ");
@@ -547,7 +663,7 @@ fn wide_card(s: &State, card: &Card, width: f32, key: String, progress: Option<f
             .child(el().h_full().w(width * (p as f32).clamp(0.0, 1.0)).fill(Color::WHITE)));
     }
     let open = card.clone();
-    el().key(key).w(width).cursor(Cursor::Pointer).hover_scale(1.03).on_hover_change(hover(card)).tv_follow(card)
+    el().key(key).w(width).cursor(Cursor::Pointer).hover_scale(1.03).on_hover_change(hover(card)).tv_follow(card, line)
         .tv().on_press(move |s: &mut State, tx: &mut Tx| s.open_card(open.clone(), tx)).child(img)
 }
 
@@ -557,7 +673,7 @@ fn section_title(t: &str) -> El { label(t, 20.0, 600.0, c(INK)) }
 fn card_grid(s: &State, cards: &[Card], w: f32, key: &str) -> El {
     let (n, _) = grid_columns(w);
     let ahead = lookahead(cards, false, n * 3);
-    grid(w, cards.len(), |i, width| ahead(i, poster_card(s, &cards[i], width, format!("{key}-{i}-{}", cards[i].key))))
+    grid(w, cards.len(), |i, width| ahead(i, poster_card(s, &cards[i], width, format!("{key}-{i}-{}", cards[i].key), None)))
 }
 
 /// A long card grid that builds (and so fetches posters for) only the rows near the screen.
@@ -574,7 +690,7 @@ where F: for<'a> Fn(&'a State, usize) -> Option<&'a Card> + 'static {
                     s.images.request(&s.handle, &url, true);
                 }
             }
-            grid_row((r * n..(r + 1) * n).filter_map(|j| card(s, j).map(|c| poster_card(s, c, width, format!("{cards_key}-{j}-{}", c.key)))).collect())
+            grid_row((r * n..(r + 1) * n).filter_map(|j| card(s, j).map(|c| poster_card(s, c, width, format!("{cards_key}-{j}-{}", c.key), None))).collect())
         })
 }
 
@@ -587,22 +703,25 @@ fn home_page(s: &State, i: usize, w: f32, h: f32) -> El {
     let owned = home.owned.iter().filter(|c| c.show == (i == 1)).count();
     if s.server_view[i] {
         let cards = sorted(s, filterable(s));
-        return col().w_full().pt(HEADER + 8.0).pb(48.0).gap(16.0)
-            .child(browse_chips(s, i, owned).pl(PAGE_START + 16.0))
+        return col().w_full().pt(header() + 8.0).pb(48.0).gap(16.0)
+            .child(browse_chips(s, i, owned).pl(page_start() + 16.0))
             .child(card_grid(s, &cards, w, &format!("server{i}")));
     }
     let mut page = col().w_full().pb(48.0).gap(12.0);
     if !home.featured.is_empty() { page = page.child(hero(s, home, i, w, h)); } else { page = page.child(el().h(72.0)); }
-    page = page.child(browse_chips(s, i, owned).pl(PAGE_START + 16.0).pb(4.0));
+    page = page.child(browse_chips(s, i, owned).pl(page_start() + 16.0).pb(4.0));
+    #[cfg(target_os = "android")]
+    { page = page.child(keep_watching_shelf(s, i)); }
     for (index, shelf) in home.shelves.iter().enumerate() {
-        page = page.child(section_title(&shelf.title).pl(PAGE_START + 16.0).pt(10.0));
+        let line = format!("line-{i}-{}", shelf.id);
         let wide = shelf.style == "wide";
         let ahead = lookahead(&shelf.items, wide, (w / if wide { 354.0 } else { 172.0 }).ceil() as usize);
         let cards: Vec<El> = shelf.items.iter().enumerate().map(|(n, card)| ahead(n, if wide {
-            wide_card(s, card, 340.0, format!("{}-{n}", shelf.id), None)
-        } else { poster_card(s, card, 158.0, format!("{}-{n}", shelf.id)) })).collect();
+            wide_card(s, card, 340.0, format!("{}-{n}", shelf.id), None, Some(&line))
+        } else { poster_card(s, card, 158.0, format!("{}-{n}", shelf.id), Some(&line)) })).collect();
         // A partially exposed shelf may not yet meet Rune's half-visible threshold.
-        page = page.child(carousel(s, format!("shelf-{i}-{}", shelf.id), cards)
+        page = page.child(col().key(line).w_full().gap(12.0).child(section_title(&shelf.title).pl(page_start() + 16.0).pt(10.0))
+            .child(carousel(s, format!("shelf-{i}-{}", shelf.id), cards)
             .on_visible(move |s: &mut State, visible, _| {
                 if !visible { return; }
                 if let Some(home) = &s.homes[i] {
@@ -610,10 +729,10 @@ fn home_page(s: &State, i: usize, w: f32, h: f32) -> El {
                         s.warm_shelf(next);
                     }
                 }
-            }));
+            })));
     }
     if !home.all.is_empty() {
-        page = page.child(section_title(&home.all_title).pl(PAGE_START + 16.0).pt(12.0))
+        page = page.child(section_title(&home.all_title).pl(page_start() + 16.0).pt(12.0))
             .child(lazy_grid(&format!("all{i}"), home.all.len(), w, move |s, n| s.homes[i].as_ref().and_then(|h| h.all.get(n))));
     }
     page
@@ -636,7 +755,7 @@ fn browse_chips(s: &State, i: usize, owned: usize) -> El {
 /// The hero: the featured title's art across the top, its logo, facts and overview, Details on the right.
 fn hero(s: &State, home: &Home, i: usize, w: f32, h: f32) -> El {
     // Grows with the window (the art is 16:9 and full width, so a fixed cap left a thin band at full screen).
-    let height = (h * 0.62).clamp(300.0, (w * 9.0 / 16.0) * 0.8);
+    let height = (h * 0.62).clamp(300.0, ((w * 9.0 / 16.0) * 0.8).max(300.0));
     let n = s.hero[i] % home.featured.len();
     let card = &home.featured[n];
     // Full width at its own aspect, from the top: the hero crops the bottom of the art, never the top.
@@ -648,7 +767,7 @@ fn hero(s: &State, home: &Home, i: usize, w: f32, h: f32) -> El {
     if !facts.is_empty() { text_block = text_block.child(label(facts, 14.0, 500.0, c(0xC9C5C0)).truncate()); }
     if let Some(o) = &card.overview { text_block = text_block.child(label(o.clone(), 14.0, 400.0, c(0xDADADA)).wrap().max_lines(3).pt(12.0)); }
     let open = card.clone();
-    let details = row().key("hero-details").on_hover_change(hover(card)).tv_follow(card).h(52.0).px(26.0).gap(6.0).radius(26.0).items_center().cursor(Cursor::Pointer)
+    let details = row().key("hero-details").on_hover_change(hover(card)).tv_follow(card, None).h(52.0).px(26.0).gap(6.0).radius(26.0).items_center().cursor(Cursor::Pointer)
         .backdrop_blur(20.0).fill(white(0.16)).border_gradient(1.0, white(0.42), white(0.12)).hover_fill(white(0.24))
         .tv().on_press(move |s: &mut State, tx: &mut Tx| s.open_card(open.clone(), tx))
         .child(icon(&icons::INFO, 22.0).color(Color::WHITE)).child(label("Details", 14.0, 600.0, Color::WHITE));
@@ -667,13 +786,13 @@ fn hero(s: &State, home: &Home, i: usize, w: f32, h: f32) -> El {
                 .linear_gradient(std::f32::consts::FRAC_PI_2, [(0.0, black(0.75)), (0.35, black(0.45)), (0.7, black(0.0))]))
             .child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
                 .linear_gradient(std::f32::consts::PI, [(0.0, black(0.35)), (0.2, black(0.0)), (1.0, black(0.0))])))
-        .child(el().pin(Some(PAGE_START), Some(0.0), Some(0.0), Some(24.0)).tv().on_press(move |s: &mut State, tx: &mut Tx| {
+        .child(el().pin(Some(page_start()), Some(0.0), Some(0.0), Some(24.0)).tv().on_press(move |s: &mut State, tx: &mut Tx| {
             let card = s.homes[i].as_ref().and_then(|h| h.featured.get(s.hero[i] % h.featured.len().max(1)).cloned());
             if let Some(c) = card { s.open_card(c, tx); }
         }))
-        .child(row().pin(Some(PAGE_START + 44.0), None, Some(44.0), Some(24.0 + 36.0)).items_end().gap(32.0)
+        .child(row().pin(Some(page_start() + 44.0), None, Some(44.0), Some(24.0 + 36.0)).items_end().gap(32.0)
             .child(text_block.grow(1.0).shrink()).child(details))
-        .child(dots.pin(Some(PAGE_START + 44.0), None, None, Some(24.0 + 14.0)))
+        .child(dots.pin(Some(page_start() + 44.0), None, None, Some(24.0 + 14.0)))
 }
 
 /// The title's logo art (left-aligned, at its own shape), or its name until the logo loads.
@@ -700,10 +819,10 @@ fn pill(t: &str, i: &'static rune::Icon, primary: bool) -> El {
 
 fn search_page(s: &State, w: f32) -> El {
     let q = s.query.text.trim().to_string();
-    let mut page = col().w_full().pt(HEADER + 8.0).pb(40.0).gap(14.0).child(section_title(&format!("Results for “{q}”")).pl(PAGE_START + 16.0));
+    let mut page = col().w_full().pt(header() + 8.0).pb(40.0).gap(14.0).child(section_title(&format!("Results for “{q}”")).pl(page_start() + 16.0));
     match &s.results {
-        None => page = page.child(label("Searching…", 14.0, 400.0, c(DIM)).pl(PAGE_START + 16.0)),
-        Some(r) if r.is_empty() => page = page.child(label(format!("Nothing matches “{q}”"), 14.0, 400.0, c(DIM)).pl(PAGE_START + 16.0)),
+        None => page = page.child(label("Searching…", 14.0, 400.0, c(DIM)).pl(page_start() + 16.0)),
+        Some(r) if r.is_empty() => page = page.child(label(format!("Nothing matches “{q}”"), 14.0, 400.0, c(DIM)).pl(page_start() + 16.0)),
         Some(r) => page = page.child(card_grid(s, r, w, "search")),
     }
     page
@@ -711,15 +830,15 @@ fn search_page(s: &State, w: f32) -> El {
 
 fn library_page(s: &State, w: f32) -> El {
     let Some(lib) = &s.library else { return message("Loading…") };
-    let mut page = col().w_full().pt(HEADER + 8.0).pb(48.0).gap(14.0);
+    let mut page = col().w_full().pt(header() + 8.0).pb(48.0).gap(14.0);
     if !s.watching.is_empty() {
-        page = page.child(section_title("Continue watching").pl(PAGE_START + 16.0));
+        page = page.child(section_title("Continue watching").pl(page_start() + 16.0));
         let cards: Vec<El> = s.watching.iter().enumerate().map(|(n, wt)| {
             let mut card = wt.card.clone();
             card.title = [Some(wt.name.clone()), wt.detail.clone()].into_iter().flatten().collect::<Vec<_>>().join("  ·  ");
             card.backdrop = wt.art.clone().or(card.backdrop);
             let item = wt.clone();
-            wide_card(s, &card, 300.0, format!("cw-{n}"), Some(wt.progress))
+            wide_card(s, &card, 300.0, format!("cw-{n}"), Some(wt.progress), None)
                 .tv().on_press(move |s: &mut State, tx: &mut Tx| match item.play.clone() {
                     Some(p) => { let next = p.next.clone(); s.play(p, next); }
                     None => s.open_card(item.card.clone(), tx),
@@ -727,7 +846,7 @@ fn library_page(s: &State, w: f32) -> El {
         }).collect();
         page = page.child(carousel(s, "continue".into(), cards));
     }
-    page = page.child(row().gap(16.0).items_center().pl(PAGE_START + 16.0).pt(10.0).child(section_title("Your library"))
+    page = page.child(row().gap(16.0).items_center().pl(page_start() + 16.0).pt(10.0).child(section_title("Your library"))
         .child(row().gap(8.0).items_center()
             .children(["All", "Movies", "TV shows"].iter().enumerate().map(|(i, l)|
                 chip(format!("type-{i}"), l, s.lib_type == i as u8).tv().on_press(move |s: &mut State| { s.lib_type = i as u8; s.lib_genre = None; })))
@@ -735,7 +854,7 @@ fn library_page(s: &State, w: f32) -> El {
             .child(dropdown(s, "sort", SORTS[s.lib_sort as usize % 4].to_string()))));
     if lib.owned.is_empty() {
         return page.child(label("No jaskTV server with a library on this PC. Add folders on the server dashboard (http://localhost:7000/admin/library).",
-            14.0, 400.0, c(DIM)).pl(PAGE_START + 16.0));
+            14.0, 400.0, c(DIM)).pl(page_start() + 16.0));
     }
     let mine = sorted(s, filterable(s));
     page.child(card_grid(s, &mine, w, "mine"))
@@ -757,7 +876,7 @@ fn title_page(s: &State, open: &crate::Open, w: f32, h: f32) -> El {
     let height = (h * 0.7).clamp(360.0, ((w * 9.0 / 16.0) * 0.85).max(360.0));
     let backdrop = card.backdrop.as_deref().or(d.and_then(|d| d.backdrop.as_deref())).or(card.poster.as_deref());
     let logo = d.and_then(|d| d.logo.as_deref()).or(card.logo.as_deref());
-    let width = (w - PAGE_START - 88.0).clamp(0.0, 620.0);
+    let width = (w - page_start() - 88.0).clamp(0.0, 620.0);
     let compact = height < 450.0;
     let mut head = col().w(width).items_start()
         .child(title_art(s, logo, &card.title, width.min(460.0), if compact { 80.0 } else { 140.0 }));
@@ -780,24 +899,24 @@ fn title_page(s: &State, open: &crate::Open, w: f32, h: f32) -> El {
                 .mask_linear(std::f32::consts::FRAC_PI_2, [(0.0, 0.15), (0.45, 1.0), (1.0, 1.0)])
                 .child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).child(hero_art(s, backdrop, w))
                     .mask_linear(std::f32::consts::PI, [(0.0, 1.0), (0.55, 1.0), (1.0, 0.0)])))
-            .child(head.pin(Some(PAGE_START + 44.0), None, None, Some(28.0))));
-    if page.is_none() && card.tmdb.is_some() { body = body.child(label("Loading…", 14.0, 400.0, c(DIM)).pl(PAGE_START + 44.0)); }
+            .child(head.pin(Some(page_start() + 44.0), None, None, Some(28.0))));
+    if page.is_none() && card.tmdb.is_some() { body = body.child(label("Loading…", 14.0, 400.0, c(DIM)).pl(page_start() + 44.0)); }
     if card.show && page.is_some() {
         if !eps.is_empty() { body = body.child(episodes(s, &eps, open.season, card, w)); }
         else if !open.guide.is_empty() { body = body.child(guide(s, open, d)); }
     }
     if let Some(d) = d {
         if !d.cast.is_empty() {
-            body = body.child(section_title("Cast").pl(PAGE_START + 44.0).pt(10.0))
-                .child(carousel_at(s, "cast".into(), PAGE_START + 44.0, d.cast.iter().take(20).enumerate().map(|(n, p)| cast_card(s, p, n)).collect()));
+            body = body.child(section_title("Cast").pl(page_start() + 44.0).pt(10.0))
+                .child(carousel_at(s, "cast".into(), page_start() + 44.0, d.cast.iter().take(20).enumerate().map(|(n, p)| cast_card(s, p, n)).collect()));
         }
         if !d.collection.is_empty() {
-            body = body.child(section_title(d.collection_name.as_deref().unwrap_or("Collection")).pl(PAGE_START + 44.0).pt(10.0))
-                .child(carousel_at(s, "collection".into(), PAGE_START + 44.0, d.collection.iter().enumerate().map(|(n, r)| ref_card(s, r, format!("col-{n}"))).collect()));
+            body = body.child(section_title(d.collection_name.as_deref().unwrap_or("Collection")).pl(page_start() + 44.0).pt(10.0))
+                .child(carousel_at(s, "collection".into(), page_start() + 44.0, d.collection.iter().enumerate().map(|(n, r)| ref_card(s, r, format!("col-{n}"))).collect()));
         }
         if !d.recommendations.is_empty() {
-            body = body.child(section_title("More like this").pl(PAGE_START + 44.0).pt(10.0))
-                .child(carousel_at(s, "recs".into(), PAGE_START + 44.0, d.recommendations.iter().take(20).enumerate().map(|(n, r)| ref_card(s, r, format!("rec-{n}"))).collect()));
+            body = body.child(section_title("More like this").pl(page_start() + 44.0).pt(10.0))
+                .child(carousel_at(s, "recs".into(), page_start() + 44.0, d.recommendations.iter().take(20).enumerate().map(|(n, r)| ref_card(s, r, format!("rec-{n}"))).collect()));
         }
         body = body.child(about(d));
     }
@@ -951,7 +1070,7 @@ fn episodes(s: &State, eps: &[(Episode, usize)], season: i64, card: &Card, w: f3
     let season = if seasons.contains(&season) { season } else { seasons[0] };
     let next = next_episode(eps);
     let inset = if w < 900.0 { 16.0 } else { 44.0 };
-    let room = w - PAGE_START - 2.0 * inset - 24.0;
+    let room = w - page_start() - 2.0 * inset - 24.0;
     let side = (room - 360.0).clamp(156.0, 260.0);
     let list = col().w(side).gap(4.0).children(seasons.iter().map(|&n| {
         let total = eps.iter().filter(|(e, _)| e.season == n).count();
@@ -1017,8 +1136,8 @@ fn episodes(s: &State, eps: &[(Episode, usize)], season: i64, card: &Card, w: f3
         tile.pr(10.0).child(play).child(choose)
     }));
     col().w_full().gap(12.0).pt(6.0)
-        .child(section_title("Episodes").pl(PAGE_START + inset))
-        .child(row().w_full().gap(24.0).pl(PAGE_START + inset).pr(inset).items_start().child(list).child(grid))
+        .child(section_title("Episodes").pl(page_start() + inset))
+        .child(row().w_full().gap(24.0).pl(page_start() + inset).pr(inset).items_start().child(list).child(grid))
 }
 
 /// The server sends the version's display label and quality, often the same string. It
@@ -1135,7 +1254,7 @@ fn sources_sheet(s: &State, card: &Card, page: &TitlePage, sheet: crate::Sources
         .child(chips);
     if let Some(note) = &s.source_note { head = head.child(label(note.clone(), 12.0, 500.0, c(0xCFCFCF)).px(28.0).pb(8.0)); }
 
-    let width = (w - PAGE_START - 80.0).clamp(560.0, 980.0);
+    let width = (w - page_start() - 80.0).clamp(560.0, 980.0);
     let panel = glass(col().key("sources-sheet").w(width).radius(20.0), 28.0, 0.9)
         .gradient(white(0.05), black(0.2)).border_gradient(1.0, white(0.3), white(0.1))
         .role("dialog").label("Sources").modal(true, State::dismiss_sources).directional_focus()
@@ -1143,7 +1262,7 @@ fn sources_sheet(s: &State, card: &Card, page: &TitlePage, sheet: crate::Sources
         .child(col().key("source-list").w_full().min_h(0.0).max_h((h * 0.82 - 130.0).max(200.0))
             .scroll(ScrollSpec::default()).scroll_edge_fade(12.0).child(body));
     col().key("sources-scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(black(0.5))
-        .child(col().pin(Some(PAGE_START), Some(0.0), Some(0.0), Some(0.0)).center().child(panel))
+        .child(col().pin(Some(page_start()), Some(0.0), Some(0.0), Some(0.0)).center().child(panel))
 }
 
 /// One copy: a quality badge; what it is and where from; what the file is; Play, and Save to server.
@@ -1203,19 +1322,19 @@ fn source_line(s: &State, card: &Card, src: &Source, recommended: bool, episode:
 
 fn guide(s: &State, open: &crate::Open, d: Option<&Details>) -> El {
     let seasons = d.and_then(|d| d.seasons).unwrap_or(1).max(1);
-    let chips = row().gap(8.0).pl(PAGE_START + 44.0).children((1..=seasons).map(|n| {
+    let chips = row().gap(8.0).pl(page_start() + 44.0).children((1..=seasons).map(|n| {
         let on = n == open.season;
         el().key(format!("gs-{n}")).h(34.0).px(14.0).radius(17.0).center().fill(if on { Color::WHITE } else { white(0.1) }).cursor(Cursor::Pointer)
             .tv().on_press(move |s: &mut State| { let at = s.open.len() - 1; s.load_guide(at, n); })
             .child(label(format!("Season {n}"), 13.0, 600.0, if on { Color::BLACK } else { Color::WHITE }))
     }));
-    let list = row().w_full().flex_wrap().gap(16.0).pl(PAGE_START + 44.0).pr(44.0).children(open.guide.iter().map(|e| {
+    let list = row().w_full().flex_wrap().gap(16.0).pl(page_start() + 44.0).pr(44.0).children(open.guide.iter().map(|e| {
         col().key(format!("g-{}-{}", e.season, e.episode)).w(300.0).gap(6.0)
             .child(art(s, e.still.as_deref(), "w300", el().w(300.0).h(169.0).radius(10.0).clip_rounded(10.0).fill(c(0x26231F))))
             .child(label(format!("E{} · {}", e.episode, e.name.clone().unwrap_or_default()), 14.0, 600.0, c(INK)).truncate())
             .child(label(e.overview.clone().unwrap_or_default(), 12.0, 400.0, c(DIM)).wrap().max_lines(2))
     }));
-    col().w_full().gap(14.0).child(section_title("Episodes").pl(PAGE_START + 44.0)).child(chips).child(list)
+    col().w_full().gap(14.0).child(section_title("Episodes").pl(page_start() + 44.0)).child(chips).child(list)
 }
 
 fn cast_card(s: &State, p: &Person, n: usize) -> El {
@@ -1242,7 +1361,7 @@ fn about(d: &Details) -> El {
     if let Some(n) = &d.next_episode { rows.push(("Next episode".into(), n.clone())); }
     if !d.networks.is_empty() { rows.push(("Networks".into(), d.networks.join(", "))); }
     if let (Some(s), Some(v)) = (d.tmdb_score, d.votes) { rows.push(("TMDB".into(), format!("{s:.1} from {v} votes"))); }
-    let mut col_ = col().gap(10.0).pl(PAGE_START + 44.0).pr(44.0).pt(10.0).child(section_title("About"));
+    let mut col_ = col().gap(10.0).pl(page_start() + 44.0).pr(44.0).pt(10.0).child(section_title("About"));
     for (k, v) in rows {
         col_ = col_.child(row().gap(16.0).child(label(k, 13.0, 500.0, c(DIM)).w(140.0)).child(label(v, 13.0, 400.0, c(INK)).wrap().max_w(700.0)));
     }
@@ -1584,14 +1703,16 @@ fn tracks_panel(v: &dyn crate::backend::Backend, h: f32) -> El {
 /// the control on the right.
 fn settings_page(s: &State, w: f32) -> El {
     let p = &s.prefs;
-    let width = (w - PAGE_START - 96.0).clamp(420.0, 760.0);
+    let (pad, width) = (page_start() + 48.0, (w - page_start() - 96.0).clamp(420.0, 760.0));
+    #[cfg(target_os = "android")]
+    let (pad, width) = if compact() { (16.0, w - 32.0) } else { (pad, width) };
     let (server_name, server_detail) = server_labels(&s.server);
     let matching = s.matching.as_ref().map(|m| format!("{}\n{}", m.film_summary, m.show_summary));
     let size_now = format!("Automatic ({:.0}%)", s.fit_zoom * 100.0);
     let engine = if cfg!(windows) { "FFmpeg 8.1, decoding on the GPU (D3D11), straight from the file" }
         else if cfg!(target_os = "android") { "mpv, decoding with MediaCodec on the GPU, straight from the file" }
         else { "The server's stream, played by the browser" };
-    col().key("settings").pl(PAGE_START + 48.0).pt(56.0).pb(64.0).gap(28.0).w(PAGE_START + 48.0 + width)
+    col().key("settings").pl(pad).pt(header() + 16.0).pb(64.0).gap(28.0).w(pad + width)
         .child(label("Settings", 30.0, 700.0, c(INK)))
         .child(section("Appearance", vec![
             setting("Interface size", Some(if p.size == 0 { size_now.as_str() } else { "Everything at this scale" }),
@@ -1716,7 +1837,7 @@ fn sign_in_page(s: &State, w: f32, h: f32) -> El {
             .child(label(if s.signing_in { "Signing in…" } else { "Sign in" }, 14.0, 600.0, Color::WHITE)));
     if let Some(n) = &s.sign_in_note { form = form.child(label(n.clone(), 13.0, 400.0, c(0xFF9A8A))); }
     el().w_full().h_full().fill(c(CANVAS))
-        .child(el().key("drag").pin(Some(0.0), Some(0.0), Some(140.0), None).h(HEADER).window_drag())
+        .child(el().key("drag").pin(Some(0.0), Some(0.0), Some(140.0), None).h(header()).window_drag())
         .child(col().w(w).h(h).center().gap(36.0)
             .child(label("Sign in to jaskTV", 28.0, 800.0, Color::WHITE))
             .child(row().gap(64.0).items_center().child(phone).child(el().w(1.0).h(280.0).fill(white(0.12))).child(form)))

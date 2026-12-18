@@ -482,8 +482,8 @@ fn station_row(s: &State, i: usize, width: f32) -> El {
 
 pub(super) fn page(s: &State, w: f32, h: f32) -> El {
     let g = &s.live;
-    let width = (w - PAGE_START - 44.0).max(380.0);
-    let height = (h - HEADER - 26.0).max(230.0);
+    let width = (w - page_start() - 44.0).max(380.0);
+    let height = (h - header() - 26.0).max(230.0);
     let span = millis(width - TILE);
     let left = g.left();
     let mut controls = row()
@@ -533,7 +533,7 @@ pub(super) fn page(s: &State, w: f32, h: f32) -> El {
         )
         .child(ruler);
     let mut root = col()
-        .absolute(PAGE_START + 22.0, HEADER + 8.0)
+        .absolute(page_start() + 22.0, header() + 8.0)
         .size(width, height)
         .child(controls)
         .child(header);
