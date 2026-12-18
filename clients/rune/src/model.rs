@@ -1,6 +1,14 @@
 //! What the jaskTV server's /api answers (rust/core/src/api.rs), as the client reads it.
 use serde::Deserialize;
 
+/// Compact matching progress and match-rate summaries from core.
+#[derive(Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct MatchingSummary {
+    pub film_summary: String,
+    pub show_summary: String,
+}
+
 #[derive(Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Card {
@@ -110,10 +118,22 @@ pub struct Details {
     pub seasons: Option<i64>,
 }
 
+// "own" can contain explicit nulls (always for films). Match the server's episode
+// label when the season is unknown, keeping an explicit season 0 for Specials.
+fn season_number<'de, D: serde::Deserializer<'de>>(d: D) -> Result<i64, D::Error> {
+    Ok(Option::<i64>::deserialize(d)?.unwrap_or(1))
+}
+
+fn episode_number<'de, D: serde::Deserializer<'de>>(d: D) -> Result<i64, D::Error> {
+    Ok(Option::<i64>::deserialize(d)?.unwrap_or_default())
+}
+
 #[derive(Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Episode {
+    #[serde(deserialize_with = "season_number")]
     pub season: i64,
+    #[serde(deserialize_with = "episode_number")]
     pub episode: i64,
     pub label: String,
     pub name: Option<String>,
@@ -128,7 +148,76 @@ pub struct Episode {
 
 #[derive(Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(default, rename_all = "camelCase")]
-pub struct Copy { pub label: String, pub url: String, pub media_key: String, pub quality: i64, pub position: Option<Position> }
+pub struct Copy {
+    pub label: String, pub url: String, pub media_key: String, pub quality: i64, pub position: Option<Position>,
+    /// The provider's own title for it ("4K-ES-HDR - …"), the playlist it's in, its container, when it was added.
+    pub name: String, pub provider: String, pub ext: String, pub added: i64,
+    /// What sets it apart, from the provider's tags: "Spanish · HDR · 4K".
+    pub version: String,
+}
+
+/// /api/sources: one copy of a title, from wherever (see the server's api/sources.rs).
+#[derive(Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct Source {
+    pub key: String,
+    /// "server", "playlist" or "torrent".
+    pub origin: String,
+    /// "Your server", the playlist's name, or the torrent's indexer.
+    pub from: String,
+    /// What sets it apart: "Spanish · HDR · 4K", "1080p HDR".
+    pub version: String,
+    /// 4 = 4K, 3 = 1080p, 2 = 720p, 1 = SD, 0 = unknown.
+    pub res: i64,
+    pub size: Option<f64>,
+    pub seeders: Option<i64>,
+    pub file: Option<String>,
+    pub container: Option<String>,
+    /// A torrent of a whole season or show, from which the server takes this episode.
+    pub pack: bool,
+    pub position: Option<Position>,
+    pub probe: Option<Probe>,
+    pub stream: bool,
+    /// Can be saved to the server's library.
+    pub server: bool,
+}
+
+/// The server saving a copy into its library.
+#[derive(Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct Saving { pub id: String, pub state: String, pub label: String, pub size: f64, pub got: f64, pub error: Option<String> }
+
+#[derive(Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct Sources {
+    pub sources: Vec<Source>,
+    /// "off" (no Prowlarr), "not asked", or "done".
+    pub torrents: String,
+    pub saving: Vec<Saving>,
+}
+
+/// /api/probe: what a file actually is, read by the server's ffprobe.
+#[derive(Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct Probe {
+    pub duration: f64, pub video: Option<String>, pub audio: Option<String>, pub width: Option<i64>, pub height: Option<i64>,
+    pub hdr: Option<String>, pub channels: Option<i64>, pub languages: Vec<String>, pub size: Option<f64>, pub bitrate: Option<f64>,
+}
+
+impl Probe {
+    /// "2160p · HEVC · HDR10 · 5.1 · 14.2 GB".
+    pub fn line(&self) -> String {
+        let res = self.height.map(|h| match self.width.unwrap_or(0) { w if w >= 3800 => "2160p".into(), w if w >= 2500 => "1440p".into(),
+            w if w >= 1900 => "1080p".into(), w if w >= 1260 => "720p".into(), _ => format!("{h}p") });
+        let codec = self.video.as_deref().map(|v| match v { "hevc" | "h265" => "HEVC".to_string(), "h264" => "H.264".into(), "av1" => "AV1".into(), o => o.to_uppercase() });
+        let sound = self.channels.map(|c| match c { 8 => "7.1".to_string(), 6 => "5.1".into(), 2 => "Stereo".into(), 1 => "Mono".into(), n => format!("{n} ch") });
+        let audio = self.audio.as_deref().map(|a| match a { "eac3" => "DD+".to_string(), "ac3" => "DD".into(), "aac" => "AAC".into(), "truehd" => "TrueHD".into(),
+            "dts" => "DTS".into(), "opus" => "Opus".into(), o => o.to_uppercase() });
+        let size = self.size.map(|b| if b >= 1e9 { format!("{:.1} GB", b / 1e9) } else { format!("{:.0} MB", b / 1e6) });
+        let mins = (self.duration > 0.0).then(|| { let m = (self.duration / 60.0).round() as i64; if m >= 60 { format!("{}h {}m", m / 60, m % 60) } else { format!("{m}m") } });
+        [res, codec, self.hdr.clone(), audio, sound, size, mins].into_iter().flatten().collect::<Vec<_>>().join(" · ")
+    }
+}
 
 /// /api/title: the page for one film or show.
 #[derive(Deserialize, Clone, Debug, Default, PartialEq)]
@@ -148,7 +237,23 @@ pub struct TitlePage {
 #[serde(default, rename_all = "camelCase")]
 pub struct GuideEpisode { pub season: i64, pub episode: i64, pub name: Option<String>, pub overview: Option<String>, pub still: Option<String>, pub air_date: Option<String> }
 
-/// /api/probe: the file behind a media key.
-#[derive(Deserialize, Clone, Debug, Default, PartialEq)]
-#[serde(default)]
-pub struct Probe { pub duration: f64, pub video: Option<String>, pub audio: Option<String>, pub width: Option<i64>, pub height: Option<i64> }
+
+impl TitlePage {
+    /// A show's episodes from every source, one per (season, episode): your own file where there is one, else the
+    /// playlist's. Each comes with how many sources have it. In season and episode order.
+    pub fn merged(&self) -> Vec<(Episode, usize)> {
+        // There can be several library files for the same episode too. Keep their individual
+        // playback keys in own/episodes for Sources, and just one entry in the queue.
+        let mut out = std::collections::BTreeMap::new();
+        for e in self.own.iter().chain(&self.episodes) {
+            let key = (e.season == 0, e.season, e.episode); // Specials last
+            let (o, n) = out.entry(key).or_insert_with(|| (e.clone(), 0));
+            *n += 1;
+            if o.name.is_none() { o.name = e.name.clone(); }
+            if o.still.is_none() { o.still = e.still.clone(); }
+            if o.overview.is_none() { o.overview = e.overview.clone(); }
+            if o.position.is_none() { o.position = e.position.clone(); }
+        }
+        out.into_values().collect()
+    }
+}

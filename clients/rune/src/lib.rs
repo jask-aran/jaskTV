@@ -5,7 +5,11 @@
 mod icons;
 mod model;
 mod net;
+pub mod prefs;
+#[cfg(windows)]
+mod video;
 mod ui;
+mod components;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -15,47 +19,124 @@ use rune::{App, AppHandle, AppSpec, Image, ImageCache, KeyEvent, Player, TextEdi
 pub use model::*;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Dest { Movies, Shows, Live, Library }
+pub enum Dest { Movies, Shows, Live, Library, Settings }
 
 impl Dest {
     pub const ALL: [Dest; 4] = [Dest::Movies, Dest::Shows, Dest::Live, Dest::Library];
-    pub fn label(self) -> &'static str { match self { Dest::Movies => "Movies", Dest::Shows => "Shows", Dest::Live => "Live TV", Dest::Library => "Library" } }
+    pub fn label(self) -> &'static str { match self { Dest::Movies => "Movies", Dest::Shows => "Shows", Dest::Live => "Live TV", Dest::Library => "Library", Dest::Settings => "Settings" } }
     fn home(self) -> Option<usize> { self.home_index() }
     pub fn home_index(self) -> Option<usize> { match self { Dest::Movies => Some(0), Dest::Shows => Some(1), _ => None } }
 }
 
 /// A title page, with what the server says about it once it arrives.
+#[derive(Clone)]
 pub struct Open {
     pub card: Card,
     pub page: Option<TitlePage>,
     pub season: i64,
     pub guide: Vec<GuideEpisode>,
+    sources: Option<SourcesSheet>,
 }
 
-/// Something playing. The server plays it (`/api/stream`, fragmented MP4 from a point in the file), so a seek
-/// starts a new stream there: `offset` is where the current one starts, and the time in the file is `offset` plus
-/// the player's own time.
+/// The sheet belongs to this visit to the title. None for the episode means a film.
+#[derive(Clone, Copy)]
+struct SourcesSheet {
+    episode: Option<(i64, i64)>,
+    expanded: bool,
+}
+
+/// Windows plays directly with FFmpeg. Server streams report time relative to their start offset.
+/// The stats panel's measurements, sampled once a second while playing.
+#[derive(Default)]
+pub struct StreamStats {
+    #[cfg(windows)] pub last: video::Reading,
+    pub at: f64,
+    /// (bytes, video seconds read) points while reading moves forward, for the stream's own bitrate.
+    pub media: std::collections::VecDeque<(i64, f64)>,
+    /// (wall seconds, bytes), for the download rate.
+    pub wall: std::collections::VecDeque<(f64, i64)>,
+    pub drops: std::collections::VecDeque<u64>,
+    pub history: std::collections::VecDeque<f32>,
+    pub bitrate: f32,
+    pub download: f32,
+    pub recent_drops: u64,
+}
+
 pub struct Play {
-    /// None while the server looks at the file.
+    pub volume: f32,
+    pub muted: bool,
+    pub fill: bool,
+    pub tracks_open: bool,
+    /// The Speed menu is open.
+    pub speed_open: bool,
+    /// The stats panel (the quality badge opens it) is open.
+    pub stats_open: bool,
+    /// Once-a-second stream samples: the latest, the stream's own bitrate over the last minute (Mb/s), download rate.
+    pub stream: StreamStats,
+    /// Whether the controls showed at the last poll, so hiding them fades (a poll's commit otherwise snaps).
+    pub was_shown: bool,
+    /// Keep the last paused server picture until the replacement stream is ready.
+    pub previous: Option<Player>,
+    pub opened: bool,
     pub player: Option<Player>,
     pub item: Playing,
     pub queue: Vec<Playing>,
     pub offset: f64,
-    /// Seconds, from the server's probe; 0 until then.
+    /// Seconds from FFmpeg or the server probe.
     pub duration: f64,
     pub saved_at: f64,
     /// Controls show until this time (on the poll clock); moving the pointer brings them back.
     pub shown_until: f64,
     /// Where the seek bar is being dragged to.
     pub scrub: Option<f64>,
+    /// The fraction of the seek bar under the pointer, for its time tooltip.
+    pub hover_at: Option<f32>,
     pub error: Option<String>,
+    /// On Windows, FFmpeg plays the file itself (video.rs); None once it fell back to the server's remuxed stream
+    /// (`player`), which restarts at every seek. The browser always uses that stream.
+    #[cfg(windows)]
+    pub video: Option<video::Video>,
 }
 
 impl Play {
-    pub fn time(&self) -> f64 { self.offset + self.player.as_ref().map(|p| p.time()).unwrap_or(0.0) }
-    pub fn playing(&self) -> bool { self.player.as_ref().is_some_and(|p| p.is_playing()) }
+    pub fn time(&self) -> f64 {
+        #[cfg(windows)]
+        if let Some(v) = &self.video { return v.time(); }
+        self.offset + self.player.as_ref().map(|p| p.time()).unwrap_or(0.0)
+    }
+    /// The controls show while paused, for 3 s after the pointer moves, and while scrubbing or a menu is open.
+    pub fn controls_shown(&self, clock: f64) -> bool {
+        !self.playing() || clock < self.shown_until || self.scrub.is_some() || self.tracks_open || self.speed_open || self.stats_open
+    }
+
+    pub fn playing(&self) -> bool {
+        #[cfg(windows)]
+        if let Some(v) = &self.video { return v.playing(); }
+        self.player.as_ref().is_some_and(|p| p.is_playing())
+    }
     pub fn toggle(&mut self) {
+        #[cfg(windows)]
+        if let Some(v) = &self.video {
+            if v.ended() { v.seek(0.0); v.set_playing(true); } else { v.set_playing(!v.playing()); }
+            return;
+        }
         if let Some(p) = &self.player { if p.is_playing() { p.pause(); } else { p.play(); } }
+    }
+    pub fn adjust_volume(&mut self, delta: Option<f32>) {
+        if let Some(by) = delta {
+            self.volume = (self.volume + by).clamp(0.0, 1.0);
+            self.muted = false;
+        } else { self.muted = !self.muted; }
+        #[cfg(windows)]
+        if let Some(v) = &self.video { v.set_volume(if self.muted { 0.0 } else { self.volume }); }
+        if let Some(pl) = &self.player { pl.set_volume(self.volume); pl.set_muted(self.muted); }
+    }
+
+    /// Only before the file's first picture.
+    pub fn loading(&self) -> bool {
+        #[cfg(windows)]
+        if let Some(v) = &self.video { return !self.opened && v.loading(); }
+        !self.opened && self.player.as_ref().is_none_or(|pl| matches!(pl.state(), rune::PlayerState::Loading))
     }
 }
 
@@ -70,9 +151,24 @@ pub struct State {
     pub watching: Vec<Watching>,
     /// The server: None while looking, Some(false) when it doesn't answer.
     pub server: Option<bool>,
+    pub matching: Option<model::MatchingSummary>,
     pub open: Vec<Open>,
+    hover: Option<(f64, Card)>,
+    // A missing page here means the request is in flight. Positions expire with the entry.
+    titles: std::collections::VecDeque<(f64, Open)>,
     pub hero: [usize; 2],
     pub hero_at: f64,
+    /// The carousel under the pointer, whose arrows show.
+    pub hover_row: Option<String>,
+    /// Files the server has probed (by media key), for the Sources panel; None while asked.
+    pub probes: HashMap<String, Option<model::Probe>>,
+    /// The open Sources dialog's list (by the path it came from), and when it was last asked for.
+    pub sources: Option<(String, model::Sources)>,
+    pub sources_at: f64,
+    /// Which sources the dialog shows: 0 all, 1 your server, 2 playlists, 3 torrents.
+    pub source_filter: u8,
+    /// What the last Save said, for a moment.
+    pub source_note: Option<String>,
     pub play: Option<Play>,
     pub images: Images,
     pub clock: f64,
@@ -97,6 +193,9 @@ pub struct State {
     pub inks: [rune::Live<[f32; 4]>; 4],
     /// The UI's size, from the screen's width like the desktop app (1 to 1.4).
     pub zoom: f32,
+    /// The size that fits the screen (what `zoom` is when the Interface size setting is Automatic).
+    pub fit_zoom: f32,
+    pub prefs: prefs::Prefs,
 }
 
 /// Posters and backdrops by URL: fetched once each (natively from the server's /img cache), decoded by Rune.
@@ -108,13 +207,25 @@ pub struct Images {
 impl Images {
     /// The image at `url` when it's loaded; asks for it the first time.
     pub fn get(&self, handle: &AppHandle<State>, url: &str) -> Option<Image> {
-        if let Some(slot) = self.slots.borrow().get(url) { return slot.clone(); }
+        self.request(handle, url, false)
+    }
+
+    fn loaded(&self, url: &str) -> Option<Image> {
+        self.slots.borrow().get(url).cloned().flatten()
+    }
+
+    fn request(&self, handle: &AppHandle<State>, url: &str, ahead: bool) -> Option<Image> {
+        if let Some(slot) = self.slots.borrow().get(url) {
+            #[cfg(not(target_arch = "wasm32"))]
+            if slot.is_none() && !ahead { net::promote(url); }
+            return slot.clone();
+        }
         let cache = self.cache.as_ref()?;
         #[cfg(target_arch = "wasm32")]
         {
             let image = cache.url(url, 0.0, 2.0);
             self.slots.borrow_mut().insert(url.to_string(), Some(image.clone()));
-            let _ = handle;
+            let _ = (handle, ahead);
             return Some(image);
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -122,7 +233,7 @@ impl Images {
             let _ = cache;
             self.slots.borrow_mut().insert(url.to_string(), None);
             let key = url.to_string();
-            net::image_bytes(handle, url.to_string(), move |s, bytes| {
+            net::image_bytes(handle, url.to_string(), ahead, move |s, bytes| {
                 if let (Some(bytes), Some(cache)) = (bytes, s.images.cache.as_ref()) {
                     let image = cache.load(bytes);
                     s.images.slots.borrow_mut().insert(key, Some(image));
@@ -137,8 +248,22 @@ impl State {
     fn load_home(&mut self, i: usize) {
         let kind = if i == 1 { "shows" } else { "movies" };
         net::get(&self.handle, &format!("/api/home/{kind}"), move |s: &mut State, r: Result<Home, String>, _| match r {
-            Ok(h) => { s.server = Some(true); if s.homes[i].as_ref() != Some(&h) { s.homes[i] = Some(h); } }
+            Ok(h) => {
+                s.server = Some(true);
+                if s.homes[i].as_ref() != Some(&h) {
+                    let ahead = s.dest.home() != Some(i);
+                    if let Some(card) = h.featured.first() { s.warm_art(card, None, ahead); }
+                    if let Some(shelf) = h.shelves.first() { s.warm_shelf(shelf); }
+                    s.homes[i] = Some(h);
+                }
+            }
             Err(e) => { eprintln!("home: {e}"); if s.homes[i].is_none() { s.server = Some(false); } }
+        });
+    }
+
+    pub fn load_matching(&mut self) {
+        net::get(&self.handle, "/api/matching", |s: &mut State, r: Result<model::MatchingSummary, String>, _| {
+            s.matching = r.ok();
         });
     }
 
@@ -155,6 +280,24 @@ impl State {
         tx.wake_after(std::time::Duration::from_millis(16));
     }
 
+    /// Changes a setting, saves it and applies it.
+    pub fn set_prefs(&mut self, change: impl FnOnce(&mut prefs::Prefs), tx: &mut Tx) {
+        change(&mut self.prefs);
+        self.prefs.save();
+        self.apply_size();
+        self.stir(tx);
+    }
+
+    pub fn apply_size(&mut self) {
+        self.zoom = if self.prefs.size == 0 { self.fit_zoom } else { self.prefs.size as f32 / 100.0 };
+    }
+
+    /// The background's mode: off, clock (Rune's frame clock) or live (a 30 Hz Live value). The Background setting
+    /// picks it; `JASKTV_WAVES` overrides it, for measuring.
+    pub fn waves_mode(&self) -> &'static str {
+        match ui::waves_env() { Some(m) => m, None => match self.prefs.background { 2 => "off", 1 => "still", _ => "live" } }
+    }
+
     pub fn select(&mut self, d: Dest, tx: &mut Tx) {
         self.stir(tx);
         self.dest = d;
@@ -164,28 +307,71 @@ impl State {
         self.results = None;
         if let Some(i) = d.home() { self.load_home(i); }
         if d == Dest::Library { self.load_library(); }
+        if d == Dest::Settings { self.load_matching(); }
         tx.scroll_to_y("page", 0.0);
+    }
+
+    fn warm_shelf(&self, shelf: &Shelf) {
+        let wide = shelf.style == "wide";
+        for card in shelf.items.iter().take(if wide { 5 } else { 10 }) {
+            if let Some(url) = ui::card_image(card, wide) {
+                self.images.request(&self.handle, &url, true);
+            }
+        }
+    }
+
+    fn warm_art(&self, card: &Card, details: Option<&Details>, ahead: bool) {
+        let backdrop = card.backdrop.as_ref().or_else(|| details?.backdrop.as_ref()).or(card.poster.as_ref());
+        let logo = details.and_then(|d| d.logo.as_ref()).or(card.logo.as_ref());
+        for (src, size) in [(backdrop, "w1280"), (logo, "w500")] {
+            if let Some(src) = src { self.images.request(&self.handle, &net::image(src, size), ahead); }
+        }
+    }
+
+    fn title(&mut self, card: Card) -> Open {
+        let entry = Open { card, page: None, season: 1, guide: vec![], sources: None };
+        let Some(id) = entry.card.tmdb else { return entry };
+        let show = entry.card.show;
+        let matches = move |o: &Open| o.card.tmdb == Some(id) && o.card.show == show;
+        let stamp = self.clock;
+        self.titles.retain(|(at, _)| stamp - at < 120.0);
+        if let Some((_, cached)) = self.titles.iter().find(|(_, o)| matches(o)) {
+            let entry = Open { card: entry.card, ..cached.clone() };
+            self.warm_art(&entry.card, entry.page.as_ref().and_then(|p| p.details.as_ref()), false);
+            return entry;
+        }
+        self.warm_art(&entry.card, None, false);
+        if self.titles.len() == 64 { self.titles.pop_front(); }
+        self.titles.push_back((stamp, entry.clone()));
+        let kind = if show { "show" } else { "movie" };
+        net::get(&self.handle, &format!("/api/title/{kind}/{id}"), move |s, r: Result<TitlePage, String>, _| {
+            let current = |(at, o): &(f64, Open)| *at == stamp && matches(o);
+            let Ok(page) = r else { s.titles.retain(|item| !current(item)); return };
+            let eps = page.merged();
+            let season = eps.iter().rev().find(|(e, _)| e.position.as_ref().is_some_and(|x| x.p > 0)).or(eps.first()).map_or(1, |(e, _)| e.season);
+            if let Some((_, cached)) = s.titles.iter_mut().find(|item| current(item)) {
+                cached.season = season;
+                cached.page = Some(page.clone());
+            }
+            for o in s.open.iter_mut().filter(|o| matches(o) && o.page.is_none()) {
+                o.season = season;
+                o.page = Some(page.clone());
+            }
+            if let Some(d) = &page.details {
+                if let Some((_, o)) = s.titles.iter().find(|item| current(item)) {
+                    s.warm_art(&o.card, Some(d), false);
+                }
+            }
+            if show { s.fetch_guide(id, season); }
+        });
+        entry
     }
 
     pub fn open_card(&mut self, card: Card, tx: &mut Tx) {
         self.stir(tx);
-        let tmdb = card.tmdb;
-        let show = card.show;
-        self.open.push(Open { card, page: None, season: 1, guide: vec![] });
-        let depth = self.open.len();
-        if let Some(id) = tmdb {
-            let kind = if show { "show" } else { "movie" };
-            net::get(&self.handle, &format!("/api/title/{kind}/{id}"), move |s: &mut State, r: Result<TitlePage, String>, _| {
-                let Ok(page) = r else { return };
-                let Some(open) = s.open.get_mut(depth - 1) else { return };
-                let nothing = page.episodes.is_empty() && page.own.is_empty();
-                // Open on the season you're up to.
-                let eps = if !page.own.is_empty() { &page.own } else { &page.episodes };
-                if let Some(e) = eps.iter().rev().find(|e| e.position.as_ref().is_some_and(|x| x.p > 0)) { open.season = e.season; }
-                open.page = Some(page);
-                if show && nothing { s.load_guide(depth - 1, 1); }
-            });
-        }
+        self.hover = None;
+        let entry = self.title(card);
+        self.open.push(entry);
         tx.scroll_to_y("page", 0.0);
     }
 
@@ -198,8 +384,22 @@ impl State {
     pub fn load_guide(&mut self, at: usize, season: i64) {
         let Some(id) = self.open.get(at).and_then(|o| o.card.tmdb) else { return };
         if let Some(o) = self.open.get_mut(at) { o.season = season; }
+        self.fetch_guide(id, season);
+    }
+
+    fn fetch_guide(&self, id: i64, season: i64) {
         net::get(&self.handle, &format!("/api/season/{id}/{season}"), move |s: &mut State, r: Result<Vec<GuideEpisode>, String>, _| {
-            if let (Ok(g), Some(o)) = (r, s.open.get_mut(at)) { o.guide = g; }
+            let Ok(g) = r else {
+                // A failed speculative guide must be retried on the next open.
+                s.titles.retain(|(_, o)| {
+                    let needs_guide = o.page.as_ref().is_some_and(|p| p.own.is_empty() && p.episodes.is_empty());
+                    !(needs_guide && o.card.show && o.card.tmdb == Some(id) && o.season == season)
+                });
+                return;
+            };
+            for o in s.open.iter_mut().chain(s.titles.iter_mut().map(|(_, o)| o)) {
+                if o.card.show && o.card.tmdb == Some(id) && o.season == season { o.guide = g.clone(); }
+            }
         });
     }
 
@@ -217,7 +417,7 @@ impl State {
                 h.featured.get(self.hero[i] % h.featured.len().max(1)).and_then(pick)
             }
             Dest::Library => self.watching.first().and_then(|w| pick(&w.card)),
-            Dest::Live => None,
+            Dest::Live | Dest::Settings => None,
         }
     }
 
@@ -238,54 +438,164 @@ impl State {
         tx.scroll_to_y("page", 0.0);
     }
 
+    fn show_sources(&mut self, episode: Option<(i64, i64)>) {
+        if let Some(o) = self.open.last_mut() {
+            o.sources = Some(SourcesSheet { episode, expanded: false });
+            let card = o.card.clone();
+            let Some(tmdb) = card.tmdb else { return };
+            let mut path = format!("/api/sources/{}/{tmdb}", if card.show { "show" } else { "movie" });
+            if let Some((se, ep)) = episode { path.push_str(&format!("?s={se}&e={ep}")); }
+            self.sources = None;
+            self.source_filter = 0;
+            self.source_note = None;
+            self.fetch_sources(&path, false);
+            // Then again with Prowlarr's torrents and the playlists' file sizes (seconds the first time).
+            self.fetch_sources(&path, true);
+        }
+    }
+
+    /// Asks for the open dialog's sources; `full` adds torrents and sizes. A late answer for another title is dropped.
+    pub fn fetch_sources(&mut self, path: &str, full: bool) {
+        self.sources_at = self.clock;
+        let asked = path.to_string();
+        let target = if full { format!("{path}{}torrents=1", if path.contains('?') { "&" } else { "?" }) } else { path.to_string() };
+        net::get(&self.handle, &target, move |s: &mut State, r: Result<model::Sources, String>, _| {
+            let Ok(list) = r else { return };
+            let open = s.open.last().is_some_and(|o| o.sources.is_some());
+            if !open || s.sources.as_ref().is_some_and(|(p, _)| *p != asked) { return; }
+            // A quick answer never replaces a full one (it has no torrents).
+            if !full && s.sources.as_ref().is_some_and(|(_, l)| l.torrents == "done") {
+                if let Some((_, l)) = &mut s.sources { l.saving = list.saving; }
+                return;
+            }
+            // What each file is: the server probes them (a second or two each, kept), the first dozen not torrents.
+            let keys: Vec<String> = list.sources.iter().filter(|x| x.origin != "torrent" && x.probe.is_none())
+                .map(|x| x.key.clone()).take(12).collect();
+            for key in keys {
+                if s.probes.contains_key(&key) { continue; }
+                s.probes.insert(key.clone(), None);
+                net::get(&s.handle, &format!("/api/probe?k={}", enc(&key)), move |s: &mut State, r: Result<model::Probe, String>, _| {
+                    if let Ok(p) = r { s.probes.insert(key, Some(p)); }
+                });
+            }
+            s.sources = Some((asked, list));
+        });
+    }
+
+    /// Has the server save a source into its library; the dialog shows its progress.
+    pub fn save_source(&mut self, src: &model::Source, episode: Option<(i64, i64)>) {
+        let Some(o) = self.open.last() else { return };
+        let body = serde_json::json!({ "key": src.key, "tmdb": o.card.tmdb, "show": o.card.show,
+            "season": episode.map(|e| e.0), "episode": episode.map(|e| e.1), "version": src.version }).to_string();
+        self.source_note = Some("Asking the server…".into());
+        net::post_then(&self.handle, "/api/save", body, |s: &mut State, r, _| {
+            s.source_note = Some(match r { Ok(v) if v["ok"] == true => "Saving to your server. It plays from there when it's done.".into(),
+                Ok(v) => v["error"].as_str().unwrap_or("The server couldn't save that.").to_string(), Err(_) => "The server couldn't save that.".into() });
+            if let Some((path, _)) = s.sources.clone() { s.fetch_sources(&path, false); }
+        });
+    }
+
+    fn dismiss_sources(&mut self) {
+        if let Some(o) = self.open.last_mut() { o.sources = None; }
+    }
+
     pub fn play(&mut self, item: Playing, queue: Vec<Playing>) {
         if let Some(old) = self.play.take().and_then(|p| p.player) { old.pause(); }
         let start = item.start.filter(|ms| *ms > 5_000).map(|ms| ms as f64 / 1000.0).unwrap_or(0.0);
-        let key = item.media_key.clone();
-        self.play = Some(Play { player: None, item, queue, offset: start, duration: 0.0, saved_at: self.clock, shown_until: self.clock + 3.0,
-            scrub: None, error: None });
+        #[cfg(windows)]
+        let video = video::Video::open(net::url(&format!("/api/direct?k={}", enc(&item.media_key))), start, self.waker.clone(), self.prefs.clone());
+        self.play = Some(Play {
+            player: None, previous: None, opened: false, item, queue, offset: start, duration: 0.0,
+            saved_at: self.clock, shown_until: self.clock + 3.0, scrub: None, hover_at: None, error: None,
+            volume: 1.0, muted: false, fill: false, tracks_open: false, speed_open: false, stats_open: false, stream: StreamStats::default(), was_shown: true,
+            #[cfg(windows)]
+            video: Some(video),
+        });
+        #[cfg(not(windows))]
+        self.fall_back(start);
+    }
+
+    fn fall_back(&mut self, at: f64) {
+        let Some(p) = &mut self.play else { return };
+        #[cfg(windows)]
+        { p.video = None; }
+        p.tracks_open = false;
+        let key = p.item.media_key.clone();
         net::get(&self.handle, &format!("/api/probe?k={}", enc(&key)), move |s: &mut State, r: Result<Probe, String>, _| {
             let Some(p) = s.play.as_mut().filter(|p| p.item.media_key == key) else { return };
             match r {
                 Ok(probe) => {
                     p.duration = probe.duration;
-                    let start = if start < probe.duration - 30.0 { start } else { 0.0 };
-                    s.seek_to(start);
+                    let restart = !cfg!(windows) && at >= probe.duration - 30.0;
+                    s.seek_to(if restart { 0.0 } else { at });
                 }
-                Err(e) => p.error = Some(format!("The server couldn't open this ({e}).")),
+                Err(_) => p.error = Some("The server couldn't open this.".into()),
             }
         });
     }
 
-    /// Plays from `at` seconds into the file: a new stream from the server, starting there.
     pub fn seek_to(&mut self, at: f64) {
         let waker = self.waker.clone();
         let Some(p) = &mut self.play else { return };
         let at = if p.duration > 0.0 { at.clamp(0.0, (p.duration - 2.0).max(0.0)) } else { at.max(0.0) };
-        if let Some(old) = p.player.take() { old.pause(); }
+        #[cfg(windows)]
+        if let Some(v) = &p.video { v.seek(at); return; }
+        if let Some(old) = p.player.take() {
+            old.pause();
+            if matches!(old.state(), rune::PlayerState::Playing | rune::PlayerState::Ready) {
+                p.previous = Some(old);
+                p.opened = true;
+            }
+        }
         let player = Player::url(net::url(&format!("/api/stream?k={}&t={at:.1}", enc(&p.item.media_key))));
         if let Some(w) = waker { player.set_waker(w); }
+        player.set_volume(p.volume);
+        player.set_muted(p.muted);
         player.play();
         p.player = Some(player);
         p.offset = at;
         p.error = None;
     }
 
-    pub fn stop(&mut self) {
+    /// Leaves the player, and full screen with it: the window's frame (caption buttons, resize edges, snap) only
+    /// comes back when Rune leaves full screen.
+    pub fn stop(&mut self, tx: &mut Tx) {
+        if self.fullscreen { self.fullscreen = false; tx.set_full_screen(false); }
         if let Some(p) = self.play.take() { save_position(&p); if let Some(pl) = p.player { pl.pause(); } }
         self.load_library();
         for i in 0..2 { if self.homes[i].is_some() { self.load_home(i); } }
     }
 
-    pub fn next(&mut self) {
+    pub fn next(&mut self, tx: &mut Tx) {
+        if self.play.as_ref().is_some_and(|p| p.queue.is_empty()) { self.stop(tx); return; }
         let Some(p) = self.play.take() else { return };
         save_position(&p);
         if let Some(pl) = &p.player { pl.pause(); }
         let mut queue = p.queue;
-        if queue.is_empty() { self.load_library(); return; }
         let item = queue.remove(0);
         self.play(item, queue);
     }
+}
+
+/// One stream sample: bitrate as bits read per second of video read (right even while the read-ahead is full and
+/// reading pauses), download as bits per wall second, drops over the last 10 s.
+#[cfg(windows)]
+fn sample(st: &mut StreamStats, r: video::Reading, now: f64) {
+    st.at = now;
+    st.last = r;
+    st.wall.push_back((now, r.bytes)); while st.wall.len() > 6 { st.wall.pop_front(); }
+    st.drops.push_back(r.dropped); while st.drops.len() > 11 { st.drops.pop_front(); }
+    if let Some(&(b, t)) = st.media.back() { if r.read_to < t || r.read_to - t > 120.0 || r.bytes < b { st.media.clear(); } }
+    if st.media.back().is_none_or(|&(_, t)| r.read_to > t) { st.media.push_back((r.bytes, r.read_to)); }
+    while st.media.len() > 12 { st.media.pop_front(); }
+    if let (Some(&(b0, t0)), Some(&(b1, t1))) = (st.media.front(), st.media.back()) {
+        if t1 - t0 >= 1.0 { st.bitrate = ((b1 - b0).max(0) as f64 * 8.0 / (t1 - t0)) as f32; }
+    }
+    if st.bitrate > 0.0 { st.history.push_back(st.bitrate); while st.history.len() > 60 { st.history.pop_front(); } }
+    if let (Some(&(w0, b0)), Some(&(w1, b1))) = (st.wall.front(), st.wall.back()) {
+        st.download = if w1 > w0 { ((b1 - b0).max(0) as f64 * 8.0 / (w1 - w0)) as f32 } else { 0.0 };
+    }
+    st.recent_drops = st.drops.back().unwrap_or(&0) - st.drops.front().unwrap_or(&0);
 }
 
 fn save_position(p: &Play) {
@@ -296,16 +606,40 @@ fn save_position(p: &Play) {
 
 fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     s.clock = now;
+    let mut changed_stats = false;
+    #[cfg(windows)]
+    if let Some(p) = &mut s.play {
+        if now - p.stream.at >= 1.0 {
+            if let Some(r) = p.video.as_ref().and_then(|v| v.reading()) { sample(&mut p.stream, r, now); }
+            if p.stats_open { changed_stats = true; }
+        }
+    }
+    if let Some(p) = &mut s.play {
+        let shown = p.controls_shown(now);
+        if shown != p.was_shown { p.was_shown = shown; tx.animated(); }
+    }
+    if s.play.is_some() {
+        s.hover = None;
+        s.titles.clear();
+    } else if s.hover.as_ref().is_some_and(|(due, _)| now >= *due) {
+        if let Some((_, card)) = s.hover.take() { s.title(card); }
+    }
     let mut changed = false;
     // The waves move on a 30 Hz clock that redraws only the background, not the view, and only for a few seconds
     // after something changes; their own clock stops while they rest, so they pick up where they stopped.
-    let moving = s.play.is_none() && ui::waves_mode() == "live" && now < s.waves_until;
+    let moving = s.play.is_none() && s.waves_mode() == "live";
     if moving { s.waves_time.set(s.waves_time.get() + (now - s.waves_last).min(0.1) as f32); }
     s.waves_last = now;
     let art = s.current_art();
     if art != s.art {
         s.art = art.clone();
         if let Some(url) = art { s.tint(url); }
+    }
+    // The Sources dialog follows what the server is saving, every 2 s.
+    if s.open.last().is_some_and(|o| o.sources.is_some()) && now - s.sources_at > 2.0 {
+        if let Some((path, l)) = s.sources.clone() {
+            if l.saving.iter().any(|x| x.state == "queued" || x.state == "running") { s.fetch_sources(&path, false); }
+        }
     }
     // Search as you type, a beat after the last key.
     let q = s.query.text.trim().to_string();
@@ -325,24 +659,55 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         s.hero_at = now;
         if let Some(i) = s.dest.home() {
             let n = s.homes[i].as_ref().map(|h| h.featured.len()).unwrap_or(0);
-            if n > 1 { s.hero[i] = (s.hero[i] + 1) % n; changed = true; }
+            // Animated: a change from a timer is applied at once otherwise, and the art would jump, not fade.
+            if n > 1 { s.hero[i] = (s.hero[i] + 1) % n; changed = true; tx.animated(); }
         }
     }
     if let Some(p) = &mut s.play {
         if now - p.saved_at > 10.0 { p.saved_at = now; save_position(p); }
         let state = p.player.as_ref().map(|pl| pl.state());
-        if let Some(rune::PlayerState::Failed(e)) = &state { if p.error.is_none() { p.error = Some(format!("This didn't play: {e}")); } }
+        #[cfg(windows)]
+        if let Some(v) = &p.video {
+            p.duration = v.duration();
+            p.opened |= !v.loading();
+            if let Some(why) = v.failed() {
+                // FFmpeg couldn't open or decode it here: the server's stream instead.
+                eprintln!("jasktv: FFmpeg didn't play this ({why}); using the server's stream");
+                let at = p.time();
+                s.fall_back(at);
+                tx.wake_after(std::time::Duration::from_millis(250));
+                return true;
+            }
+            if v.ended() {
+                if s.prefs.autoplay { s.next(tx); } else { v.set_playing(false); }
+                tx.wake_after(std::time::Duration::from_millis(250));
+                return true;
+            }
+        }
+        if matches!(state, Some(rune::PlayerState::Playing | rune::PlayerState::Ready)) {
+            p.opened = true;
+            p.previous = None;
+        }
+        if matches!(state, Some(rune::PlayerState::Failed(_))) && p.error.is_none() {
+            p.previous = None;
+            p.error = Some("This didn't play.".into());
+        }
         let ended = matches!(state, Some(rune::PlayerState::Ended)) || (p.duration > 0.0 && p.time() >= p.duration - 0.5 && !p.playing() && p.player.is_some());
-        if ended { s.next(); }
-        tx.wake_after(std::time::Duration::from_millis(250));
+        if ended {
+            if !cfg!(windows) || s.prefs.autoplay { s.next(tx); }
+            else if let Some(pl) = &p.player { pl.pause(); }
+        }
+        // While it opens, the spinner turns smoothly; otherwise four checks a second are enough.
+        let opening = s.play.as_ref().is_some_and(|p| p.loading());
+        tx.wake_after(std::time::Duration::from_millis(if opening { 16 } else { 250 }));
         changed = true;
-    } else if now < s.waves_until && ui::waves_mode() == "live" {
+    } else if s.waves_mode() == "live" {
         tx.wake_after(std::time::Duration::from_millis(33));
     } else if s.open.is_empty() && s.dest.home().is_some() {
         // Asleep until the hero's next turn.
         tx.wake_after(std::time::Duration::from_secs_f64((s.hero_at + 14.05 - now).max(0.05)));
     }
-    changed
+    changed || changed_stats
 }
 
 pub fn enc(s: &str) -> String {
@@ -357,17 +722,24 @@ fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         p.shown_until = s.clock + 3.0;
         let t = p.time();
         match &ev.key {
-            Key::Escape => { if s.fullscreen { s.fullscreen = false; tx.set_full_screen(false); } else { s.stop(); } return true; }
+            Key::Up => { p.adjust_volume(Some(0.05)); return true; }
+            Key::Down => { p.adjust_volume(Some(-0.05)); return true; }
+            Key::Text(k) if k.eq_ignore_ascii_case("m") => { p.adjust_volume(None); return true; }
+            Key::Escape if p.tracks_open || p.speed_open || p.stats_open => { p.tracks_open = false; p.speed_open = false; p.stats_open = false; return true; }
+            Key::Escape => { if s.fullscreen { tx.instant(); s.fullscreen = false; tx.set_full_screen(false); } else { s.stop(tx); } return true; }
             Key::Text(k) if k == " " || k.eq_ignore_ascii_case("k") => { p.toggle(); return true; }
-            Key::Text(k) if k.eq_ignore_ascii_case("f") => { s.fullscreen = !s.fullscreen; tx.set_full_screen(s.fullscreen); return true; }
+            Key::Text(k) if k.eq_ignore_ascii_case("f") => { tx.instant(); s.fullscreen = !s.fullscreen; tx.set_full_screen(s.fullscreen); return true; }
             Key::Left => { s.seek_to(t - 10.0); return true; }
             Key::Right => { s.seek_to(t + 10.0); return true; }
             _ => return false,
         }
     }
+    // Leave Escape, focus and activation to Rune's modal before the page shortcuts see them.
+    if s.open.last().is_some_and(|o| o.sources.is_some()) { return false; }
     let ctrl = ev.mods.ctrl || ev.mods.cmd;
     match &ev.key {
         Key::Text(t) if ctrl && t.eq_ignore_ascii_case("f") => { tx.focus("search", true); true }
+        Key::Text(t) if ctrl && t == "," => { s.select(Dest::Settings, tx); true }
         Key::Text(t) if ctrl && ["1", "2", "3", "4"].contains(&t.as_str()) => {
             let i: usize = t.parse().unwrap_or(1);
             s.select(Dest::ALL[i - 1], tx);
@@ -389,10 +761,42 @@ pub fn start() {
         let limits = rune::ImageLimits::new().with_gpu_only(true).with_first_frame_only(true);
         s.images.cache = Some(ImageCache::new(waker.clone()).with_default_limits(limits));
         s.waker = Some(waker);
+        s.load_home(0);
+        s.load_home(1);
+        // For looking at a screen without clicking to it: JASKTV_START=title:movie:<tmdb> or sources:show:<tmdb>:<s>:<e>.
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Ok(start) = std::env::var("JASKTV_START") {
+            // play:<seconds>:<media key> opens the player straight on that file.
+            if let Some(rest) = start.strip_prefix("play:") {
+                if let Some((at, key)) = rest.split_once(':') {
+                    let ms = at.parse::<f64>().map(|a| (a * 1000.0) as i64).ok();
+                    s.play(Playing { media_key: key.to_string(), title: "Test".into(), start: ms, ..Default::default() }, vec![]);
+                }
+            }
+            let p: Vec<&str> = start.split(':').collect();
+            if let (Some(what), Some(kind), Some(Ok(tmdb))) = (p.first(), p.get(1), p.get(2).map(|t| t.parse::<i64>())) {
+                let show = *kind == "show";
+                let card = Card { key: format!("{kind}:{tmdb}"), tmdb: Some(tmdb), show, ..Default::default() };
+                let entry = s.title(card);
+                s.open.push(entry);
+                if *what == "sources" {
+                    let ep = p.get(3).zip(p.get(4)).and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?)));
+                    s.show_sources(ep);
+                }
+            }
+        }
+        s.load_library();
+        net::get(&s.handle, "/api/watching", |s, r: Result<Vec<Watching>, String>, _| {
+            if s.library.is_none() {
+                if let Ok(rows) = r { s.watching = rows; }
+            }
+        });
     });
     spec.poll = Some(poll);
     let app = App::new(spec).titlebar(Titlebar::new(40.0)).on_key_capture(on_key)
         .on_focus(|s: &mut State, focused: bool, tx: &mut Tx| if focused && s.play.is_none() { s.stir(tx); });
+    #[cfg(windows)]
+    let app = app.on_window(set_window_icon);
     let handle = app.handle();
     let ready = handle.clone();
     app.init(move || State {
@@ -405,9 +809,15 @@ pub fn start() {
         library: None,
         watching: vec![],
         server: None,
+        matching: None,
         open: vec![],
+        hover: None,
+        titles: Default::default(),
         hero: [0, 0],
         hero_at: 0.0,
+        hover_row: None,
+        probes: HashMap::new(),
+        sources: None, sources_at: 0.0, source_filter: 0, source_note: None,
         play: None,
         images: Images { cache: None, slots: RefCell::new(HashMap::new()) },
         clock: 0.0,
@@ -425,6 +835,8 @@ pub fn start() {
         waves_last: 0.0,
         inks: std::array::from_fn(|_| rune::Live::new([0.0, 0.0, 0.0, 1.0])),
         zoom: 1.0,
+        fit_zoom: 1.0,
+        prefs: prefs::Prefs::load(),
     })
     .on_ready(move |_| {
         // The desktop app's scale: the screen's width over 1500 points, between 1 and 1.4.
@@ -434,7 +846,7 @@ pub fn start() {
         #[cfg(target_arch = "wasm32")]
         let width = web_sys::window().and_then(|w| w.screen().ok()).and_then(|s| s.width().ok()).map(f64::from);
         let zoom = width.map(|w| (w / 1500.0).clamp(1.0, 1.4) as f32).unwrap_or(1.0);
-        ready.update(move |s, tx| { tx.instant(); s.zoom = zoom; s.load_home(0); s.load_home(1); s.load_library(); })
+        ready.update(move |s, tx| { tx.instant(); s.fit_zoom = zoom; s.apply_size(); })
     })
     .run();
 }
@@ -484,4 +896,33 @@ fn set_inks(inks: &[rune::Live<[f32; 4]>; 4], accent: [f32; 3]) {
     let tone = |dh: f32, s: f32, v: f32| { let c = rgb((h * 360.0 + dh + 360.0) % 360.0 / 360.0, s.clamp(0.0, 1.0), v); [c[0], c[1], c[2], 1.0] };
     let tones = [tone(0.0, s, 0.03), tone(-6.0, s, 0.17), tone(4.0, s * 0.95, 0.36), tone(14.0, s * 0.7, 0.62)];
     for (live, t) in inks.iter().zip(tones) { live.set(t); }
+}
+
+#[cfg(windows)]
+fn set_window_icon(window: &rune::WindowHandle) {
+    use rune::raw_window_handle::RawWindowHandle;
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, WPARAM};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::*;
+
+    let _ = window.with_raw_handle(|handle| {
+        let RawWindowHandle::Win32(raw) = handle.as_raw() else { return };
+        let hwnd = HWND(raw.hwnd.get() as *mut _);
+        // SAFETY: Rune lends a live HWND on the UI thread. LR_SHARED keeps the icons
+        // owned by Windows for the lifetime of the executable, including window recreation.
+        unsafe {
+            let Ok(module) = GetModuleHandleW(None) else { return };
+            let name = PCWSTR(1 as *const u16); // MAKEINTRESOURCEW(1), winresource's set_icon ID.
+            for (kind, width, height) in [
+                (ICON_BIG, SM_CXICON, SM_CYICON),
+                (ICON_SMALL, SM_CXSMICON, SM_CYSMICON),
+            ] {
+                if let Ok(icon) = LoadImageW(Some(HINSTANCE(module.0)), name, IMAGE_ICON,
+                    GetSystemMetrics(width), GetSystemMetrics(height), LR_SHARED) {
+                    SendMessageW(hwnd, WM_SETICON, Some(WPARAM(kind as usize)), Some(LPARAM(icon.0 as isize)));
+                }
+            }
+        }
+    });
 }

@@ -1,0 +1,647 @@
+//! The player's engine on Windows: FFmpeg (native/jp.c) reads the file straight from its URL and decodes the picture
+//! on the GPU and the sound to 48 kHz stereo; this module keeps the clock, hands each picture to Rune as it falls due
+//! (`D3d11FrameBridge` copies the decoder's texture slice into a shared texture on the GPU) and plays the
+//! sound through Rune's audio output, whose heard-sample count is the clock.
+
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use rune::native_surface::windows::{D3d11FrameBridge, adapter_luid};
+use rune::native_surface::{ColorInfo, Matrix, Transfer};
+use rune::{AudioOutput, AudioOutputSpec, NativeSurface, SampleFormat, Waker};
+use windows::Win32::Foundation::{HMODULE, LUID};
+use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1};
+use windows::Win32::Graphics::Direct3D11::*;
+use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4};
+use windows::core::Interface;
+
+#[repr(C)]
+#[derive(Default)]
+struct JpInfo {
+    duration: f64,
+    width: c_int,
+    height: c_int,
+    transfer: c_int,
+    primaries: c_int,
+    matrix: c_int,
+    full_range: c_int,
+    audio_stream: c_int,
+    bit_rate: i64,
+    vcodec: [c_char; 32],
+}
+
+#[repr(C)]
+struct JpVideo {
+    texture: *mut c_void,
+    slice: c_int,
+    width: c_int,
+    height: c_int,
+    serial: c_int,
+    pts: f64,
+    frame: *mut c_void,
+    transfer: c_int,
+    primaries: c_int,
+    matrix: c_int,
+    full_range: c_int,
+    peak_nits: f32,
+}
+
+#[repr(C)]
+#[derive(Clone)]
+pub struct JpTrack {
+    pub index: c_int,
+    /// 0 video, 1 audio, 2 subtitle.
+    pub kind: c_int,
+    pub channels: c_int,
+    pub is_default: c_int,
+    original: c_int,
+    forced: c_int,
+    text_subtitle: c_int,
+    codec: [c_char; 32],
+    lang: [c_char; 16],
+    title: [c_char; 96],
+}
+
+#[repr(C)]
+struct Cue {
+    start: f64,
+    end: f64,
+    text: [c_char; 2048],
+}
+
+unsafe extern "C" {
+    fn jp_open(url: *const c_char, at: f64, device: *mut c_void, cancel: extern "C" fn(*mut c_void) -> c_int, token: *mut c_void, info: *mut JpInfo, err: *mut c_char, errlen: c_int) -> *mut c_void;
+    fn jp_next_video(j: *mut c_void, out: *mut JpVideo, ms: c_int) -> c_int;
+    fn jp_release_video(frame: *mut c_void);
+    fn jp_next_audio(j: *mut c_void, data: *mut *const f32, pts: *mut f64, serial: *mut c_int, ms: c_int) -> c_int;
+    fn jp_select_subtitle(j: *mut c_void, index: c_int);
+    fn jp_subtitle_at(j: *mut c_void, at: f64, out: *mut Cue) -> c_int;
+    fn jp_start(j: *mut c_void, audio: c_int) -> c_int;
+    fn jp_seek(j: *mut c_void, seconds: f64, forward: c_int, audio: c_int) -> c_int;
+    fn jp_tracks(j: *mut c_void, out: *mut JpTrack, max: c_int) -> c_int;
+    fn jp_close(j: *mut c_void);
+    fn jp_set_speed(j: *mut c_void, speed: f64);
+    fn jp_stats(j: *mut c_void, bytes: *mut i64, read_to: *mut f64, fps: *mut f64);
+    fn jp_local_minutes(seconds: c_int) -> c_int;
+}
+
+fn text(chars: &[c_char]) -> String {
+    // SAFETY: the C side always NUL-terminates these fixed buffers (snprintf / memset).
+    unsafe { CStr::from_ptr(chars.as_ptr()) }.to_string_lossy().into_owned()
+}
+
+/// Read-ahead and frame counts, sampled for the stats panel and the seek bar.
+#[derive(Clone, Copy, Default)]
+pub struct Reading { pub bytes: i64, pub read_to: f64, pub fps: f64, pub shown: u64, pub dropped: u64 }
+
+/// A track in the file, for the audio picker.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Track {
+    pub index: i32,
+    pub kind: i32,
+    pub label: String,
+    pub text_subtitle: bool,
+    english: bool,
+    original: bool,
+    forced: bool,
+}
+
+/// Seek, presentation and sound submission share this lock. Never wait for packets under it.
+struct Clock {
+    serial: i32,
+    shown: Option<i32>,
+    audio_track: i32,
+    subtitle_track: i32,
+    audio_base: Option<f64>,
+    /// Frames the output had played when `audio_base` was taken; and the playback speed since then.
+    base_heard: u64,
+    speed: f64,
+    hold: f64,
+    wall: Option<Instant>,
+    paused: bool,
+    ended: bool,
+    /// The pictures are PQ or HLG (their own tags, not the container's), their tags and HDR peak, for the stats.
+    hdr: bool,
+    tags: (i32, i32, i32, f32),
+}
+
+struct Shared {
+    j: *mut c_void,
+    surface: NativeSurface,
+    audio: Option<AudioOutput>,
+    clock: Mutex<Clock>,
+    quit: Arc<AtomicBool>,
+    gain: Arc<AtomicU32>,
+    error: Mutex<Option<String>>,
+    waker: Option<Waker>,
+    info: JpInfo,
+    tracks: Vec<Track>,
+    /// Pictures shown, and pictures dropped for arriving late.
+    shown_frames: std::sync::atomic::AtomicU64,
+    dropped_frames: std::sync::atomic::AtomicU64,
+    opened: Instant,
+}
+
+// SAFETY: each decoder has one worker. jp_seek synchronizes with both via the C queue lock.
+unsafe impl Send for Shared {}
+unsafe impl Sync for Shared {}
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        // Last reference, including both workers. The interrupt token lives through jp_close.
+        self.quit.store(true, Ordering::Release);
+        unsafe { jp_close(self.j) };
+    }
+}
+
+impl Shared {
+    fn position(&self, c: &Clock) -> f64 {
+        if let (Some(a), Some(base)) = (&self.audio, c.audio_base) {
+            return base + a.heard_frames().saturating_sub(c.base_heard) as f64 * c.speed / 48_000.0;
+        }
+        c.hold + c.wall.map_or(0.0, |at| at.elapsed().as_secs_f64() * c.speed)
+    }
+
+    fn time(&self) -> f64 { self.position(&self.clock.lock().unwrap()) }
+
+    fn fail(&self, why: &str) {
+        *self.error.lock().unwrap() = Some(why.into());
+        self.wake();
+    }
+
+    fn wake(&self) {
+        if let Some(w) = &self.waker { w(); }
+    }
+}
+
+/// One UI owner. Dropping it also cancels an open that hasn't published its handle yet.
+pub struct Video {
+    shared: Arc<Mutex<Option<Arc<Shared>>>>,
+    surface: NativeSurface,
+    opening_error: Arc<Mutex<Option<String>>>,
+    start: f64,
+    quit: Arc<AtomicBool>,
+    gain: Arc<AtomicU32>,
+}
+
+impl Drop for Video {
+    fn drop(&mut self) {
+        self.quit.store(true, Ordering::Release);
+        if let Some(s) = self.shared.lock().unwrap().take() {
+            let _clock = s.clock.lock().unwrap();
+            if let Some(a) = &s.audio { a.pause(); }
+        }
+    }
+}
+
+extern "C" fn cancelled(token: *mut c_void) -> c_int {
+    // SAFETY: start_playing and then Shared retain the Arc until the demuxer has joined.
+    unsafe { &*token.cast::<AtomicBool>() }.load(Ordering::Acquire) as c_int
+}
+
+impl Video {
+    /// Starts opening `url` (a server URL that redirects to the file, or the file) at `start` seconds, off the UI
+    /// thread. `waker` redraws the app when a picture or a state change lands.
+    pub fn open(url: String, start: f64, waker: Option<Waker>, prefs: crate::prefs::Prefs) -> Video {
+        let surface = NativeSurface::new();
+        if let Some(w) = &waker { surface.set_waker(w.clone()); }
+        let quit = Arc::new(AtomicBool::new(false));
+        let gain = Arc::new(AtomicU32::new(1.0f32.to_bits()));
+        let v = Video { gain: gain.clone(), quit: quit.clone(), shared: Arc::new(Mutex::new(None)), surface: surface.clone(), opening_error: Arc::new(Mutex::new(None)), start };
+        let (slot, failed) = (Arc::downgrade(&v.shared), v.opening_error.clone());
+        std::thread::spawn(move || {
+            let opened = start_playing(&url, start, surface, waker.clone(), quit, gain, prefs);
+            match opened {
+                Ok(shared) => match slot.upgrade() {
+                    Some(slot) => {
+                        // JASKTV_SPEED=1.5 starts at that speed, for checking speed without the mouse.
+                        if let Some(r) = std::env::var("JASKTV_SPEED").ok().and_then(|v| v.parse::<f64>().ok()) {
+                            shared.clock.lock().unwrap().speed = r;
+                            unsafe { jp_set_speed(shared.j, r) };
+                        }
+                        *slot.lock().unwrap() = Some(shared);
+                    }
+                    None => shared.quit.store(true, Ordering::Relaxed),
+                },
+                Err(e) => { *failed.lock().unwrap() = Some(e); }
+            }
+            if let Some(w) = waker { w(); }
+        });
+        v
+    }
+
+    fn get(&self) -> Option<Arc<Shared>> { self.shared.lock().unwrap().clone() }
+
+    pub fn surface(&self) -> &NativeSurface { &self.surface }
+
+    /// Why it can't play (FFmpeg couldn't open the file), for falling back to the server's stream.
+    pub fn failed(&self) -> Option<String> {
+        self.opening_error.lock().unwrap().clone().or_else(|| self.get().and_then(|s| s.error.lock().unwrap().clone()))
+    }
+
+    pub fn loading(&self) -> bool {
+        self.get().is_none_or(|s| s.clock.lock().unwrap().shown.is_none())
+    }
+
+    pub fn time(&self) -> f64 { self.get().map(|s| s.time()).unwrap_or(self.start) }
+    pub fn duration(&self) -> f64 { self.get().map(|s| s.info.duration).unwrap_or(0.0) }
+    pub fn ended(&self) -> bool { self.get().is_some_and(|s| s.clock.lock().unwrap().ended) }
+    pub fn playing(&self) -> bool { self.get().is_some_and(|s| !s.clock.lock().unwrap().paused) }
+    /// "4K HDR" and the like, for the player's badge.
+    pub fn badge(&self) -> Option<String> {
+        let s = self.get()?;
+        let res = match s.info.height.max(s.info.width * 9 / 16) { h if h >= 2000 => "4K", h if h >= 1000 => "HD", _ => "SD" };
+        let hdr = s.clock.lock().unwrap().hdr;
+        Some(if hdr { format!("{res} HDR") } else { res.to_string() })
+    }
+
+    pub fn set_playing(&self, play: bool) {
+        let Some(s) = self.get() else { return };
+        let mut c = s.clock.lock().unwrap();
+        if c.paused != play { return; }
+        c.paused = !play;
+        if let Some(a) = &s.audio {
+            if play && c.shown == Some(c.serial) { a.play(); } else { a.pause(); }
+        }
+        if c.wall.is_some() || (s.audio.is_none() && c.shown == Some(c.serial)) {
+            c.hold = s.position(&c);
+            c.wall = play.then(Instant::now);
+        }
+    }
+
+    pub fn seek(&self, to: f64) { self.reposition(Some(to), None); }
+
+    /// Plays at `speed` (0.5–2), the sound kept at its pitch by FFmpeg's atempo. The clock rebases where it is now;
+    /// the sound already queued (a few tens of ms) plays out at the old speed.
+    pub fn set_speed(&self, speed: f64) {
+        let Some(s) = self.get() else { return };
+        let mut c = s.clock.lock().unwrap();
+        if c.speed == speed { return; }
+        let at = s.position(&c);
+        if c.audio_base.is_some() { c.audio_base = Some(at); c.base_heard = s.audio.as_ref().map_or(0, |a| a.heard_frames()); }
+        if c.wall.is_some() { c.wall = Some(Instant::now()); }
+        c.hold = at;
+        c.speed = speed;
+        unsafe { jp_set_speed(s.j, speed) };
+    }
+
+    /// A raw reading for the stats panel and the seek bar.
+    pub fn reading(&self) -> Option<Reading> {
+        let s = self.get()?;
+        let (mut bytes, mut read_to, mut fps) = (0i64, 0.0, 0.0);
+        unsafe { jp_stats(s.j, &mut bytes, &mut read_to, &mut fps) };
+        Some(Reading { bytes, read_to, fps, shown: s.shown_frames.load(Ordering::Relaxed), dropped: s.dropped_frames.load(Ordering::Relaxed) })
+    }
+
+    /// What is playing: (name, value) rows.
+    pub fn facts(&self, fps: f64) -> Vec<(&'static str, String)> {
+        let Some(s) = self.get() else { return vec![] };
+        let i = &s.info;
+        let (hdr, (trc, pri, _mtx, peak), track) = { let c = s.clock.lock().unwrap(); (c.hdr, c.tags, c.audio_track) };
+        let mut out = vec![("Resolution", format!("{}×{}{}", i.width, i.height, if fps > 0.0 { format!(" · {} fps", (fps * 1000.0).round() / 1000.0) } else { String::new() }))];
+        out.push(("Video", text(&i.vcodec).to_uppercase()));
+        let range = match (trc, pri) { (16, _) => "HDR10 (PQ)", (18, _) => "HLG", (_, 9) => "SDR · BT.2020", _ => "SDR" };
+        out.push(("Dynamic range", if hdr && peak > 0.0 { format!("{range} · {peak:.0} nits → SDR") } else { range.to_string() }));
+        if let Some(t) = s.tracks.iter().find(|t| t.kind == 1 && t.index == track) { out.push(("Audio", t.label.clone())); }
+        if i.bit_rate > 0 { out.push(("File bitrate", format!("{:.1} Mb/s", i.bit_rate as f64 / 1e6))); }
+        out.push(("Decoder", "FFmpeg · D3D11".into()));
+        out
+    }
+
+    pub fn speed(&self) -> f64 { self.get().map(|s| s.clock.lock().unwrap().speed).unwrap_or(1.0) }
+
+    pub fn select_audio(&self, index: i32) { self.reposition(None, Some(index)); }
+
+    fn reposition(&self, target: Option<f64>, track: Option<i32>) {
+        let Some(s) = self.get() else { return };
+        let mut c = s.clock.lock().unwrap();
+        if let Some(index) = track {
+            if index == c.audio_track || !s.tracks.iter().any(|t| t.kind == 1 && t.index == index) { return; }
+            c.audio_track = index;
+        }
+        let now = s.position(&c);
+        let to = target.unwrap_or(now).max(0.0);
+        if let Some(a) = &s.audio { a.pause(); a.flush(); }
+        c.audio_base = None;
+        c.wall = None;
+        c.hold = to;
+        c.ended = false;
+        // SAFETY: the handle lives through this call. Direction uses the displayed clock.
+        c.serial = unsafe { jp_seek(s.j, to, (to > now) as c_int, c.audio_track) };
+    }
+
+    pub fn set_volume(&self, v: f32) {
+        // Keep mute/volume changes made before the audio device opens.
+        self.gain.store(v.to_bits(), Ordering::Relaxed);
+        if let Some(a) = self.get().and_then(|s| s.audio.clone()) { a.set_volume(v); }
+    }
+
+    pub fn tracks(&self) -> Vec<Track> { self.get().map(|s| s.tracks.clone()).unwrap_or_default() }
+
+    pub fn select_subtitle(&self, index: i32) {
+        let Some(s) = self.get() else { return };
+        if index != -1 && !s.tracks.iter().any(|t| t.index == index && t.text_subtitle) { return; }
+        let mut c = s.clock.lock().unwrap();
+        // SAFETY: shared owns the handle. The demuxer processes the request asynchronously.
+        unsafe { jp_select_subtitle(s.j, index) };
+        c.subtitle_track = index;
+    }
+
+    pub fn subtitle_track(&self) -> i32 {
+        self.get().map_or(-1, |s| s.clock.lock().unwrap().subtitle_track)
+    }
+
+    pub fn subtitle_at(&self, at: f64) -> Option<String> {
+        let s = self.get()?;
+        let c = s.clock.lock().unwrap();
+        if c.subtitle_track < 0 || c.shown != Some(c.serial) { return None; }
+        let mut cue = std::mem::MaybeUninit::<Cue>::uninit();
+        // SAFETY: C copies a complete, NUL-terminated cue under its lock on success.
+        unsafe {
+            if jp_subtitle_at(s.j, at, cue.as_mut_ptr()) == 0 { return None; }
+            Some(text(&cue.assume_init().text))
+        }
+    }
+
+    pub fn audio_track(&self) -> i32 { self.get().map(|s| s.clock.lock().unwrap().audio_track).unwrap_or(-1) }
+}
+
+fn read_tracks(j: *mut c_void) -> Vec<Track> {
+    // SAFETY: query the count, then fill exactly that many entries before demux starts.
+    let count = unsafe { jp_tracks(j, std::ptr::null_mut(), 0) };
+    let mut buf: Vec<JpTrack> = vec![unsafe { std::mem::zeroed() }; count as usize];
+    unsafe { jp_tracks(j, buf.as_mut_ptr(), count) };
+    buf.iter().map(|t| {
+        let (lang, title, codec) = (text(&t.lang), text(&t.title), text(&t.codec));
+        let mut label = if !title.is_empty() { title } else if !lang.is_empty() { language(&lang) } else { format!("Track {}", t.index) };
+        if t.kind == 1 {
+            let ch = match t.channels { 1 => "Mono".to_string(), 2 => "Stereo".into(), 6 => "5.1".into(), 8 => "7.1".into(), n => format!("{n} ch") };
+            if !label.contains(&ch) { label = format!("{label} · {ch}"); }
+            label = format!("{label} · {}", codec.to_uppercase());
+        }
+        if t.is_default != 0 { label.push_str(" · Default"); }
+        if t.forced != 0 { label.push_str(" · Forced"); }
+        Track { index: t.index, kind: t.kind, label, text_subtitle: t.text_subtitle != 0,
+            english: lang.eq_ignore_ascii_case("eng") || lang.eq_ignore_ascii_case("en"),
+            original: t.original != 0, forced: t.forced != 0 }
+    }).collect()
+}
+
+fn language(code: &str) -> String {
+    match code {
+        "eng" | "en" => "English", "fre" | "fra" | "fr" => "French", "ger" | "deu" | "de" => "German", "spa" | "es" => "Spanish",
+        "ita" | "it" => "Italian", "jpn" | "ja" => "Japanese", "kor" | "ko" => "Korean", "chi" | "zho" | "zh" => "Chinese",
+        "por" | "pt" => "Portuguese", "rus" | "ru" => "Russian", "hin" | "hi" => "Hindi", "ara" | "ar" => "Arabic",
+        "dut" | "nld" | "nl" => "Dutch", "swe" | "sv" => "Swedish", "nor" | "no" => "Norwegian", "dan" | "da" => "Danish",
+        "pol" | "pl" => "Polish", "tur" | "tr" => "Turkish", "und" => "Unknown", other => return other.to_string(),
+    }.to_string()
+}
+
+/// The file's own URL: the server's `/api/direct` answers with a redirect to where the provider keeps it.
+fn resolve(url: &str) -> String {
+    let agent: ureq::Agent = ureq::Agent::config_builder().max_redirects(0).http_status_as_error(false)
+        .timeout_global(Some(Duration::from_secs(10))).build().into();
+    match agent.get(url).call() {
+        Ok(r) if r.status().is_redirection() => r.headers().get("location").and_then(|l| l.to_str().ok())
+            .map(|l| if l.starts_with("http") { l.to_string() } else { format!("{}{l}", crate::net::base()) }).unwrap_or_else(|| url.to_string()),
+        _ => url.to_string(),
+    }
+}
+
+/// A D3D11 device on Rune's GPU, safe to use from the decoder's and our threads at once.
+fn device() -> Result<(ID3D11Device, ID3D11DeviceContext), String> {
+    // Rune names its GPU once its first window is up; a file opened at launch waits for that, up to 5 s.
+    let mut luid = adapter_luid();
+    for _ in 0..100 { if luid.is_some() { break; } std::thread::sleep(Duration::from_millis(50)); luid = adapter_luid(); }
+    let (high, low) = luid.ok_or("the GPU isn't ready yet")?;
+    // SAFETY: plain DXGI/D3D11 creation calls with owned out-parameters.
+    unsafe {
+        let factory: IDXGIFactory4 = CreateDXGIFactory1().map_err(|e| e.message())?;
+        let adapter: IDXGIAdapter = factory.EnumAdapterByLuid(LUID { LowPart: low, HighPart: high }).map_err(|e| e.message())?;
+        let (mut device, mut context) = (None, None);
+        D3D11CreateDevice(&adapter, D3D_DRIVER_TYPE_UNKNOWN, HMODULE::default(), D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            Some(&[D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0]), D3D11_SDK_VERSION, Some(&mut device), None, Some(&mut context)).map_err(|e| e.message())?;
+        let (device, context) = (device.ok_or("no device")?, context.ok_or("no context")?);
+        let mt: ID3D11Multithread = context.cast().map_err(|e| e.message())?;
+        let _ = mt.SetMultithreadProtected(true);
+        Ok((device, context))
+    }
+}
+
+/// `JASKTV_PLAYLOG=1`: when each step of opening a file finished, in ms.
+fn log(t0: Instant, what: &str) {
+    if std::env::var_os("JASKTV_PLAYLOG").is_some() { eprintln!("jasktv play {:6} ms  {what}", t0.elapsed().as_millis()); }
+}
+
+fn start_playing(url: &str, start: f64, surface: NativeSurface, waker: Option<Waker>, quit: Arc<AtomicBool>, gain: Arc<AtomicU32>, prefs: crate::prefs::Prefs) -> Result<Arc<Shared>, String> {
+    let t0 = Instant::now();
+    let url = resolve(url);
+    if quit.load(Ordering::Acquire) { return Err("closed".into()); }
+    log(t0, "found the file");
+    let (device, context) = device()?;
+    log(t0, "made the D3D11 device");
+    let bridge = D3d11FrameBridge::new(&device)?;
+    let c_url = CString::new(url).map_err(|_| "bad URL")?;
+    let mut info = JpInfo::default();
+    let mut err = [0 as c_char; 256];
+    // SAFETY: valid pointers for the call; FFmpeg takes its own reference to the device.
+    let j = unsafe { jp_open(c_url.as_ptr(), start, device.as_raw(), cancelled, Arc::as_ptr(&quit).cast_mut().cast(), &mut info, err.as_mut_ptr(), 256) };
+    if j.is_null() { return Err(text(&err)); }
+    log(t0, "FFmpeg opened it");
+    // Choose before starting the demuxer so the first packets already match, without another seek.
+    let tracks = read_tracks(j);
+    let audio_tracks = tracks.iter().filter(|t| t.kind == 1);
+    let preferred = match prefs.audio_language {
+        1 => audio_tracks.clone().find(|t| t.english),
+        2 => audio_tracks.clone().find(|t| t.original).or_else(|| audio_tracks.clone().next()),
+        _ => None,
+    };
+    if let Some(track) = preferred { info.audio_stream = track.index; }
+    let english_audio = tracks.iter().any(|t| t.index == info.audio_stream && t.english);
+    let subtitle_track = tracks.iter().filter(|t| t.text_subtitle && t.english)
+        .filter(|_| prefs.subtitles == 1 || (prefs.subtitles == 2 && !english_audio))
+        .min_by_key(|t| t.forced).map_or(-1, |t| t.index);
+    unsafe { jp_select_subtitle(j, subtitle_track) };
+    let audio = (info.audio_stream >= 0).then(|| AudioOutput::open(AudioOutputSpec::new(SampleFormat::F32, 48_000, 2)
+        .buffer_duration(Duration::from_millis(400)).app_name("jaskTV"))).and_then(Result::ok);
+    if let Some(a) = &audio { a.pause(); }
+    let shared = Arc::new(Shared {
+        j, surface, audio, quit, gain, opened: t0, tracks, shown_frames: Default::default(), dropped_frames: Default::default(),
+        error: Mutex::new(None), waker,
+        clock: Mutex::new(Clock { serial: 0, shown: None, audio_track: info.audio_stream, subtitle_track,
+            audio_base: None, base_heard: 0, speed: 1.0, hold: start, wall: None, paused: false, ended: false, hdr: false, tags: (2, 2, 2, 0.0) }), info,
+    });
+    if shared.quit.load(Ordering::Acquire) { return Err("closed".into()); }
+    if shared.info.audio_stream >= 0 && shared.audio.is_none() { return Err("audio output unavailable".into()); }
+    match unsafe { jp_start(j, shared.info.audio_stream) } {
+        -1 => return Err("couldn't open the audio decoder".into()),
+        0 => return Err("couldn't start demuxer".into()),
+        _ => {}
+    }
+    let (sv, sa) = (shared.clone(), shared.clone());
+    std::thread::Builder::new().name("jasktv-video".into()).spawn(move || video_loop(&sv, bridge, context, device))
+        .map_err(|e| e.to_string())?;
+    std::thread::Builder::new().name("jasktv-audio".into()).spawn(move || audio_loop(&sa))
+        .map_err(|e| { shared.quit.store(true, Ordering::Release); e.to_string() })?;
+    Ok(shared)
+}
+
+/// Rune's colour description of a picture from FFmpeg's tags. Untagged pictures are read as SDR: BT.601 below 720
+/// lines, else BT.709.
+fn color(transfer: i32, primaries: i32, matrix: i32, height: i32) -> ColorInfo {
+    // AVCOL_TRC_SMPTE2084 16, ARIB_STD_B67 18; AVCOL_PRI_BT2020 9; AVCOL_SPC_BT2020_NCL 9 / CL 10; BT470BG 5, SMPTE170M 6.
+    let transfer = match transfer { 16 => Transfer::Pq, 18 => Transfer::Hlg, _ => Transfer::Srgb };
+    let matrix = match matrix { 9 | 10 => Matrix::Bt2020, 5 | 6 => Matrix::Bt601, 1 => Matrix::Bt709, _ if height < 720 => Matrix::Bt601, _ => Matrix::Bt709 };
+    let gamut = if primaries == 9 || matches!(transfer, Transfer::Pq | Transfer::Hlg) { rune::image::ColorGamut::Bt2020 } else { rune::image::ColorGamut::Srgb };
+    ColorInfo { matrix, transfer, gamut }
+}
+
+fn video_loop(s: &Shared, mut bridge: D3d11FrameBridge, context: ID3D11DeviceContext, _device: ID3D11Device) {
+    let mut said = None;
+    let mut pending: Option<JpVideo> = None;
+    let mut id = 0u64;
+    let release = |v: JpVideo| unsafe { jp_release_video(v.frame) };
+    while !s.quit.load(Ordering::Relaxed) {
+        if pending.is_none() {
+            let mut v: JpVideo = unsafe { std::mem::zeroed() };
+            // SAFETY: the player outlives this thread.
+            match unsafe { jp_next_video(s.j, &mut v, 20) } {
+                1 => pending = Some(v),
+                -1 => {
+                    let mut c = s.clock.lock().unwrap();
+                    if c.serial == v.serial && !c.ended {
+                        if c.shown != Some(c.serial) { drop(c); s.fail("no picture after seeking"); return; }
+                        c.ended = true;
+                        drop(c);
+                        s.wake();
+                    } else { drop(c); }
+                    std::thread::sleep(Duration::from_millis(20));
+                    continue;
+                }
+                -2 => {
+                    if v.serial != s.clock.lock().unwrap().serial { continue; }
+                    s.fail("the picture couldn't be decoded");
+                    return;
+                }
+                _ => continue,
+            }
+        }
+        let v = pending.take().unwrap();
+        let c = s.clock.lock().unwrap();
+        if v.serial != c.serial { release(v); continue; }
+        let first = c.shown != Some(v.serial);
+        if !first {
+            let delay = v.pts - s.position(&c);
+            if c.paused || delay > 0.003 {
+                let wait = if c.paused { 0.02 } else { delay.min(0.02) };
+                drop(c);
+                pending = Some(v);
+                std::thread::sleep(Duration::from_secs_f64(wait));
+                continue;
+            }
+            if delay < -0.06 { s.dropped_frames.fetch_add(1, Ordering::Relaxed); release(v); continue; }
+        }
+        drop(c);
+        // The cloned AVFrame owns this texture through the GPU copy.
+        let tex = unsafe { ID3D11Texture2D::from_raw_borrowed(&v.texture) };
+        let crop = [0, 0, (v.width as u32) & !1, (v.height as u32) & !1];
+        let frame = tex.map(|tex| bridge.import_slice_rect(&context, tex, v.slice as u32, crop));
+        let (pts, serial) = (v.pts, v.serial);
+        // The colour tags live on the pictures: many files leave the container's empty (an HDR10 MKV said
+        // "unspecified" there, and showed its raw PQ signal as SDR, grey and flat).
+        let color = color(v.transfer, v.primaries, v.matrix, v.height);
+        let (full, peak) = (v.full_range != 0, v.peak_nits);
+        if said != Some((color, full)) {
+            said = Some((color, full));
+            { let mut c = s.clock.lock().unwrap(); c.hdr = matches!(color.transfer, Transfer::Pq | Transfer::Hlg); c.tags = (v.transfer, v.primaries, v.matrix, peak); }
+            log(s.opened, &format!("colour: trc {} pri {} mtx {} full {full} peak {peak} -> {color:?}", v.transfer, v.primaries, v.matrix));
+        }
+        release(v);
+        if s.clock.lock().unwrap().serial != serial || s.quit.load(Ordering::Acquire) { continue; }
+        let Some(Ok(frame)) = frame else { s.fail("couldn't import the picture"); return };
+        id += 1;
+        s.shown_frames.fetch_add(1, Ordering::Relaxed);
+        // Never hand a picture to Rune while holding the clock: the UI reads the clock every frame, and a hand-off
+        // that waits on the UI thread would stop both (the player and the whole window froze).
+        if s.surface.push_shared({ let f = frame.with_color(color).with_full_range(full); if peak > 0.0 { f.with_hdr_peak_nits(peak) } else { f } }, id).is_err() {
+            s.fail("couldn't show the picture");
+            return;
+        }
+        if first {
+            {
+                let mut c = s.clock.lock().unwrap();
+                if c.serial != serial { continue; }
+                c.shown = Some(serial);
+                c.hold = pts;
+                if s.audio.is_none() && !c.paused { c.wall = Some(Instant::now()); }
+            }
+            log(s.opened, &format!("picture shown (seek {serial}, {pts:.2} s)"));
+            s.wake();
+        }
+    }
+    if let Some(p) = pending { release(p); }
+}
+
+fn audio_loop(s: &Shared) {
+    let Some(out) = &s.audio else { return };
+    while !s.quit.load(Ordering::Acquire) {
+        let (mut data, mut pts, mut serial) = (std::ptr::null::<f32>(), 0.0, 0);
+        // SAFETY: the player outlives this thread. Only this worker touches the sample buffer.
+        let n = unsafe { jp_next_audio(s.j, &mut data, &mut pts, &mut serial, 20) };
+        if n == -2 {
+            if serial != s.clock.lock().unwrap().serial { continue; }
+            s.fail("couldn't decode audio");
+            return;
+        }
+        if n == -1 {
+            // Continue on the wall clock when the sound ends before the picture.
+            let mut c = s.clock.lock().unwrap();
+            if serial == c.serial && c.shown == Some(serial) && !c.paused && c.wall.is_none()
+                && out.position().queued_frames() == 0 && out.accepted_frames() == out.heard_frames() {
+                c.hold = s.position(&c);
+                c.audio_base = None;
+                c.wall = Some(Instant::now());
+            }
+            drop(c);
+            std::thread::sleep(Duration::from_millis(20));
+            continue;
+        }
+        if n <= 0 { continue; }
+        let samples = unsafe { std::slice::from_raw_parts(data, n as usize * 2) };
+        let mut done = 0usize;
+        while done < n as usize && !s.quit.load(Ordering::Acquire) {
+            let mut c = s.clock.lock().unwrap();
+            if c.serial != serial || s.quit.load(Ordering::Acquire) { break; }
+            if c.shown == Some(serial) {
+                // Discard only sound preceding the actual landing picture, never the requested time.
+                if c.audio_base.is_none() {
+                    done = ((c.hold - pts) * 48_000.0 / c.speed).round().max(0.0) as usize;
+                    if done >= n as usize { break; }
+                    out.set_volume(f32::from_bits(s.gain.load(Ordering::Relaxed)));
+                    c.audio_base = Some(pts + done as f64 * c.speed / 48_000.0);
+                    c.base_heard = out.heard_frames();
+                }
+                match out.push_f32(&samples[done * 2..]) {
+                    Ok(k) if k > 0 => {
+                        done += k;
+                        if !c.paused && !out.is_playing() { out.play(); }
+                        continue;
+                    }
+                    Ok(_) | Err(rune::AudioPushError::Full) => {}
+                    Err(_) => { drop(c); s.fail("audio output failed"); return; }
+                }
+            }
+            drop(c);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+pub fn wall_time(seconds: f64) -> String {
+    let minutes = unsafe { jp_local_minutes(seconds.max(0.0) as c_int) };
+    if minutes < 0 { return String::new(); }
+    let hour = minutes / 60;
+    format!("{}:{:02} {}", (hour + 11) % 12 + 1, minutes % 60, if hour < 12 { "AM" } else { "PM" })
+}

@@ -26,5 +26,16 @@ fi
 # `tools/rune.sh tooling` builds with Rune's agent tooling (--snap, --window-script, --trace) as jasktv-rune-tooling.exe.
 features=""; name=jasktv-rune
 [ "${1:-}" = tooling ] && features="--features tooling" && name=jasktv-rune-tooling
+[ "${1:-}" = profile ] && features="--features frame-profile" && name=jasktv-rune-profile
 (cd /mnt/c && cmd.exe /c "cd /d $win_rune && %USERPROFILE%\.cargo\bin\cargo.exe build --release -p jasktv $features 2>&1") | grep -vE "^\s+Compiling|^\s+Checking" | tail -${TAIL:-60} || true
-cp "$rune/target/release/jasktv.exe" "/mnt/c/Users/jaska/jaskTV-build/$name.exe" 2>/dev/null && echo "copied to jaskTV-build/$name.exe"
+# A successful build closes the running copy, replaces it and opens the new one (RUNE_NO_RELAUNCH=1 to skip).
+if [ "$rune/target/release/jasktv.exe" -nt "/mnt/c/Users/jaska/jaskTV-build/$name.exe" ]; then
+  running=$(cd /mnt/c && powershell.exe -NoProfile -Command "if (Get-Process $name -ErrorAction SilentlyContinue) { Stop-Process -Name $name; Start-Sleep 1; 'yes' }" | tr -d '\r')
+  cp "$rune/target/release/jasktv.exe" "/mnt/c/Users/jaska/jaskTV-build/$name.exe" && echo "copied to jaskTV-build/$name.exe" || echo "NOT COPIED: jaskTV-build/$name.exe"
+  if [ -z "$RUNE_NO_RELAUNCH" ]; then
+    (cd /mnt/c && powershell.exe -NoProfile -Command "Start-Process 'C:\Users\jaska\jaskTV-build\$name.exe' -WorkingDirectory 'C:\Users\jaska\jaskTV-build'") && echo "relaunched $name"
+  fi
+fi
+# The player's FFmpeg DLLs (see clients/rune/build.rs) beside the exe.
+ff=/mnt/c/Users/jaska/jaskTV-build/ffmpeg/ffmpeg-n8.1-latest-win64-gpl-shared-8.1/bin
+for d in avformat-62 avcodec-62 avutil-60 swresample-6 avfilter-11 swscale-9; do cmp -s "$ff/$d.dll" "/mnt/c/Users/jaska/jaskTV-build/$d.dll" || cp "$ff/$d.dll" /mnt/c/Users/jaska/jaskTV-build/; done

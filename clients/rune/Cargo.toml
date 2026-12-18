@@ -18,6 +18,8 @@ path = "src/main.rs"
 [features]
 # Rune's agent tooling (--snap, --window-script, --trace …) in a release build, for checking and measuring.
 tooling = ["rune/tooling"]
+# Per-frame stage timings (RUNE_FRAME_LOG=FILE), for chasing frame pacing.
+frame-profile = ["rune/frame-profile"]
 
 [dependencies]
 rune = { workspace = true, default-features = true }
@@ -28,6 +30,14 @@ image = { workspace = true, features = ["jpeg", "png", "webp"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 ureq = { version = "3", default-features = false }
+
+# The player's engine on Windows: FFmpeg (native/jp.c, built by build.rs) decoding into a D3D11 device of our own.
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_System_LibraryLoader", "Win32_UI_WindowsAndMessaging"] }
+
+[build-dependencies]
+cc = "1"
+winresource = "=0.1.34"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen = { workspace = true }

@@ -38,7 +38,10 @@ mod pool {
     use std::sync::{Mutex, OnceLock};
     type Job = Box<dyn FnOnce() + Send>;
     static JOBS: OnceLock<Mutex<Sender<Job>>> = OnceLock::new();
-    static IMAGES: OnceLock<Mutex<Sender<Job>>> = OnceLock::new();
+    // New foreground requests take the front. Scroll-ahead work waits at the back.
+    type Images = std::collections::VecDeque<(String, bool, Job)>;
+    static IMAGES: Mutex<Images> = Mutex::new(Images::new());
+    static READY: std::sync::Condvar = std::sync::Condvar::new();
 
     fn start(threads: usize) -> Mutex<Sender<Job>> {
         let (tx, rx) = channel::<Job>();
@@ -54,7 +57,33 @@ mod pool {
     }
     /// API requests: few, small, never queued behind images.
     pub fn api(job: Job) { let _ = JOBS.get_or_init(|| start(4)).lock().unwrap().send(job); }
-    pub fn image(job: Job) { let _ = IMAGES.get_or_init(|| start(8)).lock().unwrap().send(job); }
+
+    pub fn image(url: String, ahead: bool, job: Job) {
+        static START: std::sync::Once = std::sync::Once::new();
+        START.call_once(|| {
+            for _ in 0..8 {
+                std::thread::spawn(|| loop {
+                    let job = {
+                        let mut q = IMAGES.lock().unwrap();
+                        while q.is_empty() { q = READY.wait(q).unwrap(); }
+                        q.pop_front().unwrap().2
+                    };
+                    job();
+                });
+            }
+        });
+        let mut q = IMAGES.lock().unwrap();
+        if ahead { q.push_back((url, true, job)); } else { q.push_front((url, false, job)); }
+        READY.notify_one();
+    }
+
+    pub fn promote(url: &str) {
+        let mut q = IMAGES.lock().unwrap();
+        if let Some(i) = q.iter().position(|(key, ahead, _)| *ahead && key == url) {
+            let (key, _, job) = q.remove(i).unwrap();
+            q.push_front((key, false, job));
+        }
+    }
 
     pub fn agent() -> &'static ureq::Agent {
         static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
@@ -90,10 +119,29 @@ pub fn post(path: &str, body: String) {
     wasm_bindgen_futures::spawn_local(async move { let _ = web::fetch_bytes(&target, Some(body)).await; });
 }
 
+/// POSTs a JSON body to `path` and hands the JSON answer to `apply` (Err when it fails or answers an error).
+pub fn post_then(handle: &AppHandle<State>, path: &str, body: String,
+    apply: impl FnOnce(&mut State, Result<serde_json::Value, String>, &mut Tx) + Send + 'static) {
+    let target = url(path);
+    let handle = handle.clone();
+    #[cfg(not(target_arch = "wasm32"))]
+    pool::api(Box::new(move || {
+        let result = pool::agent().post(&target).header("Content-Type", "text/plain").send(body.as_bytes()).map_err(|e| e.to_string())
+            .and_then(|mut r| r.body_mut().read_to_vec().map_err(|e| e.to_string()))
+            .and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string()));
+        handle.update(move |s, tx| apply(s, result, tx));
+    }));
+    #[cfg(target_arch = "wasm32")]
+    wasm_bindgen_futures::spawn_local(async move {
+        let result = web::fetch_bytes(&target, Some(body)).await.and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string()));
+        handle.update(move |s, tx| apply(s, result, tx));
+    });
+}
+
 /// Any bytes from the server (natively on the image threads; in the browser with fetch).
 pub fn bytes(handle: &AppHandle<State>, target: String, apply: impl FnOnce(&mut State, Option<Vec<u8>>) + Send + 'static) {
     #[cfg(not(target_arch = "wasm32"))]
-    image_bytes(handle, target, apply);
+    image_bytes(handle, target, false, apply);
     #[cfg(target_arch = "wasm32")]
     {
         let handle = handle.clone();
@@ -106,13 +154,35 @@ pub fn bytes(handle: &AppHandle<State>, target: String, apply: impl FnOnce(&mut 
 
 /// Image bytes (natively; the browser loads images itself through `ImageCache::url`).
 #[cfg(not(target_arch = "wasm32"))]
-pub fn image_bytes(handle: &AppHandle<State>, target: String, apply: impl FnOnce(&mut State, Option<Vec<u8>>) + Send + 'static) {
+pub fn image_bytes(handle: &AppHandle<State>, target: String, ahead: bool, apply: impl FnOnce(&mut State, Option<Vec<u8>>) + Send + 'static) {
     let handle = handle.clone();
-    pool::image(Box::new(move || {
+    pool::image(target.clone(), ahead, Box::new(move || {
         let bytes = pool::agent().get(&target).call().ok()
             .and_then(|mut r| r.body_mut().with_config().limit(16 << 20).read_to_vec().ok());
-        handle.update(move |s, _| apply(s, bytes));
+        arrived(&handle, Box::new(move |s: &mut State| apply(s, bytes)));
     }));
+}
+
+/// Images that arrived and wait to be applied together. Each one waking the window on its own drew an extra frame
+/// out of step with the display (about 20 a second while flinging past new rows), and each of those made the next
+/// refresh miss; applied in batches at most every 50 ms, a fling stays on the display's clock.
+#[cfg(not(target_arch = "wasm32"))]
+type Arrival = Box<dyn FnOnce(&mut State) + Send>;
+#[cfg(not(target_arch = "wasm32"))]
+static ARRIVED: std::sync::Mutex<Vec<Arrival>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(not(target_arch = "wasm32"))]
+fn arrived(handle: &AppHandle<State>, apply: Arrival) {
+    let first = { let mut q = ARRIVED.lock().unwrap(); q.push(apply); q.len() == 1 };
+    if !first { return; }
+    // The first of a batch waits out the window, then applies everything that came meanwhile in one update.
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    let handle = handle.clone();
+    handle.update(move |s, tx| {
+        tx.animated();
+        let batch = std::mem::take(&mut *ARRIVED.lock().unwrap());
+        for apply in batch { apply(s); }
+    });
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -133,3 +203,6 @@ mod web {
         Ok(js_sys::Uint8Array::new(&buf).to_vec())
     }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+pub use pool::promote;
