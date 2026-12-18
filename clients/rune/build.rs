@@ -1,8 +1,20 @@
 // Builds native/jp.c (the player's FFmpeg engine) for Windows against FFmpeg's shared build: headers and import
 // libraries from FFMPEG_DIR (default: the build in C:\Users\jaska\jaskTV-build\ffmpeg). The DLLs ship beside the exe.
+//
+// With DECKARD_FFMPEG_DIR set (a Deckard FFmpeg build: include\, imports\ or lib\, bin\; see tools/deckard-ffmpeg.ps1)
+// it also builds, into the target folder beside jasktv.exe:
+// - jasktv-jp-deckard.dll: the same jp.c against Deckard's FFmpeg, which the app loads with JASKTV_FFMPEG=deckard;
+// - jasktv-jp-stock.dll: jp.c against the stock FFmpeg again, so jpbench can load either engine the same way;
+// - jpbench.exe (native/jpbench.c): times opening and decoding one file with each engine.
+use std::path::{Path, PathBuf};
+
+const FFMPEG_LIBS: [&str; 5] = ["avformat", "avcodec", "avutil", "swresample", "avfilter"];
+
 fn main() {
     println!("cargo:rerun-if-changed=native/jp.c");
+    println!("cargo:rerun-if-changed=native/jpbench.c");
     println!("cargo:rerun-if-env-changed=FFMPEG_DIR");
+    println!("cargo:rerun-if-env-changed=DECKARD_FFMPEG_DIR");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") { return; }
     println!("cargo:rerun-if-changed=assets/jasktv.ico");
     winresource::WindowsResource::new().set_icon("assets/jasktv.ico")
@@ -10,5 +22,40 @@ fn main() {
     let dir = std::env::var("FFMPEG_DIR").unwrap_or_else(|_| r"C:\Users\jaska\jaskTV-build\ffmpeg\ffmpeg-n8.1-latest-win64-gpl-shared-8.1".into());
     cc::Build::new().file("native/jp.c").include(format!(r"{dir}\include")).opt_level(2).warnings(false).compile("jp");
     println!(r"cargo:rustc-link-search=native={dir}\lib");
-    for lib in ["avformat", "avcodec", "avutil", "swresample", "avfilter", "d3d11"] { println!("cargo:rustc-link-lib={lib}"); }
+    for lib in FFMPEG_LIBS.iter().chain(&["d3d11"]) { println!("cargo:rustc-link-lib={lib}"); }
+
+    if let Ok(deckard) = std::env::var("DECKARD_FFMPEG_DIR") {
+        // OUT_DIR is target\<profile>\build\jasktv-<hash>\out; the exe goes in target\<profile>.
+        let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
+        let target = out.ancestors().nth(3).expect("target folder").to_path_buf();
+        build("jasktv-jp-deckard", &["native/jp.c"], Some(&deckard), true, &out, &target);
+        build("jasktv-jp-stock", &["native/jp.c"], Some(&dir), true, &out, &target);
+        build("jpbench", &["native/jpbench.c"], None, false, &out, &target);
+    }
+}
+
+/// Compiles `files` into `<target>\<name>.dll` (an engine, linked to the FFmpeg in `ffmpeg`) or `<name>.exe`.
+fn build(name: &str, files: &[&str], ffmpeg: Option<&str>, dll: bool, out: &Path, target: &Path) {
+    let tool = cc::Build::new().opt_level(2).get_compiler();
+    let file = target.join(format!("{name}.{}", if dll { "dll" } else { "exe" }));
+    // Deckard's MSVC build puts its import libraries in imports\, BtbN's in lib\.
+    let libs = ffmpeg.map(|d| { let i = Path::new(d).join("imports"); if i.is_dir() { i } else { Path::new(d).join("lib") } });
+    let include = ffmpeg.map(|d| Path::new(d).join("include"));
+    let mut cmd = tool.to_command();
+    if tool.is_like_msvc() {
+        if dll { cmd.arg("/LD"); }
+        if let Some(i) = &include { cmd.arg(format!("/I{}", i.display())); }
+        cmd.args(files).arg(format!("/Fe{}", file.display())).arg(format!("/Fo{}\\", out.display())).arg("/link");
+        if dll { cmd.arg(format!("/IMPLIB:{}", out.join(format!("{name}.lib")).display())); }
+        if let Some(l) = &libs { cmd.arg(format!("/LIBPATH:{}", l.display())); for lib in FFMPEG_LIBS { cmd.arg(format!("{lib}.lib")); } }
+        cmd.args(["d3d11.lib", "user32.lib"]);
+    } else {
+        if dll { cmd.arg("-shared"); }
+        if let Some(i) = &include { cmd.arg(format!("-I{}", i.display())); }
+        cmd.args(files).arg("-o").arg(&file);
+        if let Some(l) = &libs { cmd.arg(format!("-L{}", l.display())); for lib in FFMPEG_LIBS { cmd.arg(format!("-l{lib}")); } }
+        cmd.args(["-ld3d11", "-luser32"]);
+    }
+    let status = cmd.status().unwrap_or_else(|e| panic!("run the C compiler for {name}: {e}"));
+    assert!(status.success(), "building {} failed ({status})", file.display());
 }

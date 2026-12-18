@@ -36,7 +36,16 @@ fi
 features=""; name=jasktv-rune
 [ "${1:-}" = tooling ] && features="--features tooling" && name=jasktv-rune-tooling
 [ "${1:-}" = profile ] && features="--features frame-profile" && name=jasktv-rune-profile
-(cd /mnt/c && cmd.exe /c "cd /d $win_rune && %USERPROFILE%\.cargo\bin\cargo.exe build --release -p jasktv $features 2>&1") | grep -vE "^\s+Compiling|^\s+Checking" | tail -${TAIL:-60} || true
+# `DECKARD=1 tools/rune.sh` also builds the player's second engine on Deckard's FFmpeg fork (built once with
+# tools/deckard-ffmpeg.ps1), and jpbench.exe, which times both engines on one file. The app still starts on the stock
+# FFmpeg; JASKTV_FFMPEG=deckard switches it.
+deckard_win='C:\Users\jaska\jaskTV-build\ffmpeg\deckard-9.1-p9.2'; deckard=/mnt/c/Users/jaska/jaskTV-build/ffmpeg/deckard-9.1-p9.2
+deckard_env=""
+if [ -n "${DECKARD:-}" ]; then
+  [ -f "$deckard/bin/avcodec-63.dll" ] || { echo "No Deckard FFmpeg in $deckard: run tools\\deckard-ffmpeg.ps1 on Windows first."; exit 1; }
+  deckard_env="set DECKARD_FFMPEG_DIR=$deckard_win&& "
+fi
+(cd /mnt/c && cmd.exe /c "cd /d $win_rune && $deckard_env%USERPROFILE%\.cargo\bin\cargo.exe build --release -p jasktv $features 2>&1") | grep -vE "^\s+Compiling|^\s+Checking" | tail -${TAIL:-60} || true
 # A successful build closes the running copy, replaces it and opens the new one (RUNE_NO_RELAUNCH=1 to skip).
 if [ "$rune/target/release/jasktv.exe" -nt "/mnt/c/Users/jaska/jaskTV-build/$name.exe" ]; then
   running=$(cd /mnt/c && powershell.exe -NoProfile -Command "if (Get-Process $name -ErrorAction SilentlyContinue) { Stop-Process -Name $name; Start-Sleep 1; 'yes' }" | tr -d '\r')
@@ -48,3 +57,12 @@ fi
 # The player's FFmpeg DLLs (see clients/rune/build.rs) beside the exe.
 ff=/mnt/c/Users/jaska/jaskTV-build/ffmpeg/ffmpeg-n8.1-latest-win64-gpl-shared-8.1/bin
 for d in avformat-62 avcodec-62 avutil-60 swresample-6 avfilter-11 swscale-9; do cmp -s "$ff/$d.dll" "/mnt/c/Users/jaska/jaskTV-build/$d.dll" || cp "$ff/$d.dll" /mnt/c/Users/jaska/jaskTV-build/; done
+# Deckard's engine, its FFmpeg DLLs (other names than the stock ones: avcodec-63 …), jpbench and Deckard's licence.
+if [ -n "${DECKARD:-}" ]; then
+  out=/mnt/c/Users/jaska/jaskTV-build
+  for f in "$rune"/target/release/jasktv-jp-deckard.dll "$rune"/target/release/jasktv-jp-stock.dll "$rune"/target/release/jpbench.exe "$deckard"/bin/*.dll; do
+    cmp -s "$f" "$out/$(basename "$f")" || cp "$f" "$out/"
+  done
+  cp "$deckard/COPYING.LGPLv2.1" "$out/deckard-ffmpeg-COPYING.LGPLv2.1.txt"; cp "$deckard/SOURCE.txt" "$out/deckard-ffmpeg-SOURCE.txt"
+  echo "Deckard engine ready: set JASKTV_FFMPEG=deckard to play on it; jaskTV-build\\jpbench.exe FILE compares both."
+fi

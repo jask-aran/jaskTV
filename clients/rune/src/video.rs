@@ -7,6 +7,7 @@
 //! three pictures ahead of the presenting one, which hands each to Rune as it falls due.
 
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::os::windows::ffi::OsStrExt;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -81,23 +82,73 @@ struct Cue {
     text: [c_char; 2048],
 }
 
-unsafe extern "C" {
-    fn jp_open(url: *const c_char, at: f64, device: *mut c_void, cancel: extern "C" fn(*mut c_void) -> c_int, token: *mut c_void, info: *mut JpInfo, err: *mut c_char, errlen: c_int) -> *mut c_void;
-    fn jp_next_video(j: *mut c_void, out: *mut JpVideo, ms: c_int) -> c_int;
-    fn jp_release_video(frame: *mut c_void);
-    fn jp_copy_planes(frame: *mut c_void, y: *mut u8, uv: *mut u8, width: c_int, height: c_int, wide: c_int) -> c_int;
-    fn jp_decoder(j: *mut c_void, threads: *mut c_int) -> c_int;
-    fn jp_behind(j: *mut c_void, on: c_int);
-    fn jp_next_audio(j: *mut c_void, data: *mut *const f32, pts: *mut f64, serial: *mut c_int, ms: c_int) -> c_int;
-    fn jp_select_subtitle(j: *mut c_void, index: c_int);
-    fn jp_subtitle_at(j: *mut c_void, at: f64, out: *mut Cue) -> c_int;
-    fn jp_start(j: *mut c_void, audio: c_int) -> c_int;
-    fn jp_seek(j: *mut c_void, seconds: f64, forward: c_int, audio: c_int) -> c_int;
-    fn jp_tracks(j: *mut c_void, out: *mut JpTrack, max: c_int) -> c_int;
-    fn jp_close(j: *mut c_void);
-    fn jp_set_speed(j: *mut c_void, speed: f64);
-    fn jp_stats(j: *mut c_void, bytes: *mut i64, read_to: *mut f64, fps: *mut f64);
-    fn jp_local_minutes(seconds: c_int) -> c_int;
+// The engine's C functions. By default they are jp.c built into this exe against the stock FFmpeg DLLs. With
+// JASKTV_FFMPEG=deckard they come from jasktv-jp-deckard.dll beside the exe instead: the same jp.c built against
+// Deckard's FFmpeg fork (built by build.rs when DECKARD_FFMPEG_DIR is set; see tools/deckard-ffmpeg.ps1). The two
+// FFmpeg versions have different DLL names (avcodec-62 and avcodec-63 …), so both sets sit beside the exe.
+macro_rules! engine {
+    ($($name:ident($($arg:ident: $ty:ty),*) $(-> $ret:ty)?;)*) => {
+        mod stock {
+            use super::*;
+            unsafe extern "C" { $(pub fn $name($($arg: $ty),*) $(-> $ret)?;)* }
+        }
+        struct Engine {
+            /// Why the engine asked for (JASKTV_FFMPEG) isn't the one running, for the stats.
+            note: Option<String>,
+            $($name: unsafe extern "C" fn($($ty),*) $(-> $ret)?,)*
+        }
+        impl Engine {
+            fn stock(note: Option<String>) -> Engine { Engine { note, $($name: stock::$name,)* } }
+            /// SAFETY: `lib` must be a loaded jp.c engine DLL, whose exports have exactly these signatures.
+            unsafe fn from(lib: windows::Win32::Foundation::HMODULE) -> Result<Engine, &'static str> {
+                use windows::Win32::System::LibraryLoader::GetProcAddress;
+                $(let $name = unsafe { GetProcAddress(lib, windows::core::PCSTR(concat!(stringify!($name), "\0").as_ptr())) }
+                    .ok_or(stringify!($name))?;)*
+                // SAFETY: each export is the jp.c function of that name (caller's contract).
+                Ok(Engine { note: None, $($name: unsafe { std::mem::transmute::<unsafe extern "system" fn() -> isize, unsafe extern "C" fn($($ty),*) $(-> $ret)?>($name) },)* })
+            }
+        }
+        $(#[allow(clippy::too_many_arguments)]
+        unsafe fn $name($($arg: $ty),*) $(-> $ret)? { unsafe { (engine().$name)($($arg),*) } })*
+    };
+}
+
+engine! {
+    jp_open(url: *const c_char, at: f64, device: *mut c_void, cancel: extern "C" fn(*mut c_void) -> c_int, token: *mut c_void, info: *mut JpInfo, err: *mut c_char, errlen: c_int) -> *mut c_void;
+    jp_next_video(j: *mut c_void, out: *mut JpVideo, ms: c_int) -> c_int;
+    jp_release_video(frame: *mut c_void);
+    jp_copy_planes(frame: *mut c_void, y: *mut u8, uv: *mut u8, width: c_int, height: c_int, wide: c_int) -> c_int;
+    jp_decoder(j: *mut c_void, threads: *mut c_int) -> c_int;
+    jp_behind(j: *mut c_void, on: c_int);
+    jp_next_audio(j: *mut c_void, data: *mut *const f32, pts: *mut f64, serial: *mut c_int, ms: c_int) -> c_int;
+    jp_select_subtitle(j: *mut c_void, index: c_int);
+    jp_subtitle_at(j: *mut c_void, at: f64, out: *mut Cue) -> c_int;
+    jp_start(j: *mut c_void, audio: c_int) -> c_int;
+    jp_seek(j: *mut c_void, seconds: f64, forward: c_int, audio: c_int) -> c_int;
+    jp_tracks(j: *mut c_void, out: *mut JpTrack, max: c_int) -> c_int;
+    jp_close(j: *mut c_void);
+    jp_set_speed(j: *mut c_void, speed: f64);
+    jp_stats(j: *mut c_void, bytes: *mut i64, read_to: *mut f64, fps: *mut f64);
+    jp_ffmpeg_version() -> *const c_char;
+    jp_local_minutes(seconds: c_int) -> c_int;
+}
+
+/// The engine for this run, picked once from JASKTV_FFMPEG (stock unless it says deckard). A Deckard engine that
+/// won't load falls back to stock, and the stats say why.
+fn engine() -> &'static Engine {
+    static ENGINE: std::sync::OnceLock<Engine> = std::sync::OnceLock::new();
+    ENGINE.get_or_init(|| {
+        if !std::env::var("JASKTV_FFMPEG").is_ok_and(|v| v.eq_ignore_ascii_case("deckard")) { return Engine::stock(None); }
+        let Some(path) = std::env::current_exe().ok().and_then(|e| Some(e.parent()?.join("jasktv-jp-deckard.dll"))) else {
+            return Engine::stock(Some("no exe folder".into()));
+        };
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY: a NUL-terminated path; the DLL is ours (build.rs), and stays loaded for the life of the process.
+        match unsafe { windows::Win32::System::LibraryLoader::LoadLibraryW(windows::core::PCWSTR(wide.as_ptr())) } {
+            Ok(lib) => unsafe { Engine::from(lib) }.unwrap_or_else(|missing| Engine::stock(Some(format!("jasktv-jp-deckard.dll has no {missing}")))),
+            Err(e) => Engine::stock(Some(format!("jasktv-jp-deckard.dll didn't load: {e}"))),
+        }
+    })
 }
 
 fn text(chars: &[c_char]) -> String {
@@ -345,6 +396,9 @@ impl Video {
             _ => "FFmpeg".to_string(),
         };
         out.push(("Decoder", decoder));
+        // SAFETY: av_version_info's string is static.
+        let version = unsafe { CStr::from_ptr(jp_ffmpeg_version()) }.to_string_lossy().into_owned();
+        out.push(("FFmpeg", match &engine().note { Some(why) => format!("{version} (asked for Deckard: {why})"), None => version }));
         out
     }
 

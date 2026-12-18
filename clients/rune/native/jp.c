@@ -1303,6 +1303,9 @@ __declspec(dllexport) int jp_tracks(Jp *j, JpTrack *out, int max) {
 }
 
 // Local time at a playback offset, including any daylight saving transition.
+// The FFmpeg build this engine runs on (e.g. "n8.1" or "9.1-deckard"), for the player's stats.
+__declspec(dllexport) const char *jp_ffmpeg_version(void) { return av_version_info(); }
+
 __declspec(dllexport) int jp_local_minutes(int seconds) {
     time_t when = time(NULL) + seconds;
     struct tm local;
