@@ -1161,7 +1161,7 @@ fn player_circle(i: &'static rune::Icon, help: &str, size: f32) -> El {
 fn player(s: &State, p: &Play, w: f32, h: f32) -> El {
     let (t, dur) = (p.time(), p.duration);
     let playing = p.playing();
-    let shown = p.controls_shown(s.clock);
+    let shown = p.controls_shown(s.clock, playing);
     let fit = if p.fill { SurfaceFit::Fill } else { SurfaceFit::Fit };
     let mut root = el().key("player").w_full().h_full().fill(Color::BLACK)
         .on_pointer_move(|s: &mut State, _| { if let Some(p) = &mut s.play { p.shown_until = s.clock + 3.0; } });

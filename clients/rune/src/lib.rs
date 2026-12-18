@@ -119,8 +119,8 @@ impl Play {
         self.offset + self.player.as_ref().map(|p| p.time()).unwrap_or(0.0)
     }
     /// The controls show while paused, for 3 s after the pointer moves, and while scrubbing or a menu is open.
-    pub fn controls_shown(&self, clock: f64) -> bool {
-        !self.playing() || clock < self.shown_until || self.scrub.is_some() || self.panels_open()
+    pub fn controls_shown(&self, clock: f64, playing: bool) -> bool {
+        !playing || clock < self.shown_until || self.scrub.is_some() || self.panels_open()
     }
 
     pub fn playing(&self) -> bool {
@@ -629,7 +629,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         }
     }
     if let Some(p) = &mut s.play {
-        let shown = p.controls_shown(now);
+        let shown = p.controls_shown(now, p.playing());
         if shown != p.was_shown { p.was_shown = shown; tx.animated(); }
     }
     if s.play.is_some() {

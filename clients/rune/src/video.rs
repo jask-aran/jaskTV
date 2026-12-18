@@ -137,7 +137,7 @@ struct Shared {
     error: Mutex<Option<String>>,
     waker: Option<Waker>,
     info: JpInfo,
-    tracks: Vec<Track>,
+    tracks: Arc<[Track]>,
     /// Pictures shown, and pictures dropped for arriving late.
     shown_frames: std::sync::atomic::AtomicU64,
     dropped_frames: std::sync::atomic::AtomicU64,
@@ -338,7 +338,7 @@ impl Video {
         if let Some(a) = self.get().and_then(|s| s.audio.clone()) { a.set_volume(v); }
     }
 
-    pub fn tracks(&self) -> Vec<Track> { self.get().map(|s| s.tracks.clone()).unwrap_or_default() }
+    pub fn tracks(&self) -> Arc<[Track]> { self.get().map(|s| s.tracks.clone()).unwrap_or_default() }
 
     pub fn select_subtitle(&self, index: i32) {
         let Some(s) = self.get() else { return };
@@ -468,7 +468,7 @@ fn start_playing(url: &str, start: f64, surface: NativeSurface, waker: Option<Wa
         .buffer_duration(Duration::from_millis(400)).app_name("jaskTV"))).and_then(Result::ok);
     if let Some(a) = &audio { a.pause(); }
     let shared = Arc::new(Shared {
-        j, surface, audio, quit, gain, opened: t0, tracks, shown_frames: Default::default(), dropped_frames: Default::default(),
+        j, surface, audio, quit, gain, opened: t0, tracks: tracks.into(), shown_frames: Default::default(), dropped_frames: Default::default(),
         error: Mutex::new(None), waker,
         clock: Mutex::new(Clock { serial: 0, shown: None, audio_track: info.audio_stream, subtitle_track,
             audio_base: None, base_heard: 0, speed: 1.0, hold: start, wall: None, paused: false, ended: false, hdr: false, tags: (2, 2, 2, 0.0) }), info,
