@@ -10,6 +10,7 @@
 
 mod api;
 mod deltas;
+mod flight;
 mod images;
 mod library;
 mod media;
@@ -116,7 +117,7 @@ fn fail(message: &str) -> ! {
     std::process::exit(1)
 }
 
-struct Core { account_panel: String, shared: Arc<shared::Shared>, guides: Arc<guides::Guides>, status_now: std::sync::atomic::AtomicBool, search: Search, link: Arc<Link>, provider: Arc<provider::Provider>, matcher: Arc<matcher::Matcher>, services: Arc<services::Services>, lan: Arc<lanpeer::LanPeer>, images: Arc<images::Images>, meta: meta::Meta, library: Option<Arc<library::Library>>, media: Option<Arc<media::Media>>, api: Arc<api::Api> }
+struct Core { account_panel: String, shared: Arc<shared::Shared>, guides: Arc<guides::Guides>, status_now: std::sync::atomic::AtomicBool, search: Search, link: Arc<Link>, provider: Arc<provider::Provider>, matcher: Arc<matcher::Matcher>, services: Arc<services::Services>, lan: Arc<lanpeer::LanPeer>, images: Arc<images::Images>, meta: Arc<meta::Meta>, library: Option<Arc<library::Library>>, media: Option<Arc<media::Media>>, api: Arc<api::Api> }
 
 /// Windows hands a program's open handles to the programs it starts. Core's output is usually core.log, and services
 /// started with it kept the file open after core stopped, so the next core couldn't write it and failed to start.
@@ -251,9 +252,14 @@ fn main() {
     if let Some(l) = &library { eprintln!("  library: {}", l.dir().display()); }
     let media = library.as_ref().map(|l| Arc::new(media::Media::new(l.dir())));
     let account_panel = if cfg.account_server.is_empty() { String::new() } else { format!("{}/panel/", cfg.account_server.trim_end_matches('/')) };
-    let core = Arc::new(Core { account_panel, shared, guides, status_now: std::sync::atomic::AtomicBool::new(false), search: Search::new(cfg, services.clone()), link, provider, matcher, services, lan, images, meta: meta::Meta::new(base_dir().join("cache").join("meta")), library, media, api: api::Api::new(base_dir().join("cache").join("api")) });
+    let core = Arc::new(Core { account_panel, shared, guides, status_now: std::sync::atomic::AtomicBool::new(false), search: Search::new(cfg, services.clone()), link, provider, matcher, services, lan, images, meta: Arc::new(meta::Meta::new(base_dir().join("cache").join("meta"))), library, media, api: api::Api::new(base_dir().join("cache").join("api")) });
     { let core = core.clone(); std::thread::spawn(move || core.api.clone().run(core)); }
-    if let Some(l) = core.library.clone() { std::thread::spawn(move || l.run()); }
+    if let Some(l) = core.library.clone() {
+        // A finished download is scanned in at once, so it's one of your files on every device.
+        let weak = Arc::downgrade(&core);
+        *l.on_done.lock().unwrap() = Some(Box::new(move || if let Some(c) = weak.upgrade() { std::thread::spawn(move || c.scan_media()); }));
+        std::thread::spawn(move || l.run());
+    }
     // Your own media: scanned at start and every half hour (new files appear on their own).
     { let core = core.clone(); std::thread::spawn(move || loop { core.scan_media(); std::thread::sleep(Duration::from_secs(1800)); }); }
     // Core's status as an account record ("cst", under core's id), for the control panel: it reads it even when core
@@ -328,6 +334,7 @@ impl Core {
             ([""], _) if authorised || local => html(self.shell("overview", query.get("note").map(String::as_str).unwrap_or(""), &self.overview_page())),
             ([""], _) => html(self.setup_page()),
             (["health"], _) => json_response(self.health(authorised)),
+            (["api", "matching"], _) if authorised || local => json_response(self.matcher.status()),
             (["admin", rest @ ..], _) if authorised || local => {
                 let rest: Vec<&str> = rest.to_vec();
                 if *request.method() == tiny_http::Method::Post {
@@ -381,6 +388,10 @@ impl Core {
             (["api", "stream"], _) if authorised || local => {
                 let start: f64 = query.get("t").and_then(|t| t.parse().ok()).unwrap_or(0.0);
                 self.api.stream(self, request, query.get("k").map(String::as_str).unwrap_or(""), start);
+                return;
+            }
+            (["api", "direct"], _) if authorised || local => {
+                self.api.direct(self, request, query.get("k").map(String::as_str).unwrap_or(""));
                 return;
             }
             (["api", rest @ ..], _) if authorised || local => {
@@ -572,6 +583,7 @@ impl Core {
         let Some(m) = &self.media else { return };
         let key = self.tmdb_key();
         m.scan(&|path: &str, q: &str| self.meta.tmdb(path, q, &key).and_then(|b| serde_json::from_slice(&b).ok()));
+        self.api.warm_library();
     }
 
     /// A form on the server's page: add or remove a folder, scan, set or clear a match. Returns what to tell you.
@@ -606,9 +618,10 @@ impl Core {
 
     fn spawn_scan(&self) {
         let (Some(m), key) = (self.media.clone(), self.tmdb_key()) else { return };
+        let (api, meta) = (self.api.clone(), self.meta.clone());
         std::thread::spawn(move || {
-            let meta = meta::Meta::new(base_dir().join("cache").join("meta"));
             m.scan(&|p: &str, q: &str| meta.tmdb(p, q, &key).and_then(|b| serde_json::from_slice(&b).ok()));
+            api.warm_library();
         });
     }
 
@@ -667,8 +680,7 @@ impl Core {
             }
         }
         let m = &h["matching"];
-        let (fm, fc, sc) = (m["films_matched"].as_i64().unwrap_or(0), m["films_checked"].as_i64().unwrap_or(0), m["shows_checked"].as_i64().unwrap_or(0));
-        let pct = if fc > 0 { 100 * fm / fc } else { 0 };
+        use jasktv_engine::matching::{CheckProgress, MatchResults};
         let builder = h["shared"]["builder"]["name"].as_str().map(|n| format!("<div class=sub style=margin-top:8px>{} builds the account's TMDB match table; every other server and device copies it.</div>", e(n))).unwrap_or_default();
         let svc = |name: &str, k: &str, detail: String| { let v = &h["services"][k]; format!("<div class=row><span><span class=\"dot {}\"></span>&nbsp; {name} <span class=muted>{}</span></span><span class=v>{detail}</span></div>", if v["running"] == true { "ok" } else { "bad" }, e(v["version"].as_str().unwrap_or(""))) };
         let sites: Vec<String> = self.services.prowlarr_indexers().iter().filter(|i| i["enabled"] != false).filter_map(|i| i["name"].as_str().map(String::from)).collect();
@@ -696,7 +708,27 @@ impl Core {
         out += &format!("<div class=card style=margin-top:14px><h3><span class=\"dot ok\"></span>{} <span class=sub style=font-weight:400>v{} · {}</span></h3><div class=chips>{addrs}</div><div class=cols><div>",
             e(&link::device_name()), env!("CARGO_PKG_VERSION"), if update::staged_version().is_some() { "<form method=post action=admin/update style=display:inline><button class=ghost>Update ready · install</button></form>" } else { "up to date" });
         out += &if lists.is_empty() { "<div class=sub style=margin-top:12px>No provider lists yet: add a playlist on a device.</div>".to_string() } else { format!("<table><tr><th>Lists it keeps for devices</th><th class=n>Items</th><th class=n>Fetched</th></tr>{lists}</table>") };
-        if fc > 0 { out += &format!("<div class=row style=margin-top:6px><span>TMDB matching</span><span class=v>{} of {} movies · {} TV shows</span></div><div class=bar><i style=width:{pct}%></i></div>", num(fm), num(fc), num(sc)); }
+        for (label, part, scan, checked_key, matched_key) in [
+            ("Film", "films", "film_scan", "films_checked", "films_matched"),
+            ("TV show", "shows", "show_scan", "shows_checked", "shows_matched"),
+        ] {
+            let progress: CheckProgress = serde_json::from_value(m[part].clone()).unwrap_or_default();
+            let results = MatchResults { checked: m[checked_key].as_u64().unwrap_or(0), matched: m[matched_key].as_u64().unwrap_or(0) };
+            if progress.active {
+                out += &format!("<div class=row style=margin-top:6px><span>Checking new or changed {part}</span><span class=v>{} of {}</span></div><div class=bar><i style=width:{}%></i></div>", num(progress.checked() as i64), num(progress.total as i64), progress.percent());
+            } else {
+                let status = match m[scan].as_str() {
+                    Some("checking") => format!("Checking {part} catalogue…"),
+                    Some("complete") => format!("{label} matching complete"),
+                    Some("waiting") => format!("{label} matching waiting to retry"),
+                    _ => String::new(),
+                };
+                if !status.is_empty() { out += &format!("<div class=row style=margin-top:6px>{status}</div>"); }
+            }
+            if results.checked > 0 {
+                out += &format!("<div class=row><span>{label} match rate</span><span class=v>{}% · {} of {} checked</span></div><div class=sub>{} without a match</div>", results.match_rate(), num(results.matched as i64), num(results.checked as i64), num(results.without_match() as i64));
+            }
+        }
         out += &builder;
         out += "</div><div>";
         out += &svc("Prowlarr", "prowlarr", if sites.is_empty() { "no torrent sites".into() } else { e(&sites.join(", ")) });

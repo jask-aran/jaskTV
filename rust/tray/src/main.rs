@@ -88,8 +88,30 @@ mod win {
         if h["account"].as_str() != Some("signed_in") { attention.push("not signed in to your jaskTV account".to_string()); }
         let mut lines = Vec::new();
         let m = &h["matching"];
-        if m["films_checked"].as_i64().unwrap_or(0) > 0 {
-            lines.push(format!("Matching: {} of {} films", num(m["films_matched"].as_i64().unwrap_or(0)), num(m["films_checked"].as_i64().unwrap_or(0))));
+        use jasktv_engine::matching::{CheckProgress, MatchResults};
+        for (label, part, scan, checked_key, matched_key) in [
+            ("Film", "films", "film_scan", "films_checked", "films_matched"),
+            ("TV show", "shows", "show_scan", "shows_checked", "shows_matched"),
+        ] {
+            let progress: CheckProgress = serde_json::from_value(m[part].clone()).unwrap_or_default();
+            if progress.active {
+                lines.push(format!("Checking new or changed {part}: {} of {}", num(progress.checked() as i64), num(progress.total as i64)));
+            } else {
+                match m[scan].as_str() {
+                    Some("checking") => lines.push(format!("Checking {part} catalogue…")),
+                    Some("complete") => lines.push(format!("{label} matching complete")),
+                    Some("waiting") => lines.push(format!("{label} matching waiting to retry")),
+                    _ => {}
+                }
+            }
+            let results = MatchResults { checked: m[checked_key].as_u64().unwrap_or(0), matched: m[matched_key].as_u64().unwrap_or(0) };
+            if results.checked > 0 {
+                if m[matched_key].is_number() {
+                    lines.push(format!("{label}: {}% matched · {} of {} checked", results.match_rate(), num(results.matched as i64), num(results.checked as i64)));
+                } else {
+                    lines.push(format!("{label}: {} checked", num(results.checked as i64)));
+                }
+            }
         }
         if h["shared"]["building"].as_bool() == Some(true) { lines.push("Builds your account's match table".into()); }
         else if let Some(b) = h["shared"]["builder"]["name"].as_str() { lines.push(format!("Copies the match table from {b}")); }

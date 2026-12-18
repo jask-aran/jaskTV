@@ -1067,6 +1067,7 @@ dependencies = [
 name = "jasktv-tray"
 version = "0.2.0"
 dependencies = [
+ "jasktv-engine",
  "serde_json",
  "tray-icon",
  "ureq",

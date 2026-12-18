@@ -4,6 +4,8 @@
 //!  - GET  /api/home/movies, /api/home/shows: the featured titles, shelves (TMDB's trending, new and popular lists
 //!    limited to what the account's playlists have, plus "Recently added to your server") and the full list.
 //!  - GET  /api/library: Keep watching and your own media. GET /api/watching: Keep watching alone.
+//!  - GET  /api/devices: your other devices, whether each is on this network, and what it's playing.
+//!    POST /api/devices/<id>/command: a remote command for one of them (the app's RemoteCommand JSON).
 //!  - GET  /api/search?q=: films and shows by name.
 //!  - GET  /api/title/<movie|show>/<tmdb id>: TMDB's details (logo, cast, age rating, More like this) and what can be
 //!    played (provider copies, provider episodes, your own files), each with its saved position.
@@ -24,7 +26,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod sources;
+mod warm;
+
 pub struct Api {
+    warm: warm::Warmer,
+    series_loads: crate::flight::Flights<Arc<Value>>,
     index: RwLock<Option<Arc<Index>>>,
     building: AtomicBool,
     dir: PathBuf,
@@ -37,11 +44,16 @@ pub struct Api {
     /// Where a provider URL redirects to, for a few minutes: each request ffmpeg makes to the provider's own URL is
     /// two round trips (the redirect, then the file), and a seek in an MKV makes about six requests.
     redirects: Mutex<HashMap<String, (Instant, String)>>,
+    /// The torrents the last searches found, by source key (sources.rs).
+    torrents: Mutex<HashMap<String, sources::Torrent>>,
+    /// Provider files' sizes in bytes, by media key (asked once: a one-byte range request).
+    sizes: Mutex<HashMap<String, u64>>,
 }
 
-struct Login { uid: String, url: String, user: String, pass: String, agent: String }
+struct Login { uid: String, url: String, user: String, pass: String, agent: String, name: String }
 
-struct FilmCopy { login: usize, stream: String, ext: String, quality: i32, added: i64 }
+/// One playlist's copy of a film; `name` is the provider's own title for it ("4K | HDR | Title (2025) MULTI"), whose tags say which version it is.
+struct FilmCopy { login: usize, stream: String, ext: String, quality: i32, added: i64, name: String }
 struct ShowCopy { login: usize, series: String, quality: i32, added: i64 }
 
 #[derive(Clone, Default)]
@@ -107,13 +119,14 @@ impl Api {
     pub fn new(dir: PathBuf) -> Arc<Self> {
         let _ = std::fs::create_dir_all(&dir);
         let own = std::fs::read(dir.join("positions.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-        Arc::new(Api { index: RwLock::new(None), building: AtomicBool::new(false), dir, own: Mutex::new(own),
+        Arc::new(Api { warm: warm::Warmer::default(), series_loads: crate::flight::Flights::new(), index: RwLock::new(None), building: AtomicBool::new(false), dir, own: Mutex::new(own),
             rankings: Mutex::new(HashMap::new()), series: Mutex::new(HashMap::new()), probes: Mutex::new(HashMap::new()),
-            redirects: Mutex::new(HashMap::new()) })
+            redirects: Mutex::new(HashMap::new()), torrents: Mutex::new(HashMap::new()), sizes: Mutex::new(HashMap::new()) })
     }
 
     /// Keeps the join fresh: at start, then every ten minutes (the lists change a few times a day).
     pub fn run(self: Arc<Self>, core: Arc<Core>) {
+        self.warm.start(core.clone());
         loop {
             self.rebuild(&core);
             // Right after a start the account hasn't sent the playlists yet: look again soon until they're there.
@@ -127,19 +140,40 @@ impl Api {
         let started = Instant::now();
         let index = build(core);
         eprintln!("api: {} films, {} shows ready in {:.1}s", index.movie_order.len(), index.show_order.len(), started.elapsed().as_secs_f32());
+        let populated = !index.movie_order.is_empty() || !index.show_order.is_empty();
         *self.index.write().unwrap() = Some(Arc::new(index));
+        if populated { self.warm.request(); }
         self.building.store(false, Ordering::SeqCst);
     }
+
+    pub fn warm_library(&self) { self.warm.request(); }
 
     fn index(&self) -> Option<Arc<Index>> { self.index.read().unwrap().clone() }
 
     /// Answers /api/…; None for a path it doesn't know.
     pub fn handle(&self, core: &Core, parts: &[&str], query: &HashMap<String, String>, body: Option<&[u8]>) -> Option<(u16, Value)> {
+        // Your other devices and their remote (lanpeer.rs): answered before the catalogue is ready.
+        match parts {
+            ["devices"] => return Some((200, core.lan.devices())),
+            ["devices", id, "command"] => return Some(match body.and_then(|b| serde_json::from_slice::<Value>(b).ok()) {
+                Some(c) if c["type"].is_string() => if core.lan.command(id, c) { (200, json!({ "sent": true })) }
+                    else { (409, json!({ "error": "that device isn't on this network right now" })) },
+                _ => (400, json!({ "error": "expected a command with a type" })),
+            }),
+            _ => {}
+        }
         let Some(ix) = self.index() else { return Some((503, json!({ "error": "the server is still reading your playlists" }))) };
         Some(match parts {
-            ["home", kind @ ("movies" | "shows")] => (200, self.home(core, &ix, *kind == "shows")),
-            ["library"] => (200, json!({ "watching": self.watching(core, &ix), "owned": owned(core).into_iter().map(|o| o.card).collect::<Vec<_>>() })),
-            ["watching"] => (200, Value::Array(self.watching(core, &ix))),
+            ["home", kind @ ("movies" | "shows")] => (200, self.home(core, &ix, *kind == "shows", true)),
+            ["library"] | ["watching"] => {
+                let watching = self.watching(core, &ix);
+                self.warm.observe(&watching, true);
+                if parts[0] == "watching" { (200, Value::Array(watching)) } else {
+                    let cards = owned(core).into_iter().map(|o| o.card).collect::<Vec<_>>();
+                    self.warm.observe(&cards, false);
+                    (200, json!({ "watching": watching, "owned": cards }))
+                }
+            }
             ["search"] => (200, search(&ix, query.get("q").map(String::as_str).unwrap_or(""))),
             ["title", kind @ ("movie" | "show"), id] => match id.parse::<i64>() {
                 Ok(id) => (200, self.title(core, &ix, *kind == "show", id)),
@@ -150,6 +184,23 @@ impl Api {
             ["probe"] => match query.get("k").and_then(|k| self.probe(core, &ix, k)) {
                 Some(v) => (200, v),
                 None => (404, json!({ "error": "can't open that" })),
+            },
+            ["sources", kind @ ("movie" | "show"), id] => match id.parse::<i64>() {
+                Ok(id) => {
+                    let n = |k: &str| query.get(k).and_then(|v| v.parse::<i64>().ok());
+                    let at = n("s").zip(n("e"));
+                    (200, self.sources(core, &ix, *kind == "show", id, at, query.get("torrents").is_some_and(|t| t == "1")))
+                }
+                Err(_) => (400, json!({ "error": "bad id" })),
+            },
+            ["save"] => match body.and_then(|b| serde_json::from_slice::<Value>(b).ok()) {
+                Some(v) => match self.save(core, &ix, &v) { Ok(id) => (200, json!({ "ok": true, "id": id })), Err(e) => (400, json!({ "error": e })) },
+                None => (400, json!({ "error": "expected {key, tmdb, show, season, episode}" })),
+            },
+            ["saves"] => match &core.library { Some(l) => (200, l.list()), None => (404, json!({ "error": "this server has no library" })) },
+            ["saves", id, "remove"] => match &core.library {
+                Some(l) if l.remove(id) => (200, json!({ "ok": true })),
+                _ => (404, json!({ "error": "not found" })),
             },
             ["position"] => match body.and_then(|b| serde_json::from_slice::<Value>(b).ok()) {
                 Some(v) => match self.save_position(core, &ix, &v) { Ok(()) => (200, json!({ "ok": true })), Err(e) => (400, json!({ "error": e })) },
@@ -166,6 +217,7 @@ impl Api {
         if let Some(id) = key.strip_prefix("own:") {
             return core.media.as_ref()?.file(id).map(|p| (p.to_string_lossy().into_owned(), None));
         }
+        if key.starts_with("tor:") { return self.torrent_url(core, key, "127.0.0.1").map(|u| (u, None)); }
         let mut parts = key.splitn(3, '|');
         let (kind, uid, rest) = (parts.next()?, parts.next()?, parts.next()?);
         let li = ix.logins.iter().position(|l| l.uid == uid)?;
@@ -195,7 +247,7 @@ impl Api {
         let (input, agent) = self.source(core, ix, key)?;
         let (_, ffprobe) = crate::skips::tools()?;
         let mut c = std::process::Command::new(ffprobe);
-        c.args(["-v", "error", "-show_entries", "format=duration:stream=codec_type,codec_name,width,height", "-of", "json"]);
+        c.args(["-v", "error", "-show_entries", "format=duration,size,bit_rate:stream=codec_type,codec_name,profile,width,height,color_transfer,channels,channel_layout:stream_tags=language", "-of", "json"]);
         if let Some(a) = &agent { c.args(["-user_agent", a]); }
         c.arg(&input).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null());
         no_window(&mut c);
@@ -204,7 +256,13 @@ impl Api {
         let first = |kind: &str| streams.iter().find(|s| s["codec_type"] == kind).cloned().unwrap_or(Value::Null);
         let (v, a) = (first("video"), first("audio"));
         let duration: f64 = out["format"]["duration"].as_str().and_then(|d| d.parse().ok())?;
-        let probe = json!({ "duration": duration, "video": v["codec_name"], "audio": a["codec_name"], "width": v["width"], "height": v["height"] });
+        // HDR from the transfer curve: PQ is HDR10 (or Dolby Vision's base layer), HLG is broadcast HDR.
+        let hdr = match v["color_transfer"].as_str() { Some("smpte2084") => Some("HDR10"), Some("arib-std-b67") => Some("HLG"), _ => None };
+        let num = |x: &Value| x.as_str().and_then(|s| s.parse::<f64>().ok()).or(x.as_f64());
+        let languages: Vec<Value> = streams.iter().filter(|s| s["codec_type"] == "audio").filter_map(|s| s["tags"]["language"].as_str().map(|l| json!(l))).collect();
+        let probe = json!({ "duration": duration, "video": v["codec_name"], "audio": a["codec_name"], "width": v["width"], "height": v["height"],
+            "hdr": hdr, "channels": a["channels"], "layout": a["channel_layout"], "languages": languages,
+            "size": num(&out["format"]["size"]), "bitrate": num(&out["format"]["bit_rate"]) });
         self.probes.lock().unwrap().insert(key.to_string(), probe.clone());
         Some(probe)
     }
@@ -221,6 +279,23 @@ impl Api {
         let Some(to) = to else { return input.to_string() };
         self.redirects.lock().unwrap().insert(input.to_string(), (Instant::now(), to.clone()));
         to
+    }
+
+    /// Sends a player straight to a media key's file (a redirect to where the provider keeps it, or this PC's
+    /// /media URL), so a player that reads MKV and seeks by byte range (Media Foundation, mpv) plays it as it is.
+    pub fn direct(&self, core: &Core, request: tiny_http::Request, key: &str) {
+        let host = request.headers().iter().find(|h| h.field.equiv("Host")).map(|h| h.value.as_str().to_string()).unwrap_or_else(|| "127.0.0.1".into());
+        let to = if key.starts_with("tor:") { self.torrent_url(core, key, &host) } else if let Some(id) = key.strip_prefix("own:") { core.media.as_ref().and_then(|m| m.file(id))
+            .map(|p| format!("/media/{id}/file.{}", p.extension().and_then(|e| e.to_str()).unwrap_or("mkv"))) } else {
+            self.index().and_then(|ix| self.source(core, &ix, key)).map(|(input, agent)| self.redirected(&input, agent.as_deref()))
+        };
+        let reply = match to {
+            Some(to) => tiny_http::Response::from_string("").with_status_code(302)
+                .with_header(tiny_http::Header::from_bytes(&b"Location"[..], to.as_bytes()).unwrap())
+                .with_header(tiny_http::Header::from_bytes(&b"Cache-Control"[..], &b"no-store"[..]).unwrap()),
+            None => tiny_http::Response::from_string("can't open that").with_status_code(404),
+        };
+        let _ = request.respond(reply);
     }
 
     /// Plays a media key as fragmented MP4 from `start` seconds: the video as it is, the sound as stereo AAC, so a
@@ -286,7 +361,7 @@ impl Api {
         r
     }
 
-    fn home(&self, core: &Core, ix: &Index, shows: bool) -> Value {
+    fn home(&self, core: &Core, ix: &Index, shows: bool, logos: bool) -> Value {
         let lists = self.rankings(core, shows);
         let owned: Vec<Owned> = owned(core).into_iter().filter(|o| o.show == shows).collect();
         let owned_keys: HashSet<String> = owned.iter().map(|o| o.own_key.clone()).collect();
@@ -313,7 +388,7 @@ impl Api {
             }
             out
         };
-        let featured = pick("trending", 6, true);
+        let mut featured = pick("trending", 6, true);
         let mut shelves = vec![
             json!({ "id": "trending", "title": "Trending this week", "style": "posters", "items": pick("trending", 14, false) }),
             json!({ "id": "new", "title": if shows { "Airing now" } else { "New releases" }, "style": "wide", "items": pick("new", 8, true) }),
@@ -325,10 +400,11 @@ impl Api {
             shelves.insert(shelves.len().min(1), json!({ "id": "server-recent", "title": "Recently added to your server", "style": "posters", "items": recent }));
         }
         // The hero's logo art, from TMDB's details (cached here, so the title page then opens at once).
-        let featured: Vec<Value> = featured.into_iter().map(|mut c| {
-            if let Some(d) = details(core, shows, c["tmdb"].as_i64().unwrap_or(0)) { c["logo"] = d["logo"].clone(); }
-            c
-        }).collect();
+        if logos {
+            for c in &mut featured {
+                if let Some(d) = details(core, shows, c["tmdb"].as_i64().unwrap_or(0)) { c["logo"] = d["logo"].clone(); }
+            }
+        }
         let order = if shows { &ix.show_order } else { &ix.movie_order };
         let all: Vec<Value> = order.iter().take(400).filter_map(|id| card(*id)).collect();
         json!({ "featured": featured, "shelves": shelves, "allTitle": if shows { "All shows" } else { "All movies" }, "all": all,
@@ -336,6 +412,10 @@ impl Api {
     }
 
     // ---- a title ------------------------------------------------------------------------------------------------
+
+    fn best_show(ix: &Index, id: i64) -> Option<&ShowCopy> {
+        ix.shows.get(&id)?.iter().max_by_key(|c| (c.quality, c.added))
+    }
 
     fn title(&self, core: &Core, ix: &Index, show: bool, id: i64) -> Value {
         let d = details(core, show, id);
@@ -358,18 +438,20 @@ impl Api {
         if !show {
             let copies: Vec<Value> = ix.films.get(&id).map(|cs| {
                 let mut cs: Vec<&FilmCopy> = cs.iter().collect();
-                cs.sort_by_key(|c| (-c.quality, -c.added));
-                cs.into_iter().take(12).map(|c| {
+                cs.sort_by_key(|c| (version_label(&c.name, None).1, -c.quality, -c.added));
+                cs.into_iter().take(24).map(|c| {
                     let l = &ix.logins[c.login];
                     let key = format!("movie|{}|{}", l.uid, c.stream);
                     json!({ "label": quality_label(c.quality).unwrap_or("Copy"), "url": format!("{}/movie/{}/{}/{}.{}", l.url, l.user, l.pass, c.stream, c.ext),
-                        "mediaKey": key, "quality": c.quality, "position": positions.get(&key) })
+                        "mediaKey": key, "quality": c.quality, "position": positions.get(&key),
+                        "name": c.name, "provider": l.name, "ext": c.ext, "added": c.added,
+                        "version": version_label(&c.name, quality_label(c.quality)).0 })
                 }).collect()
             }).unwrap_or_default();
             out["copies"] = json!(copies);
         } else {
             // The best copy of the show the playlists have, episode by episode.
-            let best = ix.shows.get(&id).and_then(|cs| cs.iter().max_by_key(|c| (c.quality, c.added)));
+            let best = Self::best_show(ix, id);
             let episodes = best.map(|c| self.provider_episodes(core, ix, c.login, &c.series, &positions)).unwrap_or_default();
             out["episodes"] = json!(episodes);
         }
@@ -382,25 +464,30 @@ impl Api {
         let key = format!("{}|{series}", l.uid);
         if let Some((at, v)) = self.series.lock().unwrap().get(&key) { if !fresh || at.elapsed() < Duration::from_secs(6 * 3600) { return Some(v.clone()); } }
         let file = self.dir.join("series").join(format!("{}-{}.json", &crate::provider::source_key("XTREAM", &l.url, &l.user)[..16], series.replace(['/', '\\'], "")));
-        let disk: Option<Value> = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok());
-        let age = std::fs::metadata(&file).ok().and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok()).unwrap_or(Duration::MAX);
-        let v = if disk.is_some() && (!fresh || age < Duration::from_secs(6 * 3600)) { disk } else {
-            let url = format!("{}/player_api.php?username={}&password={}&action=get_series_info&series_id={series}", l.url,
-                crate::search::enc(&l.user), crate::search::enc(&l.pass));
-            let mut req = ureq::get(&url).timeout(Duration::from_secs(20));
-            if !l.agent.is_empty() { req = req.set("User-Agent", &l.agent); }
-            match req.call().ok().and_then(|r| r.into_json::<Value>().ok()) {
-                Some(v) if v.get("episodes").is_some() => {
-                    let _ = std::fs::create_dir_all(file.parent().unwrap());
-                    let _ = std::fs::write(&file, v.to_string());
-                    Some(v)
-                }
-                _ => disk,
+        self.series_loads.get(file.clone(), || {
+            if let Some((at, v)) = self.series.lock().unwrap().get(&key) {
+                if !fresh || at.elapsed() < Duration::from_secs(6 * 3600) { return Some(v.clone()); }
             }
-        }?;
-        let v = Arc::new(v);
-        self.series.lock().unwrap().insert(key, (Instant::now(), v.clone()));
-        Some(v)
+            let disk: Option<Value> = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok());
+            let age = std::fs::metadata(&file).ok().and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok()).unwrap_or(Duration::MAX);
+            let v = if disk.is_some() && (!fresh || age < Duration::from_secs(6 * 3600)) { disk } else {
+                let url = format!("{}/player_api.php?username={}&password={}&action=get_series_info&series_id={series}", l.url,
+                    crate::search::enc(&l.user), crate::search::enc(&l.pass));
+                let mut req = ureq::get(&url).timeout(Duration::from_secs(20));
+                if !l.agent.is_empty() { req = req.set("User-Agent", &l.agent); }
+                match req.call().ok().and_then(|r| r.into_json::<Value>().ok()) {
+                    Some(v) if v.get("episodes").is_some() => {
+                        let _ = std::fs::create_dir_all(file.parent().unwrap());
+                        let _ = std::fs::write(&file, v.to_string());
+                        Some(v)
+                    }
+                    _ => disk,
+                }
+            }?;
+            let v = Arc::new(v);
+            self.series.lock().unwrap().insert(key, (Instant::now(), v.clone()));
+            Some(v)
+        })
     }
 
     /// A provider show's episodes in order, each playable, with its saved position.
@@ -537,6 +624,32 @@ impl Api {
         if self.series_info(core, ix, login, series, false).is_none() { return vec![]; }
         self.provider_episodes(core, ix, login, series, positions)
     }
+}
+
+/// A provider version as people tell them apart, from the tag before its name's " - " (the Android app's
+/// `versionLabel`): "4K-ES-HDR - …" → "Spanish · HDR · 4K", "4K-NF - …" → "Netflix · 4K". Untagged: the quality, else "".
+fn version_label(name: &str, quality: Option<&str>) -> (String, i32) {
+    const LANG: &[(&str, &str)] = &[("EN", "English"), ("ENG", "English"), ("GR", "Greek"), ("SE", "Swedish"), ("AL", "Albanian"), ("DE", "German"),
+        ("IT", "Italian"), ("FR", "French"), ("ES", "Spanish"), ("PL", "Polish"), ("NL", "Dutch"), ("AR", "Arabic"), ("PT", "Portuguese"),
+        ("TR", "Turkish"), ("IN", "Hindi"), ("IR", "Persian"), ("RU", "Russian"), ("DK", "Danish"), ("NO", "Norwegian"), ("FI", "Finnish"),
+        ("SC", "Nordic"), ("KR", "Korean"), ("JP", "Japanese"), ("CN", "Chinese"), ("HU", "Hungarian"), ("RO", "Romanian"), ("CZ", "Czech"),
+        ("EXYU", "Ex-Yu")];
+    const WORDS: &[(&str, &str)] = &[("NF", "Netflix"), ("PCOK", "Peacock"), ("AMZN", "Prime Video"), ("AMZ", "Prime Video"), ("ATVP", "Apple TV+"),
+        ("DSNP", "Disney+"), ("HMAX", "Max"), ("MAX", "Max"), ("PMTP", "Paramount+"), ("HULU", "Hulu"), ("STAN", "Stan"), ("SUBS", "subtitles"),
+        ("DUB", "dubbed"), ("MULTI", "multi-language"), ("TOP", "Top picks")];
+    const RES: &[&str] = &["4K", "8K", "FHD", "HD", "UHD"];
+    let tag = name.split_once(" - ").map(|(t, _)| t.trim()).filter(|t| !t.is_empty() && t.len() <= 12 && !t.chars().any(char::is_lowercase));
+    let parts: Vec<&str> = tag.map(|t| t.split(['-', ' ']).filter(|p| !p.is_empty()).collect()).unwrap_or_default();
+    let res = parts.iter().find(|p| RES.contains(p)).copied().or(quality);
+    let find = |t: &[(&str, &'static str)], p: &str| t.iter().find(|(k, _)| *k == p).map(|(_, v)| *v);
+    let mut words: Vec<&str> = parts.iter().filter(|p| !RES.contains(p)).map(|p| find(LANG, p).or(find(WORDS, p)).unwrap_or(p)).collect();
+    words.extend(res);
+    // English first, then untagged (usually English), then other languages.
+    // English alone first, then English with another language, then untagged (usually English), then the rest.
+    let langs: Vec<&&str> = parts.iter().filter(|p| find(LANG, p).is_some()).collect();
+    let english = langs.iter().any(|p| **p == "EN" || **p == "ENG");
+    let order = if english && langs.len() == 1 { 0 } else if english { 1 } else if langs.is_empty() { 2 } else { 3 };
+    (words.join(" · "), order)
 }
 
 fn quality_label(q: i32) -> Option<&'static str> { match q { q if q >= 500 => Some("8K"), q if q >= 400 => Some("4K"), q if q >= 200 => Some("HD"), q if q >= 100 => Some("SD"), _ => None } }
@@ -733,7 +846,7 @@ fn build(core: &Core) -> Index {
     let logins: Vec<Login> = core.link.synced(|s| s.playlists.iter().filter_map(|(uid, p)| {
         let t = |k: &str| p.get(k).and_then(Value::as_str).unwrap_or("").to_string();
         if t("kind") != "XTREAM" || p.get("enabled").and_then(Value::as_bool) == Some(false) { return None; }
-        Some(Login { uid: uid.clone(), url: t("url").trim_end_matches('/').to_string(), user: t("username"), pass: t("password"), agent: t("userAgent") })
+        Some(Login { uid: uid.clone(), url: t("url").trim_end_matches('/').to_string(), user: t("username"), pass: t("password"), agent: t("userAgent"), name: t("name") })
     }).collect());
     let mut ix = Index { logins: vec![], films: HashMap::new(), shows: HashMap::new(), movies: HashMap::new(), tv: HashMap::new(),
         by_stream: HashMap::new(), by_series: HashMap::new(), movie_order: vec![], show_order: vec![] };
@@ -771,7 +884,8 @@ fn build(core: &Core) -> Index {
                 if !ix.movies.contains_key(&tmdb) { continue; }
                 let ext = Some(text(&r.container_extension)).filter(|e| !e.is_empty()).unwrap_or_else(|| "mp4".into());
                 ix.by_stream.insert((n, stream.clone()), tmdb);
-                ix.films.entry(tmdb).or_default().push(FilmCopy { login: n, stream, ext, quality: quality(&text(&r.name)), added: num(&r.added) });
+                let name = text(&r.name);
+                ix.films.entry(tmdb).or_default().push(FilmCopy { login: n, stream, ext, quality: quality(&name), added: num(&r.added), name });
             }
         }
         if let Some(rows) = core.provider.file(&source, "get_series").and_then(|p| std::fs::File::open(p).ok())

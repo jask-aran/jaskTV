@@ -44,6 +44,8 @@ pub struct Library {
     items: Mutex<Vec<Item>>,
     wake: Condvar,
     http: ureq::Agent,
+    /// Called after each finished download (core rescans its media, so the new file plays everywhere).
+    pub on_done: Mutex<Option<Box<dyn Fn() + Send>>>,
 }
 
 fn now_ms() -> i64 {
@@ -82,7 +84,7 @@ impl Library {
         // A download that was running when core stopped carries on from where it got to.
         for i in items.iter_mut().filter(|i| i.state == "running") { i.state = "queued".into(); }
         let http = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(15)).timeout_read(Duration::from_secs(120)).build();
-        Library { dir, items: Mutex::new(items), wake: Condvar::new(), http }
+        Library { dir, items: Mutex::new(items), wake: Condvar::new(), http, on_done: Mutex::new(None) }
     }
 
     pub fn dir(&self) -> &PathBuf { &self.dir }
@@ -159,7 +161,10 @@ impl Library {
             let mut items = self.items.lock().unwrap();
             if let Some(i) = items.iter_mut().find(|i| i.id == next.id) {
                 match result {
-                    Ok(()) => { i.state = "done".into(); i.error = None; eprintln!("library: saved {}", i.file); }
+                    Ok(()) => {
+                        i.state = "done".into(); i.error = None; eprintln!("library: saved {}", i.file);
+                        if let Some(f) = self.on_done.lock().unwrap().as_ref() { f(); }
+                    }
                     Err(e) => { i.state = "failed".into(); eprintln!("library: {} failed: {e}", i.title); i.error = Some(e); }
                 }
             }

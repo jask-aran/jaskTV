@@ -78,17 +78,7 @@ impl Search {
         let valid = imdb.len() > 2 && imdb.starts_with("tt") && imdb[2..].chars().all(|c| c.is_ascii_digit());
         if !valid || !(kind == "movie" || (kind == "series" && season > 0 && episode > 0)) { return empty; }
 
-        let key = format!("releases|{imdb}|{season}|{episode}");
-        let releases = match self.cache.get(&key) {
-            Some(Cached::Releases(r)) => r,
-            _ => {
-                let ranked = rank(self.find(kind, imdb, season, episode), self.cfg.max_results);
-                // A miss is kept briefly (indexers can be down); a hit for longer.
-                let ttl = if ranked.is_empty() { 120 } else { 900 };
-                self.cache.set(key, Cached::Releases(ranked.clone()), Duration::from_secs(ttl));
-                ranked
-            }
-        };
+        let releases = self.releases(kind, imdb, season, episode);
         let streams: Vec<Value> = releases.iter().map(|r| {
             let mut q = format!("link={}&name={}", enc(&r.link), enc(&r.name));
             if season > 0 { q.push_str(&format!("&s={season}&e={episode}")); }
@@ -102,6 +92,20 @@ impl Search {
         }).collect();
         json!({ "streams": streams, "cacheMaxAge": 600 })
     }
+
+    /// The ranked releases of a film ("movie", episode 0) or an episode ("series"), kept 15 minutes (a miss 2).
+    pub fn releases(&self, kind: &str, imdb: &str, season: u32, episode: u32) -> Vec<Release> {
+        let key = format!("releases|{imdb}|{season}|{episode}");
+        if let Some(Cached::Releases(r)) = self.cache.get(&key) { return r; }
+        let ranked = rank(self.find(kind, imdb, season, episode), self.cfg.max_results);
+        // A miss is kept briefly (indexers can be down); a hit for longer.
+        let ttl = if ranked.is_empty() { 120 } else { 900 };
+        self.cache.set(key, Cached::Releases(ranked.clone()), Duration::from_secs(ttl));
+        ranked
+    }
+
+    /// Whether Prowlarr is set up at all (so a client can say "no torrent search" rather than "nothing found").
+    pub fn can_search(&self) -> bool { !self.prowlarr_url().is_empty() && !self.prowlarr_key().is_empty() }
 
     /// Prowlarr by IMDb id first (exact); by title too when that finds little.
     fn find(&self, kind: &str, imdb: &str, season: u32, episode: u32) -> Vec<Release> {

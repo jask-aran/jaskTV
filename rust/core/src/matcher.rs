@@ -10,7 +10,7 @@
 
 use crate::link::Link;
 use crate::provider::{Provider, ACTIONS};
-use jasktv_engine::matching::{self, Candidate, Decision};
+use jasktv_engine::matching::{self, Candidate, CheckProgress, Decision, MatchResults};
 use jasktv_engine::xtream;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
@@ -61,10 +61,23 @@ impl Matcher {
     pub fn status(&self) -> Value {
         let mut v = self.state.lock().unwrap().clone();
         let db = self.db.lock().unwrap();
-        let count = |sql: &str| db.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap_or(0);
-        v["films_matched"] = json!(count("SELECT COUNT(*) FROM movie_identity_matches WHERE tmdbId IS NOT NULL"));
-        v["films_checked"] = json!(count("SELECT COUNT(*) FROM movie_identity_matches"));
-        v["shows_checked"] = json!(count("SELECT COUNT(*) FROM canonical_shows"));
+        let results = db.query_row("SELECT COUNT(*), COUNT(tmdbId) FROM movie_identity_matches", [], |r| {
+            Ok(MatchResults { checked: r.get(0)?, matched: r.get(1)? })
+        }).unwrap_or_default();
+        v["films_matched"] = json!(results.matched);
+        v["films_checked"] = json!(results.checked);
+        let shows = db.query_row("SELECT COUNT(*), COUNT(CASE WHEN validated = 1 THEN 1 END) FROM canonical_shows", [], |r| {
+            Ok(MatchResults { checked: r.get(0)?, matched: r.get(1)? })
+        }).unwrap_or_default();
+        v["shows_checked"] = json!(shows.checked);
+        v["shows_matched"] = json!(shows.matched);
+        for (kind, part, phase, counts, summary) in [
+            ("Film", "films", "film_scan", results, "film_summary"),
+            ("TV show", "shows", "show_scan", shows, "show_summary"),
+        ] {
+            let progress = serde_json::from_value::<CheckProgress>(v[part].clone()).unwrap_or_default();
+            v[summary] = json!(matching::status_summary(kind, v[phase].as_str(), progress, counts));
+        }
         v
     }
 
@@ -86,20 +99,43 @@ impl Matcher {
             // Only the account's builder asks TMDB (one place at a time does the work; everyone else copies its table).
             let building = self.may_match.load(std::sync::atomic::Ordering::SeqCst);
             if let (true, Some(key)) = (building, self.tmdb_key()) {
-                for source in self.provider.sources() {
+                let sources = self.provider.sources();
+                let mut complete = !sources.is_empty();
+                self.set_state("film_scan", json!("checking"));
+                for source in &sources {
                     let started = Instant::now();
-                    match self.match_films(&key, &source) {
-                        Ok((done, failed)) if done + failed > 0 =>
-                            eprintln!("matcher: {done} films checked ({failed} left for later) in {:.0} s", started.elapsed().as_secs_f64()),
-                        Ok(_) => {}
-                        Err(e) => eprintln!("matcher: films: {e}"),
-                    }
-                    match self.match_shows(&key, &source) {
-                        Ok((done, failed)) if done + failed > 0 => eprintln!("matcher: {done} shows checked ({failed} left for later)"),
-                        Ok(_) => {}
-                        Err(e) => eprintln!("matcher: shows: {e}"),
+                    match self.match_films(&key, source) {
+                        Ok((done, failed)) => {
+                            complete &= failed == 0;
+                            if done + failed > 0 {
+                                eprintln!("matcher: {done} films checked ({failed} left for later) in {:.0} s", started.elapsed().as_secs_f64());
+                            }
+                        }
+                        Err(e) => {
+                            complete = false;
+                            eprintln!("matcher: films: {e}");
+                        }
                     }
                 }
+                self.set_state("film_scan", json!(if complete { "complete" } else { "waiting" }));
+                let mut complete = !sources.is_empty();
+                self.set_state("show_scan", json!("checking"));
+                for source in &sources {
+                    match self.match_shows(&key, source) {
+                        Ok((done, failed)) => {
+                            complete &= failed == 0;
+                            if done + failed > 0 { eprintln!("matcher: {done} shows checked ({failed} left for later)"); }
+                        }
+                        Err(e) => {
+                            complete = false;
+                            eprintln!("matcher: shows: {e}");
+                        }
+                    }
+                }
+                self.set_state("show_scan", json!(if complete { "complete" } else { "waiting" }));
+            } else {
+                self.set_state("film_scan", json!("idle"));
+                self.set_state("show_scan", json!("idle"));
             }
             // Every 30 minutes; sooner once this core becomes the builder.
             for _ in 0..180 {
@@ -195,7 +231,7 @@ impl Matcher {
 
     /// Matches every film in [source]'s list whose evidence changed or that has no match. (checked, failed).
     fn match_films(&self, key: &str, source: &str) -> Result<(usize, usize), String> {
-        let Some(path) = self.provider.file(source, ACTIONS[3]) else { return Ok((0, 0)) };
+        let Some(path) = self.provider.file(source, ACTIONS[3]) else { return Err("film list unavailable".into()) };
         let rows = xtream::vod_rows(std::fs::File::open(path).map_err(|e| e.to_string())?)?;
         let held: HashMap<String, String> = {
             let db = self.db.lock().unwrap();
@@ -206,7 +242,10 @@ impl Matcher {
         let mut pending: Vec<&xtream::VodRow> = rows.iter()
             .filter(|r| held.get(&r.stream_id).map(String::as_str) != Some(matching::evidence(&r.name, r.year, r.tmdb_id.as_deref()).as_str()))
             .collect();
-        if pending.is_empty() { return Ok((0, 0)); }
+        if pending.is_empty() {
+            self.set_state("films", json!(CheckProgress::default()));
+            return Ok((0, 0));
+        }
         // As the app orders it: titles with a provider TMDB id first (one exact request), then the newest.
         pending.sort_by_key(|r| (r.tmdb_id.as_deref().map(str::trim).unwrap_or("").is_empty(), -r.added_millis));
         let mut groups: Vec<(String, Vec<&xtream::VodRow>)> = Vec::new();
@@ -215,9 +254,11 @@ impl Matcher {
             let k = matching::group_key(&r.name, r.year, r.tmdb_id.as_deref());
             match index.get(&k) { Some(&i) => groups[i].1.push(r), None => { index.insert(k.clone(), groups.len()); groups.push((k, vec![r])); } }
         }
-        self.set_state("films", json!({ "pending": groups.iter().map(|g| g.1.len()).sum::<usize>(), "lookups": groups.len() }));
+        let total = groups.iter().map(|g| g.1.len()).sum::<usize>();
+        self.set_state("films", json!(CheckProgress { active: true, total: total as u64, pending: total as u64 }));
+        let saved = Mutex::new(0usize);
         let next = Mutex::new(groups.into_iter());
-        let out: Mutex<(Vec<(Option<Title>, Link_)>, usize, usize)> = Mutex::new((Vec::new(), 0, 0));
+        let out: Mutex<(Vec<(Option<Title>, Link_)>, usize)> = Mutex::new((Vec::new(), 0));
         std::thread::scope(|s| {
             for _ in 0..WORKERS {
                 s.spawn(|| loop {
@@ -234,7 +275,7 @@ impl Matcher {
                                 group.iter().map(|m| (title.take(), link_of(m, &decision))).collect()
                             }
                             Err(e) => {
-                                let failures = { let mut o = out.lock().unwrap(); o.2 += group.len(); o.2 };
+                                let failures = { let mut o = out.lock().unwrap(); o.1 += group.len(); o.1 };
                                 if failures == group.len() { eprintln!("matcher: {e}"); }
                                 if failures > 200 { break; }
                                 continue;
@@ -243,19 +284,33 @@ impl Matcher {
                     };
                     let (batch, failures) = {
                         let mut o = out.lock().unwrap();
-                        o.1 += links.len();
                         o.0.extend(links);
-                        (if o.0.len() >= WRITE_EVERY { std::mem::take(&mut o.0) } else { Vec::new() }, o.2)
+                        (if o.0.len() >= WRITE_EVERY { std::mem::take(&mut o.0) } else { Vec::new() }, o.1)
                     };
-                    self.write_films(source, batch);
+                    if !batch.is_empty() {
+                        let count = batch.len();
+                        if let Err(e) = self.write_films(source, batch) {
+                            eprintln!("matcher: saving films: {e}");
+                        } else {
+                            let mut saved = saved.lock().unwrap();
+                            *saved += count;
+                            self.set_state("films", json!(CheckProgress { active: true, total: total as u64, pending: (total - *saved) as u64 }));
+                        }
+                    }
                     // A run of failures (TMDB down, a bad key): stop until the next round.
                     if failures > 200 { break; }
                 });
             }
         });
-        let (rest, done, failed) = out.into_inner().unwrap();
-        self.write_films(source, rest);
-        self.set_state("films", json!({ "pending": failed }));
+        let (rest, _) = out.into_inner().unwrap();
+        let mut done = saved.into_inner().unwrap();
+        let count = rest.len();
+        match self.write_films(source, rest) {
+            Ok(()) => done += count,
+            Err(e) => eprintln!("matcher: saving films: {e}"),
+        }
+        let failed = total - done;
+        self.set_state("films", json!(CheckProgress { active: false, total: total as u64, pending: failed as u64 }));
         Ok((done, failed))
     }
 
@@ -265,26 +320,26 @@ impl Matcher {
             provenance: provenance(&r.get::<_, String>(4)?), candidates: r.get(5)? })).optional().ok().flatten()
     }
 
-    fn write_films(&self, source: &str, batch: Vec<(Option<Title>, Link_)>) {
-        if batch.is_empty() { return; }
+    fn write_films(&self, source: &str, batch: Vec<(Option<Title>, Link_)>) -> rusqlite::Result<()> {
+        if batch.is_empty() { return Ok(()); }
         let mut db = self.db.lock().unwrap();
-        let Ok(tx) = db.transaction() else { return };
+        let tx = db.transaction()?;
         for (title, l) in &batch {
             if let Some(t) = title {
-                let _ = tx.execute("INSERT OR REPLACE INTO canonical_movies VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", params![t.tmdb_id, t.title,
-                    t.original_title, t.year, t.language, t.poster, t.backdrop, t.synopsis, t.genres, t.rating, t.runtime, now_ms()]);
+                tx.execute("INSERT OR REPLACE INTO canonical_movies VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", params![t.tmdb_id, t.title,
+                    t.original_title, t.year, t.language, t.poster, t.backdrop, t.synopsis, t.genres, t.rating, t.runtime, now_ms()])?;
             }
-            let _ = tx.execute("INSERT OR REPLACE INTO movie_identity_matches VALUES (?,?,?,?,?,?,?,?)",
-                params![source, l.stream_id, l.evidence, l.tmdb_id, l.confidence, l.provenance, l.candidates, now_ms()]);
+            tx.execute("INSERT OR REPLACE INTO movie_identity_matches VALUES (?,?,?,?,?,?,?,?)",
+                params![source, l.stream_id, l.evidence, l.tmdb_id, l.confidence, l.provenance, l.candidates, now_ms()])?;
         }
-        let _ = tx.commit();
+        tx.commit()
     }
 
     // ---- Shows ----
 
     /// Checks each provider TMDB id for shows not checked yet (the app's `CanonicalShowWorker`). (checked, failed).
     fn match_shows(&self, key: &str, source: &str) -> Result<(usize, usize), String> {
-        let Some(path) = self.provider.file(source, ACTIONS[1]) else { return Ok((0, 0)) };
+        let Some(path) = self.provider.file(source, ACTIONS[1]) else { return Err("show list unavailable".into()) };
         let rows = xtream::series_rows(std::fs::File::open(path).map_err(|e| e.to_string())?)?;
         // Hint → (distinct names, earliest year), as the app's `CanonicalShowDao.pending` groups them.
         let mut hints: HashMap<i64, (Vec<String>, Option<i32>, i64)> = HashMap::new();
@@ -303,11 +358,16 @@ impl Matcher {
             ids
         };
         let mut pending: Vec<(i64, (Vec<String>, Option<i32>, i64))> = hints.into_iter().filter(|(id, _)| !checked.contains(id)).collect();
-        if pending.is_empty() { return Ok((0, 0)); }
+        if pending.is_empty() {
+            self.set_state("shows", json!(CheckProgress::default()));
+            return Ok((0, 0));
+        }
         pending.sort_by_key(|(_, h)| -h.2);
-        self.set_state("shows", json!({ "pending": pending.len() }));
+        let total = pending.len();
+        self.set_state("shows", json!(CheckProgress { active: true, total: total as u64, pending: total as u64 }));
+        let saved = Mutex::new(0usize);
         let next = Mutex::new(pending.into_iter());
-        let out: Mutex<(Vec<Value>, usize, usize)> = Mutex::new((Vec::new(), 0, 0));
+        let out: Mutex<(Vec<Value>, usize)> = Mutex::new((Vec::new(), 0));
         std::thread::scope(|s| {
             for _ in 0..WORKERS {
                 s.spawn(|| loop {
@@ -320,14 +380,22 @@ impl Matcher {
                             let row = show_row(id, found.as_ref(), &names, year);
                             let batch = {
                                 let mut o = out.lock().unwrap();
-                                o.1 += 1;
                                 o.0.push(row);
                                 if o.0.len() >= WRITE_EVERY { std::mem::take(&mut o.0) } else { Vec::new() }
                             };
-                            self.write_shows(batch);
+                            if !batch.is_empty() {
+                                let count = batch.len();
+                                if let Err(e) = self.write_shows(batch) {
+                                    eprintln!("matcher: saving shows: {e}");
+                                } else {
+                                    let mut saved = saved.lock().unwrap();
+                                    *saved += count;
+                                    self.set_state("shows", json!(CheckProgress { active: true, total: total as u64, pending: (total - *saved) as u64 }));
+                                }
+                            }
                         }
                         Err(e) => {
-                            let failures = { let mut o = out.lock().unwrap(); o.2 += 1; o.2 };
+                            let failures = { let mut o = out.lock().unwrap(); o.1 += 1; o.1 };
                             if failures == 1 { eprintln!("matcher: {e}"); }
                             if failures > 200 { break; }
                         }
@@ -335,24 +403,30 @@ impl Matcher {
                 });
             }
         });
-        let (rest, done, failed) = out.into_inner().unwrap();
-        self.write_shows(rest);
-        self.set_state("shows", json!({ "pending": failed }));
+        let (rest, _) = out.into_inner().unwrap();
+        let mut done = saved.into_inner().unwrap();
+        let count = rest.len();
+        match self.write_shows(rest) {
+            Ok(()) => done += count,
+            Err(e) => eprintln!("matcher: saving shows: {e}"),
+        }
+        let failed = total - done;
+        self.set_state("shows", json!(CheckProgress { active: false, total: total as u64, pending: failed as u64 }));
         Ok((done, failed))
     }
 
-    fn write_shows(&self, batch: Vec<Value>) {
-        if batch.is_empty() { return; }
+    fn write_shows(&self, batch: Vec<Value>) -> rusqlite::Result<()> {
+        if batch.is_empty() { return Ok(()); }
         let mut db = self.db.lock().unwrap();
-        let Ok(tx) = db.transaction() else { return };
+        let tx = db.transaction()?;
         for v in &batch {
-            let _ = tx.execute("INSERT OR REPLACE INTO canonical_shows VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", params![
+            tx.execute("INSERT OR REPLACE INTO canonical_shows VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", params![
                 v["tmdbId"].as_i64(), v["validated"].as_i64(), v["title"].as_str(), v["originalTitle"].as_str(), v["year"].as_i64(),
                 v["originalLanguage"].as_str(), v["posterUrl"].as_str(), v["backdropUrl"].as_str(), v["synopsis"].as_str(),
                 v["genres"].as_str(), v["rating"].as_f64(), v["seasonCount"].as_i64(), v["checkedMillis"].as_i64(), v["network"].as_str(),
-                v["status"].as_str(), v["networkLogo"].as_str()]);
+                v["status"].as_str(), v["networkLogo"].as_str()])?;
         }
-        let _ = tx.commit();
+        tx.commit()
     }
 
     /// Takes rows another device matched (a `LanCatalogue` chunk) for [source]. Rows core already has stay as they are;

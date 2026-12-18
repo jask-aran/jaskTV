@@ -5,18 +5,26 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-pub struct Images { dir: PathBuf, cap_bytes: u64, writes: AtomicUsize, http: ureq::Agent }
+pub struct Images { flights: crate::flight::Flights<()>, dir: PathBuf, cap_bytes: u64, writes: AtomicUsize, http: ureq::Agent }
 
 impl Images {
     pub fn new(dir: PathBuf, cap_bytes: u64) -> Self {
         let _ = std::fs::create_dir_all(&dir);
-        Images { dir, cap_bytes, writes: AtomicUsize::new(0),
+        Images { flights: crate::flight::Flights::new(), dir, cap_bytes, writes: AtomicUsize::new(0),
             http: ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(10)).timeout(Duration::from_secs(30)).build() }
     }
 
     /// The image at a TMDB path ("t/p/<size>/<file>"): from disk, else fetched and kept. None: not a TMDB image path,
     /// or TMDB doesn't have it.
     pub fn get(&self, path: &str) -> Option<(PathBuf, &'static str)> {
+        self.load(path, true)
+    }
+
+    pub fn warm(&self, path: &str) {
+        self.load(path, false);
+    }
+
+    fn load(&self, path: &str, touch: bool) -> Option<(PathBuf, &'static str)> {
         let ok = path.starts_with("t/p/") && path.len() < 200 && !path.contains("..")
             && path.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-' | b'.'));
         if !ok { return None; }
@@ -24,17 +32,28 @@ impl Images {
         let file = self.dir.join(path.replace('/', "_"));
         if file.is_file() {
             // Touched on use, so pruning drops what nobody looks at.
-            let _ = std::fs::File::options().append(true).open(&file).and_then(|f| f.set_modified(std::time::SystemTime::now()));
+            if touch { let _ = std::fs::File::options().append(true).open(&file).and_then(|f| f.set_modified(std::time::SystemTime::now())); }
             return Some((file, kind));
         }
+        let mut wrote = false;
+        self.flights.get(file.clone(), || {
+            if file.is_file() { return Some(()); }
+            self.fetch(path, &file)?;
+            wrote = true;
+            Some(())
+        })?;
+        if wrote && self.writes.fetch_add(1, Ordering::Relaxed) % 500 == 0 { prune(&self.dir, self.cap_bytes); }
+        Some((file, kind))
+    }
+
+    fn fetch(&self, path: &str, file: &std::path::Path) -> Option<()> {
         let resp = self.http.get(&format!("https://image.tmdb.org/{path}")).call().ok()?;
-        let tmp = file.with_extension("part");
+        let tmp = self.dir.join(format!("{}.part", path.replace('/', "_")));
         let mut out = std::fs::File::create(&tmp).ok()?;
         std::io::copy(&mut std::io::Read::take(resp.into_reader(), 20 << 20), &mut out).ok()?;
         drop(out);
-        std::fs::rename(&tmp, &file).ok()?;
-        if self.writes.fetch_add(1, Ordering::Relaxed) % 500 == 0 { prune(&self.dir, self.cap_bytes); }
-        Some((file, kind))
+        std::fs::rename(&tmp, file).ok()?;
+        Some(())
     }
 }
 

@@ -14,23 +14,85 @@ use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_HELLO: u64 = 64 * 1024;
 const MAX_FRAME: u64 = 8 * 1024 * 1024;
 
-pub struct LanPeer { link: Arc<Link>, matcher: Arc<Matcher>, unproven: AtomicUsize, linked: Mutex<Vec<String>> }
+pub struct LanPeer {
+    link: Arc<Link>, matcher: Arc<Matcher>, unproven: AtomicUsize, linked: Mutex<Vec<String>>,
+    /// Each linked device's writer and its handshake number, so core can send it a remote command.
+    writers: Mutex<HashMap<String, (Arc<Mutex<TcpStream>>, String)>>,
+    /// The latest presence each device sent over its link (what it's playing), with when it arrived.
+    presence: Mutex<HashMap<String, Value>>,
+    /// The account's devices (GET /v1/me), refreshed at most once a minute.
+    devices: Mutex<(Option<Instant>, Vec<Value>)>,
+}
 
 fn now() -> i64 { SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0) }
 
 impl LanPeer {
     pub fn new(link: Arc<Link>, matcher: Arc<Matcher>) -> Arc<Self> {
-        Arc::new(LanPeer { link, matcher, unproven: AtomicUsize::new(0), linked: Mutex::new(Vec::new()) })
+        Arc::new(LanPeer { link, matcher, unproven: AtomicUsize::new(0), linked: Mutex::new(Vec::new()), writers: Mutex::new(HashMap::new()),
+            presence: Mutex::new(HashMap::new()), devices: Mutex::new((None, Vec::new())) })
     }
 
     /// Devices linked to core right now.
     pub fn linked(&self) -> Vec<String> { self.linked.lock().unwrap().clone() }
+
+    /// Sends a remote command (the app's RemoteCommand: key, playPause, seek, volume, cast …) to a linked device.
+    pub fn command(&self, device: &str, command: Value) -> bool {
+        let Some((me, key)) = self.link.identity() else { return false };
+        let Some((out, theirs)) = self.writers.lock().unwrap().get(device).cloned() else { return false };
+        let f = json!({ "from": me, "at": now(), "sid": theirs, "to": device, "command": command });
+        let line = crypto::seal(&key, "lan", "frame", &f.to_string());
+        let mut o = out.lock().unwrap();
+        o.write_all(line.as_bytes()).and_then(|_| o.write_all(b"\n")).is_ok()
+    }
+
+    /// Your devices for a remote: each account device (phones, tablets, TVs; not cores or web) with whether it's
+    /// linked to core over this network, and its latest presence (what it's playing, within the last 3 minutes).
+    pub fn devices(&self) -> Value {
+        let (me, _) = self.link.identity().unzip();
+        let stale = self.devices.lock().unwrap().0.is_none_or(|at| at.elapsed() > Duration::from_secs(60));
+        if stale {
+            if let Some((client, token, _, _)) = self.link.file_access() {
+                if let Ok(v) = client.me(&token) {
+                    let list = v["devices"].as_array().cloned().unwrap_or_default();
+                    *self.devices.lock().unwrap() = (Some(Instant::now()), list);
+                }
+            }
+        }
+        let linked = self.linked();
+        let presence = self.presence.lock().unwrap().clone();
+        let fresh = |p: &Value| now() - p["received"].as_i64().unwrap_or(0) < 3 * 60_000;
+        let mut out: Vec<Value> = self.devices.lock().unwrap().1.iter()
+            .filter(|d| { let k = d["kind"].as_str().unwrap_or(""); k != "core" && k != "web" })
+            .filter(|d| d["id"].as_str() != me.as_deref())
+            .map(|d| {
+                let id = d["id"].as_str().unwrap_or("");
+                json!({ "id": id, "name": d["name"], "kind": d["kind"], "lastSeen": d["lastSeen"], "near": linked.iter().any(|l| l == id),
+                    "presence": presence.get(id).filter(|p| fresh(p)) })
+            }).collect();
+        // A device linked here but missing from the list (fetched before it joined): still offer its remote.
+        for id in &linked {
+            if out.iter().any(|d| d["id"].as_str() == Some(id)) { continue; }
+            let p = presence.get(id);
+            out.push(json!({ "id": id, "name": p.map(|p| p["name"].clone()).unwrap_or(json!("Device")),
+                "kind": p.map(|p| p["deviceKind"].clone()).unwrap_or(json!("phone")), "near": true, "presence": p.filter(|p| fresh(p)) }));
+        }
+        // One row per device: a reinstall leaves an old record with the same name; keep the linked or latest.
+        let mut seen: HashMap<(String, String), usize> = HashMap::new();
+        let mut rows: Vec<Value> = Vec::new();
+        for d in out {
+            let k = (d["kind"].as_str().unwrap_or("").to_string(), d["name"].as_str().unwrap_or("").to_string());
+            let score = |d: &Value| (d["near"] == true) as i64 * (1 << 62) + d["lastSeen"].as_i64().unwrap_or(0);
+            match seen.get(&k) { Some(&i) => if score(&d) > score(&rows[i]) { rows[i] = d; }, None => { seen.insert(k, rows.len()); rows.push(d); } }
+        }
+        Value::Array(rows)
+    }
 
     /// Listens and announces for the life of core (once it's signed in: the account key is the proof both ways).
     pub fn run(self: Arc<Self>) {
@@ -120,6 +182,7 @@ impl LanPeer {
 
         // A link: heartbeats both ways until it goes quiet.
         self.linked.lock().unwrap().push(device.clone());
+        self.writers.lock().unwrap().insert(device.clone(), (out.clone(), theirs.clone()));
         stream.set_read_timeout(Some(Duration::from_secs(20))).ok();
         let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
         {
@@ -137,7 +200,13 @@ impl LanPeer {
             if let Some(p) = f.get("ping").filter(|p| !p.is_null()) {
                 if !send(&out, &theirs, json!({ "pong": p })) { break; }
             }
+            if let Some(p) = f.get("presence").filter(|p| p.is_object()) {
+                let mut p = p.clone();
+                p["received"] = json!(now());
+                self.presence.lock().unwrap().insert(device.clone(), p);
+            }
         }
+        if self.writers.lock().unwrap().get(&device).is_some_and(|(o, _)| Arc::ptr_eq(o, &out)) { self.writers.lock().unwrap().remove(&device); }
         alive.store(false, Ordering::SeqCst);
         let _ = out.lock().unwrap().shutdown(std::net::Shutdown::Both);
         Some(device)

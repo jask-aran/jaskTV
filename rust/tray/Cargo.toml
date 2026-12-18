@@ -10,6 +10,7 @@ name = "jasktv-tray"
 path = "src/main.rs"
 
 [dependencies]
+jasktv-engine = { path = "../engine" }
 serde_json.workspace = true
 ureq.workspace = true
 

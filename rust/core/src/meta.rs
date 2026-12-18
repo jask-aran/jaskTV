@@ -11,14 +11,14 @@ use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
-pub struct Meta { dir: PathBuf, http: ureq::Agent }
+pub struct Meta { flights: crate::flight::Flights<Vec<u8>>, dir: PathBuf, http: ureq::Agent }
 
 const DAY: u64 = 24 * 60 * 60;
 
 impl Meta {
     pub fn new(dir: PathBuf) -> Self {
         let _ = std::fs::create_dir_all(&dir);
-        Meta { dir, http: ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(8)).timeout(Duration::from_secs(20)).build() }
+        Meta { flights: crate::flight::Flights::new(), dir, http: ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(8)).timeout(Duration::from_secs(20)).build() }
     }
 
     /// TMDB's answer for [path] (e.g. "movie/550") with [query] (its own parameters; any api_key in it is dropped).
@@ -45,21 +45,23 @@ impl Meta {
 
     fn cached(&self, name: &str, keep: u64, url: &str) -> Option<Vec<u8>> {
         let file = self.dir.join(format!("{:x}.json", Sha256::digest(name.as_bytes())));
-        let age = std::fs::metadata(&file).and_then(|m| m.modified()).ok()
-            .and_then(|t| SystemTime::now().duration_since(t).ok()).map(|d| d.as_secs());
-        if let Some(a) = age { if a < keep { if let Ok(b) = std::fs::read(&file) { return Some(b); } } }
-        let fresh = self.http.get(url).call().ok().and_then(|r| {
-            let mut body = Vec::new();
-            std::io::Read::read_to_end(&mut std::io::Read::take(r.into_reader(), 4 << 20), &mut body).ok()?;
-            Some(body)
-        });
-        match fresh {
-            Some(body) => {
-                let tmp = file.with_extension("part");
-                if std::fs::write(&tmp, &body).is_ok() { let _ = std::fs::rename(&tmp, &file); }
+        self.flights.get(file.clone(), || {
+            let age = std::fs::metadata(&file).and_then(|m| m.modified()).ok()
+                .and_then(|t| SystemTime::now().duration_since(t).ok()).map(|d| d.as_secs());
+            if let Some(a) = age { if a < keep { if let Ok(b) = std::fs::read(&file) { return Some(b); } } }
+            let fresh = self.http.get(url).call().ok().and_then(|r| {
+                let mut body = Vec::new();
+                std::io::Read::read_to_end(&mut std::io::Read::take(r.into_reader(), 4 << 20), &mut body).ok()?;
                 Some(body)
+            });
+            match fresh {
+                Some(body) => {
+                    let tmp = file.with_extension("part");
+                    if std::fs::write(&tmp, &body).is_ok() { let _ = std::fs::rename(&tmp, &file); }
+                    Some(body)
+                }
+                None => std::fs::read(&file).ok(),
             }
-            None => std::fs::read(&file).ok(),
-        }
+        })
     }
 }

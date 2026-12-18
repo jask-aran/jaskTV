@@ -9,6 +9,51 @@ use regex::Regex;
 use std::sync::OnceLock;
 use unicode_normalization::UnicodeNormalization;
 
+/// Saved decisions include accepted, ambiguous and unmatched results. The match rate uses only checked entries.
+#[derive(Debug, Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
+pub struct MatchResults {
+    pub checked: u64,
+    pub matched: u64,
+}
+
+impl MatchResults {
+    pub fn match_rate(self) -> u64 {
+        if self.checked == 0 { 0 } else { (100.0 * self.matched as f64 / self.checked as f64).round() as u64 }
+    }
+
+    pub fn without_match(self) -> u64 { self.checked.saturating_sub(self.matched) }
+}
+
+/// Progress through a batch of new or changed catalogue entries; only saved decisions count as checked.
+#[derive(Debug, Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct CheckProgress {
+    pub active: bool,
+    pub total: u64,
+    pub pending: u64,
+}
+
+impl CheckProgress {
+    pub fn checked(self) -> u64 { self.total.saturating_sub(self.pending) }
+
+    pub fn percent(self) -> u64 {
+        if self.total == 0 { 0 } else { (100.0 * self.checked() as f64 / self.total as f64).floor() as u64 }
+    }
+}
+
+/// A compact status for a client that shows matching alongside other server information.
+pub fn status_summary(kind: &str, phase: Option<&str>, progress: CheckProgress, results: MatchResults) -> String {
+    let plural = format!("{}s", kind.to_lowercase());
+    let title = match (phase, progress.active) {
+        (_, true) => format!("Checking new or changed {plural}: {} of {}", progress.checked(), progress.total),
+        (Some("checking"), _) => format!("Checking {plural} catalogue…"),
+        (Some("complete"), _) => format!("{kind} matching complete"),
+        (Some("waiting"), _) => format!("{kind} matching waiting to retry"),
+        _ => format!("{kind} matches"),
+    };
+    if results.checked == 0 { title } else { format!("{title} · {}% matched ({} of {} checked)", results.match_rate(), results.matched, results.checked) }
+}
+
 const S: &str = r"[\t\n\x0B\x0C\r ]"; // Java's \s
 
 fn re(cell: &'static OnceLock<Regex>, pattern: &str) -> &'static Regex {
