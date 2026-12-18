@@ -651,7 +651,7 @@ impl State {
             match r {
                 Ok(probe) => {
                     p.duration = probe.duration;
-                    let restart = !cfg!(windows) && at >= probe.duration - 30.0;
+                    let restart = !cfg!(engine) && at >= probe.duration - 30.0;
                     s.seek_to(if restart { 0.0 } else { at });
                 }
                 Err(_) => p.error = Some("The server couldn't open this.".into()),
@@ -862,7 +862,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         }
         let ended = matches!(state, Some(rune::PlayerState::Ended)) || (p.duration > 0.0 && p.time() >= p.duration - 0.5 && !p.playing() && p.player.is_some());
         if ended {
-            if !cfg!(windows) || s.prefs.autoplay { s.next(tx); }
+            if !cfg!(engine) || s.prefs.autoplay { s.next(tx); }
             else if let Some(pl) = &p.player { pl.pause(); }
         }
         // While it opens, the spinner turns smoothly; otherwise four checks a second are enough.

@@ -1546,7 +1546,9 @@ fn settings_page(s: &State, w: f32) -> El {
     let (server_name, server_detail) = server_labels(&s.server);
     let matching = s.matching.as_ref().map(|m| format!("{}\n{}", m.film_summary, m.show_summary));
     let size_now = format!("Automatic ({:.0}%)", s.fit_zoom * 100.0);
-    let engine = if cfg!(windows) { "FFmpeg 8.1, decoding on the GPU (D3D11), straight from the file" } else { "The server's stream, played by the browser" };
+    let engine = if cfg!(windows) { "FFmpeg 8.1, decoding on the GPU (D3D11), straight from the file" }
+        else if cfg!(target_os = "android") { "mpv, decoding with MediaCodec on the GPU, straight from the file" }
+        else { "The server's stream, played by the browser" };
     col().key("settings").pl(PAGE_START + 48.0).pt(56.0).pb(64.0).gap(28.0).w(PAGE_START + 48.0 + width)
         .child(label("Settings", 30.0, 700.0, c(INK)))
         .child(section("Appearance", vec![
