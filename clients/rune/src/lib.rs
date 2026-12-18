@@ -707,6 +707,11 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         s.account_at = now;
         s.check_account();
         // Home again while it isn't there (core may still be fetching the account's playlists).
+        if s.signed_in() && s.library.is_none() {
+            net::get(&s.handle, "/api/watching", |s, r: Result<Vec<Watching>, String>, _| {
+                if let (true, Ok(rows)) = (s.library.is_none(), r) { if s.watching != rows { s.watching = rows; } }
+            });
+        }
         if s.signed_in() { for i in 0..2 { if s.homes[i].as_ref().is_none_or(|h| h.all.is_empty() && h.shelves.is_empty()) { s.load_home(i); } } }
     }
     // The waves move on a 30 Hz clock that redraws only the background, not the view, and only for a few seconds

@@ -119,6 +119,7 @@ impl Link {
         let map = |k: &str| v[k].as_object().map(|o| o.iter().map(|(a, b)| (a.clone(), b.clone())).collect()).unwrap_or_default();
         s.playlists = map("pl");
         s.settings = map("st");
+        s.positions = map("wp");
         for r in v["shared"].as_array().into_iter().flatten() {
             if let (Some(c), Some(k)) = (r[0].as_str(), r[1].as_str()) { s.shared.insert((c.to_string(), k.to_string()), r[2].clone()); }
         }
@@ -127,7 +128,7 @@ impl Link {
     fn save_synced(&self) {
         let v = {
             let s = self.synced.lock().unwrap();
-            json!({ "pl": s.playlists, "st": s.settings,
+            json!({ "pl": s.playlists, "st": s.settings, "wp": s.positions,
                 "shared": s.shared.iter().map(|((c, k), v)| json!([c, k, v])).collect::<Vec<_>>() })
         };
         let text = v.to_string();
