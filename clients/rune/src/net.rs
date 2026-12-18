@@ -11,10 +11,10 @@ use crate::State;
 #[cfg(not(target_arch = "wasm32"))]
 static BASE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
-#[cfg(windows)]
+#[cfg(engine)]
 static EMBEDDED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
 
-#[cfg(windows)]
+#[cfg(engine)]
 pub fn embedded() -> bool { EMBEDDED.get().is_some() }
 
 /// The account server a fresh embedded core joins (the home core's, until accounts move).
@@ -43,7 +43,7 @@ pub fn start() {
             }
             match jasktv_core::embedded(dir) {
                 Ok(url) => {
-                    #[cfg(windows)]
+                    #[cfg(engine)]
                     let _ = EMBEDDED.set(());
                     eprintln!("jasktv: core running in this app at {url}"); url }
                 Err(e) => { eprintln!("jasktv: couldn't start core in this app ({e}); using the one on this PC"); "http://127.0.0.1:7000".into() }

@@ -14,6 +14,12 @@ use std::time::Duration;
 
 use rune::{NativeSurface, Waker};
 
+/// The local time `seconds` from now ("9:41 PM"), for the player's clock and "Ends at".
+#[cfg(windows)]
+pub use crate::video::wall_time;
+#[cfg(target_os = "android")]
+pub use crate::android::wall_time;
+
 /// Read-ahead and frame counts, sampled once a second for the stats panel.
 #[derive(Clone, Copy, Default)]
 pub struct Reading { pub bytes: i64, pub read_to: f64, pub fps: f64, pub shown: u64, pub dropped: u64 }

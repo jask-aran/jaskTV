@@ -84,7 +84,11 @@ fn local(t: i64) -> i64 {
         // SAFETY: the C helper takes a relative offset and returns local minutes since midnight.
         unsafe { jp_local_minutes((t.div_euclid(1000) - now() / 1000) as i32) as i64 }
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "android")]
+    {
+        crate::android::local_minutes(t.div_euclid(1000) - now() / 1000)
+    }
+    #[cfg(not(any(windows, target_os = "android")))]
     {
         (t / MIN).rem_euclid(1440)
     }

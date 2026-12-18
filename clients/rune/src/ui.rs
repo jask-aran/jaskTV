@@ -115,7 +115,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     cx.caption_color(Color::WHITE);
     if let Some(p) = &s.play {
         let root = player(s, p, w, h);
-        #[cfg(windows)]
+        #[cfg(engine)]
         if s.devices.open { return root.child(crate::devices::sheet(s, h)); }
         return root;
     }
@@ -156,7 +156,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             root = root.child(sources_sheet(s, &o.card, page, sheet, w, h));
         }
     }
-    #[cfg(windows)]
+    #[cfg(engine)]
     if s.devices.open { return root.child(crate::devices::sheet(s, h)); }
     root
 }
@@ -289,7 +289,7 @@ fn sidebar(s: &State, h: f32) -> El {
     const HEADING: f32 = 40.0;
     const SPACE: f32 = 4.0;
     let fixed = 2.0 * GAP + LOGO + SEARCH_H + Dest::ALL.len() as f32 * (NAV + SPACE) + SETTINGS + SPACE + SERVER_H;
-    #[cfg(windows)]
+    #[cfg(engine)]
     let fixed = if net::embedded() { fixed + NAV + SPACE } else { fixed };
     // Give up the decorative space first on a short window at high zoom.
     let pad = ((h - fixed - HEADING) / 4.0).clamp(0.0, 22.0);
@@ -315,7 +315,7 @@ fn sidebar(s: &State, h: f32) -> El {
             .child(label(d.label(), 14.0, if selected { 600.0 } else { 500.0 }, if selected { Color::WHITE } else { c(0xC8C8C8) })))
             .child(el().h(SPACE));
     }
-    #[cfg(windows)]
+    #[cfg(engine)]
     if net::embedded() {
         bar = bar.child(row().key("nav-devices").w_full().h(NAV).radius(14.0).px(12.0).gap(12.0).items_center()
             .hover_fill(white(0.08)).cursor(Cursor::Pointer).focusable(true).press_on_return()
@@ -867,11 +867,11 @@ fn play_buttons(page: &TitlePage, card: &Card, eps: &[(Episode, usize)], width: 
             None => "Watch now".into(),
         },
     };
-    #[cfg(windows)]
+    #[cfg(engine)]
     let cast = jasktv_core::CastItem::from_key(&item.media_key, &item.title, item.start.unwrap_or(0), pos.map_or(0, |p| p.d))
         .filter(|_| net::embedded());
     let play_width = (width - 150.0 - 8.0).max(0.0);
-    #[cfg(windows)]
+    #[cfg(engine)]
     let play_width = if cast.is_some() { (play_width - 96.0).max(0.0) } else { play_width };
     let mut play = row().key("play").w(play_width).h(48.0).px(12.0).gap(4.0).radius(24.0).center()
         .fill(white(0.20)).hover_fill(white(0.34)).focus_ring(2.0, 2.0, Color::WHITE).cursor(Cursor::Pointer)
@@ -891,7 +891,7 @@ fn play_buttons(page: &TitlePage, card: &Card, eps: &[(Episode, usize)], width: 
         .child(label("Sources", 14.0, 500.0, Color::WHITE).pl(6.0))
         .child(label(format!(" · {count}"), 14.0, 500.0, c(0xCFCFCF)));
     let buttons = row().w(width).gap(8.0).items_center().child(play).child(sources);
-    #[cfg(windows)]
+    #[cfg(engine)]
     if let Some(item) = cast {
         return buttons.child(el().key("play-on").w(88.0).h(48.0).radius(24.0).center().fill(white(0.14))
             .hover_fill(white(0.24)).cursor(Cursor::Pointer).focusable(true).press_on_return()
@@ -1294,13 +1294,13 @@ fn player(s: &State, p: &Play, w: f32, h: f32) -> El {
         .gradient(black(0.72), black(0.0))
         .child(player_circle(&icons::BACK, "Back (Esc)", 44.0).on_press(|s: &mut State, tx: &mut Tx| s.stop(tx)))
         .child(title.child(label(p.item.title.clone(), 20.0, 600.0, Color::WHITE).truncate()));
-    #[cfg(windows)]
+    #[cfg(engine)]
     let top = {
         let mut clock = col().items_end().gap(3.0)
-            .child(label(crate::video::wall_time(0.0), 18.0, 600.0, Color::WHITE));
+            .child(label(crate::backend::wall_time(0.0), 18.0, 600.0, Color::WHITE));
         if dur > 0.0 {
             let rate = p.video.as_ref().map_or(1.0, |v| v.speed());
-            clock = clock.child(label(format!("Ends at {}", crate::video::wall_time((dur - t) / rate)), 13.0, 400.0, white(0.7)));
+            clock = clock.child(label(format!("Ends at {}", crate::backend::wall_time((dur - t) / rate)), 13.0, 400.0, white(0.7)));
         }
         let top = if net::embedded() {
             top.child(player_circle(&icons::TV, "Play on / Devices", 44.0)

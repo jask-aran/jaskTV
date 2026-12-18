@@ -16,7 +16,7 @@ mod mpv;
 pub mod android;
 mod ui;
 mod components;
-#[cfg(windows)]
+#[cfg(engine)]
 mod devices;
 
 use std::cell::RefCell;
@@ -192,7 +192,7 @@ pub struct Pairing {
 
 pub struct State {
     live: ui::live::Guide,
-    #[cfg(windows)]
+    #[cfg(engine)]
     pub(crate) devices: devices::Devices,
     pub handle: AppHandle<State>,
     /// Core's sign-in: None until it answers.
@@ -615,7 +615,7 @@ impl State {
     }
 
     pub fn play(&mut self, item: Playing, queue: Vec<Playing>) {
-        #[cfg(windows)]
+        #[cfg(engine)]
         devices::playback_changed(self);
         if let Some(old) = self.play.take().and_then(|p| p.player) { old.pause(); }
         let start = item.start.filter(|ms| *ms > 5_000).map(|ms| ms as f64 / 1000.0).unwrap_or(0.0);
@@ -686,7 +686,7 @@ impl State {
     /// Leaves the player, and full screen with it: the window's frame (caption buttons, resize edges, snap) only
     /// comes back when Rune leaves full screen.
     pub fn stop(&mut self, tx: &mut Tx) {
-        #[cfg(windows)]
+        #[cfg(engine)]
         devices::playback_changed(self);
         if self.fullscreen { self.fullscreen = false; tx.set_full_screen(false); }
         if let Some(p) = self.play.take() { save_position(&p); if let Some(pl) = p.player { pl.pause(); } }
@@ -735,7 +735,7 @@ fn save_position(p: &Play) {
 
 fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     s.clock = now;
-    #[cfg(windows)]
+    #[cfg(engine)]
     if net::embedded() { devices::poll(s, tx); }
     let mut changed_stats = false;
     #[cfg(engine)]
@@ -884,7 +884,7 @@ pub fn enc(s: &str) -> String {
 
 fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     use rune::Key;
-    #[cfg(windows)]
+    #[cfg(engine)]
     if s.devices.open { return false; }
     if s.play.is_none() { s.stir(tx); }
     if s.play.is_some() {
@@ -892,8 +892,27 @@ fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         p.shown_until = s.clock + 3.0;
         let t = p.time();
         match &ev.key {
+            // A TV remote has its own volume keys: there Up and Down move between the player's buttons.
+            #[cfg(not(target_os = "android"))]
             Key::Up => { p.adjust_volume(Some(0.05)); return true; }
+            #[cfg(not(target_os = "android"))]
             Key::Down => { p.adjust_volume(Some(-0.05)); return true; }
+            Key::Media(m) => {
+                use rune::MediaKey;
+                let live = p.is_live();
+                match m {
+                    MediaKey::PlayPause => p.toggle(),
+                    MediaKey::Play => { if !p.playing() { p.toggle(); } }
+                    MediaKey::Pause => { if p.playing() { p.toggle(); } }
+                    MediaKey::FastForward => s.seek_to(t + 10.0),
+                    MediaKey::Rewind => s.seek_to(t - 10.0),
+                    MediaKey::Next if live => s.channel(1),
+                    MediaKey::Previous if live => s.channel(-1),
+                    MediaKey::Stop => s.stop(tx),
+                    _ => return false,
+                }
+                return true;
+            }
             Key::Text(k) if k.eq_ignore_ascii_case("m") => { p.adjust_volume(None); return true; }
             Key::Escape if p.panels_open() => { p.close_panels(); return true; }
             Key::Escape => { if s.fullscreen { tx.instant(); s.fullscreen = false; tx.set_full_screen(false); } else { s.stop(tx); } return true; }
@@ -935,7 +954,7 @@ pub fn start() {
         s.images.cache = Some(ImageCache::new(waker.clone()).with_default_limits(limits));
         #[cfg(not(target_arch = "wasm32"))]
         net::start();
-        #[cfg(windows)]
+        #[cfg(engine)]
         if net::embedded() { devices::start(s); }
         s.waker = Some(waker);
         s.load_home(0);
@@ -970,9 +989,13 @@ pub fn start() {
         });
     });
     spec.poll = Some(poll);
-    let app = App::new(spec).titlebar(Titlebar::new(40.0)).on_key_capture(on_key)
+    let app = App::new(spec).titlebar(Titlebar::new(40.0)).on_key_capture(on_key);
+    // The TV remote's play, pause, rewind and fast-forward keys.
+    #[cfg(target_os = "android")]
+    let app = app.media_keys();
+    let app = app
         .on_focus(|s: &mut State, focused: bool, tx: &mut Tx| {
-            #[cfg(windows)]
+            #[cfg(engine)]
             { s.devices.focused = focused; }
             if focused && s.play.is_none() { s.stir(tx); }
         });
@@ -982,7 +1005,7 @@ pub fn start() {
     let handle = app.handle();
     let ready = handle.clone();
     app.init(move || State {
-        #[cfg(windows)]
+        #[cfg(engine)]
         devices: Default::default(),
         handle,
         live: Default::default(),
