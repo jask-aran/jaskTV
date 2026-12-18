@@ -1,0 +1,79 @@
+//! The player engine behind one interface, so each platform plays with whatever is fastest there. The screens and the
+//! app state only ever hold a `dyn Backend`; `open` picks the engine. On Windows that is FFmpeg playing the file itself
+//! (video.rs: D3D11VA, else NVDEC, else threaded software decoding). Another engine (libmpv in a Rune Android build)
+//! drops in by implementing `Backend` and being chosen in `open`; nothing in the screens changes. The browser has no
+//! engine here and plays the server's stream with rune::Player.
+//!
+//! An engine shows its pictures through the Rune `NativeSurface` it returns from `surface` (shared textures, hardware
+//! buffers or CPU planes, whatever the platform's surface takes), and reports everything the player screen reads.
+//! All of it is called from the UI thread and must not block: an engine opens, seeks and decodes on threads of its
+//! own and wakes the app (the `Waker` passed to `open`) when something changes.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use rune::{NativeSurface, Waker};
+
+/// Read-ahead and frame counts, sampled once a second for the stats panel.
+#[derive(Clone, Copy, Default)]
+pub struct Reading { pub bytes: i64, pub read_to: f64, pub fps: f64, pub shown: u64, pub dropped: u64 }
+
+/// A track in the file, for the track pickers. `kind` is 0 video, 1 audio, 2 subtitles; `index` is what
+/// `select_audio` and `select_subtitle` take.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Track {
+    pub index: i32,
+    pub kind: i32,
+    pub label: String,
+    /// Subtitles the engine turns into text for `subtitle_at` (picture subtitles are drawn by the engine, or not).
+    pub text_subtitle: bool,
+    pub english: bool,
+    pub original: bool,
+    pub forced: bool,
+}
+
+pub trait Backend {
+    /// Where the engine puts its pictures; the player screen shows it.
+    fn surface(&self) -> &NativeSurface;
+
+    /// Why it can't play, once it can't.
+    fn failed(&self) -> Option<String>;
+    /// Until the first picture after opening.
+    fn loading(&self) -> bool;
+    fn ended(&self) -> bool;
+    fn playing(&self) -> bool;
+    /// Seconds into the file, as shown (the picture on screen, not the read-ahead).
+    fn time(&self) -> f64;
+    /// Seconds, 0 while unknown (and for live streams).
+    fn duration(&self) -> f64;
+    fn speed(&self) -> f64;
+
+    fn set_playing(&self, play: bool);
+    fn seek(&self, to: f64);
+    fn set_speed(&self, speed: f64);
+    /// 0 to 1, 0 for muted.
+    fn set_volume(&self, volume: f32);
+
+    fn tracks(&self) -> Arc<[Track]>;
+    /// The `index` of the playing audio track, -1 for none.
+    fn audio_track(&self) -> i32;
+    fn select_audio(&self, index: i32);
+    /// The `index` of the shown subtitle track, -1 for none.
+    fn subtitle_track(&self) -> i32;
+    /// -1 turns subtitles off.
+    fn select_subtitle(&self, index: i32);
+    /// The text subtitle showing at `at` seconds.
+    fn subtitle_at(&self, at: f64) -> Option<String>;
+
+    /// "4K HDR" and the like, for the player's badge.
+    fn badge(&self) -> Option<String>;
+    fn reading(&self) -> Option<Reading>;
+    /// Label and value rows for the stats panel (`fps`: the measured picture rate).
+    fn facts(&self, fps: f64) -> Vec<(&'static str, String)>;
+}
+
+/// Starts playing `url` (a server URL that redirects to the file, or the file) at `start` seconds, after `delay` (a
+/// provider that was busy may need a moment to let go of the last connection), with this platform's engine.
+pub fn open(url: String, start: f64, waker: Option<Waker>, prefs: crate::prefs::Prefs, delay: Duration) -> Box<dyn Backend> {
+    Box::new(crate::video::Video::open_after(url, start, waker, prefs, delay))
+}

@@ -25,6 +25,10 @@
 #include <libavutil/log.h>
 #include <libavutil/mastering_display_metadata.h>
 #include <libswresample/swresample.h>
+#if defined(__SSE2__) || defined(_M_X64) || defined(_M_AMD64)
+#include <emmintrin.h>
+#define JP_SSE2 1
+#endif
 #include <libavfilter/avfilter.h>
 #include <libavfilter/buffersrc.h>
 #include <libavfilter/buffersink.h>
@@ -115,6 +119,9 @@ typedef struct Jp {
     Queue replay, redo;
     // How pictures are being decoded, for the stats: 0 not yet, 1 D3D11VA, 2 NVDEC, 3 software on `threads` threads.
     volatile LONG path, threads;
+    // Behind: the player is dropping late pictures, so the decoder skips the ones nothing refers to (skipping is what
+    // it was last told). Both belong to the video thread.
+    int behind, skipping;
 } Jp;
 
 static void q_put(Jp *j, Queue *q, const AVPacket *p) {
@@ -217,7 +224,7 @@ static int open_software(Jp *j) {
     if (avcodec_open2(c, vc, NULL) < 0) { avcodec_free_context(&c); return -1; }
     avcodec_free_context(&j->vdec);
     j->vdec = c;
-    j->is_sw = 1; j->want_sw = 0;
+    j->is_sw = 1; j->want_sw = 0; j->skipping = 0;
     InterlockedExchange(&j->threads, c->thread_count);
     return 0;
 }
@@ -618,6 +625,7 @@ __declspec(dllexport) int jp_next_video(Jp *j, JpVideo *out, int ms) {
         if (serial != j->vserial) {
             avcodec_flush_buffers(j->vdec); j->vserial = serial;
             q_clear(&j->replay); q_clear(&j->redo);
+            j->behind = 0;
         }
         int r = avcodec_receive_frame(j->vdec, j->vframe);
         if (r == 0) {
@@ -661,6 +669,10 @@ __declspec(dllexport) int jp_next_video(Jp *j, JpVideo *out, int ms) {
         AVPacket *p = NULL;
         if (j->redo.head) p = q_take(&j->redo);
         else if (!take(j, &j->vq, ms, &p, serial)) return 0;
+        if (j->behind != j->skipping) {
+            j->vdec->skip_frame = j->behind ? AVDISCARD_NONREF : AVDISCARD_DEFAULT;
+            j->skipping = j->behind;
+        }
         r = avcodec_send_packet(j->vdec, p);
         if (j->want_sw && !j->is_sw) {
             if (open_software(j) < 0) { av_packet_free(&p); return -2; }
@@ -686,14 +698,100 @@ __declspec(dllexport) int jp_next_video(Jp *j, JpVideo *out, int ms) {
     return 0;
 }
 
+// Row helpers for write_planes. With SSE2 (every x64 CPU) they move 8 or 16 samples at a time; the plain loops after
+// each block finish the row, and are the whole job elsewhere. A 4K 12-bit picture is about 25 MB in and 25 MB out.
+#define JP_PUT(at, v) _mm_storeu_si128((__m128i *)(at), (v))
+// o[i] = s[i] << up (10/12-bit samples to P010's high bits).
+static void row_shl16(const uint16_t *s, uint16_t *o, int n, int up) {
+    int i = 0;
+#ifdef JP_SSE2
+    __m128i k = _mm_cvtsi32_si128(up);
+    for (; i + 16 <= n; i += 16) {
+        __m128i a = _mm_loadu_si128((const __m128i *)(s + i)), b = _mm_loadu_si128((const __m128i *)(s + i + 8));
+        JP_PUT(o + i, _mm_sll_epi16(a, k));
+        JP_PUT(o + i + 8, _mm_sll_epi16(b, k));
+    }
+#endif
+    for (; i < n; i++) o[i] = (uint16_t)(s[i] << up);
+}
+
+// o = u0 v0 u1 v1 … shifted up: n pairs from separate Cb and Cr rows.
+static void row_weave16(const uint16_t *u, const uint16_t *v, uint16_t *o, int n, int up) {
+    int i = 0;
+#ifdef JP_SSE2
+    __m128i k = _mm_cvtsi32_si128(up);
+    for (; i + 8 <= n; i += 8) {
+        __m128i a = _mm_sll_epi16(_mm_loadu_si128((const __m128i *)(u + i)), k);
+        __m128i b = _mm_sll_epi16(_mm_loadu_si128((const __m128i *)(v + i)), k);
+        JP_PUT(o + 2 * i, _mm_unpacklo_epi16(a, b));
+        JP_PUT(o + 2 * i + 8, _mm_unpackhi_epi16(a, b));
+    }
+#endif
+    for (; i < n; i++) { o[2 * i] = (uint16_t)(u[i] << up); o[2 * i + 1] = (uint16_t)(v[i] << up); }
+}
+
+static void row_weave8(const uint8_t *u, const uint8_t *v, uint8_t *o, int n) {
+    int i = 0;
+#ifdef JP_SSE2
+    for (; i + 16 <= n; i += 16) {
+        __m128i a = _mm_loadu_si128((const __m128i *)(u + i)), b = _mm_loadu_si128((const __m128i *)(v + i));
+        JP_PUT(o + 2 * i, _mm_unpacklo_epi8(a, b));
+        JP_PUT(o + 2 * i + 16, _mm_unpackhi_epi8(a, b));
+    }
+#endif
+    for (; i < n; i++) { o[2 * i] = u[i]; o[2 * i + 1] = v[i]; }
+}
+
+// 4:2:2 to 4:2:0: the rounded mean of two chroma rows, n samples, shifted up (exactly (a + b + 1) >> 1).
+static void row_mean2_16(const uint16_t *a, const uint16_t *b, uint16_t *o, int n) {
+    int i = 0;
+#ifdef JP_SSE2
+    for (; i + 8 <= n; i += 8)
+        _mm_storeu_si128((__m128i *)(o + i), _mm_avg_epu16(_mm_loadu_si128((const __m128i *)(a + i)), _mm_loadu_si128((const __m128i *)(b + i))));
+#endif
+    for (; i < n; i++) o[i] = (uint16_t)((a[i] + b[i] + 1) >> 1);
+}
+
+static void row_mean2_8(const uint8_t *a, const uint8_t *b, uint8_t *o, int n) {
+    int i = 0;
+#ifdef JP_SSE2
+    for (; i + 16 <= n; i += 16)
+        _mm_storeu_si128((__m128i *)(o + i), _mm_avg_epu8(_mm_loadu_si128((const __m128i *)(a + i)), _mm_loadu_si128((const __m128i *)(b + i))));
+#endif
+    for (; i < n; i++) o[i] = (uint8_t)((a[i] + b[i] + 1) >> 1);
+}
+
+// 4:4:4 to 4:2:0: the rounded mean of each 2×2 block, n outputs from 2n samples of two rows. Samples of at most 14
+// bits, so the sums fit.
+static void row_box16(const uint16_t *a, const uint16_t *b, uint16_t *o, int n) {
+    int i = 0;
+#ifdef JP_SSE2
+    __m128i one = _mm_set1_epi16(1), two = _mm_set1_epi32(2);
+    for (; i + 8 <= n; i += 8) {
+        __m128i lo = _mm_add_epi16(_mm_loadu_si128((const __m128i *)(a + 2 * i)), _mm_loadu_si128((const __m128i *)(b + 2 * i)));
+        __m128i hi = _mm_add_epi16(_mm_loadu_si128((const __m128i *)(a + 2 * i + 8)), _mm_loadu_si128((const __m128i *)(b + 2 * i + 8)));
+        lo = _mm_srai_epi32(_mm_add_epi32(_mm_madd_epi16(lo, one), two), 2);
+        hi = _mm_srai_epi32(_mm_add_epi32(_mm_madd_epi16(hi, one), two), 2);
+        _mm_storeu_si128((__m128i *)(o + i), _mm_packs_epi32(lo, hi));
+    }
+#endif
+    for (; i < n; i++) o[i] = (uint16_t)((a[2 * i] + a[2 * i + 1] + b[2 * i] + b[2 * i + 1] + 2) >> 2);
+}
+
 static void keep_buffer(void *opaque, uint8_t *data) { (void)opaque; (void)data; }
 
 // Writes a kind-1 picture out as tight 4:2:0 planes at w×h (even, at most the picture's size): NV12 (y w×h bytes, uv
-// w×h/2) or, for `wide`, P010's layout (twice that, 16-bit samples in the high bits). 0 on success.
+// w×h/2) or, for `wide`, P010's layout (twice that, 16-bit samples in the high bits).
 static void write_planes(const AVFrame *f, uint8_t *y, uint8_t *uv, int w, int h, int wide) {
     const AVPixFmtDescriptor *d = av_pix_fmt_desc_get(f->format);
     const AVComponentDescriptor *cy = &d->comp[0], *cu = &d->comp[1], *cv = &d->comp[2];
     int bits = cy->depth, up = wide ? 16 - bits : 0, cw = d->log2_chroma_w, ch = d->log2_chroma_h;
+    // Separate Cb and Cr planes of whole samples (the yuv4xxp formats software decoders give): the fast rows.
+    int planar = cu->plane != cv->plane && !cu->offset && !cv->offset && !cu->shift && !cv->shift
+        && cu->step == (wide ? 2 : 1) && cv->step == cu->step;
+    int fast = planar && ((cw == 1 && ch == 1) || (cw == 1 && ch == 0) || (cw == 0 && ch == 0 && (!wide || bits <= 14)));
+    uint8_t *scratch = fast && !(cw == 1 && ch == 1) ? av_malloc((size_t)w * 2 * (wide ? 2 : 1)) : NULL;
+    if (fast && !(cw == 1 && ch == 1) && !scratch) fast = 0;
     // Samples are 1 or 2 bytes (step); some formats keep them in high bits already (shift).
     if (!wide) {
         for (int r = 0; r < h; r++) {
@@ -708,7 +806,7 @@ static void write_planes(const AVFrame *f, uint8_t *y, uint8_t *uv, int w, int h
             uint16_t *o = (uint16_t *)y + (size_t)r * w;
             int st = cy->step / 2;
             if (cy->shift + bits == 16 && st == 1) memcpy(o, s, (size_t)w * 2);
-            else if (st == 1 && cy->shift == 0) for (int c = 0; c < w; c++) o[c] = (uint16_t)(s[c] << up);
+            else if (st == 1 && cy->shift == 0) row_shl16(s, o, w, up);
             else for (int c = 0; c < w; c++) o[c] = (uint16_t)((s[c * st] >> cy->shift) << up);
         }
     }
@@ -717,11 +815,37 @@ static void write_planes(const AVFrame *f, uint8_t *y, uint8_t *uv, int w, int h
         int r0 = (2 * r) >> ch, r1 = (2 * r + 1) >> ch;
         const uint8_t *u0 = f->data[cu->plane] + (size_t)r0 * f->linesize[cu->plane], *u1 = f->data[cu->plane] + (size_t)r1 * f->linesize[cu->plane];
         const uint8_t *v0 = f->data[cv->plane] + (size_t)r0 * f->linesize[cv->plane], *v1 = f->data[cv->plane] + (size_t)r1 * f->linesize[cv->plane];
+        int n = w / 2;
+        if (fast && !wide) {
+            uint8_t *o = uv + (size_t)r * w, *mu = scratch, *mv = scratch + n;
+            if (cw == 1 && ch == 1) row_weave8(u0, v0, o, n);
+            else if (ch == 0 && cw == 1) { row_mean2_8(u0, u1, mu, n); row_mean2_8(v0, v1, mv, n); row_weave8(mu, mv, o, n); }
+            else {
+                for (int c = 0; c < n; c++) {
+                    mu[c] = (uint8_t)((u0[2 * c] + u0[2 * c + 1] + u1[2 * c] + u1[2 * c + 1] + 2) >> 2);
+                    mv[c] = (uint8_t)((v0[2 * c] + v0[2 * c + 1] + v1[2 * c] + v1[2 * c + 1] + 2) >> 2);
+                }
+                row_weave8(mu, mv, o, n);
+            }
+            continue;
+        }
+        if (fast) {
+            uint16_t *o = (uint16_t *)uv + (size_t)r * w, *mu = (uint16_t *)scratch, *mv = mu + n;
+            const uint16_t *a = (const uint16_t *)u0, *b = (const uint16_t *)u1, *c = (const uint16_t *)v0, *e = (const uint16_t *)v1;
+            if (cw == 1 && ch == 1) row_weave16(a, c, o, n, up);
+            else {
+                if (ch == 0 && cw == 1) { row_mean2_16(a, b, mu, n); row_mean2_16(c, e, mv, n); }
+                else { row_box16(a, b, mu, n); row_box16(c, e, mv, n); }
+                row_weave16(mu, mv, o, n, up);
+            }
+            continue;
+        }
         if (!wide) {
             uint8_t *o = uv + (size_t)r * w;
-            if (cw == 1 && ch == 1) {
-                for (int c = 0; c < w / 2; c++) { o[2 * c] = u0[c * cu->step + cu->offset]; o[2 * c + 1] = v0[c * cv->step + cv->offset]; }
-            } else for (int c = 0; c < w / 2; c++) {
+            if (cw == 1 && ch == 1 && cu->plane == cv->plane && cu->step == 2 && cu->offset == 0 && cv->offset == 1) memcpy(o, u0, (size_t)w);
+            else if (cw == 1 && ch == 1) {
+                for (int c = 0; c < n; c++) { o[2 * c] = u0[c * cu->step + cu->offset]; o[2 * c + 1] = v0[c * cv->step + cv->offset]; }
+            } else for (int c = 0; c < n; c++) {
                 int a = (2 * c) >> cw, b = (2 * c + 1) >> cw;
                 o[2 * c] = (uint8_t)((u0[a * cu->step + cu->offset] + u0[b * cu->step + cu->offset] + u1[a * cu->step + cu->offset] + u1[b * cu->step + cu->offset] + 2) >> 2);
                 o[2 * c + 1] = (uint8_t)((v0[a * cv->step + cv->offset] + v0[b * cv->step + cv->offset] + v1[a * cv->step + cv->offset] + v1[b * cv->step + cv->offset] + 2) >> 2);
@@ -731,11 +855,8 @@ static void write_planes(const AVFrame *f, uint8_t *y, uint8_t *uv, int w, int h
             #define S(row, comp, i) ((((const uint16_t *)((row) + (comp)->offset))[(i) * ((comp)->step / 2)]) >> (comp)->shift)
             if (cw == 1 && ch == 1) {
                 if (cu->plane == cv->plane && cu->step == 4 && cu->shift + bits == 16) memcpy(o, u0, (size_t)w * 2);
-                else if (cu->plane != cv->plane && cu->step == 2 && cv->step == 2 && !cu->shift && !cv->shift) {
-                    const uint16_t *u = (const uint16_t *)u0, *v = (const uint16_t *)v0;
-                    for (int c = 0; c < w / 2; c++) { o[2 * c] = (uint16_t)(u[c] << up); o[2 * c + 1] = (uint16_t)(v[c] << up); }
-                } else for (int c = 0; c < w / 2; c++) { o[2 * c] = (uint16_t)(S(u0, cu, c) << up); o[2 * c + 1] = (uint16_t)(S(v0, cv, c) << up); }
-            } else for (int c = 0; c < w / 2; c++) {
+                else for (int c = 0; c < n; c++) { o[2 * c] = (uint16_t)(S(u0, cu, c) << up); o[2 * c + 1] = (uint16_t)(S(v0, cv, c) << up); }
+            } else for (int c = 0; c < n; c++) {
                 int a = (2 * c) >> cw, b = (2 * c + 1) >> cw;
                 o[2 * c] = (uint16_t)(((S(u0, cu, a) + S(u0, cu, b) + S(u1, cu, a) + S(u1, cu, b) + 2) >> 2) << up);
                 o[2 * c + 1] = (uint16_t)(((S(v0, cv, a) + S(v0, cv, b) + S(v1, cv, a) + S(v1, cv, b) + 2) >> 2) << up);
@@ -743,6 +864,7 @@ static void write_planes(const AVFrame *f, uint8_t *y, uint8_t *uv, int w, int h
             #undef S
         }
     }
+    av_free(scratch);
 }
 
 __declspec(dllexport) int jp_copy_planes(void *frame, uint8_t *y, uint8_t *uv, int w, int h, int wide) {
@@ -767,6 +889,10 @@ __declspec(dllexport) int jp_copy_planes(void *frame, uint8_t *y, uint8_t *uv, i
     av_frame_free(&t);
     return r < 0 ? -1 : 0;
 }
+
+// While `on`, the decoder skips pictures no other picture refers to (mpv's decoder frame drop): when the player keeps
+// dropping late pictures, decoding fewer lets it catch up instead of falling further behind. Video thread only.
+__declspec(dllexport) void jp_behind(Jp *j, int on) { j->behind = on != 0; }
 
 // How pictures are being decoded: 0 not yet, 1 D3D11VA, 2 NVDEC, 3 software (*threads).
 __declspec(dllexport) int jp_decoder(Jp *j, int *threads) {

@@ -1,0 +1,39 @@
+--- a/crates/rune-media-surface/src/native_surface/mod.rs
++++ b/crates/rune-media-surface/src/native_surface/mod.rs
+@@ -418,6 +418,36 @@
+         )
+     }
+ 
++    /// Like [`Self::push_bytes_with_recycler`], attaching an explicit HDR content peak as
++    /// [`Self::push_bytes_with_peak_nits`] does, so HDR video can reuse its planes too.
++    pub fn push_bytes_with_recycler_and_peak_nits(
++        &self,
++        frame: ByteFrame,
++        frame_id: u64,
++        recycler: Arc<dyn PlaneRecycler>,
++        peak_nits: f32,
++    ) -> Result<(), String> {
++        if let Err(err) = validate_byte_frame(&frame) {
++            types::recycle_planes_guarded(recycler, frame.planes);
++            return Err(err);
++        }
++        let size = [frame.width, frame.height];
++        let (format, color) = (frame.format, frame.color);
++        let mut published = Frame::from_source(
++            frame_id,
++            Source::Bytes(frame),
++            size,
++            format,
++            color,
++            Some(hdr::sanitize_peak_nits(peak_nits)),
++            Orient::UP,
++            crate::frame::FrameStorageKind::Cpu,
++        );
++        published.recycler = Some(recycler);
++        self.replace_with_delta(published, None);
++        Ok(())
++    }
++
+     /// Like [`Self::push_bytes`], turning or flipping the frame with `orient` while sampling.
+     /// Placement uses `orient.upright([frame.width, frame.height])`; see [`Orient`].
+     pub fn push_bytes_oriented(

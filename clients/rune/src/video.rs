@@ -1,8 +1,9 @@
-//! The player's engine on Windows: FFmpeg (native/jp.c) reads the file straight from its URL and decodes the picture
-//! (on the GPU where it can) and the sound to 48 kHz stereo; this module keeps the clock, hands each picture to Rune as
-//! it falls due and plays the sound through Rune's audio output, whose heard-sample count is the clock. A D3D11VA
-//! picture stays on the GPU (`D3d11FrameBridge` copies the decoder's texture slice into a shared texture); one from
-//! NVDEC or the software decoder reaches Rune as NV12 or P010 planes in reused buffers (`Planes`).
+//! The player's engine on Windows, behind `Backend` (backend.rs): FFmpeg (native/jp.c) reads the file straight from its
+//! URL and decodes the picture (on the GPU where it can) and the sound to 48 kHz stereo; this module keeps the clock,
+//! hands each picture to Rune as it falls due and plays the sound through Rune's audio output, whose heard-sample count
+//! is the clock. A D3D11VA picture stays on the GPU (`D3d11FrameBridge` copies the decoder's texture slice into a
+//! shared texture); one from NVDEC or the software decoder reaches Rune as NV12 or P010 planes in reused buffers
+//! (`Planes`), written out as soon as it is decoded.
 
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -14,6 +15,8 @@ use rune::native_surface::windows::{D3d11FrameBridge, SharedTexture, adapter_lui
 use rune::gpu::win_com::{DxWrapper, ID3D11Device as RuneDevice, ID3D11DeviceContext as RuneContext, ID3D11Texture2D as RuneTexture};
 use rune::native_surface::{ByteFrame, ColorInfo, Format, Matrix, PlaneRecycler, Transfer};
 use rune::{AudioOutput, AudioOutputSpec, NativeSurface, SampleFormat, Waker};
+
+use crate::backend::{Backend, Reading, Track};
 use windows::Win32::Foundation::{HMODULE, LUID};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1};
 use windows::Win32::Graphics::Direct3D11::*;
@@ -83,6 +86,7 @@ unsafe extern "C" {
     fn jp_release_video(frame: *mut c_void);
     fn jp_copy_planes(frame: *mut c_void, y: *mut u8, uv: *mut u8, width: c_int, height: c_int, wide: c_int) -> c_int;
     fn jp_decoder(j: *mut c_void, threads: *mut c_int) -> c_int;
+    fn jp_behind(j: *mut c_void, on: c_int);
     fn jp_next_audio(j: *mut c_void, data: *mut *const f32, pts: *mut f64, serial: *mut c_int, ms: c_int) -> c_int;
     fn jp_select_subtitle(j: *mut c_void, index: c_int);
     fn jp_subtitle_at(j: *mut c_void, at: f64, out: *mut Cue) -> c_int;
@@ -98,22 +102,6 @@ unsafe extern "C" {
 fn text(chars: &[c_char]) -> String {
     // SAFETY: the C side always NUL-terminates these fixed buffers (snprintf / memset).
     unsafe { CStr::from_ptr(chars.as_ptr()) }.to_string_lossy().into_owned()
-}
-
-/// Read-ahead and frame counts, sampled for the stats panel and the seek bar.
-#[derive(Clone, Copy, Default)]
-pub struct Reading { pub bytes: i64, pub read_to: f64, pub fps: f64, pub shown: u64, pub dropped: u64 }
-
-/// A track in the file, for the audio picker.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Track {
-    pub index: i32,
-    pub kind: i32,
-    pub label: String,
-    pub text_subtitle: bool,
-    english: bool,
-    original: bool,
-    forced: bool,
 }
 
 /// Seek, presentation and sound submission share this lock. Never wait for packets under it.
@@ -235,13 +223,9 @@ extern "C" fn cancelled(token: *mut c_void) -> c_int {
 }
 
 impl Video {
-    /// Starts opening `url` (a server URL that redirects to the file, or the file) at `start` seconds, off the UI
-    /// thread. `waker` redraws the app when a picture or a state change lands.
-    pub fn open(url: String, start: f64, waker: Option<Waker>, prefs: crate::prefs::Prefs) -> Video {
-        Self::open_after(url, start, waker, prefs, Duration::ZERO)
-    }
-
-    /// Opens after `delay` (a provider that was busy may need a few seconds to let go of the last connection).
+    /// Starts opening `url` (a server URL that redirects to the file, or the file) at `start` seconds after `delay`
+    /// (a provider that was busy may need a few seconds to let go of the last connection), off the UI thread.
+    /// `waker` redraws the app when a picture or a state change lands.
     pub fn open_after(url: String, start: f64, waker: Option<Waker>, prefs: crate::prefs::Prefs, delay: Duration) -> Video {
         let surface = NativeSurface::new();
         if let Some(w) = &waker { surface.set_waker(w.clone()); }
@@ -591,7 +575,12 @@ fn video_loop(s: &Shared, mut bridge: D3d11FrameBridge, context: ID3D11DeviceCon
     let Some(rune_context) = (unsafe { RuneContext::from_raw_borrowed(&raw_context) }) else { s.fail("no D3D11 context"); return };
     let mut said = None;
     let mut pending: Option<JpVideo> = None;
+    // The pending picture's planes when it is a picture in memory, written out as soon as it is decoded, so the copy
+    // happens while the picture waits for its time rather than after (where it made each 4K picture ~10 ms late).
+    let mut prepared: Option<[Vec<u8>; 2]> = None;
     let mut id = 0u64;
+    // Late pictures dropped in a row; from two, the decoder skips the pictures nothing refers to until one is on time.
+    let (mut late_run, mut behind) = (0u32, false);
     let planes = Arc::new(Planes::default());
     let release = |v: JpVideo| unsafe { jp_release_video(v.frame) };
     while !s.quit.load(Ordering::Relaxed) {
@@ -599,7 +588,18 @@ fn video_loop(s: &Shared, mut bridge: D3d11FrameBridge, context: ID3D11DeviceCon
             let mut v: JpVideo = unsafe { std::mem::zeroed() };
             // SAFETY: the player outlives this thread.
             match unsafe { jp_next_video(s.j, &mut v, 20) } {
-                1 => pending = Some(v),
+                1 => {
+                    if v.kind == 1 {
+                        // Not one that will be dropped as late anyway.
+                        let late = { let c = s.clock.lock().unwrap(); v.serial != c.serial || (c.shown == Some(v.serial) && !c.paused && v.pts - s.position(&c) < -0.06) };
+                        if !late {
+                            prepared = planes.fill(&v, (v.width as u32) & !1, (v.height as u32) & !1);
+                            // The decoder can have its picture back now.
+                            if prepared.is_some() { unsafe { jp_release_video(v.frame) }; v.frame = std::ptr::null_mut(); }
+                        }
+                    }
+                    pending = Some(v);
+                }
                 -1 => {
                     let mut c = s.clock.lock().unwrap();
                     if c.serial == v.serial && !c.ended {
@@ -621,7 +621,7 @@ fn video_loop(s: &Shared, mut bridge: D3d11FrameBridge, context: ID3D11DeviceCon
         }
         let v = pending.take().unwrap();
         let c = s.clock.lock().unwrap();
-        if v.serial != c.serial { release(v); continue; }
+        if v.serial != c.serial { release(v); if let Some(p) = prepared.take() { planes.recycle(p); } continue; }
         let first = c.shown != Some(v.serial);
         if !first {
             let delay = v.pts - s.position(&c);
@@ -632,7 +632,22 @@ fn video_loop(s: &Shared, mut bridge: D3d11FrameBridge, context: ID3D11DeviceCon
                 std::thread::sleep(Duration::from_secs_f64(wait));
                 continue;
             }
-            if delay < -0.06 { s.dropped_frames.fetch_add(1, Ordering::Relaxed); release(v); continue; }
+            if delay < -0.06 {
+                s.dropped_frames.fetch_add(1, Ordering::Relaxed);
+                release(v);
+                if let Some(p) = prepared.take() { planes.recycle(p); }
+                late_run += 1;
+                if late_run >= 2 && !behind { behind = true; unsafe { jp_behind(s.j, 1) }; }
+                continue;
+            }
+            if delay > -0.02 {
+                late_run = 0;
+                if behind { behind = false; unsafe { jp_behind(s.j, 0) }; }
+            }
+        } else {
+            // A seek: the decoder is back to every picture.
+            late_run = 0;
+            behind = false;
         }
         drop(c);
         let (width, height) = ((v.width as u32) & !1, (v.height as u32) & !1);
@@ -649,7 +664,8 @@ fn video_loop(s: &Shared, mut bridge: D3d11FrameBridge, context: ID3D11DeviceCon
             // 12-bit arrives as 16-bit samples in the high bits, the same layout and values as P010, so Rune's
             // P010 path shows it exactly.
             let format = match (v.wide != 0, full) { (true, true) => Format::P010Full, (true, false) => Format::P010Video, (false, true) => Format::Nv12Full, (false, false) => Format::Nv12Video };
-            Some(planes.fill(&v, width, height).map(|p| Picture::Bytes(ByteFrame::new(width, height, format, color, p))).ok_or_else(|| "couldn't copy the decoded picture".to_string()))
+            let p = prepared.take().or_else(|| planes.fill(&v, width, height));
+            Some(p.map(|p| Picture::Bytes(ByteFrame::new(width, height, format, color, p))).ok_or_else(|| "couldn't copy the decoded picture".to_string()))
         };
         if said != Some((color, full)) {
             said = Some((color, full));
@@ -669,8 +685,9 @@ fn video_loop(s: &Shared, mut bridge: D3d11FrameBridge, context: ID3D11DeviceCon
         // that waits on the UI thread would stop both (the player and the whole window froze).
         let pushed = match frame {
             Picture::Shared(frame) => s.surface.push_shared({ let f = frame.with_color(color).with_full_range(full); if peak > 0.0 { f.with_hdr_peak_nits(peak) } else { f } }, id),
-            // Rune takes a peak or a recycler, not both: HDR pictures with a known peak allocate their planes.
-            Picture::Bytes(frame) if peak > 0.0 => s.surface.push_bytes_with_peak_nits(frame, id, peak),
+            // HDR pictures reuse their planes too (rune-bytes-recycler-peak.patch): fresh 25 MB planes for each 4K
+            // picture cost about 10 ms of page faults on their own.
+            Picture::Bytes(frame) if peak > 0.0 => s.surface.push_bytes_with_recycler_and_peak_nits(frame, id, planes.clone(), peak),
             Picture::Bytes(frame) => s.surface.push_bytes_with_recycler(frame, id, planes.clone()),
         };
         if pushed.is_err() {
@@ -745,6 +762,30 @@ fn audio_loop(s: &Shared) {
             std::thread::sleep(Duration::from_millis(5));
         }
     }
+}
+
+impl Backend for Video {
+    fn surface(&self) -> &NativeSurface { Video::surface(self) }
+    fn failed(&self) -> Option<String> { Video::failed(self) }
+    fn loading(&self) -> bool { Video::loading(self) }
+    fn ended(&self) -> bool { Video::ended(self) }
+    fn playing(&self) -> bool { Video::playing(self) }
+    fn time(&self) -> f64 { Video::time(self) }
+    fn duration(&self) -> f64 { Video::duration(self) }
+    fn speed(&self) -> f64 { Video::speed(self) }
+    fn set_playing(&self, play: bool) { Video::set_playing(self, play) }
+    fn seek(&self, to: f64) { Video::seek(self, to) }
+    fn set_speed(&self, speed: f64) { Video::set_speed(self, speed) }
+    fn set_volume(&self, volume: f32) { Video::set_volume(self, volume) }
+    fn tracks(&self) -> Arc<[Track]> { Video::tracks(self) }
+    fn audio_track(&self) -> i32 { Video::audio_track(self) }
+    fn select_audio(&self, index: i32) { Video::select_audio(self, index) }
+    fn subtitle_track(&self) -> i32 { Video::subtitle_track(self) }
+    fn select_subtitle(&self, index: i32) { Video::select_subtitle(self, index) }
+    fn subtitle_at(&self, at: f64) -> Option<String> { Video::subtitle_at(self, at) }
+    fn badge(&self) -> Option<String> { Video::badge(self) }
+    fn reading(&self) -> Option<Reading> { Video::reading(self) }
+    fn facts(&self, fps: f64) -> Vec<(&'static str, String)> { Video::facts(self, fps) }
 }
 
 pub fn wall_time(seconds: f64) -> String {

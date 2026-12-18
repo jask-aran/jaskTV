@@ -1413,7 +1413,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32) -> El {
     }
     #[cfg(windows)]
     if p.stats_open {
-        if let Some(v) = &p.video { root = root.child(stats_panel(v, p, t, s.fullscreen)); }
+        if let Some(v) = &p.video { root = root.child(stats_panel(v.as_ref(), p, t, s.fullscreen)); }
     }
     #[cfg(windows)]
     if p.player_menu == Some(PlayerMenu::Speed) {
@@ -1437,7 +1437,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32) -> El {
     }
     #[cfg(windows)]
     if p.player_menu == Some(PlayerMenu::Tracks) {
-        if let Some(v) = &p.video { root = root.child(tracks_panel(v, h)); }
+        if let Some(v) = &p.video { root = root.child(tracks_panel(v.as_ref(), h)); }
     }
     root
 }
@@ -1445,7 +1445,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32) -> El {
 /// Stream info, laid out as the Android player's: a header with how healthily it plays, the stream's own bitrate
 /// with its last minute drawn, then what is playing.
 #[cfg(windows)]
-fn stats_panel(v: &crate::video::Video, p: &Play, t: f64, fullscreen: bool) -> El {
+fn stats_panel(v: &dyn crate::backend::Backend, p: &Play, t: f64, fullscreen: bool) -> El {
     let st = &p.stream;
     let ahead = (st.last.read_to - t).max(0.0);
     let (health, color) = if p.loading() { ("Buffering", c(0xFFB74D)) }
@@ -1488,7 +1488,7 @@ fn stats_panel(v: &crate::video::Video, p: &Play, t: f64, fullscreen: bool) -> E
 }
 
 #[cfg(windows)]
-fn tracks_panel(v: &crate::video::Video, h: f32) -> El {
+fn tracks_panel(v: &dyn crate::backend::Backend, h: f32) -> El {
     let tracks = v.tracks();
 
     let mut panel = row().key("tracks").pin(None, None, Some(28.0), Some(120.0))

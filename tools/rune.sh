@@ -11,6 +11,8 @@ mkdir -p "$rune/examples/jasktv"
 rsync -a --delete clients/rune/ "$rune/examples/jasktv/" --exclude target
 # Rune patches jaskTV needs (10-bit P010 on DX12), applied once.
 git -C "$rune" apply --reverse --check "$PWD/clients/rune/native/rune-dx12-p010.patch" 2>/dev/null || git -C "$rune" apply "$PWD/clients/rune/native/rune-dx12-p010.patch"
+# (and HDR video reusing its picture planes, push_bytes_with_recycler_and_peak_nits).
+git -C "$rune" apply --reverse --check "$PWD/clients/rune/native/rune-bytes-recycler-peak.patch" 2>/dev/null || git -C "$rune" apply "$PWD/clients/rune/native/rune-bytes-recycler-peak.patch"
 # The client runs core inside itself (rust/core): a copy of rust/ beside the Rune checkout, which the copied
 # Cargo.toml points at (its own workspace, so core keeps its settings).
 rsync -a --delete rust/ /mnt/c/Users/jaska/jaskTV-build/jasktv-rust/ --exclude target --exclude dist

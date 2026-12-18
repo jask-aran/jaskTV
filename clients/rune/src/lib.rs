@@ -8,6 +8,8 @@ mod net;
 pub mod prefs;
 #[cfg(windows)]
 mod video;
+#[cfg(windows)]
+mod backend;
 mod ui;
 mod components;
 #[cfg(windows)]
@@ -51,7 +53,7 @@ struct SourcesSheet {
 /// The stats panel's measurements, sampled once a second while playing.
 #[derive(Default)]
 pub struct StreamStats {
-    #[cfg(windows)] pub last: video::Reading,
+    #[cfg(windows)] pub last: backend::Reading,
     pub at: f64,
     /// (bytes, video seconds read) points while reading moves forward, for the stream's own bitrate.
     pub media: std::collections::VecDeque<(i64, f64)>,
@@ -96,10 +98,10 @@ pub struct Play {
     /// The fraction of the seek bar under the pointer, for its time tooltip.
     pub hover_at: Option<f32>,
     pub error: Option<String>,
-    /// On Windows, FFmpeg plays the file itself (video.rs); None once it fell back to the server's remuxed stream
-    /// (`player`), which restarts at every seek. The browser always uses that stream.
+    /// On Windows, the platform's engine plays the file itself (backend.rs; FFmpeg there); None once it fell back to
+    /// the server's remuxed stream (`player`), which restarts at every seek. The browser always uses that stream.
     #[cfg(windows)]
-    pub video: Option<video::Video>,
+    pub video: Option<Box<dyn backend::Backend>>,
     /// Times direct play was tried again after the provider said it was busy (a 5xx: its connection limit).
     #[cfg(windows)]
     pub busy_tries: u32,
@@ -614,7 +616,7 @@ impl State {
         if let Some(old) = self.play.take().and_then(|p| p.player) { old.pause(); }
         let start = item.start.filter(|ms| *ms > 5_000).map(|ms| ms as f64 / 1000.0).unwrap_or(0.0);
         #[cfg(windows)]
-        let video = video::Video::open(net::url(&format!("/api/direct?k={}", enc(&item.media_key))), start, self.waker.clone(), self.prefs.clone());
+        let video = backend::open(net::url(&format!("/api/direct?k={}", enc(&item.media_key))), start, self.waker.clone(), self.prefs.clone(), std::time::Duration::ZERO);
         self.play = Some(Play {
             player: None, previous: None, opened: false, item, queue, offset: start, duration: 0.0,
             saved_at: self.clock, shown_until: self.clock + 3.0, scrub: None, hover_at: None, error: None,
@@ -702,7 +704,7 @@ impl State {
 /// One stream sample: bitrate as bits read per second of video read (right even while the read-ahead is full and
 /// reading pauses), download as bits per wall second, drops over the last 10 s.
 #[cfg(windows)]
-fn sample(st: &mut StreamStats, r: video::Reading, now: f64) {
+fn sample(st: &mut StreamStats, r: backend::Reading, now: f64) {
     st.at = now;
     st.last = r;
     st.wall.push_back((now, r.bytes)); while st.wall.len() > 6 { st.wall.pop_front(); }
@@ -823,7 +825,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                     let at = if p.is_live() { 0.0 } else { p.time() };
                     let url = net::url(&format!("/api/direct?k={}", enc(&p.item.media_key)));
                     // 2 s apart, about 20 s in all: providers can take that long to let go of a closed stream.
-                    p.video = Some(video::Video::open_after(url, at, waker.clone(), prefs.clone(), std::time::Duration::from_secs(2)));
+                    p.video = Some(backend::open(url, at, waker.clone(), prefs.clone(), std::time::Duration::from_secs(2)));
                     p.apply_volume();
                     tx.wake_after(std::time::Duration::from_millis(250));
                     return true;
