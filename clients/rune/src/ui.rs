@@ -17,8 +17,13 @@ use crate::{Dest, Play, State};
 
 /// On Android, controls a TV remote can reach: `tv` makes a control a focus stop, `tv_scope` lets the arrow keys
 /// move focus to the nearest stop inside it. Elsewhere both leave the element as it is.
-trait Tv { fn tv(self) -> Self; fn tv_scope(self) -> Self; fn tv_first(self) -> Self; }
+trait Tv { fn tv(self) -> Self; fn tv_scope(self) -> Self; fn tv_first(self) -> Self; fn tv_follow(self, card: &Card) -> Self; }
 impl Tv for El {
+    /// The backdrop and details that follow the pointer over a card follow the remote's focus too.
+    #[cfg(target_os = "android")]
+    fn tv_follow(self, card: &Card) -> El { self.on_focus_change(hover(card)) }
+    #[cfg(not(target_os = "android"))]
+    fn tv_follow(self, _card: &Card) -> El { self }
     #[cfg(target_os = "android")]
     fn tv(self) -> El { self.focusable(true) }
     #[cfg(target_os = "android")]
@@ -140,6 +145,18 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         if s.devices.open { return root.child(crate::devices::sheet(s, h)); }
         return root;
     }
+    // A phone keeps the pages clear of its camera cutout and system bars (the player still fills the screen).
+    #[cfg(target_os = "android")]
+    {
+        let [t, r, b, l] = cx.safe_area();
+        if t + r + b + l > 0.0 {
+            return el().w_full().h_full().fill(c(CANVAS)).pt(t).pr(r).pb(b).pl(l).child(browse(s, w - l - r, h - t - b));
+        }
+    }
+    browse(s, w, h)
+}
+
+fn browse(s: &State, w: f32, h: f32) -> El {
     if !s.signed_in() { return sign_in_page(s, w, h).tv_scope(); }
     let page = if let Some(open) = s.open.last() { title_page(s, open, w, h) }
         else if s.results.is_some() || !s.searched.is_empty() { search_page(s, w) }
@@ -400,7 +417,7 @@ fn keep_watching_row(s: &State, w: &Watching, i: usize) -> El {
     let detail = [w.detail.clone(), w.left.clone()].into_iter().flatten().collect::<Vec<_>>().join(" · ");
     let item = w.clone();
     row().key(format!("kw-{i}")).w_full().h(WATCH_H).radius(12.0).px(8.0).gap(10.0).items_center().hover_fill(white(0.08)).cursor(Cursor::Pointer)
-        .on_hover_change(hover(&w.card))
+        .on_hover_change(hover(&w.card)).tv_follow(&w.card)
         .help(if w.play.is_some() { "Resume" } else { "Open" })
         .tv().on_press(move |s: &mut State, tx: &mut Tx| match item.play.clone() {
             Some(p) => { let next = p.next.clone(); s.play(p, next); }
@@ -509,7 +526,7 @@ fn poster_card(s: &State, card: &Card, width: f32, key: String) -> El {
         poster = poster.child(pill);
     }
     let open = card.clone();
-    col().key(key).w(width).pt(O + 1.0).on_hover_change(hover(card)).cursor(Cursor::Pointer).hover_scale(1.04)
+    col().key(key).w(width).pt(O + 1.0).on_hover_change(hover(card)).tv_follow(card).cursor(Cursor::Pointer).hover_scale(1.04)
         .tv().on_press(move |s: &mut State, tx: &mut Tx| s.open_card(open.clone(), tx))
         .child(poster)
         .child(label(card.title.clone(), 14.0, 500.0, c(INK)).wrap().max_lines(2).h(40.0).pt(5.0))
@@ -530,7 +547,7 @@ fn wide_card(s: &State, card: &Card, width: f32, key: String, progress: Option<f
             .child(el().h_full().w(width * (p as f32).clamp(0.0, 1.0)).fill(Color::WHITE)));
     }
     let open = card.clone();
-    el().key(key).w(width).cursor(Cursor::Pointer).hover_scale(1.03).on_hover_change(hover(card))
+    el().key(key).w(width).cursor(Cursor::Pointer).hover_scale(1.03).on_hover_change(hover(card)).tv_follow(card)
         .tv().on_press(move |s: &mut State, tx: &mut Tx| s.open_card(open.clone(), tx)).child(img)
 }
 
@@ -631,7 +648,7 @@ fn hero(s: &State, home: &Home, i: usize, w: f32, h: f32) -> El {
     if !facts.is_empty() { text_block = text_block.child(label(facts, 14.0, 500.0, c(0xC9C5C0)).truncate()); }
     if let Some(o) = &card.overview { text_block = text_block.child(label(o.clone(), 14.0, 400.0, c(0xDADADA)).wrap().max_lines(3).pt(12.0)); }
     let open = card.clone();
-    let details = row().key("hero-details").on_hover_change(hover(card)).h(52.0).px(26.0).gap(6.0).radius(26.0).items_center().cursor(Cursor::Pointer)
+    let details = row().key("hero-details").on_hover_change(hover(card)).tv_follow(card).h(52.0).px(26.0).gap(6.0).radius(26.0).items_center().cursor(Cursor::Pointer)
         .backdrop_blur(20.0).fill(white(0.16)).border_gradient(1.0, white(0.42), white(0.12)).hover_fill(white(0.24))
         .tv().on_press(move |s: &mut State, tx: &mut Tx| s.open_card(open.clone(), tx))
         .child(icon(&icons::INFO, 22.0).color(Color::WHITE)).child(label("Details", 14.0, 600.0, Color::WHITE));
