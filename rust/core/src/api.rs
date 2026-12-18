@@ -364,21 +364,22 @@ impl Api {
     fn home(&self, core: &Core, ix: &Index, shows: bool, logos: bool) -> Value {
         let lists = self.rankings(core, shows);
         let owned: Vec<Owned> = owned(core).into_iter().filter(|o| o.show == shows).collect();
-        let owned_keys: HashSet<String> = owned.iter().map(|o| o.own_key.clone()).collect();
+        let owned_keys: HashSet<&str> = owned.iter().map(|o| o.own_key.as_str()).collect();
         let card = |id: i64| -> Option<Value> {
             let (info, q) = if shows { (ix.tv.get(&id)?, ix.shows.get(&id)?.iter().map(|c| c.quality).max().unwrap_or(0)) }
                 else { (ix.movies.get(&id)?, ix.films.get(&id)?.iter().map(|c| c.quality).max().unwrap_or(0)) };
             let mut c = info_card(info, shows, q);
-            c["owned"] = json!(owned_keys.contains(&own_key(&info.title, info.year)));
+            c["owned"] = json!(owned_keys.contains(own_key(&info.title, info.year).as_str()));
             Some(c)
         };
         let mut used = HashSet::new();
         let mut pick = |list: &str, count: usize, need_backdrop: bool| -> Vec<Value> {
-            let ids = lists.iter().find(|(n, _)| *n == list).map(|(_, l)| l.clone()).unwrap_or_default();
+            let ids = lists.iter().find(|(n, _)| *n == list).map(|(_, l)| l.as_slice()).unwrap_or_default();
             let mut seen = HashSet::new();
-            let available: Vec<Value> = ids.iter().filter_map(|id| card(*id)).filter(|c| seen.insert(c["key"].as_str().unwrap_or("").to_string())).collect();
-            let mut out = Vec::new();
-            for (i, mut c) in available.into_iter().enumerate() {
+            let available = ids.iter().filter_map(|id| card(*id)).filter(|c| seen.insert(c["key"].as_str().unwrap_or("").to_string()));
+            let mut out = Vec::with_capacity(count);
+            // Count available titles before skipping hero picks, preserving their original ranks.
+            for (i, mut c) in available.enumerate() {
                 if list == "trending" { c["rank"] = json!(i + 1); }
                 let key = c["key"].as_str().unwrap_or("").to_string();
                 if used.contains(&key) || (need_backdrop && c["backdrop"].is_null()) { continue; }
@@ -407,8 +408,13 @@ impl Api {
         }
         let order = if shows { &ix.show_order } else { &ix.movie_order };
         let all: Vec<Value> = order.iter().take(400).filter_map(|id| card(*id)).collect();
-        json!({ "featured": featured, "shelves": shelves, "allTitle": if shows { "All shows" } else { "All movies" }, "all": all,
-            "owned": owned.into_iter().map(|o| o.card).collect::<Vec<_>>() })
+        // Move the finished cards into the response without serializing each Value again.
+        let mut home = json!({ "allTitle": if shows { "All shows" } else { "All movies" } });
+        home["featured"] = Value::Array(featured);
+        home["shelves"] = Value::Array(shelves);
+        home["all"] = Value::Array(all);
+        home["owned"] = Value::Array(owned.into_iter().map(|o| o.card).collect());
+        home
     }
 
     // ---- a title ------------------------------------------------------------------------------------------------
