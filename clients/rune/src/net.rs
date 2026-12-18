@@ -97,6 +97,14 @@ mod pool {
         Mutex::new(tx)
     }
     /// API requests: few, small, never queued behind images.
+    // Remote presses must arrive in order, even while other workers fetch artwork and titles.
+    pub fn post(path: &str, job: Job) {
+        static REMOTE: OnceLock<Mutex<Sender<Job>>> = OnceLock::new();
+        if path.starts_with("/api/devices/") && path.ends_with("/command") {
+            let _ = REMOTE.get_or_init(|| start(1)).lock().unwrap().send(job);
+        } else { api(job); }
+    }
+
     pub fn api(job: Job) { let _ = JOBS.get_or_init(|| start(4)).lock().unwrap().send(job); }
 
     pub fn image(url: String, ahead: bool, job: Job) {
@@ -166,7 +174,7 @@ pub fn post_then(handle: &AppHandle<State>, path: &str, body: String,
     let target = url(path);
     let handle = handle.clone();
     #[cfg(not(target_arch = "wasm32"))]
-    pool::api(Box::new(move || {
+    pool::post(path, Box::new(move || {
         let result = pool::agent().post(&target).header("Content-Type", "text/plain").send(body.as_bytes()).map_err(|e| e.to_string())
             .and_then(|mut r| r.body_mut().read_to_vec().map_err(|e| e.to_string()))
             .and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string()));

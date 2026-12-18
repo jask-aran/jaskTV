@@ -98,7 +98,6 @@ impl LanPeer {
         let devices = self.devices.lock().unwrap();
         for id in &linked {
             if devices.1.iter().any(|d| d["id"] == *id) { continue; }
-            if out.iter().any(|d| d["id"].as_str() == Some(id)) { continue; }
             let p = presence.get(id);
             if self.link.in_app() && p.is_none() { continue; }
             out.push(json!({ "id": id, "name": p.map(|p| p["name"].clone()).unwrap_or(json!("Device")),
@@ -206,9 +205,13 @@ impl LanPeer {
                     match event {
                         mdns_sd::ServiceEvent::ServiceResolved(info) => {
                             let Some(id) = info.get_property_val_str("d") else { continue };
-                            if id == me || id.is_empty() || known.len() >= 128 { continue; }
+                            if id == me || id.is_empty() || (known.len() >= 128 && !known.contains_key(info.get_fullname())) { continue; }
                             if let Some(ip) = info.get_addresses().iter().find(|ip| ip.is_ipv4()) {
-                                known.insert(info.get_fullname().to_string(), (id.to_string(), std::net::SocketAddr::new(*ip, info.get_port())));
+                                let endpoint = (id.to_string(), std::net::SocketAddr::new(*ip, info.get_port()));
+                                if known.get(info.get_fullname()) != Some(&endpoint) {
+                                    known.insert(info.get_fullname().to_string(), endpoint);
+                                    retry = Instant::now();
+                                }
                             }
                         }
                         mdns_sd::ServiceEvent::ServiceRemoved(_, name) => { known.remove(&name); }
@@ -217,8 +220,8 @@ impl LanPeer {
                 }
             }
             if !known.is_empty() && Instant::now() >= copy_at {
-                copy_at = Instant::now() + Duration::from_secs(30);
                 let linked = self.linked();
+                copy_at = Instant::now() + Duration::from_secs(if linked.is_empty() { 2 } else { 30 });
                 for (id, addr) in known.values().filter(|(id, _)| linked.contains(id)) {
                     for source in self.matcher.sources() { let _ = jobs.try_send((id.clone(), *addr, source)); }
                 }
@@ -252,6 +255,8 @@ impl LanPeer {
     }
 
     fn serve(self: &Arc<Self>, stream: TcpStream, me: &str, key: &AccountKey, dial: Option<String>, proven: &mut bool) -> Option<()> {
+        // Accepted sockets may inherit nonblocking mode from the listener on Windows.
+        stream.set_nonblocking(false).ok()?;
         stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
         stream.set_nodelay(true).ok();
         stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
