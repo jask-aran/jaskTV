@@ -218,7 +218,17 @@ async function renderOverview() {
         return `<tr><td>${esc(byKey[src] || "Playlist")} · ${esc(LIST_NAMES[action])}</td><td class="n">${action === "xmltv" ? mb(v.bytes) : num(v.items)}</td>
           <td class="n muted">${ago(v.fetched_at)}</td></tr>${v.last_error ? `<tr><td colspan=3 class="err">${esc(v.last_error)}</td></tr>` : ""}`; }).join("");
     const m = st.matching || {};
-    const pct = m.films_checked ? Math.round((100 * (m.films_matched || 0)) / m.films_checked) : 0;
+    const matching = [["Film", "films", "film_scan"], ["TV show", "shows", "show_scan"]].map(([label, part, scan]) => {
+      const work = m[part] || {};
+      const checked = m[part + "_checked"] || 0;
+      const matched = m[part + "_matched"];
+      const done = (work.total || 0) - (work.pending || 0);
+      const progress = work.total > 0 ? Math.floor(100 * done / work.total) : 0;
+      const status = { checking: `Checking ${part} catalogue…`, complete: `${label} matching complete`, waiting: `${label} matching waiting to retry` }[m[scan]] || "";
+      const activity = fresh && work.active === true ? `<div class="row" style="margin-top:6px"><span>Checking new or changed ${part}</span><span class="v">${num(done)} of ${num(work.total)}</span></div><div class="bar"><i style="width:${progress}%"></i></div>` : fresh && status ? `<div class="row" style="margin-top:6px">${status}</div>` : "";
+      const result = checked && typeof matched === "number" ? `<div class="row"><span>${label} match rate</span><span class="v">${Math.round(100 * matched / checked)}% · ${num(matched)} of ${num(checked)} checked</span></div><div class="sub">${num(checked - matched)} without a match</div>` : checked ? `<div class="row"><span>${label} checked</span><span class="v">${num(checked)}</span></div>` : "";
+      return activity + result;
+    }).join("");
     const svc = st.services || {};
     const trackers = (st.indexers || []).filter((i) => i.enabled).map((i) => i.name);
     const service = (name, s, detail) => s ? `<div class="row"><span><span class="dot ${s.running ? "ok" : "bad"}"></span>&nbsp; ${name} <span class="muted">${esc(s.version)}</span></span><span class="v">${detail}</span></div>` : "";
@@ -229,7 +239,7 @@ async function renderOverview() {
       <div class="sub">${helper ? "Helper: lists, guide, matching, posters" : "Full core: also torrents and streaming"} · v${esc(k.version)} · ${fresh ? "seen" : "last seen"} ${ago(at)}</div>
       <div class="chips">${(k.addresses || []).concat(k.urls || []).map((a) => `<span class="chip">${esc(a)}</span>`).join("")}</div>
       ${lists ? `<table><tr><th>Lists from your provider</th><th class="n">Items</th><th class="n">Fetched</th></tr>${lists}</table>` : `<div class="note">${st.at ? "No lists fetched yet: add a playlist, or wait for this core's first fetch." : "No status yet: this core is on an older version, or hasn't reported."}</div>`}
-      ${m.films_checked ? `<div class="row" style="margin-top:6px"><span>TMDB matching</span><span class="v">${num(m.films_matched)} of ${num(m.films_checked)} films · ${num(m.shows_checked)} shows</span></div><div class="bar"><i style="width:${pct}%"></i></div>` : ""}
+      ${matching}
       ${service("Prowlarr", svc.prowlarr, trackers.length ? esc(trackers.join(", ")) : "no trackers")}
       ${service("TorrServer", svc.torrserver, svc.torrserver?.running ? "streaming torrents" : "stopped")}
       <div class="actions">${buttons}</div>
