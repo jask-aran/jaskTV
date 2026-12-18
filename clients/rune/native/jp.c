@@ -348,6 +348,8 @@ __declspec(dllexport) void jp_close(Jp *j) {
     InterlockedExchange(&j->quit, 1);
     AcquireSRWLockExclusive(&j->lock); WakeAllConditionVariable(&j->moved); ReleaseSRWLockExclusive(&j->lock);
     if (j->thread) { WaitForSingleObject(j->thread, INFINITE); CloseHandle(j->thread); }
+    // No readers remain. Release the provider connection before decoder teardown.
+    avformat_close_input(&j->ic);
     q_clear(&j->vq); q_clear(&j->aq);
     av_frame_free(&j->vframe); av_frame_free(&j->aframe);
     if (j->swr) swr_free(&j->swr);
@@ -361,7 +363,6 @@ __declspec(dllexport) void jp_close(Jp *j) {
     }
     free(j->audio_params);
     free(j->time_bases);
-    avformat_close_input(&j->ic);
     free(j);
 }
 
