@@ -44,6 +44,8 @@ pub struct Open {
     pub season: i64,
     pub guide: Vec<GuideEpisode>,
     sources: Option<SourcesSheet>,
+    /// A cast or crew member's page in place of a title: their TMDB id and, once loaded, what TMDB has on them.
+    pub person: Option<(i64, Option<PersonPage>)>,
 }
 
 /// The sheet belongs to this visit to the title. None for the episode means a film.
@@ -444,7 +446,7 @@ impl State {
     }
 
     fn title(&mut self, card: Card) -> Open {
-        let entry = Open { card, page: None, season: 1, guide: vec![], sources: None };
+        let entry = Open { card, page: None, season: 1, guide: vec![], sources: None, person: None };
         let Some(id) = entry.card.tmdb else { return entry };
         let show = entry.card.show;
         let matches = move |o: &Open| o.card.tmdb == Some(id) && o.card.show == show;
@@ -494,6 +496,23 @@ impl State {
         let card = Card { key: format!("{}:{}", if r.movie { "movie" } else { "show" }, r.tmdb), title: r.title.clone(), poster: r.poster.clone(),
             year: r.year, rating: r.rating, tmdb: Some(r.tmdb), show: !r.movie, ..Default::default() };
         self.open_card(card, tx);
+    }
+
+    /// A person's page: their photo, the facts and biography TMDB has, and what they're known for.
+    pub fn open_person(&mut self, p: &Person, tx: &mut Tx) {
+        self.stir(tx);
+        self.hover = None;
+        let id = p.id;
+        let card = Card { key: format!("person:{id}"), title: p.name.clone(), poster: p.photo.clone(), ..Default::default() };
+        self.open.push(Open { card, page: None, season: 1, guide: vec![], sources: None, person: Some((id, None)) });
+        tx.scroll_to_y("page", 0.0);
+        net::get(&self.handle, &format!("/meta/tmdb/person/{id}?append_to_response=combined_credits"), move |s: &mut State, r: Result<serde_json::Value, String>, _| {
+            let Ok(v) = r else { return };
+            let page = PersonPage::from_tmdb(&v);
+            for o in s.open.iter_mut() {
+                if let Some((pid, slot @ None)) = &mut o.person { if *pid == id { *slot = Some(page.clone()); } }
+            }
+        });
     }
 
     pub fn load_guide(&mut self, at: usize, season: i64) {

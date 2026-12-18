@@ -187,7 +187,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
 
 fn browse(s: &State, w: f32, h: f32) -> El {
     if !s.signed_in() { return sign_in_page(s, w, h).tv_scope(); }
-    let page = if let Some(open) = s.open.last() { title_page(s, open, w, h) }
+    let page = if let Some(open) = s.open.last() { match &open.person { Some((_, p)) => person_page(s, &open.card, p.as_ref(), w), None => title_page(s, open, w, h) } }
         else if s.results.is_some() || !s.searched.is_empty() { search_page(s, w) }
         else { match s.dest {
             Dest::Movies | Dest::Shows => home_page(s, if s.dest == Dest::Shows { 1 } else { 0 }, w, h),
@@ -1338,10 +1338,41 @@ fn guide(s: &State, open: &crate::Open, d: Option<&Details>) -> El {
 }
 
 fn cast_card(s: &State, p: &Person, n: usize) -> El {
-    col().key(format!("cast-{n}")).w(110.0).gap(6.0).items_center()
+    let who = p.clone();
+    col().key(format!("cast-{n}")).w(110.0).gap(6.0).items_center().cursor(Cursor::Pointer).hover_scale(1.04)
+        .tv().on_press(move |s: &mut State, tx: &mut Tx| s.open_person(&who, tx))
         .child(art(s, p.photo.as_deref(), "w185", el().size(96.0, 96.0).radius(48.0).clip_rounded(48.0).fill(c(0x26231F))))
         .child(label(p.name.clone(), 13.0, 600.0, c(INK)).truncate().max_w(110.0))
         .child(label(p.role.clone().unwrap_or_default(), 11.0, 400.0, c(DIM)).truncate().max_w(110.0))
+}
+
+/// A cast or crew member: their photo, name, what they're known for and when they were born, the biography, then
+/// the titles they're best known for (a press opens one), as the Compose app's PersonScreen has it.
+fn person_page(s: &State, card: &Card, page: Option<&PersonPage>, w: f32) -> El {
+    let inset = page_start() + 44.0;
+    let photo = art(s, page.and_then(|p| p.photo.as_deref()).or(card.poster.as_deref()), "w342",
+        el().w(180.0).h(270.0).radius(14.0).clip_rounded(14.0).fill(c(0x26231F)));
+    let mut facts = col().grow(1.0).shrink().gap(10.0).max_w(760.0)
+        .child(label(page.map(|p| p.name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| card.title.clone()), 34.0, 700.0, c(INK)).wrap());
+    let Some(p) = page else {
+        return col().w_full().pt(96.0).pb(48.0).gap(24.0)
+            .child(row().pl(inset).pr(44.0).gap(28.0).items_start().child(photo).child(facts.child(label("Loading…", 14.0, 400.0, c(DIM)))));
+    };
+    let sub = [p.department.clone(), p.born.clone()].into_iter().flatten().collect::<Vec<_>>().join("  ·  ");
+    if !sub.is_empty() { facts = facts.child(label(sub, 14.0, 500.0, c(DIM)).wrap()); }
+    if let Some(bio) = &p.bio {
+        // A focus stop, so a TV remote can rest on it.
+        facts = facts.child(label(bio.chars().take(1400).collect::<String>(), 14.0, 400.0, white(0.8)).wrap().max_lines(10).key("bio").tv());
+    }
+    let header = if w - inset < 520.0 { col().pl(inset).pr(16.0).gap(18.0).child(photo).child(facts) }
+        else { row().pl(inset).pr(44.0).gap(28.0).items_start().child(photo).child(facts) };
+    let mut body = col().w_full().pt(96.0).pb(48.0).gap(18.0).child(header);
+    if !p.credits.is_empty() {
+        body = body.child(section_title("Known for").pl(inset).pt(14.0))
+            .child(row().w_full().flex_wrap().gap(16.0).pl(inset).pr(44.0)
+                .children(p.credits.iter().enumerate().map(|(n, r)| ref_card(s, r, format!("known-{n}")))));
+    }
+    body
 }
 
 fn ref_card(s: &State, r: &TitleRef, key: String) -> El {
@@ -1361,7 +1392,8 @@ fn about(d: &Details) -> El {
     if let Some(n) = &d.next_episode { rows.push(("Next episode".into(), n.clone())); }
     if !d.networks.is_empty() { rows.push(("Networks".into(), d.networks.join(", "))); }
     if let (Some(s), Some(v)) = (d.tmdb_score, d.votes) { rows.push(("TMDB".into(), format!("{s:.1} from {v} votes"))); }
-    let mut col_ = col().gap(10.0).pl(page_start() + 44.0).pr(44.0).pt(10.0).child(section_title("About"));
+    // A focus stop of its own, so a TV remote scrolls down to read it.
+    let mut col_ = col().key("about").gap(10.0).pl(page_start() + 44.0).pr(44.0).pt(10.0).tv().child(section_title("About"));
     for (k, v) in rows {
         col_ = col_.child(row().gap(16.0).child(label(k, 13.0, 500.0, c(DIM)).w(140.0)).child(label(v, 13.0, 400.0, c(INK)).wrap().max_w(700.0)));
     }
