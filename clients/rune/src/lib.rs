@@ -98,6 +98,9 @@ pub struct Play {
     /// (`player`), which restarts at every seek. The browser always uses that stream.
     #[cfg(windows)]
     pub video: Option<video::Video>,
+    /// Times direct play was tried again after the provider said it was busy (a 5xx: its connection limit).
+    #[cfg(windows)]
+    pub busy_tries: u32,
 }
 
 impl Play {
@@ -578,6 +581,8 @@ impl State {
             volume: 1.0, muted: false, fill: false, player_menu: None, stats_open: false, stream: StreamStats::default(), was_shown: true,
             #[cfg(windows)]
             video: Some(video),
+            #[cfg(windows)]
+            busy_tries: 0,
         });
         #[cfg(not(windows))]
         self.fall_back(start);
@@ -740,6 +745,8 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             if n > 1 { s.hero[i] = (s.hero[i] + 1) % n; changed = true; tx.animated(); }
         }
     }
+    #[cfg(windows)]
+    let (waker, prefs) = (s.waker.clone(), s.prefs.clone());
     if let Some(p) = &mut s.play {
         if now - p.saved_at > 10.0 { p.saved_at = now; save_position(p); }
         let state = p.player.as_ref().map(|pl| pl.state());
@@ -748,6 +755,17 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             p.duration = v.duration();
             p.opened |= !v.loading();
             if let Some(why) = v.failed() {
+                // The provider busy (5xx: another stream holds its connection, or the last one hasn't closed yet):
+                // direct play again shortly, for up to about 10 s, rather than the server's stream.
+                if why.contains("5XX") && p.busy_tries < 6 {
+                    p.busy_tries += 1;
+                    eprintln!("jasktv: the provider is busy ({why}); trying again ({})", p.busy_tries);
+                    let at = p.time();
+                    let url = net::url(&format!("/api/direct?k={}", enc(&p.item.media_key)));
+                    p.video = Some(video::Video::open(url, at, waker.clone(), prefs.clone()));
+                    tx.wake_after(std::time::Duration::from_millis(250));
+                    return true;
+                }
                 // FFmpeg couldn't open or decode it here: the server's stream instead.
                 eprintln!("jasktv: FFmpeg didn't play this ({why}); using the server's stream");
                 let at = p.time();
@@ -874,8 +892,9 @@ pub fn start() {
     spec.poll = Some(poll);
     let app = App::new(spec).titlebar(Titlebar::new(40.0)).on_key_capture(on_key)
         .on_focus(|s: &mut State, focused: bool, tx: &mut Tx| if focused && s.play.is_none() { s.stir(tx); });
+    // The exe's own icon (build.rs embeds assets/jasktv.ico as resource 1) on the window and the taskbar.
     #[cfg(windows)]
-    let app = app.on_window(set_window_icon);
+    rune::set_app_icon_resource(1);
     let handle = app.handle();
     let ready = handle.clone();
     app.init(move || State {
@@ -979,31 +998,3 @@ fn set_inks(inks: &[rune::Live<[f32; 4]>; 4], accent: [f32; 3]) {
     for (live, t) in inks.iter().zip(tones) { live.set(t); }
 }
 
-#[cfg(windows)]
-fn set_window_icon(window: &rune::WindowHandle) {
-    use rune::raw_window_handle::RawWindowHandle;
-    use windows::core::PCWSTR;
-    use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, WPARAM};
-    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows::Win32::UI::WindowsAndMessaging::*;
-
-    let _ = window.with_raw_handle(|handle| {
-        let RawWindowHandle::Win32(raw) = handle.as_raw() else { return };
-        let hwnd = HWND(raw.hwnd.get() as *mut _);
-        // SAFETY: Rune lends a live HWND on the UI thread. LR_SHARED keeps the icons
-        // owned by Windows for the lifetime of the executable, including window recreation.
-        unsafe {
-            let Ok(module) = GetModuleHandleW(None) else { return };
-            let name = PCWSTR(1 as *const u16); // MAKEINTRESOURCEW(1), winresource's set_icon ID.
-            for (kind, width, height) in [
-                (ICON_BIG, SM_CXICON, SM_CYICON),
-                (ICON_SMALL, SM_CXSMICON, SM_CYSMICON),
-            ] {
-                if let Ok(icon) = LoadImageW(Some(HINSTANCE(module.0)), name, IMAGE_ICON,
-                    GetSystemMetrics(width), GetSystemMetrics(height), LR_SHARED) {
-                    SendMessageW(hwnd, WM_SETICON, Some(WPARAM(kind as usize)), Some(LPARAM(icon.0 as isize)));
-                }
-            }
-        }
-    });
-}

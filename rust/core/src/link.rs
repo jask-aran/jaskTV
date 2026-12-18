@@ -154,6 +154,7 @@ impl Link {
             s.record_rev = 0;
         }
         self.save();
+        self.set_status(Status::SignedIn { email: signed.user.email.clone() });
         self.publish(client).map_err(|e| format!("signed in, but couldn't write core's record: {e}"))?;
         Ok(signed.user.email)
     }
@@ -264,6 +265,8 @@ impl Link {
         self.set_status(Status::Pairing { code: start.code.clone(), link, fingerprint });
         loop {
             std::thread::sleep(Duration::from_secs(3));
+            // Signed in another way meanwhile (email and password): this code is done with.
+            if self.saved.lock().unwrap().token.is_some() { return; }
             if now_ms() > start.expires_at { return; }
             let take = match client.pair_take(&start.code, &start.secret) { Ok(t) => t, Err(_) => continue };
             match take.state.as_str() {
@@ -300,17 +303,19 @@ impl Link {
     pub fn servers(&self) -> Vec<(String, String)> {
         let me = self.saved.lock().unwrap().device_id.clone().unwrap_or_default();
         let synced = self.synced.lock().unwrap();
-        let mut out = Vec::new();
+        // Every server's home-network addresses before any public URL: the home network is far faster.
+        let (mut near, mut far) = (Vec::new(), Vec::new());
         for ((coll, id), rec) in &synced.shared {
             if coll != "core" || *id == me { continue; }
             let secret = rec["secret"].as_str().unwrap_or("").to_string();
             let port = rec["port"].as_i64().unwrap_or(7000);
             for a in rec["addresses"].as_array().into_iter().flatten().filter_map(serde_json::Value::as_str) {
-                out.push((if a.contains(':') { format!("http://[{a}]:{port}") } else { format!("http://{a}:{port}") }, secret.clone()));
+                near.push((if a.contains(':') { format!("http://[{a}]:{port}") } else { format!("http://{a}:{port}") }, secret.clone()));
             }
-            for u in rec["urls"].as_array().into_iter().flatten().filter_map(serde_json::Value::as_str) { out.push((u.trim_end_matches('/').to_string(), secret.clone())); }
+            for u in rec["urls"].as_array().into_iter().flatten().filter_map(serde_json::Value::as_str) { far.push((u.trim_end_matches('/').to_string(), secret.clone())); }
         }
-        out
+        near.extend(far);
+        near
     }
 
     /// An account-wide record (see [Synced::shared]), as last read.

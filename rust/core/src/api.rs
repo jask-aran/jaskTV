@@ -127,11 +127,17 @@ impl Api {
     /// Keeps the join fresh: at start, then every ten minutes (the lists change a few times a day).
     pub fn run(self: Arc<Self>, core: Arc<Core>) {
         self.warm.start(core.clone());
+        let (mut seen, mut built) = (Value::Null, Instant::now());
         loop {
-            self.rebuild(&core);
-            // Right after a start the account hasn't sent the playlists yet: look again soon until they're there.
-            let empty = self.index().is_none_or(|ix| ix.logins.is_empty() || (ix.movie_order.is_empty() && ix.show_order.is_empty()));
-            std::thread::sleep(Duration::from_secs(if empty { 15 } else { 600 }));
+            // Again when a list or the matches changed (a fresh sign-in fills them over a minute or so), else every
+            // ten minutes.
+            let now = json!([core.provider.status(), core.matcher.status()]);
+            if now != seen || built.elapsed() >= Duration::from_secs(600) {
+                seen = now;
+                built = Instant::now();
+                self.rebuild(&core);
+            }
+            std::thread::sleep(Duration::from_secs(10));
         }
     }
 

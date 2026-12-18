@@ -53,7 +53,7 @@ impl Shared {
     }
 
     pub fn run(self: Arc<Self>) {
-        std::thread::sleep(Duration::from_secs(15));
+        std::thread::sleep(Duration::from_secs(5));
         let mut followed = Instant::now() - Duration::from_secs(3600);
         let mut published = Instant::now() - Duration::from_secs(3600);
         loop {
@@ -65,11 +65,13 @@ impl Shared {
                 published = Instant::now();
                 for source in self.provider.sources() { if let Err(e) = self.publish(&source) { eprintln!("shared: snapshot: {e}"); } }
             }
-            if !building && followed.elapsed() >= Duration::from_secs(10 * 60) {
+            // Not counted as done until there are lists to follow (a client that just signed in had none).
+            if !building && followed.elapsed() >= Duration::from_secs(10 * 60) && !self.provider.sources().is_empty() {
                 followed = Instant::now();
                 for source in self.provider.sources() { if let Err(e) = self.follow(&source) { eprintln!("shared: copying: {e}"); } }
             }
-            std::thread::sleep(Duration::from_secs(60));
+            // Every minute; every 5 s while there's nothing yet, so a fresh sign-in copies the matches at once.
+            std::thread::sleep(Duration::from_secs(if followed.elapsed() > Duration::from_secs(3000) { 5 } else { 60 }));
         }
     }
 
