@@ -16,6 +16,7 @@ mod library;
 mod media;
 mod update;
 mod lanpeer;
+pub use lanpeer::{on_remote_command, set_presence};
 mod link;
 mod matcher;
 mod peers;
@@ -82,8 +83,8 @@ pub fn base_dir() -> std::path::PathBuf {
 }
 
 /// Runs core inside the calling app (the desktop client), so it works with no server anywhere: its data in `dir`,
-/// listening on this machine only (127.0.0.1, a free port), without services (Prowlarr, TorrServer) or announcing
-/// itself on the home network. Returns its address, e.g. `http://127.0.0.1:52144`.
+/// listening on this machine only (127.0.0.1, a free port), without services (Prowlarr, TorrServer).
+/// Only the sealed device link is announced on the home network. Returns its address, e.g. `http://127.0.0.1:52144`.
 pub fn embedded(dir: std::path::PathBuf) -> Result<String, String> {
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     BASE.set(dir).map_err(|_| "core is already running in this app".to_string())?;
@@ -267,7 +268,7 @@ fn serve(cfg: Config, server: Arc<Server>, port: u16, embedded: bool) {
     }
     let lan = lanpeer::LanPeer::new(link.clone(), matcher.clone());
     // A helper isn't on the home network: no announcing, no device links.
-    if !cfg.account_server.is_empty() && cfg.role == "full" && !embedded {
+    if !cfg.account_server.is_empty() && cfg.role == "full" {
         let lan = lan.clone();
         std::thread::spawn(move || lan.run());
     }

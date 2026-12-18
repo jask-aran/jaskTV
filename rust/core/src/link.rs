@@ -81,6 +81,10 @@ pub struct Link {
 impl Link {
     pub fn set_in_app(&self) { self.in_app.store(true, std::sync::atomic::Ordering::SeqCst); }
     pub fn in_app(&self) -> bool { self.in_app.load(std::sync::atomic::Ordering::SeqCst) }
+    pub fn name(&self) -> String {
+        if self.in_app() { device_name().replacen("jaskTV server", "jaskTV", 1) } else { device_name() }
+    }
+
     fn device_kind(&self) -> &'static str { if self.in_app() { "desktop" } else { "core" } }
 
     pub fn load(path: PathBuf, account_server: &str, port: u16, role: &str, advertise: Vec<String>) -> Arc<Link> {
@@ -166,7 +170,7 @@ impl Link {
     pub fn login(&self, email: &str, password: &str) -> Result<String, String> {
         let client = self.client.as_ref().ok_or("account_server isn't set in core's config")?;
         let keys = crypto::password_keys(email, password);
-        let signed = client.login(email, &keys.login_key, &device_name(), self.device_kind()).map_err(|e| e.to_string())?;
+        let signed = client.login(email, &keys.login_key, &self.name(), self.device_kind()).map_err(|e| e.to_string())?;
         let me = client.me(&signed.token).map_err(|e| e.to_string())?;
         let unlocked = me["vault"].as_str().and_then(crypto::vault_password_part)
             .and_then(|part| crypto::unwrap_with_key(part, &keys.wrap_key));
@@ -279,7 +283,7 @@ impl Link {
     fn pair(&self, client: &AccountClient) {
         let key = PairKey::new();
         let public = key.public_text();
-        let start = match client.pair_start(&public, &device_name(), self.device_kind()) {
+        let start = match client.pair_start(&public, &self.name(), self.device_kind()) {
             Ok(s) => s,
             Err(e) => {
                 self.set_status(Status::Waiting(format!("Can't start sign-in: {e}. Trying again shortly.")));
