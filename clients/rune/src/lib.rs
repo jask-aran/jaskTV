@@ -62,13 +62,15 @@ pub struct StreamStats {
     pub recent_drops: u64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PlayerMenu { Tracks, Speed }
+
 pub struct Play {
     pub volume: f32,
     pub muted: bool,
     pub fill: bool,
-    pub tracks_open: bool,
-    /// The Speed menu is open.
-    pub speed_open: bool,
+    /// Opening a menu leaves Stream info visible if it was already open.
+    pub player_menu: Option<PlayerMenu>,
     /// The stats panel (the quality badge opens it) is open.
     pub stats_open: bool,
     /// Once-a-second stream samples: the latest, the stream's own bitrate over the last minute (Mb/s), download rate.
@@ -99,6 +101,18 @@ pub struct Play {
 }
 
 impl Play {
+    fn panels_open(&self) -> bool { self.player_menu.is_some() || self.stats_open }
+
+    fn close_panels(&mut self) {
+        self.player_menu = None;
+        self.stats_open = false;
+    }
+
+    #[cfg(windows)]
+    fn toggle_menu(&mut self, menu: PlayerMenu) {
+        self.player_menu = (self.player_menu != Some(menu)).then_some(menu);
+    }
+
     pub fn time(&self) -> f64 {
         #[cfg(windows)]
         if let Some(v) = &self.video { return v.time(); }
@@ -106,7 +120,7 @@ impl Play {
     }
     /// The controls show while paused, for 3 s after the pointer moves, and while scrubbing or a menu is open.
     pub fn controls_shown(&self, clock: f64) -> bool {
-        !self.playing() || clock < self.shown_until || self.scrub.is_some() || self.tracks_open || self.speed_open || self.stats_open
+        !self.playing() || clock < self.shown_until || self.scrub.is_some() || self.panels_open()
     }
 
     pub fn playing(&self) -> bool {
@@ -507,7 +521,7 @@ impl State {
         self.play = Some(Play {
             player: None, previous: None, opened: false, item, queue, offset: start, duration: 0.0,
             saved_at: self.clock, shown_until: self.clock + 3.0, scrub: None, hover_at: None, error: None,
-            volume: 1.0, muted: false, fill: false, tracks_open: false, speed_open: false, stats_open: false, stream: StreamStats::default(), was_shown: true,
+            volume: 1.0, muted: false, fill: false, player_menu: None, stats_open: false, stream: StreamStats::default(), was_shown: true,
             #[cfg(windows)]
             video: Some(video),
         });
@@ -519,7 +533,7 @@ impl State {
         let Some(p) = &mut self.play else { return };
         #[cfg(windows)]
         { p.video = None; }
-        p.tracks_open = false;
+        p.close_panels();
         let key = p.item.media_key.clone();
         net::get(&self.handle, &format!("/api/probe?k={}", enc(&key)), move |s: &mut State, r: Result<Probe, String>, _| {
             let Some(p) = s.play.as_mut().filter(|p| p.item.media_key == key) else { return };
@@ -725,7 +739,7 @@ fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             Key::Up => { p.adjust_volume(Some(0.05)); return true; }
             Key::Down => { p.adjust_volume(Some(-0.05)); return true; }
             Key::Text(k) if k.eq_ignore_ascii_case("m") => { p.adjust_volume(None); return true; }
-            Key::Escape if p.tracks_open || p.speed_open || p.stats_open => { p.tracks_open = false; p.speed_open = false; p.stats_open = false; return true; }
+            Key::Escape if p.panels_open() => { p.close_panels(); return true; }
             Key::Escape => { if s.fullscreen { tx.instant(); s.fullscreen = false; tx.set_full_screen(false); } else { s.stop(tx); } return true; }
             Key::Text(k) if k == " " || k.eq_ignore_ascii_case("k") => { p.toggle(); return true; }
             Key::Text(k) if k.eq_ignore_ascii_case("f") => { tx.instant(); s.fullscreen = !s.fullscreen; tx.set_full_screen(s.fullscreen); return true; }

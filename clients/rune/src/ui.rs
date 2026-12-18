@@ -9,6 +9,8 @@ use crate::icons;
 use crate::model::*;
 use crate::model::Copy as MovieCopy;
 use crate::net;
+#[cfg(windows)]
+use crate::PlayerMenu;
 use crate::{Dest, Play, State};
 
 pub(crate) const CANVAS: u32 = 0x0B0B0C;
@@ -1166,7 +1168,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32) -> El {
     let picture = || el().key("video").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .cursor(if shown { Cursor::Default } else { Cursor::Hidden })
         .on_press(|s: &mut State| if let Some(p) = &mut s.play {
-            if p.tracks_open || p.speed_open || p.stats_open { p.tracks_open = false; p.speed_open = false; p.stats_open = false; } else { p.toggle(); }
+            if p.panels_open() { p.close_panels(); } else { p.toggle(); }
             p.shown_until = s.clock + 3.0;
         });
     #[cfg(windows)]
@@ -1233,7 +1235,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32) -> El {
         if let Some(badge) = p.video.as_ref().and_then(|v| v.badge()) {
             top.child(el().key("quality").mt(4.0).h(28.0).px(10.0).center().radius(8.0).fill(black(0.48)).border(1.0, white(0.18))
                 .hover_fill(white(0.16)).cursor(Cursor::Pointer).help("Stream details")
-                .on_press(|s: &mut State| if let Some(p) = &mut s.play { p.stats_open = !p.stats_open; p.tracks_open = false; p.speed_open = false; })
+                .on_press(|s: &mut State| if let Some(p) = &mut s.play { p.stats_open = !p.stats_open; p.player_menu = None; })
                 .child(label(badge, 13.0, 600.0, Color::WHITE)))
         } else { top }
     };
@@ -1292,13 +1294,13 @@ fn player(s: &State, p: &Play, w: f32, h: f32) -> El {
             else { row().h(44.0).px(20.0).gap(8.0).radius(22.0).items_center().fill(white(0.22)).hover_fill(white(0.32))
                 .border(1.0, white(0.18)).cursor(Cursor::Pointer)
                 .child(icon(&icons::CAPTIONS, 18.0).color(Color::WHITE)).child(label("Audio & subtitles", 15.0, 600.0, Color::WHITE)) };
-        buttons = buttons.child(tracks.on_press(|s: &mut State| if let Some(p) = &mut s.play { p.tracks_open = !p.tracks_open; p.speed_open = false; }));
+        buttons = buttons.child(tracks.on_press(|s: &mut State| if let Some(p) = &mut s.play { p.toggle_menu(PlayerMenu::Tracks); }));
         let rate = p.video.as_ref().map_or(1.0, |v| v.speed());
         let speed = if rate == 1.0 { player_circle(&icons::SPEED, "Speed", 44.0) } else {
             el().size(44.0, 44.0).radius(22.0).center().fill(white(0.22)).hover_fill(white(0.32)).border(1.0, white(0.18))
                 .cursor(Cursor::Pointer).help("Speed").child(label(format!("{rate}×"), 13.0, 700.0, Color::WHITE))
         };
-        buttons = buttons.child(speed.key("speed").on_press(|s: &mut State| if let Some(p) = &mut s.play { p.speed_open = !p.speed_open; p.tracks_open = false; }));
+        buttons = buttons.child(speed.key("speed").on_press(|s: &mut State| if let Some(p) = &mut s.play { p.toggle_menu(PlayerMenu::Speed); }));
     }
     buttons = buttons
         .child(player_circle(&icons::ASPECT, if p.fill { "Fit" } else { "Fill" }, 44.0)
@@ -1327,7 +1329,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32) -> El {
         if let Some(v) = &p.video { root = root.child(stats_panel(v, p, t, s.fullscreen)); }
     }
     #[cfg(windows)]
-    if p.speed_open {
+    if p.player_menu == Some(PlayerMenu::Speed) {
         if let Some(v) = &p.video {
             let now = v.speed();
             let mut menu = col().key("speeds").pin(None, None, Some(28.0), Some(120.0)).w(150.0).py(6.0)
@@ -1337,7 +1339,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32) -> El {
                     .cursor(Cursor::Pointer).hover_fill(white(0.1))
                     .on_press(move |s: &mut State| if let Some(p) = &mut s.play {
                         if let Some(v) = &p.video { v.set_speed(rate); }
-                        p.speed_open = false;
+                        p.player_menu = None;
                         p.shown_until = s.clock + 3.0;
                     })
                     .child(label(if rate == now { "✓" } else { "" }, 16.0, 600.0, Color::WHITE).w(26.0))
@@ -1347,7 +1349,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32) -> El {
         }
     }
     #[cfg(windows)]
-    if p.tracks_open {
+    if p.player_menu == Some(PlayerMenu::Tracks) {
         if let Some(v) = &p.video { root = root.child(tracks_panel(v, h)); }
     }
     root
@@ -1411,7 +1413,7 @@ fn tracks_panel(v: &crate::video::Video, h: f32) -> El {
                 if let Some(v) = &p.video {
                     if kind == 1 { v.select_audio(index); } else { v.select_subtitle(index); }
                 }
-                p.tracks_open = false;
+                p.player_menu = None;
                 p.shown_until = s.clock + 3.0;
             }
         };
