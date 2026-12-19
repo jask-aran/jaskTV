@@ -337,7 +337,7 @@ impl State {
                 s.server_hover = false;
             }
             if !s.signed_in() { s.live = Default::default(); }
-            if joined { s.sign_in_note = None; s.load_home(0); s.load_home(1); }
+            if joined { s.sign_in_note = None; s.load_home(0); s.load_home(1); s.load_library(); }
             if s.signed_in() && (joined || s.server_due == 0.0) { s.check_servers(); }
         });
     }
@@ -370,6 +370,9 @@ impl State {
                     .map(ServerState::Connected).unwrap_or(ServerState::Offline),
                 Err(_) => ServerState::Unavailable,
             };
+            if s.dest == Dest::Library && matches!(&s.server, ServerState::Connected(_)) {
+                s.load_library();
+            }
             s.server_due = tx.clock() + 30.0;
             tx.wake_at_key(rune::WakeKey::new(0x53525652), s.server_due);
         });

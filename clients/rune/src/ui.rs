@@ -1050,8 +1050,14 @@ fn library_page(s: &State, w: f32) -> El {
             .child(dropdown(s, "genre", s.lib_genre.clone().unwrap_or_else(|| "All genres".into())))
             .child(dropdown(s, "sort", SORTS[s.lib_sort as usize % 4].to_string()))));
     if lib.owned.is_empty() {
-        return page.child(label("No jaskTV server with a library on this PC. Add folders on the server dashboard (http://localhost:7000/admin/library).",
-            14.0, 400.0, c(DIM)).pl(page_start() + 16.0));
+        let message = match &s.server {
+            ServerState::Connected(server) if server.library.is_some_and(|(films, shows)| films + shows > 0) =>
+                "Your server has media, but the library could not be loaded. Reopen Library to retry.",
+            ServerState::Connected(_) => "Your connected server has no media in its library.",
+            ServerState::Checking => "Checking for your server’s library…",
+            _ => "No jaskTV server with a library connected.",
+        };
+        return page.child(label(message, 14.0, 400.0, c(DIM)).pl(page_start() + 16.0));
     }
     let mine = sorted(s, filterable(s));
     page.child(card_grid(s, &mine, w, "mine"))

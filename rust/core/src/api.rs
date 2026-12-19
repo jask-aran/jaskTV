@@ -27,12 +27,14 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod servers;
+mod remote_media;
 mod live;
 mod sources;
 mod warm;
 
 pub struct Api {
     live: live::Guide,
+    remote_media: remote_media::RemoteMedia,
     warm: warm::Warmer,
     series_loads: crate::flight::Flights<Arc<Value>>,
     index: RwLock<Option<Arc<Index>>>,
@@ -122,7 +124,7 @@ impl Api {
     pub fn new(dir: PathBuf) -> Arc<Self> {
         let _ = std::fs::create_dir_all(&dir);
         let own = std::fs::read(dir.join("positions.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-        Arc::new(Api { live: Default::default(), warm: warm::Warmer::default(), series_loads: crate::flight::Flights::new(), index: RwLock::new(None), building: AtomicBool::new(false), dir, own: Mutex::new(own),
+        Arc::new(Api { live: Default::default(), remote_media: Default::default(), warm: warm::Warmer::default(), series_loads: crate::flight::Flights::new(), index: RwLock::new(None), building: AtomicBool::new(false), dir, own: Mutex::new(own),
             rankings: Mutex::new(HashMap::new()), series: Mutex::new(HashMap::new()), probes: Mutex::new(HashMap::new()),
             redirects: Mutex::new(HashMap::new()), torrents: Mutex::new(HashMap::new()), sizes: Mutex::new(HashMap::new()) })
     }
@@ -163,7 +165,11 @@ impl Api {
     pub fn handle(&self, core: &Core, parts: &[&str], query: &HashMap<String, String>, body: Option<&[u8]>) -> Option<(u16, Value)> {
         // Your other devices and their remote (lanpeer.rs): answered before the catalogue is ready.
         match parts {
-            ["servers"] => return Some((200, servers::status(core))),
+            ["servers"] => {
+                let status = servers::status(core);
+                self.remote_media.refresh(core);
+                return Some((200, status));
+            }
             ["live"] => return Some((200, self.live.window(core, query))),
             ["live", "favourite"] => return Some(live::favourite(core, body)),
             // Resolve the receiving device's own copy before releasing a single-stream provider.
@@ -200,6 +206,7 @@ impl Api {
         Some(match parts {
             ["home", kind @ ("movies" | "shows")] => (200, self.home(core, &ix, *kind == "shows", true)),
             ["library"] | ["watching"] => {
+                if parts[0] == "library" { self.remote_media.refresh(core); }
                 let watching = self.watching(core, &ix);
                 self.warm.observe(&watching, true);
                 if parts[0] == "watching" { (200, Value::Array(watching)) } else {
@@ -249,7 +256,13 @@ impl Api {
     /// Where a media key's file is: a provider URL with the playlist's user agent, or a file on this PC.
     fn source(&self, core: &Core, ix: &Index, key: &str) -> Option<(String, Option<String>)> {
         if let Some(id) = key.strip_prefix("own:") {
-            return core.media.as_ref()?.file(id).map(|p| (p.to_string_lossy().into_owned(), None));
+            if let Some(path) = core.media.as_ref().and_then(|media| media.file(id)) {
+                return Some((path.to_string_lossy().into_owned(), None));
+            }
+            if core.link.in_app() && self.remote_media.contains(id) {
+                return Some((format!("{}/api/direct?k={}", core.link.local_url(), crate::search::enc(key)), None));
+            }
+            return None;
         }
         if key.starts_with("tor:") { return self.torrent_url(core, key, "127.0.0.1").map(|u| (u, None)); }
         let mut parts = key.splitn(3, '|');
@@ -318,6 +331,12 @@ impl Api {
     /// Sends a player straight to a media key's file (a redirect to where the provider keeps it, or this PC's
     /// /media URL), so a player that reads MKV and seeks by byte range (Media Foundation, mpv) plays it as it is.
     pub fn direct(&self, core: &Core, request: tiny_http::Request, key: &str) {
+        if let Some(id) = key.strip_prefix("own:") {
+            if core.link.in_app() && core.media.as_ref().and_then(|media| media.file(id)).is_none() && self.remote_media.contains(id) {
+                self.remote_media.serve(request, id);
+                return;
+            }
+        }
         let host = request.headers().iter().find(|h| h.field.equiv("Host")).map(|h| h.value.as_str().to_string()).unwrap_or_else(|| "127.0.0.1".into());
         // Do not probe a live channel first. A second connection can exhaust the playlist's limit.
         let to = if key.starts_with("live|") { live::direct(core, key) }
@@ -728,9 +747,17 @@ fn info_card(i: &Info, show: bool, quality: i32) -> Value {
 struct Owned { card: Value, show: bool, tmdb: Option<i64>, own_key: String, files: Vec<Value> }
 
 /// Your own titles, newest first: a film per file, a show per series with its episodes (the desktop's `ServerMedia`).
+fn media_files(core: &Core) -> Vec<crate::media::MediaFile> {
+    let mut files = core.media.as_ref().map(|media| media.list_full()).unwrap_or_default();
+    if core.link.in_app() {
+        let local_ids: HashSet<_> = files.iter().map(|f| f.id.clone()).collect();
+        files.extend(core.api.remote_media.files().into_iter().filter(|f| !local_ids.contains(&f.id)));
+    }
+    files
+}
+
 fn owned(core: &Core) -> Vec<Owned> {
-    let Some(media) = &core.media else { return vec![] };
-    let files = media.list_full();
+    let files = media_files(core);
     let mut groups: Vec<(String, Vec<&crate::media::MediaFile>)> = Vec::new();
     for f in &files {
         let key = if f.kind == "episode" { format!("show:{}", f.tmdb.map(|t| t.to_string()).unwrap_or_else(|| f.guess_title.to_lowercase())) }

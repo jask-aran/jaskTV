@@ -389,6 +389,8 @@ impl Link {
 
     pub fn role(&self) -> &str { &self.role }
 
+    pub(crate) fn local_url(&self) -> String { format!("http://127.0.0.1:{}", self.port) }
+
     /// Commands for this core taken from the account since the last call (key, value).
     pub fn take_commands(&self) -> Vec<(String, serde_json::Value)> { std::mem::take(&mut self.synced.lock().unwrap().commands) }
 

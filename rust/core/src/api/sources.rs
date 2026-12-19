@@ -45,8 +45,8 @@ impl Api {
         let matches = |s: Option<i64>, e: Option<i64>| at.is_none_or(|(ws, we)| s == Some(ws) && e == Some(we));
 
         // Your files.
-        if let Some(media) = &core.media {
-            for f in media.list_full() {
+        {
+            for f in media_files(core) {
                 if f.tmdb != Some(tmdb) || (f.kind == "episode") != show { continue; }
                 if !matches(f.season.map(i64::from), f.episode.map(i64::from)) { continue; }
                 let name = f.path.rsplit(['\\', '/']).next().unwrap_or("").to_string();
