@@ -49,9 +49,6 @@ pub struct Api {
     skips: Mutex<HashMap<String, Value>>,
     /// An idle fingerprint pass is running (see idle_skips).
     skips_busy: AtomicBool,
-    /// Last account put per position key: saves arrive every few seconds while playing; the account
-    /// gets at most one per minute per title (the latest stays pending in Link, flushed by run()).
-    wp_sent: Mutex<HashMap<String, Instant>>,
     /// Single-worker queue for EfficientAT PCM classification (avoids concurrent ONNX/RAM spikes).
     pcm_queue: Mutex<VecDeque<PcmJob>>,
     pcm_ready: Condvar,
@@ -310,7 +307,6 @@ impl Api {
         let skips: HashMap<String, Value> = std::fs::read(dir.join("skips.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         let _ = std::fs::create_dir_all(dir.join("fingerprints-provider"));
         Arc::new(Api { live: Default::default(), remote_media: Default::default(), warm: warm::Warmer::default(), series_loads: crate::flight::Flights::new(), index: RwLock::new(None), building: AtomicBool::new(false), dir, own: Mutex::new(own), skips: Mutex::new(skips), skips_busy: AtomicBool::new(false),
-            wp_sent: Mutex::new(HashMap::new()),
             pcm_queue: Mutex::new(VecDeque::new()), pcm_ready: Condvar::new(), pcm_started: AtomicBool::new(false),
             rankings: Mutex::new(HashMap::new()), series: Mutex::new(HashMap::new()), probes: Mutex::new(HashMap::new()),
             redirects: Mutex::new(HashMap::new()), torrents: Mutex::new(HashMap::new()), sizes: Mutex::new(HashMap::new()) })
@@ -330,7 +326,6 @@ impl Api {
                 self.rebuild(&core);
             }
             self.idle_skips(&core);
-            self.flush_positions(&core);
             std::thread::sleep(Duration::from_secs(10));
         }
     }
@@ -553,14 +548,14 @@ impl Api {
         for j in i.saturating_sub(2)..(i + 3).min(episodes.len()) {
             if needs(&episodes[j]) {
                 if !core.provider.idle_ok(&source) { return false; }
-                self.idle_fingerprint(core, &ix, &episodes[j]);
+                self.idle_fingerprint(core, &ix, &episodes[j], &source);
             }
         }
         if let Some(key) = episodes[i]["mediaKey"].as_str() { self.detect_skips(core, &ix, key); }
         true
     }
 
-    fn idle_fingerprint(&self, core: &Core, ix: &Index, ep: &Value) {
+    fn idle_fingerprint(&self, core: &Core, ix: &Index, ep: &Value, source: &str) {
         let Some(key) = ep["mediaKey"].as_str() else { return };
         let Some((input, agent)) = self.source(core, ix, key) else { return };
         let Some(probe) = self.probe(core, ix, key) else { return };
@@ -570,10 +565,11 @@ impl Api {
         let tail_from = duration - tail_len;
         let ua = agent.as_deref().unwrap_or("");
         let path = std::path::Path::new(&input);
-        let (Some(head), Some(tail)) = (
-            crate::skips::fingerprint_ua(path, 0.0, head_len, ua),
-            crate::skips::fingerprint_ua(path, tail_from, tail_len, ua),
-        ) else { return };
+        // Re-checked between segments: playback may have started during the head fetch (the fetch
+        // itself also aborts on note_playback). Partial work is simply retried on a later idle pass.
+        let Some(head) = crate::skips::fingerprint_ua(path, 0.0, head_len, ua) else { return };
+        if !core.provider.idle_ok(source) { return; }
+        let Some(tail) = crate::skips::fingerprint_ua(path, tail_from, tail_len, ua) else { return };
         if crate::skips::save_prints(&self.dir.join("fingerprints-provider"), &print_id(key), &crate::skips::Prints { duration, head, tail_from, tail }) {
             eprintln!("api: idle fingerprints {key}");
         }
@@ -915,6 +911,7 @@ impl Api {
     /// Sends a player straight to a media key's file (a redirect to where the provider keeps it, or this PC's
     /// /media URL), so a player that reads MKV and seeks by byte range (Media Foundation, mpv) plays it as it is.
     pub fn direct(&self, core: &Core, request: tiny_http::Request, key: &str) {
+        crate::skips::note_playback();
         if let Some(id) = key.strip_prefix("own:") {
             if core.link.in_app() && core.media.as_ref().and_then(|media| media.file(id)).is_none() && self.remote_media.contains(id) {
                 self.remote_media.serve(request, id);
@@ -941,6 +938,7 @@ impl Api {
     /// browser or Media Foundation can play what the provider sends as MKV, TS, AC3 or DTS. ffmpeg runs for as long
     /// as the client reads; the answer goes from its own thread, so long plays don't hold the server's workers.
     pub fn stream(&self, core: &Core, request: tiny_http::Request, key: &str, start: f64) {
+        crate::skips::note_playback();
         let source = self.index().and_then(|ix| self.source(core, &ix, key));
         let (Some((input, agent)), Some((ffmpeg, _))) = (source, crate::skips::tools()) else {
             let _ = request.respond(tiny_http::Response::from_string("can't open that").with_status_code(404));
@@ -1256,26 +1254,6 @@ impl Api {
         out
     }
 
-    /// True when a position put for `full` is due (none in the last minute); stamps it sent.
-    fn wp_due(&self, full: &str) -> bool {
-        let mut m = self.wp_sent.lock().unwrap();
-        let due = m.get(full).is_none_or(|t| t.elapsed() >= Duration::from_secs(60));
-        if due { m.insert(full.to_string(), Instant::now()); }
-        due
-    }
-
-    /// Sends pending positions whose minute is up (called from run()'s loop).
-    fn flush_positions(&self, core: &Core) {
-        if core.link.identity().is_none() { return; }
-        let pending: Vec<(String, Value)> = core.link.synced(|s| s.pending_positions.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
-        for (key, value) in pending {
-            if self.wp_due(&key) {
-                let (link, lan) = (core.link.clone(), core.lan.clone());
-                std::thread::spawn(move || { if let Err(e) = link.put_and_share("wp", &key, value, |r| lan.share(r)) { eprintln!("api: position not synced: {e}"); } });
-            }
-        }
-    }
-
     fn save_position(&self, core: &Core, ix: &Index, v: &Value) -> Result<(), String> {
         let key = v["key"].as_str().ok_or("no key")?;
         let (p, d) = (v["p"].as_i64().ok_or("no p")?, v["d"].as_i64().unwrap_or(0));
@@ -1294,14 +1272,13 @@ impl Api {
         if !matches!(kind, "movie" | "ep") || !ix.logins.iter().any(|l| l.uid == uid) { return Err("unknown key".into()); }
         let full = format!("main|{key}");
         core.link.remember_position(&full, record.clone());
+        // A client saves every few seconds while playing. Every account write reaches every signed-in device, so
+        // the account gets one at most once a minute, and at once when playback pauses or stops ("final").
+        let urgent = v["final"].as_bool().unwrap_or(false);
         // Written to the account off the request: a slow account server mustn't hold the player.
-        // Debounced to one put per minute per title (the app's policy): intermediate saves stay in
-        // pending_positions and flush_positions sends the latest.
-        if self.wp_due(&full) {
-            let link = core.link.clone();
-            let lan = core.lan.clone();
-            std::thread::spawn(move || { if let Err(e) = link.put_and_share("wp", &full, record, |r| lan.share(r)) { eprintln!("api: position not synced: {e}"); } });
-        }
+        let link = core.link.clone();
+        let lan = core.lan.clone();
+        std::thread::spawn(move || { if let Err(e) = link.sync_position(&full, record, urgent, |r| lan.share(r)) { eprintln!("api: position not synced: {e}"); } });
         Ok(())
     }
 

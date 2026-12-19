@@ -1223,7 +1223,17 @@ fn live(core: Arc<Core>) {
                     match ws.read() {
                         Ok(tungstenite::Message::Text(text)) => {
                             quiet = 0;
-                            if text.contains("\"t\":\"records\"") || text.contains("\"t\":\"hello\"") { run_commands(&core); }
+                            // A push carries the records themselves: take them in as they are. Reading the account
+                            // back after every push (as core did) cost the account server two requests per core
+                            // for every write any device made. Only a gap (a push core can't place) reads it.
+                            if text.contains("\"t\":\"records\"") {
+                                if !core.link.take_pushed(&text) { core.link.catch_up_now(); }
+                                run_commands(&core);
+                            } else if text.contains("\"t\":\"hello\"") {
+                                // (Re)connected: catch up on whatever was missed while away.
+                                core.link.catch_up_now();
+                                run_commands(&core);
+                            }
                         }
                         Ok(_) => quiet = 0,
                         Err(tungstenite::Error::Io(e)) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
@@ -1243,8 +1253,8 @@ fn live(core: Arc<Core>) {
     }
 }
 
+/// Runs the commands for this core that the account's records hold (read in by the caller).
 fn run_commands(core: &Core) {
-    core.link.catch_up_now();
     for (key, mut cmd) in core.link.take_commands() {
         let age = core.link.server_now() - cmd["at"].as_i64().unwrap_or(0);
         let action = cmd["action"].as_str().unwrap_or("").to_string();

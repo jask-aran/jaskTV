@@ -1,0 +1,123 @@
+// Account object tests under plain Node: `npm test` (Node 22.6+, no dependencies).
+// node:sqlite stands in for the Durable Object's SQLite; every statement the object runs is counted, and full-table
+// COUNT(*) on records/items is flagged, since Durable Objects bill each row a statement reads.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { DatabaseSync } from "node:sqlite";
+import { Account } from "../src/account.ts";
+
+function fakeCtx() {
+  const db = new DatabaseSync(":memory:");
+  const log = [];
+  const sockets = [];
+  const sql = {
+    exec(query, ...args) {
+      log.push(query.trim());
+      const st = query.trim();
+      if (!/^\s*(SELECT|INSERT[\s\S]*RETURNING)/i.test(st)) {
+        if (args.length === 0) { db.exec(st); return { toArray: () => [], one: () => undefined }; }
+        db.prepare(st).run(...args);
+        return { toArray: () => [], one: () => undefined };
+      }
+      const rows = db.prepare(st).all(...args);
+      return { toArray: () => rows, one: () => rows[0] };
+    },
+  };
+  const ctx = {
+    storage: {
+      sql,
+      transactionSync(fn) { db.exec("SAVEPOINT t"); try { const r = fn(); db.exec("RELEASE t"); return r; } catch (e) { db.exec("ROLLBACK TO t"); db.exec("RELEASE t"); throw e; } },
+      async setAlarm() {}, async deleteAll() {},
+    },
+    blockConcurrencyWhile(fn) { return fn(); },
+    setWebSocketAutoResponse() {},
+    getWebSockets() { return sockets; },
+    acceptWebSocket() {},
+  };
+  return { ctx, log, sockets, db };
+}
+
+const stamp = (ms, n = 0, tag = "devAAAAA") => `${String(ms).padStart(13, "0")}-${n.toString(16).padStart(4, "0")}-${tag}`;
+const rec = (i, ms) => ({ id: `record-id-${String(i).padStart(8, "0")}`, stamp: stamp(ms), data: "sealed" });
+const fullCount = (log) => log.filter((q) => /COUNT\(\*\)[\s\S]*FROM (records|items)\b/i.test(q) && !/WHERE/i.test(q)).length;
+const writes = (log) => log.filter((q) => /^(INSERT|UPDATE|DELETE)/i.test(q)).length;
+
+function socket(deviceId) {
+  const sent = [];
+  return { sent, deserializeAttachment: () => ({ deviceId, net: "" }), send: (t) => sent.push(JSON.parse(t)), close() {} };
+}
+
+test("putRecords counts records once, then never scans the table again", async () => {
+  const { ctx, log } = fakeCtx();
+  const a = new Account(ctx, {});
+  const t = Date.now() - 1000;
+  await a.putRecords("d1", Array.from({ length: 50 }, (_, i) => rec(i, t)));
+  assert.equal(fullCount(log), 1, "first new record counts the table once");
+  log.length = 0;
+  for (let k = 1; k <= 20; k++) await a.putRecords("d1", [rec(0, t + k)]); // a position saved again and again
+  assert.equal(fullCount(log), 0, "updates to held records never count");
+  await a.putRecords("d1", [rec(999, t)]);
+  assert.equal(fullCount(log), 0, "a new record uses the kept count");
+  assert.equal(a.sql.exec("SELECT value FROM meta WHERE key = 'count:records'").one().value, "51");
+});
+
+test("a put that changes nothing writes nothing and tells nobody", async () => {
+  const { ctx, log, sockets } = fakeCtx();
+  const a = new Account(ctx, {});
+  const other = socket("d2");
+  sockets.push(other);
+  const t = Date.now() - 1000;
+  const first = await a.putRecords("d1", [rec(1, t)]);
+  assert.equal(other.sent.length, 1);
+  log.length = 0;
+  const again = await a.putRecords("d1", [rec(1, t)]); // a retry: same stamp
+  assert.equal(writes(log), 0);
+  assert.equal(other.sent.length, 1, "no broadcast");
+  assert.deepEqual(again.accepted, first.accepted);
+  log.length = 0;
+  const old = await a.putRecords("d1", [rec(1, t - 5)]); // stale
+  assert.equal(writes(log), 0);
+  assert.equal(old.stale.length, 1);
+  assert.equal(other.sent.length, 1);
+});
+
+test("the record limit still holds, counting new records within one put", async () => {
+  const { ctx } = fakeCtx();
+  const a = new Account(ctx, {});
+  a.sql.exec("INSERT INTO meta (key, value) VALUES ('count:records', ?)", String(499_999));
+  const t = Date.now() - 1000;
+  const r = await a.putRecords("d1", [rec(1, t), rec(2, t), rec(1, t + 1)]);
+  assert.deepEqual(r.accepted.map((x) => x.id), [rec(1, t).id, rec(1, t).id]);
+  assert.deepEqual(r.rejected.map((x) => x.id), [rec(2, t).id]);
+  assert.equal(a.sql.exec("SELECT value FROM meta WHERE key = 'count:records'").one().value, "500000");
+});
+
+test("v1 push counts items once per push and rolls back whole on the item limit", async () => {
+  const { ctx, log } = fakeCtx();
+  const a = new Account(ctx, {});
+  const item = (id, data = "x") => ({ kind: "pos", id, baseRev: 0, updatedAt: Date.now(), deleted: false, data });
+  await a.push("d1", Array.from({ length: 30 }, (_, i) => item("i" + i)));
+  assert.equal(fullCount(log), 1);
+  log.length = 0;
+  await a.push("d1", [item("i100"), item("i101")]);
+  assert.equal(fullCount(log), 0);
+  a.sql.exec("UPDATE meta SET value = '4999' WHERE key = 'count:items'");
+  await assert.rejects(a.push("d1", [item("j1"), item("j2")]), /item limit/);
+  assert.equal(a.sql.exec("SELECT COUNT(*) AS n FROM items WHERE id LIKE 'j%'").one().n, 0, "nothing from the failed push stays");
+  assert.equal(a.sql.exec("SELECT value FROM meta WHERE key = 'count:items'").one().value, "4999");
+});
+
+test("presence over the socket reads no rows; a put checks the device by key", async () => {
+  const { ctx, log, sockets } = fakeCtx();
+  const a = new Account(ctx, {});
+  const { deviceId } = await a.createSession({ id: "u", email: "e" }, { name: "TV", kind: "tv" });
+  const me = socket(deviceId), other = socket("d2");
+  sockets.push(me, other);
+  log.length = 0;
+  await a.webSocketMessage(me, JSON.stringify({ t: "presence", sealed: "x" }));
+  assert.equal(log.length, 0);
+  assert.equal(other.sent[0].t, "presence");
+  await a.webSocketMessage(me, JSON.stringify({ t: "put", id: 1, records: [rec(1, Date.now() - 1000)] }));
+  assert.equal(me.sent.at(-1).t, "ack");
+  assert.ok(log.some((q) => /FROM devices WHERE id = \? LIMIT 1/.test(q)));
+});

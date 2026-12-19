@@ -13,7 +13,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// How often one position goes to the account while it keeps changing (a title playing). Each account write is
+/// pushed to every signed-in device, and the cores among them used to read the account back after each one, so a
+/// position every 5 s cost the account server a dozen requests a minute. Nearby devices still get every save at
+/// once over the LAN; the account gets the latest at most this often, and at once on pause or stop.
+const POSITION_EVERY: Duration = Duration::from_secs(60);
 
 #[derive(Serialize, Deserialize, Default, Clone)]
 struct Saved {
@@ -91,6 +97,10 @@ pub struct Link {
     /// Core inside an app (the desktop client): it joins the account as that device ("desktop") and only reads it,
     /// never writing a server record, so no other device takes it for a jaskTV server.
     in_app: std::sync::atomic::AtomicBool,
+    /// When each position last went to the account (see [POSITION_EVERY]).
+    positions_sent: Mutex<std::collections::HashMap<String, Instant>>,
+    /// Sends positions held back by [POSITION_EVERY] once they're due (started on the first one held back).
+    position_flusher: std::sync::Once,
 }
 
 impl Link {
@@ -120,7 +130,8 @@ impl Link {
         if saved.tag.is_empty() { saved.tag = crypto::random_secret(6); } // 6 bytes → 8 base64url characters
         let clock = StampClock::new(&saved.tag);
         let link = Arc::new(Link { path, saved: Mutex::new(saved), status: Mutex::new(status), client, port,
-            synced: Mutex::new(Synced::default()), cache_write: Mutex::new(()), clock: Mutex::new(Some(clock)), role: role.to_string(), advertise, public_url: Mutex::new(String::new()), in_app: Default::default() });
+            synced: Mutex::new(Synced::default()), cache_write: Mutex::new(()), clock: Mutex::new(Some(clock)), role: role.to_string(), advertise, public_url: Mutex::new(String::new()), in_app: Default::default(),
+            positions_sent: Mutex::new(Default::default()), position_flusher: std::sync::Once::new() });
         if fresh { link.save(); }
         link.load_synced();
         link
@@ -429,6 +440,52 @@ impl Link {
         self.save_synced();
     }
 
+    /// A position a client just saved ([remember_position] has kept it locally): to the account now when [urgent]
+    /// (paused, stopped, moved on) or when this title's last account copy is [POSITION_EVERY] old; otherwise only to
+    /// nearby devices now, and to the account when it's due (the latest value then; superseded ones never go).
+    pub fn sync_position(self: &Arc<Self>, key: &str, value: serde_json::Value, urgent: bool, share: impl FnOnce(&records::WireRecord)) -> Result<(), String> {
+        let due = urgent || !self.has_account() || self.positions_sent.lock().unwrap().get(key).is_none_or(|at| at.elapsed() >= POSITION_EVERY);
+        if due {
+            self.positions_sent.lock().unwrap().insert(key.to_string(), Instant::now());
+            return self.put_and_share("wp", key, value, share);
+        }
+        self.share_position_nearby(key, &value, share);
+        let me = self.clone();
+        self.position_flusher.call_once(move || {
+            std::thread::spawn(move || loop { std::thread::sleep(Duration::from_secs(10)); me.send_due_positions(); });
+        });
+        Ok(())
+    }
+
+    /// The desktop app's core shares a position with nearby devices before the account has it (as [write_and_share]
+    /// does when it writes): sealed with a fresh stamp, so the account copy that follows (stamped later) agrees.
+    fn share_position_nearby(&self, key: &str, value: &serde_json::Value, share: impl FnOnce(&records::WireRecord)) {
+        if !self.in_app() { return; }
+        let Some((_, k)) = self.identity() else { return };
+        let clock_guard = self.clock.lock().unwrap();
+        let Some(clock) = clock_guard.as_ref() else { return };
+        let mut synced = self.synced.lock().unwrap();
+        if synced.positions.get(key) != Some(value) { return; } // superseded by a newer save
+        let at = ("wp".to_string(), key.to_string());
+        let mut stamp = clock.next();
+        while synced.stamps.get(&at).is_some_and(|h| h >= &stamp) { stamp = clock.next(); }
+        synced.stamps.insert(at, stamp.clone());
+        drop(synced);
+        share(&records::seal(&k, "wp", key, &stamp, Some(value.clone())));
+    }
+
+    /// Positions held back by [POSITION_EVERY] whose time has come: the latest of each goes to the account.
+    fn send_due_positions(&self) {
+        if !self.has_account() { return; }
+        let pending = self.synced(|s| s.pending_positions.clone());
+        for (key, value) in pending {
+            let due = self.positions_sent.lock().unwrap().get(&key).is_none_or(|at| at.elapsed() >= POSITION_EVERY);
+            if !due { continue; }
+            self.positions_sent.lock().unwrap().insert(key.clone(), Instant::now());
+            if let Err(e) = self.put_record("wp", &key, value) { eprintln!("jasktv-core: position still waiting to sync: {e}"); break; }
+        }
+    }
+
     fn retry_positions(&self) {
         let pending = self.synced(|s| s.pending_positions.clone());
         for (key, value) in pending {
@@ -646,6 +703,7 @@ impl Link {
         clock.observe_server(result.now);
         if let Some(r) = result.rejected.first() { return Err(r.reason.clone()); }
         let mut synced = self.synced.lock().unwrap();
+        Self::advance_own(&mut synced, &result);
         if result.accepted.iter().any(|a| a.id == sealed.id) {
             if coll == "wp" && synced.pending_positions.get(key) == value.as_ref() {
                 synced.pending_positions.remove(key);
@@ -700,6 +758,7 @@ impl Link {
         let stamp = clock.next();
         let result = client.records_put(&token, &[records::seal(&key, coll, &id, &stamp, Some(value))]).map_err(|e| e.message)?;
         clock.observe_server(result.now);
+        Self::advance_own(&mut self.synced.lock().unwrap(), &result);
         match result.rejected.first() { Some(r) => Err(r.reason.clone()), None => Ok(()) }
     }
 
@@ -739,6 +798,7 @@ impl Link {
         if held.as_deref().is_some_and(|h| h >= stamp.as_str()) { stamp = clock.next(); }
         let result = client.records_put(&token, &[records::seal(&key, "core", &id, &stamp, Some(record.clone()))])?;
         clock.observe_server(result.now);
+        Self::advance_own(&mut self.synced.lock().unwrap(), &result);
         if result.accepted.iter().any(|a| a.id == records::id_of(&key, "core", &id)) {
             let mut synced = self.synced.lock().unwrap();
             synced.core_record = Some(record);
@@ -820,6 +880,42 @@ impl Link {
         let since = self.synced.lock().unwrap().seq;
         let (got, seq) = client.records_all(token, key, clock, since)?;
         let mut synced = self.synced.lock().unwrap();
+        self.apply_account(&mut synced, got);
+        synced.seq = synced.seq.max(seq);
+        Ok(())
+    }
+
+    /// The server sequence numbers of core's own accepted writes continue its catch-up point when nothing came in
+    /// between: then the point moves past them, and the next push from another device doesn't look like a gap
+    /// (which costs a catch-up read). The server never pushes a device's own writes back to it.
+    fn advance_own(synced: &mut Synced, result: &records::PutResult) {
+        let mut seqs: Vec<i64> = result.accepted.iter().map(|a| a.seq).collect();
+        seqs.sort_unstable();
+        for q in seqs { if q == synced.seq + 1 { synced.seq = q } else if q > synced.seq { break } }
+    }
+
+    /// Records the server pushed over the live connection (`{"t":"records","seq","records":[…]}`), taken in as a
+    /// catch-up would take them, without reading the account again. False: they don't continue core's catch-up
+    /// point (it missed something, or is behind), so nothing was taken and the caller catches up instead.
+    pub fn take_pushed(&self, text: &str) -> bool {
+        let Ok(msg) = serde_json::from_str::<serde_json::Value>(text) else { return false };
+        let Some(list) = msg["records"].as_array() else { return false };
+        let Some((_, key)) = self.identity() else { return false };
+        let mut wires: Vec<records::WireRecord> = list.iter().filter_map(|v| serde_json::from_value(v.clone()).ok()).collect();
+        if wires.len() != list.len() || wires.iter().any(|w| w.seq <= 0) { return false; }
+        wires.sort_by_key(|w| w.seq);
+        let mut synced = self.synced.lock().unwrap();
+        let mut cur = synced.seq;
+        for w in &wires { if w.seq == cur + 1 { cur = w.seq } else if w.seq > cur { return false } }
+        let from = synced.seq;
+        let got: Vec<records::Record> = wires.iter().filter(|w| w.seq > from).filter_map(|w| records::open(&key, w)).collect();
+        self.apply_account(&mut synced, got);
+        synced.seq = cur;
+        true
+    }
+
+    /// Takes in records read from the account (a catch-up, or a push over the live connection).
+    fn apply_account(&self, synced: &mut Synced, got: Vec<records::Record>) {
         for r in got {
             if matches!(r.coll.as_str(), "pl" | "st" | "wp" | "fv" | "cw" | "sk") { Self::apply_client_record(&mut synced, r); continue; }
             let at = (r.coll.clone(), r.key.clone());
@@ -836,8 +932,6 @@ impl Link {
                 continue;
             }
         }
-        synced.seq = seq;
-        Ok(())
     }
 }
 

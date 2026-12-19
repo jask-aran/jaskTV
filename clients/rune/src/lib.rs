@@ -1034,7 +1034,7 @@ impl State {
         #[cfg(engine)]
         devices::playback_changed(self);
         if let Some(mut old) = self.play.take() {
-            save_position(&self.handle, &mut old);
+            save_position(&self.handle, &mut old, true);
             #[cfg(engine)]
             flush_tap(&mut old);
             if let Some(player) = old.player { player.pause(); }
@@ -1141,7 +1141,7 @@ impl State {
         let position = self.play.take().and_then(|mut p| {
             #[cfg(engine)]
             flush_tap(&mut p);
-            let position = position_body(&mut p, true);
+            let position = position_body(&mut p, true, true);
             if let Some(pl) = p.player { pl.pause(); }
             position
         });
@@ -1171,7 +1171,7 @@ impl State {
         if p.duration <= 0.0 { return; }
         // Save completion, then stop without a second save at the earlier credits position.
         let duration = (p.duration * 1000.0) as i64;
-        let body = serde_json::json!({ "key": p.item.media_key, "p": duration, "d": duration }).to_string();
+        let body = serde_json::json!({ "key": p.item.media_key, "p": duration, "d": duration, "final": true }).to_string();
         if let Some(player) = &p.player { player.pause(); }
         self.play = None;
         if self.fullscreen { self.fullscreen = false; tx.set_full_screen(false); }
@@ -1189,8 +1189,8 @@ impl State {
         if p.duration > 0.0 && (p.checkpoint >= p.duration - 0.5 || p.in_credits(p.checkpoint)) {
             p.checkpoint = p.duration;
             net::post("/api/position", serde_json::json!({"key": p.item.media_key, "p": (p.duration * 1000.0) as i64,
-                "d": (p.duration * 1000.0) as i64}).to_string());
-        } else { save_position(&self.handle, &mut p); }
+                "d": (p.duration * 1000.0) as i64, "final": true}).to_string());
+        } else { save_position(&self.handle, &mut p, true); }
         if let Some(pl) = &p.player { pl.pause(); }
         let mut queue = p.queue;
         let item = queue.remove(0);
@@ -1237,7 +1237,10 @@ fn update_checkpoint(p: &mut Play) {
     }
 }
 
-fn position_body(p: &mut Play, force: bool) -> Option<String> {
+/// [final_]: playback paused, stopped or moved on. Core sends a final position to the account at once; others it
+/// keeps locally and shares nearby at once, and sends to the account at most once a minute (every save here is 5 s
+/// apart while playing, and each account write reaches every signed-in device).
+fn position_body(p: &mut Play, force: bool, final_: bool) -> Option<String> {
     if p.is_live() || p.item.media_key.is_empty() || (!p.opened && p.last_saved.is_none()) { return None; }
     update_checkpoint(p);
     let at = if p.duration > 0.0 { p.checkpoint.min(p.duration) } else { p.checkpoint };
@@ -1245,7 +1248,9 @@ fn position_body(p: &mut Play, force: bool) -> Option<String> {
     if t < 5_000 && p.last_saved.is_none() { return None; }
     if !force && p.last_saved == Some((t, d)) { return None; }
     p.last_saved = Some((t, d));
-    Some(serde_json::json!({ "key": p.item.media_key, "p": t, "d": d }).to_string())
+    let mut body = serde_json::json!({ "key": p.item.media_key, "p": t, "d": d });
+    if final_ { body["final"] = serde_json::json!(true); }
+    Some(body.to_string())
 }
 
 /// Fingerprints of tap samples (8 kHz mono s16 from the engine's own decoding), via core's prints.
@@ -1455,8 +1460,8 @@ fn poll_tap(p: &mut Play) {
     }
 }
 
-fn save_position(handle: &AppHandle<State>, p: &mut Play) {
-    if let Some(body) = position_body(p, false) {
+fn save_position(handle: &AppHandle<State>, p: &mut Play, final_: bool) {
+    if let Some(body) = position_body(p, false, final_) {
         let key = p.item.media_key.clone();
         let saved = p.last_saved;
         net::post_then(handle, "/api/position", body, move |s, result, _| {
@@ -1566,7 +1571,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         p.was_playing = playing;
         if paused || (p.checkpoint - previous).abs() > 3.0 || now - p.saved_at > 5.0 {
             p.saved_at = now;
-            save_position(&s.handle, p);
+            save_position(&s.handle, p, paused);
         }
         let state = p.player.as_ref().map(|pl| pl.state());
         #[cfg(engine)]
@@ -1623,7 +1628,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 let was_opened = p.opened;
                 if !p.is_live() && (was_opened || p.recovery_tries > 0) && p.recovery_tries < 2 {
                     p.recovery_tries += 1;
-                    save_position(&s.handle, p);
+                    save_position(&s.handle, p, false);
                     p.offset = at;
                     p.opened = false;
                     p.pause_after_recovery |= !was_playing;
@@ -1653,7 +1658,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                     else { format!("Couldn't play this ({why})") });
                 p.offset = p.checkpoint;
                 p.video = None;
-                save_position(&s.handle, p);
+                save_position(&s.handle, p, true);
                 tx.wake_after(std::time::Duration::from_millis(250));
                 return true;
             }

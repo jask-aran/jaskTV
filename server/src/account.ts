@@ -55,8 +55,6 @@ export function itemProblem(it: IncomingItem): string | null {
 
 export class Account extends DurableObject<Env> {
   private sql: SqlStorage;
-  /** Sockets whose device existence was already checked this connection (see webSocketMessage). */
-  private wsVerified = new WeakSet<object>();
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -85,14 +83,20 @@ export class Account extends DurableObject<Env> {
     this.sql.exec("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", key, value);
   }
 
-  /** Total rows in `records`, cached in meta: counted once (lazily, on the first put after this
-   *  deploys), then bumped per insert. A COUNT(*) per put is a full scan on every request. */
-  private recordTotal(): number {
-    const cached = this.meta("recordCount");
-    if (cached !== null) return Number(cached);
-    const n = this.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM records").one().n;
-    this.setMeta("recordCount", String(n));
+  /**
+   * How many rows [table] holds, kept in meta ("count:<table>") so the hot paths never run COUNT(*): that is a full
+   * scan, and Durable Objects bill every row it reads. Counted once (the first time it's needed), then kept by
+   * [bumpCount] on every insert. Rows in these tables are only ever removed with the whole object (deleteAll).
+   */
+  private rowCount(table: "records" | "items"): number {
+    const held = this.meta("count:" + table);
+    if (held !== null) return Number(held);
+    const n = this.sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM ${table}`).one().n;
+    this.setMeta("count:" + table, String(n));
     return n;
+  }
+  private bumpCount(table: "records" | "items", by: number) {
+    if (by !== 0) this.setMeta("count:" + table, String(this.rowCount(table) + by));
   }
 
   // ---- Sessions and devices ----
@@ -123,7 +127,7 @@ export class Account extends DurableObject<Env> {
   }
 
   async removeDevice(deviceId: string): Promise<boolean> {
-    const found = this.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM devices WHERE id = ?", deviceId).one().n > 0;
+    const found = this.sql.exec("SELECT 1 FROM devices WHERE id = ? LIMIT 1", deviceId).toArray().length > 0;
     this.removeDeviceRows(deviceId);
     return found;
   }
@@ -169,31 +173,38 @@ export class Account extends DurableObject<Env> {
   async push(deviceId: string, incoming: IncomingItem[]): Promise<{ rev: number; accepted: { kind: string; id: string; rev: number }[]; conflicts: Item[] }> {
     if (incoming.length > LIMITS.itemsPerPush) throw new Error("Too many items in one push");
     for (const it of incoming) { const problem = itemProblem(it); if (problem) throw new Error(problem); }
-    let rev = Number(this.meta("rev") ?? 0);
+    const startRev = Number(this.meta("rev") ?? 0);
+    let rev = startRev;
     const accepted: { kind: string; id: string; rev: number }[] = [];
     const conflicts: Item[] = [];
-    // All synchronous SQL: applied atomically with no interleaving.
+    // Counted only when a new item needs it, from meta (never COUNT(*) per item).
+    let total: number | null = null;
+    let added = 0;
+    // All synchronous SQL in one transaction: applied atomically, and undone whole if a limit stops it partway.
+    this.ctx.storage.transactionSync(() => {
     for (const it of incoming) {
       const cur = this.sql.exec<{ rev: number; updated_at: number; deleted: number; data: string | null }>(
         "SELECT rev, updated_at, deleted, data FROM items WHERE kind = ? AND id = ?", it.kind, it.id).toArray()[0];
       if (!cur) {
-        const total = this.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM items").one().n;
-        if (total >= LIMITS.itemsTotal) throw new Error("Account item limit reached");
+        total ??= this.rowCount("items");
+        if (total + added >= LIMITS.itemsTotal) throw new Error("Account item limit reached");
       }
       if (cur && cur.rev !== it.baseRev && it.updatedAt <= cur.updated_at) {
         conflicts.push({ kind: it.kind, id: it.id, rev: cur.rev, updatedAt: cur.updated_at, deleted: cur.deleted === 1, data: cur.data });
         continue;
       }
       rev += 1;
+      if (!cur) added += 1;
       this.sql.exec(`INSERT INTO items (kind, id, rev, updated_at, deleted, data) VALUES (?, ?, ?, ?, ?, ?)
         ON CONFLICT(kind, id) DO UPDATE SET rev = excluded.rev, updated_at = excluded.updated_at, deleted = excluded.deleted, data = excluded.data`,
         it.kind, it.id, rev, it.updatedAt, it.deleted ? 1 : 0, it.deleted ? null : it.data);
       accepted.push({ kind: it.kind, id: it.id, rev });
     }
-    if (accepted.length > 0) {
-      this.setMeta("rev", String(rev));
-      this.broadcast({ t: "changed", rev }, deviceId);
-    }
+    // Nothing taken: nothing written, nobody told.
+    if (rev !== startRev) this.setMeta("rev", String(rev));
+    this.bumpCount("items", added);
+    });
+    if (accepted.length > 0) this.broadcast({ t: "changed", rev }, deviceId);
     return { rev, accepted, conflicts };
   }
 
@@ -215,13 +226,16 @@ export class Account extends DurableObject<Env> {
   async putRecords(deviceId: string, records: SyncRecord[]): Promise<{ seq: number; accepted: { id: string; seq: number }[]; stale: SyncRecord[]; rejected: { id: string; reason: string }[]; now: number }> {
     if (records.length > RECORD_LIMITS.perPut) throw new Error("Too many records in one put");
     const now = Date.now();
-    let seq = Number(this.meta("seq") ?? 0);
+    const startSeq = Number(this.meta("seq") ?? 0);
+    let seq = startSeq;
     const accepted: { id: string; seq: number }[] = [];
     const stale: SyncRecord[] = [];
     const rejected: { id: string; reason: string }[] = [];
     const pushed: SyncRecord[] = [];
-    let total = this.recordTotal();
-    let inserted = 0;
+    // The record count matters only for a record the account doesn't hold yet. It comes from meta, never from
+    // COUNT(*): that scanned every record on every put (rows read = the account's record count, per put).
+    let total: number | null = null;
+    let added = 0;
     for (const r of records) {
       const problem = recordProblem(r, now);
       if (problem) { rejected.push({ id: String(r.id), reason: problem }); continue; }
@@ -231,20 +245,21 @@ export class Account extends DurableObject<Env> {
         else accepted.push({ id: r.id, seq: cur.seq }); // already held (a retry)
         continue;
       }
-      if (!cur && total >= RECORD_LIMITS.total) { rejected.push({ id: r.id, reason: "Account record limit reached" }); continue; }
-      if (!cur) { total += 1; inserted += 1; }
+      if (!cur) {
+        total ??= this.rowCount("records");
+        if (total + added >= RECORD_LIMITS.total) { rejected.push({ id: r.id, reason: "Account record limit reached" }); continue; }
+        added += 1;
+      }
       seq += 1;
       this.sql.exec(`INSERT INTO records (id, stamp, seq, data) VALUES (?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET stamp = excluded.stamp, seq = excluded.seq, data = excluded.data`, r.id, r.stamp, seq, r.data);
       accepted.push({ id: r.id, seq });
       pushed.push({ id: r.id, stamp: r.stamp, data: r.data, seq });
     }
-    // A no-op put (all duplicates/stale) writes nothing: no seq bump, no count bump, no broadcast.
-    if (pushed.length > 0) {
-      this.setMeta("seq", String(seq));
-      if (inserted > 0) this.setMeta("recordCount", String(total));
-      this.broadcast({ t: "records", seq, records: pushed }, deviceId);
-    }
+    // A put that changed nothing (a retry, or only stale or rejected records) writes nothing and tells nobody.
+    if (seq !== startSeq) this.setMeta("seq", String(seq));
+    this.bumpCount("records", added);
+    if (pushed.length > 0) this.broadcast({ t: "records", seq, records: pushed }, deviceId);
     return { seq, accepted, stale, rejected, now };
   }
 
@@ -320,16 +335,13 @@ export class Account extends DurableObject<Env> {
     if (typeof message !== "string") return;
     const att = ws.deserializeAttachment() as { deviceId: string; net: string } | null;
     if (!att) return;
-    // A device removed from the account: its socket closes; nothing it sends is taken. Checked once
-    // per socket (removal closes live sockets in removeDeviceRows), not on every message — presence
-    // arrives every couple of seconds while playing and must not each cost a query.
-    if (!this.wsVerified.has(ws)) {
-      if (this.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM devices WHERE id = ?", att.deviceId).one().n === 0) { ws.close(4001, "Signed out"); return; }
-      this.wsVerified.add(ws);
-    }
     let msg: any;
     try { msg = JSON.parse(message); } catch { return; }
     if (msg?.t === "put" && Array.isArray(msg.records)) {
+      // A device removed from the account: its socket closes; nothing it sends is taken. Removing a device closes
+      // its sockets already (removeDeviceRows, by tag), so this is a backstop, checked only before a write: one
+      // primary-key row, never on presence.
+      if (this.sql.exec("SELECT 1 FROM devices WHERE id = ? LIMIT 1", att.deviceId).toArray().length === 0) { ws.close(4001, "Signed out"); return; }
       try {
         const result = await this.putRecords(att.deviceId, msg.records);
         ws.send(JSON.stringify({ t: "ack", id: msg.id, ...result }));
