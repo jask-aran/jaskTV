@@ -256,7 +256,7 @@ pub struct State {
     pub row_focus: HashMap<String, String>,
     pub row_left: Option<String>,
     /// The PIN pad, while it's open.
-    pub pin_entry: Option<ui::PinEntry>,
+    pub(crate) pin_entry: Option<ui::PinEntry>,
     /// The parental controls were unlocked with the PIN this session.
     pub parental_ok: bool,
     /// The on-screen keyboard for search on a TV.
