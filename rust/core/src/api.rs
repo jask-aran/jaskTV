@@ -229,6 +229,20 @@ fn no_window(cmd: &mut std::process::Command) {
     let _ = cmd;
 }
 
+fn range_of(v: &Value) -> Option<[f64; 2]> {
+    let a = v.as_array()?;
+    Some([a.first()?.as_f64()?, a.get(1)?.as_f64()?])
+}
+
+/// A range's own fingerprint frames, for live matching (capped: a reference, not the whole segment).
+fn range_refs(range: Option<[f64; 2]>, from: f64, prints: &[u32], max_frames: usize) -> Vec<u32> {
+    let Some(r) = range else { return Vec::new() };
+    let a = (((r[0] - from) / crate::skips::STEP).floor()).max(0.0) as usize;
+    let b = (((r[1] - from) / crate::skips::STEP).ceil()).max(0.0) as usize;
+    if a >= prints.len() { return Vec::new(); }
+    prints[a..b.min(prints.len()).min(a + max_frames)].to_vec()
+}
+
 /// The TMDB show id a provider episode key ("ep|<uid>|<series>/<ep>") resolves to in this index.
 fn tmdb_of_ep_key(ix: &Index, key: &str) -> Option<i64> {
     let rest = key.strip_prefix("ep|")?;
@@ -630,7 +644,67 @@ impl Api {
             return (500, json!({ "error": "couldn't store the prints" }));
         }
         if let Some(ix) = self.index() { self.detect_skips(core, &ix, key); }
+        self.classify_ingest(core, key, duration, &v);
         (200, json!({ "ok": true }))
+    }
+
+    /// Model proposals from mel features in the same ingest, for fields fingerprinting hasn't
+    /// settled: a sustained music-without-speech run in the head is an intro candidate, the last
+    /// such run in the tail a credits candidate. Merges per-field over whatever is already stored.
+    fn classify_ingest(&self, core: &Core, key: &str, duration: f64, v: &Value) {
+        let deq = |o: &Value| -> Vec<[f32; 32]> {
+            o.as_array().map(|a| a.iter().filter_map(|w| {
+                w.as_array().map(|b| crate::skips::mel_dequantize(&b.iter().filter_map(|n| n.as_u64().map(|u| u.min(255) as u8)).collect::<Vec<u8>>()))
+            }).collect()).unwrap_or_default()
+        };
+        // Hysteresis runs (enter ≥0.65 for ≥15 s, extend while ≥0.5); intro = longest run (a cold-open
+        // sting is shorter than the real titles), credits = last run. Tuned offline (see skips.rs).
+        let runs = |feats: &[[f32; 32]], from: f64, first: bool, max_len: f64| -> Option<[f64; 2]> {
+            if feats.len() < 15 { return None; }
+            let scores: Vec<f32> = feats.iter().map(crate::skips::classify_window).collect();
+            let smooth: Vec<f32> = (0..scores.len()).map(|i| {
+                let (a, b) = (i.saturating_sub(2), (i + 3).min(scores.len()));
+                scores[a..b].iter().sum::<f32>() / (b - a) as f32
+            }).collect();
+            let mut found: Option<[f64; 2]> = None;
+            let mut i = 0;
+            while i < smooth.len() {
+                if smooth[i] < 0.65 { i += 1; continue; }
+                let mut j = i;
+                while j < smooth.len() && smooth[j] >= 0.5 { j += 1; }
+                if j - i >= 15 {
+                    let (mut a, mut b) = (i, j);
+                    while a > 0 && smooth[a - 1] >= 0.5 { a -= 1; }
+                    while b < smooth.len() && smooth[b] >= 0.5 { b += 1; }
+                    let cand = [from + a as f64, from + b as f64];
+                    if cand[1] - cand[0] <= max_len {
+                        if first {
+                            if found.is_none_or(|f| cand[1] - cand[0] > f[1] - f[0]) { found = Some(cand); }
+                        } else {
+                            found = Some(cand);
+                        }
+                    }
+                }
+                i = j.max(i + 1);
+            }
+            found
+        };
+        let head = deq(&v["melHead"]);
+        let tail = deq(&v["melTail"]);
+        let tail_from = v["tail"]["from"].as_f64().unwrap_or((duration - 360.0).max(0.0));
+        let cur = self.raw_ranges(core, key);
+        let mut want_intro = runs(&head, 0.0, true, 330.0);
+        let mut want_credits = runs(&tail, tail_from, false, 900.0);
+        if cur.as_ref().is_some_and(|c| c["intro"].is_array()) { want_intro = None; }
+        if cur.as_ref().is_some_and(|c| c["credits"].is_array()) { want_credits = None; }
+        if want_intro.is_none() && want_credits.is_none() { return; }
+        let merged_intro = want_intro.or_else(|| cur.as_ref().and_then(|c| range_of(&c["intro"])));
+        let merged_credits = want_credits.or_else(|| cur.as_ref().and_then(|c| range_of(&c["credits"])));
+        let head_prints: Vec<u32> = v["head"]["prints"].as_array().map(|a| a.iter().filter_map(|n| n.as_u64().and_then(|u| u32::try_from(u).ok())).collect()).unwrap_or_default();
+        let tail_prints: Vec<u32> = v["tail"]["prints"].as_array().map(|a| a.iter().filter_map(|n| n.as_u64().and_then(|u| u32::try_from(u).ok())).collect()).unwrap_or_default();
+        let intro_refs = range_refs(merged_intro, 0.0, &head_prints, 1406);
+        let credits_refs = range_refs(merged_credits, tail_from, &tail_prints, 1875);
+        self.store_skips(core, key, merged_intro, merged_credits, intro_refs, credits_refs);
     }
 
     /// Intro/credits for provider episodes around the one whose prints just arrived, from their

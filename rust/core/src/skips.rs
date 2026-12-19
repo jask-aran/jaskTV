@@ -189,6 +189,21 @@ pub fn mel_quantize(features: &[[f32; 32]]) -> Vec<Vec<u8>> {
     }).collect()).collect()
 }
 
+/// The music-not-speech window classifier: logistic regression over standardised log-mel features,
+/// trained offline on labelled intro/credits windows harvested from the library's own files
+/// (415 known intros / 376 credits; held-out shows: window AUC 0.87, detection 4/7 within tolerance).
+const MODEL_MEAN: [f32; 32] = [0.920575, 0.968019, 0.976174, 0.980867, 0.869383, 0.813231, 0.773320, 0.703178, 0.680951, 0.541795, 0.454107, 0.436861, 0.384151, 0.288891, 0.281366, 0.263256, 0.141715, 0.119675, 0.080337, 0.079060, 0.060147, -0.111538, -0.108882, -0.131360, -0.134371, -0.216241, -0.241544, -0.319254, -0.362911, -0.366633, -0.393758, -0.691148];
+const MODEL_STD: [f32; 32] = [1.358677, 1.299136, 1.263494, 1.232406, 1.210961, 1.231152, 1.236745, 1.233238, 1.235729, 1.261815, 1.289403, 1.277712, 1.278775, 1.331533, 1.339051, 1.347002, 1.346377, 1.344812, 1.359930, 1.387519, 1.368257, 1.390219, 1.390064, 1.399617, 1.396146, 1.417033, 1.427792, 1.445432, 1.451691, 1.471438, 1.468858, 1.477270];
+const MODEL_W: [f32; 32] = [1.342577, 0.351357, -0.341853, 0.483313, 0.008419, -0.577087, -0.614251, -0.596157, 0.069681, 0.205116, -0.109127, 0.506344, 0.381060, -0.155843, -0.347982, 0.019585, -0.241878, -0.251883, -0.461042, -0.258599, 0.370581, -0.188982, 0.902873, 0.715278, 0.734769, -0.157872, -0.008595, 0.068712, -0.105163, -0.242311, -0.011867, -0.710691];
+const MODEL_BIAS: f32 = -0.377820;
+
+/// P(window is sustained music without speech) for one second of log-mel features.
+pub fn classify_window(feat: &[f32; 32]) -> f32 {
+    let mut z = MODEL_BIAS;
+    for i in 0..32 { z += MODEL_W[i] * (feat[i] - MODEL_MEAN[i]) / MODEL_STD[i]; }
+    1.0 / (1.0 + (-z).exp())
+}
+
 pub fn mel_dequantize(q: &[u8]) -> [f32; 32] {
     let mut out = [0f32; 32];
     for (i, slot) in out.iter_mut().enumerate() {
