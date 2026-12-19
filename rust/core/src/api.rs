@@ -787,7 +787,7 @@ impl Api {
         }
     }
 
-    fn store_skips(&self, link: &crate::link::Link, key: &str, intro: Option<[f64; 2]>, credits: Option<[f64; 2]>, intro_refs: Vec<u32>, credits_refs: Vec<u32>, src: &str) {
+    fn store_skips(&self, link: &Arc<crate::link::Link>, key: &str, intro: Option<[f64; 2]>, credits: Option<[f64; 2]>, intro_refs: Vec<u32>, credits_refs: Vec<u32>, src: &str) {
         // Provenance rides along: on sync, a fingerprint range outranks a classifier proposal
         // however new the proposal's stamp is (see Link::apply_client_record).
         let value = json!({ "intro": intro, "credits": credits, "introPrints": intro_refs, "creditsPrints": credits_refs, "src": src });

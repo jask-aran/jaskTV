@@ -185,7 +185,7 @@ type EffPlan = tract_onnx::prelude::SimplePlan<
 static EFF_PLAN: OnceLock<Option<EffPlan>> = OnceLock::new();
 
 fn eff_plan() -> Option<&'static EffPlan> {
-    use tract_onnx::prelude::Framework as _;
+    use tract_onnx::prelude::{Framework as _, InferenceModelExt as _};
     EFF_PLAN.get_or_init(|| {
         // tract loads from a path; the bundled bytes go to a temp file once.
         let path = std::env::temp_dir().join("jasktv-efficientat-mn04.onnx");
