@@ -466,15 +466,55 @@ impl Api {
         }
     }
 
+    fn raw_ranges(&self, core: &Core, key: &str) -> Option<Value> {
+        self.skips.lock().unwrap().get(key).cloned().or_else(|| core.link.shared("sk", key))
+    }
+
     /// Fingerprint-detected ranges for a media key: this core's own detection first, then the
-    /// account's shared "sk" record, else nulls. Chapters (in the probe) still win over these.
+    /// account's shared "sk" record. Chapters (in the probe) still win over these. When this
+    /// episode has none yet, a neighbour's reference frames are offered (ranges stay null: the
+    /// intro sits at a different offset in this episode, but the audio is the same) so a playing
+    /// client can live-match them against its own decoded audio.
     fn stored_ranges(&self, core: &Core, key: &str) -> Value {
-        let src = self.skips.lock().unwrap().get(key).cloned()
-            .or_else(|| core.link.shared("sk", key));
-        json!({
-            "intro": src.as_ref().and_then(|s| s["intro"].clone()).unwrap_or(Value::Null),
-            "credits": src.as_ref().and_then(|s| s["credits"].clone()).unwrap_or(Value::Null),
-        })
+        let nulls = |intro_refs: Value, credits_refs: Value| json!({
+            "intro": Value::Null, "credits": Value::Null,
+            "introPrints": intro_refs, "creditsPrints": credits_refs,
+        });
+        if let Some(src) = self.raw_ranges(core, key) {
+            return json!({
+                "intro": src["intro"].clone(),
+                "credits": src["credits"].clone(),
+                "introPrints": src["introPrints"].clone(),
+                "creditsPrints": src["creditsPrints"].clone(),
+            });
+        }
+        if let Some(ix) = self.index() {
+            if let Some(neighbours) = self.neighbour_keys(core, &ix, key) {
+                for nk in neighbours {
+                    if let Some(src) = self.raw_ranges(core, &nk) {
+                        let empty = Value::Array(vec![]);
+                        let irefs = src["introPrints"].clone();
+                        let crefs = src["creditsPrints"].clone();
+                        if !irefs.as_array().is_some_and(|a| a.is_empty()) || !crefs.as_array().is_some_and(|a| a.is_empty()) {
+                            return nulls(if irefs.is_null() { empty.clone() } else { irefs }, if crefs.is_null() { empty } else { crefs });
+                        }
+                    }
+                }
+            }
+        }
+        nulls(Value::Array(vec![]), Value::Array(vec![]))
+    }
+
+    /// The ±2 neighbouring episode keys of a provider episode key, in series order.
+    fn neighbour_keys(&self, core: &Core, ix: &Index, target: &str) -> Option<Vec<String>> {
+        let rest = target.strip_prefix("ep|")?;
+        let (uid, series_ep) = rest.split_once('|')?;
+        let (series, _) = series_ep.split_once('/')?;
+        let login = ix.logins.iter().position(|l| l.uid == uid)?;
+        let episodes = self.provider_episodes(core, ix, login, series, &serde_json::Map::new());
+        let i = episodes.iter().position(|e| e["mediaKey"].as_str() == Some(target))?;
+        Some((i.saturating_sub(2)..(i + 3).min(episodes.len())).filter(|&j| j != i)
+            .filter_map(|j| episodes[j]["mediaKey"].as_str().map(str::to_string)).collect())
     }
 
     fn overlay_skips(&self, core: &Core, key: &str, v: &mut Value) {
@@ -506,8 +546,11 @@ impl Api {
         (200, json!({ "ok": true }))
     }
 
-    /// Intro/credits for one provider episode from its prints and its neighbours' (±2), as the
-    /// own-library scan does: shared stretches compared, then picked by agreement.
+    /// Intro/credits for provider episodes around the one whose prints just arrived, from their
+    /// prints and neighbours' (±2), as the own-library scan does: shared stretches compared, then
+    /// picked by agreement. Neighbours are re-detected too, so ranges land on episodes whose own
+    /// prints arrived before they had anyone to compare with. The picked stretch's own frames ride
+    /// along as references a playing client can live-match.
     fn detect_skips(&self, core: &Core, ix: &Index, target: &str) {
         let Some(rest) = target.strip_prefix("ep|") else { return };
         let Some((uid, series_ep)) = rest.split_once('|') else { return };
@@ -517,23 +560,36 @@ impl Api {
         let Some(i) = episodes.iter().position(|e| e["mediaKey"].as_str() == Some(target)) else { return };
         let cache = self.dir.join("fingerprints-provider");
         let load = |e: &Value| e["mediaKey"].as_str().and_then(|k| crate::skips::read_prints(&cache, &print_id(k)));
-        let Some(mine) = load(&episodes[i]) else { return };
-        let (mut intros, mut credits, mut compared) = (Vec::new(), Vec::new(), 0usize);
+        let ref_frames = |range: Option<[f64; 2]>, from: f64, prints: &[u32], max_frames: usize| -> Vec<u32> {
+            let Some(r) = range else { return Vec::new() };
+            let a = (((r[0] - from) / crate::skips::STEP).floor()).max(0.0) as usize;
+            let b = (((r[1] - from) / crate::skips::STEP).ceil()).max(0.0) as usize;
+            if a >= prints.len() { return Vec::new(); }
+            prints[a..b.min(prints.len()).min(a + max_frames)].to_vec()
+        };
         for j in i.saturating_sub(2)..(i + 3).min(episodes.len()) {
-            if j == i { continue; }
-            let Some(other) = load(&episodes[j]) else { continue };
-            compared += 1;
-            let pair = crate::skips::compare(&mine, &other);
-            intros.extend(pair.0);
-            credits.extend(pair.2);
+            let Some(mine) = load(&episodes[j]) else { continue };
+            let (mut intros, mut credits, mut compared) = (Vec::new(), Vec::new(), 0usize);
+            for k in j.saturating_sub(2)..(j + 3).min(episodes.len()) {
+                if k == j { continue; }
+                let Some(other) = load(&episodes[k]) else { continue };
+                compared += 1;
+                let pair = crate::skips::compare(&mine, &other);
+                intros.extend(pair.0);
+                credits.extend(pair.2);
+            }
+            let (intro, credits) = (crate::skips::pick(&intros, compared), crate::skips::pick(&credits, compared));
+            if intro.is_none() && credits.is_none() { continue; }
+            let Some(key) = episodes[j]["mediaKey"].as_str() else { continue };
+            let intro_refs = ref_frames(intro, 0.0, &mine.head, 1406);
+            let credits_refs = ref_frames(credits, mine.tail_from, &mine.tail, 1875);
+            self.store_skips(core, key, intro, credits, intro_refs, credits_refs);
         }
-        let (intro, credits) = (crate::skips::pick(&intros, compared), crate::skips::pick(&credits, compared));
-        if intro.is_none() && credits.is_none() { return; }
-        self.store_skips(core, target, intro, credits);
     }
 
-    fn store_skips(&self, core: &Core, key: &str, intro: Option<[f64; 2]>, credits: Option<[f64; 2]>) {
-        let value = json!({ "intro": intro, "credits": credits });
+    fn store_skips(&self, core: &Core, key: &str, intro: Option<[f64; 2]>, credits: Option<[f64; 2]>, intro_refs: Vec<u32>, credits_refs: Vec<u32>) {
+        let value = json!({ "intro": intro, "credits": credits, "introPrints": intro_refs, "creditsPrints": credits_refs });
+        if self.raw_ranges(core, key).as_ref() == Some(&value) { return; }
         {
             let mut m = self.skips.lock().unwrap();
             m.insert(key.to_string(), value.clone());

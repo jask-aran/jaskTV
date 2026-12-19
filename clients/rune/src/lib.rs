@@ -115,6 +115,15 @@ pub struct Play {
     pub tail_from: f64,
     pub tail_active: bool,
     pub skips_checked_at: f64,
+    /// Live matching: reference intro/credits frames from core, and this play's own prints so far.
+    pub intro_ref: Vec<u32>,
+    pub credits_ref: Vec<u32>,
+    pub head_prints: Vec<u32>,
+    pub head_carry: Vec<i16>,
+    pub tail_prints: Vec<u32>,
+    pub tail_carry: Vec<i16>,
+    pub match_tried_head: usize,
+    pub match_tried_tail: usize,
     was_playing: bool,
     #[cfg(engine)]
     recovery_tries: u32,
@@ -1028,6 +1037,8 @@ impl State {
             saved_at: self.clock, checkpoint: start, last_saved: None, was_playing: false,
             tap_gen: u32::MAX, tap_from: 0, head_buf: vec![], head_done: start >= 5.0,
             tail_buf: vec![], tail_from: 0.0, tail_active: false, skips_checked_at: 0.0,
+            intro_ref: vec![], credits_ref: vec![], head_prints: vec![], head_carry: vec![],
+            tail_prints: vec![], tail_carry: vec![], match_tried_head: 0, match_tried_tail: 0,
             #[cfg(engine)]
             recovery_tries: 0,
             #[cfg(engine)]
@@ -1253,6 +1264,34 @@ fn flush_tap(p: &mut Play) {
     if p.tail_active && p.tail_buf.len() >= 30 * 8000 { upload_tap_segment(p, false); p.tail_active = false; }
 }
 
+/// Seconds per fingerprint frame (1024 samples at 8 kHz), as core's prints.
+const PRINT_STEP: f64 = 1024.0 / 8000.0;
+
+/// Extends running prints from new tap samples, one 2048-sample window per 1024-sample hop.
+#[cfg(engine)]
+fn feed_prints(carry: &mut Vec<i16>, prints: &mut Vec<u32>, samples: &[i16]) {
+    carry.extend_from_slice(samples);
+    while carry.len() >= 2048 {
+        if let Some(&f) = audio_prints_of(&carry[..2048]).first() { prints.push(f); }
+        carry.drain(..1024);
+    }
+}
+
+/// Where a reference stretch (another episode's intro/credits frames) starts in this play's prints:
+/// the first offset with ≥90% agreeing frames over at least ~10 s. Detected material only — the
+/// button this produces appears ~10 s into the intro instead of after the segment upload.
+#[cfg(engine)]
+fn live_match(prints: &[u32], refr: &[u32]) -> Option<usize> {
+    if refr.len() < 80 || prints.len() < 80 { return None; }
+    for off in 0..prints.len() {
+        let k = refr.len().min(prints.len() - off);
+        if k < 80 { break; }
+        let agree = (0..k).filter(|&i| (prints[off + i] ^ refr[i]).count_ones() <= 10).count();
+        if agree * 10 >= k * 9 { return Some(off); }
+    }
+    None
+}
+
 /// Pulls newly decoded tap samples into the head/tail segment buffers. A tap generation change
 /// (seek/track) restarts the segments: only contiguous audio from a segment's start counts.
 #[cfg(engine)]
@@ -1265,6 +1304,12 @@ fn poll_tap(p: &mut Play) {
         p.tap_from = total;
         p.head_buf.clear();
         p.tail_buf.clear();
+        p.head_prints.clear();
+        p.head_carry.clear();
+        p.tail_prints.clear();
+        p.tail_carry.clear();
+        p.match_tried_head = 0;
+        p.match_tried_tail = 0;
         p.tail_active = false;
         p.head_done = p.time() > 5.0;
         return;
@@ -1274,18 +1319,42 @@ fn poll_tap(p: &mut Play) {
         p.tap_from = total;
         if !p.head_done {
             let want = (600 * 8000).saturating_sub(p.head_buf.len());
-            p.head_buf.extend_from_slice(&new[..want.min(new.len())]);
+            let take = &new[..want.min(new.len())];
+            p.head_buf.extend_from_slice(take);
+            if p.head_prints.len() < 4800 { feed_prints(&mut p.head_carry, &mut p.head_prints, take); }
             if p.head_buf.len() >= 600 * 8000 { p.head_done = true; upload_tap_segment(p, true); }
         }
         if p.tail_active {
             let want = (360 * 8000).saturating_sub(p.tail_buf.len());
-            p.tail_buf.extend_from_slice(&new[..want.min(new.len())]);
+            let take = &new[..want.min(new.len())];
+            p.tail_buf.extend_from_slice(take);
+            if p.tail_prints.len() < 3000 { feed_prints(&mut p.tail_carry, &mut p.tail_prints, take); }
         }
     }
     if !p.tail_active && p.duration > 0.0 && p.time() >= p.duration - 360.0 {
         p.tail_active = true;
         p.tail_from = (p.duration - 360.0).max(0.0);
         p.tail_buf.clear();
+        p.tail_prints.clear();
+        p.tail_carry.clear();
+        p.match_tried_tail = 0;
+    }
+    // Live-match known reference stretches against what has been decoded so far.
+    if p.item.intro.is_none() && p.head_prints.len() >= 80 && p.head_prints.len() - p.match_tried_head >= 8 {
+        p.match_tried_head = p.head_prints.len();
+        if let Some(off) = live_match(&p.head_prints, &p.intro_ref) {
+            let at = off as f64 * PRINT_STEP;
+            eprintln!("jasktv: intro matched live at {at:.0}s for {}", p.item.media_key);
+            p.item.intro = Some([at, at + p.intro_ref.len() as f64 * PRINT_STEP]);
+        }
+    }
+    if p.item.credits.is_none() && p.tail_prints.len() >= 80 && p.tail_prints.len() - p.match_tried_tail >= 8 {
+        p.match_tried_tail = p.tail_prints.len();
+        if let Some(off) = live_match(&p.tail_prints, &p.credits_ref) {
+            let at = p.tail_from + off as f64 * PRINT_STEP;
+            eprintln!("jasktv: credits matched live at {at:.0}s for {}", p.item.media_key);
+            p.item.credits = Some([at, at + p.credits_ref.len() as f64 * PRINT_STEP]);
+        }
     }
 }
 
@@ -1407,7 +1476,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         poll_tap(p);
         // Ranges core detected from prints other plays sent (this episode's neighbours included):
         // ask while playing so a later episode knows its intro before it starts.
-        if now - p.skips_checked_at >= 30.0 && (p.item.intro.is_none() || p.item.credits.is_none()) {
+        if now - p.skips_checked_at >= 30.0 && (p.item.intro.is_none() || p.item.credits.is_none() || p.intro_ref.is_empty() || p.credits_ref.is_empty()) {
             p.skips_checked_at = now;
             let asked = p.item.media_key.clone();
             net::get(&s.handle, &format!("/api/skips?k={}", enc(&asked)), move |s: &mut State, r: Result<serde_json::Value, String>, _| {
@@ -1424,6 +1493,11 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                                 p.item.credits = Some(r);
                             }
                         }
+                        let u32s = |o: &serde_json::Value| -> Vec<u32> {
+                            o.as_array().map(|a| a.iter().filter_map(|n| n.as_u64().and_then(|u| u32::try_from(u).ok())).collect()).unwrap_or_default()
+                        };
+                        if p.intro_ref.is_empty() { p.intro_ref = u32s(&v["introPrints"]); }
+                        if p.credits_ref.is_empty() { p.credits_ref = u32s(&v["creditsPrints"]); }
                     }
                 }
             });
