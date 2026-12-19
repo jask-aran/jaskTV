@@ -55,6 +55,8 @@ export function itemProblem(it: IncomingItem): string | null {
 
 export class Account extends DurableObject<Env> {
   private sql: SqlStorage;
+  /** Sockets whose device existence was already checked this connection (see webSocketMessage). */
+  private wsVerified = new WeakSet<object>();
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -81,6 +83,16 @@ export class Account extends DurableObject<Env> {
   }
   private setMeta(key: string, value: string) {
     this.sql.exec("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", key, value);
+  }
+
+  /** Total rows in `records`, cached in meta: counted once (lazily, on the first put after this
+   *  deploys), then bumped per insert. A COUNT(*) per put is a full scan on every request. */
+  private recordTotal(): number {
+    const cached = this.meta("recordCount");
+    if (cached !== null) return Number(cached);
+    const n = this.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM records").one().n;
+    this.setMeta("recordCount", String(n));
+    return n;
   }
 
   // ---- Sessions and devices ----
@@ -178,8 +190,10 @@ export class Account extends DurableObject<Env> {
         it.kind, it.id, rev, it.updatedAt, it.deleted ? 1 : 0, it.deleted ? null : it.data);
       accepted.push({ kind: it.kind, id: it.id, rev });
     }
-    this.setMeta("rev", String(rev));
-    if (accepted.length > 0) this.broadcast({ t: "changed", rev }, deviceId);
+    if (accepted.length > 0) {
+      this.setMeta("rev", String(rev));
+      this.broadcast({ t: "changed", rev }, deviceId);
+    }
     return { rev, accepted, conflicts };
   }
 
@@ -206,7 +220,8 @@ export class Account extends DurableObject<Env> {
     const stale: SyncRecord[] = [];
     const rejected: { id: string; reason: string }[] = [];
     const pushed: SyncRecord[] = [];
-    let total = this.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM records").one().n;
+    let total = this.recordTotal();
+    let inserted = 0;
     for (const r of records) {
       const problem = recordProblem(r, now);
       if (problem) { rejected.push({ id: String(r.id), reason: problem }); continue; }
@@ -217,15 +232,19 @@ export class Account extends DurableObject<Env> {
         continue;
       }
       if (!cur && total >= RECORD_LIMITS.total) { rejected.push({ id: r.id, reason: "Account record limit reached" }); continue; }
-      if (!cur) total += 1;
+      if (!cur) { total += 1; inserted += 1; }
       seq += 1;
       this.sql.exec(`INSERT INTO records (id, stamp, seq, data) VALUES (?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET stamp = excluded.stamp, seq = excluded.seq, data = excluded.data`, r.id, r.stamp, seq, r.data);
       accepted.push({ id: r.id, seq });
       pushed.push({ id: r.id, stamp: r.stamp, data: r.data, seq });
     }
-    this.setMeta("seq", String(seq));
-    if (pushed.length > 0) this.broadcast({ t: "records", seq, records: pushed }, deviceId);
+    // A no-op put (all duplicates/stale) writes nothing: no seq bump, no count bump, no broadcast.
+    if (pushed.length > 0) {
+      this.setMeta("seq", String(seq));
+      if (inserted > 0) this.setMeta("recordCount", String(total));
+      this.broadcast({ t: "records", seq, records: pushed }, deviceId);
+    }
     return { seq, accepted, stale, rejected, now };
   }
 
@@ -301,8 +320,13 @@ export class Account extends DurableObject<Env> {
     if (typeof message !== "string") return;
     const att = ws.deserializeAttachment() as { deviceId: string; net: string } | null;
     if (!att) return;
-    // A device removed from the account: its socket closes; nothing it sends is taken.
-    if (this.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM devices WHERE id = ?", att.deviceId).one().n === 0) { ws.close(4001, "Signed out"); return; }
+    // A device removed from the account: its socket closes; nothing it sends is taken. Checked once
+    // per socket (removal closes live sockets in removeDeviceRows), not on every message — presence
+    // arrives every couple of seconds while playing and must not each cost a query.
+    if (!this.wsVerified.has(ws)) {
+      if (this.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM devices WHERE id = ?", att.deviceId).one().n === 0) { ws.close(4001, "Signed out"); return; }
+      this.wsVerified.add(ws);
+    }
     let msg: any;
     try { msg = JSON.parse(message); } catch { return; }
     if (msg?.t === "put" && Array.isArray(msg.records)) {
