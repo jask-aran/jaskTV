@@ -135,7 +135,7 @@ engine! {
     jp_stats(j: *mut c_void, bytes: *mut i64, read_to: *mut f64, fps: *mut f64);
     jp_ffmpeg_version() -> *const c_char;
     jp_local_minutes(seconds: c_int) -> c_int;
-    jp_tap_state(j: *mut c_void, gen: *mut c_uint, total: *mut i64, total32: *mut i64, pts: *mut f64);
+    jp_tap_state(j: *mut c_void, generation: *mut c_uint, total: *mut i64, total32: *mut i64, pts: *mut f64);
     jp_tap_read(j: *mut c_void, from: i64, out: *mut i16, max: i64) -> i64;
     jp_tap32_read(j: *mut c_void, from: i64, out: *mut i16, max: i64) -> i64;
 }

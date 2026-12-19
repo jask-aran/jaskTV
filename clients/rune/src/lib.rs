@@ -146,6 +146,10 @@ pub struct Play {
     /// The fraction of the seek bar under the pointer, for its time tooltip.
     pub hover_at: Option<f32>,
     pub error: Option<String>,
+    /// Play was pressed while in the error state: poll retries playback (toggle can't reach State).
+    pub retry_requested: bool,
+    /// When (poll clock) a busy-provider error retries itself; 0: manual only.
+    pub retry_at: f64,
     /// On Windows, the platform's engine plays the file itself (backend.rs; FFmpeg there); None once it fell back to
     /// the server's remuxed stream (`player`), which restarts at every seek. The browser always uses that stream.
     #[cfg(engine)]
@@ -193,6 +197,8 @@ impl Play {
         self.player.as_ref().is_some_and(|p| p.is_playing())
     }
     pub fn toggle(&mut self) {
+        // In the error state there is no engine to toggle: Play means retry (poll acts on it).
+        if self.error.is_some() { self.retry_requested = true; self.retry_at = 0.0; return; }
         #[cfg(engine)]
         if let Some(v) = &self.video {
             if v.ended() && !self.is_live() { v.seek(0.0); v.set_playing(true); } else { v.set_playing(!v.playing()); }
@@ -1054,7 +1060,7 @@ impl State {
             recovery_tries: 0,
             #[cfg(engine)]
             pause_after_recovery: false,
-            shown_until: self.clock + 3.0, scrub: None, hover_at: None, error: None,
+            shown_until: self.clock + 3.0, scrub: None, hover_at: None, error: None, retry_requested: false, retry_at: 0.0,
             volume: 1.0, muted: false, fill: false, player_menu: None, stats_open: false, stream: StreamStats::default(), was_shown: true, drawn: None,
             #[cfg(engine)]
             video: Some(video),
@@ -1561,6 +1567,13 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             if n > 1 { s.hero[i] = (s.hero[i] + 1) % n; changed = true; tx.animated(); }
         }
     }
+    // Play pressed in the error state, or a busy-provider error whose retry time came: reopen at the checkpoint.
+    if s.play.as_ref().is_some_and(|p| p.retry_requested || (p.retry_at > 0.0 && now >= p.retry_at)) {
+        if let Some(p) = &mut s.play { p.retry_requested = false; p.retry_at = 0.0; }
+        s.retry_playback();
+        tx.wake_after(std::time::Duration::from_millis(250));
+        return true;
+    }
     #[cfg(engine)]
     let (waker, prefs) = (s.waker.clone(), s.prefs.clone());
     if let Some(p) = &mut s.play {
@@ -1654,8 +1667,12 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 // FFmpeg plays anything a converted stream could, and the provider's limits are the same either
                 // way: say what went wrong instead of switching paths.
                 eprintln!("jasktv: FFmpeg couldn't play this ({why})");
-                p.error = Some(if why.contains("5XX") { "The provider is busy: another stream is using your connection. Try again in a moment.".into() }
+                let busy = why.contains("5XX");
+                p.error = Some(if busy { "The provider is busy: another stream is using your connection. Retrying automatically…".into() }
                     else { format!("Couldn't play this ({why})") });
+                // Busy is transient (the other stream ends, or core's idle work aborts): keep trying
+                // every 10 s after the fast retries above, for as long as the player stays open.
+                if busy { p.retry_at = now + 10.0; }
                 p.offset = p.checkpoint;
                 p.video = None;
                 save_position(&s.handle, p, true);
