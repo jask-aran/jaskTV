@@ -441,7 +441,7 @@ impl Link {
             // Taken: this is now the account's copy (catch-up skips what core wrote itself, by its stamp).
             // Nearby updates may already have advanced a position while the request was in flight.
             if !self.in_app() || coll != "wp" { synced.stamps.insert((coll.to_string(), key.to_string()), stamp); }
-            if matches!(coll, "lease" | "snap" | "core" | "cm") { synced.shared.insert((coll.to_string(), key.to_string()), value); }
+            if matches!(coll, "lease" | "snap" | "core" | "cm" | "tv") { synced.shared.insert((coll.to_string(), key.to_string()), value); }
         }
         // A newer copy at the server (another core wrote it at the same moment): that one is the account's.
         drop(synced);
@@ -450,7 +450,7 @@ impl Link {
                 let mut synced = self.synced.lock().unwrap();
                 if r.coll == "wp" { Self::apply_client_record(&mut synced, r); continue; }
                 synced.stamps.insert((r.coll.clone(), r.key.clone()), r.stamp.clone());
-                if let (true, Some(v)) = (matches!(r.coll.as_str(), "lease" | "snap" | "core" | "cm"), r.value) { synced.shared.insert((r.coll, r.key), v); }
+                if let (true, Some(v)) = (matches!(r.coll.as_str(), "lease" | "snap" | "core" | "cm" | "tv"), r.value) { synced.shared.insert((r.coll, r.key), v); }
             }
         }
         Ok(())
@@ -558,7 +558,7 @@ impl Link {
             if synced.stamps.get(&at).is_some_and(|held| held >= &r.stamp) { continue; }
             synced.stamps.insert(at, r.stamp.clone());
             if r.coll == "core" && Some(&r.key) == self.saved.lock().unwrap().device_id.as_ref() { synced.core_record = r.value.clone(); continue; }
-            if matches!(r.coll.as_str(), "lease" | "snap" | "core" | "cm") {
+            if matches!(r.coll.as_str(), "lease" | "snap" | "core" | "cm" | "tv") {
                 match r.value { Some(v) => { synced.shared.insert((r.coll, r.key), v); } None => { synced.shared.remove(&(r.coll, r.key)); } }
                 continue;
             }

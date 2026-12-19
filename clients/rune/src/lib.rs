@@ -437,6 +437,7 @@ impl State {
         if d == Dest::Live { self.poll_live(tx); }
         self.open.clear();
         self.query = TextEdit::new("");
+        self.live.set_search(String::new());
         self.searched.clear();
         self.results = None;
         if let Some(i) = d.home() { self.load_home(i); }
@@ -835,7 +836,11 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let q = s.query.text.trim().to_string();
     if q != s.searched {
         s.searched = q.clone();
-        if q.is_empty() { s.results = None; } else {
+        if s.dest == Dest::Live {
+            s.results = None;
+            s.open.clear();
+            s.live.set_search(q.clone());
+        } else if q.is_empty() { s.results = None; } else {
             s.open.clear();
             let asked = q.clone();
             net::get(&s.handle, &format!("/api/search?q={}", enc(&q)), move |s: &mut State, r: Result<Vec<Card>, String>, _| {

@@ -72,10 +72,18 @@ impl Provider {
 
     /// A cached list's file, for serving: only while it's fresh enough for its kind (see [policy]).
     pub fn file(&self, source_key: &str, action: &str) -> Option<PathBuf> {
-        let valid = source_key.len() == 64 && source_key.bytes().all(|b| b.is_ascii_hexdigit()) && all_actions().any(|a| a == action);
-        let p = self.dir.join(source_key).join(file_name(action));
+        let p = self.cached_file(source_key, action)?;
         let age = std::fs::metadata(&p).ok()?.modified().ok()?.elapsed().unwrap_or_default();
-        (valid && age < policy(action).1).then_some(p)
+        (age < policy(action).1).then_some(p)
+    }
+
+    /// The local UI can browse the last successful copy while a refresh is pending.
+    /// The device-copy endpoint still requires a fresh file.
+    pub(crate) fn cached_file(&self, source_key: &str, action: &str) -> Option<PathBuf> {
+        if source_key.len() != 64 || !source_key.bytes().all(|b| b.is_ascii_hexdigit())
+            || !all_actions().any(|a| a == action) { return None; }
+        let p = self.dir.join(source_key).join(file_name(action));
+        p.is_file().then_some(p)
     }
 
     /// Keys of the Xtream playlists core keeps lists for.
@@ -105,16 +113,23 @@ impl Provider {
             let lists = self.playlists();
             let keys: Vec<String> = lists.iter().map(|p| p.key.clone()).collect();
             for p in lists {
-                let due: Vec<&str> = all_actions().filter(|a| self.live || !LIVE.contains(a)).filter(|a| {
+                let mut due: Vec<&str> = all_actions().filter(|a| self.live || !LIVE.contains(a)).filter(|a| {
                     if forced { return true; }
-                    let at = self.state.lock().unwrap().get(&format!("{}/{a}", p.key)).map(|s| s.fetched_at).unwrap_or(0);
-                    let age = Duration::from_millis((now_ms() - at).max(0) as u64);
-                    let every = policy(a).0;
+                    let state = self.state.lock().unwrap().get(&format!("{}/{a}", p.key)).cloned().unwrap_or_default();
+                    let age = Duration::from_millis((now_ms() - state.fetched_at).max(0) as u64);
+                    let every = if state.last_error.is_some() { BUSY_RETRY } else { policy(a).0 };
                     if age < every { wait = wait.min(every - age); false } else { true }
                 }).collect();
                 if due.is_empty() { continue; }
+                if self.link.in_app() {
+                    // Copy from a server even while a provider stream is playing. Live lists
+                    // are small compared with VOD and should be available first.
+                    due.sort_by_key(|a| !LIVE.contains(a));
+                    self.refresh(&p, &due, None);
+                    continue;
+                }
                 match self.busy(&p) {
-                    Ok(false) => self.refresh(&p, &due),
+                    Ok(false) => self.refresh(&p, &due, Some(true)),
                     Ok(true) => { eprintln!("provider ({}): a stream is playing; refreshing later", p.name); wait = wait.min(BUSY_RETRY); }
                     Err(e) => { eprintln!("provider ({}): can't check the account: {e}", p.name); wait = wait.min(BUSY_RETRY); }
                 }
@@ -143,6 +158,8 @@ impl Provider {
             let Some(deltas) = &self.deltas else { return };
             let now = now_ms();
             for p in self.playlists() {
+                // An embedded client should not contend with its own playing stream for slot refreshes.
+                if self.link.in_app() && !matches!(self.busy(&p), Ok(false)) { continue; }
                 // Busy categories (changed lately), then every event-slot category by its name (PPV, EVENT), so one
                 // that comes to life between the 6-hourly full passes is found within half an hour.
                 let busy: std::collections::HashMap<String, i64> = deltas.busy_categories(&p.key, "get_live_streams").into_iter().collect();
@@ -203,14 +220,14 @@ impl Provider {
         Ok(num("active_cons") > 0)
     }
 
-    fn refresh(&self, p: &Playlist, due: &[&str]) {
+    fn refresh(&self, p: &Playlist, due: &[&str], mut provider_allowed: Option<bool>) {
         let dir = self.dir.join(&p.key);
         let _ = std::fs::create_dir_all(&dir);
         for &action in due {
             let id = format!("{}/{action}", p.key);
             let before = self.state.lock().unwrap().get(&id).cloned().unwrap_or_default();
             let started = std::time::Instant::now();
-            match self.fetch(p, action, &dir, before.items, before.bytes) {
+            match self.fetch(p, action, &dir, before.items, before.bytes, &mut provider_allowed) {
                 Ok((bytes, items)) => {
                     // What changed since the last copy, for devices asking with ?since=.
                     if let (Some(d), true) = (&self.deltas, crate::deltas::id_field(action).is_some()) {
@@ -228,7 +245,7 @@ impl Provider {
                 }
                 Err(e) => {
                     eprintln!("provider ({}): {action}: {e}; keeping the previous copy", p.name);
-                    // Kept as fetched now so a failing list waits for the next round instead of retrying at once.
+                    // Retry failures after BUSY_RETRY rather than the normal six-hour list interval.
                     self.state.lock().unwrap().insert(id, ListState { fetched_at: now_ms(), last_error: Some(e), ..before });
                 }
             }
@@ -236,8 +253,7 @@ impl Provider {
     }
 
     /// Downloads one list to a temporary file and keeps it only if it's a JSON array that hasn't collapsed.
-    fn fetch(&self, p: &Playlist, action: &str, dir: &std::path::Path, previous: usize, previous_bytes: u64) -> Result<(u64, usize), String> {
-        let (agent, _) = self.agent(p, Duration::from_secs(15 * 60));
+    fn fetch(&self, p: &Playlist, action: &str, dir: &std::path::Path, previous: usize, previous_bytes: u64, provider_allowed: &mut Option<bool>) -> Result<(u64, usize), String> {
         let url = if action == GUIDE {
             // The playlist's own guide address when it has one (as the app does), else the provider's xmltv.php.
             if !p.epg_url.trim().is_empty() { p.epg_url.trim().to_string() }
@@ -253,7 +269,23 @@ impl Provider {
                 Some(r)
             })
         } else { None };
-        let resp = match from_server { Some(r) => r, None => agent.get(&url).call().map_err(redact)? };
+        let resp = match from_server {
+            Some(r) => r,
+            None => {
+                // Check the provider only if no account server can supply this list.
+                let allowed = match *provider_allowed {
+                    Some(allowed) => allowed,
+                    None => {
+                        let allowed = matches!(self.busy(p), Ok(false));
+                        *provider_allowed = Some(allowed);
+                        allowed
+                    }
+                };
+                if !allowed { return Err("provider busy or unavailable; waiting to refresh".into()); }
+                let (agent, _) = self.agent(p, Duration::from_secs(15 * 60));
+                agent.get(&url).call().map_err(redact)?
+            }
+        };
         let tmp = dir.join(format!("{action}.part"));
         let mut out = std::io::BufWriter::new(std::fs::File::create(&tmp).map_err(|e| e.to_string())?);
         let bytes = std::io::copy(&mut resp.into_reader().take(1 << 30), &mut out).map_err(|e| format!("download cut off: {}", e.kind()))?;

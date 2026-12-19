@@ -227,10 +227,10 @@ const QUALITY: &[&str] = &["UHD", "FHD", "HD", "SD", "4K", "8K", "HEVC", "RAW", 
 
 /// A name's matching key: up to two leading tags ("US:", "AT&T:") off, bracketed parts and quality words dropped,
 /// letters, digits and '+' kept, lower case. "UK: SKY ATLANTIC HEVC 4K" and "Sky Atlantic HD" → "skyatlantic".
-fn key(name: &str) -> String {
+pub(crate) fn key(name: &str) -> String {
     let mut n = fold(name).to_uppercase().replace('&', " AND ");
     for _ in 0..2 {
-        if let Some(i) = n.find(':') {
+        if let Some(i) = n.find([':', '|']) {
             let tag = n[..i].trim();
             if (2..=10).contains(&tag.len()) && tag.chars().all(|c| c.is_ascii_alphanumeric() || " AND+-".contains(c)) { n = n[i + 1..].to_string(); }
         }

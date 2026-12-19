@@ -10,16 +10,22 @@ const HOUR: i64 = 3_600_000;
 type Programme = (i64, i64, String);
 
 #[derive(Default)]
-pub(super) struct Guide(Mutex<HashMap<String, Listing>>);
+pub(super) struct Guide {
+    listings: Arc<Mutex<HashMap<String, Listing>>>,
+    // Only one XMLTV parse at a time, even with multiple playlists.
+    loading: Arc<AtomicBool>,
+}
 
 #[derive(Default)]
 struct Listing {
     lists: Vec<(PathBuf, SystemTime)>,
     guides: Vec<(PathBuf, SystemTime)>,
+    guide_pending: bool,
     stations: Vec<Value>,
     categories: HashMap<String, String>,
     schedules: HashMap<String, Vec<Programme>>,
     aliases: HashMap<String, String>,
+    normalized_aliases: HashMap<String, String>,
 }
 
 fn rows(path: Option<PathBuf>) -> Vec<Value> {
@@ -28,40 +34,29 @@ fn rows(path: Option<PathBuf>) -> Vec<Value> {
         .unwrap_or_default()
 }
 
+fn versions(paths: &[Option<PathBuf>]) -> Vec<(PathBuf, SystemTime)> {
+    paths.iter().flatten()
+        .filter_map(|p| Some((p.clone(), p.metadata().ok()?.modified().ok()?)))
+        .collect()
+}
+
 impl Listing {
-    fn refresh(&mut self, core: &Core, source: &str) {
-        let file = |action| core.provider.file(source, action);
+    fn refresh_lists(&mut self, core: &Core, source: &str) {
         let paths = [
-            file(LIVE),
-            file("get_live_categories"),
-            file(crate::provider::GUIDE),
-            core.guides.file(source),
+            core.provider.cached_file(source, LIVE),
+            core.provider.cached_file(source, "get_live_categories"),
         ];
-        // Event lists can change far more frequently than the much larger XMLTV files.
-        let versions = |paths: &[Option<PathBuf>]| {
-            paths
-                .iter()
-                .flatten()
-                .filter_map(|p| Some((p.clone(), p.metadata().ok()?.modified().ok()?)))
-                .collect::<Vec<_>>()
-        };
-        let lists = versions(&paths[..2]);
+        let lists = versions(&paths);
         if lists != self.lists {
             self.lists = lists;
             self.stations = rows(paths[0].clone());
-            self.categories = rows(paths[1].clone())
-                .iter()
-                .map(|v| (text(&v["category_id"]), text(&v["category_name"])))
-                .collect();
+            self.categories = rows(paths[1].clone()).iter()
+                .map(|v| (text(&v["category_id"]), text(&v["category_name"]))).collect();
         }
-        let guides = versions(&paths[2..]);
-        if guides == self.guides {
-            return;
-        }
-        self.guides = guides;
-        self.aliases.clear();
-        self.schedules.clear();
-        for path in paths[2..].iter().flatten() {
+    }
+
+    fn read_guides(&mut self, paths: &[(PathBuf, SystemTime)]) {
+        for (path, _) in paths {
             // Keep the provider's schedule when the supplementary guide has the same id.
             let mut programmes = HashMap::new();
             if self.read_xml(path, &mut programmes).is_ok() {
@@ -143,6 +138,12 @@ impl Listing {
                                     }
                                 })
                                 .or_insert_with(|| channel.clone());
+                            let normalized = crate::guides::key(&value);
+                            if normalized.len() >= 3 {
+                                self.normalized_aliases.entry(normalized)
+                                    .and_modify(|id| { if *id != channel { id.clear(); } })
+                                    .or_insert_with(|| channel.clone());
+                            }
                         }
                         _ => {}
                     },
@@ -158,6 +159,41 @@ impl Listing {
 }
 
 impl Guide {
+    /// Return station lists immediately while a large guide is parsed on a background thread.
+    /// Install the completed snapshot as one operation and keep previous programmes during refresh.
+    fn refresh_guide(&self, core: &Core, source: &str, listing: &mut Listing) -> bool {
+        let paths = versions(&[
+            core.provider.cached_file(source, crate::provider::GUIDE),
+            core.guides.file(source),
+        ]);
+        if paths.is_empty() || paths == listing.guides { return false; }
+        if listing.guide_pending || self.loading.swap(true, Ordering::AcqRel) { return true; }
+        listing.guide_pending = true;
+        let listings = self.listings.clone();
+        let loading = self.loading.clone();
+        let source = source.to_string();
+        let worker = std::thread::Builder::new().name("jasktv-live-guide".into()).spawn(move || {
+            let mut parsed = Listing::default();
+            parsed.read_guides(&paths);
+            if let Some(listing) = listings.lock().unwrap().get_mut(&source) {
+                // An empty or failed download should not replace a working guide.
+                if !parsed.schedules.is_empty() || listing.schedules.is_empty() {
+                    listing.aliases = parsed.aliases;
+                    listing.normalized_aliases = parsed.normalized_aliases;
+                    listing.schedules = parsed.schedules;
+                }
+                listing.guides = paths;
+                listing.guide_pending = false;
+            }
+            loading.store(false, Ordering::Release);
+        });
+        if worker.is_err() {
+            listing.guide_pending = false;
+            self.loading.store(false, Ordering::Release);
+        }
+        true
+    }
+
     pub(super) fn window(&self, core: &Core, query: &HashMap<String, String>) -> Value {
         let now = now_ms();
         let from = query
@@ -166,19 +202,33 @@ impl Guide {
             .unwrap_or(now)
             .clamp(now - 24 * HOUR, now + 72 * HOUR);
         let until = from + 8 * HOUR;
-        let (playlists, channel_marks) = core.link.synced(|s| {
+        let (playlists, channel_marks, saved_tv, preferred_regions) = core.link.synced(|s| {
             let marks = s
                 .shared
                 .iter()
                 .filter(|((kind, _), _)| kind == "cm")
                 .map(|((_, key), value)| (key.clone(), value.clone()))
                 .collect::<HashMap<_, _>>();
-            (s.playlists.clone(), marks)
+            // My TV uses saved channel identities, independently of the old favourite mark.
+            // Rune currently uses the main profile, as it does for watch positions.
+            let saved = s.shared.iter().filter_map(|((kind, key), value)| {
+                if kind != "tv" || !key.starts_with("main|") { return None; }
+                let source = value["s"].as_str()?;
+                let stream = value["id"].as_str()?;
+                Some((format!("{source}|{stream}"), (value["i"].as_i64().unwrap_or(0), text(&value["l"]))))
+            }).collect::<HashMap<_, _>>();
+            let regions: Vec<String> = s.settings.get("liveRegions").and_then(|value| {
+                if let Some(text) = value.as_str() { serde_json::from_str(text).ok() }
+                else { serde_json::from_value(value.clone()).ok() }
+            }).unwrap_or_default();
+            (s.playlists.clone(), marks, saved, regions)
         });
-        let mut cache = self.0.lock().unwrap();
+        let mut cache = self.listings.lock().unwrap();
         let mut channels = Vec::new();
         let mut schedules = Vec::new();
         let mut active = HashSet::new();
+        let mut stale = false;
+        let mut guide_loading = false;
         for (uid, p) in playlists {
             if p["kind"] != "XTREAM" || p["enabled"] == false {
                 continue;
@@ -187,7 +237,9 @@ impl Guide {
                 crate::provider::source_key("XTREAM", &text(&p["url"]), &text(&p["username"]));
             active.insert(source.clone());
             let listing = cache.entry(source.clone()).or_default();
-            listing.refresh(core, &source);
+            listing.refresh_lists(core, &source);
+            guide_loading |= self.refresh_guide(core, &source, listing);
+            stale |= core.provider.file(&source, LIVE).is_none() && !listing.stations.is_empty();
             // Partial event-slot refreshes live in Deltas until the next full list.
             let changes = core
                 .provider
@@ -211,11 +263,9 @@ impl Guide {
                 }
                 let name = text(&v["name"]);
                 let epg = text(&v["epg_channel_id"]);
-                let guide = listing.schedules.get_key_value(&epg).or_else(|| {
-                    listing
-                        .schedules
-                        .get_key_value(listing.aliases.get(&name.to_lowercase())?)
-                });
+                let guide = listing.schedules.get_key_value(&epg)
+                    .or_else(|| listing.schedules.get_key_value(listing.aliases.get(&name.to_lowercase())?))
+                    .or_else(|| listing.schedules.get_key_value(listing.normalized_aliases.get(&crate::guides::key(&name))?));
                 let schedule = guide.map(|(k, list)| {
                     *ids.entry(k).or_insert_with(|| {
                         let first = list.partition_point(|p| p.0 < from).saturating_sub(1);
@@ -235,12 +285,13 @@ impl Guide {
                 let logo = v["stream_icon"]
                     .as_str()
                     .filter(|s| s.starts_with("https://") || s.starts_with("http://"));
-                channels.push(json!({"key":key,"name":marks["n"].as_str().unwrap_or(&name),"category":category,
-                    "logo":logo,"favourite":marks["f"]==true,"schedule":schedule}));
+                let saved = saved_tv.get(&key);
+                channels.push(json!({"key":key,"name":marks["n"].as_str().or_else(|| saved.map(|(_, label)| label.as_str()).filter(|label| !label.is_empty())).unwrap_or(&name),"category":category,
+                    "logo":logo,"favourite":marks["f"]==true,"saved_order":saved.map(|(order, _)| order),"schedule":schedule}));
             }
         }
         cache.retain(|k, _| active.contains(k));
-        let mut response = json!({"from":from,"until":until});
+        let mut response = json!({"from":from,"until":until,"stale":stale,"preferred_regions":preferred_regions,"guide_loading":guide_loading});
         response["channels"] = Value::Array(channels);
         response["schedules"] = Value::Array(schedules);
         response

@@ -219,14 +219,14 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
 fn browse(s: &State, w: f32, h: f32) -> El {
     if !s.signed_in() { return sign_in_page(s, w, h).tv_scope(); }
     let page = if let Some(open) = s.open.last() { match &open.person { Some((_, p)) => person_page(s, &open.card, p.as_ref(), w), None => title_page(s, open, w, h) } }
-        else if s.results.is_some() || !s.searched.is_empty() { search_page(s, w) }
+        else if s.dest != Dest::Live && (s.results.is_some() || !s.searched.is_empty()) { search_page(s, w) }
         else { match s.dest {
             Dest::Movies | Dest::Shows => home_page(s, if s.dest == Dest::Shows { 1 } else { 0 }, w, h),
             Dest::Library => library_page(s, w),
             Dest::Live => live::page(s, w, h),
             Dest::Settings => settings_page(s, w),
         } };
-    let content = if s.dest == Dest::Live && s.open.is_empty() && s.results.is_none() && s.searched.is_empty() {
+    let content = if s.dest == Dest::Live && s.open.is_empty() {
         page // Live owns both scroll axes and keeps its toolbar outside the viewport.
     } else { col().key("page").w_full().h_full().scroll(ScrollSpec { stick_bottom: false }).child(page) };
     #[cfg(target_os = "android")]
@@ -701,15 +701,16 @@ fn watching_card(s: &State, w: &Watching, n: usize, line: &str) -> El {
 fn search_field(s: &State) -> El {
     #[cfg(target_os = "android")]
     if on_tv() {
-        let typed = if s.query.text.is_empty() { "Search".to_string() } else { s.query.text.clone() };
+        let typed = if s.query.text.is_empty() { if s.dest == Dest::Live { "Find channels".to_string() } else { "Search".to_string() } } else { s.query.text.clone() };
         return row().key("search").w_full().h(SEARCH_H).radius(21.0).px(14.0).gap(9.0).items_center().fill(white(0.07))
             .hover_fill(white(0.16)).border(1.0, white(0.1)).cursor(Cursor::Pointer)
             .tv().on_press(|s: &mut State| s.tv_keys = true)
             .child(icon(&icons::SEARCH, 18.0).color(c(0xD8D8D8)))
             .child(label(typed, 14.0, 400.0, if s.query.text.is_empty() { c(0xA8A8A8) } else { c(0xF5F5F5) }).truncate().shrink());
     }
-    let field = text_input(&s.query, TextStyle::new(14.0, 400.0)).key("search").label("Search")
-        .placeholder("Search", c(0xA8A8A8)).color(c(0xF5F5F5)).grow(1.0).shrink()
+    let placeholder = if s.dest == Dest::Live { "Find channels" } else { "Search" };
+    let field = text_input(&s.query, TextStyle::new(14.0, 400.0)).key("search").label(placeholder)
+        .placeholder(placeholder, c(0xA8A8A8)).color(c(0xF5F5F5)).grow(1.0).shrink()
         .on_edit(|s: &mut State| &mut s.query);
     let mut r = row().w_full().h(SEARCH_H).radius(21.0).px(14.0).gap(9.0).items_center().fill(white(0.07)).hover_fill(white(0.1))
         .border(1.0, white(0.1)).cursor(Cursor::Text)
