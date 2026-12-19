@@ -704,7 +704,7 @@ impl Api {
         let tail_prints: Vec<u32> = v["tail"]["prints"].as_array().map(|a| a.iter().filter_map(|n| n.as_u64().and_then(|u| u32::try_from(u).ok())).collect()).unwrap_or_default();
         let intro_refs = range_refs(merged_intro, 0.0, &head_prints, 1406);
         let credits_refs = range_refs(merged_credits, tail_from, &tail_prints, 1875);
-        self.store_skips(core, key, merged_intro, merged_credits, intro_refs, credits_refs);
+        self.store_skips(core, key, merged_intro, merged_credits, intro_refs, credits_refs, "model");
     }
 
     /// Intro/credits for provider episodes around the one whose prints just arrived, from their
@@ -760,12 +760,14 @@ impl Api {
             let Some(key) = episodes[j]["mediaKey"].as_str() else { continue };
             let intro_refs = ref_frames(intro, 0.0, &mine.head, 1406);
             let credits_refs = ref_frames(credits, mine.tail_from, &mine.tail, 1875);
-            self.store_skips(core, key, intro, credits, intro_refs, credits_refs);
+            self.store_skips(core, key, intro, credits, intro_refs, credits_refs, "fp");
         }
     }
 
-    fn store_skips(&self, core: &Core, key: &str, intro: Option<[f64; 2]>, credits: Option<[f64; 2]>, intro_refs: Vec<u32>, credits_refs: Vec<u32>) {
-        let value = json!({ "intro": intro, "credits": credits, "introPrints": intro_refs, "creditsPrints": credits_refs });
+    fn store_skips(&self, core: &Core, key: &str, intro: Option<[f64; 2]>, credits: Option<[f64; 2]>, intro_refs: Vec<u32>, credits_refs: Vec<u32>, src: &str) {
+        // Provenance rides along: on sync, a fingerprint range outranks a classifier proposal
+        // however new the proposal's stamp is (see Link::apply_client_record).
+        let value = json!({ "intro": intro, "credits": credits, "introPrints": intro_refs, "creditsPrints": credits_refs, "src": src });
         if self.raw_ranges(core, key).as_ref() == Some(&value) { return; }
         {
             let mut m = self.skips.lock().unwrap();

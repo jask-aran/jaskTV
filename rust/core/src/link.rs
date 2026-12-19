@@ -767,7 +767,20 @@ impl Link {
     }
 
     fn apply_client_record(synced: &mut Synced, r: records::Record) {
-        if matches!(r.coll.as_str(), "fv" | "cw" | "sk") {
+        if r.coll == "sk" {
+            // Provenance outranks stamps: a fingerprint range ("fp", or legacy unmarked) is never
+            // replaced by a classifier proposal ("model"), however new the proposal's stamp is;
+            // equal provenance still resolves newest-stamp-wins.
+            let at = (r.coll.clone(), r.key.clone());
+            let held_rank = synced.shared.get(&at).map(|v| if v["src"] == "model" { 1 } else { 2 }).unwrap_or(0);
+            let in_rank = match r.value.as_ref().and_then(|v| v["src"].as_str()) { Some("model") => 1, _ => 2 };
+            let stamp_held = synced.stamps.get(&at).is_some_and(|h| h >= &r.stamp);
+            if in_rank < held_rank || (in_rank == held_rank && stamp_held) { return; }
+            synced.stamps.insert(at.clone(), r.stamp);
+            match r.value { Some(v) => { synced.shared.insert(at, v); } None => { synced.shared.remove(&at); } }
+            return;
+        }
+        if matches!(r.coll.as_str(), "fv" | "cw") {
             let at = (r.coll, r.key);
             if synced.stamps.get(&at).is_some_and(|held| held >= &r.stamp) { return; }
             synced.stamps.insert(at.clone(), r.stamp);
