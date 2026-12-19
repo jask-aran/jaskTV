@@ -227,6 +227,12 @@ impl Provider {
         u
     }
 
+    /// Whether idle background work (fingerprinting) may use this Xtream playlist's one connection now.
+    pub fn idle_ok(&self, key: &str) -> bool {
+        let Some(p) = self.playlists().into_iter().find(|p| p.key == key) else { return false };
+        p.kind == "XTREAM" && matches!(self.busy(&p), Ok(false))
+    }
+
     /// Whether the account has a stream open (its one connection in use).
     fn busy(&self, p: &Playlist) -> Result<bool, String> {
         let (agent, _) = self.agent(p, Duration::from_secs(30));

@@ -96,9 +96,16 @@ pub fn from_chapters(p: &Probe) -> (Option<[f64; 2]>, Option<[f64; 2]>) {
 
 /// Fingerprints of `len` seconds from `from`; 0 marks a silent frame (it never agrees with anything).
 pub fn fingerprint(path: &Path, from: f64, len: f64) -> Option<Vec<u32>> {
+    fingerprint_ua(path, from, len, "")
+}
+
+/// As `fingerprint`, with a User-Agent for provider URLs that require one.
+pub fn fingerprint_ua(path: &Path, from: f64, len: f64, ua: &str) -> Option<Vec<u32>> {
     let (ffmpeg, _) = tools()?;
     let mut c = Command::new(ffmpeg);
-    c.args(["-v", "error", "-nostdin", "-ss", &format!("{from:.3}"), "-t", &format!("{len:.3}"), "-i"]).arg(path)
+    c.args(["-v", "error", "-nostdin", "-ss", &format!("{from:.3}"), "-t", &format!("{len:.3}")]);
+    if !ua.is_empty() { c.args(["-user_agent", ua]); }
+    c.arg("-i").arg(path)
         .args(["-map", "0:a:0", "-vn", "-sn", "-dn", "-ac", "1", "-ar", &RATE.to_string(), "-f", "s16le", "-"])
         .stdout(Stdio::piped()).stderr(Stdio::null()).stdin(Stdio::null());
     hide_window(&mut c);

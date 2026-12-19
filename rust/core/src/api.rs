@@ -47,6 +47,8 @@ pub struct Api {
     /// Fingerprint-detected intro/credits by media key ({"intro", "credits"}), from prints clients
     /// sent during playback; the ranges also sync as "sk" records when signed in.
     skips: Mutex<HashMap<String, Value>>,
+    /// An idle fingerprint pass is running (see idle_skips).
+    skips_busy: AtomicBool,
     rankings: Mutex<HashMap<&'static str, (Instant, Arc<Vec<(&'static str, Vec<i64>)>>)>>,
     series: Mutex<HashMap<String, (Instant, Arc<Value>)>>,
     /// What ffprobe said about a media key's file: {duration, video, audio, width, height}.
@@ -227,6 +229,15 @@ fn no_window(cmd: &mut std::process::Command) {
     let _ = cmd;
 }
 
+/// The TMDB show id a provider episode key ("ep|<uid>|<series>/<ep>") resolves to in this index.
+fn tmdb_of_ep_key(ix: &Index, key: &str) -> Option<i64> {
+    let rest = key.strip_prefix("ep|")?;
+    let (uid, series_ep) = rest.split_once('|')?;
+    let (series, _) = series_ep.split_once('/')?;
+    let login = ix.logins.iter().position(|l| l.uid == uid)?;
+    ix.by_series.get(&(login, series.to_string())).and_then(|v| v.0)
+}
+
 /// A stable short id for a media key's stored prints (the key itself has separators unfit for filenames).
 fn print_id(key: &str) -> String {
     use sha2::Digest as _;
@@ -275,7 +286,7 @@ impl Api {
         let own = std::fs::read(dir.join("positions.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         let skips: HashMap<String, Value> = std::fs::read(dir.join("skips.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         let _ = std::fs::create_dir_all(dir.join("fingerprints-provider"));
-        Arc::new(Api { live: Default::default(), remote_media: Default::default(), warm: warm::Warmer::default(), series_loads: crate::flight::Flights::new(), index: RwLock::new(None), building: AtomicBool::new(false), dir, own: Mutex::new(own), skips: Mutex::new(skips),
+        Arc::new(Api { live: Default::default(), remote_media: Default::default(), warm: warm::Warmer::default(), series_loads: crate::flight::Flights::new(), index: RwLock::new(None), building: AtomicBool::new(false), dir, own: Mutex::new(own), skips: Mutex::new(skips), skips_busy: AtomicBool::new(false),
             rankings: Mutex::new(HashMap::new()), series: Mutex::new(HashMap::new()), probes: Mutex::new(HashMap::new()),
             redirects: Mutex::new(HashMap::new()), torrents: Mutex::new(HashMap::new()), sizes: Mutex::new(HashMap::new()) })
     }
@@ -293,6 +304,7 @@ impl Api {
                 built = Instant::now();
                 self.rebuild(&core);
             }
+            self.idle_skips(&core);
             std::thread::sleep(Duration::from_secs(10));
         }
     }
@@ -463,6 +475,81 @@ impl Api {
                 Some((format!("{}/series/{}/{}/{id}.{ext}", l.url, l.user, l.pass), agent))
             }
             _ => None,
+        }
+    }
+
+    /// Idle detection work: while nothing is playing, fingerprint head/tail audio for episodes of
+    /// shows in Continue Watching / the Watchlist so ranges are ready before anyone presses play.
+    /// One episode at a time, only when the provider reports no stream open (its one connection is
+    /// never contended), and prints are cached so each episode costs this once.
+    fn idle_skips(self: &Arc<Self>, core: &Arc<Core>) {
+        if self.skips_busy.swap(true, Ordering::SeqCst) { return; }
+        let (api, core) = (self.clone(), core.clone());
+        std::thread::spawn(move || {
+            for show_id in api.idle_targets(&core) {
+                if !api.idle_show(&core, show_id) { break; }
+            }
+            api.skips_busy.store(false, Ordering::SeqCst);
+        });
+    }
+
+    fn idle_targets(&self, core: &Core) -> Vec<i64> {
+        let Some(ix) = self.index() else { return Vec::new() };
+        let mut ids: Vec<i64> = Vec::new();
+        let mut push = |id: i64| { if !ids.contains(&id) { ids.push(id); } };
+        for (k, v) in self.positions(core) {
+            if meaningful(&v) {
+                if let Some(id) = tmdb_of_ep_key(&ix, &k) { push(id); }
+            }
+        }
+        let activity = self.activity(core, &ix, SourcePolicy::default());
+        for card in self.watchlist(core, &ix, &activity) {
+            if card["show"] == true {
+                if let Some(id) = card["tmdb"].as_i64() { push(id); }
+            }
+        }
+        ids.truncate(6);
+        ids
+    }
+
+    /// Fingerprints the first episode of a show still missing prints (and its ±2 neighbours), then
+    /// detects. False: the provider is busy — the pass stops and retries on a later trigger.
+    fn idle_show(&self, core: &Core, tmdb_id: i64) -> bool {
+        let Some(ix) = self.index() else { return true };
+        let Some(c) = Self::preferred_show(&ix, tmdb_id, SourcePolicy::default()) else { return true };
+        let login = &ix.logins[c.login];
+        let source = crate::provider::source_key("XTREAM", &login.url, &login.user);
+        if !core.provider.idle_ok(&source) { return false; }
+        let episodes = self.provider_episodes(core, &ix, c.login, &c.series, &serde_json::Map::new());
+        let cache = self.dir.join("fingerprints-provider");
+        let needs = |e: &Value| e["mediaKey"].as_str().is_some_and(|k| crate::skips::read_prints(&cache, &print_id(k)).is_none());
+        let Some(i) = episodes.iter().position(|e| needs(e)) else { return true };
+        for j in i.saturating_sub(2)..(i + 3).min(episodes.len()) {
+            if needs(&episodes[j]) {
+                if !core.provider.idle_ok(&source) { return false; }
+                self.idle_fingerprint(core, &ix, &episodes[j]);
+            }
+        }
+        if let Some(key) = episodes[i]["mediaKey"].as_str() { self.detect_skips(core, &ix, key); }
+        true
+    }
+
+    fn idle_fingerprint(&self, core: &Core, ix: &Index, ep: &Value) {
+        let Some(key) = ep["mediaKey"].as_str() else { return };
+        let Some((input, agent)) = self.source(core, ix, key) else { return };
+        let Some(probe) = self.probe(core, ix, key) else { return };
+        let duration = probe["duration"].as_f64().unwrap_or(0.0);
+        if duration <= 0.0 { return; }
+        let (head_len, tail_len) = ((duration * 0.4).min(600.0), (duration * 0.3).min(360.0));
+        let tail_from = duration - tail_len;
+        let ua = agent.as_deref().unwrap_or("");
+        let path = std::path::Path::new(&input);
+        let (Some(head), Some(tail)) = (
+            crate::skips::fingerprint_ua(path, 0.0, head_len, ua),
+            crate::skips::fingerprint_ua(path, tail_from, tail_len, ua),
+        ) else { return };
+        if crate::skips::save_prints(&self.dir.join("fingerprints-provider"), &print_id(key), &crate::skips::Prints { duration, head, tail_from, tail }) {
+            eprintln!("api: idle fingerprints {key}");
         }
     }
 
