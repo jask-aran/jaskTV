@@ -67,8 +67,8 @@ typedef struct Node { AVPacket *pkt; struct Node *next; } Node;
 typedef struct Queue { Node *head, *tail; int count; int64_t bytes; int eof; } Queue;
 
 #define MAX_CUES 512
-#define BACK_BYTES (64LL << 20)
-#define BACK_SECONDS 30.0
+#define BACK_BYTES (256LL << 20)
+#define BACK_SECONDS 180.0
 #define SUBTITLE_BYTES (8LL << 20)
 #define SUBTITLE_PACKETS 8192
 typedef struct Cue {
@@ -76,8 +76,24 @@ typedef struct Cue {
     char text[2048];
 } Cue;
 
+// A bounded, persistent cache is owned by Rust. These callbacks are used only by the opening/demux thread.
+#define CACHE_BLOCK (512 * 1024)
+typedef struct CacheHooks {
+    void *context;
+    int (*configure)(void *, int64_t, const uint8_t *, int);
+    int (*lookup)(void *, int64_t, uint8_t *, int);
+    void (*store)(void *, int64_t, const uint8_t *, int);
+    int (*has)(void *, int64_t);
+    int (*can_prefetch)(void *);
+    int64_t (*bytes)(void *);
+} CacheHooks;
+typedef struct CacheIO CacheIO;
+
 typedef struct Jp {
     AVFormatContext *ic;
+    CacheIO *cache;
+    volatile LONG paused;
+    volatile LONG64 network_bytes, cached_bytes;
     // Only the demux thread touches ic once started. Track changes use immutable copies.
     AVCodecParameters **audio_params;
     AVRational *time_bases;
@@ -138,6 +154,139 @@ typedef struct Jp {
     struct Gpu *gpu;
 } Jp;
 
+struct CacheIO {
+    Jp *j;
+    CacheHooks hooks;
+    AVIOContext *source, *io;
+    int64_t position, size, block, prefetch_block;
+    int length, enabled;
+    ULONGLONG next_prefetch;
+    uint8_t *scratch;
+};
+
+// Read one source block, using the existing HTTP connection whenever its position already matches.
+static int cache_fetch(CacheIO *c, int64_t block) {
+    int64_t offset = block * (int64_t)CACHE_BLOCK;
+    if (offset >= c->size) return AVERROR_EOF;
+    int want = (int)((c->size - offset < CACHE_BLOCK) ? c->size - offset : CACHE_BLOCK);
+    if (avio_tell(c->source) != offset && avio_seek(c->source, offset, SEEK_SET) != offset)
+        return AVERROR(EIO);
+    int n = avio_read(c->source, c->scratch, want);
+    if (n <= 0) return n ? n : AVERROR_EOF;
+    InterlockedAdd64(&c->j->network_bytes, n);
+    c->block = block;
+    c->length = n;
+    if (n == want) {
+        c->hooks.store(c->hooks.context, block, c->scratch, n);
+        InterlockedExchange64(&c->j->cached_bytes, c->hooks.bytes(c->hooks.context));
+    }
+    return n;
+}
+
+static int cache_read(void *opaque, uint8_t *buf, int size) {
+    CacheIO *c = opaque;
+    if (!c->enabled) {
+        int n = avio_read(c->source, buf, size);
+        if (n > 0) { c->position += n; InterlockedAdd64(&c->j->network_bytes, n); }
+        return n ? n : AVERROR_EOF;
+    }
+    if (c->position >= c->size) return AVERROR_EOF;
+    int64_t block = c->position / CACHE_BLOCK;
+    int skip = (int)(c->position % CACHE_BLOCK);
+    if (c->block != block || skip >= c->length) {
+        int n = c->hooks.lookup(c->hooks.context, block, c->scratch, CACHE_BLOCK);
+        if (n > 0) { c->block = block; c->length = n; }
+        else if ((n = cache_fetch(c, block)) < 0) return n;
+        if (skip >= c->length) return AVERROR(EIO);
+    }
+    int n = c->length - skip;
+    if (n > size) n = size;
+    memcpy(buf, c->scratch + skip, n);
+    c->position += n;
+    return n;
+}
+
+static int64_t cache_seek(void *opaque, int64_t offset, int whence) {
+    CacheIO *c = opaque;
+    if (whence == AVSEEK_SIZE) return c->size;
+    whence &= ~AVSEEK_FORCE;
+    if (!c->enabled) {
+        int64_t at = avio_seek(c->source, offset, whence);
+        if (at >= 0) c->position = at;
+        return at;
+    }
+    if (whence == SEEK_CUR) offset += c->position;
+    else if (whence == SEEK_END) offset += c->size;
+    else if (whence != SEEK_SET) return AVERROR(EINVAL);
+    if (offset < 0) return AVERROR(EINVAL);
+    c->position = offset;
+    c->prefetch_block = offset / CACHE_BLOCK;
+    return offset;
+}
+
+static void cache_close(CacheIO *c) {
+    if (!c) return;
+    if (c->io) { av_freep(&c->io->buffer); avio_context_free(&c->io); }
+    avio_closep(&c->source);
+    av_free(c->scratch);
+    free(c);
+}
+
+static int cache_open(Jp *j, const char *url, AVDictionary **options, const CacheHooks *hooks) {
+    CacheIO *c = calloc(1, sizeof(*c));
+    if (!c) return AVERROR(ENOMEM);
+    c->j = j;
+    c->hooks = *hooks;
+    c->block = -1;
+    c->size = -1;
+    int error = avio_open2(&c->source, url, AVIO_FLAG_READ, &j->ic->interrupt_callback, options);
+    if (error < 0) { cache_close(c); return error; }
+    if (c->source->seekable & AVIO_SEEKABLE_NORMAL) {
+        c->size = avio_size(c->source);
+        if (c->size > 0) {
+            c->scratch = av_malloc(CACHE_BLOCK);
+            if (c->scratch) {
+                int want = (int)(c->size < CACHE_BLOCK ? c->size : CACHE_BLOCK);
+                int n = avio_read(c->source, c->scratch, want);
+                if (n > 0) InterlockedAdd64(&j->network_bytes, n);
+                if (n == want && hooks->configure(hooks->context, c->size, c->scratch, n)) {
+                    c->enabled = 1;
+                    c->block = 0;
+                    c->length = n;
+                    InterlockedExchange64(&j->cached_bytes, hooks->bytes(hooks->context));
+                } else if (avio_seek(c->source, 0, SEEK_SET) < 0) {
+                    cache_close(c); return AVERROR(EIO);
+                }
+            }
+        }
+    }
+    uint8_t *buffer = av_malloc(64 * 1024);
+    if (!buffer) { cache_close(c); return AVERROR(ENOMEM); }
+    c->io = avio_alloc_context(buffer, 64 * 1024, 0, c, cache_read, NULL,
+                              c->source->seekable ? cache_seek : NULL);
+    if (!c->io) { av_free(buffer); cache_close(c); return AVERROR(ENOMEM); }
+    c->io->seekable = c->source->seekable;
+    j->cache = c;
+    j->ic->pb = c->io;
+    j->ic->flags |= AVFMT_FLAG_CUSTOM_IO;
+    return 0;
+}
+
+// The demuxer invokes this only while paused and the compressed packet queues are full. It reads bytes
+// directly into the disk cache, never adds decoder packets, and never opens a second provider connection.
+static void cache_prefetch(CacheIO *c) {
+    if (!c || !c->enabled || !c->hooks.can_prefetch(c->hooks.context)) return;
+    ULONGLONG now = GetTickCount64();
+    if (now < c->next_prefetch) return;
+    int64_t block = c->prefetch_block;
+    if (block < c->position / CACHE_BLOCK) block = c->position / CACHE_BLOCK;
+    int64_t blocks = (c->size + CACHE_BLOCK - 1) / CACHE_BLOCK;
+    while (block < blocks && c->hooks.has(c->hooks.context, block)) block++;
+    if (block >= blocks) return;
+    c->next_prefetch = now + 1000;  // 512 KiB each second, about 4.2 Mb/s.
+    if (cache_fetch(c, block) > 0) c->prefetch_block = block + 1;
+}
+
 static void q_put(Jp *j, Queue *q, const AVPacket *p) {
     Node *n = (Node *)av_malloc(sizeof(Node));
     if (!n) { j->failed = 1; return; }
@@ -193,7 +342,7 @@ static void trim_history(Jp *j) {
         while (q->head && latest >= 0 && packet_time(j, q->head->pkt) < latest - BACK_SECONDS)
             discard_head(q);
     }
-    while (v->bytes + a->bytes > BACK_BYTES || v->count + a->count > 6000) {
+    while (v->bytes + a->bytes > BACK_BYTES || v->count + a->count > 18000) {
         Queue *oldest = !a->head || (v->head && packet_time(j, v->head->pkt) <= packet_time(j, a->head->pkt)) ? v : a;
         discard_head(oldest);
     }
@@ -742,7 +891,14 @@ static DWORD WINAPI demux(void *arg) {
         double first = j->vq.head ? packet_time(j, j->vq.head->pkt) : -1.0;
         int full = j->vq.bytes + j->aq.bytes >= (192LL << 20) || j->vq.count >= 3600 ||
             (first >= 0.0 && j->read_to - first >= 60.0) || (j->vq.eof && j->aq.eof);
-        if (full) { SleepConditionVariableSRW(&j->moved, &j->lock, 20, 0); ReleaseSRWLockExclusive(&j->lock); continue; }
+        if (full) {
+            int paused = j->paused;
+            SleepConditionVariableSRW(&j->moved, &j->lock, 20, 0);
+            int prefetch = paused && j->paused && !j->seek_req && !j->quit;
+            ReleaseSRWLockExclusive(&j->lock);
+            if (prefetch) cache_prefetch(j->cache);
+            continue;
+        }
         ReleaseSRWLockExclusive(&j->lock);
         int r = av_read_frame(j->ic, pkt);
         AcquireSRWLockExclusive(&j->lock);
@@ -757,7 +913,14 @@ static DWORD WINAPI demux(void *arg) {
                 if (!j->vq.eof) { q_put(j, &j->vq, NULL); j->vq.eof = 1; }
                 if (!j->aq.eof) { q_put(j, &j->aq, NULL); j->aq.eof = 1; }
                 WakeAllConditionVariable(&j->moved);
-            } else if (r != AVERROR(EAGAIN)) { j->failed = 1; }
+            } else if (r != AVERROR(EAGAIN)) {
+                if (!j->failed) {
+                    char error[AV_ERROR_MAX_STRING_SIZE];
+                    av_strerror(r, error, sizeof error);
+                    fprintf(stderr, "jasktv: demux read failed (%s)\n", error);
+                }
+                j->failed = 1;
+            }
             SleepConditionVariableSRW(&j->moved, &j->lock, 50, 0);
             ReleaseSRWLockExclusive(&j->lock);
             continue;
@@ -774,7 +937,7 @@ static DWORD WINAPI demux(void *arg) {
             q_put(j, &j->subtitle_packets, pkt);
             Queue *q = &j->subtitle_packets;
             while (q->head && (q->bytes > SUBTITLE_BYTES || q->count > SUBTITLE_PACKETS ||
-                   packet_time(j, q->head->pkt) < j->read_to - 120.0)) discard_head(q);
+                   packet_time(j, q->head->pkt) < j->read_to - (BACK_SECONDS + 60.0))) discard_head(q);
         }
         ReleaseSRWLockExclusive(&j->lock);
         if (subs && pkt->stream_index == subtitle) decode_subtitle(j, subs, pkt, generation);
@@ -792,6 +955,7 @@ __declspec(dllexport) void jp_close(Jp *j) {
     if (j->thread) { WaitForSingleObject(j->thread, INFINITE); CloseHandle(j->thread); }
     // No readers remain. Release the provider connection before decoder teardown.
     avformat_close_input(&j->ic);
+    cache_close(j->cache);
     q_clear(&j->vq); q_clear(&j->aq);
     q_clear(&j->video_history); q_clear(&j->audio_history);
     q_clear(&j->subtitle_packets);
@@ -819,7 +983,7 @@ __declspec(dllexport) void jp_close(Jp *j) {
     free(j);
 }
 
-__declspec(dllexport) void *jp_open(const char *url, double at, void *d3d11_device, int (*cancel)(void *), void *token, JpInfo *info, char *err, int errlen) {
+static void *jp_open_impl(const char *url, double at, void *d3d11_device, int (*cancel)(void *), void *token, JpInfo *info, char *err, int errlen, const CacheHooks *hooks) {
     Jp *j = (Jp *)calloc(1, sizeof(Jp));
     if (!j) { err_text(err, errlen, "no player memory", 0); return NULL; }
     j->vi = j->ai = j->selected_subtitle = -1;
@@ -844,7 +1008,8 @@ __declspec(dllexport) void *jp_open(const char *url, double at, void *d3d11_devi
     av_dict_set(&opts, "rw_timeout", "15000000", 0);
     if (getenv("JASKTV_KEEPALIVE")) av_dict_set(&opts, "multiple_requests", "1", 0);
     ULONGLONG t0 = GetTickCount64();
-    int r = avformat_open_input(&j->ic, url, NULL, &opts);
+    int r = hooks ? cache_open(j, url, &opts, hooks) : 0;
+    if (r >= 0) r = avformat_open_input(&j->ic, url, NULL, &opts);
     timing(t0, "avformat_open_input");
     av_dict_free(&opts);
     if (r < 0) { err_text(err, errlen, "FFmpeg couldn't read the file", r); goto fail; }
@@ -943,6 +1108,14 @@ fail:
     if (!err[0]) err_text(err, errlen, "couldn't allocate player resources", 0);
     jp_close(j);
     return NULL;
+}
+
+__declspec(dllexport) void *jp_open(const char *url, double at, void *device, int (*cancel)(void *), void *token, JpInfo *info, char *err, int errlen) {
+    return jp_open_impl(url, at, device, cancel, token, info, err, errlen, NULL);
+}
+
+__declspec(dllexport) void *jp_open_cached(const char *url, double at, void *device, int (*cancel)(void *), void *token, JpInfo *info, char *err, int errlen, const CacheHooks *hooks) {
+    return jp_open_impl(url, at, device, cancel, token, info, err, errlen, hooks);
 }
 
 // Rust has picked a track from the metadata snapshot. Open only that decoder.
@@ -1363,6 +1536,17 @@ __declspec(dllexport) void jp_stats(Jp *j, long long *bytes, double *read_to, do
     *fps = r.den ? av_q2d(r) : 0.0;
 }
 
+__declspec(dllexport) void jp_set_paused(Jp *j, int paused) {
+    InterlockedExchange(&j->paused, paused);
+    WakeAllConditionVariable(&j->moved);
+}
+
+__declspec(dllexport) void jp_cache_stats(Jp *j, long long *network, long long *cached, long long *size) {
+    *network = j->cache ? j->network_bytes : -1;
+    *cached = j->cached_bytes;
+    *size = j->cache && j->cache->enabled ? j->cache->size : 0;
+}
+
 __declspec(dllexport) void jp_set_speed(Jp *j, double speed) {
     InterlockedExchange(&j->speed_milli, (LONG)(speed * 1000.0 + 0.5));
 }
@@ -1458,6 +1642,17 @@ __declspec(dllexport) int jp_seek(Jp *j, double seconds, int forward, int audio)
     WakeAllConditionVariable(&j->moved);
     ReleaseSRWLockExclusive(&j->lock);
     return serial;
+}
+
+// Chapters are immutable once the demuxer is open. They are read before jp_start.
+__declspec(dllexport) int jp_chapter(Jp *j, int index, double *start, double *end, char *title, int max) {
+    if (index < 0 || (unsigned)index >= j->ic->nb_chapters) return 0;
+    AVChapter *c = j->ic->chapters[index];
+    *start = c->start * av_q2d(c->time_base) - j->start;
+    *end = c->end * av_q2d(c->time_base) - j->start;
+    AVDictionaryEntry *name = av_dict_get(c->metadata, "title", NULL, 0);
+    if (max > 0) snprintf(title, (size_t)max, "%s", name ? name->value : "");
+    return 1;
 }
 
 // The file's tracks, up to `max`; returns how many there are.

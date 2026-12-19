@@ -8,6 +8,8 @@ mod net;
 pub mod prefs;
 #[cfg(windows)]
 mod video;
+#[cfg(windows)]
+mod disk_cache;
 #[cfg(engine)]
 mod backend;
 #[cfg(target_os = "android")]
@@ -100,6 +102,14 @@ pub struct Play {
     /// Seconds from FFmpeg or the server probe.
     pub duration: f64,
     pub saved_at: f64,
+    /// Last position confirmed by playback; survives a failed decoder or reopening the stream.
+    pub checkpoint: f64,
+    pub last_saved: Option<(i64, i64)>,
+    was_playing: bool,
+    #[cfg(engine)]
+    recovery_tries: u32,
+    #[cfg(engine)]
+    pause_after_recovery: bool,
     /// Controls show until this time (on the poll clock); moving the pointer brings them back.
     pub shown_until: f64,
     /// Where the seek bar is being dragged to.
@@ -119,6 +129,11 @@ pub struct Play {
 impl Play {
     fn is_live(&self) -> bool { self.item.media_key.starts_with("live|") }
 
+    pub fn in_credits(&self, at: f64) -> bool {
+        !self.is_live() && self.duration > 0.0 && self.item.credits
+            .map_or(at >= self.duration * 0.95, |r| at >= r[0] && at < r[1])
+    }
+
     fn panels_open(&self) -> bool { self.player_menu.is_some() || self.stats_open }
 
     fn close_panels(&mut self) {
@@ -134,6 +149,7 @@ impl Play {
     pub fn time(&self) -> f64 {
         #[cfg(engine)]
         if let Some(v) = &self.video { return v.time(); }
+        if self.error.is_some() { return self.checkpoint; }
         self.offset + self.player.as_ref().map(|p| p.time()).unwrap_or(0.0)
     }
     /// The controls show while paused, for 3 s after the pointer moves, and while scrubbing or a menu is open.
@@ -207,6 +223,28 @@ pub struct State {
     pub password: TextEdit,
     pub sign_in_note: Option<String>,
     pub signing_in: bool,
+    /// The sign-in page was opened on purpose (welcome / Settings); signing in is optional, never a gate.
+    pub show_sign_in: bool,
+    /// The playlists core holds, for Settings (once asked).
+    pub playlists: Option<Vec<model::PlaylistRow>>,
+    pub playlist_note: Option<String>,
+    pub adding_playlist: bool,
+    /// Add-playlist form: 0 Xtream, 1 M3U, 2 Stalker.
+    pub pl_kind: u8,
+    pub pl_name: TextEdit,
+    pub pl_url: TextEdit,
+    pub pl_user: TextEdit,
+    pub pl_pass: TextEdit,
+    pub pl_mac: TextEdit,
+    pub tmdb_key_edit: TextEdit,
+    /// "••••1234" of the TMDB key core holds, when one is set.
+    pub tmdb_hint: Option<String>,
+    pub server_addr_edit: TextEdit,
+    pub server_secret_edit: TextEdit,
+    pub account_note: Option<String>,
+    /// The enrolled settings as core last held them (applied at load): a local change enrols only
+    /// what differs from this, so untouched keys never overwrite a newer account value.
+    pub enrolled_cache: Option<serde_json::Map<String, serde_json::Value>>,
     pub dest: Dest,
     pub query: TextEdit,
     pub searched: String,
@@ -214,6 +252,13 @@ pub struct State {
     pub homes: [Option<Home>; 2],
     pub library: Option<Library>,
     pub watching: Vec<Watching>,
+    pub watchlist_pending: bool,
+    resume_on_start: Option<(Playing, bool)>,
+    library_request: u64,
+    pub watchlist_note: Option<String>,
+    pub watching_note: Option<String>,
+    pub imdb_scores: HashMap<String, Option<String>>,
+    pub removing_watching: bool,
     pub server: ServerState,
     server_due: f64,
     server_request: u64,
@@ -325,6 +370,205 @@ impl Images {
 impl State {
     pub fn signed_in(&self) -> bool { self.account.as_ref().is_none_or(|a| a.account != "signing_in") }
 
+    /// Core is actually in the account (sync engaged). Signing in is optional: everything loads without it,
+    /// on local playlists and local records.
+    pub fn in_account(&self) -> bool { self.account.as_ref().is_some_and(|a| a.account != "signing_in") }
+
+    /// The one-time welcome: nothing configured yet (no playlists, no account, no hand-entered server).
+    pub fn welcome_shown(&self) -> bool {
+        !self.prefs.welcomed && self.account.is_some() && !self.in_account()
+            && self.playlists.as_ref().is_some_and(|p| p.is_empty()) && self.prefs.server_base.is_empty()
+    }
+
+    fn mark_welcomed(&mut self) {
+        if !self.prefs.welcomed { self.prefs.welcomed = true; self.prefs.save(); }
+    }
+
+    pub fn open_sign_in(&mut self) { self.mark_welcomed(); self.show_sign_in = true; }
+
+    pub fn sign_out(&mut self) {
+        net::post_then(&self.handle, "/account/logout", "{}".to_string(), |s: &mut State, r, _| {
+            match r {
+                Ok(v) if v["ok"] == true => {
+                    s.account = None;
+                    s.account_note = None;
+                    s.check_account();
+                    s.load_playlists();
+                    s.load_settings_keys();
+                }
+                Ok(v) => s.account_note = Some(v["error"].as_str().unwrap_or("Couldn't sign out").to_string()),
+                Err(e) => s.account_note = Some(format!("Couldn't sign out ({e})")),
+            }
+        });
+    }
+
+    pub fn load_playlists(&mut self) {
+        net::get(&self.handle, "/api/playlists", |s: &mut State, r: Result<Vec<model::PlaylistRow>, String>, _| {
+            if let Ok(rows) = r { s.playlists = Some(rows); }
+        });
+    }
+
+    pub fn load_settings_keys(&mut self) {
+        net::get(&self.handle, "/api/settings", |s: &mut State, r: Result<serde_json::Value, String>, _| {
+            if let Ok(v) = r {
+                s.tmdb_hint = (v["tmdbKey"]["set"] == true)
+                    .then(|| format!("••••{}", v["tmdbKey"]["last4"].as_str().unwrap_or("")));
+                let values = v["values"].clone();
+                s.apply_enrolled(&values);
+                // Anything core doesn't hold yet (this device's prefs, never enrolled) enrols now:
+                // pending local records signed out, account records when signed in.
+                s.enrol_prefs();
+            }
+        });
+    }
+
+    /// The personal settings this device enrols into sync, as st records ("desktop." = this kind of
+    /// device, so they never fight a phone's or TV's). PIN and hidden categories use the app's keys
+    /// and hash, so they carry across kinds; the session unlock itself never enrols.
+    fn enrolled_map(&self) -> serde_json::Map<String, serde_json::Value> {
+        let p = &self.prefs;
+        let mut m = serde_json::Map::new();
+        m.insert("desktop.uiScale".into(), if p.size == 0 { serde_json::json!("auto") } else { serde_json::json!(format!("{}", p.size as f64 / 100.0)) });
+        m.insert("desktop.glass".into(), serde_json::json!(["clear", "frosted", "solid"][p.glass.min(2) as usize]));
+        m.insert("desktop.subtitles".into(), serde_json::json!(p.subtitles));
+        m.insert("desktop.sourceHeight".into(), serde_json::json!(p.source_height));
+        m.insert("desktop.audioLanguage".into(), serde_json::json!(p.audio_language));
+        m.insert("pinHash".into(), if p.pin.is_empty() { serde_json::Value::Null } else { serde_json::json!(p.pin) });
+        m.insert("hiddenCategories".into(), serde_json::json!(p.hidden));
+        m
+    }
+
+    /// Sends the enrolled settings that differ from what core holds (one st record each; core queues
+    /// them locally while signed out and seeds the account on sign-in).
+    fn enrol_prefs(&mut self) {
+        let now = self.enrolled_map();
+        let mut diff = serde_json::Map::new();
+        for (k, v) in &now {
+            if self.enrolled_cache.as_ref().and_then(|c| c.get(k)) != Some(v) { diff.insert(k.clone(), v.clone()); }
+        }
+        if diff.is_empty() { return; }
+        self.enrolled_cache = Some(now);
+        net::post("/api/settings", serde_json::Value::Object(diff).to_string());
+    }
+
+    /// Applies the enrolled settings core holds (account or local-pending) into this device's prefs.
+    /// The cache becomes exactly what core held, so a later local change enrols only its own diff.
+    fn apply_enrolled(&mut self, values: &serde_json::Value) {
+        let Some(obj) = values.as_object() else { return };
+        const KEYS: [&str; 7] = ["desktop.uiScale", "desktop.glass", "desktop.subtitles", "desktop.sourceHeight", "desktop.audioLanguage", "pinHash", "hiddenCategories"];
+        let cache: serde_json::Map<String, serde_json::Value> =
+            obj.iter().filter(|(k, _)| KEYS.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect();
+        let mut changed = false;
+        {
+            let p = &mut self.prefs;
+            if let Some(s) = obj.get("desktop.uiScale").and_then(serde_json::Value::as_str) {
+                let size = if s == "auto" { 0 } else { s.parse::<f64>().map(|v| (v * 100.0).round() as u32).unwrap_or(p.size) };
+                if size != p.size { p.size = size; changed = true; }
+            }
+            if let Some(s) = obj.get("desktop.glass").and_then(serde_json::Value::as_str) {
+                let g = match s { "clear" | "live" => 0, "solid" => 2, _ => 1 };
+                if g != p.glass { p.glass = g; changed = true; }
+            }
+            if let Some(n) = obj.get("desktop.subtitles").and_then(serde_json::Value::as_u64) {
+                if n as u8 != p.subtitles { p.subtitles = n as u8; changed = true; }
+            }
+            if let Some(n) = obj.get("desktop.sourceHeight").and_then(serde_json::Value::as_u64) {
+                if n as u32 != p.source_height { p.source_height = n as u32; changed = true; }
+            }
+            if let Some(n) = obj.get("desktop.audioLanguage").and_then(serde_json::Value::as_u64) {
+                if n as u8 != p.audio_language { p.audio_language = n as u8; changed = true; }
+            }
+            if let Some(s) = obj.get("pinHash").and_then(serde_json::Value::as_str) {
+                if s != p.pin { p.pin = s.to_string(); changed = true; }
+            }
+            if let Some(a) = obj.get("hiddenCategories").and_then(serde_json::Value::as_array) {
+                let list: Vec<String> = a.iter().filter_map(serde_json::Value::as_str).map(str::to_string).collect();
+                if list != p.hidden { p.hidden = list; changed = true; }
+            }
+        }
+        self.enrolled_cache = Some(cache);
+        if changed { self.prefs.save(); self.apply_size(); }
+    }
+
+    pub fn add_playlist(&mut self) {
+        let kind = ["XTREAM", "M3U", "STALKER"][self.pl_kind as usize];
+        let mut body = serde_json::json!({ "kind": kind, "name": self.pl_name.text.trim(), "url": self.pl_url.text.trim() });
+        match kind {
+            "XTREAM" => { body["username"] = self.pl_user.text.trim().into(); body["password"] = self.pl_pass.text.clone().into(); }
+            "STALKER" => { body["macAddress"] = self.pl_mac.text.trim().into(); }
+            _ => {}
+        }
+        net::post_then(&self.handle, "/api/playlists/add", body.to_string(), |s: &mut State, r, _| {
+            match r {
+                Ok(v) if v["ok"] == true => {
+                    s.pl_name = TextEdit::new(""); s.pl_url = TextEdit::new(""); s.pl_user = TextEdit::new("");
+                    s.pl_pass = TextEdit::new("").secure(); s.pl_mac = TextEdit::new("");
+                    s.adding_playlist = false;
+                    s.playlist_note = Some("Playlist added — its lists are loading.".into());
+                    s.mark_welcomed();
+                    s.load_playlists();
+                    s.load_home(0); s.load_home(1);
+                }
+                Ok(v) => s.playlist_note = Some(v["error"].as_str().unwrap_or("Couldn't add that playlist").to_string()),
+                Err(e) => s.playlist_note = Some(format!("Couldn't add that playlist ({e})")),
+            }
+        });
+    }
+
+    pub fn set_playlist_enabled(&mut self, uid: String, enabled: bool) {
+        let body = serde_json::json!({ "enabled": enabled }).to_string();
+        net::post_then(&self.handle, &format!("/api/playlists/{}/enabled", enc(&uid)), body, |s: &mut State, _, _| s.load_playlists());
+    }
+
+    pub fn remove_playlist(&mut self, uid: String) {
+        net::post_then(&self.handle, &format!("/api/playlists/{}/remove", enc(&uid)), "{}".to_string(), |s: &mut State, _, _| {
+            s.load_playlists();
+            s.load_home(0); s.load_home(1); s.load_library();
+        });
+    }
+
+    pub fn save_tmdb_key(&mut self) {
+        let key = self.tmdb_key_edit.text.trim().to_string();
+        let body = serde_json::json!({ "tmdbKey": key }).to_string();
+        net::post_then(&self.handle, "/api/settings", body, |s: &mut State, r, _| {
+            match r {
+                Ok(_) => {
+                    s.tmdb_key_edit = TextEdit::new("").secure();
+                    s.account_note = Some("TMDB key saved.".into());
+                    s.load_settings_keys();
+                    s.load_home(0); s.load_home(1);
+                }
+                Err(e) => s.account_note = Some(format!("Couldn't save the key ({e})")),
+            }
+        });
+    }
+
+    /// Points the app at a hand-entered server (or back at the embedded core, with an empty address).
+    pub fn set_manual_server(&mut self, address: String, secret: String) {
+        self.prefs.server_base = address.trim().trim_end_matches('/').to_string();
+        self.prefs.server_secret = secret.trim().to_string();
+        self.prefs.save();
+        net::set_manual(self.prefs.server_base.clone(), self.prefs.server_secret.clone());
+        self.mark_welcomed();
+        self.reload_all();
+    }
+
+    fn reload_all(&mut self) {
+        self.account = None;
+        self.account_at = -10.0;
+        self.server = ServerState::Checking;
+        self.server_due = 0.0;
+        self.homes = [None, None];
+        self.library = None;
+        self.watching = vec![];
+        self.load_home(0);
+        self.load_home(1);
+        self.load_library();
+        self.load_playlists();
+        self.load_settings_keys();
+        self.check_account();
+    }
+
     /// Asks core whether it's in the account; once it joins, Home loads.
     fn check_account(&mut self) {
         net::get(&self.handle, "/health", |s: &mut State, r: Result<Account, String>, _| {
@@ -337,7 +581,7 @@ impl State {
                 s.server_hover = false;
             }
             if !s.signed_in() { s.live = Default::default(); }
-            if joined { s.sign_in_note = None; s.load_home(0); s.load_home(1); s.load_library(); }
+            if joined { s.sign_in_note = None; s.show_sign_in = false; s.load_home(0); s.load_home(1); s.load_library(); s.load_playlists(); s.load_settings_keys(); }
             if s.signed_in() && (joined || s.server_due == 0.0) { s.check_servers(); }
         });
     }
@@ -351,7 +595,7 @@ impl State {
         net::post_then(&self.handle, "/account/login", serde_json::json!({ "email": email, "password": password }).to_string(), |s: &mut State, r, _| {
             s.signing_in = false;
             match r {
-                Ok(v) if v["ok"] == true => { s.password = TextEdit::new("").secure(); s.check_account(); }
+                Ok(v) if v["ok"] == true => { s.password = TextEdit::new("").secure(); s.show_sign_in = false; s.check_account(); }
                 Ok(v) => s.sign_in_note = Some(v["error"].as_str().unwrap_or("Couldn't sign in").to_string()),
                 Err(e) => s.sign_in_note = Some(format!("Couldn't sign in ({e})")),
             }
@@ -399,10 +643,97 @@ impl State {
         });
     }
 
+    pub fn source_height(&self) -> u32 {
+        match self.prefs.source_height {
+            1 => 0,
+            0 => {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let displays = rune::displays();
+                    displays.iter().find(|d| d.primary).or_else(|| displays.first())
+                        .map(|d| d.size.0.min(d.size.1) as u32).unwrap_or(1080)
+                }
+                #[cfg(target_arch = "wasm32")]
+                { web_sys::window().and_then(|w| w.screen().ok()).and_then(|s| Some(s.width().ok()?.min(s.height().ok()?) as u32)).unwrap_or(1080) }
+            }
+            height => height,
+        }
+    }
+
+    fn source_query(&self) -> String {
+        format!("maxHeight={}&language={}", self.source_height(), if self.prefs.audio_language == 2 { "any" } else { "en" })
+    }
+
+    pub fn set_source_height(&mut self, height: u32, tx: &mut Tx) {
+        self.set_prefs(|p| p.source_height = height, tx);
+        self.refresh_continuation();
+    }
+
     pub fn load_library(&mut self) {
-        net::get(&self.handle, "/api/library", |s: &mut State, r: Result<Library, String>, _| if let Ok(l) = r {
-            s.watching = l.watching.clone();
-            s.library = Some(l);
+        self.library_request += 1;
+        let request = self.library_request;
+        net::get(&self.handle, &format!("/api/library?{}", self.source_query()), move |s: &mut State, r: Result<Library, String>, _| {
+            if s.library_request != request { return; }
+            if let Ok(l) = r {
+                s.watching = l.watching.clone();
+                s.library = Some(l);
+                if let Some((item, paused)) = s.resume_on_start.take() {
+                    if s.play.is_none() {
+                        let queue = item.next.clone();
+                        s.play(item, queue);
+                        #[cfg(engine)]
+                        if let Some(p) = &mut s.play { p.pause_after_recovery = paused; }
+                        #[cfg(not(engine))]
+                        let _ = paused;
+                    }
+                }
+            }
+        });
+    }
+
+    pub fn watchlisted(&self, card: &Card) -> bool {
+        card.tmdb.is_some() && self.library.as_ref().is_some_and(|lib| lib.watchlist.iter()
+            .any(|c| c.tmdb == card.tmdb && c.show == card.show))
+    }
+
+    pub fn toggle_watchlist(&mut self, card: Card) {
+        if self.watchlist_pending || self.library.is_none() { return; }
+        let Some(id) = card.tmdb else { return };
+        let saved = !self.watchlisted(&card);
+        self.watchlist_pending = true;
+        self.watchlist_note = None;
+        net::post_then(&self.handle, "/api/watchlist", serde_json::json!({"tmdb": id, "show": card.show, "saved": saved}).to_string(),
+            |s, result, _| {
+                s.watchlist_pending = false;
+                match result.and_then(|v| serde_json::from_value::<Vec<Card>>(v["watchlist"].clone()).map_err(|e| e.to_string())) {
+                    Ok(cards) => {
+                        s.library_request += 1;
+                        if let Some(lib) = &mut s.library { lib.watchlist = cards; }
+                    }
+                    Err(e) => { eprintln!("watchlist: {e}"); s.watchlist_note = Some("Couldn't update Watchlist. Try again.".into()); }
+                }
+            });
+    }
+
+    pub fn remove_watching(&mut self, item: Watching) {
+        if self.removing_watching || item.identity.is_empty() { return; }
+        self.removing_watching = true;
+        self.watching_note = None;
+        net::post_then(&self.handle, "/api/watching/remove", serde_json::json!({
+            "identity": item.identity, "updated_at": item.updated_at
+        }).to_string(), |s, result, _| {
+            s.removing_watching = false;
+            match result.and_then(|v| serde_json::from_value::<Vec<Watching>>(v["watching"].clone()).map_err(|e| e.to_string())) {
+                Ok(rows) => {
+                    s.library_request += 1;
+                    s.watching = rows.clone();
+                    if let Some(lib) = &mut s.library { lib.watching = rows; }
+                }
+                Err(e) => {
+                    eprintln!("continue watching: {e}");
+                    s.watching_note = Some("Couldn't remove title. Try again.".into());
+                }
+            }
         });
     }
 
@@ -417,6 +748,7 @@ impl State {
         change(&mut self.prefs);
         self.prefs.save();
         self.apply_size();
+        self.enrol_prefs();
         self.stir(tx);
     }
 
@@ -442,7 +774,7 @@ impl State {
         self.results = None;
         if let Some(i) = d.home() { self.load_home(i); }
         if d == Dest::Library { self.load_library(); }
-        if d == Dest::Settings { self.load_matching(); }
+        if d == Dest::Settings { self.load_matching(); self.load_playlists(); self.load_settings_keys(); }
         tx.scroll_to_y("page", 0.0);
     }
 
@@ -479,11 +811,11 @@ impl State {
         if self.titles.len() == 64 { self.titles.pop_front(); }
         self.titles.push_back((stamp, entry.clone()));
         let kind = if show { "show" } else { "movie" };
-        net::get(&self.handle, &format!("/api/title/{kind}/{id}"), move |s, r: Result<TitlePage, String>, _| {
+        net::get(&self.handle, &format!("/api/title/{kind}/{id}?{}", self.source_query()), move |s, r: Result<TitlePage, String>, _| {
             let current = |(at, o): &(f64, Open)| *at == stamp && matches(o);
             let Ok(page) = r else { s.titles.retain(|item| !current(item)); return };
             let eps = page.merged();
-            let season = eps.iter().rev().find(|(e, _)| e.position.as_ref().is_some_and(|x| x.p > 0)).or(eps.first()).map_or(1, |(e, _)| e.season);
+            let season = page.continuation.as_ref().and_then(|w| w.season).or_else(|| eps.first().map(|(e, _)| e.season)).unwrap_or(1);
             if let Some((_, cached)) = s.titles.iter_mut().find(|item| current(item)) {
                 cached.season = season;
                 cached.page = Some(page.clone());
@@ -491,6 +823,17 @@ impl State {
             for o in s.open.iter_mut().filter(|o| matches(o) && o.page.is_none()) {
                 o.season = season;
                 o.page = Some(page.clone());
+            }
+            if let Some(id) = page.details.as_ref().and_then(|d| d.imdb.clone()) {
+                if !s.imdb_scores.contains_key(&id) {
+                    s.imdb_scores.insert(id.clone(), None);
+                    net::get(&s.handle, &format!("/api/scores/{}", enc(&id)), move |s, result: Result<serde_json::Value, String>, _| {
+                        match result {
+                            Ok(v) => { s.imdb_scores.insert(id, v["imdb"].as_str().map(str::to_owned)); }
+                            Err(_) => { s.imdb_scores.remove(&id); }
+                        }
+                    });
+                }
             }
             if let Some(d) = &page.details {
                 if let Some((_, o)) = s.titles.iter().find(|item| current(item)) {
@@ -591,12 +934,13 @@ impl State {
     }
 
     fn show_sources(&mut self, episode: Option<(i64, i64)>) {
+        let preference = self.source_query();
         if let Some(o) = self.open.last_mut() {
             o.sources = Some(SourcesSheet { episode, expanded: false });
             let card = o.card.clone();
             let Some(tmdb) = card.tmdb else { return };
-            let mut path = format!("/api/sources/{}/{tmdb}", if card.show { "show" } else { "movie" });
-            if let Some((se, ep)) = episode { path.push_str(&format!("?s={se}&e={ep}")); }
+            let mut path = format!("/api/sources/{}/{tmdb}?{preference}", if card.show { "show" } else { "movie" });
+            if let Some((se, ep)) = episode { path.push_str(&format!("&s={se}&e={ep}")); }
             self.sources = None;
             self.source_filter = 0;
             self.source_note = None;
@@ -617,7 +961,12 @@ impl State {
             if !open || s.sources.as_ref().is_some_and(|(p, _)| *p != asked) { return; }
             // A quick answer never replaces a full one (it has no torrents).
             if !full && s.sources.as_ref().is_some_and(|(_, l)| l.torrents == "done") {
-                if let Some((_, l)) = &mut s.sources { l.saving = list.saving; }
+                if let Some((_, l)) = &mut s.sources {
+                    l.saving = list.saving;
+                    for existing in &mut l.sources {
+                        if let Some(updated) = list.sources.iter().find(|row| row.key == existing.key) { *existing = updated.clone(); }
+                    }
+                }
                 return;
             }
             // What each file is: the server probes them (a second or two each, kept), the first dozen not torrents.
@@ -654,13 +1003,21 @@ impl State {
     pub fn play(&mut self, item: Playing, queue: Vec<Playing>) {
         #[cfg(engine)]
         devices::playback_changed(self);
-        if let Some(old) = self.play.take().and_then(|p| p.player) { old.pause(); }
+        if let Some(mut old) = self.play.take() {
+            save_position(&self.handle, &mut old);
+            if let Some(player) = old.player { player.pause(); }
+        }
         let start = item.start.filter(|ms| *ms > 5_000).map(|ms| ms as f64 / 1000.0).unwrap_or(0.0);
         #[cfg(engine)]
         let video = backend::open(net::url(&format!("/api/direct?k={}", enc(&item.media_key))), start, self.waker.clone(), self.prefs.clone(), std::time::Duration::ZERO);
         self.play = Some(Play {
             player: None, previous: None, opened: false, item, queue, offset: start, duration: 0.0,
-            saved_at: self.clock, shown_until: self.clock + 3.0, scrub: None, hover_at: None, error: None,
+            saved_at: self.clock, checkpoint: start, last_saved: None, was_playing: false,
+            #[cfg(engine)]
+            recovery_tries: 0,
+            #[cfg(engine)]
+            pause_after_recovery: false,
+            shown_until: self.clock + 3.0, scrub: None, hover_at: None, error: None,
             volume: 1.0, muted: false, fill: false, player_menu: None, stats_open: false, stream: StreamStats::default(), was_shown: true, drawn: None,
             #[cfg(engine)]
             video: Some(video),
@@ -677,6 +1034,25 @@ impl State {
         } else { self.fall_back(start); }
     }
 
+    pub fn retry_playback(&mut self) {
+        let Some(p) = &mut self.play else { return };
+        let at = if p.is_live() { 0.0 } else { p.checkpoint };
+        p.error = None;
+        p.opened = false;
+        p.offset = at;
+        #[cfg(engine)]
+        {
+            p.recovery_tries = 0;
+            p.busy_tries = 0;
+            p.pause_after_recovery = false;
+            p.video = Some(backend::open(net::url(&format!("/api/direct?k={}", enc(&p.item.media_key))), at,
+                self.waker.clone(), self.prefs.clone(), std::time::Duration::ZERO));
+            p.apply_volume();
+        }
+        #[cfg(not(engine))]
+        self.fall_back(at);
+    }
+
     fn fall_back(&mut self, at: f64) {
         let Some(p) = &mut self.play else { return };
         #[cfg(engine)]
@@ -688,8 +1064,7 @@ impl State {
             match r {
                 Ok(probe) => {
                     p.duration = probe.duration;
-                    let restart = !cfg!(engine) && at >= probe.duration - 30.0;
-                    s.seek_to(if restart { 0.0 } else { at });
+                    s.seek_to(at);
                 }
                 Err(_) => p.error = Some("The server couldn't open this.".into()),
             }
@@ -726,15 +1101,53 @@ impl State {
         #[cfg(engine)]
         devices::playback_changed(self);
         if self.fullscreen { self.fullscreen = false; tx.set_full_screen(false); }
-        if let Some(p) = self.play.take() { save_position(&p); if let Some(pl) = p.player { pl.pause(); } }
-        self.load_library();
+        let position = self.play.take().and_then(|mut p| {
+            let position = position_body(&mut p, true);
+            if let Some(pl) = p.player { pl.pause(); }
+            position
+        });
+        if let Some(body) = position {
+            net::post_then(&self.handle, "/api/position", body, |s, _, _| s.refresh_continuation());
+        } else { self.refresh_continuation(); }
         for i in 0..2 { if self.homes[i].is_some() { self.load_home(i); } }
+    }
+
+    fn refresh_continuation(&mut self) {
+        self.titles.clear();
+        if let Some(open) = self.open.last().cloned().filter(|o| o.person.is_none()) {
+            let refreshed = self.title(open.card);
+            if let Some(current) = self.open.last_mut() { *current = refreshed; }
+        }
+        self.load_library();
+    }
+
+    pub fn finish_credits(&mut self, tx: &mut Tx) {
+        if self.play.as_ref().is_some_and(|p| !p.queue.is_empty()) {
+            self.next(tx);
+            return;
+        }
+        let Some(p) = self.play.as_mut() else { return };
+        if p.duration <= 0.0 { return; }
+        // Save completion, then stop without a second save at the earlier credits position.
+        let duration = (p.duration * 1000.0) as i64;
+        let body = serde_json::json!({ "key": p.item.media_key, "p": duration, "d": duration }).to_string();
+        if let Some(player) = &p.player { player.pause(); }
+        self.play = None;
+        if self.fullscreen { self.fullscreen = false; tx.set_full_screen(false); }
+        #[cfg(engine)]
+        devices::playback_changed(self);
+        net::post_then(&self.handle, "/api/position", body, |s, _, _| s.refresh_continuation());
     }
 
     pub fn next(&mut self, tx: &mut Tx) {
         if self.play.as_ref().is_some_and(|p| p.queue.is_empty()) { self.stop(tx); return; }
-        let Some(p) = self.play.take() else { return };
-        save_position(&p);
+        let Some(mut p) = self.play.take() else { return };
+        update_checkpoint(&mut p);
+        if p.duration > 0.0 && (p.checkpoint >= p.duration - 0.5 || p.in_credits(p.checkpoint)) {
+            p.checkpoint = p.duration;
+            net::post("/api/position", serde_json::json!({"key": p.item.media_key, "p": (p.duration * 1000.0) as i64,
+                "d": (p.duration * 1000.0) as i64}).to_string());
+        } else { save_position(&self.handle, &mut p); }
         if let Some(pl) = &p.player { pl.pause(); }
         let mut queue = p.queue;
         let item = queue.remove(0);
@@ -748,7 +1161,7 @@ impl State {
 fn sample(st: &mut StreamStats, r: backend::Reading, now: f64) {
     st.at = now;
     st.last = r;
-    st.wall.push_back((now, r.bytes)); while st.wall.len() > 6 { st.wall.pop_front(); }
+    st.wall.push_back((now, r.network_bytes.unwrap_or(r.bytes))); while st.wall.len() > 6 { st.wall.pop_front(); }
     st.drops.push_back(r.dropped); while st.drops.len() > 11 { st.drops.pop_front(); }
     if let Some(&(b, t)) = st.media.back() { if r.read_to < t || r.read_to - t > 120.0 || r.bytes < b { st.media.clear(); } }
     if st.media.back().is_none_or(|&(_, t)| r.read_to > t) { st.media.push_back((r.bytes, r.read_to)); }
@@ -763,11 +1176,47 @@ fn sample(st: &mut StreamStats, r: backend::Reading, now: f64) {
     st.recent_drops = st.drops.back().unwrap_or(&0) - st.drops.front().unwrap_or(&0);
 }
 
-fn save_position(p: &Play) {
-    if p.is_live() { return; }
-    let (t, d) = (p.time(), p.duration);
-    if t < 5.0 || p.item.media_key.is_empty() { return; }
-    net::post("/api/position", serde_json::json!({ "key": p.item.media_key, "p": (t * 1000.0) as i64, "d": (d * 1000.0) as i64 }).to_string());
+fn update_checkpoint(p: &mut Play) {
+    if p.is_live() || p.error.is_some() { return; }
+    #[cfg(engine)]
+    if let Some(v) = &p.video {
+        if !v.loading() {
+            let at = v.checkpoint();
+            if at.is_finite() && at >= 0.0 { p.checkpoint = at; }
+            let duration = v.duration();
+            if duration.is_finite() && duration > 0.0 { p.duration = duration; }
+        }
+        return;
+    }
+    if p.opened && p.player.as_ref().is_some_and(|pl| matches!(pl.state(), rune::PlayerState::Playing | rune::PlayerState::Ready | rune::PlayerState::Ended)) {
+        let at = p.time();
+        if at.is_finite() && at >= 0.0 { p.checkpoint = at; }
+    }
+}
+
+fn position_body(p: &mut Play, force: bool) -> Option<String> {
+    if p.is_live() || p.item.media_key.is_empty() || (!p.opened && p.last_saved.is_none()) { return None; }
+    update_checkpoint(p);
+    let at = if p.duration > 0.0 { p.checkpoint.min(p.duration) } else { p.checkpoint };
+    let (t, d) = ((at * 1000.0) as i64, (p.duration * 1000.0) as i64);
+    if t < 5_000 && p.last_saved.is_none() { return None; }
+    if !force && p.last_saved == Some((t, d)) { return None; }
+    p.last_saved = Some((t, d));
+    Some(serde_json::json!({ "key": p.item.media_key, "p": t, "d": d }).to_string())
+}
+
+fn save_position(handle: &AppHandle<State>, p: &mut Play) {
+    if let Some(body) = position_body(p, false) {
+        let key = p.item.media_key.clone();
+        let saved = p.last_saved;
+        net::post_then(handle, "/api/position", body, move |s, result, _| {
+            if result.is_err() {
+                if let Some(p) = s.play.as_mut().filter(|p| p.item.media_key == key && p.last_saved == saved) {
+                    p.last_saved = None;
+                }
+            }
+        });
+    }
 }
 
 fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
@@ -798,23 +1247,22 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     } else if s.hover.as_ref().is_some_and(|(due, _)| now >= *due) {
         if let Some((_, card)) = s.hover.take() { s.title(card); }
     }
-    if s.account.is_some() && s.signed_in() && now >= s.server_due { s.check_servers(); }
-    let mut changed = s.dest == Dest::Live && s.play.is_none() && s.signed_in() && s.poll_live(tx);
+    if s.account.is_some() && now >= s.server_due { s.check_servers(); }
+    let mut changed = s.dest == Dest::Live && s.play.is_none() && s.poll_live(tx);
     // Sign-in and Home: every 3 s until signed in with a Home that has something (the phone may approve at any
     // moment; core may still be copying lists), else every 30.
-    let waiting = !s.signed_in() || s.account.is_none() || s.homes.iter().any(|h| h.as_ref().is_none_or(|h| h.all.is_empty() && h.shelves.is_empty()));
+    // Signed out with no playlists there is nothing to fill in: stop the 3 s wake (Settings still works).
+    let no_playlists_no_account = !s.in_account() && s.playlists.as_ref().is_some_and(|p| p.is_empty());
+    let waiting = s.account.is_none()
+        || (!no_playlists_no_account && s.homes.iter().any(|h| h.as_ref().is_none_or(|h| h.all.is_empty() && h.shelves.is_empty())));
     // A wake of its own: nothing else may redraw an empty Home.
     if waiting { tx.wake_after(std::time::Duration::from_secs(3)); }
     if now - s.account_at > if waiting { 3.0 } else { 30.0 } {
         s.account_at = now;
         s.check_account();
         // Home again while it isn't there (core may still be fetching the account's playlists).
-        if s.signed_in() && s.library.is_none() {
-            net::get(&s.handle, "/api/watching", |s, r: Result<Vec<Watching>, String>, _| {
-                if let (true, Ok(rows)) = (s.library.is_none(), r) { if s.watching != rows { s.watching = rows; } }
-            });
-        }
-        if s.signed_in() { for i in 0..2 { if s.homes[i].as_ref().is_none_or(|h| h.all.is_empty() && h.shelves.is_empty()) { s.load_home(i); } } }
+        if !s.watchlist_pending && !s.removing_watching { s.load_library(); }
+        for i in 0..2 { if s.homes[i].as_ref().is_none_or(|h| h.all.is_empty() && h.shelves.is_empty()) { s.load_home(i); } }
     }
     // The waves move on a 30 Hz clock that redraws only the background, not the view, and only for a few seconds
     // after something changes; their own clock stops while they rest, so they pick up where they stopped.
@@ -861,19 +1309,49 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     #[cfg(engine)]
     let (waker, prefs) = (s.waker.clone(), s.prefs.clone());
     if let Some(p) = &mut s.play {
-        if now - p.saved_at > 10.0 { p.saved_at = now; save_position(p); }
+        let previous = p.checkpoint;
+        update_checkpoint(p);
+        let playing = p.playing();
+        let paused = p.was_playing && !playing;
+        p.was_playing = playing;
+        if paused || (p.checkpoint - previous).abs() > 3.0 || now - p.saved_at > 5.0 {
+            p.saved_at = now;
+            save_position(&s.handle, p);
+        }
         let state = p.player.as_ref().map(|pl| pl.state());
         #[cfg(engine)]
         if let Some(v) = &p.video {
-            p.duration = if p.is_live() { 0.0 } else { v.duration() };
+            if p.is_live() { p.duration = 0.0; }
             p.opened |= !v.loading();
+            let (intro, credits) = v.skips();
+            if p.item.intro.is_none() { p.item.intro = intro; }
+            if p.item.credits.is_none() { p.item.credits = credits; }
+            if p.pause_after_recovery && !v.loading() {
+                v.set_playing(false);
+                p.pause_after_recovery = false;
+            }
             if let Some(why) = v.failed() {
+                let at = p.checkpoint;
+                let was_playing = v.playing();
+                let was_opened = p.opened;
+                if !p.is_live() && (was_opened || p.recovery_tries > 0) && p.recovery_tries < 2 {
+                    p.recovery_tries += 1;
+                    save_position(&s.handle, p);
+                    p.offset = at;
+                    p.opened = false;
+                    p.pause_after_recovery |= !was_playing;
+                    let url = net::url(&format!("/api/direct?k={}", enc(&p.item.media_key)));
+                    p.video = Some(backend::open(url, at, waker.clone(), prefs.clone(), std::time::Duration::from_secs(1)));
+                    p.apply_volume();
+                    tx.wake_after(std::time::Duration::from_millis(250));
+                    return true;
+                }
                 // The provider busy (5xx: another stream holds its connection, or the last one hasn't closed yet):
                 // direct play again shortly, for up to about 20 s, rather than the server's stream.
                 if why.contains("5XX") && p.busy_tries < 10 {
                     p.busy_tries += 1;
                     eprintln!("jasktv: the provider is busy ({why}); trying again ({})", p.busy_tries);
-                    let at = if p.is_live() { 0.0 } else { p.time() };
+                    let at = if p.is_live() { 0.0 } else { p.checkpoint };
                     let url = net::url(&format!("/api/direct?k={}", enc(&p.item.media_key)));
                     // 2 s apart, about 20 s in all: providers can take that long to let go of a closed stream.
                     p.video = Some(backend::open(url, at, waker.clone(), prefs.clone(), std::time::Duration::from_secs(2)));
@@ -886,7 +1364,9 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 eprintln!("jasktv: FFmpeg couldn't play this ({why})");
                 p.error = Some(if why.contains("5XX") { "The provider is busy: another stream is using your connection. Try again in a moment.".into() }
                     else { format!("Couldn't play this ({why})") });
+                p.offset = p.checkpoint;
                 p.video = None;
+                save_position(&s.handle, p);
                 tx.wake_after(std::time::Duration::from_millis(250));
                 return true;
             }
@@ -1023,8 +1503,24 @@ pub fn start() {
         #[cfg(engine)]
         if net::embedded() { devices::start(s); }
         s.waker = Some(waker);
+        if !s.prefs.server_base.is_empty() {
+            net::set_manual(s.prefs.server_base.clone(), s.prefs.server_secret.clone());
+            s.server_addr_edit = TextEdit::new(s.prefs.server_base.clone());
+            s.server_secret_edit = TextEdit::new(s.prefs.server_secret.clone()).secure();
+        }
+        s.load_playlists();
+        s.load_settings_keys();
         s.load_home(0);
         s.load_home(1);
+        // Restore a captured playback session after the embedded core has loaded its catalogue.
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Ok(resume) = std::env::var("JASKTV_RESUME") {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&resume) {
+                if let Ok(play) = serde_json::from_value::<Playing>(v["play"].clone()) {
+                    s.resume_on_start = Some((play, v["paused"].as_bool().unwrap_or(false)));
+                }
+            }
+        }
         // For looking at a screen without clicking to it: JASKTV_START=title:movie:<tmdb> or sources:show:<tmdb>:<s>:<e>.
         #[cfg(not(target_arch = "wasm32"))]
         if let Ok(start) = std::env::var("JASKTV_START") {
@@ -1078,11 +1574,24 @@ pub fn start() {
         dest: Dest::Movies,
         query: TextEdit::new(""),
         account: None, account_at: -10.0, email: TextEdit::new(""), password: TextEdit::new("").secure(),
-        sign_in_note: None, signing_in: false,
+        sign_in_note: None, signing_in: false, show_sign_in: false,
+        playlists: None, playlist_note: None, adding_playlist: false, pl_kind: 0,
+        pl_name: TextEdit::new(""), pl_url: TextEdit::new(""), pl_user: TextEdit::new(""),
+        pl_pass: TextEdit::new("").secure(), pl_mac: TextEdit::new(""),
+        tmdb_key_edit: TextEdit::new("").secure(), tmdb_hint: None,
+        server_addr_edit: TextEdit::new(""), server_secret_edit: TextEdit::new("").secure(),
+        account_note: None, enrolled_cache: None,
         searched: String::new(),
         results: None,
         homes: [None, None],
         library: None,
+        watchlist_pending: false,
+        resume_on_start: None,
+        library_request: 0,
+        watchlist_note: None,
+        watching_note: None,
+        imdb_scores: HashMap::new(),
+        removing_watching: false,
         watching: vec![],
         server: ServerState::Checking, server_due: 0.0, server_request: 0, server_hover: false,
         matching: None,

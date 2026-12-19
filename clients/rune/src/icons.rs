@@ -31,6 +31,9 @@ icon!(NEXT, r#"<path d="M6 5l9 7-9 7z" fill="currentColor"/><rect x="16" y="5" w
 icon!(FULLSCREEN, r#"<path d="M4 9V5a1 1 0 0 1 1-1h4M15 4h4a1 1 0 0 1 1 1v4M20 15v4a1 1 0 0 1-1 1h-4M9 20H5a1 1 0 0 1-1-1v-4" stroke="currentColor" stroke-width="1.8" fill="none" stroke-linecap="round"/>"#);
 icon!(CHEVRON_LEFT, r#"<path d="M15 5l-7 7 7 7" stroke="currentColor" stroke-width="2.2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#);
 icon!(CHEVRON_RIGHT, r#"<path d="M9 5l7 7-7 7" stroke="currentColor" stroke-width="2.2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#);
+icon!(STAR, r#"<path d="m12 2.5 2.9 6.1 6.7.9-4.8 4.8 1.2 6.7-6-3.2-6 3.2 1.2-6.7-4.8-4.8 6.7-.9Z" stroke="currentColor" stroke-width="1.7" fill="none" stroke-linejoin="round"/>"#);
+icon!(STAR_FILLED, r#"<path d="m12 2.5 2.9 6.1 6.7.9-4.8 4.8 1.2 6.7-6-3.2-6 3.2 1.2-6.7-4.8-4.8 6.7-.9Z" fill="currentColor"/>"#);
+icon!(CAST, r#"<path d="M3 4h18v14h-7M3 10a8 8 0 0 1 8 8M3 14a4 4 0 0 1 4 4" stroke="currentColor" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/><circle cx="3" cy="18" r="1" fill="currentColor"/>"#);
 icon!(CHECK, r#"<path d="M5 12.5l4.5 4.5L19 7.5" stroke="currentColor" stroke-width="2.4" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#);
 icon!(INFO, r#"<circle cx="12" cy="12" r="8.5" stroke="currentColor" stroke-width="1.8" fill="none"/><path d="M12 11v5M12 8v.5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>"#);
 

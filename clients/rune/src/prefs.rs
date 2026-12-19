@@ -16,6 +16,8 @@ pub struct Prefs {
     pub autoplay: bool,
     /// File default, English, original.
     pub audio_language: u8,
+    /// 0 match display, 1 highest, otherwise a preferred maximum resolution in lines.
+    pub source_height: u32,
     /// Off, English, English for non-English audio.
     pub subtitles: u8,
     /// On a TV, switch the display's refresh rate to suit what's playing.
@@ -26,20 +28,23 @@ pub struct Prefs {
     pub hidden: Vec<String>,
     /// Show hidden categories anyway (set from the parental controls, behind the PIN).
     pub hidden_unlocked: bool,
+    /// The one-time welcome choice was made (sign in, add a playlist, use a server, or not now): never shown again.
+    pub welcomed: bool,
+    /// A server entered by hand (Settings / welcome): its address, and its access secret when it has one.
+    /// Empty address: the embedded core (or JASKTV_SERVER) as before.
+    pub server_base: String,
+    pub server_secret: String,
 }
 
-/// A hash of a PIN, so the settings file doesn't hold it as written.
+/// A hash of a PIN, so the settings file doesn't hold it as written. The same hash the Compose app
+/// syncs (SHA-256 of "opentv-pin::<pin>"), so a PIN set here unlocks there and the other way round.
 pub fn pin_hash(pin: &str) -> String {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in "jasktv-pin:".bytes().chain(pin.bytes()) {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x100_0000_01b3);
-    }
-    format!("{h:016x}")
+    use sha2::{Digest, Sha256};
+    Sha256::digest(format!("opentv-pin::{pin}").as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
 }
 
 impl Default for Prefs {
-    fn default() -> Self { Prefs { size: 0, glass: 1, background: 0, reduce_motion: false, autoplay: true, audio_language: 0, subtitles: 0, match_frame_rate: true, pin: String::new(), hidden: Vec::new(), hidden_unlocked: false } }
+    fn default() -> Self { Prefs { size: 0, glass: 1, background: 0, reduce_motion: false, autoplay: true, audio_language: 0, source_height: 0, subtitles: 0, match_frame_rate: true, pin: String::new(), hidden: Vec::new(), hidden_unlocked: false, welcomed: false, server_base: String::new(), server_secret: String::new() } }
 }
 
 #[cfg(target_os = "android")]

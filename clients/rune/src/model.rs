@@ -53,6 +53,21 @@ pub struct Card {
     pub mine: bool,
     pub logo: Option<String>,
     pub added: i64,
+    pub activity: Option<TitleActivity>,
+}
+
+#[derive(Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct TitleActivity {
+    pub updated_at: i64,
+    pub detail: Option<String>,
+    pub episode_name: Option<String>,
+    pub progress: f64,
+    pub left: Option<String>,
+    pub up_next: bool,
+    pub completed: bool,
+    pub state: String,
+    pub new_episode: bool,
 }
 
 #[derive(Deserialize, Clone, Debug, Default, PartialEq)]
@@ -88,15 +103,38 @@ pub struct Watching {
     pub progress: f64,
     pub left: Option<String>,
     pub play: Option<Playing>,
+    pub up_next: bool,
+    pub season: Option<i64>,
+    pub episode: Option<i64>,
+    pub identity: String,
+    pub updated_at: i64,
+    pub episode_name: Option<String>,
+    pub state: String,
+    pub new_episode: bool,
 }
 
 #[derive(Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(default)]
-pub struct Library { pub watching: Vec<Watching>, pub owned: Vec<Card> }
+pub struct Library { pub watching: Vec<Watching>, pub owned: Vec<Card>, pub watchlist: Vec<Card> }
+
+/// One playlist core holds, as the settings list shows it (never its password).
+#[derive(Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct PlaylistRow {
+    pub uid: String, pub name: String, pub kind: String, pub url: String,
+    pub username: String, pub mac_address: String, pub enabled: bool,
+}
 
 #[derive(Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(default)]
 pub struct Position { pub p: i64, pub d: i64, pub t: i64 }
+
+impl Position {
+    pub fn finished(&self) -> bool { self.d > 0 && self.p as f64 / self.d as f64 > 0.95 }
+    pub fn meaningful(&self) -> bool {
+        self.finished() || self.p >= if self.d > 0 { (self.d / 10).clamp(30_000, 120_000) } else { 120_000 }
+    }
+}
 
 #[derive(Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(default, rename_all = "camelCase")]
@@ -233,6 +271,9 @@ pub struct Source {
     pub version: String,
     /// 4 = 4K, 3 = 1080p, 2 = 720p, 1 = SD, 0 = unknown.
     pub res: i64,
+    pub resolution: i64,
+    pub verified: bool,
+    pub recommended: bool,
     pub size: Option<f64>,
     pub seeders: Option<i64>,
     pub file: Option<String>,
@@ -266,6 +307,7 @@ pub struct Sources {
 pub struct Probe {
     pub duration: f64, pub video: Option<String>, pub audio: Option<String>, pub width: Option<i64>, pub height: Option<i64>,
     pub hdr: Option<String>, pub channels: Option<i64>, pub languages: Vec<String>, pub size: Option<f64>, pub bitrate: Option<f64>,
+    pub metadata_origin: Option<String>,
 }
 
 impl Probe {
@@ -295,6 +337,8 @@ pub struct TitlePage {
     pub copies: Vec<Copy>,
     /// Shows: the best copy's episodes, in order.
     pub episodes: Vec<Episode>,
+    pub continuation: Option<Watching>,
+    pub recommended: Option<Watching>,
 }
 
 #[derive(Deserialize, Clone, Debug, Default, PartialEq)]
@@ -316,7 +360,8 @@ impl TitlePage {
             if o.name.is_none() { o.name = e.name.clone(); }
             if o.still.is_none() { o.still = e.still.clone(); }
             if o.overview.is_none() { o.overview = e.overview.clone(); }
-            if o.position.is_none() { o.position = e.position.clone(); }
+            let at = |e: &Episode| e.position.as_ref().filter(|p| p.meaningful()).map_or(0, |p| p.t);
+            if at(e) > at(o) { *o = e.clone(); }
         }
         out.into_values().collect()
     }

@@ -11,6 +11,21 @@ use crate::State;
 #[cfg(not(target_arch = "wasm32"))]
 static BASE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
+/// A server entered by hand (welcome / Settings): its address with the access secret as core's /s/<secret>
+/// prefix, so every request is authorised without headers. Overrides the started core when set.
+static MANUAL: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+pub fn set_manual(base: String, secret: String) {
+    let base = base.trim().trim_end_matches('/').to_string();
+    let secret = secret.trim();
+    let composed = if base.is_empty() { String::new() }
+        else if secret.is_empty() || base.contains("/s/") { base }
+        else { format!("{base}/s/{secret}") };
+    *MANUAL.lock().unwrap() = (!composed.is_empty()).then_some(composed);
+}
+
+pub fn clear_manual() { *MANUAL.lock().unwrap() = None; }
+
 #[cfg(engine)]
 static EMBEDDED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
 
@@ -56,6 +71,7 @@ pub fn start() {
 /// The core's address. Natively the one `start` chose; in the browser, the page's own origin (core serves the web
 /// client).
 pub fn base() -> String {
+    if let Some(m) = MANUAL.lock().unwrap().clone() { return m; }
     #[cfg(not(target_arch = "wasm32"))]
     { BASE.get().cloned().unwrap_or_else(|| "http://127.0.0.1:7000".into()) }
     #[cfg(target_arch = "wasm32")]
@@ -105,7 +121,10 @@ mod pool {
     // Remote presses must arrive in order, even while other workers fetch artwork and titles.
     pub fn post(path: &str, job: Job) {
         static REMOTE: OnceLock<Mutex<Sender<Job>>> = OnceLock::new();
-        if path.starts_with("/api/devices/") && path.ends_with("/command") {
+        static POSITIONS: OnceLock<Mutex<Sender<Job>>> = OnceLock::new();
+        if path == "/api/position" {
+            let _ = POSITIONS.get_or_init(|| start(1)).lock().unwrap().send(job);
+        } else if path.starts_with("/api/devices/") && path.ends_with("/command") {
             let _ = REMOTE.get_or_init(|| start(1)).lock().unwrap().send(job);
         } else { api(job); }
     }
@@ -168,7 +187,7 @@ pub fn get<T: DeserializeOwned + Send + 'static>(handle: &AppHandle<State>, path
 pub fn post(path: &str, body: String) {
     let target = url(path);
     #[cfg(not(target_arch = "wasm32"))]
-    pool::api(Box::new(move || { let _ = pool::agent().post(&target).header("Content-Type", "text/plain").send(body.as_bytes()); }));
+    pool::post(path, Box::new(move || { let _ = pool::agent().post(&target).header("Content-Type", "text/plain").send(body.as_bytes()); }));
     #[cfg(target_arch = "wasm32")]
     wasm_bindgen_futures::spawn_local(async move { let _ = web::fetch_bytes(&target, Some(body)).await; });
 }

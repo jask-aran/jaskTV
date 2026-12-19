@@ -104,7 +104,7 @@ pub(crate) fn black(a: f32) -> Color { Color::BLACK.alpha(a) }
 pub(crate) fn label(s: impl Into<String>, size: f32, weight: f32, color: Color) -> El { text(s.into()).font(TextStyle::new(size, weight)).color(color) }
 
 fn rating(r: Option<f64>) -> Option<String> { r.filter(|r| *r > 0.0).map(|r| format!("★ {r:.1}")) }
-fn quality(q: i64) -> Option<&'static str> { match q { q if q >= 500 => Some("8K"), q if q >= 400 => Some("4K"), q if q >= 200 => Some("HD"), q if q >= 100 => Some("SD"), _ => None } }
+fn quality(q: i64) -> Option<&'static str> { match q { q if q >= 500 => Some("8K"), q if q >= 400 => Some("4K"), q if q >= 350 => Some("1440p"), q if q >= 300 => Some("1080p"), q if q >= 200 => Some("720p"), q if q >= 100 => Some("SD"), _ => None } }
 
 /// An image filling its box (cropped to cover), or the box's own fill until it arrives.
 fn art(s: &State, src: Option<&str>, size: &str, b: El) -> El {
@@ -217,7 +217,14 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
 }
 
 fn browse(s: &State, w: f32, h: f32) -> El {
-    if !s.signed_in() { return sign_in_page(s, w, h).tv_scope(); }
+    // Signing in is optional: the sign-in page only opens on purpose (welcome / Settings), and the
+    // welcome only until something is configured (see State::welcome_shown).
+    if s.show_sign_in {
+        return sign_in_page(s, w, h).tv_scope()
+            .child(glass_circle(&icons::BACK, "Back", 46.0).key("signin-back").absolute(20.0, 20.0)
+                .tv().on_press(|s: &mut State, _tx: &mut Tx| s.show_sign_in = false));
+    }
+    if s.welcome_shown() { return welcome_page(s, w, h).tv_scope(); }
     let page = if let Some(open) = s.open.last() { match &open.person { Some((_, p)) => person_page(s, &open.card, p.as_ref(), w), None => title_page(s, open, w, h) } }
         else if s.dest != Dest::Live && (s.results.is_some() || !s.searched.is_empty()) { search_page(s, w) }
         else { match s.dest {
@@ -462,6 +469,10 @@ thread_local! { static WAVES: ShaderSpec = ShaderSpec::new(WAVES_WGSL); }
 /// The desktop app's moving background: dithered waves in four tones of the current art's colour.
 fn waves(s: &State) -> El {
     let mode = s.waves_mode();
+    if s.dest == Dest::Library || !s.open.is_empty() {
+        return el().key("waves").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .gradient(c(0x181716), c(0x080808));
+    }
     if mode == "off" { return el().key("waves").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(Color::BLACK); }
     let shader = WAVES.with(|spec| ElementShader::new(spec));
     let shader = if mode == "clock" { shader.with_clock().uniform_f32(-1.0) } else { shader.live_f32(&s.waves_time) };
@@ -674,28 +685,61 @@ fn keep_watching_shelf(s: &State, i: usize) -> El {
         .child(carousel(s, format!("watching-{i}"), cards))
 }
 
-#[cfg(target_os = "android")]
 fn watching_card(s: &State, w: &Watching, n: usize, line: &str) -> El {
-    const W: f32 = 300.0;
+    const W: f32 = 240.0;
     let h = W * 9.0 / 16.0;
-    let detail = [w.detail.clone(), w.left.clone()].into_iter().flatten().collect::<Vec<_>>().join(" · ");
-    let img = art(s, w.art.as_deref().or(w.card.backdrop.as_deref()).or(w.card.poster.as_deref()), "w780",
-            el().w(W).h(h).radius(10.0).clip_rounded(10.0).fill(c(0x26231F)))
-        .child(el().pin(Some(0.0), Some(h * 0.45), Some(0.0), Some(0.0)).gradient(black(0.0), black(0.85)))
-        .child(col().pin(Some(10.0), None, Some(10.0), Some(12.0)).gap(1.0)
-            .child(label(w.name.clone(), 14.0, 600.0, c(INK)).truncate())
-            .child(label(detail, 11.0, 500.0, c(DIM)).truncate()))
-        .child(el().pin(Some(0.0), None, Some(0.0), Some(0.0)).h(4.0).fill(white(0.18))
-            .child(el().h_full().w(W * (w.progress as f32).clamp(0.02, 1.0)).fill(Color::WHITE)));
+    let status = if w.new_episode { Some("New episode".to_string()) } else if w.up_next { Some("Up next".to_string()) } else { w.left.clone() };
+    let detail = [w.detail.clone(), w.episode_name.clone()].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+    let mut img = art(s, w.card.backdrop.as_deref().or(w.card.poster.as_deref()).or(w.art.as_deref()), "w780",
+        el().w(W).h(h).radius(10.0).clip_rounded(10.0).fill(c(0x26231F)));
+    if w.progress > 0.0 {
+        img = img.child(el().pin(Some(0.0), None, Some(0.0), Some(0.0)).h(4.0).fill(white(0.24))
+            .child(el().h_full().w(W * (w.progress as f32).clamp(0.0, 1.0)).fill(Color::WHITE)));
+    }
     let item = w.clone();
-    el().key(format!("watching-{n}")).w(W).cursor(Cursor::Pointer).hover_scale(1.03)
+    let open = col().key(format!("watching-{n}")).w(W).gap(3.0).cursor(Cursor::Pointer)
         .on_hover_change(hover(&w.card)).tv_follow(&w.card, Some(line), &format!("watching-{n}"))
-        .help(if w.play.is_some() { "Resume" } else { "Open" })
-        .tv().on_press(move |s: &mut State, tx: &mut Tx| match item.play.clone() {
-            Some(p) => { let next = p.next.clone(); s.play(p, next); }
-            None => s.open_card(item.card.clone(), tx),
+        .help("Open title").tv().on_press(move |s: &mut State, tx: &mut Tx| {
+            if item.card.tmdb.is_none() {
+                if let Some(play) = item.play.clone() { s.play(play.clone(), play.next); return; }
+            }
+            s.open_card(item.card.clone(), tx);
         })
         .child(img)
+        .child(label(w.name.clone(), 15.0, 600.0, c(INK)).wrap().max_lines(2).h(38.0).pt(5.0))
+        .child(label(detail, 12.0, 400.0, c(DIM)).truncate().h(17.0))
+        .child(label(status.unwrap_or_default(), 11.0, 500.0, c(0xDADADA)).truncate().h(16.0));
+    let mut card = el().w(W).child(open);
+    if !w.identity.is_empty() {
+        let target = w.clone();
+        card = card.child(el().key(format!("remove-watching-{n}")).pin(None, Some(7.0), Some(7.0), None)
+            .size(30.0, 30.0).radius(15.0).fill(black(0.65)).hover_fill(black(0.85)).center()
+            .cursor(Cursor::Pointer).help("Remove from Continue watching").focusable(true).press_on_return()
+            .on_press(move |s: &mut State| s.remove_watching(target.clone()))
+            .child(icon(&icons::CLOSE, 15.0).color(Color::WHITE)));
+    }
+    card
+}
+
+fn watchlist_card(s: &State, card: &Card, n: usize) -> El {
+    const W: f32 = 138.0;
+    let mut img = card_art(s, card, false, el().w(W).h(W * 1.5).radius(8.0).clip_rounded(8.0).fill(c(0x26231F)));
+    if let Some(a) = card.activity.as_ref().filter(|a| a.progress > 0.0 && !a.completed) {
+        img = img.child(el().pin(Some(0.0), None, Some(0.0), Some(0.0)).h(4.0).fill(white(0.25))
+            .child(el().h_full().w(W * a.progress.clamp(0.0, 1.0) as f32).fill(Color::WHITE)));
+    }
+    let (detail, status) = match &card.activity {
+        Some(a) if a.completed => (a.detail.clone().unwrap_or_default(), if card.show { "Caught up".into() } else { "Watched".into() }),
+        Some(a) => (a.detail.clone().unwrap_or_default(), if a.new_episode { "New episode".into() } else if a.up_next { "Up next".into() } else { a.left.clone().unwrap_or_else(|| "In progress".into()) }),
+        None => (card.year.map(|y| y.to_string()).unwrap_or_default(), "Not started".into()),
+    };
+    let target = card.clone();
+    col().key(format!("watchlist-{n}")).w(W).gap(3.0).cursor(Cursor::Pointer)
+        .hover_scale(1.03).on_hover_change(hover(card)).tv_follow(card, Some("watchlist"), &format!("watchlist-{n}"))
+        .tv().on_press(move |s: &mut State, tx: &mut Tx| s.open_card(target.clone(), tx))
+        .child(img).child(label(card.title.clone(), 14.0, 600.0, c(INK)).wrap().max_lines(2).h(36.0).pt(5.0))
+        .child(label(detail, 12.0, 400.0, c(DIM)).truncate().h(17.0))
+        .child(label(status, 12.0, 500.0, c(0xDADADA)).truncate().h(17.0))
 }
 
 fn search_field(s: &State) -> El {
@@ -727,20 +771,32 @@ fn search_field(s: &State) -> El {
 fn keep_watching_row(s: &State, w: &Watching, i: usize) -> El {
     let thumb = art(s, w.art.as_deref().or(w.card.poster.as_deref()), "w300", el().w(72.0).h(41.0).radius(7.0).clip_rounded(7.0).fill(c(0x26231F)))
         .child(el().pin(Some(0.0), None, Some(0.0), Some(0.0)).h(3.0).fill(black(0.45))
-            .child(el().h_full().w(72.0 * (w.progress as f32).clamp(0.02, 1.0)).fill(Color::WHITE)));
-    let detail = [w.detail.clone(), w.left.clone()].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+            .child(el().h_full().w(72.0 * (w.progress as f32).clamp(0.0, 1.0)).fill(Color::WHITE)));
+    let detail = [w.up_next.then(|| "Up next".to_string()), w.detail.clone(), w.left.clone()].into_iter().flatten().collect::<Vec<_>>().join(" · ");
     let item = w.clone();
-    row().key(format!("kw-{i}")).w_full().h(WATCH_H).radius(12.0).px(8.0).gap(10.0).items_center().hover_fill(white(0.08)).cursor(Cursor::Pointer)
+    let open = row().key(format!("kw-{i}")).grow(1.0).shrink().h(WATCH_H).radius(12.0).px(8.0).gap(10.0).items_center().hover_fill(white(0.08)).cursor(Cursor::Pointer)
         .on_hover_change(hover(&w.card)).tv_follow(&w.card, None, "")
-        .help(if w.play.is_some() { "Resume" } else { "Open" })
-        .tv().on_press(move |s: &mut State, tx: &mut Tx| match item.play.clone() {
-            Some(p) => { let next = p.next.clone(); s.play(p, next); }
-            None => s.open_card(item.card.clone(), tx),
+        .help("Open title")
+        .tv().on_press(move |s: &mut State, tx: &mut Tx| {
+            if item.card.tmdb.is_none() {
+                if let Some(play) = item.play.clone() { s.play(play.clone(), play.next); return; }
+            }
+            s.open_card(item.card.clone(), tx);
         })
         .child(thumb)
         .child(col().grow(1.0).shrink().gap(2.0)
             .child(label(w.name.clone(), 13.0, 500.0, c(0xF2F2F2)).truncate())
-            .child(label(detail, 11.0, 400.0, white(0.55)).truncate()))
+            .child(label(detail, 11.0, 400.0, white(0.55)).truncate()));
+    let mut row = row().w_full().h(WATCH_H).items_center().child(open);
+    if let Some(play) = &w.play {
+        let play = play.clone();
+        row = row.child(el().key(format!("kw-play-{i}")).size(30.0, 30.0).radius(15.0).center()
+            .fill(white(0.10)).hover_fill(white(0.22)).cursor(Cursor::Pointer)
+            .help(if w.up_next { "Play next episode" } else { "Resume" }).tv()
+            .on_press(move |s: &mut State| s.play(play.clone(), play.next.clone()))
+            .child(icon(&icons::PLAY, 16.0).color(Color::WHITE)));
+    }
+    row
 }
 
 fn server_labels(state: &ServerState) -> (&str, String) {
@@ -1031,18 +1087,15 @@ fn library_page(s: &State, w: f32) -> El {
     let mut page = col().w_full().pt(header() + 8.0).pb(48.0).gap(14.0);
     if !s.watching.is_empty() {
         page = page.child(section_title("Continue watching").pl(page_start() + 16.0));
-        let cards: Vec<El> = s.watching.iter().enumerate().map(|(n, wt)| {
-            let mut card = wt.card.clone();
-            card.title = [Some(wt.name.clone()), wt.detail.clone()].into_iter().flatten().collect::<Vec<_>>().join("  ·  ");
-            card.backdrop = wt.art.clone().or(card.backdrop);
-            let item = wt.clone();
-            wide_card(s, &card, 300.0, format!("cw-{n}"), Some(wt.progress), None)
-                .tv().on_press(move |s: &mut State, tx: &mut Tx| match item.play.clone() {
-                    Some(p) => { let next = p.next.clone(); s.play(p, next); }
-                    None => s.open_card(item.card.clone(), tx),
-                })
-        }).collect();
+        let cards = s.watching.iter().enumerate().map(|(n, item)| watching_card(s, item, n, "continue")).collect();
         page = page.child(carousel(s, "continue".into(), cards));
+    }
+    if let Some(note) = &s.watching_note {
+        page = page.child(label(note.clone(), 13.0, 400.0, c(DIM)).pl(page_start() + 16.0));
+    }
+    if !lib.watchlist.is_empty() {
+        page = page.child(section_title("Watchlist").pl(page_start() + 16.0))
+            .child(carousel(s, "watchlist".into(), lib.watchlist.iter().enumerate().map(|(n, card)| watchlist_card(s, card, n)).collect()));
     }
     page = page.child(row().gap(16.0).items_center().pl(page_start() + 16.0).pt(10.0).child(section_title("Your library"))
         .child(row().gap(8.0).items_center()
@@ -1077,22 +1130,23 @@ fn title_page(s: &State, open: &crate::Open, w: f32, h: f32) -> El {
     let page = open.page.as_ref();
     let d = page.and_then(|p| p.details.as_ref());
     let eps = page.filter(|_| card.show).map(TitlePage::merged).unwrap_or_default();
-    let height = (h * 0.7).clamp(360.0, ((w * 9.0 / 16.0) * 0.85).max(360.0));
+    let height = (h * 0.75).clamp(460.0, ((w * 9.0 / 16.0) * 0.85).max(460.0));
     let backdrop = card.backdrop.as_deref().or(d.and_then(|d| d.backdrop.as_deref())).or(card.poster.as_deref());
     let logo = d.and_then(|d| d.logo.as_deref()).or(card.logo.as_deref());
     let width = (w - page_start() - 88.0).clamp(0.0, 620.0);
-    let compact = height < 450.0;
+    let compact = height < 520.0;
     let mut head = col().w(width).items_start()
         .child(title_art(s, logo, &card.title, width.min(460.0), if compact { 80.0 } else { 140.0 }));
     if let Some(t) = d.and_then(|d| d.tagline.as_deref()).filter(|t| !t.is_empty()) {
         head = head.child(label(t, 14.0, 500.0, c(0xD8D8D8)).w_full().truncate().pt(8.0));
     }
     head = head.child(title_badges(s, card, page, d).pt(10.0));
-    if let Some(o) = d.and_then(|d| d.overview.as_deref()).or(card.overview.as_deref()).filter(|o| !o.is_empty()) {
-        head = head.child(label(o, 14.0, 400.0, c(0xE2E2E2)).w_full().max_lines(if compact { 2 } else { 3 }).pt(12.0));
-    }
     if let Some(p) = page {
-        head = head.child(play_buttons(p, card, &eps, width.min(520.0)).pt(18.0));
+        head = head.child(play_buttons(s, p, card, &eps, width.min(560.0)).pt(18.0));
+        if let Some(note) = &s.watchlist_note { head = head.child(label(note.clone(), 12.0, 400.0, c(DIM))); }
+    }
+    if let Some(o) = d.and_then(|d| d.overview.as_deref()).or(card.overview.as_deref()).filter(|o| !o.is_empty()) {
+        head = head.child(label(o, 14.0, 400.0, c(0xE2E2E2)).w_full().max_lines(if compact { 2 } else { 4 }).pt(16.0));
     }
 
     let mut body = col().w_full().pb(60.0).gap(14.0)
@@ -1158,23 +1212,27 @@ fn title_badges(s: &State, card: &Card, page: Option<&TitlePage>, d: Option<&Det
         (!genres.is_empty()).then(|| genres[..genres.len().min(3)].join(", "))]
         .into_iter().flatten().filter(|f| !f.is_empty()).collect::<Vec<_>>().join("  ·  ");
     let mut out = col().w_full().gap(8.0).child(line.child(label(facts, 14.0, 500.0, c(0xEDEDED)).grow(1.0).shrink().max_lines(2)));
+    let mut ratings = row().items_center().gap(6.0);
     if let Some(score) = d.and_then(|d| d.tmdb_score).or(card.rating).or(info.rating).filter(|r| *r > 0.0) {
-        out = out.child(row().items_center().gap(6.0)
-            .child(el().px(4.0).radius(3.0).fill(c(0x01B4E4)).child(label("TMDB", 11.0, 900.0, Color::BLACK)))
-            .child(label(format!("{score:.1}"), 14.0, 600.0, Color::WHITE)));
+        ratings = ratings.child(el().px(4.0).radius(3.0).fill(c(0x01B4E4)).child(label("TMDB", 11.0, 900.0, Color::BLACK)))
+            .child(label(format!("{score:.1}"), 14.0, 600.0, Color::WHITE));
     }
-    out
+    if let Some(imdb) = d.and_then(|d| d.imdb.as_ref()).and_then(|id| s.imdb_scores.get(id)).and_then(|score| score.as_ref()) {
+        ratings = ratings.child(el().w(6.0)).child(el().px(4.0).radius(3.0).fill(c(0xF5C518)).child(label("IMDb", 11.0, 900.0, Color::BLACK)))
+            .child(label(imdb.clone(), 14.0, 600.0, Color::WHITE));
+    }
+    out.child(ratings)
 }
 
 fn playing(card: &Card, e: &Episode) -> Playing {
     Playing { url: e.url.clone(), media_key: e.media_key.clone(),
         title: if card.show { episode_title(e) } else { card.title.clone() }, subtitle: card.show.then(|| card.title.clone()),
-        intro: e.intro, credits: e.credits, start: e.position.as_ref().map(|p| p.p), next: vec![] }
+        intro: e.intro, credits: e.credits, start: e.position.as_ref().filter(|p| !p.finished()).map(|p| p.p), next: vec![] }
 }
 
 fn movie_copy(card: &Card, cp: &MovieCopy) -> Playing {
     Playing { url: cp.url.clone(), media_key: cp.media_key.clone(), title: card.title.clone(),
-        start: cp.position.as_ref().map(|p| p.p), ..Default::default() }
+        start: cp.position.as_ref().filter(|p| !p.finished()).map(|p| p.p), ..Default::default() }
 }
 
 fn episode_title(e: &Episode) -> String {
@@ -1188,18 +1246,21 @@ fn episode_title(e: &Episode) -> String {
 fn play_title(s: &mut State, item: &Playing, episode: Option<(i64, i64)>) {
     let Some(o) = s.open.last_mut() else { return };
     o.sources = None;
-    let next = match (episode, &o.page) {
+    let next = if !item.next.is_empty() { item.next.clone() } else { match (episode, &o.page) {
         (Some(key), Some(page)) => page.merged().into_iter()
             .skip_while(|(e, _)| (e.season, e.episode) != key).skip(1)
             .map(|(e, _)| playing(&o.card, &e)).collect(),
         _ => vec![],
-    };
+    }};
     s.play(item.clone(), next);
 }
 
 fn next_episode(eps: &[(Episode, usize)]) -> usize {
-    let at = eps.iter().rposition(|(e, _)| e.position.as_ref().is_some_and(|p| p.p > 0)).unwrap_or(0);
-    if eps.get(at).is_some_and(|(e, _)| watched(e)) && at + 1 < eps.len() { at + 1 } else { at }
+    let at = eps.iter().enumerate().filter(|(_, (e, _))| e.position.as_ref().is_some_and(|p| p.meaningful()))
+        .max_by_key(|(_, (e, _))| e.position.as_ref().map_or(0, |p| p.t)).map(|(i, _)| i).unwrap_or(0);
+    if eps.get(at).is_some_and(|(e, _)| watched(e)) {
+        (at + 1..eps.len()).find(|&i| !watched(&eps[i].0)).unwrap_or(at)
+    } else { at }
 }
 
 fn time_left(pos: &Position) -> Option<String> {
@@ -1209,18 +1270,46 @@ fn time_left(pos: &Position) -> Option<String> {
 }
 
 /// The show's button names the episode Play will start, so Sources counts copies of just that episode.
-fn play_buttons(page: &TitlePage, card: &Card, eps: &[(Episode, usize)], width: f32) -> El {
+fn watchlist_action(s: &State, card: &Card) -> El {
+    let saved = s.watchlisted(card);
+    let target = card.clone();
+    title_action("watchlist-toggle", if s.watchlist_pending { "Saving…" } else if saved { "On Watchlist" } else { "Watchlist" },
+        if saved { &icons::STAR_FILLED } else { &icons::STAR }, saved)
+        .on_press(move |s: &mut State| s.toggle_watchlist(target.clone()))
+}
+
+fn title_action(key: &str, text: &str, glyph: &'static rune::Icon, active: bool) -> El {
+    col().key(key.to_string()).w(78.0).gap(5.0).items_center().cursor(Cursor::Pointer)
+        .focusable(true).press_on_return().help(text.to_owned())
+        .child(glass(el().size(44.0, 44.0).radius(22.0).center(), 24.0, 0.5)
+            .fill(if active { white(0.27) } else { white(0.1) })
+            .border(1.0, white(0.23)).hover_fill(white(0.25))
+            .child(icon(glyph, 21.0).color(Color::WHITE)))
+        .child(label(text, 11.0, 500.0, c(0xE0E0E0)).truncate())
+}
+
+fn play_buttons(s: &State, page: &TitlePage, card: &Card, eps: &[(Episode, usize)], width: f32) -> El {
     let count = page.own.len() + page.copies.len();
-    let (item, pos, episode, count) = if let Some((e, copies)) = eps.get(next_episode(eps)) {
+    let choice = page.continuation.as_ref().or(page.recommended.as_ref());
+    let selected = choice.and_then(|c| c.season.zip(c.episode))
+        .and_then(|key| eps.iter().position(|(e, _)| (e.season, e.episode) == key)).unwrap_or_else(|| next_episode(eps));
+    let (item, pos, episode, count) = if let Some((e, copies)) = eps.get(selected) {
         (playing(card, e), e.position.as_ref(), Some((e.season, e.episode)), *copies)
+    } else if let Some(e) = page.own.iter().find(|e| choice.is_some_and(|c| c.key == e.media_key)) {
+        (playing(card, e), e.position.as_ref(), None, count)
+    } else if let Some(cp) = page.copies.iter().find(|cp| choice.is_some_and(|c| c.key == cp.media_key)) {
+        (movie_copy(card, cp), cp.position.as_ref(), None, count)
     } else if let Some(e) = page.own.first() {
         (playing(card, e), e.position.as_ref(), None, count)
     } else if let Some(cp) = page.copies.first() {
         (movie_copy(card, cp), cp.position.as_ref(), None, count)
     } else {
-        return label("Not in your library or on your server", 14.0, 500.0, c(DIM));
+        let mut actions = col().gap(10.0).child(label("Not in your library or on your server", 14.0, 500.0, c(DIM)));
+        if card.tmdb.is_some() { actions = actions.child(watchlist_action(s, card)); }
+        return actions;
     };
-    let resume = pos.filter(|p| p.p > 5_000);
+    let item = choice.and_then(|c| c.play.clone()).unwrap_or(item);
+    let resume = pos.filter(|p| !p.finished() && p.p > 5_000 && item.start.is_some_and(|start| start > 5_000));
     let caption = match episode {
         Some((season, number)) => format!("{} S{season} · E{number}", if resume.is_some() { "Resume" } else { "Play" }),
         None => match resume {
@@ -1231,9 +1320,8 @@ fn play_buttons(page: &TitlePage, card: &Card, eps: &[(Episode, usize)], width: 
     #[cfg(engine)]
     let cast = jasktv_core::CastItem::from_key(&item.media_key, &item.title, item.start.unwrap_or(0), pos.map_or(0, |p| p.d))
         .filter(|_| net::embedded());
-    let play_width = (width - 150.0 - 8.0).max(0.0);
-    #[cfg(engine)]
-    let play_width = if cast.is_some() { (play_width - 96.0).max(0.0) } else { play_width };
+    let source_width = (width * 0.35).clamp(105.0, 150.0);
+    let play_width = (width - source_width - 8.0).max(0.0);
     let mut play = row().key("play").w(play_width).h(48.0).px(12.0).gap(4.0).radius(24.0).center()
         .fill(white(0.20)).hover_fill(white(0.34)).focus_ring(2.0, 2.0, Color::WHITE).cursor(Cursor::Pointer)
         .focusable(true).press_on_return().on_press(move |s: &mut State| play_title(s, &item, episode))
@@ -1244,22 +1332,21 @@ fn play_buttons(page: &TitlePage, card: &Card, eps: &[(Episode, usize)], width: 
         play = play.child(el().pin(Some(22.0), None, None, Some(6.0)).w(track).h(3.0).radius(2.0).fill(black(0.15))
             .child(el().h_full().w(track * (p.p as f32 / p.d as f32).clamp(0.0, 1.0)).radius(2.0).fill(black(0.7))));
     }
-    let sources = glass(row().key("sources").w(150.0).h(48.0).px(14.0).radius(24.0).center(), 28.0, 0.55)
+    let sources = glass(row().key("sources").w(source_width).h(48.0).px(8.0).gap(5.0).radius(24.0).center(), 28.0, 0.55)
         .gradient(white(0.14), black(0.28)).border_gradient(1.0, white(0.38), white(0.12))
-        .hover(white(0.12)).focus_ring(2.0, 2.0, Color::WHITE).cursor(Cursor::Pointer).focusable(true).press_on_return()
-        .tv().on_press(move |s: &mut State| s.show_sources(episode))
-        .child(icon(&icons::LAYERS, 18.0).color(c(0xF0F0F0)))
-        .child(label("Sources", 14.0, 500.0, Color::WHITE).pl(6.0))
-        .child(label(format!(" · {count}"), 14.0, 500.0, c(0xCFCFCF)));
-    let buttons = row().w(width).gap(8.0).items_center().child(play).child(sources);
+        .hover(white(0.12)).focus_ring(2.0, 2.0, Color::WHITE).cursor(Cursor::Pointer)
+        .focusable(true).press_on_return().on_press(move |s: &mut State| s.show_sources(episode))
+        .child(icon(&icons::LAYERS, 18.0).color(Color::WHITE))
+        .child(label(if card.show { "Sources".to_string() } else { format!("Sources · {count}") }, 14.0, 500.0, Color::WHITE).truncate());
+    let mut secondary = row().gap(12.0).items_center();
+    if card.tmdb.is_some() { secondary = secondary.child(watchlist_action(s, card)); }
     #[cfg(engine)]
     if let Some(item) = cast {
-        return buttons.child(el().key("play-on").w(88.0).h(48.0).radius(24.0).center().fill(white(0.14))
-            .hover_fill(white(0.24)).cursor(Cursor::Pointer).focusable(true).press_on_return()
-            .tv().on_press(move |s: &mut State| crate::devices::show(s, Some(item.clone())))
-            .child(label("Play on",14.0,600.0,Color::WHITE)));
+        secondary = secondary.child(title_action("play-on", "Play on", &icons::CAST, false)
+            .on_press(move |s: &mut State| crate::devices::show(s, Some(item.clone()))));
     }
-    buttons
+    col().w(width).gap(12.0).child(row().w(width).gap(8.0).items_center().child(play).child(sources)).child(secondary)
+
 }
 
 fn season_name(n: i64) -> String { if n == 0 { "Specials".into() } else { format!("Season {n}") } }
@@ -1429,6 +1516,7 @@ fn sources_sheet(s: &State, card: &Card, page: &TitlePage, sheet: crate::Sources
             }
             let want = filters[s.source_filter as usize % 4].2;
             let shown: Vec<&Source> = all.iter().filter(|x| want == "all" || x.origin == want).collect();
+            let explicit_recommendation = all.iter().any(|x| x.recommended);
             let first_watch = all.iter().position(|x| x.origin != "torrent");
             if shown.is_empty() {
                 body = body.child(label(if searching && want == "torrent" { "Searching Prowlarr…" } else { "Nothing here." }, 14.0, 400.0, c(DIM)).px(12.0).py(16.0));
@@ -1441,7 +1529,7 @@ fn sources_sheet(s: &State, card: &Card, page: &TitlePage, sheet: crate::Sources
                     body = body.child(label(group.to_uppercase(), 11.0, 700.0, c(0x8E8E8E)).px(12.0).pt(12.0).pb(4.0));
                 }
                 let i = all.iter().position(|x| x.key == src.key).unwrap_or(0);
-                body = body.child(source_line(s, card, src, Some(i) == first_watch, sheet.episode));
+                body = body.child(source_line(s, card, src, src.recommended || (!explicit_recommendation && Some(i) == first_watch), sheet.episode));
             }
             if searching && want == "all" {
                 body = body.child(label("Searching Prowlarr for torrents…", 12.0, 500.0, c(0x7A7A7A)).px(12.0).pt(12.0));
@@ -1473,23 +1561,30 @@ fn sources_sheet(s: &State, card: &Card, page: &TitlePage, sheet: crate::Sources
 
 /// One copy: a quality badge; what it is and where from; what the file is; Play, and Save to server.
 fn source_line(s: &State, card: &Card, src: &Source, recommended: bool, episode: Option<(i64, i64)>) -> El {
-    // The probe's picture size when the name didn't say.
-    let probed = src.probe.as_ref().or_else(|| s.probes.get(&src.key).and_then(|p| p.as_ref())).and_then(|p| p.width);
-    let res = if src.res > 0 { src.res } else { match probed { Some(w) if w >= 3800 => 4, Some(w) if w >= 1900 => 3, Some(w) if w >= 1260 => 2, Some(_) => 1, None => 0 } };
-    let badge = match res { 4 => "4K", 3 => "1080p", 2 => "720p", 1 => "SD", _ => "" };
-    let res_badge = el().w(54.0).h(26.0).radius(6.0).center().border(1.0, white(if res >= 3 { 0.7 } else { 0.3 }))
-        .child(label(if badge.is_empty() { "—" } else { badge }, 11.0, 700.0, Color::WHITE));
+    let probe = src.probe.clone().or_else(|| s.probes.get(&src.key).cloned().flatten());
+    let measured = probe.as_ref().and_then(|p| p.width.map(|w| match w {
+        w if w >= 7500 => 4320, w if w >= 3700 => 2160, w if w >= 2450 => 1440,
+        w if w >= 1850 => 1080, w if w >= 1200 => 720, _ => p.height.unwrap_or(480),
+    }));
+    let height = measured.unwrap_or_else(|| if src.resolution > 0 { src.resolution } else {
+        match src.res { 4 => 2160, 3 => 1080, 2 => 720, 1 => 480, _ => 0 }
+    });
+    let badge = match height { 4320 => "8K".into(), 2160 => "4K".into(), 0 => "—".into(), p => format!("{p}p") };
+    let res_badge = el().w(58.0).h(26.0).radius(6.0).center().border(1.0, white(if measured.is_some() || src.verified { 0.7 } else { 0.3 }))
+        .help(if probe.as_ref().is_some_and(|p| p.metadata_origin.as_deref() == Some("provider")) { "Provider stream metadata" }
+            else if measured.is_some() || src.verified { "Verified stream resolution" } else { "Resolution inferred from the source name" })
+        .child(label(badge, 11.0, 700.0, Color::WHITE));
     let mut name = row().gap(8.0).items_center().child(label(&src.version, 15.0, 600.0, Color::WHITE).truncate().shrink());
     if recommended {
         name = name.child(el().h(20.0).px(8.0).radius(10.0).center().fill(white(0.9)).child(label("Recommended", 10.0, 700.0, Color::BLACK)));
     }
     if src.pack { name = name.child(el().h(20.0).px(8.0).radius(10.0).center().fill(white(0.12)).child(label("Season pack", 10.0, 700.0, Color::WHITE))); }
     // What the file is: the probe when the server has read it; else what its name says, and its size.
-    let probe = src.probe.clone().or_else(|| s.probes.get(&src.key).cloned().flatten());
     let tech = match &probe {
-        Some(p) => p.line(),
+        Some(p) => if p.metadata_origin.as_deref() == Some("provider") { format!("{} · Provider metadata", p.line()) } else { p.line() },
         None => {
             let mut bits: Vec<String> = src.file.as_deref().map(name_tech).unwrap_or_default().into_iter().map(String::from).collect();
+            if height > 0 { bits.push("Inferred".into()); }
             if let Some(b) = src.size { bits.push(bytes_text(b)); }
             if s.probes.get(&src.key).is_some_and(|p| p.is_none()) { bits.push("reading the file…".into()); }
             bits.join(" · ")
@@ -1501,8 +1596,16 @@ fn source_line(s: &State, card: &Card, src: &Source, recommended: bool, episode:
     let words = col().grow(1.0).shrink().gap(3.0).child(name)
         .child(label(tech, 13.0, 500.0, c(0xDADADA)).truncate())
         .child(label(origin.join(" · "), 12.0, 500.0, c(0x8E8E8E)).truncate());
-    let item = Playing { url: String::new(), media_key: src.key.clone(), title: card.title.clone(),
-        start: src.position.as_ref().map(|p| p.p), ..Default::default() };
+    let previous = s.open.last().and_then(|o| o.page.as_ref()).and_then(|p| p.continuation.as_ref())
+        .filter(|w| episode == w.season.zip(w.episode)).and_then(|w| w.play.as_ref());
+    let title = if let Some((season, number)) = episode {
+        format!("S{season} E{number}")
+    } else { card.title.clone() };
+    let item = Playing { url: String::new(), media_key: src.key.clone(), title,
+        subtitle: card.show.then(|| card.title.clone()),
+        start: src.position.as_ref().filter(|p| !p.finished()).map(|p| p.p)
+            .or_else(|| previous.and_then(|p| p.start)).filter(|at| probe.as_ref().is_none_or(|p| *at < (p.duration * 1000.0) as i64)),
+        ..Default::default() };
     let file = src.file.clone().unwrap_or_default();
     let mut line = row().key(format!("source-{}", src.key)).w_full().min_h(62.0).px(12.0).py(10.0).gap(14.0)
         .radius(12.0).items_center().fill(white(if recommended { 0.08 } else { 0.0 })).hover(white(0.06))
@@ -1654,7 +1757,10 @@ fn player(s: &State, p: &Play, w: f32, h: f32) -> El {
     }
     if let Some(e) = &p.error {
         root = root.child(col().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center().gap(10.0)
-            .child(label(e.clone(), 15.0, 500.0, white(0.85)).wrap().max_w(640.0)));
+            .child(label(e.clone(), 15.0, 500.0, white(0.85)).wrap().max_w(640.0))
+            .child(el().key("retry-playback").h(40.0).px(20.0).radius(20.0).center().fill(white(0.15))
+                .hover_fill(white(0.25)).cursor(Cursor::Pointer).tv().on_press(|s: &mut State| s.retry_playback())
+                .child(label("Retry playback", 14.0, 600.0, Color::WHITE))));
     } else if p.loading() {
         // A ring turning, bright at one end and fading round to nothing, as the Android player's spinner.
         let turn = (s.clock as f32 * 1.4).fract() * std::f32::consts::TAU;
@@ -1664,8 +1770,9 @@ fn player(s: &State, p: &Play, w: f32, h: f32) -> El {
     // Skip intro / Skip credits / Next episode, where the server found them.
     let in_range = |r: Option<[f64; 2]>| r.filter(|r| t >= r[0] && t < r[1] - 1.0);
     let skip = if let Some(r) = in_range(p.item.intro) { Some(("Skip intro".to_string(), Some(r[1]))) }
-        else if let Some(r) = in_range(p.item.credits) { Some((if p.queue.is_empty() { "Skip credits".to_string() } else { "Next episode".to_string() }, if p.queue.is_empty() { Some(r[1]) } else { None })) }
-        else if !p.queue.is_empty() && dur > 0.0 && dur - t < 30.0 { Some(("Next episode".to_string(), None)) } else { None };
+        else if p.in_credits(t) && (p.item.credits.is_some() || !p.queue.is_empty() || p.item.subtitle.is_some()) {
+            Some((if p.queue.is_empty() { "Skip credits".to_string() } else { "Next episode".to_string() }, None))
+        } else { None };
     #[cfg(engine)]
     if let Some(cue) = p.video.as_ref().and_then(|v| v.subtitle_at(t)) {
         let bottom = if shown { 132.0 } else { 40.0 } + if skip.is_some() { 56.0 } else { 0.0 };
@@ -1677,7 +1784,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32) -> El {
     if let Some((label_, to)) = skip {
         root = root.child(row().key("skip").pin(None, None, Some(28.0), Some(if shown { 120.0 } else { 40.0 })).h(46.0).px(22.0).radius(23.0).items_center().gap(8.0)
             .fill(white(0.92)).cursor(Cursor::Pointer).hover_fill(Color::WHITE)
-            .tv().on_press(move |s: &mut State, tx: &mut Tx| match to { Some(at) => s.seek_to(at), None => s.next(tx) })
+            .tv().on_press(move |s: &mut State, tx: &mut Tx| match to { Some(at) => s.seek_to(at), None => s.finish_credits(tx) })
             .child(icon(&icons::NEXT, 16.0).color(Color::BLACK)).child(label(label_, 15.0, 600.0, Color::BLACK)));
     }
     if !shown { return root; }
@@ -1915,7 +2022,12 @@ fn stats_panel(v: &dyn crate::backend::Backend, p: &Play, t: f64, fullscreen: bo
         }, 12.0, 500.0, white(0.55)));
     let mut rows = v.facts(st.last.fps);
     rows.push(("Buffer", format!("{ahead:.1} s ahead")));
-    if st.download > 0.0 { rows.push(("Download", format!("{} Mb/s", mbps(st.download)))); }
+    if st.last.cache_size > 0 {
+        rows.push(("Disk cache", format!("{} of {}", bytes_text(st.last.cached_bytes as f64), bytes_text(st.last.cache_size as f64))));
+    }
+    if st.download > 0.0 {
+        rows.push((if st.last.network_bytes.is_some() { "Download" } else { "Read rate" }, format!("{} Mb/s", mbps(st.download))));
+    }
     if st.last.shown > 0 { rows.push(("Dropped frames", format!("{} of {}", st.last.dropped, st.last.shown + st.last.dropped))); }
     let rate = v.speed();
     if rate != 1.0 { rows.push(("Speed", format!("{rate}×"))); }
@@ -2007,12 +2119,18 @@ fn settings_page(s: &State, w: f32) -> El {
             setting("Reduce motion", Some("Pages and panels change without sliding"),
                 toggle("reduce-motion", p.reduce_motion, |s, tx| s.set_prefs(|p| p.reduce_motion = !p.reduce_motion, tx))),
         ]))
+        .child(section("Account", account_rows(s)))
+        .child(section("Playlists", playlist_rows(s)))
         .child(section("Server", vec![
             setting(server_name, Some(&server_detail), button("refresh-server", "Refresh", |s, _| { if s.server_due.is_finite() { s.check_servers(); } })),
             setting("TMDB matching", matching.as_deref(), button("refresh-matching", "Refresh", |s, _| s.load_matching())),
             setting("Core", Some(&net::base()), button("open-dashboard", "Open dashboard", |_, tx| { let _ = tx.open_url(&net::url("/")); })),
         ]))
         .child(section("Playback", vec![
+            setting("Preferred source resolution", Some("Match display chooses the best available version at or below your screen resolution"),
+                segmented("source-height", &["Display", "Highest", "720p", "1080p", "1440p", "4K"],
+                    [0, 1, 720, 1080, 1440, 2160].iter().position(|h| *h == p.source_height).unwrap_or(0),
+                    |s, i, tx| s.set_source_height([0, 1, 720, 1080, 1440, 2160][i], tx))),
             #[cfg(engine)]
             setting("Play next episode automatically", None,
                 toggle("autoplay", p.autoplay, |s, tx| s.set_prefs(|p| p.autoplay = !p.autoplay, tx))),
@@ -2034,6 +2152,93 @@ fn settings_page(s: &State, w: f32) -> El {
         .child(section("About", vec![
             setting("jaskTV for Windows and the web", Some(concat!("Version ", env!("CARGO_PKG_VERSION"), " · built with Rune")), el()),
         ]))
+}
+
+/// Settings > Account: whether syncing is on, the TMDB key libraries need, and a hand-entered server.
+fn account_rows(s: &State) -> Vec<El> {
+    let mut rows = Vec::new();
+    if s.in_account() {
+        rows.push(setting("Account", Some("Signed in — playlists, settings and watch state sync to your other devices."), button("sign-out", "Sign out", |s, _tx| s.sign_out())));
+    } else {
+        rows.push(setting("Account", Some("Not signed in. Signing in is optional — everything here works without it, and syncs once you do."), button("open-sign-in", "Sign in", |s, _tx| s.open_sign_in())));
+    }
+    if let Some(n) = &s.account_note {
+        rows.push(el().px(18.0).pb(10.0).child(label(n.clone(), 12.5, 400.0, c(DIM))));
+    }
+    rows.push(setting("TMDB API key", Some("Free from themoviedb.org → Settings → API. Without a key, libraries stay blank."), el()));
+    rows.push(el().px(18.0).pb(8.0).child(row().gap(10.0).items_center()
+        .child(text_field(&s.tmdb_key_edit, "tmdb-key", "Paste your TMDB key", |s| &mut s.tmdb_key_edit))
+        .child(button("save-tmdb", "Save", |s, _tx| s.save_tmdb_key()))));
+    if let Some(h) = &s.tmdb_hint {
+        rows.push(el().px(18.0).pb(12.0).child(label(format!("Core holds a key ({h})"), 12.5, 400.0, c(DIM))));
+    }
+    rows.push(setting("Your server", Some("Point this app at a jaskTV server by address instead of the built-in core. Blank: the built-in core."), el()));
+    rows.push(el().px(18.0).pb(8.0).child(col().gap(8.0)
+        .child(text_field(&s.server_addr_edit, "server-addr", "https://192.168.1.20:7000", |s| &mut s.server_addr_edit))
+        .child(text_field(&s.server_secret_edit, "server-secret", "Access secret (if it has one)", |s| &mut s.server_secret_edit))));
+    rows.push(el().px(18.0).pb(12.0).child(row().gap(10.0)
+        .child(button("set-server", "Use this server", |s, _tx| s.set_manual_server(s.server_addr_edit.text.clone(), s.server_secret_edit.text.clone())))
+        .child(button("clear-server", "Use built-in core", |s, _tx| s.set_manual_server(String::new(), String::new())))));
+    rows
+}
+
+/// Settings > Playlists: what core holds, and the add form (the welcome's playlist path lands here).
+fn playlist_rows(s: &State) -> Vec<El> {
+    let mut rows = vec![setting("Playlists", Some("Xtream, M3U and Stalker playlists. They sync to your account when you sign in; until then they live on this device's server."), el())];
+    match &s.playlists {
+        None => rows.push(el().px(18.0).py(8.0).child(label("Loading…", 13.0, 400.0, c(DIM)))),
+        Some(list) if list.is_empty() => rows.push(el().px(18.0).py(8.0).child(label("No playlists yet — add one below.", 13.0, 400.0, c(DIM)))),
+        Some(list) => for p in list { rows.push(playlist_row(p)); },
+    }
+    if let Some(n) = &s.playlist_note {
+        rows.push(el().px(18.0).pt(6.0).child(label(n.clone(), 12.5, 400.0, c(DIM))));
+    }
+    if s.adding_playlist {
+        rows.extend(add_playlist_form(s));
+    } else {
+        rows.push(el().px(18.0).py(12.0).child(button("add-playlist-open", "Add a playlist", |s, _tx| s.adding_playlist = true)));
+    }
+    rows
+}
+
+fn playlist_row(p: &model::PlaylistRow) -> El {
+    let kind = match p.kind.as_str() { "XTREAM" => "Xtream", "M3U" => "M3U playlist", "STALKER" => "Stalker", other => other };
+    let host = p.url.split("://").nth(1).and_then(|r| r.split('/').next()).unwrap_or(&p.url);
+    let detail = if !p.username.is_empty() { format!("{}@{host}", p.username) }
+        else if !p.mac_address.is_empty() { p.mac_address.clone() } else { host.to_string() };
+    let name = if p.name.is_empty() { detail.clone() } else { p.name.clone() };
+    let (uid, on) = (p.uid.clone(), p.enabled);
+    el().px(18.0).py(10.0).child(row().gap(12.0).items_center()
+        .child(col().grow(1.0).gap(2.0)
+            .child(label(name, 14.0, 600.0, c(WHITE)))
+            .child(label(format!("{kind} · {detail}"), 12.5, 400.0, c(DIM))))
+        .child(el().key(format!("pl-toggle-{uid}")).w(44.0).h(24.0).radius(12.0).cursor(Cursor::Pointer).tv()
+            .fill(if on { white(0.9) } else { white(0.14) }).border(1.0, white(0.12))
+            .on_press(move |s: &mut State, _tx: &mut Tx| s.set_playlist_enabled(uid.clone(), !on))
+            .child(el().size(20.0, 20.0).radius(10.0).absolute(if on { 21.0 } else { 3.0 }, 3.0).fill(if on { c(0x111111) } else { c(WHITE) })))
+        .child(el().key(format!("pl-remove-{uid}")).h(32.0).px(12.0).radius(16.0).center().cursor(Cursor::Pointer).tv()
+            .on_press(move |s: &mut State, _tx: &mut Tx| s.remove_playlist(uid.clone()))
+            .child(label("Remove", 13.0, 600.0, c(DIM)))))
+}
+
+fn add_playlist_form(s: &State) -> Vec<El> {
+    let url_hint = match s.pl_kind { 1 => "https://example.com/list.m3u", 2 => "http://portal.example:8080", _ => "http://provider.example:8000" };
+    let mut fields = col().gap(8.0)
+        .child(text_field(&s.pl_name, "pl-name", "Name (optional)", |s| &mut s.pl_name))
+        .child(text_field(&s.pl_url, "pl-url", url_hint, |s| &mut s.pl_url));
+    fields = match s.pl_kind {
+        2 => fields.child(text_field(&s.pl_mac, "pl-mac", "MAC address (AA:BB:CC:DD:EE:FF)", |s| &mut s.pl_mac)),
+        1 => fields,
+        _ => fields.child(text_field(&s.pl_user, "pl-user", "Xtream username", |s| &mut s.pl_user))
+            .child(text_field(&s.pl_pass, "pl-pass", "Xtream password", |s| &mut s.pl_pass)),
+    };
+    vec![
+        setting("Kind", None, segmented("pl-kind", &["Xtream", "M3U", "Stalker"], s.pl_kind as usize, |s, i, tx| { s.pl_kind = i as u8; s.stir(tx); })),
+        el().px(18.0).pt(4.0).child(fields),
+        el().px(18.0).py(12.0).child(row().gap(10.0)
+            .child(button("add-playlist", "Add playlist", |s, _tx| s.add_playlist()))
+            .child(button("cancel-playlist", "Cancel", |s, _tx| s.adding_playlist = false))),
+    ]
 }
 
 fn section(title: &str, rows: Vec<El>) -> El {
@@ -2074,6 +2279,34 @@ fn button(key: &'static str, text_: &str, press: fn(&mut State, &mut Tx)) -> El 
     el().key(key).h(32.0).px(14.0).radius(16.0).center().cursor(Cursor::Pointer).fill(white(0.12)).hover_fill(white(0.2)).border(1.0, white(0.12))
         .tv().on_press(move |s: &mut State, tx: &mut Tx| press(s, tx))
         .child(label(text_, 13.0, 600.0, Color::WHITE))
+}
+
+/// One text field, as the sign-in page's fields are drawn.
+fn text_field(edit: &TextEdit, key: &'static str, hint: &str, pick: fn(&mut State) -> &mut TextEdit) -> El {
+    el().h(40.0).px(14.0).radius(12.0).fill(white(0.06)).border(1.0, white(0.12)).cursor(Cursor::Text).grow(1.0)
+        .child(text_input(edit, TextStyle::new(14.0, 400.0)).key(key).label(hint)
+            .placeholder(hint, c(0x8A8A8A)).color(c(WHITE)).grow(1.0).shrink().on_edit(pick))
+}
+
+/// The one-time first-open choice. Every path sets Prefs::welcomed, so this never comes back;
+/// the same choices stay reachable in Settings.
+fn welcome_page(s: &State, w: f32, _h: f32) -> El {
+    let choice = |key: &'static str, title: &'static str, why: &'static str, press: fn(&mut State, &mut Tx)| {
+        el().key(key).w_full().h(64.0).px(18.0).radius(14.0).fill(white(0.08)).border(1.0, white(0.14))
+            .cursor(Cursor::Pointer).tv().on_press(move |s: &mut State, tx: &mut Tx| press(s, tx))
+            .child(col().w_full().gap(2.0)
+                .child(label(title, 16.0, 600.0, c(WHITE)))
+                .child(label(why, 12.5, 400.0, c(DIM))))
+    };
+    col().key("welcome").w_full().h_full().items_center().justify_center().fill(c(CANVAS))
+        .child(col().w(w.min(440.0)).px(24.0).gap(12.0)
+            .child(label("Welcome to jaskTV", 28.0, 600.0, c(WHITE)))
+            .child(label("Watch from your own playlists and files. Signing in is optional — it only turns syncing on, so your playlists, settings and watch state follow you to your other devices.", 13.5, 400.0, c(DIM)))
+            .child(choice("welcome-signin", "Sign in", "Sync everything to your other devices", |s, _tx| s.open_sign_in()))
+            .child(choice("welcome-playlist", "Add a playlist", "Xtream, M3U or Stalker — nothing to sign up for", |s, tx| { s.mark_welcomed(); s.adding_playlist = true; s.select(Dest::Settings, tx); }))
+            .child(choice("welcome-server", "Use a server near you", "A jaskTV server on this network, by address", |s, tx| { s.mark_welcomed(); s.select(Dest::Settings, tx); }))
+            .child(choice("welcome-skip", "Not now", "Browse whatever is here; set up later in Settings", |s, tx| { s.mark_welcomed(); s.stir(tx); }))
+            .child(label("You'll also need a free TMDB API key (themoviedb.org → Settings → API) — without it, libraries stay blank. Add it in Settings > Account any time.", 12.0, 400.0, c(DIM))))
 }
 
 // ---- Sign in ---------------------------------------------------------------------------------------------------

@@ -115,6 +115,9 @@ macro_rules! engine {
 
 engine! {
     jp_open(url: *const c_char, at: f64, device: *mut c_void, cancel: extern "C" fn(*mut c_void) -> c_int, token: *mut c_void, info: *mut JpInfo, err: *mut c_char, errlen: c_int) -> *mut c_void;
+    jp_open_cached(url: *const c_char, at: f64, device: *mut c_void, cancel: extern "C" fn(*mut c_void) -> c_int, token: *mut c_void, info: *mut JpInfo, err: *mut c_char, errlen: c_int, hooks: *const crate::disk_cache::CacheHooks) -> *mut c_void;
+    jp_set_paused(j: *mut c_void, paused: c_int);
+    jp_cache_stats(j: *mut c_void, network: *mut i64, cached: *mut i64, size: *mut i64);
     jp_next_video(j: *mut c_void, out: *mut JpVideo, ms: c_int) -> c_int;
     jp_release_video(frame: *mut c_void);
     jp_copy_planes(frame: *mut c_void, y: *mut u8, uv: *mut u8, width: c_int, height: c_int, wide: c_int) -> c_int;
@@ -128,6 +131,7 @@ engine! {
     jp_tracks(j: *mut c_void, out: *mut JpTrack, max: c_int) -> c_int;
     jp_close(j: *mut c_void);
     jp_set_speed(j: *mut c_void, speed: f64);
+    jp_chapter(j: *mut c_void, index: c_int, start: *mut f64, end: *mut f64, title: *mut c_char, max: c_int) -> c_int;
     jp_stats(j: *mut c_void, bytes: *mut i64, read_to: *mut f64, fps: *mut f64);
     jp_ffmpeg_version() -> *const c_char;
     jp_local_minutes(seconds: c_int) -> c_int;
@@ -209,12 +213,16 @@ struct Shared {
     waker: Option<Waker>,
     info: JpInfo,
     tracks: Arc<[Track]>,
+    skips: (Option<[f64; 2]>, Option<[f64; 2]>),
     /// Pictures shown, and pictures dropped for arriving late.
     shown_frames: std::sync::atomic::AtomicU64,
+    last_picture: std::sync::atomic::AtomicU64,
     dropped_frames: std::sync::atomic::AtomicU64,
     opened: Instant,
     // Fields drop after Shared::drop has joined the demuxer and closed AVIO.
     _stream: StreamLease,
+    // Callback storage outlives the demux thread, which jp_close joins in Shared::drop.
+    _cache: Option<Box<crate::disk_cache::DiskCache>>,
 }
 
 // SAFETY: each decoder has one worker (pictures: the decoding thread). jp_seek synchronizes with them via the C queue
@@ -326,6 +334,10 @@ impl Video {
     }
 
     pub fn time(&self) -> f64 { self.get().map(|s| s.time()).unwrap_or(self.start) }
+    pub fn checkpoint(&self) -> f64 {
+        self.get().map(|s| f64::from_bits(s.last_picture.load(Ordering::Relaxed))).unwrap_or(self.start)
+    }
+
     pub fn duration(&self) -> f64 { self.get().map(|s| s.info.duration).unwrap_or(0.0) }
     pub fn ended(&self) -> bool { self.get().is_some_and(|s| s.clock.lock().unwrap().ended) }
     pub fn playing(&self) -> bool { self.get().is_some_and(|s| !s.clock.lock().unwrap().paused) }
@@ -342,6 +354,7 @@ impl Video {
         let mut c = s.clock.lock().unwrap();
         if c.paused != play { return; }
         c.paused = !play;
+        unsafe { jp_set_paused(s.j, (!play) as c_int) };
         if let Some(a) = &s.audio {
             if play && c.shown == Some(c.serial) { a.play(); } else { a.pause(); }
         }
@@ -372,7 +385,10 @@ impl Video {
         let s = self.get()?;
         let (mut bytes, mut read_to, mut fps) = (0i64, 0.0, 0.0);
         unsafe { jp_stats(s.j, &mut bytes, &mut read_to, &mut fps) };
-        Some(Reading { bytes, read_to, fps, shown: s.shown_frames.load(Ordering::Relaxed), dropped: s.dropped_frames.load(Ordering::Relaxed) })
+        let (mut network, mut cached, mut size) = (-1i64, 0i64, 0i64);
+        unsafe { jp_cache_stats(s.j, &mut network, &mut cached, &mut size) };
+        Some(Reading { bytes, read_to, fps, shown: s.shown_frames.load(Ordering::Relaxed), dropped: s.dropped_frames.load(Ordering::Relaxed),
+            network_bytes: (network >= 0).then_some(network), cached_bytes: cached, cache_size: size })
     }
 
     /// What is playing: (name, value) rows.
@@ -531,7 +547,18 @@ fn start_playing(url: &str, start: f64, surface: NativeSurface, waker: Option<Wa
     let t0 = Instant::now();
     let stream = StreamLease::acquire();
     if quit.load(Ordering::Acquire) { return Err("closed".into()); }
-    let url = resolve(url);
+    // Cache only finite movie/episode streams; live and HLS retain their normal demux path.
+    let media_key = url.split_once("k=").map(|(_, key)| key.split('&').next().unwrap_or(""));
+    let vod = media_key.is_some_and(|key| key.starts_with("movie%7C") || key.starts_with("ep%7C") ||
+        key.starts_with("own%3A") || key.starts_with("tor%3A"));
+    let resolved = resolve(url);
+    let cacheable = vod && (resolved.starts_with("http://") || resolved.starts_with("https://"))
+        && !resolved.split('?').next().unwrap_or("").to_ascii_lowercase().ends_with(".m3u8");
+    let mut cache = if cacheable {
+        std::env::var_os("APPDATA").map(std::path::PathBuf::from)
+            .and_then(|dir| crate::disk_cache::DiskCache::open(dir.join("jaskTV").join("video-cache"), media_key.unwrap_or(&resolved)))
+    } else { None };
+    let url = resolved;
     if quit.load(Ordering::Acquire) { return Err("closed".into()); }
     log(t0, "found the file");
     let (device, context) = device()?;
@@ -543,11 +570,25 @@ fn start_playing(url: &str, start: f64, surface: NativeSurface, waker: Option<Wa
     let mut info = JpInfo::default();
     let mut err = [0 as c_char; 256];
     // SAFETY: valid pointers for the call; FFmpeg takes its own reference to the device.
-    let j = unsafe { jp_open(c_url.as_ptr(), start, device.as_raw(), cancelled, Arc::as_ptr(&quit).cast_mut().cast(), &mut info, err.as_mut_ptr(), 256) };
+    let j = unsafe {
+        if let Some(cache) = &mut cache {
+            let hooks = cache.hooks();
+            jp_open_cached(c_url.as_ptr(), start, device.as_raw(), cancelled, Arc::as_ptr(&quit).cast_mut().cast(), &mut info, err.as_mut_ptr(), 256, &hooks)
+        } else {
+            jp_open(c_url.as_ptr(), start, device.as_raw(), cancelled, Arc::as_ptr(&quit).cast_mut().cast(), &mut info, err.as_mut_ptr(), 256)
+        }
+    };
     if j.is_null() { return Err(text(&err)); }
     log(t0, "FFmpeg opened it");
     // Choose before starting the demuxer so the first packets already match, without another seek.
     let tracks = read_tracks(j);
+    let mut chapters = Vec::new();
+    for index in 0..512 {
+        let (mut start, mut end, mut title) = (0.0, 0.0, [0 as c_char; 256]);
+        if unsafe { jp_chapter(j, index, &mut start, &mut end, title.as_mut_ptr(), 256) } == 0 { break; }
+        chapters.push((start, end, text(&title)));
+    }
+    let skips = jasktv_core::chapter_skips(info.duration, chapters);
     let audio_tracks = tracks.iter().filter(|t| t.kind == 1);
     let preferred = match prefs.audio_language {
         1 => audio_tracks.clone().find(|t| t.english),
@@ -564,7 +605,7 @@ fn start_playing(url: &str, start: f64, surface: NativeSurface, waker: Option<Wa
         .buffer_duration(Duration::from_millis(400)).app_name("jaskTV"))).and_then(Result::ok);
     if let Some(a) = &audio { a.pause(); }
     let shared = Arc::new(Shared {
-        _stream: stream, j, surface, audio, quit, gain, opened: t0, tracks: tracks.into(), shown_frames: Default::default(), dropped_frames: Default::default(),
+        _stream: stream, _cache: cache, j, surface, audio, quit, gain, opened: t0, tracks: tracks.into(), skips, shown_frames: Default::default(), last_picture: std::sync::atomic::AtomicU64::new(start.to_bits()), dropped_frames: Default::default(),
         error: Mutex::new(None), waker,
         clock: Mutex::new(Clock { serial: 0, shown: None, audio_track: info.audio_stream, subtitle_track,
             audio_base: None, base_heard: 0, speed: 1.0, hold: start, wall: None, paused: false, ended: false, hdr: false, tags: (2, 2, 2, 0.0) }), info,
@@ -832,6 +873,7 @@ fn present(s: &Shared, ahead: &Ahead, planes: &Arc<Planes>, mut bridge: D3d11Fra
             s.fail("couldn't show the picture");
             break;
         }
+        s.last_picture.store(pts.to_bits(), Ordering::Relaxed);
         if first {
             {
                 let mut c = s.clock.lock().unwrap();
@@ -910,6 +952,10 @@ impl Backend for Video {
     fn ended(&self) -> bool { Video::ended(self) }
     fn playing(&self) -> bool { Video::playing(self) }
     fn time(&self) -> f64 { Video::time(self) }
+    fn checkpoint(&self) -> f64 { Video::checkpoint(self) }
+    fn skips(&self) -> (Option<[f64; 2]>, Option<[f64; 2]>) {
+        self.get().map(|s| s.skips).unwrap_or_default()
+    }
     fn duration(&self) -> f64 { Video::duration(self) }
     fn speed(&self) -> f64 { Video::speed(self) }
     fn set_playing(&self, play: bool) { Video::set_playing(self, play) }

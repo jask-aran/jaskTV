@@ -22,7 +22,10 @@ pub use crate::android::wall_time;
 
 /// Read-ahead and frame counts, sampled once a second for the stats panel.
 #[derive(Clone, Copy, Default)]
-pub struct Reading { pub bytes: i64, pub read_to: f64, pub fps: f64, pub shown: u64, pub dropped: u64 }
+pub struct Reading {
+    pub bytes: i64, pub read_to: f64, pub fps: f64, pub shown: u64, pub dropped: u64,
+    pub network_bytes: Option<i64>, pub cached_bytes: i64, pub cache_size: i64,
+}
 
 /// A track in the file, for the track pickers. `kind` is 0 video, 1 audio, 2 subtitles; `index` is what
 /// `select_audio` and `select_subtitle` take.
@@ -50,6 +53,10 @@ pub trait Backend {
     fn playing(&self) -> bool;
     /// Seconds into the file, as shown (the picture on screen, not the read-ahead).
     fn time(&self) -> f64;
+    /// The last reliable playback position, which may differ from a stalled playback clock.
+    fn checkpoint(&self) -> f64 { self.time() }
+    /// Named chapters or other markers from the opened stream.
+    fn skips(&self) -> (Option<[f64; 2]>, Option<[f64; 2]>) { (None, None) }
     /// Seconds, 0 while unknown (and for live streams).
     fn duration(&self) -> f64;
     fn speed(&self) -> f64;

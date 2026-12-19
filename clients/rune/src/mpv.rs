@@ -979,7 +979,7 @@ impl Backend for Mpv {
     fn reading(&self) -> Option<Reading> {
         let s = self.get()?;
         let st = s.st.lock().unwrap();
-        Some(Reading { bytes: st.stream_pos, read_to: st.time + st.cache_time, fps: st.vfps, shown: s.shown.load(Ordering::Relaxed), dropped: st.dropped.max(0) as u64 })
+        Some(Reading { bytes: st.stream_pos, read_to: st.time + st.cache_time, fps: st.vfps, shown: s.shown.load(Ordering::Relaxed), dropped: st.dropped.max(0) as u64, ..Default::default() })
     }
     fn facts(&self, fps: f64) -> Vec<(&'static str, String)> {
         let Some(s) = self.get() else { return vec![] };
