@@ -138,6 +138,8 @@ engine! {
     jp_tap_gen(j: *mut c_void) -> c_uint;
     jp_tap_total(j: *mut c_void) -> i64;
     jp_tap_read(j: *mut c_void, from: i64, out: *mut i16, max: i64) -> i64;
+    jp_tap32_total(j: *mut c_void) -> i64;
+    jp_tap32_read(j: *mut c_void, from: i64, out: *mut i16, max: i64) -> i64;
 }
 
 /// The engine for this run, picked once from JASKTV_FFMPEG (stock unless it says deckard). A Deckard engine that
@@ -964,6 +966,13 @@ impl Backend for Video {
     fn tap_read(&self, from: u64, max: usize) -> Vec<i16> {
         let mut out = vec![0i16; max];
         let n = self.get().map(|s| unsafe { jp_tap_read(s.j, from as i64, out.as_mut_ptr(), max as i64) }).unwrap_or(0);
+        out.truncate(n.max(0) as usize);
+        out
+    }
+    fn tap32_total(&self) -> u64 { self.get().map(|s| unsafe { jp_tap32_total(s.j) }.max(0) as u64).unwrap_or(0) }
+    fn tap32_read(&self, from: u64, max: usize) -> Vec<i16> {
+        let mut out = vec![0i16; max];
+        let n = self.get().map(|s| unsafe { jp_tap32_read(s.j, from as i64, out.as_mut_ptr(), max as i64) }).unwrap_or(0);
         out.truncate(n.max(0) as usize);
         out
     }

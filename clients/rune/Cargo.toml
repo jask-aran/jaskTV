@@ -26,6 +26,7 @@ rune = { workspace = true, default-features = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 sha2 = "0.10"
+flate2 = "1"
 # The ambient background's accent colour, from a small poster (as the desktop app picks it).
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 

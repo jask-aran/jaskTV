@@ -114,6 +114,10 @@ pub struct Play {
     pub tail_buf: Vec<i16>,
     pub tail_from: f64,
     pub tail_active: bool,
+    pub tap32_from: u64,
+    pub head32_buf: Vec<i16>,
+    pub tail32_buf: Vec<i16>,
+    pub pcm_head_done: bool,
     pub skips_checked_at: f64,
     /// Live matching: reference intro/credits frames from core, and this play's own prints so far.
     pub intro_ref: Vec<u32>,
@@ -1037,6 +1041,7 @@ impl State {
             saved_at: self.clock, checkpoint: start, last_saved: None, was_playing: false,
             tap_gen: u32::MAX, tap_from: 0, head_buf: vec![], head_done: start >= 5.0,
             tail_buf: vec![], tail_from: 0.0, tail_active: false, skips_checked_at: 0.0,
+            tap32_from: 0, head32_buf: vec![], tail32_buf: vec![], pcm_head_done: start >= 5.0,
             intro_ref: vec![], credits_ref: vec![], head_prints: vec![], head_carry: vec![],
             tail_prints: vec![], tail_carry: vec![], match_tried_head: 0, match_tried_tail: 0,
             #[cfg(engine)]
@@ -1244,11 +1249,23 @@ fn audio_prints_of(buf: &[i16]) -> Vec<u32> {
     jasktv_core::audio_prints(&f)
 }
 
-/// Log-mel features of a tap segment, quantised for the wire (core's classifier input).
+/// Uploads one tap segment's 32 kHz PCM (gzipped) for core's embedding classifier. This is audio
+/// already decoded for playback — no extra provider stream, and core (wherever it runs) infers.
 #[cfg(engine)]
-fn mel_of(buf: &[i16]) -> Vec<Vec<u8>> {
-    let f: Vec<f32> = buf.iter().map(|&x| x as f32 / 32768.0).collect();
-    jasktv_core::mel_quantize(&jasktv_core::mel_features(&f))
+fn upload_pcm_segment(p: &Play, head: bool) {
+    let buf = if head { &p.head32_buf } else { &p.tail32_buf };
+    if buf.len() < 30 * 32000 { return; }
+    let mut raw = Vec::with_capacity(buf.len() * 2);
+    for s in buf { raw.extend_from_slice(&s.to_le_bytes()); }
+    let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    {
+        use std::io::Write as _;
+        if enc.write_all(&raw).is_err() { return; }
+    }
+    let Ok(body) = enc.finish() else { return };
+    let from = if head { 0.0 } else { p.tail_from };
+    net::post_bytes(&format!("/api/skips/pcm?k={}&duration={}&kind={}&from={}",
+        enc(&p.item.media_key), p.duration, if head { "head" } else { "tail" }, from), body);
 }
 
 /// Sends one finished tap segment (head from 0, or tail from its start) to core, which compares it
@@ -1259,13 +1276,8 @@ fn upload_tap_segment(p: &Play, head: bool) {
     let (prints, from) = if head { (audio_prints_of(&p.head_buf), 0.0) } else { (audio_prints_of(&p.tail_buf), p.tail_from) };
     if prints.len() < 234 { return; } // under ~30 s: nothing to compare yet
     let mut body = serde_json::json!({ "key": p.item.media_key, "duration": p.duration });
-    if head {
-        body["head"] = serde_json::json!({ "prints": prints });
-        body["melHead"] = serde_json::json!(mel_of(&p.head_buf));
-    } else {
-        body["tail"] = serde_json::json!({ "from": from, "prints": prints });
-        body["melTail"] = serde_json::json!(mel_of(&p.tail_buf));
-    }
+    if head { body["head"] = serde_json::json!({ "prints": prints }); }
+    else { body["tail"] = serde_json::json!({ "from": from, "prints": prints }); }
     net::post("/api/skips/prints", body.to_string());
 }
 
@@ -1273,7 +1285,10 @@ fn upload_tap_segment(p: &Play, head: bool) {
 #[cfg(engine)]
 fn flush_tap(p: &mut Play) {
     if !p.head_done && p.head_buf.len() >= 30 * 8000 { upload_tap_segment(p, true); p.head_done = true; }
-    if p.tail_active && p.tail_buf.len() >= 30 * 8000 { upload_tap_segment(p, false); p.tail_active = false; }
+    if !p.pcm_head_done && p.head32_buf.len() >= 30 * 32000 { upload_pcm_segment(p, true); p.pcm_head_done = true; }
+    if p.tail_active && p.tail_buf.len() >= 30 * 8000 { upload_tap_segment(p, false); }
+    if p.tail_active && p.tail32_buf.len() >= 30 * 32000 { upload_pcm_segment(p, false); }
+    if p.tail_active && p.tail_buf.len() >= 30 * 8000 { p.tail_active = false; }
 }
 
 /// Seconds per fingerprint frame (1024 samples at 8 kHz), as core's prints.
@@ -1311,11 +1326,15 @@ fn poll_tap(p: &mut Play) {
     let Some(v) = &p.video else { return };
     let gen = v.tap_gen();
     let total = v.tap_total();
+    let total32 = v.tap32_total();
     if gen != p.tap_gen {
         p.tap_gen = gen;
         p.tap_from = total;
+        p.tap32_from = total32;
         p.head_buf.clear();
         p.tail_buf.clear();
+        p.head32_buf.clear();
+        p.tail32_buf.clear();
         p.head_prints.clear();
         p.head_carry.clear();
         p.tail_prints.clear();
@@ -1324,7 +1343,26 @@ fn poll_tap(p: &mut Play) {
         p.match_tried_tail = 0;
         p.tail_active = false;
         p.head_done = p.time() > 5.0;
+        p.pcm_head_done = p.head_done;
         return;
+    }
+    if total32 > p.tap32_from {
+        let new32 = v.tap32_read(p.tap32_from, (total32 - p.tap32_from) as usize);
+        p.tap32_from = total32;
+        if !p.pcm_head_done {
+            let want = (600 * 32000).saturating_sub(p.head32_buf.len());
+            p.head32_buf.extend_from_slice(&new32[..want.min(new32.len())]);
+            if p.head32_buf.len() >= 600 * 32000 {
+                p.pcm_head_done = true;
+                upload_pcm_segment(p, true);
+                p.head32_buf.clear();
+                p.head32_buf.shrink_to_fit();
+            }
+        }
+        if p.tail_active {
+            let want = (360 * 32000).saturating_sub(p.tail32_buf.len());
+            p.tail32_buf.extend_from_slice(&new32[..want.min(new32.len())]);
+        }
     }
     if total > p.tap_from {
         let new = v.tap_read(p.tap_from, (total - p.tap_from) as usize);
@@ -1347,6 +1385,7 @@ fn poll_tap(p: &mut Play) {
         p.tail_active = true;
         p.tail_from = (p.duration - 360.0).max(0.0);
         p.tail_buf.clear();
+        p.tail32_buf.clear();
         p.tail_prints.clear();
         p.tail_carry.clear();
         p.match_tried_tail = 0;

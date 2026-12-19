@@ -115,6 +115,13 @@ typedef struct Jp {
     unsigned long long tap_total;
     unsigned tap_gen;
     SRWLOCK tap_lock;
+    // Second tap at 32 kHz mono s16 (the embedding model's frontend rate), same generations as tap.
+    SwrContext *tap32_swr;
+    short *tap32_out;
+    int tap32_out_cap;
+    short *tap32;
+    unsigned long long tap32_total;
+    SRWLOCK tap32_lock;
     // Playback speed in thousandths (set from the UI thread); the audio worker's atempo graph runs at tempo_milli,
     // and only while that isn't 1000.
     volatile LONG speed_milli;
@@ -184,6 +191,9 @@ static void tap_reset(Jp *j) {
     j->tap_total = 0;
     j->tap_gen++;
     ReleaseSRWLockExclusive(&j->tap_lock);
+    AcquireSRWLockExclusive(&j->tap32_lock);
+    j->tap32_total = 0;
+    ReleaseSRWLockExclusive(&j->tap32_lock);
 }
 
 static void tap_append(Jp *j, const short *src, int n) {
@@ -220,6 +230,44 @@ static void tap_frame(Jp *j) {
     uint8_t *outp[1] = { (uint8_t *)j->tap_out };
     int n = swr_convert(j->tap_swr, outp, cap, (const uint8_t **)j->aframe->extended_data, j->aframe->nb_samples);
     if (n > 0) tap_append(j, j->tap_out, n);
+}
+
+// The 32 kHz tap's ring (last ~250 s), same discipline as the 8 kHz tap.
+#define TAP32_CAP 8000000
+
+static void tap32_append(Jp *j, const short *src, int n) {
+    AcquireSRWLockExclusive(&j->tap32_lock);
+    if (!j->tap32) {
+        j->tap32 = av_malloc((size_t)TAP32_CAP * sizeof(short));
+        if (!j->tap32) { ReleaseSRWLockExclusive(&j->tap32_lock); return; }
+    }
+    int pos = (int)(j->tap32_total % TAP32_CAP);
+    int first = TAP32_CAP - pos < n ? TAP32_CAP - pos : n;
+    memcpy(j->tap32 + pos, src, (size_t)first * sizeof(short));
+    if (n > first) memcpy(j->tap32, src + first, (size_t)(n - first) * sizeof(short));
+    j->tap32_total += (unsigned long long)n;
+    ReleaseSRWLockExclusive(&j->tap32_lock);
+}
+
+static void tap32_frame(Jp *j) {
+    if (!j->tap32_swr) {
+        AVChannelLayout mono;
+        av_channel_layout_default(&mono, 1);
+        swr_alloc_set_opts2(&j->tap32_swr, &mono, AV_SAMPLE_FMT_S16, 32000, &j->aframe->ch_layout, (enum AVSampleFormat)j->aframe->format, j->aframe->sample_rate, 0, NULL);
+        if (!j->tap32_swr || swr_init(j->tap32_swr) < 0) { if (j->tap32_swr) swr_free(&j->tap32_swr); return; }
+    }
+    int cap = swr_get_out_samples(j->tap32_swr, j->aframe->nb_samples) + 32;
+    if (cap <= 0) return;
+    if (cap > j->tap32_out_cap) {
+        short *buf = av_malloc((size_t)cap * sizeof(short));
+        if (!buf) return;
+        av_free(j->tap32_out);
+        j->tap32_out = buf;
+        j->tap32_out_cap = cap;
+    }
+    uint8_t *outp[1] = { (uint8_t *)j->tap32_out };
+    int n = swr_convert(j->tap32_swr, outp, cap, (const uint8_t **)j->aframe->extended_data, j->aframe->nb_samples);
+    if (n > 0) tap32_append(j, j->tap32_out, n);
 }
 
 // Read one source block, using the existing HTTP connection whenever its position already matches.
@@ -751,6 +799,7 @@ static int open_audio(Jp *j, int index, char *err, int errlen) {
     if (j->adec) avcodec_free_context(&j->adec);
     if (j->swr) swr_free(&j->swr);
     if (j->tap_swr) swr_free(&j->tap_swr);
+    if (j->tap32_swr) swr_free(&j->tap32_swr);
     tap_reset(j);
     j->ai = index;
     if (index < 0) return 0;
@@ -1022,8 +1071,11 @@ __declspec(dllexport) void jp_close(Jp *j) {
     av_frame_free(&j->vframe); av_frame_free(&j->aframe);
     if (j->swr) swr_free(&j->swr);
     if (j->tap_swr) swr_free(&j->tap_swr);
+    if (j->tap32_swr) swr_free(&j->tap32_swr);
     av_free(j->tap);
     av_free(j->tap_out);
+    av_free(j->tap32);
+    av_free(j->tap32_out);
     av_free(j->abuf);
     avfilter_graph_free(&j->tgraph); av_frame_free(&j->tframe); av_free(j->tbuf);
     if (j->adec) avcodec_free_context(&j->adec);
@@ -1641,6 +1693,28 @@ __declspec(dllexport) long long jp_tap_read(Jp *j, long long from, short *out, l
     return n;
 }
 
+// The 32 kHz tap (same generation as jp_tap_gen): its total, and a copy-out.
+__declspec(dllexport) long long jp_tap32_total(Jp *j) {
+    AcquireSRWLockShared(&j->tap32_lock);
+    long long t = (long long)j->tap32_total;
+    ReleaseSRWLockShared(&j->tap32_lock);
+    return t;
+}
+
+__declspec(dllexport) long long jp_tap32_read(Jp *j, long long from, short *out, long long max) {
+    if (!out || max <= 0) return 0;
+    AcquireSRWLockShared(&j->tap32_lock);
+    unsigned long long total = j->tap32_total;
+    unsigned long long first = total > TAP32_CAP ? total - TAP32_CAP : 0;
+    if ((unsigned long long)from < first) from = (long long)first;
+    if ((unsigned long long)from > total) from = (long long)total;
+    long long avail = (long long)(total - (unsigned long long)from);
+    long long n = avail < max ? avail : max;
+    for (long long i = 0; i < n; i++) out[i] = j->tap32[((unsigned long long)from + (unsigned long long)i) % TAP32_CAP];
+    ReleaseSRWLockShared(&j->tap32_lock);
+    return n;
+}
+
 __declspec(dllexport) void jp_set_speed(Jp *j, double speed) {
     InterlockedExchange(&j->speed_milli, (LONG)(speed * 1000.0 + 0.5));
 }
@@ -1663,6 +1737,7 @@ __declspec(dllexport) int jp_next_audio(Jp *j, const float **data, double *pts, 
             if (serial != j->aserial) {
                 avcodec_flush_buffers(adec); swr_free(&j->swr);
                 if (j->tap_swr) swr_free(&j->tap_swr);
+                if (j->tap32_swr) swr_free(&j->tap32_swr);
                 tap_reset(j);
             }
             j->aserial = serial;
@@ -1690,6 +1765,7 @@ __declspec(dllexport) int jp_next_audio(Jp *j, const float **data, double *pts, 
             uint8_t *outp[1] = { (uint8_t *)j->abuf };
             int n = swr_convert(j->swr, outp, cap, (const uint8_t **)j->aframe->extended_data, j->aframe->nb_samples);
             tap_frame(j);
+            tap32_frame(j);
             av_frame_unref(j->aframe);
             if (n < 0) return -2;
             if (!n) continue;

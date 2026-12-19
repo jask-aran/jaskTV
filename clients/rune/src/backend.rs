@@ -63,6 +63,9 @@ pub trait Backend {
     fn tap_gen(&self) -> u32 { 0 }
     fn tap_total(&self) -> u64 { 0 }
     fn tap_read(&self, _from: u64, _max: usize) -> Vec<i16> { Vec::new() }
+    /// The 32 kHz tap (embedding model frontend): total + copy-out, same generation as `tap_gen`.
+    fn tap32_total(&self) -> u64 { 0 }
+    fn tap32_read(&self, _from: u64, _max: usize) -> Vec<i16> { Vec::new() }
     /// Seconds, 0 while unknown (and for live streams).
     fn duration(&self) -> f64;
     fn speed(&self) -> f64;

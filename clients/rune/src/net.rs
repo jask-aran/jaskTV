@@ -183,6 +183,16 @@ pub fn get<T: DeserializeOwned + Send + 'static>(handle: &AppHandle<State>, path
     });
 }
 
+/// POSTs raw (already-encoded) bytes to `path`; the answer is ignored.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn post_bytes(path: &str, body: Vec<u8>) {
+    let target = url(path);
+    pool::post(path, Box::new(move || { let _ = pool::agent().post(&target).header("Content-Encoding", "gzip").send(body.as_slice()); }));
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn post_bytes(_path: &str, _body: Vec<u8>) {}
+
 /// POSTs a JSON body to `path`; the answer is ignored.
 pub fn post(path: &str, body: String) {
     let target = url(path);
