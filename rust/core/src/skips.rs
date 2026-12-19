@@ -13,7 +13,27 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
+
+/// When playback was last requested through core (`/api/direct`, `/api/stream`), epoch ms. Idle
+/// fingerprint fetches from a provider check this between chunks and abort at once when playback
+/// starts: a playlist allows one stream, and a 600 s segment fetch otherwise holds it for minutes
+/// (the demuxer downloads the whole range's packets, video included), so the player's own open
+/// gets a 5xx and reports the provider busy with a full timeline buffered.
+static LAST_PLAY_MS: AtomicU64 = AtomicU64::new(0);
+
+pub fn note_playback() {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+    LAST_PLAY_MS.store(now, Ordering::SeqCst);
+}
+
+pub fn playback_wanted() -> bool {
+    let last = LAST_PLAY_MS.load(Ordering::SeqCst);
+    if last == 0 { return false; }
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+    now.saturating_sub(last) < 120_000
+}
 
 /// Bumped when detection improves, so every file is looked at again.
 pub const VERSION: u32 = 4;
@@ -111,7 +131,26 @@ pub fn fingerprint_ua(path: &Path, from: f64, len: f64, ua: &str) -> Option<Vec<
     hide_window(&mut c);
     let mut child = c.spawn().ok()?;
     let mut bytes = Vec::with_capacity((len as usize + 1) * RATE * 2);
-    child.stdout.take()?.read_to_end(&mut bytes).ok()?;
+    {
+        let mut out = child.stdout.take()?;
+        let mut buf = [0u8; 65536];
+        loop {
+            match out.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    bytes.extend_from_slice(&buf[..n]);
+                    // Provider URLs only: local files are free to read and must not abort.
+                    let url = path.to_string_lossy();
+                    if (url.starts_with("http://") || url.starts_with("https://")) && playback_wanted() {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return None;
+                    }
+                }
+                Err(_) => { let _ = child.kill(); let _ = child.wait(); return None; }
+            }
+        }
+    }
     let _ = child.wait();
     let pcm: Vec<f32> = bytes.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]) as f32).collect();
     if pcm.len() < FRAME * 4 { return None; }
