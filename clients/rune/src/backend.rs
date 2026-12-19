@@ -25,6 +25,8 @@ pub use crate::android::wall_time;
 pub struct Reading {
     pub bytes: i64, pub read_to: f64, pub fps: f64, pub shown: u64, pub dropped: u64,
     pub network_bytes: Option<i64>, pub cached_bytes: i64, pub cache_size: i64,
+    /// Seconds of contiguous media on disk ahead of the demuxer's position (0: no disk cache).
+    pub disk_ahead: f64,
 }
 
 /// A track in the file, for the track pickers. `kind` is 0 video, 1 audio, 2 subtitles; `index` is what

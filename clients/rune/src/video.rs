@@ -132,7 +132,7 @@ engine! {
     jp_close(j: *mut c_void);
     jp_set_speed(j: *mut c_void, speed: f64);
     jp_chapter(j: *mut c_void, index: c_int, start: *mut f64, end: *mut f64, title: *mut c_char, max: c_int) -> c_int;
-    jp_stats(j: *mut c_void, bytes: *mut i64, read_to: *mut f64, fps: *mut f64);
+    jp_stats(j: *mut c_void, bytes: *mut i64, read_to: *mut f64, fps: *mut f64, disk_ahead: *mut f64);
     jp_ffmpeg_version() -> *const c_char;
     jp_local_minutes(seconds: c_int) -> c_int;
     jp_tap_state(j: *mut c_void, generation: *mut c_uint, total: *mut i64, total32: *mut i64, pts: *mut f64);
@@ -386,12 +386,12 @@ impl Video {
     /// A raw reading for the stats panel and the seek bar.
     pub fn reading(&self) -> Option<Reading> {
         let s = self.get()?;
-        let (mut bytes, mut read_to, mut fps) = (0i64, 0.0, 0.0);
-        unsafe { jp_stats(s.j, &mut bytes, &mut read_to, &mut fps) };
+        let (mut bytes, mut read_to, mut fps, mut disk_ahead) = (0i64, 0.0, 0.0, 0.0);
+        unsafe { jp_stats(s.j, &mut bytes, &mut read_to, &mut fps, &mut disk_ahead) };
         let (mut network, mut cached, mut size) = (-1i64, 0i64, 0i64);
         unsafe { jp_cache_stats(s.j, &mut network, &mut cached, &mut size) };
         Some(Reading { bytes, read_to, fps, shown: s.shown_frames.load(Ordering::Relaxed), dropped: s.dropped_frames.load(Ordering::Relaxed),
-            network_bytes: (network >= 0).then_some(network), cached_bytes: cached, cache_size: size })
+            network_bytes: (network >= 0).then_some(network), cached_bytes: cached, cache_size: size, disk_ahead })
     }
 
     /// What is playing: (name, value) rows.

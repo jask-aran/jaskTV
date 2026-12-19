@@ -69,6 +69,10 @@ pub struct StreamStats {
     pub wall: std::collections::VecDeque<(f64, i64)>,
     pub drops: std::collections::VecDeque<u64>,
     pub history: std::collections::VecDeque<f32>,
+    /// Disk-cache lead in seconds over the last minute (sampled with the bitrate history).
+    pub disk_hist: std::collections::VecDeque<f32>,
+    /// Download rate per sample, paired index-for-index with `history` for the histogram.
+    pub down_hist: std::collections::VecDeque<f32>,
     pub bitrate: f32,
     pub download: f32,
     pub recent_drops: u64,
@@ -1218,10 +1222,14 @@ fn sample(st: &mut StreamStats, r: backend::Reading, now: f64) {
     if let (Some(&(b0, t0)), Some(&(b1, t1))) = (st.media.front(), st.media.back()) {
         if t1 - t0 >= 1.0 { st.bitrate = ((b1 - b0).max(0) as f64 * 8.0 / (t1 - t0)) as f32; }
     }
-    if st.bitrate > 0.0 { st.history.push_back(st.bitrate); while st.history.len() > 60 { st.history.pop_front(); } }
     if let (Some(&(w0, b0)), Some(&(w1, b1))) = (st.wall.front(), st.wall.back()) {
         st.download = if w1 > w0 { ((b1 - b0).max(0) as f64 * 8.0 / (w1 - w0)) as f32 } else { 0.0 };
     }
+    if st.bitrate > 0.0 {
+        st.history.push_back(st.bitrate); st.down_hist.push_back(st.download);
+        while st.history.len() > 60 { st.history.pop_front(); st.down_hist.pop_front(); }
+    }
+    st.disk_hist.push_back(r.disk_ahead as f32); while st.disk_hist.len() > 60 { st.disk_hist.pop_front(); }
     st.recent_drops = st.drops.back().unwrap_or(&0) - st.drops.front().unwrap_or(&0);
 }
 

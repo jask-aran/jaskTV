@@ -179,6 +179,10 @@ struct CacheIO {
     int length, enabled;
     ULONGLONG next_prefetch;
     uint8_t *scratch;
+    // Contiguous cached run containing the last served block: [run_start, ahead_block), maintained on
+    // the demux thread (the cache map is only touched there); ahead_end is its byte end for jp_stats.
+    int64_t ahead_block;
+    volatile LONG64 ahead_end;
 };
 
 // The fingerprint tap (see Jp): a ring of the last ~16 minutes at 8 kHz mono, written by the audio
@@ -305,6 +309,13 @@ static int cache_read(void *opaque, uint8_t *buf, int size) {
         if (n > 0) { c->block = block; c->length = n; }
         else if ((n = cache_fetch(c, block)) < 0) return n;
         if (skip >= c->length) return AVERROR(EIO);
+        // Extend the contiguous cached run through this block (demux thread only: has() is safe here).
+        int64_t blocks = (c->size + CACHE_BLOCK - 1) / CACHE_BLOCK;
+        if (block != c->ahead_block) c->ahead_block = block;
+        while (c->ahead_block < blocks && c->hooks.has(c->hooks.context, c->ahead_block)) c->ahead_block++;
+        int64_t end = c->ahead_block * (int64_t)CACHE_BLOCK;
+        if (end > c->size) end = c->size;
+        InterlockedExchange64(&c->ahead_end, end);
     }
     int n = c->length - skip;
     if (n > size) n = size;
@@ -1652,12 +1663,22 @@ static int run_tempo(Jp *j, int n) {
     return got;
 }
 
-// Bytes read so far, the latest video time read (seconds), and the video's frame rate.
-__declspec(dllexport) void jp_stats(Jp *j, long long *bytes, double *read_to, double *fps) {
+// Bytes read so far, the latest video time read (seconds), the video's frame rate, and seconds of
+// contiguous cached media ahead of the demuxer's byte position (the disk runway beyond RAM).
+__declspec(dllexport) void jp_stats(Jp *j, long long *bytes, double *read_to, double *fps, double *disk_ahead) {
     *bytes = j->bytes_read;
     AcquireSRWLockShared(&j->lock); *read_to = j->read_to; ReleaseSRWLockShared(&j->lock);
     AVRational r = j->ic->streams[j->vi]->avg_frame_rate;
     *fps = r.den ? av_q2d(r) : 0.0;
+    *disk_ahead = 0.0;
+    CacheIO *c = j->cache;
+    if (c && c->enabled && c->size > 0 && j->ic->duration != AV_NOPTS_VALUE) {
+        int64_t ahead_bytes = (int64_t)c->ahead_end - c->position;
+        if (ahead_bytes > 0) {
+            double dur = (double)j->ic->duration / (double)AV_TIME_BASE;
+            if (dur > 0.0) *disk_ahead = (double)ahead_bytes * dur / (double)c->size;
+        }
+    }
 }
 
 __declspec(dllexport) void jp_set_paused(Jp *j, int paused) {

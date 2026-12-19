@@ -1843,12 +1843,16 @@ fn player(s: &State, p: &Play, w: f32, h: f32) -> El {
             }
         })
         .child({
-            // What's read ahead, lighter, behind the played part.
+            // What's read ahead: RAM buffer (lighter still) inside the disk-cache lead (faintest),
+            // behind the played part. The disk segment ends where contiguous cached media runs out.
             #[cfg(engine)]
             let loaded = if dur > 0.0 && p.stream.last.read_to > 0.0 { (p.stream.last.read_to / dur) as f32 } else { 0.0 };
+            #[cfg(engine)]
+            let loaded_disk = if dur > 0.0 && p.stream.last.disk_ahead > 0.0 { ((p.stream.last.read_to + p.stream.last.disk_ahead) / dur) as f32 } else { loaded };
             #[cfg(not(engine))]
-            let loaded = 0.0f32;
+            let (loaded, loaded_disk) = (0.0f32, 0.0f32);
             el().w(bar_w).h(4.0).radius(2.0).fill(white(0.2))
+                .child(el().pin(Some(0.0), Some(0.0), None, Some(0.0)).w(bar_w * loaded_disk.clamp(0.0, 1.0)).radius(2.0).fill(white(0.27)))
                 .child(el().pin(Some(0.0), Some(0.0), None, Some(0.0)).w(bar_w * loaded.clamp(0.0, 1.0)).radius(2.0).fill(white(0.4)))
                 .child(el().pin(Some(0.0), Some(0.0), None, Some(0.0)).w(bar_w * fraction.clamp(0.0, 1.0)).radius(2.0).fill(Color::WHITE))
         });
@@ -2007,27 +2011,51 @@ fn stats_panel(v: &dyn crate::backend::Backend, p: &Play, t: f64, fullscreen: bo
         .child(label("Stream info", 17.0, 700.0, Color::WHITE).grow(1.0))
         .child(el().size(8.0, 8.0).radius(4.0).fill(color))
         .child(label(health, 13.0, 500.0, color));
-    // The last minute as bars, scaled to its peak.
-    let peak = st.history.iter().copied().fold(1.0f32, f32::max) * 1.15;
+    // The last minute as paired bars (stream bitrate white, download blue), scaled to the higher peak.
+    let peak = st.history.iter().copied().fold(1.0f32, f32::max)
+        .max(st.down_hist.iter().copied().fold(0.0f32, f32::max)) * 1.15;
     let mut graph = row().w_full().h(48.0).gap(1.0).items_end();
-    for b in &st.history { graph = graph.child(el().grow(1.0).h((b / peak * 48.0).max(1.0)).radius(1.0).fill(white(0.55))); }
-    for _ in st.history.len()..60 { graph = graph.child(el().grow(1.0).h(1.0).fill(white(0.08))); }
+    for i in 0..60 {
+        let mut slot = row().grow(1.0).gap(1.0).items_end();
+        let (mut any, mut bh, mut dh) = (false, 0.0f32, 0.0f32);
+        if let Some(b) = st.history.get(i) { bh = (*b / peak * 48.0).max(1.0); any = true; }
+        if let Some(d) = st.down_hist.get(i) { dh = (*d / peak * 48.0).max(1.0); any = true; }
+        if !any { slot = slot.child(el().grow(1.0).h(1.0).fill(white(0.08))); }
+        else {
+            if bh > 0.0 { slot = slot.child(el().grow(1.0).h(bh).radius(1.0).fill(white(0.55))); }
+            if dh > 0.0 { slot = slot.child(el().grow(1.0).h(dh).radius(1.0).fill(c(0x7FB3FF).alpha(0.8))); }
+        }
+        graph = graph.child(slot);
+    }
+    // Disk lead over the same minute, slim row under the rates (scaled to its own peak, at least 60 s).
+    let disk_peak = st.disk_hist.iter().copied().fold(60.0f32, f32::max);
+    let mut disk_graph = row().w_full().h(18.0).gap(1.0).items_end();
+    for i in 0..60 {
+        match st.disk_hist.get(i) {
+            Some(d) => { disk_graph = disk_graph.child(el().grow(1.0).h((*d / disk_peak * 18.0).max(1.0)).radius(1.0).fill(white(0.35))); }
+            None => { disk_graph = disk_graph.child(el().grow(1.0).h(1.0).fill(white(0.08))); }
+        }
+    }
     let avg = if st.history.is_empty() { 0.0 } else { st.history.iter().sum::<f32>() / st.history.len() as f32 };
+    let fmt_ahead = |s: f64| if s >= 60.0 { format!("{}:{:02}", (s / 60.0) as i64, (s % 60.0) as i64) } else { format!("{s:.0} s") };
+    let disk_ahead = st.last.disk_ahead.max(0.0);
+    let down_label = if st.last.network_bytes.is_some() { "Download" } else { "Read rate" };
     let left = col().w(250.0).gap(6.0)
-        .child(label("Bitrate", 13.0, 500.0, white(0.55)))
-        .child(label(if st.bitrate > 0.0 { format!("{} Mb/s", mbps(st.bitrate)) } else { "Measuring…".into() }, 24.0, 700.0, Color::WHITE))
+        .child(row().w_full().gap(20.0)
+            .child(col().gap(2.0)
+                .child(label("Bitrate", 13.0, 500.0, white(0.55)))
+                .child(label(if st.bitrate > 0.0 { format!("{} Mb/s", mbps(st.bitrate)) } else { "Measuring…".into() }, 24.0, 700.0, Color::WHITE)))
+            .child(col().gap(2.0)
+                .child(label(down_label, 13.0, 500.0, white(0.55)))
+                .child(label(if st.download > 0.0 { format!("{} Mb/s", mbps(st.download)) } else { "—".into() }, 24.0, 700.0, c(0x7FB3FF)))))
         .child(graph)
-        .child(label(if st.history.is_empty() { "last minute".to_string() } else {
-            format!("last minute · avg {} · peak {}", mbps(avg), mbps(st.history.iter().copied().fold(0.0, f32::max)))
-        }, 12.0, 500.0, white(0.55)));
+        .child(disk_graph)
+        .child(label(if st.history.is_empty() { "last minute · white: bitrate · blue: download · lower row: on disk ahead".to_string() } else {
+            format!("last minute · avg {} · peak {} · blue: download", mbps(avg), mbps(st.history.iter().copied().fold(0.0, f32::max)))
+        }, 12.0, 500.0, white(0.55)))
+        .child(label(format!("RAM buffer {ahead:.0} s ahead · on disk +{} · total {}", fmt_ahead(disk_ahead), fmt_ahead(ahead + disk_ahead)), 12.5, 600.0, Color::WHITE))
+        .child(label(if st.last.cache_size > 0 { format!("{} on disk (of {})", bytes_text(st.last.cached_bytes as f64), bytes_text(st.last.cache_size as f64)) } else { "No disk cache".into() }, 12.0, 500.0, white(0.55)));
     let mut rows = v.facts(st.last.fps);
-    rows.push(("Buffer", format!("{ahead:.1} s ahead")));
-    if st.last.cache_size > 0 {
-        rows.push(("Disk cache", format!("{} of {}", bytes_text(st.last.cached_bytes as f64), bytes_text(st.last.cache_size as f64))));
-    }
-    if st.download > 0.0 {
-        rows.push((if st.last.network_bytes.is_some() { "Download" } else { "Read rate" }, format!("{} Mb/s", mbps(st.download))));
-    }
     if st.last.shown > 0 { rows.push(("Dropped frames", format!("{} of {}", st.last.dropped, st.last.shown + st.last.dropped))); }
     let rate = v.speed();
     if rate != 1.0 { rows.push(("Speed", format!("{rate}×"))); }
