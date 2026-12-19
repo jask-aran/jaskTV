@@ -56,6 +56,7 @@ impl Shared {
         std::thread::sleep(Duration::from_secs(5));
         let mut followed = Instant::now() - Duration::from_secs(3600);
         let mut published = Instant::now() - Duration::from_secs(3600);
+        let mut following_done = false;
         loop {
             let building = self.claim();
             if building != self.matcher.may_match.swap(building, Ordering::SeqCst) {
@@ -68,10 +69,13 @@ impl Shared {
             // Not counted as done until there are lists to follow (a client that just signed in had none).
             if !building && self.link.file_access().is_some() && followed.elapsed() >= Duration::from_secs(10 * 60) && !self.provider.vod_sources().is_empty() {
                 followed = Instant::now();
+                following_done = true;
                 for source in self.provider.vod_sources() { if let Err(e) = self.follow(&source) { eprintln!("shared: copying: {e}"); } }
             }
-            // Every minute; every 5 s while there's nothing yet, so a fresh sign-in copies the matches at once.
-            std::thread::sleep(Duration::from_secs(if followed.elapsed() > Duration::from_secs(3000) { 5 } else { 60 }));
+            // Every minute; every 5 s only until the first follow pass (a fresh sign-in copies the
+            // matches at once). While building, `followed` never updates, so keying off its elapsed
+            // would spin claim()+catch_up_now() every 5 s forever — one account pull per iteration.
+            std::thread::sleep(Duration::from_secs(if following_done || building { 60 } else { 5 }));
         }
     }
 

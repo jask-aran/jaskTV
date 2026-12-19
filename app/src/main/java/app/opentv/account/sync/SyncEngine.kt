@@ -179,7 +179,7 @@ class SyncEngine(
                 val made = coll.madeAt(v)
                 when {
                     held == null -> write(coll.name, k, v, if (joining && made == null) clock.seed() else stampFor(coll, v))
-                    held.state == SyncStore.PENDING || held.value == v.toString() -> Unit
+                    held.state == SyncStore.PENDING || sameValue(held.value, v) -> Unit
                     made != null && made + clock.offset > StampClock.timeOf(held.stamp) -> write(coll.name, k, v, stampFor(coll, v))
                     else -> runCatching { coll.apply(k, held.value?.let { json.parseToJsonElement(it) }) }
                 }
@@ -195,7 +195,7 @@ class SyncEngine(
             for ((k, v) in local) {
                 val held = store.byKey(coll.name, k)
                 if (held == null) { write(coll.name, k, v, stampFor(coll, v)); continue }
-                if (held.state == SyncStore.PENDING || held.value == v.toString()) continue
+                if (held.state == SyncStore.PENDING || sameValue(held.value, v)) continue
                 // Changed here. A value made before the one held (an older resume point) loses: put the held one back.
                 val made = coll.madeAt(v)
                 if (made != null && made + clock.offset < StampClock.timeOf(held.stamp)) {
@@ -211,6 +211,18 @@ class SyncEngine(
     }
 
     private fun stampFor(coll: SyncCollection, v: JsonElement): String = coll.madeAt(v)?.let { clock.next(it + clock.offset) } ?: clock.next()
+
+    /**
+     * Semantic equality for a stored record value against a snapshot value. Raw string comparison
+     * never matches across clients: Rust's serde_json sorts object keys ({"d","p","t"}) where the
+     * app builds {"p","d","t"}, so every received position looked changed, got re-stamped and
+     * re-put, and echoed between devices indefinitely.
+     */
+    private fun sameValue(stored: String?, v: JsonElement): Boolean {
+        if (stored == null) return false
+        if (stored == v.toString()) return true
+        return runCatching { json.parseToJsonElement(stored) == v }.getOrDefault(false)
+    }
 
     private fun write(coll: String, k: String, v: JsonElement?, stamp: String) {
         val id = idOf(coll, k)
