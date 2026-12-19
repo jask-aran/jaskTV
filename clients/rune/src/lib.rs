@@ -285,6 +285,9 @@ pub struct State {
     pub tmdb_key_edit: TextEdit,
     /// "••••1234" of the TMDB key core holds, when one is set.
     pub tmdb_hint: Option<String>,
+    pub omdb_key_edit: TextEdit,
+    /// "••••1234" of the OMDB key core holds, when one is set.
+    pub omdb_hint: Option<String>,
     pub server_addr_edit: TextEdit,
     pub server_secret_edit: TextEdit,
     pub account_note: Option<String>,
@@ -332,6 +335,8 @@ pub struct State {
     /// The player's episode selector is open, with the show's title page once loaded.
     pub player_episodes: bool,
     pub player_title: Option<model::TitlePage>,
+    /// The season submenu chosen in the player's episode popover (defaults to the playing season).
+    pub player_episode_season: Option<i64>,
     /// A busy-exhausted play asked core for its sources to auto-fallback to another copy.
     pub fallback_pending: bool,
     pub play: Option<Play>,
@@ -466,6 +471,8 @@ impl State {
             if let Ok(v) = r {
                 s.tmdb_hint = (v["tmdbKey"]["set"] == true)
                     .then(|| format!("••••{}", v["tmdbKey"]["last4"].as_str().unwrap_or("")));
+                s.omdb_hint = (v["omdbKey"]["set"] == true)
+                    .then(|| format!("••••{}", v["omdbKey"]["last4"].as_str().unwrap_or("")));
                 let values = v["values"].clone();
                 s.apply_enrolled(&values);
                 // Anything core doesn't hold yet (this device's prefs, never enrolled) enrols now:
@@ -590,6 +597,22 @@ impl State {
                     s.account_note = Some("TMDB key saved.".into());
                     s.load_settings_keys();
                     s.load_home(0); s.load_home(1);
+                }
+                Err(e) => s.account_note = Some(format!("Couldn't save the key ({e})")),
+            }
+        });
+    }
+
+    /// Saves the OMDB key the same way (core holds it as the omdbKey setting; blank clears it).
+    pub fn save_omdb_key(&mut self) {
+        let key = self.omdb_key_edit.text.trim().to_string();
+        let body = serde_json::json!({ "omdbKey": key }).to_string();
+        net::post_then(&self.handle, "/api/settings", body, |s: &mut State, r, _| {
+            match r {
+                Ok(_) => {
+                    s.omdb_key_edit = TextEdit::new("").secure();
+                    s.account_note = Some("OMDB key saved.".into());
+                    s.load_settings_keys();
                 }
                 Err(e) => s.account_note = Some(format!("Couldn't save the key ({e})")),
             }
@@ -1067,6 +1090,7 @@ impl State {
         let Some(p) = &self.play else { return };
         let Some(tmdb) = p.item.tmdb.filter(|_| p.item.show) else { return };
         self.player_episodes = true;
+        self.player_episode_season = p.item.season;
         self.player_title = None;
         let path = format!("/api/title/show/{tmdb}?{}", self.source_query());
         net::get(&self.handle, &path, |s: &mut State, r: Result<model::TitlePage, String>, _| {
@@ -2018,6 +2042,7 @@ pub fn start() {
         pl_name: TextEdit::new(""), pl_url: TextEdit::new(""), pl_user: TextEdit::new(""),
         pl_pass: TextEdit::new("").secure(), pl_mac: TextEdit::new(""),
         tmdb_key_edit: TextEdit::new("").secure(), tmdb_hint: None,
+        omdb_key_edit: TextEdit::new("").secure(), omdb_hint: None,
         server_addr_edit: TextEdit::new(""), server_secret_edit: TextEdit::new("").secure(),
         account_note: None, enrolled_cache: None,
         searched: String::new(),
@@ -2042,7 +2067,7 @@ pub fn start() {
         hover_row: None,
         probes: HashMap::new(),
         sources: None, sources_at: 0.0, source_filter: 0, source_note: None, player_sources: false, fallback_pending: false,
-        player_episodes: false, player_title: None,
+        player_episodes: false, player_title: None, player_episode_season: None,
         play: None,
         images: Images { cache: None, slots: RefCell::new(HashMap::new()) },
         clock: 0.0,

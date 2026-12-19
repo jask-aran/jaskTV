@@ -1492,37 +1492,49 @@ fn health(seeders: i64) -> &'static str {
 /// Sources, as a desktop dialog: every copy of the film (or the episode), from your server, your playlists and
 /// Prowlarr, as one list (the server's /api/sources). Each line says what it is (version, picture, codec, HDR,
 /// sound, size, seeders) and where it's from, and has Play and Save to server. Filters across the top.
-/// The player's episode selector: every episode of the show (merged sources), grouped by season.
-/// Pressing one starts it from its own saved position with the rest of the season queued behind it.
+/// The player's episode selector: a compact popover over the picture. Season submenu chips on top
+/// (defaulting to the playing episode's season), then that season's episodes with still previews.
+/// Pressing one starts it from its own saved position, with everything after it queued behind it.
 fn episode_sheet(s: &State, p: &Play, w: f32, h: f32) -> El {
     let heading = p.item.subtitle.clone().unwrap_or_else(|| p.item.title.clone());
-    let mut body = col().w_full().px(16.0).pb(16.0).gap(2.0);
+    let mut chips = row().w_full().px(20.0).pb(8.0).gap(8.0).flex_wrap();
+    let mut body = col().w_full().px(12.0).pb(12.0).gap(2.0);
     match &s.player_title {
         None => body = body.child(label("Finding episodes…", 14.0, 400.0, c(DIM)).px(12.0).py(16.0)),
         Some(page) => {
             let merged = page.merged();
-            let mut last_season: Option<i64> = None;
+            let mut seasons: Vec<i64> = Vec::new();
+            for (ep, _) in &merged { if !seasons.contains(&ep.season) { seasons.push(ep.season); } }
+            let selected = s.player_episode_season.filter(|se| seasons.contains(se))
+                .or_else(|| p.item.season.filter(|se| seasons.contains(se)))
+                .or_else(|| seasons.first().copied());
+            for season in &seasons {
+                let season = *season;
+                let name = if season == 0 { "Specials".to_string() } else { format!("Season {season}") };
+                chips = chips.child(chip(format!("ep-season-{season}"), &name, selected == Some(season))
+                    .tv().on_press(move |s: &mut State| s.player_episode_season = Some(season)));
+            }
             for (idx, (ep, _count)) in merged.iter().enumerate() {
+                let Some(selected) = selected else { break };
+                if ep.season != selected { continue; }
                 let ep = ep.clone();
-                if last_season != Some(ep.season) {
-                    last_season = Some(ep.season);
-                    let name = if ep.season == 0 { "Specials".to_string() } else { format!("Season {}", ep.season) };
-                    body = body.child(label(name.to_uppercase(), 11.0, 700.0, c(0x8E8E8E)).px(12.0).pt(12.0).pb(4.0));
-                }
                 let current = p.item.season == Some(ep.season) && p.item.episode == Some(ep.episode);
                 let status = if watched(&ep) { "Watched".to_string() } else if let Some(pos) = &ep.position {
                     let pct = if pos.d > 0 { ((pos.p as f64 / pos.d as f64) * 100.0).round() as i64 } else { 0 };
                     if pct > 0 { format!("{pct}%") } else { String::new() }
                 } else { String::new() };
+                let name = ep.name.clone().filter(|n| !n.trim().is_empty()).unwrap_or_else(|| ep.label.clone());
+                let sub = if !status.is_empty() { status } else { ep.overview.clone().unwrap_or_default() };
                 let item = playing(&page.card, &ep);
                 let queue: Vec<Playing> = merged[idx + 1..].iter().map(|(e, _)| playing(&page.card, e)).collect();
-                let mut row = row().key(format!("ep-{}-{}", ep.season, ep.episode)).w_full().min_h(52.0).px(12.0).py(8.0).gap(12.0).radius(12.0).items_center()
+                let mut row = row().key(format!("ep-{}-{}", ep.season, ep.episode)).w_full().px(8.0).py(6.0).gap(12.0).radius(12.0).items_center()
                     .fill(white(if current { 0.12 } else { 0.0 })).hover(white(0.06)).cursor(Cursor::Pointer).focusable(true).press_on_return()
+                    .help(format!("{} · {name}", ep.label))
                     .tv().on_press(move |s: &mut State| s.switch_episode(item.clone(), queue.clone()))
-                    .child(label(ep.label.clone(), 13.0, 700.0, if current { Color::WHITE } else { c(0xA8A8A8) }).w(64.0))
+                    .child(art(s, ep.still.as_deref(), "w300", el().w(104.0).h(59.0).radius(8.0).clip_rounded(8.0).fill(c(0x26231F))))
                     .child(col().grow(1.0).shrink().gap(2.0)
-                        .child(label(ep.name.clone().unwrap_or_else(|| ep.label.clone()), 14.0, 600.0, Color::WHITE).truncate())
-                        .child(label(status, 12.0, 500.0, c(0x8E8E8E)).truncate()));
+                        .child(label(name, 14.0, 600.0, if current { Color::WHITE } else { c(0xEDEDED) }).truncate())
+                        .child(label(sub, 12.0, 500.0, c(0x8E8E8E)).truncate()));
                 if current {
                     row = row.child(el().h(20.0).px(8.0).radius(10.0).center().fill(white(0.9))
                         .child(label("Playing", 10.0, 700.0, Color::BLACK)));
@@ -1532,18 +1544,19 @@ fn episode_sheet(s: &State, p: &Play, w: f32, h: f32) -> El {
             if merged.is_empty() { body = body.child(label("No episodes found.", 14.0, 400.0, c(DIM)).px(12.0).py(16.0)); }
         }
     }
-    let head = row().w_full().items_center().gap(12.0).px(28.0).pt(22.0).pb(12.0)
-        .child(col().grow(1.0).shrink().gap(3.0)
-            .child(label(heading, 22.0, 700.0, Color::WHITE).truncate())
-            .child(label("Episodes", 13.0, 500.0, c(0xA8A8A8)).truncate()))
-        .child(el().key("close-episodes").size(34.0, 34.0).radius(17.0).center().fill(white(0.07)).hover_fill(white(0.16))
+    let head = row().w_full().items_center().gap(12.0).px(20.0).pt(16.0).pb(8.0)
+        .child(col().grow(1.0).shrink().gap(2.0)
+            .child(label(heading, 18.0, 700.0, Color::WHITE).truncate())
+            .child(label("Episodes", 12.0, 500.0, c(0xA8A8A8)).truncate()))
+        .child(el().key("close-episodes").size(32.0, 32.0).radius(16.0).center().fill(white(0.07)).hover_fill(white(0.16))
             .label("Close Episodes").help("Close (Esc)").cursor(Cursor::Pointer).focus_ring(2.0, 1.0, Color::WHITE)
-            .focusable(true).press_on_return().on_press(State::dismiss_sources).child(icon(&icons::CLOSE, 16.0).color(Color::WHITE)));
-    let panel = glass(col().key("episodes-sheet").w((w - 80.0).clamp((w - 16.0).min(560.0), 980.0)).radius(20.0), 28.0, 0.9)
+            .focusable(true).press_on_return().on_press(State::dismiss_sources).child(icon(&icons::CLOSE, 15.0).color(Color::WHITE)));
+    let mut panel_col = col().key("episodes-sheet").w(((w - 32.0).min(560.0)).clamp(240.0, 560.0)).radius(16.0).child(head);
+    if s.player_title.is_some() { panel_col = panel_col.child(chips); }
+    let panel = glass(panel_col, 28.0, 0.9)
         .gradient(white(0.05), black(0.2)).border_gradient(1.0, white(0.3), white(0.1))
         .role("dialog").label("Episodes").modal(true, State::dismiss_sources).directional_focus()
-        .child(head)
-        .child(col().key("episode-list").w_full().min_h(0.0).max_h((h * 0.82 - 130.0).max(200.0))
+        .child(col().key("episode-list").w_full().min_h(0.0).max_h((h * 0.62 - 140.0).max(180.0))
             .scroll(ScrollSpec::default()).scroll_edge_fade(12.0).child(body));
     col().key("episodes-scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(black(0.5))
         .child(col().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center().child(panel))
@@ -2231,8 +2244,8 @@ fn settings_page(s: &State, w: f32) -> El {
         .child(label("Settings", 30.0, 700.0, c(INK)))
         .child(section("Appearance", vec![
             setting("Interface size", Some(if p.size == 0 { size_now.as_str() } else { "Everything at this scale" }),
-                segmented("size", &["Auto", "100%", "115%", "130%"], match p.size { 100 => 1, 115 => 2, 130 => 3, _ => 0 },
-                    |s, i, tx| s.set_prefs(|p| p.size = [0, 100, 115, 130][i], tx))),
+                segmented("size", &["Auto", "100%", "115%", "130%", "150%"], match p.size { 100 => 1, 115 => 2, 130 => 3, 150 => 4, _ => 0 },
+                    |s, i, tx| s.set_prefs(|p| p.size = [0, 100, 115, 130, 150][i], tx))),
             setting("Glass", Some("How much of the page shows through the sidebar, menus and buttons"),
                 segmented("glass", &["Clear", "Frosted", "Solid"], p.glass as usize, |s, i, tx| s.set_prefs(|p| p.glass = i as u8, tx))),
             setting("Background", Some("The colour behind the pages, taken from the art on screen"),
@@ -2284,20 +2297,27 @@ fn account_rows(s: &State) -> Vec<El> {
         rows.push(setting("Account", Some("Not signed in. Signing in is optional — everything here works without it, and syncs once you do."), button("open-sign-in", "Sign in", |s, _tx| s.open_sign_in())));
     }
     if let Some(n) = &s.account_note {
-        rows.push(el().px(18.0).pb(10.0).child(label(n.clone(), 12.5, 400.0, c(DIM))));
+        rows.push(el().w_full().px(18.0).pb(10.0).child(label(n.clone(), 12.5, 400.0, c(DIM)).truncate()));
     }
     rows.push(setting("TMDB API key", Some("Free from themoviedb.org → Settings → API. Without a key, libraries stay blank."), el()));
-    rows.push(el().px(18.0).pb(8.0).child(row().gap(10.0).items_center()
+    rows.push(el().w_full().px(18.0).pb(8.0).child(row().w_full().gap(10.0).items_center()
         .child(text_field(&s.tmdb_key_edit, "tmdb-key", "Paste your TMDB key", |s| &mut s.tmdb_key_edit))
         .child(button("save-tmdb", "Save", |s, _tx| s.save_tmdb_key()))));
     if let Some(h) = &s.tmdb_hint {
-        rows.push(el().px(18.0).pb(12.0).child(label(format!("Core holds a key ({h})"), 12.5, 400.0, c(DIM))));
+        rows.push(el().w_full().px(18.0).pb(10.0).child(label(format!("Core holds a key ({h})"), 12.5, 400.0, c(DIM))));
+    }
+    rows.push(setting("OMDB API key", Some("Free from omdbapi.com. IMDb, Rotten Tomatoes and Metacritic scores on title pages; without a key the server skips them. Leave blank and Save to clear either key."), el()));
+    rows.push(el().w_full().px(18.0).pb(8.0).child(row().w_full().gap(10.0).items_center()
+        .child(text_field(&s.omdb_key_edit, "omdb-key", "Paste your OMDB key", |s| &mut s.omdb_key_edit))
+        .child(button("save-omdb", "Save", |s, _tx| s.save_omdb_key()))));
+    if let Some(h) = &s.omdb_hint {
+        rows.push(el().w_full().px(18.0).pb(10.0).child(label(format!("Core holds a key ({h})"), 12.5, 400.0, c(DIM))));
     }
     rows.push(setting("Your server", Some("Point this app at a jaskTV server by address instead of the built-in core. Blank: the built-in core."), el()));
-    rows.push(el().px(18.0).pb(8.0).child(col().gap(8.0)
+    rows.push(el().w_full().px(18.0).pb(8.0).child(col().w_full().gap(8.0)
         .child(text_field(&s.server_addr_edit, "server-addr", "https://192.168.1.20:7000", |s| &mut s.server_addr_edit))
         .child(text_field(&s.server_secret_edit, "server-secret", "Access secret (if it has one)", |s| &mut s.server_secret_edit))));
-    rows.push(el().px(18.0).pb(12.0).child(row().gap(10.0)
+    rows.push(el().w_full().px(18.0).pb(12.0).child(row().gap(10.0)
         .child(button("set-server", "Use this server", |s, _tx| s.set_manual_server(s.server_addr_edit.text.clone(), s.server_secret_edit.text.clone())))
         .child(button("clear-server", "Use built-in core", |s, _tx| s.set_manual_server(String::new(), String::new())))));
     rows
@@ -2307,17 +2327,17 @@ fn account_rows(s: &State) -> Vec<El> {
 fn playlist_rows(s: &State) -> Vec<El> {
     let mut rows = vec![setting("Playlists", Some("Xtream, M3U and Stalker playlists. They sync to your account when you sign in; until then they live on this device's server."), el())];
     match &s.playlists {
-        None => rows.push(el().px(18.0).py(8.0).child(label("Loading…", 13.0, 400.0, c(DIM)))),
-        Some(list) if list.is_empty() => rows.push(el().px(18.0).py(8.0).child(label("No playlists yet — add one below.", 13.0, 400.0, c(DIM)))),
+        None => rows.push(el().w_full().px(18.0).py(8.0).child(label("Loading…", 13.0, 400.0, c(DIM)))),
+        Some(list) if list.is_empty() => rows.push(el().w_full().px(18.0).py(8.0).child(label("No playlists yet — add one below.", 13.0, 400.0, c(DIM)))),
         Some(list) => for p in list { rows.push(playlist_row(p)); },
     }
     if let Some(n) = &s.playlist_note {
-        rows.push(el().px(18.0).pt(6.0).child(label(n.clone(), 12.5, 400.0, c(DIM))));
+        rows.push(el().w_full().px(18.0).pt(6.0).child(label(n.clone(), 12.5, 400.0, c(DIM)).truncate()));
     }
     if s.adding_playlist {
         rows.extend(add_playlist_form(s));
     } else {
-        rows.push(el().px(18.0).py(12.0).child(button("add-playlist-open", "Add a playlist", |s, _tx| s.adding_playlist = true)));
+        rows.push(el().w_full().px(18.0).py(12.0).child(button("add-playlist-open", "Add a playlist", |s, _tx| s.adding_playlist = true)));
     }
     rows
 }
@@ -2330,7 +2350,7 @@ fn playlist_row(p: &crate::PlaylistRow) -> El {
     let name = if p.name.is_empty() { detail.clone() } else { p.name.clone() };
     let (uid, on) = (p.uid.clone(), p.enabled);
     let uid_toggle = uid.clone();
-    el().px(18.0).py(10.0).child(row().gap(12.0).items_center()
+    el().w_full().px(18.0).py(10.0).child(row().w_full().gap(12.0).items_center()
         .child(col().grow(1.0).gap(2.0)
             .child(label(name, 14.0, 600.0, white(1.0)))
             .child(label(format!("{kind} · {detail}"), 12.5, 400.0, c(DIM))))
@@ -2345,7 +2365,7 @@ fn playlist_row(p: &crate::PlaylistRow) -> El {
 
 fn add_playlist_form(s: &State) -> Vec<El> {
     let url_hint = match s.pl_kind { 1 => "https://example.com/list.m3u", 2 => "http://portal.example:8080", _ => "http://provider.example:8000" };
-    let mut fields = col().gap(8.0)
+    let mut fields = col().w_full().gap(8.0)
         .child(text_field(&s.pl_name, "pl-name", "Name (optional)", |s| &mut s.pl_name))
         .child(text_field(&s.pl_url, "pl-url", url_hint, |s| &mut s.pl_url));
     fields = match s.pl_kind {
@@ -2356,8 +2376,8 @@ fn add_playlist_form(s: &State) -> Vec<El> {
     };
     vec![
         setting("Kind", None, segmented("pl-kind", &["Xtream", "M3U", "Stalker"], s.pl_kind as usize, |s, i, tx| { s.pl_kind = i as u8; s.stir(tx); })),
-        el().px(18.0).pt(4.0).child(fields),
-        el().px(18.0).py(12.0).child(row().gap(10.0)
+        el().w_full().px(18.0).pt(4.0).child(fields),
+        el().w_full().px(18.0).py(12.0).child(row().gap(10.0)
             .child(button("add-playlist", "Add playlist", |s, _tx| s.add_playlist()))
             .child(button("cancel-playlist", "Cancel", |s, _tx| s.adding_playlist = false))),
     ]
@@ -2403,14 +2423,14 @@ fn button(key: &'static str, text_: &str, press: fn(&mut State, &mut Tx)) -> El 
         .child(label(text_, 13.0, 600.0, Color::WHITE))
 }
 
-/// One text field, as the sign-in page's fields are drawn.
+/// One text field, as the sign-in page's fields are drawn: a fixed-height centred row carrying the
+/// chrome, with the input growing inside it. (Styling the bare input, or a plain box, collapsed to
+/// its intrinsic width — an empty input measures ~0 — so the placeholder spilled over neighbours.)
 fn text_field(edit: &rune::TextEdit, key: &'static str, hint: &str, pick: fn(&mut State) -> &mut rune::TextEdit) -> El {
-    // Height and chrome on the input itself (as Rune's examples do): wrapping it in a fixed-height
-    // box let its intrinsic height overflow and clip against neighbouring rows.
-    text_input(edit, TextStyle::new(14.0, 400.0)).key(key).label(hint)
-        .placeholder(hint, c(0x8A8A8A)).color(white(1.0))
-        .grow(1.0).shrink().min_w(0.0).h(44.0).px(14.0).radius(12.0)
-        .fill(white(0.06)).border(1.0, white(0.12)).cursor(Cursor::Text).on_edit(pick)
+    row().grow(1.0).shrink().min_w(0.0).h(44.0).radius(12.0).px(14.0).items_center()
+        .fill(white(0.06)).border(1.0, white(0.12)).cursor(Cursor::Text)
+        .child(text_input(edit, TextStyle::new(14.0, 400.0)).key(key).label(hint)
+            .placeholder(hint, c(0x8A8A8A)).color(white(1.0)).grow(1.0).shrink().min_w(0.0).on_edit(pick))
 }
 
 /// The one-time first-open choice. Every path sets Prefs::welcomed, so this never comes back;
