@@ -161,6 +161,10 @@ pub struct Play {
     /// Times direct play was tried again after the provider said it was busy (a 5xx: its connection limit).
     #[cfg(engine)]
     pub busy_tries: u32,
+    /// Source keys already tried (and left busy) this play, for auto-fallback; cleared on first picture.
+    pub tried_sources: Vec<String>,
+    /// A busy exhaustion asked poll to fetch sources for auto-fallback.
+    pub fallback_requested: bool,
 }
 
 impl Play {
@@ -321,6 +325,13 @@ pub struct State {
     pub source_filter: u8,
     /// What the last Save said, for a moment.
     pub source_note: Option<String>,
+    /// The player's Sources popover is open (same list/fetch as the title page's sheet).
+    pub player_sources: bool,
+    /// The player's episode selector is open, with the show's title page once loaded.
+    pub player_episodes: bool,
+    pub player_title: Option<model::TitlePage>,
+    /// A busy-exhausted play asked core for its sources to auto-fallback to another copy.
+    pub fallback_pending: bool,
     pub play: Option<Play>,
     pub images: Images,
     pub clock: f64,
@@ -997,7 +1008,7 @@ impl State {
         let target = if full { format!("{path}{}torrents=1", if path.contains('?') { "&" } else { "?" }) } else { path.to_string() };
         net::get(&self.handle, &target, move |s: &mut State, r: Result<model::Sources, String>, _| {
             let Ok(list) = r else { return };
-            let open = s.open.last().is_some_and(|o| o.sources.is_some());
+            let open = s.open.last().is_some_and(|o| o.sources.is_some()) || s.player_sources || s.fallback_pending;
             if !open || s.sources.as_ref().is_some_and(|(p, _)| *p != asked) { return; }
             // A quick answer never replaces a full one (it has no torrents).
             if !full && s.sources.as_ref().is_some_and(|(_, l)| l.torrents == "done") {
@@ -1020,6 +1031,10 @@ impl State {
                 });
             }
             s.sources = Some((asked, list));
+            if s.fallback_pending {
+                s.fallback_pending = false;
+                s.try_fallback_switch();
+            }
         });
     }
 
@@ -1038,6 +1053,101 @@ impl State {
 
     fn dismiss_sources(&mut self) {
         if let Some(o) = self.open.last_mut() { o.sources = None; }
+        self.player_sources = false;
+        self.player_episodes = false;
+    }
+
+    /// Opens the player's episode selector (shows with a known title only) and fetches its episodes.
+    pub fn open_player_episodes(&mut self) {
+        let Some(p) = &self.play else { return };
+        let Some(tmdb) = p.item.tmdb.filter(|_| p.item.show) else { return };
+        self.player_episodes = true;
+        self.player_title = None;
+        let path = format!("/api/title/show/{tmdb}?{}", self.source_query());
+        net::get(&self.handle, &path, |s: &mut State, r: Result<model::TitlePage, String>, _| {
+            if let Ok(page) = r { s.player_title = Some(page); }
+        });
+    }
+
+    /// Switches playback to another episode of the show (its own saved position, queue rebuilt).
+    pub fn switch_episode(&mut self, item: Playing, queue: Vec<Playing>) {
+        let Some(mut old) = self.play.take() else { return };
+        save_position(&self.handle, &mut old, true);
+        #[cfg(engine)]
+        flush_tap(&mut old);
+        if let Some(pl) = &old.player { pl.pause(); }
+        self.player_episodes = false;
+        self.play(item, queue);
+    }
+
+    /// Starts the busy-error auto-fallback fetch (poll calls this when fallback was requested).
+    fn start_fallback(&mut self) {
+        if self.fallback_pending { return; }
+        let Some(p) = &self.play else { return };
+        let Some(tmdb) = p.item.tmdb else { return };
+        self.fallback_pending = true;
+        let path = self.sources_path(tmdb, p.item.show, p.item.season.zip(p.item.episode));
+        self.fetch_sources(&path, false);
+    }
+
+    /// The sources path for a title identity (the title page sheet and the player popover share it).
+    fn sources_path(&self, tmdb: i64, show: bool, episode: Option<(i64, i64)>) -> String {
+        let mut path = format!("/api/sources/{}/{tmdb}?{}", if show { "show" } else { "movie" }, self.source_query());
+        if let Some((se, ep)) = episode { path.push_str(&format!("&s={se}&e={ep}")); }
+        path
+    }
+
+    /// Opens the player's Sources popover for what's playing (VOD with a known title only).
+    pub fn open_player_sources(&mut self) {
+        let Some(p) = &self.play else { return };
+        let Some(tmdb) = p.item.tmdb else { return };
+        let (show, ep) = (p.item.show, p.item.season.zip(p.item.episode));
+        self.player_sources = true;
+        self.sources = None;
+        self.source_filter = 0;
+        self.source_note = None;
+        let path = self.sources_path(tmdb, show, ep);
+        self.fetch_sources(&path, false);
+        self.fetch_sources(&path, true);
+    }
+
+    /// Switches playback to another source of the same title, at the current checkpoint.
+    pub fn switch_source(&mut self, mut item: Playing) {
+        let Some(mut old) = self.play.take() else { return };
+        update_checkpoint(&mut old);
+        let at_ms = (old.checkpoint * 1000.0) as i64;
+        let mut tried = std::mem::take(&mut old.tried_sources);
+        tried.push(old.item.media_key.clone());
+        save_position(&self.handle, &mut old, true);
+        #[cfg(engine)]
+        flush_tap(&mut old);
+        if let Some(pl) = &old.player { pl.pause(); }
+        let queue = old.queue.clone();
+        self.player_sources = false;
+        item.start = Some(at_ms);
+        item.tmdb = item.tmdb.or(old.item.tmdb);
+        item.show = old.item.show;
+        item.season = item.season.or(old.item.season);
+        item.episode = item.episode.or(old.item.episode);
+        if item.title.is_empty() { item.title = old.item.title.clone(); }
+        if item.subtitle.is_none() { item.subtitle = old.item.subtitle.clone(); }
+        item.next = queue.clone();
+        self.play(item, queue);
+        if let Some(p) = &mut self.play { p.tried_sources = tried; }
+    }
+
+    /// After a busy exhaustion fetched the sources: switch to the best untried non-torrent copy.
+    fn try_fallback_switch(&mut self) {
+        let Some(p) = &self.play else { return };
+        if p.error.is_none() || p.item.tmdb.is_none() { return; }
+        let Some((_, list)) = &self.sources else { return };
+        let current = p.item.media_key.clone();
+        let tried: Vec<String> = p.tried_sources.clone();
+        let Some(src) = list.sources.iter().find(|x| x.key != current && x.origin != "torrent" && !tried.contains(&x.key)) else { return };
+        let item = Playing { media_key: src.key.clone(), title: p.item.title.clone(), subtitle: p.item.subtitle.clone(),
+            tmdb: p.item.tmdb, show: p.item.show, season: p.item.season, episode: p.item.episode, ..Default::default() };
+        eprintln!("jasktv: provider busy on {current}; falling back to {}", src.key);
+        self.switch_source(item);
     }
 
     pub fn play(&mut self, item: Playing, queue: Vec<Playing>) {
@@ -1070,6 +1180,7 @@ impl State {
             video: Some(video),
             #[cfg(engine)]
             busy_tries: 0,
+            tried_sources: vec![], fallback_requested: false,
         });
         #[cfg(not(engine))]
         if self.play.as_ref().is_some_and(Play::is_live) {
@@ -1575,6 +1686,10 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             if n > 1 { s.hero[i] = (s.hero[i] + 1) % n; changed = true; tx.animated(); }
         }
     }
+    if s.play.as_ref().is_some_and(|p| p.fallback_requested) {
+        if let Some(p) = &mut s.play { p.fallback_requested = false; }
+        s.start_fallback();
+    }
     // Play pressed in the error state, or a busy-provider error whose retry time came: reopen at the checkpoint.
     if s.play.as_ref().is_some_and(|p| p.retry_requested || (p.retry_at > 0.0 && now >= p.retry_at)) {
         if let Some(p) = &mut s.play { p.retry_requested = false; p.retry_at = 0.0; }
@@ -1632,7 +1747,9 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         #[cfg(engine)]
         if let Some(v) = &p.video {
             if p.is_live() { p.duration = 0.0; }
+            let was_opened = p.opened;
             p.opened |= !v.loading();
+            if !was_opened && p.opened { p.tried_sources.clear(); }
             let (intro, credits) = v.skips();
             if p.item.intro.is_none() { p.item.intro = intro; }
             if p.item.credits.is_none() {
@@ -1680,7 +1797,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                     else { format!("Couldn't play this ({why})") });
                 // Busy is transient (the other stream ends, or core's idle work aborts): keep trying
                 // every 10 s after the fast retries above, for as long as the player stays open.
-                if busy { p.retry_at = now + 10.0; }
+                if busy { p.retry_at = now + 10.0; if p.item.tmdb.is_some() { p.fallback_requested = true; } }
                 p.offset = p.checkpoint;
                 p.video = None;
                 save_position(&s.handle, p, true);
@@ -1767,14 +1884,15 @@ fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
                     MediaKey::Pause => { if p.playing() { p.toggle(); } }
                     MediaKey::FastForward => s.seek_to(t + 10.0),
                     MediaKey::Rewind => s.seek_to(t - 10.0),
-                    MediaKey::Next if live => s.channel(1),
-                    MediaKey::Previous if live => s.channel(-1),
+                    MediaKey::Next => { if live { s.channel(1); } else if !p.queue.is_empty() { s.next(tx); } else { return false; } }
+                    MediaKey::Previous => { if live { s.channel(-1); } else if t > 15.0 { s.seek_to(0.0); } else { return false; } }
                     MediaKey::Stop => s.stop(tx),
                     _ => return false,
                 }
                 return true;
             }
             Key::Text(k) if k.eq_ignore_ascii_case("m") => { p.adjust_volume(None); return true; }
+            Key::Escape if s.player_sources || s.player_episodes => { s.dismiss_sources(); return true; }
             Key::Escape if p.panels_open() => { p.close_panels(); return true; }
             Key::Escape => { if s.fullscreen { tx.instant(); s.fullscreen = false; tx.set_full_screen(false); } else { s.stop(tx); } return true; }
             Key::Text(k) if k == " " || k.eq_ignore_ascii_case("k") => { p.toggle(); return true; }
@@ -1869,8 +1987,7 @@ pub fn start() {
     });
     spec.poll = Some(poll);
     let app = App::new(spec).titlebar(Titlebar::new(40.0)).on_key_capture(on_key);
-    // The TV remote's play, pause, rewind and fast-forward keys.
-    #[cfg(target_os = "android")]
+    // Hardware mediatransport keys (keyboard ⏯/⏭/⏮ and TV remotes) arrive as Key::Media in on_key.
     let app = app.media_keys();
     let app = app
         .on_focus(|s: &mut State, focused: bool, tx: &mut Tx| {
@@ -1919,7 +2036,8 @@ pub fn start() {
         hero_at: 0.0,
         hover_row: None,
         probes: HashMap::new(),
-        sources: None, sources_at: 0.0, source_filter: 0, source_note: None,
+        sources: None, sources_at: 0.0, source_filter: 0, source_note: None, player_sources: false, fallback_pending: false,
+        player_episodes: false, player_title: None,
         play: None,
         images: Images { cache: None, slots: RefCell::new(HashMap::new()) },
         clock: 0.0,

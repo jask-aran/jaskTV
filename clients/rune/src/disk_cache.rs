@@ -10,8 +10,11 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 pub const BLOCK: usize = 512 * 1024;
-const ENTRY_LIMIT: u64 = 24 << 30;
-const TOTAL_LIMIT: u64 = 32 << 30;
+/// Per-file and whole-cache caps: a 10 GiB episode shouldn't quietly keep 10 GiB. Beyond the entry
+/// cap, blocks simply aren't stored (playback reads from the provider as usual, rewinds within the
+/// stored prefix still hit disk); other entries prune LRU down to the total at each open.
+const ENTRY_LIMIT: u64 = 4 << 30;
+const TOTAL_LIMIT: u64 = 8 << 30;
 const FREE_RESERVE: u64 = 4 << 30;
 const EMPTY: u64 = u64::MAX;
 

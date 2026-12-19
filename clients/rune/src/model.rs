@@ -90,6 +90,12 @@ pub struct Playing {
     pub next: Vec<Playing>,
     /// Where to start, ms.
     pub start: Option<i64>,
+    /// Title identity for the player's Sources popover (stamped client-side at play time;
+    /// absent for casts and other items with no title page).
+    pub tmdb: Option<i64>,
+    pub show: bool,
+    pub season: Option<i64>,
+    pub episode: Option<i64>,
 }
 
 #[derive(Deserialize, Clone, Debug, Default, PartialEq)]

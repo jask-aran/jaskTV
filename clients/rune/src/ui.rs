@@ -701,7 +701,7 @@ fn watching_card(s: &State, w: &Watching, n: usize, line: &str) -> El {
         .on_hover_change(hover(&w.card)).tv_follow(&w.card, Some(line), &format!("watching-{n}"))
         .help("Open title").tv().on_press(move |s: &mut State, tx: &mut Tx| {
             if item.card.tmdb.is_none() {
-                if let Some(play) = item.play.clone() { s.play(play.clone(), play.next); return; }
+                if let Some(mut play) = item.play.clone() { stamp_identity(&mut play, &item.card, item.season.zip(item.episode)); s.play(play.clone(), play.next); return; }
             }
             s.open_card(item.card.clone(), tx);
         })
@@ -779,7 +779,7 @@ fn keep_watching_row(s: &State, w: &Watching, i: usize) -> El {
         .help("Open title")
         .tv().on_press(move |s: &mut State, tx: &mut Tx| {
             if item.card.tmdb.is_none() {
-                if let Some(play) = item.play.clone() { s.play(play.clone(), play.next); return; }
+                if let Some(mut play) = item.play.clone() { stamp_identity(&mut play, &item.card, item.season.zip(item.episode)); s.play(play.clone(), play.next); return; }
             }
             s.open_card(item.card.clone(), tx);
         })
@@ -789,7 +789,8 @@ fn keep_watching_row(s: &State, w: &Watching, i: usize) -> El {
             .child(label(detail, 11.0, 400.0, white(0.55)).truncate()));
     let mut row = row().w_full().h(WATCH_H).items_center().child(open);
     if let Some(play) = &w.play {
-        let play = play.clone();
+        let mut play = play.clone();
+        stamp_identity(&mut play, &w.card, w.season.zip(w.episode));
         row = row.child(el().key(format!("kw-play-{i}")).size(30.0, 30.0).radius(15.0).center()
             .fill(white(0.10)).hover_fill(white(0.22)).cursor(Cursor::Pointer)
             .help(if w.up_next { "Play next episode" } else { "Resume" }).tv()
@@ -1227,12 +1228,21 @@ fn title_badges(s: &State, card: &Card, page: Option<&TitlePage>, d: Option<&Det
 fn playing(card: &Card, e: &Episode) -> Playing {
     Playing { url: e.url.clone(), media_key: e.media_key.clone(),
         title: if card.show { episode_title(e) } else { card.title.clone() }, subtitle: card.show.then(|| card.title.clone()),
-        intro: e.intro, credits: e.credits, start: e.position.as_ref().filter(|p| !p.finished()).map(|p| p.p), next: vec![] }
+        intro: e.intro, credits: e.credits, start: e.position.as_ref().filter(|p| !p.finished()).map(|p| p.p), next: vec![],
+        tmdb: card.tmdb, show: card.show, season: Some(e.season), episode: Some(e.episode) }
 }
 
 fn movie_copy(card: &Card, cp: &MovieCopy) -> Playing {
     Playing { url: cp.url.clone(), media_key: cp.media_key.clone(), title: card.title.clone(),
-        start: cp.position.as_ref().filter(|p| !p.finished()).map(|p| p.p), ..Default::default() }
+        start: cp.position.as_ref().filter(|p| !p.finished()).map(|p| p.p),
+        tmdb: card.tmdb, show: card.show, ..Default::default() }
+}
+
+/// Stamps title identity onto a Playing that arrived without it (server continuation plays).
+fn stamp_identity(item: &mut Playing, card: &Card, ep: Option<(i64, i64)>) {
+    if item.tmdb.is_none() { item.tmdb = card.tmdb; }
+    if !item.show && card.show { item.show = true; }
+    if item.season.is_none() { if let Some((s, e)) = ep { item.season = Some(s); item.episode = Some(e); } }
 }
 
 fn episode_title(e: &Episode) -> String {
@@ -1246,6 +1256,9 @@ fn episode_title(e: &Episode) -> String {
 fn play_title(s: &mut State, item: &Playing, episode: Option<(i64, i64)>) {
     let Some(o) = s.open.last_mut() else { return };
     o.sources = None;
+    let mut item = item.clone();
+    stamp_identity(&mut item, &o.card.clone(), episode);
+    let item = &item;
     let next = if !item.next.is_empty() { item.next.clone() } else { match (episode, &o.page) {
         (Some(key), Some(page)) => page.merged().into_iter()
             .skip_while(|(e, _)| (e.season, e.episode) != key).skip(1)
@@ -1478,6 +1491,63 @@ fn health(seeders: i64) -> &'static str {
 /// Sources, as a desktop dialog: every copy of the film (or the episode), from your server, your playlists and
 /// Prowlarr, as one list (the server's /api/sources). Each line says what it is (version, picture, codec, HDR,
 /// sound, size, seeders) and where it's from, and has Play and Save to server. Filters across the top.
+/// The player's episode selector: every episode of the show (merged sources), grouped by season.
+/// Pressing one starts it from its own saved position with the rest of the season queued behind it.
+fn episode_sheet(s: &State, p: &Play, w: f32, h: f32) -> El {
+    let heading = p.item.subtitle.clone().unwrap_or_else(|| p.item.title.clone());
+    let mut body = col().w_full().px(16.0).pb(16.0).gap(2.0);
+    match &s.player_title {
+        None => body = body.child(label("Finding episodes…", 14.0, 400.0, c(DIM)).px(12.0).py(16.0)),
+        Some(page) => {
+            let merged = page.merged();
+            let mut last_season: Option<i64> = None;
+            for (idx, (ep, _count)) in merged.iter().enumerate() {
+                let ep = ep.clone();
+                if last_season != Some(ep.season) {
+                    last_season = Some(ep.season);
+                    let name = if ep.season == 0 { "Specials".to_string() } else { format!("Season {}", ep.season) };
+                    body = body.child(label(name.to_uppercase(), 11.0, 700.0, c(0x8E8E8E)).px(12.0).pt(12.0).pb(4.0));
+                }
+                let current = p.item.season == Some(ep.season) && p.item.episode == Some(ep.episode);
+                let status = if watched(&ep) { "Watched" } else if let Some(pos) = &ep.position {
+                    let pct = if pos.d > 0 { ((pos.p as f64 / pos.d as f64) * 100.0).round() as i64 } else { 0 };
+                    if pct > 0 { format!("{pct}%") } else { String::new() }
+                } else { String::new() };
+                let item = playing(&page.card, &ep);
+                let queue: Vec<Playing> = merged[idx + 1..].iter().map(|(e, _)| playing(&page.card, e)).collect();
+                let mut row = row().key(format!("ep-{}-{}", ep.season, ep.episode)).w_full().min_h(52.0).px(12.0).py(8.0).gap(12.0).radius(12.0).items_center()
+                    .fill(white(if current { 0.12 } else { 0.0 })).hover(white(0.06)).cursor(Cursor::Pointer).focusable(true).press_on_return()
+                    .tv().on_press(move |s: &mut State| s.switch_episode(item, queue))
+                    .child(label(ep.label.clone(), 13.0, 700.0, if current { Color::WHITE } else { c(0xA8A8A8) }).w(64.0))
+                    .child(col().grow(1.0).shrink().gap(2.0)
+                        .child(label(ep.name.clone().unwrap_or_else(|| ep.label.clone()), 14.0, 600.0, Color::WHITE).truncate())
+                        .child(label(status, 12.0, 500.0, c(0x8E8E8E)).truncate()));
+                if current {
+                    row = row.child(el().h(20.0).px(8.0).radius(10.0).center().fill(white(0.9))
+                        .child(label("Playing", 10.0, 700.0, Color::BLACK)));
+                }
+                body = body.child(row);
+            }
+            if merged.is_empty() { body = body.child(label("No episodes found.", 14.0, 400.0, c(DIM)).px(12.0).py(16.0)); }
+        }
+    }
+    let head = row().w_full().items_center().gap(12.0).px(28.0).pt(22.0).pb(12.0)
+        .child(col().grow(1.0).shrink().gap(3.0)
+            .child(label(heading, 22.0, 700.0, Color::WHITE).truncate())
+            .child(label("Episodes", 13.0, 500.0, c(0xA8A8A8)).truncate()))
+        .child(el().key("close-episodes").size(34.0, 34.0).radius(17.0).center().fill(white(0.07)).hover_fill(white(0.16))
+            .label("Close Episodes").help("Close (Esc)").cursor(Cursor::Pointer).focus_ring(2.0, 1.0, Color::WHITE)
+            .focusable(true).press_on_return().on_press(State::dismiss_sources).child(icon(&icons::CLOSE, 16.0).color(Color::WHITE)));
+    let panel = glass(col().key("episodes-sheet").w((w - 80.0).clamp((w - 16.0).min(560.0), 980.0)).radius(20.0), 28.0, 0.9)
+        .gradient(white(0.05), black(0.2)).border_gradient(1.0, white(0.3), white(0.1))
+        .role("dialog").label("Episodes").modal(true, State::dismiss_sources).directional_focus()
+        .child(head)
+        .child(col().key("episode-list").w_full().min_h(0.0).max_h((h * 0.82 - 130.0).max(200.0))
+            .scroll(ScrollSpec::default()).scroll_edge_fade(12.0).child(body));
+    col().key("episodes-scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(black(0.5))
+        .child(col().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center().child(panel))
+}
+
 fn sources_sheet(s: &State, card: &Card, page: &TitlePage, sheet: crate::SourcesSheet, w: f32, h: f32) -> El {
     let matches = |e: &&Episode| sheet.episode.is_none_or(|key| (e.season, e.episode) == key);
     let heading = if let Some((season, number)) = sheet.episode {
@@ -1602,6 +1672,7 @@ fn source_line(s: &State, card: &Card, src: &Source, recommended: bool, episode:
         format!("S{season} E{number}")
     } else { card.title.clone() };
     let item = Playing { url: String::new(), media_key: src.key.clone(), title,
+        tmdb: card.tmdb, show: card.show, season: episode.map(|e| e.0), episode: episode.map(|e| e.1),
         subtitle: card.show.then(|| card.title.clone()),
         start: src.position.as_ref().filter(|p| !p.finished()).map(|p| p.p)
             .or_else(|| previous.and_then(|p| p.start)).filter(|at| probe.as_ref().is_none_or(|p| *at < (p.duration * 1000.0) as i64)),
@@ -1620,9 +1691,10 @@ fn source_line(s: &State, card: &Card, src: &Source, recommended: bool, episode:
             .focusable(true).press_on_return().on_press(move |s: &mut State| s.save_source(&save, episode))
             .child(icon(&icons::SERVER, 16.0).color(Color::WHITE)).child(label("Save to server", 12.0, 600.0, Color::WHITE)));
     }
+    let switch_item = item.clone();
     let play = row().key(format!("play-{}", src.key)).h(36.0).px(16.0).gap(6.0).radius(18.0).items_center().cursor(Cursor::Pointer)
         .fill(white(if recommended { 0.92 } else { 0.16 })).hover_fill(white(if recommended { 1.0 } else { 0.26 }))
-        .focusable(true).press_on_return().on_press(move |s: &mut State| play_title(s, &item, episode))
+        .focusable(true).press_on_return().on_press(move |s: &mut State| if s.player_sources { s.switch_source(switch_item.clone()); } else { play_title(s, &item, episode); })
         .child(icon(&icons::PLAY, 15.0).color(if recommended { Color::BLACK } else { Color::WHITE }))
         .child(label("Play", 13.0, 700.0, if recommended { Color::BLACK } else { Color::WHITE }));
     let play = if recommended { play.autofocus() } else { play };
@@ -1767,6 +1839,17 @@ fn player(s: &State, p: &Play, w: f32, h: f32) -> El {
         root = root.child(col().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center()
             .child(el().key("opening").size(44.0, 44.0).radius(22.0).border_gradient(3.5, white(0.95), white(0.0)).rotate(turn)));
     }
+    // The Sources and Episodes popovers, over the picture.
+    if s.player_sources {
+        if let Some(tmdb) = p.item.tmdb {
+            let card = Card { title: p.item.subtitle.clone().unwrap_or_else(|| p.item.title.clone()), tmdb: Some(tmdb), show: p.item.show, ..Default::default() };
+            let sheet = crate::SourcesSheet { episode: p.item.season.zip(p.item.episode), expanded: true };
+            root = root.child(sources_sheet(s, &card, &TitlePage::default(), sheet, w, h));
+        }
+    }
+    if s.player_episodes {
+        root = root.child(episode_sheet(s, p, w, h));
+    }
     // Skip intro / Skip credits / Next episode, where the server found them.
     let in_range = |r: Option<[f64; 2]>| r.filter(|r| t >= r[0] && t < r[1] - 1.0);
     let skip = if let Some(r) = in_range(p.item.intro) { Some(("Skip intro".to_string(), Some(r[1]))) }
@@ -1909,6 +1992,15 @@ fn player(s: &State, p: &Play, w: f32, h: f32) -> El {
                 .cursor(Cursor::Pointer).help("Speed").child(label(format!("{rate}×"), 13.0, 700.0, Color::WHITE))
         };
         buttons = buttons.child(speed.key("speed").tv().on_press(|s: &mut State| if let Some(p) = &mut s.play { p.toggle_menu(PlayerMenu::Speed); }));
+    }
+    // Sources and Episodes popovers (VOD with a known title; episodes only for shows).
+    if p.item.tmdb.is_some() && !p.is_live() {
+        buttons = buttons.child(player_circle(&icons::LAYERS, "Sources", 44.0).key("player-sources")
+            .tv().on_press(|s: &mut State| s.open_player_sources()));
+        if p.item.show {
+            buttons = buttons.child(player_circle(&icons::LIBRARY, "Episodes", 44.0).key("player-episodes")
+                .tv().on_press(|s: &mut State| s.open_player_episodes()));
+        }
     }
     // The sleep timer: each press steps 15, 30, 60, 90 minutes, then off; set, it shows the minutes left.
     let sleep = match s.sleep {
