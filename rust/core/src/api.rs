@@ -567,8 +567,8 @@ impl Api {
         }
     }
 
-    fn raw_ranges(&self, core: &Core, key: &str) -> Option<Value> {
-        self.skips.lock().unwrap().get(key).cloned().or_else(|| core.link.shared("sk", key))
+    fn raw_ranges(&self, link: &crate::link::Link, key: &str) -> Option<Value> {
+        self.skips.lock().unwrap().get(key).cloned().or_else(|| link.shared("sk", key))
     }
 
     /// Fingerprint-detected ranges for a media key: this core's own detection first, then the
@@ -581,7 +581,7 @@ impl Api {
             "intro": Value::Null, "credits": Value::Null,
             "introPrints": intro_refs, "creditsPrints": credits_refs,
         });
-        if let Some(src) = self.raw_ranges(core, key) {
+        if let Some(src) = self.raw_ranges(&core.link, key) {
             return json!({
                 "intro": src["intro"].clone(),
                 "credits": src["credits"].clone(),
@@ -592,7 +592,7 @@ impl Api {
         if let Some(ix) = self.index() {
             if let Some(neighbours) = self.neighbour_keys(core, &ix, key) {
                 for nk in neighbours {
-                    if let Some(src) = self.raw_ranges(core, &nk) {
+                    if let Some(src) = self.raw_ranges(&core.link, &nk) {
                         let empty = Value::Array(vec![]);
                         let irefs = src["introPrints"].clone();
                         let crefs = src["creditsPrints"].clone();
@@ -644,67 +644,90 @@ impl Api {
             return (500, json!({ "error": "couldn't store the prints" }));
         }
         if let Some(ix) = self.index() { self.detect_skips(core, &ix, key); }
-        self.classify_ingest(core, key, duration, &v);
         (200, json!({ "ok": true }))
     }
 
-    /// Model proposals from mel features in the same ingest, for fields fingerprinting hasn't
-    /// settled: a sustained music-without-speech run in the head is an intro candidate, the last
-    /// such run in the tail a credits candidate. Merges per-field over whatever is already stored.
-    fn classify_ingest(&self, core: &Core, key: &str, duration: f64, v: &Value) {
-        let deq = |o: &Value| -> Vec<[f32; 32]> {
-            o.as_array().map(|a| a.iter().filter_map(|w| {
-                w.as_array().map(|b| crate::skips::mel_dequantize(&b.iter().filter_map(|n| n.as_u64().map(|u| u.min(255) as u8)).collect::<Vec<u8>>()))
-            }).collect()).unwrap_or_default()
-        };
-        // Hysteresis runs (enter ≥0.65 for ≥15 s, extend while ≥0.5); intro = longest run (a cold-open
-        // sting is shorter than the real titles), credits = last run. Tuned offline (see skips.rs).
-        let runs = |feats: &[[f32; 32]], from: f64, first: bool, max_len: f64| -> Option<[f64; 2]> {
-            if feats.len() < 15 { return None; }
-            let scores: Vec<f32> = feats.iter().map(crate::skips::classify_window).collect();
-            let smooth: Vec<f32> = (0..scores.len()).map(|i| {
-                let (a, b) = (i.saturating_sub(2), (i + 3).min(scores.len()));
-                scores[a..b].iter().sum::<f32>() / (b - a) as f32
-            }).collect();
-            let mut found: Option<[f64; 2]> = None;
-            let mut i = 0;
-            while i < smooth.len() {
-                if smooth[i] < 0.65 { i += 1; continue; }
-                let mut j = i;
-                while j < smooth.len() && smooth[j] >= 0.5 { j += 1; }
-                if j - i >= 15 {
-                    let (mut a, mut b) = (i, j);
-                    while a > 0 && smooth[a - 1] >= 0.5 { a -= 1; }
-                    while b < smooth.len() && smooth[b] >= 0.5 { b += 1; }
-                    let cand = [from + a as f64, from + b as f64];
-                    if cand[1] - cand[0] <= max_len {
-                        if first {
-                            if found.is_none_or(|f| cand[1] - cand[0] > f[1] - f[0]) { found = Some(cand); }
-                        } else {
-                            found = Some(cand);
-                        }
-                    }
+    /// A tap segment's 32 kHz PCM (gzipped s16le body; ?k=&duration=&kind=head|tail&from=): the
+    /// embedding classification runs on a background thread (it is seconds of CPU) and results land
+    /// via the usual skips store/poll. Nothing was fetched from the provider for this.
+    fn ingest_pcm(self: &Arc<Self>, core: &Core, query: &HashMap<String, String>, body: &[u8]) -> (u16, Value) {
+        let err = |e: &str| (400, json!({ "error": e }));
+        let Some(key) = query.get("k").filter(|k| !k.is_empty()) else { return err("expected k"); };
+        let duration = query.get("duration").and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+        let head = query.get("kind").is_none_or(|s| s == "head");
+        let from = query.get("from").and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+        let mut raw = Vec::new();
+        {
+            use std::io::Read as _;
+            let mut dec = flate2::read::GzDecoder::new(body);
+            if dec.by_ref().take(64 << 20).read_to_end(&mut raw).is_err() { return err("couldn't unpack the audio"); }
+        }
+        let samples: Vec<f32> = raw.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0).collect();
+        if samples.len() < 30 * 32000 { return err("segment too short"); }
+        let (api, link, key) = (self.clone(), core.link.clone(), key.clone());
+        std::thread::spawn(move || api.classify_pcm(link, key, duration, head, from, samples));
+        (200, json!({ "ok": true }))
+    }
+
+    /// Embedding scores over one segment -> candidate range -> stored (per-field, under any
+    /// fingerprint range; provenance "model" so it can never downgrade one on sync).
+    fn classify_pcm(&self, link: Arc<crate::link::Link>, key: String, duration: f64, head: bool, from: f64, samples: Vec<f32>) {
+        let mel = crate::skips::efficientat_mel(&samples);
+        let embs = crate::skips::embed_windows(&mel, 500, 200);
+        if embs.is_empty() { return; }
+        let scores: Vec<f32> = embs.iter().map(crate::skips::classify_embedding).collect();
+        let smooth: Vec<f32> = (0..scores.len()).map(|i| {
+            let (a, b) = (i.saturating_sub(2), (i + 3).min(scores.len()));
+            scores[a..b].iter().sum::<f32>() / (b - a) as f32
+        }).collect();
+        let max_len = if head { 330.0 } else { 900.0 };
+        let mut found: Option<[f64; 2]> = None;
+        let mut i = 0;
+        while i < smooth.len() {
+            if smooth[i] < 0.65 { i += 1; continue; }
+            let mut j = i;
+            while j < smooth.len() && smooth[j] >= 0.5 { j += 1; }
+            if j - i >= 8 {
+                let (mut a, mut b) = (i, j);
+                while a > 0 && smooth[a - 1] >= 0.5 { a -= 1; }
+                while b < smooth.len() && smooth[b] >= 0.5 { b += 1; }
+                let cand = [from + a as f64 * 2.0, from + b as f64 * 2.0 + 5.0];
+                if cand[1] - cand[0] <= max_len {
+                    // Longest qualifying run wins for both: a real title/credits song outlasts
+                    // incidental score stings before/after it.
+                    if found.is_none_or(|f| cand[1] - cand[0] > f[1] - f[0]) { found = Some(cand); }
                 }
-                i = j.max(i + 1);
             }
-            found
+            i = j.max(i + 1);
+        }
+        let Some(cand) = found else { return };
+        let cur = self.raw_ranges(&link, &key);
+        let prev_intro = cur.as_ref().and_then(|c| range_of(&c["intro"]));
+        let prev_credits = cur.as_ref().and_then(|c| range_of(&c["credits"]));
+        let (intro, credits) = if head {
+            if prev_intro.is_some() { return; }
+            (Some(cand), prev_credits)
+        } else {
+            if prev_credits.is_some() { return; }
+            (prev_intro, Some(cand))
         };
-        let head = deq(&v["melHead"]);
-        let tail = deq(&v["melTail"]);
-        let tail_from = v["tail"]["from"].as_f64().unwrap_or((duration - 360.0).max(0.0));
-        let cur = self.raw_ranges(core, key);
-        let mut want_intro = runs(&head, 0.0, true, 330.0);
-        let mut want_credits = runs(&tail, tail_from, false, 900.0);
-        if cur.as_ref().is_some_and(|c| c["intro"].is_array()) { want_intro = None; }
-        if cur.as_ref().is_some_and(|c| c["credits"].is_array()) { want_credits = None; }
-        if want_intro.is_none() && want_credits.is_none() { return; }
-        let merged_intro = want_intro.or_else(|| cur.as_ref().and_then(|c| range_of(&c["intro"])));
-        let merged_credits = want_credits.or_else(|| cur.as_ref().and_then(|c| range_of(&c["credits"])));
-        let head_prints: Vec<u32> = v["head"]["prints"].as_array().map(|a| a.iter().filter_map(|n| n.as_u64().and_then(|u| u32::try_from(u).ok())).collect()).unwrap_or_default();
-        let tail_prints: Vec<u32> = v["tail"]["prints"].as_array().map(|a| a.iter().filter_map(|n| n.as_u64().and_then(|u| u32::try_from(u).ok())).collect()).unwrap_or_default();
-        let intro_refs = range_refs(merged_intro, 0.0, &head_prints, 1406);
-        let credits_refs = range_refs(merged_credits, tail_from, &tail_prints, 1875);
-        self.store_skips(core, key, merged_intro, merged_credits, intro_refs, credits_refs, "model");
+        let u32s = |o: Option<&Value>| -> Vec<u32> {
+            o.and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|n| n.as_u64().and_then(|u| u32::try_from(u).ok())).collect()).unwrap_or_default()
+        };
+        let prints = crate::skips::read_prints(&self.dir.join("fingerprints-provider"), &print_id(&key));
+        let intro_refs = if head {
+            prints.as_ref().map(|p| range_refs(intro, 0.0, &p.head, 1406)).unwrap_or_default()
+        } else {
+            u32s(cur.as_ref().map(|c| &c["introPrints"]))
+        };
+        let credits_refs = if head {
+            u32s(cur.as_ref().map(|c| &c["creditsPrints"]))
+        } else {
+            prints.as_ref().map(|p| range_refs(credits, p.tail_from, &p.tail, 1875)).unwrap_or_default()
+        };
+        let _ = duration;
+        eprintln!("api: model proposed {} for {key}: {cand:?}", if head { "intro" } else { "credits" });
+        self.store_skips(&link, &key, intro, credits, intro_refs, credits_refs, "model");
     }
 
     /// Intro/credits for provider episodes around the one whose prints just arrived, from their
@@ -760,15 +783,15 @@ impl Api {
             let Some(key) = episodes[j]["mediaKey"].as_str() else { continue };
             let intro_refs = ref_frames(intro, 0.0, &mine.head, 1406);
             let credits_refs = ref_frames(credits, mine.tail_from, &mine.tail, 1875);
-            self.store_skips(core, key, intro, credits, intro_refs, credits_refs, "fp");
+            self.store_skips(&core.link, key, intro, credits, intro_refs, credits_refs, "fp");
         }
     }
 
-    fn store_skips(&self, core: &Core, key: &str, intro: Option<[f64; 2]>, credits: Option<[f64; 2]>, intro_refs: Vec<u32>, credits_refs: Vec<u32>, src: &str) {
+    fn store_skips(&self, link: &crate::link::Link, key: &str, intro: Option<[f64; 2]>, credits: Option<[f64; 2]>, intro_refs: Vec<u32>, credits_refs: Vec<u32>, src: &str) {
         // Provenance rides along: on sync, a fingerprint range outranks a classifier proposal
         // however new the proposal's stamp is (see Link::apply_client_record).
         let value = json!({ "intro": intro, "credits": credits, "introPrints": intro_refs, "creditsPrints": credits_refs, "src": src });
-        if self.raw_ranges(core, key).as_ref() == Some(&value) { return; }
+        if self.raw_ranges(link, key).as_ref() == Some(&value) { return; }
         {
             let mut m = self.skips.lock().unwrap();
             m.insert(key.to_string(), value.clone());
@@ -778,8 +801,8 @@ impl Api {
             }
         }
         eprintln!("api: skips {key}: intro {intro:?} credits {credits:?}");
-        if core.link.identity().is_some() {
-            let (link, key) = (core.link.clone(), key.to_string());
+        if link.identity().is_some() {
+            let (link, key) = (link.clone(), key.to_string());
             std::thread::spawn(move || {
                 if let Err(e) = link.put_record("sk", &key, value) { eprintln!("api: skips record not synced: {e}"); }
             });

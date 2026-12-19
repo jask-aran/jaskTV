@@ -38,14 +38,6 @@ pub fn audio_prints(pcm: &[f32]) -> Vec<u32> {
     skips::prints_of(pcm)
 }
 
-/// Log-mel features per second of mono 8 kHz audio, and their quantised wire form.
-pub fn mel_features(pcm: &[f32]) -> Vec<[f32; 32]> {
-    skips::mel_features(pcm)
-}
-
-pub fn mel_quantize(features: &[[f32; 32]]) -> Vec<Vec<u8>> {
-    skips::mel_quantize(features)
-}
 mod guides;
 mod meta;
 
@@ -482,6 +474,15 @@ impl Core {
             }
             (["api", "direct"], _) if authorised || local => {
                 self.api.direct(self, request, query.get("k").map(String::as_str).unwrap_or(""));
+                return;
+            }
+            // A tap segment's 32 kHz PCM (gzipped s16le): too large for the generic API body's limit.
+            (["api", "skips", "pcm"], _) if authorised || local => {
+                let mut body = Vec::new();
+                let mut limited = std::io::Read::take(request.as_reader(), 64 << 20);
+                let _ = std::io::Read::read_to_end(&mut limited, &mut body);
+                let (code, v) = self.api.ingest_pcm(self, &query, &body);
+                let _ = request.respond(json_response(v).with_status_code(code));
                 return;
             }
             (["api", rest @ ..], _) if authorised || local => {
