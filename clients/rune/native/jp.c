@@ -162,6 +162,48 @@ static void q_clear(Queue *q) {
     q->eof = 0;
 }
 
+// The packet's time on the player clock, or a negative sentinel when it has no timestamp.
+static double packet_time(const Jp *j, const AVPacket *p) {
+    if (!p) return -1.0;
+    int64_t ts = p->pts != AV_NOPTS_VALUE ? p->pts : p->dts;
+    return ts == AV_NOPTS_VALUE ? -1.0 : ts * av_q2d(j->time_bases[p->stream_index]) - j->start;
+}
+
+// Keep the requested node and all later packets, including an end-of-stream marker.
+static void q_trim_before(Queue *q, const Node *keep) {
+    while (q->head && q->head != keep) {
+        AVPacket *p = q_take(q);
+        av_packet_free(&p);
+    }
+}
+
+// A forward seek can reuse the next independently decodable picture already in the queue.
+// Preserve decoder order (including B-frames), and retain audio just before the landing picture.
+// Check both queues before touching either; a missing keyframe or audio falls back to the demuxer seek.
+static int seek_buffered(Jp *j, double target, int audio) {
+    if (j->seek_req || j->failed || audio != j->selected_audio || target > j->read_to) return 0;
+    Node *key = NULL, *sound = NULL;
+    double landing = 0.0;
+    for (Node *n = j->vq.head; n && n->pkt; n = n->next) {
+        if (!(n->pkt->flags & AV_PKT_FLAG_KEY)) continue;
+        double at = packet_time(j, n->pkt);
+        if (at >= target) { key = n; landing = at; break; }
+    }
+    if (!key) return 0;
+    if (audio >= 0) {
+        for (Node *n = j->aq.head; n && n->pkt; n = n->next) {
+            double at = packet_time(j, n->pkt);
+            if (at < 0) continue;
+            if (at > landing) break;
+            sound = n;
+        }
+        if (!sound || landing - packet_time(j, sound->pkt) > 1.0) return 0;
+    }
+    q_trim_before(&j->vq, key);
+    if (sound) q_trim_before(&j->aq, sound);
+    return 1;
+}
+
 // NVDEC on the NVIDIA GPU that drives the app's D3D11 adapter when the driver says which one that is, else on the
 // first NVIDIA GPU (its pictures are copied back to memory either way). NULL without an NVIDIA driver.
 typedef int (__stdcall *CuInit)(unsigned);
@@ -609,8 +651,10 @@ static DWORD WINAPI demux(void *arg) {
             ReleaseSRWLockExclusive(&j->lock);
             continue;
         }
-        // Read ahead up to ~96 MB, or 900 video packets, whichever comes first.
-        int full = j->vq.bytes + j->aq.bytes > (96 << 20) || j->vq.count > 900 || (j->vq.eof && j->aq.eof);
+        // Bound by both compressed memory and time. The packet cap protects streams without timestamps.
+        double first = j->vq.head ? packet_time(j, j->vq.head->pkt) : -1.0;
+        int full = j->vq.bytes + j->aq.bytes >= (192LL << 20) || j->vq.count >= 3600 ||
+            (first >= 0.0 && j->read_to - first >= 60.0) || (j->vq.eof && j->aq.eof);
         if (full) { SleepConditionVariableSRW(&j->moved, &j->lock, 20, 0); ReleaseSRWLockExclusive(&j->lock); continue; }
         ReleaseSRWLockExclusive(&j->lock);
         int r = av_read_frame(j->ic, pkt);
@@ -1286,6 +1330,14 @@ __declspec(dllexport) int jp_next_audio(Jp *j, const float **data, double *pts, 
 __declspec(dllexport) int jp_seek(Jp *j, double seconds, int forward, int audio) {
     AcquireSRWLockExclusive(&j->lock);
     int serial = ++j->serial;
+    if (forward && seek_buffered(j, seconds, audio)) {
+        // The demuxer continues from its existing position. Future subtitle cues were
+        // decoded while reading ahead and remain valid.
+        WakeAllConditionVariable(&j->moved);
+        ReleaseSRWLockExclusive(&j->lock);
+        timing(GetTickCount64(), "buffered keyframe seek");
+        return serial;
+    }
     j->subtitle_generation++;
     j->cue_count = j->cue_next = 0;
     j->seek_req = 1;
