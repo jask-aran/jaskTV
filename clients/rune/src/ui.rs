@@ -2208,13 +2208,14 @@ fn playlist_row(p: &crate::PlaylistRow) -> El {
         else if !p.mac_address.is_empty() { p.mac_address.clone() } else { host.to_string() };
     let name = if p.name.is_empty() { detail.clone() } else { p.name.clone() };
     let (uid, on) = (p.uid.clone(), p.enabled);
+    let uid_toggle = uid.clone();
     el().px(18.0).py(10.0).child(row().gap(12.0).items_center()
         .child(col().grow(1.0).gap(2.0)
             .child(label(name, 14.0, 600.0, white(1.0)))
             .child(label(format!("{kind} · {detail}"), 12.5, 400.0, c(DIM))))
         .child(el().key(format!("pl-toggle-{uid}")).w(44.0).h(24.0).radius(12.0).cursor(Cursor::Pointer).tv()
             .fill(if on { white(0.9) } else { white(0.14) }).border(1.0, white(0.12))
-            .on_press(move |s: &mut State, _tx: &mut Tx| s.set_playlist_enabled(uid.clone(), !on))
+            .on_press(move |s: &mut State, _tx: &mut Tx| s.set_playlist_enabled(uid_toggle.clone(), !on))
             .child(el().size(20.0, 20.0).radius(10.0).absolute(if on { 21.0 } else { 3.0 }, 3.0).fill(if on { c(0x111111) } else { white(1.0) })))
         .child(el().key(format!("pl-remove-{uid}")).h(32.0).px(12.0).radius(16.0).center().cursor(Cursor::Pointer).tv()
             .on_press(move |s: &mut State, _tx: &mut Tx| s.remove_playlist(uid.clone()))

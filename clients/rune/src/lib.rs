@@ -1350,7 +1350,7 @@ fn poll_tap(p: &mut Play) {
         let new32 = v.tap32_read(p.tap32_from, (total32 - p.tap32_from) as usize);
         p.tap32_from = total32;
         if !p.pcm_head_done {
-            let want = (600 * 32000).saturating_sub(p.head32_buf.len());
+            let want = (600usize * 32000).saturating_sub(p.head32_buf.len());
             p.head32_buf.extend_from_slice(&new32[..want.min(new32.len())]);
             if p.head32_buf.len() >= 600 * 32000 {
                 p.pcm_head_done = true;
@@ -1360,7 +1360,7 @@ fn poll_tap(p: &mut Play) {
             }
         }
         if p.tail_active {
-            let want = (360 * 32000).saturating_sub(p.tail32_buf.len());
+            let want = (360usize * 32000).saturating_sub(p.tail32_buf.len());
             p.tail32_buf.extend_from_slice(&new32[..want.min(new32.len())]);
         }
     }
@@ -1368,14 +1368,14 @@ fn poll_tap(p: &mut Play) {
         let new = v.tap_read(p.tap_from, (total - p.tap_from) as usize);
         p.tap_from = total;
         if !p.head_done {
-            let want = (600 * 8000).saturating_sub(p.head_buf.len());
+            let want = (600usize * 8000).saturating_sub(p.head_buf.len());
             let take = &new[..want.min(new.len())];
             p.head_buf.extend_from_slice(take);
             if p.head_prints.len() < 4800 { feed_prints(&mut p.head_carry, &mut p.head_prints, take); }
             if p.head_buf.len() >= 600 * 8000 { p.head_done = true; upload_tap_segment(p, true); }
         }
         if p.tail_active {
-            let want = (360 * 8000).saturating_sub(p.tail_buf.len());
+            let want = (360usize * 8000).saturating_sub(p.tail_buf.len());
             let take = &new[..want.min(new.len())];
             p.tail_buf.extend_from_slice(take);
             if p.tail_prints.len() < 3000 { feed_prints(&mut p.tail_carry, &mut p.tail_prints, take); }
