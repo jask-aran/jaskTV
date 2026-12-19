@@ -129,9 +129,16 @@ pub struct Play {
 impl Play {
     fn is_live(&self) -> bool { self.item.media_key.starts_with("live|") }
 
+    /// Inside a detected credits range. Marker only: no marker means not in credits, however near the
+    /// end we are — this is what decides an episode is finished, so it must never guess from a fraction.
     pub fn in_credits(&self, at: f64) -> bool {
-        !self.is_live() && self.duration > 0.0 && self.item.credits
-            .map_or(at >= self.duration * 0.95, |r| at >= r[0] && at < r[1])
+        !self.is_live() && self.item.credits.is_some_and(|r| at >= r[0] && at < r[1])
+    }
+
+    /// The last minute of a title with no credits marker: close enough to offer Next episode
+    /// (clicking it keeps the resume point; it does not mark the title finished).
+    pub fn near_end(&self, at: f64) -> bool {
+        !self.is_live() && self.duration > 0.0 && at >= self.duration * 0.9 && self.duration - at <= 60.0
     }
 
     fn panels_open(&self) -> bool { self.player_menu.is_some() || self.stats_open }
@@ -1126,6 +1133,13 @@ impl State {
             self.next(tx);
             return;
         }
+        // No detected credits and not actually at the end: leaving here is just stopping (the resume
+        // point is kept), not finishing — the button also shows in the last minute without a marker.
+        let stop_only = match self.play.as_ref() {
+            Some(p) => p.item.credits.is_none() && p.duration > 0.0 && p.duration - p.time() > 2.0,
+            None => return,
+        };
+        if stop_only { self.stop(tx); return; }
         let Some(p) = self.play.as_mut() else { return };
         if p.duration <= 0.0 { return; }
         // Save completion, then stop without a second save at the earlier credits position.
@@ -1325,7 +1339,10 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             p.opened |= !v.loading();
             let (intro, credits) = v.skips();
             if p.item.intro.is_none() { p.item.intro = intro; }
-            if p.item.credits.is_none() { p.item.credits = credits; }
+            if p.item.credits.is_none() {
+                if let Some(r) = credits { eprintln!("jasktv: credits {}:{:02}–{}:{:02} for {}", (r[0] / 60.0) as u32, (r[0] % 60.0) as u32, (r[1] / 60.0) as u32, (r[1] % 60.0) as u32, p.item.media_key); }
+                p.item.credits = credits;
+            }
             if p.pause_after_recovery && !v.loading() {
                 v.set_playing(false);
                 p.pause_after_recovery = false;

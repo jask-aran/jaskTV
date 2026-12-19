@@ -1770,7 +1770,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32) -> El {
     // Skip intro / Skip credits / Next episode, where the server found them.
     let in_range = |r: Option<[f64; 2]>| r.filter(|r| t >= r[0] && t < r[1] - 1.0);
     let skip = if let Some(r) = in_range(p.item.intro) { Some(("Skip intro".to_string(), Some(r[1]))) }
-        else if p.in_credits(t) && (p.item.credits.is_some() || !p.queue.is_empty() || p.item.subtitle.is_some()) {
+        else if (p.in_credits(t) || p.near_end(t)) && (p.item.credits.is_some() || !p.queue.is_empty() || p.item.subtitle.is_some()) {
             Some((if p.queue.is_empty() { "Skip credits".to_string() } else { "Next episode".to_string() }, None))
         } else { None };
     #[cfg(engine)]

@@ -474,6 +474,9 @@ impl Api {
             num(&c["start_time"])?, num(&c["end_time"])?, c["tags"]["title"].as_str().unwrap_or("").to_string()
         ))).collect();
         let (intro, credits) = crate::chapter_skips(duration, chapters);
+        if intro.is_some() || credits.is_some() {
+            eprintln!("api: probe {key}: intro {intro:?} credits {credits:?}");
+        }
         let probe = json!({ "duration": duration, "intro": intro, "credits": credits, "video": v["codec_name"], "audio": a["codec_name"], "width": v["width"], "height": v["height"],
             "hdr": hdr, "channels": a["channels"], "layout": a["channel_layout"], "languages": languages,
             "size": num(&out["format"]["size"]), "bitrate": num(&out["format"]["bit_rate"]) });
