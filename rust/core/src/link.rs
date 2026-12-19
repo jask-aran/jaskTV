@@ -543,7 +543,7 @@ impl Link {
                     synced.pending.remove(&(coll.clone(), key.clone()));
                     let at = (coll.clone(), nk);
                     let clash = synced.pending.get(&at);
-                    let take = match (&coll, clash, &val) {
+                    let take = match (coll.as_str(), clash, &val) {
                         ("wp", Some(Some(old)), Some(v)) => v["t"].as_i64().unwrap_or(0) > old["t"].as_i64().unwrap_or(0),
                         (_, None, _) => true,
                         _ => false,

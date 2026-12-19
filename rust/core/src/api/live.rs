@@ -351,7 +351,7 @@ pub(super) fn direct(core: &Core, key: &str) -> Option<String> {
     })
 }
 
-fn text_station_p(p: &Value, k: &str) -> &str { p.get(k).and_then(Value::as_str).unwrap_or("") }
+fn text_station_p<'a>(p: &'a Value, k: &str) -> &'a str { p.get(k).and_then(Value::as_str).unwrap_or("") }
 
 pub(super) fn favourite(core: &Core, body: Option<&[u8]>) -> (u16, Value) {
     let Some(v) = body.and_then(|b| serde_json::from_slice::<Value>(b).ok()) else {

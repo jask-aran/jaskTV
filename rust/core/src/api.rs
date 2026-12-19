@@ -97,7 +97,7 @@ fn playlist_rows(core: &Core) -> Value {
         json!({ "uid": uid, "name": t("name"), "kind": t("kind"), "url": t("url"), "username": t("username"),
             "macAddress": t("macAddress"), "enabled": p["enabled"] != false })
     }).collect());
-    rows.sort_by(|a, b| a["name"].as_str().unwrap_or("").to_lowercase().cmp(b["name"].as_str().unwrap_or("")));
+    rows.sort_by_key(|r| r["name"].as_str().unwrap_or("").to_lowercase());
     Value::Array(rows)
 }
 
@@ -650,7 +650,7 @@ impl Api {
     /// A tap segment's 32 kHz PCM (gzipped s16le body; ?k=&duration=&kind=head|tail&from=): the
     /// embedding classification runs on a background thread (it is seconds of CPU) and results land
     /// via the usual skips store/poll. Nothing was fetched from the provider for this.
-    fn ingest_pcm(self: &Arc<Self>, core: &Core, query: &HashMap<String, String>, body: &[u8]) -> (u16, Value) {
+    pub(crate) fn ingest_pcm(self: &Arc<Self>, core: &Core, query: &HashMap<String, String>, body: &[u8]) -> (u16, Value) {
         let err = |e: &str| (400, json!({ "error": e }));
         let Some(key) = query.get("k").filter(|k| !k.is_empty()) else { return err("expected k"); };
         let duration = query.get("duration").and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
@@ -796,7 +796,7 @@ impl Api {
             let mut m = self.skips.lock().unwrap();
             m.insert(key.to_string(), value.clone());
             let tmp = self.dir.join("skips.json.tmp");
-            if std::fs::write(&tmp, Value::Object(m.clone()).to_string()).is_ok() {
+            if std::fs::write(&tmp, Value::Object(m.iter().map(|(k, v)| (k.clone(), v.clone())).collect()).to_string()).is_ok() {
                 let _ = std::fs::rename(&tmp, self.dir.join("skips.json"));
             }
         }

@@ -185,10 +185,12 @@ type EffPlan = tract_onnx::prelude::SimplePlan<
 static EFF_PLAN: OnceLock<Option<EffPlan>> = OnceLock::new();
 
 fn eff_plan() -> Option<&'static EffPlan> {
+    use tract_onnx::prelude::Framework as _;
     EFF_PLAN.get_or_init(|| {
         // tract loads from a path; the bundled bytes go to a temp file once.
         let path = std::env::temp_dir().join("jasktv-efficientat-mn04.onnx");
-        if std::fs::read(&path).map(|b| b.len()) != Ok(EFF_MODEL.len()) && std::fs::write(&path, EFF_MODEL).is_err() {
+        let have = std::fs::read(&path).map(|b| b.len() == EFF_MODEL.len()).unwrap_or(false);
+        if !have && std::fs::write(&path, EFF_MODEL).is_err() {
             return None;
         }
         tract_onnx::onnx().model_for_path(&path).ok()?.into_optimized().ok()?.into_runnable().ok()
@@ -198,6 +200,7 @@ fn eff_plan() -> Option<&'static EffPlan> {
 /// Embeddings of mel windows (`win_frames` long, every `hop_frames`), paced so background
 /// inference never crowds out playback on the same device.
 pub fn embed_windows(mel: &[[f32; 128]], win_frames: usize, hop_frames: usize) -> Vec<[f32; 384]> {
+    use tract_onnx::prelude::*;
     let Some(plan) = eff_plan() else { return Vec::new() };
     let mut out = Vec::new();
     let mut at = 0usize;
@@ -209,8 +212,8 @@ pub fn embed_windows(mel: &[[f32; 128]], win_frames: usize, hop_frames: usize) -
         for (b, row) in data.chunks_mut(win_frames).enumerate() {
             for (f, fr) in mel[at..take].iter().enumerate() { row[f] = fr[b]; }
         }
-        if let Ok(input) = tract_ndarray::ArrayD::<f32>::from_shape_vec(vec![1, 128, win_frames], data) {
-            if let Ok(outputs) = plan.run(tract_onnx::prelude::tvec![input.into_dyn().into()]) {
+        if let Ok(input) = Tensor::from_shape(&[1, 128, win_frames], &data) {
+            if let Ok(outputs) = plan.run(tvec![input.into_tvalue()]) {
                 if let Ok(view) = outputs[1].to_array_view::<f32>() {
                     let vals: Vec<f32> = view.iter().copied().collect();
                     if vals.len() >= 384 {
