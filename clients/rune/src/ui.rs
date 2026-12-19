@@ -1510,7 +1510,7 @@ fn episode_sheet(s: &State, p: &Play, w: f32, h: f32) -> El {
                     body = body.child(label(name.to_uppercase(), 11.0, 700.0, c(0x8E8E8E)).px(12.0).pt(12.0).pb(4.0));
                 }
                 let current = p.item.season == Some(ep.season) && p.item.episode == Some(ep.episode);
-                let status = if watched(&ep) { "Watched" } else if let Some(pos) = &ep.position {
+                let status = if watched(&ep) { "Watched".to_string() } else if let Some(pos) = &ep.position {
                     let pct = if pos.d > 0 { ((pos.p as f64 / pos.d as f64) * 100.0).round() as i64 } else { 0 };
                     if pct > 0 { format!("{pct}%") } else { String::new() }
                 } else { String::new() };
