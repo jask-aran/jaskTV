@@ -1668,10 +1668,10 @@ fn player(s: &State, p: &Play, w: f32, h: f32) -> El {
     #[cfg(engine)]
     if let Some(cue) = p.video.as_ref().and_then(|v| v.subtitle_at(t)) {
         let bottom = if shown { 132.0 } else { 40.0 } + if skip.is_some() { 56.0 } else { 0.0 };
-        root = root.child(label(cue, 28.0, 600.0, Color::WHITE).key("subtitle")
-            .pin(Some(w * 0.08), None, Some(w * 0.08), Some(bottom))
-            .align(Align::Center).wrap().max_lines(3)
-            .text_stroke(1.2, black(0.85)).text_shadow(0.0, 2.0, 5.0, black(0.95)));
+        root = root.child(col().key("subtitle").pin(Some(w * 0.08), None, Some(w * 0.08), Some(bottom)).items_center()
+            .child(label(cue, (w * 0.035).clamp(18.0, 28.0), 600.0, Color::WHITE)
+                .w((w * 0.84).max(1.0)).align(Align::Center).wrap().max_lines(4)
+                .text_stroke(1.2, black(0.85)).text_shadow(0.0, 2.0, 5.0, black(0.95))));
     }
     if let Some((label_, to)) = skip {
         root = root.child(row().key("skip").pin(None, None, Some(28.0), Some(if shown { 120.0 } else { 40.0 })).h(46.0).px(22.0).radius(23.0).items_center().gap(8.0)
@@ -1960,7 +1960,7 @@ fn tracks_panel(v: &dyn crate::backend::Backend, h: f32) -> El {
             let index = track.index;
             let enabled = kind == 1 || track.text_subtitle;
             let mut words = col().w(198.0)
-                .child(label(track.label.clone(), 14.0, 500.0, white(if enabled { 1.0 } else { 0.45 })).truncate());
+                .child(label(track.label.clone(), 14.0, 500.0, white(if enabled { 1.0 } else { 0.45 })).wrap().max_lines(2));
             if !enabled {
                 words = words.child(label("(image subtitles aren't supported)", 12.0, 400.0, white(0.55)).wrap());
             }

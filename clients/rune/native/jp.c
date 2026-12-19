@@ -66,7 +66,11 @@ typedef struct JpTrack {
 typedef struct Node { AVPacket *pkt; struct Node *next; } Node;
 typedef struct Queue { Node *head, *tail; int count; int64_t bytes; int eof; } Queue;
 
-#define MAX_CUES 128
+#define MAX_CUES 512
+#define BACK_BYTES (64LL << 20)
+#define BACK_SECONDS 30.0
+#define SUBTITLE_BYTES (8LL << 20)
+#define SUBTITLE_PACKETS 8192
 typedef struct Cue {
     double start, end;
     char text[2048];
@@ -100,6 +104,10 @@ typedef struct Jp {
     SRWLOCK lock;
     CONDITION_VARIABLE moved;
     Queue vq, aq;
+    // Recently consumed video/audio packets retain their demux order for short rewinds.
+    Queue video_history, audio_history;
+    // Text packets from all supported tracks, so selecting one never waits for the read-ahead to drain.
+    Queue subtitle_packets;
     int selected_subtitle;
     unsigned subtitle_generation, cue_count, cue_next;
     Cue cues[MAX_CUES];
@@ -169,38 +177,90 @@ static double packet_time(const Jp *j, const AVPacket *p) {
     return ts == AV_NOPTS_VALUE ? -1.0 : ts * av_q2d(j->time_bases[p->stream_index]) - j->start;
 }
 
-// Keep the requested node and all later packets, including an end-of-stream marker.
-static void q_trim_before(Queue *q, const Node *keep) {
-    while (q->head && q->head != keep) {
-        AVPacket *p = q_take(q);
-        av_packet_free(&p);
+static void discard_head(Queue *q) {
+    AVPacket *p = q_take(q);
+    av_packet_free(&p);
+}
+
+static void trim_history(Jp *j) {
+    Queue *v = &j->video_history, *a = &j->audio_history;
+    double latest = packet_time(j, v->tail ? v->tail->pkt : NULL);
+    double audio_latest = packet_time(j, a->tail ? a->tail->pkt : NULL);
+    if (audio_latest > latest) latest = audio_latest;
+    Queue *queues[] = {v, a};
+    for (int i = 0; i < 2; i++) {
+        Queue *q = queues[i];
+        while (q->head && latest >= 0 && packet_time(j, q->head->pkt) < latest - BACK_SECONDS)
+            discard_head(q);
+    }
+    while (v->bytes + a->bytes > BACK_BYTES || v->count + a->count > 6000) {
+        Queue *oldest = !a->head || (v->head && packet_time(j, v->head->pkt) <= packet_time(j, a->head->pkt)) ? v : a;
+        discard_head(oldest);
     }
 }
 
-// A forward seek can reuse the next independently decodable picture already in the queue.
-// Preserve decoder order (including B-frames), and retain audio just before the landing picture.
-// Check both queues before touching either; a missing keyframe or audio falls back to the demuxer seek.
-static int seek_buffered(Jp *j, double target, int audio) {
+// Move consumed history before the unread packets, retaining each packet's original decode order.
+static void prepend_history(Queue *q, Queue *history) {
+    if (!history->head) return;
+    history->tail->next = q->head;
+    if (!q->tail) q->tail = history->tail;
+    q->head = history->head;
+    q->bytes += history->bytes;
+    q->count += history->count;
+    memset(history, 0, sizeof *history);
+}
+
+// Move the skipped prefix into history without cloning packets or touching their payloads.
+static void move_before(Queue *q, Queue *history, const Node *keep) {
+    while (q->head && q->head != keep && q->head->pkt) {
+        Node *n = q->head;
+        q->head = n->next;
+        if (!q->head) q->tail = NULL;
+        q->count--; q->bytes -= n->pkt->size;
+        n->next = NULL;
+        if (history->tail) history->tail->next = n; else history->head = n;
+        history->tail = n;
+        history->count++; history->bytes += n->pkt->size;
+    }
+}
+
+// A seek can reuse a keyframe from retained history or unread packets. Forward skips
+// land at the next keyframe as before; rewinds land at the preceding keyframe.
+// Check both streams first, then move the queues atomically under the demux lock.
+static int seek_buffered(Jp *j, double target, int forward, int audio) {
     if (j->seek_req || j->failed || audio != j->selected_audio || target > j->read_to) return 0;
     Node *key = NULL, *sound = NULL;
     double landing = 0.0;
-    for (Node *n = j->vq.head; n && n->pkt; n = n->next) {
-        if (!(n->pkt->flags & AV_PKT_FLAG_KEY)) continue;
-        double at = packet_time(j, n->pkt);
-        if (at >= target) { key = n; landing = at; break; }
+    Queue *video[] = {&j->video_history, &j->vq};
+    for (int i = 0; i < 2; i++) {
+        for (Node *n = video[i]->head; n && n->pkt; n = n->next) {
+            if (!(n->pkt->flags & AV_PKT_FLAG_KEY)) continue;
+            double at = packet_time(j, n->pkt);
+            if (at < 0) continue;
+            if (forward ? at >= target && (!key || at < landing) : at <= target && (!key || at > landing)) {
+                key = n; landing = at;
+            }
+        }
     }
     if (!key) return 0;
     if (audio >= 0) {
-        for (Node *n = j->aq.head; n && n->pkt; n = n->next) {
-            double at = packet_time(j, n->pkt);
-            if (at < 0) continue;
-            if (at > landing) break;
-            sound = n;
+        Queue *audio_queues[] = {&j->audio_history, &j->aq};
+        double sound_time = -1.0;
+        for (int i = 0; i < 2; i++) {
+            for (Node *n = audio_queues[i]->head; n && n->pkt; n = n->next) {
+                double at = packet_time(j, n->pkt);
+                if (at >= 0 && at <= landing && at >= sound_time) { sound = n; sound_time = at; }
+            }
         }
-        if (!sound || landing - packet_time(j, sound->pkt) > 1.0) return 0;
+        if (!sound || landing - sound_time > 1.0) return 0;
     }
-    q_trim_before(&j->vq, key);
-    if (sound) q_trim_before(&j->aq, sound);
+    prepend_history(&j->vq, &j->video_history);
+    move_before(&j->vq, &j->video_history, key);
+    if (sound) {
+        prepend_history(&j->aq, &j->audio_history);
+        move_before(&j->aq, &j->audio_history, sound);
+    }
+    trim_history(j);
     return 1;
 }
 
@@ -533,13 +593,26 @@ __declspec(dllexport) void jp_select_subtitle(Jp *j, int index) {
 
 __declspec(dllexport) int jp_subtitle_at(Jp *j, double at, Cue *out) {
     int found = 0;
+    memset(out, 0, sizeof *out);
     AcquireSRWLockShared(&j->lock);
+    unsigned oldest = j->cue_count == MAX_CUES ? j->cue_next : 0;
+    const Cue *previous = NULL;
+    size_t length = 0;
     for (unsigned i = 0; i < j->cue_count; i++) {
-        const Cue *c = &j->cues[i];
-        if (at >= c->start && at < c->end && (!found || c->start >= out->start)) {
-            *out = *c;
-            found = 1;
-        }
+        const Cue *c = &j->cues[(oldest + i) % MAX_CUES];
+        if (at < c->start || at >= c->end) continue;
+        if (previous && !strcmp(previous->text, c->text)) continue;
+        if (!found) { out->start = c->start; out->end = c->end; }
+        if (c->end > out->end) out->end = c->end;
+        if (length && length + 1 < sizeof out->text) out->text[length++] = '\n';
+        size_t room = sizeof out->text - 1 - length;
+        size_t count = strlen(c->text);
+        if (count > room) count = room;
+        memcpy(out->text + length, c->text, count);
+        length += count;
+        out->text[length] = 0;
+        previous = c;
+        found = 1;
     }
     ReleaseSRWLockShared(&j->lock);
     return found;
@@ -631,12 +704,26 @@ static DWORD WINAPI demux(void *arg) {
             int next = j->selected_subtitle;
             generation = j->subtitle_generation;
             ReleaseSRWLockExclusive(&j->lock);
-            if (subs) {
-                j->ic->streams[subtitle]->discard = AVDISCARD_ALL;
-                avcodec_free_context(&subs);
-            }
+            avcodec_free_context(&subs);
             subtitle = next;
             subs = subtitle_decoder(j, subtitle);
+            if (subs) {
+                // The demux head may be a minute ahead of the displayed picture.
+                // Replay the selected track's cached packets before reading any more.
+                Queue replay = {0};
+                AcquireSRWLockExclusive(&j->lock);
+                if (generation == j->subtitle_generation) {
+                    for (Node *n = j->subtitle_packets.head; n; n = n->next)
+                        if (n->pkt && n->pkt->stream_index == subtitle) q_put(j, &replay, n->pkt);
+                }
+                ReleaseSRWLockExclusive(&j->lock);
+                while (replay.head && !j->quit) {
+                    AVPacket *p = q_take(&replay);
+                    decode_subtitle(j, subs, p, generation);
+                    av_packet_free(&p);
+                }
+                q_clear(&replay);
+            }
             continue;
         }
         if (j->seek_req) {
@@ -682,6 +769,13 @@ static DWORD WINAPI demux(void *arg) {
             q_put(j, &j->vq, pkt); WakeAllConditionVariable(&j->moved);
         }
         else if (pkt->stream_index == j->selected_audio) { q_put(j, &j->aq, pkt); WakeAllConditionVariable(&j->moved); }
+        else if (j->ic->streams[pkt->stream_index]->codecpar->codec_type == AVMEDIA_TYPE_SUBTITLE
+                 && text_subtitle(j->ic->streams[pkt->stream_index]->codecpar->codec_id)) {
+            q_put(j, &j->subtitle_packets, pkt);
+            Queue *q = &j->subtitle_packets;
+            while (q->head && (q->bytes > SUBTITLE_BYTES || q->count > SUBTITLE_PACKETS ||
+                   packet_time(j, q->head->pkt) < j->read_to - 120.0)) discard_head(q);
+        }
         ReleaseSRWLockExclusive(&j->lock);
         if (subs && pkt->stream_index == subtitle) decode_subtitle(j, subs, pkt, generation);
         av_packet_unref(pkt);
@@ -699,6 +793,8 @@ __declspec(dllexport) void jp_close(Jp *j) {
     // No readers remain. Release the provider connection before decoder teardown.
     avformat_close_input(&j->ic);
     q_clear(&j->vq); q_clear(&j->aq);
+    q_clear(&j->video_history); q_clear(&j->audio_history);
+    q_clear(&j->subtitle_packets);
     av_frame_free(&j->vframe); av_frame_free(&j->aframe);
     if (j->swr) swr_free(&j->swr);
     av_free(j->abuf);
@@ -768,8 +864,12 @@ __declspec(dllexport) void *jp_open(const char *url, double at, void *d3d11_devi
         if (s->codecpar->codec_type == AVMEDIA_TYPE_AUDIO && (s->disposition & AV_DISPOSITION_DEFAULT)) { ai = (int)i; break; }
     }
     if (ai < 0) ai = av_find_best_stream(j->ic, AVMEDIA_TYPE_AUDIO, -1, j->vi, NULL, 0);
-    for (unsigned i = 0; i < j->ic->nb_streams; i++)
-        if ((int)i != j->vi && j->ic->streams[i]->codecpar->codec_type != AVMEDIA_TYPE_AUDIO) j->ic->streams[i]->discard = AVDISCARD_ALL;
+    for (unsigned i = 0; i < j->ic->nb_streams; i++) {
+        AVCodecParameters *params = j->ic->streams[i]->codecpar;
+        if ((int)i != j->vi && params->codec_type != AVMEDIA_TYPE_AUDIO &&
+            !(params->codec_type == AVMEDIA_TYPE_SUBTITLE && text_subtitle(params->codec_id)))
+            j->ic->streams[i]->discard = AVDISCARD_ALL;
+    }
     // The container's header says what we need for MKV/MP4; a short look fills in the rest (TS, frame rates).
     j->ic->probesize = 2 << 20;
     j->ic->max_analyze_duration = AV_TIME_BASE / 2;
@@ -859,7 +959,14 @@ static int take(Jp *j, Queue *q, int ms, AVPacket **out, int serial) {
     AcquireSRWLockExclusive(&j->lock);
     if (!q->head && ms > 0) SleepConditionVariableSRW(&j->moved, &j->lock, (DWORD)ms, 0);
     int got = q->head != NULL && serial == j->serial;
-    if (got) { *out = q_take(q); WakeAllConditionVariable(&j->moved); }
+    if (got) {
+        *out = q_take(q);
+        if (*out) {
+            q_put(j, q == &j->vq ? &j->video_history : &j->audio_history, *out);
+            trim_history(j);
+        }
+        WakeAllConditionVariable(&j->moved);
+    }
     ReleaseSRWLockExclusive(&j->lock);
     return got;
 }
@@ -1330,7 +1437,7 @@ __declspec(dllexport) int jp_next_audio(Jp *j, const float **data, double *pts, 
 __declspec(dllexport) int jp_seek(Jp *j, double seconds, int forward, int audio) {
     AcquireSRWLockExclusive(&j->lock);
     int serial = ++j->serial;
-    if (forward && seek_buffered(j, seconds, audio)) {
+    if (seek_buffered(j, seconds, forward, audio)) {
         // The demuxer continues from its existing position. Future subtitle cues were
         // decoded while reading ahead and remain valid.
         WakeAllConditionVariable(&j->moved);
@@ -1346,6 +1453,8 @@ __declspec(dllexport) int jp_seek(Jp *j, double seconds, int forward, int audio)
     j->selected_audio = audio;
     j->failed = 0;
     q_clear(&j->vq); q_clear(&j->aq);
+    q_clear(&j->video_history); q_clear(&j->audio_history);
+    q_clear(&j->subtitle_packets);
     WakeAllConditionVariable(&j->moved);
     ReleaseSRWLockExclusive(&j->lock);
     return serial;
