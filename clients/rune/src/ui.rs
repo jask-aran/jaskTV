@@ -1518,7 +1518,7 @@ fn episode_sheet(s: &State, p: &Play, w: f32, h: f32) -> El {
                 let queue: Vec<Playing> = merged[idx + 1..].iter().map(|(e, _)| playing(&page.card, e)).collect();
                 let mut row = row().key(format!("ep-{}-{}", ep.season, ep.episode)).w_full().min_h(52.0).px(12.0).py(8.0).gap(12.0).radius(12.0).items_center()
                     .fill(white(if current { 0.12 } else { 0.0 })).hover(white(0.06)).cursor(Cursor::Pointer).focusable(true).press_on_return()
-                    .tv().on_press(move |s: &mut State| s.switch_episode(item, queue))
+                    .tv().on_press(move |s: &mut State| s.switch_episode(item.clone(), queue.clone()))
                     .child(label(ep.label.clone(), 13.0, 700.0, if current { Color::WHITE } else { c(0xA8A8A8) }).w(64.0))
                     .child(col().grow(1.0).shrink().gap(2.0)
                         .child(label(ep.name.clone().unwrap_or_else(|| ep.label.clone()), 14.0, 600.0, Color::WHITE).truncate())
