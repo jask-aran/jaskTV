@@ -8,11 +8,15 @@ mod net;
 pub mod prefs;
 #[cfg(windows)]
 mod video;
-#[cfg(windows)]
+#[cfg(engine)]
 mod backend;
+#[cfg(target_os = "android")]
+mod mpv;
+#[cfg(target_os = "android")]
+pub mod android;
 mod ui;
 mod components;
-#[cfg(windows)]
+#[cfg(engine)]
 mod devices;
 
 use std::cell::RefCell;
@@ -40,6 +44,8 @@ pub struct Open {
     pub season: i64,
     pub guide: Vec<GuideEpisode>,
     sources: Option<SourcesSheet>,
+    /// A cast or crew member's page in place of a title: their TMDB id and, once loaded, what TMDB has on them.
+    pub person: Option<(i64, Option<PersonPage>)>,
 }
 
 /// The sheet belongs to this visit to the title. None for the episode means a film.
@@ -53,7 +59,7 @@ struct SourcesSheet {
 /// The stats panel's measurements, sampled once a second while playing.
 #[derive(Default)]
 pub struct StreamStats {
-    #[cfg(windows)] pub last: backend::Reading,
+    #[cfg(engine)] pub last: backend::Reading,
     pub at: f64,
     /// (bytes, video seconds read) points while reading moves forward, for the stream's own bitrate.
     pub media: std::collections::VecDeque<(i64, f64)>,
@@ -103,10 +109,10 @@ pub struct Play {
     pub error: Option<String>,
     /// On Windows, the platform's engine plays the file itself (backend.rs; FFmpeg there); None once it fell back to
     /// the server's remuxed stream (`player`), which restarts at every seek. The browser always uses that stream.
-    #[cfg(windows)]
+    #[cfg(engine)]
     pub video: Option<Box<dyn backend::Backend>>,
     /// Times direct play was tried again after the provider said it was busy (a 5xx: its connection limit).
-    #[cfg(windows)]
+    #[cfg(engine)]
     pub busy_tries: u32,
 }
 
@@ -120,13 +126,13 @@ impl Play {
         self.stats_open = false;
     }
 
-    #[cfg(windows)]
+    #[cfg(engine)]
     fn toggle_menu(&mut self, menu: PlayerMenu) {
         self.player_menu = (self.player_menu != Some(menu)).then_some(menu);
     }
 
     pub fn time(&self) -> f64 {
-        #[cfg(windows)]
+        #[cfg(engine)]
         if let Some(v) = &self.video { return v.time(); }
         self.offset + self.player.as_ref().map(|p| p.time()).unwrap_or(0.0)
     }
@@ -136,12 +142,12 @@ impl Play {
     }
 
     pub fn playing(&self) -> bool {
-        #[cfg(windows)]
+        #[cfg(engine)]
         if let Some(v) = &self.video { return v.playing(); }
         self.player.as_ref().is_some_and(|p| p.is_playing())
     }
     pub fn toggle(&mut self) {
-        #[cfg(windows)]
+        #[cfg(engine)]
         if let Some(v) = &self.video {
             if v.ended() && !self.is_live() { v.seek(0.0); v.set_playing(true); } else { v.set_playing(!v.playing()); }
             return;
@@ -157,14 +163,14 @@ impl Play {
     }
 
     fn apply_volume(&self) {
-        #[cfg(windows)]
+        #[cfg(engine)]
         if let Some(v) = &self.video { v.set_volume(if self.muted { 0.0 } else { self.volume }); }
         if let Some(pl) = &self.player { pl.set_volume(self.volume); pl.set_muted(self.muted); }
     }
 
     /// Only before the file's first picture.
     pub fn loading(&self) -> bool {
-        #[cfg(windows)]
+        #[cfg(engine)]
         if let Some(v) = &self.video { return !self.opened && v.loading(); }
         !self.opened && self.player.as_ref().is_none_or(|pl| matches!(pl.state(), rune::PlayerState::Loading))
     }
@@ -191,7 +197,7 @@ pub struct Pairing {
 
 pub struct State {
     live: ui::live::Guide,
-    #[cfg(windows)]
+    #[cfg(engine)]
     pub(crate) devices: devices::Devices,
     pub handle: AppHandle<State>,
     /// Core's sign-in: None until it answers.
@@ -235,6 +241,8 @@ pub struct State {
     pub clock: f64,
     pub waker: Option<Waker>,
     pub fullscreen: bool,
+    /// The sleep timer: when (on `clock`) playback pauses, and how many minutes it was set for.
+    pub sleep: Option<(f64, u32)>,
     /// Library filters: 0 all, 1 films, 2 shows; a genre; 0 recently added, 1 A–Z, 2 newest, 3 top rated (the same
     /// genre and sort serve the homes' "On your server" grids).
     pub lib_type: u8,
@@ -247,6 +255,15 @@ pub struct State {
     /// The ambient background: the art it's tinted from, the waves' clock and their four inks.
     pub art: Option<String>,
     pub accents: HashMap<String, [f32; 3]>,
+    /// TV focus memory: the card last focused in each row (by row key), and the row focus last left.
+    pub row_focus: HashMap<String, String>,
+    pub row_left: Option<String>,
+    /// The PIN pad, while it's open.
+    pub pin_entry: Option<ui::PinEntry>,
+    /// The parental controls were unlocked with the PIN this session.
+    pub parental_ok: bool,
+    /// The on-screen keyboard for search on a TV.
+    pub tv_keys: bool,
     pub waves_time: rune::Live<f32>,
     /// The waves move until this time (seconds on `clock`), then rest so an idle window draws nothing.
     pub waves_until: f64,
@@ -443,7 +460,7 @@ impl State {
     }
 
     fn title(&mut self, card: Card) -> Open {
-        let entry = Open { card, page: None, season: 1, guide: vec![], sources: None };
+        let entry = Open { card, page: None, season: 1, guide: vec![], sources: None, person: None };
         let Some(id) = entry.card.tmdb else { return entry };
         let show = entry.card.show;
         let matches = move |o: &Open| o.card.tmdb == Some(id) && o.card.show == show;
@@ -493,6 +510,23 @@ impl State {
         let card = Card { key: format!("{}:{}", if r.movie { "movie" } else { "show" }, r.tmdb), title: r.title.clone(), poster: r.poster.clone(),
             year: r.year, rating: r.rating, tmdb: Some(r.tmdb), show: !r.movie, ..Default::default() };
         self.open_card(card, tx);
+    }
+
+    /// A person's page: their photo, the facts and biography TMDB has, and what they're known for.
+    pub fn open_person(&mut self, p: &Person, tx: &mut Tx) {
+        self.stir(tx);
+        self.hover = None;
+        let id = p.id;
+        let card = Card { key: format!("person:{id}"), title: p.name.clone(), poster: p.photo.clone(), ..Default::default() };
+        self.open.push(Open { card, page: None, season: 1, guide: vec![], sources: None, person: Some((id, None)) });
+        tx.scroll_to_y("page", 0.0);
+        net::get(&self.handle, &format!("/meta/tmdb/person/{id}?append_to_response=combined_credits"), move |s: &mut State, r: Result<serde_json::Value, String>, _| {
+            let Ok(v) = r else { return };
+            let page = PersonPage::from_tmdb(&v);
+            for o in s.open.iter_mut() {
+                if let Some((pid, slot @ None)) = &mut o.person { if *pid == id { *slot = Some(page.clone()); } }
+            }
+        });
     }
 
     pub fn load_guide(&mut self, at: usize, season: i64) {
@@ -614,22 +648,22 @@ impl State {
     }
 
     pub fn play(&mut self, item: Playing, queue: Vec<Playing>) {
-        #[cfg(windows)]
+        #[cfg(engine)]
         devices::playback_changed(self);
         if let Some(old) = self.play.take().and_then(|p| p.player) { old.pause(); }
         let start = item.start.filter(|ms| *ms > 5_000).map(|ms| ms as f64 / 1000.0).unwrap_or(0.0);
-        #[cfg(windows)]
+        #[cfg(engine)]
         let video = backend::open(net::url(&format!("/api/direct?k={}", enc(&item.media_key))), start, self.waker.clone(), self.prefs.clone(), std::time::Duration::ZERO);
         self.play = Some(Play {
             player: None, previous: None, opened: false, item, queue, offset: start, duration: 0.0,
             saved_at: self.clock, shown_until: self.clock + 3.0, scrub: None, hover_at: None, error: None,
             volume: 1.0, muted: false, fill: false, player_menu: None, stats_open: false, stream: StreamStats::default(), was_shown: true, drawn: None,
-            #[cfg(windows)]
+            #[cfg(engine)]
             video: Some(video),
-            #[cfg(windows)]
+            #[cfg(engine)]
             busy_tries: 0,
         });
-        #[cfg(not(windows))]
+        #[cfg(not(engine))]
         if self.play.as_ref().is_some_and(Play::is_live) {
             let p = self.play.as_mut().unwrap();
             let player = Player::url(net::url(&format!("/api/direct?k={}", enc(&p.item.media_key))));
@@ -641,7 +675,7 @@ impl State {
 
     fn fall_back(&mut self, at: f64) {
         let Some(p) = &mut self.play else { return };
-        #[cfg(windows)]
+        #[cfg(engine)]
         { p.video = None; }
         p.close_panels();
         let key = p.item.media_key.clone();
@@ -650,7 +684,7 @@ impl State {
             match r {
                 Ok(probe) => {
                     p.duration = probe.duration;
-                    let restart = !cfg!(windows) && at >= probe.duration - 30.0;
+                    let restart = !cfg!(engine) && at >= probe.duration - 30.0;
                     s.seek_to(if restart { 0.0 } else { at });
                 }
                 Err(_) => p.error = Some("The server couldn't open this.".into()),
@@ -663,7 +697,7 @@ impl State {
         let Some(p) = &mut self.play else { return };
         if p.is_live() { return; }
         let at = if p.duration > 0.0 { at.clamp(0.0, (p.duration - 2.0).max(0.0)) } else { at.max(0.0) };
-        #[cfg(windows)]
+        #[cfg(engine)]
         if let Some(v) = &p.video { v.seek(at); return; }
         if let Some(old) = p.player.take() {
             old.pause();
@@ -685,7 +719,7 @@ impl State {
     /// Leaves the player, and full screen with it: the window's frame (caption buttons, resize edges, snap) only
     /// comes back when Rune leaves full screen.
     pub fn stop(&mut self, tx: &mut Tx) {
-        #[cfg(windows)]
+        #[cfg(engine)]
         devices::playback_changed(self);
         if self.fullscreen { self.fullscreen = false; tx.set_full_screen(false); }
         if let Some(p) = self.play.take() { save_position(&p); if let Some(pl) = p.player { pl.pause(); } }
@@ -706,7 +740,7 @@ impl State {
 
 /// One stream sample: bitrate as bits read per second of video read (right even while the read-ahead is full and
 /// reading pauses), download as bits per wall second, drops over the last 10 s.
-#[cfg(windows)]
+#[cfg(engine)]
 fn sample(st: &mut StreamStats, r: backend::Reading, now: f64) {
     st.at = now;
     st.last = r;
@@ -734,15 +768,21 @@ fn save_position(p: &Play) {
 
 fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     s.clock = now;
-    #[cfg(windows)]
+    #[cfg(engine)]
     if net::embedded() { devices::poll(s, tx); }
     let mut changed_stats = false;
-    #[cfg(windows)]
+    #[cfg(engine)]
     if let Some(p) = &mut s.play {
         if now - p.stream.at >= 1.0 {
             if let Some(r) = p.video.as_ref().and_then(|v| v.reading()) { sample(&mut p.stream, r, now); }
             if p.stats_open { changed_stats = true; }
         }
+    }
+    if let Some((at, _)) = s.sleep {
+        if now >= at {
+            s.sleep = None;
+            if let Some(p) = &mut s.play { if p.playing() { p.toggle(); } p.shown_until = now + 3.0; }
+        } else if s.play.is_some() { tx.wake_after(std::time::Duration::from_secs(30)); }
     }
     if let Some(p) = &mut s.play {
         let shown = p.controls_shown(now, p.playing());
@@ -810,12 +850,12 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             if n > 1 { s.hero[i] = (s.hero[i] + 1) % n; changed = true; tx.animated(); }
         }
     }
-    #[cfg(windows)]
+    #[cfg(engine)]
     let (waker, prefs) = (s.waker.clone(), s.prefs.clone());
     if let Some(p) = &mut s.play {
         if now - p.saved_at > 10.0 { p.saved_at = now; save_position(p); }
         let state = p.player.as_ref().map(|pl| pl.state());
-        #[cfg(windows)]
+        #[cfg(engine)]
         if let Some(v) = &p.video {
             p.duration = if p.is_live() { 0.0 } else { v.duration() };
             p.opened |= !v.loading();
@@ -861,7 +901,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         }
         let ended = matches!(state, Some(rune::PlayerState::Ended)) || (p.duration > 0.0 && p.time() >= p.duration - 0.5 && !p.playing() && p.player.is_some());
         if ended {
-            if !cfg!(windows) || s.prefs.autoplay { s.next(tx); }
+            if !cfg!(engine) || s.prefs.autoplay { s.next(tx); }
             else if let Some(pl) = &p.player { pl.pause(); }
         }
         // While it opens, the spinner turns smoothly; otherwise four checks a second are enough.
@@ -870,9 +910,9 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         // Paused, nothing moves: redraw only when the time (after a seek) or the read-ahead changed, so a paused 4K
         // window isn't composed and tone-mapped again four times a second.
         if let Some(p) = &mut s.play {
-            #[cfg(windows)]
+            #[cfg(engine)]
             let read_to = p.video.as_ref().and_then(|v| v.reading()).map_or(0, |r| r.read_to as i64);
-            #[cfg(not(windows))]
+            #[cfg(not(engine))]
             let read_to = 0;
             let now_drawn = (!p.playing() && !opening && p.error.is_none()).then(|| ((p.time() * 4.0) as i64, read_to));
             if now_drawn.is_none() || now_drawn != p.drawn { changed = true; }
@@ -893,16 +933,42 @@ pub fn enc(s: &str) -> String {
 
 fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     use rune::Key;
-    #[cfg(windows)]
+    #[cfg(engine)]
     if s.devices.open { return false; }
     if s.play.is_none() { s.stir(tx); }
     if s.play.is_some() {
         let p = s.play.as_mut().unwrap();
+        // On a TV remote, arrows and OK seek and pause while the controls are hidden, then move between and press them.
+        #[cfg(target_os = "android")]
+        let hidden = !p.controls_shown(s.clock, p.playing());
         p.shown_until = s.clock + 3.0;
         let t = p.time();
+        #[cfg(target_os = "android")]
+        if !hidden && matches!(&ev.key, Key::Left | Key::Right | Key::Enter) { return false; }
         match &ev.key {
+            #[cfg(target_os = "android")]
+            Key::Enter => { p.toggle(); tx.focus("pause", true); return true; }
+            // A TV remote has its own volume keys: there Up and Down move between the player's buttons.
+            #[cfg(not(target_os = "android"))]
             Key::Up => { p.adjust_volume(Some(0.05)); return true; }
+            #[cfg(not(target_os = "android"))]
             Key::Down => { p.adjust_volume(Some(-0.05)); return true; }
+            Key::Media(m) => {
+                use rune::MediaKey;
+                let live = p.is_live();
+                match m {
+                    MediaKey::PlayPause => p.toggle(),
+                    MediaKey::Play => { if !p.playing() { p.toggle(); } }
+                    MediaKey::Pause => { if p.playing() { p.toggle(); } }
+                    MediaKey::FastForward => s.seek_to(t + 10.0),
+                    MediaKey::Rewind => s.seek_to(t - 10.0),
+                    MediaKey::Next if live => s.channel(1),
+                    MediaKey::Previous if live => s.channel(-1),
+                    MediaKey::Stop => s.stop(tx),
+                    _ => return false,
+                }
+                return true;
+            }
             Key::Text(k) if k.eq_ignore_ascii_case("m") => { p.adjust_volume(None); return true; }
             Key::Escape if p.panels_open() => { p.close_panels(); return true; }
             Key::Escape => { if s.fullscreen { tx.instant(); s.fullscreen = false; tx.set_full_screen(false); } else { s.stop(tx); } return true; }
@@ -915,7 +981,9 @@ fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             _ => return false,
         }
     }
-    if s.dest == Dest::Live && matches!(&ev.key, Key::Escape) && s.live.close_picker() { return true; }
+    if matches!(&ev.key, Key::Escape) && s.pin_entry.take().is_some() { return true; }
+    if matches!(&ev.key, Key::Escape) && std::mem::take(&mut s.tv_keys) { return true; }
+    if s.dest == Dest::Live && matches!(&ev.key, Key::Escape) && (s.live.close_picker() || (s.open.is_empty() && s.live.leave_guide())) { return true; }
     // Leave Escape, focus and activation to Rune's modal before the page shortcuts see them.
     if s.open.last().is_some_and(|o| o.sources.is_some()) { return false; }
     let ctrl = ev.mods.ctrl || ev.mods.cmd;
@@ -944,7 +1012,7 @@ pub fn start() {
         s.images.cache = Some(ImageCache::new(waker.clone()).with_default_limits(limits));
         #[cfg(not(target_arch = "wasm32"))]
         net::start();
-        #[cfg(windows)]
+        #[cfg(engine)]
         if net::embedded() { devices::start(s); }
         s.waker = Some(waker);
         s.load_home(0);
@@ -979,9 +1047,13 @@ pub fn start() {
         });
     });
     spec.poll = Some(poll);
-    let app = App::new(spec).titlebar(Titlebar::new(40.0)).on_key_capture(on_key)
+    let app = App::new(spec).titlebar(Titlebar::new(40.0)).on_key_capture(on_key);
+    // The TV remote's play, pause, rewind and fast-forward keys.
+    #[cfg(target_os = "android")]
+    let app = app.media_keys();
+    let app = app
         .on_focus(|s: &mut State, focused: bool, tx: &mut Tx| {
-            #[cfg(windows)]
+            #[cfg(engine)]
             { s.devices.focused = focused; }
             if focused && s.play.is_none() { s.stir(tx); }
         });
@@ -991,7 +1063,7 @@ pub fn start() {
     let handle = app.handle();
     let ready = handle.clone();
     app.init(move || State {
-        #[cfg(windows)]
+        #[cfg(engine)]
         devices: Default::default(),
         handle,
         live: Default::default(),
@@ -1019,6 +1091,7 @@ pub fn start() {
         clock: 0.0,
         waker: None,
         fullscreen: false,
+        sleep: None,
         lib_type: 0,
         lib_genre: None,
         lib_sort: 0,
@@ -1026,6 +1099,11 @@ pub fn start() {
         menu: None,
         art: None,
         accents: HashMap::new(),
+        row_focus: HashMap::new(),
+        row_left: None,
+        pin_entry: None,
+        parental_ok: false,
+        tv_keys: false,
         waves_time: rune::Live::new(0.0),
         waves_until: 8.0,
         waves_last: 0.0,

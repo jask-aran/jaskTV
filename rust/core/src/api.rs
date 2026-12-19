@@ -169,13 +169,24 @@ impl Api {
             // Resolve the receiving device's own copy before releasing a single-stream provider.
             ["devices", "resolve"] if core.link.in_app() => {
                 let item = body.and_then(|b| serde_json::from_slice::<crate::CastItem>(b).ok());
-                let ready = item.and_then(|item| item.media_key()).is_some_and(|key| {
+                let key = item.and_then(|item| item.media_key());
+                let ready = key.as_ref().is_some_and(|key| {
                     if let Some((uid, _)) = key.strip_prefix("live|").and_then(|s| s.split_once('|')) {
                         return core.link.synced(|s| s.playlists.get(uid).is_some_and(|p| p["enabled"] != false && p["kind"] == "XTREAM"));
                     }
                     self.index().and_then(|ix| self.source(core, &ix, &key)).is_some()
                 });
-                return Some((200, json!({"ready":ready})));
+                // A receiving client with parental controls needs the actual local channel category
+                // before it releases the sender's stream. Return it only when requested.
+                let category = if ready && query.contains_key("category") {
+                    key.as_deref().and_then(|key| key.strip_prefix("live|")).and_then(|key| {
+                        let guide = self.live.window(core, query);
+                        guide["channels"].as_array()?.iter()
+                            .find(|channel| channel["key"].as_str() == Some(key))?
+                            ["category"].as_str().map(str::to_owned)
+                    })
+                } else { None };
+                return Some((200, json!({"ready":ready,"category":category})));
             }
             ["devices"] => return Some((200, core.lan.devices())),
             ["devices", id, "command"] => return Some(match body.and_then(|b| serde_json::from_slice::<Value>(b).ok()) {

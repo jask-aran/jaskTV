@@ -14,6 +14,12 @@ use std::time::Duration;
 
 use rune::{NativeSurface, Waker};
 
+/// The local time `seconds` from now ("9:41 PM"), for the player's clock and "Ends at".
+#[cfg(windows)]
+pub use crate::video::wall_time;
+#[cfg(target_os = "android")]
+pub use crate::android::wall_time;
+
 /// Read-ahead and frame counts, sampled once a second for the stats panel.
 #[derive(Clone, Copy, Default)]
 pub struct Reading { pub bytes: i64, pub read_to: f64, pub fps: f64, pub shown: u64, pub dropped: u64 }
@@ -75,5 +81,8 @@ pub trait Backend {
 /// Starts playing `url` (a server URL that redirects to the file, or the file) at `start` seconds, after `delay` (a
 /// provider that was busy may need a moment to let go of the last connection), with this platform's engine.
 pub fn open(url: String, start: f64, waker: Option<Waker>, prefs: crate::prefs::Prefs, delay: Duration) -> Box<dyn Backend> {
-    Box::new(crate::video::Video::open_after(url, start, waker, prefs, delay))
+    #[cfg(windows)]
+    return Box::new(crate::video::Video::open_after(url, start, waker, prefs, delay));
+    #[cfg(target_os = "android")]
+    return Box::new(crate::mpv::Mpv::open_after(url, start, waker, prefs, delay));
 }

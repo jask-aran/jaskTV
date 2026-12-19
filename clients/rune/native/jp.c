@@ -831,6 +831,25 @@ static int writable(const AVFrame *f, int *wide) {
     return 1;
 }
 
+// Keep a COM reference until the presentation thread releases this picture, including
+// when a stream changes size and gpu_release_sized drops the pool's references.
+static void release_texture(void *opaque, uint8_t *data) {
+    (void)opaque;
+    ID3D11Texture2D_Release((ID3D11Texture2D *)data);
+}
+
+static AVFrame *retain_texture(ID3D11Texture2D *texture) {
+    AVFrame *frame = av_frame_alloc();
+    if (!frame) return NULL;
+    ID3D11Texture2D_AddRef(texture);
+    frame->buf[0] = av_buffer_create((uint8_t *)texture, 1, release_texture, NULL, 0);
+    if (!frame->buf[0]) {
+        ID3D11Texture2D_Release(texture);
+        av_frame_free(&frame);
+    }
+    return frame;
+}
+
 // The next picture: 1 (fills *out), 0 (none yet), -1 (the end), -2 (decoder error).
 __declspec(dllexport) int jp_next_video(Jp *j, JpVideo *out, int ms) {
     for (int spins = 0; spins < 64; spins++) {
@@ -882,7 +901,11 @@ __declspec(dllexport) int jp_next_video(Jp *j, JpVideo *out, int ms) {
                     if (m->has_luminance) out->peak_nits = (float)av_q2d(m->max_luminance);
                 }
             }
-            if (copied) { out->frame = NULL; av_frame_unref(j->vframe); return 1; }
+            if (copied) {
+                out->frame = retain_texture(copied);
+                av_frame_unref(j->vframe);
+                return out->frame ? 1 : -2;
+            }
             out->frame = av_frame_clone(j->vframe);
             av_frame_unref(j->vframe);
             return out->frame ? 1 : -2;

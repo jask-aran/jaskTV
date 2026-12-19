@@ -740,7 +740,7 @@ fn present(s: &Shared, ahead: &Ahead, planes: &Arc<Planes>, mut bridge: D3d11Fra
                 Some(Item::End(serial)) => {
                     let mut c = s.clock.lock().unwrap();
                     if c.serial == serial && !c.ended {
-                        if c.shown != Some(c.serial) { drop(c); s.fail("no picture after seeking"); return; }
+                        if c.shown != Some(c.serial) { drop(c); s.fail("no picture after seeking"); break; }
                         c.ended = true;
                         drop(c);
                         s.wake();
@@ -750,7 +750,7 @@ fn present(s: &Shared, ahead: &Ahead, planes: &Arc<Planes>, mut bridge: D3d11Fra
                 Some(Item::Error(serial)) => {
                     if serial != s.clock.lock().unwrap().serial { continue; }
                     s.fail("the picture couldn't be decoded");
-                    return;
+                    break;
                 }
             }
         }
@@ -814,8 +814,8 @@ fn present(s: &Shared, ahead: &Ahead, planes: &Arc<Planes>, mut bridge: D3d11Fra
         if s.clock.lock().unwrap().serial != serial || s.quit.load(Ordering::Acquire) { continue; }
         let frame = match frame {
             Some(Ok(frame)) => frame,
-            Some(Err(e)) => { s.fail(&format!("picture hand-off failed: {e}")); return; }
-            None => { s.fail("missing decoder texture"); return; }
+            Some(Err(e)) => { s.fail(&format!("picture hand-off failed: {e}")); break; }
+            None => { s.fail("missing decoder texture"); break; }
         };
         id += 1;
         s.shown_frames.fetch_add(1, Ordering::Relaxed);
@@ -830,7 +830,7 @@ fn present(s: &Shared, ahead: &Ahead, planes: &Arc<Planes>, mut bridge: D3d11Fra
         };
         if pushed.is_err() {
             s.fail("couldn't show the picture");
-            return;
+            break;
         }
         if first {
             {

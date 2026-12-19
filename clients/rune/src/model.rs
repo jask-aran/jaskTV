@@ -102,6 +102,48 @@ pub struct Position { pub p: i64, pub d: i64, pub t: i64 }
 #[serde(default, rename_all = "camelCase")]
 pub struct Person { pub id: i64, pub name: String, pub role: Option<String>, pub photo: Option<String> }
 
+/// What TMDB has on a person: read straight from its `person/<id>?append_to_response=combined_credits`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PersonPage {
+    pub name: String,
+    pub photo: Option<String>,
+    pub department: Option<String>,
+    pub born: Option<String>,
+    pub bio: Option<String>,
+    pub credits: Vec<TitleRef>,
+}
+
+impl PersonPage {
+    pub fn from_tmdb(v: &serde_json::Value) -> PersonPage {
+        let s = |x: &serde_json::Value| x.as_str().filter(|t| !t.trim().is_empty()).map(String::from);
+        let img = |x: &serde_json::Value, size: &str| x.as_str().filter(|p| p.starts_with('/')).map(|p| format!("https://image.tmdb.org/t/p/{size}{p}"));
+        let department = s(&v["known_for_department"]);
+        // An actor is known for their roles; a director or writer for what they made.
+        let list = if department.as_deref().is_some_and(|d| d != "Acting") { &v["combined_credits"]["crew"] } else { &v["combined_credits"]["cast"] };
+        let mut seen = std::collections::HashSet::new();
+        let mut credits: Vec<(f64, TitleRef)> = list.as_array().into_iter().flatten().filter_map(|e| {
+            let movie = match e["media_type"].as_str()? { "movie" => true, "tv" => false, _ => return None };
+            let tmdb = e["id"].as_i64()?;
+            // Talk shows and award nights list nearly everyone; they aren't what a person is known for.
+            if !movie && e["genre_ids"].as_array().is_some_and(|g| g.iter().any(|x| matches!(x.as_i64(), Some(10767 | 10763 | 10764)))) { return None; }
+            if !seen.insert((movie, tmdb)) { return None; }
+            let title = s(&e[if movie { "title" } else { "name" }])?;
+            let year = e[if movie { "release_date" } else { "first_air_date" }].as_str().and_then(|d| d.get(..4)).and_then(|y| y.parse().ok());
+            let votes = e["vote_count"].as_f64().unwrap_or(0.0);
+            Some((votes, TitleRef { tmdb, movie, title, year, poster: img(&e["poster_path"], "w342"), rating: e["vote_average"].as_f64().filter(|r| *r > 0.0) }))
+        }).collect();
+        credits.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let born = match (s(&v["birthday"]), s(&v["place_of_birth"])) {
+            (Some(d), Some(p)) => Some(format!("Born {d} in {p}")),
+            (Some(d), None) => Some(format!("Born {d}")),
+            (None, Some(p)) => Some(format!("Born in {p}")),
+            _ => None,
+        };
+        PersonPage { name: s(&v["name"]).unwrap_or_default(), photo: img(&v["profile_path"], "w342"), department, born, bio: s(&v["biography"]),
+            credits: credits.into_iter().take(40).map(|(_, r)| r).collect() }
+    }
+}
+
 #[derive(Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(default, rename_all = "camelCase")]
 pub struct TitleRef { pub tmdb: i64, pub movie: bool, pub title: String, pub year: Option<i64>, pub poster: Option<String>, pub rating: Option<f64> }

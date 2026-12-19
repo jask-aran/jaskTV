@@ -127,21 +127,35 @@ fn cast(s: &mut State, id: &str) {
     });
 }
 
+fn category_allowed(s: &State, category: Option<&str>) -> bool {
+    s.prefs.hidden_unlocked || s.prefs.hidden.is_empty() ||
+        category.is_some_and(|category| !s.prefs.hidden.iter().any(|hidden| hidden == category))
+}
+
 // Watch here checks the local playlist before asking the other device to release the stream.
 fn take_over(s: &mut State, item: CastItem, from: Option<(String, i64)>) {
     if s.devices.pending { return; }
     let Some(media_key) = item.media_key() else { return };
     let generation = s.devices.generation;
     s.devices.pending = true;
-    net::post_then(&s.handle, "/api/devices/resolve", json!(item).to_string(), move |s, result, tx| {
+    let live = item.kind == "live";
+    let resolve = if live { "/api/devices/resolve?category=1" } else { "/api/devices/resolve" };
+    net::post_then(&s.handle, resolve, json!(item).to_string(), move |s, result, tx| {
         if generation != s.devices.generation { return; }
-        if !result.is_ok_and(|v| v["ready"] == true) {
+        if !result.as_ref().is_ok_and(|v| v["ready"] == true) {
             show(s, None);
             s.devices.note = Some("This title isn’t available in your playlists here.".into());
             return;
         }
+        let category = result.ok().and_then(|v| v["category"].as_str().map(str::to_owned));
+        if live && !category_allowed(s, category.as_deref()) {
+            show(s, None);
+            s.devices.note = Some("This channel is hidden or its category is unavailable.".into());
+            return;
+        }
         let start = move |s: &mut State, tx: &mut Tx, elapsed: i64| {
             if generation != s.devices.generation { return; }
+            if live && !category_allowed(s, category.as_deref()) { return; }
             let pos = if item.kind == "live" { 0 } else { item.position_ms.saturating_add(elapsed).max(0) };
             if s.play.is_some() { s.stop(tx); }
             close(s);
