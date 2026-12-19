@@ -917,7 +917,7 @@ impl Link {
     /// Takes in records read from the account (a catch-up, or a push over the live connection).
     fn apply_account(&self, synced: &mut Synced, got: Vec<records::Record>) {
         for r in got {
-            if matches!(r.coll.as_str(), "pl" | "st" | "wp" | "fv" | "cw" | "sk") { Self::apply_client_record(&mut synced, r); continue; }
+            if matches!(r.coll.as_str(), "pl" | "st" | "wp" | "fv" | "cw" | "sk") { Self::apply_client_record(synced, r); continue; }
             let at = (r.coll.clone(), r.key.clone());
             if synced.stamps.get(&at).is_some_and(|held| held >= &r.stamp) { continue; }
             synced.stamps.insert(at, r.stamp.clone());
