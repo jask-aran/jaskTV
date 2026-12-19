@@ -1257,12 +1257,12 @@ fn upload_pcm_segment(p: &Play, head: bool) {
     if buf.len() < 30 * 32000 { return; }
     let mut raw = Vec::with_capacity(buf.len() * 2);
     for s in buf { raw.extend_from_slice(&s.to_le_bytes()); }
-    let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
     {
         use std::io::Write as _;
-        if enc.write_all(&raw).is_err() { return; }
+        if gz.write_all(&raw).is_err() { return; }
     }
-    let Ok(body) = enc.finish() else { return };
+    let Ok(body) = gz.finish() else { return };
     let from = if head { 0.0 } else { p.tail_from };
     net::post_bytes(&format!("/api/skips/pcm?k={}&duration={}&kind={}&from={}",
         enc(&p.item.media_key), p.duration, if head { "head" } else { "tail" }, from), body);
@@ -1324,11 +1324,11 @@ fn live_match(prints: &[u32], refr: &[u32]) -> Option<usize> {
 #[cfg(engine)]
 fn poll_tap(p: &mut Play) {
     let Some(v) = &p.video else { return };
-    let gen = v.tap_gen();
+    let generation = v.tap_gen();
     let total = v.tap_total();
     let total32 = v.tap32_total();
-    if gen != p.tap_gen {
-        p.tap_gen = gen;
+    if generation != p.tap_gen {
+        p.tap_gen = generation;
         p.tap_from = total;
         p.tap32_from = total32;
         p.head_buf.clear();

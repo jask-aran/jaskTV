@@ -2201,7 +2201,7 @@ fn playlist_rows(s: &State) -> Vec<El> {
     rows
 }
 
-fn playlist_row(p: &model::PlaylistRow) -> El {
+fn playlist_row(p: &crate::PlaylistRow) -> El {
     let kind = match p.kind.as_str() { "XTREAM" => "Xtream", "M3U" => "M3U playlist", "STALKER" => "Stalker", other => other };
     let host = p.url.split("://").nth(1).and_then(|r| r.split('/').next()).unwrap_or(&p.url);
     let detail = if !p.username.is_empty() { format!("{}@{host}", p.username) }
@@ -2210,12 +2210,12 @@ fn playlist_row(p: &model::PlaylistRow) -> El {
     let (uid, on) = (p.uid.clone(), p.enabled);
     el().px(18.0).py(10.0).child(row().gap(12.0).items_center()
         .child(col().grow(1.0).gap(2.0)
-            .child(label(name, 14.0, 600.0, c(WHITE)))
+            .child(label(name, 14.0, 600.0, white(1.0)))
             .child(label(format!("{kind} · {detail}"), 12.5, 400.0, c(DIM))))
         .child(el().key(format!("pl-toggle-{uid}")).w(44.0).h(24.0).radius(12.0).cursor(Cursor::Pointer).tv()
             .fill(if on { white(0.9) } else { white(0.14) }).border(1.0, white(0.12))
             .on_press(move |s: &mut State, _tx: &mut Tx| s.set_playlist_enabled(uid.clone(), !on))
-            .child(el().size(20.0, 20.0).radius(10.0).absolute(if on { 21.0 } else { 3.0 }, 3.0).fill(if on { c(0x111111) } else { c(WHITE) })))
+            .child(el().size(20.0, 20.0).radius(10.0).absolute(if on { 21.0 } else { 3.0 }, 3.0).fill(if on { c(0x111111) } else { white(1.0) })))
         .child(el().key(format!("pl-remove-{uid}")).h(32.0).px(12.0).radius(16.0).center().cursor(Cursor::Pointer).tv()
             .on_press(move |s: &mut State, _tx: &mut Tx| s.remove_playlist(uid.clone()))
             .child(label("Remove", 13.0, 600.0, c(DIM)))))
@@ -2282,10 +2282,10 @@ fn button(key: &'static str, text_: &str, press: fn(&mut State, &mut Tx)) -> El 
 }
 
 /// One text field, as the sign-in page's fields are drawn.
-fn text_field(edit: &TextEdit, key: &'static str, hint: &str, pick: fn(&mut State) -> &mut TextEdit) -> El {
+fn text_field(edit: &rune::TextEdit, key: &'static str, hint: &str, pick: fn(&mut State) -> &mut rune::TextEdit) -> El {
     el().h(40.0).px(14.0).radius(12.0).fill(white(0.06)).border(1.0, white(0.12)).cursor(Cursor::Text).grow(1.0)
         .child(text_input(edit, TextStyle::new(14.0, 400.0)).key(key).label(hint)
-            .placeholder(hint, c(0x8A8A8A)).color(c(WHITE)).grow(1.0).shrink().on_edit(pick))
+            .placeholder(hint, c(0x8A8A8A)).color(white(1.0)).grow(1.0).shrink().on_edit(pick))
 }
 
 /// The one-time first-open choice. Every path sets Prefs::welcomed, so this never comes back;
@@ -2295,12 +2295,12 @@ fn welcome_page(s: &State, w: f32, _h: f32) -> El {
         el().key(key).w_full().h(64.0).px(18.0).radius(14.0).fill(white(0.08)).border(1.0, white(0.14))
             .cursor(Cursor::Pointer).tv().on_press(move |s: &mut State, tx: &mut Tx| press(s, tx))
             .child(col().w_full().gap(2.0)
-                .child(label(title, 16.0, 600.0, c(WHITE)))
+                .child(label(title, 16.0, 600.0, white(1.0)))
                 .child(label(why, 12.5, 400.0, c(DIM))))
     };
     col().key("welcome").w_full().h_full().items_center().justify_center().fill(c(CANVAS))
         .child(col().w(w.min(440.0)).px(24.0).gap(12.0)
-            .child(label("Welcome to jaskTV", 28.0, 600.0, c(WHITE)))
+            .child(label("Welcome to jaskTV", 28.0, 600.0, white(1.0)))
             .child(label("Watch from your own playlists and files. Signing in is optional — it only turns syncing on, so your playlists, settings and watch state follow you to your other devices.", 13.5, 400.0, c(DIM)))
             .child(choice("welcome-signin", "Sign in", "Sync everything to your other devices", |s, _tx| s.open_sign_in()))
             .child(choice("welcome-playlist", "Add a playlist", "Xtream, M3U or Stalker — nothing to sign up for", |s, tx| { s.mark_welcomed(); s.adding_playlist = true; s.select(Dest::Settings, tx); }))
