@@ -114,14 +114,14 @@ typedef struct Jp {
     short *tap;
     unsigned long long tap_total;
     unsigned tap_gen;
+    double tap_pts;
     SRWLOCK tap_lock;
-    // Second tap at 32 kHz mono s16 (the embedding model's frontend rate), same generations as tap.
+    // Second tap at 32 kHz mono s16 (the embedding model's frontend rate), same generation & lock as tap.
     SwrContext *tap32_swr;
     short *tap32_out;
     int tap32_out_cap;
     short *tap32;
     unsigned long long tap32_total;
-    SRWLOCK tap32_lock;
     // Playback speed in thousandths (set from the UI thread); the audio worker's atempo graph runs at tempo_milli,
     // and only while that isn't 1000.
     volatile LONG speed_milli;
@@ -189,19 +189,19 @@ struct CacheIO {
 static void tap_reset(Jp *j) {
     AcquireSRWLockExclusive(&j->tap_lock);
     j->tap_total = 0;
+    j->tap32_total = 0;
+    j->tap_pts = -1.0;
     j->tap_gen++;
     ReleaseSRWLockExclusive(&j->tap_lock);
-    AcquireSRWLockExclusive(&j->tap32_lock);
-    j->tap32_total = 0;
-    ReleaseSRWLockExclusive(&j->tap32_lock);
 }
 
-static void tap_append(Jp *j, const short *src, int n) {
+static void tap_append(Jp *j, const short *src, int n, double t) {
     AcquireSRWLockExclusive(&j->tap_lock);
     if (!j->tap) {
         j->tap = av_malloc((size_t)TAP_CAP * sizeof(short));
         if (!j->tap) { ReleaseSRWLockExclusive(&j->tap_lock); return; }
     }
+    if (j->tap_pts < 0.0 && t >= 0.0) j->tap_pts = t;
     int pos = (int)(j->tap_total % TAP_CAP);
     int first = TAP_CAP - pos < n ? TAP_CAP - pos : n;
     memcpy(j->tap + pos, src, (size_t)first * sizeof(short));
@@ -211,7 +211,7 @@ static void tap_append(Jp *j, const short *src, int n) {
 }
 
 // Resamples the frame just converted for output into the tap (still valid: before av_frame_unref).
-static void tap_frame(Jp *j) {
+static void tap_frame(Jp *j, double t) {
     if (!j->tap_swr) {
         AVChannelLayout mono;
         av_channel_layout_default(&mono, 1);
@@ -229,27 +229,28 @@ static void tap_frame(Jp *j) {
     }
     uint8_t *outp[1] = { (uint8_t *)j->tap_out };
     int n = swr_convert(j->tap_swr, outp, cap, (const uint8_t **)j->aframe->extended_data, j->aframe->nb_samples);
-    if (n > 0) tap_append(j, j->tap_out, n);
+    if (n > 0) tap_append(j, j->tap_out, n, t);
 }
 
 // The 32 kHz tap's ring (last ~250 s), same discipline as the 8 kHz tap.
 #define TAP32_CAP 8000000
 
-static void tap32_append(Jp *j, const short *src, int n) {
-    AcquireSRWLockExclusive(&j->tap32_lock);
+static void tap32_append(Jp *j, const short *src, int n, double t) {
+    AcquireSRWLockExclusive(&j->tap_lock);
     if (!j->tap32) {
         j->tap32 = av_malloc((size_t)TAP32_CAP * sizeof(short));
-        if (!j->tap32) { ReleaseSRWLockExclusive(&j->tap32_lock); return; }
+        if (!j->tap32) { ReleaseSRWLockExclusive(&j->tap_lock); return; }
     }
+    if (j->tap_pts < 0.0 && t >= 0.0) j->tap_pts = t;
     int pos = (int)(j->tap32_total % TAP32_CAP);
     int first = TAP32_CAP - pos < n ? TAP32_CAP - pos : n;
     memcpy(j->tap32 + pos, src, (size_t)first * sizeof(short));
     if (n > first) memcpy(j->tap32, src + first, (size_t)(n - first) * sizeof(short));
     j->tap32_total += (unsigned long long)n;
-    ReleaseSRWLockExclusive(&j->tap32_lock);
+    ReleaseSRWLockExclusive(&j->tap_lock);
 }
 
-static void tap32_frame(Jp *j) {
+static void tap32_frame(Jp *j, double t) {
     if (!j->tap32_swr) {
         AVChannelLayout mono;
         av_channel_layout_default(&mono, 1);
@@ -267,7 +268,7 @@ static void tap32_frame(Jp *j) {
     }
     uint8_t *outp[1] = { (uint8_t *)j->tap32_out };
     int n = swr_convert(j->tap32_swr, outp, cap, (const uint8_t **)j->aframe->extended_data, j->aframe->nb_samples);
-    if (n > 0) tap32_append(j, j->tap32_out, n);
+    if (n > 0) tap32_append(j, j->tap32_out, n, t);
 }
 
 // Read one source block, using the existing HTTP connection whenever its position already matches.
@@ -378,18 +379,24 @@ static int cache_open(Jp *j, const char *url, AVDictionary **options, const Cach
     return 0;
 }
 
-// The demuxer invokes this only while paused and the compressed packet queues are full. It reads bytes
+// The demuxer invokes this when the compressed packet queues are full. It reads bytes
 // directly into the disk cache, never adds decoder packets, and never opens a second provider connection.
-static void cache_prefetch(CacheIO *c) {
+// While playing, lookahead is capped at 256 MiB ahead of the demux position so RAM stays flat while
+// keeping minutes of runway on disk; while paused, it fills the cache budget gently.
+#define PREFETCH_AHEAD_BYTES (256LL << 20)
+static void cache_prefetch(CacheIO *c, int paused) {
     if (!c || !c->enabled || !c->hooks.can_prefetch(c->hooks.context)) return;
     ULONGLONG now = GetTickCount64();
     if (now < c->next_prefetch) return;
+    int64_t pos_block = c->position / CACHE_BLOCK;
     int64_t block = c->prefetch_block;
-    if (block < c->position / CACHE_BLOCK) block = c->position / CACHE_BLOCK;
+    if (block < pos_block) block = pos_block;
     int64_t blocks = (c->size + CACHE_BLOCK - 1) / CACHE_BLOCK;
-    while (block < blocks && c->hooks.has(c->hooks.context, block)) block++;
-    if (block >= blocks) return;
-    c->next_prefetch = now + 1000;  // 512 KiB each second, about 4.2 Mb/s.
+    int64_t limit = paused ? blocks : pos_block + PREFETCH_AHEAD_BYTES / CACHE_BLOCK;
+    if (limit > blocks) limit = blocks;
+    while (block < limit && c->hooks.has(c->hooks.context, block)) block++;
+    if (block >= limit) return;
+    c->next_prefetch = now + (paused ? 250ULL : 100ULL);
     if (cache_fetch(c, block) > 0) c->prefetch_block = block + 1;
 }
 
@@ -1003,9 +1010,10 @@ static DWORD WINAPI demux(void *arg) {
         if (full) {
             int paused = j->paused;
             SleepConditionVariableSRW(&j->moved, &j->lock, 20, 0);
-            int prefetch = paused && j->paused && !j->seek_req && !j->quit;
+            int prefetch = !j->seek_req && !j->quit;
+            int still_paused = paused && j->paused;
             ReleaseSRWLockExclusive(&j->lock);
-            if (prefetch) cache_prefetch(j->cache);
+            if (prefetch) cache_prefetch(j->cache, still_paused);
             continue;
         }
         ReleaseSRWLockExclusive(&j->lock);
@@ -1102,12 +1110,13 @@ static void *jp_open_impl(const char *url, double at, void *d3d11_device, int (*
     Jp *j = (Jp *)calloc(1, sizeof(Jp));
     if (!j) { err_text(err, errlen, "no player memory", 0); return NULL; }
     j->vi = j->ai = j->selected_subtitle = -1;
+    j->tap_pts = -1.0;
     av_log_set_level(AV_LOG_QUIET);
     j->ic = avformat_alloc_context();
     if (!j->ic) { err_text(err, errlen, "no demuxer memory", 0); free(j); return NULL; }
     j->ic->interrupt_callback.callback = cancel;
     j->ic->interrupt_callback.opaque = token;
-    InitializeSRWLock(&j->lock); InitializeConditionVariable(&j->moved);
+    InitializeSRWLock(&j->lock); InitializeSRWLock(&j->tap_lock); InitializeConditionVariable(&j->moved);
     // Windows sleeps in 15.6 ms steps by default. FFmpeg's D3D11VA decoder waits 2 ms (av_usleep) each time the GPU
     // says a surface is still busy, which became a whole step; at 1 ms it is close to the 2 ms meant. mpv does the same.
     j->winmm = LoadLibraryA("winmm.dll");
@@ -1693,17 +1702,27 @@ __declspec(dllexport) long long jp_tap_read(Jp *j, long long from, short *out, l
     return n;
 }
 
+// The fingerprint tap: atomic snapshot of generation, 8 kHz & 32 kHz totals, and first-sample PTS.
+__declspec(dllexport) void jp_tap_state(Jp *j, unsigned *gen, long long *total, long long *total32, double *pts) {
+    AcquireSRWLockShared(&j->tap_lock);
+    if (gen) *gen = j->tap_gen;
+    if (total) *total = (long long)j->tap_total;
+    if (total32) *total32 = (long long)j->tap32_total;
+    if (pts) *pts = j->tap_pts;
+    ReleaseSRWLockShared(&j->tap_lock);
+}
+
 // The 32 kHz tap (same generation as jp_tap_gen): its total, and a copy-out.
 __declspec(dllexport) long long jp_tap32_total(Jp *j) {
-    AcquireSRWLockShared(&j->tap32_lock);
+    AcquireSRWLockShared(&j->tap_lock);
     long long t = (long long)j->tap32_total;
-    ReleaseSRWLockShared(&j->tap32_lock);
+    ReleaseSRWLockShared(&j->tap_lock);
     return t;
 }
 
 __declspec(dllexport) long long jp_tap32_read(Jp *j, long long from, short *out, long long max) {
     if (!out || max <= 0) return 0;
-    AcquireSRWLockShared(&j->tap32_lock);
+    AcquireSRWLockShared(&j->tap_lock);
     unsigned long long total = j->tap32_total;
     unsigned long long first = total > TAP32_CAP ? total - TAP32_CAP : 0;
     if ((unsigned long long)from < first) from = (long long)first;
@@ -1711,7 +1730,7 @@ __declspec(dllexport) long long jp_tap32_read(Jp *j, long long from, short *out,
     long long avail = (long long)(total - (unsigned long long)from);
     long long n = avail < max ? avail : max;
     for (long long i = 0; i < n; i++) out[i] = j->tap32[((unsigned long long)from + (unsigned long long)i) % TAP32_CAP];
-    ReleaseSRWLockShared(&j->tap32_lock);
+    ReleaseSRWLockShared(&j->tap_lock);
     return n;
 }
 
@@ -1764,8 +1783,8 @@ __declspec(dllexport) int jp_next_audio(Jp *j, const float **data, double *pts, 
             }
             uint8_t *outp[1] = { (uint8_t *)j->abuf };
             int n = swr_convert(j->swr, outp, cap, (const uint8_t **)j->aframe->extended_data, j->aframe->nb_samples);
-            tap_frame(j);
-            tap32_frame(j);
+            tap_frame(j, t);
+            tap32_frame(j, t);
             av_frame_unref(j->aframe);
             if (n < 0) return -2;
             if (!n) continue;

@@ -135,10 +135,8 @@ engine! {
     jp_stats(j: *mut c_void, bytes: *mut i64, read_to: *mut f64, fps: *mut f64);
     jp_ffmpeg_version() -> *const c_char;
     jp_local_minutes(seconds: c_int) -> c_int;
-    jp_tap_gen(j: *mut c_void) -> c_uint;
-    jp_tap_total(j: *mut c_void) -> i64;
+    jp_tap_state(j: *mut c_void, gen: *mut c_uint, total: *mut i64, total32: *mut i64, pts: *mut f64);
     jp_tap_read(j: *mut c_void, from: i64, out: *mut i16, max: i64) -> i64;
-    jp_tap32_total(j: *mut c_void) -> i64;
     jp_tap32_read(j: *mut c_void, from: i64, out: *mut i16, max: i64) -> i64;
 }
 
@@ -961,15 +959,19 @@ impl Backend for Video {
     fn skips(&self) -> (Option<[f64; 2]>, Option<[f64; 2]>) {
         self.get().map(|s| s.skips).unwrap_or_default()
     }
-    fn tap_gen(&self) -> u32 { self.get().map(|s| unsafe { jp_tap_gen(s.j) }).unwrap_or(0) }
-    fn tap_total(&self) -> u64 { self.get().map(|s| unsafe { jp_tap_total(s.j) }.max(0) as u64).unwrap_or(0) }
+    fn tap_state(&self) -> (u32, u64, u64, f64) {
+        self.get().map(|s| {
+            let (mut g, mut t, mut t32, mut pts) = (0u32, 0i64, 0i64, -1.0f64);
+            unsafe { jp_tap_state(s.j, &mut g, &mut t, &mut t32, &mut pts); }
+            (g, t.max(0) as u64, t32.max(0) as u64, pts)
+        }).unwrap_or((0, 0, 0, -1.0))
+    }
     fn tap_read(&self, from: u64, max: usize) -> Vec<i16> {
         let mut out = vec![0i16; max];
         let n = self.get().map(|s| unsafe { jp_tap_read(s.j, from as i64, out.as_mut_ptr(), max as i64) }).unwrap_or(0);
         out.truncate(n.max(0) as usize);
         out
     }
-    fn tap32_total(&self) -> u64 { self.get().map(|s| unsafe { jp_tap32_total(s.j) }.max(0) as u64).unwrap_or(0) }
     fn tap32_read(&self, from: u64, max: usize) -> Vec<i16> {
         let mut out = vec![0i16; max];
         let n = self.get().map(|s| unsafe { jp_tap32_read(s.j, from as i64, out.as_mut_ptr(), max as i64) }).unwrap_or(0);

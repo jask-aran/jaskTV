@@ -157,11 +157,12 @@ pub fn efficientat_mel(pcm: &[f32]) -> Vec<[f32; 128]> {
     padded.extend((0..512).map(|k| y[orig - 2 - k]));
     let mut win = [0f32; 1024];
     for n in 0..800 { win[112 + n] = 0.5 - 0.5 * (2.0 * std::f32::consts::PI * n as f32 / 799.0).cos(); }
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity((padded.len().saturating_sub(1024)) / 320 + 1);
+    let mut re = [0f32; 1024];
+    let mut im = [0f32; 1024];
     let mut at = 0usize;
     while at + 1024 <= padded.len() {
-        let mut re: Vec<f32> = (0..1024).map(|i| padded[at + i] * win[i]).collect();
-        let mut im = vec![0f32; 1024];
+        for i in 0..1024 { re[i] = padded[at + i] * win[i]; im[i] = 0.0; }
         fft(&mut re, &mut im);
         let mut power = [0f32; 513];
         for k in 0..513 { power[k] = re[k] * re[k] + im[k] * im[k]; }
@@ -187,13 +188,37 @@ static EFF_PLAN: OnceLock<Option<EffPlan>> = OnceLock::new();
 fn eff_plan() -> Option<&'static EffPlan> {
     use tract_onnx::prelude::{Framework as _, InferenceModelExt as _};
     EFF_PLAN.get_or_init(|| {
-        // tract loads from a path; the bundled bytes go to a temp file once.
-        let path = std::env::temp_dir().join("jasktv-efficientat-mn04.onnx");
+        // tract loads from a path; cache the bundled bytes in core's own cache dir atomically.
+        let dir = crate::base_dir().join("cache");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("efficientat-mn04.onnx");
         let have = std::fs::read(&path).map(|b| b.len() == EFF_MODEL.len()).unwrap_or(false);
-        if !have && std::fs::write(&path, EFF_MODEL).is_err() {
-            return None;
+        if !have {
+            let tmp = dir.join(format!("efficientat-mn04.{}.tmp", std::process::id()));
+            if let Err(e) = std::fs::write(&tmp, EFF_MODEL) {
+                eprintln!("skips: couldn't write {}: {e}", tmp.display());
+                return None;
+            }
+            if let Err(e) = std::fs::rename(&tmp, &path) {
+                let _ = std::fs::remove_file(&tmp);
+                if !path.exists() {
+                    eprintln!("skips: couldn't place {}: {e}", path.display());
+                    return None;
+                }
+            }
         }
-        tract_onnx::onnx().model_for_path(&path).ok()?.into_optimized().ok()?.into_runnable().ok()
+        let model = match tract_onnx::onnx().model_for_path(&path) {
+            Ok(m) => m,
+            Err(e) => { eprintln!("skips: couldn't load efficientat ONNX: {e}"); return None; }
+        };
+        let opt = match model.into_optimized() {
+            Ok(m) => m,
+            Err(e) => { eprintln!("skips: couldn't optimise efficientat ONNX: {e}"); return None; }
+        };
+        match opt.into_runnable() {
+            Ok(p) => Some(p),
+            Err(e) => { eprintln!("skips: couldn't prepare efficientat ONNX: {e}"); None }
+        }
     }).as_ref()
 }
 
@@ -214,12 +239,14 @@ pub fn embed_windows(mel: &[[f32; 128]], win_frames: usize, hop_frames: usize) -
         }
         if let Ok(input) = Tensor::from_shape(&[1, 128, win_frames], &data) {
             if let Ok(outputs) = plan.run(tvec![input.into_tvalue()]) {
-                if let Ok(view) = outputs[1].to_array_view::<f32>() {
-                    let vals: Vec<f32> = view.iter().copied().collect();
-                    if vals.len() >= 384 {
-                        let mut e = [0f32; 384];
-                        e.copy_from_slice(&vals[..384]);
-                        out.push(e);
+                if let Some(emb) = outputs.get(1) {
+                    if let Ok(view) = emb.to_array_view::<f32>() {
+                        let vals: Vec<f32> = view.iter().copied().collect();
+                        if vals.len() >= 384 {
+                            let mut e = [0f32; 384];
+                            e.copy_from_slice(&vals[..384]);
+                            out.push(e);
+                        }
                     }
                 }
             }

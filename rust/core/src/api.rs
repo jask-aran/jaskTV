@@ -20,10 +20,10 @@
 use crate::Core;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod servers;
@@ -49,6 +49,13 @@ pub struct Api {
     skips: Mutex<HashMap<String, Value>>,
     /// An idle fingerprint pass is running (see idle_skips).
     skips_busy: AtomicBool,
+    /// Last account put per position key: saves arrive every few seconds while playing; the account
+    /// gets at most one per minute per title (the latest stays pending in Link, flushed by run()).
+    wp_sent: Mutex<HashMap<String, Instant>>,
+    /// Single-worker queue for EfficientAT PCM classification (avoids concurrent ONNX/RAM spikes).
+    pcm_queue: Mutex<VecDeque<PcmJob>>,
+    pcm_ready: Condvar,
+    pcm_started: AtomicBool,
     rankings: Mutex<HashMap<&'static str, (Instant, Arc<Vec<(&'static str, Vec<i64>)>>)>>,
     series: Mutex<HashMap<String, (Instant, Arc<Value>)>>,
     /// What ffprobe said about a media key's file: {duration, video, audio, width, height}.
@@ -61,6 +68,8 @@ pub struct Api {
     /// Provider files' sizes in bytes, by media key (asked once: a one-byte range request).
     sizes: Mutex<HashMap<String, u64>>,
 }
+
+struct PcmJob { link: Arc<crate::link::Link>, key: String, duration: f64, head: bool, from: f64, samples: Vec<f32> }
 
 struct Login { uid: String, url: String, user: String, pass: String, agent: String, name: String }
 
@@ -301,6 +310,8 @@ impl Api {
         let skips: HashMap<String, Value> = std::fs::read(dir.join("skips.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         let _ = std::fs::create_dir_all(dir.join("fingerprints-provider"));
         Arc::new(Api { live: Default::default(), remote_media: Default::default(), warm: warm::Warmer::default(), series_loads: crate::flight::Flights::new(), index: RwLock::new(None), building: AtomicBool::new(false), dir, own: Mutex::new(own), skips: Mutex::new(skips), skips_busy: AtomicBool::new(false),
+            wp_sent: Mutex::new(HashMap::new()),
+            pcm_queue: Mutex::new(VecDeque::new()), pcm_ready: Condvar::new(), pcm_started: AtomicBool::new(false),
             rankings: Mutex::new(HashMap::new()), series: Mutex::new(HashMap::new()), probes: Mutex::new(HashMap::new()),
             redirects: Mutex::new(HashMap::new()), torrents: Mutex::new(HashMap::new()), sizes: Mutex::new(HashMap::new()) })
     }
@@ -319,6 +330,7 @@ impl Api {
                 self.rebuild(&core);
             }
             self.idle_skips(&core);
+            self.flush_positions(&core);
             std::thread::sleep(Duration::from_secs(10));
         }
     }
@@ -568,7 +580,14 @@ impl Api {
     }
 
     fn raw_ranges(&self, link: &crate::link::Link, key: &str) -> Option<Value> {
-        self.skips.lock().unwrap().get(key).cloned().or_else(|| link.shared("sk", key))
+        let local = self.skips.lock().unwrap().get(key).cloned();
+        let remote = link.shared("sk", key);
+        match (local, remote) {
+            (Some(l), Some(r)) => Some(crate::link::merge_skips_values(Some(&l), Some("1"), &r, "0")),
+            (Some(l), None) => Some(l),
+            (None, Some(r)) => Some(r),
+            (None, None) => None,
+        }
     }
 
     /// Fingerprint-detected ranges for a media key: this core's own detection first, then the
@@ -638,18 +657,28 @@ impl Api {
         let tail = prints_of(&v["tail"]["prints"]);
         if head.len() > 6000 || tail.len() > 3000 { return err("prints too large"); }
         if head.is_empty() && tail.is_empty() { return err("no prints"); }
-        let tail_from = v["tail"]["from"].as_f64().unwrap_or((duration - 360.0).max(0.0));
+        let cache = self.dir.join("fingerprints-provider");
+        let pid = print_id(key);
+        let prev = crate::skips::read_prints(&cache, &pid);
+        let duration = if duration > 0.0 { duration } else { prev.as_ref().map_or(0.0, |p| p.duration) };
+        let (head, tail, tail_from) = match prev {
+            Some(p) => (
+                if head.is_empty() { p.head } else { head },
+                if tail.is_empty() { p.tail } else { tail },
+                v["tail"]["from"].as_f64().unwrap_or(p.tail_from),
+            ),
+            None => (head, tail, v["tail"]["from"].as_f64().unwrap_or((duration - 360.0).max(0.0))),
+        };
         let prints = crate::skips::Prints { duration, head, tail_from, tail };
-        if !crate::skips::save_prints(&self.dir.join("fingerprints-provider"), &print_id(key), &prints) {
+        if !crate::skips::save_prints(&cache, &pid, &prints) {
             return (500, json!({ "error": "couldn't store the prints" }));
         }
         if let Some(ix) = self.index() { self.detect_skips(core, &ix, key); }
         (200, json!({ "ok": true }))
     }
 
-    /// A tap segment's 32 kHz PCM (gzipped s16le body; ?k=&duration=&kind=head|tail&from=): the
-    /// embedding classification runs on a background thread (it is seconds of CPU) and results land
-    /// via the usual skips store/poll. Nothing was fetched from the provider for this.
+    /// A tap segment's 32 kHz PCM (gzipped s16le body; ?k=&duration=&kind=head|tail&from=): queued
+    /// for a single background classifier worker so inference never crowds out playback or spikes RAM.
     pub(crate) fn ingest_pcm(self: &Arc<Self>, core: &Core, query: &HashMap<String, String>, body: &[u8]) -> (u16, Value) {
         let err = |e: &str| (400, json!({ "error": e }));
         let Some(key) = query.get("k").filter(|k| !k.is_empty()) else { return err("expected k"); };
@@ -664,15 +693,34 @@ impl Api {
         }
         let samples: Vec<f32> = raw.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0).collect();
         if samples.len() < 30 * 32000 { return err("segment too short"); }
-        let (api, link, key) = (self.clone(), core.link.clone(), key.clone());
-        std::thread::spawn(move || api.classify_pcm(link, key, duration, head, from, samples));
+        if !self.pcm_started.swap(true, Ordering::SeqCst) {
+            let api = self.clone();
+            std::thread::Builder::new().name("jasktv-skips-pcm".into()).spawn(move || loop {
+                let job = {
+                    let mut q = api.pcm_queue.lock().unwrap();
+                    while q.is_empty() { q = api.pcm_ready.wait(q).unwrap(); }
+                    q.pop_front().unwrap()
+                };
+                api.classify_pcm(job.link, job.key, job.duration, job.head, job.from, job.samples);
+            }).ok();
+        }
+        let mut q = self.pcm_queue.lock().unwrap();
+        q.retain(|j| !(j.key == *key && j.head == head));
+        while q.len() >= 4 { q.pop_front(); }
+        q.push_back(PcmJob { link: core.link.clone(), key: key.clone(), duration, head, from, samples });
+        self.pcm_ready.notify_one();
         (200, json!({ "ok": true }))
     }
 
     /// Embedding scores over one segment -> candidate range -> stored (per-field, under any
     /// fingerprint range; provenance "model" so it can never downgrade one on sync).
     fn classify_pcm(&self, link: Arc<crate::link::Link>, key: String, duration: f64, head: bool, from: f64, samples: Vec<f32>) {
+        if let Some(cur) = self.raw_ranges(&link, &key) {
+            let field = if head { "intro" } else { "credits" };
+            if range_of(&cur[field]).is_some() { return; }
+        }
         let mel = crate::skips::efficientat_mel(&samples);
+        drop(samples);
         let embs = crate::skips::embed_windows(&mel, 500, 200);
         if embs.is_empty() { return; }
         let scores: Vec<f32> = embs.iter().map(crate::skips::classify_embedding).collect();
@@ -690,8 +738,10 @@ impl Api {
             if j - i >= 8 {
                 let (mut a, mut b) = (i, j);
                 while a > 0 && smooth[a - 1] >= 0.5 { a -= 1; }
-                while b < smooth.len() && smooth[b] >= 0.5 { b += 1; }
-                let cand = [from + a as f64 * 2.0, from + b as f64 * 2.0 + 5.0];
+                let mut cand = [from + a as f64 * 2.0, from + (b - 1) as f64 * 2.0 + 5.0];
+                if cand[0] < 3.0 { cand[0] = 0.0; }
+                if !head && duration > 0.0 && duration - cand[1] < 15.0 { cand[1] = duration; }
+                cand = [(cand[0] * 10.0).round() / 10.0, (cand[1] * 10.0).round() / 10.0];
                 if cand[1] - cand[0] <= max_len {
                     // Longest qualifying run wins for both: a real title/credits song outlasts
                     // incidental score stings before/after it.
@@ -701,33 +751,16 @@ impl Api {
             i = j.max(i + 1);
         }
         let Some(cand) = found else { return };
-        let cur = self.raw_ranges(&link, &key);
-        let prev_intro = cur.as_ref().and_then(|c| range_of(&c["intro"]));
-        let prev_credits = cur.as_ref().and_then(|c| range_of(&c["credits"]));
-        let (intro, credits) = if head {
-            if prev_intro.is_some() { return; }
-            (Some(cand), prev_credits)
-        } else {
-            if prev_credits.is_some() { return; }
-            (prev_intro, Some(cand))
-        };
-        let u32s = |o: Option<&Value>| -> Vec<u32> {
-            o.and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|n| n.as_u64().and_then(|u| u32::try_from(u).ok())).collect()).unwrap_or_default()
-        };
         let prints = crate::skips::read_prints(&self.dir.join("fingerprints-provider"), &print_id(&key));
-        let intro_refs = if head {
-            prints.as_ref().map(|p| range_refs(intro, 0.0, &p.head, 1406)).unwrap_or_default()
+        let (intro, credits, intro_refs, credits_refs, intro_src, credits_src) = if head {
+            let refs = prints.as_ref().map(|p| range_refs(Some(cand), 0.0, &p.head, 1406)).unwrap_or_default();
+            (Some(cand), None, refs, Vec::new(), Some("model"), None)
         } else {
-            u32s(cur.as_ref().map(|c| &c["introPrints"]))
+            let refs = prints.as_ref().map(|p| range_refs(Some(cand), p.tail_from, &p.tail, 1875)).unwrap_or_default();
+            (None, Some(cand), Vec::new(), refs, None, Some("model"))
         };
-        let credits_refs = if head {
-            u32s(cur.as_ref().map(|c| &c["creditsPrints"]))
-        } else {
-            prints.as_ref().map(|p| range_refs(credits, p.tail_from, &p.tail, 1875)).unwrap_or_default()
-        };
-        let _ = duration;
         eprintln!("api: model proposed {} for {key}: {cand:?}", if head { "intro" } else { "credits" });
-        self.store_skips(&link, &key, intro, credits, intro_refs, credits_refs, "model");
+        self.store_skips(&link, &key, intro, credits, intro_refs, credits_refs, intro_src, credits_src);
     }
 
     /// Intro/credits for provider episodes around the one whose prints just arrived, from their
@@ -783,28 +816,45 @@ impl Api {
             let Some(key) = episodes[j]["mediaKey"].as_str() else { continue };
             let intro_refs = ref_frames(intro, 0.0, &mine.head, 1406);
             let credits_refs = ref_frames(credits, mine.tail_from, &mine.tail, 1875);
-            self.store_skips(&core.link, key, intro, credits, intro_refs, credits_refs, "fp");
+            self.store_skips(&core.link, key, intro, credits, intro_refs, credits_refs, intro.map(|_| "fp"), credits.map(|_| "fp"));
         }
     }
 
-    fn store_skips(&self, link: &Arc<crate::link::Link>, key: &str, intro: Option<[f64; 2]>, credits: Option<[f64; 2]>, intro_refs: Vec<u32>, credits_refs: Vec<u32>, src: &str) {
-        // Provenance rides along: on sync, a fingerprint range outranks a classifier proposal
-        // however new the proposal's stamp is (see Link::apply_client_record).
-        let value = json!({ "intro": intro, "credits": credits, "introPrints": intro_refs, "creditsPrints": credits_refs, "src": src });
-        if self.raw_ranges(link, key).as_ref() == Some(&value) { return; }
-        {
+    fn store_skips(&self, link: &Arc<crate::link::Link>, key: &str, intro: Option<[f64; 2]>, credits: Option<[f64; 2]>, intro_refs: Vec<u32>, credits_refs: Vec<u32>, intro_src: Option<&str>, credits_src: Option<&str>) {
+        let src = match (intro_src, credits_src) {
+            (Some("fp"), _) | (_, Some("fp")) => Some("fp"),
+            (Some("model"), _) | (_, Some("model")) => Some("model"),
+            _ => None,
+        };
+        let incoming = json!({
+            "intro": intro, "credits": credits,
+            "introPrints": intro_refs, "creditsPrints": credits_refs,
+            "introSrc": intro_src, "creditsSrc": credits_src,
+            "src": src,
+        });
+        let remote = link.shared("sk", key);
+        let merged = {
             let mut m = self.skips.lock().unwrap();
-            m.insert(key.to_string(), value.clone());
+            let existing = match (m.get(key), remote.as_ref()) {
+                (Some(l), Some(r)) => Some(crate::link::merge_skips_values(Some(l), Some("1"), r, "0")),
+                (Some(l), None) => Some(l.clone()),
+                (None, Some(r)) => Some(r.clone()),
+                (None, None) => None,
+            };
+            let merged = crate::link::merge_skips_values(existing.as_ref(), Some("0"), &incoming, "1");
+            if existing.as_ref() == Some(&merged) { return; }
+            m.insert(key.to_string(), merged.clone());
             let tmp = self.dir.join("skips.json.tmp");
             if std::fs::write(&tmp, Value::Object(m.iter().map(|(k, v)| (k.clone(), v.clone())).collect()).to_string()).is_ok() {
                 let _ = std::fs::rename(&tmp, self.dir.join("skips.json"));
             }
-        }
-        eprintln!("api: skips {key}: intro {intro:?} credits {credits:?}");
+            merged
+        };
+        eprintln!("api: skips {key}: intro {} credits {}", merged["intro"], merged["credits"]);
         if link.identity().is_some() {
             let (link, key) = (link.clone(), key.to_string());
             std::thread::spawn(move || {
-                if let Err(e) = link.put_record("sk", &key, value) { eprintln!("api: skips record not synced: {e}"); }
+                if let Err(e) = link.put_record("sk", &key, merged) { eprintln!("api: skips record not synced: {e}"); }
             });
         }
     }
@@ -1206,6 +1256,26 @@ impl Api {
         out
     }
 
+    /// True when a position put for `full` is due (none in the last minute); stamps it sent.
+    fn wp_due(&self, full: &str) -> bool {
+        let mut m = self.wp_sent.lock().unwrap();
+        let due = m.get(full).is_none_or(|t| t.elapsed() >= Duration::from_secs(60));
+        if due { m.insert(full.to_string(), Instant::now()); }
+        due
+    }
+
+    /// Sends pending positions whose minute is up (called from run()'s loop).
+    fn flush_positions(&self, core: &Core) {
+        if core.link.identity().is_none() { return; }
+        let pending: Vec<(String, Value)> = core.link.synced(|s| s.pending_positions.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
+        for (key, value) in pending {
+            if self.wp_due(&key) {
+                let (link, lan) = (core.link.clone(), core.lan.clone());
+                std::thread::spawn(move || { if let Err(e) = link.put_and_share("wp", &key, value, |r| lan.share(r)) { eprintln!("api: position not synced: {e}"); } });
+            }
+        }
+    }
+
     fn save_position(&self, core: &Core, ix: &Index, v: &Value) -> Result<(), String> {
         let key = v["key"].as_str().ok_or("no key")?;
         let (p, d) = (v["p"].as_i64().ok_or("no p")?, v["d"].as_i64().unwrap_or(0));
@@ -1225,9 +1295,13 @@ impl Api {
         let full = format!("main|{key}");
         core.link.remember_position(&full, record.clone());
         // Written to the account off the request: a slow account server mustn't hold the player.
-        let link = core.link.clone();
-        let lan = core.lan.clone();
-        std::thread::spawn(move || { if let Err(e) = link.put_and_share("wp", &full, record, |r| lan.share(r)) { eprintln!("api: position not synced: {e}"); } });
+        // Debounced to one put per minute per title (the app's policy): intermediate saves stay in
+        // pending_positions and flush_positions sends the latest.
+        if self.wp_due(&full) {
+            let link = core.link.clone();
+            let lan = core.lan.clone();
+            std::thread::spawn(move || { if let Err(e) = link.put_and_share("wp", &full, record, |r| lan.share(r)) { eprintln!("api: position not synced: {e}"); } });
+        }
         Ok(())
     }
 

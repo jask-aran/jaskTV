@@ -108,16 +108,22 @@ pub struct Play {
     /// Fingerprint tap state: samples pulled per tap generation, the head/tail segment buffers being
     /// collected from decoded playback audio, and when core's detected ranges were last asked for.
     pub tap_gen: u32,
+    pub tap_pts: f64,
     pub tap_from: u64,
     pub head_buf: Vec<i16>,
+    pub head_from: f64,
     pub head_done: bool,
+    pub head_uploaded: bool,
     pub tail_buf: Vec<i16>,
     pub tail_from: f64,
     pub tail_active: bool,
+    pub tail_done: bool,
     pub tap32_from: u64,
     pub head32_buf: Vec<i16>,
     pub tail32_buf: Vec<i16>,
     pub pcm_head_done: bool,
+    pub pcm_head_uploaded: bool,
+    pub pcm_tail_done: bool,
     pub skips_checked_at: f64,
     /// Live matching: reference intro/credits frames from core, and this play's own prints so far.
     pub intro_ref: Vec<u32>,
@@ -1039,9 +1045,9 @@ impl State {
         self.play = Some(Play {
             player: None, previous: None, opened: false, item, queue, offset: start, duration: 0.0,
             saved_at: self.clock, checkpoint: start, last_saved: None, was_playing: false,
-            tap_gen: u32::MAX, tap_from: 0, head_buf: vec![], head_done: start >= 5.0,
-            tail_buf: vec![], tail_from: 0.0, tail_active: false, skips_checked_at: 0.0,
-            tap32_from: 0, head32_buf: vec![], tail32_buf: vec![], pcm_head_done: start >= 5.0,
+            tap_gen: u32::MAX, tap_pts: -1.0, tap_from: 0, head_buf: vec![], head_from: 0.0, head_done: start >= 5.0, head_uploaded: false,
+            tail_buf: vec![], tail_from: 0.0, tail_active: false, tail_done: false, skips_checked_at: 0.0,
+            tap32_from: 0, head32_buf: vec![], tail32_buf: vec![], pcm_head_done: start >= 5.0, pcm_head_uploaded: false, pcm_tail_done: false,
             intro_ref: vec![], credits_ref: vec![], head_prints: vec![], head_carry: vec![],
             tail_prints: vec![], tail_carry: vec![], match_tried_head: 0, match_tried_tail: 0,
             #[cfg(engine)]
@@ -1243,9 +1249,10 @@ fn position_body(p: &mut Play, force: bool) -> Option<String> {
 }
 
 /// Fingerprints of tap samples (8 kHz mono s16 from the engine's own decoding), via core's prints.
+/// `skips::prints` operates on unnormalized i16-scale floats (`rms > 160.0` silence gate).
 #[cfg(engine)]
 fn audio_prints_of(buf: &[i16]) -> Vec<u32> {
-    let f: Vec<f32> = buf.iter().map(|&x| x as f32 / 32768.0).collect();
+    let f: Vec<f32> = buf.iter().map(|&x| x as f32).collect();
     jasktv_core::audio_prints(&f)
 }
 
@@ -1263,7 +1270,7 @@ fn upload_pcm_segment(p: &Play, head: bool) {
         if gz.write_all(&raw).is_err() { return; }
     }
     let Ok(body) = gz.finish() else { return };
-    let from = if head { 0.0 } else { p.tail_from };
+    let from = if head { p.head_from } else { p.tail_from };
     net::post_bytes(&format!("/api/skips/pcm?k={}&duration={}&kind={}&from={}",
         enc(&p.item.media_key), p.duration, if head { "head" } else { "tail" }, from), body);
 }
@@ -1273,7 +1280,7 @@ fn upload_pcm_segment(p: &Play, head: bool) {
 /// this is audio the engine already decoded to play.
 #[cfg(engine)]
 fn upload_tap_segment(p: &Play, head: bool) {
-    let (prints, from) = if head { (audio_prints_of(&p.head_buf), 0.0) } else { (audio_prints_of(&p.tail_buf), p.tail_from) };
+    let (prints, from) = if head { (audio_prints_of(&p.head_buf), p.head_from) } else { (audio_prints_of(&p.tail_buf), p.tail_from) };
     if prints.len() < 234 { return; } // under ~30 s: nothing to compare yet
     let mut body = serde_json::json!({ "key": p.item.media_key, "duration": p.duration });
     if head { body["head"] = serde_json::json!({ "prints": prints }); }
@@ -1284,37 +1291,50 @@ fn upload_tap_segment(p: &Play, head: bool) {
 /// Uploads whatever tap segments this play collected (called whenever playback of it ends).
 #[cfg(engine)]
 fn flush_tap(p: &mut Play) {
-    if !p.head_done && p.head_buf.len() >= 30 * 8000 { upload_tap_segment(p, true); p.head_done = true; }
-    if !p.pcm_head_done && p.head32_buf.len() >= 30 * 32000 { upload_pcm_segment(p, true); p.pcm_head_done = true; }
-    if p.tail_active && p.tail_buf.len() >= 30 * 8000 { upload_tap_segment(p, false); }
-    if p.tail_active && p.tail32_buf.len() >= 30 * 32000 { upload_pcm_segment(p, false); }
-    if p.tail_active && p.tail_buf.len() >= 30 * 8000 { p.tail_active = false; }
+    if p.is_live() { return; }
+    if !p.head_done && p.head_buf.len() >= 30 * 8000 { upload_tap_segment(p, true); p.head_done = true; p.head_uploaded = true; }
+    if !p.pcm_head_done && p.head32_buf.len() >= 30 * 32000 { upload_pcm_segment(p, true); p.pcm_head_done = true; p.pcm_head_uploaded = true; }
+    if p.tail_active && !p.tail_done && p.tail_buf.len() >= 30 * 8000 { upload_tap_segment(p, false); p.tail_done = true; }
+    if p.tail_active && !p.pcm_tail_done && p.tail32_buf.len() >= 30 * 32000 { upload_pcm_segment(p, false); p.pcm_tail_done = true; }
+    if p.tail_done && p.pcm_tail_done { p.tail_active = false; }
 }
 
 /// Seconds per fingerprint frame (1024 samples at 8 kHz), as core's prints.
 const PRINT_STEP: f64 = 1024.0 / 8000.0;
 
-/// Extends running prints from new tap samples, one 2048-sample window per 1024-sample hop.
+/// Extends running prints from new tap samples. `skips::prints` emits frame 0 as 0 (`prev = None`)
+/// and frames 1.. from spectral differences, so we need at least 3072 samples (two overlapping
+/// 2048-sample windows) and retain the trailing 2048-sample overlap as the next batch's `prev`.
 #[cfg(engine)]
 fn feed_prints(carry: &mut Vec<i16>, prints: &mut Vec<u32>, samples: &[i16]) {
     carry.extend_from_slice(samples);
-    while carry.len() >= 2048 {
-        if let Some(&f) = audio_prints_of(&carry[..2048]).first() { prints.push(f); }
-        carry.drain(..1024);
+    if carry.len() < 3072 { return; }
+    let res = audio_prints_of(carry);
+    if res.len() > 1 {
+        let start = if prints.is_empty() { 0 } else { 1 };
+        prints.extend_from_slice(&res[start..]);
+        carry.drain(..(res.len() - 1) * 1024);
     }
 }
 
 /// Where a reference stretch (another episode's intro/credits frames) starts in this play's prints:
-/// the first offset with ≥90% agreeing frames over at least ~10 s. Detected material only — the
-/// button this produces appears ~10 s into the intro instead of after the segment upload.
+/// the first offset with ≥90% agreeing non-silent frames over at least ~10 s.
 #[cfg(engine)]
 fn live_match(prints: &[u32], refr: &[u32]) -> Option<usize> {
     if refr.len() < 80 || prints.len() < 80 { return None; }
     for off in 0..prints.len() {
         let k = refr.len().min(prints.len() - off);
         if k < 80 { break; }
-        let agree = (0..k).filter(|&i| (prints[off + i] ^ refr[i]).count_ones() <= 10).count();
-        if agree * 10 >= k * 9 { return Some(off); }
+        let mut sounds = 0usize;
+        let mut agree = 0usize;
+        for i in 0..k {
+            let (a, b) = (prints[off + i], refr[i]);
+            if a != 0 && b != 0 {
+                sounds += 1;
+                if (a ^ b).count_ones() <= 10 { agree += 1; }
+            }
+        }
+        if sounds >= 60 && agree * 10 >= sounds * 9 { return Some(off); }
     }
     None
 }
@@ -1323,12 +1343,12 @@ fn live_match(prints: &[u32], refr: &[u32]) -> Option<usize> {
 /// (seek/track) restarts the segments: only contiguous audio from a segment's start counts.
 #[cfg(engine)]
 fn poll_tap(p: &mut Play) {
+    if p.is_live() { return; }
     let Some(v) = &p.video else { return };
-    let generation = v.tap_gen();
-    let total = v.tap_total();
-    let total32 = v.tap32_total();
+    let (generation, total, total32, tap_pts) = v.tap_state();
     if generation != p.tap_gen {
         p.tap_gen = generation;
+        p.tap_pts = tap_pts;
         p.tap_from = total;
         p.tap32_from = total32;
         p.head_buf.clear();
@@ -1342,9 +1362,29 @@ fn poll_tap(p: &mut Play) {
         p.match_tried_head = 0;
         p.match_tried_tail = 0;
         p.tail_active = false;
-        p.head_done = p.time() > 5.0;
-        p.pcm_head_done = p.head_done;
+        if tap_pts >= 0.0 {
+            p.head_from = tap_pts;
+            p.head_done = p.head_uploaded || tap_pts > 2.0;
+            p.pcm_head_done = p.pcm_head_uploaded || tap_pts > 2.0;
+        }
         return;
+    }
+    if p.tap_pts < 0.0 {
+        if tap_pts < 0.0 { return; }
+        p.tap_pts = tap_pts;
+        p.head_from = tap_pts;
+        p.head_done = p.head_uploaded || tap_pts > 2.0;
+        p.pcm_head_done = p.pcm_head_uploaded || tap_pts > 2.0;
+    }
+    let cur_pts = p.tap_pts + p.tap_from as f64 / 8000.0;
+    if !p.tail_active && !p.tail_done && p.duration > 0.0 && cur_pts >= p.duration - 360.0 {
+        p.tail_active = true;
+        p.tail_from = cur_pts;
+        p.tail_buf.clear();
+        p.tail32_buf.clear();
+        p.tail_prints.clear();
+        p.tail_carry.clear();
+        p.match_tried_tail = 0;
     }
     if total32 > p.tap32_from {
         let new32 = v.tap32_read(p.tap32_from, (total32 - p.tap32_from) as usize);
@@ -1354,14 +1394,21 @@ fn poll_tap(p: &mut Play) {
             p.head32_buf.extend_from_slice(&new32[..want.min(new32.len())]);
             if p.head32_buf.len() >= 600 * 32000 {
                 p.pcm_head_done = true;
+                p.pcm_head_uploaded = true;
                 upload_pcm_segment(p, true);
                 p.head32_buf.clear();
                 p.head32_buf.shrink_to_fit();
             }
         }
-        if p.tail_active {
+        if p.tail_active && !p.pcm_tail_done {
             let want = (360usize * 32000).saturating_sub(p.tail32_buf.len());
             p.tail32_buf.extend_from_slice(&new32[..want.min(new32.len())]);
+            if p.tail32_buf.len() >= 360 * 32000 {
+                p.pcm_tail_done = true;
+                upload_pcm_segment(p, false);
+                p.tail32_buf.clear();
+                p.tail32_buf.shrink_to_fit();
+            }
         }
     }
     if total > p.tap_from {
@@ -1372,29 +1419,28 @@ fn poll_tap(p: &mut Play) {
             let take = &new[..want.min(new.len())];
             p.head_buf.extend_from_slice(take);
             if p.head_prints.len() < 4800 { feed_prints(&mut p.head_carry, &mut p.head_prints, take); }
-            if p.head_buf.len() >= 600 * 8000 { p.head_done = true; upload_tap_segment(p, true); }
+            if p.head_buf.len() >= 600 * 8000 {
+                p.head_done = true;
+                p.head_uploaded = true;
+                upload_tap_segment(p, true);
+            }
         }
-        if p.tail_active {
+        if p.tail_active && !p.tail_done {
             let want = (360usize * 8000).saturating_sub(p.tail_buf.len());
             let take = &new[..want.min(new.len())];
             p.tail_buf.extend_from_slice(take);
             if p.tail_prints.len() < 3000 { feed_prints(&mut p.tail_carry, &mut p.tail_prints, take); }
+            if p.tail_buf.len() >= 360 * 8000 {
+                p.tail_done = true;
+                upload_tap_segment(p, false);
+            }
         }
-    }
-    if !p.tail_active && p.duration > 0.0 && p.time() >= p.duration - 360.0 {
-        p.tail_active = true;
-        p.tail_from = (p.duration - 360.0).max(0.0);
-        p.tail_buf.clear();
-        p.tail32_buf.clear();
-        p.tail_prints.clear();
-        p.tail_carry.clear();
-        p.match_tried_tail = 0;
     }
     // Live-match known reference stretches against what has been decoded so far.
     if p.item.intro.is_none() && p.head_prints.len() >= 80 && p.head_prints.len() - p.match_tried_head >= 8 {
         p.match_tried_head = p.head_prints.len();
         if let Some(off) = live_match(&p.head_prints, &p.intro_ref) {
-            let at = off as f64 * PRINT_STEP;
+            let at = p.head_from + off as f64 * PRINT_STEP;
             eprintln!("jasktv: intro matched live at {at:.0}s for {}", p.item.media_key);
             p.item.intro = Some([at, at + p.intro_ref.len() as f64 * PRINT_STEP]);
         }
@@ -1525,9 +1571,13 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         let state = p.player.as_ref().map(|pl| pl.state());
         #[cfg(engine)]
         poll_tap(p);
+        // Playback just ended: upload any partial tap segments now (autoplay-off otherwise strands
+        // them until the player is left; autoplay flushes via next()).
+        #[cfg(engine)]
+        if p.video.as_ref().is_some_and(|v| v.ended()) { flush_tap(p); }
         // Ranges core detected from prints other plays sent (this episode's neighbours included):
         // ask while playing so a later episode knows its intro before it starts.
-        if now - p.skips_checked_at >= 30.0 && (p.item.intro.is_none() || p.item.credits.is_none() || p.intro_ref.is_empty() || p.credits_ref.is_empty()) {
+        if !p.is_live() && now - p.skips_checked_at >= 30.0 && (p.item.intro.is_none() || p.item.credits.is_none() || p.intro_ref.is_empty() || p.credits_ref.is_empty()) {
             p.skips_checked_at = now;
             let asked = p.item.media_key.clone();
             net::get(&s.handle, &format!("/api/skips?k={}", enc(&asked)), move |s: &mut State, r: Result<serde_json::Value, String>, _| {

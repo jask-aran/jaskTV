@@ -768,16 +768,25 @@ impl Link {
 
     fn apply_client_record(synced: &mut Synced, r: records::Record) {
         if r.coll == "sk" {
-            // Provenance outranks stamps: a fingerprint range ("fp", or legacy unmarked) is never
-            // replaced by a classifier proposal ("model"), however new the proposal's stamp is;
-            // equal provenance still resolves newest-stamp-wins.
+            // Per-field provenance outranks stamps: a fingerprint range ("fp", or legacy unmarked)
+            // is never replaced by a classifier proposal ("model"), while missing fields can be
+            // filled independently; equal provenance resolves newest-stamp-wins.
             let at = (r.coll.clone(), r.key.clone());
-            let held_rank = synced.shared.get(&at).map(|v| if v["src"] == "model" { 1 } else { 2 }).unwrap_or(0);
-            let in_rank = match r.value.as_ref().and_then(|v| v["src"].as_str()) { Some("model") => 1, _ => 2 };
             let stamp_held = synced.stamps.get(&at).is_some_and(|h| h >= &r.stamp);
-            if in_rank < held_rank || (in_rank == held_rank && stamp_held) { return; }
-            synced.stamps.insert(at.clone(), r.stamp);
-            match r.value { Some(v) => { synced.shared.insert(at, v); } None => { synced.shared.remove(&at); } }
+            match r.value {
+                None => {
+                    if stamp_held { return; }
+                    synced.stamps.insert(at.clone(), r.stamp);
+                    synced.shared.remove(&at);
+                }
+                Some(v) => {
+                    let held = synced.shared.get(&at);
+                    let held_stamp = synced.stamps.get(&at).map(String::as_str);
+                    let merged = merge_skips_values(held, held_stamp, &v, &r.stamp);
+                    if !stamp_held { synced.stamps.insert(at.clone(), r.stamp); }
+                    synced.shared.insert(at, merged);
+                }
+            }
             return;
         }
         if matches!(r.coll.as_str(), "fv" | "cw") {
@@ -830,6 +839,51 @@ impl Link {
         synced.seq = seq;
         Ok(())
     }
+}
+
+fn field_rank(v: &serde_json::Value, field: &str, src_field: &str) -> u8 {
+    if v.get(field).is_none_or(serde_json::Value::is_null) { return 0; }
+    match v.get(src_field).or_else(|| v.get("src")).and_then(serde_json::Value::as_str) {
+        Some("model") => 1,
+        _ => 2,
+    }
+}
+
+fn field_src(v: &serde_json::Value, field: &str, src_field: &str) -> Option<&'static str> {
+    if v.get(field).is_none_or(serde_json::Value::is_null) { return None; }
+    Some(match v.get(src_field).or_else(|| v.get("src")).and_then(serde_json::Value::as_str) {
+        Some("model") => "model",
+        _ => "fp",
+    })
+}
+
+/// Merges two "sk" skip records per field (`intro` and `credits` independently): fingerprint
+/// detections ("fp", or legacy unmarked) always outrank classifier proposals ("model"), and equal
+/// provenance resolves newest-stamp-wins.
+pub(crate) fn merge_skips_values(held: Option<&serde_json::Value>, held_stamp: Option<&str>, incoming: &serde_json::Value, in_stamp: &str) -> serde_json::Value {
+    let pick = |field: &str, prints: &str, src_field: &str| {
+        let hr = held.map_or(0, |v| field_rank(v, field, src_field));
+        let ir = field_rank(incoming, field, src_field);
+        let take_in = ir > hr || (ir == hr && ir > 0 && held_stamp.is_none_or(|h| in_stamp > h));
+        let src_val = if take_in { Some(incoming) } else { held };
+        let range = src_val.and_then(|v| v.get(field)).cloned().unwrap_or(serde_json::Value::Null);
+        let refs = src_val.and_then(|v| v.get(prints)).cloned().unwrap_or_else(|| json!([]));
+        let tag = src_val.and_then(|v| field_src(v, field, src_field));
+        (range, refs, tag)
+    };
+    let (intro, intro_prints, intro_src) = pick("intro", "introPrints", "introSrc");
+    let (credits, credits_prints, credits_src) = pick("credits", "creditsPrints", "creditsSrc");
+    let src = match (intro_src, credits_src) {
+        (Some("fp"), _) | (_, Some("fp")) => json!("fp"),
+        (Some("model"), _) | (_, Some("model")) => json!("model"),
+        _ => serde_json::Value::Null,
+    };
+    json!({
+        "intro": intro, "credits": credits,
+        "introPrints": intro_prints, "creditsPrints": credits_prints,
+        "introSrc": intro_src, "creditsSrc": credits_src,
+        "src": src,
+    })
 }
 
 /// A record key with playlist uid `from` replaced by `to`, or None if the key doesn't name that playlist.
