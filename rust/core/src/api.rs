@@ -1313,7 +1313,7 @@ impl Api {
                     "updated_at": row["updated_at"], "detail": row["detail"], "episode_name": row["episode_name"],
                     "progress": row["progress"].as_f64().unwrap_or(0.0), "left": row["left"], "up_next": row["up_next"].as_bool().unwrap_or(false),
                     "completed": row["completed"].as_bool().unwrap_or(false), "state": row["state"],
-                    "new_episode": row["new_episode"].as_bool().unwrap_or(false)
+                    "new_episode": row["new_episode"].as_bool().unwrap_or(false), "art": row["art"]
                 });
             }
         }
@@ -1420,6 +1420,7 @@ impl Api {
                 else if let Some(last) = episodes.iter().filter(|e| meaningful(&e["position"])).max_by_key(|e| e["position"]["t"].as_i64().unwrap_or(0)) {
                     item["detail"] = last["label"].clone();
                     item["episode_name"] = last["name"].clone();
+                    if let Some(still) = last["still"].as_str().filter(|x| !x.is_empty()) { item["art"] = json!(still); }
                     item["completed"] = json!(finished(&last["position"]));
                     if item["completed"] == true { item["progress"] = json!(1.0); }
                 } else if !finished(pos) {

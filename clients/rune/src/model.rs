@@ -68,6 +68,8 @@ pub struct TitleActivity {
     pub completed: bool,
     pub state: String,
     pub new_episode: bool,
+    /// The resume episode's still (the watching row's art), for the watchlist poster's inset preview.
+    pub art: Option<String>,
 }
 
 #[derive(Deserialize, Clone, Debug, Default, PartialEq)]

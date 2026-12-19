@@ -691,7 +691,9 @@ fn watching_card(s: &State, w: &Watching, n: usize, line: &str) -> El {
     let h = W * 9.0 / 16.0;
     let status = if w.new_episode { Some("New episode".to_string()) } else if w.up_next { Some("Up next".to_string()) } else { w.left.clone() };
     let detail = [w.detail.clone(), w.episode_name.clone()].into_iter().flatten().collect::<Vec<_>>().join(" · ");
-    let mut img = art(s, w.card.backdrop.as_deref().or(w.card.poster.as_deref()).or(w.art.as_deref()), "w780",
+    // Episode-grained row, episode-grained art: core's watching `art` is the resume episode's still
+    // (falling back to the show backdrop, then poster; a film's art is its backdrop). w500 suits both.
+    let mut img = art(s, w.art.as_deref().or(w.card.backdrop.as_deref()).or(w.card.poster.as_deref()), "w500",
         el().w(W).h(h).radius(10.0).clip_rounded(10.0).fill(c(0x26231F)));
     if w.progress > 0.0 {
         img = img.child(el().pin(Some(0.0), None, Some(0.0), Some(0.0)).h(4.0).fill(white(0.24))
@@ -728,6 +730,14 @@ fn watchlist_card(s: &State, card: &Card, n: usize) -> El {
     if let Some(a) = card.activity.as_ref().filter(|a| a.progress > 0.0 && !a.completed) {
         img = img.child(el().pin(Some(0.0), None, Some(0.0), Some(0.0)).h(4.0).fill(white(0.25))
             .child(el().h_full().w(W * a.progress.clamp(0.0, 1.0) as f32).fill(Color::WHITE)));
+        // The link to Continue Watching: an in-progress show's poster keeps the title's identity, with
+        // the resume episode's still as a small inset (only when it isn't just the backdrop/poster again).
+        if card.show {
+            if let Some(still) = a.art.as_deref().filter(|x| !x.is_empty() && Some(*x) != card.backdrop.as_ref().map(|b| b.as_str()) && Some(*x) != card.poster.as_ref().map(|b| b.as_str())) {
+                let thumb = art(s, Some(still), "w300", el().w(62.0).h(35.0).radius(6.0).clip_rounded(6.0).fill(c(0x26231F)).border(1.0, white(0.35)));
+                img = img.child(el().pin(Some(6.0), None, Some(10.0), None).child(thumb));
+            }
+        }
     }
     let (detail, status) = match &card.activity {
         Some(a) if a.completed => (a.detail.clone().unwrap_or_default(), if card.show { "Caught up".into() } else { "Watched".into() }),
