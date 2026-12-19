@@ -143,7 +143,13 @@ private fun DevicesSheet(ready: AccountManager.Status.Ready, onClose: () -> Unit
             Text("The remote works when both are on the same Wi-Fi.", color = Dim, style = MaterialTheme.typography.bodySmall)
             Spacer(Modifier.height(12.dp))
             // One row per device: a reinstall leaves an old record with the same name; keep the live or latest one.
+            // A desktop's account name is frozen at sign-in (before the "jaskTV on …" rename existed it read
+            // "jaskTV server on …"): prefer the name its live presence carries now, as core's /api/devices does.
             val others = ready.devices.filter { it.id != ready.deviceId && it.kind != "core" && it.kind != "web" }
+                .map { dev ->
+                    val p = playing[dev.id]?.takeIf(::fresh)
+                    if (dev.kind == "desktop" && !p?.name.isNullOrBlank()) dev.copy(name = p!!.name) else dev
+                }
                 .groupBy { it.kind to it.name }.values.map { same -> same.maxBy { (if (it.id in linked) 1L shl 62 else 0L) + it.lastSeen } }
             for (d in others) {
                 val p = playing[d.id]?.takeIf(::fresh)
