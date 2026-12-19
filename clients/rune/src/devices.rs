@@ -1,8 +1,9 @@
 //! The Devices sheet, Play on and Watch here use Android's LanLink commands.
 use crate::{net, Playing, State};
+use crate::icons;
 use crate::ui::{black, c, white, label, clock_text};
 use jasktv_core::CastItem;
-use rune::{col, el, row, Color, Cursor, El, Key, KeyEvent, ScrollSpec, Tx, WakeKey};
+use rune::{col, el, icon, row, Color, Cursor, El, Key, KeyEvent, ScrollSpec, Tx, WakeKey};
 use serde_json::{json, Value};
 
 #[derive(Default)]
@@ -262,12 +263,44 @@ pub fn sheet(s: &State, h: f32) -> El {
         let near = device["near"] == true;
         let p = &device["presence"];
         let name = device["name"].as_str().unwrap_or("Device");
+        let kind = device["kind"].as_str().unwrap_or("");
+        let (glyph, kind_label) = match kind {
+            "tv" => (&icons::TV, "TV"),
+            "tablet" => (&icons::TABLET, "Tablet"),
+            "desktop" => (&icons::SERVER, "Desktop"),
+            "core" => (&icons::SERVER, "Server"),
+            _ => (&icons::PHONE, "Phone"),
+        };
+        let platform = device["platform"].as_str().filter(|x| !x.is_empty())
+            .map(str::to_string)
+            .or_else(|| p["platform"].as_str().filter(|x| !x.is_empty()).map(str::to_string));
+        let subtitle = match &platform {
+            Some(pl) => format!("{pl} · {kind_label}"),
+            None => kind_label.to_string(),
+        };
         let mut status = if near { "On this Wi-Fi".to_string() } else { "Away".to_string() };
         if let Some(ms) = device["rtt"].as_i64() { status.push_str(&format!(" · {ms} ms")); }
+        let seen = match device["lastSeen"].as_i64() {
+            Some(t) if t > 0 => {
+                let ago = now().saturating_sub(t);
+                if ago < 60_000 { " just now".to_string() }
+                else if ago < 3_600_000 { format!(" · {}m ago", ago / 60_000) }
+                else if ago < 86_400_000 { format!(" · {}h ago", ago / 3_600_000) }
+                else { format!(" · {}d ago", ago / 86_400_000) }
+            }
+            _ => String::new(),
+        };
+        let dot = if near { c(0x66BB6A) } else { white(0.35) };
         let mut card = col().w_full().px(16.0).py(14.0).gap(9.0).radius(16.0).fill(white(0.06))
-            .child(row().w_full().gap(10.0).items_center()
-                .child(label(name,16.0,600.0,Color::WHITE).grow(1.0).min_w(0.0).truncate())
-                .child(label(status,12.0,500.0,white(0.65))));
+            .child(row().w_full().gap(12.0).items_center()
+                .child(el().size(42.0, 42.0).radius(12.0).center().fill(white(0.09)).border(1.0, white(0.12))
+                    .child(icon(glyph, 22.0).color(Color::WHITE)))
+                .child(col().grow(1.0).shrink().gap(2.0).min_w(0.0)
+                    .child(label(name,15.0,600.0,Color::WHITE).truncate())
+                    .child(label(subtitle,12.0,500.0,white(0.6)).truncate()))
+                .child(row().gap(6.0).items_center()
+                    .child(el().size(8.0, 8.0).radius(4.0).fill(dot))
+                    .child(label(format!("{status}{seen}"),12.0,500.0,white(0.65)))));
         if let Some(t) = p["title"].as_str() {
             let state = if p["playing"] == true { "Playing" } else { "Paused" };
             let elapsed = if p["playing"] == true { now().saturating_sub(p["at"].as_i64().unwrap_or_else(now)).clamp(0,180_000) } else { 0 };

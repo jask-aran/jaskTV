@@ -21,6 +21,17 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const MAX_HELLO: u64 = 64 * 1024;
 const MAX_FRAME: u64 = 8 * 1024 * 1024;
 
+/// This core's platform label for device lists ("Windows", "Android", …).
+fn platform_name() -> &'static str {
+    match std::env::consts::OS {
+        "windows" => "Windows",
+        "macos" => "macOS",
+        "android" => "Android",
+        "linux" => "Linux",
+        other => other,
+    }
+}
+
 // Private to the embedding process. No HTTP endpoint can impersonate an incoming command.
 static RECEIVE: OnceLock<Box<dyn Fn(Value) + Send + Sync>> = OnceLock::new();
 static LOCAL: Mutex<Value> = Mutex::new(Value::Null);
@@ -92,6 +103,7 @@ impl LanPeer {
             .map(|d| {
                 let id = d["id"].as_str().unwrap_or("");
                 json!({ "id": id, "name": d["name"], "kind": d["kind"], "lastSeen": d["lastSeen"], "near": linked.iter().any(|l| l == id),
+                    "platform": presence.get(id).and_then(|p| p["platform"].clone()),
                     "presence": presence.get(id).filter(|p| fresh(p)) })
             }).collect();
         // A device linked here but missing from the list (fetched before it joined): still offer its remote.
@@ -101,7 +113,9 @@ impl LanPeer {
             let p = presence.get(id);
             if self.link.in_app() && p.is_none() { continue; }
             out.push(json!({ "id": id, "name": p.map(|p| p["name"].clone()).unwrap_or(json!("Device")),
-                "kind": p.map(|p| p["deviceKind"].clone()).unwrap_or(json!("phone")), "near": true, "presence": p.filter(|p| fresh(p)) }));
+                "kind": p.map(|p| p["deviceKind"].clone()).unwrap_or(json!("phone")),
+                "platform": p.and_then(|p| p["platform"].clone()),
+                "near": true, "presence": p.filter(|p| fresh(p)) }));
         }
         // One row per device: a reinstall leaves an old record with the same name; keep the linked or latest.
         let mut seen: HashMap<(String, String), usize> = HashMap::new();
@@ -335,6 +349,7 @@ impl LanPeer {
                         if !p.is_object() { p = json!({"at":t}); }
                         p["device"] = json!(me);
                         p["deviceKind"] = json!("desktop");
+                        p["platform"] = json!(platform_name());
                         p["name"] = json!(name);
                         if p["at"].is_null() { p["at"] = json!(t); }
                         f["presence"] = p;
