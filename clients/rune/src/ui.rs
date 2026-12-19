@@ -230,7 +230,7 @@ fn browse(s: &State, w: f32, h: f32) -> El {
         else { match s.dest {
             Dest::Movies | Dest::Shows => home_page(s, if s.dest == Dest::Shows { 1 } else { 0 }, w, h),
             Dest::Library => library_page(s, w),
-            Dest::Live => live::page(s, w, h),
+            Dest::Live | Dest::Sports => live::page(s, w, h),
             Dest::Settings => settings_page(s, w),
         } };
     let content = if s.dest == Dest::Live && s.open.is_empty() {
@@ -555,12 +555,10 @@ const SERVER_H: f32 = 52.0;
 fn sidebar(s: &State, h: f32) -> El {
     const LOGO: f32 = 22.0;
     const NAV: f32 = 44.0;
-    const SETTINGS: f32 = 40.0;
+    const SETTINGS: f32 = 44.0;
     const HEADING: f32 = 40.0;
     const SPACE: f32 = 4.0;
     let fixed = 2.0 * GAP + LOGO + SEARCH_H + Dest::ALL.len() as f32 * (NAV + SPACE) + SETTINGS + SPACE + SERVER_H;
-    #[cfg(engine)]
-    let fixed = if net::embedded() { fixed + NAV + SPACE } else { fixed };
     // Give up the decorative space first on a short window at high zoom.
     let pad = ((h - fixed - HEADING) / 4.0).clamp(0.0, 22.0);
     let search_gap = pad.min(18.0);
@@ -576,7 +574,7 @@ fn sidebar(s: &State, h: f32) -> El {
         .child(el().h(search_gap));
     for (i, d) in Dest::ALL.iter().copied().enumerate() {
         let selected = d == s.dest && s.searched.is_empty() && s.open.is_empty();
-        let ic = match d { Dest::Movies => &icons::MOVIE, Dest::Shows => &icons::TV, Dest::Live => &icons::LIVE, Dest::Library => &icons::LIBRARY, Dest::Settings => &icons::GEAR };
+        let ic = match d { Dest::Movies => &icons::MOVIE, Dest::Shows => &icons::TV, Dest::Live => &icons::LIVE, Dest::Sports => &icons::SPORT, Dest::Library => &icons::LIBRARY, Dest::Settings => &icons::GEAR };
         bar = bar.child(row().key(format!("nav-{i}")).w_full().h(NAV).radius(14.0).px(12.0).gap(12.0).items_center()
             .fill(if selected { white(0.17) } else { white(0.0) }).hover_fill(if selected { white(0.17) } else { white(0.08) })
             .cursor(Cursor::Pointer).help(format!("Ctrl+{}", i + 1))
@@ -585,14 +583,7 @@ fn sidebar(s: &State, h: f32) -> El {
             .child(label(d.label(), 14.0, if selected { 600.0 } else { 500.0 }, if selected { Color::WHITE } else { c(0xC8C8C8) })))
             .child(el().h(SPACE));
     }
-    #[cfg(engine)]
-    if net::embedded() {
-        bar = bar.child(row().key("nav-devices").w_full().h(NAV).radius(14.0).px(12.0).gap(12.0).items_center()
-            .hover_fill(white(0.08)).cursor(Cursor::Pointer).focusable(true).press_on_return()
-            .tv().on_press(|s: &mut State| crate::devices::show(s, None))
-            .child(icon(&icons::TV, 20.0).color(white(0.7))).child(label("Devices",14.0,500.0,white(0.8))))
-            .child(el().h(SPACE));
-    }
+    // Devices lives at the foot of the sidebar, beside the server indicator (below).
     // Only the gaps between rows count. Put the overflow link in the heading so it never costs a row.
     if !s.watching.is_empty() {
         let fits = ((room - HEADING + SPACE) / (WATCH_H + SPACE)).floor().max(0.0) as usize;
@@ -620,10 +611,20 @@ fn sidebar(s: &State, h: f32) -> El {
         .child(row().key("nav-settings").w_full().h(SETTINGS).radius(14.0).px(12.0).gap(12.0).items_center()
             .fill(if on { white(0.17) } else { white(0.0) }).hover_fill(if on { white(0.17) } else { white(0.08) }).cursor(Cursor::Pointer)
             .help("Ctrl+,").tv().on_press(|s: &mut State, tx: &mut Tx| s.select(Dest::Settings, tx))
-            .child(icon(&icons::GEAR, 20.0).color(if on { Color::WHITE } else { c(0xB0B0B0) }))
+            .child(icon(&icons::GEAR, 22.0).color(if on { Color::WHITE } else { c(0xB0B0B0) }))
             .child(label("Settings", 14.0, if on { 600.0 } else { 500.0 }, if on { Color::WHITE } else { c(0xC8C8C8) })))
         .child(el().h(SPACE))
-        .child(server_row(s))
+        .child({
+            let mut bottom = row().w_full().gap(8.0).items_center().child(server_row(s));
+            #[cfg(engine)]
+            if net::embedded() {
+                bottom = bottom.child(el().key("nav-devices").size(SERVER_H, SERVER_H).radius(14.0).center()
+                    .fill(white(0.08)).hover_fill(white(0.16)).cursor(Cursor::Pointer).help("Devices")
+                    .focusable(true).press_on_return().tv().on_press(|s: &mut State| crate::devices::show(s, None))
+                    .child(icon(&icons::TV, 22.0).color(white(0.85))));
+            }
+            bottom
+        })
 }
 
 /// Android's bars, as the Compose app has them. On a TV or wide screen: the wordmark, a glass pill of tabs with
@@ -637,7 +638,7 @@ fn bars(s: &State, w: f32, root: El) -> El {
         .gradient(white(0.09), white(0.03)).border_gradient(1.0, white(0.38), white(0.12));
     for (i, d) in Dest::ALL.iter().copied().enumerate() {
         let sel = on(d);
-        let ic = match d { Dest::Movies => &icons::MOVIE, Dest::Shows => &icons::TV, Dest::Live => &icons::LIVE, Dest::Library => &icons::LIBRARY, Dest::Settings => &icons::GEAR };
+        let ic = match d { Dest::Movies => &icons::MOVIE, Dest::Shows => &icons::TV, Dest::Live => &icons::LIVE, Dest::Sports => &icons::SPORT, Dest::Library => &icons::LIBRARY, Dest::Settings => &icons::GEAR };
         let tab = row().key(format!("nav-{i}")).h(46.0).radius(23.0).gap(8.0).center()
             .fill(if sel { white(0.19) } else { white(0.0) }).hover_fill(if sel { white(0.19) } else { white(0.1) })
             .cursor(Cursor::Pointer).help(d.label())
@@ -659,7 +660,7 @@ fn bars(s: &State, w: f32, root: El) -> El {
     buttons = buttons.child(if on(Dest::Settings) { settings.border(2.0, white(0.7)) } else { settings });
     let inset = page_start() + 16.0;
     // Search takes what's left across a narrow screen (a phone on its side), up to 260.
-    let search_w = (w - 2.0 * inset - 128.0 - (4.0 * 66.0 + 14.0) - 2.0 * size - 10.0 - 6.0 * 14.0).clamp(150.0, 260.0);
+    let search_w = (w - 2.0 * inset - 128.0 - (Dest::ALL.len() as f32 * 66.0 + 14.0) - 2.0 * size - 10.0 - 6.0 * 14.0).clamp(150.0, 260.0);
     if small {
         root.child(row().key("header").pin(Some(inset), Some(0.0), Some(inset), None).h(header()).gap(12.0).items_center()
                 .child(wordmark.w(96.0)).child(el().grow(1.0).shrink().child(search_field(s))).child(buttons))
@@ -841,7 +842,7 @@ fn server_panel(server: &ServerStatus) -> El {
 fn server_row(s: &State) -> El {
     let (name, sub) = server_labels(&s.server);
     let dot = if matches!(s.server, ServerState::Connected(_)) { c(0x7BD88F) } else { c(0x8A8A8A) };
-    row().key("server").w_full().h(SERVER_H).radius(14.0).px(8.0).gap(12.0).items_center().hover_fill(white(0.08))
+    row().key("server").grow(1.0).min_w(0.0).h(SERVER_H).radius(14.0).px(8.0).gap(12.0).items_center().hover_fill(white(0.08))
         .on_hover_change(|s: &mut State, over, _| s.server_hover = over)
         .child(el().size(34.0, 34.0)
             .child(el().size(34.0, 34.0).radius(10.0).center().fill(white(0.08)).child(icon(&icons::SERVER, 18.0).color(c(0xD0D0D0))))
@@ -2404,9 +2405,12 @@ fn button(key: &'static str, text_: &str, press: fn(&mut State, &mut Tx)) -> El 
 
 /// One text field, as the sign-in page's fields are drawn.
 fn text_field(edit: &rune::TextEdit, key: &'static str, hint: &str, pick: fn(&mut State) -> &mut rune::TextEdit) -> El {
-    el().h(40.0).px(14.0).radius(12.0).fill(white(0.06)).border(1.0, white(0.12)).cursor(Cursor::Text).grow(1.0)
-        .child(text_input(edit, TextStyle::new(14.0, 400.0)).key(key).label(hint)
-            .placeholder(hint, c(0x8A8A8A)).color(white(1.0)).grow(1.0).shrink().on_edit(pick))
+    // Height and chrome on the input itself (as Rune's examples do): wrapping it in a fixed-height
+    // box let its intrinsic height overflow and clip against neighbouring rows.
+    text_input(edit, TextStyle::new(14.0, 400.0)).key(key).label(hint)
+        .placeholder(hint, c(0x8A8A8A)).color(white(1.0))
+        .grow(1.0).shrink().min_w(0.0).h(44.0).px(14.0).radius(12.0)
+        .fill(white(0.06)).border(1.0, white(0.12)).cursor(Cursor::Text).on_edit(pick)
 }
 
 /// The one-time first-open choice. Every path sets Prefs::welcomed, so this never comes back;

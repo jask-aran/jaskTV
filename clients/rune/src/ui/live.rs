@@ -258,6 +258,12 @@ fn is_event(title: &str) -> bool {
 }
 
 impl Guide {
+    /// The Sports destination: the guide filtered to sport channels and events.
+    pub(crate) fn show_sports(&mut self) {
+        self.group = Group::Sports;
+        self.in_guide = true;
+    }
+
     fn set_groups(&mut self, names: std::collections::BTreeSet<String>) {
         self.groups = vec![Group::All, Group::MyTv, Group::Favourites, Group::Sports];
         self.groups.extend(Genre::ALL.into_iter().filter(|g| *g != Genre::Sports).map(Group::Genre));

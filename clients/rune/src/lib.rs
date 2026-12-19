@@ -29,11 +29,13 @@ use rune::{App, AppHandle, AppSpec, Image, ImageCache, KeyEvent, Player, TextEdi
 pub use model::*;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Dest { Movies, Shows, Live, Library, Settings }
+pub enum Dest { Movies, Shows, Live, Sports, Library, Settings }
 
 impl Dest {
-    pub const ALL: [Dest; 4] = [Dest::Movies, Dest::Shows, Dest::Live, Dest::Library];
-    pub fn label(self) -> &'static str { match self { Dest::Movies => "Movies", Dest::Shows => "Shows", Dest::Live => "Live TV", Dest::Library => "Library", Dest::Settings => "Settings" } }
+    pub const ALL: [Dest; 5] = [Dest::Movies, Dest::Shows, Dest::Live, Dest::Sports, Dest::Library];
+    pub fn label(self) -> &'static str { match self { Dest::Movies => "Movies", Dest::Shows => "Shows", Dest::Live => "Live TV", Dest::Sports => "Sports", Dest::Library => "Library", Dest::Settings => "Settings" } }
+    /// Destinations that show the Live TV pages (Sports is the guide filtered to sport).
+    pub fn is_live_page(self) -> bool { matches!(self, Dest::Live | Dest::Sports) }
     fn home(self) -> Option<usize> { self.home_index() }
     pub fn home_index(self) -> Option<usize> { match self { Dest::Movies => Some(0), Dest::Shows => Some(1), _ => None } }
 }
@@ -815,9 +817,12 @@ impl State {
 
     pub fn select(&mut self, d: Dest, tx: &mut Tx) {
         self.stir(tx);
+        let was = self.dest;
         self.dest = d;
         self.live.close_picker();
-        if d == Dest::Live { self.poll_live(tx); }
+        if d == Dest::Sports { self.live.show_sports(); }
+        if was == Dest::Sports && d == Dest::Live { self.live.leave_guide(); }
+        if d.is_live_page() { self.poll_live(tx); }
         self.open.clear();
         self.query = TextEdit::new("");
         self.live.set_search(String::new());
@@ -963,7 +968,7 @@ impl State {
                 h.featured.get(self.hero[i] % h.featured.len().max(1)).and_then(pick)
             }
             Dest::Library => self.watching.first().and_then(|w| pick(&w.card)),
-            Dest::Live | Dest::Settings => None,
+            Dest::Live | Dest::Sports | Dest::Settings => None,
         }
     }
 
@@ -1628,7 +1633,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         if let Some((_, card)) = s.hover.take() { s.title(card); }
     }
     if s.account.is_some() && now >= s.server_due { s.check_servers(); }
-    let mut changed = s.dest == Dest::Live && s.play.is_none() && s.poll_live(tx);
+    let mut changed = s.dest.is_live_page() && s.play.is_none() && s.poll_live(tx);
     // Sign-in and Home: every 3 s until signed in with a Home that has something (the phone may approve at any
     // moment; core may still be copying lists), else every 30.
     // Signed out with no playlists there is nothing to fill in: stop the 3 s wake (Settings still works).
@@ -1664,7 +1669,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let q = s.query.text.trim().to_string();
     if q != s.searched {
         s.searched = q.clone();
-        if s.dest == Dest::Live {
+        if s.dest.is_live_page() {
             s.results = None;
             s.open.clear();
             s.live.set_search(q.clone());
@@ -1906,7 +1911,7 @@ fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if matches!(&ev.key, Key::Escape) && s.pin_entry.take().is_some() { return true; }
     if matches!(&ev.key, Key::Escape) && std::mem::take(&mut s.tv_keys) { return true; }
-    if s.dest == Dest::Live && matches!(&ev.key, Key::Escape) && (s.live.close_picker() || (s.open.is_empty() && s.live.leave_guide())) { return true; }
+    if s.dest.is_live_page() && matches!(&ev.key, Key::Escape) && (s.live.close_picker() || (s.open.is_empty() && s.live.leave_guide())) { return true; }
     // Leave Escape, focus and activation to Rune's modal before the page shortcuts see them.
     if s.open.last().is_some_and(|o| o.sources.is_some()) { return false; }
     let ctrl = ev.mods.ctrl || ev.mods.cmd;
