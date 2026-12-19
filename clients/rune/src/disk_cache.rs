@@ -134,15 +134,11 @@ impl DiskCache {
             self.index.slots.push(EMPTY);
             self.index.slots.len() - 1
         } else {
-            let slot = self.index.next_slot;
-            self.index.next_slot = (slot + 1) % self.capacity;
-            let old = self.index.slots[slot];
-            if self.lookup.remove(&old).is_some() { self.cached_bytes -= block_len(self.index.size, old) as u64; }
-            self.index.slots[slot] = EMPTY;
-            self.dirty += 1;
-            // Publish the eviction before overwriting its bytes, including on abrupt process exit.
-            if self.commit().is_err() { self.enabled = false; return; }
-            slot
+            // Slots full: keep everything already loaded for this file. Evicting its earliest blocks
+            // (round-robin from slot 0) is exactly what makes a far rewind redownload; instead new
+            // blocks simply aren't cached this play (reads still come from the provider as usual).
+            // Other entries still prune LRU in configure/prune, above this entry's budget.
+            return;
         };
         if self.file.seek(SeekFrom::Start(slot as u64 * BLOCK as u64)).and_then(|_| self.file.write_all(buf)).is_err() {
             self.enabled = false;
