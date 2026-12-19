@@ -230,11 +230,11 @@ impl Guide {
         let mut stale = false;
         let mut guide_loading = false;
         for (uid, p) in playlists {
-            if p["kind"] != "XTREAM" || p["enabled"] == false {
+            if !matches!(p["kind"].as_str(), Some("XTREAM" | "M3U" | "STALKER")) || p["enabled"] == false {
                 continue;
             }
             let source =
-                crate::provider::source_key("XTREAM", &text(&p["url"]), &text(&p["username"]));
+                crate::provider::source_key(p["kind"].as_str().unwrap_or(""), &text(&p["url"]), &text(&p["username"]));
             active.insert(source.clone());
             let listing = cache.entry(source.clone()).or_default();
             listing.refresh_lists(core, &source);
@@ -298,8 +298,39 @@ impl Guide {
     }
 }
 
+impl Guide {
+    /// One station's synthesised entry (an M3U direct URL, a Stalker's portal cmd), by stream id.
+    fn station(&self, source: &str, id: &str) -> Option<Value> {
+        let listings = self.listings.lock().unwrap();
+        let listing = listings.get(source)?;
+        listing.stations.iter().find(|s| text_station(s) == id).cloned()
+    }
+}
+
+fn text_station(v: &Value) -> String { v["stream_id"].as_str().unwrap_or("").to_string() }
+
 pub(super) fn direct(core: &Core, key: &str) -> Option<String> {
     let (uid, id) = key.strip_prefix("live|")?.split_once('|')?;
+    // M3U entries carry their playable URL; Stalker entries carry a cmd the portal resolves now.
+    // (Live lists for both are synthesised in provider.rs; Xtream builds its URL below.)
+    if let Some(kind) = core.link.synced(|s| s.playlists.get(uid).and_then(|p| p["kind"].as_str().map(str::to_string))) {
+        if kind == "M3U" || kind == "STALKER" {
+            // Copy what resolving needs, then let the lock go: a Stalker create_link is network IO.
+            let copied = core.link.synced(|s| {
+                let p = s.playlists.get(uid)?;
+                if p["enabled"] == false { return None; }
+                Some((text_station_p(p, "url").to_string(), text_station_p(p, "username").to_string(),
+                    text_station_p(p, "macAddress").to_string(), text_station_p(p, "userAgent").to_string()))
+            })?;
+            let source = crate::provider::source_key(&kind, &copied.0, &copied.1);
+            let entry = core.api.live.station(&source, id)?;
+            if kind == "M3U" {
+                return entry["url"].as_str().filter(|u| !u.is_empty()).map(str::to_string);
+            }
+            let cmd = entry["cmd"].as_str().filter(|c| !c.is_empty())?;
+            return core.provider.stalker_link(&copied.0, &copied.2, &copied.3, cmd);
+        }
+    }
     let id = id.parse::<u64>().ok()?;
     core.link.synced(|s| {
         let p = s.playlists.get(uid)?;
@@ -319,6 +350,8 @@ pub(super) fn direct(core: &Core, key: &str) -> Option<String> {
         ))
     })
 }
+
+fn text_station_p(p: &Value, k: &str) -> &str { p.get(k).and_then(Value::as_str).unwrap_or("") }
 
 pub(super) fn favourite(core: &Core, body: Option<&[u8]>) -> (u16, Value) {
     let Some(v) = body.and_then(|b| serde_json::from_slice::<Value>(b).ok()) else {

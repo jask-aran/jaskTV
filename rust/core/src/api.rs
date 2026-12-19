@@ -30,6 +30,8 @@ mod servers;
 mod remote_media;
 mod live;
 mod sources;
+mod source_policy;
+use source_policy::SourcePolicy;
 mod warm;
 
 pub struct Api {
@@ -83,6 +85,138 @@ struct VodRow { #[serde(default)] name: Value, #[serde(default)] stream_id: Valu
 #[derive(Deserialize)]
 struct SeriesRow { #[serde(default)] name: Value, #[serde(default)] series_id: Value, #[serde(default)] tmdb: Value, #[serde(default)] last_modified: Value, #[serde(default)] cover: Value }
 
+/// The playlists core holds (synced or local), for a client's settings. Passwords never leave core.
+fn playlist_rows(core: &Core) -> Value {
+    let mut rows: Vec<Value> = core.link.synced(|s| s.playlists.iter().map(|(uid, p)| {
+        let t = |k: &str| p.get(k).and_then(Value::as_str).unwrap_or("");
+        json!({ "uid": uid, "name": t("name"), "kind": t("kind"), "url": t("url"), "username": t("username"),
+            "macAddress": t("macAddress"), "enabled": p["enabled"] != false })
+    }).collect());
+    rows.sort_by(|a, b| a["name"].as_str().unwrap_or("").to_lowercase().cmp(b["name"].as_str().unwrap_or("")));
+    Value::Array(rows)
+}
+
+/// Adds a playlist from a client's settings form: {name?, kind (XTREAM|M3U|STALKER), url, username?, password?, macAddress?}.
+/// The login is probed first so the form can show why it failed; core then mints the uid and writes the
+/// synced-source record (locally while signed out, to the account when signed in).
+fn add_playlist(core: &Core, body: Option<&[u8]>) -> (u16, Value) {
+    let err = |e: &str| (400, json!({ "error": e }));
+    let Some(v) = body.and_then(|b| serde_json::from_slice::<Value>(b).ok()) else { return err("expected a playlist"); };
+    let kind = v["kind"].as_str().unwrap_or("XTREAM").trim().to_uppercase();
+    if !matches!(kind.as_str(), "XTREAM" | "M3U" | "STALKER") { return err("unknown playlist kind"); }
+    let text = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").trim().to_string();
+    let mut url = text("url");
+    if url.is_empty() { return err("Enter the playlist address"); }
+    if !url.to_lowercase().starts_with("http://") && !url.to_lowercase().starts_with("https://") { url = format!("http://{url}"); }
+    if kind == "XTREAM" {
+        for cut in ["/player_api.php", "/panel_api.php", "/get.php", "/xmltv.php"] {
+            url = url.split(cut).next().unwrap_or(&url).to_string();
+        }
+    }
+    let url = url.trim_end_matches('/').to_string();
+    let (username, password, mac) = (text("username"), text("password"), text("macAddress"));
+    let ua = { let u = text("userAgent"); if u.is_empty() { "OpenTV/0.1 (Android)".to_string() } else { u } };
+    let probe_err = |e: ureq::Error| match e {
+        ureq::Error::Status(code, _) => format!("the provider answered HTTP {code}"),
+        ureq::Error::Transport(t) => format!("couldn't reach it ({})", t.kind()),
+    };
+    let agent = |secs: u64| ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(secs)).timeout(Duration::from_secs(secs)).user_agent(&ua).build();
+    match kind.as_str() {
+        "XTREAM" => {
+            if username.is_empty() || password.is_empty() { return err("Enter the Xtream username and password"); }
+            let check = format!("{url}/player_api.php?username={}&password={}", crate::search::enc(&username), crate::search::enc(&password));
+            match agent(10).get(&check).call() {
+                Ok(r) => {
+                    let ok = r.into_json::<Value>().is_ok_and(|j| j.get("user_info").is_some());
+                    if !ok { return err("the provider didn't accept that login"); }
+                }
+                Err(e) => return (400, json!({ "error": probe_err(e) })),
+            }
+        }
+        "M3U" => {
+            match agent(15).get(&url).call() {
+                Ok(r) => {
+                    use std::io::Read as _;
+                    let mut head = String::new();
+                    let mut limited = r.into_reader().take(64 * 1024);
+                    let _ = limited.read_to_string(&mut head);
+                    if !head.trim_start().to_lowercase().starts_with("#extm3u") { return err("that isn't an M3U playlist"); }
+                }
+                Err(e) => return (400, json!({ "error": probe_err(e) })),
+            }
+        }
+        _ => {
+            if mac.is_empty() { return err("Enter the MAC address"); }
+            if !core.provider.stalker_handshake_ok(&url, &mac, &ua) { return err("the portal didn't accept that MAC"); }
+        }
+    }
+    let name = { let n = text("name"); if !n.is_empty() { n } else {
+        url.split("://").nth(1).and_then(|r| r.split('/').next()).filter(|h| !h.is_empty()).map(str::to_string)
+            .unwrap_or_else(|| if kind == "M3U" { "Playlist".into() } else { "Provider".into() }) } };
+    let opt = |s: &str| if s.is_empty() { Value::Null } else { Value::String(s.to_string()) };
+    let value = json!({ "name": name, "kind": kind, "url": url, "username": opt(&username), "password": opt(&password),
+        "macAddress": opt(&mac), "epgUrl": opt(&text("epgUrl")), "userAgent": ua, "liveFormat": "HLS", "enabled": true });
+    let uid = jasktv_engine::crypto::random_secret(12);
+    match core.link.put_record("pl", &uid, value) {
+        Ok(()) => (200, json!({ "ok": true, "uid": uid })),
+        Err(e) => (400, json!({ "error": e })),
+    }
+}
+
+fn set_playlist_enabled(core: &Core, uid: &str, body: Option<&[u8]>) -> (u16, Value) {
+    let err = |e: &str| (400, json!({ "error": e }));
+    let Some(v) = body.and_then(|b| serde_json::from_slice::<Value>(b).ok()) else { return err("expected {enabled}"); };
+    let Some(enabled) = v["enabled"].as_bool() else { return err("expected {enabled}"); };
+    let Some(mut p) = core.link.synced(|s| s.playlists.get(uid).cloned()) else { return err("no such playlist"); };
+    p["enabled"] = json!(enabled);
+    match core.link.put_record("pl", uid, p) { Ok(()) => (200, json!({ "ok": true })), Err(e) => (400, json!({ "error": e })) }
+}
+
+fn remove_playlist(core: &Core, uid: &str) -> (u16, Value) {
+    match core.link.remove_and_share("pl", uid, |_| {}) {
+        Ok(()) => (200, json!({ "ok": true })),
+        Err(e) => (400, json!({ "error": e })),
+    }
+}
+
+/// Settings a client enrols into sync: one record per key, so devices changing different
+/// settings never collide (the app's st collection, written through core).
+const ENROLLED_KEYS: [&str; 7] = ["desktop.uiScale", "desktop.glass", "desktop.subtitles", "desktop.sourceHeight", "desktop.audioLanguage", "pinHash", "hiddenCategories"];
+
+/// The API keys' state for a client's settings (set or not, last four — never the key itself),
+/// plus the enrolled values a client applies into its own prefs.
+fn settings_view(core: &Core) -> Value {
+    core.link.synced(|s| {
+        let masked = |k: &str| {
+            let v = s.settings.get(k).and_then(Value::as_str).unwrap_or("").trim();
+            let last4: String = v.chars().rev().take(4).collect::<String>().chars().rev().collect();
+            json!({ "set": !v.is_empty(), "last4": last4 })
+        };
+        let mut values = serde_json::Map::new();
+        for k in ENROLLED_KEYS {
+            if let Some(v) = s.settings.get(k) { values.insert(k.to_string(), v.clone()); }
+        }
+        json!({ "tmdbKey": masked("tmdbKey"), "omdbKey": masked("omdbKey"), "values": values })
+    })
+}
+
+/// Sets (or clears, with null/empty) API keys and enrolled settings: st records, local while signed out.
+fn set_settings(core: &Core, body: Option<&[u8]>) -> (u16, Value) {
+    let Some(v) = body.and_then(|b| serde_json::from_slice::<Value>(b).ok()) else {
+        return (400, json!({ "error": "expected settings keys" }));
+    };
+    let mut keys: Vec<&str> = vec!["tmdbKey", "omdbKey"];
+    keys.extend(ENROLLED_KEYS);
+    for k in keys {
+        let Some(val) = v.get(k) else { continue };
+        let clear = val.is_null() || val.as_str().is_some_and(|s| s.trim().is_empty());
+        let result = if clear { core.link.remove_and_share("st", k, |_| {}) }
+            else { core.link.put_record("st", k, val.clone()) };
+        if let Err(e) = result { return (400, json!({ "error": e })); }
+    }
+    (200, settings_view(core))
+}
+
 fn no_window(cmd: &mut std::process::Command) {
     #[cfg(windows)]
     { use std::os::windows::process::CommandExt; cmd.creation_flags(0x0800_0000); } // CREATE_NO_WINDOW
@@ -98,7 +232,13 @@ fn now_ms() -> i64 { SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_m
 fn quality(name: &str) -> i32 {
     let n = name.to_uppercase();
     let has = |t: &str| n.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| w == t);
-    if has("8K") { 500 } else if has("4K") || has("UHD") || has("2160P") { 400 } else if has("FHD") || has("HD") || has("1080P") || has("720P") { 200 } else { 0 }
+    if has("8K") || has("4320P") { 500 }
+    else if has("4K") || has("UHD") || has("2160P") { 400 }
+    else if has("QHD") || has("1440P") { 350 }
+    else if has("FHD") || has("1080P") { 300 }
+    else if has("HD") || has("720P") { 200 }
+    else if has("SD") || has("480P") || has("576P") { 100 }
+    else { 0 }
 }
 
 /// Provider names carry tags ("EN - The Office (2005) 4K"); keep the title (the desktop's `cleanTitle`).
@@ -172,6 +312,13 @@ impl Api {
             }
             ["live"] => return Some((200, self.live.window(core, query))),
             ["live", "favourite"] => return Some(live::favourite(core, body)),
+            // Playlists and the API keys: entered in a client's settings, signed in or not (local records
+            // while signed out — see Link::flush_pending). Answered before the catalogue index exists.
+            ["playlists"] => return Some((200, playlist_rows(core))),
+            ["playlists", "add"] => return Some(add_playlist(core, body)),
+            ["playlists", uid, "enabled"] => return Some(set_playlist_enabled(core, uid, body)),
+            ["playlists", uid, "remove"] => return Some(remove_playlist(core, uid)),
+            ["settings"] => return Some(if body.is_some() { set_settings(core, body) } else { (200, settings_view(core)) }),
             // Resolve the receiving device's own copy before releasing a single-stream provider.
             ["devices", "resolve"] if core.link.in_app() => {
                 let item = body.and_then(|b| serde_json::from_slice::<crate::CastItem>(b).ok());
@@ -203,21 +350,23 @@ impl Api {
             _ => {}
         }
         let Some(ix) = self.index() else { return Some((503, json!({ "error": "the server is still reading your playlists" }))) };
+        let policy = SourcePolicy::from_query(query);
         Some(match parts {
             ["home", kind @ ("movies" | "shows")] => (200, self.home(core, &ix, *kind == "shows", true)),
             ["library"] | ["watching"] => {
                 if parts[0] == "library" { self.remote_media.refresh(core); }
-                let watching = self.watching(core, &ix);
+                let activity = self.activity(core, &ix, policy);
+                let watching = self.visible_watching(core, &activity);
                 self.warm.observe(&watching, true);
                 if parts[0] == "watching" { (200, Value::Array(watching)) } else {
                     let cards = owned(core).into_iter().map(|o| o.card).collect::<Vec<_>>();
                     self.warm.observe(&cards, false);
-                    (200, json!({ "watching": watching, "owned": cards }))
+                    (200, json!({ "watching": watching, "owned": cards, "watchlist": self.watchlist(core, &ix, &activity) }))
                 }
             }
             ["search"] => (200, search(&ix, query.get("q").map(String::as_str).unwrap_or(""))),
             ["title", kind @ ("movie" | "show"), id] => match id.parse::<i64>() {
-                Ok(id) => (200, self.title(core, &ix, *kind == "show", id)),
+                Ok(id) => (200, self.title(core, &ix, *kind == "show", id, policy)),
                 Err(_) => (400, json!({ "error": "bad id" })),
             },
             ["season", id, n] => (200, season(core, id, n)),
@@ -230,7 +379,7 @@ impl Api {
                 Ok(id) => {
                     let n = |k: &str| query.get(k).and_then(|v| v.parse::<i64>().ok());
                     let at = n("s").zip(n("e"));
-                    (200, self.sources(core, &ix, *kind == "show", id, at, query.get("torrents").is_some_and(|t| t == "1")))
+                    (200, self.sources(core, &ix, *kind == "show", id, at, query.get("torrents").is_some_and(|t| t == "1"), policy))
                 }
                 Err(_) => (400, json!({ "error": "bad id" })),
             },
@@ -242,6 +391,20 @@ impl Api {
             ["saves", id, "remove"] => match &core.library {
                 Some(l) if l.remove(id) => (200, json!({ "ok": true })),
                 _ => (404, json!({ "error": "not found" })),
+            },
+            ["watchlist"] => match body.and_then(|b| serde_json::from_slice::<Value>(b).ok()) {
+                Some(v) => match self.set_watchlist(core, &ix, &v) {
+                    Ok(()) => (200, json!({"watchlist": self.watchlist(core, &ix, &self.activity(core, &ix, policy))})),
+                    Err(e) => (400, json!({"error": e})),
+                },
+                None => (400, json!({"error": "expected {tmdb, show, saved}"})),
+            },
+            ["watching", "remove"] => match body.and_then(|b| serde_json::from_slice::<Value>(b).ok()) {
+                Some(v) => match self.dismiss_watching(core, &ix, &v) {
+                    Ok(()) => (200, json!({"watching": self.watching(core, &ix)})),
+                    Err(e) => (400, json!({"error": e})),
+                },
+                None => (400, json!({"error": "expected a title identity and activity timestamp"})),
             },
             ["position"] => match body.and_then(|b| serde_json::from_slice::<Value>(b).ok()) {
                 Some(v) => match self.save_position(core, &ix, &v) { Ok(()) => (200, json!({ "ok": true })), Err(e) => (400, json!({ "error": e })) },
@@ -294,7 +457,7 @@ impl Api {
         let (input, agent) = self.source(core, ix, key)?;
         let (_, ffprobe) = crate::skips::tools()?;
         let mut c = std::process::Command::new(ffprobe);
-        c.args(["-v", "error", "-show_entries", "format=duration,size,bit_rate:stream=codec_type,codec_name,profile,width,height,color_transfer,channels,channel_layout:stream_tags=language", "-of", "json"]);
+        c.args(["-v", "error", "-show_entries", "format=duration,size,bit_rate:stream=codec_type,codec_name,profile,width,height,color_transfer,channels,channel_layout:stream_tags=language:chapter=start_time,end_time:chapter_tags=title", "-of", "json"]);
         if let Some(a) = &agent { c.args(["-user_agent", a]); }
         c.arg(&input).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null());
         no_window(&mut c);
@@ -307,7 +470,11 @@ impl Api {
         let hdr = match v["color_transfer"].as_str() { Some("smpte2084") => Some("HDR10"), Some("arib-std-b67") => Some("HLG"), _ => None };
         let num = |x: &Value| x.as_str().and_then(|s| s.parse::<f64>().ok()).or(x.as_f64());
         let languages: Vec<Value> = streams.iter().filter(|s| s["codec_type"] == "audio").filter_map(|s| s["tags"]["language"].as_str().map(|l| json!(l))).collect();
-        let probe = json!({ "duration": duration, "video": v["codec_name"], "audio": a["codec_name"], "width": v["width"], "height": v["height"],
+        let chapters = out["chapters"].as_array().into_iter().flatten().filter_map(|c| Some((
+            num(&c["start_time"])?, num(&c["end_time"])?, c["tags"]["title"].as_str().unwrap_or("").to_string()
+        ))).collect();
+        let (intro, credits) = crate::chapter_skips(duration, chapters);
+        let probe = json!({ "duration": duration, "intro": intro, "credits": credits, "video": v["codec_name"], "audio": a["codec_name"], "width": v["width"], "height": v["height"],
             "hdr": hdr, "channels": a["channels"], "layout": a["channel_layout"], "languages": languages,
             "size": num(&out["format"]["size"]), "bitrate": num(&out["format"]["bit_rate"]) });
         self.probes.lock().unwrap().insert(key.to_string(), probe.clone());
@@ -474,11 +641,23 @@ impl Api {
 
     // ---- a title ------------------------------------------------------------------------------------------------
 
-    fn best_show(ix: &Index, id: i64) -> Option<&ShowCopy> {
-        ix.shows.get(&id)?.iter().max_by_key(|c| (c.quality, c.added))
+    fn recent_show<'a>(ix: &'a Index, id: i64, positions: &serde_json::Map<String, Value>) -> Option<&'a ShowCopy> {
+        ix.shows.get(&id).and_then(|copies| copies.iter().max_by_key(|c| {
+                let prefix = format!("ep|{}|{}/", ix.logins[c.login].uid, c.series);
+                let at = positions.iter().filter(|(k, p)| k.starts_with(&prefix) && meaningful(p))
+                    .filter_map(|(_, p)| p["t"].as_i64()).max().unwrap_or(0);
+                (at, c.quality, c.added)
+            }))
     }
 
-    fn title(&self, core: &Core, ix: &Index, show: bool, id: i64) -> Value {
+    fn preferred_show(ix: &Index, id: i64, policy: SourcePolicy) -> Option<&ShowCopy> {
+        ix.shows.get(&id)?.iter().min_by_key(|c| {
+            let name = ix.by_series.get(&(c.login, c.series.clone())).map(|(_, n, _)| n.as_str()).unwrap_or("");
+            (policy.rank(name, c.quality as i64, None), -c.added)
+        })
+    }
+
+    fn title(&self, core: &Core, ix: &Index, show: bool, id: i64, policy: SourcePolicy) -> Value {
         let d = details(core, show, id);
         let info = if show { ix.tv.get(&id).cloned() } else { ix.movies.get(&id).cloned() };
         let mut card = match &info {
@@ -494,26 +673,72 @@ impl Api {
             if let Some(p) = positions.get(&key) { f["position"] = p.clone(); }
             f
         }).collect();
+        let own_files: Vec<Value> = own_files.into_iter().map(|mut f| {
+            if let Some(probe) = self.probes.lock().unwrap().get(f["mediaKey"].as_str().unwrap_or("")) { f["probe"] = probe.clone(); }
+            f
+        }).collect();
         if let Some(o) = mine.first() { if card["poster"].is_null() { card = o.card.clone(); } }
         let mut out = json!({ "card": card, "details": d, "own": own_files });
         if !show {
             let copies: Vec<Value> = ix.films.get(&id).map(|cs| {
                 let mut cs: Vec<&FilmCopy> = cs.iter().collect();
-                cs.sort_by_key(|c| (version_label(&c.name, None).1, -c.quality, -c.added));
-                cs.into_iter().take(24).map(|c| {
+                let probes = self.probes.lock().unwrap();
+                cs.sort_by_key(|c| {
+                    let key = format!("movie|{}|{}", ix.logins[c.login].uid, c.stream);
+                    (policy.rank(&c.name, c.quality as i64, probes.get(&key)), -c.added)
+                });
+                cs.into_iter().map(|c| {
                     let l = &ix.logins[c.login];
                     let key = format!("movie|{}|{}", l.uid, c.stream);
                     json!({ "label": quality_label(c.quality).unwrap_or("Copy"), "url": format!("{}/movie/{}/{}/{}.{}", l.url, l.user, l.pass, c.stream, c.ext),
                         "mediaKey": key, "quality": c.quality, "position": positions.get(&key),
                         "name": c.name, "provider": l.name, "ext": c.ext, "added": c.added,
-                        "version": version_label(&c.name, quality_label(c.quality)).0 })
+                        "version": version_label(&c.name, quality_label(c.quality)).0, "probe": probes.get(&key) })
                 }).collect()
             }).unwrap_or_default();
+            if let Some(f) = own_files.iter().chain(copies.iter()).filter(|f| meaningful(&f["position"]))
+                .max_by_key(|f| f["position"]["t"].as_i64().unwrap_or(0)).filter(|f| !finished(&f["position"])) {
+                let play = json!({"url": f["url"], "title": out["card"]["title"], "mediaKey": f["mediaKey"],
+                    "intro": f["intro"], "credits": f["credits"]});
+                let mut row = json!({"key": f["mediaKey"], "card": out["card"], "name": out["card"]["title"], "play": play});
+                set_progress(&mut row, &f["position"]);
+                out["continuation"] = row;
+            }
+            if out["continuation"].is_null() {
+                let best = own_files.iter().chain(copies.iter()).min_by_key(|f| policy.rank_row(f));
+                if let Some(f) = best {
+                    out["recommended"] = json!({"key": f["mediaKey"], "play": {"url": f["url"], "title": out["card"]["title"],
+                        "mediaKey": f["mediaKey"], "intro": f["intro"], "credits": f["credits"]}});
+                }
+            }
             out["copies"] = json!(copies);
         } else {
-            // The best copy of the show the playlists have, episode by episode.
-            let best = Self::best_show(ix, id);
-            let episodes = best.map(|c| self.provider_episodes(core, ix, c.login, &c.series, &positions)).unwrap_or_default();
+            let recent = Self::recent_show(ix, id, &positions);
+            let preferred = Self::preferred_show(ix, id, policy);
+            let mut episodes = preferred.map(|c| self.provider_episodes(core, ix, c.login, &c.series, &positions)).unwrap_or_default();
+            if let Some(c) = recent.filter(|c| preferred.is_none_or(|p| p.login != c.login || p.series != c.series)) {
+                // Keep the exact version for a resume, but offer suitable versions of unwatched episodes.
+                let prefix = format!("ep|{}|{}/", ix.logins[c.login].uid, c.series);
+                if positions.iter().any(|(k, p)| k.starts_with(&prefix) && meaningful(p)) {
+                    episodes.extend(self.provider_episodes(core, ix, c.login, &c.series, &positions));
+                }
+            }
+            if let Some(copies) = ix.shows.get(&id) {
+                for c in copies.iter().filter(|c| preferred.is_none_or(|p| p.login != c.login || p.series != c.series)
+                    && recent.is_none_or(|p| p.login != c.login || p.series != c.series)) {
+                    episodes.extend(self.provider_episodes_cached(core, ix, c.login, &c.series, &positions));
+                }
+            }
+            let probes = self.probes.lock().unwrap();
+            for e in &mut episodes {
+                if let Some(probe) = probes.get(e["mediaKey"].as_str().unwrap_or("")) { e["probe"] = probe.clone(); }
+            }
+            drop(probes);
+            let merged = source_policy::ordered_episodes(own_files.into_iter().chain(episodes.iter().cloned()).collect(), policy);
+            out["continuation"] = continuation(&out["card"], &merged).unwrap_or(Value::Null);
+            if out["continuation"].is_null() && !merged.is_empty() {
+                out["recommended"] = episode_choice(&out["card"], &merged, 0, false);
+            }
             out["episodes"] = json!(episodes);
         }
         out
@@ -554,7 +779,12 @@ impl Api {
     /// A provider show's episodes in order, each playable, with its saved position.
     fn provider_episodes(&self, core: &Core, ix: &Index, login: usize, series: &str, positions: &serde_json::Map<String, Value>) -> Vec<Value> {
         let Some(info) = self.series_info(core, ix, login, series, true) else { return vec![] };
+        Self::episodes_from_info(ix, login, series, positions, &info)
+    }
+
+    fn episodes_from_info(ix: &Index, login: usize, series: &str, positions: &serde_json::Map<String, Value>, info: &Value) -> Vec<Value> {
         let l = &ix.logins[login];
+        let source_name = ix.by_series.get(&(login, series.to_string())).map(|(_, n, _)| n.as_str()).unwrap_or("");
         let mut out = Vec::new();
         let seasons: Vec<(i64, &Value)> = match &info["episodes"] {
             Value::Object(m) => m.iter().map(|(k, v)| (k.parse().unwrap_or(0), v)).collect(),
@@ -570,9 +800,27 @@ impl Api {
                 let ext = Some(text(&e["container_extension"])).filter(|x| !x.is_empty()).unwrap_or_else(|| "mkv".into());
                 let key = format!("ep|{}|{series}/{id}", l.uid);
                 let name = episode_name(&text(&e["title"]));
+                let info = &e["info"];
+                let video = &info["video"];
+                let audio = &info["audio"];
+                let width = num(&video["width"]);
+                let height = num(&video["height"]);
+                // Xtream series info often includes stream metadata from the provider's own probe.
+                // Preserve its provenance; a successful local probe takes priority.
+                let advertised = (width > 0 && height > 0).then(|| json!({
+                    "width": width, "height": height, "video": video["codec_name"],
+                    "audio": audio["codec_name"], "channels": audio["channels"],
+                    "languages": audio["tags"]["language"].as_str().map(|l| vec![l]).unwrap_or_default(),
+                    "hdr": match video["color_transfer"].as_str() { Some("smpte2084") => Some("HDR10"), Some("arib-std-b67") => Some("HLG"), _ => None },
+                    "duration": num(&info["duration_secs"]), "bitrate": num(&info["bitrate"]) * 1000,
+                    "metadataOrigin": "provider"
+                }));
+                let added = num(&e["added"]);
                 out.push(json!({ "season": s, "episode": n, "name": name, "overview": e["info"]["plot"].as_str().filter(|p| !p.is_empty()),
                     "still": e["info"]["movie_image"].as_str().filter(|p| p.starts_with("http")), "mediaKey": key,
                     "url": format!("{}/series/{}/{}/{id}.{ext}", l.url, l.user, l.pass), "position": positions.get(&key),
+                    "quality": quality(source_name), "sourceName": source_name, "probe": advertised,
+                    "added": if added > 0 && added < 1_000_000_000_000 { added * 1000 } else { added },
                     "label": format!("S{s} E{n}") }));
             }
         }
@@ -598,7 +846,10 @@ impl Api {
         if key.starts_with("own:") {
             let mut own = self.own.lock().unwrap();
             own.insert(key.to_string(), record);
-            let _ = std::fs::write(self.dir.join("positions.json"), Value::Object(own.clone()).to_string());
+            let file = self.dir.join("positions.json");
+            let temp = file.with_extension("tmp");
+            std::fs::write(&temp, Value::Object(own.clone()).to_string()).map_err(|e| e.to_string())?;
+            std::fs::rename(temp, file).map_err(|e| e.to_string())?;
             return Ok(());
         }
         let mut parts = key.splitn(3, '|');
@@ -613,44 +864,168 @@ impl Api {
         Ok(())
     }
 
+    fn watchlist(&self, core: &Core, ix: &Index, activity: &[Value]) -> Vec<Value> {
+        let mine = owned(core);
+        let mut cards = Vec::new();
+        let mut seen = HashSet::new();
+        core.link.synced(|synced| {
+            for ((collection, key), _) in &synced.shared {
+                if collection != "fv" { continue; }
+                let mut parts = key.splitn(3, '|');
+                let (Some(kind), Some(uid), Some(id)) = (parts.next(), parts.next(), parts.next()) else { continue };
+                if !matches!(kind, "movie" | "show") { continue; }
+                let show = kind == "show";
+                let tmdb = if uid == "tmdb" { id.parse().ok() } else {
+                    ix.logins.iter().position(|l| l.uid == uid).and_then(|login| {
+                        if show { ix.by_series.get(&(login, id.to_string())).and_then(|v| v.0) }
+                        else { ix.by_stream.get(&(login, id.to_string())).copied() }
+                    })
+                };
+                let Some(id) = tmdb else { continue };
+                if !seen.insert((show, id)) { continue; }
+                let info = if show { ix.tv.get(&id) } else { ix.movies.get(&id) };
+                if let Some(info) = info { cards.push(info_card(info, show, 0)); }
+                else if let Some(o) = mine.iter().find(|o| o.show == show && o.tmdb == Some(id)) { cards.push(o.card.clone()); }
+            }
+        });
+        let by_title: HashMap<_, _> = activity.iter().filter_map(|row| Some((row["identity"].as_str()?, row))).collect();
+        for card in &mut cards {
+            if let Some(row) = by_title.get(title_identity(card).as_str()) {
+                card["activity"] = json!({
+                    "updated_at": row["updated_at"], "detail": row["detail"], "episode_name": row["episode_name"],
+                    "progress": row["progress"].as_f64().unwrap_or(0.0), "left": row["left"], "up_next": row["up_next"].as_bool().unwrap_or(false),
+                    "completed": row["completed"].as_bool().unwrap_or(false), "state": row["state"],
+                    "new_episode": row["new_episode"].as_bool().unwrap_or(false)
+                });
+            }
+        }
+        cards.sort_by_key(|c| (-c["activity"]["updated_at"].as_i64().unwrap_or(0), c["title"].as_str().unwrap_or("").to_lowercase()));
+        cards
+    }
+
+    fn set_watchlist(&self, core: &Core, ix: &Index, value: &Value) -> Result<(), String> {
+        let id = value["tmdb"].as_i64().filter(|id| *id > 0).ok_or("missing title id")?;
+        let show = value["show"].as_bool().ok_or("missing title type")?;
+        let saved = value["saved"].as_bool().ok_or("missing saved state")?;
+        let kind = if show { "show" } else { "movie" };
+        let canonical = format!("{kind}|tmdb|{id}");
+        let mut keys = vec![canonical];
+        if show {
+            if let Some(copies) = ix.shows.get(&id) {
+                keys.extend(copies.iter().map(|c| format!("{kind}|{}|{}", ix.logins[c.login].uid, c.series)));
+            }
+        } else if let Some(copies) = ix.films.get(&id) {
+            keys.extend(copies.iter().map(|c| format!("{kind}|{}|{}", ix.logins[c.login].uid, c.stream)));
+        }
+        if saved {
+            // Use the existing provider favourite when available, including for Compose clients.
+            let key = keys.get(1).unwrap_or(&keys[0]);
+            core.link.put_and_share("fv", key, json!(true), |r| core.lan.share(r))?;
+        } else {
+            for key in keys {
+                if core.link.shared("fv", &key).is_some() {
+                    core.link.remove_and_share("fv", &key, |r| core.lan.share(r))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn watching(&self, core: &Core, ix: &Index) -> Vec<Value> {
+        self.visible_watching(core, &self.activity(core, ix, SourcePolicy::default()))
+    }
+
+    fn visible_watching(&self, core: &Core, activity: &[Value]) -> Vec<Value> {
+        core.link.synced(|synced| activity.iter().filter(|row| {
+            if row["completed"] == true { return false; }
+            let key = format!("main|{}", row["identity"].as_str().unwrap_or(""));
+            let cutoff = synced.shared.get(&("cw".into(), key)).and_then(|v| v["t"].as_i64());
+            cutoff.is_none_or(|t| row["updated_at"].as_i64().unwrap_or(0) > t)
+        }).take(24).cloned().collect())
+    }
+
+    fn dismiss_watching(&self, core: &Core, ix: &Index, value: &Value) -> Result<(), String> {
+        let identity = value["identity"].as_str().ok_or("missing title identity")?;
+        let at = value["updated_at"].as_i64().filter(|t| *t > 0).ok_or("missing activity timestamp")?;
+        let activity = self.activity(core, ix, SourcePolicy::default());
+        let latest = activity.iter().find(|row| row["identity"] == identity).ok_or("title has no activity")?;
+        let at = at.min(latest["updated_at"].as_i64().unwrap_or(at));
+        let key = format!("main|{identity}");
+        let previous = core.link.shared("cw", &key).and_then(|v| v["t"].as_i64()).unwrap_or(0);
+        core.link.put_and_share("cw", &key, json!({"t": at.max(previous)}), |r| core.lan.share(r))
+    }
+
+    fn activity(&self, core: &Core, ix: &Index, policy: SourcePolicy) -> Vec<Value> {
         let positions = self.positions(core);
-        let mut rows: Vec<(&String, &Value)> = positions.iter().filter(|(_, v)| {
-            let (p, d) = (v["p"].as_i64().unwrap_or(0), v["d"].as_i64().unwrap_or(0));
-            !(d > 0 && p as f64 / d as f64 > 0.95) && p > 0
-        }).collect();
+        let mut rows: Vec<_> = positions.iter().filter(|(_, v)| meaningful(v)).collect();
         rows.sort_by_key(|(_, v)| -v["t"].as_i64().unwrap_or(0));
         let mine = owned(core);
         let mut out = Vec::new();
         let mut seen_titles = HashSet::new();
         for (key, pos) in rows {
-            if out.len() >= 24 { break; }
-            let (p, d) = (pos["p"].as_i64().unwrap_or(0), pos["d"].as_i64().unwrap_or(0));
-            let progress = if d > 0 { p as f64 / d as f64 } else { 0.0 };
-            let left = (d > 0 && d > p).then(|| { let m = ((d - p) / 60_000).max(1); if m >= 60 { format!("{}h {}m left", m / 60, m % 60) } else { format!("{m}m left") } });
-            let item = if let Some(id) = key.strip_prefix("own:") {
+            let candidate = if let Some(id) = key.strip_prefix("own:") {
                 mine.iter().find_map(|o| {
                     let i = o.files.iter().position(|f| f["id"].as_str() == Some(id))?;
-                    let f = &o.files[i];
-                    let next: Vec<Value> = if o.show { o.files[i + 1..].iter().map(|n| own_playing(o, n)).collect() } else { vec![] };
-                    let mut play = own_playing(o, f);
-                    play["next"] = json!(next);
-                    Some(json!({ "key": key, "card": o.card, "name": o.card["title"], "detail": o.show.then(|| f["label"].clone()),
-                        "art": f["still"].as_str().map(String::from).or(o.card["backdrop"].as_str().map(String::from)), "play": play }))
+                    let item = json!({"card": o.card, "key": key, "name": o.card["title"], "art": o.card["backdrop"]});
+                    let files = o.files.iter().cloned().map(|mut f| {
+                        f["position"] = positions.get(f["mediaKey"].as_str().unwrap_or("")).cloned().unwrap_or(Value::Null);
+                        f
+                    }).collect::<Vec<_>>();
+                    let play = own_playing(o, &files[i]);
+                    Some((item, if o.show { files } else { vec![] }, play))
                 })
             } else { self.provider_watching(core, ix, key, &positions) };
-            let Some(mut item) = item else { continue };
-            // One row per title: the newest episode you watched.
-            if !seen_titles.insert(item["card"]["key"].as_str().unwrap_or(key).to_string()) { continue; }
-            item["progress"] = json!(progress);
-            item["left"] = json!(left);
-            item["play"]["start"] = json!(p);
+            let Some((mut item, mut episodes, play)) = candidate else { continue };
+            let card = &item["card"];
+            let show = card["show"] == true;
+            let identity = title_identity(card);
+            if !seen_titles.insert(identity.clone()) { continue; }
+            if show {
+                if let Some(id) = card["tmdb"].as_i64() {
+                    for o in mine.iter().filter(|o| o.show && o.tmdb == Some(id)) {
+                        for mut f in o.files.iter().cloned() {
+                            f["position"] = positions.get(f["mediaKey"].as_str().unwrap_or("")).cloned().unwrap_or(Value::Null);
+                            episodes.push(f);
+                        }
+                    }
+                    if let Some(c) = Self::preferred_show(ix, id, policy) {
+                        episodes.extend(self.provider_episodes_cached(core, ix, c.login, &c.series, &positions));
+                    }
+                }
+                let probes = self.probes.lock().unwrap();
+                for e in &mut episodes {
+                    if let Some(probe) = probes.get(e["mediaKey"].as_str().unwrap_or("")) { e["probe"] = probe.clone(); }
+                }
+                drop(probes);
+                let episodes = source_policy::ordered_episodes(episodes, policy);
+                if let Some(row) = continuation(card, &episodes) { item = row; }
+                else if let Some(last) = episodes.iter().filter(|e| meaningful(&e["position"])).max_by_key(|e| e["position"]["t"].as_i64().unwrap_or(0)) {
+                    item["detail"] = last["label"].clone();
+                    item["episode_name"] = last["name"].clone();
+                    item["completed"] = json!(finished(&last["position"]));
+                    if item["completed"] == true { item["progress"] = json!(1.0); }
+                } else if !finished(pos) {
+                    set_progress(&mut item, pos);
+                }
+            } else {
+                item["completed"] = json!(finished(pos));
+                if !finished(pos) {
+                    item["play"] = play;
+                    set_progress(&mut item, pos);
+                } else { item["progress"] = json!(1.0); }
+            }
+            item["identity"] = json!(identity);
+            item["updated_at"] = pos["t"].clone();
+            item["state"] = json!(if item["completed"] == true {
+                if show { "caught_up" } else { "watched" }
+            } else if item["new_episode"] == true { "new_episode" }
+            else if item["up_next"] == true { "up_next" } else { "in_progress" });
             out.push(item);
         }
         out
     }
 
-    fn provider_watching(&self, core: &Core, ix: &Index, key: &str, positions: &serde_json::Map<String, Value>) -> Option<Value> {
+    fn provider_watching(&self, core: &Core, ix: &Index, key: &str, positions: &serde_json::Map<String, Value>) -> Option<(Value, Vec<Value>, Value)> {
         let mut parts = key.splitn(3, '|');
         let (kind, uid, id) = (parts.next()?, parts.next()?, parts.next()?);
         let login = ix.logins.iter().position(|l| l.uid == uid)?;
@@ -661,7 +1036,7 @@ impl Api {
             let copy = ix.films.get(&tmdb)?.iter().find(|c| c.login == login && c.stream == id)?;
             let card = info_card(info, false, copy.quality);
             let play = json!({ "url": format!("{}/movie/{}/{}/{id}.{}", l.url, l.user, l.pass, copy.ext), "title": info.title, "mediaKey": key, "next": [] });
-            return Some(json!({ "key": key, "card": card, "name": info.title, "detail": null, "art": info.backdrop, "play": play }));
+            return Some((json!({ "key": key, "card": card, "name": info.title, "detail": null, "art": info.backdrop }), vec![], play));
         }
         let (series, _episode) = id.split_once('/')?;
         let (tmdb, name, cover) = ix.by_series.get(&(login, series.to_string()))?.clone();
@@ -670,22 +1045,85 @@ impl Api {
         let card = info.as_ref().map(|i| info_card(i, true, 0)).unwrap_or_else(|| json!({ "key": format!("series:{uid}:{series}"), "title": title,
             "poster": cover, "show": true }));
         let episodes = self.provider_episodes_cached(core, ix, login, series, positions);
-        let i = episodes.iter().position(|e| e["mediaKey"].as_str() == Some(key))?;
-        let e = &episodes[i];
-        let playing = |e: &Value| json!({ "url": e["url"], "title": format!("{} · {}", e["label"].as_str().unwrap_or(""), e["name"].as_str().unwrap_or("")),
-            "subtitle": title, "mediaKey": e["mediaKey"] });
-        let mut play = playing(e);
-        play["next"] = json!(episodes[i + 1..].iter().map(playing).collect::<Vec<_>>());
-        Some(json!({ "key": key, "card": card, "name": title, "detail": e["label"],
-            "art": e["still"].as_str().map(String::from).or(info.and_then(|i| i.backdrop)), "play": play }))
+        Some((json!({ "key": key, "card": card, "name": title, "art": info.and_then(|i| i.backdrop) }), episodes, Value::Null))
     }
 
     /// As [provider_episodes], but from the copy already kept when there is one (Keep watching mustn't ask the
     /// provider about twenty shows each time it's drawn).
     fn provider_episodes_cached(&self, core: &Core, ix: &Index, login: usize, series: &str, positions: &serde_json::Map<String, Value>) -> Vec<Value> {
-        if self.series_info(core, ix, login, series, false).is_none() { return vec![]; }
-        self.provider_episodes(core, ix, login, series, positions)
+        let _ = core;
+        let l = &ix.logins[login];
+        let key = format!("{}|{series}", l.uid);
+        let cached = self.series.lock().unwrap().get(&key).map(|(_, v)| v.clone());
+        let info = cached.or_else(|| {
+            let file = self.dir.join("series").join(format!("{}-{}.json", &crate::provider::source_key("XTREAM", &l.url, &l.user)[..16], series.replace(['/', '\\'], "")));
+            std::fs::read(file).ok().and_then(|b| serde_json::from_slice(&b).ok()).map(Arc::new)
+        });
+        info.map(|v| Self::episodes_from_info(ix, login, series, positions, &v)).unwrap_or_default()
     }
+}
+
+fn title_identity(card: &Value) -> String {
+    let kind = if card["show"] == true { "show" } else { "movie" };
+    card["tmdb"].as_i64().map(|id| format!("{kind}|tmdb|{id}"))
+        .unwrap_or_else(|| card["key"].as_str().unwrap_or("").to_string())
+}
+
+// Positions and durations are milliseconds, matching Compose's PlaybackPosition.
+fn finished(p: &Value) -> bool {
+    let d = p["d"].as_i64().unwrap_or(0);
+    d > 0 && p["p"].as_i64().unwrap_or(0) as f64 / d as f64 > 0.95
+}
+
+fn meaningful(p: &Value) -> bool {
+    let d = p["d"].as_i64().unwrap_or(0);
+    let minimum = if d > 0 { (d / 10).clamp(30_000, 120_000) } else { 120_000 };
+    finished(p) || p["p"].as_i64().unwrap_or(0) >= minimum
+}
+
+fn merge_episodes(episodes: Vec<Value>) -> Vec<Value> {
+    let mut merged = std::collections::BTreeMap::<_, Value>::new();
+    for e in episodes {
+        let season = e["season"].as_i64().unwrap_or(0);
+        let key = (season == 0, season, e["episode"].as_i64().unwrap_or(0));
+        let at = |e: &Value| if meaningful(&e["position"]) { e["position"]["t"].as_i64().unwrap_or(0) } else { 0 };
+        let old = merged.entry(key).or_insert_with(|| e.clone());
+        if at(&e) > at(old) { *old = e; }
+    }
+    merged.into_values().collect()
+}
+
+fn set_progress(row: &mut Value, pos: &Value) {
+    let (p, d) = (pos["p"].as_i64().unwrap_or(0), pos["d"].as_i64().unwrap_or(0));
+    row["progress"] = json!(if d > 0 { (p as f64 / d as f64).clamp(0.0, 1.0) } else { 0.0 });
+    row["left"] = json!((d > p).then(|| { let m = ((d - p) / 60_000).max(1); if m >= 60 { format!("{}h {}m left", m / 60, m % 60) } else { format!("{m}m left") } }));
+    if row["play"].is_object() { row["play"]["start"] = json!(p); }
+}
+
+fn continuation(card: &Value, episodes: &[Value]) -> Option<Value> {
+    let (index, latest) = episodes.iter().enumerate().filter(|(_, e)| meaningful(&e["position"]))
+        .max_by_key(|(_, e)| e["position"]["t"].as_i64().unwrap_or(0))?;
+    let up_next = finished(&latest["position"]);
+    let index = if up_next {
+        (index + 1..episodes.len()).find(|&i| !finished(&episodes[i]["position"]))?
+    } else { index };
+    let mut row = episode_choice(card, episodes, index, up_next);
+    row["new_episode"] = json!(up_next && episodes[index]["added"].as_i64().unwrap_or(0) > latest["position"]["t"].as_i64().unwrap_or(0)
+        && card["status"] == "Running");
+    Some(row)
+}
+
+fn episode_choice(card: &Value, episodes: &[Value], index: usize, up_next: bool) -> Value {
+    let e = &episodes[index];
+    let playing = |e: &Value| json!({"url": e["url"], "title": format!("{} · {}", e["label"].as_str().unwrap_or(""), e["name"].as_str().unwrap_or("")),
+        "subtitle": card["title"], "mediaKey": e["mediaKey"], "intro": e["intro"], "credits": e["credits"]});
+    let mut play = playing(e);
+    play["next"] = json!(episodes[index + 1..].iter().map(playing).collect::<Vec<_>>());
+    let mut row = json!({"key": e["mediaKey"], "card": card, "name": card["title"], "detail": e["label"],
+        "art": e["still"].as_str().or(card["backdrop"].as_str()), "episode_name": e["name"], "play": play, "up_next": up_next,
+        "season": e["season"], "episode": e["episode"], "progress": 0.0});
+    if meaningful(&e["position"]) && !finished(&e["position"]) { set_progress(&mut row, &e["position"]); }
+    row
 }
 
 /// A provider version as people tell them apart, from the tag before its name's " - " (the Android app's
@@ -699,7 +1137,7 @@ fn version_label(name: &str, quality: Option<&str>) -> (String, i32) {
     const WORDS: &[(&str, &str)] = &[("NF", "Netflix"), ("PCOK", "Peacock"), ("AMZN", "Prime Video"), ("AMZ", "Prime Video"), ("ATVP", "Apple TV+"),
         ("DSNP", "Disney+"), ("HMAX", "Max"), ("MAX", "Max"), ("PMTP", "Paramount+"), ("HULU", "Hulu"), ("STAN", "Stan"), ("SUBS", "subtitles"),
         ("DUB", "dubbed"), ("MULTI", "multi-language"), ("TOP", "Top picks")];
-    const RES: &[&str] = &["4K", "8K", "FHD", "HD", "UHD"];
+    const RES: &[&str] = &["4K", "8K", "FHD", "HD", "UHD", "QHD", "1080P", "720P", "1440P", "2160P", "4320P", "SD"];
     let tag = name.split_once(" - ").map(|(t, _)| t.trim()).filter(|t| !t.is_empty() && t.len() <= 12 && !t.chars().any(char::is_lowercase));
     let parts: Vec<&str> = tag.map(|t| t.split(['-', ' ']).filter(|p| !p.is_empty()).collect()).unwrap_or_default();
     let res = parts.iter().find(|p| RES.contains(p)).copied().or(quality);
@@ -714,7 +1152,7 @@ fn version_label(name: &str, quality: Option<&str>) -> (String, i32) {
     (words.join(" · "), order)
 }
 
-fn quality_label(q: i32) -> Option<&'static str> { match q { q if q >= 500 => Some("8K"), q if q >= 400 => Some("4K"), q if q >= 200 => Some("HD"), q if q >= 100 => Some("SD"), _ => None } }
+fn quality_label(q: i32) -> Option<&'static str> { match q { q if q >= 500 => Some("8K"), q if q >= 400 => Some("4K"), q if q >= 350 => Some("1440p"), q if q >= 300 => Some("1080p"), q if q >= 200 => Some("720p"), q if q >= 100 => Some("SD"), _ => None } }
 
 /// "Silo - S01E02 - Holston's Pick" → "Holston's Pick".
 fn episode_name(raw: &str) -> String {
@@ -773,7 +1211,7 @@ fn owned(core: &Core) -> Vec<Owned> {
             let label = if show { format!("S{} E{}", g.season.unwrap_or(1), g.episode.unwrap_or(0)) } else { name.to_string() };
             json!({ "id": g.id, "label": label, "season": g.season, "episode": g.episode, "name": g.ep_title, "still": g.still, "overview": g.ep_overview,
                 "url": format!("/media/{}/{}", g.id, crate::search::enc(name).replace('+', "%20")), "mediaKey": format!("own:{}", g.id),
-                "intro": g.intro, "credits": g.credits })
+                "intro": g.intro, "credits": g.credits, "quality": quality(name), "sourceName": name, "added": g.added })
         }).collect();
         let title = f.title.clone().unwrap_or_else(|| f.guess_title.clone());
         let year = f.year.map(i64::from);

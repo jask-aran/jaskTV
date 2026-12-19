@@ -103,7 +103,7 @@ impl Matcher {
             // Only the account's builder asks TMDB (one place at a time does the work; everyone else copies its table).
             let building = self.may_match.load(std::sync::atomic::Ordering::SeqCst);
             if let (true, Some(key)) = (building, self.tmdb_key()) {
-                let sources = self.provider.sources();
+                let sources = self.provider.vod_sources();
                 let mut complete = !sources.is_empty();
                 self.set_state("film_scan", json!("checking"));
                 for source in &sources {
@@ -150,10 +150,11 @@ impl Matcher {
     }
 
     fn copy_from_devices(&self) {
+        if self.link.identity().is_none() { return; }
         let peers = match crate::peers::browse(Duration::from_secs(5)) { Ok(p) => p, Err(e) => { eprintln!("matcher: can't look for devices: {e}"); return; } };
         let me = self.link.identity().map(|(id, _)| id).unwrap_or_default();
         for peer in peers.into_iter().filter(|p| p.device != me) {
-            for source in self.provider.sources() {
+            for source in self.provider.vod_sources() {
                 match self.link.copy_from(Some(&peer.device), peer.addr, &source, |chunk| self.import_chunk(&source, chunk, false)) {
                     Ok((true, added)) => eprintln!("matcher: copied {added} new rows from device {:.8}", peer.device),
                     Ok((false, _)) => {}

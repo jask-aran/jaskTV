@@ -86,6 +86,9 @@ impl StampClock {
         if ms > s.1 { s.1 = ms; s.2 = 0 } else { s.2 += 1 }
         format!("{:013}-{:04x}-{}", s.1.min(9_999_999_999_999), s.2.min(0xffff), self.tag)
     }
+    /// A stamp that loses to any real edit: a device that gathered records while signed out seeds the
+    /// account with these, so anything the account already has (or gets meanwhile) wins, as in the app.
+    pub fn seed(&self) -> String { format!("{:013}-{:04x}-{}", 1, 0, self.tag) }
 }
 
 fn wall() -> i64 { SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0) }

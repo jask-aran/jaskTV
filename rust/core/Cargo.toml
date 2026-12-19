@@ -13,6 +13,9 @@ ureq.workspace = true
 regex-lite.workspace = true
 tiny_http = "0.12"
 sha2 = "0.10"
+# Stalker's MAG identity (sn / hw_version), derived from the MAC as the app derives it.
+md5 = "0.7"
+sha1 = "0.10"
 # Matches and TMDB titles, in the app's column layout. Bundled: no system SQLite needed on Linux or Windows.
 # Finding jaskTV devices on the home network (they announce _jasktv._tcp, as the app's LanDiscovery does).
 mdns-sd = { version = "0.13", default-features = false }

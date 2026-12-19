@@ -27,6 +27,11 @@ mod search;
 mod services;
 mod shared;
 mod skips;
+
+/// Recognise named intro and end-credit chapters from a player's already-open media.
+pub fn chapter_skips(duration: f64, chapters: Vec<(f64, f64, String)>) -> (Option<[f64; 2]>, Option<[f64; 2]>) {
+    skips::from_chapters(&skips::Probe { duration, chapters })
+}
 mod guides;
 mod meta;
 
@@ -250,7 +255,9 @@ fn serve(cfg: Config, server: Arc<Server>, port: u16, embedded: bool) {
         std::thread::spawn(move || link.run());
     }
     let provider = provider::Provider::new(base_dir().join("cache").join("provider"), link.clone(), cfg.role == "full");
-    if !cfg.account_server.is_empty() {
+    // The provider, matcher and guides also run signed out, on whatever playlists this core holds locally:
+    // signing in is optional, it only turns local records into synced ones.
+    {
         let p = provider.clone();
         std::thread::spawn(move || p.run());
         let p = provider.clone();
@@ -260,11 +267,12 @@ fn serve(cfg: Config, server: Arc<Server>, port: u16, embedded: bool) {
         .unwrap_or_else(|e| fail(&format!("can't open its database: {e}")));
     let shared = shared::Shared::new(link.clone(), matcher.clone(), provider.clone(), base_dir().join("cache"));
     let guides = guides::Guides::new(link.clone(), matcher.clone(), provider.clone(), base_dir().join("cache").join("guides"));
-    if !cfg.account_server.is_empty() { let g = guides.clone(); std::thread::spawn(move || g.run()); }
-    if !cfg.account_server.is_empty() {
+    { let g = guides.clone(); std::thread::spawn(move || g.run()); }
+    {
         let matcher = matcher.clone();
         std::thread::spawn(move || matcher.run());
         // Who builds the account's match table, its snapshots, and copying it when another core builds.
+        // Signed out it just leaves may_match on locally (see Shared::claim).
         let shared = shared.clone();
         std::thread::spawn(move || shared.run());
     }
@@ -395,6 +403,13 @@ impl Core {
                     Ok(_) => { self.status_now.store(true, std::sync::atomic::Ordering::SeqCst); json_response(json!({ "ok": true })) }
                     Err(e) => json_response(json!({ "error": e })),
                 } }
+            }
+            // Signing core out from an app: local records stay (see Link::logout), only the account goes.
+            (["account", "logout"], _) if (authorised || local) && *request.method() == tiny_http::Method::Post => {
+                match self.link.logout() {
+                    Ok(()) => { self.status_now.store(true, std::sync::atomic::Ordering::SeqCst); json_response(json!({ "ok": true })) }
+                    Err(e) => json_response(json!({ "error": e })),
+                }
             }
             (["admin", rest @ ..], _) if authorised || local => {
                 let rest: Vec<&str> = rest.to_vec();

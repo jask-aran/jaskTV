@@ -108,7 +108,7 @@ fn rows(v: &Value) -> &[Value] { v.as_array().map(Vec::as_slice).unwrap_or_defau
 // Fill the same provider cache as Api::title. Rune opens the last episode with progress
 // in episode order, including completed episodes outside Keep watching. Own files win.
 fn warm_series(core: &Core, ix: &Index, id: i64, mine: &[Owned], positions: &serde_json::Map<String, Value>) -> Option<i64> {
-    let best = Api::best_show(ix, id);
+    let best = Api::recent_show(ix, id, positions);
     let local = mine.iter().find(|o| o.show && o.tmdb == Some(id));
     let mut resume = local.and_then(|o| o.files.iter().rev().find_map(|f| {
         let pos = positions.get(f["mediaKey"].as_str()?)?;

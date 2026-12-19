@@ -159,9 +159,10 @@ impl Guides {
         Ok((matched.len(), matched.values().map(Vec::len).sum(), bytes))
     }
 
-    /// An encrypted copy in the account's files, and a record saying which and when.
+    /// An encrypted copy in the account's files, and a record saying which and when. Signed out the built
+    /// guide file simply stays local (it is already on disk where devices read it).
     fn publish(&self, source: &str, path: &std::path::Path) -> Result<(), String> {
-        let (client, token, me, key) = self.link.file_access().ok_or("not signed in")?;
+        let Some((client, token, me, key)) = self.link.file_access() else { return Ok(()) };
         let name = format!("guide-{}", &source[..16]);
         let plain = std::fs::read(path).map_err(|e| e.to_string())?;
         let sealed = crypto::seal_bytes(&key, "blob", &name, &plain);

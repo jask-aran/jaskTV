@@ -61,14 +61,14 @@ impl Shared {
             if building != self.matcher.may_match.swap(building, Ordering::SeqCst) {
                 eprintln!("shared: {}", if building { "this core builds the account's match table" } else { "another core builds the match table; copying it" });
             }
-            if building && published.elapsed() >= Duration::from_secs(10 * 60) {
+            if building && self.link.file_access().is_some() && published.elapsed() >= Duration::from_secs(10 * 60) {
                 published = Instant::now();
-                for source in self.provider.sources() { if let Err(e) = self.publish(&source) { eprintln!("shared: snapshot: {e}"); } }
+                for source in self.provider.vod_sources() { if let Err(e) = self.publish(&source) { eprintln!("shared: snapshot: {e}"); } }
             }
             // Not counted as done until there are lists to follow (a client that just signed in had none).
-            if !building && followed.elapsed() >= Duration::from_secs(10 * 60) && !self.provider.sources().is_empty() {
+            if !building && self.link.file_access().is_some() && followed.elapsed() >= Duration::from_secs(10 * 60) && !self.provider.vod_sources().is_empty() {
                 followed = Instant::now();
-                for source in self.provider.sources() { if let Err(e) = self.follow(&source) { eprintln!("shared: copying: {e}"); } }
+                for source in self.provider.vod_sources() { if let Err(e) = self.follow(&source) { eprintln!("shared: copying: {e}"); } }
             }
             // Every minute; every 5 s while there's nothing yet, so a fresh sign-in copies the matches at once.
             std::thread::sleep(Duration::from_secs(if followed.elapsed() > Duration::from_secs(3000) { 5 } else { 60 }));
@@ -76,9 +76,10 @@ impl Shared {
     }
 
     /// Takes or renews the builder claim when this core should hold it. True: this core is the builder.
+    /// Signed out there is no account table to guard: this core just builds locally (no lease, no snapshots).
     fn claim(&self) -> bool {
         self.link.catch_up_now();
-        let Some((_, _, me, _)) = self.link.file_access() else { return false };
+        let Some((_, _, me, _)) = self.link.file_access() else { return true };
         let now = self.link.server_now();
         let mine = rank(self.link.role());
         let lease = self.link.shared("lease", "tmdb");
@@ -193,7 +194,7 @@ impl Shared {
 
     /// For status: who builds and how fresh the account's copy is.
     pub fn status(&self) -> Value {
-        let snaps: HashMap<String, Value> = self.provider.sources().into_iter()
+        let snaps: HashMap<String, Value> = self.provider.vod_sources().into_iter()
             .filter_map(|s| self.link.shared("snap", &s).map(|v| (s, json!({ "base_at": v["base_at"], "delta_now": v["delta_now"] })))).collect();
         json!({ "builder": self.builder().map(|(id, name)| json!({ "id": id, "name": name })), "building": self.matcher.may_match.load(Ordering::SeqCst), "snapshots": snaps })
     }

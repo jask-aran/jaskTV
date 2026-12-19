@@ -40,6 +40,11 @@ pub struct Synced {
     pub settings: std::collections::BTreeMap<String, serde_json::Value>,
     /// "wp": where each profile is in each provider film and episode ("<profile>|movie|<playlist>|<id>": {p, d, t}).
     pub positions: std::collections::BTreeMap<String, serde_json::Value>,
+    /// Local progress awaiting acknowledgement by the account server.
+    pending_positions: std::collections::BTreeMap<String, serde_json::Value>,
+    /// Records written while signed out, waiting to seed the account on sign-in: (collection, key) -> value
+    /// (None: removed). Playlists and settings entered locally live here until the account has them.
+    pub pending: std::collections::BTreeMap<(String, String), Option<serde_json::Value>>,
     seq: i64,
     stamps: std::collections::HashMap<(String, String), String>,
     /// Core's own record as last written or read back (to write only on change).
@@ -77,6 +82,7 @@ pub struct Link {
     client: Option<AccountClient>,
     port: u16,
     synced: Mutex<Synced>,
+    cache_write: Mutex<()>,
     clock: Mutex<Option<StampClock>>,
     /// "full" or "helper" (see Config::role), and the addresses devices should use (empty: this machine's LAN address).
     role: String,
@@ -114,7 +120,7 @@ impl Link {
         if saved.tag.is_empty() { saved.tag = crypto::random_secret(6); } // 6 bytes → 8 base64url characters
         let clock = StampClock::new(&saved.tag);
         let link = Arc::new(Link { path, saved: Mutex::new(saved), status: Mutex::new(status), client, port,
-            synced: Mutex::new(Synced::default()), clock: Mutex::new(Some(clock)), role: role.to_string(), advertise, public_url: Mutex::new(String::new()), in_app: Default::default() });
+            synced: Mutex::new(Synced::default()), cache_write: Mutex::new(()), clock: Mutex::new(Some(clock)), role: role.to_string(), advertise, public_url: Mutex::new(String::new()), in_app: Default::default() });
         if fresh { link.save(); }
         link.load_synced();
         link
@@ -133,15 +139,24 @@ impl Link {
         s.playlists = map("pl");
         s.settings = map("st");
         s.positions = map("wp");
+        s.pending_positions = map("pendingWp");
         for r in v["shared"].as_array().into_iter().flatten() {
             if let (Some(c), Some(k)) = (r[0].as_str(), r[1].as_str()) { s.shared.insert((c.to_string(), k.to_string()), r[2].clone()); }
+        }
+        for r in v["pending"].as_array().into_iter().flatten() {
+            if let (Some(c), Some(k)) = (r[0].as_str(), r[1].as_str()) {
+                let val = if r[2].is_null() { None } else { Some(r[2].clone()) };
+                s.pending.insert((c.to_string(), k.to_string()), val);
+            }
         }
     }
 
     fn save_synced(&self) {
+        let _write = self.cache_write.lock().unwrap();
         let v = {
             let s = self.synced.lock().unwrap();
-            json!({ "pl": s.playlists, "st": s.settings, "wp": s.positions,
+            json!({ "pl": s.playlists, "st": s.settings, "wp": s.positions, "pendingWp": s.pending_positions,
+                "pending": s.pending.iter().map(|((c, k), v)| json!([c, k, v])).collect::<Vec<_>>(),
                 "shared": s.shared.iter().map(|((c, k), v)| json!([c, k, v])).collect::<Vec<_>>() })
         };
         let text = v.to_string();
@@ -200,6 +215,8 @@ impl Link {
         self.save();
         self.set_status(Status::SignedIn { email: signed.user.email.clone() });
         self.publish(client).map_err(|e| format!("signed in, but couldn't write core's record: {e}"))?;
+        // What was entered and watched while signed out seeds the account now (publish caught up first).
+        self.flush_pending();
         Ok(signed.user.email)
     }
 
@@ -226,7 +243,9 @@ impl Link {
         let result = client.sign_out(&token).map(|_| ()).map_err(|e| e.to_string());
         { let mut s = self.saved.lock().unwrap(); *s = Saved { access_secret: crypto::random_secret(24), tag: s.tag.clone(), ..Default::default() }; }
         self.save();
-        let _ = std::fs::remove_file(self.synced_path());
+        // Signing in is optional: playlists, settings and watch state stay as local records (and seed the
+        // account again if this core signs in later). The account's own copies are untouched.
+        self.demote_to_local();
         result
     }
 
@@ -271,15 +290,15 @@ impl Link {
                 continue;
             }
             match self.publish(client) {
-                Ok(()) => {}
+                Ok(()) => self.flush_pending(),
                 Err(e) if e.status == 401 => {
-                    // Signed out from a phone (removed from the device list): sign in again.
+                    // Signed out from a phone (removed from the device list): sign in again. Local records stay.
                     eprintln!("jasktv-core: signed out of the account; showing a new sign-in code");
                     let mut s = self.saved.lock().unwrap();
                     *s = Saved { access_secret: crypto::random_secret(24), tag: s.tag.clone(), ..Default::default() };
                     drop(s);
                     self.save();
-                    let _ = std::fs::remove_file(self.synced_path());
+                    self.demote_to_local();
                     continue;
                 }
                 Err(e) => eprintln!("jasktv-core: couldn't update its record in your account: {e}"),
@@ -401,7 +420,168 @@ impl Link {
     }
 
     /// A position a client just saved, kept at once (the account copy follows from [put_record]).
-    pub fn remember_position(&self, key: &str, value: serde_json::Value) { self.synced.lock().unwrap().positions.insert(key.to_string(), value); }
+    pub fn remember_position(&self, key: &str, value: serde_json::Value) {
+        {
+            let mut synced = self.synced.lock().unwrap();
+            synced.positions.insert(key.to_string(), value.clone());
+            synced.pending_positions.insert(key.to_string(), value);
+        }
+        self.save_synced();
+    }
+
+    fn retry_positions(&self) {
+        let pending = self.synced(|s| s.pending_positions.clone());
+        for (key, value) in pending {
+            if let Err(e) = self.put_record("wp", &key, value) {
+                eprintln!("jasktv-core: position still waiting to sync: {e}");
+                break;
+            }
+        }
+    }
+
+    fn has_account(&self) -> bool {
+        let s = self.saved.lock().unwrap();
+        s.token.is_some() && s.account_key.as_deref().is_some_and(|k| crypto::key_from_text(k).is_some())
+    }
+
+    /// Applies a record written while signed out, so it takes effect locally at once (the value itself is
+    /// queued in [Synced::pending] by the caller).
+    fn apply_local(synced: &mut Synced, coll: &str, key: &str, value: &Option<serde_json::Value>) {
+        match coll {
+            "pl" => match value { Some(v) => { synced.playlists.insert(key.into(), v.clone()); } None => { synced.playlists.remove(key); } },
+            "st" => match value { Some(v) => { synced.settings.insert(key.into(), v.clone()); } None => { synced.settings.remove(key); } },
+            "wp" => match value {
+                Some(v) => { synced.positions.insert(key.into(), v.clone()); synced.pending_positions.insert(key.into(), v.clone()); }
+                None => { synced.positions.remove(key); synced.pending_positions.remove(key); }
+            },
+            "fv" | "cw" | "cm" | "tv" => match value {
+                Some(v) => { synced.shared.insert((coll.into(), key.into()), v.clone()); }
+                None => { synced.shared.remove(&(coll.into(), key.into())); }
+            },
+            _ => {}
+        }
+    }
+
+    /// Forgets the account sign-in but keeps everything as local records: playlists, settings and watch
+    /// state stay usable signed out, and seed the account again if this core signs in later.
+    fn demote_to_local(&self) {
+        let mut synced = self.synced.lock().unwrap();
+        for (k, v) in synced.playlists.clone() { synced.pending.insert(("pl".into(), k), Some(v)); }
+        for (k, v) in synced.settings.clone() { synced.pending.insert(("st".into(), k), Some(v)); }
+        for (k, v) in synced.positions.clone() { synced.pending.insert(("wp".into(), k), Some(v)); }
+        for (k, v) in synced.pending_positions.clone() { synced.pending.entry(("wp".into(), k)).or_insert(Some(v)); }
+        for ((c, k), v) in synced.shared.clone() {
+            if matches!(c.as_str(), "fv" | "cw" | "cm" | "tv") { synced.pending.insert((c, k), Some(v)); }
+        }
+        synced.stamps.clear();
+        synced.seq = 0;
+        synced.commands.clear();
+        synced.core_record = None;
+        drop(synced);
+        self.save_synced();
+    }
+
+    /// Uploads what was written while signed out, once signed in. The account's records were caught up first
+    /// (publish does that): a seeded value only lands where the account has nothing there, or — positions and
+    /// Continue Watching cutoffs, which carry their own time — where the local one is newer. Losers are
+    /// dropped; the account copy has already been applied over them.
+    pub fn flush_pending(&self) {
+        if !self.has_account() { return; }
+        self.adopt_local_playlists();
+        let pending: Vec<((String, String), Option<serde_json::Value>)> =
+            self.synced(|s| s.pending.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
+        for ((coll, key), value) in pending {
+            let held = self.synced(|s| match coll.as_str() {
+                "pl" => s.playlists.get(&key).cloned(),
+                "st" => s.settings.get(&key).cloned(),
+                "wp" => s.positions.get(&key).cloned(),
+                _ => s.shared.get(&(coll.clone(), key.clone())).cloned(),
+            });
+            let loses = match (&value, &held) {
+                (Some(v), Some(h)) => match coll.as_str() {
+                    "wp" | "cw" => v["t"].as_i64().unwrap_or(0) <= h["t"].as_i64().unwrap_or(0),
+                    _ => v != h,
+                },
+                (Some(_), None) => false,
+                (None, Some(_)) => false,
+                (None, None) => true,
+            };
+            let result = if loses { Ok(()) } else { self.write_and_share(&coll, &key, value.clone(), |_| {}, true) };
+            match result {
+                Ok(()) => {
+                    self.synced.lock().unwrap().pending.remove(&(coll, key));
+                    self.save_synced();
+                }
+                Err(e) => { eprintln!("jasktv-core: local {coll} record still waiting to sync: {e}"); break; }
+            }
+        }
+        self.retry_positions();
+    }
+
+    /// A playlist entered while signed out that the account already has (it was added from a phone) adopts
+    /// the account's uid: pending records and local copies naming the local uid are rekeyed to it, so
+    /// positions and favourites keep pointing at the one playlist. Same identity rule as the app's adoption.
+    fn adopt_local_playlists(&self) {
+        let mut changed = false;
+        {
+            let mut synced = self.synced.lock().unwrap();
+            let text = |v: &serde_json::Value, k: &str| v.get(k).and_then(serde_json::Value::as_str).unwrap_or("").to_string();
+            let identity = |v: &serde_json::Value| (text(v, "kind"), text(v, "url").trim_end_matches('/').to_string(), text(v, "username"), text(v, "macAddress"));
+            let locals: Vec<String> = synced.pending.iter()
+                .filter(|((c, _), v)| c == "pl" && v.is_some()).map(|((_, k), _)| k.clone()).collect();
+            if locals.is_empty() { return; }
+            let accounts: Vec<(String, serde_json::Value)> = synced.playlists.iter()
+                .filter(|(uid, _)| !locals.contains(*uid)).map(|(k, v)| (k.clone(), v.clone())).collect();
+            for luid in &locals {
+                let Some(lval) = synced.playlists.get(luid).cloned() else { continue };
+                let Some((auid, _)) = accounts.iter().find(|(_, av)| identity(av) == identity(&lval)) else { continue };
+                // Pending records naming the local uid move to the account's.
+                let pend: Vec<((String, String), Option<serde_json::Value>)> =
+                    synced.pending.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                for ((coll, key), val) in pend {
+                    let Some(nk) = rekey_uid(&coll, &key, luid, auid) else { continue };
+                    synced.pending.remove(&(coll.clone(), key.clone()));
+                    let at = (coll.clone(), nk);
+                    let clash = synced.pending.get(&at);
+                    let take = match (&coll, clash, &val) {
+                        ("wp", Some(Some(old)), Some(v)) => v["t"].as_i64().unwrap_or(0) > old["t"].as_i64().unwrap_or(0),
+                        (_, None, _) => true,
+                        _ => false,
+                    };
+                    if take { synced.pending.insert(at, val); }
+                }
+                // Local copies in the maps move too (positions keep a newer value for the title).
+                let moves: Vec<(String, serde_json::Value)> = synced.positions.iter()
+                    .filter(|(k, _)| rekey_uid("wp", k, luid, auid).is_some()).map(|(k, v)| (k.clone(), v.clone())).collect();
+                for (k, v) in moves {
+                    let nk = rekey_uid("wp", &k, luid, auid).unwrap();
+                    synced.positions.remove(&k);
+                    match synced.positions.get(&nk) {
+                        Some(old) if old["t"].as_i64().unwrap_or(0) >= v["t"].as_i64().unwrap_or(0) => {}
+                        _ => { synced.positions.insert(nk, v); }
+                    }
+                }
+                let shared_moves: Vec<((String, String), serde_json::Value)> = synced.shared.iter()
+                    .filter(|((c, k), _)| rekey_uid(c, k, luid, auid).is_some())
+                    .map(|(k, v)| (k.clone(), v.clone())).collect();
+                for ((coll, k), v) in shared_moves {
+                    let nk = rekey_uid(&coll, &k, luid, auid).unwrap();
+                    synced.shared.remove(&(coll.clone(), k));
+                    synced.shared.entry((coll, nk)).or_insert(v);
+                }
+                let pending_moves: Vec<(String, serde_json::Value)> = synced.pending_positions.iter()
+                    .filter(|(k, _)| rekey_uid("wp", k, luid, auid).is_some()).map(|(k, v)| (k.clone(), v.clone())).collect();
+                for (k, v) in pending_moves {
+                    let nk = rekey_uid("wp", &k, luid, auid).unwrap();
+                    synced.pending_positions.remove(&k);
+                    synced.pending_positions.entry(nk).or_insert(v);
+                }
+                synced.playlists.remove(luid);
+                changed = true;
+            }
+        }
+        if changed { self.save_synced(); }
+    }
 
     /// Writes one record [coll]/[key] (a command's result). Err: not signed in or refused.
     pub fn put_record(&self, coll: &str, key: &str, value: serde_json::Value) -> Result<(), String> {
@@ -409,6 +589,28 @@ impl Link {
     }
 
     pub fn put_and_share(&self, coll: &str, key: &str, value: serde_json::Value, share: impl FnOnce(&records::WireRecord)) -> Result<(), String> {
+        self.write_and_share(coll, key, Some(value), share, false)
+    }
+
+    pub fn remove_and_share(&self, coll: &str, key: &str, share: impl FnOnce(&records::WireRecord)) -> Result<(), String> {
+        self.write_and_share(coll, key, None, share, false)
+    }
+
+    fn write_and_share(&self, coll: &str, key: &str, value: Option<serde_json::Value>, share: impl FnOnce(&records::WireRecord), seed: bool) -> Result<(), String> {
+        let mut share = Some(share);
+        if !self.has_account() {
+            // Signed out: the record is local — applied at once and queued to seed the account on sign-in
+            // (see flush_pending). No sealing or LAN sharing without the account key. Core-internal account
+            // records (leases, snapshots, commands) mean nothing locally and are dropped.
+            if matches!(coll, "pl" | "st" | "wp" | "fv" | "cw" | "cm" | "tv") {
+                let mut synced = self.synced.lock().unwrap();
+                Self::apply_local(&mut synced, coll, key, &value);
+                synced.pending.insert((coll.into(), key.into()), value);
+                drop(synced);
+                self.save_synced();
+            }
+            return Ok(());
+        }
         let client = self.client.as_ref().ok_or("no account server")?;
         let (token, k) = {
             let s = self.saved.lock().unwrap();
@@ -417,42 +619,66 @@ impl Link {
         };
         let clock_guard = self.clock.lock().unwrap();
         let clock = clock_guard.as_ref().ok_or("not signed in")?;
-        let held = self.synced.lock().unwrap().stamps.get(&(coll.to_string(), key.to_string())).cloned();
-        let mut stamp = clock.next();
+        let held = {
+            let synced = self.synced.lock().unwrap();
+            // Another local save may have superseded this worker before it acquired the account lock.
+            if coll == "wp" && synced.positions.get(key) != value.as_ref() { return Ok(()); }
+            synced.stamps.get(&(coll.to_string(), key.to_string())).cloned()
+        };
+        // Seeded writes (a joining device's local records) carry a stamp that loses to any real edit: the
+        // server answers with the winning record instead, which the stale handling below applies.
+        let mut stamp = if seed { clock.seed() } else { clock.next() };
         // A nearby device's clock can be ahead. Never spin waiting for its wall time.
-        while held.as_deref().is_some_and(|h| h >= stamp.as_str()) {
+        while !seed && held.as_deref().is_some_and(|h| h >= stamp.as_str()) {
             if self.in_app() && coll == "wp" { return Err("newer position already held".into()); }
             stamp = clock.next();
         }
-        let sealed = records::seal(&k, coll, key, &stamp, Some(value.clone()));
+        let sealed = records::seal(&k, coll, key, &stamp, value.clone());
         if self.in_app() && coll == "wp" {
             let mut synced = self.synced.lock().unwrap();
             let at = (coll.to_string(), key.to_string());
             if synced.stamps.get(&at).is_some_and(|h| h >= &stamp) { return Ok(()); }
             synced.stamps.insert(at, stamp.clone());
             drop(synced);
-            share(&sealed);
+            if let Some(share) = share.take() { share(&sealed); }
         }
         let result = client.records_put(&token, &[sealed.clone()]).map_err(|e| e.message)?;
         clock.observe_server(result.now);
         if let Some(r) = result.rejected.first() { return Err(r.reason.clone()); }
         let mut synced = self.synced.lock().unwrap();
         if result.accepted.iter().any(|a| a.id == sealed.id) {
+            if coll == "wp" && synced.pending_positions.get(key) == value.as_ref() {
+                synced.pending_positions.remove(key);
+            }
             // Taken: this is now the account's copy (catch-up skips what core wrote itself, by its stamp).
             // Nearby updates may already have advanced a position while the request was in flight.
-            if !self.in_app() || coll != "wp" { synced.stamps.insert((coll.to_string(), key.to_string()), stamp); }
-            if matches!(coll, "lease" | "snap" | "core" | "cm" | "tv") { synced.shared.insert((coll.to_string(), key.to_string()), value); }
+            if matches!(coll, "fv" | "cw") {
+                if let Some(r) = records::open(&k, &sealed) { Self::apply_client_record(&mut synced, r); }
+            } else {
+                if !self.in_app() || coll != "wp" { synced.stamps.insert((coll.to_string(), key.to_string()), stamp); }
+                if matches!(coll, "lease" | "snap" | "core" | "cm" | "tv") {
+                    if let Some(value) = value { synced.shared.insert((coll.to_string(), key.to_string()), value); }
+                }
+            }
         }
         // A newer copy at the server (another core wrote it at the same moment): that one is the account's.
         drop(synced);
+        if matches!(coll, "fv" | "cw") && result.accepted.iter().any(|a| a.id == sealed.id) {
+            if let Some(share) = share.take() { share(&sealed); }
+        }
         for w in &result.stale {
             if let Some(r) = records::open(&k, w) {
                 let mut synced = self.synced.lock().unwrap();
-                if r.coll == "wp" { Self::apply_client_record(&mut synced, r); continue; }
+                // Playlists and settings take the winning copy too: only inserting its stamp would make
+                // every later catch-up skip it (held == incoming) and strand the loser's value locally.
+                if matches!(r.coll.as_str(), "wp" | "fv" | "cw" | "pl" | "st") { Self::apply_client_record(&mut synced, r); continue; }
                 synced.stamps.insert((r.coll.clone(), r.key.clone()), r.stamp.clone());
-                if let (true, Some(v)) = (matches!(r.coll.as_str(), "lease" | "snap" | "core" | "cm" | "tv"), r.value) { synced.shared.insert((r.coll, r.key), v); }
+                if matches!(r.coll.as_str(), "lease" | "snap" | "core" | "cm" | "tv") {
+                    match r.value { Some(v) => { synced.shared.insert((r.coll, r.key), v); } None => { synced.shared.remove(&(r.coll.clone(), r.key.clone())); } }
+                }
             }
         }
+        if matches!(coll, "wp" | "fv" | "cw" | "pl" | "st") { self.save_synced(); }
         Ok(())
     }
 
@@ -541,7 +767,27 @@ impl Link {
     }
 
     fn apply_client_record(synced: &mut Synced, r: records::Record) {
-        let map = match r.coll.as_str() { "pl" => &mut synced.playlists, "st" => &mut synced.settings, "wp" => &mut synced.positions, _ => return };
+        if matches!(r.coll.as_str(), "fv" | "cw") {
+            let at = (r.coll, r.key);
+            if synced.stamps.get(&at).is_some_and(|held| held >= &r.stamp) { return; }
+            synced.stamps.insert(at.clone(), r.stamp);
+            match r.value { Some(v) => { synced.shared.insert(at, v); } None => { synced.shared.remove(&at); } }
+            return;
+        }
+        if r.coll == "wp" {
+            let at = (r.coll, r.key.clone());
+            if synced.stamps.get(&at).is_some_and(|held| held >= &r.stamp) { return; }
+            let incoming_time = r.value.as_ref().and_then(|v| v["t"].as_i64())
+                .or_else(|| r.stamp.get(..13).and_then(|s| s.parse::<i64>().ok())).unwrap_or(0);
+            let pending_is_newer = synced.pending_positions.get(&r.key)
+                .and_then(|v| v["t"].as_i64()).is_some_and(|t| t > incoming_time);
+            synced.stamps.insert(at, r.stamp);
+            if pending_is_newer { return; }
+            synced.pending_positions.remove(&r.key);
+            match r.value { Some(v) => { synced.positions.insert(r.key, v); } None => { synced.positions.remove(&r.key); } }
+            return;
+        }
+        let map = match r.coll.as_str() { "pl" => &mut synced.playlists, "st" => &mut synced.settings, _ => return };
         let at = (r.coll, r.key.clone());
         if synced.stamps.get(&at).is_some_and(|held| held >= &r.stamp) { return; }
         synced.stamps.insert(at, r.stamp);
@@ -553,7 +799,7 @@ impl Link {
         let (got, seq) = client.records_all(token, key, clock, since)?;
         let mut synced = self.synced.lock().unwrap();
         for r in got {
-            if matches!(r.coll.as_str(), "pl" | "st" | "wp") { Self::apply_client_record(&mut synced, r); continue; }
+            if matches!(r.coll.as_str(), "pl" | "st" | "wp" | "fv" | "cw") { Self::apply_client_record(&mut synced, r); continue; }
             let at = (r.coll.clone(), r.key.clone());
             if synced.stamps.get(&at).is_some_and(|held| held >= &r.stamp) { continue; }
             synced.stamps.insert(at, r.stamp.clone());
@@ -570,6 +816,26 @@ impl Link {
         }
         synced.seq = seq;
         Ok(())
+    }
+}
+
+/// A record key with playlist uid `from` replaced by `to`, or None if the key doesn't name that playlist.
+/// Keys: wp "<profile>|<movie|ep>|<uid>|<id>" (uid third), fv "<kind>|<uid>|<id>", cm "<uid>|<stream>".
+fn rekey_uid(coll: &str, key: &str, from: &str, to: &str) -> Option<String> {
+    match coll {
+        "wp" => {
+            let p: Vec<&str> = key.split('|').collect();
+            (p.len() >= 4 && p[2] == from).then(|| format!("{}|{}|{}|{}", p[0], p[1], to, p[3..].join("|")))
+        }
+        "fv" => {
+            let p: Vec<&str> = key.split('|').collect();
+            (p.len() == 3 && p[1] == from).then(|| format!("{}|{}|{}", p[0], to, p[2]))
+        }
+        "cm" => {
+            let (uid, rest) = key.split_once('|')?;
+            (uid == from).then(|| format!("{to}|{rest}"))
+        }
+        _ => None,
     }
 }
 

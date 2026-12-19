@@ -33,7 +33,7 @@ fn picture(name: &str) -> (u8, String) {
 fn rank_quality(q: i32) -> u8 { match q { q if q >= 400 => 4, q if q >= 300 => 3, q if q >= 200 => 2, q if q > 0 => 1, _ => 0 } }
 
 impl Api {
-    pub(super) fn sources(&self, core: &Core, ix: &Index, show: bool, tmdb: i64, at: Option<(i64, i64)>, torrents: bool) -> Value {
+    pub(super) fn sources(&self, core: &Core, ix: &Index, show: bool, tmdb: i64, at: Option<(i64, i64)>, torrents: bool, policy: SourcePolicy) -> Value {
         let positions = self.positions(core);
         let probes = self.probes.lock().unwrap().clone();
         let mut out: Vec<Value> = Vec::new();
@@ -62,12 +62,16 @@ impl Api {
         if !show {
             if let Some(copies) = ix.films.get(&tmdb) {
                 let mut cs: Vec<&FilmCopy> = copies.iter().collect();
-                cs.sort_by_key(|c| (version_label(&c.name, None).1, -c.quality, -c.added));
-                for c in cs.into_iter().take(24) {
+                cs.sort_by_key(|c| {
+                    let key = format!("movie|{}|{}", ix.logins[c.login].uid, c.stream);
+                    (policy.rank(&c.name, c.quality as i64, probes.get(&key)), -c.added)
+                });
+                for c in cs {
                     let l = &ix.logins[c.login];
                     let key = format!("movie|{}|{}", l.uid, c.stream);
                     let mut r = row(&key, "playlist", l.name.clone(), version_label(&c.name, quality_label(c.quality)).0, rank_quality(c.quality), None);
                     r["file"] = json!(c.name);
+                    r["quality"] = json!(c.quality);
                     r["container"] = json!(c.ext.to_uppercase());
                     r["added"] = json!(c.added);
                     out.push(r);
@@ -76,16 +80,35 @@ impl Api {
         } else if let Some((s, e)) = at {
             // Every playlist that has the show, best first (each a series of its own on the provider).
             let mut copies: Vec<&ShowCopy> = ix.shows.get(&tmdb).map(|c| c.iter().collect()).unwrap_or_default();
-            copies.sort_by_key(|c| (-c.quality, -c.added));
-            for c in copies.into_iter().take(4) {
-                let l = &ix.logins[c.login];
-                let name = ix.by_series.get(&(c.login, c.series.clone())).map(|(_, n, _)| n.clone()).unwrap_or_default();
-                for ep in self.provider_episodes(core, ix, c.login, &c.series, &positions) {
-                    if ep["season"].as_i64() != Some(s) || ep["episode"].as_i64() != Some(e) { continue; }
-                    let key = ep["mediaKey"].as_str().unwrap_or("").to_string();
-                    let mut r = row(&key, "playlist", l.name.clone(), version_label(&name, quality_label(c.quality)).0, rank_quality(c.quality), None);
-                    r["file"] = json!(name);
-                    out.push(r);
+            copies.sort_by_key(|c| {
+                let name = ix.by_series.get(&(c.login, c.series.clone())).map(|(_, n, _)| n.as_str()).unwrap_or("");
+                (policy.rank(name, c.quality as i64, None), -c.added)
+            });
+            for (batch_index, batch) in copies.chunks(4).enumerate() {
+                let versions = std::thread::scope(|scope| {
+                    let jobs: Vec<_> = batch.iter().map(|c| scope.spawn(|| {
+                        let episodes = if torrents || batch_index == 0 {
+                            self.provider_episodes(core, ix, c.login, &c.series, &positions)
+                        } else {
+                            self.provider_episodes_cached(core, ix, c.login, &c.series, &positions)
+                        };
+                        (*c, episodes)
+                    })).collect();
+                    jobs.into_iter().filter_map(|job| job.join().ok()).collect::<Vec<_>>()
+                });
+                for (c, episodes) in versions {
+                    let l = &ix.logins[c.login];
+                    let name = ix.by_series.get(&(c.login, c.series.clone())).map(|(_, n, _)| n.clone()).unwrap_or_default();
+                    for ep in episodes {
+                        if ep["season"].as_i64() != Some(s) || ep["episode"].as_i64() != Some(e) { continue; }
+                        let key = ep["mediaKey"].as_str().unwrap_or("");
+                        let mut r = row(key, "playlist", l.name.clone(), version_label(&name, quality_label(c.quality)).0, rank_quality(c.quality), None);
+                        r["file"] = json!(name);
+                        r["quality"] = json!(c.quality);
+                        if r["probe"].is_null() && ep["probe"].is_object() { r["probe"] = ep["probe"].clone(); }
+                        r["added"] = ep["added"].clone();
+                        out.push(r);
+                    }
                 }
             }
         }
@@ -93,7 +116,7 @@ impl Api {
         // The playlists' file sizes, with the torrents (a request to the provider each, together, kept).
         if torrents {
             let missing: Vec<String> = out.iter().filter(|r| r["origin"] == "playlist" && r["size"].is_null())
-                .filter_map(|r| r["key"].as_str().map(String::from)).filter(|k| !self.sizes.lock().unwrap().contains_key(k)).collect();
+                .filter_map(|r| r["key"].as_str().map(String::from)).filter(|k| !self.sizes.lock().unwrap().contains_key(k)).take(8).collect();
             // Four at a time: providers cap how many connections an account may hold.
             for batch in missing.chunks(4) {
                 std::thread::scope(|scope| for key in batch {
@@ -139,7 +162,19 @@ impl Api {
         let saving: Vec<Value> = core.library.as_ref().map(|l| l.list()["items"].as_array().cloned().unwrap_or_default()).unwrap_or_default()
             .into_iter().filter(|i| i["tmdb"].as_i64() == Some(tmdb) && i["state"] != "done"
                 && at.is_none_or(|(s, e)| i["season"].as_i64() == Some(s) && i["episode"].as_i64() == Some(e))).collect();
-        json!({ "sources": out, "torrents": searched, "saving": saving })
+        for r in &mut out {
+            let name = r["file"].as_str().unwrap_or("");
+            let hint = r["quality"].as_i64().unwrap_or(0);
+            let height = source_policy::resolution(name, hint, r.get("probe"));
+            r["resolution"] = json!(height);
+            r["verified"] = json!(r["probe"]["metadataOrigin"] != "provider" &&
+                (r["probe"]["width"].as_i64().is_some() || r["probe"]["height"].as_i64().is_some()));
+        }
+        let recommended = out.iter().filter(|r| r["origin"] != "torrent").min_by_key(|r| policy.rank_row(r))
+            .and_then(|r| r["key"].as_str()).map(str::to_owned);
+        for r in &mut out { r["recommended"] = json!(recommended.as_deref().is_some_and(|k| r["key"] == k)); }
+        out.sort_by_key(|r| (match r["origin"].as_str() { Some("server") => 0, Some("playlist") => 1, _ => 2 }, policy.rank_row(r)));
+        json!({ "sources": out, "torrents": searched, "saving": saving, "targetHeight": policy.height })
     }
 
     /// A file's size from a one-byte range request ("Content-Range: bytes 0-0/123456"), within 5 seconds.
