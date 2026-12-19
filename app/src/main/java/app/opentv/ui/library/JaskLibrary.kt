@@ -81,7 +81,7 @@ private enum class LibraryType(val label: String) {
 }
 
 private enum class ContinueSort(val label: String) { RECENT("Last watched"), NEW("New episodes first"), LEFT("Least time left") }
-private enum class WatchlistSort(val label: String) { TITLE("A–Z"), NEWEST("Newest"), RATING("Rating") }
+private enum class WatchlistSort(val label: String) { RECENT("Recently watched"), TITLE("A–Z"), NEWEST("Newest"), RATING("Rating") }
 private enum class OwnedSort(val label: String) { RECENT("Recently added"), TITLE("A–Z"), YEAR("Year") }
 
 @Composable
@@ -179,7 +179,7 @@ internal fun JaskLibraryContent(
     var resumeType by rememberSaveable { mutableStateOf(LibraryType.ALL) }
     var resumeSort by rememberSaveable { mutableStateOf(ContinueSort.RECENT) }
     var watchType by rememberSaveable { mutableStateOf(LibraryType.ALL) }
-    var watchSort by rememberSaveable { mutableStateOf(WatchlistSort.TITLE) }
+    var watchSort by rememberSaveable { mutableStateOf(WatchlistSort.RECENT) }
     var ownedType by rememberSaveable { mutableStateOf(LibraryType.ALL) }
     var ownedSort by rememberSaveable { mutableStateOf(OwnedSort.RECENT) }
     var history by rememberSaveable { mutableStateOf(false) }
@@ -201,6 +201,7 @@ internal fun JaskLibraryContent(
     val saved = remember(watchlist, needle, watchType, watchSort) {
         val entries = watchlist.filter { watchType.allows(it.movie != null) && matches(it.title) }
         when (watchSort) {
+            WatchlistSort.RECENT -> entries.sortedWith(compareByDescending<LibraryViewModel.WatchItem> { it.activity?.updatedAt ?: 0L }.thenBy { it.title.lowercase() })
             WatchlistSort.TITLE -> entries.sortedBy { it.title.lowercase() }
             WatchlistSort.NEWEST -> entries.sortedWith(compareByDescending<LibraryViewModel.WatchItem> { it.year ?: Int.MIN_VALUE }
                 .thenBy { it.title.lowercase() })
@@ -276,10 +277,27 @@ internal fun JaskLibraryContent(
                 }
                 LibraryShelf(title, saved, { it.key }, if (layout == LayoutClass.TABLET) 106.dp else 92.dp,
                     options, entryShelf = resume.isEmpty()) { entry ->
-                    JaskPosterCard(entry.title, entry.poster, entry.facts, subtitle = entry.year?.toString().orEmpty(),
-                        focusKey = "watchlist:${entry.key}") {
-                        entry.movie?.let(onOpenMovie)
-                        entry.series?.let(onOpenSeries)
+                    val viewing = entry.activity
+                    Column {
+                        JaskPosterCard(entry.title, entry.poster, entry.facts, subtitle = viewing?.episodeCode ?: entry.year?.toString().orEmpty(),
+                            focusKey = "watchlist:${entry.key}") {
+                            entry.movie?.let(onOpenMovie)
+                            entry.series?.let(onOpenSeries)
+                        }
+                        if (viewing != null && !viewing.completed && viewing.progress > 0f) {
+                            Box(Modifier.fillMaxWidth().height(3.dp).background(Color.White.copy(alpha = .24f))) {
+                                Box(Modifier.fillMaxHeight().fillMaxWidth(viewing.progress.coerceIn(0f, 1f)).background(Color.White))
+                            }
+                        }
+                        val status = when {
+                            viewing == null -> "Not started"
+                            viewing.completed -> if (entry.movie != null) "Watched" else "Caught up"
+                            viewing.upNext -> "Up next"
+                            viewing.remainingMinutes != null -> "${viewing.remainingMinutes}m left"
+                            else -> "In progress"
+                        }
+                        Text(status, color = Color(0xFFD8D8D8), style = MaterialTheme.typography.labelSmall,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }
             }

@@ -88,6 +88,18 @@ object ServerMediaLibrary {
     private val refreshMutex = Mutex()
     private val _files = MutableStateFlow<List<File>>(emptyList())
     val files: StateFlow<List<File>> = _files.asStateFlow()
+    private val _savedTitles = MutableStateFlow<Set<String>>(emptySet())
+    val savedTitles: StateFlow<Set<String>> = _savedTitles.asStateFlow()
+
+    fun isSavedTitleKey(key: String): Boolean =
+        Regex("(movie|show)\\|tmdb\\|[1-9][0-9]*").matches(key)
+
+    @Synchronized fun setSavedTitle(key: String, saved: Boolean) {
+        if (!isSavedTitleKey(key)) return
+        val updated = if (saved) _savedTitles.value + key else _savedTitles.value - key
+        _savedTitles.value = updated
+        prefs?.edit()?.putStringSet("watchlist", updated)?.apply()
+    }
     @Volatile private var prefs: android.content.SharedPreferences? = null
     @Volatile private var lastFetch = 0L
 
@@ -95,6 +107,7 @@ object ServerMediaLibrary {
         if (prefs != null) return
         val p = context.applicationContext.getSharedPreferences("jask_server_media", Context.MODE_PRIVATE)
         prefs = p
+        _savedTitles.value = p.getStringSet("watchlist", emptySet()).orEmpty().toSet()
         p.getString("files", null)?.let { cached ->
             _files.value = runCatching { json.decodeFromString<Listing>(cached).files }.getOrDefault(emptyList())
         }
@@ -186,6 +199,7 @@ object ServerMediaLibrary {
         name = title.title + (title.year?.let { " ($it)" } ?: ""), categoryId = null, posterUrl = title.poster,
         rating = null, year = title.year, plot = title.overview, durationSeconds = null, containerExtension = null,
         streamUrl = playUrl(file).orEmpty(), backdropUrl = title.backdrop, tmdbId = title.tmdbId?.toString(),
+        favourite = "movie|tmdb|${title.tmdbId}" in savedTitles.value,
     )
 
     private fun asSeries(title: Title, file: File): Series = Series(
@@ -193,6 +207,7 @@ object ServerMediaLibrary {
         name = title.title + (title.year?.let { " ($it)" } ?: ""), categoryId = null, posterUrl = title.poster,
         rating = null, year = title.year, plot = title.overview, addedMillis = title.added,
         backdropUrl = title.backdrop, tmdbId = title.tmdbId?.toString(),
+        favourite = "show|tmdb|${title.tmdbId}" in savedTitles.value,
     )
 
     private fun asEpisode(file: File, tmdbId: Long): Episode = Episode(

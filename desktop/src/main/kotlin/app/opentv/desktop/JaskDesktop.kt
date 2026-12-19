@@ -104,6 +104,7 @@ fun JaskDesktopApp(onPlay: (Playing) -> Unit, start: Destination = Destination.M
     // Keep watching, in the sidebar: re-read whenever the player closes or your server's titles arrive.
     LaunchedEffect(PlaybackEnded.count, HomeCache.owned) {
         runCatching { Api.watching() }.onSuccess { HomeCache.watching = it }
+        Api.watchlist()?.let { HomeCache.watchlist = it }
     }
     val watching = HomeCache.watching
     val searchFocus = remember { FocusRequester() }
@@ -138,7 +139,7 @@ fun JaskDesktopApp(onPlay: (Playing) -> Unit, start: Destination = Destination.M
                 }
             }
             DesktopSidebar(destination, ::select, query, { query = it; if (it.isNotEmpty()) open = null }, searchFocus,
-                watching, onResume = { w -> w.play?.let(onPlay) ?: run { query = ""; open = w.title } },
+                watching, onResume = { w -> if (w.title.tmdbId == null && w.play != null) onPlay(w.play) else { query = ""; open = w.title } },
                 Modifier.padding(start = SidebarGap, top = SidebarGap, bottom = SidebarGap))
             if (title != null) Box(Modifier.padding(start = PageStart + 20.dp, top = 20.dp)) {
                 TooltipArea("Back (Esc)") { GlassCircle(Icons.AutoMirrored.Filled.ArrowBack, "Back", onClick = { open = null }) }
@@ -286,6 +287,7 @@ object HomeCache {
     var owned by mutableStateOf<List<Pair<Title, Long>>?>(null)
     val logos = mutableStateMapOf<String, String>()
     var watching by mutableStateOf<List<Watching>>(emptyList())
+    var watchlist by mutableStateOf<List<Title>>(emptyList())
 
     suspend fun refresh(key: String): Result<Home> =
         runCatching { if (key == "shows") DesktopCatalogue.shows() else DesktopCatalogue.movies() }.onSuccess { if (homes[key] != it) homes[key] = it }
@@ -302,7 +304,7 @@ object HomeCache {
 
 /** Something you stopped part way through: what it is, where you are, and how to pick it up (null: open its page). */
 data class Watching(val key: String, val title: Title, val name: String, val detail: String?, val art: String?, val progress: Float,
-    val left: String?, val play: Playing?)
+    val left: String?, val play: Playing?, val upNext: Boolean = false)
 
 /** Library, as on the phone: Continue watching as a row, then your own media from the jaskTV server as a poster grid. */
 @Composable
@@ -310,7 +312,7 @@ private fun LibraryScreen(onOpen: (Title) -> Unit) {
     LaunchedEffect(Unit) { HomeCache.refreshOwned() }
     val ownedAdded = HomeCache.owned
     val list = remember(HomeCache.watching) { HomeCache.watching.map { w ->
-        w.title.copy(key = "lib-" + w.key, title = listOfNotNull(w.name, w.detail).joinToString("  ·  "), backdrop = w.art ?: w.title.backdrop) to w.progress
+        w.title.copy(key = "lib-" + w.key, title = listOfNotNull(w.name, "Up next".takeIf { w.upNext }, w.detail).joinToString("  ·  "), backdrop = w.art ?: w.title.backdrop) to w.progress
     } }
     var sort by remember { mutableStateOf(SharedSort.ADDED) }
     var type by remember { mutableStateOf(OwnType.ALL) }
@@ -338,6 +340,10 @@ private fun LibraryScreen(onOpen: (Title) -> Unit) {
                 }
             }
         }
+        if (HomeCache.watchlist.isNotEmpty()) {
+            item(span = { GridItemSpan(maxLineSpan) }) { SectionTitle("Watchlist") }
+            items(HomeCache.watchlist, key = { "saved-${it.key}" }) { t -> PosterCard(t) { onOpen(t) } }
+        }
         item(span = { GridItemSpan(maxLineSpan) }) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
                 SectionTitle("Your library")
@@ -361,15 +367,16 @@ private fun LibraryScreen(onOpen: (Title) -> Unit) {
 /** An episode (yours or a provider's), with the ones after it as up next. */
 internal fun episodePlaying(t: Title, episodes: List<Episode>, index: Int): Playing {
     fun of(e: Episode) = Playing(e.url, e.name?.takeUnless { Regex("(?i)^(episode|ep\\.?)\\s*\\d+$").matches(it.trim()) }
-        ?.let { "${e.label} · $it" } ?: e.label, e.mediaKey, subtitle = t.title, intro = e.intro, credits = e.credits, start = e.position?.p)
+        ?.let { "${e.label} · $it" } ?: e.label, e.mediaKey, subtitle = t.title, intro = e.intro, credits = e.credits, start = e.position?.takeUnless { it.finished }?.p)
     return of(episodes[index]).copy(next = episodes.drop(index + 1).map(::of))
 }
 
 /** The episode to carry on with: the one you're part way through, or the one after the last you finished, else the first. */
 internal fun nextUp(episodes: List<Episode>): Int {
-    val last = episodes.indexOfLast { (it.position?.p ?: 0) > 0 }
-    if (last < 0) return 0
-    return if (episodes[last].position!!.finished) (last + 1).coerceAtMost(episodes.lastIndex) else last
+    val last = episodes.indices.filter { episodes[it].position?.meaningful == true }
+        .maxByOrNull { episodes[it].position?.t ?: 0 } ?: return 0
+    return if (episodes[last].position!!.finished)
+        (last + 1 until episodes.size).firstOrNull { episodes[it].position?.finished != true } ?: last else last
 }
 
 /** Bumped when the player closes, so pages under it re-read saved positions. */
@@ -424,7 +431,10 @@ private fun MediaPage(t: Title, onPlay: (Playing) -> Unit, onOpen: (Title) -> Un
                         val eps = if (t.isShow) own.ifEmpty { episodes } else emptyList()
                         val film = if (!t.isShow) own.firstOrNull() ?: copies.firstOrNull() else null
                         val resumable = { e: Episode -> (e.position?.p ?: 0) > 5_000 && e.position?.finished != true }
+                        val continuation = page?.continuation
+                        val resume = continuation?.play
                         val choice: Pair<String, Playing>? = when {
+                            continuation != null && resume != null -> listOfNotNull(if (continuation.upNext) "Play" else "Resume", continuation.detail).joinToString(" ") to resume
                             eps.isNotEmpty() -> nextUp(eps).let { i -> "${if (resumable(eps[i])) "Resume" else "Play"} ${eps[i].label}" to episodePlaying(t, eps, i) }
                             film != null -> (if (resumable(film)) "Resume" else "Watch now") to
                                 Playing(film.url, t.title, film.mediaKey, intro = film.intro, credits = film.credits, start = film.position?.p)
@@ -432,6 +442,12 @@ private fun MediaPage(t: Title, onPlay: (Playing) -> Unit, onOpen: (Title) -> Un
                         }
                         if (choice != null) PillButton(choice.first, Icons.Default.PlayArrow, primary = true) { onPlay(choice.second) }
                         else Text("Not in your library or on your server", color = Dim, fontSize = 14.sp, modifier = Modifier.padding(vertical = 12.dp))
+                        if (t.tmdbId != null) {
+                            val saved = HomeCache.watchlist.any { it.tmdbId == t.tmdbId && it.isShow == t.isShow }
+                            PillButton(if (saved) "On Watchlist" else "Watchlist", Icons.Default.Bookmarks, primary = false) {
+                                scope.launch { Api.setWatchlist(t, !saved)?.let { HomeCache.watchlist = it } }
+                            }
+                        }
                     }
                 }
             }

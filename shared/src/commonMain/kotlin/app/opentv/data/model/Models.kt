@@ -381,6 +381,11 @@ data class PlaybackPosition(
     /** Treat the last 5% as "finished" so we do not resume two seconds before the credits. */
     val isFinished: Boolean
         get() = durationMillis > 0 && positionMillis.toDouble() / durationMillis > 0.95
+
+    /** Same Keep watching threshold as jaskTV Core, including explicit marks as watched. */
+    val hasMeaningfulProgress: Boolean
+        get() = isFinished || positionMillis >= if (durationMillis > 0)
+            (durationMillis / 10).coerceIn(30_000L, 120_000L) else 120_000L
 }
 
 /** A local viewing profile — just a name. No account, no password; it lives on this device. */

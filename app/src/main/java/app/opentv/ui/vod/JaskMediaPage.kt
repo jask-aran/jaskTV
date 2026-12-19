@@ -675,12 +675,12 @@ internal fun cleanEpisodeTitle(raw: String, number: Int): String {
 internal fun nextEpisode(ordered: List<Episode>, positions: List<PlaybackPosition>): Pair<Episode, PlaybackPosition?>? {
     if (ordered.isEmpty()) return null
     val byKey = positions.associateBy { it.mediaKey }
-    val latest = positions.maxByOrNull { it.updatedAtMillis } ?: return ordered.first() to null
+    val latest = positions.filter { it.hasMeaningfulProgress }.maxByOrNull { it.updatedAtMillis } ?: return ordered.first() to null
     val index = ordered.indexOfFirst { "ep:${it.id}" == latest.mediaKey }
     if (index < 0) return ordered.first() to null
     if (!latest.isFinished) return ordered[index] to latest
-    val next = ordered.getOrNull(index + 1) ?: return ordered[index] to latest
-    return next to byKey["ep:${next.id}"]
+    val next = ordered.drop(index + 1).firstOrNull { byKey["ep:${it.id}"]?.isFinished != true } ?: return ordered[index] to null
+    return next to byKey["ep:${next.id}"]?.takeIf { it.hasMeaningfulProgress }
 }
 
 /**

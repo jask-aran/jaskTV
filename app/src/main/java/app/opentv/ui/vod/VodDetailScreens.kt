@@ -159,7 +159,9 @@ fun MovieDetailScreen(
         versions = fromTmdb.ifEmpty { viewModel.canonicalVersions(movieId) }
         versionNames = versions.associate { it.id to viewModel.rawMovieName(it.id) }
         // Open on the version you were watching; otherwise an English one when the one asked for is another language.
-        val watching = versions.firstOrNull { viewModel.resumePosition("movie:${it.id}")?.let { p -> !p.isFinished } == true }
+        val watching = versions.mapNotNull { v -> viewModel.resumePosition("movie:${v.id}")
+            ?.takeIf { it.hasMeaningfulProgress }?.let { v to it } }
+            .maxByOrNull { it.second.updatedAtMillis }?.takeUnless { it.second.isFinished }?.first
         val loaded = when {
             asked == null -> null
             asked.sourceId == 0L && versions.isNotEmpty() -> viewModel.defaultMovieVersion(versions)?.copy(id = asked.id) ?: asked
@@ -168,13 +170,13 @@ fun MovieDetailScreen(
             else -> versions.minByOrNull { englishFirst(versionNames[it.id].orEmpty()) }
                 ?.takeIf { englishFirst(versionNames[it.id].orEmpty()) < 2 }?.let { viewModel.movieDetail(it.id) } ?: asked
         }
-        movie = loaded
+        movie = loaded?.copy(favourite = viewModel.movieWatchlisted(loaded))
         if (loaded != null) {
             resumeExists = viewModel.resumePosition("movie:${loaded.id}")?.let { !it.isFinished } == true
             // Wide jaskTV pages show "More like this" for every movie; the phone page doesn't show it.
             moreLike = if (versions.isEmpty() || wideLayout) viewModel.moreLikeThis(loaded)
                 .filter { it.displayTitle != loaded.displayTitle }.distinctBy { it.displayTitle to it.year } else emptyList()
-            DetailMemory.movies[movieId] = DetailMemory.MovieKept(loaded, versions, versionNames, moreLike, resumeExists)
+            DetailMemory.movies[movieId] = DetailMemory.MovieKept(movie ?: loaded, versions, versionNames, moreLike, resumeExists)
         }
     }
 
@@ -235,7 +237,7 @@ fun MovieDetailScreen(
             val version = pool[index]
             selectedOwnedId = null
             choseVersion = true
-            movie = version.copy(id = m.id)
+            movie = version.copy(id = m.id, favourite = m.favourite)
             scope.launch { resumeExists = viewModel.resumePosition("movie:${version.id}")?.let { !it.isFinished } == true }
             Unit
         }
@@ -458,21 +460,23 @@ fun SeriesDetailScreen(
         val rawName = asked?.let { a -> all.firstOrNull { it.id == a.id }?.name ?: a.name }.orEmpty()
         // Where you're up to wins: the version opened if you've watched it, else any version you've watched; only
         // then English over a version tagged as another language.
-        suspend fun watched(v: Series) = runCatching { viewModel.seriesPositions(v).first().isNotEmpty() }.getOrDefault(false)
+        val recentlyWatched = all.mapNotNull { v ->
+            runCatching { viewModel.seriesPositions(v).first().filter { it.hasMeaningfulProgress }.maxOfOrNull { it.updatedAtMillis } }
+                .getOrNull()?.let { v to it }
+        }.maxByOrNull { it.second }?.first
         val loaded = when {
             asked == null -> null
             ServerMediaLibrary.isLibrarySeries(asked) -> asked
-            watched(asked) -> asked
-            else -> all.firstOrNull { it.id != asked.id && watched(it) }?.let { viewModel.withCanonicalShow(it) }
+            else -> recentlyWatched?.let { viewModel.withCanonicalShow(it) }
                 ?: if (englishFirst(rawName) == 2) all.filter { englishFirst(it.name) < 2 }.minByOrNull { englishFirst(it.name) }
                     ?.let { viewModel.withCanonicalShow(it) } ?: asked else asked
         }
-        series = loaded
+        series = loaded?.copy(favourite = viewModel.seriesWatchlisted(loaded))
         if (loaded != null) {
             viewModel.loadEpisodes(loaded)
             versions = all
             moreLike = viewModel.moreLikeThisSeries(loaded)
-            DetailMemory.shows[seriesId] = DetailMemory.ShowKept(loaded, all, moreLike)
+            DetailMemory.shows[seriesId] = DetailMemory.ShowKept(series ?: loaded, all, moreLike)
         }
     }
 
@@ -734,7 +738,7 @@ fun SeriesDetailScreen(
                     provider = pool.sortedWith(compareBy({ it.id != s.id }, { englishFirst(it.name) })).map { v ->
                         val (label, detail) = versionLines(v.name, "", providerName(v))
                         SourceRow(label, detail, recommended = if (v.id == s.id) "Showing these episodes" else null,
-                        play = { downloadScope.launch { series = viewModel.withCanonicalShow(v) }; viewModel.loadEpisodes(v); sourceSheet = false; true }) },
+                        play = { downloadScope.launch { series = viewModel.withCanonicalShow(v).copy(favourite = s.favourite) }; viewModel.loadEpisodes(v); sourceSheet = false; true }) },
                     torrentRoute = torrentRoute,
                     torrents = if (target == null) emptyList() else found?.map { torrentRow(it, target, best) })
             }

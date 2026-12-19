@@ -16,8 +16,9 @@ import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 
 /** A saved place in a file, in ms. */
-data class Position(val p: Long, val d: Long) {
+data class Position(val p: Long, val d: Long, val t: Long = 0) {
     val finished get() = d > 0 && p.toDouble() / d > .95
+    val meaningful get() = finished || p >= if (d > 0) (d / 10).coerceIn(30_000L, 120_000L) else 120_000L
     val progress get() = if (d > 0) (p.toFloat() / d).coerceIn(0f, 1f) else 0f
 }
 
@@ -26,7 +27,7 @@ data class Episode(val season: Int, val episode: Int, val label: String, val nam
     val url: String, val mediaKey: String, val position: Position?, val intro: Skip?, val credits: Skip?)
 
 /** /api/title: what can be played of a title, with where you are in each. */
-data class TitlePage(val own: List<Episode>, val copies: List<Episode>, val episodes: List<Episode>)
+data class TitlePage(val own: List<Episode>, val copies: List<Episode>, val episodes: List<Episode>, val continuation: Watching? = null)
 
 /**
  * The jaskTV server's client API (/api): the same homes, Keep watching, library, search and title pages the Rune and
@@ -65,7 +66,7 @@ object Api {
         tmdbId = o.long("tmdb")?.toInt(), genres = (o["genres"] as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.content }.orEmpty(),
     )
 
-    private fun position(v: JsonElement?) = (v as? JsonObject)?.let { Position(it.long("p") ?: 0, it.long("d") ?: 0) }
+    private fun position(v: JsonElement?) = (v as? JsonObject)?.let { Position(it.long("p") ?: 0, it.long("d") ?: 0, it.long("t") ?: 0) }
 
     private fun episode(o: JsonObject) = Episode(o.long("season")?.toInt() ?: 0, o.long("episode")?.toInt() ?: 0, o.str("label") ?: "",
         o.str("name"), o.str("overview"), o.str("still"), abs(o.str("url") ?: ""), o.str("mediaKey") ?: "", position(o["position"]),
@@ -87,12 +88,28 @@ object Api {
         get("/api/search?q=" + URLEncoder.encode(q, "UTF-8")).objects().map(::card)
     }
 
-    /** Keep watching: what you're part way through on any device signed in to the account, newest first. */
+    private fun watchingRow(w: JsonObject) = Watching(w.str("key") ?: "", card(w["card"] as? JsonObject ?: JsonObject(emptyMap())),
+        w.str("name") ?: "", w.str("detail"), w.str("art"), w.dbl("progress")?.toFloat() ?: 0f, w.str("left"),
+        playing(w["play"] as? JsonObject), w.bool("up_next"))
+
     suspend fun watching(): List<Watching> = withContext(Dispatchers.IO) {
-        get("/api/watching").objects().map { w ->
-            Watching(w.str("key") ?: "", card(w["card"] as? JsonObject ?: JsonObject(emptyMap())), w.str("name") ?: "", w.str("detail"), w.str("art"),
-                w.dbl("progress")?.toFloat() ?: 0f, w.str("left"), playing(w["play"] as? JsonObject))
-        }
+        get("/api/watching").objects().map(::watchingRow)
+    }
+
+    suspend fun watchlist(): List<Title>? = withContext(Dispatchers.IO) {
+        (get("/api/library") as? JsonObject)?.get("watchlist")?.objects()?.map(::card)
+    }
+
+    suspend fun setWatchlist(t: Title, saved: Boolean): List<Title>? = withContext(Dispatchers.IO) {
+        val id = t.tmdbId ?: return@withContext null
+        val body = buildJsonObject { put("tmdb", id); put("show", t.isShow); put("saved", saved) }
+        runCatching {
+            http.newCall(Request.Builder().url(ServerMedia.BASE + "/api/watchlist")
+                .post(body.toString().toRequestBody("text/plain".toMediaType())).build()).execute().use { r ->
+                if (!r.isSuccessful) null else (Json.parseToJsonElement(r.body!!.string()) as? JsonObject)
+                    ?.get("watchlist")?.objects()?.map(::card)
+            }
+        }.getOrNull()
     }
 
     suspend fun page(t: Title): TitlePage? = withContext(Dispatchers.IO) {
@@ -101,7 +118,7 @@ object Api {
         TitlePage(o["own"].objects().map(::episode),
             o["copies"].objects().map { c -> Episode(0, 0, c.str("label") ?: "", null, null, null, abs(c.str("url") ?: ""), c.str("mediaKey") ?: "",
                 position(c["position"]), null, null) },
-            o["episodes"].objects().map(::episode))
+            o["episodes"].objects().map(::episode), (o["continuation"] as? JsonObject)?.let(::watchingRow))
     }
 
     /** Saves where you are, to the account (provider titles) or the server (your own files). */

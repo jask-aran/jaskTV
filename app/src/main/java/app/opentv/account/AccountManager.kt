@@ -407,6 +407,8 @@ class AccountManager private constructor(private val context: Context) {
             }
             launch { prefs.changes().drop(1).collect { mark(setOf("st")) } }
             launch { settings.recentChannels.drop(1).collect { mark(setOf("rc")) } }
+            launch { ServerMediaLibrary.savedTitles.drop(1).collect { mark(setOf("fv")) } }
+            launch { ContinueWatchingDismissals.cutoffs.drop(1).collect { mark(setOf("cw")) } }
             launch { retry.receiveAsFlow().debounce(5_000).collect { runCatching { engine?.retryPending() } } }
             // The pusher: settings, favourites and the rest go up a second after they stop changing. Resume points save
             // every 15 s while playing: they reach nearby devices at once, the server when playback stops (or once a minute).

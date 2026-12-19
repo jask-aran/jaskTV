@@ -1,5 +1,8 @@
 package app.opentv.account.sync
 
+import app.opentv.account.ServerMediaLibrary
+import app.opentv.account.ContinueWatchingDismissals
+
 import app.opentv.account.AccountPrefs
 import app.opentv.account.SyncedSource
 import app.opentv.core.AppSettings
@@ -27,6 +30,7 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.long
+import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import java.security.SecureRandom
 
@@ -240,6 +244,7 @@ class AppCollections(
             val out = HashMap<String, JsonElement>()
             db.movies().favouriteKeys().forEach { r -> sourceUid(r.sourceId)?.let { out["movie|$it|${r.providerId}"] = JsonPrimitive(true) } }
             db.series().favouriteKeys().forEach { r -> sourceUid(r.sourceId)?.let { out["show|$it|${r.providerId}"] = JsonPrimitive(true) } }
+            ServerMediaLibrary.savedTitles.value.forEach { out[it] = JsonPrimitive(true) }
             return out
         }
         private suspend fun find(key: String): Pair<String, Pair<Long, Boolean>>? {
@@ -252,12 +257,38 @@ class AppCollections(
             }
         }
         override suspend fun apply(key: String, value: JsonElement?): Boolean {
+            if (ServerMediaLibrary.isSavedTitleKey(key)) {
+                ServerMediaLibrary.setSavedTitle(key, value != null)
+                return true
+            }
             val (kind, row) = find(key) ?: return value == null
             val want = value != null
             if (row.second != want) if (kind == "movie") db.movies().setFavourite(row.first, want) else db.series().setFavourite(row.first, want)
             return true
         }
-        override suspend fun removedHere(key: String) = find(key)?.second?.second == false
+        override suspend fun removedHere(key: String) = if (ServerMediaLibrary.isSavedTitleKey(key))
+            key !in ServerMediaLibrary.savedTitles.value else find(key)?.second?.second == false
+    }
+
+    /** Continue watching dismissal, per profile and canonical title. A later playback timestamp clears its effect. */
+    val continueDismissals = object : SyncCollection {
+        override val name = "cw"
+        override suspend fun snapshot(): Map<String, JsonElement> =
+            ContinueWatchingDismissals.cutoffs.value.mapNotNull { (key, at) ->
+                val (local, identity) = split(key, 2) ?: return@mapNotNull null
+                if (!identity.matches(Regex("(movie|show)\\|tmdb\\|[1-9][0-9]*"))) return@mapNotNull null
+                val profile = local.toLongOrNull()?.let(::profileUid) ?: return@mapNotNull null
+                "$profile|$identity" to (obj("t" to at) as JsonElement)
+            }.toMap()
+        override suspend fun apply(key: String, value: JsonElement?): Boolean {
+            if (value == null) return true
+            val (uid, identity) = split(key, 2) ?: return false
+            val profile = profileId(uid) ?: return false
+            val at = value.o["t"]?.jsonPrimitive?.longOrNull ?: return false
+            ContinueWatchingDismissals.dismiss(profile, identity, at)
+            return true
+        }
+        override suspend fun removedHere(key: String) = false
     }
 
     /** Collections (name, profile). Key: collection uid. */
@@ -429,6 +460,6 @@ class AppCollections(
         override suspend fun removedHere(key: String) = false
     }
 
-    fun all(): List<SyncCollection> = listOf(sharedRecords("lease"), sharedRecords("snap"), playlists, profiles, settingsColl, collections, positions, channelMarks, favourites,
+    fun all(): List<SyncCollection> = listOf(sharedRecords("lease"), sharedRecords("snap"), playlists, profiles, settingsColl, collections, positions, channelMarks, favourites, continueDismissals,
         collectionEntries, myTv, recentChannels, guide, coreRecords)
 }

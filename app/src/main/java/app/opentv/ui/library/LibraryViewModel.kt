@@ -4,6 +4,7 @@ import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import app.opentv.account.ServerMediaLibrary
+import app.opentv.account.ContinueWatchingDismissals
 import app.opentv.catalogue.CanonicalMovie
 import app.opentv.catalogue.CanonicalShow
 import app.opentv.catalogue.identityEvidence
@@ -62,35 +63,53 @@ class LibraryViewModel(app: Application) : AndroidViewModel(app) {
         val updatedAt: Long,
         /** Poster badges, the same marks as the Movies/Shows grids. */
         val facts: app.opentv.ui.vod.PosterFacts = app.opentv.ui.vod.PosterFacts(),
+        val titleIdentity: String = "",
+        val completed: Boolean = false,
     ) {
         val isMovie get() = movieId != null
         /** Search text: title and episode. */
         val searchText get() = listOfNotNull(title, episodeName).joinToString(" ")
     }
 
-    data class LibraryActivity(val continueWatching: List<Activity> = emptyList(), val watched: List<Activity> = emptyList())
+    data class LibraryActivity(val continueWatching: List<Activity> = emptyList(), val watched: List<Activity> = emptyList(), val latest: List<Activity> = emptyList())
 
     data class WatchItem(val key: String, val movie: Movie?, val series: Series?, val title: String, val poster: String?,
         val year: Int?, val rating: Double?, val language: String?, val overview: String?, val chips: List<String>,
-        val facts: app.opentv.ui.vod.PosterFacts = app.opentv.ui.vod.PosterFacts())
+        val facts: app.opentv.ui.vod.PosterFacts = app.opentv.ui.vod.PosterFacts(),
+        val activity: Activity? = null) {
+        val identity: String get() = when {
+            key.startsWith("tmdb:") -> "movie|tmdb|${key.removePrefix("tmdb:")}"
+            key.startsWith("tv:") -> "show|tmdb|${key.removePrefix("tv:")}"
+            else -> "local:$key"
+        }
+    }
 
     val activity: StateFlow<LibraryActivity> = profile
         .flatMapLatest { pid ->
             combine(db.positions().observeRecent(pid, 150), refreshed, ServerMediaLibrary.files) { positions, _, files -> positions to files }
-        }
-        .mapLatest { (positions, files) -> build(positions, files) }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), LibraryActivity())
+                .mapLatest { (positions, files) -> build(positions, files) }
+                .combine(ContinueWatchingDismissals.cutoffs) { activity, cutoffs ->
+                    activity.copy(continueWatching = activity.continueWatching.filter { entry ->
+                        entry.updatedAt > (cutoffs["$pid|${entry.titleIdentity}"] ?: 0L)
+                    })
+                }
+        }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), LibraryActivity())
 
     val watchlist: StateFlow<List<WatchItem>> = profile.flatMapLatest { pid ->
         val collections = db.collections()
         combine(db.movies().observeFavourites(), db.series().observeFavourites(),
             collections.observeAllCollectedMovies(pid), collections.observeAllCollectedShows(pid)) { fm, fs, cm, cs -> (fm + cm) to (fs + cs) }
-    }.mapLatest { (movies, shows) ->
+    }.combine(ServerMediaLibrary.savedTitles) { items, saved -> items to saved }
+        .combine(ServerMediaLibrary.files) { (items, saved), files ->
+            val movies = ServerMediaLibrary.titles(files, movie = true).filter { "movie|tmdb|${it.tmdbId}" in saved }.mapNotNull(ServerMediaLibrary::movie)
+            val shows = ServerMediaLibrary.titles(files, movie = false).filter { "show|tmdb|${it.tmdbId}" in saved }.mapNotNull(ServerMediaLibrary::series)
+            (items.first + movies) to (items.second + shows)
+        }.mapLatest { (movies, shows) ->
         val enabled = enabledSources()
         val movieItems = movies.map { raw ->
             val title = canonicalMovie(raw)
             val m = title?.let(raw::withCanonical) ?: raw
-            WatchItem(title?.let { "tmdb:${it.tmdbId}" } ?: "m:${raw.sourceId}:${raw.streamId}", raw, null, title?.title ?: cleanShowTitle(raw.name),
+            WatchItem((title?.tmdbId?.toString() ?: raw.tmdbId)?.let { "tmdb:$it" } ?: "m:${raw.sourceId}:${raw.streamId}", raw, null, title?.title ?: cleanShowTitle(raw.name),
                 m.posterUrl, m.year, m.rating, title?.originalLanguage, m.plot, movieChips(m.year, title?.originalLanguage, m.durationSeconds),
                 movieFacts(raw, m.rating, enabled, tmdb = title != null))
         }
@@ -101,13 +120,17 @@ class LibraryViewModel(app: Application) : AndroidViewModel(app) {
                 s.posterUrl, s.year, s.rating, show?.originalLanguage, s.plot, showChips(show, s), showFacts(raw, show, s.rating, enabled, tmdb = show?.rating != null))
         }
         (movieItems + showItems).distinctBy { it.key }
+    }.combine(activity) { saved, current ->
+        val latest = current.latest.associateBy { it.titleIdentity }
+        saved.map { it.copy(activity = latest[it.identity]) }
+            .sortedWith(compareByDescending<WatchItem> { it.activity?.updatedAt ?: 0L }.thenBy { it.title.lowercase() })
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     val downloads = graph.downloadRepository.observe()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     fun forget(item: Activity) = viewModelScope.launch {
-        db.positions().delete(profile.value, item.mediaKey)
+        ContinueWatchingDismissals.dismiss(profile.value, item.titleIdentity, item.updatedAt)
     }
 
     /** Records the title as finished (duration unknown → 1/1), which moves it to Watched. */
@@ -144,12 +167,12 @@ class LibraryViewModel(app: Application) : AndroidViewModel(app) {
     private fun ratingSource(tmdb: Boolean) = if (tmdb) app.opentv.ui.vod.TmdbRating else app.opentv.ui.vod.ProviderRating
 
     private fun movieFacts(raw: Movie, rating: Double?, enabled: Set<Long>, tmdb: Boolean) =
-        app.opentv.ui.vod.PosterFacts(rating = rating, quality = quality(raw.name), noSource = raw.sourceId !in enabled,
+        app.opentv.ui.vod.PosterFacts(rating = rating, quality = quality(raw.name), noSource = raw.sourceId != 0L && raw.sourceId !in enabled,
             ratingSource = ratingSource(tmdb))
 
     private fun showFacts(raw: Series?, show: CanonicalShow?, rating: Double?, enabled: Set<Long>, tmdb: Boolean) =
         app.opentv.ui.vod.PosterFacts(rating = rating, status = show?.statusLabel, quality = raw?.let { quality(it.name) } ?: 0,
-            networkLogo = show?.networkLogo, network = show?.network, noSource = raw == null || raw.sourceId !in enabled,
+            networkLogo = show?.networkLogo, network = show?.network, noSource = raw == null || (raw.sourceId != 0L && raw.sourceId !in enabled),
             ratingSource = ratingSource(tmdb))
 
     private fun movieChips(year: Int?, language: String?, seconds: Int?) = listOfNotNull(
@@ -169,6 +192,7 @@ class LibraryViewModel(app: Application) : AndroidViewModel(app) {
         val resume = mutableListOf<Activity>()
         val watched = mutableListOf<Activity>()
         val seenShows = HashSet<String>()
+        val seenMovies = HashSet<String>()
         val byKey = positions.associateBy { it.mediaKey }
         val serverMovies by lazy { ServerMediaLibrary.titles(files, movie = true).mapNotNull(ServerMediaLibrary::movie).associateBy { it.id } }
         val serverShows by lazy {
@@ -181,27 +205,33 @@ class LibraryViewModel(app: Application) : AndroidViewModel(app) {
         val serverEpisodes by lazy { serverShows.values.flatMap { it.second }.associateBy { it.id } }
         caughtUp.clear()
         val enabled = enabledSources()
-        for (pos in positions) { // newest first
+        for (pos in positions.filter { it.hasMeaningfulProgress }) { // newest meaningful activity first
             val (kind, id) = pos.mediaKey.split(":", limit = 2).takeIf { it.size == 2 }?.let { it[0] to it[1].toLongOrNull() } ?: continue
             id ?: continue
             when (kind) {
                 "movie" -> {
                     val raw = (if (id < 0) serverMovies[id] else db.movies().byId(id)) ?: continue
                     val title = if (id < 0) null else canonicalMovie(raw)
+                    val identity = (title?.tmdbId?.toString() ?: raw.tmdbId)?.let { "tmdb:$it" } ?: "${raw.sourceId}:${raw.streamId}"
+                    if (!seenMovies.add(identity)) continue
                     val m = title?.let(raw::withCanonical) ?: raw
                     val entry = Activity(pos.mediaKey, title?.title ?: cleanShowTitle(raw.name), null, null,
                         movieChips(m.year, title?.originalLanguage, null), null,
                         m.backdropUrl ?: m.posterUrl, m.posterUrl, progress(pos), remaining(pos), false, false,
                         pos.durationMillis, raw.id, null, pos.updatedAtMillis,
                         if (id < 0) app.opentv.ui.vod.PosterFacts() else movieFacts(raw, m.rating, enabled, tmdb = title != null))
-                    if (pos.isFinished) watched += entry else resume += entry
+                    val canonicalIdentity = (title?.tmdbId?.toString() ?: raw.tmdbId)?.let { "movie|tmdb|$it" } ?: "local:m:${raw.sourceId}:${raw.streamId}"
+                    val withIdentity = entry.copy(titleIdentity = canonicalIdentity, completed = pos.isFinished)
+                    if (pos.isFinished) watched += withIdentity else resume += withIdentity
                 }
                 "ep" -> {
                     val ep = (if (id < 0) serverEpisodes[id] else db.episodes().byId(id)) ?: continue
-                    if (!seenShows.add("${ep.sourceId}:${ep.seriesId}")) continue // only the latest activity per show counts
                     val serverShow = if (id < 0) serverShows[ep.seriesId] else null
                     val raw = serverShow?.first ?: db.series().byProviderId(ep.sourceId, ep.seriesId)
                     val show = if (serverShow != null) null else raw?.let { canonicalShow(it) }
+                    val identity = raw?.tmdbHint()?.let { "tmdb:$it" } ?: "${ep.sourceId}:${ep.seriesId}"
+                    if (!seenShows.add(identity)) continue
+                    val canonicalIdentity = raw?.tmdbHint()?.let { "show|tmdb|$it" } ?: "local:s:${ep.sourceId}:${ep.seriesId}"
                     val s = raw?.let { r -> show?.let(r::withCanonical) ?: r }
                     val all = (serverShow?.second ?: db.episodes().forSeries(ep.sourceId, ep.seriesId))
                         .sortedWith(compareBy<Episode>({ if (it.season == 0) Int.MAX_VALUE else it.season }, { it.episodeNumber }))
@@ -215,22 +245,23 @@ class LibraryViewModel(app: Application) : AndroidViewModel(app) {
                             inSeason.size.takeIf { it > 1 }?.let { "Ep ${inSeason.indexOfFirst { it.id == e.id } + 1} of $it" },
                             e.stillUrl ?: s?.backdropUrl ?: s?.posterUrl, s?.posterUrl,
                             p?.let(::progress) ?: 0f, p?.let(::remaining), upNext, isNew, p?.durationMillis ?: 0L, null, raw?.id, pos.updatedAtMillis,
-                            if (serverShow != null) app.opentv.ui.vod.PosterFacts() else showFacts(raw, show, s?.rating, enabled, tmdb = show?.rating != null))
+                            if (serverShow != null) app.opentv.ui.vod.PosterFacts() else showFacts(raw, show, s?.rating, enabled, tmdb = show?.rating != null),
+                            titleIdentity = canonicalIdentity, completed = p?.isFinished == true)
                     }
                     if (!pos.isFinished) { resume += activity(ep, pos, false, false); continue }
                     watched += activity(ep, pos, false, false)
-                    val next = all.getOrNull(all.indexOfFirst { it.id == ep.id } + 1)
-                    if (next != null && byKey["ep:${next.id}"]?.isFinished != true) {
+                    val next = all.drop(all.indexOfFirst { it.id == ep.id } + 1).firstOrNull { byKey["ep:${it.id}"]?.isFinished != true }
+                    if (next != null) {
                         val isNew = "${ep.sourceId}:${ep.seriesId}" in discovered ||
                             (show?.statusLabel == "Running" && (raw?.addedMillis ?: 0L) > pos.updatedAtMillis)
-                        resume += activity(next, byKey["ep:${next.id}"], true, isNew)
+                        resume += activity(next, byKey["ep:${next.id}"]?.takeIf { it.hasMeaningfulProgress }, true, isNew)
                     } else if (next == null && serverShow == null && raw != null && show?.statusLabel != "Ended" && show?.statusLabel != "Cancelled" &&
                         System.currentTimeMillis() - pos.updatedAtMillis < 90L * DAY) caughtUp += raw
                 }
             }
         }
         refreshCaughtUp()
-        return LibraryActivity(resume, watched)
+        return LibraryActivity(resume, watched, (resume + watched).distinctBy { it.titleIdentity })
     }
 
     private var refreshing = false

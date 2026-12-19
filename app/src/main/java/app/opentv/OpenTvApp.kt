@@ -87,6 +87,7 @@ class OpenTvApp : Application(), ImageLoaderFactory {
         app.opentv.core.AppText.init(this)
         app.opentv.account.CoreDirectory.init(this)
         app.opentv.account.ServerMediaLibrary.init(this)
+        app.opentv.account.ContinueWatchingDismissals.init(this)
         app.opentv.widget.RecentWidgetUpdates.start(this, appScope)
         SyncWorker.schedule(this)
         // A TV stick matches titles to TMDB slowly in the background (3 a second), leaving its CPU to the UI; a phone or

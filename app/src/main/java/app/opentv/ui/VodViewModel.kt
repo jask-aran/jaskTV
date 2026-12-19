@@ -134,7 +134,7 @@ class VodViewModel(app: Application) : AndroidViewModel(app) {
     val continueWatching: StateFlow<List<ResumeItem>> =
         settings.activeProfileId
             .flatMapLatest { pid -> graph.playbackPositions.observeRecent(pid) }
-            .mapLatest { positions -> positions.filter { !it.isFinished }.mapNotNull { resolveResume(it) } }
+            .mapLatest { positions -> positions.filter { it.hasMeaningfulProgress && !it.isFinished }.mapNotNull { resolveResume(it) } }
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     private suspend fun resolveResume(pos: PlaybackPosition): ResumeItem? {
@@ -449,11 +449,12 @@ class VodViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Watchlist state of a home title (its default version, as opening it would pick). */
     suspend fun homeOnWatchlist(title: HomeTitle): Boolean =
-        if (title.movieId != null) openHomeMovie(title)?.favourite == true else openHomeShow(title)?.favourite == true
+        if (title.movieId != null) openHomeMovie(title)?.let { movieWatchlisted(it) } == true
+        else openHomeShow(title)?.let { seriesWatchlisted(it) } == true
 
     suspend fun toggleHomeWatchlist(title: HomeTitle) {
-        if (title.movieId != null) openHomeMovie(title)?.let { graph.catalogRepository.setMovieFavourite(it.id, !it.favourite) }
-        else openHomeShow(title)?.let { graph.database.series().setFavourite(it.id, !it.favourite) }
+        if (title.movieId != null) openHomeMovie(title)?.let { changeMovieWatchlist(it) }
+        else openHomeShow(title)?.let { changeSeriesWatchlist(it) }
     }
 
     /** TMDB title/art for a show whose provider hint was validated; the provider row otherwise. */
@@ -505,7 +506,8 @@ class VodViewModel(app: Application) : AndroidViewModel(app) {
      */
     suspend fun defaultMovieVersion(versions: List<Movie>): Movie? {
         if (versions.isEmpty()) return null
-        versions.firstOrNull { resumePosition("movie:${it.id}")?.let { p -> !p.isFinished } == true }?.let { return it }
+        versions.mapNotNull { v -> resumePosition("movie:${v.id}")?.takeIf { it.hasMeaningfulProgress }?.let { v to it } }
+            .maxByOrNull { it.second.updatedAtMillis }?.takeUnless { it.second.isFinished }?.let { return it.first }
         val pool = selectedVodSource.value?.let { s -> versions.filter { it.sourceId == s } }?.ifEmpty { null } ?: versions
         val names = pool.associate { it.id to rawMovieName(it.id) }
         return pool.maxWithOrNull(compareBy<Movie> { languageFit(names[it.id].orEmpty()) }
@@ -514,8 +516,8 @@ class VodViewModel(app: Application) : AndroidViewModel(app) {
 
     suspend fun defaultSeriesVersion(versions: List<Series>): Series? {
         if (versions.isEmpty()) return null
-        val profile = settings.activeProfileId.value
-        versions.mapNotNull { v -> graph.playbackPositions.lastSeriesActivity(profile, v.sourceId, v.seriesId)?.let { v to it } }
+        versions.mapNotNull { v -> seriesPositions(v).first().filter { it.hasMeaningfulProgress }
+            .maxOfOrNull { it.updatedAtMillis }?.let { v to it } }
             .maxByOrNull { it.second }?.let { return it.first }
         val pool = selectedVodSource.value?.let { s -> versions.filter { it.sourceId == s } }?.ifEmpty { null } ?: versions
         return pool.maxByOrNull { languageFit(it.name) } ?: pool.first()
@@ -797,9 +799,30 @@ class VodViewModel(app: Application) : AndroidViewModel(app) {
             }
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
+    private suspend fun movieWatchlistVersions(movie: Movie): List<Movie> =
+        movie.tmdbId?.toLongOrNull()?.let { movieVersionsForTmdb(it) }.orEmpty()
+            .ifEmpty { canonicalVersions(movie.id) }.ifEmpty { listOf(graph.database.movies().byId(movie.id) ?: movie) }
+
+    suspend fun movieWatchlisted(movie: Movie): Boolean =
+        "movie|tmdb|${movie.tmdbId}" in ServerMediaLibrary.savedTitles.value ||
+            movieWatchlistVersions(movie).any { it.favourite }
+
     fun toggleMovieFavourite(movie: Movie) {
-        viewModelScope.launch {
-            graph.catalogRepository.setMovieFavourite(movie.id, !movie.favourite)
+        viewModelScope.launch { changeMovieWatchlist(movie) }
+    }
+
+    private suspend fun changeMovieWatchlist(movie: Movie) {
+        val copies = movieWatchlistVersions(movie).filter { it.id > 0 }
+        val key = "movie|tmdb|${movie.tmdbId}"
+        val saved = key in ServerMediaLibrary.savedTitles.value || copies.any { it.favourite }
+        if (saved) {
+            ServerMediaLibrary.setSavedTitle(key, false)
+            copies.filter { it.favourite }.forEach { graph.catalogRepository.setMovieFavourite(it.id, false) }
+        } else if (copies.isNotEmpty()) {
+            val copy = copies.firstOrNull { it.id == movie.id } ?: copies.first()
+            graph.catalogRepository.setMovieFavourite(copy.id, true)
+        } else {
+            ServerMediaLibrary.setSavedTitle(key, true)
         }
     }
 
@@ -903,9 +926,26 @@ class VodViewModel(app: Application) : AndroidViewModel(app) {
         graph.catalogRepository.collapseVariants(movies)
 
     /** Star / un-star a whole series. Wraps the series DAO through the shared database — no data-layer change. */
+    suspend fun seriesWatchlisted(series: Series): Boolean =
+        "show|tmdb|${series.tmdbId}" in ServerMediaLibrary.savedTitles.value ||
+            seriesVersions(series).any { it.favourite }
+
     fun toggleSeriesFavourite(series: Series) {
-        viewModelScope.launch {
-            graph.database.series().setFavourite(series.id, !series.favourite)
+        viewModelScope.launch { changeSeriesWatchlist(series) }
+    }
+
+    private suspend fun changeSeriesWatchlist(series: Series) {
+        val copies = seriesVersions(series).filter { it.id > 0 }.map { graph.database.series().byId(it.id) ?: it }
+        val key = "show|tmdb|${series.tmdbId}"
+        val saved = key in ServerMediaLibrary.savedTitles.value || copies.any { it.favourite }
+        if (saved) {
+            ServerMediaLibrary.setSavedTitle(key, false)
+            copies.filter { it.favourite }.forEach { graph.database.series().setFavourite(it.id, false) }
+        } else if (copies.isNotEmpty()) {
+            val copy = copies.firstOrNull { it.id == series.id } ?: copies.first()
+            graph.database.series().setFavourite(copy.id, true)
+        } else {
+            ServerMediaLibrary.setSavedTitle(key, true)
         }
     }
 
