@@ -57,6 +57,12 @@ pub trait Backend {
     fn checkpoint(&self) -> f64 { self.time() }
     /// Named chapters or other markers from the opened stream.
     fn skips(&self) -> (Option<[f64; 2]>, Option<[f64; 2]>) { (None, None) }
+    /// The fingerprint tap: decoded audio (8 kHz mono s16) from this engine's own playback, as a
+    /// generation counter (bumps on seek/track change), a sample total in the generation, and a
+    /// copy-out. Defaults: engines that can't tap yet report nothing.
+    fn tap_gen(&self) -> u32 { 0 }
+    fn tap_total(&self) -> u64 { 0 }
+    fn tap_read(&self, _from: u64, _max: usize) -> Vec<i16> { Vec::new() }
     /// Seconds, 0 while unknown (and for live streams).
     fn duration(&self) -> f64;
     fn speed(&self) -> f64;

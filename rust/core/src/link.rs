@@ -652,7 +652,7 @@ impl Link {
             }
             // Taken: this is now the account's copy (catch-up skips what core wrote itself, by its stamp).
             // Nearby updates may already have advanced a position while the request was in flight.
-            if matches!(coll, "fv" | "cw") {
+            if matches!(coll, "fv" | "cw" | "sk") {
                 if let Some(r) = records::open(&k, &sealed) { Self::apply_client_record(&mut synced, r); }
             } else {
                 if !self.in_app() || coll != "wp" { synced.stamps.insert((coll.to_string(), key.to_string()), stamp); }
@@ -671,14 +671,14 @@ impl Link {
                 let mut synced = self.synced.lock().unwrap();
                 // Playlists and settings take the winning copy too: only inserting its stamp would make
                 // every later catch-up skip it (held == incoming) and strand the loser's value locally.
-                if matches!(r.coll.as_str(), "wp" | "fv" | "cw" | "pl" | "st") { Self::apply_client_record(&mut synced, r); continue; }
+                if matches!(r.coll.as_str(), "wp" | "fv" | "cw" | "pl" | "st" | "sk") { Self::apply_client_record(&mut synced, r); continue; }
                 synced.stamps.insert((r.coll.clone(), r.key.clone()), r.stamp.clone());
                 if matches!(r.coll.as_str(), "lease" | "snap" | "core" | "cm" | "tv") {
                     match r.value { Some(v) => { synced.shared.insert((r.coll, r.key), v); } None => { synced.shared.remove(&(r.coll.clone(), r.key.clone())); } }
                 }
             }
         }
-        if matches!(coll, "wp" | "fv" | "cw" | "pl" | "st") { self.save_synced(); }
+        if matches!(coll, "wp" | "fv" | "cw" | "pl" | "st" | "sk") { self.save_synced(); }
         Ok(())
     }
 
@@ -767,7 +767,7 @@ impl Link {
     }
 
     fn apply_client_record(synced: &mut Synced, r: records::Record) {
-        if matches!(r.coll.as_str(), "fv" | "cw") {
+        if matches!(r.coll.as_str(), "fv" | "cw" | "sk") {
             let at = (r.coll, r.key);
             if synced.stamps.get(&at).is_some_and(|held| held >= &r.stamp) { return; }
             synced.stamps.insert(at.clone(), r.stamp);
@@ -799,7 +799,7 @@ impl Link {
         let (got, seq) = client.records_all(token, key, clock, since)?;
         let mut synced = self.synced.lock().unwrap();
         for r in got {
-            if matches!(r.coll.as_str(), "pl" | "st" | "wp" | "fv" | "cw") { Self::apply_client_record(&mut synced, r); continue; }
+            if matches!(r.coll.as_str(), "pl" | "st" | "wp" | "fv" | "cw" | "sk") { Self::apply_client_record(&mut synced, r); continue; }
             let at = (r.coll.clone(), r.key.clone());
             if synced.stamps.get(&at).is_some_and(|held| held >= &r.stamp) { continue; }
             synced.stamps.insert(at, r.stamp.clone());

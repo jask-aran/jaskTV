@@ -44,6 +44,9 @@ pub struct Api {
     dir: PathBuf,
     /// Saved positions of your own files (key "own:<file id>"): {"p", "d", "t"} in ms.
     own: Mutex<serde_json::Map<String, Value>>,
+    /// Fingerprint-detected intro/credits by media key ({"intro", "credits"}), from prints clients
+    /// sent during playback; the ranges also sync as "sk" records when signed in.
+    skips: Mutex<HashMap<String, Value>>,
     rankings: Mutex<HashMap<&'static str, (Instant, Arc<Vec<(&'static str, Vec<i64>)>>)>>,
     series: Mutex<HashMap<String, (Instant, Arc<Value>)>>,
     /// What ffprobe said about a media key's file: {duration, video, audio, width, height}.
@@ -224,6 +227,12 @@ fn no_window(cmd: &mut std::process::Command) {
     let _ = cmd;
 }
 
+/// A stable short id for a media key's stored prints (the key itself has separators unfit for filenames).
+fn print_id(key: &str) -> String {
+    use sha2::Digest as _;
+    sha2::Sha256::digest(key.as_bytes())[..8].iter().map(|b| format!("{b:02x}")).collect()
+}
+
 fn text(v: &Value) -> String { match v { Value::String(s) => s.clone(), Value::Number(n) => n.to_string(), _ => String::new() } }
 fn num(v: &Value) -> i64 { match v { Value::Number(n) => n.as_i64().unwrap_or(0), Value::String(s) => s.trim().parse().unwrap_or(0), _ => 0 } }
 fn now_ms() -> i64 { SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0) }
@@ -264,7 +273,9 @@ impl Api {
     pub fn new(dir: PathBuf) -> Arc<Self> {
         let _ = std::fs::create_dir_all(&dir);
         let own = std::fs::read(dir.join("positions.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-        Arc::new(Api { live: Default::default(), remote_media: Default::default(), warm: warm::Warmer::default(), series_loads: crate::flight::Flights::new(), index: RwLock::new(None), building: AtomicBool::new(false), dir, own: Mutex::new(own),
+        let skips: HashMap<String, Value> = std::fs::read(dir.join("skips.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let _ = std::fs::create_dir_all(dir.join("fingerprints-provider"));
+        Arc::new(Api { live: Default::default(), remote_media: Default::default(), warm: warm::Warmer::default(), series_loads: crate::flight::Flights::new(), index: RwLock::new(None), building: AtomicBool::new(false), dir, own: Mutex::new(own), skips: Mutex::new(skips),
             rankings: Mutex::new(HashMap::new()), series: Mutex::new(HashMap::new()), probes: Mutex::new(HashMap::new()),
             redirects: Mutex::new(HashMap::new()), torrents: Mutex::new(HashMap::new()), sizes: Mutex::new(HashMap::new()) })
     }
@@ -319,6 +330,10 @@ impl Api {
             ["playlists", uid, "enabled"] => return Some(set_playlist_enabled(core, uid, body)),
             ["playlists", uid, "remove"] => return Some(remove_playlist(core, uid)),
             ["settings"] => return Some(if body.is_some() { set_settings(core, body) } else { (200, settings_view(core)) }),
+            // Fingerprints a client made from audio it already decoded for playback: core compares
+            // them with neighbouring episodes and shares the ranges back (and to the account).
+            ["skips"] => return Some((200, self.stored_ranges(core, query.get("k").map(String::as_str).unwrap_or("")))),
+            ["skips", "prints"] => return Some(self.ingest_prints(core, body)),
             // Resolve the receiving device's own copy before releasing a single-stream provider.
             ["devices", "resolve"] if core.link.in_app() => {
                 let item = body.and_then(|b| serde_json::from_slice::<crate::CastItem>(b).ok());
@@ -451,9 +466,98 @@ impl Api {
         }
     }
 
+    /// Fingerprint-detected ranges for a media key: this core's own detection first, then the
+    /// account's shared "sk" record, else nulls. Chapters (in the probe) still win over these.
+    fn stored_ranges(&self, core: &Core, key: &str) -> Value {
+        let src = self.skips.lock().unwrap().get(key).cloned()
+            .or_else(|| core.link.shared("sk", key));
+        json!({
+            "intro": src.as_ref().and_then(|s| s["intro"].clone()).unwrap_or(Value::Null),
+            "credits": src.as_ref().and_then(|s| s["credits"].clone()).unwrap_or(Value::Null),
+        })
+    }
+
+    fn overlay_skips(&self, core: &Core, key: &str, v: &mut Value) {
+        let ranges = self.stored_ranges(core, key);
+        if v["intro"].is_null() { v["intro"] = ranges["intro"].clone(); }
+        if v["credits"].is_null() { v["credits"] = ranges["credits"].clone(); }
+    }
+
+    /// Prints a client sends from audio it decoded during playback ({key, duration, head?, tail?}).
+    /// Stored, then compared with neighbouring episodes of the same show; nothing is fetched.
+    fn ingest_prints(&self, core: &Core, body: Option<&[u8]>) -> (u16, Value) {
+        let err = |e: &str| (400, json!({ "error": e }));
+        let Some(v) = body.and_then(|b| serde_json::from_slice::<Value>(b).ok()) else { return err("expected prints"); };
+        let Some(key) = v["key"].as_str().filter(|k| !k.is_empty()) else { return err("expected a media key"); };
+        let duration = v["duration"].as_f64().unwrap_or(0.0);
+        let prints_of = |o: &Value| -> Vec<u32> {
+            o.as_array().map(|a| a.iter().filter_map(|n| n.as_u64().and_then(|u| u32::try_from(u).ok())).collect()).unwrap_or_default()
+        };
+        let head = prints_of(&v["head"]["prints"]);
+        let tail = prints_of(&v["tail"]["prints"]);
+        if head.len() > 6000 || tail.len() > 3000 { return err("prints too large"); }
+        if head.is_empty() && tail.is_empty() { return err("no prints"); }
+        let tail_from = v["tail"]["from"].as_f64().unwrap_or((duration - 360.0).max(0.0));
+        let prints = crate::skips::Prints { duration, head, tail_from, tail };
+        if !crate::skips::save_prints(&self.dir.join("fingerprints-provider"), &print_id(key), &prints) {
+            return (500, json!({ "error": "couldn't store the prints" }));
+        }
+        if let Some(ix) = self.index() { self.detect_skips(core, &ix, key); }
+        (200, json!({ "ok": true }))
+    }
+
+    /// Intro/credits for one provider episode from its prints and its neighbours' (±2), as the
+    /// own-library scan does: shared stretches compared, then picked by agreement.
+    fn detect_skips(&self, core: &Core, ix: &Index, target: &str) {
+        let Some(rest) = target.strip_prefix("ep|") else { return };
+        let Some((uid, series_ep)) = rest.split_once('|') else { return };
+        let Some((series, _)) = series_ep.split_once('/') else { return };
+        let Some(login) = ix.logins.iter().position(|l| l.uid == uid) else { return };
+        let episodes = self.provider_episodes(core, ix, login, series, &serde_json::Map::new());
+        let Some(i) = episodes.iter().position(|e| e["mediaKey"].as_str() == Some(target)) else { return };
+        let cache = self.dir.join("fingerprints-provider");
+        let load = |e: &Value| e["mediaKey"].as_str().and_then(|k| crate::skips::read_prints(&cache, &print_id(k)));
+        let Some(mine) = load(&episodes[i]) else { return };
+        let (mut intros, mut credits, mut compared) = (Vec::new(), Vec::new(), 0usize);
+        for j in i.saturating_sub(2)..(i + 3).min(episodes.len()) {
+            if j == i { continue; }
+            let Some(other) = load(&episodes[j]) else { continue };
+            compared += 1;
+            let pair = crate::skips::compare(&mine, &other);
+            intros.extend(pair.0);
+            credits.extend(pair.2);
+        }
+        let (intro, credits) = (crate::skips::pick(&intros, compared), crate::skips::pick(&credits, compared));
+        if intro.is_none() && credits.is_none() { return; }
+        self.store_skips(core, target, intro, credits);
+    }
+
+    fn store_skips(&self, core: &Core, key: &str, intro: Option<[f64; 2]>, credits: Option<[f64; 2]>) {
+        let value = json!({ "intro": intro, "credits": credits });
+        {
+            let mut m = self.skips.lock().unwrap();
+            m.insert(key.to_string(), value.clone());
+            let tmp = self.dir.join("skips.json.tmp");
+            if std::fs::write(&tmp, Value::Object(m.clone()).to_string()).is_ok() {
+                let _ = std::fs::rename(&tmp, self.dir.join("skips.json"));
+            }
+        }
+        eprintln!("api: skips {key}: intro {intro:?} credits {credits:?}");
+        if core.link.identity().is_some() {
+            let (link, key) = (core.link.clone(), key.to_string());
+            std::thread::spawn(move || {
+                if let Err(e) = link.put_record("sk", &key, value) { eprintln!("api: skips record not synced: {e}"); }
+            });
+        }
+    }
+
     /// A media key's length and codecs, from ffprobe (once per key).
     fn probe(&self, core: &Core, ix: &Index, key: &str) -> Option<Value> {
-        if let Some(v) = self.probes.lock().unwrap().get(key) { return Some(v.clone()); }
+        if let Some(v) = self.probes.lock().unwrap().get(key) {
+            let mut v = v.clone();
+            self.overlay_skips(core, key, &mut v);
+            return Some(v);
+        }
         let (input, agent) = self.source(core, ix, key)?;
         let (_, ffprobe) = crate::skips::tools()?;
         let mut c = std::process::Command::new(ffprobe);
@@ -481,7 +585,9 @@ impl Api {
             "hdr": hdr, "channels": a["channels"], "layout": a["channel_layout"], "languages": languages,
             "size": num(&out["format"]["size"]), "bitrate": num(&out["format"]["bit_rate"]) });
         self.probes.lock().unwrap().insert(key.to_string(), probe.clone());
-        Some(probe)
+        let mut out = probe;
+        self.overlay_skips(core, key, &mut out);
+        Some(out)
     }
 
     /// The URL a provider URL redirects to (followed once, kept 5 minutes), or the URL itself.

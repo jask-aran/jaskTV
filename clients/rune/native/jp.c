@@ -105,6 +105,16 @@ typedef struct Jp {
     AVFrame *vframe, *aframe;
     float *abuf;
     int abuf_cap;
+    // Fingerprint tap: every decoded audio frame (pre-tempo) also lands here downmixed to 8 kHz mono
+    // s16 in a ring, so Rust can fingerprint the intro/credits from audio already decoded for playback
+    // (no second stream). tap_gen bumps on seek/track change; segments restart there.
+    SwrContext *tap_swr;
+    short *tap_out;
+    int tap_out_cap;
+    short *tap;
+    unsigned long long tap_total;
+    unsigned tap_gen;
+    SRWLOCK tap_lock;
     // Playback speed in thousandths (set from the UI thread); the audio worker's atempo graph runs at tempo_milli,
     // and only while that isn't 1000.
     volatile LONG speed_milli;
@@ -163,6 +173,54 @@ struct CacheIO {
     ULONGLONG next_prefetch;
     uint8_t *scratch;
 };
+
+// The fingerprint tap (see Jp): a ring of the last ~16 minutes at 8 kHz mono, written by the audio
+// worker in jp_next_audio, read from Rust under tap_lock.
+#define TAP_CAP 8000000
+#define TAP_RATE 8000
+
+static void tap_reset(Jp *j) {
+    AcquireSRWLockExclusive(&j->tap_lock);
+    j->tap_total = 0;
+    j->tap_gen++;
+    ReleaseSRWLockExclusive(&j->tap_lock);
+}
+
+static void tap_append(Jp *j, const short *src, int n) {
+    AcquireSRWLockExclusive(&j->tap_lock);
+    if (!j->tap) {
+        j->tap = av_malloc((size_t)TAP_CAP * sizeof(short));
+        if (!j->tap) { ReleaseSRWLockExclusive(&j->tap_lock); return; }
+    }
+    int pos = (int)(j->tap_total % TAP_CAP);
+    int first = TAP_CAP - pos < n ? TAP_CAP - pos : n;
+    memcpy(j->tap + pos, src, (size_t)first * sizeof(short));
+    if (n > first) memcpy(j->tap, src + first, (size_t)(n - first) * sizeof(short));
+    j->tap_total += (unsigned long long)n;
+    ReleaseSRWLockExclusive(&j->tap_lock);
+}
+
+// Resamples the frame just converted for output into the tap (still valid: before av_frame_unref).
+static void tap_frame(Jp *j) {
+    if (!j->tap_swr) {
+        AVChannelLayout mono;
+        av_channel_layout_default(&mono, 1);
+        swr_alloc_set_opts2(&j->tap_swr, &mono, AV_SAMPLE_FMT_S16, TAP_RATE, &j->aframe->ch_layout, (enum AVSampleFormat)j->aframe->format, j->aframe->sample_rate, 0, NULL);
+        if (!j->tap_swr || swr_init(j->tap_swr) < 0) { if (j->tap_swr) swr_free(&j->tap_swr); return; }
+    }
+    int cap = swr_get_out_samples(j->tap_swr, j->aframe->nb_samples) + 32;
+    if (cap <= 0) return;
+    if (cap > j->tap_out_cap) {
+        short *buf = av_malloc((size_t)cap * sizeof(short));
+        if (!buf) return;
+        av_free(j->tap_out);
+        j->tap_out = buf;
+        j->tap_out_cap = cap;
+    }
+    uint8_t *outp[1] = { (uint8_t *)j->tap_out };
+    int n = swr_convert(j->tap_swr, outp, cap, (const uint8_t **)j->aframe->extended_data, j->aframe->nb_samples);
+    if (n > 0) tap_append(j, j->tap_out, n);
+}
 
 // Read one source block, using the existing HTTP connection whenever its position already matches.
 static int cache_fetch(CacheIO *c, int64_t block) {
@@ -692,6 +750,8 @@ static void err_text(char *err, int len, const char *what, int code) {
 static int open_audio(Jp *j, int index, char *err, int errlen) {
     if (j->adec) avcodec_free_context(&j->adec);
     if (j->swr) swr_free(&j->swr);
+    if (j->tap_swr) swr_free(&j->tap_swr);
+    tap_reset(j);
     j->ai = index;
     if (index < 0) return 0;
     if ((unsigned)index >= j->stream_count || !j->audio_params[index]) return -1;
@@ -961,6 +1021,9 @@ __declspec(dllexport) void jp_close(Jp *j) {
     q_clear(&j->subtitle_packets);
     av_frame_free(&j->vframe); av_frame_free(&j->aframe);
     if (j->swr) swr_free(&j->swr);
+    if (j->tap_swr) swr_free(&j->tap_swr);
+    av_free(j->tap);
+    av_free(j->tap_out);
     av_free(j->abuf);
     avfilter_graph_free(&j->tgraph); av_frame_free(&j->tframe); av_free(j->tbuf);
     if (j->adec) avcodec_free_context(&j->adec);
@@ -1547,6 +1610,37 @@ __declspec(dllexport) void jp_cache_stats(Jp *j, long long *network, long long *
     *size = j->cache && j->cache->enabled ? j->cache->size : 0;
 }
 
+// The fingerprint tap: segment generation, samples written in it, and a copy-out.
+__declspec(dllexport) unsigned jp_tap_gen(Jp *j) {
+    AcquireSRWLockShared(&j->tap_lock);
+    unsigned g = j->tap_gen;
+    ReleaseSRWLockShared(&j->tap_lock);
+    return g;
+}
+
+__declspec(dllexport) long long jp_tap_total(Jp *j) {
+    AcquireSRWLockShared(&j->tap_lock);
+    long long t = (long long)j->tap_total;
+    ReleaseSRWLockShared(&j->tap_lock);
+    return t;
+}
+
+// Copies up to `max` samples from segment offset `from`. Samples overwritten by the ring are skipped:
+// the caller resyncs from jp_tap_total when `from` falls behind what the ring still holds.
+__declspec(dllexport) long long jp_tap_read(Jp *j, long long from, short *out, long long max) {
+    if (!out || max <= 0) return 0;
+    AcquireSRWLockShared(&j->tap_lock);
+    unsigned long long total = j->tap_total;
+    unsigned long long first = total > TAP_CAP ? total - TAP_CAP : 0;
+    if ((unsigned long long)from < first) from = (long long)first;
+    if ((unsigned long long)from > total) from = (long long)total;
+    long long avail = (long long)(total - (unsigned long long)from);
+    long long n = avail < max ? avail : max;
+    for (long long i = 0; i < n; i++) out[i] = j->tap[((unsigned long long)from + (unsigned long long)i) % TAP_CAP];
+    ReleaseSRWLockShared(&j->tap_lock);
+    return n;
+}
+
 __declspec(dllexport) void jp_set_speed(Jp *j, double speed) {
     InterlockedExchange(&j->speed_milli, (LONG)(speed * 1000.0 + 0.5));
 }
@@ -1566,7 +1660,11 @@ __declspec(dllexport) int jp_next_audio(Jp *j, const float **data, double *pts, 
         if (!adec) return -2;
         LONG want = j->speed_milli ? j->speed_milli : 1000;
         if (serial != j->aserial || want != j->tempo_milli) {
-            if (serial != j->aserial) { avcodec_flush_buffers(adec); swr_free(&j->swr); }
+            if (serial != j->aserial) {
+                avcodec_flush_buffers(adec); swr_free(&j->swr);
+                if (j->tap_swr) swr_free(&j->tap_swr);
+                tap_reset(j);
+            }
             j->aserial = serial;
             j->tempo_milli = (int)want;
             if (open_tempo(j) < 0) return -2;
@@ -1591,6 +1689,7 @@ __declspec(dllexport) int jp_next_audio(Jp *j, const float **data, double *pts, 
             }
             uint8_t *outp[1] = { (uint8_t *)j->abuf };
             int n = swr_convert(j->swr, outp, cap, (const uint8_t **)j->aframe->extended_data, j->aframe->nb_samples);
+            tap_frame(j);
             av_frame_unref(j->aframe);
             if (n < 0) return -2;
             if (!n) continue;

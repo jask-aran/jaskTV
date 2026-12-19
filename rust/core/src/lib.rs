@@ -32,6 +32,11 @@ mod skips;
 pub fn chapter_skips(duration: f64, chapters: Vec<(f64, f64, String)>) -> (Option<[f64; 2]>, Option<[f64; 2]>) {
     skips::from_chapters(&skips::Probe { duration, chapters })
 }
+
+/// Fingerprints of already-decoded mono 8 kHz audio, for a client tapping its own playback.
+pub fn audio_prints(pcm: &[f32]) -> Vec<u32> {
+    skips::prints_of(pcm)
+}
 mod guides;
 mod meta;
 

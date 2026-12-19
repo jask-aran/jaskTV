@@ -105,6 +105,16 @@ pub struct Play {
     /// Last position confirmed by playback; survives a failed decoder or reopening the stream.
     pub checkpoint: f64,
     pub last_saved: Option<(i64, i64)>,
+    /// Fingerprint tap state: samples pulled per tap generation, the head/tail segment buffers being
+    /// collected from decoded playback audio, and when core's detected ranges were last asked for.
+    pub tap_gen: u32,
+    pub tap_from: u64,
+    pub head_buf: Vec<i16>,
+    pub head_done: bool,
+    pub tail_buf: Vec<i16>,
+    pub tail_from: f64,
+    pub tail_active: bool,
+    pub skips_checked_at: f64,
     was_playing: bool,
     #[cfg(engine)]
     recovery_tries: u32,
@@ -1006,6 +1016,8 @@ impl State {
         devices::playback_changed(self);
         if let Some(mut old) = self.play.take() {
             save_position(&self.handle, &mut old);
+            #[cfg(engine)]
+            flush_tap(&mut old);
             if let Some(player) = old.player { player.pause(); }
         }
         let start = item.start.filter(|ms| *ms > 5_000).map(|ms| ms as f64 / 1000.0).unwrap_or(0.0);
@@ -1014,6 +1026,8 @@ impl State {
         self.play = Some(Play {
             player: None, previous: None, opened: false, item, queue, offset: start, duration: 0.0,
             saved_at: self.clock, checkpoint: start, last_saved: None, was_playing: false,
+            tap_gen: u32::MAX, tap_from: 0, head_buf: vec![], head_done: start >= 5.0,
+            tail_buf: vec![], tail_from: 0.0, tail_active: false, skips_checked_at: 0.0,
             #[cfg(engine)]
             recovery_tries: 0,
             #[cfg(engine)]
@@ -1103,6 +1117,8 @@ impl State {
         devices::playback_changed(self);
         if self.fullscreen { self.fullscreen = false; tx.set_full_screen(false); }
         let position = self.play.take().and_then(|mut p| {
+            #[cfg(engine)]
+            flush_tap(&mut p);
             let position = position_body(&mut p, true);
             if let Some(pl) = p.player { pl.pause(); }
             position
@@ -1127,6 +1143,8 @@ impl State {
             self.next(tx);
             return;
         }
+        #[cfg(engine)]
+        if let Some(p) = &mut self.play { flush_tap(p); }
         let Some(p) = self.play.as_mut() else { return };
         if p.duration <= 0.0 { return; }
         // Save completion, then stop without a second save at the earlier credits position.
@@ -1144,6 +1162,8 @@ impl State {
         if self.play.as_ref().is_some_and(|p| p.queue.is_empty()) { self.stop(tx); return; }
         let Some(mut p) = self.play.take() else { return };
         update_checkpoint(&mut p);
+        #[cfg(engine)]
+        flush_tap(&mut p);
         if p.duration > 0.0 && (p.checkpoint >= p.duration - 0.5 || p.in_credits(p.checkpoint)) {
             p.checkpoint = p.duration;
             net::post("/api/position", serde_json::json!({"key": p.item.media_key, "p": (p.duration * 1000.0) as i64,
@@ -1204,6 +1224,69 @@ fn position_body(p: &mut Play, force: bool) -> Option<String> {
     if !force && p.last_saved == Some((t, d)) { return None; }
     p.last_saved = Some((t, d));
     Some(serde_json::json!({ "key": p.item.media_key, "p": t, "d": d }).to_string())
+}
+
+/// Fingerprints of tap samples (8 kHz mono s16 from the engine's own decoding), via core's prints.
+#[cfg(engine)]
+fn audio_prints_of(buf: &[i16]) -> Vec<u32> {
+    let f: Vec<f32> = buf.iter().map(|&x| x as f32 / 32768.0).collect();
+    jasktv_core::audio_prints(&f)
+}
+
+/// Sends one finished tap segment (head from 0, or tail from its start) to core, which compares it
+/// with neighbouring episodes and shares the detected ranges. Nothing is fetched from the provider:
+/// this is audio the engine already decoded to play.
+#[cfg(engine)]
+fn upload_tap_segment(p: &Play, head: bool) {
+    let (prints, from) = if head { (audio_prints_of(&p.head_buf), 0.0) } else { (audio_prints_of(&p.tail_buf), p.tail_from) };
+    if prints.len() < 234 { return; } // under ~30 s: nothing to compare yet
+    let mut body = serde_json::json!({ "key": p.item.media_key, "duration": p.duration });
+    if head { body["head"] = serde_json::json!({ "prints": prints }); }
+    else { body["tail"] = serde_json::json!({ "from": from, "prints": prints }); }
+    net::post("/api/skips/prints", body.to_string());
+}
+
+/// Uploads whatever tap segments this play collected (called whenever playback of it ends).
+#[cfg(engine)]
+fn flush_tap(p: &mut Play) {
+    if !p.head_done && p.head_buf.len() >= 30 * 8000 { upload_tap_segment(p, true); p.head_done = true; }
+    if p.tail_active && p.tail_buf.len() >= 30 * 8000 { upload_tap_segment(p, false); p.tail_active = false; }
+}
+
+/// Pulls newly decoded tap samples into the head/tail segment buffers. A tap generation change
+/// (seek/track) restarts the segments: only contiguous audio from a segment's start counts.
+#[cfg(engine)]
+fn poll_tap(p: &mut Play) {
+    let Some(v) = &p.video else { return };
+    let gen = v.tap_gen();
+    let total = v.tap_total();
+    if gen != p.tap_gen {
+        p.tap_gen = gen;
+        p.tap_from = total;
+        p.head_buf.clear();
+        p.tail_buf.clear();
+        p.tail_active = false;
+        p.head_done = p.time() > 5.0;
+        return;
+    }
+    if total > p.tap_from {
+        let new = v.tap_read(p.tap_from, (total - p.tap_from) as usize);
+        p.tap_from = total;
+        if !p.head_done {
+            let want = (600 * 8000).saturating_sub(p.head_buf.len());
+            p.head_buf.extend_from_slice(&new[..want.min(new.len())]);
+            if p.head_buf.len() >= 600 * 8000 { p.head_done = true; upload_tap_segment(p, true); }
+        }
+        if p.tail_active {
+            let want = (360 * 8000).saturating_sub(p.tail_buf.len());
+            p.tail_buf.extend_from_slice(&new[..want.min(new.len())]);
+        }
+    }
+    if !p.tail_active && p.duration > 0.0 && p.time() >= p.duration - 360.0 {
+        p.tail_active = true;
+        p.tail_from = (p.duration - 360.0).max(0.0);
+        p.tail_buf.clear();
+    }
 }
 
 fn save_position(handle: &AppHandle<State>, p: &mut Play) {
@@ -1320,6 +1403,31 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             save_position(&s.handle, p);
         }
         let state = p.player.as_ref().map(|pl| pl.state());
+        #[cfg(engine)]
+        poll_tap(p);
+        // Ranges core detected from prints other plays sent (this episode's neighbours included):
+        // ask while playing so a later episode knows its intro before it starts.
+        if now - p.skips_checked_at >= 30.0 && (p.item.intro.is_none() || p.item.credits.is_none()) {
+            p.skips_checked_at = now;
+            let asked = p.item.media_key.clone();
+            net::get(&s.handle, &format!("/api/skips?k={}", enc(&asked)), move |s: &mut State, r: Result<serde_json::Value, String>, _| {
+                if let Ok(v) = r {
+                    if let Some(p) = s.play.as_mut().filter(|p| p.item.media_key == asked) {
+                        let range = |o: &serde_json::Value| -> Option<[f64; 2]> {
+                            let a = o.as_array()?;
+                            Some([a.first()?.as_f64()?, a.get(1)?.as_f64()?])
+                        };
+                        if p.item.intro.is_none() { p.item.intro = range(&v["intro"]); }
+                        if p.item.credits.is_none() {
+                            if let Some(r) = range(&v["credits"]) {
+                                eprintln!("jasktv: credits {}:{:02}–{}:{:02} for {}", (r[0] / 60.0) as u32, (r[0] % 60.0) as u32, (r[1] / 60.0) as u32, (r[1] % 60.0) as u32, p.item.media_key);
+                                p.item.credits = Some(r);
+                            }
+                        }
+                    }
+                }
+            });
+        }
         #[cfg(engine)]
         if let Some(v) = &p.video {
             if p.is_live() { p.duration = 0.0; }

@@ -6,7 +6,7 @@
 //! GPU copy can't run, reaches Rune as NV12 or P010 planes in reused buffers (`Planes`). A decoding thread works up to
 //! three pictures ahead of the presenting one, which hands each to Rune as it falls due.
 
-use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
 use std::os::windows::ffi::OsStrExt;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -135,6 +135,9 @@ engine! {
     jp_stats(j: *mut c_void, bytes: *mut i64, read_to: *mut f64, fps: *mut f64);
     jp_ffmpeg_version() -> *const c_char;
     jp_local_minutes(seconds: c_int) -> c_int;
+    jp_tap_gen(j: *mut c_void) -> c_uint;
+    jp_tap_total(j: *mut c_void) -> i64;
+    jp_tap_read(j: *mut c_void, from: i64, out: *mut i16, max: i64) -> i64;
 }
 
 /// The engine for this run, picked once from JASKTV_FFMPEG (stock unless it says deckard). A Deckard engine that
@@ -955,6 +958,14 @@ impl Backend for Video {
     fn checkpoint(&self) -> f64 { Video::checkpoint(self) }
     fn skips(&self) -> (Option<[f64; 2]>, Option<[f64; 2]>) {
         self.get().map(|s| s.skips).unwrap_or_default()
+    }
+    fn tap_gen(&self) -> u32 { self.get().map(|s| unsafe { jp_tap_gen(s.j) }).unwrap_or(0) }
+    fn tap_total(&self) -> u64 { self.get().map(|s| unsafe { jp_tap_total(s.j) }.max(0) as u64).unwrap_or(0) }
+    fn tap_read(&self, from: u64, max: usize) -> Vec<i16> {
+        let mut out = vec![0i16; max];
+        let n = self.get().map(|s| unsafe { jp_tap_read(s.j, from as i64, out.as_mut_ptr(), max as i64) }).unwrap_or(0);
+        out.truncate(n.max(0) as usize);
+        out
     }
     fn duration(&self) -> f64 { Video::duration(self) }
     fn speed(&self) -> f64 { Video::speed(self) }

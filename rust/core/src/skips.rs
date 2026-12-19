@@ -125,6 +125,10 @@ fn bands() -> &'static [usize; 34] {
     })
 }
 
+/// Fingerprints of already-decoded mono 8 kHz audio (a client tapping its own playback): the same
+/// frames `fingerprint` produces from a file, without decoding anything again.
+pub fn prints_of(pcm: &[f32]) -> Vec<u32> { prints(pcm) }
+
 fn prints(pcm: &[f32]) -> Vec<u32> {
     let window: Vec<f32> = (0..FRAME).map(|i| 0.5 - 0.5 * (2.0 * std::f32::consts::PI * i as f32 / FRAME as f32).cos()).collect();
     let edges = bands();
@@ -248,6 +252,18 @@ pub fn prints_for(cache: &Path, id: &str, size: u64, path: &Path, duration: f64)
     let _ = std::fs::create_dir_all(cache);
     let _ = std::fs::write(&file, encode(&p));
     Some(p)
+}
+
+/// Stores prints a client fingerprinted during playback (keyed by the caller's id, no size: the
+/// provider's size isn't always known, and the id already names the file).
+pub fn save_prints(cache: &Path, id: &str, p: &Prints) -> bool {
+    if std::fs::create_dir_all(cache).is_err() { return false; }
+    std::fs::write(cache.join(format!("{id}-v{PRINTS_VERSION}.fp")), encode(p)).is_ok()
+}
+
+/// Prints stored by `save_prints` (or by `prints_for`'s cache, for its ids).
+pub fn read_prints(cache: &Path, id: &str) -> Option<Prints> {
+    decode(&std::fs::read(cache.join(format!("{id}-v{PRINTS_VERSION}.fp"))).ok()?)
 }
 
 fn encode(p: &Prints) -> Vec<u8> {
