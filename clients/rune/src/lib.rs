@@ -1244,6 +1244,13 @@ fn audio_prints_of(buf: &[i16]) -> Vec<u32> {
     jasktv_core::audio_prints(&f)
 }
 
+/// Log-mel features of a tap segment, quantised for the wire (core's classifier input).
+#[cfg(engine)]
+fn mel_of(buf: &[i16]) -> Vec<Vec<u8>> {
+    let f: Vec<f32> = buf.iter().map(|&x| x as f32 / 32768.0).collect();
+    jasktv_core::mel_quantize(&jasktv_core::mel_features(&f))
+}
+
 /// Sends one finished tap segment (head from 0, or tail from its start) to core, which compares it
 /// with neighbouring episodes and shares the detected ranges. Nothing is fetched from the provider:
 /// this is audio the engine already decoded to play.
@@ -1252,8 +1259,13 @@ fn upload_tap_segment(p: &Play, head: bool) {
     let (prints, from) = if head { (audio_prints_of(&p.head_buf), 0.0) } else { (audio_prints_of(&p.tail_buf), p.tail_from) };
     if prints.len() < 234 { return; } // under ~30 s: nothing to compare yet
     let mut body = serde_json::json!({ "key": p.item.media_key, "duration": p.duration });
-    if head { body["head"] = serde_json::json!({ "prints": prints }); }
-    else { body["tail"] = serde_json::json!({ "from": from, "prints": prints }); }
+    if head {
+        body["head"] = serde_json::json!({ "prints": prints });
+        body["melHead"] = serde_json::json!(mel_of(&p.head_buf));
+    } else {
+        body["tail"] = serde_json::json!({ "from": from, "prints": prints });
+        body["melTail"] = serde_json::json!(mel_of(&p.tail_buf));
+    }
     net::post("/api/skips/prints", body.to_string());
 }
 

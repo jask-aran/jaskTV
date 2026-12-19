@@ -37,6 +37,15 @@ pub fn chapter_skips(duration: f64, chapters: Vec<(f64, f64, String)>) -> (Optio
 pub fn audio_prints(pcm: &[f32]) -> Vec<u32> {
     skips::prints_of(pcm)
 }
+
+/// Log-mel features per second of mono 8 kHz audio, and their quantised wire form.
+pub fn mel_features(pcm: &[f32]) -> Vec<[f32; 32]> {
+    skips::mel_features(pcm)
+}
+
+pub fn mel_quantize(features: &[[f32; 32]]) -> Vec<Vec<u8>> {
+    skips::mel_quantize(features)
+}
 mod guides;
 mod meta;
 

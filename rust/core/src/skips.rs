@@ -136,6 +136,67 @@ fn bands() -> &'static [usize; 34] {
 /// frames `fingerprint` produces from a file, without decoding anything again.
 pub fn prints_of(pcm: &[f32]) -> Vec<u32> { prints(pcm) }
 
+/// Log-mel features per second of mono 8 kHz audio: 32 triangular bands (100–4000 Hz), power averaged
+/// over six Hann subframes per second. The classifier's input; `mel_quantize` is its wire form.
+pub fn mel_features(pcm: &[f32]) -> Vec<[f32; 32]> {
+    static FILTERS: OnceLock<Vec<[f32; 1025]>> = OnceLock::new();
+    let filters = FILTERS.get_or_init(mel_filters);
+    let hann: Vec<f32> = (0..2048).map(|n| (0.5 - 0.5 * (2.0 * std::f32::consts::PI * n as f32 / 2047.0).cos())).collect();
+    let mut out = Vec::new();
+    let mut at = 0usize;
+    while at + 8000 <= pcm.len() {
+        let mut power = [0f32; 1025];
+        for off in (0..=5120).step_by(1024) {
+            let mut re: Vec<f32> = (0..2048).map(|n| pcm[at + off + n] * hann[n]).collect();
+            let mut im = vec![0f32; 2048];
+            fft(&mut re, &mut im);
+            for k in 0..1025 { power[k] += re[k] * re[k] + im[k] * im[k]; }
+        }
+        let mut feat = [0f32; 32];
+        for b in 0..32 {
+            let e: f32 = filters[b].iter().zip(&power).map(|(w, p)| w * p / 6.0).sum();
+            feat[b] = (e + 1e-6).log10();
+        }
+        out.push(feat);
+        at += 8000;
+    }
+    out
+}
+
+fn mel_filters() -> Vec<[f32; 1025]> {
+    let hz2mel = |f: f32| 2595.0 * (1.0 + f / 700.0).log10();
+    let mel2hz = |m: f32| 700.0 * (10f32.powf(m / 2595.0) - 1.0);
+    let (lo, hi) = (hz2mel(100.0), hz2mel(4000.0));
+    let edges: Vec<f32> = (0..34).map(|i| mel2hz(lo + (hi - lo) * i as f32 / 33.0)).collect();
+    (0..32).map(|b| {
+        let (l, c, r) = (edges[b], edges[b + 1], edges[b + 2]);
+        let mut row = [0f32; 1025];
+        for (k, w) in row.iter_mut().enumerate() {
+            let f = k as f32 * 8000.0 / 2048.0;
+            *w = if (l..=c).contains(&f) { (f - l) / (c - l) } else if (c..r).contains(&f) { (r - f) / (r - c) } else { 0.0 };
+        }
+        row
+    }).collect()
+}
+
+/// Quantisation range for log-mel values on the wire (u8 per band per second).
+pub const MEL_LOG_MIN: f32 = -6.0;
+pub const MEL_LOG_MAX: f32 = 6.0;
+
+pub fn mel_quantize(features: &[[f32; 32]]) -> Vec<Vec<u8>> {
+    features.iter().map(|f| f.iter().map(|&v| {
+        (((v - MEL_LOG_MIN) / (MEL_LOG_MAX - MEL_LOG_MIN)) * 255.0).round().clamp(0.0, 255.0) as u8
+    }).collect()).collect()
+}
+
+pub fn mel_dequantize(q: &[u8]) -> [f32; 32] {
+    let mut out = [0f32; 32];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = MEL_LOG_MIN + (q.get(i).copied().unwrap_or(0) as f32 / 255.0) * (MEL_LOG_MAX - MEL_LOG_MIN);
+    }
+    out
+}
+
 fn prints(pcm: &[f32]) -> Vec<u32> {
     let window: Vec<f32> = (0..FRAME).map(|i| 0.5 - 0.5 * (2.0 * std::f32::consts::PI * i as f32 / FRAME as f32).cos()).collect();
     let edges = bands();
