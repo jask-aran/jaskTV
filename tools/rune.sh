@@ -51,7 +51,7 @@ if [ "$rune/target/release/jasktv.exe" -nt "/mnt/c/Users/jaska/jaskTV-build/$nam
   running=$(cd /mnt/c && powershell.exe -NoProfile -Command "if (Get-Process $name -ErrorAction SilentlyContinue) { Stop-Process -Name $name; Start-Sleep 1; 'yes' }" | tr -d '\r')
   cp "$rune/target/release/jasktv.exe" "/mnt/c/Users/jaska/jaskTV-build/$name.exe" && echo "copied to jaskTV-build/$name.exe" || echo "NOT COPIED: jaskTV-build/$name.exe"
   if [ -z "${RUNE_NO_RELAUNCH:-}" ]; then
-    (cd /mnt/c && powershell.exe -NoProfile -Command "Start-Process 'C:\Users\jaska\jaskTV-build\$name.exe' -WorkingDirectory 'C:\Users\jaska\jaskTV-build'") && echo "relaunched $name"
+    (cd /mnt/c && powershell.exe -NoProfile -Command "Start-Process 'C:\Users\jaska\jaskTV-build\\$name.exe' -WorkingDirectory 'C:\Users\jaska\jaskTV-build'") && echo "relaunched $name"
   fi
 fi
 # The player's FFmpeg DLLs (see clients/rune/build.rs) beside the exe.
