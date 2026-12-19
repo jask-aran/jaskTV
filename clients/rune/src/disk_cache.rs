@@ -23,8 +23,8 @@ struct Index {
     size: u64,
     fingerprint: String,
     // Each position is a fixed-size disk slot. The value names the source block in that slot.
+    // Slots are in fetch order; EMPTY marks a hole left by retention eviction.
     slots: Vec<u64>,
-    next_slot: usize,
 }
 
 pub struct DiskCache {
@@ -34,7 +34,8 @@ pub struct DiskCache {
     file: File,
     index: Index,
     lookup: HashMap<u64, usize>,
-    capacity: usize,
+    /// Byte cap for this entry this session (see ENTRY_LIMIT/TOTAL_LIMIT in configure).
+    limit_bytes: u64,
     cached_bytes: u64,
     dirty: usize,
     saved: Instant,
@@ -62,7 +63,7 @@ impl DiskCache {
         let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(dir.join("data")).ok()?;
         Some(Box::new(Self {
             root, dir, _lock: lock, file, index: Index::default(), lookup: HashMap::new(),
-            capacity: 0, cached_bytes: 0, dirty: 0, saved: Instant::now(), enabled: false,
+            limit_bytes: 0, cached_bytes: 0, dirty: 0, saved: Instant::now(), enabled: false,
         }))
     }
 
@@ -78,7 +79,6 @@ impl DiskCache {
         let blocks = size.div_ceil(BLOCK as u64);
         let file_len = self.file.metadata().map(|m| m.len()).unwrap_or(0);
         let valid = existing.size == size && existing.fingerprint == fingerprint
-            && existing.slots.len() as u64 <= ENTRY_LIMIT / BLOCK as u64
             && existing.slots.iter().enumerate().all(|(slot, &block)| {
                 block == EMPTY || (block < blocks && slot as u64 * BLOCK as u64 + block_len(size, block) as u64 <= file_len)
             });
@@ -91,17 +91,33 @@ impl DiskCache {
         let current = self.file.metadata().map(|m| m.len()).unwrap_or(0);
         let free_budget = free_bytes(&self.root).saturating_sub(FREE_RESERVE).saturating_add(current);
         let limit = want.min(TOTAL_LIMIT.saturating_sub(other)).min(free_budget);
-        self.capacity = (limit / BLOCK as u64).max(u64::from(limit >= size && size > 0)).min(blocks) as usize;
-        // Allow a final partial block when the source itself fits in the quota.
-        if limit >= size { self.capacity = blocks as usize; }
-        if self.capacity == 0 { return false; }
-        if existing.slots.len() > self.capacity {
-            existing.slots.truncate(self.capacity);
-            if self.file.set_len(self.capacity as u64 * BLOCK as u64).is_err() { return false; }
+        if limit == 0 { return false; }
+        self.limit_bytes = limit;
+        // Oversized entry (e.g. cached whole under a larger cap): keep its head (instant open and
+        // intros) and its most recently fetched tail (where playback stopped, so resume is instant),
+        // evict the middle to EMPTY holes. Never wipe the entry wholesale.
+        let held: u64 = existing.slots.iter().filter(|&&b| b != EMPTY).map(|&b| block_len(size, b) as u64).sum();
+        if held > limit {
+            let mut keep = vec![false; existing.slots.len()];
+            let mut head_budget = limit / 4;
+            for (i, &b) in existing.slots.iter().enumerate() {
+                if b == EMPTY { continue; }
+                let bl = block_len(size, b) as u64;
+                if bl <= head_budget { keep[i] = true; head_budget -= bl; }
+            }
+            let mut tail_budget = limit - limit / 4;
+            for i in (0..existing.slots.len()).rev() {
+                let b = existing.slots[i];
+                if b == EMPTY || keep[i] { continue; }
+                let bl = block_len(size, b) as u64;
+                if bl <= tail_budget { keep[i] = true; tail_budget -= bl; }
+            }
+            for (i, s) in existing.slots.iter_mut().enumerate() {
+                if !keep[i] { *s = EMPTY; }
+            }
         }
         self.lookup = existing.slots.iter().enumerate().filter(|(_, b)| **b != EMPTY)
             .map(|(i, &b)| (b, i)).collect();
-        existing.next_slot %= self.capacity;
         self.index = existing;
         self.cached_bytes = self.lookup.keys().map(|&block| block_len(size, block) as u64).sum();
         self.enabled = true;
@@ -110,7 +126,16 @@ impl DiskCache {
         self.store(0, first);
         // Persist identity before any remaining data can be used by another session.
         if self.commit().is_err() { self.enabled = false; }
+        if self.enabled { self.pin(); }
         self.enabled
+    }
+
+    /// Marks this entry as the most recently played one: prune() never evicts it (see prune), so
+    /// closing an episode keeps its cache for an instant resume next session, within the caps.
+    fn pin(&self) {
+        if let Some(name) = self.dir.file_name() {
+            let _ = fs::write(self.root.join("pinned"), name.to_string_lossy().as_bytes());
+        }
     }
 
     fn lookup(&mut self, block: u64, buf: &mut [u8]) -> usize {
@@ -132,16 +157,16 @@ impl DiskCache {
 
     fn store(&mut self, block: u64, buf: &[u8]) {
         if !self.enabled || buf.is_empty() || buf.len() != block_len(self.index.size, block) || self.lookup.contains_key(&block) { return; }
-        let slot = if self.index.slots.len() < self.capacity {
+        // Byte cap reached: keep everything already loaded for this file. Evicting its earliest blocks
+        // (round-robin from slot 0) is exactly what makes a far rewind redownload; instead new blocks
+        // simply aren't cached this play (reads still come from the provider as usual).
+        if self.cached_bytes + buf.len() as u64 > self.limit_bytes { return; }
+        let slot = if let Some(i) = self.index.slots.iter().position(|&s| s == EMPTY) {
+            i
+        } else {
             if free_bytes(&self.root) < FREE_RESERVE + BLOCK as u64 { return; }
             self.index.slots.push(EMPTY);
             self.index.slots.len() - 1
-        } else {
-            // Slots full: keep everything already loaded for this file. Evicting its earliest blocks
-            // (round-robin from slot 0) is exactly what makes a far rewind redownload; instead new
-            // blocks simply aren't cached this play (reads still come from the provider as usual).
-            // Other entries still prune LRU in configure/prune, above this entry's budget.
-            return;
         };
         if self.file.seek(SeekFrom::Start(slot as u64 * BLOCK as u64)).and_then(|_| self.file.write_all(buf)).is_err() {
             self.enabled = false;
@@ -173,7 +198,7 @@ impl DiskCache {
 
 impl Drop for DiskCache {
     fn drop(&mut self) {
-        if self.enabled { let _ = self.commit(); }
+        if self.enabled { self.pin(); let _ = self.commit(); }
     }
 }
 
@@ -194,19 +219,25 @@ fn free_bytes(path: &Path) -> u64 {
 #[cfg(not(windows))]
 fn free_bytes(_: &Path) -> u64 { u64::MAX }
 
-/// Evict only inactive entries in this dedicated cache, least recently used first.
+/// Evict only inactive entries in this dedicated cache, least recently used first. The pinned
+/// (most recently played) entry is exempt unless it is the active one: closing an episode keeps
+/// its cache so resuming it next session is instant, within the entry/total caps.
 fn prune(root: &Path, active: &Path, budget: u64) -> u64 {
+    let pinned = fs::read_to_string(root.join("pinned")).unwrap_or_default();
+    let pinned = pinned.trim();
     let mut entries: Vec<_> = fs::read_dir(root).ok().into_iter().flatten().flatten().filter_map(|e| {
         let path = e.path();
         let name = e.file_name();
         let name = name.to_str()?;
-        if path == active || name.len() != 64 || !name.bytes().all(|b| b.is_ascii_hexdigit()) || !e.file_type().ok()?.is_dir() { return None; }
+        if path == active || name == pinned || name.len() != 64 || !name.bytes().all(|b| b.is_ascii_hexdigit()) || !e.file_type().ok()?.is_dir() { return None; }
         let data = fs::metadata(path.join("data")).ok()?;
         let used = fs::metadata(path.join("index.json")).ok().and_then(|m| m.modified().ok()).unwrap_or(SystemTime::UNIX_EPOCH);
         Some((used, data.len(), path))
     }).collect();
     entries.sort_by_key(|(used, _, _)| *used);
-    let mut total = entries.iter().map(|(_, bytes, _)| *bytes).sum::<u64>();
+    // The pinned entry is exempt from deletion but not from the budget arithmetic.
+    let pinned_bytes = if pinned.is_empty() { 0 } else { fs::metadata(root.join(pinned).join("data")).map(|m| m.len()).unwrap_or(0) };
+    let mut total = entries.iter().map(|(_, bytes, _)| *bytes).sum::<u64>() + pinned_bytes;
     for (_, bytes, path) in entries {
         if total <= budget { break; }
         let Ok(lock) = OpenOptions::new().read(true).write(true).open(path.join("lock")) else { continue };
@@ -250,7 +281,7 @@ extern "C" fn has(ctx: *mut c_void, block: i64) -> i32 {
 extern "C" fn can_prefetch(ctx: *mut c_void) -> i32 {
     let cache = unsafe { &*ctx.cast::<DiskCache>() };
     // A background operation never evicts already-downloaded media.
-    (cache.enabled && cache.index.slots.len() < cache.capacity && free_bytes(&cache.root) >= FREE_RESERVE + BLOCK as u64) as i32
+    (cache.enabled && cache.cached_bytes < cache.limit_bytes && free_bytes(&cache.root) >= FREE_RESERVE + BLOCK as u64) as i32
 }
 
 extern "C" fn bytes(ctx: *mut c_void) -> i64 {
