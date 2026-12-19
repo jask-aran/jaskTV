@@ -578,6 +578,22 @@ impl Api {
                 intros.extend(pair.0);
                 credits.extend(pair.2);
             }
+            if compared == 0 {
+                // No neighbours fingerprinted yet: the same theme often opens and closes the episode,
+                // so match this episode's head against its own tail (exact audio, no heuristics).
+                let frames = |s: f64| (s / crate::skips::STEP).round() as usize;
+                if let Some((i2, j2, n)) = crate::skips::shared(&mine.head, &mine.tail, frames(20.0), frames(330.0)) {
+                    let at = |from: f64, i: usize, dur: f64| -> [f64; 2] {
+                        let (mut s, mut e) = (from + i as f64 * crate::skips::STEP, from + (i + n) as f64 * crate::skips::STEP);
+                        if s < 3.0 { s = 0.0; }
+                        if dur - e < 15.0 { e = dur; }
+                        [(s * 10.0).round() / 10.0, (e * 10.0).round() / 10.0]
+                    };
+                    intros.push(at(0.0, i2, mine.duration));
+                    credits.push(at(mine.tail_from, j2, mine.duration));
+                    compared = 1;
+                }
+            }
             let (intro, credits) = (crate::skips::pick(&intros, compared), crate::skips::pick(&credits, compared));
             if intro.is_none() && credits.is_none() { continue; }
             let Some(key) = episodes[j]["mediaKey"].as_str() else { continue };
