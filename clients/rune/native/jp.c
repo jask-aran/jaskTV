@@ -128,6 +128,10 @@ typedef struct Jp {
     // Read-ahead, for the stats and the seek bar: bytes read from the source, and the latest video time read.
     volatile LONG64 bytes_read;
     double read_to;
+    // Baseline for the measured average bitrate the disk-prefetch budget derives from (demux
+    // thread only; -1 until the first packet after an open/seek rebases it).
+    double avg_base_time;
+    int64_t avg_base_bytes;
     int tempo_milli;
     AVFilterGraph *tgraph;
     AVFilterContext *tsrc, *tsink;
@@ -289,26 +293,44 @@ static void cache_extend_run(CacheIO *c) {
     InterlockedExchange64(&c->ahead_end, end);
 }
 
-// Network fetch budget, shared by on-demand fills and ahead-prefetch alike: every block taken from
-// the source draws from one token bucket, so filling the cache (paused, playing, seeking) can't
-// hammer the connection at whatever speed the provider will give. 15 MiB/s ≈ 126 Mbps — well above
-// a stream's bitrate, far below an unthrottled burst. Demand fills wait for tokens; prefetch
-// defers without fetching until the bucket refills, so playback always wins the budget. Demux
-// thread only (like the cache map), so the bucket needs no lock.
-#define FETCH_RATE_BYTES (15LL << 20)
+// Disk-prefetch budget: the RAM packet queues (demand fills) run unthrottled, so the in-memory
+// buffer fills as fast as the source gives; only ahead-of-playback disk fetching is rationed, to
+// 1.2x the stream's measured average bitrate (demuxed bytes per media second over a rolling
+// ~2-minute window, clamped 1-20 MiB/s). The disk runway therefore builds up slowly instead of
+// hammering the connection at whatever speed the provider will give, while playback itself is
+// never budget-starved. Demux thread only (like the cache map), so the bucket needs no lock.
 #define FETCH_BURST_BYTES (4LL << 20)
-static int fetch_gate(CacheIO *c, int64_t bytes, int wait) {
-    for (;;) {
-        ULONGLONG now = GetTickCount64();
-        ULONGLONG dt = now - c->fetch_last_ms;
-        if (dt > 1000) dt = 1000;
-        c->fetch_last_ms = now;
-        c->fetch_tokens += (int64_t)dt * FETCH_RATE_BYTES / 1000;
-        if (c->fetch_tokens > FETCH_BURST_BYTES) c->fetch_tokens = FETCH_BURST_BYTES;
-        if (c->fetch_tokens >= bytes) { c->fetch_tokens -= bytes; return 1; }
-        if (!wait || c->j->quit) return 0;
-        Sleep(5);
+static int64_t prefetch_rate(Jp *j) {
+    int64_t now_bytes = j->bytes_read;
+    double now_t = j->read_to;
+    if (j->avg_base_time < 0) {
+        if (now_t <= 0) return 1LL << 20;
+        j->avg_base_time = now_t;
+        j->avg_base_bytes = now_bytes;
+        return 1LL << 20;
     }
+    double dt = now_t - j->avg_base_time;
+    if (dt > 120.0) {
+        j->avg_base_time = now_t;
+        j->avg_base_bytes = now_bytes;
+        return 1LL << 20;
+    }
+    if (dt < 5.0) return 1LL << 20;
+    int64_t rate = (int64_t)((double)(now_bytes - j->avg_base_bytes) / dt * 1.2);
+    if (rate < (1LL << 20)) rate = 1LL << 20;
+    if (rate > (20LL << 20)) rate = 20LL << 20;
+    return rate;
+}
+static int fetch_gate(CacheIO *c, int64_t bytes) {
+    ULONGLONG now = GetTickCount64();
+    ULONGLONG dt = now - c->fetch_last_ms;
+    if (dt > 1000) dt = 1000;
+    c->fetch_last_ms = now;
+    c->fetch_tokens += (int64_t)dt * prefetch_rate(c->j) / 1000;
+    if (c->fetch_tokens > FETCH_BURST_BYTES) c->fetch_tokens = FETCH_BURST_BYTES;
+    if (c->fetch_tokens < bytes) return 0;
+    c->fetch_tokens -= bytes;
+    return 1;
 }
 
 // Read one source block, using the existing HTTP connection whenever its position already matches.
@@ -316,8 +338,9 @@ static int cache_fetch(CacheIO *c, int64_t block, int64_t prefetch_end) {
     int64_t offset = block * (int64_t)CACHE_BLOCK;
     if (offset >= c->size) return AVERROR_EOF;
     int want = (int)((c->size - offset < CACHE_BLOCK) ? c->size - offset : CACHE_BLOCK);
-    // Budgeted fetch (prefetch_end >= 0 is the ahead path: defer rather than wait).
-    if (!fetch_gate(c, want, prefetch_end < 0)) return c->j->quit ? AVERROR_EOF : AVERROR(EAGAIN);
+    // Disk prefetch is budgeted; demand fills (playback, seeks, probing) are not: the RAM queues
+    // fill ahead as fast as the source gives, the disk runway beyond them builds up slowly.
+    if (prefetch_end >= 0 && !fetch_gate(c, want)) return AVERROR(EAGAIN);
     if (avio_tell(c->source) != offset && avio_seek(c->source, offset, SEEK_SET) != offset)
         return AVERROR(EIO);
     int n = avio_read(c->source, c->scratch, want);
@@ -1063,7 +1086,7 @@ static DWORD WINAPI demux(void *arg) {
         if (j->seek_req) {
             double t = j->seek_to;
             int forward = j->forward, serial = j->serial;
-            j->seek_req = 0; j->read_to = 0;
+            j->seek_req = 0; j->read_to = 0; j->avg_base_time = -1;
             ReleaseSRWLockExclusive(&j->lock);
             int r = seek_keyframe(j, t, forward);
             AcquireSRWLockExclusive(&j->lock);
@@ -1316,6 +1339,8 @@ __declspec(dllexport) int jp_start(Jp *j, int audio) {
     char err[128];
     if (open_audio(j, audio, err, sizeof err) < 0) return -1;
     j->selected_audio = audio;
+    j->avg_base_time = -1;
+    j->avg_base_bytes = 0;
     j->thread = CreateThread(NULL, 0, demux, j, 0, NULL);
     return j->thread != NULL;
 }

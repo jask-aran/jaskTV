@@ -1309,16 +1309,8 @@ impl State {
         item.next = queue.clone();
         self.play(item, queue);
         if let Some(p) = &mut self.play { p.tried_sources = tried; }
-        // Let the old stream's provider connection die before opening the new one: a
-        // single-connection provider stalls (rather than refuses) a second open while the first
-        // is still closing, which otherwise reads as an endless spinner. The just-opened backend
-        // is replaced before its delay elapses, so nothing extra connects.
-        #[cfg(engine)]
-        if let Some(p) = &mut self.play {
-            let url = net::url(&format!("/api/direct?k={}", enc(&p.item.media_key)));
-            p.video = Some(backend::open(url, p.checkpoint, self.waker.clone(), self.prefs.clone(), std::time::Duration::from_secs(2)));
-            p.apply_volume();
-        }
+        // No open delay needed here: the new backend's open thread waits for the old backend's
+        // jp_close (provider slot released) before connecting — see LAST_JP_CLOSE in video.rs.
     }
 
     /// After a busy exhaustion fetched the sources: switch to the best untried non-torrent copy.
@@ -2194,7 +2186,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 // direct play again shortly, for up to about 20 s, rather than the server's stream.
                 // A timed-out open is a stalled provider connection, not a full one: retry it
                 // briefly, then let the fallback below switch source instead of spinning for minutes.
-                let busy_limit = if why.contains("timed out") { 3 } else { 10 };
+                let busy_limit = if why.contains("timed out") { 5 } else { 10 };
                 if why.contains("5XX") && p.busy_tries < busy_limit {
                     p.busy_tries += 1;
                     eprintln!("jasktv: the provider is busy ({why}); trying again ({})", p.busy_tries);

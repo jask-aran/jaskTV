@@ -233,11 +233,18 @@ struct Shared {
 unsafe impl Send for Shared {}
 unsafe impl Sync for Shared {}
 
+/// When the last backend's jp_close finished (its provider connection released). A new open waits
+/// for this plus a beat before connecting: providers allow one stream per account, and opening
+/// while the previous backend is still tearing down stalls the new open indefinitely — which
+/// then looked exactly like a dead source and failed over to another one.
+static LAST_JP_CLOSE: Mutex<Option<Instant>> = Mutex::new(None);
+
 impl Drop for Shared {
     fn drop(&mut self) {
         // Last reference, including both workers. The interrupt token lives through jp_close.
         self.quit.store(true, Ordering::Release);
         unsafe { jp_close(self.j) };
+        if let Ok(mut last) = LAST_JP_CLOSE.lock() { *last = Some(Instant::now()); }
     }
 }
 
@@ -300,6 +307,19 @@ impl Video {
         let (slot, failed) = (Arc::downgrade(&v.shared), v.opening_error.clone());
         std::thread::spawn(move || {
             std::thread::sleep(delay);
+            if quit.load(Ordering::Relaxed) { return; }
+            // Serialize with the previous backend's teardown: don't connect until its jp_close
+            // has released the provider slot (plus a beat for the provider to notice).
+            loop {
+                let until = LAST_JP_CLOSE.lock().ok().and_then(|last| (*last).and_then(|t| t.checked_add(Duration::from_secs(1))));
+                match until {
+                    Some(t) if t > Instant::now() => {
+                        if quit.load(Ordering::Relaxed) { return; }
+                        std::thread::sleep((t - Instant::now()).min(Duration::from_millis(200)));
+                    }
+                    _ => break,
+                }
+            }
             if quit.load(Ordering::Relaxed) { return; }
             let opened = start_playing(&url, start, surface, waker.clone(), quit, gain, prefs);
             match opened {
