@@ -3451,6 +3451,27 @@ fn player(s: &State, p: &Play, w: f32, h: f32) -> El {
         if p.muted { "Unmute" } else { "Mute" },
         (p.volume * 100.0).round()
     );
+    // Inline volume slider beside the mute button: 0..200% (past the midpoint tick is boost,
+    // applied as software gain in the audio worker). Hidden in the compact controls row.
+    let volume_slider = if compact {
+        el().size(0.0, 0.0)
+    } else {
+        let frac = (p.volume / 2.0).clamp(0.0, 1.0);
+        el().key("volume-slider").w(110.0).h(30.0).center().cursor(Cursor::Pointer)
+            .help("Volume (up to 200%)")
+            .on_drag(move |s: &mut State, d: &mut rune::Drag, _: &mut Tx| {
+                if d.w <= 0.0 { return; }
+                let target = (d.x / d.w).clamp(0.0, 1.0) * 2.0;
+                if let Some(p) = &mut s.play {
+                    p.shown_until = s.clock + 3.0;
+                    p.adjust_volume(Some(target - p.volume));
+                }
+            })
+            .child(el().w_full().h(4.0).radius(2.0).fill(white(0.25))
+                .child(el().h_full().w(110.0 * frac).fill(Color::WHITE)))
+            .child(el().pin(Some(54.0), Some(9.0), None, None).size(2.0, 12.0).fill(white(0.4)))
+            .child(el().pin(Some(110.0 * frac - 5.0), Some(10.0), None, None).size(10.0, 10.0).radius(5.0).fill(Color::WHITE))
+    };
     buttons = buttons
         .child(
             player_circle(
@@ -3469,6 +3490,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32) -> El {
                 }
             }),
         )
+        .child(volume_slider)
         .child(
             label(
                 if p.is_live() {

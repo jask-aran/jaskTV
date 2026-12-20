@@ -948,7 +948,13 @@ fn audio_loop(s: &Shared) {
             continue;
         }
         if n <= 0 { continue; }
-        let samples = unsafe { std::slice::from_raw_parts(data, n as usize * 2) };
+        let samples = unsafe { std::slice::from_raw_parts_mut(data.cast_mut(), n as usize * 2) };
+        // Boost above 100% can't go through the endpoint volume (clamped 0..1 in Rune), so scale
+        // the samples themselves once per buffer; the endpoint then sits at min(gain, 1) below.
+        let boost = f32::from_bits(s.gain.load(Ordering::Relaxed)).max(1.0);
+        if boost > 1.0 {
+            for x in samples.iter_mut() { *x *= boost; }
+        }
         let mut done = 0usize;
         while done < n as usize && !s.quit.load(Ordering::Acquire) {
             let mut c = s.clock.lock().unwrap();
@@ -958,7 +964,7 @@ fn audio_loop(s: &Shared) {
                 if c.audio_base.is_none() {
                     done = ((c.hold - pts) * 48_000.0 / c.speed).round().max(0.0) as usize;
                     if done >= n as usize { break; }
-                    out.set_volume(f32::from_bits(s.gain.load(Ordering::Relaxed)));
+                    out.set_volume(f32::from_bits(s.gain.load(Ordering::Relaxed)).min(1.0));
                     c.audio_base = Some(pts + done as f64 * c.speed / 48_000.0);
                     c.base_heard = out.heard_frames();
                 }

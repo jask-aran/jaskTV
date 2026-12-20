@@ -237,7 +237,7 @@ impl Play {
     }
     pub fn adjust_volume(&mut self, delta: Option<f32>) {
         if let Some(by) = delta {
-            self.volume = (self.volume + by).clamp(0.0, 1.0);
+            self.volume = (self.volume + by).clamp(0.0, 2.0);
             self.muted = false;
         } else { self.muted = !self.muted; }
         self.apply_volume();
@@ -1416,7 +1416,7 @@ impl State {
             #[cfg(engine)]
             pause_after_recovery: false,
             shown_until: self.clock + 3.0, scrub: None, hover_at: None, error: None, retry_requested: false, retry_at: 0.0,
-            volume: 1.0, muted: false, fill: self.prefs.fill, player_menu: None, stats_open: false, stream: StreamStats::default(), was_shown: true, drawn: None,
+            volume: self.prefs.volume, muted: false, fill: self.prefs.fill, player_menu: None, stats_open: false, stream: StreamStats::default(), was_shown: true, drawn: None,
             #[cfg(engine)]
             video: Some(video),
             #[cfg(engine)]
@@ -1988,10 +1988,17 @@ fn save_position(handle: &AppHandle<State>, p: &mut Play, final_: bool) {
 fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     // Publish playback to the Windows media session (no-op elsewhere / with nothing playing).
     smtc::sync(s);
+    // Persist volume changes (slider, keys) as they happen.
+    if let Some(p) = &s.play {
+        if p.volume != s.prefs.volume {
+            s.prefs.volume = p.volume;
+            s.prefs.save();
+        }
+    }
     s.clock = now;
     // Returning from a title page: restore the scroll saved for this destination/scope.
     if s.open.len() < s.prev_open_len && s.open.is_empty() && s.results.is_none() && s.searched.is_empty() {
-        let y = s.page_scroll[s.filter_slot()];
+        let y = if s.personal_collection.is_some() { s.personal_scroll } else { s.page_scroll[s.scroll_slot()] };
         if y > 0.0 { tx.scroll_to_y("page", y); }
     }
     s.prev_open_len = s.open.len();

@@ -24,6 +24,8 @@ pub struct Prefs {
     pub match_frame_rate: bool,
     /// Player aspect: false = fit content (the whole picture, letterboxed), true = fill (cropped to the screen).
     pub fill: bool,
+    /// Player volume as a gain (1.0 = 100%; the slider/boost range is 0..2).
+    pub volume: f32,
     /// The family PIN, kept as a hash (`pin_hash`), or empty when none is set.
     pub pin: String,
     /// Live TV categories hidden behind the PIN.
@@ -46,7 +48,7 @@ pub fn pin_hash(pin: &str) -> String {
 }
 
 impl Default for Prefs {
-    fn default() -> Self { Prefs { size: 0, glass: 1, background: 0, reduce_motion: false, autoplay: true, audio_language: 0, source_height: 0, subtitles: 0, match_frame_rate: true, fill: false, pin: String::new(), hidden: Vec::new(), hidden_unlocked: false, welcomed: false, server_base: String::new(), server_secret: String::new() } }
+    fn default() -> Self { Prefs { size: 0, glass: 1, background: 0, reduce_motion: false, autoplay: true, audio_language: 0, source_height: 0, subtitles: 0, match_frame_rate: true, fill: false, volume: 1.0, pin: String::new(), hidden: Vec::new(), hidden_unlocked: false, welcomed: false, server_base: String::new(), server_secret: String::new() } }
 }
 
 #[cfg(target_os = "android")]

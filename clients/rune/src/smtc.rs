@@ -50,26 +50,44 @@ struct Smtc {
 #[cfg(windows)]
 static SMTC: Mutex<Option<Smtc>> = Mutex::new(None);
 
+/// Last session-create attempt: creation is retried from poll, but a failing GetForWindow must
+/// not spin (and log) every poll tick.
+#[cfg(windows)]
+static LAST_CREATE: Mutex<Option<Instant>> = Mutex::new(None);
+
 #[cfg(windows)]
 fn span(sec: f64) -> TimeSpan {
     TimeSpan { Duration: (sec * 10_000_000.0) as i64 }
 }
 
+/// Diagnostic log (creation failures are otherwise invisible: the app has no console attached).
+#[cfg(windows)]
+fn log(msg: &str) {
+    use std::io::Write;
+    let base = std::env::var_os("APPDATA").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(base.join("jaskTV").join("smtc.log")) {
+        let _ = writeln!(f, "{msg}");
+    }
+}
+
 /// Our top-level window: the visible window owned by this process (Rune creates it after setup).
+/// LPARAM carries a (pid, found) pair: the callback compares HWND owners against the pid and
+/// stops at the first visible match.
 #[cfg(windows)]
 fn find_window() -> Option<HWND> {
     unsafe extern "system" fn collect(hwnd: HWND, lparam: LPARAM) -> windows::core::BOOL {
+        let state = unsafe { &mut *(lparam.0 as *mut (u32, HWND)) };
         let mut pid = 0u32;
         unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)); }
-        if pid as u32 == lparam.0 as u32 && IsWindowVisible(hwnd).as_bool() {
-            unsafe { *(lparam.0 as *mut HWND) = hwnd; }
+        if pid == state.0 && IsWindowVisible(hwnd).as_bool() {
+            state.1 = hwnd;
             return false.into();
         }
         true.into()
     }
-    let mut found = HWND(std::ptr::null_mut());
-    unsafe { EnumWindows(Some(collect), LPARAM((&mut found as *mut HWND) as isize)); }
-    (!found.0.is_null()).then_some(found)
+    let mut state = (std::process::id(), HWND(std::ptr::null_mut()));
+    unsafe { EnumWindows(Some(collect), LPARAM((&mut state as *mut (u32, HWND)) as isize)); }
+    (!state.1.0.is_null()).then_some(state.1)
 }
 
 /// SMTC button numbers are SystemMediaTransportControlsButton's values; the actions mirror
@@ -96,9 +114,22 @@ fn command(s: &mut State, tx: &mut Tx, button: i32) {
 fn create(handle: AppHandle<State>) -> Option<Smtc> {
     // The framework may already have initialized WinRT on this thread; either way, ignore the result.
     let _ = unsafe { RoInitialize(RO_INIT_SINGLETHREADED) };
-    let hwnd = find_window()?;
-    let interop = factory::<SystemMediaTransportControls, ISystemMediaTransportControlsInterop>().ok()?;
-    let controls: SystemMediaTransportControls = unsafe { interop.GetForWindow(hwnd).ok()? };
+    let hwnd = match find_window() {
+        Some(h) => h,
+        None => { log("create: window not found"); return None; }
+    };
+    let interop = match factory::<SystemMediaTransportControls, ISystemMediaTransportControlsInterop>() {
+        Ok(v) => v,
+        Err(e) => { log(&format!("create: interop factory: {e}")); return None; }
+    };
+    let controls: SystemMediaTransportControls = match unsafe { interop.GetForWindow(hwnd) } {
+        Ok(v) => v,
+        Err(e) => { log(&format!("create: GetForWindow: {e}")); return None; }
+    };
+    log("create: session created");
+    // Enabled is what lets this session take exclusive control of media keys while playing
+    // (and relinquish it again when the status goes Closed below).
+    let _ = controls.SetIsEnabled(true);
     for on in [
         controls.SetIsPlayEnabled(true),
         controls.SetIsPauseEnabled(true),
@@ -115,6 +146,7 @@ fn create(handle: AppHandle<State>) -> Option<Smtc> {
     let _ = controls.ButtonPressed(&TypedEventHandler::new(
         move |_: Ref<SystemMediaTransportControls>, args: Ref<SystemMediaTransportControlsButtonPressedEventArgs>| -> Result<()> {
             let button = args.unwrap().Button()?.0;
+            log(&format!("button {button}"));
             h.update(move |s, tx| command(s, tx, button));
             Ok(())
         },
@@ -168,7 +200,11 @@ pub fn sync(s: &State) {
         }
     }
     if slot.is_none() {
-        *slot = create(s.handle.clone());
+        let due = LAST_CREATE.lock().map(|t| t.map_or(true, |t| t.elapsed() >= Duration::from_secs(5))).unwrap_or(true);
+        if due {
+            if let Ok(mut t) = LAST_CREATE.lock() { *t = Some(Instant::now()); }
+            *slot = create(s.handle.clone());
+        }
     }
     let Some(m) = slot.as_mut() else { return };
     let (title, artist, playing, live, queued, t, duration) = snap.unwrap();
@@ -177,6 +213,7 @@ pub fn sync(s: &State) {
     if m.status != status.0 {
         let _ = m.controls.SetPlaybackStatus(status);
         m.status = status.0;
+        log(&format!("status {} title={title}", status.0));
     }
     let next = live || queued;
     if m.next != next {
