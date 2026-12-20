@@ -1777,7 +1777,15 @@ impl Api {
                 let Some(id) = tmdb else { continue };
                 if !seen.insert((show, id)) { continue; }
                 let info = if show { ix.tv.get(&id) } else { ix.movies.get(&id) };
-                if let Some(info) = info { cards.push(info_card(info, show, 0)); }
+                if let Some(info) = info {
+                    // Best copy quality and the owned mark, as the home shelves carry them: the
+                    // watchlist poster's badges draw from the same fields everywhere else.
+                    let q = if show { ix.shows.get(&id).map(|v| v.iter().map(|c| c.quality).max().unwrap_or(0)).unwrap_or(0) }
+                        else { ix.films.get(&id).map(|v| v.iter().map(|c| c.quality).max().unwrap_or(0)).unwrap_or(0) };
+                    let mut c = info_card(info, show, q);
+                    c["owned"] = json!(mine.iter().any(|o| o.show == show && o.tmdb == Some(id)));
+                    cards.push(c);
+                }
                 else if let Some(o) = mine.iter().find(|o| o.show == show && o.tmdb == Some(id)) { cards.push(o.card.clone()); }
             }
         });

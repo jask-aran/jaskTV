@@ -150,7 +150,7 @@ pub(super) fn card_image(card: &Card, wide: bool) -> Option<String> {
 // Building an eager grid doesn't mean every poster in it is visible.
 fn card_art(s: &State, card: &Card, wide: bool, b: El) -> El {
     let url = card_image(card, wide);
-    let logo = if wide { None } else { card.network_logo.as_ref().filter(|l| !l.is_empty()).map(|l| net::image(l, "w154")) };
+    let logo = card.network_logo.as_ref().filter(|l| !l.is_empty()).map(|l| net::image(l, "w154"));
     let img = url.as_ref().and_then(|u| s.images.loaded(u));
     picture(b.key(format!("art-{}", card.key)), img)
         .on_visible(move |s: &mut State, visible, _| {
@@ -1057,61 +1057,25 @@ fn watching_card(s: &State, w: &Watching, n: usize, line: &str) -> El {
 
 fn watchlist_card(s: &State, card: &Card, n: usize) -> El {
     const W: f32 = 138.0;
-    let mut img = card_art(s, card, false, el().w(W).h(W * 1.5).radius(8.0).clip_rounded(8.0).fill(c(0x26231F)));
-    // The same frost badges search/browse posters carry: TMDB rating + status chips bottom-left,
-    // quality/network pill top-right, owned check top-left.
-    {
-        let mut chips = row().pin(Some(5.0), None, Some(8.0), Some(5.0)).gap(3.0).items_center();
-        if let Some(r) = card.rating.filter(|r| *r > 0.0) {
-            chips = chips.child(row().h(18.0).px(4.0).gap(3.0).radius(5.0).items_center().fill(black(0.7))
-                .child(el().h(10.0).px(2.0).radius(2.0).center().fill(c(0x01B4E4)).child(label("TMDB", 7.0, 900.0, Color::BLACK)))
-                .child(label(format!("{r:.1}"), 10.0, 500.0, c(0xF2F2F2))));
-        }
-        if let Some(st) = &card.status {
-            chips = chips.child(el().h(18.0).px(5.0).radius(5.0).center().fill(black(0.7)).child(label(st.clone(), 10.0, 500.0, c(0xF2F2F2)).truncate()));
-        }
-        img = img.child(chips);
-        if card.owned || card.mine {
-            img = img.child(el().pin(Some(6.0), Some(6.0), None, None).size(20.0, 20.0).radius(10.0).fill(Color::WHITE).center().help("On your server")
-                .child(label("✓", 12.0, 800.0, Color::BLACK)));
-        }
-        let logo = card.network_logo.as_deref().filter(|l| !l.is_empty()).and_then(|l| s.images.loaded(&net::image(l, "w154")));
-        if quality(card.quality).is_some() || logo.is_some() {
-            let mut pill = frost(row().pin(None, Some(-6.0), Some(-6.0), None).h(20.0).px(6.0).gap(5.0).radius(10.0).items_center());
-            if let Some(q) = quality(card.quality) {
-                pill = pill.child(el().h(12.0).px(3.0).radius(3.0).center().border(1.0, white(0.8)).child(label(q, 9.0, 700.0, Color::WHITE)));
-            }
-            if let Some(img2) = logo {
-                let lw = img2.size().filter(|[_, h]| *h > 0).map(|[w, h]| (w as f32 / h as f32 * 10.0).min(34.0)).unwrap_or(34.0);
-                pill = pill.child(el().w(lw).h(10.0).pixels_fit(img2.pixels(), SurfaceFit::Fit).pixels_tint(Color::WHITE));
-            }
-            img = img.child(pill);
-        }
-    }
-    if let Some(a) = card.activity.as_ref().filter(|a| a.progress > 0.0 && !a.completed) {
-        img = img.child(el().pin(Some(0.0), None, Some(0.0), Some(0.0)).h(4.0).fill(white(0.25))
-            .child(el().h_full().w(W * a.progress.clamp(0.0, 1.0) as f32).fill(Color::WHITE)));
-        // The link to Continue Watching: an in-progress show's poster keeps the title's identity, with
-        // the resume episode's still as a small inset (only when it isn't just the backdrop/poster again).
-        if card.show {
-            if let Some(still) = a.art.as_deref().filter(|x| !x.is_empty() && Some(*x) != card.backdrop.as_ref().map(|b| b.as_str()) && Some(*x) != card.poster.as_ref().map(|b| b.as_str())) {
-                let thumb = art(s, Some(still), "w300", el().w(62.0).h(35.0).radius(6.0).clip_rounded(6.0).fill(c(0x26231F)).border(1.0, white(0.35)));
-                img = img.child(el().pin(None, None, Some(10.0), Some(6.0)).child(thumb));
-            }
-        }
-    }
+    let progress = card.activity.as_ref().filter(|a| a.progress > 0.0 && !a.completed).map(|a| a.progress);
+    // The link to Continue Watching: an in-progress show's poster keeps the title's identity, with
+    // the resume episode's still as a small inset (only when it isn't just the backdrop/poster again).
+    let still = if card.show {
+        card.activity.as_ref().and_then(|a| a.art.as_deref())
+            .filter(|x| !x.is_empty() && Some(*x) != card.backdrop.as_ref().map(|b| b.as_str()) && Some(*x) != card.poster.as_ref().map(|b| b.as_str()))
+            .filter(|_| progress.is_some())
+            .map(str::to_string)
+    } else { None };
     let (detail, status) = match &card.activity {
         Some(a) if a.completed => (a.detail.clone().filter(|d| !d.is_empty()).or_else(|| card.year.map(|y| y.to_string())).unwrap_or_default(), if card.show { "Caught up".into() } else { "Watched".into() }),
         Some(a) => (a.detail.clone().filter(|d| !d.is_empty()).or_else(|| card.year.map(|y| y.to_string())).unwrap_or_default(), if a.new_episode { "New episode".into() } else if a.up_next { "Up next".into() } else { a.left.clone().unwrap_or_else(|| "In progress".into()) }),
         None => (card.year.map(|y| y.to_string()).unwrap_or_default(), "Not started".into()),
     };
-    let target = card.clone();
-    col().key(format!("watchlist-{n}")).w(W).gap(3.0).cursor(Cursor::Pointer)
-        .hover_scale(1.03).on_hover_change(hover(card)).tv_follow(card, Some("watchlist"), &format!("watchlist-{n}"))
-        .tv().on_press(move |s: &mut State, tx: &mut Tx| s.open_card(target.clone(), tx))
-        .child(img).child(label(card.title.clone(), 14.0, 600.0, c(INK)).wrap().max_lines(2).pt(5.0))
-        .child(label(detail, 12.0, 400.0, c(DIM)).truncate().h(17.0))
-        .child(label(status, 12.0, 500.0, c(0xDADADA)).truncate().h(17.0))
+    media_card(s, card, W, format!("watchlist-{n}"), Some("watchlist"), CardOpts {
+        wide: false, below: true, scale: 1.03,
+        adorn: Adorn { progress, ..Adorn::default() },
+        caption: Some((detail, status)), still,
+    })
 }
 
 fn search_field(s: &State) -> El {
@@ -1327,65 +1291,141 @@ fn badge(t: impl Into<String>) -> El {
 /// the quality (outlined "4K") with the network's logo in a frosted pill, both overhanging the top corners by 6; the
 /// score with its TMDB tag and the status as dark chips at the foot; a check when it's on your server. The title
 /// under it on two lines.
-fn poster_card(s: &State, card: &Card, width: f32, key: String, line: Option<&str>) -> El {
-    const O: f32 = 6.0;
-    let ph = width * 1.5;
-    let art_el = card_art(s, card, false, el().w(width).h(ph).radius(8.0).clip_rounded(8.0).fill(c(0x26231F)));
-    let mut chips = row().pin(Some(5.0), None, Some(5.0), Some(5.0)).gap(3.0).items_center();
-    if let Some(r) = card.rating.filter(|r| *r > 0.0) {
-        chips = chips.child(row().h(18.0).px(4.0).gap(3.0).radius(5.0).items_center().fill(black(0.7))
-            .child(el().h(10.0).px(2.0).radius(2.0).center().fill(c(0x01B4E4)).child(label("TMDB", 7.0, 900.0, Color::BLACK)))
-            .child(label(format!("{r:.1}"), 10.0, 500.0, c(0xF2F2F2))));
-    }
-    if let Some(st) = &card.status {
-        chips = chips.child(el().h(18.0).px(5.0).radius(5.0).center().fill(black(0.7)).child(label(st.clone(), 10.0, 500.0, c(0xF2F2F2)).truncate()));
-    }
-    let mut poster = el().w(width).h(ph).child(art_el).child(chips);
-    if card.owned || card.mine {
-        poster = poster.child(el().pin(None, None, Some(6.0), Some(6.0)).size(20.0, 20.0).radius(10.0).fill(Color::WHITE).center().help("On your server")
-            .child(label("✓", 12.0, 800.0, Color::BLACK)));
-    }
-    if let Some(rank) = card.rank {
-        poster = poster.child(frost(el().absolute(-O, -O).size(24.0, 24.0).radius(12.0).center())
-            .child(label(rank.to_string(), 12.0, 700.0, Color::WHITE)));
-    }
-    let logo = card.network_logo.as_deref().filter(|l| !l.is_empty()).and_then(|l| s.images.loaded(&net::image(l, "w154")));
-    let q = quality(card.quality);
-    if q.is_some() || logo.is_some() {
-        let mut pill = frost(row().pin(None, Some(-O), Some(-O), None).h(20.0).px(6.0).gap(5.0).radius(10.0).items_center());
-        if let Some(q) = q {
-            pill = pill.child(el().h(12.0).px(3.0).radius(3.0).center().border(1.0, white(0.8)).child(label(q, 9.0, 700.0, Color::WHITE)));
-        }
-        if let Some(img) = logo {
-            let lw = img.size().filter(|[_, h]| *h > 0).map(|[w, h]| (w as f32 / h as f32 * 10.0).min(34.0)).unwrap_or(34.0);
-            pill = pill.child(el().w(lw).h(10.0).pixels_fit(img.pixels(), SurfaceFit::Fit).pixels_tint(Color::WHITE));
-        }
-        poster = poster.child(pill);
-    }
-    let open = card.clone();
-    col().key(key.clone()).w(width).pt(O + 1.0).on_hover_change(hover(card)).tv_follow(card, line, &key).cursor(Cursor::Pointer).hover_scale(1.04)
-        .tv().on_press(move |s: &mut State, tx: &mut Tx| s.open_card(open.clone(), tx))
-        .child(poster)
-        .child(label(card.title.clone(), 14.0, 500.0, c(INK)).wrap().max_lines(2).h(40.0).pt(5.0))
+/// Which of a card's marks to draw. The one constructor (`media_card`) draws them identically
+/// wherever they appear — discovery shelves/grids, watchlist rails, Home rows — as Android's
+/// PosterArt does; surfaces differ only in which marks they ask for. `overhang` hangs the top
+/// badges off the poster's corners (6, the discovery look, with room left above/around) or,
+/// negative, sits them just inside (a poster clipped inside a row).
+#[derive(Clone, Copy)]
+struct Adorn {
+    rank: bool,
+    chips: bool,
+    pill: bool,
+    owned: bool,
+    overhang: f32,
+    progress: Option<f64>,
+}
+impl Default for Adorn {
+    fn default() -> Self { Adorn { rank: true, chips: true, pill: true, owned: true, overhang: 6.0, progress: None } }
 }
 
-/// A 16:9 card: art, a dark foot, the title and network · status · rating.
-fn wide_card(s: &State, card: &Card, width: f32, key: String, progress: Option<f64>, line: Option<&str>) -> El {
-    let h = width * 9.0 / 16.0;
-    let sub = [card.network.clone(), card.status.clone(), card.year.filter(|_| card.network.is_none()).map(|y| y.to_string()), rating(card.rating)]
-        .into_iter().flatten().collect::<Vec<_>>().join(" · ");
-    let mut img = card_art(s, card, true, el().w(width).h(h).radius(10.0).clip_rounded(10.0).fill(c(0x26231F)))
-        .child(el().pin(Some(0.0), Some(h * 0.45), Some(0.0), Some(0.0)).gradient(black(0.0), black(0.8)))
-        .child(col().pin(Some(8.0), None, Some(8.0), Some(8.0)).gap(1.0)
-            .child(label(card.title.clone(), 14.0, 600.0, c(INK)).truncate())
-            .child(label(sub, 11.0, 500.0, c(DIM)).truncate()));
-    if let Some(p) = progress {
-        img = img.child(el().pin(Some(0.0), None, Some(0.0), Some(0.0)).h(3.0).fill(white(0.15))
+/// One card, every surface: shape (portrait poster with a caption below, wide art with the title in
+/// its foot), adornments, optional detail/status caption lines, and an optional episode-still inset.
+/// A portrait with `below: false` returns the bare adorned art (a thumbnail inside a row card).
+struct CardOpts {
+    wide: bool,
+    below: bool,
+    scale: f32,
+    adorn: Adorn,
+    caption: Option<(String, String)>,
+    still: Option<String>,
+}
+
+/// A card's marks over its art box: TMDB rating + status chips bottom-left, owned ✓ bottom-right,
+/// rank circle top-left and the quality/network pill top-right (the top two overhanging by
+/// `adorn.overhang`), plus the resume-progress bar along the foot. The one place badges are drawn.
+fn adorn_img(s: &State, card: &Card, mut img: El, width: f32, adorn: &Adorn) -> El {
+    let o = adorn.overhang;
+    if adorn.chips {
+        let mut chips = row().pin(Some(5.0), None, Some(5.0), Some(5.0)).gap(3.0).items_center();
+        if let Some(r) = card.rating.filter(|r| *r > 0.0) {
+            chips = chips.child(row().h(18.0).px(4.0).gap(3.0).radius(5.0).items_center().fill(black(0.7))
+                .child(el().h(10.0).px(2.0).radius(2.0).center().fill(c(0x01B4E4)).child(label("TMDB", 7.0, 900.0, Color::BLACK)))
+                .child(label(format!("{r:.1}"), 10.0, 500.0, c(0xF2F2F2))));
+        }
+        if let Some(st) = &card.status {
+            chips = chips.child(el().h(18.0).px(5.0).radius(5.0).center().fill(black(0.7)).child(label(st.clone(), 10.0, 500.0, c(0xF2F2F2)).truncate()));
+        }
+        img = img.child(chips);
+    }
+    if adorn.owned && (card.owned || card.mine) {
+        img = img.child(el().pin(None, None, Some(6.0), Some(6.0)).size(20.0, 20.0).radius(10.0).fill(Color::WHITE).center().help("On your server")
+            .child(label("✓", 12.0, 800.0, Color::BLACK)));
+    }
+    if adorn.rank {
+        if let Some(rank) = card.rank {
+            img = img.child(frost(el().absolute(-o, -o).size(24.0, 24.0).radius(12.0).center())
+                .child(label(rank.to_string(), 12.0, 700.0, Color::WHITE)));
+        }
+    }
+    if adorn.pill {
+        let logo = card.network_logo.as_deref().filter(|l| !l.is_empty()).and_then(|l| s.images.loaded(&net::image(l, "w154")));
+        if quality(card.quality).is_some() || logo.is_some() {
+            let mut pill = frost(row().pin(None, Some(-o), Some(-o), None).h(20.0).px(6.0).gap(5.0).radius(10.0).items_center());
+            if let Some(q) = quality(card.quality) {
+                pill = pill.child(el().h(12.0).px(3.0).radius(3.0).center().border(1.0, white(0.8)).child(label(q, 9.0, 700.0, Color::WHITE)));
+            }
+            if let Some(img2) = logo {
+                let lw = img2.size().filter(|[_, h]| *h > 0).map(|[w, h]| (w as f32 / h as f32 * 10.0).min(34.0)).unwrap_or(34.0);
+                pill = pill.child(el().w(lw).h(10.0).pixels_fit(img2.pixels(), SurfaceFit::Fit).pixels_tint(Color::WHITE));
+            }
+            img = img.child(pill);
+        }
+    }
+    if let Some(p) = adorn.progress.filter(|p| *p > 0.0) {
+        img = img.child(el().pin(Some(0.0), None, Some(0.0), Some(0.0)).h(4.0).fill(white(0.25))
             .child(el().h_full().w(width * (p as f32).clamp(0.0, 1.0)).fill(Color::WHITE)));
     }
+    img
+}
+
+fn media_card(s: &State, card: &Card, width: f32, key: String, line: Option<&str>, opts: CardOpts) -> El {
+    let h = if opts.wide { width * 9.0 / 16.0 } else { width * 1.5 };
+    let radius = if opts.wide { 10.0 } else { 8.0 };
+    let mut img = card_art(s, card, opts.wide, el().w(width).h(h).radius(radius).clip_rounded(radius).fill(c(0x26231F)));
+    if opts.wide {
+        let sub = [card.network.clone(), card.status.clone(), card.year.filter(|_| card.network.is_none()).map(|y| y.to_string()), rating(card.rating)]
+            .into_iter().flatten().collect::<Vec<_>>().join(" · ");
+        img = img.child(el().pin(Some(0.0), Some(h * 0.45), Some(0.0), Some(0.0)).gradient(black(0.0), black(0.8)))
+            .child(col().pin(Some(8.0), None, Some(8.0), Some(8.0)).gap(1.0)
+                .child(label(card.title.clone(), 14.0, 600.0, c(INK)).truncate())
+                .child(label(sub, 11.0, 500.0, c(DIM)).truncate()));
+    }
+    img = adorn_img(s, card, img, width, &opts.adorn);
+    if let Some(still) = opts.still {
+        // Lifted clear of the owned ✓ when both sit at the foot-right corner.
+        let lift = if opts.adorn.owned && (card.owned || card.mine) { 26.0 } else { 0.0 };
+        let thumb = art(s, Some(&still), "w300", el().w(62.0).h(35.0).radius(6.0).clip_rounded(6.0).fill(c(0x26231F)).border(1.0, white(0.35)));
+        img = img.child(el().pin(None, None, Some(10.0), Some(6.0 + lift)).child(thumb));
+    }
+    if !opts.below && !opts.wide { return img; }
     let open = card.clone();
-    el().key(key.clone()).w(width).cursor(Cursor::Pointer).hover_scale(1.03).on_hover_change(hover(card)).tv_follow(card, line, &key)
-        .tv().on_press(move |s: &mut State, tx: &mut Tx| s.open_card(open.clone(), tx)).child(img)
+    if opts.wide {
+        return el().key(key.clone()).w(width).cursor(Cursor::Pointer).hover_scale(opts.scale).on_hover_change(hover(card)).tv_follow(card, line, &key)
+            .tv().on_press(move |s: &mut State, tx: &mut Tx| s.open_card(open.clone(), tx)).child(img);
+    }
+    let mut col = col().key(key.clone()).w(width).gap(if opts.caption.is_some() { 3.0 } else { 0.0 }).cursor(Cursor::Pointer)
+        .hover_scale(opts.scale).on_hover_change(hover(card)).tv_follow(card, line, &key)
+        .tv().on_press(move |s: &mut State, tx: &mut Tx| s.open_card(open.clone(), tx))
+        .child(img);
+    // Room above for the overhanging badges, as discovery posters have always had.
+    if opts.adorn.overhang > 0.0 { col = col.pt(opts.adorn.overhang + 1.0); }
+    // A captionless title (discovery) keeps a fixed two-line height so one-line titles don't jump
+    // against two-line ones below them; a captioned card (watchlist) sizes naturally.
+    let title = label(card.title.clone(), 14.0, 600.0, c(INK)).wrap().max_lines(2).pt(5.0);
+    col = col.child(if opts.caption.is_some() { title } else { title.h(40.0) });
+    if let Some((detail, status)) = opts.caption {
+        col = col.child(label(detail, 12.0, 400.0, c(DIM)).truncate().h(17.0))
+            .child(label(status, 12.0, 500.0, c(0xDADADA)).truncate().h(17.0));
+    }
+    col
+}
+
+fn poster_card(s: &State, card: &Card, width: f32, key: String, line: Option<&str>) -> El {
+    media_card(s, card, width, key, line, CardOpts {
+        wide: false, below: true, scale: 1.04, adorn: Adorn::default(), caption: None, still: None,
+    })
+}
+
+/// A 16:9 card: art, a dark foot, the title and network · status · rating. The wide foot carries
+/// the facts as text (no chips or rank circle), but the quality/network pill and owned check draw
+/// exactly as on a poster.
+fn wide_card(s: &State, card: &Card, width: f32, key: String, progress: Option<f64>, line: Option<&str>) -> El {
+    media_card(s, card, width, key, line, CardOpts {
+        wide: true, below: false, scale: 1.03,
+        adorn: Adorn { rank: false, chips: false, progress, ..Adorn::default() },
+        caption: None, still: None,
+    })
 }
 
 fn section_title(t: &str) -> El { label(t, 20.0, 600.0, c(INK)) }
@@ -1684,7 +1724,11 @@ fn home_watchlist_row(s: &State, card: &Card, n: usize) -> El {
         .fill(white(0.04)).hover_fill(white(0.09)).cursor(Cursor::Pointer)
         .on_hover_change(hover(card)).tv_follow(card, Some("home-watchlist"), &format!("home-wl-{n}"))
         .tv().on_press(move |s: &mut State, tx: &mut Tx| s.open_card(target.clone(), tx))
-        .child(card_art(s, card, false, el().w(60.0).h(90.0).radius(7.0).clip_rounded(7.0).fill(c(0x26231F))))
+        .child(media_card(s, card, 60.0, String::new(), None, CardOpts {
+            wide: false, below: false, scale: 1.0,
+            adorn: Adorn { rank: false, chips: false, overhang: -4.0, ..Adorn::default() },
+            caption: None, still: None,
+        }))
         .child(col().grow(1.0).shrink().gap(3.0)
             .child(label(card.title.clone(), 14.5, 600.0, c(INK)).truncate())
             .child(label(detail, 12.0, 400.0, c(DIM)).truncate())
