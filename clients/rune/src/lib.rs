@@ -1510,6 +1510,12 @@ fn poll_tap(p: &mut Play) {
     let Some(v) = &p.video else { return };
     let (generation, total, total32, tap_pts) = v.tap_state();
     if generation != p.tap_gen {
+        // A seek discards the segment in progress — upload what was watched first (an intro
+        // scrubbed past is otherwise lost: it only flushed on stop, or at a full 600s/360s).
+        if !p.head_done && p.head_buf.len() >= 30 * 8000 { upload_tap_segment(p, true); }
+        if !p.pcm_head_done && p.head32_buf.len() >= 30 * 32000 { upload_pcm_segment(p, true); }
+        if p.tail_active && !p.tail_done && p.tail_buf.len() >= 30 * 8000 { upload_tap_segment(p, false); }
+        if p.tail_active && !p.pcm_tail_done && p.tail32_buf.len() >= 30 * 32000 { upload_pcm_segment(p, false); }
         p.tap_gen = generation;
         p.tap_pts = tap_pts;
         p.tap_from = total;
