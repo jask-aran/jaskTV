@@ -651,6 +651,9 @@ impl Api {
         std::thread::spawn(move || {
             for show_id in api.idle_targets(&core) {
                 if !api.idle_show(&core, show_id) { break; }
+                // Pace the pass: fetching + classifying is real CPU/network work in this process;
+                // without gaps it starves the UI whenever nothing is playing.
+                std::thread::sleep(Duration::from_secs(10));
             }
             api.skips_busy.store(false, Ordering::SeqCst);
         });
@@ -731,6 +734,8 @@ impl Api {
                     None => return false,
                     Some(worked) => fingerprinted |= worked,
                 }
+                // Pace: each episode is several provider fetches plus in-process classification.
+                std::thread::sleep(Duration::from_secs(4));
             }
         }
         if fingerprinted {
