@@ -13,7 +13,9 @@ pub const BLOCK: usize = 512 * 1024;
 /// Per-file and whole-cache caps, on the data file's physical length (slots stride BLOCK apart,
 /// holes included): a 10 GiB episode shouldn't quietly keep 10 GiB. At the entry cap, storage
 /// rolls: new blocks evict the oldest fetched blocks outside the protected head (the file's first
-/// quarter by block number), keeping the head and the most recently fetched tail. An existing
+/// eighth by block number — 512 MiB at the 4 GiB cap, still covering the intro, but small enough
+/// that a paused precache can evict behind-playback blocks and reach the end of the file instead
+/// of stalling at the cap), keeping the head and the most recently fetched tail. An existing
 /// entry over a shrunk cap is compacted in place down to it (see `compact`), never wiped, and
 /// other entries prune LRU down to the total at each open.
 const ENTRY_LIMIT: u64 = 4 << 30;
@@ -265,7 +267,7 @@ impl DiskCache {
     }
 
     fn evictable(&self, block: u64, runway: Option<(u64, u64)>) -> bool {
-        let head_bytes = (self.limit_bytes / 4).max(BLOCK as u64);
+        let head_bytes = (self.limit_bytes / 8).max(BLOCK as u64);
         // Keep the compressed RAM queue and the immediate rewind region on disk too.
         const BEHIND: u64 = (192 << 20) / BLOCK as u64;
         block.saturating_mul(BLOCK as u64) >= head_bytes
@@ -292,7 +294,7 @@ impl DiskCache {
             return;
         }
         // Byte cap reached: roll the window instead of stopping. Evict the oldest fetched blocks
-        // outside the protected head (blocks starting within the first quarter of the cap, by
+        // outside the protected head (blocks starting within the first eighth of the cap, by
         // block number) to make room, so the head stays for instant opens and intros while the
         // most recently fetched tail follows playback. A far rewind into an evicted block simply
         // redownloads it (and evicts in turn); reads always still come from the provider as usual.
@@ -380,7 +382,7 @@ impl Drop for DiskCache {
 fn retention_keep(slots: &[u64], recent: &[u64], limit: u64) -> Vec<bool> {
     let mut keep = vec![false; slots.len()];
     let stride = BLOCK as u64;
-    let mut head_budget = limit / 4;
+    let mut head_budget = limit / 8;
     let mut by_block: Vec<usize> = (0..slots.len()).filter(|&i| slots[i] != EMPTY).collect();
     by_block.sort_by_key(|&i| slots[i]);
     for i in by_block {
@@ -389,7 +391,7 @@ fn retention_keep(slots: &[u64], recent: &[u64], limit: u64) -> Vec<bool> {
             head_budget -= stride;
         }
     }
-    let mut tail_budget = limit - limit / 4;
+    let mut tail_budget = limit - limit / 8;
     let by_block: HashMap<_, _> = slots.iter().enumerate().map(|(i, &b)| (b, i)).collect();
     for &b in recent.iter().rev() {
         let Some(&i) = by_block.get(&b) else { continue };

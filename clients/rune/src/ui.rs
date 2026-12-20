@@ -3308,18 +3308,27 @@ fn player(s: &State, p: &Play, w: f32, h: f32) -> El {
             }
         })
         .on_drag(move |s: &mut State, d: &mut rune::Drag, _: &mut Tx| {
-            let c = s.clock;
-            let Some(p) = &mut s.play else { return };
-            p.shown_until = c + 3.0;
-            if p.duration <= 0.0 || d.w <= 0.0 {
-                return;
+            if d.w <= 0.0 { return; }
+            let Some(p) = &s.play else { return };
+            if p.duration <= 0.0 { return; }
+            let dur = p.duration;
+            // End of the precached region in media seconds: RAM read-ahead plus the disk runway.
+            #[cfg(engine)]
+            let precached_end = p.stream.last.read_to + p.stream.last.disk_ahead;
+            #[cfg(not(engine))]
+            let precached_end = 0.0;
+            let shown_t = p.time();
+            let at = (d.x / d.w).clamp(0.0, 1.0) as f64 * dur;
+            let up = d.phase == Phase::Up;
+            if let Some(p) = &mut s.play {
+                p.shown_until = s.clock + 3.0;
+                p.scrub = if up { None } else { Some(at) };
             }
-            let at = (d.x / d.w).clamp(0.0, 1.0) as f64 * p.duration;
-            if d.phase == Phase::Up {
-                p.scrub = None;
+            // Live scrub preview inside the precached region: seeking there is a disk-cache hit,
+            // so the picture follows the drag with real frames. Outside it, seeking mid-drag would
+            // stall on the network, so the preview only lands on release.
+            if up || (at <= precached_end && (at - shown_t).abs() > 1.5) {
                 s.seek_to(at);
-            } else {
-                p.scrub = Some(at);
             }
         })
         .child({
