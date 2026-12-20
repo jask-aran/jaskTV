@@ -1629,14 +1629,14 @@ fn home_continue_row(s: &State, w: &Watching, i: usize) -> El {
         el().w(176.0).h(99.0).radius(10.0).clip_rounded(10.0).fill(c(0x26231F)));
     if w.progress > 0.0 {
         thumb = thumb.child(el().pin(Some(0.0), None, Some(0.0), Some(0.0)).h(4.0).fill(white(0.24))
-            .child(el().h_full().w(176.0 * (w.progress as f32).clamp(0.0, 1.0)).fill(Color::WHITE)));
+            .child(el().h_full().w(208.0 * (w.progress as f32).clamp(0.0, 1.0)).fill(Color::WHITE)));
     }
     if w.up_next || w.new_episode {
         let badge = if w.new_episode { "New episode" } else { "Up next" };
         thumb = thumb.child(el().pin(Some(8.0), Some(8.0), None, None).h(20.0).px(8.0).radius(10.0).center().fill(white(0.92))
             .child(label(badge, 10.0, 700.0, Color::BLACK)));
     }
-    let mut thumb_box = el().size(176.0, 99.0).child(thumb);
+    let mut thumb_box = el().size(208.0, 117.0).child(thumb);
     if !w.identity.is_empty() {
         let target = w.clone();
         thumb_box = thumb_box.child(el().key(format!("home-remove-{i}")).pin(None, Some(6.0), Some(6.0), None)
@@ -1656,10 +1656,10 @@ fn home_continue_row(s: &State, w: &Watching, i: usize) -> El {
         })
         .child(thumb_box)
         .child(col().grow(1.0).shrink().gap(3.0)
-            .child(label(w.name.clone(), 16.0, 600.0, c(INK)).truncate())
+            .child(label(w.name.clone(), 17.0, 600.0, c(INK)).truncate())
             .child(label(detail, 13.0, 400.0, c(DIM)).truncate())
             .child(label(status, 12.0, 500.0, c(0xDADADA)).truncate()));
-    let mut row = row().w_full().h(112.0).radius(14.0).px(10.0).gap(10.0).items_center().fill(white(0.04)).hover_fill(white(0.09)).child(open);
+    let mut row = row().w_full().h(132.0).radius(14.0).px(10.0).gap(10.0).items_center().fill(white(0.04)).hover_fill(white(0.09)).child(open);
     if let Some(play) = &w.play {
         let mut play = play.clone();
         stamp_identity(&mut play, &w.card, w.season.zip(w.episode));
@@ -1680,11 +1680,11 @@ fn home_watchlist_row(s: &State, card: &Card, n: usize) -> El {
         None => (card.year.map(|y| y.to_string()).unwrap_or_default(), "Not started".into()),
     };
     let target = card.clone();
-    row().key(format!("home-wl-{n}")).w_full().h(88.0).radius(12.0).px(10.0).gap(12.0).items_center()
+    row().key(format!("home-wl-{n}")).w_full().h(104.0).radius(12.0).px(10.0).gap(12.0).items_center()
         .fill(white(0.04)).hover_fill(white(0.09)).cursor(Cursor::Pointer)
         .on_hover_change(hover(card)).tv_follow(card, Some("home-watchlist"), &format!("home-wl-{n}"))
         .tv().on_press(move |s: &mut State, tx: &mut Tx| s.open_card(target.clone(), tx))
-        .child(card_art(s, card, false, el().w(52.0).h(78.0).radius(7.0).clip_rounded(7.0).fill(c(0x26231F))))
+        .child(card_art(s, card, false, el().w(60.0).h(90.0).radius(7.0).clip_rounded(7.0).fill(c(0x26231F))))
         .child(col().grow(1.0).shrink().gap(3.0)
             .child(label(card.title.clone(), 14.5, 600.0, c(INK)).truncate())
             .child(label(detail, 12.0, 400.0, c(DIM)).truncate())
@@ -1693,13 +1693,16 @@ fn home_watchlist_row(s: &State, card: &Card, n: usize) -> El {
 
 /// Home's lead banner: the first thing to resume (or the first watchlist title), full-bleed with
 /// its still/backdrop, identity and a direct play action.
-fn home_banner(s: &State, w: &Watching) -> El {
+fn home_banner(s: &State, w: &Watching, banner_h: f32) -> El {
     let detail = [w.detail.clone(), w.episode_name.clone()].into_iter().flatten().collect::<Vec<_>>().join(" · ");
     let status = if w.new_episode { "New episode".to_string() }
         else if w.up_next { "Up next".to_string() }
         else { w.left.clone().unwrap_or_default() };
-    let facts = [detail, status].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" · ");
-    let mut banner = el().key("home-banner").w_full().h(340.0).radius(20.0).clip_rounded(20.0).fill(c(0x26231F));
+    let facts = [detail, status,
+        w.card.rating.filter(|r| *r > 0.0).map(|r| format!("★ {r:.1}")),
+        w.card.year.map(|y| y.to_string())]
+        .into_iter().flatten().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" · ");
+    let mut banner = el().key("home-banner").w_full().h(banner_h).radius(20.0).clip_rounded(20.0).fill(c(0x26231F));
     banner = banner.child(art(s, w.art.as_deref().or(w.card.backdrop.as_deref()).or(w.card.poster.as_deref()), "w1280",
         el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))));
     banner = banner.child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
@@ -1729,7 +1732,7 @@ fn home_banner(s: &State, w: &Watching) -> El {
             s.open_card(item.card.clone(), tx);
         }));
     banner.child(col().pin(Some(36.0), None, Some(36.0), Some(36.0)).gap(6.0)
-        .child(label(w.name.clone(), 34.0, 700.0, Color::WHITE).truncate())
+        .child(label(w.name.clone(), 38.0, 700.0, Color::WHITE).truncate())
         .child(label(facts, 14.0, 400.0, c(0xD8D8D8)).truncate())
         .child(actions.pt(10.0)))
 }
@@ -1744,7 +1747,7 @@ fn home_dest_page(s: &State, w: f32, _h: f32) -> El {
     // Banner: the first resume item, else the first watchlist title (as a Watching-shaped row).
     let banner_from_watchlist = s.watching.is_empty() && !watchlist.is_empty();
     if let Some(first) = s.watching.first() {
-        page = page.child(el().w_full().pl(page_start() + 16.0).pr(16.0).child(home_banner(s, first)));
+        page = page.child(el().w_full().pl(page_start() + 16.0).pr(16.0).child(home_banner(s, first, (w * 0.17).clamp(300.0, 420.0))));
     } else if banner_from_watchlist {
         let c = &watchlist[0];
         let pseudo = Watching {
@@ -1753,7 +1756,7 @@ fn home_dest_page(s: &State, w: f32, _h: f32) -> El {
             up_next: false, season: None, episode: None, identity: String::new(), updated_at: 0,
             episode_name: None, state: String::new(), new_episode: false,
         };
-        page = page.child(el().w_full().pl(page_start() + 16.0).pr(16.0).child(home_banner(s, &pseudo)));
+        page = page.child(el().w_full().pl(page_start() + 16.0).pr(16.0).child(home_banner(s, &pseudo, (w * 0.17).clamp(300.0, 420.0))));
     }
     let skip_watch = if s.watching.is_empty() { 0 } else { 1 };
     let skip_list = if banner_from_watchlist { 1 } else { 0 };
