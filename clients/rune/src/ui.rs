@@ -1670,30 +1670,89 @@ fn home_watchlist_row(s: &State, card: &Card, n: usize) -> El {
             .child(label(status, 12.0, 500.0, c(0xDADADA)).truncate()))
 }
 
-/// Home: a personal launcher — resume and your list as usable columns, destination tiles, then a
-/// small genre-capped slice of what your server recently gained. (Library keeps the full grid.)
+/// Home's lead banner: the first thing to resume (or the first watchlist title), full-bleed with
+/// its still/backdrop, identity and a direct play action.
+fn home_banner(s: &State, w: &Watching) -> El {
+    let detail = [w.detail.clone(), w.episode_name.clone()].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+    let status = if w.new_episode { "New episode".to_string() }
+        else if w.up_next { "Up next".to_string() }
+        else { w.left.clone().unwrap_or_default() };
+    let facts = [detail, status].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" · ");
+    let mut banner = el().key("home-banner").w_full().h(340.0).radius(20.0).clip_rounded(20.0).fill(c(0x26231F));
+    banner = banner.child(art(s, w.art.as_deref().or(w.card.backdrop.as_deref()).or(w.card.poster.as_deref()), "w1280",
+        el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))));
+    banner = banner.child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .linear_gradient(std::f32::consts::FRAC_PI_2, [(0.0, black(0.0)), (0.55, black(0.25)), (1.0, black(0.72))]));
+    if w.up_next || w.new_episode {
+        let badge = if w.new_episode { "New episode" } else { "Up next" };
+        banner = banner.child(el().pin(Some(20.0), Some(20.0), None, None).h(24.0).px(10.0).radius(12.0).center().fill(white(0.92))
+            .child(label(badge, 11.0, 700.0, Color::BLACK)));
+    }
+    if w.progress > 0.0 {
+        banner = banner.child(el().pin(Some(0.0), None, Some(0.0), Some(0.0)).h(5.0).fill(white(0.25))
+            .child(el().h_full().w_frac(w.progress.clamp(0.0, 1.0) as f32).fill(Color::WHITE)));
+    }
+    let mut actions = row().gap(12.0).items_center();
+    if let Some(play) = &w.play {
+        let mut play = play.clone();
+        stamp_identity(&mut play, &w.card, w.season.zip(w.episode));
+        actions = actions.child(pill(if w.up_next { "Play next episode" } else { "Resume" }, &icons::PLAY, true)
+            .tv().on_press(move |s: &mut State| s.play(play.clone(), play.next.clone())));
+    }
+    let item = w.clone();
+    actions = actions.child(pill("Details", &icons::INFO, false)
+        .tv().on_press(move |s: &mut State, tx: &mut Tx| {
+            if item.card.tmdb.is_none() {
+                if let Some(mut play) = item.play.clone() { stamp_identity(&mut play, &item.card, item.season.zip(item.episode)); s.play(play.clone(), play.next); return; }
+            }
+            s.open_card(item.card.clone(), tx);
+        }));
+    banner.child(col().pin(Some(36.0), None, Some(36.0), Some(36.0)).gap(6.0)
+        .child(label(w.name.clone(), 34.0, 700.0, Color::WHITE).truncate())
+        .child(label(facts, 14.0, 400.0, c(0xD8D8D8)).truncate())
+        .child(actions.pt(10.0)))
+}
+
+/// Home: a personal launcher — resume banner, then continue/watchlist columns, then what your
+/// server recently gained. (Library keeps the full grid; Movies/Shows are discovery.)
 fn home_dest_page(s: &State, w: f32, _h: f32) -> El {
     let mut page = col().w_full().pt(header() + 8.0).pb(48.0).gap(18.0)
         .child(label("Home", 30.0, 700.0, c(INK)).pl(page_start() + 16.0))
         .child(label("Pick up where you left off, or choose from your list and library.", 13.5, 400.0, c(DIM)).pl(page_start() + 16.0));
     let watchlist: &[Card] = s.library.as_ref().map(|l| l.watchlist.as_slice()).unwrap_or(&[]);
+    // Banner: the first resume item, else the first watchlist title (as a Watching-shaped row).
+    let banner_from_watchlist = s.watching.is_empty() && !watchlist.is_empty();
+    if let Some(first) = s.watching.first() {
+        page = page.child(el().w_full().pl(page_start() + 16.0).pr(16.0).child(home_banner(s, first)));
+    } else if banner_from_watchlist {
+        let c = &watchlist[0];
+        let pseudo = Watching {
+            key: String::new(), card: c.clone(), name: c.title.clone(), detail: None,
+            art: c.backdrop.clone().or(c.poster.clone()), progress: 0.0, left: None, play: None,
+            up_next: false, season: None, episode: None, identity: String::new(), updated_at: 0,
+            episode_name: None, state: String::new(), new_episode: false,
+        };
+        page = page.child(el().w_full().pl(page_start() + 16.0).pr(16.0).child(home_banner(s, &pseudo)));
+    }
+    let skip_watch = if s.watching.is_empty() { 0 } else { 1 };
+    let skip_list = if banner_from_watchlist { 1 } else { 0 };
     if !s.watching.is_empty() || !watchlist.is_empty() {
         let mut left = col().grow(1.55).shrink().min_w(0.0).gap(10.0).child(section_title("Continue watching"));
-        if s.watching.is_empty() {
-            left = left.child(label("Nothing in progress right now.", 13.0, 400.0, c(DIM)));
+        if s.watching.len() <= skip_watch {
+            left = left.child(label("That's everything in progress.", 13.0, 400.0, c(DIM)));
         } else {
-            for (i, item) in s.watching.iter().enumerate() {
-                left = left.child(home_continue_row(s, item, i));
+            for (i, item) in s.watching.iter().skip(skip_watch).enumerate() {
+                left = left.child(home_continue_row(s, item, skip_watch + i));
             }
         }
         let mut right = col().grow(1.0).shrink().min_w(0.0).gap(10.0).child(section_title("Your watchlist"));
-        if watchlist.is_empty() {
+        if watchlist.len() <= skip_list {
             right = right.child(label("Your watchlist is empty — add titles with + Watchlist.", 13.0, 400.0, c(DIM)).wrap());
         } else {
-            for (n, card) in watchlist.iter().take(6).enumerate() {
-                right = right.child(home_watchlist_row(s, card, n));
+            for (n, card) in watchlist.iter().skip(skip_list).take(5).enumerate() {
+                right = right.child(home_watchlist_row(s, card, skip_list + n));
             }
-            if watchlist.len() > 6 {
+            if watchlist.len() > skip_list + 5 {
                 right = right.child(el().key("home-watchlist-all").h(32.0).px(12.0).radius(16.0).center().self_start()
                     .fill(white(0.08)).hover_fill(white(0.16)).cursor(Cursor::Pointer).tv()
                     .on_press(|s: &mut State, tx: &mut Tx| s.select(Dest::Library, tx))
@@ -1702,23 +1761,6 @@ fn home_dest_page(s: &State, w: f32, _h: f32) -> El {
         }
         page = page.child(row().w_full().gap(28.0).pl(page_start() + 16.0).pr(16.0).items_start().child(left).child(right));
     }
-    // Quick-pick tiles: Home is a launcher plus personal picks, not a second catalogue page.
-    let mut tiles = row().w_full().gap(12.0).pl(page_start() + 16.0).pr(16.0);
-    for (dest, glyph, label_, sub) in [
-        (Dest::Movies, &icons::MOVIE, "Movies", "Browse films"),
-        (Dest::Shows, &icons::TV, "Shows", "Browse series"),
-        (Dest::Live, &icons::LIVE, "Live TV", "Channels & guide"),
-        (Dest::Sports, &icons::SPORT, "Sports", "Live & upcoming"),
-    ] {
-        tiles = tiles.child(el().key(format!("home-tile-{label_}")).grow(1.0).shrink().min_w(0.0).h(92.0).radius(16.0).center()
-            .fill(white(0.05)).hover_fill(white(0.12)).border(1.0, white(0.10)).cursor(Cursor::Pointer).tv()
-            .on_press(move |s: &mut State, tx: &mut Tx| s.select(dest, tx))
-            .child(col().items_center().gap(6.0)
-                .child(icon(glyph, 26.0).color(Color::WHITE))
-                .child(label(label_, 14.0, 600.0, Color::WHITE))
-                .child(label(sub, 11.5, 400.0, c(DIM)))));
-    }
-    page = page.child(tiles);
     // Recently added, but capped per genre and shown as a full-width grid: a bulk upload of one
     // kind must not swamp the page, and the grid fills the width instead of trailing off.
     let mut recent: Vec<Card> = s.library.as_ref().map(|l| l.owned.clone()).unwrap_or_default();
