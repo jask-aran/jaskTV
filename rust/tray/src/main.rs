@@ -64,6 +64,16 @@ mod win {
     fn open(target: &str) { let _ = Command::new("cmd").args(["/C", "start", "", target]).creation_flags(NO_WINDOW).spawn(); }
 
     fn reg(args: &[&str]) -> bool { Command::new("reg").args(args).creation_flags(NO_WINDOW).output().map(|o| o.status.success()).unwrap_or(false) }
+    /// Start/stop/restart the server's scheduled task (the same verbs as `jasktv-core start-service` etc.).
+    fn service(action: &str) -> String {
+        let run = |args: &[&str]| Command::new("schtasks").args(args).creation_flags(NO_WINDOW).status().is_ok_and(|s| s.success());
+        let ok = match action {
+            "start" => run(&["/Run", "/TN", "jasktv-core"]),
+            "stop" => run(&["/End", "/TN", "jasktv-core"]),
+            _ => { run(&["/End", "/TN", "jasktv-core"]); run(&["/Run", "/TN", "jasktv-core"]) }
+        };
+        format!("server {action}{}", if ok { "" } else { " failed (installed as a service? admin?)" }).to_string()
+    }
     fn autostart() -> bool { reg(&["query", RUN_KEY, "/v", "jasktv-tray"]) }
     fn set_autostart(on: bool) {
         let exe = std::env::current_exe().map(|p| format!("\"{}\"", p.display())).unwrap_or_default();
@@ -170,13 +180,16 @@ mod win {
         let refresh = MenuItem::new("Refresh lists now", true, None);
         let r_prowlarr = MenuItem::new("Restart Prowlarr", true, None);
         let r_torr = MenuItem::new("Restart TorrServer", true, None);
+        let start_srv = MenuItem::new("Start server", true, None);
+        let stop_srv = MenuItem::new("Stop server", true, None);
+        let restart_srv = MenuItem::new("Restart server", true, None);
         let log = MenuItem::new("Open log", true, None);
         let folder = MenuItem::new("Open folder", true, None);
         let login = CheckMenuItem::new("Start at login", true, autostart(), None);
         let close = MenuItem::new("Close tray (the server keeps running)", true, None);
         let _ = menu.append(&headline);
         for d in &details { let _ = menu.append(d); }
-        let _ = menu.append_items(&[&PredefinedMenuItem::separator(), &page, &panel, &PredefinedMenuItem::separator(), &log, &folder, &login, &close]);
+        let _ = menu.append_items(&[&PredefinedMenuItem::separator(), &page, &panel, &PredefinedMenuItem::separator(), &start_srv, &stop_srv, &restart_srv, &PredefinedMenuItem::separator(), &refresh, &r_prowlarr, &r_torr, &PredefinedMenuItem::separator(), &log, &folder, &login, &close]);
         let tray = TrayIconBuilder::new().with_menu(Box::new(menu)).with_tooltip("jaskTV server").with_icon(icon(Health::Down)).build().expect("tray icon");
 
         let mut shown: Option<Health> = None;
@@ -192,6 +205,9 @@ mod win {
                 let mut said = None;
                 if id == page.id() { open(&format!("http://localhost:{}/", core.port)); }
                 else if id == panel.id() { open(&core.panel); }
+                else if id == start_srv.id() { said = Some(service("start")); }
+                else if id == stop_srv.id() { said = Some(service("stop")); }
+                else if id == restart_srv.id() { said = Some(service("restart")); }
                 else if id == refresh.id() { said = Some(core.action("refresh-lists")); }
                 else if id == r_prowlarr.id() { said = Some(core.action("restart/prowlarr")); }
                 else if id == r_torr.id() { said = Some(core.action("restart/torrserver")); }

@@ -1239,6 +1239,16 @@ fn install_service(role: &str) {
         if let Ok(appdata) = std::env::var("APPDATA") {
             let _ = std::fs::remove_file(std::path::Path::new(&appdata).join(r"Microsoft\Windows\Start Menu\Programs\Startup\jasktv-core.vbs"));
         }
+        // A Start-menu shortcut to the tray, so the server is findable like any app (search
+        // "jaskTV Server"); the tray's Start/Stop items drive the service task above.
+        let tray_exe = dir.join("jasktv-tray.exe");
+        if tray_exe.exists() {
+            if let Ok(appdata) = std::env::var("APPDATA") {
+                let lnk = std::path::Path::new(&appdata).join(r"Microsoft\Windows\Start Menu\Programs\jaskTV Server.lnk");
+                let ps = format!("$s=(New-Object -ComObject WScript.Shell).CreateShortcut('{}'); $s.TargetPath='{}'; $s.WorkingDirectory='{}'; $s.Description='jaskTV Server tray (status; the server runs as a service)'; $s.Save()", lnk.display(), tray_exe.display(), dir.display());
+                let _ = std::process::Command::new("powershell").args(["-NoProfile", "-Command", &ps]).status();
+            }
+        }
         eprintln!("jasktv-core: starts with Windows now (task \"jasktv-core\"), signed in or not.");
         eprintln!("Start it now without restarting: schtasks /Run /TN jasktv-core   (stop any copy already running first)");
         eprintln!("To undo: schtasks /Delete /TN jasktv-core /F, and remove the three \"jasktv-core\"/\"jaskTV …\" firewall rules.");
