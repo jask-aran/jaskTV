@@ -1424,7 +1424,25 @@ fn home_page(s: &State, i: usize, w: f32, h: f32) -> El {
             wide_card(s, card, 340.0, format!("{}-{n}", shelf.id), None, Some(&line))
         } else { poster_card(s, card, 158.0, format!("{}-{n}", shelf.id), Some(&line)) })).collect();
         // A partially exposed shelf may not yet meet Rune's half-visible threshold.
-        page = page.child(col().key(line).w_full().gap(12.0).child(section_title(&shelf.title).pl(page_start() + 16.0).pt(10.0))
+        let see_all = shelf.id.clone();
+        let shelf_head = row().w_full().items_center().pl(page_start() + 16.0).pt(10.0)
+            .child(section_title(&shelf.title).grow(1.0))
+            .child(el().key(format!("seeall-{i}-{}", shelf.id)).h(28.0).px(10.0).radius(14.0).center().cursor(Cursor::Pointer)
+                .fill(white(0.08)).hover_fill(white(0.16)).tv()
+                .on_press(move |s: &mut State, tx: &mut Tx| {
+                    tx.instant();
+                    if see_all == "server-recent" {
+                        s.scope[i] = 1;
+                        if s.server_media_pending(i) { s.load_library(); }
+                    } else {
+                        s.scope[i] = 2;
+                        if s.browse_cards[i].is_none() { s.load_browse(i); }
+                    }
+                    s.menu = None;
+                    tx.scroll_to_y("page", 0.0);
+                })
+                .child(label("See all", 12.0, 600.0, c(0xD8D8D8))));
+        page = page.child(col().key(line).w_full().gap(12.0).child(shelf_head)
             .child(carousel(s, format!("shelf-{i}-{}", shelf.id), cards)
             .on_visible(move |s: &mut State, visible, _| {
                 if !visible { return; }
@@ -1469,7 +1487,8 @@ fn browse_chips(s: &State, i: usize, owned: usize) -> El {
             .unwrap_or_else(|| "All playlists".into());
         r = r.child(dropdown(s, "playlist", label));
     }
-    r
+    // Sticky: scope/sort/genre controls stay reachable while browsing a dense grid below.
+    el().sticky_top(header() + 2.0).w_full().py(6.0).fill(c(0x101012).alpha(0.55)).backdrop_blur(16.0).child(r)
 }
 
 /// The hero: the featured title's art across the top, its logo, facts and overview, Details on the right.
