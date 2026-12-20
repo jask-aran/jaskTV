@@ -3,6 +3,9 @@
 //!
 //!  - GET  /api/home/movies, /api/home/shows: the featured titles, shelves (TMDB's trending, new and popular lists
 //!    limited to what the account's playlists have, plus "Recently added to your server") and the full list.
+//!  - GET  /api/browse?kind=movies|shows&scope=all|server|playlists&playlist=<uid>&q=&genre=&sort=title|recent|year|rating&offset=&limit=:
+//!    the complete merged catalogue (provider + owned, one card per TMDB identity, `owned`/`playlists`
+//!    availability flags), filtered, sorted and paginated. Home stays the curated landing.
 //!  - GET  /api/library: Keep watching and your own media. GET /api/watching: Keep watching alone.
 //!  - GET  /api/devices: your other devices, whether each is on this network, and what it's playing.
 //!    POST /api/devices/<id>/command: a remote command for one of them (the app's RemoteCommand JSON).
@@ -53,6 +56,15 @@ pub struct Api {
     pcm_queue: Mutex<VecDeque<PcmJob>>,
     pcm_ready: Condvar,
     pcm_started: AtomicBool,
+    pcm_active: Mutex<Option<(String, bool)>>,
+    /// The widest single PCM segment classified per media key and field (head/tail), and whether
+    /// it covered the whole expected segment. Kept beside (not inside) the synced "sk" records, so
+    /// an incomplete model proposal can be recognised locally and refined by a later, wider
+    /// segment instead of blocking it forever; a missing entry is treated as incomplete.
+    model_segs: Mutex<HashMap<(String, bool), ModelSeg>>,
+    // A candidate from a partial segment is useful during this play, but only a completed
+    // classification may publish a model range to disk or the account.
+    model_partial: Mutex<HashMap<(String, bool), [f64; 2]>>,
     rankings: Mutex<HashMap<&'static str, (Instant, Arc<Vec<(&'static str, Vec<i64>)>>)>>,
     series: Mutex<HashMap<String, (Instant, Arc<Value>)>>,
     /// What ffprobe said about a media key's file: {duration, video, audio, width, height}.
@@ -66,7 +78,11 @@ pub struct Api {
     sizes: Mutex<HashMap<String, u64>>,
 }
 
-struct PcmJob { link: Arc<crate::link::Link>, key: String, duration: f64, head: bool, from: f64, samples: Vec<f32> }
+struct PcmJob { link: Arc<crate::link::Link>, key: String, duration: f64, head: bool, from: f64, samples: Vec<f32>, idle: bool }
+
+/// One classified PCM segment's coverage: [from, end] seconds and whether it was complete.
+#[derive(Clone)]
+struct ModelSeg { from: f64, end: f64, complete: bool }
 
 struct Login { uid: String, url: String, user: String, pass: String, agent: String, name: String }
 
@@ -249,6 +265,45 @@ fn range_refs(range: Option<[f64; 2]>, from: f64, prints: &[u32], max_frames: us
     prints[a..b.min(prints.len()).min(a + max_frames)].to_vec()
 }
 
+/// Seconds of head (from 0) the idle pass fingerprints for an episode of `duration` seconds:
+/// 40%, at most 10 minutes — the same lengths client taps use, so completeness is judged alike.
+fn expected_head_len(duration: f64) -> f64 { (duration * 0.4).min(600.0) }
+
+/// Seconds of tail (to the end) the idle pass fingerprints, as `expected_head_len` for the tail.
+fn expected_tail_len(duration: f64) -> f64 { (duration * 0.3).min(360.0) }
+
+/// Whether stored prints cover the expected head for `duration` (10% slack for decoder priming
+/// and `-t` granularity). Judged against the episode's own length, so a short episode's complete
+/// head is not forever "missing" under an absolute threshold — which made the idle pass refetch
+/// it on every pass. Without a duration, the historical absolute thresholds stand.
+fn head_prints_complete(p: &crate::skips::Prints, duration: f64) -> bool {
+    if duration > 0.0 {
+        p.head.len() as f64 >= expected_head_len(duration) / crate::skips::STEP * 0.9 - 2.0
+    } else { p.head.len() >= 1200 }
+}
+
+fn tail_prints_complete(p: &crate::skips::Prints, duration: f64) -> bool {
+    if duration > 0.0 {
+        p.tail.len() as f64 >= expected_tail_len(duration) / crate::skips::STEP * 0.9 - 2.0
+    } else { p.tail.len() >= 800 }
+}
+
+/// Whether one PCM segment [from, seg_end] is a complete classification pass for its field: a
+/// head from the episode start reaching the expected head length, or a tail starting at or
+/// before the expected tail start and reaching the episode end (15 s slack). Only complete
+/// segments may permanently settle a field (see `classify_pcm`); anything shorter is partial
+/// coverage whose proposals a later, wider segment may refine.
+fn segment_complete(head: bool, from: f64, seg_end: f64, duration: f64) -> bool {
+    if head {
+        if from > 3.0 { return false; }
+        if duration > 0.0 {
+            seg_end >= expected_head_len(duration) - 15.0
+        } else { seg_end - from >= 585.0 }
+    } else if duration > 0.0 {
+        from <= duration - expected_tail_len(duration) + 15.0 && seg_end >= duration - 15.0
+    } else { false }
+}
+
 /// The TMDB show id a provider episode key ("ep|<uid>|<series>/<ep>") resolves to in this index.
 fn tmdb_of_ep_key(ix: &Index, key: &str) -> Option<i64> {
     let rest = key.strip_prefix("ep|")?;
@@ -292,6 +347,75 @@ pub fn clean_title(raw: &str) -> String {
     s.split_whitespace().filter(|w| !drop.contains(&w.to_uppercase().as_str())).collect::<Vec<_>>().join(" ")
 }
 
+/// One canonical card per title for browse: provider titles keyed by TMDB id (quality/added from the
+/// best copies, optionally restricted to one playlist login), flagged `owned` when the media server
+/// has the same title (by TMDB id, falling back to the title+year key home() uses); server titles
+/// with no provider match appended with `playlists: false`. Pure over its inputs, so it is unit-tested.
+fn merged_catalogue(ix: &Index, shows: bool, owned_list: &[Owned], playlist: Option<&str>) -> Vec<Value> {
+    let owned_list: Vec<&Owned> = owned_list.iter().filter(|o| o.show == shows).collect();
+    let mut consumed: HashSet<usize> = HashSet::new();
+    let mut out: Vec<Value> = Vec::new();
+    let order = if shows { &ix.show_order } else { &ix.movie_order };
+    for id in order {
+        let (info, copies_q, copies_added): (&Info, Vec<i32>, Vec<i64>) = if shows {
+            let Some(info) = ix.tv.get(id) else { continue };
+            let copies: Vec<&ShowCopy> = ix.shows.get(id).map(|v| v.iter().collect()).unwrap_or_default();
+            let copies: Vec<&&ShowCopy> = copies.iter().filter(|c| playlist.is_none_or(|uid| ix.logins.get(c.login).is_some_and(|l| l.uid == uid))).collect();
+            if playlist.is_some() && copies.is_empty() { continue; }
+            (info, copies.iter().map(|c| c.quality).collect(), copies.iter().map(|c| c.added).collect())
+        } else {
+            let Some(info) = ix.movies.get(id) else { continue };
+            let copies: Vec<&FilmCopy> = ix.films.get(id).map(|v| v.iter().collect()).unwrap_or_default();
+            let copies: Vec<&&FilmCopy> = copies.iter().filter(|c| playlist.is_none_or(|uid| ix.logins.get(c.login).is_some_and(|l| l.uid == uid))).collect();
+            if playlist.is_some() && copies.is_empty() { continue; }
+            (info, copies.iter().map(|c| c.quality).collect(), copies.iter().map(|c| c.added).collect())
+        };
+        let mut card = info_card(info, shows, copies_q.iter().max().copied().unwrap_or(0));
+        card["added"] = json!(copies_added.iter().max().copied().unwrap_or(0));
+        card["playlists"] = json!(true);
+        let key = own_key(&info.title, info.year);
+        let slot = owned_list.iter().position(|o| o.tmdb == Some(*id))
+            .or_else(|| owned_list.iter().position(|o| o.own_key == key));
+        card["owned"] = json!(slot.is_some());
+        if let Some(slot) = slot { consumed.insert(slot); }
+        out.push(card);
+    }
+    for (i, o) in owned_list.iter().enumerate() {
+        if consumed.contains(&i) { continue; }
+        let mut card = o.card.clone();
+        card["owned"] = json!(true);
+        if card["playlists"].is_null() { card["playlists"] = json!(false); }
+        out.push(card);
+    }
+    out
+}
+
+/// Scope/search/genre filtering, sorting and pagination over merged catalogue cards.
+fn browse_page(mut cards: Vec<Value>, scope: &str, q: &str, genre: &str, sort: &str, offset: usize, limit: usize) -> Value {
+    match scope {
+        "server" => cards.retain(|c| c["owned"] == true),
+        "playlists" => cards.retain(|c| c["playlists"] == true),
+        _ => {}
+    }
+    let q = q.trim().to_lowercase();
+    if !q.is_empty() {
+        cards.retain(|c| c["title"].as_str().unwrap_or("").to_lowercase().contains(&q));
+    }
+    if !genre.is_empty() {
+        let genre = genre.to_lowercase();
+        cards.retain(|c| c["genres"].as_array().is_some_and(|g| g.iter().any(|x| x.as_str().is_some_and(|x| x.to_lowercase() == genre))));
+    }
+    match sort {
+        "recent" => cards.sort_by_key(|c| -c["added"].as_i64().unwrap_or(0)),
+        "year" => cards.sort_by_key(|c| -c["year"].as_i64().unwrap_or(0)),
+        "rating" => cards.sort_by(|a, b| b["rating"].as_f64().unwrap_or(0.0).total_cmp(&a["rating"].as_f64().unwrap_or(0.0))),
+        _ => cards.sort_by(|a, b| a["title"].as_str().unwrap_or("").to_lowercase().cmp(&b["title"].as_str().unwrap_or("").to_lowercase())),
+    }
+    let total = cards.len();
+    let items: Vec<Value> = cards.into_iter().skip(offset).take(limit).collect();
+    json!({ "items": items, "total": total })
+}
+
 fn own_key(title: &str, year: Option<i64>) -> String {
     format!("{}|{}", title.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect::<String>(), year.unwrap_or(0))
 }
@@ -305,9 +429,18 @@ impl Api {
         let _ = std::fs::create_dir_all(&dir);
         let own = std::fs::read(dir.join("positions.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         let skips: HashMap<String, Value> = std::fs::read(dir.join("skips.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let model_segs: HashMap<(String, bool), ModelSeg> = std::fs::read(dir.join("model-segments.json")).ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .and_then(|v| v.as_array().cloned())
+            .map(|a| a.iter().filter_map(|e| {
+                let key = e["key"].as_str()?.to_string();
+                let head = e["head"].as_bool()?;
+                Some(((key, head), ModelSeg { from: e["from"].as_f64()?, end: e["end"].as_f64()?, complete: e["complete"].as_bool().unwrap_or(false) }))
+            }).collect())
+            .unwrap_or_default();
         let _ = std::fs::create_dir_all(dir.join("fingerprints-provider"));
-        Arc::new(Api { live: Default::default(), remote_media: Default::default(), warm: warm::Warmer::default(), series_loads: crate::flight::Flights::new(), index: RwLock::new(None), building: AtomicBool::new(false), dir, own: Mutex::new(own), skips: Mutex::new(skips), skips_busy: AtomicBool::new(false),
-            pcm_queue: Mutex::new(VecDeque::new()), pcm_ready: Condvar::new(), pcm_started: AtomicBool::new(false),
+        Arc::new(Api { live: Default::default(), remote_media: remote_media::RemoteMedia::new(dir.join("remote-media.cache")), warm: warm::Warmer::default(), series_loads: crate::flight::Flights::new(), index: RwLock::new(None), building: AtomicBool::new(false), dir, own: Mutex::new(own), skips: Mutex::new(skips), skips_busy: AtomicBool::new(false),
+            pcm_queue: Mutex::new(VecDeque::new()), pcm_ready: Condvar::new(), pcm_started: AtomicBool::new(false), pcm_active: Mutex::new(None), model_segs: Mutex::new(model_segs), model_partial: Mutex::new(HashMap::new()),
             rankings: Mutex::new(HashMap::new()), series: Mutex::new(HashMap::new()), probes: Mutex::new(HashMap::new()),
             redirects: Mutex::new(HashMap::new()), torrents: Mutex::new(HashMap::new()), sizes: Mutex::new(HashMap::new()) })
     }
@@ -315,6 +448,13 @@ impl Api {
     /// Keeps the join fresh: at start, then every ten minutes (the lists change a few times a day).
     pub fn run(self: Arc<Self>, core: Arc<Core>) {
         self.warm.start(core.clone());
+        if core.link.in_app() {
+            let core = core.clone();
+            std::thread::spawn(move || loop {
+                core.api.remote_media.refresh(&core);
+                std::thread::sleep(Duration::from_secs(3));
+            });
+        }
         let (mut seen, mut built) = (Value::Null, Instant::now());
         loop {
             // Again when a list or the matches changed (a fresh sign-in fills them over a minute or so), else every
@@ -351,9 +491,11 @@ impl Api {
         match parts {
             ["servers"] => {
                 let status = servers::status(core);
-                self.remote_media.refresh(core);
                 return Some((200, status));
             }
+            // The media-server catalogue does not depend on the IPTV index. Let clients browse
+            // cached or newly fetched owned media immediately, even while playlists are joining.
+            ["owned"] => return Some((200, json!(owned(core).into_iter().map(|o| o.card).collect::<Vec<_>>()))),
             ["live"] => return Some((200, self.live.window(core, query))),
             ["live", "favourite"] => return Some(live::favourite(core, body)),
             // Playlists and the API keys: entered in a client's settings, signed in or not (local records
@@ -365,7 +507,7 @@ impl Api {
             ["settings"] => return Some(if body.is_some() { set_settings(core, body) } else { (200, settings_view(core)) }),
             // Fingerprints a client made from audio it already decoded for playback: core compares
             // them with neighbouring episodes and shares the ranges back (and to the account).
-            ["skips"] => return Some((200, self.stored_ranges(core, query.get("k").map(String::as_str).unwrap_or("")))),
+            ["skips"] => return Some((200, self.live_ranges(core, query.get("k").map(String::as_str).unwrap_or("")))),
             ["skips", "prints"] => return Some(self.ingest_prints(core, body)),
             // Resolve the receiving device's own copy before releasing a single-stream provider.
             ["devices", "resolve"] if core.link.in_app() => {
@@ -401,8 +543,8 @@ impl Api {
         let policy = SourcePolicy::from_query(query);
         Some(match parts {
             ["home", kind @ ("movies" | "shows")] => (200, self.home(core, &ix, *kind == "shows", true)),
+            ["browse"] => (200, self.browse(core, &ix, query)),
             ["library"] | ["watching"] => {
-                if parts[0] == "library" { self.remote_media.refresh(core); }
                 let activity = self.activity(core, &ix, policy);
                 let watching = self.visible_watching(core, &activity);
                 self.warm.observe(&watching, true);
@@ -470,7 +612,7 @@ impl Api {
             if let Some(path) = core.media.as_ref().and_then(|media| media.file(id)) {
                 return Some((path.to_string_lossy().into_owned(), None));
             }
-            if core.link.in_app() && self.remote_media.contains(id) {
+            if core.link.in_app() && self.remote_media.contains(core, id) {
                 return Some((format!("{}/api/direct?k={}", core.link.local_url(), crate::search::enc(key)), None));
             }
             return None;
@@ -543,9 +685,14 @@ impl Api {
         ids
     }
 
-    /// Fingerprints the first episode of a show still missing prints (and its ±2 neighbours), then
-    /// detects. False: the provider is busy — the pass stops and retries on a later trigger.
-    fn idle_show(&self, core: &Core, tmdb_id: i64) -> bool {
+    /// Fingerprints the first episode of a show still missing prints or a completed model
+    /// classification (and its ±2 neighbours), then detects. Prints completeness and model
+    /// completion are tracked separately per segment: an interrupted pass (head saved, tail
+    /// aborted; prints saved, model not yet classified) resumes fetching only what is missing
+    /// instead of refetching whole episodes — and a short episode's complete prints, judged
+    /// against its own length, are not refetched forever under absolute thresholds.
+    /// False: the provider is busy — the pass stops and retries on a later trigger.
+    fn idle_show(self: &Arc<Self>, core: &Core, tmdb_id: i64) -> bool {
         let Some(ix) = self.index() else { return true };
         let Some(c) = Self::preferred_show(&ix, tmdb_id, SourcePolicy::default()) else { return true };
         let login = &ix.logins[c.login];
@@ -554,11 +701,18 @@ impl Api {
         let episodes = self.provider_episodes(core, &ix, c.login, &c.series, &self.positions(core));
         let cache = self.dir.join("fingerprints-provider");
         // Partial prints (a tap that only caught the tail, say) are not done: both ends are needed.
-        let needs = |e: &Value| e["mediaKey"].as_str().is_some_and(|k| {
+        let needs_prints = |e: &Value| e["mediaKey"].as_str().is_some_and(|k| {
             match crate::skips::read_prints(&cache, &print_id(k)) {
-                Some(p) => p.head.len() < 1200 || p.tail.len() < 800,
+                Some(p) => {
+                    let d = if p.duration > 0.0 { p.duration } else { e["probe"]["duration"].as_f64().unwrap_or(0.0) };
+                    !(head_prints_complete(&p, d) && tail_prints_complete(&p, d))
+                }
                 None => true,
             }
+        });
+        let needs = |e: &Value| needs_prints(e) || e["mediaKey"].as_str().is_some_and(|k| {
+            let (h, t) = self.model_needed(&core.link, k);
+            h || t
         });
         // Window around the latest meaningful position first (the episode being watched and its
         // neighbours — the next episode's detection depends on these), then the earliest gap.
@@ -569,49 +723,192 @@ impl Api {
         let horizon = latest.map(|i| i.saturating_sub(2)).unwrap_or(0);
         let Some(i) = (horizon..episodes.len()).find(|&j| needs(&episodes[j]))
             .or_else(|| episodes.iter().position(|e| needs(e))) else { return true };
+        let mut fingerprinted = false;
         for j in i.saturating_sub(2)..(i + 3).min(episodes.len()) {
             if needs(&episodes[j]) {
                 if !core.provider.idle_ok(&source) { return false; }
-                self.idle_fingerprint(core, &ix, &episodes[j], &source);
+                match self.idle_episode(core, &ix, &episodes[j], &source) {
+                    None => return false,
+                    Some(worked) => fingerprinted |= worked,
+                }
             }
         }
-        if let Some(key) = episodes[i]["mediaKey"].as_str() { self.detect_skips(core, &ix, key); }
-        if let Some(l) = latest {
-            if l != i {
-                if let Some(key) = episodes[l]["mediaKey"].as_str() { self.detect_skips(core, &ix, key); }
+        if fingerprinted {
+            if let Some(key) = episodes[i]["mediaKey"].as_str() { self.detect_skips(core, &ix, key); }
+            if let Some(l) = latest {
+                if l != i {
+                    if let Some(key) = episodes[l]["mediaKey"].as_str() { self.detect_skips(core, &ix, key); }
+                }
             }
         }
         true
     }
 
-    fn idle_fingerprint(&self, core: &Core, ix: &Index, ep: &Value, source: &str) {
-        let Some(key) = ep["mediaKey"].as_str() else { return };
-        let Some((input, agent)) = self.source(core, ix, key) else { return };
-        let Some(probe) = self.probe(core, ix, key) else { return };
+    /// The widest PCM segment classified for a key/field so far, if any.
+    fn model_seg(&self, key: &str, head: bool) -> Option<ModelSeg> {
+        self.model_segs.lock().unwrap().get(&(key.to_string(), head)).cloned()
+    }
+
+    /// Records a classified segment's coverage (the widest single segment wins; a complete
+    /// segment is never replaced by an incomplete one). Persisted locally beside skips.json so
+    /// restarts keep the distinction between complete classifications and partial ones.
+    fn record_model_seg(&self, key: &str, head: bool, from: f64, end: f64, complete: bool) {
+        let mut map = self.model_segs.lock().unwrap();
+        let changed = match map.get_mut(&(key.to_string(), head)) {
+            None => { map.insert((key.to_string(), head), ModelSeg { from, end, complete }); true }
+            Some(old) => {
+                if old.complete && !complete { false }
+                else if complete && !old.complete { *old = ModelSeg { from, end, complete }; true }
+                else if end - from > old.end - old.from + 1.0 { *old = ModelSeg { from, end, complete }; true }
+                else { false }
+            }
+        };
+        if !changed { return; }
+        let arr: Vec<Value> = map.iter().map(|((k, h), s)| json!({ "key": k, "head": h, "from": s.from, "end": s.end, "complete": s.complete })).collect();
+        let tmp = self.dir.join("model-segments.json.tmp");
+        if std::fs::write(&tmp, Value::Array(arr).to_string()).is_ok() {
+            let _ = std::fs::rename(&tmp, self.dir.join("model-segments.json"));
+        }
+    }
+
+    /// (head, tail) model classification still needed for a key: not covered by a fingerprint
+    /// range (which outranks the model and needs no classifier pass) and not settled by a
+    /// complete segment classification.
+    fn model_needed(&self, link: &Arc<crate::link::Link>, key: &str) -> (bool, bool) {
+        let cur = self.raw_ranges(link, key);
+        let mut needed = (true, true);
+        if let Some(c) = &cur {
+            let covered = |field: &str, srcf: &str| range_of(&c[field]).is_some()
+                && c.get(srcf).and_then(Value::as_str).or_else(|| c.get("src").and_then(Value::as_str)) != Some("model");
+            if covered("intro", "introSrc") { needed.0 = false; }
+            if covered("credits", "creditsSrc") { needed.1 = false; }
+        }
+        if self.model_seg(key, true).map_or(false, |s| s.complete) { needed.0 = false; }
+        if self.model_seg(key, false).map_or(false, |s| s.complete) { needed.1 = false; }
+        let queue = self.pcm_queue.lock().unwrap();
+        let active = self.pcm_active.lock().unwrap();
+        for head in [true, false] {
+            let pending = queue.iter().any(|j| j.key == key && j.head == head)
+                || active.as_ref().is_some_and(|(k, h)| k == key && *h == head);
+            if pending || queue.len() >= 4 {
+                if head { needed.0 = false; } else { needed.1 = false; }
+            }
+        }
+        needed
+    }
+
+    /// Rebuilds a modelled field's reference frames from the prints now stored, when they cover
+    /// the range more fully than the frames captured when the proposal was made (prints read at
+    /// proposal time may since have grown; the range itself is unchanged and fingerprint ranges
+    /// are never touched — detection supplies their frames).
+    fn refresh_model_refs(&self, link: &Arc<crate::link::Link>, key: &str, head: bool) {
+        let Some(cur) = self.raw_ranges(link, key) else { return };
+        let (field, pfield, srcf) = if head { ("intro", "introPrints", "introSrc") } else { ("credits", "creditsPrints", "creditsSrc") };
+        let Some(range) = range_of(&cur[field]) else { return };
+        if cur.get(srcf).and_then(Value::as_str).or_else(|| cur.get("src").and_then(Value::as_str)) != Some("model") { return; }
+        let cur_len = cur.get(pfield).and_then(Value::as_array).map_or(0, |a| a.len());
+        let Some(prints) = crate::skips::read_prints(&self.dir.join("fingerprints-provider"), &print_id(key)) else { return };
+        let refs = if head {
+            range_refs(Some(range), 0.0, &prints.head, 1406)
+        } else {
+            range_refs(Some(range), prints.tail_from, &prints.tail, 1875)
+        };
+        if refs.len() <= cur_len { return; }
+        let refs_of = |f: &str| cur.get(f).and_then(Value::as_array).map_or_else(Vec::new, |a| a.iter().filter_map(|n| n.as_u64().and_then(|u| u32::try_from(u).ok())).collect());
+        let (intro_refs, credits_refs) = if head { (refs, refs_of("creditsPrints")) } else { (refs_of("introPrints"), refs) };
+        self.store_skips(link, key, range_of(&cur["intro"]), range_of(&cur["credits"]), intro_refs, credits_refs,
+            cur.get("introSrc").and_then(Value::as_str).or_else(|| cur.get("src").and_then(Value::as_str)),
+            cur.get("creditsSrc").and_then(Value::as_str).or_else(|| cur.get("src").and_then(Value::as_str)));
+    }
+
+    /// One idle episode: fetches each segment still missing prints and/or a completed model
+    /// classification (head and tail independently), merging prints as each segment lands so an
+    /// interruption keeps finished work. Model PCM is queued to the single classifier worker
+    /// (never classified synchronously here, where it would compete with playback). Returns
+    /// None when the provider went busy mid-episode (pass stops), else whether prints arrived.
+    fn idle_episode(self: &Arc<Self>, core: &Core, ix: &Index, ep: &Value, source: &str) -> Option<bool> {
+        let Some(key) = ep["mediaKey"].as_str() else { return Some(false) };
+        let Some((input, agent)) = self.source(core, ix, key) else { return Some(false) };
+        let Some(probe) = self.probe(core, ix, key) else { return Some(false) };
         let duration = probe["duration"].as_f64().unwrap_or(0.0);
-        if duration <= 0.0 { return; }
-        let (head_len, tail_len) = ((duration * 0.4).min(600.0), (duration * 0.3).min(360.0));
-        let tail_from = duration - tail_len;
-        let ua = agent.as_deref().unwrap_or("");
-        let path = std::path::Path::new(&input);
-        // Re-checked between segments: playback may have started during the head fetch (the fetch
-        // itself also aborts on note_playback). Partial work is simply retried on a later idle pass.
-        let Some(head) = crate::skips::fingerprint_ua(path, 0.0, head_len, ua) else { return };
-        if !core.provider.idle_ok(source) { return; }
-        let Some(tail) = crate::skips::fingerprint_ua(path, tail_from, tail_len, ua) else { return };
-        if crate::skips::save_prints(&self.dir.join("fingerprints-provider"), &print_id(key), &crate::skips::Prints { duration, head, tail_from, tail }) {
-            eprintln!("api: idle fingerprints {key}");
+        if duration <= 0.0 { return Some(false); }
+        let cache = self.dir.join("fingerprints-provider");
+        let prints_now = crate::skips::read_prints(&cache, &print_id(key));
+        let (head_p, tail_p) = match &prints_now {
+            Some(p) => (!head_prints_complete(p, duration), !tail_prints_complete(p, duration)),
+            None => (true, true),
+        };
+        let (head_m, tail_m) = self.model_needed(&core.link, key);
+        let ua = agent.as_deref().unwrap_or("").to_string();
+        let mut worked = false;
+        // Re-checked between segments: playback may have started during a fetch (the fetch
+        // itself also aborts on note_playback). Unfinished segments are retried next pass.
+        if head_p || head_m {
+            worked |= self.idle_segment(core, source, &input, &ua, key, duration, 0.0, expected_head_len(duration), true, head_p, head_m, prints_now.as_ref())?;
         }
-        // The model tier on the same fetched ranges, so ranges exist before the episode is ever
-        // played (a tap only classifies audio someone actually watched, after the fact).
-        if !core.provider.idle_ok(source) { return; }
-        if let Some(samples) = crate::skips::pcm_ua(path, 0.0, head_len, ua) {
-            self.classify_pcm(core.link.clone(), key.to_string(), duration, true, 0.0, samples);
+        if tail_p || tail_m {
+            worked |= self.idle_segment(core, source, &input, &ua, key, duration, duration - expected_tail_len(duration), expected_tail_len(duration), false, tail_p, tail_m, prints_now.as_ref())?;
         }
-        if !core.provider.idle_ok(source) { return; }
-        if let Some(samples) = crate::skips::pcm_ua(path, tail_from, tail_len, ua) {
-            self.classify_pcm(core.link.clone(), key.to_string(), duration, false, tail_from, samples);
+        Some(worked)
+    }
+
+    /// One head/tail segment of the idle pass. When both prints and model PCM are missing they
+    /// come from a single decode (`segment_ua`, falling back to the separate decodes); when only
+    /// one is missing, only that rate is fetched — no needless redownloads of a range whose
+    /// prints (or classification) already landed. Prints are merged into stored coverage, never
+    /// blindly overwritten. None: provider busy.
+    fn idle_segment(self: &Arc<Self>, core: &Core, source: &str, input: &str, ua: &str, key: &str, duration: f64, from: f64, len: f64, head: bool, need_prints: bool, need_model: bool, existing: Option<&crate::skips::Prints>) -> Option<bool> {
+        if crate::skips::playback_wanted() || !core.provider.idle_ok(source) { return None; }
+        let need_model = need_model && self.pcm_queue.lock().unwrap().len() < 4;
+        let path = std::path::Path::new(input);
+        let cache = self.dir.join("fingerprints-provider");
+        let pid = print_id(key);
+        let tail_from_existing = existing.map_or(duration - expected_tail_len(duration), |p| p.tail_from);
+        let save = |prints: Vec<u32>| {
+            let inc = if head {
+                crate::skips::Prints { duration, head: prints, tail_from: tail_from_existing, tail: Vec::new() }
+            } else {
+                crate::skips::Prints { duration, head: Vec::new(), tail_from: from, tail: prints }
+            };
+            crate::skips::merge_and_save_prints(&cache, &pid, &inc);
+        };
+        let mut worked = false;
+        if need_prints && need_model {
+            match crate::skips::segment_ua(path, from, len, ua) {
+                Some((prints, samples)) => {
+                    worked = true;
+                    save(prints);
+                    eprintln!("api: idle fingerprints {key}");
+                    if core.provider.idle_ok(source) {
+                        self.enqueue_pcm(PcmJob { link: core.link.clone(), key: key.to_string(), duration, head, from, samples, idle: true });
+                    }
+                }
+                None if core.provider.idle_ok(source) => {
+                    if let Some(prints) = crate::skips::fingerprint_ua(path, from, len, ua) {
+                        worked = true;
+                        save(prints);
+                    }
+                    if core.provider.idle_ok(source) {
+                        if let Some(samples) = crate::skips::pcm_ua(path, from, len, ua) {
+                            self.enqueue_pcm(PcmJob { link: core.link.clone(), key: key.to_string(), duration, head, from, samples, idle: true });
+                        }
+                    }
+                }
+                None => {}
+            }
+        } else if need_prints {
+            if let Some(prints) = crate::skips::fingerprint_ua(path, from, len, ua) {
+                worked = true;
+                save(prints);
+                eprintln!("api: idle fingerprints {key}");
+            }
+        } else if need_model {
+            if let Some(samples) = crate::skips::pcm_ua(path, from, len, ua) {
+                self.enqueue_pcm(PcmJob { link: core.link.clone(), key: key.to_string(), duration, head, from, samples, idle: true });
+            }
         }
+        if !core.provider.idle_ok(source) { return None; }
+        Some(worked)
     }
 
     fn raw_ranges(&self, link: &crate::link::Link, key: &str) -> Option<Value> {
@@ -658,6 +955,23 @@ impl Api {
             }
         }
         nulls(Value::Array(vec![]), Value::Array(vec![]))
+    }
+
+    /// Partial model candidates are offered only to the playing client, and can disappear if
+    /// a later, wider segment finds no qualifying range. Probes and neighbour references use
+    /// the persistent ranges exclusively.
+    fn live_ranges(&self, core: &Core, key: &str) -> Value {
+        let mut ranges = self.stored_ranges(core, key);
+        let partial = self.model_partial.lock().unwrap();
+        for (head, field, flag) in [(true, "intro", "introProvisional"), (false, "credits", "creditsProvisional")] {
+            if ranges[field].is_null() {
+                if let Some(range) = partial.get(&(key.to_string(), head)) {
+                    ranges[field] = json!(range);
+                    ranges[flag] = json!(true);
+                }
+            }
+        }
+        ranges
     }
 
     /// The ±2 neighbouring episode keys of a provider episode key, in series order.
@@ -708,22 +1022,61 @@ impl Api {
         if head.is_empty() && tail.is_empty() { return err("no prints"); }
         let cache = self.dir.join("fingerprints-provider");
         let pid = print_id(key);
+        // Snapshot only for defaults an older client may omit (duration, tail offset). The merge
+        // itself re-reads under the prints lock in `merge_and_save_prints`, so a concurrent idle
+        // fetch landing in between retains the wider coverage of both instead of one overwriting
+        // the other — and a short tap no longer replaces longer stored prints wholesale: heads
+        // union by timeline index, tails by their `tail_from` alignment (see skips::merge_prints).
         let prev = crate::skips::read_prints(&cache, &pid);
         let duration = if duration > 0.0 { duration } else { prev.as_ref().map_or(0.0, |p| p.duration) };
-        let (head, tail, tail_from) = match prev {
-            Some(p) => (
-                if head.is_empty() { p.head } else { head },
-                if tail.is_empty() { p.tail } else { tail },
-                v["tail"]["from"].as_f64().unwrap_or(p.tail_from),
-            ),
-            None => (head, tail, v["tail"]["from"].as_f64().unwrap_or((duration - 360.0).max(0.0))),
-        };
+        let tail_from = v["tail"]["from"].as_f64().unwrap_or_else(|| prev.as_ref().map_or((duration - 360.0).max(0.0), |p| p.tail_from));
         let prints = crate::skips::Prints { duration, head, tail_from, tail };
-        if !crate::skips::save_prints(&cache, &pid, &prints) {
+        if crate::skips::merge_and_save_prints(&cache, &pid, &prints).is_none() {
             return (500, json!({ "error": "couldn't store the prints" }));
         }
         if let Some(ix) = self.index() { self.detect_skips(core, &ix, key); }
+        // Prints just grew: a modelled range's reference frames may now cover it more fully.
+        self.refresh_model_refs(&core.link, key, true);
+        self.refresh_model_refs(&core.link, key, false);
         (200, json!({ "ok": true }))
+    }
+
+    /// Ensures the single classifier worker is running and queues a job. Dedupe preserves the
+    /// wider coverage: a job whose segment is already covered by a queued one (same key/field)
+    /// is dropped, a queued job fully covered by the new one is replaced, and partially
+    /// overlapping jobs are both kept — a short flush segment can no longer evict a longer
+    /// pending classification (the previous `retain` dropped any same key/field job unseen).
+    fn enqueue_pcm(self: &Arc<Self>, job: PcmJob) -> bool {
+        if !self.pcm_started.swap(true, Ordering::SeqCst) {
+            let api = self.clone();
+            std::thread::Builder::new().name("jasktv-skips-pcm".into()).spawn(move || loop {
+                let job = {
+                    let mut q = api.pcm_queue.lock().unwrap();
+                    while q.is_empty() { q = api.pcm_ready.wait(q).unwrap(); }
+                    let job = q.pop_front().unwrap();
+                    *api.pcm_active.lock().unwrap() = Some((job.key.clone(), job.head));
+                    job
+                };
+                api.classify_pcm(job.link, job.key, job.duration, job.head, job.from, job.samples, job.idle);
+                *api.pcm_active.lock().unwrap() = None;
+            }).ok();
+        }
+        let covers = |a_from: f64, a_end: f64, b_from: f64, b_end: f64| a_from <= b_from + 1.0 && a_end >= b_end - 1.0;
+        let end_of = |from: f64, samples: &[f32]| from + samples.len() as f64 / 32000.0;
+        let (from, end) = (job.from, end_of(job.from, &job.samples));
+        let mut q = self.pcm_queue.lock().unwrap();
+        if q.iter().any(|j| j.key == job.key && j.head == job.head && covers(j.from, end_of(j.from, &j.samples), from, end)) { return true; }
+        q.retain(|j| !(j.key == job.key && j.head == job.head && covers(from, end, j.from, end_of(j.from, &j.samples))));
+        if q.len() >= 4 {
+            if job.idle { return false; }
+            // Playback captures are expensive to reproduce. Drop queued idle work first;
+            // an interrupted idle pass will reconsider the missing segment.
+            let Some(i) = q.iter().position(|j| j.idle) else { return false; };
+            q.remove(i);
+        }
+        q.push_back(job);
+        self.pcm_ready.notify_one();
+        true
     }
 
     /// A tap segment's 32 kHz PCM (gzipped s16le body; ?k=&duration=&kind=head|tail&from=): queued
@@ -742,34 +1095,63 @@ impl Api {
         }
         let samples: Vec<f32> = raw.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0).collect();
         if samples.len() < 30 * 32000 { return err("segment too short"); }
-        if !self.pcm_started.swap(true, Ordering::SeqCst) {
-            let api = self.clone();
-            std::thread::Builder::new().name("jasktv-skips-pcm".into()).spawn(move || loop {
-                let job = {
-                    let mut q = api.pcm_queue.lock().unwrap();
-                    while q.is_empty() { q = api.pcm_ready.wait(q).unwrap(); }
-                    q.pop_front().unwrap()
-                };
-                api.classify_pcm(job.link, job.key, job.duration, job.head, job.from, job.samples);
-            }).ok();
+        if !self.enqueue_pcm(PcmJob { link: core.link.clone(), key: key.clone(), duration, head, from, samples, idle: false }) {
+            return (429, json!({ "error": "classifier queue full" }));
         }
-        let mut q = self.pcm_queue.lock().unwrap();
-        q.retain(|j| !(j.key == *key && j.head == head));
-        while q.len() >= 4 { q.pop_front(); }
-        q.push_back(PcmJob { link: core.link.clone(), key: key.clone(), duration, head, from, samples });
-        self.pcm_ready.notify_one();
         (200, json!({ "ok": true }))
     }
 
     /// Embedding scores over one segment -> candidate range -> stored (per-field, under any
     /// fingerprint range; provenance "model" so it can never downgrade one on sync).
-    fn classify_pcm(&self, link: Arc<crate::link::Link>, key: String, duration: f64, head: bool, from: f64, samples: Vec<f32>) {
-        if let Some(cur) = self.raw_ranges(&link, &key) {
-            let field = if head { "intro" } else { "credits" };
-            if range_of(&cur[field]).is_some() { return; }
+    ///
+    /// A fingerprint range (or legacy unmarked) always settles the field. A model range settles
+    /// it only when the segment that produced it was complete (`segment_complete`): proposals
+    /// from partial coverage — a 30 s flush, an incremental 120 s upload — are stored so clients
+    /// see a range early, but a later wider or complete segment reclassifies and refines them
+    /// instead of being turned away by their mere existence. Ranges cut off by the edge of the
+    /// captured audio (head range reaching the segment end, tail range reaching its start) are
+    /// not stored at all: their true extent is outside what was classified. Idle-origin jobs
+    /// abort before inference when playback is wanted, leaving the segment unrecorded so the
+    /// idle pass retries it later; client-tap jobs are paced by `embed_windows` as before.
+    fn classify_pcm(&self, link: Arc<crate::link::Link>, key: String, duration: f64, head: bool, from: f64, samples: Vec<f32>, idle: bool) {
+        let seg_end = from + samples.len() as f64 / 32000.0;
+        let complete_seg = segment_complete(head, from, seg_end, duration);
+        if let Some(prev) = self.model_seg(&key, head) {
+            if prev.complete {
+                self.refresh_model_refs(&link, &key, head);
+                return;
+            }
+            if !complete_seg && from >= prev.from - 1.0 && seg_end <= prev.end + 1.0 { return; }
         }
+        if let Some(cur) = self.raw_ranges(&link, &key) {
+            let (field, srcf) = if head { ("intro", "introSrc") } else { ("credits", "creditsSrc") };
+            if range_of(&cur[field]).is_some() {
+                let src = cur.get(srcf).and_then(Value::as_str).or_else(|| cur.get("src").and_then(Value::as_str));
+                if src != Some("model") { return; }
+                match self.model_seg(&key, head) {
+                    Some(prev) if prev.complete => {
+                        self.refresh_model_refs(&link, &key, head);
+                        return;
+                    }
+                    Some(prev) => {
+                        let inside = from >= prev.from - 1.0 && seg_end <= prev.end + 1.0;
+                        let wider = seg_end - from > prev.end - prev.from + 1.0 || complete_seg;
+                        if inside || !wider { return; }
+                    }
+                    // Proposal predates segment tracking (older core or device): only a complete
+                    // segment may replace it; anything partial leaves it (and refreshes its refs).
+                    None if !complete_seg => {
+                        self.refresh_model_refs(&link, &key, head);
+                        return;
+                    }
+                    None => {}
+                }
+            }
+        }
+        if idle && crate::skips::playback_wanted() { return; }
         let mel = crate::skips::efficientat_mel(&samples);
         drop(samples);
+        if idle && crate::skips::playback_wanted() { return; }
         let embs = crate::skips::embed_windows(&mel, 500, 200);
         if embs.is_empty() { return; }
         let scores: Vec<f32> = embs.iter().map(crate::skips::classify_embedding).collect();
@@ -798,6 +1180,21 @@ impl Api {
                 }
             }
             i = j.max(i + 1);
+        }
+        // This segment has now been classified conclusively for its coverage, candidate or not:
+        // record it so later jobs, and the idle pass's separate model-completion check, know
+        // exactly what was covered and whether it was complete.
+        self.record_model_seg(&key, head, from, seg_end, complete_seg);
+        {
+            let mut partial = self.model_partial.lock().unwrap();
+            let id = (key.clone(), head);
+            if !complete_seg {
+                if let Some(cand) = found.filter(|c| if head { c[1] < seg_end - 10.0 } else { c[0] > from + 10.0 && c[1] < seg_end - 10.0 }) {
+                    partial.insert(id, cand);
+                } else { partial.remove(&id); }
+                return;
+            }
+            partial.remove(&id);
         }
         let Some(cand) = found else { return };
         let prints = crate::skips::read_prints(&self.dir.join("fingerprints-provider"), &print_id(&key));
@@ -881,9 +1278,12 @@ impl Api {
             "introSrc": intro_src, "creditsSrc": credits_src,
             "src": src,
         });
-        let remote = link.shared("sk", key);
+        // The remote snapshot is taken under the same lock as the merge-and-persist below, so a
+        // synced "sk" record landing concurrently cannot be overwritten locally by a merge that
+        // was computed from the stale snapshot taken before the lock.
         let merged = {
             let mut m = self.skips.lock().unwrap();
+            let remote = link.shared("sk", key);
             let existing = match (m.get(key), remote.as_ref()) {
                 (Some(l), Some(r)) => Some(crate::link::merge_skips_values(Some(l), Some("1"), r, "0")),
                 (Some(l), None) => Some(l.clone()),
@@ -966,8 +1366,8 @@ impl Api {
     pub fn direct(&self, core: &Core, request: tiny_http::Request, key: &str) {
         crate::skips::note_playback();
         if let Some(id) = key.strip_prefix("own:") {
-            if core.link.in_app() && core.media.as_ref().and_then(|media| media.file(id)).is_none() && self.remote_media.contains(id) {
-                self.remote_media.serve(request, id);
+            if core.link.in_app() && core.media.as_ref().and_then(|media| media.file(id)).is_none() && self.remote_media.contains(core, id) {
+                self.remote_media.serve(core, request, id);
                 return;
             }
         }
@@ -1105,6 +1505,23 @@ impl Api {
         home["all"] = Value::Array(all);
         home["owned"] = Value::Array(owned.into_iter().map(|o| o.card).collect());
         home
+    }
+
+    /// The complete merged catalogue for one kind: every provider title (canonical by TMDB id, one card
+    /// with both availability flags) plus server titles with no provider match. `playlist` (a login uid)
+    /// restricts provider copies to that playlist. Unlike home()'s first-400 grid this is everything.
+    fn browse(&self, core: &Core, ix: &Index, query: &HashMap<String, String>) -> Value {
+        let shows = matches!(query.get("kind").map(String::as_str), Some("shows") | Some("show"));
+        let owned_list = owned(core);
+        let merged = merged_catalogue(ix, shows, &owned_list, query.get("playlist").map(String::as_str));
+        let limit = query.get("limit").and_then(|v| v.parse::<usize>().ok()).unwrap_or(200).clamp(1, 1000);
+        let offset = query.get("offset").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+        browse_page(merged,
+            query.get("scope").map(String::as_str).unwrap_or("all"),
+            query.get("q").map(String::as_str).unwrap_or(""),
+            query.get("genre").map(String::as_str).unwrap_or(""),
+            query.get("sort").map(String::as_str).unwrap_or("title"),
+            offset, limit)
     }
 
     // ---- a title ------------------------------------------------------------------------------------------------
@@ -1588,7 +2005,8 @@ fn continuation(card: &Value, episodes: &[Value]) -> Option<Value> {
 fn episode_choice(card: &Value, episodes: &[Value], index: usize, up_next: bool) -> Value {
     let e = &episodes[index];
     let playing = |e: &Value| json!({"url": e["url"], "title": format!("{} · {}", e["label"].as_str().unwrap_or(""), e["name"].as_str().unwrap_or("")),
-        "subtitle": card["title"], "mediaKey": e["mediaKey"], "intro": e["intro"], "credits": e["credits"]});
+        "subtitle": card["title"], "mediaKey": e["mediaKey"], "intro": e["intro"], "credits": e["credits"],
+        "tmdb": card["tmdb"], "show": true, "season": e["season"], "episode": e["episode"]});
     let mut play = playing(e);
     play["next"] = json!(episodes[index + 1..].iter().map(playing).collect::<Vec<_>>());
     let mut row = json!({"key": e["mediaKey"], "card": card, "name": card["title"], "detail": e["label"],
@@ -1661,7 +2079,7 @@ fn media_files(core: &Core) -> Vec<crate::media::MediaFile> {
     let mut files = core.media.as_ref().map(|media| media.list_full()).unwrap_or_default();
     if core.link.in_app() {
         let local_ids: HashSet<_> = files.iter().map(|f| f.id.clone()).collect();
-        files.extend(core.api.remote_media.files().into_iter().filter(|f| !local_ids.contains(&f.id)));
+        files.extend(core.api.remote_media.files(core).into_iter().filter(|f| !local_ids.contains(&f.id)));
     }
     files
 }
@@ -1888,4 +2306,93 @@ fn build(core: &Core) -> Index {
     ix.movie_order = m;
     ix.show_order = s;
     ix
+}
+
+#[cfg(test)]
+mod browse_tests {
+    use super::*;
+
+    fn login(uid: &str) -> Login {
+        Login { uid: uid.into(), url: String::new(), user: String::new(), pass: String::new(), agent: String::new(), name: uid.into() }
+    }
+
+    fn info(tmdb: i64, title: &str, year: i64) -> Info {
+        Info { tmdb, title: title.into(), year: Some(year), ..Default::default() }
+    }
+
+    fn owned_item(title: &str, year: i64, tmdb: Option<i64>, added: i64) -> Owned {
+        Owned {
+            card: json!({ "key": format!("own-{title}"), "title": title, "poster": null, "backdrop": null, "year": year, "show": false, "added": added }),
+            show: false, tmdb, own_key: own_key(title, Some(year)), files: vec![],
+        }
+    }
+
+    fn fixture() -> (Index, Vec<Owned>) {
+        let mut ix = Index {
+            logins: vec![login("pl-a"), login("pl-b")],
+            films: HashMap::new(), shows: HashMap::new(),
+            movies: HashMap::new(), tv: HashMap::new(),
+            by_stream: HashMap::new(), by_series: HashMap::new(),
+            movie_order: vec![1, 2, 3], show_order: vec![],
+        };
+        ix.movies.insert(1, info(1, "Alpha", 2001));
+        ix.movies.insert(2, info(2, "Beta", 2002));
+        ix.movies.insert(3, info(3, "Gamma", 2003));
+        ix.films.insert(1, vec![FilmCopy { login: 0, stream: "s1".into(), ext: "mkv".into(), quality: 300, added: 100, name: String::new() }]);
+        ix.films.insert(2, vec![
+            FilmCopy { login: 0, stream: "s2".into(), ext: "mkv".into(), quality: 300, added: 200, name: String::new() },
+            FilmCopy { login: 1, stream: "s2b".into(), ext: "mkv".into(), quality: 400, added: 300, name: String::new() },
+        ]);
+        ix.films.insert(3, vec![FilmCopy { login: 1, stream: "s3".into(), ext: "mkv".into(), quality: 300, added: 50, name: String::new() }]);
+        let owned_list = vec![
+            owned_item("Alpha", 2001, Some(1), 999),   // same TMDB as provider film 1
+            owned_item("Beta", 2002, None, 888),       // matches film 2 by title+year only
+            owned_item("Delta", 2004, None, 777),      // server-only
+        ];
+        (ix, owned_list)
+    }
+
+    #[test]
+    fn merged_dedupes_by_tmdb_and_title_key() {
+        let (ix, owned_list) = fixture();
+        let all = merged_catalogue(&ix, false, &owned_list, None);
+        assert_eq!(all.len(), 4, "3 provider + 1 server-only, no duplicates: {all:?}");
+        let by_title = |t: &str| all.iter().find(|c| c["title"] == t).unwrap().clone();
+        assert_eq!(by_title("Alpha")["owned"], true);
+        assert_eq!(by_title("Alpha")["playlists"], true);
+        assert_eq!(by_title("Alpha")["added"], 100, "provider copy added, not the owned file's");
+        assert_eq!(by_title("Beta")["owned"], true, "title+year fallback match");
+        assert_eq!(by_title("Beta")["quality"], 400, "best copy across playlists");
+        assert_eq!(by_title("Delta")["owned"], true);
+        assert_eq!(by_title("Delta")["playlists"], false);
+    }
+
+    #[test]
+    fn playlist_filter_restricts_copies() {
+        let (ix, owned_list) = fixture();
+        let only_b = merged_catalogue(&ix, false, &owned_list, Some("pl-b"));
+        let titles: Vec<&str> = only_b.iter().map(|c| c["title"].as_str().unwrap()).collect();
+        assert!(titles.contains(&"Beta") && titles.contains(&"Gamma"), "{titles:?}");
+        let alpha = only_b.iter().find(|c| c["title"] == "Alpha").unwrap();
+        assert_eq!(alpha["playlists"], false, "excluded playlist copy leaves the owned card server-only");
+        assert_eq!(alpha["owned"], true);
+        assert_eq!(only_b.iter().find(|c| c["title"] == "Beta").unwrap()["quality"], 400);
+    }
+
+    #[test]
+    fn page_scopes_searches_sorts_and_paginates() {
+        let (ix, owned_list) = fixture();
+        let all = merged_catalogue(&ix, false, &owned_list, None);
+        let server = browse_page(all.clone(), "server", "", "", "title", 0, 200);
+        assert_eq!(server["total"], 3);
+        let found = browse_page(all.clone(), "all", "amm", "", "title", 0, 200);
+        assert_eq!(found["total"], 1);
+        assert_eq!(found["items"][0]["title"], "Gamma");
+        let recent = browse_page(all.clone(), "all", "", "", "recent", 0, 2);
+        assert_eq!(recent["total"], 4);
+        assert_eq!(recent["items"].as_array().unwrap().len(), 2);
+        assert_eq!(recent["items"][0]["title"], "Delta", "server item keeps its own added");
+        let second = browse_page(all, "all", "", "", "title", 3, 200);
+        assert_eq!(second["items"][0]["title"], "Gamma");
+    }
 }
