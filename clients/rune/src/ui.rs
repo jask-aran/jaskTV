@@ -704,8 +704,6 @@ fn menu(s: &State, m: &'static str) -> El {
     let slot = s.filter_slot();
     let options: Vec<(String, bool)> = match m {
         "sort" => SORTS.iter().enumerate().map(|(i, l)| (l.to_string(), s.cur_sort() == i as u8)).collect(),
-        "playlist" => std::iter::once(("All playlists".to_string(), s.browse_playlist[dest_i].is_none()))
-            .chain(s.playlists.iter().flatten().map(|p| (p.name.clone(), s.browse_playlist[dest_i].as_deref() == Some(p.uid.as_str())))).collect(),
         _ => std::iter::once(("All genres".to_string(), s.cur_genre().is_none()))
             .chain(genres(s).into_iter().map(|g| { let on = s.cur_genre() == Some(&g); (g, on) })).collect(),
     };
@@ -715,11 +713,6 @@ fn menu(s: &State, m: &'static str) -> El {
                 .fill(if on { white(0.14) } else { white(0.0) }).hover_fill(white(0.1))
                 .tv().on_press(move |s: &mut State| {
                     if m == "sort" { s.sorts[slot] = i as u8; }
-                    else if m == "playlist" {
-                        s.browse_playlist[dest_i] = if i == 0 { None } else { s.playlists.as_ref().and_then(|p| p.get(i - 1)).map(|p| p.uid.clone()) };
-                        s.browse_cards[dest_i] = None;
-                        s.load_browse(dest_i);
-                    }
                     else { s.genres[slot] = if i == 0 { None } else { genres(s).get(i - 1).cloned() }; }
                     s.menu = None;
                 })
@@ -733,7 +726,6 @@ const SORTS: [&str; 4] = ["Recently added", "A–Z", "Newest", "Top rated"];
 fn filterable(s: &State) -> Vec<Card> {
     match s.dest.home_index() {
         Some(i) if s.scope[i] == 1 => s.owned_cards(i).iter().filter(|c| c.show == (i == 1)).cloned().collect(),
-        Some(i) if s.scope[i] == 2 => s.browse_cards[i].iter().flatten().filter(|c| c.show == (i == 1)).cloned().collect(),
         _ => s.library.as_ref().map(|l| l.owned.iter().filter(|c| match s.lib_type { 1 => !c.show, 2 => c.show, _ => true }).cloned().collect()).unwrap_or_default(),
     }
 }
@@ -1451,18 +1443,6 @@ fn personal_sections(s: &State, i: usize, page: El) -> El {
 
 fn home_page(s: &State, i: usize, w: f32, h: f32) -> El {
     let owned = s.owned_cards(i).iter().filter(|c| c.show == (i == 1)).count();
-    if s.scope[i] == 2 {
-        let cards = sorted(s, filterable(s));
-        let mut page = col().w_full().pt(header() + 8.0).pb(48.0).gap(16.0)
-            .child(browse_chips(s, i, owned).pl(page_start() + 16.0));
-        match &s.browse_cards[i] {
-            None => page = page.child(label("Loading your playlists…", 15.0, 500.0, c(DIM)).pl(page_start() + 16.0)),
-            Some(list) if list.is_empty() => page = page.child(label("No titles on your playlists yet — add one in Settings.", 15.0, 500.0, c(DIM)).pl(page_start() + 16.0)),
-            Some(_) if cards.is_empty() => page = page.child(label("No titles match these filters.", 15.0, 500.0, c(DIM)).pl(page_start() + 16.0)),
-            _ => {}
-        }
-        return page.child(card_grid(s, &cards, w, &format!("playlists{i}")));
-    }
     if s.scope[i] == 1 {
         let cards = sorted(s, filterable(s));
         let mut page = col().w_full().pt(header() + 8.0).pb(48.0).gap(16.0)
@@ -1498,24 +1478,21 @@ fn home_page(s: &State, i: usize, w: f32, h: f32) -> El {
             wide_card(s, card, 340.0, format!("{}-{n}", shelf.id), None, Some(&line))
         } else { poster_card(s, card, 158.0, format!("{}-{n}", shelf.id), Some(&line)) })).collect();
         // A partially exposed shelf may not yet meet Rune's half-visible threshold.
-        let see_all = shelf.id.clone();
-        let shelf_head = row().w_full().items_center().pl(page_start() + 16.0).pt(10.0)
-            .child(section_title(&shelf.title).grow(1.0))
-            .child(el().key(format!("seeall-{i}-{}", shelf.id)).h(28.0).px(10.0).radius(14.0).center().cursor(Cursor::Pointer)
+        // See all only where it routes somewhere meaningful: the server-recent shelf -> server scope.
+        let mut shelf_head = row().w_full().items_center().pl(page_start() + 16.0).pt(10.0)
+            .child(section_title(&shelf.title).grow(1.0));
+        if shelf.id == "server-recent" {
+            shelf_head = shelf_head.child(el().key(format!("seeall-{i}-{}", shelf.id)).h(28.0).px(10.0).radius(14.0).center().cursor(Cursor::Pointer)
                 .fill(white(0.08)).hover_fill(white(0.16)).tv()
                 .on_press(move |s: &mut State, tx: &mut Tx| {
                     tx.instant();
-                    if see_all == "server-recent" {
-                        s.scope[i] = 1;
-                        if s.server_media_pending(i) { s.load_library(); }
-                    } else {
-                        s.scope[i] = 2;
-                        if s.browse_cards[i].is_none() { s.load_browse(i); }
-                    }
+                    s.scope[i] = 1;
                     s.menu = None;
+                    if s.server_media_pending(i) { s.load_library(); }
                     tx.scroll_to_y("page", 0.0);
                 })
                 .child(label("See all", 12.0, 600.0, c(0xD8D8D8))));
+        }
         page = page.child(col().key(line).w_full().gap(12.0).child(shelf_head)
             .child(carousel(s, format!("shelf-{i}-{}", shelf.id), cards)
             .on_visible(move |s: &mut State, visible, _| {
@@ -1538,17 +1515,10 @@ fn browse_chips(s: &State, i: usize, owned: usize) -> El {
         .child(chip(format!("have-all-{i}"), "All", scope == 0).tv().on_press(move |s: &mut State, tx: &mut Tx| { tx.instant(); s.scope[i] = 0; s.menu = None; tx.scroll_to_y("page", 0.0); }))
         .child(chip(format!("have-server-{i}"), &if s.server_media_pending(i) { "On your server · loading".to_string() } else { format!("On your server  {owned}") }, scope == 1)
             .tv().on_press(move |s: &mut State, tx: &mut Tx| { tx.instant(); s.scope[i] = 1; s.menu = None; if s.server_media_pending(i) { s.load_library(); } tx.scroll_to_y("page", 0.0); }))
-        .child(chip(format!("have-playlists-{i}"), "Playlists", scope == 2)
-            .tv().on_press(move |s: &mut State, tx: &mut Tx| { tx.instant(); s.scope[i] = 2; s.menu = None; if s.browse_cards[i].is_none() { s.load_browse(i); } tx.scroll_to_y("page", 0.0); }));
+;
     if scope != 0 {
         r = r.child(dropdown(s, "sort", SORTS[s.cur_sort() as usize % 4].to_string()))
             .child(dropdown(s, "genre", s.cur_genre().map(str::to_string).unwrap_or_else(|| "All genres".into())));
-    }
-    if scope == 2 && s.playlists.as_ref().is_some_and(|p| p.len() > 1) {
-        let label = s.browse_playlist[i].as_ref()
-            .and_then(|uid| s.playlists.as_ref().and_then(|p| p.iter().find(|x| &x.uid == uid)).map(|x| x.name.clone()))
-            .unwrap_or_else(|| "All playlists".into());
-        r = r.child(dropdown(s, "playlist", label));
     }
     // Sticky (transparent, no fill/blur — that band caused lag and read as a stray top element):
     // the hero scrolls away under it while the controls stay anchored.

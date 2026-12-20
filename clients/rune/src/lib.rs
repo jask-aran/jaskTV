@@ -387,12 +387,9 @@ pub struct State {
     /// Saved page scroll per slot (same indexing), restored on returning to a destination/scope.
     pub page_scroll: [f32; 7],
     prev_open_len: usize,
-    /// Movies and Shows catalogue scope: 0 all (the home landing), 1 your server, 2 your playlists.
-    /// Each scope keeps its own loaded cards; the playlists scope is core's merged /api/browse.
+    /// Movies and Shows catalogue scope: 0 all (the home landing), 1 your server.
+    /// (The old Playlists scope — the provider's entire catalogue in one grid — was removed as useless.)
     pub scope: [u8; 2],
-    pub browse_cards: [Option<Vec<Card>>; 2],
-    /// The playlist the Playlists scope is restricted to (None: all playlists), per destination.
-    pub browse_playlist: [Option<String>; 2],
     /// The open dropdown ("sort", "genre", "playlist").
     pub menu: Option<&'static str>,
     /// The ambient background: the art it's tinted from, the waves' clock and their four inks.
@@ -792,20 +789,6 @@ impl State {
     pub fn cur_sort(&self) -> u8 { self.sorts[self.filter_slot()] }
 
     pub fn cur_genre(&self) -> Option<&str> { self.genres[self.filter_slot()].as_deref() }
-
-    /// The Playlists scope's grid: core's merged browse restricted to playlist copies (optionally
-    /// one playlist). Loaded on entering the scope; the endpoint is paginated, this first slice
-    /// takes its first page (1000) — full paging UI is proposal Phase 2.
-    pub fn load_browse(&mut self, i: usize) {
-        let kind = if i == 1 { "shows" } else { "movies" };
-        let mut path = format!("/api/browse?kind={kind}&scope=playlists&sort=title&limit=100000");
-        if let Some(uid) = &self.browse_playlist[i] {
-            path.push_str(&format!("&playlist={}", enc(uid)));
-        }
-        net::get(&self.handle, &path, move |s: &mut State, r: Result<model::BrowsePage, String>, _| {
-            if let Ok(page) = r { s.browse_cards[i] = Some(page.items); }
-        });
-    }
 
     pub fn load_owned(&mut self) {
         self.owned_request += 1;
@@ -2512,7 +2495,7 @@ pub fn start() {
         sleep: None,
         lib_type: 0,
         sorts: [0; 7], genres: [None, None, None, None, None, None, None], page_scroll: [0.0; 7], prev_open_len: 0,
-        scope: [0, 0], browse_cards: [None, None], browse_playlist: [None, None],
+        scope: [0, 0],
         menu: None,
         art: None,
         accents: HashMap::new(),
