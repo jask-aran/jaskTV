@@ -15,6 +15,9 @@
   "r2_buckets": [{ "binding": "BLOBS", "bucket_name": "jasktv-blobs-local" }],
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Account"] }],
   // Google OAuth web client IDs whose sign-in tokens are accepted (comma-separated). Empty: Google sign-in is off.
+  // Admin (/admin): set a long random token with `wrangler secret put ADMIN_TOKEN` — unset disables it entirely.
+  // A custom domain (e.g. jasktv-admin.jask-aran.com) is attached to this Worker in the dashboard once the
+  // zone is on this account; it is not declared here so deploys don't fail before the zone exists.
   "vars": { "GOOGLE_CLIENT_IDS": "", "ENVIRONMENT": "local", "RESEND_API_KEY": "", "MAIL_FROM": "" },
   "env": {
     "staging": {

@@ -138,3 +138,14 @@ test("password reset: issued once, cooldown keeps the sent token, single use sig
   a.sql.exec("UPDATE reset_tokens SET expires_at = ? WHERE token_hash = 'hash3'", Date.now() - 1);
   assert.equal(await a.consumeReset("hash3"), false, "expired tokens don't spend");
 });
+
+test("revokeSessions signs every device out but keeps the device list", async () => {
+  const { ctx } = fakeCtx();
+  const a = new Account(ctx, {});
+  const { token, deviceId } = await a.createSession({ id: "u2", email: "c@d.co" }, { name: "TV", kind: "tv" });
+  const secret = token.split(".")[2];
+  assert.equal(await a.authenticate(secret), deviceId);
+  await a.revokeSessions();
+  assert.equal(await a.authenticate(secret), null);
+  assert.equal((await a.me()).devices.length, 1);
+});

@@ -13,6 +13,8 @@ export interface Env {
   GOOGLE_CLIENT_IDS: string;
   ENVIRONMENT: string;
   DEV_AUTH?: string;
+  /** Operator token for the /admin panel + /v1/admin APIs (set as a Worker secret; unset disables admin). */
+  ADMIN_TOKEN?: string;
   /** Resend API key for password-reset mail; unset: no mail is sent (see ENVIRONMENT fallback in index.ts). */
   RESEND_API_KEY?: string;
   MAIL_FROM?: string;
@@ -131,6 +133,12 @@ export class Account extends DurableObject<Env> {
 
   async signOut(deviceId: string): Promise<void> {
     this.removeDeviceRows(deviceId);
+  }
+
+  /** Admin: revoke every session (devices stay listed; they sign in again as new device rows). */
+  async revokeSessions(): Promise<void> {
+    this.sql.exec("DELETE FROM sessions");
+    for (const ws of this.ctx.getWebSockets()) ws.close(4001, "Signed out by admin");
   }
 
   async removeDevice(deviceId: string): Promise<boolean> {

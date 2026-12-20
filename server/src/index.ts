@@ -21,6 +21,8 @@ export { Account };
  *   POST   /v1/sync          { items: [{ kind, id, baseRev, updatedAt, deleted, data }] }
  *   DELETE /v1/devices/:id
  *   DELETE /v1/account
+ *   GET    /admin            operator panel (token kept in the browser; see ADMIN_TOKEN)
+ *   /v1/admin/*              operator API (ADMIN_TOKEN Bearer): users lookup, invites, sign-out-everywhere, delete
  *   GET    /v1/live          WebSocket: { t: "changed", rev } (v1 items); v2: { t: "records" } pushes, { t: "put" } writes, presence
  *   GET    /v2/records?since=N&limit=M → { seq, records, more, now }
  *   POST   /v2/records       { records: [{ id, stamp, data }] } → { seq, accepted, stale, rejected, now }
@@ -56,6 +58,8 @@ async function route(request: Request, env: Env): Promise<Response> {
   if (method === "POST" && path === "/v1/pair/start") return pairStart(request, env);
   const take = /^\/v1\/pair\/([0-9A-Z]{8})\/take$/.exec(path);
   if (method === "POST" && take) return pairTake(request, env, take[1]);
+  if (path === "/admin") return adminPage();
+  if (path.startsWith("/v1/admin/")) return adminApi(request, env, path);
 
   const { userId, deviceId, account } = await authenticate(request, env);
   if (method === "GET" && path === "/v1/live") {
@@ -165,16 +169,7 @@ async function route(request: Request, env: Env): Promise<Response> {
     if (method === "DELETE") { await env.BLOBS.delete(key); return json({ ok: true }); }
   }
   if (method === "DELETE" && path === "/v1/account") {
-    if (env.BLOBS) for (;;) {
-      const listed = await env.BLOBS.list({ prefix: `${userId}/`, limit: 1000 });
-      if (listed.objects.length === 0) break;
-      await env.BLOBS.delete(listed.objects.map((o) => o.key));
-    }
-    await account.wipe();
-    await env.DB.batch([
-      env.DB.prepare("DELETE FROM users WHERE id = ?").bind(userId),
-      env.DB.prepare("UPDATE invites SET used_by = NULL WHERE used_by = ?").bind(userId),
-    ]);
+    await deleteAccountEverywhere(env, userId);
     return json({ ok: true });
   }
   throw new HttpError(404, "not_found", "No such endpoint");
@@ -380,6 +375,131 @@ function pairPage(): Response {
 <p id=c style="font:700 32px monospace;letter-spacing:4px"></p>
 <script>document.getElementById("c").textContent=(new URLSearchParams(location.hash.slice(1)).get("c")||"the code on the TV")</script>`;
   return new Response(html, { headers: { "content-type": "text/html; charset=utf-8" } });
+}
+
+/** Deletes everything an account holds: its files, its whole Durable Object, its directory rows. */
+async function deleteAccountEverywhere(env: Env, userId: string) {
+  if (env.BLOBS) for (;;) {
+    const listed = await env.BLOBS.list({ prefix: `${userId}/`, limit: 1000 });
+    if (listed.objects.length === 0) break;
+    await env.BLOBS.delete(listed.objects.map((o) => o.key));
+  }
+  await env.ACCOUNT.getByName(userId).wipe();
+  await env.DB.batch([
+    env.DB.prepare("DELETE FROM users WHERE id = ?").bind(userId),
+    env.DB.prepare("UPDATE invites SET used_by = NULL WHERE used_by = ?").bind(userId),
+  ]);
+}
+
+// ---- Admin panel + API (operator only: ADMIN_TOKEN secret, never a user session) ----
+
+async function adminApi(request: Request, env: Env, path: string): Promise<Response> {
+  if (!env.ADMIN_TOKEN) throw new HttpError(503, "not_configured", "Admin isn't set up on this server (set the ADMIN_TOKEN secret)");
+  const presented = (request.headers.get("Authorization") ?? "").replace(/^Bearer\s+/i, "");
+  if (presented.length !== env.ADMIN_TOKEN.length || (await sha256(presented)) !== (await sha256(env.ADMIN_TOKEN))) {
+    throw new HttpError(401, "unauthorized", "Admin token required");
+  }
+  const method = request.method;
+  const url = new URL(request.url);
+  const userMatch = /^\/v1\/admin\/users\/([0-9a-f-]{36})$/.exec(path);
+  const revokeMatch = /^\/v1\/admin\/users\/([0-9a-f-]{36})\/signout$/.exec(path);
+  if (method === "GET" && path === "/v1/admin/users") {
+    const q = (url.searchParams.get("q") ?? "").trim().toLowerCase();
+    const limit = Math.min(100, Math.max(1, Number(url.searchParams.get("limit") ?? 50) || 50));
+    const cols = "id, email, name, created_at, google_sub, password_hash, failed_logins, locked_until";
+    const rows = q
+      ? await env.DB.prepare(`SELECT ${cols} FROM users WHERE email LIKE ? ORDER BY created_at DESC LIMIT ?`).bind(`%${q}%`, limit).all()
+      : await env.DB.prepare(`SELECT ${cols} FROM users ORDER BY created_at DESC LIMIT ?`).bind(limit).all();
+    return json({ users: (rows.results as any[]).map(adminUser) });
+  }
+  if (method === "GET" && userMatch) {
+    const row = await env.DB.prepare("SELECT id, email, name, created_at, google_sub, password_hash, failed_logins, locked_until FROM users WHERE id = ?").bind(userMatch[1]).first<any>();
+    if (!row) throw new HttpError(404, "not_found", "No such user");
+    const me = await env.ACCOUNT.getByName(userMatch[1]).me() as { devices: unknown; vault: string | null; rev: number };
+    const invite = await env.DB.prepare("SELECT email, used_by, created_at FROM invites WHERE email = ?").bind(row.email).first<any>().catch(() => null);
+    return json({ user: adminUser(row), devices: me.devices, vaultPresent: me.vault !== null, rev: me.rev, invite: invite ?? null });
+  }
+  if (method === "POST" && revokeMatch) {
+    await env.ACCOUNT.getByName(revokeMatch[1]).revokeSessions();
+    return json({ ok: true });
+  }
+  if (method === "DELETE" && userMatch) {
+    const row = await env.DB.prepare("SELECT id FROM users WHERE id = ?").bind(userMatch[1]).first();
+    if (!row) throw new HttpError(404, "not_found", "No such user");
+    await deleteAccountEverywhere(env, userMatch[1]);
+    return json({ ok: true });
+  }
+  if (path === "/v1/admin/invites" && method === "GET") {
+    const rows = await env.DB.prepare("SELECT email, used_by, created_at FROM invites ORDER BY created_at DESC LIMIT 200").all();
+    return json({ invites: rows.results });
+  }
+  if (path === "/v1/admin/invites" && method === "POST") {
+    const body = await readJson<{ email?: unknown }>(request, 8 * 1024);
+    const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
+    if (!EMAIL.test(email)) throw new HttpError(400, "bad_email", "That doesn't look like an email address");
+    const existing = await env.DB.prepare("SELECT used_by FROM invites WHERE email = ?").bind(email).first<{ used_by: string | null }>();
+    if (existing) return json({ ok: true, created: false, used: existing.used_by !== null });
+    await env.DB.prepare("INSERT INTO invites (email, created_at) VALUES (?, ?)").bind(email, Date.now()).run();
+    return json({ ok: true, created: true });
+  }
+  const inviteMatch = /^\/v1\/admin\/invites\/(.+)$/.exec(path);
+  if (method === "DELETE" && inviteMatch) {
+    const email = decodeURIComponent(inviteMatch[1]).toLowerCase();
+    const existing = await env.DB.prepare("SELECT used_by FROM invites WHERE email = ?").bind(email).first<{ used_by: string | null }>();
+    if (!existing) throw new HttpError(404, "not_found", "No such invite");
+    if (existing.used_by) throw new HttpError(409, "used", "That invite has been used");
+    await env.DB.prepare("DELETE FROM invites WHERE email = ?").bind(email).run();
+    return json({ ok: true });
+  }
+  throw new HttpError(404, "not_found", "No such admin endpoint");
+}
+
+function adminUser(r: any) {
+  return {
+    id: r.id, email: r.email, name: r.name ?? null, createdAt: r.created_at,
+    google: r.google_sub != null, password: r.password_hash != null,
+    failedLogins: r.failed_logins ?? 0, lockedUntil: r.locked_until ?? 0,
+  };
+}
+
+/** The operator panel shell: no data in the page itself; everything loads with the admin token. */
+function adminPage(): Response {
+  const html = "<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
+    + "<title>jaskTV Admin</title><style>"
+    + ":root{--bg:#0b0c0e;--panel:rgba(255,255,255,.055);--panel-2:rgba(255,255,255,.09);--line:rgba(255,255,255,.09);--ink:#f2f3f5;--ink-2:#a9adb5;--ink-3:#6f747d;--bad:#ee8b84;--radius:18px;color-scheme:dark}"
+    + "*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.45 system-ui,sans-serif;padding:24px;max-width:980px;margin:0 auto}"
+    + "h1{font-size:20px}h2{font-size:13px;color:var(--ink-2);text-transform:uppercase;letter-spacing:.08em;margin:26px 4px 12px}"
+    + ".card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:18px;margin-bottom:14px}"
+    + "table{width:100%;border-collapse:collapse;font-size:13px}td,th{text-align:left;padding:6px 4px;border-top:1px solid var(--line)}th{color:var(--ink-3);font-weight:600}"
+    + "input{background:rgba(0,0,0,.35);border:1px solid var(--line);color:var(--ink);border-radius:12px;padding:9px 12px;font:inherit}"
+    + "button{background:var(--ink);color:#0b0c0e;border:0;border-radius:999px;padding:8px 14px;font:600 13px system-ui,sans-serif;cursor:pointer}"
+    + "button.ghost{background:var(--panel-2);color:var(--ink);border:1px solid var(--line)}button.danger{background:transparent;color:var(--bad);border:1px solid rgba(238,139,132,.35)}"
+    + ".row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.sub{color:var(--ink-2);font-size:13px;margin-top:6px}.err{color:var(--bad);font-size:13px;min-height:18px;margin-top:8px}"
+    + "a{color:var(--ink)}tr[data-id]{cursor:pointer}tr[data-id]:hover td{background:rgba(255,255,255,.04)}"
+    + "</style><h1>jaskTV Admin</h1>"
+    + "<div class=card><div class=row><input id=tok type=password placeholder='Admin token' style='flex:1'><button id=saveTok>Use token</button></div><div id=msg class=err></div></div>"
+    + "<div id=main hidden>"
+    + "<h2>Users</h2><div class=card><div class=row><input id=q placeholder='Search email' style='flex:1'><button id=search>Search</button></div><div id=users></div></div>"
+    + "<div id=detail></div>"
+    + "<h2>Invites</h2><div class=card><div class=row><input id=inv placeholder='email to invite' style='flex:1'><button id=addInv>Invite</button></div><div id=invites></div></div>"
+    + "</div>"
+    + "<script>"
+    + "const $=(id)=>document.getElementById(id);"
+    + "const esc=(s)=>String(s??'').replace(/[&<>\"']/g,(ch)=>({'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;',\"'\":'&#39;'}[ch]));"
+    + "const tok=()=>localStorage.getItem('jasktv-admin-token')||'';"
+    + "const fmt=(ms)=>ms?new Date(ms).toLocaleString():'—';"
+    + "async function api(path,opts){const r=await fetch(path,Object.assign({headers:{authorization:'Bearer '+tok()}},opts||{}));const d=await r.json().catch(()=>({}));if(!r.ok){const e=new Error(d.message||d.error||('HTTP '+r.status));e.status=r.status;throw e;}return d;}"
+    + "function fail(e){$('msg').textContent=e.status===503?'Admin is not configured on this server (set the ADMIN_TOKEN secret).':(e.message||'Request failed.');}"
+    + "async function loadUsers(){try{const q=$('q').value.trim();const d=await api('/v1/admin/users'+(q?'?q='+encodeURIComponent(q):''));$('msg').textContent='';$('users').innerHTML=d.users.length?'<table><tr><th>Email</th><th>Name</th><th>Created</th><th>Sign-in</th><th>Failed</th></tr>'+d.users.map(u=>'<tr data-id=\"'+u.id+'\"><td>'+esc(u.email)+'</td><td>'+esc(u.name||'')+'</td><td>'+esc(fmt(u.createdAt))+'</td><td>'+esc([u.google?'Google':null,u.password?'Password':null].filter(Boolean).join(' + ')||'—')+'</td><td>'+esc(u.failedLogins)+(u.lockedUntil>Date.now()?' (locked)':'')+'</td></tr>').join('')+'</table>':'<div class=sub>No users found.</div>';document.querySelectorAll('#users tr[data-id]').forEach(tr=>tr.onclick=()=>openUser(tr.dataset.id));}catch(e){fail(e);}}"
+    + "async function openUser(id){try{const d=await api('/v1/admin/users/'+id);const u=d.user;let h='<h2>User</h2><div class=card><div>'+esc(u.email)+(u.name?' ('+esc(u.name)+')':'')+'</div><div class=sub>Created '+esc(fmt(u.createdAt))+' · Vault '+(d.vaultPresent?'present':'absent')+' · Rev '+esc(d.rev)+'</div>';h+='<table><tr><th>Device</th><th>Kind</th><th>Last seen</th></tr>'+d.devices.map(x=>'<tr><td>'+esc(x.name)+'</td><td>'+esc(x.kind)+'</td><td>'+esc(fmt(x.lastSeen))+'</td></tr>').join('')+'</table>';h+='<div class=row style=\"margin-top:12px\"><button class=ghost id=revokeAll>Sign out everywhere</button><button class=\"ghost danger\" id=delUser>Delete account</button></div></div>';$('detail').innerHTML=h;$('revokeAll').onclick=async()=>{try{await api('/v1/admin/users/'+id+'/signout',{method:'POST'});$('msg').textContent='Signed out everywhere.';}catch(e){fail(e);}};$('delUser').onclick=async()=>{if(!confirm('Delete this account and everything it holds?'))return;try{await api('/v1/admin/users/'+id,{method:'DELETE'});$('detail').innerHTML='';loadUsers();}catch(e){fail(e);}};}catch(e){fail(e);}}"
+    + "async function loadInvites(){try{const d=await api('/v1/admin/invites');$('invites').innerHTML=d.invites.length?'<table><tr><th>Email</th><th>Created</th><th>Used</th><th></th></tr>'+d.invites.map(i=>'<tr><td>'+esc(i.email)+'</td><td>'+esc(fmt(i.created_at))+'</td><td>'+(i.used_by?'used':'unused')+'</td><td>'+(i.used_by?'':'<button class=\"ghost danger\" data-email=\"'+esc(i.email)+'\">Remove</button>')+'</td></tr>').join('')+'</table>':'<div class=sub>No invites yet.</div>';document.querySelectorAll('#invites button[data-email]').forEach(b=>b.onclick=async()=>{try{await api('/v1/admin/invites/'+encodeURIComponent(b.dataset.email),{method:'DELETE'});loadInvites();}catch(e){fail(e);}});}catch(e){fail(e);}}"
+    + "$('saveTok').onclick=()=>{localStorage.setItem('jasktv-admin-token',$('tok').value.trim());$('main').hidden=false;loadUsers();loadInvites();};"
+    + "$('search').onclick=loadUsers;"
+    + "$('q').addEventListener('keydown',(e)=>{if(e.key==='Enter')loadUsers();});"
+    + "$('addInv').onclick=async()=>{try{const e=$('inv').value.trim().toLowerCase();await api('/v1/admin/invites',{method:'POST',headers:{'content-type':'application/json',authorization:'Bearer '+tok()},body:JSON.stringify({email:e})});$('inv').value='';loadInvites();}catch(err){fail(err);}};"
+    + "if(tok()){$('tok').value=tok();$('main').hidden=false;loadUsers();loadInvites();}"
+    + "</script>";
+  return new Response(html, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } });
 }
 
 async function session(env: Env, profile: { id: string; email: string; name?: string }, device?: { name?: unknown; kind?: unknown }) {
