@@ -802,14 +802,20 @@ fn sidebar(s: &State, h: f32) -> El {
         .child(el().h(search_gap));
     for (i, d) in Dest::ALL.iter().copied().enumerate() {
         let selected = d == s.dest && s.searched.is_empty() && s.open.is_empty();
-        let ic = match d { Dest::Home => &icons::HOME, Dest::Movies => &icons::MOVIE, Dest::Shows => &icons::TV, Dest::Live => &icons::LIVE, Dest::Sports => &icons::SPORT, Dest::Library => &icons::LIBRARY, Dest::Settings => &icons::GEAR };
-        bar = bar.child(row().key(format!("nav-{i}")).w_full().h(NAV).radius(14.0).px(12.0).gap(12.0).items_center()
-            .fill(if selected { white(0.17) } else { white(0.0) }).hover_fill(if selected { white(0.17) } else { white(0.08) })
-            .cursor(Cursor::Pointer).help(format!("Ctrl+{}", i + 1))
-            .tv().on_press(move |s: &mut State, tx: &mut Tx| s.select(d, tx))
-            .child(icon(ic, 20.0).color(if selected { Color::WHITE } else { c(0xB0B0B0) }))
-            .child(label(d.label(), 14.0, if selected { 600.0 } else { 500.0 }, if selected { Color::WHITE } else { c(0xC8C8C8) })))
-            .child(el().h(SPACE));
+        // Media server greyed out when no server catalogue is available.
+        let greyed = d == Dest::Library && !s.library_available();
+        let ic = match d { Dest::Home => &icons::HOME, Dest::Movies => &icons::MOVIE, Dest::Shows => &icons::TV, Dest::Live => &icons::LIVE, Dest::Sports => &icons::SPORT, Dest::Library => &icons::SERVER, Dest::Settings => &icons::GEAR };
+        let mut nav = row().key(format!("nav-{i}")).w_full().h(NAV).radius(14.0).px(12.0).gap(12.0).items_center()
+            .fill(if selected { white(0.17) } else { white(0.0) })
+            .hover_fill(if greyed { white(0.0) } else if selected { white(0.17) } else { white(0.08) })
+            .cursor(if greyed { Cursor::Default } else { Cursor::Pointer })
+            .help(if greyed { "No media server available" } else { &format!("Ctrl+{}", i + 1) })
+            .child(icon(ic, 20.0).color(if greyed { white(0.35) } else if selected { Color::WHITE } else { c(0xB0B0B0) }))
+            .child(label(d.label(), 14.0, if selected { 600.0 } else { 500.0 }, if greyed { white(0.4) } else if selected { Color::WHITE } else { c(0xC8C8C8) }));
+        if !greyed {
+            nav = nav.tv().on_press(move |s: &mut State, tx: &mut Tx| s.select(d, tx));
+        }
+        bar = bar.child(nav).child(el().h(SPACE));
     }
     // Devices lives at the foot of the sidebar, beside the server indicator (below).
     // Only the gaps between rows count. Put the overflow link in the heading so it never costs a row.
@@ -821,10 +827,10 @@ fn sidebar(s: &State, h: f32) -> El {
             let more = s.watching.len() - fits;
             heading = heading.child(el().key("watching-more").h(28.0).px(10.0).radius(14.0).center()
                 .fill(white(0.08)).hover_fill(white(0.16)).cursor(Cursor::Pointer).focus_ring(2.0, 1.0, Color::WHITE)
-                .help("Continue watching in Library").focusable(true).press_on_return()
+                .help("Continue watching on Home").focusable(true).press_on_return()
                 .tv().on_press(move |s: &mut State, tx: &mut Tx| {
-                    s.select(Dest::Library, tx);
-                    tx.scroll_into_view_in("continue", format!("cw-{fits}"));
+                    s.select(Dest::Home, tx);
+                    tx.scroll_into_view_in("home-continue", format!("home-cont-{fits}"));
                 })
                 .child(label(format!("{more} more"), 12.0, 600.0, c(0xE8E8E8))));
         }
@@ -866,7 +872,7 @@ fn bars(s: &State, w: f32, root: El) -> El {
         .gradient(white(0.09), white(0.03)).border_gradient(1.0, white(0.38), white(0.12));
     for (i, d) in Dest::ALL.iter().copied().enumerate() {
         let sel = on(d);
-        let ic = match d { Dest::Home => &icons::HOME, Dest::Movies => &icons::MOVIE, Dest::Shows => &icons::TV, Dest::Live => &icons::LIVE, Dest::Sports => &icons::SPORT, Dest::Library => &icons::LIBRARY, Dest::Settings => &icons::GEAR };
+        let ic = match d { Dest::Home => &icons::HOME, Dest::Movies => &icons::MOVIE, Dest::Shows => &icons::TV, Dest::Live => &icons::LIVE, Dest::Sports => &icons::SPORT, Dest::Library => &icons::SERVER, Dest::Settings => &icons::GEAR };
         let tab = row().key(format!("nav-{i}")).h(46.0).radius(23.0).gap(8.0).center()
             .fill(if sel { white(0.19) } else { white(0.0) }).hover_fill(if sel { white(0.19) } else { white(0.1) })
             .cursor(Cursor::Pointer).help(d.label())
@@ -1773,6 +1779,9 @@ fn home_dest_page(s: &State, w: f32, _h: f32) -> El {
                 left = left.child(home_continue_row(s, item, skip_watch + i));
             }
         }
+        if let Some(note) = &s.watching_note {
+            left = left.child(label(note.clone(), 13.0, 400.0, c(DIM)));
+        }
         let mut right = col().grow(1.0).shrink().min_w(0.0).gap(10.0).child(section_title("Your watchlist"));
         if watchlist.len() <= skip_list {
             right = right.child(label("Your watchlist is empty — add titles with + Watchlist.", 13.0, 400.0, c(DIM)).wrap());
@@ -1796,26 +1805,12 @@ fn home_dest_page(s: &State, w: f32, _h: f32) -> El {
 }
 
 fn library_page(s: &State, w: f32) -> El {
+    // The media server's whole catalogue (personal picks live on Home now).
     let Some(lib) = &s.library else { return message("Loading…") };
-    let mut page = col().w_full().pt(header() + 8.0).pb(48.0).gap(14.0);
-    if !s.watching.is_empty() {
-        page = page.child(section_title("Continue watching").pl(page_start() + 16.0));
-        let cards = s.watching.iter().enumerate().map(|(n, item)| watching_card(s, item, n, "continue")).collect();
-        page = page.child(carousel(s, "continue".into(), cards));
-    }
-    if let Some(note) = &s.watching_note {
-        page = page.child(label(note.clone(), 13.0, 400.0, c(DIM)).pl(page_start() + 16.0));
-    }
-    if !lib.watchlist.is_empty() {
-        page = page.child(section_title("Watchlist").pl(page_start() + 16.0))
-            .child(carousel(s, "watchlist".into(), lib.watchlist.iter().enumerate().map(|(n, card)| watchlist_card(s, card, n)).collect()));
-    }
-    page = page.child(row().gap(16.0).items_center().pl(page_start() + 16.0).pt(10.0).child(section_title("Your library"))
-        .child(row().gap(8.0).items_center()
-            .children(["All", "Movies", "TV shows"].iter().enumerate().map(|(i, l)|
-                chip(format!("type-{i}"), l, s.lib_type == i as u8).tv().on_press(move |s: &mut State| { s.lib_type = i as u8; let slot = s.filter_slot(); s.genres[slot] = None; })))
-            .child(dropdown(s, "genre", s.cur_genre().map(str::to_string).unwrap_or_else(|| "All genres".into())))
-            .child(dropdown(s, "sort", SORTS[s.cur_sort() as usize % 4].to_string()))));
+    let films = lib.owned.iter().filter(|c| !c.show).count();
+    let shows = lib.owned.iter().filter(|c| c.show).count();
+    let mut page = col().w_full().pt(header() + 8.0).pb(48.0).gap(14.0)
+        .child(label("Media server", 30.0, 700.0, c(INK)).pl(page_start() + 16.0));
     if lib.owned.is_empty() {
         let message = match &s.server {
             ServerState::Connected(server) if server.library.is_some_and(|(films, shows)| films + shows > 0) =>
@@ -1826,7 +1821,16 @@ fn library_page(s: &State, w: f32) -> El {
         };
         return page.child(label(message, 14.0, 400.0, c(DIM)).pl(page_start() + 16.0));
     }
+    page = page.child(label(format!("{films} films · {shows} shows"), 13.5, 400.0, c(DIM)).pl(page_start() + 16.0))
+        .child(row().gap(8.0).items_center().pl(page_start() + 16.0)
+            .children(["All", "Movies", "TV shows"].iter().enumerate().map(|(i, l)|
+                chip(format!("type-{i}"), l, s.lib_type == i as u8).tv().on_press(move |s: &mut State| { s.lib_type = i as u8; let slot = s.filter_slot(); s.genres[slot] = None; })))
+            .child(dropdown(s, "genre", s.cur_genre().map(str::to_string).unwrap_or_else(|| "All genres".into())))
+            .child(dropdown(s, "sort", SORTS[s.cur_sort() as usize % 4].to_string())));
     let mine = sorted(s, filterable(s));
+    if mine.is_empty() {
+        page = page.child(label("No titles match these filters.", 14.0, 400.0, c(DIM)).pl(page_start() + 16.0));
+    }
     page.child(card_grid(s, &mine, w, "mine"))
 }
 

@@ -33,7 +33,7 @@ pub enum Dest { Home, Movies, Shows, Live, Sports, Library, Settings }
 
 impl Dest {
     pub const ALL: [Dest; 6] = [Dest::Home, Dest::Movies, Dest::Shows, Dest::Live, Dest::Sports, Dest::Library];
-    pub fn label(self) -> &'static str { match self { Dest::Home => "Home", Dest::Movies => "Movies", Dest::Shows => "Shows", Dest::Live => "Live TV", Dest::Sports => "Sports", Dest::Library => "Library", Dest::Settings => "Settings" } }
+    pub fn label(self) -> &'static str { match self { Dest::Home => "Home", Dest::Movies => "Movies", Dest::Shows => "Shows", Dest::Live => "Live TV", Dest::Sports => "Sports", Dest::Library => "Media server", Dest::Settings => "Settings" } }
     /// Destinations that show the Live TV pages (Sports is the guide filtered to sport).
     pub fn is_live_page(self) -> bool { matches!(self, Dest::Live | Dest::Sports) }
     fn home(self) -> Option<usize> { self.home_index() }
@@ -759,6 +759,11 @@ impl State {
     /// The Library response carries the media-server catalogue independently of Home. On
     /// startup it often arrives later than the IPTV shelves, so never freeze the server view
     /// at the earlier Home snapshot.
+    /// Whether any media-server catalogue is available (for greying the Media server destination).
+    pub fn library_available(&self) -> bool {
+        !self.owned_cards(0).is_empty() || !self.owned_cards(1).is_empty()
+    }
+
     pub fn owned_cards(&self, i: usize) -> &[Card] {
         if let Some(cards) = &self.server_owned { return cards; }
         if let Some(lib) = &self.library {
