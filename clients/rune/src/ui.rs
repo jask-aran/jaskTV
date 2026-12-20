@@ -302,7 +302,8 @@ fn browse(s: &State, w: f32, h: f32) -> El {
             .scroll(ScrollSpec {
                 stick_bottom: false,
             })
-            .on_scroll_offset_state(|s: &mut State, pos, _tx| {
+            .on_scroll_offset_state(|s: &mut State, pos, tx| {
+                tx.live_only();
                 if s.open.is_empty() && s.results.is_none() && s.searched.is_empty() {
                     let slot = s.filter_slot();
                     s.page_scroll[slot] = pos.offset[1];
@@ -1495,8 +1496,7 @@ fn browse_chips(s: &State, i: usize, owned: usize) -> El {
             .unwrap_or_else(|| "All playlists".into());
         r = r.child(dropdown(s, "playlist", label));
     }
-    // Sticky: scope/sort/genre controls stay reachable while browsing a dense grid below.
-    el().sticky_top(header() + 2.0).w_full().child(r)
+    r
 }
 
 /// The hero: the featured title's art across the top, its logo, facts and overview, Details on the right.
