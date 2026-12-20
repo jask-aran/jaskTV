@@ -296,6 +296,12 @@ fn browse(s: &State, w: f32, h: f32) -> El {
             .scroll(ScrollSpec {
                 stick_bottom: false,
             })
+            .on_scroll_offset_state(|s: &mut State, pos, _tx| {
+                if s.open.is_empty() && s.results.is_none() && s.searched.is_empty() {
+                    let slot = s.filter_slot();
+                    s.page_scroll[slot] = pos.offset[1];
+                }
+            })
             .child(page)
     };
     #[cfg(target_os = "android")]
@@ -687,25 +693,26 @@ fn waves(s: &State) -> El {
 /// The open dropdown, under its button.
 fn menu(s: &State, m: &'static str) -> El {
     let dest_i = s.dest.home_index().unwrap_or(0);
+    let slot = s.filter_slot();
     let options: Vec<(String, bool)> = match m {
-        "sort" => SORTS.iter().enumerate().map(|(i, l)| (l.to_string(), s.lib_sort == i as u8)).collect(),
+        "sort" => SORTS.iter().enumerate().map(|(i, l)| (l.to_string(), s.cur_sort() == i as u8)).collect(),
         "playlist" => std::iter::once(("All playlists".to_string(), s.browse_playlist[dest_i].is_none()))
             .chain(s.playlists.iter().flatten().map(|p| (p.name.clone(), s.browse_playlist[dest_i].as_deref() == Some(p.uid.as_str())))).collect(),
-        _ => std::iter::once(("All genres".to_string(), s.lib_genre.is_none()))
-            .chain(genres(s).into_iter().map(|g| { let on = s.lib_genre.as_deref() == Some(&g); (g, on) })).collect(),
+        _ => std::iter::once(("All genres".to_string(), s.cur_genre().is_none()))
+            .chain(genres(s).into_iter().map(|g| { let on = s.cur_genre() == Some(&g); (g, on) })).collect(),
     };
     glass(col().key(format!("menu-{m}")).anchored(format!("dd-{m}"), Side::Bottom, Align::Start, 6.0).w(220.0).padding(6.0).radius(14.0), 24.0, 0.86).border(1.0, white(0.14)).box_shadow(rune::Shadow::core_animation(0.0, 10.0, 15.0, black(0.45)))
         .children(options.into_iter().enumerate().map(move |(i, (l, on))| {
             row().key(format!("opt-{m}-{i}")).w_full().h(34.0).px(12.0).radius(9.0).items_center().cursor(Cursor::Pointer)
                 .fill(if on { white(0.14) } else { white(0.0) }).hover_fill(white(0.1))
                 .tv().on_press(move |s: &mut State| {
-                    if m == "sort" { s.lib_sort = i as u8; }
+                    if m == "sort" { s.sorts[slot] = i as u8; }
                     else if m == "playlist" {
                         s.browse_playlist[dest_i] = if i == 0 { None } else { s.playlists.as_ref().and_then(|p| p.get(i - 1)).map(|p| p.uid.clone()) };
                         s.browse_cards[dest_i] = None;
                         s.load_browse(dest_i);
                     }
-                    else { s.lib_genre = if i == 0 { None } else { genres(s).get(i - 1).cloned() }; }
+                    else { s.genres[slot] = if i == 0 { None } else { genres(s).get(i - 1).cloned() }; }
                     s.menu = None;
                 })
                 .child(label(l, 13.0, if on { 600.0 } else { 500.0 }, Color::WHITE))
@@ -735,8 +742,8 @@ fn genres(s: &State) -> Vec<String> {
 
 /// Filtered by genre and sorted, as the dropdowns say.
 fn sorted(s: &State, mut cards: Vec<Card>) -> Vec<Card> {
-    if let Some(g) = &s.lib_genre { cards.retain(|c| c.genres.contains(g)); }
-    match s.lib_sort {
+    if let Some(g) = s.cur_genre() { let g = g.to_string(); cards.retain(|c| c.genres.contains(&g)); }
+    match s.cur_sort() {
         1 => cards.sort_by_key(|c| c.title.to_lowercase()),
         2 => cards.sort_by_key(|c| -c.year.unwrap_or(0)),
         3 => cards.sort_by(|a, b| b.rating.unwrap_or(0.0).total_cmp(&a.rating.unwrap_or(0.0))),
@@ -1452,8 +1459,8 @@ fn browse_chips(s: &State, i: usize, owned: usize) -> El {
         .child(chip(format!("have-playlists-{i}"), "Playlists", scope == 2)
             .tv().on_press(move |s: &mut State, tx: &mut Tx| { tx.instant(); s.scope[i] = 2; s.menu = None; if s.browse_cards[i].is_none() { s.load_browse(i); } tx.scroll_to_y("page", 0.0); }));
     if scope != 0 {
-        r = r.child(dropdown(s, "sort", SORTS[s.lib_sort as usize % 4].to_string()))
-            .child(dropdown(s, "genre", s.lib_genre.clone().unwrap_or_else(|| "All genres".into())));
+        r = r.child(dropdown(s, "sort", SORTS[s.cur_sort() as usize % 4].to_string()))
+            .child(dropdown(s, "genre", s.cur_genre().map(str::to_string).unwrap_or_else(|| "All genres".into())));
     }
     if scope == 2 && s.playlists.as_ref().is_some_and(|p| p.len() > 1) {
         let label = s.browse_playlist[i].as_ref()
@@ -1573,9 +1580,9 @@ fn library_page(s: &State, w: f32) -> El {
     page = page.child(row().gap(16.0).items_center().pl(page_start() + 16.0).pt(10.0).child(section_title("Your library"))
         .child(row().gap(8.0).items_center()
             .children(["All", "Movies", "TV shows"].iter().enumerate().map(|(i, l)|
-                chip(format!("type-{i}"), l, s.lib_type == i as u8).tv().on_press(move |s: &mut State| { s.lib_type = i as u8; s.lib_genre = None; })))
-            .child(dropdown(s, "genre", s.lib_genre.clone().unwrap_or_else(|| "All genres".into())))
-            .child(dropdown(s, "sort", SORTS[s.lib_sort as usize % 4].to_string()))));
+                chip(format!("type-{i}"), l, s.lib_type == i as u8).tv().on_press(move |s: &mut State| { s.lib_type = i as u8; let slot = s.filter_slot(); s.genres[slot] = None; })))
+            .child(dropdown(s, "genre", s.cur_genre().map(str::to_string).unwrap_or_else(|| "All genres".into())))
+            .child(dropdown(s, "sort", SORTS[s.cur_sort() as usize % 4].to_string()))));
     if lib.owned.is_empty() {
         let message = match &s.server {
             ServerState::Connected(server) if server.library.is_some_and(|(films, shows)| films + shows > 0) =>

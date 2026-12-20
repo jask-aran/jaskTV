@@ -380,8 +380,13 @@ pub struct State {
     /// Library filters: 0 all, 1 films, 2 shows; a genre; 0 recently added, 1 A–Z, 2 newest, 3 top rated (the same
     /// genre and sort serve the homes' "On your server" grids).
     pub lib_type: u8,
-    pub lib_genre: Option<String>,
-    pub lib_sort: u8,
+    /// Sort and genre per (destination, scope) slot: movies scopes 0-2, shows 3-5, library 6.
+    /// Each scope keeps its own (proposal Phase 1: independent browse state per scope).
+    pub sorts: [u8; 7],
+    pub genres: [Option<String>; 7],
+    /// Saved page scroll per slot (same indexing), restored on returning to a destination/scope.
+    pub page_scroll: [f32; 7],
+    prev_open_len: usize,
     /// Movies and Shows catalogue scope: 0 all (the home landing), 1 your server, 2 your playlists.
     /// Each scope keeps its own loaded cards; the playlists scope is core's merged /api/browse.
     pub scope: [u8; 2],
@@ -775,6 +780,18 @@ impl State {
         }
     }
 
+    /// The (destination, scope) slot for sort/genre/scroll state: movies 0-2, shows 3-5, library 6.
+    pub fn filter_slot(&self) -> usize {
+        match self.dest.home_index() {
+            Some(i) => i * 3 + self.scope[i] as usize,
+            None => 6,
+        }
+    }
+
+    pub fn cur_sort(&self) -> u8 { self.sorts[self.filter_slot()] }
+
+    pub fn cur_genre(&self) -> Option<&str> { self.genres[self.filter_slot()].as_deref() }
+
     /// The Playlists scope's grid: core's merged browse restricted to playlist copies (optionally
     /// one playlist). Loaded on entering the scope; the endpoint is paginated, this first slice
     /// takes its first page (1000) — full paging UI is proposal Phase 2.
@@ -959,7 +976,8 @@ impl State {
         if let Some(i) = d.home() { self.load_home(i); }
         if d == Dest::Library { self.load_library(); self.load_owned(); }
         if d == Dest::Settings { self.load_matching(); self.load_playlists(); self.load_settings_keys(); }
-        tx.scroll_to_y("page", 0.0);
+        let y = self.page_scroll[self.filter_slot()];
+        tx.scroll_to_y("page", y);
     }
 
     fn warm_shelf(&self, shelf: &Shelf) {
@@ -1992,6 +2010,12 @@ fn save_position(handle: &AppHandle<State>, p: &mut Play, final_: bool) {
 
 fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     s.clock = now;
+    // Returning from a title page: restore the scroll saved for this destination/scope.
+    if s.open.len() < s.prev_open_len && s.open.is_empty() && s.results.is_none() && s.searched.is_empty() {
+        let y = s.page_scroll[s.filter_slot()];
+        if y > 0.0 { tx.scroll_to_y("page", y); }
+    }
+    s.prev_open_len = s.open.len();
     #[cfg(engine)]
     if net::embedded() { devices::poll(s, tx); }
     let mut changed_stats = false;
@@ -2496,8 +2520,7 @@ pub fn start() {
         fullscreen: false,
         sleep: None,
         lib_type: 0,
-        lib_genre: None,
-        lib_sort: 0,
+        sorts: [0; 7], genres: [None, None, None, None, None, None, None], page_scroll: [0.0; 7], prev_open_len: 0,
         scope: [0, 0], browse_cards: [None, None], all_cards: [None, None], browse_playlist: [None, None],
         menu: None,
         art: None,
