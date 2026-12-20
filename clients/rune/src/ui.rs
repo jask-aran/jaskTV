@@ -3505,6 +3505,15 @@ fn player(s: &State, p: &Play, w: f32, h: f32) -> El {
             .pl(6.0),
         )
         .child(el().grow(1.0));
+    // Play on / Devices lives with the other session controls, not up by the clock.
+    if net::embedded() {
+        buttons = buttons.child(
+            player_circle(&icons::TV, "Play on / Devices", 44.0)
+                .key("player-devices")
+                .tv()
+                .on_press(|s: &mut State| crate::devices::show(s, None)),
+        );
+    }
     #[cfg(engine)]
     // Audio track switching seeks to the current position, which a live stream cannot do.
     if p.video.is_some() && !p.is_live() {
