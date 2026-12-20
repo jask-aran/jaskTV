@@ -121,16 +121,28 @@ pub fn fingerprint(path: &Path, from: f64, len: f64) -> Option<Vec<u32>> {
 
 /// As `fingerprint`, with a User-Agent for provider URLs that require one.
 pub fn fingerprint_ua(path: &Path, from: f64, len: f64, ua: &str) -> Option<Vec<u32>> {
+    decode_pcm(path, from, len, ua, RATE).map(|pcm| prints(&pcm))
+}
+
+/// 32 kHz mono PCM of `len` seconds from `from` (the embedding classifier's input), fetched the
+/// same way as fingerprints — for the idle pass, so model ranges exist before an episode is played.
+pub fn pcm_ua(path: &Path, from: f64, len: f64, ua: &str) -> Option<Vec<f32>> {
+    decode_pcm(path, from, len, ua, 32000)
+}
+
+/// Decodes `len` seconds from `from` at `rate`; aborts (None) on provider URLs once playback is
+/// wanted, so idle fetches never compete with a stream the user just started.
+fn decode_pcm(path: &Path, from: f64, len: f64, ua: &str, rate: u32) -> Option<Vec<f32>> {
     let (ffmpeg, _) = tools()?;
     let mut c = Command::new(ffmpeg);
     c.args(["-v", "error", "-nostdin", "-ss", &format!("{from:.3}"), "-t", &format!("{len:.3}")]);
     if !ua.is_empty() { c.args(["-user_agent", ua]); }
     c.arg("-i").arg(path)
-        .args(["-map", "0:a:0", "-vn", "-sn", "-dn", "-ac", "1", "-ar", &RATE.to_string(), "-f", "s16le", "-"])
+        .args(["-map", "0:a:0", "-vn", "-sn", "-dn", "-ac", "1", "-ar", &rate.to_string(), "-f", "s16le", "-"])
         .stdout(Stdio::piped()).stderr(Stdio::null()).stdin(Stdio::null());
     hide_window(&mut c);
     let mut child = c.spawn().ok()?;
-    let mut bytes = Vec::with_capacity((len as usize + 1) * RATE * 2);
+    let mut bytes = Vec::with_capacity((len as usize + 1) * rate as usize * 2);
     {
         let mut out = child.stdout.take()?;
         let mut buf = [0u8; 65536];
@@ -154,7 +166,7 @@ pub fn fingerprint_ua(path: &Path, from: f64, len: f64, ua: &str) -> Option<Vec<
     let _ = child.wait();
     let pcm: Vec<f32> = bytes.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]) as f32).collect();
     if pcm.len() < FRAME * 4 { return None; }
-    Some(prints(&pcm))
+    Some(pcm)
 }
 
 /// 34 band edges, log-spaced from 250 Hz to 3.5 kHz, as FFT bins.

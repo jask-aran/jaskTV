@@ -516,17 +516,27 @@ impl Api {
 
     fn idle_targets(&self, core: &Core) -> Vec<i64> {
         let Some(ix) = self.index() else { return Vec::new() };
-        let mut ids: Vec<i64> = Vec::new();
-        let mut push = |id: i64| { if !ids.contains(&id) { ids.push(id); } };
+        // Most-recently-watched shows first: they are the ones whose next episodes are about to play.
+        let mut by_recency: Vec<(i64, i64)> = Vec::new();
         for (k, v) in self.positions(core) {
             if meaningful(&v) {
-                if let Some(id) = tmdb_of_ep_key(&ix, &k) { push(id); }
+                if let Some(id) = tmdb_of_ep_key(&ix, &k) {
+                    let t = v["t"].as_i64().unwrap_or(0);
+                    match by_recency.iter_mut().find(|(x, _)| *x == id) {
+                        Some(slot) => slot.1 = slot.1.max(t),
+                        None => by_recency.push((id, t)),
+                    }
+                }
             }
         }
+        by_recency.sort_by_key(|&(_, t)| -t);
+        let mut ids: Vec<i64> = by_recency.into_iter().map(|(id, _)| id).collect();
         let activity = self.activity(core, &ix, SourcePolicy::default());
         for card in self.watchlist(core, &ix, &activity) {
             if card["show"] == true {
-                if let Some(id) = card["tmdb"].as_i64() { push(id); }
+                if let Some(id) = card["tmdb"].as_i64() {
+                    if !ids.contains(&id) { ids.push(id); }
+                }
             }
         }
         ids.truncate(6);
@@ -541,10 +551,24 @@ impl Api {
         let login = &ix.logins[c.login];
         let source = crate::provider::source_key("XTREAM", &login.url, &login.user);
         if !core.provider.idle_ok(&source) { return false; }
-        let episodes = self.provider_episodes(core, &ix, c.login, &c.series, &serde_json::Map::new());
+        let episodes = self.provider_episodes(core, &ix, c.login, &c.series, &self.positions(core));
         let cache = self.dir.join("fingerprints-provider");
-        let needs = |e: &Value| e["mediaKey"].as_str().is_some_and(|k| crate::skips::read_prints(&cache, &print_id(k)).is_none());
-        let Some(i) = episodes.iter().position(|e| needs(e)) else { return true };
+        // Partial prints (a tap that only caught the tail, say) are not done: both ends are needed.
+        let needs = |e: &Value| e["mediaKey"].as_str().is_some_and(|k| {
+            match crate::skips::read_prints(&cache, &print_id(k)) {
+                Some(p) => p.head.len() < 1200 || p.tail.len() < 800,
+                None => true,
+            }
+        });
+        // Window around the latest meaningful position first (the episode being watched and its
+        // neighbours — the next episode's detection depends on these), then the earliest gap.
+        let latest = episodes.iter().enumerate()
+            .filter(|(_, e)| meaningful(&e["position"]))
+            .max_by_key(|(_, e)| e["position"]["t"].as_i64().unwrap_or(0))
+            .map(|(i, _)| i);
+        let horizon = latest.map(|i| i.saturating_sub(2)).unwrap_or(0);
+        let Some(i) = (horizon..episodes.len()).find(|&j| needs(&episodes[j]))
+            .or_else(|| episodes.iter().position(|e| needs(e))) else { return true };
         for j in i.saturating_sub(2)..(i + 3).min(episodes.len()) {
             if needs(&episodes[j]) {
                 if !core.provider.idle_ok(&source) { return false; }
@@ -552,6 +576,11 @@ impl Api {
             }
         }
         if let Some(key) = episodes[i]["mediaKey"].as_str() { self.detect_skips(core, &ix, key); }
+        if let Some(l) = latest {
+            if l != i {
+                if let Some(key) = episodes[l]["mediaKey"].as_str() { self.detect_skips(core, &ix, key); }
+            }
+        }
         true
     }
 
@@ -572,6 +601,16 @@ impl Api {
         let Some(tail) = crate::skips::fingerprint_ua(path, tail_from, tail_len, ua) else { return };
         if crate::skips::save_prints(&self.dir.join("fingerprints-provider"), &print_id(key), &crate::skips::Prints { duration, head, tail_from, tail }) {
             eprintln!("api: idle fingerprints {key}");
+        }
+        // The model tier on the same fetched ranges, so ranges exist before the episode is ever
+        // played (a tap only classifies audio someone actually watched, after the fact).
+        if !core.provider.idle_ok(source) { return; }
+        if let Some(samples) = crate::skips::pcm_ua(path, 0.0, head_len, ua) {
+            self.classify_pcm(core.link.clone(), key.to_string(), duration, true, 0.0, samples);
+        }
+        if !core.provider.idle_ok(source) { return; }
+        if let Some(samples) = crate::skips::pcm_ua(path, tail_from, tail_len, ua) {
+            self.classify_pcm(core.link.clone(), key.to_string(), duration, false, tail_from, samples);
         }
     }
 

@@ -130,6 +130,10 @@ pub struct Play {
     pub pcm_head_done: bool,
     pub pcm_head_uploaded: bool,
     pub pcm_tail_done: bool,
+    /// 32 kHz samples already sent in incremental PCM uploads (the classifier then proposes ranges
+    /// during playback, not only once a whole 600s/360s segment has played).
+    pub pcm_head_sent: usize,
+    pub pcm_tail_sent: usize,
     pub skips_checked_at: f64,
     /// Live matching: reference intro/credits frames from core, and this play's own prints so far.
     pub intro_ref: Vec<u32>,
@@ -1196,7 +1200,7 @@ impl State {
             saved_at: self.clock, checkpoint: start, last_saved: None, was_playing: false,
             tap_gen: u32::MAX, tap_pts: -1.0, tap_from: 0, head_buf: vec![], head_from: 0.0, head_done: start >= 5.0, head_uploaded: false,
             tail_buf: vec![], tail_from: 0.0, tail_active: false, tail_done: false, skips_checked_at: 0.0,
-            tap32_from: 0, head32_buf: vec![], tail32_buf: vec![], pcm_head_done: start >= 5.0, pcm_head_uploaded: false, pcm_tail_done: false,
+            tap32_from: 0, head32_buf: vec![], tail32_buf: vec![], pcm_head_done: start >= 5.0, pcm_head_uploaded: false, pcm_tail_done: false, pcm_head_sent: 0, pcm_tail_sent: 0,
             intro_ref: vec![], credits_ref: vec![], head_prints: vec![], head_carry: vec![],
             tail_prints: vec![], tail_carry: vec![], match_tried_head: 0, match_tried_tail: 0,
             #[cfg(engine)]
@@ -1514,6 +1518,8 @@ fn poll_tap(p: &mut Play) {
         p.tail_buf.clear();
         p.head32_buf.clear();
         p.tail32_buf.clear();
+        p.pcm_head_sent = 0;
+        p.pcm_tail_sent = 0;
         p.head_prints.clear();
         p.head_carry.clear();
         p.tail_prints.clear();
@@ -1557,6 +1563,12 @@ fn poll_tap(p: &mut Play) {
                 upload_pcm_segment(p, true);
                 p.head32_buf.clear();
                 p.head32_buf.shrink_to_fit();
+                p.pcm_head_sent = 0;
+            } else if p.head32_buf.len() >= p.pcm_head_sent + 120 * 32000 {
+                // Incremental: core's queue replaces a pending job for this key/head, and its
+                // classifier stops once a range exists, so re-sending the growing head is cheap.
+                upload_pcm_segment(p, true);
+                p.pcm_head_sent = p.head32_buf.len();
             }
         }
         if p.tail_active && !p.pcm_tail_done {
@@ -1567,6 +1579,10 @@ fn poll_tap(p: &mut Play) {
                 upload_pcm_segment(p, false);
                 p.tail32_buf.clear();
                 p.tail32_buf.shrink_to_fit();
+                p.pcm_tail_sent = 0;
+            } else if p.tail32_buf.len() >= p.pcm_tail_sent + 60 * 32000 {
+                upload_pcm_segment(p, false);
+                p.pcm_tail_sent = p.tail32_buf.len();
             }
         }
     }
