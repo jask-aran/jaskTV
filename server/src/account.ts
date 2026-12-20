@@ -153,6 +153,20 @@ export class Account extends DurableObject<Env> {
     for (const ws of this.ctx.getWebSockets(deviceId)) ws.close(4001, "Signed out");
   }
 
+  /** Admin-only summary for the operator panel: counts and presence, never secret material. */
+  async adminInfo(): Promise<{ devices: Device[]; vaultPresent: boolean; rev: number; seq: number; records: number; items: number; sessions: number }> {
+    const me = await this.me();
+    return {
+      devices: me.devices,
+      vaultPresent: me.vault !== null,
+      rev: me.rev,
+      seq: Number(this.meta("seq") ?? 0),
+      records: this.rowCount("records"),
+      items: this.rowCount("items"),
+      sessions: this.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM sessions").one().n,
+    };
+  }
+
   async me(): Promise<{ user: unknown; devices: Device[]; vault: string | null; rev: number }> {
     const devices = this.sql.exec<{ id: string; name: string; kind: string; created_at: number; last_seen: number }>(
       "SELECT * FROM devices ORDER BY created_at").toArray()

@@ -415,13 +415,29 @@ async function adminApi(request: Request, env: Env, path: string): Promise<Respo
   if (method === "GET" && userMatch) {
     const row = await env.DB.prepare("SELECT id, email, name, created_at, google_sub, password_hash, failed_logins, locked_until FROM users WHERE id = ?").bind(userMatch[1]).first<any>();
     if (!row) throw new HttpError(404, "not_found", "No such user");
-    const me = await env.ACCOUNT.getByName(userMatch[1]).me() as { devices: unknown; vault: string | null; rev: number };
+    const info = await env.ACCOUNT.getByName(userMatch[1]).adminInfo() as { devices: unknown; vaultPresent: boolean; rev: number; seq: number; records: number; items: number; sessions: number };
     const invite = await env.DB.prepare("SELECT email, used_by, created_at FROM invites WHERE email = ?").bind(row.email).first<any>().catch(() => null);
-    return json({ user: adminUser(row), devices: me.devices, vaultPresent: me.vault !== null, rev: me.rev, invite: invite ?? null });
+    return json({ user: adminUser(row), devices: info.devices, vaultPresent: info.vaultPresent, rev: info.rev, seq: info.seq, records: info.records, items: info.items, sessions: info.sessions, invite: invite ?? null });
   }
   if (method === "POST" && revokeMatch) {
     await env.ACCOUNT.getByName(revokeMatch[1]).revokeSessions();
     return json({ ok: true });
+  }
+  const resetMatch = /^\/v1\/admin\/users\/([0-9a-f-]{36})\/reset-link$/.exec(path);
+  if (method === "POST" && resetMatch) {
+    const row = await env.DB.prepare("SELECT email, password_hash FROM users WHERE id = ?").bind(resetMatch[1]).first<{ email: string; password_hash: string | null }>();
+    if (!row) throw new HttpError(404, "not_found", "No such user");
+    if (!row.password_hash) throw new HttpError(400, "google_only", "That account signs in with Google; it has no password to reset");
+    const secret = randomToken(32);
+    const issued = await env.ACCOUNT.getByName(resetMatch[1]).requestReset(await sha256(secret));
+    if (issued) {
+      try {
+        await deliverReset(env, new URL(request.url).origin, row.email, `rst1.${resetMatch[1]}.${secret}`);
+      } catch (e) {
+        console.error("reset mail failed", e);
+      }
+    }
+    return json({ ok: true, sent: issued });
   }
   if (method === "DELETE" && userMatch) {
     const row = await env.DB.prepare("SELECT id FROM users WHERE id = ?").bind(userMatch[1]).first();
@@ -490,8 +506,8 @@ function adminPage(): Response {
     + "const fmt=(ms)=>ms?new Date(ms).toLocaleString():'—';"
     + "async function api(path,opts){const r=await fetch(path,Object.assign({headers:{authorization:'Bearer '+tok()}},opts||{}));const d=await r.json().catch(()=>({}));if(!r.ok){const e=new Error(d.message||d.error||('HTTP '+r.status));e.status=r.status;throw e;}return d;}"
     + "function fail(e){$('msg').textContent=e.status===503?'Admin is not configured on this server (set the ADMIN_TOKEN secret).':(e.message||'Request failed.');}"
-    + "async function loadUsers(){try{const q=$('q').value.trim();const d=await api('/v1/admin/users'+(q?'?q='+encodeURIComponent(q):''));$('msg').textContent='';$('users').innerHTML=d.users.length?'<table><tr><th>Email</th><th>Name</th><th>Created</th><th>Sign-in</th><th>Failed</th></tr>'+d.users.map(u=>'<tr data-id=\"'+u.id+'\"><td>'+esc(u.email)+'</td><td>'+esc(u.name||'')+'</td><td>'+esc(fmt(u.createdAt))+'</td><td>'+esc([u.google?'Google':null,u.password?'Password':null].filter(Boolean).join(' + ')||'—')+'</td><td>'+esc(u.failedLogins)+(u.lockedUntil>Date.now()?' (locked)':'')+'</td></tr>').join('')+'</table>':'<div class=sub>No users found.</div>';document.querySelectorAll('#users tr[data-id]').forEach(tr=>tr.onclick=()=>openUser(tr.dataset.id));}catch(e){fail(e);}}"
-    + "async function openUser(id){try{const d=await api('/v1/admin/users/'+id);const u=d.user;let h='<h2>User</h2><div class=card><div>'+esc(u.email)+(u.name?' ('+esc(u.name)+')':'')+'</div><div class=sub>Created '+esc(fmt(u.createdAt))+' · Vault '+(d.vaultPresent?'present':'absent')+' · Rev '+esc(d.rev)+'</div>';h+='<table><tr><th>Device</th><th>Kind</th><th>Last seen</th></tr>'+d.devices.map(x=>'<tr><td>'+esc(x.name)+'</td><td>'+esc(x.kind)+'</td><td>'+esc(fmt(x.lastSeen))+'</td></tr>').join('')+'</table>';h+='<div class=row style=\"margin-top:12px\"><button class=ghost id=revokeAll>Sign out everywhere</button><button class=\"ghost danger\" id=delUser>Delete account</button></div></div>';$('detail').innerHTML=h;$('revokeAll').onclick=async()=>{try{await api('/v1/admin/users/'+id+'/signout',{method:'POST'});$('msg').textContent='Signed out everywhere.';}catch(e){fail(e);}};$('delUser').onclick=async()=>{if(!confirm('Delete this account and everything it holds?'))return;try{await api('/v1/admin/users/'+id,{method:'DELETE'});$('detail').innerHTML='';loadUsers();}catch(e){fail(e);}};}catch(e){fail(e);}}"
+    + "async function loadUsers(){try{const q=$('q').value.trim();const d=await api('/v1/admin/users'+(q?'?q='+encodeURIComponent(q):''));$('msg').textContent='';$('users').innerHTML=d.users.length?'<div class=sub style=\"margin:8px 0\">Click a user for controls.</div><table><tr><th>Email</th><th>Name</th><th>Created</th><th>Sign-in</th><th>Failed</th></tr>'+d.users.map(u=>'<tr data-id=\"'+u.id+'\"><td>'+esc(u.email)+'</td><td>'+esc(u.name||'')+'</td><td>'+esc(fmt(u.createdAt))+'</td><td>'+esc([u.google?'Google':null,u.password?'Password':null].filter(Boolean).join(' + ')||'—')+'</td><td>'+esc(u.failedLogins)+(u.lockedUntil>Date.now()?' (locked)':'')+'</td></tr>').join('')+'</table>':'<div class=sub>No users found.</div>';document.querySelectorAll('#users tr[data-id]').forEach(tr=>tr.onclick=()=>openUser(tr.dataset.id));}catch(e){fail(e);}}"
+    + "async function openUser(id){try{const d=await api('/v1/admin/users/'+id);const u=d.user;let h='<h2>User</h2><div class=card><div>'+esc(u.email)+(u.name?' ('+esc(u.name)+')':'')+'</div><div class=sub>Created '+esc(fmt(u.createdAt))+' · Vault '+(d.vaultPresent?'present':'absent')+' · Rev '+esc(d.rev)+' · '+esc(d.records)+' records · '+esc(d.items)+' items · '+esc(d.sessions)+' sessions</div>';h+='<table><tr><th>Device</th><th>Kind</th><th>Last seen</th></tr>'+d.devices.map(x=>'<tr><td>'+esc(x.name)+'</td><td>'+esc(x.kind)+'</td><td>'+esc(fmt(x.lastSeen))+'</td></tr>').join('')+'</table>';h+='<div class=row style=\"margin-top:12px\"><button class=ghost id=resetLink>Email password reset link</button><button class=ghost id=revokeAll>Sign out everywhere</button><button class=\"ghost danger\" id=delUser>Delete account</button></div></div>';$('detail').innerHTML=h;$('resetLink').onclick=async()=>{try{const r=await api('/v1/admin/users/'+id+'/reset-link',{method:'POST'});$('msg').textContent=r.sent?'Reset link emailed.':'A reset link was sent within the last minute.';}catch(e){fail(e);}};$('revokeAll').onclick=async()=>{try{await api('/v1/admin/users/'+id+'/signout',{method:'POST'});$('msg').textContent='Signed out everywhere.';}catch(e){fail(e);}};$('delUser').onclick=async()=>{if(!confirm('Delete this account and everything it holds?'))return;try{await api('/v1/admin/users/'+id,{method:'DELETE'});$('detail').innerHTML='';loadUsers();}catch(e){fail(e);}};}catch(e){fail(e);}}"
     + "async function loadInvites(){try{const d=await api('/v1/admin/invites');$('invites').innerHTML=d.invites.length?'<table><tr><th>Email</th><th>Created</th><th>Used</th><th></th></tr>'+d.invites.map(i=>'<tr><td>'+esc(i.email)+'</td><td>'+esc(fmt(i.created_at))+'</td><td>'+(i.used_by?'used':'unused')+'</td><td>'+(i.used_by?'':'<button class=\"ghost danger\" data-email=\"'+esc(i.email)+'\">Remove</button>')+'</td></tr>').join('')+'</table>':'<div class=sub>No invites yet.</div>';document.querySelectorAll('#invites button[data-email]').forEach(b=>b.onclick=async()=>{try{await api('/v1/admin/invites/'+encodeURIComponent(b.dataset.email),{method:'DELETE'});loadInvites();}catch(e){fail(e);}});}catch(e){fail(e);}}"
     + "$('saveTok').onclick=()=>{localStorage.setItem('jasktv-admin-token',$('tok').value.trim());$('main').hidden=false;loadUsers();loadInvites();};"
     + "$('search').onclick=loadUsers;"
