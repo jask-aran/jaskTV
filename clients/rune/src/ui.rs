@@ -1789,28 +1789,7 @@ fn home_dest_page(s: &State, w: f32, _h: f32) -> El {
         }
         page = page.child(row().w_full().gap(28.0).pl(page_start() + 16.0).pr(16.0).items_start().child(left).child(right));
     }
-    // Recently added, but capped per genre and shown as a full-width grid: a bulk upload of one
-    // kind must not swamp the page, and the grid fills the width instead of trailing off.
-    let mut recent: Vec<Card> = s.library.as_ref().map(|l| l.owned.clone()).unwrap_or_default();
-    recent.sort_by_key(|c| -c.added);
-    let mut per_genre: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    recent.retain(|c| {
-        let g = c.genres.first().cloned().unwrap_or_default();
-        let n = per_genre.entry(g).or_insert(0);
-        *n += 1;
-        *n <= 3
-    });
-    recent.truncate(8);
-    if !recent.is_empty() {
-        let head = row().w_full().items_center().pl(page_start() + 16.0).pr(16.0)
-            .child(section_title("Recently added to your server").grow(1.0))
-            .child(el().key("home-seeall-library").h(28.0).px(10.0).radius(14.0).center().cursor(Cursor::Pointer)
-                .fill(white(0.08)).hover_fill(white(0.16)).tv()
-                .on_press(|s: &mut State, tx: &mut Tx| s.select(Dest::Library, tx))
-                .child(label("See all", 12.0, 600.0, c(0xD8D8D8))));
-        page = page.child(head).child(card_grid(s, &recent, w, "home-recent"));
-    }
-    if s.watching.is_empty() && watchlist.is_empty() && recent.is_empty() {
+    if s.watching.is_empty() && watchlist.is_empty() {
         page = page.child(label("Nothing here yet — browse Movies or Shows to get started.", 14.0, 400.0, c(DIM)).pl(page_start() + 16.0));
     }
     page
