@@ -200,6 +200,12 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     GLASS.store(s.prefs.glass.min(2), std::sync::atomic::Ordering::Relaxed);
     let (w, h) = cx.window_size();
     cx.caption_color(Color::WHITE);
+    // Desktop sidebar width adapts to the window (236 -> 196 -> 168 as it narrows); page_start follows.
+    #[cfg(not(target_os = "android"))]
+    {
+        let sw = if w < 900.0 { 168.0 } else if w < 1150.0 { 196.0 } else { SIDEBAR_W };
+        CHROME.with(|c| c.set(Chrome { start: GAP + sw, header: 40.0, foot: 0.0, compact: false, tv: false }));
+    }
     // A phone browses upright and turns on its side to play.
     #[cfg(target_os = "android")]
     crate::android::set_playing(s.play.is_some());
@@ -783,7 +789,7 @@ fn sidebar(s: &State, h: f32) -> El {
     let pad = ((h - fixed - HEADING) / 4.0).clamp(0.0, 22.0);
     let search_gap = pad.min(18.0);
     let room = h - fixed - 3.0 * pad - search_gap;
-    let mut bar = glass(col().key("sidebar").pin(Some(GAP), Some(GAP), None, Some(GAP)).w(SIDEBAR_W).radius(24.0), 48.0, 0.42)
+    let mut bar = glass(col().key("sidebar").pin(Some(GAP), Some(GAP), None, Some(GAP)).w(page_start() - GAP).radius(24.0), 48.0, 0.42)
         .gradient(white(0.09), white(0.03))
         .border_gradient(1.0, white(0.38), white(0.12)).px(14.0).py(pad)
         // The wordmark: the icon fits its 128-wide box, centred, so the 22-high strip shows all of it.
