@@ -1173,12 +1173,14 @@ fn search_field(s: &State) -> El {
 }
 
 fn keep_watching_row(s: &State, w: &Watching, i: usize) -> El {
-    let thumb = art(s, w.art.as_deref().or(w.card.poster.as_deref()), "w300", el().w(72.0).h(41.0).radius(7.0).clip_rounded(7.0).fill(c(0x26231F)))
+    let thumb = art(s, w.art.as_deref().or(w.card.poster.as_deref()), "w300", el().w(64.0).h(36.0).radius(7.0).clip_rounded(7.0).fill(c(0x26231F)))
         .child(el().pin(Some(0.0), None, Some(0.0), Some(0.0)).h(3.0).fill(black(0.45))
-            .child(el().h_full().w(72.0 * (w.progress as f32).clamp(0.0, 1.0)).fill(Color::WHITE)));
+            .child(el().h_full().w(64.0 * (w.progress as f32).clamp(0.0, 1.0)).fill(Color::WHITE)));
     let detail = [w.up_next.then(|| "Up next".to_string()), w.detail.clone(), w.episode_name.clone(), w.left.clone()].into_iter().flatten().collect::<Vec<_>>().join(" · ");
     let item = w.clone();
-    let open = row().key(format!("kw-{i}")).grow(1.0).shrink().h(WATCH_H).radius(12.0).px(8.0).gap(10.0).items_center().hover_fill(white(0.08)).cursor(Cursor::Pointer)
+    // One shared surface for the whole row (thumb + text + play button); the open press and the
+    // play press stay on sibling elements inside it, so neither triggers the other.
+    let open = row().key(format!("kw-{i}")).grow(1.0).shrink().gap(8.0).items_center().cursor(Cursor::Pointer)
         .on_hover_change(hover(&w.card)).tv_follow(&w.card, None, "")
         .help("Open title")
         .tv().on_press(move |s: &mut State, tx: &mut Tx| {
@@ -1190,13 +1192,13 @@ fn keep_watching_row(s: &State, w: &Watching, i: usize) -> El {
         .child(thumb)
         .child(col().grow(1.0).shrink().gap(2.0)
             .child(label(w.name.clone(), 13.0, 500.0, c(0xF2F2F2)).truncate())
-            .child(label(detail, 11.0, 400.0, white(0.55)).truncate()));
-    let mut row = row().w_full().h(WATCH_H).items_center().child(open);
+            .child(label(detail, 11.0, 400.0, white(0.55)).wrap().max_lines(2)));
+    let mut row = row().w_full().h(WATCH_H).radius(12.0).px(6.0).gap(8.0).items_center().hover_fill(white(0.08)).child(open);
     if let Some(play) = &w.play {
         let mut play = play.clone();
         stamp_identity(&mut play, &w.card, w.season.zip(w.episode));
         row = row.child(el().key(format!("kw-play-{i}")).size(30.0, 30.0).radius(15.0).center()
-            .fill(white(0.10)).hover_fill(white(0.22)).cursor(Cursor::Pointer)
+            .fill(white(0.12)).hover_fill(white(0.22)).cursor(Cursor::Pointer)
             .help(if w.up_next { "Play next episode" } else { "Resume" }).tv()
             .on_press(move |s: &mut State| s.play(play.clone(), play.next.clone()))
             .child(icon(&icons::PLAY, 16.0).color(Color::WHITE)));
@@ -1494,7 +1496,7 @@ fn browse_chips(s: &State, i: usize, owned: usize) -> El {
         r = r.child(dropdown(s, "playlist", label));
     }
     // Sticky: scope/sort/genre controls stay reachable while browsing a dense grid below.
-    el().sticky_top(header() + 2.0).w_full().py(6.0).fill(c(0x101012).alpha(0.55)).backdrop_blur(16.0).child(r)
+    el().sticky_top(header() + 2.0).w_full().child(r)
 }
 
 /// The hero: the featured title's art across the top, its logo, facts and overview, Details on the right.
