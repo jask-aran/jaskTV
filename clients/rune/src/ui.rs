@@ -1597,24 +1597,110 @@ fn search_page(s: &State, w: f32) -> El {
 
 /// Home: the personal landing — resume, your list, and what your server recently gained.
 /// (Library keeps the full dashboard; Home is the quick-pick surface.)
+/// Home's Continue Watching row: a wide surface (still, identity, status, play) that uses the
+/// column width instead of leaving a carousel's right half empty when only a few items exist.
+fn home_continue_row(s: &State, w: &Watching, i: usize) -> El {
+    let status = if w.new_episode { "New episode".to_string() }
+        else if w.up_next { w.left.clone().unwrap_or_else(|| "Not started".into()) }
+        else { w.left.clone().unwrap_or_default() };
+    let detail = [w.detail.clone(), w.episode_name.clone()].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+    let mut thumb = art(s, w.art.as_deref().or(w.card.backdrop.as_deref()).or(w.card.poster.as_deref()), "w500",
+        el().w(176.0).h(99.0).radius(10.0).clip_rounded(10.0).fill(c(0x26231F)));
+    if w.progress > 0.0 {
+        thumb = thumb.child(el().pin(Some(0.0), None, Some(0.0), Some(0.0)).h(4.0).fill(white(0.24))
+            .child(el().h_full().w(176.0 * (w.progress as f32).clamp(0.0, 1.0)).fill(Color::WHITE)));
+    }
+    if w.up_next || w.new_episode {
+        let badge = if w.new_episode { "New episode" } else { "Up next" };
+        thumb = thumb.child(el().pin(Some(8.0), Some(8.0), None, None).h(20.0).px(8.0).radius(10.0).center().fill(white(0.92))
+            .child(label(badge, 10.0, 700.0, Color::BLACK)));
+    }
+    let mut thumb_box = el().size(176.0, 99.0).child(thumb);
+    if !w.identity.is_empty() {
+        let target = w.clone();
+        thumb_box = thumb_box.child(el().key(format!("home-remove-{i}")).pin(None, Some(6.0), Some(6.0), None)
+            .size(26.0, 26.0).radius(13.0).fill(black(0.6)).hover_fill(black(0.85)).center()
+            .cursor(Cursor::Pointer).help("Remove from Continue watching").focusable(true).press_on_return()
+            .on_press(move |s: &mut State| s.remove_watching(target.clone()))
+            .child(icon(&icons::CLOSE, 13.0).color(Color::WHITE)));
+    }
+    let item = w.clone();
+    let open = row().key(format!("home-cont-{i}")).grow(1.0).shrink().gap(14.0).items_center().cursor(Cursor::Pointer)
+        .on_hover_change(hover(&w.card)).tv_follow(&w.card, Some("home-continue"), &format!("home-cont-{i}"))
+        .help("Open title").tv().on_press(move |s: &mut State, tx: &mut Tx| {
+            if item.card.tmdb.is_none() {
+                if let Some(mut play) = item.play.clone() { stamp_identity(&mut play, &item.card, item.season.zip(item.episode)); s.play(play.clone(), play.next); return; }
+            }
+            s.open_card(item.card.clone(), tx);
+        })
+        .child(thumb_box)
+        .child(col().grow(1.0).shrink().gap(3.0)
+            .child(label(w.name.clone(), 16.0, 600.0, c(INK)).truncate())
+            .child(label(detail, 13.0, 400.0, c(DIM)).truncate())
+            .child(label(status, 12.0, 500.0, c(0xDADADA)).truncate()));
+    let mut row = row().w_full().h(112.0).radius(14.0).px(10.0).gap(10.0).items_center().fill(white(0.04)).hover_fill(white(0.09)).child(open);
+    if let Some(play) = &w.play {
+        let mut play = play.clone();
+        stamp_identity(&mut play, &w.card, w.season.zip(w.episode));
+        row = row.child(el().key(format!("home-play-{i}")).size(42.0, 42.0).radius(21.0).center()
+            .fill(white(0.12)).hover_fill(white(0.22)).cursor(Cursor::Pointer)
+            .help(if w.up_next { "Play next episode" } else { "Resume" }).focusable(true).press_on_return().tv()
+            .on_press(move |s: &mut State| s.play(play.clone(), play.next.clone()))
+            .child(icon(&icons::PLAY, 19.0).color(Color::WHITE)));
+    }
+    row
+}
+
+/// Home's watchlist row: poster identity on the left, activity underneath the title.
+fn home_watchlist_row(s: &State, card: &Card, n: usize) -> El {
+    let (detail, status) = match &card.activity {
+        Some(a) if a.completed => (a.detail.clone().unwrap_or_default(), if card.show { "Caught up".into() } else { "Watched".into() }),
+        Some(a) => (a.detail.clone().unwrap_or_default(), if a.new_episode { "New episode".into() } else if a.up_next { "Up next".into() } else { a.left.clone().unwrap_or_else(|| "In progress".into()) }),
+        None => (card.year.map(|y| y.to_string()).unwrap_or_default(), "Not started".into()),
+    };
+    let target = card.clone();
+    row().key(format!("home-wl-{n}")).w_full().h(88.0).radius(12.0).px(10.0).gap(12.0).items_center()
+        .fill(white(0.04)).hover_fill(white(0.09)).cursor(Cursor::Pointer)
+        .on_hover_change(hover(card)).tv_follow(card, Some("home-watchlist"), &format!("home-wl-{n}"))
+        .tv().on_press(move |s: &mut State, tx: &mut Tx| s.open_card(target.clone(), tx))
+        .child(card_art(s, card, false, el().w(52.0).h(78.0).radius(7.0).clip_rounded(7.0).fill(c(0x26231F))))
+        .child(col().grow(1.0).shrink().gap(3.0)
+            .child(label(card.title.clone(), 14.5, 600.0, c(INK)).truncate())
+            .child(label(detail, 12.0, 400.0, c(DIM)).truncate())
+            .child(label(status, 12.0, 500.0, c(0xDADADA)).truncate()))
+}
+
+/// Home: a personal launcher — resume and your list as usable columns, destination tiles, then a
+/// small genre-capped slice of what your server recently gained. (Library keeps the full grid.)
 fn home_dest_page(s: &State, w: f32, _h: f32) -> El {
-    let mut page = col().w_full().pt(header() + 8.0).pb(48.0).gap(14.0)
+    let mut page = col().w_full().pt(header() + 8.0).pb(48.0).gap(18.0)
         .child(label("Home", 30.0, 700.0, c(INK)).pl(page_start() + 16.0))
         .child(label("Pick up where you left off, or choose from your list and library.", 13.5, 400.0, c(DIM)).pl(page_start() + 16.0));
-    let mut any = false;
-    if !s.watching.is_empty() {
-        any = true;
-        page = page.child(section_title("Continue watching").pl(page_start() + 16.0));
-        let cards = s.watching.iter().enumerate().map(|(n, item)| watching_card(s, item, n, "home-continue")).collect();
-        page = page.child(carousel(s, "home-continue".into(), cards));
-    }
-    match &s.library {
-        Some(lib) if !lib.watchlist.is_empty() => {
-            any = true;
-            page = page.child(section_title("Your watchlist").pl(page_start() + 16.0))
-                .child(carousel(s, "home-watchlist".into(), lib.watchlist.iter().enumerate().map(|(n, card)| watchlist_card(s, card, n)).collect()));
+    let watchlist: &[Card] = s.library.as_ref().map(|l| l.watchlist.as_slice()).unwrap_or(&[]);
+    if !s.watching.is_empty() || !watchlist.is_empty() {
+        let mut left = col().grow(1.55).shrink().min_w(0.0).gap(10.0).child(section_title("Continue watching"));
+        if s.watching.is_empty() {
+            left = left.child(label("Nothing in progress right now.", 13.0, 400.0, c(DIM)));
+        } else {
+            for (i, item) in s.watching.iter().enumerate() {
+                left = left.child(home_continue_row(s, item, i));
+            }
         }
-        _ => {}
+        let mut right = col().grow(1.0).shrink().min_w(0.0).gap(10.0).child(section_title("Your watchlist"));
+        if watchlist.is_empty() {
+            right = right.child(label("Your watchlist is empty — add titles with + Watchlist.", 13.0, 400.0, c(DIM)).wrap());
+        } else {
+            for (n, card) in watchlist.iter().take(6).enumerate() {
+                right = right.child(home_watchlist_row(s, card, n));
+            }
+            if watchlist.len() > 6 {
+                right = right.child(el().key("home-watchlist-all").h(32.0).px(12.0).radius(16.0).center().self_start()
+                    .fill(white(0.08)).hover_fill(white(0.16)).cursor(Cursor::Pointer).tv()
+                    .on_press(|s: &mut State, tx: &mut Tx| s.select(Dest::Library, tx))
+                    .child(label(format!("See all {} in Library", watchlist.len()), 12.5, 600.0, c(0xD8D8D8))));
+            }
+        }
+        page = page.child(row().w_full().gap(28.0).pl(page_start() + 16.0).pr(16.0).items_start().child(left).child(right));
     }
     // Quick-pick tiles: Home is a launcher plus personal picks, not a second catalogue page.
     let mut tiles = row().w_full().gap(12.0).pl(page_start() + 16.0).pr(16.0);
@@ -1633,7 +1719,8 @@ fn home_dest_page(s: &State, w: f32, _h: f32) -> El {
                 .child(label(sub, 11.5, 400.0, c(DIM)))));
     }
     page = page.child(tiles);
-    // Recently added, but capped per genre: a bulk upload of one kind must not swamp the page.
+    // Recently added, but capped per genre and shown as a full-width grid: a bulk upload of one
+    // kind must not swamp the page, and the grid fills the width instead of trailing off.
     let mut recent: Vec<Card> = s.library.as_ref().map(|l| l.owned.clone()).unwrap_or_default();
     recent.sort_by_key(|c| -c.added);
     let mut per_genre: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
@@ -1645,21 +1732,17 @@ fn home_dest_page(s: &State, w: f32, _h: f32) -> El {
     });
     recent.truncate(8);
     if !recent.is_empty() {
-        any = true;
         let head = row().w_full().items_center().pl(page_start() + 16.0).pr(16.0)
             .child(section_title("Recently added to your server").grow(1.0))
             .child(el().key("home-seeall-library").h(28.0).px(10.0).radius(14.0).center().cursor(Cursor::Pointer)
                 .fill(white(0.08)).hover_fill(white(0.16)).tv()
                 .on_press(|s: &mut State, tx: &mut Tx| s.select(Dest::Library, tx))
                 .child(label("See all", 12.0, 600.0, c(0xD8D8D8))));
-        page = page.child(head);
-        let cards: Vec<El> = recent.iter().enumerate().map(|(n, card)| poster_card(s, card, 138.0, format!("home-recent-{n}"), Some("home-recent"))).collect();
-        page = page.child(col().key("home-recent").w_full().child(carousel(s, "home-recent-c".into(), cards)));
+        page = page.child(head).child(card_grid(s, &recent, w, "home-recent"));
     }
-    if !any {
+    if s.watching.is_empty() && watchlist.is_empty() && recent.is_empty() {
         page = page.child(label("Nothing here yet — browse Movies or Shows to get started.", 14.0, 400.0, c(DIM)).pl(page_start() + 16.0));
     }
-    let _ = w;
     page
 }
 
