@@ -269,6 +269,7 @@ pub struct Video {
     start: f64,
     quit: Arc<AtomicBool>,
     gain: Arc<AtomicU32>,
+    opened_at: Instant,
 }
 
 impl Drop for Video {
@@ -295,7 +296,7 @@ impl Video {
         if let Some(w) = &waker { surface.set_waker(w.clone()); }
         let quit = Arc::new(AtomicBool::new(false));
         let gain = Arc::new(AtomicU32::new(1.0f32.to_bits()));
-        let v = Video { gain: gain.clone(), quit: quit.clone(), shared: Arc::new(Mutex::new(None)), surface: surface.clone(), opening_error: Arc::new(Mutex::new(None)), start };
+        let v = Video { gain: gain.clone(), quit: quit.clone(), shared: Arc::new(Mutex::new(None)), surface: surface.clone(), opening_error: Arc::new(Mutex::new(None)), start, opened_at: Instant::now() };
         let (slot, failed) = (Arc::downgrade(&v.shared), v.opening_error.clone());
         std::thread::spawn(move || {
             std::thread::sleep(delay);
@@ -334,6 +335,15 @@ impl Video {
 
     pub fn loading(&self) -> bool {
         self.get().is_none_or(|s| s.clock.lock().unwrap().shown.is_none())
+    }
+
+    /// Still no first picture this long after the open started: the open thread is stalled (a
+    /// provider that accepts the connection but sends nothing, e.g. while the previous stream's
+    /// connection is still dying at a single-connection provider), which `failed()` never reports.
+    /// Poll treats a timed-out open as a busy failure so retry/fallback engages instead of an
+    /// endless spinner.
+    pub fn open_timed_out(&self) -> bool {
+        self.loading() && self.opened_at.elapsed() > Duration::from_secs(20)
     }
 
     pub fn time(&self) -> f64 { self.get().map(|s| s.time()).unwrap_or(self.start) }
@@ -952,6 +962,7 @@ impl Backend for Video {
     fn surface(&self) -> &NativeSurface { Video::surface(self) }
     fn failed(&self) -> Option<String> { Video::failed(self) }
     fn loading(&self) -> bool { Video::loading(self) }
+    fn open_timed_out(&self) -> bool { Video::open_timed_out(self) }
     fn ended(&self) -> bool { Video::ended(self) }
     fn playing(&self) -> bool { Video::playing(self) }
     fn time(&self) -> f64 { Video::time(self) }

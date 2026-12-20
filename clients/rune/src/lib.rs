@@ -1309,6 +1309,16 @@ impl State {
         item.next = queue.clone();
         self.play(item, queue);
         if let Some(p) = &mut self.play { p.tried_sources = tried; }
+        // Let the old stream's provider connection die before opening the new one: a
+        // single-connection provider stalls (rather than refuses) a second open while the first
+        // is still closing, which otherwise reads as an endless spinner. The just-opened backend
+        // is replaced before its delay elapses, so nothing extra connects.
+        #[cfg(engine)]
+        if let Some(p) = &mut self.play {
+            let url = net::url(&format!("/api/direct?k={}", enc(&p.item.media_key)));
+            p.video = Some(backend::open(url, p.checkpoint, self.waker.clone(), self.prefs.clone(), std::time::Duration::from_secs(2)));
+            p.apply_volume();
+        }
     }
 
     /// After a busy exhaustion fetched the sources: switch to the best untried non-torrent copy.
@@ -2161,7 +2171,8 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 v.set_playing(false);
                 p.pause_after_recovery = false;
             }
-            if let Some(why) = v.failed() {
+            let why = v.failed().or_else(|| v.open_timed_out().then(|| "5XX: open timed out".to_string()));
+            if let Some(why) = why {
                 let at = p.checkpoint;
                 let was_playing = v.playing();
                 let was_opened = p.opened;
@@ -2181,7 +2192,10 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 }
                 // The provider busy (5xx: another stream holds its connection, or the last one hasn't closed yet):
                 // direct play again shortly, for up to about 20 s, rather than the server's stream.
-                if why.contains("5XX") && p.busy_tries < 10 {
+                // A timed-out open is a stalled provider connection, not a full one: retry it
+                // briefly, then let the fallback below switch source instead of spinning for minutes.
+                let busy_limit = if why.contains("timed out") { 3 } else { 10 };
+                if why.contains("5XX") && p.busy_tries < busy_limit {
                     p.busy_tries += 1;
                     eprintln!("jasktv: the provider is busy ({why}); trying again ({})", p.busy_tries);
                     let at = if p.is_live() { 0.0 } else { p.checkpoint };
