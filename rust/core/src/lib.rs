@@ -1,4 +1,4 @@
-//! jasktv-core: jaskTV's home server.
+//! jasktv-server: jaskTV Server — core running at home.
 //!
 //! It joins your jaskTV account the way a TV does (your phone approves it) and keeps a record there, so every
 //! signed-in device finds it without typing an address. Today it finds copies of films and episodes through
@@ -149,7 +149,7 @@ fn load_config(arg: Option<String>) -> Config {
 }
 
 fn fail(message: &str) -> ! {
-    eprintln!("jasktv-core: {message}");
+    eprintln!("jasktv-server: {message}");
     std::process::exit(1)
 }
 
@@ -664,11 +664,11 @@ impl Core {
             Status::Pairing { .. } | Status::Waiting(_) => "signing_in",
             Status::Standalone => "standalone",
         };
-        if !authorised { return json!({ "core": true, "version": env!("CARGO_PKG_VERSION"), "account": account }); }
+        if !authorised { return json!({ "name": "jaskTV Server", "core": true, "version": env!("CARGO_PKG_VERSION"), "account": account }); }
         let (prowlarr, torrserver) = self.search.health();
         let (playlists, tmdb_key) = self.link.synced(|s| (s.playlists.len(),
             s.settings.get("tmdbKey").and_then(Value::as_str).is_some_and(|k| !k.is_empty())));
-        json!({ "core": true, "version": env!("CARGO_PKG_VERSION"), "account": account,
+        json!({ "name": "jaskTV Server", "core": true, "version": env!("CARGO_PKG_VERSION"), "account": account,
             "synced": { "playlists": playlists, "tmdbKey": tmdb_key }, "provider": self.provider.status(),
             "prowlarr": prowlarr, "torrserver": torrserver, "matching": self.matcher.status(), "shared": self.shared.status(), "services": self.services.status(), "lan_linked": self.lan.linked(), "capabilities": link::capabilities("full"), "role": "full" })
     }

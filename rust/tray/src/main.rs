@@ -83,7 +83,7 @@ mod win {
 
     /// (health, headline, lines for the menu) from core's /health.
     fn read(h: Option<&Value>) -> (Health, String, Vec<String>) {
-        let Some(h) = h else { return (Health::Down, "jasktv-core isn't running".into(), vec!["It starts with Windows (Task Scheduler: jasktv-core).".into()]) };
+        let Some(h) = h else { return (Health::Down, "jaskTV Server isn't running".into(), vec!["It starts with Windows (Task Scheduler: jasktv-core).".into()]) };
         let mut attention = Vec::new();
         if h["account"].as_str() != Some("signed_in") { attention.push("not signed in to your jaskTV account".to_string()); }
         let mut lines = Vec::new();
@@ -132,8 +132,8 @@ mod win {
                 _ => format!("{label}: stopped"),
             });
         }
-        if attention.is_empty() { (Health::Good, "jasktv-core is running".into(), lines) }
-        else { (Health::Attention, format!("jasktv-core: {}", attention.join(", ")), lines) }
+        if attention.is_empty() { (Health::Good, "jaskTV Server is running".into(), lines) }
+        else { (Health::Attention, format!("jaskTV Server: {}", attention.join(", ")), lines) }
     }
 
     /// A 32×32 TV outline in the health's colour.

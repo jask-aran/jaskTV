@@ -30,11 +30,11 @@ use rune::{App, AppHandle, AppSpec, Image, ImageCache, KeyEvent, Player, TextEdi
 pub use model::*;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Dest { Home, Movies, Shows, Live, Sports, Library, Settings }
+pub enum Dest { Home, Movies, Shows, Live, Sports, Library, Server, Settings }
 
 impl Dest {
-    pub const ALL: [Dest; 6] = [Dest::Home, Dest::Movies, Dest::Shows, Dest::Live, Dest::Sports, Dest::Library];
-    pub fn label(self) -> &'static str { match self { Dest::Home => "Home", Dest::Movies => "Movies", Dest::Shows => "Shows", Dest::Live => "Live TV", Dest::Sports => "Sports", Dest::Library => "Media server", Dest::Settings => "Settings" } }
+    pub const ALL: [Dest; 7] = [Dest::Home, Dest::Movies, Dest::Shows, Dest::Live, Dest::Sports, Dest::Library, Dest::Server];
+    pub fn label(self) -> &'static str { match self { Dest::Home => "Home", Dest::Movies => "Movies", Dest::Shows => "Shows", Dest::Live => "Live TV", Dest::Sports => "Sports", Dest::Library => "Media server", Dest::Server => "Server", Dest::Settings => "Settings" } }
     /// Destinations that show the Live TV pages (Sports is the guide filtered to sport).
     pub fn is_live_page(self) -> bool { matches!(self, Dest::Live | Dest::Sports) }
     fn home(self) -> Option<usize> { self.home_index() }
@@ -307,6 +307,8 @@ pub struct State {
     pub omdb_key_edit: TextEdit,
     /// "••••1234" of the OMDB key core holds, when one is set.
     pub omdb_hint: Option<String>,
+    /// Last /health reply from the connected core (embedded or hand-entered server), for the Server page.
+    pub server_health: Option<serde_json::Value>,
     pub server_addr_edit: TextEdit,
     pub server_secret_edit: TextEdit,
     pub account_note: Option<String>,
@@ -517,6 +519,14 @@ impl State {
                 // pending local records signed out, account records when signed in.
                 s.enrol_prefs();
             }
+        });
+    }
+
+    /// Asks the connected core who it is (/health): name, version, account state, for the Server page.
+    /// An unreachable server records an explicit marker so the page can say so instead of loading forever.
+    pub fn load_server_health(&mut self) {
+        net::get(&self.handle, "/health", |s: &mut State, r: Result<serde_json::Value, String>, _| {
+            s.server_health = Some(r.unwrap_or_else(|_| serde_json::json!({ "unreachable": true })));
         });
     }
 
@@ -951,6 +961,7 @@ impl State {
         if let Some(i) = d.home() { self.load_home(i); }
         if d == Dest::Library || d == Dest::Home { self.load_library(); self.load_owned(); }
         if d == Dest::Settings { self.load_matching(); self.load_playlists(); self.load_settings_keys(); }
+        if d == Dest::Server { self.load_server_health(); self.load_playlists(); self.load_settings_keys(); }
         let y = self.page_scroll[self.filter_slot()];
         tx.scroll_to_y("page", y);
     }
@@ -1092,7 +1103,7 @@ impl State {
             }
             Dest::Library | Dest::Home => self.watching.iter().find_map(|w| w.art.clone().or_else(|| pick(&w.card)))
                 .or_else(|| self.library.as_ref().and_then(|l| l.watchlist.iter().chain(&l.owned).find_map(pick))),
-            Dest::Live | Dest::Sports | Dest::Settings => None,
+            Dest::Live | Dest::Sports | Dest::Server | Dest::Settings => None,
         }
     }
 
@@ -2476,7 +2487,7 @@ pub fn start() {
         pl_name: TextEdit::new(""), pl_url: TextEdit::new(""), pl_user: TextEdit::new(""),
         pl_pass: TextEdit::new("").secure(), pl_mac: TextEdit::new(""),
         tmdb_key_edit: TextEdit::new("").secure(), tmdb_hint: None,
-        omdb_key_edit: TextEdit::new("").secure(), omdb_hint: None,
+        omdb_key_edit: TextEdit::new("").secure(), omdb_hint: None, server_health: None,
         server_addr_edit: TextEdit::new(""), server_secret_edit: TextEdit::new("").secure(),
         account_note: None, enrolled_cache: None,
         searched: String::new(),
