@@ -846,10 +846,10 @@ fn sidebar(s: &State, h: f32) -> El {
             let mut bottom = row().w_full().gap(8.0).items_center().child(server_row(s));
             #[cfg(engine)]
             if net::embedded() {
-                bottom = bottom.child(el().key("nav-devices").size(SERVER_H, SERVER_H).radius(14.0).center()
+                bottom = bottom.child(el().key("nav-devices").size(44.0, 44.0).radius(14.0).center()
                     .fill(white(0.08)).hover_fill(white(0.16)).cursor(Cursor::Pointer).help("Devices")
                     .focusable(true).press_on_return().tv().on_press(|s: &mut State| crate::devices::show(s, None))
-                    .child(icon(&icons::TV, 22.0).color(white(0.85))));
+                    .child(icon(&icons::TV, 20.0).color(white(0.85))));
             }
             bottom
         })
@@ -1215,7 +1215,8 @@ fn server_labels(state: &ServerState) -> (&str, String) {
         ServerState::Offline => ("No server", "Everything runs on this PC".into()),
         ServerState::Connected(server) => (&server.name, match server.library {
             Some((0, 0)) => "Empty library".into(),
-            Some((films, shows)) => format!("{films} film{} · {shows} show{}", if films == 1 { "" } else { "s" }, if shows == 1 { "" } else { "s" }),
+            Some((films, shows)) => if films > 0 && shows > 0 { format!("{films}+{shows} titles") }
+                else { format!("{films} film{} · {shows} show{}", if films == 1 { "" } else { "s" }, if shows == 1 { "" } else { "s" }) },
             None => "Connected".into(),
         }),
     }
@@ -1279,11 +1280,11 @@ fn server_row(s: &State) -> El {
     // The full device name ("jaskTV server on DESKTOP") truncates in the footer; the host is the useful part.
     let name = name.strip_prefix("jaskTV server on ").or_else(|| name.strip_prefix("jaskTV on ")).unwrap_or(&name).to_string();
     let dot = if matches!(s.server, ServerState::Connected(_)) { c(0x7BD88F) } else { c(0x8A8A8A) };
-    row().key("server").grow(1.0).min_w(0.0).h(SERVER_H).radius(14.0).px(8.0).gap(12.0).items_center().hover_fill(white(0.08))
+    row().key("server").grow(1.0).min_w(0.0).h(SERVER_H).radius(14.0).px(6.0).gap(8.0).items_center().hover_fill(white(0.08))
         .on_hover_change(|s: &mut State, over, _| s.server_hover = over)
-        .child(el().size(34.0, 34.0)
-            .child(el().size(34.0, 34.0).radius(10.0).center().fill(white(0.08)).child(icon(&icons::SERVER, 18.0).color(c(0xD0D0D0))))
-            .child(el().absolute(26.0, 26.0).size(11.0, 11.0).radius(5.5).fill(c(0x151517)).center().child(el().size(7.0, 7.0).radius(3.5).fill(dot))))
+        .child(el().size(28.0, 28.0)
+            .child(el().size(28.0, 28.0).radius(9.0).center().fill(white(0.08)).child(icon(&icons::SERVER, 15.0).color(c(0xD0D0D0))))
+            .child(el().absolute(20.0, 20.0).size(11.0, 11.0).radius(5.5).fill(c(0x151517)).center().child(el().size(7.0, 7.0).radius(3.5).fill(dot))))
         .child(col().grow(1.0).shrink().gap(2.0)
             .child(label(name, 13.0, 500.0, c(0xF0F0F0)).truncate())
             .child(label(sub, 11.0, 400.0, white(0.55)).truncate()))
