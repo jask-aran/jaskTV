@@ -809,7 +809,7 @@ fn sidebar(s: &State, h: f32) -> El {
             .fill(if selected { white(0.17) } else { white(0.0) })
             .hover_fill(if greyed { white(0.0) } else if selected { white(0.17) } else { white(0.08) })
             .cursor(if greyed { Cursor::Default } else { Cursor::Pointer })
-            .help(if greyed { "No media server available" } else { &format!("Ctrl+{}", i + 1) })
+            .help(if greyed { "No media server available".to_string() } else { format!("Ctrl+{}", i + 1) })
             .child(icon(ic, 20.0).color(if greyed { white(0.35) } else if selected { Color::WHITE } else { c(0xB0B0B0) }))
             .child(label(d.label(), 14.0, if selected { 600.0 } else { 500.0 }, if greyed { white(0.4) } else if selected { Color::WHITE } else { c(0xC8C8C8) }));
         if !greyed {
