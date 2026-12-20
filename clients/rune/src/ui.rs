@@ -282,6 +282,7 @@ fn browse(s: &State, w: f32, h: f32) -> El {
         search_page(s, w)
     } else {
         match s.dest {
+            Dest::Home => home_dest_page(s, w, h),
             Dest::Movies | Dest::Shows => {
                 home_page(s, if s.dest == Dest::Shows { 1 } else { 0 }, w, h)
             }
@@ -801,7 +802,7 @@ fn sidebar(s: &State, h: f32) -> El {
         .child(el().h(search_gap));
     for (i, d) in Dest::ALL.iter().copied().enumerate() {
         let selected = d == s.dest && s.searched.is_empty() && s.open.is_empty();
-        let ic = match d { Dest::Movies => &icons::MOVIE, Dest::Shows => &icons::TV, Dest::Live => &icons::LIVE, Dest::Sports => &icons::SPORT, Dest::Library => &icons::LIBRARY, Dest::Settings => &icons::GEAR };
+        let ic = match d { Dest::Home => &icons::HOME, Dest::Movies => &icons::MOVIE, Dest::Shows => &icons::TV, Dest::Live => &icons::LIVE, Dest::Sports => &icons::SPORT, Dest::Library => &icons::LIBRARY, Dest::Settings => &icons::GEAR };
         bar = bar.child(row().key(format!("nav-{i}")).w_full().h(NAV).radius(14.0).px(12.0).gap(12.0).items_center()
             .fill(if selected { white(0.17) } else { white(0.0) }).hover_fill(if selected { white(0.17) } else { white(0.08) })
             .cursor(Cursor::Pointer).help(format!("Ctrl+{}", i + 1))
@@ -865,7 +866,7 @@ fn bars(s: &State, w: f32, root: El) -> El {
         .gradient(white(0.09), white(0.03)).border_gradient(1.0, white(0.38), white(0.12));
     for (i, d) in Dest::ALL.iter().copied().enumerate() {
         let sel = on(d);
-        let ic = match d { Dest::Movies => &icons::MOVIE, Dest::Shows => &icons::TV, Dest::Live => &icons::LIVE, Dest::Sports => &icons::SPORT, Dest::Library => &icons::LIBRARY, Dest::Settings => &icons::GEAR };
+        let ic = match d { Dest::Home => &icons::HOME, Dest::Movies => &icons::MOVIE, Dest::Shows => &icons::TV, Dest::Live => &icons::LIVE, Dest::Sports => &icons::SPORT, Dest::Library => &icons::LIBRARY, Dest::Settings => &icons::GEAR };
         let tab = row().key(format!("nav-{i}")).h(46.0).radius(23.0).gap(8.0).center()
             .fill(if sel { white(0.19) } else { white(0.0) }).hover_fill(if sel { white(0.19) } else { white(0.1) })
             .cursor(Cursor::Pointer).help(d.label())
@@ -1496,7 +1497,9 @@ fn browse_chips(s: &State, i: usize, owned: usize) -> El {
             .unwrap_or_else(|| "All playlists".into());
         r = r.child(dropdown(s, "playlist", label));
     }
-    r
+    // Sticky (transparent, no fill/blur — that band caused lag and read as a stray top element):
+    // the hero scrolls away under it while the controls stay anchored.
+    el().sticky_top(header() + 2.0).w_full().child(r)
 }
 
 /// The hero: the featured title's art across the top, its logo, facts and overview, Details on the right.
@@ -1532,7 +1535,7 @@ fn hero(s: &State, home: &Home, i: usize, w: f32, h: f32) -> El {
             .child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
                 .linear_gradient(std::f32::consts::FRAC_PI_2, [(0.0, black(0.75)), (0.35, black(0.45)), (0.7, black(0.0))]))
             .child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .linear_gradient(std::f32::consts::PI, [(0.0, black(0.35)), (0.2, black(0.0)), (1.0, black(0.0))])))
+                .linear_gradient(std::f32::consts::PI, [(0.0, c(CANVAS)), (0.30, c(CANVAS).alpha(0.0)), (1.0, c(CANVAS).alpha(0.0))])))
         .child(el().pin(Some(page_start()), Some(0.0), Some(0.0), Some(24.0)).tv().on_press(move |s: &mut State, tx: &mut Tx| {
             let card = s.homes[i].as_ref().and_then(|h| h.featured.get(s.hero[i] % h.featured.len().max(1)).cloned());
             if let Some(c) = card { s.open_card(c, tx); }
@@ -1590,37 +1593,63 @@ fn search_page(s: &State, w: f32) -> El {
     page
 }
 
+/// Home: the personal landing — resume, your list, and what your server recently gained.
+/// (Library keeps the full dashboard; Home is the quick-pick surface.)
+fn home_dest_page(s: &State, w: f32, _h: f32) -> El {
+    let mut page = col().w_full().pt(header() + 8.0).pb(48.0).gap(14.0)
+        .child(label("Home", 30.0, 700.0, c(INK)).pl(page_start() + 16.0))
+        .child(label("Pick up where you left off, or choose from your list and library.", 13.5, 400.0, c(DIM)).pl(page_start() + 16.0));
+    let mut any = false;
+    if !s.watching.is_empty() {
+        any = true;
+        page = page.child(section_title("Continue watching").pl(page_start() + 16.0));
+        let cards = s.watching.iter().enumerate().map(|(n, item)| watching_card(s, item, n, "home-continue")).collect();
+        page = page.child(carousel(s, "home-continue".into(), cards));
+    }
+    match &s.library {
+        Some(lib) if !lib.watchlist.is_empty() => {
+            any = true;
+            page = page.child(section_title("Your watchlist").pl(page_start() + 16.0))
+                .child(carousel(s, "home-watchlist".into(), lib.watchlist.iter().enumerate().map(|(n, card)| watchlist_card(s, card, n)).collect()));
+        }
+        _ => {}
+    }
+    let mut recent: Vec<Card> = s.library.as_ref().map(|l| l.owned.clone()).unwrap_or_default();
+    recent.sort_by_key(|c| -c.added);
+    recent.truncate(14);
+    if !recent.is_empty() {
+        any = true;
+        let head = row().w_full().items_center().pl(page_start() + 16.0).pr(16.0)
+            .child(section_title("Recently added to your server").grow(1.0))
+            .child(el().key("home-seeall-library").h(28.0).px(10.0).radius(14.0).center().cursor(Cursor::Pointer)
+                .fill(white(0.08)).hover_fill(white(0.16)).tv()
+                .on_press(|s: &mut State, tx: &mut Tx| s.select(Dest::Library, tx))
+                .child(label("See all", 12.0, 600.0, c(0xD8D8D8))));
+        page = page.child(head);
+        let cards: Vec<El> = recent.iter().enumerate().map(|(n, card)| poster_card(s, card, 158.0, format!("home-recent-{n}"), Some("home-recent"))).collect();
+        page = page.child(col().key("home-recent").w_full().child(carousel(s, "home-recent-c".into(), cards)));
+    }
+    if !any {
+        page = page.child(label("Nothing here yet — browse Movies or Shows to get started.", 14.0, 400.0, c(DIM)).pl(page_start() + 16.0));
+    }
+    let _ = w;
+    page
+}
+
 fn library_page(s: &State, w: f32) -> El {
     let Some(lib) = &s.library else { return message("Loading…") };
     let mut page = col().w_full().pt(header() + 8.0).pb(48.0).gap(14.0);
-    // Wide window, short lists: Continue Watching and Watchlist side by side instead of wasting the right half.
-    let side_by_side = w >= 1100.0 && !s.watching.is_empty() && !lib.watchlist.is_empty()
-        && s.watching.len() <= 6 && lib.watchlist.len() <= 6;
-    if side_by_side {
-        let cont = s.watching.iter().enumerate().map(|(n, item)| watching_card(s, item, n, "continue")).collect();
-        let mut left = col().grow(1.0).shrink().min_w(0.0).gap(12.0)
-            .child(section_title("Continue watching"))
-            .child(carousel(s, "continue".into(), cont));
-        if let Some(note) = &s.watching_note {
-            left = left.child(label(note.clone(), 13.0, 400.0, c(DIM)));
-        }
-        let right = col().grow(1.0).shrink().min_w(0.0).gap(12.0)
-            .child(section_title("Watchlist"))
+    if !s.watching.is_empty() {
+        page = page.child(section_title("Continue watching").pl(page_start() + 16.0));
+        let cards = s.watching.iter().enumerate().map(|(n, item)| watching_card(s, item, n, "continue")).collect();
+        page = page.child(carousel(s, "continue".into(), cards));
+    }
+    if let Some(note) = &s.watching_note {
+        page = page.child(label(note.clone(), 13.0, 400.0, c(DIM)).pl(page_start() + 16.0));
+    }
+    if !lib.watchlist.is_empty() {
+        page = page.child(section_title("Watchlist").pl(page_start() + 16.0))
             .child(carousel(s, "watchlist".into(), lib.watchlist.iter().enumerate().map(|(n, card)| watchlist_card(s, card, n)).collect()));
-        page = page.child(row().w_full().gap(20.0).pl(page_start() + 16.0).pr(16.0).child(left).child(right));
-    } else {
-        if !s.watching.is_empty() {
-            page = page.child(section_title("Continue watching").pl(page_start() + 16.0));
-            let cards = s.watching.iter().enumerate().map(|(n, item)| watching_card(s, item, n, "continue")).collect();
-            page = page.child(carousel(s, "continue".into(), cards));
-        }
-        if let Some(note) = &s.watching_note {
-            page = page.child(label(note.clone(), 13.0, 400.0, c(DIM)).pl(page_start() + 16.0));
-        }
-        if !lib.watchlist.is_empty() {
-            page = page.child(section_title("Watchlist").pl(page_start() + 16.0))
-                .child(carousel(s, "watchlist".into(), lib.watchlist.iter().enumerate().map(|(n, card)| watchlist_card(s, card, n)).collect()));
-        }
     }
     page = page.child(row().gap(16.0).items_center().pl(page_start() + 16.0).pt(10.0).child(section_title("Your library"))
         .child(row().gap(8.0).items_center()

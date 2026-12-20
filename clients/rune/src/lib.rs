@@ -29,11 +29,11 @@ use rune::{App, AppHandle, AppSpec, Image, ImageCache, KeyEvent, Player, TextEdi
 pub use model::*;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Dest { Movies, Shows, Live, Sports, Library, Settings }
+pub enum Dest { Home, Movies, Shows, Live, Sports, Library, Settings }
 
 impl Dest {
-    pub const ALL: [Dest; 5] = [Dest::Movies, Dest::Shows, Dest::Live, Dest::Sports, Dest::Library];
-    pub fn label(self) -> &'static str { match self { Dest::Movies => "Movies", Dest::Shows => "Shows", Dest::Live => "Live TV", Dest::Sports => "Sports", Dest::Library => "Library", Dest::Settings => "Settings" } }
+    pub const ALL: [Dest; 6] = [Dest::Home, Dest::Movies, Dest::Shows, Dest::Live, Dest::Sports, Dest::Library];
+    pub fn label(self) -> &'static str { match self { Dest::Home => "Home", Dest::Movies => "Movies", Dest::Shows => "Shows", Dest::Live => "Live TV", Dest::Sports => "Sports", Dest::Library => "Library", Dest::Settings => "Settings" } }
     /// Destinations that show the Live TV pages (Sports is the guide filtered to sport).
     pub fn is_live_page(self) -> bool { matches!(self, Dest::Live | Dest::Sports) }
     fn home(self) -> Option<usize> { self.home_index() }
@@ -974,7 +974,7 @@ impl State {
         self.searched.clear();
         self.results = None;
         if let Some(i) = d.home() { self.load_home(i); }
-        if d == Dest::Library { self.load_library(); self.load_owned(); }
+        if d == Dest::Library || d == Dest::Home { self.load_library(); self.load_owned(); }
         if d == Dest::Settings { self.load_matching(); self.load_playlists(); self.load_settings_keys(); }
         let y = self.page_scroll[self.filter_slot()];
         tx.scroll_to_y("page", y);
@@ -1115,7 +1115,7 @@ impl State {
                 let h = self.homes[i].as_ref()?;
                 h.featured.get(self.hero[i] % h.featured.len().max(1)).and_then(pick)
             }
-            Dest::Library => self.watching.iter().find_map(|w| w.art.clone().or_else(|| pick(&w.card)))
+            Dest::Library | Dest::Home => self.watching.iter().find_map(|w| w.art.clone().or_else(|| pick(&w.card)))
                 .or_else(|| self.library.as_ref().and_then(|l| l.watchlist.iter().chain(&l.owned).find_map(pick))),
             Dest::Live | Dest::Sports | Dest::Settings => None,
         }
@@ -2385,7 +2385,7 @@ fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     match &ev.key {
         Key::Text(t) if ctrl && t.eq_ignore_ascii_case("f") => { tx.focus("search", true); true }
         Key::Text(t) if ctrl && t == "," => { s.select(Dest::Settings, tx); true }
-        Key::Text(t) if ctrl && ["1", "2", "3", "4", "5"].contains(&t.as_str()) => {
+        Key::Text(t) if ctrl && ["1", "2", "3", "4", "5", "6"].contains(&t.as_str()) => {
             let i: usize = t.parse().unwrap_or(1);
             s.select(Dest::ALL[i - 1], tx);
             true
@@ -2478,7 +2478,7 @@ pub fn start() {
         devices: Default::default(),
         handle,
         live: Default::default(),
-        dest: Dest::Movies,
+        dest: Dest::Home,
         query: TextEdit::new(""),
         account: None, account_at: -10.0, email: TextEdit::new(""), password: TextEdit::new("").secure(),
         sign_in_note: None, signing_in: false, show_sign_in: false,

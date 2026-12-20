@@ -14,6 +14,7 @@ icon!(PHONE, r#"<rect x="7" y="2" width="10" height="20" rx="2" stroke="currentC
 icon!(TABLET, r#"<rect x="4" y="2.5" width="16" height="19" rx="2" stroke="currentColor" stroke-width="1.7" fill="none"/><path d="M11 18.5h2" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>"#);
 icon!(SPORT, r#"<path d="M7 3.5h10V9a5 5 0 0 1-10 0zM7 5H4a1 1 0 0 0-1 1c0 2.2 1.8 4 4 4M17 5h3a1 1 0 0 1 1 1c0 2.2-1.8 4-4 4M12 14v3M8.5 20.5h7M12 17v3.5" stroke="currentColor" stroke-width="1.7" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#);
 icon!(LIBRARY, r#"<path d="M5 4h11a2 2 0 0 1 2 2v14l-7.5-4L3 20V6a2 2 0 0 1 2-2z" stroke="currentColor" stroke-width="1.7" fill="none" stroke-linejoin="round"/><path d="M20 7v13" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>"#);
+icon!(HOME, r#"<path d="M3 10.5L12 3l9 7.5M5 9.5V21h14V9.5M9.5 21v-6h5v6" stroke="currentColor" stroke-width="1.7" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#);
 icon!(SEARCH, r#"<circle cx="10.5" cy="10.5" r="6" stroke="currentColor" stroke-width="1.8" fill="none"/><path d="M15 15l5 5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>"#);
 icon!(PLAY, r#"<path d="M7 4.5v15a1 1 0 0 0 1.5.86l12.5-7.5a1 1 0 0 0 0-1.72L8.5 3.64A1 1 0 0 0 7 4.5z" fill="currentColor"/>"#);
 icon!(LAYERS, r#"<path d="M12 2 1.5 9 12 16 22.5 9 12 2ZM3.3 13 12 18.8 20.7 13l1.8 1.2L12 21.2 1.5 14.2 3.3 13Z" fill="currentColor"/>"#);
