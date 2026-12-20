@@ -1080,8 +1080,8 @@ fn watchlist_card(s: &State, card: &Card, n: usize) -> El {
         }
     }
     let (detail, status) = match &card.activity {
-        Some(a) if a.completed => (a.detail.clone().unwrap_or_default(), if card.show { "Caught up".into() } else { "Watched".into() }),
-        Some(a) => (a.detail.clone().unwrap_or_default(), if a.new_episode { "New episode".into() } else if a.up_next { "Up next".into() } else { a.left.clone().unwrap_or_else(|| "In progress".into()) }),
+        Some(a) if a.completed => (a.detail.clone().filter(|d| !d.is_empty()).or_else(|| card.year.map(|y| y.to_string())).unwrap_or_default(), if card.show { "Caught up".into() } else { "Watched".into() }),
+        Some(a) => (a.detail.clone().filter(|d| !d.is_empty()).or_else(|| card.year.map(|y| y.to_string())).unwrap_or_default(), if a.new_episode { "New episode".into() } else if a.up_next { "Up next".into() } else { a.left.clone().unwrap_or_else(|| "In progress".into()) }),
         None => (card.year.map(|y| y.to_string()).unwrap_or_default(), "Not started".into()),
     };
     let target = card.clone();
@@ -1402,6 +1402,13 @@ fn personal_sections(s: &State, i: usize, page: El) -> El {
     let mut page = page;
     let want_show = i == 1;
     let kind = if want_show { "shows" } else { "movies" };
+    // This type's in-progress / up-next titles first.
+    let cont: Vec<&Watching> = s.watching.iter().filter(|w| w.card.show == want_show).collect();
+    if !cont.is_empty() {
+        let cards: Vec<El> = cont.iter().enumerate().map(|(n, item)| watching_card(s, item, n, &format!("personal-cont-{i}"))).collect();
+        page = page.child(section_title(&format!("Continue watching · {kind}")).pl(page_start() + 16.0).pt(10.0))
+            .child(carousel(s, format!("personal-cont-{i}"), cards));
+    }
     if let Some(lib) = &s.library {
         let mine: Vec<&Card> = lib.watchlist.iter().filter(|c| c.show == want_show).collect();
         if !mine.is_empty() {
@@ -1409,25 +1416,6 @@ fn personal_sections(s: &State, i: usize, page: El) -> El {
             page = page.child(section_title(&format!("Your watchlist · {kind}")).pl(page_start() + 16.0).pt(10.0))
                 .child(carousel(s, format!("home-wl-{i}"), cards));
         }
-    }
-    let mut owned: Vec<Card> = s.owned_cards(i).iter().filter(|c| c.show == want_show).cloned().collect();
-    owned.sort_by_key(|c| -c.added);
-    if !owned.is_empty() {
-        let head = row().w_full().items_center().pl(page_start() + 16.0).pr(16.0).pt(10.0)
-            .child(section_title(&format!("Your {kind}")).grow(1.0))
-            .child(el().key(format!("home-own-seeall-{i}")).h(28.0).px(10.0).radius(14.0).center().cursor(Cursor::Pointer)
-                .fill(white(0.08)).hover_fill(white(0.16)).tv()
-                .on_press(move |s: &mut State, tx: &mut Tx| {
-                    tx.instant();
-                    s.scope[i] = 1;
-                    s.menu = None;
-                    if s.server_media_pending(i) { s.load_library(); }
-                    tx.scroll_to_y("page", 0.0);
-                })
-                .child(label("See all", 12.0, 600.0, c(0xD8D8D8))));
-        let cards: Vec<El> = owned.iter().take(14).enumerate().map(|(n, card)| poster_card(s, card, 138.0, format!("home-own-{i}-{n}"), Some(&format!("home-own-{i}")))).collect();
-        page = page.child(head)
-            .child(col().key(format!("home-own-{i}")).w_full().child(carousel(s, format!("home-own-c{i}"), cards)));
     }
     page
 }
@@ -1688,8 +1676,8 @@ fn home_continue_row(s: &State, w: &Watching, i: usize) -> El {
 /// Home's watchlist row: poster identity on the left, activity underneath the title.
 fn home_watchlist_row(s: &State, card: &Card, n: usize) -> El {
     let (detail, status) = match &card.activity {
-        Some(a) if a.completed => (a.detail.clone().unwrap_or_default(), if card.show { "Caught up".into() } else { "Watched".into() }),
-        Some(a) => (a.detail.clone().unwrap_or_default(), if a.new_episode { "New episode".into() } else if a.up_next { "Up next".into() } else { a.left.clone().unwrap_or_else(|| "In progress".into()) }),
+        Some(a) if a.completed => (a.detail.clone().filter(|d| !d.is_empty()).or_else(|| card.year.map(|y| y.to_string())).unwrap_or_default(), if card.show { "Caught up".into() } else { "Watched".into() }),
+        Some(a) => (a.detail.clone().filter(|d| !d.is_empty()).or_else(|| card.year.map(|y| y.to_string())).unwrap_or_default(), if a.new_episode { "New episode".into() } else if a.up_next { "Up next".into() } else { a.left.clone().unwrap_or_else(|| "In progress".into()) }),
         None => (card.year.map(|y| y.to_string()).unwrap_or_default(), "Not started".into()),
     };
     let target = card.clone();
