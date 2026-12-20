@@ -1410,9 +1410,10 @@ fn home_page(s: &State, i: usize, w: f32, h: f32) -> El {
             .child(browse_chips(s, i, owned).pl(page_start() + 16.0))
             .child(label("Loading your catalogue…", 15.0, 500.0, c(DIM)).pl(page_start() + 16.0));
     };
-    let mut page = col().w_full().pb(48.0).gap(12.0);
-    if !home.featured.is_empty() { page = page.child(hero(s, home, i, w, h)); } else { page = page.child(el().h(72.0)); }
-    page = page.child(browse_chips(s, i, owned).pl(page_start() + 16.0).pb(4.0));
+    // Scope controls first (above the hero, available on the first viewport), then the landing.
+    let mut page = col().w_full().pt(header() + 8.0).pb(48.0).gap(12.0)
+        .child(browse_chips(s, i, owned).pl(page_start() + 16.0));
+    if !home.featured.is_empty() { page = page.child(hero(s, home, i, w, h)); }
     #[cfg(target_os = "android")]
     { page = page.child(keep_watching_shelf(s, i)); }
     for (index, shelf) in home.shelves.iter().enumerate() {
@@ -1565,17 +1566,34 @@ fn search_page(s: &State, w: f32) -> El {
 fn library_page(s: &State, w: f32) -> El {
     let Some(lib) = &s.library else { return message("Loading…") };
     let mut page = col().w_full().pt(header() + 8.0).pb(48.0).gap(14.0);
-    if !s.watching.is_empty() {
-        page = page.child(section_title("Continue watching").pl(page_start() + 16.0));
-        let cards = s.watching.iter().enumerate().map(|(n, item)| watching_card(s, item, n, "continue")).collect();
-        page = page.child(carousel(s, "continue".into(), cards));
-    }
-    if let Some(note) = &s.watching_note {
-        page = page.child(label(note.clone(), 13.0, 400.0, c(DIM)).pl(page_start() + 16.0));
-    }
-    if !lib.watchlist.is_empty() {
-        page = page.child(section_title("Watchlist").pl(page_start() + 16.0))
+    // Wide window, short lists: Continue Watching and Watchlist side by side instead of wasting the right half.
+    let side_by_side = w >= 1100.0 && !s.watching.is_empty() && !lib.watchlist.is_empty()
+        && s.watching.len() <= 6 && lib.watchlist.len() <= 6;
+    if side_by_side {
+        let cont = s.watching.iter().enumerate().map(|(n, item)| watching_card(s, item, n, "continue")).collect();
+        let mut left = col().grow(1.0).shrink().min_w(0.0).gap(12.0)
+            .child(section_title("Continue watching"))
+            .child(carousel(s, "continue".into(), cont));
+        if let Some(note) = &s.watching_note {
+            left = left.child(label(note.clone(), 13.0, 400.0, c(DIM)));
+        }
+        let right = col().grow(1.0).shrink().min_w(0.0).gap(12.0)
+            .child(section_title("Watchlist"))
             .child(carousel(s, "watchlist".into(), lib.watchlist.iter().enumerate().map(|(n, card)| watchlist_card(s, card, n)).collect()));
+        page = page.child(row().w_full().gap(20.0).pl(page_start() + 16.0).pr(16.0).child(left).child(right));
+    } else {
+        if !s.watching.is_empty() {
+            page = page.child(section_title("Continue watching").pl(page_start() + 16.0));
+            let cards = s.watching.iter().enumerate().map(|(n, item)| watching_card(s, item, n, "continue")).collect();
+            page = page.child(carousel(s, "continue".into(), cards));
+        }
+        if let Some(note) = &s.watching_note {
+            page = page.child(label(note.clone(), 13.0, 400.0, c(DIM)).pl(page_start() + 16.0));
+        }
+        if !lib.watchlist.is_empty() {
+            page = page.child(section_title("Watchlist").pl(page_start() + 16.0))
+                .child(carousel(s, "watchlist".into(), lib.watchlist.iter().enumerate().map(|(n, card)| watchlist_card(s, card, n)).collect()));
+        }
     }
     page = page.child(row().gap(16.0).items_center().pl(page_start() + 16.0).pt(10.0).child(section_title("Your library"))
         .child(row().gap(8.0).items_center()
