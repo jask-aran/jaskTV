@@ -1416,7 +1416,7 @@ impl State {
             #[cfg(engine)]
             pause_after_recovery: false,
             shown_until: self.clock + 3.0, scrub: None, hover_at: None, error: None, retry_requested: false, retry_at: 0.0,
-            volume: 1.0, muted: false, fill: false, player_menu: None, stats_open: false, stream: StreamStats::default(), was_shown: true, drawn: None,
+            volume: 1.0, muted: false, fill: self.prefs.fill, player_menu: None, stats_open: false, stream: StreamStats::default(), was_shown: true, drawn: None,
             #[cfg(engine)]
             video: Some(video),
             #[cfg(engine)]

@@ -296,7 +296,7 @@ static void cache_extend_run(CacheIO *c) {
 // Disk-prefetch budget: the RAM packet queues (demand fills) run unthrottled, so the in-memory
 // buffer fills as fast as the source gives; only ahead-of-playback disk fetching is rationed, to
 // 1.2x the stream's measured average bitrate (demuxed bytes per media second over a rolling
-// ~2-minute window, clamped 1-20 MiB/s). The disk runway therefore builds up slowly instead of
+// ~2-minute window, with a 1 MiB/s floor while unknown). The disk runway therefore builds up slowly instead of
 // hammering the connection at whatever speed the provider will give, while playback itself is
 // never budget-starved. Demux thread only (like the cache map), so the bucket needs no lock.
 #define FETCH_BURST_BYTES (4LL << 20)
@@ -318,7 +318,6 @@ static int64_t prefetch_rate(Jp *j) {
     if (dt < 5.0) return 1LL << 20;
     int64_t rate = (int64_t)((double)(now_bytes - j->avg_base_bytes) / dt * 1.2);
     if (rate < (1LL << 20)) rate = 1LL << 20;
-    if (rate > (20LL << 20)) rate = 20LL << 20;
     return rate;
 }
 static int fetch_gate(CacheIO *c, int64_t bytes) {

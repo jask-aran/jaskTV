@@ -3584,6 +3584,8 @@ fn player(s: &State, p: &Play, w: f32, h: f32) -> El {
             .on_press(|s: &mut State| {
                 if let Some(p) = &mut s.play {
                     p.fill = !p.fill;
+                    s.prefs.fill = p.fill;
+                    s.prefs.save();
                 }
             }),
     );
