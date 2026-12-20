@@ -366,8 +366,30 @@ async function resetPassword(request: Request, env: Env): Promise<Response> {
 }
 
 /** Emails the reset link (Resend when configured). Without mail set up, non-production logs the link for local testing. */
-/** Sends one email (Resend when configured; non-production logs the whole text for local testing). */
+/** The From address for mail: MAIL_FROM with any display name stripped (Nightmail wants the bare address). */
+function mailFrom(env: Env): string {
+  const raw = (env.MAIL_FROM || "").trim();
+  return raw.match(/<([^>]+)>/)?.[1] ?? (raw || "hello@jaskaran-singhs-op.nightmail.email");
+}
+
+/** Sends one email (Nightmail when configured, else Resend; non-production logs the whole text for local testing). */
 async function sendMail(env: Env, to: string, subject: string, text: string) {
+  if (env.NIGHTMAIL_API_KEY) {
+    const send = (from: string) => fetch("https://nightmail.dev/v1/emails/send", {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${env.NIGHTMAIL_API_KEY}`, "Idempotency-Key": crypto.randomUUID() },
+      body: JSON.stringify({ from, to, subject, text }),
+    });
+    let r = await send(mailFrom(env));
+    if (r.status === 409) {
+      // Our own domain verified since the built-in sender was configured: retry from its address.
+      const body = await r.clone().json().catch(() => null) as any;
+      const suggested = body?.error?.details?.[0]?.suggestedFrom;
+      if (typeof suggested === "string" && suggested) r = await send(suggested);
+    }
+    if (!r.ok) console.error("mail failed", subject, r.status, await r.text().catch(() => ""));
+    return;
+  }
   if (env.RESEND_API_KEY) {
     const r = await fetch("https://api.resend.com/emails", {
       method: "POST",

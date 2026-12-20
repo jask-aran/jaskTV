@@ -17,6 +17,8 @@ export interface Env {
   ADMIN_TOKEN?: string;
   /** Resend API key for password-reset mail; unset: no mail is sent (see ENVIRONMENT fallback in index.ts). */
   RESEND_API_KEY?: string;
+  /** Nightmail API key (preferred mailer when set; see sendMail in index.ts). */
+  NIGHTMAIL_API_KEY?: string;
   MAIL_FROM?: string;
   /** SHA-256 fingerprints of the app's signing certificates, comma-separated (for Android app links). */
   ANDROID_CERTS?: string;
