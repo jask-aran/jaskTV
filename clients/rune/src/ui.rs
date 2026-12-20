@@ -689,9 +689,12 @@ fn keep_watching_shelf(s: &State, i: usize) -> El {
 fn watching_card(s: &State, w: &Watching, n: usize, line: &str) -> El {
     const W: f32 = 240.0;
     let h = W * 9.0 / 16.0;
-    let status = if w.new_episode { Some("New episode".to_string()) } else if w.up_next { Some("Up next".to_string()) } else { w.left.clone() };
+    // Finished the last episode? Core's row then points at the next unfinished one (up_next/new_episode):
+    // say so on the still (badge + play button), identify that episode in the detail line, and keep the
+    // status line for how far into it you are ("Not started", or the time left if it's partly watched).
+    let status = if w.up_next || w.new_episode { Some(w.left.clone().unwrap_or_else(|| "Not started".into())) } else { w.left.clone() };
     let detail = [w.detail.clone(), w.episode_name.clone()].into_iter().flatten().collect::<Vec<_>>().join(" · ");
-    // Episode-grained row, episode-grained art: core's watching `art` is the resume episode's still
+    // Episode-grained row, episode-grained art: core's watching `art` is the resume/next episode's still
     // (falling back to the show backdrop, then poster; a film's art is its backdrop). w500 suits both.
     let mut img = art(s, w.art.as_deref().or(w.card.backdrop.as_deref()).or(w.card.poster.as_deref()), "w500",
         el().w(W).h(h).radius(10.0).clip_rounded(10.0).fill(c(0x26231F)));
@@ -699,6 +702,12 @@ fn watching_card(s: &State, w: &Watching, n: usize, line: &str) -> El {
         img = img.child(el().pin(Some(0.0), None, Some(0.0), Some(0.0)).h(4.0).fill(white(0.24))
             .child(el().h_full().w(W * (w.progress as f32).clamp(0.0, 1.0)).fill(Color::WHITE)));
     }
+    if w.up_next || w.new_episode {
+        let badge = if w.new_episode { "New episode" } else { "Up next" };
+        img = img.child(el().pin(Some(8.0), Some(8.0), None, None).h(20.0).px(8.0).radius(10.0).center().fill(white(0.92))
+            .child(label(badge, 10.0, 700.0, Color::BLACK)));
+    }
+    let play_item = w.play.as_ref().map(|play| { let mut play = play.clone(); stamp_identity(&mut play, &w.card, w.season.zip(w.episode)); play });
     let item = w.clone();
     let open = col().key(format!("watching-{n}")).w(W).gap(3.0).cursor(Cursor::Pointer)
         .on_hover_change(hover(&w.card)).tv_follow(&w.card, Some(line), &format!("watching-{n}"))
@@ -713,6 +722,15 @@ fn watching_card(s: &State, w: &Watching, n: usize, line: &str) -> El {
         .child(label(detail, 12.0, 400.0, c(DIM)).truncate().h(17.0))
         .child(label(status.unwrap_or_default(), 11.0, 500.0, c(0xDADADA)).truncate().h(16.0));
     let mut card = el().w(W).child(open);
+    if let Some(play) = play_item {
+        // Sibling overlay (like the remove ✕ below), pinned over the still's bottom-right corner:
+        // plays the resume/next episode directly instead of opening the title page.
+        card = card.child(el().key(format!("watching-play-{n}")).pin(None, Some(h - 44.0), None, Some(8.0))
+            .size(36.0, 36.0).radius(18.0).center().fill(black(0.55)).hover_fill(black(0.8)).cursor(Cursor::Pointer)
+            .help(if w.up_next { "Play next episode" } else { "Resume" }).focusable(true).press_on_return().tv()
+            .on_press(move |s: &mut State| s.play(play.clone(), play.next.clone()))
+            .child(icon(&icons::PLAY, 16.0).color(Color::WHITE)));
+    }
     if !w.identity.is_empty() {
         let target = w.clone();
         card = card.child(el().key(format!("remove-watching-{n}")).pin(None, Some(7.0), Some(7.0), None)
@@ -783,7 +801,7 @@ fn keep_watching_row(s: &State, w: &Watching, i: usize) -> El {
     let thumb = art(s, w.art.as_deref().or(w.card.poster.as_deref()), "w300", el().w(72.0).h(41.0).radius(7.0).clip_rounded(7.0).fill(c(0x26231F)))
         .child(el().pin(Some(0.0), None, Some(0.0), Some(0.0)).h(3.0).fill(black(0.45))
             .child(el().h_full().w(72.0 * (w.progress as f32).clamp(0.0, 1.0)).fill(Color::WHITE)));
-    let detail = [w.up_next.then(|| "Up next".to_string()), w.detail.clone(), w.left.clone()].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+    let detail = [w.up_next.then(|| "Up next".to_string()), w.detail.clone(), w.episode_name.clone(), w.left.clone()].into_iter().flatten().collect::<Vec<_>>().join(" · ");
     let item = w.clone();
     let open = row().key(format!("kw-{i}")).grow(1.0).shrink().h(WATCH_H).radius(12.0).px(8.0).gap(10.0).items_center().hover_fill(white(0.08)).cursor(Cursor::Pointer)
         .on_hover_change(hover(&w.card)).tv_follow(&w.card, None, "")
