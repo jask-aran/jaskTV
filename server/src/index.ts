@@ -8,7 +8,7 @@ export { Account };
  * jaskTV account API (v1). Sign-in is optional in the app; once signed in, a device syncs its playlists and
  * preferences (encrypted on the device) through its account's Durable Object.
  *
- *   POST   /v1/auth/register { email, loginKey, device } → { token, deviceId, user }   (invited emails only)
+ *   POST   /v1/auth/register { email, loginKey, device } → { token, deviceId, user }
  *   POST   /v1/auth/login    { email, loginKey, device } → { token, deviceId, user }
  *   POST   /v1/auth/reset-request { email } → { ok } (always; a one-time link is emailed only if the account has a password)
  *   POST   /v1/auth/reset    { token, loginKey } → { ok } (spends the link; every session is signed out)
@@ -22,7 +22,7 @@ export { Account };
  *   DELETE /v1/devices/:id
  *   DELETE /v1/account
  *   GET    /admin            operator panel (token kept in the browser; see ADMIN_TOKEN)
- *   /v1/admin/*              operator API (ADMIN_TOKEN Bearer): users lookup, invites, sign-out-everywhere, delete
+ *   /v1/admin/*              operator API (ADMIN_TOKEN Bearer): users lookup, sign-out-everywhere, delete, reset-link
  *   GET    /v1/live          WebSocket: { t: "changed", rev } (v1 items); v2: { t: "records" } pushes, { t: "put" } writes, presence
  *   GET    /v2/records?since=N&limit=M → { seq, records, more, now }
  *   POST   /v2/records       { records: [{ id, stamp, data }] } → { seq, accepted, stale, rejected, now }
@@ -189,15 +189,9 @@ async function signIn(request: Request, env: Env): Promise<Response> {
   let user = await db.prepare("SELECT id, email, name FROM users WHERE google_sub = ?").bind(identity.sub)
     .first<{ id: string; email: string; name: string | null }>();
   if (!user) {
-    // Invite only: the email must be invited before its first sign-in.
-    const invite = await db.prepare("SELECT email, used_by FROM invites WHERE email = ?").bind(email).first<{ used_by: string | null }>();
-    if (!invite) throw new HttpError(403, "not_invited", "This Google account hasn't been invited to jaskTV yet");
     const id = crypto.randomUUID();
-    await db.batch([
-      db.prepare("INSERT INTO users (id, google_sub, email, name, created_at) VALUES (?, ?, ?, ?, ?)")
-        .bind(id, identity.sub, email, identity.name ?? null, Date.now()),
-      db.prepare("UPDATE invites SET used_by = ? WHERE email = ?").bind(id, email),
-    ]);
+    await db.prepare("INSERT INTO users (id, google_sub, email, name, created_at) VALUES (?, ?, ?, ?, ?)")
+      .bind(id, identity.sub, email, identity.name ?? null, Date.now()).run();
     user = { id, email, name: identity.name ?? null };
   }
   const name = typeof body.device?.name === "string" && body.device.name.trim() ? body.device.name.trim() : "Device";
@@ -235,14 +229,10 @@ async function register(request: Request, env: Env): Promise<Response> {
   const db = env.DB;
   const existing = await db.prepare("SELECT id FROM users WHERE email = ?").bind(email).first();
   if (existing) throw new HttpError(409, "exists", "There's already an account for this email: sign in instead");
-  const invite = await db.prepare("SELECT used_by FROM invites WHERE email = ?").bind(email).first();
-  if (!invite) throw new HttpError(403, "not_invited", "This email hasn't been invited to jaskTV yet");
   const { hash, salt } = await hashLoginKey(loginKey);
   const id = crypto.randomUUID();
-  await db.batch([
-    db.prepare("INSERT INTO users (id, email, created_at, password_hash, password_salt) VALUES (?, ?, ?, ?, ?)").bind(id, email, Date.now(), hash, salt),
-    db.prepare("UPDATE invites SET used_by = ? WHERE email = ?").bind(id, email),
-  ]);
+  await db.prepare("INSERT INTO users (id, email, created_at, password_hash, password_salt) VALUES (?, ?, ?, ?, ?)")
+    .bind(id, email, Date.now(), hash, salt).run();
   return session(env, { id, email }, device);
 }
 
@@ -286,9 +276,7 @@ async function signupRequest(request: Request, env: Env): Promise<Response> {
   if (!EMAIL.test(email)) throw new HttpError(400, "bad_email", "That doesn't look like an email address");
   const db = env.DB;
   const existing = await db.prepare("SELECT id FROM users WHERE email = ?").bind(email).first();
-  const invite = env.SIGNUP_OPEN === "1" ? { used_by: null as string | null }
-    : await db.prepare("SELECT used_by FROM invites WHERE email = ?").bind(email).first<{ used_by: string | null }>();
-  if (existing || !invite || invite.used_by) {
+  if (existing) {
     await hashLoginKey(randomToken(16)); // Same time as a real issue.
     return json({ ok: true });
   }
@@ -326,17 +314,12 @@ async function signup(request: Request, env: Env): Promise<Response> {
   }
   const existing = await db.prepare("SELECT id FROM users WHERE email = ?").bind(email).first();
   if (existing) throw new HttpError(409, "exists", "There's already an account for this email: sign in instead");
-  if (env.SIGNUP_OPEN !== "1") {
-    const invite = await db.prepare("SELECT used_by FROM invites WHERE email = ?").bind(email).first<{ used_by: string | null }>();
-    if (!invite || invite.used_by) throw new HttpError(403, "not_invited", "This email hasn't been invited to jaskTV yet");
-  }
   const { hash, salt } = await hashLoginKey(body.loginKey);
   const id = crypto.randomUUID();
   const batch = [
     db.prepare("INSERT INTO users (id, email, created_at, password_hash, password_salt) VALUES (?, ?, ?, ?, ?)").bind(id, email, Date.now(), hash, salt),
     db.prepare("DELETE FROM signup_tokens WHERE email = ?").bind(email),
   ];
-  if (env.SIGNUP_OPEN !== "1") batch.push(db.prepare("UPDATE invites SET used_by = ? WHERE email = ?").bind(id, email));
   await db.batch(batch);
   return session(env, { id, email }, body.device);
 }
@@ -464,10 +447,7 @@ async function deleteAccountEverywhere(env: Env, userId: string) {
     await env.BLOBS.delete(listed.objects.map((o) => o.key));
   }
   await env.ACCOUNT.getByName(userId).wipe();
-  await env.DB.batch([
-    env.DB.prepare("DELETE FROM users WHERE id = ?").bind(userId),
-    env.DB.prepare("UPDATE invites SET used_by = NULL WHERE used_by = ?").bind(userId),
-  ]);
+  await env.DB.prepare("DELETE FROM users WHERE id = ?").bind(userId).run();
 }
 
 // ---- Admin panel + API (operator only: ADMIN_TOKEN secret, never a user session) ----
@@ -495,8 +475,7 @@ async function adminApi(request: Request, env: Env, path: string): Promise<Respo
     const row = await env.DB.prepare("SELECT id, email, name, created_at, google_sub, password_hash, failed_logins, locked_until FROM users WHERE id = ?").bind(userMatch[1]).first<any>();
     if (!row) throw new HttpError(404, "not_found", "No such user");
     const info = await env.ACCOUNT.getByName(userMatch[1]).adminInfo() as { devices: unknown; vaultPresent: boolean; rev: number; seq: number; records: number; items: number; sessions: number };
-    const invite = await env.DB.prepare("SELECT email, used_by, created_at FROM invites WHERE email = ?").bind(row.email).first<any>().catch(() => null);
-    return json({ user: adminUser(row), devices: info.devices, vaultPresent: info.vaultPresent, rev: info.rev, seq: info.seq, records: info.records, items: info.items, sessions: info.sessions, invite: invite ?? null });
+    return json({ user: adminUser(row), devices: info.devices, vaultPresent: info.vaultPresent, rev: info.rev, seq: info.seq, records: info.records, items: info.items, sessions: info.sessions });
   }
   if (method === "POST" && revokeMatch) {
     await env.ACCOUNT.getByName(revokeMatch[1]).revokeSessions();
@@ -522,28 +501,6 @@ async function adminApi(request: Request, env: Env, path: string): Promise<Respo
     const row = await env.DB.prepare("SELECT id FROM users WHERE id = ?").bind(userMatch[1]).first();
     if (!row) throw new HttpError(404, "not_found", "No such user");
     await deleteAccountEverywhere(env, userMatch[1]);
-    return json({ ok: true });
-  }
-  if (path === "/v1/admin/invites" && method === "GET") {
-    const rows = await env.DB.prepare("SELECT email, used_by, created_at FROM invites ORDER BY created_at DESC LIMIT 200").all();
-    return json({ invites: rows.results });
-  }
-  if (path === "/v1/admin/invites" && method === "POST") {
-    const body = await readJson<{ email?: unknown }>(request, 8 * 1024);
-    const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
-    if (!EMAIL.test(email)) throw new HttpError(400, "bad_email", "That doesn't look like an email address");
-    const existing = await env.DB.prepare("SELECT used_by FROM invites WHERE email = ?").bind(email).first<{ used_by: string | null }>();
-    if (existing) return json({ ok: true, created: false, used: existing.used_by !== null });
-    await env.DB.prepare("INSERT INTO invites (email, created_at) VALUES (?, ?)").bind(email, Date.now()).run();
-    return json({ ok: true, created: true });
-  }
-  const inviteMatch = /^\/v1\/admin\/invites\/(.+)$/.exec(path);
-  if (method === "DELETE" && inviteMatch) {
-    const email = decodeURIComponent(inviteMatch[1]).toLowerCase();
-    const existing = await env.DB.prepare("SELECT used_by FROM invites WHERE email = ?").bind(email).first<{ used_by: string | null }>();
-    if (!existing) throw new HttpError(404, "not_found", "No such invite");
-    if (existing.used_by) throw new HttpError(409, "used", "That invite has been used");
-    await env.DB.prepare("DELETE FROM invites WHERE email = ?").bind(email).run();
     return json({ ok: true });
   }
   throw new HttpError(404, "not_found", "No such admin endpoint");
@@ -576,7 +533,6 @@ function adminPage(): Response {
     + "<div id=main hidden>"
     + "<h2>Users</h2><div class=card><div class=row><input id=q placeholder='Search email' style='flex:1'><button id=search>Search</button></div><div id=users></div></div>"
     + "<div id=detail></div>"
-    + "<h2>Invites</h2><div class=card><div class=row><input id=inv placeholder='email to invite' style='flex:1'><button id=addInv>Invite</button></div><div id=invites></div></div>"
     + "</div>"
     + "<script>"
     + "const $=(id)=>document.getElementById(id);"
@@ -587,12 +543,10 @@ function adminPage(): Response {
     + "function fail(e){$('msg').textContent=e.status===503?'Admin is not configured on this server (set the ADMIN_TOKEN secret).':(e.message||'Request failed.');}"
     + "async function loadUsers(){try{const q=$('q').value.trim();const d=await api('/v1/admin/users'+(q?'?q='+encodeURIComponent(q):''));$('msg').textContent='';$('users').innerHTML=d.users.length?'<div class=sub style=\"margin:8px 0\">Click a user for controls.</div><table><tr><th>Email</th><th>Name</th><th>Created</th><th>Sign-in</th><th>Failed</th></tr>'+d.users.map(u=>'<tr data-id=\"'+u.id+'\"><td>'+esc(u.email)+'</td><td>'+esc(u.name||'')+'</td><td>'+esc(fmt(u.createdAt))+'</td><td>'+esc([u.google?'Google':null,u.password?'Password':null].filter(Boolean).join(' + ')||'—')+'</td><td>'+esc(u.failedLogins)+(u.lockedUntil>Date.now()?' (locked)':'')+'</td></tr>').join('')+'</table>':'<div class=sub>No users found.</div>';document.querySelectorAll('#users tr[data-id]').forEach(tr=>tr.onclick=()=>openUser(tr.dataset.id));}catch(e){fail(e);}}"
     + "async function openUser(id){try{const d=await api('/v1/admin/users/'+id);const u=d.user;let h='<h2>User</h2><div class=card><div>'+esc(u.email)+(u.name?' ('+esc(u.name)+')':'')+'</div><div class=sub>Created '+esc(fmt(u.createdAt))+' · Vault '+(d.vaultPresent?'present':'absent')+' · Rev '+esc(d.rev)+' · '+esc(d.records)+' records · '+esc(d.items)+' items · '+esc(d.sessions)+' sessions</div>';h+='<table><tr><th>Device</th><th>Kind</th><th>Last seen</th></tr>'+d.devices.map(x=>'<tr><td>'+esc(x.name)+'</td><td>'+esc(x.kind)+'</td><td>'+esc(fmt(x.lastSeen))+'</td></tr>').join('')+'</table>';h+='<div class=row style=\"margin-top:12px\"><button class=ghost id=resetLink>Email password reset link</button><button class=ghost id=revokeAll>Sign out everywhere</button><button class=\"ghost danger\" id=delUser>Delete account</button></div></div>';$('detail').innerHTML=h;$('resetLink').onclick=async()=>{try{const r=await api('/v1/admin/users/'+id+'/reset-link',{method:'POST'});$('msg').textContent=r.sent?'Reset link emailed.':'A reset link was sent within the last minute.';}catch(e){fail(e);}};$('revokeAll').onclick=async()=>{try{await api('/v1/admin/users/'+id+'/signout',{method:'POST'});$('msg').textContent='Signed out everywhere.';}catch(e){fail(e);}};$('delUser').onclick=async()=>{if(!confirm('Delete this account and everything it holds?'))return;try{await api('/v1/admin/users/'+id,{method:'DELETE'});$('detail').innerHTML='';loadUsers();}catch(e){fail(e);}};}catch(e){fail(e);}}"
-    + "async function loadInvites(){try{const d=await api('/v1/admin/invites');$('invites').innerHTML=d.invites.length?'<table><tr><th>Email</th><th>Created</th><th>Used</th><th></th></tr>'+d.invites.map(i=>'<tr><td>'+esc(i.email)+'</td><td>'+esc(fmt(i.created_at))+'</td><td>'+(i.used_by?'used':'unused')+'</td><td>'+(i.used_by?'':'<button class=\"ghost danger\" data-email=\"'+esc(i.email)+'\">Remove</button>')+'</td></tr>').join('')+'</table>':'<div class=sub>No invites yet.</div>';document.querySelectorAll('#invites button[data-email]').forEach(b=>b.onclick=async()=>{try{await api('/v1/admin/invites/'+encodeURIComponent(b.dataset.email),{method:'DELETE'});loadInvites();}catch(e){fail(e);}});}catch(e){fail(e);}}"
-    + "$('saveTok').onclick=()=>{localStorage.setItem('jasktv-admin-token',$('tok').value.trim());$('main').hidden=false;loadUsers();loadInvites();};"
+    + "$('saveTok').onclick=()=>{localStorage.setItem('jasktv-admin-token',$('tok').value.trim());$('main').hidden=false;loadUsers();};"
     + "$('search').onclick=loadUsers;"
     + "$('q').addEventListener('keydown',(e)=>{if(e.key==='Enter')loadUsers();});"
-    + "$('addInv').onclick=async()=>{try{const e=$('inv').value.trim().toLowerCase();await api('/v1/admin/invites',{method:'POST',headers:{'content-type':'application/json',authorization:'Bearer '+tok()},body:JSON.stringify({email:e})});$('inv').value='';loadInvites();}catch(err){fail(err);}};"
-    + "if(tok()){$('tok').value=tok();$('main').hidden=false;loadUsers();loadInvites();}"
+    + "if(tok()){$('tok').value=tok();$('main').hidden=false;loadUsers();}"
     + "</script>";
   return new Response(html, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } });
 }

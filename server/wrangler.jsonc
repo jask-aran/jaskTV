@@ -18,7 +18,7 @@
   // Admin (/admin): set a long random token with `wrangler secret put ADMIN_TOKEN` — unset disables it entirely.
   // A custom domain (e.g. jasktv-admin.jask-aran.com) is attached to this Worker in the dashboard once the
   // zone is on this account; it is not declared here so deploys don't fail before the zone exists.
-  "vars": { "GOOGLE_CLIENT_IDS": "", "ENVIRONMENT": "local", "RESEND_API_KEY": "", "MAIL_FROM": "", "SIGNUP_OPEN": "" },
+  "vars": { "GOOGLE_CLIENT_IDS": "", "ENVIRONMENT": "local", "RESEND_API_KEY": "", "MAIL_FROM": "" },
   "env": {
     "staging": {
       "name": "jasktv-account-staging",
@@ -29,7 +29,7 @@
       ],
       "durable_objects": { "bindings": [{ "name": "ACCOUNT", "class_name": "Account" }] },
       "r2_buckets": [{ "binding": "BLOBS", "bucket_name": "jasktv-blobs-staging" }],
-      "vars": { "GOOGLE_CLIENT_IDS": "", "ENVIRONMENT": "staging", "RESEND_API_KEY": "", "MAIL_FROM": "", "SIGNUP_OPEN": "", "ANDROID_CERTS": "0D:3D:1A:0C:5E:87:2E:63:AD:2B:FA:42:74:8B:9D:78:2E:9A:A5:28:D0:A2:42:AF:F5:20:64:52:12:47:C4:F4,8D:4E:6B:8B:7D:C3:A1:1F:84:38:3F:7A:2D:06:82:D6:44:64:51:42:F2:3F:6E:F9:A6:41:52:82:05:19:86:83" }
+      "vars": { "GOOGLE_CLIENT_IDS": "", "ENVIRONMENT": "staging", "RESEND_API_KEY": "", "MAIL_FROM": "", "ANDROID_CERTS": "0D:3D:1A:0C:5E:87:2E:63:AD:2B:FA:42:74:8B:9D:78:2E:9A:A5:28:D0:A2:42:AF:F5:20:64:52:12:47:C4:F4,8D:4E:6B:8B:7D:C3:A1:1F:84:38:3F:7A:2D:06:82:D6:44:64:51:42:F2:3F:6E:F9:A6:41:52:82:05:19:86:83" }
     }
   }
 }

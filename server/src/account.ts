@@ -15,8 +15,6 @@ export interface Env {
   DEV_AUTH?: string;
   /** Operator token for the /admin panel + /v1/admin APIs (set as a Worker secret; unset disables admin). */
   ADMIN_TOKEN?: string;
-  /** "1" opens sign-up to any verified email; unset/empty keeps the invite gate. */
-  SIGNUP_OPEN?: string;
   /** Resend API key for password-reset mail; unset: no mail is sent (see ENVIRONMENT fallback in index.ts). */
   RESEND_API_KEY?: string;
   MAIL_FROM?: string;
