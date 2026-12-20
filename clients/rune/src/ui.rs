@@ -1698,10 +1698,10 @@ fn home_banner(s: &State, w: &Watching, banner_h: f32) -> El {
     let status = if w.new_episode { "New episode".to_string() }
         else if w.up_next { "Up next".to_string() }
         else { w.left.clone().unwrap_or_default() };
-    let facts = [detail, status,
-        w.card.rating.filter(|r| *r > 0.0).map(|r| format!("★ {r:.1}")),
-        w.card.year.map(|y| y.to_string())]
-        .into_iter().flatten().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" · ");
+    let mut facts_v = vec![detail, status];
+    if let Some(r) = w.card.rating.filter(|r| *r > 0.0) { facts_v.push(format!("★ {r:.1}")); }
+    if let Some(y) = w.card.year { facts_v.push(y.to_string()); }
+    let facts = facts_v.into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" · ");
     let mut banner = el().key("home-banner").w_full().h(banner_h).radius(20.0).clip_rounded(20.0).fill(c(0x26231F));
     banner = banner.child(art(s, w.art.as_deref().or(w.card.backdrop.as_deref()).or(w.card.poster.as_deref()), "w1280",
         el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))));
