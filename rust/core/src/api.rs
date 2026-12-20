@@ -554,7 +554,7 @@ impl Api {
                     (200, json!({ "watching": watching, "owned": cards, "watchlist": self.watchlist(core, &ix, &activity) }))
                 }
             }
-            ["search"] => (200, search(&ix, query.get("q").map(String::as_str).unwrap_or(""))),
+            ["search"] => (200, search(core, &ix, query.get("q").map(String::as_str).unwrap_or(""))),
             ["title", kind @ ("movie" | "show"), id] => match id.parse::<i64>() {
                 Ok(id) => (200, self.title(core, &ix, *kind == "show", id, policy)),
                 Err(_) => (400, json!({ "error": "bad id" })),
@@ -1514,7 +1514,7 @@ impl Api {
         let shows = matches!(query.get("kind").map(String::as_str), Some("shows") | Some("show"));
         let owned_list = owned(core);
         let merged = merged_catalogue(ix, shows, &owned_list, query.get("playlist").map(String::as_str));
-        let limit = query.get("limit").and_then(|v| v.parse::<usize>().ok()).unwrap_or(200).clamp(1, 1000);
+        let limit = query.get("limit").and_then(|v| v.parse::<usize>().ok()).unwrap_or(200).clamp(1, 100_000);
         let offset = query.get("offset").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
         browse_page(merged,
             query.get("scope").map(String::as_str).unwrap_or("all"),
@@ -2123,19 +2123,20 @@ fn own_playing(o: &Owned, f: &Value) -> Value {
 
 // ---- search, details -------------------------------------------------------------------------------------------
 
-fn search(ix: &Index, q: &str) -> Value {
+/// Search over the merged catalogue (both kinds), so server-only titles are found too and a title
+/// present in both sources is one hit, not two. Capped per kind as before.
+fn search(core: &Core, ix: &Index, q: &str) -> Value {
     let q = q.trim().to_lowercase();
     if q.is_empty() { return json!([]); }
+    let owned_list = owned(core);
     let mut hits: Vec<Value> = Vec::new();
-    let mut take = |order: &Vec<i64>, map: &HashMap<i64, Info>, show: bool| {
+    for shows in [false, true] {
+        let merged = merged_catalogue(ix, shows, &owned_list, None);
         let mut n = 0;
-        for id in order {
-            let Some(i) = map.get(id) else { continue };
-            if i.title.to_lowercase().contains(&q) { hits.push(info_card(i, show, 0)); n += 1; if n == 60 { break; } }
+        for c in merged {
+            if c["title"].as_str().unwrap_or("").to_lowercase().contains(&q) { hits.push(c); n += 1; if n == 60 { break; } }
         }
-    };
-    take(&ix.movie_order, &ix.movies, false);
-    take(&ix.show_order, &ix.tv, true);
+    }
     hits.sort_by(|a, b| {
         let starts = |c: &Value| !c["title"].as_str().unwrap_or("").to_lowercase().starts_with(&q);
         (starts(a), -(a["rating"].as_f64().unwrap_or(0.0) * 100.0) as i64).cmp(&(starts(b), -(b["rating"].as_f64().unwrap_or(0.0) * 100.0) as i64))

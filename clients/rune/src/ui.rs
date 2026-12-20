@@ -1427,9 +1427,16 @@ fn home_page(s: &State, i: usize, w: f32, h: f32) -> El {
                 }
             })));
     }
-    if !home.all.is_empty() {
+    // The complete merged catalogue once loaded (server-only titles included); home's own grid until then.
+    let all_count = s.all_cards[i].as_ref().map(|c| c.len()).unwrap_or(home.all.len());
+    if all_count > 0 {
         page = page.child(section_title(&home.all_title).pl(page_start() + 16.0).pt(12.0))
-            .child(lazy_grid(&format!("all{i}"), home.all.len(), w, move |s, n| s.homes[i].as_ref().and_then(|h| h.all.get(n))));
+            .child(lazy_grid(&format!("all{i}"), all_count, w, move |s, n| {
+                match &s.all_cards[i] {
+                    Some(cards) => cards.get(n),
+                    None => s.homes[i].as_ref().and_then(|h| h.all.get(n)),
+                }
+            }));
     }
     page
 }
@@ -1460,7 +1467,7 @@ fn browse_chips(s: &State, i: usize, owned: usize) -> El {
 /// The hero: the featured title's art across the top, its logo, facts and overview, Details on the right.
 fn hero(s: &State, home: &Home, i: usize, w: f32, h: f32) -> El {
     // Grows with the window (the art is 16:9 and full width, so a fixed cap left a thin band at full screen).
-    let height = (h * 0.62).clamp(300.0, ((w * 9.0 / 16.0) * 0.8).max(300.0));
+    let height = (h * 0.45).clamp(260.0, ((w * 9.0 / 16.0) * 0.8).max(260.0));
     let n = s.hero[i] % home.featured.len();
     let card = &home.featured[n];
     // Full width at its own aspect, from the top: the hero crops the bottom of the art, never the top.
