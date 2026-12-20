@@ -1009,7 +1009,6 @@ fn watching_card(s: &State, w: &Watching, n: usize, line: &str) -> El {
             label(w.name.clone(), 15.0, 600.0, c(INK))
                 .wrap()
                 .max_lines(2)
-                .h(38.0)
                 .pt(5.0),
         )
         .child(label(detail, 12.0, 400.0, c(DIM)).truncate().h(17.0))
@@ -1067,6 +1066,36 @@ fn watching_card(s: &State, w: &Watching, n: usize, line: &str) -> El {
 fn watchlist_card(s: &State, card: &Card, n: usize) -> El {
     const W: f32 = 138.0;
     let mut img = card_art(s, card, false, el().w(W).h(W * 1.5).radius(8.0).clip_rounded(8.0).fill(c(0x26231F)));
+    // The same frost badges search/browse posters carry: TMDB rating + status chips bottom-left,
+    // quality/network pill top-right, owned check top-left.
+    {
+        let mut chips = row().pin(Some(5.0), None, Some(8.0), Some(5.0)).gap(3.0).items_center();
+        if let Some(r) = card.rating.filter(|r| *r > 0.0) {
+            chips = chips.child(row().h(18.0).px(4.0).gap(3.0).radius(5.0).items_center().fill(black(0.7))
+                .child(el().h(10.0).px(2.0).radius(2.0).center().fill(c(0x01B4E4)).child(label("TMDB", 7.0, 900.0, Color::BLACK)))
+                .child(label(format!("{r:.1}"), 10.0, 500.0, c(0xF2F2F2))));
+        }
+        if let Some(st) = &card.status {
+            chips = chips.child(el().h(18.0).px(5.0).radius(5.0).center().fill(black(0.7)).child(label(st.clone(), 10.0, 500.0, c(0xF2F2F2)).truncate()));
+        }
+        img = img.child(chips);
+        if card.owned || card.mine {
+            img = img.child(el().pin(Some(6.0), Some(6.0), None, None).size(20.0, 20.0).radius(10.0).fill(Color::WHITE).center().help("On your server")
+                .child(label("✓", 12.0, 800.0, Color::BLACK)));
+        }
+        let logo = card.network_logo.as_deref().filter(|l| !l.is_empty()).and_then(|l| s.images.loaded(&net::image(l, "w154")));
+        if quality(card.quality).is_some() || logo.is_some() {
+            let mut pill = frost(row().pin(None, Some(-6.0), Some(-6.0), None).h(20.0).px(6.0).gap(5.0).radius(10.0).items_center());
+            if let Some(q) = quality(card.quality) {
+                pill = pill.child(el().h(12.0).px(3.0).radius(3.0).center().border(1.0, white(0.8)).child(label(q, 9.0, 700.0, Color::WHITE)));
+            }
+            if let Some(img2) = logo {
+                let lw = img2.size().filter(|[_, h]| *h > 0).map(|[w, h]| (w as f32 / h as f32 * 10.0).min(34.0)).unwrap_or(34.0);
+                pill = pill.child(el().w(lw).h(10.0).pixels_fit(img2.pixels(), SurfaceFit::Fit).pixels_tint(Color::WHITE));
+            }
+            img = img.child(pill);
+        }
+    }
     if let Some(a) = card.activity.as_ref().filter(|a| a.progress > 0.0 && !a.completed) {
         img = img.child(el().pin(Some(0.0), None, Some(0.0), Some(0.0)).h(4.0).fill(white(0.25))
             .child(el().h_full().w(W * a.progress.clamp(0.0, 1.0) as f32).fill(Color::WHITE)));
@@ -1075,7 +1104,7 @@ fn watchlist_card(s: &State, card: &Card, n: usize) -> El {
         if card.show {
             if let Some(still) = a.art.as_deref().filter(|x| !x.is_empty() && Some(*x) != card.backdrop.as_ref().map(|b| b.as_str()) && Some(*x) != card.poster.as_ref().map(|b| b.as_str())) {
                 let thumb = art(s, Some(still), "w300", el().w(62.0).h(35.0).radius(6.0).clip_rounded(6.0).fill(c(0x26231F)).border(1.0, white(0.35)));
-                img = img.child(el().pin(Some(6.0), None, None, Some(10.0)).child(thumb));
+                img = img.child(el().pin(None, None, Some(10.0), Some(6.0)).child(thumb));
             }
         }
     }
@@ -1088,7 +1117,7 @@ fn watchlist_card(s: &State, card: &Card, n: usize) -> El {
     col().key(format!("watchlist-{n}")).w(W).gap(3.0).cursor(Cursor::Pointer)
         .hover_scale(1.03).on_hover_change(hover(card)).tv_follow(card, Some("watchlist"), &format!("watchlist-{n}"))
         .tv().on_press(move |s: &mut State, tx: &mut Tx| s.open_card(target.clone(), tx))
-        .child(img).child(label(card.title.clone(), 14.0, 600.0, c(INK)).wrap().max_lines(2).h(36.0).pt(5.0))
+        .child(img).child(label(card.title.clone(), 14.0, 600.0, c(INK)).wrap().max_lines(2).pt(5.0))
         .child(label(detail, 12.0, 400.0, c(DIM)).truncate().h(17.0))
         .child(label(status, 12.0, 500.0, c(0xDADADA)).truncate().h(17.0))
 }
