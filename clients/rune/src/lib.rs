@@ -316,6 +316,9 @@ pub struct State {
     pub query: TextEdit,
     pub searched: String,
     pub results: Option<Vec<Card>>,
+    /// Search result filters: scope 0 all / 1 your server / 2 playlists; type 0 all / 1 movies / 2 shows.
+    pub search_scope: u8,
+    pub search_type: u8,
     pub homes: [Option<Home>; 2],
     pub library: Option<Library>,
     server_owned: Option<Vec<Card>>,
@@ -2463,7 +2466,7 @@ pub fn start() {
         server_addr_edit: TextEdit::new(""), server_secret_edit: TextEdit::new("").secure(),
         account_note: None, enrolled_cache: None,
         searched: String::new(),
-        results: None,
+        results: None, search_scope: 0, search_type: 0,
         homes: [None, None],
         library: None,
         server_owned: None, owned_request: 0,

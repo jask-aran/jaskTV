@@ -1532,10 +1532,25 @@ fn pill(t: &str, i: &'static rune::Icon, primary: bool) -> El {
 fn search_page(s: &State, w: f32) -> El {
     let q = s.query.text.trim().to_string();
     let mut page = col().w_full().pt(header() + 8.0).pb(40.0).gap(14.0).child(section_title(&format!("Results for “{q}”")).pl(page_start() + 16.0));
+    // Scope and type filters over the merged results (availability flags ride on each card).
+    let filtered: Vec<Card> = s.results.as_ref().map(|r| r.iter().filter(|c| {
+        (s.search_scope == 0 || (s.search_scope == 1 && c.owned) || (s.search_scope == 2 && c.playlists))
+            && (s.search_type == 0 || (s.search_type == 1 && !c.show) || (s.search_type == 2 && c.show))
+    }).cloned().collect()).unwrap_or_default();
+    let chips = row().gap(8.0).items_center().pl(page_start() + 16.0)
+        .child(chip("search-scope-all".into(), "All sources", s.search_scope == 0).tv().on_press(|s: &mut State| s.search_scope = 0))
+        .child(chip("search-scope-server".into(), "On your server", s.search_scope == 1).tv().on_press(|s: &mut State| s.search_scope = 1))
+        .child(chip("search-scope-playlists".into(), "Playlists", s.search_scope == 2).tv().on_press(|s: &mut State| s.search_scope = 2))
+        .child(el().w(8.0))
+        .child(chip("search-type-all".into(), "All", s.search_type == 0).tv().on_press(|s: &mut State| s.search_type = 0))
+        .child(chip("search-type-movies".into(), "Movies", s.search_type == 1).tv().on_press(|s: &mut State| s.search_type = 1))
+        .child(chip("search-type-shows".into(), "Shows", s.search_type == 2).tv().on_press(|s: &mut State| s.search_type = 2));
+    page = page.child(chips);
     match &s.results {
         None => page = page.child(label("Searching…", 14.0, 400.0, c(DIM)).pl(page_start() + 16.0)),
         Some(r) if r.is_empty() => page = page.child(label(format!("Nothing matches “{q}”"), 14.0, 400.0, c(DIM)).pl(page_start() + 16.0)),
-        Some(r) => page = page.child(card_grid(s, r, w, "search")),
+        Some(_) if filtered.is_empty() => page = page.child(label("Nothing matches these filters.", 14.0, 400.0, c(DIM)).pl(page_start() + 16.0)),
+        Some(_) => page = page.child(card_grid(s, &filtered, w, "search")),
     }
     page
 }
