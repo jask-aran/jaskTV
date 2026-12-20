@@ -57,6 +57,12 @@ async function route(request: Request, env: Env): Promise<Response> {
   if (method === "POST" && path === "/v1/auth/signup") return signup(request, env);
   if (method === "GET" && path === "/.well-known/assetlinks.json") return assetLinks(env);
   if (method === "GET" && path === "/pair") return pairPage();
+  // Emailed links carry the token in the path (mail scanners strip fragments); bounce it into the
+  // panel's fragment form, which is what the panel's JS reads.
+  const signupLink = /^\/panel\/signup\/([A-Za-z0-9_-]+)$/.exec(path);
+  if (method === "GET" && signupLink) return Response.redirect(new URL(`/panel/#signup=${signupLink[1]}`, request.url).href, 302);
+  const resetLink = /^\/panel\/reset\/([A-Za-z0-9_.-]+)$/.exec(path);
+  if (method === "GET" && resetLink) return Response.redirect(new URL(`/panel/#reset=${resetLink[1]}`, request.url).href, 302);
   if (method === "POST" && path === "/v1/pair/start") return pairStart(request, env);
   const take = /^\/v1\/pair\/([0-9A-Z]{8})\/take$/.exec(path);
   if (method === "POST" && take) return pairTake(request, env, take[1]);
@@ -407,13 +413,13 @@ async function sendMail(env: Env, to: string, subject: string, text: string) {
 }
 
 async function deliverReset(env: Env, origin: string, email: string, token: string) {
-  const link = `${origin}/panel/#reset=${token}`;
+  const link = `${origin}/panel/reset/${token}`;
   await sendMail(env, email, "Reset your jaskTV password",
     `Reset your jaskTV password:\n\n${link}\n\nThis link expires in an hour and can be used once. If you didn't ask for it, ignore this email — nothing changes without it.\n\njaskTV`);
 }
 
 async function deliverSignup(env: Env, origin: string, email: string, secret: string) {
-  const link = `${origin}/panel/#signup=${secret}`;
+  const link = `${origin}/panel/signup/${secret}`;
   await sendMail(env, email, "Verify your email for jaskTV",
     `Welcome to jaskTV.\n\nVerify your email and finish creating your account:\n\n${link}\n\nThis link expires in an hour and can be used once. If you didn't ask for it, ignore this email — no account is created until you set a password with it.\n\njaskTV`);
 }
