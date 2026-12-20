@@ -27,6 +27,8 @@ pub struct Reading {
     pub network_bytes: Option<i64>, pub cached_bytes: i64, pub cache_size: i64,
     /// Seconds of contiguous media on disk ahead of the demuxer's position (0: no disk cache).
     pub disk_ahead: f64,
+    /// Compressed audio and video packet bytes currently queued in RAM.
+    pub ram_bytes: Option<i64>,
 }
 
 /// A track in the file, for the track pickers. `kind` is 0 video, 1 audio, 2 subtitles; `index` is what

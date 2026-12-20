@@ -1,7 +1,7 @@
 //! The Devices sheet, Play on and Watch here use Android's LanLink commands.
-use crate::{net, Playing, State};
 use crate::icons;
-use crate::ui::{black, c, white, label, clock_text};
+use crate::ui::{black, c, clock_text, label, white};
+use crate::{net, Playing, State};
 use jasktv_core::CastItem;
 use rune::{col, el, icon, row, Color, Cursor, El, Key, KeyEvent, ScrollSpec, Tx, WakeKey};
 use serde_json::{json, Value};
@@ -247,18 +247,88 @@ fn pad(id: &str) -> El {
             .child(key("Ch −",167)).child(key("Ch +",166)))
 }
 
-pub fn sheet(s: &State, h: f32) -> El {
+fn known_kind(kind: &str) -> bool {
+    matches!(kind, "tv" | "tablet" | "desktop" | "phone" | "core" | "web")
+}
+
+/// One row per physical device, as core's /api/devices already dedups: a reinstall leaves an old
+/// record with the same name, and an account name frozen at sign-in goes stale. The freshest
+/// name is the one live presence carries now; the kind is the account record's when recognised,
+/// else presence's `deviceKind`, else an "unknown" bucket (never guessed as a phone). The linked
+/// or latest-seen record of each (kind, name) wins; unnamed records dedup by id, never together.
+fn dedup_rows(rows: Vec<Value>) -> Vec<Value> {
+    use std::collections::HashMap;
+    let mut seen: HashMap<(String, String), usize> = HashMap::new();
+    let mut out: Vec<Value> = Vec::new();
+    for mut device in rows {
+        let Some(id) = device["id"].as_str().map(str::to_string) else {
+            continue;
+        };
+        let p = device["presence"].clone();
+        let kind = device["kind"]
+            .as_str()
+            .filter(|k| known_kind(k))
+            .or_else(|| p["deviceKind"].as_str().filter(|k| known_kind(k)))
+            .unwrap_or("unknown")
+            .to_string();
+        let name = p["name"]
+            .as_str()
+            .filter(|n| !n.trim().is_empty())
+            .or_else(|| device["name"].as_str())
+            .map(|n| n.trim().to_string())
+            .unwrap_or_default();
+        device["kind"] = json!(kind);
+        if !name.is_empty() {
+            device["name"] = json!(name);
+        }
+        let key = (kind, if name.is_empty() { id.clone() } else { name });
+        let score = |d: &Value| {
+            (d["near"] == true) as i64 * (1 << 62) + d["lastSeen"].as_i64().unwrap_or(0)
+        };
+        match seen.get(&key) {
+            Some(&i) => {
+                if score(&device) > score(&out[i]) {
+                    out[i] = device;
+                }
+            }
+            None => {
+                seen.insert(key, out.len());
+                out.push(device);
+            }
+        }
+    }
+    out
+}
+
+pub fn sheet(s: &State, h: f32, w: f32) -> El {
     let d = &s.devices;
+    let panel_w = (w - 32.0).clamp(280.0, 500.0);
+    let bar_w = (panel_w - 76.0).max(120.0);
     let can_cast = d.choice.is_some() || current(s).is_some();
-    let title = if d.remote.is_some() { "Remote" } else if can_cast { "Play on" } else { "Devices" };
+    let title = if d.remote.is_some() {
+        "Remote"
+    } else if can_cast {
+        "Play on"
+    } else {
+        "Devices"
+    };
     let mut head = row().w_full().items_center().gap(12.0);
-    if d.remote.is_some() { head = head.child(chip("Back", |s| s.devices.remote = None)); }
-    head = head.child(label(title, 21.0, 600.0, Color::WHITE).grow(1.0)).child(chip("Close", close));
+    if d.remote.is_some() {
+        head = head.child(chip("Back", |s| s.devices.remote = None));
+    }
+    head = head
+        .child(label(title, 21.0, 600.0, Color::WHITE).grow(1.0))
+        .child(chip("Close", close));
     let mut list = col().w_full().gap(12.0);
     let mut count = 0;
-    for device in d.rows.iter().flatten() {
-        let Some(id) = device["id"].as_str() else { continue };
-        if d.remote.as_deref().is_some_and(|r| r != id) { continue; }
+    let rows = dedup_rows(d.rows.clone().unwrap_or_default());
+    for device in &rows {
+        let Some(id) = device["id"].as_str() else {
+            continue;
+        };
+        if d.remote.as_deref().is_some_and(|r| r != id) {
+            continue;
+        }
         count += 1;
         let near = device["near"] == true;
         let p = &device["presence"];
@@ -269,91 +339,229 @@ pub fn sheet(s: &State, h: f32) -> El {
             "tablet" => (&icons::TABLET, "Tablet"),
             "desktop" => (&icons::SERVER, "Desktop"),
             "core" => (&icons::SERVER, "Server"),
-            _ => (&icons::PHONE, "Phone"),
+            "phone" => (&icons::PHONE, "Phone"),
+            _ => (&icons::PHONE, "Device"),
         };
-        let platform = device["platform"].as_str().filter(|x| !x.is_empty())
+        let platform = device["platform"]
+            .as_str()
+            .filter(|x| !x.is_empty())
             .map(str::to_string)
-            .or_else(|| p["platform"].as_str().filter(|x| !x.is_empty()).map(str::to_string));
+            .or_else(|| {
+                p["platform"]
+                    .as_str()
+                    .filter(|x| !x.is_empty())
+                    .map(str::to_string)
+            });
         let subtitle = match &platform {
             Some(pl) => format!("{pl} · {kind_label}"),
             None => kind_label.to_string(),
         };
-        let mut status = if near { "On this Wi-Fi".to_string() } else { "Away".to_string() };
-        if let Some(ms) = device["rtt"].as_i64() { status.push_str(&format!(" · {ms} ms")); }
+        let mut status = if near {
+            "On this Wi-Fi".to_string()
+        } else {
+            "Away".to_string()
+        };
+        if let Some(ms) = device["rtt"].as_i64() {
+            status.push_str(&format!(" · {ms} ms"));
+        }
         let seen = match device["lastSeen"].as_i64() {
             Some(t) if t > 0 => {
                 let ago = now().saturating_sub(t);
-                if ago < 60_000 { " just now".to_string() }
-                else if ago < 3_600_000 { format!(" · {}m ago", ago / 60_000) }
-                else if ago < 86_400_000 { format!(" · {}h ago", ago / 3_600_000) }
-                else { format!(" · {}d ago", ago / 86_400_000) }
+                if ago < 60_000 {
+                    " just now".to_string()
+                } else if ago < 3_600_000 {
+                    format!(" · {}m ago", ago / 60_000)
+                } else if ago < 86_400_000 {
+                    format!(" · {}h ago", ago / 3_600_000)
+                } else {
+                    format!(" · {}d ago", ago / 86_400_000)
+                }
             }
             _ => String::new(),
         };
         let dot = if near { c(0x66BB6A) } else { white(0.35) };
-        let mut card = col().w_full().px(16.0).py(14.0).gap(9.0).radius(16.0).fill(white(0.06))
-            .child(row().w_full().gap(12.0).items_center()
-                .child(el().size(42.0, 42.0).radius(12.0).center().fill(white(0.09)).border(1.0, white(0.12))
-                    .child(icon(glyph, 22.0).color(Color::WHITE)))
-                .child(col().grow(1.0).shrink().gap(2.0).min_w(0.0)
-                    .child(label(name,15.0,600.0,Color::WHITE).truncate())
-                    .child(label(subtitle,12.0,500.0,white(0.6)).truncate()))
-                .child(row().gap(6.0).items_center()
-                    .child(el().size(8.0, 8.0).radius(4.0).fill(dot))
-                    .child(label(format!("{status}{seen}"),12.0,500.0,white(0.65)))));
+        let mut card = col()
+            .w_full()
+            .px(16.0)
+            .py(14.0)
+            .gap(9.0)
+            .radius(16.0)
+            .fill(white(0.06))
+            .child(
+                row()
+                    .w_full()
+                    .gap(12.0)
+                    .items_center()
+                    .child(
+                        el().size(42.0, 42.0)
+                            .radius(12.0)
+                            .center()
+                            .fill(white(0.09))
+                            .border(1.0, white(0.12))
+                            .child(icon(glyph, 22.0).color(Color::WHITE)),
+                    )
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .shrink()
+                            .gap(2.0)
+                            .min_w(0.0)
+                            .child(label(name, 15.0, 600.0, Color::WHITE).truncate())
+                            .child(label(subtitle, 12.0, 500.0, white(0.6)).truncate()),
+                    )
+                    .child(
+                        row()
+                            .gap(6.0)
+                            .items_center()
+                            .shrink()
+                            .child(el().size(8.0, 8.0).radius(4.0).fill(dot))
+                            .child(
+                                label(format!("{status}{seen}"), 12.0, 500.0, white(0.65))
+                                    .truncate(),
+                            ),
+                    ),
+            );
         if let Some(t) = p["title"].as_str() {
-            let state = if p["playing"] == true { "Playing" } else { "Paused" };
-            let elapsed = if p["playing"] == true { now().saturating_sub(p["at"].as_i64().unwrap_or_else(now)).clamp(0,180_000) } else { 0 };
-            let pos = p["positionMs"].as_i64().unwrap_or(0).saturating_add(elapsed);
+            let state = if p["playing"] == true {
+                "Playing"
+            } else {
+                "Paused"
+            };
+            let elapsed = if p["playing"] == true {
+                now()
+                    .saturating_sub(p["at"].as_i64().unwrap_or_else(now))
+                    .clamp(0, 180_000)
+            } else {
+                0
+            };
+            let pos = p["positionMs"]
+                .as_i64()
+                .unwrap_or(0)
+                .saturating_add(elapsed);
             let dur = p["durationMs"].as_i64().unwrap_or(0);
-            let time = if dur > 0 { format!(" · {} / {}",clock_text(pos as f64/1000.0),clock_text(dur as f64/1000.0)) } else { String::new() };
-            card = card.child(label(format!("{state} · {t}{time}"),13.0,400.0,white(0.8)).truncate());
+            let time = if dur > 0 {
+                format!(
+                    " · {} / {}",
+                    clock_text(pos as f64 / 1000.0),
+                    clock_text(dur as f64 / 1000.0)
+                )
+            } else {
+                String::new()
+            };
+            card = card
+                .child(label(format!("{state} · {t}{time}"), 13.0, 400.0, white(0.8)).truncate());
         }
         if near && d.remote.is_some() {
             if p["remote"] != true {
-                card = card.child(label("Bring jaskTV to the front to use the arrows.", 12.0, 400.0, white(0.65)));
+                card = card.child(label(
+                    "Bring jaskTV to the front to use the arrows.",
+                    12.0,
+                    400.0,
+                    white(0.65),
+                ));
             }
             if let Some(dur) = p["durationMs"].as_i64().filter(|n| *n > 0) {
                 let target = id.to_string();
-                let fraction = (p["positionMs"].as_i64().unwrap_or(0) as f32 / dur as f32).clamp(0.0, 1.0);
-                card = card.child(el().w(416.0).h(20.0).center().cursor(Cursor::Pointer).help("Seek")
-                    .on_drag(move |s: &mut State, drag: &mut rune::Drag, _: &mut Tx| {
-                        if drag.phase == rune::Phase::Up && !drag.cancelled && drag.w > 0.0 {
-                            let ms = ((drag.x / drag.w).clamp(0.0, 1.0) as f64 * dur as f64) as i64;
-                            send(s, &target, json!({"type":"seekTo","ms":ms}), |s, _, sent| if !sent { lost(s); });
-                        }
-                    })
-                    .child(el().w_full().h(4.0).radius(2.0).fill(white(0.2))
-                        .child(el().h_full().w(416.0 * fraction).radius(2.0).fill(Color::WHITE))));
+                let fraction =
+                    (p["positionMs"].as_i64().unwrap_or(0) as f32 / dur as f32).clamp(0.0, 1.0);
+                card = card.child(
+                    el().w(bar_w)
+                        .h(20.0)
+                        .center()
+                        .cursor(Cursor::Pointer)
+                        .help("Seek")
+                        .on_drag(move |s: &mut State, drag: &mut rune::Drag, _: &mut Tx| {
+                            if drag.phase == rune::Phase::Up && !drag.cancelled && drag.w > 0.0 {
+                                let ms =
+                                    ((drag.x / drag.w).clamp(0.0, 1.0) as f64 * dur as f64) as i64;
+                                send(
+                                    s,
+                                    &target,
+                                    json!({"type":"seekTo","ms":ms}),
+                                    |s, _, sent| {
+                                        if !sent {
+                                            lost(s);
+                                        }
+                                    },
+                                );
+                            }
+                        })
+                        .child(
+                            el().w_full().h(4.0).radius(2.0).fill(white(0.2)).child(
+                                el().h_full()
+                                    .w(bar_w * fraction)
+                                    .radius(2.0)
+                                    .fill(Color::WHITE),
+                            ),
+                        ),
+                );
             }
             card = card.child(pad(id));
-        }
-        else if near && !d.pending {
+        } else if near && !d.pending {
             let target = id.to_string();
-            let mut actions = row().gap(8.0).child(chip("Remote", move |s| s.devices.remote = Some(target.clone())));
+            let mut actions = row().gap(8.0).child(chip("Remote", move |s| {
+                s.devices.remote = Some(target.clone())
+            }));
             if can_cast {
                 let target = id.to_string();
                 actions = actions.child(chip("Play on", move |s| cast(s, &target)));
             }
             if let Ok(mut item) = serde_json::from_value::<CastItem>(p["item"].clone()) {
                 let target = id.to_string();
-                let at = if p["playing"] == true { p["at"].as_i64().unwrap_or(0) } else { 0 };
+                let at = if p["playing"] == true {
+                    p["at"].as_i64().unwrap_or(0)
+                } else {
+                    0
+                };
                 item.position_ms = p["positionMs"].as_i64().unwrap_or(item.position_ms);
-                actions = actions.child(chip("Watch here", move |s| take_over(s, item.clone(), Some((target.clone(),at)))));
+                actions = actions.child(chip("Watch here", move |s| {
+                    take_over(s, item.clone(), Some((target.clone(), at)))
+                }));
             }
             card = card.child(actions);
         }
         list = list.child(card);
     }
     if count == 0 {
-        let msg = if d.rows.is_none() { "Looking for devices…" } else { "Open jaskTV on another device on this Wi-Fi." };
-        list = list.child(label(msg,14.0,400.0,white(0.7)));
+        let msg = if d.rows.is_none() {
+            "Looking for devices…"
+        } else {
+            "Open jaskTV on another device on this Wi-Fi."
+        };
+        list = list.child(label(msg, 14.0, 400.0, white(0.7)));
     }
-    let mut panel = col().key("devices").w(500.0).gap(14.0).px(22.0).py(20.0).radius(22.0)
-        .fill(c(0x242426).alpha(0.97)).border(1.0,white(0.18))
-        .role("dialog").label(title).modal(true, close).directional_focus().child(head);
-    if d.pending { panel = panel.child(label("Connecting…",13.0,500.0,white(0.7))); }
-    if let Some(note) = &d.note { panel = panel.child(label(note.clone(),13.0,500.0,white(0.8)).wrap()); }
-    col().key("devices-scrim").pin(Some(0.0),Some(0.0),Some(0.0),Some(0.0)).center().fill(black(0.52))
-        .child(panel.child(col().w_full().max_h((h-210.0).max(150.0)).scroll(ScrollSpec::default()).child(list)))
+    let mut panel = col()
+        .key("devices")
+        .w(panel_w)
+        .gap(14.0)
+        .px(22.0)
+        .py(20.0)
+        .radius(22.0)
+        .fill(c(0x242426).alpha(0.97))
+        .border(1.0, white(0.18))
+        .role("dialog")
+        .label(title)
+        .modal(true, close)
+        .directional_focus()
+        .child(head);
+    if d.pending {
+        panel = panel.child(label("Connecting…", 13.0, 500.0, white(0.7)));
+    }
+    if let Some(note) = &d.note {
+        panel = panel.child(label(note.clone(), 13.0, 500.0, white(0.8)).wrap());
+    }
+    col()
+        .key("devices-scrim")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .center()
+        .fill(black(0.52))
+        .child(
+            panel.child(
+                col()
+                    .w_full()
+                    .max_h((h - 210.0).max(150.0))
+                    .scroll(ScrollSpec::default())
+                    .child(list),
+            ),
+        )
 }

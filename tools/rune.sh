@@ -45,14 +45,18 @@ if [ -n "${DECKARD:-}" ]; then
   [ -f "$deckard/bin/avcodec-63.dll" ] || { echo "No Deckard FFmpeg in $deckard: run tools\\deckard-ffmpeg.ps1 on Windows first."; exit 1; }
   deckard_env="set DECKARD_FFMPEG_DIR=$deckard_win&& "
 fi
-(cd /mnt/c && cmd.exe /c "cd /d $win_rune && $deckard_env%USERPROFILE%\.cargo\bin\cargo.exe build --release -p jasktv $features 2>&1") | grep -vE "^\s+Compiling|^\s+Checking" | tail -${TAIL:-60} || true
+(cd /mnt/c && cmd.exe /c "cd /d $win_rune && $deckard_env%USERPROFILE%\.cargo\bin\cargo.exe build --release -p jasktv $features 2>&1") | tail -${TAIL:-60}
 # A successful build closes the running copy, replaces it and opens the new one (RUNE_NO_RELAUNCH=1 to skip).
+if [ -n "${RUNE_NO_RELAUNCH:-}" ]; then
+  echo "built $rune/target/release/jasktv.exe; leaving the running client untouched"
+  exit 0
+fi
 if [ "$rune/target/release/jasktv.exe" -nt "/mnt/c/Users/jaska/jaskTV-build/$name.exe" ]; then
   running=$(cd /mnt/c && powershell.exe -NoProfile -Command "if (Get-Process $name -ErrorAction SilentlyContinue) { Stop-Process -Name $name; Start-Sleep 1; 'yes' }" | tr -d '\r')
-  cp "$rune/target/release/jasktv.exe" "/mnt/c/Users/jaska/jaskTV-build/$name.exe" && echo "copied to jaskTV-build/$name.exe" || echo "NOT COPIED: jaskTV-build/$name.exe"
-  if [ -z "${RUNE_NO_RELAUNCH:-}" ]; then
-    (cd /mnt/c && powershell.exe -NoProfile -Command "Start-Process 'C:\Users\jaska\jaskTV-build\\$name.exe' -WorkingDirectory 'C:\Users\jaska\jaskTV-build'") && echo "relaunched $name"
-  fi
+  cp "$rune/target/release/jasktv.exe" "/mnt/c/Users/jaska/jaskTV-build/$name.exe"
+  echo "copied to jaskTV-build/$name.exe"
+  (cd /mnt/c && powershell.exe -NoProfile -Command "Start-Process 'C:\Users\jaska\jaskTV-build\\$name.exe' -WorkingDirectory 'C:\Users\jaska\jaskTV-build'")
+  echo "relaunched $name"
 fi
 # The player's FFmpeg DLLs (see clients/rune/build.rs) beside the exe.
 ff=/mnt/c/Users/jaska/jaskTV-build/ffmpeg/ffmpeg-n8.1-latest-win64-gpl-shared-8.1/bin

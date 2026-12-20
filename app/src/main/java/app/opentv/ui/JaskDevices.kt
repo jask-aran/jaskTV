@@ -97,6 +97,28 @@ internal fun JaskDevicesButton() {
 /** Presence counts as current for 3 minutes (the server path updates once a minute while playing). */
 private fun fresh(p: LanLink.Presence) = System.currentTimeMillis() - p.at < 3 * 60_000
 
+private val knownDeviceKinds = setOf("tv", "phone", "tablet", "desktop")
+
+/**
+ * One row per physical device: a reinstall leaves an old record with the same name, and an account
+ * name frozen at sign-in goes stale — live presence carries the device's current name (and, for a
+ * record whose kind was never recognised, its current kind; an unrecognised kind stays "unknown"
+ * instead of being guessed as a phone). The linked or latest-seen record of each (kind, name)
+ * wins; unnamed records dedup by id, never together. Mirrors core's /api/devices dedup.
+ */
+private fun dedupDevices(devices: List<AccountDevice>, playing: Map<String, LanLink.Presence>,
+    linked: Set<String>, selfId: String): List<AccountDevice> {
+    val mapped = devices.filter { it.id != selfId && it.kind != "core" && it.kind != "web" }.map { dev ->
+        val p = playing[dev.id]?.takeIf(::fresh)
+        val kind = if (dev.kind in knownDeviceKinds) dev.kind
+            else p?.deviceKind?.takeIf { it in knownDeviceKinds } ?: "unknown"
+        val effName = p?.name?.trim()?.takeIf { it.isNotEmpty() } ?: dev.name.trim()
+        dev.copy(name = effName.ifEmpty { "Device" }, kind = kind) to effName
+    }
+    return mapped.groupBy { (dev, effName) -> dev.kind to effName.ifEmpty { dev.id } }
+        .values.map { same -> same.map { it.first }.maxBy { (if (it.id in linked) 1L shl 62 else 0L) + it.lastSeen } }
+}
+
 /**
  * Your other devices: what each is playing (live over the Wi-Fi link, a little later through the account
  * server when away), and for ones on this Wi-Fi: the remote, "Play on" and "Watch here".
@@ -142,20 +164,14 @@ private fun DevicesSheet(ready: AccountManager.Status.Ready, onClose: () -> Unit
             Spacer(Modifier.height(4.dp))
             Text("The remote works when both are on the same Wi-Fi.", color = Dim, style = MaterialTheme.typography.bodySmall)
             Spacer(Modifier.height(12.dp))
-            // One row per device: a reinstall leaves an old record with the same name; keep the live or latest one.
-            // A desktop's account name is frozen at sign-in (before the "jaskTV on …" rename existed it read
-            // "jaskTV server on …"): prefer the name its live presence carries now, as core's /api/devices does.
-            val others = ready.devices.filter { it.id != ready.deviceId && it.kind != "core" && it.kind != "web" }
-                .map { dev ->
-                    val p = playing[dev.id]?.takeIf(::fresh)
-                    if (dev.kind == "desktop" && !p?.name.isNullOrBlank()) dev.copy(name = p!!.name) else dev
-                }
-                .groupBy { it.kind to it.name }.values.map { same -> same.maxBy { (if (it.id in linked) 1L shl 62 else 0L) + it.lastSeen } }
+            // One row per device, with fresh presence names/kinds where the account record has gone stale.
+            val others = dedupDevices(ready.devices, playing, linked, ready.deviceId)
             for (d in others) {
                 val p = playing[d.id]?.takeIf(::fresh)
                 val near = d.id in linked
                 DeviceRow(d, p, near, rtt[d.id], tick)
-                if (near) Row(Modifier.padding(start = 52.dp, bottom = 14.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (near) androidx.compose.foundation.layout.FlowRow(Modifier.padding(start = 52.dp, bottom = 14.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Chip("Remote") { remoteFor = d }
                     if (here != null) Chip("Play on ${d.name.take(18)}") { account.castTo(d.id); onClose() }
                     if (p?.item != null) Chip("Watch here") { account.watchHere(p); onClose() }
@@ -305,10 +321,11 @@ internal fun JaskPlayOn(mediaKey: String?, onSent: () -> Unit = {}, onOpenChange
     val account = remember { AccountManager.get(context) }
     val status by account.status.collectAsState()
     val ready = status as? AccountManager.Status.Ready ?: return
-    val others = ready.devices.filter { it.id != ready.deviceId && it.kind != "core" && it.kind != "web" }
-    if (others.isEmpty()) return
+    val playing by account.nowPlaying.collectAsState()
     val lanReady by account.lanReady.collectAsState()
     val linked by remember(lanReady) { account.lanLinked }.collectAsState()
+    val others = dedupDevices(ready.devices, playing, linked, ready.deviceId)
+    if (others.isEmpty()) return
     var open by remember { mutableStateOf(false) }
     androidx.compose.runtime.LaunchedEffect(open) { onOpenChange(open) }
     Box {

@@ -14,7 +14,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 /// When playback was last requested through core (`/api/direct`, `/api/stream`), epoch ms. Idle
 /// fingerprint fetches from a provider check this between chunks and abort at once when playback
@@ -40,7 +40,9 @@ pub const VERSION: u32 = 4;
 /// Bumped only when the fingerprints themselves change (cached ones are thrown away: hours of decoding).
 const PRINTS_VERSION: u32 = 1;
 
-const RATE: usize = 8000;
+const RATE: u32 = 8000;
+/// The embedding classifier's sample rate (its training frontend is defined at 32 kHz).
+const PCM_RATE: u32 = 32000;
 const FRAME: usize = 2048;
 const HOP: usize = 1024;
 /// Seconds per fingerprint.
@@ -126,8 +128,77 @@ pub fn fingerprint_ua(path: &Path, from: f64, len: f64, ua: &str) -> Option<Vec<
 
 /// 32 kHz mono PCM of `len` seconds from `from` (the embedding classifier's input), fetched the
 /// same way as fingerprints — for the idle pass, so model ranges exist before an episode is played.
+/// Normalised to [-1, 1], as `efficientat_mel` (and client taps, which divide by 32768 in
+/// `ingest_pcm`) expect; `decode_pcm`'s raw i16 scale is kept only for `prints`, whose silence
+/// gate is calibrated in those units. (The public `prints_of` scale is unchanged for older clients.)
 pub fn pcm_ua(path: &Path, from: f64, len: f64, ua: &str) -> Option<Vec<f32>> {
-    decode_pcm(path, from, len, ua, 32000)
+    decode_pcm(path, from, len, ua, PCM_RATE).map(|mut pcm| {
+        for s in &mut pcm { *s /= 32768.0; }
+        pcm
+    })
+}
+
+/// One decode of `len` seconds from `from` yielding both rates: (8 kHz fingerprints, normalised
+/// 32 kHz PCM). A single ffmpeg process splits the decoded audio and resamples each branch with
+/// the same output-rate conversion a separate decode would use, so the provider range is fetched
+/// once instead of twice and neither result is a re-derived approximation of the other (naive
+/// every-4th-sample decimation would alias into the fingerprint bands). Falls back callerside to
+/// the separate decodes if this fails; aborts (None) on provider URLs once playback is wanted.
+pub fn segment_ua(path: &Path, from: f64, len: f64, ua: &str) -> Option<(Vec<u32>, Vec<f32>)> {
+    let (ffmpeg, _) = tools()?;
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, Ordering::SeqCst);
+    let dir = std::env::temp_dir();
+    let p8 = dir.join(format!("jasktv-seg8-{}-{}.raw", std::process::id(), n));
+    let p32 = dir.join(format!("jasktv-seg32-{}-{}.raw", std::process::id(), n));
+    let cleanup = |a: &Path, b: &Path| { let _ = std::fs::remove_file(a); let _ = std::fs::remove_file(b); };
+    cleanup(&p8, &p32);
+    let is_url = path.to_string_lossy().starts_with("http://") || path.to_string_lossy().starts_with("https://");
+    if is_url && playback_wanted() { return None; }
+    let mut c = Command::new(ffmpeg);
+    c.args(["-v", "error", "-nostdin", "-ss", &format!("{from:.3}"), "-t", &format!("{len:.3}")]);
+    if !ua.is_empty() { c.args(["-user_agent", ua]); }
+    c.arg("-i").arg(path)
+        .args(["-filter_complex", "[0:a:0]asplit=2[eb8][eb32]", "-map", "[eb8]", "-ac", "1", "-ar", "8000", "-f", "s16le"])
+        .arg(&p8)
+        .args(["-map", "[eb32]", "-ac", "1", "-ar", "32000", "-f", "s16le"])
+        .arg(&p32)
+        .stdout(Stdio::null()).stderr(Stdio::null()).stdin(Stdio::null());
+    hide_window(&mut c);
+    let mut child = c.spawn().ok()?;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() { cleanup(&p8, &p32); return None; }
+                break;
+            }
+            Ok(None) => {
+                if is_url && playback_wanted() {
+                    // Provider URLs only, as in decode_pcm: local files must not abort.
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    cleanup(&p8, &p32);
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                cleanup(&p8, &p32);
+                return None;
+            }
+        }
+    }
+    let b8 = std::fs::read(&p8).ok();
+    let b32 = std::fs::read(&p32).ok();
+    cleanup(&p8, &p32);
+    let (b8, b32) = (b8?, b32?);
+    let pcm8: Vec<f32> = b8.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]) as f32).collect();
+    if pcm8.len() < FRAME * 4 { return None; }
+    let prints = prints(&pcm8);
+    let pcm32: Vec<f32> = b32.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0).collect();
+    Some((prints, pcm32))
 }
 
 /// Decodes `len` seconds from `from` at `rate`; aborts (None) on provider URLs once playback is
@@ -433,6 +504,7 @@ pub fn shared(a: &[u32], b: &[u32], min: usize, max: usize) -> Option<(usize, us
 
 /// One file's fingerprints near its start and end, cached on disk (keyed by id and size) so a new episode only
 /// costs its own decoding.
+#[derive(Clone)]
 pub struct Prints { pub duration: f64, pub head: Vec<u32>, pub tail_from: f64, pub tail: Vec<u32> }
 
 pub fn prints_for(cache: &Path, id: &str, size: u64, path: &Path, duration: f64) -> Option<Prints> {
@@ -445,20 +517,97 @@ pub fn prints_for(cache: &Path, id: &str, size: u64, path: &Path, duration: f64)
     let tail = fingerprint(path, tail_from, tail_len)?;
     let p = Prints { duration, head, tail_from, tail };
     let _ = std::fs::create_dir_all(cache);
-    let _ = std::fs::write(&file, encode(&p));
+    let _ = write_prints_atomic(&file, &p);
     Some(p)
 }
 
+/// Serialises every prints read-modify-write (client taps and the idle pass both merge into the
+/// same files). Writes go to a unique temp file renamed over the target, so a reader never sees a
+/// torn file and a crash mid-write leaves the previous prints intact. The on-disk format is
+/// unchanged, so older caches and clients are unaffected.
+static PRINTS_LOCK: Mutex<()> = Mutex::new(());
+static PRINTS_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn writes_path(cache: &Path, id: &str) -> PathBuf { cache.join(format!("{id}-v{PRINTS_VERSION}.fp")) }
+
+fn write_prints_atomic(path: &Path, p: &Prints) -> bool {
+    if let Some(parent) = path.parent() { if std::fs::create_dir_all(parent).is_err() { return false; } }
+    let n = PRINTS_SEQ.fetch_add(1, Ordering::SeqCst);
+    let tmp = path.with_extension(format!("tmp{}-{}", std::process::id(), n));
+    if std::fs::write(&tmp, encode(p)).is_err() { let _ = std::fs::remove_file(&tmp); return false; }
+    if std::fs::rename(&tmp, path).is_err() { let _ = std::fs::remove_file(&tmp); return false; }
+    true
+}
+
 /// Stores prints a client fingerprinted during playback (keyed by the caller's id, no size: the
-/// provider's size isn't always known, and the id already names the file).
+/// provider's size isn't always known, and the id already names the file). Prefer
+/// `merge_and_save_prints` where the caller has coverage already stored: this blind overwrite is
+/// kept for callers that own the whole segment.
+#[allow(dead_code)]
 pub fn save_prints(cache: &Path, id: &str, p: &Prints) -> bool {
+    let _guard = PRINTS_LOCK.lock().unwrap();
     if std::fs::create_dir_all(cache).is_err() { return false; }
-    std::fs::write(cache.join(format!("{id}-v{PRINTS_VERSION}.fp")), encode(p)).is_ok()
+    write_prints_atomic(&writes_path(cache, id), p)
 }
 
 /// Prints stored by `save_prints` (or by `prints_for`'s cache, for its ids).
 pub fn read_prints(cache: &Path, id: &str) -> Option<Prints> {
-    decode(&std::fs::read(cache.join(format!("{id}-v{PRINTS_VERSION}.fp"))).ok()?)
+    let _guard = PRINTS_LOCK.lock().unwrap();
+    decode(&std::fs::read(writes_path(cache, id)).ok()?)
+}
+
+/// Unions two prints of the same file, retaining the wider coverage of each segment instead of
+/// letting a short tap replace a long idle fetch (or vice versa). Heads are timeline-indexed from
+/// 0 (client heads are zero-padded to their `from` before they reach here); tails are aligned by
+/// their `tail_from` offsets onto a common timeline. Within the union the longer segment's frames
+/// win where they sound (0 = silent/unknown), the other segment fills its gaps and any extension
+/// beyond it. An implausible union span (bogus offsets) falls back to the longer segment wholesale.
+pub fn merge_prints(prev: &Prints, inc: &Prints) -> Prints {
+    let merge_head = |a: &[u32], b: &[u32]| -> Vec<u32> {
+        let (base, other) = if b.len() > a.len() { (b, a) } else { (a, b) };
+        base.iter().enumerate().map(|(i, &x)| if x != 0 { x } else { other.get(i).copied().unwrap_or(0) }).collect()
+    };
+    let merge_tail = |from: f64, segs: [&Prints; 2]| -> (f64, Vec<u32>) {
+        let (a, b) = (segs[0], segs[1]);
+        if b.tail.is_empty() { return (a.tail_from, a.tail.clone()); }
+        if a.tail.is_empty() { return (b.tail_from, b.tail.clone()); }
+        let from = from.min(a.tail_from).min(b.tail_from);
+        let end = (a.tail_from + a.tail.len() as f64 * STEP).max(b.tail_from + b.tail.len() as f64 * STEP);
+        let total = ((end - from) / STEP).round() as usize;
+        if total > 4000 {
+            return if b.tail.len() >= a.tail.len() { (b.tail_from, b.tail.clone()) } else { (a.tail_from, a.tail.clone()) };
+        }
+        let off = |p: &Prints| ((p.tail_from - from) / STEP).round() as usize;
+        let (oa, ob) = (off(a), off(b));
+        let base_is_b = b.tail.len() >= a.tail.len();
+        let out: Vec<u32> = (0..total).map(|i| {
+            let va = if i >= oa { a.tail.get(i - oa).copied() } else { None };
+            let vb = if i >= ob { b.tail.get(i - ob).copied() } else { None };
+            let (base, other) = if base_is_b { (vb, va) } else { (va, vb) };
+            match (base, other) {
+                (Some(x), _) if x != 0 => x,
+                (_, Some(y)) => y,
+                (Some(x), _) => x,
+                _ => 0,
+            }
+        }).collect();
+        (from, out)
+    };
+    let duration = if inc.duration > 0.0 { inc.duration } else { prev.duration };
+    let (tail_from, tail) = merge_tail(prev.tail_from, [prev, inc]);
+    Prints { duration, head: merge_head(&prev.head, &inc.head), tail_from, tail }
+}
+
+/// Serialised read-modify-write: merges `inc` into whatever is stored for `id` right now (under
+/// `PRINTS_LOCK`, so a concurrent idle fetch or tap cannot lose the other's coverage) and stores
+/// the union atomically. Returns the merged prints.
+pub fn merge_and_save_prints(cache: &Path, id: &str, inc: &Prints) -> Option<Prints> {
+    let _guard = PRINTS_LOCK.lock().unwrap();
+    let path = writes_path(cache, id);
+    let prev = std::fs::read(&path).ok().and_then(|b| decode(&b));
+    let merged = prev.as_ref().map_or_else(|| inc.clone(), |p| merge_prints(p, inc));
+    if std::fs::create_dir_all(cache).is_err() || !write_prints_atomic(&path, &merged) { return None; }
+    Some(merged)
 }
 
 fn encode(p: &Prints) -> Vec<u8> {

@@ -258,10 +258,13 @@ fn is_event(title: &str) -> bool {
 }
 
 impl Guide {
-    /// The Sports destination: the guide filtered to sport channels and events.
+    /// The Sports destination: the guide filtered to sport channels and events. Filtering here
+    /// (not just on the next fetch) is what makes the destination show sports at once, with the
+    /// version bump the virtual rows need to re-render.
     pub(crate) fn show_sports(&mut self) {
         self.group = Group::Sports;
         self.in_guide = true;
+        self.filter();
     }
 
     fn set_groups(&mut self, names: std::collections::BTreeSet<String>) {
@@ -366,17 +369,51 @@ impl Guide {
     fn refresh_search(&mut self) {
         let query = self.search.trim().to_lowercase();
         self.search_rows.clear();
-        if query.is_empty() { return; }
-        let mut matches: Vec<_> = self.data.channels.iter().enumerate().filter_map(|(i, channel)| {
-            if !self.shown(i) { return None; }
-            let name = channel.name.to_lowercase();
-            let rank = if name.starts_with(&query) { 0 } else if name.contains(&query) { 1 }
-                else if self.on_now(i).is_some_and(|p| p.2.to_lowercase().contains(&query)) { 2 }
-                else { return None };
-            Some((rank, !self.data.preferred_regions.contains(&channel.region), !my_tv(channel), name.len(), i))
-        }).collect();
+        if query.is_empty() {
+            return;
+        }
+        let mut matches: Vec<_> = self
+            .data
+            .channels
+            .iter()
+            .enumerate()
+            .filter_map(|(i, channel)| {
+                if !self.shown(i) {
+                    return None;
+                }
+                // On the Sports destination the search box drives this same list, so it stays
+                // within sport (named PPV/event slots included) instead of matching everything.
+                if self.group == Group::Sports && !is_sport(channel) && !channel.event_slot {
+                    return None;
+                }
+                let name = channel.name.to_lowercase();
+                let rank = if name.starts_with(&query) {
+                    0
+                } else if name.contains(&query) {
+                    1
+                } else if self
+                    .on_now(i)
+                    .is_some_and(|p| p.2.to_lowercase().contains(&query))
+                {
+                    2
+                } else {
+                    return None;
+                };
+                Some((
+                    rank,
+                    !self.data.preferred_regions.contains(&channel.region),
+                    !my_tv(channel),
+                    name.len(),
+                    i,
+                ))
+            })
+            .collect();
         matches.sort_unstable();
-        self.search_rows = matches.into_iter().take(200).map(|(_, _, _, _, i)| i).collect();
+        self.search_rows = matches
+            .into_iter()
+            .take(200)
+            .map(|(_, _, _, _, i)| i)
+            .collect();
     }
 
     pub(crate) fn close_picker(&mut self) -> bool {
@@ -538,7 +575,7 @@ fn select_group(s: &mut State, i: usize, tx: &mut Tx) {
     tx.instant();
 }
 
-fn picker(g: &Guide, h: f32) -> El {
+fn picker(g: &Guide, h: f32, width: f32) -> El {
     let group = g.picker == Some(Picker::Group);
     let count = if group { g.groups.len() } else { 4 };
     let list = col()
@@ -563,7 +600,8 @@ fn picker(g: &Guide, h: f32) -> El {
                     .hover_fill(white(0.12))
                     .cursor(Cursor::Pointer)
                     .child(label(name, 14.0, 500.0, Color::WHITE).truncate())
-                    .tv().on_press(move |s: &mut State, tx: &mut Tx| {
+                    .tv()
+                    .on_press(move |s: &mut State, tx: &mut Tx| {
                         if group {
                             select_group(s, i, tx);
                         } else {
@@ -581,7 +619,7 @@ fn picker(g: &Guide, h: f32) -> El {
             col()
                 .key(if group { "live-groups" } else { "live-days" })
                 .absolute(0.0, if group { 44.0 } else { 90.0 })
-                .w(if group { 330.0 } else { 180.0 })
+                .w((if group { 330.0f32 } else { 180.0 }).min(width))
                 .h((count as f32 * 38.0 + 16.0).min(h - 108.0))
                 .px(8.0)
                 .py(8.0)
@@ -727,20 +765,32 @@ fn guide_page(s: &State, w: f32, h: f32) -> El {
         .h(42.0)
         .gap(8.0)
         .items_center()
-        .child(chip("‹  Live TV").tv().on_press(|s: &mut State, tx: &mut Tx| {
-            s.live.in_guide = false;
-            s.live.close_picker();
-            tx.scroll_to_y("page", 0.0);
-        }))
+        .child(
+            chip("‹  Live TV")
+                .tv()
+                .on_press(|s: &mut State, tx: &mut Tx| {
+                    if s.dest == crate::Dest::Sports { s.select(crate::Dest::Live, tx); return; }
+                    tx.instant();
+                    s.live.in_guide = false;
+                    s.live.close_picker();
+                    tx.scroll_to_y("page", 0.0);
+                }),
+        )
         .child(
             chip(&format!("{}  ▾", g.group.title()))
                 .max_w(218.0)
-                .tv().on_press(|s: &mut State| s.live.picker = Some(Picker::Group)),
+                .tv()
+                .on_press(|s: &mut State| s.live.picker = Some(Picker::Group)),
         )
         .child(
-            label(format!("{} channels", g.rows.len()), 13.0, 500.0, white(0.65))
-                .shrink()
-                .truncate(),
+            label(
+                format!("{} channels", g.rows.len()),
+                13.0,
+                500.0,
+                white(0.65),
+            )
+            .shrink()
+            .truncate(),
         )
         .child(el().grow(1.0));
     if width >= 780.0 {
@@ -769,8 +819,11 @@ fn guide_page(s: &State, w: f32, h: f32) -> El {
         .h(46.0)
         .items_center()
         .child(
-            el().w(TILE)
-                .child(chip(&format!("{}  ▾", day(days))).tv().on_press(|s: &mut State| s.live.picker = Some(Picker::Day))),
+            el().w(TILE).child(
+                chip(&format!("{}  ▾", day(days)))
+                    .tv()
+                    .on_press(|s: &mut State| s.live.picker = Some(Picker::Day)),
+            ),
         )
         .child(ruler);
     let mut root = col()
@@ -786,6 +839,8 @@ fn guide_page(s: &State, w: f32, h: f32) -> El {
             "Loading channels…"
         } else if matches!(g.group, Group::Favourites | Group::MyTv) {
             "Star a channel to add it here."
+        } else if g.group == Group::Sports {
+            "No sports channels in the guide right now."
         } else {
             "No channels yet. Checking for updates…"
         }));
@@ -797,7 +852,9 @@ fn guide_page(s: &State, w: f32, h: f32) -> El {
             .virtual_rows(
                 g.rows.len(),
                 ROW,
-                |s: &State, i| Cow::Owned(s.live.station(i).map(|c| c.key.clone()).unwrap_or_default()),
+                |s: &State, i| {
+                    Cow::Owned(s.live.station(i).map(|c| c.key.clone()).unwrap_or_default())
+                },
                 move |s: &State, i| station_row(s, i, width),
             )
             .virtual_rows_version(g.version);
@@ -819,11 +876,15 @@ fn guide_page(s: &State, w: f32, h: f32) -> El {
         );
         let x = px(g.now - left);
         if x >= 0.0 && x < width - TILE {
-            root = root.child(el().pin(Some(TILE + x), Some(84.0), None, Some(0.0)).w(2.0).fill(white(0.78)));
+            root = root.child(
+                el().pin(Some(TILE + x), Some(84.0), None, Some(0.0))
+                    .w(2.0)
+                    .fill(white(0.78)),
+            );
         }
     }
     if g.picker.is_some() {
-        root = root.child(picker(g, height));
+        root = root.child(picker(g, height, width));
     }
     root
 }
@@ -836,17 +897,43 @@ pub(super) fn page(s: &State, w: f32, h: f32) -> El {
 fn search_page(s: &State, w: f32) -> El {
     let g = &s.live;
     let inset = page_start() + 16.0;
-    let mut page = col().key("page").w_full().h_full().scroll(ScrollSpec::default())
-        .pt(super::header() + 8.0).pb(48.0).gap(12.0)
-        .child(section_title("Channels").pl(inset));
+    let mut page = col()
+        .key("page")
+        .w_full()
+        .h_full()
+        .scroll(ScrollSpec::default())
+        .pt(super::header() + 8.0)
+        .pb(48.0)
+        .gap(12.0)
+        .child(
+            section_title(if g.group == Group::Sports {
+                "Sports channels"
+            } else {
+                "Channels"
+            })
+            .pl(inset),
+        );
     if g.search_rows.is_empty() {
-        return page.child(label(if g.loaded { "No channels or programmes match." } else { "Loading channels…" },
-            14.0, 400.0, c(DIM)).pl(inset));
+        return page.child(
+            label(
+                if g.loaded {
+                    "No channels or programmes match."
+                } else {
+                    "Loading channels…"
+                },
+                14.0,
+                400.0,
+                c(DIM),
+            )
+            .pl(inset),
+        );
     }
     let columns = ((w - inset - 16.0) / 240.0).floor().max(1.0) as usize;
     for chunk in g.search_rows.chunks(columns) {
         let mut line = row().gap(10.0).pl(inset);
-        for &ci in chunk { line = line.child(channel_tile(s, ci, ci)); }
+        for &ci in chunk {
+            line = line.child(channel_tile(s, ci, ci));
+        }
         page = page.child(line);
     }
     page
@@ -1014,6 +1101,7 @@ fn home(s: &State, w: f32, _h: f32) -> El {
             s.live.group = Group::All;
             s.live.filter();
             s.live.in_guide = true;
+            tx.instant();
             tx.scroll_to_y(GRID, 0.0);
         }));
     for (name, group) in [("Sports guide", Group::Sports), ("My TV guide", Group::MyTv)] {
@@ -1021,6 +1109,7 @@ fn home(s: &State, w: f32, _h: f32) -> El {
             s.live.group = group.clone();
             s.live.filter();
             s.live.in_guide = true;
+            tx.instant();
             tx.scroll_to_y(GRID, 0.0);
         }));
     }
@@ -1030,6 +1119,7 @@ fn home(s: &State, w: f32, _h: f32) -> El {
             s.live.group = group.clone();
             s.live.filter();
             s.live.in_guide = true;
+            tx.instant();
             tx.scroll_to_y(GRID, 0.0);
         }));
     }
@@ -1099,6 +1189,7 @@ fn home(s: &State, w: f32, _h: f32) -> El {
                 s.live.group = group.clone();
                 s.live.filter();
                 s.live.in_guide = true;
+                tx.instant();
                 tx.scroll_to_y(GRID, 0.0);
             });
         browse = browse.child(card);

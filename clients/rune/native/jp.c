@@ -82,9 +82,9 @@ typedef struct CacheHooks {
     void *context;
     int (*configure)(void *, int64_t, const uint8_t *, int);
     int (*lookup)(void *, int64_t, uint8_t *, int);
-    void (*store)(void *, int64_t, const uint8_t *, int);
+    void (*store)(void *, int64_t, const uint8_t *, int, int64_t, int64_t);
     int (*has)(void *, int64_t);
-    int (*can_prefetch)(void *);
+    int (*can_prefetch)(void *, int64_t, int64_t, int64_t);
     int64_t (*bytes)(void *);
 } CacheHooks;
 typedef struct CacheIO CacheIO;
@@ -181,7 +181,8 @@ struct CacheIO {
     uint8_t *scratch;
     // Contiguous cached run containing the last served block: [run_start, ahead_block), maintained on
     // the demux thread (the cache map is only touched there); ahead_end is its byte end for jp_stats.
-    int64_t ahead_block;
+    // The run is only ever extended at ahead_block, never rescanned from the served block.
+    int64_t run_start, ahead_block;
     volatile LONG64 ahead_end;
 };
 
@@ -275,8 +276,19 @@ static void tap32_frame(Jp *j, double t) {
     if (n > 0) tap32_append(j, j->tap32_out, n, t);
 }
 
+// Extend the contiguous cached run from ahead_block, publishing its byte end for jp_stats.
+// Demux thread only (the cache map is touched only there).
+static void cache_extend_run(CacheIO *c) {
+    int64_t blocks = (c->size + CACHE_BLOCK - 1) / CACHE_BLOCK;
+    if (c->ahead_block < c->run_start) c->ahead_block = c->run_start;
+    while (c->ahead_block < blocks && c->hooks.has(c->hooks.context, c->ahead_block)) c->ahead_block++;
+    int64_t end = c->ahead_block * (int64_t)CACHE_BLOCK;
+    if (end > c->size) end = c->size;
+    InterlockedExchange64(&c->ahead_end, end);
+}
+
 // Read one source block, using the existing HTTP connection whenever its position already matches.
-static int cache_fetch(CacheIO *c, int64_t block) {
+static int cache_fetch(CacheIO *c, int64_t block, int64_t prefetch_end) {
     int64_t offset = block * (int64_t)CACHE_BLOCK;
     if (offset >= c->size) return AVERROR_EOF;
     int want = (int)((c->size - offset < CACHE_BLOCK) ? c->size - offset : CACHE_BLOCK);
@@ -288,8 +300,19 @@ static int cache_fetch(CacheIO *c, int64_t block) {
     c->block = block;
     c->length = n;
     if (n == want) {
-        c->hooks.store(c->hooks.context, block, c->scratch, n);
-        InterlockedExchange64(&c->j->cached_bytes, c->hooks.bytes(c->hooks.context));
+        int64_t before = c->hooks.bytes(c->hooks.context);
+        c->hooks.store(c->hooks.context, block, c->scratch, n,
+            prefetch_end >= 0 ? c->position / CACHE_BLOCK : -1, prefetch_end);
+        int64_t after = c->hooks.bytes(c->hooks.context);
+        InterlockedExchange64(&c->j->cached_bytes, after);
+        if (after < before) {
+            // Rolling eviction can invalidate the previously published contiguous run.
+            c->run_start = c->ahead_block = c->position / CACHE_BLOCK;
+            cache_extend_run(c);
+        }
+        // A fetched block that continues the run extends the published runway at once, so
+        // prefetching (which never passes through cache_read) still moves it.
+        if (block == c->ahead_block) cache_extend_run(c);
     }
     return n;
 }
@@ -307,15 +330,16 @@ static int cache_read(void *opaque, uint8_t *buf, int size) {
     if (c->block != block || skip >= c->length) {
         int n = c->hooks.lookup(c->hooks.context, block, c->scratch, CACHE_BLOCK);
         if (n > 0) { c->block = block; c->length = n; }
-        else if ((n = cache_fetch(c, block)) < 0) return n;
+        else if ((n = cache_fetch(c, block, -1)) < 0) return n;
         if (skip >= c->length) return AVERROR(EIO);
-        // Extend the contiguous cached run through this block (demux thread only: has() is safe here).
-        int64_t blocks = (c->size + CACHE_BLOCK - 1) / CACHE_BLOCK;
-        if (block != c->ahead_block) c->ahead_block = block;
-        while (c->ahead_block < blocks && c->hooks.has(c->hooks.context, c->ahead_block)) c->ahead_block++;
-        int64_t end = c->ahead_block * (int64_t)CACHE_BLOCK;
-        if (end > c->size) end = c->size;
-        InterlockedExchange64(&c->ahead_end, end);
+        // A block inside the known run needs no rescan: the run's end is already published, and
+        // rescanning from each new block reset it every block (O(run) has() calls per block).
+        // Only a block outside the run (a seek, or past its end) restarts the scan, from itself.
+        if (block < c->run_start || block >= c->ahead_block) {
+            c->run_start = block;
+            c->ahead_block = block;
+            cache_extend_run(c);
+        }
     }
     int n = c->length - skip;
     if (n > size) n = size;
@@ -339,6 +363,11 @@ static int64_t cache_seek(void *opaque, int64_t offset, int whence) {
     if (offset < 0) return AVERROR(EINVAL);
     c->position = offset;
     c->prefetch_block = offset / CACHE_BLOCK;
+    // The old run says nothing about the seek target: drop it until the next read rescans from
+    // there, so jp_stats cannot report the previous position's runway against the new one.
+    c->run_start = c->ahead_block = offset / CACHE_BLOCK;
+    int64_t end = c->ahead_block * (int64_t)CACHE_BLOCK;
+    InterlockedExchange64(&c->ahead_end, end > c->size ? c->size : end);
     return offset;
 }
 
@@ -392,23 +421,25 @@ static int cache_open(Jp *j, const char *url, AVDictionary **options, const Cach
 
 // The demuxer invokes this when the compressed packet queues are full. It reads bytes
 // directly into the disk cache, never adds decoder packets, and never opens a second provider connection.
-// While playing, lookahead is capped at 256 MiB ahead of the demux position so RAM stays flat while
-// keeping minutes of runway on disk; while paused, it fills the cache budget gently.
-#define PREFETCH_AHEAD_BYTES (256LL << 20)
+// The 4 GiB entry includes the opening and recently watched bytes. Aim for 2 GiB of
+// contiguous forward runway while playing, leaving room for both within the budget.
+// A full cache can keep prefetching by recycling old blocks outside the protected runway.
+#define PREFETCH_AHEAD_BYTES (2LL << 30)
 static void cache_prefetch(CacheIO *c, int paused) {
-    if (!c || !c->enabled || !c->hooks.can_prefetch(c->hooks.context)) return;
+    if (!c || !c->enabled) return;
     ULONGLONG now = GetTickCount64();
     if (now < c->next_prefetch) return;
     int64_t pos_block = c->position / CACHE_BLOCK;
-    int64_t block = c->prefetch_block;
+    int64_t block = c->ahead_block;
     if (block < pos_block) block = pos_block;
     int64_t blocks = (c->size + CACHE_BLOCK - 1) / CACHE_BLOCK;
     int64_t limit = paused ? blocks : pos_block + PREFETCH_AHEAD_BYTES / CACHE_BLOCK;
     if (limit > blocks) limit = blocks;
     while (block < limit && c->hooks.has(c->hooks.context, block)) block++;
-    if (block >= limit) return;
-    c->next_prefetch = now + (paused ? 250ULL : 100ULL);
-    if (cache_fetch(c, block) > 0) c->prefetch_block = block + 1;
+    if (block >= limit) { c->prefetch_block = block; return; } // keep the scan: don't redo it next call
+    if (!c->hooks.can_prefetch(c->hooks.context, block, pos_block, limit)) return;
+    c->next_prefetch = now + (paused ? 50ULL : 25ULL);
+    if (cache_fetch(c, block, limit) > 0) c->prefetch_block = block + 1;
 }
 
 static void q_put(Jp *j, Queue *q, const AVPacket *p) {
@@ -1663,17 +1694,23 @@ static int run_tempo(Jp *j, int n) {
     return got;
 }
 
-// Bytes read so far, the latest video time read (seconds), the video's frame rate, and seconds of
-// contiguous cached media ahead of the demuxer's byte position (the disk runway beyond RAM).
-__declspec(dllexport) void jp_stats(Jp *j, long long *bytes, double *read_to, double *fps, double *disk_ahead) {
+// Bytes read so far, the latest video time read (seconds), the video's frame rate, and an estimate of
+// the seconds of contiguous cached media ahead of the demuxer's byte position (the disk runway beyond
+// RAM). The byte-to-seconds conversion assumes a constant bitrate, so callers must not show it as exact.
+__declspec(dllexport) void jp_stats(Jp *j, long long *bytes, double *read_to, double *fps, double *disk_ahead, long long *ram_bytes) {
     *bytes = j->bytes_read;
-    AcquireSRWLockShared(&j->lock); *read_to = j->read_to; ReleaseSRWLockShared(&j->lock);
+    AcquireSRWLockShared(&j->lock);
+    *read_to = j->read_to;
+    *ram_bytes = j->vq.bytes + j->aq.bytes;
+    ReleaseSRWLockShared(&j->lock);
     AVRational r = j->ic->streams[j->vi]->avg_frame_rate;
     *fps = r.den ? av_q2d(r) : 0.0;
     *disk_ahead = 0.0;
     CacheIO *c = j->cache;
     if (c && c->enabled && c->size > 0 && j->ic->duration != AV_NOPTS_VALUE) {
-        int64_t ahead_bytes = (int64_t)c->ahead_end - c->position;
+        // Snapshot both ends atomically: ahead_end is maintained on the demux thread.
+        int64_t ahead_end = (int64_t)InterlockedCompareExchange64(&c->ahead_end, 0, 0);
+        int64_t ahead_bytes = ahead_end - c->position;
         if (ahead_bytes > 0) {
             double dur = (double)j->ic->duration / (double)AV_TIME_BASE;
             if (dur > 0.0) *disk_ahead = (double)ahead_bytes * dur / (double)c->size;

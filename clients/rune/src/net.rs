@@ -158,11 +158,62 @@ mod pool {
         }
     }
 
+    // Bounded, ordered background queue for the fingerprint tap's full-buffer work (gzip + FFT):
+    // a single worker runs jobs FIFO, so a segment flushed on a seek/stop is always sent before
+    // the next generation's, and nothing heavy runs on the UI poll. Jobs are grouped by
+    // (kind, media key, offset); a queued job is replaced only by a longer snapshot of the same
+    // group. Core merges coverage across offsets, and a failed send can be retried. `final_` jobs (seek/stop flush,
+    // completed segments) displace the oldest queued partial when full; partials are dropped.
+    pub struct BgJob { group: String, len: usize, final_: bool, work: Box<dyn FnOnce() + Send> }
+    static BG_QUEUE: Mutex<std::collections::VecDeque<BgJob>> = Mutex::new(std::collections::VecDeque::new());
+    static BG_READY: std::sync::Condvar = std::sync::Condvar::new();
+    static BG_START: std::sync::Once = std::sync::Once::new();
+    const BG_MAX_PENDING: usize = 8;
+
+    /// Submits `work` to the tap queue. True when the job was queued or an equal/longer snapshot
+    /// of its group was already submitted (callers may mark their segment sent); false only when
+    /// a partial was dropped because the queue is full.
+    pub fn background(group: String, len: usize, final_: bool, work: Box<dyn FnOnce() + Send>) -> bool {
+        BG_START.call_once(|| {
+            std::thread::Builder::new().name("jasktv-tap".into()).spawn(|| loop {
+                let job = {
+                    let mut q = BG_QUEUE.lock().unwrap();
+                    while q.is_empty() { q = BG_READY.wait(q).unwrap(); }
+                    q.pop_front().unwrap()
+                };
+                (job.work)();
+            }).ok();
+        });
+        let mut q = BG_QUEUE.lock().unwrap();
+        if let Some(i) = q.iter().position(|j| j.group == group) {
+            if q[i].len >= len { return true; }
+            q.remove(i);
+        }
+        if q.len() >= BG_MAX_PENDING {
+            if !final_ { return false; }
+            let idx = q.iter().position(|j| !j.final_).unwrap_or(0);
+            q.remove(idx);
+        }
+        q.push_back(BgJob { group, len, final_, work });
+        BG_READY.notify_one();
+        true
+    }
+
     pub fn agent() -> &'static ureq::Agent {
         static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
         AGENT.get_or_init(|| ureq::Agent::config_builder().timeout_global(Some(std::time::Duration::from_secs(30))).build().into())
     }
 }
+
+/// Runs `work` on the tap queue (see `pool::background`): bounded, FIFO, one worker. In the
+/// browser there is no tap (engine builds only), so jobs are dropped.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn background(group: String, len: usize, final_: bool, work: impl FnOnce() + Send + 'static) -> bool {
+    pool::background(group, len, final_, Box::new(work))
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn background(_group: String, _len: usize, _final_: bool, _work: impl FnOnce() + Send + 'static) -> bool { false }
 
 /// GETs `path` from the server and hands the parsed answer to `apply` on the UI thread.
 pub fn get<T: DeserializeOwned + Send + 'static>(handle: &AppHandle<State>, path: &str,
@@ -192,6 +243,21 @@ pub fn post_bytes(path: &str, body: Vec<u8>) {
 
 #[cfg(target_arch = "wasm32")]
 pub fn post_bytes(_path: &str, _body: Vec<u8>) {}
+
+/// Only called from the tap worker. Keep compression and delivery on the same bounded queue,
+/// and retry a transient rejection once without flooding the general API pool.
+#[cfg(engine)]
+pub fn post_tap(path: &str, body: &[u8], gzip: bool) {
+    let target = url(path);
+    for attempt in 0..2 {
+        let request = pool::agent().post(&target);
+        let result = if gzip { request.header("Content-Encoding", "gzip").send(body) }
+            else { request.header("Content-Type", "text/plain").send(body) };
+        if result.is_ok() { return; }
+        if attempt == 0 { std::thread::sleep(std::time::Duration::from_secs(1)); }
+    }
+    eprintln!("jasktv: tap upload failed after retry");
+}
 
 /// POSTs a JSON body to `path`; the answer is ignored.
 pub fn post(path: &str, body: String) {

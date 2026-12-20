@@ -117,14 +117,22 @@ pub struct Play {
     pub tap_pts: f64,
     pub tap_from: u64,
     pub head_buf: Vec<i16>,
+    /// Media PTS of `head_buf[0]` (the first sample actually captured, after any discarded
+    /// first samples) — the offset its prints are anchored to.
     pub head_from: f64,
+    /// Same, for the 32 kHz head buffer (its discarded count differs from the 8 kHz one).
+    pub head32_from: f64,
     pub head_done: bool,
     pub head_uploaded: bool,
     /// Head samples already sent in incremental prints uploads (partial heads land during
     /// playback, so a later seek/quit cannot lose the intro).
     pub head_sent: usize,
     pub tail_buf: Vec<i16>,
+    /// Tail samples already submitted for incremental fingerprint comparison.
+    pub tail_sent: usize,
+    /// Media PTS of `tail_buf[0]`; `tail32_from` is the same for the 32 kHz tail buffer.
     pub tail_from: f64,
+    pub tail32_from: f64,
     pub tail_active: bool,
     pub tail_done: bool,
     pub tap32_from: u64,
@@ -138,6 +146,8 @@ pub struct Play {
     pub pcm_head_sent: usize,
     pub pcm_tail_sent: usize,
     pub skips_checked_at: f64,
+    pub intro_provisional: bool,
+    pub credits_provisional: bool,
     /// Live matching: reference intro/credits frames from core, and this play's own prints so far.
     pub intro_ref: Vec<u32>,
     pub credits_ref: Vec<u32>,
@@ -170,7 +180,8 @@ pub struct Play {
     /// Times direct play was tried again after the provider said it was busy (a 5xx: its connection limit).
     #[cfg(engine)]
     pub busy_tries: u32,
-    /// Source keys already tried (and left busy) this play, for auto-fallback; cleared on first picture.
+    /// Source keys already tried (and left busy) this play, for auto-fallback; cleared only
+    /// once this source is actually playing (a first picture during a recovery doesn't count).
     pub tried_sources: Vec<String>,
     /// A busy exhaustion asked poll to fetch sources for auto-fallback.
     pub fallback_requested: bool,
@@ -307,6 +318,8 @@ pub struct State {
     pub results: Option<Vec<Card>>,
     pub homes: [Option<Home>; 2],
     pub library: Option<Library>,
+    server_owned: Option<Vec<Card>>,
+    owned_request: u64,
     pub watching: Vec<Watching>,
     pub watchlist_pending: bool,
     resume_on_start: Option<(Playing, bool)>,
@@ -333,6 +346,12 @@ pub struct State {
     /// The open Sources dialog's list (by the path it came from), and when it was last asked for.
     pub sources: Option<(String, model::Sources)>,
     pub sources_at: f64,
+    /// Generation + path of the Sources request currently wanted: bumped whenever the popover
+    /// is retargeted or closed, so a late answer for a previous title/episode is dropped.
+    sources_gen: u64,
+    sources_target: Option<String>,
+    /// Same guard for the player's Episodes popover (bumped on retarget/close/new play).
+    episodes_gen: u64,
     /// Which sources the dialog shows: 0 all, 1 your server, 2 playlists, 3 torrents.
     pub source_filter: u8,
     /// What the last Save said, for a moment.
@@ -346,6 +365,8 @@ pub struct State {
     pub player_episode_season: Option<i64>,
     /// A busy-exhausted play asked core for its sources to auto-fallback to another copy.
     pub fallback_pending: bool,
+    /// The media key that fallback fetch is for; cleared with it on success, failure or staleness.
+    fallback_for: Option<String>,
     pub play: Option<Play>,
     pub images: Images,
     pub clock: f64,
@@ -643,9 +664,11 @@ impl State {
         self.server_due = 0.0;
         self.homes = [None, None];
         self.library = None;
+        self.server_owned = None;
         self.watching = vec![];
         self.load_home(0);
         self.load_home(1);
+        self.load_owned();
         self.load_library();
         self.load_playlists();
         self.load_settings_keys();
@@ -664,7 +687,7 @@ impl State {
                 s.server_hover = false;
             }
             if !s.signed_in() { s.live = Default::default(); }
-            if joined { s.sign_in_note = None; s.show_sign_in = false; s.load_home(0); s.load_home(1); s.load_library(); s.load_playlists(); s.load_settings_keys(); }
+            if joined { s.sign_in_note = None; s.show_sign_in = false; s.load_home(0); s.load_home(1); s.load_library(); s.load_owned(); s.load_playlists(); s.load_settings_keys(); }
             if s.signed_in() && (joined || s.server_due == 0.0) { s.check_servers(); }
         });
     }
@@ -697,7 +720,8 @@ impl State {
                     .map(ServerState::Connected).unwrap_or(ServerState::Offline),
                 Err(_) => ServerState::Unavailable,
             };
-            if s.dest == Dest::Library && matches!(&s.server, ServerState::Connected(_)) {
+            if matches!(&s.server, ServerState::Connected(_)) && (s.dest == Dest::Library || (0..2).any(|i| s.server_media_pending(i))) {
+                s.load_owned();
                 s.load_library();
             }
             s.server_due = tx.clock() + 30.0;
@@ -717,6 +741,36 @@ impl State {
                 }
             }
             Err(e) => eprintln!("home: {e}"),
+        });
+    }
+
+    /// The Library response carries the media-server catalogue independently of Home. On
+    /// startup it often arrives later than the IPTV shelves, so never freeze the server view
+    /// at the earlier Home snapshot.
+    pub fn owned_cards(&self, i: usize) -> &[Card] {
+        if let Some(cards) = &self.server_owned { return cards; }
+        if let Some(lib) = &self.library {
+            if lib.owned.iter().any(|c| c.show == (i == 1)) { return &lib.owned; }
+        }
+        self.homes[i].as_ref().map_or(&[], |h| h.owned.as_slice())
+    }
+
+    pub fn server_media_pending(&self, i: usize) -> bool {
+        let have = self.owned_cards(i).iter().filter(|c| c.show == (i == 1)).count() as u64;
+        match &self.server {
+            ServerState::Checking => have == 0,
+            ServerState::Connected(server) => server.library.is_some_and(|(films, shows)| have < if i == 1 { shows } else { films }),
+            _ => false,
+        }
+    }
+
+    pub fn load_owned(&mut self) {
+        self.owned_request += 1;
+        let request = self.owned_request;
+        net::get(&self.handle, "/api/owned", move |s: &mut State, result: Result<Vec<Card>, String>, _| {
+            if s.owned_request == request {
+                if let Ok(cards) = result { s.server_owned = Some(cards); }
+            }
         });
     }
 
@@ -847,19 +901,28 @@ impl State {
 
     pub fn select(&mut self, d: Dest, tx: &mut Tx) {
         self.stir(tx);
+        tx.instant();
         let was = self.dest;
         self.dest = d;
         self.live.close_picker();
         if d == Dest::Sports { self.live.show_sports(); }
-        if was == Dest::Sports && d == Dest::Live { self.live.leave_guide(); }
+        // Leaving Sports (to Live or anywhere else) exits its guide page; so does leaving
+        // the live pages altogether — otherwise in_guide stays set and picking Live again
+        // lands back in the guide instead of the Live home.
+        if was == Dest::Sports && d != Dest::Sports { self.live.leave_guide(); }
+        if !d.is_live_page() { self.live.leave_guide(); }
         if d.is_live_page() { self.poll_live(tx); }
         self.open.clear();
-        self.query = TextEdit::new("");
+        // Search text carries between the live pages (it routes to channel search there) and
+        // between the two homes (the same title search), re-routed by the next poll; anywhere
+        // else it clears, as before, so Settings/Library stay reachable from a search.
+        let carry = was != d && ((was.is_live_page() && d.is_live_page()) || (was.home().is_some() && d.home().is_some()));
+        if !carry { self.query = TextEdit::new(""); }
         self.live.set_search(String::new());
         self.searched.clear();
         self.results = None;
         if let Some(i) = d.home() { self.load_home(i); }
-        if d == Dest::Library { self.load_library(); }
+        if d == Dest::Library { self.load_library(); self.load_owned(); }
         if d == Dest::Settings { self.load_matching(); self.load_playlists(); self.load_settings_keys(); }
         tx.scroll_to_y("page", 0.0);
     }
@@ -933,6 +996,7 @@ impl State {
 
     pub fn open_card(&mut self, card: Card, tx: &mut Tx) {
         self.stir(tx);
+        tx.instant();
         self.hover = None;
         let entry = self.title(card);
         self.open.push(entry);
@@ -948,6 +1012,7 @@ impl State {
     /// A person's page: their photo, the facts and biography TMDB has, and what they're known for.
     pub fn open_person(&mut self, p: &Person, tx: &mut Tx) {
         self.stir(tx);
+        tx.instant();
         self.hover = None;
         let id = p.id;
         let card = Card { key: format!("person:{id}"), title: p.name.clone(), poster: p.photo.clone(), ..Default::default() };
@@ -993,11 +1058,12 @@ impl State {
         match self.dest {
             Dest::Movies | Dest::Shows => {
                 let i = self.dest.home()?;
+                if self.server_view[i] { return self.owned_cards(i).iter().filter(|c| (i == 1) == c.show).find_map(pick); }
                 let h = self.homes[i].as_ref()?;
-                if self.server_view[i] { return h.owned.iter().filter(|c| (i == 1) == c.show).find_map(pick); }
                 h.featured.get(self.hero[i] % h.featured.len().max(1)).and_then(pick)
             }
-            Dest::Library => self.watching.first().and_then(|w| pick(&w.card)),
+            Dest::Library => self.watching.iter().find_map(|w| w.art.clone().or_else(|| pick(&w.card)))
+                .or_else(|| self.library.as_ref().and_then(|l| l.watchlist.iter().chain(&l.owned).find_map(pick))),
             Dest::Live | Dest::Sports | Dest::Settings => None,
         }
     }
@@ -1015,6 +1081,7 @@ impl State {
 
     pub fn back(&mut self, tx: &mut Tx) {
         self.stir(tx);
+        tx.instant();
         self.open.pop();
         tx.scroll_to_y("page", 0.0);
     }
@@ -1028,6 +1095,8 @@ impl State {
             let mut path = format!("/api/sources/{}/{tmdb}?{preference}", if card.show { "show" } else { "movie" });
             if let Some((se, ep)) = episode { path.push_str(&format!("&s={se}&e={ep}")); }
             self.sources = None;
+            self.sources_gen += 1;
+            self.sources_target = Some(path.clone());
             self.source_filter = 0;
             self.source_note = None;
             self.fetch_sources(&path, false);
@@ -1040,9 +1109,19 @@ impl State {
     pub fn fetch_sources(&mut self, path: &str, full: bool) {
         self.sources_at = self.clock;
         let asked = path.to_string();
+        let generation = self.sources_gen;
         let target = if full { format!("{path}{}torrents=1", if path.contains('?') { "&" } else { "?" }) } else { path.to_string() };
         net::get(&self.handle, &target, move |s: &mut State, r: Result<model::Sources, String>, _| {
-            let Ok(list) = r else { return };
+            // Stale: the popover was retargeted or closed, or a new play began, since this was asked.
+            if generation != s.sources_gen || s.sources_target.as_deref() != Some(asked.as_str()) { return; }
+            let Ok(list) = r else {
+                // A failed ask for the current target: don't leave a fallback hanging on it.
+                if s.fallback_pending && s.play.as_ref().is_some_and(|p| s.fallback_for.as_deref() == Some(p.item.media_key.as_str())) {
+                    s.fallback_pending = false;
+                    s.fallback_for = None;
+                }
+                return;
+            };
             let open = s.open.last().is_some_and(|o| o.sources.is_some()) || s.player_sources || s.fallback_pending;
             if !open || s.sources.as_ref().is_some_and(|(p, _)| *p != asked) { return; }
             // A quick answer never replaces a full one (it has no torrents).
@@ -1066,17 +1145,22 @@ impl State {
                 });
             }
             s.sources = Some((asked, list));
-            if s.fallback_pending {
-                s.fallback_pending = false;
-                s.try_fallback_switch();
-            }
+            if s.fallback_pending { s.try_fallback_switch(); }
         });
     }
 
     /// Has the server save a source into its library; the dialog shows its progress.
+    /// From the player's popover there may be no title page open (playback started from
+    /// Continue watching), so the playing item itself supplies the identity then.
     pub fn save_source(&mut self, src: &model::Source, episode: Option<(i64, i64)>) {
-        let Some(o) = self.open.last() else { return };
-        let body = serde_json::json!({ "key": src.key, "tmdb": o.card.tmdb, "show": o.card.show,
+        let (tmdb, show, episode) = if self.player_sources {
+            let Some(p) = &self.play else { return };
+            (p.item.tmdb, p.item.show, episode.or_else(|| p.item.season.zip(p.item.episode)))
+        } else {
+            let Some(o) = self.open.last() else { return };
+            (o.card.tmdb, o.card.show, episode)
+        };
+        let body = serde_json::json!({ "key": src.key, "tmdb": tmdb, "show": show,
             "season": episode.map(|e| e.0), "episode": episode.map(|e| e.1), "version": src.version }).to_string();
         self.source_note = Some("Asking the server…".into());
         net::post_then(&self.handle, "/api/save", body, |s: &mut State, r, _| {
@@ -1088,8 +1172,25 @@ impl State {
 
     fn dismiss_sources(&mut self) {
         if let Some(o) = self.open.last_mut() { o.sources = None; }
+        self.reset_player_popovers();
+    }
+
+    /// Closes both player popovers and forgets their lists, filters and any pending fallback,
+    /// invalidating in-flight Sources/Episodes answers. Called wherever playback moves on
+    /// (play/stop/next/finish — switch_source/switch_episode reach it through play()).
+    fn reset_player_popovers(&mut self) {
         self.player_sources = false;
         self.player_episodes = false;
+        self.player_title = None;
+        self.player_episode_season = None;
+        self.sources = None;
+        self.sources_target = None;
+        self.sources_gen += 1;
+        self.episodes_gen += 1;
+        self.source_filter = 0;
+        self.source_note = None;
+        self.fallback_pending = false;
+        self.fallback_for = None;
     }
 
     /// Opens the player's episode selector (shows with a known title only) and fetches its episodes.
@@ -1099,8 +1200,13 @@ impl State {
         self.player_episodes = true;
         self.player_episode_season = p.item.season;
         self.player_title = None;
+        self.episodes_gen += 1;
+        let generation = self.episodes_gen;
         let path = format!("/api/title/show/{tmdb}?{}", self.source_query());
-        net::get(&self.handle, &path, |s: &mut State, r: Result<model::TitlePage, String>, _| {
+        net::get(&self.handle, &path, move |s: &mut State, r: Result<model::TitlePage, String>, _| {
+            // Stale: popover closed/retargeted, or playback moved to another show/title.
+            if generation != s.episodes_gen || !s.player_episodes { return; }
+            if !s.play.as_ref().is_some_and(|p| p.item.tmdb == Some(tmdb) && p.item.show) { return; }
             if let Ok(page) = r { s.player_title = Some(page); }
         });
     }
@@ -1122,7 +1228,10 @@ impl State {
         let Some(p) = &self.play else { return };
         let Some(tmdb) = p.item.tmdb else { return };
         self.fallback_pending = true;
+        self.fallback_for = Some(p.item.media_key.clone());
         let path = self.sources_path(tmdb, p.item.show, p.item.season.zip(p.item.episode));
+        self.sources_gen += 1;
+        self.sources_target = Some(path.clone());
         self.fetch_sources(&path, false);
     }
 
@@ -1140,9 +1249,11 @@ impl State {
         let (show, ep) = (p.item.show, p.item.season.zip(p.item.episode));
         self.player_sources = true;
         self.sources = None;
+        self.sources_gen += 1;
         self.source_filter = 0;
         self.source_note = None;
         let path = self.sources_path(tmdb, show, ep);
+        self.sources_target = Some(path.clone());
         self.fetch_sources(&path, false);
         self.fetch_sources(&path, true);
     }
@@ -1173,8 +1284,17 @@ impl State {
     }
 
     /// After a busy exhaustion fetched the sources: switch to the best untried non-torrent copy.
+    /// Only for the exact play that asked (its media key); the pending state is cleared on
+    /// every path out, so a failed or stale fallback never lingers into the next play.
     fn try_fallback_switch(&mut self) {
-        let Some(p) = &self.play else { return };
+        let Some(p) = &self.play else { self.fallback_pending = false; self.fallback_for = None; return };
+        if self.fallback_for.as_deref() != Some(p.item.media_key.as_str()) {
+            self.fallback_pending = false;
+            self.fallback_for = None;
+            return;
+        }
+        self.fallback_pending = false;
+        self.fallback_for = None;
         if p.error.is_none() || p.item.tmdb.is_none() { return; }
         let Some((_, list)) = &self.sources else { return };
         let current = p.item.media_key.clone();
@@ -1186,7 +1306,60 @@ impl State {
         self.switch_source(item);
     }
 
-    pub fn play(&mut self, item: Playing, queue: Vec<Playing>) {
+    /// Fills missing title identity on the item about to play and its queue. Core's
+    /// continuation plays carry only a media key, a "S{s} E{n} · {name}" title and the show
+    /// name as subtitle; the head item is usually stamped by the UI from its Watching row,
+    /// but queued episodes behind it (and the resume-on-start path, which stamps nothing)
+    /// were not — so the next episode arrived at the player with no tmdb/season/episode and
+    /// its Sources/Episodes popovers and busy-fallback couldn't work. Anchors, in order:
+    /// a Watching row (or the open title's continuation) whose play list contains this media
+    /// key; the head item's own identity inherited by the queue; an "S# E#" title prefix.
+    /// Only missing fields are filled — anything core/UI already stamped wins.
+    fn stamp_play_identity(&self, item: &mut Playing, queue: &mut Vec<Playing>) {
+        fn anchor<'a>(mut rows: impl Iterator<Item = &'a Watching>, key: &str) -> Option<(Option<i64>, bool, Option<(i64, i64)>)> {
+            rows.find_map(|w| {
+                if w.play.as_ref().is_some_and(|p| p.media_key == key) {
+                    Some((w.card.tmdb, w.card.show, w.season.zip(w.episode)))
+                } else if w.play.as_ref().is_some_and(|p| p.next.iter().any(|n| n.media_key == key)) {
+                    Some((w.card.tmdb, w.card.show, None))
+                } else { None }
+            })
+        }
+        let anchor_for = |it: &Playing| -> Option<(Option<i64>, bool, Option<(i64, i64)>)> {
+            anchor(self.watching.iter(), &it.media_key)
+                .or_else(|| self.open.last().and_then(|o| o.page.as_ref()).and_then(|pg| pg.continuation.as_ref())
+                    .and_then(|w| anchor(std::iter::once(w), &it.media_key)))
+                .or_else(|| {
+                    // By show name: the subtitle is the series title core put there.
+                    let sub = it.subtitle.as_deref().filter(|s| !s.is_empty())?;
+                    self.watching.iter().find(|w| w.card.show && (w.name == sub || w.card.title == sub))
+                        .map(|w| (w.card.tmdb, true, None))
+                })
+        };
+        let mut stamp = |it: &mut Playing, inherit: &Playing| {
+            if let Some((tmdb, show, ep)) = anchor_for(it) {
+                if it.tmdb.is_none() { it.tmdb = tmdb; }
+                if show { it.show = true; }
+                if it.season.is_none() && it.episode.is_none() {
+                    if let Some((s, e)) = ep { it.season = Some(s); it.episode = Some(e); }
+                }
+            }
+            if it.tmdb.is_none() { it.tmdb = inherit.tmdb; }
+            if inherit.show { it.show = true; }
+            if it.subtitle.is_none() { it.subtitle = inherit.subtitle.clone(); }
+            if (it.season.is_none() || it.episode.is_none()) {
+                if let Some((s, e)) = parse_episode_label(&it.title) {
+                    if it.season.is_none() { it.season = Some(s); }
+                    if it.episode.is_none() { it.episode = Some(e); }
+                }
+            }
+        };
+        let blank = Playing::default();
+        stamp(item, &blank);
+        for q in queue.iter_mut() { stamp(q, item); }
+    }
+
+    pub fn play(&mut self, mut item: Playing, mut queue: Vec<Playing>) {
         #[cfg(engine)]
         devices::playback_changed(self);
         if let Some(mut old) = self.play.take() {
@@ -1195,14 +1368,16 @@ impl State {
             flush_tap(&mut old);
             if let Some(player) = old.player { player.pause(); }
         }
+        self.reset_player_popovers();
+        self.stamp_play_identity(&mut item, &mut queue);
         let start = item.start.filter(|ms| *ms > 5_000).map(|ms| ms as f64 / 1000.0).unwrap_or(0.0);
         #[cfg(engine)]
         let video = backend::open(net::url(&format!("/api/direct?k={}", enc(&item.media_key))), start, self.waker.clone(), self.prefs.clone(), std::time::Duration::ZERO);
         self.play = Some(Play {
             player: None, previous: None, opened: false, item, queue, offset: start, duration: 0.0,
             saved_at: self.clock, checkpoint: start, last_saved: None, was_playing: false,
-            tap_gen: u32::MAX, tap_pts: -1.0, tap_from: 0, head_buf: vec![], head_from: 0.0, head_done: start >= 30.0, head_uploaded: false, head_sent: 0,
-            tail_buf: vec![], tail_from: 0.0, tail_active: false, tail_done: false, skips_checked_at: 0.0,
+            tap_gen: u32::MAX, tap_pts: -1.0, tap_from: 0, head_buf: vec![], head_from: 0.0, head32_from: 0.0, head_done: start >= 30.0, head_uploaded: false, head_sent: 0,
+            tail_buf: vec![], tail_sent: 0, tail_from: 0.0, tail32_from: 0.0, tail_active: false, tail_done: false, skips_checked_at: 0.0, intro_provisional: false, credits_provisional: false,
             tap32_from: 0, head32_buf: vec![], tail32_buf: vec![], pcm_head_done: start >= 30.0, pcm_head_uploaded: false, pcm_tail_done: false, pcm_head_sent: 0, pcm_tail_sent: 0,
             intro_ref: vec![], credits_ref: vec![], head_prints: vec![], head_carry: vec![],
             tail_prints: vec![], tail_carry: vec![], match_tried_head: 0, match_tried_tail: 0,
@@ -1239,6 +1414,10 @@ impl State {
             p.recovery_tries = 0;
             p.busy_tries = 0;
             p.pause_after_recovery = false;
+            // The new backend starts its tap generation at 0 again: flush what the old one
+            // captured and reset, so its generation can't collide with the old one's.
+            flush_tap(p);
+            reset_tap(p);
             p.video = Some(backend::open(net::url(&format!("/api/direct?k={}", enc(&p.item.media_key))), at,
                 self.waker.clone(), self.prefs.clone(), std::time::Duration::ZERO));
             p.apply_volume();
@@ -1250,7 +1429,7 @@ impl State {
     fn fall_back(&mut self, at: f64) {
         let Some(p) = &mut self.play else { return };
         #[cfg(engine)]
-        { p.video = None; }
+        { flush_tap(p); reset_tap(p); p.video = None; }
         p.close_panels();
         let key = p.item.media_key.clone();
         net::get(&self.handle, &format!("/api/probe?k={}", enc(&key)), move |s: &mut State, r: Result<Probe, String>, _| {
@@ -1270,6 +1449,11 @@ impl State {
         let Some(p) = &mut self.play else { return };
         if p.is_live() { return; }
         let at = if p.duration > 0.0 { at.clamp(0.0, (p.duration - 2.0).max(0.0)) } else { at.max(0.0) };
+        // Flush the segment being left now, not only when poll notices the new tap generation:
+        // a stop/switch before that poll must not lose (or mix) the pre-seek audio. Enqueue
+        // only — the generation branch decides the next segment's capture from here.
+        #[cfg(engine)]
+        enqueue_tap_segments(p, true);
         #[cfg(engine)]
         if let Some(v) = &p.video { v.seek(at); return; }
         if let Some(old) = p.player.take() {
@@ -1294,6 +1478,7 @@ impl State {
     pub fn stop(&mut self, tx: &mut Tx) {
         #[cfg(engine)]
         devices::playback_changed(self);
+        self.reset_player_popovers();
         if self.fullscreen { self.fullscreen = false; tx.set_full_screen(false); }
         let position = self.play.take().and_then(|mut p| {
             #[cfg(engine)]
@@ -1331,6 +1516,7 @@ impl State {
         let body = serde_json::json!({ "key": p.item.media_key, "p": duration, "d": duration, "final": true }).to_string();
         if let Some(player) = &p.player { player.pause(); }
         self.play = None;
+        self.reset_player_popovers();
         if self.fullscreen { self.fullscreen = false; tx.set_full_screen(false); }
         #[cfg(engine)]
         devices::playback_changed(self);
@@ -1351,6 +1537,7 @@ impl State {
         if let Some(pl) = &p.player { pl.pause(); }
         let mut queue = p.queue;
         let item = queue.remove(0);
+        // play() resets the popovers, so the next episode never inherits this one's Sources/Episodes.
         self.play(item, queue);
     }
 }
@@ -1422,47 +1609,110 @@ fn audio_prints_of(buf: &[i16]) -> Vec<u32> {
     jasktv_core::audio_prints(&f)
 }
 
-/// Uploads one tap segment's 32 kHz PCM (gzipped) for core's embedding classifier. This is audio
-/// already decoded for playback — no extra provider stream, and core (wherever it runs) infers.
+/// Queues one tap segment's 32 kHz PCM for core's embedding classifier. The snapshot is
+/// cloned here (the buffer keeps collecting) but the byte conversion and gzip run on net's
+/// background tap worker — never on the UI poll. This is audio already decoded for playback:
+/// no extra provider stream, and core (wherever it runs) infers. True when queued, or when
+/// core already has an equal/longer snapshot of this segment.
 #[cfg(engine)]
-fn upload_pcm_segment(p: &Play, head: bool) {
+fn submit_pcm_segment(p: &Play, head: bool, final_: bool) -> bool {
     let buf = if head { &p.head32_buf } else { &p.tail32_buf };
-    if buf.len() < 30 * 32000 { return; }
-    let mut raw = Vec::with_capacity(buf.len() * 2);
-    for s in buf { raw.extend_from_slice(&s.to_le_bytes()); }
-    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-    {
-        use std::io::Write as _;
-        if gz.write_all(&raw).is_err() { return; }
-    }
-    let Ok(body) = gz.finish() else { return };
-    let from = if head { p.head_from } else { p.tail_from };
-    net::post_bytes(&format!("/api/skips/pcm?k={}&duration={}&kind={}&from={}",
-        enc(&p.item.media_key), p.duration, if head { "head" } else { "tail" }, from), body);
+    if buf.len() < 30 * 32000 { return true; }
+    let samples = buf.clone();
+    let key = p.item.media_key.clone();
+    let duration = p.duration;
+    let from = if head { p.head32_from } else { p.tail32_from };
+    let group = format!("pcm|{}|{}|{from:.6}", key, if head { "head" } else { "tail" });
+    let target = net::url(&format!("/api/skips/pcm?k={}&duration={}&kind={}&from={}", enc(&key), duration, if head { "head" } else { "tail" }, from));
+    let len = samples.len();
+    net::background(group, len, final_, move || {
+        let mut raw = Vec::with_capacity(samples.len() * 2);
+        for s in &samples { raw.extend_from_slice(&s.to_le_bytes()); }
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        {
+            use std::io::Write as _;
+            if gz.write_all(&raw).is_err() { return; }
+        }
+        let Ok(body) = gz.finish() else { return };
+        net::post_tap(&target, &body, true);
+    })
 }
 
-/// Sends one finished tap segment (head from 0, or tail from its start) to core, which compares it
-/// with neighbouring episodes and shares the detected ranges. Nothing is fetched from the provider:
-/// this is audio the engine already decoded to play.
+/// Queues one tap segment's fingerprints for core, which compares it with neighbouring
+/// episodes and shares the detected ranges. The FFT runs on the background tap worker.
+/// Nothing is fetched from the provider: this is audio the engine already decoded to play.
 #[cfg(engine)]
-fn upload_tap_segment(p: &Play, head: bool) {
-    let (prints, from) = if head { (audio_prints_of(&p.head_buf), p.head_from) } else { (audio_prints_of(&p.tail_buf), p.tail_from) };
-    if prints.len() < 234 { return; } // under ~30 s: nothing to compare yet
-    let mut body = serde_json::json!({ "key": p.item.media_key, "duration": p.duration });
-    if head { body["head"] = serde_json::json!({ "from": from, "prints": prints }); }
-    else { body["tail"] = serde_json::json!({ "from": from, "prints": prints }); }
-    net::post("/api/skips/prints", body.to_string());
+fn submit_tap_segment(p: &Play, head: bool, final_: bool) -> bool {
+    let buf = if head { &p.head_buf } else { &p.tail_buf };
+    if buf.len() < 30 * 8000 { return true; }
+    let samples = buf.clone();
+    let key = p.item.media_key.clone();
+    let duration = p.duration;
+    let from = if head { p.head_from } else { p.tail_from };
+    let group = format!("prints|{}|{}|{from:.6}", key, if head { "head" } else { "tail" });
+    let target = net::url("/api/skips/prints");
+    let len = samples.len();
+    net::background(group, len, final_, move || {
+        let prints = audio_prints_of(&samples);
+        if prints.len() < 234 { return; } // under ~30 s: nothing to compare yet
+        let mut body = serde_json::json!({ "key": key, "duration": duration });
+        if head { body["head"] = serde_json::json!({ "from": from, "prints": prints }); }
+        else { body["tail"] = serde_json::json!({ "from": from, "prints": prints }); }
+        net::post_tap(&target, body.to_string().as_bytes(), false);
+    })
 }
 
-/// Uploads whatever tap segments this play collected (called whenever playback of it ends).
+/// Enqueues whatever tap segments this play has collected beyond what was already sent,
+/// without marking them done (a seek flush must not stop the next segment recapturing).
+#[cfg(engine)]
+fn enqueue_tap_segments(p: &Play, final_: bool) {
+    if p.is_live() { return; }
+    if !p.head_done && p.head_buf.len() >= 30 * 8000 && p.head_buf.len() > p.head_sent { submit_tap_segment(p, true, final_); }
+    if !p.pcm_head_done && p.head32_buf.len() >= 30 * 32000 && p.head32_buf.len() > p.pcm_head_sent { submit_pcm_segment(p, true, final_); }
+    if p.tail_active && !p.tail_done && p.tail_buf.len() >= 30 * 8000 && p.tail_buf.len() > p.tail_sent { submit_tap_segment(p, false, final_); }
+    if p.tail_active && !p.pcm_tail_done && p.tail32_buf.len() >= 30 * 32000 && p.tail32_buf.len() > p.pcm_tail_sent { submit_pcm_segment(p, false, final_); }
+}
+
+/// Uploads whatever tap segments this play collected (called whenever playback of it ends),
+/// and marks them sent so the generation branch won't recapture a head core already has.
 #[cfg(engine)]
 fn flush_tap(p: &mut Play) {
     if p.is_live() { return; }
-    if !p.head_done && p.head_buf.len() >= 30 * 8000 { upload_tap_segment(p, true); p.head_done = true; p.head_uploaded = true; }
-    if !p.pcm_head_done && p.head32_buf.len() >= 30 * 32000 { upload_pcm_segment(p, true); p.pcm_head_done = true; p.pcm_head_uploaded = true; }
-    if p.tail_active && !p.tail_done && p.tail_buf.len() >= 30 * 8000 { upload_tap_segment(p, false); p.tail_done = true; }
-    if p.tail_active && !p.pcm_tail_done && p.tail32_buf.len() >= 30 * 32000 { upload_pcm_segment(p, false); p.pcm_tail_done = true; }
+    enqueue_tap_segments(p, true);
+    if !p.head_done && p.head_buf.len() >= 30 * 8000 { p.head_done = true; p.head_uploaded = true; }
+    if !p.pcm_head_done && p.head32_buf.len() >= 30 * 32000 { p.pcm_head_done = true; p.pcm_head_uploaded = true; }
+    if p.tail_active && !p.tail_done && p.tail_buf.len() >= 30 * 8000 { p.tail_done = true; }
+    if p.tail_active && !p.pcm_tail_done && p.tail32_buf.len() >= 30 * 32000 { p.pcm_tail_done = true; }
     if p.tail_done && p.pcm_tail_done { p.tail_active = false; }
+}
+
+/// Drops all in-progress tap capture (after a flush), back to the uninitialised sentinel:
+/// a fresh backend's generation counter starts at 0 and must not collide with the old one's.
+#[cfg(engine)]
+fn reset_tap(p: &mut Play) {
+    p.tap_gen = u32::MAX;
+    p.tap_pts = -1.0;
+    p.tap_from = 0;
+    p.tap32_from = 0;
+    p.head_buf.clear();
+    p.head32_buf.clear();
+    p.tail_buf.clear();
+    p.tail_sent = 0;
+    p.tail32_buf.clear();
+    p.head_from = 0.0;
+    p.head32_from = 0.0;
+    p.tail_from = 0.0;
+    p.tail32_from = 0.0;
+    p.tail_active = false;
+    p.head_sent = 0;
+    p.pcm_head_sent = 0;
+    p.pcm_tail_sent = 0;
+    p.head_prints.clear();
+    p.head_carry.clear();
+    p.tail_prints.clear();
+    p.tail_carry.clear();
+    p.match_tried_head = 0;
+    p.match_tried_tail = 0;
 }
 
 /// Seconds per fingerprint frame (1024 samples at 8 kHz), as core's prints.
@@ -1505,26 +1755,34 @@ fn live_match(prints: &[u32], refr: &[u32]) -> Option<usize> {
     None
 }
 
+/// Samples per tap ring in the engine (both rings hold 8M samples; see jp.c TAP_CAP).
+#[cfg(engine)]
+const TAP_CAP: u64 = 8_000_000;
+
 /// Pulls newly decoded tap samples into the head/tail segment buffers. A tap generation change
-/// (seek/track) restarts the segments: only contiguous audio from a segment's start counts.
+/// (seek/track, or a totals reset from a swapped backend) restarts the segments: only
+/// contiguous audio from a segment's start counts. Offsets are anchored to the media PTS of
+/// the first sample actually captured (`tap_pts` is the generation's first-sample PTS, so a
+/// sample at ring index i is at `tap_pts + i/rate` — including samples discarded here).
 #[cfg(engine)]
 fn poll_tap(p: &mut Play) {
     if p.is_live() { return; }
     let Some(v) = &p.video else { return };
     let (generation, total, total32, tap_pts) = v.tap_state();
-    if generation != p.tap_gen {
+    if generation != p.tap_gen || total < p.tap_from || total32 < p.tap32_from {
         // A seek discards the segment in progress — upload what was watched first (an intro
         // scrubbed past is otherwise lost: it only flushed on stop, or at a full 600s/360s).
-        if !p.head_done && p.head_buf.len() >= 30 * 8000 { upload_tap_segment(p, true); }
-        if !p.pcm_head_done && p.head32_buf.len() >= 30 * 32000 { upload_pcm_segment(p, true); }
-        if p.tail_active && !p.tail_done && p.tail_buf.len() >= 30 * 8000 { upload_tap_segment(p, false); }
-        if p.tail_active && !p.pcm_tail_done && p.tail32_buf.len() >= 30 * 32000 { upload_pcm_segment(p, false); }
+        // Enqueue only: the new segment may recapture (the bg queue drops a shorter resend).
+        enqueue_tap_segments(p, true);
         p.tap_gen = generation;
         p.tap_pts = tap_pts;
-        p.tap_from = total;
-        p.tap32_from = total32;
+        // Preserve every sample from the new generation that still fits in the rings,
+        // including early preroll decoded before the first UI poll.
+        p.tap_from = total.saturating_sub(TAP_CAP);
+        p.tap32_from = total32.saturating_sub(TAP_CAP);
         p.head_buf.clear();
         p.tail_buf.clear();
+        p.tail_sent = 0;
         p.head32_buf.clear();
         p.tail32_buf.clear();
         p.pcm_head_sent = 0;
@@ -1537,32 +1795,71 @@ fn poll_tap(p: &mut Play) {
         p.match_tried_head = 0;
         p.match_tried_tail = 0;
         p.tail_active = false;
+        p.head_from = 0.0;
+        p.head32_from = 0.0;
         if tap_pts >= 0.0 {
-            p.head_from = tap_pts;
-            p.head_done = p.head_uploaded || tap_pts > 30.0;
-            p.pcm_head_done = p.pcm_head_uploaded || tap_pts > 30.0;
+            p.head_from = tap_pts + p.tap_from as f64 / 8000.0;
+            p.head32_from = tap_pts + p.tap32_from as f64 / 32000.0;
+            // Gate on where capture actually starts (30 s in, the intro is already past).
+            p.head_done = p.head_uploaded || p.head_from > 30.0;
+            p.pcm_head_done = p.pcm_head_uploaded || p.head32_from > 30.0;
         }
         return;
     }
     if p.tap_pts < 0.0 {
         if tap_pts < 0.0 { return; }
         p.tap_pts = tap_pts;
-        p.head_from = tap_pts;
-        p.head_done = p.head_uploaded || tap_pts > 2.0;
-        p.pcm_head_done = p.pcm_head_uploaded || tap_pts > 2.0;
+        // Nothing was read yet (tap_from is still where the generation branch left it, 0 —
+        // no samples exist before the first frame that sets tap_pts), so the buffers start
+        // at tap_from/tap32_from within the generation. Same 30 s gate as above: this delayed
+        // branch used to kill capture past 2 s while the generation branch allowed 30 s.
+        p.head_from = tap_pts + p.tap_from as f64 / 8000.0;
+        p.head32_from = tap_pts + p.tap32_from as f64 / 32000.0;
+        p.head_done = p.head_uploaded || p.head_from > 30.0;
+        p.pcm_head_done = p.pcm_head_uploaded || p.head32_from > 30.0;
     }
     let cur_pts = p.tap_pts + p.tap_from as f64 / 8000.0;
     if !p.tail_active && !p.tail_done && p.duration > 0.0 && cur_pts >= p.duration - 360.0 {
         p.tail_active = true;
         p.tail_from = cur_pts;
+        p.tail32_from = p.tap_pts + p.tap32_from as f64 / 32000.0;
         p.tail_buf.clear();
+        p.tail_sent = 0;
         p.tail32_buf.clear();
         p.tail_prints.clear();
         p.tail_carry.clear();
         p.match_tried_tail = 0;
     }
+    // Ring overwrite: samples we haven't read yet were replaced in the ring (the app was
+    // suspended while decoding ran on). The collected segments are discontinuous from here,
+    // so flush what's valid, drop the buffers, and re-anchor at the first sample still held.
+    let first8 = total.saturating_sub(TAP_CAP);
+    let first32 = total32.saturating_sub(TAP_CAP);
+    if p.tap_from < first8 || p.tap32_from < first32 {
+        enqueue_tap_segments(p, true);
+        if p.tap_from < first8 {
+            let at = p.tap_pts + first8 as f64 / 8000.0;
+            if !p.head_done && !p.head_uploaded {
+                p.head_buf.clear(); p.head_prints.clear(); p.head_carry.clear();
+                p.match_tried_head = 0; p.head_sent = 0; p.head_from = at; p.head_done = at > 30.0;
+            }
+            if p.tail_active && !p.tail_done {
+                p.tail_buf.clear(); p.tail_sent = 0; p.tail_prints.clear(); p.tail_carry.clear();
+                p.match_tried_tail = 0; p.tail_from = at;
+            }
+        }
+        if p.tap32_from < first32 {
+            let at = p.tap_pts + first32 as f64 / 32000.0;
+            if !p.pcm_head_done && !p.pcm_head_uploaded {
+                p.head32_buf.clear(); p.pcm_head_sent = 0; p.head32_from = at; p.pcm_head_done = at > 30.0;
+            }
+            if p.tail_active && !p.pcm_tail_done {
+                p.tail32_buf.clear(); p.pcm_tail_sent = 0; p.tail32_from = at;
+            }
+        }
+    }
     if total32 > p.tap32_from {
-        let new32 = v.tap32_read(p.tap32_from, (total32 - p.tap32_from) as usize);
+        let new32 = v.tap32_read(p.tap32_from.max(first32), (total32 - p.tap32_from.max(first32)) as usize);
         p.tap32_from = total32;
         if !p.pcm_head_done {
             let want = (600usize * 32000).saturating_sub(p.head32_buf.len());
@@ -1570,15 +1867,14 @@ fn poll_tap(p: &mut Play) {
             if p.head32_buf.len() >= 600 * 32000 {
                 p.pcm_head_done = true;
                 p.pcm_head_uploaded = true;
-                upload_pcm_segment(p, true);
+                submit_pcm_segment(p, true, true);
                 p.head32_buf.clear();
                 p.head32_buf.shrink_to_fit();
                 p.pcm_head_sent = 0;
             } else if p.head32_buf.len() >= p.pcm_head_sent + 120 * 32000 {
                 // Incremental: core's queue replaces a pending job for this key/head, and its
                 // classifier stops once a range exists, so re-sending the growing head is cheap.
-                upload_pcm_segment(p, true);
-                p.pcm_head_sent = p.head32_buf.len();
+                if submit_pcm_segment(p, true, false) { p.pcm_head_sent = p.head32_buf.len(); }
             }
         }
         if p.tail_active && !p.pcm_tail_done {
@@ -1586,18 +1882,17 @@ fn poll_tap(p: &mut Play) {
             p.tail32_buf.extend_from_slice(&new32[..want.min(new32.len())]);
             if p.tail32_buf.len() >= 360 * 32000 {
                 p.pcm_tail_done = true;
-                upload_pcm_segment(p, false);
+                submit_pcm_segment(p, false, true);
                 p.tail32_buf.clear();
                 p.tail32_buf.shrink_to_fit();
                 p.pcm_tail_sent = 0;
             } else if p.tail32_buf.len() >= p.pcm_tail_sent + 60 * 32000 {
-                upload_pcm_segment(p, false);
-                p.pcm_tail_sent = p.tail32_buf.len();
+                if submit_pcm_segment(p, false, false) { p.pcm_tail_sent = p.tail32_buf.len(); }
             }
         }
     }
     if total > p.tap_from {
-        let new = v.tap_read(p.tap_from, (total - p.tap_from) as usize);
+        let new = v.tap_read(p.tap_from.max(first8), (total - p.tap_from.max(first8)) as usize);
         p.tap_from = total;
         if !p.head_done {
             let want = (600usize * 8000).saturating_sub(p.head_buf.len());
@@ -1607,12 +1902,11 @@ fn poll_tap(p: &mut Play) {
             if p.head_buf.len() >= 600 * 8000 {
                 p.head_done = true;
                 p.head_uploaded = true;
-                upload_tap_segment(p, true);
+                submit_tap_segment(p, true, true);
             } else if p.head_buf.len() >= p.head_sent + 120 * 8000 {
                 // Incremental partial head: already on core long before the full 600s, so a
                 // seek (flushed in the generation branch) or quitting cannot lose the intro.
-                upload_tap_segment(p, true);
-                p.head_sent = p.head_buf.len();
+                if submit_tap_segment(p, true, false) { p.head_sent = p.head_buf.len(); }
             }
         }
         if p.tail_active && !p.tail_done {
@@ -1622,7 +1916,9 @@ fn poll_tap(p: &mut Play) {
             if p.tail_prints.len() < 3000 { feed_prints(&mut p.tail_carry, &mut p.tail_prints, take); }
             if p.tail_buf.len() >= 360 * 8000 {
                 p.tail_done = true;
-                upload_tap_segment(p, false);
+                submit_tap_segment(p, false, true);
+            } else if p.tail_buf.len() >= p.tail_sent + 60 * 8000 {
+                if submit_tap_segment(p, false, false) { p.tail_sent = p.tail_buf.len(); }
             }
         }
     }
@@ -1693,7 +1989,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     // moment; core may still be copying lists), else every 30.
     // Signed out with no playlists there is nothing to fill in: stop the 3 s wake (Settings still works).
     let no_playlists_no_account = !s.in_account() && s.playlists.as_ref().is_some_and(|p| p.is_empty());
-    let waiting = s.account.is_none()
+    let waiting = s.account.is_none() || (s.dest.home().is_some_and(|i| s.server_view[i] && s.server_media_pending(i)))
         || (!no_playlists_no_account && s.homes.iter().any(|h| h.as_ref().is_none_or(|h| h.all.is_empty() && h.shelves.is_empty())));
     // A wake of its own: nothing else may redraw an empty Home.
     if waiting { tx.wake_after(std::time::Duration::from_secs(3)); }
@@ -1702,6 +1998,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         s.check_account();
         // Home again while it isn't there (core may still be fetching the account's playlists).
         if !s.watchlist_pending && !s.removing_watching { s.load_library(); }
+        s.load_owned();
         for i in 0..2 { if s.homes[i].as_ref().is_none_or(|h| h.all.is_empty() && h.shelves.is_empty()) { s.load_home(i); } }
     }
     // The waves move on a 30 Hz clock that redraws only the background, not the view, and only for a few seconds
@@ -1712,7 +2009,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let art = s.current_art();
     if art != s.art {
         s.art = art.clone();
-        if let Some(url) = art { s.tint(url); }
+        if let Some(url) = art { s.tint(url); } else { set_inks(&s.inks, [0.16, 0.17, 0.18]); }
     }
     // The Sources dialog follows what the server is saving, every 2 s.
     if s.open.last().is_some_and(|o| o.sources.is_some()) && now - s.sources_at > 2.0 {
@@ -1730,6 +2027,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             s.live.set_search(q.clone());
         } else if q.is_empty() { s.results = None; } else {
             s.open.clear();
+            s.live.set_search(String::new());
             let asked = q.clone();
             net::get(&s.handle, &format!("/api/search?q={}", enc(&q)), move |s: &mut State, r: Result<Vec<Card>, String>, _| {
                 if s.searched == asked { s.results = Some(r.unwrap_or_default()); }
@@ -1778,7 +2076,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         if p.video.as_ref().is_some_and(|v| v.ended()) { flush_tap(p); }
         // Ranges core detected from prints other plays sent (this episode's neighbours included):
         // ask while playing so a later episode knows its intro before it starts.
-        if !p.is_live() && now - p.skips_checked_at >= 30.0 && (p.item.intro.is_none() || p.item.credits.is_none() || p.intro_ref.is_empty() || p.credits_ref.is_empty()) {
+        if !p.is_live() && now - p.skips_checked_at >= 30.0 && (p.item.intro.is_none() || p.item.credits.is_none() || p.intro_provisional || p.credits_provisional || p.intro_ref.is_empty() || p.credits_ref.is_empty()) {
             p.skips_checked_at = now;
             let asked = p.item.media_key.clone();
             net::get(&s.handle, &format!("/api/skips?k={}", enc(&asked)), move |s: &mut State, r: Result<serde_json::Value, String>, _| {
@@ -1788,12 +2086,17 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                             let a = o.as_array()?;
                             Some([a.first()?.as_f64()?, a.get(1)?.as_f64()?])
                         };
-                        if p.item.intro.is_none() { p.item.intro = range(&v["intro"]); }
-                        if p.item.credits.is_none() {
-                            if let Some(r) = range(&v["credits"]) {
+                        if p.item.intro.is_none() || p.intro_provisional {
+                            p.item.intro = range(&v["intro"]);
+                            p.intro_provisional = v["introProvisional"] == true;
+                        }
+                        if p.item.credits.is_none() || p.credits_provisional {
+                            let credits = range(&v["credits"]);
+                            if let Some(r) = credits {
                                 eprintln!("jasktv: credits {}:{:02}–{}:{:02} for {}", (r[0] / 60.0) as u32, (r[0] % 60.0) as u32, (r[1] / 60.0) as u32, (r[1] % 60.0) as u32, p.item.media_key);
-                                p.item.credits = Some(r);
                             }
+                            p.item.credits = credits;
+                            p.credits_provisional = v["creditsProvisional"] == true;
                         }
                         let u32s = |o: &serde_json::Value| -> Vec<u32> {
                             o.as_array().map(|a| a.iter().filter_map(|n| n.as_u64().and_then(|u| u32::try_from(u).ok())).collect()).unwrap_or_default()
@@ -1807,14 +2110,16 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         #[cfg(engine)]
         if let Some(v) = &p.video {
             if p.is_live() { p.duration = 0.0; }
-            let was_opened = p.opened;
             p.opened |= !v.loading();
-            if !was_opened && p.opened { p.tried_sources.clear(); }
+            // Source attempts are preserved until this source is actually playing — a
+            // first picture on a backend that then fails must not forget what was tried.
+            if p.opened && v.playing() && p.error.is_none() { p.tried_sources.clear(); }
             let (intro, credits) = v.skips();
-            if p.item.intro.is_none() { p.item.intro = intro; }
-            if p.item.credits.is_none() {
+            if intro.is_some() && (p.item.intro.is_none() || p.intro_provisional) { p.item.intro = intro; p.intro_provisional = false; }
+            if credits.is_some() && (p.item.credits.is_none() || p.credits_provisional) {
                 if let Some(r) = credits { eprintln!("jasktv: credits {}:{:02}–{}:{:02} for {}", (r[0] / 60.0) as u32, (r[0] % 60.0) as u32, (r[1] / 60.0) as u32, (r[1] % 60.0) as u32, p.item.media_key); }
                 p.item.credits = credits;
+                p.credits_provisional = false;
             }
             if p.pause_after_recovery && !v.loading() {
                 v.set_playing(false);
@@ -1830,6 +2135,8 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                     p.offset = at;
                     p.opened = false;
                     p.pause_after_recovery |= !was_playing;
+                    flush_tap(p);
+                    reset_tap(p);
                     let url = net::url(&format!("/api/direct?k={}", enc(&p.item.media_key)));
                     p.video = Some(backend::open(url, at, waker.clone(), prefs.clone(), std::time::Duration::from_secs(1)));
                     p.apply_volume();
@@ -1843,6 +2150,8 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                     eprintln!("jasktv: the provider is busy ({why}); trying again ({})", p.busy_tries);
                     let at = if p.is_live() { 0.0 } else { p.checkpoint };
                     let url = net::url(&format!("/api/direct?k={}", enc(&p.item.media_key)));
+                    flush_tap(p);
+                    reset_tap(p);
                     // 2 s apart, about 20 s in all: providers can take that long to let go of a closed stream.
                     p.video = Some(backend::open(url, at, waker.clone(), prefs.clone(), std::time::Duration::from_secs(2)));
                     p.apply_volume();
@@ -1859,6 +2168,8 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 // every 10 s after the fast retries above, for as long as the player stays open.
                 if busy { p.retry_at = now + 10.0; if p.item.tmdb.is_some() { p.fallback_requested = true; } }
                 p.offset = p.checkpoint;
+                flush_tap(p);
+                reset_tap(p);
                 p.video = None;
                 save_position(&s.handle, p, true);
                 tx.wake_after(std::time::Duration::from_millis(250));
@@ -1876,6 +2187,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         if matches!(state, Some(rune::PlayerState::Playing | rune::PlayerState::Ready)) {
             p.opened = true;
             p.previous = None;
+            if matches!(state, Some(rune::PlayerState::Playing)) { p.tried_sources.clear(); }
         }
         if matches!(state, Some(rune::PlayerState::Failed(_))) && p.error.is_none() {
             p.previous = None;
@@ -1909,6 +2221,19 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     changed || changed_stats
 }
 
+/// "S{s} E{n} · {name}" / "S{s} E{n}" (core's continuation titles and episode labels) → (s, e).
+fn parse_episode_label(title: &str) -> Option<(i64, i64)> {
+    let t = title.trim_start();
+    fn num(s: &str) -> Option<(i64, &str)> {
+        let end = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+        if end == 0 { return None; }
+        Some((s[..end].parse().ok()?, &s[end..]))
+    }
+    let (season, rest) = num(t.strip_prefix('S')?)?;
+    let (episode, rest) = num(rest.trim_start().strip_prefix('E')?)?;
+    if rest.is_empty() || rest.starts_with([' ', '·']) { Some((season, episode)) } else { None }
+}
+
 pub fn enc(s: &str) -> String {
     s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
@@ -1919,6 +2244,31 @@ fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.devices.open { return false; }
     if s.play.is_none() { s.stir(tx); }
     if s.play.is_some() {
+        // A player popover is modal: arrows/OK/space belong to its focus list, not to seek
+        // and play/pause behind it. Only transport media keys (and Escape) act here.
+        if s.player_sources || s.player_episodes {
+            match &ev.key {
+                Key::Escape => { s.dismiss_sources(); return true; }
+                Key::Media(m) => {
+                    use rune::MediaKey;
+                    let (playing, live, queued, t) = {
+                        let p = s.play.as_ref().unwrap();
+                        (p.playing(), p.is_live(), !p.queue.is_empty(), p.time())
+                    };
+                    match m {
+                        MediaKey::PlayPause => { if let Some(p) = &mut s.play { p.toggle(); } }
+                        MediaKey::Play => { if !playing { if let Some(p) = &mut s.play { p.toggle(); } } }
+                        MediaKey::Pause => { if playing { if let Some(p) = &mut s.play { p.toggle(); } } }
+                        MediaKey::Next => { if live { s.channel(1); } else if queued { s.next(tx); } else { return false; } }
+                        MediaKey::Previous => { if live { s.channel(-1); } else if t > 15.0 { s.seek_to(0.0); } else { return false; } }
+                        MediaKey::Stop => s.stop(tx),
+                        _ => return false,
+                    }
+                    return true;
+                }
+                _ => return false,
+            }
+        }
         let p = s.play.as_mut().unwrap();
         // On a TV remote, arrows and OK seek and pause while the controls are hidden, then move between and press them.
         #[cfg(target_os = "android")]
@@ -1927,6 +2277,9 @@ fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         let t = p.time();
         #[cfg(target_os = "android")]
         if !hidden && matches!(&ev.key, Key::Left | Key::Right | Key::Enter) { return false; }
+        // The Tracks/Speed menu rows take arrow focus; don't let arrows seek/volume over it.
+        if p.player_menu.is_some() && matches!(&ev.key, Key::Left | Key::Right | Key::Up | Key::Down) { return false; }
+        let ctrl = ev.mods.ctrl || ev.mods.cmd;
         match &ev.key {
             #[cfg(target_os = "android")]
             Key::Enter => { p.toggle(); tx.focus("pause", true); return true; }
@@ -1951,12 +2304,12 @@ fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 }
                 return true;
             }
-            Key::Text(k) if k.eq_ignore_ascii_case("m") => { p.adjust_volume(None); return true; }
+            Key::Text(k) if !ctrl && k.eq_ignore_ascii_case("m") => { p.adjust_volume(None); return true; }
             Key::Escape if s.player_sources || s.player_episodes => { s.dismiss_sources(); return true; }
             Key::Escape if p.panels_open() => { p.close_panels(); return true; }
             Key::Escape => { if s.fullscreen { tx.instant(); s.fullscreen = false; tx.set_full_screen(false); } else { s.stop(tx); } return true; }
-            Key::Text(k) if k == " " || k.eq_ignore_ascii_case("k") => { p.toggle(); return true; }
-            Key::Text(k) if k.eq_ignore_ascii_case("f") => { tx.instant(); s.fullscreen = !s.fullscreen; tx.set_full_screen(s.fullscreen); return true; }
+            Key::Text(k) if !ctrl && (k == " " || k.eq_ignore_ascii_case("k")) => { p.toggle(); return true; }
+            Key::Text(k) if !ctrl && k.eq_ignore_ascii_case("f") => { tx.instant(); s.fullscreen = !s.fullscreen; tx.set_full_screen(s.fullscreen); return true; }
             Key::Left if p.is_live() => { s.channel(-1); return true; }
             Key::Right if p.is_live() => { s.channel(1); return true; }
             Key::Left => { s.seek_to(t - 10.0); return true; }
@@ -1966,14 +2319,14 @@ fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if matches!(&ev.key, Key::Escape) && s.pin_entry.take().is_some() { return true; }
     if matches!(&ev.key, Key::Escape) && std::mem::take(&mut s.tv_keys) { return true; }
-    if s.dest.is_live_page() && matches!(&ev.key, Key::Escape) && (s.live.close_picker() || (s.open.is_empty() && s.live.leave_guide())) { return true; }
+    if s.dest.is_live_page() && matches!(&ev.key, Key::Escape) && (s.live.close_picker() || (s.open.is_empty() && s.live.leave_guide())) { tx.instant(); return true; }
     // Leave Escape, focus and activation to Rune's modal before the page shortcuts see them.
     if s.open.last().is_some_and(|o| o.sources.is_some()) { return false; }
     let ctrl = ev.mods.ctrl || ev.mods.cmd;
     match &ev.key {
         Key::Text(t) if ctrl && t.eq_ignore_ascii_case("f") => { tx.focus("search", true); true }
         Key::Text(t) if ctrl && t == "," => { s.select(Dest::Settings, tx); true }
-        Key::Text(t) if ctrl && ["1", "2", "3", "4"].contains(&t.as_str()) => {
+        Key::Text(t) if ctrl && ["1", "2", "3", "4", "5"].contains(&t.as_str()) => {
             let i: usize = t.parse().unwrap_or(1);
             s.select(Dest::ALL[i - 1], tx);
             true
@@ -2039,6 +2392,7 @@ pub fn start() {
             }
         }
         s.load_library();
+        s.load_owned();
         net::get(&s.handle, "/api/watching", |s, r: Result<Vec<Watching>, String>, _| {
             if s.library.is_none() {
                 if let Ok(rows) = r { s.watching = rows; }
@@ -2080,6 +2434,7 @@ pub fn start() {
         results: None,
         homes: [None, None],
         library: None,
+        server_owned: None, owned_request: 0,
         watchlist_pending: false,
         resume_on_start: None,
         library_request: 0,
@@ -2097,7 +2452,7 @@ pub fn start() {
         hero_at: 0.0,
         hover_row: None,
         probes: HashMap::new(),
-        sources: None, sources_at: 0.0, source_filter: 0, source_note: None, player_sources: false, fallback_pending: false,
+        sources: None, sources_at: 0.0, sources_gen: 0, sources_target: None, episodes_gen: 0, source_filter: 0, source_note: None, player_sources: false, fallback_pending: false, fallback_for: None,
         player_episodes: false, player_title: None, player_episode_season: None,
         play: None,
         images: Images { cache: None, slots: RefCell::new(HashMap::new()) },

@@ -2,7 +2,7 @@
 //! so fetching into the cache and reading from it use the same provider connection.
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -10,21 +10,27 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 pub const BLOCK: usize = 512 * 1024;
-/// Per-file and whole-cache caps: a 10 GiB episode shouldn't quietly keep 10 GiB. Beyond the entry
-/// cap, blocks simply aren't stored (playback reads from the provider as usual, rewinds within the
-/// stored prefix still hit disk); other entries prune LRU down to the total at each open.
+/// Per-file and whole-cache caps, on the data file's physical length (slots stride BLOCK apart,
+/// holes included): a 10 GiB episode shouldn't quietly keep 10 GiB. At the entry cap, storage
+/// rolls: new blocks evict the oldest fetched blocks outside the protected head (the file's first
+/// quarter by block number), keeping the head and the most recently fetched tail. An existing
+/// entry over a shrunk cap is compacted in place down to it (see `compact`), never wiped, and
+/// other entries prune LRU down to the total at each open.
 const ENTRY_LIMIT: u64 = 4 << 30;
 const TOTAL_LIMIT: u64 = 8 << 30;
 const FREE_RESERVE: u64 = 4 << 30;
 const EMPTY: u64 = u64::MAX;
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct Index {
     size: u64,
     fingerprint: String,
     // Each position is a fixed-size disk slot. The value names the source block in that slot.
     // Slots are in fetch order; EMPTY marks a hole left by retention eviction.
     slots: Vec<u64>,
+    /// Source blocks in fetch order, including after a slot has been reused.
+    #[serde(default)]
+    recent: Vec<u64>,
 }
 
 pub struct DiskCache {
@@ -47,9 +53,9 @@ pub struct CacheHooks {
     pub context: *mut c_void,
     pub configure: extern "C" fn(*mut c_void, i64, *const u8, i32) -> i32,
     pub lookup: extern "C" fn(*mut c_void, i64, *mut u8, i32) -> i32,
-    pub store: extern "C" fn(*mut c_void, i64, *const u8, i32),
+    pub store: extern "C" fn(*mut c_void, i64, *const u8, i32, i64, i64),
     pub has: extern "C" fn(*mut c_void, i64) -> i32,
-    pub can_prefetch: extern "C" fn(*mut c_void) -> i32,
+    pub can_prefetch: extern "C" fn(*mut c_void, i64, i64, i64) -> i32,
     pub bytes: extern "C" fn(*mut c_void) -> i64,
 }
 
@@ -72,61 +78,105 @@ impl DiskCache {
     }
 
     fn configure(&mut self, size: u64, first: &[u8]) -> bool {
-        if size == 0 || first.len() != BLOCK.min(size as usize) { return false; }
+        if size == 0 || first.len() != BLOCK.min(size as usize) {
+            return false;
+        }
         let fingerprint = format!("{:x}", Sha256::digest(first));
-        let mut existing: Index = fs::read(self.dir.join("index.json")).ok()
-            .and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let mut existing: Index = fs::read(self.dir.join("index.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
         let blocks = size.div_ceil(BLOCK as u64);
         let file_len = self.file.metadata().map(|m| m.len()).unwrap_or(0);
-        let valid = existing.size == size && existing.fingerprint == fingerprint
-            && existing.slots.iter().enumerate().all(|(slot, &block)| {
-                block == EMPTY || (block < blocks && slot as u64 * BLOCK as u64 + block_len(size, block) as u64 <= file_len)
-            });
-        if !valid {
-            if self.file.set_len(0).is_err() { return false; }
-            existing = Index { size, fingerprint, ..Default::default() };
+        // A different size or fingerprint is a different file: its bytes are worthless, so wipe.
+        // Within the same file, drop only the slots that are invalid or duplicated (a torn write,
+        // a truncated tail) and keep everything else.
+        let same = existing.size == size && existing.fingerprint == fingerprint;
+        if same {
+            let mut seen: HashSet<u64> = HashSet::new();
+            for (i, slot) in existing.slots.iter_mut().enumerate() {
+                let b = *slot;
+                if b == EMPTY {
+                    continue;
+                }
+                let ok =
+                    b < blocks && i as u64 * BLOCK as u64 + block_len(size, b) as u64 <= file_len;
+                if !ok || !seen.insert(b) {
+                    *slot = EMPTY;
+                }
+            }
+            let mut ordered = HashSet::new();
+            existing.recent.retain(|b| seen.contains(b) && ordered.insert(*b));
+            for &b in &existing.slots {
+                if b != EMPTY && ordered.insert(b) { existing.recent.push(b); }
+            }
+        } else {
+            if self.file.set_len(0).is_err() {
+                return false;
+            }
+            existing = Index {
+                size,
+                fingerprint,
+                ..Default::default()
+            };
         }
         let want = size.min(ENTRY_LIMIT);
         let other = prune(&self.root, &self.dir, TOTAL_LIMIT.saturating_sub(want));
         let current = self.file.metadata().map(|m| m.len()).unwrap_or(0);
-        let free_budget = free_bytes(&self.root).saturating_sub(FREE_RESERVE).saturating_add(current);
+        let free_budget = free_bytes(&self.root)
+            .saturating_sub(FREE_RESERVE)
+            .saturating_add(current);
         let limit = want.min(TOTAL_LIMIT.saturating_sub(other)).min(free_budget);
-        if limit == 0 { return false; }
+        if limit == 0 {
+            return false;
+        }
         self.limit_bytes = limit;
-        // Oversized entry (e.g. cached whole under a larger cap): keep its head (instant open and
-        // intros) and its most recently fetched tail (where playback stopped, so resume is instant),
-        // evict the middle to EMPTY holes. Never wipe the entry wholesale.
-        let held: u64 = existing.slots.iter().filter(|&&b| b != EMPTY).map(|&b| block_len(size, b) as u64).sum();
-        if held > limit {
-            let mut keep = vec![false; existing.slots.len()];
-            let mut head_budget = limit / 4;
-            for (i, &b) in existing.slots.iter().enumerate() {
-                if b == EMPTY { continue; }
-                let bl = block_len(size, b) as u64;
-                if bl <= head_budget { keep[i] = true; head_budget -= bl; }
-            }
-            let mut tail_budget = limit - limit / 4;
-            for i in (0..existing.slots.len()).rev() {
-                let b = existing.slots[i];
-                if b == EMPTY || keep[i] { continue; }
-                let bl = block_len(size, b) as u64;
-                if bl <= tail_budget { keep[i] = true; tail_budget -= bl; }
-            }
-            for (i, s) in existing.slots.iter_mut().enumerate() {
-                if !keep[i] { *s = EMPTY; }
+        self.index = existing;
+        // Oversized entry (cached whole under a larger cap, or holes from dropped slots pushing
+        // the physical file past the cap): keep the head (lowest blocks: instant open and intros)
+        // and the most recently fetched tail (where playback stopped, so resume is instant), and
+        // compact the survivors down in the same file. Never wipe the entry wholesale.
+        let held: u64 = self
+            .index
+            .slots
+            .iter()
+            .filter(|&&b| b != EMPTY)
+            .map(|&b| block_len(size, b) as u64)
+            .sum();
+        if same && (held > limit || current > limit) {
+            let keep = retention_keep(&self.index.slots, &self.index.recent, limit);
+            if !self.compact(&keep) {
+                self.enabled = false;
+                return false;
             }
         }
-        self.lookup = existing.slots.iter().enumerate().filter(|(_, b)| **b != EMPTY)
-            .map(|(i, &b)| (b, i)).collect();
-        self.index = existing;
-        self.cached_bytes = self.lookup.keys().map(|&block| block_len(size, block) as u64).sum();
+        self.lookup = self
+            .index
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| **b != EMPTY)
+            .map(|(i, &b)| (b, i))
+            .collect();
+        self.cached_bytes = self
+            .lookup
+            .keys()
+            .map(|&block| block_len(size, block) as u64)
+            .sum();
         self.enabled = true;
         self.dirty = 1;
-        if self.commit().is_err() { self.enabled = false; return false; }
-        self.store(0, first);
+        if self.commit().is_err() {
+            self.enabled = false;
+            return false;
+        }
+        self.store(0, first, None);
         // Persist identity before any remaining data can be used by another session.
-        if self.commit().is_err() { self.enabled = false; }
-        if self.enabled { self.pin(); }
+        if self.commit().is_err() {
+            self.enabled = false;
+        }
+        if self.enabled {
+            self.pin();
+        }
         self.enabled
     }
 
@@ -138,6 +188,64 @@ impl DiskCache {
         }
     }
 
+    /// Rewrite the kept blocks to the front of the same data file, in slot order, then truncate
+    /// away the dropped tail and holes. Copying forward is safe in place: a kept block's target
+    /// slot is never ahead of its source slot, and each block is buffered before its target is
+    /// written. The on-disk index is only replaced (by `commit`, after this syncs) once the file
+    /// matches it; the entry lock means no other session can read the file meanwhile.
+    fn compact(&mut self, keep: &[bool]) -> bool {
+        let size = self.index.size;
+        let original = self.index.slots.clone();
+        let mut buf = vec![0u8; BLOCK];
+        let mut slots: Vec<u64> = Vec::with_capacity(keep.iter().filter(|&&k| k).count());
+        // Persist an index that does not point at any destination slot about to be overwritten.
+        // If power is lost before the final index commit, the remaining old mappings are safe.
+        let mut target = 0;
+        for (slot, &b) in original.iter().enumerate() {
+            if b == EMPTY || !keep[slot] { continue; }
+            if target != slot { self.index.slots[target] = EMPTY; }
+            target += 1;
+        }
+        self.dirty = 1;
+        if self.commit().is_err() { return false; }
+        for (slot, &b) in original.iter().enumerate() {
+            if b == EMPTY || !keep[slot] {
+                continue;
+            }
+            let target = slots.len();
+            if target != slot {
+                let len = block_len(size, b);
+                if self
+                    .file
+                    .seek(SeekFrom::Start(slot as u64 * BLOCK as u64))
+                    .and_then(|_| self.file.read_exact(&mut buf[..len]))
+                    .is_err()
+                {
+                    return false;
+                }
+                if self
+                    .file
+                    .seek(SeekFrom::Start(target as u64 * BLOCK as u64))
+                    .and_then(|_| self.file.write_all(&buf[..len]))
+                    .is_err()
+                {
+                    return false;
+                }
+            }
+            slots.push(b);
+        }
+        let end = slots.last().map_or(0, |&b| {
+            (slots.len() as u64 - 1) * BLOCK as u64 + block_len(size, b) as u64
+        });
+        if self.file.set_len(end).is_err() || self.file.sync_data().is_err() {
+            return false;
+        }
+        self.index.slots = slots;
+        let retained: HashSet<_> = self.index.slots.iter().copied().collect();
+        self.index.recent.retain(|b| retained.contains(b));
+        true
+    }
+
     fn lookup(&mut self, block: u64, buf: &mut [u8]) -> usize {
         if !self.enabled { return 0; }
         let Some(&slot) = self.lookup.get(&block) else { return 0 };
@@ -146,6 +254,7 @@ impl DiskCache {
         if self.file.seek(SeekFrom::Start(slot as u64 * BLOCK as u64)).and_then(|_| self.file.read_exact(&mut buf[..len])).is_err() {
             // Make the invalid slot unavailable before it can be reused.
             self.lookup.remove(&block);
+            self.index.recent.retain(|&b| b != block);
             self.cached_bytes = self.cached_bytes.saturating_sub(len as u64);
             self.index.slots[slot] = EMPTY;
             self.dirty += 1;
@@ -155,28 +264,89 @@ impl DiskCache {
         len
     }
 
-    fn store(&mut self, block: u64, buf: &[u8]) {
-        if !self.enabled || buf.is_empty() || buf.len() != block_len(self.index.size, block) || self.lookup.contains_key(&block) { return; }
-        // Byte cap reached: keep everything already loaded for this file. Evicting its earliest blocks
-        // (round-robin from slot 0) is exactly what makes a far rewind redownload; instead new blocks
-        // simply aren't cached this play (reads still come from the provider as usual).
-        if self.cached_bytes + buf.len() as u64 > self.limit_bytes { return; }
-        let slot = if let Some(i) = self.index.slots.iter().position(|&s| s == EMPTY) {
+    fn evictable(&self, block: u64, runway: Option<(u64, u64)>) -> bool {
+        let head_bytes = (self.limit_bytes / 4).max(BLOCK as u64);
+        // Keep the compressed RAM queue and the immediate rewind region on disk too.
+        const BEHIND: u64 = (192 << 20) / BLOCK as u64;
+        block.saturating_mul(BLOCK as u64) >= head_bytes
+            && self.lookup.contains_key(&block)
+            && runway.is_none_or(|(position, limit)| block < position.saturating_sub(BEHIND) || block >= limit)
+    }
+
+    fn can_prefetch(&self, block: u64, position: u64, end: u64) -> bool {
+        if !self.enabled { return false; }
+        let len = block_len(self.index.size, block) as u64;
+        if len == 0 { return false; }
+        let slot_fits = |i: usize| i as u64 * BLOCK as u64 + len <= self.limit_bytes;
+        self.index.slots.iter().enumerate().any(|(i, &b)| b == EMPTY && slot_fits(i))
+            || (slot_fits(self.index.slots.len()) && free_bytes(&self.root) >= FREE_RESERVE + BLOCK as u64)
+            || self.index.recent.iter().any(|&b| self.evictable(b, Some((position, end))))
+    }
+
+    fn store(&mut self, block: u64, buf: &[u8], runway: Option<(u64, u64)>) {
+        if !self.enabled
+            || buf.is_empty()
+            || buf.len() != block_len(self.index.size, block)
+            || self.lookup.contains_key(&block)
+        {
+            return;
+        }
+        // Byte cap reached: roll the window instead of stopping. Evict the oldest fetched blocks
+        // outside the protected head (blocks starting within the first quarter of the cap, by
+        // block number) to make room, so the head stays for instant opens and intros while the
+        // most recently fetched tail follows playback. A far rewind into an evicted block simply
+        // redownloads it (and evicts in turn); reads always still come from the provider as usual.
+        let limit = self.limit_bytes;
+        let slot_fits = |i: usize| i as u64 * BLOCK as u64 + buf.len() as u64 <= limit;
+        let has_slot = self.index.slots.iter().enumerate().any(|(i, &b)| b == EMPTY && slot_fits(i));
+        let can_append = self.index.slots.len() as u64 * BLOCK as u64 + buf.len() as u64 <= self.limit_bytes;
+        if self.cached_bytes + buf.len() as u64 > self.limit_bytes || (!has_slot && (!can_append || free_bytes(&self.root) < FREE_RESERVE + BLOCK as u64)) {
+            // Invalidate a small batch durably before reusing their physical slots. A crash
+            // after writing new data cannot expose an old block index pointing at those bytes.
+            let evictions: Vec<u64> = self.index.recent.iter().copied()
+                .filter(|&b| self.evictable(b, runway))
+                .take(32).collect();
+            if evictions.is_empty() { return; }
+            for b in &evictions {
+                if let Some(slot) = self.lookup.remove(b) {
+                    self.index.slots[slot] = EMPTY;
+                    self.cached_bytes = self.cached_bytes.saturating_sub(block_len(self.index.size, *b) as u64);
+                }
+            }
+            self.index.recent.retain(|b| !evictions.contains(b));
+            self.dirty += 1;
+            if self.commit().is_err() { self.enabled = false; return; }
+        }
+        let slot = if let Some(i) = self.index.slots.iter().enumerate().position(|(i, &s)| s == EMPTY && slot_fits(i)) {
             i
         } else {
-            if free_bytes(&self.root) < FREE_RESERVE + BLOCK as u64 { return; }
+            // Appending extends the physical file; keep that end within the cap too.
+            if self.index.slots.len() as u64 * BLOCK as u64 + buf.len() as u64 > self.limit_bytes {
+                return;
+            }
+            if free_bytes(&self.root) < FREE_RESERVE + BLOCK as u64 {
+                return;
+            }
             self.index.slots.push(EMPTY);
             self.index.slots.len() - 1
         };
-        if self.file.seek(SeekFrom::Start(slot as u64 * BLOCK as u64)).and_then(|_| self.file.write_all(buf)).is_err() {
+        if self
+            .file
+            .seek(SeekFrom::Start(slot as u64 * BLOCK as u64))
+            .and_then(|_| self.file.write_all(buf))
+            .is_err()
+        {
             self.enabled = false;
             return;
         }
         self.index.slots[slot] = block;
+        self.index.recent.push(block);
         self.lookup.insert(block, slot);
         self.cached_bytes += buf.len() as u64;
         self.dirty += 1;
-        if (self.dirty >= 64 || self.saved.elapsed() >= Duration::from_secs(15)) && self.commit().is_err() {
+        if (self.dirty >= 64 || self.saved.elapsed() >= Duration::from_secs(15))
+            && self.commit().is_err()
+        {
             self.enabled = false;
         }
     }
@@ -202,6 +372,38 @@ impl Drop for DiskCache {
     }
 }
 
+/// Which occupied slots survive a shrink to `limit`: the head first (lowest block numbers, up to
+/// a quarter of the cap — instant open and intros), then the most recently fetched (highest slot
+/// indices — where playback stopped). Costed by the BLOCK stride a kept slot occupies in the
+/// compacted file, so the result's physical length fits `limit`, not just its logical bytes.
+/// When everything held already fits, both passes together keep all of it.
+fn retention_keep(slots: &[u64], recent: &[u64], limit: u64) -> Vec<bool> {
+    let mut keep = vec![false; slots.len()];
+    let stride = BLOCK as u64;
+    let mut head_budget = limit / 4;
+    let mut by_block: Vec<usize> = (0..slots.len()).filter(|&i| slots[i] != EMPTY).collect();
+    by_block.sort_by_key(|&i| slots[i]);
+    for i in by_block {
+        if stride <= head_budget {
+            keep[i] = true;
+            head_budget -= stride;
+        }
+    }
+    let mut tail_budget = limit - limit / 4;
+    let by_block: HashMap<_, _> = slots.iter().enumerate().map(|(i, &b)| (b, i)).collect();
+    for &b in recent.iter().rev() {
+        let Some(&i) = by_block.get(&b) else { continue };
+        if slots[i] == EMPTY || keep[i] {
+            continue;
+        }
+        if stride <= tail_budget {
+            keep[i] = true;
+            tail_budget -= stride;
+        }
+    }
+    keep
+}
+
 fn block_len(size: u64, block: u64) -> usize {
     size.saturating_sub(block.saturating_mul(BLOCK as u64)).min(BLOCK as u64) as usize
 }
@@ -220,28 +422,73 @@ fn free_bytes(path: &Path) -> u64 {
 fn free_bytes(_: &Path) -> u64 { u64::MAX }
 
 /// Evict only inactive entries in this dedicated cache, least recently used first. The pinned
-/// (most recently played) entry is exempt unless it is the active one: closing an episode keeps
-/// its cache so resuming it next session is instant, within the entry/total caps.
+/// (most recently played) entry is exempt from deletion: closing an episode keeps its cache so
+/// resuming it next session is instant, within the entry/total caps. The active entry is exempt
+/// too (its lock is held here), and it is also excluded from the returned total: the caller's
+/// budget already reserved the active entry's own allowance, so counting its existing bytes
+/// here would double-count them and shrink its limit (or evict neighbours needlessly).
 fn prune(root: &Path, active: &Path, budget: u64) -> u64 {
     let pinned = fs::read_to_string(root.join("pinned")).unwrap_or_default();
     let pinned = pinned.trim();
-    let mut entries: Vec<_> = fs::read_dir(root).ok().into_iter().flatten().flatten().filter_map(|e| {
-        let path = e.path();
-        let name = e.file_name();
-        let name = name.to_str()?;
-        if path == active || name == pinned || name.len() != 64 || !name.bytes().all(|b| b.is_ascii_hexdigit()) || !e.file_type().ok()?.is_dir() { return None; }
-        let data = fs::metadata(path.join("data")).ok()?;
-        let used = fs::metadata(path.join("index.json")).ok().and_then(|m| m.modified().ok()).unwrap_or(SystemTime::UNIX_EPOCH);
-        Some((used, data.len(), path))
-    }).collect();
+    let pinned = (pinned.len() == 64 && pinned.bytes().all(|b| b.is_ascii_hexdigit())
+        && fs::metadata(root.join(pinned).join("data")).is_ok_and(|m| m.len() <= ENTRY_LIMIT))
+        .then_some(pinned)
+        .unwrap_or("");
+    let active_name = active
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut entries: Vec<_> = fs::read_dir(root)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let path = e.path();
+            let name = e.file_name();
+            let name = name.to_str()?;
+            if path == active
+                || name == pinned
+                || name.len() != 64
+                || !name.bytes().all(|b| b.is_ascii_hexdigit())
+                || !e.file_type().ok()?.is_dir()
+            {
+                return None;
+            }
+            let data = fs::metadata(path.join("data")).ok()?;
+            let used = fs::metadata(path.join("index.json"))
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .unwrap_or(SystemTime::UNIX_EPOCH);
+            Some((used, data.len(), path))
+        })
+        .collect();
     entries.sort_by_key(|(used, _, _)| *used);
-    // The pinned entry is exempt from deletion but not from the budget arithmetic.
-    let pinned_bytes = if pinned.is_empty() { 0 } else { fs::metadata(root.join(pinned).join("data")).map(|m| m.len()).unwrap_or(0) };
+    // The pinned entry counts against the budget only when it is some other entry: when the
+    // pinned entry is the active one, its bytes are already covered by the caller's own
+    // allowance (see above), and counting them here double-counts them.
+    let pinned_bytes = if pinned.is_empty() || pinned == active_name {
+        0
+    } else {
+        fs::metadata(root.join(pinned).join("data"))
+            .map(|m| m.len())
+            .unwrap_or(0)
+    };
     let mut total = entries.iter().map(|(_, bytes, _)| *bytes).sum::<u64>() + pinned_bytes;
     for (_, bytes, path) in entries {
-        if total <= budget { break; }
-        let Ok(lock) = OpenOptions::new().read(true).write(true).open(path.join("lock")) else { continue };
-        if lock.try_lock().is_err() { continue; }
+        if total <= budget {
+            break;
+        }
+        let Ok(lock) = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path.join("lock"))
+        else {
+            continue;
+        };
+        if lock.try_lock().is_err() {
+            continue;
+        }
         if fs::remove_file(path.join("data")).is_ok() {
             let _ = fs::remove_file(path.join("index.json"));
             total = total.saturating_sub(bytes);
@@ -266,11 +513,12 @@ extern "C" fn lookup(ctx: *mut c_void, block: i64, data: *mut u8, len: i32) -> i
     cache.lookup(block as u64, buf) as i32
 }
 
-extern "C" fn store(ctx: *mut c_void, block: i64, data: *const u8, len: i32) {
+extern "C" fn store(ctx: *mut c_void, block: i64, data: *const u8, len: i32, position: i64, end: i64) {
     if block < 0 || len <= 0 { return; }
     let cache = unsafe { &mut *ctx.cast::<DiskCache>() };
     let buf = unsafe { std::slice::from_raw_parts(data, len as usize) };
-    cache.store(block as u64, buf);
+    let runway = (position >= 0 && end >= position).then_some((position as u64, end as u64));
+    cache.store(block as u64, buf, runway);
 }
 
 extern "C" fn has(ctx: *mut c_void, block: i64) -> i32 {
@@ -278,10 +526,9 @@ extern "C" fn has(ctx: *mut c_void, block: i64) -> i32 {
     (cache.enabled && block >= 0 && cache.lookup.contains_key(&(block as u64))) as i32
 }
 
-extern "C" fn can_prefetch(ctx: *mut c_void) -> i32 {
+extern "C" fn can_prefetch(ctx: *mut c_void, block: i64, position: i64, end: i64) -> i32 {
     let cache = unsafe { &*ctx.cast::<DiskCache>() };
-    // A background operation never evicts already-downloaded media.
-    (cache.enabled && cache.cached_bytes < cache.limit_bytes && free_bytes(&cache.root) >= FREE_RESERVE + BLOCK as u64) as i32
+    (block >= 0 && position >= 0 && end >= position && cache.can_prefetch(block as u64, position as u64, end as u64)) as i32
 }
 
 extern "C" fn bytes(ctx: *mut c_void) -> i64 {
