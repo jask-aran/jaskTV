@@ -1390,6 +1390,42 @@ where F: for<'a> Fn(&'a State, usize) -> Option<&'a Card> + 'static {
 
 // ---- Movies / Shows home ---------------------------------------------------------------------------------------
 
+/// A Movies/Shows page's own content, above the hero (where explore content starts): this type's
+/// watchlist, then your server's titles of this type, each a rail with a See all route.
+fn personal_sections(s: &State, i: usize, page: El) -> El {
+    let mut page = page;
+    let want_show = i == 1;
+    let kind = if want_show { "shows" } else { "movies" };
+    if let Some(lib) = &s.library {
+        let mine: Vec<&Card> = lib.watchlist.iter().filter(|c| c.show == want_show).collect();
+        if !mine.is_empty() {
+            let cards: Vec<El> = mine.iter().enumerate().map(|(n, card)| watchlist_card(s, card, n)).collect();
+            page = page.child(section_title(&format!("Your watchlist · {kind}")).pl(page_start() + 16.0).pt(10.0))
+                .child(carousel(s, format!("home-wl-{i}"), cards));
+        }
+    }
+    let mut owned: Vec<Card> = s.owned_cards(i).iter().filter(|c| c.show == want_show).cloned().collect();
+    owned.sort_by_key(|c| -c.added);
+    if !owned.is_empty() {
+        let head = row().w_full().items_center().pl(page_start() + 16.0).pr(16.0).pt(10.0)
+            .child(section_title(&format!("Your {kind}")).grow(1.0))
+            .child(el().key(format!("home-own-seeall-{i}")).h(28.0).px(10.0).radius(14.0).center().cursor(Cursor::Pointer)
+                .fill(white(0.08)).hover_fill(white(0.16)).tv()
+                .on_press(move |s: &mut State, tx: &mut Tx| {
+                    tx.instant();
+                    s.scope[i] = 1;
+                    s.menu = None;
+                    if s.server_media_pending(i) { s.load_library(); }
+                    tx.scroll_to_y("page", 0.0);
+                })
+                .child(label("See all", 12.0, 600.0, c(0xD8D8D8))));
+        let cards: Vec<El> = owned.iter().take(14).enumerate().map(|(n, card)| poster_card(s, card, 138.0, format!("home-own-{i}-{n}"), Some(&format!("home-own-{i}")))).collect();
+        page = page.child(head)
+            .child(col().key(format!("home-own-{i}")).w_full().child(carousel(s, format!("home-own-c{i}"), cards)));
+    }
+    page
+}
+
 fn home_page(s: &State, i: usize, w: f32, h: f32) -> El {
     let owned = s.owned_cards(i).iter().filter(|c| c.show == (i == 1)).count();
     if s.scope[i] == 2 {
@@ -1423,9 +1459,11 @@ fn home_page(s: &State, i: usize, w: f32, h: f32) -> El {
             .child(browse_chips(s, i, owned).pl(page_start() + 16.0))
             .child(label("Loading your catalogue…", 15.0, 500.0, c(DIM)).pl(page_start() + 16.0));
     };
-    // Scope controls first (above the hero, available on the first viewport), then the landing.
     let mut page = col().w_full().pt(header() + 8.0).pb(48.0).gap(12.0)
         .child(browse_chips(s, i, owned).pl(page_start() + 16.0));
+    // Personal content first (this type's watchlist and your server's titles of this type);
+    // the hero below is where the explore/scraped content begins.
+    page = personal_sections(s, i, page);
     if !home.featured.is_empty() { page = page.child(hero(s, home, i, w, h)); }
     #[cfg(target_os = "android")]
     { page = page.child(keep_watching_shelf(s, i)); }
@@ -1465,17 +1503,6 @@ fn home_page(s: &State, i: usize, w: f32, h: f32) -> El {
                     }
                 }
             })));
-    }
-    // The complete merged catalogue once loaded (server-only titles included); home's own grid until then.
-    let all_count = s.all_cards[i].as_ref().map(|c| c.len()).unwrap_or(home.all.len());
-    if all_count > 0 {
-        page = page.child(section_title(&home.all_title).pl(page_start() + 16.0).pt(12.0))
-            .child(lazy_grid(&format!("all{i}"), all_count, w, move |s, n| {
-                match &s.all_cards[i] {
-                    Some(cards) => cards.get(n),
-                    None => s.homes[i].as_ref().and_then(|h| h.all.get(n)),
-                }
-            }));
     }
     page
 }

@@ -391,9 +391,6 @@ pub struct State {
     /// Each scope keeps its own loaded cards; the playlists scope is core's merged /api/browse.
     pub scope: [u8; 2],
     pub browse_cards: [Option<Vec<Card>>; 2],
-    /// The All scope's bottom grid: the complete merged catalogue (replaces home's first-400
-    /// provider grid once loaded; the home grid shows until then).
-    pub all_cards: [Option<Vec<Card>>; 2],
     /// The playlist the Playlists scope is restricted to (None: all playlists), per destination.
     pub browse_playlist: [Option<String>; 2],
     /// The open dropdown ("sort", "genre", "playlist").
@@ -753,7 +750,6 @@ impl State {
                     if let Some(card) = h.featured.first() { s.warm_art(card, None, ahead); }
                     if let Some(shelf) = h.shelves.first() { s.warm_shelf(shelf); }
                     s.homes[i] = Some(h);
-                    if s.all_cards[i].is_none() { s.load_all(i); }
                 }
             }
             Err(e) => eprintln!("home: {e}"),
@@ -804,16 +800,6 @@ impl State {
         net::get(&self.handle, &path, move |s: &mut State, r: Result<model::BrowsePage, String>, _| {
             if let Ok(page) = r { s.browse_cards[i] = Some(page.items); }
         });
-    }
-
-    /// The All scope's complete merged catalogue (one loopback request; core already builds the
-    /// merged list, this just takes it whole instead of paging). Kicked off when Home first lands.
-    pub fn load_all(&mut self, i: usize) {
-        let kind = if i == 1 { "shows" } else { "movies" };
-        net::get(&self.handle, &format!("/api/browse?kind={kind}&scope=all&sort=title&limit=100000"),
-            move |s: &mut State, r: Result<model::BrowsePage, String>, _| {
-                if let Ok(page) = r { s.all_cards[i] = Some(page.items); }
-            });
     }
 
     pub fn load_owned(&mut self) {
@@ -2521,7 +2507,7 @@ pub fn start() {
         sleep: None,
         lib_type: 0,
         sorts: [0; 7], genres: [None, None, None, None, None, None, None], page_scroll: [0.0; 7], prev_open_len: 0,
-        scope: [0, 0], browse_cards: [None, None], all_cards: [None, None], browse_playlist: [None, None],
+        scope: [0, 0], browse_cards: [None, None], browse_playlist: [None, None],
         menu: None,
         art: None,
         accents: HashMap::new(),
