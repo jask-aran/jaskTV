@@ -23,7 +23,7 @@
     "staging": {
       "name": "jasktv-account-staging",
       "workers_dev": true,
-      "routes": [{ "pattern": "jasktv-admin.jask-aran.com", "custom_domain": true }],
+      "routes": [{ "pattern": "jasktv.jask-aran.com", "custom_domain": true }],
       "d1_databases": [
         { "binding": "DB", "database_name": "jasktv-accounts-staging", "database_id": "fdd7d070-2f74-4df8-8f53-be2798f54bb8", "migrations_dir": "migrations" }
       ],
