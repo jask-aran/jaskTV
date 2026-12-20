@@ -1616,9 +1616,34 @@ fn home_dest_page(s: &State, w: f32, _h: f32) -> El {
         }
         _ => {}
     }
+    // Quick-pick tiles: Home is a launcher plus personal picks, not a second catalogue page.
+    let mut tiles = row().w_full().gap(12.0).pl(page_start() + 16.0).pr(16.0);
+    for (dest, glyph, label_, sub) in [
+        (Dest::Movies, &icons::MOVIE, "Movies", "Browse films"),
+        (Dest::Shows, &icons::TV, "Shows", "Browse series"),
+        (Dest::Live, &icons::LIVE, "Live TV", "Channels & guide"),
+        (Dest::Sports, &icons::SPORT, "Sports", "Live & upcoming"),
+    ] {
+        tiles = tiles.child(el().key(format!("home-tile-{label_}")).grow(1.0).shrink().min_w(0.0).h(92.0).radius(16.0).center()
+            .fill(white(0.05)).hover_fill(white(0.12)).border(1.0, white(0.10)).cursor(Cursor::Pointer).tv()
+            .on_press(move |s: &mut State, tx: &mut Tx| s.select(dest, tx))
+            .child(col().items_center().gap(6.0)
+                .child(icon(glyph, 26.0).color(Color::WHITE))
+                .child(label(label_, 14.0, 600.0, Color::WHITE))
+                .child(label(sub, 11.5, 400.0, c(DIM)))));
+    }
+    page = page.child(tiles);
+    // Recently added, but capped per genre: a bulk upload of one kind must not swamp the page.
     let mut recent: Vec<Card> = s.library.as_ref().map(|l| l.owned.clone()).unwrap_or_default();
     recent.sort_by_key(|c| -c.added);
-    recent.truncate(14);
+    let mut per_genre: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    recent.retain(|c| {
+        let g = c.genres.first().cloned().unwrap_or_default();
+        let n = per_genre.entry(g).or_insert(0);
+        *n += 1;
+        *n <= 3
+    });
+    recent.truncate(8);
     if !recent.is_empty() {
         any = true;
         let head = row().w_full().items_center().pl(page_start() + 16.0).pr(16.0)
@@ -1628,7 +1653,7 @@ fn home_dest_page(s: &State, w: f32, _h: f32) -> El {
                 .on_press(|s: &mut State, tx: &mut Tx| s.select(Dest::Library, tx))
                 .child(label("See all", 12.0, 600.0, c(0xD8D8D8))));
         page = page.child(head);
-        let cards: Vec<El> = recent.iter().enumerate().map(|(n, card)| poster_card(s, card, 158.0, format!("home-recent-{n}"), Some("home-recent"))).collect();
+        let cards: Vec<El> = recent.iter().enumerate().map(|(n, card)| poster_card(s, card, 138.0, format!("home-recent-{n}"), Some("home-recent"))).collect();
         page = page.child(col().key("home-recent").w_full().child(carousel(s, "home-recent-c".into(), cards)));
     }
     if !any {
