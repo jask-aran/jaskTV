@@ -50,10 +50,20 @@ pub struct Card {
     pub quality: i64,
     pub genres: Vec<String>,
     pub owned: bool,
+    /// Available from an IPTV playlist (browse's merged catalogue; home cards imply it).
+    pub playlists: bool,
     pub mine: bool,
     pub logo: Option<String>,
     pub added: i64,
     pub activity: Option<TitleActivity>,
+}
+
+/// One page of core's merged catalogue (`/api/browse`): canonical cards plus the filtered total.
+#[derive(Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct BrowsePage {
+    pub items: Vec<Card>,
+    pub total: i64,
 }
 
 #[derive(Deserialize, Clone, Debug, Default, PartialEq)]

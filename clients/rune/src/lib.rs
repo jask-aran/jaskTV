@@ -379,9 +379,13 @@ pub struct State {
     pub lib_type: u8,
     pub lib_genre: Option<String>,
     pub lib_sort: u8,
-    /// Movies and Shows: showing only what's on your server instead of the home.
-    pub server_view: [bool; 2],
-    /// The open dropdown ("sort", "genre").
+    /// Movies and Shows catalogue scope: 0 all (the home landing), 1 your server, 2 your playlists.
+    /// Each scope keeps its own loaded cards; the playlists scope is core's merged /api/browse.
+    pub scope: [u8; 2],
+    pub browse_cards: [Option<Vec<Card>>; 2],
+    /// The playlist the Playlists scope is restricted to (None: all playlists), per destination.
+    pub browse_playlist: [Option<String>; 2],
+    /// The open dropdown ("sort", "genre", "playlist").
     pub menu: Option<&'static str>,
     /// The ambient background: the art it's tinted from, the waves' clock and their four inks.
     pub art: Option<String>,
@@ -764,6 +768,20 @@ impl State {
         }
     }
 
+    /// The Playlists scope's grid: core's merged browse restricted to playlist copies (optionally
+    /// one playlist). Loaded on entering the scope; the endpoint is paginated, this first slice
+    /// takes its first page (1000) — full paging UI is proposal Phase 2.
+    pub fn load_browse(&mut self, i: usize) {
+        let kind = if i == 1 { "shows" } else { "movies" };
+        let mut path = format!("/api/browse?kind={kind}&scope=playlists&sort=title&limit=1000");
+        if let Some(uid) = &self.browse_playlist[i] {
+            path.push_str(&format!("&playlist={}", enc(uid)));
+        }
+        net::get(&self.handle, &path, move |s: &mut State, r: Result<model::BrowsePage, String>, _| {
+            if let Ok(page) = r { s.browse_cards[i] = Some(page.items); }
+        });
+    }
+
     pub fn load_owned(&mut self) {
         self.owned_request += 1;
         let request = self.owned_request;
@@ -1058,7 +1076,7 @@ impl State {
         match self.dest {
             Dest::Movies | Dest::Shows => {
                 let i = self.dest.home()?;
-                if self.server_view[i] { return self.owned_cards(i).iter().filter(|c| (i == 1) == c.show).find_map(pick); }
+                if self.scope[i] == 1 { return self.owned_cards(i).iter().filter(|c| (i == 1) == c.show).find_map(pick); }
                 let h = self.homes[i].as_ref()?;
                 h.featured.get(self.hero[i] % h.featured.len().max(1)).and_then(pick)
             }
@@ -1989,7 +2007,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     // moment; core may still be copying lists), else every 30.
     // Signed out with no playlists there is nothing to fill in: stop the 3 s wake (Settings still works).
     let no_playlists_no_account = !s.in_account() && s.playlists.as_ref().is_some_and(|p| p.is_empty());
-    let waiting = s.account.is_none() || (s.dest.home().is_some_and(|i| s.server_view[i] && s.server_media_pending(i)))
+    let waiting = s.account.is_none() || (s.dest.home().is_some_and(|i| s.scope[i] == 1 && s.server_media_pending(i)))
         || (!no_playlists_no_account && s.homes.iter().any(|h| h.as_ref().is_none_or(|h| h.all.is_empty() && h.shelves.is_empty())));
     // A wake of its own: nothing else may redraw an empty Home.
     if waiting { tx.wake_after(std::time::Duration::from_secs(3)); }
@@ -2463,7 +2481,7 @@ pub fn start() {
         lib_type: 0,
         lib_genre: None,
         lib_sort: 0,
-        server_view: [false, false],
+        scope: [0, 0], browse_cards: [None, None], browse_playlist: [None, None],
         menu: None,
         art: None,
         accents: HashMap::new(),
