@@ -2811,6 +2811,8 @@ fn sources_sheet(
 /// One copy: a quality badge; what it is and where from; what the file is; Play, and Save to server.
 fn source_line(s: &State, card: &Card, src: &Source, recommended: bool, episode: Option<(i64, i64)>) -> El {
     let probe = src.probe.clone().or_else(|| s.probes.get(&src.key).cloned().flatten());
+    let playing_now = s.play.as_ref().is_some_and(|p| p.item.media_key == src.key);
+    let emph = recommended || src.preferred || playing_now;
     let measured = probe.as_ref().and_then(|p| p.width.map(|w| match w {
         w if w >= 7500 => 4320, w if w >= 3700 => 2160, w if w >= 2450 => 1440,
         w if w >= 1850 => 1080, w if w >= 1200 => 720, _ => p.height.unwrap_or(480),
@@ -2824,7 +2826,11 @@ fn source_line(s: &State, card: &Card, src: &Source, recommended: bool, episode:
             else if measured.is_some() || src.verified { "Verified stream resolution" } else { "Resolution inferred from the source name" })
         .child(label(badge, 11.0, 700.0, Color::WHITE));
     let mut name = row().gap(8.0).items_center().child(label(&src.version, 15.0, 600.0, Color::WHITE).truncate().shrink());
-    if recommended {
+    if playing_now {
+        name = name.child(el().h(20.0).px(8.0).radius(10.0).center().fill(white(0.9)).child(label("Playing", 10.0, 700.0, Color::BLACK)));
+    } else if src.preferred {
+        name = name.child(el().h(20.0).px(8.0).radius(10.0).center().fill(white(0.9)).child(label("Preferred", 10.0, 700.0, Color::BLACK)));
+    } else if recommended {
         name = name.child(el().h(20.0).px(8.0).radius(10.0).center().fill(white(0.9)).child(label("Recommended", 10.0, 700.0, Color::BLACK)));
     }
     if src.pack { name = name.child(el().h(20.0).px(8.0).radius(10.0).center().fill(white(0.12)).child(label("Season pack", 10.0, 700.0, Color::WHITE))); }
@@ -2870,13 +2876,33 @@ fn source_line(s: &State, card: &Card, src: &Source, recommended: bool, episode:
             .focusable(true).press_on_return().on_press(move |s: &mut State| s.save_source(&save, episode))
             .child(icon(&icons::SERVER, 16.0).color(Color::WHITE)).child(label("Save to server", 12.0, 600.0, Color::WHITE)));
     }
+    // Set this copy as the episode's source (persisted in core): Play/resume then default to it,
+    // without starting playback now. Pressing again clears the preference.
+    if src.origin != "torrent" {
+        let set_key = src.key.clone();
+        let set_tmdb = card.tmdb;
+        let set_show = card.show;
+        let preferred_now = src.preferred;
+        line = line.child(row().key(format!("set-{}", src.key)).h(36.0).px(14.0).gap(6.0).radius(18.0).items_center().cursor(Cursor::Pointer)
+            .fill(white(if preferred_now { 0.92 } else { 0.08 })).hover_fill(white(if preferred_now { 1.0 } else { 0.18 }))
+            .help(if preferred_now { "This is the set source: press again to clear it" } else { "Set this as the source for this episode: Play uses it by default" })
+            .focusable(true).press_on_return()
+            .on_press(move |s: &mut State| {
+                let body = serde_json::json!({ "key": set_key, "tmdb": set_tmdb, "show": set_show,
+                    "season": episode.map(|e| e.0), "episode": episode.map(|e| e.1), "saved": !preferred_now }).to_string();
+                net::post_then(&s.handle, "/api/sourcepref", body, |s, _, _| {
+                    if let Some((path, _)) = s.sources.clone() { s.fetch_sources(&path, false); }
+                });
+            })
+            .child(label(if preferred_now { "Preferred" } else { "Set" }, 12.0, 600.0, if preferred_now { Color::BLACK } else { Color::WHITE })));
+    }
     let switch_item = item.clone();
     let play = row().key(format!("play-{}", src.key)).h(36.0).px(16.0).gap(6.0).radius(18.0).items_center().cursor(Cursor::Pointer)
-        .fill(white(if recommended { 0.92 } else { 0.16 })).hover_fill(white(if recommended { 1.0 } else { 0.26 }))
+        .fill(white(if emph { 0.92 } else { 0.16 })).hover_fill(white(if emph { 1.0 } else { 0.26 }))
         .focusable(true).press_on_return().on_press(move |s: &mut State| if s.player_sources { s.switch_source(switch_item.clone()); } else { play_title(s, &item, episode); })
-        .child(icon(&icons::PLAY, 15.0).color(if recommended { Color::BLACK } else { Color::WHITE }))
-        .child(label("Play", 13.0, 700.0, if recommended { Color::BLACK } else { Color::WHITE }));
-    let play = if recommended { play.autofocus() } else { play };
+        .child(icon(&icons::PLAY, 15.0).color(if emph { Color::BLACK } else { Color::WHITE }))
+        .child(label(if playing_now { "Playing" } else { "Play" }, 13.0, 700.0, if emph { Color::BLACK } else { Color::WHITE }));
+    let play = if emph { play.autofocus() } else { play };
     line.child(play)
 }
 

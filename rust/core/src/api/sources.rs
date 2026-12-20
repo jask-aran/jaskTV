@@ -170,9 +170,23 @@ impl Api {
             r["verified"] = json!(r["probe"]["metadataOrigin"] != "provider" &&
                 (r["probe"]["width"].as_i64().is_some() || r["probe"]["height"].as_i64().is_some()));
         }
-        let recommended = out.iter().filter(|r| r["origin"] != "torrent").min_by_key(|r| policy.rank_row(r))
+        // Recommended is the copy Play would actually pick for this episode: the user's set
+        // source if there is one, else the one carrying an unfinished position (the resume copy,
+        // most recent activity first), else the policy's best. A fresh rank-only pick here is how
+        // the badge ended up on a 1080p copy while the title page's Play resumed the 4K one.
+        let pref = pref_value(core, show, tmdb, at);
+        let preferred = pref.as_ref().and_then(|p| out.iter()
+            .find(|r| r["origin"] != "torrent" && pref_matches(p, r["key"].as_str().unwrap_or("")))
+            .and_then(|r| r["key"].as_str()).map(str::to_owned));
+        let resumed = out.iter().filter(|r| r["origin"] != "torrent" && meaningful(&r["position"]) && !finished(&r["position"]))
+            .max_by_key(|r| r["position"]["t"].as_i64().unwrap_or(0))
             .and_then(|r| r["key"].as_str()).map(str::to_owned);
-        for r in &mut out { r["recommended"] = json!(recommended.as_deref().is_some_and(|k| r["key"] == k)); }
+        let recommended = preferred.clone().or(resumed).or_else(|| out.iter().filter(|r| r["origin"] != "torrent").min_by_key(|r| policy.rank_row(r))
+            .and_then(|r| r["key"].as_str()).map(str::to_owned));
+        for r in &mut out {
+            r["recommended"] = json!(recommended.as_deref().is_some_and(|k| r["key"] == k));
+            r["preferred"] = json!(preferred.as_deref().is_some_and(|k| r["key"] == k));
+        }
         out.sort_by_key(|r| (match r["origin"].as_str() { Some("server") => 0, Some("playlist") => 1, _ => 2 }, policy.rank_row(r)));
         json!({ "sources": out, "torrents": searched, "saving": saving, "targetHeight": policy.height })
     }

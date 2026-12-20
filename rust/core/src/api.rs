@@ -589,6 +589,13 @@ impl Api {
                 },
                 None => (400, json!({"error": "expected {tmdb, show, saved}"})),
             },
+            ["sourcepref"] => match body.and_then(|b| serde_json::from_slice::<Value>(b).ok()) {
+                Some(v) => match self.set_source_pref(core, &v) {
+                    Ok(()) => (200, json!({"ok": true})),
+                    Err(e) => (400, json!({"error": e})),
+                },
+                None => (400, json!({"error": "expected {key, tmdb, show, season, episode, saved}"})),
+            },
             ["watching", "remove"] => match body.and_then(|b| serde_json::from_slice::<Value>(b).ok()) {
                 Some(v) => match self.dismiss_watching(core, &ix, &v) {
                     Ok(()) => (200, json!({"watching": self.watching(core, &ix)})),
@@ -1595,7 +1602,9 @@ impl Api {
                 out["continuation"] = row;
             }
             if out["continuation"].is_null() {
-                let best = own_files.iter().chain(copies.iter()).min_by_key(|f| policy.rank_row(f));
+                let pref = pref_value(core, false, id, None);
+                let best = own_files.iter().chain(copies.iter())
+                    .min_by_key(|f| (!pref.as_deref().is_some_and(|p| pref_matches(p, f["mediaKey"].as_str().unwrap_or(""))), policy.rank_row(f)));
                 if let Some(f) = best {
                     out["recommended"] = json!({"key": f["mediaKey"], "play": {"url": f["url"], "title": out["card"]["title"],
                         "mediaKey": f["mediaKey"], "intro": f["intro"], "credits": f["credits"]}});
@@ -1604,7 +1613,10 @@ impl Api {
             out["copies"] = json!(copies);
         } else {
             let recent = Self::recent_show(ix, id, &positions);
-            let preferred = Self::preferred_show(ix, id, policy);
+            let pref = pref_value(core, true, id, None);
+            let preferred = pref.as_deref().and_then(pref_series)
+                .and_then(|(uid, series)| ix.shows.get(&id)?.iter().find(|c| ix.logins[c.login].uid == uid && c.series == series))
+                .or_else(|| Self::preferred_show(ix, id, policy));
             let mut episodes = preferred.map(|c| self.provider_episodes(core, ix, c.login, &c.series, &positions)).unwrap_or_default();
             if let Some(c) = recent.filter(|c| preferred.is_none_or(|p| p.login != c.login || p.series != c.series)) {
                 // Keep the exact version for a resume, but offer suitable versions of unwatched episodes.
@@ -1832,6 +1844,30 @@ impl Api {
         Ok(())
     }
 
+    /// Set (or clear) the source the user chose for a title/episode in the selector: stored in the
+    /// synced "srcpref" collection (per-episode key plus the series-wide one for shows), so Play,
+    /// resume-by-recommendation and the selector's Recommended badge all follow the same copy.
+    fn set_source_pref(&self, core: &Core, value: &Value) -> Result<(), String> {
+        let key = value["key"].as_str().filter(|k| !k.is_empty()).ok_or("missing source key")?;
+        let id = value["tmdb"].as_i64().filter(|id| *id > 0).ok_or("missing title id")?;
+        let show = value["show"].as_bool().ok_or("missing title type")?;
+        let saved = value["saved"].as_bool().unwrap_or(true);
+        let at = value["season"].as_i64().zip(value["episode"].as_i64());
+        let keys = pref_keys(show, id, at);
+        if saved {
+            for k in &keys {
+                core.link.put_and_share("srcpref", k, json!(key), |r| core.lan.share(r))?;
+            }
+        } else {
+            for k in &keys {
+                if core.link.shared("srcpref", k).is_some() {
+                    core.link.remove_and_share("srcpref", k, |r| core.lan.share(r))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn watching(&self, core: &Core, ix: &Index) -> Vec<Value> {
         self.visible_watching(core, &self.activity(core, ix, SourcePolicy::default()))
     }
@@ -1972,6 +2008,41 @@ fn title_identity(card: &Value) -> String {
 }
 
 // Positions and durations are milliseconds, matching Compose's PlaybackPosition.
+/// Synced-store keys for a title's set source: the per-episode key (shows) and the series-wide
+/// one that applies to every episode of the show; films have just their own key.
+fn pref_keys(show: bool, id: i64, at: Option<(i64, i64)>) -> Vec<String> {
+    if show {
+        let mut v = vec![format!("show|{id}")];
+        if let Some((s, e)) = at { v.push(format!("show|{id}|{s}|{e}")); }
+        v
+    } else {
+        vec![format!("movie|{id}")]
+    }
+}
+
+/// The user's set source media key for a title/episode, episode-specific beating series-wide.
+fn pref_value(core: &Core, show: bool, id: i64, at: Option<(i64, i64)>) -> Option<String> {
+    for k in pref_keys(show, id, at).iter().rev() {
+        if let Some(s) = core.link.shared("srcpref", k).and_then(|v| v.as_str().map(str::to_owned)) {
+            return Some(s);
+        }
+    }
+    None
+}
+
+/// Does this row's media key belong to the set source? Exact for films and server files; a show
+/// preference names one episode of a series copy, so every episode of that copy matches.
+fn pref_matches(pref: &str, key: &str) -> bool {
+    pref == key || pref.split_once('/').is_some_and(|(head, _)| key.starts_with(&format!("{head}/")))
+}
+
+/// A show preference's series copy, as (playlist uid, series id).
+fn pref_series(pref: &str) -> Option<(String, String)> {
+    let rest = pref.strip_prefix("ep|")?;
+    let (uid, series) = rest.split_once('|')?;
+    Some((uid.to_string(), series.split('/').next()?.to_string()))
+}
+
 fn finished(p: &Value) -> bool {
     let d = p["d"].as_i64().unwrap_or(0);
     d > 0 && p["p"].as_i64().unwrap_or(0) as f64 / d as f64 > 0.95

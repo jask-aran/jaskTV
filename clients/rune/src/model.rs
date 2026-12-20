@@ -292,6 +292,7 @@ pub struct Source {
     pub resolution: i64,
     pub verified: bool,
     pub recommended: bool,
+    pub preferred: bool,
     pub size: Option<f64>,
     pub seeders: Option<i64>,
     pub file: Option<String>,
