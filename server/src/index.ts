@@ -53,6 +53,8 @@ async function route(request: Request, env: Env): Promise<Response> {
   if (method === "POST" && path === "/v1/auth/login") return login(request, env);
   if (method === "POST" && path === "/v1/auth/reset-request") return resetRequest(request, env);
   if (method === "POST" && path === "/v1/auth/reset") return resetPassword(request, env);
+  if (method === "POST" && path === "/v1/auth/signup-request") return signupRequest(request, env);
+  if (method === "POST" && path === "/v1/auth/signup") return signup(request, env);
   if (method === "GET" && path === "/.well-known/assetlinks.json") return assetLinks(env);
   if (method === "GET" && path === "/pair") return pairPage();
   if (method === "POST" && path === "/v1/pair/start") return pairStart(request, env);
@@ -273,6 +275,72 @@ async function login(request: Request, env: Env): Promise<Response> {
  * key is derived by the device from the new password exactly as at register. The vault is untouched: it stays
  * sealed to the recovery code, which is how a reset device re-opens the account's data.
  */
+/**
+ * Email-verified sign-up, step 1: if the address may create an account (invited, or SIGNUP_OPEN=1) and has no
+ * account yet, mail a one-time link. The answer is always ok, so the endpoint reveals neither whether the
+ * account exists nor whether the address is invited.
+ */
+async function signupRequest(request: Request, env: Env): Promise<Response> {
+  const body = await readJson<{ email?: unknown }>(request, 8 * 1024);
+  const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
+  if (!EMAIL.test(email)) throw new HttpError(400, "bad_email", "That doesn't look like an email address");
+  const db = env.DB;
+  const existing = await db.prepare("SELECT id FROM users WHERE email = ?").bind(email).first();
+  const invite = env.SIGNUP_OPEN === "1" ? { used_by: null as string | null }
+    : await db.prepare("SELECT used_by FROM invites WHERE email = ?").bind(email).first<{ used_by: string | null }>();
+  if (existing || !invite || invite.used_by) {
+    await hashLoginKey(randomToken(16)); // Same time as a real issue.
+    return json({ ok: true });
+  }
+  const recent = await db.prepare("SELECT created_at FROM signup_tokens WHERE email = ?").bind(email).first<{ created_at: number }>();
+  if (recent && Date.now() - recent.created_at < 60_000) return json({ ok: true });
+  const secret = randomToken(32);
+  await db.prepare("INSERT INTO signup_tokens (email, token_hash, expires_at, created_at) VALUES (?, ?, ?, ?) "
+    + "ON CONFLICT(email) DO UPDATE SET token_hash = excluded.token_hash, expires_at = excluded.expires_at, created_at = excluded.created_at")
+    .bind(email, await sha256(secret), Date.now() + 60 * 60_000, Date.now()).run();
+  try {
+    await deliverSignup(env, new URL(request.url).origin, email, secret);
+  } catch (e) {
+    console.error("signup mail failed", e);
+  }
+  return json({ ok: true });
+}
+
+/**
+ * Sign-up, step 2: spend the emailed link (by email + secret) and create the account with the password's login
+ * key, exactly as register does — the invite (when required) is consumed in the same batch.
+ */
+async function signup(request: Request, env: Env): Promise<Response> {
+  const body = await readJson<{ email?: unknown; token?: unknown; loginKey?: unknown; device?: { name?: unknown; kind?: unknown } }>(request, 8 * 1024);
+  const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
+  if (!EMAIL.test(email)) throw new HttpError(400, "bad_email", "That doesn't look like an email address");
+  if (typeof body.token !== "string" || typeof body.loginKey !== "string" || !LOGIN_KEY.test(body.loginKey)) {
+    throw new HttpError(400, "bad_request", "token and loginKey are required");
+  }
+  const db = env.DB;
+  const row = await db.prepare("SELECT token_hash, expires_at FROM signup_tokens WHERE email = ?").bind(email)
+    .first<{ token_hash: string; expires_at: number }>();
+  if (!row || row.expires_at <= Date.now() || row.token_hash !== await sha256(body.token)) {
+    await hashLoginKey(body.loginKey);
+    throw new HttpError(400, "signup_invalid", "That verification link is invalid or expired");
+  }
+  const existing = await db.prepare("SELECT id FROM users WHERE email = ?").bind(email).first();
+  if (existing) throw new HttpError(409, "exists", "There's already an account for this email: sign in instead");
+  if (env.SIGNUP_OPEN !== "1") {
+    const invite = await db.prepare("SELECT used_by FROM invites WHERE email = ?").bind(email).first<{ used_by: string | null }>();
+    if (!invite || invite.used_by) throw new HttpError(403, "not_invited", "This email hasn't been invited to jaskTV yet");
+  }
+  const { hash, salt } = await hashLoginKey(body.loginKey);
+  const id = crypto.randomUUID();
+  const batch = [
+    db.prepare("INSERT INTO users (id, email, created_at, password_hash, password_salt) VALUES (?, ?, ?, ?, ?)").bind(id, email, Date.now(), hash, salt),
+    db.prepare("DELETE FROM signup_tokens WHERE email = ?").bind(email),
+  ];
+  if (env.SIGNUP_OPEN !== "1") batch.push(db.prepare("UPDATE invites SET used_by = ? WHERE email = ?").bind(id, email));
+  await db.batch(batch);
+  return session(env, { id, email }, body.device);
+}
+
 async function resetRequest(request: Request, env: Env): Promise<Response> {
   const body = await readJson<{ email?: unknown }>(request, 8 * 1024);
   const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
@@ -315,23 +383,34 @@ async function resetPassword(request: Request, env: Env): Promise<Response> {
 }
 
 /** Emails the reset link (Resend when configured). Without mail set up, non-production logs the link for local testing. */
-async function deliverReset(env: Env, origin: string, email: string, token: string) {
-  const link = `${origin}/panel/#reset=${token}`;
-  const text = `Reset your jaskTV password:\n\n${link}\n\nThis link expires in an hour and can be used once. If you didn't ask for it, ignore this email — nothing changes without it.\n\njaskTV`;
+/** Sends one email (Resend when configured; non-production logs the whole text for local testing). */
+async function sendMail(env: Env, to: string, subject: string, text: string) {
   if (env.RESEND_API_KEY) {
     const r = await fetch("https://api.resend.com/emails", {
       method: "POST",
       headers: { "content-type": "application/json", authorization: `Bearer ${env.RESEND_API_KEY}` },
-      body: JSON.stringify({ from: env.MAIL_FROM || "jaskTV <noreply@jasktv.app>", to: [email], subject: "Reset your jaskTV password", text }),
+      body: JSON.stringify({ from: env.MAIL_FROM || "jaskTV <noreply@jasktv.app>", to: [to], subject, text }),
     });
-    if (!r.ok) console.error("reset mail failed", r.status, await r.text().catch(() => ""));
+    if (!r.ok) console.error("mail failed", subject, r.status, await r.text().catch(() => ""));
     return;
   }
   if (env.ENVIRONMENT !== "production") {
-    console.log(`[password reset] ${email}: ${link}`);
+    console.log(`[mail] ${to} (${subject}): ${text}`);
     return;
   }
-  console.error("Password reset requested but no mail delivery is configured (set RESEND_API_KEY)");
+  console.error(`No mail delivery configured (${subject} to ${to}; set RESEND_API_KEY)`);
+}
+
+async function deliverReset(env: Env, origin: string, email: string, token: string) {
+  const link = `${origin}/panel/#reset=${token}`;
+  await sendMail(env, email, "Reset your jaskTV password",
+    `Reset your jaskTV password:\n\n${link}\n\nThis link expires in an hour and can be used once. If you didn't ask for it, ignore this email — nothing changes without it.\n\njaskTV`);
+}
+
+async function deliverSignup(env: Env, origin: string, email: string, secret: string) {
+  const link = `${origin}/panel/#signup=${secret}`;
+  await sendMail(env, email, "Verify your email for jaskTV",
+    `Welcome to jaskTV.\n\nVerify your email and finish creating your account:\n\n${link}\n\nThis link expires in an hour and can be used once. If you didn't ask for it, ignore this email — no account is created until you set a password with it.\n\njaskTV`);
 }
 
 /** Codes: 8 characters without look-alikes (no 0/O, 1/I/L). */

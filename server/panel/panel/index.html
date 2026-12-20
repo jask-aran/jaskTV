@@ -97,6 +97,25 @@
         <div id="nmsg" role="alert"></div>
         <div class="note">The link expires in an hour and works once. Your encrypted data stays sealed with the recovery code from when the account was created; a device may ask for it to open your data with the new password.</div>
       </form>
+      <div class="note"><a href="#" id="signupLink">Create account</a></div>
+      <form id="signupForm" hidden>
+        <label for="sem">Email</label><input id="sem" type="email" autocomplete="username" required>
+        <div style="margin-top:18px"><button id="sendVerify">Email me a verification link</button> <button type="button" class="ghost" id="signupCancel">Back</button></div>
+        <div id="smsg" role="alert"></div>
+      </form>
+      <form id="finishForm" hidden>
+        <label for="fem">Email</label><input id="fem" type="email" autocomplete="username" required>
+        <label for="fpw">Password</label><input id="fpw" type="password" autocomplete="new-password" required>
+        <label for="fpw2">Repeat password</label><input id="fpw2" type="password" autocomplete="new-password" required>
+        <div style="margin-top:18px"><button id="doSignup">Create account</button></div>
+        <div id="fmsg" role="alert"></div>
+        <div class="note">You'll be shown a recovery code once — save it somewhere safe. Without it (and every signed-in device), your encrypted data can't be recovered if you forget this password.</div>
+      </form>
+      <div id="recoveryShow" hidden>
+        <div class="sub">Your recovery code — save it somewhere safe now. It is the only way back into your encrypted data if you forget your password and lose every signed-in device:</div>
+        <div id="recoveryCode" style="font:700 22px monospace;letter-spacing:2px;margin:14px 0"></div>
+        <button id="recoveryDone">I've saved it — continue</button>
+      </div>
       <div class="note">This browser appears in your account's devices as "Control Panel" until you sign out.</div>
     </div>
   </div>

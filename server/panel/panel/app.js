@@ -414,10 +414,7 @@ $("form").addEventListener("submit", async (ev) => {
   try {
     await signIn($("em").value, $("pw").value);
     $("pw").value = "";
-    $("login").hidden = true; $("view").hidden = false; $("who").hidden = false; $("nav").hidden = false; $("email").textContent = session.email;
-    $("view").innerHTML = '<div class="sub" style="margin:24px 4px">Opening your account…</div>';
-    await pull(); schedule(); connect();
-    setInterval(() => { if (session) { refreshMe().then(schedule).catch(() => {}); } }, 60_000); // last-seen times
+    await enterPanel(); // last-seen times
   } catch (e) {
     $("msg").textContent = e.status === 401 ? "Wrong email or password." : e.status === 429 ? e.message : e.message || "Couldn't sign in.";
   } finally { $("go").disabled = false; }
@@ -436,13 +433,78 @@ const resetToken = (location.hash.match(/#reset=([A-Za-z0-9_.-]+)/) || [])[1] ||
 function showAuth(which) {
   $("form").hidden = which !== "signin";
   $("forgot").parentElement.hidden = which !== "signin";
+  $("signupLink").parentElement.hidden = which !== "signin";
   $("resetForm").hidden = which !== "request";
   $("newForm").hidden = which !== "new";
+  $("signupForm").hidden = which !== "signupreq";
+  $("finishForm").hidden = which !== "finish";
+}
+
+async function enterPanel() {
+  $("login").hidden = true; $("view").hidden = false; $("who").hidden = false; $("nav").hidden = false; $("email").textContent = session.email;
+  $("view").innerHTML = '<div class="sub" style="margin:24px 4px">Opening your account…</div>';
+  await pull(); schedule(); connect();
+  setInterval(() => { if (session) { refreshMe().then(schedule).catch(() => {}); } }, 60_000);
 }
 if (resetToken) {
   showAuth("new");
   history.replaceState(null, "", location.pathname + location.search);
 }
+
+// ---- Sign up (email verification link, then password + recovery code) ----
+
+const signupToken = (location.hash.match(/#signup=([A-Za-z0-9_.-]+)/) || [])[1] || null;
+let pendingSession = null;
+if (signupToken) {
+  showAuth("finish");
+  history.replaceState(null, "", location.pathname + location.search);
+}
+$("signupLink").addEventListener("click", (ev) => { ev.preventDefault(); showAuth("signupreq"); $("sem").focus(); });
+$("signupCancel").addEventListener("click", () => showAuth("signin"));
+$("signupForm").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  $("sendVerify").disabled = true; $("smsg").textContent = "";
+  try {
+    await call("POST", "/v1/auth/signup-request", { email: $("sem").value.trim().toLowerCase() }, null);
+    $("smsg").textContent = "If that email can create an account, a verification link is on its way. It expires in an hour.";
+  } catch (e) {
+    $("smsg").textContent = e.message || "Couldn't send the verification link.";
+  } finally { $("sendVerify").disabled = false; }
+});
+$("finishForm").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  $("doSignup").disabled = true; $("fmsg").textContent = "";
+  try {
+    if ($("fpw").value !== $("fpw2").value) throw new Error("The passwords don't match.");
+    const address = $("fem").value.trim().toLowerCase();
+    const keys = await c.passwordKeys(address, $("fpw").value);
+    const r = await call("POST", "/v1/auth/signup", { email: address, token: signupToken, loginKey: keys.loginKey, device: { name: "Control Panel", kind: "web" } }, null);
+    // A fresh account key, wrapped by the new password and by a recovery code shown once below.
+    const accountKey = crypto.getRandomValues(new Uint8Array(32));
+    const recovery = c.newRecoveryCode();
+    const wrapped = (await c.wrapAccountKey(accountKey, keys.wrapKey)) + "|" + (await c.wrapRecovery(accountKey, recovery));
+    await call("PUT", "/v1/vault", { wrapped, replace: true }, r.token);
+    $("fpw").value = ""; $("fpw2").value = "";
+    pendingSession = { email: address, token: r.token, key: accountKey };
+    showAuth("none");
+    $("recoveryShow").hidden = false;
+    $("recoveryCode").textContent = recovery;
+  } catch (e) {
+    $("fmsg").textContent = e.status === 400 && /expired|invalid/i.test(e.message || "")
+      ? "That verification link is invalid or has expired. Request a new one."
+      : e.message || "Couldn't create the account.";
+  } finally { $("doSignup").disabled = false; }
+});
+$("recoveryDone").addEventListener("click", async () => {
+  $("recoveryShow").hidden = true;
+  if (!pendingSession) { showAuth("signin"); return; }
+  const tag = randomHex(4);
+  save({ email: pendingSession.email, token: pendingSession.token, tag });
+  session = { ...pendingSession, tag };
+  clock = c.stampClock(tag);
+  pendingSession = null;
+  await enterPanel();
+});
 $("forgot").addEventListener("click", (ev) => { ev.preventDefault(); showAuth("request"); $("rem").focus(); });
 $("resetCancel").addEventListener("click", () => showAuth("signin"));
 $("resetForm").addEventListener("submit", async (ev) => {

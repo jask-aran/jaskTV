@@ -49,6 +49,55 @@ export async function unwrapVault(vault, wrapKey) {
 /** The vault's password copy for [accountKey] (what a new account stores; used by the local test). */
 export async function wrapAccountKey(accountKey, wrapKey) { return "jk1:" + b64(await aesSeal(wrapKey, accountKey, "jasktv-vault-pw")); }
 
+/** Crockford-style alphabet (no I, L, O, U), as the apps' recovery codes. */
+const REC_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+
+/** "7K3M-Q9TB-…" (five groups of four), 20 characters = 100 bits. */
+export function newRecoveryCode() {
+  const b = crypto.getRandomValues(new Uint8Array(20));
+  const chars = [...b].map((x) => REC_ALPHABET[x % 32]);
+  return [0, 1, 2, 3, 4].map((g) => chars.slice(g * 4, g * 4 + 4).join("")).join("-");
+}
+
+/** What was typed, as the code's 20 characters (case/spaces/dashes ignored, O→0, I/L→1), or null. */
+export function normaliseRecovery(typed) {
+  const clean = String(typed).toUpperCase().replace(/[\s-]/g, "").replace(/O/g, "0").replace(/[IL]/g, "1");
+  return clean.length === 20 && [...clean].every((ch) => REC_ALPHABET.includes(ch)) ? clean : null;
+}
+
+async function pbkdf2Key(text, salt, iterations) {
+  const base = await subtle.importKey("raw", te.encode(text), "PBKDF2", false, ["deriveBits"]);
+  return new Uint8Array(await subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt, iterations }, base, 256));
+}
+
+/** The vault's recovery copy ("jv1:<iterations>:<salt>:<nonce>:<sealed key>"), as the apps write it. */
+export async function wrapRecovery(accountKey, code) {
+  const clean = normaliseRecovery(code);
+  if (!clean) throw new Error("Not a recovery code");
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const nonce = crypto.getRandomValues(new Uint8Array(12));
+  const key = await pbkdf2Key(clean, salt, 210000);
+  const enc = await subtle.importKey("raw", key, "AES-GCM", false, ["encrypt"]);
+  const sealed = new Uint8Array(await subtle.encrypt({ name: "AES-GCM", iv: nonce, additionalData: te.encode("jasktv-vault") }, enc, accountKey));
+  return `jv1:210000:${b64(salt)}:${b64(nonce)}:${b64(sealed)}`;
+}
+
+/** The account key from a vault recovery copy, or null when the code is wrong. */
+export async function unwrapRecovery(part, code) {
+  try {
+    const clean = normaliseRecovery(code);
+    if (!clean) return null;
+    const f = String(part || "").split(":");
+    if (f.length !== 5 || f[0] !== "jv1") return null;
+    const iterations = Number(f[1]);
+    if (!(iterations >= 100000 && iterations <= 5000000)) return null;
+    const key = await pbkdf2Key(clean, unb64(f[2]), iterations);
+    const dec = await subtle.importKey("raw", key, "AES-GCM", false, ["decrypt"]);
+    const opened = new Uint8Array(await subtle.decrypt({ name: "AES-GCM", iv: unb64(f[3]), additionalData: te.encode("jasktv-vault") }, dec, unb64(f[4])));
+    return opened.length === 32 ? opened : null;
+  } catch { return null; }
+}
+
 export async function seal(key, kind, id, plain) { return "js1:" + b64(await aesSeal(key, te.encode(plain), `${kind}/${id}`)); }
 export async function open(key, kind, id, sealed) {
   if (!sealed.startsWith("js1:")) throw new Error("unsupported item");
