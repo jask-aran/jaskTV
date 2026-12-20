@@ -190,14 +190,15 @@ pub fn sync(s: &State) {
         )
     });
     let mut slot = SMTC.lock().unwrap();
-    if let Some(m) = slot.as_mut() {
-        if snap.is_none() {
+    // Nothing playing: relinquish the session if we have one, and don't create one at all.
+    if snap.is_none() {
+        if let Some(m) = slot.as_mut() {
             if m.status != MediaPlaybackStatus::Closed.0 {
                 let _ = m.controls.SetPlaybackStatus(MediaPlaybackStatus::Closed);
                 m.status = MediaPlaybackStatus::Closed.0;
             }
-            return;
         }
+        return;
     }
     if slot.is_none() {
         let due = LAST_CREATE.lock().map(|t| t.map_or(true, |t| t.elapsed() >= Duration::from_secs(5))).unwrap_or(true);
