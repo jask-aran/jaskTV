@@ -177,7 +177,9 @@ struct CacheIO {
     AVIOContext *source, *io;
     int64_t position, size, block, prefetch_block;
     int length, enabled;
-    ULONGLONG next_prefetch;
+    // Fetch budget (see fetch_gate): tokens refill at FETCH_RATE_BYTES/s up to the burst cap.
+    int64_t fetch_tokens;
+    ULONGLONG fetch_last_ms;
     uint8_t *scratch;
     // Contiguous cached run containing the last served block: [run_start, ahead_block), maintained on
     // the demux thread (the cache map is only touched there); ahead_end is its byte end for jp_stats.
@@ -287,11 +289,35 @@ static void cache_extend_run(CacheIO *c) {
     InterlockedExchange64(&c->ahead_end, end);
 }
 
+// Network fetch budget, shared by on-demand fills and ahead-prefetch alike: every block taken from
+// the source draws from one token bucket, so filling the cache (paused, playing, seeking) can't
+// hammer the connection at whatever speed the provider will give. 15 MiB/s ≈ 126 Mbps — well above
+// a stream's bitrate, far below an unthrottled burst. Demand fills wait for tokens; prefetch
+// defers without fetching until the bucket refills, so playback always wins the budget. Demux
+// thread only (like the cache map), so the bucket needs no lock.
+#define FETCH_RATE_BYTES (15LL << 20)
+#define FETCH_BURST_BYTES (4LL << 20)
+static int fetch_gate(CacheIO *c, int64_t bytes, int wait) {
+    for (;;) {
+        ULONGLONG now = GetTickCount64();
+        ULONGLONG dt = now - c->fetch_last_ms;
+        if (dt > 1000) dt = 1000;
+        c->fetch_last_ms = now;
+        c->fetch_tokens += (int64_t)dt * FETCH_RATE_BYTES / 1000;
+        if (c->fetch_tokens > FETCH_BURST_BYTES) c->fetch_tokens = FETCH_BURST_BYTES;
+        if (c->fetch_tokens >= bytes) { c->fetch_tokens -= bytes; return 1; }
+        if (!wait || c->j->quit) return 0;
+        Sleep(5);
+    }
+}
+
 // Read one source block, using the existing HTTP connection whenever its position already matches.
 static int cache_fetch(CacheIO *c, int64_t block, int64_t prefetch_end) {
     int64_t offset = block * (int64_t)CACHE_BLOCK;
     if (offset >= c->size) return AVERROR_EOF;
     int want = (int)((c->size - offset < CACHE_BLOCK) ? c->size - offset : CACHE_BLOCK);
+    // Budgeted fetch (prefetch_end >= 0 is the ahead path: defer rather than wait).
+    if (!fetch_gate(c, want, prefetch_end < 0)) return c->j->quit ? AVERROR_EOF : AVERROR(EAGAIN);
     if (avio_tell(c->source) != offset && avio_seek(c->source, offset, SEEK_SET) != offset)
         return AVERROR(EIO);
     int n = avio_read(c->source, c->scratch, want);
@@ -386,6 +412,8 @@ static int cache_open(Jp *j, const char *url, AVDictionary **options, const Cach
     c->hooks = *hooks;
     c->block = -1;
     c->size = -1;
+    c->fetch_tokens = FETCH_BURST_BYTES;
+    c->fetch_last_ms = GetTickCount64();
     int error = avio_open2(&c->source, url, AVIO_FLAG_READ, &j->ic->interrupt_callback, options);
     if (error < 0) { cache_close(c); return error; }
     if (c->source->seekable & AVIO_SEEKABLE_NORMAL) {
@@ -427,8 +455,6 @@ static int cache_open(Jp *j, const char *url, AVDictionary **options, const Cach
 #define PREFETCH_AHEAD_BYTES (2LL << 30)
 static void cache_prefetch(CacheIO *c, int paused) {
     if (!c || !c->enabled) return;
-    ULONGLONG now = GetTickCount64();
-    if (now < c->next_prefetch) return;
     int64_t pos_block = c->position / CACHE_BLOCK;
     int64_t block = c->ahead_block;
     if (block < pos_block) block = pos_block;
@@ -438,7 +464,8 @@ static void cache_prefetch(CacheIO *c, int paused) {
     while (block < limit && c->hooks.has(c->hooks.context, block)) block++;
     if (block >= limit) { c->prefetch_block = block; return; } // keep the scan: don't redo it next call
     if (!c->hooks.can_prefetch(c->hooks.context, block, pos_block, limit)) return;
-    c->next_prefetch = now + (paused ? 50ULL : 25ULL);
+    // The fetch itself is budgeted (fetch_gate in cache_fetch): when the bucket is dry this
+    // returns EAGAIN without touching the network, and the next call retries.
     if (cache_fetch(c, block, limit) > 0) c->prefetch_block = block + 1;
 }
 
