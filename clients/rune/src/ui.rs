@@ -1277,7 +1277,7 @@ fn server_panel(server: &ServerStatus, w: f32) -> El {
 fn server_row(s: &State) -> El {
     let (name, sub) = server_labels(&s.server);
     // The full device name ("jaskTV server on DESKTOP") truncates in the footer; the host is the useful part.
-    let name = name.strip_prefix("jaskTV server on ").or_else(|| name.strip_prefix("jaskTV on ")).map(str::to_string).unwrap_or(name);
+    let name = name.strip_prefix("jaskTV server on ").or_else(|| name.strip_prefix("jaskTV on ")).unwrap_or(&name).to_string();
     let dot = if matches!(s.server, ServerState::Connected(_)) { c(0x7BD88F) } else { c(0x8A8A8A) };
     row().key("server").grow(1.0).min_w(0.0).h(SERVER_H).radius(14.0).px(8.0).gap(12.0).items_center().hover_fill(white(0.08))
         .on_hover_change(|s: &mut State, over, _| s.server_hover = over)
