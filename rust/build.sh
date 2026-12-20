@@ -11,7 +11,7 @@ mkdir -p dist
 CARGO_TARGET_DIR="$target" cargo build --release --quiet -p jasktv-server
 cp "$target/release/jasktv-core" dist/jasktv-core-linux-x86_64
 # Windows: build from a copy of the workspace on the Windows side (cargo.exe is slow on WSL paths).
-rm -rf "$win_src" && mkdir -p "$win_src" && cp -r Cargo.toml Cargo.lock engine core tray "$win_src/"
+rm -rf "$win_src" && mkdir -p "$win_src" && cp -r Cargo.toml Cargo.lock engine core server tray "$win_src/"
 (cd /mnt/c && cmd.exe /c "cd /d $(wslpath -w "$win_src") && set CARGO_TARGET_DIR=$win_target&& %USERPROFILE%\.cargo\bin\cargo.exe build --release --quiet -p jasktv-server -p jasktv-tray")
 cp "$(wslpath -u "$win_target")/release/jasktv-core.exe" dist/jasktv-core-windows-x86_64.exe
 cp "$(wslpath -u "$win_target")/release/jasktv-tray.exe" dist/jasktv-tray-windows-x86_64.exe

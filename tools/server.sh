@@ -6,8 +6,8 @@ cd "$(dirname "$0")/../rust"
 win_target='C:\Users\jaska\jaskTV-build\jasktv-core-target'
 win_src=/mnt/c/Users/jaska/jaskTV-build/jasktv-rust-src
 core=/mnt/c/Users/jaska/jaskTV-build/core
-mkdir -p "$win_src" && rsync -a --delete --exclude target --exclude dist Cargo.toml Cargo.lock engine core tray "$win_src/"
-(cd /mnt/c && cmd.exe /c "cd /d $(wslpath -w "$win_src") && set CARGO_TARGET_DIR=$win_target&& %USERPROFILE%\.cargo\bin\cargo.exe build --release --quiet -p jasktv-core -p jasktv-tray")
+mkdir -p "$win_src" && rsync -a --delete --exclude target --exclude dist Cargo.toml Cargo.lock engine core server tray "$win_src/"
+(cd /mnt/c && cmd.exe /c "cd /d $(wslpath -w "$win_src") && set CARGO_TARGET_DIR=$win_target&& %USERPROFILE%\.cargo\bin\cargo.exe build --release --quiet -p jasktv-server -p jasktv-tray")
 cp "$(wslpath -u "$win_target")/release/jasktv-core.exe" "$core/jasktv-core-update.exe"
 # The tray runs as you, so it's swapped directly: close it, replace it, start it again.
 if ! cmp -s "$(wslpath -u "$win_target")/release/jasktv-tray.exe" "$core/jasktv-tray.exe"; then
