@@ -1372,7 +1372,10 @@ fn adorn_img(s: &State, card: &Card, mut img: El, width: f32, adorn: &Adorn) -> 
 fn media_card(s: &State, card: &Card, width: f32, key: String, line: Option<&str>, opts: CardOpts) -> El {
     let h = if opts.wide { width * 9.0 / 16.0 } else { width * 1.5 };
     let radius = if opts.wide { 10.0 } else { 8.0 };
-    let mut img = card_art(s, card, opts.wide, el().w(width).h(h).radius(radius).clip_rounded(radius).fill(c(0x26231F)));
+    // The art is clipped to its corners; the badges sit in the unclipped box around it, so the
+    // top ones can overhang (badges drawn inside the clipped art box get cropped at the corner).
+    let art_el = card_art(s, card, opts.wide, el().w(width).h(h).radius(radius).clip_rounded(radius).fill(c(0x26231F)));
+    let mut img = el().w(width).h(h).child(art_el);
     if opts.wide {
         let sub = [card.network.clone(), card.status.clone(), card.year.filter(|_| card.network.is_none()).map(|y| y.to_string()), rating(card.rating)]
             .into_iter().flatten().collect::<Vec<_>>().join(" · ");
