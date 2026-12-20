@@ -774,7 +774,13 @@ impl Link {
         self.catch_up(client, &token, &key, clock)?;
         self.save_synced();
         if self.in_app() { return Ok(()); }
-        let urls: Vec<String> = Some(self.public_url.lock().unwrap().clone()).filter(|u| !u.is_empty()).into_iter().collect();
+        let mut urls: Vec<String> = Some(self.public_url.lock().unwrap().clone()).filter(|u| !u.is_empty()).into_iter().collect();
+        // Our Tailscale address, if we're on a tailnet: devices of the account probe it after the
+        // LAN addresses, so the server stays reachable over the internet through the tailnet
+        // without any port forwarding (and without the account service carrying media).
+        if let Some(ip) = tailnet_ip() {
+            urls.push(format!("http://{ip}:{}", self.port));
+        }
         let record = json!({
             "name": device_name(),
             "version": env!("CARGO_PKG_VERSION"),
@@ -1021,6 +1027,18 @@ pub fn capabilities(role: &str) -> Vec<&'static str> {
     let mut c = vec!["xtream-cache", "guide", "guide-extra", "tmdb", "images", "deltas", "meta"];
     if role != "helper" { c.extend(["live-cache", "releases", "play", "stremio", "library"]); }
     c
+}
+
+/// This machine's Tailscale IPv4 address, if the `tailscale` CLI is present and logged in.
+/// Detected once per process (the address is stable while logged in); None when there's no tailnet.
+fn tailnet_ip() -> Option<String> {
+    static IP: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    IP.get_or_init(|| {
+        let out = std::process::Command::new("tailscale").args(["ip", "-4"]).output().ok()?;
+        if !out.status.success() { return None; }
+        let text = String::from_utf8_lossy(&out.stdout);
+        text.lines().next().map(|l| l.trim().to_string()).filter(|s| s.parse::<std::net::Ipv4Addr>().is_ok())
+    }).clone()
 }
 
 pub fn lan_addresses() -> Vec<String> {

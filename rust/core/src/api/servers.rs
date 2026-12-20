@@ -27,7 +27,67 @@ pub(super) fn status(core: &crate::Core) -> Value {
         result.push(summary(&crate::link::device_name(), None, &core.health(true), counts));
     }
     result.extend(rows.into_iter().map(|(_, row)| row));
+    // Tailnet peers, for finding a server over the internet without an account: whoever answers
+    // /health on 7000 is a jaskTV server. No secret is held for these (the row is display-only;
+    // connecting still takes its address + secret in Settings), and roster servers are skipped.
+    let known: Vec<String> = records.iter().flat_map(|r| r.near.iter().chain(r.far.iter())).cloned().collect();
+    let candidates: Vec<String> = tailnet_candidates().into_iter()
+        .filter(|ip| !known.iter().any(|b| b.contains(ip.as_str()))).collect();
+    for batch in candidates.chunks(4) {
+        std::thread::scope(|scope| {
+            let jobs: Vec<_> = batch.iter().map(|ip| scope.spawn(|| probe_tailnet(&agent, ip))).collect();
+            for job in jobs {
+                if let Some(row) = job.join().ok().flatten() { result.push(row); }
+            }
+        });
+    }
     Value::Array(result)
+}
+
+/// Online tailnet peers' IPv4 addresses (excluding our own), from `tailscale status`, cached a
+/// minute: /api/servers is polled every 30s by clients, and the CLI call shouldn't ride along.
+/// Empty when Tailscale isn't installed or isn't logged in — discovery then stays LAN-only.
+fn tailnet_candidates() -> Vec<String> {
+    static CACHE: std::sync::Mutex<Option<(std::time::Instant, Vec<String>)>> = std::sync::Mutex::new(None);
+    if let Ok(c) = CACHE.lock() {
+        if let Some((at, v)) = &*c {
+            if at.elapsed() < Duration::from_secs(60) { return v.clone(); }
+        }
+    }
+    let mut ips: Vec<String> = Vec::new();
+    if let Ok(out) = std::process::Command::new("tailscale").args(["status", "--json"]).output() {
+        if out.status.success() {
+            if let Ok(v) = serde_json::from_slice::<Value>(&out.stdout) {
+                let own: Vec<String> = v["Self"]["TailscaleIPs"].as_array()
+                    .map(|a| a.iter().filter_map(serde_json::Value::as_str).map(str::to_string).collect())
+                    .unwrap_or_default();
+                if let Some(peers) = v["Peer"].as_object() {
+                    for peer in peers.values() {
+                        if peer["Online"].as_bool() != Some(true) { continue; }
+                        if let Some(ip) = peer["TailscaleIPs"].as_array()
+                            .and_then(|a| a.iter().filter_map(serde_json::Value::as_str).find(|s| s.parse::<std::net::Ipv4Addr>().is_ok()))
+                        {
+                            if !own.iter().any(|o| o == ip) && !ips.iter().any(|o| o == ip) {
+                                ips.push(ip.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(mut c) = CACHE.lock() { *c = Some((std::time::Instant::now(), ips.clone())); }
+    ips
+}
+
+/// Is whoever answers on this tailnet address a jaskTV server? (Unauthorised /health: name and
+/// version only, never library contents.)
+fn probe_tailnet(agent: &ureq::Agent, ip: &str) -> Option<Value> {
+    let h = agent.get(&format!("http://{ip}:7000/health")).call().ok()
+        .filter(|r| r.status() == 200)
+        .and_then(|r| serde_json::from_reader::<_, Value>(r.into_reader().take(1 << 20)).ok())?;
+    if h["core"] != true { return None; }
+    Some(summary(h["name"].as_str().unwrap_or("jaskTV Server"), Some(true), &h, None))
 }
 
 fn probe(agent: &ureq::Agent, server: &ServerRecord) -> ((bool, bool, bool), Value) {
