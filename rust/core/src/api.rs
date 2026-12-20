@@ -504,6 +504,12 @@ impl Api {
             ["playlists", "add"] => return Some(add_playlist(core, body)),
             ["playlists", uid, "enabled"] => return Some(set_playlist_enabled(core, uid, body)),
             ["playlists", uid, "remove"] => return Some(remove_playlist(core, uid)),
+            // A client that just paired with a standalone server hands this embedded core the mesh
+            // key it received, so the LAN mesh works signed-out (see Link::mesh_identity).
+            ["pair-mesh"] => return Some(match body.and_then(|b| serde_json::from_slice::<Value>(b).ok()).and_then(|v| v["key"].as_str().map(str::to_string)) {
+                Some(k) => { core.link.set_paired_mesh(&k); (200, json!({ "ok": true })) }
+                None => (400, json!({ "error": "expected {key}" })),
+            }),
             ["settings"] => return Some(if body.is_some() { set_settings(core, body) } else { (200, settings_view(core)) }),
             // Fingerprints a client made from audio it already decoded for playback: core compares
             // them with neighbouring episodes and shares the ranges back (and to the account).

@@ -4263,6 +4263,19 @@ fn account_rows(s: &State) -> Vec<El> {
                 })),
         ),
     );
+    rows.push(setting("Pair with a code", Some("No account? On the server's panel (Devices) or with `jasktv-core pair-code`, show a pairing code, then enter it here with the server address above: this device gets its own token and meshes with it — no secret to copy."), el()));
+    rows.push(
+        el().w_full().px(18.0).pb(12.0).child(
+            row().w_full().gap(10.0).items_center()
+                .child(text_field(
+                    &s.pair_code_edit,
+                    "pair-code",
+                    "Pairing code",
+                    |s| &mut s.pair_code_edit,
+                ))
+                .child(button("pair-server", "Pair", |s, _tx| s.pair_with_code())),
+        ),
+    );
     rows
 }
 

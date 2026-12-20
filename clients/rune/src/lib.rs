@@ -302,6 +302,7 @@ pub struct State {
     pub pl_pass: TextEdit,
     pub pl_mac: TextEdit,
     pub tmdb_key_edit: TextEdit,
+    pub pair_code_edit: TextEdit,
     /// "••••1234" of the TMDB key core holds, when one is set.
     pub tmdb_hint: Option<String>,
     pub omdb_key_edit: TextEdit,
@@ -648,6 +649,41 @@ impl State {
             s.load_home(0); s.load_home(1); s.load_library();
         });
     }
+
+    /// Pairs this device with the standalone server at the entered address using a code that
+    /// server is showing: the exchange returns a per-client token (used like the access secret
+    /// from then on) and the LAN mesh key, which is handed to the embedded core first (while it
+    /// is still the connection), then the manual-server pointer switches to the new server.
+    pub fn pair_with_code(&mut self) {
+        let base = self.server_addr_edit.text.trim().trim_end_matches('/').to_string();
+        let code = self.pair_code_edit.text.trim().to_string();
+        if base.is_empty() || code.is_empty() {
+            self.account_note = Some("Enter the server address and the pairing code it is showing.".into());
+            return;
+        }
+        let body = serde_json::json!({ "code": code, "name": "Rune", "kind": "desktop" }).to_string();
+        let url = format!("{base}/pair");
+        net::post_then(&self.handle, &url, body, move |s, r, _| {
+            match r {
+                Ok(v) => {
+                    let token = v["token"].as_str().unwrap_or("").to_string();
+                    let mesh = v["meshKey"].as_str().unwrap_or("").to_string();
+                    if token.is_empty() || mesh.is_empty() {
+                        s.account_note = Some("The server answered but gave no token or mesh key.".into());
+                        return;
+                    }
+                    let mbody = serde_json::json!({ "key": mesh }).to_string();
+                    net::post_then(&s.handle, "/api/pair-mesh", mbody, move |s, _, _| {
+                        s.set_manual_server(base.clone(), token);
+                        s.pair_code_edit = TextEdit::new("");
+                        s.account_note = Some(format!("Paired with {}.", v["name"].as_str().unwrap_or("your server")));
+                    });
+                }
+                Err(e) => s.account_note = Some(format!("Couldn't pair ({e})")),
+            }
+        });
+    }
+
 
     pub fn save_tmdb_key(&mut self) {
         let key = self.tmdb_key_edit.text.trim().to_string();
@@ -2503,7 +2539,7 @@ pub fn start() {
         playlists: None, playlist_note: None, adding_playlist: false, pl_kind: 0,
         pl_name: TextEdit::new(""), pl_url: TextEdit::new(""), pl_user: TextEdit::new(""),
         pl_pass: TextEdit::new("").secure(), pl_mac: TextEdit::new(""),
-        tmdb_key_edit: TextEdit::new("").secure(), tmdb_hint: None,
+        tmdb_key_edit: TextEdit::new("").secure(), tmdb_hint: None, pair_code_edit: TextEdit::new(""),
         omdb_key_edit: TextEdit::new("").secure(), omdb_hint: None, server_health: None,
         server_addr_edit: TextEdit::new(""), server_secret_edit: TextEdit::new("").secure(),
         account_note: None, enrolled_cache: None,

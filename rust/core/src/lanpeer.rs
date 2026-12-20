@@ -78,7 +78,7 @@ impl LanPeer {
 
     fn send_to(&self, device: &str, mut f: Value) -> bool {
         if !self.allowed(device) { return false; }
-        let Some((me, key)) = self.link.identity() else { return false };
+        let Some((me, key)) = self.link.mesh_identity() else { return false };
         let Some((out, theirs)) = self.writers.lock().unwrap().get(device).cloned() else { return false };
         f["from"] = json!(me);
         f["at"] = json!(now());
@@ -91,7 +91,7 @@ impl LanPeer {
     /// Your devices for a remote: each account device (phones, tablets, TVs; not cores or web) with whether it's
     /// linked to core over this network, and its latest presence (what it's playing, within the last 3 minutes).
     pub fn devices(&self) -> Value {
-        let (me, _) = self.link.identity().unzip();
+        let (me, _) = self.link.mesh_identity().unzip();
         if me.is_none() { return json!([]); }
         if !self.link.in_app() { self.refresh_devices(); }
         let linked = self.linked();
@@ -162,7 +162,7 @@ impl LanPeer {
             });
         }
         loop {
-            if let Some((me, key)) = self.link.identity() {
+            if let Some((me, key)) = self.link.mesh_identity() {
                 self.listen(&me, &key);
                 for (_, (out, _)) in self.writers.lock().unwrap().drain() {
                     let _ = out.lock().unwrap().shutdown(std::net::Shutdown::Both);
@@ -176,7 +176,7 @@ impl LanPeer {
     }
 
     fn current(&self, me: &str, key: &AccountKey) -> bool {
-        self.link.identity().is_some_and(|(id, k)| id == me && k == *key)
+        self.link.mesh_identity().is_some_and(|(id, k)| id == me && k == *key)
     }
 
     fn listen(self: &Arc<Self>, me: &str, key: &AccountKey) {

@@ -35,6 +35,50 @@ struct Saved {
     /// This core's stamp tag for sync records (8 characters), made once.
     #[serde(default)]
     tag: String,
+    /// Clients this core paired with locally (no account): only token hashes are kept.
+    #[serde(default)]
+    paired_clients: Vec<PairedClient>,
+    /// The mesh key this device received when it paired to a server (embedded-client side).
+    #[serde(default)]
+    paired_mesh_key: Option<String>,
+    /// Bumped whenever a paired client is revoked: the derived mesh key rotates with it.
+    #[serde(default)]
+    pair_epoch: u64,
+}
+
+/// One locally paired client (accountless first-connect; see Link::pair_exchange).
+#[derive(Serialize, Deserialize, Default, Clone)]
+struct PairedClient {
+    id: String,
+    name: String,
+    kind: String,
+    token_hash: String,
+    created_at: i64,
+}
+
+/// A live pairing code: only its hash, its expiry, and how many wrong tries it has survived.
+struct PairingCode {
+    hash: String,
+    expires_at: i64,
+    attempts: u32,
+}
+
+/// One-way hash for pairing codes and client tokens (only hashes are ever stored).
+fn hash_text(text: &str) -> String {
+    crypto::pbkdf2(text, b"jasktv-pair-hash", 1000).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The LAN mesh key for a pairing epoch, derived from the server's access secret: every device
+/// paired to that server receives this same key at pairing, so paired devices mesh with the
+/// server and each other without an account. Revoking a client bumps the epoch, rotating it.
+fn mesh_key_for(secret: &str, epoch: u64) -> AccountKey {
+    crypto::pbkdf2(secret, format!("jasktv-lan-mesh-v1:{epoch}").as_bytes(), 1000)
+}
+
+/// An 8-character pairing code without look-alikes (no 0/O, 1/I/L): short to read aloud or type.
+fn pair_code() -> String {
+    const ALPHABET: &[u8] = b"23456789ABCDEFGHJKMNPQRSTUVWXYZ";
+    crypto::random_secret(16).bytes().take(8).map(|b| ALPHABET[(b % 31) as usize] as char).collect()
 }
 
 /// What core holds of the account's synced data (read-only copies of the app's collections).
@@ -99,6 +143,8 @@ pub struct Link {
     in_app: std::sync::atomic::AtomicBool,
     /// When each position last went to the account (see [POSITION_EVERY]).
     positions_sent: Mutex<std::collections::HashMap<String, Instant>>,
+    /// The live pairing code, if one is showing (in memory only: a restart forgets it, by design).
+    pairing: Mutex<Option<PairingCode>>,
     /// Sends positions held back by [POSITION_EVERY] once they're due (started on the first one held back).
     position_flusher: std::sync::Once,
 }
@@ -131,7 +177,7 @@ impl Link {
         let clock = StampClock::new(&saved.tag);
         let link = Arc::new(Link { path, saved: Mutex::new(saved), status: Mutex::new(status), client, port,
             synced: Mutex::new(Synced::default()), cache_write: Mutex::new(()), clock: Mutex::new(Some(clock)), role: role.to_string(), advertise, public_url: Mutex::new(String::new()), in_app: Default::default(),
-            positions_sent: Mutex::new(Default::default()), position_flusher: std::sync::Once::new() });
+            positions_sent: Mutex::new(Default::default()), position_flusher: std::sync::Once::new(), pairing: Mutex::new(None) });
         if fresh { link.save(); }
         link.load_synced();
         link
@@ -266,6 +312,97 @@ impl Link {
     pub fn identity(&self) -> Option<(String, AccountKey)> {
         let s = self.saved.lock().unwrap();
         Some((s.device_id.clone()?, s.account_key.as_deref().and_then(crypto::key_from_text)?))
+    }
+
+    /// The current pairing-epoch mesh key as text (what pairing hands to a client).
+    pub fn mesh_key_text(&self) -> String {
+        let s = self.saved.lock().unwrap();
+        crypto::key_to_text(&mesh_key_for(&s.access_secret, s.pair_epoch))
+    }
+
+    /// Identity for the LAN mesh: the account identity when signed in; otherwise the mesh key
+    /// this device received at pairing; otherwise (a server with paired clients) the key derived
+    /// from its own access secret. None: no mesh (see lanpeer).
+    pub fn mesh_identity(&self) -> Option<(String, AccountKey)> {
+        if let Some(id) = self.identity() { return Some(id); }
+        let s = self.saved.lock().unwrap();
+        let me = s.device_id.clone()?;
+        if let Some(t) = &s.paired_mesh_key {
+            return crypto::key_from_text(t).map(|k| (me, k));
+        }
+        if !s.paired_clients.is_empty() {
+            return Some((me, mesh_key_for(&s.access_secret, s.pair_epoch)));
+        }
+        None
+    }
+
+    /// Stores the mesh key received at pairing (embedded-client side).
+    pub fn set_paired_mesh(&self, key_text: &str) {
+        if crypto::key_from_text(key_text).is_none() { return; }
+        self.saved.lock().unwrap().paired_mesh_key = Some(key_text.to_string());
+        self.save();
+    }
+
+    /// Whether a presented secret is a paired client's token (hashes only are kept).
+    pub fn paired_client_ok(&self, presented: &str) -> bool {
+        let hash = hash_text(presented);
+        self.saved.lock().unwrap().paired_clients.iter().any(|c| c.token_hash == hash)
+    }
+
+    /// Starts a pairing: a fresh 8-character code (only its hash is kept), good for 5 minutes.
+    /// Shown where the operator can see it (panel/console) — that local sighting is the proof.
+    pub fn pair_begin(&self) -> (String, i64) {
+        let code = pair_code();
+        let expires_at = now_ms() + 5 * 60_000;
+        *self.pairing.lock().unwrap() = Some(PairingCode { hash: hash_text(&code), expires_at, attempts: 0 });
+        (code, expires_at)
+    }
+
+    /// Exchanges a pairing code for a per-client token + the current mesh key. The code is
+    /// single-use and dies after 5 wrong tries or expiry.
+    pub fn pair_exchange(&self, code: &str, name: &str, kind: &str) -> Option<(String, String)> {
+        {
+            let mut p = self.pairing.lock().unwrap();
+            let pc = p.as_mut()?;
+            if pc.expires_at <= now_ms() { *p = None; return None; }
+            if pc.hash != hash_text(code) {
+                pc.attempts += 1;
+                if pc.attempts >= 5 { *p = None; }
+                return None;
+            }
+            *p = None;
+        }
+        let token = crypto::random_secret(24);
+        let client = PairedClient {
+            id: crypto::random_secret(12),
+            name: name.trim().chars().take(60).collect(),
+            kind: kind.trim().chars().take(20).collect(),
+            token_hash: hash_text(&token),
+            created_at: now_ms(),
+        };
+        self.saved.lock().unwrap().paired_clients.push(client);
+        self.save();
+        Some((token, self.mesh_key_text()))
+    }
+
+    /// Paired clients as (id, name, kind, created_ms), for the panel's device list.
+    pub fn paired_clients(&self) -> Vec<(String, String, String, i64)> {
+        self.saved.lock().unwrap().paired_clients.iter()
+            .map(|c| (c.id.clone(), c.name.clone(), c.kind.clone(), c.created_at)).collect()
+    }
+
+    /// Revokes a paired client and rotates the mesh-key epoch: every paired device must re-pair.
+    pub fn revoke_paired(&self, id: &str) -> bool {
+        let removed = {
+            let mut s = self.saved.lock().unwrap();
+            let before = s.paired_clients.len();
+            s.paired_clients.retain(|c| c.id != id);
+            let removed = s.paired_clients.len() != before;
+            if removed { s.pair_epoch += 1; }
+            removed
+        };
+        if removed { self.save(); }
+        removed
     }
 
     /// Reads the account's records now (for commands that run without the server loop).

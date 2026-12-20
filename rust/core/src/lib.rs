@@ -185,7 +185,7 @@ pub fn cli() {
     #[cfg(windows)]
     keep_output_to_core();
     let mut args = std::env::args().skip(1).peekable();
-    let command = match args.peek().map(String::as_str) { Some("login" | "logout" | "new-secret" | "secret" | "compare-matches" | "copy-from" | "peers" | "setup" | "update-services" | "install-service" | "start-service" | "stop-service" | "restart-service" | "uninstall-service") => args.next(), _ => None };
+    let command = match args.peek().map(String::as_str) { Some("login" | "logout" | "new-secret" | "secret" | "pair-code" | "compare-matches" | "copy-from" | "peers" | "setup" | "update-services" | "install-service" | "start-service" | "stop-service" | "restart-service" | "uninstall-service") => args.next(), _ => None };
     let cfg = load_config(if matches!(command.as_deref(), Some("compare-matches" | "copy-from" | "peers")) { None } else { args.next() });
     let port: u16 = cfg.listen.rsplit_once(':').and_then(|(_, p)| p.parse().ok()).unwrap_or(7000);
     if matches!(command.as_deref(), Some("setup" | "update-services")) {
@@ -229,6 +229,17 @@ pub fn cli() {
         }
         if command == "compare-matches" { compare_matches(link, args.collect()); return; }
         if command == "secret" { println!("{}", link.access_secret()); return; }
+        if command == "pair-code" {
+            // Ask the running server (loopback needs no secret) so the code it holds is the code printed.
+            match ureq::Agent::new().post(&format!("http://127.0.0.1:{port}/admin/pair-code")).set("Accept", "application/json").send_string("") {
+                Ok(r) => {
+                    let v: Value = serde_json::from_reader(r.into_reader()).unwrap_or(Value::Null);
+                    println!("Pairing code: {} (enter it on the client within 5 minutes)", v["code"].as_str().unwrap_or("?"));
+                }
+                Err(e) => fail(&format!("couldn't reach core on this machine ({e}); is it running?")),
+            }
+            return;
+        }
         if command == "new-secret" { link.new_secret(); eprintln!("jasktv-core: new access secret saved; restart core so devices get it"); return; }
         let result = if command == "login" {
             // Email, then password, one per line on standard input (typed, or piped from a file).
@@ -368,14 +379,16 @@ impl Core {
             .unwrap_or_else(|| "localhost:7000".into());
         let secret = self.link.access_secret();
         // The secret as a path prefix (for players and Stremio) or a Bearer header (for jaskTV).
+        // Paired clients (see Link::pair_exchange) authenticate the same two ways with their own token.
         let prefix = format!("/s/{secret}");
-        let (path, authorised) = match raw_path.strip_prefix(&prefix) {
-            Some(rest) if rest.is_empty() || rest.starts_with('/') => (rest.to_string(), true),
-            _ => {
-                let bearer = request.headers().iter().find(|h| h.field.equiv("Authorization"))
-                    .map(|h| h.value.as_str() == format!("Bearer {secret}")).unwrap_or(false);
-                (raw_path.clone(), bearer)
-            }
+        let framed = raw_path.strip_prefix("/s/").and_then(|r| r.split('/').next());
+        let bearer = request.headers().iter().find(|h| h.field.equiv("Authorization"))
+            .and_then(|h| h.value.as_str().strip_prefix("Bearer "));
+        let presented = framed.or(bearer);
+        let authorised = presented.is_some_and(|p| p == secret || self.link.paired_client_ok(p));
+        let path = match framed {
+            Some(seg) if authorised => raw_path[2 + seg.len()..].to_string(),
+            _ => raw_path.clone(),
         };
         let base = format!("http://{host}{prefix}");
         // The server's own page also opens without the secret from this machine (the tray's "Open").
@@ -400,6 +413,21 @@ impl Core {
                     h["pairing"] = json!({ "code": code, "fingerprint": fingerprint, "qr": rows });
                 } }
                 json_response(h)
+            }
+            // Local pairing (no account): a client that can read the code this server is showing
+            // exchanges it for its own token + the mesh key. Unauthenticated by design — the code
+            // is the proof, and it only ever exists where the operator can see it.
+            (["pair"], _) if *request.method() == tiny_http::Method::Post => {
+                let mut body = String::new();
+                let _ = std::io::Read::read_to_string(&mut std::io::Read::take(request.as_reader(), 64 * 1024), &mut body);
+                let v: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                let code = v["code"].as_str().unwrap_or("");
+                let name = v["name"].as_str().unwrap_or("Device");
+                let kind = v["kind"].as_str().unwrap_or("device");
+                match self.link.pair_exchange(code, name, kind) {
+                    Some((token, mesh_key)) => json_response(json!({ "token": token, "meshKey": mesh_key, "name": crate::link::device_name(), "deviceId": self.link.mesh_identity().map(|(id, _)| id).unwrap_or_default() })),
+                    None => Response::from_string("bad code").with_status_code(401),
+                }
             }
             (["api", "matching"], _) if authorised || local => json_response(self.matcher.status()),
             // Signing core in to the account from an app (the desktop client's sign-in screen): {email, password}.
@@ -427,6 +455,10 @@ impl Core {
                     let mut body = String::new();
                     let _ = std::io::Read::read_to_string(&mut std::io::Read::take(request.as_reader(), 64 * 1024), &mut body);
                     let form: HashMap<String, String> = parse_query(&body);
+                    if rest.as_slice() == ["pair-code"] && request.headers().iter().any(|h| h.field.equiv("Accept") && h.value.as_str().contains("application/json")) {
+                        let (code, expires_at) = self.link.pair_begin();
+                        json_response(json!({ "code": code, "expiresAt": expires_at }))
+                    } else {
                     let note = if rest.as_slice() == ["update"] {
                         // Answer first, then restart: the page reloads itself once the new build is up.
                         match update::staged_version() {
@@ -438,9 +470,10 @@ impl Core {
                             None => "No working update is staged".into(),
                         }
                     } else { self.admin_action(&rest, &form) };
-                    let page = form.get("back").map(String::as_str).filter(|b| ["library", "downloads", "services"].contains(b)).map(|b| format!("/{b}")).unwrap_or_default();
+                    let page = form.get("back").map(String::as_str).filter(|b| ["library", "downloads", "services", "devices"].contains(b)).map(|b| format!("/{b}")).unwrap_or_default();
                     let back = format!("{}admin{page}?note={}", if path == raw_path { "/".to_string() } else { format!("{prefix}/") }, search::enc(&note));
                     Response::from_string("").with_status_code(303).with_header(header("Location", &back))
+                    }
                 } else {
                     let note = query.get("note").map(String::as_str).unwrap_or("");
                     match (rest.as_slice(), &self.media) {
@@ -466,6 +499,7 @@ impl Core {
                         ["library"] => self.shell("library", note, &self.admin_page()),
                         ["downloads"] => self.shell("downloads", note, &self.downloads_page()),
                         ["services"] => self.shell("services", note, &self.services_page()),
+                        ["devices"] => self.shell("devices", note, &self.devices_page()),
                         _ => self.shell("overview", note, &self.overview_page()),
                     })
                 }
@@ -691,6 +725,11 @@ impl Core {
     /// A form on the server's page: add or remove a folder, scan, set or clear a match. Returns what to tell you.
     fn admin_action(&self, what: &[&str], form: &HashMap<String, String>) -> String {
         let get = |k: &str| form.get(k).map(String::as_str).unwrap_or("");
+        match what {
+            ["pair-code"] => { let (code, _) = self.link.pair_begin(); return format!("Pairing code {code} — enter it on the client within 5 minutes"); }
+            ["devices", "revoke", id] => return if self.link.revoke_paired(id) { "Device revoked. Other paired devices must re-pair (the mesh key rotated).".into() } else { "No such paired device".into() },
+            _ => {}
+        }
         let Some(m) = &self.media else { return "This server has no library".into() };
         match what {
             ["folder"] => match m.add_folder(get("path"), get("kind")) {
@@ -741,7 +780,7 @@ impl Core {
     /// The server's pages share one frame and the account dashboard's look (same colours, cards, type): a header with
     /// the pages, and a note from the last action.
     fn shell(&self, page: &str, note: &str, body: &str) -> String {
-        let nav: String = [("overview", "Overview", ""), ("library", "Library", "/library"), ("downloads", "Downloads", "/downloads"), ("services", "Services", "/services")]
+        let nav: String = [("overview", "Overview", ""), ("library", "Library", "/library"), ("downloads", "Downloads", "/downloads"), ("services", "Services", "/services"), ("devices", "Devices", "/devices")]
             .iter().map(|(k, label, href)| format!("<a href=\"admin{href}\"{}>{label}</a>", if *k == page { " aria-current=page" } else { "" })).collect();
         let mut note = if note.is_empty() { String::new() } else { format!("<div class=notice>{}</div>", escape(note)) };
         if note.contains("Updating to") { note += "<script>setTimeout(()=>location.replace('admin'),10000)</script>"; }
@@ -855,6 +894,30 @@ impl Core {
         out += &settings_section(&self.link.synced(|s| s.settings.clone()));
         out
     }
+
+    /// Paired devices (accountless first-connect): show a pairing code, list paired clients, revoke them.
+    /// Revoking rotates the mesh key, so every other paired device must pair again.
+    fn devices_page(&self) -> String {
+        let mut out = String::new();
+        out += "<div class=card><h3>Pair a device (no account needed)</h3><div class=sub>Show this code, then enter it on the client (Settings → Your server → Pair with code). It expires in 5 minutes and works once. Paired devices can use this server and mesh with it over the LAN or your tailnet.</div><form method=post action=pair-code class=actions><input type=hidden name=back value=devices><button>Show a pairing code</button></form></div>";
+        let ago = |at: i64| {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
+            let m = (now - at) / 60_000;
+            match m { 0 => "just now".to_string(), 1..=59 => format!("{m} min ago"), 60..=2879 => format!("{} h ago", m / 60), _ => format!("{} d ago", m / 1440) }
+        };
+        let clients = self.link.paired_clients();
+        let mut rows = String::new();
+        for (id, name, kind, created) in &clients {
+            rows += &format!("<tr><td>{}</td><td>{}</td><td>{}</td><td class=n><form method=post action=devices/revoke/{}><input type=hidden name=back value=devices><button class=\"ghost danger\">Revoke</button></form></td></tr>", escape(name), escape(kind), ago(*created), id);
+        }
+        out += &format!("<h2>Paired devices</h2><div class=card>{}</div>", if clients.is_empty() {
+            "<div class=sub>No devices paired yet. The access secret (`jasktv-core secret`) still works as the old way in.</div>".into()
+        } else {
+            format!("<table><tr><th>Device</th><th>Kind</th><th>Paired</th><th></th></tr>{rows}</table>")
+        });
+        out
+    }
+
 
     fn downloads_page(&self) -> String {
         let Some(l) = &self.library else { return "<p>No downloads.</p>".into() };
