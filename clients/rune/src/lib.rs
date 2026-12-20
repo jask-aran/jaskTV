@@ -30,11 +30,11 @@ use rune::{App, AppHandle, AppSpec, Image, ImageCache, KeyEvent, Player, TextEdi
 pub use model::*;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Dest { Home, Movies, Shows, Live, Sports, Library, Server, Settings }
+pub enum Dest { Home, Movies, Shows, Live, Sports, Library, Settings }
 
 impl Dest {
-    pub const ALL: [Dest; 7] = [Dest::Home, Dest::Movies, Dest::Shows, Dest::Live, Dest::Sports, Dest::Library, Dest::Server];
-    pub fn label(self) -> &'static str { match self { Dest::Home => "Home", Dest::Movies => "Movies", Dest::Shows => "Shows", Dest::Live => "Live TV", Dest::Sports => "Sports", Dest::Library => "Media server", Dest::Server => "Server", Dest::Settings => "Settings" } }
+    pub const ALL: [Dest; 6] = [Dest::Home, Dest::Movies, Dest::Shows, Dest::Live, Dest::Sports, Dest::Library];
+    pub fn label(self) -> &'static str { match self { Dest::Home => "Home", Dest::Movies => "Movies", Dest::Shows => "Shows", Dest::Live => "Live TV", Dest::Sports => "Sports", Dest::Library => "Media server", Dest::Settings => "Settings" } }
     /// Destinations that show the Live TV pages (Sports is the guide filtered to sport).
     pub fn is_live_page(self) -> bool { matches!(self, Dest::Live | Dest::Sports) }
     fn home(self) -> Option<usize> { self.home_index() }
@@ -513,6 +513,20 @@ impl State {
                     .then(|| format!("••••{}", v["tmdbKey"]["last4"].as_str().unwrap_or("")));
                 s.omdb_hint = (v["omdbKey"]["set"] == true)
                     .then(|| format!("••••{}", v["omdbKey"]["last4"].as_str().unwrap_or("")));
+                // Transfer keys this device holds to a connected core that has none (the
+                // accountless hand-off: a key entered for the embedded core reaches your
+                // standalone server). Signed-in cores receive keys as synced records instead,
+                // so don't push there and fight a deliberate removal.
+                if !s.in_account() {
+                    if v["tmdbKey"]["set"] != true && !s.prefs.tmdb_key.is_empty() {
+                        let body = serde_json::json!({ "tmdbKey": s.prefs.tmdb_key.clone() }).to_string();
+                        net::post_then(&s.handle, "/api/settings", body, |s, _, _| s.load_settings_keys());
+                    }
+                    if v["omdbKey"]["set"] != true && !s.prefs.omdb_key.is_empty() {
+                        let body = serde_json::json!({ "omdbKey": s.prefs.omdb_key.clone() }).to_string();
+                        net::post_then(&s.handle, "/api/settings", body, |s, _, _| s.load_settings_keys());
+                    }
+                }
                 let values = v["values"].clone();
                 s.apply_enrolled(&values);
                 // Anything core doesn't hold yet (this device's prefs, never enrolled) enrols now:
@@ -637,10 +651,12 @@ impl State {
 
     pub fn save_tmdb_key(&mut self) {
         let key = self.tmdb_key_edit.text.trim().to_string();
-        let body = serde_json::json!({ "tmdbKey": key }).to_string();
-        net::post_then(&self.handle, "/api/settings", body, |s: &mut State, r, _| {
+        let body = serde_json::json!({ "tmdbKey": &key }).to_string();
+        net::post_then(&self.handle, "/api/settings", body, move |s: &mut State, r, _| {
             match r {
                 Ok(_) => {
+                    s.prefs.tmdb_key = key.clone();
+                    s.prefs.save();
                     s.tmdb_key_edit = TextEdit::new("").secure();
                     s.account_note = Some("TMDB key saved.".into());
                     s.load_settings_keys();
@@ -654,10 +670,12 @@ impl State {
     /// Saves the OMDB key the same way (core holds it as the omdbKey setting; blank clears it).
     pub fn save_omdb_key(&mut self) {
         let key = self.omdb_key_edit.text.trim().to_string();
-        let body = serde_json::json!({ "omdbKey": key }).to_string();
-        net::post_then(&self.handle, "/api/settings", body, |s: &mut State, r, _| {
+        let body = serde_json::json!({ "omdbKey": &key }).to_string();
+        net::post_then(&self.handle, "/api/settings", body, move |s: &mut State, r, _| {
             match r {
                 Ok(_) => {
+                    s.prefs.omdb_key = key.clone();
+                    s.prefs.save();
                     s.omdb_key_edit = TextEdit::new("").secure();
                     s.account_note = Some("OMDB key saved.".into());
                     s.load_settings_keys();
@@ -960,8 +978,7 @@ impl State {
         self.results = None;
         if let Some(i) = d.home() { self.load_home(i); }
         if d == Dest::Library || d == Dest::Home { self.load_library(); self.load_owned(); }
-        if d == Dest::Settings { self.load_matching(); self.load_playlists(); self.load_settings_keys(); }
-        if d == Dest::Server { self.load_server_health(); self.load_playlists(); self.load_settings_keys(); }
+        if d == Dest::Settings { self.load_matching(); self.load_playlists(); self.load_settings_keys(); self.load_server_health(); }
         let y = self.page_scroll[self.filter_slot()];
         tx.scroll_to_y("page", y);
     }
@@ -1103,7 +1120,7 @@ impl State {
             }
             Dest::Library | Dest::Home => self.watching.iter().find_map(|w| w.art.clone().or_else(|| pick(&w.card)))
                 .or_else(|| self.library.as_ref().and_then(|l| l.watchlist.iter().chain(&l.owned).find_map(pick))),
-            Dest::Live | Dest::Sports | Dest::Server | Dest::Settings => None,
+            Dest::Live | Dest::Sports | Dest::Settings => None,
         }
     }
 

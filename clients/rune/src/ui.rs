@@ -288,7 +288,6 @@ fn browse(s: &State, w: f32, h: f32) -> El {
             }
             Dest::Library => library_page(s, w),
             Dest::Live | Dest::Sports => live::page(s, w, h),
-            Dest::Server => server_page(s, w),
             Dest::Settings => settings_page(s, w),
         }
     };
@@ -693,7 +692,7 @@ fn waves(s: &State) -> El {
     if mode == "off" { return el().key("waves").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(Color::BLACK); }
     let shader = WAVES.with(|spec| ElementShader::new(spec));
     let shader = if mode == "clock" { shader.with_clock().uniform_f32(-1.0) } else { shader.live_f32(&s.waves_time) };
-    let gain = if s.dest.is_live_page() || s.dest == Dest::Library || s.dest == Dest::Server || s.dest == Dest::Settings || !s.open.is_empty() { 0.42 } else { 0.72 };
+    let gain = if s.dest.is_live_page() || s.dest == Dest::Library || s.dest == Dest::Settings || !s.open.is_empty() { 0.42 } else { 0.72 };
     let shader = shader.uniform_f32(gain).uniform_f32(0.0).uniform_f32(0.0)
         .live_vec4(&s.inks[0]).live_vec4(&s.inks[1]).live_vec4(&s.inks[2]).live_vec4(&s.inks[3]);
     el().key("waves").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(Color::BLACK).shader(shader)
@@ -797,7 +796,7 @@ fn sidebar(s: &State, h: f32) -> El {
         let selected = d == s.dest && s.searched.is_empty() && s.open.is_empty();
         // Media server greyed out when no server catalogue is available.
         let greyed = d == Dest::Library && !s.library_available();
-        let ic = match d { Dest::Home => &icons::HOME, Dest::Movies => &icons::MOVIE, Dest::Shows => &icons::TV, Dest::Live => &icons::LIVE, Dest::Sports => &icons::SPORT, Dest::Library => &icons::LIBRARY, Dest::Server => &icons::SERVER, Dest::Settings => &icons::GEAR };
+        let ic = match d { Dest::Home => &icons::HOME, Dest::Movies => &icons::MOVIE, Dest::Shows => &icons::TV, Dest::Live => &icons::LIVE, Dest::Sports => &icons::SPORT, Dest::Library => &icons::SERVER, Dest::Settings => &icons::GEAR };
         let mut nav = row().key(format!("nav-{i}")).w_full().h(NAV).radius(14.0).px(12.0).gap(12.0).items_center()
             .fill(if selected { white(0.17) } else { white(0.0) })
             .hover_fill(if greyed { white(0.0) } else if selected { white(0.17) } else { white(0.08) })
@@ -865,7 +864,7 @@ fn bars(s: &State, w: f32, root: El) -> El {
         .gradient(white(0.09), white(0.03)).border_gradient(1.0, white(0.38), white(0.12));
     for (i, d) in Dest::ALL.iter().copied().enumerate() {
         let sel = on(d);
-        let ic = match d { Dest::Home => &icons::HOME, Dest::Movies => &icons::MOVIE, Dest::Shows => &icons::TV, Dest::Live => &icons::LIVE, Dest::Sports => &icons::SPORT, Dest::Library => &icons::LIBRARY, Dest::Server => &icons::SERVER, Dest::Settings => &icons::GEAR };
+        let ic = match d { Dest::Home => &icons::HOME, Dest::Movies => &icons::MOVIE, Dest::Shows => &icons::TV, Dest::Live => &icons::LIVE, Dest::Sports => &icons::SPORT, Dest::Library => &icons::SERVER, Dest::Settings => &icons::GEAR };
         let tab = row().key(format!("nav-{i}")).h(46.0).radius(23.0).gap(8.0).center()
             .fill(if sel { white(0.19) } else { white(0.0) }).hover_fill(if sel { white(0.19) } else { white(0.1) })
             .cursor(Cursor::Pointer).help(d.label())
@@ -4068,76 +4067,6 @@ fn tracks_panel(v: &dyn crate::backend::Backend, h: f32) -> El {
 
 /// Settings, laid out as Rune's settings example: titled sections of rows, a label (and a line under it) on the left,
 /// the control on the right.
-/// The jaskTV Server page: the connected core's status (embedded here, or the hand-entered server),
-/// the API keys it holds, its playlists, and a door to its web panel. Keys are entered here too —
-/// same fields as in Settings, since one core holds them whichever page saves.
-fn server_page(s: &State, w: f32) -> El {
-    let (pad, width) = (
-        page_start() + 48.0,
-        (w - page_start() - 96.0).clamp(260.0, 760.0),
-    );
-    #[cfg(target_os = "android")]
-    let (pad, width) = if compact() {
-        (16.0, w - 32.0)
-    } else {
-        (pad, width)
-    };
-    let health = s.server_health.as_ref();
-    let (_disc_name, disc_detail) = server_labels(&s.server);
-    let name = health.and_then(|h| h["name"].as_str()).map(str::to_string).unwrap_or_else(|| "jaskTV Server".to_string());
-    let detail = match health {
-        None => "Not checked yet — Refresh asks the server.".to_string(),
-        Some(h) if h["unreachable"].as_bool() == Some(true) => format!("Unreachable at {}. Check the address in Settings → Your server.", net::base()),
-        Some(h) => {
-            let version = h["version"].as_str().unwrap_or("?");
-            let account = match h["account"].as_str() {
-                Some("signed_in") => "signed in",
-                Some("signing_in") => "signing in",
-                _ => "standalone",
-            };
-            format!("Version {version} · {account} · {disc_detail}")
-        }
-    };
-    let playlists_desc = match &s.playlists {
-        Some(list) if !list.is_empty() => format!("{}: {}", list.len(), list.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(", ")),
-        Some(_) => "No playlists yet — add one in Settings.".to_string(),
-        None => "Loading…".to_string(),
-    };
-    let mut keys = vec![
-        setting("TMDB API key", Some("Free from themoviedb.org → Settings → API. Without a key, libraries stay blank."), el()),
-        el().w_full().px(18.0).pb(8.0).child(
-            row().w_full().gap(10.0).items_center()
-                .child(text_field(&s.tmdb_key_edit, "tmdb-key", "Paste your TMDB key", |s| &mut s.tmdb_key_edit))
-                .child(button("save-tmdb-server", "Save", |s, _tx| s.save_tmdb_key())),
-        ),
-    ];
-    if let Some(h) = &s.tmdb_hint {
-        keys.push(el().w_full().px(18.0).pb(10.0).child(label(format!("Core holds a key ({h})"), 12.5, 400.0, c(DIM))));
-    }
-    keys.push(setting("OMDB API key", Some("Free from omdbapi.com. IMDb, Rotten Tomatoes and Metacritic scores on title pages; without a key the server skips them. Leave blank and Save to clear either key."), el()));
-    keys.push(
-        el().w_full().px(18.0).pb(8.0).child(
-            row().w_full().gap(10.0).items_center()
-                .child(text_field(&s.omdb_key_edit, "omdb-key", "Paste your OMDB key", |s| &mut s.omdb_key_edit))
-                .child(button("save-omdb-server", "Save", |s, _tx| s.save_omdb_key())),
-        ),
-    );
-    if let Some(h) = &s.omdb_hint {
-        keys.push(el().w_full().px(18.0).pb(10.0).child(label(format!("Core holds a key ({h})"), 12.5, 400.0, c(DIM))));
-    }
-    let page = col().key("server").pl(pad).pt(page_header() + 16.0).pb(64.0).gap(28.0).w(pad + width);
-    #[cfg(target_os = "android")]
-    let page = page.child(label("Server", 30.0, 700.0, c(INK)));
-    page.child(section("Status", vec![
-            setting(&name, Some(&detail), button("refresh-server-page", "Refresh", |s, _tx| s.load_server_health())),
-            setting("Playlists", Some(&playlists_desc), button("server-manage-playlists", "Manage", |s, tx| s.select(Dest::Settings, tx))),
-            setting("Web panel", Some("This server's own control panel in the browser: downloads, services, updates."),
-                button("open-panel-server", "Open", |_, tx| { let _ = tx.open_url(&net::url("/")); })),
-        ]))
-        .child(section("API keys", keys))
-}
-
-
 fn settings_page(s: &State, w: f32) -> El {
     let p = &s.prefs;
     let (pad, width) = (
@@ -4151,6 +4080,21 @@ fn settings_page(s: &State, w: f32) -> El {
         (pad, width)
     };
     let (server_name, server_detail) = server_labels(&s.server);
+    let health = s.server_health.as_ref();
+    let health_name = health.and_then(|h| h["name"].as_str()).unwrap_or("jaskTV Server");
+    let health_detail = match health {
+        None => "Not checked yet — Refresh asks the server.".to_string(),
+        Some(h) if h["unreachable"].as_bool() == Some(true) => format!("Unreachable at {}. Check the address in Your server below.", net::base()),
+        Some(h) => {
+            let version = h["version"].as_str().unwrap_or("?");
+            let account = match h["account"].as_str() {
+                Some("signed_in") => "signed in",
+                Some("signing_in") => "signing in",
+                _ => "standalone",
+            };
+            format!("Version {version} · {account}")
+        }
+    };
     let matching = s
         .matching
         .as_ref()
@@ -4179,6 +4123,7 @@ fn settings_page(s: &State, w: f32) -> El {
         .child(section("Account", account_rows(s)))
         .child(section("Playlists", playlist_rows(s)))
         .child(section("Server", vec![
+            setting(health_name, Some(&health_detail), button("refresh-health", "Refresh", |s, _| s.load_server_health())),
             setting(server_name, Some(&server_detail), button("refresh-server", "Refresh", |s, _| { if s.server_due.is_finite() { s.check_servers(); } })),
             setting("TMDB matching", matching.as_deref(), button("refresh-matching", "Refresh", |s, _| s.load_matching())),
             setting("Core", Some(&net::base()), button("open-dashboard", "Open dashboard", |_, tx| { let _ = tx.open_url(&net::url("/")); })),
