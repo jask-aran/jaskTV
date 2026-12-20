@@ -17,6 +17,7 @@ mod mpv;
 #[cfg(target_os = "android")]
 pub mod android;
 mod ui;
+mod smtc;
 mod components;
 #[cfg(engine)]
 mod devices;
@@ -1983,6 +1984,8 @@ fn save_position(handle: &AppHandle<State>, p: &mut Play, final_: bool) {
 }
 
 fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
+    // Publish playback to the Windows media session (no-op elsewhere / with nothing playing).
+    smtc::sync(s);
     s.clock = now;
     // Returning from a title page: restore the scroll saved for this destination/scope.
     if s.open.len() < s.prev_open_len && s.open.is_empty() && s.results.is_none() && s.searched.is_empty() {
