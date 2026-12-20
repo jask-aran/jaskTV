@@ -120,6 +120,9 @@ pub struct Play {
     pub head_from: f64,
     pub head_done: bool,
     pub head_uploaded: bool,
+    /// Head samples already sent in incremental prints uploads (partial heads land during
+    /// playback, so a later seek/quit cannot lose the intro).
+    pub head_sent: usize,
     pub tail_buf: Vec<i16>,
     pub tail_from: f64,
     pub tail_active: bool,
@@ -1198,9 +1201,9 @@ impl State {
         self.play = Some(Play {
             player: None, previous: None, opened: false, item, queue, offset: start, duration: 0.0,
             saved_at: self.clock, checkpoint: start, last_saved: None, was_playing: false,
-            tap_gen: u32::MAX, tap_pts: -1.0, tap_from: 0, head_buf: vec![], head_from: 0.0, head_done: start >= 5.0, head_uploaded: false,
+            tap_gen: u32::MAX, tap_pts: -1.0, tap_from: 0, head_buf: vec![], head_from: 0.0, head_done: start >= 30.0, head_uploaded: false, head_sent: 0,
             tail_buf: vec![], tail_from: 0.0, tail_active: false, tail_done: false, skips_checked_at: 0.0,
-            tap32_from: 0, head32_buf: vec![], tail32_buf: vec![], pcm_head_done: start >= 5.0, pcm_head_uploaded: false, pcm_tail_done: false, pcm_head_sent: 0, pcm_tail_sent: 0,
+            tap32_from: 0, head32_buf: vec![], tail32_buf: vec![], pcm_head_done: start >= 30.0, pcm_head_uploaded: false, pcm_tail_done: false, pcm_head_sent: 0, pcm_tail_sent: 0,
             intro_ref: vec![], credits_ref: vec![], head_prints: vec![], head_carry: vec![],
             tail_prints: vec![], tail_carry: vec![], match_tried_head: 0, match_tried_tail: 0,
             #[cfg(engine)]
@@ -1446,7 +1449,7 @@ fn upload_tap_segment(p: &Play, head: bool) {
     let (prints, from) = if head { (audio_prints_of(&p.head_buf), p.head_from) } else { (audio_prints_of(&p.tail_buf), p.tail_from) };
     if prints.len() < 234 { return; } // under ~30 s: nothing to compare yet
     let mut body = serde_json::json!({ "key": p.item.media_key, "duration": p.duration });
-    if head { body["head"] = serde_json::json!({ "prints": prints }); }
+    if head { body["head"] = serde_json::json!({ "from": from, "prints": prints }); }
     else { body["tail"] = serde_json::json!({ "from": from, "prints": prints }); }
     net::post("/api/skips/prints", body.to_string());
 }
@@ -1526,6 +1529,7 @@ fn poll_tap(p: &mut Play) {
         p.tail32_buf.clear();
         p.pcm_head_sent = 0;
         p.pcm_tail_sent = 0;
+        p.head_sent = 0;
         p.head_prints.clear();
         p.head_carry.clear();
         p.tail_prints.clear();
@@ -1535,8 +1539,8 @@ fn poll_tap(p: &mut Play) {
         p.tail_active = false;
         if tap_pts >= 0.0 {
             p.head_from = tap_pts;
-            p.head_done = p.head_uploaded || tap_pts > 2.0;
-            p.pcm_head_done = p.pcm_head_uploaded || tap_pts > 2.0;
+            p.head_done = p.head_uploaded || tap_pts > 30.0;
+            p.pcm_head_done = p.pcm_head_uploaded || tap_pts > 30.0;
         }
         return;
     }
@@ -1604,6 +1608,11 @@ fn poll_tap(p: &mut Play) {
                 p.head_done = true;
                 p.head_uploaded = true;
                 upload_tap_segment(p, true);
+            } else if p.head_buf.len() >= p.head_sent + 120 * 8000 {
+                // Incremental partial head: already on core long before the full 600s, so a
+                // seek (flushed in the generation branch) or quitting cannot lose the intro.
+                upload_tap_segment(p, true);
+                p.head_sent = p.head_buf.len();
             }
         }
         if p.tail_active && !p.tail_done {

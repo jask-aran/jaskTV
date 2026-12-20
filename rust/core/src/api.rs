@@ -688,7 +688,21 @@ impl Api {
         let prints_of = |o: &Value| -> Vec<u32> {
             o.as_array().map(|a| a.iter().filter_map(|n| n.as_u64().and_then(|u| u32::try_from(u).ok())).collect()).unwrap_or_default()
         };
-        let head = prints_of(&v["head"]["prints"]);
+        let mut head = prints_of(&v["head"]["prints"]);
+        // A head captured from a small offset (resumed near the start, seeked to 0:10, a first
+        // frame whose pts is a few seconds in) is aligned to the episode timeline with leading
+        // zero frames (0 = silent, never matches), instead of poisoning neighbour comparisons.
+        let head_from = v["head"]["from"].as_f64().unwrap_or(0.0);
+        if !head.is_empty() && head_from > 0.0 {
+            let pad = (head_from / crate::skips::STEP).round() as usize;
+            if pad <= 4687 {
+                let mut padded = vec![0u32; pad];
+                padded.append(&mut head);
+                head = padded;
+            } else {
+                head.clear();
+            }
+        }
         let tail = prints_of(&v["tail"]["prints"]);
         if head.len() > 6000 || tail.len() > 3000 { return err("prints too large"); }
         if head.is_empty() && tail.is_empty() { return err("no prints"); }
