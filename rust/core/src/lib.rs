@@ -185,7 +185,7 @@ pub fn cli() {
     #[cfg(windows)]
     keep_output_to_core();
     let mut args = std::env::args().skip(1).peekable();
-    let command = match args.peek().map(String::as_str) { Some("login" | "logout" | "new-secret" | "secret" | "compare-matches" | "copy-from" | "peers" | "setup" | "update-services" | "install-service") => args.next(), _ => None };
+    let command = match args.peek().map(String::as_str) { Some("login" | "logout" | "new-secret" | "secret" | "compare-matches" | "copy-from" | "peers" | "setup" | "update-services" | "install-service" | "start-service" | "stop-service" | "restart-service" | "uninstall-service") => args.next(), _ => None };
     let cfg = load_config(if matches!(command.as_deref(), Some("compare-matches" | "copy-from" | "peers")) { None } else { args.next() });
     let port: u16 = cfg.listen.rsplit_once(':').and_then(|(_, p)| p.parse().ok()).unwrap_or(7000);
     if matches!(command.as_deref(), Some("setup" | "update-services")) {
@@ -200,6 +200,10 @@ pub fn cli() {
         return;
     }
     if command.as_deref() == Some("install-service") { install_service(&cfg.role); return; }
+    if matches!(command.as_deref(), Some("start-service" | "stop-service" | "restart-service" | "uninstall-service")) {
+        service_ctl(command.as_deref().unwrap());
+        return;
+    }
     if let Some(command) = command {
         let link = Link::load(base_dir().join("jasktv-core-state.json"), &cfg.account_server, port, &cfg.role, cfg.advertise.clone());
         if command == "peers" {
@@ -1125,6 +1129,52 @@ fn write_config_services(names: &[String]) {
         v["prowlarr_url"] = json!(format!("http://127.0.0.1:{}", services::PROWLARR_PORT));
     }
     if let Err(e) = std::fs::write(&path, serde_json::to_string_pretty(&v).unwrap_or_default()) { fail(&format!("can't write {}: {e}", path.display())); }
+}
+
+
+/// Start/stop/restart/uninstall the OS service `install-service` created, without digging through
+/// Task Scheduler or systemctl: `jasktv-core start-service|stop-service|restart-service|uninstall-service`.
+fn service_ctl(action: &str) {
+    #[cfg(target_os = "linux")]
+    {
+        let root = std::env::var("USER").map(|u| u == "root").unwrap_or(false) || std::env::var("HOME").map(|h| h == "/root").unwrap_or(false);
+        let scope: &[&str] = if root { &[] } else { &["--user"] };
+        let run = |args: &[&str]| std::process::Command::new("systemctl").args(scope).args(args).status().is_ok_and(|s| s.success());
+        let ok = match action {
+            "start-service" => run(&["start", "jasktv-core"]),
+            "stop-service" => run(&["stop", "jasktv-core"]),
+            "restart-service" => run(&["restart", "jasktv-core"]),
+            _ => {
+                let _ = run(&["disable", "--now", "jasktv-core"]);
+                let dir = if root { std::path::PathBuf::from("/etc/systemd/system") } else { std::path::Path::new(&std::env::var("HOME").unwrap_or_else(|_| fail("HOME isn't set"))).join(".config/systemd/user") };
+                let _ = std::fs::remove_file(dir.join("jasktv-core.service"));
+                run(&["daemon-reload"])
+            }
+        };
+        eprintln!("jasktv-core: {} {}", action, if ok { "done" } else { "failed (run install-service first; admin may be needed)" });
+    }
+    #[cfg(windows)]
+    {
+        let run = |args: &[&str]| std::process::Command::new(args[0]).args(&args[1..]).status().is_ok_and(|s| s.success());
+        let ok = match action {
+            "start-service" => run(&["schtasks", "/Run", "/TN", "jasktv-core"]),
+            "stop-service" => run(&["schtasks", "/End", "/TN", "jasktv-core"]),
+            "restart-service" => { run(&["schtasks", "/End", "/TN", "jasktv-core"]); run(&["schtasks", "/Run", "/TN", "jasktv-core"]) }
+            _ => {
+                let deleted = run(&["schtasks", "/Delete", "/TN", "jasktv-core", "/F"]);
+                for name in ["jasktv-core", "jaskTV TorrServer", "jaskTV Prowlarr"] {
+                    run(&["netsh", "advfirewall", "firewall", "delete", "rule", &format!("name={name}")]);
+                }
+                deleted
+            }
+        };
+        eprintln!("jasktv-core: {} {}", action, if ok { "done" } else { "failed (run install-service first, from an administrator terminal)" });
+    }
+    #[cfg(not(any(windows, linux)))]
+    {
+        let _ = action;
+        eprintln!("jasktv-core: service control isn't available on this platform; see install-service's output for the manual commands");
+    }
 }
 
 /// Starts core with the machine: a systemd user service on Linux (survives logout with lingering), a hidden launcher

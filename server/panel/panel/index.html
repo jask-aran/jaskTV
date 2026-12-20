@@ -83,6 +83,20 @@
         <div style="margin-top:18px"><button id="go">Sign in</button></div>
         <div id="msg" role="alert"></div>
       </form>
+      <div class="note"><a href="#" id="forgot">Forgot password?</a></div>
+      <form id="resetForm" hidden>
+        <label for="rem">Email</label><input id="rem" type="email" autocomplete="username" required>
+        <div style="margin-top:18px"><button id="sendReset">Email me a reset link</button> <button type="button" class="ghost" id="resetCancel">Back</button></div>
+        <div id="rmsg" role="alert"></div>
+      </form>
+      <form id="newForm" hidden>
+        <label for="nem">Email</label><input id="nem" type="email" autocomplete="username" required>
+        <label for="npw">New password</label><input id="npw" type="password" autocomplete="new-password" required>
+        <label for="npw2">Repeat new password</label><input id="npw2" type="password" autocomplete="new-password" required>
+        <div style="margin-top:18px"><button id="doReset">Set new password</button></div>
+        <div id="nmsg" role="alert"></div>
+        <div class="note">The link expires in an hour and works once. Your encrypted data stays sealed with the recovery code from when the account was created; a device may ask for it to open your data with the new password.</div>
+      </form>
       <div class="note">This browser appears in your account's devices as "Control Panel" until you sign out.</div>
     </div>
   </div>

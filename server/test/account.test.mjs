@@ -121,3 +121,20 @@ test("presence over the socket reads no rows; a put checks the device by key", a
   assert.equal(me.sent.at(-1).t, "ack");
   assert.ok(log.some((q) => /FROM devices WHERE id = \? LIMIT 1/.test(q)));
 });
+
+test("password reset: issued once, cooldown keeps the sent token, single use signs every device out", async () => {
+  const { ctx } = fakeCtx();
+  const a = new Account(ctx, {});
+  const { token, deviceId } = await a.createSession({ id: "u1", email: "a@b.co" }, { name: "Phone", kind: "phone" });
+  const secret = token.split(".")[2];
+  assert.equal(await a.authenticate(secret), deviceId);
+  assert.equal(await a.requestReset("hash1"), true);
+  assert.equal(await a.requestReset("hash2"), false, "a re-request inside the cooldown keeps the token already sent");
+  assert.equal(await a.consumeReset("wrong"), false);
+  assert.equal(await a.consumeReset("hash1"), true);
+  assert.equal(await a.authenticate(secret), null, "reset revokes the session");
+  assert.equal(await a.consumeReset("hash1"), false, "single use");
+  assert.equal(await a.requestReset("hash3"), true, "a fresh request after use issues again");
+  a.sql.exec("UPDATE reset_tokens SET expires_at = ? WHERE token_hash = 'hash3'", Date.now() - 1);
+  assert.equal(await a.consumeReset("hash3"), false, "expired tokens don't spend");
+});

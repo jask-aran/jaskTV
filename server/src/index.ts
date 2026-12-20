@@ -10,6 +10,8 @@ export { Account };
  *
  *   POST   /v1/auth/register { email, loginKey, device } → { token, deviceId, user }   (invited emails only)
  *   POST   /v1/auth/login    { email, loginKey, device } → { token, deviceId, user }
+ *   POST   /v1/auth/reset-request { email } → { ok } (always; a one-time link is emailed only if the account has a password)
+ *   POST   /v1/auth/reset    { token, loginKey } → { ok } (spends the link; every session is signed out)
  *   POST   /v1/auth/google   { idToken, device: { name, kind } } → { token, deviceId, user }
  *   POST   /v1/auth/signout
  *   GET    /v1/me            → { user, devices, vault, rev }
@@ -47,6 +49,8 @@ async function route(request: Request, env: Env): Promise<Response> {
   if (method === "POST" && path === "/v1/auth/google") return signIn(request, env);
   if (method === "POST" && path === "/v1/auth/register") return register(request, env);
   if (method === "POST" && path === "/v1/auth/login") return login(request, env);
+  if (method === "POST" && path === "/v1/auth/reset-request") return resetRequest(request, env);
+  if (method === "POST" && path === "/v1/auth/reset") return resetPassword(request, env);
   if (method === "GET" && path === "/.well-known/assetlinks.json") return assetLinks(env);
   if (method === "GET" && path === "/pair") return pairPage();
   if (method === "POST" && path === "/v1/pair/start") return pairStart(request, env);
@@ -266,6 +270,73 @@ async function login(request: Request, env: Env): Promise<Response> {
   }
   if (user.failed_logins > 0) await db.prepare("UPDATE users SET failed_logins = 0 WHERE id = ?").bind(user.id).run();
   return session(env, { id: user.id, email: user.email, name: user.name ?? undefined }, device);
+}
+
+/**
+ * Password reset for a forgotten password. The link carries `rst1.<user id>.<secret>`; only the secret's hash is
+ * held (in the account's object, for an hour, once). Spending it revokes every session; the new password's login
+ * key is derived by the device from the new password exactly as at register. The vault is untouched: it stays
+ * sealed to the recovery code, which is how a reset device re-opens the account's data.
+ */
+async function resetRequest(request: Request, env: Env): Promise<Response> {
+  const body = await readJson<{ email?: unknown }>(request, 8 * 1024);
+  const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
+  if (!EMAIL.test(email)) throw new HttpError(400, "bad_email", "That doesn't look like an email address");
+  const user = await env.DB.prepare("SELECT id, password_hash FROM users WHERE email = ?").bind(email)
+    .first<{ id: string; password_hash: string | null }>();
+  if (!user?.password_hash) {
+    await hashLoginKey(randomToken(16)); // Same time as a real issue: the answer never reveals whether the account exists.
+    return json({ ok: true });
+  }
+  const secret = randomToken(32);
+  const issued = await env.ACCOUNT.getByName(user.id).requestReset(await sha256(secret));
+  if (issued) {
+    const token = `rst1.${user.id}.${secret}`;
+    try {
+      await deliverReset(env, new URL(request.url).origin, email, token);
+    } catch (e) {
+      console.error("reset mail failed", e);
+    }
+  }
+  return json({ ok: true });
+}
+
+async function resetPassword(request: Request, env: Env): Promise<Response> {
+  const body = await readJson<{ token?: unknown; loginKey?: unknown }>(request, 8 * 1024);
+  const match = typeof body.token === "string" ? /^rst1\.([0-9a-f-]{36})\.([A-Za-z0-9_-]{20,100})$/.exec(body.token) : null;
+  if (!match || typeof body.loginKey !== "string" || !LOGIN_KEY.test(body.loginKey)) {
+    throw new HttpError(400, "bad_request", "token and loginKey are required");
+  }
+  const consumed = await env.ACCOUNT.getByName(match[1]).consumeReset(await sha256(match[2]));
+  if (!consumed) {
+    await hashLoginKey(body.loginKey);
+    throw new HttpError(400, "reset_invalid", "That reset link is invalid or expired");
+  }
+  const { hash, salt } = await hashLoginKey(body.loginKey);
+  const updated = await env.DB.prepare("UPDATE users SET password_hash = ?, password_salt = ?, failed_logins = 0, locked_until = 0 WHERE id = ? AND password_hash IS NOT NULL")
+    .bind(hash, salt, match[1]).run();
+  if (!updated.meta?.changes) throw new HttpError(400, "reset_invalid", "That reset link is invalid or expired");
+  return json({ ok: true });
+}
+
+/** Emails the reset link (Resend when configured). Without mail set up, non-production logs the link for local testing. */
+async function deliverReset(env: Env, origin: string, email: string, token: string) {
+  const link = `${origin}/panel/#reset=${token}`;
+  const text = `Reset your jaskTV password:\n\n${link}\n\nThis link expires in an hour and can be used once. If you didn't ask for it, ignore this email — nothing changes without it.\n\njaskTV`;
+  if (env.RESEND_API_KEY) {
+    const r = await fetch("https://api.resend.com/emails", {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${env.RESEND_API_KEY}` },
+      body: JSON.stringify({ from: env.MAIL_FROM || "jaskTV <noreply@jasktv.app>", to: [email], subject: "Reset your jaskTV password", text }),
+    });
+    if (!r.ok) console.error("reset mail failed", r.status, await r.text().catch(() => ""));
+    return;
+  }
+  if (env.ENVIRONMENT !== "production") {
+    console.log(`[password reset] ${email}: ${link}`);
+    return;
+  }
+  console.error("Password reset requested but no mail delivery is configured (set RESEND_API_KEY)");
 }
 
 /** Codes: 8 characters without look-alikes (no 0/O, 1/I/L). */

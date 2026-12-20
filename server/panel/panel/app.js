@@ -430,5 +430,49 @@ $("signout").addEventListener("click", async () => {
 
 $("dlgForm").addEventListener("click", (ev) => { if (ev.target.value === "cancel") { ev.preventDefault(); $("dlg").close(); } });
 
+// ---- Password reset ----
+
+const resetToken = (location.hash.match(/#reset=([A-Za-z0-9_.-]+)/) || [])[1] || null;
+function showAuth(which) {
+  $("form").hidden = which !== "signin";
+  $("forgot").parentElement.hidden = which !== "signin";
+  $("resetForm").hidden = which !== "request";
+  $("newForm").hidden = which !== "new";
+}
+if (resetToken) {
+  showAuth("new");
+  history.replaceState(null, "", location.pathname + location.search);
+}
+$("forgot").addEventListener("click", (ev) => { ev.preventDefault(); showAuth("request"); $("rem").focus(); });
+$("resetCancel").addEventListener("click", () => showAuth("signin"));
+$("resetForm").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  $("sendReset").disabled = true; $("rmsg").textContent = "";
+  try {
+    await call("POST", "/v1/auth/reset-request", { email: $("rem").value.trim().toLowerCase() }, null);
+    $("rmsg").textContent = "If an account with that email has a password, a reset link is on its way. It expires in an hour.";
+  } catch (e) {
+    $("rmsg").textContent = e.message || "Couldn't send the reset link.";
+  } finally { $("sendReset").disabled = false; }
+});
+$("newForm").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  $("doReset").disabled = true; $("nmsg").textContent = "";
+  try {
+    if ($("npw").value !== $("npw2").value) throw new Error("The new passwords don't match.");
+    const address = $("nem").value.trim().toLowerCase();
+    const keys = await c.passwordKeys(address, $("npw").value);
+    await call("POST", "/v1/auth/reset", { token: resetToken, loginKey: keys.loginKey }, null);
+    $("npw").value = ""; $("npw2").value = "";
+    showAuth("signin");
+    $("em").value = address;
+    $("msg").textContent = "Password changed — sign in with it.";
+  } catch (e) {
+    $("nmsg").textContent = e.status === 400 && /expired|invalid/i.test(e.message || "")
+      ? "That reset link is invalid or has expired. Request a new one."
+      : e.message || "Couldn't reset the password.";
+  } finally { $("doReset").disabled = false; }
+});
+
 const prev = saved();
 if (prev?.email) $("em").value = prev.email;

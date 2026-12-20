@@ -13,6 +13,9 @@ export interface Env {
   GOOGLE_CLIENT_IDS: string;
   ENVIRONMENT: string;
   DEV_AUTH?: string;
+  /** Resend API key for password-reset mail; unset: no mail is sent (see ENVIRONMENT fallback in index.ts). */
+  RESEND_API_KEY?: string;
+  MAIL_FROM?: string;
   /** SHA-256 fingerprints of the app's signing certificates, comma-separated (for Android app links). */
   ANDROID_CERTS?: string;
 }
@@ -41,6 +44,9 @@ export function recordProblem(r: SyncRecord, now: number): string | null {
 }
 
 const PAIR_MS = 10 * 60_000;
+/** Password-reset links live an hour; a re-request inside the cooldown keeps the token already sent. */
+const RESET_MS = 60 * 60_000;
+const RESET_COOLDOWN_MS = 60_000;
 
 export const LIMITS = { itemBytes: 1024 * 1024, itemsPerPush: 500, itemsTotal: 5000, devices: 20, vaultBytes: 4096 };
 const KIND = /^[a-z][a-z0-9_-]{0,31}$/;
@@ -70,6 +76,7 @@ export class Account extends DurableObject<Env> {
         CREATE INDEX IF NOT EXISTS items_rev ON items(rev);
         CREATE TABLE IF NOT EXISTS records (id TEXT PRIMARY KEY, stamp TEXT NOT NULL, seq INTEGER NOT NULL, data TEXT NOT NULL);
         CREATE INDEX IF NOT EXISTS records_seq ON records(seq);
+        CREATE TABLE IF NOT EXISTS reset_tokens (token_hash TEXT PRIMARY KEY, expires_at INTEGER NOT NULL, issued_at INTEGER NOT NULL);
       `);
     });
     // Keep-alives are answered without waking the object, so idle connected TVs cost nothing.
@@ -302,6 +309,28 @@ export class Account extends DurableObject<Env> {
     if (p.state !== "approved") return { state: "pending" };
     await this.ctx.storage.deleteAll();
     return { state: "approved", result: p.result };
+  }
+
+  // ---- Password reset: a one-time token (only its hash is held), emailed as a link ----
+
+  /** Holds a fresh reset token's hash for an hour, replacing any earlier one. False inside the re-request cooldown. */
+  async requestReset(tokenHash: string): Promise<boolean> {
+    const now = Date.now();
+    const last = this.sql.exec<{ issued_at: number }>("SELECT issued_at FROM reset_tokens ORDER BY issued_at DESC LIMIT 1").toArray()[0];
+    if (last && now - last.issued_at < RESET_COOLDOWN_MS) return false;
+    this.sql.exec("DELETE FROM reset_tokens");
+    this.sql.exec("INSERT INTO reset_tokens (token_hash, expires_at, issued_at) VALUES (?, ?, ?)", tokenHash, now + RESET_MS, now);
+    return true;
+  }
+
+  /** Spends a reset token (once, unexpired only). Every session is revoked, so the old password dies everywhere. */
+  async consumeReset(tokenHash: string): Promise<boolean> {
+    const row = this.sql.exec<{ expires_at: number }>("SELECT expires_at FROM reset_tokens WHERE token_hash = ?", tokenHash).toArray()[0];
+    if (!row || row.expires_at <= Date.now()) return false;
+    this.sql.exec("DELETE FROM reset_tokens");
+    this.sql.exec("DELETE FROM sessions");
+    for (const ws of this.ctx.getWebSockets()) ws.close(4001, "Password reset");
+    return true;
   }
 
   async alarm(): Promise<void> {
