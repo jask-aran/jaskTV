@@ -374,9 +374,8 @@ fn remove_playlist(core: &Core, uid: &str) -> (u16, Value) {
 
 /// Settings a client enrols into sync: one record per key, so devices changing different
 /// settings never collide (the app's st collection, written through core).
-const ENROLLED_KEYS: [&str; 7] = [
+const ENROLLED_KEYS: [&str; 6] = [
     "desktop.uiScale",
-    "desktop.glass",
     "desktop.subtitles",
     "desktop.sourceHeight",
     "desktop.audioLanguage",

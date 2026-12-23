@@ -85,32 +85,16 @@ pub fn pin_hash(pin: &str) -> String {
     Sha256::digest(format!("opentv-pin::{pin}").as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// The per-device preference keys shared through core's `/api/settings` (`st` records).
-pub const ENROLLED_KEYS: [&str; 7] = [
+/// The preference keys shared through core's `/api/settings` (`st` records). Glass is not one: how
+/// much a screen can blur is that device's own business, so it lives in this device's file only.
+pub const ENROLLED_KEYS: [&str; 6] = [
     "desktop.uiScale",
-    "desktop.glass",
     "desktop.subtitles",
     "desktop.sourceHeight",
     "desktop.audioLanguage",
     "pinHash",
     "hiddenCategories",
 ];
-
-/// Shared `desktop.glass` values use the app's vocabulary: `live` (Rune's Clear),
-/// `frosted` or `solid`. Reading also accepts `auto` as the Rune default (Frosted) and the
-/// older Rune `clear` spelling, without rewriting those away unless the user changes Glass.
-pub fn enrolled_glass_value(glass: u8) -> &'static str {
-    match glass.min(2) { 0 => "live", 1 => "frosted", _ => "solid" }
-}
-
-pub fn enrolled_glass_pref(raw: &str) -> Option<u8> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "clear" | "live" => Some(0),
-        "auto" | "frosted" => Some(1),
-        "solid" => Some(2),
-        _ => None,
-    }
-}
 
 /// Shared `desktop.uiScale` strings (`auto`, `1.0`, `1.15`, ...). Compared numerically when
 /// reading, so `1` from an older Rune build equals `1.0` and is not rewritten unnecessarily.
@@ -142,7 +126,6 @@ pub fn enrolled_scale_pref(raw: &str) -> Option<u32> {
 pub fn enrolled_map(p: &Prefs) -> JsonMap<String, JsonValue> {
     let mut m = JsonMap::new();
     m.insert("desktop.uiScale".into(), JsonValue::String(enrolled_scale_value(p.size)));
-    m.insert("desktop.glass".into(), JsonValue::String(enrolled_glass_value(p.glass).into()));
     m.insert("desktop.subtitles".into(), serde_json::json!(p.subtitles));
     m.insert("desktop.sourceHeight".into(), serde_json::json!(p.source_height));
     m.insert("desktop.audioLanguage".into(), serde_json::json!(p.audio_language));
@@ -156,7 +139,6 @@ pub fn enrolled_map(p: &Prefs) -> JsonMap<String, JsonValue> {
 pub fn enrolled_value_matches(key: &str, p: &Prefs, remote: &JsonValue) -> bool {
     match key {
         "desktop.uiScale" => remote.as_str().and_then(enrolled_scale_pref) == Some(p.size),
-        "desktop.glass" => remote.as_str().and_then(enrolled_glass_pref) == Some(p.glass.min(2)),
         "desktop.subtitles" => remote.as_u64() == Some(p.subtitles as u64),
         "desktop.sourceHeight" => remote.as_u64() == Some(p.source_height as u64),
         "desktop.audioLanguage" => remote.as_u64() == Some(p.audio_language as u64),
@@ -185,10 +167,6 @@ fn apply_enrolled_value(p: &mut Prefs, key: &str, remote: &JsonValue) -> bool {
         "desktop.uiScale" => {
             let Some(size) = remote.as_str().and_then(enrolled_scale_pref) else { return false };
             if size != p.size { p.size = size; true } else { false }
-        }
-        "desktop.glass" => {
-            let Some(glass) = remote.as_str().and_then(enrolled_glass_pref) else { return false };
-            if glass != p.glass.min(2) { p.glass = glass; true } else { false }
         }
         "desktop.subtitles" => {
             let Some(n) = remote.as_u64() else { return false };
@@ -225,7 +203,6 @@ fn apply_enrolled_value(p: &mut Prefs, key: &str, remote: &JsonValue) -> bool {
 fn apply_enrolled_default(p: &mut Prefs, key: &str) -> bool {
     match key {
         "desktop.uiScale" => if p.size != 0 { p.size = 0; true } else { false },
-        "desktop.glass" => if p.glass != 1 { p.glass = 1; true } else { false },
         "desktop.subtitles" => if p.subtitles != 0 { p.subtitles = 0; true } else { false },
         "desktop.sourceHeight" => if p.source_height != 0 { p.source_height = 0; true } else { false },
         "desktop.audioLanguage" => if p.audio_language != 0 { p.audio_language = 0; true } else { false },
@@ -594,15 +571,7 @@ mod tests {
     }
 
     #[test]
-    fn enrolled_glass_and_scale_use_shared_vocabulary() {
-        assert_eq!(enrolled_glass_value(0), "live");
-        assert_eq!(enrolled_glass_value(1), "frosted");
-        assert_eq!(enrolled_glass_value(2), "solid");
-        assert_eq!(enrolled_glass_pref("live"), Some(0));
-        assert_eq!(enrolled_glass_pref("clear"), Some(0));
-        assert_eq!(enrolled_glass_pref("auto"), Some(1));
-        assert_eq!(enrolled_glass_pref("solid"), Some(2));
-        assert_eq!(enrolled_glass_pref("bogus"), None);
+    fn enrolled_scale_uses_shared_vocabulary() {
         assert_eq!(enrolled_scale_value(100), "1.0");
         assert_eq!(enrolled_scale_value(130), "1.3");
         assert_eq!(enrolled_scale_value(0), "auto");
@@ -610,41 +579,46 @@ mod tests {
         assert_eq!(enrolled_scale_pref("1.15"), Some(115));
         assert_eq!(enrolled_scale_pref("auto"), Some(0));
         let default = Prefs::default();
-        assert!(enrolled_value_matches("desktop.glass", &default, &serde_json::json!("auto")));
         assert!(enrolled_value_matches("desktop.uiScale", &default, &serde_json::json!("auto")));
-        let clear = Prefs { glass: 0, ..Default::default() };
-        assert!(enrolled_value_matches("desktop.glass", &clear, &serde_json::json!("clear")));
-        assert!(enrolled_value_matches("desktop.glass", &clear, &serde_json::json!("live")));
-        assert!(!enrolled_value_matches("desktop.glass", &clear, &serde_json::json!("solid")));
     }
 
     #[test]
     fn dirty_change_clears_only_on_actual_echo_and_diff_retries_until_then() {
-        let mut p = Prefs { glass: 1, ..Default::default() };
+        let mut p = Prefs { subtitles: 0, ..Default::default() };
         let mut dirty = BTreeSet::new();
-        dirty.insert("desktop.glass".to_string());
+        dirty.insert("desktop.subtitles".to_string());
         let mut cache = None;
         assert!(enrolled_diff(&p, &JsonMap::new(), &dirty, false).is_empty(), "wait for first reply");
 
         let mut stale = JsonMap::new();
-        stale.insert("desktop.glass".into(), serde_json::json!("solid"));
+        stale.insert("desktop.subtitles".into(), serde_json::json!(2));
         assert!(!apply_enrolled_response(&mut p, &mut dirty, &mut cache, &stale));
-        assert_eq!(p.glass, 1, "late solid reply must not revert just-chosen frosted");
-        assert!(dirty.contains("desktop.glass"));
+        assert_eq!(p.subtitles, 0, "a late reply must not revert the value just chosen");
+        assert!(dirty.contains("desktop.subtitles"));
         let diff = enrolled_diff(&p, cache.as_ref().unwrap(), &dirty, true);
-        assert_eq!(diff.get("desktop.glass"), Some(&serde_json::json!("frosted")));
+        assert_eq!(diff.get("desktop.subtitles"), Some(&serde_json::json!(0)));
         // A failed POST is retried because diff/cache/dirty were not optimistically updated.
         let retry = enrolled_diff(&p, cache.as_ref().unwrap(), &dirty, true);
         assert_eq!(retry, diff);
         // Another stale GET still changes nothing and still does not clear dirty.
         assert!(!apply_enrolled_response(&mut p, &mut dirty, &mut cache, &stale));
-        assert!(dirty.contains("desktop.glass"));
+        assert!(dirty.contains("desktop.subtitles"));
         // Only core actually echoing the local value clears dirty and stops sending it.
         let mut echo = JsonMap::new();
-        echo.insert("desktop.glass".into(), serde_json::json!("frosted"));
+        echo.insert("desktop.subtitles".into(), serde_json::json!(0));
         assert!(!apply_enrolled_response(&mut p, &mut dirty, &mut cache, &echo));
-        assert!(!dirty.contains("desktop.glass"));
+        assert!(!dirty.contains("desktop.subtitles"));
         assert!(enrolled_diff(&p, cache.as_ref().unwrap(), &dirty, true).is_empty());
+    }
+
+    #[test]
+    fn glass_stays_on_this_device() {
+        let mut p = Prefs { glass: 1, ..Default::default() };
+        assert!(!enrolled_map(&p).contains_key("desktop.glass"));
+        let mut values = JsonMap::new();
+        values.insert("desktop.glass".into(), serde_json::json!("solid"));
+        assert!(!apply_enrolled_response(&mut p, &mut BTreeSet::new(), &mut None, &values));
+        assert_eq!(p.glass, 1, "an account still holding the old synced value must not change it");
     }
 
     #[test]
