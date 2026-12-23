@@ -4660,6 +4660,14 @@ impl State {
         }
     }
 
+    /// A finger or mouse button going down on a card, and coming off it (a scroll taking over counts). The page
+    /// draws only the ring, so unless one was showing nothing on it changed: every swipe starts on some card.
+    pub fn pointer_hold(&mut self, key: &str, pressing: bool, tx: &mut Tx) {
+        let ring = self.tv_hold_ring.is_some();
+        if pressing { self.pointer_hold_start(key, tx); } else { self.pointer_hold_end(key); }
+        if !ring { tx.live_only(); }
+    }
+
     /// Cancels any pointer hold and its ring without touching the keyboard OK hold.
     pub fn clear_pointer_hold(&mut self) {
         self.tv_pointer_hold = None;

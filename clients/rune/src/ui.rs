@@ -293,7 +293,7 @@ impl Tv for El {
         let long_shared = shared.clone();
         self.long_press_delay(std::time::Duration::from_millis(550))
             .on_pressing_change(move |s: &mut State, pressing: bool, tx: &mut Tx| {
-                if pressing { s.pointer_hold_start(&pressing_key, tx); } else { s.pointer_hold_end(&pressing_key); }
+                s.pointer_hold(&pressing_key, pressing, tx);
             })
             .on_long_press(move |s: &mut State, _: rune::PointerEvent, tx: &mut Tx| {
                 s.clear_pointer_hold();
@@ -1635,7 +1635,7 @@ fn browse(s: &State, w: f32, h: f32) -> El {
         .chain_on_focus_within_change(|s: &mut State, within, tx| {
             if nav_exit_returns_to_top(within, on_tv(), s.dest.is_live_page(), tx.focused()) {
                 tx.scroll_to_glide("page", 0.0, 0.0, rune::ScrollGlide::new().pre_jump(false));
-            }
+            } else { tx.live_only(); }
         })
         .child(content);
     #[cfg(not(target_os = "android"))]
@@ -5570,7 +5570,7 @@ fn episodes(s: &State, eps: &[(Episode, usize)], season: i64, downloaded_only: b
         // as on cards. Focus (no ring) is queued first so the modal restores to this tile.
         play = play.long_press_delay(std::time::Duration::from_millis(550))
             .on_pressing_change(move |s: &mut State, pressing: bool, tx: &mut Tx| {
-                if pressing { s.pointer_hold_start(&press_key, tx); } else { s.pointer_hold_end(&press_key); }
+                s.pointer_hold(&press_key, pressing, tx);
             })
             .on_long_press(move |s: &mut State, _: rune::PointerEvent, tx: &mut Tx| {
                 s.clear_pointer_hold();
