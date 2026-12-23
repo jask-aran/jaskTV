@@ -120,6 +120,29 @@ impl AccountClient {
         self.call("POST", &format!("/v1/pair/{code}/take"), None, Some(json!({ "secret": secret })))
     }
 
+    pub fn invite_start(&self, token: &str) -> Result<serde_json::Value, AccountError> {
+        self.call("POST", "/v1/invite/start", Some(token), None)
+    }
+    pub fn invite_info(&self, token: &str, code: &str) -> Result<serde_json::Value, AccountError> {
+        self.call("GET", &format!("/v1/invite/{code}"), Some(token), None)
+    }
+    pub fn invite_cancel(&self, token: &str, code: &str) -> Result<serde_json::Value, AccountError> {
+        self.call("DELETE", &format!("/v1/invite/{code}"), Some(token), None)
+    }
+    pub fn invite_claim(&self, invite: &str, code: &str, secret: &str) -> Result<serde_json::Value, AccountError> {
+        self.call("POST", &format!("/v1/invite/{invite}/claim"), None, Some(json!({"code":code,"secret":secret})))
+    }
+
+    /// What a sign-in code is for (the TV's key, name and expiry), for the approving phone to check.
+    pub fn pair_info(&self, token: &str, code: &str) -> Result<serde_json::Value, AccountError> {
+        self.call("GET", &format!("/v1/pair/{code}"), Some(token), None)
+    }
+
+    /// Approves a sign-in code, sealing this account's key to the TV's key ([crate::crypto::seal_for_device]).
+    pub fn pair_approve(&self, token: &str, code: &str, phone_key: &str, sealed_key: &str) -> Result<serde_json::Value, AccountError> {
+        self.call("POST", &format!("/v1/pair/{code}/approve"), Some(token), Some(json!({ "phoneKey": phone_key, "sealedKey": sealed_key })))
+    }
+
     /// Signs in with email and the login key from [crate::crypto::password_keys], as a new device of [kind].
     pub fn login(&self, email: &str, login_key: &str, name: &str, kind: &str) -> Result<SignIn, AccountError> {
         self.call("POST", "/v1/auth/login", None, Some(json!({ "email": email.trim(), "loginKey": login_key, "device": { "name": name, "kind": kind } })))
