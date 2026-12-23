@@ -559,9 +559,9 @@ class ExoHost(
         // Same stale-cue guard as close(): a tune must not inherit the previous
         // item's last line while the new one buffers.
         subtitleView.setCues(emptyList<Cue>())
-        // Drop the previous item's aspect ratio until the new video size arrives on prepare
-        // (onVideoSizeChanged), and apply this request's fill preference (restarts keep it).
-        videoLayout.setAspectRatio(0f)
+        // Until the new video's size arrives on prepare (onVideoSizeChanged) assume 16:9, not the
+        // previous item's shape and not "no ratio", which stretches the first picture to the screen; and apply this request's fill preference (restarts keep it).
+        videoLayout.setAspectRatio(16f / 9f)
         applyFill(req.fill)
         p.stop()
         p.clearMediaItems()
@@ -871,7 +871,7 @@ class ExoHost(
          *  corrected by the pixel-width/height ratio; 0 (fill) when any input is unknown. */
         fun aspectRatio(width: Int, height: Int, pixelWidthHeightRatio: Float): Float =
             if (width > 0 && height > 0 && pixelWidthHeightRatio > 0f) {
-                width / (height * pixelWidthHeightRatio)
+                width * pixelWidthHeightRatio / height
             } else {
                 0f
             }

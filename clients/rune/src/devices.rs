@@ -898,7 +898,8 @@ pub fn sheet(s: &State, h: f32, w: f32) -> El {
     // .70 inner fill); TV and reduced transparency keep the cheap flat fallback. Phone gets
     // the rounder 28pt sheet corner and 20pt padding, TV/desktop keep 22pt. The cool-blue rim
     // overrides the shared rim as this sheet's deliberate navy accent.
-    let mut panel = crate::components::glass_sheet_group(
+    let mut panel = crate::ui::sheet_glass(
+        s,
         col()
             .key("devices")
             .w(panel_w)
@@ -908,7 +909,7 @@ pub fn sheet(s: &State, h: f32, w: f32) -> El {
             .radius(if phone { 28.0 } else { 22.0 }),
         32.0,
         if tv { 0.72 } else { 0.50 },
-        if s.play.is_none() { crate::components::phone_glass_group() } else { 0 },
+        crate::components::phone_glass_group(),
     )
     .border_gradient(1.0, white(0.38), c(0x9DBFEF).alpha(0.16))
     .role("dialog")

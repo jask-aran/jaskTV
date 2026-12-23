@@ -308,7 +308,7 @@ fn player_focus_keeps_controls(key: Option<&str>) -> bool {
     matches!(key, Some(
         "pause" | "rewind" | "forward" | "seek" | "volume-slider" | "speed" | "sleep"
         | "player-back" | "player-devices" | "player-sources" | "player-episodes"
-        | "player-tracks" | "player-pip" | "quality" | "retry-playback" | "stream-info" | "player-more" | "player-cc"
+        | "player-tracks" | "player-pip" | "quality" | "retry-playback" | "stream-info" | "player-more" | "player-aspect"
     ))
 }
 
@@ -10019,7 +10019,7 @@ mod tests {
 
     #[test]
     fn player_focus_keeps_controls_only_for_transport_stops() {
-        for key in ["pause", "rewind", "forward", "seek", "volume-slider", "speed", "sleep", "player-back", "player-devices", "player-sources", "player-episodes", "player-tracks", "player-pip", "quality", "retry-playback", "stream-info", "player-more", "player-cc"] {
+        for key in ["pause", "rewind", "forward", "seek", "volume-slider", "speed", "sleep", "player-back", "player-devices", "player-sources", "player-episodes", "player-tracks", "player-pip", "quality", "retry-playback", "stream-info", "player-more", "player-aspect"] {
             assert!(player_focus_keeps_controls(Some(key)), "{key}");
         }
         // The skip pill works over hidden controls by design; nav/page keys are not
