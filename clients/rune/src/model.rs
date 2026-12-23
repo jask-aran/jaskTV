@@ -56,6 +56,32 @@ pub struct Card {
     pub logo: Option<String>,
     pub added: i64,
     pub activity: Option<TitleActivity>,
+    /// TMDB's original language code ("ja", "en", …), when the metadata has been fetched.
+    pub original_language: Option<String>,
+    /// TMDB's adult flag; hidden by the Library's NSFW toggle unless shown.
+    pub nsfw: bool,
+}
+
+impl Card {
+    /// Animated Japanese titles are Anime: genre Animation with a Japanese original language.
+    /// Older metadata without a language is treated as anime when it is Animation, so the
+    /// filter still works before the metadata backfill reaches a title.
+    pub fn anime(&self) -> bool {
+        self.genres.iter().any(|g| g.eq_ignore_ascii_case("Animation"))
+            && self.original_language.as_deref().is_none_or(|l| l.eq_ignore_ascii_case("ja"))
+    }
+
+    /// The A–Z sort key: the title lower-cased once per sort (callers use
+    /// `sort_by_cached_key`, so this runs once per card per cached listing build,
+    /// not once per comparison or rebuild).
+    pub fn title_sort_key(&self) -> String { self.title.to_lowercase() }
+}
+
+#[derive(Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct CardArtwork {
+    pub backdrop: Option<String>,
+    pub logo: Option<String>,
 }
 
 /// One page of core's merged catalogue (`/api/browse`): canonical cards plus the filtered total.
@@ -82,13 +108,44 @@ pub struct TitleActivity {
     pub art: Option<String>,
 }
 
-#[derive(Deserialize, Clone, Debug, Default, PartialEq)]
-#[serde(default)]
-pub struct Shelf { pub id: String, pub title: String, pub style: String, pub items: Vec<Card> }
+/// One Discovery shelf. `items` is shared ownership, converted once when the home response
+/// is parsed: every later clone of a shelf (the per-rebuild captures in `ui.rs`'s lazy shelf
+/// mounting, `Home` equality checks in `load_home`) is then a refcount bump instead of a
+/// deep copy of every card. The wire format is unchanged — the manual `Deserialize` below
+/// reads exactly the JSON array the previous derived impl did, and `PartialEq` remains
+/// content equality over the slice, so home-replacement invalidation is unaffected.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Shelf { pub id: String, pub title: String, pub style: String, pub items: std::sync::Arc<[Card]> }
+
+impl Default for Shelf {
+    fn default() -> Self {
+        Shelf { id: String::new(), title: String::new(), style: String::new(), items: Vec::new().into() }
+    }
+}
+
+impl<'de> Deserialize<'de> for Shelf {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        // Identical wire shape to the previous derived impl: same field names, missing
+        // fields default, unknown fields ignored.
+        #[derive(Deserialize, Default)]
+        #[serde(default)]
+        struct Wire {
+            id: String,
+            title: String,
+            style: String,
+            items: Vec<Card>,
+        }
+        let wire = Wire::deserialize(deserializer)?;
+        Ok(Shelf { id: wire.id, title: wire.title, style: wire.style, items: wire.items.into() })
+    }
+}
 
 #[derive(Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(default, rename_all = "camelCase")]
-pub struct Home { pub featured: Vec<Card>, pub shelves: Vec<Shelf>, pub all_title: String, pub all: Vec<Card>, pub owned: Vec<Card> }
+pub struct Home { pub featured: Vec<Card>, pub shelves: Vec<Shelf>, pub all_title: String, pub catalogue_ready: bool, pub all: Vec<Card>, pub owned: Vec<Card>, pub cached: bool }
 
 #[derive(Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(default, rename_all = "camelCase")]
@@ -133,7 +190,7 @@ pub struct Watching {
 
 #[derive(Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(default)]
-pub struct Library { pub watching: Vec<Watching>, pub owned: Vec<Card>, pub watchlist: Vec<Card> }
+pub struct Library { pub watching: Vec<Watching>, pub owned: Vec<Card>, pub watchlist: Vec<Card>, pub cached: bool }
 
 /// One playlist core holds, as the settings list shows it (never its password).
 #[derive(Deserialize, Clone, Debug, Default, PartialEq)]
@@ -236,6 +293,7 @@ pub struct Details {
     pub next_episode: Option<String>,
     pub networks: Vec<String>,
     pub seasons: Option<i64>,
+    pub season_posters: std::collections::HashMap<i64, String>,
 }
 
 // "own" can contain explicit nulls (always for films). Match the server's episode
@@ -306,10 +364,24 @@ pub struct Source {
     pub server: bool,
 }
 
-/// The server saving a copy into its library.
+/// One of core's saved copies (/api/saves): a download in flight, failed, or kept in its library.
 #[derive(Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(default)]
-pub struct Saving { pub id: String, pub state: String, pub label: String, pub size: f64, pub got: f64, pub error: Option<String> }
+pub struct DownloadItem {
+    pub id: String, pub kind: String, pub tmdb: Option<i64>, pub title: String, pub year: Option<i32>,
+    pub season: Option<i32>, pub episode: Option<i32>, pub episode_title: Option<String>, pub label: String,
+    pub poster: Option<String>, pub state: String, pub error: Option<String>, pub size: f64, pub got: f64, pub added: i64,
+    /// The source media key this copy came from (matches a Source.key in /api/sources).
+    pub source_key: Option<String>,
+    /// Bytes per second measured by core over the last progress sample.
+    pub speed: u64,
+    /// Millisecond timestamp of the last progress update.
+    pub updated_at: i64,
+}
+
+#[derive(Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct Downloads { pub items: Vec<DownloadItem>, pub free: f64 }
 
 #[derive(Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(default)]
@@ -317,7 +389,134 @@ pub struct Sources {
     pub sources: Vec<Source>,
     /// "off" (no Prowlarr), "not asked", or "done".
     pub torrents: String,
-    pub saving: Vec<Saving>,
+    /// Copies of this title (and episode) core is queuing, downloading or failed on, with progress and errors.
+    pub saving: Vec<DownloadItem>,
+}
+
+/// /api/show-sources/<tmdb>: a show's sources grouped by copy, and per-episode counts by season.
+#[derive(Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ShowSources {
+    pub sources: Vec<ShowSourceGroup>,
+    pub seasons: Vec<ShowSeason>,
+}
+
+/// One copy/version a show is available as, across the episodes it covers.
+#[derive(Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ShowSourceGroup {
+    /// "server", "jellyfin", or "pl:{uid}:{series}" — the id the per-season picker asks sizes for.
+    pub id: String,
+    pub origin: String,
+    pub from: String,
+    pub version: String,
+    /// 4 = 4K, 3 = 1080p, 2 = 720p, 1 = SD, 0 = unknown (as `Source.res`).
+    pub quality: i32,
+    pub resolution: i64,
+    pub episodes: usize,
+    pub seasons: Vec<i64>,
+}
+
+#[derive(Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ShowSeason {
+    pub season: i64,
+    pub episodes: Vec<ShowEpisodeSource>,
+}
+
+/// One episode's source count and best copy, for the show-level overview.
+#[derive(Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ShowEpisodeSource {
+    pub season: i64,
+    pub episode: i64,
+    pub name: Option<String>,
+    pub still: Option<String>,
+    pub overview: Option<String>,
+    pub sources: usize,
+    pub best_resolution: i64,
+    pub origins: ShowOriginCounts,
+    /// This device's/account's saved position for the episode, when core has one (null: unwatched).
+    pub position: Option<Position>,
+    /// Core's watched flag for the episode, when it sends one (absent: use `position`).
+    pub watched: bool,
+    /// Core's recommended copy to download this episode with one tap, when one exists.
+    pub default: Option<ShowDefaultSource>,
+}
+
+/// Core's one-tap download pick for an episode in /api/show-sources: ready to hand to /api/save.
+#[derive(Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ShowDefaultSource {
+    pub key: String,
+    pub version: String,
+    pub origin: String,
+    pub from: String,
+    pub resolution: i64,
+    pub size: u64,
+    pub estimated: bool,
+    pub episode_title: Option<String>,
+}
+
+#[derive(Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ShowOriginCounts {
+    pub server: usize,
+    pub jellyfin: usize,
+    pub playlist: usize,
+}
+
+/// /api/show-season-sources/<tmdb>/<season>: one season's episodes and the files each copy offers.
+#[derive(Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ShowSeasonSources {
+    pub season: i64,
+    pub episodes: Vec<ShowSeasonEpisode>,
+    pub sources: Vec<ShowSeasonSource>,
+}
+
+#[derive(Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ShowSeasonEpisode {
+    pub season: i64,
+    pub episode: i64,
+    pub name: Option<String>,
+    pub still: Option<String>,
+    pub overview: Option<String>,
+    /// This device's/account's saved position for the episode, when core has one (null: unwatched).
+    pub position: Option<Position>,
+    /// Core's watched flag for the episode, when it sends one (absent: use `position`).
+    pub watched: bool,
+}
+
+/// One copy/version of a show season, with the files it has for this season's episodes.
+#[derive(Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ShowSeasonSource {
+    pub id: String,
+    pub origin: String,
+    pub from: String,
+    pub version: String,
+    /// 4 = 4K, 3 = 1080p, 2 = 720p, 1 = SD, 0 = unknown (as `Source.res`).
+    pub quality: i32,
+    pub resolution: i64,
+    pub episodes: usize,
+    pub files: Vec<ShowSourceFile>,
+}
+
+/// One file one copy offers for one episode. `size` is core's estimate until `?sizes=1` probes it.
+#[derive(Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ShowSourceFile {
+    pub key: String,
+    pub episode: i64,
+    pub name: Option<String>,
+    pub file: String,
+    pub resolution: i64,
+    pub size: u64,
+    pub estimated: bool,
+    pub downloadable: bool,
+    pub added: i64,
 }
 
 /// /api/probe: what a file actually is, read by the server's ffprobe.
@@ -326,6 +525,7 @@ pub struct Sources {
 pub struct Probe {
     pub duration: f64, pub video: Option<String>, pub audio: Option<String>, pub width: Option<i64>, pub height: Option<i64>,
     pub hdr: Option<String>, pub channels: Option<i64>, pub languages: Vec<String>, pub size: Option<f64>, pub bitrate: Option<f64>,
+    #[serde(rename = "metadataOrigin")]
     pub metadata_origin: Option<String>,
 }
 
@@ -383,5 +583,27 @@ impl TitlePage {
             if at(e) > at(o) { *o = e.clone(); }
         }
         out.into_values().collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shelf_wire_format_and_equality_unchanged() {
+        // Same JSON shape as the previous derived impl: field names verbatim, unknown
+        // fields ignored, missing fields default.
+        let s: Shelf = serde_json::from_str(r#"{"id":"a","title":"T","style":"wide","items":[{"key":"k1","title":"One"}],"extra":1}"#).unwrap();
+        assert_eq!((s.id.as_str(), s.title.as_str(), s.style.as_str()), ("a", "T", "wide"));
+        assert_eq!(s.items.len(), 1);
+        assert_eq!(s.items[0].title, "One");
+        let empty: Shelf = serde_json::from_str("{}").unwrap();
+        assert!(empty.id.is_empty() && empty.items.is_empty());
+        // Content equality (load_home's replacement gate) and cheap cloning hold.
+        let a: Shelf = serde_json::from_str(r#"{"id":"a","items":[{"key":"k"}]}"#).unwrap();
+        let b = a.clone();
+        assert_eq!(a, b);
+        assert!(std::sync::Arc::ptr_eq(&a.items, &b.items));
     }
 }

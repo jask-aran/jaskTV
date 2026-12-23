@@ -1,15 +1,27 @@
 package app.jasktv.rune
 
+import android.Manifest
 import android.app.PictureInPictureParams
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.database.ContentObserver
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.util.DisplayMetrics
+import android.util.Log
 import android.util.Rational
+import android.media.AudioAttributes
+import android.media.SoundPool
+import android.provider.Settings
 import android.view.Display
+import android.view.KeyEvent
+import android.view.View
+import android.view.ViewGroup
+import android.view.Window
+import android.widget.FrameLayout
 import dev.rune.RuneActivity
 import java.lang.ref.WeakReference
 import java.util.concurrent.CountDownLatch
@@ -27,15 +39,244 @@ private external fun nativeStopped()
  * [matchFrameRate].
  */
 class JaskActivity : RuneActivity() {
+    private var soundPool: SoundPool? = null
+    private var navSound = 0
+    private var selectSound = 0
+
+    // Android player (ExoHost.kt): the wrapper frame installed in onCreate (bottom child slot
+    // reserved for the host) and the host itself, created in onCreate. Main thread only.
+    private var exoFrame: FrameLayout? = null
+    // @Volatile: exoSnapshot() reads it from arbitrary Rust threads (via the statics below).
+    @Volatile private var exoHost: ExoHost? = null
+
+    /**
+     * The Exo host, created on the main thread under RuneView (index 0, so RuneView stays on
+     * top and keeps focus/touches). RuneView is translucent app-wide on Android
+     * (`App::transparent`, lib.rs) and z-ordered on top, so the SurfaceView shows through
+     * wherever the player root paints nothing; the host's [onOverlay] hook is currently a
+     * no-op retained for symmetry with show/hide. Returns null (caught) if construction fails;
+     * an Exo open then publishes an error snapshot instead of crashing startup.
+     */
+    private fun exoHostOrNull(): ExoHost? {
+        exoHost?.let { return it }
+        val frame = exoFrame ?: return null
+        return runCatching {
+            ExoHost(this) { _ -> }.also { host ->
+                frame.addView(
+                    host, 0,
+                    FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                    ),
+                )
+                // Publish only once attached: a failed addView must not leave a live-looking host.
+                exoHost = host
+            }
+        }.getOrNull()
+    }
+
+    // Settings.System.SOUND_EFFECTS_ENABLED, read once at create and refreshed by the observer below, so a
+    // focus tick never queries the ContentResolver. Only touched on the main thread (the observer is
+    // registered on the main Handler and playSound is posted there); @Volatile keeps that obvious.
+    @Volatile private var soundEffectsEnabled = true
+    private var soundEffectsObserver: ContentObserver? = null
+
+    private fun readSoundEffectsEnabled(): Boolean =
+        runCatching { Settings.System.getInt(contentResolver, Settings.System.SOUND_EFFECTS_ENABLED, 1) != 0 }.getOrDefault(true)
+
+    private fun watchSoundEffects() {
+        soundEffectsEnabled = readSoundEffectsEnabled()
+        val observer = object : ContentObserver(main) {
+            override fun onChange(selfChange: Boolean) {
+                soundEffectsEnabled = readSoundEffectsEnabled()
+            }
+        }
+        soundEffectsObserver = observer
+        runCatching {
+            contentResolver.registerContentObserver(
+                Settings.System.getUriFor(Settings.System.SOUND_EFFECTS_ENABLED), false, observer
+            )
+        }
+    }
+
+    /** Soft D-pad tick / select pop from res/raw (the old Compose app's own jask_nav/jask_select). */
+    private fun initSounds() {
+        if (soundPool != null) return
+        runCatching {
+            val nav = resources.getIdentifier("jask_nav", "raw", packageName)
+            val sel = resources.getIdentifier("jask_select", "raw", packageName)
+            if (nav == 0 || sel == 0) return
+            val pool = SoundPool.Builder().setMaxStreams(3).setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_ASSISTANCE_SONIFICATION)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION).build()
+            ).build()
+            navSound = pool.load(this, nav, 1)
+            selectSound = pool.load(this, sel, 1)
+            soundPool = pool
+        }
+    }
+
+    /** Main thread only (see [playNavSound]): the lazy [initSounds] and the pool play both run here. */
+    private fun playSound(kind: Int) {
+        runCatching {
+            if (soundPool == null) initSounds()
+            if (!soundEffectsEnabled) return
+            val id = if (kind == 1) selectSound else navSound
+            if (id != 0) soundPool?.play(id, 1f, 1f, 1, 0, 1f)
+        }
+    }
+
+    // Low-volume startup/lifecycle evidence for Fire TV diagnostics (logcat tag `RuneDiag`): a few
+    // lines per event, no secrets, no behaviour change. Every read is defensive (runCatching via
+    // diagLine/diagDisplay) so a diagnostic can never break startup. The configuration line is read
+    // after super.* so onConfigurationChanged reports the new values.
+    private fun diagConfig(): String {
+        val c = resources.configuration
+        val m = resources.displayMetrics
+        val orientation = when (c.orientation) {
+            Configuration.ORIENTATION_LANDSCAPE -> "landscape"
+            Configuration.ORIENTATION_PORTRAIT -> "portrait"
+            else -> "undefined/${c.orientation}"
+        }
+        return "config=$orientation ${c.screenWidthDp}x${c.screenHeightDp}dp smallest=${c.smallestScreenWidthDp}dp " +
+            "densityDpi=${c.densityDpi} fontScale=${c.fontScale} uiModeType=${c.uiMode and Configuration.UI_MODE_TYPE_MASK} " +
+            "metrics=${m.widthPixels}x${m.heightPixels} density=${m.density} scaledDensity=${m.scaledDensity}"
+    }
+
+    @Suppress("DEPRECATION")
+    private fun diagDisplay(): String = runCatching {
+        val d = display() ?: return@runCatching "display=null"
+        val mode = d.mode
+        val real = DisplayMetrics().also { d.getRealMetrics(it) }
+        "display=${mode?.physicalWidth}x${mode?.physicalHeight} refresh=${mode?.refreshRate ?: d.refreshRate} " +
+            "real=${real.widthPixels}x${real.heightPixels} realDensityDpi=${real.densityDpi} xdpi=${real.xdpi} ydpi=${real.ydpi}"
+    }.getOrDefault("display=unavailable")
+
+    private fun diagLine(event: String) {
+        runCatching { Log.i("RuneDiag", "$event ${diagConfig()} ${diagDisplay()}") }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         current = WeakReference(this)
+        // RuneActivity set RuneView (or a splash wrapper) as the content view. Re-parent
+        // RuneView into our own frame and add the Exo host at index 0 underneath it. RuneView's
+        // surface lifecycle is built for detach/reattach across recreation, and focus is
+        // re-requested after the move. A splash wrapper, if one were configured (none is in
+        // our manifest), would be orphaned by this swap.
+        runCatching {
+            val frame = FrameLayout(this)
+            // Black behind everything: RuneView is always translucent on Android, so pixels
+            // Rune does not paint (letterbox bars, pre-first-frame) composite over this frame
+            // and the window instead of the default grey window background. Browsing pages
+            // paint their own opaque fills, so black only ever shows around video.
+            frame.setBackgroundColor(android.graphics.Color.BLACK)
+            window.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(android.graphics.Color.BLACK))
+            window.decorView.setBackgroundColor(android.graphics.Color.BLACK)
+            (runeView.parent as? ViewGroup)?.removeView(runeView)
+            exoFrame = frame
+            frame.addView(
+                runeView,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                ),
+            )
+            // RuneView is translucent at the app level (App::transparent on Android); keep it
+            // above the lazily added Exo SurfaceView so controls remain visible and focused.
+            runeView.setZOrderOnTop(true)
+            setContentView(frame)
+            runeView.requestFocus()
+            // ExoHost is always present/available: create it once up front (it only allocates
+            // views/handlers; ExoPlayer itself stays lazy until an item opens).
+            exoHostOrNull()
+        }
+        watchSoundEffects()
+        initSounds()
         applyPlaying()
+        runCatching {
+            val version = runCatching { packageManager.getPackageInfo(packageName, 0).versionName ?: "?" }.getOrDefault("?")
+            Log.i(
+                "RuneDiag",
+                "onCreate pid=${android.os.Process.myPid()} version=$version recreated=${savedInstanceState != null} " +
+                    "manufacturer=${Build.MANUFACTURER} model=${Build.MODEL} device=${Build.DEVICE} product=${Build.PRODUCT} " +
+                    "release=${Build.VERSION.RELEASE} sdk=${Build.VERSION.SDK_INT} abis=${Build.SUPPORTED_ABIS.joinToString(",")} " +
+                    "${diagConfig()} ${diagDisplay()}"
+            )
+        }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        diagLine("onStart")
+    }
+
+    override fun onResume() {
+        super.onResume()
+        diagLine("onResume inPip=$isInPictureInPictureMode inMultiWindow=$isInMultiWindowMode playing=$playing")
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        diagLine("onConfigurationChanged")
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        diagLine("onTrimMemory level=$level")
+    }
+
+    override fun onLowMemory() {
+        super.onLowMemory()
+        diagLine("onLowMemory")
     }
 
     override fun onDestroy() {
+        diagLine("onDestroy changingConfigurations=$isChangingConfigurations")
         if (current.get() === this) current = WeakReference<JaskActivity>(null)
+        exoHost?.release()
+        exoHost = null
+        exoFrame = null
+        soundEffectsObserver?.let { runCatching { contentResolver.unregisterContentObserver(it) } }
+        soundEffectsObserver = null
+        soundPool?.release()
+        soundPool = null
+        navSound = 0
+        selectSound = 0
         super.onDestroy()
+    }
+
+    /**
+     * Physical TV-remote keys Rune's Android key table drops (its nativeKeyDown returns false for
+     * them, so they land here): Channel Up/Down and Info/Guide. Re-dispatch them to the Rune view
+     * under keycodes Rune does map, which lib.rs binds: PageUp/PageDown zap while a live channel
+     * plays and scroll browsing pages otherwise; plain F8/F9 are otherwise unused by the app and
+     * carry Info (stream stats) and Guide (Live guide) — see REMOTE_INFO_FUNCTION /
+     * REMOTE_GUIDE_FUNCTION in lib.rs. D-pad/OK/Menu and the media transport keys are mapped by
+     * Rune itself; Back goes through RuneActivity's Back handling (Escape); volume, Home and
+     * Alexa stay with the system and are never intercepted.
+     */
+    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean =
+        remapRemoteKey(event) || super.onKeyDown(keyCode, event)
+
+    override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean =
+        remapRemoteKey(event) || super.onKeyUp(keyCode, event)
+
+    private fun remapRemoteKey(event: KeyEvent): Boolean {
+        val mapped = when (event.keyCode) {
+            KeyEvent.KEYCODE_CHANNEL_UP -> KeyEvent.KEYCODE_PAGE_UP
+            KeyEvent.KEYCODE_CHANNEL_DOWN -> KeyEvent.KEYCODE_PAGE_DOWN
+            KeyEvent.KEYCODE_INFO -> KeyEvent.KEYCODE_F8
+            KeyEvent.KEYCODE_GUIDE -> KeyEvent.KEYCODE_F9
+            else -> return false
+        }
+        val synthetic = KeyEvent(
+            event.downTime, event.eventTime, event.action, mapped, event.repeatCount,
+            event.metaState, event.deviceId, event.scanCode, event.flags, event.source
+        )
+        runeView.dispatchKeyEvent(synthetic)
+        return true
     }
 
     private fun isTv(): Boolean =
@@ -52,12 +293,85 @@ class JaskActivity : RuneActivity() {
 
     private fun applyPlaying() {
         if (pipSupported()) runCatching { setPictureInPictureParams(pipParams()) }
+        // While the player is up the picture owns the screen: hide the status and navigation bars
+        // (immersive, swipe to peek) and bring them back for browsing. In PiP the window is separate.
+        applySystemBars(hidden = playing && !isInPictureInPictureMode)
         if (!playing) preferMode(0)
         if (isTv() || isInMultiWindowMode) return
         requestedOrientation = when {
             playing -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
             resources.configuration.smallestScreenWidthDp >= 600 -> ActivityInfo.SCREEN_ORIENTATION_FULL_USER
             else -> ActivityInfo.SCREEN_ORIENTATION_USER_PORTRAIT
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun applySystemBars(hidden: Boolean) {
+        // Android 10+ draws a contrast scrim behind the gesture bar even at transparent bar colours,
+        // which reads as a solid black strip. Turn it off and keep both bars clear, so the app's own
+        // top gradient (and its bottom fade) runs edge to edge behind them.
+        if (Build.VERSION.SDK_INT >= 29) Api29Bars.clearContrast(window)
+        if (Build.VERSION.SDK_INT >= 30) {
+            if (hidden) Api30Bars.hide(window) else Api30Bars.show(window)
+        } else if (hidden) {
+            window.decorView.systemUiVisibility = (
+                View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                    or View.SYSTEM_UI_FLAG_FULLSCREEN
+                    or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                    or View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                    or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                    or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                )
+        } else {
+            window.decorView.systemUiVisibility = (
+                View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                    or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                    or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                )
+        }
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        diagLine("onWindowFocusChanged hasFocus=$hasFocus")
+        // A system dialog or the notification shade can pass over the player and leave the bars
+        // showing when focus returns; put the immersive hide straight back on.
+        if (hasFocus && playing && !isInPictureInPictureMode) applySystemBars(hidden = true)
+    }
+
+    /** Isolated API 29+ helper so ART on API 26-28 never verifies the contrast-enforced setters. */
+    private object Api29Bars {
+        fun clearContrast(window: Window) {
+            // PhoneWindow's insets controller dereferences the decor view without creating it (see
+            // Api30Bars): create it first on the OEM builds that trip over that.
+            window.decorView
+            window.isNavigationBarContrastEnforced = false
+            window.statusBarColor = android.graphics.Color.TRANSPARENT
+            window.navigationBarColor = android.graphics.Color.TRANSPARENT
+        }
+    }
+
+    /** Isolated API 30+ helper so ART on API 26-29 never verifies `WindowInsetsController`. */
+    private object Api30Bars {
+        fun hide(window: Window) {
+            // PhoneWindow.getInsetsController() dereferences the decor view without creating it
+            // (NPE on some OEM builds before setContentView): create it first, as RuneView does.
+            window.decorView
+            val controller = window.insetsController ?: return
+            controller.systemBarsBehavior = android.view.WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            controller.hide(
+                android.view.WindowInsets.Type.statusBars() or
+                    android.view.WindowInsets.Type.navigationBars()
+            )
+        }
+
+        fun show(window: Window) {
+            window.decorView
+            val controller = window.insetsController ?: return
+            controller.show(
+                android.view.WindowInsets.Type.statusBars() or
+                    android.view.WindowInsets.Type.navigationBars()
+            )
         }
     }
 
@@ -68,19 +382,34 @@ class JaskActivity : RuneActivity() {
     }
 
     // Rune stops drawing when the activity pauses, but a picture-in-picture window is still on screen.
+    // The Exo SurfaceView (when an item is open) rides the same window into PiP and keeps
+    // presenting underneath the translucent RuneView; closing PiP stops the activity, whose
+    // nativeStopped pauses the player (android.rs).
     override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: Configuration) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
         if (isInPictureInPictureMode) runeView.onResume()
+        else applySystemBars(hidden = playing)
     }
 
     override fun onPause() {
         super.onPause()
+        diagLine("onPause")
         if (isInPictureInPictureMode) runeView.onResume()
     }
 
     override fun onStop() {
+        diagLine("onStop changingConfigurations=$isChangingConfigurations")
         if (!isChangingConfigurations) runCatching { nativeStopped() }
         super.onStop()
+    }
+
+    /** The QR scanner's camera answer, logged so a denial is diagnosable from logcat (`jasktv-camera`). */
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == CAMERA_REQUEST) {
+            val granted = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
+            Log.i("jasktv-camera", "CAMERA permission ${if (granted) "granted" else "denied"}")
+        }
     }
 
     @Suppress("DEPRECATION")
@@ -109,9 +438,19 @@ class JaskActivity : RuneActivity() {
     }
 
     companion object {
-        private var current = WeakReference<JaskActivity>(null)
+        @Volatile private var current = WeakReference<JaskActivity>(null)
         @Volatile private var playing = false
         private val main = Handler(Looper.getMainLooper())
+
+        /**
+         * Called from the Rune UI thread when TV navigation moves focus or selects a control. Posted to
+         * [main] so SoundPool construction and playback always run on the main thread, never on the
+         * caller's thread; the signature stays the static `(I)V` the native side resolves.
+         */
+        @JvmStatic
+        fun playNavSound(kind: Int) {
+            main.post { current.get()?.playSound(kind) }
+        }
 
         @JvmStatic
         fun setPlaying(on: Boolean) {
@@ -119,22 +458,188 @@ class JaskActivity : RuneActivity() {
             main.post { current.get()?.applyPlaying() }
         }
 
-        /** On a TV, asks for a display mode to suit [fps]. True when the display is switching. */
+        /**
+         * Explicit picture-in-picture request for a player action (android.rs `enter_pip`).
+         * Callable from any thread: captures the current activity here, then posts an asynchronous
+         * request to the main thread with no wait or result. On execution the request is dropped
+         * unless the activity is still the captured instance, playing, supported (TV is denied
+         * through [pipSupported], as on the back-to-home path), not finishing/destroyed and not
+         * already in PiP.
+         */
+        @JvmStatic
+        fun enterPip() {
+            val expected = current.get() ?: return
+            main.post {
+                val a = current.get()
+                if (a === expected && playing && a.pipSupported() &&
+                    !a.isFinishing && !a.isDestroyed && !a.isInPictureInPictureMode
+                ) {
+                    runCatching { a.enterPictureInPictureMode(a.pipParams()) }
+                }
+            }
+        }
+
+        /** The native QR scanner's camera permission (request code [CAMERA_REQUEST], as RuneView's patch uses). */
+        private const val CAMERA_REQUEST = 4711
+
+        @JvmStatic
+        fun hasCameraPermission(): Boolean =
+            current.get()?.checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+
+        /** Posted to the main thread: Activity.requestPermissions is a main-thread call, and the native
+         *  scanner asks from its own thread. No dialog when the permission is already granted. */
+        @JvmStatic
+        fun requestCameraPermission() {
+            main.post {
+                val a = current.get() ?: return@post
+                if (a.checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+                    a.requestPermissions(arrayOf(Manifest.permission.CAMERA), CAMERA_REQUEST)
+                }
+            }
+        }
+
+        /**
+         * On a TV, asks for a display mode to suit [fps]. True when the display is switching.
+         * Waits (on the caller's native thread, never the main thread) until the display
+         * reports the requested mode active, up to ~1.5 s: `preferredDisplayModeId` only
+         * requests the switch, and the HDMI retrain takes a few hundred ms (Fire TV log:
+         * requested and applied within one frame interval of the first video frame), so
+         * returning at request time let playback resume straight into the re-sync. The
+         * native side also pauses before calling and settles briefly after this returns.
+         */
         @JvmStatic
         fun matchFrameRate(fps: Float): Boolean {
             var switching = false
             val done = CountDownLatch(1)
             main.post {
-                try {
-                    val a = current.get()
-                    if (a != null && a.isTv() && fps > 0f) {
-                        val id = a.pickMode(fps)
-                        if (id != null) { a.preferMode(id); switching = true }
+                val a = current.get()
+                var waiting = false
+                if (a != null && a.isTv() && fps > 0f) {
+                    val id = runCatching { a.pickMode(fps) }.getOrNull()
+                    if (id != null) {
+                        runCatching { a.preferMode(id) }
+                        switching = true
+                        waiting = true
+                        Thread {
+                            try {
+                                val deadline = System.currentTimeMillis() + 1500
+                                while (System.currentTimeMillis() < deadline) {
+                                    val modeId = runCatching { a.display()?.mode?.modeId }.getOrNull()
+                                    if (modeId == id) break
+                                    Thread.sleep(100)
+                                }
+                            } finally {
+                                done.countDown()
+                            }
+                        }.start()
                     }
-                } finally { done.countDown() }
+                }
+                if (!waiting) done.countDown()
             }
             done.await(2, TimeUnit.SECONDS)
             return switching
         }
+
+        // ---------------------------------------------------------------------------------------------------
+        // Android player (resolved by android.rs `exo_*`; see ExoHost.kt). Control statics post
+        // to the main thread (ExoPlayer is main-thread only) and swallow failures: a missing
+        // Media3 class must fail only the exo open, never crash the app. Snapshot/tracks reads
+        // are volatile strings the host republishes, safe from any thread. Signatures are fixed
+        // by android.rs; keep the two sides in step.
+
+        // Gen-tagged failure snapshot served when the host itself cannot be created (missing
+        // Media3 classes): exoSnapshot() returns it for that generation, so Rust reports the
+        // failure immediately instead of waiting out its 20 s open timeout. Cleared on the
+        // next successful open; stale generations are ignored by Rust's snapshot parser.
+        @Volatile private var exoErrorSnapshot = ""
+
+        @JvmStatic
+        fun exoOpen(gen: Int, url: String, userAgent: String, startMs: Long, isLive: Boolean, audioLang: String, subsMode: Int, headers: String, fill: Boolean) {
+            main.post {
+                val host = runCatching { current.get()?.exoHostOrNull() }
+                    .onFailure { Log.e("jasktv-exo", "exo host create failed", it) }
+                    .getOrNull()
+                val opened = host != null && runCatching {
+                    host.open(gen, url, userAgent, startMs, isLive, audioLang, subsMode, headers, fill)
+                }.onFailure { Log.e("jasktv-exo", "exoOpen failed", it) }.isSuccess
+                exoErrorSnapshot = if (opened) {
+                    ""
+                } else {
+                    // errorCode 4001 (decoder-init-failed): Rust shows this unsupported error
+                    // directly instead of spending its retries on it.
+                    "$gen|0|-1|0|1|0|0|0|0|0|0|0|0|0|0|1000|0|0|0|4001|ExoPlayer unavailable on this device||"
+                }
+            }
+        }
+
+        @JvmStatic
+        fun exoClose(gen: Int) {
+            main.post {
+                runCatching { current.get()?.exoHost?.close(gen) }
+                    .onFailure { Log.e("jasktv-exo", "exoClose failed", it) }
+            }
+        }
+
+        @JvmStatic
+        fun exoSetPlaying(gen: Int, on: Boolean) {
+            main.post {
+                runCatching { current.get()?.exoHost?.setPlaying(gen, on) }
+                    .onFailure { Log.e("jasktv-exo", "exoSetPlaying failed", it) }
+            }
+        }
+
+        @JvmStatic
+        fun exoSeek(gen: Int, ms: Long) {
+            main.post {
+                runCatching { current.get()?.exoHost?.seek(gen, ms) }
+                    .onFailure { Log.e("jasktv-exo", "exoSeek failed", it) }
+            }
+        }
+
+        @JvmStatic
+        fun exoSetSpeed(gen: Int, speed: Float) {
+            main.post {
+                runCatching { current.get()?.exoHost?.setSpeed(gen, speed) }
+                    .onFailure { Log.e("jasktv-exo", "exoSetSpeed failed", it) }
+            }
+        }
+
+        @JvmStatic
+        fun exoSetVolume(gen: Int, volume: Float) {
+            main.post {
+                runCatching { current.get()?.exoHost?.setVolume(gen, volume) }
+                    .onFailure { Log.e("jasktv-exo", "exoSetVolume failed", it) }
+            }
+        }
+
+        @JvmStatic
+        fun exoSetFill(gen: Int, fill: Boolean) {
+            main.post {
+                runCatching { current.get()?.exoHost?.setFill(gen, fill) }
+                    .onFailure { Log.e("jasktv-exo", "exoSetFill failed", it) }
+            }
+        }
+
+        @JvmStatic
+        fun exoSelectTrack(gen: Int, kind: Int, groupIndex: Int, index: Int) {
+            main.post {
+                runCatching { current.get()?.exoHost?.selectTrack(gen, kind, groupIndex, index) }
+                    .onFailure { Log.e("jasktv-exo", "exoSelectTrack failed", it) }
+            }
+        }
+
+        /** The host's cached snapshot line ("" before the host exists, or the gen-tagged
+         *  failure line above when host creation failed); see src/exo.rs. */
+        @JvmStatic
+        fun exoSnapshot(): String =
+            runCatching {
+                if (exoErrorSnapshot.isNotEmpty()) exoErrorSnapshot
+                else current.get()?.exoHost?.snapshotText.orEmpty()
+            }.getOrDefault(exoErrorSnapshot)
+
+        /** The host's cached track list ("" for none); see android.rs `exo_tracks`. */
+        @JvmStatic
+        fun exoTracks(): String =
+            runCatching { current.get()?.exoHost?.tracksString ?: "" }.getOrDefault("")
     }
 }

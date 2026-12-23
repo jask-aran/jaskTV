@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- The Rune client as an Android (TV) app: Rune's host activity (JaskActivity adds the rotation rules) loads libjasktv_rune.so. Built by
-     tools/rune-android.sh, which also packages libmpv and FFmpeg beside it. A separate package from the Media3 app
+     tools/rune-android.sh, which packages Media3/ExoPlayer and ZXing beside it. A separate package from the Media3 app
      (app/), so both install side by side. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="app.jasktv.rune"
@@ -17,11 +17,15 @@
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
 
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
     <uses-feature android:name="android.software.leanback" android:required="false" />
     <uses-feature android:glEsVersion="0x00030000" android:required="true" />
 
     <application
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
         android:label="jaskTV (Rune)"
         android:banner="@drawable/banner"
         android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
@@ -31,8 +35,17 @@
         <uses-library
             android:name="androidx.window.extensions"
             android:required="false" />
+        <!-- singleTask: relaunching (launcher, or `am start` from a test harness) brings the one
+             existing instance forward instead of stacking a second RuneView/native host on the task,
+             whose Back would finish only the top copy and look like a restart.
+             enableOnBackInvokedCallback=false (API 33+): restore the legacy onBackPressed path, which
+             RuneActivity turns into the app's Escape/Back handling. With predictive back left on
+             (the default at targetSdk 35) and no OnBackInvokedCallback registered, physical Back
+             finishes the activity instead of reaching the app. Ignored before API 33. -->
         <activity
             android:name="app.jasktv.rune.JaskActivity"
+            android:launchMode="singleTask"
+            android:enableOnBackInvokedCallback="false"
             android:exported="true"
             android:screenOrientation="fullUser"
             android:windowSoftInputMode="adjustNothing"
@@ -46,6 +59,15 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
                 <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
+            </intent-filter>
+            <!-- A /pair link scanned with the phone's camera opens this app: signed-in phone
+                 checks the TV's code and approves it in Settings -> Account. The account server's
+                 /.well-known/assetlinks.json lists this package and the debug signing key. -->
+            <intent-filter android:autoVerify="true">
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="https" android:host="jasktv-account-staging.jaskarann-singhh.workers.dev" android:path="/pair" />
             </intent-filter>
         </activity>
         <provider

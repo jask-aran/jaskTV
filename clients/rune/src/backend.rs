@@ -1,8 +1,8 @@
 //! The player engine behind one interface, so each platform plays with whatever is fastest there. The screens and the
 //! app state only ever hold a `dyn Backend`; `open` picks the engine. On Windows that is FFmpeg playing the file itself
-//! (video.rs: D3D11VA, else NVDEC, else threaded software decoding). Another engine (libmpv in a Rune Android build)
-//! drops in by implementing `Backend` and being chosen in `open`; nothing in the screens changes. The browser has no
-//! engine here and plays the server's stream with rune::Player.
+//! (video.rs: D3D11VA, else NVDEC, else threaded software decoding); on Android it is Media3 ExoPlayer
+//! (exo.rs), the sole Android decoder. Nothing in the screens changes. The browser has no engine here
+//! and plays the server's stream with rune::Player.
 //!
 //! An engine shows its pictures through the Rune `NativeSurface` it returns from `surface` (shared textures, hardware
 //! buffers or CPU planes, whatever the platform's surface takes), and reports everything the player screen reads.
@@ -49,6 +49,22 @@ pub trait Backend {
     /// Where the engine puts its pictures; the player screen shows it.
     fn surface(&self) -> &NativeSurface;
 
+    /// True when the engine presents its picture outside Rune's GPU (Android ExoPlayer: a
+    /// `SurfaceView` under a translucent RuneView). The player screen then paints no
+    /// `native_surface` quad and keeps its root transparent, so the hardware surface shows
+    /// through and Rune draws only the controls over it. Default false (FFmpeg draws into
+    /// `surface()`).
+    fn overlay(&self) -> bool { false }
+
+    /// True when the engine failed the stream with an unrecoverable unsupported-class error
+    /// (Android ExoPlayer: container/manifest/decoder). Poll shows the error directly rather
+    /// than retrying or trying another engine.
+    fn engine_unsupported(&self) -> bool { false }
+
+    /// The Settings fill preference: true crops to fill, false letterboxes. Default no-op for
+    /// engines without a fill mode; exo maps it to its layout resize mode (ZOOM/FIT).
+    fn set_fill(&self, _fill: bool) {}
+
     /// Why it can't play, once it can't.
     fn failed(&self) -> Option<String>;
     /// Until the first picture after opening.
@@ -77,7 +93,12 @@ pub trait Backend {
     fn set_playing(&self, play: bool);
     fn seek(&self, to: f64);
     fn set_speed(&self, speed: f64);
-    /// 0 to 1, 0 for muted.
+    /// The ceiling `set_volume` meaningfully accepts: 2.0 where the engine applies
+    /// software gain above unity (Windows FFmpeg), 1.0 where it cannot (Android ExoPlayer
+    /// clamps at 1.0). The player clamps persisted volume and the slider to
+    /// this, so neither promises boost the engine will not deliver. Default 2.0.
+    fn volume_max(&self) -> f32 { 2.0 }
+    /// 0 to `volume_max`, 0 for muted.
     fn set_volume(&self, volume: f32);
 
     fn tracks(&self) -> Arc<[Track]>;
@@ -104,5 +125,9 @@ pub fn open(url: String, start: f64, waker: Option<Waker>, prefs: crate::prefs::
     #[cfg(windows)]
     return Box::new(crate::video::Video::open_after(url, start, waker, prefs, delay));
     #[cfg(target_os = "android")]
-    return Box::new(crate::mpv::Mpv::open_after(url, start, waker, prefs, delay));
+    {
+        // Media3 ExoPlayer is the sole Android decoder. The Kotlin host is always packaged;
+        // host-build failures are reported through the Exo snapshot and fail the item there.
+        return Box::new(crate::exo::Exo::open_after(url, start, waker, prefs, delay));
+    }
 }

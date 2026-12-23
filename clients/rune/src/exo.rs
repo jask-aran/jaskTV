@@ -1,0 +1,811 @@
+//! The Android player engine: Media3 ExoPlayer in the Kotlin host
+//! (`clients/rune/android/src/ExoHost.kt`), presenting through its own `SurfaceView` under a
+//! translucent RuneView — MediaCodec decodes straight to the hardware plane with no GPU copy,
+//! no AHB hand-off and no per-frame Rune present (the `overlay()` mode in backend.rs). It is the
+//! sole Android decoder on phones and TVs; there is no engine switch or fallback.
+//!
+//! Plumbing: this struct is the `Backend` the screens already talk to. Opening posts to the
+//! Android main thread (ExoPlayer is main-thread only) through the JNI statics in android.rs;
+//! state comes back as a cached pipe-separated snapshot line the host republishes from its
+//! player listener (see `Snapshot`), so UI-thread reads are cheap volatile-string parses.
+//! Pictures never enter Rune: `surface()` returns a dummy `NativeSurface` that is never pushed
+//! to, and the player screen skips its `native_surface` quad in overlay mode (ui.rs), keeping
+//! its root transparent so the SurfaceView shows through. Text/bitmap subtitles are rendered by
+//! Media3's `SubtitleView` inside the host (over the video surface, under RuneView), so
+//! `subtitle_at` stays None here (subtitles are drawn by Media3's SubtitleView).
+//!
+//! Deliberate limits (none affect basic playback):
+//! - The audio fingerprint tap (`tap_state`/`tap_read`) keeps the trait default (empty), so
+//!   fingerprint-based intro/credits detection does not collect samples under exo. That matches
+//!   Android mpv today, which never implemented the tap either (trait default there too);
+//!   ranges core already detected (`/api/skips`) still drive the skip buttons.
+//! - Fill preference is wired through `Backend::set_fill` (ZOOM crop vs FIT letterbox in the
+//!   host's AspectRatioFrameLayout, initial value from `prefs.fill` in the open request).
+//! - Volume above 1.0 (the 0..2 boost range) clamps to 1.0: ExoPlayer's volume ceiling is 1.0.
+//! - `forced` comes from Media3's `Format.selectionFlags` (host wire field 8); `original`
+//!   has no Media3 equivalent and stays false.
+//! - Error text is English-only in the Kotlin host (the Rune APK has no string resources for
+//!   player errors yet); the leading HTTP code is kept ("5XX: 503") so poll's busy-provider
+//!   retry detection works unchanged.
+
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use rune::{NativeSurface, Waker};
+
+use crate::backend::{Backend, Reading, Track};
+
+/// User-Agent sent for every exo load (the Rune backend carries no per-source UA today, and
+/// the server's /api/direct redirect target accepts the default).
+const USER_AGENT: &str = "jaskTV/0.1 (Android)";
+
+/// One open at a time process-wide, generation-fenced: every `open_after` takes the next
+/// generation and the Kotlin host ignores close/play commands from older ones. This makes the
+/// poll recovery path (`p.video = Some(backend::open(..))`, whose right-hand side runs before
+/// the old backend drops) safe: the new open lands first, the stale close is then ignored.
+static NEXT_GEN: AtomicI32 = AtomicI32::new(1);
+/// The generation currently open, for `pause_now` (app stopped). 0 = exo never opened.
+static CURRENT_GEN: AtomicI32 = AtomicI32::new(0);
+
+/// Pauses whatever exo is playing (the app stopped: home, screen off, PiP closed). No-op when
+/// exo was never opened. Called from android.rs `nativeStopped`.
+pub(crate) fn pause_now() {
+    let generation = CURRENT_GEN.load(Ordering::Acquire);
+    if generation != 0 {
+        crate::android::exo_set_playing(generation, false);
+    }
+}
+
+/// A seek target clamped for the checkpoint and the host seek (seconds): finite, never negative.
+/// Seek-to-zero is a real target (restart), so 0.0 stays 0.0 rather than reading as "no seek".
+fn clamp_seek(to: f64) -> f64 {
+    if to.is_finite() { to.max(0.0) } else { 0.0 }
+}
+
+/// Whether an in-flight seek has landed, per a host snapshot: the reported position reached the
+/// target (within a second, for keyframe/reporting jitter), or the wait expired (the seek
+/// failed or the live edge refused it, so normal checkpoint following resumes).
+fn seek_resolved(target_ms: i64, pos_ms: i64, expired: bool) -> bool {
+    expired || (pos_ms - target_ms).abs() <= 1000
+}
+
+/// Whether a snapshot with no rendered first frame is nevertheless loaded because the item is
+/// audio-only: ExoPlayer is READY and playing (or wants to play), an audio track exists, and
+/// no video track does, so no frame will ever arrive. Track rows are the primary evidence;
+/// with none published yet, READY + playing + no video size + an audio codec says the same.
+fn audio_only_loaded(s: &Snapshot, has_audio: bool, has_video: bool) -> bool {
+    if s.state != 3 || !(s.is_playing || s.play_when_ready) { return false; }
+    (has_audio && !has_video) || (!has_video && s.video_w == 0 && !s.audio_codec.is_empty())
+}
+
+/// The frame rate `Reading.fps` reports: the container-declared rate when the host knows it
+/// (stable, and what Stream info should show), else the measured rate.
+fn reading_fps(declared_milli: i32, measured_milli: i32) -> f64 {
+    if declared_milli > 0 { declared_milli as f64 / 1000.0 } else { measured_milli as f64 / 1000.0 }
+}
+
+/// A codec name a person can read in Stream info, from Media3's `codecs` string (e.g.
+/// `hvc1.1.6.L93.B0`, `avc1.640028`, `av01.0.05M.08`) or its mime type when that is all there
+/// is (`video/hevc`, `audio/mp4a-latm`). Unknown codecs keep their upper-cased raw name.
+fn pretty_codec(raw: &str) -> String {
+    let u = raw.trim().to_uppercase();
+    if u.contains("HEVC") || u.contains("HVC1") {
+        "HEVC".into()
+    } else if u.contains("AV01") {
+        "AV1".into()
+    } else if u.contains("AVC") || u.contains("H264") || u.contains("H.264") {
+        "H.264".into()
+    } else if u.contains("MP4A") {
+        "AAC".into()
+    } else if u.contains("EC-3") || u.contains("EAC3") {
+        "E-AC-3".into()
+    } else if u.contains("AC-3") {
+        "AC-3".into()
+    } else if u.contains("OPUS") {
+        "Opus".into()
+    } else if u.contains("VORBIS") {
+        "Vorbis".into()
+    } else if u.contains("FLAC") {
+        "FLAC".into()
+    } else if u.contains("MP3") {
+        "MP3".into()
+    } else if let Some((_, rest)) = u.split_once('/') {
+        rest.to_string()
+    } else {
+        u
+    }
+}
+
+/// One parsed host snapshot. Wire format (Kotlin `ExoHost.publishSnapshot`, `|`-separated,
+/// strings sanitised of `|`/newlines by the host):
+/// `generation|posMs|durMs|bufMs|state|isPlaying|playWhenReady|firstFrame|videoW|videoH|hdr|rendered|
+/// dropped|fpsMilli|declaredFpsMilli|speedMilli|bytesLoaded|vBitrate|aBitrate|errorCode|
+/// errorText|videoCodec|audioCodec`
+/// `state` is Media3 `Player.STATE_*` (1 idle, 2 buffering, 3 ready, 4 ended); `hdr` is
+/// 0 SDR, 1 HDR10/PQ, 2 HLG. `live` is false for the "waiting for my generation" default
+/// snapshot (the host still shows a previous item, or none, under this opener's generation).
+#[derive(Clone)]
+#[allow(dead_code)] // play_when_ready/error_code are parsed for completeness/diagnostics, not yet read
+struct Snapshot {
+    live: bool,
+    pos_ms: i64,
+    dur_ms: i64,
+    buf_ms: i64,
+    state: i32,
+    is_playing: bool,
+    play_when_ready: bool,
+    first_frame: bool,
+    video_w: i32,
+    video_h: i32,
+    hdr: i32,
+    rendered: i64,
+    dropped: i64,
+    fps_milli: i32,
+    declared_fps_milli: i32,
+    speed_milli: i32,
+    bytes_loaded: i64,
+    video_bitrate: i64,
+    audio_bitrate: i64,
+    error_code: i32,
+    error_text: String,
+    video_codec: String,
+    audio_codec: String,
+}
+
+impl Default for Snapshot {
+    fn default() -> Snapshot {
+        Snapshot {
+            live: false, pos_ms: 0, dur_ms: -1, buf_ms: 0, state: 1,
+            is_playing: false, play_when_ready: false, first_frame: false,
+            video_w: 0, video_h: 0, hdr: 0, rendered: 0, dropped: 0,
+            fps_milli: 0, declared_fps_milli: 0, speed_milli: 1000,
+            bytes_loaded: 0, video_bitrate: 0, audio_bitrate: 0,
+            error_code: 0, error_text: String::new(), video_codec: String::new(), audio_codec: String::new(),
+        }
+    }
+}
+
+impl Snapshot {
+    fn parse(line: &str, generation: i32) -> Snapshot {
+        let f: Vec<&str> = line.split('|').collect();
+        let get = |i: usize| f.get(i).copied().unwrap_or("");
+        let num = |i: usize| get(i).trim().parse::<i64>().unwrap_or(0);
+        let flag = |i: usize| get(i).trim() == "1";
+        let s_gen = get(0).trim().parse::<i32>().unwrap_or(-1);
+        let mut s = Snapshot {
+            live: s_gen == generation,
+            pos_ms: num(1),
+            dur_ms: num(2),
+            buf_ms: num(3),
+            state: num(4) as i32,
+            is_playing: flag(5),
+            play_when_ready: flag(6),
+            first_frame: flag(7),
+            video_w: num(8) as i32,
+            video_h: num(9) as i32,
+            hdr: num(10) as i32,
+            rendered: num(11),
+            dropped: num(12),
+            fps_milli: num(13) as i32,
+            declared_fps_milli: num(14) as i32,
+            speed_milli: num(15) as i32,
+            bytes_loaded: num(16),
+            video_bitrate: num(17),
+            audio_bitrate: num(18),
+            error_code: num(19) as i32,
+            error_text: get(20).trim().to_string(),
+            video_codec: get(21).trim().to_string(),
+            audio_codec: get(22).trim().to_string(),
+            ..Default::default()
+        };
+        if !s.live {
+            // Another generation's numbers must never leak into this opener's readings.
+            let live = s.live;
+            s = Snapshot::default();
+            s.live = live;
+        }
+        if s.speed_milli <= 0 { s.speed_milli = 1000; }
+        s
+    }
+
+    fn fps(&self) -> f64 { self.fps_milli as f64 / 1000.0 }
+}
+
+/// One row of the host's track list (wire format in android.rs `exo_tracks`): Media3 group and
+/// in-group indices plus the UI row. Opacity to the screens: the flat position in the full list
+/// is the `Track.index` they hand back to `select_audio`/`select_subtitle` (same convention as
+/// mpv's track-list ids).
+#[derive(Clone)]
+struct TrackRow {
+    kind: i32,
+    group: i32,
+    index: i32,
+    selected: bool,
+    supported: bool,
+    lang: String,
+    label: String,
+    /// Media3 `Format.selectionFlags` (host field 8, absent in older lines: 0).
+    flags: i32,
+}
+
+fn parse_tracks(text: &str) -> Vec<TrackRow> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let f: Vec<&str> = line.split('|').collect();
+        if f.len() < 7 { continue; }
+        let num = |i: usize| f.get(i).copied().unwrap_or("").trim().parse::<i32>().unwrap_or(0);
+        let kind = num(0);
+        if !(0..=2).contains(&kind) { continue; }
+        out.push(TrackRow {
+            kind,
+            group: num(1),
+            index: num(2),
+            selected: f.get(3).copied().unwrap_or("").trim() == "1",
+            supported: f.get(4).copied().unwrap_or("").trim() == "1",
+            lang: f.get(5).copied().unwrap_or("").trim().to_string(),
+            label: f.get(6).copied().unwrap_or("").trim().to_string(),
+            flags: num(7),
+        });
+    }
+    out
+}
+
+/// The URL the exo host should load: the `/api/direct` redirect target when core answers one
+/// (mirrors windows video.rs `resolve`), else the original URL. This matters because
+/// ExoPlayer's DefaultMediaSourceFactory infers HLS/DASH from the URI extension *before* any
+/// HTTP: the extensionless `/api/direct?k=…` URL would misroute a `.m3u8`/`.mpd` provider
+/// response (core 302s to it) to ProgressiveMediaSource and fail, while the resolved provider
+/// URL carries its real extension. The probe appends `&resolve=1` exactly like video.rs:
+/// core answers 204 ("open it directly") for own: keys — harmless, the original URL is kept —
+/// and still 302s provider/live keys, following their redirect once server-side (cached 5 min),
+/// so the client never opens a second provider connection. Any error/timeout/non-redirect
+/// keeps the original URL (ExoPlayer then follows redirects at load time as before).
+fn resolve_redirect(url: &str) -> String {
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    // 5 s probe budget (video.rs uses 10 s): the open thread's 20 s timeout already counts
+    // this probe, and core caches its own redirect follow, so repeat probes are fast.
+    let agent = AGENT.get_or_init(|| ureq::Agent::config_builder().max_redirects(0).http_status_as_error(false)
+        .timeout_global(Some(Duration::from_secs(5))).build().into());
+    let probe = if url.contains("/api/direct?") { format!("{url}&resolve=1") } else { url.to_string() };
+    match agent.get(&probe).call() {
+        Ok(r) if r.status().is_redirection() => normalize_redirect(url, r.headers().get("location").and_then(|l| l.to_str().ok())),
+        _ => url.to_string(),
+    }
+}
+
+/// `Location` acceptance for `resolve_redirect`: absolute http/https/rtsp kept (what OkHttp
+/// speaks), root-relative resolved against the server base, anything else (empty, other
+/// schemes) rejected in favour of the original URL.
+fn normalize_redirect(original: &str, location: Option<&str>) -> String {
+    let Some(loc) = location.map(str::trim).filter(|l| !l.is_empty()) else { return original.to_string() };
+    if loc.starts_with("http://") || loc.starts_with("https://") || loc.starts_with("rtsp://") {
+        loc.to_string()
+    } else if loc.starts_with('/') {
+        format!("{}{loc}", crate::net::base())
+    } else {
+        original.to_string()
+    }
+}
+
+/// Whether `url` (a server `/api/direct?k=<media key>` URL) is a live stream. The backend
+/// carries no is-live flag (mpv detects it from the stream), so exo reads the media key's
+/// prefix back off the URL the callers already built (`live|` percent-encoded).
+fn url_is_live(url: &str) -> bool {
+    let Some((_, k)) = url.split_once("k=") else { return false };
+    k.starts_with("live%7C") || k.starts_with("live%7c") || k.starts_with("live|")
+}
+
+/// The frame rate a container declares, else the measured one, snapped to a standard rate
+/// (the same table Android's frame-rate matching uses).
+fn snap_fps(f: f64) -> Option<f32> {
+    const RATES: [f64; 10] = [23.976, 24.0, 25.0, 29.97, 30.0, 47.952, 48.0, 50.0, 59.94, 60.0];
+    let best = RATES.iter().copied().min_by(|a, b| (a - f).abs().total_cmp(&(b - f).abs()))?;
+    ((best - f).abs() / best < 0.015).then_some(best as f32)
+}
+
+pub struct Exo {
+    /// Never pushed to (the picture lives in the host's SurfaceView); kept for the trait.
+    surface: NativeSurface,
+    generation: i32,
+    start: f64,
+    opened_at: Instant,
+    closed: Arc<AtomicBool>,
+    want_playing: Arc<AtomicBool>,
+    #[allow(dead_code)] // kept in step with mpv's volume atomic (the host applies it at open)
+    volume: AtomicU32,
+    early: Arc<Mutex<Option<String>>>,
+    snap_cache: Mutex<(Instant, Arc<Snapshot>)>,
+    tracks_cache: Mutex<(Instant, Arc<[TrackRow]>)>,
+    checkpoint_bits: AtomicU64,
+    /// The seek target while a seek is in flight (ms + when issued): snapshots keep reporting
+    /// the pre-seek position until it lands, and checkpoint must not follow those (see `snap`).
+    pending_seek: Mutex<Option<(i64, Instant)>>,
+}
+
+impl Exo {
+    pub fn open_after(url: String, start: f64, waker: Option<Waker>, prefs: crate::prefs::Prefs, delay: Duration) -> Exo {
+        let generation = NEXT_GEN.fetch_add(1, Ordering::AcqRel);
+        CURRENT_GEN.store(generation, Ordering::Release);
+        let me = Exo {
+            surface: NativeSurface::new(),
+            generation,
+            start,
+            opened_at: Instant::now(),
+            closed: Arc::new(AtomicBool::new(false)),
+            want_playing: Arc::new(AtomicBool::new(true)),
+            volume: AtomicU32::new(prefs.volume.to_bits()),
+            early: Arc::default(),
+            snap_cache: Mutex::new((Instant::now() - Duration::from_secs(1), Arc::new(Snapshot::default()))),
+            tracks_cache: Mutex::new((Instant::now() - Duration::from_secs(1), Arc::from(Vec::<TrackRow>::new()))),
+            checkpoint_bits: AtomicU64::new(start.to_bits()),
+            pending_seek: Mutex::new(None),
+        };
+        let (early, closed, want) = (me.early.clone(), me.closed.clone(), me.want_playing.clone());
+        let volume_bits = prefs.volume.to_bits();
+        let match_rate = prefs.match_frame_rate && crate::android::match_rate_allowed();
+        let audio_lang: &'static str = if prefs.audio_language == 1 { "en" } else { "" };
+        let subs_mode = i32::from(prefs.subtitles);
+        let fill = prefs.fill;
+        std::thread::Builder::new().name("exo-open".into()).spawn(move || {
+            std::thread::sleep(delay);
+            if closed.load(Ordering::Acquire) { return; }
+            // Resolve /api/direct's redirect first (see resolve_redirect): HLS/DASH type
+            // inference needs the provider URL's extension. is_live keys off the original.
+            let resolved = resolve_redirect(&url);
+            // The probe can take seconds: re-check closed/drop before opening anything, so a
+            // user who already backed out never gets resurrected audio/overlay. (The Kotlin
+            // tombstone covers the remaining race where close posts first anyway.)
+            if closed.load(Ordering::Acquire) { return; }
+            let opened = crate::android::exo_open(
+                generation, &resolved, USER_AGENT, (start.max(0.0) * 1000.0) as i64,
+                url_is_live(&url), audio_lang, subs_mode, "", fill,
+            );
+            match opened {
+                Ok(()) => {
+                    crate::android::exo_set_volume(generation, f32::from_bits(volume_bits).clamp(0.0, 1.0));
+                    // A pause issued while the probe/open was in flight (UI toggle, nativeStopped
+                    // on backgrounding) predates the host's playWhenReady=true: replay the stored
+                    // intent (true on a fresh open) so it is honored rather than discarded.
+                    crate::android::exo_set_playing(generation, want.load(Ordering::Acquire));
+                    if match_rate { match_frame_rate(generation, closed.clone(), want); }
+                }
+                Err(e) => { *early.lock().unwrap() = Some(format!("ExoPlayer unavailable ({e})")); }
+            }
+            if let Some(w) = waker { w(); }
+        }).ok();
+        me
+    }
+
+    /// The host snapshot for this opener's generation, re-read over JNI at most every 100 ms
+    /// (the host itself republishes at 5 Hz; the cache only bounds UI-thread JNI traffic).
+    /// A snapshot from another generation reads as the waiting default (see `Snapshot`).
+    /// The cache hit applies to waiting snapshots too: while opening, poll runs at 16 ms and
+    /// asks many times per tick, and an uncached waiting snapshot re-read over JNI on every
+    /// ask (hundreds a second) bought nothing — detecting the host's first live line up to
+    /// 100 ms later is invisible under the opening spinner. Shared as an `Arc` so the many
+    /// per-poll reads (`time`/`playing`/`ended`/…) clone a refcount, not the snapshot's
+    /// three strings.
+    fn snap(&self) -> Arc<Snapshot> {
+        {
+            let (at, s) = &*self.snap_cache.lock().unwrap();
+            if at.elapsed() < Duration::from_millis(100) { return s.clone(); }
+        }
+        let s = Snapshot::parse(&crate::android::exo_snapshot(), self.generation);
+        if s.live {
+            // Checkpoint follows the shown position, except while a seek is in flight: the host
+            // still reports the pre-seek position until the seek lands, and overwriting the seek
+            // target with it would resurrect the old position — fatally for seek-to-zero, whose
+            // pos_ms==0 snapshots never re-overwrite. Resolved on landing or after 3 s.
+            let mut accept = true;
+            {
+                let mut pending = self.pending_seek.lock().unwrap();
+                if let Some((target_ms, at)) = *pending {
+                    if seek_resolved(target_ms, s.pos_ms, at.elapsed() >= Duration::from_secs(3)) {
+                        *pending = None;
+                    } else {
+                        accept = false;
+                    }
+                }
+            }
+            if accept && s.pos_ms > 0 {
+                self.checkpoint_bits.store((s.pos_ms as f64 / 1000.0).to_bits(), Ordering::Relaxed);
+            }
+        }
+        let s = Arc::new(s);
+        *self.snap_cache.lock().unwrap() = (Instant::now(), s.clone());
+        s
+    }
+
+    /// The host's track rows, re-read over JNI at most every second (the host republishes on
+    /// track changes; pickers appear within a second, poll wakes drive the refresh).
+    fn rows(&self) -> Arc<[TrackRow]> {
+        {
+            let (at, rows) = &*self.tracks_cache.lock().unwrap();
+            if at.elapsed() < Duration::from_secs(1) { return rows.clone(); }
+        }
+        let rows: Arc<[TrackRow]> = Arc::from(parse_tracks(&crate::android::exo_tracks()));
+        *self.tracks_cache.lock().unwrap() = (Instant::now(), rows.clone());
+        rows
+    }
+}
+
+impl Drop for Exo {
+    fn drop(&mut self) {
+        self.closed.store(true, Ordering::Release);
+        // Generation-fenced in the host: a newer open that already landed wins over this close.
+        crate::android::exo_close(self.generation);
+    }
+}
+
+/// Frame-rate matching on a TV: once the rate is
+/// known, pause first (anything played into the HDMI re-sync is lost), ask JaskActivity for a
+/// display mode that suits it, settle, then resume if the user still wants playback. Runs on
+/// the open thread after a successful open; gated by the same pref + `debug.jasktv.matchrate`
+/// knob `debug.jasktv.matchrate` (default off on a TV-like player).
+fn match_frame_rate(generation: i32, closed: Arc<AtomicBool>, want: Arc<AtomicBool>) {
+    let mut fps = None;
+    for _ in 0..40 {
+        if closed.load(Ordering::Acquire) { return; }
+        let s = Snapshot::parse(&crate::android::exo_snapshot(), generation);
+        let f = if s.declared_fps_milli > 0 {
+            s.declared_fps_milli as f64 / 1000.0
+        } else {
+            s.fps_milli as f64 / 1000.0
+        };
+        if f > 0.0 { fps = snap_fps(f); break; }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let Some(fps) = fps else { return };
+    if closed.load(Ordering::Acquire) { return; }
+    crate::android::exo_set_playing(generation, false);
+    let switching = crate::android::match_frame_rate(fps);
+    eprintln!("jasktv: exo match_frame_rate fps={fps:.3} switching={switching}");
+    if switching {
+        std::thread::sleep(Duration::from_millis(1500));
+    }
+    if !closed.load(Ordering::Acquire) && want.load(Ordering::Acquire) {
+        crate::android::exo_set_playing(generation, true);
+    }
+}
+
+impl Backend for Exo {
+    fn surface(&self) -> &NativeSurface { &self.surface }
+
+    fn overlay(&self) -> bool { true }
+
+    fn failed(&self) -> Option<String> {
+        if let Some(e) = self.early.lock().unwrap().clone() { return Some(e); }
+        let s = self.snap();
+        (!s.error_text.is_empty()).then(|| s.error_text.clone())
+    }
+
+    fn engine_unsupported(&self) -> bool {
+        // Media3 PlaybackException codes the host publishes when no HTTP status applies:
+        // 2003 invalid-http-content-type, 3001 parsing-container-malformed,
+        // 3002 parsing-manifest-malformed, 3003 parsing-container-unsupported,
+        // 3004 parsing-manifest-unsupported, 4001 decoder-init-failed,
+        // 4002 decoder-query-failed, 4003 decoding-failed,
+        // 4004 decoding-format-exceeds-capabilities, 4005 decoding-format-unsupported.
+        // HTTP errors keep their status here instead, so busy detection is unaffected.
+        // (4001 also covers host-build failure, published with this code by the Kotlin side.)
+        matches!(self.snap().error_code, 2003 | 3001 | 3002 | 3003 | 3004 | 4001 | 4002 | 4003 | 4004 | 4005)
+    }
+
+    fn loading(&self) -> bool {
+        let s = self.snap();
+        if !s.error_text.is_empty() || s.first_frame { return false; }
+        // Audio-only items never render a first frame: READY and playing with audio (and no
+        // video track/size) is loaded, or poll would spin to the 20 s open timeout and
+        // busy-retry a stream that has been playing all along.
+        let rows = self.rows();
+        let has_audio = rows.iter().any(|r| r.kind == 1);
+        let has_video = rows.iter().any(|r| r.kind == 0);
+        !audio_only_loaded(&s, has_audio, has_video)
+    }
+
+    fn open_timed_out(&self) -> bool {
+        self.loading() && self.opened_at.elapsed() > Duration::from_secs(20)
+    }
+
+    fn ended(&self) -> bool { self.snap().state == 4 }
+
+    fn playing(&self) -> bool { self.snap().is_playing }
+
+    fn time(&self) -> f64 {
+        let s = self.snap();
+        if s.live { s.pos_ms.max(0) as f64 / 1000.0 } else { self.start }
+    }
+
+    fn checkpoint(&self) -> f64 {
+        let at = f64::from_bits(self.checkpoint_bits.load(Ordering::Relaxed));
+        at.is_finite().then_some(at).unwrap_or(self.start)
+    }
+
+    fn duration(&self) -> f64 {
+        let s = self.snap();
+        if s.live && s.dur_ms > 0 { s.dur_ms as f64 / 1000.0 } else { 0.0 }
+    }
+
+    fn speed(&self) -> f64 {
+        let s = self.snap();
+        let v = s.speed_milli as f64 / 1000.0;
+        if v > 0.0 { v } else { 1.0 }
+    }
+
+    fn set_playing(&self, play: bool) {
+        self.want_playing.store(play, Ordering::Release);
+        crate::android::exo_set_playing(self.generation, play);
+    }
+
+    fn seek(&self, to: f64) {
+        // The checkpoint moves to the target now (like mpv's hold): the shown position is about
+        // to follow it, and a stop/error in between must resume at the target, not before it.
+        let to = clamp_seek(to);
+        self.checkpoint_bits.store(to.to_bits(), Ordering::Relaxed);
+        *self.pending_seek.lock().unwrap() = Some(((to * 1000.0) as i64, Instant::now()));
+        crate::android::exo_seek_ms(self.generation, (to * 1000.0) as i64);
+    }
+
+    fn set_speed(&self, speed: f64) {
+        if speed > 0.0 { crate::android::exo_set_speed(self.generation, speed as f32); }
+    }
+
+    fn set_fill(&self, fill: bool) {
+        crate::android::exo_set_fill(self.generation, fill);
+    }
+
+    fn volume_max(&self) -> f32 { 1.0 }
+
+    fn set_volume(&self, volume: f32) {
+        self.volume.store(volume.to_bits(), Ordering::Relaxed);
+        // ExoPlayer's ceiling is 1.0; the 0..2 boost range above it is Windows-FFmpeg-only (see module doc).
+        crate::android::exo_set_volume(self.generation, volume.clamp(0.0, 1.0));
+    }
+
+    fn tracks(&self) -> Arc<[Track]> {
+        self.rows().iter().enumerate().map(|(index, r)| {
+            // C.SELECTION_FLAG_FORCED (2) from the host's selectionFlags field.
+            let forced = r.flags & 2 != 0;
+            let label = if forced && !r.label.contains("Forced") {
+                format!("{} · Forced", r.label)
+            } else {
+                r.label.clone()
+            };
+            Track {
+                index: index as i32,
+                kind: r.kind,
+                label,
+                // Media3's SubtitleView renders text and bitmap cues itself, so subtitle
+                // tracks are selectable here (mpv sets false because it burns subs into
+                // the picture and the UI then disables the rows; exo must not) — except
+                // tracks Media3 itself reports unsupported, which the picker disables
+                // rather than letting a tap select something that can never render.
+                text_subtitle: r.kind == 2 && r.supported,
+                english: r.lang.eq_ignore_ascii_case("en") || r.lang.eq_ignore_ascii_case("eng"),
+                original: false,
+                forced,
+            }
+        }).collect()
+    }
+
+    fn audio_track(&self) -> i32 {
+        self.rows().iter().position(|r| r.kind == 1 && r.selected).map(|i| i as i32).unwrap_or(-1)
+    }
+
+    fn select_audio(&self, index: i32) {
+        if index < 0 { return; }
+        if let Some(r) = self.rows().get(index as usize).filter(|r| r.kind == 1) {
+            crate::android::exo_select_track(self.generation, 1, r.group, r.index);
+        }
+    }
+
+    fn subtitle_track(&self) -> i32 {
+        self.rows().iter().position(|r| r.kind == 2 && r.selected).map(|i| i as i32).unwrap_or(-1)
+    }
+
+    fn select_subtitle(&self, index: i32) {
+        if index < 0 {
+            crate::android::exo_select_track(self.generation, 2, -1, -1);
+            return;
+        }
+        if let Some(r) = self.rows().get(index as usize).filter(|r| r.kind == 2) {
+            crate::android::exo_select_track(self.generation, 2, r.group, r.index);
+        }
+    }
+
+    fn subtitle_at(&self, _at: f64) -> Option<String> { None }
+
+    fn badge(&self) -> Option<String> {
+        let s = self.snap();
+        if !s.live || s.video_h <= 0 { return None; }
+        // Same classification as mpv's badge (mpv.rs), including portrait: a tall frame
+        // (1080x1920) reads 4K by height, a wide one by width.
+        let res = if s.video_w >= 3200 || s.video_h >= 1800 {
+            "4K"
+        } else if s.video_h >= 1000 {
+            "FHD"
+        } else if s.video_h >= 700 {
+            "HD"
+        } else {
+            "SD"
+        };
+        let suffix = match s.hdr { 1 => " HDR", 2 => " HLG", _ => "" };
+        Some(format!("{res}{suffix}"))
+    }
+
+    fn reading(&self) -> Option<Reading> {
+        let s = self.snap();
+        if !s.live { return None; }
+        Some(Reading {
+            bytes: s.bytes_loaded,
+            read_to: s.buf_ms.max(0) as f64 / 1000.0,
+            // Declared rate first (stable; what Stream info shows via facts' fps argument):
+            // the bitrate sampler reads bytes/read_to only, so this cannot skew it.
+            fps: reading_fps(s.declared_fps_milli, s.fps_milli),
+            shown: s.rendered.max(0) as u64,
+            dropped: s.dropped.max(0) as u64,
+            ..Default::default()
+        })
+    }
+
+    fn facts(&self, fps: f64) -> Vec<(&'static str, String)> {
+        let s = self.snap();
+        if !s.live { return vec![]; }
+        let mut out = vec![("Resolution", format!("{}×{}{}", s.video_w, s.video_h,
+            if fps > 0.0 { format!(" · {} fps", (fps * 1000.0).round() / 1000.0) } else { String::new() }))];
+        if !s.video_codec.is_empty() { out.push(("Video", pretty_codec(&s.video_codec))); }
+        out.push(("Dynamic range", match s.hdr {
+            1 => "HDR10 (PQ)".to_string(),
+            2 => "HLG".to_string(),
+            _ => "SDR".to_string(),
+        }));
+        if !s.audio_codec.is_empty() { out.push(("Audio", pretty_codec(&s.audio_codec))); }
+        let bitrate = s.video_bitrate + s.audio_bitrate;
+        if bitrate > 0 { out.push(("Bitrate", format!("{:.1} Mb/s", bitrate as f64 / 1e6))); }
+        // Short enough for the phone stats grid's two-line row; no "Drawn at" row (the exo
+        // picture is not drawn into Rune at a UI size, unlike mpv's capped AHB buffers).
+        out.push(("Decoder", "ExoPlayer · MediaCodec (zero copy)".to_string()));
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Snapshot, audio_only_loaded, clamp_seek, normalize_redirect, parse_tracks, pretty_codec, reading_fps, seek_resolved, url_is_live};
+
+    #[test]
+    fn snapshot_parses_host_line_and_fences_generation() {
+        let line = "7|61000|5400000|65000|3|1|1|1|3840|2160|1|1200|3|23976|23976|1000|987654321|45000000|192000|0||av01|ac-3";
+        let s = Snapshot::parse(line, 7);
+        assert!(s.live);
+        assert_eq!(s.pos_ms, 61_000);
+        assert_eq!(s.dur_ms, 5_400_000);
+        assert_eq!(s.state, 3);
+        assert!(s.is_playing && s.first_frame);
+        assert_eq!(s.video_w, 3840);
+        assert_eq!(s.hdr, 1);
+        assert_eq!(s.bytes_loaded, 987_654_321);
+        assert_eq!(s.video_codec, "av01");
+        // Another generation's line must not leak numbers into this opener.
+        let stale = Snapshot::parse(line, 8);
+        assert!(!stale.live);
+        assert_eq!(stale.pos_ms, 0);
+        assert_eq!(stale.state, 1);
+        assert_eq!(stale.speed_milli, 1000);
+        // Empty/garbled reads as waiting, never as a live zero position.
+        let none = Snapshot::parse("", 7);
+        assert!(!none.live);
+        assert_eq!(none.error_text, "");
+    }
+
+    #[test]
+    fn tracks_parse_skips_garbled_lines() {
+        // Field 4 is supported, field 8 selectionFlags (2 = forced here); a line
+        // without field 8 (older host) parses flags as 0.
+        let text = "1|0|0|1|1|en|English\n2|0|1|0|0|en|English (SDH)|2\ngarbage\n9|0|0|0|1||x";
+        let rows = parse_tracks(text);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].kind, 1);
+        assert!(rows[0].selected);
+        assert!(rows[0].supported);
+        assert_eq!(rows[0].flags, 0);
+        assert_eq!(rows[1].kind, 2);
+        assert_eq!(rows[1].label, "English (SDH)");
+        assert!(!rows[1].supported);
+        assert_eq!(rows[1].flags & 2, 2);
+    }
+
+    #[test]
+    fn live_detected_from_media_key_in_url() {
+        assert!(url_is_live("http://127.0.0.1:9/api/direct?k=live%7C123"));
+        assert!(url_is_live("http://x/api/direct?k=live|123"));
+        assert!(!url_is_live("http://x/api/direct?k=movie%7C123"));
+        assert!(!url_is_live("http://x/api/direct"));
+    }
+
+    #[test]
+    fn seek_target_clamps_but_keeps_zero() {
+        // Seek-to-zero (restart) is a real target: it must stay 0, not read as "no seek".
+        assert_eq!(clamp_seek(0.0), 0.0);
+        assert_eq!(clamp_seek(12.5), 12.5);
+        assert_eq!(clamp_seek(-3.0), 0.0);
+        assert_eq!(clamp_seek(f64::NAN), 0.0);
+        assert_eq!(clamp_seek(f64::INFINITY), 0.0);
+    }
+
+    #[test]
+    fn pending_seek_resolves_on_landing_or_expiry() {
+        // Lands when the host position reaches the target (within jitter), incl. zero.
+        assert!(seek_resolved(0, 0, false));
+        assert!(seek_resolved(0, 500, false));
+        assert!(seek_resolved(60_000, 59_500, false));
+        // Pre-seek positions (the host reporting where playback was) do not resolve it.
+        assert!(!seek_resolved(0, 45_000, false));
+        assert!(!seek_resolved(60_000, 12_000, false));
+        // Expiry resolves regardless: a refused seek must not freeze the checkpoint forever.
+        assert!(seek_resolved(60_000, 12_000, true));
+    }
+
+    #[test]
+    fn redirect_location_normalization() {
+        let orig = "http://127.0.0.1:7000/api/direct?k=live%7C1";
+        // Absolute provider URLs keep their extension (the whole point for HLS/DASH).
+        assert_eq!(normalize_redirect(orig, Some("https://cdn.example/x.m3u8")),
+            "https://cdn.example/x.m3u8");
+        assert_eq!(normalize_redirect(orig, Some("http://cdn.example/x.mpd")),
+            "http://cdn.example/x.mpd");
+        assert_eq!(normalize_redirect(orig, Some("rtsp://cam/live")), "rtsp://cam/live");
+        // Root-relative goes against the server base (own: files).
+        let rel = normalize_redirect(orig, Some("/media/7/file.mkv"));
+        assert!(rel.ends_with("/media/7/file.mkv") && rel != orig);
+        // Missing/empty/other-scheme Locations keep the original URL.
+        assert_eq!(normalize_redirect(orig, None), orig);
+        assert_eq!(normalize_redirect(orig, Some("")), orig);
+        assert_eq!(normalize_redirect(orig, Some("ftp://x/y")), orig);
+        assert_eq!(normalize_redirect(orig, Some("relative/path")), orig);
+    }
+
+    #[test]
+    fn audio_only_ready_counts_as_loaded() {
+        let mut s = Snapshot { state: 3, is_playing: true, play_when_ready: true, audio_codec: "mp4a.40.2".into(), ..Default::default() };
+        // Rows say audio-only: loaded even though no frame ever renders.
+        assert!(audio_only_loaded(&s, true, false));
+        // Rows not published yet: READY + playing + no video size + audio codec suffices.
+        assert!(audio_only_loaded(&s, false, false));
+        // A video track exists: still waiting for its first frame.
+        assert!(!audio_only_loaded(&s, true, true));
+        // Buffering is not loaded, and neither is paused-at-open audio (mpv spins there too).
+        s.state = 2;
+        assert!(!audio_only_loaded(&s, true, false));
+        s.state = 3;
+        s.is_playing = false;
+        s.play_when_ready = false;
+        assert!(!audio_only_loaded(&s, true, false));
+        // No audio codec known yet and no rows: cannot tell, keep loading.
+        s.is_playing = true;
+        s.audio_codec.clear();
+        assert!(!audio_only_loaded(&s, false, false));
+    }
+
+    #[test]
+    fn reading_fps_prefers_declared() {
+        assert_eq!(reading_fps(23_976, 24_000), 23.976);
+        assert_eq!(reading_fps(0, 59_940), 59.94);
+        assert_eq!(reading_fps(-1, 25_000), 25.0);
+    }
+
+    #[test]
+    fn codec_names_read_pretty() {
+        assert_eq!(pretty_codec("hvc1.1.6.L93.B0"), "HEVC");
+        assert_eq!(pretty_codec("video/hevc"), "HEVC");
+        assert_eq!(pretty_codec("avc1.640028"), "H.264");
+        assert_eq!(pretty_codec("av01.0.05M.08"), "AV1");
+        assert_eq!(pretty_codec("mp4a.40.2"), "AAC");
+        assert_eq!(pretty_codec("audio/mp4a-latm"), "AAC");
+        assert_eq!(pretty_codec("ec-3"), "E-AC-3");
+        assert_eq!(pretty_codec("ac-3"), "AC-3");
+        assert_eq!(pretty_codec("opus"), "Opus");
+        assert_eq!(pretty_codec("vp09.00.10.08"), "VP09.00.10.08");
+    }
+}

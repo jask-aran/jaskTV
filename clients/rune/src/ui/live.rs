@@ -8,7 +8,21 @@ const DAY: i64 = 1440 * MIN;
 const ROW: f32 = 72.0;
 const TILE: f32 = 210.0;
 const SCALE: f32 = 5.0; // points per minute
+
+/// Live-guide geometry in native points: the TV tokens (61pt rows, 179pt station
+/// tiles, 4.25pt/min) on TV, the desktop values elsewhere. The 4.25pt/min scale
+/// keeps programme widths in the same proportion as the former preview.
+fn row_h() -> f32 { if on_tv() { tv_metrics::LIVE_ROW_H } else { ROW } }
+fn tile_w() -> f32 { if on_tv() { tv_metrics::LIVE_TILE_W } else { TILE } }
+fn live_scale() -> f32 { if on_tv() { tv_metrics::LIVE_SCALE } else { SCALE } }
 const GRID: &str = "live-grid";
+
+/// Live owns its own scroll viewports (no shared `"page"` wrapper in `browse`), so report
+/// their vertical offset for the desktop header title fade. TV and phone keep their
+/// existing Live scroll/header behaviour unchanged.
+fn report_desktop_header_scroll(s: &mut State, y: f32) {
+    if !on_tv() && !phone_layout() { s.set_tv_scroll(y); }
+}
 
 #[derive(Deserialize)]
 struct Channel {
@@ -40,6 +54,8 @@ struct Window {
     preferred_regions: Vec<String>,
     #[serde(default)]
     guide_loading: bool,
+    #[serde(default)]
+    cached: bool,
 }
 
 #[derive(Default, Clone, PartialEq)]
@@ -141,10 +157,10 @@ fn day(n: i64) -> &'static str {
 }
 
 fn px(t: i64) -> f32 {
-    (t as f64 / MIN as f64) as f32 * SCALE
+    (t as f64 / MIN as f64) as f32 * live_scale()
 }
 fn millis(x: f32) -> i64 {
-    (x / SCALE * MIN as f32) as i64
+    (x / live_scale() * MIN as f32) as i64
 }
 
 const SPORT_WORDS: [&str; 18] = [
@@ -258,15 +274,6 @@ fn is_event(title: &str) -> bool {
 }
 
 impl Guide {
-    /// The Sports destination: the guide filtered to sport channels and events. Filtering here
-    /// (not just on the next fetch) is what makes the destination show sports at once, with the
-    /// version bump the virtual rows need to re-render.
-    pub(crate) fn show_sports(&mut self) {
-        self.group = Group::Sports;
-        self.in_guide = true;
-        self.filter();
-    }
-
     fn set_groups(&mut self, names: std::collections::BTreeSet<String>) {
         self.groups = vec![Group::All, Group::MyTv, Group::Favourites, Group::Sports];
         self.groups.extend(Genre::ALL.into_iter().filter(|g| *g != Genre::Sports).map(Group::Genre));
@@ -366,6 +373,8 @@ impl Guide {
         self.refresh_search();
     }
 
+    pub(crate) fn search_is_empty(&self) -> bool { self.search.is_empty() }
+
     fn refresh_search(&mut self) {
         let query = self.search.trim().to_lowercase();
         self.search_rows.clear();
@@ -381,7 +390,7 @@ impl Guide {
                 if !self.shown(i) {
                     return None;
                 }
-                // On the Sports destination the search box drives this same list, so it stays
+                // In the Sports & events group the search box drives this same list, so it stays
                 // within sport (named PPV/event slots included) instead of matching everything.
                 if self.group == Group::Sports && !is_sport(channel) && !channel.event_slot {
                     return None;
@@ -425,11 +434,44 @@ impl Guide {
     }
 }
 
+fn apply_window(g: &mut Guide, clock: f64, mut data: Window, tx: &mut Tx) {
+    g.loaded = true;
+    if data.cached {
+        // The saved first view paints immediately; fetch the live window right after.
+        g.refresh = clock + 0.5;
+        tx.wake_after(Duration::from_millis(500));
+    }
+    for channel in &mut data.channels {
+        channel.genre = Genre::classify(channel);
+        channel.event_slot = classify_named_slot(channel);
+        channel.region = region_code(channel);
+    }
+    g.error = None;
+    if !data.cached && !data.channels.is_empty() && !data.guide_loading {
+        g.refresh = clock + 60.0;
+    }
+    let names = data
+        .channels
+        .iter()
+        .map(|c| c.category.clone())
+        .collect::<std::collections::BTreeSet<_>>();
+    g.data = data;
+    g.set_groups(names);
+    g.filter();
+    tx.instant();
+}
+
 impl State {
     pub(crate) fn poll_live(&mut self, tx: &mut Tx) -> bool {
-        let hidden = if self.prefs.hidden_unlocked { Vec::new() } else { self.prefs.hidden.clone() };
-        if self.live.hidden != hidden {
-            self.live.hidden = hidden;
+        // Compare before cloning: poll runs on every wake/input on this page, and the
+        // hidden-category list clone per poll was pure allocation when unchanged.
+        let hidden_changed = if self.prefs.hidden_unlocked {
+            !self.live.hidden.is_empty()
+        } else {
+            self.live.hidden != self.prefs.hidden
+        };
+        if hidden_changed {
+            self.live.hidden = if self.prefs.hidden_unlocked { Vec::new() } else { self.prefs.hidden.clone() };
             let names = self.live.data.channels.iter().map(|c| c.category.clone()).collect();
             self.live.set_groups(names);
             self.live.filter();
@@ -449,6 +491,15 @@ impl State {
         if !g.pending && !g.saving && (self.clock >= g.refresh || (outside && g.error.is_none())) {
             g.pending = true;
             let from = left - 60 * MIN;
+            let from_text = from.to_string();
+            let key = jasktv_core::view_key(&["live"], &[("from", &from_text)]);
+            if !g.loaded {
+                if let Some(mut data) = crate::net::cached_view(&key).and_then(|t| serde_json::from_str::<Window>(&t).ok()) {
+                    data.cached = true;
+                    let clock = self.clock;
+                    apply_window(g, clock, data, tx);
+                }
+            }
             net::get(
                 &self.handle,
                 &format!("/api/live?from={from}"),
@@ -460,29 +511,17 @@ impl State {
                     g.pending = false;
                     g.refresh = s.clock + 10.0;
                     match result {
-                        Ok(mut data) => {
-                            g.loaded = true;
-                            for channel in &mut data.channels {
-                                channel.genre = Genre::classify(channel);
-                                channel.event_slot = classify_named_slot(channel);
-                                channel.region = region_code(channel);
+                        Ok(data) => apply_window(g, s.clock, data, tx),
+                        Err(_) => {
+                            if g.loaded {
+                                // Keep the last good window visible; retry quietly instead of flashing an error.
+                                g.refresh = s.clock + 10.0;
+                            } else {
+                                g.error = Some("Couldn’t refresh the guide. Retrying…");
                             }
-                            g.error = None;
-                            if !data.channels.is_empty() && !data.guide_loading {
-                                g.refresh = s.clock + 60.0;
-                            }
-                            let names = data
-                                .channels
-                                .iter()
-                                .map(|c| c.category.clone())
-                                .collect::<std::collections::BTreeSet<_>>();
-                            g.data = data;
-                            g.set_groups(names);
-                            g.filter();
+                            tx.instant();
                         }
-                        Err(_) => g.error = Some("Couldn’t refresh the guide. Retrying…"),
                     }
-                    tx.instant();
                 },
             );
         }
@@ -556,14 +595,21 @@ impl State {
 }
 
 fn chip(title: &str) -> El {
-    el().h(36.0)
-        .radius(18.0)
-        .px(14.0)
+    // TV only: a 41pt target (the native chip token) with a larger label. Desktop/phone
+    // keep the exact 36pt/14pt chip.
+    let tv = super::on_tv();
+    el().h(if tv { tv_metrics::CHIP_H } else { 36.0 })
+        .radius(if tv { 20.0 } else { 18.0 })
+        .px(if tv { tv_metrics::CHIP_PX } else { 14.0 })
         .center()
         .fill(white(0.10))
         .hover_fill(white(0.19))
         .cursor(Cursor::Pointer)
-        .child(label(title, 14.0, 600.0, Color::WHITE).truncate())
+        // Inner ring on TV (wash-only off TV): the call sites add `.tv()` for the
+        // focusable/press treatment, then `.tv_inner_ring()` to keep the ring
+        // inside the chip rather than spilling into the 8pt row gaps/wrap lines.
+        .focusable(true).press_on_return().focus_fill(white(0.16)).tv_inner_ring()
+        .child(label(title, if tv { tv_metrics::CHIP_LABEL } else { 14.0 }, 600.0, Color::WHITE).truncate())
 }
 
 fn select_group(s: &mut State, i: usize, tx: &mut Tx) {
@@ -578,13 +624,21 @@ fn select_group(s: &mut State, i: usize, tx: &mut Tx) {
 fn picker(g: &Guide, h: f32, width: f32) -> El {
     let group = g.picker == Some(Picker::Group);
     let count = if group { g.groups.len() } else { 4 };
+    // TV only: 41pt rows (the native chip token) with a larger label, and the panel drops
+    // a little further (below the taller controls/header) with its height capped from
+    // that top, so the modal picker stays on the 540pt-tall logical viewport.
+    // Desktop/phone keep the 38pt rows and offsets.
+    let tv = super::on_tv();
+    let row_h = if tv { tv_metrics::CHIP_H } else { 38.0 };
+    let top_y = if group { 44.0 } else if tv { 88.0 } else { 90.0 };
+    let max_h = if tv { (h - top_y - 14.0).max(row_h + 14.0) } else { (h - 108.0).max(row_h + 16.0) };
     let list = col()
         .key("guide-choices")
         .w_full()
         .growth(GrowthSpec::default())
         .virtual_rows(
             count,
-            38.0,
+            row_h,
             move |_: &State, i| Cow::Owned(format!("choice-{group}-{i}")),
             move |s: &State, i| {
                 let name = if group {
@@ -592,15 +646,28 @@ fn picker(g: &Guide, h: f32, width: f32) -> El {
                 } else {
                     day(i as i64)
                 };
-                el().w_full()
-                    .h(38.0)
-                    .px(10.0)
-                    .radius(8.0)
+                // The active group, or the day the guide is currently scrolled to (the same day
+                // offset `guide_page` computes for its day chip), stays marked with a fill and a
+                // check while focus moves elsewhere in the list. Focus itself is the soft wash
+                // plus an inner ring (`.tv().tv_inner_ring()` below): the rows are flush-stacked
+                // (pitch = row height, no gap), so an outside ring would spill over its neighbours.
+                let selected = if group {
+                    s.live.groups.get(i) == Some(&s.live.group)
+                } else {
+                    let current = (s.live.left() - s.live.now.div_euclid(MIN) * MIN + local(s.live.now) * MIN).div_euclid(DAY).max(0);
+                    i as i64 == current
+                };
+                let shown = if selected { format!("{name}  ✓") } else { name.to_owned() };
+                let mut choice = el().w_full()
+                    .h(row_h)
+                    .px(if tv { 12.0 } else { 10.0 })
+                    .radius(if tv { 8.5 } else { 8.0 })
                     .justify_center()
+                    .fill(if selected { white(0.18) } else { Color::TRANSPARENT })
                     .hover_fill(white(0.12))
                     .cursor(Cursor::Pointer)
-                    .child(label(name, 14.0, 500.0, Color::WHITE).truncate())
-                    .tv()
+                    .child(label(shown, if tv { tv_metrics::CHIP_LABEL } else { 14.0 }, 500.0, Color::WHITE).truncate())
+                    .tv().tv_inner_ring()
                     .on_press(move |s: &mut State, tx: &mut Tx| {
                         if group {
                             select_group(s, i, tx);
@@ -608,32 +675,45 @@ fn picker(g: &Guide, h: f32, width: f32) -> El {
                             s.live.close_picker();
                             tx.scroll_to_x(GRID, px(i as i64 * DAY));
                         }
-                    })
+                    });
+                // Opening the picker lands on the current group/day.
+                if selected { choice = choice.autofocus(); }
+                choice
             },
         );
     el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .child(el().w_full().h_full().on_press(|s: &mut State| {
             s.live.close_picker();
         }))
-        .child(
-            col()
+        .child({
+            let panel = col()
                 .key(if group { "live-groups" } else { "live-days" })
-                .absolute(0.0, if group { 44.0 } else { 90.0 })
+                .absolute(0.0, top_y)
                 .w((if group { 330.0f32 } else { 180.0 }).min(width))
-                .h((count as f32 * 38.0 + 16.0).min(h - 108.0))
+                .h((count as f32 * row_h + 16.0).min(max_h))
                 .px(8.0)
                 .py(8.0)
-                .fill(c(0x29292B))
-                .border(1.0, white(0.18))
-                .radius(15.0)
+                .radius(15.0);
+            // TV keeps its established opaque dark popover; phone/desktop use the shared
+            // frosted glass so the picker matches menus and sheets.
+            let panel = if tv {
+                panel.fill(c(0x29292B)).border(1.0, white(0.18))
+            } else {
+                crate::components::glass_menu(panel, 24.0, 0.45)
+            };
+            // A modal popover, like the dropdown menus: focus traps inside, Escape/outside
+            // press closes it (the full-screen press layer behind it keeps the mouse path).
+            panel
+                .modal(true, |s: &mut State| { s.live.close_picker(); })
+                .directional_focus()
                 .scroll(ScrollSpec::default())
-                .child(list),
-        )
+                .child(list)
+        })
 }
 
 fn station_row(s: &State, i: usize, width: f32) -> El {
     let g = &s.live;
-    let Some(ch) = g.station(i) else { return el().h(ROW) };
+    let Some(ch) = g.station(i) else { return el().h(row_h()) };
     let schedule = ch.schedule.and_then(|id| g.data.schedules.get(id));
     let mut details = ch.name.clone();
     if let Some(list) = schedule {
@@ -642,27 +722,32 @@ fn station_row(s: &State, i: usize, width: f32) -> El {
             details.push_str(&format!("\n{when}  {title}  ·  until {}", time(*stop)));
         }
     }
+    // TV only: the favourite star widens to a 37pt target; the station button beside it (its
+    // sibling in the tile, never a parent) narrows by the same 9pt so the tile still fits tile_w().
+    let star_w = if super::on_tv() { 37.0 } else { 34.0 };
     let mut station = row()
-        .w(TILE - 40.0)
-        .h(ROW - 6.0)
+        .w(tile_w() - 6.0 - star_w)
+        .h(row_h() - 6.0)
         .items_center()
-        .gap(8.0)
-        .pl(10.0)
+        .gap(if super::on_tv() { 7.0 } else { 8.0 })
+        .pl(if super::on_tv() { 9.0 } else { 10.0 })
         .cursor(Cursor::Pointer)
         .help(details)
-        .tv().on_press(move |s: &mut State| s.tune(i));
+        // Inner ring: the station button sits flush inside the tile, beside the
+        // star with no gap, so an outside ring would spill over both.
+        .tv().tv_inner_ring().on_press(move |s: &mut State| s.tune(i));
     if let Some(img) = ch.logo.as_ref().and_then(|url| s.images.get(&s.handle, url)) {
-        station = station.child(el().size(38.0, 38.0).pixels_fit(img.pixels(), SurfaceFit::Fit));
+        station = station.child(el().size(if super::on_tv() { 32.0 } else { 38.0 }, if super::on_tv() { 32.0 } else { 38.0 }).pixels_fit(img.pixels(), SurfaceFit::Fit));
     }
     let station = station.child(
-        label(&ch.name, 13.0, 600.0, Color::WHITE)
+        label(&ch.name, if super::on_tv() { tv_metrics::CONTROL_LABEL_SM } else { 13.0 }, 600.0, Color::WHITE)
             .wrap()
             .max_lines(2)
             .grow(1.0)
             .shrink(),
     );
     let star = el()
-        .size(34.0, ROW - 6.0)
+        .size(star_w, row_h() - 6.0)
         .center()
         .cursor(Cursor::Pointer)
         .help("Toggle favourite")
@@ -672,17 +757,18 @@ fn station_row(s: &State, i: usize, width: f32) -> El {
             500.0,
             white(if ch.favourite { 1.0 } else { 0.55 }),
         ))
-        .tv().on_press(move |s: &mut State| s.favourite(i));
+        // Inner ring: flush beside the station button inside the tile (see above).
+        .tv().tv_inner_ring().on_press(move |s: &mut State| s.favourite(i));
     let tile = row()
-        .size(TILE - 6.0, ROW - 6.0)
-        .radius(11.0)
+        .size(tile_w() - 6.0, row_h() - 6.0)
+        .radius(if super::on_tv() { 9.0 } else { 11.0 })
         .fill(white(0.09))
         .hover_fill(white(0.16))
         .child(station)
         .child(star);
     let left = g.left();
-    let end = left + millis(width - TILE);
-    let mut line = el().size(width - TILE, ROW).clip_rounded(0.0);
+    let end = left + millis(width - tile_w());
+    let mut line = el().size(width - tile_w(), row_h()).clip_rounded(0.0);
     let mut filled = false;
     if let Some(list) = schedule {
         for (start, stop, title) in list {
@@ -706,8 +792,8 @@ fn station_row(s: &State, i: usize, width: f32) -> El {
             };
             let mut block = col()
                 .absolute(x, 0.0)
-                .size((w - 5.0).max(1.0), ROW - 6.0)
-                .radius(10.0)
+                .size((w - 5.0).max(1.0), row_h() - 6.0)
+                .radius(if super::on_tv() { 8.5 } else { 10.0 })
                 .fill(white(if current { 0.17 } else { 0.075 }))
                 .help(&format!("{title} · {info}"));
             if w > 26.0 {
@@ -715,15 +801,18 @@ fn station_row(s: &State, i: usize, width: f32) -> El {
                     .px(10.0)
                     .justify_center()
                     .gap(4.0)
-                    .child(label(title, 14.0, 600.0, Color::WHITE).truncate())
-                    .child(label(info, 12.0, 400.0, white(0.68)).truncate());
+                    .child(label(title, if super::on_tv() { tv_metrics::BODY } else { 14.0 }, 600.0, Color::WHITE).truncate())
+                    .child(label(info, if super::on_tv() { tv_metrics::CAPTION } else { 12.0 }, 400.0, white(0.68)).truncate());
             }
             if current {
+                // Inner ring: the block sits flush at the line's top (y = 0) inside its
+                // clip, so an outside ring's top segment would be clipped away. Ring-only:
+                // focusability and the tune press are exactly as before.
                 block = block
                     .cursor(Cursor::Pointer)
                     .hover_fill(white(0.26))
                     .border(1.0, white(0.33))
-                    .tv().on_press(move |s: &mut State| s.tune(i));
+                    .tv().tv_inner_ring().on_press(move |s: &mut State| s.tune(i));
             }
             line = line.child(block);
         }
@@ -737,49 +826,68 @@ fn station_row(s: &State, i: usize, width: f32) -> El {
         line = line.child(
             row()
                 .w_full()
-                .h(ROW - 6.0)
-                .radius(10.0)
+                .h(row_h() - 6.0)
+                .radius(if super::on_tv() { 8.5 } else { 10.0 })
                 .fill(white(0.045))
                 .hover_fill(white(0.12))
                 .items_center()
-                .px(14.0)
-                .gap(12.0)
+                .px(if super::on_tv() { 12.0 } else { 14.0 })
+                .gap(if super::on_tv() { 10.0 } else { 12.0 })
                 .cursor(Cursor::Pointer)
                 .help("Watch live")
-                .tv().on_press(move |s: &mut State| s.tune(i))
-                .child(label(&ch.name, 14.0, 500.0, white(0.85)).truncate().shrink())
-                .child(label(status, 12.0, 400.0, white(0.5))),
+                // Inner ring: flush at the line's top inside its clip (see the block above).
+                .tv().tv_inner_ring().on_press(move |s: &mut State| s.tune(i))
+                .child(label(&ch.name, if super::on_tv() { tv_metrics::BODY } else { 14.0 }, 500.0, white(0.85)).truncate().shrink())
+                .child(label(status, if super::on_tv() { tv_metrics::CAPTION } else { 12.0 }, 400.0, white(0.5))),
         );
     }
-    row().h(ROW).pl(g.x.max(0.0)).gap(6.0).child(tile).child(line)
+    row().h(row_h()).pl(g.x.max(0.0)).gap(if super::on_tv() { 5.0 } else { 6.0 }).child(tile).child(line)
 }
 
 fn guide_page(s: &State, w: f32, h: f32) -> El {
     let g = &s.live;
-    let width = (w - page_start() - 44.0).max(300.0);
-    let height = (h - super::header() - 26.0).max(230.0);
-    let span = millis(width - TILE);
+    // TV only: the root sits at page_start() + 19, so take an extra 12pt off the width to keep
+    // the guide's right edge inside the TV safe inset instead of 19pt from the edge (native
+    // tokens: was 22 + 14pt of the 36pt inset at the preview scale).
+    // Desktop/phone keep the exact width. The controls/header rows grow to fit the 41pt TV
+    // chips; the grid height and now-line below derive from these, so all three move together.
+    let tv = super::on_tv();
+    let width = (w - page_start() - if tv { 49.0 } else { 44.0 }).max(300.0);
+    let controls_h = if tv { tv_metrics::CHIP_H } else { 42.0 };
+    let header_h = if tv { tv_metrics::CHIP_H } else { 46.0 };
+    // Keep the grid clear of the phone's bottom tab pill (`foot` is 0 on desktop/TV): the root is
+    // pinned below the header, so its height must stop above the bottom bar as well.
+    let height = (h - super::page_header() - super::foot() - 26.0).max(160.0);
+    let span = millis(width - tile_w());
     let left = g.left();
+    // On a portrait phone the fixed chips (back, group, count, ‹/Now/›) total ~500pt and pushed
+    // Now/› off-screen. Narrow layouts scroll the row horizontally instead (the Library chips
+    // pattern, with end padding); wide/TV keep the spacer-pinned row exactly as before.
+    let narrow_controls = !tv && width < 620.0;
     let mut controls = row()
         .w_full()
-        .h(42.0)
+        .h(controls_h)
         .gap(8.0)
-        .items_center()
+        .items_center();
+    if narrow_controls { controls = controls.scroll_x().pr(16.0); }
+    controls = controls
         .child(
             chip("‹  Live TV")
-                .tv()
+                .tv().tv_inner_ring()
                 .on_press(|s: &mut State, tx: &mut Tx| {
-                    if s.dest == crate::Dest::Sports { s.select(crate::Dest::Live, tx); return; }
                     tx.instant();
                     s.live.in_guide = false;
                     s.live.close_picker();
                     tx.scroll_to_y("page", 0.0);
+                    // Route key swaps Live-guide -> Live-home and this chip unmounts: land
+                    // on the Live tab (nav-3, Dest::ALL index 3) instead of nav-0.
+                    if on_tv() { tx.focus_when_shown("nav-3", true); }
                 }),
         )
         .child(
             chip(&format!("{}  ▾", g.group.title()))
                 .max_w(218.0)
-                .tv()
+                .tv().tv_inner_ring()
                 .on_press(|s: &mut State| s.live.picker = Some(Picker::Group)),
         )
         .child(
@@ -791,13 +899,13 @@ fn guide_page(s: &State, w: f32, h: f32) -> El {
             )
             .shrink()
             .truncate(),
-        )
-        .child(el().grow(1.0));
+        );
+    if !narrow_controls { controls = controls.child(el().grow(1.0)); }
     if width >= 780.0 {
         controls = controls.child(label("Guide", 14.0, 600.0, white(0.8)).pr(10.0));
     }
     for (name, delta) in [("‹", -span), ("Now", 0), ("›", span)] {
-        controls = controls.child(chip(name).tv().on_press(move |s: &mut State, tx: &mut Tx| {
+        controls = controls.child(chip(name).tv().tv_inner_ring().on_press(move |s: &mut State, tx: &mut Tx| {
             let x = if delta == 0 {
                 px((now() - s.live.origin).div_euclid(30 * MIN) * 30 * MIN)
             } else {
@@ -806,33 +914,42 @@ fn guide_page(s: &State, w: f32, h: f32) -> El {
             tx.scroll_to_x(GRID, x.max(0.0));
         }));
     }
-    let mut ruler = el().size(width - TILE, 46.0).clip_rounded(0.0);
+    // TV only: scope the controls row so Left/Right stay in it and Down enters the guide below.
+    if tv { controls = controls.directional_focus(); }
+    let ruler_w = width - tile_w();
+    // clip_x (not clip_rounded): labels may extend past the right edge while paging
+    // forward, and the horizontal clip marks that subtree as intentionally clipped, so
+    // the overflow inspector exempts it. Partial ticks paint the same (clipped at the
+    // edge); vertical glyph bounds inherit the enclosing clip, as before.
+    let mut ruler = el().size(ruler_w, if tv { 39.0 } else { 46.0 }).clip_x();
     let first = left - left.rem_euclid(30 * MIN);
     for n in 0..=(span / (30 * MIN) + 1) {
         let t = first + n * 30 * MIN;
-        ruler = ruler.child(label(time(t), 13.0, 500.0, white(0.74)).absolute(px(t - left), 14.0));
+        let x = px(t - left);
+        if x >= ruler_w { break; }
+        ruler = ruler.child(label(time(t), if tv { 11.0 } else { 13.0 }, 500.0, white(0.74)).absolute(x, if tv { 12.0 } else { 14.0 }));
     }
     let days = (left - g.now.div_euclid(MIN) * MIN + local(g.now) * MIN)
         .div_euclid(DAY)
         .max(0);
     let header = row()
-        .h(46.0)
+        .h(header_h)
         .items_center()
         .child(
-            el().w(TILE).child(
+            el().w(tile_w()).child(
                 chip(&format!("{}  ▾", day(days)))
-                    .tv()
+                    .tv().tv_inner_ring()
                     .on_press(|s: &mut State| s.live.picker = Some(Picker::Day)),
             ),
         )
         .child(ruler);
     let mut root = col()
-        .absolute(page_start() + 22.0, super::header() + 8.0)
+        .absolute(page_start() + if tv { 19.0 } else { 22.0 }, super::page_header() + 8.0)
         .size(width, height)
         .child(controls)
         .child(header);
     if let Some(e) = g.error {
-        root = root.child(label(e, 13.0, 500.0, white(0.8)).h(24.0));
+        root = root.child(label(e, if tv { 11.0 } else { 13.0 }, 500.0, white(0.8)).h(if tv { 20.0 } else { 24.0 }).max_w(width).truncate());
     }
     if g.rows.is_empty() {
         root = root.child(message(if g.pending {
@@ -851,33 +968,38 @@ fn guide_page(s: &State, w: f32, h: f32) -> El {
             .growth(GrowthSpec::default())
             .virtual_rows(
                 g.rows.len(),
-                ROW,
+                row_h(),
                 |s: &State, i| {
                     Cow::Owned(s.live.station(i).map(|c| c.key.clone()).unwrap_or_default())
                 },
                 move |s: &State, i| station_row(s, i, width),
             )
             .virtual_rows_version(g.version);
-        root = root.child(
-            col()
-                .key(GRID)
-                .w_full()
-                .h(height - 88.0 - if g.error.is_some() { 24.0 } else { 0.0 })
-                .scroll_xy()
-                .on_scroll_offset_state(|s: &mut State, pos, tx| {
-                    if s.live.x == pos.offset[0] {
-                        tx.live_only();
-                    } else {
-                        s.live.x = pos.offset[0];
-                        tx.instant();
-                    }
-                })
-                .child(rows),
-        );
+        let mut grid_area = col()
+            .key(GRID)
+            .w_full()
+            .h(height - controls_h - header_h - if g.error.is_some() { 24.0 } else { 0.0 })
+            .scroll_xy()
+            .on_scroll_offset_state(|s: &mut State, pos, tx| {
+                report_desktop_header_scroll(s, pos.offset[1]);
+                if s.live.x == pos.offset[0] {
+                    tx.live_only();
+                } else {
+                    s.live.x = pos.offset[0];
+                    tx.instant();
+                }
+            })
+            .child(rows);
+        // TV only: scope the whole channels viewport (the `guide-rows` virtual rows inside it
+        // are untouched) so Up/Down travel channel rows and Left/Right stay among that row's
+        // station/block stops, falling out at the grid edge. Horizontal scrolling and pointer
+        // behaviour are unchanged; station and star stay sibling stops in each tile.
+        if tv { grid_area = grid_area.directional_focus(); }
+        root = root.child(grid_area);
         let x = px(g.now - left);
-        if x >= 0.0 && x < width - TILE {
+        if x >= 0.0 && x < width - tile_w() {
             root = root.child(
-                el().pin(Some(TILE + x), Some(84.0), None, Some(0.0))
+                el().pin(Some(tile_w() + x), Some(controls_h + header_h - 4.0), None, Some(0.0))
                     .w(2.0)
                     .fill(white(0.78)),
             );
@@ -896,13 +1018,17 @@ pub(super) fn page(s: &State, w: f32, h: f32) -> El {
 
 fn search_page(s: &State, w: f32) -> El {
     let g = &s.live;
-    let inset = page_start() + 16.0;
+    let inset = page_start() + content_inset();
     let mut page = col()
         .key("page")
         .w_full()
         .h_full()
         .scroll(ScrollSpec::default())
-        .pt(super::header() + 8.0)
+        .on_scroll_offset_state(|s: &mut State, pos, tx| {
+            tx.live_only();
+            report_desktop_header_scroll(s, pos.offset[1]);
+        })
+        .pt(super::page_header() + 8.0)
         .pb(48.0)
         .gap(12.0)
         .child(
@@ -925,6 +1051,8 @@ fn search_page(s: &State, w: f32) -> El {
                 400.0,
                 c(DIM),
             )
+            .wrap()
+            .max_w((w - inset - 16.0).max(120.0))
             .pl(inset),
         );
     }
@@ -1014,31 +1142,88 @@ fn progress(g: &Guide, p: &(i64, i64, String), w: f32) -> El {
     el().w(w).h(3.0).radius(1.5).fill(white(0.2)).child(el().h_full().w(w * f).radius(1.5).fill(Color::WHITE))
 }
 
+/// Growth slot for the Live home cards, the media-card model from ui.rs (`media_card`): constant
+/// vertical padding reserves the scaled card's top/bottom margin so growth never clips and focusing
+/// never moves anything vertically; off TV, horizontal padding only while the card is focused
+/// (hover growth stays paint-only — a hover pad moves the hit rect out from under a stationary
+/// pointer and oscillates; see `card_grow_pads` in ui.rs), so neighbours in a scroll strip slide
+/// aside instead of the grown card overlapping or clipping.
+/// `horizontal` is off for the full-width hero (no horizontal neighbours to push, and its growth
+/// paints into the page margins instead of widening a full-width card past the viewport edge).
+/// On TV the slot is focus-independent like the media-card TV slots: no horizontal pad ever (the
+/// paint scale grows into the strip gap instead, and the strip's end padding reserves the
+/// overhang), so a focus/hover change neither rebuilds nor reflows the Live page — off TV the
+/// dynamic pad and its layout animation stay exactly as before.
+fn growth_slot(s: &State, key: &str, w: f32, h: f32, horizontal: bool, card: El) -> El {
+    // Shared card curve (ui.rs): 60ms on TV — settles within the ≥60ms key-repeat
+    // step, so held arrows never leave the previous card still growing — and the
+    // original 80ms off TV, where this slot's pad animation is unchanged. The
+    // layout spring below stays 80ms everywhere, as in the ui.rs slots.
+    let grow_curve = card_grow_curve();
+    let extra = (card_grow(s) - 1.0).max(0.0);
+    let pad_y = h * extra * 0.5 + 1.0;
+    let pad_x = if horizontal && !on_tv() && card_grow_focused(s, key) { w * extra * 0.5 } else { 0.0 };
+    let slot = el().key(format!("{key}-slot")).w(w + 2.0 * pad_x)
+        .pl(pad_x).pr(pad_x).pt(pad_y).pb(pad_y)
+        .motion(rune::Spring::new(0.08, 0.0)).frame_motion(grow_curve);
+    let slot = if on_tv() { slot } else { slot.animate_layout() };
+    slot.child(card)
+}
+
+/// Largest centre-scale growth for the full-width hero whose grown paint *plus* the
+/// outside focus ring (`TV_FOCUS_RING_GAP + TV_FOCUS_RING_W` past the paint edge, the
+/// `.tv()` ring) stays inside the tighter of the hero's left/right clearances to the
+/// window edge: overhang per side is `(scale - 1) * card_w / 2`, so the cap leaves
+/// exactly `min(left, right)` for overhang + ring. Degenerate geometry (no room past
+/// the ring itself, or an empty card) caps at no growth rather than below 1.
+fn hero_grow_cap(card_w: f32, left: f32, right: f32) -> f32 {
+    let ring = TV_FOCUS_RING_GAP + TV_FOCUS_RING_W;
+    let clear = left.min(right) - ring;
+    if card_w <= 0.0 || clear <= 0.0 {
+        return 1.0;
+    }
+    1.0 + 2.0 * clear / card_w
+}
+
 /// The large card for the first live event (or a favourite channel when no game is on).
-fn hero_card(s: &State, spot: &Spot, w: f32) -> El {
+/// `left`/`right` are the hero box's clearances to the window edges (the caller passes
+/// its inset and the remaining right margin), for the TV growth cap below.
+fn hero_card(s: &State, spot: &Spot, w: f32, left: f32, right: f32) -> El {
     let g = &s.live;
     let ch = &g.data.channels[spot.ci];
-    let h = (w * 0.42).clamp(170.0, 360.0);
     let big = w >= 560.0;
+    // The bottom-pinned column (badge, up to two title lines, facts, progress, Watch pill) needs
+    // ~200pt on a phone even with tighter gaps, so the old 170pt floor clipped wrapped titles at
+    // phone width. The 212pt floor fits the capped two-line compact column (see gaps/bottom below)
+    // at any phone width; wide/TV widths keep the 0.42 aspect up to 360pt, where it all fits easily.
+    let h = (w * 0.42).clamp(212.0, 360.0);
     let ci = spot.ci;
     let mut facts = format!("{}  ·  {}", ch.name, when(g, &spot.prog));
     if spot.more > 0 {
         facts.push_str(&format!("  ·  +{} channel{}", spot.more, if spot.more == 1 { "" } else { "s" }));
     }
-    let text = col().gap(8.0).max_w(w - 48.0 - if big { 150.0 } else { 0.0 })
+    let grow = card_grow_curve();
+    // TV only: cap the paint growth so the grown edge plus its outside focus ring
+    // clears the window edge (at the TV geometry the uncapped 8% default already
+    // paints ~36pt/side past a 16pt right margin, clipping the ring). Off TV the
+    // requested growth is unchanged. The slot's vertical pad still reserves the
+    // requested growth, so layout does not move either way.
+    let grow_scale = if on_tv() { card_grow(s).min(hero_grow_cap(w, left, right)) } else { card_grow(s) };
+    let text = col().gap(if big { 8.0 } else { 6.0 }).max_w(w - 48.0 - if big { 150.0 } else { 0.0 })
         .child(row().h(22.0).px(8.0).radius(5.0).items_center().fill(c(0xD3242C)).child(label("LIVE", 12.0, 800.0, Color::WHITE)))
         .child(label(spot.prog.2.clone(), if big { 30.0 } else { 22.0 }, 800.0, Color::WHITE).wrap().max_lines(2))
         .child(label(facts, 13.0, 500.0, white(0.82)).truncate())
         .child(progress(g, &spot.prog, 160.0))
-        .child(row().pt(6.0).child(super::pill("Watch", &icons::PLAY, true)));
+        .child(row().pt(if big { 6.0 } else { 4.0 }).child(super::pill("Watch", &icons::PLAY, true)));
     let mut card = el().key("live-hero").w(w).h(h).radius(16.0).clip_rounded(16.0).fill(c(tint(&spot.prog.2)))
-        .cursor(Cursor::Pointer).hover_scale(1.01)
+        .cursor(Cursor::Pointer).hover_scale(grow_scale).hover_motion(grow, grow)
         .child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).gradient(black(0.05), black(0.7)))
-        .child(text.pin(Some(24.0), None, None, Some(22.0)));
+        .child(text.pin(Some(24.0), None, None, Some(if big { 22.0 } else { 16.0 })));
     if big {
         card = card.child(col().pin(None, Some(0.0), Some(28.0), Some(0.0)).justify_center().child(logo(s, ch, 120.0)));
     }
-    card.tv().on_press(move |s: &mut State| watch(s, ci))
+    let card = card.tv().on_press(move |s: &mut State| watch(s, ci));
+    growth_slot(s, "live-hero", w, h, false, card)
 }
 
 fn event_card(s: &State, spot: &Spot, n: usize, line: &str) -> El {
@@ -1058,12 +1243,43 @@ fn event_card(s: &State, spot: &Spot, n: usize, line: &str) -> El {
     if live {
         body = body.child(progress(g, &spot.prog, W - 24.0));
     }
-    el().key(format!("{line}-{n}")).w(W).h(W * 9.0 / 16.0).radius(12.0).clip_rounded(12.0).fill(c(tint(&spot.prog.2)))
-        .cursor(Cursor::Pointer).hover_scale(1.03)
+    let key = format!("{line}-{n}");
+    let grow = card_grow_curve();
+    let focus_key = key.clone();
+    let hover_key = key.clone();
+    // Fixed-rail TV cap (`card_paint_grow`, ui.rs): this 280pt card sits in a 12pt-gap
+    // strip whose TV slot reserves no horizontal pad (`growth_slot` above), so uncapped
+    // growth paints over neighbours past the 8% step (10% = 14pt/side, 15% = 21pt). These
+    // cards only ever ride the plain `carousel()` strip, never a rotating rail, so the
+    // rotating flag is false (a rotating slot would reserve the grown width itself).
+    // Off TV the helper returns the requested growth and the dynamic slot pad fills it.
+    // The focus ring is inner (`.tv_inner_ring()` below), as on media cards drawn on
+    // their art: at the cap the grown paint already stops 1pt short of the neighbour,
+    // so the usual outside ring (3.5pt past the paint edge) would paint 2.5pt over
+    // the neighbour's art. Flush inside, the ring reaches 0pt into the gap and can
+    // never clip at the strip edge either; the white band on the dark tint/gradient
+    // stays unmistakable.
+    let card = el().key(key.clone()).w(W).h(W * 9.0 / 16.0).radius(12.0).clip_rounded(12.0).fill(c(tint(&spot.prog.2)))
+        .cursor(Cursor::Pointer).hover_scale(card_paint_grow(s, W, false)).hover_motion(grow, grow)
         .child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).gradient(black(0.0), black(0.75)))
         .child(logo(s, ch, 34.0).pin(None, Some(10.0), Some(10.0), None))
         .child(body)
-        .tv().on_press(move |s: &mut State| watch(s, ci))
+        .tv().tv_inner_ring()
+        // Feed the growth slot's active state, as media cards do via tv_follow/hover.
+        // On TV the slot geometry above is focus-independent, so neither change is read by
+        // `view` there: live-only, no Live-page rebuild or layout reflow per focus move.
+        .on_focus_change(move |s: &mut State, on: bool, tx: &mut Tx| {
+            if on { s.card_grow_focus = Some(focus_key.clone()); }
+            else if s.card_grow_focus.as_deref() == Some(focus_key.as_str()) { s.card_grow_focus = None; }
+            if on_tv() { tx.live_only(); }
+        })
+        .on_hover_change(move |s: &mut State, on: bool, tx: &mut Tx| {
+            if on { s.card_grow_hover = Some(hover_key.clone()); }
+            else if s.card_grow_hover.as_deref() == Some(hover_key.as_str()) { s.card_grow_hover = None; }
+            if on_tv() { tx.live_only(); }
+        })
+        .on_press(move |s: &mut State| watch(s, ci));
+    growth_slot(s, &key, W, W * 9.0 / 16.0, true, card)
 }
 
 /// A saved channel: its logo, name and what's on, as the Compose app's My TV tiles.
@@ -1078,14 +1294,17 @@ fn channel_tile(s: &State, ci: usize, n: usize) -> El {
     if let Some(p) = now {
         info = info.child(progress(g, p, W - 90.0));
     }
+    // Inner ring: these tiles ride the carousel strip, whose 2pt vertical padding is
+    // thinner than the outside ring's 3.5pt extent, so the usual ring's top/bottom
+    // segments clip at the strip's edge. Flush inside, the ring can never clip.
     row().key(format!("mytv-{n}")).w(W).h(76.0).px(12.0).gap(10.0).radius(12.0).items_center().fill(white(0.09))
         .hover_fill(white(0.17)).cursor(Cursor::Pointer)
         .child(logo(s, ch, 44.0)).child(info)
-        .tv().on_press(move |s: &mut State| watch(s, ci))
+        .tv().tv_inner_ring().on_press(move |s: &mut State| watch(s, ci))
 }
 
 fn shelf(title: &str, sub: Option<String>, key: &str, cards: Vec<El>, s: &State) -> El {
-    let mut head = row().gap(10.0).items_center().pl(page_start() + 16.0).pt(10.0).child(section_title(title));
+    let mut head = row().gap(10.0).items_center().pl(page_start() + content_inset()).pt(10.0).child(section_title(title));
     if let Some(sub) = sub {
         head = head.child(label(sub, 13.0, 500.0, c(DIM)));
     }
@@ -1094,18 +1313,28 @@ fn shelf(title: &str, sub: Option<String>, key: &str, cards: Vec<El>, s: &State)
 
 fn home(s: &State, w: f32, _h: f32) -> El {
     let g = &s.live;
-    let inset = page_start() + 16.0;
-    let mut page = col().key("page").w_full().h_full().scroll(ScrollSpec { stick_bottom: false }).pt(super::header() + 8.0).pb(48.0).gap(14.0);
+    let inset = page_start() + content_inset();
+    let mut page = col().key("page").w_full().h_full().scroll(ScrollSpec { stick_bottom: false })
+        .on_scroll_offset_state(|s: &mut State, pos, tx| {
+            tx.live_only();
+            report_desktop_header_scroll(s, pos.offset[1]);
+        })
+        .pt(super::page_header() + 8.0).pb(48.0).gap(14.0);
+    // Stable keys on the chips (`chip()` itself is keyless): the edge clamp below
+    // identifies the row ends by key, and a keyed Guide chip is what a future
+    // top-bar Down redirect (ui.rs `tv_topbar_down_target`, which declines for Live
+    // today and leaves spatial Down to land on the rightmost chip) can target.
     let mut top = row().gap(8.0).items_center().pl(inset).flex_wrap()
-        .child(chip("Guide").tv().on_press(|s: &mut State, tx: &mut Tx| {
+        .child(chip("Guide").key("live-guide-chip").tv().tv_inner_ring().on_press(|s: &mut State, tx: &mut Tx| {
             s.live.group = Group::All;
             s.live.filter();
             s.live.in_guide = true;
             tx.instant();
             tx.scroll_to_y(GRID, 0.0);
         }));
-    for (name, group) in [("Sports guide", Group::Sports), ("My TV guide", Group::MyTv)] {
-        top = top.child(chip(name).tv().on_press(move |s: &mut State, tx: &mut Tx| {
+    let mut last_chip = "live-mytv-chip".to_string();
+    for (name, group, key) in [("Sports guide", Group::Sports, "live-sports-chip"), ("My TV guide", Group::MyTv, "live-mytv-chip")] {
+        top = top.child(chip(name).key(key).tv().tv_inner_ring().on_press(move |s: &mut State, tx: &mut Tx| {
             s.live.group = group.clone();
             s.live.filter();
             s.live.in_guide = true;
@@ -1113,19 +1342,35 @@ fn home(s: &State, w: f32, _h: f32) -> El {
             tx.scroll_to_y(GRID, 0.0);
         }));
     }
-    for code in &g.data.preferred_regions {
+    for (i, code) in g.data.preferred_regions.iter().enumerate() {
         let group = Group::Region(code.clone());
-        top = top.child(chip(region_name(code)).tv().on_press(move |s: &mut State, tx: &mut Tx| {
+        last_chip = format!("live-region-chip-{i}");
+        top = top.child(chip(region_name(code)).key(last_chip.clone()).tv().tv_inner_ring().on_press(move |s: &mut State, tx: &mut Tx| {
             s.live.group = group.clone();
             s.live.filter();
             s.live.in_guide = true;
             tx.instant();
             tx.scroll_to_y(GRID, 0.0);
         }));
+    }
+    // TV only: scope the chips row so Left/Right stay in it and Down enters the first shelf.
+    // The scope alone still falls out at the row ends — Right on the last chip
+    // teleported to an unrelated nav tab (round3 R3-05) — so, as on carousel strips
+    // (components.rs `carousel_at_impl`), consume Left/Right at the end chips here:
+    // ancestor dispatch delivers the key from the focused chip before directional
+    // focus runs, and every non-edge key declines and falls through normally.
+    if super::on_tv() {
+        let first_chip = "live-guide-chip".to_string();
+        top = top.directional_focus().on_key(move |_: &mut State, ev: &rune::KeyEvent, tx: &mut Tx| {
+            if ev.mods.ctrl || ev.mods.cmd || ev.mods.alt || ev.mods.shift || ev.mods.logo { return false; }
+            let Some(f) = tx.focused() else { return false; };
+            (matches!(ev.key, rune::Key::Left) && f == first_chip.as_str())
+                || (matches!(ev.key, rune::Key::Right) && f == last_chip.as_str())
+        });
     }
     page = page.child(top);
     if let Some(e) = g.error {
-        page = page.child(label(e, 13.0, 500.0, white(0.8)).pl(inset));
+        page = page.child(label(e, 13.0, 500.0, white(0.8)).wrap().max_w((w - inset - 16.0).max(120.0)).pl(inset));
     }
     if g.data.channels.is_empty() {
         return page.child(message(if g.pending { "Loading channels…" } else if g.error.is_some() { "Couldn’t load channels. Retrying…" } else if !g.loaded { "Waiting for channels…" } else { "No channels yet. Check your playlists in Settings." }));
@@ -1134,17 +1379,19 @@ fn home(s: &State, w: f32, _h: f32) -> El {
     let soon = &g.soon_spots;
     let favourites = &g.my_tv_rows;
     if g.data.stale {
-        page = page.child(label("Showing the last downloaded channels while the list refreshes.", 13.0, 400.0, c(DIM)).pl(inset));
+        page = page.child(label("Showing the last downloaded channels while the list refreshes.", 13.0, 400.0, c(DIM)).wrap().max_w((w - inset - 16.0).max(120.0)).pl(inset));
     }
     if g.data.guide_loading {
-        page = page.child(label("Loading programme guide. Channels are ready to watch.", 13.0, 400.0, c(DIM)).pl(inset));
+        page = page.child(label("Loading programme guide. Channels are ready to watch.", 13.0, 400.0, c(DIM)).wrap().max_w((w - inset - 16.0).max(120.0)).pl(inset));
     }
     let width = (w - inset - 16.0).clamp(220.0, 1100.0);
     // The hero: the first live game, else whatever is on your first saved channel.
     let lead = live.first().cloned()
         .or_else(|| favourites.iter().find_map(|&ci| g.on_now(ci).map(|prog| Spot { ci, prog: prog.clone(), more: 0 })));
     if let Some(lead) = &lead {
-        page = page.child(el().pl(inset).child(hero_card(s, lead, width)));
+        // Actual clearances from the hero box to each window edge (the width clamp
+        // above can make the right margin differ from the nominal 16pt).
+        page = page.child(el().pl(inset).child(hero_card(s, lead, width, inset, w - inset - width)));
     }
     let rest: Vec<El> = live.iter().skip(1).enumerate().map(|(n, o)| event_card(s, o, n, "line-live-now")).collect();
     if !rest.is_empty() {
@@ -1153,7 +1400,7 @@ fn home(s: &State, w: f32, _h: f32) -> El {
     let tiles: Vec<El> = favourites.iter().take(40).enumerate().map(|(n, &ci)| channel_tile(s, ci, n)).collect();
     if tiles.is_empty() {
         page = page.child(col().key("line-mytv").gap(6.0).pl(inset).pt(10.0).child(section_title("My TV"))
-            .child(label("Star channels in the guide to keep them here.", 14.0, 400.0, c(DIM))));
+            .child(label("Star channels in the guide to keep them here.", 14.0, 400.0, c(DIM)).wrap().max_w((w - inset - 16.0).max(120.0))));
     } else {
         page = page.child(shelf("My TV", None, "line-mytv", tiles, s));
     }
@@ -1195,4 +1442,60 @@ fn home(s: &State, w: f32, _h: f32) -> El {
         browse = browse.child(card);
     }
     page.child(col().gap(10.0).pt(10.0).child(section_title("Browse").pl(inset)).child(browse))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn event_card_growth_cap_bounds_the_280pt_card() {
+        // `event_card`'s fixed 280pt width in the 12pt-gap TV strip: uncapped steps past
+        // 8% paint over the neighbouring card (15% = 21pt/side), so the fixed-rail cap
+        // must land below the 10% step with the grown edge a hairline short of the gap.
+        let cap = crate::ui::tv_metrics::fixed_rail_grow_cap(280.0);
+        assert!(cap < 1.10 && cap < 1.08, "280pt event card must cap below the 10% step: {cap}");
+        let overhang = 280.0 * (cap - 1.0) * 0.5;
+        let usable = crate::ui::tv_metrics::CARD_GAP - crate::ui::tv_metrics::CARD_GROW_EDGE_MARGIN;
+        assert!((overhang - usable).abs() < 0.01);
+        assert!(280.0 * 0.15 * 0.5 > crate::ui::tv_metrics::CARD_GAP);
+    }
+
+    #[test]
+    fn event_card_inner_ring_never_reaches_the_neighbour() {
+        // At the paint cap the grown edge stops CARD_GROW_EDGE_MARGIN short of the
+        // neighbour. The old outside ring reached a further gap+width past the paint
+        // edge — 11pt of paint + 3.5pt of ring in a 12pt gap painted 2.5pt over the
+        // neighbour's art. The inner ring's outer edge is flush with the card edge
+        // (offset -width + width == 0), so it reaches nothing into the gap.
+        let cap = crate::ui::tv_metrics::fixed_rail_grow_cap(280.0);
+        let overhang = 280.0 * (cap - 1.0) * 0.5;
+        let outside = TV_FOCUS_RING_GAP + TV_FOCUS_RING_W;
+        assert!(overhang + outside > crate::ui::tv_metrics::CARD_GAP, "outside ring would overlap");
+        let inner_outside = -TV_FOCUS_RING_W + TV_FOCUS_RING_W;
+        assert_eq!(inner_outside, 0.0);
+        assert!(overhang + inner_outside <= crate::ui::tv_metrics::CARD_GAP);
+        let clearance = crate::ui::tv_metrics::CARD_GAP - overhang - inner_outside;
+        assert!((clearance - crate::ui::tv_metrics::CARD_GROW_EDGE_MARGIN).abs() < 0.01);
+    }
+
+    #[test]
+    fn hero_grow_cap_keeps_paint_and_ring_inside_the_tighter_margin() {
+        let ring = TV_FOCUS_RING_GAP + TV_FOCUS_RING_W;
+        // TV hero geometry: 902pt card, 42pt left inset, 16pt right margin. The cap
+        // must bind below even the default 8% step and land the ring's outer edge
+        // exactly on the right window edge — grown overhang + ring == 16pt.
+        let cap = hero_grow_cap(902.0, 42.0, 16.0);
+        assert!(cap < 1.08, "TV hero cap must bind below the default step: {cap}");
+        let overhang_plus_ring = 902.0 * (cap - 1.0) * 0.5 + ring;
+        assert!((overhang_plus_ring - 16.0).abs() < 0.01);
+        // The left side binds symmetrically when it is the tighter margin.
+        let cap = hero_grow_cap(900.0, 10.0, 100.0);
+        assert!((900.0 * (cap - 1.0) * 0.5 + ring - 10.0).abs() < 0.01);
+        // Roomy margins never bind against the widest (15%) setting.
+        assert!(hero_grow_cap(400.0, 200.0, 200.0) > 1.15);
+        // Degenerate geometry caps at no growth, never below 1.
+        assert_eq!(hero_grow_cap(0.0, 42.0, 16.0), 1.0);
+        assert_eq!(hero_grow_cap(900.0, 2.0, 100.0), 1.0, "clearance inside the ring alone");
+    }
 }

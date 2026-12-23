@@ -117,6 +117,7 @@ engine! {
     jp_open(url: *const c_char, at: f64, device: *mut c_void, cancel: extern "C" fn(*mut c_void) -> c_int, token: *mut c_void, info: *mut JpInfo, err: *mut c_char, errlen: c_int) -> *mut c_void;
     jp_open_cached(url: *const c_char, at: f64, device: *mut c_void, cancel: extern "C" fn(*mut c_void) -> c_int, token: *mut c_void, info: *mut JpInfo, err: *mut c_char, errlen: c_int, hooks: *const crate::disk_cache::CacheHooks) -> *mut c_void;
     jp_set_paused(j: *mut c_void, paused: c_int);
+    jp_set_tap_enabled(j: *mut c_void, enabled: c_int);
     jp_cache_stats(j: *mut c_void, network: *mut i64, cached: *mut i64, size: *mut i64);
     jp_next_video(j: *mut c_void, out: *mut JpVideo, ms: c_int) -> c_int;
     jp_release_video(frame: *mut c_void);
@@ -190,18 +191,21 @@ static STREAM_CLOSED: Condvar = Condvar::new();
 struct StreamLease;
 
 impl StreamLease {
-    fn acquire() -> Self {
-        let active = STREAM_ACTIVE.lock().unwrap();
-        let mut active = STREAM_CLOSED.wait_while(active, |busy| *busy).unwrap();
+    fn acquire(quit: &AtomicBool) -> Option<Self> {
+        let mut active = STREAM_ACTIVE.lock().unwrap();
+        while *active && !quit.load(Ordering::Acquire) {
+            active = STREAM_CLOSED.wait_timeout(active, Duration::from_millis(100)).unwrap().0;
+        }
+        if quit.load(Ordering::Acquire) { return None; }
         *active = true;
-        Self
+        Some(Self)
     }
 }
 
 impl Drop for StreamLease {
     fn drop(&mut self) {
         *STREAM_ACTIVE.lock().unwrap() = false;
-        STREAM_CLOSED.notify_one();
+        STREAM_CLOSED.notify_all();
     }
 }
 
@@ -222,10 +226,10 @@ struct Shared {
     last_picture: std::sync::atomic::AtomicU64,
     dropped_frames: std::sync::atomic::AtomicU64,
     opened: Instant,
-    // Fields drop after Shared::drop has joined the demuxer and closed AVIO.
-    _stream: StreamLease,
     // Callback storage outlives the demux thread, which jp_close joins in Shared::drop.
     _cache: Option<Box<crate::disk_cache::DiskCache>>,
+    // Release the stream lease only after the cache closes and releases its entry lock.
+    _stream: StreamLease,
 }
 
 // SAFETY: each decoder has one worker (pictures: the decoding thread). jp_seek synchronizes with them via the C queue
@@ -308,19 +312,6 @@ impl Video {
         std::thread::spawn(move || {
             std::thread::sleep(delay);
             if quit.load(Ordering::Relaxed) { return; }
-            // Serialize with the previous backend's teardown: don't connect until its jp_close
-            // has released the provider slot (plus a beat for the provider to notice).
-            loop {
-                let until = LAST_JP_CLOSE.lock().ok().and_then(|last| (*last).and_then(|t| t.checked_add(Duration::from_secs(1))));
-                match until {
-                    Some(t) if t > Instant::now() => {
-                        if quit.load(Ordering::Relaxed) { return; }
-                        std::thread::sleep((t - Instant::now()).min(Duration::from_millis(200)));
-                    }
-                    _ => break,
-                }
-            }
-            if quit.load(Ordering::Relaxed) { return; }
             let opened = start_playing(&url, start, surface, waker.clone(), quit, gain, prefs);
             match opened {
                 Ok(shared) => match slot.upgrade() {
@@ -377,7 +368,7 @@ impl Video {
     /// "4K HDR" and the like, for the player's badge.
     pub fn badge(&self) -> Option<String> {
         let s = self.get()?;
-        let res = match s.info.height.max(s.info.width * 9 / 16) { h if h >= 2000 => "4K", h if h >= 1000 => "HD", _ => "SD" };
+        let res = match s.info.height.max(s.info.width * 9 / 16) { h if h >= 2000 => "4K", h if h >= 1000 => "FHD", h if h >= 700 => "HD", _ => "SD" };
         let hdr = s.clock.lock().unwrap().hdr;
         Some(if hdr { format!("{res} HDR") } else { res.to_string() })
     }
@@ -542,9 +533,11 @@ fn language(code: &str) -> String {
 
 /// The file's own URL: the server's `/api/direct` answers with a redirect to where the provider keeps it.
 fn resolve(url: &str) -> String {
-    let agent: ureq::Agent = ureq::Agent::config_builder().max_redirects(0).http_status_as_error(false)
-        .timeout_global(Some(Duration::from_secs(10))).build().into();
-    match agent.get(url).call() {
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    let agent = AGENT.get_or_init(|| ureq::Agent::config_builder().max_redirects(0).http_status_as_error(false)
+        .timeout_global(Some(Duration::from_secs(10))).build().into());
+    let probe = if url.contains("/api/direct?") { format!("{url}&resolve=1") } else { url.to_string() };
+    match agent.get(&probe).call() {
         Ok(r) if r.status().is_redirection() => r.headers().get("location").and_then(|l| l.to_str().ok())
             .map(|l| if l.starts_with("http") { l.to_string() } else { format!("{}{l}", crate::net::base()) }).unwrap_or_else(|| url.to_string()),
         _ => url.to_string(),
@@ -573,19 +566,46 @@ fn device() -> Result<(ID3D11Device, ID3D11DeviceContext), String> {
 
 /// `JASKTV_PLAYLOG=1`: when each step of opening a file finished, in ms.
 fn log(t0: Instant, what: &str) {
-    if std::env::var_os("JASKTV_PLAYLOG").is_some() { eprintln!("jasktv play {:6} ms  {what}", t0.elapsed().as_millis()); }
+    if playlog() { eprintln!("jasktv play {:6} ms  {what}", t0.elapsed().as_millis()); }
+}
+
+fn playlog() -> bool {
+    // The environment does not change during a run; avoid an OS environment lookup per frame.
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("JASKTV_PLAYLOG").is_some())
+}
+
+/// A frame copy/import at or over this is printed under `JASKTV_PLAYLOG`; shorter
+/// ones only feed the aggregate counters (see `FillStat` and the `present` summary).
+const COPY_LOG_MIN: Duration = Duration::from_millis(4);
+
+fn slow_copy(elapsed: Duration) -> bool {
+    elapsed >= COPY_LOG_MIN
 }
 
 fn start_playing(url: &str, start: f64, surface: NativeSurface, waker: Option<Waker>, quit: Arc<AtomicBool>, gain: Arc<AtomicU32>, prefs: crate::prefs::Prefs) -> Result<Arc<Shared>, String> {
     let t0 = Instant::now();
-    let stream = StreamLease::acquire();
-    if quit.load(Ordering::Acquire) { return Err("closed".into()); }
+    let stream = StreamLease::acquire(&quit).ok_or("closed")?;
+    // Check the cooldown under the lease, after the previous backend has closed.
+    loop {
+        if quit.load(Ordering::Acquire) { return Err("closed".into()); }
+        let remaining = LAST_JP_CLOSE.lock().unwrap().map(|last| Duration::from_secs(1).saturating_sub(last.elapsed()));
+        match remaining {
+            Some(wait) if !wait.is_zero() => std::thread::sleep(wait.min(Duration::from_millis(100))),
+            _ => break,
+        }
+    }
+    log(t0, "acquired provider connection");
     // Cache only finite movie/episode streams; live and HLS retain their normal demux path.
     let media_key = url.split_once("k=").map(|(_, key)| key.split('&').next().unwrap_or(""));
     let vod = media_key.is_some_and(|key| key.starts_with("movie%7C") || key.starts_with("ep%7C") ||
         key.starts_with("own%3A") || key.starts_with("tor%3A"));
+    let live = media_key.is_some_and(|key| key.starts_with("live%7C"));
     let resolved = resolve(url);
-    let cacheable = vod && (resolved.starts_with("http://") || resolved.starts_with("https://"))
+    let local_file = media_key.is_some_and(|key| key.starts_with("own%3A"))
+        && resolved.strip_prefix("http://127.0.0.1:").and_then(|rest| rest.split_once('/'))
+            .is_some_and(|(_, path)| path.starts_with("media/"));
+    let cacheable = vod && !local_file && (resolved.starts_with("http://") || resolved.starts_with("https://"))
         && !resolved.split('?').next().unwrap_or("").to_ascii_lowercase().ends_with(".m3u8");
     let mut cache = if cacheable {
         std::env::var_os("APPDATA").map(std::path::PathBuf::from)
@@ -613,6 +633,7 @@ fn start_playing(url: &str, start: f64, surface: NativeSurface, waker: Option<Wa
     };
     if j.is_null() { return Err(text(&err)); }
     log(t0, "FFmpeg opened it");
+    if live { unsafe { jp_set_tap_enabled(j, 0) }; }
     // Choose before starting the demuxer so the first packets already match, without another seek.
     let tracks = read_tracks(j);
     let mut chapters = Vec::new();
@@ -668,30 +689,68 @@ fn color(transfer: i32, primaries: i32, matrix: i32, height: i32) -> ColorInfo {
     ColorInfo { matrix, transfer, gamut }
 }
 
+/// Timing counters for one `Planes::fill` origin (decode thread vs presenting thread).
+#[derive(Default)]
+struct FillStat {
+    calls: std::sync::atomic::AtomicU64,
+    total_us: std::sync::atomic::AtomicU64,
+    max_us: std::sync::atomic::AtomicU64,
+}
+
+impl FillStat {
+    fn note(&self, elapsed: Duration) {
+        let us = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        self.total_us.fetch_add(us, Ordering::Relaxed);
+        let mut cur = self.max_us.load(Ordering::Relaxed);
+        while us > cur {
+            match self.max_us.compare_exchange_weak(cur, us, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
 /// Plane buffers Rune hands back once it has uploaded a picture, so a 4K picture (24 MB at 16 bits) isn't a fresh
 /// allocation each time.
 #[derive(Default)]
-struct Planes(Mutex<Vec<[Vec<u8>; 2]>>);
+struct Planes {
+    pool: Mutex<Vec<[Vec<u8>; 2]>>,
+    /// Fills on the decode thread (the picture is not due yet): off the presenting path.
+    decode: FillStat,
+    /// Fills on the presenting thread (picture already due): charged to lateness.
+    present: FillStat,
+}
 
 impl PlaneRecycler for Planes {
     fn recycle(&self, planes: [Vec<u8>; 2]) {
-        let mut free = self.0.lock().unwrap();
+        let mut free = self.pool.lock().unwrap();
         if free.len() < 6 { free.push(planes); }
     }
 }
 
 impl Planes {
     /// Writes a kind-1 picture into tight planes of `width`×`height` (even). None if FFmpeg couldn't.
-    fn fill(&self, v: &JpVideo, width: u32, height: u32) -> Option<[Vec<u8>; 2]> {
+    fn fill(&self, v: &JpVideo, width: u32, height: u32, on_present_thread: bool) -> Option<[Vec<u8>; 2]> {
         let bpc = if v.wide != 0 { 2 } else { 1 };
         let sizes = [width as usize * height as usize * bpc, width as usize * (height as usize / 2) * bpc];
-        let mut planes = self.0.lock().unwrap().pop().unwrap_or_default();
+        let mut planes = self.pool.lock().unwrap().pop().unwrap_or_default();
         for (plane, size) in planes.iter_mut().zip(sizes) {
             plane.clear();
             plane.reserve_exact(size);
         }
         // SAFETY: both planes have room for the sizes jp_copy_planes writes; it writes every byte or fails.
+        let started = Instant::now();
         let ok = unsafe { jp_copy_planes(v.frame, planes[0].as_mut_ptr(), planes[1].as_mut_ptr(), width as c_int, height as c_int, v.wide) } == 0;
+        let elapsed = started.elapsed();
+        let stat = if on_present_thread { &self.present } else { &self.decode };
+        stat.note(elapsed);
+        if slow_copy(elapsed) && playlog() {
+            eprintln!("jasktv planes fill {} {:.1} ms {}x{} bytes={}",
+                if on_present_thread { "present" } else { "decode" }, elapsed.as_secs_f64() * 1000.0,
+                width, height, sizes[0] + sizes[1]);
+        }
         if !ok { self.recycle(planes); return None; }
         for (plane, size) in planes.iter_mut().zip(sizes) { unsafe { plane.set_len(size) }; }
         Some(planes)
@@ -742,6 +801,16 @@ fn video_loop(s: &Shared, bridge: D3d11FrameBridge, context: ID3D11DeviceContext
         present(s, &ahead, &planes, bridge, context);
         drop(stop);
     });
+    if playlog() {
+        for (label, stat) in [("decode", &planes.decode), ("present", &planes.present)] {
+            let calls = stat.calls.load(Ordering::Relaxed);
+            if calls > 0 {
+                eprintln!("jasktv planes fill totals {label} calls={calls} avg={:.1} ms max={:.1} ms",
+                    stat.total_us.load(Ordering::Relaxed) as f64 / calls as f64 / 1000.0,
+                    stat.max_us.load(Ordering::Relaxed) as f64 / 1000.0);
+            }
+        }
+    }
     for item in ahead.items.into_inner().unwrap() {
         if let Item::Picture(v, _) = item { unsafe { jp_release_video(v.frame) } }
     }
@@ -766,7 +835,7 @@ fn decode_loop(s: &Shared, ahead: &Ahead, planes: &Planes) {
                     // Not one that will be dropped as late anyway.
                     let late = { let c = s.clock.lock().unwrap(); v.serial != c.serial || (c.shown == Some(v.serial) && !c.paused && v.pts - s.position(&c) < -0.06) };
                     if !late {
-                        prepared = planes.fill(&v, (v.width as u32) & !1, (v.height as u32) & !1);
+                        prepared = planes.fill(&v, (v.width as u32) & !1, (v.height as u32) & !1, false);
                         // The decoder can have its picture back now.
                         if prepared.is_some() { unsafe { jp_release_video(v.frame) }; v.frame = std::ptr::null_mut(); }
                     }
@@ -798,6 +867,8 @@ fn present(s: &Shared, ahead: &Ahead, planes: &Arc<Planes>, mut bridge: D3d11Fra
     let mut id = 0u64;
     // Late pictures dropped in a row; from two, the decoder skips the pictures nothing refers to until one is on time.
     let (mut late_run, mut behind) = (0u32, false);
+    // Hardware-path hand-off timing, to compare against the memory-frame fills in `Planes`.
+    let (mut hw_calls, mut hw_total_us, mut hw_max_us) = (0u64, 0u64, 0u64);
     let release = |v: JpVideo| unsafe { jp_release_video(v.frame) };
     while !s.quit.load(Ordering::Relaxed) {
         if pending.is_none() {
@@ -842,6 +913,9 @@ fn present(s: &Shared, ahead: &Ahead, planes: &Arc<Planes>, mut bridge: D3d11Fra
                 continue;
             }
             if delay < -0.06 {
+                if playlog() {
+                    eprintln!("jasktv present drop late kind={} delay={:.1} ms prepared={}", v.kind, delay * 1000.0, prepared.is_some());
+                }
                 s.dropped_frames.fetch_add(1, Ordering::Relaxed);
                 release(v);
                 if let Some(p) = prepared.take() { planes.recycle(p); }
@@ -868,12 +942,21 @@ fn present(s: &Shared, ahead: &Ahead, planes: &Arc<Planes>, mut bridge: D3d11Fra
         let frame = if v.kind == 0 {
             // The cloned AVFrame owns this texture through the GPU copy.
             let tex = unsafe { RuneTexture::from_raw_borrowed(&v.texture) };
-            tex.map(|tex| bridge.import_slice_rect(rune_context, tex, v.slice as u32, [0, 0, width, height]).map(Picture::Shared))
+            let started = Instant::now();
+            let imported = tex.map(|tex| bridge.import_slice_rect(rune_context, tex, v.slice as u32, [0, 0, width, height]).map(Picture::Shared));
+            let elapsed = started.elapsed();
+            hw_calls += 1;
+            hw_total_us = hw_total_us.saturating_add(u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX));
+            hw_max_us = hw_max_us.max(u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX));
+            if slow_copy(elapsed) && playlog() {
+                eprintln!("jasktv hw import {:.1} ms {}x{}", elapsed.as_secs_f64() * 1000.0, width, height);
+            }
+            imported
         } else {
             // 12-bit arrives as 16-bit samples in the high bits, the same layout and values as P010, so Rune's
             // P010 path shows it exactly.
             let format = match (v.wide != 0, full) { (true, true) => Format::P010Full, (true, false) => Format::P010Video, (false, true) => Format::Nv12Full, (false, false) => Format::Nv12Video };
-            let p = prepared.take().or_else(|| planes.fill(&v, width, height));
+            let p = prepared.take().or_else(|| planes.fill(&v, width, height, true));
             Some(p.map(|p| Picture::Bytes(ByteFrame::new(width, height, format, color, p))).ok_or_else(|| "couldn't copy the decoded picture".to_string()))
         };
         if said != Some((color, full)) {
@@ -918,6 +1001,10 @@ fn present(s: &Shared, ahead: &Ahead, planes: &Arc<Planes>, mut bridge: D3d11Fra
             log(s.opened, &format!("picture shown (seek {serial}, {pts:.2} s)"));
             s.wake();
         }
+    }
+    if playlog() && hw_calls > 0 {
+        eprintln!("jasktv hw import totals calls={hw_calls} avg={:.1} ms max={:.1} ms",
+            hw_total_us as f64 / hw_calls as f64 / 1000.0, hw_max_us as f64 / 1000.0);
     }
     if let Some((v, p)) = pending { release(v); if let Some(p) = p { planes.recycle(p); } }
     for frame in copied { unsafe { jp_release_video(frame) } }
@@ -984,6 +1071,34 @@ fn audio_loop(s: &Shared) {
     }
 }
 
+/// How many of the `max` requested samples an engine tap read actually wrote.
+fn tap_count(written: i64, max: usize) -> usize {
+    if written <= 0 { 0 } else { (written as usize).min(max) }
+}
+
+/// Copies up to `max` tap samples from the engine into a fresh vector, without
+/// zero-filling the tail the engine does not write: it returns how many it wrote
+/// (at most `max`), and only those are initialized. No backend, no allocation.
+fn tap_collect(shared: Option<Arc<Shared>>, from: u64, max: usize,
+               read: unsafe fn(*mut c_void, i64, *mut i16, i64) -> i64, kind: &'static str) -> Vec<i16> {
+    let Some(s) = shared else { return Vec::new() };
+    if max == 0 { return Vec::new(); }
+    let started = Instant::now();
+    let mut out: Vec<i16> = Vec::with_capacity(max);
+    let spare: *mut i16 = out.spare_capacity_mut().as_mut_ptr().cast();
+    // SAFETY: `spare` addresses `max` uninitialized i16 slots; the engine writes at
+    // most `max` initialized samples there and returns the count it wrote.
+    let written = unsafe { read(s.j, from as i64, spare, max as i64) };
+    let n = tap_count(written, max);
+    // SAFETY: the engine initialized the first `n` slots.
+    unsafe { out.set_len(n); }
+    let elapsed = started.elapsed();
+    if slow_copy(elapsed) && playlog() {
+        eprintln!("jasktv tap {kind} read {:.1} ms n={n} max={max}", elapsed.as_secs_f64() * 1000.0);
+    }
+    out
+}
+
 impl Backend for Video {
     fn surface(&self) -> &NativeSurface { Video::surface(self) }
     fn failed(&self) -> Option<String> { Video::failed(self) }
@@ -1004,16 +1119,10 @@ impl Backend for Video {
         }).unwrap_or((0, 0, 0, -1.0))
     }
     fn tap_read(&self, from: u64, max: usize) -> Vec<i16> {
-        let mut out = vec![0i16; max];
-        let n = self.get().map(|s| unsafe { jp_tap_read(s.j, from as i64, out.as_mut_ptr(), max as i64) }).unwrap_or(0);
-        out.truncate(n.max(0) as usize);
-        out
+        tap_collect(self.get(), from, max, jp_tap_read, "8k")
     }
     fn tap32_read(&self, from: u64, max: usize) -> Vec<i16> {
-        let mut out = vec![0i16; max];
-        let n = self.get().map(|s| unsafe { jp_tap32_read(s.j, from as i64, out.as_mut_ptr(), max as i64) }).unwrap_or(0);
-        out.truncate(n.max(0) as usize);
-        out
+        tap_collect(self.get(), from, max, jp_tap32_read, "32k")
     }
     fn duration(&self) -> f64 { Video::duration(self) }
     fn speed(&self) -> f64 { Video::speed(self) }
@@ -1030,6 +1139,39 @@ impl Backend for Video {
     fn badge(&self) -> Option<String> { Video::badge(self) }
     fn reading(&self) -> Option<Reading> { Video::reading(self) }
     fn facts(&self, fps: f64) -> Vec<(&'static str, String)> { Video::facts(self, fps) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tap_count_clamps_to_request() {
+        assert_eq!(tap_count(-1, 10), 0);
+        assert_eq!(tap_count(0, 10), 0);
+        assert_eq!(tap_count(4, 10), 4);
+        assert_eq!(tap_count(10, 10), 10);
+        assert_eq!(tap_count(11, 10), 10);
+        assert_eq!(tap_count(5, 0), 0);
+    }
+
+    #[test]
+    fn slow_copy_threshold_boundary() {
+        assert!(!slow_copy(Duration::ZERO));
+        assert!(!slow_copy(Duration::from_millis(3)));
+        assert!(slow_copy(Duration::from_millis(4)));
+    }
+
+    #[test]
+    fn fill_stat_accumulates() {
+        let stat = FillStat::default();
+        stat.note(Duration::from_millis(2));
+        stat.note(Duration::from_millis(5));
+        stat.note(Duration::from_millis(1));
+        assert_eq!(stat.calls.load(Ordering::Relaxed), 3);
+        assert_eq!(stat.total_us.load(Ordering::Relaxed), 8_000);
+        assert_eq!(stat.max_us.load(Ordering::Relaxed), 5_000);
+    }
 }
 
 pub fn wall_time(seconds: f64) -> String {
