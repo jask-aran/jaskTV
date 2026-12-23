@@ -1,8 +1,7 @@
 //! The pieces every screen is built from: the glass materials, the carousel (a sideways row of cards) and the card
 //! grid. Pages compose these; none builds its own copy.
 
-use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use rune::{BackdropBlur, Color, Cursor, El, Live, ScrollGlide, ScrollPos, ScrollSource, ScrollSpec, Spring, Tx, col, el, icon, row};
 
@@ -426,6 +425,10 @@ struct CarouselState {
     /// Rotating-rail trailing spacer widths per carousel key, driven live from the strip's
     /// measured viewport (see `rail_spacer_live`); persisted across rebuilds like `at`.
     rail_spacer: RefCell<HashMap<String, Live<f32>>>,
+    /// The cards each long shelf draws, as `lo..hi` (see `shelf_window`).
+    windows: RefCell<HashMap<String, (usize, usize)>>,
+    /// The width of the strips, for a shelf that has not been laid out yet: they all span the page.
+    strip_w: Cell<f32>,
 }
 
 thread_local! {
@@ -434,6 +437,8 @@ thread_local! {
         rail_widths: RefCell::new(HashMap::new()),
         rail_target: RefCell::new(HashMap::new()),
         rail_spacer: RefCell::new(HashMap::new()),
+        windows: RefCell::new(HashMap::new()),
+        strip_w: Cell::new(0.0),
     };
 }
 
@@ -472,7 +477,7 @@ pub fn carousel_at_keys(s: &State, key: String, inset: f32, keys: Vec<String>, c
     // TV keyboard only: clamp Left/Right at this shelf's edges (see carousel_at_impl). A single
     // card clamps at both edges, which is the ordinary end-of-shelf behaviour.
     if crate::ui::on_tv() && keys.len() == children.len() && !keys.is_empty() {
-        return carousel_at_impl(s, key, inset, children, Some(carousel_edges(&keys)));
+        return carousel_at_impl(s, key, inset, children, Some(carousel_edges(&keys)), |strip| strip);
     }
     carousel_at(s, key, inset, children)
 }
@@ -538,16 +543,18 @@ pub(crate) fn shelf_virtual_eligible(s: &State, count: usize) -> bool {
     shelf_virtual_eligible_for(crate::ui::still_slots(), crate::ui::rotation_carousels_on(s), count)
 }
 
-/// Version for a virtual shelf's row keys/heights: changes whenever the key list, its
-/// order, or the uniform slot width changes, so Rune never reuses stale keys for a
-/// replaced shelf (and rescans the constant heights only then).
-fn virtual_shelf_version(keys: &[String], est_w: f32) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    keys.len().hash(&mut hasher);
-    est_w.to_bits().hash(&mut hasher);
-    for key in keys { key.hash(&mut hasher); }
-    hasher.finish()
+/// The cards of a long shelf worth drawing: the ones on screen and at least half a screenful either side. It
+/// moves in half screenfuls, so it changes a couple of times a screen, not once a card. `step` is the slot pitch.
+fn shelf_window(offset: f32, viewport: f32, step: f32) -> (usize, usize) {
+    let per = (viewport / step.max(1.0)).ceil().max(1.0) as usize;
+    let half = per.div_ceil(2);
+    let at = (offset.max(0.0) / step.max(1.0)) as usize / half;
+    (at.saturating_sub(1) * half, (at + 2) * half + per)
+}
+
+/// Whether card `n` of the long shelf `carousel` is drawn. True for a shelf that draws every card.
+pub(crate) fn shelf_draws(carousel: &str, n: usize) -> bool {
+    CAROUSEL.with(|s| s.windows.borrow().get(carousel).is_none_or(|&(lo, hi)| (lo..hi).contains(&n)))
 }
 
 /// Gap between cards in a rotating rail (the strip builder uses the same value).
@@ -857,7 +864,7 @@ fn rotating_carousel(s: &State, key: String, inset: f32, keys: Vec<String>, chil
 
 /// A carousel whose first card starts `inset` from the window's left edge.
 pub fn carousel_at(s: &State, key: String, inset: f32, children: Vec<El>) -> El {
-    carousel_at_impl(s, key, inset, children, None)
+    carousel_at_impl(s, key, inset, children, None, |strip| strip)
 }
 
 /// `carousel_at` with TV edge clamping when `edges` is set (the `carousel_at_keys` path): the
@@ -866,7 +873,7 @@ pub fn carousel_at(s: &State, key: String, inset: f32, children: Vec<El>) -> El 
 /// in another row. Up/Down and every non-edge key decline and fall through normally; wheel,
 /// touch and the hover arrows are untouched. Ancestor dispatch delivers the key here from the
 /// focused card before directional focus runs (Rune `element_key` ahead of `focus_key`).
-fn carousel_at_impl(s: &State, key: String, inset: f32, children: Vec<El>, edges: Option<(String, String)>) -> El {
+fn carousel_at_impl(s: &State, key: String, inset: f32, children: Vec<El>, edges: Option<(String, String)>, dress: impl FnOnce(El) -> El) -> El {
     let watch = key.clone();
     // `scroll_mouse_drag(true)`: Rune drag-to-scroll is touch-only by default, so without this a
     // held mouse button on the strip pressed cards but never panned (wheel/trackpad still worked).
@@ -892,6 +899,7 @@ fn carousel_at_impl(s: &State, key: String, inset: f32, children: Vec<El>, edges
     // TV only: scope the strip itself so Left/Right travel within this shelf first (the arrows sit
     // outside the strip as overlays on `wrap`, so their hover/key behaviour is unchanged).
     if crate::ui::on_tv() { strip = strip.directional_focus(); }
+    let strip = dress(strip);
     let hovered = key.clone();
     let mut wrap = el().key(format!("{key}-carousel")).w_full().child(strip)
         .on_hover_change(move |s: &mut State, on: bool, tx: &mut Tx| {
@@ -907,83 +915,35 @@ fn carousel_at_impl(s: &State, key: String, inset: f32, children: Vec<El>, edges
     wrap
 }
 
-/// `carousel_at_keys` for shelves whose cards are built lazily by index instead of up
-/// front: `build(s, n)` makes card `n` (the caller captures its data in an `Rc`, so
-/// nothing is built for cards outside the mounted window — the same capture pattern the
-/// catalogue grid uses for its rows).
+/// `carousel_at_keys` for shelves whose cards are built by index: `build(s, n)` makes card `n`.
 ///
-/// When [`shelf_virtual_eligible`] says no (desktop, rotating mode, or a small
-/// shelf), this builds every card through `build` in index order and delegates to
-/// `carousel_at_keys`, so the strip is exactly the eager one (the caller passes its
-/// real per-shelf `rotating` flag through `build`, so the rotating rail still gets its
-/// constant grown slots). When eligible, the strip is an outer `scroll_x` row (the same
-/// key, wheel/drag, `scroll_margin`, edge-clamp `on_key`, hover arrows and `AT` scroll
-/// reporting as the eager strip in `carousel_at_impl`) around an inner `virtual_cols`
-/// row with `overscan` viewports each side, so Left/Right stepping always has the next
-/// card mounted and a jump to a remembered card is revealed by the caller's
-/// `scroll_into_view_in("page", ..)` before focus (see `row_entry` in ui.rs). `est_w`
-/// is the uniform slot pitch: on TV and phones a non-rotating slot is exactly the card width
-/// (paint-only growth, no layout pad — see `media_card` in ui.rs), and the growth
-/// reserve lives in the strip's end padding (`shelf_end_padding`), not in the pitch, so
-/// the estimate is exact and `virtual_row_heights` pins it for unmounted cards too.
-/// (Rune's extent index adds the container's inter-row gap itself — `set_gap` from the
-/// row's style gap at measure time — so the pitch the reveal and window math see is
-/// card width + `rail_gap()` with no double-counting here.)
-/// The virtual item's identity key is `keys[n]` (the card's focus key), so reveal and
-/// focus-by-key find it whether the card's root element carries a different key.
+/// A long shelf (`shelf_virtual_eligible`) builds only the cards near the screen (`shelf_window`). Every other
+/// slot is an empty box of the slot's width `est_w`, holding the card's key so a reveal can still scroll to it.
+/// Not a Rune virtual list: a page row that contains one cannot be mounted by itself while the page scrolls,
+/// so Rune rebuilds the whole page for each shelf that comes up.
 pub fn carousel_keys_virtual(s: &State, key: String, inset: f32, keys: Vec<String>, est_w: f32, build: impl Fn(&State, usize) -> El + 'static) -> El {
     if !shelf_virtual_eligible(s, keys.len()) {
+        CAROUSEL.with(|s| s.windows.borrow_mut().remove(&key));
         let children: Vec<El> = (0..keys.len()).map(|n| build(s, n)).collect();
         return carousel_at_keys(s, key, inset, keys, children);
     }
-    let edges = carousel_edges(&keys);
-    let version = virtual_shelf_version(&keys, est_w);
-    let keys_rc = std::rc::Rc::new(keys);
-    let cols_keys = keys_rc.clone();
-    let est = est_w.max(1.0);
-    // The trailing end padding sits on this inner virtual row (the eager strips put
-    // it on the scroll row itself). Verified in Rune's measure pass: the container's
-    // pad_left/pad_right are stored on the VirtualList and laid out as
-    // pad_start+taffy_before / pad_end+taffy_after, so both paddings count in the
-    // scroll extent exactly as on the eager strip — the last card scrolls fully into
-    // view with the same end reserve, no virtual-only shortfall.
-    let inner = row().key(format!("{key}-cols")).gap(rail_gap()).pl(inset).pr(shelf_end_padding(s))
-        .virtual_overscan(1.0, 0.5)
-        .virtual_rows_version(version)
-        .virtual_row_heights_version(version)
-        .virtual_cols(keys_rc.len(), est,
-            move |_: &State, n| Cow::Owned(cols_keys[n].clone()),
-            build)
-        .virtual_row_heights(move |_: &State, _: usize| est);
+    let step = est_w.max(1.0) + rail_gap();
+    let (lo, hi) = CAROUSEL.with(|s| {
+        let width = match s.strip_w.get() { w if w > 0.0 => w, _ if crate::ui::on_tv() => 960.0, _ => 411.0 };
+        *s.windows.borrow_mut().entry(key.clone()).or_insert_with(|| shelf_window(0.0, width, step))
+    });
+    let children: Vec<El> = keys.iter().enumerate().map(|(n, k)| {
+        if (lo..hi).contains(&n) { build(s, n) } else { el().key(format!("{k}-far")).w(est_w).child(el().key(k.clone()).w(est_w).h(1.0)) }
+    }).collect();
     let watch = key.clone();
-    let (first, last) = edges;
-    let mut strip = row().key(key.clone()).w_full().scroll_x().scroll_x_wheel(true).scroll_mouse_drag(true).py(2.0)
-        .scroll_margin(shelf_scroll_margin(s))
-        .motion(CAROUSEL_MOTION)
-        .on_scroll_offset(move |p: ScrollPos| note_scroll_offset(&watch, [p.offset[0], p.max[0], p.viewport[0]]))
-        .on_key(move |_: &mut State, ev: &rune::KeyEvent, tx: &mut Tx| {
-            if ev.mods.ctrl || ev.mods.cmd || ev.mods.alt || ev.mods.shift || ev.mods.logo { return false; }
-            let Some(f) = tx.focused() else { return false; };
-            (matches!(ev.key, rune::Key::Left) && f == first.as_str())
-                || (matches!(ev.key, rune::Key::Right) && f == last.as_str())
-        })
-        .child(inner);
-    // TV only (enforced by the eligibility gate): scope the strip itself so Left/Right
-    // travel within this shelf first, as the eager strip does.
-    if crate::ui::on_tv() { strip = strip.directional_focus(); }
-    let hovered = key.clone();
-    let mut wrap = el().key(format!("{key}-carousel")).w_full().child(strip)
-        .on_hover_change(move |s: &mut State, on: bool, tx: &mut Tx| {
-            // The hover arrows are for a mouse; on a phone a touch would only rebuild the page.
-            if crate::ui::phone_layout() { tx.live_only(); return; }
-            if on { s.hover_row = Some(hovered.clone()); } else if s.hover_row.as_deref() == Some(&hovered) { s.hover_row = None; }
+    carousel_at_impl(s, key, inset, children, Some(carousel_edges(&keys)), move |strip| strip.on_scroll_offset_state(move |_: &mut State, p: ScrollPos, tx: &mut Tx| {
+        let window = shelf_window(p.offset[0], p.viewport[0], step);
+        let moved = p.viewport[0] > 0.0 && CAROUSEL.with(|s| {
+            s.strip_w.set(p.viewport[0]);
+            s.windows.borrow_mut().insert(watch.clone(), window) != Some(window)
         });
-    if s.hover_row.as_deref() == Some(key.as_str()) {
-        let [offset, max, _] = at(&key);
-        if offset > 1.0 { wrap = wrap.child(arrow(&key, -1.0)); }
-        if offset < max - 1.0 { wrap = wrap.child(arrow(&key, 1.0)); }
-    }
-    wrap
+        if !moved { tx.live_only(); }
+    }))
 }
 
 fn arrow(key: &str, way: f32) -> El {
@@ -1243,7 +1203,7 @@ mod tests {
         glass_groups_available_for, glass_live_available_for, live_tint_alpha_for, panel_fill_alpha_for,
         phone_live_sigma_for, rail_spacer_width, rail_target, shelf_end_padding_for_extra,
         shelf_virtual_eligible_for, sidebar_fill_alpha_for, unblurred_tint_alpha,
-        virtual_shelf_version,
+        shelf_window,
     };
 
     #[test]
@@ -1365,20 +1325,20 @@ mod tests {
     }
 
     #[test]
-    fn virtual_shelf_version_tracks_keys_order_and_width() {
-        // The version is what stops Rune reusing a replaced shelf's keys: it must be
-        // stable for an unchanged list and change for any replacement, reorder, or
-        // slot-width change (a different card shape on the same shelf id).
-        let keys: Vec<String> = vec!["trend-0".into(), "trend-1".into()];
-        assert_eq!(virtual_shelf_version(&keys, 124.0), virtual_shelf_version(&keys, 124.0));
-        let reordered: Vec<String> = vec!["trend-1".into(), "trend-0".into()];
-        assert_ne!(virtual_shelf_version(&keys, 124.0), virtual_shelf_version(&reordered, 124.0));
-        assert_ne!(virtual_shelf_version(&keys, 124.0), virtual_shelf_version(&keys, 264.0));
-        let longer: Vec<String> = vec!["trend-0".into(), "trend-1".into(), "trend-2".into()];
-        assert_ne!(virtual_shelf_version(&keys, 124.0), virtual_shelf_version(&longer, 124.0));
-        // Thirteen cards is the first virtualized count: a screenful of posters fits
-        // either way, so the threshold only has to stay above one mounted window.
-        assert_eq!(VIRTUAL_SHELF_MIN, 12);
+    fn shelf_window_draws_the_screen_and_half_of_one_either_side() {
+        // Four 106pt slots fill a 411pt strip.
+        assert_eq!(shelf_window(0.0, 411.0, 106.0), (0, 8));
+        assert_eq!(shelf_window(1.9 * 106.0, 411.0, 106.0), (0, 8), "same half screen, same cards");
+        assert_eq!(shelf_window(2.0 * 106.0, 411.0, 106.0), (0, 10));
+        assert_eq!(shelf_window(9.0 * 106.0, 411.0, 106.0), (6, 16));
+        assert_eq!(shelf_window(-30.0, 411.0, 106.0), (0, 8), "overscroll");
+        for (viewport, step) in [(411.0, 106.0), (411.0, 324.0), (960.0, 136.0), (960.0, 276.0)] {
+            for px in 0..4000 {
+                let (lo, hi) = shelf_window(px as f32, viewport, step);
+                assert!(lo == 0 || lo as f32 * step <= px as f32 - step, "{px} of {viewport}");
+                assert!(hi as f32 * step >= px as f32 + viewport + step * 0.99, "{px} of {viewport}");
+            }
+        }
     }
 
     #[test]

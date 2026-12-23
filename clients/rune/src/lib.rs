@@ -4701,7 +4701,8 @@ impl State {
                 tx.focus_when_shown(State::dest_nav_key(self.dest), true);
                 return true;
             }
-            Some(Step::To(_)) if !waiting && matches!(dir, Dir::Left | Dir::Right) => return false,
+            Some(Step::To(to)) if !waiting && matches!(dir, Dir::Left | Dir::Right)
+                && self.nav_rows.borrow().iter().find(|row| row.stops.contains(&to)).is_some_and(|row| ui::nav_stop_drawn(row, &to)) => return false,
             Some(Step::To(to)) => to,
             Some(Step::Enter(r)) => ui::nav_row_target(self, &self.nav_rows.borrow()[r]),
         };

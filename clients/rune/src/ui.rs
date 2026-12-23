@@ -588,6 +588,14 @@ pub(crate) fn nav_row_target(s: &State, row: &crate::nav_grid::Row) -> String {
     row_entry_target(s, &row.stops, row.carousel.as_deref(), Some(&row.line))
 }
 
+/// Whether the card holding `stop` is drawn, so focus can step onto it: a long shelf draws only the cards
+/// near the screen. A card's poster and episode are two stops.
+pub(crate) fn nav_stop_drawn(row: &crate::nav_grid::Row, stop: &str) -> bool {
+    let Some(carousel) = &row.carousel else { return true };
+    let card = episode_poster_reveal_key(stop);
+    row.stops.iter().filter(|k| !k.ends_with("-episode")).position(|k| *k == card).is_none_or(|n| crate::components::shelf_draws(carousel, n))
+}
+
 /// The end-card jump target for `page`: the featured hero when one exists, else the
 /// first non-`server-recent` Discovery shelf's card at `rotating_entry_index` (its
 /// remembered rotating active card when the rail rotates, otherwise the first card).
