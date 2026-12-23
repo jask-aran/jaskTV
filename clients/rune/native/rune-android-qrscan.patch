@@ -1,0 +1,675 @@
+diff --git a/crates/rune/android/src/main/java/dev/rune/RuneView.kt b/crates/rune/android/src/main/java/dev/rune/RuneView.kt
+index ebf1028839..9cc23d32ad 100644
+--- a/crates/rune/android/src/main/java/dev/rune/RuneView.kt
++++ b/crates/rune/android/src/main/java/dev/rune/RuneView.kt
+@@ -12,6 +12,7 @@ import android.content.Context
+ import android.content.ContextWrapper
+ import android.content.Intent
+ import android.content.IntentFilter
++import android.Manifest
+ import android.content.pm.ApplicationInfo
+ import android.content.pm.PackageManager
+ import android.content.res.Configuration
+@@ -2142,6 +2143,14 @@ open class RuneView @JvmOverloads constructor(
+         }
+     }
+ 
++    /** Camera permission for the Rust NDK scanner (added by the jaskTV patch set). */
++    fun hasCameraPermission(): Boolean =
++        context.checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
++
++    fun requestCameraPermission() {
++        (context as? Activity)?.requestPermissions(arrayOf(Manifest.permission.CAMERA), 4711)
++    }
++
+     /**
+      * Forwards an incoming URL (custom scheme or Android App Link) to `App::on_open_url`.
+      *
+diff --git a/crates/rune/src/platform/android.rs b/crates/rune/src/platform/android.rs
+index 0b5115e6bc..fd08bd9da0 100644
+--- a/crates/rune/src/platform/android.rs
++++ b/crates/rune/src/platform/android.rs
+@@ -36,6 +36,8 @@ pub(crate) mod dirs;
+ mod dirs_tests;
+ #[cfg(target_os = "android")]
+ mod document;
++#[cfg(target_os = "android")]
++pub(crate) mod qrscan;
+ pub(crate) mod editor;
+ #[cfg(test)]
+ mod editor_tests;
+@@ -111,6 +113,8 @@ pub(crate) use bridge::open_url;
+ #[cfg(target_os = "android")]
+ pub use dirs::{cache_dir, files_dir, set_app_dirs, set_cache_dir, set_files_dir};
+ #[cfg(target_os = "android")]
++pub use qrscan::{cam_open, close_camera, has_cam_permission, latest_preview, open_camera, request_cam_permission, set_decoder, take_decoded};
++#[cfg(target_os = "android")]
+ pub use widget::{notify_widget_view_data_changed, request_widget_update};
+ #[cfg(target_os = "android")]
+ #[doc(hidden)]
+diff --git a/crates/rune/src/platform/android/host/mod.rs b/crates/rune/src/platform/android/host/mod.rs
+index a3ca4edcc7..f6a42c2f4c 100644
+--- a/crates/rune/src/platform/android/host/mod.rs
++++ b/crates/rune/src/platform/android/host/mod.rs
+@@ -152,6 +152,8 @@ impl ViewBridge {
+             let on_first_frame_presented = first_frame::lookup_method(env, cls);
+             if let Some(del) = (**env).DeleteLocalRef { del(env, cls); }
+             if !open_url.is_null() { bridge::set_link_target(env, view, open_url); }
++            // SAFETY: `env` and `view` are valid JNI handles on the UI thread in bind.
++            unsafe { super::qrscan::init_qr(env, view) };
+             if !get_clipboard.is_null() { bridge::init_clipboard(env, view, get_clipboard); }
+             if !get_credentials.is_null() { super::credentials_jni::init_credentials(env, view, get_credentials); }
+             if !get_app_widget.is_null() { super::widget::init_app_widget(env, view, get_app_widget); }
+diff --git a/crates/rune/src/platform/android/qrscan.rs b/crates/rune/src/platform/android/qrscan.rs
+new file mode 100644
+index 0000000000..35c592050f
+--- /dev/null
++++ b/crates/rune/src/platform/android/qrscan.rs
+@@ -0,0 +1,607 @@
++//! Native camera QR scanning (added by the jaskTV patch set): Camera2 over the NDK
++//! (`libcamera2ndk`/`libmediandk`, hand-declared FFI — no AndroidX, no Java scanner).
++//! The camera permission is the only Java touch: `RuneView` gained
++//! `hasCameraPermission()`/`requestCameraPermission()` (cached at bind like the widget
++//! bridge), because the NDK has no permission-request API.
++//!
++//! A worker thread owns the camera: it acquires frames, rotates/converts a downscaled
++//! RGBA preview for the app to draw, and tries QR decoding off the UI thread. The app
++//! polls [`latest_preview`] / [`take_decoded`] at its own pace.
++
++#![allow(unsafe_code)]
++
++use std::ffi::{c_char, c_int, c_void, CString};
++use std::ptr;
++use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
++use std::sync::{Arc, Mutex};
++
++use rune_core::android_ffi::{JNI_FALSE, JNIEnv, jmethodID, jobject};
++
++use crate::platform::android::bridge::{LocalRef, jni_clear_exception, jni_delete_global_ref, method_id, with_jni_env};
++
++// ---- permission bridge (RuneView.hasCameraPermission/requestCameraPermission) ----
++
++struct PermTarget {
++    obj: jobject,
++    has: jmethodID,
++    request: jmethodID,
++}
++
++// SAFETY: JNI global references and `jmethodID`s are process-wide and safe to share across threads
++// when accessed through a thread-attached `JNIEnv*`.
++unsafe impl Send for PermTarget {}
++// SAFETY: access is synchronized by `PERM_VIEW`.
++unsafe impl Sync for PermTarget {}
++
++static PERM_VIEW: Mutex<Option<PermTarget>> = Mutex::new(None);
++
++/// Caches the `RuneView` and its camera-permission methods for [`has_cam_permission`] /
++/// [`request_cam_permission`]. Called on the Android UI thread during `ViewBridge::bind`.
++///
++/// # Safety
++/// `env` and `view` must be valid JNI handles on the calling thread.
++pub(super) unsafe fn init_qr(env: *mut JNIEnv, view: jobject) {
++    if env.is_null() || view.is_null() {
++        return;
++    }
++    // SAFETY: caller upholds `env` and `view` validity; every local ref is owned by a `LocalRef`
++    // and every potential Java exception is cleared before returning.
++    unsafe {
++        let Some(get_class) = (**env).GetObjectClass else { return };
++        let Some(new_global) = (**env).NewGlobalRef else { return };
++        let cls = LocalRef::adopt(env, get_class(env, view));
++        if jni_clear_exception(env) || cls.obj().is_null() {
++            return;
++        }
++        let has = method_id(env, cls.obj(), c"hasCameraPermission", c"()Z");
++        let request = method_id(env, cls.obj(), c"requestCameraPermission", c"()V");
++        if has.is_null() || request.is_null() {
++            return;
++        }
++        let global = new_global(env, view);
++        if jni_clear_exception(env) || global.is_null() {
++            return;
++        }
++        let mut guard = PERM_VIEW.lock().unwrap_or_else(|e| e.into_inner());
++        if let Some(old) = guard.replace(PermTarget { obj: global, has, request }) {
++            jni_delete_global_ref(env, old.obj);
++        }
++    }
++}
++
++/// Whether the CAMERA runtime permission is currently granted.
++pub fn has_cam_permission() -> bool {
++    with_jni_env(|env| unsafe {
++        let guard = PERM_VIEW.lock().unwrap_or_else(|e| e.into_inner());
++        let Some(t) = guard.as_ref() else { return false };
++        let Some(call) = (**env).CallBooleanMethodA else { return false };
++        let v = call(env, t.obj, t.has, ptr::null());
++        !jni_clear_exception(env) && v != JNI_FALSE
++    })
++    .unwrap_or(false)
++}
++
++/// Asks for the CAMERA runtime permission (shows the system dialog if not yet decided).
++pub fn request_cam_permission() {
++    let _ = with_jni_env(|env| unsafe {
++        let guard = PERM_VIEW.lock().unwrap_or_else(|e| e.into_inner());
++        let Some(t) = guard.as_ref() else { return };
++        crate::platform::android::bridge::call_void_0(env, t.obj, t.request);
++    });
++}
++
++// ---- Camera2 NDK ----
++
++pub enum ACameraManager {}
++pub enum ACameraIdList {}
++pub enum ACameraMetadata {}
++pub enum ACameraDevice {}
++pub enum ACameraCaptureSession {}
++pub enum ACaptureRequest {}
++pub enum ACameraOutputTarget {}
++pub enum ACaptureSessionOutput {}
++pub enum ACaptureSessionOutputContainer {}
++pub enum AImageReader {}
++pub enum AImage {}
++pub enum ANativeWindow {}
++
++#[repr(C)]
++struct ACameraIdListRaw {
++    num_cameras: u32,
++    camera_ids: *const *const c_char,
++}
++
++#[repr(C)]
++union EntryData {
++    u8_: *const u8,
++    i32_: *const i32,
++}
++
++#[repr(C)]
++struct ACameraMetadataConstEntry {
++    tag: u32,
++    ty: u8,
++    _pad: [u8; 3],
++    count: u32,
++    data: EntryData,
++}
++
++type DeviceFn = unsafe extern "C" fn(*mut c_void, *mut ACameraDevice);
++type DeviceErrorFn = unsafe extern "C" fn(*mut c_void, *mut ACameraDevice, c_int);
++type SessionFn = unsafe extern "C" fn(*mut c_void, *mut ACameraCaptureSession);
++
++#[repr(C)]
++struct ACameraDeviceStateCallbacks {
++    context: *mut c_void,
++    on_disconnected: Option<DeviceFn>,
++    on_error: Option<DeviceErrorFn>,
++}
++
++#[repr(C)]
++struct ACameraCaptureSessionStateCallbacks {
++    context: *mut c_void,
++    on_closed: Option<SessionFn>,
++    on_ready: Option<SessionFn>,
++    on_active: Option<SessionFn>,
++}
++
++unsafe extern "C" fn noop_disconnect(_ctx: *mut c_void, _dev: *mut ACameraDevice) {}
++unsafe extern "C" fn noop_error(_ctx: *mut c_void, _dev: *mut ACameraDevice, _code: c_int) {
++    CAM_ERROR.store(true, Ordering::Release);
++}
++unsafe extern "C" fn noop_session(_ctx: *mut c_void, _sess: *mut ACameraCaptureSession) {}
++
++#[link(name = "camera2ndk")]
++#[link(name = "mediandk")]
++unsafe extern "C" {
++    fn ACameraManager_create() -> *mut ACameraManager;
++    fn ACameraManager_delete(m: *mut ACameraManager);
++    fn ACameraManager_getCameraIdList(m: *mut ACameraManager, list: *mut *mut ACameraIdList) -> c_int;
++    fn ACameraManager_deleteCameraIdList(list: *mut ACameraIdList);
++    fn ACameraManager_getCameraCharacteristics(m: *mut ACameraManager, id: *const c_char, out: *mut *mut ACameraMetadata) -> c_int;
++    fn ACameraManager_openCamera(m: *mut ACameraManager, id: *const c_char, cbs: *mut ACameraDeviceStateCallbacks, dev: *mut *mut ACameraDevice) -> c_int;
++    fn ACameraMetadata_free(m: *mut ACameraMetadata);
++    fn ACameraMetadata_getConstEntry(m: *const ACameraMetadata, tag: u32, entry: *mut ACameraMetadataConstEntry) -> c_int;
++    fn ACameraDevice_close(d: *mut ACameraDevice) -> c_int;
++    fn ACameraDevice_createCaptureSession(d: *mut ACameraDevice, container: *mut ACaptureSessionOutputContainer, cbs: *const ACameraCaptureSessionStateCallbacks, sess: *mut *mut ACameraCaptureSession) -> c_int;
++    fn ACameraDevice_createCaptureRequest(d: *mut ACameraDevice, template: c_int, req: *mut *mut ACaptureRequest) -> c_int;
++    fn ACaptureSessionOutputContainer_create(out: *mut *mut ACaptureSessionOutputContainer) -> c_int;
++    fn ACaptureSessionOutputContainer_add(c: *mut ACaptureSessionOutputContainer, o: *mut ACaptureSessionOutput) -> c_int;
++    fn ACaptureSessionOutputContainer_free(c: *mut ACaptureSessionOutputContainer);
++    fn ACaptureSessionOutput_create(w: *mut ANativeWindow, out: *mut *mut ACaptureSessionOutput) -> c_int;
++    fn ACaptureSessionOutput_free(o: *mut ACaptureSessionOutput);
++    fn ACameraOutputTarget_create(w: *mut ANativeWindow, out: *mut *mut ACameraOutputTarget) -> c_int;
++    fn ACameraOutputTarget_free(t: *mut ACameraOutputTarget);
++    fn ACaptureRequest_addTarget(r: *mut ACaptureRequest, t: *mut ACameraOutputTarget) -> c_int;
++    fn ACaptureRequest_free(r: *mut ACaptureRequest);
++    fn ACameraCaptureSession_setRepeatingRequest(s: *mut ACameraCaptureSession, cbs: *mut c_void, num: c_int, reqs: *mut *mut ACaptureRequest, out_seq: *mut c_int) -> c_int;
++    fn ACameraCaptureSession_close(s: *mut ACameraCaptureSession);
++    fn AImageReader_new(w: c_int, h: c_int, format: c_int, max_images: c_int, out: *mut *mut AImageReader) -> c_int;
++    fn AImageReader_delete(r: *mut AImageReader);
++    fn AImageReader_getWindow(r: *mut AImageReader, out: *mut *mut ANativeWindow) -> c_int;
++    fn AImageReader_acquireLatestImage(r: *mut AImageReader, out: *mut *mut AImage) -> c_int;
++    fn AImage_getWidth(img: *const AImage, out: *mut c_int) -> c_int;
++    fn AImage_getHeight(img: *const AImage, out: *mut c_int) -> c_int;
++    fn AImage_getPlaneData(img: *const AImage, plane: c_int, data: *mut *mut u8, len: *mut c_int) -> c_int;
++    fn AImage_getPlaneRowStride(img: *const AImage, plane: c_int, out: *mut c_int) -> c_int;
++    fn AImage_getPlanePixelStride(img: *const AImage, plane: c_int, out: *mut c_int) -> c_int;
++    fn AImage_delete(img: *mut AImage);
++}
++
++#[link(name = "android")]
++unsafe extern "C" {
++    fn ANativeWindow_release(w: *mut ANativeWindow);
++}
++
++const ACAMERA_OK: c_int = 0;
++const TAG_LENS_FACING: u32 = (8 << 16) + 5;
++const TAG_SENSOR_ORIENTATION: u32 = (14 << 16) + 14;
++const TAG_SCALER_AVAILABLE_STREAM_CONFIGURATIONS: u32 = (13 << 16) + 10;
++const TEMPLATE_PREVIEW: c_int = 1;
++const FORMAT_YUV_420_888: c_int = 0x23;
++const CAP_W: i32 = 1280;
++const CAP_H: i32 = 720;
++
++struct Cam {
++    manager: *mut ACameraManager,
++    device: *mut ACameraDevice,
++    session: *mut ACameraCaptureSession,
++    request: *mut ACaptureRequest,
++    target: *mut ACameraOutputTarget,
++    reader: *mut AImageReader,
++    window: *mut ANativeWindow,
++    container: *mut ACaptureSessionOutputContainer,
++    output: *mut ACaptureSessionOutput,
++    device_cbs: Box<ACameraDeviceStateCallbacks>,
++    session_cbs: Box<ACameraCaptureSessionStateCallbacks>,
++    sensor: i32,
++    w: i32,
++    h: i32,
++}
++
++// SAFETY: a Cam is moved into the worker thread at open and only ever touched there after.
++unsafe impl Send for Cam {}
++
++impl Drop for Cam {
++    fn drop(&mut self) {
++        unsafe {
++            if !self.session.is_null() {
++                ACameraCaptureSession_close(self.session);
++            }
++            if !self.request.is_null() {
++                ACaptureRequest_free(self.request);
++            }
++            if !self.target.is_null() {
++                ACameraOutputTarget_free(self.target);
++            }
++            if !self.device.is_null() {
++                ACameraDevice_close(self.device);
++            }
++            if !self.reader.is_null() {
++                AImageReader_delete(self.reader);
++            }
++            // The session (closed above) held the outputs and window; release ours now, in
++            // container-then-output order so nothing dereferences a freed output. Without these,
++            // every failed or finished scan leaked them (and the window reference) for the process.
++            if !self.container.is_null() {
++                ACaptureSessionOutputContainer_free(self.container);
++            }
++            if !self.output.is_null() {
++                ACaptureSessionOutput_free(self.output);
++            }
++            if !self.window.is_null() {
++                ANativeWindow_release(self.window);
++            }
++            if !self.manager.is_null() {
++                ACameraManager_delete(self.manager);
++            }
++        }
++    }
++}
++
++static CAM_ERROR: AtomicBool = AtomicBool::new(false);
++static WORKER_ALIVE: AtomicBool = AtomicBool::new(false);
++static STOP: AtomicBool = AtomicBool::new(false);
++static PREVIEW: Mutex<Option<(u32, u32, Arc<Vec<u8>>, u64)>> = Mutex::new(None);
++static PREVIEW_VER: AtomicU64 = AtomicU64::new(0);
++static DECODED: Mutex<Option<String>> = Mutex::new(None);
++
++/// One captured frame's products: packed luma (for decoding) and an upright RGBA preview.
++pub struct Frame {
++    pub gray: Vec<u8>,
++    pub w: u32,
++    pub h: u32,
++    pub rgba: Vec<u8>,
++    pub rw: u32,
++    pub rh: u32,
++}
++
++/// Opens the back camera (or the first camera) on a worker thread with a repeating YUV
++/// capture. False when the permission is missing or the HAL refuses. Re-opening while
++/// already open is a no-op success.
++pub fn open_camera() -> bool {
++    if WORKER_ALIVE.load(Ordering::Acquire) {
++        return true;
++    }
++    CAM_ERROR.store(false, Ordering::Release);
++    STOP.store(false, Ordering::Release);
++    match unsafe { open_camera_inner() } {
++        Some(cam) => {
++            WORKER_ALIVE.store(true, Ordering::Release);
++            std::thread::spawn(move || {
++                worker_loop(cam);
++                WORKER_ALIVE.store(false, Ordering::Release);
++            });
++            true
++        }
++        None => false,
++    }
++}
++
++/// Whether the camera worker is running.
++pub fn cam_open() -> bool {
++    WORKER_ALIVE.load(Ordering::Acquire)
++}
++
++/// Stops the worker (it releases the camera on its own thread) and clears pending results.
++pub fn close_camera() {
++    STOP.store(true, Ordering::Release);
++    *PREVIEW.lock().unwrap_or_else(|e| e.into_inner()) = None;
++    *DECODED.lock().unwrap_or_else(|e| e.into_inner()) = None;
++}
++
++/// The latest preview frame (rotated upright, downscaled): dims, pixels, version counter.
++pub fn latest_preview() -> Option<(u32, u32, Arc<Vec<u8>>, u64)> {
++    PREVIEW.lock().unwrap_or_else(|e| e.into_inner()).clone()
++}
++
++/// A decoded QR text since the last call, if any.
++pub fn take_decoded() -> Option<String> {
++    DECODED.lock().unwrap_or_else(|e| e.into_inner()).take()
++}
++
++fn worker_loop(cam: Cam) {
++    let mut frame_no: u64 = 0;
++    while !STOP.load(Ordering::Acquire) && !CAM_ERROR.load(Ordering::Acquire) {
++        let mut image: *mut AImage = ptr::null_mut();
++        let rc = unsafe { AImageReader_acquireLatestImage(cam.reader, &mut image) };
++        if rc != 0 || image.is_null() {
++            std::thread::sleep(std::time::Duration::from_millis(10));
++            continue;
++        }
++        let frame = unsafe { frame_from_image(image, cam.sensor) };
++        unsafe { AImage_delete(image) };
++        let Some(frame) = frame else { continue };
++        frame_no += 1;
++        let ver = PREVIEW_VER.fetch_add(1, Ordering::Relaxed) + 1;
++        *PREVIEW.lock().unwrap_or_else(|e| e.into_inner()) =
++            Some((frame.rw, frame.rh, Arc::new(frame.rgba), ver));
++        if frame_no % 8 == 0 {
++            if let Some(text) = decode(&frame.gray, frame.w, frame.h) {
++                *DECODED.lock().unwrap_or_else(|e| e.into_inner()) = Some(text);
++                break;
++            }
++        }
++    }
++}
++
++/// The capture size to ask for: the largest supported YUV_420_888 output size within the
++/// CAP_W x CAP_H cap, from the camera's stream configurations (format/width/height/
++/// output-or-input tuples, direction 0 = output). The smallest supported size when every
++/// one is over the cap (a session at an unsupported size never configures, so a smaller
++/// supported one always beats the old fixed 1280x720), and a widely supported 640x480 when
++/// the metadata lists none.
++fn pick_yuv_size(configs: &[i32]) -> (i32, i32) {
++    let cap = i64::from(CAP_W) * i64::from(CAP_H);
++    let mut under: Option<(i64, i32, i32)> = None;
++    let mut smallest: Option<(i64, i32, i32)> = None;
++    for t in configs.chunks_exact(4) {
++        let (format, w, h, dir) = (t[0], t[1], t[2], t[3]);
++        if format != FORMAT_YUV_420_888 || dir != 0 || w <= 0 || h <= 0 {
++            continue;
++        }
++        let area = i64::from(w) * i64::from(h);
++        if smallest.is_none_or(|(a, _, _)| area < a) {
++            smallest = Some((area, w, h));
++        }
++        if area <= cap && under.is_none_or(|(a, _, _)| area > a) {
++            under = Some((area, w, h));
++        }
++    }
++    match under.or(smallest) {
++        Some((_, w, h)) => (w, h),
++        None => (640, 480),
++    }
++}
++
++unsafe fn open_camera_inner() -> Option<Cam> {
++    unsafe {
++        let manager = ACameraManager_create();
++        if manager.is_null() {
++            eprintln!("qrscan: ACameraManager_create gave null");
++            return None;
++        }
++        let mut cam = Cam {
++            manager,
++            device: ptr::null_mut(),
++            session: ptr::null_mut(),
++            request: ptr::null_mut(),
++            target: ptr::null_mut(),
++            reader: ptr::null_mut(),
++            window: ptr::null_mut(),
++            container: ptr::null_mut(),
++            output: ptr::null_mut(),
++            device_cbs: Box::new(ACameraDeviceStateCallbacks {
++                context: ptr::null_mut(),
++                on_disconnected: Some(noop_disconnect),
++                on_error: Some(noop_error),
++            }),
++            session_cbs: Box::new(ACameraCaptureSessionStateCallbacks {
++                context: ptr::null_mut(),
++                on_closed: Some(noop_session),
++                on_ready: Some(noop_session),
++                on_active: Some(noop_session),
++            }),
++            sensor: 90,
++            w: CAP_W,
++            h: CAP_H,
++        };
++        let mut list: *mut ACameraIdList = ptr::null_mut();
++        let rc = ACameraManager_getCameraIdList(manager, &mut list);
++        if rc != ACAMERA_OK || list.is_null() {
++            eprintln!("qrscan: getCameraIdList failed rc={rc} list={list:p}");
++            return None;
++        }
++        let raw = &*(list as *const ACameraIdListRaw);
++        let mut picked: Option<(String, i32, Vec<i32>)> = None;
++        for i in 0..raw.num_cameras as usize {
++            let id_ptr = *raw.camera_ids.add(i);
++            if id_ptr.is_null() {
++                continue;
++            }
++            let id = std::ffi::CStr::from_ptr(id_ptr).to_string_lossy().into_owned();
++            let mut meta: *mut ACameraMetadata = ptr::null_mut();
++            let mut facing: i32 = -1;
++            let mut sensor: i32 = 90;
++            let mut configs: Vec<i32> = Vec::new();
++            let rc = ACameraManager_getCameraCharacteristics(manager, id_ptr, &mut meta);
++            if rc == ACAMERA_OK && !meta.is_null() {
++                let mut entry: ACameraMetadataConstEntry = std::mem::zeroed();
++                if ACameraMetadata_getConstEntry(meta, TAG_LENS_FACING, &mut entry) == ACAMERA_OK && entry.count > 0 {
++                    facing = *entry.data.u8_ as i32;
++                }
++                let mut entry2: ACameraMetadataConstEntry = std::mem::zeroed();
++                if ACameraMetadata_getConstEntry(meta, TAG_SENSOR_ORIENTATION, &mut entry2) == ACAMERA_OK && entry2.count > 0 {
++                    sensor = *entry2.data.i32_;
++                }
++                // Copied out before the metadata is freed: the sizes this camera can actually
++                // configure, so the ImageReader asks for a supported one (see pick_yuv_size).
++                let mut entry3: ACameraMetadataConstEntry = std::mem::zeroed();
++                if ACameraMetadata_getConstEntry(meta, TAG_SCALER_AVAILABLE_STREAM_CONFIGURATIONS, &mut entry3) == ACAMERA_OK
++                    && entry3.count > 0 && !entry3.data.i32_.is_null() {
++                    configs = std::slice::from_raw_parts(entry3.data.i32_, entry3.count as usize).to_vec();
++                }
++                ACameraMetadata_free(meta);
++            } else {
++                eprintln!("qrscan: getCameraCharacteristics({id}) failed rc={rc}");
++            }
++            if facing == 1 {
++                picked = Some((id, sensor, configs));
++                break;
++            }
++            if picked.is_none() {
++                picked = Some((id, sensor, configs));
++            }
++        }
++        let num_cameras = raw.num_cameras;
++        ACameraManager_deleteCameraIdList(list);
++        let Some((id, sensor, configs)) = picked else {
++            eprintln!("qrscan: no camera to open ({num_cameras} cameras listed)");
++            return None;
++        };
++        cam.sensor = sensor;
++        let (w, h) = pick_yuv_size(&configs);
++        cam.w = w;
++        cam.h = h;
++        let c_id = match CString::new(id.clone()) {
++            Ok(c) => c,
++            Err(_) => {
++                eprintln!("qrscan: bad camera id {id:?}");
++                return None;
++            }
++        };
++        let rc = ACameraManager_openCamera(manager, c_id.as_ptr(), &mut *cam.device_cbs as *mut _, &mut cam.device);
++        if rc != ACAMERA_OK || cam.device.is_null() {
++            eprintln!("qrscan: openCamera({id}) failed rc={rc} device={:p}", cam.device);
++            return None;
++        }
++        let rc = AImageReader_new(cam.w, cam.h, FORMAT_YUV_420_888, 4, &mut cam.reader);
++        if rc != 0 || cam.reader.is_null() {
++            eprintln!("qrscan: ImageReader_new({}x{}) failed rc={rc}", cam.w, cam.h);
++            return None;
++        }
++        let rc = AImageReader_getWindow(cam.reader, &mut cam.window);
++        if rc != 0 || cam.window.is_null() {
++            eprintln!("qrscan: ImageReader_getWindow failed rc={rc}");
++            return None;
++        }
++        let rc = ACaptureSessionOutputContainer_create(&mut cam.container);
++        if rc != ACAMERA_OK {
++            eprintln!("qrscan: OutputContainer_create failed rc={rc}");
++            return None;
++        }
++        let rc = ACaptureSessionOutput_create(cam.window, &mut cam.output);
++        if rc != ACAMERA_OK {
++            eprintln!("qrscan: CaptureSessionOutput_create failed rc={rc}");
++            return None;
++        }
++        let rc = ACaptureSessionOutputContainer_add(cam.container, cam.output);
++        if rc != ACAMERA_OK {
++            eprintln!("qrscan: OutputContainer_add failed rc={rc}");
++            return None;
++        }
++        let rc = ACameraOutputTarget_create(cam.window, &mut cam.target);
++        if rc != ACAMERA_OK {
++            eprintln!("qrscan: OutputTarget_create failed rc={rc}");
++            return None;
++        }
++        let rc = ACameraDevice_createCaptureRequest(cam.device, TEMPLATE_PREVIEW, &mut cam.request);
++        if rc != ACAMERA_OK {
++            eprintln!("qrscan: createCaptureRequest failed rc={rc}");
++            return None;
++        }
++        let rc = ACaptureRequest_addTarget(cam.request, cam.target);
++        if rc != ACAMERA_OK {
++            eprintln!("qrscan: addTarget failed rc={rc}");
++            return None;
++        }
++        let rc = ACameraDevice_createCaptureSession(cam.device, cam.container, &*cam.session_cbs as *const _, &mut cam.session);
++        if rc != ACAMERA_OK || cam.session.is_null() {
++            eprintln!("qrscan: createCaptureSession({id}, {}x{}) failed rc={rc}", cam.w, cam.h);
++            return None;
++        }
++        let mut requests = [cam.request];
++        let rc = ACameraCaptureSession_setRepeatingRequest(cam.session, ptr::null_mut(), 1, requests.as_mut_ptr(), ptr::null_mut());
++        if rc != ACAMERA_OK {
++            eprintln!("qrscan: setRepeatingRequest failed rc={rc}");
++            return None;
++        }
++        eprintln!("qrscan: camera {id} open, repeating {}x{}", cam.w, cam.h);
++        Some(cam)
++    }
++}
++
++unsafe fn plane(img: *mut AImage, index: c_int) -> Option<(*const u8, i32, i32, i32)> {
++    unsafe {
++        let mut data: *mut u8 = ptr::null_mut();
++        let mut len: c_int = 0;
++        if AImage_getPlaneData(img, index, &mut data, &mut len) != 0 || data.is_null() {
++            return None;
++        }
++        let mut row: c_int = 0;
++        let mut pix: c_int = 1;
++        AImage_getPlaneRowStride(img, index, &mut row);
++        AImage_getPlanePixelStride(img, index, &mut pix);
++        Some((data, len, row, pix))
++    }
++}
++
++/// Packs luma for decoding and converts a downscaled (×½) rotated RGBA preview.
++/// Rotation follows the sensor orientation (90° sensors dominate phones): the frame is
++/// quarter-turned so a portrait phone shows the scene upright.
++unsafe fn frame_from_image(image: *mut AImage, sensor: i32) -> Option<Frame> {
++    unsafe {
++        let mut w: c_int = 0;
++        let mut h: c_int = 0;
++        AImage_getWidth(image, &mut w);
++        AImage_getHeight(image, &mut h);
++        if w <= 0 || h <= 0 {
++            return None;
++        }
++        let (wu, hu) = (w as usize, h as usize);
++        let (yptr, _ylen, yrow, _ypix) = plane(image, 0)?;
++        let (uptr, _ulen, urow, upix) = plane(image, 1)?;
++        let (vptr, _vlen, vrow, vpix) = plane(image, 2)?;
++        let mut gray = vec![0u8; wu * hu];
++        for y in 0..hu {
++            let src = yptr.add(y * yrow as usize);
++            std::ptr::copy_nonoverlapping(src, gray[y * wu..].as_mut_ptr(), wu);
++        }
++        let cw = sensor % 180 == 90;
++        let (rw, rh) = if cw { (hu / 2, wu / 2) } else { (wu / 2, hu / 2) };
++        let mut rgba = vec![0u8; rw * rh * 4];
++        let sample = |ptr: *const u8, row: i32, pix: i32, x: usize, y: usize| -> i32 {
++            unsafe { *ptr.add((y / 2) * row as usize + (x / 2) * pix as usize) as i32 }
++        };
++        for dy in 0..rh {
++            for dx in 0..rw {
++                let (sx, sy) = if cw { (dy * 2, hu - 1 - dx * 2) } else { (dx * 2, dy * 2) };
++                let yv = gray[sy * wu + sx] as i32 - 16;
++                let du = sample(uptr, urow, upix, sx, sy) - 128;
++                let dv = sample(vptr, vrow, vpix, sx, sy) - 128;
++                let r = ((yv * 1192 + dv * 1634) >> 10).clamp(0, 255) as u8;
++                let g = ((yv * 1192 - du * 395 - dv * 833) >> 10).clamp(0, 255) as u8;
++                let b = ((yv * 1192 + du * 2066) >> 10).clamp(0, 255) as u8;
++                let at = (dy * rw + dx) * 4;
++                rgba[at] = r;
++                rgba[at + 1] = g;
++                rgba[at + 2] = b;
++                rgba[at + 3] = 255;
++            }
++        }
++        Some(Frame { gray, w: wu as u32, h: hu as u32, rgba, rw: rw as u32, rh: rh as u32 })
++    }
++}
++
++/// QR decoding lives in the app crate (it owns `rqrr`); it registers its decoder at
++/// startup via [`set_decoder`], and the worker calls it here off the UI thread.
++static DECODER: Mutex<Option<fn(&[u8], u32, u32) -> Option<String>>> = Mutex::new(None);
++
++pub fn set_decoder(f: fn(&[u8], u32, u32) -> Option<String>) {
++    *DECODER.lock().unwrap_or_else(|e| e.into_inner()) = Some(f);
++}
++
++fn decode(gray: &[u8], w: u32, h: u32) -> Option<String> {
++    let guard = DECODER.lock().unwrap_or_else(|e| e.into_inner());
++    guard.as_ref().and_then(|f| f(gray, w, h))
++}

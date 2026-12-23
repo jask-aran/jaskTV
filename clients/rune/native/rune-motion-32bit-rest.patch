@@ -1,0 +1,14 @@
+diff --git a/crates/rune-motion/src/scene.rs b/crates/rune-motion/src/scene.rs
+index 26cb1110e8..f4c38e15c4 100644
+--- a/crates/rune-motion/src/scene.rs
++++ b/crates/rune-motion/src/scene.rs
+@@ -311,7 +311,9 @@ struct Rest {
+     moving: bool,
+ }
+ 
++#[cfg(target_pointer_width = "64")]
+ const _: () = assert!(core::mem::size_of::<Rest>() == 48);
++const _: () = assert!(core::mem::size_of::<Rest>() <= 48);
+ 
+ impl Rest {
+     #[inline]

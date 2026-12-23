@@ -1,0 +1,352 @@
+diff --git a/crates/rune-gpu/src/vulkan/swapchain_policy.rs b/crates/rune-gpu/src/vulkan/swapchain_policy.rs
+--- a/crates/rune-gpu/src/vulkan/swapchain_policy.rs
++++ b/crates/rune-gpu/src/vulkan/swapchain_policy.rs
+@@ -168,15 +168,11 @@
+ 
+ #[inline]
+ pub(super) const fn normalize_suboptimal(raw_suboptimal: bool) -> bool {
+-    #[cfg(target_os = "android")]
+-    {
+-        let _ = raw_suboptimal;
+-        false
+-    }
+-    #[cfg(not(target_os = "android"))]
+-    {
+-        raw_suboptimal
+-    }
++    // Preserve `VK_SUBOPTIMAL_KHR` on every platform, Android included: hosts need the status
++    // to recreate the swapchain instead of presenting against now-stale surface parameters
++    // forever (Fire TV/PowerVR reports suboptimal after rotation/resize). The Android host
++    // throttles its reconfigure so a driver that is permanently suboptimal cannot loop.
++    raw_suboptimal
+ }
+ 
+ #[must_use]
+@@ -366,8 +362,22 @@
+         return Ok(None);
+     };
+     let desired = config.desired_maximum_frame_latency.saturating_add(1).max(caps.min_image_count);
+-    let min_image_count =
++    let mut min_image_count =
+         if caps.max_image_count > 0 { desired.min(caps.max_image_count) } else { desired };
++    let mut present_mode = select_present_mode(config.present_mode, modes);
++    // `VK_PRESENT_MODE_MAILBOX_KHR` is invalid on WSI implementations with fewer than three
++    // swapchain images (PowerVR on Fire TV caps `max_image_count` at 2): request a third image
++    // when the surface allows it, otherwise fall back to `FIFO` (always advertised).
++    if present_mode == vk::PresentModeKHR::MAILBOX && min_image_count < 3 {
++        if caps.max_image_count == 0 || caps.max_image_count >= 3 {
++            min_image_count = min_image_count.max(3);
++            if caps.max_image_count > 0 {
++                min_image_count = min_image_count.min(caps.max_image_count);
++            }
++        } else {
++            present_mode = vk::PresentModeKHR::FIFO;
++        }
++    }
+     let flags = if view_formats.is_some() {
+         vk::SwapchainCreateFlagsKHR::MUTABLE_FORMAT
+     } else {
+@@ -385,7 +395,7 @@
+         image_sharing_mode: vk::SharingMode::EXCLUSIVE,
+         pre_transform: select_pre_transform(caps.supported_transforms, caps.current_transform),
+         composite_alpha: select_composite_alpha(config.alpha_mode, caps.supported_composite_alpha),
+-        present_mode: select_present_mode(config.present_mode, modes),
++        present_mode,
+         clipped: vk::TRUE,
+         old_swapchain,
+         ..Default::default()
+diff --git a/crates/rune-gpu/src/vulkan/swapchain.rs b/crates/rune-gpu/src/vulkan/swapchain.rs
+--- a/crates/rune-gpu/src/vulkan/swapchain.rs
++++ b/crates/rune-gpu/src/vulkan/swapchain.rs
+@@ -377,6 +377,30 @@
+             return Ok(None);
+         };
+         let (extent, vk_format) = (plan.create_info.image_extent, plan.create_info.image_format);
++        if rune_core::env::var_os("RUNE_GPU_LOG").is_some_and(|v| v != "0") {
++            let present_mode_name = match plan.create_info.present_mode {
++                vk::PresentModeKHR::MAILBOX => "MAILBOX",
++                vk::PresentModeKHR::IMMEDIATE => "IMMEDIATE",
++                vk::PresentModeKHR::FIFO_RELAXED => "FIFO_RELAXED",
++                vk::PresentModeKHR::FIFO => "FIFO",
++                _ => "OTHER",
++            };
++            eprintln!(
++                "rune: vkSwapchain extent={}x{} config_format={:?} vk_format={} present_mode={}({}) composite_alpha={} min_image_count={} caps_min_image_count={} caps_max_image_count={} pre_transform={} image_usage={}",
++                plan.create_info.image_extent.width,
++                plan.create_info.image_extent.height,
++                config.format,
++                plan.create_info.image_format.as_raw(),
++                present_mode_name,
++                plan.create_info.present_mode.as_raw(),
++                plan.create_info.composite_alpha.as_raw(),
++                plan.create_info.min_image_count,
++                caps.min_image_count,
++                caps.max_image_count,
++                plan.create_info.pre_transform.as_raw(),
++                plan.create_info.image_usage.as_raw(),
++            );
++        }
+         let mut format_list = vk::ImageFormatListCreateInfo::default();
+         if let Some(vf) = &plan.view_formats {
+             format_list.view_format_count = vf.len() as u32;
+diff --git a/crates/rune-gpu/src/vulkan/swapchain_tests.rs b/crates/rune-gpu/src/vulkan/swapchain_tests.rs
+--- a/crates/rune-gpu/src/vulkan/swapchain_tests.rs
++++ b/crates/rune-gpu/src/vulkan/swapchain_tests.rs
+@@ -918,6 +918,59 @@
+ }
+ 
+ #[test]
++fn mailbox_present_mode_falls_back_to_fifo_below_three_images() {
++    use crate::vulkan::vk_ffi::{ColorSpaceKHR as CS, CompositeAlphaFlagsKHR as CA, Format as F, ImageUsageFlags as U};
++
++    // `MAILBOX` with fewer than three images is invalid on WSI (PowerVR/Fire TV caps
++    // `max_image_count` at 2): bump the count when the surface allows it, else use `FIFO`.
++    let mut cfg = make_test_surface_config();
++    cfg.present_mode = PresentMode::Mailbox;
++    cfg.desired_maximum_frame_latency = 2;
++    let formats = [vk::SurfaceFormatKHR { format: F::B8G8R8A8_SRGB, color_space: CS::SRGB_NONLINEAR }];
++    let modes = [vk::PresentModeKHR::FIFO, vk::PresentModeKHR::MAILBOX];
++    let mk_caps = |min_image_count, max_image_count| vk::SurfaceCapabilitiesKHR {
++        min_image_count,
++        max_image_count,
++        current_extent: vk::Extent2D { width: 640, height: 480 },
++        min_image_extent: vk::Extent2D { width: 1, height: 1 },
++        max_image_extent: vk::Extent2D { width: 4096, height: 4096 },
++        supported_transforms: vk::SurfaceTransformFlagsKHR::IDENTITY,
++        current_transform: vk::SurfaceTransformFlagsKHR::IDENTITY,
++        supported_composite_alpha: CA::OPAQUE,
++        supported_usage_flags: U::COLOR_ATTACHMENT,
++        ..Default::default()
++    };
++    let s_raw = vk::SurfaceKHR::from_raw(0x89);
++    let plan_for = |cfg: &SurfaceConfiguration, caps: &vk::SurfaceCapabilitiesKHR| {
++        plan_swapchain_create(s_raw, cfg, caps, &formats, &modes, false, vk::SwapchainKHR::null())
++            .unwrap()
++            .expect("plan")
++            .create_info
++    };
++
++    // Fire TV shape: latency wants 3 images, the surface caps at 2 -> FIFO with 2 images.
++    let ci = plan_for(&cfg, &mk_caps(2, 2));
++    assert_eq!(ci.present_mode, vk::PresentModeKHR::FIFO);
++    assert_eq!(ci.min_image_count, 2);
++
++    // Surface allows 3 -> keep MAILBOX with 3 images.
++    let ci = plan_for(&cfg, &mk_caps(2, 3));
++    assert_eq!(ci.present_mode, vk::PresentModeKHR::MAILBOX);
++    assert_eq!(ci.min_image_count, 3);
++
++    // Low latency request (1 image wanted) with room to grow -> bump to 3 for MAILBOX.
++    cfg.desired_maximum_frame_latency = 0;
++    let ci = plan_for(&cfg, &mk_caps(1, 3));
++    assert_eq!(ci.present_mode, vk::PresentModeKHR::MAILBOX);
++    assert_eq!(ci.min_image_count, 3);
++
++    // Unlimited max (`0`) also allows the bump.
++    let ci = plan_for(&cfg, &mk_caps(1, 0));
++    assert_eq!(ci.present_mode, vk::PresentModeKHR::MAILBOX);
++    assert_eq!(ci.min_image_count, 3);
++}
++
++#[test]
+ fn cloned_swapchain_texture_and_view_pin_generation_and_reject_post_present_views() {
+     let Some((device, _queue)) = try_open_device() else { return };
+     let shared = &device.0.shared;
+diff --git a/crates/rune-gpu/src/vulkan/exports/surface.rs b/crates/rune-gpu/src/vulkan/exports/surface.rs
+--- a/crates/rune-gpu/src/vulkan/exports/surface.rs
++++ b/crates/rune-gpu/src/vulkan/exports/surface.rs
+@@ -390,8 +390,12 @@
+             self.inner.present_uncommitted.store(true, Ordering::Release);
+             return;
+         };
++        // Only `Good` clears the flag: `Suboptimal` still presented the frame, but the
++        // swapchain no longer optimally matches the surface, so it falls into the `Ok(_)` arm
++        // below and leaves `present_uncommitted` set for `take_present_uncommitted` callers
++        // (desktop redraw, Android reconfigure-on-next-acquire) to recreate the swapchain.
+         match surf.present(&queue, st) {
+-            Ok(SurfaceStatus::Good | SurfaceStatus::Suboptimal) => {
++            Ok(SurfaceStatus::Good) => {
+                 self.inner.present_uncommitted.store(false, Ordering::Release);
+             }
+             Ok(_) => self.inner.present_uncommitted.store(true, Ordering::Release),
+diff --git a/crates/rune-gpu/src/vulkan/texture.rs b/crates/rune-gpu/src/vulkan/texture.rs
+--- a/crates/rune-gpu/src/vulkan/texture.rs
++++ b/crates/rune-gpu/src/vulkan/texture.rs
+@@ -631,7 +631,15 @@
+             usage: vk_view_usage,
+             ..Default::default()
+         };
+-        if self.inner.shared.has_extended_usage
++        // `VkImageViewUsageCreateInfo` is only valid on images created with `EXTENDED_USAGE`,
++        // which owned creation sets solely for mutable-format (alias view_format) images
++        // (`device::create_texture`). Swapchain/external images never carry that flag, so
++        // attaching the struct for them faults strict drivers (PowerVR); omit it there and
++        // let the view inherit the image usage.
++        let created_with_extended_usage = matches!(self.inner.memory, TextureMemoryKind::Owned(_))
++            && self.inner.view_formats.iter().any(|vf| *vf != self.inner.format);
++        if created_with_extended_usage
++            && self.inner.shared.has_extended_usage
+             && view_usage != self.inner.usage
+             && !vk_view_usage.is_empty()
+         {
+diff --git a/crates/rune-host/src/window/surface/wide_color.rs b/crates/rune-host/src/window/surface/wide_color.rs
+--- a/crates/rune-host/src/window/surface/wide_color.rs
++++ b/crates/rune-host/src/window/surface/wide_color.rs
+@@ -141,7 +141,17 @@
+             ));
+         }
+     }
+-    let srgb = caps.formats.iter().copied().find(|f| f.is_srgb()).unwrap_or(first);
++    // Prefer an sRGB format whose linear counterpart is also advertised: some drivers list an
++    // sRGB surface format first with no linear alias (PowerVR/Fire TV), which breaks the
++    // sRGB/linear alias view that `srgb_blend` toggling below relies on. Fall back to the
++    // first sRGB format, then the first advertised format.
++    let srgb = caps
++        .formats
++        .iter()
++        .copied()
++        .find(|f| f.is_srgb() && caps.formats.contains(&f.remove_srgb_suffix()))
++        .or_else(|| caps.formats.iter().copied().find(|f| f.is_srgb()))
++        .unwrap_or(first);
+     if srgb_blend {
+         let non_srgb = srgb.remove_srgb_suffix();
+         if caps.formats.contains(&non_srgb) {
+diff --git a/crates/rune/src/platform/android/surface.rs b/crates/rune/src/platform/android/surface.rs
+--- a/crates/rune/src/platform/android/surface.rs
++++ b/crates/rune/src/platform/android/surface.rs
+@@ -388,6 +388,13 @@
+ struct AttachedSurface {
+     surface: rune_gpu::Surface<'static>,
+     config: rune_gpu::SurfaceConfiguration,
++    /// A `Suboptimal` acquire or present was seen since the last acquire; the next `acquire`
++    /// reconfigures the swapchain once (throttled, see `surface/draw.rs`).
++    suboptimal_pending: bool,
++    /// When the last suboptimal-triggered reconfigure ran, for the 2 s throttle window.
++    suboptimal_last_reconfigure: Option<Instant>,
++    /// Whether the one-line throttled-suboptimal diagnostic already fired for this attach.
++    suboptimal_throttle_logged: bool,
+ }
+ 
+ /// One shared Android `ANativeWindow` swapchain and `Gpu` device reused across every page in the
+@@ -455,7 +462,7 @@
+             present: None,
+             gpu: acquired.gpu,
+             is_vulkan,
+-            surface: Some(AttachedSurface { surface: acquired.surface, config }),
++            surface: Some(AttachedSurface { surface: acquired.surface, config, suboptimal_pending: false, suboptimal_last_reconfigure: None, suboptimal_throttle_logged: false }),
+             alpha,
+             surface_srgb_blend: srgb_blend,
+             requested_transparent: transparent,
+@@ -618,7 +625,7 @@
+             self.has_presented = false;
+             self.gpu_generation = self.gpu_generation.wrapping_add(1).max(1);
+         }
+-        self.surface = Some(AttachedSurface { surface: acquired.surface, config });
++        self.surface = Some(AttachedSurface { surface: acquired.surface, config, suboptimal_pending: false, suboptimal_last_reconfigure: None, suboptimal_throttle_logged: false });
+         self.alpha = alpha;
+         self.surface_srgb_blend = srgb_blend;
+         self.requested_transparent = transparent;
+diff --git a/crates/rune/src/platform/android/surface/draw.rs b/crates/rune/src/platform/android/surface/draw.rs
+--- a/crates/rune/src/platform/android/surface/draw.rs
++++ b/crates/rune/src/platform/android/surface/draw.rs
+@@ -108,28 +108,90 @@
+         if self.gpu.is_lost() {
+             return (Acquire::Missed(Missed::Unconfigured), worker_wait, None);
+         }
++        // Scope for the mutable suboptimal-reconfigure check: `VK_SUBOPTIMAL_KHR` recovery.
++        // A suboptimal acquire on the previous frame sets `suboptimal_pending` below, and a
++        // suboptimal (or otherwise uncommitted) present leaves `take_present_uncommitted`
++        // set (the offloaded present has been waited out by `wait_present` above). Recreate
++        // the swapchain once before acquiring so stale extent/format/transform parameters do
++        // not persist. Throttled to one reconfigure per 2 s: a driver that stays suboptimal
++        // permanently then keeps drawing on the current swapchain (one diagnostic line)
++        // instead of recreating it every frame, while a transient mismatch
++        // (rotation/resize) heals on the first retry.
++        {
++            let Some(attached) = &mut self.surface else {
++                return (Acquire::Missed(Missed::Unconfigured), worker_wait, None);
++            };
++            if attached.config.width == 0 || attached.config.height == 0 {
++                return (Acquire::Missed(Missed::Occluded), worker_wait, None);
++            }
++            let present_uncommitted = attached.surface.take_present_uncommitted();
++            if present_uncommitted || attached.suboptimal_pending {
++                let now = crate::time::now();
++                let throttled = attached
++                    .suboptimal_last_reconfigure
++                    .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(2));
++                if throttled {
++                    attached.suboptimal_pending = false;
++                    if !attached.suboptimal_throttle_logged {
++                        attached.suboptimal_throttle_logged = true;
++                        eprintln!("rune: android surface still suboptimal: deferring swapchain reconfigure (throttled)");
++                    }
++                } else {
++                    match crate::window::configure(&attached.surface, &self.gpu, &attached.config) {
++                        Ok(()) => {
++                            eprintln!("rune: android surface suboptimal/uncommitted present: reconfiguring swapchain");
++                            attached.suboptimal_pending = false;
++                            attached.suboptimal_last_reconfigure = Some(now);
++                            attached.suboptimal_throttle_logged = false;
++                        }
++                        Err(error) => {
++                            let msg = format!("android surface refused suboptimal reconfiguration: {error}");
++                            eprintln!("rune: {msg}");
++                            rune_core::diagnostic::emit(
++                                rune_core::diagnostic::DiagnosticSubsystem::Surface,
++                                rune_core::diagnostic::DiagnosticSeverity::Error,
++                                rune_core::diagnostic::DiagnosticCode::SurfaceConfigureFailed,
++                                None,
++                                &msg,
++                            );
++                            attached.suboptimal_pending = false;
++                        }
++                    }
++                }
++            }
++        }
+         let Some(attached) = &self.surface else {
+             return (Acquire::Missed(Missed::Unconfigured), worker_wait, None);
+         };
+-        if attached.config.width == 0 || attached.config.height == 0 {
+-            return (Acquire::Missed(Missed::Occluded), worker_wait, None);
+-        }
+         let mut image_timer = ImageAcquireTimer::new(measure_image, worker_wait);
+         let gpu = &self.gpu;
++        let mut saw_suboptimal = false;
+         let got = acquire_guarded(
+             || gpu.is_lost(),
+             true,
+-            || match image_timer.record(|| attached.surface.get_current_texture()) {
+-                rune_gpu::CurrentSurfaceTexture::Success(f) | rune_gpu::CurrentSurfaceTexture::Suboptimal(f) => {
+-                    AcquireOutcome::Ready(f)
++            || {
++                // Finite acquire timeout (one-shot, re-armed per attempt): without it a
++                // stalled SurfaceFlinger blocks `vkAcquireNextImageKHR` indefinitely on
++                // this Choreographer/UI thread. A `Timeout` surfaces as `Missed::Timeout`
++                // (`Other` arm) and retries on the next frame via `EmbedSurfaceHealth`.
++                let _ = attached.surface.set_next_acquire_timeout(Some(Duration::from_millis(4)));
++                match image_timer.record(|| attached.surface.get_current_texture()) {
++                    rune_gpu::CurrentSurfaceTexture::Success(f) => AcquireOutcome::Ready(f),
++                    rune_gpu::CurrentSurfaceTexture::Suboptimal(f) => {
++                        saw_suboptimal = true;
++                        AcquireOutcome::Ready(f)
++                    }
++                    rune_gpu::CurrentSurfaceTexture::Outdated | rune_gpu::CurrentSurfaceTexture::Lost => {
++                        AcquireOutcome::OutdatedOrLost
++                    }
++                    _ => AcquireOutcome::Other,
+                 }
+-                rune_gpu::CurrentSurfaceTexture::Outdated | rune_gpu::CurrentSurfaceTexture::Lost => {
+-                    AcquireOutcome::OutdatedOrLost
+-                }
+-                _ => AcquireOutcome::Other,
+             },
+             || crate::window::configure(&attached.surface, gpu, &attached.config),
+         );
++        if saw_suboptimal && let Some(a) = &mut self.surface {
++            a.suboptimal_pending = true;
++        }
+         (got, worker_wait, image_timer.finish())
+     }
+ 

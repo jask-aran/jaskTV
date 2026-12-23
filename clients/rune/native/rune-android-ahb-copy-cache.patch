@@ -1,0 +1,692 @@
+diff --git a/crates/rune-media-surface/src/native_surface/android.rs b/crates/rune-media-surface/src/native_surface/android.rs
+index 1cb93810c3..17469ca49a 100644
+--- a/crates/rune-media-surface/src/native_surface/android.rs
++++ b/crates/rune-media-surface/src/native_surface/android.rs
+@@ -12,8 +12,11 @@
+ //!   (`R8G8B8X8_UNORM` forces alpha to `1.0` via `VkImageView` component swizzle) and cached by
+ //!   AHB allocation identity across `ImageReader` cycles.
+ //! - Known RGB formats advertising `TRANSFER_SRC` without linear-filterable `SAMPLED_IMAGE` fall
+-//!   back to copying into a 3-slot pooled `rune_gpu::Texture`. The copy path is also forced when
+-//!   `ImportCapabilities::prefer_copy` is set (PowerVR auto-detection or `RUNE_AHB_FORCE_COPY`),
++//!   back to copying into a 3-slot pooled `rune_gpu::Texture`; the imported `TRANSFER_SRC`
++//!   source image is cached by AHB allocation identity (ring lease held until the copy
++//!   retires) so steady-state frames pay no per-frame Vulkan import. The copy path is also
++//!   forced when `ImportCapabilities::prefer_copy` is set (PowerVR auto-detection or
++//!   `RUNE_AHB_FORCE_COPY`),
+ //!   where direct sampling of GLES-written buffers corrupts the picture. `*_SRGB` twins reported
+ //!   by a driver are imported through their UNORM twin format so sampling does not decode twice.
+ //! - Opaque/vendor-tiled MediaCodec YUV buffers (`VK_FORMAT_UNDEFINED` + `VkExternalFormatANDROID`)
+diff --git a/crates/rune-media-surface/src/native_surface/android/abi.rs b/crates/rune-media-surface/src/native_surface/android/abi.rs
+index 1f01075f37..01524c6e31 100644
+--- a/crates/rune-media-surface/src/native_surface/android/abi.rs
++++ b/crates/rune-media-surface/src/native_surface/android/abi.rs
+@@ -333,7 +333,9 @@ pub(crate) enum ImportMode {
+         opaque_alpha: bool,
+     },
+     /// Fallback for `TRANSFER_SRC`-only standard RGB formats lacking linear-filterable
+-    /// `SAMPLED_IMAGE`: copy into a 3-slot pooled `rune_gpu::Texture`.
++    /// `SAMPLED_IMAGE`: copy into a 3-slot pooled `rune_gpu::Texture`. The imported
++    /// `TRANSFER_SRC` source image is cached by [`AhbCacheKey`] in the importer's
++    /// direct-copy source ring, so steady state costs no per-frame VkImage/memory import.
+     DirectCopy {
+         wgpu_format: rune_gpu::TextureFormat,
+         opaque_alpha: bool,
+@@ -466,3 +468,83 @@ impl<T: Clone> ExternalSlotRing<AhbCacheKey, T> {
+         self.insert_with_bytes(key, 0, value)
+     }
+ }
++
++/// Whether a cached direct-copy source entry may serve a frame whose validated descriptor
++/// has alpha opacity `validated_opaque_alpha`. A mismatch makes the ring evict the idle
++/// entry and miss, so a route/format change re-imports instead of reusing a stale entry.
++pub(crate) const fn direct_copy_entry_matches(
++    entry_opaque_alpha: bool,
++    validated_opaque_alpha: bool,
++) -> bool {
++    entry_opaque_alpha == validated_opaque_alpha
++}
++
++/// Hits between periodic `RUNE_GPU_LOG` direct-copy cache rollup lines.
++pub(crate) const COPY_CACHE_ROLLUP_EVERY: u64 = 120;
++
++/// Counters for the direct-copy AHB source cache (see `android/importer/pools.rs`).
++///
++/// `reuse` in log lines mirrors `hits`: a hit reuses the previously imported `VkImage`/
++/// `VkDeviceMemory`/`VkImageView` instead of allocating a new import. `max_wait` is the
++/// high-water mark of frames queued in one not-yet-flushed copy/blit batch (the cache
++/// itself never blocks: a leased entry falls back to a one-shot import, counted in
++/// `in_use_fallbacks`). Counting is unconditional (a few integer ops per copy frame);
++/// lines print only while `RUNE_GPU_LOG` is enabled.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub(crate) struct CopyCacheStats {
++    pub(crate) hits: u64,
++    pub(crate) misses: u64,
++    pub(crate) allocs: u64,
++    pub(crate) in_use_fallbacks: u64,
++    pub(crate) depth: u64,
++    pub(crate) max_depth: u64,
++    pub(crate) max_wait: u64,
++}
++
++impl CopyCacheStats {
++    /// Records a hit at ring `depth`; returns `true` when a rollup log line is due.
++    pub(crate) fn record_hit(&mut self, depth: usize) -> bool {
++        self.hits = self.hits.saturating_add(1);
++        self.observe_depth(depth);
++        self.hits % COPY_CACHE_ROLLUP_EVERY == 0
++    }
++
++    /// Records a clean miss at ring `depth` (an import follows).
++    pub(crate) fn record_miss(&mut self, depth: usize) {
++        self.misses = self.misses.saturating_add(1);
++        self.observe_depth(depth);
++    }
++
++    /// Records a miss because the matching entry is still leased by an in-flight copy;
++    /// the frame falls back to a one-shot (uncached) import rather than waiting.
++    pub(crate) fn record_in_use(&mut self, depth: usize) {
++        self.misses = self.misses.saturating_add(1);
++        self.in_use_fallbacks = self.in_use_fallbacks.saturating_add(1);
++        self.observe_depth(depth);
++    }
++
++    /// Records one fresh Vulkan import (`vkCreateImage` + dedicated AHB memory) at `depth`.
++    pub(crate) fn record_alloc(&mut self, depth: usize) {
++        self.allocs = self.allocs.saturating_add(1);
++        self.observe_depth(depth);
++    }
++
++    /// Notes the current ring depth (`depth <= MAX_CACHED_AHBS`, so the `usize -> u64`
++    /// cast is lossless on 32-bit ABIs too) and its high-water mark.
++    pub(crate) fn observe_depth(&mut self, depth: usize) {
++        let depth = u64::try_from(depth).unwrap_or(u64::MAX);
++        self.depth = depth;
++        self.max_depth = self.max_depth.max(depth);
++    }
++
++    /// Hits are reuses: each hit reuses a previously imported image instead of importing.
++    pub(crate) const fn reuse(&self) -> u64 {
++        self.hits
++    }
++
++    /// Notes how many frames are queued in the current unflushed batch.
++    pub(crate) fn observe_wait(&mut self, waiting: usize) {
++        let waiting = u64::try_from(waiting).unwrap_or(u64::MAX);
++        self.max_wait = self.max_wait.max(waiting);
++    }
++}
+diff --git a/crates/rune-media-surface/src/native_surface/android/acquire.rs b/crates/rune-media-surface/src/native_surface/android/acquire.rs
+index db87189fae..059f155256 100644
+--- a/crates/rune-media-surface/src/native_surface/android/acquire.rs
++++ b/crates/rune-media-surface/src/native_surface/android/acquire.rs
+@@ -18,7 +18,8 @@ use super::ycbcr_blit::BlitInFlight;
+ /// Per-frame temporary resources held until the GPU copy/blit submission completes.
+ pub(super) struct InFlightFrame {
+     // Field order matters: Vulkan blit descriptor/source handles destroy/drop first, then
+-    // `src_lease` (keeping the cached blit source slot occupied), then `target` (retaining the
++    // `src_lease` (keeping the cached blit/direct-copy source slot occupied until the copy
++    // or blit retires), then `target` (retaining the
+     // pooled `rune_gpu::Texture` and its blit `VkFramebuffer`/`VkImageView`/`VkImage` drop callback),
+     // then `lease` (keeping the 3-slot pool entry occupied), then `ahb` releases its NDK refcount
+     // (`AHardwareBuffer_release`), and finally `release` notifies the producer once.
+diff --git a/crates/rune-media-surface/src/native_surface/android/importer.rs b/crates/rune-media-surface/src/native_surface/android/importer.rs
+index 080e449a12..a2400a20a3 100644
+--- a/crates/rune-media-surface/src/native_surface/android/importer.rs
++++ b/crates/rune-media-surface/src/native_surface/android/importer.rs
+@@ -1,7 +1,7 @@
+ //! Per-device Android `AHardwareBuffer` importer, direct-sample / YCbCr source caches, 3-slot
+ //! copy/blit target pools, and batched submission.
+ 
+-use super::abi::{CacheLookup, ExternalQueueFamily};
++use super::abi::{CacheLookup, CopyCacheStats, ExternalQueueFamily};
+ use super::acquire::{self, InFlightFrame};
+ use super::vulkan::{self, AlphaFill, ImportedAhbImage};
+ use super::ycbcr_blit::YcbcrBlitCache;
+@@ -14,11 +14,21 @@ use std::time::Duration;
+ mod pools;
+ mod submit;
+ 
+-use self::pools::{BlitPool, BlitSourceEntry, BlitSourcePool, CopyPool, DirectAhbEntry, DirectAhbPool};
++use self::pools::{
++    BlitPool, BlitSourceEntry, BlitSourcePool, CopyPool, CopySourceEntry, CopySourcePool,
++    DirectAhbEntry, DirectAhbPool,
++};
+ 
+ /// How long the read worker waits for a copy/blit submission before giving up.
+ const READ_TIMEOUT: Duration = Duration::from_secs(10);
+ 
++/// Whether `RUNE_GPU_LOG` enables the direct-copy cache counter lines (cached: the gate is
++/// consulted on the per-frame copy path, unlike the per-import gate in `vulkan.rs`).
++fn copy_cache_diag_enabled() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| rune_core::env::var_os("RUNE_GPU_LOG").is_some_and(|v| v != "0"))
++}
++
+ struct PendingFrame {
+     state: Arc<HardwareBufferState>,
+     textures: [rune_gpu::Texture; 2],
+@@ -29,13 +39,16 @@ struct PendingFrame {
+ pub(crate) struct Importer {
+     // Field order matters:
+     // 1. `reads` drops first (joining the worker thread and retiring all in-flight copy/blit work).
+-    // 2. `direct_cache`, `blit_sources`, `copies`, `blits`, `alpha_fill` drop next so cached
+-    //    `VkImageView`s and `VkFramebuffer`s are destroyed before `ycbcr` destroys cached
++    // 2. `direct_cache`, `copy_sources`, `blit_sources`, `copies`, `blits`, `alpha_fill` drop
++    //    next so cached `VkImageView`s and `VkFramebuffer`s are destroyed before `ycbcr`
++    //    destroys cached
+     //    `VkSamplerYcbcrConversion`s, pipelines, and render passes.
+     // 3. `ycbcr` drops after all views and framebuffers.
+     // 4. `device` drops last.
+     reads: ReadWorker<(rune_gpu::SubmissionIndex, OnRead)>,
+     direct_cache: Vec<DirectAhbPool>,
++    copy_sources: Vec<CopySourcePool>,
++    copy_stats: CopyCacheStats,
+     blit_sources: Vec<BlitSourcePool>,
+     copies: Vec<CopyPool>,
+     blits: Vec<BlitPool>,
+@@ -87,6 +100,8 @@ impl Importer {
+         Ok(Self {
+             reads,
+             direct_cache: Vec::new(),
++            copy_sources: Vec::new(),
++            copy_stats: CopyCacheStats::default(),
+             blit_sources: Vec::new(),
+             copies: Vec::new(),
+             blits: Vec::new(),
+@@ -119,14 +134,20 @@ impl Importer {
+ 
+     pub(crate) fn forget_gone(&mut self, mut is_live_ahb: impl FnMut(usize) -> bool) -> bool {
+         let before = self.direct_cache.len()
++            + self.copy_sources.len()
+             + self.blit_sources.len()
+             + self.copies.len()
+             + self.blits.len();
+         self.direct_cache.retain(|p| is_live_ahb(p.surface));
++        self.copy_sources.retain(|p| is_live_ahb(p.surface));
+         self.blit_sources.retain(|p| is_live_ahb(p.surface));
+         self.copies.retain(|p| is_live_ahb(p.surface));
+         self.blits.retain(|p| is_live_ahb(p.surface));
+-        self.direct_cache.len() + self.blit_sources.len() + self.copies.len() + self.blits.len()
++        self.direct_cache.len()
++            + self.copy_sources.len()
++            + self.blit_sources.len()
++            + self.copies.len()
++            + self.blits.len()
+             < before
+     }
+ 
+@@ -155,6 +176,27 @@ impl Importer {
+         (bytes, slots)
+     }
+ 
++    /// Emits one `RUNE_GPU_LOG` direct-copy cache counter line (no-op unless enabled).
++    /// `alloc`/`in_use` events log immediately; hits log on the periodic rollup, so a
++    /// healthy steady state shows `copy_cache_alloc` stop advancing after warm-up.
++    fn log_copy_cache(&self, event: &str, surface: usize, size: [u32; 2]) {
++        if copy_cache_diag_enabled() {
++            let s = &self.copy_stats;
++            eprintln!(
++                "rune: ahb copy-cache event={event} surface={surface} size={}x{} copy_cache_hit={} copy_cache_miss={} copy_cache_alloc={} copy_cache_reuse={} copy_cache_depth={} copy_cache_max_depth={} copy_cache_in_use={} copy_cache_max_wait={}",
++                size[0],
++                size[1],
++                s.hits,
++                s.misses,
++                s.allocs,
++                s.reuse(),
++                s.depth,
++                s.max_depth,
++                s.in_use_fallbacks,
++                s.max_wait,
++            );
++        }
++    }
+ 
+     pub(super) fn import(
+         &mut self,
+@@ -236,7 +278,50 @@ impl Importer {
+         }
+         let direct_in_use = matches!(direct_lookup, CacheLookup::InUse);
+ 
+-        // Fast path 2: steady-state YCbCr/external AHB source cache hit (zero image/memory/view
++        // Fast path 2: steady-state direct-copy AHB source cache hit (zero VkImage/memory/view
++        // import per frame; the cached TRANSFER_SRC image is copied into the pooled target
++        // under a fresh ring lease held in flight until the copy submission retires). The
++        // entry exists only if a previous import of this exact AHB identity planned
++        // DirectCopy, so a hit needs no Vulkan property re-query or route re-plan.
++        let copy_lookup = self.lookup_copy_cache(
++            surface,
++            frame.validated.size,
++            frame.ahb_format(),
++            cache_key,
++            frame.validated.opaque_alpha,
++        );
++        let copy_in_use = matches!(copy_lookup, CacheLookup::InUse);
++        match copy_lookup {
++            CacheLookup::Hit { value: entry, lease: src_lease } => {
++                let rollup_due =
++                    self.copy_stats.record_hit(self.copy_cache_depth(surface));
++                if rollup_due {
++                    self.log_copy_cache("rollup", surface, frame.validated.size);
++                }
++                drop(owned_ahb);
++                return self.enqueue_direct_copy(
++                    queue,
++                    surface,
++                    frame,
++                    batch,
++                    entry.texture,
++                    entry.raw_image,
++                    entry.wgpu_format,
++                    entry.opaque_alpha,
++                    Some(src_lease),
++                    wait_sem,
++                );
++            }
++            CacheLookup::InUse => {
++                self.copy_stats.record_in_use(self.copy_cache_depth(surface));
++                self.log_copy_cache("in_use", surface, frame.validated.size);
++            }
++            // Plain miss: recorded in the DirectCopy branch below once the route is
++            // confirmed, so sample/blit-routed frames do not pollute the counters.
++            CacheLookup::Miss => {}
++        }
++
++        // Fast path 3: steady-state YCbCr/external AHB source cache hit (zero image/memory/view
+         // create/destroy per frame across ImageReader cycles).
+         let blit_lookup = self.lookup_blit_source_cache(
+             surface,
+@@ -305,49 +390,41 @@ impl Importer {
+             }
+             ImportedAhbImage::DirectCopy { texture, raw_image, wgpu_format, opaque_alpha } => {
+                 drop(owned_ahb);
+-                let (target, lease) =
+-                    self.acquire_copy(surface, frame.validated.size, wgpu_format, opaque_alpha);
+-                let mut encoder = self.pending_copy.take().unwrap_or_else(|| {
+-                    self.device.create_command_encoder(&rune_gpu::CommandEncoderDescriptor {
+-                        label: Some("ahb copy"),
+-                    })
+-                });
+-                let full = rune_gpu::Extent3d {
+-                    width: frame.validated.size[0],
+-                    height: frame.validated.size[1],
+-                    depth_or_array_layers: 1,
+-                };
+-                encoder.copy_texture_to_texture(
+-                    texture.as_image_copy(),
+-                    target.as_image_copy(),
+-                    full,
+-                );
+-                if opaque_alpha {
+-                    self.alpha_fill.fill_alpha_one(&self.device, &mut encoder, &target, wgpu_format);
+-                }
+-                self.pending_copy = Some(encoder);
+-                self.pending_copy_sources.push((texture, raw_image));
+-                if let Some(sem) = wait_sem {
+-                    self.pending_wait_sems.push(sem);
+-                }
+-                let textures = [target.clone(), target];
+-                self.pending_batch.push(PendingFrame {
+-                    state: frame.state.clone(),
+-                    textures: textures.clone(),
+-                    lease: lease.clone(),
+-                    in_flight: InFlightFrame {
+-                        blit: None,
+-                        src_lease: None,
+-                        target: Some(textures[0].clone()),
+-                        lease: lease.clone(),
+-                        ahb: frame.state.take_ahb(),
+-                        release: frame.state.take_release(),
+-                    },
+-                });
+-                if !batch {
+-                    self.flush_batch(queue);
++                // Cache the fresh import for the next cycle of this AHB slot unless this
++                // frame already fell back one-shot because the cached entry is leased.
++                if !copy_in_use {
++                    self.copy_stats.record_miss(self.copy_cache_depth(surface));
+                 }
+-                Ok(fence::ImportStep::Ready((textures, lease)))
++                let src_lease = if copy_in_use {
++                    None
++                } else {
++                    self.insert_copy_cache(
++                        surface,
++                        frame.validated.size,
++                        frame.ahb_format(),
++                        cache_key,
++                        CopySourceEntry {
++                            texture: texture.clone(),
++                            raw_image,
++                            wgpu_format,
++                            opaque_alpha,
++                        },
++                    )
++                };
++                self.copy_stats.record_alloc(self.copy_cache_depth(surface));
++                self.log_copy_cache("alloc", surface, frame.validated.size);
++                self.enqueue_direct_copy(
++                    queue,
++                    surface,
++                    frame,
++                    batch,
++                    texture,
++                    raw_image,
++                    wgpu_format,
++                    opaque_alpha,
++                    src_lease,
++                    wait_sem,
++                )
+             }
+             ImportedAhbImage::YcbcrBlit { image, memory, key } => {
+                 drop(owned_ahb);
+diff --git a/crates/rune-media-surface/src/native_surface/android/importer/pools.rs b/crates/rune-media-surface/src/native_surface/android/importer/pools.rs
+index 334d860bfe..275a937b74 100644
+--- a/crates/rune-media-surface/src/native_surface/android/importer/pools.rs
++++ b/crates/rune-media-surface/src/native_surface/android/importer/pools.rs
+@@ -1,7 +1,7 @@
+ //! Per-surface direct-sample, YCbCr source, copy, and blit target pools of the
+ //! [`Importer`](super::Importer).
+ 
+-use super::super::abi::{AhbCacheKey, AhbSlotRing, CacheLookup};
++use super::super::abi::{AhbCacheKey, AhbSlotRing, CacheLookup, direct_copy_entry_matches};
+ use super::super::blit_target::BlitTarget;
+ use super::super::ycbcr_blit::CachedBlitSource;
+ use super::Importer;
+@@ -24,6 +24,24 @@ pub(super) struct DirectAhbPool {
+     pub(super) slots: AhbSlotRing<DirectAhbEntry>,
+ }
+ 
++/// A cached direct-copy source import: the `TRANSFER_SRC` `rune_gpu::Texture` wrapping the
++/// imported `VkImage`/`VkDeviceMemory` for one AHB allocation identity, plus the planned
++/// copy format/alpha handling so a hit can enqueue the copy without re-planning the import.
++#[derive(Clone)]
++pub(super) struct CopySourceEntry {
++    pub(super) texture: rune_gpu::Texture,
++    pub(super) raw_image: rune_gpu::vk::Image,
++    pub(super) wgpu_format: rune_gpu::TextureFormat,
++    pub(super) opaque_alpha: bool,
++}
++
++pub(super) struct CopySourcePool {
++    pub(super) surface: usize,
++    pub(super) size: [u32; 2],
++    pub(super) ahb_format: u32,
++    pub(super) slots: AhbSlotRing<CopySourceEntry>,
++}
++
+ #[derive(Clone)]
+ pub(super) struct BlitSourceEntry {
+     pub(super) explicit_color: Option<ColorInfo>,
+@@ -112,6 +130,69 @@ impl Importer {
+         pool.slots.insert(cache_key, entry)
+     }
+ 
++    /// Probes the direct-copy source cache for `cache_key`. A hit reuses the previously
++    /// imported `TRANSFER_SRC` image (no `vkCreateImage`/`vkAllocateMemory`/view create);
++    /// the returned lease keeps the entry leased until the copy submission retires, so the
++    /// image is never re-entered while a previous copy still reads it. `InUse` means the
++    /// caller must import one-shot (uncached) for this frame instead of waiting.
++    pub(super) fn lookup_copy_cache(
++        &mut self,
++        surface: usize,
++        size: [u32; 2],
++        ahb_format: u32,
++        cache_key: AhbCacheKey,
++        validated_opaque_alpha: bool,
++    ) -> CacheLookup<CopySourceEntry> {
++        let Some(pool) = self.copy_sources.iter_mut().find(|p| p.surface == surface) else {
++            return CacheLookup::Miss;
++        };
++        if pool.size != size || pool.ahb_format != ahb_format {
++            pool.size = size;
++            pool.ahb_format = ahb_format;
++            pool.slots.clear();
++            return CacheLookup::Miss;
++        }
++        pool.slots
++            .lookup(cache_key, |e| direct_copy_entry_matches(e.opaque_alpha, validated_opaque_alpha))
++    }
++
++    pub(super) fn insert_copy_cache(
++        &mut self,
++        surface: usize,
++        size: [u32; 2],
++        ahb_format: u32,
++        cache_key: AhbCacheKey,
++        entry: CopySourceEntry,
++    ) -> Option<Arc<()>> {
++        let i = match self.copy_sources.iter().position(|p| p.surface == surface) {
++            Some(i) => i,
++            None => {
++                self.copy_sources.push(CopySourcePool {
++                    surface,
++                    size,
++                    ahb_format,
++                    slots: AhbSlotRing::new(),
++                });
++                self.copy_sources.len() - 1
++            }
++        };
++        let pool = &mut self.copy_sources[i];
++        if pool.size != size || pool.ahb_format != ahb_format {
++            pool.size = size;
++            pool.ahb_format = ahb_format;
++            pool.slots.clear();
++        }
++        pool.slots.insert(cache_key, entry)
++    }
++
++    pub(super) fn copy_cache_depth(&self, surface: usize) -> usize {
++        self.copy_sources
++            .iter()
++            .find(|p| p.surface == surface)
++            .map(|p| p.slots.len())
++            .unwrap_or(0)
++    }
++
+     pub(super) fn lookup_blit_source_cache(
+         &mut self,
+         surface: usize,
+diff --git a/crates/rune-media-surface/src/native_surface/android/importer/submit.rs b/crates/rune-media-surface/src/native_surface/android/importer/submit.rs
+index c2f6d3e1f2..2d90801f84 100644
+--- a/crates/rune-media-surface/src/native_surface/android/importer/submit.rs
++++ b/crates/rune-media-surface/src/native_surface/android/importer/submit.rs
+@@ -80,6 +80,69 @@ impl Importer {
+         );
+     }
+ 
++    /// Records a direct-copy `TRANSFER_SRC -> pooled target` copy for `texture`/`raw_image`
++    /// (freshly imported or reused from the copy-source cache) into the pending batch.
++    /// `src_lease` is the copy-cache ring lease for a cached source (`None` for a one-shot
++    /// import): it is held in `InFlightFrame::src_lease` until the copy submission retires,
++    /// so a cached image is never re-entered, evicted, or handed to the producer again
++    /// while the GPU copy may still read it. The source texture itself also stays alive in
++    /// `pending_copy_sources` until the batch is submitted, as before.
++    #[allow(clippy::too_many_arguments)]
++    pub(super) fn enqueue_direct_copy(
++        &mut self,
++        queue: &rune_gpu::Queue,
++        surface: usize,
++        frame: &HardwareBuffer,
++        batch: bool,
++        texture: rune_gpu::Texture,
++        raw_image: rune_gpu::vk::Image,
++        wgpu_format: rune_gpu::TextureFormat,
++        opaque_alpha: bool,
++        src_lease: Option<Arc<()>>,
++        wait_sem: Option<rune_gpu::vk::Semaphore>,
++    ) -> Result<fence::ImportStep<([rune_gpu::Texture; 2], Option<Arc<()>>)>, String> {
++        let (target, lease) =
++            self.acquire_copy(surface, frame.validated.size, wgpu_format, opaque_alpha);
++        let mut encoder = self.pending_copy.take().unwrap_or_else(|| {
++            self.device.create_command_encoder(&rune_gpu::CommandEncoderDescriptor {
++                label: Some("ahb copy"),
++            })
++        });
++        let full = rune_gpu::Extent3d {
++            width: frame.validated.size[0],
++            height: frame.validated.size[1],
++            depth_or_array_layers: 1,
++        };
++        encoder.copy_texture_to_texture(texture.as_image_copy(), target.as_image_copy(), full);
++        if opaque_alpha {
++            self.alpha_fill.fill_alpha_one(&self.device, &mut encoder, &target, wgpu_format);
++        }
++        self.pending_copy = Some(encoder);
++        self.pending_copy_sources.push((texture, raw_image));
++        if let Some(sem) = wait_sem {
++            self.pending_wait_sems.push(sem);
++        }
++        self.copy_stats.observe_wait(self.pending_batch.len().saturating_add(1));
++        let textures = [target.clone(), target];
++        self.pending_batch.push(PendingFrame {
++            state: frame.state.clone(),
++            textures: textures.clone(),
++            lease: lease.clone(),
++            in_flight: InFlightFrame {
++                blit: None,
++                src_lease,
++                target: Some(textures[0].clone()),
++                lease: lease.clone(),
++                ahb: frame.state.take_ahb(),
++                release: frame.state.take_release(),
++            },
++        });
++        if !batch {
++            self.flush_batch(queue);
++        }
++        Ok(fence::ImportStep::Ready((textures, lease)))
++    }
++
+     #[allow(clippy::too_many_arguments)]
+     pub(super) fn enqueue_ycbcr_blit(
+         &mut self,
+diff --git a/crates/rune-media-surface/src/native_surface/android_tests.rs b/crates/rune-media-surface/src/native_surface/android_tests.rs
+index 4e40fcea3c..2e27c8dcb5 100644
+--- a/crates/rune-media-surface/src/native_surface/android_tests.rs
++++ b/crates/rune-media-surface/src/native_surface/android_tests.rs
+@@ -16,9 +16,10 @@ use abi::{
+     AHARDWAREBUFFER_FORMAT_Y8CB8CR8_420, AHARDWAREBUFFER_FORMAT_YCBCR_P010,
+     AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER, AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE,
+     AHARDWAREBUFFER_USAGE_PROTECTED_CONTENT, AHardwareBufferDesc, AccessMask, AhbBarrierSpec,
+-    AhbCacheKey, AhbFormatClass, AhbSlotRing, CacheLookup, ExternalQueueFamily, ImageLayout,
+-    ImportCapabilities, ImportMode, MAX_CACHED_AHBS, PipelineStage, ReadTarget, TransferPhase,
+-    VK_QUEUE_FAMILY_EXTERNAL, VK_QUEUE_FAMILY_FOREIGN_EXT, VulkanAhbFormatInfo,
++    AhbCacheKey, AhbFormatClass, AhbSlotRing, COPY_CACHE_ROLLUP_EVERY, CacheLookup, CopyCacheStats,
++    ExternalQueueFamily, ImageLayout, ImportCapabilities, ImportMode, MAX_CACHED_AHBS,
++    PipelineStage, ReadTarget, TransferPhase, VK_QUEUE_FAMILY_EXTERNAL,
++    VK_QUEUE_FAMILY_FOREIGN_EXT, VulkanAhbFormatInfo, direct_copy_entry_matches,
+     direct_wgpu_format_for_vk, is_powervr_adapter, plan_import_mode, resolve_prefer_copy,
+     select_memory_type, select_ycbcr_linear_filter, unorm_twin_vk_format, validate_desc,
+ };
+@@ -664,6 +665,97 @@ fn ahb_slot_ring_reuses_idle_buffers_guards_in_flight_and_bounds_lru() {
+     drop(leases);
+ }
+ 
++#[test]
++fn direct_copy_source_cache_reuses_slots_guards_in_flight_and_counts() {
++    fn key(id: u64, ptr: usize) -> AhbCacheKey {
++        AhbCacheKey {
++            buffer_id: Some(id),
++            raw_ptr: ptr,
++            width: 1920,
++            height: 800,
++            stride: 1920,
++            ahb_format: AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM,
++            usage: AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE,
++        }
++    }
++
++    // Entry mirrors `CopySourceEntry`: (planned wgpu-format marker, opaque_alpha).
++    fn matches(e: &(u32, bool)) -> bool {
++        direct_copy_entry_matches(e.1, false)
++    }
++
++    let mut ring: AhbSlotRing<(u32, bool)> = AhbSlotRing::new();
++    let mut stats = CopyCacheStats::default();
++
++    // 3-slot producer ring cycling 12 frames, copy retiring before the slot recycles:
++    // frames 0..3 import once each, frames 3..12 are pure reuse hits (zero new imports).
++    let mut prev_lease = None;
++    for frame_idx in 0u32..12 {
++        let slot_id = u64::from(frame_idx % 3) + 1;
++        let k = key(slot_id, (slot_id as usize) * 0x1000);
++        if frame_idx >= 3 {
++            drop(prev_lease.take());
++        }
++        if frame_idx < 3 {
++            assert_eq!(ring.lookup(k, matches), CacheLookup::Miss);
++            stats.record_miss(ring.len());
++            let lease = ring.insert(k, (slot_id as u32, false)).expect("ring has space");
++            stats.record_alloc(ring.len());
++            // While leased by the in-flight copy, the same AHB must not be re-entered.
++            assert_eq!(ring.lookup(k, matches), CacheLookup::InUse);
++            stats.record_in_use(ring.len());
++            prev_lease = Some(lease);
++        } else {
++            let CacheLookup::Hit { value, lease } = ring.lookup(k, matches) else {
++                panic!("frame {frame_idx} slot {slot_id} should hit the copy cache");
++            };
++            assert_eq!(value, (slot_id as u32, false));
++            assert!(!stats.record_hit(ring.len()), "no rollup before the interval");
++            prev_lease = Some(lease);
++        }
++    }
++    assert_eq!(stats.hits, 9);
++    assert_eq!(stats.reuse(), 9);
++    assert_eq!(stats.allocs, 3, "one import per producer slot, then reuse only");
++    assert_eq!(stats.misses, 6, "3 cold misses + 3 in-use fallbacks");
++    assert_eq!(stats.in_use_fallbacks, 3);
++    assert_eq!(stats.depth, 3);
++    assert_eq!(stats.max_depth, 3);
++    assert_eq!(ring.len(), 3);
++
++    drop(prev_lease);
++
++    // Identity changes miss without aliasing: different buffer id at the same pointer, and
++    // a gralloc-padded stride at the same pointer/size/format, are both cold misses.
++    let k1 = key(1, 0x1000);
++    assert_eq!(ring.lookup(key(999, 0x1000), matches), CacheLookup::Miss);
++    let padded = AhbCacheKey { stride: 2048, ..k1 };
++    assert_eq!(ring.lookup(padded, matches), CacheLookup::Miss);
++    assert_eq!(ring.len(), 3, "plain misses never evict");
++
++    // An opaque-alpha predicate mismatch evicts the idle stale entry and misses, so a
++    // route change re-imports instead of reusing the entry under the wrong handling.
++    assert!(direct_copy_entry_matches(false, false));
++    assert!(!direct_copy_entry_matches(false, true));
++    assert!(direct_copy_entry_matches(true, true));
++    assert_eq!(ring.lookup(k1, |e: &(u32, bool)| direct_copy_entry_matches(e.1, true)), CacheLookup::Miss);
++    assert_eq!(ring.len(), 2, "stale entry evicted on predicate mismatch");
++
++    // Counter bookkeeping: rollup due exactly every COPY_CACHE_ROLLUP_EVERY hits, and
++    // max_wait tracks the high-water mark of queued (unflushed) frames.
++    let mut rollup_stats = CopyCacheStats::default();
++    for hit in 1..=COPY_CACHE_ROLLUP_EVERY {
++        let due = rollup_stats.record_hit(3);
++        assert_eq!(due, hit == COPY_CACHE_ROLLUP_EVERY, "rollup due only at the interval");
++    }
++    assert_eq!(rollup_stats.hits, COPY_CACHE_ROLLUP_EVERY);
++    assert_eq!(rollup_stats.reuse(), COPY_CACHE_ROLLUP_EVERY);
++    rollup_stats.observe_wait(2);
++    rollup_stats.observe_wait(5);
++    rollup_stats.observe_wait(3);
++    assert_eq!(rollup_stats.max_wait, 5);
++}
++
+ #[test]
+ fn direct_sample_release_ordering_drops_lease_then_ahb_then_on_release() {
+     use std::sync::{Arc, Mutex};
+diff --git a/crates/rune-media-surface/src/native_surface/dmabuf_barrier.rs b/crates/rune-media-surface/src/native_surface/dmabuf_barrier.rs
+index bb44923bca..3a3f2c44fc 100644
+--- a/crates/rune-media-surface/src/native_surface/dmabuf_barrier.rs
++++ b/crates/rune-media-surface/src/native_surface/dmabuf_barrier.rs
+@@ -323,7 +323,7 @@ impl<K, V: Clone> ExternalSlotRing<K, V> {
+         Some(lease)
+     }
+ 
+-    #[cfg(test)]
++    #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+     pub(crate) fn len(&self) -> usize {
+         self.entries.len()
+     }

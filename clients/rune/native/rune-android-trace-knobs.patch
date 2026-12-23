@@ -1,0 +1,39 @@
+diff --git a/crates/rune/src/platform/android/surface.rs b/crates/rune/src/platform/android/surface.rs
+index de9c22c..5722957 100644
+--- a/crates/rune/src/platform/android/surface.rs
++++ b/crates/rune/src/platform/android/surface.rs
+@@ -410,6 +410,21 @@ pub(crate) fn present_wait_budget(refresh_hz: Option<f64>) -> Duration {
+     }
+ }
+ 
++/// Finite swapchain-acquire timeout (one-shot, re-armed per attempt in `draw.rs`):
++/// without it a stalled SurfaceFlinger blocks `vkAcquireNextImageKHR` indefinitely on
++/// the Choreographer/UI thread. `RUNE_ACQUIRE_TIMEOUT_MS` (1-16 ms, forwarded from
++/// `debug.jasktv.acquirems` by the client) overrides for A/B runs; the 4 ms default
++/// is stock.
++#[cfg(target_os = "android")]
++pub(crate) fn acquire_timeout() -> Duration {
++    static TIMEOUT: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
++    *TIMEOUT.get_or_init(|| {
++        rune_core::env::var("RUNE_ACQUIRE_TIMEOUT_MS")
++            .and_then(|v| v.trim().parse::<u64>().ok())
++            .map_or(Duration::from_millis(4), |ms| Duration::from_millis(ms.clamp(1, 16)))
++    })
++}
++
+ /// Diagnostic counters for the bounded present-worker wait and swapchain acquisition.
+ /// Updated unconditionally (a few integer ops per frame); printed only while
+ /// [`present_diag_enabled`], as timeout lines and a 5 s rollup (`android present-diag`).
+diff --git a/crates/rune/src/platform/android/surface/draw.rs b/crates/rune/src/platform/android/surface/draw.rs
+index 15e2340..f99d662 100644
+--- a/crates/rune/src/platform/android/surface/draw.rs
++++ b/crates/rune/src/platform/android/surface/draw.rs
+@@ -181,7 +181,7 @@ impl AndroidSurface {
+                 // stalled SurfaceFlinger blocks `vkAcquireNextImageKHR` indefinitely on
+                 // this Choreographer/UI thread. A `Timeout` surfaces as `Missed::Timeout`
+                 // (`Other` arm) and retries on the next frame via `EmbedSurfaceHealth`.
+-                let _ = attached.surface.set_next_acquire_timeout(Some(Duration::from_millis(4)));
++                let _ = attached.surface.set_next_acquire_timeout(Some(super::acquire_timeout()));
+                 match image_timer.record(|| attached.surface.get_current_texture()) {
+                     rune_gpu::CurrentSurfaceTexture::Success(f) => AcquireOutcome::Ready(f),
+                     rune_gpu::CurrentSurfaceTexture::Suboptimal(f) => {

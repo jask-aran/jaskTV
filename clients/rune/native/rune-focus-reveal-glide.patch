@@ -1,0 +1,554 @@
+diff --git a/crates/rune-el/src/runtime/scroll/reveal.rs b/crates/rune-el/src/runtime/scroll/reveal.rs
+index 8d2b65b372..7ff46c1a83 100644
+--- a/crates/rune-el/src/runtime/scroll/reveal.rs
++++ b/crates/rune-el/src/runtime/scroll/reveal.rs
+@@ -11,26 +11,32 @@
+     pub unless_visible: bool,
+     /// Glide there on the scroll spring rather than jump.
+     pub animated: bool,
++    /// Reveal only the nearest vertical viewport: the caller already scrolls the horizontal one.
++    pub vertical_only: bool,
+ }
+ 
+ impl ScrollReveal {
+     pub fn into_view(scope: Option<String>, key: String) -> Self {
+-        ScrollReveal { scope, key, highlight: None, center: false, unless_visible: false, animated: false }
++        ScrollReveal { scope, key, highlight: None, center: false, unless_visible: false, animated: false, vertical_only: false }
++    }
++
++    pub fn into_view_animated(scope: Option<String>, key: String) -> Self {
++        ScrollReveal { scope, key, highlight: None, center: false, unless_visible: false, animated: true, vertical_only: false }
+     }
+ 
+     pub fn center(scope: Option<String>, key: String, animated: bool) -> Self {
+-        ScrollReveal { scope, key, highlight: None, center: true, unless_visible: false, animated }
++        ScrollReveal { scope, key, highlight: None, center: true, unless_visible: false, animated, vertical_only: false }
+     }
+ 
+     pub fn center_unless_visible(scope: Option<String>, key: String, animated: bool) -> Self {
+-        ScrollReveal { scope, key, highlight: None, center: true, unless_visible: true, animated }
++        ScrollReveal { scope, key, highlight: None, center: true, unless_visible: true, animated, vertical_only: false }
+     }
+ 
+     pub fn center_highlight(scope: Option<String>, row: String, highlight: String, animated: bool) -> Self {
+-        ScrollReveal { scope, key: row, highlight: Some(highlight), center: true, unless_visible: false, animated }
++        ScrollReveal { scope, key: row, highlight: Some(highlight), center: true, unless_visible: false, animated, vertical_only: false }
+     }
+ 
+     pub fn center_highlight_unless_visible(scope: Option<String>, row: String, highlight: String, animated: bool) -> Self {
+-        ScrollReveal { scope, key: row, highlight: Some(highlight), center: true, unless_visible: true, animated }
++        ScrollReveal { scope, key: row, highlight: Some(highlight), center: true, unless_visible: true, animated, vertical_only: false }
+     }
+ }
+diff --git a/crates/rune-runtime/src/runtime/input/focus/keys.rs b/crates/rune-runtime/src/runtime/input/focus/keys.rs
+index 2381e159de..6282d6e614 100644
+--- a/crates/rune-runtime/src/runtime/input/focus/keys.rs
++++ b/crates/rune-runtime/src/runtime/input/focus/keys.rs
+@@ -227,16 +227,18 @@ impl RuntimeCore {
+         true
+     }
+ 
+-    /// Whether `cb_tx` asks to scroll (or halt) any ancestor scroll viewport of `target`.
+-    fn scroll_overrides_target(&self, cb_tx: &Tx, target: usize) -> bool {
+-        let Some(cold) = cb_tx.cold() else { return false };
+-        if !cold.scrolls() { return false; }
++    /// Whether `cb_tx` asks to scroll (or halt) any ancestor scroll viewport of `target`, per axis:
++    /// `(vertical, horizontal)`. A horizontal strip glide must not veto the vertical page reveal
++    /// (and vice versa): each axis is judged against viewports that scroll on that axis.
++    fn scroll_overrides_target_axes(&self, cb_tx: &Tx, target: usize) -> (bool, bool) {
++        let Some(cold) = cb_tx.cold() else { return (false, false) };
++        if !cold.scrolls() { return (false, false) };
+         let nodes = &self.tree.nodes;
+-        let hits_ancestor_viewport = |selector: &str| {
++        let viewport_of_selector = |selector: &str| -> Option<usize> {
+             let mut up = nodes[target].parent();
+             while let Some(s) = up {
+                 if nodes[s].scroll.is_some() && nodes[s].named(selector) {
+-                    return true;
++                    return Some(s);
+                 }
+                 up = nodes[s].parent();
+             }
+@@ -246,33 +248,47 @@ impl RuntimeCore {
+                     std::iter::successors(Some(i), |&p| nodes[p].parent())
+                         .find(|&p| nodes[p].scroll.is_some())
+                 })
+-                .is_some_and(|v| path_inside(nodes, target, v))
++                .filter(|&v| path_inside(nodes, target, v))
+         };
+-        let reveal_hits_ancestor = |r: &crate::runtime::ScrollReveal| {
++        let hits_axis = |selector: &str, horizontal: bool| {
++            viewport_of_selector(selector).is_some_and(|v| {
++                if horizontal { nodes[v].scroll_axes.x() } else { nodes[v].scroll_axes.y() }
++            })
++        };
++        let reveal_hits_axis = |r: &crate::runtime::ScrollReveal, horizontal: bool| {
+             if let Some(scope) = r.scope.as_deref()
+                 && !std::iter::successors(Some(target), |&p| nodes[p].parent())
+                     .any(|p| nodes[p].named(scope))
+             {
+                 return false;
+             }
++            let axis = |p: usize| {
++                nodes[p].scroll.is_some()
++                    && if horizontal { nodes[p].scroll_axes.x() } else { nodes[p].scroll_axes.y() }
++            };
+             if let Some(i) = nodes.iter().enumerate()
+                 .position(|(i, n)| n.named(&r.key) && !self.subtree_exiting(i))
+             {
+                 return std::iter::successors(Some(i), |&p| nodes[p].parent())
+-                    .find(|&p| nodes[p].scroll.is_some())
++                    .find(|&p| axis(p))
+                     .is_some_and(|v| path_inside(nodes, target, v));
+             }
+             // Unmounted virtual row key: treat as targeting `target`'s viewport (already
+             // narrowed by `r.scope` above when specified).
+             std::iter::successors(nodes[target].parent(), |&p| nodes[p].parent())
+-                .any(|p| nodes[p].scroll.is_some())
++                .any(|p| axis(p))
+         };
+-        cold.scroll_offsets.iter().any(|r| hits_ancestor_viewport(&r.key))
+-            || cold.scroll_flings.iter().any(|(k, ..)| hits_ancestor_viewport(k))
+-            || cold.scroll_bottom.iter().any(|(k, _)| hits_ancestor_viewport(k))
+-            || cold.scroll_pages.iter().any(|(k, ..)| hits_ancestor_viewport(k))
+-            || cold.scroll_stops.iter().any(|k| hits_ancestor_viewport(k))
+-            || cold.scroll_to.iter().any(reveal_hits_ancestor)
++        let vertical = cold.scroll_offsets.iter().any(|r| r.y.is_some() && hits_axis(&r.key, false))
++            || cold.scroll_flings.iter().any(|(k, ..)| hits_axis(k, false))
++            || cold.scroll_bottom.iter().any(|(k, _)| hits_axis(k, false))
++            || cold.scroll_pages.iter().any(|(k, ..)| hits_axis(k, false))
++            || cold.scroll_stops.iter().any(|k| hits_axis(k, false))
++            || cold.scroll_to.iter().any(|r| reveal_hits_axis(r, false));
++        let horizontal = cold.scroll_offsets.iter().any(|r| r.x.is_some() && hits_axis(&r.key, true))
++            || cold.scroll_flings.iter().any(|(k, ..)| hits_axis(k, true))
++            || cold.scroll_stops.iter().any(|k| hits_axis(k, true))
++            || cold.scroll_to.iter().any(|r| reveal_hits_axis(r, true));
++        (vertical, horizontal)
+     }
+ 
+     /// Focuses element `target`, and scrolls it into view unless it reveals its own caret
+@@ -325,13 +341,32 @@ impl RuntimeCore {
+                     }
+                     None => false,
+                 };
+-            let scrolled_viewport = self.scroll_overrides_target(&cb_tx, target);
+-            if !reveal_caret && !redirected && !scrolled_viewport {
+-                tx.cold_mut().scroll_to.push(crate::runtime::ScrollReveal::into_view(None, path.to_string()));
++            let (v_over, h_over) = self.scroll_overrides_target_axes(&cb_tx, target);
++            // A callback that redirects focus (`focus_when_shown` to the remembered/active card)
++            // moves focus on the next commit, which does not reveal on its own: reveal that target
++            // here instead of the landed one. A callback scrolling only the horizontal strip must
++            // not veto the vertical page reveal; it only makes this reveal vertical-only so the
++            // strip's own glide keeps the slot.
++            let redirect_to = match &self.kbd.focus_request {
++                Some(focus_machine::FocusRequest::Focus(scope, to, ..)) if redirected => {
++                    Some((scope.clone(), to.clone()))
++                }
++                _ => None,
++            };
++            if !reveal_caret && !v_over {
++                let rev = match &redirect_to {
++                    Some((scope, to)) => Some(crate::runtime::ScrollReveal::into_view_animated(scope.clone(), to.clone())),
++                    None if !redirected => Some(crate::runtime::ScrollReveal::into_view_animated(None, path.to_string())),
++                    None => None,
++                };
++                if let Some(mut rev) = rev {
++                    if h_over { rev.vertical_only = true; }
++                    tx.cold_mut().scroll_to.push(rev);
++                }
+             }
+             merge(tx, cb_tx);
+         } else if !reveal_caret {
+-            tx.cold_mut().scroll_to.push(crate::runtime::ScrollReveal::into_view(None, path.to_string()));
++            tx.cold_mut().scroll_to.push(crate::runtime::ScrollReveal::into_view_animated(None, path.to_string()));
+         }
+         (changed, cb_changed)
+     }
+diff --git a/crates/rune-runtime/src/runtime/scroll/reveal.rs b/crates/rune-runtime/src/runtime/scroll/reveal.rs
+index 3caa87a9b0..5608fabead 100644
+--- a/crates/rune-runtime/src/runtime/scroll/reveal.rs
++++ b/crates/rune-runtime/src/runtime/scroll/reveal.rs
+@@ -226,7 +226,9 @@ impl RuntimeCore {
+                 }
+             }
+         }
+-        self.reveal_row_x(app, scope, key, highlight, instant || glide);
++        if !r.vertical_only {
++            self.reveal_row_x(app, scope, key, highlight, instant || glide);
++        }
+     }
+ 
+     /// Cancels any active long-jump glide reveal and companion `sticky::Reveal` targeting `id`.
+@@ -471,7 +473,7 @@ impl RuntimeCore {
+                 }
+             }
+             if self.scroll.requests.glide_reveal_is_idle() {
+-                if !g.estimated {
++                if !g.estimated && !reveal.vertical_only {
+                     self.reveal_row_x(app, reveal.scope.as_deref(), &reveal.key, reveal.highlight.as_deref(), true);
+                 }
+                 if g.stick && !self.viewport_growing(g.s_idx) {
+diff --git a/crates/rune-runtime/src/runtime/scroll/reveal.rs b/crates/rune-runtime/src/runtime/scroll/reveal.rs
+--- a/crates/rune-runtime/src/runtime/scroll/reveal.rs
++++ b/crates/rune-runtime/src/runtime/scroll/reveal.rs
+@@ -113,6 +113,25 @@ fn row_index(list: &VirtualList, candidate: &str) -> Option<usize> {
+     }
+ }
+ 
++/// The spring a reveal glide runs on: the shared `GLIDE` for a fresh glide, and half its
++/// duration when retargeting a glide already in flight (key repeat sending it one row on at a
++/// time). At repeat cadence the 0.32 s spring trails ~2 rows behind the logical target and
++/// settles ~0.5 s after release; the retarget spring keeps the lag under a row and settles in
++/// ~0.27 s, while a single tap keeps the unhurried fresh glide. Callers only glide when reduced
++/// motion allows, so this never runs under reduced motion.
++fn reveal_glide_spring(retargeting: bool) -> Spring {
++    let glide = crate::tok::motion::GLIDE;
++    if retargeting { glide.with_duration(0.16) } else { glide }
++}
++
++/// The aim of the glide `mode` is running, if any.
++fn active_glide_aim(mode: ScrollMode) -> Option<GlideTo> {
++    match mode {
++        ScrollMode::Glide { to, .. } => Some(to),
++        _ => None,
++    }
++}
++
+ impl RuntimeCore {
+     /// Intersects a vertical screen span `[start, end]` (in view points) with the host's
+     /// unobstructed visual viewport (`visual_viewport_y`, else `0..viewport.1 - keyboard_inset`
+@@ -179,28 +198,55 @@ impl RuntimeCore {
+             window = self.reveal_row_once(app, r, false, instant || glide, !glide, released).0;
+         }
+         if glide {
+-            if let Some(Was { id, offset: start, glide: v, viewport }) = was
+-                && let Some(st) = self.scroll.scrolls.get_mut(&id)
+-                && (st.offset - start).abs() > 0.5
+-            {
+-                // A long trip cuts to a couple of viewports out first, as `Tx::scroll_to` does.
+-                let end = scroll_offset::clamp_axis_offset(st.offset, st.max);
+-                st.drop_slack_away_from_end(end);
+-                let reach = scroll_bottom::GLIDE_REACH * viewport;
+-                let before = st.offset;
+-                st.offset = if !start.is_finite() { end } else if reach.is_finite() && reach > 0.0 { start.clamp(end - reach, end + reach) } else { start };
+-                let aim = if released.contains(&id) { GlideTo::OffsetDetached(end) } else { GlideTo::Offset(end) };
+-                st.mode = st.mode.to_glide(scroll_offset::retarget_v(crate::tok::motion::GLIDE, st.offset, v.unwrap_or(0.0), end), aim);
+-                st.spring = None;
+-                st.moved();
+-                if (st.offset - before).abs() > 1e-6 { st.note_source(crate::ScrollSource::Programmatic); }
+-                let needs_window = if self.has_unhydrated_virtual_prefix() {
+-                    self.virtual_viewport_uncovered()
+-                } else {
+-                    self.virtual_window_changed()
+-                };
+-                if needs_window {
+-                    self.commit_virtual_scroll(app, &Tx { commit: Commit::Instant, ..Tx::default() });
++            if let Some(Was { id, offset: start, glide: v, aim: prev_aim, viewport }) = was {
++                if let Some(st) = self.scroll.scrolls.get_mut(&id)
++                    && (st.offset - start).abs() > 0.5
++                {
++                    // A long trip cuts to a couple of viewports out first, as `Tx::scroll_to` does.
++                    // Retargeting a glide already in flight runs on the quicker repeat spring.
++                    let end = scroll_offset::clamp_axis_offset(st.offset, st.max);
++                    st.drop_slack_away_from_end(end);
++                    let reach = scroll_bottom::GLIDE_REACH * viewport;
++                    let before = st.offset;
++                    st.offset = if !start.is_finite() { end } else if reach.is_finite() && reach > 0.0 { start.clamp(end - reach, end + reach) } else { start };
++                    let aim = if released.contains(&id) { GlideTo::OffsetDetached(end) } else { GlideTo::Offset(end) };
++                    let spring = reveal_glide_spring(v.is_some());
++                    st.mode = st.mode.to_glide(scroll_offset::retarget_v(spring, st.offset, v.unwrap_or(0.0), end), aim);
++                    st.spring = v.is_some().then_some(spring);
++                    st.moved();
++                    if (st.offset - before).abs() > 1e-6 { st.note_source(crate::ScrollSource::Programmatic); }
++                    let needs_window = if self.has_unhydrated_virtual_prefix() {
++                        self.virtual_viewport_uncovered()
++                    } else {
++                        self.virtual_window_changed()
++                    };
++                    if needs_window {
++                        self.commit_virtual_scroll(app, &Tx { commit: Commit::Instant, ..Tx::default() });
++                    }
++                } else if let (Some(v), Some(prev_aim)) = (v, prev_aim) {
++                    // The placement above moved nothing (the target is already visible at the
++                    // presented offset), but it halted the glide that was still carrying the
++                    // viewport there. Relaunch that glide toward its previous aim from the
++                    // current offset and speed, so a repeat that needs no scrolling does not
++                    // freeze the viewport mid-glide for the next repeat to restart from rest.
++                    if let Some(st) = self.scroll.scrolls.get_mut(&id)
++                        && st.mode.glide().is_none()
++                    {
++                        let end = scroll_offset::clamp_axis_offset(prev_aim.offset().map_or(st.max, |y| y), st.max);
++                        if (end - st.offset).abs() > 0.5 {
++                            let aim = match prev_aim {
++                                GlideTo::Bottom => GlideTo::Bottom,
++                                GlideTo::Offset(_) => GlideTo::Offset(end),
++                                GlideTo::OffsetDetached(_) => GlideTo::OffsetDetached(end),
++                                GlideTo::ShrunkEnd(_) => GlideTo::ShrunkEnd(end),
++                                GlideTo::Snap(_) => GlideTo::Snap(end),
++                            };
++                            let spring = reveal_glide_spring(true);
++                            st.mode = st.mode.to_glide(scroll_offset::retarget_v(spring, st.offset, v, end), aim);
++                            st.spring = Some(spring);
++                            st.moved();
++                        }
++                    }
+                 }
+             }
+         } else if let Some(Was { id, .. }) = was {
+@@ -349,13 +395,16 @@ impl RuntimeCore {
+             st.snap.clear_axis(false);
+             let before = st.offset;
+             st.drop_slack_away_from_end(estimated_end.min(launch));
+-            st.offset = launch;
++            // Retargeting a glide already under way keeps the presented offset: re-clamping to
++            // the new reach boundary would teleport it by up to a row on every repeat.
++            st.offset = if v0.is_some() { start } else { launch };
+             let aim = if detached { GlideTo::OffsetDetached(estimated_end) } else { GlideTo::Offset(estimated_end) };
++            let spring = reveal_glide_spring(v0.is_some());
+             st.mode = st.mode.to_glide(
+-                scroll_offset::retarget_v(crate::tok::motion::GLIDE, st.offset, v0.unwrap_or(0.0), estimated_end),
++                scroll_offset::retarget_v(spring, st.offset, v0.unwrap_or(0.0), estimated_end),
+                 aim,
+             );
+-            st.spring = None;
++            st.spring = v0.is_some().then_some(spring);
+             st.moved();
+             if (st.offset - before).abs() > 1e-6 { st.note_source(crate::ScrollSource::Programmatic); }
+         }
+@@ -600,7 +649,7 @@ impl RuntimeCore {
+             if r.unless_visible && first && !g.estimated {
+                 let reveal_to = scroll_edge::reveal(scroll.offset, g.top, g.height, g.vis_viewport, g.margin).clamp(0.0, scroll.max);
+                 if (reveal_to - scroll.offset).abs() <= 0.5 {
+-                    let was = Some(Was { id: g.id, offset: scroll.offset, glide: scroll.glide(), viewport: g.viewport });
++                    let was = Some(Was { id: g.id, offset: scroll.offset, glide: scroll.glide(), aim: active_glide_aim(scroll.mode), viewport: g.viewport });
+                     if detach { scroll.release_pin(); }
+                     self.scroll.requests.step(requests::Event::Stop { viewport: &g.path });
+                     return (false, was);
+@@ -610,7 +659,7 @@ impl RuntimeCore {
+         if first { self.interrupt_scroll_coast(Some((g.id, false))); }
+         let (was, cur, pinned) = {
+             let Some(scroll) = self.scroll.scrolls.get_mut(&g.id) else { return (false, None) };
+-            let was = first.then_some(Was { id: g.id, offset: scroll.offset, glide: scroll.glide(), viewport: g.viewport });
++            let was = first.then_some(Was { id: g.id, offset: scroll.offset, glide: scroll.glide(), aim: active_glide_aim(scroll.mode), viewport: g.viewport });
+             if first {
+                 if detach { scroll.release_pin(); } else { scroll.halt(); }
+                 if !detach { scroll.let_down = false; }
+@@ -747,5 +796,8 @@ struct Was {
+     #[doc(hidden)] pub id: NodeId,
+     #[doc(hidden)] pub offset: f64,
+     glide: Option<f32>,
++    /// The aim of the glide the placement halted, if one was running: a placement that moves
++    /// nothing relaunches it (see `reveal_row`), so repeats don't freeze a carrying glide.
++    aim: Option<GlideTo>,
+     viewport: f64,
+ }
+diff --git a/crates/rune/src/runtime/scroll/requests_tests.rs b/crates/rune/src/runtime/scroll/requests_tests.rs
+index 95a040e..ba1c106 100755
+--- a/crates/rune/src/runtime/scroll/requests_tests.rs
++++ b/crates/rune/src/runtime/scroll/requests_tests.rs
+@@ -857,3 +857,205 @@ fn cancel_viewport_already_visible_reveal_and_caret_follow_preserve_sibling_hold
+         "caret-follow in right viewport must preserve left viewport's hold"
+     );
+ }
++
++#[test]
++fn repeat_retarget_during_long_glide_keeps_offset_continuous_and_lands_exact() {
++    use std::borrow::Cow;
++    use crate::el::{col, el, text};
++    use crate::{Cx, El, Env, GrowthSpec, Runtime, ScrollSpec};
++
++    const DT: f64 = 1.0 / 60.0;
++
++    fn list_view(_: &(), _: &mut Cx<()>) -> El {
++        col().size(300.0, 200.0).child(
++            col()
++                .key("vp")
++                .size(300.0, 200.0)
++                .scroll(ScrollSpec::default())
++                .child(col().key("list").w_full().growth(GrowthSpec::default()).virtual_overscan(0.5, 0.25).virtual_rows(
++                    120,
++                    30.0,
++                    |_: &(), i| Cow::Owned(format!("r{i}")),
++                    |_: &(), i| {
++                        let h = if i.is_multiple_of(2) { 44.0 } else { 52.0 };
++                        el().w_full().h(h).child(text(format!("row {i}")))
++                    },
++                )),
++        )
++    }
++
++    let scroll_offset = |rt: &Runtime<()>| -> f64 {
++        let i = rt.tree.nodes.iter().position(|n| n.named("vp")).expect("vp");
++        rt.scroll.scrolls[&rt.tree.nodes[i].id].offset
++    };
++    let spring_duration = |rt: &Runtime<()>| -> Option<f32> {
++        let i = rt.tree.nodes.iter().position(|n| n.named("vp")).expect("vp");
++        rt.scroll.scrolls[&rt.tree.nodes[i].id].spring.map(|s| s.duration)
++    };
++
++    let mut rt = Runtime::new((), list_view, (300.0, 200.0), Env::new(true, 1.0));
++    rt.frame(0.0);
++    for _ in 0..8 {
++        if !rt.frame(DT) {
++            break;
++        }
++    }
++
++    // Long-jump animated reveal to unmounted r90, then a repeat-style retarget to r100 a few
++    // frames later, while the glide is still approaching.
++    rt.update_if(|_, tx| {
++        tx.scroll_center_in("vp", "r90");
++        false
++    });
++    assert!(rt.frame(DT), "long-jump reveal must glide across frames");
++    assert!(
++        matches!(rt.scroll.requests.glide_reveal(), GlideRevealState::Approaching { .. }),
++        "expected Approaching after frame 0, got {:?}",
++        rt.scroll.requests.glide_reveal()
++    );
++    let launch = scroll_offset(&rt);
++    for _ in 0..3 {
++        rt.frame(DT);
++    }
++    let mid = scroll_offset(&rt);
++    assert!(
++        mid >= launch - 1e-6 && mid < launch + 400.0,
++        "glide must advance from its launch point without teleporting ({launch} -> {mid})"
++    );
++
++    rt.update_if(|_, tx| {
++        tx.scroll_center_in("vp", "r100");
++        false
++    });
++    rt.frame(DT);
++    assert!(
++        matches!(rt.scroll.requests.glide_reveal(), GlideRevealState::Approaching { .. }),
++        "retargeted reveal must still be Approaching, got {:?}",
++        rt.scroll.requests.glide_reveal()
++    );
++    let retargeted = scroll_offset(&rt);
++    assert!(
++        retargeted >= mid - 1.0,
++        "retarget must not jump backward ({mid} -> {retargeted})"
++    );
++    assert!(
++        retargeted < mid + 200.0,
++        "retarget must not teleport to the new reach boundary ({mid} -> {retargeted})"
++    );
++    let spring = spring_duration(&rt).unwrap_or(0.0);
++    assert!(
++        (spring - 0.16).abs() < 1e-6,
++        "retargeting an in-flight glide must run on the quicker repeat spring, got duration {spring}"
++    );
++
++    for _ in 0..360 {
++        if !rt.frame(DT) {
++            break;
++        }
++    }
++    assert!(
++        rt.scroll.requests.glide_reveal().is_idle(),
++        "retargeted glide reveal must return to Idle on landing, got {:?}",
++        rt.scroll.requests.glide_reveal()
++    );
++    let r100 = rt
++        .elements()
++        .into_iter()
++        .find(|e| e.key.as_deref() == Some("r100") && !e.exiting)
++        .expect("r100 must be mounted after glide lands");
++    let r100_mid = r100.rect[1] + r100.rect[3] * 0.5;
++    assert!(
++        (r100_mid - 100.0).abs() < 1.5,
++        "r100 must land centred at viewport midpoint 100.0, got {r100_mid} (rect={:?})",
++        r100.rect
++    );
++}
++
++#[test]
++fn animated_reveal_to_visible_row_preserves_in_flight_glide() {
++    use std::borrow::Cow;
++    use super::super::reveal::ScrollReveal;
++    use crate::el::{col, el, text};
++    use crate::{Cx, El, Env, GrowthSpec, Runtime, ScrollSpec};
++
++    const DT: f64 = 1.0 / 60.0;
++
++    fn list_view(_: &(), _: &mut Cx<()>) -> El {
++        col().size(300.0, 200.0).child(
++            col()
++                .key("vp")
++                .size(300.0, 200.0)
++                .scroll(ScrollSpec::default())
++                .child(col().key("list").w_full().growth(GrowthSpec::default()).virtual_overscan(0.5, 0.25).virtual_rows(
++                    120,
++                    30.0,
++                    |_: &(), i| Cow::Owned(format!("r{i}")),
++                    |_: &(), i| {
++                        let h = if i.is_multiple_of(2) { 44.0 } else { 52.0 };
++                        el().w_full().h(h).child(text(format!("row {i}")))
++                    },
++                )),
++        )
++    }
++
++    let scroll_offset = |rt: &Runtime<()>| -> f64 {
++        let i = rt.tree.nodes.iter().position(|n| n.named("vp")).expect("vp");
++        rt.scroll.scrolls[&rt.tree.nodes[i].id].offset
++    };
++
++    let mut rt = Runtime::new((), list_view, (300.0, 200.0), Env::new(true, 1.0));
++    rt.frame(0.0);
++    for _ in 0..8 {
++        if !rt.frame(DT) {
++            break;
++        }
++    }
++
++    // A short animated glide to r5, still in flight after two frames.
++    rt.update_if(|_, tx| {
++        tx.scroll_center_in("vp", "r5");
++        false
++    });
++    rt.frame(DT);
++    for _ in 0..2 {
++        rt.frame(DT);
++    }
++    let carrying = scroll_offset(&rt);
++
++    // The animated into-view reveal a D-pad move beside this glide issues: r1 is already
++    // visible at the presented offset, so the placement itself moves nothing.
++    rt.update_if(|_, tx| {
++        tx.cold_mut()
++            .scroll_to
++            .push(ScrollReveal::into_view_animated(Some("vp".into()), "r1".into()));
++        false
++    });
++    rt.frame(DT);
++    let after = scroll_offset(&rt);
++    for _ in 0..3 {
++        rt.frame(DT);
++    }
++    assert!(
++        scroll_offset(&rt) > after + 1.0,
++        "no-move animated reveal must not freeze the in-flight glide ({carrying} -> {after} -> {})",
++        scroll_offset(&rt)
++    );
++
++    // And the preserved glide still lands on its centred aim for r5.
++    for _ in 0..360 {
++        if !rt.frame(DT) {
++            break;
++        }
++    }
++    let r5 = rt
++        .elements()
++        .into_iter()
++        .find(|e| e.key.as_deref() == Some("r5") && !e.exiting)
++        .expect("r5 must be mounted after glide lands");
++    let r5_mid = r5.rect[1] + r5.rect[3] * 0.5;
++    assert!(
++        (r5_mid - 100.0).abs() < 6.0,
++        "r5 must land near the viewport midpoint 100.0, got {r5_mid} (rect={:?})",
++        r5.rect
++    );
++}

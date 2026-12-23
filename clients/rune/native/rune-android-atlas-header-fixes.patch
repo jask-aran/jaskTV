@@ -1,0 +1,641 @@
+diff --git a/crates/rune-render-core/src/draw/runs.rs b/crates/rune-render-core/src/draw/runs.rs
+index fff7fc8..ba6721f 100644
+--- a/crates/rune-render-core/src/draw/runs.rs
++++ b/crates/rune-render-core/src/draw/runs.rs
+@@ -270,8 +270,9 @@ pub fn span_has_glyph(kinds: &[RunKind], span: std::ops::Range<u32>) -> bool {
+ 
+ /// Resolves a `BatchBind::Glyph(page)` bind group safely: returns `Some(bind)` when bound,
+ /// `Some(base)` when `has_glyph` is `false` (non-glyph primitives inheriting a preceding glyph
+-/// batch do not sample the glyph atlas), or emits a `debug_assert!` and returns `None` so callers
+-/// skip a stale glyph batch instead of silently binding page 0.
++/// batch do not sample the glyph atlas), or counts/logs the miss (`note_glyph_bind_missing`,
++/// behind `RUNE_GPU_LOG`) and returns `None` so callers skip a stale glyph batch instead of
++/// silently binding page 0. The `debug_assert!` remains for debug builds.
+ #[inline]
+ #[doc(hidden)]
+ pub fn resolve_glyph_bind<'a>(
+@@ -283,6 +284,7 @@ pub fn resolve_glyph_bind<'a>(
+     if let Some(bind) = bound {
+         Some(bind)
+     } else if has_glyph {
++        crate::note_glyph_bind_missing(page);
+         debug_assert!(false, "missing glyph atlas bind group for page {}", page.saturating_add(1));
+         None
+     } else {
+diff --git a/crates/rune-render-core/src/lib.rs b/crates/rune-render-core/src/lib.rs
+index 24d137f..3a66af6 100644
+--- a/crates/rune-render-core/src/lib.rs
++++ b/crates/rune-render-core/src/lib.rs
+@@ -1063,6 +1063,29 @@ fn gpu_log_claim(fingerprint: u64) -> bool {
+     guard.len() < MAX_DEDUP_KEYS && guard.insert(fingerprint)
+ }
+ 
++/// Glyph batches skipped because the atlas page's bind group was missing
++/// (`draw::runs::resolve_glyph_bind`), process-wide since creation. Counted
++/// unconditionally (cold path only); read by platform present diagnostics.
++static GLYPH_BIND_MISSING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++
++/// Number of glyph batches skipped for a missing atlas bind group since creation.
++#[doc(hidden)]
++pub fn glyph_bind_missing_count() -> u64 {
++    GLYPH_BIND_MISSING.load(std::sync::atomic::Ordering::Relaxed)
++}
++
++/// Records one skipped glyph batch for missing page bind group `page` (0-based):
++/// bumps [`glyph_bind_missing_count`] and, while `RUNE_GPU_LOG` is set, logs once
++/// per page via [`gpu_log_fallback_once`].
++#[doc(hidden)]
++#[cold]
++pub fn note_glyph_bind_missing(page: usize) {
++    GLYPH_BIND_MISSING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++    gpu_log_fallback_once(("glyph-bind-missing", page), || {
++        format!("rune: glyph atlas bind group missing for page {} (batch skipped)", page.saturating_add(1))
++    });
++}
++
+ /// Emits a `RUNE_GPU_LOG` diagnostic line to stderr at most once per distinct `key`
+ /// (up to a bounded cap of distinct keys), so steady-state animation frames do not flood
+ /// stderr with repeated identical fallback warnings.
+diff --git a/crates/rune-text-raster/src/atlas.rs b/crates/rune-text-raster/src/atlas.rs
+index 210193f..54fccea 100644
+--- a/crates/rune-text-raster/src/atlas.rs
++++ b/crates/rune-text-raster/src/atlas.rs
+@@ -260,6 +260,22 @@ pub struct Atlas {
+     #[doc(hidden)] pub rasterized: u64,
+     missed: u64,
+     missed_this_frame: bool,
++    /// `missed` split counted where a glyph placement observes `Rasterized::Unplaced`
++    /// (`atlas/place.rs`, `raster/effects.rs`). The total is counted in `place` (and for
++    /// oversize icons), so a placement retried after a cached-mask failure can make the
++    /// total exceed the split sum.
++    missed_glyph: u64,
++    /// `missed` split counted where an icon placement observes `Rasterized::Unplaced`
++    /// (`raster/icons.rs`), including oversize icons counted in `icon::rasterize_icon`.
++    missed_icon: u64,
++    /// Page evictions at frame begin (`begin_frame_with_pins`); diagnostics only, no policy.
++    evict_begin: u64,
++    /// Page evictions mid-frame (`place` recycling an idle/coldest page); diagnostics only.
++    evict_mid: u64,
++    /// Pages whose slots were evicted by `note_evicted_slots_on_pages` (its `page_mask` popcount).
++    slot_evict_pages: u64,
++    /// Queued GPU fills dropped without running (missing entry or unbacked/CPU-only eviction).
++    fill_dropped: u64,
+     shelf: Shelf,
+     backing: AtlasBacking,
+     #[doc(hidden)]
+@@ -516,6 +532,84 @@ impl Atlas {
+         self.missed_this_frame
+     }
+ 
++    /// Records one capacity-overflow miss in the total (`missed`/`missed_this_frame`).
++    /// Glyph/icon split counters are recorded separately by the caller observing
++    /// `Rasterized::Unplaced` (see `missed_glyph`/`missed_icon` fields).
++    #[doc(hidden)]
++    pub fn note_missed(&mut self) {
++        self.missed = self.missed.wrapping_add(1);
++        self.missed_this_frame = true;
++    }
++
++    /// Records one glyph placement that observed `Rasterized::Unplaced`.
++    #[doc(hidden)]
++    pub fn note_missed_glyph(&mut self) {
++        self.missed_glyph = self.missed_glyph.wrapping_add(1);
++    }
++
++    /// Records one icon placement that observed `Rasterized::Unplaced`.
++    #[doc(hidden)]
++    pub fn note_missed_icon(&mut self) {
++        self.missed_icon = self.missed_icon.wrapping_add(1);
++    }
++
++    /// Glyph placements that overflowed (`Unplaced`) since creation.
++    #[doc(hidden)]
++    #[inline]
++    pub fn missed_glyph(&self) -> u64 {
++        self.missed_glyph
++    }
++
++    /// Icon placements that overflowed (`Unplaced`, including oversize) since creation.
++    #[doc(hidden)]
++    #[inline]
++    pub fn missed_icon(&self) -> u64 {
++        self.missed_icon
++    }
++
++    /// Page evictions at frame begin (`begin_frame_with_pins`) since creation.
++    #[doc(hidden)]
++    #[inline]
++    pub fn evict_begin(&self) -> u64 {
++        self.evict_begin
++    }
++
++    /// Page evictions mid-frame (`place` recycling) since creation.
++    #[doc(hidden)]
++    #[inline]
++    pub fn evict_mid(&self) -> u64 {
++        self.evict_mid
++    }
++
++    /// Pages slot-evicted via `note_evicted_slots_on_pages` since creation.
++    #[doc(hidden)]
++    #[inline]
++    pub fn slot_evict_pages(&self) -> u64 {
++        self.slot_evict_pages
++    }
++
++    /// Queued GPU fills dropped without running since creation.
++    #[doc(hidden)]
++    #[inline]
++    pub fn fill_dropped(&self) -> u64 {
++        self.fill_dropped
++    }
++
++    /// Per-page `(gen, live_texels, prev_live_texels, full)` for pages `0..page_count()`,
++    /// zero-padded to `MAX_OVERFLOW_PAGES` (diagnostics; pair with [`Self::page_count`]).
++    #[doc(hidden)]
++    #[inline]
++    pub fn page_diag(&self) -> [(u64, u32, u32, bool); MAX_OVERFLOW_PAGES] {
++        std::array::from_fn(|p| {
++            if p < self.page_count() {
++                let shelf = self.shelf(p);
++                (self.page_gen(p as u16), shelf.live_texels, shelf.prev_live_texels(), shelf.full)
++            } else {
++                (0, 0, 0, false)
++            }
++        })
++    }
++
+     /// Rasterized glyph entries, for tests that bound the atlas.
+     #[doc(hidden)]
+     pub fn glyph_entries(&self) -> usize {
+@@ -542,6 +636,12 @@ impl Atlas {
+             rasterized: 0,
+             missed: 0,
+             missed_this_frame: false,
++            missed_glyph: 0,
++            missed_icon: 0,
++            evict_begin: 0,
++            evict_mid: 0,
++            slot_evict_pages: 0,
++            fill_dropped: 0,
+             shelf: Shelf::new(1),
+             backing: AtlasBacking::Cpu,
+             sparse: SparsePage::default(),
+diff --git a/crates/rune-text-raster/src/atlas/evict_gen_tests.rs b/crates/rune-text-raster/src/atlas/evict_gen_tests.rs
+index cda0b47..bac6d1b 100644
+--- a/crates/rune-text-raster/src/atlas/evict_gen_tests.rs
++++ b/crates/rune-text-raster/src/atlas/evict_gen_tests.rs
+@@ -155,8 +155,9 @@ fn forget_outline_masks_records_and_refill_gpu_masks_reclaim_shelf_packed_texels
+     assert_eq!(atlas.global_clock(), global_b + 1);
+     assert_ne!(atlas.page_gen(0), gen0_b);
+ 
+-    // C. `forget_outline_masks` forgets GPU masks across both page 0 and overflow page 1 in one
+-    //    `resets` bump, advancing both `page_gen(0)` and `page_gen(1)` and leaving CPU masks intact.
++    // C. `forget_outline_masks` forgets GPU masks across both page 0 and overflow page 1, advancing
++    //    `resets` by one per evicted page (see `note_evicted_slots_on_pages`), advancing both
++    //    `page_gen(0)` and `page_gen(1)` and leaving CPU masks intact.
+     let blocker = atlas
+         .put(2040, 2010, &vec![5u8; 2040 * 2010], 0, 0)
+         .expect("fill page 0");
+@@ -180,8 +181,52 @@ fn forget_outline_masks_records_and_refill_gpu_masks_reclaim_shelf_packed_texels
+     assert_eq!(atlas.shelf(1).packed_texels, packed1_c - p1_gpu.texels());
+     assert_eq!(atlas.gpu_only_count(0), 0);
+     assert_eq!(atlas.gpu_only_count(1), 0);
+-    assert_eq!(atlas.resets(), resets_c + 1);
++    assert_eq!(atlas.resets(), resets_c + 2);
+     assert_eq!(atlas.global_clock(), global_c + 1);
+     assert_ne!(atlas.page_gen(0), gen0_c);
+     assert_ne!(atlas.page_gen(1), gen1_c);
+-}
+\ No newline at end of file
++}
++
++#[test]
++fn shelf_failed_wrap_alloc_preserves_tail_and_marks_full() {
++    let mut shelf = super::shelf::Shelf::new(1);
++    assert_eq!(shelf.alloc(2000, 2000), Some((1, 1)));
++    let (x, y, h) = (shelf.x, shelf.y, shelf.h);
++    // This mask wraps to a shelf below the page and does not fit there.
++    assert_eq!(shelf.alloc(100, 100), None);
++    assert!(shelf.full);
++    assert_eq!((shelf.x, shelf.y, shelf.h), (x, y, h), "failed fit must not discard the shelf tail");
++    // A mask that fits the preserved tail still places on the current shelf.
++    assert_eq!(shelf.alloc(40, 40), Some((x, y)));
++}
++
++#[test]
++fn note_evicted_slots_on_pages_counts_pages_and_skips_empty_mask() {
++    let mut atlas = Atlas::new();
++    let gen0 = atlas.page_gen(0);
++    atlas.note_evicted_slots_on_pages(0);
++    assert_eq!(atlas.resets(), 0);
++    assert_eq!(atlas.slot_evict_pages(), 0);
++    assert_eq!(atlas.page_gen(0), gen0);
++
++    atlas.note_evicted_slots_on_pages(0b011);
++    assert_eq!(atlas.resets(), 2);
++    assert_eq!(atlas.slot_evict_pages(), 2);
++    assert_ne!(atlas.page_gen(0), gen0);
++
++    atlas.note_evicted_slots_on_pages(0b010);
++    assert_eq!(atlas.resets(), 3);
++    assert_eq!(atlas.slot_evict_pages(), 3);
++}
++
++#[test]
++fn page_diag_reports_live_page_zero_and_zero_padding() {
++    let mut atlas = Atlas::new();
++    let _ = atlas.put(16, 16, &[9u8; 256], 0, 0).expect("cpu mask");
++    let diag = atlas.page_diag();
++    assert_eq!(diag[0].0, atlas.page_gen(0));
++    assert_eq!(diag[0].1, 16 * 16);
++    assert_eq!(diag[0].2, 0);
++    assert!(!diag[0].3);
++    assert_eq!(diag[1], (0, 0, 0, false));
++}
+diff --git a/crates/rune-text-raster/src/atlas/fill.rs b/crates/rune-text-raster/src/atlas/fill.rs
+index 6e28a5c..347f38b 100644
+--- a/crates/rune-text-raster/src/atlas/fill.rs
++++ b/crates/rune-text-raster/src/atlas/fill.rs
+@@ -412,6 +412,9 @@ impl Atlas {
+         let cpu_only = matches!(ran, ResidencyEvent::FilledOnCpu);
+         let mut deferred = Vec::new();
+         let mut evicted = Vec::new();
++        // Queued fills whose entry is gone never run; counted into `fill_dropped` below
++        // (evicted fills are counted centrally in `evict_pending_fills`).
++        let mut dropped_fills: u64 = 0;
+         let mut cpu_filled = [0u32; MAX_OVERFLOW_PAGES];
+         let mut out = Vec::with_capacity(page_count);
+         for (page, keys) in pending.into_iter().enumerate() {
+@@ -419,6 +422,7 @@ impl Atlas {
+             for key in keys {
+                 // A key whose page went since may live on another page now, queued there.
+                 let Some(entry) = self.map.get_mut(&key) else {
++                    dropped_fills = dropped_fills.wrapping_add(1);
+                     continue;
+                 };
+                 if let Residency::Pending(g, fill) = *entry
+@@ -467,6 +471,7 @@ impl Atlas {
+             self.outline_fills = self.gpu_only_counts.iter().any(|&c| c > 0);
+         }
+         self.evict_pending_fills(&evicted);
++        self.fill_dropped = self.fill_dropped.wrapping_add(dropped_fills);
+         for (page, key) in deferred {
+             self.queue(page, key);
+         }
+diff --git a/crates/rune-text-raster/src/atlas/fill/cpu_flush.rs b/crates/rune-text-raster/src/atlas/fill/cpu_flush.rs
+index 77116fa..0d1f630 100644
+--- a/crates/rune-text-raster/src/atlas/fill/cpu_flush.rs
++++ b/crates/rune-text-raster/src/atlas/fill/cpu_flush.rs
+@@ -198,6 +198,7 @@ impl Atlas {
+         let mut evicted_mask = 0u32;
+         for &key in evicted {
+             if let Some(Residency::Pending(g, _)) = self.map.remove(&key) {
++                self.fill_dropped = self.fill_dropped.wrapping_add(1);
+                 let p = usize::from(g.page);
+                 self.shelf_mut(p).forget(g);
+                 self.dec_gpu_only(p);
+diff --git a/crates/rune-text-raster/src/atlas/mask_cache/atlas_masks.rs b/crates/rune-text-raster/src/atlas/mask_cache/atlas_masks.rs
+index 7f70c95..2d91ace 100644
+--- a/crates/rune-text-raster/src/atlas/mask_cache/atlas_masks.rs
++++ b/crates/rune-text-raster/src/atlas/mask_cache/atlas_masks.rs
+@@ -53,7 +53,11 @@ impl RasterState {
+         if u32::from(entry.w) != px || u32::from(entry.h) != px || entry.color() { return None; }
+         let bytes = &cache.data[entry.range()];
+         if is_poisoned_zero_mask(px, px, bytes) { return None; }
+-        let (slot, _) = atlas.put_bordered(px, bytes)?;
++        // Placement failure is capacity, not a cache miss: report `Unplaced` instead of
++        // falling through to a fresh rasterize that fails the same way (double miss).
++        let Some((slot, _)) = atlas.put_bordered(px, bytes) else {
++            return Some(Rasterized::Unplaced);
++        };
+         if rune_core::marks::counting() { rune_core::marks::add("text.mask_cache_hits", 1); }
+         Some(Rasterized::Placed(slot))
+     }
+diff --git a/crates/rune-text-raster/src/atlas/place.rs b/crates/rune-text-raster/src/atlas/place.rs
+index 7a7792a..12d40b1 100644
+--- a/crates/rune-text-raster/src/atlas/place.rs
++++ b/crates/rune-text-raster/src/atlas/place.rs
+@@ -93,20 +93,21 @@ impl crate::raster::RasterState {
+                     out.push(c.quad(gx, gy, glide, ink, byte));
+                     return Placed::Color(c);
+                 }
+-                let landed = |placed: Rasterized, out: &mut Vec<GlyphQuad>| match placed {
++                let landed = |atlas: &mut Atlas, placed: Rasterized, out: &mut Vec<GlyphQuad>| match placed {
+                     Rasterized::Placed(a) => {
+                         out.push(atlas_quad(a, fx, fy, ink, byte));
+                         Placed::Atlas(a, [subpx, subpy])
+                     }
+                     Rasterized::Empty => Placed::Empty([subpx, subpy]),
+                     Rasterized::Unplaced => {
++                        atlas.note_missed_glyph();
+                         rune_core::marks::text_missed();
+                         Placed::Other
+                     }
+                 };
+                 // A mask an earlier launch saved: no colour check, outline or fill.
+                 if windfoil && let Some(placed) = self.cached_mask(atlas, &key, face) {
+-                    return landed(placed, out);
++                    return landed(atlas, placed, out);
+                 }
+                 let Ok(font_ref) = FontRef::from_index(font.data.as_ref(), font.index) else {
+                     return Placed::Other;
+@@ -152,7 +153,7 @@ impl crate::raster::RasterState {
+                 if windfoil {
+                     self.note_mask_font(face);
+                     if let Some(placed) = self.windfoil_mask(atlas, smoothing, key, face, coords, font_size, ink, [subpx, subpy]) {
+-                        return landed(placed, out);
++                        return landed(atlas, placed, out);
+                     }
+                 }
+                 let (phase_x, shift_y) = (subpx as f32 / coretext_match::PHASES, subpy as f32 / GLIDE_PHASES as f32);
+@@ -228,6 +229,7 @@ impl crate::raster::RasterState {
+                         None
+                     }
+                     Rasterized::Unplaced => {
++                        atlas.note_missed_glyph();
+                         rune_core::marks::text_missed();
+                         return Placed::Other;
+                     }
+@@ -342,6 +344,7 @@ impl crate::raster::RasterState {
+                 Some(Ok(a))
+             }
+             None => {
++                atlas.note_missed_glyph();
+                 rune_core::marks::text_missed();
+                 None
+             }
+diff --git a/crates/rune-text-raster/src/atlas/shelf.rs b/crates/rune-text-raster/src/atlas/shelf.rs
+index 2c812e5..69735eb 100644
+--- a/crates/rune-text-raster/src/atlas/shelf.rs
++++ b/crates/rune-text-raster/src/atlas/shelf.rs
+@@ -154,6 +154,12 @@ impl Shelf {
+         self.last_active_live_texels
+     }
+ 
++    /// Previous frame's `live_texels` (see [`Atlas::page_diag`]).
++    #[inline]
++    #[doc(hidden)] pub fn prev_live_texels(&self) -> u32 {
++        self.prev_live_texels
++    }
++
+     /// Rows `[0, y1)` holding every glyph placed since the last reset, with the gutter below.
+     #[doc(hidden)] pub fn used_rows(&self) -> Option<(u32, u32)> {
+         self.non_empty()
+@@ -161,21 +167,29 @@ impl Shelf {
+     }
+ 
+     #[doc(hidden)] pub fn alloc(&mut self, w: u32, h: u32) -> Option<(u32, u32)> {
+-        if self.x + w + 1 > ATLAS_SIZE {
+-            self.y += self.h + 1;
+-            self.x = 1;
+-            self.h = 0;
+-        }
+-        if self.y + h + 1 > ATLAS_SIZE {
++        // Tentative wrap: only a successful fit commits `(x, y, h)`. A failed fit marks the
++        // page full but leaves the current shelf tail in place, so a later smaller mask can
++        // still use it (page-0 chrome glyphs were permanently lost when a wrap-and-fail
++        // advanced `y` past the tail).
++        let (mut nx, mut ny, mut nh) = (self.x, self.y, self.h);
++        if nx + w + 1 > ATLAS_SIZE {
++            ny += nh + 1;
++            nx = 1;
++            nh = 0;
++        }
++        if ny + h + 1 > ATLAS_SIZE {
+             self.full = true;
+             return None;
+         }
+-        let pos = (self.x, self.y);
+-        if self.x == 1 {
+-            self.touched.start_row(self.y);
++        let pos = (nx, ny);
++        self.x = nx;
++        self.y = ny;
++        self.h = nh;
++        if nx == 1 {
++            self.touched.start_row(ny);
+         }
+         self.packed_texels += w * h;
+-        self.touch(self.x as u16, self.y as u16, w * h);
++        self.touch(nx as u16, ny as u16, w * h);
+         self.x += w + 1;
+         self.h = self.h.max(h);
+         Some(pos)
+@@ -272,14 +286,18 @@ impl Atlas {
+         next_page_gen()
+     }
+ 
+-    /// Advances `resets` once and assigns fresh per-page eviction generations to every page set in
+-    /// `page_mask` without advancing `page_clock`, so callers tracking either `page_gen`/`page_gens`
+-    /// (`PaintKeep`, `TextQuads`) or `resets` / `global_clock` observe slot-level GPU mask eviction.
++    /// Advances `resets` once per page set in `page_mask` and assigns fresh per-page eviction
++    /// generations to every such page without advancing `page_clock`, so callers tracking either
++    /// `page_gen`/`page_gens` (`PaintKeep`, `TextQuads`) or `resets` / `global_clock` observe
++    /// slot-level GPU mask eviction. Consumers only compare `resets` for equality, so counting
++    /// pages preserves their change detection; the count also feeds diagnostics.
+     #[doc(hidden)] pub fn note_evicted_slots_on_pages(&mut self, page_mask: u32) {
+         if page_mask == 0 {
+             return;
+         }
+-        self.resets += 1;
++        let pages = page_mask.count_ones();
++        self.resets += u64::from(pages);
++        self.slot_evict_pages = self.slot_evict_pages.wrapping_add(u64::from(pages));
+         let limit = self.page_count().min(MAX_OVERFLOW_PAGES);
+         for p in 0..limit {
+             if (page_mask & (1u32 << p)) == 0 {
+@@ -379,10 +397,12 @@ impl Atlas {
+                 .filter(|&p| self.shelf(p).full && (pinned_mask & (1u32 << p.min(31))) == 0)
+                 .min_by_key(|&p| (self.shelf(p).live_texels, self.shelf(p).age))
+             {
++                self.evict_begin = self.evict_begin.wrapping_add(1);
+                 self.evict_page(victim);
+             }
+             for p in keep..total {
+                 if (pinned_mask & (1u32 << p.min(31))) == 0 && self.shelf(p).non_empty() {
++                    self.evict_begin = self.evict_begin.wrapping_add(1);
+                     self.evict_page(p);
+                 }
+             }
+@@ -451,6 +471,7 @@ impl Atlas {
+             })
+             .min_by_key(|&p| self.shelf(p).age)
+         {
++            self.evict_mid = self.evict_mid.wrapping_add(1);
+             self.evict_page(p);
+             let (x, y) = self.shelf_mut(p).alloc(w, h).unwrap();
+             return Some((p, x, y));
+@@ -464,6 +485,7 @@ impl Atlas {
+                 })
+                 .min_by_key(|&p| (self.shelf(p).prev_live_texels, self.shelf(p).age))
+         {
++            self.evict_mid = self.evict_mid.wrapping_add(1);
+             self.evict_page(p);
+             let (x, y) = self.shelf_mut(p).alloc(w, h).unwrap();
+             return Some((p, x, y));
+@@ -480,8 +502,7 @@ impl Atlas {
+         // Every page is referenced by this frame (or pinned by a text flight). Never
+         // overwrite emitted quads to satisfy a later request. Failure is not cached,
+         // so the request can succeed after a subsequent frame frees capacity.
+-        self.missed = self.missed.wrapping_add(1);
+-        self.missed_this_frame = true;
++        self.note_missed();
+         None
+     }
+ }
+diff --git a/crates/rune-text-raster/src/icon.rs b/crates/rune-text-raster/src/icon.rs
+index 0b90a23..07ecad5 100644
+--- a/crates/rune-text-raster/src/icon.rs
++++ b/crates/rune-text-raster/src/icon.rs
+@@ -185,6 +185,8 @@ pub fn rasterize_icon(icon: dynamic::IconData<'_>, (px, size): (u32, f32), facin
+         return Rasterized::Empty;
+     }
+     if px.saturating_add(4) > super::ATLAS_SIZE {
++        // Counted here (total); the caller observing `Unplaced` adds the icon split.
++        atlas.note_missed();
+         return Rasterized::Unplaced;
+     }
+     let mut cov = icon_coverage_at(icon, px, size, Point::new(0.0, 0.0), stroke_scale);
+diff --git a/crates/rune-text-raster/src/raster/effects.rs b/crates/rune-text-raster/src/raster/effects.rs
+index 944da77..9717d8a 100644
+--- a/crates/rune-text-raster/src/raster/effects.rs
++++ b/crates/rune-text-raster/src/raster/effects.rs
+@@ -451,6 +451,7 @@ impl RasterState {
+                 Placed::Empty([subpx, subpy])
+             }
+             Rasterized::Unplaced => {
++                atlas.note_missed_glyph();
+                 rune_core::marks::text_missed();
+                 Placed::Other
+             }
+diff --git a/crates/rune-text-raster/src/raster/icons.rs b/crates/rune-text-raster/src/raster/icons.rs
+index 2d7cce9..75c32bf 100644
+--- a/crates/rune-text-raster/src/raster/icons.rs
++++ b/crates/rune-text-raster/src/raster/icons.rs
+@@ -425,7 +425,10 @@ impl RasterState {
+                         atlas.icons.insert(key, None);
+                         None
+                     }
+-                    Rasterized::Unplaced => None,
++                    Rasterized::Unplaced => {
++                        atlas.note_missed_icon();
++                        None
++                    }
+                 }
+             }
+         };
+diff --git a/crates/rune/src/platform/android/surface.rs b/crates/rune/src/platform/android/surface.rs
+index 2e1f6c3..2a4b2dc 100644
+--- a/crates/rune/src/platform/android/surface.rs
++++ b/crates/rune/src/platform/android/surface.rs
+@@ -434,6 +434,23 @@ struct PresentDiag {
+     busy_stuck: u64,
+ }
+ 
++/// Last sampled text-atlas counters for delta logging (`surface/draw.rs`:
++/// `log_text_atlas_diag`), plus the rate-limit stamp for persistent-miss-only lines.
++#[cfg(target_os = "android")]
++#[derive(Default)]
++struct TextAtlasDiagLast {
++    missed: u64,
++    resets: u64,
++    rasterized: u64,
++    missed_glyph: u64,
++    missed_icon: u64,
++    evict_begin: u64,
++    evict_mid: u64,
++    slot_evict_pages: u64,
++    fill_dropped: u64,
++    last_persistent_log: Option<Instant>,
++}
++
+ /// Outcome of [`AndroidSurface::wait_present_bounded`].
+ #[cfg(target_os = "android")]
+ pub(crate) enum PresentWait {
+@@ -527,8 +544,8 @@ pub(crate) struct AndroidSurface {
+     /// This frame's present-wait budget, refreshed per `draw_page` from the display
+     /// refresh rate (see [`present_wait_budget`]).
+     present_wait_budget: Duration,
+-    /// Last sampled `(text atlas missed, resets, rasterized)` for delta logging.
+-    last_text_atlas: (u64, u64, u64),
++    /// Last sampled text-atlas counters for delta logging (see `TextAtlasDiagLast`).
++    last_text_atlas: TextAtlasDiagLast,
+ }
+ 
+ #[cfg(target_os = "android")]
+@@ -587,7 +604,7 @@ impl AndroidSurface {
+             in_flight_present: None,
+             present_diag: PresentDiag::default(),
+             present_wait_budget: PRESENT_WAIT_BUDGET_DEFAULT,
+-            last_text_atlas: (0, 0, 0),
++            last_text_atlas: TextAtlasDiagLast::default(),
+         };
+         Ok((surface, size, scale))
+     }
+diff --git a/crates/rune/src/platform/android/surface/draw.rs b/crates/rune/src/platform/android/surface/draw.rs
+index ed7f820..ba512e6 100644
+--- a/crates/rune/src/platform/android/surface/draw.rs
++++ b/crates/rune/src/platform/android/surface/draw.rs
+@@ -503,25 +503,53 @@ impl PageDraw<'_> {
+ 
+     /// While `RUNE_GPU_LOG` is set, logs deltas of the glyph/icon atlas counters
+     /// (`missed` = silently dropped placements, `resets` = page evictions) whenever
+-    /// either moved. Header labels/wordmark draw from this atlas (text glyphs) and the
++    /// either moved, plus the glyph/icon split, begin-/mid-frame evictions, slot-evict
++    /// pages, dropped fills, the cumulative missing-bind-group count and per-page
++    /// `(gen, live, prev_live, full)`. A frame whose only signal is
++    /// `missed_this_frame` (persistent drops with no counter delta) logs at most once
++    /// per 5 s. Header labels/wordmark draw from this atlas (text glyphs) and the
+     /// same atlas's icon map; `missed > 0` on frames where they vanish points at
+     /// overflow drops, `resets` churn with `missed == 0` at stale retained placements.
++    /// Fields before `missed_glyph=` are unchanged for log parsers.
+     fn log_text_atlas_diag(&mut self) {
+         if !super::present_diag_enabled() {
+             return;
+         }
+         let atlas = &self.page.core().text.atlas;
+-        let (missed, resets, rasterized, pages, missed_frame) = (
++        let (missed, resets, rasterized, pages, missed_frame, missed_glyph, missed_icon, evict_begin, evict_mid, slot_evict_pages, fill_dropped, page_diag) = (
+             atlas.missed(), atlas.resets(), atlas.rasterized(), atlas.page_count(), atlas.missed_this_frame(),
++            atlas.missed_glyph(), atlas.missed_icon(), atlas.evict_begin(), atlas.evict_mid(),
++            atlas.slot_evict_pages(), atlas.fill_dropped(), atlas.page_diag(),
+         );
++        let bind_miss = rune_render_core::glyph_bind_missing_count();
+         let last = &mut self.surface.last_text_atlas;
+-        let dm = missed.wrapping_sub(last.0);
+-        let dr = resets.wrapping_sub(last.1);
+-        let dra = rasterized.wrapping_sub(last.2);
+-        *last = (missed, resets, rasterized);
+-        if dm > 0 || dr > 0 {
+-            eprintln!("rune: android text-atlas missed=+{dm} resets=+{dr} rasterized=+{dra} pages={pages} missed_this_frame={missed_frame}");
++        let dm = missed.wrapping_sub(last.missed);
++        let dr = resets.wrapping_sub(last.resets);
++        let dra = rasterized.wrapping_sub(last.rasterized);
++        let dg = missed_glyph.wrapping_sub(last.missed_glyph);
++        let di = missed_icon.wrapping_sub(last.missed_icon);
++        let deb = evict_begin.wrapping_sub(last.evict_begin);
++        let dem = evict_mid.wrapping_sub(last.evict_mid);
++        let dse = slot_evict_pages.wrapping_sub(last.slot_evict_pages);
++        let dfd = fill_dropped.wrapping_sub(last.fill_dropped);
++        let moved = dm > 0 || dr > 0 || dg > 0 || di > 0 || deb > 0 || dem > 0 || dse > 0 || dfd > 0;
++        let last_persistent_log = last.last_persistent_log;
++        *last = super::TextAtlasDiagLast {
++            missed, resets, rasterized, missed_glyph, missed_icon, evict_begin, evict_mid,
++            slot_evict_pages, fill_dropped, last_persistent_log,
++        };
++        if !moved && !missed_frame {
++            return;
++        }
++        if !moved {
++            // Persistent-drop-only frame: rate-limit to one line per 5 s.
++            let now = crate::time::now();
++            if last.last_persistent_log.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(5)) {
++                return;
++            }
++            last.last_persistent_log = Some(now);
+         }
++        eprintln!("rune: android text-atlas missed=+{dm} resets=+{dr} rasterized=+{dra} pages={pages} missed_this_frame={missed_frame} missed_glyph=+{dg} missed_icon=+{di} evict_begin=+{deb} evict_mid=+{dem} slot_evict_pages=+{dse} fill_drop=+{dfd} bind_miss={bind_miss} page_diag={page_diag:?}");
+     }
+ }
+ 
