@@ -4476,6 +4476,8 @@ fn hero(s: &State, home: &Home, i: usize, w: f32, h: f32) -> El {
         .child(hero_wash_with(wash, height + 24.0))
         .child(art_box);
     hero = hero.child(el().pin(if compact() { Some(16.0) } else { Some(page_start()) }, Some(0.0), if compact() { Some(16.0) } else { Some(0.0) }, Some(24.0))
+        // Sideways turns the hero's pages; up and down scroll the page under the finger.
+        .touch_drag_axis(true)
         .on_drag(move |s: &mut State, d: &mut rune::Drag, tx: &mut Tx| {
             if d.phase != Phase::Up || !d.touch { return; }
             let count = s.homes[i].as_ref().map_or(0, |h| h.featured.len());
