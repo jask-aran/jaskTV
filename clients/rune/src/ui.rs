@@ -793,6 +793,9 @@ struct Chrome {
     foot: f32,
     compact: bool,
     tv: bool,
+    /// Heights of the system's status and navigation bars the page draws under (0 where it doesn't). `header`,
+    /// `page_top` and `foot` already include them; only something pinned to a screen edge adds them itself.
+    bars: [f32; 2],
 }
 /// TV safe inset and top navigation height (10-foot layout). 28pt (was 36): at the designed
 /// 960dp width the top bar's intrinsic width (wordmark + tabs + buttons, see ui/tv.rs) needs
@@ -836,7 +839,7 @@ struct ChromeState {
 
 thread_local! {
     static CHROME_STATE: ChromeState = ChromeState {
-        chrome: const { std::cell::Cell::new(Chrome { start: GAP + SIDEBAR_W, header: DESKTOP_HEADER, page_top: 0.0, foot: 0.0, compact: false, tv: false }) },
+        chrome: const { std::cell::Cell::new(Chrome { start: GAP + SIDEBAR_W, header: DESKTOP_HEADER, page_top: 0.0, foot: 0.0, compact: false, tv: false, bars: [0.0; 2] }) },
         initialized: const { std::cell::Cell::new(false) },
         waves: ShaderSpec::new(WAVES_WGSL),
     };
@@ -844,6 +847,9 @@ thread_local! {
 fn set_chrome(chrome: Chrome) {
     CHROME_STATE.with(|s| { s.chrome.set(chrome); s.initialized.set(true); });
 }
+/// How far the system's status bar reaches down over the page, and its navigation bar up.
+pub(crate) fn status_bar() -> f32 { CHROME_STATE.with(|s| s.chrome.get().bars[0]) }
+pub(crate) fn nav_bar() -> f32 { CHROME_STATE.with(|s| s.chrome.get().bars[1]) }
 pub(crate) fn chrome_initialized() -> bool { CHROME_STATE.with(|s| s.initialized.get()) }
 pub(crate) fn page_start() -> f32 { CHROME_STATE.with(|s| { let c = &s.chrome;  c.get().start }) }
 /// Right page padding: the 16pt content inset everywhere, plus the TV safe inset on TV so
@@ -1400,12 +1406,12 @@ fn view_inner(s: &State, cx: &mut Cx<State>) -> El {
         // here because the CHROME closures shadow `s` with the chrome state.
         let tv_browse = forced_tv() && s.open.is_empty();
         if forced_phone() {
-            set_chrome(Chrome { start: 0.0, header: PHONE_HEADER, page_top: PHONE_HEADER, foot: PHONE_FOOT, compact: true, tv: false });
+            set_chrome(Chrome { start: 0.0, header: PHONE_HEADER, page_top: PHONE_HEADER, foot: PHONE_FOOT, compact: true, tv: false, bars: [0.0; 2] });
         } else if forced_tv() {
-            set_chrome(Chrome { start: TV_INSET, header: TV_BAR_H, page_top: if tv_browse { 0.0 } else { TV_BAR_H }, foot: 0.0, compact: false, tv: true });
+            set_chrome(Chrome { start: TV_INSET, header: TV_BAR_H, page_top: if tv_browse { 0.0 } else { TV_BAR_H }, foot: 0.0, compact: false, tv: true, bars: [0.0; 2] });
         } else {
             let sw = if w < 700.0 { 144.0 } else if w < 900.0 { 168.0 } else if w < 1150.0 { 196.0 } else { SIDEBAR_W };
-            set_chrome(Chrome { start: GAP + sw, header: DESKTOP_HEADER, page_top: 0.0, foot: 0.0, compact: false, tv: false });
+            set_chrome(Chrome { start: GAP + sw, header: DESKTOP_HEADER, page_top: 0.0, foot: 0.0, compact: false, tv: false, bars: [0.0; 2] });
         }
     }
     // Diagnostic stages A/B (temporary): A is the empty CANVAS window only; B a static
@@ -1429,7 +1435,7 @@ fn view_inner(s: &State, cx: &mut Cx<State>) -> El {
             let tv = !cx.touch_controls();
             let compact_tv = !tv && (w - sl - sr) < 600.0;
             set_chrome(if compact_tv {
-                Chrome { start: 0.0, header: PHONE_HEADER, page_top: PHONE_HEADER, foot: PHONE_FOOT, compact: true, tv }
+                Chrome { start: 0.0, header: PHONE_HEADER, page_top: PHONE_HEADER, foot: PHONE_FOOT, compact: true, tv, bars: [0.0; 2] }
             } else {
                 Chrome {
                     start: if tv { TV_INSET } else { 16.0 },
@@ -1438,7 +1444,8 @@ fn view_inner(s: &State, cx: &mut Cx<State>) -> El {
                     foot: 0.0,
                     compact: false,
                     tv,
-                }
+                bars: [0.0; 2],
+            }
             });
         }
         #[cfg(target_os = "android")]
@@ -1476,7 +1483,7 @@ fn view_inner(s: &State, cx: &mut Cx<State>) -> El {
         // As in the desktop-TV branch above: TV browse pages pin below the top bar
         // (page_top 0); title/person pages keep the full-height viewport.
         let tv_page_top = if tv && s.open.is_empty() { 0.0 } else if tv { TV_BAR_H } else { TOP_BAR };
-        set_chrome(if !tv && w - l - r < 600.0 {
+        let mut chrome = if !tv && w - l - r < 600.0 {
             Chrome {
                 start: 0.0,
                 header: PHONE_HEADER,
@@ -1484,6 +1491,7 @@ fn view_inner(s: &State, cx: &mut Cx<State>) -> El {
                 foot: PHONE_FOOT,
                 compact: true,
                 tv,
+                bars: [0.0; 2],
             }
         } else {
             Chrome {
@@ -1493,31 +1501,46 @@ fn view_inner(s: &State, cx: &mut Cx<State>) -> El {
                 foot: 0.0,
                 compact: false,
                 tv,
+                bars: [0.0; 2],
             }
-        });
-        if t + r + b + l > 0.0 || lift > 0.0 {
-            return el()
-                .w_full()
-                .h_full()
-                .fill(c(CANVAS))
-                .pt(t)
-                .pr(r)
-                .pb(b + lift)
-                .pl(l)
-                .child(browse(s, w - l - r, inner_h));
+        };
+        // Edge to edge, as the Compose app: a phone's pages draw under the status and navigation bars and its own bars
+        // move clear of them. A TV reports no bars; any inset it does report stays a plain margin.
+        let (top, bottom) = if tv { (t, b + below) } else {
+            chrome.bars = [t, b];
+            chrome.header += t;
+            chrome.page_top += t;
+            chrome.foot += b;
+            (0.0, below)
+        };
+        set_chrome(chrome);
+        if top + r + bottom + l > 0.0 {
+            return el().w_full().h_full().fill(c(CANVAS)).pt(top).pr(r).pb(bottom).pl(l)
+                .child(browse(s, w - l - r, (h - top - bottom).max(0.0)));
         }
     }
     browse(s, w, h)
 }
 
+/// The Compose app's `JaskBarScrim`: black fading out over the status bar and 20pt below it, so the clock and
+/// icons read over a bright poster.
+fn status_shade() -> El {
+    let half = (status_bar() + 20.0) / 2.0;
+    col().key("status-shade").pin(Some(0.0), Some(0.0), Some(0.0), None).inert()
+        .child(el().w_full().h(half).gradient(black(0.82), black(0.55)))
+        .child(el().w_full().h(half).gradient(black(0.55), black(0.0)))
+}
+
 fn browse(s: &State, w: f32, h: f32) -> El {
     // Signing in is optional: the sign-in page only opens on purpose (welcome / Settings), and the
     // welcome only until something is configured (see State::welcome_shown).
+    // The height left between the system's bars, which is what a sheet or dialog may fill.
+    let clear_h = (h - status_bar() - nav_bar()).max(0.0);
     if s.show_sign_in {
         return sign_in_page(s, w, h).tv_scope().child(
             glass_circle(&icons::BACK, "Back", if on_tv() { 39.0 } else { 46.0 })
                 .key("signin-back")
-                .absolute(if on_tv() { TV_INSET } else { 20.0 }, if on_tv() { TV_TOP_PAD } else { 20.0 })
+                .absolute(if on_tv() { TV_INSET } else { 20.0 }, if on_tv() { TV_TOP_PAD } else { status_bar() + 20.0 })
                 .tv()
                 .on_press(|s: &mut State, _tx: &mut Tx| s.show_sign_in = false),
         );
@@ -1651,7 +1674,12 @@ fn browse(s: &State, w: f32, h: f32) -> El {
     // header and Settings cards actually have something to frost. Phone/TV keep the cheaper
     // Discovery-scoped waves below. Background=Off leaves the page wash above (TV: flat CANVAS).
     if ambient_waves() && s.waves_mode() != "off" { root = root.child(waves(s, w).inert()); }
-    let root = root.child(content);
+    let mut root = root.child(content);
+    if status_bar() > 0.0 { root = root.child(status_shade()); }
+    if nav_bar() > 0.0 {
+        root = root.child(el().key("nav-shade").pin(Some(0.0), None, Some(0.0), Some(0.0)).h(nav_bar() + 20.0)
+            .gradient(black(0.0), black(0.6)).inert());
+    }
     // The top strip moves the window (Windows' caption buttons sit over its right end).
     let mut root = root
         .child(
@@ -1715,7 +1743,7 @@ fn browse(s: &State, w: f32, h: f32) -> El {
         root = root.child(
             glass_circle_group(&icons::BACK, "Back (Esc)", if on_tv() { tv_metrics::BACK_CIRCLE } else { 46.0 }, 1)
                 .key(if on_tv() { "title-back" } else { "back" })
-                .absolute(page_start() + if on_tv() { tv_metrics::PAGE_CONTENT_INSET } else { 20.0 }, if on_tv() { 24.0 } else { 20.0 })
+                .absolute(page_start() + if on_tv() { tv_metrics::PAGE_CONTENT_INSET } else { 20.0 }, if on_tv() { 24.0 } else { status_bar() + 20.0 })
                 .tv()
                 .on_press(|s: &mut State, tx: &mut Tx| s.back(tx)),
         );
@@ -1751,12 +1779,12 @@ fn browse(s: &State, w: f32, h: f32) -> El {
     // download picker is a mode of this same dialog (`show_season_download_open`), not a second one.
     if let Some(o) = s.open.last() {
         if s.show_sources_open && o.sources.is_none() {
-            root = root.child(show_sources_dialog(s, o, w, h, page_start()));
+            root = root.child(show_sources_dialog(s, o, w, clear_h, page_start()));
         }
     }
     if let Some(o) = s.open.last() {
         if let (Some(page), Some(sheet)) = (&o.page, o.sources) {
-            root = root.child(sources_sheet(s, &o.card, page, sheet, w, h, page_start(), 0.0));
+            root = root.child(sources_sheet(s, &o.card, page, sheet, w, clear_h, page_start(), 0.0));
         }
     }
     if s.tv_keys && on_tv() {
@@ -1773,7 +1801,7 @@ fn browse(s: &State, w: f32, h: f32) -> El {
     }
     #[cfg(engine)]
     if s.devices.open {
-        return root.child(crate::devices::sheet(s, h, w));
+        return root.child(crate::devices::sheet(s, clear_h, w));
     }
     root
 }
@@ -2547,13 +2575,13 @@ fn bars(s: &State, w: f32, root: El) -> El {
         } else {
             row().w_full().gap(10.0).items_center().child(tabs.grow(1.0).shrink()).child(search_circle)
         };
-        root.child(row().key("header").pin(Some(inset), Some(0.0), Some(inset), None).h(header()).gap(12.0).items_center()
+        root.child(row().key("header").pin(Some(inset), Some(status_bar()), Some(inset), None).h(header() - status_bar()).gap(12.0).items_center()
                 .child(wordmark).child(el().grow(1.0)).child(buttons))
             // 12pt side insets on a phone: every point counts for the five icon tabs
             // (about 51pt each at 360pt wide once the search circle and gaps are paid for).
-            .child(el().pin(Some(12.0), None, Some(12.0), Some(12.0)).child(bottom))
+            .child(el().pin(Some(12.0), None, Some(12.0), Some(12.0 + nav_bar())).child(bottom))
     } else {
-        root.child(row().key("header").pin(Some(inset), Some(0.0), Some(inset), None).h(header()).gap(14.0).items_center()
+        root.child(row().key("header").pin(Some(inset), Some(status_bar()), Some(inset), None).h(header() - status_bar()).gap(14.0).items_center()
                 .child(wordmark).child(el().grow(1.0))
                 .child(tabs).child(el().w(search_w).shrink().child(search_field(s)))
                 .child(el().grow(1.0)).child(buttons))
@@ -6172,7 +6200,7 @@ fn episode_sheet(s: &State, p: &Play, w: f32, h: f32) -> El {
     let centred = if short {
         col()
             .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-            .justify_end().items_center().pb(10.0)
+            .justify_end().items_center().pb(10.0 + nav_bar())
             .child(panel)
     } else {
         col()
@@ -6497,7 +6525,7 @@ fn sources_sheet(
     let centred = if compact() {
         col()
             .pin(Some(left), Some(0.0), Some(right), Some(0.0))
-            .justify_end().items_center().pb(12.0)
+            .justify_end().items_center().pb(12.0 + nav_bar())
             .child(panel)
     } else {
         col()
@@ -7011,7 +7039,7 @@ fn show_sources_dialog(s: &State, open: &crate::Open, w: f32, h: f32, left: f32)
     let centred = if compact() {
         col()
             .pin(Some(left), Some(0.0), Some(0.0), Some(0.0))
-            .justify_end().items_center().pb(12.0)
+            .justify_end().items_center().pb(12.0 + nav_bar())
             .child(panel)
     } else {
         col()
@@ -8304,130 +8332,19 @@ mod desktop_player_tests {
         assert!(tight.more);
         assert!(desktop_dense_plan_width(&tight, 44.0, 10.0, 110.5, false, true) <= bar_w);
     }
-}
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct SimpleBottomLayout {
-    two_row: bool,
-    gap: f32,
-    controls_gap: f32,
-    more_w: f32,
-    more_label: bool,
-    cur_w: f32,
-    rem_w: f32,
-    seek_w: f32,
-    show_cc: bool,
-    show_tracks: bool,
-    show_speed: bool,
-    show_pip: bool,
-    show_cast: bool,
-}
-
-/// Pure adaptive chooser for the simplified (phone/TV) non-live bottom chrome.
-/// Keeps the one-row layout only while the inline scrub bar keeps at least 140pt; otherwise
-/// returns the two-row layout (seek row above controls row), tightening gaps and, only if a
-/// very narrow width still cannot fit, dropping direct controls in priority order
-/// Cast -> PiP -> Speed -> Tracks -> CC (all stay available in the More sheet).
-#[allow(clippy::too_many_arguments)]
-fn simple_bottom_layout(
-    bar_w: f32,
-    btn: f32,
-    default_gap: f32,
-    cur_max_w: f32,
-    rem_max_w: f32,
-    cc: bool,
-    tracks: bool,
-    speed: bool,
-    pip: bool,
-    cast: bool,
-) -> SimpleBottomLayout {
-    const SIMPLE_MIN_SEEK_W: f32 = 140.0;
-    let mut show_cc = cc;
-    let mut show_tracks = tracks;
-    let mut show_speed = speed;
-    let mut show_pip = pip;
-    let mut show_cast = cast;
-    let button_count = |cc: bool, tr: bool, sp: bool, pip: bool, cast: bool| -> f32 {
-        1.0 + if cc { 1.0 } else { 0.0 } + if tr { 1.0 } else { 0.0 }
-            + if sp { 1.0 } else { 0.0 } + if pip { 1.0 } else { 0.0 }
-            + if cast { 1.0 } else { 0.0 }
-    };
-    let button_width = |more_w: f32, cc: bool, tr: bool, sp: bool, pip: bool, cast: bool| -> f32 {
-        more_w + if cc { btn } else { 0.0 } + if tr { btn } else { 0.0 }
-            + if sp { btn } else { 0.0 } + if pip { btn } else { 0.0 }
-            + if cast { btn } else { 0.0 }
-    };
-    // One-row always reserves the max-duration time widths (cur_max_w/rem_max_w) so a later
-    // minute/hour digit can never overflow or clip the label.
-    let mut chosen = None;
-    for (mw, ml, g) in [
-        (PHONE_MORE_W, true, default_gap),
-        (btn, false, default_gap),
-        (PHONE_MORE_W, true, 6.0),
-        (btn, false, 6.0),
-        (PHONE_MORE_W, true, 4.0),
-        (btn, false, 4.0),
-    ] {
-        let bw = button_width(mw, show_cc, show_tracks, show_speed, show_pip, show_cast);
-        let bn = button_count(show_cc, show_tracks, show_speed, show_pip, show_cast);
-        let seek = bar_w - cur_max_w - rem_max_w - bw - g * (2.0 + bn);
-        if seek >= SIMPLE_MIN_SEEK_W {
-            chosen = Some((mw, ml, g, seek));
-            break;
-        }
-    }
-    if let Some((more_w, more_label, gap, seek_w)) = chosen {
-        return SimpleBottomLayout {
-            two_row: false, gap, controls_gap: gap, more_w, more_label,
-            cur_w: cur_max_w, rem_w: rem_max_w, seek_w,
-            show_cc, show_tracks, show_speed, show_pip, show_cast,
-        };
-    }
-    let pick_controls = |cc: bool, tr: bool, sp: bool, pip: bool, cast: bool| -> Option<(f32, bool, f32)> {
-        let n = button_count(cc, tr, sp, pip, cast);
-        for (mw, ml, g) in [
-            (PHONE_MORE_W, true, default_gap),
-            (btn, false, default_gap),
-            (PHONE_MORE_W, true, 6.0),
-            (btn, false, 6.0),
-            (PHONE_MORE_W, true, 4.0),
-            (btn, false, 4.0),
-        ] {
-            if button_width(mw, cc, tr, sp, pip, cast) + g * (n - 1.0) <= bar_w {
-                return Some((mw, ml, g));
-            }
-        }
-        None
-    };
-    let mut picked = pick_controls(show_cc, show_tracks, show_speed, show_pip, show_cast);
-    while picked.is_none() && (show_cast || show_pip || show_speed || show_tracks) {
-        if show_cast { show_cast = false; }
-        else if show_pip { show_pip = false; }
-        else if show_speed { show_speed = false; }
-        else { show_tracks = false; }
-        picked = pick_controls(show_cc, show_tracks, show_speed, show_pip, show_cast);
-    }
-    if picked.is_none() && show_cc {
-        show_cc = false;
-        picked = pick_controls(show_cc, show_tracks, show_speed, show_pip, show_cast);
-    }
-    let (more_w, more_label, controls_gap) = picked
-        .map(|(mw, ml, g)| (mw, ml, g))
-        .unwrap_or((btn, false, 4.0));
-    SimpleBottomLayout {
-        two_row: true,
-        gap: default_gap,
-        controls_gap,
-        more_w,
-        more_label,
-        cur_w: cur_max_w,
-        rem_w: rem_max_w,
-        seek_w: (bar_w - cur_max_w - rem_max_w - 2.0 * default_gap).max(40.0),
-        show_cc,
-        show_tracks,
-        show_speed,
-        show_pip,
-        show_cast,
+    #[test]
+    fn a_phone_on_its_side_shows_every_control_without_more() {
+        // 732pt: a Galaxy S25 on its side, clear of the camera on both sides. An episode with one to follow and a
+        // sleep timer running is the widest row there is.
+        let p = desktop_dense_plan(732.0, 44.0, 8.0, 110.5, true, true, false, true, true, true, true, true, false, true, true, true);
+        assert!(!p.more, "{p:?}");
+        assert!(!p.pause && !p.skips, "those are in the middle of the picture");
+        assert!(p.tracks && p.speed && p.sources && p.episodes && p.sleep && p.aspect && p.pip && p.devices && p.next && p.mute);
+        // Upright, the rest waits behind More and the row still fits.
+        let up = desktop_dense_plan(328.0, 44.0, 8.0, 110.5, true, true, false, true, true, true, true, true, false, false, true, true);
+        assert!(up.more && !up.mute);
+        assert!(desktop_dense_plan_width(&up, 44.0, 8.0, 110.5, false, false) <= 328.0);
     }
 }
 
@@ -8527,10 +8444,11 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
     );
     let compact = w < 900.0 && !tv;
     let (dense_btn, bar_gap, row_secondary) = player_row_density(bar_w_early, tv, phone, time_w);
-    // Desktop never adopts the phone/TV centre transport; it always keeps the two-row
-    // seek + controls bottom chrome. Tight windows collapse overflow controls from the
-    // controls row into a More pill on that same row (see desktop_dense_plan).
-    let simple = phone || tv;
+    // Desktop and phone share one bottom chrome: the seek bar across the full width and the controls under it,
+    // with whatever doesn't fit behind a More pill (see desktop_dense_plan). A TV has its own single row (`simple`).
+    // On a phone and a TV play/pause and the skips are in the middle of the picture (`centre`).
+    let simple = tv;
+    let centre = phone || tv;
     let btn = if phone { PHONE_BTN } else { dense_btn };
     let bar_bottom_pad = if phone { PHONE_BOTTOM_PAD } else if tv { tv_metrics::PLAYER_BOTTOM_PAD } else { 22.0 };
     let seek_h = if tv { tv_metrics::PLAYER_SEEK_H } else { 30.0 };

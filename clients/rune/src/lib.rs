@@ -8458,6 +8458,9 @@ pub fn start() {
         // through only when Rune's surface can composite alpha. Browsing roots paint opaque
         // fills over the whole viewport, so this is visually identical there; Android-only.
         .transparent(cfg!(target_os = "android"))
+        // The pages are dark whatever the system theme: on a phone in light mode the clock and icons over them
+        // were drawn black on black.
+        .color_scheme(rune::ColorScheme::Dark)
         .on_open_url(|s: &mut State, url: &str, tx: &mut Tx| s.accept_open_url(url, tx))
         .on_key_capture(on_key).on_key_up_capture(on_key_up);
     // Hardware mediatransport keys (keyboard ⏯/⏭/⏮ and TV remotes) arrive as Key::Media in on_key.
