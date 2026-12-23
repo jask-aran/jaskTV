@@ -38,14 +38,80 @@ fn files(region: &str) -> &'static [&'static str] {
     }
 }
 
-pub struct Guides { link: Arc<Link>, matcher: Arc<Matcher>, provider: Arc<Provider>, dir: PathBuf }
+pub struct Guides {
+    link: Arc<Link>,
+    matcher: Arc<Matcher>,
+    provider: Arc<Provider>,
+    dir: PathBuf,
+}
 
-fn now_ms() -> i64 { SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0) }
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// Whether a guide file modified at `mtime_ms` is still inside its daily rebuild window.
+fn guide_fresh(mtime_ms: i64, now_ms: i64) -> bool {
+    mtime_ms > 0 && now_ms - mtime_ms < 24 * 3_600_000
+}
+
+/// The trimmed-guide format version, persisted with each built guide (see the sidecar in
+/// `Guides::write_guide_meta`). Bump it when the emitted XMLTV shape changes, so a file
+/// written by an older format is never treated as fresh.
+const GUIDE_FORMAT_VERSION: u64 = 1;
+
+fn sorted_regions(regions: &[String]) -> Vec<String> {
+    let mut regions = regions.to_vec();
+    regions.sort();
+    regions.dedup();
+    regions
+}
+
+/// Whether a persisted guide record proves the file at `built_at_ms` is the guide for
+/// exactly this `source` and these `regions`, in the current format, still inside its
+/// daily window. Age alone is not enough: ticking a region while the app was closed must
+/// not inherit yesterday's file as fresh (the in-memory build key already refuses that).
+fn guide_meta_fresh(
+    meta: Option<&Value>,
+    source: &str,
+    regions: &[String],
+    built_at_ms: i64,
+    now_ms: i64,
+) -> bool {
+    let Some(meta) = meta else { return false };
+    if meta["version"].as_u64() != Some(GUIDE_FORMAT_VERSION) {
+        return false;
+    }
+    if meta["source"].as_str() != Some(source) {
+        return false;
+    }
+    let Some(saved) = meta["regions"].as_array() else {
+        return false;
+    };
+    let saved: Option<Vec<String>> = saved
+        .iter()
+        .map(|r| r.as_str().map(str::to_string))
+        .collect();
+    let Some(saved) = saved else { return false };
+    sorted_regions(&saved) == sorted_regions(regions) && guide_fresh(built_at_ms, now_ms)
+}
 
 impl Guides {
-    pub fn new(link: Arc<Link>, matcher: Arc<Matcher>, provider: Arc<Provider>, dir: PathBuf) -> Arc<Self> {
+    pub fn new(
+        link: Arc<Link>,
+        matcher: Arc<Matcher>,
+        provider: Arc<Provider>,
+        dir: PathBuf,
+    ) -> Arc<Self> {
         let _ = std::fs::create_dir_all(&dir);
-        Arc::new(Guides { link, matcher, provider, dir })
+        Arc::new(Guides {
+            link,
+            matcher,
+            provider,
+            dir,
+        })
     }
 
     /// The guide made for a playlist, for serving (gzip XMLTV).
@@ -55,8 +121,77 @@ impl Guides {
         (valid && p.is_file()).then_some(p)
     }
 
+    /// When the built guide file for `source` was last written, if it exists.
+    fn guide_built_at(&self, source: &str) -> Option<i64> {
+        let modified = std::fs::metadata(self.dir.join(format!("{source}.xml.gz")))
+            .ok()?
+            .modified()
+            .ok()?;
+        Some(modified.duration_since(UNIX_EPOCH).ok()?.as_millis() as i64)
+    }
+
+    /// The freshness record beside a built guide: source, regions, format version and build
+    /// time. It is never served (only `{source}.xml.gz` is), so guide consumers do not see it.
+    fn guide_meta_path(&self, source: &str) -> PathBuf {
+        self.dir.join(format!("{source}.xml.gz.meta.json"))
+    }
+
+    /// Whether the built guide for `source` may be seeded as fresh for exactly `regions`:
+    /// a matching persisted record (source/regions/format) and a file inside the daily window.
+    fn guide_file_fresh(&self, source: &str, regions: &[String]) -> bool {
+        let Some(at) = self.guide_built_at(source) else {
+            return false;
+        };
+        let meta = std::fs::read_to_string(self.guide_meta_path(source))
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok());
+        guide_meta_fresh(meta.as_ref(), source, regions, at, now_ms())
+    }
+
+    fn write_guide_meta(&self, source: &str, regions: &[String], at: i64) -> Result<(), String> {
+        self.write_guide_meta_value(
+            source,
+            &json!({
+                "version": GUIDE_FORMAT_VERSION, "source": source, "regions": regions, "at": at,
+            }),
+        )
+    }
+
+    fn write_guide_meta_value(&self, source: &str, meta: &Value) -> Result<(), String> {
+        let path = self.guide_meta_path(source);
+        let tmp = path.with_extension("tmp");
+        std::fs::write(
+            &tmp,
+            serde_json::to_string(meta).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+        std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
+    }
+
     pub fn run(self: Arc<Self>) {
-        std::thread::sleep(Duration::from_secs(120)); // after the lists and the builder claim settle
+        // After the lists and the builder claim settle; on embedded Android, well after
+        // the first frames (this core shares the UI's CPU there) — the last of the
+        // staggered embedded deferrals ([crate::link::embedded_deferral]), guide
+        // building being the heaviest single pass. A sign-in landing during the
+        // wait ends it at once (see `Link::sign_in_epoch`): the new account's
+        // playlists/guides should not wait out the startup deferral: the
+        // stagger is a startup-only span, never a post-sign-in trail.
+        let embedded = self.link.in_app() && cfg!(target_os = "android");
+        let span = if embedded {
+            crate::link::embedded_deferral(crate::link::DeferredJob::Guides)
+        } else {
+            Duration::from_secs(120)
+        };
+        let epoch = self.link.sign_in_epoch();
+        let started = std::time::Instant::now();
+        while !crate::link::deferral_over(
+            epoch,
+            self.link.sign_in_epoch(),
+            started.elapsed(),
+            span,
+        ) {
+            std::thread::sleep(Duration::from_secs(2));
+        }
         let mut built: HashMap<String, i64> = HashMap::new();
         loop {
             let building = self.matcher.may_match.load(Ordering::SeqCst);
@@ -65,14 +200,35 @@ impl Guides {
                 // Built per playlist and set of regions: ticking a region in the app rebuilds within ten minutes.
                 let id = format!("{source}:{}", regions.join(","));
                 let r = if building {
-                    if now_ms() - built.get(&id).copied().unwrap_or(0) < 24 * 3_600_000 { continue; }
+                    if now_ms() - built.get(&id).copied().unwrap_or(0) < 24 * 3_600_000 {
+                        continue;
+                    }
+                    // An embedded core restarts with every app launch, and `built` starts
+                    // empty each time: without this it rebuilt the whole guide minutes
+                    // into every session (166 s of downloads, XML parsing and gzip on a
+                    // Fire TV) even when yesterday's file was still fresh. Seed from the
+                    // file instead — but only when its persisted record proves the same
+                    // source, regions and format (a region ticked while closed rebuilds at
+                    // once, instead of inheriting the old file for a day), or when another
+                    // core builds a guide this one follows.
+                    if embedded && self.guide_file_fresh(&source, &regions) {
+                        if let Some(at) = self.guide_built_at(&source) {
+                            built.insert(id.clone(), at);
+                            continue;
+                        }
+                    }
                     let started = std::time::Instant::now();
                     self.build(&source, &regions).map(|(chans, streams, bytes)| {
                         built.insert(id.clone(), now_ms());
                         eprintln!("guides: {chans} guide channels for {streams} streams ({:.1} MB) in {:.0} s", bytes as f64 / 1e6, started.elapsed().as_secs_f64());
                     })
-                } else { self.follow(&source) };
-                if let Err(e) = r { eprintln!("guides: {e}"); built.insert(id, now_ms() - 23 * 3_600_000); }
+                } else {
+                    self.follow(&source)
+                };
+                if let Err(e) = r {
+                    eprintln!("guides: {e}");
+                    built.insert(id, now_ms() - 23 * 3_600_000);
+                }
             }
             std::thread::sleep(Duration::from_secs(10 * 60));
         }
@@ -80,65 +236,155 @@ impl Guides {
 
     /// The account's Live TV regions (its setting); every supported one if none is set.
     fn regions(&self) -> Vec<String> {
-        let set: Vec<String> = self.link.synced(|s| s.settings.get("liveRegions").cloned())
-            .and_then(|v| match v { Value::String(t) => serde_json::from_str::<Vec<String>>(&t).ok(), Value::Array(a) => Some(a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()), _ => None })
+        let set: Vec<String> = self
+            .link
+            .synced(|s| s.settings.get("liveRegions").cloned())
+            .and_then(|v| match v {
+                Value::String(t) => serde_json::from_str::<Vec<String>>(&t).ok(),
+                Value::Array(a) => Some(
+                    a.iter()
+                        .filter_map(|x| x.as_str().map(str::to_string))
+                        .collect(),
+                ),
+                _ => None,
+            })
             .unwrap_or_default();
         let set: Vec<String> = set.into_iter().filter(|r| !files(r).is_empty()).collect();
-        if set.is_empty() { ["US", "GB", "AU", "CA", "IN"].iter().map(|s| s.to_string()).collect() } else { set }
+        if set.is_empty() {
+            ["US", "GB", "AU", "CA", "IN"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect()
+        } else {
+            set
+        }
     }
 
     /// Builds the guide for one playlist and publishes it. (guide channels kept, streams matched, bytes).
     fn build(&self, source: &str, regions: &[String]) -> Result<(usize, usize, u64), String> {
-        let live = self.provider.file(source, "get_live_streams").ok_or("no copy of the live list yet")?;
-        let cats = self.provider.file(source, "get_live_categories").ok_or("no copy of the live categories yet")?;
+        let live = self
+            .provider
+            .file(source, "get_live_streams")
+            .ok_or("no copy of the live list yet")?;
+        let cats = self
+            .provider
+            .file(source, "get_live_categories")
+            .ok_or("no copy of the live categories yet")?;
         let streams = streams(&live, &cats)?;
-        let agent = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(20)).timeout(Duration::from_secs(600)).user_agent("jasktv-core").build();
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(20))
+            .timeout(Duration::from_secs(600))
+            .user_agent("jasktv-core")
+            .build();
         let tmp = self.dir.join("download");
         let _ = std::fs::create_dir_all(&tmp);
         let mut matched: HashMap<String, Vec<String>> = HashMap::new(); // guide channel id -> stream names
+                                                                        // Every downloaded file's channels, kept from the download pass: the trimmed
+                                                                        // guide's display names come from here instead of re-parsing each file.
+        let mut names_by_id: HashMap<String, Vec<String>> = HashMap::new();
         let mut downloaded = Vec::new();
         for region in regions {
             let mine: Vec<&Stream> = streams.iter().filter(|s| &s.region == region).collect();
-            if mine.is_empty() { continue; }
+            if mine.is_empty() {
+                continue;
+            }
             let mut channels: Vec<(String, Vec<String>)> = Vec::new();
             for f in files(region) {
                 let path = tmp.join(format!("{f}.xml.gz"));
-                let resp = agent.get(&format!("{BASE}{f}.xml.gz")).call().map_err(|e| format!("guide {f}: {}", short(e)))?;
+                let resp = agent
+                    .get(&format!("{BASE}{f}.xml.gz"))
+                    .call()
+                    .map_err(|e| format!("guide {f}: {}", short(e)))?;
                 let mut out = std::fs::File::create(&path).map_err(|e| e.to_string())?;
-                std::io::copy(&mut resp.into_reader().take(400 << 20), &mut out).map_err(|e| format!("guide {f}: {e}"))?;
-                channels.extend(read_channels(&path)?);
+                std::io::copy(&mut resp.into_reader().take(400 << 20), &mut out)
+                    .map_err(|e| format!("guide {f}: {e}"))?;
+                let file_channels = read_channels(&path)?;
+                // Later files win on a repeated id, as collecting into the map did.
+                for (id, names) in &file_channels {
+                    names_by_id.insert(id.clone(), names.clone());
+                }
+                channels.extend(file_channels);
                 downloaded.push(path);
             }
             // Name keys and call signs to guide channels; a key two guide channels share is ambiguous.
             let mut by_name: HashMap<String, HashSet<String>> = HashMap::new();
             let mut by_call: HashMap<String, Vec<String>> = HashMap::new();
             for (id, names) in &channels {
-                if let Some(c) = guide_call(id) { by_call.entry(c).or_default().push(id.clone()); }
-                for n in names { let k = key(n); if k.len() >= 3 { by_name.entry(k).or_default().insert(id.clone()); } }
+                if let Some(c) = guide_call(id) {
+                    by_call.entry(c).or_default().push(id.clone());
+                }
+                for n in names {
+                    let k = key(n);
+                    if k.len() >= 3 {
+                        by_name.entry(k).or_default().insert(id.clone());
+                    }
+                }
             }
             // A station's main channel (-DT, -TV) before its subchannels (-DT2).
-            for ids in by_call.values_mut() { ids.sort_by_key(|i| (!(i.contains("-DT.") || i.contains("-TV.")), i.len())); }
+            for ids in by_call.values_mut() {
+                ids.sort_by_key(|i| (!(i.contains("-DT.") || i.contains("-TV.")), i.len()));
+            }
             for s in mine {
-                let call = if region == "US" || region == "CA" { call_sign(&s.name) } else { None };
-                let hit = call.and_then(|c| by_call.get(&c).and_then(|ids| ids.first().cloned()))
-                    .or_else(|| by_name.get(&key(&s.name)).filter(|ids| ids.len() == 1).and_then(|ids| ids.iter().next().cloned()));
-                if let Some(id) = hit { matched.entry(id).or_default().push(s.name.clone()); }
+                let call = if region == "US" || region == "CA" {
+                    call_sign(&s.name)
+                } else {
+                    None
+                };
+                let hit = call
+                    .and_then(|c| by_call.get(&c).and_then(|ids| ids.first().cloned()))
+                    .or_else(|| {
+                        by_name
+                            .get(&key(&s.name))
+                            .filter(|ids| ids.len() == 1)
+                            .and_then(|ids| ids.iter().next().cloned())
+                    });
+                if let Some(id) = hit {
+                    matched.entry(id).or_default().push(s.name.clone());
+                }
             }
         }
-        if matched.is_empty() { return Err("no guide channel matched this playlist's streams".into()); }
+        if matched.is_empty() {
+            return Err("no guide channel matched this playlist's streams".into());
+        }
         // The trimmed guide: matched channels (their names plus the streams'), then their programmes for 3 days.
         let out_path = self.dir.join(format!("{source}.xml.gz.part"));
-        let mut w = quick_xml::Writer::new(flate2::write::GzEncoder::new(std::io::BufWriter::new(std::fs::File::create(&out_path).map_err(|e| e.to_string())?), flate2::Compression::default()));
-        let wr = |w: &mut quick_xml::Writer<_>, e: Event| w.write_event(e).map_err(|e| e.to_string());
-        wr(&mut w, Event::Start(BytesStart::new("tv").with_attributes([("generator-info-name", "jasktv-core")])))?;
-        let names_by_id: HashMap<String, Vec<String>> = downloaded.iter().filter_map(|p| read_channels(p).ok()).flatten().collect();
+        // Fast compression on the embedded Android core (same test as `run`): if the
+        // cached file ever misses there, default-level gzip is minutes of CPU on one
+        // Fire TV thread; server builds keep the default level.
+        let compression = if self.link.in_app() && cfg!(target_os = "android") {
+            flate2::Compression::fast()
+        } else {
+            flate2::Compression::default()
+        };
+        let mut w = quick_xml::Writer::new(flate2::write::GzEncoder::new(
+            std::io::BufWriter::new(std::fs::File::create(&out_path).map_err(|e| e.to_string())?),
+            compression,
+        ));
+        let wr =
+            |w: &mut quick_xml::Writer<_>, e: Event| w.write_event(e).map_err(|e| e.to_string());
+        wr(
+            &mut w,
+            Event::Start(
+                BytesStart::new("tv").with_attributes([("generator-info-name", "jasktv-core")]),
+            ),
+        )?;
         let mut ids: Vec<&String> = matched.keys().collect();
         ids.sort();
         for id in &ids {
-            wr(&mut w, Event::Start(BytesStart::new("channel").with_attributes([("id", id.as_str())])))?;
+            wr(
+                &mut w,
+                Event::Start(BytesStart::new("channel").with_attributes([("id", id.as_str())])),
+            )?;
             let mut seen = HashSet::new();
-            for n in names_by_id.get(*id).into_iter().flatten().chain(matched[*id].iter()) {
-                if !seen.insert(n.clone()) { continue; }
+            for n in names_by_id
+                .get(*id)
+                .into_iter()
+                .flatten()
+                .chain(matched[*id].iter())
+            {
+                if !seen.insert(n.clone()) {
+                    continue;
+                }
                 wr(&mut w, Event::Start(BytesStart::new("display-name")))?;
                 wr(&mut w, Event::Text(BytesText::new(n)))?;
                 wr(&mut w, Event::End(BytesEnd::new("display-name")))?;
@@ -147,73 +393,186 @@ impl Guides {
         }
         let keep: HashSet<&str> = matched.keys().map(String::as_str).collect();
         let (from, to) = (now_ms() - 2 * 3_600_000, now_ms() + 3 * 86_400_000);
-        for path in &downloaded { copy_programmes(path, &keep, from, to, &mut w)?; }
+        // Pacing on embedded Android (same test as the compression above): copying
+        // programmes is the build's long CPU stretch, so it yields to the UI and
+        // pauses outright while something is playing through this core.
+        let pace = self.link.in_app() && cfg!(target_os = "android");
+        for path in &downloaded {
+            copy_programmes(path, &keep, from, to, &mut w, pace)?;
+        }
         wr(&mut w, Event::End(BytesEnd::new("tv")))?;
         let gz = w.into_inner();
-        gz.finish().map_err(|e| e.to_string())?.flush().map_err(|e| e.to_string())?;
+        gz.finish()
+            .map_err(|e| e.to_string())?
+            .flush()
+            .map_err(|e| e.to_string())?;
         let final_path = self.dir.join(format!("{source}.xml.gz"));
         std::fs::rename(&out_path, &final_path).map_err(|e| e.to_string())?;
-        for p in downloaded { let _ = std::fs::remove_file(p); }
+        // Record what this file is (source/regions/format/when) beside it, so a restarted
+        // core can tell a genuinely fresh guide from a same-age file built for other regions.
+        if let Err(e) = self.write_guide_meta(source, regions, now_ms()) {
+            eprintln!("guides: couldn't write the guide freshness record: {e}");
+        }
+        for p in downloaded {
+            let _ = std::fs::remove_file(p);
+        }
         let bytes = std::fs::metadata(&final_path).map(|m| m.len()).unwrap_or(0);
-        self.publish(source, &final_path)?;
+        self.publish(source, &final_path, regions)?;
         Ok((matched.len(), matched.values().map(Vec::len).sum(), bytes))
     }
 
     /// An encrypted copy in the account's files, and a record saying which and when. Signed out the built
     /// guide file simply stays local (it is already on disk where devices read it).
-    fn publish(&self, source: &str, path: &std::path::Path) -> Result<(), String> {
-        let Some((client, token, me, key)) = self.link.file_access() else { return Ok(()) };
+    fn publish(
+        &self,
+        source: &str,
+        path: &std::path::Path,
+        regions: &[String],
+    ) -> Result<(), String> {
+        let Some((client, token, me, key)) = self.link.file_access() else {
+            return Ok(());
+        };
         let name = format!("guide-{}", &source[..16]);
         let plain = std::fs::read(path).map_err(|e| e.to_string())?;
         let sealed = crypto::seal_bytes(&key, "blob", &name, &plain);
-        client.put_blob(&token, &name, &sealed).map_err(|e| e.message)?;
-        self.link.put_record("snap", &format!("guide:{source}"), json!({ "by": me, "file": name, "at": now_ms() }))
+        client
+            .put_blob(&token, &name, &sealed)
+            .map_err(|e| e.message)?;
+        // The regions/format ride along so a following core can write the same freshness
+        // record beside its copy (older records without them simply get none).
+        self.link.put_record("snap", &format!("guide:{source}"),
+            json!({ "by": me, "file": name, "at": now_ms(), "format": GUIDE_FORMAT_VERSION, "regions": regions }))
     }
 
     /// Not the builder: copy the builder's guide from the account when it's newer than ours.
     fn follow(&self, source: &str) -> Result<(), String> {
-        let Some(snap) = self.link.shared("snap", &format!("guide:{source}")) else { return Ok(()) };
+        let Some(snap) = self.link.shared("snap", &format!("guide:{source}")) else {
+            return Ok(());
+        };
         let at = snap["at"].as_i64().unwrap_or(0);
         let path = self.dir.join(format!("{source}.xml.gz"));
-        let have = std::fs::metadata(&path).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_millis() as i64).unwrap_or(0);
-        if have >= at { return Ok(()); }
+        let have = std::fs::metadata(&path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        if have >= at {
+            return Ok(());
+        }
         let file = snap["file"].as_str().ok_or("no file in the guide record")?;
         let (client, token, _, key) = self.link.file_access().ok_or("not signed in")?;
-        let sealed = client.get_blob(&token, file).map_err(|e| e.message)?.ok_or("the guide copy is missing")?;
-        let plain = crypto::open_bytes(&key, "blob", file, &sealed).map_err(|_| "couldn't open the guide copy")?;
+        let sealed = client
+            .get_blob(&token, file)
+            .map_err(|e| e.message)?
+            .ok_or("the guide copy is missing")?;
+        let plain = crypto::open_bytes(&key, "blob", file, &sealed)
+            .map_err(|_| "couldn't open the guide copy")?;
         let tmp = path.with_extension("part");
         std::fs::write(&tmp, &plain).map_err(|e| e.to_string())?;
         std::fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
-        eprintln!("guides: copied the account's guide ({:.1} MB)", plain.len() as f64 / 1e6);
+        // Carry the builder's region/format fingerprint into the local record, so this
+        // core's embedded seeding can trust the copied file the same way. A record from
+        // an older builder has neither field: write nothing, and seeding refuses the file.
+        if let Some(saved) = snap["regions"].as_array() {
+            let regions: Vec<String> = saved
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect();
+            let version = snap["format"].as_u64().unwrap_or(GUIDE_FORMAT_VERSION);
+            let meta =
+                json!({ "version": version, "source": source, "regions": regions, "at": at });
+            if let Err(e) = self.write_guide_meta_value(source, &meta) {
+                eprintln!("guides: couldn't write the guide freshness record: {e}");
+            }
+        }
+        eprintln!(
+            "guides: copied the account's guide ({:.1} MB)",
+            plain.len() as f64 / 1e6
+        );
         Ok(())
     }
 }
 
-fn short(e: ureq::Error) -> String { match e { ureq::Error::Status(c, _) => format!("HTTP {c}"), ureq::Error::Transport(t) => t.kind().to_string() } }
+fn short(e: ureq::Error) -> String {
+    match e {
+        ureq::Error::Status(c, _) => format!("HTTP {c}"),
+        ureq::Error::Transport(t) => t.kind().to_string(),
+    }
+}
 
-struct Stream { name: String, region: String }
+struct Stream {
+    name: String,
+    region: String,
+}
 
 /// The playlist's live channels with the app's region (the category's prefix; Indian languages under ASIA are IN),
 /// leaving out event slots, replays and 24/7 loops.
 fn streams(live: &std::path::Path, cats: &std::path::Path) -> Result<Vec<Stream>, String> {
-    let cats: Value = serde_json::from_reader(BufReader::new(std::fs::File::open(cats).map_err(|e| e.to_string())?)).map_err(|e| e.to_string())?;
-    let id = |v: &Value| v.as_str().map(str::to_string).or_else(|| v.as_i64().map(|i| i.to_string()));
-    let names: HashMap<String, String> = cats.as_array().into_iter().flatten()
-        .filter_map(|c| Some((id(&c["category_id"])?, fold(c["category_name"].as_str()?).to_uppercase()))).collect();
-    let list: Value = serde_json::from_reader(BufReader::new(std::fs::File::open(live).map_err(|e| e.to_string())?)).map_err(|e| e.to_string())?;
-    let india = ["HINDI", "TAMIL", "TELUGU", "PUNJABI", "MALAYALAM", "MARATHI", "KANNADA", "BENGALI", "GUJARATI", "INDIA"];
-    Ok(list.as_array().into_iter().flatten().filter_map(|s| {
-        let cat = names.get(&id(&s["category_id"])?)?;
-        let words: Vec<&str> = cat.split(|c: char| !c.is_ascii_alphanumeric() && c != '/').collect();
-        if words.iter().any(|w| matches!(*w, "PPV" | "EVENT" | "EVENTS" | "REPLAY" | "24/7")) { return None; }
-        let prefix = cat.split('|').next()?.trim();
-        let region = match prefix {
-            "UK" => "GB".to_string(),
-            "ASIA" if india.iter().any(|w| cat.contains(w)) => "IN".to_string(),
-            p => p.to_string(),
-        };
-        Some(Stream { name: s["name"].as_str()?.to_string(), region })
-    }).collect())
+    let cats: Value = serde_json::from_reader(BufReader::new(
+        std::fs::File::open(cats).map_err(|e| e.to_string())?,
+    ))
+    .map_err(|e| e.to_string())?;
+    let id = |v: &Value| {
+        v.as_str()
+            .map(str::to_string)
+            .or_else(|| v.as_i64().map(|i| i.to_string()))
+    };
+    let names: HashMap<String, String> = cats
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|c| {
+            Some((
+                id(&c["category_id"])?,
+                fold(c["category_name"].as_str()?).to_uppercase(),
+            ))
+        })
+        .collect();
+    let list: Value = serde_json::from_reader(BufReader::new(
+        std::fs::File::open(live).map_err(|e| e.to_string())?,
+    ))
+    .map_err(|e| e.to_string())?;
+    let india = [
+        "HINDI",
+        "TAMIL",
+        "TELUGU",
+        "PUNJABI",
+        "MALAYALAM",
+        "MARATHI",
+        "KANNADA",
+        "BENGALI",
+        "GUJARATI",
+        "INDIA",
+    ];
+    Ok(list
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|s| {
+            let cat = names.get(&id(&s["category_id"])?)?;
+            let words: Vec<&str> = cat
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '/')
+                .collect();
+            if words
+                .iter()
+                .any(|w| matches!(*w, "PPV" | "EVENT" | "EVENTS" | "REPLAY" | "24/7"))
+            {
+                return None;
+            }
+            let prefix = cat.split('|').next()?.trim();
+            let region = match prefix {
+                "UK" => "GB".to_string(),
+                "ASIA" if india.iter().any(|w| cat.contains(w)) => "IN".to_string(),
+                p => p.to_string(),
+            };
+            Some(Stream {
+                name: s["name"].as_str()?.to_string(),
+                region,
+            })
+        })
+        .collect())
 }
 
 /// Superscript letters and digits the provider decorates names with ("ᴿᴬᵂ") as plain ones.
@@ -224,7 +583,10 @@ fn fold(s: &str) -> String {
     s.chars().map(|c| *map.get(&c).unwrap_or(&c)).collect()
 }
 
-const QUALITY: &[&str] = &["UHD", "FHD", "HD", "SD", "4K", "8K", "HEVC", "RAW", "60FPS", "50FPS", "VIP", "LQ", "HQ", "BACKUP", "H265", "1080P", "720P", "EAST"];
+const QUALITY: &[&str] = &[
+    "UHD", "FHD", "HD", "SD", "4K", "8K", "HEVC", "RAW", "60FPS", "50FPS", "VIP", "LQ", "HQ",
+    "BACKUP", "H265", "1080P", "720P", "EAST",
+];
 
 /// A name's matching key: up to two leading tags ("US:", "AT&T:") off, bracketed parts and quality words dropped,
 /// letters, digits and '+' kept, lower case. "UK: SKY ATLANTIC HEVC 4K" and "Sky Atlantic HD" → "skyatlantic".
@@ -233,17 +595,33 @@ pub(crate) fn key(name: &str) -> String {
     for _ in 0..2 {
         if let Some(i) = n.find([':', '|']) {
             let tag = n[..i].trim();
-            if (2..=10).contains(&tag.len()) && tag.chars().all(|c| c.is_ascii_alphanumeric() || " AND+-".contains(c)) { n = n[i + 1..].to_string(); }
+            if (2..=10).contains(&tag.len())
+                && tag
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || " AND+-".contains(c))
+            {
+                n = n[i + 1..].to_string();
+            }
         }
     }
     let mut out = String::new();
     let mut depth = 0;
     let mut word = String::new();
-    let flush = |word: &mut String, out: &mut String| { if !QUALITY.contains(&word.as_str()) { out.push_str(word); } word.clear(); };
+    let flush = |word: &mut String, out: &mut String| {
+        if !QUALITY.contains(&word.as_str()) {
+            out.push_str(word);
+        }
+        word.clear();
+    };
     for c in n.chars() {
         match c {
-            '(' | '[' => { flush(&mut word, &mut out); depth += 1; }
-            ')' | ']' => { depth = (depth - 1).max(0); }
+            '(' | '[' => {
+                flush(&mut word, &mut out);
+                depth += 1;
+            }
+            ')' | ']' => {
+                depth = (depth - 1).max(0);
+            }
             _ if depth > 0 => {}
             c if c.is_ascii_alphanumeric() || c == '+' => word.push(c),
             _ => flush(&mut word, &mut out),
@@ -253,29 +631,72 @@ pub(crate) fn key(name: &str) -> String {
     out.to_lowercase()
 }
 
-const NETWORKS: &[&str] = &["NBC", "CBS", "FOX", "ABC", "CW", "PBS", "TELEMUNDO", "UNIVISION", "UNIMAS", "MYNETWORK", "MYTV", "ION", "CTV", "GLOBAL", "CITY", "CBC", "IND"];
-const NOT_CALL: &[&str] = &["WEST", "WILD", "KIDS", "WWE", "WNBA", "WIDE", "WEEK", "WAVE", "WIRE", "WINE", "WISE", "WEB", "KING"];
+const NETWORKS: &[&str] = &[
+    "NBC",
+    "CBS",
+    "FOX",
+    "ABC",
+    "CW",
+    "PBS",
+    "TELEMUNDO",
+    "UNIVISION",
+    "UNIMAS",
+    "MYNETWORK",
+    "MYTV",
+    "ION",
+    "CTV",
+    "GLOBAL",
+    "CITY",
+    "CBC",
+    "IND",
+];
+const NOT_CALL: &[&str] = &[
+    "WEST", "WILD", "KIDS", "WWE", "WNBA", "WIDE", "WEEK", "WAVE", "WIRE", "WINE", "WISE", "WEB",
+    "KING",
+];
 
 /// A local station's call sign from a stream name that also names a network ("NBC 4 (KNBC) LOS ANGELES" → KNBC).
 fn call_sign(name: &str) -> Option<String> {
     let upper = fold(name).to_uppercase();
-    let words: Vec<&str> = upper.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).collect();
-    if !words.iter().any(|w| NETWORKS.contains(w)) { return None; }
-    words.into_iter().find(|w| (3..=4).contains(&w.len()) && (w.starts_with('K') || w.starts_with('W')) && w.chars().all(|c| c.is_ascii_uppercase()) && !NOT_CALL.contains(w))
+    let words: Vec<&str> = upper
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    if !words.iter().any(|w| NETWORKS.contains(w)) {
+        return None;
+    }
+    words
+        .into_iter()
+        .find(|w| {
+            (3..=4).contains(&w.len())
+                && (w.starts_with('K') || w.starts_with('W'))
+                && w.chars().all(|c| c.is_ascii_uppercase())
+                && !NOT_CALL.contains(w)
+        })
         .map(str::to_string)
 }
 
 /// A guide channel id's call sign: "WPTA-DT2.us_locals1" → WPTA.
 fn guide_call(id: &str) -> Option<String> {
     let (call, rest) = id.split_once('-')?;
-    let ok = (3..=4).contains(&call.len()) && (call.starts_with('K') || call.starts_with('W')) && call.chars().all(|c| c.is_ascii_uppercase());
+    let ok = (3..=4).contains(&call.len())
+        && (call.starts_with('K') || call.starts_with('W'))
+        && call.chars().all(|c| c.is_ascii_uppercase());
     let suffix = rest.split('.').next().unwrap_or("");
-    (ok && ["DT", "TV", "CD", "LD", "D"].iter().any(|s| suffix.starts_with(s))).then(|| call.to_string())
+    (ok && ["DT", "TV", "CD", "LD", "D"]
+        .iter()
+        .any(|s| suffix.starts_with(s)))
+    .then(|| call.to_string())
 }
 
-fn gz_reader(path: &std::path::Path) -> Result<quick_xml::Reader<BufReader<flate2::read::GzDecoder<std::fs::File>>>, String> {
+fn gz_reader(
+    path: &std::path::Path,
+) -> Result<quick_xml::Reader<BufReader<flate2::read::GzDecoder<std::fs::File>>>, String> {
     let f = std::fs::File::open(path).map_err(|e| e.to_string())?;
-    let mut r = quick_xml::Reader::from_reader(BufReader::with_capacity(1 << 16, flate2::read::GzDecoder::new(f)));
+    let mut r = quick_xml::Reader::from_reader(BufReader::with_capacity(
+        1 << 16,
+        flate2::read::GzDecoder::new(f),
+    ));
     r.config_mut().trim_text(true);
     Ok(r)
 }
@@ -290,11 +711,19 @@ fn read_channels(path: &std::path::Path) -> Result<Vec<(String, Vec<String>)>, S
         match r.read_event_into(&mut buf) {
             Ok(Event::Start(e)) if e.name().as_ref() == b"channel" => {
                 let id = attr(&e, b"id").unwrap_or_default();
-                let words = id.rsplit_once('.').map(|(a, _)| a).unwrap_or(&id).replace('.', " ");
+                let words = id
+                    .rsplit_once('.')
+                    .map(|(a, _)| a)
+                    .unwrap_or(&id)
+                    .replace('.', " ");
                 out.push((id, vec![words]));
             }
             Ok(Event::Start(e)) if e.name().as_ref() == b"display-name" => in_name = true,
-            Ok(Event::Text(t)) if in_name => { if let (Some(last), Ok(text)) = (out.last_mut(), t.unescape()) { last.1.push(text.into_owned()); } }
+            Ok(Event::Text(t)) if in_name => {
+                if let (Some(last), Ok(text)) = (out.last_mut(), t.unescape()) {
+                    last.1.push(text.into_owned());
+                }
+            }
             Ok(Event::End(e)) if e.name().as_ref() == b"display-name" => in_name = false,
             Ok(Event::Start(e)) if e.name().as_ref() == b"programme" => break, // channels come first
             Ok(Event::Eof) => break,
@@ -307,16 +736,30 @@ fn read_channels(path: &std::path::Path) -> Result<Vec<(String, Vec<String>)>, S
 }
 
 pub(crate) fn attr(e: &BytesStart, name: &[u8]) -> Option<String> {
-    e.attributes().flatten().find(|a| a.key.as_ref() == name).and_then(|a| a.unescape_value().ok().map(|v| v.into_owned()))
+    e.attributes()
+        .flatten()
+        .find(|a| a.key.as_ref() == name)
+        .and_then(|a| a.unescape_value().ok().map(|v| v.into_owned()))
 }
 
 /// XMLTV time ("20261119180000 +0000") as epoch ms.
 pub(crate) fn xmltv_ms(t: &str) -> Option<i64> {
     let d = t.get(..14)?;
     let n = |a: usize, b: usize| d.get(a..b)?.parse::<i64>().ok();
-    let (y, mo, da, h, mi, s) = (n(0, 4)?, n(4, 6)?, n(6, 8)?, n(8, 10)?, n(10, 12)?, n(12, 14)?);
+    let (y, mo, da, h, mi, s) = (
+        n(0, 4)?,
+        n(4, 6)?,
+        n(6, 8)?,
+        n(8, 10)?,
+        n(10, 12)?,
+        n(12, 14)?,
+    );
     // Days from the civil date (Howard Hinnant's algorithm).
-    let (y2, m2) = if mo <= 2 { (y - 1, mo + 9) } else { (y, mo - 3) };
+    let (y2, m2) = if mo <= 2 {
+        (y - 1, mo + 9)
+    } else {
+        (y, mo - 3)
+    };
     let era = y2.div_euclid(400);
     let yoe = y2 - era * 400;
     let doy = (153 * m2 + 2) / 5 + da - 1;
@@ -325,35 +768,144 @@ pub(crate) fn xmltv_ms(t: &str) -> Option<i64> {
     let mut ms = ((days * 24 + h) * 60 + mi) * 60_000 + s * 1000;
     if let Some(off) = t.get(14..).map(str::trim).filter(|o| o.len() == 5) {
         let sign = if off.starts_with('-') { -1 } else { 1 };
-        let oh: i64 = off.get(1..3)?.parse().ok()?; let om: i64 = off.get(3..5)?.parse().ok()?;
+        let oh: i64 = off.get(1..3)?.parse().ok()?;
+        let om: i64 = off.get(3..5)?.parse().ok()?;
         ms -= sign * (oh * 60 + om) * 60_000;
     }
     Some(ms)
 }
 
 /// Copies the programmes of [keep]'s channels in [from, to) into [w], as written.
-fn copy_programmes<W: Write>(path: &std::path::Path, keep: &HashSet<&str>, from: i64, to: i64, w: &mut quick_xml::Writer<W>) -> Result<(), String> {
+/// [pace] (embedded Android): briefly pause every few thousand events and wait out
+/// playback, so a multi-minute rebuild never pins a UI core.
+fn copy_programmes<W: Write>(
+    path: &std::path::Path,
+    keep: &HashSet<&str>,
+    from: i64,
+    to: i64,
+    w: &mut quick_xml::Writer<W>,
+    pace: bool,
+) -> Result<(), String> {
     let mut r = gz_reader(path)?;
     let mut buf = Vec::new();
     let mut depth = 0usize; // > 0 while copying a programme
+    let mut events = 0usize;
     loop {
-        let ev = r.read_event_into(&mut buf).map_err(|e| format!("guide file unreadable: {e}"))?;
+        let ev = r
+            .read_event_into(&mut buf)
+            .map_err(|e| format!("guide file unreadable: {e}"))?;
         match &ev {
             Event::Eof => break,
             Event::Start(e) if depth == 0 && e.name().as_ref() == b"programme" => {
                 let ch = attr(e, b"channel").unwrap_or_default();
                 let start = attr(e, b"start").and_then(|t| xmltv_ms(&t)).unwrap_or(0);
                 let stop = attr(e, b"stop").and_then(|t| xmltv_ms(&t)).unwrap_or(start);
-                if keep.contains(ch.as_str()) && stop > from && start < to { depth = 1; w.write_event(ev.borrow()).map_err(|e| e.to_string())?; }
-                else { r.read_to_end_into(e.name().to_owned(), &mut Vec::new()).map_err(|e| e.to_string())?; }
+                if keep.contains(ch.as_str()) && stop > from && start < to {
+                    depth = 1;
+                    w.write_event(ev.borrow()).map_err(|e| e.to_string())?;
+                } else {
+                    r.read_to_end_into(e.name().to_owned(), &mut Vec::new())
+                        .map_err(|e| e.to_string())?;
+                }
             }
             _ if depth > 0 => {
-                match &ev { Event::Start(_) => depth += 1, Event::End(_) => depth -= 1, _ => {} }
+                match &ev {
+                    Event::Start(_) => depth += 1,
+                    Event::End(_) => depth -= 1,
+                    _ => {}
+                }
                 w.write_event(ev.borrow()).map_err(|e| e.to_string())?;
             }
             _ => {}
         }
         buf.clear();
+        if pace {
+            events += 1;
+            if events % 2048 == 0 {
+                while crate::skips::playback_wanted() {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{guide_fresh, guide_meta_fresh, GUIDE_FORMAT_VERSION};
+    use serde_json::json;
+
+    #[test]
+    fn guide_fresh_within_a_day() {
+        let now = 100 * 24 * 3_600_000;
+        assert!(guide_fresh(now - 3_600_000, now));
+        assert!(guide_fresh(now - 24 * 3_600_000 + 1, now));
+        assert!(!guide_fresh(now - 24 * 3_600_000, now));
+        assert!(!guide_fresh(now - 48 * 3_600_000, now));
+        assert!(!guide_fresh(0, now));
+    }
+
+    #[test]
+    fn guide_freshness_requires_matching_source_regions_and_format() {
+        let now = 100 * 24 * 3_600_000;
+        let built = now - 3_600_000; // an hour old: inside the daily window
+        let regions = vec!["US".to_string(), "GB".to_string()];
+        let meta = |version: u64, source: &str, regions: &[&str]| json!({ "version": version, "source": source, "regions": regions, "at": built });
+        // Same source, regions and format, still fresh — order of regions does not matter.
+        assert!(guide_meta_fresh(
+            Some(&meta(GUIDE_FORMAT_VERSION, "abc", &["US", "GB"])),
+            "abc",
+            &regions,
+            built,
+            now
+        ));
+        assert!(guide_meta_fresh(
+            Some(&meta(GUIDE_FORMAT_VERSION, "abc", &["GB", "US"])),
+            "abc",
+            &regions,
+            built,
+            now
+        ));
+        // A region ticked while closed: the file is young but was built for other regions.
+        assert!(!guide_meta_fresh(
+            Some(&meta(GUIDE_FORMAT_VERSION, "abc", &["US"])),
+            "abc",
+            &regions,
+            built,
+            now
+        ));
+        assert!(!guide_meta_fresh(
+            Some(&meta(GUIDE_FORMAT_VERSION, "abc", &["US", "GB", "AU"])),
+            "abc",
+            &regions,
+            built,
+            now
+        ));
+        // A different playlist's guide, an older format and a missing record are never fresh.
+        assert!(!guide_meta_fresh(
+            Some(&meta(GUIDE_FORMAT_VERSION, "xyz", &["US", "GB"])),
+            "abc",
+            &regions,
+            built,
+            now
+        ));
+        assert!(!guide_meta_fresh(
+            Some(&meta(GUIDE_FORMAT_VERSION + 1, "abc", &["US", "GB"])),
+            "abc",
+            &regions,
+            built,
+            now
+        ));
+        assert!(!guide_meta_fresh(None, "abc", &regions, built, now));
+        // Even a perfect record expires with the daily window.
+        assert!(!guide_meta_fresh(
+            Some(&meta(GUIDE_FORMAT_VERSION, "abc", &["US", "GB"])),
+            "abc",
+            &regions,
+            now - 48 * 3_600_000,
+            now
+        ));
+    }
 }

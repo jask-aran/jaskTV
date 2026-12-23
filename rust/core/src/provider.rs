@@ -13,12 +13,17 @@ use crate::link::Link;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The cached actions, in refresh order (series first: they're smaller and come up first in the app too).
-pub const ACTIONS: [&str; 4] = ["get_series_categories", "get_series", "get_vod_categories", "get_vod_streams"];
+pub const ACTIONS: [&str; 4] = [
+    "get_series_categories",
+    "get_series",
+    "get_vod_categories",
+    "get_vod_streams",
+];
 pub const LIVE: [&str; 2] = ["get_live_categories", "get_live_streams"];
 pub const GUIDE: &str = "xmltv";
 
@@ -28,12 +33,20 @@ fn policy(action: &str) -> (Duration, Duration) {
         // The whole live list is 22 MB: every 6 hours, for channels added or removed. Renamed event slots come from
         // the slot pass in between (see [Provider::run_slots]), so a copy stays good to serve for 8 hours.
         a if LIVE.contains(&a) => (Duration::from_secs(6 * 3600), Duration::from_secs(8 * 3600)),
-        GUIDE => (Duration::from_secs(6 * 3600), Duration::from_secs(36 * 3600)),
-        _ => (Duration::from_secs(6 * 3600), Duration::from_secs(14 * 86400)),
+        GUIDE => (
+            Duration::from_secs(6 * 3600),
+            Duration::from_secs(36 * 3600),
+        ),
+        _ => (
+            Duration::from_secs(6 * 3600),
+            Duration::from_secs(14 * 86400),
+        ),
     }
 }
 
-fn all_actions() -> impl Iterator<Item = &'static str> { ACTIONS.into_iter().chain(LIVE).chain([GUIDE]) }
+fn all_actions() -> impl Iterator<Item = &'static str> {
+    ACTIONS.into_iter().chain(LIVE).chain([GUIDE])
+}
 
 /// The lists each playlist kind keeps: Xtream everything; M3U and Stalker live only (as in the app,
 /// whose VOD sync is Xtream-only), M3U with its declared guide if it has one.
@@ -47,12 +60,35 @@ fn actions_for(p: &Playlist) -> Vec<&'static str> {
 const BUSY_RETRY: Duration = Duration::from_secs(20 * 60);
 
 #[derive(Clone, Default, serde::Serialize)]
-pub struct ListState { pub fetched_at: i64, pub bytes: u64, pub items: usize, pub last_error: Option<String> }
+pub struct ListState {
+    pub fetched_at: i64,
+    pub bytes: u64,
+    pub items: usize,
+    pub last_error: Option<String>,
+}
 
 #[derive(Clone)]
-struct Playlist { key: String, name: String, kind: String, url: String, username: String, password: String, mac: String, user_agent: String, epg_url: String }
+struct Playlist {
+    key: String,
+    name: String,
+    kind: String,
+    url: String,
+    username: String,
+    password: String,
+    mac: String,
+    user_agent: String,
+    epg_url: String,
+}
 
-pub struct Provider { pub deltas: Option<crate::deltas::Deltas>, force: std::sync::atomic::AtomicBool, live: bool, dir: PathBuf, link: Arc<Link>, state: Mutex<std::collections::BTreeMap<String, ListState>>, stalker: Mutex<std::collections::HashMap<String, (String, String, i64)>> }
+pub struct Provider {
+    pub deltas: Option<crate::deltas::Deltas>,
+    force: std::sync::atomic::AtomicBool,
+    live: bool,
+    dir: PathBuf,
+    link: Arc<Link>,
+    state: Mutex<std::collections::BTreeMap<String, ListState>>,
+    stalker: Mutex<std::collections::HashMap<String, (String, String, i64)>>,
+}
 
 impl Provider {
     /// [live]: also keep the live lists (every ten minutes). A helper doesn't: fewer provider requests from afar.
@@ -65,77 +101,255 @@ impl Provider {
                 for action in all_actions() {
                     let p = source.path().join(file_name(action));
                     if let Ok(meta) = std::fs::metadata(&p) {
-                        let fetched_at = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_millis() as i64).unwrap_or(0);
-                        let items = std::fs::read_to_string(p.with_extension("count")).ok().and_then(|t| t.trim().parse().ok()).unwrap_or(0);
-                        state.insert(format!("{}/{action}", source.file_name().to_string_lossy()), ListState { fetched_at, bytes: meta.len(), items, last_error: None });
+                        let fetched_at = meta
+                            .modified()
+                            .ok()
+                            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                            .map(|d| d.as_millis() as i64)
+                            .unwrap_or(0);
+                        let items = std::fs::read_to_string(p.with_extension("count"))
+                            .ok()
+                            .and_then(|t| t.trim().parse().ok())
+                            .unwrap_or(0);
+                        state.insert(
+                            format!("{}/{action}", source.file_name().to_string_lossy()),
+                            ListState {
+                                fetched_at,
+                                bytes: meta.len(),
+                                items,
+                                last_error: None,
+                            },
+                        );
                     }
                 }
             }
         }
-        let deltas = crate::deltas::Deltas::open(&dir.join("deltas.db")).map_err(|e| eprintln!("provider: change tracking off: {e}")).ok();
+        let deltas = crate::deltas::Deltas::open(&dir.join("deltas.db"))
+            .map_err(|e| eprintln!("provider: change tracking off: {e}"))
+            .ok();
         // Live tracking started again: fetch the live list now, so the slot pass has something to work from.
-        if deltas.as_ref().is_some_and(|d| d.live_reset) { state.retain(|k: &String, _| !k.ends_with("/get_live_streams")); }
-        Arc::new(Provider { deltas, force: std::sync::atomic::AtomicBool::new(false), live, dir, link, state: Mutex::new(state), stalker: Mutex::new(std::collections::HashMap::new()) })
+        if deltas.as_ref().is_some_and(|d| d.live_reset) {
+            state.retain(|k: &String, _| !k.ends_with("/get_live_streams"));
+        }
+        Arc::new(Provider {
+            deltas,
+            force: std::sync::atomic::AtomicBool::new(false),
+            live,
+            dir,
+            link,
+            state: Mutex::new(state),
+            stalker: Mutex::new(std::collections::HashMap::new()),
+        })
     }
 
-    pub fn status(&self) -> Value { serde_json::to_value(&*self.state.lock().unwrap()).unwrap_or_default() }
+    pub fn status(&self) -> Value {
+        serde_json::to_value(&*self.state.lock().unwrap()).unwrap_or_default()
+    }
 
     /// A cached list's file, for serving: only while it's fresh enough for its kind (see [policy]).
     pub fn file(&self, source_key: &str, action: &str) -> Option<PathBuf> {
         let p = self.cached_file(source_key, action)?;
-        let age = std::fs::metadata(&p).ok()?.modified().ok()?.elapsed().unwrap_or_default();
+        let age = std::fs::metadata(&p)
+            .ok()?
+            .modified()
+            .ok()?
+            .elapsed()
+            .unwrap_or_default();
         (age < policy(action).1).then_some(p)
     }
 
     /// The local UI can browse the last successful copy while a refresh is pending.
     /// The device-copy endpoint still requires a fresh file.
     pub(crate) fn cached_file(&self, source_key: &str, action: &str) -> Option<PathBuf> {
-        if source_key.len() != 64 || !source_key.bytes().all(|b| b.is_ascii_hexdigit())
-            || !all_actions().any(|a| a == action) { return None; }
+        if source_key.len() != 64
+            || !source_key.bytes().all(|b| b.is_ascii_hexdigit())
+            || !all_actions().any(|a| a == action)
+        {
+            return None;
+        }
         let p = self.dir.join(source_key).join(file_name(action));
         p.is_file().then_some(p)
     }
 
+    /// Content stamp of a cached list: (bytes, sha256 hex of its bytes). A stamp written at fetch
+    /// time is trusted when its recorded length matches the file; a list cached before stamps
+    /// existed (or whose stamp was lost) is hashed once here and its stamp backfilled, so callers
+    /// can tell "refetched byte-identical" from "changed" by content alone — never by mtime, which
+    /// moves on every download even when nothing in the list did.
+    pub(crate) fn content_stamp(&self, source_key: &str, action: &str) -> Option<(u64, String)> {
+        // The last successful copy, fresh or stale: the published index is built from whatever
+        // the matcher last ingested, so its identity must not change merely because a copy's
+        // freshness window elapsed before a sync replaced it.
+        let p = self.cached_file(source_key, action)?;
+        let meta = std::fs::metadata(&p).ok()?;
+        let (len, dir) = (meta.len(), p.parent()?.to_path_buf());
+        if let Some((recorded, hex)) = read_stamp(&stamp_path(&dir, action)) {
+            if recorded == len {
+                return Some((len, hex));
+            }
+        }
+        match hash_file(&p) {
+            Ok(hex) => {
+                let _ = write_stamp(&dir, action, len, &hex);
+                Some((len, hex))
+            }
+            // Hashing failed (I/O): fall back to the mtime tag, which still moves when the
+            // file is replaced, so a failed read degrades to the old behaviour, not silence.
+            Err(_) => {
+                let at = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos() as u64)
+                    .unwrap_or(0);
+                Some((len, format!("mtime:{at}")))
+            }
+        }
+    }
+
     /// Keys of the playlists core keeps lists for (every kind).
-    pub fn sources(&self) -> Vec<String> { self.playlists().into_iter().map(|p| p.key).collect() }
+    pub fn sources(&self) -> Vec<String> {
+        self.playlists().into_iter().map(|p| p.key).collect()
+    }
 
     /// Xtream sources only: the ones with film/series lists to match and snapshot (M3U and Stalker are live-only).
-    pub fn vod_sources(&self) -> Vec<String> { self.playlists().into_iter().filter(|p| p.kind == "XTREAM").map(|p| p.key).collect() }
+    pub fn vod_sources(&self) -> Vec<String> {
+        self.playlists()
+            .into_iter()
+            .filter(|p| p.kind == "XTREAM")
+            .map(|p| p.key)
+            .collect()
+    }
 
     /// Each playlist's key and name, for showing its lists.
-    pub fn names(&self) -> std::collections::HashMap<String, String> { self.playlists().into_iter().map(|p| (p.key, p.name)).collect() }
+    pub fn names(&self) -> std::collections::HashMap<String, String> {
+        self.playlists()
+            .into_iter()
+            .map(|p| (p.key, p.name))
+            .collect()
+    }
 
     fn playlists(&self) -> Vec<Playlist> {
-        self.link.synced(|s| s.playlists.values().filter_map(|p| {
-            let text = |k: &str| p.get(k).and_then(Value::as_str).unwrap_or("").to_string();
-            let kind = text("kind");
-            if !matches!(kind.as_str(), "XTREAM" | "M3U" | "STALKER") || p.get("enabled").and_then(Value::as_bool) == Some(false) { return None; }
-            let url = text("url");
-            let username = text("username");
-            Some(Playlist { key: source_key(&kind, &url, &username), name: text("name"), kind, url: url.trim_end_matches('/').to_string(),
-                username, password: text("password"), mac: text("macAddress"), user_agent: text("userAgent"), epg_url: text("epgUrl") })
-        }).collect())
+        self.link.synced(|s| {
+            s.playlists
+                .values()
+                .filter_map(|p| {
+                    let text = |k: &str| p.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+                    let kind = text("kind");
+                    if !matches!(kind.as_str(), "XTREAM" | "M3U" | "STALKER")
+                        || p.get("enabled").and_then(Value::as_bool) == Some(false)
+                    {
+                        return None;
+                    }
+                    let url = text("url");
+                    let username = text("username");
+                    Some(Playlist {
+                        key: source_key(&kind, &url, &username),
+                        name: text("name"),
+                        kind,
+                        url: url.trim_end_matches('/').to_string(),
+                        username,
+                        password: text("password"),
+                        mac: text("macAddress"),
+                        user_agent: text("userAgent"),
+                        epg_url: text("epgUrl"),
+                    })
+                })
+                .collect()
+        })
+    }
+
+    /// Embedded Android (Fire TV/phone): this core shares the UI's four weak cores, so its
+    /// background passes start later and spread thinner than on a desktop/server core,
+    /// where nothing else needs the CPU.
+    fn embedded_android(&self) -> bool {
+        self.link.in_app() && cfg!(target_os = "android")
+    }
+
+    /// Sleeps out a startup deferral ([run]'s first pass), ending it at once when
+    /// a sign-in transition lands meanwhile (see [Link::sign_in_epoch]): a core
+    /// that just joined the account must copy its lists now, not ten minutes in.
+    /// An ordinary relaunch (already signed in, epoch never moves) waits in full.
+    fn wait_out_deferral(&self, epoch: u64, span: Duration) {
+        let started = Instant::now();
+        while !crate::link::deferral_over(
+            epoch,
+            self.link.sign_in_epoch(),
+            started.elapsed(),
+            span,
+        ) {
+            std::thread::sleep(Duration::from_secs(2));
+        }
     }
 
     /// Runs for the life of core: fetches each playlist's lists when they're due (see [policy]).
     pub fn run(self: Arc<Self>) {
-        std::thread::sleep(Duration::from_secs(20)); // let the account catch up first
+        // Let the account catch up first; on embedded Android, let the first frames settle too.
+        // A due refresh there is not a light pass (download + hash + count + deltas
+        // index per list, seconds of CPU each), so it waits ten minutes — the first
+        // of the staggered embedded deferrals ([crate::link::embedded_deferral]),
+        // since its lists feed the catalogue and the matcher: the lists on disk stay
+        // servable for days (see [policy]), and anything older falls back to the
+        // provider direct. A sign-in landing during the wait ends it at once (see
+        // [Provider::wait_out_deferral]), exactly as before: this refresh is the
+        // availability-critical path after a sign-in.
+        // Captured before the wait: a sign-in landing during it must still mark
+        // the first pass forced below, not look like the epoch never moved.
+        let mut epoch = self.link.sign_in_epoch();
+        self.wait_out_deferral(epoch, if self.embedded_android() {
+            crate::link::embedded_deferral(crate::link::DeferredJob::ProviderLists)
+        } else {
+            Duration::from_secs(20)
+        });
         loop {
             let mut wait = Duration::from_secs(10 * 60);
-            // "Refresh lists now" (a command from the control panel): every list is due.
-            let forced = self.force.swap(false, std::sync::atomic::Ordering::SeqCst);
+            // "Refresh lists now" (a command from the control panel), or a sign-in
+            // transition since the last pass (a fresh account's playlists may have
+            // just landed): every list is due once.
+            let now_epoch = self.link.sign_in_epoch();
+            let signed_in = now_epoch != epoch;
+            epoch = now_epoch;
+            if signed_in {
+                eprintln!("provider: signed in — refreshing every list now");
+            }
+            let forced = self.force.swap(false, std::sync::atomic::Ordering::SeqCst) || signed_in;
             let lists = self.playlists();
             let keys: Vec<String> = lists.iter().map(|p| p.key.clone()).collect();
             for p in lists {
                 let actions = actions_for(&p);
-                let mut due: Vec<&str> = actions.iter().copied().filter(|a| self.live || !LIVE.contains(a)).filter(|a| {
-                    if forced { return true; }
-                    let state = self.state.lock().unwrap().get(&format!("{}/{a}", p.key)).cloned().unwrap_or_default();
-                    let age = Duration::from_millis((now_ms() - state.fetched_at).max(0) as u64);
-                    let every = if state.last_error.is_some() { BUSY_RETRY } else { policy(a).0 };
-                    if age < every { wait = wait.min(every - age); false } else { true }
-                }).collect();
-                if due.is_empty() { continue; }
+                let mut due: Vec<&str> = actions
+                    .iter()
+                    .copied()
+                    .filter(|a| self.live || !LIVE.contains(a))
+                    .filter(|a| {
+                        if forced {
+                            return true;
+                        }
+                        let state = self
+                            .state
+                            .lock()
+                            .unwrap()
+                            .get(&format!("{}/{a}", p.key))
+                            .cloned()
+                            .unwrap_or_default();
+                        let age =
+                            Duration::from_millis((now_ms() - state.fetched_at).max(0) as u64);
+                        let every = if state.last_error.is_some() {
+                            BUSY_RETRY
+                        } else {
+                            policy(a).0
+                        };
+                        if age < every {
+                            wait = wait.min(every - age);
+                            false
+                        } else {
+                            true
+                        }
+                    })
+                    .collect();
+                if due.is_empty() {
+                    continue;
+                }
                 if self.link.in_app() {
                     // Copy from a server even while a provider stream is playing. Live lists
                     // are small compared with VOD and should be available first.
@@ -143,17 +357,38 @@ impl Provider {
                     self.refresh(&p, &due, None);
                     continue;
                 }
-                match if p.kind == "XTREAM" { self.busy(&p) } else { Ok(false) } {
+                match if p.kind == "XTREAM" {
+                    self.busy(&p)
+                } else {
+                    Ok(false)
+                } {
                     Ok(false) => self.refresh(&p, &due, Some(true)),
-                    Ok(true) => { eprintln!("provider ({}): a stream is playing; refreshing later", p.name); wait = wait.min(BUSY_RETRY); }
-                    Err(e) => { eprintln!("provider ({}): can't check the account: {e}", p.name); wait = wait.min(BUSY_RETRY); }
+                    Ok(true) => {
+                        eprintln!(
+                            "provider ({}): a stream is playing; refreshing later",
+                            p.name
+                        );
+                        wait = wait.min(BUSY_RETRY);
+                    }
+                    Err(e) => {
+                        eprintln!("provider ({}): can't check the account: {e}", p.name);
+                        wait = wait.min(BUSY_RETRY);
+                    }
                 }
             }
-            // Sleeps until the next list is due, waking early for "refresh now" or when the account's lists change
-            // (a core that just signed in had none when it last looked).
+            // Sleeps until the next list is due, waking early for "refresh now", a sign-in
+            // transition, or when the account's lists change (a core that just signed in
+            // had none when it last looked).
             let until = std::time::Instant::now() + wait.max(Duration::from_secs(60));
-            while std::time::Instant::now() < until && !self.force.load(std::sync::atomic::Ordering::SeqCst)
-                && self.playlists().iter().map(|p| p.key.as_str()).eq(keys.iter().map(String::as_str)) {
+            while std::time::Instant::now() < until
+                && self.link.sign_in_epoch() == epoch
+                && !self.force.load(std::sync::atomic::Ordering::SeqCst)
+                && self
+                    .playlists()
+                    .iter()
+                    .map(|p| p.key.as_str())
+                    .eq(keys.iter().map(String::as_str))
+            {
                 std::thread::sleep(Duration::from_secs(2));
             }
         }
@@ -165,113 +400,276 @@ impl Provider {
     /// the last 2 hours, every 15 for the rest of the day's. Renames are recorded as changes, so devices pick them up
     /// with their next changes-only copy. On a timer only: nothing it finds makes it run again sooner.
     pub fn run_slots(self: Arc<Self>) {
-        if !self.live { return; }
-        let mut checked: std::collections::HashMap<(String, String), i64> = std::collections::HashMap::new();
-        std::thread::sleep(Duration::from_secs(90));
+        if !self.live {
+            return;
+        }
+        let mut checked: std::collections::HashMap<(String, String), i64> =
+            std::collections::HashMap::new();
+        // On embedded Android the slot pass (up to twelve category fetches and renames)
+        // waits until the UI has had its first minutes, then takes fewer categories per
+        // pass with a breath between them; stale event names in Live for a few minutes
+        // beat frame drops on the page in front of the viewer.
+        let embedded = self.embedded_android();
+        // A sign-in landing during the wait ends it at once, like the main pass
+        // (see [Provider::wait_out_deferral]): the new account's event slots
+        // should not wait out the startup deferral either — the stagger is a
+        // startup-only span, never a post-sign-in trail.
+        self.wait_out_deferral(
+            self.link.sign_in_epoch(),
+            if embedded {
+                crate::link::embedded_deferral(crate::link::DeferredJob::Slots)
+            } else {
+                Duration::from_secs(90)
+            },
+        );
         loop {
             std::thread::sleep(Duration::from_secs(60));
             let Some(deltas) = &self.deltas else { return };
             let now = now_ms();
             for p in self.playlists().into_iter().filter(|p| p.kind == "XTREAM") {
                 // An embedded client should not contend with its own playing stream for slot refreshes.
-                if self.link.in_app() && !matches!(self.busy(&p), Ok(false)) { continue; }
+                if self.link.in_app() && !matches!(self.busy(&p), Ok(false)) {
+                    continue;
+                }
                 // Busy categories (changed lately), then every event-slot category by its name (PPV, EVENT), so one
                 // that comes to life between the 6-hourly full passes is found within half an hour.
-                let busy: std::collections::HashMap<String, i64> = deltas.busy_categories(&p.key, "get_live_streams").into_iter().collect();
-                let mut all: Vec<(String, i64)> = busy.iter().map(|(c, t)| (c.clone(), *t)).collect();
-                for c in self.slot_categories(&p.key) { if !busy.contains_key(&c) { all.push((c, 0)); } }
-                let mut due: Vec<(String, i64)> = all.into_iter().filter(|(c, last)| {
-                    let every = if now - last < 2 * 3_600_000 { 3 * 60_000 } else if now - last < 86_400_000 { 15 * 60_000 } else { 30 * 60_000 };
-                    now - checked.get(&(p.key.clone(), c.clone())).copied().unwrap_or(0) >= every
-                }).collect();
-                due.sort_by_key(|(c, _)| checked.get(&(p.key.clone(), c.clone())).copied().unwrap_or(0));
+                let busy: std::collections::HashMap<String, i64> = deltas
+                    .busy_categories(&p.key, "get_live_streams")
+                    .into_iter()
+                    .collect();
+                let mut all: Vec<(String, i64)> =
+                    busy.iter().map(|(c, t)| (c.clone(), *t)).collect();
+                for c in self.slot_categories(&p.key) {
+                    if !busy.contains_key(&c) {
+                        all.push((c, 0));
+                    }
+                }
+                let mut due: Vec<(String, i64)> = all
+                    .into_iter()
+                    .filter(|(c, last)| {
+                        let every = if now - last < 2 * 3_600_000 {
+                            3 * 60_000
+                        } else if now - last < 86_400_000 {
+                            15 * 60_000
+                        } else {
+                            30 * 60_000
+                        };
+                        now - checked
+                            .get(&(p.key.clone(), c.clone()))
+                            .copied()
+                            .unwrap_or(0)
+                            >= every
+                    })
+                    .collect();
+                due.sort_by_key(|(c, _)| {
+                    checked
+                        .get(&(p.key.clone(), c.clone()))
+                        .copied()
+                        .unwrap_or(0)
+                });
                 let (mut renamed, mut cats) = (0usize, 0usize);
-                for (c, _) in due.into_iter().take(12) {
+                for (c, _) in due.into_iter().take(if embedded { 4 } else { 12 }) {
+                    if embedded {
+                        std::thread::sleep(Duration::from_millis(200));
+                    }
                     checked.insert((p.key.clone(), c.clone()), now);
                     let (agent, _) = self.agent(&p, Duration::from_secs(30));
-                    let url = format!("{}&category_id={}", Self::api_url(&p, Some("get_live_streams")), crate::search::enc(&c));
+                    let url = format!(
+                        "{}&category_id={}",
+                        Self::api_url(&p, Some("get_live_streams")),
+                        crate::search::enc(&c)
+                    );
                     let mut body = Vec::new();
-                    let ok = agent.get(&url).call().ok().map(|r| r.into_reader().take(8 << 20).read_to_end(&mut body).is_ok()).unwrap_or(false);
-                    if !ok { continue; }
-                    if let Ok(n) = deltas.apply_partial(&p.key, "get_live_streams", &body) { if n > 0 { renamed += n; cats += 1; } }
+                    let ok = agent
+                        .get(&url)
+                        .call()
+                        .ok()
+                        .map(|r| r.into_reader().take(8 << 20).read_to_end(&mut body).is_ok())
+                        .unwrap_or(false);
+                    if !ok {
+                        continue;
+                    }
+                    if let Ok(n) = deltas.apply_partial(&p.key, "get_live_streams", &body) {
+                        if n > 0 {
+                            renamed += n;
+                            cats += 1;
+                        }
+                    }
                 }
-                if renamed > 0 { eprintln!("provider ({}): slots: {renamed} renamed in {cats} categories", p.name); }
+                if renamed > 0 {
+                    eprintln!(
+                        "provider ({}): slots: {renamed} renamed in {cats} categories",
+                        p.name
+                    );
+                }
             }
         }
     }
 
     /// Live categories named as event slots ("US| SOCCER PPV", "US| PPV EVENT"), from core's copy of the categories.
     fn slot_categories(&self, key: &str) -> Vec<String> {
-        let Ok(text) = std::fs::read_to_string(self.dir.join(key).join(file_name("get_live_categories"))) else { return Vec::new() };
-        let Ok(Value::Array(cats)) = serde_json::from_str::<Value>(&text) else { return Vec::new() };
-        cats.iter().filter_map(|c| {
-            let name = c["category_name"].as_str()?.to_uppercase();
-            let words: Vec<&str> = name.split(|ch: char| !ch.is_ascii_alphanumeric()).collect();
-            let slot = words.iter().any(|w| matches!(*w, "PPV" | "EVENT" | "EVENTS")) && !words.contains(&"REPLAY");
-            let id = c["category_id"].as_str().map(str::to_string).or_else(|| c["category_id"].as_i64().map(|i| i.to_string()))?;
-            slot.then_some(id)
-        }).collect()
+        let Ok(text) =
+            std::fs::read_to_string(self.dir.join(key).join(file_name("get_live_categories")))
+        else {
+            return Vec::new();
+        };
+        let Ok(Value::Array(cats)) = serde_json::from_str::<Value>(&text) else {
+            return Vec::new();
+        };
+        cats.iter()
+            .filter_map(|c| {
+                let name = c["category_name"].as_str()?.to_uppercase();
+                let words: Vec<&str> = name.split(|ch: char| !ch.is_ascii_alphanumeric()).collect();
+                let slot = words
+                    .iter()
+                    .any(|w| matches!(*w, "PPV" | "EVENT" | "EVENTS"))
+                    && !words.contains(&"REPLAY");
+                let id = c["category_id"]
+                    .as_str()
+                    .map(str::to_string)
+                    .or_else(|| c["category_id"].as_i64().map(|i| i.to_string()))?;
+                slot.then_some(id)
+            })
+            .collect()
     }
 
     /// Fetches every list of every playlist now (the provider's busy check still applies).
-    pub fn refresh_now(&self) { self.force.store(true, std::sync::atomic::Ordering::SeqCst); }
+    pub fn refresh_now(&self) {
+        self.force.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
 
     fn agent(&self, p: &Playlist, total: Duration) -> (ureq::Agent, String) {
-        let ua = if p.user_agent.is_empty() { "jasktv-core".to_string() } else { p.user_agent.clone() };
-        (ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(15)).timeout(total).user_agent(&ua).build(), ua)
+        let ua = if p.user_agent.is_empty() {
+            "jasktv-core".to_string()
+        } else {
+            p.user_agent.clone()
+        };
+        (
+            ureq::AgentBuilder::new()
+                .timeout_connect(Duration::from_secs(15))
+                .timeout(total)
+                .user_agent(&ua)
+                .build(),
+            ua,
+        )
     }
 
     fn api_url(p: &Playlist, action: Option<&str>) -> String {
-        let mut u = format!("{}/player_api.php?username={}&password={}", p.url, crate::search::enc(&p.username), crate::search::enc(&p.password));
-        if let Some(a) = action { u.push_str("&action="); u.push_str(a); }
+        let mut u = format!(
+            "{}/player_api.php?username={}&password={}",
+            p.url,
+            crate::search::enc(&p.username),
+            crate::search::enc(&p.password)
+        );
+        if let Some(a) = action {
+            u.push_str("&action=");
+            u.push_str(a);
+        }
         u
     }
 
     /// Whether idle background work (fingerprinting) may use this Xtream playlist's one connection now.
     pub fn idle_ok(&self, key: &str) -> bool {
-        let Some(p) = self.playlists().into_iter().find(|p| p.key == key) else { return false };
+        let Some(p) = self.playlists().into_iter().find(|p| p.key == key) else {
+            return false;
+        };
         p.kind == "XTREAM" && matches!(self.busy(&p), Ok(false))
     }
 
     /// Whether the account has a stream open (its one connection in use).
     fn busy(&self, p: &Playlist) -> Result<bool, String> {
         let (agent, _) = self.agent(p, Duration::from_secs(30));
-        let v: Value = agent.get(&Self::api_url(p, None)).call().map_err(redact)?.into_json().map_err(|_| "not JSON".to_string())?;
-        let num = |k: &str| v["user_info"][k].as_str().and_then(|s| s.parse::<i64>().ok()).or_else(|| v["user_info"][k].as_i64()).unwrap_or(0);
+        let v: Value = agent
+            .get(&Self::api_url(p, None))
+            .call()
+            .map_err(redact)?
+            .into_json()
+            .map_err(|_| "not JSON".to_string())?;
+        let num = |k: &str| {
+            v["user_info"][k]
+                .as_str()
+                .and_then(|s| s.parse::<i64>().ok())
+                .or_else(|| v["user_info"][k].as_i64())
+                .unwrap_or(0)
+        };
         Ok(num("active_cons") > 0)
     }
 
     /// One M3U/Stalker fetch writes both live lists (in the Xtream shapes, so serving, deltas and the
     /// guide work unchanged); returns the requested action's (bytes, items).
-    fn fetch_synthetic(&self, p: &Playlist, dir: &std::path::Path, action: &str, previous: usize) -> Result<(u64, usize), String> {
+    fn fetch_synthetic(
+        &self,
+        p: &Playlist,
+        dir: &std::path::Path,
+        action: &str,
+        previous: usize,
+    ) -> Result<(u64, usize, bool), String> {
         let _ = std::fs::create_dir_all(dir);
-        let (streams, cats) = if p.kind == "M3U" { self.fetch_m3u(p, dir)? } else { self.fetch_stalker_lists(p)? };
+        let (streams, cats) = if p.kind == "M3U" {
+            self.fetch_m3u(p, dir)?
+        } else {
+            self.fetch_stalker_lists(p)?
+        };
         if action == "get_live_streams" && previous > 100 && streams.len() < previous / 2 {
-            return Err(format!("only {} channels (was {previous}): looks like a bad reply", streams.len()));
+            return Err(format!(
+                "only {} channels (was {previous}): looks like a bad reply",
+                streams.len()
+            ));
         }
         let streams_done = Self::write_list(dir, "get_live_streams", &streams);
         let cats_done = Self::write_list(dir, "get_live_categories", &cats);
-        if action == "get_live_categories" { cats_done } else { streams_done }
+        if action == "get_live_categories" {
+            cats_done
+        } else {
+            streams_done
+        }
     }
 
-    fn write_list(dir: &std::path::Path, action: &str, rows: &[Value]) -> Result<(u64, usize), String> {
+    /// Writes a synthesised list unless the copy already held is byte-identical (same stamp):
+    /// the returned flag says whether the file on disk actually changed.
+    fn write_list(
+        dir: &std::path::Path,
+        action: &str,
+        rows: &[Value],
+    ) -> Result<(u64, usize, bool), String> {
+        let text = Value::Array(rows.to_vec()).to_string();
+        let (len, hex) = (text.len() as u64, sha256_hex(text.as_bytes()));
+        let final_path = dir.join(file_name(action));
+        if final_path.is_file() && read_stamp(&stamp_path(dir, action)) == Some((len, hex.clone()))
+        {
+            touch(&final_path);
+            return Ok((len, rows.len(), false));
+        }
         let tmp = dir.join(format!("{action}.part"));
-        std::fs::write(&tmp, Value::Array(rows.to_vec()).to_string()).map_err(|e| e.to_string())?;
-        let bytes = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
-        std::fs::rename(&tmp, dir.join(file_name(action))).map_err(|e| e.to_string())?;
+        std::fs::write(&tmp, &text).map_err(|e| e.to_string())?;
+        std::fs::rename(&tmp, &final_path).map_err(|e| e.to_string())?;
+        let _ = write_stamp(dir, action, len, &hex);
         let _ = std::fs::write(dir.join(format!("{action}.count")), rows.len().to_string());
-        Ok((bytes, rows.len()))
+        Ok((len, rows.len(), true))
     }
 
     /// Parses an M3U playlist as the app's M3uParser does: EXTINF attributes + URL lines, first entry
     /// per tvg-id, categories synthesised from group-title. Each entry carries its direct "url".
-    fn fetch_m3u(&self, p: &Playlist, dir: &std::path::Path) -> Result<(Vec<Value>, Vec<Value>), String> {
+    fn fetch_m3u(
+        &self,
+        p: &Playlist,
+        dir: &std::path::Path,
+    ) -> Result<(Vec<Value>, Vec<Value>), String> {
         let (agent, _) = self.agent(p, Duration::from_secs(120));
         let resp = agent.get(&p.url).call().map_err(redact)?;
         let reader = BufReader::with_capacity(1 << 16, resp.into_reader().take(1 << 28));
-        let attrs_re = regex_lite::Regex::new(r#"([\w-]+)="([^"]*)""#).map_err(|e| e.to_string())?;
+        let attrs_re =
+            regex_lite::Regex::new(r#"([\w-]+)="([^"]*)""#).map_err(|e| e.to_string())?;
         let attrs = |line: &str| -> std::collections::HashMap<String, String> {
-            attrs_re.captures_iter(line).filter_map(|c| Some((c.get(1)?.as_str().to_lowercase(), c.get(2)?.as_str().to_string()))).collect()
+            attrs_re
+                .captures_iter(line)
+                .filter_map(|c| {
+                    Some((
+                        c.get(1)?.as_str().to_lowercase(),
+                        c.get(2)?.as_str().to_string(),
+                    ))
+                })
+                .collect()
         };
         let mut streams: Vec<Value> = Vec::new();
         let mut seen = std::collections::HashSet::new();
@@ -281,25 +679,55 @@ impl Provider {
         for raw in reader.lines() {
             let line = raw.map_err(|e| format!("download cut off: {}", e.kind()))?;
             let line = line.trim();
-            if line.is_empty() { continue; }
+            if line.is_empty() {
+                continue;
+            }
             if line.to_lowercase().starts_with("#extm3u") {
                 let a = attrs(line);
-                declared_epg = a.get("url-tvg").or_else(|| a.get("x-tvg-url")).cloned().or(declared_epg);
+                declared_epg = a
+                    .get("url-tvg")
+                    .or_else(|| a.get("x-tvg-url"))
+                    .cloned()
+                    .or(declared_epg);
             } else if line.to_lowercase().starts_with("#extinf") {
                 let a = attrs(line);
-                let name = line.rsplit(',').next().map(str::trim).filter(|n| !n.is_empty())
-                    .map(str::to_string).or_else(|| a.get("tvg-name").cloned()).unwrap_or_default();
+                let name = line
+                    .rsplit(',')
+                    .next()
+                    .map(str::trim)
+                    .filter(|n| !n.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| a.get("tvg-name").cloned())
+                    .unwrap_or_default();
                 pending = Some((a, name));
             } else if line.starts_with('#') {
                 continue;
             } else if let Some((a, name)) = pending.take() {
-                if name.is_empty() { continue; }
-                let tvg = a.get("tvg-id").map(|s| s.trim()).filter(|s| !s.is_empty()).unwrap_or("");
-                let id = if !tvg.is_empty() { format!("tvg:{tvg}") } else { format!("url:{}", fnv1a(line)) }
-                    .replace('|', "-");
-                if !seen.insert(id.clone()) { continue; }
-                let group = a.get("group-title").map(|s| s.trim()).filter(|s| !s.is_empty()).unwrap_or("");
-                if !group.is_empty() { groups.insert(group.to_string()); }
+                if name.is_empty() {
+                    continue;
+                }
+                let tvg = a
+                    .get("tvg-id")
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("");
+                let id = if !tvg.is_empty() {
+                    format!("tvg:{tvg}")
+                } else {
+                    format!("url:{}", fnv1a(line))
+                }
+                .replace('|', "-");
+                if !seen.insert(id.clone()) {
+                    continue;
+                }
+                let group = a
+                    .get("group-title")
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("");
+                if !group.is_empty() {
+                    groups.insert(group.to_string());
+                }
                 streams.push(serde_json::json!({
                     "stream_id": id, "name": name, "category_id": group,
                     "stream_icon": a.get("tvg-logo").or_else(|| a.get("logo")).cloned().unwrap_or_default(),
@@ -307,33 +735,59 @@ impl Provider {
                 }));
             }
         }
-        if streams.is_empty() { return Err("the playlist has no channels".into()); }
-        if let Some(epg) = &declared_epg { let _ = std::fs::write(dir.join("epgurl.txt"), epg); }
-        let cats: Vec<Value> = groups.into_iter().map(|g| serde_json::json!({ "category_id": g, "category_name": g })).collect();
+        if streams.is_empty() {
+            return Err("the playlist has no channels".into());
+        }
+        if let Some(epg) = &declared_epg {
+            let _ = std::fs::write(dir.join("epgurl.txt"), epg);
+        }
+        let cats: Vec<Value> = groups
+            .into_iter()
+            .map(|g| serde_json::json!({ "category_id": g, "category_name": g }))
+            .collect();
         Ok((streams, cats))
     }
 
     /// Stalker/Ministra live lists, as the app's StalkerApi reads them. Each entry keeps the portal's
     /// "cmd", resolved to a short-lived URL at play time (see stalker_link).
     fn fetch_stalker_lists(&self, p: &Playlist) -> Result<(Vec<Value>, Vec<Value>), String> {
-        let genres = self.stalker_call_retry(p, "itv", "get_genres", &[])
+        let genres = self
+            .stalker_call_retry(p, "itv", "get_genres", &[])
             .ok_or("the portal didn't answer (check the portal address and MAC)")?;
-        let channels = self.stalker_call_retry(p, "itv", "get_all_channels", &[])
+        let channels = self
+            .stalker_call_retry(p, "itv", "get_all_channels", &[])
             .ok_or("the portal didn't answer (check the portal address and MAC)")?;
-        let cats: Vec<Value> = genres.as_array().cloned().unwrap_or_default().iter().filter_map(|o| {
-            let id = text(o, "id");
-            if id.is_empty() { return None; }
-            let t = text(o, "title");
-            let name = if t.is_empty() { id.clone() } else { t };
-            Some(serde_json::json!({ "category_id": id, "category_name": name }))
-        }).collect();
+        let cats: Vec<Value> = genres
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|o| {
+                let id = text(o, "id");
+                if id.is_empty() {
+                    return None;
+                }
+                let t = text(o, "title");
+                let name = if t.is_empty() { id.clone() } else { t };
+                Some(serde_json::json!({ "category_id": id, "category_name": name }))
+            })
+            .collect();
         let data: Vec<Value> = match &channels {
             Value::Array(a) => a.clone(),
-            Value::Object(_) => channels.get("data").and_then(Value::as_array).cloned().unwrap_or_default(),
+            Value::Object(_) => channels
+                .get("data")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default(),
             _ => Vec::new(),
         };
-        if data.is_empty() { return Err("the portal has no channels for this MAC".into()); }
-        let endpoint = self.stalker_session(p, false).map(|(e, _)| e).unwrap_or_default();
+        if data.is_empty() {
+            return Err("the portal has no channels for this MAC".into());
+        }
+        let endpoint = self
+            .stalker_session(p, false)
+            .map(|(e, _)| e)
+            .unwrap_or_default();
         let streams: Vec<Value> = data.iter().filter_map(|o| {
             let id = text(o, "id");
             let name = text(o, "name");
@@ -352,16 +806,25 @@ impl Provider {
     /// Endpoint, token on success.
     fn stalker_session(&self, p: &Playlist, force: bool) -> Option<(String, String)> {
         let mac = p.mac.trim();
-        if mac.is_empty() { return None; }
+        if mac.is_empty() {
+            return None;
+        }
         if !force {
             if let Some((e, t, until)) = self.stalker.lock().unwrap().get(&p.key).cloned() {
-                if until > now_ms() { return Some((e, t)); }
+                if until > now_ms() {
+                    return Some((e, t));
+                }
             }
         }
         for endpoint in stalker_endpoints(&p.url) {
-            let Some((token, random)) = self.stalker_handshake(p, &endpoint) else { continue };
+            let Some((token, random)) = self.stalker_handshake(p, &endpoint) else {
+                continue;
+            };
             self.stalker_profile(p, &endpoint, &token, &random);
-            self.stalker.lock().unwrap().insert(p.key.clone(), (endpoint.clone(), token.clone(), now_ms() + 4 * 60_000));
+            self.stalker.lock().unwrap().insert(
+                p.key.clone(),
+                (endpoint.clone(), token.clone(), now_ms() + 4 * 60_000),
+            );
             return Some((endpoint, token));
         }
         None
@@ -388,17 +851,39 @@ impl Provider {
     }
 
     /// One portal call's "js". None: the portal refused (a dropped session reads the same way).
-    fn stalker_call(&self, p: &Playlist, endpoint: &str, token: &str, typ: &str, action: &str, extra: &[(&str, &str)]) -> Option<Value> {
+    fn stalker_call(
+        &self,
+        p: &Playlist,
+        endpoint: &str,
+        token: &str,
+        typ: &str,
+        action: &str,
+        extra: &[(&str, &str)],
+    ) -> Option<Value> {
         let mut url = format!("{endpoint}?type={typ}&action={action}");
-        for (k, v) in extra { url.push_str(&format!("&{}={}", crate::search::enc(k), crate::search::enc(v))); }
+        for (k, v) in extra {
+            url.push_str(&format!(
+                "&{}={}",
+                crate::search::enc(k),
+                crate::search::enc(v)
+            ));
+        }
         url.push_str("&JsHttpRequest=1-xml");
         self.stalker_get(p, &url, Some(token))?.get("js").cloned()
     }
 
     /// A call that survives a dropped session: re-handshake once and try again, as the app does.
-    fn stalker_call_retry(&self, p: &Playlist, typ: &str, action: &str, extra: &[(&str, &str)]) -> Option<Value> {
+    fn stalker_call_retry(
+        &self,
+        p: &Playlist,
+        typ: &str,
+        action: &str,
+        extra: &[(&str, &str)],
+    ) -> Option<Value> {
         let (endpoint, token) = self.stalker_session(p, false)?;
-        if let Some(v) = self.stalker_call(p, &endpoint, &token, typ, action, extra) { return Some(v); }
+        if let Some(v) = self.stalker_call(p, &endpoint, &token, typ, action, extra) {
+            return Some(v);
+        }
         let (endpoint, token) = self.stalker_session(p, true)?;
         self.stalker_call(p, &endpoint, &token, typ, action, extra)
     }
@@ -406,22 +891,51 @@ impl Provider {
     fn stalker_get(&self, p: &Playlist, url: &str, token: Option<&str>) -> Option<Value> {
         let mac = p.mac.trim();
         let (_, device_id) = stb_identity(mac);
-        let mut cookie = format!("mac={}; stb_lang=en; timezone=Europe/London; adid={}", crate::search::enc(mac), device_id.to_lowercase());
-        if let Some(t) = token { cookie.push_str(&format!("; token={t}")); }
-        let mut req = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(10)).timeout(Duration::from_secs(30)).build()
-            .get(url).set("User-Agent", &stb_user_agent(p)).set("X-User-Agent", "Model: MAG250; Link: WiFi")
-            .set("Referer", &format!("{}/c/", stalker_origin(url))).set("Cookie", &cookie);
-        if let Some(t) = token { req = req.set("Authorization", &format!("Bearer {t}")); }
+        let mut cookie = format!(
+            "mac={}; stb_lang=en; timezone=Europe/London; adid={}",
+            crate::search::enc(mac),
+            device_id.to_lowercase()
+        );
+        if let Some(t) = token {
+            cookie.push_str(&format!("; token={t}"));
+        }
+        let mut req = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(10))
+            .timeout(Duration::from_secs(30))
+            .build()
+            .get(url)
+            .set("User-Agent", &stb_user_agent(p))
+            .set("X-User-Agent", "Model: MAG250; Link: WiFi")
+            .set("Referer", &format!("{}/c/", stalker_origin(url)))
+            .set("Cookie", &cookie);
+        if let Some(t) = token {
+            req = req.set("Authorization", &format!("Bearer {t}"));
+        }
         let text: String = req.call().ok()?.into_string().ok()?;
-        (!text.trim().is_empty()).then(|| serde_json::from_str(&text).ok()).flatten()
+        (!text.trim().is_empty())
+            .then(|| serde_json::from_str(&text).ok())
+            .flatten()
     }
 
     /// The playable URL behind a Stalker's channel cmd, minted now (it is short-lived).
     pub fn stalker_link(&self, url: &str, mac: &str, ua: &str, cmd: &str) -> Option<String> {
-        let p = Playlist { key: source_key("STALKER", url, ""), name: String::new(), kind: "STALKER".into(),
-            url: url.trim_end_matches('/').into(), username: String::new(), password: String::new(), mac: mac.into(),
-            user_agent: ua.into(), epg_url: String::new() };
-        let js = self.stalker_call_retry(&p, "itv", "create_link", &[("cmd", cmd), ("forced_storage", "0"), ("disable_ad", "0")])?;
+        let p = Playlist {
+            key: source_key("STALKER", url, ""),
+            name: String::new(),
+            kind: "STALKER".into(),
+            url: url.trim_end_matches('/').into(),
+            username: String::new(),
+            password: String::new(),
+            mac: mac.into(),
+            user_agent: ua.into(),
+            epg_url: String::new(),
+        };
+        let js = self.stalker_call_retry(
+            &p,
+            "itv",
+            "create_link",
+            &[("cmd", cmd), ("forced_storage", "0"), ("disable_ad", "0")],
+        )?;
         let link = js.get("cmd")?.as_str()?.trim();
         let at = link.find("http").unwrap_or(0);
         Some(link[at..].trim().to_string())
@@ -429,57 +943,150 @@ impl Provider {
 
     /// Proves a portal + MAC handshake (the add-playlist test).
     pub fn stalker_handshake_ok(&self, url: &str, mac: &str, ua: &str) -> bool {
-        let p = Playlist { key: source_key("STALKER", url, ""), name: String::new(), kind: "STALKER".into(),
-            url: url.trim_end_matches('/').into(), username: String::new(), password: String::new(), mac: mac.into(),
-            user_agent: ua.into(), epg_url: String::new() };
+        let p = Playlist {
+            key: source_key("STALKER", url, ""),
+            name: String::new(),
+            kind: "STALKER".into(),
+            url: url.trim_end_matches('/').into(),
+            username: String::new(),
+            password: String::new(),
+            mac: mac.into(),
+            user_agent: ua.into(),
+            epg_url: String::new(),
+        };
         self.stalker_session(&p, true).is_some()
     }
 
     fn refresh(&self, p: &Playlist, due: &[&str], mut provider_allowed: Option<bool>) {
         let dir = self.dir.join(&p.key);
         let _ = std::fs::create_dir_all(&dir);
-        for &action in due {
+        for (n, &action) in due.iter().enumerate() {
+            // Breath between lists on embedded Android: each fetch+index burst is
+            // seconds of hashing/parsing on the UI's cores.
+            if n > 0 && self.embedded_android() {
+                std::thread::sleep(Duration::from_secs(3));
+            }
             let id = format!("{}/{action}", p.key);
-            let before = self.state.lock().unwrap().get(&id).cloned().unwrap_or_default();
+            let before = self
+                .state
+                .lock()
+                .unwrap()
+                .get(&id)
+                .cloned()
+                .unwrap_or_default();
             let started = std::time::Instant::now();
-            match self.fetch(p, action, &dir, before.items, before.bytes, &mut provider_allowed) {
-                Ok((bytes, items)) => {
-                    // What changed since the last copy, for devices asking with ?since=.
-                    if let (Some(d), true) = (&self.deltas, crate::deltas::id_field(action).is_some()) {
-                        let t = std::time::Instant::now();
-                        match d.index(&p.key, action, &dir.join(file_name(action))) {
-                            Ok((c, r)) if !LIVE.contains(&action) || c + r > 0 =>
-                                eprintln!("provider ({}): {action}: {c} changed, {r} gone ({:.1} s)", p.name, t.elapsed().as_secs_f64()),
-                            Ok(_) => {}
-                            Err(e) => eprintln!("provider ({}): {action}: couldn't compare: {e}", p.name),
+            match self.fetch(
+                p,
+                action,
+                &dir,
+                before.items,
+                before.bytes,
+                &mut provider_allowed,
+            ) {
+                Ok((bytes, items, changed)) => {
+                    // What changed since the last copy, for devices asking with ?since=. A
+                    // byte-identical refetch needs no compare pass (it would re-read the whole
+                    // list to find "0 changed") — unless deltas has never indexed this list
+                    // (first pass, or its tracking was reset), which still runs below.
+                    if let (Some(d), true) =
+                        (&self.deltas, crate::deltas::id_field(action).is_some())
+                    {
+                        if changed || d.indexed(&p.key, action).is_none() {
+                            let t = std::time::Instant::now();
+                            match d.index(&p.key, action, &dir.join(file_name(action))) {
+                                Ok((c, r)) if !LIVE.contains(&action) || c + r > 0 => eprintln!(
+                                    "provider ({}): {action}: {c} changed, {r} gone ({:.1} s)",
+                                    p.name,
+                                    t.elapsed().as_secs_f64()
+                                ),
+                                Ok(_) => {}
+                                Err(e) => eprintln!(
+                                    "provider ({}): {action}: couldn't compare: {e}",
+                                    p.name
+                                ),
+                            }
                         }
                     }
                     // Live lists every ten minutes would fill the log: only the big ones.
-                    if !LIVE.contains(&action) { eprintln!("provider ({}): {action}: {items} items, {:.1} MB in {:.0} s", p.name, bytes as f64 / 1e6, started.elapsed().as_secs_f64()); }
-                    self.state.lock().unwrap().insert(id, ListState { fetched_at: now_ms(), bytes, items, last_error: None });
+                    if !LIVE.contains(&action) {
+                        eprintln!(
+                            "provider ({}): {action}: {items} items, {:.1} MB in {:.0} s",
+                            p.name,
+                            bytes as f64 / 1e6,
+                            started.elapsed().as_secs_f64()
+                        );
+                    }
+                    self.state.lock().unwrap().insert(
+                        id,
+                        ListState {
+                            fetched_at: now_ms(),
+                            bytes,
+                            items,
+                            last_error: None,
+                        },
+                    );
                 }
                 Err(e) => {
-                    eprintln!("provider ({}): {action}: {e}; keeping the previous copy", p.name);
+                    eprintln!(
+                        "provider ({}): {action}: {e}; keeping the previous copy",
+                        p.name
+                    );
                     // Retry failures after BUSY_RETRY rather than the normal six-hour list interval.
-                    self.state.lock().unwrap().insert(id, ListState { fetched_at: now_ms(), last_error: Some(e), ..before });
+                    self.state.lock().unwrap().insert(
+                        id,
+                        ListState {
+                            fetched_at: now_ms(),
+                            last_error: Some(e),
+                            ..before
+                        },
+                    );
                 }
             }
         }
     }
 
     /// Downloads one list to a temporary file and keeps it only if it's a JSON array that hasn't collapsed.
-    fn fetch(&self, p: &Playlist, action: &str, dir: &std::path::Path, previous: usize, previous_bytes: u64, provider_allowed: &mut Option<bool>) -> Result<(u64, usize), String> {
+    /// Returns (bytes, items, changed): `changed` is false when the download is byte-identical to
+    /// the copy already held, which is then left in place (its stamp untouched; its mtime is
+    /// refreshed so freshness windows still measure this successful fetch).
+    fn fetch(
+        &self,
+        p: &Playlist,
+        action: &str,
+        dir: &std::path::Path,
+        previous: usize,
+        previous_bytes: u64,
+        provider_allowed: &mut Option<bool>,
+    ) -> Result<(u64, usize, bool), String> {
         let url = if action == GUIDE && p.kind == "M3U" {
             // An M3U playlist's own EPG address: the synced epgUrl, else the url-tvg its last fetch declared.
-            let declared = if !p.epg_url.trim().is_empty() { p.epg_url.trim().to_string() }
-                else { std::fs::read_to_string(dir.join("epgurl.txt")).unwrap_or_default().trim().to_string() };
-            if declared.is_empty() { return Err("this playlist has no guide address".into()); }
+            let declared = if !p.epg_url.trim().is_empty() {
+                p.epg_url.trim().to_string()
+            } else {
+                std::fs::read_to_string(dir.join("epgurl.txt"))
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string()
+            };
+            if declared.is_empty() {
+                return Err("this playlist has no guide address".into());
+            }
             declared
         } else if action == GUIDE {
             // The playlist's own guide address when it has one (as the app does), else the provider's xmltv.php.
-            if !p.epg_url.trim().is_empty() { p.epg_url.trim().to_string() }
-            else { format!("{}/xmltv.php?username={}&password={}", p.url, crate::search::enc(&p.username), crate::search::enc(&p.password)) }
-        } else { Self::api_url(p, Some(action)) };
+            if !p.epg_url.trim().is_empty() {
+                p.epg_url.trim().to_string()
+            } else {
+                format!(
+                    "{}/xmltv.php?username={}&password={}",
+                    p.url,
+                    crate::search::enc(&p.username),
+                    crate::search::enc(&p.password)
+                )
+            }
+        } else {
+            Self::api_url(p, Some(action))
+        };
         // M3U and Stalker live lists are synthesised from the playlist/portal (below), unless a server
         // in the account already has them synthesised.
         let synthetic = p.kind != "XTREAM" && LIVE.contains(&action);
@@ -487,12 +1094,24 @@ impl Provider {
         // network), else the provider.
         let from_server = if self.link.in_app() {
             self.link.servers().into_iter().find_map(|(base, secret)| {
-                let a = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(2)).timeout(Duration::from_secs(600)).build();
-                let r = a.get(&format!("{base}/xtream/{}/{action}", p.key)).set("Authorization", &format!("Bearer {secret}")).call().ok()?;
-                eprintln!("provider ({}): {action}: copying from the jaskTV server at {base}", p.name);
+                let a = ureq::AgentBuilder::new()
+                    .timeout_connect(Duration::from_secs(2))
+                    .timeout(Duration::from_secs(600))
+                    .build();
+                let r = a
+                    .get(&format!("{base}/xtream/{}/{action}", p.key))
+                    .set("Authorization", &format!("Bearer {secret}"))
+                    .call()
+                    .ok()?;
+                eprintln!(
+                    "provider ({}): {action}: copying from the jaskTV server at {base}",
+                    p.name
+                );
                 Some(r)
             })
-        } else { None };
+        } else {
+            None
+        };
         if synthetic && from_server.is_none() {
             return self.fetch_synthetic(p, dir, action, previous);
         }
@@ -501,46 +1120,75 @@ impl Provider {
             None => {
                 // Check the provider only if no account server can supply this list (Xtream's one-stream
                 // rule; M3U guides and the like have no such check).
-                let allowed = if p.kind != "XTREAM" { true } else { match *provider_allowed {
-                    Some(allowed) => allowed,
-                    None => {
-                        let allowed = matches!(self.busy(p), Ok(false));
-                        *provider_allowed = Some(allowed);
-                        allowed
+                let allowed = if p.kind != "XTREAM" {
+                    true
+                } else {
+                    match *provider_allowed {
+                        Some(allowed) => allowed,
+                        None => {
+                            let allowed = matches!(self.busy(p), Ok(false));
+                            *provider_allowed = Some(allowed);
+                            allowed
+                        }
                     }
-                } };
-                if !allowed { return Err("provider busy or unavailable; waiting to refresh".into()); }
+                };
+                if !allowed {
+                    return Err("provider busy or unavailable; waiting to refresh".into());
+                }
                 let (agent, _) = self.agent(p, Duration::from_secs(15 * 60));
                 agent.get(&url).call().map_err(redact)?
             }
         };
         let tmp = dir.join(format!("{action}.part"));
-        let mut out = std::io::BufWriter::new(std::fs::File::create(&tmp).map_err(|e| e.to_string())?);
-        let bytes = std::io::copy(&mut resp.into_reader().take(1 << 30), &mut out).map_err(|e| format!("download cut off: {}", e.kind()))?;
+        let mut out =
+            std::io::BufWriter::new(std::fs::File::create(&tmp).map_err(|e| e.to_string())?);
+        // Hash while copying: the stamp costs no extra read of a tens-of-MB list.
+        let mut reader = resp.into_reader().take(1 << 30);
+        let (bytes, hex) = copy_hashing(&mut reader, &mut out)
+            .map_err(|e| format!("download cut off: {}", e.kind()))?;
         out.flush().map_err(|e| e.to_string())?;
         drop(out);
         if action == GUIDE {
             // XML (or gzip, which the app unpacks itself), and not collapsed to a fraction of the last copy.
             let mut head = [0u8; 64];
-            let n = std::fs::File::open(&tmp).and_then(|mut f| f.read(&mut head)).unwrap_or(0);
-            let first = head[..n].iter().position(|b| !b.is_ascii_whitespace()).map(|i| &head[i..n]).unwrap_or(&[]);
-            let looks_right = first.starts_with(b"<") || first.starts_with(&[0x1f, 0x8b]) || first.starts_with(&[0xef, 0xbb, 0xbf]);
+            let n = std::fs::File::open(&tmp)
+                .and_then(|mut f| f.read(&mut head))
+                .unwrap_or(0);
+            let first = head[..n]
+                .iter()
+                .position(|b| !b.is_ascii_whitespace())
+                .map(|i| &head[i..n])
+                .unwrap_or(&[]);
+            let looks_right = first.starts_with(b"<")
+                || first.starts_with(&[0x1f, 0x8b])
+                || first.starts_with(&[0xef, 0xbb, 0xbf]);
             if !looks_right || (previous_bytes > 1_000_000 && bytes < previous_bytes / 3) {
                 let _ = std::fs::remove_file(&tmp);
-                return Err(if looks_right { format!("only {:.1} MB (was {:.1}): looks like a bad reply", bytes as f64 / 1e6, previous_bytes as f64 / 1e6) }
-                    else { "the provider didn't send a guide".into() });
+                return Err(if looks_right {
+                    format!(
+                        "only {:.1} MB (was {:.1}): looks like a bad reply",
+                        bytes as f64 / 1e6,
+                        previous_bytes as f64 / 1e6
+                    )
+                } else {
+                    "the provider didn't send a guide".into()
+                });
             }
-            std::fs::rename(&tmp, dir.join(file_name(action))).map_err(|e| e.to_string())?;
-            return Ok((bytes, 0));
+            let changed = install_tmp(dir, action, &tmp, bytes, &hex).map_err(|e| e.to_string())?;
+            return Ok((bytes, 0, changed));
         }
         let items = count_array(&tmp)?;
         if previous > 100 && items < previous / 2 {
             let _ = std::fs::remove_file(&tmp);
-            return Err(format!("only {items} items (was {previous}): looks like a bad reply"));
+            return Err(format!(
+                "only {items} items (was {previous}): looks like a bad reply"
+            ));
         }
-        std::fs::rename(&tmp, dir.join(file_name(action))).map_err(|e| e.to_string())?;
-        let _ = std::fs::write(dir.join(format!("{action}.count")), items.to_string());
-        Ok((bytes, items))
+        let changed = install_tmp(dir, action, &tmp, bytes, &hex).map_err(|e| e.to_string())?;
+        if changed {
+            let _ = std::fs::write(dir.join(format!("{action}.count")), items.to_string());
+        }
+        Ok((bytes, items, changed))
     }
 }
 
@@ -549,27 +1197,135 @@ fn count_array(path: &std::path::Path) -> Result<usize, String> {
     struct Counter(usize);
     impl<'de> serde::de::Visitor<'de> for Counter {
         type Value = usize;
-        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("a JSON array") }
-        fn visit_seq<A: serde::de::SeqAccess<'de>>(mut self, mut seq: A) -> Result<usize, A::Error> {
-            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() { self.0 += 1; }
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a JSON array")
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            mut self,
+            mut seq: A,
+        ) -> Result<usize, A::Error> {
+            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                self.0 += 1;
+            }
             Ok(self.0)
         }
     }
-    let mut reader = BufReader::with_capacity(1 << 16, std::fs::File::open(path).map_err(|e| e.to_string())?);
+    let mut reader = BufReader::with_capacity(
+        1 << 16,
+        std::fs::File::open(path).map_err(|e| e.to_string())?,
+    );
     let first = loop {
         let buf = reader.fill_buf().map_err(|e| e.to_string())?;
         match buf.iter().position(|b| !b.is_ascii_whitespace()) {
             Some(i) => break Some(buf[i]),
             None if buf.is_empty() => break None,
-            None => { let n = buf.len(); reader.consume(n); }
+            None => {
+                let n = buf.len();
+                reader.consume(n);
+            }
         }
     };
-    if first != Some(b'[') { return Err("the provider didn't send a list (empty, or an error page)".into()); }
+    if first != Some(b'[') {
+        return Err("the provider didn't send a list (empty, or an error page)".into());
+    }
     let mut de = serde_json::Deserializer::from_reader(reader);
-    serde::Deserializer::deserialize_seq(&mut de, Counter(0)).map_err(|e| format!("not valid JSON ({})", e.classify() as u8))
+    serde::Deserializer::deserialize_seq(&mut de, Counter(0))
+        .map_err(|e| format!("not valid JSON ({})", e.classify() as u8))
 }
 
-fn file_name(action: &str) -> String { if action == GUIDE { "xmltv.xml".into() } else { format!("{action}.json") } }
+fn file_name(action: &str) -> String {
+    if action == GUIDE {
+        "xmltv.xml".into()
+    } else {
+        format!("{action}.json")
+    }
+}
+
+/// A list's content stamp file (`<action>.sha256`, "<bytes> <sha256 hex>"), beside the list itself.
+fn stamp_path(dir: &Path, action: &str) -> PathBuf {
+    dir.join(format!("{action}.sha256"))
+}
+
+fn read_stamp(path: &Path) -> Option<(u64, String)> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let (len, hex) = text.trim().split_once(' ')?;
+    let hex = hex.trim();
+    if len.is_empty() || hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some((len.parse().ok()?, hex.to_string()))
+}
+
+fn write_stamp(dir: &Path, action: &str, len: u64, hex: &str) -> std::io::Result<()> {
+    let tmp = dir.join(format!("{action}.sha256.part"));
+    std::fs::write(&tmp, format!("{len} {hex}\n"))?;
+    std::fs::rename(&tmp, stamp_path(dir, action))
+}
+
+fn hex_digest(digest: impl AsRef<[u8]>) -> String {
+    digest.as_ref().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    hex_digest(Sha256::digest(bytes))
+}
+
+/// Streams a file through sha256 (used once to backfill a missing stamp).
+fn hash_file(path: &Path) -> std::io::Result<String> {
+    let mut f = std::fs::File::open(path)?;
+    let mut h = Sha256::new();
+    let mut buf = [0u8; 64 << 10];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(hex_digest(h.finalize()))
+}
+
+/// Copies a download to its file while hashing it: (bytes copied, sha256 hex).
+fn copy_hashing(src: &mut impl Read, dst: &mut impl Write) -> std::io::Result<(u64, String)> {
+    let mut h = Sha256::new();
+    let mut buf = [0u8; 64 << 10];
+    let mut total = 0u64;
+    loop {
+        let n = src.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        dst.write_all(&buf[..n])?;
+        h.update(&buf[..n]);
+        total += n as u64;
+    }
+    Ok((total, hex_digest(h.finalize())))
+}
+
+/// Refreshes a held file's mtime without touching its bytes, so freshness windows (how long a
+/// cached list may be served) measure the last successful fetch, not the last content change.
+fn touch(path: &Path) {
+    if let Ok(f) = std::fs::OpenOptions::new().write(true).open(path) {
+        let _ = f.set_modified(SystemTime::now());
+    }
+}
+
+/// Moves a downloaded list into place unless the copy already held is byte-identical (matching
+/// length and stamp): then the temporary is dropped and the held file's bytes stand (only its
+/// mtime is refreshed, see `touch`). Otherwise the held file is replaced and its stamp rewritten.
+/// True: the file's content changed.
+fn install_tmp(dir: &Path, action: &str, tmp: &Path, len: u64, hex: &str) -> std::io::Result<bool> {
+    let final_path = dir.join(file_name(action));
+    if final_path.is_file() && read_stamp(&stamp_path(dir, action)) == Some((len, hex.to_string()))
+    {
+        let _ = std::fs::remove_file(tmp);
+        touch(&final_path);
+        return Ok(false);
+    }
+    std::fs::rename(tmp, &final_path)?;
+    let _ = write_stamp(dir, action, len, hex);
+    Ok(true)
+}
 
 /// The app's `LanCatalogue.sourceKey`: SHA-256 of "<kind>|<url without trailing />|<username>", hex.
 pub fn source_key(kind: &str, url: &str, username: &str) -> String {
@@ -577,18 +1333,35 @@ pub fn source_key(kind: &str, url: &str, username: &str) -> String {
     h.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn text(v: &Value, k: &str) -> String { v.get(k).and_then(Value::as_str).unwrap_or("").to_string() }
+fn text(v: &Value, k: &str) -> String {
+    v.get(k).and_then(Value::as_str).unwrap_or("").to_string()
+}
 
 /// FNV-1a, as the app's M3uParser stableHash (stable across processes, unlike a hash of the String).
 fn fnv1a(s: &str) -> String {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in s.bytes() { h ^= b as u64; h = h.wrapping_mul(0x100_0000_01b3); }
+    for b in s.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100_0000_01b3);
+    }
     format!("{h:x}")
 }
 
-fn sha256_upper(s: &str) -> String { Sha256::digest(s.as_bytes()).iter().map(|b| format!("{b:02X}")).collect() }
-fn sha1_upper(s: &str) -> String { sha1::Sha1::digest(s.as_bytes()).iter().map(|b| format!("{b:02X}")).collect() }
-fn md5_upper(s: &str) -> String { format!("{:x}", md5::compute(s.as_bytes())).to_uppercase() }
+fn sha256_upper(s: &str) -> String {
+    Sha256::digest(s.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02X}"))
+        .collect()
+}
+fn sha1_upper(s: &str) -> String {
+    sha1::Sha1::digest(s.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02X}"))
+        .collect()
+}
+fn md5_upper(s: &str) -> String {
+    format!("{:x}", md5::compute(s.as_bytes())).to_uppercase()
+}
 
 /// The MAG identity a Stalker portal expects, derived from the MAC (serial, device id), as the app does.
 fn stb_identity(mac: &str) -> (String, String) {
@@ -600,7 +1373,11 @@ const STB_VER: &str = "ImageDescription: 0.2.18-r23-250; ImageDate: Wed Aug 29 1
 const DEFAULT_STB_UA: &str = "Mozilla/5.0 (QtEmbedded; U; Linux; C) AppleWebKit/533.3 (KHTML, like Gecko) MAG200 stbapp ver: 2 rev: 250 Safari/533.3";
 
 fn stb_user_agent(p: &Playlist) -> String {
-    if p.user_agent.is_empty() || p.user_agent == "OpenTV/0.1 (Android)" { DEFAULT_STB_UA.to_string() } else { p.user_agent.clone() }
+    if p.user_agent.is_empty() || p.user_agent == "OpenTV/0.1 (Android)" {
+        DEFAULT_STB_UA.to_string()
+    } else {
+        p.user_agent.clone()
+    }
 }
 
 /// scheme://host[:port] of a URL (for Referer and relative logos).
@@ -614,9 +1391,20 @@ fn stalker_origin(url: &str) -> String {
 /// Candidate portal API endpoints for a portal URL, most common first (a trailing /c is the web path).
 fn stalker_endpoints(url: &str) -> Vec<String> {
     let root = url.trim().trim_end_matches('/');
-    let root = root.strip_suffix("/c").unwrap_or(root).trim_end_matches('/');
-    ["portal.php", "c/portal.php", "server/load.php", "stalker_portal/server/load.php", "magLoad.php"]
-        .iter().map(|p| format!("{root}/{p}")).collect()
+    let root = root
+        .strip_suffix("/c")
+        .unwrap_or(root)
+        .trim_end_matches('/');
+    [
+        "portal.php",
+        "c/portal.php",
+        "server/load.php",
+        "stalker_portal/server/load.php",
+        "magLoad.php",
+    ]
+    .iter()
+    .map(|p| format!("{root}/{p}"))
+    .collect()
 }
 
 /// A fetch error without the address (it holds the provider login).
@@ -627,4 +1415,103 @@ fn redact(e: ureq::Error) -> String {
     }
 }
 
-fn now_ms() -> i64 { SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0) }
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "jasktv-provider-{tag}-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::create_dir_all(&d);
+        d
+    }
+
+    #[test]
+    fn copy_hashing_counts_and_hashes_the_stream() {
+        let mut out: Vec<u8> = Vec::new();
+        let (n, hex) = copy_hashing(&mut &b"abc"[..], &mut out).unwrap();
+        assert_eq!(n, 3);
+        assert_eq!(out, b"abc");
+        // sha256("abc"), the standard test vector.
+        assert_eq!(
+            hex,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn stamp_round_trips_and_rejects_garbage() {
+        let dir = temp_dir("stamp-io");
+        write_stamp(&dir, "get_vod_streams", 3, &sha256_hex(b"abc")).unwrap();
+        assert_eq!(
+            read_stamp(&stamp_path(&dir, "get_vod_streams")),
+            Some((3, sha256_hex(b"abc")))
+        );
+        for junk in ["", "3", "x abc", "3 ", "3 zz"] {
+            std::fs::write(stamp_path(&dir, "get_vod_streams"), junk).unwrap();
+            assert_eq!(
+                read_stamp(&stamp_path(&dir, "get_vod_streams")),
+                None,
+                "stamp {junk:?} must not parse"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stamp_is_stable_for_identical_bytes_and_moves_with_content() {
+        let dir = temp_dir("stamp-content");
+        let p = dir.join("get_vod_streams.json");
+        std::fs::write(&p, b"[{\"a\":1}]").unwrap();
+        let first = hash_file(&p).unwrap();
+        // A refetch rewrites the file (new mtime) with the same bytes: the stamp must not move,
+        // or every periodic fetch would look like a catalogue change.
+        std::fs::write(&p, b"[{\"a\":1}]").unwrap();
+        assert_eq!(hash_file(&p).unwrap(), first);
+        // Same length, different content (a rename, a swapped copy): the stamp must move, or a
+        // genuine change would be mistaken for an identical refetch.
+        std::fs::write(&p, b"[{\"a\":2}]").unwrap();
+        assert_ne!(hash_file(&p).unwrap(), first);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn install_tmp_keeps_an_identical_file_and_replaces_a_changed_one() {
+        let dir = temp_dir("install");
+        let action = "get_vod_streams";
+        let final_path = dir.join(file_name(action));
+        let tmp = dir.join(format!("{action}.part"));
+        std::fs::write(&final_path, b"[1]").unwrap();
+        write_stamp(&dir, action, 3, &sha256_hex(b"[1]")).unwrap();
+
+        std::fs::write(&tmp, b"[1]").unwrap();
+        assert!(
+            !install_tmp(&dir, action, &tmp, 3, &sha256_hex(b"[1]")).unwrap(),
+            "byte-identical download must not replace the held file"
+        );
+        assert_eq!(std::fs::read(&final_path).unwrap(), b"[1]");
+        assert!(!tmp.exists(), "the identical temporary is dropped");
+
+        std::fs::write(&tmp, b"[2]").unwrap();
+        assert!(
+            install_tmp(&dir, action, &tmp, 3, &sha256_hex(b"[2]")).unwrap(),
+            "changed content (even at the same length) must replace the held file"
+        );
+        assert_eq!(std::fs::read(&final_path).unwrap(), b"[2]");
+        assert_eq!(
+            read_stamp(&stamp_path(&dir, action)),
+            Some((3, sha256_hex(b"[2]")))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -8,7 +8,38 @@ use serde_json::{json, Value};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::sync::{Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// How long `/api/saves` reuses a free-space reading before probing the disk again.
+const FREE_TTL: Duration = Duration::from_secs(2);
+
+#[derive(Default)]
+struct FreeCache {
+    /// Last probe time and its answer (`None` when the disk couldn't be read).
+    last: Option<(Instant, Option<u64>)>,
+}
+
+impl FreeCache {
+    fn get(
+        &mut self,
+        now: Instant,
+        ttl: Duration,
+        probe: impl FnOnce() -> Option<u64>,
+    ) -> Option<u64> {
+        if let Some((at, bytes)) = self.last {
+            if now.saturating_duration_since(at) < ttl {
+                return bytes;
+            }
+        }
+        let bytes = probe();
+        self.last = Some((now, bytes));
+        bytes
+    }
+
+    fn invalidate(&mut self) {
+        self.last = None;
+    }
+}
 
 #[derive(Serialize, Deserialize, Clone, Default)]
 #[serde(default)]
@@ -37,6 +68,12 @@ pub struct Item {
     /// Where to fetch it from. Can hold provider credentials: kept in the index, never listed to devices.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub source: String,
+    /// The source media key it came from (matches a Source.key in /api/sources); not a credential.
+    pub source_key: Option<String>,
+    /// Bytes per second last measured while downloading; 0 when not running.
+    pub speed: u64,
+    /// Unix ms of the last progress or state update.
+    pub updated_at: i64,
 }
 
 pub struct Library {
@@ -44,19 +81,27 @@ pub struct Library {
     items: Mutex<Vec<Item>>,
     wake: Condvar,
     http: ureq::Agent,
+    /// Last free-space probe, so `/api/saves` polling doesn't spawn `df`/stat every second.
+    free: Mutex<FreeCache>,
     /// Called after each finished download (core rescans its media, so the new file plays everywhere).
     pub on_done: Mutex<Option<Box<dyn Fn() + Send>>>,
 }
 
 fn now_ms() -> i64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 /// A file name that is safe on Windows and Linux: "Show S01E02 [id].mkv".
 fn file_name(item: &Item, ext: &str) -> String {
     let mut base = match (item.season, item.episode) {
         (Some(s), Some(e)) => format!("{} S{s:02}E{e:02}", item.title),
-        _ => match item.year { Some(y) => format!("{} ({y})", item.title), None => item.title.clone() },
+        _ => match item.year {
+            Some(y) => format!("{} ({y})", item.title),
+            None => item.title.clone(),
+        },
     };
     base.retain(|c| !"<>:\"/\\|?*".contains(c) && !c.is_control());
     let base: String = base.trim().chars().take(100).collect();
@@ -65,7 +110,11 @@ fn file_name(item: &Item, ext: &str) -> String {
 
 fn extension(url: &str, content_type: Option<&str>) -> String {
     let path = url.split(['?', '#']).next().unwrap_or("");
-    let ext = path.rsplit('/').next().and_then(|f| f.rsplit_once('.')).map(|(_, e)| e.to_ascii_lowercase());
+    let ext = path
+        .rsplit('/')
+        .next()
+        .and_then(|f| f.rsplit_once('.'))
+        .map(|(_, e)| e.to_ascii_lowercase());
     match ext.as_deref() {
         Some(e @ ("mkv" | "mp4" | "m4v" | "avi" | "ts" | "webm" | "mov")) => e.to_string(),
         _ => match content_type.unwrap_or("") {
@@ -79,52 +128,147 @@ fn extension(url: &str, content_type: Option<&str>) -> String {
 impl Library {
     pub fn new(dir: PathBuf) -> Self {
         let _ = std::fs::create_dir_all(&dir);
-        let mut items: Vec<Item> = std::fs::read_to_string(dir.join("library.json")).ok()
-            .and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        let mut items: Vec<Item> = std::fs::read_to_string(dir.join("library.json"))
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default();
         // A download that was running when core stopped carries on from where it got to.
-        for i in items.iter_mut().filter(|i| i.state == "running") { i.state = "queued".into(); }
-        let http = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(15)).timeout_read(Duration::from_secs(120)).build();
-        Library { dir, items: Mutex::new(items), wake: Condvar::new(), http, on_done: Mutex::new(None) }
+        for i in items.iter_mut().filter(|i| i.state == "running") {
+            i.state = "queued".into();
+            i.speed = 0;
+            i.updated_at = now_ms();
+        }
+        let http = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(15))
+            .timeout_read(Duration::from_secs(120))
+            .build();
+        Library {
+            dir,
+            items: Mutex::new(items),
+            wake: Condvar::new(),
+            http,
+            free: Mutex::new(FreeCache::default()),
+            on_done: Mutex::new(None),
+        }
     }
 
-    pub fn dir(&self) -> &PathBuf { &self.dir }
+    pub fn dir(&self) -> &PathBuf {
+        &self.dir
+    }
 
     fn save(&self, items: &[Item]) {
         let tmp = self.dir.join("library.json.tmp");
         if let Ok(text) = serde_json::to_string_pretty(items) {
-            if std::fs::write(&tmp, text).is_ok() { let _ = std::fs::rename(&tmp, self.dir.join("library.json")); }
+            if std::fs::write(&tmp, text).is_ok() {
+                let _ = std::fs::rename(&tmp, self.dir.join("library.json"));
+            }
         }
-        #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; let _ = std::fs::set_permissions(self.dir.join("library.json"), std::fs::Permissions::from_mode(0o600)); }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(
+                self.dir.join("library.json"),
+                std::fs::Permissions::from_mode(0o600),
+            );
+        }
+    }
+
+    fn free_bytes_cached(&self) -> Option<u64> {
+        let dir = &self.dir;
+        self.free
+            .lock()
+            .unwrap()
+            .get(Instant::now(), FREE_TTL, || free_bytes(dir))
+    }
+
+    fn invalidate_free(&self) {
+        self.free.lock().unwrap().invalidate();
     }
 
     /// Everything in the library and queue, newest first, without sources.
     pub fn list(&self) -> Value {
-        let items = self.items.lock().unwrap();
-        let mut out: Vec<Value> = items.iter().map(|i| { let mut i = i.clone(); i.source.clear(); serde_json::to_value(i).unwrap_or(Value::Null) }).collect();
-        out.reverse();
-        let free = free_bytes(&self.dir);
-        json!({ "items": out, "free": free })
+        self.list_with_free(|| self.free_bytes_cached().unwrap_or(0))
     }
 
-    /// Adds a copy to fetch. The body: kind, tmdb, title, year, season, episode, episode_title, label, poster, url.
+    fn list_with_free(&self, free: impl FnOnce() -> u64) -> Value {
+        // Snapshot under the lock, then serialize and inspect the disk without blocking add,
+        // remove or download-progress updates.
+        let mut snapshot: Vec<Item> = {
+            let items = self.items.lock().unwrap();
+            items
+                .iter()
+                .map(|i| {
+                    let mut i = i.clone();
+                    i.source.clear();
+                    i
+                })
+                .collect()
+        };
+        snapshot.reverse();
+        let out: Vec<Value> = snapshot
+            .into_iter()
+            .map(|i| serde_json::to_value(i).unwrap_or(Value::Null))
+            .collect();
+        // Unknown free space reads as 0 ("don't show it"), never null: clients parse `free` as a plain number.
+        json!({ "items": out, "free": free() })
+    }
+
+    /// Adds a copy to fetch. The body: kind, tmdb, title, year, season, episode, episode_title, label, poster, url, key.
     pub fn add(&self, body: &Value) -> Result<String, String> {
-        let url = body["url"].as_str().filter(|u| u.starts_with("http://") || u.starts_with("https://")).ok_or("url missing")?;
-        let title = body["title"].as_str().filter(|t| !t.trim().is_empty()).ok_or("title missing")?;
+        let url = body["url"]
+            .as_str()
+            .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+            .ok_or("url missing")?;
+        let title = body["title"]
+            .as_str()
+            .filter(|t| !t.trim().is_empty())
+            .ok_or("title missing")?;
+        let source_key: Option<String> = body["key"].as_str().map(Into::into);
         let mut items = self.items.lock().unwrap();
         // The same copy again: the existing entry, retried if it had failed.
         if let Some(i) = items.iter_mut().find(|i| i.source == url) {
-            if i.state == "failed" { i.state = "queued".into(); i.error = None; }
+            // Only a requeued failure changes state (as in retry); a running copy keeps its live speed sample.
+            if i.state == "failed" {
+                i.state = "queued".into();
+                i.error = None;
+                i.speed = 0;
+                i.updated_at = now_ms();
+            }
+            if source_key.is_some() {
+                i.source_key = source_key.clone();
+            }
             let id = i.id.clone();
-            self.save(&items); self.wake.notify_all();
+            self.save(&items);
+            self.wake.notify_all();
             return Ok(id);
         }
-        let id = format!("{:x}", now_ms() as u64 ^ (items.len() as u64).wrapping_mul(0x9e37_79b9));
+        let now = now_ms();
+        let id = format!(
+            "{:x}",
+            now as u64 ^ (items.len() as u64).wrapping_mul(0x9e37_79b9)
+        );
         let int = |k: &str| body[k].as_i64();
         items.push(Item {
-            id: id.clone(), kind: body["kind"].as_str().unwrap_or("movie").into(), tmdb: int("tmdb"), title: title.trim().into(),
-            year: int("year").map(|v| v as i32), season: int("season").map(|v| v as i32), episode: int("episode").map(|v| v as i32),
-            episode_title: body["episode_title"].as_str().map(Into::into), label: body["label"].as_str().unwrap_or("").into(),
-            poster: body["poster"].as_str().map(Into::into), state: "queued".into(), added: now_ms(), source: url.into(), ..Default::default()
+            id: id.clone(),
+            kind: body["kind"].as_str().unwrap_or("movie").into(),
+            tmdb: int("tmdb"),
+            title: title.trim().into(),
+            year: int("year").map(|v| v as i32),
+            season: int("season").map(|v| v as i32),
+            episode: int("episode").map(|v| v as i32),
+            episode_title: body["episode_title"].as_str().map(Into::into),
+            label: body["label"].as_str().unwrap_or("").into(),
+            poster: body["poster"].as_str().map(Into::into),
+            state: "queued".into(),
+            error: None,
+            size: 0,
+            got: 0,
+            added: now,
+            source: url.into(),
+            source_key,
+            speed: 0,
+            updated_at: now,
+            ..Default::default()
         });
         self.save(&items);
         self.wake.notify_all();
@@ -134,17 +278,42 @@ impl Library {
     /// Stops and deletes a copy (its file and its entry).
     pub fn remove(&self, id: &str) -> bool {
         let mut items = self.items.lock().unwrap();
-        let Some(pos) = items.iter().position(|i| i.id == id) else { return false };
+        let Some(pos) = items.iter().position(|i| i.id == id) else {
+            return false;
+        };
         let item = items.remove(pos);
-        if !item.file.is_empty() { let _ = std::fs::remove_file(self.dir.join(&item.file)); }
+        if !item.file.is_empty() {
+            let _ = std::fs::remove_file(self.dir.join(&item.file));
+            let _ = std::fs::remove_file(self.dir.join(format!("{}.part", item.file)));
+        }
         self.save(&items);
+        drop(items);
+        self.invalidate_free();
+        true
+    }
+
+    /// Requeues a failed download (only a failed one, so a queued or running copy isn't started twice).
+    pub fn retry(&self, id: &str) -> bool {
+        let mut items = self.items.lock().unwrap();
+        let Some(i) = items.iter_mut().find(|i| i.id == id && i.state == "failed") else {
+            return false;
+        };
+        i.state = "queued".into();
+        i.error = None;
+        i.speed = 0;
+        i.updated_at = now_ms();
+        self.save(&items);
+        self.wake.notify_all();
         true
     }
 
     /// The finished file for [id], to serve.
     pub fn file(&self, id: &str) -> Option<(PathBuf, String)> {
         let items = self.items.lock().unwrap();
-        items.iter().find(|i| i.id == id && i.state == "done").map(|i| (self.dir.join(&i.file), i.file.clone()))
+        items
+            .iter()
+            .find(|i| i.id == id && i.state == "done")
+            .map(|i| (self.dir.join(&i.file), i.file.clone()))
     }
 
     /// Fetches queued copies, one at a time, for as long as core runs.
@@ -153,7 +322,12 @@ impl Library {
             let next = {
                 let mut items = self.items.lock().unwrap();
                 loop {
-                    if let Some(i) = items.iter_mut().find(|i| i.state == "queued") { i.state = "running".into(); break i.clone(); }
+                    if let Some(i) = items.iter_mut().find(|i| i.state == "queued") {
+                        i.state = "running".into();
+                        i.speed = 0;
+                        i.updated_at = now_ms();
+                        break i.clone();
+                    }
                     items = self.wake.wait(items).unwrap();
                 }
             };
@@ -162,111 +336,385 @@ impl Library {
             if let Some(i) = items.iter_mut().find(|i| i.id == next.id) {
                 match result {
                     Ok(()) => {
-                        i.state = "done".into(); i.error = None; eprintln!("library: saved {}", i.file);
-                        if let Some(f) = self.on_done.lock().unwrap().as_ref() { f(); }
+                        i.state = "done".into();
+                        i.error = None;
+                        i.speed = 0;
+                        i.updated_at = now_ms();
+                        eprintln!("library: saved {}", i.file);
+                        if let Some(f) = self.on_done.lock().unwrap().as_ref() {
+                            f();
+                        }
                     }
-                    Err(e) => { i.state = "failed".into(); eprintln!("library: {} failed: {e}", i.title); i.error = Some(e); }
+                    Err(e) => {
+                        i.state = "failed".into();
+                        i.speed = 0;
+                        i.updated_at = now_ms();
+                        eprintln!("library: {} failed: {e}", i.title);
+                        i.error = Some(e);
+                    }
                 }
             }
             self.save(&items);
+            drop(items);
+            self.invalidate_free();
         }
     }
 
     fn set(&self, id: &str, f: impl FnOnce(&mut Item)) -> bool {
         let mut items = self.items.lock().unwrap();
-        match items.iter_mut().find(|i| i.id == id) { Some(i) => { f(i); true } None => false }
+        match items.iter_mut().find(|i| i.id == id) {
+            Some(i) => {
+                f(i);
+                true
+            }
+            None => false,
+        }
     }
 
     fn fetch(&self, item: &Item) -> Result<(), String> {
         let mut name = item.file.clone();
         let part = |n: &str| self.dir.join(format!("{n}.part"));
-        let have = if name.is_empty() { 0 } else { std::fs::metadata(part(&name)).map(|m| m.len()).unwrap_or(0) };
+        let have = if name.is_empty() {
+            0
+        } else {
+            std::fs::metadata(part(&name)).map(|m| m.len()).unwrap_or(0)
+        };
         let mut request = self.http.get(&item.source);
-        if have > 0 { request = request.set("Range", &format!("bytes={have}-")); }
+        if have > 0 {
+            request = request.set("Range", &format!("bytes={have}-"));
+        }
         let response = request.call().map_err(|e| match e {
-            ureq::Error::Status(code, _) => format!("the source answered {code}"),
-            e => format!("couldn't reach the source: {e}"),
+            ureq::Error::Status(code, _) => {
+                format!("The source refused the download (HTTP {code}).")
+            }
+            e => format!("Couldn't reach the source: {e}"),
         })?;
         let resumed = have > 0 && response.status() == 206;
         if name.is_empty() {
-            name = file_name(item, &extension(response.get_url(), response.header("Content-Type")));
+            name = file_name(
+                item,
+                &extension(response.get_url(), response.header("Content-Type")),
+            );
             let n = name.clone();
             self.set(&item.id, |i| i.file = n);
         }
-        let length: u64 = response.header("Content-Length").and_then(|l| l.parse().ok()).unwrap_or(0);
+        let length: u64 = response
+            .header("Content-Length")
+            .and_then(|l| l.parse().ok())
+            .unwrap_or(0);
         let start = if resumed { have } else { 0 };
         let total = if length > 0 { start + length } else { 0 };
         if total > 0 && free_bytes(&self.dir).is_some_and(|f| f + start < total) {
-            return Err("not enough space in core's storage".into());
+            return Err("Not enough free space in the server's storage for this download.".into());
         }
-        let mut out = std::fs::OpenOptions::new().create(true).write(true).append(resumed).truncate(!resumed).open(part(&name))
-            .map_err(|e| format!("can't write to core's storage: {e}"))?;
+        let mut out = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .append(resumed)
+            .truncate(!resumed)
+            .open(part(&name))
+            .map_err(|e| format!("Couldn't write the download to the server's storage: {e}"))?;
         let mut reader = response.into_reader();
         let mut buf = vec![0u8; 1 << 20];
-        let (mut got, mut shown) = (start, std::time::Instant::now());
-        self.set(&item.id, |i| { i.size = total; i.got = got; });
+        let (mut got, mut shown, mut last_got) = (start, std::time::Instant::now(), start);
+        self.set(&item.id, |i| {
+            i.size = total;
+            i.got = got;
+            i.speed = 0;
+            i.updated_at = now_ms();
+        });
         loop {
-            let n = reader.read(&mut buf).map_err(|e| format!("the download stopped: {e}"))?;
-            if n == 0 { break; }
-            out.write_all(&buf[..n]).map_err(|e| format!("can't write to core's storage: {e}"))?;
+            let n = reader.read(&mut buf).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                    "The source closed the connection before the download finished.".to_string()
+                } else {
+                    format!("The download stopped: {e}")
+                }
+            })?;
+            if n == 0 {
+                break;
+            }
+            out.write_all(&buf[..n])
+                .map_err(|e| format!("Couldn't write the download to the server's storage: {e}"))?;
             got += n as u64;
             if shown.elapsed() > Duration::from_millis(500) {
+                let elapsed = shown.elapsed();
                 shown = std::time::Instant::now();
+                let speed = if elapsed.as_secs_f64() > 0.0 {
+                    ((got.saturating_sub(last_got)) as f64 / elapsed.as_secs_f64()).max(0.0) as u64
+                } else {
+                    0
+                };
+                last_got = got;
+                let updated = now_ms();
                 // Removed while downloading: stop and drop the partial file.
-                if !self.set(&item.id, |i| i.got = got) { drop(out); let _ = std::fs::remove_file(part(&name)); return Err("removed".into()); }
+                if !self.set(&item.id, |i| {
+                    i.got = got;
+                    i.speed = speed;
+                    i.updated_at = updated;
+                }) {
+                    drop(out);
+                    let _ = std::fs::remove_file(part(&name));
+                    return Err("removed".into());
+                }
             }
         }
         drop(out);
-        if total > 0 && got < total { return Err(format!("the source stopped early ({got} of {total} bytes)")); }
-        std::fs::rename(part(&name), self.dir.join(&name)).map_err(|e| e.to_string())?;
-        self.set(&item.id, |i| { i.got = got; i.size = got; });
+        if total > 0 && got < total {
+            return Err(format!("The source stopped after {got} of {total} bytes."));
+        }
+        // Cancelled while downloading (the loop only notices at a progress sample): don't keep its file.
+        if !self.set(&item.id, |_| {}) {
+            let _ = std::fs::remove_file(part(&name));
+            return Err("removed".into());
+        }
+        std::fs::rename(part(&name), self.dir.join(&name)).map_err(|e| {
+            format!("Couldn't finish saving the download to the server's storage: {e}")
+        })?;
+        self.set(&item.id, |i| {
+            i.got = got;
+            i.size = got;
+            i.speed = 0;
+            i.updated_at = now_ms();
+        });
         Ok(())
     }
 }
 
 /// Free space on the disk holding [dir]; None where it can't be read.
 fn free_bytes(dir: &PathBuf) -> Option<u64> {
-    #[cfg(windows)] {
+    #[cfg(windows)]
+    {
         use std::os::windows::ffi::OsStrExt;
         #[link(name = "kernel32")]
-        extern "system" { fn GetDiskFreeSpaceExW(dir: *const u16, free: *mut u64, total: *mut u64, total_free: *mut u64) -> i32; }
+        extern "system" {
+            fn GetDiskFreeSpaceExW(
+                dir: *const u16,
+                free: *mut u64,
+                total: *mut u64,
+                total_free: *mut u64,
+            ) -> i32;
+        }
         let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
         let mut free = 0u64;
-        let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut()) };
-        if ok != 0 { Some(free) } else { None }
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(
+                wide.as_ptr(),
+                &mut free,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        if ok != 0 {
+            Some(free)
+        } else {
+            None
+        }
     }
-    #[cfg(not(windows))] {
-        let out = std::process::Command::new("df").arg("-Pk").arg(dir).output().ok()?;
+    #[cfg(not(windows))]
+    {
+        let out = std::process::Command::new("df")
+            .arg("-Pk")
+            .arg(dir)
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
         let text = String::from_utf8_lossy(&out.stdout);
-        text.lines().nth(1)?.split_whitespace().nth(3)?.parse::<u64>().ok().map(|k| k * 1024)
+        text.lines()
+            .nth(1)?
+            .split_whitespace()
+            .nth(3)?
+            .parse::<u64>()
+            .ok()
+            .map(|k| k.saturating_mul(1024))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("jasktv-library-{tag}-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn body(title: &str, url: &str) -> Value {
+        json!({ "title": title, "url": url, "kind": "movie" })
+    }
+
+    #[test]
+    fn list_snapshots_newest_first_without_source_and_unlocks_items() {
+        let dir = temp_dir("list");
+        let lib = Library::new(dir.clone());
+        lib.add(&body("Older", "https://example.test/older"))
+            .unwrap();
+        lib.add(&body("Newer", "https://example.test/newer"))
+            .unwrap();
+        // The free-space callback runs after snapshotting: the items lock must be free there.
+        let v = lib.list_with_free(|| {
+            assert!(
+                lib.items.try_lock().is_ok(),
+                "items lock held while computing free space"
+            );
+            123u64
+        });
+        assert_eq!(v["free"], 123);
+        let items = v["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["title"], "Newer");
+        assert_eq!(items[1]["title"], "Older");
+        assert!(
+            items[0].get("source").is_none(),
+            "source must never be listed"
+        );
+        assert_eq!(items[0]["state"], "queued");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn free_cache_reuses_readings_for_the_ttl_and_invalidates() {
+        let t0 = Instant::now();
+        let ttl = Duration::from_secs(2);
+        let mut cache = FreeCache::default();
+        let mut probes = 0u32;
+        assert_eq!(
+            cache.get(t0, ttl, || {
+                probes += 1;
+                Some(u64::from(probes) * 100)
+            }),
+            Some(100)
+        );
+        assert_eq!(
+            cache.get(t0 + Duration::from_millis(1999), ttl, || {
+                probes += 1;
+                Some(u64::from(probes) * 100)
+            }),
+            Some(100)
+        );
+        assert_eq!(probes, 1);
+        assert_eq!(
+            cache.get(t0 + ttl, ttl, || {
+                probes += 1;
+                Some(u64::from(probes) * 100)
+            }),
+            Some(200)
+        );
+        assert_eq!(probes, 2);
+        cache.invalidate();
+        assert_eq!(
+            cache.get(t0 + Duration::from_millis(2100), ttl, || {
+                probes += 1;
+                Some(u64::from(probes) * 100)
+            }),
+            Some(300)
+        );
+        assert_eq!(probes, 3);
+        // A failed probe is cached briefly too, so a missing `df` doesn't spawn every poll.
+        let mut failed = FreeCache::default();
+        let mut failed_probes = 0u32;
+        assert_eq!(
+            failed.get(t0, ttl, || {
+                failed_probes += 1;
+                None::<u64>
+            }),
+            None
+        );
+        assert_eq!(
+            failed.get(t0 + Duration::from_millis(500), ttl, || {
+                failed_probes += 1;
+                None::<u64>
+            }),
+            None
+        );
+        assert_eq!(failed_probes, 1);
+    }
+
+    #[test]
+    fn remove_invalidates_free_cache() {
+        let dir = temp_dir("remove");
+        let lib = Library::new(dir.clone());
+        let id = lib.add(&body("Film", "https://example.test/film")).unwrap();
+        lib.free.lock().unwrap().last = Some((Instant::now(), Some(42)));
+        assert!(lib.remove(&id));
+        assert!(lib.free.lock().unwrap().last.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn free_bytes_returns_none_for_missing_directory() {
+        let dir = temp_dir("missing");
+        assert_eq!(free_bytes(&dir), None);
     }
 }
 
 /// Serves [path] with byte ranges (players seek by asking for a range).
 pub fn serve(request: tiny_http::Request, path: &PathBuf) {
-    let header = |n: &str, v: &str| tiny_http::Header::from_bytes(n.as_bytes(), v.as_bytes()).unwrap();
+    let header =
+        |n: &str, v: &str| tiny_http::Header::from_bytes(n.as_bytes(), v.as_bytes()).unwrap();
     let Ok(mut file) = std::fs::File::open(path) else {
-        let _ = request.respond(tiny_http::Response::from_string("not found").with_status_code(404)); return;
+        let _ =
+            request.respond(tiny_http::Response::from_string("not found").with_status_code(404));
+        return;
     };
     let len = file.metadata().map(|m| m.len()).unwrap_or(0);
     let kind = match path.extension().and_then(|e| e.to_str()).unwrap_or("") {
-        "mkv" => "video/x-matroska", "ts" => "video/mp2t", "webm" => "video/webm", "avi" => "video/x-msvideo", _ => "video/mp4",
+        "mkv" => "video/x-matroska",
+        "ts" => "video/mp2t",
+        "webm" => "video/webm",
+        "avi" => "video/x-msvideo",
+        _ => "video/mp4",
     };
-    let range = request.headers().iter().find(|h| h.field.equiv("Range")).map(|h| h.value.as_str().to_string())
+    let range = request
+        .headers()
+        .iter()
+        .find(|h| h.field.equiv("Range"))
+        .map(|h| h.value.as_str().to_string())
         .and_then(|r| r.strip_prefix("bytes=").map(str::to_string))
-        .and_then(|r| { let (a, b) = r.split_once('-')?; Some((a.parse::<u64>().ok(), b.parse::<u64>().ok())) });
+        .and_then(|r| {
+            let (a, b) = r.split_once('-')?;
+            Some((a.parse::<u64>().ok(), b.parse::<u64>().ok()))
+        });
     let (start, end, status) = match range {
         Some((Some(a), b)) if a < len => (a, b.unwrap_or(len - 1).min(len - 1), 206),
         Some((None, Some(n))) if n > 0 => (len.saturating_sub(n), len - 1, 206),
         Some(_) => {
-            let _ = request.respond(tiny_http::Response::empty(416).with_header(header("Content-Range", &format!("bytes */{len}")))); return;
+            let _ = request.respond(
+                tiny_http::Response::empty(416)
+                    .with_header(header("Content-Range", &format!("bytes */{len}"))),
+            );
+            return;
         }
         None => (0, len.saturating_sub(1), 200),
     };
     let count = if len == 0 { 0 } else { end - start + 1 };
-    if file.seek(SeekFrom::Start(start)).is_err() { let _ = request.respond(tiny_http::Response::empty(500)); return; }
-    let mut headers = vec![header("Content-Type", kind), header("Accept-Ranges", "bytes")];
-    if status == 206 { headers.push(header("Content-Range", &format!("bytes {start}-{end}/{len}"))); }
-    let response = tiny_http::Response::new(tiny_http::StatusCode(status), headers, file.take(count), Some(count as usize), None);
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        let _ = request.respond(tiny_http::Response::empty(500));
+        return;
+    }
+    let mut headers = vec![
+        header("Content-Type", kind),
+        header("Accept-Ranges", "bytes"),
+    ];
+    if status == 206 {
+        headers.push(header(
+            "Content-Range",
+            &format!("bytes {start}-{end}/{len}"),
+        ));
+    }
+    let response = tiny_http::Response::new(
+        tiny_http::StatusCode(status),
+        headers,
+        file.take(count),
+        Some(count as usize),
+        None,
+    );
     let _ = request.respond(response);
 }

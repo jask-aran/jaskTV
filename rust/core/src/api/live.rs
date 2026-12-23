@@ -35,7 +35,9 @@ fn rows(path: Option<PathBuf>) -> Vec<Value> {
 }
 
 fn versions(paths: &[Option<PathBuf>]) -> Vec<(PathBuf, SystemTime)> {
-    paths.iter().flatten()
+    paths
+        .iter()
+        .flatten()
         .filter_map(|p| Some((p.clone(), p.metadata().ok()?.modified().ok()?)))
         .collect()
 }
@@ -50,8 +52,10 @@ impl Listing {
         if lists != self.lists {
             self.lists = lists;
             self.stations = rows(paths[0].clone());
-            self.categories = rows(paths[1].clone()).iter()
-                .map(|v| (text(&v["category_id"]), text(&v["category_name"]))).collect();
+            self.categories = rows(paths[1].clone())
+                .iter()
+                .map(|v| (text(&v["category_id"]), text(&v["category_name"])))
+                .collect();
         }
     }
 
@@ -140,8 +144,13 @@ impl Listing {
                                 .or_insert_with(|| channel.clone());
                             let normalized = crate::guides::key(&value);
                             if normalized.len() >= 3 {
-                                self.normalized_aliases.entry(normalized)
-                                    .and_modify(|id| { if *id != channel { id.clear(); } })
+                                self.normalized_aliases
+                                    .entry(normalized)
+                                    .and_modify(|id| {
+                                        if *id != channel {
+                                            id.clear();
+                                        }
+                                    })
                                     .or_insert_with(|| channel.clone());
                             }
                         }
@@ -166,27 +175,33 @@ impl Guide {
             core.provider.cached_file(source, crate::provider::GUIDE),
             core.guides.file(source),
         ]);
-        if paths.is_empty() || paths == listing.guides { return false; }
-        if listing.guide_pending || self.loading.swap(true, Ordering::AcqRel) { return true; }
+        if paths.is_empty() || paths == listing.guides {
+            return false;
+        }
+        if listing.guide_pending || self.loading.swap(true, Ordering::AcqRel) {
+            return true;
+        }
         listing.guide_pending = true;
         let listings = self.listings.clone();
         let loading = self.loading.clone();
         let source = source.to_string();
-        let worker = std::thread::Builder::new().name("jasktv-live-guide".into()).spawn(move || {
-            let mut parsed = Listing::default();
-            parsed.read_guides(&paths);
-            if let Some(listing) = listings.lock().unwrap().get_mut(&source) {
-                // An empty or failed download should not replace a working guide.
-                if !parsed.schedules.is_empty() || listing.schedules.is_empty() {
-                    listing.aliases = parsed.aliases;
-                    listing.normalized_aliases = parsed.normalized_aliases;
-                    listing.schedules = parsed.schedules;
+        let worker = std::thread::Builder::new()
+            .name("jasktv-live-guide".into())
+            .spawn(move || {
+                let mut parsed = Listing::default();
+                parsed.read_guides(&paths);
+                if let Some(listing) = listings.lock().unwrap().get_mut(&source) {
+                    // An empty or failed download should not replace a working guide.
+                    if !parsed.schedules.is_empty() || listing.schedules.is_empty() {
+                        listing.aliases = parsed.aliases;
+                        listing.normalized_aliases = parsed.normalized_aliases;
+                        listing.schedules = parsed.schedules;
+                    }
+                    listing.guides = paths;
+                    listing.guide_pending = false;
                 }
-                listing.guides = paths;
-                listing.guide_pending = false;
-            }
-            loading.store(false, Ordering::Release);
-        });
+                loading.store(false, Ordering::Release);
+            });
         if worker.is_err() {
             listing.guide_pending = false;
             self.loading.store(false, Ordering::Release);
@@ -211,16 +226,32 @@ impl Guide {
                 .collect::<HashMap<_, _>>();
             // My TV uses saved channel identities, independently of the old favourite mark.
             // Rune currently uses the main profile, as it does for watch positions.
-            let saved = s.shared.iter().filter_map(|((kind, key), value)| {
-                if kind != "tv" || !key.starts_with("main|") { return None; }
-                let source = value["s"].as_str()?;
-                let stream = value["id"].as_str()?;
-                Some((format!("{source}|{stream}"), (value["i"].as_i64().unwrap_or(0), text(&value["l"]))))
-            }).collect::<HashMap<_, _>>();
-            let regions: Vec<String> = s.settings.get("liveRegions").and_then(|value| {
-                if let Some(text) = value.as_str() { serde_json::from_str(text).ok() }
-                else { serde_json::from_value(value.clone()).ok() }
-            }).unwrap_or_default();
+            let saved = s
+                .shared
+                .iter()
+                .filter_map(|((kind, key), value)| {
+                    if kind != "tv" || !key.starts_with("main|") {
+                        return None;
+                    }
+                    let source = value["s"].as_str()?;
+                    let stream = value["id"].as_str()?;
+                    Some((
+                        format!("{source}|{stream}"),
+                        (value["i"].as_i64().unwrap_or(0), text(&value["l"])),
+                    ))
+                })
+                .collect::<HashMap<_, _>>();
+            let regions: Vec<String> = s
+                .settings
+                .get("liveRegions")
+                .and_then(|value| {
+                    if let Some(text) = value.as_str() {
+                        serde_json::from_str(text).ok()
+                    } else {
+                        serde_json::from_value(value.clone()).ok()
+                    }
+                })
+                .unwrap_or_default();
             (s.playlists.clone(), marks, saved, regions)
         });
         let mut cache = self.listings.lock().unwrap();
@@ -230,11 +261,16 @@ impl Guide {
         let mut stale = false;
         let mut guide_loading = false;
         for (uid, p) in playlists {
-            if !matches!(p["kind"].as_str(), Some("XTREAM" | "M3U" | "STALKER")) || p["enabled"] == false {
+            if !matches!(p["kind"].as_str(), Some("XTREAM" | "M3U" | "STALKER"))
+                || p["enabled"] == false
+            {
                 continue;
             }
-            let source =
-                crate::provider::source_key(p["kind"].as_str().unwrap_or(""), &text(&p["url"]), &text(&p["username"]));
+            let source = crate::provider::source_key(
+                p["kind"].as_str().unwrap_or(""),
+                &text(&p["url"]),
+                &text(&p["username"]),
+            );
             active.insert(source.clone());
             let listing = cache.entry(source.clone()).or_default();
             listing.refresh_lists(core, &source);
@@ -263,9 +299,19 @@ impl Guide {
                 }
                 let name = text(&v["name"]);
                 let epg = text(&v["epg_channel_id"]);
-                let guide = listing.schedules.get_key_value(&epg)
-                    .or_else(|| listing.schedules.get_key_value(listing.aliases.get(&name.to_lowercase())?))
-                    .or_else(|| listing.schedules.get_key_value(listing.normalized_aliases.get(&crate::guides::key(&name))?));
+                let guide = listing
+                    .schedules
+                    .get_key_value(&epg)
+                    .or_else(|| {
+                        listing
+                            .schedules
+                            .get_key_value(listing.aliases.get(&name.to_lowercase())?)
+                    })
+                    .or_else(|| {
+                        listing.schedules.get_key_value(
+                            listing.normalized_aliases.get(&crate::guides::key(&name))?,
+                        )
+                    });
                 let schedule = guide.map(|(k, list)| {
                     *ids.entry(k).or_insert_with(|| {
                         let first = list.partition_point(|p| p.0 < from).saturating_sub(1);
@@ -303,32 +349,53 @@ impl Guide {
     fn station(&self, source: &str, id: &str) -> Option<Value> {
         let listings = self.listings.lock().unwrap();
         let listing = listings.get(source)?;
-        listing.stations.iter().find(|s| text_station(s) == id).cloned()
+        listing
+            .stations
+            .iter()
+            .find(|s| text_station(s) == id)
+            .cloned()
     }
 }
 
-fn text_station(v: &Value) -> String { v["stream_id"].as_str().unwrap_or("").to_string() }
+fn text_station(v: &Value) -> String {
+    v["stream_id"].as_str().unwrap_or("").to_string()
+}
 
 pub(super) fn direct(core: &Core, key: &str) -> Option<String> {
     let (uid, id) = key.strip_prefix("live|")?.split_once('|')?;
     // M3U entries carry their playable URL; Stalker entries carry a cmd the portal resolves now.
     // (Live lists for both are synthesised in provider.rs; Xtream builds its URL below.)
-    if let Some(kind) = core.link.synced(|s| s.playlists.get(uid).and_then(|p| p["kind"].as_str().map(str::to_string))) {
+    if let Some(kind) = core.link.synced(|s| {
+        s.playlists
+            .get(uid)
+            .and_then(|p| p["kind"].as_str().map(str::to_string))
+    }) {
         if kind == "M3U" || kind == "STALKER" {
             // Copy what resolving needs, then let the lock go: a Stalker create_link is network IO.
             let copied = core.link.synced(|s| {
                 let p = s.playlists.get(uid)?;
-                if p["enabled"] == false { return None; }
-                Some((text_station_p(p, "url").to_string(), text_station_p(p, "username").to_string(),
-                    text_station_p(p, "macAddress").to_string(), text_station_p(p, "userAgent").to_string()))
+                if p["enabled"] == false {
+                    return None;
+                }
+                Some((
+                    text_station_p(p, "url").to_string(),
+                    text_station_p(p, "username").to_string(),
+                    text_station_p(p, "macAddress").to_string(),
+                    text_station_p(p, "userAgent").to_string(),
+                ))
             })?;
             let source = crate::provider::source_key(&kind, &copied.0, &copied.1);
             let entry = core.api.live.station(&source, id)?;
             if kind == "M3U" {
-                return entry["url"].as_str().filter(|u| !u.is_empty()).map(str::to_string);
+                return entry["url"]
+                    .as_str()
+                    .filter(|u| !u.is_empty())
+                    .map(str::to_string);
             }
             let cmd = entry["cmd"].as_str().filter(|c| !c.is_empty())?;
-            return core.provider.stalker_link(&copied.0, &copied.2, &copied.3, cmd);
+            return core
+                .provider
+                .stalker_link(&copied.0, &copied.2, &copied.3, cmd);
         }
     }
     let id = id.parse::<u64>().ok()?;
@@ -351,7 +418,9 @@ pub(super) fn direct(core: &Core, key: &str) -> Option<String> {
     })
 }
 
-fn text_station_p<'a>(p: &'a Value, k: &str) -> &'a str { p.get(k).and_then(Value::as_str).unwrap_or("") }
+fn text_station_p<'a>(p: &'a Value, k: &str) -> &'a str {
+    p.get(k).and_then(Value::as_str).unwrap_or("")
+}
 
 pub(super) fn favourite(core: &Core, body: Option<&[u8]>) -> (u16, Value) {
     let Some(v) = body.and_then(|b| serde_json::from_slice::<Value>(b).ok()) else {

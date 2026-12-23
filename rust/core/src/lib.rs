@@ -9,13 +9,14 @@
 //! A small threaded server, no async runtime. Builds for Linux and Windows (build.sh).
 
 mod api;
+mod cache;
 mod deltas;
 mod flight;
+mod handoff;
 mod images;
 mod library;
 mod media;
 mod update;
-mod handoff;
 pub use handoff::CastItem;
 mod lanpeer;
 pub use lanpeer::{on_remote_command, set_presence};
@@ -29,8 +30,41 @@ mod shared;
 mod skips;
 
 /// Recognise named intro and end-credit chapters from a player's already-open media.
-pub fn chapter_skips(duration: f64, chapters: Vec<(f64, f64, String)>) -> (Option<[f64; 2]>, Option<[f64; 2]>) {
+pub fn chapter_skips(
+    duration: f64,
+    chapters: Vec<(f64, f64, String)>,
+) -> (Option<[f64; 2]>, Option<[f64; 2]>) {
     skips::from_chapters(&skips::Probe { duration, chapters })
+}
+
+/// Keep speculative provider and artwork work deferred while the embedded client is playing.
+pub fn note_playback() {
+    skips::note_playback();
+}
+
+/// A page first-view key, matching the API's own cache key.
+pub fn view_key(parts: &[&str], query: &[(&str, &str)]) -> String {
+    cache::key(parts, query)
+}
+
+/// Read a saved first view straight from disk (embedded client startup path, no core round trip).
+/// A cached library view carries account watch state (watching/watchlist); while the saved core
+/// state is not a complete sign-in those account-shaped arrays are stripped, so restored app data
+/// or a previous account's cache cannot paint a watchlist on a signed-out TV. The media-server
+/// `owned` list, which does not depend on the account, stays available for the first paint.
+pub fn cached_view(base_dir: &std::path::Path, key: &str) -> Option<String> {
+    let text = cache::read_view_json(&base_dir.join("cache").join("api").join("views"), key)?;
+    if !key.starts_with("library")
+        || link::saved_signed_in(&base_dir.join("jasktv-core-state.json"))
+    {
+        return Some(text);
+    }
+    let mut v: Value = serde_json::from_str(&text).ok()?;
+    if let Some(o) = v.as_object_mut() {
+        o.remove("watching");
+        o.remove("watchlist");
+    }
+    serde_json::to_string(&v).ok()
 }
 
 /// Fingerprints of already-decoded mono 8 kHz audio, for a client tapping its own playback.
@@ -90,9 +124,158 @@ pub const RUN_CORE_CMD: &str = "@echo off\r\ncd /d \"%~dp0\"\r\n:run\r\njasktv-c
 /// Where core keeps its config, state and caches: beside the executable, or the folder `embedded` was given.
 static BASE: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
+/// Temporary Phase-2 footprint diagnostic: the client's staged launch stage.
+/// Resolution, in order: an explicit `set_stage` override (the embedded client passes the
+/// stage it resolved itself, which on Android may come from the `debug.jasktv.stage`
+/// system property rather than this process's env), then `JASKTV_CORE_STAGE`, then
+/// `JASKTV_STAGE`; unset/anything else is `h` (stock). Only the embedded core acts on it
+/// (see `api::Api::rebuild` and the warm pass): F suppresses the catalogue rebuild,
+/// G rebuilds but warms only with `JASKTV_WARM=1`, H is stock. A standalone core never
+/// calls `set_stage` and never suppresses anything, so its env behaviour is unchanged.
+static STAGE_OVERRIDE: std::sync::OnceLock<char> = std::sync::OnceLock::new();
+static STAGE_ENV: std::sync::OnceLock<char> = std::sync::OnceLock::new();
+
+fn parse_stage_char(c: char) -> char {
+    match c {
+        'a'..='h' => c,
+        'A'..='H' => c.to_ascii_lowercase(),
+        _ => 'h',
+    }
+}
+
+/// Pure stage resolution, split out so the precedence can be unit-tested without touching
+/// the process-wide locks above. The first non-empty env value wins, even when invalid
+/// (an invalid core stage reads as stock `h`, it does not fall through to `JASKTV_STAGE`).
+fn resolve_stage(
+    override_stage: Option<char>,
+    core_env: Option<&str>,
+    stage_env: Option<&str>,
+) -> char {
+    if let Some(c) = override_stage {
+        return parse_stage_char(c);
+    }
+    for raw in [core_env, stage_env] {
+        if let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) {
+            return parse_stage_char(s.chars().next().unwrap());
+        }
+    }
+    'h'
+}
+
+/// Records the hosting client's diagnostic stage for this (embedded) core, ahead of the
+/// env resolution in `stage`. The first call wins and later calls are ignored, so calling
+/// it again with the same stage is a no-op (idempotent) and a raced different stage can
+/// never flip the core mid-launch. Stock launches do not call this at all.
+pub fn set_stage(c: char) {
+    let _ = STAGE_OVERRIDE.set(parse_stage_char(c));
+}
+
+pub fn stage() -> char {
+    if let Some(c) = STAGE_OVERRIDE.get() {
+        return *c;
+    }
+    *STAGE_ENV.get_or_init(|| {
+        let core_env = std::env::var("JASKTV_CORE_STAGE").ok();
+        let stage_env = std::env::var("JASKTV_STAGE").ok();
+        resolve_stage(None, core_env.as_deref(), stage_env.as_deref())
+    })
+}
+
+/// Whether the warm pass may run at this stage: stock H always; G only with `JASKTV_WARM=1`;
+/// every other stage never (callers still check `in_app`, so a standalone core is unaffected).
+pub(crate) fn warm_allowed() -> bool {
+    stage() == 'h'
+        || (stage() == 'g' && std::env::var("JASKTV_WARM").is_ok_and(|v| v.trim() == "1"))
+}
+
+#[cfg(test)]
+mod stage_tests {
+    use super::{account_server_for_log, resolve_stage};
+
+    #[test]
+    fn account_server_for_log_keeps_host_and_drops_secrets() {
+        assert_eq!(
+            account_server_for_log("https://jasktv-account-staging.example.workers.dev"),
+            "https://jasktv-account-staging.example.workers.dev"
+        );
+        assert_eq!(
+            account_server_for_log("https://user:pass@example.test:8443acct/?token=secret#frag"),
+            "https://example.test:8443acct/"
+        );
+        assert_eq!(account_server_for_log("  example.test/acct  "), "example.test/acct");
+        assert_eq!(account_server_for_log("https://example.test"), "https://example.test");
+    }
+
+    #[test]
+    fn stage_override_wins_and_normalizes() {
+        // The embedded client's explicitly passed stage beats both env vars.
+        assert_eq!(resolve_stage(Some('F'), Some("g"), Some("a")), 'f');
+        assert_eq!(resolve_stage(Some('g'), None, None), 'g');
+        // An invalid override normalizes to stock rather than falling through to env.
+        assert_eq!(resolve_stage(Some('x'), Some("g"), None), 'h');
+    }
+
+    #[test]
+    fn stage_env_precedence_and_default() {
+        assert_eq!(resolve_stage(None, Some("G"), Some("a")), 'g');
+        // An empty core env does not shadow `JASKTV_STAGE`.
+        assert_eq!(resolve_stage(None, Some("  "), Some("E")), 'e');
+        // A present-but-invalid core env reads as stock; it does not fall through.
+        assert_eq!(resolve_stage(None, Some("z"), Some("e")), 'h');
+        assert_eq!(resolve_stage(None, None, Some("D")), 'd');
+        assert_eq!(resolve_stage(None, None, None), 'h');
+    }
+
+    #[test]
+    fn cached_library_view_strips_account_watch_state_when_signed_out() {
+        use super::cached_view;
+        let dir = std::env::temp_dir().join(format!(
+            "jasktv-cached-view-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let cache = super::cache::ViewCache::new(dir.join("cache").join("api").join("views"));
+        let key = "library?language=en&maxHeight=1080";
+        cache.put(
+            key,
+            &serde_json::json!({
+                "watching": [{ "key": "w1" }],
+                "owned": [{ "title": "Library title" }],
+                "watchlist": [{ "title": "Foundation" }]
+            }),
+        );
+        let mut text = None;
+        for _ in 0..100 {
+            if let Some(t) = cached_view(&dir, key) {
+                text = Some(t);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let v: serde_json::Value =
+            serde_json::from_str(&text.expect("cached view written")).unwrap();
+        assert!(
+            v["watchlist"].is_null() && v["watching"].is_null(),
+            "account watch state is not painted signed out"
+        );
+        assert_eq!(
+            v["owned"][0]["title"], "Library title",
+            "media-server library still preloads"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 pub fn base_dir() -> std::path::PathBuf {
-    if let Some(b) = BASE.get() { return b.clone(); }
-    std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())).unwrap_or_else(|| ".".into())
+    if let Some(b) = BASE.get() {
+        return b.clone();
+    }
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_else(|| ".".into())
 }
 
 /// Runs core inside the calling app (the desktop client), so it works with no server anywhere: its data in `dir`,
@@ -100,28 +283,90 @@ pub fn base_dir() -> std::path::PathBuf {
 /// Only the sealed device link is announced on the home network. Returns its address, e.g. `http://127.0.0.1:52144`.
 pub fn embedded(dir: std::path::PathBuf) -> Result<String, String> {
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    BASE.set(dir).map_err(|_| "core is already running in this app".to_string())?;
-    let mut cfg = load_config(None);
+    BASE.set(dir)
+        .map_err(|_| "core is already running in this app".to_string())?;
+    let mut cfg = load_config(None, true);
     cfg.listen = "127.0.0.1:0".into();
     cfg.services.clear();
     cfg.advertise.clear();
     let server = Server::http(&cfg.listen).map_err(|e| format!("listen on this machine: {e}"))?;
-    let port = server.server_addr().to_ip().map(|a| a.port()).ok_or("no local port")?;
+    let port = server
+        .server_addr()
+        .to_ip()
+        .map(|a| a.port())
+        .ok_or("no local port")?;
     cfg.listen = format!("127.0.0.1:{port}");
     let server = Arc::new(server);
-    std::thread::Builder::new().name("jasktv-core".into()).spawn(move || serve(cfg, server, port, true)).map_err(|e| e.to_string())?;
+    if stage() != 'h' {
+        eprintln!(
+            "jasktv-core: stage {} diagnostic embedded core (warm {}, catalogue {})",
+            stage(),
+            if warm_allowed() { "on" } else { "off" },
+            if matches!(stage(), 'a'..='f') {
+                "suppressed"
+            } else {
+                "rebuild"
+            }
+        );
+    }
+    std::thread::Builder::new()
+        .name("jasktv-core".into())
+        .spawn(move || serve(cfg, server, port, true))
+        .map_err(|e| e.to_string())?;
     Ok(format!("http://127.0.0.1:{port}"))
 }
 
-fn load_config(arg: Option<String>) -> Config {
-    let path = arg.map(std::path::PathBuf::from).unwrap_or_else(|| base_dir().join("jasktv-core.json"));
+/// This machine's LAN address (the source address a UDP socket would use to leave the network).
+fn lan_ip() -> String {
+    std::net::UdpSocket::bind("0.0.0.0:0")
+        .ok()
+        .and_then(|u| {
+            u.connect("8.8.8.8:80")
+                .ok()
+                .and_then(|_| u.local_addr().ok())
+        })
+        .map(|a| a.ip().to_string())
+        .unwrap_or_else(|| "127.0.0.1".into())
+}
+
+fn load_config(arg: Option<String>, embedded: bool) -> Config {
+    let path = arg
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| base_dir().join("jasktv-core.json"));
+    // An empty file is a seed write a crash interrupted (the client now writes it atomically, but a
+    // zero-byte file from before must not be fatal): it means defaults, not a parse error. Embedded,
+    // a malformed or unreadable config also means defaults — `fail` exits the process, which would
+    // kill the host app and, with the file still bad, loop on every relaunch. Standalone keeps the
+    // hard failure, where exiting with a clear message is the right behaviour.
+    let bad = |e: &dyn std::fmt::Display| -> Config {
+        if embedded {
+            eprintln!(
+                "jasktv-server: config {}: {e}; using defaults",
+                path.display()
+            );
+            Config::default()
+        } else {
+            fail(&format!("config {}: {e}", path.display()))
+        }
+    };
     let mut c: Config = match std::fs::read_to_string(&path) {
-        Ok(text) => serde_json::from_str(&text).unwrap_or_else(|e| fail(&format!("config {}: {e}", path.display()))),
+        Ok(text) if text.trim().is_empty() => {
+            eprintln!(
+                "jasktv-server: config {} is empty; using defaults",
+                path.display()
+            );
+            Config::default()
+        }
+        Ok(text) => serde_json::from_str(&text).unwrap_or_else(|e| bad(&e)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Config::default(),
-        Err(e) => fail(&format!("config {}: {e}", path.display())),
+        Err(e) => bad(&e),
     };
     let env = |name: &str, into: &mut String| {
-        if let Ok(v) = std::env::var(name) { if !v.trim().is_empty() { *into = v.trim().to_string(); } }
+        if let Ok(v) = std::env::var(name) {
+            if !v.trim().is_empty() {
+                *into = v.trim().to_string();
+            }
+        }
     };
     env("JASKTV_LISTEN", &mut c.listen);
     env("JASKTV_ACCOUNT_SERVER", &mut c.account_server);
@@ -129,21 +374,40 @@ fn load_config(arg: Option<String>) -> Config {
     env("JASKTV_PROWLARR_KEY", &mut c.prowlarr_key);
     env("JASKTV_TORRSERVER_URL", &mut c.torrserver_url);
     env("JASKTV_TORRSERVER_PUBLIC_URL", &mut c.torrserver_public_url);
-    if c.listen.is_empty() { c.listen = "0.0.0.0:7000".into(); }
+    if c.listen.is_empty() {
+        c.listen = "0.0.0.0:7000".into();
+    }
     // One kind of server: an old "helper" config is read as a full one.
     c.role = "full".into();
     if c.advertise.is_empty() {
         if let Some((host, _)) = c.listen.rsplit_once(':') {
             let host = host.trim_matches(|ch| ch == '[' || ch == ']');
-            if host != "0.0.0.0" && host != "::" && !host.is_empty() { c.advertise.push(host.to_string()); }
+            if host != "0.0.0.0" && host != "::" && !host.is_empty() {
+                c.advertise.push(host.to_string());
+            }
         }
     }
-    if c.torrserver_url.is_empty() { c.torrserver_url = "http://127.0.0.1:8090".into(); }
-    if c.max_results == 0 { c.max_results = 30; }
-    if c.torrent_cache_gb <= 0.0 { c.torrent_cache_gb = 10.0; }
-    if c.image_cache_gb <= 0.0 { c.image_cache_gb = 2.0; }
-    for url in [&mut c.account_server, &mut c.prowlarr_url, &mut c.torrserver_url, &mut c.torrserver_public_url] {
-        while url.ends_with('/') { url.pop(); }
+    if c.torrserver_url.is_empty() {
+        c.torrserver_url = "http://127.0.0.1:8090".into();
+    }
+    if c.max_results == 0 {
+        c.max_results = 30;
+    }
+    if c.torrent_cache_gb <= 0.0 {
+        c.torrent_cache_gb = 10.0;
+    }
+    if c.image_cache_gb <= 0.0 {
+        c.image_cache_gb = 2.0;
+    }
+    for url in [
+        &mut c.account_server,
+        &mut c.prowlarr_url,
+        &mut c.torrserver_url,
+        &mut c.torrserver_public_url,
+    ] {
+        while url.ends_with('/') {
+            url.pop();
+        }
     }
     c
 }
@@ -153,7 +417,41 @@ fn fail(message: &str) -> ! {
     std::process::exit(1)
 }
 
-struct Core { account_panel: String, shared: Arc<shared::Shared>, guides: Arc<guides::Guides>, status_now: std::sync::atomic::AtomicBool, search: Search, link: Arc<Link>, provider: Arc<provider::Provider>, matcher: Arc<matcher::Matcher>, services: Arc<services::Services>, lan: Arc<lanpeer::LanPeer>, images: Arc<images::Images>, meta: Arc<meta::Meta>, library: Option<Arc<library::Library>>, media: Option<Arc<media::Media>>, api: Arc<api::Api> }
+/// The account server URL as it may appear in the startup log: trimmed, with any
+/// userinfo (`user:pass@`), query and fragment removed, so a configured URL can
+/// never leak credentials or tokens into the log. Scheme, host, port and path
+/// are kept (staging vs production is usually visible in the host alone). Pure.
+fn account_server_for_log(url: &str) -> String {
+    let url = url.trim().split(['?', '#']).next().unwrap_or("");
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.rsplit('@').next().unwrap_or(url).to_string();
+    };
+    let (authority, path) = match rest.split_once('/') {
+        Some((authority, path)) => (authority, format!("/{path}")),
+        None => (rest, String::new()),
+    };
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    format!("{scheme}://{host}{path}")
+}
+
+struct Core {
+    account_panel: String,
+    listen: String,
+    shared: Arc<shared::Shared>,
+    guides: Arc<guides::Guides>,
+    status_now: std::sync::atomic::AtomicBool,
+    search: Search,
+    link: Arc<Link>,
+    provider: Arc<provider::Provider>,
+    matcher: Arc<matcher::Matcher>,
+    services: Arc<services::Services>,
+    lan: Arc<lanpeer::LanPeer>,
+    images: Arc<images::Images>,
+    meta: Arc<meta::Meta>,
+    library: Option<Arc<library::Library>>,
+    media: Option<Arc<media::Media>>,
+    api: Arc<api::Api>,
+}
 
 /// Windows hands a program's open handles to the programs it starts. Core's output is usually core.log, and services
 /// started with it kept the file open after core stopped, so the next core couldn't write it and failed to start.
@@ -164,118 +462,272 @@ fn keep_output_to_core() {
         fn SetHandleInformation(handle: *mut core::ffi::c_void, mask: u32, flags: u32) -> i32;
     }
     const HANDLE_FLAG_INHERIT: u32 = 1;
-    for which in [-11i32 as u32, -12i32 as u32] { // standard output, standard error
-        unsafe { SetHandleInformation(GetStdHandle(which), HANDLE_FLAG_INHERIT, 0); }
+    for which in [-11i32 as u32, -12i32 as u32] {
+        // standard output, standard error
+        unsafe {
+            SetHandleInformation(GetStdHandle(which), HANDLE_FLAG_INHERIT, 0);
+        }
     }
 }
 
 /// The `jasktv-core` command: the home server, or one of its subcommands.
 pub fn cli() {
-    if std::env::args().nth(1).as_deref() == Some("--version") { println!("{}", env!("CARGO_PKG_VERSION")); return; }
+    if std::env::args().nth(1).as_deref() == Some("--version") {
+        println!("{}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
     // `jasktv-core media-guess <folder> <movies|shows>`: what the library would make of each file's name.
-    { let a: Vec<String> = std::env::args().collect();
-      if a.get(1).map(String::as_str) == Some("media-guess") {
-        let root = std::path::PathBuf::from(&a[2]);
-        let mut out = Vec::new(); media::walk_pub(&root, &mut out);
-        for (p, _) in out { let g = media::guess(&p, &root, a.get(3).map(String::as_str) == Some("shows"));
-            println!("{:<40} {:?} S{:?}E{:?}  <- {}", g.0, g.1, g.2, g.3, p.strip_prefix(&root).unwrap_or(&p).display()); }
-        return; }
-      // `jasktv-core skips <file>…`: finds intros and credits in these files, as neighbouring episodes.
-      if a.get(1).map(String::as_str) == Some("skips") { skips::cli(&a[2..]); return; } }
+    {
+        let a: Vec<String> = std::env::args().collect();
+        if a.get(1).map(String::as_str) == Some("media-guess") {
+            let root = std::path::PathBuf::from(&a[2]);
+            let mut out = Vec::new();
+            media::walk_pub(&root, &mut out);
+            for (p, _) in out {
+                let g = media::guess(&p, &root, a.get(3).map(String::as_str) == Some("shows"));
+                println!(
+                    "{:<40} {:?} S{:?}E{:?}  <- {}",
+                    g.0,
+                    g.1,
+                    g.2,
+                    g.3,
+                    p.strip_prefix(&root).unwrap_or(&p).display()
+                );
+            }
+            return;
+        }
+        // `jasktv-core skips <file>…`: finds intros and credits in these files, as neighbouring episodes.
+        if a.get(1).map(String::as_str) == Some("skips") {
+            skips::cli(&a[2..]);
+            return;
+        }
+    }
     #[cfg(windows)]
     keep_output_to_core();
     let mut args = std::env::args().skip(1).peekable();
-    let command = match args.peek().map(String::as_str) { Some("login" | "logout" | "new-secret" | "secret" | "pair-code" | "compare-matches" | "copy-from" | "peers" | "setup" | "update-services" | "install-service" | "start-service" | "stop-service" | "restart-service" | "uninstall-service") => args.next(), _ => None };
-    let cfg = load_config(if matches!(command.as_deref(), Some("compare-matches" | "copy-from" | "peers")) { None } else { args.next() });
-    let port: u16 = cfg.listen.rsplit_once(':').and_then(|(_, p)| p.parse().ok()).unwrap_or(7000);
+    let command = match args.peek().map(String::as_str) {
+        Some(
+            "login" | "logout" | "new-secret" | "secret" | "pair-code" | "compare-matches"
+            | "copy-from" | "peers" | "setup" | "update-services" | "install-service"
+            | "start-service" | "stop-service" | "restart-service" | "uninstall-service",
+        ) => args.next(),
+        _ => None,
+    };
+    let cfg = load_config(
+        if matches!(
+            command.as_deref(),
+            Some("compare-matches" | "copy-from" | "peers")
+        ) {
+            None
+        } else {
+            args.next()
+        },
+        false,
+    );
+    let port: u16 = cfg
+        .listen
+        .rsplit_once(':')
+        .and_then(|(_, p)| p.parse().ok())
+        .unwrap_or(7000);
     if matches!(command.as_deref(), Some("setup" | "update-services")) {
         let update = command.as_deref() == Some("update-services");
-        let names = if cfg.services.is_empty() { vec!["torrserver".to_string(), "prowlarr".to_string()] } else { cfg.services.clone() };
-        if !update { write_config_services(&names); }
+        let names = if cfg.services.is_empty() {
+            vec!["torrserver".to_string(), "prowlarr".to_string()]
+        } else {
+            cfg.services.clone()
+        };
+        if !update {
+            write_config_services(&names);
+        }
         let services = services::Services::new(base_dir().join("services"), &names, 0);
-        if let Err(e) = services.install(update) { fail(&e); }
-        eprintln!("\nDone. Start core (or restart it) and it runs {}.", names.join(" and "));
-        eprintln!("Then add your indexers in Prowlarr: http://<this machine>:{}/ (Indexers → Add).", services::PROWLARR_PORT);
+        if let Err(e) = services.install(update) {
+            fail(&e);
+        }
+        eprintln!(
+            "\nDone. Start core (or restart it) and it runs {}.",
+            names.join(" and ")
+        );
+        eprintln!(
+            "Then add your indexers in Prowlarr: http://<this machine>:{}/ (Indexers → Add).",
+            services::PROWLARR_PORT
+        );
         eprintln!("To start core with this machine: jasktv-core install-service");
         return;
     }
-    if command.as_deref() == Some("install-service") { install_service(&cfg.role); return; }
-    if matches!(command.as_deref(), Some("start-service" | "stop-service" | "restart-service" | "uninstall-service")) {
+    if command.as_deref() == Some("install-service") {
+        install_service(&cfg.role);
+        return;
+    }
+    if matches!(
+        command.as_deref(),
+        Some("start-service" | "stop-service" | "restart-service" | "uninstall-service")
+    ) {
         service_ctl(command.as_deref().unwrap());
         return;
     }
     if let Some(command) = command {
-        let link = Link::load(base_dir().join("jasktv-core-state.json"), &cfg.account_server, port, &cfg.role, cfg.advertise.clone());
+        let link = Link::load(
+            base_dir().join("jasktv-core-state.json"),
+            &cfg.account_server,
+            port,
+            &cfg.role,
+            cfg.advertise.clone(),
+        );
         if command == "peers" {
             match peers::browse(std::time::Duration::from_secs(6)) {
-                Ok(list) => for p in list { println!("{} {}", p.device, p.addr) },
+                Ok(list) => {
+                    for p in list {
+                        println!("{} {}", p.device, p.addr)
+                    }
+                }
                 Err(e) => fail(&e),
             }
             return;
         }
         if command == "copy-from" {
-            let addr = args.next().and_then(|a| a.parse().ok()).unwrap_or_else(|| fail("usage: copy-from <ip:port>"));
+            let addr = args
+                .next()
+                .and_then(|a| a.parse().ok())
+                .unwrap_or_else(|| fail("usage: copy-from <ip:port>"));
             let link_ = link.clone();
-            let provider = provider::Provider::new(base_dir().join("cache").join("provider"), link.clone(), true);
-            let m = matcher::Matcher::new(base_dir().join("cache").join("core.db"), link.clone(), provider, false).unwrap_or_else(|e| fail(&e));
+            let provider = provider::Provider::new(
+                base_dir().join("cache").join("provider"),
+                link.clone(),
+                true,
+            );
+            let m = matcher::Matcher::new(
+                base_dir().join("cache").join("core.db"),
+                link.clone(),
+                provider,
+                false,
+            )
+            .unwrap_or_else(|e| fail(&e));
             link_.catch_up_now();
             for source in m_sources(&link_) {
-                match link_.copy_from(None, addr, &source, |chunk| m.import_chunk(&source, chunk, false)) {
-                    Ok((found, added)) => eprintln!("jasktv-core: {source:.8}…: {} {added} new rows", if found { "copied," } else { "that device doesn't have it;" }),
+                match link_.copy_from(None, addr, &source, |chunk| {
+                    m.import_chunk(&source, chunk, false)
+                }) {
+                    Ok((found, added)) => eprintln!(
+                        "jasktv-core: {source:.8}…: {} {added} new rows",
+                        if found {
+                            "copied,"
+                        } else {
+                            "that device doesn't have it;"
+                        }
+                    ),
                     Err(e) => eprintln!("jasktv-core: {e}"),
                 }
             }
             return;
         }
-        if command == "compare-matches" { compare_matches(link, args.collect()); return; }
-        if command == "secret" { println!("{}", link.access_secret()); return; }
+        if command == "compare-matches" {
+            compare_matches(link, args.collect());
+            return;
+        }
+        if command == "secret" {
+            println!("{}", link.access_secret());
+            return;
+        }
         if command == "pair-code" {
             // Ask the running server (loopback needs no secret) so the code it holds is the code printed.
-            match ureq::Agent::new().post(&format!("http://127.0.0.1:{port}/admin/pair-code")).set("Accept", "application/json").send_string("") {
+            match ureq::Agent::new()
+                .post(&format!("http://127.0.0.1:{port}/admin/pair-code"))
+                .set("Accept", "application/json")
+                .send_string("")
+            {
                 Ok(r) => {
                     let v: Value = serde_json::from_reader(r.into_reader()).unwrap_or(Value::Null);
-                    println!("Pairing code: {} (enter it on the client within 5 minutes)", v["code"].as_str().unwrap_or("?"));
+                    println!(
+                        "Pairing code: {} (enter it on the client within 5 minutes)",
+                        v["code"].as_str().unwrap_or("?")
+                    );
                 }
-                Err(e) => fail(&format!("couldn't reach core on this machine ({e}); is it running?")),
+                Err(e) => fail(&format!(
+                    "couldn't reach core on this machine ({e}); is it running?"
+                )),
             }
             return;
         }
-        if command == "new-secret" { link.new_secret(); eprintln!("jasktv-core: new access secret saved; restart core so devices get it"); return; }
+        if command == "new-secret" {
+            link.new_secret();
+            eprintln!("jasktv-core: new access secret saved; restart core so devices get it");
+            return;
+        }
         let result = if command == "login" {
             // Email, then password, one per line on standard input (typed, or piped from a file).
             eprint!("Email and password for your jaskTV account, one per line:\n");
             let mut lines = std::io::stdin().lines().map_while(Result::ok);
             let email = lines.next().unwrap_or_default();
             let password = lines.next().unwrap_or_default();
-            if email.trim().is_empty() || password.is_empty() { fail("no email or password given"); }
-            link.login(email.trim(), &password).map(|email| format!("signed in as {email}; core's record is in your account"))
+            if email.trim().is_empty() || password.is_empty() {
+                fail("no email or password given");
+            }
+            link.login(email.trim(), &password)
+                .map(|email| format!("signed in as {email}; core's record is in your account"))
         } else {
-            link.logout().map(|_| "signed out; core has left your account".to_string())
+            link.logout()
+                .map(|_| "signed out; core has left your account".to_string())
         };
-        match result { Ok(m) => { eprintln!("jasktv-core: {m}"); return; } Err(e) => fail(&e) }
+        match result {
+            Ok(m) => {
+                eprintln!("jasktv-core: {m}");
+                return;
+            }
+            Err(e) => fail(&e),
+        }
     }
-    let server = Arc::new(Server::http(&cfg.listen).unwrap_or_else(|e| fail(&format!("listen on {}: {e}", cfg.listen))));
+    let server = Arc::new(
+        Server::http(&cfg.listen)
+            .unwrap_or_else(|e| fail(&format!("listen on {}: {e}", cfg.listen))),
+    );
     serve(cfg, server, port, false);
 }
 
 /// Starts core's work and answers requests on `server`. The home server waits here for ever; an embedded core
 /// (`embedded`) returns once its workers are running.
 fn serve(cfg: Config, server: Arc<Server>, port: u16, embedded: bool) {
-    let link = Link::load(base_dir().join("jasktv-core-state.json"), &cfg.account_server, port, &cfg.role, cfg.advertise.clone());
+    let link = Link::load(
+        base_dir().join("jasktv-core-state.json"),
+        &cfg.account_server,
+        port,
+        &cfg.role,
+        cfg.advertise.clone(),
+    );
     link.set_public_url(cfg.public_url.trim_end_matches('/'));
-    if embedded { link.set_in_app(); }
-    eprintln!("jasktv-core {} listening on {}", env!("CARGO_PKG_VERSION"), cfg.listen);
+    if embedded {
+        link.set_in_app();
+    }
+    eprintln!(
+        "jasktv-core {} listening on {}",
+        env!("CARGO_PKG_VERSION"),
+        cfg.listen
+    );
+    if !cfg.account_server.trim().is_empty() {
+        // Names only which account server the embedded/standalone core joined
+        // (staging vs production): scheme + host (+ path), never credentials,
+        // query secrets or tokens that a configured URL might carry.
+        eprintln!("jasktv-core: account server {}", account_server_for_log(&cfg.account_server));
+    }
     eprintln!("  setup page: http://<this machine>:{port}/");
     eprintln!("  access secret: `jasktv-core secret` prints it (for Stremio: http://<this machine>:{port}/s/<secret>/manifest.json)");
-    if cfg.role == "full" && (cfg.prowlarr_url.is_empty() || cfg.prowlarr_key.is_empty()) && !cfg.services.iter().any(|s| s == "prowlarr") {
+    if cfg.role == "full"
+        && (cfg.prowlarr_url.is_empty() || cfg.prowlarr_key.is_empty())
+        && !cfg.services.iter().any(|s| s == "prowlarr")
+    {
         eprintln!("  Prowlarr isn't set (run `jasktv-core setup`, or set prowlarr_url and prowlarr_key): searches will find nothing");
     }
-    if cfg.account_server.is_empty() { eprintln!("  account_server isn't set: core won't join your jaskTV account"); }
+    if cfg.account_server.is_empty() {
+        eprintln!("  account_server isn't set: core won't join your jaskTV account");
+    }
     {
         let link = link.clone();
         std::thread::spawn(move || link.run());
     }
-    let provider = provider::Provider::new(base_dir().join("cache").join("provider"), link.clone(), cfg.role == "full");
+    let provider = provider::Provider::new(
+        base_dir().join("cache").join("provider"),
+        link.clone(),
+        cfg.role == "full",
+    );
     // The provider, matcher and guides also run signed out, on whatever playlists this core holds locally:
     // signing in is optional, it only turns local records into synced ones.
     {
@@ -284,11 +736,29 @@ fn serve(cfg: Config, server: Arc<Server>, port: u16, embedded: bool) {
         let p = provider.clone();
         std::thread::spawn(move || p.run_slots());
     }
-    let matcher = matcher::Matcher::new(base_dir().join("cache").join("core.db"), link.clone(), provider.clone(), cfg.role == "full")
-        .unwrap_or_else(|e| fail(&format!("can't open its database: {e}")));
-    let shared = shared::Shared::new(link.clone(), matcher.clone(), provider.clone(), base_dir().join("cache"));
-    let guides = guides::Guides::new(link.clone(), matcher.clone(), provider.clone(), base_dir().join("cache").join("guides"));
-    { let g = guides.clone(); std::thread::spawn(move || g.run()); }
+    let matcher = matcher::Matcher::new(
+        base_dir().join("cache").join("core.db"),
+        link.clone(),
+        provider.clone(),
+        cfg.role == "full",
+    )
+    .unwrap_or_else(|e| fail(&format!("can't open its database: {e}")));
+    let shared = shared::Shared::new(
+        link.clone(),
+        matcher.clone(),
+        provider.clone(),
+        base_dir().join("cache"),
+    );
+    let guides = guides::Guides::new(
+        link.clone(),
+        matcher.clone(),
+        provider.clone(),
+        base_dir().join("cache").join("guides"),
+    );
+    {
+        let g = guides.clone();
+        std::thread::spawn(move || g.run());
+    }
     {
         let matcher = matcher.clone();
         std::thread::spawn(move || matcher.run());
@@ -297,74 +767,219 @@ fn serve(cfg: Config, server: Arc<Server>, port: u16, embedded: bool) {
         let shared = shared.clone();
         std::thread::spawn(move || shared.run());
     }
-    let lan = lanpeer::LanPeer::new(link.clone(), matcher.clone());
+    let http_base = if cfg.listen.starts_with("0.0.0.0:") {
+        cfg.listen
+            .rsplit(':')
+            .next()
+            .map(|p| format!("http://{}:{p}", lan_ip()))
+    } else if cfg.listen.starts_with("127.") || cfg.listen.starts_with("localhost") {
+        None
+    } else {
+        Some(format!("http://{}", cfg.listen))
+    };
+    let lan = lanpeer::LanPeer::new(link.clone(), matcher.clone(), http_base);
     // A helper isn't on the home network: no announcing, no device links.
     if !cfg.account_server.is_empty() && cfg.role == "full" {
         let lan = lan.clone();
         std::thread::spawn(move || lan.run());
     }
-    let services = Arc::new(services::Services::new(base_dir().join("services"), &cfg.services, (cfg.torrent_cache_gb * 1e9) as u64));
-    let images = Arc::new(images::Images::new(base_dir().join("cache").join("images"), (cfg.image_cache_gb * 1e9) as u64));
+    let services = Arc::new(services::Services::new(
+        base_dir().join("services"),
+        &cfg.services,
+        (cfg.torrent_cache_gb * 1e9) as u64,
+    ));
+    let images = Arc::new(images::Images::new(
+        base_dir().join("cache").join("images"),
+        (cfg.image_cache_gb * 1e9) as u64,
+    ));
     {
         let services = services.clone();
         std::thread::spawn(move || services.run());
     }
     let library = Some(Arc::new(library::Library::new(
-        if cfg.library_dir.is_empty() { base_dir().join("library") } else { cfg.library_dir.clone().into() })));
-    if let Some(l) = &library { eprintln!("  library: {}", l.dir().display()); }
-    let media = library.as_ref().map(|l| Arc::new(media::Media::new(l.dir())));
-    let account_panel = if cfg.account_server.is_empty() { String::new() } else { format!("{}/panel/", cfg.account_server.trim_end_matches('/')) };
-    let core = Arc::new(Core { account_panel, shared, guides, status_now: std::sync::atomic::AtomicBool::new(false), search: Search::new(cfg, services.clone()), link, provider, matcher, services, lan, images, meta: Arc::new(meta::Meta::new(base_dir().join("cache").join("meta"))), library, media, api: api::Api::new(base_dir().join("cache").join("api")) });
-    { let core = core.clone(); std::thread::spawn(move || core.api.clone().run(core)); }
+        if cfg.library_dir.is_empty() {
+            base_dir().join("library")
+        } else {
+            cfg.library_dir.clone().into()
+        },
+    )));
+    if let Some(l) = &library {
+        eprintln!("  library: {}", l.dir().display());
+    }
+    let media = library
+        .as_ref()
+        .map(|l| Arc::new(media::Media::new(l.dir())));
+    let account_panel = if cfg.account_server.is_empty() {
+        String::new()
+    } else {
+        format!("{}/panel/", cfg.account_server.trim_end_matches('/'))
+    };
+    let core = Arc::new(Core {
+        account_panel,
+        shared,
+        guides,
+        status_now: std::sync::atomic::AtomicBool::new(false),
+        listen: cfg.listen.clone(),
+        search: Search::new(cfg, services.clone()),
+        link,
+        provider,
+        matcher,
+        services,
+        lan,
+        images,
+        meta: Arc::new(meta::Meta::new(base_dir().join("cache").join("meta"))),
+        library,
+        media,
+        api: api::Api::new(base_dir().join("cache").join("api")),
+    });
+    {
+        let core = core.clone();
+        std::thread::spawn(move || core.api.clone().run(core));
+    }
     if let Some(l) = core.library.clone() {
         // A finished download is scanned in at once, so it's one of your files on every device.
         let weak = Arc::downgrade(&core);
-        *l.on_done.lock().unwrap() = Some(Box::new(move || if let Some(c) = weak.upgrade() { std::thread::spawn(move || c.scan_media()); }));
+        *l.on_done.lock().unwrap() = Some(Box::new(move || {
+            if let Some(c) = weak.upgrade() {
+                std::thread::spawn(move || c.scan_media());
+            }
+        }));
         std::thread::spawn(move || l.run());
     }
     // Your own media: scanned at start and every half hour (new files appear on their own).
-    { let core = core.clone(); std::thread::spawn(move || loop { core.scan_media(); std::thread::sleep(Duration::from_secs(1800)); }); }
+    // On embedded Android the first scan waits two minutes: it walks library folders
+    // and can fetch metadata per unidentified file, launch-adjacent work the TV
+    // shares with its UI. Later scans keep the half-hour cadence.
+    {
+        let core = core.clone();
+        std::thread::spawn(move || {
+            if core.link.in_app() && cfg!(target_os = "android") {
+                std::thread::sleep(Duration::from_secs(120));
+            }
+            loop {
+                core.scan_media();
+                std::thread::sleep(Duration::from_secs(1800));
+            }
+        });
+    }
     // Core's status as an account record ("cst", under core's id), for the control panel: it reads it even when core
     // is off or out of reach (showing when it was last seen). Written when something changed (at most every 2 minutes)
     // and at least every 15 minutes.
     if !embedded {
         let core = core.clone();
         std::thread::spawn(move || {
-            let (mut last, mut written) = (Value::Null, std::time::Instant::now() - Duration::from_secs(3600));
+            let (mut last, mut written) = (
+                Value::Null,
+                std::time::Instant::now() - Duration::from_secs(3600),
+            );
             loop {
                 let mut status = core.health(true);
-                if let Some(o) = status.as_object_mut() { o.remove("account"); o.remove("core"); }
+                if let Some(o) = status.as_object_mut() {
+                    o.remove("account");
+                    o.remove("core");
+                }
                 status["indexers"] = Value::Array(core.services.prowlarr_indexers());
                 let since = written.elapsed();
-                let forced = core.status_now.swap(false, std::sync::atomic::Ordering::SeqCst);
-                if (status != last && (forced || since >= Duration::from_secs(120))) || since >= Duration::from_secs(900) {
+                let forced = core
+                    .status_now
+                    .swap(false, std::sync::atomic::Ordering::SeqCst);
+                if (status != last && (forced || since >= Duration::from_secs(120)))
+                    || since >= Duration::from_secs(900)
+                {
                     let mut out = status.clone();
-                    out["at"] = json!(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0));
+                    out["at"] = json!(std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as i64)
+                        .unwrap_or(0));
                     match core.link.put_own("cst", out) {
-                        Ok(()) => { last = status; written = std::time::Instant::now(); }
-                        Err(e) if e != "not signed in" => eprintln!("jasktv-core: couldn't publish status: {e}"),
+                        Ok(()) => {
+                            last = status;
+                            written = std::time::Instant::now();
+                        }
+                        Err(e) if e != "not signed in" => {
+                            eprintln!("jasktv-core: couldn't publish status: {e}")
+                        }
                         Err(_) => {}
                     }
                 }
                 // A minute between looks, or sooner when a command asks for fresh status.
-                for _ in 0..30 { if core.status_now.load(std::sync::atomic::Ordering::SeqCst) { break; } std::thread::sleep(Duration::from_secs(2)); }
+                for _ in 0..30 {
+                    if core.status_now.load(std::sync::atomic::Ordering::SeqCst) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_secs(2));
+                }
             }
         });
     }
     // Commands from the control panel arrive as records; the live connection wakes core when any record changes.
-    { let core = core.clone(); std::thread::spawn(move || live(core)); }
-    // A handful of threads: searches wait on Prowlarr and play waits on TorrServer, so a slow one mustn't block others.
-    let workers: Vec<_> = (0..8).map(|_| {
-        let (server, core) = (server.clone(), core.clone());
-        std::thread::spawn(move || loop {
-            match server.recv() {
-                Ok(request) => core.handle(request),
-                Err(e) => eprintln!("jasktv-core: {e}"),
+    {
+        let core = core.clone();
+        std::thread::spawn(move || live(core));
+    }
+    // Keep blocking artwork and media bodies away from control requests.
+    let workers = [
+        (4, "control"),
+        (4, "catalogue"),
+        (8, "images"),
+        (4, "media"),
+    ]
+    .map(|(count, name)| {
+        let (tx, rx) = std::sync::mpsc::channel::<(Request, std::time::Instant)>();
+        let rx = Arc::new(std::sync::Mutex::new(rx));
+        let timing = std::env::var_os("JASKTV_REQUEST_LOG").is_some();
+        for _ in 0..count {
+            let (rx, core) = (rx.clone(), core.clone());
+            std::thread::Builder::new()
+                .name(format!("core-{name}"))
+                .spawn(move || loop {
+                    let request = { rx.lock().unwrap().recv() };
+                    let Ok((request, queued)) = request else {
+                        break;
+                    };
+                    let started = std::time::Instant::now();
+                    core.handle(request);
+                    if timing {
+                        eprintln!(
+                            "core request {name}: queued {} ms, handled {} ms",
+                            started.duration_since(queued).as_millis(),
+                            started.elapsed().as_millis()
+                        );
+                    }
+                })
+                .expect("core request worker");
+        }
+        tx
+    });
+    let listener = std::thread::spawn(move || {
+        while let Ok(request) = server.recv() {
+            let class = request_class(request.url());
+            if let Err(e) = workers[class].send((request, std::time::Instant::now())) {
+                let _ = e.0 .0.respond(Response::empty(503));
             }
-        })
-    }).collect();
-    if embedded { return; }
-    for w in workers { let _ = w.join(); }
+        }
+    });
+    if embedded {
+        return;
+    }
+    let _ = listener.join();
+}
+
+/// Routing hints only: authentication remains in Core::handle.
+fn request_class(url: &str) -> usize {
+    let path = decode(url.split('?').next().unwrap_or(""));
+    let path = path
+        .strip_prefix("/s/")
+        .and_then(|p| p.split_once('/').map(|(_, rest)| rest))
+        .unwrap_or(path.trim_start_matches('/'));
+    let parts: Vec<_> = path.split('/').collect();
+    match parts.as_slice() {
+        ["img", ..] => 2,
+        ["api", "direct" | "stream"] | ["media", _, _] => 3,
+        ["library", _, name] if *name != "remove" => 3,
+        ["api", "position" | "devices" | "watchlist", ..] | ["api", "skips"] | ["health"] => 0,
+        _ => 1,
+    }
 }
 
 type Reply = Response<std::io::Cursor<Vec<u8>>>;
@@ -375,14 +990,23 @@ impl Core {
             Some((p, q)) => (decode(p), parse_query(q)),
             None => (decode(request.url()), HashMap::new()),
         };
-        let host = request.headers().iter().find(|h| h.field.equiv("Host")).map(|h| h.value.as_str().to_string())
+        let host = request
+            .headers()
+            .iter()
+            .find(|h| h.field.equiv("Host"))
+            .map(|h| h.value.as_str().to_string())
             .unwrap_or_else(|| "localhost:7000".into());
         let secret = self.link.access_secret();
         // The secret as a path prefix (for players and Stremio) or a Bearer header (for jaskTV).
         // Paired clients (see Link::pair_exchange) authenticate the same two ways with their own token.
         let prefix = format!("/s/{secret}");
-        let framed = raw_path.strip_prefix("/s/").and_then(|r| r.split('/').next());
-        let bearer = request.headers().iter().find(|h| h.field.equiv("Authorization"))
+        let framed = raw_path
+            .strip_prefix("/s/")
+            .and_then(|r| r.split('/').next());
+        let bearer = request
+            .headers()
+            .iter()
+            .find(|h| h.field.equiv("Authorization"))
             .and_then(|h| h.value.as_str().strip_prefix("Bearer "));
         let presented = framed.or(bearer);
         let authorised = presented.is_some_and(|p| p == secret || self.link.paired_client_ok(p));
@@ -396,22 +1020,51 @@ impl Core {
         let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
         let response = match (parts.as_slice(), authorised) {
             // The server's address is its dashboard (on this machine, or with the secret); elsewhere, sign-in and status.
-            ([""], _) if authorised || local => html(self.shell("overview", query.get("note").map(String::as_str).unwrap_or(""), &self.overview_page())),
+            ([""], _) if authorised || local => html(self.shell(
+                "overview",
+                query.get("note").map(String::as_str).unwrap_or(""),
+                &self.overview_page(),
+            )),
             ([""], _) => html(self.setup_page()),
             (["health"], _) => {
                 let mut h = self.health(authorised);
                 if authorised {
-                    if let Some(media) = &self.media { h["library"] = media.library_counts(); }
+                    if let Some(media) = &self.media {
+                        h["library"] = media.library_counts();
+                    }
                 }
                 // An app on this machine (the desktop client running core inside it) shows the phone sign-in itself:
                 // the code to type, what the phone should show, and the QR code as rows of modules ('1' dark).
-                if local { if let Status::Pairing { code, link, fingerprint } = self.link.status() {
-                    let rows: Vec<String> = qrcode::QrCode::new(link.as_bytes()).map(|q| {
-                        let w = q.width();
-                        q.to_colors().chunks(w).map(|r| r.iter().map(|c| if *c == qrcode::Color::Dark { '1' } else { '0' }).collect()).collect()
-                    }).unwrap_or_default();
-                    h["pairing"] = json!({ "code": code, "fingerprint": fingerprint, "qr": rows });
-                } }
+                if local {
+                    if let Status::Pairing {
+                        code,
+                        link,
+                        fingerprint,
+                    } = self.link.status()
+                    {
+                        let rows: Vec<String> =
+                            qrcode::QrCode::new(link.as_bytes())
+                                .map(|q| {
+                                    let w = q.width();
+                                    q.to_colors()
+                                        .chunks(w)
+                                        .map(|r| {
+                                            r.iter()
+                                                .map(|c| {
+                                                    if *c == qrcode::Color::Dark {
+                                                        '1'
+                                                    } else {
+                                                        '0'
+                                                    }
+                                                })
+                                                .collect()
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                        h["pairing"] = json!({ "code": code, "link": link, "fingerprint": fingerprint, "qr": rows });
+                    }
+                }
                 json_response(h)
             }
             // Local pairing (no account): a client that can read the code this server is showing
@@ -419,33 +1072,155 @@ impl Core {
             // is the proof, and it only ever exists where the operator can see it.
             (["pair"], _) if *request.method() == tiny_http::Method::Post => {
                 let mut body = String::new();
-                let _ = std::io::Read::read_to_string(&mut std::io::Read::take(request.as_reader(), 64 * 1024), &mut body);
+                let _ = std::io::Read::read_to_string(
+                    &mut std::io::Read::take(request.as_reader(), 64 * 1024),
+                    &mut body,
+                );
                 let v: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
                 let code = v["code"].as_str().unwrap_or("");
                 let name = v["name"].as_str().unwrap_or("Device");
                 let kind = v["kind"].as_str().unwrap_or("device");
                 match self.link.pair_exchange(code, name, kind) {
-                    Some((token, mesh_key)) => json_response(json!({ "token": token, "meshKey": mesh_key, "name": crate::link::device_name(), "deviceId": self.link.mesh_identity().map(|(id, _)| id).unwrap_or_default() })),
+                    Some((token, mesh_key)) => json_response(
+                        json!({ "token": token, "meshKey": mesh_key, "name": crate::link::device_name(), "deviceId": self.link.mesh_identity().map(|(id, _)| id).unwrap_or_default() }),
+                    ),
                     None => Response::from_string("bad code").with_status_code(401),
                 }
             }
+            // A discovered client asks this server to show a pairing code: the code is minted here
+            // and only ever shown where the operator can see it (panel/log below), never returned.
+            (["pair-begin"], _) if *request.method() == tiny_http::Method::Post => {
+                let (code, expires_at) = self.link.pair_begin();
+                eprintln!("jasktv-core: pairing code {code} requested by a device on the network (expires in 5 minutes)");
+                json_response(json!({ "expiresAt": expires_at }))
+            }
             (["api", "matching"], _) if authorised || local => json_response(self.matcher.status()),
             // Signing core in to the account from an app (the desktop client's sign-in screen): {email, password}.
-            (["account", "login"], _) if (authorised || local) && *request.method() == tiny_http::Method::Post => {
+            (["account", "login"], _)
+                if (authorised || local) && *request.method() == tiny_http::Method::Post =>
+            {
                 let mut body = String::new();
-                let _ = std::io::Read::read_to_string(&mut std::io::Read::take(request.as_reader(), 16 * 1024), &mut body);
+                let _ = std::io::Read::read_to_string(
+                    &mut std::io::Read::take(request.as_reader(), 16 * 1024),
+                    &mut body,
+                );
                 let v: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
-                let (email, password) = (v["email"].as_str().unwrap_or("").trim(), v["password"].as_str().unwrap_or(""));
-                if email.is_empty() || password.is_empty() { json_response(json!({ "error": "Enter your email and password" })) }
-                else { match self.link.login(email, password) {
-                    Ok(_) => { self.status_now.store(true, std::sync::atomic::Ordering::SeqCst); json_response(json!({ "ok": true })) }
-                    Err(e) => json_response(json!({ "error": e })),
-                } }
+                let (email, password) = (
+                    v["email"].as_str().unwrap_or("").trim(),
+                    v["password"].as_str().unwrap_or(""),
+                );
+                if email.is_empty() || password.is_empty() {
+                    json_response(json!({ "error": "Enter your email and password" }))
+                } else {
+                    match self.link.login(email, password) {
+                        Ok(_) => {
+                            self.status_now
+                                .store(true, std::sync::atomic::Ordering::SeqCst);
+                            json_response(json!({ "ok": true }))
+                        }
+                        Err(e) => json_response(json!({ "error": e })),
+                    }
+                }
             }
             // Signing core out from an app: local records stay (see Link::logout), only the account goes.
-            (["account", "logout"], _) if (authorised || local) && *request.method() == tiny_http::Method::Post => {
+            (["account", "logout"], _)
+                if (authorised || local) && *request.method() == tiny_http::Method::Post =>
+            {
                 match self.link.logout() {
-                    Ok(()) => { self.status_now.store(true, std::sync::atomic::Ordering::SeqCst); json_response(json!({ "ok": true })) }
+                    Ok(()) => {
+                        self.status_now
+                            .store(true, std::sync::atomic::Ordering::SeqCst);
+                        json_response(json!({ "ok": true }))
+                    }
+                    Err(e) => json_response(json!({ "error": e })),
+                }
+            }
+            (
+                ["account", action @ ("invite-start" | "invite-info" | "invite-cancel" | "invite-claim")],
+                _,
+            ) if (authorised || local) && *request.method() == tiny_http::Method::Post => {
+                let mut body = String::new();
+                let _ = std::io::Read::read_to_string(
+                    &mut std::io::Read::take(request.as_reader(), 16 * 1024),
+                    &mut body,
+                );
+                let v: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                let code = v["code"].as_str().unwrap_or("");
+                let result = if *action != "invite-start"
+                    && (code.len() != 8
+                        || !code
+                            .bytes()
+                            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()))
+                {
+                    Err("Enter an eight-character invitation code.".into())
+                } else {
+                    match *action {
+                        "invite-start" => self.link.invite_start(),
+                        "invite-info" => self.link.invite_info(code),
+                        "invite-cancel" => self.link.invite_cancel(code),
+                        _ => self.link.invite_claim(code),
+                    }
+                };
+                match result {
+                    Ok(mut v) => {
+                        if let Some(link) = v["link"].as_str() {
+                            let rows: Vec<String> = qrcode::QrCode::new(link.as_bytes())
+                                .map(|q| {
+                                    let w = q.width();
+                                    q.to_colors()
+                                        .chunks(w)
+                                        .map(|r| {
+                                            r.iter()
+                                                .map(|c| {
+                                                    if *c == qrcode::Color::Dark {
+                                                        '1'
+                                                    } else {
+                                                        '0'
+                                                    }
+                                                })
+                                                .collect()
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            v["qr"] = json!(rows);
+                        }
+                        json_response(v)
+                    }
+                    Err(e) => json_response(json!({"error":e})),
+                }
+            }
+            // Approving another device's sign-in code from a signed-in app (the phone approver): {code}.
+            (["account", "pair-info"], _)
+                if (authorised || local) && *request.method() == tiny_http::Method::Post =>
+            {
+                let mut body = String::new();
+                let _ = std::io::Read::read_to_string(
+                    &mut std::io::Read::take(request.as_reader(), 16 * 1024),
+                    &mut body,
+                );
+                let v: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                let code = v["code"].as_str().unwrap_or("");
+                match self.link.pair_approve_info(code) {
+                    Ok(info) => json_response(info),
+                    Err(e) => json_response(json!({ "error": e })),
+                }
+            }
+            (["account", "pair-approve"], _)
+                if (authorised || local) && *request.method() == tiny_http::Method::Post =>
+            {
+                let mut body = String::new();
+                let _ = std::io::Read::read_to_string(
+                    &mut std::io::Read::take(request.as_reader(), 16 * 1024),
+                    &mut body,
+                );
+                let v: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                let code = v["code"].as_str().unwrap_or("");
+                match self
+                    .link
+                    .pair_approve(code, v["fingerprint"].as_str().unwrap_or(""))
+                {
+                    Ok(name) => json_response(json!({ "ok": true, "name": name })),
                     Err(e) => json_response(json!({ "error": e })),
                 }
             }
@@ -453,26 +1228,56 @@ impl Core {
                 let rest: Vec<&str> = rest.to_vec();
                 if *request.method() == tiny_http::Method::Post {
                     let mut body = String::new();
-                    let _ = std::io::Read::read_to_string(&mut std::io::Read::take(request.as_reader(), 64 * 1024), &mut body);
+                    let _ = std::io::Read::read_to_string(
+                        &mut std::io::Read::take(request.as_reader(), 64 * 1024),
+                        &mut body,
+                    );
                     let form: HashMap<String, String> = parse_query(&body);
-                    if rest.as_slice() == ["pair-code"] && request.headers().iter().any(|h| h.field.equiv("Accept") && h.value.as_str().contains("application/json")) {
+                    if rest.as_slice() == ["pair-code"]
+                        && request.headers().iter().any(|h| {
+                            h.field.equiv("Accept") && h.value.as_str().contains("application/json")
+                        })
+                    {
                         let (code, expires_at) = self.link.pair_begin();
                         json_response(json!({ "code": code, "expiresAt": expires_at }))
                     } else {
-                    let note = if rest.as_slice() == ["update"] {
-                        // Answer first, then restart: the page reloads itself once the new build is up.
-                        match update::staged_version() {
-                            Some(v) => {
-                                let services = self.services.clone();
-                                std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(800)); let e = update::apply(|| services.stop_all()); eprintln!("update: {e}"); });
-                                format!("Updating to {v}; the server is back in about 10 seconds")
+                        let note = if rest.as_slice() == ["update"] {
+                            // Answer first, then restart: the page reloads itself once the new build is up.
+                            match update::staged_version() {
+                                Some(v) => {
+                                    let services = self.services.clone();
+                                    std::thread::spawn(move || {
+                                        std::thread::sleep(Duration::from_millis(800));
+                                        let e = update::apply(|| services.stop_all());
+                                        eprintln!("update: {e}");
+                                    });
+                                    format!(
+                                        "Updating to {v}; the server is back in about 10 seconds"
+                                    )
+                                }
+                                None => "No working update is staged".into(),
                             }
-                            None => "No working update is staged".into(),
-                        }
-                    } else { self.admin_action(&rest, &form) };
-                    let page = form.get("back").map(String::as_str).filter(|b| ["library", "downloads", "services", "devices"].contains(b)).map(|b| format!("/{b}")).unwrap_or_default();
-                    let back = format!("{}admin{page}?note={}", if path == raw_path { "/".to_string() } else { format!("{prefix}/") }, search::enc(&note));
-                    Response::from_string("").with_status_code(303).with_header(header("Location", &back))
+                        } else {
+                            self.admin_action(&rest, &form)
+                        };
+                        let page = form
+                            .get("back")
+                            .map(String::as_str)
+                            .filter(|b| ["library", "downloads", "services", "devices"].contains(b))
+                            .map(|b| format!("/{b}"))
+                            .unwrap_or_default();
+                        let back = format!(
+                            "{}admin{page}?note={}",
+                            if path == raw_path {
+                                "/".to_string()
+                            } else {
+                                format!("{prefix}/")
+                            },
+                            search::enc(&note)
+                        );
+                        Response::from_string("")
+                            .with_status_code(303)
+                            .with_header(header("Location", &back))
                     }
                 } else {
                     let note = query.get("note").map(String::as_str).unwrap_or("");
@@ -483,9 +1288,20 @@ impl Core {
                         }
                         (["search"], _) => {
                             // TMDB candidates for identifying a title by hand: id, title, year, poster.
-                            let kind = if query.get("kind").map(String::as_str) == Some("tv") { "tv" } else { "movie" };
-                            let q = format!("query={}", search::enc(query.get("q").map(String::as_str).unwrap_or("")));
-                            let found: Value = self.meta.tmdb(&format!("search/{kind}"), &q, &self.tmdb_key()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+                            let kind = if query.get("kind").map(String::as_str) == Some("tv") {
+                                "tv"
+                            } else {
+                                "movie"
+                            };
+                            let q = format!(
+                                "query={}",
+                                search::enc(query.get("q").map(String::as_str).unwrap_or(""))
+                            );
+                            let found: Value = self
+                                .meta
+                                .tmdb(&format!("search/{kind}"), &q, &self.tmdb_key())
+                                .and_then(|b| serde_json::from_slice(&b).ok())
+                                .unwrap_or_default();
                             let list: Vec<Value> = found["results"].as_array().cloned().unwrap_or_default().iter().take(18).map(|v| json!({
                                 "id": v["id"], "title": v["title"].as_str().or(v["name"].as_str()),
                                 "year": v["release_date"].as_str().or(v["first_air_date"].as_str()).and_then(|d| d.get(..4)),
@@ -507,11 +1323,21 @@ impl Core {
             // The client API (api.rs): this PC's clients without the secret, like the media list below.
             (["api", "stream"], _) if authorised || local => {
                 let start: f64 = query.get("t").and_then(|t| t.parse().ok()).unwrap_or(0.0);
-                self.api.stream(self, request, query.get("k").map(String::as_str).unwrap_or(""), start);
+                self.api.stream(
+                    self,
+                    request,
+                    query.get("k").map(String::as_str).unwrap_or(""),
+                    start,
+                );
                 return;
             }
             (["api", "direct"], _) if authorised || local => {
-                self.api.direct(self, request, query.get("k").map(String::as_str).unwrap_or(""));
+                self.api.direct(
+                    self,
+                    request,
+                    query.get("k").map(String::as_str).unwrap_or(""),
+                    query.get("resolve").map(String::as_str) == Some("1"),
+                );
                 return;
             }
             // A tap segment's 32 kHz PCM (gzipped s16le): too large for the generic API body's limit.
@@ -526,139 +1352,349 @@ impl Core {
             (["api", rest @ ..], _) if authorised || local => {
                 // Embedded device controls are for the native client only. A website must not
                 // be able to read presence or send commands through the loopback API.
-                if self.link.in_app() && rest.first() == Some(&"devices") &&
-                    (!local || !host.starts_with("127.0.0.1:") || request.headers().iter().any(|h| h.field.equiv("Origin") || h.field.equiv("Sec-Fetch-Site"))) {
-                    let _ = request.respond(Response::from_string("native client only").with_status_code(403));
+                if self.link.in_app()
+                    && rest.first() == Some(&"devices")
+                    && (!local
+                        || !host.starts_with("127.0.0.1:")
+                        || request
+                            .headers()
+                            .iter()
+                            .any(|h| h.field.equiv("Origin") || h.field.equiv("Sec-Fetch-Site")))
+                {
+                    let _ = request
+                        .respond(Response::from_string("native client only").with_status_code(403));
                     return;
                 }
-                let cors = |r: Reply| r.with_header(header("Access-Control-Allow-Origin", "*")).with_header(header("Access-Control-Allow-Headers", "*"))
-                    .with_header(header("Access-Control-Allow-Methods", "GET, POST, OPTIONS"));
-                if *request.method() == tiny_http::Method::Options { let _ = request.respond(cors(Response::from_string("").with_status_code(204))); return; }
+                let cors = |r: Reply| {
+                    r.with_header(header("Access-Control-Allow-Origin", "*"))
+                        .with_header(header("Access-Control-Allow-Headers", "*"))
+                        .with_header(header("Access-Control-Allow-Methods", "GET, POST, OPTIONS"))
+                };
+                if *request.method() == tiny_http::Method::Options {
+                    let _ = request.respond(cors(Response::from_string("").with_status_code(204)));
+                    return;
+                }
                 let mut body = Vec::new();
                 if *request.method() == tiny_http::Method::Post {
-                    let _ = std::io::Read::read_to_end(&mut std::io::Read::take(request.as_reader(), 256 * 1024), &mut body);
+                    let _ = std::io::Read::read_to_end(
+                        &mut std::io::Read::take(request.as_reader(), 256 * 1024),
+                        &mut body,
+                    );
                 }
                 let rest: Vec<&str> = rest.to_vec();
-                match self.api.handle(self, &rest, &query, (!body.is_empty()).then_some(&body[..])) {
+                match self
+                    .api
+                    .handle(self, &rest, &query, (!body.is_empty()).then_some(&body[..]))
+                {
                     Some((code, v)) => cors(json_response(v).with_status_code(code)),
                     None => cors(Response::from_string("no such API").with_status_code(404)),
                 }
             }
             // The web client: static files from web/ beside the server (index.html, the app's wasm and scripts).
             (["web", rest @ ..], _) if authorised || local => {
-                let rel: Vec<&str> = rest.iter().copied().filter(|p| !p.is_empty() && *p != "." && *p != "..").collect();
+                let rel: Vec<&str> = rest
+                    .iter()
+                    .copied()
+                    .filter(|p| !p.is_empty() && *p != "." && *p != "..")
+                    .collect();
                 let mut file = base_dir().join("web");
-                for p in &rel { file.push(p); }
-                if rel.is_empty() || file.is_dir() { file.push("index.html"); }
+                for p in &rel {
+                    file.push(p);
+                }
+                if rel.is_empty() || file.is_dir() {
+                    file.push("index.html");
+                }
                 match std::fs::File::open(&file) {
                     Ok(f) => {
                         let kind = match file.extension().and_then(|e| e.to_str()).unwrap_or("") {
-                            "html" => "text/html; charset=utf-8", "js" | "mjs" => "text/javascript", "wasm" => "application/wasm", "css" => "text/css",
-                            "json" => "application/json", "png" => "image/png", "svg" => "image/svg+xml", "ttf" => "font/ttf", "woff2" => "font/woff2",
-                            _ => "application/octet-stream" };
+                            "html" => "text/html; charset=utf-8",
+                            "js" | "mjs" => "text/javascript",
+                            "wasm" => "application/wasm",
+                            "css" => "text/css",
+                            "json" => "application/json",
+                            "png" => "image/png",
+                            "svg" => "image/svg+xml",
+                            "ttf" => "font/ttf",
+                            "woff2" => "font/woff2",
+                            _ => "application/octet-stream",
+                        };
                         // The loader names app.js and app_bg.wasm with ?v=<content hash>, and snippets/ folders are named by
                         // their content: those never change under one URL, so the browser keeps them (and the compiled wasm).
                         let fixed = query.contains_key("v") || rel.first() == Some(&"snippets");
-                        let cache = if fixed { "public, max-age=31536000, immutable" } else { "no-cache" };
-                        let _ = request.respond(Response::from_file(f).with_header(header("Content-Type", kind)).with_header(header("Cache-Control", cache)));
+                        let cache = if fixed {
+                            "public, max-age=31536000, immutable"
+                        } else {
+                            "no-cache"
+                        };
+                        let _ = request.respond(
+                            Response::from_file(f)
+                                .with_header(header("Content-Type", kind))
+                                .with_header(header("Cache-Control", cache)),
+                        );
                         return;
                     }
                     Err(_) => Response::from_string("not found").with_status_code(404),
                 }
             }
-            (["media"], _) if authorised || local => match &self.media { Some(m) => json_response(m.list()), None => Response::from_string("no media").with_status_code(404) },
-            (["media", id, _name], _) if authorised || local => match self.media.as_ref().and_then(|m| m.file(id)) {
-                Some(file) => { library::serve(request, &file); return; }
-                None => Response::from_string("not found").with_status_code(404),
+            (["media"], _) if authorised || local => match &self.media {
+                Some(m) => json_response(m.list()),
+                None => Response::from_string("no media").with_status_code(404),
             },
+            (["media", id, _name], _) if authorised || local => {
+                match self.media.as_ref().and_then(|m| m.file(id)) {
+                    Some(file) => {
+                        library::serve(request, &file);
+                        return;
+                    }
+                    None => Response::from_string("not found").with_status_code(404),
+                }
+            }
             // Artwork and title details are open to this PC (the desktop app), like the media list above.
-            (_, false) if !(local && matches!(parts.first(), Some(&"img") | Some(&"meta"))) => Response::from_string("jasktv-core: this needs core's access secret (see the setup page)").with_status_code(401),
+            (_, false) if !(local && matches!(parts.first(), Some(&"img") | Some(&"meta"))) => {
+                Response::from_string(
+                    "jasktv-core: this needs core's access secret (see the setup page)",
+                )
+                .with_status_code(401)
+            }
             // A playlist's cached list (films, series, their categories), byte for byte as the provider sent it.
             // What was removed from a list since ?since= (ids), for a device applying changes.
             (["xtream", source, action, "removed"], true) => {
                 let since: i64 = query.get("since").and_then(|s| s.parse().ok()).unwrap_or(0);
-                match self.provider.deltas.as_ref().and_then(|d| d.since(source, action, since)).filter(|_| self.provider.file(source, action).is_some()) {
-                    Some((_, removed, _)) => json_response(serde_json::from_str(&removed).unwrap_or(Value::Null)),
+                match self
+                    .provider
+                    .deltas
+                    .as_ref()
+                    .and_then(|d| d.since(source, action, since))
+                    .filter(|_| self.provider.file(source, action).is_some())
+                {
+                    Some((_, removed, _)) => {
+                        json_response(serde_json::from_str(&removed).unwrap_or(Value::Null))
+                    }
                     None => Response::from_string("no changes kept").with_status_code(404),
                 }
             }
             // Only the entries that changed since ?since=, when core has tracked the list since then.
-            (["xtream", source, action], true) if query.get("since").is_some_and(|s| s != "0") && self.provider.file(source, action).is_some()
-                && self.provider.deltas.as_ref().and_then(|d| d.since(source, action, query["since"].parse().unwrap_or(0))).is_some() => {
-                let (changed, _, now) = self.provider.deltas.as_ref().unwrap().since(source, action, query["since"].parse().unwrap_or(0)).unwrap();
-                eprintln!("served {action} changes to {}", request.remote_addr().map(|a| a.ip().to_string()).unwrap_or_default());
-                let _ = request.respond(Response::from_string(changed).with_header(header("Content-Type", "application/json; charset=utf-8"))
-                    .with_header(header("X-Core-Delta", "1")).with_header(header("X-Core-Now", &now.to_string()))
-                    .with_header(header("Access-Control-Allow-Origin", "*")));
+            (["xtream", source, action], true)
+                if query.get("since").is_some_and(|s| s != "0")
+                    && self.provider.file(source, action).is_some()
+                    && self
+                        .provider
+                        .deltas
+                        .as_ref()
+                        .and_then(|d| d.since(source, action, query["since"].parse().unwrap_or(0)))
+                        .is_some() =>
+            {
+                let (changed, _, now) = self
+                    .provider
+                    .deltas
+                    .as_ref()
+                    .unwrap()
+                    .since(source, action, query["since"].parse().unwrap_or(0))
+                    .unwrap();
+                eprintln!(
+                    "served {action} changes to {}",
+                    request
+                        .remote_addr()
+                        .map(|a| a.ip().to_string())
+                        .unwrap_or_default()
+                );
+                let _ = request.respond(
+                    Response::from_string(changed)
+                        .with_header(header("Content-Type", "application/json; charset=utf-8"))
+                        .with_header(header("X-Core-Delta", "1"))
+                        .with_header(header("X-Core-Now", &now.to_string()))
+                        .with_header(header("Access-Control-Allow-Origin", "*")),
+                );
                 return;
             }
-            (["xtream", source, action], true) => match self.provider.file(source, action).and_then(|p| std::fs::File::open(p).ok()) {
+            (["xtream", source, action], true) => match self
+                .provider
+                .file(source, action)
+                .and_then(|p| std::fs::File::open(p).ok())
+            {
                 Some(file) => {
-                    eprintln!("served {action} to {}", request.remote_addr().map(|a| a.ip().to_string()).unwrap_or_default());
-                    let kind = if *action == provider::GUIDE { "application/xml" } else { "application/json; charset=utf-8" };
-                    let mut reply = Response::from_file(file).with_header(header("Content-Type", kind));
+                    eprintln!(
+                        "served {action} to {}",
+                        request
+                            .remote_addr()
+                            .map(|a| a.ip().to_string())
+                            .unwrap_or_default()
+                    );
+                    let kind = if *action == provider::GUIDE {
+                        "application/xml"
+                    } else {
+                        "application/json; charset=utf-8"
+                    };
+                    let mut reply =
+                        Response::from_file(file).with_header(header("Content-Type", kind));
                     // The whole list: the time to ask for changes from next.
-                    if let Some(t) = self.provider.deltas.as_ref().and_then(|d| d.indexed(source, action)) { reply = reply.with_header(header("X-Core-Now", &t.to_string())); }
+                    if let Some(t) = self
+                        .provider
+                        .deltas
+                        .as_ref()
+                        .and_then(|d| d.indexed(source, action))
+                    {
+                        reply = reply.with_header(header("X-Core-Now", &t.to_string()));
+                    }
                     let _ = request.respond(reply);
                     return;
                 }
                 None => Response::from_string("not cached").with_status_code(404),
             },
             // The network's guide for a playlist (see guides.rs): gzip XMLTV.
-            (["guide", source], true) => match self.guides.file(source).and_then(|p| std::fs::File::open(p).ok()) {
-                Some(f) => { let _ = request.respond(Response::from_file(f).with_header(header("Content-Type", "application/gzip"))); return; }
-                None => json_response(json!({ "error": "no guide for this playlist yet" })).with_status_code(404),
+            (["guide", source], true) => match self
+                .guides
+                .file(source)
+                .and_then(|p| std::fs::File::open(p).ok())
+            {
+                Some(f) => {
+                    let _ = request.respond(
+                        Response::from_file(f)
+                            .with_header(header("Content-Type", "application/gzip")),
+                    );
+                    return;
+                }
+                None => json_response(json!({ "error": "no guide for this playlist yet" }))
+                    .with_status_code(404),
             },
             // TMDB matches for a playlist and every TMDB title, as the app's bulk chunks (one JSON object a line).
             (["catalogue", source, "tmdb"], true) if source.len() == 64 => {
                 let since: i64 = query.get("since").and_then(|s| s.parse().ok()).unwrap_or(0);
-                let path = base_dir().join("cache").join(format!("tmdb-{source}-{}.ndjson", std::process::id() as u64 * 1000 + rand_suffix()));
-                let mut out = std::io::BufWriter::new(match std::fs::File::create(&path) { Ok(f) => f, Err(e) => { eprintln!("export: {e}"); return; } });
-                self.matcher.export(source, since, |chunk| serde_json::to_writer(&mut out, chunk).is_ok() && std::io::Write::write_all(&mut out, b"\n").is_ok());
+                let path = base_dir().join("cache").join(format!(
+                    "tmdb-{source}-{}.ndjson",
+                    std::process::id() as u64 * 1000 + rand_suffix()
+                ));
+                let mut out = std::io::BufWriter::new(match std::fs::File::create(&path) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        eprintln!("export: {e}");
+                        return;
+                    }
+                });
+                self.matcher.export(source, since, |chunk| {
+                    serde_json::to_writer(&mut out, chunk).is_ok()
+                        && std::io::Write::write_all(&mut out, b"\n").is_ok()
+                });
                 drop(out);
-                eprintln!("served TMDB matches to {}", request.remote_addr().map(|a| a.ip().to_string()).unwrap_or_default());
+                eprintln!(
+                    "served TMDB matches to {}",
+                    request
+                        .remote_addr()
+                        .map(|a| a.ip().to_string())
+                        .unwrap_or_default()
+                );
                 let file = std::fs::File::open(&path);
                 // The open handle keeps the data readable; the name can go now (Windows: after the reply).
-                #[cfg(unix)] let _ = std::fs::remove_file(&path);
+                #[cfg(unix)]
+                let _ = std::fs::remove_file(&path);
                 match file {
-                    Ok(f) => { let _ = request.respond(Response::from_file(f).with_header(header("Content-Type", "application/x-ndjson"))); }
-                    Err(_) => { let _ = request.respond(Response::from_string("export failed").with_status_code(500)); }
+                    Ok(f) => {
+                        let _ = request.respond(
+                            Response::from_file(f)
+                                .with_header(header("Content-Type", "application/x-ndjson")),
+                        );
+                    }
+                    Err(_) => {
+                        let _ = request
+                            .respond(Response::from_string("export failed").with_status_code(500));
+                    }
                 }
-                #[cfg(not(unix))] let _ = std::fs::remove_file(&path);
+                #[cfg(not(unix))]
+                let _ = std::fs::remove_file(&path);
                 return;
             }
             // Title details (TMDB) and review scores (OMDb), fetched once with the account's keys and kept for every device.
             (["meta", "tmdb", ..], _) if authorised || local => {
-                let raw = request.url().split_once('?').map(|(_, q)| q.to_string()).unwrap_or_default();
-                let key = self.link.synced(|s| s.settings.get("tmdbKey").and_then(Value::as_str).unwrap_or("").trim().to_string());
-                match self.meta.tmdb(path.trim_start_matches('/').trim_start_matches("meta/tmdb/"), &raw, &key) {
-                    Some(body) => Response::from_data(body).with_header(header("Content-Type", "application/json")),
+                let raw = request
+                    .url()
+                    .split_once('?')
+                    .map(|(_, q)| q.to_string())
+                    .unwrap_or_default();
+                let key = self.link.synced(|s| {
+                    s.settings
+                        .get("tmdbKey")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_string()
+                });
+                match self.meta.tmdb(
+                    path.trim_start_matches('/')
+                        .trim_start_matches("meta/tmdb/"),
+                    &raw,
+                    &key,
+                ) {
+                    Some(body) => Response::from_data(body)
+                        .with_header(header("Content-Type", "application/json")),
                     None => Response::from_string("not available").with_status_code(404),
                 }
             }
             (["meta", "omdb"], _) if authorised || local => {
-                let key = self.link.synced(|s| s.settings.get("omdbKey").and_then(Value::as_str).unwrap_or("").trim().to_string());
+                let key = self.link.synced(|s| {
+                    s.settings
+                        .get("omdbKey")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_string()
+                });
                 match query.get("i").and_then(|i| self.meta.omdb(i, &key)) {
-                    Some(body) => Response::from_data(body).with_header(header("Content-Type", "application/json")),
+                    Some(body) => Response::from_data(body)
+                        .with_header(header("Content-Type", "application/json")),
                     None => Response::from_string("not available").with_status_code(404),
                 }
             }
             // A TMDB poster or backdrop, from core's cache (this PC's desktop app asks without the secret).
-            (["img", ..], _) if authorised || local => match self.images.get(path.trim_start_matches('/').trim_start_matches("img/")) {
-                Some((file, kind)) => match std::fs::File::open(file) {
-                    Ok(f) => {
-                        let _ = request.respond(Response::from_file(f).with_header(header("Content-Type", kind))
-                            .with_header(header("Cache-Control", "max-age=2592000")));
-                        return;
-                    }
-                    Err(_) => Response::from_string("not found").with_status_code(404),
-                },
-                None => Response::from_string("not found").with_status_code(404),
-            },
+            (["img", "jellyfin", id, kind], _) if authorised || local => {
+                self.api.jellyfin_image(self, request, id, kind);
+                return;
+            }
+            (["img", ..], _) if authorised || local => {
+                // Ahead-of-scroll lookahead marks itself speculative (?prio=speculative, or the
+                // legacy ?ahead=1) so disk retention keeps on-screen artwork ahead of it; an
+                // unmarked request keeps the historical foreground meaning.
+                let speculative = matches!(
+                    query
+                        .get("prio")
+                        .or_else(|| query.get("priority"))
+                        .map(String::as_str),
+                    Some("speculative" | "spec" | "ahead" | "low" | "background")
+                ) || query.get("ahead").map(String::as_str) == Some("1");
+                let priority = if speculative {
+                    images::Priority::Speculative
+                } else {
+                    images::Priority::Foreground
+                };
+                match self.images.get_with_priority(
+                    path.trim_start_matches('/').trim_start_matches("img/"),
+                    priority,
+                ) {
+                    Some((file, kind)) => match std::fs::File::open(file) {
+                        Ok(f) => {
+                            let _ = request.respond(
+                                Response::from_file(f)
+                                    .with_header(header("Content-Type", kind))
+                                    .with_header(header("Cache-Control", "max-age=2592000")),
+                            );
+                            return;
+                        }
+                        Err(_) => Response::from_string("not found").with_status_code(404),
+                    },
+                    None => Response::from_string("not found").with_status_code(404),
+                }
+            }
             // A helper doesn't stream: no torrent search, play or Stremio add-on.
             // The tray's actions on this machine (its menu): the same as the control panel's commands.
-            (["action", "refresh-lists"], true) => { self.provider.refresh_now(); self.status_now.store(true, std::sync::atomic::Ordering::SeqCst); json_response(json!({ "ok": true, "message": "refreshing every list now" })) }
-            (["action", "restart", name], true) => match services::Kind::from_name(name).ok_or_else(|| "unknown service".to_string()).and_then(|k| self.services.restart(k)) {
+            (["action", "refresh-lists"], true) => {
+                self.provider.refresh_now();
+                self.status_now
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                json_response(json!({ "ok": true, "message": "refreshing every list now" }))
+            }
+            (["action", "restart", name], true) => match services::Kind::from_name(name)
+                .ok_or_else(|| "unknown service".to_string())
+                .and_then(|k| self.services.restart(k))
+            {
                 Ok(m) => json_response(json!({ "ok": true, "message": m })),
                 Err(e) => json_response(json!({ "ok": false, "message": e })),
             },
@@ -666,10 +1702,17 @@ impl Core {
             (["library"], true) => match &self.library {
                 Some(l) if *request.method() == tiny_http::Method::Post => {
                     let mut body = String::new();
-                    let _ = std::io::Read::read_to_string(&mut std::io::Read::take(request.as_reader(), 64 * 1024), &mut body);
-                    match serde_json::from_str::<Value>(&body).map_err(|e| e.to_string()).and_then(|b| l.add(&b)) {
+                    let _ = std::io::Read::read_to_string(
+                        &mut std::io::Read::take(request.as_reader(), 64 * 1024),
+                        &mut body,
+                    );
+                    match serde_json::from_str::<Value>(&body)
+                        .map_err(|e| e.to_string())
+                        .and_then(|b| l.add(&b))
+                    {
                         Ok(id) => json_response(json!({ "ok": true, "id": id })),
-                        Err(e) => json_response(json!({ "ok": false, "message": e })).with_status_code(400),
+                        Err(e) => json_response(json!({ "ok": false, "message": e }))
+                            .with_status_code(400),
                     }
                 }
                 Some(l) => json_response(l.list()),
@@ -679,16 +1722,26 @@ impl Core {
                 Some(l) if l.remove(id) => json_response(json!({ "ok": true })),
                 _ => Response::from_string("not found").with_status_code(404),
             },
-            (["library", id, _name], true) => match self.library.as_ref().and_then(|l| l.file(id)) {
-                Some((file, _)) => { library::serve(request, &file); return; }
-                None => Response::from_string("not found").with_status_code(404),
-            },
+            (["library", id, _name], true) => {
+                match self.library.as_ref().and_then(|l| l.file(id)) {
+                    Some((file, _)) => {
+                        library::serve(request, &file);
+                        return;
+                    }
+                    None => Response::from_string("not found").with_status_code(404),
+                }
+            }
             // Your own media, for devices: every file with its match, and each file (with seeking).
             (["manifest.json"], true) => json_response(self.search.manifest()),
             (["stream", kind, id], true) => json_response(self.search.streams(kind, id, &base)),
             (["play", _], true) => match self.search.play(&query, &host) {
-                Ok(target) => Response::from_string("").with_status_code(302).with_header(header("Location", &target)),
-                Err((code, message)) => { eprintln!("play: {message}"); Response::from_string(message).with_status_code(code) }
+                Ok(target) => Response::from_string("")
+                    .with_status_code(302)
+                    .with_header(header("Location", &target)),
+                Err((code, message)) => {
+                    eprintln!("play: {message}");
+                    Response::from_string(message).with_status_code(code)
+                }
             },
             _ => Response::from_string("not found").with_status_code(404),
         };
@@ -696,29 +1749,62 @@ impl Core {
     }
 
     /// Whether core is up, signed in, and can reach Prowlarr and TorrServer. Details only with the secret.
+    /// `account_message` (only while waiting/standalone, see Status::message) explains why there is
+    /// no sign-in code yet, so a TV needn't spin on "getting a code…"; it carries no secrets, so it
+    /// is in the minimal reply too (the embedded client asks without the secret).
     fn health(&self, authorised: bool) -> Value {
-        let account = match self.link.status() {
+        let status = self.link.status();
+        let account = match &status {
             Status::SignedIn { .. } => "signed_in",
             Status::Pairing { .. } | Status::Waiting(_) => "signing_in",
             Status::Standalone => "standalone",
         };
-        if !authorised { return json!({ "name": "jaskTV Server", "core": true, "version": env!("CARGO_PKG_VERSION"), "account": account }); }
+        let account_message = status.message();
+        if !authorised {
+            let mut h = json!({ "name": "jaskTV Server", "core": true, "version": env!("CARGO_PKG_VERSION"), "account": account });
+            if let Some(m) = account_message {
+                h["account_message"] = json!(m);
+            }
+            return h;
+        }
         let (prowlarr, torrserver) = self.search.health();
-        let (playlists, tmdb_key) = self.link.synced(|s| (s.playlists.len(),
-            s.settings.get("tmdbKey").and_then(Value::as_str).is_some_and(|k| !k.is_empty())));
-        json!({ "name": "jaskTV Server", "core": true, "version": env!("CARGO_PKG_VERSION"), "account": account,
+        let (playlists, tmdb_key) = self.link.synced(|s| {
+            (
+                s.playlists.len(),
+                s.settings
+                    .get("tmdbKey")
+                    .and_then(Value::as_str)
+                    .is_some_and(|k| !k.is_empty()),
+            )
+        });
+        let mut h = json!({ "name": "jaskTV Server", "core": true, "version": env!("CARGO_PKG_VERSION"), "account": account,
             "synced": { "playlists": playlists, "tmdbKey": tmdb_key }, "provider": self.provider.status(),
-            "prowlarr": prowlarr, "torrserver": torrserver, "matching": self.matcher.status(), "shared": self.shared.status(), "services": self.services.status(), "lan_linked": self.lan.linked(), "capabilities": link::capabilities("full"), "role": "full" })
+            "prowlarr": prowlarr, "torrserver": torrserver, "matching": self.matcher.status(), "shared": self.shared.status(), "services": self.services.status(), "lan_linked": self.lan.linked(), "capabilities": link::capabilities("full"), "role": "full" });
+        if let Some(m) = account_message {
+            h["account_message"] = json!(m);
+        }
+        h
     }
 
     fn tmdb_key(&self) -> String {
-        self.link.synced(|s| s.settings.get("tmdbKey").and_then(Value::as_str).unwrap_or("").trim().to_string())
+        self.link.synced(|s| {
+            s.settings
+                .get("tmdbKey")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string()
+        })
     }
 
     fn scan_media(&self) {
         let Some(m) = &self.media else { return };
         let key = self.tmdb_key();
-        m.scan(&|path: &str, q: &str| self.meta.tmdb(path, q, &key).and_then(|b| serde_json::from_slice(&b).ok()));
+        m.scan(&|path: &str, q: &str| {
+            self.meta
+                .tmdb(path, q, &key)
+                .and_then(|b| serde_json::from_slice(&b).ok())
+        });
         self.api.warm_library();
     }
 
@@ -726,42 +1812,117 @@ impl Core {
     fn admin_action(&self, what: &[&str], form: &HashMap<String, String>) -> String {
         let get = |k: &str| form.get(k).map(String::as_str).unwrap_or("");
         match what {
-            ["pair-code"] => { let (code, _) = self.link.pair_begin(); return format!("Pairing code {code} — enter it on the client within 5 minutes"); }
-            ["devices", "revoke", id] => return if self.link.revoke_paired(id) { "Device revoked. Other paired devices must re-pair (the mesh key rotated).".into() } else { "No such paired device".into() },
+            ["pair-code"] => {
+                let (code, _) = self.link.pair_begin();
+                return format!("Pairing code {code} — enter it on the client within 5 minutes");
+            }
+            ["devices", "revoke", id] => {
+                return if self.link.revoke_paired(id) {
+                    "Device revoked. Other paired devices must re-pair (the mesh key rotated)."
+                        .into()
+                } else {
+                    "No such paired device".into()
+                }
+            }
             _ => {}
         }
-        let Some(m) = &self.media else { return "This server has no library".into() };
+        let Some(m) = &self.media else {
+            return "This server has no library".into();
+        };
         match what {
             ["folder"] => match m.add_folder(get("path"), get("kind")) {
-                Ok(()) => { self.spawn_scan(); format!("Added {}; scanning", get("path")) }
+                Ok(()) => {
+                    self.spawn_scan();
+                    format!("Added {}; scanning", get("path"))
+                }
                 Err(e) => e,
             },
-            ["folder", "remove"] => { m.remove_folder(get("path")); format!("Removed {} (its files are untouched)", get("path")) }
-            ["scan"] => { self.spawn_scan(); "Scanning".into() }
-            ["match"] => match get("tmdb").trim().split(['?', '#']).next().unwrap_or("").trim_start_matches("https://www.themoviedb.org/").split(['/', '-']).filter(|p| !p.is_empty()).collect::<Vec<_>>().as_slice() {
+            ["folder", "remove"] => {
+                m.remove_folder(get("path"));
+                format!("Removed {} (its files are untouched)", get("path"))
+            }
+            ["scan"] => {
+                self.spawn_scan();
+                "Scanning".into()
+            }
+            ["match"] => match get("tmdb")
+                .trim()
+                .split(['?', '#'])
+                .next()
+                .unwrap_or("")
+                .trim_start_matches("https://www.themoviedb.org/")
+                .split(['/', '-'])
+                .filter(|p| !p.is_empty())
+                .collect::<Vec<_>>()
+                .as_slice()
+            {
                 // A TMDB id, or a TMDB address ("movie/603-the-matrix", "tv/1396").
-                [kind @ ("movie" | "tv"), id, ..] => id.parse().map_err(|_| "That isn't a TMDB id".to_string())
-                    .and_then(|id| m.set_match(get("id"), kind, id, &|p, q| self.meta.tmdb(p, q, &self.tmdb_key()).and_then(|b| serde_json::from_slice(&b).ok())))
+                [kind @ ("movie" | "tv"), id, ..] => id
+                    .parse()
+                    .map_err(|_| "That isn't a TMDB id".to_string())
+                    .and_then(|id| {
+                        m.set_match(get("id"), kind, id, &|p, q| {
+                            self.meta
+                                .tmdb(p, q, &self.tmdb_key())
+                                .and_then(|b| serde_json::from_slice(&b).ok())
+                        })
+                    })
                     .unwrap_or_else(|e| e),
-                [id] => id.parse().map_err(|_| "That isn't a TMDB id".to_string())
-                    .and_then(|id| m.set_match(get("id"), if get("kind") == "episode" { "tv" } else { "movie" }, id, &|p, q| self.meta.tmdb(p, q, &self.tmdb_key()).and_then(|b| serde_json::from_slice(&b).ok())))
+                [id] => id
+                    .parse()
+                    .map_err(|_| "That isn't a TMDB id".to_string())
+                    .and_then(|id| {
+                        m.set_match(
+                            get("id"),
+                            if get("kind") == "episode" {
+                                "tv"
+                            } else {
+                                "movie"
+                            },
+                            id,
+                            &|p, q| {
+                                self.meta
+                                    .tmdb(p, q, &self.tmdb_key())
+                                    .and_then(|b| serde_json::from_slice(&b).ok())
+                            },
+                        )
+                    })
                     .unwrap_or_else(|e| e),
                 _ => "Paste a TMDB id or its address".into(),
             },
-            ["restart", name] => match services::Kind::from_name(name).ok_or_else(|| "unknown service".to_string()).and_then(|k| self.services.restart(k)) { Ok(m) | Err(m) => m },
+            ["restart", name] => match services::Kind::from_name(name)
+                .ok_or_else(|| "unknown service".to_string())
+                .and_then(|k| self.services.restart(k))
+            {
+                Ok(m) | Err(m) => m,
+            },
             ["trackers"] => self.services.add_starter_trackers().unwrap_or_else(|e| e),
-            ["refresh-lists"] => { self.provider.refresh_now(); "Refreshing every playlist now".into() }
-            ["download", "remove"] => match &self.library { Some(l) if l.remove(get("id")) => "Removed".into(), _ => "Not found".into() },
-            ["unmatch"] => { m.unmatch(get("id")); "Cleared; the next scan matches it again".into() }
+            ["refresh-lists"] => {
+                self.provider.refresh_now();
+                "Refreshing every playlist now".into()
+            }
+            ["download", "remove"] => match &self.library {
+                Some(l) if l.remove(get("id")) => "Removed".into(),
+                _ => "Not found".into(),
+            },
+            ["unmatch"] => {
+                m.unmatch(get("id"));
+                "Cleared; the next scan matches it again".into()
+            }
             _ => "Unknown action".into(),
         }
     }
 
     fn spawn_scan(&self) {
-        let (Some(m), key) = (self.media.clone(), self.tmdb_key()) else { return };
+        let (Some(m), key) = (self.media.clone(), self.tmdb_key()) else {
+            return;
+        };
         let (api, meta) = (self.api.clone(), self.meta.clone());
         std::thread::spawn(move || {
-            m.scan(&|p: &str, q: &str| meta.tmdb(p, q, &key).and_then(|b| serde_json::from_slice(&b).ok()));
+            m.scan(&|p: &str, q: &str| {
+                meta.tmdb(p, q, &key)
+                    .and_then(|b| serde_json::from_slice(&b).ok())
+            });
             api.warm_library();
         });
     }
@@ -773,19 +1934,52 @@ impl Core {
     /// details with its files and a TMDB search to identify it; folders and scanning above. Drawn in the browser
     /// from admin/library.json.
     fn admin_page(&self) -> String {
-        let warn = if self.tmdb_key().is_empty() { "<p class=warn>No TMDB key yet: set one in jaskTV on any device (Settings → TMDB); it syncs here.</p>" } else { "" };
+        let warn = if self.tmdb_key().is_empty() {
+            "<p class=warn>No TMDB key yet: set one in jaskTV on any device (Settings → TMDB); it syncs here.</p>"
+        } else {
+            ""
+        };
         format!("{warn}{}", include_str!("library_page.html"))
     }
 
     /// The server's pages share one frame and the account dashboard's look (same colours, cards, type): a header with
     /// the pages, and a note from the last action.
     fn shell(&self, page: &str, note: &str, body: &str) -> String {
-        let nav: String = [("overview", "Overview", ""), ("library", "Library", "/library"), ("downloads", "Downloads", "/downloads"), ("services", "Services", "/services"), ("devices", "Devices", "/devices")]
-            .iter().map(|(k, label, href)| format!("<a href=\"admin{href}\"{}>{label}</a>", if *k == page { " aria-current=page" } else { "" })).collect();
-        let mut note = if note.is_empty() { String::new() } else { format!("<div class=notice>{}</div>", escape(note)) };
-        if note.contains("Updating to") { note += "<script>setTimeout(()=>location.replace('admin'),10000)</script>"; }
-        let who = match self.link.status() { Status::SignedIn { email } => escape(&email), _ => String::new() };
-        let account = if self.account_panel.is_empty() { String::new() } else { format!("<a class=ghostlink href=\"{}\" target=_blank>Account dashboard ↗</a>", escape(&self.account_panel)) };
+        let nav: String = [
+            ("overview", "Overview", ""),
+            ("library", "Library", "/library"),
+            ("downloads", "Downloads", "/downloads"),
+            ("services", "Services", "/services"),
+            ("devices", "Devices", "/devices"),
+        ]
+        .iter()
+        .map(|(k, label, href)| {
+            format!(
+                "<a href=\"admin{href}\"{}>{label}</a>",
+                if *k == page { " aria-current=page" } else { "" }
+            )
+        })
+        .collect();
+        let mut note = if note.is_empty() {
+            String::new()
+        } else {
+            format!("<div class=notice>{}</div>", escape(note))
+        };
+        if note.contains("Updating to") {
+            note += "<script>setTimeout(()=>location.replace('admin'),10000)</script>";
+        }
+        let who = match self.link.status() {
+            Status::SignedIn { email } => escape(&email),
+            _ => String::new(),
+        };
+        let account = if self.account_panel.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "<a class=ghostlink href=\"{}\" target=_blank>Account dashboard ↗</a>",
+                escape(&self.account_panel)
+            )
+        };
         format!("<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>jaskTV server</title><base href=\"{}\">\
             <style>{}</style><header><h1>jaskTV server</h1><nav>{nav}</nav><div class=who>{who}{account}</div></header><main>{note}{body}</main>",
             if page == "overview" { "./" } else { "../" }, STYLE)
@@ -797,64 +1991,186 @@ impl Core {
     fn overview_page(&self) -> String {
         let h = self.health(true);
         let e = |t: &str| escape(t);
-        let num = |n: i64| { let s = n.to_string(); let mut o = String::new(); for (i, c) in s.chars().enumerate() { if i > 0 && (s.len() - i) % 3 == 0 { o.push(','); } o.push(c); } o };
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
-        let ago = |at: i64| { if at <= 0 { return "never".to_string(); } let m = (now - at) / 60_000; match m { 0 => "just now".into(), 1..=59 => format!("{m} min ago"), 60..=2879 => format!("{} h ago", m / 60), _ => format!("{} d ago", m / 1440) } };
+        let num = |n: i64| {
+            let s = n.to_string();
+            let mut o = String::new();
+            for (i, c) in s.chars().enumerate() {
+                if i > 0 && (s.len() - i) % 3 == 0 {
+                    o.push(',');
+                }
+                o.push(c);
+            }
+            o
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let ago = |at: i64| {
+            if at <= 0 {
+                return "never".to_string();
+            }
+            let m = (now - at) / 60_000;
+            match m {
+                0 => "just now".into(),
+                1..=59 => format!("{m} min ago"),
+                60..=2879 => format!("{} h ago", m / 60),
+                _ => format!("{} d ago", m / 1440),
+            }
+        };
         let mut out = String::new();
         if matches!(self.link.status(), Status::Pairing { .. }) {
             let page = self.setup_page();
-            if let Some(i) = page.find("<h2>") { out += &format!("<div class=card style=margin-top:14px>{}</div>", &page[i..]); }
+            if let Some(i) = page.find("<h2>") {
+                out += &format!("<div class=card style=margin-top:14px>{}</div>", &page[i..]);
+            }
         }
-        let btn = |action: &str, label: &str| format!("<form method=post action=admin/{action}><button class=ghost>{label}</button></form>");
+        let btn = |action: &str, label: &str| {
+            format!("<form method=post action=admin/{action}><button class=ghost>{label}</button></form>")
+        };
 
         // This server.
         let names = self.provider.names();
-        let list_name = |a: &str| match a { "get_vod_streams" => Some("Movies"), "get_series" => Some("TV shows"), "get_live_streams" => Some("Live channels"), "xmltv" => Some("Guide"), _ => None };
+        let list_name = |a: &str| match a {
+            "get_vod_streams" => Some("Movies"),
+            "get_series" => Some("TV shows"),
+            "get_live_streams" => Some("Live channels"),
+            "xmltv" => Some("Guide"),
+            _ => None,
+        };
         let mut lists = String::new();
         if let Some(o) = h["provider"].as_object() {
             for (k, v) in o {
-                let Some((src, action)) = k.split_once('/') else { continue };
-                let Some(label) = list_name(action) else { continue };
-                let size = if action == "xmltv" { format!("{:.1} MB", v["bytes"].as_u64().unwrap_or(0) as f64 / 1e6) } else { num(v["items"].as_i64().unwrap_or(0)) };
+                let Some((src, action)) = k.split_once('/') else {
+                    continue;
+                };
+                let Some(label) = list_name(action) else {
+                    continue;
+                };
+                let size = if action == "xmltv" {
+                    format!("{:.1} MB", v["bytes"].as_u64().unwrap_or(0) as f64 / 1e6)
+                } else {
+                    num(v["items"].as_i64().unwrap_or(0))
+                };
                 lists += &format!("<tr><td>{} · {label}</td><td class=n>{size}</td><td class=\"n muted\">{}</td></tr>", e(names.get(src).map(String::as_str).unwrap_or("Playlist")), ago(v["fetched_at"].as_i64().unwrap_or(0)));
-                if let Some(err) = v["last_error"].as_str() { lists += &format!("<tr><td colspan=3 class=err>{}</td></tr>", e(err)); }
+                if let Some(err) = v["last_error"].as_str() {
+                    lists += &format!("<tr><td colspan=3 class=err>{}</td></tr>", e(err));
+                }
             }
         }
         let m = &h["matching"];
         use jasktv_engine::matching::{CheckProgress, MatchResults};
         let builder = h["shared"]["builder"]["name"].as_str().map(|n| format!("<div class=sub style=margin-top:8px>{} builds the account's TMDB match table; every other server and device copies it.</div>", e(n))).unwrap_or_default();
-        let svc = |name: &str, k: &str, detail: String| { let v = &h["services"][k]; format!("<div class=row><span><span class=\"dot {}\"></span>&nbsp; {name} <span class=muted>{}</span></span><span class=v>{detail}</span></div>", if v["running"] == true { "ok" } else { "bad" }, e(v["version"].as_str().unwrap_or(""))) };
-        let sites: Vec<String> = self.services.prowlarr_indexers().iter().filter(|i| i["enabled"] != false).filter_map(|i| i["name"].as_str().map(String::from)).collect();
-        let addrs: String = link::lan_addresses().iter().map(|a| format!("<span class=chip>{}</span>", e(a))).collect();
+        let svc = |name: &str, k: &str, detail: String| {
+            let v = &h["services"][k];
+            format!("<div class=row><span><span class=\"dot {}\"></span>&nbsp; {name} <span class=muted>{}</span></span><span class=v>{detail}</span></div>", if v["running"] == true { "ok" } else { "bad" }, e(v["version"].as_str().unwrap_or("")))
+        };
+        let sites: Vec<String> = self
+            .services
+            .prowlarr_indexers()
+            .iter()
+            .filter(|i| i["enabled"] != false)
+            .filter_map(|i| i["name"].as_str().map(String::from))
+            .collect();
+        let addrs: String = link::lan_addresses()
+            .iter()
+            .map(|a| format!("<span class=chip>{}</span>", e(a)))
+            .collect();
         // At a glance: small tiles, one line each.
         let (who, who_dot) = match self.link.status() {
-            Status::SignedIn { email } => (e(&email), "ok"), Status::Pairing { .. } => ("Not signed in".into(), "warn"),
-            Status::Waiting(m) => (e(&m), "warn"), Status::Standalone => ("No account".into(), ""),
+            Status::SignedIn { email } => (e(&email), "ok"),
+            Status::Pairing { .. } => ("Not signed in".into(), "warn"),
+            Status::Waiting(m) => (e(&m), "warn"),
+            Status::Standalone => ("No account".into(), ""),
         };
         let media = self.media.as_ref().map(|m| m.status()).unwrap_or_default();
         let downloads = self.library.as_ref().map(|l| l.list()).unwrap_or_default();
         let items = downloads["items"].as_array().cloned().unwrap_or_default();
-        let (kept, queue) = (items.iter().filter(|i| i["state"] == "done").count(), items.iter().filter(|i| i["state"] != "done").count());
+        let (kept, queue) = (
+            items.iter().filter(|i| i["state"] == "done").count(),
+            items.iter().filter(|i| i["state"] != "done").count(),
+        );
         let devices = self.lan.linked();
-        let tile = |label: &str, value: String, href: &str| format!("<a class=tile href=\"{href}\"><span>{label}</span><b>{value}</b></a>");
+        let tile = |label: &str, value: String, href: &str| {
+            format!("<a class=tile href=\"{href}\"><span>{label}</span><b>{value}</b></a>")
+        };
         out += "<div class=strip>";
-        out += &tile("jaskTV account", format!("<span class=\"dot {who_dot}\"></span> {who}"), &self.account_panel);
-        out += &tile("Library", format!("{} files · {} identified", num(media["files"].as_i64().unwrap_or(0)), num(media["matched"].as_i64().unwrap_or(0))), "admin/library");
-        out += &tile("Kept for devices", format!("{kept} saved{}", if queue > 0 { format!(" · {queue} downloading") } else { String::new() }), "admin/downloads");
-        out += &tile("Devices connected", if devices.is_empty() { "None right now".into() } else { e(&devices.join(", ")) }, "#");
-        out += &tile("Free space", downloads["free"].as_u64().map(|f| format!("{:.0} GB", f as f64 / 1e9)).unwrap_or("—".into()), "admin/downloads");
+        out += &tile(
+            "jaskTV account",
+            format!("<span class=\"dot {who_dot}\"></span> {who}"),
+            &self.account_panel,
+        );
+        out += &tile(
+            "Library",
+            format!(
+                "{} files · {} identified",
+                num(media["files"].as_i64().unwrap_or(0)),
+                num(media["matched"].as_i64().unwrap_or(0))
+            ),
+            "admin/library",
+        );
+        out += &tile(
+            "Kept for devices",
+            format!(
+                "{kept} saved{}",
+                if queue > 0 {
+                    format!(" · {queue} downloading")
+                } else {
+                    String::new()
+                }
+            ),
+            "admin/downloads",
+        );
+        out += &tile(
+            "Devices connected",
+            if devices.is_empty() {
+                "None right now".into()
+            } else {
+                e(&devices.join(", "))
+            },
+            "#",
+        );
+        out += &tile(
+            "Free space",
+            downloads["free"]
+                .as_u64()
+                .map(|f| format!("{:.0} GB", f as f64 / 1e9))
+                .unwrap_or("—".into()),
+            "admin/downloads",
+        );
         out += "</div>";
 
         // The server's own work: lists and matching on the left, services on the right.
         out += &format!("<div class=card style=margin-top:14px><h3><span class=\"dot ok\"></span>{} <span class=sub style=font-weight:400>v{} · {}</span></h3><div class=chips>{addrs}</div><div class=cols><div>",
             e(&link::device_name()), env!("CARGO_PKG_VERSION"), if update::staged_version().is_some() { "<form method=post action=admin/update style=display:inline><button class=ghost>Update ready · install</button></form>" } else { "up to date" });
-        out += &if lists.is_empty() { "<div class=sub style=margin-top:12px>No provider lists yet: add a playlist on a device.</div>".to_string() } else { format!("<table><tr><th>Lists it keeps for devices</th><th class=n>Items</th><th class=n>Fetched</th></tr>{lists}</table>") };
+        out += &format!("<div class=row><span>Access secret <span class=muted>(manual connection only — pairing by code needs none)</span></span><span class=v><code>{}</code></span></div>", e(&self.link.access_secret()));
+        out += &if lists.is_empty() {
+            "<div class=sub style=margin-top:12px>No provider lists yet: add a playlist on a device.</div>".to_string()
+        } else {
+            format!("<table><tr><th>Lists it keeps for devices</th><th class=n>Items</th><th class=n>Fetched</th></tr>{lists}</table>")
+        };
         for (label, part, scan, checked_key, matched_key) in [
-            ("Film", "films", "film_scan", "films_checked", "films_matched"),
-            ("TV show", "shows", "show_scan", "shows_checked", "shows_matched"),
+            (
+                "Film",
+                "films",
+                "film_scan",
+                "films_checked",
+                "films_matched",
+            ),
+            (
+                "TV show",
+                "shows",
+                "show_scan",
+                "shows_checked",
+                "shows_matched",
+            ),
         ] {
-            let progress: CheckProgress = serde_json::from_value(m[part].clone()).unwrap_or_default();
-            let results = MatchResults { checked: m[checked_key].as_u64().unwrap_or(0), matched: m[matched_key].as_u64().unwrap_or(0) };
+            let progress: CheckProgress =
+                serde_json::from_value(m[part].clone()).unwrap_or_default();
+            let results = MatchResults {
+                checked: m[checked_key].as_u64().unwrap_or(0),
+                matched: m[matched_key].as_u64().unwrap_or(0),
+            };
             if progress.active {
                 out += &format!("<div class=row style=margin-top:6px><span>Checking new or changed {part}</span><span class=v>{} of {}</span></div><div class=bar><i style=width:{}%></i></div>", num(progress.checked() as i64), num(progress.total as i64), progress.percent());
             } else {
@@ -864,7 +2180,9 @@ impl Core {
                     Some("waiting") => format!("{label} matching waiting to retry"),
                     _ => String::new(),
                 };
-                if !status.is_empty() { out += &format!("<div class=row style=margin-top:6px>{status}</div>"); }
+                if !status.is_empty() {
+                    out += &format!("<div class=row style=margin-top:6px>{status}</div>");
+                }
             }
             if results.checked > 0 {
                 out += &format!("<div class=row><span>{label} match rate</span><span class=v>{}% · {} of {} checked</span></div><div class=sub>{} without a match</div>", results.match_rate(), num(results.matched as i64), num(results.checked as i64), num(results.without_match() as i64));
@@ -872,8 +2190,24 @@ impl Core {
         }
         out += &builder;
         out += "</div><div>";
-        out += &svc("Prowlarr", "prowlarr", if sites.is_empty() { "no torrent sites".into() } else { e(&sites.join(", ")) });
-        out += &svc("TorrServer", "torrserver", if h["services"]["torrserver"]["running"] == true { "streaming torrents".into() } else { "stopped".into() });
+        out += &svc(
+            "Prowlarr",
+            "prowlarr",
+            if sites.is_empty() {
+                "no torrent sites".into()
+            } else {
+                e(&sites.join(", "))
+            },
+        );
+        out += &svc(
+            "TorrServer",
+            "torrserver",
+            if h["services"]["torrserver"]["running"] == true {
+                "streaming torrents".into()
+            } else {
+                "stopped".into()
+            },
+        );
         out += &format!("<div class=row><span><span class=\"dot ok\"></span>&nbsp; Library scan</span><span class=v>{} folders · every 30 min</span></div>", media["folders"].as_array().map(|a| a.len()).unwrap_or(0));
         let n = |k: &str| media[k].as_i64().unwrap_or(0);
         out += &format!("<div class=row><span><span class=\"dot {}\"></span>&nbsp; Skip intro &amp; credits</span><span class=v>{}</span></div>",
@@ -881,14 +2215,35 @@ impl Core {
             if media["skips_tools"] != true { "needs ffmpeg on this PC".to_string() }
             else if n("skips_checked") < n("files") { format!("looking: {} of {} files", num(n("skips_checked")), num(n("files"))) }
             else { format!("{} intros · {} credits", num(n("intros")), num(n("credits"))) });
-        out += &format!("<div class=actions>{}{}{}{}{}</div>", btn("refresh-lists", "Refresh lists"), btn("scan", "Scan library"), btn("restart/prowlarr", "Restart Prowlarr"), btn("restart/torrserver", "Restart TorrServer"), btn("trackers", "Add missing trackers"));
+        out += &format!(
+            "<div class=actions>{}{}{}{}{}</div>",
+            btn("refresh-lists", "Refresh lists"),
+            btn("scan", "Scan library"),
+            btn("restart/prowlarr", "Restart Prowlarr"),
+            btn("restart/torrserver", "Restart TorrServer"),
+            btn("trackers", "Add missing trackers")
+        );
         out += "</div></div></div>";
 
         // Caches: one line.
-        let size = |p: std::path::PathBuf| { fn walk(p: &std::path::Path, n: &mut u64, depth: u8) {
-            if depth > 6 { return; } let Ok(rd) = std::fs::read_dir(p) else { return };
-            for e in rd.flatten() { match e.metadata() { Ok(m) if m.is_dir() => walk(&e.path(), n, depth + 1), Ok(m) => *n += m.len(), _ => {} } } }
-            let mut n = 0; walk(&p, &mut n, 0); format!("{:.1} GB", n as f64 / 1e9) };
+        let size = |p: std::path::PathBuf| {
+            fn walk(p: &std::path::Path, n: &mut u64, depth: u8) {
+                if depth > 6 {
+                    return;
+                }
+                let Ok(rd) = std::fs::read_dir(p) else { return };
+                for e in rd.flatten() {
+                    match e.metadata() {
+                        Ok(m) if m.is_dir() => walk(&e.path(), n, depth + 1),
+                        Ok(m) => *n += m.len(),
+                        _ => {}
+                    }
+                }
+            }
+            let mut n = 0;
+            walk(&p, &mut n, 0);
+            format!("{:.1} GB", n as f64 / 1e9)
+        };
         out += &format!("<div class=chips style=margin:12px\\ 4px><span class=muted style=font-size:12px>Caches</span><span class=chip>Posters {}</span><span class=chip>Title details {}</span><span class=chip>Provider lists {}</span><span class=chip>Torrents {}</span></div>",
             size(base_dir().join("cache").join("images")), size(base_dir().join("cache").join("meta")), size(base_dir().join("cache").join("provider")), size(base_dir().join("services").join("torrserver")));
         out += &settings_section(&self.link.synced(|s| s.settings.clone()));
@@ -899,48 +2254,95 @@ impl Core {
     /// Revoking rotates the mesh key, so every other paired device must pair again.
     fn devices_page(&self) -> String {
         let mut out = String::new();
-        out += "<div class=card><h3>Pair a device (no account needed)</h3><div class=sub>Show this code, then enter it on the client (Settings → Your server → Pair with code). It expires in 5 minutes and works once. Paired devices can use this server and mesh with it over the LAN or your tailnet.</div><form method=post action=pair-code class=actions><input type=hidden name=back value=devices><button>Show a pairing code</button></form></div>";
+        out += "<div class=card><h3>Pair a device (no account needed)</h3><div class=sub>Show this code, then enter it on the client (Settings → Your server → Pair with code). It expires in 5 minutes and works once. Paired devices can use this server and mesh with it over the LAN or your tailnet. A client that finds this server on the network can also ask it to show a code below.</div>";
+        if let Some((code, _)) = self.link.pairing_current() {
+            let base = if let Some(p) = self.listen.rsplit(':').next() {
+                format!("http://{}:{p}", lan_ip())
+            } else {
+                self.listen.clone()
+            };
+            let payload = format!("jasktv://pair?server={base}&code={code}");
+            if let Ok(qr) = qrcode::QrCode::new(payload.as_bytes()) {
+                let svg = qr
+                    .render::<qrcode::render::svg::Color>()
+                    .quiet_zone(true)
+                    .min_dimensions(180, 180)
+                    .build();
+                out += &format!("<div style=\"background:#fff;padding:10px;border-radius:12px;width:200px;margin:10px 0\">{svg}</div>");
+            }
+            out += &format!("<div class=big>{code}</div><div class=sub>A device asked for this code — scan it with the other device's app, or read it to them / type it there.</div>");
+        }
+        out += "<form method=post action=pair-code class=actions><input type=hidden name=back value=devices><button>Show a pairing code</button></form></div>";
         let ago = |at: i64| {
-            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
             let m = (now - at) / 60_000;
-            match m { 0 => "just now".to_string(), 1..=59 => format!("{m} min ago"), 60..=2879 => format!("{} h ago", m / 60), _ => format!("{} d ago", m / 1440) }
+            match m {
+                0 => "just now".to_string(),
+                1..=59 => format!("{m} min ago"),
+                60..=2879 => format!("{} h ago", m / 60),
+                _ => format!("{} d ago", m / 1440),
+            }
         };
         let clients = self.link.paired_clients();
         let mut rows = String::new();
         for (id, name, kind, created) in &clients {
             rows += &format!("<tr><td>{}</td><td>{}</td><td>{}</td><td class=n><form method=post action=devices/revoke/{}><input type=hidden name=back value=devices><button class=\"ghost danger\">Revoke</button></form></td></tr>", escape(name), escape(kind), ago(*created), id);
         }
-        out += &format!("<h2>Paired devices</h2><div class=card>{}</div>", if clients.is_empty() {
-            "<div class=sub>No devices paired yet. The access secret (`jasktv-core secret`) still works as the old way in.</div>".into()
-        } else {
-            format!("<table><tr><th>Device</th><th>Kind</th><th>Paired</th><th></th></tr>{rows}</table>")
-        });
+        out += &format!(
+            "<h2>Paired devices</h2><div class=card>{}</div>",
+            if clients.is_empty() {
+                "<div class=sub>No devices paired yet. The access secret (`jasktv-core secret`) still works as the old way in.</div>".into()
+            } else {
+                format!("<table><tr><th>Device</th><th>Kind</th><th>Paired</th><th></th></tr>{rows}</table>")
+            }
+        );
         out
     }
 
-
     fn downloads_page(&self) -> String {
-        let Some(l) = &self.library else { return "<p>No downloads.</p>".into() };
+        let Some(l) = &self.library else {
+            return "<p>No downloads.</p>".into();
+        };
         let list = l.list();
         let e = |t: &str| escape(t);
         let mut out = format!("<p class=dim>Copies your devices asked this server to keep. Saved in <code>{}</code> · {}</p><table class=titles>",
             e(&l.dir().display().to_string()), list["free"].as_u64().map(|f| format!("{:.0} GB free", f as f64 / 1e9)).unwrap_or_default());
         let items = list["items"].as_array().cloned().unwrap_or_default();
-        if items.is_empty() { out += "<tr><td class=dim>Nothing yet. On a phone or TV: Download → Save to Home library.</td></tr>"; }
+        if items.is_empty() {
+            out += "<tr><td class=dim>Nothing yet. On a phone or TV: Download → Save to Home library.</td></tr>";
+        }
         for i in items {
             let title = match (i["season"].as_i64(), i["episode"].as_i64()) {
-                (Some(s), Some(ep)) => format!("{} · S{s} E{ep}", i["title"].as_str().unwrap_or("")),
+                (Some(s), Some(ep)) => {
+                    format!("{} · S{s} E{ep}", i["title"].as_str().unwrap_or(""))
+                }
                 _ => i["title"].as_str().unwrap_or("").to_string(),
             };
-            let (got, size) = (i["got"].as_u64().unwrap_or(0), i["size"].as_u64().unwrap_or(0));
+            let (got, size) = (
+                i["got"].as_u64().unwrap_or(0),
+                i["size"].as_u64().unwrap_or(0),
+            );
             let state = match i["state"].as_str().unwrap_or("") {
                 "done" => format!("Saved · {:.1} GB", size as f64 / 1e9),
-                "running" if size > 0 => format!("<progress value={got} max={size}></progress> {:.1} of {:.1} GB", got as f64 / 1e9, size as f64 / 1e9),
+                "running" if size > 0 => format!(
+                    "<progress value={got} max={size}></progress> {:.1} of {:.1} GB",
+                    got as f64 / 1e9,
+                    size as f64 / 1e9
+                ),
                 "running" => format!("Saving · {:.1} GB", got as f64 / 1e9),
-                "failed" => format!("<span class=warn>{}</span>", e(i["error"].as_str().unwrap_or("Failed"))),
+                "failed" => format!(
+                    "<span class=warn>{}</span>",
+                    e(i["error"].as_str().unwrap_or("Failed"))
+                ),
                 _ => "Waiting its turn".into(),
             };
-            let poster = i["poster"].as_str().map(|p| format!("<img src=\"{}\">", e(p))).unwrap_or_else(|| "<div class=noimg></div>".into());
+            let poster = i["poster"]
+                .as_str()
+                .map(|p| format!("<img src=\"{}\">", e(p)))
+                .unwrap_or_else(|| "<div class=noimg></div>".into());
             out += &format!("<tr><td>{poster}</td><td><b>{}</b> <span class=dim>{}</span><div>{state}</div></td><td><form method=post action=admin/download/remove>\
                 <input type=hidden name=back value=downloads><input type=hidden name=id value=\"{}\"><button>Delete</button></form></td></tr>",
                 e(&title), e(i["label"].as_str().unwrap_or("")), e(i["id"].as_str().unwrap_or("")));
@@ -962,7 +2364,12 @@ impl Core {
         out += "</table>";
         let indexers = self.services.prowlarr_indexers();
         out += &format!("<h2>Torrent sites · {}</h2><table>", indexers.len());
-        for i in &indexers { out += &format!("<tr><td>{}</td></tr>", escape(i["name"].as_str().unwrap_or("?"))); }
+        for i in &indexers {
+            out += &format!(
+                "<tr><td>{}</td></tr>",
+                escape(i["name"].as_str().unwrap_or("?"))
+            );
+        }
         out += "</table><form method=post action=admin/trackers class=row><input type=hidden name=back value=services><button>Add the starter sites</button></form>";
         out
     }
@@ -1025,78 +2432,319 @@ button.ghost,.ghostlink{background:var(--panel-2);color:var(--ink);border:1px so
 /// searches) left out.
 fn settings_section(settings: &std::collections::BTreeMap<String, Value>) -> String {
     fn mask(v: &str) -> String {
-        let tail: String = v.chars().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect();
-        if v.chars().count() <= 6 { "Set".into() } else { format!("Set · ••••{tail}") }
+        let tail: String = v
+            .chars()
+            .rev()
+            .take(4)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        if v.chars().count() <= 6 {
+            "Set".into()
+        } else {
+            format!("Set · ••••{tail}")
+        }
     }
     // "YEAR" → "Year", "PROVIDER" → "Provider".
     fn word(t: &str) -> String {
-        if t.chars().all(|c| c.is_ascii_uppercase() || c == '_') && t.len() > 3 { let l = t.replace('_', " ").to_lowercase(); let mut c = l.chars(); c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default() } else { t.to_string() }
+        if t.chars().all(|c| c.is_ascii_uppercase() || c == '_') && t.len() > 3 {
+            let l = t.replace('_', " ").to_lowercase();
+            let mut c = l.chars();
+            c.next()
+                .map(|f| f.to_uppercase().collect::<String>() + c.as_str())
+                .unwrap_or_default()
+        } else {
+            t.to_string()
+        }
     }
-    let raw = |k: &str| settings.get(k).map(|v| match v { Value::String(t) if t.starts_with('[') || t.starts_with('{') => serde_json::from_str(t).unwrap_or(v.clone()), _ => v.clone() });
+    let raw = |k: &str| {
+        settings.get(k).map(|v| match v {
+            Value::String(t) if t.starts_with('[') || t.starts_with('{') => {
+                serde_json::from_str(t).unwrap_or(v.clone())
+            }
+            _ => v.clone(),
+        })
+    };
     let text = |k: &str| -> Option<String> {
         let v = raw(k)?;
         Some(match &v {
             Value::Null => return None,
-            Value::Bool(b) => if *b { "On".into() } else { "Off".into() },
+            Value::Bool(b) => {
+                if *b {
+                    "On".into()
+                } else {
+                    "Off".into()
+                }
+            }
             Value::String(t) if t.trim().is_empty() => return None,
             Value::String(t) => word(t),
             Value::Number(n) => n.to_string(),
-            Value::Array(a) => { let items: Vec<String> = a.iter().filter_map(|x| match x { Value::String(t) if !t.is_empty() => Some(word(t)), Value::Object(o) => o.get("name").and_then(Value::as_str).map(String::from), _ => None }).collect();
-                if items.is_empty() { return None } items.join(", ") }
-            Value::Object(o) => o.get("name").and_then(Value::as_str).map(String::from).unwrap_or_else(|| "Set".into()),
+            Value::Array(a) => {
+                let items: Vec<String> = a
+                    .iter()
+                    .filter_map(|x| match x {
+                        Value::String(t) if !t.is_empty() => Some(word(t)),
+                        Value::Object(o) => o.get("name").and_then(Value::as_str).map(String::from),
+                        _ => None,
+                    })
+                    .collect();
+                if items.is_empty() {
+                    return None;
+                }
+                items.join(", ")
+            }
+            Value::Object(o) => o
+                .get("name")
+                .and_then(Value::as_str)
+                .map(String::from)
+                .unwrap_or_else(|| "Set".into()),
         })
     };
-    let secret = |k: &str| raw(k).and_then(|v| v.as_str().map(String::from)).filter(|t| !t.is_empty()).map(|t| mask(&t));
-    let count = |k: &str, what: &str| raw(k).and_then(|v| v.as_array().map(|a| a.len())).filter(|n| *n > 0).map(|n| format!("{n} {what}"));
-    let mins = |k: &str| text(k).map(|t| format!("{t} min"));
-    let mut used: std::collections::HashSet<String> = ["recentSearches"].iter().map(|s| s.to_string()).collect();
-    let mut topic = |title: &str, rows: Vec<(&str, &str, Option<String>)>| -> String {
-        let rows: String = rows.into_iter().filter_map(|(k, label, v)| { used.insert(k.to_string()); v.map(|v| format!("<div class=row><span>{}</span><span class=v>{}</span></div>", escape(label), escape(&v))) }).collect();
-        if rows.is_empty() { String::new() } else { format!("<div class=card><h3>{}</h3>{rows}</div>", escape(title)) }
+    let secret = |k: &str| {
+        raw(k)
+            .and_then(|v| v.as_str().map(String::from))
+            .filter(|t| !t.is_empty())
+            .map(|t| mask(&t))
     };
-    let resize = text("resizeMode").map(|m| match m.as_str() { "0" => "Fit".into(), "3" => "Fill".into(), "4" => "Stretch".into(), o => o.to_string() });
-    let nas = raw("nas").and_then(|v| v.as_array().and_then(|a| a.iter().find_map(|x| x.as_str().filter(|t| !t.is_empty()).map(String::from))));
+    let count = |k: &str, what: &str| {
+        raw(k)
+            .and_then(|v| v.as_array().map(|a| a.len()))
+            .filter(|n| *n > 0)
+            .map(|n| format!("{n} {what}"))
+    };
+    let mins = |k: &str| text(k).map(|t| format!("{t} min"));
+    let mut used: std::collections::HashSet<String> =
+        ["recentSearches"].iter().map(|s| s.to_string()).collect();
+    let mut topic = |title: &str, rows: Vec<(&str, &str, Option<String>)>| -> String {
+        let rows: String = rows
+            .into_iter()
+            .filter_map(|(k, label, v)| {
+                used.insert(k.to_string());
+                v.map(|v| {
+                    format!(
+                        "<div class=row><span>{}</span><span class=v>{}</span></div>",
+                        escape(label),
+                        escape(&v)
+                    )
+                })
+            })
+            .collect();
+        if rows.is_empty() {
+            String::new()
+        } else {
+            format!("<div class=card><h3>{}</h3>{rows}</div>", escape(title))
+        }
+    };
+    let resize = text("resizeMode").map(|m| match m.as_str() {
+        "0" => "Fit".into(),
+        "3" => "Fill".into(),
+        "4" => "Stretch".into(),
+        o => o.to_string(),
+    });
+    let nas = raw("nas").and_then(|v| {
+        v.as_array().and_then(|a| {
+            a.iter()
+                .find_map(|x| x.as_str().filter(|t| !t.is_empty()).map(String::from))
+        })
+    });
     let mut cards = String::new();
-    cards += &topic("Browsing", vec![
-        ("moviesEnabled", "Movies tab", text("moviesEnabled")), ("seriesEnabled", "TV shows tab", text("seriesEnabled")), ("liveEnabled", "Live TV tab", text("liveEnabled")),
-        ("catalogueLanguages", "Languages", text("catalogueLanguages").or(Some("All".into()))), ("catalogueSort", "Sort", text("catalogueSort")),
-        ("catalogueUnavailable", "Titles not on your playlists", text("catalogueUnavailable")), ("catalogueUnknown", "Titles TMDB doesn't know", text("catalogueUnknown")),
-        ("hiddenCategories", "Hidden categories", count("hiddenCategories", "hidden")), ("shownCategories", "Chosen categories", count("shownCategories", "chosen")),
-    ]);
-    cards += &topic("Live TV", vec![
-        ("liveRegions", "Regions", text("liveRegions")), ("channelLayout", "Channels", text("channelLayout")), ("phoneLiveLayout", "Channels on phones", text("phoneLiveLayout")),
-        ("channelSort", "Channel order", text("channelSort")), ("resumeLastChannel", "Resume last channel", text("resumeLastChannel")), ("livePause", "Pause live TV", text("livePause")),
-        ("guidePreviewVideo", "Guide preview", text("guidePreviewVideo")), ("guidePreviewSound", "Guide preview sound", text("guidePreviewSound")),
-    ]);
-    cards += &topic("Sports", vec![("followedSports", "Following", text("followedSports"))]);
-    cards += &topic("Recording", vec![
-        ("recordPadStart", "Start early", mins("recordPadStart")), ("recordPadEnd", "End late", mins("recordPadEnd")), ("recordAutoSwitch", "Switch to recordings", text("recordAutoSwitch")),
-        ("nas", "Network folder", nas), ("nasAutoSync", "Sync recordings", text("nasAutoSync")),
-    ]);
-    cards += &topic("Playback", vec![("resizeMode", "Picture", resize), ("subtitles", "Subtitles", text("subtitles")), ("language", "Audio language", text("language").or(Some("Default".into())))]);
+    cards += &topic(
+        "Browsing",
+        vec![
+            ("moviesEnabled", "Movies tab", text("moviesEnabled")),
+            ("seriesEnabled", "TV shows tab", text("seriesEnabled")),
+            ("liveEnabled", "Live TV tab", text("liveEnabled")),
+            (
+                "catalogueLanguages",
+                "Languages",
+                text("catalogueLanguages").or(Some("All".into())),
+            ),
+            ("catalogueSort", "Sort", text("catalogueSort")),
+            (
+                "catalogueUnavailable",
+                "Titles not on your playlists",
+                text("catalogueUnavailable"),
+            ),
+            (
+                "catalogueUnknown",
+                "Titles TMDB doesn't know",
+                text("catalogueUnknown"),
+            ),
+            (
+                "hiddenCategories",
+                "Hidden categories",
+                count("hiddenCategories", "hidden"),
+            ),
+            (
+                "shownCategories",
+                "Chosen categories",
+                count("shownCategories", "chosen"),
+            ),
+        ],
+    );
+    cards += &topic(
+        "Live TV",
+        vec![
+            ("liveRegions", "Regions", text("liveRegions")),
+            ("channelLayout", "Channels", text("channelLayout")),
+            (
+                "phoneLiveLayout",
+                "Channels on phones",
+                text("phoneLiveLayout"),
+            ),
+            ("channelSort", "Channel order", text("channelSort")),
+            (
+                "resumeLastChannel",
+                "Resume last channel",
+                text("resumeLastChannel"),
+            ),
+            ("livePause", "Pause live TV", text("livePause")),
+            (
+                "guidePreviewVideo",
+                "Guide preview",
+                text("guidePreviewVideo"),
+            ),
+            (
+                "guidePreviewSound",
+                "Guide preview sound",
+                text("guidePreviewSound"),
+            ),
+        ],
+    );
+    cards += &topic(
+        "Sports",
+        vec![("followedSports", "Following", text("followedSports"))],
+    );
+    cards += &topic(
+        "Recording",
+        vec![
+            ("recordPadStart", "Start early", mins("recordPadStart")),
+            ("recordPadEnd", "End late", mins("recordPadEnd")),
+            (
+                "recordAutoSwitch",
+                "Switch to recordings",
+                text("recordAutoSwitch"),
+            ),
+            ("nas", "Network folder", nas),
+            ("nasAutoSync", "Sync recordings", text("nasAutoSync")),
+        ],
+    );
+    cards += &topic(
+        "Playback",
+        vec![
+            ("resizeMode", "Picture", resize),
+            ("subtitles", "Subtitles", text("subtitles")),
+            (
+                "language",
+                "Audio language",
+                text("language").or(Some("Default".into())),
+            ),
+        ],
+    );
     cards += &topic("Appearance", vec![("theme", "Theme", text("theme"))]);
-    cards += &topic("Services", vec![
-        ("tmdbKey", "TMDB key", secret("tmdbKey")), ("omdbKey", "OMDb key", secret("omdbKey")), ("prowlarrUrl", "Prowlarr", text("prowlarrUrl").or(Some("This server's".into()))),
-        ("prowlarrKey", "Prowlarr key", secret("prowlarrKey")), ("torrServerUrl", "TorrServer", text("torrServerUrl").or(Some("This server's".into()))),
-        ("stremioAddons", "Stremio add-ons", text("stremioAddons").or(Some("None".into()))),
-    ]);
+    cards += &topic(
+        "Services",
+        vec![
+            ("tmdbKey", "TMDB key", secret("tmdbKey")),
+            ("omdbKey", "OMDb key", secret("omdbKey")),
+            (
+                "prowlarrUrl",
+                "Prowlarr",
+                text("prowlarrUrl").or(Some("This server's".into())),
+            ),
+            ("prowlarrKey", "Prowlarr key", secret("prowlarrKey")),
+            (
+                "torrServerUrl",
+                "TorrServer",
+                text("torrServerUrl").or(Some("This server's".into())),
+            ),
+            (
+                "stremioAddons",
+                "Stremio add-ons",
+                text("stremioAddons").or(Some("None".into())),
+            ),
+        ],
+    );
     // Per kind of device: one table, a column each.
     let kinds = [("phone", "Phone"), ("tablet", "Tablet"), ("tv", "TV")];
-    let mut names: Vec<String> = settings.keys().filter_map(|k| k.split_once('.').filter(|(d, _)| kinds.iter().any(|(x, _)| x == d)).map(|(_, n)| n.to_string())).collect();
-    names.sort(); names.dedup();
-    for k in settings.keys().filter(|k| k.contains('.')) { used.insert(k.clone()); }
-    let label = |n: &str| match n { "autoRotate" => "Rotate with the device".to_string(), "glass" => "Glass".into(), "uiScale" => "Size".into(), o => o.to_string() };
+    let mut names: Vec<String> = settings
+        .keys()
+        .filter_map(|k| {
+            k.split_once('.')
+                .filter(|(d, _)| kinds.iter().any(|(x, _)| x == d))
+                .map(|(_, n)| n.to_string())
+        })
+        .collect();
+    names.sort();
+    names.dedup();
+    for k in settings.keys().filter(|k| k.contains('.')) {
+        used.insert(k.clone());
+    }
+    let label = |n: &str| match n {
+        "autoRotate" => "Rotate with the device".to_string(),
+        "glass" => "Glass".into(),
+        "uiScale" => "Size".into(),
+        o => o.to_string(),
+    };
     if !names.is_empty() {
-        cards += &format!("<div class=card><h3>Per device</h3><table><tr><th></th>{}</tr>{}</table></div>",
-            kinds.iter().map(|(_, l)| format!("<th>{l}</th>")).collect::<String>(),
-            names.iter().map(|n| format!("<tr><td class=muted>{}</td>{}</tr>", escape(&label(n)), kinds.iter().map(|(d, _)| format!("<td>{}</td>", escape(&text(&format!("{d}.{n}")).map(|t| word(&t)).unwrap_or("—".into())))).collect::<String>())).collect::<String>());
+        cards += &format!(
+            "<div class=card><h3>Per device</h3><table><tr><th></th>{}</tr>{}</table></div>",
+            kinds
+                .iter()
+                .map(|(_, l)| format!("<th>{l}</th>"))
+                .collect::<String>(),
+            names
+                .iter()
+                .map(|n| format!(
+                    "<tr><td class=muted>{}</td>{}</tr>",
+                    escape(&label(n)),
+                    kinds
+                        .iter()
+                        .map(|(d, _)| format!(
+                            "<td>{}</td>",
+                            escape(
+                                &text(&format!("{d}.{n}"))
+                                    .map(|t| word(&t))
+                                    .unwrap_or("—".into())
+                            )
+                        ))
+                        .collect::<String>()
+                ))
+                .collect::<String>()
+        );
     }
     // Anything newer than this page: listed plainly so nothing is hidden.
-    let other: Vec<(String, String)> = settings.keys().filter(|k| !used.contains(*k)).map(|k| (k.clone(), if k.to_lowercase().contains("key") || k.to_lowercase().contains("pass") { secret(k).unwrap_or("Set".into()) } else { text(k).unwrap_or("—".into()) })).collect();
+    let other: Vec<(String, String)> = settings
+        .keys()
+        .filter(|k| !used.contains(*k))
+        .map(|k| {
+            (
+                k.clone(),
+                if k.to_lowercase().contains("key") || k.to_lowercase().contains("pass") {
+                    secret(k).unwrap_or("Set".into())
+                } else {
+                    text(k).unwrap_or("—".into())
+                },
+            )
+        })
+        .collect();
     if !other.is_empty() {
-        cards += &format!("<div class=card><h3>Other</h3>{}</div>", other.iter().map(|(k, v)| format!("<div class=row><span>{}</span><span class=v>{}</span></div>", escape(k), escape(v))).collect::<String>());
+        cards += &format!(
+            "<div class=card><h3>Other</h3>{}</div>",
+            other
+                .iter()
+                .map(|(k, v)| format!(
+                    "<div class=row><span>{}</span><span class=v>{}</span></div>",
+                    escape(k),
+                    escape(v)
+                ))
+                .collect::<String>()
+        );
     }
-    if cards.is_empty() { return "<h2>Settings from your devices</h2><div class=card><div class=sub>None yet.</div></div>".into(); }
+    if cards.is_empty() {
+        return "<h2>Settings from your devices</h2><div class=card><div class=sub>None yet.</div></div>".into();
+    }
     format!("<h2>Settings from your devices</h2><div class=masonry>{cards}</div><p class=muted style=\"margin:10px 4px;font-size:12px\">Synced through your jaskTV account. Keys show only their last four characters.</p>")
 }
 
@@ -1112,14 +2760,19 @@ fn header(name: &str, value: &str) -> Header {
 }
 
 fn json_response(v: Value) -> Reply {
-    Response::from_string(v.to_string()).with_header(header("Content-Type", "application/json; charset=utf-8"))
+    Response::from_string(v.to_string())
+        .with_header(header("Content-Type", "application/json; charset=utf-8"))
 }
 
 fn html(text: String) -> Reply {
     Response::from_string(text).with_header(header("Content-Type", "text/html; charset=utf-8"))
 }
 
-fn escape(s: &str) -> String { s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;") }
+fn escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
 
 fn decode(s: &str) -> String {
     let hex = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
@@ -1128,7 +2781,11 @@ fn decode(s: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(h), Some(l)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) { out.push(h * 16 + l); i += 3; continue; }
+            if let (Some(h), Some(l)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push(h * 16 + l);
+                i += 3;
+                continue;
+            }
         }
         out.push(if bytes[i] == b'+' { b' ' } else { bytes[i] });
         i += 1;
@@ -1137,30 +2794,48 @@ fn decode(s: &str) -> String {
 }
 
 fn parse_query(q: &str) -> HashMap<String, String> {
-    q.split('&').filter(|p| !p.is_empty()).map(|p| match p.split_once('=') {
-        Some((k, v)) => (decode(k), decode(v)),
-        None => (decode(p), String::new()),
-    }).collect()
+    q.split('&')
+        .filter(|p| !p.is_empty())
+        .map(|p| match p.split_once('=') {
+            Some((k, v)) => (decode(k), decode(v)),
+            None => (decode(p), String::new()),
+        })
+        .collect()
 }
 
 /// `jasktv-core compare-matches <app database> [per kind]`: runs core's matcher over a sample of the app's own film
 /// matches (each kind: matched by id, by title and year, ambiguous, unmatched) and lists where they disagree.
 /// Needs the TMDB key in JASKTV_TMDB_KEY. Makes real TMDB requests (about 4 × per kind).
 fn compare_matches(link: Arc<Link>, args: Vec<String>) {
-    let db_path = args.first().unwrap_or_else(|| fail("usage: compare-matches <app database> [per kind]"));
+    let db_path = args
+        .first()
+        .unwrap_or_else(|| fail("usage: compare-matches <app database> [per kind]"));
     let per: usize = args.get(1).and_then(|n| n.parse().ok()).unwrap_or(25);
     let key = std::env::var("JASKTV_TMDB_KEY").unwrap_or_else(|_| fail("set JASKTV_TMDB_KEY"));
     let tmp = std::env::temp_dir().join(format!("jasktv-compare-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&tmp);
     let provider = provider::Provider::new(tmp.join("provider"), link.clone(), true);
-    let m = matcher::Matcher::new(tmp.join("core.db"), link, provider, false).unwrap_or_else(|e| fail(&e));
-    let app = rusqlite::Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap_or_else(|e| fail(&e.to_string()));
+    let m = matcher::Matcher::new(tmp.join("core.db"), link, provider, false)
+        .unwrap_or_else(|e| fail(&e));
+    let app =
+        rusqlite::Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap_or_else(|e| fail(&e.to_string()));
     let (mut same, mut total) = (0, 0);
-    for kind in ["validated-provider-tmdb", "exact-title-year", "ambiguous", "unmatched"] {
+    for kind in [
+        "validated-provider-tmdb",
+        "exact-title-year",
+        "ambiguous",
+        "unmatched",
+    ] {
         let mut st = app.prepare("SELECT m.name, m.year, m.tmdbId, l.tmdbId FROM movie_identity_matches l JOIN movies m
             ON m.sourceId = l.sourceId AND m.streamId = l.streamId WHERE l.provenance = ? AND l.manual = 0 ORDER BY random() LIMIT ?").unwrap();
-        let rows: Vec<(String, Option<i32>, Option<String>, Option<i64>)> = st.query_map(rusqlite::params![kind, per as i64],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap().filter_map(Result::ok).collect();
+        let rows: Vec<(String, Option<i32>, Option<String>, Option<i64>)> = st
+            .query_map(rusqlite::params![kind, per as i64], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
         let mut agree = 0;
         for (name, year, hint, want) in &rows {
             match m.check(&key, name, *year, hint.as_deref()) {
@@ -1170,7 +2845,8 @@ fn compare_matches(link: Arc<Link>, args: Vec<String>) {
             }
         }
         println!("{kind}: {agree} of {} agree", rows.len());
-        same += agree; total += rows.len();
+        same += agree;
+        total += rows.len();
     }
     println!("overall: {same} of {total}");
     let _ = std::fs::remove_dir_all(&tmp);
@@ -1178,60 +2854,134 @@ fn compare_matches(link: Arc<Link>, args: Vec<String>) {
 
 /// The Xtream playlists on the account, by source key.
 fn m_sources(link: &Link) -> Vec<String> {
-    link.synced(|s| s.playlists.values().filter(|p| p["kind"].as_str() == Some("XTREAM"))
-        .map(|p| provider::source_key("XTREAM", p["url"].as_str().unwrap_or(""), p["username"].as_str().unwrap_or(""))).collect())
+    link.synced(|s| {
+        s.playlists
+            .values()
+            .filter(|p| p["kind"].as_str() == Some("XTREAM"))
+            .map(|p| {
+                provider::source_key(
+                    "XTREAM",
+                    p["url"].as_str().unwrap_or(""),
+                    p["username"].as_str().unwrap_or(""),
+                )
+            })
+            .collect()
+    })
 }
 
 /// Adds the services to jasktv-core.json (keeping everything else in it).
 fn write_config_services(names: &[String]) {
     let path = base_dir().join("jasktv-core.json");
-    let mut v: Value = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| json!({}));
+    let mut v: Value = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_else(|| json!({}));
     v["services"] = json!(names);
     // Core reaches the services it runs on this machine.
-    if names.iter().any(|n| n == "prowlarr") && v["prowlarr_url"].as_str().unwrap_or("").is_empty() {
+    if names.iter().any(|n| n == "prowlarr") && v["prowlarr_url"].as_str().unwrap_or("").is_empty()
+    {
         v["prowlarr_url"] = json!(format!("http://127.0.0.1:{}", services::PROWLARR_PORT));
     }
-    if let Err(e) = std::fs::write(&path, serde_json::to_string_pretty(&v).unwrap_or_default()) { fail(&format!("can't write {}: {e}", path.display())); }
+    // Write beside the config and rename over it, so a crash mid-write can never leave a truncated
+    // (empty) JSON behind for the next start to trip over — the same failure the client's seed write
+    // had on Android.
+    let body = serde_json::to_string_pretty(&v).unwrap_or_default();
+    let tmp = path.with_extension("json.tmp");
+    let written = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(body.as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, &path)
+    })();
+    if let Err(e) = written {
+        fail(&format!("can't write {}: {e}", path.display()));
+    }
 }
-
 
 /// Start/stop/restart/uninstall the OS service `install-service` created, without digging through
 /// Task Scheduler or systemctl: `jasktv-core start-service|stop-service|restart-service|uninstall-service`.
 fn service_ctl(action: &str) {
     #[cfg(target_os = "linux")]
     {
-        let root = std::env::var("USER").map(|u| u == "root").unwrap_or(false) || std::env::var("HOME").map(|h| h == "/root").unwrap_or(false);
+        let root = std::env::var("USER").map(|u| u == "root").unwrap_or(false)
+            || std::env::var("HOME").map(|h| h == "/root").unwrap_or(false);
         let scope: &[&str] = if root { &[] } else { &["--user"] };
-        let run = |args: &[&str]| std::process::Command::new("systemctl").args(scope).args(args).status().is_ok_and(|s| s.success());
+        let run = |args: &[&str]| {
+            std::process::Command::new("systemctl")
+                .args(scope)
+                .args(args)
+                .status()
+                .is_ok_and(|s| s.success())
+        };
         let ok = match action {
             "start-service" => run(&["start", "jasktv-core"]),
             "stop-service" => run(&["stop", "jasktv-core"]),
             "restart-service" => run(&["restart", "jasktv-core"]),
             _ => {
                 let _ = run(&["disable", "--now", "jasktv-core"]);
-                let dir = if root { std::path::PathBuf::from("/etc/systemd/system") } else { std::path::Path::new(&std::env::var("HOME").unwrap_or_else(|_| fail("HOME isn't set"))).join(".config/systemd/user") };
+                let dir = if root {
+                    std::path::PathBuf::from("/etc/systemd/system")
+                } else {
+                    std::path::Path::new(
+                        &std::env::var("HOME").unwrap_or_else(|_| fail("HOME isn't set")),
+                    )
+                    .join(".config/systemd/user")
+                };
                 let _ = std::fs::remove_file(dir.join("jasktv-core.service"));
                 run(&["daemon-reload"])
             }
         };
-        eprintln!("jasktv-core: {} {}", action, if ok { "done" } else { "failed (run install-service first; admin may be needed)" });
+        eprintln!(
+            "jasktv-core: {} {}",
+            action,
+            if ok {
+                "done"
+            } else {
+                "failed (run install-service first; admin may be needed)"
+            }
+        );
     }
     #[cfg(windows)]
     {
-        let run = |args: &[&str]| std::process::Command::new(args[0]).args(&args[1..]).status().is_ok_and(|s| s.success());
+        let run = |args: &[&str]| {
+            std::process::Command::new(args[0])
+                .args(&args[1..])
+                .status()
+                .is_ok_and(|s| s.success())
+        };
         let ok = match action {
             "start-service" => run(&["schtasks", "/Run", "/TN", "jasktv-core"]),
             "stop-service" => run(&["schtasks", "/End", "/TN", "jasktv-core"]),
-            "restart-service" => { run(&["schtasks", "/End", "/TN", "jasktv-core"]); run(&["schtasks", "/Run", "/TN", "jasktv-core"]) }
+            "restart-service" => {
+                run(&["schtasks", "/End", "/TN", "jasktv-core"]);
+                run(&["schtasks", "/Run", "/TN", "jasktv-core"])
+            }
             _ => {
                 let deleted = run(&["schtasks", "/Delete", "/TN", "jasktv-core", "/F"]);
                 for name in ["jasktv-core", "jaskTV TorrServer", "jaskTV Prowlarr"] {
-                    run(&["netsh", "advfirewall", "firewall", "delete", "rule", &format!("name={name}")]);
+                    run(&[
+                        "netsh",
+                        "advfirewall",
+                        "firewall",
+                        "delete",
+                        "rule",
+                        &format!("name={name}"),
+                    ]);
                 }
                 deleted
             }
         };
-        eprintln!("jasktv-core: {} {}", action, if ok { "done" } else { "failed (run install-service first, from an administrator terminal)" });
+        eprintln!(
+            "jasktv-core: {} {}",
+            action,
+            if ok {
+                "done"
+            } else {
+                "failed (run install-service first, from an administrator terminal)"
+            }
+        );
     }
     #[cfg(not(any(windows, linux)))]
     {
@@ -1249,67 +2999,164 @@ fn install_service(role: &str) {
         // Low priority for CPU and disk, so whatever else the machine runs comes first; a helper also gets a CPU and
         // memory cap (it shares a box, e.g. a VPS with a game server).
         let mut limits = String::from("Nice=10\nIOSchedulingClass=idle\n");
-        if role == "helper" { limits.push_str("CPUQuota=100%\nMemoryMax=1G\n"); }
-        let root = std::env::var("USER").map(|u| u == "root").unwrap_or(false) || std::env::var("HOME").map(|h| h == "/root").unwrap_or(false);
+        if role == "helper" {
+            limits.push_str("CPUQuota=100%\nMemoryMax=1G\n");
+        }
+        let root = std::env::var("USER").map(|u| u == "root").unwrap_or(false)
+            || std::env::var("HOME").map(|h| h == "/root").unwrap_or(false);
         let unit = format!("[Unit]\nDescription=jasktv-core\nAfter=network-online.target\nWants=network-online.target\n\n\
             [Service]\nExecStart={}\nWorkingDirectory={}\nRestart=on-failure\nRestartSec=10\n{limits}\n[Install]\nWantedBy={}\n",
             exe.display(), base_dir().display(), if root { "multi-user.target" } else { "default.target" });
-        let (dir, scope): (std::path::PathBuf, &[&str]) = if root { ("/etc/systemd/system".into(), &[]) } else {
+        let (dir, scope): (std::path::PathBuf, &[&str]) = if root {
+            ("/etc/systemd/system".into(), &[])
+        } else {
             let home = std::env::var("HOME").unwrap_or_else(|_| fail("HOME isn't set"));
-            (std::path::Path::new(&home).join(".config/systemd/user"), &["--user"])
+            (
+                std::path::Path::new(&home).join(".config/systemd/user"),
+                &["--user"],
+            )
         };
         let _ = std::fs::create_dir_all(&dir);
-        std::fs::write(dir.join("jasktv-core.service"), unit).unwrap_or_else(|e| fail(&e.to_string()));
-        let systemctl = |args: &[&str]| std::process::Command::new("systemctl").args(scope).args(args).status().is_ok_and(|s| s.success());
+        std::fs::write(dir.join("jasktv-core.service"), unit)
+            .unwrap_or_else(|e| fail(&e.to_string()));
+        let systemctl = |args: &[&str]| {
+            std::process::Command::new("systemctl")
+                .args(scope)
+                .args(args)
+                .status()
+                .is_ok_and(|s| s.success())
+        };
         if systemctl(&["daemon-reload"]) && systemctl(&["enable", "--now", "jasktv-core"]) {
-            eprintln!("jasktv-core: installed and started (systemctl {}status jasktv-core).", if root { "" } else { "--user " });
+            eprintln!(
+                "jasktv-core: installed and started (systemctl {}status jasktv-core).",
+                if root { "" } else { "--user " }
+            );
         } else {
-            eprintln!("jasktv-core: wrote {}; start it with: systemctl {}enable --now jasktv-core", dir.join("jasktv-core.service").display(), if root { "" } else { "--user " });
+            eprintln!(
+                "jasktv-core: wrote {}; start it with: systemctl {}enable --now jasktv-core",
+                dir.join("jasktv-core.service").display(),
+                if root { "" } else { "--user " }
+            );
         }
-        if !root { eprintln!("To keep it running when you're logged out: sudo loginctl enable-linger $USER"); }
+        if !root {
+            eprintln!(
+                "To keep it running when you're logged out: sudo loginctl enable-linger $USER"
+            );
+        }
     }
     #[cfg(windows)]
     {
         // Needs an administrator terminal: a boot task (runs with nobody signed in) and firewall rules can't be made
         // otherwise. `net session` only succeeds as administrator.
-        let admin = std::process::Command::new("net").arg("session").stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
-            .status().is_ok_and(|s| s.success());
-        if !admin { fail("run this from an administrator terminal (right-click Terminal → Run as administrator), once"); }
+        let admin = std::process::Command::new("net")
+            .arg("session")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !admin {
+            fail("run this from an administrator terminal (right-click Terminal → Run as administrator), once");
+        }
         let dir = base_dir();
         // The launcher keeps core's output in core.log (a boot task has no console).
         let launcher = dir.join("run-core.cmd");
         std::fs::write(&launcher, RUN_CORE_CMD).unwrap_or_else(|e| fail(&e.to_string()));
-        let run = |args: &[&str]| std::process::Command::new(args[0]).args(&args[1..]).stdout(std::process::Stdio::null())
-            .status().is_ok_and(|s| s.success());
+        let run = |args: &[&str]| {
+            std::process::Command::new(args[0])
+                .args(&args[1..])
+                .stdout(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        };
         let task = format!("cmd.exe /c \"\"{}\"\"", launcher.display());
-        if !run(&["schtasks", "/Create", "/F", "/TN", "jasktv-core", "/SC", "ONSTART", "/RU", "SYSTEM", "/RL", "HIGHEST", "/TR", &task]) {
+        if !run(&[
+            "schtasks",
+            "/Create",
+            "/F",
+            "/TN",
+            "jasktv-core",
+            "/SC",
+            "ONSTART",
+            "/RU",
+            "SYSTEM",
+            "/RL",
+            "HIGHEST",
+            "/TR",
+            &task,
+        ]) {
             fail("couldn't create the startup task");
         }
         // Firewall: allow core and the services core runs, on private networks only. Windows' own "Block" rules from a
         // dismissed prompt are named after the program; those go.
-        let programs = [("jasktv-core", exe.clone()),
-            ("jaskTV TorrServer", dir.join(r"services\torrserver\TorrServer.exe")),
-            ("jaskTV Prowlarr", dir.join(r"services\prowlarr\Prowlarr\Prowlarr.exe"))];
+        let programs = [
+            ("jasktv-core", exe.clone()),
+            (
+                "jaskTV TorrServer",
+                dir.join(r"services\torrserver\TorrServer.exe"),
+            ),
+            (
+                "jaskTV Prowlarr",
+                dir.join(r"services\prowlarr\Prowlarr\Prowlarr.exe"),
+            ),
+        ];
         for (name, program) in &programs {
-            let file = program.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
-            run(&["netsh", "advfirewall", "firewall", "delete", "rule", &format!("name={file}")]);
-            run(&["netsh", "advfirewall", "firewall", "delete", "rule", &format!("name={name}")]);
-            let ok = run(&["netsh", "advfirewall", "firewall", "add", "rule", &format!("name={name}"), "dir=in", "action=allow",
-                &format!("program={}", program.display()), "profile=private", "enable=yes"]);
-            eprintln!("firewall: {} {}", if ok { "allowed" } else { "couldn't allow" }, program.display());
+            let file = program
+                .file_name()
+                .map(|f| f.to_string_lossy().to_string())
+                .unwrap_or_default();
+            run(&[
+                "netsh",
+                "advfirewall",
+                "firewall",
+                "delete",
+                "rule",
+                &format!("name={file}"),
+            ]);
+            run(&[
+                "netsh",
+                "advfirewall",
+                "firewall",
+                "delete",
+                "rule",
+                &format!("name={name}"),
+            ]);
+            let ok = run(&[
+                "netsh",
+                "advfirewall",
+                "firewall",
+                "add",
+                "rule",
+                &format!("name={name}"),
+                "dir=in",
+                "action=allow",
+                &format!("program={}", program.display()),
+                "profile=private",
+                "enable=yes",
+            ]);
+            eprintln!(
+                "firewall: {} {}",
+                if ok { "allowed" } else { "couldn't allow" },
+                program.display()
+            );
         }
         // The old login launcher, if there is one: the boot task replaces it.
         if let Ok(appdata) = std::env::var("APPDATA") {
-            let _ = std::fs::remove_file(std::path::Path::new(&appdata).join(r"Microsoft\Windows\Start Menu\Programs\Startup\jasktv-core.vbs"));
+            let _ = std::fs::remove_file(
+                std::path::Path::new(&appdata)
+                    .join(r"Microsoft\Windows\Start Menu\Programs\Startup\jasktv-core.vbs"),
+            );
         }
         // A Start-menu shortcut to the tray, so the server is findable like any app (search
         // "jaskTV Server"); the tray's Start/Stop items drive the service task above.
         let tray_exe = dir.join("jasktv-tray.exe");
         if tray_exe.exists() {
             if let Ok(appdata) = std::env::var("APPDATA") {
-                let lnk = std::path::Path::new(&appdata).join(r"Microsoft\Windows\Start Menu\Programs\jaskTV Server.lnk");
+                let lnk = std::path::Path::new(&appdata)
+                    .join(r"Microsoft\Windows\Start Menu\Programs\jaskTV Server.lnk");
                 let ps = format!("$s=(New-Object -ComObject WScript.Shell).CreateShortcut('{}'); $s.TargetPath='{}'; $s.WorkingDirectory='{}'; $s.Description='jaskTV Server tray (status; the server runs as a service)'; $s.Save()", lnk.display(), tray_exe.display(), dir.display());
-                let _ = std::process::Command::new("powershell").args(["-NoProfile", "-Command", &ps]).status();
+                let _ = std::process::Command::new("powershell")
+                    .args(["-NoProfile", "-Command", &ps])
+                    .status();
             }
         }
         eprintln!("jasktv-core: starts with Windows now (task \"jasktv-core\"), signed in or not.");
@@ -1319,7 +3166,6 @@ fn install_service(role: &str) {
     let _ = exe;
 }
 
-
 /// Core's live connection to the account server (the same one the apps hold): whenever records change, core reads
 /// them and runs any command for it (collection "cmd", key "<core id>/<id>", value {action, at, …}), then writes the
 /// command back with {done, ok, message}. A command older than five minutes is answered "expired", never run, so a
@@ -1328,17 +3174,36 @@ fn live(core: Arc<Core>) {
     use tungstenite::client::IntoClientRequest;
     let mut backoff = 5;
     loop {
-        let Some((base, token)) = core.link.live_target() else { std::thread::sleep(Duration::from_secs(10)); continue };
-        let url = format!("{}/v1/live", base.replacen("https://", "wss://", 1).replacen("http://", "ws://", 1));
-        let mut request = match url.as_str().into_client_request() { Ok(r) => r, Err(e) => { eprintln!("live: {e}"); return; } };
-        if let Ok(v) = format!("Bearer {token}").parse() { request.headers_mut().insert("Authorization", v); }
+        let Some((base, token)) = core.link.live_target() else {
+            std::thread::sleep(Duration::from_secs(10));
+            continue;
+        };
+        let url = format!(
+            "{}/v1/live",
+            base.replacen("https://", "wss://", 1)
+                .replacen("http://", "ws://", 1)
+        );
+        let mut request = match url.as_str().into_client_request() {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("live: {e}");
+                return;
+            }
+        };
+        if let Ok(v) = format!("Bearer {token}").parse() {
+            request.headers_mut().insert("Authorization", v);
+        }
         match tungstenite::connect(request) {
             Ok((mut ws, _)) => {
                 backoff = 5;
                 let timeout = Some(Duration::from_secs(25));
                 match ws.get_mut() {
-                    tungstenite::stream::MaybeTlsStream::Plain(s) => { let _ = s.set_read_timeout(timeout); }
-                    tungstenite::stream::MaybeTlsStream::Rustls(s) => { let _ = s.get_mut().set_read_timeout(timeout); }
+                    tungstenite::stream::MaybeTlsStream::Plain(s) => {
+                        let _ = s.set_read_timeout(timeout);
+                    }
+                    tungstenite::stream::MaybeTlsStream::Rustls(s) => {
+                        let _ = s.get_mut().set_read_timeout(timeout);
+                    }
                     _ => {}
                 }
                 let mut quiet = 0;
@@ -1350,7 +3215,9 @@ fn live(core: Arc<Core>) {
                             // back after every push (as core did) cost the account server two requests per core
                             // for every write any device made. Only a gap (a push core can't place) reads it.
                             if text.contains("\"t\":\"records\"") {
-                                if !core.link.take_pushed(&text) { core.link.catch_up_now(); }
+                                if !core.link.take_pushed(&text) {
+                                    core.link.catch_up_now();
+                                }
                                 run_commands(&core);
                             } else if text.contains("\"t\":\"hello\"") {
                                 // (Re)connected: catch up on whatever was missed while away.
@@ -1359,17 +3226,30 @@ fn live(core: Arc<Core>) {
                             }
                         }
                         Ok(_) => quiet = 0,
-                        Err(tungstenite::Error::Io(e)) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                        Err(tungstenite::Error::Io(e))
+                            if matches!(
+                                e.kind(),
+                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                            ) =>
+                        {
                             // Quiet: keep the connection alive (the server answers "ping" with "pong"); give up after a minute of silence.
                             quiet += 1;
-                            if quiet > 2 || ws.send(tungstenite::Message::Text("ping".into())).is_err() { break; }
+                            if quiet > 2
+                                || ws.send(tungstenite::Message::Text("ping".into())).is_err()
+                            {
+                                break;
+                            }
                         }
                         Err(_) => break,
                     }
                 }
             }
-            Err(tungstenite::Error::Http(r)) if r.status() == 401 => { std::thread::sleep(Duration::from_secs(30)); }
-            Err(e) => { eprintln!("live: can't reach the account server: {e}"); }
+            Err(tungstenite::Error::Http(r)) if r.status() == 401 => {
+                std::thread::sleep(Duration::from_secs(30));
+            }
+            Err(e) => {
+                eprintln!("live: can't reach the account server: {e}");
+            }
         }
         std::thread::sleep(Duration::from_secs(backoff));
         backoff = (backoff * 2).min(120);
@@ -1381,9 +3261,14 @@ fn run_commands(core: &Core) {
     for (key, mut cmd) in core.link.take_commands() {
         let age = core.link.server_now() - cmd["at"].as_i64().unwrap_or(0);
         let action = cmd["action"].as_str().unwrap_or("").to_string();
-        let result: Result<String, String> = if !(0..5 * 60_000).contains(&age) { Err("expired before this core saw it".into()) } else {
+        let result: Result<String, String> = if !(0..5 * 60_000).contains(&age) {
+            Err("expired before this core saw it".into())
+        } else {
             match action.as_str() {
-                "refresh-lists" => { core.provider.refresh_now(); Ok("refreshing every list now".into()) }
+                "refresh-lists" => {
+                    core.provider.refresh_now();
+                    Ok("refreshing every list now".into())
+                }
                 "restart" => match cmd["service"].as_str().and_then(services::Kind::from_name) {
                     Some(k) => core.services.restart(k),
                     None => Err("unknown service".into()),
@@ -1393,11 +3278,22 @@ fn run_commands(core: &Core) {
                 _ => Err(format!("this core doesn't know \"{action}\"")),
             }
         };
-        eprintln!("command {action}: {}", match &result { Ok(m) => m.clone(), Err(e) => format!("failed: {e}") });
+        eprintln!(
+            "command {action}: {}",
+            match &result {
+                Ok(m) => m.clone(),
+                Err(e) => format!("failed: {e}"),
+            }
+        );
         cmd["done"] = json!(core.link.server_now());
         cmd["ok"] = json!(result.is_ok());
-        cmd["message"] = json!(match result { Ok(m) | Err(m) => m });
-        if let Err(e) = core.link.put_record("cmd", &key, cmd) { eprintln!("command {action}: couldn't write the result: {e}"); }
-        core.status_now.store(true, std::sync::atomic::Ordering::SeqCst);
+        cmd["message"] = json!(match result {
+            Ok(m) | Err(m) => m,
+        });
+        if let Err(e) = core.link.put_record("cmd", &key, cmd) {
+            eprintln!("command {action}: couldn't write the result: {e}");
+        }
+        core.status_now
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 }
