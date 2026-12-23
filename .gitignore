@@ -31,3 +31,7 @@ desktop/libs/mpv/
 # Rust workspace builds (build output itself lives outside the repo)
 rust/dist/
 rust/target/
+
+# Codex chat attachments and Python caches
+.codex-attachments/
+__pycache__/
