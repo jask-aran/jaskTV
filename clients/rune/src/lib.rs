@@ -4,6 +4,7 @@
 
 mod icons;
 mod model;
+mod nav_grid;
 mod net;
 mod sound;
 pub mod prefs;
@@ -683,16 +684,6 @@ fn up_hold_swallows(state: TvUpHold) -> bool {
 /// apart from a physical key, so synthesis could arm a hold with no release coming
 /// (spurious jump) — bypassing the floor at the physical keydown itself removes the
 /// whole ambiguity class.
-/// Whether a fresh Up bypasses the tap floor and arms the hold: only an idle,
-/// non-repeat keydown that is neither blocked nor already on a top stop (see
-/// `up_fresh_bypasses_gate` for the policy; the arm site consumes this).
-fn up_hero_main_focused(key: Option<&str>) -> bool {
-    // The main hero stop (`hero-{page}`, ui.rs) only — not hero-prev/next/details.
-    // Narrow on purpose: the reproduced loss is hero→nav directional rejection
-    // while the hero's drawn rect is still gliding through the nav band.
-    key.is_some_and(|k| k.len() > 5 && k.starts_with("hero-") && k[5..].chars().all(|c| c.is_ascii_digit()))
-}
-
 fn up_fresh_bypasses_gate(state: TvUpHold, repeat: bool, blocked: bool, on_top_stop: bool) -> bool {
     state == TvUpHold::Idle && !repeat && !blocked && !on_top_stop
 }
@@ -1119,6 +1110,10 @@ pub struct State {
     /// `tv_follow` gain) never leaves a sticky skip for the next shelf landing; consumed by the
     /// first card/hero gain regardless of whether it matches.
     pub skip_row_memory_once: Option<String>,
+    /// The page's rows and their stops for the TV D-pad (see `nav_grid`), listed by each build.
+    pub nav_rows: RefCell<Vec<nav_grid::Row>>,
+    /// A grid step still waiting for its stop to mount.
+    nav_pending: Option<nav_grid::Pending>,
     pub carousel_active: HashMap<String, usize>,
     /// Card focus growth: the keyboard-focused card key and the pointer-hovered card key. A
     /// focused/hovered card reserves extra slot padding so neighbours move aside and the scaled
@@ -4688,6 +4683,52 @@ impl State {
         last_repeat.is_none_or(|last| due(last, interval))
     }
 
+    /// Moves TV focus one step on the page's grid (`nav_grid`). False leaves the key to Rune: off the grid,
+    /// or a plain step along a row, whose cards are mounted a screen ahead and which Rune moves without a rebuild.
+    fn grid_arrow(&mut self, key: &rune::Key, tx: &mut Tx) -> bool {
+        use nav_grid::{Dir, Step};
+        let dir = match key { rune::Key::Up => Dir::Up, rune::Key::Down => Dir::Down, rune::Key::Left => Dir::Left, rune::Key::Right => Dir::Right, _ => return false };
+        let now = tx.clock();
+        let focused = tx.focused().map(str::to_owned);
+        let Some(at) = nav_grid::cursor(self.nav_pending.as_ref(), focused.as_deref(), now).map(str::to_owned) else { return false };
+        let waiting = focused.as_deref() != Some(at.as_str());
+        let step = nav_grid::step(&self.nav_rows.borrow(), &at, dir);
+        let to = match step {
+            None => return false,
+            Some(Step::Stay) => { if waiting { self.grid_ask_again(tx); } return true; }
+            Some(Step::TopBar) => {
+                self.nav_pending = None;
+                tx.focus_when_shown(State::dest_nav_key(self.dest), true);
+                return true;
+            }
+            Some(Step::To(_)) if !waiting && matches!(dir, Dir::Left | Dir::Right) => return false,
+            Some(Step::To(to)) => to,
+            Some(Step::Enter(r)) => ui::nav_row_target(self, &self.nav_rows.borrow()[r]),
+        };
+        self.nav_pending = Some(nav_grid::Pending { to: to.clone(), from: focused, at: now });
+        self.grid_ask(to, tx);
+        true
+    }
+
+    /// Scrolls the stop's row and card into place, which mounts them, and focuses it once it shows.
+    fn grid_ask(&mut self, to: String, tx: &mut Tx) {
+        self.skip_row_memory_once = Some(to.clone());
+        let item = ui::episode_poster_reveal_key(&to);
+        let row = ui::discovery_reveal_key(self, &item);
+        tx.scroll_into_view_in("page", row.clone());
+        if row != item { tx.scroll_into_view_in("page", item); }
+        tx.focus_when_shown(to, true);
+    }
+
+    /// Rune drops a waiting focus request at any key press, so a press that moves nothing asks again.
+    fn grid_ask_again(&mut self, tx: &mut Tx) {
+        let Some(p) = &self.nav_pending else { return };
+        let to = p.to.clone();
+        if tx.focused() != Some(to.as_str()) && nav_grid::cursor(self.nav_pending.as_ref(), tx.focused(), tx.clock()) == Some(to.as_str()) {
+            self.grid_ask(to, tx);
+        }
+    }
+
     /// Shared gate for TV arrow handlers that consume a key before the window key handler
     /// (rotating carousels, shelf-heading Down entry): fresh taps obey the `MIN_TV_ARROW_STEP`
     /// minimum interval between accepted browsing moves, while held repeats (OS repeats) use
@@ -7720,6 +7761,7 @@ fn on_key_inner(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             // Still holding Up toward (or past) the nav jump: swallow repeats (flagged or
             // not) without re-arming, so focus never iterates up row by row. This capture
             // handler runs before focused-element handlers, so no element repeats either.
+            s.grid_ask_again(tx);
             return true;
         }
         if ev.key == Key::Up && !tx.key_repeat() {
@@ -7760,21 +7802,8 @@ fn on_key_inner(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
                     let at = tx.input_time().unwrap_or_else(rune::time::now);
                     s.note_accepted_arrow(false, at, tx);
                     tx.wake_after(std::time::Duration::from_secs_f64(TV_UP_HOLD));
-                    if ev.key == Key::Up && s.open.is_empty() && up_hero_main_focused(tx.focused()) {
-                        // Hero→nav, deterministically: while the hero's drawn rect is
-                        // still gliding through the nav band (reproduced at 120 ms tap
-                        // pace: hero rect y −90→69 against nav y 39–87), Rune's
-                        // directional scoring rejects every nav candidate and the tap
-                        // is lost; once settled it works. Focus the current route's
-                        // tab directly instead — a focus request, not a scored move,
-                        // so transient paint rects cannot veto it. The hold machine
-                        // above/below is untouched: still armed, repeats swallowed,
-                        // release swallowed, threshold jump re-asks the same stop.
-                        s.up_to_nav_pending = Some(tx.clock());
-                        tx.focus_when_shown(State::dest_nav_key(s.dest), true);
-                        return true;
-                    }
                 } else if !s.tv_arrow_gate(tx.key_repeat(), tx) {
+                    s.grid_ask_again(tx);
                     return true;
                 }
                 // An accepted/bypassed Up from below a top stop: if its step lands on
@@ -7783,6 +7812,8 @@ fn on_key_inner(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 if ev.key == Key::Up && !up_at_top_stop(tx.focused()) {
                     s.up_to_nav_pending = Some(tx.clock());
                 }
+                let plain = !ev.mods.ctrl && !ev.mods.cmd && !ev.mods.alt && !ev.mods.shift && !ev.mods.logo;
+                if plain && s.grid_arrow(&ev.key, tx) { return true; }
             } else {
                 s.tv_dpad_at = Some(s.clock);
                 tx.wake_after(std::time::Duration::from_millis(16));
@@ -8531,6 +8562,8 @@ pub fn start() {
         row_left: None,
         last_card_row: None,
         skip_row_memory_once: None,
+        nav_rows: RefCell::new(Vec::new()),
+        nav_pending: None,
         carousel_active: HashMap::new(),
         card_grow_focus: None,
         card_grow_hover: None,
@@ -10005,21 +10038,6 @@ mod tests {
         assert!(!title_entry_upgrade(Some(10.0), false, Some("title-back"), "title-back", true, 9.0));
         // No entry recorded: inert.
         assert!(!title_entry_upgrade(None, false, Some("title-back"), "title-back", true, 11.0));
-    }
-
-    #[test]
-    fn up_hero_main_focused_matches_only_main_hero_stop() {
-        // The intercept is deliberately narrow (reproduced hero→nav loss only):
-        // main hero stops per page index, never the prev/next/details stops.
-        assert!(up_hero_main_focused(Some("hero-0")));
-        assert!(up_hero_main_focused(Some("hero-1")));
-        assert!(!up_hero_main_focused(Some("hero-")));
-        assert!(!up_hero_main_focused(Some("hero-prev")));
-        assert!(!up_hero_main_focused(Some("hero-next")));
-        assert!(!up_hero_main_focused(Some("hero-details")));
-        assert!(!up_hero_main_focused(Some("nav-0")));
-        assert!(!up_hero_main_focused(Some("xhero-0")));
-        assert!(!up_hero_main_focused(None));
     }
 
     #[test]

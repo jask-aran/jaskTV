@@ -574,6 +574,20 @@ fn row_entry_target(s: &State, keys: &[String], carousel: Option<&str>, line: Op
     }
 }
 
+/// Lists a shelf as the page's next row for the TV D-pad (`nav_grid`). Called in page order, for every shelf,
+/// mounted or not. `head` is its heading's button.
+fn nav_row(s: &State, line: &str, stops: Vec<String>, head: Option<String>, carousel: &str) {
+    if !on_tv() || stops.is_empty() { return; }
+    s.nav_rows.borrow_mut().push(crate::nav_grid::Row {
+        line: line.to_string(), stops, head, carousel: Some(carousel.to_string()), own_sideways: rotation_carousels_on(s),
+    });
+}
+
+/// Where the D-pad enters a row: `row_entry_target`, as every other way in does.
+pub(crate) fn nav_row_target(s: &State, row: &crate::nav_grid::Row) -> String {
+    row_entry_target(s, &row.stops, row.carousel.as_deref(), Some(&row.line))
+}
+
 /// The end-card jump target for `page`: the featured hero when one exists, else the
 /// first non-`server-recent` Discovery shelf's card at `rotating_entry_index` (its
 /// remembered rotating active card when the rail rotates, otherwise the first card).
@@ -1323,6 +1337,7 @@ fn view_inner(s: &State, cx: &mut Cx<State>) -> El {
     // (elements unmounted without an `on_visible(false)`) are released (see
     // `Images::begin_view`).
     s.images.begin_view();
+    s.nav_rows.borrow_mut().clear();
     // Cached for `Play::controls_shown` (lib.rs), which can run outside a view build.
     let (w, h) = cx.window_size();
     PLAYER_WINDOW_FITS.store(player_controls_fit(w, h), std::sync::atomic::Ordering::Relaxed);
@@ -3601,6 +3616,12 @@ fn personal_sections(s: &State, kind: Option<bool>, mut page: El, w: f32, discov
         let rotating = rotation_carousels_on(s) && cont.len() + usize::from(on_tv() && discovery.is_some()) > 1;
         let end_card = on_tv() && discovery.is_some();
         if end_card { keys.push(format!("watching-discovery-{scope}")); }
+        // Poster and episode are two stops on one card, except on a rotating rail.
+        let stops = keys.iter().flat_map(|k| {
+            let episode = k.strip_suffix("-poster").filter(|_| !rotating).map(|stem| format!("{stem}-episode"));
+            std::iter::once(k.clone()).chain(episode)
+        }).collect();
+        nav_row(s, &line, stops, Some(format!("view-{:?}", PersonalCollection::Watching)), &carousel_key);
         // Row entry stores the final keys (end card included) and lands on the shelf's
         // current card at key time; see `Tv::row_entry`.
         if !keys.is_empty() { heading = heading.row_entry(keys.clone(), Some(carousel_key.clone()), Some(line.clone())); }
@@ -3649,6 +3670,7 @@ fn personal_sections(s: &State, kind: Option<bool>, mut page: El, w: f32, discov
             let rotating = rotation_carousels_on(s) && mine.len() + usize::from(on_tv() && discovery.is_some()) > 1;
             let end_card = on_tv() && discovery.is_some();
             if end_card { keys.push(format!("watchlist-discovery-{scope}")); }
+            nav_row(s, &line, keys.clone(), Some(format!("view-{:?}", PersonalCollection::Watchlist)), &carousel_key);
             if !keys.is_empty() { heading = heading.row_entry(keys.clone(), Some(carousel_key.clone()), Some(line.clone())); }
             // Lazy on TV past the shelf threshold (see the Continue shelf above and
             // `carousel_keys_virtual`); every other case keeps the eager cards.
@@ -4175,6 +4197,20 @@ fn home_page(s: &State, i: usize, w: f32, h: f32) -> El {
     // (`shelf_virtual_eligible`); desktop keeps the eager column.
     let vertical_discovery = (on_tv() || phone_layout()) && !rotation_carousels_on(s) && vertical_discovery_home(home);
     let mut discovery_descs: Vec<DiscoveryShelf> = Vec::new();
+    // The D-pad's rows, in the order the page shows them: server-recent sits in Your Content, above the hero.
+    let card_keys = |shelf: &Shelf| (0..shelf.items.len()).map(|n| format!("{}-{n}", shelf.id)).collect::<Vec<_>>();
+    for shelf in home.shelves.iter().filter(|shelf| shelf.id == "server-recent" && !shelf.items.is_empty()) {
+        let mut stops = card_keys(shelf);
+        if on_tv() && discovery_target.is_some() { stops.push(format!("server-recent-discovery-{i}")); }
+        nav_row(s, &format!("line-{i}-{}", shelf.id), stops, Some(format!("seeall-{i}-{}", shelf.id)), &format!("shelf-{i}-{}", shelf.id));
+    }
+    if on_tv() && !home.featured.is_empty() {
+        let stops = [format!("hero-{i}"), "hero-prev".into(), "hero-details".into(), "hero-next".into()].into();
+        s.nav_rows.borrow_mut().push(crate::nav_grid::Row { line: format!("hero-{i}"), stops, own_sideways: true, ..Default::default() });
+    }
+    for shelf in home.shelves.iter().filter(|shelf| shelf.id != "server-recent") {
+        nav_row(s, &format!("line-{i}-{}", shelf.id), card_keys(shelf), None, &format!("shelf-{i}-{}", shelf.id));
+    }
 
     for (index, shelf) in home.shelves.iter().enumerate() {
         let line = format!("line-{i}-{}", shelf.id);
@@ -4648,6 +4684,7 @@ fn home_dest_page(s: &State, w: f32, _h: f32) -> El {
         let ahead = lookahead(&recent, false, if on_tv() { 4 } else { 8 });
         let keys: Vec<String> = recent.iter().enumerate().map(|(n, card)| format!("recent-{}-{n}", card.key)).collect();
         let mut heading = heading;
+        nav_row(s, line, keys.clone(), Some("home-recent-all".into()), "recently-added");
         if !keys.is_empty() { heading = heading.row_entry(keys.clone(), Some("recently-added".into()), Some(line.to_string())); }
         let rotating = rotation_carousels_on(s) && recent.len() > 1;
         // Lazy on TV past the shelf threshold (see `carousel_keys_virtual`); the
