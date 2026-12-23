@@ -1776,10 +1776,9 @@ impl Link {
             }
             // Taken: this is now the account's copy (catch-up skips what core wrote itself, by its stamp).
             // Nearby updates may already have advanced a position while the request was in flight.
-            if matches!(coll, "fv" | "cw" | "sk")
-                || (coll == "st"
-                    && (key == "jellyfinConnection" || key.starts_with("jellyfinConnection:")))
-            {
+            // Playlists and settings must take their value here too: their stamp alone would make every later
+            // catch-up skip the record, and this device would go on serving the value it held before.
+            if matches!(coll, "fv" | "cw" | "sk" | "pl" | "st") {
                 if let Some(r) = records::open(&k, &sealed) {
                     Self::apply_client_record(&mut synced, r);
                 }
@@ -2460,6 +2459,59 @@ mod tests {
         let path = dir.join("jasktv-core-state.json");
         std::fs::write(&path, serde_json::to_string(&saved).unwrap()).unwrap();
         (dir.clone(), Link::load(path, server, 7000, "full", vec![]))
+    }
+
+    /// An account server that accepts every record written to it, for `count` requests.
+    fn accepting_server(count: usize) -> String {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for seq in 1..=count {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = v.trim().parse().unwrap();
+                    }
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                let sent: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                let accepted: Vec<_> = sent["records"].as_array().unwrap().iter()
+                    .map(|r| serde_json::json!({ "id": r["id"], "seq": seq }))
+                    .collect();
+                let reply = serde_json::json!({ "seq": seq, "accepted": accepted, "stale": [], "now": now_ms() }).to_string();
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len()).unwrap();
+            }
+        });
+        url
+    }
+
+    /// A setting changed while signed in must read back changed, here and after a restart: keeping only
+    /// its stamp left the old value in place for good, as catch-up then skips the record.
+    #[test]
+    fn accepted_settings_and_playlists_replace_the_local_value() {
+        let url = accepting_server(4);
+        let (dir, link) = load_saved("accepted", Saved { server: Some(url.clone()), ..complete_saved() }, &url);
+        for value in [1, 2] {
+            link.put_record("st", "desktop.subtitles", serde_json::json!(value)).unwrap();
+            assert_eq!(link.synced(|s| s.settings.get("desktop.subtitles").cloned()), Some(serde_json::json!(value)));
+        }
+        link.put_record("pl", "p1", serde_json::json!({ "name": "One" })).unwrap();
+        assert!(link.synced(|s| s.playlists.contains_key("p1")));
+        link.remove_and_share("st", "desktop.subtitles", |_| {}).unwrap();
+        assert!(link.synced(|s| !s.settings.contains_key("desktop.subtitles")));
+        drop(link);
+        let link = Link::load(dir.join("jasktv-core-state.json"), &url, 7000, "full", vec![]);
+        assert!(link.synced(|s| s.playlists.contains_key("p1")), "kept across a restart");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
