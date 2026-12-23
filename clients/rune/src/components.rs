@@ -522,24 +522,20 @@ fn carousel_edges(keys: &[String]) -> (String, String) {
     (first, right)
 }
 
-/// Cards above this count make a TV shelf worth virtualizing horizontally: at or below
-/// it every card mounts exactly as before (small shelves keep the exact eager path).
+/// Cards above this count make a shelf worth mounting lazily: at or below it every card mounts.
 pub(crate) const VIRTUAL_SHELF_MIN: usize = 12;
 
-/// Pure core of [`shelf_virtual_eligible`]: only TV virtualizes a shelf horizontally;
-/// phone/desktop keep eager strips because off-TV card slots dynamically pad their
-/// horizontal width on focus (and animate it), which breaks the uniform column pitch.
-fn shelf_virtual_eligible_for(tv: bool, rotating: bool, count: usize) -> bool {
-    tv && !rotating && count > VIRTUAL_SHELF_MIN
+/// Pure core of [`shelf_virtual_eligible`].
+fn shelf_virtual_eligible_for(still_slots: bool, rotating: bool, count: usize) -> bool {
+    still_slots && !rotating && count > VIRTUAL_SHELF_MIN
 }
 
-/// Whether a shelf of `count` cards should mount lazily horizontally on this build:
-/// TV only (desktop and phones keep the eager horizontal path; phones virtualize
-/// whole Discovery shelves vertically in ui.rs), never while the rotating rail is on
-/// (that mode needs every slot measured and mounted), and only past
+/// Whether a shelf of `count` cards mounts only the ones near the screen: TV and phones, whose card
+/// slots never change width (`ui::still_slots`; a desktop slot widens on focus, which breaks the uniform
+/// pitch), never while the rotating rail is on (it needs every slot measured), and only past
 /// [`VIRTUAL_SHELF_MIN`].
 pub(crate) fn shelf_virtual_eligible(s: &State, count: usize) -> bool {
-    shelf_virtual_eligible_for(crate::ui::on_tv(), crate::ui::rotation_carousels_on(s), count)
+    shelf_virtual_eligible_for(crate::ui::still_slots(), crate::ui::rotation_carousels_on(s), count)
 }
 
 /// Version for a virtual shelf's row keys/heights: changes whenever the key list, its
@@ -898,7 +894,9 @@ fn carousel_at_impl(s: &State, key: String, inset: f32, children: Vec<El>, edges
     if crate::ui::on_tv() { strip = strip.directional_focus(); }
     let hovered = key.clone();
     let mut wrap = el().key(format!("{key}-carousel")).w_full().child(strip)
-        .on_hover_change(move |s: &mut State, on: bool, _: &mut Tx| {
+        .on_hover_change(move |s: &mut State, on: bool, tx: &mut Tx| {
+            // The hover arrows are for a mouse; on a phone a touch would only rebuild the page.
+            if crate::ui::phone_layout() { tx.live_only(); return; }
             if on { s.hover_row = Some(hovered.clone()); } else if s.hover_row.as_deref() == Some(&hovered) { s.hover_row = None; }
         });
     if s.hover_row.as_deref() == Some(key.as_str()) {
@@ -914,7 +912,7 @@ fn carousel_at_impl(s: &State, key: String, inset: f32, children: Vec<El>, edges
 /// nothing is built for cards outside the mounted window — the same capture pattern the
 /// catalogue grid uses for its rows).
 ///
-/// When [`shelf_virtual_eligible`] says no (desktop/phone, rotating mode, or a small
+/// When [`shelf_virtual_eligible`] says no (desktop, rotating mode, or a small
 /// shelf), this builds every card through `build` in index order and delegates to
 /// `carousel_at_keys`, so the strip is exactly the eager one (the caller passes its
 /// real per-shelf `rotating` flag through `build`, so the rotating rail still gets its
@@ -924,7 +922,7 @@ fn carousel_at_impl(s: &State, key: String, inset: f32, children: Vec<El>, edges
 /// row with `overscan` viewports each side, so Left/Right stepping always has the next
 /// card mounted and a jump to a remembered card is revealed by the caller's
 /// `scroll_into_view_in("page", ..)` before focus (see `row_entry` in ui.rs). `est_w`
-/// is the uniform slot pitch: on TV a non-rotating slot is exactly the card width
+/// is the uniform slot pitch: on TV and phones a non-rotating slot is exactly the card width
 /// (paint-only growth, no layout pad — see `media_card` in ui.rs), and the growth
 /// reserve lives in the strip's end padding (`shelf_end_padding`), not in the pitch, so
 /// the estimate is exact and `virtual_row_heights` pins it for unmounted cards too.
@@ -975,7 +973,9 @@ pub fn carousel_keys_virtual(s: &State, key: String, inset: f32, keys: Vec<Strin
     if crate::ui::on_tv() { strip = strip.directional_focus(); }
     let hovered = key.clone();
     let mut wrap = el().key(format!("{key}-carousel")).w_full().child(strip)
-        .on_hover_change(move |s: &mut State, on: bool, _: &mut Tx| {
+        .on_hover_change(move |s: &mut State, on: bool, tx: &mut Tx| {
+            // The hover arrows are for a mouse; on a phone a touch would only rebuild the page.
+            if crate::ui::phone_layout() { tx.live_only(); return; }
             if on { s.hover_row = Some(hovered.clone()); } else if s.hover_row.as_deref() == Some(&hovered) { s.hover_row = None; }
         });
     if s.hover_row.as_deref() == Some(key.as_str()) {
@@ -1386,6 +1386,6 @@ mod tests {
         assert!(shelf_virtual_eligible_for(true, false, 13));
         assert!(!shelf_virtual_eligible_for(true, false, 12), "small shelf stays eager");
         assert!(!shelf_virtual_eligible_for(true, true, 13), "rotating rail needs every slot measured");
-        assert!(!shelf_virtual_eligible_for(false, false, 100), "phone/desktop slots grow horizontally on focus");
+        assert!(!shelf_virtual_eligible_for(false, false, 100), "desktop slots widen on focus");
     }
 }

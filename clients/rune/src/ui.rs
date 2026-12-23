@@ -106,6 +106,7 @@ pub(crate) fn set_glass(setting: u8) {
 /// spatial engine (directional focus, auto-reveal, modal traps) runs on every platform, and mouse
 /// hover/click are unaffected (the ring is keyboard-only). `on_tv()` still drives layout choices.
 pub(crate) trait Tv {
+    fn on_shown(self, f: impl Fn(&mut State, bool, &mut Tx) + 'static) -> Self;
     fn tv(self) -> Self;
     fn tv_inner_ring(self) -> Self;
     fn tv_scope(self) -> Self;
@@ -116,6 +117,20 @@ pub(crate) trait Tv {
     fn tv_pointer_context(self, card: &Card, watching: Option<&Watching>, me: &str) -> Self;
 }
 impl Tv for El {
+    /// `on_visible` for work the page itself does not show: asking for artwork or details, or a flag `poll`
+    /// reads. Rune takes any other `on_visible` as a state change and reruns the whole view for it, which while
+    /// scrolling is one full page rebuild per card that comes on screen (about 12 ms on a Galaxy S25). What the
+    /// handler asks for redraws the page itself when it arrives. A handler that changes something `view` reads
+    /// must use `on_visible`.
+    fn on_shown(self, f: impl Fn(&mut State, bool, &mut Tx) + 'static) -> El {
+        self.on_visible(move |s: &mut State, visible, tx: &mut Tx| {
+            f(s, visible, tx);
+            // `poll` schedules artwork retries and starts the waves; a poll alone rebuilds nothing.
+            tx.wake_after(std::time::Duration::from_millis(16));
+            // On the web an asked-for image is there at once, with no arrival to redraw the page.
+            if !cfg!(target_arch = "wasm32") { tx.live_only(); }
+        })
+    }
     /// The backdrop and details that follow the pointer over a card follow the keyboard's focus too.
     /// In a row of cards (`line`), focus also brings the row up to a fixed line just under the bar, as the Compose
     /// app (and Netflix) does, so moving down the page always shows the focused row in the same place.
@@ -128,8 +143,7 @@ impl Tv for El {
         // The hero art's focus overlay is the one place `view` reads `card_grow_focus`
         // on TV (see `hero` below); every other TV slot is focus-independent now, so a
         // TV focus gain/loss changes nothing the view reads and must not rebuild the
-        // page. Off TV nothing changes: the dynamic growth pad (and the hero overlay)
-        // still rebuild as before.
+        // page. The same holds on phones; desktop's growth pad still rebuilds.
         let hero = me.starts_with("hero-");
         self.on_focus_change(move |s: &mut State, on: bool, tx: &mut Tx| {
             follow(s, on, tx);
@@ -139,7 +153,7 @@ impl Tv for El {
             } else if s.card_grow_focus.as_deref() == Some(me.as_str()) {
                 s.card_grow_focus = None;
             }
-            let live_only = on_tv() && !hero;
+            let live_only = still_slots() && !hero;
             let Some(l) = &line else {
                 // A hero gain is an excursion out of the shelves (Up from a card
                 // to the hero/nav, or Down from nav onto the hero): clearing
@@ -182,8 +196,8 @@ impl Tv for El {
                     // before the reveal's mount landed, and silently missed).
                     // Reveal selector: the bare key here (not `discovery_reveal_key`'s
                     // row path) — focus just landed in this row, so its vertical row
-                    // is already mounted and only the horizontal column (when present;
-                    // phones keep horizontal shelves eager) can be missing; a remembered
+                    // is already mounted and only the horizontal column (when present)
+                    // can be missing; a remembered
                     // *episode* stop additionally reveals by its poster item key
                     // (`episode_poster_reveal_key`), since the episode stop is a
                     // descendant of that virtual item. If the pending ask is superseded
@@ -262,7 +276,7 @@ impl Tv for El {
             if on { s.set_card_context(&me, &card, watching.as_ref()); }
             // `tv_focus_ctx` is read at menu-open/event time, never by `view`, so on TV
             // this chained step (hero keys excepted, as in `tv_follow`) needs no rebuild.
-            if on_tv() && !me.starts_with("hero-") { tx.live_only(); }
+            if still_slots() && !me.starts_with("hero-") { tx.live_only(); }
         })
     }
     /// Mouse/touch long-press (hold ~550 ms) or right-click on a card opens the same context menu
@@ -1019,6 +1033,17 @@ fn card_grow_focused(s: &State, key: &str) -> bool {
     s.card_grow_focus.as_deref().is_some_and(|f| grow_key_matches(f, key))
 }
 
+/// Whether card slots keep one width whatever is focused or hovered (TV and phones): growth there is
+/// paint-only, so a focus or hover change alters nothing `view` reads and shelves can mount lazily.
+/// Desktop slots widen and push their neighbours aside.
+pub(crate) fn still_slots() -> bool { on_tv() || phone_layout() }
+
+/// The tallest caption a phone card draws: a title of two lines when `titles`, one or two lines of facts, the ratings.
+fn phone_caption_h(titles: bool, facts: f32) -> f32 {
+    let title = if titles { 5.0 + 2.0 * 14.0 * 1.35 } else { 0.0 };
+    title + 5.0 + facts * 12.0 * 1.35 + 3.0 + 16.0
+}
+
 fn card_grow_pads(s: &State, key: &str) -> bool {
     card_grow_focused(s, key) || (on_tv() && card_grow_active(s, key))
 }
@@ -1054,7 +1079,7 @@ pub(crate) fn art(s: &State, src: Option<&str>, size: &str, b: El) -> El {
     let owner = format!("art-owned|{url}");
     s.images.note_present(&owner, &url);
     picture(b, s.images.get(&s.handle, &url))
-        .on_visible(move |s: &mut State, visible, _| {
+        .on_shown(move |s: &mut State, visible, _| {
             s.images.set_visible(&s.handle, &owner, &url, visible);
         })
 }
@@ -1084,7 +1109,7 @@ fn hero_art(s: &State, src: Option<&str>, w: f32) -> El {
         None => el().w_full().h_full(),
     };
     match (owner, url) {
-        (Some(owner), Some(url)) => base.on_visible(move |s: &mut State, visible, _| {
+        (Some(owner), Some(url)) => base.on_shown(move |s: &mut State, visible, _| {
             s.images.set_visible(&s.handle, &owner, &url, visible);
         }),
         _ => base,
@@ -1208,7 +1233,7 @@ fn card_art(s: &State, card: &Card, wide: bool, override_art: Option<&str>, b: E
             .child(icon(if card.show { &icons::TV } else { &icons::MOVIE }, if wide { 36.0 } else { 29.0 }).color(white(0.25)))
     };
     b.key(format!("art-{}", card.key)).child(surface)
-        .on_visible(move |s: &mut State, visible, _| {
+        .on_shown(move |s: &mut State, visible, _| {
             if let (Some(owner), Some(url)) = (owner_main.as_ref(), url.as_ref()) {
                 s.images.set_visible(&s.handle, owner, url, visible);
             }
@@ -1223,7 +1248,7 @@ fn lookahead(cards: &[Card], wide: bool, count: usize) -> impl Fn(usize, El) -> 
     let urls: std::rc::Rc<[Option<String>]> = cards.iter().map(|c| card_image(c, wide)).collect();
     move |i, e| {
         let urls = urls.clone();
-        e.on_visible(move |s: &mut State, visible, _| {
+        e.on_shown(move |s: &mut State, visible, _| {
             if visible {
                 for url in urls[i + 1..].iter().take(count).flatten() {
                     s.images.request(&s.handle, url, true);
@@ -2568,7 +2593,7 @@ fn continue_card(s: &State, item: &Watching, width: f32, key: String, line: Opti
     match (logo, logo_owner) {
         (Some(url), Some(owner)) => {
             s.images.note_present(&owner, &url);
-            card.on_visible(move |s: &mut State, visible, _| {
+            card.on_shown(move |s: &mut State, visible, _| {
                 s.images.set_visible(&s.handle, &owner, &url, visible);
             })
         }
@@ -3018,7 +3043,7 @@ fn media_card(s: &State, card: &Card, width: f32, key: String, line: Option<&str
                     s.images.note_present(&owner, &u);
                     let load = u.clone();
                     picture(b, s.images.visible_image_fb(&s.handle, &base, &u))
-                        .on_visible(move |st: &mut State, visible, _| {
+                        .on_shown(move |st: &mut State, visible, _| {
                             st.images.set_visible(&st.handle, &owner, &load, visible);
                         })
                 }
@@ -3151,7 +3176,7 @@ fn media_card(s: &State, card: &Card, width: f32, key: String, line: Option<&str
         s.images.note_present(&owner, &url);
         let thumb = picture(el().w(tw).h(tw * 9.0 / 16.0).radius(if tv { 5.0 } else { 6.0 }).clip_rounded(if tv { 5.0 } else { 6.0 })
             .fill(c(0x282522)).border(1.0, white(0.35)), s.images.visible_image_fb(&s.handle, &still_base, &url))
-            .on_visible(move |s: &mut State, visible, _| {
+            .on_shown(move |s: &mut State, visible, _| {
                 s.images.set_visible(&s.handle, &owner, &url, visible);
             });
         img = img.child(el().pin(None, None, Some(6.0), Some(6.0 + lift)).child(thumb));
@@ -3257,7 +3282,7 @@ fn media_card(s: &State, card: &Card, width: f32, key: String, line: Option<&str
             if let Some(Some(score)) = s.card_imdb_scores.get(&title) {
                 ratings = ratings.child(card_rating("IMDb", score.clone(), c(0xF5C518)));
             }
-            details = details.on_visible(move |s: &mut State, visible, _| {
+            details = details.on_shown(move |s: &mut State, visible, _| {
                 if visible {
                     s.load_card_imdb_score(title);
                     if landscape { s.load_card_artwork(title); }
@@ -3282,7 +3307,7 @@ fn media_card(s: &State, card: &Card, width: f32, key: String, line: Option<&str
             }
             // TV slots ignore hover growth (paint-only scale, below), and the dwell
             // prewarm above is poll-only state: no view rebuild on TV.
-            if on_tv() { tx.live_only(); }
+            if still_slots() { tx.live_only(); }
         })
         .child(details);
     if can_save {
@@ -3398,7 +3423,7 @@ fn media_card(s: &State, card: &Card, width: f32, key: String, line: Option<&str
     let pad_y = total_h * extra * 0.5 + 1.0;
     let pad_x = if shelf_rotating {
         width * extra * 0.5
-    } else if on_tv() {
+    } else if still_slots() {
         0.0
     } else if card_grow_pads(s, &key) {
         width * extra * 0.5
@@ -3406,8 +3431,16 @@ fn media_card(s: &State, card: &Card, width: f32, key: String, line: Option<&str
         0.0
     };
     let slot = el().key(format!("{key}-slot")).w(width + 2.0 * pad_x)
-        .pl(pad_x).pr(pad_x).pt(pad_y).pb(pad_y)
-        .motion(rune::Spring::new(0.08, 0.0)).frame_motion(grow_curve);
+        .pl(pad_x).pr(pad_x).pt(pad_y).pb(pad_y);
+    // Phone shelves mount only the cards near the screen: each keeps room for its longest caption, so a
+    // shelf is one height whichever cards are mounted.
+    if phone_layout() && !shelf_rotating {
+        // A film's facts are only its year; a status or a caption can wrap.
+        let facts = if card.status.is_some() || opts.caption.is_some() { 2.0 } else { 1.0 };
+        let slot = if captions > 0.0 { slot.min_h(top + height + phone_caption_h(wide || s.prefs.show_card_titles(false), facts) + 2.0 * pad_y) } else { slot };
+        return slot.child(surface);
+    }
+    let slot = slot.motion(rune::Spring::new(0.08, 0.0)).frame_motion(grow_curve);
     // No layout animation where the slot width is focus-independent (rotating, or TV):
     // there is no focus/hover layout change to animate — only the rail/reveal glide and
     // the paint scale move. Off TV the dynamic pad above still springs neighbours aside.
@@ -3861,7 +3894,7 @@ fn discovery_shelf_view(s: &State, page_i: usize, d: &DiscoveryShelf) -> El {
                 poster_card(s, &items[n], width, format!("{id}-{n}"), Some(&line_c), false)
             })
         })
-        .on_visible(move |s: &mut State, visible, _| {
+        .on_shown(move |s: &mut State, visible, _| {
             if !visible { return; }
             if let Some(home) = &s.homes[page_i] {
                 // One shelf ahead of speculative warming on TV/phone (the next shelf's own
@@ -4033,7 +4066,7 @@ mod discovery_virtual_tests {
         // (10 + 14.5*1.25 = 28.125), not the phone's 96/116 + 30.
         let tv_wide = super::tv_metrics::CARD_CAPTION_WIDE_H;
         let expected_tv = 10.0 + super::tv_metrics::SECTION_TITLE * 1.25 + 12.0 + 4.0
-            + (5.0 + (200.0 * 9.0 / 16.0).max(super::tv_metrics::CARD_H_FLOOR_WIDE) + tv_wide) * 1.0 + 2.0;
+            + (5.0 + (200.0_f32 * 9.0 / 16.0).max(super::tv_metrics::CARD_H_FLOOR_WIDE) + tv_wide) * 1.0 + 2.0;
         assert!((discovery_shelf_height_for(true, false, true, 200.0, 8, 1.0) - expected_tv).abs() < 0.01);
         // Empty shelf is heading + gap + strip padding only.
         assert!((discovery_shelf_height_for(false, true, false, 100.0, 0, 1.08) - 46.0).abs() < 0.01);
@@ -4138,12 +4171,8 @@ fn home_page(s: &State, i: usize, w: f32, h: f32) -> El {
     // in the loop and mounted by `discovery_shelves_virtual` after it; Your Content
     // (personal shelves + server-recent) stays eager above Discovery, and the hero
     // and Discovery title stay mounted before the list either way.
-    // TV and phones lazy-mount Discovery shelves as vertical rows; desktop keeps the eager
-    // column. Phones previously built every shelf/card eagerly, which made flinging Movies and
-    // Shows much slower than the virtualized Library grid and the smaller Home page. Phone
-    // shelves themselves keep eager horizontal cards: non-TV card slots grow their horizontal
-    // padding per focused card, so a uniform horizontal virtual column estimate would not match
-    // their pitch; vertical shelf virtualization still skips off-screen shelves entirely.
+    // TV and phones lazy-mount Discovery shelves as vertical rows, and each long shelf its cards
+    // (`shelf_virtual_eligible`); desktop keeps the eager column.
     let vertical_discovery = (on_tv() || phone_layout()) && !rotation_carousels_on(s) && vertical_discovery_home(home);
     let mut discovery_descs: Vec<DiscoveryShelf> = Vec::new();
 
@@ -4236,7 +4265,7 @@ fn home_page(s: &State, i: usize, w: f32, h: f32) -> El {
         };
         let shelf_view = col().key(line).w_full().gap(12.0).child(shelf_head)
             .child(carousel_el
-            .on_visible(move |s: &mut State, visible, _| {
+            .on_shown(move |s: &mut State, visible, _| {
                 if !visible { return; }
                 if let Some(home) = &s.homes[i] {
                     // One shelf ahead of speculative warming on TV/phone (the next shelf's own
@@ -4297,7 +4326,7 @@ fn home_page(s: &State, i: usize, w: f32, h: f32) -> El {
 /// `discovery_section`; desktop relies on the root ambient waves.
 fn discovery_section_host(content: El) -> El {
     el().key("discovery").w_full()
-        .on_visible(|s: &mut State, visible, _| { s.waves_visible = visible; })
+        .on_shown(|s: &mut State, visible, _| { s.waves_visible = visible; })
         .child(content)
 }
 
@@ -4307,7 +4336,7 @@ fn discovery_section_host(content: El) -> El {
 /// hero. Phone/desktop mount the shader once at the root instead (see `ambient_waves`).
 fn discovery_section(s: &State, content: El, w: f32) -> El {
     let mut host = el().key("discovery").w_full()
-        .on_visible(|s: &mut State, visible, _| { s.waves_visible = visible; });
+        .on_shown(|s: &mut State, visible, _| { s.waves_visible = visible; });
     if on_tv() && s.waves_mode() != "off" {
         let wash = c(CANVAS);
         host = host
@@ -4437,7 +4466,7 @@ fn hero(s: &State, home: &Home, i: usize, w: f32, h: f32) -> El {
             if next != pos { tx.focus_when_shown(hero_stops[next].clone(), true); }
             true
         })
-        .on_visible(move |s: &mut State, visible, tx| {
+        .on_shown(move |s: &mut State, visible, tx| {
             if visible {
                 s.hero_at = s.clock;
                 tx.wake_after(std::time::Duration::from_secs_f64(crate::HERO_INTERVAL));
@@ -4543,7 +4572,7 @@ fn title_art(s: &State, logo: Option<&str>, name: &str, max_w: f32, max_h: f32) 
         }
     }
     match (owner, url) {
-        (Some(owner), Some(url)) => base.on_visible(move |s: &mut State, visible, _| {
+        (Some(owner), Some(url)) => base.on_shown(move |s: &mut State, visible, _| {
             s.images.set_visible(&s.handle, &owner, &url, visible);
         }),
         _ => base,
@@ -4860,7 +4889,7 @@ fn title_page(s: &State, open: &crate::Open, w: f32, h: f32) -> El {
                 .linear_gradient(std::f32::consts::PI, [(0.0, black(0.32)), (0.16, black(0.0)),
                     (0.55, wash.alpha(0.0)), (0.76, wash.alpha(0.50)), (0.91, wash.alpha(0.94)), (1.0, wash)]));
         if let (Some(owner), Some(url)) = (backdrop_owner, backdrop_url) {
-            artwork = artwork.on_visible(move |s: &mut State, visible, _| {
+            artwork = artwork.on_shown(move |s: &mut State, visible, _| {
                 s.images.set_visible(&s.handle, &owner, &url, visible);
             });
         }
@@ -4908,7 +4937,7 @@ fn title_page(s: &State, open: &crate::Open, w: f32, h: f32) -> El {
                             let owner = format!("title-backdrop|{url}");
                             s.images.note_present(&owner, &url);
                             picture(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)), s.images.get(&s.handle, &url))
-                                .on_visible(move |s: &mut State, visible, _| {
+                                .on_shown(move |s: &mut State, visible, _| {
                                     s.images.set_visible(&s.handle, &owner, &url, visible);
                                 })
                         }
@@ -4977,7 +5006,7 @@ fn title_badges(s: &State, card: &Card, page: Option<&TitlePage>, d: Option<&Det
         let width = (14.0 * iw as f32 / ih.max(1) as f32).min(64.0);
         let mut mark = el().size(width, 14.0).pixels_fit(img.pixels(), SurfaceFit::Fit).pixels_tint(Color::WHITE);
         if let (Some(owner), Some(url)) = (logo_owner, logo_url) {
-            mark = mark.on_visible(move |s: &mut State, visible, _| {
+            mark = mark.on_shown(move |s: &mut State, visible, _| {
                 s.images.set_visible(&s.handle, &owner, &url, visible);
             });
         }
@@ -7509,7 +7538,7 @@ fn cast_card(s: &State, p: &Person, n: usize, rotating: bool) -> El {
     let pad_y = (if on_tv() { 119.0 } else { 140.0 }) * extra * 0.5 + 1.0;
     let pad_x = if rotating {
         card_w * extra * 0.5
-    } else if on_tv() {
+    } else if still_slots() {
         0.0
     } else if card_grow_pads(s, &key) {
         card_w * extra * 0.5
@@ -7594,7 +7623,7 @@ fn ref_card(s: &State, r: &TitleRef, key: String, rotating: bool) -> El {
     // focus-independent at the ungrown width and the paint scale grows into the row gap.
     let pad_x = if rotating {
         card_w * extra * 0.5
-    } else if on_tv() {
+    } else if still_slots() {
         0.0
     } else if card_grow_pads(s, &key) {
         card_w * extra * 0.5

@@ -1127,11 +1127,10 @@ pub fn image_prepared(handle: &AppHandle<State>, target: String, priority: Image
 /// download worker) paces the flushes, and each flush is *bounded* — at most a few
 /// foreground (or fewer speculative) applies, and at most ~1–2 ms of apply work, per UI
 /// update — so a slow frame cannot accumulate an unbounded drain behind it, speculative
-/// completions cannot ride along and rebuild the page animated, and only a foreground
-/// flush asks for `Tx::animated` (the desired card transitions); speculative flushes
-/// apply silently in their own updates. Backlog past a budget stays queued for the next
-/// batch window. Arrivals carry their route generation and are dropped at drain time
-/// if the route has moved on.
+/// completions cannot hold back foreground ones. A flush does not rebuild the page itself:
+/// `Images::redraw_soon` shows several flushes with one rebuild. Backlog past a budget
+/// stays queued for the next batch window. Arrivals carry their route generation and are
+/// dropped at drain time if the route has moved on.
 #[cfg(not(target_arch = "wasm32"))]
 struct Arrival {
     url: String,
@@ -1425,12 +1424,7 @@ fn batcher_loop(foreground: bool) {
         // requeue below and clears only after it.
         handle.update(move |s, tx| {
             let _scheduled_guard = scheduled_guard;
-            // Only a foreground batch asks for animated transitions. Omitting
-            // `animated()` on a speculative batch changes animation policy only:
-            // the update still reports changed to Rune, so the normal commit and
-            // rebuild for the slot writes still happen next frame — this does not
-            // avoid a page rebuild.
-            if foreground { tx.animated(); }
+            s.images.redraw_soon(tx);
             let start = std::time::Instant::now();
             let mut rest: Vec<Arrival> = Vec::new();
             let mut applying = true;
@@ -1524,7 +1518,7 @@ mod tests {
         let entries = vec![(Speculative, 1, 7), (Nearby, 2, 7), (Visible, 3, 7)];
         assert_eq!(pick_all(entries, 7, 2, 2), vec![3]); // slots full: only Visible runs
         let entries = vec![(Speculative, 1, 7), (Nearby, 2, 7)];
-        assert_eq!(pick_all(entries, 7, 2, 2), Vec::<u64>::new());
+        assert_eq!(pick_all(entries.clone(), 7, 2, 2), Vec::<u64>::new());
         assert_eq!(pick_all(entries, 7, 1, 2), vec![2, 1]); // one slot: Nearby before Speculative
     }
 
@@ -1764,7 +1758,7 @@ mod tests {
         assert_eq!(a, image_key(b"poster-bytes"));
         assert_ne!(a, image_key(b"other-bytes"));
         use sha2::{Digest, Sha256};
-        assert_ne!(a, Sha256::digest(b"poster-bytes").into()); // domain prefix differs
+        assert_ne!(a, <[u8; 32]>::from(Sha256::digest(b"poster-bytes"))); // domain prefix differs
     }
 
     #[test]

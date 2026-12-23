@@ -613,6 +613,9 @@ fn preload_order(route_home: Option<usize>) -> Vec<Option<usize>> {
     order
 }
 
+/// How long arrived artwork and ratings wait to be shown together (see `Images::redraw_soon`).
+const ART_REDRAW: f64 = 0.1;
+
 /// Hold duration before a held Up on TV jumps focus to the top navigation bar.
 pub(crate) const TV_UP_HOLD: f64 = 0.45;
 
@@ -1270,6 +1273,8 @@ pub struct Images {
     slots: RefCell<HashMap<String, ImageSlot>>,
     access: Cell<u64>,
     last_prune: Cell<f64>,
+    /// When the page should next be rebuilt for arrivals it has not shown yet (see `redraw_soon`).
+    redraw_at: Cell<Option<f64>>,
     /// View generation, bumped once per `view()` build (see `begin_view`). Slots stamped
     /// with the current generation participated in the latest build; older generations
     /// are offscreen or unmounted and prune before current-build slots. This is build
@@ -1432,6 +1437,7 @@ impl Images {
             slots: RefCell::new(HashMap::new()),
             access: Cell::new(0),
             last_prune: Cell::new(0.0),
+            redraw_at: Cell::new(None),
             generation: Cell::new(0),
             route_epoch: Cell::new(0),
             visible: RefCell::new(HashMap::new()),
@@ -1458,7 +1464,30 @@ impl Images {
     pub(crate) fn begin_view(&self) {
         let generation = self.generation.get().wrapping_add(1);
         self.generation.set(generation);
+        self.redraw_at.set(None);
         self.release_stale_owners(generation);
+    }
+
+    /// Shows arrived artwork or ratings with one rebuild for everything that lands within `ART_REDRAW`,
+    /// instead of one each: while scrolling into new rows they land on nearly every frame, and a rebuild
+    /// takes longer than a frame. Any other rebuild in the meantime shows them too (`begin_view`).
+    pub(crate) fn redraw_soon(&self, tx: &mut Tx) {
+        tx.live_only();
+        if self.redraw_at.get().is_none() {
+            self.redraw_at.set(Some(tx.clock() + ART_REDRAW));
+            tx.wake_after(std::time::Duration::from_secs_f64(ART_REDRAW));
+        }
+    }
+
+    /// Whether the rebuild `redraw_soon` asked for is due now.
+    fn redraw_due(&self, now: f64, tx: &mut Tx) -> bool {
+        let Some(at) = self.redraw_at.get() else { return false };
+        if now < at {
+            tx.wake_after(std::time::Duration::from_secs_f64(at - now));
+            return false;
+        }
+        self.redraw_at.set(None);
+        true
     }
 
     /// Registers (counted) that artwork element `owner` is showing `url` on screen, or
@@ -4890,7 +4919,8 @@ impl State {
         self.card_imdb_scores.insert(title, None);
         let (show, id) = title;
         let kind = if show { "show" } else { "movie" };
-        net::get(&self.handle, &format!("/api/scores/{kind}/{id}"), move |s, result: Result<serde_json::Value, String>, _| {
+        net::get(&self.handle, &format!("/api/scores/{kind}/{id}"), move |s, result: Result<serde_json::Value, String>, tx| {
+            s.images.redraw_soon(tx);
             match result {
                 Ok(v) => { s.card_imdb_scores.insert(title, v["imdb"].as_str().map(str::to_owned)); }
                 Err(_) => { s.card_imdb_scores.remove(&title); }
@@ -4903,7 +4933,8 @@ impl State {
         self.card_artwork.insert(title, None);
         let (show, id) = title;
         let kind = if show { "show" } else { "movie" };
-        net::get(&self.handle, &format!("/api/card-art/{kind}/{id}"), move |s, result: Result<CardArtwork, String>, _| {
+        net::get(&self.handle, &format!("/api/card-art/{kind}/{id}"), move |s, result: Result<CardArtwork, String>, tx| {
+            s.images.redraw_soon(tx);
             match result {
                 Ok(art) => {
                     if let Some(src) = &art.backdrop { s.images.request(&s.handle, &net::image(src, "w780"), false); }
@@ -6702,7 +6733,8 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         // tracking and nothing after the jump/cancel, and returns true only when
         // the jump fired, so the frozen poll otherwise stays frame-idle.
         if stage_ticks_up_hold(stage()) { return up_hold_tick(s, now, tx); }
-        return false;
+        // Stage D loads artwork, which shows through this.
+        return s.images.redraw_due(now, tx);
     }
     // Publish playback to the Windows media session (no-op elsewhere / with nothing playing).
     smtc::sync(s);
@@ -6737,7 +6769,11 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if let Some(d) = s.images.retry_due(&s.handle) { tx.wake_after(d); }
     // A fallback-substituted candidate that finished decoding since the last build:
     // folded into `changed` below so this poll rebuilds and publishes the new image.
-    let art_ready_changed = s.images.take_decode_ready();
+    let mut art_ready_changed = s.images.take_decode_ready();
+    if s.images.redraw_due(now, tx) {
+        art_ready_changed = true;
+        tx.animated();
+    }
     if let Some(d) = pending_decode_wake(s.images.needs_decode_wake()) { tx.wake_after(d); }
     // Returning from a title page: restore the scroll saved for this destination/scope —
     // unless `back()` just queued origin-card reveals, which position the page at the
@@ -8152,6 +8188,8 @@ fn diag_ext_applies(stage: char, raw: Option<&str>) -> bool {
 fn diag_ext_requested() -> bool {
     #[cfg(not(target_arch = "wasm32"))]
     let raw = std::env::var("JASKTV_DIAG_EXT").ok();
+    #[cfg(target_os = "android")]
+    let raw = raw.or_else(|| crate::android::system_property("debug.jasktv.diagext"));
     #[cfg(target_arch = "wasm32")]
     let raw: Option<String> = None;
     diag_ext_applies(stage(), raw.as_deref())
@@ -9497,7 +9535,7 @@ mod tests {
         let mut images = Images::blank();
         let cache = ImageCache::new(std::sync::Arc::new(|| {}));
         let good = cache.rgba(1, 1, vec![3u8; 4]);
-        let pending = cache.load_keyed([9; 32], std::sync::Arc::from(vec![255u8, 254, 253].into_boxed_slice()));
+        let pending = cache.load_keyed([9; 32], std::sync::Arc::<[u8]>::from(vec![255u8, 254, 253]));
         images.cache = Some(cache);
         assert!(decoded_successfully(&good));
         assert!(!decoded_successfully(&pending));
@@ -9524,7 +9562,7 @@ mod tests {
         let cache = ImageCache::new(std::sync::Arc::new(|| {}));
         let good = cache.rgba(1, 1, vec![6u8; 4]);
         let other = cache.rgba(1, 1, vec![7u8; 4]);
-        let pending = cache.load_keyed([7; 32], std::sync::Arc::from(vec![255u8, 254, 253].into_boxed_slice()));
+        let pending = cache.load_keyed([7; 32], std::sync::Arc::<[u8]>::from(vec![255u8, 254, 253]));
         images.cache = Some(cache);
         images.slots.borrow_mut().insert(
             "u-ready".into(),
@@ -9564,7 +9602,7 @@ mod tests {
         let mut images = Images::blank();
         let cache = ImageCache::new(std::sync::Arc::new(|| {}));
         let good = cache.rgba(1, 1, vec![20u8; 4]);
-        let pending = cache.load_keyed([6; 32], std::sync::Arc::from(vec![255u8, 254, 253].into_boxed_slice()));
+        let pending = cache.load_keyed([6; 32], std::sync::Arc::<[u8]>::from(vec![255u8, 254, 253]));
         images.cache = Some(cache);
         let pending_slot = ImageSlot {
             image: Some(pending.clone()), prev: Some(good.clone()), used: 1, generation: 0, epoch: 0,
@@ -9632,6 +9670,7 @@ mod tests {
         let mut images = Images::blank();
         let cache = ImageCache::new(std::sync::Arc::new(|| {}));
         let img = cache.rgba(1, 1, vec![11u8; 4]);
+        let img2 = cache.rgba(1, 1, vec![12u8; 4]);
         images.cache = Some(cache);
         images.begin_view(); // generation 1
         images.register_visible("card|u1", "u1");
@@ -9642,7 +9681,6 @@ mod tests {
         assert!(images.pending_candidates.borrow().is_empty());
         // A watch armed before its owner has registered visible gets one grace
         // generation too, then is swept if the consumer never registered/built.
-        let img2 = cache.rgba(1, 1, vec![12u8; 4]);
         images.begin_view(); // generation 4
         assert!(images.sync_watch(Some("orphan"), "u-orphan", 2, Some(img2.id())));
         images.begin_view(); // generation 5: grace
@@ -9658,7 +9696,7 @@ mod tests {
         let mut images = Images::blank();
         let cache = ImageCache::new(std::sync::Arc::new(|| {}));
         let good = cache.rgba(1, 1, vec![13u8; 4]);
-        let pending = cache.load_keyed([13; 32], std::sync::Arc::from(vec![255u8, 254, 253].into_boxed_slice()));
+        let pending = cache.load_keyed([13; 32], std::sync::Arc::<[u8]>::from(vec![255u8, 254, 253]));
         images.cache = Some(cache);
         images.begin_view();
         images.register_visible("card|u1", "u1");
@@ -9794,7 +9832,7 @@ mod tests {
         let cache = ImageCache::new(std::sync::Arc::new(|| {}));
         let good = cache.rgba(1, 1, vec![4u8; 4]);
         let newer = cache.rgba(1, 1, vec![5u8; 4]);
-        let pending = cache.load_keyed([8; 32], std::sync::Arc::from(vec![255u8, 254, 253].into_boxed_slice()));
+        let pending = cache.load_keyed([8; 32], std::sync::Arc::<[u8]>::from(vec![255u8, 254, 253]));
         let mk = |image: Option<Image>| ImageSlot {
             image, prev: Some(good.clone()), used: 1, generation: 0, epoch: 0,
             retry_at: Some(std::time::Instant::now()), retries: 1,
