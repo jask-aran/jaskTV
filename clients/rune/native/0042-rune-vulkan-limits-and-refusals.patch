@@ -1,0 +1,108 @@
+rune-vulkan-limits-and-refusals: a Vulkan device keeps the limits it was asked for, refuses formats that cannot be drawn to, and names what an error is about
+
+---
+ crates/rune-gpu/src/vulkan/device.rs          |  3 ++-
+ crates/rune-gpu/src/vulkan/exports/mod.rs     | 20 +++++++++++++++++--
+ .../rune-gpu/src/vulkan/exports/resources.rs  | 14 +++++++++----
+ 3 files changed, 30 insertions(+), 7 deletions(-)
+
+diff --git a/crates/rune-gpu/src/vulkan/device.rs b/crates/rune-gpu/src/vulkan/device.rs
+index 7080601fd5..4a63ed0898 100644
+--- a/crates/rune-gpu/src/vulkan/device.rs
++++ b/crates/rune-gpu/src/vulkan/device.rs
+@@ -365,7 +365,8 @@ impl VulkanDevice {
+             hardware_lost: AtomicBool::new(false),
+             error_gen: AtomicU64::new(0),
+             adapter_info: adapter.get_info(),
+-            limits: adapter.limits().clone(),
++            // What the app asked for, as on the other backends: code and pipelines read these as the real bounds.
++            limits: desc.required_limits.clone().or_worse_values_from(adapter.limits()),
+             error_hub: ErrorHub::new(),
+             counters: super::query::VulkanCounters::default(),
+             active_surfaces: Mutex::new(FxHashMap::default()),
+diff --git a/crates/rune-gpu/src/vulkan/exports/mod.rs b/crates/rune-gpu/src/vulkan/exports/mod.rs
+index cc891f6fd8..7dc6071dc4 100644
+--- a/crates/rune-gpu/src/vulkan/exports/mod.rs
++++ b/crates/rune-gpu/src/vulkan/exports/mod.rs
+@@ -318,6 +318,15 @@ impl core::hash::Hash for Device {
+     fn hash<H: core::hash::Hasher>(&self, state: &mut H) { self.key().hash(state); }
+ }
+ 
++/// Whether `format` can be a color target under `features`.
++fn is_color_renderable(format: TextureFormat, features: Features) -> bool {
++    format.has_color_aspect()
++        && !format.is_depth_stencil_format()
++        && !format.is_compressed()
++        && !format.is_multi_planar_format()
++        && format.guaranteed_format_features(features).allowed_usages.contains(crate::types::TextureUsages::RENDER_ATTACHMENT)
++}
++
+ impl Device {
+     #[inline] #[must_use] pub fn key(&self) -> DeviceKey { self.0.key() }
+     #[inline] #[must_use] pub fn is_lost(&self) -> bool { self.0.is_lost() }
+@@ -412,7 +421,7 @@ impl Device {
+             Ok(b) => Buffer::valid(b),
+             Err(err) => {
+                 let hub = Arc::clone(&self.0.shared.error_hub);
+-                resources::report_vk_error(&hub, &err);
++                resources::report_vk_error_for(&hub, desc.label, &err);
+                 Buffer::invalid(hub, desc.size, desc.usage)
+             }
+         }
+@@ -424,7 +433,7 @@ impl Device {
+             Ok(t) => Texture::valid(t),
+             Err(err) => {
+                 let hub = Arc::clone(&self.0.shared.error_hub);
+-                resources::report_vk_error(&hub, &err);
++                resources::report_vk_error_for(&hub, desc.label, &err);
+                 Texture::invalid(hub, desc)
+             }
+         }
+@@ -602,6 +611,13 @@ impl Device {
+             },
+             None => None,
+         };
++        // A driver may take a format WebGPU never draws to (such as `Rgba8Snorm`), so refuse it here, as on Metal.
++        if let Some(format) = desc.fragment.iter().flat_map(|f| f.targets.iter().flatten()).map(|t| t.format)
++            .find(|f| !is_color_renderable(*f, self.features()))
++        {
++            self.0.shared.error_hub.report_validation(format!("RenderPipeline target format {format:?} is not color-renderable"));
++            return RenderPipeline::new(None, saved_layouts);
++        }
+         let vs = vs_arc.as_ref();
+         let fs = fs_resolved.as_ref().map(|(m, _)| m.as_ref());
+         let vbs: Vec<Option<VertexBufferDesc<'_>>> = desc
+diff --git a/crates/rune-gpu/src/vulkan/exports/resources.rs b/crates/rune-gpu/src/vulkan/exports/resources.rs
+index 8176128164..0b22840c6b 100644
+--- a/crates/rune-gpu/src/vulkan/exports/resources.rs
++++ b/crates/rune-gpu/src/vulkan/exports/resources.rs
+@@ -28,19 +28,25 @@ use super::command::{BindingResource, BufferBinding};
+ use super::shader::ShaderModuleInner;
+ 
+ pub(super) fn report_vk_error(hub: &ErrorHub, err: &VulkanError) {
++    report_vk_error_for(hub, None, err);
++}
++
++/// `report_vk_error` naming what failed: errors are logged once per message, so unnamed ones hide each other.
++pub(super) fn report_vk_error_for(hub: &ErrorHub, label: Option<&str>, err: &VulkanError) {
++    let message = || label.map_or_else(|| err.to_string(), |label| format!("{label}: {err}"));
+     match err {
+-        VulkanError::OutOfMemory => hub.report_oom(err.to_string()),
++        VulkanError::OutOfMemory => hub.report_oom(message()),
+         VulkanError::InvalidArgument(_)
+         | VulkanError::Unsupported(_)
+         | VulkanError::BufferMapped
+         | VulkanError::WrongSubmissionIndex { .. } => {
+-            hub.report_validation(err.to_string())
++            hub.report_validation(message())
+         }
+         VulkanError::DeviceLost => {
+-            hub.mark_lost_now(crate::types::DeviceLostReason::Unknown, err.to_string());
++            hub.mark_lost_now(crate::types::DeviceLostReason::Unknown, message());
+         }
+         VulkanError::Loader(_) | VulkanError::Vulkan { .. } | VulkanError::Shader(_) | VulkanError::Surface(_) => {
+-            hub.report_internal(err.to_string())
++            hub.report_internal(message())
+         }
+     }
+ }
