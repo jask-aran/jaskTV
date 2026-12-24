@@ -570,7 +570,7 @@ class ExoHost(
                 if (playbackState == Player.STATE_BUFFERING && waitingSince == 0L) waitingSince = android.os.SystemClock.elapsedRealtime()
                 if (playbackState == Player.STATE_READY) {
                     failures = 0
-                    if (waitingSince != 0L) Log.i(TAG, "waited ${android.os.SystemClock.elapsedRealtime() - waitingSince} ms for the film")
+                    if (waitingSince != 0L) Log.i("jasktv-exo", "waited ${android.os.SystemClock.elapsedRealtime() - waitingSince} ms for the film")
                     waitingSince = 0L
                 }
                 publishSnapshot()
