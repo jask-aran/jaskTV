@@ -1334,7 +1334,8 @@ impl Drop for ScheduledGuard {
 /// clear a claim it did not take. Test seam: pure in `claimed`, no threads needed.
 #[cfg(not(target_arch = "wasm32"))]
 fn claim_guard(foreground: bool, claimed: bool) -> Option<ScheduledGuard> {
-    claimed.then_some(ScheduledGuard { foreground })
+    // Built only when claimed: a guard made and thrown away would clear the claim as it drops.
+    claimed.then(|| ScheduledGuard { foreground })
 }
 
 /// One pacing thread per arrival queue: waits for work, lets the batch window collect

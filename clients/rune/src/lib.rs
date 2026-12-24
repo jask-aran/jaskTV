@@ -440,10 +440,10 @@ pub(crate) const HERO_INTERVAL: f64 = 32.0;
 /// throttles them on the faster 0.16s → 0.06s ramp instead, so a held key can outrun this floor.
 pub(crate) const MIN_TV_ARROW_STEP: f64 = 0.08;
 
-/// Hold-ring head rotation (radians) for a 0..1 hold progress: clamped, non-finite reads 0.
+/// Hold-ring head rotation (radians) for a 0..1 hold progress: clamped, not-a-number reads 0.
 /// Published into `State.tv_hold_progress` for `live_rotation` (see `ui/tv.rs`).
 fn hold_progress_angle(progress: f32) -> f32 {
-    let p = if progress.is_finite() { progress.clamp(0.0, 1.0) } else { 0.0 };
+    let p = if progress.is_nan() { 0.0 } else { progress.clamp(0.0, 1.0) };
     p * std::f32::consts::TAU
 }
 
@@ -660,7 +660,7 @@ fn up_hold_poll_step(state: TvUpHold, now: f64, blocked: bool, at_target: bool) 
         TvUpHold::Tracking { started } => {
             if blocked || at_target {
                 (TvUpHold::Idle, UpHoldAction::Cancel)
-            } else if now - started >= TV_UP_HOLD {
+            } else if now >= started + TV_UP_HOLD {
                 (TvUpHold::Jumped, UpHoldAction::Jump)
             } else {
                 (TvUpHold::Tracking { started }, UpHoldAction::None)
