@@ -15,7 +15,7 @@
 //!  - GET  /api/season/<tmdb id>/<n>: TMDB's episode guide for a show nothing can play.
 //!  - GET  /api/scores/<imdb id>: IMDb, Rotten Tomatoes and Metacritic.
 //!  - POST /api/position {"key", "p", "d"} (ms): where playback is. Provider titles go to the account (the "wp"
-//!    records the phone and TV sync), so every device resumes at the same place; your own files are kept here.
+//!    records the phone and TV sync), and so do your own files', so every device resumes at the same place.
 //!
 //! The playlists' film and series lists are read from core's cached copies (provider.rs) and joined with core's TMDB
 //! matches (matcher.rs) in the background; a request reads the latest join and never waits for it.
@@ -3713,7 +3713,10 @@ impl Api {
         let mut out = self.own.lock().unwrap().clone();
         core.link.synced(|s| {
             for (k, v) in &s.positions {
-                if let Some(rest) = k.strip_prefix("main|") {
+                let Some(rest) = k.strip_prefix("main|") else { continue };
+                // positions.json is from when these stayed on the device that played them.
+                let at = |p: &Value| p["t"].as_i64().unwrap_or(0);
+                if out.get(rest).is_none_or(|kept| at(kept) <= at(v)) {
                     out.insert(rest.to_string(), v.clone());
                 }
             }
@@ -3724,6 +3727,9 @@ impl Api {
             {
                 out.insert(key, value);
             }
+        }
+        for (_, value) in out.iter_mut().filter(|(k, _)| k.starts_with("own:")) {
+            value["own"] = json!(true);
         }
         out
     }
@@ -3751,19 +3757,11 @@ impl Api {
             });
             return Ok(());
         }
-        if key.starts_with("own:") {
-            let mut own = self.own.lock().unwrap();
-            own.insert(key.to_string(), record);
-            let file = self.dir.join("positions.json");
-            let temp = file.with_extension("tmp");
-            std::fs::write(&temp, Value::Object(own.clone()).to_string())
-                .map_err(|e| e.to_string())?;
-            std::fs::rename(temp, file).map_err(|e| e.to_string())?;
-            return Ok(());
-        }
         let mut parts = key.splitn(3, '|');
         let (kind, uid) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
-        if !matches!(kind, "movie" | "ep") || !ix.logins.iter().any(|l| l.uid == uid) {
+        let provider = matches!(kind, "movie" | "ep") && ix.logins.iter().any(|l| l.uid == uid);
+        // Your own server's files too: every device sees the same library, so it should see how far you are.
+        if !provider && !key.starts_with("own:") {
             return Err("unknown key".into());
         }
         let full = format!("main|{key}");
@@ -4248,7 +4246,10 @@ fn finished(p: &Value) -> bool {
 
 fn meaningful(p: &Value) -> bool {
     let d = p["d"].as_i64().unwrap_or(0);
-    let minimum = if d > 0 {
+    // A short look at a provider's copy is often only a look; a file of your own was chosen.
+    let minimum = if p["own"] == true {
+        30_000
+    } else if d > 0 {
         (d / 10).clamp(30_000, 120_000)
     } else {
         120_000
@@ -6411,5 +6412,17 @@ mod home_no_wait_tests {
             assert!(Arc::ptr_eq(&got, &ix), "{parts:?}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod position_tests {
+    use super::*;
+
+    #[test]
+    fn your_own_file_is_continued_after_half_a_minute() {
+        let at = |p: i64, own: bool| json!({"p": p, "d": 5_685_696, "t": 1, "own": own});
+        assert!(meaningful(&at(30_322, true)) && !meaningful(&at(30_322, false)));
+        assert!(!meaningful(&at(12_000, true)) && meaningful(&at(120_000, false)));
     }
 }

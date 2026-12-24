@@ -610,14 +610,11 @@ fn start_playing(url: &str, start: f64, surface: NativeSurface, waker: Option<Wa
     log(t0, "acquired provider connection");
     // Cache only finite movie/episode streams; live and HLS retain their normal demux path.
     let media_key = url.split_once("k=").map(|(_, key)| key.split('&').next().unwrap_or(""));
-    let vod = media_key.is_some_and(|key| key.starts_with("movie%7C") || key.starts_with("ep%7C") ||
-        key.starts_with("own%3A") || key.starts_with("tor%3A"));
+    // Your own server's files (own:) are on this PC or nearby: a copy on disk and minutes of runway buy nothing.
+    let vod = media_key.is_some_and(|key| key.starts_with("movie%7C") || key.starts_with("ep%7C") || key.starts_with("tor%3A"));
     let live = media_key.is_some_and(|key| key.starts_with("live%7C"));
     let resolved = resolve(url);
-    let local_file = media_key.is_some_and(|key| key.starts_with("own%3A"))
-        && resolved.strip_prefix("http://127.0.0.1:").and_then(|rest| rest.split_once('/'))
-            .is_some_and(|(_, path)| path.starts_with("media/"));
-    let cacheable = vod && !local_file && (resolved.starts_with("http://") || resolved.starts_with("https://"))
+    let cacheable = vod && (resolved.starts_with("http://") || resolved.starts_with("https://"))
         && !resolved.split('?').next().unwrap_or("").to_ascii_lowercase().ends_with(".m3u8");
     let mut cache = if cacheable {
         std::env::var_os("APPDATA").map(std::path::PathBuf::from)

@@ -183,14 +183,21 @@ internal class FilmMemory(context: Context) : ComponentCallbacks2 {
     override fun onLowMemory() { bytes = LEAST }
 
     /** Loads whenever there is room, as the desktop does, rather than in bursts with the connection idle between. */
-    fun loadControl(minMs: Int, maxMs: Int, startMs: Int, restartMs: Int, live: () -> Boolean): LoadControl =
+    fun loadControl(minMs: Int, maxMs: Int, startMs: Int, restartMs: Int, live: () -> Boolean, near: () -> Boolean): LoadControl =
         object : DefaultLoadControl(allocator, minMs, maxMs, startMs, restartMs, C.LENGTH_UNSET, false, LoadRate.KEEP_MILLIS.toInt(), true) {
+            private var resting = false
+
             override fun calculateTargetBufferBytes(selections: Array<out ExoTrackSelection?>): Int = bytes
 
             override fun shouldContinueLoading(parameters: LoadControl.Parameters): Boolean {
                 if (live()) return super.shouldContinueLoading(parameters)
                 val held = allocator.totalBytesAllocated
                 val ahead = parameters.bufferedDurationUs
+                if (near()) {
+                    // Your own server is there whenever it is asked: a minute ahead, topped up when half is gone.
+                    if (ahead < NEAR_US / 2) resting = false else if (ahead >= NEAR_US) resting = true
+                    if (resting) return false
+                }
                 // Never starved by what is kept behind, whatever one heavy stretch weighs.
                 return if (ahead < 2_000_000) held < bytes + SLACK else ahead < AHEAD_US && held < bytes
             }
@@ -201,6 +208,7 @@ internal class FilmMemory(context: Context) : ComponentCallbacks2 {
         private const val MOST = 512L * 1024 * 1024
         private const val SLACK = 24 * 1024 * 1024
         private const val AHEAD_US = 300_000_000L
+        private const val NEAR_US = 60_000_000L
 
         /** Two fifths of the memory nothing is using, but never more than the app itself is allowed with room to run. */
         fun share(allowed: Long, spare: Long, held: Long): Int =

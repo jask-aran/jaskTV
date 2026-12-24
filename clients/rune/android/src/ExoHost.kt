@@ -521,7 +521,9 @@ class ExoHost(
                     MAX_BUFFER_MILLIS,
                     BUFFER_FOR_PLAYBACK_MILLIS,
                     BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MILLIS,
-                ) { currentRequest?.isLive == true },
+                    live = { currentRequest?.isLive == true },
+                    near = { currentRequest?.url?.let(::ownFile) == true },
+                ),
             )
             .build()
         // Audio focus: duck/pause with other apps instead of talking over them.
@@ -599,6 +601,9 @@ class ExoHost(
         })
         return p
     }
+
+    /** A file of your own media server, which this device's core hands on. */
+    private fun ownFile(url: String) = url.contains("/api/direct?k=own%3A")
 
     /** Films from a provider; not live, not a playlist of pieces, and not what this device serves itself. */
     private fun filmUrl(req: Request): String {

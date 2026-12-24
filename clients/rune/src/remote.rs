@@ -19,7 +19,9 @@ const SLICE: Duration = Duration::from_millis(100);
 /// A connection that says nothing for this long is dropped and made again.
 const SILENT: Duration = Duration::from_secs(15);
 const PIECE_MIN: u64 = 512 * 1024;
-const PIECE_MAX: u64 = 8 * 1024 * 1024;
+const PIECE_MAX: u64 = 16 * 1024 * 1024;
+/// Each piece costs a round trip, so an undisturbed run gets pieces of this many seconds; a jump reads the rest of one.
+const PIECE_SECONDS: f64 = 3.0;
 /// How long a busy provider is asked again before giving up: it can take twenty seconds to let go of a connection.
 const BUSY_FOR: Duration = Duration::from_secs(30);
 /// Other failures in a row before giving up.
@@ -166,8 +168,6 @@ pub struct Remote {
     piece: u64,
     /// Bytes a second, from the pieces so far.
     speed: f64,
-    /// The provider has refused a connection: never drop one that can be kept.
-    strict: bool,
     busy_since: Option<Instant>,
     failures: u32,
     not_before: Option<Instant>,
@@ -181,7 +181,7 @@ pub struct Remote {
 impl Remote {
     pub fn new(url: &str, agent: &str) -> Option<Remote> {
         Some(Remote { agent: agent.replace(['\r', '\n'], ""), url: Url::parse(url)?, found: None, hops: 0, conn: None, phase: Phase::Idle, size: None,
-            closes: false, piece: PIECE_MIN * 2, speed: 0.0, strict: false, busy_since: None, failures: 0, not_before: None,
+            closes: false, piece: PIECE_MIN * 2, speed: 0.0, busy_since: None, failures: 0, not_before: None,
             heard: Instant::now(), connections: 0, jumps_kept: 0, asked_to: 0 })
     }
 
@@ -217,15 +217,17 @@ impl Remote {
                 Phase::Head { .. } => if !self.answer()? { return Ok(Got::Waiting); },
                 Phase::Body { at: here, .. } if here == at => return Ok(Got::Bytes(0)),
                 Phase::Body { at: here, end, reusable, .. } => {
-                    // A little further on, or on a connection worth keeping: read what is in between, or what is left.
+                    // A connection that can be kept always is: what is left of a piece takes a few seconds at most, while a new
+                    // connection can be refused for twenty (it counts as a second one until the provider sees the first go).
                     let ahead = at > here && at < end;
                     let left = if ahead { at - here } else { end - here };
                     let quick = left as f64 <= self.speed.max(PIECE_MIN as f64);
-                    if (ahead && quick) || (reusable && (quick || self.strict)) {
+                    if reusable || (ahead && quick) {
                         let mut waste = [0u8; 64 * 1024];
                         let n = waste.len().min(usize::try_from(left).unwrap_or(usize::MAX));
                         if let Got::Waiting = self.take(&mut waste[..n])? { return Ok(Got::Waiting); }
                     } else {
+                        self.note(&format!("dropped to jump from {here} to {at}, {left} bytes left"));
                         self.drop_connection();
                     }
                 }
@@ -246,8 +248,8 @@ impl Remote {
                     let took = began.elapsed().as_secs_f64().max(0.001);
                     let speed = (*end - *from) as f64 / took;
                     self.speed = if self.speed > 0.0 { self.speed * 0.6 + speed * 0.4 } else { speed };
-                    // About a second's worth, growing into it so a jump soon after the last one stays cheap.
-                    self.piece = (self.speed as u64).min(self.piece * 2).clamp(PIECE_MIN, PIECE_MAX);
+                    // Growing into it, so a jump soon after the last one stays cheap.
+                    self.piece = ((self.speed * PIECE_SECONDS) as u64).min(self.piece * 2).clamp(PIECE_MIN, PIECE_MAX);
                     if *reusable { self.phase = Phase::Idle; } else { self.drop_connection(); }
                 }
                 Ok(Got::Bytes(n))
@@ -272,7 +274,7 @@ impl Remote {
         }
         // A jump: a small piece first, as the next one may come soon (and a file's index is small).
         if at != self.asked_to {
-            self.piece = PIECE_MIN * 2;
+            self.piece = PIECE_MIN;
             if self.conn.as_ref().is_some_and(|c| c.used) { self.jumps_kept += 1; }
         }
         let end = if self.closes { self.size.unwrap_or(u64::MAX) } else { at.saturating_add(self.piece).min(self.size.unwrap_or(u64::MAX)) };
@@ -339,7 +341,7 @@ impl Remote {
                     return Err(Fail::Unsupported);
                 }
                 self.size = Some(size);
-                if !keeps { self.closes = true; }
+                if !keeps && !self.closes { self.note("the server closes after each answer"); self.closes = true; }
                 self.busy_since = None;
                 self.hops = 0;
                 self.heard = Instant::now();
@@ -355,8 +357,8 @@ impl Remote {
                 self.found = Some(to);
             }
             429 | 503 | 509 => {
+                self.note(&format!("busy, {status}"));
                 self.drop_connection();
-                self.strict = true;
                 let since = *self.busy_since.get_or_insert_with(Instant::now);
                 if since.elapsed() > BUSY_FOR { self.busy_since = None; return Err(Fail::Status(status)); }
                 let wait = (300 + since.elapsed().as_millis() as u64 / 4).min(1500);
@@ -371,7 +373,7 @@ impl Remote {
                 self.failures = 1;
             }
             401 | 404 | 410 => { self.drop_connection(); return Err(Fail::Status(status)); }
-            _ => { self.drop_connection(); self.failed(Fail::Status(status))?; }
+            _ => { self.note(&format!("answered {status}")); self.drop_connection(); self.failed(Fail::Status(status))?; }
         }
         Ok(true)
     }
@@ -384,7 +386,14 @@ impl Remote {
         Ok(Got::Waiting)
     }
 
-    fn broke(&mut self) { self.drop_connection(); }
+    fn broke(&mut self) { self.note("the connection was lost"); self.drop_connection(); }
+
+    /// Why the connection was given up, for the log; never the address.
+    fn note(&self, why: &str) {
+        if cfg!(target_os = "android") || std::env::var_os("JASKTV_PLAYLOG").is_some() {
+            eprintln!("jasktv: provider: {why} (connection {}, asked to {}, speed {:.1} MB/s)", self.connections, self.asked_to, self.speed / 1e6);
+        }
+    }
 
     fn drop_connection(&mut self) { self.conn = None; self.phase = Phase::Idle; }
 }
@@ -531,5 +540,23 @@ pub(crate) mod tests {
         assert_eq!(u.join("y.mkv").unwrap().path, "/movie/y.mkv");
         assert_eq!(Url::parse("http://[::1]:81/a").unwrap().host, "::1");
         assert!(Url::parse("rtsp://a/b").is_none() && Url::parse("http://u:p@a/b").is_none() && Url::parse("http://a/b\r\nX: y").is_none());
+    }
+
+    /// Reads JASKTV_REMOTE (an address, never printed) as a player does: the index at the end, then a run from the middle.
+    #[test]
+    #[ignore = "needs a provider's address"]
+    fn a_real_provider() {
+        let Ok(url) = std::env::var("JASKTV_REMOTE") else { return };
+        let mut r = Remote::new(&url, USER_AGENT).unwrap();
+        let (t, mut buf) = (Instant::now(), vec![0u8; 64 * 1024]);
+        while r.size().is_none() { r.head(0).unwrap(); assert!(t.elapsed() < Duration::from_secs(60)); }
+        let size = r.size().unwrap();
+        for (from, want) in [(0, 200 << 10), (size - 300_000, 300_000), (size / 6, 60 << 20), (size / 6 - (5 << 20), 20 << 20), (size / 2, 20 << 20)] {
+            let (began, mut first, mut got) = (Instant::now(), None, 0u64);
+            while got < want && t.elapsed() < Duration::from_secs(75) {
+                match r.read(from + got, &mut buf).unwrap() { Got::Bytes(n) => { first.get_or_insert(began.elapsed()); got += n as u64; } Got::Waiting => {} Got::End => break }
+            }
+            println!("REAL from {from}: first byte {:?}, {} KiB in {:.1} s, connections {}, jumps kept {}", first, got >> 10, began.elapsed().as_secs_f64(), r.connections, r.jumps_kept);
+        }
     }
 }
