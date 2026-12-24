@@ -13,7 +13,7 @@ use std::borrow::Cow;
 
 use crate::components::{
     carousel, carousel_at, carousel_at_keys, carousel_keys, carousel_keys_virtual, downloads_popover, frost, glass, glass_circle,
-    glass_circle_group, glass_flat, glass_frontier, glass_frontier_group, glass_groups_available, glass_live_art, glass_live_available, glass_live_group,
+    glass_circle_group, glass_circle_in_page, glass_flat, glass_frontier, glass_frontier_group, glass_groups_available, glass_live_art, glass_live_available, glass_live_group,
     glass_menu_group, glass_sheet_group, glass_sidebar_group, grid, grid_columns, grid_row, hero_wash_with, page_glass_group,
     shelf_virtual_eligible, GLASS, GLASS_REDUCED_TRANSPARENCY,
 };
@@ -875,12 +875,9 @@ pub(crate) fn phone_layout() -> bool {
 pub(crate) fn desktop_ambient() -> bool {
     chrome_initialized() && !on_tv() && !phone_layout()
 }
-/// Root ambient waves behind the whole page: phone and desktop (not TV, which keeps its
-/// cheap Discovery-only CPU tile and flat canvas). Phones mount the shader at the root so
-/// every page (Your Content, Library, Search, title, menus) has waves behind the glass.
-pub(crate) fn ambient_waves() -> bool {
-    chrome_initialized() && !on_tv()
-}
+/// Root ambient waves behind the whole page: desktop only. A phone and a TV have them behind
+/// Discovery alone, under the hero on Movies and Shows; their other pages are the plain page wash.
+pub(crate) fn ambient_waves() -> bool { desktop_ambient() }
 /// Desktop/tooling layout override: JASKTV_TV=1 renders the TV layout (top navigation bar, no
 /// sidebar, TV keyboard/context model) in the normal window so it can be checked live.
 fn forced_tv() -> bool {
@@ -1113,14 +1110,16 @@ fn hero_rendition(w: f32, phone: bool) -> &'static str {
     if phone { "w780" } else if w > 1400.0 { "original" } else { "w1280" }
 }
 
-fn hero_art(s: &State, src: Option<&str>, w: f32) -> El {
-    let url = src.filter(|x| !x.is_empty()).map(|u| net::image(u, hero_rendition(w, phone_layout())));
+/// `cover` fills the hero with the art, cropping its sides: a phone's hero is far taller than 16:9.
+fn hero_art(s: &State, src: Option<&str>, w: f32, cover: bool) -> El {
+    let url = src.filter(|x| !x.is_empty()).map(|u| net::image(u, if cover { "w1280" } else { hero_rendition(w, phone_layout()) }));
     let image = url.as_ref().and_then(|u| s.images.get_focused(&s.handle, u));
     let owner = url.as_ref().map(|u| format!("hero-art|{u}"));
     if let (Some(owner), Some(url)) = (owner.as_ref(), url.as_ref()) { s.images.note_present(owner, url); }
     let base = match image {
         // Its height from its own shape at the window's width ([w]): left to the layout, the hero's height
         // stretched it to fill a short, wide window.
+        Some(img) if cover => picture(el().w_full().h_full().clip_rounded(0.0), Some(img)),
         Some(img) => {
             let tall = img.size().map_or(w * 9.0 / 16.0, |[iw, ih]| w * ih as f32 / iw.max(1) as f32);
             el().w_full().h_full().clip_rounded(0.0)
@@ -1299,7 +1298,7 @@ fn hover(card: &Card) -> impl Fn(&mut State, bool, &mut Tx) + 'static {
 /// several sizes/weights, and a glass panel (honouring the glass pref). No data, no artwork.
 fn stage_b_page(s: &State, w: f32) -> El {
     let mut root = el().key("stage-b").w_full().h_full().fill(c(CANVAS));
-    if s.waves_mode() != "off" { root = root.child(waves(s, w).inert()); }
+    if s.waves_mode() != "off" { root = root.child(waves(s, w, 0.0).inert()); }
     let logo_w = 176.0;
     let logo_h = logo_w * 23.3 / 136.3;
     let wordmark = el().w(logo_w).h(logo_h).clip_corners([0.0; 4])
@@ -1512,13 +1511,15 @@ fn view_inner(s: &State, cx: &mut Cx<State>) -> El {
     browse(s, w, h)
 }
 
-/// The Compose app's `JaskBarScrim`: black fading out over the status bar and 20pt below it, so the clock and
-/// icons read over a bright poster.
-fn status_shade() -> El {
-    let half = (status_bar() + 20.0) / 2.0;
-    col().key("status-shade").pin(Some(0.0), Some(0.0), Some(0.0), None).inert()
-        .child(el().w_full().h(half).gradient(black(0.82), black(0.55)))
-        .child(el().w_full().h(half).gradient(black(0.55), black(0.0)))
+/// The shading along the top of a phone or tablet page, so the clock and the header read over a bright poster.
+/// `header`: the header is showing, so it runs down behind the wordmark and buttons too (the Compose app's header
+/// band). A title's page has no header and only shades the status bar (Compose's `JaskBarScrim`).
+fn top_shade(header: bool) -> El {
+    let (ink, h, top) = if header { (c(0x141312), status_bar() + if compact() { 112.0 } else { 88.0 }, 0.9) }
+        else { (Color::BLACK, status_bar() + 20.0, 0.82) };
+    col().key("top-shade").pin(Some(0.0), Some(0.0), Some(0.0), None).inert()
+        .child(el().w_full().h(h / 2.0).gradient(ink.alpha(top), ink.alpha(0.55)))
+        .child(el().w_full().h(h / 2.0).gradient(ink.alpha(0.55), ink.alpha(0.0)))
 }
 
 fn browse(s: &State, w: f32, h: f32) -> El {
@@ -1663,9 +1664,13 @@ fn browse(s: &State, w: f32, h: f32) -> El {
     // Desktop mounts the ambient waves behind the whole page (as before) so the sidebar,
     // header and Settings cards actually have something to frost. Phone/TV keep the cheaper
     // Discovery-scoped waves below. Background=Off leaves the page wash above (TV: flat CANVAS).
-    if ambient_waves() && s.waves_mode() != "off" { root = root.child(waves(s, w).inert()); }
+    if ambient_waves() && s.waves_mode() != "off" { root = root.child(waves(s, w, 0.0).inert()); }
+    else if phone_waves(s) { root = root.child(waves(s, w, h).inert()); }
     let mut root = root.child(content);
-    if status_bar() > 0.0 { root = root.child(status_shade()); }
+    if phone_layout() && !on_tv() {
+        let header = s.open.is_empty();
+        if header || status_bar() > 0.0 { root = root.child(top_shade(header)); }
+    }
     if nav_bar() > 0.0 {
         root = root.child(el().key("nav-shade").pin(Some(0.0), None, Some(0.0), Some(0.0)).h(nav_bar() + 20.0)
             .gradient(black(0.0), black(0.6)).inert());
@@ -2020,8 +2025,12 @@ fn bayer2(a0: vec2<f32>) -> f32 { let a = floor(a0); return fract(a.x / 2.0 + a.
 fn bayer8(a: vec2<f32>) -> f32 { return bayer2(0.25 * a) * 0.0625 + bayer2(0.5 * a) * 0.25 + bayer2(a); }
 @fragment
 fn fs_main(in: RuneShaderIn) -> @location(0) vec4<f32> {
-    let view = u_rune.size * u_rune.scale;
-    let xy = in.uv * view;
+    let xy = in.uv * u_rune.size * u_rune.scale;
+    // Behind one section of a page (params[0].z, the window's height) the pattern keeps the window's scale however
+    // tall the section is, and has no foot of its own to dim towards.
+    let section = u_rune.params[0].z;
+    var view = u_rune.size * u_rune.scale;
+    if (section > 0.0) { view = vec2<f32>(view.x, section * u_rune.scale); }
     var time = u_rune.params[0].x;
     if (time < 0.0) { time = u_rune.time; }
     let cell = floor(xy / 2.0);
@@ -2034,8 +2043,9 @@ fn fs_main(in: RuneShaderIn) -> @location(0) vec4<f32> {
     if (tone >= 0.5) { ink = u_rune.params[2]; }
     if (tone >= 1.5) { ink = u_rune.params[3]; }
     if (tone >= 2.5) { ink = u_rune.params[4]; }
-    let down = xy.y / view.y;
-    return rune_from_srgb(vec4<f32>(ink.rgb * u_rune.params[0].y * (1.0 - 0.6 * smoothstep(0.25, 1.0, down)), 1.0));
+    var dim = 0.0;
+    if (section <= 0.0) { dim = 0.6 * smoothstep(0.25, 1.0, xy.y / view.y); }
+    return rune_from_srgb(vec4<f32>(ink.rgb * u_rune.params[0].y * (1.0 - dim), 1.0));
 }
 "#;
 
@@ -2070,7 +2080,8 @@ pub fn waves_env() -> Option<&'static str> {
 
 /// The desktop app's moving background: dithered waves in four tones of the current art's colour.
 /// `w` is the window width in points, used only to size one tile of the TV/arm32 CPU-tile path.
-fn waves(s: &State, w: f32) -> El {
+/// `section` is the window's height when the waves fill one section of a page, or 0 when they fill the window.
+fn waves(s: &State, w: f32, section: f32) -> El {
     let mode = s.waves_mode();
     // Off: the plain page canvas, not pure black, so the background reads clean.
     if mode == "off" { return el().key("waves").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(c(CANVAS)); }
@@ -2094,7 +2105,7 @@ fn waves(s: &State, w: f32) -> El {
     // `waves_time` live value instead, which lib.rs holds still under Reduce motion.
     let shader = if mode == "clock" && !s.prefs.reduce_motion { shader.with_clock().uniform_f32(-1.0) } else { shader.live_f32(&s.waves_time) };
     let gain = 0.72;
-    let shader = shader.uniform_f32(gain).uniform_f32(0.0).uniform_f32(0.0)
+    let shader = shader.uniform_f32(gain).uniform_f32(section).uniform_f32(0.0)
         .live_vec4(&s.inks[0]).live_vec4(&s.inks[1]).live_vec4(&s.inks[2]).live_vec4(&s.inks[3]);
     el().key("waves").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(Color::BLACK).shader(shader)
 }
@@ -3733,7 +3744,7 @@ fn personal_collection_page(s: &State, collection: PersonalCollection, w: f32) -
     let mut page = col().w_full().pt(page_header() + 8.0).pb(48.0).gap(16.0);
     // Android keeps its existing navigation bars, so the collection needs a title in the page.
     if cfg!(target_os = "android") || forced_phone() || on_tv() { page = page.child(row().w_full().pl(page_start() + content_inset()).gap(12.0).items_center()
-        .child(glass_circle(&icons::BACK, "Back", if on_tv() { tv_metrics::BACK_CIRCLE } else { 36.0 }).key("collection-back").tv().on_press(|s: &mut State, tx: &mut Tx| s.back(tx)))
+        .child(glass_circle_in_page(&icons::BACK, "Back", if on_tv() { tv_metrics::BACK_CIRCLE } else { 36.0 }, 0).key("collection-back").tv().on_press(|s: &mut State, tx: &mut Tx| s.back(tx)))
         .child(section_title(collection.label()))); }
     if s.dest == Dest::Home {
         page = page.child(row().w_full().scroll_x().pl(page_start() + content_inset()).pr(right_pad()).gap(8.0).py(if on_tv() { TV_RING_ROW_PY } else { 0.0 }).children(["All", "Movies", "Shows"].iter().enumerate().map(|(i, name)| {
@@ -4352,19 +4363,24 @@ fn home_page(s: &State, i: usize, w: f32, h: f32) -> El {
     } else if compact() {
         // Hero art fades straight into the Discovery waves/shelves below (no extra opaque
         // canvas band over the shelves, which would cut a hole in the waves backdrop).
-        discovery_content = discovery_content.child(hero(s, home, i, w, h))
+        let body = col().w_full().gap(12.0).child(hero(s, home, i, w, h))
             .child(el().key("discovery-shelves").w_full().child(discovery_shelves));
+        if phone_waves(s) {
+            return col().w_full().child(phone_page_head(your_content, discovery_content)).child(discovery_section_host(body));
+        }
+        discovery_content = discovery_content.child(el().key("discovery-body").w_full().child(body));
     } else if on_tv() {
         // TV keeps the section-level backdrop (waves behind the Discovery title as before).
         discovery_content = discovery_content.child(el().key("discovery-body").w_full()
             .child(col().w_full().gap(12.0).child(hero(s, home, i, w, h)).child(discovery_shelves)));
     } else {
-        // Desktop/phone: the ambient waves are mounted once behind the whole page (browse);
-        // the hero wash fades directly into that shader below the artwork. No section-level
-        // duplicate waves or fade band.
-        let body = el().key("discovery-body").w_full()
-            .child(col().w_full().gap(12.0).child(hero(s, home, i, w, h)).child(discovery_shelves));
-        discovery_content = discovery_content.child(body);
+        // The hero wash fades straight into the waves below the artwork: a desktop has them behind
+        // the whole page (browse), a tablet behind Discovery.
+        let body = col().w_full().gap(12.0).child(hero(s, home, i, w, h)).child(discovery_shelves);
+        if phone_waves(s) {
+            return col().w_full().child(phone_page_head(your_content, discovery_content)).child(discovery_section_host(body));
+        }
+        discovery_content = discovery_content.child(el().key("discovery-body").w_full().child(body));
     }
     // No Discovery content to show (no featured titles and no non-empty shelf other than
     // server-recent, which sits in Your Content above): don't render the Discovery heading or
@@ -4402,7 +4418,7 @@ fn discovery_section(s: &State, content: El, w: f32) -> El {
     if on_tv() && s.waves_mode() != "off" {
         let wash = c(CANVAS);
         host = host
-            .child(waves(s, w).inert())
+            .child(waves(s, w, 0.0).inert())
             .child(el().key("discovery-waves-fade").pin(Some(0.0), Some(0.0), Some(0.0), None).h(150.0).inert()
                 .linear_gradient(std::f32::consts::PI, [
                     (0.0, wash),
@@ -4411,6 +4427,24 @@ fn discovery_section(s: &State, content: El, w: f32) -> El {
                 ]));
     }
     host.child(content)
+}
+
+/// Whether a phone or tablet has the waves behind this page: Movies and Shows, under the hero. They stay put behind the
+/// scrolling page (a shader inside it is a layer, and one layer in a scroller repaints the whole page every frame), and
+/// `phone_page_head` and the hero's own wash cover them down to the first shelf.
+pub(crate) fn phone_waves(s: &State) -> bool {
+    phone_layout() && !on_tv() && s.waves_mode() != "off" && s.open.is_empty() && s.results.is_none() && s.searched.is_empty()
+        && s.personal_collection.is_none()
+        && s.dest.home_index().is_some_and(|i| s.homes[i].as_ref().is_some_and(|home| !home.featured.is_empty()))
+}
+
+/// Everything above the hero on a phone's Movies or Shows, on black, which hides the waves behind it: the page takes
+/// the art's colour from the hero down.
+fn phone_page_head(your_content: El, title: El) -> El {
+    col().key("page-head").w_full()
+        // Pulled down past its top, the page is still black.
+        .child(el().key("page-head-over").pin(Some(0.0), Some(-600.0), Some(0.0), None).h(600.0).fill(c(CANVAS)).inert())
+        .child(col().w_full().fill(c(CANVAS)).pt(page_header() + 8.0).pb(12.0).gap(12.0).child(your_content).child(title))
 }
 
 fn browse_section_title(title: &str, description: Option<&str>) -> El {
@@ -4439,12 +4473,13 @@ fn browse_section_title(title: &str, description: Option<&str>) -> El {
 
 /// The hero: the featured title's art across the top, its logo, facts and overview, Details on the right.
 fn hero(s: &State, home: &Home, i: usize, w: f32, h: f32) -> El {
-    // Grows with the window (the art is 16:9 and full width, so a fixed cap left a thin band at full screen).
-    let height = if compact() { w * 9.0 / 16.0 } else if on_tv() { tv_metrics::hero_height(w, h) } else { (inner_h(h) * 0.65).clamp(280.0, (inner_w(w) * 9.0 / 16.0).max(280.0)) };
+    // Grows with the window (the art is 16:9 and full width, so a fixed cap left a thin band at full screen). A phone's
+    // is a little taller than wide, the art filling it from its middle.
+    let height = if compact() { (w * 1.12).min(h * 0.6) } else if on_tv() { tv_metrics::hero_height(w, h) } else { (inner_h(h) * 0.65).clamp(280.0, (inner_w(w) * 9.0 / 16.0).max(280.0)) };
     let n = s.hero[i] % home.featured.len();
     let card = &home.featured[n];
     // Full width at its own aspect, from the top: the hero crops the bottom of the art, never the top.
-    let backdrop = hero_art(s, card.backdrop.as_deref().or(card.poster.as_deref()), w)
+    let backdrop = hero_art(s, card.backdrop.as_deref().or(card.poster.as_deref()), w, compact())
         .key(format!("hero-art-{}", card.key)).transition(rune::Transition::opacity());
     let facts = [card.rank.map(|r| format!("#{r} this week")), card.year.map(|y| y.to_string()), card.network.clone(), card.status.clone(),
         rating(card.rating), quality(card.quality).map(String::from)].into_iter().flatten().collect::<Vec<_>>().join("  ·  ");
@@ -4480,15 +4515,22 @@ fn hero(s: &State, home: &Home, i: usize, w: f32, h: f32) -> El {
     // Full-bleed on every form factor, as on desktop: the art runs edge to edge and its lower
     // shade fades into the page wash (no inset card, no border line around it).
     let wash = if on_tv() { c(CANVAS) } else { s.page_wash.get() };
-    let mut art_box = el().pin(Some(0.0), Some(0.0), Some(0.0), Some(24.0))
-        .clip_rounded(0.0)
-        .child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).child(backdrop))
-        .child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-            .linear_gradient(std::f32::consts::FRAC_PI_2, [(0.0, black(0.75)), (0.35, black(0.45)), (0.7, black(0.0))]))
-        .child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-            .linear_gradient(std::f32::consts::PI, [(0.0, wash), (0.30, wash.alpha(0.0)), (1.0, wash.alpha(0.0))]));
+    let shade = |angle: f32, stops: [(f32, Color); 3]| el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).linear_gradient(angle, stops);
+    let art_box = el().pin(Some(0.0), Some(0.0), Some(0.0), Some(24.0)).clip_rounded(0.0)
+        .child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).child(backdrop));
+    let mut art_box = if compact() {
+        // Out of the black page above it, and dark enough under its title; its colour starts only at the foot.
+        art_box.child(shade(std::f32::consts::PI, [(0.0, c(CANVAS)), (0.22, black(0.0)), (1.0, black(0.0))]))
+            .child(shade(std::f32::consts::PI, [(0.0, black(0.0)), (0.45, black(0.0)), (1.0, black(0.6))]))
+    } else {
+        art_box.child(shade(std::f32::consts::FRAC_PI_2, [(0.0, black(0.75)), (0.35, black(0.45)), (0.7, black(0.0))]))
+            .child(shade(std::f32::consts::PI, [(0.0, wash), (0.30, wash.alpha(0.0)), (1.0, wash.alpha(0.0))]))
+    };
     // The art and its shades fade out together over the lower 45%, so nothing ends in a line on the page.
-    art_box = art_box.mask_linear(std::f32::consts::PI, [(0.0, 1.0), (0.55, 1.0), (0.8, 0.55), (1.0, 0.0)]);
+    // Painted as the wash over the art rather than a mask on it: the wash is all there is behind the art, so it is
+    // the same picture, and a mask is an off-screen layer that keeps the whole page off Rune's scroll-only frames.
+    art_box = art_box.child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .linear_gradient(std::f32::consts::PI, [(0.0, wash.alpha(0.0)), (0.55, wash.alpha(0.0)), (0.8, wash.alpha(0.45)), (1.0, wash)]));
     // The hero art itself is a focus stop (Return opens the featured title, a hold opens its
     // context menu), so entering Discovery from above — or leaving it upward — lands on the hero
     // as one coherent target; Details and the prev/next arrows stay as their own stops inside it,
@@ -4606,7 +4648,7 @@ fn hero(s: &State, home: &Home, i: usize, w: f32, h: f32) -> El {
         let count = home.featured.len();
         let size = if compact() { 30.0 } else if on_tv() { tv_metrics::HERO_ARROW } else { 42.0 };
         for (previous, symbol, hint) in [(true, &icons::CHEVRON_LEFT, "Previous featured title"), (false, &icons::CHEVRON_RIGHT, "Next featured title")] {
-            hero = hero.child(glass_circle_group(symbol, hint, size, 2).key(if previous { "hero-prev" } else { "hero-next" })
+            hero = hero.child(glass_circle_in_page(symbol, hint, size, 2).key(if previous { "hero-prev" } else { "hero-next" })
                 .pin(if previous { Some(page_start() + 12.0) } else { None }, Some((height - size) / 2.0), if previous { None } else { Some(12.0) }, None)
                 .focusable(true).press_on_return().tv().on_press(move |s: &mut State, tx: &mut Tx| {
                     let current = s.hero[i] % count;
@@ -4989,11 +5031,12 @@ fn title_page(s: &State, open: &crate::Open, w: f32, h: f32) -> El {
         }
         head = head.child(title_badges(s, card, page, d));
 
+        let wash = if on_tv() { c(CANVAS) } else { s.page_wash.get() };
         let hero = el().key("title-hero").w_full().h(height)
-            .child(hero_wash_with(if on_tv() { c(CANVAS) } else { s.page_wash.get() }, height))
-            // The art fades out to the left (behind the identity) and at the bottom, into the page.
+            .child(hero_wash_with(wash, height))
+            // The art fades out to the left (behind the identity) and at the bottom, into the page: the wash behind
+            // it painted over it, not masks (see `hero`).
             .child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .mask_linear(std::f32::consts::FRAC_PI_2, [(0.0, 0.15), (0.45, 1.0), (1.0, 1.0)])
                 .child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).child(if compact {
                     // The compact hero pins its backdrop like the phone one above; the
                     // full hero's `hero_art` does the same for its rendition.
@@ -5008,8 +5051,11 @@ fn title_page(s: &State, open: &crate::Open, w: f32, h: f32) -> El {
                         }
                         None => el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)),
                     }
-                } else { hero_art(s, backdrop, w) })
-                    .mask_linear(std::f32::consts::PI, [(0.0, 1.0), (0.58, 1.0), (1.0, 0.0)])))
+                } else { hero_art(s, backdrop, w, false) }))
+                .child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                    .linear_gradient(std::f32::consts::PI, [(0.0, wash.alpha(0.0)), (0.58, wash.alpha(0.0)), (1.0, wash)]))
+                .child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                    .linear_gradient(std::f32::consts::FRAC_PI_2, [(0.0, wash.alpha(0.85)), (0.45, wash.alpha(0.0)), (1.0, wash.alpha(0.0))])))
             .child(head.pin(Some(page_start() + inner), None, None, Some(if on_tv() { 22.0 } else { 26.0 })));
 
         let inset_x = page_start() + inner;

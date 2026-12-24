@@ -235,7 +235,7 @@ pub fn glass_frontier() -> El { glass_frontier_group(1) }
 /// [`glass_frontier`] for any shared group (`1` = page chrome/menus/sheets, `2` = artwork controls).
 pub fn glass_frontier_group(group: u8) -> El {
     el().key(format!("glass-frontier-{group}")).pin(Some(0.0), Some(0.0), None, None).size(1.0, 1.0)
-        .backdrop_blur(BackdropBlur::new(0.01).shared(group)).inert()
+        .backdrop_blur(shared_blur(BackdropBlur::new(0.01), group)).inert()
 }
 
 fn glass_material_with(e: El, kind: GlassKind, sigma: f32, tint: f32, allow_live: bool, group: u8) -> El {
@@ -243,9 +243,13 @@ fn glass_material_with(e: El, kind: GlassKind, sigma: f32, tint: f32, allow_live
 }
 
 /// Attach `group` only when a live blur is actually drawn (TV/reduced/flat paths never call this).
-/// Android ignores groups: shared-backdrop blur comes out black on arm64 phones.
+/// Android ignores groups (they came out black on the phone), so it also builds on a Rune without our
+/// `rune-shared-backdrop` patch, which adds `BackdropBlur::shared`.
+#[cfg(target_os = "android")]
+fn shared_blur(blur: BackdropBlur, _group: u8) -> BackdropBlur { blur }
+#[cfg(not(target_os = "android"))]
 fn shared_blur(blur: BackdropBlur, group: u8) -> BackdropBlur {
-    if group == 0 || cfg!(target_os = "android") { blur } else { blur.shared(group) }
+    if group == 0 { blur } else { blur.shared(group) }
 }
 
 fn glass_material_with_fill(e: El, kind: GlassKind, sigma: f32, tint: f32, allow_live: bool, live_fill: Option<(u32, f32)>, group: u8) -> El {
@@ -366,8 +370,18 @@ pub fn glass_circle_group(i: &'static rune::Icon, help: &str, size: f32, group: 
     glass_circle_with(i, help, size, group)
 }
 
+/// [`glass_circle_group`] for a circle inside a scrolling page: a phone draws it flat. One live blur in a scroller
+/// repaints the whole page on every frame of a scroll.
+pub fn glass_circle_in_page(i: &'static rune::Icon, help: &str, size: f32, group: u8) -> El {
+    glass_circle_of(i, help, size, group, !crate::ui::phone_layout())
+}
+
 fn glass_circle_with(i: &'static rune::Icon, help: &str, size: f32, group: u8) -> El {
-    glass_material_with(el().size(size, size).radius(size / 2.0).center(), GlassKind::Transparent, 16.0, 0.55, true, group)
+    glass_circle_of(i, help, size, group, true)
+}
+
+fn glass_circle_of(i: &'static rune::Icon, help: &str, size: f32, group: u8, live: bool) -> El {
+    glass_material_with(el().size(size, size).radius(size / 2.0).center(), GlassKind::Transparent, 16.0, 0.55, live, group)
         .hover_fill(white(0.2)).cursor(Cursor::Pointer).help(help)
         .tv().focus_fill(white(0.24))
         .child(icon(i, size * 0.46).color(c(0xF4F1ED)))
@@ -936,7 +950,7 @@ pub fn carousel_keys_virtual(s: &State, key: String, inset: f32, keys: Vec<Strin
         if (lo..hi).contains(&n) { build(s, n) } else { el().key(format!("{k}-far")).w(est_w).child(el().key(k.clone()).w(est_w).h(1.0)) }
     }).collect();
     let watch = key.clone();
-    carousel_at_impl(s, key, inset, children, Some(carousel_edges(&keys)), move |strip| strip.on_scroll_offset_state(move |_: &mut State, p: ScrollPos, tx: &mut Tx| {
+    carousel_at_impl(s, key, inset, children, Some(carousel_edges(&keys)), move |strip| strip.on_scroll_offset_state(move |s: &mut State, p: ScrollPos, tx: &mut Tx| {
         let window = shelf_window(p.offset[0], p.viewport[0], step);
         let moved = p.viewport[0] > 0.0 && CAROUSEL.with(|s| {
             s.strip_w.set(p.viewport[0]);
@@ -949,7 +963,7 @@ pub fn carousel_keys_virtual(s: &State, key: String, inset: f32, keys: Vec<Strin
 fn arrow(key: &str, way: f32) -> El {
     let k = key.to_string();
     let (i, help) = if way < 0.0 { (&icons::CHEVRON_LEFT, "Back") } else { (&icons::CHEVRON_RIGHT, "More") };
-    let button = glass_circle(i, help, if crate::ui::on_tv() { 37.0 } else { 44.0 }).key(format!("{key}-{}", if way < 0.0 { "prev" } else { "next" }))
+    let button = glass_circle_in_page(i, help, if crate::ui::on_tv() { 37.0 } else { 44.0 }, 0).key(format!("{key}-{}", if way < 0.0 { "prev" } else { "next" }))
         .on_press(move |_: &mut State, tx: &mut Tx| {
             let [offset, max, viewport] = at(&k);
             let to = (offset + way * (viewport - page_start() - if crate::ui::on_tv() { 102.0 } else { 120.0 }).max(240.0)).clamp(0.0, max.min(1e7));

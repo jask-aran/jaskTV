@@ -7130,8 +7130,9 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let dt = (now - s.waves_last).clamp(0.0, 0.25);
     let waves_mode = s.waves_mode();
     let root_waves = ui::ambient_waves();
-    let root_waves_visible = root_waves && s.play.is_none() && !s.scanning_qr
+    let page_visible = s.play.is_none() && !s.scanning_qr
         && !s.show_sign_in && !s.welcome_shown() && s.handle.is_minimized() != Some(true);
+    let root_waves_visible = root_waves && page_visible;
     let tv_waves_visible = !root_waves && s.play.is_none() && s.open.is_empty() && s.personal_collection.is_none()
         && !s.show_sign_in && !s.welcome_shown()
         && s.results.is_none() && s.searched.is_empty() && s.handle.is_minimized() != Some(true)
@@ -7167,10 +7168,17 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     // saturated with uploads, and a shader-only redraw on top of each one is what made
     // navigation feel a third of a second behind. The tick below still runs, so the
     // waves resume by themselves once loading settles.
-    if moving && !pixels_path && !(ui::tv_layout() && s.images.any_pending()) { s.waves_time.set(s.waves_time.get() + dt as f32); }
+    // The shader's waves step 30 times a second however often poll runs (Compose's rate), so they never ask for more
+    // frames than that. They share `waves_pixels_at` with the tile: a device draws only one of the two.
+    if moving && !pixels_path && !(ui::tv_layout() && s.images.any_pending()) && now - s.waves_pixels_at >= 0.03 {
+        let step = (now - s.waves_pixels_at).clamp(0.0, 0.25);
+        s.waves_time.set(s.waves_time.get() + step as f32);
+        s.waves_pixels_at = now;
+    }
     s.waves_last = now;
     let mut tint_moving = false;
-    if waves_mode != "off" && waves_on_screen {
+    // A phone's page wash takes the art's colour on every page, waves or not.
+    if waves_mode != "off" && (waves_on_screen || (page_visible && !ui::tv_layout())) {
         let art = s.current_art();
         if art != s.art {
             s.art = art.clone();
@@ -8349,6 +8357,10 @@ pub fn start() {
     #[cfg(target_os = "android")]
     crate::android::forward_diag_env();
     if stage() != 'h' { eprintln!("jasktv: stage {} diagnostic launch", stage()); }
+    // The blur behind glass is compiled on the phone, and Rune only readies its shader compiler when it meets an
+    // app's own shader. Unless that is on the first page, the blur fails to compile and glass stays black.
+    #[cfg(target_os = "android")]
+    rune::wgpu::register_wgsl_compiler();
     #[cfg(target_os = "android")]
     rune::android::set_decoder(decode_qr_gray);
     // Desktop/tooling phone-layout test (JASKTV_PHONE=1, as in ui.rs `forced_phone`): start at a
