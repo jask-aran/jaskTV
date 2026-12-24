@@ -1,0 +1,34 @@
+rune-android-32bit-owned-size: the GPU handle size check is for 64-bit targets, and a swapchain test passes the preserving flag
+
+---
+ crates/rune-gpu/src/vulkan/swapchain_tests.rs | 2 +-
+ crates/rune-staging/src/owned.rs              | 3 +++
+ 2 files changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/crates/rune-gpu/src/vulkan/swapchain_tests.rs b/crates/rune-gpu/src/vulkan/swapchain_tests.rs
+index 6b78e16257..f24e765557 100644
+--- a/crates/rune-gpu/src/vulkan/swapchain_tests.rs
++++ b/crates/rune-gpu/src/vulkan/swapchain_tests.rs
+@@ -949,7 +949,7 @@ fn mailbox_present_mode_falls_back_to_fifo_below_three_images() {
+     };
+     let s_raw = vk::SurfaceKHR::from_raw(0x89);
+     let plan_for = |cfg: &SurfaceConfiguration, caps: &vk::SurfaceCapabilitiesKHR| {
+-        plan_swapchain_create(s_raw, cfg, caps, &formats, &modes, false, vk::SwapchainKHR::null())
++        plan_swapchain_create(s_raw, cfg, caps, &formats, &modes, false, false, vk::SwapchainKHR::null())
+             .unwrap()
+             .expect("plan")
+             .create_info
+diff --git a/crates/rune-staging/src/owned.rs b/crates/rune-staging/src/owned.rs
+index 25d1bd8889..a8cba38752 100644
+--- a/crates/rune-staging/src/owned.rs
++++ b/crates/rune-staging/src/owned.rs
+@@ -22,6 +22,9 @@ pub struct OwnedTexture(Option<rune_gpu::Texture>);
+ #[derive(Debug)]
+ pub struct OwnedBuffer(Option<rune_gpu::Buffer>);
+ 
++// 32-bit targets may have no spare bit pattern for the `Option`; the wrapper is then a word larger, and nothing
++// depends on the two sizes matching.
++#[cfg(target_pointer_width = "64")]
+ const _: () = {
+     assert!(std::mem::size_of::<OwnedTexture>() == std::mem::size_of::<rune_gpu::Texture>());
+     assert!(std::mem::size_of::<OwnedBuffer>() == std::mem::size_of::<rune_gpu::Buffer>());
