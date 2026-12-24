@@ -32,12 +32,19 @@ import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
+import androidx.media3.extractor.DefaultExtractorsFactory
+import androidx.media3.extractor.Extractor
+import androidx.media3.extractor.ExtractorOutput
+import androidx.media3.extractor.ExtractorsFactory
+import androidx.media3.extractor.TrackOutput
+import androidx.media3.extractor.text.SubtitleParser
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.SubtitleView
 import okhttp3.OkHttpClient
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import java.util.Locale
+import kotlin.math.abs
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 
@@ -149,6 +156,9 @@ class ExoHost(
 
     private val bytesLoaded = AtomicLong()
     private val frameClock = FrameClock()
+
+    // The current item's; each item gets a new one, so what is still loading of the last one can't answer for it.
+    @Volatile private var loadRate = LoadRate {}
 
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
@@ -362,6 +372,12 @@ class ExoHost(
         publishSnapshot()
     }
 
+    /** Pauses while the display changes mode, leaving the user's own play or pause as it was. */
+    fun holdForSwitch() {
+        player?.playWhenReady = false
+        publishSnapshot()
+    }
+
     fun seek(gen: Int, ms: Long) {
         val p = player ?: return
         if (gen != currentGen) return
@@ -458,7 +474,7 @@ class ExoHost(
             .setSeekBackIncrementMs(SEEK_INCREMENT_MILLIS)
             .setSeekForwardIncrementMs(SEEK_INCREMENT_MILLIS)
             .setMediaSourceFactory(
-                DefaultMediaSourceFactory(dataSourceFactory)
+                DefaultMediaSourceFactory(dataSourceFactory, RateWatchingExtractors { loadRate })
                     .setLoadErrorHandlingPolicy(loadErrorPolicy),
             )
             .setTrackSelector(trackSelector)
@@ -554,6 +570,8 @@ class ExoHost(
         // A tune (initial or error restart) is a fresh first frame: Rust's loading() keys off it,
         // so without this reset a restart would look already-loaded while it rebuffers.
         firstFrame = false
+        frameClock.reset() // or the last film's rate would be matched for this one
+        loadRate = LoadRate { handler.post { publishSnapshot() } }
         outputHdr = 0
         lastCueCount = -1
         // Same stale-cue guard as close(): a tune must not inherit the previous
@@ -697,7 +715,7 @@ class ExoHost(
             (counters?.renderedOutputBufferCount ?: 0).toString(),
             (counters?.droppedBufferCount ?: 0).toString(),
             (frameClock.rate() * 1000).toInt().toString(),
-            ((v?.frameRate ?: 0f) * 1000).toInt().toString(),
+            ((v?.frameRate?.takeIf { it > 0f } ?: loadRate.rate) * 1000).toInt().toString(),
             (p.playbackParameters.speed * 1000).toInt().toString(),
             bytesLoaded.get().toString(),
             (v?.bitrate ?: 0).toString(),
@@ -957,4 +975,110 @@ private class FrameClock(private val window: Int = 48) {
     }
 
     fun rate(): Float = lastRate
+
+    @Synchronized fun reset() { count = 0; lastRate = 0f }
+}
+
+/**
+ * The video's frame rate from the file as it loads: what it declares, else its frames' timestamps, which arrive
+ * seconds before they show. Frames load in decoding order, so the last few in time may have gaps still to be filled
+ * and are left out; Matroska rounds to a millisecond, so it waits for more frames while two standard rates both fit.
+ * [found] is called once, on the loading thread.
+ */
+internal class LoadRate(private val found: () -> Unit) {
+    private val stamps = LongArray(240)
+    private var count = 0
+    @Volatile var rate = 0f
+        private set
+
+    @Synchronized fun declared(fps: Float) { if (rate == 0f && fps > 0f) settle(fps) }
+
+    /** Loading moved to another place in the file. */
+    @Synchronized fun moved() { count = 0 }
+
+    @Synchronized fun sample(timeUs: Long) {
+        if (rate != 0f || count == stamps.size) return
+        if (count > 0 && abs(timeUs - stamps[count - 1]) > 1_000_000) count = 0
+        stamps[count++] = timeUs
+        if (count >= FIRST && (count - FIRST) % 6 == 0) measure(stamps.copyOf(count))?.let { settle(it) }
+    }
+
+    private fun settle(fps: Float) { rate = fps; found() }
+
+    companion object {
+        const val REORDERED = 8
+        const val FIRST = 49 + REORDERED
+        private val STANDARD = doubleArrayOf(23.976, 24.0, 25.0, 29.97, 30.0, 47.952, 48.0, 50.0, 59.94, 60.0)
+
+        /** The one standard rate that fits [stamps] (microseconds, in any order), or null while none or several do. */
+        fun measure(stamps: LongArray): Float? {
+            stamps.sort()
+            val n = stamps.size - REORDERED
+            if (n < 2) return null
+            val gaps = LongArray(n - 1) { stamps[it + 1] - stamps[it] }
+            val span = stamps[n - 1] - stamps[0]
+            val step = gaps.sortedArray()[gaps.size / 2].toDouble()
+            if (step <= 0 || span <= 0) return null
+            var frames = 0L
+            for (g in gaps) frames += Math.round(g / step)
+            val fps = frames * 1_000_000.0 / span
+            val slack = 1_000.0 / span + 0.0001
+            return STANDARD.filter { abs(fps - it) / it <= slack }.singleOrNull()?.toFloat()
+        }
+    }
+}
+
+/** Media3's own extractors, telling [current]'s [LoadRate] of the first video track's format and frames. */
+@OptIn(UnstableApi::class)
+private class RateWatchingExtractors(private val current: () -> LoadRate) : ExtractorsFactory {
+    private var inner: ExtractorsFactory = DefaultExtractorsFactory()
+
+    override fun setSubtitleParserFactory(factory: SubtitleParser.Factory): ExtractorsFactory {
+        inner = inner.setSubtitleParserFactory(factory)
+        return this
+    }
+
+    @Suppress("DEPRECATION")
+    override fun experimentalSetTextTrackTranscodingEnabled(enabled: Boolean): ExtractorsFactory {
+        inner = inner.experimentalSetTextTrackTranscodingEnabled(enabled)
+        return this
+    }
+
+    override fun createExtractors(): Array<Extractor> = watch(inner.createExtractors())
+
+    override fun createExtractors(uri: android.net.Uri, headers: Map<String, List<String>>): Array<Extractor> =
+        watch(inner.createExtractors(uri, headers))
+
+    private fun watch(all: Array<Extractor>): Array<Extractor> {
+        val rate = current()
+        return Array(all.size) { Watched(all[it], rate) }
+    }
+
+    private class Watched(private val inner: Extractor, private val rate: LoadRate) : Extractor by inner {
+        override fun getSniffFailureDetails() = inner.sniffFailureDetails
+        override fun getUnderlyingImplementation(): Extractor = inner.underlyingImplementation
+        override fun init(output: ExtractorOutput) = inner.init(WatchedOutput(output, rate))
+        override fun seek(position: Long, timeUs: Long) { rate.moved(); inner.seek(position, timeUs) }
+    }
+
+    private class WatchedOutput(private val inner: ExtractorOutput, private val rate: LoadRate) : ExtractorOutput by inner {
+        private var video: Pair<Int, TrackOutput>? = null
+        override fun track(id: Int, type: Int): TrackOutput {
+            val track = inner.track(id, type)
+            if (type != C.TRACK_TYPE_VIDEO) return track
+            val seen = video ?: Pair(id, WatchedTrack(track, rate) as TrackOutput).also { video = it }
+            return if (seen.first == id) seen.second else track
+        }
+    }
+
+    private class WatchedTrack(private val inner: TrackOutput, private val rate: LoadRate) : TrackOutput by inner {
+        override fun format(format: androidx.media3.common.Format) { rate.declared(format.frameRate); inner.format(format) }
+        override fun sampleData(input: androidx.media3.common.DataReader, length: Int, allowEndOfInput: Boolean) =
+            inner.sampleData(input, length, allowEndOfInput)
+        override fun sampleData(data: androidx.media3.common.util.ParsableByteArray, length: Int) = inner.sampleData(data, length)
+        override fun sampleMetadata(timeUs: Long, flags: Int, size: Int, offset: Int, cryptoData: TrackOutput.CryptoData?) {
+            rate.sample(timeUs)
+            inner.sampleMetadata(timeUs, flags, size, offset, cryptoData)
+        }
+    }
 }

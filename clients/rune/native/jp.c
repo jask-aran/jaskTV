@@ -55,6 +55,8 @@ typedef struct JpVideo {
     // 0: `texture`/`slice` is a D3D11 picture. 1: a picture in memory or on NVDEC; jp_copy_planes writes it out as
     // NV12 (`wide` 0) or as P010's layout (`wide` 1: 16-bit samples, high bits; 10- and 12-bit alike).
     int kind, wide;
+    // Width of one pixel over its height: not 1 on DVDs and some broadcasts, whose pictures are stored squeezed.
+    float pixel_ratio;
 } JpVideo;
 
 typedef struct JpTrack {
@@ -1538,6 +1540,10 @@ __declspec(dllexport) int jp_next_video(Jp *j, JpVideo *out, int ms) {
             } else { av_frame_unref(j->vframe); return -2; }
             out->width = j->vframe->width; out->height = j->vframe->height;
             out->pts = pts;
+            {
+                AVRational sar = av_guess_sample_aspect_ratio(j->ic, j->ic->streams[j->vi], j->vframe);
+                out->pixel_ratio = sar.num > 0 && sar.den > 0 ? (float)av_q2d(sar) : 1.0f;
+            }
             {
                 AVFrame *f = j->vframe; AVCodecContext *d = j->vdec;
                 out->transfer = f->color_trc != AVCOL_TRC_UNSPECIFIED ? f->color_trc : d->color_trc;

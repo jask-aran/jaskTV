@@ -47,12 +47,17 @@ const USER_AGENT: &str = "jaskTV/0.1 (Android)";
 static NEXT_GEN: AtomicI32 = AtomicI32::new(1);
 /// The generation currently open, for `pause_now` (app stopped). 0 = exo never opened.
 static CURRENT_GEN: AtomicI32 = AtomicI32::new(0);
+/// The item the app stopped under, which frame-rate matching must then not start.
+static STOPPED_GEN: AtomicI32 = AtomicI32::new(0);
+/// Frame rates found so far, by address, so opening one again changes the display at once.
+static KNOWN_RATES: Mutex<Vec<(String, f32)>> = Mutex::new(Vec::new());
 
 /// Pauses whatever exo is playing (the app stopped: home, screen off, PiP closed). No-op when
 /// exo was never opened. Called from android.rs `nativeStopped`.
 pub(crate) fn pause_now() {
     let generation = CURRENT_GEN.load(Ordering::Acquire);
     if generation != 0 {
+        STOPPED_GEN.store(generation, Ordering::Release);
         crate::android::exo_set_playing(generation, false);
     }
 }
@@ -313,7 +318,11 @@ pub struct Exo {
     closed: Arc<AtomicBool>,
     want_playing: Arc<AtomicBool>,
     #[allow(dead_code)] // kept in step with mpv's volume atomic (the host applies it at open)
-    volume: AtomicU32,
+    volume: Arc<AtomicU32>,
+    /// The display is being matched to the file: black with the loading ring, nothing playing that can be seen or heard.
+    matching: Arc<AtomicBool>,
+    /// Where playback starts once it is (`f64` bits): the opening position, or wherever was sought to meanwhile.
+    begin_at: Arc<AtomicU64>,
     early: Arc<Mutex<Option<String>>>,
     snap_cache: Mutex<(Instant, Arc<Snapshot>)>,
     tracks_cache: Mutex<(Instant, Arc<[TrackRow]>)>,
@@ -334,7 +343,10 @@ impl Exo {
             opened_at: Instant::now(),
             closed: Arc::new(AtomicBool::new(false)),
             want_playing: Arc::new(AtomicBool::new(true)),
-            volume: AtomicU32::new(prefs.volume.to_bits()),
+            volume: Arc::new(AtomicU32::new(prefs.volume.to_bits())),
+            // Only a TV changes its display's rate (JaskActivity.matchFrameRate).
+            matching: Arc::new(AtomicBool::new(prefs.match_frame_rate && crate::ui::tv_layout())),
+            begin_at: Arc::new(AtomicU64::new(start.to_bits())),
             early: Arc::default(),
             snap_cache: Mutex::new((Instant::now() - Duration::from_secs(1), Arc::new(Snapshot::default()))),
             tracks_cache: Mutex::new((Instant::now() - Duration::from_secs(1), Arc::from(Vec::<TrackRow>::new()))),
@@ -342,8 +354,7 @@ impl Exo {
             pending_seek: Mutex::new(None),
         };
         let (early, closed, want) = (me.early.clone(), me.closed.clone(), me.want_playing.clone());
-        let volume_bits = prefs.volume.to_bits();
-        let match_rate = prefs.match_frame_rate && crate::android::match_rate_allowed();
+        let (volume, matching, begin_at) = (me.volume.clone(), me.matching.clone(), me.begin_at.clone());
         let audio_lang: &'static str = if prefs.audio_language == 1 { "en" } else { "" };
         let subs_mode = i32::from(prefs.subtitles);
         let fill = prefs.fill;
@@ -363,14 +374,22 @@ impl Exo {
             );
             match opened {
                 Ok(()) => {
-                    crate::android::exo_set_volume(generation, f32::from_bits(volume_bits).clamp(0.0, 1.0));
+                    crate::android::exo_set_volume(generation, f32::from_bits(volume.load(Ordering::Relaxed)).clamp(0.0, 1.0));
                     // A pause issued while the probe/open was in flight (UI toggle, nativeStopped
                     // on backgrounding) predates the host's playWhenReady=true: replay the stored
                     // intent (true on a fresh open) so it is honored rather than discarded.
-                    crate::android::exo_set_playing(generation, want.load(Ordering::Acquire));
-                    if match_rate { match_frame_rate(generation, closed.clone(), want); }
+                    // While the display is matched it only loads.
+                    let held = matching.load(Ordering::Acquire);
+                    crate::android::exo_set_playing(generation, want.load(Ordering::Acquire) && !held);
+                    if held {
+                        match_frame_rate(&Matching { generation, url: &url, live: url_is_live(&url), closed: &closed, want: &want, volume: &volume, begin_at: &begin_at });
+                        matching.store(false, Ordering::Release);
+                        if !closed.load(Ordering::Acquire) && want.load(Ordering::Acquire) && STOPPED_GEN.load(Ordering::Acquire) != generation {
+                            crate::android::exo_set_playing(generation, true);
+                        }
+                    }
                 }
-                Err(e) => { *early.lock().unwrap() = Some(format!("ExoPlayer unavailable ({e})")); }
+                Err(e) => { matching.store(false, Ordering::Release); *early.lock().unwrap() = Some(format!("ExoPlayer unavailable ({e})")); }
             }
             if let Some(w) = waker { w(); }
         }).ok();
@@ -430,6 +449,26 @@ impl Exo {
     }
 }
 
+impl Exo {
+    /// No picture yet (or no sound yet, for a file that is only sound).
+    fn awaiting_picture(&self) -> bool {
+        let s = self.snap();
+        if !s.error_text.is_empty() || s.first_frame { return false; }
+        // Audio-only items never render a first frame: READY and playing with audio (and no
+        // video track/size) is loaded, or poll would spin to the 20 s open timeout and
+        // busy-retry a stream that has been playing all along.
+        let rows = self.rows();
+        let has_audio = rows.iter().any(|r| r.kind == 1);
+        let has_video = rows.iter().any(|r| r.kind == 0);
+        !audio_only_loaded(&s, has_audio, has_video)
+    }
+
+    /// Where playback will begin, while the display is matched; frames measured meanwhile are played again.
+    fn beginning(&self) -> Option<f64> {
+        self.matching.load(Ordering::Acquire).then(|| f64::from_bits(self.begin_at.load(Ordering::Relaxed)))
+    }
+}
+
 impl Drop for Exo {
     fn drop(&mut self) {
         self.closed.store(true, Ordering::Release);
@@ -438,35 +477,82 @@ impl Drop for Exo {
     }
 }
 
-/// Frame-rate matching on a TV: once the rate is
-/// known, pause first (anything played into the HDMI re-sync is lost), ask JaskActivity for a
-/// display mode that suits it, settle, then resume if the user still wants playback. Runs on
-/// the open thread after a successful open; gated by the same pref + `debug.jasktv.matchrate`
-/// knob `debug.jasktv.matchrate` (default off on a TV-like player).
-fn match_frame_rate(generation: i32, closed: Arc<AtomicBool>, want: Arc<AtomicBool>) {
-    let mut fps = None;
-    for _ in 0..40 {
-        if closed.load(Ordering::Acquire) { return; }
-        let s = Snapshot::parse(&crate::android::exo_snapshot(), generation);
-        let f = if s.declared_fps_milli > 0 {
-            s.declared_fps_milli as f64 / 1000.0
-        } else {
-            s.fps_milli as f64 / 1000.0
-        };
-        if f > 0.0 { fps = snap_fps(f); break; }
-        std::thread::sleep(Duration::from_millis(100));
+/// What `match_frame_rate` needs of the item being opened.
+struct Matching<'a> {
+    generation: i32, url: &'a str, live: bool,
+    closed: &'a AtomicBool, want: &'a AtomicBool, volume: &'a AtomicU32, begin_at: &'a AtomicU64,
+}
+
+/// Frame-rate matching on a TV ("Match frame rate"): gives the display a rate that suits the file before any of it is
+/// seen, so it never plays and then goes black. The host finds the rate in the file as it loads (ExoHost `LoadRate`),
+/// so the display changes while the first seconds are still buffering, and a display that suits already costs nothing.
+/// A stream that can't be read that way (HLS) plays unseen and silent for the two seconds measuring its frames takes,
+/// then starts again from where it began. Runs on the open thread; the caller starts playback after it.
+fn match_frame_rate(m: &Matching) {
+    let known = KNOWN_RATES.lock().unwrap().iter().find(|(u, _)| u == m.url).map(|(_, fps)| *fps);
+    let mut measuring = false;
+    let fps = known.or_else(|| {
+        let mut ready = 0;
+        loop {
+            if m.closed.load(Ordering::Acquire) { return None; }
+            match rate_step(&Snapshot::parse(&crate::android::exo_snapshot(), m.generation), ready) {
+                RateStep::Known(fps) => return Some(fps),
+                RateStep::GiveUp => return None,
+                RateStep::Loading => ready = 0,
+                RateStep::Ready { play } => {
+                    ready += 1;
+                    if play && !measuring {
+                        // Paused by the user, or the app has stopped: nothing to measure, and nothing to hide.
+                        if !m.want.load(Ordering::Acquire) || STOPPED_GEN.load(Ordering::Acquire) == m.generation { return None; }
+                        measuring = true;
+                        crate::android::exo_set_volume(m.generation, 0.0);
+                        crate::android::exo_set_playing(m.generation, true);
+                    }
+                }
+            }
+            std::thread::sleep(RATE_POLL);
+        }
+    });
+    if let (Some(fps), None) = (fps, known) {
+        let mut rates = KNOWN_RATES.lock().unwrap();
+        if rates.len() >= 200 { rates.remove(0); }
+        rates.push((m.url.to_string(), fps));
     }
-    let Some(fps) = fps else { return };
-    if closed.load(Ordering::Acquire) { return; }
-    crate::android::exo_set_playing(generation, false);
-    let switching = crate::android::match_frame_rate(fps);
-    eprintln!("jasktv: exo match_frame_rate fps={fps:.3} switching={switching}");
-    if switching {
-        std::thread::sleep(Duration::from_millis(1500));
+    if m.closed.load(Ordering::Acquire) { return; }
+    if let Some(fps) = fps {
+        let switching = crate::android::match_frame_rate(fps);
+        eprintln!("jasktv: exo match_frame_rate fps={fps:.3} remembered={} measured={measuring} switching={switching}", known.is_some());
+        // The TV re-syncs its input after the change; anything played before then is lost.
+        if switching { std::thread::sleep(Duration::from_millis(1500)); }
     }
-    if !closed.load(Ordering::Acquire) && want.load(Ordering::Acquire) {
-        crate::android::exo_set_playing(generation, true);
+    if measuring && !m.closed.load(Ordering::Acquire) {
+        if !m.live { crate::android::exo_seek_ms(m.generation, (f64::from_bits(m.begin_at.load(Ordering::Relaxed)).max(0.0) * 1000.0) as i64); }
+        crate::android::exo_set_volume(m.generation, f32::from_bits(m.volume.load(Ordering::Relaxed)).clamp(0.0, 1.0));
     }
+}
+
+const RATE_POLL: Duration = Duration::from_millis(50);
+
+#[derive(Debug, PartialEq)]
+enum RateStep {
+    Known(f32),
+    /// Still opening or buffering, for as long as that takes.
+    Loading,
+    /// Buffered enough to play, but no rate yet; `play` once loading has had its chance to give one.
+    Ready { play: bool },
+    GiveUp,
+}
+
+/// Where finding the file's rate has got to, `ready` steps after it was buffered enough to play.
+fn rate_step(s: &Snapshot, ready: u32) -> RateStep {
+    if !s.error_text.is_empty() { return RateStep::GiveUp; }
+    // The declared one is this file's own from the moment it is there; the measured one from its first picture.
+    let milli = if s.declared_fps_milli > 0 { s.declared_fps_milli } else if s.first_frame { s.fps_milli } else { 0 };
+    if milli > 0 { return snap_fps(milli as f64 / 1000.0).map_or(RateStep::GiveUp, RateStep::Known); }
+    if s.state != 3 { return if s.state == 4 { RateStep::GiveUp } else { RateStep::Loading }; }
+    // Sound alone, or four seconds of playing with nothing to go on: leave the display as it is.
+    if (s.video_w == 0 && s.video_codec.is_empty()) || ready >= 90 { return RateStep::GiveUp; }
+    RateStep::Ready { play: ready >= 10 }
 }
 
 impl Backend for Exo {
@@ -493,19 +579,11 @@ impl Backend for Exo {
     }
 
     fn loading(&self) -> bool {
-        let s = self.snap();
-        if !s.error_text.is_empty() || s.first_frame { return false; }
-        // Audio-only items never render a first frame: READY and playing with audio (and no
-        // video track/size) is loaded, or poll would spin to the 20 s open timeout and
-        // busy-retry a stream that has been playing all along.
-        let rows = self.rows();
-        let has_audio = rows.iter().any(|r| r.kind == 1);
-        let has_video = rows.iter().any(|r| r.kind == 0);
-        !audio_only_loaded(&s, has_audio, has_video)
+        (self.matching.load(Ordering::Acquire) && self.failed().is_none()) || self.awaiting_picture()
     }
 
     fn open_timed_out(&self) -> bool {
-        self.loading() && self.opened_at.elapsed() > Duration::from_secs(20)
+        self.awaiting_picture() && self.opened_at.elapsed() > Duration::from_secs(20)
     }
 
     fn ended(&self) -> bool { self.snap().state == 4 }
@@ -513,11 +591,13 @@ impl Backend for Exo {
     fn playing(&self) -> bool { self.snap().is_playing }
 
     fn time(&self) -> f64 {
+        if let Some(at) = self.beginning() { return at; }
         let s = self.snap();
         if s.live { s.pos_ms.max(0) as f64 / 1000.0 } else { self.start }
     }
 
     fn checkpoint(&self) -> f64 {
+        if let Some(at) = self.beginning() { return at; }
         let at = f64::from_bits(self.checkpoint_bits.load(Ordering::Relaxed));
         at.is_finite().then_some(at).unwrap_or(self.start)
     }
@@ -535,13 +615,16 @@ impl Backend for Exo {
 
     fn set_playing(&self, play: bool) {
         self.want_playing.store(play, Ordering::Release);
-        crate::android::exo_set_playing(self.generation, play);
+        if play { let _ = STOPPED_GEN.compare_exchange(self.generation, 0, Ordering::AcqRel, Ordering::Relaxed); }
+        // While the display is matched the open thread holds the file, and goes by `want_playing` after.
+        if !self.matching.load(Ordering::Acquire) { crate::android::exo_set_playing(self.generation, play); }
     }
 
     fn seek(&self, to: f64) {
         // The checkpoint moves to the target now (like mpv's hold): the shown position is about
         // to follow it, and a stop/error in between must resume at the target, not before it.
         let to = clamp_seek(to);
+        self.begin_at.store(to.to_bits(), Ordering::Relaxed);
         self.checkpoint_bits.store(to.to_bits(), Ordering::Relaxed);
         *self.pending_seek.lock().unwrap() = Some(((to * 1000.0) as i64, Instant::now()));
         crate::android::exo_seek_ms(self.generation, (to * 1000.0) as i64);
@@ -560,7 +643,7 @@ impl Backend for Exo {
     fn set_volume(&self, volume: f32) {
         self.volume.store(volume.to_bits(), Ordering::Relaxed);
         // ExoPlayer's ceiling is 1.0; the 0..2 boost range above it is Windows-FFmpeg-only (see module doc).
-        crate::android::exo_set_volume(self.generation, volume.clamp(0.0, 1.0));
+        if !self.matching.load(Ordering::Acquire) { crate::android::exo_set_volume(self.generation, volume.clamp(0.0, 1.0)); }
     }
 
     fn tracks(&self) -> Arc<[Track]> {
@@ -672,7 +755,26 @@ impl Backend for Exo {
 
 #[cfg(test)]
 mod tests {
-    use super::{Snapshot, audio_only_loaded, clamp_seek, normalize_redirect, parse_tracks, pretty_codec, reading_fps, seek_resolved, url_is_live};
+    use super::{RateStep, Snapshot, rate_step, audio_only_loaded, clamp_seek, normalize_redirect, parse_tracks, pretty_codec, reading_fps, seek_resolved, url_is_live};
+
+    #[test]
+    fn the_rate_is_found_before_anything_shows() {
+        let shot = |state, first_frame, fps_milli, declared_fps_milli| Snapshot { live: true, state, first_frame, fps_milli, declared_fps_milli, video_w: 3840, ..Snapshot::default() };
+        // Still buffering, however long that takes, is not a reason to stop.
+        assert_eq!(rate_step(&shot(2, false, 0, 0), 0), RateStep::Loading);
+        // Read from the file as it loads: known before it is ready to play.
+        assert_eq!(rate_step(&shot(2, false, 0, 23_976), 0), RateStep::Known(23.976));
+        // Ready without one: a moment more for loading, then play unseen to measure it, and in the end give up.
+        assert_eq!(rate_step(&shot(3, true, 0, 0), 0), RateStep::Ready { play: false });
+        assert_eq!(rate_step(&shot(3, true, 0, 0), 10), RateStep::Ready { play: true });
+        assert_eq!(rate_step(&shot(3, true, 25_010, 0), 40), RateStep::Known(25.0));
+        assert_eq!(rate_step(&shot(3, true, 0, 0), 90), RateStep::GiveUp);
+        // Another file's measured rate, before this one's first picture.
+        assert_eq!(rate_step(&shot(2, false, 25_000, 0), 0), RateStep::Loading);
+        // Sound alone, and a file that failed.
+        assert_eq!(rate_step(&Snapshot { live: true, state: 3, ..Snapshot::default() }, 0), RateStep::GiveUp);
+        assert_eq!(rate_step(&Snapshot { error_text: "no".into(), ..shot(2, false, 0, 0) }, 0), RateStep::GiveUp);
+    }
 
     #[test]
     fn snapshot_parses_host_line_and_fences_generation() {

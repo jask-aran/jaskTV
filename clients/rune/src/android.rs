@@ -93,36 +93,6 @@ fn allow_count(raw: &str, max: u64) -> Option<String> {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Android player tuning (`debug.jasktv.matchrate` property): whether display-mode matching may run.
-// Default off on a TV-like player: switching to a fractional mode such as 23.976 Hz makes
-// SurfaceFlinger log "Can't find offset for 23.98 fps" repeatedly and puts Rune's present pacing on a
-// mode Android may schedule poorly, for a judder benefit a stalled picture does not deliver.
-// `debug.jasktv.matchrate=1` restores matching for A/B; phones keep the old default (matching is a
-// no-op there — the Kotlin side only switches on a TV).
-
-/// Whether this build plays like a TV: 32-bit ARM (the Fire TV class; no phone ships arm32 any
-/// more) or a `tv` entry in `ro.build.characteristics` (arm64 TVs).
-pub(crate) fn tv_like_player() -> bool {
-    cfg!(target_arch = "arm") || characteristics_tv()
-}
-
-fn resolved_match_rate(override_: Option<bool>, is_tv: bool) -> bool {
-    override_.unwrap_or(!is_tv)
-}
-
-/// Whether display-mode matching is allowed (the user's `match_frame_rate` pref still gates it per
-/// file in exo.rs). Read once.
-pub(crate) fn match_rate_allowed() -> bool {
-    static V: OnceLock<bool> = OnceLock::new();
-    *V.get_or_init(|| {
-        let raw = system_property("debug.jasktv.matchrate");
-        let parsed = raw.as_deref().and_then(allow01).map(|v| v == "1");
-        if raw.is_some() && parsed.is_none() { eprintln!("jasktv: debug.jasktv.matchrate={:?} ignored (expected 0 or 1)", raw.as_deref()); }
-        resolved_match_rate(parsed, tv_like_player())
-    })
-}
-
-// ---------------------------------------------------------------------------------------------------------------
 // Player engine: Media3 ExoPlayer is the sole Android decoder (ExoHost.kt + exo.rs). This helper stays
 // for the untouched ui.rs Settings engine description; there is no longer a property/env switch.
 
@@ -606,6 +576,21 @@ pub(crate) fn nav_sound(kind: u8) {
     });
 }
 
+/// The lines of the screen's current mode; 0 until JaskActivity says.
+static DISPLAY_LINES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// How many lines the screen really has, for "Match display": a 4K TV draws the app at 1080p, so the window's size
+/// won't do, and Rune lists no displays on Android.
+pub(crate) fn display_lines() -> Option<u32> {
+    Some(DISPLAY_LINES.load(std::sync::atomic::Ordering::Relaxed)).filter(|n| *n > 0)
+}
+
+/// Called by JaskActivity as it starts, with the shorter side of the display mode in use.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_jasktv_rune_JaskActivityKt_nativeDisplayLines(_env: *mut c_void, _class: *mut c_void, lines: i32) {
+    DISPLAY_LINES.store(lines.max(0) as u32, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Called by JaskActivity when it stops (home, screen off, picture in picture closed): pauses the player.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_app_jasktv_rune_JaskActivityKt_nativeStopped(_env: *mut c_void, _class: *mut c_void) {
@@ -976,7 +961,7 @@ pub fn wall_time(seconds: f64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{allow01, allow_count, resolved_match_rate};
+    use super::{allow01, allow_count};
 
     #[test]
     fn allow01_accepts_only_explicit_0_or_1() {
@@ -998,13 +983,5 @@ mod tests {
         assert_eq!(allow_count("-1", 1024), None);
         assert_eq!(allow_count("1.5", 1024), None);
         assert_eq!(allow_count("99999999999999999999", 1024), None); // overflow: ignored
-    }
-
-    #[test]
-    fn resolved_match_rate_defaults_off_on_tv_only() {
-        assert!(!resolved_match_rate(None, true));
-        assert!(resolved_match_rate(None, false));
-        assert!(resolved_match_rate(Some(true), true));
-        assert!(!resolved_match_rate(Some(false), false));
     }
 }

@@ -57,6 +57,8 @@ struct JpVideo {
     /// 0: `texture`/`slice` is a D3D11 picture. 1: planes for `jp_copy_planes` (NV12, or P010's layout when `wide`).
     kind: c_int,
     wide: c_int,
+    /// Width of one pixel over its height.
+    pixel_ratio: f32,
 }
 
 #[repr(C)]
@@ -225,6 +227,8 @@ struct Shared {
     shown_frames: std::sync::atomic::AtomicU64,
     last_picture: std::sync::atomic::AtomicU64,
     dropped_frames: std::sync::atomic::AtomicU64,
+    /// Width over height to show the picture at, when its pixels aren't square (`f32` bits; 0: they are).
+    shown_aspect: AtomicU32,
     opened: Instant,
     // Callback storage outlives the demux thread, which jp_close joins in Shared::drop.
     _cache: Option<Box<crate::disk_cache::DiskCache>>,
@@ -659,7 +663,7 @@ fn start_playing(url: &str, start: f64, surface: NativeSurface, waker: Option<Wa
         .buffer_duration(Duration::from_millis(400)).app_name("jaskTV"))).and_then(Result::ok);
     if let Some(a) = &audio { a.pause(); }
     let shared = Arc::new(Shared {
-        _stream: stream, _cache: cache, j, surface, audio, quit, gain, opened: t0, tracks: tracks.into(), skips, shown_frames: Default::default(), last_picture: std::sync::atomic::AtomicU64::new(start.to_bits()), dropped_frames: Default::default(),
+        _stream: stream, _cache: cache, j, surface, audio, quit, gain, opened: t0, tracks: tracks.into(), skips, shown_frames: Default::default(), last_picture: std::sync::atomic::AtomicU64::new(start.to_bits()), dropped_frames: Default::default(), shown_aspect: AtomicU32::new(0),
         error: Mutex::new(None), waker,
         clock: Mutex::new(Clock { serial: 0, shown: None, audio_track: info.audio_stream, subtitle_track,
             audio_base: None, base_heard: 0, speed: 1.0, hold: start, wall: None, paused: false, ended: false, hdr: false, tags: (2, 2, 2, 0.0) }), info,
@@ -853,6 +857,12 @@ fn decode_loop(s: &Shared, ahead: &Ahead, planes: &Planes) {
     }
 }
 
+/// The shape to show a picture at when its pixels aren't square; `None` when its own size already is that shape.
+fn shown_aspect(width: u32, height: u32, pixel_ratio: f32) -> Option<f32> {
+    (height > 0 && pixel_ratio.is_finite() && pixel_ratio > 0.0 && (pixel_ratio - 1.0).abs() > 0.002)
+        .then(|| width as f32 * pixel_ratio / height as f32)
+}
+
 /// Shows each decoded picture at its time, dropping late ones.
 fn present(s: &Shared, ahead: &Ahead, planes: &Arc<Planes>, mut bridge: D3d11FrameBridge, context: ID3D11DeviceContext) {
     let raw_context = context.as_raw();
@@ -935,6 +945,8 @@ fn present(s: &Shared, ahead: &Ahead, planes: &Arc<Planes>, mut bridge: D3d11Fra
         drop(c);
         let (width, height) = ((v.width as u32) & !1, (v.height as u32) & !1);
         let (pts, serial) = (v.pts, v.serial);
+        let aspect = shown_aspect(width, height, v.pixel_ratio).map_or(0, f32::to_bits);
+        if s.shown_aspect.swap(aspect, Ordering::Relaxed) != aspect { s.wake(); }
         // The colour tags live on the pictures: many files leave the container's empty (an HDR10 MKV said
         // "unspecified" there, and showed its raw PQ signal as SDR, grey and flat).
         let color = color(v.transfer, v.primaries, v.matrix, v.height);
@@ -1101,6 +1113,9 @@ fn tap_collect(shared: Option<Arc<Shared>>, from: u64, max: usize,
 
 impl Backend for Video {
     fn surface(&self) -> &NativeSurface { Video::surface(self) }
+    fn shown_aspect(&self) -> Option<f32> {
+        self.get().map(|s| f32::from_bits(s.shown_aspect.load(Ordering::Relaxed))).filter(|a| *a > 0.0)
+    }
     fn failed(&self) -> Option<String> { Video::failed(self) }
     fn loading(&self) -> bool { Video::loading(self) }
     fn open_timed_out(&self) -> bool { Video::open_timed_out(self) }
@@ -1144,6 +1159,15 @@ impl Backend for Video {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_dvd_shows_at_its_real_shape() {
+        // PAL and NTSC widescreen DVDs, and square pixels, which need nothing.
+        assert!((shown_aspect(720, 576, 64.0 / 45.0).unwrap() - 16.0 / 9.0).abs() < 0.001);
+        assert!((shown_aspect(720, 480, 32.0 / 27.0).unwrap() - 16.0 / 9.0).abs() < 0.001);
+        assert_eq!(shown_aspect(3840, 1600, 1.0), None);
+        assert_eq!(shown_aspect(3840, 1600, 0.0), None);
+    }
 
     #[test]
     fn tap_count_clamps_to_request() {

@@ -32,6 +32,9 @@ import kotlin.math.round
 /** Pauses the player (in libjasktv_rune.so) when the app stops. */
 private external fun nativeStopped()
 
+/** The lines of the display mode in use, for the "Match display" source setting (android.rs). */
+private external fun nativeDisplayLines(lines: Int)
+
 /**
  * Rune's host activity with what the old app did around the player: a phone browses upright and turns on its side
  * to play, a tablet turns freely and a TV is left alone; a phone or tablet leaving the player goes to picture in
@@ -160,6 +163,7 @@ class JaskActivity : RuneActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         current = WeakReference(this)
+        display()?.mode?.let { m -> runCatching { nativeDisplayLines(minOf(m.physicalWidth, m.physicalHeight)) } }
         // RuneActivity set RuneView (or a splash wrapper) as the content view. Re-parent
         // RuneView into our own frame and add the Exo host at index 0 underneath it. RuneView's
         // surface lifecycle is built for detach/reattach across recreation, and focus is
@@ -505,7 +509,7 @@ class JaskActivity : RuneActivity() {
          * requests the switch, and the HDMI retrain takes a few hundred ms (Fire TV log:
          * requested and applied within one frame interval of the first video frame), so
          * returning at request time let playback resume straight into the re-sync. The
-         * native side also pauses before calling and settles briefly after this returns.
+         * player is paused as the switch is asked for; the native side settles briefly after this returns, then resumes it.
          */
         @JvmStatic
         fun matchFrameRate(fps: Float): Boolean {
@@ -517,6 +521,8 @@ class JaskActivity : RuneActivity() {
                 if (a != null && a.isTv() && fps > 0f) {
                     val id = runCatching { a.pickMode(fps) }.getOrNull()
                     if (id != null) {
+                        // Only now: pausing before knowing whether a switch is needed made every film hitch as it began.
+                        runCatching { a.exoHost?.holdForSwitch() }
                         runCatching { a.preferMode(id) }
                         switching = true
                         waiting = true

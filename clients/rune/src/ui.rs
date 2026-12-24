@@ -8444,6 +8444,16 @@ mod desktop_player_tests {
 }
 
 #[cfg(test)]
+#[test]
+fn aspect_box_shows_all_or_covers() {
+    let near = |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).abs() < 0.01 && (a.1 - b.1).abs() < 0.01;
+    assert!(near(aspect_box(1600.0, 900.0, 4.0 / 3.0, false), (1200.0, 900.0)));
+    assert!(near(aspect_box(1600.0, 900.0, 4.0 / 3.0, true), (1600.0, 1200.0)));
+    assert!(near(aspect_box(1600.0, 900.0, 2.0, false), (1600.0, 800.0)));
+    assert!(near(aspect_box(1600.0, 900.0, 2.0, true), (1800.0, 900.0)));
+}
+
+#[cfg(test)]
 mod tv_player_row_tests {
     use super::{desktop_dense_plan, desktop_dense_plan_width, player_row_density, player_time_width, tv_metrics};
 
@@ -8463,6 +8473,12 @@ mod tv_player_row_tests {
             }
         }
     }
+}
+
+/// The size a picture of shape `aspect` takes in `w` by `h`: all of it showing, or with `fill`, covering it.
+#[cfg(any(engine, test))]
+fn aspect_box(w: f32, h: f32, aspect: f32, fill: bool) -> (f32, f32) {
+    if (w / h > aspect) != fill { (h * aspect, h) } else { (w, w / aspect) }
 }
 
 fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> El {
@@ -8604,7 +8620,15 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
             // RuneView's translucent surface shows the picture itself.
             root.child(picture())
         } else {
-            root.child(picture().native_surface(v.surface(), fit))
+            match v.shown_aspect() {
+                None => root.child(picture().native_surface(v.surface(), fit)),
+                Some(aspect) => {
+                    let (pw, ph) = aspect_box(w, h, aspect, p.fill);
+                    root.child(el().pin(Some((w - pw) / 2.0), Some((h - ph) / 2.0), None, None).size(pw, ph).inert()
+                            .native_surface(v.surface(), SurfaceFit::Stretch))
+                        .child(picture())
+                }
+            }
         };
     }
     if let Some(pl) = &p.player {
@@ -8647,6 +8671,8 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
         let ring = if centre { centre_play_size(phone) } else { 44.0 };
         root = root.child(
             col()
+                // A TV matching its display to the film may already have a picture up under this (exo.rs).
+                .fill(if overlay_video { Color::BLACK } else { Color::TRANSPARENT })
                 .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
                 .center()
                 .child(

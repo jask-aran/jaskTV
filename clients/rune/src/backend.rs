@@ -49,6 +49,10 @@ pub trait Backend {
     /// Where the engine puts its pictures; the player screen shows it.
     fn surface(&self) -> &NativeSurface;
 
+    /// Width over height to show the picture at when that isn't the shape of its own size: a file whose pixels aren't
+    /// square, as on DVDs. `None` for the rest, and for an engine that shapes its picture itself (ExoPlayer).
+    fn shown_aspect(&self) -> Option<f32> { None }
+
     /// True when the engine presents its picture outside Rune's GPU (Android ExoPlayer: a
     /// `SurfaceView` under a translucent RuneView). The player screen then paints no
     /// `native_surface` quad and keeps its root transparent, so the hardware surface shows

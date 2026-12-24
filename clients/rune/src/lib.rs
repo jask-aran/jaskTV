@@ -3827,7 +3827,9 @@ impl State {
         match self.prefs.source_height {
             1 => 0,
             0 => {
-                #[cfg(not(target_arch = "wasm32"))]
+                #[cfg(target_os = "android")]
+                { crate::android::display_lines().unwrap_or(1080) }
+                #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
                 {
                     let displays = rune::displays();
                     displays.iter().find(|d| d.primary).or_else(|| displays.first())
@@ -7541,7 +7543,8 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         #[cfg(engine)]
         if let Some(v) = &p.video {
             if p.is_live() { p.duration = 0.0; }
-            p.opened |= !v.loading();
+            // Drawn again then, even with the controls hidden: the ring and the black behind it have to go.
+            if !p.opened && !v.loading() { p.opened = true; changed = true; }
             // Source attempts are preserved until this source is actually playing — a
             // first picture on a backend that then fails must not forget what was tried.
             if p.opened && v.playing() && p.error.is_none() { p.tried_sources.clear(); }
