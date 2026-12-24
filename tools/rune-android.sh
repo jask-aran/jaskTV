@@ -9,7 +9,7 @@
 # jasktv-rune-<abi>-tooling.apk; activate on device via `adb shell setprop debug.jasktv.inspect localabstract:rune-inspect`.
 #
 # Needs: ANDROID_HOME (platform, build-tools 35+, NDK), kotlinc, java, Rust with the Android target, unzip/zip.
-# RUNE (Rune checkout, default .local/rune-android), RUNE_REV (revision to build; defaults to the Windows build revision).
+# RUNE (Rune checkout, default .local/rune-android-6e57ad7), RUNE_REV (revision to build; defaults to the Windows build revision).
 # The APK lands in .local/android/.
 # Media3/ExoPlayer 1.5.0 for the Kotlin ExoPlayer host is cached in .local/media3-cache (Gradle cache first,
 # then downloaded: androidx.* from Google Maven, the rest from Maven Central) and dexed into the APK.
@@ -36,8 +36,8 @@ case "$abi" in
   *) echo "unsupported ABI: $abi" >&2; exit 2 ;;
 esac
 
-rune=${RUNE:-$repo/.local/rune-android}
-rune_rev=${RUNE_REV:-f2b66bcd8f27051660dc11547e3e9b281a5669c8}
+rune=${RUNE:-$repo/.local/rune-android-6e57ad7}
+rune_rev=${RUNE_REV:-6e57ad774e94b3409cd24ba138678b43e7e9ff5a}
 if [ ! -d "$rune/.git" ]; then
   git clone https://github.com/anomalyco/rune "$rune"
   git -C "$rune" checkout "$rune_rev"
@@ -55,8 +55,8 @@ rsync -a --delete clients/rune/ "$rune/examples/jasktv/" --exclude target
 # is an error, never a silent skip.
 marker_dir="$rune/.jasktv-patches/applied"
 mkdir -p "$marker_dir"
-for p in rune-dx12-p010 rune-bytes-recycler-peak rune-focus-reveal-glide rune-focus-horizontal-reveal rune-android-systembars-decor rune-android-qrscan rune-motion-32bit-rest rune-media-surface-32bit-ahb rune-android-powervr-swapchain rune-android-present-bounded rune-android-present-pacing rune-core-fxhash-u64 rune-core-multiply-mix rune-android-atlas-capacity rune-android-tls-consolidate rune-android-atlas-header-fixes rune-android-trace-knobs rune-android-upload-pacing rune-android-ahb-color rune-android-ahb-copy-cache rune-shared-backdrop rune-android-window-blur; do
-  patch="$repo/clients/rune/native/$p.patch"
+for patch in "$repo"/clients/rune/native/android/*.patch; do
+  p=$(basename "$patch" .patch)
   hash=$(sha256sum "$patch" | cut -d' ' -f1)
   marker="$marker_dir/$p.sha256"
   if [ -f "$marker" ]; then

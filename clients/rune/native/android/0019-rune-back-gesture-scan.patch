@@ -1,0 +1,30 @@
+rune-back-gesture-scan: test for a handler before walking ancestors
+
+---
+ .../rune-runtime/src/runtime/input/focus/back_gesture.rs | 9 ++++-----
+ 1 file changed, 4 insertions(+), 5 deletions(-)
+
+diff --git a/crates/rune-runtime/src/runtime/input/focus/back_gesture.rs b/crates/rune-runtime/src/runtime/input/focus/back_gesture.rs
+index b4555bf3fe..3acf647c1c 100644
+--- a/crates/rune-runtime/src/runtime/input/focus/back_gesture.rs
++++ b/crates/rune-runtime/src/runtime/input/focus/back_gesture.rs
+@@ -24,15 +24,14 @@ impl RuntimeCore {
+         {
+             return true;
+         }
++        // The handler test comes first: hosts ask this every frame, almost no node has one, and the
++        // ancestor walks behind the other tests cost about 5% of a phone's scroll frame.
+         self.tree.walk_present().any(|i| {
+-            self.allowed(i)
++            self.tree.node(i).handlers.get().is_some_and(|h| h.on_back_gesture.is_some())
++                && self.allowed(i)
+                 && !self.subtree_exiting(i)
+                 && !self.subtree_unmounted(i)
+                 && !self.node_disabled(i)
+-                && self.tree.node(i)
+-                    .handlers
+-                    .get()
+-                    .is_some_and(|h| h.on_back_gesture.is_some())
+         })
+     }
+ 

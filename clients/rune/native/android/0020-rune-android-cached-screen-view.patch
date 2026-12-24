@@ -1,0 +1,34 @@
+rune-android-cached-screen-view: reuse one view per swapchain image so the framebuffer cache hits
+
+---
+ crates/rune/src/platform/android/surface/draw.rs | 10 +++++-----
+ 1 file changed, 5 insertions(+), 5 deletions(-)
+
+diff --git a/crates/rune/src/platform/android/surface/draw.rs b/crates/rune/src/platform/android/surface/draw.rs
+index 08712c7363..91767ada71 100644
+--- a/crates/rune/src/platform/android/surface/draw.rs
++++ b/crates/rune/src/platform/android/surface/draw.rs
+@@ -191,7 +191,7 @@ impl AndroidSurface {
+                 // stalled SurfaceFlinger blocks `vkAcquireNextImageKHR` indefinitely on
+                 // this Choreographer/UI thread. A `Timeout` surfaces as `Missed::Timeout`
+                 // (`Other` arm) and retries on the next frame via `EmbedSurfaceHealth`.
+-                let _ = attached.surface.set_next_acquire_timeout(Some(super::acquire_timeout()));
++                let _ = attached.surface.set_next_acquire_timeout(Some(super::acquire_timeout()));
+                 match image_timer.record(|| attached.surface.get_current_texture()) {
+                     rune_gpu::CurrentSurfaceTexture::Success(f) => AcquireOutcome::Ready(f),
+                     rune_gpu::CurrentSurfaceTexture::Suboptimal(f) => {
+@@ -333,10 +333,10 @@ impl AndroidSurface {
+         let (target_format, target, size, dmg_target) = {
+             let attached = self.surface.as_ref().expect("surface attached when drawable was acquired");
+             let target_format = crate::window::blend_target(attached.config.format, rt.srgb_blend());
+-            let target = frame.texture.create_view(&rune_gpu::TextureViewDescriptor {
+-                format: (target_format != attached.config.format).then_some(target_format),
+-                ..Default::default()
+-            });
++            // One view per swapchain image, kept across frames: a new view each frame would miss the
++            // framebuffer cache on every pass that draws to the screen (each miss costs the Adreno
++            // driver a large zeroed allocation, about 300 page faults a frame while scrolling).
++            let target = frame.cached_view((target_format != attached.config.format).then_some(target_format));
+             let size = (attached.config.width, attached.config.height);
+             let dmg_target = EmbedDamageTarget::for_surface(
+                 &attached.surface,

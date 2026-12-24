@@ -32,6 +32,8 @@
         android:usesCleartextTraffic="true"
         android:extractNativeLibs="false"
         android:hasCode="true">
+        <!-- Lets `adb shell simpleperf` say which code a slow frame spends its time in. -->
+        <profileable android:shell="true" />
         <uses-library
             android:name="androidx.window.extensions"
             android:required="false" />

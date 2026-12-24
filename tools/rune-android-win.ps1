@@ -3,7 +3,8 @@
   Builds the Rune client (clients/rune) as an Android / Android TV APK entirely on the Windows side:
   Windows cargo/rustc, Windows NDK clang, Windows JDK 21 kotlinc/aapt2/d8/apksigner. No compilation
   happens in WSL (WSL must never run heavy builds). Windows-side counterpart of tools/rune-android.sh,
-  which needs the same pinned Rune revision and the same five patches.
+  which uses the same pinned Rune revision and the same patches (clients/rune/native/android).
+  The desktop build (tools/rune.sh) is on an older Rune with its own patches in clients/rune/native.
 
 .DESCRIPTION
   From WSL (the usual way to run it):
@@ -14,11 +15,11 @@
     .\tools\rune-android-win.ps1 -Abi x86
 
   The client is built inside a dedicated Rune checkout (default
-  C:\Users\jaska\jaskTV-build\rune-android, separate from the desktop build's
+  C:\Users\jaska\jaskTV-build\rune-android-6e57ad7, separate from the desktop build's
   C:\Users\jaska\jaskTV-build\rune) copied in as examples/jasktv, sharing Rune's patches and profile.
   clients/rune and rust/ are synced from -Repo (default: this script's repository, so a WSL UNC path
   when invoked that way) into Windows-local copies first; cargo then runs in the Windows checkout.
-  Pinned revision: f2b66bcd8f27051660dc11547e3e9b281a5669c8 (override with -RuneRev / $env:RUNE_REV).
+  Pinned revision: 6e57ad774e94b3409cd24ba138678b43e7e9ff5a (override with -RuneRev / $env:RUNE_REV).
 
   ABIs: arm64-v8a (real Fire TV), x86_64 (jask_phone emulator), x86 (jasktv_firetv emulator,
   a 32-bit Android TV image), armeabi-v7a. Comma-separate several to build more than one APK.
@@ -100,8 +101,8 @@ function Sync-Tree([string]$Src, [string]$Dst, [string]$What) {
 }
 
 # --- Resolve repo / dirs -------------------------------------------------------
-if (-not $RuneRev) { $RuneRev = if ($env:RUNE_REV) { $env:RUNE_REV } else { 'f2b66bcd8f27051660dc11547e3e9b281a5669c8' } }
-if (-not $RuneDir) { $RuneDir = if ($env:RUNE) { $env:RUNE } else { 'C:\Users\jaska\jaskTV-build\rune-android' } }
+if (-not $RuneRev) { $RuneRev = if ($env:RUNE_REV) { $env:RUNE_REV } else { '6e57ad774e94b3409cd24ba138678b43e7e9ff5a' } }
+if (-not $RuneDir) { $RuneDir = if ($env:RUNE) { $env:RUNE } else { 'C:\Users\jaska\jaskTV-build\rune-android-6e57ad7' } }
 $buildRoot = Split-Path -Parent $RuneDir
 if (-not $RustCoreDir) { $RustCoreDir = Join-Path $buildRoot 'jasktv-rust-android' }
 if (-not $CacheDir) { $CacheDir = Join-Path $buildRoot 'rune-android-cache' }
@@ -252,7 +253,7 @@ if (-not $want -or $head -ne $want) {
 }
 # Copy the client in as examples/jasktv (mirrors tools/rune.sh / rune-android.sh).
 Sync-Tree (Join-Path $Repo 'clients\rune') (Join-Path $RuneDir 'examples\jasktv') 'clients/rune'
-# Patches (same list, same order as tools/rune-android.sh), applied idempotently via a
+# Patches (clients/rune/native/android, in name order, as tools/rune-android.sh), applied idempotently via a
 # per-patch content-hash marker (.jasktv-patches/applied/<name>.sha256). The marker is the
 # authority: the reverse-check heuristic alone breaks when a later patch overlaps an
 # earlier patch's files (powervr-swapchain under present-bounded), so a matching marker
@@ -260,8 +261,8 @@ Sync-Tree (Join-Path $Repo 'clients\rune') (Join-Path $RuneDir 'examples\jasktv'
 $patchDir = Join-Path $RuneDir '.jasktv-patches'
 $markerDir = Join-Path $patchDir 'applied'
 New-Item -ItemType Directory -Force -Path $markerDir | Out-Null
-foreach ($p in 'rune-dx12-p010', 'rune-bytes-recycler-peak', 'rune-focus-reveal-glide', 'rune-focus-horizontal-reveal', 'rune-android-systembars-decor', 'rune-android-qrscan', 'rune-motion-32bit-rest', 'rune-media-surface-32bit-ahb', 'rune-android-powervr-swapchain', 'rune-android-present-bounded', 'rune-android-present-pacing', 'rune-core-fxhash-u64', 'rune-core-multiply-mix', 'rune-android-atlas-capacity', 'rune-android-tls-consolidate', 'rune-android-atlas-header-fixes', 'rune-android-trace-knobs', 'rune-android-upload-pacing', 'rune-android-ahb-color', 'rune-android-ahb-copy-cache', 'rune-shared-backdrop', 'rune-android-window-blur') {
-  $patchSrc = Join-Path $Repo "clients\rune\native\$p.patch"
+foreach ($p in (Get-ChildItem -LiteralPath (Join-Path $Repo 'clients\rune\native\android') -Filter '*.patch' | Sort-Object Name | ForEach-Object { $_.BaseName })) {
+  $patchSrc = Join-Path $Repo "clients\rune\native\android\$p.patch"
   Require-Path $patchSrc "Rune patch $p"
   $patchDst = Join-Path $patchDir "$p.patch"
   Copy-Item -LiteralPath $patchSrc -Destination $patchDst -Force

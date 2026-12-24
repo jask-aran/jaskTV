@@ -1,0 +1,78 @@
+rune-android-adreno-split-stages: the blur and the compact glyph shader link on Adreno
+
+---
+ crates/rune-gpu/src/vulkan/exports/shader.rs  | 14 +++++++++++++-
+ crates/rune-gpu/src/vulkan/spv_entry.rs       | 17 +++++++++++++++++
+ crates/rune-gpu/src/vulkan/spv_entry_tests.rs |  9 +++++++++
+ 3 files changed, 39 insertions(+), 1 deletion(-)
+
+diff --git a/crates/rune-gpu/src/vulkan/exports/shader.rs b/crates/rune-gpu/src/vulkan/exports/shader.rs
+index 3710fa533d..98551b390b 100644
+--- a/crates/rune-gpu/src/vulkan/exports/shader.rs
++++ b/crates/rune-gpu/src/vulkan/exports/shader.rs
+@@ -183,7 +183,19 @@ impl Device {
+             return ShaderModule::invalid();
+         }
+         let device_key = self.0.shared.key;
+-        if let Some(words) = lookup_builtin_spv_with_constants(src, &[]) {
++        // Adreno's linker refuses a pipeline from a module holding two entry points of one stage ("Failed to link
++        // shaders", VK_ERROR_UNKNOWN): the precompiled blur and compact glyph modules. Compiled here instead, each
++        // entry point gets a module of its own.
++        #[cfg(feature = "wgsl-compiler")]
++        let split = |words: &[u32]| {
++            crate::vulkan::spv_entry::needs_short_entry_point_workaround(self.0.shared.physical_properties.vendor_id)
++                && crate::vulkan::spv_entry::repeats_a_stage(words)
++                && parse_prebuilt_blake3(src).is_none()
++                && crate::wgsl_hooks::get().is_some()
++        };
++        #[cfg(not(feature = "wgsl-compiler"))]
++        let split = |_: &[u32]| false;
++        if let Some(words) = lookup_builtin_spv_with_constants(src, &[]).filter(|w| !split(w)) {
+             return match VulkanShaderModule::from_spv(&self.0.shared, words) {
+                 Ok(m) => ShaderModule::from_inner(ShaderModuleInner::Builtin {
+                     device_key,
+diff --git a/crates/rune-gpu/src/vulkan/spv_entry.rs b/crates/rune-gpu/src/vulkan/spv_entry.rs
+index bfe2abd71a..a74a49fbb2 100644
+--- a/crates/rune-gpu/src/vulkan/spv_entry.rs
++++ b/crates/rune-gpu/src/vulkan/spv_entry.rs
+@@ -88,6 +88,23 @@ fn pick_unique_name(base: &str, sites: &[EntrySite], chosen: &[(String, CString)
+     None
+ }
+ 
++/// Whether a SPIR-V module holds two entry points of the same stage. `false` for a malformed module.
++pub(crate) fn repeats_a_stage(words: &[u32]) -> bool {
++    let mut seen = 0u32;
++    let mut i = SPIRV_HEADER_WORDS;
++    while i < words.len() {
++        let (wc, op) = ((words[i] >> 16) as usize, (words[i] & 0xFFFF) as u16);
++        if wc == 0 || wc > words.len() - i { return false; }
++        if op == OP_ENTRY_POINT && wc >= 4 {
++            let stage = 1u32.checked_shl(words[i + 1]).unwrap_or(0);
++            if seen & stage != 0 { return true; }
++            seen |= stage;
++        }
++        i += wc;
++    }
++    false
++}
++
+ /// Rewrites `1..=3`-byte `OpEntryPoint` names in `words` to collision-free `>= 4`-byte names when
+ /// at least two such entry points exist in the module.
+ ///
+diff --git a/crates/rune-gpu/src/vulkan/spv_entry_tests.rs b/crates/rune-gpu/src/vulkan/spv_entry_tests.rs
+index 895d0e19ec..bfa8f260c7 100644
+--- a/crates/rune-gpu/src/vulkan/spv_entry_tests.rs
++++ b/crates/rune-gpu/src/vulkan/spv_entry_tests.rs
+@@ -218,3 +218,12 @@ fn rejects_malformed_spirv_and_word_count_overflow_safely() {
+     let huge = make_module(&[entry_point(0, 1, "vs", &max_iface), fs]);
+     assert!(rewrite_short_entry_points(&huge).is_none());
+ }
++
++#[test]
++fn repeated_stages_are_found_whatever_the_names() {
++    let blur = make_module(&[entry_point(0, 1, "vs", &[]), entry_point(4, 2, "fs_down", &[]), entry_point(4, 3, "fs_up", &[])]);
++    let pair = make_module(&[entry_point(0, 1, "vs", &[]), entry_point(4, 2, "fs", &[])]);
++    assert!(super::spv_entry::repeats_a_stage(&blur));
++    assert!(!super::spv_entry::repeats_a_stage(&pair));
++    assert!(!super::spv_entry::repeats_a_stage(&blur[..7]));
++}

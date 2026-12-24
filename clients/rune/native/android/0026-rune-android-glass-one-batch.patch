@@ -1,0 +1,122 @@
+rune-android-glass-one-batch: glass side by side on a phone interrupts the frame once, not once each
+
+---
+ .../rune-render-fx/src/backdrop_blur/plan.rs  |  2 ++
+ .../src/backdrop_blur/plan/batches.rs         | 30 +++++++++++++++++++
+ .../rune-render-fx/src/backdrop_blur/tests.rs | 19 ++++++++++++
+ crates/rune/src/render/spatial_tree_tests.rs  | 17 +++++++++++
+ 4 files changed, 68 insertions(+)
+
+diff --git a/crates/rune-render-fx/src/backdrop_blur/plan.rs b/crates/rune-render-fx/src/backdrop_blur/plan.rs
+index 238eac28e8..58c1804351 100644
+--- a/crates/rune-render-fx/src/backdrop_blur/plan.rs
++++ b/crates/rune-render-fx/src/backdrop_blur/plan.rs
+@@ -10,6 +10,8 @@ mod batches;
+ #[cfg(test)]
+ pub(crate) use self::batches::{gap_touches_region, summarize_gap};
+ pub use self::batches::{plan_batches, rects_overlap};
++#[cfg(test)]
++pub(crate) use self::batches::plan_batches_within;
+ use rune_alloc::SmallVec;
+ 
+ use super::{MAX_BACKDROP_BLURS, SLOT, SLOTS, STEP};
+diff --git a/crates/rune-render-fx/src/backdrop_blur/plan/batches.rs b/crates/rune-render-fx/src/backdrop_blur/plan/batches.rs
+index 8eeccfb4c4..4384710591 100644
+--- a/crates/rune-render-fx/src/backdrop_blur/plan/batches.rs
++++ b/crates/rune-render-fx/src/backdrop_blur/plan/batches.rs
+@@ -278,6 +278,35 @@ pub fn plan_batches(
+     max_dim: u32,
+     max_area: u64,
+     layer_at: impl Fn(u32) -> Option<LayerStep>,
++) -> Vec<BatchGroup> {
++    plan_batches_within(inputs, instances, surfaces, allow_batching, max_dim, max_area, layer_at, cfg!(target_os = "android"))
++}
++
++/// The part of `region` directly under the blurring element `at`, without the blur's reach around it.
++fn region_under(at: u32, region: [f32; 4], instances: &[Instance]) -> [f32; 4] {
++    match instances.get(at as usize).map(instance_write_bounds) {
++        Some(WriteBounds::Rect(r)) => {
++            let under = [region[0].max(r[0]), region[1].max(r[1]), region[2].min(r[2]), region[3].min(r[3])];
++            if under[2] > under[0] && under[3] > under[1] { under } else { region }
++        }
++        _ => region,
++    }
++}
++
++/// [`plan_batches`]. With `near_misses`, a draw since the batch began keeps a blur out only if it lies under the
++/// blurring element itself, not if it is merely within the blur's reach beside it (glass buttons in a row): the blur
++/// then misses its neighbour's faint glow. Every extra batch ends the main pass, and a phone's tiled GPU pays for that
++/// with a write and a reload of the whole screen.
++#[allow(clippy::too_many_arguments)]
++pub(crate) fn plan_batches_within(
++    inputs: &[PreparedInput],
++    instances: &[Instance],
++    surfaces: &[u32],
++    allow_batching: bool,
++    max_dim: u32,
++    max_area: u64,
++    layer_at: impl Fn(u32) -> Option<LayerStep>,
++    near_misses: bool,
+ ) -> Vec<BatchGroup> {
+     if inputs.is_empty() { return Vec::new(); }
+     if !allow_batching || inputs.len() == 1 {
+@@ -370,6 +399,7 @@ pub fn plan_batches(
+                     }
+                 }
+                 let r = inputs[list[pos]].plan.region;
++                let r = if near_misses { region_under(inputs[list[pos]].at, r, instances) } else { r };
+                 let region_px = [r[0].floor(), r[1].floor(), r[2].ceil(), r[3].ceil()];
+                 (!batch_has_barrier
+                     && rect_is_finite(region_px)
+diff --git a/crates/rune-render-fx/src/backdrop_blur/tests.rs b/crates/rune-render-fx/src/backdrop_blur/tests.rs
+index 5b36e435fd..f09ea3a216 100644
+--- a/crates/rune-render-fx/src/backdrop_blur/tests.rs
++++ b/crates/rune-render-fx/src/backdrop_blur/tests.rs
+@@ -980,3 +980,22 @@ fn leader_tile_skips_padded_overflow_and_returns_none() {
+     let expected: &[&[usize]] = &[&[0], &[1], &[2], &[3]];
+     assert_eq!(members.as_slice(), expected);
+ }
++
++#[test]
++fn glass_side_by_side_shares_a_batch_only_when_near_misses_are_allowed() {
++    crate::install_fx_bootstrap();
++    // A phone's chrome: three round buttons in a row, a bar and a button beside it, each within the next one's blur reach.
++    let rects = [[830.0, 170.0, 160.0, 160.0], [1025.0, 170.0, 160.0, 160.0], [1220.0, 170.0, 160.0, 160.0], [48.0, 2690.0, 1100.0, 200.0], [1186.0, 2690.0, 206.0, 200.0]];
++    let insts: Vec<Instance> = rects.iter().map(|&r| blur_inst(r, 90.0)).collect();
++    let inputs: Vec<PreparedInput> = insts.iter().enumerate()
++        .map(|(i, inst)| PreparedInput { at: i as u32, target: None, batchable: true, plan: plan_region(inst, (1440, 3120)).expect("plan") }).collect();
++    let (max_dim, max_area) = super::pack_area_limit(1440, 3120, 8192);
++    let batches = |inputs: &[PreparedInput], insts: &[Instance], near| super::plan_batches_within(inputs, insts, &[], true, max_dim, max_area, |_| None, near).len();
++    assert!(batches(&inputs, &insts, false) > 1);
++    assert_eq!(batches(&inputs, &insts, true), 1);
++    // Glass over glass still blurs what is under it.
++    let over = [blur_inst(rects[3], 90.0), blur_inst([400.0, 2720.0, 200.0, 140.0], 90.0)];
++    let over_inputs: Vec<PreparedInput> = over.iter().enumerate()
++        .map(|(i, inst)| PreparedInput { at: i as u32, target: None, batchable: true, plan: plan_region(inst, (1440, 3120)).expect("plan") }).collect();
++    assert_eq!(batches(&over_inputs, &over, true), 2);
++}
+diff --git a/crates/rune/src/render/spatial_tree_tests.rs b/crates/rune/src/render/spatial_tree_tests.rs
+index 274ea3f517..c11fe65e12 100644
+--- a/crates/rune/src/render/spatial_tree_tests.rs
++++ b/crates/rune/src/render/spatial_tree_tests.rs
+@@ -1055,3 +1055,20 @@ fn a_shelf_coming_into_view_and_scrolling_sideways_draws_the_same() {
+         assert_eq!(max_channel_diff(&render_cpu(&off, 160, 240), &render_cpu(&on, 160, 240)), 0, "y={y}");
+     }
+ }
++
++#[test]
++fn a_page_kept_off_scroll_only_frames_for_a_moment_gets_them_back_while_it_scrolls() {
++    with_spatial_nodes_enabled(true, || {
++        let mut rt = new_rt(shelves_view, (160.0, 240.0), 1.0);
++        let step = |rt: &mut Runtime<()>, y: f64| { set_scroll(rt, "page", None, Some(y)); rt.frame(1.0 / 60.0); };
++        for k in 0..4 { step(&mut rt, f64::from(k)); }
++        let page = rt.core().paint.spatial.entries[1].node_id;
++        assert!(rt.core_mut().paint.spatial.record_spilled(page));
++        // Nothing in the tree changes from here: only the scroll moves, inside the first shelf's own height.
++        let hits = |rt: &Runtime<()>| rt.core().paint.spatial.fast_scroll_hits;
++        rt.core_mut().paint.spatial.pure_scroll_stamp = None;
++        let before = hits(&rt);
++        for k in 0..30 { step(&mut rt, 4.0 + f64::from(k)); }
++        assert!(hits(&rt) - before >= 15, "{} scroll-only frames of 30", hits(&rt) - before);
++    });
++}
