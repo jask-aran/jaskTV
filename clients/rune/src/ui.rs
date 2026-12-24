@@ -8665,14 +8665,14 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
                         .child(label("Retry playback", 14.0, 600.0, Color::WHITE)),
                 ),
         );
-    } else if p.loading() {
+    } else if p.loading() || p.stalled() {
         // A ring turning, bright at one end and fading round to nothing, as the Android player's spinner.
         let turn = (s.clock as f32 * 1.4).fract() * std::f32::consts::TAU;
         let ring = if centre { centre_play_size(phone) } else { 44.0 };
         root = root.child(
             col()
                 // A TV matching its display to the film may already have a picture up under this (exo.rs).
-                .fill(if overlay_video { Color::BLACK } else { Color::TRANSPARENT })
+                .fill(if overlay_video && p.loading() { Color::BLACK } else { Color::TRANSPARENT })
                 .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
                 .center()
                 .child(

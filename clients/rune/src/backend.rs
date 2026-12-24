@@ -76,6 +76,8 @@ pub trait Backend {
     /// Still opening (no first picture) long after the open started: the open thread is stalled
     /// rather than failed, so `failed()` alone would spin forever. Default: never.
     fn open_timed_out(&self) -> bool { false }
+    /// Stopped mid-film for more to arrive, for long enough to say so.
+    fn stalled(&self) -> bool { false }
     fn ended(&self) -> bool;
     fn playing(&self) -> bool;
     /// Seconds into the file, as shown (the picture on screen, not the read-ahead).

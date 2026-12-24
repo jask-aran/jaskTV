@@ -411,6 +411,13 @@ impl Play {
         if let Some(v) = &self.video { return !self.opened && v.loading(); }
         !self.opened && self.player.as_ref().is_none_or(|pl| matches!(pl.state(), rune::PlayerState::Loading))
     }
+
+    /// Stopped mid-film waiting for more of it: the ring turns over the picture.
+    pub fn stalled(&self) -> bool {
+        #[cfg(engine)]
+        if let Some(v) = &self.video { return self.opened && self.error.is_none() && v.stalled(); }
+        false
+    }
 }
 
 /// Whether the core this app runs is in the account, from its /health: the sign-in screen shows until it is.
@@ -7650,7 +7657,7 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             else if let Some(pl) = &p.player { pl.pause(); }
         }
         // While it opens, the spinner turns smoothly; otherwise four checks a second are enough.
-        let opening = s.play.as_ref().is_some_and(|p| p.loading());
+        let opening = s.play.as_ref().is_some_and(|p| p.loading() || p.stalled());
         // Exo overlay with the controls hidden and no panel open (the test the redraw
         // suppression below applies): nothing in the Rune layer changes between checks except
         // the skip pill, the end of the stream, the 5 s checkpoint saves and the 1 s stats

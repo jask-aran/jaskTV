@@ -330,6 +330,8 @@ pub struct Exo {
     /// The seek target while a seek is in flight (ms + when issued): snapshots keep reporting
     /// the pre-seek position until it lands, and checkpoint must not follow those (see `snap`).
     pending_seek: Mutex<Option<(i64, Instant)>>,
+    /// Since when it has been waiting for more of the file, with a picture already up.
+    waiting_since: Mutex<Option<Instant>>,
 }
 
 impl Exo {
@@ -352,6 +354,7 @@ impl Exo {
             tracks_cache: Mutex::new((Instant::now() - Duration::from_secs(1), Arc::from(Vec::<TrackRow>::new()))),
             checkpoint_bits: AtomicU64::new(start.to_bits()),
             pending_seek: Mutex::new(None),
+            waiting_since: Mutex::new(None),
         };
         let (early, closed, want) = (me.early.clone(), me.closed.clone(), me.want_playing.clone());
         let (volume, matching, begin_at) = (me.volume.clone(), me.matching.clone(), me.begin_at.clone());
@@ -586,6 +589,14 @@ impl Backend for Exo {
         self.awaiting_picture() && self.opened_at.elapsed() > Duration::from_secs(20)
     }
 
+    fn stalled(&self) -> bool {
+        let s = self.snap();
+        let mut since = self.waiting_since.lock().unwrap();
+        if s.state != 2 || !s.first_frame || !s.play_when_ready || !s.error_text.is_empty() { *since = None; return false; }
+        // A skip within what is in memory passes through here too, too briefly to flash a ring for.
+        since.get_or_insert_with(Instant::now).elapsed() > Duration::from_millis(500)
+    }
+
     fn ended(&self) -> bool { self.snap().state == 4 }
 
     fn playing(&self) -> bool { self.snap().is_playing }
@@ -593,6 +604,8 @@ impl Backend for Exo {
     fn time(&self) -> f64 {
         if let Some(at) = self.beginning() { return at; }
         let s = self.snap();
+        // While a skip is on its way it is where the next one counts from: two quick presses go twice as far.
+        if let Some((to, _)) = *self.pending_seek.lock().unwrap() { return to as f64 / 1000.0; }
         if s.live { s.pos_ms.max(0) as f64 / 1000.0 } else { self.start }
     }
 

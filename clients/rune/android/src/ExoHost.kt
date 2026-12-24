@@ -29,7 +29,11 @@ import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.source.MediaPeriod
+import androidx.media3.exoplayer.source.MediaSource
+import androidx.media3.exoplayer.source.WrappingMediaSource
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
+import androidx.media3.exoplayer.upstream.Allocator
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
 import androidx.media3.extractor.DefaultExtractorsFactory
@@ -158,7 +162,7 @@ class ExoHost(
     private val frameClock = FrameClock()
 
     // The current item's; each item gets a new one, so what is still loading of the last one can't answer for it.
-    @Volatile private var loadRate = LoadRate {}
+    @Volatile private var loadRate = LoadRate(live = false) {}
 
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
@@ -188,13 +192,17 @@ class ExoHost(
                 (info.exception as? HttpDataSource.InvalidResponseCodeException)?.responseCode
             return when (statusCode) {
                 401, 404, 410 -> C.TIME_UNSET
-                403, 405, 429, 500, 502, 503, 504 -> backoffFor(info.errorCount)
+                // Its one connection is still taken, often by the one a skip has just closed, which it can take it 20
+                // seconds to notice: ask again soon and often, so the picture is back as soon as it does.
+                429, 503, 509 -> if (info.errorCount > MAX_BUSY_RETRIES) C.TIME_UNSET else minOf(500L * info.errorCount, 2_000L)
+                403, 405, 500, 502, 504 -> backoffFor(info.errorCount)
                 null -> backoffFor(info.errorCount) // network blips
-                else -> super.getRetryDelayMsFor(info)
+                else -> if (info.errorCount > MAX_LOAD_RETRIES) C.TIME_UNSET else super.getRetryDelayMsFor(info)
             }
         }
 
-        override fun getMinimumLoadableRetryCount(dataType: Int): Int = MAX_LOAD_RETRIES
+        // The longest any of them waits; the rest stop sooner, by TIME_UNSET above.
+        override fun getMinimumLoadableRetryCount(dataType: Int): Int = MAX_BUSY_RETRIES
 
         private fun backoffFor(errorCount: Int): Long =
             if (errorCount > MAX_LOAD_RETRIES) C.TIME_UNSET
@@ -384,7 +392,25 @@ class ExoHost(
         // Don't gate on isCurrentMediaItemSeekable: ExoPlayer queues seeks while
         // preparing/buffering pre-ready, so a seek issued right after open still lands.
         // With no media item there is nothing to seek in.
-        if (p.currentMediaItem != null) p.seekTo(ms.coerceAtLeast(0L))
+        if (p.currentMediaItem == null) return
+        // One press goes at once. More right behind it are gathered into the last: each skip outside what is in memory
+        // is a new connection, and a provider that allows one refuses a string of them.
+        val now = android.os.SystemClock.uptimeMillis()
+        val soon = now - lastSeek < SEEK_SETTLE_MILLIS
+        lastSeek = now
+        handler.removeCallbacks(seekRunnable)
+        seekTarget = ms.coerceAtLeast(0L)
+        seekGen = gen
+        if (soon) handler.postDelayed(seekRunnable, SEEK_SETTLE_MILLIS) else seekRunnable.run()
+    }
+
+    private var lastSeek = 0L
+    private var seekTarget = 0L
+    private var seekGen = 0
+    private val seekRunnable = Runnable {
+        val p = player ?: return@Runnable
+        if (seekGen != currentGen || p.currentMediaItem == null) return@Runnable
+        p.seekTo(seekTarget)
         publishSnapshot()
     }
 
@@ -474,8 +500,10 @@ class ExoHost(
             .setSeekBackIncrementMs(SEEK_INCREMENT_MILLIS)
             .setSeekForwardIncrementMs(SEEK_INCREMENT_MILLIS)
             .setMediaSourceFactory(
-                DefaultMediaSourceFactory(dataSourceFactory, RateWatchingExtractors { loadRate })
-                    .setLoadErrorHandlingPolicy(loadErrorPolicy),
+                KeepingSources(
+                    DefaultMediaSourceFactory(dataSourceFactory, RateWatchingExtractors { loadRate })
+                        .setLoadErrorHandlingPolicy(loadErrorPolicy),
+                ) { loadRate },
             )
             .setTrackSelector(trackSelector)
             .setLoadControl(
@@ -486,6 +514,8 @@ class ExoHost(
                         BUFFER_FOR_PLAYBACK_MILLIS,
                         BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MILLIS,
                     )
+                    // The most ever kept behind; KeepingSources keeps less of a heavy file.
+                    .setBackBuffer(LoadRate.KEEP_MILLIS.toInt(), true)
                     .build(),
             )
             .build()
@@ -571,7 +601,7 @@ class ExoHost(
         // so without this reset a restart would look already-loaded while it rebuffers.
         firstFrame = false
         frameClock.reset() // or the last film's rate would be matched for this one
-        loadRate = LoadRate { handler.post { publishSnapshot() } }
+        loadRate = LoadRate(req.isLive) { handler.post { publishSnapshot() } }
         outputHdr = 0
         lastCueCount = -1
         // Same stale-cue guard as close(): a tune must not inherit the previous
@@ -607,6 +637,9 @@ class ExoHost(
 
     private fun onPlayerError(error: PlaybackException) {
         failures++
+        // The restart below opens at the request's position: where it was, not where the film was first opened.
+        val at = player?.currentPosition ?: 0L
+        if (at > 0) currentRequest = currentRequest?.let { if (it.isLive) it else it.copy(startMs = at) }
         // Silent restarts cover the common provider drop (another device started streaming).
         // Unlike PlayerController this count is NOT reset by the restart itself (bounded at
         // MAX_AUTO_RESTARTS), so a permanently broken stream still surfaces an error to Rust,
@@ -915,6 +948,8 @@ class ExoHost(
         const val INITIAL_BACKOFF_MILLIS = 500L
         const val MAX_BACKOFF_MILLIS = 8_000L
         const val MAX_LOAD_RETRIES = 5
+        const val MAX_BUSY_RETRIES = 16 // about 28 s
+        const val SEEK_SETTLE_MILLIS = 300L
         const val MAX_AUTO_RESTARTS = 3
         const val AUTO_RESTART_DELAY_MILLIS = 1_500L
         const val LIVE_TARGET_OFFSET_MILLIS = 10_000L
@@ -985,7 +1020,7 @@ private class FrameClock(private val window: Int = 48) {
  * and are left out; Matroska rounds to a millisecond, so it waits for more frames while two standard rates both fit.
  * [found] is called once, on the loading thread.
  */
-internal class LoadRate(private val found: () -> Unit) {
+internal class LoadRate(private val live: Boolean, private val found: () -> Unit) {
     private val stamps = LongArray(240)
     private var count = 0
     @Volatile var rate = 0f
@@ -994,9 +1029,30 @@ internal class LoadRate(private val found: () -> Unit) {
     @Synchronized fun declared(fps: Float) { if (rate == 0f && fps > 0f) settle(fps) }
 
     /** Loading moved to another place in the file. */
-    @Synchronized fun moved() { count = 0 }
+    @Synchronized fun moved() { count = 0; last = Long.MIN_VALUE }
 
-    @Synchronized fun sample(timeUs: Long) {
+    private var bytes = 0L
+    private var timeUs = 0L
+    private var last = Long.MIN_VALUE
+
+    /**
+     * How much of what was just watched stays in memory, so skipping back plays at once instead of asking the
+     * provider again: up to [KEEP_MILLIS], less when that would be over [KEEP_BYTES] at this file's own size.
+     * Nothing of live TV, which can't be skipped through.
+     */
+    @Volatile var keepUs = if (live) 0L else UNKNOWN_KEEP_US
+        private set
+
+    private fun weigh(at: Long, size: Int) {
+        if (live) return
+        bytes += size
+        if (last == Long.MIN_VALUE || abs(at - last) > 1_000_000) last = at
+        else if (at > last) { timeUs += at - last; last = at }
+        if (timeUs > 2_000_000) keepUs = minOf(KEEP_MILLIS * 1_000, (KEEP_BYTES.toDouble() * timeUs / bytes).toLong())
+    }
+
+    @Synchronized fun sample(timeUs: Long, size: Int) {
+        weigh(timeUs, size)
         if (rate != 0f || count == stamps.size) return
         if (count > 0 && abs(timeUs - stamps[count - 1]) > 1_000_000) count = 0
         stamps[count++] = timeUs
@@ -1006,6 +1062,9 @@ internal class LoadRate(private val found: () -> Unit) {
     private fun settle(fps: Float) { rate = fps; found() }
 
     companion object {
+        const val KEEP_MILLIS = 30_000L
+        const val KEEP_BYTES = 56L * 1024 * 1024
+        private const val UNKNOWN_KEEP_US = 10_000_000L
         const val REORDERED = 8
         const val FIRST = 49 + REORDERED
         private val STANDARD = doubleArrayOf(23.976, 24.0, 25.0, 29.97, 30.0, 47.952, 48.0, 50.0, 59.94, 60.0)
@@ -1077,8 +1136,49 @@ private class RateWatchingExtractors(private val current: () -> LoadRate) : Extr
             inner.sampleData(input, length, allowEndOfInput)
         override fun sampleData(data: androidx.media3.common.util.ParsableByteArray, length: Int) = inner.sampleData(data, length)
         override fun sampleMetadata(timeUs: Long, flags: Int, size: Int, offset: Int, cryptoData: TrackOutput.CryptoData?) {
-            rate.sample(timeUs)
+            rate.sample(timeUs, size)
             inner.sampleMetadata(timeUs, flags, size, offset, cryptoData)
         }
+    }
+}
+
+/**
+ * Media3 fixes how much it keeps behind the picture when the player is built; this lets each file keep as much as
+ * [LoadRate.keepUs] says, by moving on where the period may be emptied up to.
+ */
+@OptIn(UnstableApi::class)
+private class KeepingSources(private val inner: MediaSource.Factory, private val current: () -> LoadRate) : MediaSource.Factory by inner {
+    override fun setLoadErrorHandlingPolicy(policy: LoadErrorHandlingPolicy): MediaSource.Factory {
+        inner.setLoadErrorHandlingPolicy(policy)
+        return this
+    }
+
+    override fun setDrmSessionManagerProvider(provider: androidx.media3.exoplayer.drm.DrmSessionManagerProvider): MediaSource.Factory {
+        inner.setDrmSessionManagerProvider(provider)
+        return this
+    }
+
+    override fun createMediaSource(item: MediaItem): MediaSource = Keeping(inner.createMediaSource(item), current())
+
+    private class Keeping(source: MediaSource, private val rate: LoadRate) : WrappingMediaSource(source) {
+        override fun createPeriod(id: MediaSource.MediaPeriodId, allocator: Allocator, startUs: Long): MediaPeriod =
+            Period(super.createPeriod(id, allocator, startUs), rate)
+
+        override fun releasePeriod(period: MediaPeriod) = super.releasePeriod((period as Period).inner)
+    }
+
+    private class Period(val inner: MediaPeriod, private val rate: LoadRate) : MediaPeriod by inner {
+        override fun prepare(callback: MediaPeriod.Callback, positionUs: Long) = inner.prepare(
+            object : MediaPeriod.Callback {
+                // The player knows this period, not the one inside.
+                override fun onPrepared(period: MediaPeriod) = callback.onPrepared(this@Period)
+                override fun onContinueLoadingRequested(period: MediaPeriod) = callback.onContinueLoadingRequested(this@Period)
+            },
+            positionUs,
+        )
+
+        /** [positionUs] is already [LoadRate.KEEP_MILLIS] behind the picture. */
+        override fun discardBuffer(positionUs: Long, toKeyframe: Boolean) =
+            inner.discardBuffer(positionUs + LoadRate.KEEP_MILLIS * 1_000 - rate.keepUs, toKeyframe)
     }
 }
