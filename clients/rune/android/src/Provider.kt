@@ -73,6 +73,7 @@ internal class ProviderSource(
     private var at = 0L
     private var left = 0L
     private var elsewhere = false
+    private var started = false
     private val buffer = ByteBuffer.allocateDirect(64 * 1024)
 
     override fun open(dataSpec: DataSpec): Long {
@@ -97,6 +98,7 @@ internal class ProviderSource(
         if (dataSpec.position > size) throw DataSourceException(PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE)
         at = dataSpec.position
         left = if (dataSpec.length == C.LENGTH_UNSET.toLong()) size - at else minOf(dataSpec.length, size - at)
+        started = true
         transferStarted(dataSpec)
         return left
     }
@@ -135,7 +137,10 @@ internal class ProviderSource(
     override fun getResponseHeaders(): Map<String, List<String>> = if (elsewhere) other.responseHeaders else emptyMap()
 
     override fun close() {
-        if (elsewhere) other.close() else if (id != 0L && left >= 0 && spec != null) transferEnded()
+        if (elsewhere) other.close()
+        // An open that was refused or skipped never started, and ExoPlayer's speed meter throws on an end without a start.
+        if (started) transferEnded()
+        started = false
         id = 0
         spec = null
         elsewhere = false

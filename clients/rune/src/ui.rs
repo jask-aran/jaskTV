@@ -10041,13 +10041,13 @@ fn stats_fact_cell_width(facts_w: f32, cols: usize) -> f32 {
 fn stats_fact_value_lines(text: &str, cell_w: f32) -> usize {
     let cell_w = cell_w.max(1.0);
     let char_w = |c: char| {
-        match c {
+        (match c {
             ' ' => 0.32,
             '·' | ':' => 0.34,
             '/' => 0.38,
             '0'..='9' => 0.68,
             _ => 0.62,
-        } * STATS_FACT_VALUE_SIZE
+        }) * STATS_FACT_VALUE_SIZE
     };
     let width = |s: &str| s.chars().map(char_w).sum::<f32>();
     let (mut lines, mut line_w) = (1usize, 0.0f32);

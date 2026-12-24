@@ -392,7 +392,7 @@ impl Remote {
 fn waiting(e: &std::io::Error) -> bool { matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::io::{BufRead, BufReader};
     use std::net::TcpListener;
@@ -403,8 +403,12 @@ mod tests {
     fn byte(at: u64) -> u8 { (at.wrapping_mul(31) ^ (at >> 11)) as u8 }
 
     /// A provider that allows one connection, and counts it as open for `lag` after it closes.
-    struct Provider { port: u16, refused: Arc<AtomicU32>, asked: Arc<AtomicU32> }
+    pub(crate) struct Provider { pub port: u16, pub refused: Arc<AtomicU32>, pub asked: Arc<AtomicU32> }
     fn provider(keep: bool, lag: Duration, rate: usize) -> Provider {
+        serve(SIZE, Arc::new(|at, n| (at..at + n as u64).map(byte).collect()), keep, lag, rate)
+    }
+    /// The same for a file of `size` bytes, `part` giving the ones it is asked for.
+    pub(crate) fn serve(size: u64, part: Arc<dyn Fn(u64, usize) -> Vec<u8> + Send + Sync>, keep: bool, lag: Duration, rate: usize) -> Provider {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let (refused, asked) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicU32::new(0)));
@@ -412,7 +416,7 @@ mod tests {
         let slot: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(Some(Instant::now() - lag)));
         let (r, a) = (refused.clone(), asked.clone());
         std::thread::spawn(move || for tcp in listener.incoming() {
-            let (mut tcp, slot, refused, asked) = (tcp.unwrap(), slot.clone(), r.clone(), a.clone());
+            let (mut tcp, slot, refused, asked, part) = (tcp.unwrap(), slot.clone(), r.clone(), a.clone(), part.clone());
             std::thread::spawn(move || {
                 let mut lines = BufReader::new(tcp.try_clone().unwrap());
                 let mut mine = false;
@@ -428,20 +432,20 @@ mod tests {
                         }
                         if line == "\r\n" { break; }
                     }
-                    if path == "/film" { let _ = tcp.write_all(b"HTTP/1.1 302 Found\r\nLocation: /real?t=1\r\nContent-Length: 0\r\n\r\n"); continue; }
+                    if path.starts_with("/film") { let _ = tcp.write_all(b"HTTP/1.1 302 Found\r\nLocation: /real?t=1\r\nContent-Length: 0\r\n\r\n"); continue; }
                     if !mine {
                         let mut s = slot.lock().unwrap();
                         if s.is_some_and(|t| t.elapsed() >= lag) { *s = None; mine = true; }
                         else { refused.fetch_add(1, SeqCst); let _ = tcp.write_all(b"HTTP/1.1 509 Busy\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"); return; }
                     }
                     asked.fetch_add(1, SeqCst);
-                    let end = range.1.map_or(SIZE, |e| (e + 1).min(SIZE));
-                    let _ = tcp.write_all(format!("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {}-{}/{SIZE}\r\nContent-Length: {}\r\n{}\r\n",
+                    let end = range.1.map_or(size, |e| (e + 1).min(size));
+                    let _ = tcp.write_all(format!("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {}-{}/{size}\r\nContent-Length: {}\r\n{}\r\n",
                         range.0, end - 1, end - range.0, if keep { "" } else { "Connection: close\r\n" }).as_bytes());
                     let mut at = range.0;
                     while at < end {
                         let n = (end - at).min(rate as u64 / 50);
-                        if tcp.write_all(&(at..at + n).map(byte).collect::<Vec<_>>()).is_err() { *slot.lock().unwrap() = Some(Instant::now()); return; }
+                        if tcp.write_all(&part(at, n as usize)).is_err() { *slot.lock().unwrap() = Some(Instant::now()); return; }
                         at += n;
                         std::thread::sleep(Duration::from_millis(20));
                     }

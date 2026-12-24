@@ -540,8 +540,9 @@ fn resolve(url: &str) -> String {
     static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
     let agent = AGENT.get_or_init(|| ureq::Agent::config_builder().max_redirects(0).http_status_as_error(false)
         .timeout_global(Some(Duration::from_secs(10))).build().into());
-    let probe = if url.contains("/api/direct?") { format!("{url}&resolve=1") } else { url.to_string() };
-    match agent.get(&probe).call() {
+    // Anything else is the file already, and asking for it would take the provider's one connection.
+    if !url.contains("/api/direct?") { return url.to_string(); }
+    match agent.get(&format!("{url}&resolve=1")).call() {
         Ok(r) if r.status().is_redirection() => r.headers().get("location").and_then(|l| l.to_str().ok())
             .map(|l| if l.starts_with("http") { l.to_string() } else { format!("{}{l}", crate::net::base()) }).unwrap_or_else(|| url.to_string()),
         _ => url.to_string(),
@@ -552,6 +553,13 @@ fn resolve(url: &str) -> String {
 fn device() -> Result<(ID3D11Device, ID3D11DeviceContext), String> {
     // Rune names its GPU once its first window is up; a file opened at launch waits for that, up to 5 s.
     let mut luid = adapter_luid();
+    #[cfg(test)]
+    if luid.is_none() {
+        // No window in a test: the first GPU.
+        // SAFETY: plain DXGI calls with owned out-parameters.
+        luid = unsafe { CreateDXGIFactory1::<IDXGIFactory4>().and_then(|f| f.EnumAdapters(0)).and_then(|a| a.GetDesc()) }.ok()
+            .map(|d| (d.AdapterLuid.HighPart, d.AdapterLuid.LowPart));
+    }
     for _ in 0..100 { if luid.is_some() { break; } std::thread::sleep(Duration::from_millis(50)); luid = adapter_luid(); }
     let (high, low) = luid.ok_or("the GPU isn't ready yet")?;
     // SAFETY: plain DXGI/D3D11 creation calls with owned out-parameters.
@@ -1167,6 +1175,44 @@ mod tests {
         assert!((shown_aspect(720, 480, 32.0 / 27.0).unwrap() - 16.0 / 9.0).abs() < 0.001);
         assert_eq!(shown_aspect(3840, 1600, 1.0), None);
         assert_eq!(shown_aspect(3840, 1600, 0.0), None);
+    }
+
+    /// Plays the film named by JASKTV_FILM from a provider that allows one connection and is slow to notice it closed,
+    /// and prints how long each jump takes. JASKTV_NO_REMOTE=1 plays it the way it was before remote.rs.
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn jumps_on_one_connection() {
+        use std::io::{Read, Seek, SeekFrom};
+        let Ok(path) = std::env::var("JASKTV_FILM") else { return };
+        let size = std::fs::metadata(&path).unwrap().len();
+        let part = Arc::new(move |at, n| {
+            let (mut f, mut out) = (std::fs::File::open(&path).unwrap(), vec![0; n]);
+            f.seek(SeekFrom::Start(at)).unwrap();
+            f.read_exact(&mut out).unwrap();
+            out
+        });
+        let p = crate::remote::tests::serve(size, part, true, Duration::from_secs(3), 5 << 20);
+        // The key of a film, which is what goes through the disk cache (in APPDATA, so point that somewhere empty) and remote.rs.
+        let v = Video::open_after(format!("http://127.0.0.1:{}/film?k=movie%7Cjumps", p.port), 0.0, None, Default::default(), Duration::ZERO);
+        v.set_volume(0.0);
+        let settle = |name: &str, to: f64| {
+            let (t, shown) = (Instant::now(), v.reading().map_or(0, |r| r.shown));
+            if to > 0.0 { v.seek(to); }
+            while v.loading() || v.time() < to - 3.0 || v.reading().is_none_or(|r| r.shown < shown + 5) {
+                if t.elapsed() > Duration::from_secs(25) || v.failed().is_some() { println!("FILM {name}: STUCK after {} ms at {:.1}, {:?}, asked {}, refused {}, {:?}", t.elapsed().as_millis(), v.time(), v.failed(),
+                        p.asked.load(Ordering::SeqCst), p.refused.load(Ordering::SeqCst), v.reading().map(|r| (r.bytes, r.network_bytes, r.read_to, r.shown))); return; }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let r = v.reading().unwrap();
+            println!("FILM {name}: {} ms, at {:.1}, asked {}, refused {}, RAM {} MiB to {:.0} s", t.elapsed().as_millis(), v.time(),
+                p.asked.load(Ordering::SeqCst), p.refused.load(Ordering::SeqCst), r.ram_bytes.unwrap_or(0) >> 20, r.read_to);
+        };
+        settle("open", 0.0);
+        std::thread::sleep(Duration::from_secs(4));
+        for (name, to) in [("far on", 200.0), ("back to seen", 2.0), ("on to unseen", 120.0), ("on again", 160.0)] {
+            settle(name, to);
+            std::thread::sleep(Duration::from_secs(2));
+        }
     }
 
     #[test]
