@@ -12,6 +12,8 @@ pub mod prefs;
 mod video;
 #[cfg(windows)]
 mod disk_cache;
+#[cfg(not(target_arch = "wasm32"))]
+mod remote;
 #[cfg(engine)]
 mod backend;
 #[cfg(target_os = "android")]

@@ -26,7 +26,6 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
-import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.MediaPeriod
@@ -159,10 +158,12 @@ class ExoHost(
     )
 
     private val bytesLoaded = AtomicLong()
+    private val connection = ProviderConnection()
+    private val memory = FilmMemory(context)
     private val frameClock = FrameClock()
 
     // The current item's; each item gets a new one, so what is still loading of the last one can't answer for it.
-    @Volatile private var loadRate = LoadRate(live = false) {}
+    @Volatile private var loadRate = LoadRate(live = false, { 0L }) {}
 
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
@@ -182,12 +183,18 @@ class ExoHost(
     }
 
     private val dataSourceFactory: androidx.media3.datasource.DataSource.Factory =
-        DefaultDataSource.Factory(context, httpFactory)
+        DefaultDataSource.Factory(context, httpFactory).let { other ->
+            androidx.media3.datasource.DataSource.Factory {
+                ProviderSource(connection, other.createDataSource()) { bytesLoaded.addAndGet(it.toLong()) }
+            }
+        }
 
     // Same policy as PlayerController: providers under load answer 403/429/5xx for a few
     // seconds and then serve fine; 401/404 will not fix themselves, so never retry those.
     private val loadErrorPolicy = object : DefaultLoadErrorHandlingPolicy() {
         override fun getRetryDelayMsFor(info: LoadErrorHandlingPolicy.LoadErrorInfo): Long {
+            // remote.rs has already waited out a busy provider and made lost connections again.
+            if (connection.film.isNotEmpty() && connection.reads(info.loadEventInfo.dataSpec.uri.toString())) return C.TIME_UNSET
             val statusCode =
                 (info.exception as? HttpDataSource.InvalidResponseCodeException)?.responseCode
             return when (statusCode) {
@@ -229,7 +236,7 @@ class ExoHost(
     // Monotonic watermark of the highest generation ever opened: generations below it are
     // outdated even if their tombstone was pruned (a slow opener must not resurrect).
     private var highestGen = 0
-    private var currentRequest: Request? = null
+    @Volatile private var currentRequest: Request? = null
     private var failures = 0
     private var firstFrame = false
 
@@ -364,6 +371,7 @@ class ExoHost(
         handler.removeCallbacks(restartRunnable)
         player?.stop()
         player?.clearMediaItems()
+        connection.film = "" // let go at once: the next film, here or on another device, needs it
         mediaTracks = Tracks.EMPTY
         tracksText = ""
         hideOverlay()
@@ -475,6 +483,7 @@ class ExoHost(
         currentRequest = null
         player?.release()
         player = null
+        connection.film = ""
     }
 
     // ---------------------------------------------------------------------------------------------------
@@ -507,16 +516,12 @@ class ExoHost(
             )
             .setTrackSelector(trackSelector)
             .setLoadControl(
-                DefaultLoadControl.Builder()
-                    .setBufferDurationsMs(
-                        MIN_BUFFER_MILLIS,
-                        MAX_BUFFER_MILLIS,
-                        BUFFER_FOR_PLAYBACK_MILLIS,
-                        BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MILLIS,
-                    )
-                    // The most ever kept behind; KeepingSources keeps less of a heavy file.
-                    .setBackBuffer(LoadRate.KEEP_MILLIS.toInt(), true)
-                    .build(),
+                memory.loadControl(
+                    MIN_BUFFER_MILLIS,
+                    MAX_BUFFER_MILLIS,
+                    BUFFER_FOR_PLAYBACK_MILLIS,
+                    BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MILLIS,
+                ) { currentRequest?.isLive == true },
             )
             .build()
         // Audio focus: duck/pause with other apps instead of talking over them.
@@ -595,13 +600,21 @@ class ExoHost(
         return p
     }
 
+    /** Films from a provider; not live, not a playlist of pieces, and not what this device serves itself. */
+    private fun filmUrl(req: Request): String {
+        val uri = android.net.Uri.parse(req.url)
+        val path = uri.path.orEmpty().lowercase(Locale.ROOT)
+        return if (req.isLive || req.headers.isNotBlank() || (uri.scheme != "http" && uri.scheme != "https") ||
+            uri.host in setOf("127.0.0.1", "localhost") || path.endsWith(".m3u8") || path.endsWith(".mpd")) "" else req.url
+    }
+
     private fun playRequest(p: ExoPlayer, req: Request) {
         // stop() rather than release(): keeps the codec and the surface alive across items.
         // A tune (initial or error restart) is a fresh first frame: Rust's loading() keys off it,
         // so without this reset a restart would look already-loaded while it rebuffers.
         firstFrame = false
         frameClock.reset() // or the last film's rate would be matched for this one
-        loadRate = LoadRate(req.isLive) { handler.post { publishSnapshot() } }
+        loadRate = LoadRate(req.isLive, { memory.behind }) { handler.post { publishSnapshot() } }
         outputHdr = 0
         lastCueCount = -1
         // Same stale-cue guard as close(): a tune must not inherit the previous
@@ -627,6 +640,8 @@ class ExoHost(
                 }
             }
             .build()
+        connection.film = filmUrl(req)
+        memory.measure()
         p.setMediaItem(item)
         if (!req.isLive && req.startMs > 0) p.seekTo(req.startMs)
         // Apply the stored intent (fresh opens reset it to true; error restarts keep a pause).
@@ -757,6 +772,8 @@ class ExoHost(
             sanitize(errorText),
             sanitize(v?.codecs ?: v?.sampleMimeType ?: ""),
             sanitize(a?.codecs ?: a?.sampleMimeType ?: ""),
+            memory.allocator.totalBytesAllocated.toString(),
+            memory.bytes.toString(),
         ).joinToString("|")
     }
 
@@ -1020,7 +1037,7 @@ private class FrameClock(private val window: Int = 48) {
  * and are left out; Matroska rounds to a millisecond, so it waits for more frames while two standard rates both fit.
  * [found] is called once, on the loading thread.
  */
-internal class LoadRate(private val live: Boolean, private val found: () -> Unit) {
+internal class LoadRate(private val live: Boolean, private val behind: () -> Long, private val found: () -> Unit) {
     private val stamps = LongArray(240)
     private var count = 0
     @Volatile var rate = 0f
@@ -1037,18 +1054,22 @@ internal class LoadRate(private val live: Boolean, private val found: () -> Unit
 
     /**
      * How much of what was just watched stays in memory, so skipping back plays at once instead of asking the
-     * provider again: up to [KEEP_MILLIS], less when that would be over [KEEP_BYTES] at this file's own size.
-     * Nothing of live TV, which can't be skipped through.
+     * provider again: up to [KEEP_MILLIS], less when that would weigh more than [behind] allows at this file's own
+     * size. Nothing of live TV, which can't be skipped through.
      */
-    @Volatile var keepUs = if (live) 0L else UNKNOWN_KEEP_US
-        private set
+    val keepUs: Long get() {
+        if (live) return 0
+        val heavy = perSecond
+        return if (heavy <= 0) UNKNOWN_KEEP_US else minOf(KEEP_MILLIS * 1_000, behind() * 1_000_000 / heavy)
+    }
+    @Volatile private var perSecond = 0L
 
     private fun weigh(at: Long, size: Int) {
         if (live) return
         bytes += size
         if (last == Long.MIN_VALUE || abs(at - last) > 1_000_000) last = at
         else if (at > last) { timeUs += at - last; last = at }
-        if (timeUs > 2_000_000) keepUs = minOf(KEEP_MILLIS * 1_000, (KEEP_BYTES.toDouble() * timeUs / bytes).toLong())
+        if (timeUs > 2_000_000) perSecond = maxOf(1L, (bytes * 1_000_000.0 / timeUs).toLong())
     }
 
     @Synchronized fun sample(timeUs: Long, size: Int) {
@@ -1062,8 +1083,7 @@ internal class LoadRate(private val live: Boolean, private val found: () -> Unit
     private fun settle(fps: Float) { rate = fps; found() }
 
     companion object {
-        const val KEEP_MILLIS = 30_000L
-        const val KEEP_BYTES = 56L * 1024 * 1024
+        const val KEEP_MILLIS = 180_000L
         private const val UNKNOWN_KEEP_US = 10_000_000L
         const val REORDERED = 8
         const val FIRST = 49 + REORDERED

@@ -29,6 +29,8 @@ pub struct Reading {
     pub disk_ahead: f64,
     /// Compressed audio and video packet bytes currently queued in RAM.
     pub ram_bytes: Option<i64>,
+    /// The most of them there will be.
+    pub ram_limit: i64,
 }
 
 /// A track in the file, for the track pickers. `kind` is 0 video, 1 audio, 2 subtitles; `index` is what

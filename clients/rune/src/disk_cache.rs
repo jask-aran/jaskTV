@@ -142,6 +142,8 @@ pub struct DiskCache {
     /// The low-disk subset of `skipped_stores` (free space under the reserve).
     low_disk_skips: u64,
     enabled: bool,
+    /// The film's connection, let go of with the cache.
+    remote: Option<crate::remote::Remote>,
 }
 
 #[repr(C)]
@@ -153,6 +155,12 @@ pub struct CacheHooks {
     pub has: extern "C" fn(*mut c_void, i64) -> i32,
     pub can_prefetch: extern "C" fn(*mut c_void, i64, i64, i64) -> i32,
     pub bytes: extern "C" fn(*mut c_void) -> i64,
+    /// The file itself, over one connection (remote.rs). `remote_open` 1 when it can be read that way; `remote_head`
+    /// its size, 0 while that isn't known, below 0 if it can't be; `remote_read` bytes read, 0 for none yet, -1 at the
+    /// end, -2 on failure. None of them waits long.
+    pub remote_open: extern "C" fn(*mut c_void, *const std::ffi::c_char) -> i32,
+    pub remote_head: extern "C" fn(*mut c_void) -> i64,
+    pub remote_read: extern "C" fn(*mut c_void, i64, *mut u8, i32) -> i32,
 }
 
 impl DiskCache {
@@ -166,12 +174,12 @@ impl DiskCache {
         Some(Box::new(Self {
             root, dir, _lock: lock, file, index: Index::default(), lookup: HashMap::new(), free_slots: BTreeSet::new(),
             limit_bytes: 0, cached_bytes: 0, dirty: 0, saved: Instant::now(), pending_commit: None,
-            barriers: Default::default(), skipped_stores: 0, low_disk_skips: 0, enabled: false,
+            barriers: Default::default(), skipped_stores: 0, low_disk_skips: 0, enabled: false, remote: None,
         }))
     }
 
     pub fn hooks(&mut self) -> CacheHooks {
-        CacheHooks { context: (self as *mut Self).cast(), configure, lookup, store, has, can_prefetch, bytes }
+        CacheHooks { context: (self as *mut Self).cast(), configure, lookup, store, has, can_prefetch, bytes, remote_open, remote_head, remote_read }
     }
 
     fn configure(&mut self, size: u64, first: &[u8]) -> bool {
@@ -826,5 +834,34 @@ mod tests {
         assert!(!dir.join("index.tmp").exists());
         let _ = timings.total();
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+extern "C" fn remote_open(context: *mut c_void, url: *const std::ffi::c_char) -> i32 {
+    // SAFETY: jp.c passes back the DiskCache of `hooks`, on the one thread that uses it, and a C string.
+    let (cache, url) = unsafe { (&mut *context.cast::<DiskCache>(), std::ffi::CStr::from_ptr(url)) };
+    cache.remote = url.to_str().ok().and_then(|url| crate::remote::Remote::new(url, crate::remote::USER_AGENT));
+    i32::from(cache.remote.is_some())
+}
+
+extern "C" fn remote_head(context: *mut c_void) -> i64 {
+    // SAFETY: as in `remote_open`.
+    let cache = unsafe { &mut *context.cast::<DiskCache>() };
+    let Some(remote) = &mut cache.remote else { return -1 };
+    match remote.head(0) {
+        Ok(_) => remote.size().map_or(0, |size| size as i64),
+        // Let go of the connection too: the other way of playing needs it.
+        Err(_) => { cache.remote = None; -1 }
+    }
+}
+
+extern "C" fn remote_read(context: *mut c_void, at: i64, buf: *mut u8, len: i32) -> i32 {
+    // SAFETY: as in `remote_open`; `buf` has room for `len` bytes.
+    let (cache, buf) = unsafe { (&mut *context.cast::<DiskCache>(), std::slice::from_raw_parts_mut(buf, len.max(0) as usize)) };
+    match cache.remote.as_mut().map(|r| r.read(at.max(0) as u64, buf)) {
+        Some(Ok(crate::remote::Got::Bytes(n))) => n as i32,
+        Some(Ok(crate::remote::Got::Waiting)) => 0,
+        Some(Ok(crate::remote::Got::End)) => -1,
+        _ => -2,
     }
 }

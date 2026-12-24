@@ -416,7 +416,7 @@ impl Video {
         let (mut network, mut cached, mut size) = (-1i64, 0i64, 0i64);
         unsafe { jp_cache_stats(s.j, &mut network, &mut cached, &mut size) };
         Some(Reading { bytes, read_to, fps, shown: s.shown_frames.load(Ordering::Relaxed), dropped: s.dropped_frames.load(Ordering::Relaxed),
-            network_bytes: (network >= 0).then_some(network), cached_bytes: cached, cache_size: size, disk_ahead, ram_bytes: Some(ram_bytes) })
+            network_bytes: (network >= 0).then_some(network), cached_bytes: cached, cache_size: size, disk_ahead, ram_bytes: Some(ram_bytes), ram_limit: 192 << 20 })
     }
 
     /// What is playing: (name, value) rows.

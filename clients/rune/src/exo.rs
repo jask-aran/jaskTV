@@ -38,7 +38,7 @@ use crate::backend::{Backend, Reading, Track};
 
 /// User-Agent sent for every exo load (the Rune backend carries no per-source UA today, and
 /// the server's /api/direct redirect target accepts the default).
-const USER_AGENT: &str = "jaskTV/0.1 (Android)";
+use crate::remote::USER_AGENT;
 
 /// One open at a time process-wide, generation-fenced: every `open_after` takes the next
 /// generation and the Kotlin host ignores close/play commands from older ones. This makes the
@@ -156,6 +156,9 @@ struct Snapshot {
     error_text: String,
     video_codec: String,
     audio_codec: String,
+    /// What the film holds in memory, ahead and behind, and the most it may.
+    ram: i64,
+    ram_limit: i64,
 }
 
 impl Default for Snapshot {
@@ -166,7 +169,7 @@ impl Default for Snapshot {
             video_w: 0, video_h: 0, hdr: 0, rendered: 0, dropped: 0,
             fps_milli: 0, declared_fps_milli: 0, speed_milli: 1000,
             bytes_loaded: 0, video_bitrate: 0, audio_bitrate: 0,
-            error_code: 0, error_text: String::new(), video_codec: String::new(), audio_codec: String::new(),
+            error_code: 0, error_text: String::new(), video_codec: String::new(), audio_codec: String::new(), ram: 0, ram_limit: 0,
         }
     }
 }
@@ -202,6 +205,8 @@ impl Snapshot {
             error_text: get(20).trim().to_string(),
             video_codec: get(21).trim().to_string(),
             audio_codec: get(22).trim().to_string(),
+            ram: num(23),
+            ram_limit: num(24),
             ..Default::default()
         };
         if !s.live {
@@ -741,6 +746,8 @@ impl Backend for Exo {
             fps: reading_fps(s.declared_fps_milli, s.fps_milli),
             shown: s.rendered.max(0) as u64,
             dropped: s.dropped.max(0) as u64,
+            ram_bytes: (s.ram_limit > 0).then_some(s.ram),
+            ram_limit: s.ram_limit,
             ..Default::default()
         })
     }

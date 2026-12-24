@@ -10361,7 +10361,7 @@ fn stats_panel(
         ).wrap())
         .child(label(
             match st.last.ram_bytes {
-                Some(bytes) => format!("RAM buffer  {} · {:.0} / 192 MiB", fmt_ahead(ahead), bytes as f64 / 1048576.0),
+                Some(bytes) => format!("RAM buffer  {} · {:.0} / {:.0} MiB", fmt_ahead(ahead), bytes as f64 / 1048576.0, st.last.ram_limit as f64 / 1048576.0),
                 None => format!("RAM buffer  {}", fmt_ahead(ahead)),
             },
             if on_tv() { 11.0 } else if phone { 11.5 } else { 13.0 }, 600.0, Color::WHITE,

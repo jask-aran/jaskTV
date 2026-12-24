@@ -348,6 +348,8 @@ const NEW_STRING_UTF: usize = 167;
 const GET_STRING_UTF_CHARS: usize = 169;
 const RELEASE_STRING_UTF_CHARS: usize = 170;
 const EXCEPTION_CHECK: usize = 228;
+const GET_DIRECT_BUFFER_ADDRESS: usize = 230;
+const GET_DIRECT_BUFFER_CAPACITY: usize = 231;
 const VM_ATTACH: usize = 4;
 const VM_DETACH: usize = 5;
 const VM_GET_ENV: usize = 6;
@@ -589,6 +591,96 @@ pub(crate) fn display_lines() -> Option<u32> {
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_app_jasktv_rune_JaskActivityKt_nativeDisplayLines(_env: *mut c_void, _class: *mut c_void, lines: i32) {
     DISPLAY_LINES.store(lines.max(0) as u32, std::sync::atomic::Ordering::Relaxed);
+}
+
+// The provider connection (remote.rs) for ExoPlayer: Provider.kt reads films through these.
+
+struct Film { closed: std::sync::atomic::AtomicBool, remote: Mutex<crate::remote::Remote> }
+
+static FILMS: Mutex<Vec<(i64, std::sync::Arc<Film>)>> = Mutex::new(Vec::new());
+
+fn film(id: i64) -> Option<std::sync::Arc<Film>> {
+    FILMS.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(i, _)| *i == id).map(|(_, f)| f.clone())
+}
+
+/// What `Provider.kt` gets below 0: the end, an address that must be played some other way, a lost connection, and
+/// from -100 down the server's status.
+fn failure(why: crate::remote::Fail) -> i64 {
+    match why {
+        crate::remote::Fail::Unsupported => -2,
+        crate::remote::Fail::Network => -3,
+        crate::remote::Fail::Status(code) => -i64::from(code),
+    }
+}
+
+/// 0 when the address isn't one it can read.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_jasktv_rune_ProviderKt_providerOpen(env: Env, _class: *mut c_void, url: Obj) -> i64 {
+    static NEXT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(1);
+    // SAFETY: Java calls this with its own environment and a live string.
+    let url = unsafe {
+        let j = Jni(env);
+        let chars: unsafe extern "C" fn(Env, Obj, *mut u8) -> *const c_char = j.slot(GET_STRING_UTF_CHARS);
+        let release: unsafe extern "C" fn(Env, Obj, *const c_char) = j.slot(RELEASE_STRING_UTF_CHARS);
+        let p = chars(env, url, std::ptr::null_mut());
+        if p.is_null() { return 0; }
+        let s = CStr::from_ptr(p).to_str().ok().map(str::to_owned);
+        release(env, url, p);
+        s
+    };
+    let Some(remote) = url.and_then(|u| crate::remote::Remote::new(&u, crate::remote::USER_AGENT)) else { return 0 };
+    let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let film = std::sync::Arc::new(Film { closed: Default::default(), remote: Mutex::new(remote) });
+    FILMS.lock().unwrap_or_else(|e| e.into_inner()).push((id, film));
+    id
+}
+
+/// The film's size, asking for `at` onwards to learn it; 0 while it isn't known, below 0 a `failure`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_jasktv_rune_ProviderKt_providerHead(_env: Env, _class: *mut c_void, id: i64, at: i64) -> i64 {
+    let Some(film) = film(id) else { return -3 };
+    let mut remote = film.remote.lock().unwrap_or_else(|e| e.into_inner());
+    match remote.head(at.max(0) as u64) {
+        Ok(_) => remote.size().map_or(0, |size| size as i64),
+        Err(why) => failure(why),
+    }
+}
+
+/// Bytes read into the direct buffer; 0 for none yet, -1 at the end, below that a `failure`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_jasktv_rune_ProviderKt_providerRead(env: Env, _class: *mut c_void, id: i64, at: i64, buffer: Obj, len: i32) -> i32 {
+    let Some(film) = film(id) else { return -3 };
+    // SAFETY: Java holds the buffer for the call, and the slice stays within its capacity.
+    let into = unsafe {
+        let j = Jni(env);
+        let address: unsafe extern "C" fn(Env, Obj) -> *mut u8 = j.slot(GET_DIRECT_BUFFER_ADDRESS);
+        let capacity: unsafe extern "C" fn(Env, Obj) -> i64 = j.slot(GET_DIRECT_BUFFER_CAPACITY);
+        let (p, room) = (address(env, buffer), capacity(env, buffer));
+        if p.is_null() || room <= 0 { return -3; }
+        std::slice::from_raw_parts_mut(p, (len.max(0) as usize).min(room as usize))
+    };
+    let mut remote = film.remote.lock().unwrap_or_else(|e| e.into_inner());
+    if film.closed.load(std::sync::atomic::Ordering::Acquire) { return -3; }
+    let (connections, kept) = (remote.connections, remote.jumps_kept);
+    let got = match remote.read(at.max(0) as u64, into) {
+        Ok(crate::remote::Got::Bytes(n)) => n as i32,
+        Ok(crate::remote::Got::Waiting) => 0,
+        Ok(crate::remote::Got::End) => -1,
+        Err(why) => failure(why) as i32,
+    };
+    if (connections, kept) != (remote.connections, remote.jumps_kept) || got < -1 {
+        eprintln!("jasktv: provider connections={} jumps kept={} at={at} got={got}", remote.connections, remote.jumps_kept);
+    }
+    got
+}
+
+/// Lets go of the connection, without waiting for a read that is under way (which then ends it).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_jasktv_rune_ProviderKt_providerClose(_env: Env, _class: *mut c_void, id: i64) {
+    let mut films = FILMS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(i) = films.iter().position(|(f, _)| *f == id) {
+        films.remove(i).1.closed.store(true, std::sync::atomic::Ordering::Release);
+    }
 }
 
 /// Called by JaskActivity when it stops (home, screen off, picture in picture closed): pauses the player.

@@ -88,6 +88,10 @@ typedef struct CacheHooks {
     int (*has)(void *, int64_t);
     int (*can_prefetch)(void *, int64_t, int64_t, int64_t);
     int64_t (*bytes)(void *);
+    // The file over one connection (remote.rs): see CacheHooks in disk_cache.rs.
+    int (*remote_open)(void *, const char *);
+    int64_t (*remote_head)(void *);
+    int (*remote_read)(void *, int64_t, uint8_t *, int);
 } CacheHooks;
 typedef struct CacheIO CacheIO;
 
@@ -186,6 +190,9 @@ struct CacheIO {
     AVDictionary *source_options;
     AVIOInterruptCB original_interrupt;
     int speculative, interrupted;
+    // `source` reads through hooks.remote_read: jumping keeps the connection, and closing `source` does too.
+    int remote;
+    int64_t remote_at, remote_size;
     int64_t position, size, block, prefetch_block;
     int length, enabled;
     // Fetch budget (see fetch_gate): tokens refill at FETCH_RATE_BYTES/s up to the burst cap.
@@ -374,10 +381,59 @@ static int cache_interrupt(void *opaque) {
     return cancelled;
 }
 
+static int remote_read(void *opaque, uint8_t *buf, int size) {
+    CacheIO *c = opaque;
+    for (;;) {
+        if (cache_interrupt(c)) return AVERROR_EXIT;
+        int n = c->hooks.remote_read(c->hooks.context, c->remote_at, buf, size);
+        if (n > 0) { c->remote_at += n; return n; }
+        if (n == -1) return AVERROR_EOF;
+        if (n < 0) return AVERROR(EIO);
+    }
+}
+
+static int64_t remote_seek(void *opaque, int64_t offset, int whence) {
+    CacheIO *c = opaque;
+    whence &= ~AVSEEK_FORCE;
+    if (whence == AVSEEK_SIZE) return c->remote_size;
+    if (whence == SEEK_CUR) offset += c->remote_at;
+    else if (whence == SEEK_END) offset += c->remote_size;
+    else if (whence != SEEK_SET) return AVERROR(EINVAL);
+    if (offset < 0) return AVERROR(EINVAL);
+    return c->remote_at = offset;
+}
+
+static void source_close(CacheIO *c) {
+    if (c->remote && c->source) { av_freep(&c->source->buffer); avio_context_free(&c->source); }
+    else avio_closep(&c->source);
+}
+
+static int source_remote(CacheIO *c) {
+    uint8_t *buffer = av_malloc(64 * 1024);
+    if (!buffer) return AVERROR(ENOMEM);
+    c->remote_at = 0;
+    c->source = avio_alloc_context(buffer, 64 * 1024, 0, c, remote_read, NULL, remote_seek);
+    if (!c->source) { av_free(buffer); return AVERROR(ENOMEM); }
+    c->source->seekable = AVIO_SEEKABLE_NORMAL;
+    return 0;
+}
+
+// Finds the file over the one connection; 1 if it can be read so, 0 to go the ordinary way.
+static int remote_find(CacheIO *c, const char *url) {
+    if (!c->hooks.remote_open || getenv("JASKTV_NO_REMOTE") || !c->hooks.remote_open(c->hooks.context, url)) return 0;
+    while (!cache_interrupt(c)) {
+        int64_t size = c->hooks.remote_head(c->hooks.context);
+        if (size < 0) return 0;
+        if (size > 0) { c->remote_size = size; c->remote = 1; return 1; }
+    }
+    return AVERROR_EXIT;
+}
+
 static int cache_reopen(CacheIO *c) {
     if (c->source && !c->interrupted) return 0;
-    avio_closep(&c->source);
+    source_close(c);
     c->interrupted = 0;
+    if (c->remote) return source_remote(c);
     AVDictionary *options = NULL;
     av_dict_copy(&options, c->source_options, 0);
     AVIOInterruptCB interrupt = { cache_interrupt, c };
@@ -505,7 +561,7 @@ static int64_t cache_seek(void *opaque, int64_t offset, int whence) {
 static void cache_close(CacheIO *c) {
     if (!c) return;
     if (c->io) { av_freep(&c->io->buffer); avio_context_free(&c->io); }
-    avio_closep(&c->source);
+    source_close(c);
     av_free(c->source_url);
     av_dict_free(&c->source_options);
     av_free(c->scratch);
@@ -527,7 +583,9 @@ static int cache_open(Jp *j, const char *url, AVDictionary **options, const Cach
     }
     c->original_interrupt = j->ic->interrupt_callback;
     AVIOInterruptCB interrupt = { cache_interrupt, c };
-    int error = avio_open2(&c->source, url, AVIO_FLAG_READ, &interrupt, options);
+    int error = remote_find(c, url);
+    if (error > 0) error = source_remote(c);
+    else if (error == 0) error = avio_open2(&c->source, url, AVIO_FLAG_READ, &interrupt, options);
     if (error < 0) { cache_close(c); return error; }
     if (c->source->seekable & AVIO_SEEKABLE_NORMAL) {
         c->size = avio_size(c->source);
@@ -588,8 +646,9 @@ static void cache_prefetch(CacheIO *c, int paused) {
     int result = cache_fetch(c, block, limit);
     c->speculative = 0;
     if (c->interrupted) {
-        // Keep cached bytes usable immediately. A new connection is needed only on a miss.
-        avio_closep(&c->source);
+        // Keep cached bytes usable immediately. A new connection is needed only on a miss, and not then when
+        // it is the one remote.rs holds.
+        source_close(c);
         if (getenv("JASKTV_PLAYLOG")) fprintf(stderr, "jasktv cache prefetch interrupted after %llu ms\n", GetTickCount64() - start);
     }
     if (result > 0) c->prefetch_block = block + 1;
