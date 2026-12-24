@@ -18,7 +18,7 @@ use rune::gpu::win_com::{DxWrapper, ID3D11Device as RuneDevice, ID3D11DeviceCont
 use rune::native_surface::{ByteFrame, ColorInfo, Format, Matrix, PlaneRecycler, Transfer};
 use rune::{AudioOutput, AudioOutputSpec, NativeSurface, SampleFormat, Waker};
 
-use crate::backend::{Backend, Reading, Track};
+use crate::backend::{self, Backend, Place, Reading, Track};
 use windows::Win32::Foundation::{HMODULE, LUID};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1};
 use windows::Win32::Graphics::Direct3D11::*;
@@ -118,6 +118,7 @@ macro_rules! engine {
 engine! {
     jp_open(url: *const c_char, at: f64, device: *mut c_void, cancel: extern "C" fn(*mut c_void) -> c_int, token: *mut c_void, info: *mut JpInfo, err: *mut c_char, errlen: c_int) -> *mut c_void;
     jp_open_cached(url: *const c_char, at: f64, device: *mut c_void, cancel: extern "C" fn(*mut c_void) -> c_int, token: *mut c_void, info: *mut JpInfo, err: *mut c_char, errlen: c_int, hooks: *const crate::disk_cache::CacheHooks) -> *mut c_void;
+    jp_set_memory(j: *mut c_void, ahead: i64, back: i64, seconds: f64);
     jp_set_paused(j: *mut c_void, paused: c_int);
     jp_set_tap_enabled(j: *mut c_void, enabled: c_int);
     jp_cache_stats(j: *mut c_void, network: *mut i64, cached: *mut i64, size: *mut i64);
@@ -232,6 +233,9 @@ struct Shared {
     opened: Instant,
     // Callback storage outlives the demux thread, which jp_close joins in Shared::drop.
     _cache: Option<Box<crate::disk_cache::DiskCache>>,
+    film: Option<Box<crate::film::Film>>,
+    place: Place,
+    memory: i64,
     // Release the stream lease only after the cache closes and releases its entry lock.
     _stream: StreamLease,
 }
@@ -289,6 +293,8 @@ pub struct Video {
 
 impl Drop for Video {
     fn drop(&mut self) {
+        // Where it stopped, for what is kept of the film.
+        let _ = self.reading();
         self.quit.store(true, Ordering::Release);
         if let Some(s) = self.shared.lock().unwrap().take() {
             let _clock = s.clock.lock().unwrap();
@@ -415,8 +421,11 @@ impl Video {
         unsafe { jp_stats(s.j, &mut bytes, &mut read_to, &mut fps, &mut disk_ahead, &mut ram_bytes) };
         let (mut network, mut cached, mut size) = (-1i64, 0i64, 0i64);
         unsafe { jp_cache_stats(s.j, &mut network, &mut cached, &mut size) };
+        // Where playback is, for what is kept of the film when it stops.
+        let held = s.film.as_ref().map(|f| { f.mark(s.time(), read_to, s.info.duration); f.stats() });
+        if let Some(h) = held { network = h.network as i64; ram_bytes += h.held as i64; }
         Some(Reading { bytes, read_to, fps, shown: s.shown_frames.load(Ordering::Relaxed), dropped: s.dropped_frames.load(Ordering::Relaxed),
-            network_bytes: (network >= 0).then_some(network), cached_bytes: cached, cache_size: size, disk_ahead, ram_bytes: Some(ram_bytes), ram_limit: 192 << 20 })
+            network_bytes: (network >= 0).then_some(network), cached_bytes: cached, cache_size: size, disk_ahead, ram_bytes: Some(ram_bytes), ram_limit: s.memory, ahead: held.map_or(0.0, |h| h.ahead), place: s.place })
     }
 
     /// What is playing: (name, value) rows.
@@ -440,6 +449,7 @@ impl Video {
             _ => "FFmpeg".to_string(),
         };
         out.push(("Decoder", decoder));
+
         // SAFETY: av_version_info's string is static.
         let version = unsafe { CStr::from_ptr(jp_ffmpeg_version()) }.to_string_lossy().into_owned();
         out.push(("FFmpeg", match &engine().note { Some(why) => format!("{version} (asked for Deckard: {why})"), None => version }));
@@ -535,20 +545,6 @@ fn language(code: &str) -> String {
     }.to_string()
 }
 
-/// The file's own URL: the server's `/api/direct` answers with a redirect to where the provider keeps it.
-fn resolve(url: &str) -> String {
-    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
-    let agent = AGENT.get_or_init(|| ureq::Agent::config_builder().max_redirects(0).http_status_as_error(false)
-        .timeout_global(Some(Duration::from_secs(10))).build().into());
-    // Anything else is the file already, and asking for it would take the provider's one connection.
-    if !url.contains("/api/direct?") { return url.to_string(); }
-    match agent.get(&format!("{url}&resolve=1")).call() {
-        Ok(r) if r.status().is_redirection() => r.headers().get("location").and_then(|l| l.to_str().ok())
-            .map(|l| if l.starts_with("http") { l.to_string() } else { format!("{}{l}", crate::net::base()) }).unwrap_or_else(|| url.to_string()),
-        _ => url.to_string(),
-    }
-}
-
 /// A D3D11 device on Rune's GPU, safe to use from the decoder's and our threads at once.
 fn device() -> Result<(ID3D11Device, ID3D11DeviceContext), String> {
     // Rune names its GPU once its first window is up; a file opened at launch waits for that, up to 5 s.
@@ -598,28 +594,29 @@ fn slow_copy(elapsed: Duration) -> bool {
 fn start_playing(url: &str, start: f64, surface: NativeSurface, waker: Option<Waker>, quit: Arc<AtomicBool>, gain: Arc<AtomicU32>, prefs: crate::prefs::Prefs) -> Result<Arc<Shared>, String> {
     let t0 = Instant::now();
     let stream = StreamLease::acquire(&quit).ok_or("closed")?;
-    // Check the cooldown under the lease, after the previous backend has closed.
-    loop {
-        if quit.load(Ordering::Acquire) { return Err("closed".into()); }
-        let remaining = LAST_JP_CLOSE.lock().unwrap().map(|last| Duration::from_secs(1).saturating_sub(last.elapsed()));
-        match remaining {
-            Some(wait) if !wait.is_zero() => std::thread::sleep(wait.min(Duration::from_millis(100))),
-            _ => break,
-        }
-    }
+    // How long the last connection still counts as one, asked under the lease, after the previous backend has closed.
+    let cooldown = || LAST_JP_CLOSE.lock().unwrap().map_or(Duration::ZERO, |last| Duration::from_secs(1).saturating_sub(last.elapsed()));
     log(t0, "acquired provider connection");
     // Cache only finite movie/episode streams; live and HLS retain their normal demux path.
-    let media_key = url.split_once("k=").map(|(_, key)| key.split('&').next().unwrap_or(""));
-    // Your own server's files (own:) are on this PC or nearby: a copy on disk and minutes of runway buy nothing.
-    let vod = media_key.is_some_and(|key| key.starts_with("movie%7C") || key.starts_with("ep%7C") || key.starts_with("tor%3A"));
+    let media_key = backend::media_key(url);
+    let vod = media_key.is_some_and(|key| ["movie%7C", "ep%7C", "tor%3A"].iter().any(|kind| key.starts_with(kind)));
     let live = media_key.is_some_and(|key| key.starts_with("live%7C"));
-    let resolved = resolve(url);
-    let cacheable = vod && (resolved.starts_with("http://") || resolved.starts_with("https://"))
-        && !resolved.split('?').next().unwrap_or("").to_ascii_lowercase().ends_with(".m3u8");
+    // What was kept of it is enough to start on, and leads to the rest by itself, so nothing waits for the provider.
+    let kept = !prefs.disk_cache && backend::kept(url);
+    while !kept && !cooldown().is_zero() {
+        if quit.load(Ordering::Acquire) { return Err("closed".into()); }
+        std::thread::sleep(cooldown().min(Duration::from_millis(100)));
+    }
+    let (resolved, place) = if kept { (url.to_string(), Place::Internet) } else { backend::resolve(url) };
+    let path = resolved.split('?').next().unwrap_or("").to_ascii_lowercase();
+    // The disk cache is off unless asked for, and never for your own server's files (own:): a copy buys nothing there.
+    let cacheable = prefs.disk_cache && vod && resolved.starts_with("http") && !path.ends_with(".m3u8");
     let mut cache = if cacheable {
         std::env::var_os("APPDATA").map(std::path::PathBuf::from)
             .and_then(|dir| crate::disk_cache::DiskCache::open(dir.join("jaskTV").join("video-cache"), media_key.unwrap_or(&resolved)))
     } else { None };
+    let memory = prefs.film_memory(false);
+    let mut film = if cache.is_none() { backend::film(url, &resolved, place, memory, cooldown()).map(Box::new) } else { None };
     let url = resolved;
     if quit.load(Ordering::Acquire) { return Err("closed".into()); }
     log(t0, "found the file");
@@ -632,15 +629,25 @@ fn start_playing(url: &str, start: f64, surface: NativeSurface, waker: Option<Wa
     let mut info = JpInfo::default();
     let mut err = [0 as c_char; 256];
     // SAFETY: valid pointers for the call; FFmpeg takes its own reference to the device.
-    let j = unsafe {
-        if let Some(cache) = &mut cache {
-            let hooks = cache.hooks();
+    let mut open = |film: Option<&crate::film::Film>| unsafe {
+        if let Some(hooks) = film.map(crate::film::hooks).or_else(|| cache.as_mut().map(|c| c.hooks())) {
             jp_open_cached(c_url.as_ptr(), start, device.as_raw(), cancelled, Arc::as_ptr(&quit).cast_mut().cast(), &mut info, err.as_mut_ptr(), 256, &hooks)
         } else {
             jp_open(c_url.as_ptr(), start, device.as_raw(), cancelled, Arc::as_ptr(&quit).cast_mut().cast(), &mut info, err.as_mut_ptr(), 256)
         }
     };
+    let mut j = open(film.as_deref());
+    if j.is_null() && film.as_ref().is_some_and(|f| f.head().is_err()) {
+        // A server that can't give parts of a file: FFmpeg reads it from end to end.
+        film = None;
+        j = open(None);
+    }
     if j.is_null() { return Err(text(&err)); }
+    let mib = i64::from(memory) << 20;
+    // The film itself is in memory, or the packets read from it are, 3 parts ahead to 4 behind.
+    unsafe {
+        if film.is_some() { jp_set_memory(j, backend::QUEUES as i64 * 2 / 3, backend::QUEUES as i64 / 3, 12.0) } else { jp_set_memory(j, mib / 7 * 3, mib / 7 * 4, 60.0) }
+    }
     log(t0, "FFmpeg opened it");
     if live { unsafe { jp_set_tap_enabled(j, 0) }; }
     // Choose before starting the demuxer so the first packets already match, without another seek.
@@ -668,7 +675,7 @@ fn start_playing(url: &str, start: f64, surface: NativeSurface, waker: Option<Wa
         .buffer_duration(Duration::from_millis(400)).app_name("jaskTV"))).and_then(Result::ok);
     if let Some(a) = &audio { a.pause(); }
     let shared = Arc::new(Shared {
-        _stream: stream, _cache: cache, j, surface, audio, quit, gain, opened: t0, tracks: tracks.into(), skips, shown_frames: Default::default(), last_picture: std::sync::atomic::AtomicU64::new(start.to_bits()), dropped_frames: Default::default(), shown_aspect: AtomicU32::new(0),
+        _stream: stream, _cache: cache, film, place, memory: mib, j, surface, audio, quit, gain, opened: t0, tracks: tracks.into(), skips, shown_frames: Default::default(), last_picture: std::sync::atomic::AtomicU64::new(start.to_bits()), dropped_frames: Default::default(), shown_aspect: AtomicU32::new(0),
         error: Mutex::new(None), waker,
         clock: Mutex::new(Clock { serial: 0, shown: None, audio_track: info.audio_stream, subtitle_track,
             audio_base: None, base_heard: 0, speed: 1.0, hold: start, wall: None, paused: false, ended: false, hdr: false, tags: (2, 2, 2, 0.0) }), info,
@@ -1175,7 +1182,7 @@ mod tests {
     }
 
     /// Plays the film named by JASKTV_FILM from a provider that allows one connection and is slow to notice it closed,
-    /// and prints how long each jump takes. JASKTV_NO_REMOTE=1 plays it the way it was before remote.rs.
+    /// and prints how long each jump takes; then stops, and plays on from disk while the provider refuses everything.
     #[test]
     #[ignore = "a measurement, not a check"]
     fn jumps_on_one_connection() {
@@ -1188,28 +1195,45 @@ mod tests {
             f.read_exact(&mut out).unwrap();
             out
         });
-        let p = crate::remote::tests::serve(size, part, true, Duration::from_secs(3), 5 << 20);
-        // The key of a film, which is what goes through the disk cache (in APPDATA, so point that somewhere empty) and remote.rs.
-        let v = Video::open_after(format!("http://127.0.0.1:{}/film?k=movie%7Cjumps", p.port), 0.0, None, Default::default(), Duration::ZERO);
-        v.set_volume(0.0);
-        let settle = |name: &str, to: f64| {
+        let p = crate::remote::tests::serve(size, part.clone(), true, Duration::from_secs(3), 5 << 20);
+        let play = |port: u16, at: f64| {
+            let v = Video::open_after(format!("http://127.0.0.1:{port}/api/direct?k=movie%7Cjumps"), at, None, Default::default(), Duration::ZERO);
+            v.set_volume(0.0);
+            v
+        };
+        let settle = |v: &Video, p: &crate::remote::tests::Provider, name: &str, from: f64, to: f64| {
             let (t, shown) = (Instant::now(), v.reading().map_or(0, |r| r.shown));
-            if to > 0.0 { v.seek(to); }
+            if to > 0.0 && from == 0.0 { v.seek(to); }
             while v.loading() || v.time() < to - 3.0 || v.reading().is_none_or(|r| r.shown < shown + 5) {
                 if t.elapsed() > Duration::from_secs(25) || v.failed().is_some() { println!("FILM {name}: STUCK after {} ms at {:.1}, {:?}, asked {}, refused {}, {:?}", t.elapsed().as_millis(), v.time(), v.failed(),
                         p.asked.load(Ordering::SeqCst), p.refused.load(Ordering::SeqCst), v.reading().map(|r| (r.bytes, r.network_bytes, r.read_to, r.shown))); return; }
                 std::thread::sleep(Duration::from_millis(5));
             }
             let r = v.reading().unwrap();
-            println!("FILM {name}: {} ms, at {:.1}, asked {}, refused {}, RAM {} MiB to {:.0} s", t.elapsed().as_millis(), v.time(),
-                p.asked.load(Ordering::SeqCst), p.refused.load(Ordering::SeqCst), r.ram_bytes.unwrap_or(0) >> 20, r.read_to);
+            println!("FILM {name}: {} ms, at {:.1}, asked {}, refused {}, memory {} MiB to {:.0} s", t.elapsed().as_millis(), v.time(),
+                p.asked.load(Ordering::SeqCst), p.refused.load(Ordering::SeqCst), r.ram_bytes.unwrap_or(0) >> 20, r.read_to + r.ahead);
         };
-        settle("open", 0.0);
+        let v = play(p.port, 0.0);
+        settle(&v, &p, "open", 0.0, 0.0);
         std::thread::sleep(Duration::from_secs(4));
-        for (name, to) in [("far on", 200.0), ("back to seen", 2.0), ("on to unseen", 120.0), ("on again", 160.0)] {
-            settle(name, to);
-            std::thread::sleep(Duration::from_secs(2));
+        for (name, to) in [("far on", 200.0), ("back to seen", 2.0), ("on to unseen", 120.0), ("ten back", 110.0), ("ten on", 121.0)] {
+            settle(&v, &p, name, 0.0, to);
+            std::thread::sleep(Duration::from_secs(3));
         }
+        let at = v.time();
+        drop(v);
+        std::thread::sleep(Duration::from_secs(2));
+        // A provider that is busy for the next minute.
+        let busy = crate::remote::tests::serve(size, part, true, Duration::from_secs(60), 5 << 20);
+        let _held = std::net::TcpStream::connect(("127.0.0.1", busy.port)).map(|mut c| { use std::io::Write; let _ = c.write_all(b"GET /real HTTP/1.1\r\nRange: bytes=0-9\r\n\r\n"); c });
+        std::thread::sleep(Duration::from_millis(200));
+        let v = play(busy.port, at);
+        settle(&v, &busy, "resumed from disk", at, at);
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_secs(8) { std::thread::sleep(Duration::from_millis(200)); v.reading(); }
+        println!("FILM eight seconds on: at {:.1} (began at {at:.1}), refused {}", v.time(), busy.refused.load(Ordering::SeqCst));
+        drop(v);
+        std::thread::sleep(Duration::from_secs(1));
     }
 
     #[test]

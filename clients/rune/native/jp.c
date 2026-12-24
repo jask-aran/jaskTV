@@ -69,6 +69,9 @@ typedef struct Node { AVPacket *pkt; struct Node *next; } Node;
 typedef struct Queue { Node *head, *tail; int count; int64_t bytes; int eof; } Queue;
 
 #define MAX_CUES 512
+// How much is kept unless jp_set_memory says otherwise.
+#define AHEAD_BYTES (192LL << 20)
+#define AHEAD_SECONDS 60.0
 #define BACK_BYTES (256LL << 20)
 #define BACK_SECONDS 180.0
 #define SUBTITLE_BYTES (8LL << 20)
@@ -158,6 +161,9 @@ typedef struct Jp {
     HANDLE thread;
     volatile LONG quit;
     int serial, seek_req, selected_audio, forward;
+    // The read packets held, ahead and behind (jp_set_memory). Little of either when the film itself is in memory.
+    int64_t ahead_bytes, back_bytes;
+    double ahead_seconds;
     double seek_to;
     int vserial, aserial, failed;
     double start;
@@ -709,7 +715,7 @@ static void trim_history(Jp *j) {
         while (q->head && latest >= 0 && packet_time(j, q->head->pkt) < latest - BACK_SECONDS)
             discard_head(q);
     }
-    while (v->bytes + a->bytes > BACK_BYTES || v->count + a->count > 18000) {
+    while (v->bytes + a->bytes > j->back_bytes || v->count + a->count > 18000) {
         Queue *oldest = !a->head || (v->head && packet_time(j, v->head->pkt) <= packet_time(j, a->head->pkt)) ? v : a;
         discard_head(oldest);
     }
@@ -1262,8 +1268,8 @@ static DWORD WINAPI demux(void *arg) {
         }
         // Bound by both compressed memory and time. The packet cap protects streams without timestamps.
         double first = j->vq.head ? packet_time(j, j->vq.head->pkt) : -1.0;
-        int full = j->vq.bytes + j->aq.bytes >= (192LL << 20) || j->vq.count >= 3600 ||
-            (first >= 0.0 && j->read_to - first >= 60.0) || (j->vq.eof && j->aq.eof);
+        int full = j->vq.bytes + j->aq.bytes >= j->ahead_bytes || j->vq.count >= 3600 ||
+            (first >= 0.0 && j->read_to - first >= j->ahead_seconds) || (j->vq.eof && j->aq.eof);
         if (full) {
             int paused = j->paused;
             SleepConditionVariableSRW(&j->moved, &j->lock, 20, 0);
@@ -1311,7 +1317,7 @@ static DWORD WINAPI demux(void *arg) {
             q_put(j, &j->subtitle_packets, pkt);
             Queue *q = &j->subtitle_packets;
             while (q->head && (q->bytes > SUBTITLE_BYTES || q->count > SUBTITLE_PACKETS ||
-                   packet_time(j, q->head->pkt) < j->read_to - (BACK_SECONDS + 60.0))) discard_head(q);
+                   packet_time(j, q->head->pkt) < j->read_to - (BACK_SECONDS + AHEAD_SECONDS))) discard_head(q);
         }
         ReleaseSRWLockExclusive(&j->lock);
         if (subs && pkt->stream_index == subtitle) decode_subtitle(j, subs, pkt, generation);
@@ -1367,6 +1373,7 @@ static void *jp_open_impl(const char *url, double at, void *d3d11_device, int (*
     Jp *j = (Jp *)calloc(1, sizeof(Jp));
     if (!j) { err_text(err, errlen, "no player memory", 0); return NULL; }
     j->vi = j->ai = j->selected_subtitle = -1;
+    j->ahead_bytes = AHEAD_BYTES; j->back_bytes = BACK_BYTES; j->ahead_seconds = AHEAD_SECONDS;
     j->tap_pts = -1.0;
     j->tap_enabled = 1;
     av_log_set_level(AV_LOG_QUIET);
@@ -1503,6 +1510,11 @@ __declspec(dllexport) void *jp_open_cached(const char *url, double at, void *dev
 // Rust has picked a track from the metadata snapshot. Open only that decoder.
 __declspec(dllexport) void jp_set_tap_enabled(Jp *j, int enabled) {
     j->tap_enabled = enabled;
+}
+
+// Before jp_start.
+__declspec(dllexport) void jp_set_memory(Jp *j, long long ahead, long long back, double seconds) {
+    j->ahead_bytes = ahead; j->back_bytes = back; j->ahead_seconds = seconds;
 }
 
 __declspec(dllexport) int jp_start(Jp *j, int audio) {

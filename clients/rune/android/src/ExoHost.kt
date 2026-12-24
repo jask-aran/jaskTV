@@ -158,8 +158,9 @@ class ExoHost(
     )
 
     private val bytesLoaded = AtomicLong()
-    private val connection = ProviderConnection()
-    private val memory = FilmMemory(context)
+    private val held = HeldFilm()
+    private val memory = PlayerMemory(context)
+    @Volatile private var film = false // whether Rust holds the current item
     private val frameClock = FrameClock()
 
     // The current item's; each item gets a new one, so what is still loading of the last one can't answer for it.
@@ -185,7 +186,7 @@ class ExoHost(
     private val dataSourceFactory: androidx.media3.datasource.DataSource.Factory =
         DefaultDataSource.Factory(context, httpFactory).let { other ->
             androidx.media3.datasource.DataSource.Factory {
-                ProviderSource(connection, other.createDataSource()) { bytesLoaded.addAndGet(it.toLong()) }
+                ProviderSource(held, other.createDataSource()) { bytesLoaded.addAndGet(it.toLong()) }
             }
         }
 
@@ -194,7 +195,7 @@ class ExoHost(
     private val loadErrorPolicy = object : DefaultLoadErrorHandlingPolicy() {
         override fun getRetryDelayMsFor(info: LoadErrorHandlingPolicy.LoadErrorInfo): Long {
             // remote.rs has already waited out a busy provider and made lost connections again.
-            if (connection.film.isNotEmpty() && connection.reads(info.loadEventInfo.dataSpec.uri.toString())) return C.TIME_UNSET
+            if (held.number(info.loadEventInfo.dataSpec.uri.toString()) != 0L) return C.TIME_UNSET
             val statusCode =
                 (info.exception as? HttpDataSource.InvalidResponseCodeException)?.responseCode
             return when (statusCode) {
@@ -372,7 +373,6 @@ class ExoHost(
         handler.removeCallbacks(restartRunnable)
         player?.stop()
         player?.clearMediaItems()
-        connection.film = "" // let go at once: the next film, here or on another device, needs it
         mediaTracks = Tracks.EMPTY
         tracksText = ""
         hideOverlay()
@@ -484,7 +484,6 @@ class ExoHost(
         currentRequest = null
         player?.release()
         player = null
-        connection.film = ""
     }
 
     // ---------------------------------------------------------------------------------------------------
@@ -523,7 +522,7 @@ class ExoHost(
                     BUFFER_FOR_PLAYBACK_MILLIS,
                     BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MILLIS,
                     live = { currentRequest?.isLive == true },
-                    near = { currentRequest?.url?.let(::ownFile) == true },
+                    film = { film },
                 ),
             )
             .build()
@@ -608,24 +607,14 @@ class ExoHost(
         return p
     }
 
-    /** A file of your own media server, which this device's core hands on. */
-    private fun ownFile(url: String) = url.contains("/api/direct?k=own%3A")
-
-    /** Films from a provider; not live, not a playlist of pieces, and not what this device serves itself. */
-    private fun filmUrl(req: Request): String {
-        val uri = android.net.Uri.parse(req.url)
-        val path = uri.path.orEmpty().lowercase(Locale.ROOT)
-        return if (req.isLive || req.headers.isNotBlank() || (uri.scheme != "http" && uri.scheme != "https") ||
-            uri.host in setOf("127.0.0.1", "localhost") || path.endsWith(".m3u8") || path.endsWith(".mpd")) "" else req.url
-    }
-
     private fun playRequest(p: ExoPlayer, req: Request) {
         // stop() rather than release(): keeps the codec and the surface alive across items.
         // A tune (initial or error restart) is a fresh first frame: Rust's loading() keys off it,
         // so without this reset a restart would look already-loaded while it rebuffers.
         firstFrame = false
+        film = held.number(req.url) != 0L
         frameClock.reset() // or the last film's rate would be matched for this one
-        loadRate = LoadRate(req.isLive, { memory.behind }) { handler.post { publishSnapshot() } }
+        loadRate = LoadRate(req.isLive, { if (film) 0L else PlayerMemory.ALONE / 3L }) { handler.post { publishSnapshot() } }
         outputHdr = 0
         lastCueCount = -1
         // Same stale-cue guard as close(): a tune must not inherit the previous
@@ -651,8 +640,6 @@ class ExoHost(
                 }
             }
             .build()
-        connection.film = filmUrl(req)
-        memory.measure()
         p.setMediaItem(item)
         if (!req.isLive && req.startMs > 0) p.seekTo(req.startMs)
         // Apply the stored intent (fresh opens reset it to true; error restarts keep a pause).
@@ -759,6 +746,7 @@ class ExoHost(
             else -> 0
         }
         diagColor = v?.colorInfo?.toString() ?: "null"
+        if (film && p.bufferedPosition != C.TIME_UNSET) held.mark(p.currentPosition, p.bufferedPosition, dur, memory.mobile())
         snapshot = listOf(
             currentGen.toString(),
             p.currentPosition.toString(),
@@ -784,7 +772,7 @@ class ExoHost(
             sanitize(v?.codecs ?: v?.sampleMimeType ?: ""),
             sanitize(a?.codecs ?: a?.sampleMimeType ?: ""),
             memory.allocator.totalBytesAllocated.toString(),
-            memory.bytes.toString(),
+            PlayerMemory.ALONE.toString(),
         ).joinToString("|")
     }
 

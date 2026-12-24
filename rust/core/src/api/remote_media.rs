@@ -270,6 +270,9 @@ impl RemoteMedia {
             .unwrap_or_default()
     }
 
+    /// Where the library's server is.
+    pub(super) fn base(&self) -> Option<String> { self.library.read().unwrap().as_ref().map(|l| l.base.clone()) }
+
     pub(super) fn contains(&self, core: &Core, id: &str) -> bool {
         self.restore(core);
         self.library

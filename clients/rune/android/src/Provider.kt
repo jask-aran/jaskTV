@@ -1,9 +1,9 @@
 package app.jasktv.rune
 
-import android.app.ActivityManager
 import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.res.Configuration
+import android.net.ConnectivityManager
 import android.net.Uri
 import android.os.SystemClock
 import androidx.annotation.OptIn
@@ -23,49 +23,33 @@ import java.io.IOException
 import java.io.InterruptedIOException
 import java.nio.ByteBuffer
 
-// The provider connection in remote.rs (android.rs has these): 0 is "not yet", below 0 the end or a failure.
+// The film in memory, film.rs (android.rs has these): 0 is "not yet", below 0 the end or a failure.
 private external fun providerOpen(url: String): Long
-private external fun providerHead(id: Long, at: Long): Long
+private external fun providerHead(id: Long): Long
 private external fun providerRead(id: Long, at: Long, buffer: ByteBuffer, length: Int): Int
-private external fun providerClose(id: Long)
+private external fun providerMark(position: Long, readTo: Long, duration: Long, mobile: Boolean)
+private external fun providerTrim()
 
 private const val END = -1
 private const val UNSUPPORTED = -2L
 
-/** The one connection the film being played is read over, kept from one place in it to another. */
-internal class ProviderConnection {
-    private var id = 0L
-    private var refused = ""
+/** The film Rust holds in memory for the address being played: exo.rs decides which addresses have one. */
+internal class HeldFilm {
+    @Volatile private var refused = ""
 
-    /** The address read this way; "" for anything that isn't a film from a provider. Changing it lets go of the last. */
-    var film = ""
-        @Synchronized get
-        @Synchronized set(value) {
-            if (value == field) return
-            close()
-            field = value
-        }
-
-    @Synchronized fun reads(url: String) = film.isNotEmpty() && url == film && url != refused
-
-    /** Its number in android.rs, or 0. */
-    @Synchronized fun open(url: String): Long {
-        if (!reads(url)) return 0
-        if (id == 0L) id = providerOpen(url)
-        if (id == 0L) refused = url
-        return id
-    }
+    /** Its number in android.rs, or 0 when this address is read some other way. */
+    fun number(url: String): Long = if (url == refused) 0 else providerOpen(url)
 
     /** The server can't give parts of this one. */
-    @Synchronized fun refuse(url: String) { refused = url; close() }
+    fun refuse(url: String) { refused = url }
 
-    @Synchronized fun close() { if (id != 0L) providerClose(id); id = 0 }
+    fun mark(position: Long, readTo: Long, duration: Long, mobile: Boolean) = providerMark(position, readTo, duration, mobile)
 }
 
-/** Reads the film over [connection], and everything else from [other]. Closing it keeps the connection for the next. */
+/** Reads the film from memory, where it is being loaded, and everything else from [other]. */
 @OptIn(UnstableApi::class)
 internal class ProviderSource(
-    private val connection: ProviderConnection,
+    private val held: HeldFilm,
     private val other: DataSource,
     private val onBytes: (Int) -> Unit,
 ) : BaseDataSource(true) {
@@ -80,16 +64,16 @@ internal class ProviderSource(
     override fun open(dataSpec: DataSpec): Long {
         spec = dataSpec
         val url = dataSpec.uri.toString()
-        id = if (dataSpec.httpMethod == DataSpec.HTTP_METHOD_GET) connection.open(url) else 0
+        id = if (dataSpec.httpMethod == DataSpec.HTTP_METHOD_GET) held.number(url) else 0
         elsewhere = id == 0L
         if (elsewhere) return other.open(dataSpec)
         transferInitializing(dataSpec)
         var size: Long
         while (true) {
-            size = providerHead(id, dataSpec.position)
+            size = providerHead(id)
             if (size > 0) break
             if (size == UNSUPPORTED) {
-                connection.refuse(url)
+                held.refuse(url)
                 elsewhere = true
                 return other.open(dataSpec)
             }
@@ -149,49 +133,40 @@ internal class ProviderSource(
 }
 
 /**
- * How much of a film stays in memory, by what this device has to spare: two thirds of it ahead, a third behind.
- * Measured as each film opens and every few seconds after, and held where it is when Android says memory is short.
+ * What ExoPlayer holds itself. Of a film Rust has in memory, a few seconds: skipping reads it again from there. Of
+ * anything else (live TV, a playlist of pieces, a server that can't give parts of a file), a minute and what was just seen.
  */
 @OptIn(UnstableApi::class)
-internal class FilmMemory(context: Context) : ComponentCallbacks2 {
+internal class PlayerMemory(context: Context) : ComponentCallbacks2 {
     val allocator = DefaultAllocator(true, C.DEFAULT_BUFFER_SEGMENT_SIZE)
-    private val activityManager = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+    private val network = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+    private var asked = 0L
+    private var metered = false
 
-    @Volatile var bytes = LEAST
-        private set
+    init { context.applicationContext.registerComponentCallbacks(this) }
 
-    val behind: Long get() = bytes / 3L
-    private var measured = 0L
-
-    init { context.applicationContext.registerComponentCallbacks(this); measure() }
-
-    fun measure() {
-        measured = SystemClock.elapsedRealtime()
-        val spare = ActivityManager.MemoryInfo().also { activityManager?.getMemoryInfo(it) }.let { it.availMem - it.threshold }
-        // What the film holds already is ours to use again.
-        bytes = share(Runtime.getRuntime().maxMemory(), spare, allocator.totalBytesAllocated.toLong())
+    /** Whether this is mobile data, or a hotspot of it. */
+    fun mobile(): Boolean {
+        val now = SystemClock.elapsedRealtime()
+        if (asked == 0L || now - asked > 3_000) { asked = now; metered = runCatching { network?.isActiveNetworkMetered }.getOrNull() == true }
+        return metered
     }
 
     override fun onTrimMemory(level: Int) {
-        // Stops growing where it is. Cutting it would throw away what the film is about to need, to be fetched again.
         @Suppress("DEPRECATION")
-        if (level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW || level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL) {
-            measured = SystemClock.elapsedRealtime()
-            bytes = minOf(bytes, maxOf(LEAST, allocator.totalBytesAllocated))
-        }
+        if (level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW || level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL) providerTrim()
     }
 
     override fun onConfigurationChanged(config: Configuration) = Unit
 
     @Deprecated("Deprecated in Java")
-    override fun onLowMemory() { bytes = LEAST }
+    override fun onLowMemory() = providerTrim()
 
-    /** Loads whenever there is room, as the desktop does, rather than in bursts with the connection idle between. */
-    fun loadControl(minMs: Int, maxMs: Int, startMs: Int, restartMs: Int, live: () -> Boolean, near: () -> Boolean): LoadControl =
+    fun loadControl(minMs: Int, maxMs: Int, startMs: Int, restartMs: Int, live: () -> Boolean, film: () -> Boolean): LoadControl =
         object : DefaultLoadControl(allocator, minMs, maxMs, startMs, restartMs, C.LENGTH_UNSET, false, LoadRate.KEEP_MILLIS.toInt(), true) {
             private var resting = false
 
-            override fun calculateTargetBufferBytes(selections: Array<out ExoTrackSelection?>): Int = bytes
+            override fun calculateTargetBufferBytes(selections: Array<out ExoTrackSelection?>): Int = ALONE
 
             override fun shouldStartPlayback(parameters: LoadControl.Parameters): Boolean =
                 // A file comes faster than it plays, so a second is enough to start on; more once it has run dry.
@@ -200,29 +175,21 @@ internal class FilmMemory(context: Context) : ComponentCallbacks2 {
 
             override fun shouldContinueLoading(parameters: LoadControl.Parameters): Boolean {
                 if (live()) return super.shouldContinueLoading(parameters)
-                if (SystemClock.elapsedRealtime() - measured > MEASURE_MILLIS) measure()
                 val held = allocator.totalBytesAllocated
                 val ahead = parameters.bufferedDurationUs
-                if (near()) {
-                    // Your own server is there whenever it is asked: a minute ahead, topped up when half is gone.
-                    if (ahead < NEAR_US / 2) resting = false else if (ahead >= NEAR_US) resting = true
-                    if (resting) return false
-                }
-                // Never starved by what is kept behind, whatever one heavy stretch weighs.
-                return if (ahead < 2_000_000) held < bytes + SLACK else ahead < AHEAD_US && held < bytes
+                // Never starved by a heavy stretch.
+                if (ahead < 2_000_000) return held < ALONE + SLACK
+                if (film()) return ahead < 12_000_000 && held < BESIDE
+                // A minute ahead, topped up when half is gone.
+                if (ahead < 30_000_000) resting = false else if (ahead >= 60_000_000) resting = true
+                return !resting && held < ALONE
             }
         }
 
     companion object {
-        const val LEAST = 64 * 1024 * 1024
-        private const val MOST = 512L * 1024 * 1024
-        private const val SLACK = 24 * 1024 * 1024
-        private const val AHEAD_US = 300_000_000L
-        private const val NEAR_US = 60_000_000L
-        private const val MEASURE_MILLIS = 5_000L
-
-        /** Two fifths of the memory nothing is using, but never more than the app itself is allowed with room to run. */
-        fun share(allowed: Long, spare: Long, held: Long): Int =
-            minOf(allowed * 65 / 100, held + spare.coerceAtLeast(0) * 2 / 5, MOST).coerceAtLeast(LEAST.toLong()).toInt()
+        /** Beside a film in Rust's memory: backend.rs QUEUES. */
+        private const val BESIDE = 48 * 1024 * 1024
+        const val ALONE = 96 * 1024 * 1024
+        private const val SLACK = 16 * 1024 * 1024
     }
 }

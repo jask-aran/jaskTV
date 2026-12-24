@@ -449,7 +449,7 @@ pub(crate) mod tests {
                         }
                         if line == "\r\n" { break; }
                     }
-                    if path.starts_with("/film") { let _ = tcp.write_all(b"HTTP/1.1 302 Found\r\nLocation: /real?t=1\r\nContent-Length: 0\r\n\r\n"); continue; }
+                    if path.starts_with("/film") || path.starts_with("/api/direct") { let _ = tcp.write_all(format!("HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{port}/real?t=1\r\nContent-Length: 0\r\n\r\n").as_bytes()); continue; }
                     if !mine {
                         let mut s = slot.lock().unwrap();
                         if s.is_some_and(|t| t.elapsed() >= lag) { *s = None; mine = true; }

@@ -31,7 +31,87 @@ pub struct Reading {
     pub ram_bytes: Option<i64>,
     /// The most of them there will be.
     pub ram_limit: i64,
+    /// Seconds of the film in memory past `read_to` (film.rs).
+    pub ahead: f64,
+    pub place: Place,
 }
+
+/// Where the file being played is.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub enum Place {
+    #[default]
+    Internet,
+    /// On this device: always there, all of it.
+    Here,
+    /// The user's own server, on the home network, or reached over the internet from elsewhere.
+    Home,
+    Away,
+}
+
+impl Place {
+    pub fn own(self) -> bool { self != Place::Internet }
+    pub fn label(self) -> &'static str {
+        match self {
+            Place::Internet => "Internet",
+            Place::Here => "On this device",
+            Place::Home => "Your media server · home network",
+            Place::Away => "Your media server · over the internet",
+        }
+    }
+}
+
+/// The media key of a server address ("…/api/direct?k=movie%7C…"), as it is written there.
+pub fn media_key(url: &str) -> Option<&str> { url.split_once("k=").map(|(_, key)| key.split('&').next().unwrap_or("")) }
+
+/// The address to play: where core's `/api/direct` leads, kept as it is when that says to play from it, and where the
+/// file is. The real address matters: its ending says whether it is a playlist of pieces. Asking takes no connection
+/// to the provider for longer than core needs to follow its redirect.
+pub fn resolve(url: &str) -> (String, Place) {
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    let agent = AGENT.get_or_init(|| ureq::Agent::config_builder().max_redirects(0).http_status_as_error(false)
+        .timeout_global(Some(Duration::from_secs(if cfg!(target_os = "android") { 5 } else { 10 }))).build().into());
+    // Anything else is the file already, and asking for it would take the provider's one connection.
+    if !url.contains("/api/direct?") { return (url.to_string(), Place::Internet); }
+    let Ok(r) = agent.get(&format!("{url}&resolve=1")).call() else { return (url.to_string(), Place::Internet) };
+    let header = |name: &str| r.headers().get(name).and_then(|v| v.to_str().ok()).map(str::trim);
+    if r.status().is_redirection() {
+        let to = normalize_redirect(url, header("location"));
+        let here = to.strip_prefix(crate::net::base().as_str()).is_some_and(|rest| rest.starts_with("/media/"));
+        return (to, if here { Place::Here } else { Place::Internet });
+    }
+    (url.to_string(), match header("x-place") { Some("home") => Place::Home, Some("away") => Place::Away, _ => Place::Internet })
+}
+
+/// `Location` acceptance for `resolve`: absolute http/https/rtsp kept (what the engines speak), root-relative resolved
+/// against the server base, anything else (empty, other schemes) rejected in favour of the original address.
+fn normalize_redirect(original: &str, location: Option<&str>) -> String {
+    let Some(loc) = location.filter(|l| !l.is_empty()) else { return original.to_string() };
+    if loc.starts_with("http://") || loc.starts_with("https://") || loc.starts_with("rtsp://") {
+        loc.to_string()
+    } else if loc.starts_with('/') {
+        format!("{}{loc}", crate::net::base())
+    } else {
+        original.to_string()
+    }
+}
+
+/// Of the memory the user gives a film, what the player's own queues of read packets take: the rest is film.rs's.
+pub const QUEUES: u64 = 48 << 20;
+
+/// The film to read `url` through, when it is one: not live, not a playlist of pieces, not a file on this device.
+/// `prefs` says how much memory it gets.
+pub fn film(url: &str, resolved: &str, place: Place, memory_mb: u32, delay: Duration) -> Option<crate::film::Film> {
+    let key = media_key(url).filter(|k| !k.starts_with("live%7C"))?;
+    let path = resolved.split(['?', '#']).next().unwrap_or("").to_ascii_lowercase();
+    if place == Place::Here || !resolved.starts_with("http") || path.ends_with(".m3u8") || path.ends_with(".mpd") { return None; }
+    let film = crate::film::Film::open(key, resolved, (u64::from(memory_mb) << 20).saturating_sub(QUEUES), delay);
+    // Your own server is there whenever it is asked, so a minute of it is plenty.
+    if place.own() { film.set_ahead(60.0); }
+    Some(film)
+}
+
+/// Whether `url` can begin from what was kept of it, so where it is needn't be found out first.
+pub fn kept(url: &str) -> bool { media_key(url).is_some_and(|k| !k.starts_with("own%3A") && crate::film::kept(k)) }
 
 /// A track in the file, for the track pickers. `kind` is 0 video, 1 audio, 2 subtitles; `index` is what
 /// `select_audio` and `select_subtitle` take.
@@ -137,5 +217,29 @@ pub fn open(url: String, start: f64, waker: Option<Waker>, prefs: crate::prefs::
         // Media3 ExoPlayer is the sole Android decoder. The Kotlin host is always packaged;
         // host-build failures are reported through the Exo snapshot and fail the item there.
         return Box::new(crate::exo::Exo::open_after(url, start, waker, prefs, delay));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redirect_location_normalization() {
+        let orig = "http://127.0.0.1:7000/api/direct?k=live%7C1";
+        // Absolute provider URLs keep their extension (the whole point for HLS/DASH).
+        assert_eq!(normalize_redirect(orig, Some("https://cdn.example/x.m3u8")),
+            "https://cdn.example/x.m3u8");
+        assert_eq!(normalize_redirect(orig, Some("http://cdn.example/x.mpd")),
+            "http://cdn.example/x.mpd");
+        assert_eq!(normalize_redirect(orig, Some("rtsp://cam/live")), "rtsp://cam/live");
+        // Root-relative goes against the server base (own: files).
+        let rel = normalize_redirect(orig, Some("/media/7/file.mkv"));
+        assert!(rel.ends_with("/media/7/file.mkv") && rel != orig);
+        // Missing/empty/other-scheme Locations keep the original URL.
+        assert_eq!(normalize_redirect(orig, None), orig);
+        assert_eq!(normalize_redirect(orig, Some("")), orig);
+        assert_eq!(normalize_redirect(orig, Some("ftp://x/y")), orig);
+        assert_eq!(normalize_redirect(orig, Some("relative/path")), orig);
     }
 }

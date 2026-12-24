@@ -8966,9 +8966,9 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
             let Some(p) = &s.play else { return };
             if p.duration <= 0.0 { return; }
             let dur = p.duration;
-            // End of the precached region in media seconds: RAM read-ahead plus the disk runway.
+            // End of the region at hand, in media seconds: what is in memory plus the disk runway, or all of a file here.
             #[cfg(engine)]
-            let precached_end = p.stream.last.read_to + p.stream.last.disk_ahead;
+            let precached_end = if p.stream.last.place == crate::backend::Place::Here { dur } else { p.stream.last.read_to + p.stream.last.ahead + p.stream.last.disk_ahead };
             #[cfg(not(engine))]
             let precached_end = 0.0;
             let shown_t = p.time();
@@ -8992,13 +8992,23 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
             // draws behind the RAM segment it contains.
             #[cfg(engine)]
             let loaded = if dur > 0.0 && p.stream.last.read_to > 0.0 {
-                (p.stream.last.read_to / dur) as f32
+                ((p.stream.last.read_to + p.stream.last.ahead) / dur) as f32
             } else {
                 0.0
             };
+            // A file on this device, or on the user's own server, is all there: the whole track says so, white for
+            // here and blue for the server, with what is in memory lighter on top.
+            #[cfg(engine)]
+            let whole = match p.stream.last.place {
+                crate::backend::Place::Internet => None,
+                crate::backend::Place::Here => Some(white(0.4)),
+                crate::backend::Place::Home | crate::backend::Place::Away => Some(c(0x7FB3FF).alpha(0.5)),
+            };
+            #[cfg(not(engine))]
+            let whole: Option<Color> = None;
             #[cfg(engine)]
             let loaded_disk = if dur > 0.0 && p.stream.last.disk_ahead > 0.0 {
-                (((p.stream.last.read_to + p.stream.last.disk_ahead) / dur) as f32).max(loaded)
+                (((p.stream.last.read_to + p.stream.last.ahead + p.stream.last.disk_ahead) / dur) as f32).max(loaded)
             } else {
                 loaded
             };
@@ -9007,7 +9017,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
             el().w(seek_w)
                 .h(4.0)
                 .radius(2.0)
-                .fill(white(0.2))
+                .fill(whole.unwrap_or(white(0.2)))
                 .child(
                     el().pin(Some(0.0), Some(0.0), None, Some(0.0))
                         .w(seek_w * loaded_disk.clamp(0.0, 1.0))
@@ -10197,7 +10207,7 @@ fn stats_panel(
     let phone_left_w = phone_layout.as_ref().map_or(280.0, |l| l.left_w);
     let phone_facts_cols = phone_layout.as_ref().map_or(1, |l| l.facts_cols);
     let phone_wide = phone_layout.as_ref().is_some_and(|l| l.wide);
-    let ahead = (st.last.read_to - t).max(0.0);
+    let ahead = (st.last.read_to + st.last.ahead - t).max(0.0);
     let (health, color) = if p.loading() {
         ("Buffering", c(0xFFB74D))
     } else if st.recent_drops > 5 {
@@ -10295,7 +10305,7 @@ fn stats_panel(
     // Overlay engines (ExoPlayer) have no Rune disk cache — their Reading leaves
     // disk_ahead/cache at zero — so the disk-ahead row, the cache row and the disk
     // graph below would only show dead zeros there. mpv/FFmpeg keep all three.
-    let show_disk = !v.overlay();
+    let show_disk = !v.overlay() && st.last.cache_size > 0;
     let down_label = if st.last.network_bytes.is_some() {
         "Download"
     } else {
@@ -10373,17 +10383,14 @@ fn stats_panel(
                 if on_tv() { 11.0 } else if phone { 11.5 } else { 13.0 }, 600.0, Color::WHITE,
             ).wrap())
             .child(label(
-                if st.last.cache_size > 0 {
-                    format!("Disk cache  {:.2} GiB · file {:.2} GiB",
-                        st.last.cached_bytes as f64 / (1u64 << 30) as f64,
-                        st.last.cache_size as f64 / (1u64 << 30) as f64)
-                } else {
-                    "No disk cache".into()
-                },
+                format!("Disk cache  {:.2} GiB · file {:.2} GiB",
+                    st.last.cached_bytes as f64 / (1u64 << 30) as f64,
+                    st.last.cache_size as f64 / (1u64 << 30) as f64),
                 if on_tv() { 10.0 } else if phone { 11.0 } else { 12.0 }, 500.0, white(0.55),
             ).wrap());
     }
     let mut rows = v.facts(st.last.fps);
+    rows.push(("Playing from", st.last.place.label().to_string()));
     if st.last.shown > 0 {
         rows.push((
             "Dropped frames",
@@ -10656,6 +10663,8 @@ fn settings_page(s: &State, w: f32) -> El {
     };
     #[cfg(not(target_os = "android"))]
     let android_engine = "";
+    #[cfg(engine)]
+    let on_phone = cfg!(target_os = "android") && !on_tv();
     let engine = if cfg!(windows) {
         "FFmpeg 8.1, decoding on the GPU (D3D11), straight from the file"
     } else if cfg!(target_os = "android") {
@@ -10740,7 +10749,9 @@ fn settings_page(s: &State, w: f32) -> El {
             setting("TMDB matching", matching.as_deref(), button("refresh-matching", "Refresh", |s, _| s.load_matching())),
             setting("Core", Some(&net::base()), button("open-dashboard", "Open dashboard", |_, tx| { let _ = tx.open_url(&net::url("/")); })),
         ]))
-        .child(section("Playback", vec![
+        .child(section("Playback", {
+            #[allow(unused_mut)]
+            let mut rows = vec![
             setting("Preferred source resolution", Some("Match display chooses the best available version at or below your screen resolution"),
                 segmented("source-height", &["Display", "Highest", "720p", "1080p", "1440p", "4K"],
                     [0, 1, 720, 1080, 1440, 2160].iter().position(|h| *h == p.source_height).unwrap_or(0),
@@ -10759,13 +10770,45 @@ fn settings_page(s: &State, w: f32) -> El {
             setting("Subtitles", None,
                 segmented("subtitles", &["Off", "English", "When the audio isn't English"], p.subtitles as usize,
                     |s, i, tx| s.set_prefs(|p| p.subtitles = i as u8, tx))),
+            #[cfg(engine)]
+            setting(if on_phone { "Memory for films on Wi-Fi" } else { "Memory for films" },
+                Some("How much of a film is kept in memory, ahead and behind, so skipping is instant. From the next film you play"),
+                memory_choice(p, false)),
+            #[cfg(windows)]
+            setting("Disk cache", Some("Also copies what you stream to disk, up to 4 GB a film. Where you stopped is kept either way, so resuming is instant"),
+                toggle("disk-cache", p.disk_cache, |s, tx| s.set_prefs(|p| p.disk_cache = !p.disk_cache, tx))),
             setting("Player", Some(engine), el()),
             setting("Keys", Some("Space or K play and pause · ← → 10 s · ↑ ↓ volume · M mute · F full screen · Esc back"), el()),
-        ]))
+            ];
+            #[cfg(target_os = "android")]
+            if on_phone {
+                let at = rows.len() - 2;
+                rows.insert(at, setting("Memory for films on mobile data", Some("Less is downloaded ahead, so stopping early wastes less data"), memory_choice(p, true)));
+            }
+            rows
+        }))
         .child(section("Parental controls", parental_rows(s)))
         .child(section("About", vec![
             setting("jaskTV for Windows and the web", Some(concat!("Version ", env!("CARGO_PKG_VERSION"), " · built with Rune")), el()),
         ]))
+}
+
+/// How much memory a film may take, from this device's sizes.
+#[cfg(engine)]
+fn memory_choice(p: &crate::prefs::Prefs, mobile: bool) -> El {
+    const NAMES: [(u32, &str); 13] = [(64, "64 MB"), (96, "96 MB"), (100, "100 MB"), (128, "128 MB"), (150, "150 MB"), (200, "200 MB"),
+        (256, "256 MB"), (300, "300 MB"), (384, "384 MB"), (448, "448 MB"), (512, "512 MB"), (768, "768 MB"), (1024, "1 GB")];
+    static WIFI: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
+    static MOBILE: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
+    let (sizes, _) = crate::prefs::memory_options(mobile);
+    let names = if mobile { &MOBILE } else { &WIFI }
+        .get_or_init(|| sizes.iter().map(|mb| NAMES.iter().find(|n| n.0 == *mb).map_or("2 GB", |n| n.1)).collect());
+    let on = sizes.iter().position(|mb| *mb == p.film_memory(mobile)).unwrap_or(0);
+    if mobile {
+        segmented("memory-mobile", names, on, |s, i, tx| s.set_prefs(|p| p.memory_mobile = crate::prefs::memory_options(true).0[i], tx))
+    } else {
+        segmented("memory", names, on, |s, i, tx| s.set_prefs(|p| p.memory = crate::prefs::memory_options(false).0[i], tx))
+    }
 }
 
 fn jellyfin_rows(s: &State) -> Vec<El> {

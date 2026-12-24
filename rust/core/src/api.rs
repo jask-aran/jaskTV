@@ -2940,13 +2940,10 @@ impl Api {
         if let Some(id) = key.strip_prefix("own:") {
             if id.starts_with("jf-") {
                 if resolve_only {
-                    let _ = request.respond(tiny_http::Response::empty(
-                        if self.jellyfin.contains(core, id) {
-                            204
-                        } else {
-                            404
-                        },
-                    ));
+                    let _ = request.respond(match self.jellyfin.base(core, id) {
+                        Some(base) => play_from_here(&base),
+                        None => tiny_http::Response::empty(404),
+                    });
                 } else {
                     self.jellyfin.serve(core, request, id);
                 }
@@ -2963,7 +2960,8 @@ impl Api {
                 if resolve_only {
                     // The client can open this URL directly. Avoid starting the remote
                     // response body just to discover that there is no redirect.
-                    let _ = request.respond(tiny_http::Response::empty(204));
+                    let base = self.remote_media.base().unwrap_or_default();
+                    let _ = request.respond(play_from_here(&base));
                 } else {
                     self.remote_media.serve(core, request, id);
                 }
@@ -4179,6 +4177,25 @@ impl Api {
         });
         info.map(|v| Self::episodes_from_info(ix, login, series, positions, &v))
             .unwrap_or_default()
+    }
+}
+
+/// "Play it from this address": the file is on the user's own server at `base`, at home or somewhere else.
+fn play_from_here(base: &str) -> tiny_http::Response<std::io::Empty> {
+    let place = if at_home(base) { "home" } else { "away" };
+    tiny_http::Response::empty(204).with_header(tiny_http::Header::from_bytes(&b"X-Place"[..], place.as_bytes()).unwrap())
+}
+
+/// Whether an address is on the home network, so playing from it needs no internet. A Tailscale address (100.64/10)
+/// may be next door too, but it can't be told from here.
+fn at_home(base: &str) -> bool {
+    let host = base.split("://").last().unwrap_or("").split('/').next().unwrap_or("");
+    let host = match host.strip_prefix('[') { Some(v6) => v6.split(']').next().unwrap_or(""), None => host.rsplit_once(':').map_or(host, |(h, _)| h) };
+    match host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(ip)) => ip.is_private() || ip.is_loopback() || ip.is_link_local(),
+        Ok(std::net::IpAddr::V6(ip)) => ip.is_loopback() || matches!(ip.segments()[0] & 0xfe00, 0xfc00) || ip.segments()[0] & 0xffc0 == 0xfe80,
+        // A bare name or .local is one only the home network knows.
+        Err(_) => !host.is_empty() && (!host.contains('.') || host.ends_with(".local") || host.ends_with(".lan") || host.ends_with(".home")),
     }
 }
 
@@ -6418,6 +6435,12 @@ mod home_no_wait_tests {
 #[cfg(test)]
 mod position_tests {
     use super::*;
+
+    #[test]
+    fn a_home_address_is_known() {
+        for home in ["http://192.168.20.5:8096", "http://10.0.0.2/jf", "http://nas:8096", "https://nas.local", "http://[fd00::1]:80", "http://127.0.0.1:7000"] { assert!(at_home(home), "{home}"); }
+        for away in ["https://tv.example.com", "http://100.80.1.2:7000", "http://8.8.8.8", "http://[2001:db8::1]:80", ""] { assert!(!at_home(away), "{away}"); }
+    }
 
     #[test]
     fn your_own_file_is_continued_after_half_a_minute() {

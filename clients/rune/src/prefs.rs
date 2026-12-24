@@ -50,6 +50,12 @@ pub struct Prefs {
     pub match_frame_rate: bool,
     /// Player aspect: false = fit content (the whole picture, letterboxed), true = fill (cropped to the screen).
     pub fill: bool,
+    /// Memory for the film being played, in MB; 0 is this device's usual (`film_memory`). On a phone, `memory_mobile`
+    /// is for mobile data.
+    pub memory: u32,
+    pub memory_mobile: u32,
+    /// Desktop: also copy what is streamed to disk, up to 4 GB a film.
+    pub disk_cache: bool,
     /// Player volume as a gain (1.0 = 100%; the slider/boost range is 0..2).
     pub volume: f32,
     /// Last API keys entered on this device, kept so they can be transferred to a connected
@@ -76,6 +82,15 @@ pub struct Prefs {
     /// Empty address: the embedded core (or JASKTV_SERVER) as before.
     pub server_base: String,
     pub server_secret: String,
+}
+
+/// The sizes Settings offers for a film's memory (MB), and the usual one. Less on mobile data, so stopping early
+/// hasn't paid for minutes never watched.
+pub fn memory_options(mobile: bool) -> (&'static [u32], u32) {
+    if !cfg!(target_os = "android") { (&[128, 256, 448, 768, 1024, 2048], 448) }
+    else if crate::ui::tv_layout() { (&[100, 150, 200, 300], 150) }
+    else if mobile { (&[64, 96, 128, 256], 96) }
+    else { (&[128, 256, 384, 512, 768], 256) }
 }
 
 /// A hash of a PIN, so the settings file doesn't hold it as written. The same hash the Compose app
@@ -292,6 +307,13 @@ impl Prefs {
         self.audio_language = self.audio_language.min(2);
         self.subtitles = self.subtitles.min(2);
         self.volume = if self.volume.is_finite() { self.volume.clamp(0.0, 2.0) } else { 1.0 };
+    }
+
+    /// The memory a film may take here, in MB: the choice made, or what suits the device.
+    pub fn film_memory(&self, mobile: bool) -> u32 {
+        let (options, usual) = memory_options(mobile);
+        let chosen = if mobile { self.memory_mobile } else { self.memory };
+        if options.contains(&chosen) { chosen } else { usual }
     }
 
     /// Card focus growth percentage. An explicit choice wins on every platform; until then
@@ -514,7 +536,7 @@ fn temp_path(dir: &Path) -> PathBuf {
 }
 
 impl Default for Prefs {
-    fn default() -> Self { Prefs { size: 0, glass: 1, background: 0, background_chosen: false, reduce_motion: false, show_card_titles: None, card_grow: None, nav_sounds: true, rotate_carousels: false, autoplay: true, audio_language: 0, source_height: 0, subtitles: 0, match_frame_rate: true, fill: false, volume: 1.0, tmdb_key: String::new(), omdb_key: String::new(), genre_match_all: false, anime_default: true, nsfw_default: false, continue_pair: false, pin: String::new(), hidden: Vec::new(), hidden_unlocked: false, welcomed: false, server_base: String::new(), server_secret: String::new() } }
+    fn default() -> Self { Prefs { size: 0, glass: 1, background: 0, background_chosen: false, reduce_motion: false, show_card_titles: None, card_grow: None, nav_sounds: true, rotate_carousels: false, autoplay: true, audio_language: 0, source_height: 0, subtitles: 0, match_frame_rate: true, fill: false, memory: 0, memory_mobile: 0, disk_cache: false, volume: 1.0, tmdb_key: String::new(), omdb_key: String::new(), genre_match_all: false, anime_default: true, nsfw_default: false, continue_pair: false, pin: String::new(), hidden: Vec::new(), hidden_unlocked: false, welcomed: false, server_base: String::new(), server_secret: String::new() } }
 }
 
 #[cfg(test)]

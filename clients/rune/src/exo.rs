@@ -34,7 +34,7 @@ use std::time::{Duration, Instant};
 
 use rune::{NativeSurface, Waker};
 
-use crate::backend::{Backend, Reading, Track};
+use crate::backend::{self, Backend, Place, Reading, Track};
 
 /// User-Agent sent for every exo load (the Rune backend carries no per-source UA today, and
 /// the server's /api/direct redirect target accepts the default).
@@ -59,6 +59,8 @@ pub(crate) fn pause_now() {
     if generation != 0 {
         STOPPED_GEN.store(generation, Ordering::Release);
         crate::android::exo_set_playing(generation, false);
+        // It may be ended from here on, so keep what it has of the film now.
+        std::thread::spawn(crate::film::keep_all);
     }
 }
 
@@ -261,43 +263,6 @@ fn parse_tracks(text: &str) -> Vec<TrackRow> {
     out
 }
 
-/// The URL the exo host should load: the `/api/direct` redirect target when core answers one
-/// (mirrors windows video.rs `resolve`), else the original URL. This matters because
-/// ExoPlayer's DefaultMediaSourceFactory infers HLS/DASH from the URI extension *before* any
-/// HTTP: the extensionless `/api/direct?k=…` URL would misroute a `.m3u8`/`.mpd` provider
-/// response (core 302s to it) to ProgressiveMediaSource and fail, while the resolved provider
-/// URL carries its real extension. The probe appends `&resolve=1` exactly like video.rs:
-/// core answers 204 ("open it directly") for own: keys — harmless, the original URL is kept —
-/// and still 302s provider/live keys, following their redirect once server-side (cached 5 min),
-/// so the client never opens a second provider connection. Any error/timeout/non-redirect
-/// keeps the original URL (ExoPlayer then follows redirects at load time as before).
-fn resolve_redirect(url: &str) -> String {
-    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
-    // 5 s probe budget (video.rs uses 10 s): the open thread's 20 s timeout already counts
-    // this probe, and core caches its own redirect follow, so repeat probes are fast.
-    let agent = AGENT.get_or_init(|| ureq::Agent::config_builder().max_redirects(0).http_status_as_error(false)
-        .timeout_global(Some(Duration::from_secs(5))).build().into());
-    let probe = if url.contains("/api/direct?") { format!("{url}&resolve=1") } else { url.to_string() };
-    match agent.get(&probe).call() {
-        Ok(r) if r.status().is_redirection() => normalize_redirect(url, r.headers().get("location").and_then(|l| l.to_str().ok())),
-        _ => url.to_string(),
-    }
-}
-
-/// `Location` acceptance for `resolve_redirect`: absolute http/https/rtsp kept (what OkHttp
-/// speaks), root-relative resolved against the server base, anything else (empty, other
-/// schemes) rejected in favour of the original URL.
-fn normalize_redirect(original: &str, location: Option<&str>) -> String {
-    let Some(loc) = location.map(str::trim).filter(|l| !l.is_empty()) else { return original.to_string() };
-    if loc.starts_with("http://") || loc.starts_with("https://") || loc.starts_with("rtsp://") {
-        loc.to_string()
-    } else if loc.starts_with('/') {
-        format!("{}{loc}", crate::net::base())
-    } else {
-        original.to_string()
-    }
-}
-
 /// Whether `url` (a server `/api/direct?k=<media key>` URL) is a live stream. The backend
 /// carries no is-live flag (mpv detects it from the stream), so exo reads the media key's
 /// prefix back off the URL the callers already built (`live|` percent-encoded).
@@ -337,6 +302,9 @@ pub struct Exo {
     pending_seek: Mutex<Option<(i64, Instant)>>,
     /// Since when it has been waiting for more of the file, with a picture already up.
     waiting_since: Mutex<Option<Instant>>,
+    /// The film in memory, and where it is from, once the open thread knows.
+    film: Arc<Mutex<(Option<Arc<crate::film::Film>>, Place)>>,
+    memory: (u32, u32),
 }
 
 impl Exo {
@@ -360,7 +328,10 @@ impl Exo {
             checkpoint_bits: AtomicU64::new(start.to_bits()),
             pending_seek: Mutex::new(None),
             waiting_since: Mutex::new(None),
+            film: Arc::default(),
+            memory: (prefs.film_memory(false), prefs.film_memory(true)),
         };
+        let (film, memory) = (me.film.clone(), me.memory);
         let (early, closed, want) = (me.early.clone(), me.closed.clone(), me.want_playing.clone());
         let (volume, matching, begin_at) = (me.volume.clone(), me.matching.clone(), me.begin_at.clone());
         let audio_lang: &'static str = if prefs.audio_language == 1 { "en" } else { "" };
@@ -369,13 +340,17 @@ impl Exo {
         std::thread::Builder::new().name("exo-open".into()).spawn(move || {
             std::thread::sleep(delay);
             if closed.load(Ordering::Acquire) { return; }
-            // Resolve /api/direct's redirect first (see resolve_redirect): HLS/DASH type
-            // inference needs the provider URL's extension. is_live keys off the original.
-            let resolved = resolve_redirect(&url);
+            // Find the real address first: HLS and DASH are told by its ending. is_live keys off the original. What was
+            // kept of a film is enough to start on without, and leads to the rest by itself.
+            let (resolved, place) = if backend::kept(&url) { (url.clone(), Place::Internet) } else { backend::resolve(&url) };
             // The probe can take seconds: re-check closed/drop before opening anything, so a
             // user who already backed out never gets resurrected audio/overlay. (The Kotlin
             // tombstone covers the remaining race where close posts first anyway.)
             if closed.load(Ordering::Acquire) { return; }
+            let opening = backend::film(&url, &resolved, place, memory.0, Duration::ZERO).map(Arc::new);
+            if let Some(opening) = &opening { crate::android::play_film(&resolved, opening, memory); }
+            *film.lock().unwrap() = (opening, place);
+            if closed.load(Ordering::Acquire) { film.lock().unwrap().0 = None; crate::android::drop_films(); return; }
             let opened = crate::android::exo_open(
                 generation, &resolved, USER_AGENT, (start.max(0.0) * 1000.0) as i64,
                 url_is_live(&url), audio_lang, subs_mode, "", fill,
@@ -482,6 +457,8 @@ impl Drop for Exo {
         self.closed.store(true, Ordering::Release);
         // Generation-fenced in the host: a newer open that already landed wins over this close.
         crate::android::exo_close(self.generation);
+        self.film.lock().unwrap().0 = None;
+        crate::android::drop_films();
     }
 }
 
@@ -738,7 +715,11 @@ impl Backend for Exo {
     fn reading(&self) -> Option<Reading> {
         let s = self.snap();
         if !s.live { return None; }
+        let (film, place) = { let f = self.film.lock().unwrap(); (f.0.as_ref().map(|f| f.stats()), f.1) };
         Some(Reading {
+            network_bytes: film.map(|f| f.network as i64),
+            ahead: film.map_or(0.0, |f| f.ahead),
+            place,
             bytes: s.bytes_loaded,
             read_to: s.buf_ms.max(0) as f64 / 1000.0,
             // Declared rate first (stable; what Stream info shows via facts' fps argument):
@@ -746,8 +727,8 @@ impl Backend for Exo {
             fps: reading_fps(s.declared_fps_milli, s.fps_milli),
             shown: s.rendered.max(0) as u64,
             dropped: s.dropped.max(0) as u64,
-            ram_bytes: (s.ram_limit > 0).then_some(s.ram),
-            ram_limit: s.ram_limit,
+            ram_bytes: (s.ram_limit > 0).then_some(s.ram + film.map_or(0, |f| f.held as i64)),
+            ram_limit: film.map_or(s.ram_limit, |f| (f.limit + backend::QUEUES) as i64),
             ..Default::default()
         })
     }
@@ -775,7 +756,7 @@ impl Backend for Exo {
 
 #[cfg(test)]
 mod tests {
-    use super::{RateStep, Snapshot, rate_step, audio_only_loaded, clamp_seek, normalize_redirect, parse_tracks, pretty_codec, reading_fps, seek_resolved, url_is_live};
+    use super::{RateStep, Snapshot, rate_step, audio_only_loaded, clamp_seek, parse_tracks, pretty_codec, reading_fps, seek_resolved, url_is_live};
 
     #[test]
     fn the_rate_is_found_before_anything_shows() {
@@ -867,25 +848,6 @@ mod tests {
         assert!(!seek_resolved(60_000, 12_000, false));
         // Expiry resolves regardless: a refused seek must not freeze the checkpoint forever.
         assert!(seek_resolved(60_000, 12_000, true));
-    }
-
-    #[test]
-    fn redirect_location_normalization() {
-        let orig = "http://127.0.0.1:7000/api/direct?k=live%7C1";
-        // Absolute provider URLs keep their extension (the whole point for HLS/DASH).
-        assert_eq!(normalize_redirect(orig, Some("https://cdn.example/x.m3u8")),
-            "https://cdn.example/x.m3u8");
-        assert_eq!(normalize_redirect(orig, Some("http://cdn.example/x.mpd")),
-            "http://cdn.example/x.mpd");
-        assert_eq!(normalize_redirect(orig, Some("rtsp://cam/live")), "rtsp://cam/live");
-        // Root-relative goes against the server base (own: files).
-        let rel = normalize_redirect(orig, Some("/media/7/file.mkv"));
-        assert!(rel.ends_with("/media/7/file.mkv") && rel != orig);
-        // Missing/empty/other-scheme Locations keep the original URL.
-        assert_eq!(normalize_redirect(orig, None), orig);
-        assert_eq!(normalize_redirect(orig, Some("")), orig);
-        assert_eq!(normalize_redirect(orig, Some("ftp://x/y")), orig);
-        assert_eq!(normalize_redirect(orig, Some("relative/path")), orig);
     }
 
     #[test]

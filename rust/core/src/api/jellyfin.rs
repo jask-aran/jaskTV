@@ -770,6 +770,11 @@ impl Jellyfin {
         p
     }
 
+    /// Where the server that has this item is; `None` when none has.
+    pub(super) fn base(&self, core: &Core, id: &str) -> Option<String> {
+        self.contains(core, id).then(|| item_connection(core, id).map(|(c, _)| c.base)).flatten()
+    }
+
     /// Relay range requests without placing the Jellyfin token in player URLs.
     pub(super) fn serve(&self, core: &Core, request: tiny_http::Request, id: &str) {
         let Some((c, item)) = item_connection(core, id) else {

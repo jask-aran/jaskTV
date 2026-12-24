@@ -14,6 +14,8 @@ mod video;
 mod disk_cache;
 #[cfg(not(target_arch = "wasm32"))]
 mod remote;
+#[cfg(not(target_arch = "wasm32"))]
+mod film;
 #[cfg(engine)]
 mod backend;
 #[cfg(target_os = "android")]
@@ -8586,7 +8588,15 @@ pub fn start() {
             if focused && s.play.is_none() { s.stir(tx); }
         })
         // A volume change still inside poll's coalescing window must not die with the process.
-        .on_quit(|s: &mut State, _tx: &mut Tx| s.flush_volume());
+        .on_quit(|s: &mut State, _tx: &mut Tx| {
+            s.flush_volume();
+            // The film being played too, or it couldn't start again at once.
+            #[cfg(engine)]
+            {
+                if let Some(v) = s.play.as_ref().and_then(|p| p.video.as_ref()) { let _ = v.reading(); }
+                film::keep_all();
+            }
+        });
     // Astra P0 sequence trace (`trace.rs`): hooks registered only when `JASKTV_TRACE=1` /
     // `debug.jasktv.trace=1`, so the disabled path costs one `OnceLock` load and no clocks.
     let app = if crate::trace::enabled() {

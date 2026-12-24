@@ -593,14 +593,26 @@ pub extern "system" fn Java_app_jasktv_rune_JaskActivityKt_nativeDisplayLines(_e
     DISPLAY_LINES.store(lines.max(0) as u32, std::sync::atomic::Ordering::Relaxed);
 }
 
-// The provider connection (remote.rs) for ExoPlayer: Provider.kt reads films through these.
+// The film in memory (film.rs) for ExoPlayer: Provider.kt reads it through these.
 
-struct Film { closed: std::sync::atomic::AtomicBool, remote: Mutex<crate::remote::Remote> }
+/// The films being played, by the number Provider.kt knows them by: normally one.
+struct Played { id: i64, url: String, film: std::sync::Weak<crate::film::Film>, memory: (u32, u32), mobile: bool }
 
-static FILMS: Mutex<Vec<(i64, std::sync::Arc<Film>)>> = Mutex::new(Vec::new());
+static FILMS: Mutex<Vec<Played>> = Mutex::new(Vec::new());
 
-fn film(id: i64) -> Option<std::sync::Arc<Film>> {
-    FILMS.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(i, _)| *i == id).map(|(_, f)| f.clone())
+/// Has ExoPlayer read `url` through `film`, with `memory` MB of it on Wi-Fi and on mobile data.
+pub(crate) fn play_film(url: &str, film: &std::sync::Arc<crate::film::Film>, memory: (u32, u32)) {
+    static NEXT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(1);
+    let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut films = FILMS.lock().unwrap_or_else(|e| e.into_inner());
+    films.push(Played { id, url: url.to_string(), film: std::sync::Arc::downgrade(film), memory, mobile: false });
+}
+
+/// Forgets those no longer played.
+pub(crate) fn drop_films() { FILMS.lock().unwrap_or_else(|e| e.into_inner()).retain(|f| f.film.strong_count() > 0); }
+
+fn film(id: i64) -> Option<std::sync::Arc<crate::film::Film>> {
+    FILMS.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|f| f.id == id).and_then(|f| f.film.upgrade())
 }
 
 /// What `Provider.kt` gets below 0: the end, an address that must be played some other way, a lost connection, and
@@ -613,10 +625,9 @@ fn failure(why: crate::remote::Fail) -> i64 {
     }
 }
 
-/// 0 when the address isn't one it can read.
+/// The number of the film at an address, or 0 when it is to be read some other way.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_app_jasktv_rune_ProviderKt_providerOpen(env: Env, _class: *mut c_void, url: Obj) -> i64 {
-    static NEXT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(1);
     // SAFETY: Java calls this with its own environment and a live string.
     let url = unsafe {
         let j = Jni(env);
@@ -628,20 +639,16 @@ pub extern "system" fn Java_app_jasktv_rune_ProviderKt_providerOpen(env: Env, _c
         release(env, url, p);
         s
     };
-    let Some(remote) = url.and_then(|u| crate::remote::Remote::new(&u, crate::remote::USER_AGENT)) else { return 0 };
-    let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let film = std::sync::Arc::new(Film { closed: Default::default(), remote: Mutex::new(remote) });
-    FILMS.lock().unwrap_or_else(|e| e.into_inner()).push((id, film));
-    id
+    let films = FILMS.lock().unwrap_or_else(|e| e.into_inner());
+    url.and_then(|url| films.iter().rev().find(|f| f.url == url)).map_or(0, |f| f.id)
 }
 
-/// The film's size, asking for `at` onwards to learn it; 0 while it isn't known, below 0 a `failure`.
+/// The film's size; 0 while it isn't known, below 0 a `failure`.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_app_jasktv_rune_ProviderKt_providerHead(_env: Env, _class: *mut c_void, id: i64, at: i64) -> i64 {
+pub extern "system" fn Java_app_jasktv_rune_ProviderKt_providerHead(_env: Env, _class: *mut c_void, id: i64) -> i64 {
     let Some(film) = film(id) else { return -3 };
-    let mut remote = film.remote.lock().unwrap_or_else(|e| e.into_inner());
-    match remote.head(at.max(0) as u64) {
-        Ok(_) => remote.size().map_or(0, |size| size as i64),
+    match film.head() {
+        Ok(_) => film.size().map_or(0, |size| size as i64),
         Err(why) => failure(why),
     }
 }
@@ -659,29 +666,41 @@ pub extern "system" fn Java_app_jasktv_rune_ProviderKt_providerRead(env: Env, _c
         if p.is_null() || room <= 0 { return -3; }
         std::slice::from_raw_parts_mut(p, (len.max(0) as usize).min(room as usize))
     };
-    let mut remote = film.remote.lock().unwrap_or_else(|e| e.into_inner());
-    if film.closed.load(std::sync::atomic::Ordering::Acquire) { return -3; }
-    let (connections, kept) = (remote.connections, remote.jumps_kept);
-    let got = match remote.read(at.max(0) as u64, into) {
+    static SAID: Mutex<(u32, u32, bool)> = Mutex::new((0, 0, false));
+    let got = match film.read(at.max(0) as u64, into) {
         Ok(crate::remote::Got::Bytes(n)) => n as i32,
         Ok(crate::remote::Got::Waiting) => 0,
         Ok(crate::remote::Got::End) => -1,
         Err(why) => failure(why) as i32,
     };
-    if (connections, kept) != (remote.connections, remote.jumps_kept) || got < -1 {
-        eprintln!("jasktv: provider connections={} jumps kept={} at={at} got={got}", remote.connections, remote.jumps_kept);
+    let now = film.history();
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if *said != now || got < -1 {
+        eprintln!("jasktv: provider connections={} jumps kept={} from disk={} at={at} got={got}", now.0, now.1, now.2);
+        *said = now;
     }
     got
 }
 
-/// Lets go of the connection, without waiting for a read that is under way (which then ends it).
+/// Where playback is, up to where ExoPlayer has read, and how long the film is (ms), and whether this is mobile data.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_app_jasktv_rune_ProviderKt_providerClose(_env: Env, _class: *mut c_void, id: i64) {
+pub extern "system" fn Java_app_jasktv_rune_ProviderKt_providerMark(_env: Env, _class: *mut c_void, position: i64, read_to: i64, duration: i64, mobile: u8) {
     let mut films = FILMS.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(i) = films.iter().position(|(f, _)| *f == id) {
-        films.remove(i).1.closed.store(true, std::sync::atomic::Ordering::Release);
+    let Some(played) = films.last_mut() else { return };
+    let Some(film) = played.film.upgrade() else { return };
+    let seconds = |ms: i64| ms.max(0) as f64 / 1000.0;
+    if duration > 0 { film.mark(seconds(position), seconds(read_to), seconds(duration)); }
+    if (mobile != 0) != played.mobile {
+        played.mobile = mobile != 0;
+        let mb = if played.mobile { played.memory.1 } else { played.memory.0 };
+        film.set_limit((u64::from(mb) << 20).saturating_sub(crate::backend::QUEUES));
+        eprintln!("jasktv: film memory {mb} MB, mobile data {}", played.mobile);
     }
 }
+
+/// Android is short of memory.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_jasktv_rune_ProviderKt_providerTrim(_env: Env, _class: *mut c_void) { crate::film::stop_growing(); }
 
 /// Called by JaskActivity when it stops (home, screen off, picture in picture closed): pauses the player.
 #[unsafe(no_mangle)]
