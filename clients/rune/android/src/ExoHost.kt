@@ -871,7 +871,11 @@ class ExoHost(
          *  corrected by the pixel-width/height ratio; 0 (fill) when any input is unknown. */
         fun aspectRatio(width: Int, height: Int, pixelWidthHeightRatio: Float): Float =
             if (width > 0 && height > 0 && pixelWidthHeightRatio > 0f) {
-                width * pixelWidthHeightRatio / height
+                // The layout truncates the side it works out. A 3840x1600 film is 2.4, which as a Float is a hair over,
+                // so 1920 / 2.4 came out as 799, not 800, and the whole picture was rescaled by a line. Lean the way
+                // that rounds up on a 16:9 screen: wider films need their height, narrower ones their width.
+                val ratio = width * pixelWidthHeightRatio / height
+                if (ratio > 16f / 9f) ratio * (1f - 1e-6f) else ratio * (1f + 1e-6f)
             } else {
                 0f
             }

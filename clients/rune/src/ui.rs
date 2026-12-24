@@ -65,27 +65,6 @@ pub(crate) fn player_window_fits() -> bool {
     PLAYER_WINDOW_FITS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Last rendered TV simplified bottom chrome's first mounted direct control, so TV seek
-/// Down always targets a mounted key (player-more when there are no direct controls). Updated by `player()` each view.
-static TV_SEEK_DOWN_TARGET: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-
-fn tv_seek_down_code(tracks: bool, speed: bool, cast: bool) -> u8 {
-    if tracks { 1 } else if speed { 2 } else if cast { 3 } else { 0 }
-}
-
-fn tv_seek_down_key_for_code(code: u8) -> &'static str {
-    match code {
-        1 => "player-tracks",
-        2 => "speed",
-        3 => "player-devices",
-        _ => "player-more",
-    }
-}
-
-pub(crate) fn tv_seek_down_target_key() -> &'static str {
-    tv_seek_down_key_for_code(TV_SEEK_DOWN_TARGET.load(std::sync::atomic::Ordering::Relaxed))
-}
-
 /// Set the process-wide Glass material from the saved/applied preference. Kept in one helper so
 /// every path (startup, Settings change, account sync) clamps and publishes it together.
 pub(crate) fn set_glass(setting: u8) {
@@ -132,10 +111,9 @@ impl Tv for El {
         let follow = hover(card);
         let line = line.map(str::to_string);
         let me = me.to_string();
-        // The hero art's focus overlay is the one place `view` reads `card_grow_focus`
-        // on TV (see `hero` below); every other TV slot is focus-independent now, so a
-        // TV focus gain/loss changes nothing the view reads and must not rebuild the
-        // page. The same holds on phones; desktop's growth pad still rebuilds.
+        // `view` reads `card_grow_focus` for nothing on TV (the hero's rings follow focus by
+        // themselves and its wash is `hero_lit`), so a TV focus gain/loss must not rebuild the
+        // page. The same holds on phones but for the hero's overlay; desktop's growth pad rebuilds.
         let hero = me.starts_with("hero-");
         self.on_focus_change(move |s: &mut State, on: bool, tx: &mut Tx| {
             follow(s, on, tx);
@@ -145,7 +123,8 @@ impl Tv for El {
             } else if s.card_grow_focus.as_deref() == Some(me.as_str()) {
                 s.card_grow_focus = None;
             }
-            let live_only = still_slots() && !hero;
+            if hero && !me.ends_with(|c: char| !c.is_ascii_digit()) { s.hero_lit.set(if on { 1.0 } else { 0.0 }); }
+            let live_only = still_slots() && (!hero || on_tv());
             let Some(l) = &line else {
                 // A hero gain is an excursion out of the shelves (Up from a card
                 // to the hero/nav, or Down from nav onto the hero): clearing
@@ -269,8 +248,8 @@ impl Tv for El {
         self.chain_on_focus_change(move |s: &mut State, on, tx| {
             if on { s.set_card_context(&me, &card, watching.as_ref()); }
             // `tv_focus_ctx` is read at menu-open/event time, never by `view`, so on TV
-            // this chained step (hero keys excepted, as in `tv_follow`) needs no rebuild.
-            if still_slots() && !me.starts_with("hero-") { tx.live_only(); }
+            // this chained step (a phone's hero excepted, as in `tv_follow`) needs no rebuild.
+            if still_slots() && (on_tv() || !me.starts_with("hero-")) { tx.live_only(); }
         })
     }
     /// Mouse/touch long-press (hold ~550 ms) or right-click on a card opens the same context menu
@@ -3088,7 +3067,9 @@ fn media_card(s: &State, card: &Card, width: f32, key: String, line: Option<&str
         el().w(width).h(height).radius(radius).clip_rounded(radius).fill(c(0x282522))
             .center()
             .child(col().gap(8.0).items_center()
-                .child(icon(&icons::CHEVRON_RIGHT, icon_size).color(white(0.85)).rotate(std::f32::consts::FRAC_PI_2))
+                // Its own icon, not the right one turned: Rune gives a turned element a layer, and with one in it the
+                // whole page was painted again on every frame it moved.
+                .child(icon(&icons::CHEVRON_DOWN, icon_size).color(white(0.85)))
                 .child(label("Discover more", label_size, 600.0, Color::WHITE)))
     } else if let Some(item) = continue_item {
         let poster_url = card.poster.as_ref().map(|src| net::image(src, "w342"));
@@ -3291,8 +3272,8 @@ fn media_card(s: &State, card: &Card, width: f32, key: String, line: Option<&str
                     // the one reveal. Focus itself always names the bare key:
                     // focus resolution searches realised elements by it.
                     let reveal = discovery_reveal_key(s, &jump_target);
-                    tx.scroll_into_view_in("page", reveal.clone());
-                    if reveal != jump_target { tx.scroll_into_view_in("page", jump_target.clone()); }
+                    tx.glide_into_view_in("page", reveal.clone());
+                    if reveal != jump_target { tx.glide_into_view_in("page", jump_target.clone()); }
                     tx.focus_when_shown(jump_target.clone(), true);
                 });
         } else {
@@ -4690,20 +4671,20 @@ fn hero(s: &State, home: &Home, i: usize, w: f32, h: f32) -> El {
     // presses, the swipe drag and the arrows underneath are unaffected. On TV the rim is the
     // Compose card ring at full contrast (3pt white band, dark line just inside it); desktop
     // and phone keep the soft rim exactly as before.
-    if s.card_grow_focus.as_deref() == Some(hero_key.as_str()) {
-        hero = if on_tv() {
-            hero.child(
-                el().key("hero-focus-overlay").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).inert()
-                    .fill(white(0.10)).border(TV_CARD_RING_W, Color::WHITE)
-                    .child(el().pin(Some(TV_CARD_RING_W), Some(TV_CARD_RING_W), Some(TV_CARD_RING_W), Some(TV_CARD_RING_W)).inert().border(TV_CARD_RING_DARK_W + 0.5, black(0.35))),
-            )
-        } else {
-            hero.child(
-                el().key("hero-focus-overlay").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).inert()
-                    .fill(white(0.06)).border(2.5, white(0.30))
-                    .child(el().pin(Some(7.0), Some(7.0), Some(7.0), Some(7.0)).inert().border(1.0, white(0.14))),
-            )
-        };
+    // There it is always mounted: added and removed with focus it rebuilt the page as each move began, and
+    // fading out on a layer of its own it had every frame of the glide away paint the whole page.
+    if on_tv() {
+        let cover = || el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).inert();
+        hero = hero
+            .child(cover().key("hero-focus-overlay").fill(white(0.10)).live_opacity(&s.hero_lit))
+            .child(cover().focus_ring_for(hero_key.clone(), TV_CARD_RING_W, tv_card_ring_offset(), Color::WHITE).focus_ring_always())
+            .child(cover().focus_ring_for(hero_key.clone(), TV_CARD_RING_DARK_W + 0.5, tv_card_dark_ring_offset() - 0.5, black(0.35)).focus_ring_always());
+    } else if s.card_grow_focus.as_deref() == Some(hero_key.as_str()) {
+        hero = hero.child(
+            el().key("hero-focus-overlay").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).inert()
+                .fill(white(0.06)).border(2.5, white(0.30))
+                .child(el().pin(Some(7.0), Some(7.0), Some(7.0), Some(7.0)).inert().border(1.0, white(0.14))),
+        );
     }
     if home.featured.len() > 1 {
         let count = home.featured.len();
@@ -7852,7 +7833,6 @@ const PHONE_BTN: f32 = 44.0;
 const PHONE_BOTTOM_PAD: f32 = 12.0;
 const PHONE_ROW_GAP: f32 = 8.0;
 /// The TV row's labelled More pill.
-const TV_MORE_W: f32 = 84.0;
 
 /// The transport row's time text: `elapsed / duration` for VOD (an unknown duration
 /// reads as `0:00` from `clock_text`, as before) and the live badge for a live stream.
@@ -8333,6 +8313,8 @@ fn desktop_dense_plan(
     // A phone: the transport is in the middle of the picture (a live channel's CH buttons stay here).
     centre: bool,
     pip: bool,
+    // A TV: no volume slider, and icons before anything goes behind More.
+    tv: bool,
 ) -> DesktopDensePlan {
     let labels = row_secondary && !compact;
     let skips = live || !centre;
@@ -8342,7 +8324,7 @@ fn desktop_dense_plan(
         next: has_next,
         mute: true,
         time: row_secondary,
-        volume: !compact,
+        volume: !compact && !tv,
         devices: embedded && row_secondary,
         tracks: has_video,
         tracks_label: has_video && labels,
@@ -8358,6 +8340,8 @@ fn desktop_dense_plan(
     };
     let width_of = |p: &DesktopDensePlan| desktop_dense_plan_width(p, btn, gap, time_w, live, sleep_active);
     if width_of(&all) <= bar_w { return all; }
+    let icons = DesktopDensePlan { tracks_label: false, ..all };
+    if tv && width_of(&icons) <= bar_w { return icons; }
 
     let mut picked = DesktopDensePlan { pause: !centre, more: true, more_label: bar_w >= 480.0, ..Default::default() };
     // Priority for what stays direct when room runs out: position/time, transport, then right
@@ -8376,7 +8360,7 @@ fn desktop_dense_plan(
     enable!(next = has_next);
     enable!(aspect = true);
     enable!(fullscreen = fullscreen);
-    enable!(volume = !compact);
+    enable!(volume = !compact && !tv);
     if has_video {
         let before = picked;
         picked.tracks = true;
@@ -8402,7 +8386,7 @@ mod desktop_player_tests {
 
     #[test]
     fn wide_desktop_keeps_full_dense_controls_without_more() {
-        let full = desktop_dense_plan(1544.0, 44.0, 10.0, 110.5, false, true, false, true, true, true, false, true, true, false, false, false);
+        let full = desktop_dense_plan(1544.0, 44.0, 10.0, 110.5, false, true, false, true, true, true, false, true, true, false, false, false, false);
         assert!(!full.more);
         assert!(full.skips && full.next && full.mute && full.volume && full.time);
         assert!(full.devices && full.tracks && full.tracks_label && full.speed);
@@ -8414,7 +8398,7 @@ mod desktop_player_tests {
     fn narrow_desktop_collapses_over_right_side_controls_into_more() {
         // 800pt usable bar: make room for More and keep transport/time/seek chrome; right side
         // controls overflow on the same controls row rather than wrapping to a third line.
-        let p = desktop_dense_plan(800.0, 44.0, 10.0, 110.5, true, true, false, true, true, true, true, true, true, false, false, false);
+        let p = desktop_dense_plan(800.0, 44.0, 10.0, 110.5, true, true, false, true, true, true, true, true, true, false, false, false, false);
         assert!(p.more);
         assert!(p.time && p.skips && p.mute && p.next);
         assert!(p.aspect && p.fullscreen);
@@ -8424,22 +8408,22 @@ mod desktop_player_tests {
 
     #[test]
     fn very_narrow_desktop_still_fits_pause_time_and_more() {
-        let p = desktop_dense_plan(560.0, 44.0, 10.0, 110.5, true, true, false, true, true, true, true, true, true, false, false, false);
+        let p = desktop_dense_plan(560.0, 44.0, 10.0, 110.5, true, true, false, true, true, true, true, true, true, false, false, false, false);
         assert!(p.more);
         assert!(p.time);
         assert!(desktop_dense_plan_width(&p, 44.0, 10.0, 110.5, false, false) <= 560.0);
         // At an absurd width only the mandatory Pause pill, spacer and More pill remain.
-        let tiny = desktop_dense_plan(240.0, 44.0, 10.0, 110.5, true, true, false, true, true, true, true, true, true, false, false, false);
+        let tiny = desktop_dense_plan(240.0, 44.0, 10.0, 110.5, true, true, false, true, true, true, true, true, true, false, false, false, false);
         let expected = DesktopDensePlan { pause: true, more: true, more_label: false, ..Default::default() };
         assert_eq!(tiny, expected);
     }
 
     #[test]
     fn active_sleep_pill_is_budgeted() {
-        let wide = desktop_dense_plan(1544.0, 44.0, 10.0, 110.5, false, true, false, true, true, true, true, true, true, true, false, false);
+        let wide = desktop_dense_plan(1544.0, 44.0, 10.0, 110.5, false, true, false, true, true, true, true, true, true, true, false, false, false);
         assert!(wide.sleep && !wide.more);
         let bar_w = desktop_dense_plan_width(&wide, 44.0, 10.0, 110.5, false, true) - 1.0;
-        let tight = desktop_dense_plan(bar_w, 44.0, 10.0, 110.5, false, true, false, true, true, true, true, true, true, true, false, false);
+        let tight = desktop_dense_plan(bar_w, 44.0, 10.0, 110.5, false, true, false, true, true, true, true, true, true, true, false, false, false);
         assert!(tight.more);
         assert!(desktop_dense_plan_width(&tight, 44.0, 10.0, 110.5, false, true) <= bar_w);
     }
@@ -8448,27 +8432,36 @@ mod desktop_player_tests {
     fn a_phone_on_its_side_shows_every_control_without_more() {
         // 732pt: a Galaxy S25 on its side, clear of the camera on both sides. An episode with one to follow and a
         // sleep timer running is the widest row there is.
-        let p = desktop_dense_plan(732.0, 44.0, 8.0, 110.5, true, true, false, true, true, true, true, true, false, true, true, true);
+        let p = desktop_dense_plan(732.0, 44.0, 8.0, 110.5, true, true, false, true, true, true, true, true, false, true, true, true, false);
         assert!(!p.more, "{p:?}");
         assert!(!p.pause && !p.skips, "those are in the middle of the picture");
         assert!(p.tracks && p.speed && p.sources && p.episodes && p.sleep && p.aspect && p.pip && p.devices && p.next && p.mute);
         // Upright, the rest waits behind More and the row still fits.
-        let up = desktop_dense_plan(328.0, 44.0, 8.0, 110.5, true, true, false, true, true, true, true, true, false, false, true, true);
+        let up = desktop_dense_plan(328.0, 44.0, 8.0, 110.5, true, true, false, true, true, true, true, true, false, false, true, true, false);
         assert!(up.more && !up.mute);
         assert!(desktop_dense_plan_width(&up, 44.0, 8.0, 110.5, false, false) <= 328.0);
     }
 }
 
 #[cfg(test)]
-mod tv_seek_down_tests {
-    use super::{tv_seek_down_code, tv_seek_down_key_for_code};
+mod tv_player_row_tests {
+    use super::{desktop_dense_plan, desktop_dense_plan_width, player_row_density, player_time_width, tv_metrics};
 
+    /// A TV's row is the desktop's, less the volume slider, at every length a film or episode comes in.
     #[test]
-    fn tv_seek_down_targets_the_first_mounted_control() {
-        assert_eq!(tv_seek_down_key_for_code(tv_seek_down_code(true, true, true)), "player-tracks");
-        assert_eq!(tv_seek_down_key_for_code(tv_seek_down_code(false, true, true)), "speed");
-        assert_eq!(tv_seek_down_key_for_code(tv_seek_down_code(false, false, true)), "player-devices");
-        assert_eq!(tv_seek_down_key_for_code(tv_seek_down_code(false, false, false)), "player-more");
+    fn a_tv_has_every_desktop_control_but_the_volume_slider() {
+        let bar_w = 960.0 - 2.0 * tv_metrics::PLAYER_PAD_X;
+        for time in ["14:50 / 46:33", "1:14:50 / 2:46:33"] {
+            for (show, sleeping) in [(false, false), (true, false), (true, true)] {
+                let time_w = player_time_width(time, tv_metrics::PLAYER_TIME);
+                let (btn, gap, secondary) = player_row_density(bar_w, true, false, time_w);
+                let p = desktop_dense_plan(bar_w, btn, gap, time_w, false, secondary, false, show, true, true, show, true, false, sleeping, false, false, true);
+                assert!(!p.more && !p.volume, "{time} show {show}: {p:?}");
+                assert!(p.pause && p.skips && p.mute && p.time && p.devices && p.tracks && p.speed && p.sources && p.sleep && p.aspect);
+                assert_eq!((p.next, p.episodes), (show, show));
+                assert!(desktop_dense_plan_width(&p, btn, gap, time_w, false, sleeping) <= bar_w);
+            }
+        }
     }
 }
 
@@ -8500,23 +8493,15 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
     );
     let compact = w < 900.0 && !tv;
     let (dense_btn, bar_gap, row_secondary) = player_row_density(bar_w_early, tv, phone, time_w);
-    // Desktop and phone share one bottom chrome: the seek bar across the full width and the controls under it,
-    // with whatever doesn't fit behind a More pill (see desktop_dense_plan). A TV has its own single row (`simple`).
-    // On a phone and a TV play/pause and the skips are in the middle of the picture (`centre`).
-    let simple = tv;
-    let centre = phone || tv;
+    // Every platform shares one bottom chrome: the seek bar across the full width and the controls under it, with
+    // whatever doesn't fit behind a More pill (see desktop_dense_plan). On a phone play/pause and the skips are in the
+    // middle of the picture (`centre`). A TV has the desktop's row without the volume slider: the remote has volume keys.
+    let centre = phone;
     let btn = if phone { PHONE_BTN } else { dense_btn };
     let bar_bottom_pad = if phone { PHONE_BOTTOM_PAD } else if tv { tv_metrics::PLAYER_BOTTOM_PAD } else { 22.0 };
     let seek_h = if tv { tv_metrics::PLAYER_SEEK_H } else { 30.0 };
-    let row_h = if centre { btn } else { 48.0 };
-    // The TV row's times are as wide as the longest this file can show, so the seek bar never jitters.
+    let row_h = if phone || tv { btn } else { 48.0 };
     let live = p.is_live();
-    let at_now = p.scrub.unwrap_or(t);
-    let time_size = tv_metrics::PLAYER_TIME;
-    let cur_max = if live { "● LIVE".to_string() } else { clock_text(dur) };
-    let rem_max = if live { String::new() } else { format!("-{}", clock_text(dur)) };
-    let tv_cur_w = clock_text_width(&cur_max, time_size);
-    let tv_rem_w = if live { 0.0 } else { clock_text_width(&rem_max, time_size) };
 
     let playing = p.playing();
     // Controls with a button of their own on a phone and a TV. Video-only controls follow
@@ -8533,25 +8518,17 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
     let direct_cast = net::embedded();
     #[cfg(not(engine))]
     let direct_cast = false;
-    let dense_plan = if !simple {
+    let dense_plan = {
         let desktop_time_w = player_time_width(&player_time_text(dur, dur, live), 14.0);
         desktop_dense_plan(
             bar_w_early, btn, bar_gap, desktop_time_w, compact, row_secondary, live,
             !p.queue.is_empty(), direct_video, p.item.tmdb.is_some(), p.item.show,
-            direct_cast, cfg!(not(target_os = "android")), s.sleep.is_some(), centre, direct_pip,
+            direct_cast, cfg!(not(target_os = "android")), s.sleep.is_some(), centre, direct_pip, tv,
         )
-    } else {
-        DesktopDensePlan::default()
     };
-    // The TV row: time, seek bar, time left, then these and More.
-    let tv_buttons = [direct_tracks, direct_speed, direct_cast].iter().filter(|on| **on).count() as f32;
-    let tv_seek_w = (bar_w_early - tv_cur_w - tv_rem_w - TV_MORE_W - tv_buttons * btn - bar_gap * (3.0 + tv_buttons)).max(140.0);
-    if tv {
-        TV_SEEK_DOWN_TARGET.store(tv_seek_down_code(direct_tracks, direct_speed, direct_cast), std::sync::atomic::Ordering::Relaxed);
-    }
-    let seek_w = if simple { tv_seek_w } else { bar_w_early };
-    // From the bottom edge to the top of the bottom chrome: the TV's one row, or the controls and the seek bar over them.
-    let seek_bottom = pad_b + bar_bottom_pad + if simple { row_h } else { row_h + bar_gap + seek_h };
+    let seek_w = bar_w_early;
+    // From the bottom edge to the top of the bottom chrome: the controls and the seek bar over them.
+    let seek_bottom = pad_b + bar_bottom_pad + row_h + bar_gap + seek_h;
     let shown = p.controls_shown(s.clock, playing);
     let fit = if p.fill {
         SurfaceFit::Fill
@@ -8805,7 +8782,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
                 .child(label(label_, if phone { 14.0 } else if tv { tv_metrics::PLAYER_ENDS } else { 15.0 }, 600.0, Color::BLACK)),
         );
     }
-    if !shown || (centre && (s.player_sources || s.player_episodes)) {
+    if !shown || ((centre || tv) && (s.player_sources || s.player_episodes)) {
         return mount_sheets(root);
     }
     let at = p.scrub.unwrap_or(t);
@@ -9074,9 +9051,9 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
             ))) };
     if p.is_live() {
         if dense_plan.skips {
-        for (word, step) in [("CH −", -1), ("CH +", 1)] {
+        for (word, key, step) in [("CH −", "channel-prev", -1), ("CH +", "channel-next", 1)] {
             buttons = buttons.child(
-                el().h(btn)
+                el().key(key).h(btn)
                     .px(14.0)
                     .radius(btn / 2.0)
                     .center()
@@ -9095,11 +9072,11 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
         }
         }
     } else if !centre && dense_plan.skips {
-        for (image, help, delta) in [
-            (&icons::REWIND, "Back 10 s (←)", -10.0),
-            (&icons::FORWARD, "Forward 10 s (→)", 10.0),
+        for (image, help, key, delta) in [
+            (&icons::REWIND, "Back 10 s (←)", "rewind", -10.0),
+            (&icons::FORWARD, "Forward 10 s (→)", "forward", 10.0),
         ] {
-            buttons = buttons.child(player_circle(image, help, btn).tv().on_press(
+            buttons = buttons.child(player_circle(image, help, btn).key(key).tv().on_press(
                 move |s: &mut State| {
                     if let Some(p) = &s.play {
                         s.seek_to(p.time() + delta);
@@ -9111,7 +9088,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
     if dense_plan.next && !p.queue.is_empty() {
         buttons = buttons.child(
             player_circle(&icons::NEXT, "Next episode", btn)
-                .tv()
+                .key("player-next").tv()
                 .on_press(|s: &mut State, tx: &mut Tx| s.next(tx)),
         );
     }
@@ -9179,7 +9156,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
                     &volume,
                     btn,
                 )
-                .tv()
+                .key("player-mute").tv()
                 .on_press(|s: &mut State| {
                     if let Some(p) = &mut s.play {
                         p.adjust_volume(None);
@@ -9238,7 +9215,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
         if dense_plan.tracks {
         // Icon-only when compact or via the overflow plan; labelled pill when there is room.
         let tracks = if !dense_plan.tracks_label {
-            player_circle(&icons::CAPTIONS, "Audio & subtitles", btn)
+            player_circle(&icons::CAPTIONS, "Audio & subtitles", btn).key("player-tracks")
         } else {
             row()
                 .key("player-tracks")
@@ -9389,7 +9366,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
         }),
     );
     }
-    if !simple && dense_plan.more {
+    if dense_plan.more {
         buttons = buttons.child(
             row()
                 .key("player-more")
@@ -9404,6 +9381,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
                 .hover_fill(white(0.32))
                 .border(1.0, white(0.18))
                 .help("More controls")
+                .tv()
                 .on_press(|s: &mut State| {
                     if let Some(p) = &mut s.play {
                         p.close_panels();
@@ -9415,134 +9393,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
                 .child(if dense_plan.more_label { label("More", 13.0, 600.0, Color::WHITE) } else { el() }),
         );
     }
-    let bottom = if simple {
-        // The TV's one row; everything else is in the More sheet.
-        let mut controls = Vec::new();
-        #[cfg(engine)]
-        if direct_tracks && p.video.is_some() && !live {
-            controls.push(
-                player_circle(&icons::CAPTIONS, "Audio & subtitles", btn)
-                    .key("player-tracks")
-                    .on_press(|s: &mut State| {
-                        if let Some(p) = &mut s.play {
-                            p.player_more = false;
-                            p.stats_open = false;
-                            p.toggle_menu(PlayerMenu::Tracks);
-                            p.shown_until = s.clock + 3.0;
-                        }
-                    }),
-            );
-        }
-        #[cfg(engine)]
-        if direct_speed && p.video.is_some() && !live {
-            let rate = p.video.as_ref().map_or(1.0, |v| v.speed());
-            let speed = if rate == 1.0 {
-                player_circle(&icons::SPEED, "Speed", btn)
-            } else {
-                el().size(btn, btn)
-                    .radius(btn / 2.0)
-                    .center()
-                    .fill(white(0.20))
-                    .hover_fill(white(0.32))
-                    .border(1.0, white(0.18))
-                    .cursor(Cursor::Pointer)
-                    .help("Speed")
-                    .child(label(format!("{rate}×"), if tv { 11.0 } else { 13.0 }, 700.0, Color::WHITE))
-            };
-            controls.push(speed.key("speed").tv().on_press(|s: &mut State| {
-                if let Some(p) = &mut s.play {
-                    p.player_more = false;
-                    p.stats_open = false;
-                    p.toggle_menu(PlayerMenu::Speed);
-                    p.shown_until = s.clock + 3.0;
-                }
-            }));
-        }
-        #[cfg(engine)]
-        if direct_cast {
-            controls.push(
-                player_circle(&icons::CAST, "Play on / Devices", btn)
-                    .key("player-devices")
-                    .on_press(|s: &mut State| crate::devices::show(s, None)),
-            );
-        }
-        let more = row()
-            .key("player-more")
-            .w(TV_MORE_W)
-            .h(btn)
-            .radius(btn / 2.0)
-            .gap(6.0)
-            .items_center()
-            .center()
-            .fill(white(0.20))
-            .hover_fill(white(0.32))
-            .border(1.0, white(0.18))
-            .cursor(Cursor::Pointer)
-            .help("More controls")
-            .tv()
-            .on_press(|s: &mut State| {
-                if let Some(p) = &mut s.play {
-                    p.player_more = !p.player_more;
-                    p.player_menu = None;
-                    p.stats_open = false;
-                    p.tv_controls_hidden = false;
-                    p.shown_until = s.clock + 3.0;
-                }
-            })
-            .child(icon(&icons::MENU, 18.0).color(Color::WHITE))
-            .child(label("More", 13.0, 600.0, Color::WHITE));
-        controls.push(more);
-        let bottom = col()
-            .key("player-bottom")
-            .directional_focus()
-            .transition(rune::Transition::opacity())
-            .pin(Some(0.0), None, Some(0.0), Some(0.0))
-            .h(h.min(180.0))
-            .pl(pad_l)
-            .pr(pad_r)
-            .pb(pad_b + bar_bottom_pad)
-            .justify_end()
-            .gradient(black(0.0), black(0.75));
-        let mut line = row()
-            .key("player-bottom-row")
-            .w_full()
-            .h(btn)
-            .items_center()
-            .gap(bar_gap);
-        if live {
-            line = line
-                .child(
-                    row().h(btn).items_center().gap(5.0)
-                        .child(el().size(7.0, 7.0).radius(3.5).fill(c(0xFF6B6B)))
-                        .child(label("LIVE", time_size, 700.0, Color::WHITE)),
-                )
-                .child(el().grow(1.0));
-        } else {
-            line = line
-                .child(
-                    label(clock_text(at), time_size, 600.0, white(0.92))
-                        .w(tv_cur_w)
-                        .min_w(tv_cur_w)
-                        .shrink_by(0.0),
-                )
-                .child(seek)
-                .child(
-                    label(
-                        format!("-{}", clock_text((dur - at).max(0.0))),
-                        time_size,
-                        600.0,
-                        white(0.92),
-                    )
-                    .w(tv_rem_w)
-                    .min_w(tv_rem_w)
-                    .shrink_by(0.0),
-                );
-        }
-        for control in controls {
-            line = line.child(control);
-        }
-        bottom.child(line)
-    } else {
+    let bottom = {
         let bottom = col()
             .key("player-bottom")
             .directional_focus()
@@ -9578,13 +9429,13 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
         .or(p.hover_at)
         .filter(|_| dur > 0.0)
     {
-        let seek_left = if simple { pad_l + tv_cur_w + bar_gap } else { pad_l };
-        let seek_track_w = if simple { tv_seek_w } else { bar_w };
+        let seek_left = pad_l;
+        let seek_track_w = bar_w;
         let x = (seek_left + seek_track_w * f - 32.0).clamp(pad_l, (w - pad_r - 64.0).max(pad_l));
-        let bottom_gap = if simple { seek_bottom + 8.0 } else { seek_bottom };
+        let bottom_gap = seek_bottom;
         // The bar sits centred in its row (simplified one-row, the two-row seek row, or the desktop row).
         let dot = if tv { 12.0 } else { 14.0 };
-        let seek_center = if simple { seek_bottom - row_h * 0.5 } else { seek_bottom - seek_h * 0.5 };
+        let seek_center = seek_bottom - seek_h * 0.5;
         root = root.child(
             el().key("seek-dot")
                 .pin(

@@ -307,6 +307,7 @@ pub struct Play {
 fn player_focus_keeps_controls(key: Option<&str>) -> bool {
     matches!(key, Some(
         "pause" | "rewind" | "forward" | "seek" | "volume-slider" | "speed" | "sleep"
+        | "player-next" | "player-mute" | "channel-prev" | "channel-next"
         | "player-back" | "player-devices" | "player-sources" | "player-episodes"
         | "player-tracks" | "player-pip" | "quality" | "retry-playback" | "stream-info" | "player-more" | "player-aspect"
     ))
@@ -1121,6 +1122,8 @@ pub struct State {
     /// focused/hovered card reserves extra slot padding so neighbours move aside and the scaled
     /// card can never be clipped by its shelf or grid.
     pub card_grow_focus: Option<String>,
+    /// 1 while a TV page's hero art itself has focus: its wash (`ui::hero`).
+    pub hero_lit: rune::Live<f32>,
     pub card_grow_hover: Option<String>,
     /// The PIN pad, while it's open.
     pub(crate) pin_entry: Option<ui::PinEntry>,
@@ -4546,6 +4549,7 @@ impl State {
     /// pre-grows a same-named card on the next page (`known-n`, `play`, …), so every route /
     /// player transition clears both before the new page's focus callbacks re-set them.
     fn clear_card_grow(&mut self) {
+        self.hero_lit.set(0.0);
         self.card_grow_focus = None;
         self.card_grow_hover = None;
     }
@@ -4724,9 +4728,10 @@ impl State {
 
     /// Plays a TV navigation sound (0 = focus tick, 1 = select pop) when the TV layout is
     /// showing and the Navigation sounds preference is on. The device's own sonification
-    /// volume still applies (Android SoundPool / the desktop audio clip player).
+    /// volume still applies (Android SoundPool / the desktop audio clip player). Never in the player: they would
+    /// play over the film at the system's full volume.
     pub fn play_nav_sound(&self, kind: u8) {
-        if ui::tv_layout() && self.prefs.nav_sounds { crate::sound::play(kind); }
+        if ui::tv_layout() && self.prefs.nav_sounds && self.play.is_none() { crate::sound::play(kind); }
     }
 
     /// Arms a pointer (mouse/touch) hold on `key` at press-down: `poll` advances
@@ -8073,7 +8078,7 @@ fn on_key_inner(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
                     }
                     Key::Left | Key::Right => match tx.focused() {
                         // TV D-pad: focused seek uses Left/Right ±10 s (hold to accelerate);
-                        // Down moves explicitly to the direct controls to its right (CC/More).
+                        // Down moves to Play/Pause in the row under it.
                         Some("seek") => {
                             let step = if tx.key_repeat() {
                                 s.tv_seek_repeat = s.tv_seek_repeat.saturating_add(1);
@@ -8115,7 +8120,7 @@ fn on_key_inner(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
                     },
                     Key::Down if tx.focused() == Some("seek") => {
                         if let Some(p) = &mut s.play { p.shown_until = s.clock + 3.0; }
-                        tx.focus_when_shown(ui::tv_seek_down_target_key(), true);
+                        tx.focus_when_shown("pause", true);
                         return true;
                     }
                     Key::Up | Key::Down if tx.focused().is_none() => {
@@ -8711,6 +8716,7 @@ fn first_state(handle: AppHandle<State>, prefs: prefs::Prefs, prefs_note: Option
         nav_pending: None,
         carousel_active: HashMap::new(),
         card_grow_focus: None,
+        hero_lit: rune::Live::new(0.0),
         card_grow_hover: None,
         pin_entry: None,
         parental_ok: false,
@@ -9058,7 +9064,12 @@ mod tests {
             s.images.slots.borrow_mut().insert(ui::card_image(card, false).unwrap(), ImageSlot { image: Some(image), prev: None, used: 0, generation: 0, epoch: 0, retry_at: None, retries: 0, priority: net::ImagePriority::Visible, token: 0 });
         }
         let shelf = |n: usize| Shelf { id: format!("s{n}"), title: format!("Shelf {n}"), style: "".into(), items: cards[n * 20..n * 20 + 20].to_vec().into() };
-        s.homes[0] = Some(Home { shelves: (0..8).map(shelf).collect(), catalogue_ready: true, ..Default::default() });
+        let featured = if std::env::var_os("HERO").is_some() { cards[200..205].to_vec() } else { Vec::new() };
+        if !featured.is_empty() {
+            let watchlist: Vec<Card> = cards[220..226].to_vec();
+            s.library = Some(Library { watchlist: watchlist.clone(), owned: watchlist, ..Default::default() });
+        }
+        s.homes[0] = Some(Home { featured, shelves: (0..8).map(shelf).collect(), catalogue_ready: true, ..Default::default() });
         s.dest = Dest::Movies;
         let mut rt = rune::Runtime::new(s, ui::view, (960.0, 540.0), rune::Env::new(true, 2.0));
         // As `start` installs them: Up and Down between rows are the app's own (`grid_arrow`).
