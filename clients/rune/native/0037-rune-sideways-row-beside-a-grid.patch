@@ -1,0 +1,64 @@
+rune-sideways-row-beside-a-grid: a row that only scrolls sideways no longer has a new grid row lay out the whole page
+
+---
+ .../commit/remount/boundary/validation.rs     |  3 +-
+ crates/rune/src/render/spatial_tree_tests.rs  | 35 +++++++++++++++++++
+ 2 files changed, 37 insertions(+), 1 deletion(-)
+
+diff --git a/crates/rune-runtime/src/runtime/commit/remount/boundary/validation.rs b/crates/rune-runtime/src/runtime/commit/remount/boundary/validation.rs
+index 0f9609b6ac..0ba700b3c5 100644
+--- a/crates/rune-runtime/src/runtime/commit/remount/boundary/validation.rs
++++ b/crates/rune-runtime/src/runtime/commit/remount/boundary/validation.rs
+@@ -593,7 +593,8 @@ fn child_definite_in_flex_parent(
+     scroll_idx: usize,
+     n: &Node,
+ ) -> Result<(), RemountBoundaryBlocker> {
+-    if n.scroll.is_some()
++    // A row that only scrolls sideways keeps its own height and range: no row the list mounts reaches it.
++    if (n.scroll.is_some() && n.scroll_axes != crate::el::ScrollAxes::X)
+         || n.input.is_some()
+         || n.ime_cursor()
+         || n.is_secure()
+diff --git a/crates/rune/src/render/spatial_tree_tests.rs b/crates/rune/src/render/spatial_tree_tests.rs
+index 12b471ccdc..bf7ccadf45 100644
+--- a/crates/rune/src/render/spatial_tree_tests.rs
++++ b/crates/rune/src/render/spatial_tree_tests.rs
+@@ -1131,3 +1131,38 @@ fn rows_built_after_a_frame_leave_none_to_build_in_one_and_draw_the_same() {
+     for _ in 0..10 { step(&mut ahead, y, true); }
+     assert_eq!(ahead.stats.commits, commits, "a filled grid at rest builds nothing");
+ }
++
++/// A row of chips that scrolls sideways above a grid leaves the grid's own layout of a new row allowed, and every box on
++/// the page where laying out the whole page puts it.
++#[test]
++fn a_sideways_row_above_a_grid_keeps_its_rows_laid_out_on_their_own() {
++    fn page(_: &(), _: &mut Cx<()>) -> El {
++        let chips = row().key("chips").w_full().scroll_x().gap(8.0)
++            .children((0..9).map(|i| el().key(format!("chip{i}")).size(40.0, 20.0).shrink_by(0.0).fill(rgb(0.1 * i as f32, 0.5, 0.4))));
++        el().size(160.0, 240.0).child(col().key("page").w_full().h_full().scroll(ScrollSpec::default()).child(chips).child(
++            col().key("rows").w_full().growth(GrowthSpec::default()).virtual_rows(80, 50.0, |_: &(), r| format!("r{r}").into(), |_: &(), r| {
++                row().w_full().gap(4.0).children((0..3).map(move |c| el().size(40.0, 40.0 + (r % 3) as f32 * 9.0).fill(rgb(0.1 * c as f32, 0.3, 0.7))))
++            })))
++    }
++    let mut whole = new_rt(page, (160.0, 240.0), 1.0);
++    whole.core_mut().commit.reuse.force_full_remount_solve = true;
++    let first = whole.stats.bounded_remounts;
++    let mut own = new_rt(page, (160.0, 240.0), 1.0);
++    let boxes = |rt: &Runtime<()>| {
++        let core = rt.core();
++        let g = core.tree.geom(&core.commit.layout);
++        let mut v: Vec<_> = core.tree.iter_nodes().map(|n| (n.path.to_string(), g.w(n).to_bits(), g.h(n).to_bits())).collect();
++        v.sort();
++        v
++    };
++    for k in 0..120 {
++        for rt in [&mut whole, &mut own] {
++            set_scroll(rt, "page", None, Some(f64::from(if k < 80 { k } else { 160 - k }) * 17.0));
++            set_scroll(rt, "chips", Some(f64::from(k % 40) * 3.0), None);
++            rt.frame(1.0 / 120.0);
++        }
++        assert_eq!(boxes(&whole), boxes(&own), "frame {k}");
++        assert_eq!(max_channel_diff(&render_cpu(&whole, 160, 240), &render_cpu(&own, 160, 240)), 0, "frame {k}");
++    }
++    assert!(own.stats.bounded_remounts > 10 && whole.stats.bounded_remounts == first, "{} and {}", own.stats.bounded_remounts, whole.stats.bounded_remounts);
++}

@@ -56,6 +56,7 @@
 #>
 param(
   [string]$Abi = 'arm64-v8a',
+  [switch]$Names,
   [switch]$Debug,
   [switch]$Tooling,
   [switch]$SkipCargo,
@@ -600,6 +601,10 @@ foreach ($a in $abis) {
     Set-Item -Path "env:$cargoLinkerVar" -Value $clang
     $cargoArgs = @('build', '--lib', '--target', $target, '-p', 'jasktv')
     if (-not $Debug) { $cargoArgs += '--release' }
+    # Rune's release profile is built for size (opt-level s), which makes building and painting a page slow.
+    $env:CARGO_PROFILE_RELEASE_OPT_LEVEL = '3'
+    # -Names keeps function names in the library, for simpleperf.
+    $env:CARGO_PROFILE_RELEASE_STRIP = if ($Names) { 'none' } else { 'symbols' }
     # jasktv/tooling = rune/tooling (clients/rune/Cargo.toml); bare name is correct with -p jasktv,
     # as in tools/rune.sh (`cargo build -p jasktv --features tooling`).
     if ($Tooling) { $cargoArgs += '--features', 'tooling' }

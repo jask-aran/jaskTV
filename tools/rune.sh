@@ -77,7 +77,7 @@ if [ -n "${DECKARD:-}" ]; then
   [ -f "$deckard/bin/avcodec-63.dll" ] || { echo "No Deckard FFmpeg in $deckard: run tools\\deckard-ffmpeg.ps1 on Windows first."; exit 1; }
   deckard_env="set DECKARD_FFMPEG_DIR=$deckard_win&& "
 fi
-(cd /mnt/c && cmd.exe /c "cd /d $win_rune && $deckard_env%USERPROFILE%\.cargo\bin\cargo.exe build --release -p jasktv $features 2>&1") | tail -${TAIL:-60}
+(cd /mnt/c && cmd.exe /c "cd /d $win_rune && set CARGO_PROFILE_RELEASE_OPT_LEVEL=3&& $deckard_env%USERPROFILE%\.cargo\bin\cargo.exe build --release -p jasktv $features 2>&1") | tail -${TAIL:-60}
 # A successful build closes the running copy, replaces it and opens the new one (RUNE_NO_RELAUNCH=1 to skip).
 if [ -n "${RUNE_NO_RELAUNCH:-}" ]; then
   echo "built $rune/target/release/jasktv.exe; leaving the running client untouched"

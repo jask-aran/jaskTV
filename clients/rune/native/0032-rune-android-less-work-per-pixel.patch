@@ -1,0 +1,507 @@
+rune-android-less-work-per-pixel: a shader made of flat cells runs once a cell and only when it changes, and pictures and gradients do edge maths only near their edges
+
+---
+ crates/rune-paint/src/shader_spec.rs          | 19 ++++++
+ .../src/element_shader/hooks.rs               |  2 +
+ .../src/element_shader/mod.rs                 |  1 -
+ .../src/element_shader/scratch.rs             | 63 +++++++++++++++++++
+ .../src/shaders/gradient_middle.wgsl          | 38 +++++++++++
+ .../src/shaders/image_middle.wgsl             | 31 +++++++++
+ crates/rune-render-core/src/variant/pinned.rs | 30 ++++++++-
+ crates/rune-render-fx/src/layers/encode.rs    | 12 +++-
+ .../rune-render-fx/src/layers/prepare/cold.rs | 15 ++++-
+ .../rune/src/render/element_shader/tests.rs   | 47 ++++++++++++++
+ crates/rune/src/render/spatial_node_tests.rs  | 61 ++++++++++++++++++
+ 11 files changed, 313 insertions(+), 6 deletions(-)
+ create mode 100644 crates/rune-render-core/src/shaders/gradient_middle.wgsl
+ create mode 100644 crates/rune-render-core/src/shaders/image_middle.wgsl
+
+diff --git a/crates/rune-paint/src/shader_spec.rs b/crates/rune-paint/src/shader_spec.rs
+index 19cf907590..44e1bd0961 100644
+--- a/crates/rune-paint/src/shader_spec.rs
++++ b/crates/rune-paint/src/shader_spec.rs
+@@ -71,6 +71,25 @@ impl ShaderSpec {
+         !["t_src", "rune_sample", "rune_src_uv", ".pos", "@builtin"].iter().any(|used| self.source.contains(used))
+     }
+ 
++    /// The side in device pixels of the square cells the shader paints one flat colour each, from the element's top left,
++    /// where its source says so with a `rune-cells: 2` comment (the only size so far); else 1. Rune may then run it once per cell, and
++    /// only when its uniforms change, so it must not depend on anything finer.
++    pub fn cell_px(&self) -> u32 {
++        self.source
++            .split_once("// rune-cells:")
++            .and_then(|(_, rest)| rest.lines().next()?.trim().parse().ok())
++            .filter(|n| *n == 2)
++            .unwrap_or(1)
++    }
++
++    /// The shader that shows a picture of one texel per `cell`-pixel cell (`t_src`) at full size.
++    #[doc(hidden)]
++    pub fn cell_copy(cell: u32) -> Self {
++        Self::new(format!(
++            "@fragment fn fs_main(in: RuneShaderIn) -> @location(0) vec4<f32> {{ return textureLoad(t_src, vec2<i32>(in.pos.xy) / {cell}, 0); }}"
++        ))
++    }
++
+     /// Fragment entry point function name (defaults to `"fs_main"`).
+     #[inline]
+     pub fn entry_point(&self) -> &str {
+diff --git a/crates/rune-render-core/src/element_shader/hooks.rs b/crates/rune-render-core/src/element_shader/hooks.rs
+index 24645168ef..98ecf7daed 100644
+--- a/crates/rune-render-core/src/element_shader/hooks.rs
++++ b/crates/rune-render-core/src/element_shader/hooks.rs
+@@ -20,6 +20,7 @@ pub struct ElementShaderRenderHooks {
+     pub encode_layer_shader:
+         fn(&Cache, &mut rune_gpu::CommandEncoder, &Scratch, &rune_gpu::TextureView),
+     pub draw_layer_shader_in_place: fn(&Cache, &mut rune_gpu::RenderPass<'_>, &Scratch),
++    pub encode_layer_shader_cells: fn(&Cache, &mut rune_gpu::CommandEncoder, &Scratch) -> bool,
+     pub cancel_worker_pending: fn(&mut CompileWorker),
+     pub detach_shared_watchers: fn(&mut CompileWorker),
+ }
+@@ -45,6 +46,7 @@ fn register_element_shader_render_cold() {
+             prepare_layer_shader: Renderer::prepare_layer_shader_impl,
+             encode_layer_shader: Cache::encode,
+             draw_layer_shader_in_place: Cache::draw_in_place,
++            encode_layer_shader_cells: Cache::encode_cells,
+             cancel_worker_pending: CompileWorker::cancel_pending_impl,
+             detach_shared_watchers: CompileWorker::detach_shared_watchers_impl,
+         })
+diff --git a/crates/rune-render-core/src/element_shader/mod.rs b/crates/rune-render-core/src/element_shader/mod.rs
+index f075062735..f7be9446ce 100644
+--- a/crates/rune-render-core/src/element_shader/mod.rs
++++ b/crates/rune-render-core/src/element_shader/mod.rs
+@@ -556,7 +556,6 @@ impl Cache {
+             .any(|e| e.hash == hash && is_checking_state(&e.state))
+     }
+ 
+-    #[cfg(any(test, feature = "test-hooks"))]
+     pub fn pipeline(&self, hash: u64) -> Option<&rune_gpu::RenderPipeline> {
+         self.entries.iter().find_map(|e| match &e.state {
+             CompileState::Working(p) if e.hash == hash => Some(p),
+diff --git a/crates/rune-render-core/src/element_shader/scratch.rs b/crates/rune-render-core/src/element_shader/scratch.rs
+index 8b883a086d..c5268512e2 100644
+--- a/crates/rune-render-core/src/element_shader/scratch.rs
++++ b/crates/rune-render-core/src/element_shader/scratch.rs
+@@ -97,6 +97,9 @@ impl Cache {
+             base_bind_group,
+             tex_bind_group: None,
+             pipeline_hash: None,
++            cells: None,
++            cell_bind_group: None,
++            cells_stale: std::sync::atomic::AtomicBool::new(true),
+             size: [0.0; 2],
+             last_key: None,
+             pending_layer_rect: [0.0; 4],
+@@ -122,6 +125,8 @@ impl Cache {
+         else {
+             return;
+         };
++        // The layer's own contents went into `texture` this frame, over any picture of cells.
++        scratch.cells_stale.store(true, std::sync::atomic::Ordering::Relaxed);
+         let dst_tex = destination.texture();
+         // Layer destination targets are single-mip (`rune_gpu::TextureView` does not expose `base_mip_level`).
+         let Some([vw, vh]) = clamp_viewport(scratch.size, dst_tex.width(), dst_tex.height()) else {
+@@ -152,6 +157,14 @@ impl Cache {
+     /// Draws the shader over the whole viewport of an open pass, without the layer's own textures. Only for a shader
+     /// that `ShaderSpec::stands_alone` and a layer that covers the pass.
+     pub fn draw_in_place(&self, pass: &mut rune_gpu::RenderPass<'_>, scratch: &Scratch) {
++        if let Some((_, copy)) = scratch.cells
++            && let Some(pipeline) = self.pipeline(copy)
++        {
++            pass.set_pipeline(pipeline);
++            pass.set_bind_group(0, &scratch.base_bind_group, &[]);
++            pass.draw(0..3, 0..1);
++            return;
++        }
+         let Some(hash) = scratch.pipeline_hash else { return };
+         let Some(CompileState::Working(pipeline)) =
+             self.entries.iter().find(|e| e.hash == hash).map(|e| &e.state)
+@@ -162,6 +175,36 @@ impl Cache {
+         pass.set_bind_group(0, scratch.tex_bind_group.as_ref().unwrap_or(&scratch.base_bind_group), &[]);
+         pass.draw(0..3, 0..1);
+     }
++
++    /// Brings the one-texel-per-cell picture up to date for [`Self::draw_in_place`]. Whether it took a pass: not for a
++    /// shader without cells, nor while its uniforms stand still.
++    pub fn encode_cells(&self, encoder: &mut rune_gpu::CommandEncoder, scratch: &Scratch) -> bool {
++        let (Some((cell, copy)), Some(hash), Some(bind_group)) = (scratch.cells, scratch.pipeline_hash, &scratch.cell_bind_group) else { return false };
++        let (Some(pipeline), Some(_)) = (self.pipeline(hash), self.pipeline(copy)) else { return false };
++        let Some([w, h]) = clamp_viewport(scratch.size, scratch.texture.width(), scratch.texture.height()) else { return false };
++        if !scratch.cells_stale.swap(false, std::sync::atomic::Ordering::Relaxed) { return false; }
++        let mut pass = encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
++            label: Some("element shader cells"),
++            color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
++                view: &scratch.view,
++                depth_slice: None,
++                resolve_target: None,
++                ops: rune_gpu::Operations {
++                    load: rune_gpu::LoadOp::Clear(rune_gpu::Color::TRANSPARENT),
++                    store: rune_gpu::StoreOp::Store,
++                },
++            })],
++            ..Default::default()
++        });
++        // A pixel here sits at its cell's centre: the shader reads the same place it would from any pixel of the cell.
++        // Rounded up, so a last half cell gets its pixel: that squeezes the places read by less than the half cell that
++        // would take one out of its own cell.
++        pass.set_viewport(0.0, 0.0, (w / cell as f32).ceil(), (h / cell as f32).ceil(), 0.0, 1.0);
++        pass.set_pipeline(pipeline);
++        pass.set_bind_group(0, bind_group, &[]);
++        pass.draw(0..3, 0..1);
++        true
++    }
+ }
+ 
+ /// Per-target input texture, uniform buffer, and auxiliary image bindings for an active element
+@@ -173,6 +216,13 @@ pub struct Scratch {
+     pub base_bind_group: rune_gpu::BindGroup,
+     pub tex_bind_group: Option<rune_gpu::BindGroup>,
+     pub pipeline_hash: Option<u64>,
++    /// The cell side and the ready `ShaderSpec::cell_copy` pipeline of a shader drawn in place cell by cell: `texture`
++    /// then holds one texel per cell.
++    pub cells: Option<(u32, u64)>,
++    /// `base_bind_group` without `texture` in it, for the pass that draws into `texture`.
++    pub cell_bind_group: Option<rune_gpu::BindGroup>,
++    /// Whether `texture` is behind the uniforms.
++    pub cells_stale: std::sync::atomic::AtomicBool,
+     pub size: [f32; 2],
+     pub last_key: Option<(u64, [u32; 4], bool, u8)>,
+     pub pending_layer_rect: [f32; 4],
+@@ -293,9 +343,21 @@ impl Scratch {
+         }
+         let block = UniformBlock::from_draw_with_bound(draw, layer_rect, srgb_blend, bound_mask);
+         staging.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&block));
++        *self.cells_stale.get_mut() = true;
+         self.last_key = Some(key);
+     }
+ 
++    /// Turns drawing by cells on (`Some((side, copy pipeline))`) or off. Call it after [`Self::prepare`].
++    pub fn set_cells(&mut self, device: &rune_gpu::Device, cache: &Cache, cells: Option<(u32, u64)>) {
++        let cells = cells.filter(|_| self.tex_bind_group.is_none());
++        if self.cells == cells { return; }
++        self.cells = cells;
++        *self.cells_stale.get_mut() = true;
++        if cells.is_some() && self.cell_bind_group.is_none() {
++            self.cell_bind_group = Some(cache.create_bind_group(device, &cache.empty_view, &self.uniforms, [&cache.empty_view; MAX_SHADER_TEXTURES]));
++        }
++    }
++
+     #[allow(clippy::too_many_arguments)]
+     pub fn prepare(
+         &mut self,
+@@ -310,6 +372,7 @@ impl Scratch {
+         images: &[Option<(crate::upload::ImageSlotTexture, rune_gpu::BindGroup)>],
+         page_bindings: &crate::layers_core::page_bindings::PageBindings,
+     ) {
++        if self.pipeline_hash != Some(pipeline_hash) { *self.cells_stale.get_mut() = true; }
+         self.pipeline_hash = Some(pipeline_hash);
+         self.size = [layer_rect[2], layer_rect[3]];
+         self.pending_layer_rect = layer_rect;
+diff --git a/crates/rune-render-core/src/shaders/gradient_middle.wgsl b/crates/rune-render-core/src/shaders/gradient_middle.wgsl
+new file mode 100644
+index 0000000000..d7df63d70f
+--- /dev/null
++++ b/crates/rune-render-core/src/shaders/gradient_middle.wgsl
+@@ -0,0 +1,38 @@
++// Entry point put over `shader.wgsl` pinned to a gradient kind (`variant::pinned::gradient_middle_wgsl`): away from the
++// shape's edges and clips a borderless two-colour gradient (kind 4), or one stop segment of a straight linear one
++// (kind 11), is a mix of two colours. Everything here follows `fs_edges`'s order of operations.
++@fragment
++fn fs(i: Out) -> @location(0) vec4<f32> {
++    let segment = PINNED_KIND > 10.5;
++    let plain = select(i.params.x == 0.0, i.uv.z == 0.0 && i.uv.w == 0.0, segment);
++    if (plain && all(i.fade == vec4<u32>(0u)) && all(i.radii >= vec4<f32>(0.0))) {
++        let screen_win = i.pos.xy + projection.xy;
++        var screen = screen_win;
++        var spatial_a = 1.0;
++        if (i.spatial_id != 0u) {
++            let sp = eval_spatial(i.spatial_id, screen_win);
++            spatial_a = sp.z;
++            if (!(spatial_a > 0.0)) { return vec4<f32>(0.0); }
++            screen = screen_win - sp.xy;
++        }
++        let p = screen - i.rect.xy;
++        let q = min(p, i.rect.zw - p);
++        let hard = min(screen - i.clip.xy, i.clip.zw - screen);
++        let r = max(max(i.radii.x, i.radii.y), max(i.radii.z, i.radii.w));
++        if (min(q.x, q.y) >= max(i.params.z, 0.5) && max(q.x, q.y) >= r + max(i.params.z, 0.5) && min(hard.x, hard.y) >= 0.5) {
++            if (!segment) {
++                let t = clamp((screen.y - i.rect.y) / max(i.rect.w, 1.0), 0.0, 1.0);
++                return mix(i.fill, i.uv, t) * spatial_a;
++            }
++            let lower_open = i.params.x >= 1.5;
++            let upper_open = i.params.w >= 1.5;
++            let t0 = select(i.params.x, i.params.x - 2.0, lower_open);
++            let t1 = select(i.params.w, i.params.w - 2.0, upper_open);
++            let t = 0.5 + dot(screen - (i.rect.xy + i.rect.zw * 0.5), i.uv.xy);
++            if ((lower_open && t < t0) || (upper_open && t >= t1)) { return vec4<f32>(0.0); }
++            let u = select(clamp((t - t0) / (t1 - t0), 0.0, 1.0), select(0.0, 1.0, t >= t0), t1 <= t0 + 1e-6);
++            return mix(i.fill, i.border, u) * spatial_a;
++        }
++    }
++    return fs_edges(i);
++}
+diff --git a/crates/rune-render-core/src/shaders/image_middle.wgsl b/crates/rune-render-core/src/shaders/image_middle.wgsl
+new file mode 100644
+index 0000000000..9fbe04cf6d
+--- /dev/null
++++ b/crates/rune-render-core/src/shaders/image_middle.wgsl
+@@ -0,0 +1,31 @@
++// Entry point put over `image_fast.wgsl` (`variant::pinned::image_middle_wgsl`): a pixel at least half a pixel inside
++// every edge and clip, and clear of their rounded corners, has full coverage, so it is the tap alone. Everything here
++// follows `fs_edges`'s order of operations, so both give the same bits.
++fn inside(p: vec2<f32>, size: vec2<f32>, r: vec4<f32>) -> bool {
++    let q = min(p, size - p);
++    return min(q.x, q.y) >= 0.5 && max(q.x, q.y) >= max(max(r.x, r.y), max(r.z, r.w));
++}
++
++@fragment
++fn fs(i: Out) -> @location(0) vec4<f32> {
++    if (i.img_meta.z > 0.5 && g.flags.x > 0.5 && g.pad.x > 0.5) {
++        let screen_win = i.pos.xy + projection.xy;
++        var screen = screen_win;
++        var spatial_a = 1.0;
++        var clear = true;
++        if (i.spatial_id != 0u) {
++            let sn = spatial.nodes[min(i.spatial_id, 255u)];
++            spatial_a = sn.opacity;
++            clear = spatial_a > 0.0 && inside(screen_win - sn.clip.xy, sn.clip.zw - sn.clip.xy, vec4<f32>(0.0));
++            screen = screen_win - sn.offset;
++        }
++        if (clear && inside(screen - i.rect_half.xy, i.rect_half.zw * 2.0, i.radii)
++            && inside(screen - i.clip.xy, i.clip.zw - i.clip.xy, i.clip_radii)) {
++            let uv_pos = (screen - i.rect_half.xy) * i.uv_xform.zw / (i.rect_half.zw * 2.0);
++            let tex_dim = vec2<f32>(textureDimensions(images, 0));
++            let sample_uv = clamp(i.uv_xform.xy + uv_pos, i.uv_bounds.xy, i.uv_bounds.zw) / tex_dim;
++            return (textureSampleLevel(images_plain, image_sampler, sample_uv, 0.0) * i.img_meta.x) * spatial_a;
++        }
++    }
++    return fs_edges(i);
++}
+diff --git a/crates/rune-render-core/src/variant/pinned.rs b/crates/rune-render-core/src/variant/pinned.rs
+index dc08a6fa78..142377444f 100644
+--- a/crates/rune-render-core/src/variant/pinned.rs
++++ b/crates/rune-render-core/src/variant/pinned.rs
+@@ -723,11 +723,11 @@ fn make_pinned_vulkan(
+         PINNED_SLOT_SHADOW => pinned_classic_wgsl(Kind::Shadow.as_u32()).and_then(|w| slot(&w, "uber pinned shadow")),
+         PINNED_SLOT_GLYPH => pinned_wgsl(Kind::Glyph.as_u32()).and_then(|w| slot(&w, "uber pinned glyph")),
+         PINNED_SLOT_IMAGE => pinned_classic_wgsl(Kind::Image.as_u32()).and_then(|w| slot(&w, "uber pinned image")),
+-        PINNED_SLOT_IMAGE_FAST => slot(image_fast_wgsl(), "uber pinned image fast"),
++        PINNED_SLOT_IMAGE_FAST => slot(&image_middle_wgsl(), "uber pinned image fast"),
+         PINNED_SLOT_GLYPH_ATLAS => pinned_classic_wgsl(Kind::Glyph.as_u32()).and_then(|w| slot(&w, "uber pinned glyph atlas")),
+         PINNED_SLOT_LAYER => pinned_classic_wgsl(Kind::Layer.as_u32()).and_then(|w| slot(&w, "uber pinned layer")),
+-        super::PINNED_SLOT_GRADIENT => pinned_classic_wgsl(Kind::Gradient.as_u32()).and_then(|w| slot(&w, "uber pinned gradient")),
+-        super::PINNED_SLOT_RADIAL => pinned_classic_wgsl(Kind::Radial.as_u32()).and_then(|w| slot(&w, "uber pinned radial")),
++        super::PINNED_SLOT_GRADIENT => gradient_middle_wgsl(Kind::Gradient.as_u32()).and_then(|w| slot(&w, "uber pinned gradient")),
++        super::PINNED_SLOT_RADIAL => gradient_middle_wgsl(Kind::Radial.as_u32()).and_then(|w| slot(&w, "uber pinned radial")),
+         PINNED_SLOT_RECT_OPAQUE => compile(device, rect_opaque_wgsl(), |s| {
+             Renderer::pipeline_with_aux_blend(device, layout, s, format, "vs", "uber pinned rect opaque", None)
+         })
+@@ -778,3 +778,27 @@ fn make_pinned_macos(
+ #[cfg(all(test, not(target_arch = "wasm32")))]
+ #[path = "pinned_tests.rs"]
+ mod tests;
++
++/// `wgsl` with `middle`'s `fs` as its fragment entry point, and its own as `fs_edges`, which `middle` calls for whatever
++/// it leaves. On a tile-based GPU the maths per pixel is what a frame costs, and all but a shape's edge pixels need
++/// almost none of it. `wgsl` as it is when it has no such entry point.
++#[cfg(any(target_os = "android", target_os = "linux", test, feature = "test-hooks"))]
++fn with_middle(wgsl: &str, middle: &str) -> String {
++    const ENTRY: &str = "@fragment\nfn fs(i: Out)";
++    let wgsl = wgsl.replace("\r\n", "\n");
++    if wgsl.matches(ENTRY).count() != 1 { return wgsl; }
++    let mut out = wgsl.replacen(ENTRY, "fn fs_edges(i: Out)", 1);
++    out.push('\n');
++    out.push_str(middle);
++    out
++}
++
++/// `image_fast.wgsl` that takes one texture tap and nothing else away from an opaque picture's edges and clips.
++#[cfg(any(target_os = "android", target_os = "linux", test, feature = "test-hooks"))]
++pub fn image_middle_wgsl() -> String { with_middle(super::image_fast_wgsl(), include_str!("../shaders/image_middle.wgsl")) }
++
++/// Classic pinned to a gradient `kind` that only mixes two colours away from the shape's edges and clips.
++#[cfg(any(target_os = "android", target_os = "linux", test, feature = "test-hooks"))]
++pub fn gradient_middle_wgsl(kind: u32) -> Option<String> {
++    super::pinned_classic_wgsl(kind).map(|w| with_middle(&w, include_str!("../shaders/gradient_middle.wgsl")))
++}
+diff --git a/crates/rune-render-fx/src/layers/encode.rs b/crates/rune-render-fx/src/layers/encode.rs
+index 969fc58e40..171c0ae42f 100644
+--- a/crates/rune-render-fx/src/layers/encode.rs
++++ b/crates/rune-render-fx/src/layers/encode.rs
+@@ -357,7 +357,17 @@ impl LayersEncodeFxExt for crate::Renderer {
+                 if mip_degraded.is_degraded(index) && al.tiles.iter().any(|t| t.needs_render) { mip_degraded.mark_enclosing(&fx.plan, &fx.planner.dispositions, index); }
+                 continue;
+             }
+-            if self.shader_draws_in_place(index) { continue; }
++            if self.shader_draws_in_place(index) {
++                if let (Some(cache), Some(sh), Some(scratch)) = (
++                    self.layers.element_shaders.as_ref(),
++                    element_shader::hooks::get(),
++                    fx.targets[index].as_ref().and_then(|t| t.shader.as_ref()),
++                ) && (sh.encode_layer_shader_cells)(cache, encoder, scratch)
++                {
++                    self.frame_draw_counters.add_pass();
++                }
++                continue;
++            }
+             let Some(target) = mip_guard::render_target_or_note_reused(fx, index, disposition, encode_mask.as_deref(), &mut mip_degraded) else { continue };
+             let rect = disposition.rect();
+             let draw_view = target.shader.as_ref().filter(|s| s.active()).map_or(&target.view, |s| &s.view);
+diff --git a/crates/rune-render-fx/src/layers/prepare/cold.rs b/crates/rune-render-fx/src/layers/prepare/cold.rs
+index 958e1d721f..6bdc709d7f 100644
+--- a/crates/rune-render-fx/src/layers/prepare/cold.rs
++++ b/crates/rune-render-fx/src/layers/prepare/cold.rs
+@@ -187,6 +187,10 @@ pub(super) fn prepare_layer_shader(
+         device, cache, staging, draw, shader_idx, draw.spec.content_hash(),
+         rect, renderer.srgb_blend, &renderer.images, &renderer.layers.page_bindings,
+     );
++    // Only a shader drawn in place is drawn by cells (`shader_draws_in_place`), once its copy pipeline is ready.
++    let cell = if cfg!(any(target_os = "android", feature = "test-hooks")) && draw.spec.stands_alone() { draw.spec.cell_px() } else { 1 };
++    let copy = (cell > 1).then(|| element_shader::ShaderSpec::cell_copy(cell).content_hash()).filter(|&h| cache.pipeline(h).is_some());
++    t.shader.as_mut().unwrap().set_cells(device, cache, copy.map(|h| (cell, h)));
+ }
+ 
+ #[cold] #[inline(never)]
+@@ -225,7 +229,16 @@ pub(super) fn check_layer_shaders(renderer: &mut crate::Renderer, device: &rune_
+                 _ => cache.prepare_pipeline_sync_with_worker(device, spec, &mut renderer.element_shader_worker),
+             };
+             match status {
+-                element_shader::PipelineStatus::Ready(_) => {}
++                element_shader::PipelineStatus::Ready(_) => {
++                    #[cfg(all(not(target_arch = "wasm32"), any(target_os = "android", feature = "test-hooks")))]
++                    if spec.cell_px() > 1 && spec.stands_alone() {
++                        let copy = element_shader::ShaderSpec::cell_copy(spec.cell_px());
++                        let _ = match (&renderer.frame_wake, sync_compile) {
++                            (Some(wake), false) => cache.prepare_pipeline_async(device, &copy, &mut renderer.element_shader_worker, wake),
++                            _ => cache.prepare_pipeline_sync_with_worker(device, &copy, &mut renderer.element_shader_worker),
++                        };
++                    }
++                }
+                 element_shader::PipelineStatus::Pending => {
+                     fx.plan[i].shader = None;
+                     if pending == element_shader::ShaderPending::Hidden {
+diff --git a/crates/rune/src/render/element_shader/tests.rs b/crates/rune/src/render/element_shader/tests.rs
+index d04f412ea9..0ad22e69d8 100644
+--- a/crates/rune/src/render/element_shader/tests.rs
++++ b/crates/rune/src/render/element_shader/tests.rs
+@@ -841,3 +841,50 @@ fn fs_main(in: RuneShaderIn) -> @location(0) vec4<f32> {
+     assert_ne!(shots[0].0[0], shots[0].0[1], "the uniform change shows");
+     eprintln!("compared on {:?}", gpu.adapter.get_info().name);
+ }
++
++/// A shader that says it paints flat cells is drawn once per cell, and only when a uniform changes. Whole frames must
++/// match the same shader without the marker, byte for byte, on an odd-sized window too.
++#[test]
++fn gpu_shader_drawn_by_cells_matches_every_pixel_of_the_plain_one() {
++    let Some(gpu) = Gpu::test_headless() else { return };
++    const BODY: &str = r#"
++@fragment
++fn fs_main(in: RuneShaderIn) -> @location(0) vec4<f32> {
++    let cell = floor(in.uv * u_rune.size * u_rune.scale / 2.0);
++    let on = fract((cell.x + cell.y) * 0.5) * 2.0;
++    return rune_from_srgb(vec4<f32>(fract(cell.x * 0.137), on, rune_param(0u), 1.0));
++}
++"#;
++    struct State {
++        source: &'static str,
++        blue: Live<f32>,
++        shown: Live<f32>,
++    }
++    fn view(s: &State, _: &mut Cx<State>) -> El {
++        el().size(47.0, 53.0).fill(srgb_color(0.2, 0.4, 0.6))
++            .child(el().absolute(0.0, 0.0).size(47.0, 53.0).fill(Color::WHITE).live_opacity(&s.shown)
++                .shader(ElementShader::new(s.source).live_f32(&s.blue)))
++            .child(el().absolute(8.0, 8.0).size(12.0, 12.0).radius(4.0).fill(srgb_color(1.0, 0.0, 0.0)))
++    }
++    let cells: &'static str = Box::leak(format!("// rune-cells: 2\n{BODY}").into_boxed_str());
++    assert_eq!((ShaderSpec::new(cells).cell_px(), ShaderSpec::new(BODY).cell_px()), (2, 1));
++    let shots = [BODY, cells].map(|source| {
++        let mut rt = Runtime::new(State { source, blue: Live::new(0.1), shown: Live::new(1.0) }, view, (47.0, 53.0), Env::new(true, 1.0));
++        let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
++        let target = Offscreen::new(&gpu.device, 47, 53);
++        // Still, changed, still, half faded (its own layer), gone, back again unchanged, changed.
++        let frames: Vec<_> = [(0.1, 1.0), (0.9, 1.0), (0.9, 1.0), (0.9, 0.5), (0.9, 0.0), (0.9, 1.0), (0.3, 1.0)].into_iter().enumerate().map(|(n, (blue, shown))| {
++            rt.state.blue.set(blue);
++            rt.state.shown.set(shown);
++            rt.frame(n as f64 / 60.0);
++            renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
++            target.read(&gpu.device)
++        }).collect();
++        frames
++    });
++    for (n, (plain, cells)) in shots[0].iter().zip(&shots[1]).enumerate() {
++        assert!(plain == cells, "frame {n} differs in {} bytes", plain.iter().zip(cells).filter(|(a, b)| a != b).count());
++    }
++    assert_ne!(shots[1][0], shots[1][1], "the uniform change shows");
++    eprintln!("cells compared on {:?}", gpu.adapter.get_info().name);
++}
+diff --git a/crates/rune/src/render/spatial_node_tests.rs b/crates/rune/src/render/spatial_node_tests.rs
+index f96b600ac3..1ea734a9d0 100644
+--- a/crates/rune/src/render/spatial_node_tests.rs
++++ b/crates/rune/src/render/spatial_node_tests.rs
+@@ -927,3 +927,64 @@ fn tagged_kind_layer_bypasses_flat_and_applies_offset_opacity_and_cache_invalida
+     assert_ne!(px(&cpu_nested, 40, 36), px(&cpu_nested, 2, 2), "shifted child clip interior must draw");
+     assert_eq!(px(&cpu_nested, 56, 52), px(&cpu_nested, 2, 2), "unshifted child clip region must stay clear");
+ }
++
++/// Pictures and gradients take their shaders' short way (`image_middle.wgsl`, `gradient_middle.wgsl`) wherever no edge,
++/// corner or clip is near. Every pixel must be what the whole shader gives, scrolled, faded, clipped and rounded alike,
++/// and most must really have gone the short way.
++#[test]
++fn gpu_middles_of_pictures_and_gradients_match_the_whole_shader() {
++    let Some(gpu) = Gpu::test_headless() else { return };
++    crate::gpu::register_wgsl_compiler();
++    let format = rune_gpu::TextureFormat::Rgba8Unorm;
++    let size = (400u32, 300u32);
++    let (_, _, _, _, placed) = seed_assets();
++    let node = |offset: [f32; 2], opacity: f32, clip: [f32; 4]| SpatialNode { offset, opacity, clip, ..SpatialNode::IDENTITY };
++    let nodes = [SpatialNode::IDENTITY, node([3.0, -7.0], 1.0, [0.0, 10.0, 390.0, 290.0]), node([0.25, 6.6], 0.6, [8.5, 0.0, 380.25, 280.0])];
++    let mut scene = Vec::new();
++    for sid in 0..3u16 {
++        let y = 6.0 + sid as f32 * 96.0;
++        let image = |x: f32, w: f32, radii: [f32; 4], clip: [f32; 4], alpha: f32| Instance {
++            rect: [x, y, w, 80.0], radii, fill: [0.0, 0.0, 0.0, alpha],
++            params: [placed.page as f32, KIND_IMAGE, (shader_consts::IMAGE_FLAG_PREMULTIPLIED | shader_consts::IMAGE_FLAG_OPAQUE) as f32, 0.0],
++            uv: placed.rect.map(|v| v as f32), clip, ..Instance::zeroed()
++        }.with_spatial_id(sid);
++        scene.push(image(4.0, 70.0, [0.0; 4], NO_CLIP, 1.0));
++        scene.push(image(78.3, 60.5, [12.0, 0.0, 30.0, 4.0], [70.0, y + 8.5, 130.0, y + 70.0], 0.7));
++        scene.push(Instance { fade: pack_fade([0.0; 4], [150.0, y, 200.0, y + 80.0], [150.0, y, 200.0, y + 80.0]), ..image(144.0, 60.0, [0.0; 4], [150.0, y, 200.0, y + 80.0], 1.0) });
++        let gradient = |x: f32, kind: f32, radii: [f32; 4], a: [f32; 4], b: [f32; 4], params: [f32; 2], uv: [f32; 4]| Instance {
++            rect: [x, y, 56.0, 80.0], radii, fill: a, border: if kind == KIND_RADIAL { b } else { [0.0; 4] },
++            params: [params[0], kind, 0.0, params[1]], uv: if kind == KIND_RADIAL { uv } else { b }, clip: NO_CLIP, ..Instance::zeroed()
++        }.with_spatial_id(sid);
++        let (red, clear) = ([0.8, 0.2, 0.2, 1.0], [0.0; 4]);
++        scene.push(gradient(208.0, KIND_GRADIENT, [0.0; 4], red, clear, [0.0, 1.0], [0.0; 4]));
++        scene.push(gradient(268.0, KIND_RADIAL, [9.0; 4], red, clear, [0.2, 2.7], [0.0, 1.0 / 80.0, 0.0, 0.0]));
++        scene.push(gradient(328.0, KIND_RADIAL, [0.0; 4], clear, red, [2.1, 0.9], [1.0 / 56.0, 0.0, 0.0, 0.0]));
++    }
++    let target = Offscreen::with_format(&gpu.device, size.0, size.1, format);
++    let magenta = |w: String| w.replace("return fs_edges(i);", "return vec4<f32>(1.0, 0.0, 1.0, 1.0);");
++    let whole = [variant::image_fast_wgsl().to_owned(), variant::pinned_classic_wgsl(4).unwrap(), variant::pinned_classic_wgsl(11).unwrap()];
++    let middle = [variant::pinned::image_middle_wgsl(), variant::pinned::gradient_middle_wgsl(4).unwrap(), variant::pinned::gradient_middle_wgsl(11).unwrap()];
++    assert!(middle.iter().zip(&whole).all(|(m, w)| m != w), "the shaders kept their entry points");
++    let marked = middle.clone().map(magenta);
++    let shots = [whole, middle, marked].map(|wgsl| {
++        let (mut text, _, _, mut images, _) = seed_assets();
++        let mut r = Renderer::try_create(&gpu.device, format, false).expect("renderer");
++        r.set_srgb_blend(true);
++        r.pinned_building.cancel_and_join();
++        let mut slots: Vec<Option<rune_gpu::RenderPipeline>> = (0..variant::PINNED_SLOTS).map(|_| None).collect();
++        for (slot, wgsl) in [variant::PINNED_SLOT_IMAGE_FAST, variant::PINNED_SLOT_GRADIENT, variant::PINNED_SLOT_RADIAL].into_iter().zip(wgsl) {
++            let shader = dxbc::Shaders::one(gpu.device.create_shader_module(rune_gpu::ShaderModuleDescriptor { label: None, source: rune_gpu::ShaderSource::Wgsl(wgsl.into()) }));
++            slots[slot] = Some(Renderer::pipeline_with_blend(&gpu.device, &r.layout, &shader, format, r.vertex_entry, "middle test", Some(blend_state(Blend::SourceOver))));
++        }
++        r.pinned = Some(slots);
++        r.set_spatial_nodes(&nodes);
++        r.prepare_ui(&gpu.device, &gpu.queue, &mut text.atlas, &scene, size);
++        r.upload_images(&gpu.device, &gpu.queue, &mut images);
++        draw_once(&gpu, &mut r, &target)
++    });
++    let edges = shots[2].chunks(4).filter(|p| p[0] == 255 && p[1] == 0 && p[2] == 255).count();
++    let drawn = shots[0].chunks(4).filter(|p| p[..3] != shots[0][..3]).count();
++    eprintln!("middles compared on {:?}: {edges} of {drawn} drawn pixels went the long way", gpu.adapter.get_info().name);
++    assert_eq!((max_diff(&shots[0], &shots[1]), diff_count(&shots[0], &shots[1])), (0, 0));
++    assert!(edges > 0 && edges * 4 < drawn, "{edges} of {drawn}");
++}

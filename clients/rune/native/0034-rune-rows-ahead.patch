@@ -1,0 +1,226 @@
+rune-rows-ahead: the time left after a frame builds the next row of a grid, so scrolling to it only scrolls
+
+---
+ crates/rune-runtime/src/runtime/api/frame.rs  |  7 +++
+ .../src/runtime/motion/timer_wake.rs          |  6 ++
+ .../src/runtime/motion/tracks/growth.rs       |  3 +-
+ .../rune-runtime/src/runtime/paint/spatial.rs |  4 +-
+ .../src/runtime/virtual_list/window.rs        | 26 ++++++++
+ .../rune/src/platform/android/surface/draw.rs | 14 +++++
+ crates/rune/src/render/spatial_tree_tests.rs  | 59 +++++++++++++++++++
+ 7 files changed, 117 insertions(+), 2 deletions(-)
+
+diff --git a/crates/rune-runtime/src/runtime/api/frame.rs b/crates/rune-runtime/src/runtime/api/frame.rs
+index 4fb085e799..7ec3aa4e4e 100644
+--- a/crates/rune-runtime/src/runtime/api/frame.rs
++++ b/crates/rune-runtime/src/runtime/api/frame.rs
+@@ -108,6 +108,13 @@ impl<S: 'static> Runtime<S> {
+         out
+     }
+ 
++    /// See [`RuntimeCore::build_ahead`].
++    #[doc(hidden)] pub fn build_ahead(&mut self) -> bool {
++        let mut out = false;
++        self.run_frame_step(&mut |core, app| out = core.build_ahead(app));
++        out
++    }
++
+     #[inline(always)]
+     #[doc(hidden)] pub fn hidden_timer_frame(&mut self) {
+         self.with_scoped_driver(|core, app| core.hidden_timer_frame(app));
+diff --git a/crates/rune-runtime/src/runtime/motion/timer_wake.rs b/crates/rune-runtime/src/runtime/motion/timer_wake.rs
+index f30a0548ca..f8cdc41b51 100644
+--- a/crates/rune-runtime/src/runtime/motion/timer_wake.rs
++++ b/crates/rune-runtime/src/runtime/motion/timer_wake.rs
+@@ -58,6 +58,10 @@ use wall::WallWakeState;
+     /// Distinct `(node_idx, node_id)` entries mutated by direct unsmoothed `Property::Fill` bindings.
+     #[doc(hidden)] pub last_latch_direct_fills: Vec<(usize, rune_motion::NodeId)>,
+     /// True during `step_motion` when `frame_step` permits the direct `live_fill` in-place patch.
++    /// This step mounts any overscan row still missing, not only one the scroll is about to need (`build_ahead`).
++    #[doc(hidden)] pub fill_ahead: bool,
++    /// How long the last `build_ahead` that had a row to build took.
++    #[doc(hidden)] pub ahead_took: std::time::Duration,
+     #[doc(hidden)] pub frame_direct_fill_candidate: bool,
+     /// True when the latest `latch_live` touched only active unsmoothed Opacity/Offset `Tween`s.
+     #[doc(hidden)] pub last_latch_only_quiet_tracks: bool,
+@@ -139,6 +143,8 @@ impl FrameState {
+             last_latch_mutated: false,
+             last_latch_only_direct_fills: false,
+             last_latch_direct_fills: Vec::new(),
++            fill_ahead: false,
++            ahead_took: std::time::Duration::ZERO,
+             frame_direct_fill_candidate: false,
+             last_latch_only_quiet_tracks: false,
+             last_latch_quiet_tracks: Vec::new(),
+diff --git a/crates/rune-runtime/src/runtime/motion/tracks/growth.rs b/crates/rune-runtime/src/runtime/motion/tracks/growth.rs
+index 23a6ab5761..69e099844b 100644
+--- a/crates/rune-runtime/src/runtime/motion/tracks/growth.rs
++++ b/crates/rune-runtime/src/runtime/motion/tracks/growth.rs
+@@ -125,7 +125,8 @@ impl RuntimeCore {
+         let win_scale = f64::from(self.time_scale.max(0.0));
+         let mut moving = false;
+         let mut placed = false;
+-        let mut stay_active = !(dt.is_finite() && dt > 0.0);
++        // A step that takes no time settles nothing, but `build_ahead`'s only adds rows: each row below says whether it moves.
++        let mut stay_active = !(dt.is_finite() && dt > 0.0) && !self.frame.fill_ahead;
+         let (mut restored, mut gave, mut landed_shut) = (Vec::new(), Vec::new(), Vec::new());
+         // Step stacks bottom-up (descending pre-order tree index) so inner stacks update their
+         // presented extents before enclosing stacks refresh `nested_deficits`.
+diff --git a/crates/rune-runtime/src/runtime/paint/spatial.rs b/crates/rune-runtime/src/runtime/paint/spatial.rs
+index aa674a016d..270b760f57 100644
+--- a/crates/rune-runtime/src/runtime/paint/spatial.rs
++++ b/crates/rune-runtime/src/runtime/paint/spatial.rs
+@@ -250,6 +250,8 @@ struct FlattenSlot { off_pt: [f64; 2], phase_px: [f64; 2], vis_win: [f32; 4], fa
+ /// Per-frame CPU spatial hierarchy and flattened GPU/CPU [`SpatialNode`] uniform table.
+ #[derive(Default)]
+ #[doc(hidden)] pub struct SpatialTree {
++    /// Choose each scrollport's painted window afresh around where it stands, not keep one that still covers it (`build_ahead`).
++    #[doc(hidden)] pub recenter: bool,
+     #[doc(hidden)] pub nodes: Vec<SpatialNode>, offsets_pt: Vec<[f32; 2]>, #[doc(hidden)] pub entries: Vec<SpatialEntry>,
+     #[doc(hidden)] pub active_stack: Vec<(usize, u16)>, #[doc(hidden)] pub prev_scopes: Vec<PrevSpatialScope>,
+     #[doc(hidden)] pub prev_node_sid: Vec<u16>, #[doc(hidden)] pub cur_node_sid: Vec<u16>,
+@@ -580,7 +582,7 @@ impl SpatialTree {
+                 .filter(|ps| ps.node_id == entry.node_id && ps.parent == entry.parent && ps.kind == entry.kind)
+                 .or_else(|| self.prev_scopes.iter().skip(1).find(|ps| ps.node_id == entry.node_id && ps.parent == entry.parent && ps.kind == entry.kind))
+                 .copied();
+-            let prev_hit = prev_scope.filter(|ps| {
++            let prev_hit = prev_scope.filter(|_| !(self.recenter && entry.is_scroll())).filter(|ps| {
+                 let pp = ps.populated_local_rect;
+                 pp[2] > pp[0] && pp[3] > pp[1]
+                     && vis[0] >= pp[0] && vis[1] >= pp[1] && vis[2] <= pp[2] && vis[3] <= pp[3]
+diff --git a/crates/rune-runtime/src/runtime/virtual_list/window.rs b/crates/rune-runtime/src/runtime/virtual_list/window.rs
+index 8befbacadc..05339fe0b4 100644
+--- a/crates/rune-runtime/src/runtime/virtual_list/window.rs
++++ b/crates/rune-runtime/src/runtime/virtual_list/window.rs
+@@ -278,6 +278,31 @@ impl types::TreeState {
+ }
+ 
+ impl RuntimeCore {
++    /// Whether a list on screen still has an overscan row to mount, and nothing else waits for the next frame.
++    #[doc(hidden)] pub fn has_row_to_build_ahead(&self) -> bool {
++        if self.commit.virtuals.is_empty() || self.commit.dirty || self.commit.relayout || !self.frame.queue.is_empty() || self.has_queued_raw_touch() {
++            return false;
++        }
++        self.commit.virtuals.iter().any(|(path, v)| {
++            let Some(i) = self.tree.id_of_path(path).and_then(|id| self.tree.index_of_id(id)) else { return false };
++            if self.tree.node(i).hidden() || self.subtree_exiting(i) { return false; }
++            let (offset, pinned) = self.tree.virtual_window_offset(self.tree.geom(&self.commit.layout), &self.scroll.scrolls, &self.motion, path, v);
++            !pinned && v.unfilled(offset, false) > 0
++        })
++    }
++
++    /// Uses the time left after a frame to build and paint the next overscan row where the page stands, so that the
++    /// frame that scrolls it into reach only scrolls. Motion and the page stay as drawn: the step takes no time.
++    #[doc(hidden)] pub fn build_ahead(&mut self, app: &mut dyn AppDriver) -> bool {
++        if !self.has_row_to_build_ahead() { return false; }
++        let started = crate::time::now();
++        (self.frame.fill_ahead, self.paint.spatial.recenter) = (true, true);
++        self.frame_split(app, 0.0, 0.0);
++        (self.frame.fill_ahead, self.paint.spatial.recenter) = (false, false);
++        self.frame.ahead_took = started.elapsed();
++        true
++    }
++
+     #[doc(hidden)] pub fn virtual_window_changed_impl(&self) -> bool {
+         self.commit.virtuals.iter().any(|(path, v)| self.wants_window(path, v))
+             || self.virtual_items_changed()
+@@ -522,6 +547,7 @@ impl RuntimeCore {
+             return true;
+         }
+         let (offset, pinned) = self.tree.virtual_window_offset(self.tree.geom(&self.commit.layout), &self.scroll.scrolls, &self.motion, path, v);
++        if self.frame.fill_ahead && !pinned && v.unfilled(offset, false) > 0 { return true; }
+         if !v.needs_window(offset, pinned) {
+             return false;
+         }
+diff --git a/crates/rune/src/platform/android/surface/draw.rs b/crates/rune/src/platform/android/surface/draw.rs
+index 91767ada71..6cf8ddf874 100644
+--- a/crates/rune/src/platform/android/surface/draw.rs
++++ b/crates/rune/src/platform/android/surface/draw.rs
+@@ -932,6 +932,20 @@ impl FrameHost for PageDraw<'_> {
+         deliver_sync_touch_present(self.frame_reports, sync_touch);
+         self.page.run_on_frame_drawn();
+ 
++        // A row of a grid can take most of a frame to build and paint. A frame that was done early builds the next one
++        // now, when it is likely to be done before the next frame starts: one that runs over costs that frame instead.
++        let period = std::time::Duration::from_secs_f64(1.0 / self.refresh_hz.unwrap_or(60.0).max(30.0));
++        if info.animating && !self.page.has_compositor() {
++            let used = self.target.frame_start.unwrap_or(t0).elapsed();
++            if used + self.page.core().frame.ahead_took < period {
++                self.page.with_driver(&mut |rt, app| { rt.build_ahead(app); });
++            } else {
++                // One slow step must not rule out the rest.
++                let took = &mut self.page.core_mut().frame.ahead_took;
++                *took = *took * 9 / 10;
++            }
++        }
++
+         let keep_ticking = self.keep_ticking(info.animating, false);
+         let rt = self.page.core();
+         let cpu_us = submitted.saturating_duration_since(t0).as_micros().saturating_sub(self.acquire_dur.as_micros()) as u64;
+diff --git a/crates/rune/src/render/spatial_tree_tests.rs b/crates/rune/src/render/spatial_tree_tests.rs
+index c11fe65e12..1a878f036c 100644
+--- a/crates/rune/src/render/spatial_tree_tests.rs
++++ b/crates/rune/src/render/spatial_tree_tests.rs
+@@ -1072,3 +1072,62 @@ fn a_page_kept_off_scroll_only_frames_for_a_moment_gets_them_back_while_it_scrol
+         assert!(hits(&rt) - before >= 15, "{} scroll-only frames of 30", hits(&rt) - before);
+     });
+ }
++
++thread_local! {
++    static IN_FRAME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
++    static WHOLE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
++    static ROWS: std::cell::Cell<[usize; 2]> = const { std::cell::Cell::new([0; 2]) };
++}
++
++/// `Runtime::build_ahead` after each frame mounts a grid's rows before the scroll needs them: every frame looks as it does
++/// without it, and none has to build a row itself.
++#[test]
++fn rows_built_after_a_frame_leave_none_to_build_in_one_and_draw_the_same() {
++    fn grid(_: &(), _: &mut Cx<()>) -> El {
++        let cells = |r: usize| row().w_full().gap(6.0).children((0..3).map(move |c| {
++            col().key(format!("c{r}-{c}")).size(46.0, 60.0).gap(3.0)
++                .child(el().size(46.0, 44.0).radius(5.0).fill(rgb(0.1 + 0.11 * ((r * 3 + c) % 8) as f32, 0.4, 0.8 - 0.1 * (r % 6) as f32)))
++                .child(el().size(30.0, 8.0).fill(rgb(0.9, 0.2 * (c as f32), 0.3)))
++        }));
++        col().key("page").w_full().h_full().scroll(ScrollSpec::default()).child(
++            col().key("rows").w_full().growth(GrowthSpec::default()).virtual_rows(120, 60.0, |_: &(), r| format!("r{r}").into(), move |_: &(), r| {
++                let at = usize::from(!IN_FRAME.get());
++                ROWS.with(|n| { let mut v = n.get(); v[at] += 1; n.set(v); });
++                cells(r)
++            }))
++    }
++    let mut plain = with_spatial_nodes_enabled(true, || new_rt(grid, (160.0, 240.0), 1.0));
++    let mut ahead = with_spatial_nodes_enabled(true, || new_rt(grid, (160.0, 240.0), 1.0));
++    let mut step = |rt: &mut Runtime<()>, y: f64, build: bool| with_spatial_nodes_enabled(true, || {
++        set_scroll(rt, "page", None, Some(y));
++        IN_FRAME.set(true);
++        let full = rt.core().paint.spatial.full_builds;
++        rt.frame(1.0 / 120.0);
++        WHOLE.set(rt.core().paint.spatial.full_builds - full);
++        IN_FRAME.set(false);
++        if build { rt.build_ahead(); }
++    });
++    for _ in 0..12 { step(&mut plain, 0.0, false); step(&mut ahead, 0.0, true); }
++    let mut late = [0usize; 2];
++    let mut trail = [String::new(), String::new()];
++    let mut y = 0.0f64;
++    // Down fast, down slowly, back up, and still.
++    for k in 0..260 {
++        y = (y + match k { 0..=99 => 23.0, 100..=149 => 4.0, 150..=239 => -21.0, _ => 0.0 }).max(0.0);
++        for (n, (rt, build)) in [(&mut plain, false), (&mut ahead, true)].into_iter().enumerate() {
++            ROWS.set([0; 2]);
++            step(rt, y, build);
++            trail[n].push(match (WHOLE.get(), ROWS.get()[0]) { (0, _) => '.', (_, 0) => 'P', _ => 'b' });
++            late[n] += ROWS.get()[0];
++        }
++        assert_eq!(max_channel_diff(&render_cpu(&plain, 160, 240), &render_cpu(&ahead, 160, 240)), 0, "frame {k} at {y}");
++    }
++    eprintln!("plain {}\nahead {}", trail[0], trail[1]);
++    eprintln!("rows built inside frames: {} without, {} with", late[0], late[1]);
++    assert!(late[0] > 30 && late[1] == 0, "{late:?}");
++    let whole = |t: &str| t.chars().filter(|&c| c != '.').count();
++    assert!(whole(&trail[0]) > 60 && whole(&trail[1]) == 0, "frames that painted the whole page: {trail:?}");
++    let commits = ahead.stats.commits;
++    for _ in 0..10 { step(&mut ahead, y, true); }
++    assert_eq!(ahead.stats.commits, commits, "a filled grid at rest builds nothing");
++}

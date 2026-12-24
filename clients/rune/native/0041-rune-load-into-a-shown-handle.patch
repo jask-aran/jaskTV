@@ -1,0 +1,60 @@
+rune-load-into-a-shown-handle: a picture can load into a handle the page already draws, so its arrival needs no new view
+
+---
+ crates/rune-image/src/cache.rs      |  6 +++++-
+ crates/rune-image/src/cache/load.rs | 11 +++++++++++
+ 2 files changed, 16 insertions(+), 1 deletion(-)
+
+diff --git a/crates/rune-image/src/cache.rs b/crates/rune-image/src/cache.rs
+index 87c6b3b516..f8c694c2cc 100644
+--- a/crates/rune-image/src/cache.rs
++++ b/crates/rune-image/src/cache.rs
+@@ -281,6 +281,8 @@ pub struct ImageCache {
+     waker: rune_core::Waker,
+     default_limits: ImageLimits,
+     persistent: Option<crate::PersistentCache>,
++    /// The handle the load now running on that thread is to fill (`ImageCache::load_keyed_into`).
++    pub(crate) adopt: Mutex<Option<(std::thread::ThreadId, Pixels)>>,
+     #[cfg(all(any(test, feature = "test-hooks"), not(all(target_arch = "wasm32", target_os = "unknown"))))]
+     test_gpu_epoch: u64,
+ }
+@@ -293,6 +295,7 @@ impl ImageCache {
+             waker,
+             default_limits: ImageLimits::new(),
+             persistent: None,
++            adopt: Mutex::new(None),
+             #[cfg(all(any(test, feature = "test-hooks"), not(all(target_arch = "wasm32", target_os = "unknown"))))]
+             test_gpu_epoch: crate::gpu_upload::test_scope::current_thread_epoch(),
+         }
+@@ -740,7 +743,8 @@ impl ImageCache {
+         };
+         let reload = crate::gpu_only::ReloadInput::from_input(&input)
+             .map(|input| ReloadSpec { input, svg_fonts: svg_fonts.clone(), waker: self.waker.clone() });
+-        let image = Image::new(self.new_state(id, Pixels::from_url(url, srcset), reload));
++        let held = self.adopt.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(by, _)| *by == std::thread::current().id()).map(|(_, pixels)| pixels);
++        let image = Image::new(self.new_state(id, held.unwrap_or_else(|| Pixels::from_url(url, srcset)), reload));
+         entries.insert(id, Arc::downgrade(image.state()));
+         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+         if let Some((path, hdr)) = ktx2_header {
+diff --git a/crates/rune-image/src/cache/load.rs b/crates/rune-image/src/cache/load.rs
+index 56428ee9ba..5d4603a43c 100644
+--- a/crates/rune-image/src/cache/load.rs
++++ b/crates/rune-image/src/cache/load.rs
+@@ -175,6 +175,17 @@ impl ImageCache {
+         }
+     }
+ 
++    /// [`Self::load_keyed`] into a handle elements already draw: `pixels`, made with [`Pixels::new`] and not loaded into
++    /// before, fills in place once decoded, so a page showing it needs no new view. `false` beside the image when
++    /// `key` was already live under a handle of its own: `pixels` then stays empty and the view must take the image's.
++    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
++    pub fn load_keyed_into(&self, key: ImageId, bytes: impl Into<Arc<[u8]>>, pixels: &crate::Pixels) -> (Image, bool) {
++        *self.adopt.lock().unwrap_or_else(|e| e.into_inner()) = Some((std::thread::current().id(), pixels.clone()));
++        let image = self.load_keyed(key, bytes);
++        let adopted = self.adopt.lock().unwrap_or_else(|e| e.into_inner()).take().is_none();
++        (image, adopted)
++    }
++
+     fn load_keyed_unbounded(&self, key: ImageId, bytes: impl Into<Arc<[u8]>>) -> Image {
+         let svg_fonts = SvgFontSnapshot::capture();
+         let mut hash = rune_core::blake3::Hasher::new();

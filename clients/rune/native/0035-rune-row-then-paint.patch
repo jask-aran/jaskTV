@@ -1,0 +1,112 @@
+rune-row-then-paint: the time left after a frame builds a row and the next frame paints it, so neither does both
+
+---
+ crates/rune-runtime/src/runtime/frame/step.rs     |  7 ++++++-
+ .../rune-runtime/src/runtime/motion/timer_wake.rs |  3 +++
+ .../src/runtime/motion/tracks/growth.rs           |  3 +--
+ .../src/runtime/virtual_list/window.rs            | 15 +++++++++------
+ crates/rune/src/render/spatial_tree_tests.rs      |  2 +-
+ 5 files changed, 20 insertions(+), 10 deletions(-)
+
+diff --git a/crates/rune-runtime/src/runtime/frame/step.rs b/crates/rune-runtime/src/runtime/frame/step.rs
+index e5b188fd32..db3204cd1e 100644
+--- a/crates/rune-runtime/src/runtime/frame/step.rs
++++ b/crates/rune-runtime/src/runtime/frame/step.rs
+@@ -61,7 +61,10 @@ impl RuntimeCore {
+         } else {
+             0
+         };
+-        let commits0 = self.commit.commits;
++        // A row `build_ahead` committed after the last frame is this frame's to mount, report and paint, around where
++        // the page stands now.
++        let ahead = std::mem::take(&mut self.frame.commit_ahead);
++        let commits0 = self.commit.commits - u64::from(ahead);
+         let retained_splices0 = self.commit.retained.stats.splices;
+         let view_commits0 = self.commit.view_commits();
+         let shaped0 = self.text.shaped;
+@@ -614,7 +617,9 @@ impl RuntimeCore {
+             frame_active_shape_candidate,
+         );
+         self.motion.set_live_latched(live_animating);
++        self.paint.spatial.recenter = ahead;
+         let mut animating = self.step_motion(app, dt, instant_scroll, commits0 == 0 || instant_scroll);
++        self.paint.spatial.recenter = false;
+         let extra_anim =
+             live_animating || live_size.layout_reads_moved || self.host.keyboard_inset_animating();
+         animating |= extra_anim;
+diff --git a/crates/rune-runtime/src/runtime/motion/timer_wake.rs b/crates/rune-runtime/src/runtime/motion/timer_wake.rs
+index f8cdc41b51..8fac86b513 100644
+--- a/crates/rune-runtime/src/runtime/motion/timer_wake.rs
++++ b/crates/rune-runtime/src/runtime/motion/timer_wake.rs
+@@ -60,6 +60,8 @@ use wall::WallWakeState;
+     /// True during `step_motion` when `frame_step` permits the direct `live_fill` in-place patch.
+     /// This step mounts any overscan row still missing, not only one the scroll is about to need (`build_ahead`).
+     #[doc(hidden)] pub fill_ahead: bool,
++    /// `build_ahead` committed a row since the last frame, which the next frame counts as its own commit.
++    #[doc(hidden)] pub commit_ahead: bool,
+     /// How long the last `build_ahead` that had a row to build took.
+     #[doc(hidden)] pub ahead_took: std::time::Duration,
+     #[doc(hidden)] pub frame_direct_fill_candidate: bool,
+@@ -144,6 +146,7 @@ impl FrameState {
+             last_latch_only_direct_fills: false,
+             last_latch_direct_fills: Vec::new(),
+             fill_ahead: false,
++            commit_ahead: false,
+             ahead_took: std::time::Duration::ZERO,
+             frame_direct_fill_candidate: false,
+             last_latch_only_quiet_tracks: false,
+diff --git a/crates/rune-runtime/src/runtime/motion/tracks/growth.rs b/crates/rune-runtime/src/runtime/motion/tracks/growth.rs
+index 69e099844b..23a6ab5761 100644
+--- a/crates/rune-runtime/src/runtime/motion/tracks/growth.rs
++++ b/crates/rune-runtime/src/runtime/motion/tracks/growth.rs
+@@ -125,8 +125,7 @@ impl RuntimeCore {
+         let win_scale = f64::from(self.time_scale.max(0.0));
+         let mut moving = false;
+         let mut placed = false;
+-        // A step that takes no time settles nothing, but `build_ahead`'s only adds rows: each row below says whether it moves.
+-        let mut stay_active = !(dt.is_finite() && dt > 0.0) && !self.frame.fill_ahead;
++        let mut stay_active = !(dt.is_finite() && dt > 0.0);
+         let (mut restored, mut gave, mut landed_shut) = (Vec::new(), Vec::new(), Vec::new());
+         // Step stacks bottom-up (descending pre-order tree index) so inner stacks update their
+         // presented extents before enclosing stacks refresh `nested_deficits`.
+diff --git a/crates/rune-runtime/src/runtime/virtual_list/window.rs b/crates/rune-runtime/src/runtime/virtual_list/window.rs
+index 05339fe0b4..e2a8465db2 100644
+--- a/crates/rune-runtime/src/runtime/virtual_list/window.rs
++++ b/crates/rune-runtime/src/runtime/virtual_list/window.rs
+@@ -291,14 +291,17 @@ impl RuntimeCore {
+         })
+     }
+ 
+-    /// Uses the time left after a frame to build and paint the next overscan row where the page stands, so that the
+-    /// frame that scrolls it into reach only scrolls. Motion and the page stay as drawn: the step takes no time.
++    /// Uses the time left after a frame to build the next overscan row where the page stands. The next frame takes the
++    /// commit as its own and paints it, so no frame does both; the row is off screen, so nothing shows late.
+     #[doc(hidden)] pub fn build_ahead(&mut self, app: &mut dyn AppDriver) -> bool {
+-        if !self.has_row_to_build_ahead() { return false; }
++        if self.frame.commit_ahead || self.settled || self.stale() || !self.has_row_to_build_ahead() { return false; }
+         let started = crate::time::now();
+-        (self.frame.fill_ahead, self.paint.spatial.recenter) = (true, true);
+-        self.frame_split(app, 0.0, 0.0);
+-        (self.frame.fill_ahead, self.paint.spatial.recenter) = (false, false);
++        let commits = self.commit.commits;
++        self.frame.fill_ahead = true;
++        self.commit_virtual_scroll(app, &Tx::default());
++        self.frame.fill_ahead = false;
++        self.frame.commit_ahead = self.commit.commits != commits;
++        self.paint.repaint_pending |= self.frame.commit_ahead;
+         self.frame.ahead_took = started.elapsed();
+         true
+     }
+diff --git a/crates/rune/src/render/spatial_tree_tests.rs b/crates/rune/src/render/spatial_tree_tests.rs
+index 1a878f036c..12b471ccdc 100644
+--- a/crates/rune/src/render/spatial_tree_tests.rs
++++ b/crates/rune/src/render/spatial_tree_tests.rs
+@@ -1126,7 +1126,7 @@ fn rows_built_after_a_frame_leave_none_to_build_in_one_and_draw_the_same() {
+     eprintln!("rows built inside frames: {} without, {} with", late[0], late[1]);
+     assert!(late[0] > 30 && late[1] == 0, "{late:?}");
+     let whole = |t: &str| t.chars().filter(|&c| c != '.').count();
+-    assert!(whole(&trail[0]) > 60 && whole(&trail[1]) == 0, "frames that painted the whole page: {trail:?}");
++    assert!(whole(&trail[1]) < whole(&trail[0]) && !trail[1].contains("PP"), "frames that painted the whole page: {trail:?}");
+     let commits = ahead.stats.commits;
+     for _ in 0..10 { step(&mut ahead, y, true); }
+     assert_eq!(ahead.stats.commits, commits, "a filled grid at rest builds nothing");

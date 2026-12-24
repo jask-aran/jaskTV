@@ -1,0 +1,346 @@
+rune-shader-only-where-it-shows: rows of a whole-window shader under solid boxes are not drawn
+
+---
+ .../src/element_shader/hooks.rs               |  4 +-
+ .../src/element_shader/scratch.rs             | 25 +++++--
+ .../rune-render-core/src/layers_core/mod.rs   |  3 +
+ crates/rune-render-core/src/upload.rs         |  2 +
+ crates/rune-render-core/src/upload/seen.rs    | 72 +++++++++++++++++++
+ crates/rune-render-core/src/upload/spatial.rs |  3 +-
+ crates/rune-render-fx/src/layers/encode.rs    | 15 +++-
+ .../rune/src/render/element_shader/tests.rs   | 61 ++++++++++++++++
+ 8 files changed, 175 insertions(+), 10 deletions(-)
+ create mode 100644 crates/rune-render-core/src/upload/seen.rs
+
+diff --git a/crates/rune-render-core/src/element_shader/hooks.rs b/crates/rune-render-core/src/element_shader/hooks.rs
+index 98ecf7daed..55f3ad2a9d 100644
+--- a/crates/rune-render-core/src/element_shader/hooks.rs
++++ b/crates/rune-render-core/src/element_shader/hooks.rs
+@@ -19,8 +19,8 @@ pub struct ElementShaderRenderHooks {
+         fn(&mut Renderer, &rune_gpu::Device, &rune_staging::Staging, usize, usize, [f32; 4]),
+     pub encode_layer_shader:
+         fn(&Cache, &mut rune_gpu::CommandEncoder, &Scratch, &rune_gpu::TextureView),
+-    pub draw_layer_shader_in_place: fn(&Cache, &mut rune_gpu::RenderPass<'_>, &Scratch),
+-    pub encode_layer_shader_cells: fn(&Cache, &mut rune_gpu::CommandEncoder, &Scratch) -> bool,
++    pub draw_layer_shader_in_place: fn(&Cache, &mut rune_gpu::RenderPass<'_>, &Scratch, [u32; 2]),
++    pub encode_layer_shader_cells: fn(&Cache, &mut rune_gpu::CommandEncoder, &Scratch, [u32; 2]) -> bool,
+     pub cancel_worker_pending: fn(&mut CompileWorker),
+     pub detach_shared_watchers: fn(&mut CompileWorker),
+ }
+diff --git a/crates/rune-render-core/src/element_shader/scratch.rs b/crates/rune-render-core/src/element_shader/scratch.rs
+index c5268512e2..b7c98f2af3 100644
+--- a/crates/rune-render-core/src/element_shader/scratch.rs
++++ b/crates/rune-render-core/src/element_shader/scratch.rs
+@@ -100,6 +100,7 @@ impl Cache {
+             cells: None,
+             cell_bind_group: None,
+             cells_stale: std::sync::atomic::AtomicBool::new(true),
++            cell_rows: std::sync::Mutex::new([0; 2]),
+             size: [0.0; 2],
+             last_key: None,
+             pending_layer_rect: [0.0; 4],
+@@ -156,8 +157,10 @@ impl Cache {
+ impl Cache {
+     /// Draws the shader over the whole viewport of an open pass, without the layer's own textures. Only for a shader
+     /// that `ShaderSpec::stands_alone` and a layer that covers the pass.
+-    pub fn draw_in_place(&self, pass: &mut rune_gpu::RenderPass<'_>, scratch: &Scratch) {
++    /// `rows` are the ones the caller's scissor leaves, which the picture of cells has to hold.
++    pub fn draw_in_place(&self, pass: &mut rune_gpu::RenderPass<'_>, scratch: &Scratch, rows: [u32; 2]) {
+         if let Some((_, copy)) = scratch.cells
++            && scratch.holds_cells(rows)
+             && let Some(pipeline) = self.pipeline(copy)
+         {
+             pass.set_pipeline(pipeline);
+@@ -178,11 +181,17 @@ impl Cache {
+ 
+     /// Brings the one-texel-per-cell picture up to date for [`Self::draw_in_place`]. Whether it took a pass: not for a
+     /// shader without cells, nor while its uniforms stand still.
+-    pub fn encode_cells(&self, encoder: &mut rune_gpu::CommandEncoder, scratch: &Scratch) -> bool {
++    /// Only `rows` of the window are drawn.
++    pub fn encode_cells(&self, encoder: &mut rune_gpu::CommandEncoder, scratch: &Scratch, rows: [u32; 2]) -> bool {
+         let (Some((cell, copy)), Some(hash), Some(bind_group)) = (scratch.cells, scratch.pipeline_hash, &scratch.cell_bind_group) else { return false };
+         let (Some(pipeline), Some(_)) = (self.pipeline(hash), self.pipeline(copy)) else { return false };
+         let Some([w, h]) = clamp_viewport(scratch.size, scratch.texture.width(), scratch.texture.height()) else { return false };
+-        if !scratch.cells_stale.swap(false, std::sync::atomic::Ordering::Relaxed) { return false; }
++        if rows[0] >= rows[1] { return false; }
++        if !scratch.cells_stale.swap(false, std::sync::atomic::Ordering::Relaxed) && scratch.holds_cells(rows) { return false; }
++        *scratch.cell_rows.lock().unwrap_or_else(|e| e.into_inner()) = rows;
++        let (columns, lines) = ((w / cell as f32).ceil(), (h / cell as f32).ceil());
++        let (top, bottom) = (rows[0] / cell, rows[1].div_ceil(cell).min(lines as u32));
++        if top >= bottom { return false; }
+         let mut pass = encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
+             label: Some("element shader cells"),
+             color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
+@@ -199,7 +208,8 @@ impl Cache {
+         // A pixel here sits at its cell's centre: the shader reads the same place it would from any pixel of the cell.
+         // Rounded up, so a last half cell gets its pixel: that squeezes the places read by less than the half cell that
+         // would take one out of its own cell.
+-        pass.set_viewport(0.0, 0.0, (w / cell as f32).ceil(), (h / cell as f32).ceil(), 0.0, 1.0);
++        pass.set_viewport(0.0, 0.0, columns, lines, 0.0, 1.0);
++        pass.set_scissor_rect(0, top, columns as u32, bottom - top);
+         pass.set_pipeline(pipeline);
+         pass.set_bind_group(0, bind_group, &[]);
+         pass.draw(0..3, 0..1);
+@@ -223,6 +233,8 @@ pub struct Scratch {
+     pub cell_bind_group: Option<rune_gpu::BindGroup>,
+     /// Whether `texture` is behind the uniforms.
+     pub cells_stale: std::sync::atomic::AtomicBool,
++    /// The window rows whose cells `texture` holds.
++    pub cell_rows: std::sync::Mutex<[u32; 2]>,
+     pub size: [f32; 2],
+     pub last_key: Option<(u64, [u32; 4], bool, u8)>,
+     pub pending_layer_rect: [f32; 4],
+@@ -233,6 +245,11 @@ pub struct Scratch {
+ }
+ 
+ impl Scratch {
++    fn holds_cells(&self, rows: [u32; 2]) -> bool {
++        let held = *self.cell_rows.lock().unwrap_or_else(|e| e.into_inner());
++        held[0] <= rows[0] && rows[1] <= held[1]
++    }
++
+     #[inline]
+     pub fn active(&self) -> bool {
+         self.pipeline_hash.is_some()
+diff --git a/crates/rune-render-core/src/layers_core/mod.rs b/crates/rune-render-core/src/layers_core/mod.rs
+index 4c0eb3887e..0069a91429 100644
+--- a/crates/rune-render-core/src/layers_core/mod.rs
++++ b/crates/rune-render-core/src/layers_core/mod.rs
+@@ -97,6 +97,8 @@ pub struct LayersCore {
+     pub element_shaders: Option<crate::element_shader::Cache>,
+     pub sync_element_shaders: bool,
+     pub pending_shaders: Vec<rune_paint::ElementShaderDraw>,
++    /// What shows of the frame's first whole-window shader (`upload::seen`).
++    pub shader_seen: Option<crate::upload::seen::ShaderSeen>,
+     pub pending_masks: Vec<rune_paint::LayerMaskDraw>,
+     pub pending_motion_blurs: Vec<rune_paint::LayerMotionBlurDraw>,
+     pub pending_scroll_fade_blurs: Vec<rune_paint::LayerScrollFadeBlurDraw>,
+@@ -138,6 +140,7 @@ impl Default for LayersCore {
+             element_shaders: None,
+             sync_element_shaders: false,
+             pending_shaders: Vec::new(),
++            shader_seen: None,
+             pending_masks: Vec::new(),
+             pending_motion_blurs: Vec::new(),
+             pending_scroll_fade_blurs: Vec::new(),
+diff --git a/crates/rune-render-core/src/upload.rs b/crates/rune-render-core/src/upload.rs
+index a8a98a5a90..e33beef2f8 100644
+--- a/crates/rune-render-core/src/upload.rs
++++ b/crates/rune-render-core/src/upload.rs
+@@ -25,6 +25,7 @@ pub mod occlude;
+ mod page_ring;
+ mod pages;
+ pub mod prefix;
++pub mod seen;
+ mod spatial;
+ mod state;
+ pub mod surfaces;
+@@ -682,6 +683,7 @@ impl Renderer {
+             self.prepare_backdrop_blur(device, queue, instances, viewport, byte_source, unsubmitted_flush, cull_root_blurs);
+             self.prepare_effect_backdrops(instances, viewport);
+         }
++        self.find_shader_seen(instances, viewport);
+         self.finalize_shadow_prefix_stamp(write_out.installed_proof, viewport, mode);
+         if self.first_frame_submitted.load(Ordering::Acquire) {
+             self.warm_effects(device);
+diff --git a/crates/rune-render-core/src/upload/seen.rs b/crates/rune-render-core/src/upload/seen.rs
+new file mode 100644
+index 0000000000..b4f87a95ca
+--- /dev/null
++++ b/crates/rune-render-core/src/upload/seen.rs
+@@ -0,0 +1,72 @@
++//! The rows of a whole-window shader that are not under solid full-width boxes drawn later in the frame.
++
++use crate::{Instance, Kind, Renderer};
++
++/// Rows `[top, bottom)` of the window in which the shader layer starting at `begin` shows, for a pass that draws at least
++/// up to instance `end` (exclusive), where the last box hiding the rest is.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct ShaderSeen {
++    pub begin: u32,
++    pub end: u32,
++    pub rows: [u32; 2],
++}
++
++/// Boxes tracked: a page is a few tall blocks, and missing one only draws more.
++const MAX_COVERS: usize = 16;
++
++pub(crate) fn shader_seen(instances: &[Instance], viewport: (u32, u32), node: impl Fn(u16) -> Option<rune_paint::SpatialNode>) -> Option<ShaderSeen> {
++    let (w, h) = (viewport.0 as f32, viewport.1);
++    let begin = instances.iter().position(|i| i.kind() == Some(Kind::Layer) && i.params[3] == crate::LAYER_SHADER_PARAM)?;
++    let mut depth = 0usize;
++    let mut covers = [([0u32; 2], 0u32); MAX_COVERS];
++    let mut len = 0;
++    for (n, i) in instances.iter().enumerate().skip(begin) {
++        match i.kind() {
++            Some(Kind::Layer) => depth += 1,
++            Some(Kind::LayerEnd) => depth = depth.checked_sub(1)?,
++            // These read what is already drawn, so nothing after them hides what they saw.
++            Some(Kind::BackdropBlur | Kind::Effect) => break,
++            Some(Kind::Rect) if depth == 0 && len < MAX_COVERS && crate::draw::runs::is_opaque_flat_rect(i) => {
++                let sid = rune_paint::unpack_spatial_id(i.params[1]);
++                let (offset, bound) = if sid == 0 { ([0.0; 2], crate::NO_CLIP) } else {
++                    let Some(s) = node(sid) else { continue };
++                    if s.opacity != 1.0 || s.fade != [0; 4] || s.meta != 0 { continue; }
++                    (s.offset, s.clip)
++                };
++                let lo = |a: usize| (i.rect[a].max(i.clip[a]) + offset[a]).max(bound[a]);
++                let hi = |a: usize| ((i.rect[a] + i.rect[a + 2]).min(i.clip[a + 2]) + offset[a]).min(bound[a + 2]);
++                let (top, bottom) = (lo(1).ceil().max(0.0), hi(1).floor().min(h as f32));
++                if lo(0) <= 0.0 && hi(0) >= w && top < bottom {
++                    covers[len] = ([top as u32, bottom as u32], n as u32 + 1);
++                    len += 1;
++                }
++            }
++            _ => {}
++        }
++    }
++    let (mut rows, mut end) = ([0, h], 0);
++    loop {
++        let before = rows;
++        for &([top, bottom], at) in &covers[..len] {
++            if top <= rows[0] && bottom > rows[0] { rows[0] = bottom; end = end.max(at); }
++            if bottom >= rows[1] && top < rows[1] { rows[1] = top; end = end.max(at); }
++        }
++        if rows[0] >= rows[1] { rows = [0, 0]; break; }
++        if rows == before { break; }
++    }
++    (end > 0).then_some(ShaderSeen { begin: begin as u32, end, rows })
++}
++
++impl Renderer {
++    /// Works out [`ShaderSeen`] for the frame just uploaded.
++    pub(crate) fn find_shader_seen(&mut self, instances: &[Instance], viewport: (u32, u32)) {
++        self.layers.shader_seen = (!self.layers.pending_shaders.is_empty() && !self.has_active_surfaces())
++            .then(|| shader_seen(instances, viewport, |sid| self.uploads.spatial.as_ref().and_then(|s| s.nodes.get(sid as usize).copied())))
++            .flatten();
++    }
++
++    /// The rows to draw of the shader layer starting at `begin`, in a pass that draws up to instance `end`.
++    pub fn shader_rows(&self, begin: u32, end: u32) -> [u32; 2] {
++        self.layers.shader_seen.filter(|s| s.begin == begin && end >= s.end).map_or([0, self.layers.viewport.1], |s| s.rows)
++    }
++}
+diff --git a/crates/rune-render-core/src/upload/spatial.rs b/crates/rune-render-core/src/upload/spatial.rs
+index 4598f651da..663e276626 100644
+--- a/crates/rune-render-core/src/upload/spatial.rs
++++ b/crates/rune-render-core/src/upload/spatial.rs
+@@ -69,7 +69,7 @@ fn slot_opaque_unsafe(node: &SpatialNode, meta: u32) -> bool {
+ /// Lazily boxed inside [`Uploads`] so renderers that never call [`Renderer::set_spatial_nodes`]
+ /// pay zero heap overhead. Slot `0` is always [`SpatialNode::IDENTITY`].
+ pub(crate) struct SpatialUploadState {
+-    nodes: [SpatialNode; MAX_SPATIAL_NODES],
++    pub(crate) nodes: [SpatialNode; MAX_SPATIAL_NODES],
+     meta: [u32; MAX_SPATIAL_NODES],
+     slot_gen: [u32; MAX_SPATIAL_NODES],
+     opaque_unsafe: [u64; 4],
+@@ -456,6 +456,7 @@ impl Renderer {
+             .as_ref()
+             .map_or(0, |staging| sp.flush(staging, &self.spatial_buf));
+         self.uploads.record_spatial_bytes(written as u64);
++        if changed { self.layers.shader_seen = None; }
+         if changed && self.armed() {
+             self.disarm_damage();
+         }
+diff --git a/crates/rune-render-fx/src/layers/encode.rs b/crates/rune-render-fx/src/layers/encode.rs
+index 171c0ae42f..0e54f396a7 100644
+--- a/crates/rune-render-fx/src/layers/encode.rs
++++ b/crates/rune-render-fx/src/layers/encode.rs
+@@ -362,7 +362,7 @@ impl LayersEncodeFxExt for crate::Renderer {
+                     self.layers.element_shaders.as_ref(),
+                     element_shader::hooks::get(),
+                     fx.targets[index].as_ref().and_then(|t| t.shader.as_ref()),
+-                ) && (sh.encode_layer_shader_cells)(cache, encoder, scratch)
++                ) && (sh.encode_layer_shader_cells)(cache, encoder, scratch, self.shader_rows(fx.plan[index].begin, self.count))
+                 {
+                     self.frame_draw_counters.add_pass();
+                 }
+@@ -501,8 +501,17 @@ impl LayersEncodeFxExt for crate::Renderer {
+                     if format == self.format
+                         && let (Some(cache), Some(sh)) = (self.layers.element_shaders.as_ref(), element_shader::hooks::get())
+                     {
+-                        self.frame_draw_counters.add_draws(1);
+-                        (sh.draw_layer_shader_in_place)(cache, pass, t.shader.as_ref().unwrap());
++                        let rows = self.shader_rows(l.begin, range.end);
++                        let (_, size) = self.target_frame(None);
++                        let within = pass.scissor().unwrap_or([0, 0, size[0], size[1]]);
++                        let (top, bottom) = (rows[0].max(within[1]), rows[1].min(within[1] + within[3]));
++                        if top < bottom {
++                            let scope = pass.scissor();
++                            pass.set_scissor(Some([within[0], top, within[2], bottom - top]), size);
++                            self.frame_draw_counters.add_draws(1);
++                            (sh.draw_layer_shader_in_place)(cache, pass, t.shader.as_ref().unwrap(), rows);
++                            pass.set_scissor(scope, size);
++                        }
+                     }
+                 } else if l.drop_shadow.is_some() {
+                     self.draw_drop_shadow_layer(pass, format, blend_mode, t, index);
+diff --git a/crates/rune/src/render/element_shader/tests.rs b/crates/rune/src/render/element_shader/tests.rs
+index 0ad22e69d8..38661de775 100644
+--- a/crates/rune/src/render/element_shader/tests.rs
++++ b/crates/rune/src/render/element_shader/tests.rs
+@@ -888,3 +888,64 @@ fn fs_main(in: RuneShaderIn) -> @location(0) vec4<f32> {
+     assert_ne!(shots[1][0], shots[1][1], "the uniform change shows");
+     eprintln!("cells compared on {:?}", gpu.adapter.get_info().name);
+ }
++
++/// Solid boxes across the window hide rows of a shader under them, and those rows are left out. The frame must be the
++/// same as with the boxes a hair short of solid, whatever they cover, and through a scroll.
++#[test]
++fn gpu_shader_rows_under_solid_boxes_are_skipped_without_a_trace() {
++    let Some(gpu) = Gpu::test_headless() else { return };
++    const BODY: &str = r#"// rune-cells: 2
++@fragment
++fn fs_main(in: RuneShaderIn) -> @location(0) vec4<f32> {
++    let cell = floor(in.uv * u_rune.size * u_rune.scale / 2.0);
++    return rune_from_srgb(vec4<f32>(fract(cell.x * 0.137), fract(cell.y * 0.211), rune_param(0u), 1.0));
++}
++"#;
++    struct State { blue: Live<f32>, tops: [(f32, f32, f32); 3], split: bool }
++    fn view(s: &State, _: &mut Cx<State>) -> El {
++        let mut page = el().size(64.0, 80.0).fill(srgb_color(0.2, 0.4, 0.6))
++            .child(el().absolute(0.0, 0.0).size(64.0, 80.0).fill(Color::WHITE).shader(ElementShader::new(BODY).live_f32(&s.blue)));
++        for (y, h, w) in s.tops {
++            // Two halves cover the same pixels, but neither spans the window, so nothing is left out.
++            if s.split && w == 64.0 {
++                page = page.child(el().absolute(0.0, y).size(32.0, h).fill(Color::BLACK)).child(el().absolute(32.0, y).size(32.0, h).fill(Color::BLACK));
++            } else {
++                page = page.child(el().absolute(0.0, y).size(w, h).fill(Color::BLACK));
++            }
++        }
++        page
++    }
++    let none = (0.0, 0.0, 0.0);
++    // (boxes, blue, rows that show)
++    let steps = [
++        ([(0.0, 20.0, 64.0), (20.0, 21.0, 64.0), none], 0.1, [41, 80]),
++        ([(0.0, 20.0, 64.0), (20.0, 5.0, 64.0), none], 0.1, [25, 80]), // more shows, nothing else changed
++        ([(-9.0, 20.0, 64.0), (60.0, 20.0, 64.0), (30.0, 9.0, 64.0)], 0.4, [11, 60]),
++        ([(0.0, 20.0, 40.0), none, none], 0.4, [0, 80]),
++        ([(0.0, 80.0, 64.0), none, none], 0.7, [0, 0]),
++        ([(0.0, 50.0, 64.0), (40.0, 40.0, 64.0), none], 0.7, [0, 0]),
++        ([none; 3], 0.7, [0, 80]),
++    ];
++    let shots = [false, true].map(|split| {
++        let mut rt = Runtime::new(State { blue: Live::new(0.1), tops: steps[0].0, split }, view, (64.0, 80.0), Env::new(true, 1.0));
++        let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
++        let target = Offscreen::new(&gpu.device, 64, 80);
++        steps.iter().enumerate().map(|(n, (tops, blue, rows))| {
++            rt.state.tops = *tops;
++            rt.state.blue.set(*blue);
++            rt.invalidate();
++            rt.settle_all();
++            rt.frame(n as f64 / 60.0);
++            renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
++            if !split {
++                let begin = rt.instances.iter().position(|i| i.kind() == Some(Kind::Layer)).unwrap() as u32;
++                assert_eq!(renderer.shader_rows(begin, rt.instances.len() as u32), *rows, "step {n}");
++            }
++            target.read(&gpu.device)
++        }).collect::<Vec<_>>()
++    });
++    for (n, (skipped, whole)) in shots[0].iter().zip(&shots[1]).enumerate() {
++        assert!(skipped == whole, "step {n} differs in {} bytes", skipped.iter().zip(whole).filter(|(a, b)| a != b).count());
++    }
++    eprintln!("hidden rows compared on {:?}", gpu.adapter.get_info().name);
++}

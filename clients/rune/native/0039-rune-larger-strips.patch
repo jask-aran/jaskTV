@@ -1,0 +1,20 @@
+rune-larger-strips: a third of a screen at a time, as each strip walks the page once
+
+---
+ crates/rune-runtime/src/runtime/paint/spatial.rs | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/crates/rune-runtime/src/runtime/paint/spatial.rs b/crates/rune-runtime/src/runtime/paint/spatial.rs
+index 8d115cea92..8b89088277 100644
+--- a/crates/rune-runtime/src/runtime/paint/spatial.rs
++++ b/crates/rune-runtime/src/runtime/paint/spatial.rs
+@@ -248,7 +248,8 @@ struct FlattenSlot { off_pt: [f64; 2], phase_px: [f64; 2], vis_win: [f32; 4], fa
+ }
+ 
+ /// See [`SpatialTree::strips`].
+-const STRIP: f32 = 1.0 / 6.0;
++/// Smaller strips do more in total, as each walks the page once; larger ones make a longer frame.
++const STRIP: f32 = 1.0 / 3.0;
+ 
+ /// Per-frame CPU spatial hierarchy and flattened GPU/CPU [`SpatialNode`] uniform table.
+ #[derive(Default)]
