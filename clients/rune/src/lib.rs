@@ -8901,6 +8901,22 @@ mod tests {
         println!("frame that adds a row {:.0} us ({} of them), frame that only scrolls {:.0} us ({})", median(&mut with_row), with_row.len(), median(&mut scroll), scroll.len());
     }
 
+    /// Both scores show whole under a card too narrow for them: the text is as wide there as with room to spare.
+    #[test]
+    fn scores_under_a_narrow_card_are_not_cut() {
+        fn width(card: f32) -> f32 {
+            let mut rt = rune::Runtime::new(card, |card: &f32, _: &mut rune::Cx<f32>| {
+                let scores = [("TMDB", "8.6".to_string(), rune::Color::WHITE), ("IMDb", "9.0".to_string(), rune::Color::WHITE)];
+                rune::el().child(rune::col().w(*card).child(ui::card_ratings(&scores)))
+            }, (600.0, 100.0), rune::Env::new(true, 1.0));
+            rt.frame(0.0);
+            rt.instances.iter().map(|i| i.rect[0] + i.rect[2]).fold(0.0, f32::max)
+        }
+        let whole = width(400.0);
+        assert!(whole > 60.0, "the scores drew ({whole})");
+        assert!((width(60.0) - whole).abs() < 0.5, "cut at {} of {whole}", width(60.0));
+    }
+
     /// Cards are kept between rebuilds (`ui::remembered_card`). Every rebuild here also builds each kept card afresh and
     /// panics if the two differ, while one thing a card shows changes at a time.
     #[test]

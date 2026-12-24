@@ -3035,7 +3035,7 @@ fn card_watchlist_action(s: &State, card: &std::rc::Rc<Card>, key: &str) -> El {
 
 /// The scores under a card ("TMDB 7.4  IMDb 7.9") as one text: a row of cards is built while the page scrolls, and
 /// every element in it is laid out, painted and taken down again.
-fn card_ratings(scores: &[(&str, String, Color)]) -> El {
+pub(crate) fn card_ratings(scores: &[(&str, String, Color)]) -> El {
     let (source_size, score_size) = if on_tv() { (8.5, tv_metrics::SMALL_CAPTION) } else { (10.0, 11.0) };
     let (mut line, mut spans) = (String::new(), Vec::new());
     for (source, score, tint) in scores {
@@ -3046,7 +3046,8 @@ fn card_ratings(scores: &[(&str, String, Color)]) -> El {
         line.push(' ');
         line.push_str(score);
     }
-    rune::rich(line, spans).font(TextStyle::new(score_size, 600.0)).color(c(INK)).truncate()
+    // Two scores are a little wider than a phone's poster: they run on past it whole, rather than losing the second.
+    row().w_full().child(rune::rich(line, spans).font(TextStyle::new(score_size, 600.0)).color(c(INK)).shrink_by(0.0))
 }
 
 fn media_card(s: &State, card: &Card, width: f32, key: String, line: Option<&str>, opts: CardOpts<'_>) -> El {
