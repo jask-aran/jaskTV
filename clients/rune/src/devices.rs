@@ -908,8 +908,7 @@ pub fn sheet(s: &State, h: f32, w: f32) -> El {
             .py(20.0)
             .radius(if phone { 28.0 } else { 22.0 }),
         32.0,
-        if tv { 0.72 } else { 0.50 },
-        crate::components::phone_glass_group(),
+        if tv { 0.72 } else { 0.50 }
     )
     .border_gradient(1.0, white(0.38), c(0x9DBFEF).alpha(0.16))
     .role("dialog")

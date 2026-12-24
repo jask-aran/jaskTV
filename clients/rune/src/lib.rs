@@ -7130,9 +7130,8 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let dt = (now - s.waves_last).clamp(0.0, 0.25);
     let waves_mode = s.waves_mode();
     let root_waves = ui::ambient_waves();
-    let page_visible = s.play.is_none() && !s.scanning_qr
+    let root_waves_visible = root_waves && s.play.is_none() && !s.scanning_qr
         && !s.show_sign_in && !s.welcome_shown() && s.handle.is_minimized() != Some(true);
-    let root_waves_visible = root_waves && page_visible;
     let tv_waves_visible = !root_waves && s.play.is_none() && s.open.is_empty() && s.personal_collection.is_none()
         && !s.show_sign_in && !s.welcome_shown()
         && s.results.is_none() && s.searched.is_empty() && s.handle.is_minimized() != Some(true)
@@ -7157,7 +7156,10 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         }
     }
     s.waves_was_on_screen = waves_on_screen;
-    let moving = waves_mode == "live" && waves_on_screen && !s.prefs.reduce_motion && s.clock < s.waves_until;
+    // A phone's keep moving for as long as they show, as Compose's do: scrolling doesn't `stir`, so a window ran out
+    // in the middle of one and left them frozen.
+    let phone = ui::phone_layout() && !ui::tv_layout();
+    let moving = waves_mode == "live" && waves_on_screen && !s.prefs.reduce_motion && (phone || s.clock < s.waves_until);
     // TV/arm32 take the CPU-tile path (see `ui::waves_pixels_path`): poll advances
     // `waves_time` only when it actually regenerates the tile (below), at the capped
     // 200 ms cadence, and `clock` there means the same capped tile animation (the
@@ -7177,8 +7179,7 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     }
     s.waves_last = now;
     let mut tint_moving = false;
-    // A phone's page wash takes the art's colour on every page, waves or not.
-    if waves_mode != "off" && (waves_on_screen || (page_visible && !ui::tv_layout())) {
+    if waves_mode != "off" && waves_on_screen {
         let art = s.current_art();
         if art != s.art {
             s.art = art.clone();
@@ -7196,11 +7197,11 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             }
         }
     }
-    // D1 page wash: phone/desktop tint the page from the current art inks instead of pure
-    // black, so glass has something to frost. TV keeps its flat CANVAS.
+    // D1 page wash: desktop tints the page from the current art inks instead of pure black, so glass has something
+    // to frost. A phone's pages are black, with colour only in the waves behind Discovery. TV keeps its flat CANVAS.
     if !ui::tv_layout() {
         let ink_now = [s.inks[0].get(), s.inks[1].get(), s.inks[2].get(), s.inks[3].get()];
-        let next = page_wash_color(&ink_now, s.art.is_some());
+        let next = if phone { rune::Color::BLACK } else { page_wash_color(&ink_now, s.art.is_some()) };
         if s.page_wash.get() != next { s.page_wash.set(next); }
     }
     // TV/arm32 CPU tile: regenerate at most every 200 ms while moving (and not while TV

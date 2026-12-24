@@ -116,8 +116,8 @@ pub enum GlassKind {
 }
 
 /// Whether live glass can actually draw right now: not the TV/pre-init fallback, not Solid, and
-/// not reduced transparency. Shared-backdrop frontiers mount only when this is true, so Solid
-/// and accessibility modes stay free of backdrop blur records and pass breaks.
+/// not reduced transparency. Solid and accessibility modes stay free of
+/// backdrop blur records and pass breaks.
 pub(crate) fn glass_live_available() -> bool {
     glass_live_available_for(unblurred_glass(), GLASS.load(std::sync::atomic::Ordering::Relaxed), reduced_transparency())
 }
@@ -126,55 +126,27 @@ fn glass_live_available_for(unblurred: bool, setting: u8, reduced: bool) -> bool
     !unblurred && setting != 2 && !reduced
 }
 
-/// Whether shared-backdrop groups/frontiers can be used right now. Android renders independent
-/// per-surface live blur (shared groups/frontiers come out black on real arm64 phones); desktop
-/// keeps groups and TV stays on its flat path.
-pub(crate) fn glass_groups_available() -> bool {
-    glass_groups_available_for(cfg!(target_os = "android"), glass_live_available())
-}
-
-fn glass_groups_available_for(android: bool, live: bool) -> bool { !android && live }
-
-/// Shared-backdrop group for phone chrome/menus/sheets that draw after the group-1 frontier:
-/// `1` on non-Android phones, `0` on Android/desktop/TV (independent live blur or fallback).
-pub fn phone_glass_group() -> u8 {
-    if !cfg!(target_os = "android") && phone_glass() { 1 } else { 0 }
-}
-
-/// Group for page-overlay glass (menus, popovers, sheets, desktop sidebar/chrome) drawn after
-/// the browse group-1 frontier: `1` on live desktop and non-Android phone pages, `0` on
-/// Android/TV/Solid/reduced (where independent blur or no frontier is used).
-pub fn page_glass_group() -> u8 {
-    if !cfg!(target_os = "android") && !crate::ui::on_tv() && glass_live_available() { 1 } else { 0 }
-}
-
 /// The one shared glass/frosted material constructor. `tint` is the frosted fill opacity; `sigma`
 /// is the backdrop-blur radius, or 0.0 for panels over a flat page canvas. On phones this
 /// constructor keeps the cheap flat fallback; use [`glass_live`] (or the panel helpers) for live
 /// blurred surfaces. TV and reduced transparency always draw the flat material. Desktop keeps
 /// the live blur.
 pub fn glass_material(e: El, kind: GlassKind, sigma: f32, tint: f32) -> El {
-    glass_material_with(e, kind, sigma, tint, false, 0)
+    glass_material_with(e, kind, sigma, tint, false)
 }
 
 /// Translucent live glass: desktop keeps its live backdrop blur; phones use the Compose recipe
 /// (16.7pt blur, saturate 1.5, no wash fill, top-lit sheen/rim). TV and reduced transparency
 /// fall back to the shared flat sheen/rim material.
 pub fn glass_live(e: El, sigma: f32, tint: f32) -> El {
-    glass_material_with(e, GlassKind::Transparent, sigma, tint, true, 0)
-}
-
-/// [`glass_live`] as a member of shared-backdrop group `group` (`1..=255`; `0` = independent).
-/// Grouped live blurs on the root pass share the page snapshot captured by [`glass_frontier`].
-pub fn glass_live_group(e: El, sigma: f32, tint: f32, group: u8) -> El {
-    glass_material_with(e, GlassKind::Transparent, sigma, tint, true, group)
+    glass_material_with(e, GlassKind::Transparent, sigma, tint, true)
 }
 
 /// Live glass over artwork (title actions, Sources pill, hero Details): desktop and phone blur
 /// live with no neutral/charcoal wash fill, so the art shows through as Compose does. TV/flat and
 /// reduced-transparency fallbacks keep the shared neutral-tint sheen/rim material.
-pub fn glass_live_art(e: El, sigma: f32, group: u8) -> El {
-    glass_material_with_fill(e, GlassKind::Transparent, sigma, 0.30, true, Some((GLASS_TINT, 0.0)), group)
+pub fn glass_live_art(e: El, sigma: f32) -> El {
+    glass_material_with_fill(e, GlassKind::Transparent, sigma, 0.30, true, Some((GLASS_TINT, 0.0)))
 }
 
 /// Dark panel inner-fill opacity: Frosted uses Compose's `.60` menu / `.70` sheet; Clear uses
@@ -191,68 +163,29 @@ fn sidebar_fill_alpha_for(setting: u8) -> f32 {
 /// Live glass panel with Compose's dark inner fill (`0x0E0D0C` at .60, Clear .36) for menus/popovers.
 /// `tint` is only the TV/reduced fallback fill strength.
 pub fn glass_menu(e: El, sigma: f32, tint: f32) -> El {
-    glass_menu_group(e, sigma, tint, 0)
-}
-
-/// [`glass_menu`] as a member of shared-backdrop group `group` (`1..=255`; `0` = independent).
-pub fn glass_menu_group(e: El, sigma: f32, tint: f32, group: u8) -> El {
     let alpha = panel_fill_alpha_for(0.60, GLASS.load(std::sync::atomic::Ordering::Relaxed));
-    glass_material_with_fill(e, GlassKind::Transparent, sigma, tint, true, Some((GLASS_DARK, alpha)), group)
+    glass_material_with_fill(e, GlassKind::Transparent, sigma, tint, true, Some((GLASS_DARK, alpha)))
 }
 
 /// Live glass panel with Compose's dark inner fill (`0x0E0D0C` at .70, Clear .42) for sheets/dialogs.
 /// `tint` is only the TV/reduced fallback fill strength.
 pub fn glass_sheet(e: El, sigma: f32, tint: f32) -> El {
-    glass_sheet_group(e, sigma, tint, 0)
-}
-
-/// [`glass_sheet`] as a member of shared-backdrop group `group` (`1..=255`; `0` = independent).
-pub fn glass_sheet_group(e: El, sigma: f32, tint: f32, group: u8) -> El {
     let alpha = panel_fill_alpha_for(0.70, GLASS.load(std::sync::atomic::Ordering::Relaxed));
-    glass_material_with_fill(e, GlassKind::Transparent, sigma, tint, true, Some((GLASS_DARK, alpha)), group)
+    glass_material_with_fill(e, GlassKind::Transparent, sigma, tint, true, Some((GLASS_DARK, alpha)))
 }
 
 /// Desktop sidebar glass: the live neutral material with Compose's desktop sidebar fill
-/// `0x18181A` at .42 Frosted / .35 Clear. Independent blur (`group 0`) unless grouped.
+/// `0x18181A` at .42 Frosted / .35 Clear.
 pub fn glass_sidebar(e: El, sigma: f32) -> El {
-    glass_sidebar_group(e, sigma, 0)
-}
-
-/// [`glass_sidebar`] as a member of shared-backdrop group `group` (`1` joins the browse page
-/// snapshot captured by [`glass_frontier`]); fill alpha still Clear .35 / Frosted .42.
-pub fn glass_sidebar_group(e: El, sigma: f32, group: u8) -> El {
     let alpha = sidebar_fill_alpha_for(GLASS.load(std::sync::atomic::Ordering::Relaxed));
-    glass_material_with_fill(e, GlassKind::Transparent, sigma, 0.42, true, Some((GLASS_SIDEBAR, alpha)), group)
+    glass_material_with_fill(e, GlassKind::Transparent, sigma, 0.42, true, Some((GLASS_SIDEBAR, alpha)))
 }
 
-/// Phone-chrome shared page-snapshot frontier: a 1pt visually no-op root element that carries a
-/// grouped backdrop filter (`BackdropBlur::new(0.01).shared(1)`). Drawn after the page content and
-/// before the bars, it makes group 1's first member capture the page into the shared snapshot
-/// instead of re-blurring already-drawn chrome. Keep it non-empty and non-transparent: Rune's
-/// backdrop planner skips zero-opacity/empty elements, so `inert` only removes hit testing.
-pub fn glass_frontier() -> El { glass_frontier_group(1) }
-
-/// [`glass_frontier`] for any shared group (`1` = page chrome/menus/sheets, `2` = artwork controls).
-pub fn glass_frontier_group(group: u8) -> El {
-    el().key(format!("glass-frontier-{group}")).pin(Some(0.0), Some(0.0), None, None).size(1.0, 1.0)
-        .backdrop_blur(shared_blur(BackdropBlur::new(0.01), group)).inert()
+fn glass_material_with(e: El, kind: GlassKind, sigma: f32, tint: f32, allow_live: bool) -> El {
+    glass_material_with_fill(e, kind, sigma, tint, allow_live, None)
 }
 
-fn glass_material_with(e: El, kind: GlassKind, sigma: f32, tint: f32, allow_live: bool, group: u8) -> El {
-    glass_material_with_fill(e, kind, sigma, tint, allow_live, None, group)
-}
-
-/// Attach `group` only when a live blur is actually drawn (TV/reduced/flat paths never call this).
-/// Android ignores groups (they came out black on the phone), so it also builds on a Rune without our
-/// `rune-shared-backdrop` patch, which adds `BackdropBlur::shared`.
-#[cfg(target_os = "android")]
-fn shared_blur(blur: BackdropBlur, _group: u8) -> BackdropBlur { blur }
-#[cfg(not(target_os = "android"))]
-fn shared_blur(blur: BackdropBlur, group: u8) -> BackdropBlur {
-    if group == 0 { blur } else { blur.shared(group) }
-}
-
-fn glass_material_with_fill(e: El, kind: GlassKind, sigma: f32, tint: f32, allow_live: bool, live_fill: Option<(u32, f32)>, group: u8) -> El {
+fn glass_material_with_fill(e: El, kind: GlassKind, sigma: f32, tint: f32, allow_live: bool, live_fill: Option<(u32, f32)>) -> El {
     // Mount whole, never fade in. Every element's default entrance is a 0.3s opacity fade and
     // backdrop-blur coverage is multiplied by the element's opacity, so a glass surface that
     // mounts after the first frame (popovers, sheets, menus) reads transparent at first and
@@ -292,10 +225,7 @@ fn glass_material_with_fill(e: El, kind: GlassKind, sigma: f32, tint: f32, allow
         // no dark wash fill. Clear thins blur to 0.6x; menus/sheets add their own inner fill.
         // Sheen and rim are white-only (top-lit translucent glass), never a black gradient,
         // so posters and waves show through clearly under the nav pill and circles.
-        let blur = shared_blur(
-            BackdropBlur::new(phone_live_sigma_for(sigma, clear)).saturate(1.5).brightness(1.0),
-            group,
-        );
+        let blur = BackdropBlur::new(phone_live_sigma_for(sigma, clear)).saturate(1.5).brightness(1.0);
         let mut e = e.backdrop_blur(blur);
         if let Some((rgb, alpha)) = live_fill {
             e = e.fill(c(rgb).alpha(alpha));
@@ -306,10 +236,7 @@ fn glass_material_with_fill(e: El, kind: GlassKind, sigma: f32, tint: f32, allow
     }
     if clear {
         let mut e = sheen(
-            e.backdrop_blur(shared_blur(
-                BackdropBlur::new(sigma * 0.5).saturate(1.9).brightness(1.02),
-                group,
-            )),
+            e.backdrop_blur(BackdropBlur::new(sigma * 0.5).saturate(1.9).brightness(1.02)),
         );
         e = match live_fill {
             Some((rgb, alpha)) => e.fill(c(rgb).alpha(alpha)),
@@ -318,10 +245,7 @@ fn glass_material_with_fill(e: El, kind: GlassKind, sigma: f32, tint: f32, allow
         e
     } else {
         let mut e = sheen(
-            e.backdrop_blur(shared_blur(
-                BackdropBlur::new(sigma).saturate(1.6).brightness(1.0),
-                group,
-            )),
+            e.backdrop_blur(BackdropBlur::new(sigma).saturate(1.6).brightness(1.0)),
         );
         e = match live_fill {
             Some((rgb, alpha)) => e.fill(c(rgb).alpha(alpha)),
@@ -361,27 +285,21 @@ pub fn glass_flat(e: El, tint: f32) -> El {
 /// white lift and keyboard focus the TV white ring plus a white wash that stays visible on the
 /// tint fill (wash only off TV, via `Tv::tv`).
 pub fn glass_circle(i: &'static rune::Icon, help: &str, size: f32) -> El {
-    glass_circle_with(i, help, size, 0)
+    glass_circle_with(i, help, size)
 }
 
-/// [`glass_circle`] as a member of shared-backdrop group `group` (`1..=255`; `0` = independent),
-/// for circles drawn over the shared page snapshot captured by [`glass_frontier`].
-pub fn glass_circle_group(i: &'static rune::Icon, help: &str, size: f32, group: u8) -> El {
-    glass_circle_with(i, help, size, group)
-}
-
-/// [`glass_circle_group`] for a circle inside a scrolling page: a phone draws it flat. One live blur in a scroller
+/// [`glass_circle`] for a circle inside a scrolling page: a phone draws it flat. One live blur in a scroller
 /// repaints the whole page on every frame of a scroll.
-pub fn glass_circle_in_page(i: &'static rune::Icon, help: &str, size: f32, group: u8) -> El {
-    glass_circle_of(i, help, size, group, !crate::ui::phone_layout())
+pub fn glass_circle_in_page(i: &'static rune::Icon, help: &str, size: f32) -> El {
+    glass_circle_of(i, help, size, !crate::ui::phone_layout())
 }
 
-fn glass_circle_with(i: &'static rune::Icon, help: &str, size: f32, group: u8) -> El {
-    glass_circle_of(i, help, size, group, true)
+fn glass_circle_with(i: &'static rune::Icon, help: &str, size: f32) -> El {
+    glass_circle_of(i, help, size, true)
 }
 
-fn glass_circle_of(i: &'static rune::Icon, help: &str, size: f32, group: u8, live: bool) -> El {
-    glass_material_with(el().size(size, size).radius(size / 2.0).center(), GlassKind::Transparent, 16.0, 0.55, live, group)
+fn glass_circle_of(i: &'static rune::Icon, help: &str, size: f32, live: bool) -> El {
+    glass_material_with(el().size(size, size).radius(size / 2.0).center(), GlassKind::Transparent, 16.0, 0.55, live)
         .hover_fill(white(0.2)).cursor(Cursor::Pointer).help(help)
         .tv().focus_fill(white(0.24))
         .child(icon(i, size * 0.46).color(c(0xF4F1ED)))
@@ -963,7 +881,7 @@ pub fn carousel_keys_virtual(s: &State, key: String, inset: f32, keys: Vec<Strin
 fn arrow(key: &str, way: f32) -> El {
     let k = key.to_string();
     let (i, help) = if way < 0.0 { (&icons::CHEVRON_LEFT, "Back") } else { (&icons::CHEVRON_RIGHT, "More") };
-    let button = glass_circle_in_page(i, help, if crate::ui::on_tv() { 37.0 } else { 44.0 }, 0).key(format!("{key}-{}", if way < 0.0 { "prev" } else { "next" }))
+    let button = glass_circle_in_page(i, help, if crate::ui::on_tv() { 37.0 } else { 44.0 }).key(format!("{key}-{}", if way < 0.0 { "prev" } else { "next" }))
         .on_press(move |_: &mut State, tx: &mut Tx| {
             let [offset, max, viewport] = at(&k);
             let to = (offset + way * (viewport - page_start() - if crate::ui::on_tv() { 102.0 } else { 120.0 }).max(240.0)).clamp(0.0, max.min(1e7));
@@ -1176,12 +1094,11 @@ pub fn downloads_popover(s: &State, anchor: &str, side: rune::Side, align: rune:
     if empty { open_library = open_library.autofocus(); }
     footer = footer.child(open_library);
 
-    glass_menu_group(
+    glass_menu(
         col().key("downloads-popover").anchored_fit(anchor, side, align, 10.0).anchored_margin(12.0).w(width)
             .min_h(0.0).shrink().padding(if phone { 14.0 } else { 12.0 }).gap(if phone { 12.0 } else { 10.0 }).radius(if phone { 22.0 } else { 18.0 }),
         32.0,
         0.55,
-        page_glass_group(),
     )
     .role("dialog")
     .label("Downloads")
@@ -1214,7 +1131,7 @@ pub fn downloads_popover(s: &State, anchor: &str, side: rune::Side, align: rune:
 mod tests {
     use super::{
         CAROUSEL, RAIL_GAP, VIRTUAL_SHELF_MIN, blur_sigma_for, flat_tint_alpha_for,
-        glass_groups_available_for, glass_live_available_for, live_tint_alpha_for, panel_fill_alpha_for,
+        glass_live_available_for, live_tint_alpha_for, panel_fill_alpha_for,
         phone_live_sigma_for, rail_spacer_width, rail_target, shelf_end_padding_for_extra,
         shelf_virtual_eligible_for, sidebar_fill_alpha_for, unblurred_tint_alpha,
         shelf_window,
@@ -1236,17 +1153,9 @@ mod tests {
         assert!(glass_live_available_for(false, 1, false));
         assert!(glass_live_available_for(false, 0, false));
         assert!(!glass_live_available_for(true, 1, false), "TV/pre-init fallback");
-        assert!(!glass_live_available_for(false, 2, false), "Solid needs no frontier");
+        assert!(!glass_live_available_for(false, 2, false), "Solid has no live glass");
         assert!(!glass_live_available_for(false, 1, true), "reduced transparency is flat");
         assert!(!glass_live_available_for(true, 2, true));
-    }
-
-    #[test]
-    fn shared_groups_are_desktop_only() {
-        assert!(glass_groups_available_for(false, true), "desktop live glass keeps groups");
-        assert!(!glass_groups_available_for(true, true), "Android disables shared groups");
-        assert!(!glass_groups_available_for(false, false), "Solid/TV/reduced need no groups");
-        assert!(!glass_groups_available_for(true, false));
     }
 
     #[test]

@@ -12,9 +12,9 @@ use rune::{
 use std::borrow::Cow;
 
 use crate::components::{
-    carousel, carousel_at, carousel_at_keys, carousel_keys, carousel_keys_virtual, downloads_popover, frost, glass, glass_circle,
-    glass_circle_group, glass_circle_in_page, glass_flat, glass_frontier, glass_frontier_group, glass_groups_available, glass_live_art, glass_live_available, glass_live_group,
-    glass_menu_group, glass_sheet_group, glass_sidebar_group, grid, grid_columns, grid_row, hero_wash_with, page_glass_group,
+    carousel, carousel_at, carousel_at_keys, carousel_keys, carousel_keys_virtual, downloads_popover, frost, glass,
+    glass_circle, glass_circle_in_page, glass_flat, glass_live, glass_live_art, glass_live_available,
+    glass_menu, glass_sheet, glass_sidebar, grid, grid_columns, grid_row, hero_wash_with,
     shelf_virtual_eligible, GLASS, GLASS_REDUCED_TRANSPARENCY,
 };
 use crate::icons;
@@ -1515,7 +1515,7 @@ fn view_inner(s: &State, cx: &mut Cx<State>) -> El {
 /// `header`: the header is showing, so it runs down behind the wordmark and buttons too (the Compose app's header
 /// band). A title's page has no header and only shades the status bar (Compose's `JaskBarScrim`).
 fn top_shade(header: bool) -> El {
-    let (ink, h, top) = if header { (c(0x141312), status_bar() + if compact() { 112.0 } else { 88.0 }, 0.9) }
+    let (ink, h, top) = if header { (Color::BLACK, status_bar() + if compact() { 112.0 } else { 88.0 }, 0.9) }
         else { (Color::BLACK, status_bar() + 20.0, 0.82) };
     col().key("top-shade").pin(Some(0.0), Some(0.0), Some(0.0), None).inert()
         .child(el().w_full().h(h / 2.0).gradient(ink.alpha(top), ink.alpha(0.55)))
@@ -1654,8 +1654,8 @@ fn browse(s: &State, w: f32, h: f32) -> El {
         .child(content);
     #[cfg(not(target_os = "android"))]
     let content = content.clip_rounded(0.0);
-    // Phone/desktop: the page wash (live, tinted from the current art inks) sits behind the
-    // content so frosted glass has colour to blur. TV keeps the flat CANVAS.
+    // The page wash sits behind the content: on desktop tinted live from the current art so frosted
+    // glass has colour to blur, on a phone black. TV keeps the flat CANVAS.
     let mut root = if on_tv() {
         el().w_full().h_full().fill(c(CANVAS)).tv_scope()
     } else {
@@ -1683,14 +1683,6 @@ fn browse(s: &State, w: f32, h: f32) -> El {
                 .h(header())
                 .window_drag(),
         );
-    // Page chrome (phone bars, desktop header/sidebar and page-level menus/sheets) shares one
-    // snapshot: this 1pt group-1 frontier is drawn after the page content and before the bars/
-    // header/sidebar, so the first grouped blur captures the page there instead of re-blurring
-    // already-drawn chrome. Mounted only when live glass is actually drawn (not Solid/reduced/
-    // TV/pre-init); TV skips it. Phone and desktop both join group 1 via their helpers.
-    if glass_groups_available() {
-        root = root.child(glass_frontier());
-    }
     #[cfg(not(target_os = "android"))]
     let mut root = if forced_phone() {
         // Phone-layout test override (JASKTV_PHONE=1): same bars() chrome as Android, no sidebar.
@@ -1717,10 +1709,9 @@ fn browse(s: &State, w: f32, h: f32) -> El {
             let bottom = 24.0 + foot();
             let notice_base = row().key("watchlist-notice").pin(None, None, Some(20.0), Some(bottom)).gap(12.0)
                 .items_center().radius(14.0).px(16.0).py(10.0);
-            // Phone live glass joins group 1 (this notice draws after the group-1 frontier);
-            // desktop/TV keep the shared neutral glass material.
+            // Phone live glass; desktop/TV keep the shared neutral glass material.
             let notice = if phone_layout() && !on_tv() && glass_live_available() {
-                glass_live_group(notice_base, 20.0, 0.55, 1)
+                glass_live(notice_base, 20.0, 0.55)
             } else {
                 glass(notice_base, 20.0, if on_tv() { 0.85 } else { 0.55 })
             };
@@ -1736,7 +1727,7 @@ fn browse(s: &State, w: f32, h: f32) -> El {
     }
     if !s.open.is_empty() && (cfg!(target_os = "android") || forced_phone() || on_tv()) {
         root = root.child(
-            glass_circle_group(&icons::BACK, "Back (Esc)", if on_tv() { tv_metrics::BACK_CIRCLE } else { 46.0 }, 1)
+            glass_circle(&icons::BACK, "Back (Esc)", if on_tv() { tv_metrics::BACK_CIRCLE } else { 46.0 })
                 .key(if on_tv() { "title-back" } else { "back" })
                 .absolute(page_start() + if on_tv() { tv_metrics::PAGE_CONTENT_INSET } else { 20.0 }, if on_tv() { 24.0 } else { status_bar() + 20.0 })
                 .tv()
@@ -1906,7 +1897,7 @@ fn pin_pad(e: &PinEntry, w: f32) -> El {
         }
         grid = grid.child(line);
     }
-    let panel = glass_sheet_group(
+    let panel = glass_sheet(
         col()
             .key("pin-pad")
             .padding(if tv { 24.0 } else { 28.0 })
@@ -1915,7 +1906,6 @@ fn pin_pad(e: &PinEntry, w: f32) -> El {
             .items_center(),
         32.0,
         if tv { 0.6 } else { 0.48 },
-        page_glass_group(),
     )
     // A modal trap (digit 1 autofocuses via tv_first): arrows cycle the pad, Escape/an outside
     // press cancels entry, and focus returns to whatever opened it.
@@ -2130,8 +2120,8 @@ fn menu(s: &State, m: &'static str) -> El {
     // A modal anchored popover: focus traps inside while it is open, Escape/outside-press dismisses
     // (clearing `s.menu`), and opening puts focus on the selected option (or the first) so a remote
     // lands in the menu and dismissal restores focus to the dropdown button.
-    glass_menu_group(col().key(format!("menu-{m}")).anchored(format!("dd-{m}"), Side::Bottom, Align::Start, 6.0).w(if on_tv() { width + tv_metrics::MENU_EXTRA_W } else { width }).max_h(if on_tv() { tv_metrics::MENU_MAX_H } else { 380.0 })
-        .scroll(ScrollSpec::default()).padding(6.0).radius(14.0), 24.0, if on_tv() { 0.86 } else { 0.55 }, page_glass_group()).box_shadow(rune::Shadow::core_animation(0.0, 10.0, 15.0, black(0.45)))
+    glass_menu(col().key(format!("menu-{m}")).anchored(format!("dd-{m}"), Side::Bottom, Align::Start, 6.0).w(if on_tv() { width + tv_metrics::MENU_EXTRA_W } else { width }).max_h(if on_tv() { tv_metrics::MENU_MAX_H } else { 380.0 })
+        .scroll(ScrollSpec::default()).padding(6.0).radius(14.0), 24.0, if on_tv() { 0.86 } else { 0.55 }).box_shadow(rune::Shadow::core_animation(0.0, 10.0, 15.0, black(0.45)))
         .role("menu").modal(true, |s: &mut State| s.menu = None).directional_focus()
         .children(options.into_iter().enumerate().map(move |(i, (l, count, on))| {
             // The genre this row toggles is its own label (options are built in genre-counts
@@ -2211,7 +2201,7 @@ fn desktop_header(s: &State, w: f32) -> El {
     let mut title = row().grow(1.0).shrink().min_w(0.0).items_center().gap(12.0);
     let searching = !s.dest.is_live_page() && (s.results.is_some() || !s.searched.is_empty());
     if !s.open.is_empty() || searching || s.personal_collection.is_some() {
-        title = title.child(glass_circle_group(&icons::BACK, "Back (Esc)", 36.0, 1).key("header-back")
+        title = title.child(glass_circle(&icons::BACK, "Back (Esc)", 36.0).key("header-back")
             .focusable(true).press_on_return().on_press(move |s: &mut State, tx: &mut Tx| {
                 if s.open.is_empty() && searching { s.query = rune::TextEdit::new(""); }
                 else { s.back(tx); }
@@ -2233,7 +2223,7 @@ fn desktop_header(s: &State, w: f32) -> El {
     let mut tools = row().gap(10.0).items_center().child(el().w(search_width).shrink().child(search_field(s)));
     #[cfg(engine)]
     if net::embedded() && crate::stage() == 'h' {
-        tools = tools.child(glass_circle_group(&icons::TV, "Devices", SEARCH_H, 1).key("nav-devices")
+        tools = tools.child(glass_circle(&icons::TV, "Devices", SEARCH_H).key("nav-devices")
             .focusable(true).press_on_return().on_press(|s: &mut State| crate::devices::show(s, None)));
     }
     // Scrolling down fades the destination title/back block fully to 0 (see
@@ -2274,7 +2264,7 @@ fn sidebar(s: &State, h: f32) -> El {
     let fixed = 7.0 * nav + core;
     let pad = ((available - fixed) / 4.0).clamp(0.0, 14.0);
     let room = available - fixed - 2.0 * pad;
-    let mut bar = glass_sidebar_group(col().key("sidebar").pin(Some(GAP), Some(top), None, Some(GAP)).w(page_start() - GAP).radius(20.0), 24.0, 1)
+    let mut bar = glass_sidebar(col().key("sidebar").pin(Some(GAP), Some(top), None, Some(GAP)).w(page_start() - GAP).radius(20.0), 24.0)
         .px(10.0).py(pad).directional_focus();
     let logo_width = (page_start() - GAP - 32.0).clamp(96.0, 144.0);
     let logo_height = logo_width * 23.3 / 136.3;
@@ -2473,10 +2463,8 @@ fn download_speed_bars(s: &State, height: f32) -> El {
 fn bars(s: &State, w: f32, root: El) -> El {
     let small = compact();
     let on = |d: Dest| d == s.dest && s.searched.is_empty() && s.open.is_empty();
-    // Phone bars are glass group 1: every pill/circle shares the page snapshot captured by the
-    // group-1 frontier after the page content, so bars don't re-blur the page or each other
-    // (TV falls back to flat material; desktop gets its own independent live glass).
-    let mut tabs = glass_live_group(row().key("tabs").h(if small { 56.0 } else { 54.0 }).radius(if small { 28.0 } else { 27.0 }).padding(4.0).gap(2.0).items_center(), 36.0, 0.42, 1)
+    // Live glass; Rune blurs the page once for all the pills and circles side by side.
+    let mut tabs = glass_live(row().key("tabs").h(if small { 56.0 } else { 54.0 }).radius(if small { 28.0 } else { 27.0 }).padding(4.0).gap(2.0).items_center(), 36.0, 0.42)
         .directional_focus();
     for (i, d) in Dest::ALL.iter().copied().enumerate() {
         let sel = on(d);
@@ -2516,7 +2504,7 @@ fn bars(s: &State, w: f32, root: El) -> El {
         // On a phone this is the cast/devices action (its own glyph, not the Shows tab's TV);
         // the wide header keeps the TV glyph it has always had.
         let devices_icon = if small { &icons::CAST } else { &icons::TV };
-        buttons = buttons.child(glass_circle_group(devices_icon, "Devices", size, 1).help(if small { "" } else { "Devices" }).label("Devices").key("nav-devices").tv().on_press(|s: &mut State| crate::devices::show(s, None)));
+        buttons = buttons.child(glass_circle(devices_icon, "Devices", size).help(if small { "" } else { "Devices" }).label("Devices").key("nav-devices").tv().on_press(|s: &mut State| crate::devices::show(s, None)));
     }
     // Downloads toggles the reusable popover (anchored to `nav-downloads` in `browse`), not the Library page;
     // a border marks it while a copy is pending or the popover is open. `glass_circle` carries
@@ -2524,7 +2512,7 @@ fn bars(s: &State, w: f32, root: El) -> El {
     // On a phone a pending copy also gets the small green sync dot at the circle's foot (the
     // server row's status-dot pattern), so activity reads at a glance over bright art.
     let downloads_pending = s.downloads.iter().any(|d| d.state != "done");
-    let mut downloads_button = glass_circle_group(&icons::DOWNLOAD, "Downloads", size, 1).help(if small { "" } else { "Downloads" }).label("Downloads").key("nav-downloads").tv()
+    let mut downloads_button = glass_circle(&icons::DOWNLOAD, "Downloads", size).help(if small { "" } else { "Downloads" }).label("Downloads").key("nav-downloads").tv()
         .on_press(|s: &mut State| s.toggle_downloads());
     if downloads_pending && small {
         downloads_button = downloads_button.child(
@@ -2542,7 +2530,7 @@ fn bars(s: &State, w: f32, root: El) -> El {
     // Same destination and same `nav-settings` key as the wide header's gear, so no
     // navigation is lost by the glyph change; the wide header keeps its gear.
     let settings_icon = if small { &PERSON } else { &icons::GEAR };
-    let settings = glass_circle_group(settings_icon, if small { "Account and settings" } else { "Settings" }, size, 1).help(if small { "" } else { "Settings" }).label(if small { "Account and settings" } else { "Settings" }).key("nav-settings")
+    let settings = glass_circle(settings_icon, if small { "Account and settings" } else { "Settings" }, size).help(if small { "" } else { "Settings" }).label(if small { "Account and settings" } else { "Settings" }).key("nav-settings")
         .tv().on_press(|s: &mut State, tx: &mut Tx| s.select(Dest::Settings, tx));
     buttons = buttons.child(if on(Dest::Settings) { settings.border(2.0, white(0.7)) } else { settings });
     // Search takes what's left across a narrow screen (a phone on its side), up to 260.
@@ -2551,7 +2539,7 @@ fn bars(s: &State, w: f32, root: El) -> El {
         // Phone: wordmark + buttons up top (no search field); search is a circle beside the bottom
         // pill, opening to a field pill + close circle (as the Compose app's bottom bar). Both
         // circles clear glass_circle's help (it ghosted after a tap); the label keeps the name.
-        let search_circle = glass_circle_group(&icons::SEARCH, "Search", 56.0, 1).help("").label("Search").key("nav-search")
+        let search_circle = glass_circle(&icons::SEARCH, "Search", 56.0).help("").label("Search").key("nav-search")
             .tv().on_press(|s: &mut State, tx: &mut Tx| {
                 s.phone_search = true;
                 s.sync_desktop_header();
@@ -2559,7 +2547,7 @@ fn bars(s: &State, w: f32, root: El) -> El {
                 // stop unmounts with it), so typing works immediately on keyboard/D-pad too.
                 tx.focus_when_shown("search", true);
             });
-        let close_circle = glass_circle_group(&icons::CLOSE, "Close search", 56.0, 1).help("").label("Close search").key("nav-search-close")
+        let close_circle = glass_circle(&icons::CLOSE, "Close search", 56.0).help("").label("Close search").key("nav-search-close")
             .tv().on_press(|s: &mut State, _tx: &mut Tx| { s.phone_search = false; s.search_focus = false; s.query = rune::TextEdit::new(""); s.sync_desktop_header(); });
         let bottom = if s.phone_search {
             let placeholder = search_placeholder(s.dest);
@@ -2569,8 +2557,8 @@ fn bars(s: &State, w: f32, root: El) -> El {
                 .on_focus_change(|s: &mut State, on, _| { s.search_focus = on; s.sync_desktop_header(); });
             // The search pill replaces the bottom tab bar while searching, so it takes the
             // same single persistent live blur and 16.7pt phone recipe as the tabs; the
-            // search/close circles are live group-1 glass too.
-            let pill = glass_live_group(row().h(56.0).radius(28.0).px(16.0).gap(9.0).items_center(), 36.0, 0.42, 1)
+            // search/close circles are live glass too.
+            let pill = glass_live(row().h(56.0).radius(28.0).px(16.0).gap(9.0).items_center(), 36.0, 0.42)
                 .child(icon(&icons::SEARCH, 21.0).color(Color::WHITE)).child(field);
             row().w_full().gap(10.0).items_center().child(pill.grow(1.0).shrink()).child(close_circle)
         } else {
@@ -2840,7 +2828,7 @@ fn server_panel(server: &ServerStatus, w: f32) -> El {
         (n, 0) => format!("{n} cached"),
         (n, failed) => format!("{n} lists · {failed} failed to refresh"),
     };
-    let mut panel = glass_menu_group(
+    let mut panel = glass_menu(
         col()
             .key("server-panel")
             .pin(Some(page_start() + 10.0), None, None, Some(GAP + 16.0))
@@ -2851,7 +2839,6 @@ fn server_panel(server: &ServerStatus, w: f32) -> El {
             .radius(18.0),
         32.0,
         if on_tv() { 0.6 } else { 0.48 },
-        page_glass_group(),
     )
         .child(label(&server.name, 17.0, 700.0, Color::WHITE).truncate());
     for (name, value) in [
@@ -3744,7 +3731,7 @@ fn personal_collection_page(s: &State, collection: PersonalCollection, w: f32) -
     let mut page = col().w_full().pt(page_header() + 8.0).pb(48.0).gap(16.0);
     // Android keeps its existing navigation bars, so the collection needs a title in the page.
     if cfg!(target_os = "android") || forced_phone() || on_tv() { page = page.child(row().w_full().pl(page_start() + content_inset()).gap(12.0).items_center()
-        .child(glass_circle_in_page(&icons::BACK, "Back", if on_tv() { tv_metrics::BACK_CIRCLE } else { 36.0 }, 0).key("collection-back").tv().on_press(|s: &mut State, tx: &mut Tx| s.back(tx)))
+        .child(glass_circle_in_page(&icons::BACK, "Back", if on_tv() { tv_metrics::BACK_CIRCLE } else { 36.0 }).key("collection-back").tv().on_press(|s: &mut State, tx: &mut Tx| s.back(tx)))
         .child(section_title(collection.label()))); }
     if s.dest == Dest::Home {
         page = page.child(row().w_full().scroll_x().pl(page_start() + content_inset()).pr(right_pad()).gap(8.0).py(if on_tv() { TV_RING_ROW_PY } else { 0.0 }).children(["All", "Movies", "Shows"].iter().enumerate().map(|(i, name)| {
@@ -4404,7 +4391,11 @@ fn home_page(s: &State, i: usize, w: f32, h: f32) -> El {
 /// `discovery_section`; desktop relies on the root ambient waves.
 fn discovery_section_host(content: El) -> El {
     el().key("discovery").w_full()
-        .on_shown(|s: &mut State, visible, _| { s.waves_visible = visible; })
+        .on_shown(|s: &mut State, visible, tx| {
+            s.waves_visible = visible;
+            // Start them now, not at poll's next look.
+            if visible { tx.wake_after(std::time::Duration::ZERO); }
+        })
         .child(content)
 }
 
@@ -4414,7 +4405,11 @@ fn discovery_section_host(content: El) -> El {
 /// hero. Phone/desktop mount the shader once at the root instead (see `ambient_waves`).
 fn discovery_section(s: &State, content: El, w: f32) -> El {
     let mut host = el().key("discovery").w_full()
-        .on_shown(|s: &mut State, visible, _| { s.waves_visible = visible; });
+        .on_shown(|s: &mut State, visible, tx| {
+            s.waves_visible = visible;
+            // Start them now, not at poll's next look.
+            if visible { tx.wake_after(std::time::Duration::ZERO); }
+        });
     if on_tv() && s.waves_mode() != "off" {
         let wash = c(CANVAS);
         host = host
@@ -4493,7 +4488,7 @@ fn hero(s: &State, home: &Home, i: usize, w: f32, h: f32) -> El {
     let details = if on_tv() {
         details.fill(white(0.22)).border_gradient(1.0, white(0.42), white(0.16))
     } else {
-        glass_live_art(details, 24.0, 2)
+        glass_live_art(details, 24.0)
     };
     let details = details.hover_fill(white(0.30))
         .tv().tv_context(card, None, "hero-details").tv_pointer_context(card, None, "hero-details").on_press(move |s: &mut State, tx: &mut Tx| s.open_card(open.clone(), tx))
@@ -4598,19 +4593,11 @@ fn hero(s: &State, home: &Home, i: usize, w: f32, h: f32) -> El {
             if let Some(c) = card { s.open_card(c, tx); }
         })
         .child({
-            // The hero overlay row: title/facts + Details (non-compact). The group-2 frontier is
-            // its first child so it scrolls with the controls and stays onscreen whenever they
-            // do, capturing the clean art before text/Details draw. Compact omits Details; only
-            // featured arrows (len > 1) then use group 2. TV/Solid/reduced mount none.
+            // The hero overlay row: title/facts + Details (non-compact).
             let overlay = if compact() {
                 row().pin(Some(32.0), None, Some(32.0), Some(60.0)).items_end().gap(32.0)
             } else {
                 row().pin(Some(page_start() + hero_inset), None, Some(page_right(hero_inset)), Some(if on_tv() { 51.0 } else { 24.0 + 36.0 })).items_end().gap(if on_tv() { 27.0 } else { 32.0 })
-            };
-            let overlay = if glass_groups_available() && (!compact() || home.featured.len() > 1) {
-                overlay.child(glass_frontier_group(2))
-            } else {
-                overlay
             };
             if compact() {
                 overlay.child(text_block.grow(1.0).shrink())
@@ -4648,7 +4635,7 @@ fn hero(s: &State, home: &Home, i: usize, w: f32, h: f32) -> El {
         let count = home.featured.len();
         let size = if compact() { 30.0 } else if on_tv() { tv_metrics::HERO_ARROW } else { 42.0 };
         for (previous, symbol, hint) in [(true, &icons::CHEVRON_LEFT, "Previous featured title"), (false, &icons::CHEVRON_RIGHT, "Next featured title")] {
-            hero = hero.child(glass_circle_in_page(symbol, hint, size, 2).key(if previous { "hero-prev" } else { "hero-next" })
+            hero = hero.child(glass_circle_in_page(symbol, hint, size).key(if previous { "hero-prev" } else { "hero-next" })
                 .pin(if previous { Some(page_start() + 12.0) } else { None }, Some((height - size) / 2.0), if previous { None } else { Some(12.0) }, None)
                 .focusable(true).press_on_return().tv().on_press(move |s: &mut State, tx: &mut Tx| {
                     let current = s.hero[i] % count;
@@ -5270,7 +5257,7 @@ fn title_growth_slot(s: &State, key: &str, est_width: f32, button: El) -> El {
 }
 
 /// A compact secondary action pill: TV keeps its flat translucent fill; desktop and phone use
-/// the shared live art glass in group 2 (no wash fill over artwork), with active increasing the
+/// the shared live art glass (no wash fill over artwork), with active increasing the
 /// rim/sheen. Big title-page buttons use the same focus-growth effect as cards, plus the explicit
 /// TV focus ring around the pill (outside the growth slot's reserved pad, so it never clips).
 fn title_action(s: &State, key: &str, text: &str, glyph: &'static rune::Icon, active: bool) -> El {
@@ -5281,7 +5268,7 @@ fn title_action(s: &State, key: &str, text: &str, glyph: &'static rune::Icon, ac
             .hover_fill(if active { white(0.25) } else { white(0.18) })
             .border(1.0, if active { white(0.30) } else { white(0.18) })
     } else {
-        let glass = glass_live_art(base, 24.0, 2).hover_fill(if active { white(0.25) } else { white(0.18) });
+        let glass = glass_live_art(base, 24.0).hover_fill(if active { white(0.25) } else { white(0.18) });
         if active {
             glass.gradient(white(0.20), black(0.22)).border_gradient(1.0, white(0.52), white(0.18))
         } else {
@@ -5336,9 +5323,6 @@ fn play_buttons(
         // centring on a phone), instead of stacking as two loose rows.
         let mut actions = row().w(width).gap(10.0).items_center().flex_wrap();
         if compact() { actions = actions.justify_center(); }
-        if glass_groups_available() {
-            actions = actions.child(glass_frontier_group(2));
-        }
         actions = actions.child(label(
             "Not in your library or on your server",
             if on_tv() { tv_metrics::BODY } else { 14.0 },
@@ -5431,7 +5415,7 @@ fn play_buttons(
     let mut sources = if on_tv() {
         sources_base.fill(white(0.10)).border_gradient(1.0, white(0.3), white(0.14))
     } else {
-        glass_live_art(sources_base, 24.0, 2)
+        glass_live_art(sources_base, 24.0)
     }
         .hover_fill(white(0.18))
         .hover_scale(card_grow(s)).hover_motion(card_grow_curve(), card_grow_curve())
@@ -5445,12 +5429,6 @@ fn play_buttons(
     if phone { sources = sources.w(source_width).center(); }
     let mut actions = row().w(width).gap(10.0).items_center().flex_wrap();
     if phone { actions = actions.justify_center(); }
-    // Group-2 frontier is the actions row's first child: it moves with Play/Sources/
-    // Watchlist, stays visible whenever they are, and captures the clean page/art before
-    // they draw (TV/Solid/reduced mount none).
-    if glass_groups_available() {
-        actions = actions.child(glass_frontier_group(2));
-    }
     actions = actions.child(title_growth_slot(s, "play", play_width, play));
     if card.tmdb.is_some() {
         let sources_est = if phone { source_width } else if on_tv() { 153.0 } else { 180.0 };
@@ -6215,7 +6193,7 @@ fn episode_sheet(s: &State, p: &Play, w: f32, h: f32) -> El {
     if s.player_title.is_some() {
         panel_col = panel_col.child(chips);
     }
-    let panel = sheet_glass(s, panel_col, 36.0, if on_tv() { 0.55 } else { 0.45 }, page_glass_group())
+    let panel = sheet_glass(s, panel_col, 36.0, if on_tv() { 0.55 } else { 0.45 })
         .role("dialog")
         .label("Episodes")
         .modal(true, State::dismiss_sources)
@@ -6533,7 +6511,7 @@ fn sources_sheet(
     } else {
         (avail - 80.0).clamp((avail - 16.0).min(560.0), 980.0)
     };
-    let mut panel = sheet_glass(s, col().key("sources-sheet").w(width).radius(if on_tv() { 17.0 } else { 20.0 }), 36.0, if on_tv() { 0.55 } else { 0.45 }, page_glass_group())
+    let mut panel = sheet_glass(s, col().key("sources-sheet").w(width).radius(if on_tv() { 17.0 } else { 20.0 }), 36.0, if on_tv() { 0.55 } else { 0.45 })
         .role("dialog")
         .label("Sources")
         .modal(true, State::dismiss_sources)
@@ -7022,7 +7000,7 @@ fn show_sources_dialog(s: &State, open: &crate::Open, w: f32, h: f32, left: f32)
     } else {
         (avail - 80.0).clamp((avail - 16.0).min(560.0), 1040.0)
     };
-    let mut panel = glass_sheet_group(col().key("show-sources-sheet").w(width).radius(if on_tv() { 17.0 } else { 20.0 }), 36.0, if on_tv() { 0.55 } else { 0.45 }, page_glass_group())
+    let mut panel = glass_sheet(col().key("show-sources-sheet").w(width).radius(if on_tv() { 17.0 } else { 20.0 }), 36.0, if on_tv() { 0.55 } else { 0.45 })
         .role("dialog")
         .label(if download_mode { "Download season" } else { "Show sources" })
         .directional_focus();
@@ -8178,8 +8156,8 @@ fn player_glass(e: El) -> El { e.fill(white(0.20)).hover_fill(white(0.32)).borde
 fn player_panel(e: El) -> El { e.fill(c(0x404040).alpha(0.80)).border(1.0, white(0.18)) }
 
 /// A sheet other pages share: over a phone's picture the player's material, elsewhere the usual glass.
-pub(crate) fn sheet_glass(s: &State, e: El, sigma: f32, tint: f32, group: u8) -> El {
-    if s.play.is_some() && phone_layout() { player_panel(e) } else { glass_sheet_group(e, sigma, tint, if s.play.is_none() { group } else { 0 }) }
+pub(crate) fn sheet_glass(s: &State, e: El, sigma: f32, tint: f32) -> El {
+    if s.play.is_some() && phone_layout() { player_panel(e) } else { glass_sheet(e, sigma, tint) }
 }
 
 fn player_circle(i: &'static rune::Icon, help: &str, size: f32) -> El {
