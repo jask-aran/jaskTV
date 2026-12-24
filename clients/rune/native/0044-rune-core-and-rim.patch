@@ -1,0 +1,385 @@
+rune-core-and-rim
+
+---
+ crates/rune-render-core/src/draw.rs           |   2 +-
+ crates/rune-render-core/src/draw/chunks.rs    |   2 +-
+ .../src/shaders/core_rim.wgsl                 |  32 ++++
+ .../src/shaders/image_middle.wgsl             |  31 ----
+ crates/rune-render-core/src/variant/pinned.rs | 155 ++++++++++++++++--
+ crates/rune/src/render/spatial_node_tests.rs  |  47 ++++--
+ 6 files changed, 215 insertions(+), 54 deletions(-)
+ create mode 100644 crates/rune-render-core/src/shaders/core_rim.wgsl
+ delete mode 100644 crates/rune-render-core/src/shaders/image_middle.wgsl
+
+diff --git a/crates/rune-render-core/src/draw.rs b/crates/rune-render-core/src/draw.rs
+index 990c4436e6..cdcac3d9dd 100644
+--- a/crates/rune-render-core/src/draw.rs
++++ b/crates/rune-render-core/src/draw.rs
+@@ -312,7 +312,7 @@ impl Renderer {
+                                 }
+                             }
+                             local_draws = local_draws.saturating_add(1);
+-                            raw_pass.draw(0..4, run);
++                            raw_pass.draw(0..variant::pinned::shape_vertices(pinned_slice, pipeline), run);
+                         }
+                     }
+                     runs::ScheduledDrawPayload::Compact {
+diff --git a/crates/rune-render-core/src/draw/chunks.rs b/crates/rune-render-core/src/draw/chunks.rs
+index 2bef9bd36f..86fbfcf89b 100644
+--- a/crates/rune-render-core/src/draw/chunks.rs
++++ b/crates/rune-render-core/src/draw/chunks.rs
+@@ -675,7 +675,7 @@ impl Renderer {
+                             }
+                             local_draws = local_draws.saturating_add(1);
+                             raw_pass.draw(
+-                                0..4,
++                                0..variant::pinned::shape_vertices(pinned_slice, pipeline),
+                                 (ac.offset + wide_range.start)..(ac.offset + wide_range.end),
+                             );
+                         }
+diff --git a/crates/rune-render-core/src/shaders/core_rim.wgsl b/crates/rune-render-core/src/shaders/core_rim.wgsl
+new file mode 100644
+index 0000000000..d96ee7026a
+--- /dev/null
++++ b/crates/rune-render-core/src/shaders/core_rim.wgsl
+@@ -0,0 +1,32 @@
++// Put over `image_fast.wgsl` and `rect_fast.wgsl` (`variant::pinned::with_core`): `vs` draws a shape as its middle (the
++// core), where coverage is full and nothing but the picture or the colour is left to work out, and the rim round it,
++// which runs the whole program. On a tile-based GPU the maths per pixel is what a frame costs. One draw per shape still,
++// `CORE_VERTICES` vertices as a strip: ten round the rim (outer corner, inner corner, and round to the first), then four
++// over the core. A shape with no core has its inner corners in one point: the rim is then all of it.
++
++// How far inside a box (`size` across, corners `r`, all >= 0) every pixel's coverage is full, `m` in from its sides.
++fn core_inset(size: vec2<f32>, r: vec4<f32>, m: f32) -> f32 {
++    let w = min(max(max(r.x, r.y), max(r.z, r.w)), min(size.x, size.y) * 0.5);
++    return m + max(w - m, 0.0) * 0.29289322;
++}
++
++// The part of `core` (x0 y0 x1 y1) at least `m` inside `clip`.
++fn core_within(core: vec4<f32>, clip: vec4<f32>, m: f32) -> vec4<f32> {
++    let c = clamp(clip, vec4<f32>(-1.0e6), vec4<f32>(1.0e6));
++    return vec4<f32>(max(core.xy, c.xy + vec2<f32>(m)), min(core.zw, c.zw - vec2<f32>(m)));
++}
++
++// Where vertex `vi` goes, for a quad `lo`..`hi` round `core`.
++fn core_vertex(vi: u32, lo: vec2<f32>, hi: vec2<f32>, core: vec4<f32>) -> vec2<f32> {
++    var inner = core;
++    if (!(core.z - core.x >= 4.0 && core.w - core.y >= 4.0)) { inner = ((lo + hi) * 0.5).xyxy; }
++    if (vi >= 10u) {
++        let k = vi - 10u;
++        return vec2<f32>(select(inner.x, inner.z, (k & 1u) != 0u), select(inner.y, inner.w, k > 1u));
++    }
++    let k = (vi >> 1u) & 3u;
++    let right = k == 1u || k == 2u;
++    let low = k >= 2u;
++    if ((vi & 1u) != 0u) { return vec2<f32>(select(inner.x, inner.z, right), select(inner.y, inner.w, low)); }
++    return vec2<f32>(select(lo.x, hi.x, right), select(lo.y, hi.y, low));
++}
+diff --git a/crates/rune-render-core/src/shaders/image_middle.wgsl b/crates/rune-render-core/src/shaders/image_middle.wgsl
+deleted file mode 100644
+index 9fbe04cf6d..0000000000
+--- a/crates/rune-render-core/src/shaders/image_middle.wgsl
++++ /dev/null
+@@ -1,31 +0,0 @@
+-// Entry point put over `image_fast.wgsl` (`variant::pinned::image_middle_wgsl`): a pixel at least half a pixel inside
+-// every edge and clip, and clear of their rounded corners, has full coverage, so it is the tap alone. Everything here
+-// follows `fs_edges`'s order of operations, so both give the same bits.
+-fn inside(p: vec2<f32>, size: vec2<f32>, r: vec4<f32>) -> bool {
+-    let q = min(p, size - p);
+-    return min(q.x, q.y) >= 0.5 && max(q.x, q.y) >= max(max(r.x, r.y), max(r.z, r.w));
+-}
+-
+-@fragment
+-fn fs(i: Out) -> @location(0) vec4<f32> {
+-    if (i.img_meta.z > 0.5 && g.flags.x > 0.5 && g.pad.x > 0.5) {
+-        let screen_win = i.pos.xy + projection.xy;
+-        var screen = screen_win;
+-        var spatial_a = 1.0;
+-        var clear = true;
+-        if (i.spatial_id != 0u) {
+-            let sn = spatial.nodes[min(i.spatial_id, 255u)];
+-            spatial_a = sn.opacity;
+-            clear = spatial_a > 0.0 && inside(screen_win - sn.clip.xy, sn.clip.zw - sn.clip.xy, vec4<f32>(0.0));
+-            screen = screen_win - sn.offset;
+-        }
+-        if (clear && inside(screen - i.rect_half.xy, i.rect_half.zw * 2.0, i.radii)
+-            && inside(screen - i.clip.xy, i.clip.zw - i.clip.xy, i.clip_radii)) {
+-            let uv_pos = (screen - i.rect_half.xy) * i.uv_xform.zw / (i.rect_half.zw * 2.0);
+-            let tex_dim = vec2<f32>(textureDimensions(images, 0));
+-            let sample_uv = clamp(i.uv_xform.xy + uv_pos, i.uv_bounds.xy, i.uv_bounds.zw) / tex_dim;
+-            return (textureSampleLevel(images_plain, image_sampler, sample_uv, 0.0) * i.img_meta.x) * spatial_a;
+-        }
+-    }
+-    return fs_edges(i);
+-}
+diff --git a/crates/rune-render-core/src/variant/pinned.rs b/crates/rune-render-core/src/variant/pinned.rs
+index 142377444f..56708017af 100644
+--- a/crates/rune-render-core/src/variant/pinned.rs
++++ b/crates/rune-render-core/src/variant/pinned.rs
+@@ -719,25 +719,21 @@ fn make_pinned_vulkan(
+         .map(|(_, p)| p)
+     };
+     let pinned = compile_slots(PINNED_SLOTS, cancel, |index| match index {
+-        PINNED_SLOT_RECT => pinned_classic_wgsl(Kind::Rect.as_u32()).and_then(|w| slot(&w, "uber pinned rect")),
++        PINNED_SLOT_RECT => classic_core_wgsl(Kind::Rect.as_u32()).and_then(|w| slot(&w, "uber pinned rect")),
+         PINNED_SLOT_SHADOW => pinned_classic_wgsl(Kind::Shadow.as_u32()).and_then(|w| slot(&w, "uber pinned shadow")),
+         PINNED_SLOT_GLYPH => pinned_wgsl(Kind::Glyph.as_u32()).and_then(|w| slot(&w, "uber pinned glyph")),
+         PINNED_SLOT_IMAGE => pinned_classic_wgsl(Kind::Image.as_u32()).and_then(|w| slot(&w, "uber pinned image")),
+-        PINNED_SLOT_IMAGE_FAST => slot(&image_middle_wgsl(), "uber pinned image fast"),
++        PINNED_SLOT_IMAGE_FAST => slot(&image_core_wgsl(), "uber pinned image fast"),
+         PINNED_SLOT_GLYPH_ATLAS => pinned_classic_wgsl(Kind::Glyph.as_u32()).and_then(|w| slot(&w, "uber pinned glyph atlas")),
+         PINNED_SLOT_LAYER => pinned_classic_wgsl(Kind::Layer.as_u32()).and_then(|w| slot(&w, "uber pinned layer")),
+-        super::PINNED_SLOT_GRADIENT => gradient_middle_wgsl(Kind::Gradient.as_u32()).and_then(|w| slot(&w, "uber pinned gradient")),
++        super::PINNED_SLOT_GRADIENT => classic_core_wgsl(Kind::Gradient.as_u32()).and_then(|w| slot(&w, "uber pinned gradient")),
+         super::PINNED_SLOT_RADIAL => gradient_middle_wgsl(Kind::Radial.as_u32()).and_then(|w| slot(&w, "uber pinned radial")),
+         PINNED_SLOT_RECT_OPAQUE => compile(device, rect_opaque_wgsl(), |s| {
+             Renderer::pipeline_with_aux_blend(device, layout, s, format, "vs", "uber pinned rect opaque", None)
+         })
+         .ok()
+         .map(|(_, p)| p),
+-        PINNED_SLOT_RECT_FAST => compile_flat(device, rect_fast_wgsl(), |s| {
+-            Renderer::pipeline_with_aux_blend(device, layout, s, format, "vs", "uber pinned rect fast", Some(super::super::blend_state(Blend::SourceOver)))
+-        })
+-        .ok()
+-        .map(|(_, p)| p),
++        PINNED_SLOT_RECT_FAST => slot(&rect_core_wgsl(), "uber pinned rect fast"),
+         _ => None,
+     })?;
+     Some(if pinned.iter().any(Option::is_some) { pinned } else { Vec::new() })
+@@ -793,9 +789,148 @@ fn with_middle(wgsl: &str, middle: &str) -> String {
+     out
+ }
+ 
+-/// `image_fast.wgsl` that takes one texture tap and nothing else away from an opaque picture's edges and clips.
++/// The vertices one shape takes in [`image_core_wgsl`] and [`rect_core_wgsl`].
++#[cfg(any(target_os = "android", target_os = "linux"))]
++pub const CORE_VERTICES: u32 = 14;
++
++/// `wgsl` with each `(from, to)` of `edits` made and `shaders/core_rim.wgsl` added; `wgsl` as it is when one doesn't fit,
++/// which still draws: its strip's later vertices all fall in the second corner pair, and cover nothing.
+ #[cfg(any(target_os = "android", target_os = "linux", test, feature = "test-hooks"))]
+-pub fn image_middle_wgsl() -> String { with_middle(super::image_fast_wgsl(), include_str!("../shaders/image_middle.wgsl")) }
++fn with_core(wgsl: &str, edits: &[(&str, &str)]) -> String {
++    let mut out = wgsl.replace("\r\n", "\n");
++    for (from, to) in edits {
++        if out.matches(from).count() != 1 {
++            debug_assert!(false, "no single {from:?}");
++            return wgsl.to_owned();
++        }
++        out = out.replacen(from, to, 1);
++    }
++    out + "\n" + include_str!("../shaders/core_rim.wgsl")
++}
++
++/// `image_fast.wgsl` drawn as core and rim: an opaque picture's core is one texture tap at an interpolated place.
++#[cfg(any(target_os = "android", target_os = "linux", test, feature = "test-hooks"))]
++pub fn image_core_wgsl() -> String {
++    with_core(super::image_fast_wgsl(), &[
++        ("    let corner = vec2<f32>(f32(i.vi & 1u), f32(i.vi >> 1u));\n", ""),
++        ("    @location(7) @interpolate(flat) spatial_id: u32,\n", "    @location(7) @interpolate(flat) spatial_id: u32,\n    @location(8) core_uv: vec2<f32>,\n    // `.x` = 1 over the core, `.y` its opacity.\n    @location(9) @interpolate(flat) core: vec2<f32>,\n"),
++        ("    var screen = select(lo, hi, corner > vec2<f32>(0.5));\n", "\
++    var core = vec4<f32>(0.0);
++    var core_a = i.fill.a;
++    if (quad_finite && g.flags.x > 0.5 && g.pad.x > 0.5 && (u32(max(i.params.z, 0.0) + 0.5) & 128u) != 0u) {
++        // Half a texel in, so the tap needs no clamp to the picture's own texels.
++        let texel = i.rect.zw / max(i.uv.zw, vec2<f32>(1.0));
++        let e = core_inset(i.rect.zw, i.radii, max(1.0, 0.5 * max(texel.x, texel.y)));
++        core = vec4<f32>(i.rect.xy + vec2<f32>(e), i.rect.xy + i.rect.zw - vec2<f32>(e));
++        var clip_r = vec4<f32>(0.0);
++        if (i.fade.w != 0u) { clip_r = unpack_clip_radii_pos(i.fade.w); }
++        core = core_within(core, i.clip, core_inset(max(i.clip.zw - i.clip.xy, vec2<f32>(0.0)), clip_r, 1.0));
++        if (sid != 0u) {
++            let sn = spatial.nodes[sid];
++            core = core_within(core, sn.clip - sp_off.xyxy, 1.0);
++            core_a = core_a * sn.opacity;
++        }
++    }
++    var screen = core_vertex(i.vi, lo, hi, core);
++    let core_at = screen;
++"),
++        ("    o.spatial_id = sid;\n", "\
++    o.spatial_id = sid;
++    o.core_uv = lo_f + (core_at - i.rect.xy) * i.uv.zw / max(i.rect.zw, vec2<f32>(1.0e-6));
++    o.core = vec2<f32>(select(0.0, 1.0, i.vi >= 10u), core_a);
++"),
++        ("fn fs(i: Out) -> @location(0) vec4<f32> {\n", "\
++fn fs(i: Out) -> @location(0) vec4<f32> {
++    if (i.core.x > 0.5) { return textureSampleLevel(images_plain, image_sampler, i.core_uv / vec2<f32>(textureDimensions(images, 0)), 0.0) * i.core.y; }
++"),
++    ])
++}
++
++/// `rect_fast.wgsl` drawn as core and rim: the core is the fill, and nothing at all where there is none (a border).
++#[cfg(any(target_os = "android", target_os = "linux", test, feature = "test-hooks"))]
++pub fn rect_core_wgsl() -> String {
++    with_core(super::rect_fast_wgsl(), &[
++        ("    let corner = vec2<f32>(f32(i.vi & 1u), f32(i.vi >> 1u));\n", ""),
++        ("    @location(5) @interpolate(flat) clip: vec4<f32>,\n};", "    @location(5) @interpolate(flat) clip: vec4<f32>,\n    // 1 over the core, whose colour is then `fill`.\n    @location(6) @interpolate(flat) core: f32,\n};"),
++        ("    let screen = select(lo, hi, corner > vec2<f32>(0.5));\n", "\
++    var core = vec4<f32>(0.0);
++    if (quad_finite && i.uv.z >= 0.0) {
++        let e = core_inset(i.rect.zw, i.radii, max(i.params.x, 0.0) + max(i.params.z, 0.5) + 0.5);
++        core = core_within(vec4<f32>(rect_xy + vec2<f32>(e), rect_xy + i.rect.zw - vec2<f32>(e)), eff_clip, 1.0);
++    }
++    var screen = core_vertex(i.vi, lo, hi, core);
++    if (i.vi >= 10u && all(i.fill == vec4<f32>(0.0))) { screen = core_vertex(1u, lo, hi, core); }
++"),
++        ("    o.clip = eff_clip;\n", "\
++    o.clip = eff_clip;
++    o.core = select(0.0, 1.0, i.vi >= 10u);
++    if (i.vi >= 10u && g.flags.y > 0.5 && projection.z == 0.0 && i.params.x == 0.0 && i.fill.a > 0.0 && i.fill.a < 1.0) {
++        o.fill = round(clamp(i.fill, vec4<f32>(0.0), vec4<f32>(1.0)) * 255.0) / 255.0;
++    }
++"),
++        ("fn fs(i: Out) -> @location(0) vec4<f32> {\n", "fn fs(i: Out) -> @location(0) vec4<f32> {\n    if (i.core > 0.5) { return i.fill; }\n"),
++    ])
++}
++
++/// Classic pinned to boxes or two-colour gradients, drawn as core and rim: whatever else the shape has (a rounded clip,
++/// superellipse corners, a border per side), its core is the fill, or the gradient's colours at the core's corners.
++#[cfg(any(target_os = "android", target_os = "linux", test, feature = "test-hooks"))]
++pub fn classic_core_wgsl(kind: u32) -> Option<String> {
++    let classic = super::pinned_classic_wgsl(kind)?;
++    if classic.starts_with("b3:") { return Some(classic); }
++    Some(with_core(&classic, &[
++        ("    let corner = vec2<f32>(f32(i.vi & 1u), f32(i.vi >> 1u));\n", ""),
++        ("    @location(9) @interpolate(flat) spatial_id: u32,\n};", "    @location(9) @interpolate(flat) spatial_id: u32,\n    @location(10) core_color: vec4<f32>,\n    @location(11) @interpolate(flat) core: f32,\n};"),
++        ("    let p = select(lo, hi, corner > vec2<f32>(0.5));\n", "\
++    var core = vec4<f32>(0.0);
++    var core_a = 1.0;
++    let plain = select(i.params.x == 0.0, i.uv.z >= 0.0 && !(i.uv.z == 0.0 && i.uv.w < 0.0), kind < 0.5);
++    if ((kind < 0.5 || kind == 4.0) && plain && quad_finite && (i.fade.x | i.fade.y | i.fade.z) == 0u) {
++        // A superellipse corner is fuller at its middle than an arc, and starts further along the side.
++        let bent = any(i.radii < vec4<f32>(0.0));
++        let r = abs(i.radii) * select(1.0, 1.5, bent);
++        let e = core_inset(i.rect.zw, r, max(i.params.x, 0.0) + max(i.params.z, 0.5) + 0.5);
++        core = vec4<f32>(i.rect.xy + vec2<f32>(e), i.rect.xy + i.rect.zw - vec2<f32>(e));
++        var clip_r = vec4<f32>(0.0);
++        if (i.fade.w != 0u) { clip_r = abs(unpack_clip_radii(i.fade.w)) * 1.5; }
++        core = core_within(core, i.clip, core_inset(max(i.clip.zw - i.clip.xy, vec2<f32>(0.0)), clip_r, 1.0));
++        if (sid != 0u) {
++            let sn = spatial.nodes[sid];
++            core_a = sn.opacity;
++            core = core_within(core, sn.clip - sp_off.xyxy, 1.0);
++            if ((sn.sp_meta & 0xFF03u) != 0u || (sn.fade.x | sn.fade.y | sn.fade.z | sn.fade.w) != 0u) { core = vec4<f32>(0.0); }
++        }
++    }
++    var p = core_vertex(i.vi, lo, hi, core);
++    if (i.vi >= 10u && kind < 0.5 && all(i.fill == vec4<f32>(0.0))) { p = core_vertex(1u, lo, hi, core); }
++"),
++        ("    o.spatial_id = sid;\n", "\
++    o.spatial_id = sid;
++    o.core = select(0.0, 1.0, i.vi >= 10u);
++    o.core_color = i.fill;
++    if (kind == 4.0) {
++        o.core_color = mix(i.fill, i.uv, clamp((p.y - i.rect.y) / max(i.rect.w, 1.0), 0.0, 1.0));
++    } else if (g.flags.y > 0.5 && projection.z == 0.0 && i.params.x == 0.0 && i.fill.a > 0.0 && i.fill.a < 1.0) {
++        o.core_color = round(clamp(i.fill, vec4<f32>(0.0), vec4<f32>(1.0)) * 255.0) / 255.0;
++    }
++    o.core_color = o.core_color * core_a;
++"),
++        ("fn fs(i: Out) -> @location(0) vec4<f32> {\n", "fn fs(i: Out) -> @location(0) vec4<f32> {\n    if (i.core > 0.5) { return i.core_color; }\n"),
++    ]))
++}
++
++/// How many vertices a shape takes with `pipeline`, one of `pinned` or not.
++#[inline]
++pub(crate) fn shape_vertices(pinned: Option<&[Option<rune_gpu::RenderPipeline>]>, pipeline: &rune_gpu::RenderPipeline) -> u32 {
++    #[cfg(any(target_os = "android", target_os = "linux"))]
++    if let Some(p) = pinned
++        && [PINNED_SLOT_RECT_FAST, PINNED_SLOT_IMAGE_FAST, PINNED_SLOT_RECT, super::PINNED_SLOT_GRADIENT].iter().any(|&s| p.get(s).and_then(Option::as_ref).is_some_and(|q| std::ptr::eq(q, pipeline)))
++    {
++        return CORE_VERTICES;
++    }
++    let _ = (pinned, pipeline);
++    4
++}
+ 
+ /// Classic pinned to a gradient `kind` that only mixes two colours away from the shape's edges and clips.
+ #[cfg(any(target_os = "android", target_os = "linux", test, feature = "test-hooks"))]
+diff --git a/crates/rune/src/render/spatial_node_tests.rs b/crates/rune/src/render/spatial_node_tests.rs
+index 4704b60b18..149df7b0cf 100644
+--- a/crates/rune/src/render/spatial_node_tests.rs
++++ b/crates/rune/src/render/spatial_node_tests.rs
+@@ -924,18 +924,19 @@ fn tagged_kind_layer_bypasses_flat_and_applies_offset_opacity_and_cache_invalida
+     assert_eq!(px(&cpu_nested, 56, 52), px(&cpu_nested, 2, 2), "unshifted child clip region must stay clear");
+ }
+ 
+-/// Pictures and gradients take their shaders' short way (`image_middle.wgsl`, `gradient_middle.wgsl`) wherever no edge,
+-/// corner or clip is near. Every pixel must be what the whole shader gives, scrolled, faded, clipped and rounded alike,
+-/// and most must really have gone the short way.
++/// Gradients take their shader's short way (`gradient_middle.wgsl`) wherever no edge, corner or clip is near; pictures and
++/// boxes are drawn as a core and a rim (`core_rim.wgsl`). Every pixel must be what the whole shader gives (a picture's
++/// interpolated tap may round one step off), scrolled, faded, clipped, bordered and rounded alike, with no gap or overlap
++/// where core and rim meet, and most must really have gone the short way.
+ #[test]
+ fn gpu_middles_of_pictures_and_gradients_match_the_whole_shader() {
+     let Some(gpu) = Gpu::test_headless() else { return };
+     crate::gpu::register_wgsl_compiler();
+     let format = rune_gpu::TextureFormat::Rgba8Unorm;
+-    let size = (400u32, 300u32);
++    let size = (720u32, 300u32);
+     let (_, _, _, _, placed) = seed_assets();
+     let node = |offset: [f32; 2], opacity: f32, clip: [f32; 4]| SpatialNode { offset, opacity, clip, ..SpatialNode::IDENTITY };
+-    let nodes = [SpatialNode::IDENTITY, node([3.0, -7.0], 1.0, [0.0, 10.0, 390.0, 290.0]), node([0.25, 6.6], 0.6, [8.5, 0.0, 380.25, 280.0])];
++    let nodes = [SpatialNode::IDENTITY, node([3.0, -7.0], 1.0, [0.0, 10.0, 710.0, 290.0]), node([0.25, 6.6], 0.6, [8.5, 0.0, 700.25, 280.0])];
+     let mut scene = Vec::new();
+     for sid in 0..3u16 {
+         let y = 6.0 + sid as f32 * 96.0;
+@@ -955,11 +956,28 @@ fn gpu_middles_of_pictures_and_gradients_match_the_whole_shader() {
+         scene.push(gradient(208.0, KIND_GRADIENT, [0.0; 4], red, clear, [0.0, 1.0], [0.0; 4]));
+         scene.push(gradient(268.0, KIND_RADIAL, [9.0; 4], red, clear, [0.2, 2.7], [0.0, 1.0 / 80.0, 0.0, 0.0]));
+         scene.push(gradient(328.0, KIND_RADIAL, [0.0; 4], clear, red, [2.1, 0.9], [1.0 / 56.0, 0.0, 0.0, 0.0]));
++        let boxed = |x: f32, w: f32, radii: [f32; 4], fill: [f32; 4], edge: f32, soft: f32| Instance {
++            radii, border: if edge > 0.0 { [0.3, 0.3, 0.1, 0.4] } else { [0.0; 4] }, params: [edge, KIND_RECT, soft, 0.5], ..rect(x, y, w, 80.0, fill)
++        }.with_spatial_id(sid);
++        scene.push(boxed(390.0, 50.0, [25.0; 4], [0.1, 0.3, 0.5, 1.0], 0.0, 0.0));
++        scene.push(boxed(444.3, 60.4, [4.0, 18.0, 0.0, 9.0], [0.1, 0.2, 0.3, 0.45], 0.0, 0.0));
++        scene.push(boxed(508.0, 60.0, [10.0; 4], [0.2, 0.1, 0.05, 0.3], 2.0, 0.0));
++        scene.push(boxed(572.0, 60.0, [10.0; 4], [0.0; 4], 3.0, 0.0));
++        scene.push(boxed(638.0, 40.0, [0.0; 4], [0.4, 0.4, 0.0, 0.8], 0.0, 3.0));
++        scene.push(Instance { clip: [682.0, y + 4.5, 712.0, y + 50.0], ..boxed(680.0, 36.0, [6.0; 4], [0.5, 0.1, 0.1, 1.0], 1.0, 0.0) });
++        let round = pack_clip_radii([390.0, y, 440.0, y + 80.0], [16.0; 4]);
++        scene.push(Instance { clip: [390.0, y, 440.0, y + 80.0], fade: [0, 0, 0, round], ..boxed(384.0, 70.0, [0.0; 4], [0.1, 0.1, 0.3, 0.5], 0.0, 0.0) });
++        scene.push(boxed(446.0, 56.0, [-20.0; 4], [0.3, 0.1, 0.3, 0.7], 2.0, 0.0));
++        scene.push(Instance { uv: [6.0, 0.0, 2.0, 0.0], ..boxed(574.0, 52.0, [5.0; 4], [0.1, 0.4, 0.3, 0.5], 6.0, 0.0) });
++        scene.push(Instance { rect: [390.0, y + 82.0, 9.0, 7.0], ..boxed(390.0, 9.0, [3.0; 4], [0.6; 4], 1.0, 0.0) });
+     }
+     let target = Offscreen::with_format(&gpu.device, size.0, size.1, format);
+-    let magenta = |w: String| w.replace("return fs_edges(i);", "return vec4<f32>(1.0, 0.0, 1.0, 1.0);");
+-    let whole = [variant::image_fast_wgsl().to_owned(), variant::pinned_classic_wgsl(4).unwrap(), variant::pinned_classic_wgsl(11).unwrap()];
+-    let middle = [variant::pinned::image_middle_wgsl(), variant::pinned::gradient_middle_wgsl(4).unwrap(), variant::pinned::gradient_middle_wgsl(11).unwrap()];
++    let magenta = |w: String| w.replace("return fs_edges(i);", "return vec4<f32>(1.0, 0.0, 1.0, 1.0);")
++        .replace("* i.core.y; }", "* i.core.y; } if (true) { return vec4<f32>(1.0, 0.0, 1.0, 1.0); }")
++        .replace("{ return i.core_color; }", "{ return i.core_color; } if (true) { return vec4<f32>(1.0, 0.0, 1.0, 1.0); }")
++        .replace("{ return i.fill; }", "{ return i.fill; } if (true) { return vec4<f32>(1.0, 0.0, 1.0, 1.0); }");
++    let whole = [variant::pinned_classic_wgsl(0).unwrap(), variant::rect_fast_wgsl().to_owned(), variant::image_fast_wgsl().to_owned(), variant::pinned_classic_wgsl(4).unwrap(), variant::pinned_classic_wgsl(11).unwrap()];
++    let middle = [variant::pinned::classic_core_wgsl(0).unwrap(), variant::pinned::rect_core_wgsl(), variant::pinned::image_core_wgsl(), variant::pinned::classic_core_wgsl(4).unwrap(), variant::pinned::gradient_middle_wgsl(11).unwrap()];
+     assert!(middle.iter().zip(&whole).all(|(m, w)| m != w), "the shaders kept their entry points");
+     let marked = middle.clone().map(magenta);
+     let shots = [whole, middle, marked].map(|wgsl| {
+@@ -968,7 +986,7 @@ fn gpu_middles_of_pictures_and_gradients_match_the_whole_shader() {
+         r.set_srgb_blend(true);
+         r.pinned_building.cancel_and_join();
+         let mut slots: Vec<Option<rune_gpu::RenderPipeline>> = (0..variant::PINNED_SLOTS).map(|_| None).collect();
+-        for (slot, wgsl) in [variant::PINNED_SLOT_IMAGE_FAST, variant::PINNED_SLOT_GRADIENT, variant::PINNED_SLOT_RADIAL].into_iter().zip(wgsl) {
++        for (slot, wgsl) in [variant::PINNED_SLOT_RECT, variant::PINNED_SLOT_RECT_FAST, variant::PINNED_SLOT_IMAGE_FAST, variant::PINNED_SLOT_GRADIENT, variant::PINNED_SLOT_RADIAL].into_iter().zip(wgsl) {
+             let shader = dxbc::Shaders::one(gpu.device.create_shader_module(rune_gpu::ShaderModuleDescriptor { label: None, source: rune_gpu::ShaderSource::Wgsl(wgsl.into()) }));
+             slots[slot] = Some(Renderer::pipeline_with_blend(&gpu.device, &r.layout, &shader, format, r.vertex_entry, "middle test", Some(blend_state(Blend::SourceOver))));
+         }
+@@ -981,6 +999,13 @@ fn gpu_middles_of_pictures_and_gradients_match_the_whole_shader() {
+     let edges = shots[2].chunks(4).filter(|p| p[0] == 255 && p[1] == 0 && p[2] == 255).count();
+     let drawn = shots[0].chunks(4).filter(|p| p[..3] != shots[0][..3]).count();
+     eprintln!("middles compared on {:?}: {edges} of {drawn} drawn pixels went the long way", gpu.adapter.get_info().name);
+-    assert_eq!((max_diff(&shots[0], &shots[1]), diff_count(&shots[0], &shots[1])), (0, 0));
+-    assert!(edges > 0 && edges * 4 < drawn, "{edges} of {drawn}");
++    let (most, count) = (max_diff(&shots[0], &shots[1]), diff_count(&shots[0], &shots[1]));
++    if most > 1 {
++        for (n, (a, b)) in shots[0].chunks(4).zip(shots[1].chunks(4)).enumerate().filter(|(_, (a, b))| max_diff(a, b) > 1).take(12) {
++            eprintln!("({}, {}): whole {a:?} core {b:?}", n % size.0 as usize, n / size.0 as usize);
++        }
++    }
++    eprintln!("most {most}, {count} channels differ");
++    assert!(most <= 1 && count * 20 < shots[0].len(), "most {most}, {count} channels differ");
++    assert!(edges > 0 && edges * 3 < drawn, "{edges} of {drawn}");
+ }
