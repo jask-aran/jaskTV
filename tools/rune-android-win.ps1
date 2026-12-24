@@ -3,8 +3,8 @@
   Builds the Rune client (clients/rune) as an Android / Android TV APK entirely on the Windows side:
   Windows cargo/rustc, Windows NDK clang, Windows JDK 21 kotlinc/aapt2/d8/apksigner. No compilation
   happens in WSL (WSL must never run heavy builds). Windows-side counterpart of tools/rune-android.sh,
-  which uses the same pinned Rune revision and the same patches (clients/rune/native/android).
-  The desktop build (tools/rune.sh) is on an older Rune with its own patches in clients/rune/native.
+  which uses the same pinned Rune revision and the same patches (clients/rune/native).
+  tools/rune.sh builds the desktop and web apps on the same Rune and patches.
 
 .DESCRIPTION
   From WSL (the usual way to run it):
@@ -253,7 +253,7 @@ if (-not $want -or $head -ne $want) {
 }
 # Copy the client in as examples/jasktv (mirrors tools/rune.sh / rune-android.sh).
 Sync-Tree (Join-Path $Repo 'clients\rune') (Join-Path $RuneDir 'examples\jasktv') 'clients/rune'
-# Patches (clients/rune/native/android, in name order, as tools/rune-android.sh), applied idempotently via a
+# Patches (clients/rune/native, in name order, as tools/rune-android.sh), applied idempotently via a
 # per-patch content-hash marker (.jasktv-patches/applied/<name>.sha256). The marker is the
 # authority: the reverse-check heuristic alone breaks when a later patch overlaps an
 # earlier patch's files (powervr-swapchain under present-bounded), so a matching marker
@@ -261,8 +261,8 @@ Sync-Tree (Join-Path $Repo 'clients\rune') (Join-Path $RuneDir 'examples\jasktv'
 $patchDir = Join-Path $RuneDir '.jasktv-patches'
 $markerDir = Join-Path $patchDir 'applied'
 New-Item -ItemType Directory -Force -Path $markerDir | Out-Null
-foreach ($p in (Get-ChildItem -LiteralPath (Join-Path $Repo 'clients\rune\native\android') -Filter '*.patch' | Sort-Object Name | ForEach-Object { $_.BaseName })) {
-  $patchSrc = Join-Path $Repo "clients\rune\native\android\$p.patch"
+foreach ($p in (Get-ChildItem -LiteralPath (Join-Path $Repo 'clients\rune\native') -Filter '*.patch' | Sort-Object Name | ForEach-Object { $_.BaseName })) {
+  $patchSrc = Join-Path $Repo "clients\rune\native\$p.patch"
   Require-Path $patchSrc "Rune patch $p"
   $patchDst = Join-Path $patchDir "$p.patch"
   Copy-Item -LiteralPath $patchSrc -Destination $patchDst -Force

@@ -55,7 +55,7 @@ rsync -a --delete clients/rune/ "$rune/examples/jasktv/" --exclude target
 # is an error, never a silent skip.
 marker_dir="$rune/.jasktv-patches/applied"
 mkdir -p "$marker_dir"
-for patch in "$repo"/clients/rune/native/android/*.patch; do
+for patch in "$repo"/clients/rune/native/*.patch; do
   p=$(basename "$patch" .patch)
   hash=$(sha256sum "$patch" | cut -d' ' -f1)
   marker="$marker_dir/$p.sha256"
