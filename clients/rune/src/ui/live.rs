@@ -274,6 +274,9 @@ fn is_event(title: &str) -> bool {
 }
 
 impl Guide {
+    /// The guide's grid is up, not Live's home or its search results (see `page`).
+    pub(crate) fn guide_shown(&self) -> bool { self.in_guide && self.search.is_empty() }
+
     fn set_groups(&mut self, names: std::collections::BTreeSet<String>) {
         self.groups = vec![Group::All, Group::MyTv, Group::Favourites, Group::Sports];
         self.groups.extend(Genre::ALL.into_iter().filter(|g| *g != Genre::Sports).map(Group::Genre));
@@ -981,7 +984,6 @@ fn guide_page(s: &State, w: f32, h: f32) -> El {
             .h(height - controls_h - header_h - if g.error.is_some() { 24.0 } else { 0.0 })
             .scroll_xy()
             .on_scroll_offset_state(|s: &mut State, pos, tx| {
-                report_desktop_header_scroll(s, pos.offset[1]);
                 if s.live.x == pos.offset[0] {
                     tx.live_only();
                 } else {
@@ -1028,7 +1030,7 @@ fn search_page(s: &State, w: f32) -> El {
             tx.live_only();
             report_desktop_header_scroll(s, pos.offset[1]);
         })
-        .pt(super::page_header() + 8.0)
+        .pt(super::live_page_top() + 8.0)
         .pb(48.0)
         .gap(12.0)
         .child(
@@ -1319,7 +1321,7 @@ fn home(s: &State, w: f32, _h: f32) -> El {
             tx.live_only();
             report_desktop_header_scroll(s, pos.offset[1]);
         })
-        .pt(super::page_header() + 8.0).pb(48.0).gap(14.0);
+        .pt(super::live_page_top() + 8.0).pb(48.0).gap(14.0);
     // Stable keys on the chips (`chip()` itself is keyless): the edge clamp below
     // identifies the row ends by key, and a keyed Guide chip is what a future
     // top-bar Down redirect (ui.rs `tv_topbar_down_target`, which declines for Live
@@ -1328,7 +1330,7 @@ fn home(s: &State, w: f32, _h: f32) -> El {
         .child(chip("Guide").key("live-guide-chip").tv().tv_inner_ring().on_press(|s: &mut State, tx: &mut Tx| {
             s.live.group = Group::All;
             s.live.filter();
-            s.live.in_guide = true;
+            s.live.in_guide = true; report_desktop_header_scroll(s, 0.0);
             tx.instant();
             tx.scroll_to_y(GRID, 0.0);
         }));
@@ -1337,7 +1339,7 @@ fn home(s: &State, w: f32, _h: f32) -> El {
         top = top.child(chip(name).key(key).tv().tv_inner_ring().on_press(move |s: &mut State, tx: &mut Tx| {
             s.live.group = group.clone();
             s.live.filter();
-            s.live.in_guide = true;
+            s.live.in_guide = true; report_desktop_header_scroll(s, 0.0);
             tx.instant();
             tx.scroll_to_y(GRID, 0.0);
         }));
@@ -1348,7 +1350,7 @@ fn home(s: &State, w: f32, _h: f32) -> El {
         top = top.child(chip(region_name(code)).key(last_chip.clone()).tv().tv_inner_ring().on_press(move |s: &mut State, tx: &mut Tx| {
             s.live.group = group.clone();
             s.live.filter();
-            s.live.in_guide = true;
+            s.live.in_guide = true; report_desktop_header_scroll(s, 0.0);
             tx.instant();
             tx.scroll_to_y(GRID, 0.0);
         }));
@@ -1435,7 +1437,7 @@ fn home(s: &State, w: f32, _h: f32) -> El {
             .tv().on_press(move |s: &mut State, tx: &mut Tx| {
                 s.live.group = group.clone();
                 s.live.filter();
-                s.live.in_guide = true;
+                s.live.in_guide = true; report_desktop_header_scroll(s, 0.0);
                 tx.instant();
                 tx.scroll_to_y(GRID, 0.0);
             });

@@ -14,7 +14,7 @@ use std::borrow::Cow;
 use crate::components::{
     carousel, carousel_at, carousel_at_keys, carousel_keys, carousel_keys_virtual, downloads_popover, frost, glass,
     glass_circle, glass_circle_in_page, glass_flat, glass_live, glass_live_art, glass_live_available,
-    glass_menu, glass_sheet, glass_sidebar, grid, grid_columns, grid_row, hero_wash_with,
+    glass_menu, glass_sheet, grid, grid_columns, grid_row, hero_wash_with,
     shelf_virtual_eligible, GLASS, GLASS_REDUCED_TRANSPARENCY,
 };
 use crate::icons;
@@ -869,15 +869,10 @@ fn phone_layout_for(forced: bool, android: bool, initialized: bool, tv: bool) ->
 pub(crate) fn phone_layout() -> bool {
     phone_layout_for(forced_phone(), cfg!(target_os = "android"), chrome_initialized(), on_tv())
 }
-/// Desktop browse pages (not TV, not the phone/tablet layout) with the ambient waves mounted
-/// behind the whole page so the sidebar, header search and Settings cards have a real backdrop
-/// to frost instead of blurring flat canvas. Phone and TV keep the cheaper Discovery-only waves.
-pub(crate) fn desktop_ambient() -> bool {
+/// The desktop layout: the sidebar, not TV and not the phone/tablet layout.
+pub(crate) fn desktop_layout() -> bool {
     chrome_initialized() && !on_tv() && !phone_layout()
 }
-/// Root ambient waves behind the whole page: desktop only. A phone and a TV have them behind
-/// Discovery alone, under the hero on Movies and Shows; their other pages are the plain page wash.
-pub(crate) fn ambient_waves() -> bool { desktop_ambient() }
 /// Desktop/tooling layout override: JASKTV_TV=1 renders the TV layout (top navigation bar, no
 /// sidebar, TV keyboard/context model) in the normal window so it can be checked live.
 fn forced_tv() -> bool {
@@ -892,11 +887,13 @@ fn forced_tv() -> bool {
 /// at that edge instead of drawing under the bar. Desktop/phone/title unchanged.
 fn page_header() -> f32 { CHROME_STATE.with(|s| { let c = &s.chrome;  c.get().page_top }) }
 /// Y at which `browse` pins the content viewport: below the header by however much
-/// the pages do not already pad for (`header - page_top`), except the desktop
-/// catalogue, which scrolls behind the frosted header from the window top.
-fn browse_viewport_top(header: f32, page_top: f32, catalogue: bool) -> f32 {
-    if catalogue { 0.0 } else { header - page_top }
+/// the pages do not already pad for (`header - page_top`), except a desktop page,
+/// which scrolls behind the header from the window top.
+fn browse_viewport_top(header: f32, page_top: f32, under_header: bool) -> f32 {
+    if under_header { 0.0 } else { header - page_top }
 }
+/// Top padding for a Live page that scrolls itself: a desktop one starts at the window top, behind the header.
+fn live_page_top() -> f32 { if desktop_layout() { header() } else { page_header() } }
 fn foot() -> f32 { CHROME_STATE.with(|s| { let c = &s.chrome;  c.get().foot }) }
 pub(crate) fn compact() -> bool { CHROME_STATE.with(|s| { let c = &s.chrome;  c.get().compact }) }
 /// A TV (no touch screen, or JASKTV_TV=1 in a desktop tooling build) rather than a phone,
@@ -1539,9 +1536,8 @@ fn browse(s: &State, w: f32, h: f32) -> El {
     if s.welcome_shown() {
         return welcome_page(s, w, h).tv_scope();
     }
-    // Desktop catalogue content scrolls behind the frosted header.
-    let catalogue = if !cfg!(target_os = "android") && !forced_phone() && !on_tv() && s.open.is_empty() && s.personal_collection.is_none()
-        && s.results.is_none() && s.searched.is_empty() { s.dest.home_index() } else { None };
+    // Desktop pages scroll behind the header, all but the Live guide, whose controls and time ruler stay put below it.
+    let under_header = desktop_layout() && !s.live_guide_shown();
     let header_height = header();
     // The content viewport starts below whatever header overlays it (`page_header()`
     // is the padding pages add inside their content for that same header, so the two
@@ -1549,7 +1545,7 @@ fn browse(s: &State, w: f32, h: f32) -> El {
     // TV_BAR_H — the flat canvas root shows above it, content clips at the top bar's
     // bottom edge, and nothing draws under the bar (no strip/shade/gradient exists).
     // Title/person pages keep page_top = header, so their viewport stays full-height.
-    let viewport_top = browse_viewport_top(header_height, page_header(), catalogue.is_some());
+    let viewport_top = browse_viewport_top(header_height, page_header(), under_header);
     let page_height = (h - viewport_top).max(0.0);
     let page = if let Some(open) = s.open.last() {
         match &open.person {
@@ -1608,7 +1604,7 @@ fn browse(s: &State, w: f32, h: f32) -> El {
                     else { s.page_scroll[page_slot] = pos.offset[1]; }
                 }
             })
-            .child(if catalogue.is_some() { col().w_full().pt(header_height).child(page) } else { page })
+            .child(if under_header { col().w_full().pt(header_height).child(page) } else { page })
     };
     // Pages keep clear of the phone bottom bar (foot is 0 on desktop/TV/wide layouts).
     let content = content.pb(foot());
@@ -1654,18 +1650,8 @@ fn browse(s: &State, w: f32, h: f32) -> El {
         .child(content);
     #[cfg(not(target_os = "android"))]
     let content = content.clip_rounded(0.0);
-    // The page wash sits behind the content: on desktop tinted live from the current art so frosted
-    // glass has colour to blur, on a phone black. TV keeps the flat CANVAS.
-    let mut root = if on_tv() {
-        el().w_full().h_full().fill(c(CANVAS)).tv_scope()
-    } else {
-        el().w_full().h_full().fill(c(0x141312)).live_fill(&s.page_wash).tv_scope()
-    };
-    // Desktop mounts the ambient waves behind the whole page (as before) so the sidebar,
-    // header and Settings cards actually have something to frost. Phone/TV keep the cheaper
-    // Discovery-scoped waves below. Background=Off leaves the page wash above (TV: flat CANVAS).
-    if ambient_waves() && s.waves_mode() != "off" { root = root.child(waves(s, w, 0.0).inert()); }
-    else if phone_waves(s) { root = root.child(waves(s, w, h).inert()); }
+    let mut root = el().w_full().h_full().fill(c(CANVAS)).tv_scope();
+    if page_waves(s) { root = root.child(waves(s, w, h).inert()); }
     let mut root = root.child(content);
     if phone_layout() && !on_tv() {
         let header = s.open.is_empty();
@@ -2224,10 +2210,12 @@ fn desktop_header(s: &State, w: f32) -> El {
     #[cfg(engine)]
     if net::embedded() && crate::stage() == 'h' {
         tools = tools.child(glass_circle(&icons::TV, "Devices", SEARCH_H).key("nav-devices")
+            .live_opacity(&s.desktop_header_opacity)
             .focusable(true).press_on_return().on_press(|s: &mut State| crate::devices::show(s, None)));
     }
     // Scrolling down fades the destination title/back block fully to 0 (see
-    // `sync_desktop_header`); search and the right-side circle actions stay visible.
+    // `sync_desktop_header`); search and the right-side circle only dim, each by its own opacity: on the
+    // row around them it would be a layer of its own, with no page inside it for their glass to blur.
     // At exact 0 Rune's own hit/focus gates ignore the faded subtree, so the invisible
     // back circle cannot intercept clicks and focus skips it; no rebuild/inert needed.
     // The sidebar stays opaque glass, and `window_drag` on the row still moves the window.
@@ -2264,7 +2252,7 @@ fn sidebar(s: &State, h: f32) -> El {
     let fixed = 7.0 * nav + core;
     let pad = ((available - fixed) / 4.0).clamp(0.0, 14.0);
     let room = available - fixed - 2.0 * pad;
-    let mut bar = glass_sidebar(col().key("sidebar").pin(Some(GAP), Some(top), None, Some(GAP)).w(page_start() - GAP).radius(20.0), 24.0)
+    let mut bar = crate::components::glass_sidebar(col().key("sidebar").pin(Some(GAP), Some(top), None, Some(GAP)).w(page_start() - GAP).radius(20.0), 24.0)
         .px(10.0).py(pad).directional_focus();
     let logo_width = (page_start() - GAP - 32.0).clamp(96.0, 144.0);
     let logo_height = logo_width * 23.3 / 136.3;
@@ -2721,19 +2709,20 @@ fn search_field(s: &State) -> El {
         .grow(1.0)
         .shrink()
         .on_edit(|s: &mut State| &mut s.query)
-        // Engaging search updates the TV bar's engaged state; phone/desktop headers
-        // never dim here (desktop title fade is scroll-only).
+        // Engaging search undims the TV bar and the desktop header.
         .on_focus_change(|s: &mut State, on, _| { s.search_focus = on; s.sync_desktop_header(); });
-    let mut r = row()
+    let r = row()
         .w_full()
         .h(SEARCH_H)
         .radius(21.0)
         .px(14.0)
         .gap(9.0)
-        .items_center()
-        .fill(white(0.07))
+        .items_center();
+    // On desktop, the same glass as the Devices circle beside it.
+    let r = if desktop_layout() { glass_live(r, 16.0, 0.55).live_opacity(&s.desktop_header_opacity) }
+        else { r.fill(white(0.07)).border(1.0, white(0.1)) };
+    let mut r = r
         .hover_fill(white(0.1))
-        .border(1.0, white(0.1))
         .cursor(Cursor::Text)
         .child(icon(&icons::SEARCH, 18.0).color(c(0xD8D8D8)))
         .child(field);
@@ -4352,8 +4341,8 @@ fn home_page(s: &State, i: usize, w: f32, h: f32) -> El {
         // canvas band over the shelves, which would cut a hole in the waves backdrop).
         let body = col().w_full().gap(12.0).child(hero(s, home, i, w, h))
             .child(el().key("discovery-shelves").w_full().child(discovery_shelves));
-        if phone_waves(s) {
-            return col().w_full().child(phone_page_head(your_content, discovery_content)).child(discovery_section_host(body));
+        if page_waves(s) {
+            return col().w_full().child(page_head(your_content, discovery_content)).child(discovery_section_host(body));
         }
         discovery_content = discovery_content.child(el().key("discovery-body").w_full().child(body));
     } else if on_tv() {
@@ -4361,11 +4350,9 @@ fn home_page(s: &State, i: usize, w: f32, h: f32) -> El {
         discovery_content = discovery_content.child(el().key("discovery-body").w_full()
             .child(col().w_full().gap(12.0).child(hero(s, home, i, w, h)).child(discovery_shelves)));
     } else {
-        // The hero wash fades straight into the waves below the artwork: a desktop has them behind
-        // the whole page (browse), a tablet behind Discovery.
         let body = col().w_full().gap(12.0).child(hero(s, home, i, w, h)).child(discovery_shelves);
-        if phone_waves(s) {
-            return col().w_full().child(phone_page_head(your_content, discovery_content)).child(discovery_section_host(body));
+        if page_waves(s) {
+            return col().w_full().child(page_head(your_content, discovery_content)).child(discovery_section_host(body));
         }
         discovery_content = discovery_content.child(el().key("discovery-body").w_full().child(body));
     }
@@ -4376,8 +4363,7 @@ fn home_page(s: &State, i: usize, w: f32, h: f32) -> El {
     let has_discovery = !home.featured.is_empty()
         || home.shelves.iter().any(|sh| sh.id != "server-recent" && !sh.items.is_empty());
     if has_discovery {
-        // Desktop and phone use the root ambient waves (behind chrome/header too); TV keeps
-        // the section-level backdrop and top fade.
+        // No hero, so no waves but a TV's.
         let section = if !on_tv() { discovery_section_host(discovery_content) }
             else { discovery_section(s, discovery_content, w) };
         page.child(your_content).child(section)
@@ -4388,7 +4374,7 @@ fn home_page(s: &State, i: usize, w: f32, h: f32) -> El {
 
 /// The Discovery section host with its `on_visible` wave-polling gate. TV/phone and the
 /// no-featured/loading blocks use this wrapped with the section-level waves in
-/// `discovery_section`; desktop relies on the root ambient waves.
+/// `discovery_section`; everything else has them behind the page (see `page_waves`).
 fn discovery_section_host(content: El) -> El {
     el().key("discovery").w_full()
         .on_shown(|s: &mut State, visible, tx| {
@@ -4402,7 +4388,7 @@ fn discovery_section_host(content: El) -> El {
 /// TV: wraps the Discovery section with its section-level ambient waves backdrop (the CPU tile,
 /// see `waves_pixels_path`). The backdrop is absolute inside this section, so it scrolls with
 /// Discovery and is absent behind Your Content; its top 150pt fade starts in the gap above the
-/// hero. Phone/desktop mount the shader once at the root instead (see `ambient_waves`).
+/// hero. Phone and desktop mount the shader once at the root instead (see `page_waves`).
 fn discovery_section(s: &State, content: El, w: f32) -> El {
     let mut host = el().key("discovery").w_full()
         .on_shown(|s: &mut State, visible, tx| {
@@ -4424,20 +4410,21 @@ fn discovery_section(s: &State, content: El, w: f32) -> El {
     host.child(content)
 }
 
-/// Whether a phone or tablet has the waves behind this page: Movies and Shows, under the hero. They stay put behind the
-/// scrolling page (a shader inside it is a layer, and one layer in a scroller repaints the whole page every frame), and
-/// `phone_page_head` and the hero's own wash cover them down to the first shelf.
-pub(crate) fn phone_waves(s: &State) -> bool {
-    phone_layout() && !on_tv() && s.waves_mode() != "off" && s.open.is_empty() && s.results.is_none() && s.searched.is_empty()
+/// Whether the waves are behind this page: Movies and Shows, under the hero, on everything but a TV (which has its own in
+/// `discovery_section`). They stay put behind the scrolling page (a shader inside it is a layer, and one layer in a
+/// scroller repaints the whole page every frame), and `page_head` and the hero's own wash cover them down to the first
+/// shelf. Every other page is plain black.
+pub(crate) fn page_waves(s: &State) -> bool {
+    !on_tv() && s.waves_mode() != "off" && s.open.is_empty() && s.results.is_none() && s.searched.is_empty()
         && s.personal_collection.is_none()
         && s.dest.home_index().is_some_and(|i| s.homes[i].as_ref().is_some_and(|home| !home.featured.is_empty()))
 }
 
-/// Everything above the hero on a phone's Movies or Shows, on black, which hides the waves behind it: the page takes
-/// the art's colour from the hero down.
-fn phone_page_head(your_content: El, title: El) -> El {
+/// Everything above the hero on Movies or Shows, on black, which hides the waves behind it: the page takes the art's
+/// colour from the hero down.
+fn page_head(your_content: El, title: El) -> El {
     col().key("page-head").w_full()
-        // Pulled down past its top, the page is still black.
+        // Pulled down past its top, and behind a desktop's header, the page is still black.
         .child(el().key("page-head-over").pin(Some(0.0), Some(-600.0), Some(0.0), None).h(600.0).fill(c(CANVAS)).inert())
         .child(col().w_full().fill(c(CANVAS)).pt(page_header() + 8.0).pb(12.0).gap(12.0).child(your_content).child(title))
 }
@@ -4509,7 +4496,7 @@ fn hero(s: &State, home: &Home, i: usize, w: f32, h: f32) -> El {
     }));
     // Full-bleed on every form factor, as on desktop: the art runs edge to edge and its lower
     // shade fades into the page wash (no inset card, no border line around it).
-    let wash = if on_tv() { c(CANVAS) } else { s.page_wash.get() };
+    let wash = c(CANVAS);
     let shade = |angle: f32, stops: [(f32, Color); 3]| el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).linear_gradient(angle, stops);
     let art_box = el().pin(Some(0.0), Some(0.0), Some(0.0), Some(24.0)).clip_rounded(0.0)
         .child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).child(backdrop));
@@ -5018,7 +5005,7 @@ fn title_page(s: &State, open: &crate::Open, w: f32, h: f32) -> El {
         }
         head = head.child(title_badges(s, card, page, d));
 
-        let wash = if on_tv() { c(CANVAS) } else { s.page_wash.get() };
+        let wash = c(CANVAS);
         let hero = el().key("title-hero").w_full().h(height)
             .child(hero_wash_with(wash, height))
             // The art fades out to the left (behind the identity) and at the bottom, into the page: the wash behind
@@ -8071,9 +8058,9 @@ mod viewport_tests {
         assert_eq!(browse_viewport_top(tv_metrics::TOPBAR_BAR_H, tv_metrics::TOPBAR_BAR_H, false), 0.0);
         // Phone: header pad inside the content, viewport at the window top.
         assert_eq!(browse_viewport_top(64.0, 64.0, false), 0.0);
-        // Desktop non-catalogue: viewport below the desktop header, no page pad.
+        // Desktop Live guide: viewport below the desktop header, no page pad.
         assert_eq!(browse_viewport_top(56.0, 0.0, false), 56.0);
-        // Desktop catalogue always scrolls from the window top behind the header.
+        // Every other desktop page scrolls from the window top behind the header.
         assert_eq!(browse_viewport_top(56.0, 0.0, true), 0.0);
         assert_eq!(browse_viewport_top(tv_metrics::TOPBAR_BAR_H, 0.0, true), 0.0);
     }
@@ -11193,15 +11180,9 @@ fn add_playlist_form(s: &State) -> Vec<El> {
 
 fn section(title: &str, rows: Vec<El>) -> El {
     let n = rows.len();
-    // Desktop has the page-wide ambient waves behind Settings, so the shared glass can
-    // genuinely frost them. Phone/TV stay flat (`glass_flat`): their Settings sits on the flat
-    // canvas and phone scroll must not pay one blur pass per section card.
+    // Flat: the page behind is black, so there is nothing to blur.
     let card_el = col().w_full().radius(if on_tv() { 15.0 } else { 18.0 });
-    let mut card = if crate::ui::desktop_ambient() {
-        glass(card_el, 24.0, 0.55)
-    } else {
-        glass_flat(card_el, 0.55)
-    };
+    let mut card = glass_flat(card_el, 0.55);
     for (i, r) in rows.into_iter().enumerate() {
         card = card.child(r);
         if i + 1 < n && !compact() { card = card.child(el().mx(if on_tv() { 15.0 } else { 18.0 }).h(1.0).fill(white(0.07))); }

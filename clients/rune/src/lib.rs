@@ -474,11 +474,11 @@ fn desktop_header_title_opacity_target(scroll_y: f32) -> f32 {
     if alpha <= 0.001 { 0.0 } else { alpha }
 }
 
-/// Per-layout `desktop_header_opacity` / `desktop_header_title_opacity` targets:
-/// TV and phone/touch keep both at 1.0 (phone/touch headers never dim or isolate);
-/// desktop browse keeps the header row at 1.0 and fades only the title/back block.
-fn desktop_header_targets(tv: bool, phone: bool, scroll_y: f32) -> (f32, f32) {
-    if tv || phone { (1.0, 1.0) } else { (1.0, desktop_header_title_opacity_target(scroll_y)) }
+/// Per-layout `desktop_header_opacity` / `desktop_header_title_opacity` targets: TV and phone/touch keep both at 1.0
+/// (phone/touch headers never dim or isolate). On desktop the title/back block fades right out as the page scrolls, and
+/// search and the circle beside it dim as TV's bar does, unless the search box is in use (`engaged`).
+fn desktop_header_targets(tv: bool, phone: bool, scroll_y: f32, engaged: bool) -> (f32, f32) {
+    if tv || phone { (1.0, 1.0) } else { (header_opacity_target(scroll_y, engaged), desktop_header_title_opacity_target(scroll_y)) }
 }
 
 /// How long a QR scan waits without camera permission before giving up: the Android
@@ -1132,13 +1132,13 @@ pub struct State {
     /// `ui/tv.rs` binds it to the whole bar row via `live_opacity`; there is no backing
     /// shade/strip element behind the bar on TV any more.
     pub tv_bar_opacity: rune::Live<f32>,
-    /// Phone/TV header-row opacity Live: stays 1.0 in every layout (phone/touch headers
-    /// never dim, so they are never opacity-isolated). TV drives `tv_bar_opacity` and
-    /// desktop browse drives `desktop_header_title_opacity` only.
+    /// Header-row opacity Live: stays 1.0 on phone and TV (phone/touch headers
+    /// never dim, so they are never opacity-isolated). TV drives `tv_bar_opacity`. On desktop
+    /// search and the circle beside it bind this and dim to 0.55 once scrolled.
     pub desktop_header_opacity: rune::Live<f32>,
     /// Desktop browse header title/back block opacity: 1.0 at the top and 0.0 by ~96pt of
     /// scroll (see `desktop_header_title_opacity_target`). Search and the right-side
-    /// circle actions in `desktop_header` do not bind it, so they stay visible. Desktop
+    /// circle bind `desktop_header_opacity` instead, so they stay visible. Desktop
     /// only; TV and phone/touch keep it at 1.0.
     pub desktop_header_title_opacity: rune::Live<f32>,
     /// Latest page scroll offset (pt) reported by `set_tv_scroll`; drives the TV bar dim
@@ -1247,9 +1247,6 @@ pub struct State {
     waves_pixels_ready: bool,
     pub inks: [rune::Live<[f32; 4]>; 4],
     ink_target: [[f32; 4]; 4],
-    /// D1 live page background wash (phone/desktop): weighted from the current art inks.
-    /// TV ignores it and keeps the flat CANVAS.
-    pub page_wash: rune::Live<rune::Color>,
     /// The UI's size: the explicit Interface size, else `fit_zoom` (desktop), else 1.0 on
     /// Android and in the phone/TV layout previews (see `apply_size`). TV renders at this
     /// native 1.0 by default (the smaller TV UI is the explicit `ui::tv_metrics` tokens);
@@ -4569,10 +4566,15 @@ impl State {
     /// `desktop_header_title_opacity` stay 1.0 so header rows are never
     /// opacity-isolated. Desktop browse: the title/back block binds
     /// `desktop_header_title_opacity` and fades all the way to exact 0.0 by ~96pt of
-    /// scroll; search and right-side circles stay fully visible. All are element
+    /// scroll; search and the right-side circle dim to 0.55 like the TV bar. All are element
     /// opacity only — no shade, strip or gradient is drawn at the top edge.
     /// A Live is set only when its target moves by more than 1e-3, so scroll callbacks
     /// don't churn wakes.
+    /// The Live guide is on screen: its controls and time ruler are pinned below the header and only its grid scrolls.
+    pub(crate) fn live_guide_shown(&self) -> bool {
+        self.dest.is_live_page() && self.open.is_empty() && self.live.guide_shown()
+    }
+
     pub fn sync_desktop_header(&mut self) {
         self.sync_header_opacity();
     }
@@ -4590,7 +4592,7 @@ impl State {
                 || ui::is_tv_nav_focus(self.last_focus_key.as_deref());
             let target = header_opacity_target(self.page_scroll_y, engaged);
             if (self.tv_bar_opacity.get() - target).abs() > 1e-3 { self.tv_bar_opacity.set(target); }
-            let (header, title) = desktop_header_targets(true, false, self.page_scroll_y);
+            let (header, title) = desktop_header_targets(true, false, self.page_scroll_y, false);
             if (self.desktop_header_opacity.get() - header).abs() > 1e-3 { self.desktop_header_opacity.set(header); }
             if (self.desktop_header_title_opacity.get() - title).abs() > 1e-3 { self.desktop_header_title_opacity.set(title); }
             return;
@@ -4598,15 +4600,17 @@ impl State {
         if ui::phone_layout() {
             // Phone/touch headers never dim: keep both at 1.0 so they are never
             // opacity-isolated (blur glass inside can keep sampling the page).
-            let (header, title) = desktop_header_targets(false, true, self.page_scroll_y);
+            let (header, title) = desktop_header_targets(false, true, self.page_scroll_y, false);
             if (self.desktop_header_opacity.get() - header).abs() > 1e-3 { self.desktop_header_opacity.set(header); }
             if (self.desktop_header_title_opacity.get() - title).abs() > 1e-3 { self.desktop_header_title_opacity.set(title); }
             return;
         }
-        // Desktop browse: fade only the title/back block to 0 with scroll; search and
-        // right-side circles do not bind this Live and stay fully visible.
-        if (self.desktop_header_opacity.get() - 1.0).abs() > 1e-3 { self.desktop_header_opacity.set(1.0); }
-        let target = desktop_header_title_opacity_target(self.page_scroll_y);
+        // Desktop browse: the title/back block fades to 0 with scroll; search and the circle beside it dim.
+        // Nothing scrolls under it on the Live guide, so there it stays as it is.
+        let scroll_y = if self.live_guide_shown() { 0.0 } else { self.page_scroll_y };
+        let engaged = self.search_focus || !self.searched.is_empty() || self.results.is_some();
+        let (header, target) = desktop_header_targets(false, false, scroll_y, engaged);
+        if (self.desktop_header_opacity.get() - header).abs() > 1e-3 { self.desktop_header_opacity.set(header); }
         let current = self.desktop_header_title_opacity.get();
         // Always land on exact 0/1 endpoints rather than leaving a sub-1e-3 ghost: Rune's
         // focus and hit gates key off opacity > 0.0 / > 0.001, so exact 0 disables the
@@ -7115,10 +7119,6 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             }
         }
     }
-    // Root ambient waves (phone/desktop) are mounted behind every browse page, so they run
-    // wherever browse is showing; TV keeps its Discovery-section-only tile, visible only while
-    // that section is on screen. Sign-in/welcome/player replace browse wholesale (never move or
-    // tint waves behind them, even if a stale `waves_visible` survives an unmount).
     let discovery = s.play.is_none() && s.open.is_empty() && s.personal_collection.is_none()
         && !s.show_sign_in && !s.welcome_shown()
         && s.results.is_none() && s.searched.is_empty()
@@ -7129,14 +7129,12 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     // this only matters after a hitch, where catching up is the honest behaviour anyway.
     let dt = (now - s.waves_last).clamp(0.0, 0.25);
     let waves_mode = s.waves_mode();
-    let root_waves = ui::ambient_waves();
-    let root_waves_visible = root_waves && s.play.is_none() && !s.scanning_qr
+    // The waves are behind Discovery alone, on every device.
+    let waves_page = if ui::tv_layout() {
+        s.open.is_empty() && s.personal_collection.is_none() && s.results.is_none() && s.searched.is_empty() && s.dest.home_index().is_some()
+    } else { ui::page_waves(s) };
+    let waves_on_screen = waves_page && s.waves_visible && s.play.is_none() && !s.scanning_qr
         && !s.show_sign_in && !s.welcome_shown() && s.handle.is_minimized() != Some(true);
-    let tv_waves_visible = !root_waves && s.play.is_none() && s.open.is_empty() && s.personal_collection.is_none()
-        && !s.show_sign_in && !s.welcome_shown()
-        && s.results.is_none() && s.searched.is_empty() && s.handle.is_minimized() != Some(true)
-        && s.dest.home_index().is_some() && s.waves_visible;
-    let waves_on_screen = root_waves_visible || tv_waves_visible;
     // Becoming visible (first mount, returning to Discovery, unminimizing) arms a full
     // window, so the first view is not short-changed by a startup slower than it.
     // While continuously visible the window is only re-armed by `stir` (which arms a
@@ -7156,10 +7154,9 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         }
     }
     s.waves_was_on_screen = waves_on_screen;
-    // A phone's keep moving for as long as they show, as Compose's do: scrolling doesn't `stir`, so a window ran out
-    // in the middle of one and left them frozen.
-    let phone = ui::phone_layout() && !ui::tv_layout();
-    let moving = waves_mode == "live" && waves_on_screen && !s.prefs.reduce_motion && (phone || s.clock < s.waves_until);
+    // They keep moving for as long as they show, as Compose's do, but on a TV: scrolling doesn't `stir`, so a window ran
+    // out in the middle of one and left them frozen.
+    let moving = waves_mode == "live" && waves_on_screen && !s.prefs.reduce_motion && (!ui::tv_layout() || s.clock < s.waves_until);
     // TV/arm32 take the CPU-tile path (see `ui::waves_pixels_path`): poll advances
     // `waves_time` only when it actually regenerates the tile (below), at the capped
     // 200 ms cadence, and `clock` there means the same capped tile animation (the
@@ -7196,13 +7193,6 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 tint_moving |= unsettled;
             }
         }
-    }
-    // D1 page wash: desktop tints the page from the current art inks instead of pure black, so glass has something
-    // to frost. A phone's pages are black, with colour only in the waves behind Discovery. TV keeps its flat CANVAS.
-    if !ui::tv_layout() {
-        let ink_now = [s.inks[0].get(), s.inks[1].get(), s.inks[2].get(), s.inks[3].get()];
-        let next = if phone { rune::Color::BLACK } else { page_wash_color(&ink_now, s.art.is_some()) };
-        if s.page_wash.get() != next { s.page_wash.set(next); }
     }
     // TV/arm32 CPU tile: regenerate at most every 200 ms while moving (and not while TV
     // artwork is pending, mirroring the hold above), once when the tint changes, and once
@@ -7620,20 +7610,9 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         // a Fire TV each tick is a full-screen redraw competing with the keyframe the
         // user is actually waiting for. Desktop/phone keep the smooth 33 ms cadence.
         tx.wake_after(std::time::Duration::from_millis(if ui::tv_layout() { 200 } else { 33 }));
-    } else if waves_mode == "live" && !waves_on_screen && !ui::tv_layout() && !ui::ambient_waves()
-        && s.dest.home_index().is_some()
-        && s.open.is_empty() && s.personal_collection.is_none() && s.results.is_none() && s.searched.is_empty()
-        && !s.show_sign_in && !s.welcome_shown() {
-        // Live but off screen on a Discovery page (minimized, or scrolled past the section):
-        // re-check about once a second so it resumes when visible again — becoming
-        // visible re-arms the 8 s window above. A visible but settled live view (the
-        // window timed out, or Reduce motion) does not wake here: it sleeps until the
-        // hero timer below or the next stir/input. Everywhere else (Settings, Library,
-        // Live, title/search pages) the waves cannot become visible without a route or
-        // scroll input, which wakes poll itself — the unconditional 1 s wake there was a
-        // perpetual poll loop (retry scan, timers) behind every other page. Gated off
-        // on TV for the same reason: there the next input/focus poll re-detects
-        // visibility, and a 1 s wake ran forever while Discovery was scrolled past.
+    } else if waves_mode == "live" && !waves_on_screen && !ui::tv_layout() && s.waves_visible && ui::page_waves(s) {
+        // The page has them in view but nothing can be seen (minimized, or something is over the page): look again in a
+        // second. Scrolling them into view wakes poll itself.
         tx.wake_after(std::time::Duration::from_secs(1));
     } else if visible_hero.is_some() {
         // Asleep until the visible hero's next turn.
@@ -8615,7 +8594,6 @@ pub fn start() {
         waves_pixels_ready: false,
         inks: std::array::from_fn(|_| rune::Live::new([0.0, 0.0, 0.0, 1.0])),
         ink_target: [[0.0, 0.0, 0.0, 1.0]; 4],
-        page_wash: rune::Live::new(page_wash_base()),
         zoom: 1.0,
         fit_zoom: 1.0,
         prefs,
@@ -8741,26 +8719,6 @@ fn waves_tile_bytes(inks: &[[f32; 4]; 4], time: f32) -> Vec<u8> {
     rgba
 }
 
-/// Warm dark base used when there is no art / the inks are still black.
-fn page_wash_base() -> rune::Color { rune::Color::srgb(0x141312) }
-
-/// Weighted page wash from the four sRGB ink tones (.2/.35/.3/.15), converted to a linear
-/// sRGB `Color`. Falls back to the warm base when there is no art or the result is black.
-fn page_wash_color(inks: &[[f32; 4]; 4], has_art: bool) -> rune::Color {
-    if !has_art { return page_wash_base(); }
-    let weights = [0.2_f32, 0.35, 0.3, 0.15];
-    let (mut r, mut g, mut b) = (0.0_f32, 0.0_f32, 0.0_f32);
-    for (ink, w) in inks.iter().zip(weights) {
-        r += ink[0] * w;
-        g += ink[1] * w;
-        b += ink[2] * w;
-    }
-    if !r.is_finite() || !g.is_finite() || !b.is_finite() { return page_wash_base(); }
-    if r.max(g).max(b) <= 0.002 { return page_wash_base(); }
-    let to_u8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
-    rune::Color::srgb_u8(to_u8(r), to_u8(g), to_u8(b))
-}
-
 /// The waves' four tones from the accent: near black up to a bright, slightly shifted version of it.
 fn ink_tones(accent: [f32; 3]) -> [[f32; 4]; 4] {
     let (h, s, _) = hsv(accent[0], accent[1], accent[2]);
@@ -8771,23 +8729,6 @@ fn ink_tones(accent: [f32; 3]) -> [[f32; 4]; 4] {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
-
-    #[test]
-    fn page_wash_weights_inks_and_falls_back() {
-        assert_eq!(page_wash_color(&[[0.0, 0.0, 0.0, 1.0]; 4], false), page_wash_base());
-        assert_eq!(page_wash_color(&[[0.0, 0.0, 0.0, 1.0]; 4], true), page_wash_base());
-        assert_eq!(
-            page_wash_color(&[[1.0, 0.0, 0.0, 1.0]; 4], true),
-            rune::Color::srgb_u8(255, 0, 0),
-        );
-        let mixed = [
-            [1.0, 0.0, 0.0, 1.0],
-            [0.0, 1.0, 0.0, 1.0],
-            [0.0, 0.0, 1.0, 1.0],
-            [0.0, 0.0, 0.0, 1.0],
-        ];
-        assert_eq!(page_wash_color(&mixed, true), rune::Color::srgb_u8(51, 89, 77));
-    }
 
     #[test]
     fn waves_tile_is_opaque_and_moves() {
@@ -10149,15 +10090,17 @@ mod tests {
     fn phone_header_never_dims_and_desktop_fades_only_its_title() {
         // Phone/touch keeps both header Lives at 1.0 at any scroll so header rows are
         // never opacity-isolated (desktop header row is also always 1.0).
-        assert_eq!(desktop_header_targets(false, true, 0.0), (1.0, 1.0));
-        assert_eq!(desktop_header_targets(false, true, 48.0), (1.0, 1.0));
-        assert_eq!(desktop_header_targets(false, true, 10_000.0), (1.0, 1.0));
+        assert_eq!(desktop_header_targets(false, true, 0.0, false), (1.0, 1.0));
+        assert_eq!(desktop_header_targets(false, true, 48.0, false), (1.0, 1.0));
+        assert_eq!(desktop_header_targets(false, true, 10_000.0, false), (1.0, 1.0));
         // TV keeps both desktop-header Lives at 1.0 (it drives tv_bar_opacity).
-        assert_eq!(desktop_header_targets(true, false, 10_000.0), (1.0, 1.0));
+        assert_eq!(desktop_header_targets(true, false, 10_000.0, false), (1.0, 1.0));
         // Desktop browse keeps the row at 1.0 and fades only the title to exact 0.
-        assert_eq!(desktop_header_targets(false, false, 0.0), (1.0, 1.0));
-        assert_eq!(desktop_header_targets(false, false, 48.0), (1.0, 0.5));
-        assert_eq!(desktop_header_targets(false, false, 10_000.0), (1.0, 0.0));
+        assert_eq!(desktop_header_targets(false, false, 0.0, false), (1.0, 1.0));
+        assert_eq!(desktop_header_targets(false, false, 48.0, false), (0.775, 0.5));
+        assert_eq!(desktop_header_targets(false, false, 10_000.0, false), (0.55, 0.0));
+        // Typing in the search box keeps it bright.
+        assert_eq!(desktop_header_targets(false, false, 10_000.0, true), (1.0, 0.0));
     }
 
     #[test]
