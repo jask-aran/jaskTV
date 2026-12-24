@@ -62,6 +62,17 @@ pub struct Card {
     pub nsfw: bool,
 }
 
+/// By hand for `rating`. Every field is named, so a new one won't compile until it is here.
+impl std::hash::Hash for Card {
+    fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+        let Card { key, title, poster, backdrop, year, rating, overview, rank, tmdb, show, network, network_logo, status, quality, genres, owned,
+            playlists, mine, logo, added, activity, original_language, nsfw } = self;
+        (key, title, poster, backdrop, year, rating.map(f64::to_bits), overview, rank).hash(h);
+        (tmdb, show, network, network_logo, status, quality, genres, owned).hash(h);
+        (playlists, mine, logo, added, activity.as_ref().map(|a| format!("{a:?}")), original_language, nsfw).hash(h);
+    }
+}
+
 impl Card {
     /// Animated Japanese titles are Anime: genre Animation with a Japanese original language.
     /// Older metadata without a language is treated as anime when it is Animation, so the

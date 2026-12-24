@@ -375,6 +375,12 @@ impl PreparedImage {
     pub fn load(&self, cache: &rune::ImageCache) -> rune::Image {
         cache.load_keyed(self.key, self.bytes.clone())
     }
+
+    /// [`Self::load`] into a handle cards already show (`Images::filling`); `false` when it could not be used.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn load_into(&self, cache: &rune::ImageCache, pixels: &rune::Pixels) -> (rune::Image, bool) {
+        cache.load_keyed_into(self.key, self.bytes.clone(), pixels)
+    }
 }
 
 /// Stable content key for `PreparedImage`, computed on the download worker. Domain
@@ -1425,7 +1431,6 @@ fn batcher_loop(foreground: bool) {
         // requeue below and clears only after it.
         handle.update(move |s, tx| {
             let _scheduled_guard = scheduled_guard;
-            s.images.redraw_soon(tx);
             let start = std::time::Instant::now();
             let mut rest: Vec<Arrival> = Vec::new();
             let mut applying = true;
@@ -1434,6 +1439,9 @@ fn batcher_loop(foreground: bool) {
                 if applying && start.elapsed() >= budget { applying = false; }
                 if applying { (arrival.apply)(s); applied += 1; } else { rest.push(arrival); }
             }
+            // Pictures that filled the cards waiting for them need no rebuild.
+            if s.images.arrivals_need_redraw.replace(false) { s.images.redraw_soon(tx); }
+            else { tx.live_only(); tx.wake_after(std::time::Duration::from_millis(16)); }
             crate::trace::note_applied(foreground, applied);
             crate::trace::note_requeued(rest.len() as u64);
             crate::trace::note_batch_apply(start.elapsed());

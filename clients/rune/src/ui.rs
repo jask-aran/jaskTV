@@ -103,10 +103,10 @@ pub(crate) trait Tv {
     fn tv_inner_ring(self) -> Self;
     fn tv_scope(self) -> Self;
     fn tv_first(self) -> Self;
-    fn tv_follow(self, card: &Card, line: Option<&str>, me: &str) -> Self;
-    fn tv_context(self, card: &Card, watching: Option<&Watching>, me: &str) -> Self;
+    fn tv_follow(self, card: &std::rc::Rc<Card>, line: Option<&str>, me: &str) -> Self;
+    fn tv_context(self, card: &std::rc::Rc<Card>, watching: Option<&Watching>, me: &str) -> Self;
     fn row_entry(self, keys: Vec<String>, carousel: Option<String>, line: Option<String>) -> Self;
-    fn tv_pointer_context(self, card: &Card, watching: Option<&Watching>, me: &str) -> Self;
+    fn tv_pointer_context(self, card: &std::rc::Rc<Card>, watching: Option<&Watching>, me: &str) -> Self;
 }
 impl Tv for El {
     /// `on_visible` for work the page itself does not show: asking for artwork or details, or a flag `poll`
@@ -128,7 +128,7 @@ impl Tv for El {
     /// app (and Netflix) does, so moving down the page always shows the focused row in the same place.
     /// Each row remembers its card (`me`): coming back to a row from another one lands on the card last used there,
     /// not on whichever card sits under the one left, as the Compose app's rows do.
-    fn tv_follow(self, card: &Card, line: Option<&str>, me: &str) -> El {
+    fn tv_follow(self, card: &std::rc::Rc<Card>, line: Option<&str>, me: &str) -> El {
         let follow = hover(card);
         let line = line.map(str::to_string);
         let me = me.to_string();
@@ -260,7 +260,7 @@ impl Tv for El {
     fn tv_scope(self) -> El { self.directional_focus() }
     /// Attaches the TV context menu target while this control has focus, without replacing the
     /// row-follow handler.
-    fn tv_context(self, card: &Card, watching: Option<&Watching>, me: &str) -> El {
+    fn tv_context(self, card: &std::rc::Rc<Card>, watching: Option<&Watching>, me: &str) -> El {
         let card = card.clone();
         let watching = watching.cloned();
         let me = me.to_string();
@@ -275,7 +275,7 @@ impl Tv for El {
     /// as holding OK on TV, on every layout (desktop right-click is immediate). While the pointer
     /// is down the card's hold ring tracks the press progress (`tv_hold_ring`, drawn in `browse`).
     /// Pointer long-press suppresses the normal card press, as Rune does.
-    fn tv_pointer_context(self, card: &Card, watching: Option<&Watching>, me: &str) -> El {
+    fn tv_pointer_context(self, card: &std::rc::Rc<Card>, watching: Option<&Watching>, me: &str) -> El {
         // One Rc share for both press handlers: this is built per card per rebuild, and the
         // old triple `make()` deep-cloned the card/watching three times (one clone was
         // thrown away just to borrow the key string). The pressing handler needs only the
@@ -1142,7 +1142,16 @@ fn picture(b: El, image: Option<rune::Image>) -> El {
     }
 }
 
-pub(super) fn card_image(card: &Card, wide: bool) -> Option<String> {
+/// `picture` for a card (`Images::card_picture`): one still on its way is there already, empty, and fades in when it lands.
+fn card_picture(b: El, image: Option<rune::Image>, filling: Option<crate::Filling>) -> El {
+    let Some(pixels) = image.as_ref().map(|i| i.pixels().clone()).or_else(|| filling.as_ref().map(|f| f.pixels.clone())) else { return b };
+    let mut shown = el().key("picture").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .pixels_fit(&pixels, SurfaceFit::Fill).image_filter(ImageFilter::Linear).transition(rune::Transition::opacity());
+    if let Some(f) = filling { shown = shown.live_opacity(f.shown.smooth_with(rune::Curve::tween(0.2, rune::Easing::EASE))); }
+    b.child(shown)
+}
+
+pub(crate) fn card_image(card: &Card, wide: bool) -> Option<String> {
     if wide { card.backdrop.as_ref().or(card.poster.as_ref()).map(|src| net::image(src, "w780")) }
     else { card.poster.as_ref().map(|src| net::image(src, "w342")) }
 }
@@ -1239,14 +1248,15 @@ fn card_art(s: &State, card: &Card, wide: bool, override_art: Option<&str>, b: E
     // Last-good fallback by owner base (the same base registration strips back
     // to): a URL change keeps showing the previous valid art until the new URL
     // loads, instead of flashing the placeholder.
-    let img = url.as_ref().and_then(|u| s.images.visible_image_fb(&s.handle, &main_base, u));
+    let (img, filling) = url.as_ref().map_or((None, None), |u| s.images.card_picture(&s.handle, &main_base, u));
     let surface = if img.is_some() {
-        picture(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)), img)
+        card_picture(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)), img, filling)
     } else {
         // Flat neutral placeholder (Compose's poster placeholder), no navy gradient.
-        el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center()
+        let empty = el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center()
             .fill(c(0x282522))
-            .child(icon(if card.show { &icons::TV } else { &icons::MOVIE }, if wide { 36.0 } else { 29.0 }).color(white(0.25)))
+            .child(icon(if card.show { &icons::TV } else { &icons::MOVIE }, if wide { 36.0 } else { 29.0 }).color(white(0.25)));
+        card_picture(empty, None, filling)
     };
     b.key(format!("art-{}", card.key)).child(surface)
         .on_shown(move |s: &mut State, visible, _| {
@@ -1259,26 +1269,34 @@ fn card_art(s: &State, card: &Card, wide: bool, override_art: Option<&str>, b: E
         })
 }
 
-// Share the URL list across the row. Each newly visible card extends the window by one.
-fn lookahead(cards: &[Card], wide: bool, count: usize) -> impl Fn(usize, El) -> El + use<> {
-    let urls: std::rc::Rc<[Option<String>]> = cards.iter().map(|c| card_image(c, wide)).collect();
-    move |i, e| {
-        let urls = urls.clone();
+/// The next cards' artwork, asked for as each card of a row comes on screen. The URL list is shared across the row.
+struct Lookahead { urls: std::rc::Rc<[Option<String>]>, count: usize }
+
+fn lookahead(cards: &[Card], wide: bool, count: usize) -> Lookahead {
+    Lookahead { urls: cards.iter().map(|c| card_image(c, wide)).collect(), count }
+}
+
+impl Lookahead {
+    fn next(&self, i: usize) -> &[Option<String>] {
+        let end = (i + 1 + self.count).min(self.urls.len());
+        &self.urls[(i + 1).min(end)..end]
+    }
+
+    /// On a card that is built each time. A kept one takes it as it is built (`poster_card_in`): changed afterwards, it
+    /// would count as a new card in every rebuild.
+    fn on(&self, i: usize, e: El) -> El {
+        let next: Vec<String> = self.next(i).iter().flatten().cloned().collect();
         e.on_shown(move |s: &mut State, visible, _| {
-            if visible {
-                for url in urls[i + 1..].iter().take(count).flatten() {
-                    s.images.request(&s.handle, url, true);
-                }
-            }
+            if visible { for url in &next { s.images.request(&s.handle, url, true); } }
         })
     }
 }
 
-fn hover(card: &Card) -> impl Fn(&mut State, bool, &mut Tx) + 'static {
+fn hover(card: &std::rc::Rc<Card>) -> impl Fn(&mut State, bool, &mut Tx) + 'static {
     // Rc share: this fires on every focus gain and pointer enter, so scheduling the
     // dwell prewarm must not deep-clone the card each time (poll clones once, when the
     // dwell actually expires and the title is prewarmed).
-    let card = std::rc::Rc::new(card.clone());
+    let card = card.clone();
     move |s, entered, tx| {
         if entered && card.tmdb.is_some() {
             let due = tx.clock() + 0.15;
@@ -1651,7 +1669,7 @@ fn browse(s: &State, w: f32, h: f32) -> El {
     #[cfg(not(target_os = "android"))]
     let content = content.clip_rounded(0.0);
     let mut root = el().w_full().h_full().fill(c(CANVAS)).tv_scope();
-    if page_waves(s) { root = root.child(waves(s, w, h).inert()); }
+    if page_waves(s) { root = root.child(waves(s, w, h).live_opacity(&s.waves_opacity).inert()); }
     let mut root = root.child(content);
     if phone_layout() && !on_tv() {
         let header = s.open.is_empty();
@@ -1996,7 +2014,10 @@ fn parental_rows(s: &State) -> Vec<El> {
 
 // ---- TV keyboard -------------------------------------------------------------------------------------------------
 
+/// One flat colour per 2 px cell (behind a page section, which is how a page uses it), so Rune runs it once a cell and
+/// only when it moves.
 const WAVES_WGSL: &str = r#"
+// rune-cells: 2
 fn bayer2(a0: vec2<f32>) -> f32 { let a = floor(a0); return fract(a.x / 2.0 + a.y * a.y * 0.75); }
 fn bayer8(a: vec2<f32>) -> f32 { return bayer2(0.25 * a) * 0.0625 + bayer2(0.5 * a) * 0.25 + bayer2(a); }
 @fragment
@@ -2760,9 +2781,10 @@ fn keep_watching_row(s: &State, w: &Watching, i: usize) -> El {
     let item = w.clone();
     // One shared surface for the whole row (thumb + text + play button); the open press and the
     // play press stay on sibling elements inside it, so neither triggers the other.
+    let shared = std::rc::Rc::new(w.card.clone());
     let mut open = row().key(format!("kw-{i}")).grow(1.0).shrink().gap(8.0).items_center().cursor(Cursor::Pointer)
-        .on_hover_change(hover(&w.card)).tv_follow(&w.card, None, &format!("kw-{i}"))
-        .tv_context(&w.card, Some(w), &format!("kw-{i}"))
+        .on_hover_change(hover(&shared)).tv_follow(&shared, None, &format!("kw-{i}"))
+        .tv_context(&shared, Some(w), &format!("kw-{i}"))
         .help("Open title")
         .tv().on_press(move |s: &mut State, tx: &mut Tx| {
             if item.card.tmdb.is_none() {
@@ -2995,7 +3017,7 @@ fn adorn_img(s: &State, card: &Card, mut img: El, width: f32, radius: f32, adorn
 
 /// The same star used on title pages, available directly from catalogue cards. Its reserved space
 /// keeps the title and badges in place as it brightens on pointer or keyboard focus.
-fn card_watchlist_action(s: &State, card: &Card, key: &str) -> El {
+fn card_watchlist_action(s: &State, card: &std::rc::Rc<Card>, key: &str) -> El {
     let saved = s.watchlisted(card);
     let target = card.clone();
     let busy = s.watchlist_pending || s.library.is_none();
@@ -3007,17 +3029,29 @@ fn card_watchlist_action(s: &State, card: &Card, key: &str) -> El {
         .cursor(Cursor::Pointer).press_on_return().disabled(busy).tv()
         .focusable(!on_tv())
         .help(if s.watchlist_pending { "Saving…" } else if s.library.is_none() { "Loading watchlist…" } else if saved { "Remove from Watchlist" } else { "Add to Watchlist" })
-        .on_press(move |s: &mut State| s.toggle_watchlist(target.clone()))
+        .on_press(move |s: &mut State| s.toggle_watchlist((*target).clone()))
         .child(icon(if saved { &icons::STAR_FILLED } else { &icons::STAR }, if on_tv() { 13.5 } else { 16.0 }).color(c(INK)))
 }
 
-fn card_rating(source: &str, score: String, tint: Color) -> El {
-    row().items_center().gap(2.0)
-        .child(label(source, if on_tv() { 8.5 } else { 10.0 }, 700.0, tint))
-        .child(label(score, if on_tv() { tv_metrics::SMALL_CAPTION } else { 11.0 }, 600.0, c(INK)))
+/// The scores under a card ("TMDB 7.4  IMDb 7.9") as one text: a row of cards is built while the page scrolls, and
+/// every element in it is laid out, painted and taken down again.
+fn card_ratings(scores: &[(&str, String, Color)]) -> El {
+    let (source_size, score_size) = if on_tv() { (8.5, tv_metrics::SMALL_CAPTION) } else { (10.0, 11.0) };
+    let (mut line, mut spans) = (String::new(), Vec::new());
+    for (source, score, tint) in scores {
+        if !line.is_empty() { line.push_str("  "); }
+        let start = line.len();
+        line.push_str(source);
+        spans.push(rune::Span::new(start, line.len()).weight(700.0).size(source_size).color(*tint));
+        line.push(' ');
+        line.push_str(score);
+    }
+    rune::rich(line, spans).font(TextStyle::new(score_size, 600.0)).color(c(INK)).truncate()
 }
 
 fn media_card(s: &State, card: &Card, width: f32, key: String, line: Option<&str>, opts: CardOpts<'_>) -> El {
+    // The one copy of the record every handler below shares: a row of cards is built while the page scrolls.
+    let target = std::rc::Rc::new(card.clone());
     let shelf_rotating = opts.rotating;
     let discover = match opts.kind { CardKind::Discover(target, shape) => Some((target, shape)), _ => None };
     let discover_continue = matches!(opts.kind, CardKind::Discover(_, DiscoverShape::Continue));
@@ -3070,7 +3104,8 @@ fn media_card(s: &State, card: &Card, width: f32, key: String, line: Option<&str
                     let owner = format!("{base}|{u}");
                     s.images.note_present(&owner, &u);
                     let load = u.clone();
-                    picture(b, s.images.visible_image_fb(&s.handle, &base, &u))
+                    let (img, filling) = s.images.card_picture(&s.handle, &base, &u);
+                    card_picture(b, img, filling)
                         .on_shown(move |st: &mut State, visible, _| {
                             st.images.set_visible(&st.handle, &owner, &load, visible);
                         })
@@ -3209,9 +3244,7 @@ fn media_card(s: &State, card: &Card, width: f32, key: String, line: Option<&str
             });
         img = img.child(el().pin(None, None, Some(6.0), Some(6.0 + lift)).child(thumb));
     }
-    // Rc shares for the press handlers below: built per card per rebuild, they clone the
-    // card/watching once here and refcount after, instead of deep-cloning per handler.
-    let target = std::rc::Rc::new(card.clone());
+    // Shared like `target`, for the press handler.
     let playback = watching.map(|w| std::rc::Rc::new((*w).clone()));
     // The one zoom for the whole card (art, badges, captions): `group_scale` lights when the
     // surface's hover group is lit by the pointer or by keyboard focus anywhere inside it
@@ -3237,7 +3270,7 @@ fn media_card(s: &State, card: &Card, width: f32, key: String, line: Option<&str
             // card_grow_focus), but pressing jumps to Discovery — no wash, no context menu.
             let jump_target = jump_target.to_string();
             details = details.focusable(true).press_on_return().no_focus_ring()
-                .tv_follow(card, line, &key).focus_fill(Color::TRANSPARENT)
+                .tv_follow(&target, line, &key).focus_fill(Color::TRANSPARENT)
                 .on_press(move |s: &mut State, tx: &mut Tx| {
                     // Explicit jump: land exactly on the target. Without the keyed
                     // skip, the target card's `tv_follow` would redirect to its
@@ -3263,8 +3296,8 @@ fn media_card(s: &State, card: &Card, width: f32, key: String, line: Option<&str
             let open = target.clone();
             // `no_focus_ring` last: `tv()` would ring the whole `details` box (captions
             // included) on TV; the card's ring is the inner art ring on `border` above.
-            details = details.focusable(true).press_on_return().no_focus_ring().tv_follow(card, line, &key).tv().focus_fill(Color::TRANSPARENT).no_focus_ring()
-                .tv_context(card, watching, &key).tv_pointer_context(card, watching, &key)
+            details = details.focusable(true).press_on_return().no_focus_ring().tv_follow(&target, line, &key).tv().focus_fill(Color::TRANSPARENT).no_focus_ring()
+                .tv_context(&target, watching, &key).tv_pointer_context(&target, watching, &key)
                 .on_press(move |s: &mut State, tx: &mut Tx| {
                     if let Some(item) = &playback {
                         if let Some(mut play) = item.play.clone() {
@@ -3301,14 +3334,14 @@ fn media_card(s: &State, card: &Card, width: f32, key: String, line: Option<&str
         details = details.child(label(facts.join(" · "), facts_size, 400.0, c(DIM))
             .font(TextStyle::new(facts_size, 400.0).lh(facts_size * 1.35))
             .wrap().max_lines(2).pt(if tv { 4.0 } else { 5.0 }));
-        let mut ratings = row().w_full().items_center().gap(if tv { 4.0 } else { 5.0 }).pt(if tv { 2.5 } else { 3.0 });
+        let mut scores = Vec::new();
         if let Some(score) = card.rating.filter(|r| *r > 0.0) {
-            ratings = ratings.child(card_rating("TMDB", format!("{score:.1}"), c(0x71C8DD)));
+            scores.push(("TMDB", format!("{score:.1}"), c(0x71C8DD)));
         }
         if let Some(id) = card.tmdb {
             let title = (card.show, id);
             if let Some(Some(score)) = s.card_imdb_scores.get(&title) {
-                ratings = ratings.child(card_rating("IMDb", score.clone(), c(0xF5C518)));
+                scores.push(("IMDb", score.clone(), c(0xF5C518)));
             }
             details = details.on_shown(move |s: &mut State, visible, _| {
                 if visible {
@@ -3317,12 +3350,13 @@ fn media_card(s: &State, card: &Card, width: f32, key: String, line: Option<&str
                 }
             });
         }
-        details = details.child(ratings);
+        let above = if tv { 2.5 } else { 3.0 };
+        details = details.child(if scores.is_empty() { el().h(above) } else { card_ratings(&scores).pt(above) });
     }
     // Fast ease-out so rapid Left/Right taps land on an already-grown card; the surface's
     // hover_motion drives both the hover scale and the details' group_scale visual.
     let grow_curve = card_grow_curve();
-    let hover_fn = hover(card);
+    let hover_fn = hover(&target);
     let hover_key = key.clone();
     let mut surface = el().key(format!("{key}-surface")).w(width).hover_group()
         .hover_motion(grow_curve, grow_curve)
@@ -3339,7 +3373,7 @@ fn media_card(s: &State, card: &Card, width: f32, key: String, line: Option<&str
         })
         .child(details);
     if can_save {
-        surface = surface.child(card_watchlist_action(s, card, &key)
+        surface = surface.child(card_watchlist_action(s, &target, &key)
             .pin(None, Some(top + height - if tv { 29.0 } else { 34.0 }), Some(if tv { 5.0 } else { 6.0 }), None));
     }
     if let Some(item) = watching {
@@ -3360,9 +3394,9 @@ fn media_card(s: &State, card: &Card, width: f32, key: String, line: Option<&str
         surface = surface.child(el().key(poster_key.clone()).pin(Some(0.0), Some(top), Some(width - poster_w), Some(0.0))
             .no_focus_ring()
             .cursor(Cursor::Pointer).help("Open title").focusable(true).press_on_return()
-            .tv_follow(card, line, &poster_key).tv().focus_fill(Color::TRANSPARENT).no_focus_ring()
-            .tv_context(&*target, continue_item, &poster_key)
-            .tv_pointer_context(card, continue_item, &poster_key)
+            .tv_follow(&target, line, &poster_key).tv().focus_fill(Color::TRANSPARENT).no_focus_ring()
+            .tv_context(&target, continue_item, &poster_key)
+            .tv_pointer_context(&target, continue_item, &poster_key)
             .on_press(move |s: &mut State, tx: &mut Tx| s.open_card((*open).clone(), tx)));
         let episode_key = format!("{key}-episode");
         let episode = std::rc::Rc::new((*item).clone());
@@ -3378,7 +3412,7 @@ fn media_card(s: &State, card: &Card, width: f32, key: String, line: Option<&str
         let rotate = shelf_rotating;
         let episode_el = el().key(episode_key.clone()).pin(Some(poster_w), Some(top), Some(0.0), Some(0.0))
             .no_focus_ring().cursor(Cursor::Pointer).help(resume_help)
-            .tv_pointer_context(card, Some(item), &episode_key);
+            .tv_pointer_context(&target, Some(item), &episode_key);
         let episode_el = if rotate {
             // Rotating carousels keep one fixed focus target per card; the poster/title side is
             // that target, while the resume half still responds to pointer/touch and has Resume
@@ -3393,8 +3427,8 @@ fn media_card(s: &State, card: &Card, width: f32, key: String, line: Option<&str
         } else {
             let e2 = episode.clone(); let c2 = episode_card.clone();
             episode_el.focusable(true).press_on_return()
-                .tv_follow(card, line, &episode_key).tv().focus_fill(Color::TRANSPARENT).no_focus_ring()
-                .tv_context(&*target, Some(item), &episode_key)
+                .tv_follow(&target, line, &episode_key).tv().focus_fill(Color::TRANSPARENT).no_focus_ring()
+                .tv_context(&target, Some(item), &episode_key)
                 .on_press(move |s: &mut State, tx: &mut Tx| {
                     if let Some(mut play) = e2.play.clone() {
                         stamp_identity(&mut play, &*c2, e2.season.zip(e2.episode));
@@ -3463,9 +3497,11 @@ fn media_card(s: &State, card: &Card, width: f32, key: String, line: Option<&str
     // Phone shelves mount only the cards near the screen: each keeps room for its longest caption, so a
     // shelf is one height whichever cards are mounted.
     if phone_layout() && !shelf_rotating {
+        // Whole points: rows of any other height add up with a rounding error that shifts every row a hair when one is
+        // added above, and Rune repaints whatever moved.
         // A film's facts are only its year; a status or a caption can wrap.
         let facts = if card.status.is_some() || opts.caption.is_some() { 2.0 } else { 1.0 };
-        let slot = if captions > 0.0 { slot.min_h(top + height + phone_caption_h(wide || s.prefs.show_card_titles(false), facts) + 2.0 * pad_y) } else { slot };
+        let slot = if captions > 0.0 { slot.min_h((top + height + phone_caption_h(wide || s.prefs.show_card_titles(false), facts) + 2.0 * pad_y).ceil()) } else { slot };
         return slot.child(surface);
     }
     let slot = slot.motion(rune::Spring::new(0.08, 0.0)).frame_motion(grow_curve);
@@ -3476,18 +3512,48 @@ fn media_card(s: &State, card: &Card, width: f32, key: String, line: Option<&str
     slot.child(surface)
 }
 
-fn poster_card(s: &State, card: &Card, width: f32, key: String, line: Option<&str>, rotating: bool) -> El {
-    media_card(s, card, width, key, line, CardOpts {
-        kind: CardKind::Poster, adorn: Adorn::default(), caption: None, still: None, rotating,
+pub(crate) fn poster_card(s: &State, card: &Card, width: f32, key: String, line: Option<&str>, rotating: bool) -> El {
+    poster_card_in(s, card, width, key, line, rotating, None)
+}
+
+/// `poster_card` in a row, with its place in the row's `Lookahead`.
+fn poster_card_in(s: &State, card: &Card, width: f32, key: String, line: Option<&str>, rotating: bool, ahead: Option<(&Lookahead, usize)>) -> El {
+    let next = ahead.map(|(a, i)| a.next(i));
+    remembered_card(s, card, false, &key.clone(), (width.to_bits(), line, rotating, next), || {
+        let e = media_card(s, card, width, key, line, CardOpts {
+            kind: CardKind::Poster, adorn: Adorn::default(), caption: None, still: None, rotating,
+        });
+        match ahead { Some((a, i)) => a.on(i, e), None => e }
     })
 }
 
+/// A card built once and kept until something it shows changes (`rune::memo`). A page is rebuilt for one new score or
+/// logo, and building and comparing every card on it was over half of that.
+///
+/// Whatever `media_card` reads for a plain poster or wide card must be in the version here, or the card goes stale:
+/// `a_remembered_card_shows_every_change` checks each of them.
+fn remembered_card(s: &State, card: &Card, wide: bool, key: &str, args: impl std::hash::Hash, build: impl FnOnce() -> El) -> El {
+    // A wide card's branded backdrop and title art load through owners of their own: built each time.
+    if wide && (card.logo.is_some() || card.tmdb.is_some_and(|t| matches!(s.card_artwork.get(&(card.show, t)), Some(Some(_))))) { return build(); }
+    let art = card_image(card, wide);
+    let logo = card.network_logo.as_ref().filter(|l| !l.is_empty()).map(|l| net::image(l, "w154"));
+    let score = card.tmdb.and_then(|t| s.card_imdb_scores.get(&(card.show, t)));
+    let layout = (on_tv(), phone_layout(), compact(), card_grow(s).to_bits(), s.prefs.show_card_titles(on_tv()), s.prefs.show_card_titles(false),
+        GLASS.load(std::sync::atomic::Ordering::Relaxed), GLASS_REDUCED_TRANSPARENCY.load(std::sync::atomic::Ordering::Relaxed));
+    let marks = (s.any_downloaded(), s.downloaded_title(card.show, card.tmdb), s.downloading_title(card.show, card.tmdb),
+        s.watchlisted(card), s.watchlist_pending, s.library.is_none());
+    let grown = (card_grow_focused(s, key), card_grow_active(s, key));
+    let pictures = (art.map(|u| s.images.card_picture_version(&art_owner_base(key, &card.key, ""), &u)),
+        logo.map(|u| s.images.card_picture_version(&art_owner_base(key, &card.key, "logo"), &u)));
+    rune::memo(format!("card-{key}"), (card, args, layout, marks, grown, score, pictures), build)
+}
+
 /// A wide discovery card uses the same badge frame and metadata as a poster.
-fn wide_card(s: &State, card: &Card, width: f32, key: String, progress: Option<f64>, line: Option<&str>, rotating: bool) -> El {
-    media_card(s, card, width, key, line, CardOpts {
+fn wide_card(s: &State, card: &Card, width: f32, key: String, line: Option<&str>, rotating: bool, ahead: (&Lookahead, usize)) -> El {
+    remembered_card(s, card, true, &key.clone(), (width.to_bits(), line, rotating, ahead.0.next(ahead.1)), || ahead.0.on(ahead.1, media_card(s, card, width, key, line, CardOpts {
         kind: CardKind::Wide,
-        adorn: Adorn { rank: false, progress, ..Adorn::default() }, caption: None, still: None, rotating,
-    })
+        adorn: Adorn { rank: false, ..Adorn::default() }, caption: None, still: None, rotating,
+    })))
 }
 
 fn section_title(t: &str) -> El { label(t, if compact() { 16.0 } else if on_tv() { tv_metrics::SECTION_TITLE } else { 20.0 }, if on_tv() { tv_metrics::SECTION_TITLE_WEIGHT } else { 600.0 }, c(INK)) }
@@ -3534,7 +3600,7 @@ fn catalogue_grid(s: &State, cards: std::rc::Rc<[Card]>, w: f32, key: &str,
         // three rows elsewhere, where decode headroom is plentiful.
         let ahead = lookahead(&cards, false, if on_tv() { n } else { n * 3 });
         // Grids never rotate: cards keep the dynamic growth padding.
-        return grid(w, cards.len(), |i, width| ahead(i, render(s, &cards[i], width, format!("{key}-{i}-{}", cards[i].key), None, false)));
+        return grid(w, cards.len(), |i, width| ahead.on(i, render(s, &cards[i], width, format!("{key}-{i}-{}", cards[i].key), None, false)));
     }
 
     let count = cards.len();
@@ -3923,11 +3989,11 @@ fn discovery_shelf_view(s: &State, page_i: usize, d: &DiscoveryShelf) -> El {
     let shelf_index = d.index;
     let carousel = carousel_keys_virtual(s, d.carousel_key.clone(), page_start() + content_inset(), discovery_shelf_keys(d), width,
         move |s: &State, n| {
-            ahead(n, if wide {
-                wide_card(s, &items[n], width, format!("{id}-{n}"), None, Some(&line_c), false)
-            } else {
-                poster_card(s, &items[n], width, format!("{id}-{n}"), Some(&line_c), false)
-            })
+            if wide {
+                            wide_card(s, &items[n], width, format!("{id}-{n}"), Some(&line_c), false, (&ahead, n))
+                        } else {
+                            poster_card_in(s, &items[n], width, format!("{id}-{n}"), Some(&line_c), false, Some((&ahead, n)))
+                        }
         })
         .on_shown(move |s: &mut State, visible, _| {
             if !visible { return; }
@@ -4293,19 +4359,21 @@ fn home_page(s: &State, i: usize, w: f32, h: f32) -> El {
             carousel_keys_virtual(s, carousel_key.clone(), page_start() + content_inset(), keys.clone(), width,
                 move |s: &State, n| {
                     if n < count {
-                        ahead(n, if wide {
-                            wide_card(s, &items[n], width, format!("{id_c}-{n}"), None, Some(&line_c), rotating)
+                        if wide {
+                            wide_card(s, &items[n], width, format!("{id_c}-{n}"), Some(&line_c), rotating, (&ahead, n))
                         } else {
-                            poster_card(s, &items[n], width, format!("{id_c}-{n}"), Some(&line_c), rotating)
-                        })
+                            poster_card_in(s, &items[n], width, format!("{id_c}-{n}"), Some(&line_c), rotating, Some((&ahead, n)))
+                        }
                     } else {
                         discovery_end_card(s, width, end_key.clone(), Some(&line_c), shape, end_target.as_deref().unwrap_or_default(), rotating)
                     }
                 })
         } else {
-            let mut cards: Vec<El> = shelf.items.iter().enumerate().map(|(n, card)| ahead(n, if wide {
-                wide_card(s, card, width, format!("{}-{n}", shelf.id), None, Some(&line), rotating)
-            } else { poster_card(s, card, width, format!("{}-{n}", shelf.id), Some(&line), rotating) })).collect();
+            let mut cards: Vec<El> = shelf.items.iter().enumerate().map(|(n, card)| if wide {
+                            wide_card(s, card, width, format!("{}-{n}", shelf.id), Some(&line), rotating, (&ahead, n))
+                        } else {
+                            poster_card_in(s, card, width, format!("{}-{n}", shelf.id), Some(&line), rotating, Some((&ahead, n)))
+                        }).collect();
             if let Some(t) = &end_target {
                 let shape = if wide { DiscoverShape::Wide } else { DiscoverShape::Poster };
                 cards.push(discovery_end_card(s, width, format!("server-recent-discovery-{i}"), Some(&line), shape, t, rotating));
@@ -4379,6 +4447,8 @@ fn discovery_section_host(content: El) -> El {
     el().key("discovery").w_full()
         .on_shown(|s: &mut State, visible, tx| {
             s.waves_visible = visible;
+            // Black covers them until then: at zero they aren't drawn at all.
+            s.waves_opacity.set(if visible { 1.0 } else { 0.0 });
             // Start them now, not at poll's next look.
             if visible { tx.wake_after(std::time::Duration::ZERO); }
         })
@@ -4454,6 +4524,16 @@ fn browse_section_title(title: &str, description: Option<&str>) -> El {
 }
 
 /// The hero: the featured title's art across the top, its logo, facts and overview, Details on the right.
+/// How black the phone hero's art is at `y` (0 its top, 1 its foot): out of the black page above, darker under its title,
+/// and into the page at its foot, as one shade.
+fn phone_hero_shade(y: f32) -> f32 {
+    let ramp = |a: f32, b: f32| ((y - a) / (b - a)).clamp(0.0, 1.0);
+    let top = 1.0 - ramp(0.0, 0.22);
+    let title = 0.6 * ramp(0.45, 1.0);
+    let foot = 0.45 * ramp(0.55, 0.8) + 0.55 * ramp(0.8, 1.0);
+    1.0 - (1.0 - top) * (1.0 - title) * (1.0 - foot)
+}
+
 fn hero(s: &State, home: &Home, i: usize, w: f32, h: f32) -> El {
     // Grows with the window (the art is 16:9 and full width, so a fixed cap left a thin band at full screen). A phone's
     // is a little taller than wide, the art filling it from its middle.
@@ -4468,17 +4548,18 @@ fn hero(s: &State, home: &Home, i: usize, w: f32, h: f32) -> El {
     let mut text_block = col().max_w(if compact() { (w - 80.0).clamp(200.0, 330.0) } else if on_tv() { tv_metrics::HERO_TEXT_MAX_W.min(w - 41.0) } else { 600.0f32.min(w - 48.0) }).child(title_art(s, card.logo.as_deref(), &card.title, if compact() { (w - 96.0).clamp(180.0, 320.0) } else if on_tv() { (w - 54.0).clamp(170.0, tv_metrics::HERO_LOGO_MAX_W) } else { (w - 64.0).clamp(200.0, 440.0) }, if compact() { 62.0 } else if on_tv() { tv_metrics::HERO_LOGO_H } else { 130.0 })).child(el().h(if on_tv() { 9.0 } else { 10.0 }));
     if !facts.is_empty() { text_block = text_block.child(label(facts, if compact() { 13.0 } else if on_tv() { tv_metrics::BODY } else { 14.0 }, 500.0, c(0xD8D5D0)).truncate()); }
     if !compact() { if let Some(o) = &card.overview { text_block = text_block.child(label(o.clone(), if on_tv() { tv_metrics::BODY } else { 14.0 }, 400.0, c(0xDADADA)).wrap().max_lines(3).pt(if on_tv() { 10.0 } else { 12.0 })); } }
+    let shared = std::rc::Rc::new(card.clone());
     let open = card.clone();
     // Desktop/phone use the shared glass over the hero art; TV keeps its established flat
     // translucent pill (no backdrop blur on TV).
-    let details = row().key("hero-details").on_hover_change(hover(card)).tv_follow(card, None, "hero-details").h(if on_tv() { tv_metrics::HERO_PILL_H } else { 52.0 }).px(if on_tv() { 22.0 } else { 26.0 }).gap(if on_tv() { 5.0 } else { 6.0 }).radius(if on_tv() { tv_metrics::HERO_PILL_RADIUS } else { 26.0 }).items_center().cursor(Cursor::Pointer);
+    let details = row().key("hero-details").on_hover_change(hover(&shared)).tv_follow(&shared, None, "hero-details").h(if on_tv() { tv_metrics::HERO_PILL_H } else { 52.0 }).px(if on_tv() { 22.0 } else { 26.0 }).gap(if on_tv() { 5.0 } else { 6.0 }).radius(if on_tv() { tv_metrics::HERO_PILL_RADIUS } else { 26.0 }).items_center().cursor(Cursor::Pointer);
     let details = if on_tv() {
         details.fill(white(0.22)).border_gradient(1.0, white(0.42), white(0.16))
     } else {
         glass_live_art(details, 24.0)
     };
     let details = details.hover_fill(white(0.30))
-        .tv().tv_context(card, None, "hero-details").tv_pointer_context(card, None, "hero-details").on_press(move |s: &mut State, tx: &mut Tx| s.open_card(open.clone(), tx))
+        .tv().tv_context(&shared, None, "hero-details").tv_pointer_context(&shared, None, "hero-details").on_press(move |s: &mut State, tx: &mut Tx| s.open_card(open.clone(), tx))
         .child(icon(&icons::INFO, if on_tv() { tv_metrics::HERO_PILL_ICON } else { 22.0 }).color(Color::WHITE)).child(label("Details", if on_tv() { tv_metrics::BODY } else { 14.0 }, 600.0, Color::WHITE));
     let dots = row().gap(6.0).items_center().children((0..home.featured.len()).map(|d| {
         let sz = if on_tv() && !compact() { if d == n { 6.0 } else { 4.5 } } else if d == n { 7.0 } else { 5.0 };
@@ -4497,22 +4578,25 @@ fn hero(s: &State, home: &Home, i: usize, w: f32, h: f32) -> El {
     // Full-bleed on every form factor, as on desktop: the art runs edge to edge and its lower
     // shade fades into the page wash (no inset card, no border line around it).
     let wash = c(CANVAS);
-    let shade = |angle: f32, stops: [(f32, Color); 3]| el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).linear_gradient(angle, stops);
-    let art_box = el().pin(Some(0.0), Some(0.0), Some(0.0), Some(24.0)).clip_rounded(0.0)
-        .child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).child(backdrop));
-    let mut art_box = if compact() {
+    // The art fades out over its lower 45%, so nothing ends in a line on the page. Painted as the wash over the art
+    // rather than a mask on it: the wash is all there is behind the art, so it is the same picture, and a mask is an
+    // off-screen layer that keeps the whole page off Rune's scroll-only frames. Every fade down the art is one
+    // gradient: each one more is another blend over half the screen.
+    let shade = |angle: f32| el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).key(if angle > 3.0 { "hero-fade" } else { "hero-side" });
+    let down = shade(std::f32::consts::PI);
+    let down = if compact() {
         // Out of the black page above it, and dark enough under its title; its colour starts only at the foot.
-        art_box.child(shade(std::f32::consts::PI, [(0.0, c(CANVAS)), (0.22, black(0.0)), (1.0, black(0.0))]))
-            .child(shade(std::f32::consts::PI, [(0.0, black(0.0)), (0.45, black(0.0)), (1.0, black(0.6))]))
+        down.linear_gradient(std::f32::consts::PI, [0.0, 0.22, 0.45, 0.55, 0.675, 0.8, 0.9, 1.0].map(|y| (y, wash.alpha(phone_hero_shade(y)))))
     } else {
-        art_box.child(shade(std::f32::consts::FRAC_PI_2, [(0.0, black(0.75)), (0.35, black(0.45)), (0.7, black(0.0))]))
-            .child(shade(std::f32::consts::PI, [(0.0, wash), (0.30, wash.alpha(0.0)), (1.0, wash.alpha(0.0))]))
+        down.linear_gradient(std::f32::consts::PI, [(0.0, wash), (0.30, wash.alpha(0.0)), (0.55, wash.alpha(0.0)), (0.8, wash.alpha(0.45)), (1.0, wash)])
     };
-    // The art and its shades fade out together over the lower 45%, so nothing ends in a line on the page.
-    // Painted as the wash over the art rather than a mask on it: the wash is all there is behind the art, so it is
-    // the same picture, and a mask is an off-screen layer that keeps the whole page off Rune's scroll-only frames.
-    art_box = art_box.child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .linear_gradient(std::f32::consts::PI, [(0.0, wash.alpha(0.0)), (0.55, wash.alpha(0.0)), (0.8, wash.alpha(0.45)), (1.0, wash)]));
+    let mut art_box = el().pin(Some(0.0), Some(0.0), Some(0.0), Some(24.0)).clip_rounded(0.0);
+    art_box = art_box.child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).child(backdrop));
+    if !compact() {
+        art_box = art_box.child(shade(std::f32::consts::FRAC_PI_2)
+            .linear_gradient(std::f32::consts::FRAC_PI_2, [(0.0, black(0.75)), (0.35, black(0.45)), (0.7, black(0.0))]));
+    }
+    art_box = art_box.child(down);
     // The hero art itself is a focus stop (Return opens the featured title, a hold opens its
     // context menu), so entering Discovery from above — or leaving it upward — lands on the hero
     // as one coherent target; Details and the prev/next arrows stay as their own stops inside it,
@@ -4533,9 +4617,9 @@ fn hero(s: &State, home: &Home, i: usize, w: f32, h: f32) -> El {
     };
     let mut hero = el().key(hero_key.clone()).w_full().h(height + 24.0)
         .focusable(true).press_on_return().no_focus_ring().focus_fill(white(0.08))
-        .tv_follow(card, None, &hero_key)
-        .tv_context(card, None, &hero_key)
-        .tv_pointer_context(card, None, &hero_key)
+        .tv_follow(&shared, None, &hero_key)
+        .tv_context(&shared, None, &hero_key)
+        .tv_pointer_context(&shared, None, &hero_key)
         // Return/Enter on the focused art opens the featured title (pointer clicks on the art
         // hit the inner overlay's own on_press first; Details/arrows keep their nearer handlers).
         .on_press(move |s: &mut State, tx: &mut Tx| {
@@ -4735,9 +4819,9 @@ fn home_dest_page(s: &State, w: f32, _h: f32) -> El {
         let items: std::rc::Rc<[Card]> = recent.into();
         let carousel_el = if shelf_virtual_eligible(s, keys.len()) {
             carousel_keys_virtual(s, "recently-added".into(), page_start() + content_inset(), keys.clone(), width,
-                move |s: &State, n| ahead(n, poster_card(s, &items[n], width, format!("recent-{}-{n}", items[n].key), Some(line), rotating)))
+                move |s: &State, n| poster_card_in(s, &items[n], width, format!("recent-{}-{n}", items[n].key), Some(line), rotating, Some((&ahead, n))))
         } else {
-            let cards = items.iter().enumerate().map(|(n, card)| ahead(n, poster_card(s, card, width, format!("recent-{}-{n}", card.key), Some(line), rotating))).collect();
+            let cards = items.iter().enumerate().map(|(n, card)| poster_card_in(s, card, width, format!("recent-{}-{n}", card.key), Some(line), rotating, Some((&ahead, n)))).collect();
             carousel_keys(s, "recently-added".into(), keys.clone(), cards)
         };
         page = page.child(col().key(line).w_full().gap(8.0).child(heading).child(carousel_el));

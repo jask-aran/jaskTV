@@ -1226,6 +1226,8 @@ pub struct State {
     /// Whether the Discovery waves backdrop is currently on screen (set by its on_visible).
     /// Waves animate and re-tint only while this is true and a Discovery page is showing.
     pub waves_visible: bool,
+    /// The waves behind the page (not a TV's): 1 while `waves_visible`, else 0.
+    pub waves_opacity: rune::Live<f32>,
     /// The waves move until this time (seconds on `clock`), then rest an idle window.
     /// Armed by `stir` and on becoming visible (see poll); 0 = not yet armed.
     pub waves_until: f64,
@@ -1258,6 +1260,14 @@ pub struct State {
     pub prefs: prefs::Prefs,
 }
 
+/// A picture on its way to cards that already show its handle, empty: it fills in place and fades in, with no rebuild.
+#[derive(Clone)]
+pub(crate) struct Filling {
+    pub(crate) pixels: rune::Pixels,
+    /// 0 until the picture arrives.
+    pub(crate) shown: rune::Live<f32>,
+}
+
 /// Posters and backdrops by URL. The view keeps its own image clones; this cache retains
 /// recently used handles so browsing back need not fetch the image again.
 pub struct Images {
@@ -1267,6 +1277,12 @@ pub struct Images {
     last_prune: Cell<f64>,
     /// When the page should next be rebuilt for arrivals it has not shown yet (see `redraw_soon`).
     redraw_at: Cell<Option<f64>>,
+    /// Handles cards show for pictures still on their way, by URL (see `Filling`).
+    filling: RefCell<HashMap<String, Filling>>,
+    /// URLs something built without a picture and without a `Filling`: their arrival needs a rebuild.
+    built_blank: RefCell<HashSet<String>>,
+    /// Whether the arrivals just applied need one (`net::batcher_loop`).
+    pub(crate) arrivals_need_redraw: Cell<bool>,
     /// View generation, bumped once per `view()` build (see `begin_view`). Slots stamped
     /// with the current generation participated in the latest build; older generations
     /// are offscreen or unmounted and prune before current-build slots. This is build
@@ -1430,6 +1446,9 @@ impl Images {
             access: Cell::new(0),
             last_prune: Cell::new(0.0),
             redraw_at: Cell::new(None),
+            filling: RefCell::new(HashMap::new()),
+            built_blank: RefCell::new(HashSet::new()),
+            arrivals_need_redraw: Cell::new(false),
             generation: Cell::new(0),
             route_epoch: Cell::new(0),
             visible: RefCell::new(HashMap::new()),
@@ -1614,7 +1633,47 @@ impl Images {
     /// card that remains visible across rebuilds — `on_visible` fired once when it
     /// became visible and will not fire again just because its handle was lost.
     pub(crate) fn visible_image(&self, handle: &AppHandle<State>, url: &str) -> Option<Image> {
-        self.visible_image_for(handle, url, None)
+        let img = self.visible_image_for(handle, url, None);
+        self.note_blank(url);
+        img
+    }
+
+    /// What a kept card (`ui::remembered_card`) would show for `url` were it built now, and the bookkeeping building it
+    /// does: its owner is still there and its slot still in use.
+    pub(crate) fn card_picture_version(&self, owner: &str, url: &str) -> (Option<[u8; 32]>, Option<[u8; 32]>, Option<[u8; 32]>, bool) {
+        self.note_present(&format!("{owner}|{url}"), url);
+        let mut slots = self.slots.borrow_mut();
+        let (image, prev) = slots.get_mut(url).map_or((None, None), |slot| {
+            slot.used = self.touch();
+            slot.generation = self.generation.get();
+            slot.epoch = self.route_epoch.get();
+            // Not decoded yet, it may lose to an older picture (`slot_display`) and win once it is.
+            (slot.image.as_ref().map(|i| { let mut id = i.id(); id[0] ^= u8::from(decoded_successfully(i)); id }), slot.prev.as_ref().map(|i| i.id()))
+        });
+        let shown = image.is_some();
+        (image, prev, if shown { None } else { self.fallback_for(owner).map(|i| i.id()) }, self.filling.borrow().get(url).is_some_and(|f| f.shown.get() > 0.0))
+    }
+
+    /// Notes that something is built for `url` that only a rebuild can give its picture, if it has none yet.
+    fn note_blank(&self, url: &str) {
+        if self.slots.borrow().get(url).is_none_or(|slot| slot.image.is_none()) && !self.built_blank.borrow().contains(url) {
+            self.built_blank.borrow_mut().insert(url.to_string());
+        }
+    }
+
+    /// `visible_image_fb` for a card that can show a picture filling in: with nothing to show yet, the handle it will
+    /// arrive in. With a picture, its `Filling` if it came that way, so a rebuild during the fade doesn't cut it.
+    pub(crate) fn card_picture(&self, handle: &AppHandle<State>, owner: &str, url: &str) -> (Option<Image>, Option<Filling>) {
+        let img = self.visible_image_fallback(handle, owner, url);
+        if cfg!(target_arch = "wasm32") { return (img, None); }
+        let arrived = self.slots.borrow().get(url).is_some_and(|slot| slot.image.is_some());
+        if img.is_some() && !arrived { self.note_blank(url); return (img, None); }
+        if img.is_some() { return (img, self.filling.borrow().get(url).cloned()); }
+        let filling = self.filling.borrow_mut().entry(url.to_string())
+            .or_insert_with(|| Filling { pixels: rune::Pixels::new(), shown: rune::Live::new(0.0) }).clone();
+        // One that was filled before (its picture has since been dropped) can't be again.
+        if filling.shown.get() > 0.0 { self.note_blank(url); return (None, None); }
+        (None, Some(filling))
     }
 
     fn visible_image_for(&self, handle: &AppHandle<State>, url: &str, owner: Option<&str>) -> Option<Image> {
@@ -1694,6 +1753,12 @@ impl Images {
     /// shows never flashes. The fallback survives URL changes within a route epoch and
     /// is cleared on route change and by the stale-owner sweep.
     pub(crate) fn visible_image_fb(&self, handle: &AppHandle<State>, owner: &str, url: &str) -> Option<Image> {
+        let img = self.visible_image_fallback(handle, owner, url);
+        self.note_blank(url);
+        img
+    }
+
+    fn visible_image_fallback(&self, handle: &AppHandle<State>, owner: &str, url: &str) -> Option<Image> {
         let img = self.visible_image_for(handle, url, Some(owner));
         if let Some(image) = &img {
             if decoded_successfully(image) {
@@ -1863,13 +1928,17 @@ impl Images {
     /// The image at `url` when it's loaded; asks for it the first time, as a
     /// foreground (`Visible`) request.
     pub fn get(&self, handle: &AppHandle<State>, url: &str) -> Option<Image> {
-        self.request_prio(handle, url, net::ImagePriority::Visible)
+        let img = self.request_prio(handle, url, net::ImagePriority::Visible);
+        self.note_blank(url);
+        img
     }
 
     /// Like `get`, at the `Focused` class: the hero's art, which should beat every
     /// other foreground request (and promote a speculative/in-flight one).
     pub(crate) fn get_focused(&self, handle: &AppHandle<State>, url: &str) -> Option<Image> {
-        self.request_prio(handle, url, net::ImagePriority::Focused)
+        let img = self.request_prio(handle, url, net::ImagePriority::Focused);
+        self.note_blank(url);
+        img
     }
 
     /// What a slot displays right now (`slot_display`), recording the slot's current
@@ -2118,7 +2187,17 @@ impl Images {
                         slot.epoch = s.images.route_epoch.get();
                         slot.used = s.images.touch();
                         if let (Some(prepared), Some(cache)) = (prepared, s.images.cache.as_ref()) {
-                            let image = prepared.load(cache);
+                            // Into the handle the cards show, unless it was used before.
+                            let filling = s.images.filling.borrow().get(&key).filter(|f| f.shown.get() == 0.0).cloned();
+                            let (image, filled) = match &filling {
+                                Some(f) => prepared.load_into(cache, &f.pixels),
+                                None => (prepared.load(cache), false),
+                            };
+                            if let (Some(f), true) = (&filling, filled) { f.shown.set(1.0); }
+                            let blank = s.images.built_blank.borrow_mut().remove(&key);
+                            // Art fetched ahead, that nothing on the page was built for, has nothing to rebuild either.
+                            let waited = s.images.filling.borrow().contains_key(&key) || s.images.is_visible_url(&key);
+                            if blank || (!filled && waited) { s.images.arrivals_need_redraw.set(true); }
                             // Keep the replaced healthy image as this URL's `prev`, so a
                             // later decode failure of the new bytes falls back to it
                             // (`slot_display`) instead of a placeholder. Only a healthy
@@ -2133,6 +2212,7 @@ impl Images {
                             loaded = Some(image);
                         } else {
                             slot.retry_at = Some(std::time::Instant::now() + std::time::Duration::from_secs(30));
+                            s.images.arrivals_need_redraw.set(true);
                         }
                     }
                     loaded
@@ -2283,6 +2363,14 @@ impl Images {
         const PRUNE_INTERVAL: f64 = if cfg!(target_os = "windows") { 1.0 } else { 5.0 };
         if now - self.last_prune.get() < PRUNE_INTERVAL { return; }
         self.last_prune.set(now);
+        {
+            let slots = self.slots.borrow();
+            // One whose picture was dropped stays, spent: a card still built with it needs a rebuild for the next.
+            for (url, filling) in self.filling.borrow_mut().iter_mut() {
+                if !slots.contains_key(url) { *filling = Filling { pixels: rune::Pixels::new(), shown: rune::Live::new(1.0) }; }
+            }
+            self.built_blank.borrow_mut().retain(|url| slots.contains_key(url));
+        }
         let (budget, max_entries, min_keep) = prune_limits();
         let visible_urls = self.visible_urls.borrow();
         let mut slots = self.slots.borrow_mut();
@@ -8496,6 +8584,42 @@ pub fn start() {
         let nsfw_default = prefs.nsfw_default;
         // Seed the atomic glass setting before the first view builds any materials.
         ui::set_glass(prefs.glass);
+        first_state(handle, prefs, prefs_note, anime_default, nsfw_default)
+    })
+    .on_ready(move |_| {
+        // The desktop app's scale: the screen's width over 1500 points, between 1 and 1.4.
+        #[cfg(not(target_arch = "wasm32"))]
+        let width = rune::displays().into_iter().find(|d| d.primary).map(|d| d.size.0 as f64 / d.scale.max(1.0));
+        // In a browser: the screen's width in CSS pixels.
+        #[cfg(target_arch = "wasm32")]
+        let width = web_sys::window().and_then(|w| w.screen().ok()).and_then(|s| s.width().ok()).map(f64::from);
+        // Automatic is 1.0 on Android and in the TV/phone layout previews (see apply_size);
+        // elsewhere the desktop fit-to-width scale. The display-width formula must not run
+        // on Android: Fire TV's width there produced ~1.28 and clipped the TV layout.
+        let zoom = if cfg!(target_os = "android") || ui::on_tv() || ui::forced_phone() {
+            1.0
+        } else {
+            width.map(|w| (w / 1500.0).clamp(1.0, 1.4) as f32).unwrap_or(1.0)
+        };
+        ready.update(move |s, tx| {
+            tx.instant();
+            s.fit_zoom = zoom;
+            s.apply_size();
+            // Cold-entry focus: the selected destination tab/sidebar row. It is asked for once
+            // here, not via autofocus on the row itself, so losing focus inside a page can't
+            // teleport the next arrow back to the chrome.
+            let key = match s.dest {
+                Dest::Settings => "nav-settings".to_string(),
+                _ => format!("nav-{}", Dest::ALL.iter().position(|&x| x == s.dest).unwrap_or(0)),
+            };
+            if !s.welcome_shown() && !s.show_sign_in { tx.focus_when_shown(key, true); }
+        })
+    })
+    .run();
+}
+
+/// The app as it opens: nothing loaded, on Home.
+fn first_state(handle: AppHandle<State>, prefs: prefs::Prefs, prefs_note: Option<String>, anime_default: bool, nsfw_default: bool) -> State {
         State {
         #[cfg(engine)]
         devices: Default::default(),
@@ -8584,6 +8708,7 @@ pub fn start() {
         phone_search: false,
         waves_time: rune::Live::new(0.0),
         waves_visible: false,
+        waves_opacity: rune::Live::new(0.0),
         waves_until: 0.0,
         waves_was_on_screen: false,
         waves_visible_armed_at: -1_000_000_000.0,
@@ -8597,37 +8722,7 @@ pub fn start() {
         zoom: 1.0,
         fit_zoom: 1.0,
         prefs,
-    }})
-    .on_ready(move |_| {
-        // The desktop app's scale: the screen's width over 1500 points, between 1 and 1.4.
-        #[cfg(not(target_arch = "wasm32"))]
-        let width = rune::displays().into_iter().find(|d| d.primary).map(|d| d.size.0 as f64 / d.scale.max(1.0));
-        // In a browser: the screen's width in CSS pixels.
-        #[cfg(target_arch = "wasm32")]
-        let width = web_sys::window().and_then(|w| w.screen().ok()).and_then(|s| s.width().ok()).map(f64::from);
-        // Automatic is 1.0 on Android and in the TV/phone layout previews (see apply_size);
-        // elsewhere the desktop fit-to-width scale. The display-width formula must not run
-        // on Android: Fire TV's width there produced ~1.28 and clipped the TV layout.
-        let zoom = if cfg!(target_os = "android") || ui::on_tv() || ui::forced_phone() {
-            1.0
-        } else {
-            width.map(|w| (w / 1500.0).clamp(1.0, 1.4) as f32).unwrap_or(1.0)
-        };
-        ready.update(move |s, tx| {
-            tx.instant();
-            s.fit_zoom = zoom;
-            s.apply_size();
-            // Cold-entry focus: the selected destination tab/sidebar row. It is asked for once
-            // here, not via autofocus on the row itself, so losing focus inside a page can't
-            // teleport the next arrow back to the chrome.
-            let key = match s.dest {
-                Dest::Settings => "nav-settings".to_string(),
-                _ => format!("nav-{}", Dest::ALL.iter().position(|&x| x == s.dest).unwrap_or(0)),
-            };
-            if !s.welcome_shown() && !s.show_sign_in { tx.focus_when_shown(key, true); }
-        })
-    })
-    .run();
+    }
 }
 
 /// The picture's strongest colour, as the desktop app finds it: hue buckets weighted by saturation² × brightness,
@@ -8729,6 +8824,242 @@ fn ink_tones(accent: [f32; 3]) -> [[f32; 4]; 4] {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
+
+    /// How long one row of the phone's Library takes to build while it scrolls, on this computer: run it alone with
+    /// `JASKTV_PHONE=1 cargo test -p jasktv --lib library_row_cost -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn library_row_cost() {
+        assert!(ui::forced_phone(), "set JASKTV_PHONE=1");
+        let app = App::new(AppSpec::without_init("t", (384.0, 832.0), ui::view));
+        let mut s = first_state(app.handle(), prefs::Prefs { welcomed: true, ..Default::default() }, None, true, true);
+        let card = |i: i64| Card {
+            key: format!("movie-{i}"), title: format!("A Reasonably Long Film Title {i}"), year: Some(1990 + i % 35), rating: Some(6.0 + (i % 30) as f64 / 10.0),
+            overview: Some("Two strangers meet on a train and spend a night walking around a city neither of them knows. ".repeat(3)),
+            poster: Some(format!("/poster{i}.jpg")), backdrop: Some(format!("/backdrop{i}.jpg")), tmdb: Some(1000 + i), quality: 1080 + (i % 2) * 1080,
+            genres: vec!["Drama".into(), "Comedy".into(), "Romance".into()], owned: true, network_logo: (i % 4 == 0).then(|| "/logo.png".into()), ..Default::default()
+        };
+        let cards: Vec<Card> = (0..600).map(card).collect();
+        let one = cards[7].clone();
+        // Every poster is there already: nothing is asked of the network, and a card shows a picture as it does in use.
+        let pictures = ImageCache::new(std::sync::Arc::new(|| {}));
+        for (i, card) in cards.iter().enumerate() {
+            for url in [ui::card_image(card, false), card.network_logo.as_ref().map(|l| net::image(l, "w154"))].into_iter().flatten() {
+                let image = pictures.rgba(8, 12, vec![(i * 7) as u8; 8 * 12 * 4]);
+                s.images.slots.borrow_mut().insert(url, ImageSlot { image: Some(image), prev: None, used: 0, generation: 0, epoch: 0, retry_at: None, retries: 0, priority: net::ImagePriority::Visible, token: 0 });
+            }
+        }
+        s.library = Some(Library { owned: cards, ..Default::default() });
+        s.dest = Dest::Library;
+        let mut rt = rune::Runtime::new(s, ui::view, (384.0, 832.0), rune::Env::new(true, 3.75));
+        for _ in 0..30 { rt.frame(1.0 / 120.0); }
+        let nodes = |rt: &rune::Runtime<State>| rt.core().tree.iter_nodes().count();
+        let page = {
+            let core = rt.core();
+            let v = core.commit.virtuals.keys().next().expect("a grid of rows on the page").clone();
+            println!("grid {v}, {} elements on the page", nodes(&rt));
+            let v = &core.commit.virtuals[&v];
+            core.tree.id_of_path(v.scroll_path.as_str()).expect("its scroller")
+        };
+        let us = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1e6;
+        let median = |v: &mut Vec<f64>| { v.sort_by(f64::total_cmp); v[v.len() / 2] };
+        let mut build = Vec::new();
+        for i in 0..400 {
+            let t = std::time::Instant::now();
+            std::hint::black_box(ui::poster_card(&rt.state, &one, 112.0, format!("k{i}"), None, false));
+            build.push(us(t));
+        }
+        let mut copy = Vec::new();
+        for _ in 0..400 { let t = std::time::Instant::now(); std::hint::black_box(one.clone()); copy.push(us(t)); }
+        let (mut with_row, mut scroll) = (Vec::new(), Vec::new());
+        for _ in 0..900 {
+            rt.core_mut().scroll.scrolls.get_mut(&page).unwrap().offset += 24.0;
+            let (rows, t) = (rt.stats.commits, std::time::Instant::now());
+            rt.frame(1.0 / 120.0);
+            if rt.stats.commits > rows { with_row.push(us(t)) } else { scroll.push(us(t)) }
+        }
+        println!("elements after scrolling {}", nodes(&rt));
+        let st = &rt.stats;
+        println!("why the whole page was laid out: lists {} sizing {} scroller {} style {} inside {} across {:?} check {}", st.remount_blocked_multi_or_items, st.remount_blocked_sizing_or_epoch, st.remount_blocked_scrollport,
+            st.remount_blocked_boundary_style, st.remount_blocked_interior_hazard, st.remount_cross_boundary_reasons, st.remount_blocked_post_check);
+        // The same rows built between frames, as the phone does it: the build, then the frame that paints it.
+        let (mut ahead, mut paints, mut all, mut built) = (Vec::new(), Vec::new(), Vec::new(), false);
+        for _ in 0..900 {
+            rt.core_mut().scroll.scrolls.get_mut(&page).unwrap().offset -= 24.0;
+            let t = std::time::Instant::now();
+            rt.frame(1.0 / 120.0);
+            all.push(us(t));
+            if std::mem::take(&mut built) { paints.push(us(t)); }
+            let t = std::time::Instant::now();
+            if rt.build_ahead() { ahead.push(us(t)); built = true; }
+        }
+        if !ahead.is_empty() { println!("frame split: building ahead {:.0} us ({}), painting it {:.0} us", median(&mut ahead), ahead.len(), median(&mut paints)); }
+        println!("TOTAL for 900 frames: in frames {:.0} ms, between frames {:.0} ms, together {:.0} ms", all.iter().sum::<f64>() / 1e3, ahead.iter().sum::<f64>() / 1e3, (all.iter().sum::<f64>() + ahead.iter().sum::<f64>()) / 1e3);
+        all.sort_by(f64::total_cmp);
+        println!("frame of any kind: typical {:.0} us, 1 in 10 over {:.0}, 1 in 20 over {:.0}, 1 in 50 over {:.0}, worst {:.0}; over 1 ms {}", all[450], all[810], all[855], all[882], all[899], all.iter().filter(|x| **x > 1000.0).count());
+        println!("copying a card {:.1} us, building one {:.1} us (a row has 3)", median(&mut copy), median(&mut build));
+        println!("frame that adds a row {:.0} us ({} of them), frame that only scrolls {:.0} us ({})", median(&mut with_row), with_row.len(), median(&mut scroll), scroll.len());
+    }
+
+    /// Cards are kept between rebuilds (`ui::remembered_card`). Every rebuild here also builds each kept card afresh and
+    /// panics if the two differ, while one thing a card shows changes at a time.
+    #[test]
+    fn a_remembered_card_shows_every_change() {
+        remembered_cards_show_every_change(false);
+        remembered_cards_show_every_change(true);
+    }
+
+    fn remembered_cards_show_every_change(shelves: bool) {
+        let app = App::new(AppSpec::without_init("t", (384.0, 832.0), ui::view));
+        let mut s = first_state(app.handle(), prefs::Prefs { welcomed: true, ..Default::default() }, None, true, true);
+        let cards: Vec<Card> = (0..90).map(|i| Card { key: format!("movie-{i}"), title: format!("Film {i}"), year: Some(2000), rating: Some(7.0), quality: 1080, poster: Some(format!("/p{i}.jpg")), network_logo: Some("/n.png".into()), tmdb: Some(i), owned: true, ..Default::default() }).collect();
+        let pictures = ImageCache::new(std::sync::Arc::new(|| {}));
+        let slot = |image: Option<Image>| ImageSlot { image, prev: None, used: 0, generation: 0, epoch: 0, retry_at: None, retries: 0, priority: net::ImagePriority::Visible, token: 0 };
+        for card in &cards { s.images.slots.borrow_mut().insert(ui::card_image(card, false).unwrap(), slot(None)); }
+        let logo = net::image("/n.png", "w154");
+        s.images.slots.borrow_mut().insert(logo.clone(), slot(None));
+        let poster = ui::card_image(&cards[0], false).unwrap();
+        s.library = Some(Library { owned: cards, ..Default::default() });
+        s.dest = Dest::Library;
+        if shelves {
+            let owned = s.library.as_ref().unwrap().owned.clone();
+            let shelf = |n: usize| Shelf { id: format!("s{n}"), title: format!("Shelf {n}"), style: if n == 1 { "wide" } else { "" }.into(), items: owned[n * 20..n * 20 + 20].to_vec().into() };
+            s.homes[0] = Some(Home { shelves: (0..3).map(shelf).collect(), catalogue_ready: true, ..Default::default() });
+            s.dest = Dest::Movies;
+        }
+        let mut rt = rune::Runtime::new(s, ui::view, (384.0, 832.0), rune::Env::new(true, 2.0));
+        rt.verify_memos(rune::memo::MemoVerifyMode::Strict { every: 1 });
+        for _ in 0..30 { rt.frame(1.0 / 60.0); }
+        let key = if shelves { "s0-0" } else { "mine-0-movie-0" }.to_string();
+        assert!(rt.core().tree.iter_nodes().any(|n| n.key.as_deref() == Some(key.as_str())), "the first card");
+        let art = |n: u8| { let i = pictures.rgba(8, 12, vec![n; 8 * 12 * 4]); i.wait().unwrap(); i };
+        let (first, second, mark) = (art(1), art(2), art(3));
+        let title = (false, 0i64);
+        fn edit(s: &mut State, f: impl Fn(&mut Card)) {
+            f(&mut s.library.as_mut().unwrap().owned[0]);
+            if let Some(home) = s.homes[0].as_mut() {
+                let mut items = home.shelves[0].items.to_vec();
+                f(&mut items[0]);
+                home.shelves[0].items = items.into();
+            }
+            s.bump_listing_rev();
+        }
+        let changes: Vec<(&str, Box<dyn FnOnce(&mut State)>)> = vec![
+            ("poster arrives", { let (u, i) = (poster.clone(), first.clone()); Box::new(move |s| { s.images.slots.borrow_mut().get_mut(&u).unwrap().image = Some(i); }) }),
+            ("poster replaced", { let (u, i) = (poster.clone(), second); Box::new(move |s| { s.images.slots.borrow_mut().get_mut(&u).unwrap().image = Some(i); }) }),
+            ("network logo arrives", Box::new(move |s| { s.images.slots.borrow_mut().get_mut(&logo).unwrap().image = Some(mark); })),
+            ("score", Box::new(move |s| { s.card_imdb_scores.insert(title, Some("8.1".into())); })),
+            ("downloading", Box::new(move |s| { s.title_lookups.downloading_titles.insert(title); })),
+            ("downloaded", Box::new(move |s| { s.title_lookups.downloading_titles.clear(); s.title_lookups.downloaded_titles.insert(title); s.title_lookups.any_done = true; })),
+            ("watchlisted", Box::new(move |s| { s.title_lookups.watchlist.insert(title); })),
+            ("watchlist saving", Box::new(|s| s.watchlist_pending = true)),
+            ("focused", { let k = key.clone(); Box::new(move |s| s.card_grow_focus = Some(k)) }),
+            ("hovered", { let k = key.clone(); Box::new(move |s| { s.card_grow_focus = None; s.card_grow_hover = Some(k); }) }),
+            ("titles off", Box::new(|s| s.prefs.show_card_titles = Some(false))),
+            ("titles on", Box::new(|s| s.prefs.show_card_titles = Some(true))),
+            ("renamed", Box::new(|s| { edit(s, |c| c.title = "Another name".into()); })),
+            ("other quality", Box::new(|s| { edit(s, |c| c.quality = 2160); })),
+        ];
+        for (what, change) in changes {
+            let (hits, misses) = rt.core().commit.memo_counts();
+            rt.update(|s, _| change(s));
+            for _ in 0..3 { rt.frame(1.0 / 60.0); }
+            assert!(rt.stale_memo_reuses().is_empty(), "{what}: {:?}", rt.stale_memo_reuses());
+            let now = rt.core().commit.memo_counts();
+            assert!(now.1 > misses, "{what}: the card it changes is built again");
+            println!("shelves {shelves}, {what}: built {} kept {}", now.1 - misses, now.0 - hits);
+        }
+        let (_, misses) = rt.core().commit.memo_counts();
+        rt.update(|_, _| {});
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.core().commit.memo_counts().1, misses, "nothing changed: no card is built");
+    }
+
+    /// What one rebuild of a page on which nothing changed costs, stage by stage. `cargo test --release rebuild_cost -- --ignored --nocapture`
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn rebuild_cost() {
+        let app = App::new(AppSpec::without_init("t", (384.0, 832.0), ui::view));
+        let mut s = first_state(app.handle(), prefs::Prefs { welcomed: true, ..Default::default() }, None, true, true);
+        let cards: Vec<Card> = (0..600).map(|i| Card { key: format!("movie-{i}"), title: format!("A Reasonably Long Film Title {i}"), year: Some(2000), rating: Some(7.1), quality: 1080, poster: Some(format!("/p{i}.jpg")), tmdb: Some(i), owned: true, ..Default::default() }).collect();
+        let pictures = ImageCache::new(std::sync::Arc::new(|| {}));
+        for (i, card) in cards.iter().enumerate() {
+            let image = pictures.rgba(8, 12, vec![(i * 7) as u8; 8 * 12 * 4]);
+            s.images.slots.borrow_mut().insert(ui::card_image(card, false).unwrap(), ImageSlot { image: Some(image), prev: None, used: 0, generation: 0, epoch: 0, retry_at: None, retries: 0, priority: net::ImagePriority::Visible, token: 0 });
+        }
+        s.library = Some(Library { owned: cards, ..Default::default() });
+        s.dest = Dest::Library;
+        if std::env::var("PAGE").is_ok_and(|p| p == "movies") {
+            let owned = s.library.as_ref().unwrap().owned.clone();
+            let shelf = |n: usize| Shelf { id: format!("s{n}"), title: format!("Shelf {n}"), style: if n % 3 == 1 { "wide" } else { "" }.into(), items: owned[n * 20..n * 20 + 20].to_vec().into() };
+            s.homes[0] = Some(Home { featured: owned[..6].to_vec(), shelves: (0..12).map(shelf).collect(), catalogue_ready: true, ..Default::default() });
+            s.dest = Dest::Movies;
+        }
+        let mut rt = rune::Runtime::new(s, ui::view, (384.0, 832.0), rune::Env::new(true, 3.75));
+        for _ in 0..60 { rt.frame(1.0 / 60.0); }
+        let (mut whole, mut n) = (Vec::new(), 0u64);
+        let rounds = std::env::var("ROUNDS").ok().and_then(|r| r.parse().ok()).unwrap_or(600);
+        for _ in 0..rounds {
+            rt.update(|_, _| {});
+            let t = std::time::Instant::now();
+            rt.frame(1.0 / 60.0);
+            whole.push(t.elapsed().as_secs_f64() * 1e6);
+            n += 1;
+        }
+        let median = |v: &mut Vec<f64>| { v.sort_by(f64::total_cmp); v[v.len() / 2] };
+        println!("REBUILD {} elements, {n} rebuilds: whole frame {:.0} us, {:?}", rt.core().tree.iter_nodes().count(), median(&mut whole), rt.core().cache_counts());
+    }
+
+    /// Posters that arrive while the Library shows fill their cards in place: the page is not built again, and each ends
+    /// up drawn and fully faded in, also after a later rebuild. Prints what a rebuild costs beside it.
+    #[test]
+    fn a_poster_arriving_fills_its_card_without_a_rebuild() {
+        let app = App::new(AppSpec::without_init("t", (384.0, 832.0), ui::view));
+        let mut s = first_state(app.handle(), prefs::Prefs { welcomed: true, ..Default::default() }, None, true, true);
+        let cards: Vec<Card> = (0..90).map(|i| Card { key: format!("movie-{i}"), title: format!("Film {i}"), year: Some(2000), poster: Some(format!("/p{i}.jpg")), tmdb: Some(i), owned: true, ..Default::default() }).collect();
+        let cache = ImageCache::new(std::sync::Arc::new(|| {}));
+        for card in &cards {
+            s.images.slots.borrow_mut().insert(ui::card_image(card, false).unwrap(), ImageSlot { image: None, prev: None, used: 0, generation: 0, epoch: 0, retry_at: None, retries: 0, priority: net::ImagePriority::Visible, token: 0 });
+        }
+        s.library = Some(Library { owned: cards.clone(), ..Default::default() });
+        s.dest = Dest::Library;
+        let mut rt = rune::Runtime::new(s, ui::view, (384.0, 832.0), rune::Env::new(true, 3.75));
+        for _ in 0..60 { rt.frame(1.0 / 60.0); }
+        let waiting: Vec<(String, Filling)> = rt.state.images.filling.borrow().iter().map(|(u, f)| (u.clone(), f.clone())).collect();
+        assert!(waiting.len() >= 3, "the cards on screen wait for their posters: {}", waiting.len());
+        assert!(rt.state.images.built_blank.borrow().is_empty(), "nothing else does");
+        let (views, mut fill) = (rt.core().commit.view_commits(), Vec::new());
+        for (n, (url, f)) in waiting.iter().enumerate() {
+            let mut png = Vec::new();
+            image::RgbaImage::from_pixel(100, 150, image::Rgba([n as u8 * 9, 80, 40, 255])).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+            let mut key = [0u8; 32]; key[0] = n as u8 + 1;
+            let (image, filled) = net::PreparedImage { key, bytes: png.into() }.load_into(&cache, &f.pixels);
+            assert!(filled, "a new picture takes the handle");
+            f.shown.set(1.0);
+            image.wait().unwrap();
+            assert_eq!(f.pixels.size(), (100, 150), "the card's own handle holds it");
+            rt.state.images.slots.borrow_mut().get_mut(url).unwrap().image = Some(image);
+            let t = std::time::Instant::now();
+            rt.frame(1.0 / 60.0);
+            fill.push(t.elapsed().as_secs_f64() * 1e6);
+        }
+        for _ in 0..60 { rt.frame(1.0 / 60.0); }
+        assert_eq!(rt.core().commit.view_commits(), views, "no rebuild");
+        let mut rebuild = Vec::new();
+        for _ in 0..20 {
+            rt.update(|_, _| {});
+            let t = std::time::Instant::now();
+            rt.frame(1.0 / 60.0);
+            rebuild.push(t.elapsed().as_secs_f64() * 1e6);
+        }
+        assert!(rt.core().commit.view_commits() > views, "that was one");
+        let median = |v: &mut Vec<f64>| { v.sort_by(f64::total_cmp); v[v.len() / 2] };
+        println!("a poster arriving: {:.0} us; a rebuild: {:.0} us", median(&mut fill), median(&mut rebuild));
+        // The same picture under another URL is not decoded twice, and can't move into a second handle.
+        let mut key = [0u8; 32]; key[0] = 1;
+        let other = rune::Pixels::new();
+        assert!(!net::PreparedImage { key, bytes: Vec::new().into() }.load_into(&cache, &other).1);
+    }
 
     #[test]
     fn waves_tile_is_opaque_and_moves() {

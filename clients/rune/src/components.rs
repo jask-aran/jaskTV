@@ -334,9 +334,11 @@ pub fn hero_wash(height: f32) -> El { hero_wash_with(c(crate::ui::CANVAS), heigh
 pub fn hero_wash_with(wash: Color, height: f32) -> El {
     // The fade below the hero was 96pt at the preview scale: 82pt native on TV.
     let total = height + if crate::ui::on_tv() { 82.0 } else { 96.0 };
-    let solid = height / total;
+    // Plain black under the art and a gradient only where it fades: a gradient costs more per pixel. They overlap by a
+    // point so no line shows between them.
     el().key("hero-wash").pin(Some(0.0), Some(0.0), Some(0.0), None).h(total)
-        .linear_gradient(std::f32::consts::PI, [(0.0, wash), (solid, wash), (1.0, wash.alpha(0.0))])
+        .child(el().pin(Some(0.0), Some(0.0), Some(0.0), None).h(height).fill(wash))
+        .child(el().pin(Some(0.0), Some(height - 1.0), Some(0.0), Some(0.0)).gradient(wash, wash.alpha(0.0)))
 }
 
 // ---- carousel --------------------------------------------------------------------------------------------------
