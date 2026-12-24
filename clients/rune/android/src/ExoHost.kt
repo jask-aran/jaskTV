@@ -238,6 +238,7 @@ class ExoHost(
     private var highestGen = 0
     @Volatile private var currentRequest: Request? = null
     private var failures = 0
+    private var waitingSince = 0L
     private var firstFrame = false
 
     // The user's current play intent, so a tune (playRequest) applies it instead of always
@@ -566,7 +567,12 @@ class ExoHost(
             }
 
             override fun onPlaybackStateChanged(playbackState: Int) {
-                if (playbackState == Player.STATE_READY) failures = 0
+                if (playbackState == Player.STATE_BUFFERING && waitingSince == 0L) waitingSince = android.os.SystemClock.elapsedRealtime()
+                if (playbackState == Player.STATE_READY) {
+                    failures = 0
+                    if (waitingSince != 0L) Log.i(TAG, "waited ${android.os.SystemClock.elapsedRealtime() - waitingSince} ms for the film")
+                    waitingSince = 0L
+                }
                 publishSnapshot()
             }
 
@@ -1065,7 +1071,7 @@ internal class LoadRate(private val live: Boolean, private val behind: () -> Lon
     val keepUs: Long get() {
         if (live) return 0
         val heavy = perSecond
-        return if (heavy <= 0) UNKNOWN_KEEP_US else minOf(KEEP_MILLIS * 1_000, behind() * 1_000_000 / heavy)
+        return if (heavy <= 0) UNKNOWN_KEEP_US else minOf(KEEP_MILLIS * 1_000, maxOf(behind() * 1_000_000 / heavy, minOf(KEEP_LEAST_US, behind() * 1_500_000 / heavy)))
     }
     @Volatile private var perSecond = 0L
 
@@ -1089,6 +1095,8 @@ internal class LoadRate(private val live: Boolean, private val behind: () -> Lon
 
     companion object {
         const val KEEP_MILLIS = 180_000L
+        /** Two ten-second skips back, for which a heavy film may use half the memory. */
+        private const val KEEP_LEAST_US = 22_000_000L
         private const val UNKNOWN_KEEP_US = 10_000_000L
         const val REORDERED = 8
         const val FIRST = 49 + REORDERED

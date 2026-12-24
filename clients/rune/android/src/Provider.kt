@@ -5,6 +5,7 @@ import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.res.Configuration
 import android.net.Uri
+import android.os.SystemClock
 import androidx.annotation.OptIn
 import androidx.media3.common.C
 import androidx.media3.common.PlaybackException
@@ -149,7 +150,7 @@ internal class ProviderSource(
 
 /**
  * How much of a film stays in memory, by what this device has to spare: two thirds of it ahead, a third behind.
- * Measured as each film opens, and cut when Android says memory is short.
+ * Measured as each film opens and every few seconds after, and held where it is when Android says memory is short.
  */
 @OptIn(UnstableApi::class)
 internal class FilmMemory(context: Context) : ComponentCallbacks2 {
@@ -160,20 +161,23 @@ internal class FilmMemory(context: Context) : ComponentCallbacks2 {
         private set
 
     val behind: Long get() = bytes / 3L
+    private var measured = 0L
 
     init { context.applicationContext.registerComponentCallbacks(this); measure() }
 
     fun measure() {
+        measured = SystemClock.elapsedRealtime()
         val spare = ActivityManager.MemoryInfo().also { activityManager?.getMemoryInfo(it) }.let { it.availMem - it.threshold }
         // What the film holds already is ours to use again.
         bytes = share(Runtime.getRuntime().maxMemory(), spare, allocator.totalBytesAllocated.toLong())
     }
 
     override fun onTrimMemory(level: Int) {
+        // Stops growing where it is. Cutting it would throw away what the film is about to need, to be fetched again.
         @Suppress("DEPRECATION")
-        when (level) {
-            ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW -> bytes = maxOf(LEAST, bytes / 4 * 3)
-            ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL -> bytes = maxOf(LEAST, bytes / 2)
+        if (level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW || level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL) {
+            measured = SystemClock.elapsedRealtime()
+            bytes = minOf(bytes, maxOf(LEAST, allocator.totalBytesAllocated))
         }
     }
 
@@ -189,8 +193,14 @@ internal class FilmMemory(context: Context) : ComponentCallbacks2 {
 
             override fun calculateTargetBufferBytes(selections: Array<out ExoTrackSelection?>): Int = bytes
 
+            override fun shouldStartPlayback(parameters: LoadControl.Parameters): Boolean =
+                // A file comes faster than it plays, so a second is enough to start on; more once it has run dry.
+                if (live()) super.shouldStartPlayback(parameters)
+                else parameters.bufferedDurationUs >= if (parameters.rebuffering) 3_000_000 else 1_000_000
+
             override fun shouldContinueLoading(parameters: LoadControl.Parameters): Boolean {
                 if (live()) return super.shouldContinueLoading(parameters)
+                if (SystemClock.elapsedRealtime() - measured > MEASURE_MILLIS) measure()
                 val held = allocator.totalBytesAllocated
                 val ahead = parameters.bufferedDurationUs
                 if (near()) {
@@ -209,6 +219,7 @@ internal class FilmMemory(context: Context) : ComponentCallbacks2 {
         private const val SLACK = 24 * 1024 * 1024
         private const val AHEAD_US = 300_000_000L
         private const val NEAR_US = 60_000_000L
+        private const val MEASURE_MILLIS = 5_000L
 
         /** Two fifths of the memory nothing is using, but never more than the app itself is allowed with room to run. */
         fun share(allowed: Long, spare: Long, held: Long): Int =

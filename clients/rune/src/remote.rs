@@ -21,6 +21,7 @@ const SILENT: Duration = Duration::from_secs(15);
 const PIECE_MIN: u64 = 512 * 1024;
 const PIECE_MAX: u64 = 16 * 1024 * 1024;
 /// Each piece costs a round trip, so an undisturbed run gets pieces of this many seconds; a jump reads the rest of one.
+const PIECE_JUMP: u64 = 8 * 1024 * 1024;
 const PIECE_SECONDS: f64 = 3.0;
 /// How long a busy provider is asked again before giving up: it can take twenty seconds to let go of a connection.
 const BUSY_FOR: Duration = Duration::from_secs(30);
@@ -171,6 +172,7 @@ pub struct Remote {
     busy_since: Option<Instant>,
     failures: u32,
     not_before: Option<Instant>,
+    jumped: Option<Instant>,
     heard: Instant,
     pub connections: u32,
     pub jumps_kept: u32,
@@ -181,7 +183,7 @@ pub struct Remote {
 impl Remote {
     pub fn new(url: &str, agent: &str) -> Option<Remote> {
         Some(Remote { agent: agent.replace(['\r', '\n'], ""), url: Url::parse(url)?, found: None, hops: 0, conn: None, phase: Phase::Idle, size: None,
-            closes: false, piece: PIECE_MIN * 2, speed: 0.0, busy_since: None, failures: 0, not_before: None,
+            closes: false, piece: PIECE_MIN * 2, speed: 0.0, busy_since: None, failures: 0, not_before: None, jumped: None,
             heard: Instant::now(), connections: 0, jumps_kept: 0, asked_to: 0 })
     }
 
@@ -247,9 +249,11 @@ impl Remote {
                 if at == end {
                     let took = began.elapsed().as_secs_f64().max(0.001);
                     let speed = (*end - *from) as f64 / took;
-                    self.speed = if self.speed > 0.0 { self.speed * 0.6 + speed * 0.4 } else { speed };
+                    // A small piece is mostly its round trip.
+                    if *end - *from >= PIECE_MIN * 4 { self.speed = if self.speed > 0.0 { self.speed * 0.6 + speed * 0.4 } else { speed }; }
                     // Growing into it, so a jump soon after the last one stays cheap.
-                    self.piece = ((self.speed * PIECE_SECONDS) as u64).min(self.piece * 2).clamp(PIECE_MIN, PIECE_MAX);
+                    let most = if self.speed > 0.0 { (self.speed * PIECE_SECONDS) as u64 } else { PIECE_MAX };
+                    self.piece = most.min(self.piece * 2).clamp(PIECE_MIN, PIECE_MAX);
                     if *reusable { self.phase = Phase::Idle; } else { self.drop_connection(); }
                 }
                 Ok(Got::Bytes(n))
@@ -274,7 +278,11 @@ impl Remote {
         }
         // A jump: a small piece first, as the next one may come soon (and a file's index is small).
         if at != self.asked_to {
-            self.piece = PIECE_MIN;
+            // One big piece comes far sooner than small ones that grow (3 MB in 0.8 s, not 2.7), but the next jump has to
+            // read the rest of it: a smaller one while jumps follow each other, and on a slow line.
+            let quick = self.jumped.replace(Instant::now()).is_some_and(|t| t.elapsed() < Duration::from_millis(1500));
+            let line = if self.speed > 0.0 { (self.speed * 2.0) as u64 } else { PIECE_JUMP };
+            self.piece = line.clamp(PIECE_MIN * 2, if quick { PIECE_JUMP / 4 } else { PIECE_JUMP });
             if self.conn.as_ref().is_some_and(|c| c.used) { self.jumps_kept += 1; }
         }
         let end = if self.closes { self.size.unwrap_or(u64::MAX) } else { at.saturating_add(self.piece).min(self.size.unwrap_or(u64::MAX)) };
