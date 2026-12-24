@@ -200,7 +200,7 @@ impl Tv for El {
                     // `row_entry_redirect`): the clicked card is adopted below as the
                     // row's remembered card, as on the rotating rail.
                     if reveal_remembered_card(on_tv(), phone_layout(), rotation_carousels_on(s), phone_vertical_discovery_active(s)) {
-                        tx.scroll_into_view_in("page", episode_poster_reveal_key(&remembered));
+                        tx.glide_into_view_in("page", episode_poster_reveal_key(&remembered));
                     }
                     // Eager shelves keep their col keyed `line` as the ancestor scope. The
                     // TV/phone vertical Discovery list replaces each row root's key with
@@ -221,6 +221,9 @@ impl Tv for El {
                         rotation_carousels_on(s),
                     );
                     tx.focus_when_shown_in(scope, remembered, true);
+                    // Nothing `view` reads changed. A card that isn't mounted yet still gets its commit: Rune
+                    // runs one for a focus ask it can't settle on the page as it is.
+                    if live_only { tx.live_only(); }
                     return;
                 }
             }
@@ -229,8 +232,7 @@ impl Tv for El {
             // No unconditional scroll_key_to pinning: Rune's focus reveal already scrolls the
             // focused card into view minimally, and pinning the row on every focus gain made an
             // Up at the top of a page jump the viewport down to satisfy the pin.
-            // The redirect return above keeps the full rebuild (it re-focuses another card);
-            // a plain landing on TV changes nothing `view` reads, so skip the rebuild and
+            // A plain landing on TV changes nothing `view` reads, so skip the rebuild and
             // let Rune's paint-only growth + focus-reveal glide carry the move.
             if live_only { tx.live_only(); }
         })
@@ -333,7 +335,7 @@ impl Tv for El {
             // focus (`focus_when_shown` below) still names the episode stop. On an
             // eager shelf this is the reveal focus would do anyway, a no-op here
             // because the heading's own row is already on screen.
-            tx.scroll_into_view_in("page", episode_poster_reveal_key(&target));
+            tx.glide_into_view_in("page", episode_poster_reveal_key(&target));
             tx.focus_when_shown(target, true);
             true
         })

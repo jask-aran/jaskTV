@@ -204,6 +204,11 @@ pub(crate) fn forward_diag_env() {
     } else {
         apply("debug.jasktv.wholeframes", "default", "RUNE_WHOLE_FRAMES", "1");
     }
+    // A TV card that has just grown is on whole pixels at once (at most half a pixel's step) instead of easing there for
+    // 0.1 s: while it eased, every frame of the shelf or page sliding under it painted the whole page again.
+    if cfg!(target_arch = "arm") || characteristics_tv() {
+        apply("tv", "default", "RUNE_SCALE_LANDS_AT_ONCE", "1");
+    }
     // Atlas/upload pacing knobs (Rune reads these env vars; inert when unset except
     // Rune's own Android defaults for preserve/padding): diagnostics opt-in, the two
     // 0/1 placement knobs allow-listed to "0"/"1" (an explicit "0" must reach Rune to

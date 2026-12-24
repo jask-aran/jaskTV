@@ -616,6 +616,8 @@ fn preload_order(route_home: Option<usize>) -> Vec<Option<usize>> {
 
 /// How long arrived artwork and ratings wait to be shown together (see `Images::redraw_soon`).
 const ART_REDRAW: f64 = 0.1;
+/// How long after a remote press the page has come to rest, near enough (Rune's `GLIDE` is 0.32 s).
+const GLIDE_REST: f64 = 0.4;
 
 /// Hold duration before a held Up on TV jumps focus to the top navigation bar.
 pub(crate) const TV_UP_HOLD: f64 = 0.45;
@@ -1490,11 +1492,17 @@ impl Images {
         }
     }
 
-    /// Whether the rebuild `redraw_soon` asked for is due now.
-    fn redraw_due(&self, now: f64, tx: &mut Tx) -> bool {
+    /// Whether the rebuild `redraw_soon` asked for is due now. `moved`: how long ago the remote last moved. While the page
+    /// is still gliding from that, it waits (a second at most), so what lands on the way shows with one rebuild at rest
+    /// rather than several frames dropped from the glide.
+    fn redraw_due(&self, now: f64, moved: Option<f64>, tx: &mut Tx) -> bool {
         let Some(at) = self.redraw_at.get() else { return false };
         if now < at {
             tx.wake_after(std::time::Duration::from_secs_f64(at - now));
+            return false;
+        }
+        if let Some(moved) = moved.filter(|m| *m < GLIDE_REST && now - at < 1.0) {
+            tx.wake_after(std::time::Duration::from_secs_f64(GLIDE_REST - moved));
             return false;
         }
         self.redraw_at.set(None);
@@ -4816,8 +4824,8 @@ impl State {
         self.skip_row_memory_once = Some(to.clone());
         let item = ui::episode_poster_reveal_key(&to);
         let row = ui::discovery_reveal_key(self, &item);
-        tx.scroll_into_view_in("page", row.clone());
-        if row != item { tx.scroll_into_view_in("page", item); }
+        tx.glide_into_view_in("page", row.clone());
+        if row != item { tx.glide_into_view_in("page", item); }
         tx.focus_when_shown(to, true);
     }
 
@@ -5130,7 +5138,8 @@ impl State {
         let Some(id) = entry.card.tmdb else {
             if entry.card.mine {
                 let key = entry.card.key.clone();
-                net::get(&self.handle, &format!("/api/owned-title?key={}", enc(&key)), move |s: &mut State, r: Result<TitlePage, String>, _| {
+                net::get(&self.handle, &format!("/api/owned-title?key={}", enc(&key)), move |s: &mut State, r: Result<TitlePage, String>, tx| {
+                    if s.open.is_empty() { tx.live_only(); } // as below
                     if let Ok(page) = r {
                         let season = page.merged().first().map(|(e, _)| e.season).unwrap_or(1);
                         for o in s.open.iter_mut().filter(|o| o.card.key == key) { o.season = season; o.page = Some(page.clone()); }
@@ -5152,7 +5161,9 @@ impl State {
         if self.titles.len() == 64 { self.titles.pop_front(); }
         self.titles.push_back((stamp, entry.clone()));
         let kind = if show { "show" } else { "movie" };
-        net::get(&self.handle, &format!("/api/title/{kind}/{id}?{}", self.source_query()), move |s, r: Result<TitlePage, String>, _| {
+        net::get(&self.handle, &format!("/api/title/{kind}/{id}?{}", self.source_query()), move |s, r: Result<TitlePage, String>, tx| {
+            // Asked for ahead, while its card has focus: only an open title page shows any of it.
+            if s.open.is_empty() { tx.live_only(); }
             let current = |(at, o): &(f64, Open)| *at == stamp && matches(o);
             let Ok(page) = r else { s.titles.retain(|item| !current(item)); return };
             let eps = page.merged();
@@ -5168,7 +5179,8 @@ impl State {
             if let Some(id) = page.details.as_ref().and_then(|d| d.imdb.clone()) {
                 if !s.imdb_scores.contains_key(&id) {
                     s.imdb_scores.insert(id.clone(), None);
-                    net::get(&s.handle, &format!("/api/scores/{}", enc(&id)), move |s, result: Result<serde_json::Value, String>, _| {
+                    net::get(&s.handle, &format!("/api/scores/{}", enc(&id)), move |s, result: Result<serde_json::Value, String>, tx| {
+                        if s.open.is_empty() { tx.live_only(); }
                         match result {
                             Ok(v) => { s.imdb_scores.insert(id, v["imdb"].as_str().map(str::to_owned)); }
                             Err(_) => { s.imdb_scores.remove(&id); }
@@ -5284,7 +5296,8 @@ impl State {
     }
 
     fn fetch_guide(&self, id: i64, season: i64) {
-        net::get(&self.handle, &format!("/api/season/{id}/{season}"), move |s: &mut State, r: Result<Vec<GuideEpisode>, String>, _| {
+        net::get(&self.handle, &format!("/api/season/{id}/{season}"), move |s: &mut State, r: Result<Vec<GuideEpisode>, String>, tx| {
+            if s.open.is_empty() { tx.live_only(); } // as `title`
             let Ok(g) = r else {
                 // A failed speculative guide must be retried on the next open.
                 s.titles.retain(|(_, o)| {
@@ -6876,7 +6889,7 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         // the jump fired, so the frozen poll otherwise stays frame-idle.
         if stage_ticks_up_hold(stage()) { return up_hold_tick(s, now, tx); }
         // Stage D loads artwork, which shows through this.
-        return s.images.redraw_due(now, tx);
+        return s.images.redraw_due(now, s.tv_last_move.map(|at| at.elapsed().as_secs_f64()), tx);
     }
     // Publish playback to the Windows media session (no-op elsewhere / with nothing playing).
     smtc::sync(s);
@@ -6912,7 +6925,7 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     // A fallback-substituted candidate that finished decoding since the last build:
     // folded into `changed` below so this poll rebuilds and publishes the new image.
     let mut art_ready_changed = s.images.take_decode_ready();
-    if s.images.redraw_due(now, tx) {
+    if s.images.redraw_due(now, s.tv_last_move.map(|at| at.elapsed().as_secs_f64()), tx) {
         art_ready_changed = true;
         tx.animated();
     }
@@ -7781,7 +7794,8 @@ fn on_key_up_inner(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             // Idle (no hold was armed — blocked route, player, modal) falls through.
             let (next, release) = up_hold_on_release(s.tv_up_hold);
             s.tv_up_hold = next;
-            if release == UpHoldRelease::Swallow { return true; }
+            // Without this each release of Up built the whole page again.
+            if release == UpHoldRelease::Swallow { tx.live_only(); return true; }
         } else {
             s.cancel_up_hold();
         }
@@ -7847,6 +7861,7 @@ fn on_key_inner(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             // not) without re-arming, so focus never iterates up row by row. This capture
             // handler runs before focused-element handlers, so no element repeats either.
             s.grid_ask_again(tx);
+            tx.live_only();
             return true;
         }
         if ev.key == Key::Up && !tx.key_repeat() {
@@ -7889,6 +7904,7 @@ fn on_key_inner(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
                     tx.wake_after(std::time::Duration::from_secs_f64(TV_UP_HOLD));
                 } else if !s.tv_arrow_gate(tx.key_repeat(), tx) {
                     s.grid_ask_again(tx);
+                    tx.live_only();
                     return true;
                 }
                 // An accepted/bypassed Up from below a top stop: if its step lands on
@@ -7898,7 +7914,8 @@ fn on_key_inner(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
                     s.up_to_nav_pending = Some(tx.clock());
                 }
                 let plain = !ev.mods.ctrl && !ev.mods.cmd && !ev.mods.alt && !ev.mods.shift && !ev.mods.logo;
-                if plain && s.grid_arrow(&ev.key, tx) { return true; }
+                // The page shows none of what these change; Rune still commits for a stop that isn't mounted yet.
+                if plain && s.grid_arrow(&ev.key, tx) { tx.live_only(); return true; }
             } else {
                 s.tv_dpad_at = Some(s.clock);
                 tx.wake_after(std::time::Duration::from_millis(16));
@@ -9024,6 +9041,91 @@ mod tests {
         }
         let median = |v: &mut Vec<f64>| { v.sort_by(f64::total_cmp); v[v.len() / 2] };
         println!("REBUILD {} elements, {n} rebuilds: whole frame {:.0} us, {:?}", rt.core().tree.iter_nodes().count(), median(&mut whole), rt.core().cache_counts());
+    }
+
+    /// What a frame costs while a shelf on the TV's Movies page slides sideways: run it alone with
+    /// `JASKTV_TV=1 cargo test --release shelf_slide_cost -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn shelf_slide_cost() {
+        assert!(ui::on_tv(), "set JASKTV_TV=1");
+        let app = App::new(AppSpec::without_init("t", (960.0, 540.0), ui::view));
+        let mut s = first_state(app.handle(), prefs::Prefs { welcomed: true, ..Default::default() }, None, true, true);
+        let cards: Vec<Card> = (0..240).map(|i| Card { key: format!("movie-{i}"), title: format!("A Reasonably Long Film Title {i}"), year: Some(2000), rating: Some(7.1), quality: 1080, poster: Some(format!("/p{i}.jpg")), tmdb: Some(i), owned: true, ..Default::default() }).collect();
+        let pictures = ImageCache::new(std::sync::Arc::new(|| {}));
+        for (i, card) in cards.iter().enumerate() {
+            let image = pictures.rgba(8, 12, vec![(i * 7) as u8; 8 * 12 * 4]);
+            s.images.slots.borrow_mut().insert(ui::card_image(card, false).unwrap(), ImageSlot { image: Some(image), prev: None, used: 0, generation: 0, epoch: 0, retry_at: None, retries: 0, priority: net::ImagePriority::Visible, token: 0 });
+        }
+        let shelf = |n: usize| Shelf { id: format!("s{n}"), title: format!("Shelf {n}"), style: "".into(), items: cards[n * 20..n * 20 + 20].to_vec().into() };
+        s.homes[0] = Some(Home { shelves: (0..8).map(shelf).collect(), catalogue_ready: true, ..Default::default() });
+        s.dest = Dest::Movies;
+        let mut rt = rune::Runtime::new(s, ui::view, (960.0, 540.0), rune::Env::new(true, 2.0));
+        // As `start` installs them: Up and Down between rows are the app's own (`grid_arrow`).
+        rt.hooks.on_key_capture = Some(on_key);
+        rt.hooks.on_key_up_capture = Some(on_key_up);
+        for _ in 0..90 { rt.frame(1.0 / 60.0); }
+        let strips: Vec<_> = rt.core().scroll.scrolls.iter().map(|(id, sc)| (*id, format!("{:?}", sc.offset))).collect();
+        println!("scrollers {strips:?} instances {}", rt.instances.len());
+        for (n, i) in rt.instances.iter().enumerate() {
+            let area = i.rect[2].min(1920.0) * i.rect[3].min(1080.0) / 20736.0;
+            // What the fast box program can't draw (`runs::is_fast_rect`): superellipse corners, slant or a border per side, a soft or rounded clip.
+            let general = i.params[1].to_bits() & 0xF == 0 && (i.fade != [0; 4] || i.radii.iter().any(|r| *r < 0.0) || (i.uv != [0.0; 4] && i.uv[2] >= 0.0));
+            if general { println!("GENERAL {n} {:?} {area:.2}% rect {:?} radii {:?} fill {:?} fade {:?} clip {:?}", i.kind(), i.rect, i.radii, i.fill, i.fade, i.clip); }
+            if area > 1.0 { println!("BIG {n} {:?} {area:.1}% rect {:?} radii {:?} fill {:?} border {:?} params {:?} clip {:?}", i.kind(), i.rect, i.radii, i.fill, i.border, i.params, i.clip); }
+        }
+        let median = |v: &mut Vec<f64>| { v.sort_by(f64::total_cmp); v[v.len() / 2] };
+        #[inline(never)]
+        fn sampled_frame(rt: &mut rune::Runtime<State>) { rt.frame(1.0 / 60.0); }
+        for _ in 0..std::env::var("LOOPS").ok().and_then(|v| v.parse().ok()).unwrap_or(0) {
+            for n in 0..20 {
+                rt.key(KeyEvent { key: if n < 10 { rune::Key::Right } else { rune::Key::Left }, mods: Default::default() });
+                for _ in 0..18 { sampled_frame(&mut rt); }
+            }
+        }
+        for (what, key, presses) in [("down", rune::Key::Down, 5), ("right", rune::Key::Right, 10), ("up", rune::Key::Up, 4)] {
+            let (mut plain, mut built, mut hits, mut misses) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            let mut after: Vec<Vec<f64>> = vec![Vec::new(); 18];
+            for _ in 0..presses {
+                rt.key(KeyEvent { key: key.clone(), mods: Default::default() });
+                rt.key_up(KeyEvent { key: key.clone(), mods: Default::default() });
+                std::thread::sleep(std::time::Duration::from_millis(90)); // `tv_arrow_gate` goes by the wall clock
+                for after in &mut after {
+                    let views = rt.core().commit.view_commits();
+                    let t = std::time::Instant::now();
+                    rt.frame(1.0 / 60.0);
+                    let us = t.elapsed().as_secs_f64() * 1e6;
+                    let c = rt.core().cache_counts();
+                    after.push(us);
+                    if std::env::var_os("GLIDE").is_some() {
+                        let focus = rt.core().focused_key().unwrap_or_default();
+                        let mut at: Vec<_> = rt.core().scroll.scrolls.iter().filter_map(|(id, sc)| {
+                            let i = rt.core().tree.slot_of_id(*id)?;
+                            let key = rt.core().tree.node(i).key.as_deref().map(|k| format!("{k}")).unwrap_or_default();
+                            (sc.offset != 0.0 || sc.x.offset != 0.0).then(|| format!("{key}:{:.0},{:.0}", sc.x.offset, sc.offset))
+                        }).collect();
+                        at.sort();
+                        println!("GLIDE {what} {focus} {}", at.join(" "));
+                        println!("COST {what} {us:.0} kept {} redone {} built {}", c.paint_hits, c.paint_misses, rt.core().commit.view_commits() != views);
+                    }
+                    if std::env::var_os("PLACES").is_some() {
+                        // Where every shape on screen is drawn, in 1/64 px.
+                        let nodes = rt.core().paint.spatial.nodes();
+                        let q = |v: f32| (v * 64.0).round() as i64;
+                        let mut places: Vec<_> = rt.instances.iter().filter_map(|i| {
+                            let at = nodes.get(usize::from(i.spatial_id())).map_or([0.0; 2], |n| n.offset);
+                            let r = [i.rect[0] + at[0], i.rect[1] + at[1], i.rect[2], i.rect[3]];
+                            (r[0] < 1920.0 && r[1] < 1080.0 && r[0] + r[2] > 0.0 && r[1] + r[3] > 0.0).then(|| (r.map(q), i.fill.map(q), i.uv.map(q)))
+                        }).collect();
+                        places.sort();
+                        println!("PLACES {what} {places:?}");
+                    }
+                    if rt.core().commit.view_commits() == views { plain.push(us); hits.push(f64::from(c.paint_hits as u32)); misses.push(f64::from(c.paint_misses as u32)); } else { built.push(us); }
+                }
+            }
+            println!("KEYS {what}, by frame after the press: {}", after.iter_mut().map(|v| format!("{:.0}", median(v))).collect::<Vec<_>>().join(" "));
+            println!("KEYS {what}: moving frame {:.0} us ({}), painted pieces kept {:.0} redone {:.0} (most {:.0}); rebuilding frame {:.0} us ({}); focus {:?}", median(&mut plain), plain.len(), median(&mut hits), median(&mut misses), misses.last().unwrap(), if built.is_empty() { 0.0 } else { median(&mut built) }, built.len(), rt.core().focused_key());
+        }
     }
 
     /// Posters that arrive while the Library shows fill their cards in place: the page is not built again, and each ends
