@@ -39,6 +39,9 @@ impl Deltas {
         let db = Connection::open(path).map_err(|e| e.to_string())?;
         db.execute_batch("
             PRAGMA journal_mode = WAL;
+            -- One pass over a big list grows the journal to 150 MB, and SQLite keeps it that size (reading it through
+            -- at the next start) unless told what to shrink it to.
+            PRAGMA journal_size_limit = 4194304;
             CREATE TABLE IF NOT EXISTS entries (source TEXT NOT NULL, action TEXT NOT NULL, id TEXT NOT NULL, hash INTEGER NOT NULL,
                 changed INTEGER NOT NULL, removed INTEGER NOT NULL, json TEXT, PRIMARY KEY (source, action, id));
             CREATE INDEX IF NOT EXISTS entries_changed ON entries (source, action, changed);

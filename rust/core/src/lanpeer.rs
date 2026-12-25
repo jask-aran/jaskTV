@@ -71,6 +71,40 @@ fn now() -> i64 {
         .unwrap_or(0)
 }
 
+/// When each device's match table was last copied, kept on disk: an app that is opened ten times a day must not copy
+/// ten times. A device that had nothing to give, or didn't answer, is asked again sooner.
+#[derive(Default)]
+struct Copies(HashMap<String, i64>);
+
+impl Copies {
+    const EVERY: i64 = 24 * 3_600_000;
+    const RETRY: i64 = 10 * 60_000;
+
+    fn load(path: &std::path::Path) -> Self {
+        let read = std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok());
+        Copies(read.unwrap_or_default())
+    }
+
+    fn save(&self, path: &std::path::Path) {
+        if let Ok(bytes) = serde_json::to_vec(&self.0) {
+            let _ = crate::cache::atomic_write(path, &bytes);
+        }
+    }
+
+    /// Kept as the time it is due again; one further off than a full round means the clock was moved back.
+    fn due(&self, device: &str, source: &str, now: i64) -> bool {
+        self.0
+            .get(&format!("{device}/{source}"))
+            .is_none_or(|at| now >= *at || *at - now > Self::EVERY)
+    }
+
+    fn note(&mut self, device: &str, source: &str, now: i64, copied: bool) {
+        self.0.retain(|_, at| now - *at < 30 * Self::EVERY);
+        let wait = if copied { Self::EVERY } else { Self::RETRY };
+        self.0.insert(format!("{device}/{source}"), now + wait);
+    }
+}
+
 impl LanPeer {
     pub fn new(link: Arc<Link>, matcher: Arc<Matcher>, http_base: Option<String>) -> Arc<Self> {
         let lan = Arc::new(LanPeer {
@@ -340,31 +374,27 @@ impl LanPeer {
             .in_app()
             .then(|| daemon.browse("_jasktv._tcp.local.").ok())
             .flatten();
-        // A single worker copies each linked peer/source at most every six hours, including
+        // A single worker copies each linked peer/source at most once a day ([Copies]), including
         // peers and playlists that appeared after startup. Keep network I/O off the listener.
         let (jobs, requests) =
             std::sync::mpsc::sync_channel::<(String, std::net::SocketAddr, String)>(16);
         if self.link.in_app() {
             let (this, me, key) = (self.clone(), me.to_string(), *key);
             std::thread::spawn(move || {
-                // On embedded Android the first peer copy (a whole match table per
-                // linked device/playlist, imported row by row) waits out the launch:
-                // this core's own tables on disk serve the first paint, and the
-                // bounded job queue holds the requests until then. Seven minutes
-                // also trails the shared-table first pass (~four minutes in), so
-                // the two whole-table imports don't land together.
-                if cfg!(target_os = "android") {
-                    std::thread::sleep(Duration::from_secs(420));
-                }
-                let mut copied = HashMap::<(String, String), Instant>::new();
+                // A whole match table per linked device and playlist (tens of MB, sealed row by row on the sender's
+                // side, a TV's as readily as a PC's), so only when nobody better has it: a core that follows the
+                // account's builder already takes that table's changes (see [crate::shared]), and the builder itself
+                // gathers what devices matched. The wait lets that first follow finish; on embedded Android it also
+                // keeps clear of the launch and of the shared table's first pass (~four minutes in).
+                std::thread::sleep(Duration::from_secs(if cfg!(target_os = "android") { 420 } else { 60 }));
+                let path = crate::base_dir().join("cache").join("lan-copies.json");
+                let mut copies = Copies::load(&path);
                 for (id, addr, source) in requests {
                     if !this.current(&me, &key) {
                         break;
                     }
-                    let pair = (id.clone(), source.clone());
-                    if copied
-                        .get(&pair)
-                        .is_some_and(|t| t.elapsed().as_secs() < 6 * 3600)
+                    if this.matcher.followed.load(Ordering::Relaxed)
+                        || !copies.due(&id, &source, now())
                         || !this.allowed(&id)
                     {
                         continue;
@@ -376,9 +406,8 @@ impl LanPeer {
                             0
                         }
                     });
-                    if let Ok((true, _)) = result {
-                        copied.insert(pair, Instant::now());
-                    }
+                    copies.note(&id, &source, now(), matches!(result, Ok((true, _))));
+                    copies.save(&path);
                 }
             });
         }
@@ -685,5 +714,29 @@ impl LanPeer {
             .unwrap()
             .get(device)
             .is_some_and(|(o, _)| Arc::ptr_eq(o, out))
+    }
+}
+
+#[cfg(test)]
+mod copies_tests {
+    use super::Copies;
+
+    #[test]
+    fn a_table_is_copied_once_a_day_across_launches() {
+        let path = std::env::temp_dir().join(format!("jasktv-copies-{}.json", std::process::id()));
+        let (day, now) = (Copies::EVERY, 1_800_000_000_000);
+        let mut c = Copies::load(&path);
+        assert!(c.due("tv", "list", now), "never copied");
+        c.note("tv", "list", now, true);
+        c.note("phone", "list", now, false);
+        c.save(&path);
+        let c = Copies::load(&path);
+        assert!(!c.due("tv", "list", now + day - 1), "the next launch leaves the TV alone");
+        assert!(c.due("tv", "list", now + day));
+        assert!(c.due("tv", "other", now), "each playlist on its own");
+        assert!(!c.due("phone", "list", now + 60_000), "nothing to give: not asked again at once");
+        assert!(c.due("phone", "list", now + Copies::RETRY));
+        assert!(c.due("tv", "list", now - 2 * day), "a clock put back doesn't lock it out");
+        let _ = std::fs::remove_file(&path);
     }
 }

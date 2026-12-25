@@ -129,6 +129,9 @@ impl Shared {
                 eprintln!("shared: signed in — publishing/following the match table now");
             }
             let building = self.claim();
+            if building {
+                self.matcher.followed.store(false, Ordering::Relaxed);
+            }
             if building != self.matcher.may_match.swap(building, Ordering::SeqCst) {
                 eprintln!(
                     "shared: {}",
@@ -158,11 +161,14 @@ impl Shared {
             {
                 followed = Instant::now();
                 following_done = true;
+                let mut all = true;
                 for source in self.provider.vod_sources() {
-                    if let Err(e) = self.follow(&source) {
+                    all &= self.follow(&source).unwrap_or_else(|e| {
                         eprintln!("shared: copying: {e}");
-                    }
+                        false
+                    });
                 }
+                self.matcher.followed.store(all, Ordering::Relaxed);
             }
             // Every minute; every 5 s only until the first follow pass (a fresh sign-in copies the
             // matches at once). While building, `followed` never updates, so keying off its elapsed
@@ -328,9 +334,10 @@ impl Shared {
     }
 
     /// A core that isn't the builder: copies the builder's table, directly when it answers, else from the snapshot.
-    fn follow(&self, source: &str) -> Result<(), String> {
+    /// True: this core now has the builder's table.
+    fn follow(&self, source: &str) -> Result<bool, String> {
         let Some((holder, name)) = self.builder() else {
-            return Ok(());
+            return Ok(false);
         };
         if let Some(core) = self.link.shared("core", &holder) {
             let secret = core["secret"].as_str().unwrap_or("");
@@ -379,12 +386,12 @@ impl Shared {
                 if rows > 0 {
                     eprintln!("shared: copied {rows} rows from {name}");
                 }
-                return Ok(());
+                return Ok(true);
             }
         }
         // The builder is out of reach: its snapshot in the account's files.
         let Some(snap) = self.link.shared("snap", source) else {
-            return Ok(());
+            return Ok(false);
         };
         let (client, token, _, key) = self.link.file_access().ok_or("not signed in")?;
         let by = snap["by"].as_str().unwrap_or("");
@@ -416,7 +423,7 @@ impl Shared {
             self.set_cursor(&k, at);
             eprintln!("shared: copied {rows} rows from the account's snapshot ({file})");
         }
-        Ok(())
+        Ok(at > 0)
     }
 
     /// Reads bulk chunk lines into the matcher (replacing rows: they're the builder's). (rows, the copy's "now").

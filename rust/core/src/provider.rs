@@ -124,7 +124,18 @@ impl Provider {
                 }
             }
         }
-        let deltas = crate::deltas::Deltas::open(&dir.join("deltas.db"))
+        // The history of changes is for devices that copy lists from here. A core inside an app has no such devices:
+        // it follows the live list only (for the slot pass), in a file of its own, and drops the whole history
+        // (some 470 MB on a TV) that it kept before.
+        let history = if link.in_app() {
+            for old in ["deltas.db", "deltas.db-wal", "deltas.db-shm"] {
+                let _ = std::fs::remove_file(dir.join(old));
+            }
+            "live-changes.db"
+        } else {
+            "deltas.db"
+        };
+        let deltas = crate::deltas::Deltas::open(&dir.join(history))
             .map_err(|e| eprintln!("provider: change tracking off: {e}"))
             .ok();
         // Live tracking started again: fetch the live list now, so the slot pass has something to work from.
@@ -988,9 +999,9 @@ impl Provider {
                     // byte-identical refetch needs no compare pass (it would re-read the whole
                     // list to find "0 changed") — unless deltas has never indexed this list
                     // (first pass, or its tracking was reset), which still runs below.
-                    if let (Some(d), true) =
-                        (&self.deltas, crate::deltas::id_field(action).is_some())
-                    {
+                    let tracked = crate::deltas::id_field(action).is_some()
+                        && (LIVE.contains(&action) || !self.link.in_app());
+                    if let (Some(d), true) = (&self.deltas, tracked) {
                         if changed || d.indexed(&p.key, action).is_none() {
                             let t = std::time::Instant::now();
                             match d.index(&p.key, action, &dir.join(file_name(action))) {

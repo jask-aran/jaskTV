@@ -39,6 +39,8 @@ fn worker_count(embedded_android: bool) -> usize {
 pub struct Matcher {
     /// Set by the account-wide builder claim (see `shared`): only the core holding it asks TMDB; the others copy.
     pub may_match: std::sync::atomic::AtomicBool,
+    /// Set by `shared` once this core has the account builder's table: then nobody else's copy adds anything.
+    pub followed: std::sync::atomic::AtomicBool,
     from_devices: bool,
     db: Mutex<Connection>,
     path: PathBuf,
@@ -84,6 +86,7 @@ impl Matcher {
         let db = Connection::open(&path).map_err(|e| e.to_string())?;
         db.execute_batch("
             PRAGMA journal_mode = WAL;
+            PRAGMA journal_size_limit = 4194304;
             CREATE TABLE IF NOT EXISTS movie_identity_matches (source TEXT NOT NULL, streamId TEXT NOT NULL, evidence TEXT NOT NULL,
                 tmdbId INTEGER, confidence REAL NOT NULL, provenance TEXT NOT NULL, candidateIds TEXT NOT NULL, changed INTEGER NOT NULL,
                 PRIMARY KEY (source, streamId));
@@ -99,6 +102,7 @@ impl Matcher {
         let now = Instant::now();
         Ok(Arc::new(Matcher {
             may_match: std::sync::atomic::AtomicBool::new(false),
+            followed: std::sync::atomic::AtomicBool::new(false),
             from_devices,
             db: Mutex::new(db),
             path,
@@ -152,7 +156,7 @@ impl Matcher {
         f(&self.db.lock().unwrap())
     }
 
-    /// (films, shows) looked at and matched. Counting reads the whole match table (over 100 MB), and the catalogue's
+    /// (films, shows) looked at and matched. Counting reads both match tables through (about 40 MB), and the catalogue's
     /// loop asks every ten seconds, so it is counted again only after something was written: SQLite's own change
     /// counters (this connection's writes, then anyone else's).
     fn counts(&self) -> (MatchResults, MatchResults) {
