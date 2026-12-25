@@ -2,6 +2,7 @@
 //! the four kinds of screen it's drawn on.
 use super::feed::*;
 use super::*;
+use rune::Spring;
 
 pub(super) const RED: u32 = 0xE5484D;
 pub(super) const RED_TEXT: u32 = 0xFF8A8D;
