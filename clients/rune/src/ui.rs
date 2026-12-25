@@ -878,8 +878,10 @@ fn bars(s: &State, w: f32, root: El) -> El {
         // Icons only, as in the Compose app: four labels, search and the buttons don't fit across a TV.
         tabs = tabs.child(if small { tab.grow(1.0) } else { tab.w(66.0) });
     }
-    let wordmark = el().w(128.0).h(22.0).shrink().clip_corners([0.0; 4])
-        .child(icon(&icons::WORDMARK, 128.0).color(c(0xF4F4F4)).pin(Some(0.0), Some(-53.0), None, None));
+    // Whole at a phone's size too, where there's less room for it.
+    let word = if small { 96.0 } else { 128.0 };
+    let wordmark = el().w(word).h(22.0 * word / 128.0).shrink().clip_corners([0.0; 4])
+        .child(icon(&icons::WORDMARK, word).color(c(0xF4F4F4)).pin(Some(0.0), Some(-53.0 * word / 128.0), None, None));
     let size = if small { 42.0 } else { 48.0 };
     let mut buttons = row().gap(10.0).items_center();
     #[cfg(engine)]
@@ -894,7 +896,7 @@ fn bars(s: &State, w: f32, root: El) -> El {
     let search_w = (w - 2.0 * inset - 128.0 - (Dest::ALL.len() as f32 * 66.0 + 14.0) - 2.0 * size - 10.0 - 6.0 * 14.0).clamp(150.0, 260.0);
     if small {
         root.child(row().key("header").pin(Some(inset), Some(0.0), Some(inset), None).h(header()).gap(12.0).items_center()
-                .child(wordmark.w(96.0)).child(el().grow(1.0).shrink().child(search_field(s))).child(buttons))
+                .child(wordmark).child(el().grow(1.0).shrink().child(search_field(s))).child(buttons))
             .child(el().key("foot-shade").pin(Some(0.0), None, Some(0.0), Some(0.0)).h(foot() + 24.0).gradient(black(0.0), black(0.7)))
             .child(el().pin(Some(inset), None, Some(inset), Some(12.0)).child(tabs.w_full()))
     } else {

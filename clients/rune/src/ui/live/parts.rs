@@ -25,7 +25,7 @@ impl Page {
     pub fn of(w: f32) -> Page {
         let tv = on_tv();
         let inset = page_start() + if tv || cfg!(target_os = "android") { 16.0 } else { 28.0 };
-        let right = if tv { 48.0 } else if cfg!(target_os = "android") { 16.0 } else { 28.0 };
+        let right = if tv { 48.0 } else if cfg!(target_os = "android") { inset } else { 28.0 };
         let width = (w - inset - right).max(240.0);
         let fit = if tv { Fit::Tv } else if width < 640.0 { Fit::Phone } else if width < 960.0 { Fit::Medium } else { Fit::Wide };
         Page { fit, inset, width, panel: (width * 0.37).clamp(340.0, 500.0) }
@@ -38,7 +38,7 @@ impl Page {
     /// How many tiles at least `least` wide fit across `w`, and their width.
     pub fn columns(self, w: f32, least: f32, gap: f32) -> (usize, f32) {
         let n = ((w + gap) / (least + gap)).floor().max(1.0);
-        (n as usize, ((w - (n - 1.0) * gap) / n - 0.5).floor())
+        (n as usize, (w - (n - 1.0) * gap) / n - 0.01)
     }
 }
 
@@ -55,7 +55,7 @@ pub(super) fn switch(s: &State, p: Page) -> El {
         return row().gap(7.0).items_center().children(tabs.into_iter().enumerate().map(|(i, (name, v))| {
             let sel = on(&v);
             el().key(format!("live-tab-{i}")).h(24.0).px(13.0).radius(12.0).center().fill(if sel { c(PAPER) } else { white(0.06) }).border(1.0, white(if sel { 0.0 } else { 0.2 }))
-                .cursor(Cursor::Pointer).child(label(name, 11.5, 600.0, if sel { Color::BLACK } else { c(INK) }))
+                .press_fill(if sel { Color::WHITE } else { white(0.24) }).cursor(Cursor::Pointer).child(label(name, 11.5, 600.0, if sel { Color::BLACK } else { c(INK) }))
                 .tv().on_press(move |s: &mut State, tx: &mut Tx| s.live_view(v.clone(), tx))
         }));
     }
@@ -64,7 +64,7 @@ pub(super) fn switch(s: &State, p: Page) -> El {
     if phone { bar = bar.w(p.width); }
     for (i, (name, v)) in tabs.into_iter().enumerate() {
         let sel = on(&v);
-        let mut tab = el().key(format!("live-tab-{i}")).h_full().px(15.0).radius(20.0).center().fill(if sel { c(PAPER) } else { white(0.0) }).hover_fill(if sel { c(PAPER) } else { white(0.08) })
+        let mut tab = el().key(format!("live-tab-{i}")).h_full().px(15.0).radius(20.0).center().fill(if sel { c(PAPER) } else { white(0.0) }).hover_fill(if sel { c(PAPER) } else { white(0.08) }).press_fill(if sel { c(PAPER) } else { white(0.16) })
             .cursor(Cursor::Pointer).child(label(name, 14.0, 600.0, if sel { Color::BLACK } else { white(0.72) }));
         if phone { tab = tab.grow(1.0); }
         bar = bar.child(tab.tv().on_press(move |s: &mut State, tx: &mut Tx| s.live_view(v.clone(), tx)));
@@ -76,7 +76,7 @@ pub(super) fn switch(s: &State, p: Page) -> El {
 pub(super) fn pick(key: String, name: &str, on: bool) -> El {
     let small = on_tv();
     el().key(key).h(if small { 24.0 } else { 38.0 }).px(if small { 12.0 } else { 15.0 }).radius(19.0).center().cursor(Cursor::Pointer)
-        .fill(if on { Color::WHITE } else { white(0.1) }).hover_fill(if on { Color::WHITE } else { white(0.18) })
+        .fill(if on { Color::WHITE } else { white(0.1) }).hover_fill(if on { Color::WHITE } else { white(0.18) }).press_fill(if on { white(0.82) } else { white(0.26) })
         .child(label(name, if small { 11.5 } else { 14.0 }, 600.0, if on { Color::BLACK } else { c(INK) }))
 }
 
@@ -93,7 +93,14 @@ pub(super) fn heading(title: &str, sub: Option<String>) -> El {
     r
 }
 
-pub(super) fn subheading(title: &str) -> El { label(title, 13.0, 500.0, white(0.6)).pt(8.0) }
+pub(super) fn subheading(title: &str) -> El { let tv = on_tv(); label(title, if tv { 11.0 } else { 13.0 }, 500.0, white(0.6)).pt(if tv { 4.0 } else { 8.0 }) }
+
+/// What opens the rest of a list, beside its heading.
+pub(super) fn see_all(key: String, n: usize) -> El {
+    let tv = on_tv();
+    el().key(format!("{key}-all")).h(if tv { 20.0 } else { 30.0 }).px(if tv { 6.0 } else { 8.0 }).radius(15.0).center().hover_fill(white(0.1)).press_fill(white(0.2)).cursor(Cursor::Pointer)
+        .child(label(format!("See all {n}"), if tv { 11.0 } else { 14.0 }, 400.0, c(DIM)))
+}
 
 /// A picture from core or a playlist, whole inside its box; empty until it arrives.
 pub(super) fn image(s: &State, src: Option<&str>, w: f32, h: f32) -> El {
@@ -128,42 +135,55 @@ pub(super) fn bar(f: f32, h: f32) -> El {
 pub(super) fn done_bar(now: i64, p: &(i64, i64, String)) -> f32 { (now - p.0) as f32 / (p.1 - p.0).max(1) as f32 }
 
 /// The card on the right of a wide page.
-pub(super) fn panel(p: Page) -> El { col().key("live-panel").w(p.panel).padding(24.0).gap(10.0).radius(18.0).fill(c(TILE_FILL).alpha(0.96)) }
+pub(super) fn panel(p: Page) -> El { let tv = p.tv(); col().key("live-panel").w(p.panel).padding(if tv { 16.0 } else { 24.0 }).gap(if tv { 7.0 } else { 10.0 }).radius(if tv { 14.0 } else { 18.0 }).fill(c(TILE_FILL).alpha(0.96)) }
 
 /// One thing to press in a panel or list: what plays, a line about it, and a note at the right.
 pub(super) struct Line { pub key: String, pub title: String, pub sub: String, pub note: Option<String>, pub first: bool, pub play: bool }
 
 pub(super) fn line(l: Line) -> El {
     let (ink, dim) = if l.first { (Color::BLACK, black(0.62)) } else { (c(INK), c(DIM)) };
-    let mut words = col().grow(1.0).shrink().gap(3.0).child(label(l.title, 15.0, 600.0, ink).truncate());
-    if !l.sub.is_empty() { words = words.child(label(l.sub, 13.0, 400.0, dim).wrap().max_lines(2)); }
-    let mut r = row().key(l.key).w_full().min_h(58.0).py(9.0).px(16.0).gap(14.0).radius(11.0).items_center()
-        .fill(if l.first { c(PAPER) } else { c(ROW_FILL) }).hover_fill(if l.first { Color::WHITE } else { c(0x303030) }).cursor(Cursor::Pointer);
-    if l.play { r = r.child(icon(&icons::PLAY, 16.0).color(ink)); }
+    // Smaller on a TV, as all its words are.
+    let tv = on_tv();
+    let mut words = col().grow(1.0).shrink().gap(if tv { 2.0 } else { 3.0 }).child(label(l.title, if tv { 13.0 } else { 15.0 }, 600.0, ink).wrap().max_lines(2));
+    if !l.sub.is_empty() { words = words.child(label(l.sub, if tv { 11.0 } else { 13.0 }, 400.0, dim).wrap().max_lines(2)); }
+    let mut r = row().key(l.key).w_full().min_h(if tv { 44.0 } else { 58.0 }).py(if tv { 6.0 } else { 9.0 }).px(if tv { 12.0 } else { 16.0 }).gap(if tv { 11.0 } else { 14.0 }).radius(if tv { 9.0 } else { 11.0 }).items_center()
+        .fill(if l.first { c(PAPER) } else { c(ROW_FILL) }).hover_fill(if l.first { Color::WHITE } else { c(0x303030) }).press_fill(if l.first { c(0xD9D6D1) } else { c(0x3A3A3A) }).cursor(Cursor::Pointer);
+    if l.play { r = r.child(icon(&icons::PLAY, if tv { 13.0 } else { 16.0 }).color(ink)); }
     r = r.child(words);
-    if let Some(n) = l.note { r = r.child(label(n, 13.0, 600.0, dim)); }
+    if let Some(n) = l.note { r = r.child(label(n, if tv { 11.0 } else { 13.0 }, 600.0, dim)); }
     r
 }
 
 /// A row with a switch at its end.
 pub(super) fn toggle_line(key: &str, title: String, sub: &str, on: bool) -> El {
-    row().key(key.to_string()).w_full().h(60.0).px(14.0).radius(12.0).items_center().fill(c(TILE_FILL)).hover_fill(c(0x222222)).cursor(Cursor::Pointer)
-        .child(col().grow(1.0).shrink().gap(3.0).child(label(title, 15.0, 600.0, c(INK)).truncate()).child(label(sub, 13.0, 400.0, c(DIM)).truncate()))
-        .child(el().w(48.0).h(28.0).radius(14.0).fill(if on { c(PAPER) } else { c(0x353535) })
-            .child(el().size(22.0, 22.0).radius(11.0).absolute(if on { 23.0 } else { 3.0 }, 3.0).fill(if on { c(0x141414) } else { c(0xA8A4A0) })))
+    let tv = on_tv();
+    // The knob is as tall as the switch less three points each side.
+    let (w, h) = if tv { (36.0, 21.0) } else { (48.0, 28.0) };
+    let knob = h - 6.0;
+    row().key(key.to_string()).w_full().h(if tv { 46.0 } else { 60.0 }).px(if tv { 12.0 } else { 16.0 }).gap(14.0).radius(if tv { 9.0 } else { 11.0 }).items_center().fill(c(ROW_FILL)).hover_fill(c(0x303030)).press_fill(c(0x3A3A3A)).cursor(Cursor::Pointer)
+        .child(col().grow(1.0).shrink().gap(if tv { 2.0 } else { 3.0 }).child(label(title, if tv { 13.0 } else { 15.0 }, 600.0, c(INK)).truncate()).child(label(sub, if tv { 11.0 } else { 13.0 }, 400.0, c(DIM)).truncate()))
+        .child(el().w(w).h(h).radius(h / 2.0).fill(if on { c(PAPER) } else { c(0x3E3E3E) })
+            .child(el().size(knob, knob).radius(knob / 2.0).absolute(if on { w - knob - 3.0 } else { 3.0 }, 3.0).fill(if on { c(0x141414) } else { c(0xA8A4A0) })))
 }
 
 /// A selectable tile's look: lifted, with a white ring, when chosen.
 pub(super) fn ring(e: El, on: bool) -> El {
-    if on { e.fill(c(ON_FILL)).border(2.0, c(PAPER)) } else { e.fill(c(TILE_FILL)).hover_fill(c(0x202020)) }
+    if on { e.fill(c(ON_FILL)).press_fill(c(0x363636)).border(2.0, c(PAPER)) } else { e.fill(c(TILE_FILL)).hover_fill(c(0x202020)).press_fill(c(0x2B2B2B)) }
 }
 
-pub(super) fn tick() -> El { el().size(20.0, 20.0).radius(10.0).center().fill(c(PAPER)).child(icon(&icons::CHECK, 14.0).color(Color::BLACK)) }
+pub(super) fn tick() -> El { let d = if on_tv() { 16.0 } else { 20.0 }; el().size(d, d).radius(d / 2.0).center().fill(c(PAPER)).child(icon(&icons::CHECK, d * 0.7).color(Color::BLACK)) }
 
 /// How far a card grows under the pointer or the remote, as the app's other cards do: further on a TV, where it's what
 /// says which one you're on. Its rows of cards run edge to edge, with room above and below, so neither the growth nor
 /// the ring is cut off.
 fn growth() -> f32 { if on_tv() { 1.06 } else { 1.03 } }
+
+/// On a TV, puts the remote on `key` once its page is up: a page that opens over the card it came from takes the card,
+/// and the remote's place with it.
+#[cfg(target_os = "android")]
+pub(super) fn land(tx: &mut Tx, key: String) { if on_tv() { tx.focus_when_shown(key, true); } }
+#[cfg(not(target_os = "android"))]
+pub(super) fn land(_: &mut Tx, _: String) {}
 
 fn lifted(e: El) -> El { if on_tv() { e.focus_ring(2.0, 3.0, Color::WHITE) } else { e } }
 
@@ -189,10 +209,11 @@ pub(super) fn follow(e: El, line: &str, me: &str, f: impl Fn(&mut State) + 'stat
 #[cfg(not(target_os = "android"))]
 pub(super) fn follow(e: El, _line: &str, _me: &str, _f: impl Fn(&mut State) + 'static) -> El { e }
 
-/// A round button over a picture.
-pub(super) fn back_button() -> El {
-    el().key("live-back").size(44.0, 44.0).radius(22.0).center().fill(black(0.5)).hover_fill(black(0.7)).cursor(Cursor::Pointer).help("Back")
-        .child(icon(&icons::BACK, 20.0).color(Color::WHITE)).tv().on_press(|s: &mut State, tx: &mut Tx| { s.live.back(); tx.instant(); })
+/// A round button, dark over a picture and lighter on the page.
+pub(super) fn back_button(over: bool) -> El {
+    let (fill, hover, press) = if over { (black(0.5), black(0.7), black(0.8)) } else { (white(0.1), white(0.18), white(0.26)) };
+    el().key("live-back").size(44.0, 44.0).radius(22.0).center().fill(fill).hover_fill(hover).press_fill(press).cursor(Cursor::Pointer).help("Back")
+        .child(icon(&icons::BACK, 20.0).color(Color::WHITE)).tv().on_press(|s: &mut State, tx: &mut Tx| s.live_back(tx))
 }
 
 pub(super) fn colour(hex: Option<&str>) -> Option<Color> { hex.and_then(|h| u32::from_str_radix(h, 16).ok()).map(c) }

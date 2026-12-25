@@ -18,7 +18,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 const MIN: i64 = 60_000;
 const DAY: i64 = 1440 * MIN;
 const ROW: f32 = 72.0;
-const TILE: f32 = 210.0;
+/// The guide's channel column, narrower on a phone so the programmes get most of the screen.
+fn tile(p: Page) -> f32 { if p.phone() { 142.0 } else if p.tv() { 190.0 } else { 210.0 } }
 const SCALE: f32 = 5.0; // points per minute
 const GRID: &str = "live-grid";
 
@@ -174,6 +175,8 @@ pub(crate) struct Guide {
     draft: Option<Draft>,
     order: Option<Vec<String>>,
     sheet: Option<Sheet>,
+    /// Where the remote was as each page and list over the tab opened, to put it back.
+    came: Vec<String>,
     banner: Option<Banner>,
     reminded: std::collections::HashSet<String>,
     /// Other copies of what's playing, tried when one won't open.
@@ -226,11 +229,6 @@ fn local(t: i64) -> i64 {
     {
         (t / MIN).rem_euclid(1440)
     }
-}
-
-fn time(t: i64) -> String {
-    let m = local(t);
-    format!("{:02}:{:02}", m / 60, m % 60)
 }
 
 fn day(n: i64) -> &'static str {
@@ -388,6 +386,9 @@ impl Guide {
         self.close_picker();
         while self.back() {}
     }
+
+    /// Remembers what the remote is on, before something opens over it.
+    fn leave(&mut self, tx: &Tx) { self.came.push(tx.focused_path().and_then(|p| p.rsplit('/').next()).unwrap_or("").to_string()); }
 
     fn open(&mut self, v: View) {
         if self.view == self.tab() { self.under = self.view.clone(); }
@@ -645,22 +646,12 @@ impl State {
     }
 }
 
-fn chip(title: &str) -> El {
-    el().h(36.0)
-        .radius(18.0)
-        .px(14.0)
-        .center()
-        .fill(white(0.10))
-        .hover_fill(white(0.19))
-        .cursor(Cursor::Pointer)
-        .child(label(title, 14.0, 600.0, Color::WHITE).truncate())
-}
-
 fn select_group(s: &mut State, i: usize, tx: &mut Tx) {
     let Some(group) = s.live.groups.get(i) else { return };
     s.live.group = group.clone();
     s.live.filter();
     s.live.close_picker();
+    land(tx, "guide-group".into());
     tx.scroll_to_y(GRID, 0.0);
     tx.instant();
 }
@@ -688,6 +679,7 @@ fn picker(g: &Guide, h: f32, width: f32) -> El {
                     .radius(8.0)
                     .justify_center()
                     .hover_fill(white(0.12))
+                    .press_fill(white(0.2))
                     .cursor(Cursor::Pointer)
                     .child(label(name, 14.0, 500.0, Color::WHITE).truncate())
                     .tv()
@@ -696,6 +688,7 @@ fn picker(g: &Guide, h: f32, width: f32) -> El {
                             select_group(s, i, tx);
                         } else {
                             s.live.close_picker();
+                            land(tx, "guide-day".into());
                             tx.scroll_to_x(GRID, px(i as i64 * DAY));
                         }
                     })
@@ -713,66 +706,69 @@ fn picker(g: &Guide, h: f32, width: f32) -> El {
                 .h((count as f32 * 38.0 + 16.0).min(h - 108.0))
                 .px(8.0)
                 .py(8.0)
-                .fill(c(0x29292B))
-                .border(1.0, white(0.18))
+                .fill(c(0x1F1F1F))
+                .border(1.0, white(0.16))
                 .radius(15.0)
                 .scroll(ScrollSpec::default())
                 .child(list),
         )
 }
 
-fn station_row(s: &State, i: usize, width: f32) -> El {
+fn station_row(s: &State, i: usize, width: f32, side: f32) -> El {
     let g = &s.live;
+    let small = side < 180.0;
     let Some(ch) = g.station(i) else { return el().h(ROW) };
     let schedule = ch.schedule.and_then(|id| g.data.schedules.get(id));
     let mut details = ch.name.clone();
     if let Some(list) = schedule {
         for (start, stop, title) in list.iter().filter(|p| p.1 > g.now).take(2) {
-            let when = if *start <= g.now { "Now".to_owned() } else { time(*start) };
-            details.push_str(&format!("\n{when}  {title}  ·  until {}", time(*stop)));
+            let when = if *start <= g.now { "Now".to_owned() } else { clock(*start) };
+            details.push_str(&format!("\n{when}: {title}, until {}", clock(*stop)));
         }
     }
     let mut station = row()
-        .w(TILE - 40.0)
+        .w(side - if small { 34.0 } else { 40.0 })
         .h(ROW - 6.0)
         .items_center()
-        .gap(8.0)
+        .gap(if small { 6.0 } else { 8.0 })
         .pl(10.0)
         .cursor(Cursor::Pointer)
         .help(details)
         .tv().on_press(move |s: &mut State| s.tune(i));
     if let Some(img) = ch.logo.as_ref().and_then(|url| s.images.get(&s.handle, url)) {
-        station = station.child(el().size(38.0, 38.0).pixels_fit(img.pixels(), SurfaceFit::Fit));
+        let logo = if small { 28.0 } else { 38.0 };
+        station = station.child(el().size(logo, logo).pixels_fit(img.pixels(), SurfaceFit::Fit));
     }
     let station = station.child(
-        label(&ch.name, 13.0, 600.0, Color::WHITE)
+        label(&ch.name, if small { 11.5 } else { 13.0 }, 600.0, c(INK))
             .wrap()
-            .max_lines(2)
+            .max_lines(if small { 3 } else { 2 })
             .grow(1.0)
             .shrink(),
     );
     let star = el()
-        .size(34.0, ROW - 6.0)
+        .size(if small { 28.0 } else { 34.0 }, ROW - 6.0)
         .center()
         .cursor(Cursor::Pointer)
         .help("Toggle favourite")
         .child(label(
             if ch.favourite { "★" } else { "☆" },
-            19.0,
+            if small { 17.0 } else { 19.0 },
             500.0,
             white(if ch.favourite { 1.0 } else { 0.55 }),
         ))
         .tv().on_press(move |s: &mut State| s.favourite(i));
     let tile = row()
-        .size(TILE - 6.0, ROW - 6.0)
-        .radius(11.0)
-        .fill(white(0.09))
-        .hover_fill(white(0.16))
+        .size(side - 6.0, ROW - 6.0)
+        .radius(10.0)
+        .fill(c(TILE_FILL))
+        .hover_fill(c(0x222222))
+        .press_fill(c(0x2C2C2C))
         .child(station)
         .child(star);
     let left = g.left();
-    let end = left + millis(width - TILE);
-    let mut line = el().size(width - TILE, ROW).clip_rounded(0.0);
+    let end = left + millis(width - side);
+    let mut line = el().size(width - side, ROW).clip_rounded(0.0);
     let mut filled = false;
     if let Some(list) = schedule {
         for (start, stop, title) in list {
@@ -790,29 +786,29 @@ fn station_row(s: &State, i: usize, width: f32) -> El {
             filled = true;
             let current = *start <= g.now && *stop > g.now;
             let info = if current {
-                format!("{}m left", (stop - g.now + MIN - 1) / MIN)
+                format!("{} left", length(stop - g.now))
             } else {
-                format!("{} – {}", time(*start), time(*stop))
+                between(*start, *stop)
             };
             let mut block = col()
                 .absolute(x, 0.0)
                 .size((w - 5.0).max(1.0), ROW - 6.0)
                 .radius(10.0)
-                .fill(white(if current { 0.17 } else { 0.075 }))
-                .help(&format!("{title} · {info}"));
-            if w > 26.0 {
+                .fill(c(if current { 0x2C2C2C } else { 0x181818 }))
+                .help(&format!("{title}, {info}"));
+            if w > 60.0 {
                 block = block
                     .px(10.0)
                     .justify_center()
                     .gap(4.0)
-                    .child(label(title, 14.0, 600.0, Color::WHITE).truncate())
-                    .child(label(info, 12.0, 400.0, white(0.68)).truncate());
+                    .child(label(title, 14.0, 600.0, c(INK)).truncate())
+                    .child(label(info, 12.0, 400.0, c(DIM)).truncate());
             }
             if current {
                 block = block
                     .cursor(Cursor::Pointer)
-                    .hover_fill(white(0.26))
-                    .border(1.0, white(0.33))
+                    .hover_fill(c(0x363636))
+                    .press_fill(c(0x404040))
                     .tv().on_press(move |s: &mut State| s.tune(i));
             }
             line = line.child(block);
@@ -822,23 +818,22 @@ fn station_row(s: &State, i: usize, width: f32) -> El {
         let status = if g.data.guide_loading || left < g.data.from || end > g.data.until {
             "Loading guide…"
         } else {
-            "No guide data"
+            "No guide for this channel"
         };
         line = line.child(
             row()
                 .w_full()
                 .h(ROW - 6.0)
                 .radius(10.0)
-                .fill(white(0.045))
-                .hover_fill(white(0.12))
+                .fill(c(0x121212))
+                .hover_fill(c(0x1C1C1C))
+                .press_fill(c(0x262626))
                 .items_center()
-                .px(14.0)
-                .gap(12.0)
+                .px(12.0)
                 .cursor(Cursor::Pointer)
                 .help("Watch live")
                 .tv().on_press(move |s: &mut State| s.tune(i))
-                .child(label(&ch.name, 14.0, 500.0, white(0.85)).truncate().shrink())
-                .child(label(status, 12.0, 400.0, white(0.5))),
+                .child(label(status, 13.0, 400.0, c(DIM)).truncate().shrink()),
         );
     }
     row().h(ROW).pl(g.x.max(0.0)).gap(6.0).child(tile).child(line)
@@ -847,37 +842,28 @@ fn station_row(s: &State, i: usize, width: f32) -> El {
 fn guide_page(s: &State, w: f32, h: f32) -> El {
     let g = &s.live;
     let p = Page::of(w);
-    let width = (w - page_start() - 44.0).max(300.0);
+    let (width, side) = (p.width, tile(p));
     // A phone's switch takes a line of its own, above the guide's own controls.
-    let above = if p.phone() { 54.0 } else { 0.0 };
+    let above = if p.phone() { 56.0 } else { 0.0 };
     let height = (h - super::header() - 26.0 - above).max(230.0);
-    let span = millis(width - TILE);
+    let span = millis(width - side);
     let left = g.left();
     let mut controls = row()
         .w_full()
-        .h(42.0)
-        .gap(8.0)
+        .h(if p.tv() { 28.0 } else { 42.0 })
+        .gap(if p.phone() { 8.0 } else { 14.0 })
         .items_center()
         .children((!p.phone()).then(|| switch(s, p)))
         .child(
-            chip(&format!("{}  ▾", g.group.title()))
+            pick("guide-group".into(), &format!("{}  ▾", g.group.title()), false)
                 .max_w(218.0)
                 .tv()
-                .on_press(|s: &mut State| s.live.picker = Some(Picker::Group)),
+                .on_press(|s: &mut State, tx: &mut Tx| { s.live.picker = Some(Picker::Group); land(tx, "choice-true-0".into()); }),
         )
-        .child(
-            label(
-                format!("{} channels", g.rows.len()),
-                13.0,
-                500.0,
-                white(0.65),
-            )
-            .shrink()
-            .truncate(),
-        )
+        .children((!p.phone() && !g.rows.is_empty()).then(|| label(plural(g.rows.len(), "channel"), if p.tv() { 11.5 } else { 14.0 }, 400.0, c(DIM)).shrink().truncate()))
         .child(el().grow(1.0));
     for (name, delta) in [("‹", -span), ("Now", 0), ("›", span)] {
-        controls = controls.child(chip(name).tv().on_press(move |s: &mut State, tx: &mut Tx| {
+        controls = controls.child(pick(format!("guide-{delta}"), name, false).tv().on_press(move |s: &mut State, tx: &mut Tx| {
             let x = if delta == 0 {
                 px((now() - s.live.origin).div_euclid(30 * MIN) * 30 * MIN)
             } else {
@@ -886,12 +872,15 @@ fn guide_page(s: &State, w: f32, h: f32) -> El {
             tx.scroll_to_x(GRID, x.max(0.0));
         }));
     }
-    let mut ruler = el().size(width - TILE, 46.0).clip_rounded(0.0);
+    let at = px(g.now - left);
+    let mut ruler = el().size(width - side, 46.0).clip_rounded(0.0);
     let first = left - left.rem_euclid(30 * MIN);
     for n in 0..=(span / (30 * MIN) + 1) {
         let t = first + n * 30 * MIN;
-        ruler = ruler.child(label(time(t), 13.0, 500.0, white(0.74)).absolute(px(t - left), 14.0));
+        if (px(t - left) + 30.0 - at).abs() > 52.0 { ruler = ruler.child(label(clock(t), 13.0, 500.0, c(DIM)).absolute(px(t - left), 15.0)); }
     }
+    let now_on = at >= 0.0 && at < width - side && !g.rows.is_empty();
+    if now_on { ruler = ruler.child(now_pill(g.now).absolute((at - 25.0).max(0.0), 13.0)); }
     let days = (left - g.now.div_euclid(MIN) * MIN + local(g.now) * MIN)
         .div_euclid(DAY)
         .max(0);
@@ -899,31 +888,34 @@ fn guide_page(s: &State, w: f32, h: f32) -> El {
         .h(46.0)
         .items_center()
         .child(
-            el().w(TILE).child(
-                chip(&format!("{}  ▾", day(days)))
+            row().w(side).child(
+                pick("guide-day".into(), &format!("{}  ▾", day(days)), false)
                     .tv()
-                    .on_press(|s: &mut State| s.live.picker = Some(Picker::Day)),
+                    .on_press(|s: &mut State, tx: &mut Tx| { s.live.picker = Some(Picker::Day); land(tx, "choice-false-0".into()); }),
             ),
         )
         .child(ruler);
     let mut root = col()
-        .absolute(page_start() + 22.0, super::header() + 8.0 + above)
+        .absolute(p.inset, super::header() + if p.tv() { 0.0 } else { 8.0 } + above)
         .size(width, height)
+        // Under the rows, so it shows between them and never runs through a title.
+        .children(now_on.then(|| el().pin(Some(side + at - 0.75), Some(if p.tv() { 70.0 } else { 84.0 }), None, Some(0.0)).w(1.5).fill(c(0xD0393F))))
         .child(controls)
         .child(header);
-    if let Some(e) = g.error {
-        root = root.child(label(e, 13.0, 500.0, white(0.8)).h(24.0));
-    }
+    let trouble = g.error.filter(|_| !g.rows.is_empty());
+    if let Some(e) = trouble { root = root.child(label(e, 13.0, 500.0, white(0.8)).h(24.0)); }
     if g.rows.is_empty() {
-        root = root.child(message(if g.pending {
+        root = root.child(message(if g.error.is_some() {
+            "Couldn’t load channels. Retrying…"
+        } else if !g.loaded {
             "Loading channels…"
         } else if matches!(g.group, Group::Favourites | Group::MyTv) {
             "Star a channel to add it here."
         } else if g.group == Group::Sports {
             "No sports channels in the guide right now."
         } else {
-            "No channels yet. Checking for updates…"
-        }));
+            "No channels yet. Check your playlists in Settings."
+        }).h(360.0));
     } else {
         let rows = col()
             .key("guide-rows")
@@ -935,14 +927,14 @@ fn guide_page(s: &State, w: f32, h: f32) -> El {
                 |s: &State, i| {
                     Cow::Owned(s.live.station(i).map(|c| c.key.clone()).unwrap_or_default())
                 },
-                move |s: &State, i| station_row(s, i, width),
+                move |s: &State, i| station_row(s, i, width, side),
             )
             .virtual_rows_version(g.version);
         root = root.child(
             col()
                 .key(GRID)
                 .w_full()
-                .h(height - 88.0 - if g.error.is_some() { 24.0 } else { 0.0 })
+                .h(height - if p.tv() { 74.0 } else { 88.0 } - if trouble.is_some() { 24.0 } else { 0.0 })
                 .scroll_xy()
                 .on_scroll_offset_state(|s: &mut State, pos, tx| {
                     if s.live.x == pos.offset[0] {
@@ -954,14 +946,6 @@ fn guide_page(s: &State, w: f32, h: f32) -> El {
                 })
                 .child(rows),
         );
-        let x = px(g.now - left);
-        if x >= 0.0 && x < width - TILE {
-            root = root.child(
-                el().pin(Some(TILE + x), Some(84.0), None, Some(0.0))
-                    .w(2.0)
-                    .fill(white(0.78)),
-            );
-        }
     }
     if g.picker.is_some() {
         root = root.child(picker(g, height, width));
@@ -989,48 +973,54 @@ pub(super) fn page(s: &State, w: f32, h: f32) -> El {
 
 fn search_page(s: &State, w: f32) -> El {
     let g = &s.live;
-    let inset = page_start() + 16.0;
+    let p = Page::of(w);
+    let inset = p.inset;
     let mut page = col()
         .key("page")
         .w_full()
         .h_full()
         .scroll(ScrollSpec::default())
         .pt(super::header() + 8.0)
-        .pb(48.0)
-        .gap(12.0)
-        .child(
-            section_title("Channels").pl(inset),
-        );
+        .pb(48.0 + foot())
+        .gap(if p.tv() { 11.0 } else { 12.0 })
+        .child(heading("Channels", None).pl(inset));
     if g.search_rows.is_empty() {
         return page.child(
             label(
                 if g.loaded {
                     "No channels or programmes match."
+                } else if g.error.is_some() {
+                    "Couldn’t load channels. Retrying…"
                 } else {
                     "Loading channels…"
                 },
-                14.0,
+                15.0,
                 400.0,
                 c(DIM),
             )
             .pl(inset),
         );
     }
-    let columns = ((w - inset - 16.0) / 240.0).floor().max(1.0) as usize;
+    let gap = if p.tv() { 11.0 } else { 12.0 };
+    let (columns, each) = p.columns(p.width, 230.0, gap);
     for chunk in g.search_rows.chunks(columns) {
-        let mut line = row().gap(10.0).pl(inset);
+        let mut line = row().gap(gap).pl(inset);
         for &ci in chunk {
-            line = line.child(channel_tile(s, ci, ci));
+            line = line.child(channel_tile(s, ci, each));
         }
         page = page.child(line);
     }
     page
 }
 
+/// The time now, on the guide's ruler and My TV's.
+pub(super) fn now_pill(t: i64) -> El { el().w(50.0).h(21.0).radius(11.0).center().fill(c(0xD0393F)).child(label(clock_parts(t).0, 12.0, 700.0, Color::WHITE)) }
+
+/// A channel's logo; a plain screen in its place where it has none.
 fn logo(s: &State, ch: &Channel, size: f32) -> El {
     match ch.logo.as_ref().and_then(|url| s.images.get(&s.handle, url)) {
         Some(img) => el().size(size, size).pixels_fit(img.pixels(), SurfaceFit::Fit),
-        None => el().size(size, size),
+        None => el().size(size, size).center().child(icon(&icons::LIVE, size * 0.5).color(white(0.35))),
     }
 }
 
@@ -1046,25 +1036,16 @@ fn watch(s: &mut State, ci: usize) {
     }
 }
 
-fn progress(g: &Guide, p: &(i64, i64, String), w: f32) -> El {
-    let f = ((g.now - p.0) as f32 / (p.1 - p.0).max(1) as f32).clamp(0.0, 1.0);
-    el().w(w).h(3.0).radius(1.5).fill(white(0.2)).child(el().h_full().w(w * f).radius(1.5).fill(Color::WHITE))
-}
-
 /// A saved channel: its logo, name and what's on, as the Compose app's My TV tiles.
-fn channel_tile(s: &State, ci: usize, n: usize) -> El {
-    const W: f32 = 230.0;
+fn channel_tile(s: &State, ci: usize, w: f32) -> El {
     let g = &s.live;
     let ch = &g.data.channels[ci];
     let now = g.on_now(ci);
     let mut info = col().gap(3.0).grow(1.0).shrink()
-        .child(label(ch.name.clone(), 14.0, 700.0, Color::WHITE).truncate())
-        .child(label(now.map(|p| p.2.clone()).unwrap_or_else(|| "Watch channel".into()), 12.0, 500.0, white(0.72)).truncate());
-    if let Some(p) = now {
-        info = info.child(progress(g, p, W - 90.0));
-    }
-    row().key(format!("mytv-{n}")).w(W).h(76.0).px(12.0).gap(10.0).radius(12.0).items_center().fill(white(0.09))
-        .hover_fill(white(0.17)).cursor(Cursor::Pointer)
+        .child(label(ch.name.clone(), 14.0, 600.0, c(INK)).truncate())
+        .child(label(now.map(|p| p.2.clone()).unwrap_or_else(|| "Watch live".into()), 12.0, 400.0, c(DIM)).truncate());
+    if let Some(p) = now { info = info.child(el().w_full().pt(3.0).child(bar(done_bar(g.now, p), 3.0))); }
+    grow(ring(row().key(format!("mytv-{ci}")).w(w).h(76.0).px(14.0).gap(12.0).radius(12.0).items_center(), false)).cursor(Cursor::Pointer)
         .child(logo(s, ch, 44.0)).child(info)
         .tv().on_press(move |s: &mut State| watch(s, ci))
 }
@@ -1110,10 +1091,32 @@ impl State {
         let g = &mut self.live;
         g.sheet = None;
         g.close_picker();
-        if matches!(v, View::Sport | View::Tv | View::Guide) { g.view = v; } else { g.open(v); }
+        if matches!(v, View::Sport | View::Tv | View::Guide) { g.came.clear(); g.view = v; } else { g.leave(tx); g.open(v); }
+        land(tx, match &g.view {
+            View::Sport => "live-tab-0".into(), View::Tv => "live-tab-1".into(), View::Guide => "live-tab-2".into(),
+            View::Game(id) => g.event(id).map_or("live-back", sport::landing).into(),
+            View::Choose => format!("pick-sport-{}", g.sport.sports.first().map(|i| i.key.as_str()).unwrap_or("")),
+            View::Channels => "kind-all".into(), View::Picker => "pick-kind-Main channels".into(),
+        });
         if g.view != View::Guide && g.x != 0.0 { g.x = 0.0; tx.scroll_to_x(GRID, 0.0); }
         tx.scroll_to_y("page", 0.0);
         self.poll_live(tx);
+    }
+
+    /// One step back inside Live TV, with a remote back where it was; false on a tab.
+    pub(crate) fn live_back(&mut self, tx: &mut Tx) -> bool {
+        if !self.live.back() { return false; }
+        if let Some(key) = self.live.came.pop() { land(tx, key); }
+        tx.instant();
+        true
+    }
+
+    /// A list of copies or stations over the page.
+    pub(super) fn open_sheet(&mut self, title: String, rows: Vec<(String, String, Vec<String>)>, tx: &mut Tx) {
+        self.live.leave(tx);
+        self.live.sheet = Some(Sheet { title, rows });
+        land(tx, "sheet-row-0".into());
+        tx.instant();
     }
 
     /// The sport and TV pages' own data, while they show.
@@ -1165,7 +1168,7 @@ impl State {
         let known: Vec<String> = if self.live.data.channels.is_empty() { keys.to_vec() } else { keys.iter().filter(|k| self.live.find(k).is_some()).cloned().collect() };
         let Some((first, rest)) = known.split_first() else { return };
         self.live.spare = rest.iter().take(5).cloned().collect();
-        self.live.sheet = None;
+        if self.live.sheet.take().is_some() { self.live.came.pop(); }
         self.open_stream(title, &first.clone());
     }
 
@@ -1268,7 +1271,7 @@ pub(super) fn banner(s: &State, w: f32) -> Option<El> {
         r = r.child(pick("banner-watch".into(), "Watch", true).tv().on_press(move |s: &mut State| { s.live.banner = None; s.watch_keys(&title, &keys); }));
     }
     r = r.child(el().key("banner-close").size(36.0, 36.0).radius(18.0).center().hover_fill(white(0.14)).cursor(Cursor::Pointer).help("Dismiss")
-        .child(icon(&icons::CLOSE, 16.0).color(white(0.8))).tv().on_press(|s: &mut State| s.live.banner = None));
+        .child(icon(&icons::CLOSE, 16.0).color(white(0.8))).press_fill(white(0.24)).tv().on_press(|s: &mut State| s.live.banner = None));
     Some(el().key("live-banner-at").pin(Some(((w - wide) / 2.0).max(16.0)), Some(18.0), None, None).child(r))
 }
 
@@ -1283,13 +1286,12 @@ pub(super) fn sheet(s: &State, w: f32, h: f32) -> Option<El> {
             let Some((name, note, keys)) = s.live.sheet.as_ref().and_then(|x| x.rows.get(i)) else { return el().h(62.0) };
             let (title, keys) = (s.live.sheet.as_ref().map(|x| x.title.clone()).unwrap_or_default(), keys.clone());
             let row = line(Line { key: format!("sheet-row-{i}"), title: name.clone(), sub: note.clone(), note: None, first: false, play: true }).h(56.0);
-            let row = if i == 0 { row.tv_first() } else { row.tv() };
-            el().w_full().h(62.0).child(row.on_press(move |s: &mut State| s.watch_keys(&title, &keys)))
+            el().w_full().h(62.0).child(row.tv().on_press(move |s: &mut State| s.watch_keys(&title, &keys)))
         });
     let body = col().key("live-sheet").w(wide).padding(20.0).gap(14.0).radius(20.0).fill(c(0x1B1B1B)).border(1.0, white(0.14))
         .child(row().items_center().gap(12.0).child(label(sheet.title.clone(), 18.0, 700.0, c(INK)).truncate().grow(1.0).shrink())
-            .child(pick("sheet-close".into(), "Close", false).tv().on_press(|s: &mut State| s.live.sheet = None)))
+            .child(pick("sheet-close".into(), "Close", false).tv().on_press(|s: &mut State, tx: &mut Tx| { s.live_back(tx); })))
         .child(col().key("sheet-list").w_full().h((count as f32 * 62.0).min(h - 190.0)).scroll(ScrollSpec::default()).child(list));
     Some(el().key("live-sheet-shade").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(black(0.6)).center()
-        .on_press(|s: &mut State| s.live.sheet = None).child(body.on_press(|_: &mut State| {}).tv_scope()))
+        .on_press(|s: &mut State, tx: &mut Tx| { s.live_back(tx); }).child(body.on_press(|_: &mut State| {}).tv_scope()))
 }

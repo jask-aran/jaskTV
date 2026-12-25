@@ -142,6 +142,11 @@ pub(super) fn clock_parts(t: i64) -> (String, &'static str) {
     let h = m / 60;
     (format!("{}:{:02}", if h % 12 == 0 { 12 } else { h % 12 }, m % 60), if h < 12 { "am" } else { "pm" })
 }
+/// "11:00 to 11:30 am", "11:30 am to 12:30 pm"
+pub(super) fn between(a: i64, b: i64) -> String {
+    let (from, to) = (clock_parts(a), clock_parts(b));
+    if from.1 == to.1 { format!("{} to {} {}", from.0, to.0, to.1) } else { format!("{} {} to {} {}", from.0, from.1, to.0, to.1) }
+}
 /// "1 h 40 min"
 pub(super) fn length(ms: i64) -> String {
     let m = (ms.max(0) + MIN - 1) / MIN;
