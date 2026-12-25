@@ -554,6 +554,14 @@ fn side_feed(name: &str) -> bool {
     re!(r"(?i)ON[ -]?B+OARD|\bBONUS\b|PIT ?LANE|DRIVER (TRACKER|CAM)|\bTRACKER\b|\bTRACKING\b|\bTIMING\b|DATA CHANNEL|-DATA\b|\bF1 CAR\b|\bCAR CAM|\bON ?CAM\b|HELICOPTER|\bAMBIENT\b|360 ?CAM").is_match(name) || driver_feed(name).is_some()
 }
 
+/// "F1 Pit Lane Channel" → "Pit lane".
+fn feed_name(name: &str) -> String {
+    let name = re!(r"^[^:|]*[:|]\s*").replace(name, "");
+    let name = re!(r"(?i)^\s*(F1|MOTOGP|INDYCAR|NASCAR)\s+|\s+(CHANNEL|FEED|CAM)\s*$").replace_all(&name, "").trim().to_lowercase();
+    let mut c = name.chars();
+    c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
+}
+
 /// The slot family's own name ("US| ESPN+ PPV" → "ESPN+"), or "Event stream" when it's filed under another sport.
 fn slot_family(category: &str, sport: &str) -> String {
     const FAMILIES: [(&str, &[&str]); 11] = [("SOCCER", &["epl", "ucl", "aleague"]), ("FOOTBALL", &["epl", "ucl", "aleague", "nfl", "ncaaf"]), ("CRICKET", &["cricket"]), ("NBA", &["nba", "ncaab"]),
@@ -563,7 +571,7 @@ fn slot_family(category: &str, sport: &str) -> String {
     let raw = re!(r"(?i)\s+(PPV|VIP|RAW|HD|UHD|4K|8K|60FPS|EVENTS?)\b.*$").replace(&format!(" {}", raw.trim()), "").trim().to_string();
     let words: Vec<String> = raw.to_uppercase().split(|c: char| !c.is_ascii_alphanumeric()).map(str::to_string).collect();
     if raw.is_empty() || FAMILIES.iter().any(|(w, sports)| !sports.contains(&sport) && words.iter().any(|x| x == w)) { return "Event stream".into(); }
-    raw.split(' ').map(|w| if w.len() <= 4 || !w.chars().all(char::is_alphabetic) { w.to_string() } else { channels::display(&w.to_uppercase()) }).collect::<Vec<_>>().join(" ")
+    channels::display(&raw)
 }
 
 /// Channel keys a schedule's broadcaster may be carried as. A streaming service ("ESPN+") never names a channel.
@@ -706,7 +714,7 @@ pub(super) fn sports(core: &Core) -> Value {
             for s in stations.iter().filter(|s| s.class().kind != Kind::Loop && side_feed(&s.name) && sp.words.iter().any(|w| mentions(s.folded(), w))) {
                 match driver_feed(&s.name) {
                     Some(d) => { drivers.entry(d).or_insert(&s.key); }
-                    None => { let name = re!(r"^[^:|]*[:|]\s*").replace(&s.class().name, "").to_string(); if !feeds.iter().any(|(n, _)| n == &name) { feeds.push((name, &s.key)); } }
+                    None => { let name = feed_name(&s.class().name); if !feeds.iter().any(|(n, _)| n == &name) { feeds.push((name, &s.key)); } }
                 }
             }
             if !drivers.is_empty() || !feeds.is_empty() { extras.insert(key.to_string(), json!({ "drivers": drivers.into_iter().collect::<Vec<_>>(), "feeds": feeds.into_iter().take(12).collect::<Vec<_>>() })); }

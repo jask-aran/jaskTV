@@ -100,7 +100,7 @@ pub fn key(name: &str) -> String {
 const ACRONYMS: [&str; 45] = ["ESPN", "ESPN2", "ESPNU", "CNBC", "MSNBC", "HGTV", "WWE", "NBA", "NFL", "NHL", "MLB", "UFC", "PBS", "QVC", "HSN", "AMC",
     "TLC", "BET", "CMT", "TCM", "FXX", "TBS", "TNT", "HBO", "MTV", "VH1", "CNN", "ABC", "NBC", "CBS", "BBC", "ITV", "SBS", "NHK", "RTE", "TVNZ",
     "PTC", "ETV", "NDTV", "WION", "BLAZE", "DAZN", "NASCAR", "TSN", "UKTV"];
-const SHORT_WORDS: [&str; 44] = ["THE", "AND", "OF", "FOR", "ONE", "TWO", "NEW", "OLD", "FOX", "SKY", "BAY", "LAS", "LOS", "SAN", "ART", "KID", "GO", "MY",
+const SHORT_WORDS: [&str; 46] = ["PIT", "JR", "THE", "AND", "OF", "FOR", "ONE", "TWO", "NEW", "OLD", "FOX", "SKY", "BAY", "LAS", "LOS", "SAN", "ART", "KID", "GO", "MY",
     "BIG", "TOP", "HIT", "POP", "GEO", "AAJ", "HUM", "WAR", "CAR", "DOG", "PET", "LAW", "AIR", "SEA", "SUN", "BOX", "ON", "IN", "IT", "TO", "AT", "NOW", "MAX", "RED", "SCI", "FI"];
 
 fn capital(word: &str) -> String {
@@ -119,6 +119,10 @@ pub fn display(name: &str) -> String {
         if !shouting { return word.to_string(); }
         if SHORT_WORDS.contains(&bare) { return capital(word); }
         let call = bare.len() >= 3 && bare.len() <= 4 && matches!(bare.as_bytes()[0], b'K' | b'W') && bare.bytes().all(|b| b.is_ascii_uppercase());
+        // "FILM4" is a word with a number; "ITV2" and "BBC1" are initials with one.
+        let letters = bare.trim_end_matches(|c: char| c.is_ascii_digit());
+        if letters.len() >= 4 && letters.len() < bare.len() && letters.bytes().all(|b| b.is_ascii_uppercase()) && !ACRONYMS.contains(&bare) && !ACRONYMS.contains(&letters) { return capital(word); }
+        if let Some((a, b)) = bare.split_once('&').filter(|(a, b)| a.len() + b.len() > 4) { return format!("{}&{}", capital(a), capital(b)); }
         if bare.chars().count() <= 3 || ACRONYMS.contains(&bare) || call || bare.contains(['-', '+', '&']) || bare.chars().any(|c| c.is_ascii_digit()) { word.to_string() }
         else { capital(word) }
     }).collect::<Vec<_>>().join(" ")

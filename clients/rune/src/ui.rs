@@ -37,25 +37,7 @@ impl Tv for El {
         let me = me.to_string();
         self.on_focus_change(move |s: &mut State, on: bool, tx: &mut Tx| {
             follow(s, on, tx);
-            let Some(l) = &line else { return };
-            if !on {
-                // Where focus went: another card in a row keeps this row as the one just left; anything else
-                // (the tabs, a button) forgets it, so coming back down lands on the remembered card.
-                let into_row = tx.focused_path().is_none_or(|p| p.split('/').any(|k| k.starts_with("line-")));
-                s.row_left = if into_row { Some(l.clone()) } else { None };
-                return;
-            }
-            let came_from_elsewhere = s.row_left.as_deref() != Some(l.as_str());
-            s.row_left = Some(l.clone());
-            if came_from_elsewhere {
-                if let Some(remembered) = s.row_focus.get(l).filter(|k| **k != me).cloned() {
-                    tx.focus_in(l.clone(), remembered, true);
-                    tx.scroll_key_to(l.clone(), header() + 2.0);
-                    return;
-                }
-            }
-            s.row_focus.insert(l.clone(), me.clone());
-            tx.scroll_key_to(l.clone(), header() + 2.0);
+            if let Some(l) = &line { line_focus(s, on, tx, l, &me, header() + 2.0); }
         })
     }
     #[cfg(not(target_os = "android"))]
@@ -74,6 +56,30 @@ impl Tv for El {
     fn tv_scope(self) -> El { self }
 }
 
+/// A row of cards keeps its place under the remote: `line` is the row, `me` the card, `at` where the row comes to rest
+/// in the page around it (see `tv_follow`).
+#[cfg(target_os = "android")]
+fn line_focus(s: &mut State, on: bool, tx: &mut Tx, line: &str, me: &str, at: f32) {
+    if !on {
+        // Where focus went: another card in a row keeps this row as the one just left; anything else
+        // (the tabs, a button) forgets it, so coming back down lands on the remembered card.
+        let into_row = tx.focused_path().is_none_or(|p| p.split('/').any(|k| k.starts_with("line-")));
+        s.row_left = if into_row { Some(line.to_string()) } else { None };
+        return;
+    }
+    let came_from_elsewhere = s.row_left.as_deref() != Some(line);
+    s.row_left = Some(line.to_string());
+    if came_from_elsewhere {
+        if let Some(remembered) = s.row_focus.get(line).filter(|k| *k != me).cloned() {
+            tx.focus_in(line.to_string(), remembered, true);
+            tx.scroll_key_to(line.to_string(), at);
+            return;
+        }
+    }
+    s.row_focus.insert(line.to_string(), me.to_string());
+    tx.scroll_key_to(line.to_string(), at);
+}
+
 pub(crate) const CANVAS: u32 = 0x0B0B0C;
 const INK: u32 = 0xF4F1ED;
 const DIM: u32 = 0xA9A49F;
@@ -87,7 +93,6 @@ struct Chrome { start: f32, header: f32, foot: f32, compact: bool, tv: bool }
 thread_local! { static CHROME: std::cell::Cell<Chrome> = const { std::cell::Cell::new(Chrome { start: GAP + SIDEBAR_W, header: 40.0, foot: 0.0, compact: false, tv: false }) }; }
 pub(crate) fn page_start() -> f32 { CHROME.with(|c| c.get().start) }
 fn header() -> f32 { CHROME.with(|c| c.get().header) }
-#[cfg(target_os = "android")]
 fn foot() -> f32 { CHROME.with(|c| c.get().foot) }
 #[cfg(target_os = "android")]
 fn compact() -> bool { CHROME.with(|c| c.get().compact) }
@@ -210,7 +215,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     #[cfg(target_os = "android")]
     crate::android::set_playing(s.play.is_some());
     if let Some(p) = &s.play {
-        let root = player(s, p, w, h);
+        let root = player(s, p, w, h).children(live::banner(s, w));
         #[cfg(engine)]
         if s.devices.open {
             return root.child(crate::devices::sheet(s, h, w));
@@ -287,14 +292,12 @@ fn browse(s: &State, w: f32, h: f32) -> El {
                 home_page(s, if s.dest == Dest::Shows { 1 } else { 0 }, w, h)
             }
             Dest::Library => library_page(s, w),
-            Dest::Live | Dest::Sports => live::page(s, w, h),
+            Dest::Live => live::page(s, w, h),
             Dest::Settings => settings_page(s, w),
         }
     };
     let content = if s.dest.is_live_page() && s.open.is_empty() {
-        page // Live and Sports own both scroll axes and keep their toolbar outside the viewport;
-             // wrapping Sports in the page scroll too double-scrolled the guide (and duplicated
-             // the "page" key its own pages carry).
+        page // Live TV's pages scroll themselves: the guide on both axes, with its toolbar outside the viewport.
     } else {
         col()
             .key("page")
@@ -319,7 +322,7 @@ fn browse(s: &State, w: f32, h: f32) -> El {
     let route = if let Some(open) = s.open.last() {
         format!("title-{}", open.card.key)
     } else if s.dest.is_live_page() {
-        format!("{:?}-{}", s.dest, if !s.searched.is_empty() { "search" } else if s.live.in_guide { "guide" } else { "home" })
+        format!("live-{}", if !s.searched.is_empty() { "search".to_string() } else { s.live.route() })
     } else if s.results.is_some() || !s.searched.is_empty() {
         "search".to_string()
     } else {
@@ -393,6 +396,8 @@ fn browse(s: &State, w: f32, h: f32) -> El {
     if let Some(e) = &s.pin_entry {
         root = root.child(pin_pad(e, w));
     }
+    if s.dest.is_live_page() { root = root.children(live::sheet(s, w, h)); }
+    root = root.children(live::banner(s, w));
     #[cfg(engine)]
     if s.devices.open {
         return root.child(crate::devices::sheet(s, h, w));
@@ -796,7 +801,7 @@ fn sidebar(s: &State, h: f32) -> El {
         let selected = d == s.dest && s.searched.is_empty() && s.open.is_empty();
         // Media server greyed out when no server catalogue is available.
         let greyed = d == Dest::Library && !s.library_available();
-        let ic = match d { Dest::Home => &icons::HOME, Dest::Movies => &icons::MOVIE, Dest::Shows => &icons::TV, Dest::Live => &icons::LIVE, Dest::Sports => &icons::SPORT, Dest::Library => &icons::SERVER, Dest::Settings => &icons::GEAR };
+        let ic = match d { Dest::Home => &icons::HOME, Dest::Movies => &icons::MOVIE, Dest::Shows => &icons::TV, Dest::Live => &icons::LIVE, Dest::Library => &icons::SERVER, Dest::Settings => &icons::GEAR };
         let mut nav = row().key(format!("nav-{i}")).w_full().h(NAV).radius(14.0).px(12.0).gap(12.0).items_center()
             .fill(if selected { white(0.17) } else { white(0.0) })
             .hover_fill(if greyed { white(0.0) } else if selected { white(0.17) } else { white(0.08) })
@@ -864,7 +869,7 @@ fn bars(s: &State, w: f32, root: El) -> El {
         .gradient(white(0.09), white(0.03)).border_gradient(1.0, white(0.38), white(0.12));
     for (i, d) in Dest::ALL.iter().copied().enumerate() {
         let sel = on(d);
-        let ic = match d { Dest::Home => &icons::HOME, Dest::Movies => &icons::MOVIE, Dest::Shows => &icons::TV, Dest::Live => &icons::LIVE, Dest::Sports => &icons::SPORT, Dest::Library => &icons::SERVER, Dest::Settings => &icons::GEAR };
+        let ic = match d { Dest::Home => &icons::HOME, Dest::Movies => &icons::MOVIE, Dest::Shows => &icons::TV, Dest::Live => &icons::LIVE, Dest::Library => &icons::SERVER, Dest::Settings => &icons::GEAR };
         let tab = row().key(format!("nav-{i}")).h(46.0).radius(23.0).gap(8.0).center()
             .fill(if sel { white(0.19) } else { white(0.0) }).hover_fill(if sel { white(0.19) } else { white(0.1) })
             .cursor(Cursor::Pointer).help(d.label())
@@ -1083,7 +1088,6 @@ fn search_field(s: &State) -> El {
     if on_tv() {
         let typed = if s.query.text.is_empty() {
             match s.dest {
-                Dest::Sports => "Find sports channels".to_string(),
                 Dest::Live => "Find channels".to_string(),
                 _ => "Search".to_string(),
             }
@@ -1120,9 +1124,8 @@ fn search_field(s: &State) -> El {
                 .shrink(),
             );
     }
-    // Both live destinations drive the channel search from this box, so say so on Sports too.
+    // On Live TV this box finds channels and what's on them.
     let placeholder = match s.dest {
-        Dest::Sports => "Find sports channels",
         Dest::Live => "Find channels",
         _ => "Search",
     };

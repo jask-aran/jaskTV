@@ -30,13 +30,12 @@ use rune::{App, AppHandle, AppSpec, Image, ImageCache, KeyEvent, Player, TextEdi
 pub use model::*;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Dest { Home, Movies, Shows, Live, Sports, Library, Settings }
+pub enum Dest { Home, Movies, Shows, Live, Library, Settings }
 
 impl Dest {
-    pub const ALL: [Dest; 6] = [Dest::Home, Dest::Movies, Dest::Shows, Dest::Live, Dest::Sports, Dest::Library];
-    pub fn label(self) -> &'static str { match self { Dest::Home => "Home", Dest::Movies => "Movies", Dest::Shows => "Shows", Dest::Live => "Live TV", Dest::Sports => "Sports", Dest::Library => "Media server", Dest::Settings => "Settings" } }
-    /// Destinations that show the Live TV pages (Sports is the guide filtered to sport).
-    pub fn is_live_page(self) -> bool { matches!(self, Dest::Live | Dest::Sports) }
+    pub const ALL: [Dest; 5] = [Dest::Home, Dest::Movies, Dest::Shows, Dest::Live, Dest::Library];
+    pub fn label(self) -> &'static str { match self { Dest::Home => "Home", Dest::Movies => "Movies", Dest::Shows => "Shows", Dest::Live => "Live TV", Dest::Library => "Media server", Dest::Settings => "Settings" } }
+    pub fn is_live_page(self) -> bool { self == Dest::Live }
     fn home(self) -> Option<usize> { self.home_index() }
     pub fn home_index(self) -> Option<usize> { match self { Dest::Movies => Some(0), Dest::Shows => Some(1), _ => None } }
 }
@@ -190,6 +189,8 @@ pub struct Play {
 
 impl Play {
     fn is_live(&self) -> bool { self.item.media_key.starts_with("live|") }
+    /// A past programme from a channel's catch-up: it seeks like a film, but there's nothing to resume or save.
+    fn is_past(&self) -> bool { self.item.media_key.starts_with("past|") }
 
     /// Inside a detected credits range. Marker only, no heuristics: no marker means not in credits,
     /// however near the end we are — this is what decides an episode is finished.
@@ -995,19 +996,13 @@ impl State {
         tx.instant();
         let was = self.dest;
         self.dest = d;
-        self.live.close_picker();
-        if d == Dest::Sports { self.live.show_sports(); }
-        // Leaving Sports (to Live or anywhere else) exits its guide page; so does leaving
-        // the live pages altogether — otherwise in_guide stays set and picking Live again
-        // lands back in the guide instead of the Live home.
-        if was == Dest::Sports && d != Dest::Sports { self.live.leave_guide(); }
-        if !d.is_live_page() { self.live.leave_guide(); }
+        // Live TV opens on its tab, not on the page last left inside it.
+        self.live.close();
         if d.is_live_page() { self.poll_live(tx); }
         self.open.clear();
-        // Search text carries between the live pages (it routes to channel search there) and
-        // between the two homes (the same title search), re-routed by the next poll; anywhere
-        // else it clears, as before, so Settings/Library stay reachable from a search.
-        let carry = was != d && ((was.is_live_page() && d.is_live_page()) || (was.home().is_some() && d.home().is_some()));
+        // Search text carries between the two homes (the same title search), re-routed by the next poll; anywhere
+        // else it clears, so Live TV, Settings and Library stay reachable from a search.
+        let carry = was != d && was.home().is_some() && d.home().is_some();
         if !carry { self.query = TextEdit::new(""); }
         self.live.set_search(String::new());
         self.searched.clear();
@@ -1156,7 +1151,7 @@ impl State {
             }
             Dest::Library | Dest::Home => self.watching.iter().find_map(|w| w.art.clone().or_else(|| pick(&w.card)))
                 .or_else(|| self.library.as_ref().and_then(|l| l.watchlist.iter().chain(&l.owned).find_map(pick))),
-            Dest::Live | Dest::Sports | Dest::Settings => None,
+            Dest::Live | Dest::Settings => None,
         }
     }
 
@@ -1683,7 +1678,7 @@ fn update_checkpoint(p: &mut Play) {
 /// keeps locally and shares nearby at once, and sends to the account at most once a minute (every save here is 5 s
 /// apart while playing, and each account write reaches every signed-in device).
 fn position_body(p: &mut Play, force: bool, final_: bool) -> Option<String> {
-    if p.is_live() || p.item.media_key.is_empty() || (!p.opened && p.last_saved.is_none()) { return None; }
+    if p.is_live() || p.is_past() || p.item.media_key.is_empty() || (!p.opened && p.last_saved.is_none()) { return None; }
     update_checkpoint(p);
     let at = if p.duration > 0.0 { p.checkpoint.min(p.duration) } else { p.checkpoint };
     let (t, d) = ((at * 1000.0) as i64, (p.duration * 1000.0) as i64);
@@ -1760,7 +1755,7 @@ fn submit_tap_segment(p: &Play, head: bool, final_: bool) -> bool {
 /// without marking them done (a seek flush must not stop the next segment recapturing).
 #[cfg(engine)]
 fn enqueue_tap_segments(p: &Play, final_: bool) {
-    if p.is_live() { return; }
+    if p.is_live() || p.is_past() { return; }
     if !p.head_done && p.head_buf.len() >= 30 * 8000 && p.head_buf.len() > p.head_sent { submit_tap_segment(p, true, final_); }
     if !p.pcm_head_done && p.head32_buf.len() >= 30 * 32000 && p.head32_buf.len() > p.pcm_head_sent { submit_pcm_segment(p, true, final_); }
     if p.tail_active && !p.tail_done && p.tail_buf.len() >= 30 * 8000 && p.tail_buf.len() > p.tail_sent { submit_tap_segment(p, false, final_); }
@@ -1771,7 +1766,7 @@ fn enqueue_tap_segments(p: &Play, final_: bool) {
 /// and marks them sent so the generation branch won't recapture a head core already has.
 #[cfg(engine)]
 fn flush_tap(p: &mut Play) {
-    if p.is_live() { return; }
+    if p.is_live() || p.is_past() { return; }
     enqueue_tap_segments(p, true);
     if !p.head_done && p.head_buf.len() >= 30 * 8000 { p.head_done = true; p.head_uploaded = true; }
     if !p.pcm_head_done && p.head32_buf.len() >= 30 * 32000 { p.pcm_head_done = true; p.pcm_head_uploaded = true; }
@@ -1860,7 +1855,7 @@ const TAP_CAP: u64 = 8_000_000;
 /// sample at ring index i is at `tap_pts + i/rate` — including samples discarded here).
 #[cfg(engine)]
 fn poll_tap(p: &mut Play) {
-    if p.is_live() { return; }
+    if p.is_live() || p.is_past() { return; }
     let Some(v) = &p.video else { return };
     let (generation, total, total32, tap_pts) = v.tap_state();
     if generation != p.tap_gen || total < p.tap_from || total32 < p.tap32_from {
@@ -2094,6 +2089,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     }
     if s.account.is_some() && now >= s.server_due { s.check_servers(); }
     let mut changed = s.dest.is_live_page() && s.play.is_none() && s.poll_live(tx);
+    changed |= s.poll_reminders(tx);
     // Sign-in and Home: every 3 s until signed in with a Home that has something (the phone may approve at any
     // moment; core may still be copying lists), else every 30.
     // Signed out with no playlists there is nothing to fill in: stop the 3 s wake (Settings still works).
@@ -2157,6 +2153,8 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         if let Some(p) = &mut s.play { p.fallback_requested = false; }
         s.start_fallback();
     }
+    // A live stream that never opened: the channel's next copy, while there is one.
+    if s.play.as_ref().is_some_and(|p| p.is_live() && !p.opened && p.error.is_some() && p.retry_at == 0.0) && s.next_copy() { return true; }
     // Play pressed in the error state, or a busy-provider error whose retry time came: reopen at the checkpoint.
     if s.play.as_ref().is_some_and(|p| p.retry_requested || (p.retry_at > 0.0 && now >= p.retry_at)) {
         if let Some(p) = &mut s.play { p.retry_requested = false; p.retry_at = 0.0; }
@@ -2185,7 +2183,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         if p.video.as_ref().is_some_and(|v| v.ended()) { flush_tap(p); }
         // Ranges core detected from prints other plays sent (this episode's neighbours included):
         // ask while playing so a later episode knows its intro before it starts.
-        if !p.is_live() && now - p.skips_checked_at >= 30.0 && (p.item.intro.is_none() || p.item.credits.is_none() || p.intro_provisional || p.credits_provisional || p.intro_ref.is_empty() || p.credits_ref.is_empty()) {
+        if !p.is_live() && !p.is_past() && now - p.skips_checked_at >= 30.0 && (p.item.intro.is_none() || p.item.credits.is_none() || p.intro_provisional || p.credits_provisional || p.intro_ref.is_empty() || p.credits_ref.is_empty()) {
             p.skips_checked_at = now;
             let asked = p.item.media_key.clone();
             net::get(&s.handle, &format!("/api/skips?k={}", enc(&asked)), move |s: &mut State, r: Result<serde_json::Value, String>, _| {
@@ -2432,14 +2430,14 @@ fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if matches!(&ev.key, Key::Escape) && s.pin_entry.take().is_some() { return true; }
     if matches!(&ev.key, Key::Escape) && std::mem::take(&mut s.tv_keys) { return true; }
-    if s.dest.is_live_page() && matches!(&ev.key, Key::Escape) && (s.live.close_picker() || (s.open.is_empty() && s.live.leave_guide())) { tx.instant(); return true; }
+    if s.dest.is_live_page() && matches!(&ev.key, Key::Escape) && (s.live.close_picker() || (s.open.is_empty() && s.live.back())) { tx.instant(); return true; }
     // Leave Escape, focus and activation to Rune's modal before the page shortcuts see them.
     if s.open.last().is_some_and(|o| o.sources.is_some()) { return false; }
     let ctrl = ev.mods.ctrl || ev.mods.cmd;
     match &ev.key {
         Key::Text(t) if ctrl && t.eq_ignore_ascii_case("f") => { tx.focus("search", true); true }
         Key::Text(t) if ctrl && t == "," => { s.select(Dest::Settings, tx); true }
-        Key::Text(t) if ctrl && ["1", "2", "3", "4", "5", "6"].contains(&t.as_str()) => {
+        Key::Text(t) if ctrl && t.parse::<usize>().is_ok_and(|i| (1..=Dest::ALL.len()).contains(&i)) => {
             let i: usize = t.parse().unwrap_or(1);
             s.select(Dest::ALL[i - 1], tx);
             true

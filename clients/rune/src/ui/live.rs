@@ -1,6 +1,18 @@
-//! One horizontal offset for the ruler and every channel, with a frozen station column.
+//! Live TV: Sport (the week's games), TV (what's on your channels) and the Guide, a timeline of every channel with
+//! one horizontal offset for the ruler and the rows and a frozen station column. This file holds the channels and
+//! the guide; the other pages are in `live/`.
 use super::*;
 use serde::Deserialize;
+use std::collections::HashMap;
+
+mod browse;
+mod feed;
+mod parts;
+mod sport;
+mod whatson;
+
+use feed::*;
+use parts::*;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const MIN: i64 = 60_000;
@@ -20,17 +32,46 @@ struct Channel {
     schedule: Option<usize>,
     #[serde(default)]
     saved_order: Option<i64>,
+    /// The channel this stream is a copy of (into `Window::cards`); none for event slots and 24/7 loops.
+    #[serde(default)]
+    card: Option<usize>,
+    /// 500 8K, 400 4K, 300 Full HD, 200 HD, 100 SD, 0 unsaid.
+    #[serde(default)]
+    quality: i64,
+    /// How many days its catch-up goes back; 0 without.
+    #[serde(default)]
+    days: i64,
     #[serde(skip)]
     genre: Genre,
     #[serde(skip)]
-    event_slot: bool,
-    #[serde(skip)]
     region: String,
+}
+
+/// A channel with all its copies, as the pages show it.
+#[derive(Clone, Default, Deserialize)]
+#[serde(default)]
+struct Card {
+    key: String,
+    name: String,
+    region: String,
+    genre: String,
+    service: Option<String>,
+    logo: Option<String>,
+    /// Its place among its country's main channels.
+    main: Option<usize>,
+    /// Its streams the account may see, best first.
+    #[serde(skip)]
+    copies: Vec<usize>,
+    /// Its place in My TV.
+    #[serde(skip)]
+    saved: Option<i64>,
 }
 
 #[derive(Default, Deserialize)]
 struct Window {
     channels: Vec<Channel>,
+    #[serde(default)]
+    cards: Vec<Card>,
     schedules: Vec<Vec<(i64, i64, String)>>,
     from: i64,
     until: i64,
@@ -74,8 +115,71 @@ enum Picker {
     Group,
 }
 
+/// Where in Live TV: its three tabs, and the pages inside them.
+#[derive(Clone, Default, PartialEq)]
+pub(crate) enum View {
+    #[default]
+    Sport,
+    Tv,
+    Guide,
+    /// One game, by event id.
+    Game(String),
+    /// Choosing sports, teams and countries.
+    Choose,
+    /// Every channel, by kind.
+    Channels,
+    /// Choosing My TV's channels and their order.
+    Picker,
+}
+
+/// What the chooser has ticked, until Done.
+#[derive(Clone, Default)]
+struct Draft { sports: Vec<String>, teams: Vec<String>, regions: Vec<String> }
+
+/// A list over the page: a channel's copies, a network's local stations. Label, note, stream keys.
+struct Sheet { title: String, rows: Vec<(String, String, Vec<String>)> }
+
+/// A game or programme that has just started and was asked about.
+struct Banner { title: String, keys: Vec<String>, until: f64 }
+
 #[derive(Default)]
 pub(crate) struct Guide {
+    view: View,
+    /// The tab a page inside Live TV goes back to.
+    under: View,
+    sport: SportFeed,
+    sport_at: f64,
+    sport_pending: bool,
+    tv: TvFeed,
+    tv_at: f64,
+    tv_pending: bool,
+    /// The Sport tab: one sport or all, the day shown (none: today), the week grid or a day's list, the game chosen.
+    only: Option<String>,
+    day: Option<i64>,
+    day_mode: bool,
+    chosen: Option<String>,
+    /// The game page's Score, Streams and Table.
+    game_tab: u8,
+    /// Lists opened past their first few rows, by key.
+    more: std::collections::HashSet<String>,
+    teams: HashMap<String, Option<Vec<Team>>>,
+    tables: HashMap<String, (f64, Option<Vec<Table>>)>,
+    /// The TV tab: which kind of programme, and the one chosen (its card and start).
+    kind: u8,
+    programme: Option<(usize, i64)>,
+    /// All channels and the picker: country, kind, channel.
+    region: Option<String>,
+    channel_kind: Option<&'static str>,
+    channel: Option<String>,
+    draft: Option<Draft>,
+    order: Option<Vec<String>>,
+    sheet: Option<Sheet>,
+    banner: Option<Banner>,
+    reminded: std::collections::HashSet<String>,
+    /// Other copies of what's playing, tried when one won't open.
+    spare: Vec<String>,
+    /// My TV and starred channels, as cards.
+    mine: Vec<usize>,
     data: Window,
     group: Group,
     groups: Vec<Group>,
@@ -89,18 +193,11 @@ pub(crate) struct Guide {
     saving: bool,
     refresh: f64,
     error: Option<&'static str>,
-    /// The timeline guide is a view behind the Live TV home, as in the Compose app.
-    pub(crate) in_guide: bool,
     /// Categories hidden by the parental controls (empty when unlocked).
     hidden: Vec<String>,
     loaded: bool,
     search: String,
     search_rows: Vec<usize>,
-    browse: Vec<(Genre, Vec<usize>)>,
-    my_tv_rows: Vec<usize>,
-    slot_rows: Vec<usize>,
-    live_spots: Vec<Spot>,
-    soon_spots: Vec<Spot>,
 }
 
 fn now() -> i64 {
@@ -120,7 +217,12 @@ fn local(t: i64) -> i64 {
     {
         crate::android::local_minutes(t.div_euclid(1000) - now() / 1000)
     }
-    #[cfg(not(any(windows, target_os = "android")))]
+    #[cfg(target_arch = "wasm32")]
+    {
+        let d = js_sys::Date::new(&(t as f64).into());
+        d.get_hours() as i64 * 60 + d.get_minutes() as i64
+    }
+    #[cfg(not(any(windows, target_os = "android", target_arch = "wasm32")))]
     {
         (t / MIN).rem_euclid(1440)
     }
@@ -233,40 +335,7 @@ fn is_header(c: &Channel) -> bool {
 }
 fn my_tv(c: &Channel) -> bool { c.saved_order.is_some() || c.favourite }
 
-// Provider PPV/event slots often have real event names and no EPG. Keep named
-// slots available without inventing a start time or claiming they're on air.
-fn classify_named_slot(c: &Channel) -> bool {
-    let category = c.category.to_uppercase();
-    let name = c.name.to_uppercase();
-    let slot = category.split(|ch: char| !ch.is_ascii_alphanumeric())
-        .any(|word| matches!(word, "PPV" | "EVENT" | "EVENTS"));
-    slot && !name.contains("NO EVENT") && !name.contains("OFF AIR")
-        && !name.contains("ENDED") && !name.contains("REPLAY")
-        && is_event(&c.name)
-        && name.split_whitespace().filter(|word| word.chars().any(char::is_alphabetic)).count() >= 3
-}
-
-/// A programme that reads as a game or race rather than a magazine show or a replay.
-fn is_event(title: &str) -> bool {
-    let t = format!(" {} ", title.to_uppercase());
-    let not = ["HIGHLIGHT", "REPLAY", "CLASSIC", "MAGAZINE", "PREVIEW", "REVIEW", "REWIND", "DOCUMENTARY", "TALK", "NEWS", "PROGRAMMING", "OFF AIR"];
-    if not.iter().any(|k| t.contains(k)) {
-        return false;
-    }
-    let yes = [" V ", " VS ", " VS. ", " V. ", " @ ", "LIVE", "GRAND PRIX", " GP ", "FINAL", "ROUND ", "QUALIFYING", " RACE", "MATCH", "TEST ", " CUP", "OPEN", "CHAMPIONSHIP", "PREMIER LEAGUE", " AFL", " NRL", " UFC", "FIGHT"];
-    yes.iter().any(|k| t.contains(k))
-}
-
 impl Guide {
-    /// The Sports destination: the guide filtered to sport channels and events. Filtering here
-    /// (not just on the next fetch) is what makes the destination show sports at once, with the
-    /// version bump the virtual rows need to re-render.
-    pub(crate) fn show_sports(&mut self) {
-        self.group = Group::Sports;
-        self.in_guide = true;
-        self.filter();
-    }
-
     fn set_groups(&mut self, names: std::collections::BTreeSet<String>) {
         self.groups = vec![Group::All, Group::MyTv, Group::Favourites, Group::Sports];
         self.groups.extend(Genre::ALL.into_iter().filter(|g| *g != Genre::Sports).map(Group::Genre));
@@ -289,8 +358,37 @@ impl Guide {
         !self.hidden.contains(&channel.category) && !is_header(channel)
     }
 
-    pub(crate) fn leave_guide(&mut self) -> bool {
-        std::mem::take(&mut self.in_guide)
+    /// The tab this page belongs to.
+    fn tab(&self) -> View { if matches!(self.view, View::Sport | View::Tv | View::Guide) { self.view.clone() } else { self.under.clone() } }
+
+    /// Names the page, so each keeps its own scroll and focus.
+    pub(crate) fn route(&self) -> String {
+        match &self.view {
+            View::Sport => format!("sport-{}", self.only.as_deref().unwrap_or("all")),
+            View::Game(id) => format!("game-{id}"),
+            View::Tv => "tv".into(), View::Guide => "guide".into(), View::Choose => "choose".into(), View::Channels => "channels".into(), View::Picker => "picker".into(),
+        }
+    }
+
+    /// One step back inside Live TV; false on a tab.
+    pub(crate) fn back(&mut self) -> bool {
+        if self.sheet.take().is_some() { return true; }
+        if self.view == self.tab() { return false; }
+        self.draft = None;
+        self.order = None;
+        self.view = match self.view { View::Picker if self.under == View::Tv && self.region.is_some() => View::Tv, _ => self.under.clone() };
+        true
+    }
+
+    /// Back to the tab, with nothing open over it.
+    pub(crate) fn close(&mut self) {
+        self.close_picker();
+        while self.back() {}
+    }
+
+    fn open(&mut self, v: View) {
+        if self.view == self.tab() { self.under = self.view.clone(); }
+        self.view = v;
     }
 
     fn schedule(&self, ci: usize) -> &[(i64, i64, String)] {
@@ -333,32 +431,23 @@ impl Guide {
             let channels = &self.data.channels;
             self.rows.sort_by_key(|&i| (!preferred.contains(&channels[i].region), !my_tv(&channels[i])));
         }
-        self.browse = Genre::ALL.into_iter().map(|genre| (genre, Vec::new())).collect();
-        self.my_tv_rows.clear();
-        self.slot_rows.clear();
-        for (i, channel) in self.data.channels.iter().enumerate() {
-            if self.shown(i) {
-                if my_tv(channel) { self.my_tv_rows.push(i); }
-                if channel.event_slot { self.slot_rows.push(i); }
-                if let Some((_, rows)) = self.browse.iter_mut().find(|(genre, _)| *genre == channel.genre) {
-                    rows.push(i);
-                }
-            }
+        // Each channel's copies: the one saved in My TV first, then the sharpest (8K after 4K: few screens show it).
+        let mut cards = std::mem::take(&mut self.data.cards);
+        for card in &mut cards { card.copies.clear(); card.saved = None; }
+        let mut starred = Vec::new();
+        for (i, ch) in self.data.channels.iter().enumerate() {
+            let Some(card) = ch.card.and_then(|c| cards.get_mut(c)).filter(|_| self.shown(i)) else { continue };
+            card.copies.push(i);
+            if let Some(order) = ch.saved_order { card.saved = Some(card.saved.map_or(order, |s| s.min(order))); }
+            if ch.favourite { starred.push(ch.card.unwrap()); }
         }
-        let preferred = &self.data.preferred_regions;
         let channels = &self.data.channels;
-        for (_, rows) in &mut self.browse {
-            rows.sort_by_key(|&i| (!preferred.contains(&channels[i].region), !my_tv(&channels[i])));
-        }
-        self.slot_rows.sort_by_key(|&i| (!preferred.contains(&channels[i].region), !my_tv(&channels[i])));
-        self.my_tv_rows.sort_by_key(|&i| self.data.channels[i].saved_order.unwrap_or(i64::MAX));
-        self.refresh_spots();
+        for card in &mut cards { card.copies.sort_by_key(|&i| (channels[i].saved_order.is_none(), channels[i].quality > 400, -channels[i].quality)); }
+        self.mine = (0..cards.len()).filter(|&i| cards[i].saved.is_some()).collect();
+        self.mine.sort_by_key(|&i| cards[i].saved);
+        for i in starred { if !self.mine.contains(&i) { self.mine.push(i); } }
+        self.data.cards = cards;
         self.refresh_search();
-    }
-
-    fn refresh_spots(&mut self) {
-        self.live_spots = sport_spots(self, true);
-        self.soon_spots = sport_spots(self, false);
     }
 
     pub(crate) fn set_search(&mut self, query: String) {
@@ -379,11 +468,6 @@ impl Guide {
             .enumerate()
             .filter_map(|(i, channel)| {
                 if !self.shown(i) {
-                    return None;
-                }
-                // On the Sports destination the search box drives this same list, so it stays
-                // within sport (named PPV/event slots included) instead of matching everything.
-                if self.group == Group::Sports && !is_sport(channel) && !channel.event_slot {
                     return None;
                 }
                 let name = channel.name.to_lowercase();
@@ -430,6 +514,7 @@ impl State {
         let hidden = if self.prefs.hidden_unlocked { Vec::new() } else { self.prefs.hidden.clone() };
         if self.live.hidden != hidden {
             self.live.hidden = hidden;
+            self.live.sport_at = 0.0;
             let names = self.live.data.channels.iter().map(|c| c.category.clone()).collect();
             self.live.set_groups(names);
             self.live.filter();
@@ -438,7 +523,6 @@ impl State {
         let t = now();
         let changed = g.now / MIN != t / MIN;
         g.now = t;
-        if changed { g.refresh_spots(); }
         if g.origin == 0 || t - g.origin >= DAY {
             g.x = 0.0;
             tx.scroll_to_x(GRID, 0.0);
@@ -464,7 +548,6 @@ impl State {
                             g.loaded = true;
                             for channel in &mut data.channels {
                                 channel.genre = Genre::classify(channel);
-                                channel.event_slot = classify_named_slot(channel);
                                 channel.region = region_code(channel);
                             }
                             g.error = None;
@@ -477,8 +560,10 @@ impl State {
                                 .map(|c| c.category.clone())
                                 .collect::<std::collections::BTreeSet<_>>();
                             g.data = data;
+                            g.fill_cards();
                             g.set_groups(names);
                             g.filter();
+                            g.hide_ways();
                         }
                         Err(_) => g.error = Some("Couldn’t refresh the guide. Retrying…"),
                     }
@@ -486,7 +571,8 @@ impl State {
                 },
             );
         }
-        tx.wake_after_key(rune::WakeKey::new(0x4c495645), Duration::from_secs(10));
+        self.poll_feeds(tx);
+        tx.wake_after_key(rune::WakeKey::new(0x4c495645), Duration::from_secs(if self.live.sport.loading { 2 } else { 10 }));
         changed
     }
 
@@ -527,6 +613,7 @@ impl State {
     fn tune_channel(&mut self, ci: usize) {
         let Some(c) = self.live.data.channels.get(ci) else { return };
         if !self.prefs.hidden_unlocked && self.prefs.hidden.contains(&c.category) { return; }
+        self.live.spare.clear();
         let item = Playing {
             title: c.name.clone(),
             subtitle: Some(c.category.clone()),
@@ -756,6 +843,7 @@ fn station_row(s: &State, i: usize, width: f32) -> El {
 
 fn guide_page(s: &State, w: f32, h: f32) -> El {
     let g = &s.live;
+    let p = Page::of(w);
     let width = (w - page_start() - 44.0).max(300.0);
     let height = (h - super::header() - 26.0).max(230.0);
     let span = millis(width - TILE);
@@ -765,17 +853,7 @@ fn guide_page(s: &State, w: f32, h: f32) -> El {
         .h(42.0)
         .gap(8.0)
         .items_center()
-        .child(
-            chip("‹  Live TV")
-                .tv()
-                .on_press(|s: &mut State, tx: &mut Tx| {
-                    if s.dest == crate::Dest::Sports { s.select(crate::Dest::Live, tx); return; }
-                    tx.instant();
-                    s.live.in_guide = false;
-                    s.live.close_picker();
-                    tx.scroll_to_y("page", 0.0);
-                }),
-        )
+        .child(switch(s, p))
         .child(
             chip(&format!("{}  ▾", g.group.title()))
                 .max_w(218.0)
@@ -793,9 +871,6 @@ fn guide_page(s: &State, w: f32, h: f32) -> El {
             .truncate(),
         )
         .child(el().grow(1.0));
-    if width >= 780.0 {
-        controls = controls.child(label("Guide", 14.0, 600.0, white(0.8)).pr(10.0));
-    }
     for (name, delta) in [("‹", -span), ("Now", 0), ("›", span)] {
         controls = controls.child(chip(name).tv().on_press(move |s: &mut State, tx: &mut Tx| {
             let x = if delta == 0 {
@@ -890,8 +965,17 @@ fn guide_page(s: &State, w: f32, h: f32) -> El {
 }
 
 pub(super) fn page(s: &State, w: f32, h: f32) -> El {
-    if !s.live.search.is_empty() { search_page(s, w) }
-    else if s.live.in_guide { guide_page(s, w, h) } else { home(s, w, h) }
+    sport::PAGE_W.with(|x| x.set(w));
+    if !s.live.search.is_empty() { return search_page(s, w); }
+    match &s.live.view {
+        View::Sport => sport::page(s, w, h),
+        View::Game(id) => sport::game_page(s, id, w, h),
+        View::Choose => sport::choose_page(s, w),
+        View::Tv => whatson::page(s, w, h),
+        View::Channels => browse::channels_page(s, w),
+        View::Picker => browse::picker_page(s, w),
+        View::Guide => guide_page(s, w, h),
+    }
 }
 
 fn search_page(s: &State, w: f32) -> El {
@@ -906,12 +990,7 @@ fn search_page(s: &State, w: f32) -> El {
         .pb(48.0)
         .gap(12.0)
         .child(
-            section_title(if g.group == Group::Sports {
-                "Sports channels"
-            } else {
-                "Channels"
-            })
-            .pl(inset),
+            section_title("Channels").pl(inset),
         );
     if g.search_rows.is_empty() {
         return page.child(
@@ -939,48 +1018,6 @@ fn search_page(s: &State, w: f32) -> El {
     page
 }
 
-/// One thing to watch on the home: a channel and the programme on it (or about to be).
-#[derive(Clone)]
-struct Spot {
-    ci: usize,
-    prog: (i64, i64, String),
-    more: usize,
-}
-
-/// Events on sports channels, one card per event (the same game on three channels is one card, "+2 channels").
-fn sport_spots(g: &Guide, live: bool) -> Vec<Spot> {
-    let horizon = g.now + 8 * 60 * MIN;
-    let mut out: Vec<Spot> = Vec::new();
-    let rows = g.browse.iter().find(|(genre, _)| *genre == Genre::Sports).map(|(_, rows)| rows.as_slice()).unwrap_or(&[]);
-    for &ci in rows {
-        let pick = if live {
-            g.on_now(ci)
-        } else {
-            g.schedule(ci).iter().find(|p| p.0 > g.now && p.0 <= horizon && is_event(&p.2))
-        };
-        let Some(prog) = pick.filter(|p| is_event(&p.2)) else { continue };
-        match out.iter_mut().find(|o| o.prog.2.eq_ignore_ascii_case(&prog.2) && (o.prog.0 - prog.0).abs() < 30 * MIN) {
-            Some(o) => o.more += 1,
-            None => out.push(Spot { ci, prog: prog.clone(), more: 0 }),
-        }
-    }
-    if live {
-        // Favourite channels first, then the game nearest its end (most likely to be under way and worth catching).
-        out.sort_by_key(|o| (!g.data.channels[o.ci].favourite, o.prog.1));
-    } else {
-        out.sort_by_key(|o| o.prog.0);
-    }
-    out.truncate(16);
-    out
-}
-
-/// A colour per name, so each event's card has its own (sport has no posters).
-fn tint(name: &str) -> u32 {
-    const SET: [u32; 8] = [0x1D3B6E, 0x6B1E2E, 0x0F5446, 0x5A3A0E, 0x3F2466, 0x0E4A5E, 0x5E1F4F, 0x2F4A16];
-    let h = name.bytes().fold(5381u32, |h, b| h.wrapping_mul(33) ^ b as u32);
-    SET[h as usize % SET.len()]
-}
-
 fn logo(s: &State, ch: &Channel, size: f32) -> El {
     match ch.logo.as_ref().and_then(|url| s.images.get(&s.handle, url)) {
         Some(img) => el().size(size, size).pixels_fit(img.pixels(), SurfaceFit::Fit),
@@ -1000,70 +1037,9 @@ fn watch(s: &mut State, ci: usize) {
     }
 }
 
-fn when(g: &Guide, p: &(i64, i64, String)) -> String {
-    if p.0 <= g.now {
-        format!("Live  ·  {}m left", (p.1 - g.now + MIN - 1) / MIN)
-    } else {
-        // Within the next eight hours, an earlier clock time than now is tomorrow.
-        if local(p.0) >= local(g.now) { format!("Starts {}", time(p.0)) } else { format!("{} {}", day(1), time(p.0)) }
-    }
-}
-
 fn progress(g: &Guide, p: &(i64, i64, String), w: f32) -> El {
     let f = ((g.now - p.0) as f32 / (p.1 - p.0).max(1) as f32).clamp(0.0, 1.0);
     el().w(w).h(3.0).radius(1.5).fill(white(0.2)).child(el().h_full().w(w * f).radius(1.5).fill(Color::WHITE))
-}
-
-/// The large card for the first live event (or a favourite channel when no game is on).
-fn hero_card(s: &State, spot: &Spot, w: f32) -> El {
-    let g = &s.live;
-    let ch = &g.data.channels[spot.ci];
-    let h = (w * 0.42).clamp(170.0, 360.0);
-    let big = w >= 560.0;
-    let ci = spot.ci;
-    let mut facts = format!("{}  ·  {}", ch.name, when(g, &spot.prog));
-    if spot.more > 0 {
-        facts.push_str(&format!("  ·  +{} channel{}", spot.more, if spot.more == 1 { "" } else { "s" }));
-    }
-    let text = col().gap(8.0).max_w(w - 48.0 - if big { 150.0 } else { 0.0 })
-        .child(row().h(22.0).px(8.0).radius(5.0).items_center().fill(c(0xD3242C)).child(label("LIVE", 12.0, 800.0, Color::WHITE)))
-        .child(label(spot.prog.2.clone(), if big { 30.0 } else { 22.0 }, 800.0, Color::WHITE).wrap().max_lines(2))
-        .child(label(facts, 13.0, 500.0, white(0.82)).truncate())
-        .child(progress(g, &spot.prog, 160.0))
-        .child(row().pt(6.0).child(super::pill("Watch", &icons::PLAY, true)));
-    let mut card = el().key("live-hero").w(w).h(h).radius(16.0).clip_rounded(16.0).fill(c(tint(&spot.prog.2)))
-        .cursor(Cursor::Pointer).hover_scale(1.01)
-        .child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).gradient(black(0.05), black(0.7)))
-        .child(text.pin(Some(24.0), None, None, Some(22.0)));
-    if big {
-        card = card.child(col().pin(None, Some(0.0), Some(28.0), Some(0.0)).justify_center().child(logo(s, ch, 120.0)));
-    }
-    card.tv().on_press(move |s: &mut State| watch(s, ci))
-}
-
-fn event_card(s: &State, spot: &Spot, n: usize, line: &str) -> El {
-    const W: f32 = 280.0;
-    let g = &s.live;
-    let ch = &g.data.channels[spot.ci];
-    let ci = spot.ci;
-    let mut sub = ch.name.clone();
-    if spot.more > 0 {
-        sub.push_str(&format!("  +{}", spot.more));
-    }
-    let live = spot.prog.0 <= g.now;
-    let mut body = col().pin(Some(12.0), None, Some(12.0), Some(12.0)).gap(4.0)
-        .child(label(spot.prog.2.clone(), 15.0, 700.0, Color::WHITE).wrap().max_lines(2))
-        .child(label(when(g, &spot.prog), 12.0, 600.0, if live { c(0xFF8A8F) } else { white(0.75) }).truncate())
-        .child(label(sub, 12.0, 500.0, white(0.65)).truncate());
-    if live {
-        body = body.child(progress(g, &spot.prog, W - 24.0));
-    }
-    el().key(format!("{line}-{n}")).w(W).h(W * 9.0 / 16.0).radius(12.0).clip_rounded(12.0).fill(c(tint(&spot.prog.2)))
-        .cursor(Cursor::Pointer).hover_scale(1.03)
-        .child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).gradient(black(0.0), black(0.75)))
-        .child(logo(s, ch, 34.0).pin(None, Some(10.0), Some(10.0), None))
-        .child(body)
-        .tv().on_press(move |s: &mut State| watch(s, ci))
 }
 
 /// A saved channel: its logo, name and what's on, as the Compose app's My TV tiles.
@@ -1084,115 +1060,229 @@ fn channel_tile(s: &State, ci: usize, n: usize) -> El {
         .tv().on_press(move |s: &mut State| watch(s, ci))
 }
 
-fn shelf(title: &str, sub: Option<String>, key: &str, cards: Vec<El>, s: &State) -> El {
-    let mut head = row().gap(10.0).items_center().pl(page_start() + 16.0).pt(10.0).child(section_title(title));
-    if let Some(sub) = sub {
-        head = head.child(label(sub, 13.0, 500.0, c(DIM)));
+
+impl Guide {
+    /// A core from before channel cards: every stream is a channel of its own.
+    fn fill_cards(&mut self) {
+        let d = &mut self.data;
+        if !d.cards.is_empty() { return; }
+        for (i, ch) in d.channels.iter_mut().enumerate() {
+            d.cards.push(Card { key: ch.key.clone(), name: ch.name.clone(), region: ch.region.clone(), genre: ch.genre.label().to_lowercase(), logo: ch.logo.clone(), ..Default::default() });
+            ch.card = Some(i);
+        }
     }
-    col().key(key.to_string()).w_full().gap(10.0).child(head).child(carousel(s, format!("{key}-row"), cards))
+
+    /// The stream with this key, unless the parental controls hide it.
+    fn find(&self, key: &str) -> Option<usize> { self.data.channels.iter().position(|c| c.key == key).filter(|&i| self.shown(i)) }
+
+    fn card_name(&self, ci: usize) -> &str { self.data.channels[ci].card.map(|c| self.data.cards[c].name.as_str()).unwrap_or(&self.data.channels[ci].name) }
+
+    /// A card's programmes, from the first copy with a guide.
+    fn programmes(&self, card: usize) -> &[(i64, i64, String)] {
+        self.data.cards.get(card).and_then(|c| c.copies.iter().find(|&&i| !self.schedule(i).is_empty())).map(|&i| self.schedule(i)).unwrap_or(&[])
+    }
+
+    fn showing(&self, card: usize) -> Option<&(i64, i64, String)> { self.programmes(card).iter().find(|p| p.0 <= self.now && p.1 > self.now) }
+
+    /// The countries the account put first, or those most of its channels are from.
+    fn home_regions(&self) -> Vec<String> {
+        if !self.data.preferred_regions.is_empty() { return self.data.preferred_regions.clone(); }
+        let mut n: HashMap<&str, usize> = HashMap::new();
+        for c in &self.data.cards { if c.region.len() == 2 { *n.entry(c.region.as_str()).or_default() += 1; } }
+        let mut n: Vec<_> = n.into_iter().collect();
+        n.sort_by_key(|(r, k)| (std::cmp::Reverse(*k), *r));
+        n.into_iter().take(3).map(|(r, _)| r.to_string()).collect()
+    }
 }
 
-fn home(s: &State, w: f32, _h: f32) -> El {
-    let g = &s.live;
-    let inset = page_start() + 16.0;
-    let mut page = col().key("page").w_full().h_full().scroll(ScrollSpec { stick_bottom: false }).pt(super::header() + 8.0).pb(48.0).gap(14.0);
-    let mut top = row().gap(8.0).items_center().pl(inset).flex_wrap()
-        .child(chip("Guide").tv().on_press(|s: &mut State, tx: &mut Tx| {
-            s.live.group = Group::All;
-            s.live.filter();
-            s.live.in_guide = true;
-            tx.instant();
-            tx.scroll_to_y(GRID, 0.0);
-        }));
-    for (name, group) in [("Sports guide", Group::Sports), ("My TV guide", Group::MyTv)] {
-        top = top.child(chip(name).tv().on_press(move |s: &mut State, tx: &mut Tx| {
-            s.live.group = group.clone();
-            s.live.filter();
-            s.live.in_guide = true;
-            tx.instant();
-            tx.scroll_to_y(GRID, 0.0);
-        }));
+impl State {
+    /// Opens a page of Live TV at its top.
+    pub(super) fn live_view(&mut self, v: View, tx: &mut Tx) {
+        self.stir(tx);
+        tx.instant();
+        let g = &mut self.live;
+        g.sheet = None;
+        g.close_picker();
+        if matches!(v, View::Sport | View::Tv | View::Guide) { g.view = v; } else { g.open(v); }
+        if g.view != View::Guide && g.x != 0.0 { g.x = 0.0; tx.scroll_to_x(GRID, 0.0); }
+        tx.scroll_to_y("page", 0.0);
+        self.poll_live(tx);
     }
-    for code in &g.data.preferred_regions {
-        let group = Group::Region(code.clone());
-        top = top.child(chip(region_name(code)).tv().on_press(move |s: &mut State, tx: &mut Tx| {
-            s.live.group = group.clone();
-            s.live.filter();
-            s.live.in_guide = true;
-            tx.instant();
-            tx.scroll_to_y(GRID, 0.0);
-        }));
-    }
-    page = page.child(top);
-    if let Some(e) = g.error {
-        page = page.child(label(e, 13.0, 500.0, white(0.8)).pl(inset));
-    }
-    if g.data.channels.is_empty() {
-        return page.child(message(if g.pending { "Loading channels…" } else if g.error.is_some() { "Couldn’t load channels. Retrying…" } else if !g.loaded { "Waiting for channels…" } else { "No channels yet. Check your playlists in Settings." }));
-    }
-    let live = &g.live_spots;
-    let soon = &g.soon_spots;
-    let favourites = &g.my_tv_rows;
-    if g.data.stale {
-        page = page.child(label("Showing the last downloaded channels while the list refreshes.", 13.0, 400.0, c(DIM)).pl(inset));
-    }
-    if g.data.guide_loading {
-        page = page.child(label("Loading programme guide. Channels are ready to watch.", 13.0, 400.0, c(DIM)).pl(inset));
-    }
-    let width = (w - inset - 16.0).clamp(220.0, 1100.0);
-    // The hero: the first live game, else whatever is on your first saved channel.
-    let lead = live.first().cloned()
-        .or_else(|| favourites.iter().find_map(|&ci| g.on_now(ci).map(|prog| Spot { ci, prog: prog.clone(), more: 0 })));
-    if let Some(lead) = &lead {
-        page = page.child(el().pl(inset).child(hero_card(s, lead, width)));
-    }
-    let rest: Vec<El> = live.iter().skip(1).enumerate().map(|(n, o)| event_card(s, o, n, "line-live-now")).collect();
-    if !rest.is_empty() {
-        page = page.child(shelf("Live sport now", Some(format!("{} on", live.len())), "line-live-now", rest, s));
-    }
-    let tiles: Vec<El> = favourites.iter().take(40).enumerate().map(|(n, &ci)| channel_tile(s, ci, n)).collect();
-    if tiles.is_empty() {
-        page = page.child(col().key("line-mytv").gap(6.0).pl(inset).pt(10.0).child(section_title("My TV"))
-            .child(label("Star channels in the guide to keep them here.", 14.0, 400.0, c(DIM))));
-    } else {
-        page = page.child(shelf("My TV", None, "line-mytv", tiles, s));
-    }
-    let next: Vec<El> = soon.iter().enumerate().map(|(n, o)| event_card(s, o, n, "line-live-soon")).collect();
-    if !next.is_empty() {
-        page = page.child(shelf("Coming up in sport", None, "line-live-soon", next, s));
-    }
-    // Provider-named event slots remain playable when their XMLTV schedule is absent.
-    let slots: Vec<El> = g.slot_rows.iter().copied().filter(|&ci| g.on_now(ci).is_none())
-        .take(16).map(|ci| channel_tile(s, ci, ci)).collect();
-    if !slots.is_empty() { page = page.child(shelf("Event streams", None, "line-slots", slots, s)); }
-    // Dedicated channels are useful even when the guide has no event listing.
-    let sports: Vec<El> = g.browse.iter().find(|(g, _)| *g == Genre::Sports).into_iter()
-        .flat_map(|(_, rows)| rows.iter().copied())
-        .filter(|&ci| !g.data.channels[ci].event_slot)
-        .take(16).map(|ci| channel_tile(s, ci, ci)).collect();
-    if !sports.is_empty() { page = page.child(shelf("Sports channels", None, "line-sports", sports, s)); }
 
-    // The Compose Live TV home uses genre cards; the provider's hundreds of raw categories
-    // stay accessible in the guide's virtualized category picker.
-    let mut browse = row().gap(12.0).pl(inset).pr(16.0).flex_wrap();
-    for (genre, rows) in &g.browse {
-        if rows.is_empty() { continue; }
-        let group = if *genre == Genre::Sports { Group::Sports } else { Group::Genre(*genre) };
-        let mut logos = row().gap(8.0);
-        for &ci in rows.iter().take(3) { logos = logos.child(logo(s, &g.data.channels[ci], 38.0)); }
-        let card = col().w(210.0).h(120.0).px(14.0).py(12.0).gap(6.0).radius(12.0)
-            .fill(white(0.09)).hover_fill(white(0.17)).cursor(Cursor::Pointer)
-            .child(label(genre.label(), 16.0, 700.0, Color::WHITE))
-            .child(label(format!("{} channels", rows.len()), 12.0, 500.0, white(0.65)))
-            .child(logos)
-            .tv().on_press(move |s: &mut State, tx: &mut Tx| {
-                s.live.group = group.clone();
-                s.live.filter();
-                s.live.in_guide = true;
+    /// The sport and TV pages' own data, while they show.
+    fn poll_feeds(&mut self, tx: &mut Tx) {
+        let clock = self.clock;
+        let g = &mut self.live;
+        if matches!(g.tab(), View::Sport) && !g.sport_pending && clock >= g.sport_at { self.load_sport(); }
+        let g = &mut self.live;
+        if matches!(g.tab(), View::Tv) && g.loaded && !g.tv_pending && clock >= g.tv_at {
+            g.tv_pending = true;
+            net::get(&self.handle, "/api/live/tv", |s, r: Result<TvFeed, String>, tx| {
+                let g = &mut s.live;
+                g.tv_pending = false;
+                match r {
+                    Ok(mut f) => {
+                        f.loaded = true;
+                        // Pictures come once the catalogue has been read, a minute or so after a start.
+                        g.tv_at = s.clock + if f.art.is_empty() || g.data.guide_loading { 20.0 } else { 600.0 };
+                        g.tv = f;
+                    }
+                    Err(_) => g.tv_at = s.clock + 30.0,
+                }
                 tx.instant();
-                tx.scroll_to_y(GRID, 0.0);
             });
-        browse = browse.child(card);
+        }
+        let _ = tx;
     }
-    page.child(col().gap(10.0).pt(10.0).child(section_title("Browse").pl(inset)).child(browse))
+
+    fn load_sport(&mut self) {
+        self.live.sport_pending = true;
+        net::get(&self.handle, "/api/live/sports", |s, r: Result<SportFeed, String>, tx| {
+            let g = &mut s.live;
+            g.sport_pending = false;
+            match r {
+                Ok(mut f) => {
+                    f.loaded = true;
+                    g.sport_at = s.clock + if f.loading { 2.0 } else if f.events.iter().any(|e| e.live) { 45.0 } else { 300.0 };
+                    g.sport = f;
+                    g.hide_ways();
+                }
+                Err(_) => g.sport_at = s.clock + 15.0,
+            }
+            tx.instant();
+        });
+    }
+
+    /// Plays the first of a channel's or game's streams that opens.
+    pub(super) fn watch_keys(&mut self, title: &str, keys: &[String]) {
+        let known: Vec<String> = if self.live.data.channels.is_empty() { keys.to_vec() } else { keys.iter().filter(|k| self.live.find(k).is_some()).cloned().collect() };
+        let Some((first, rest)) = known.split_first() else { return };
+        self.live.spare = rest.iter().take(5).cloned().collect();
+        self.live.sheet = None;
+        self.open_stream(title, &first.clone());
+    }
+
+    fn open_stream(&mut self, title: &str, key: &str) {
+        let ci = self.live.find(key);
+        if let Some(ci) = ci {
+            // Channel up and down go through the guide's list, so the channel has to be in it.
+            if !self.live.rows.contains(&ci) { self.live.group = Group::All; self.live.filter(); }
+        }
+        let subtitle = ci.map(|ci| self.live.data.channels[ci].category.clone());
+        self.play(Playing { title: title.to_string(), subtitle, media_key: format!("live|{key}"), ..Default::default() }, vec![]);
+    }
+
+    /// The next copy of what's playing, after one wouldn't open. False when there are no more.
+    pub(crate) fn next_copy(&mut self) -> bool {
+        if self.live.spare.is_empty() { return false; }
+        let key = self.live.spare.remove(0);
+        let Some(title) = self.play.as_ref().map(|p| p.item.title.clone()) else { return false };
+        self.open_stream(&title, &key);
+        true
+    }
+
+    /// Plays a programme that has been on, from its channel's catch-up.
+    pub(super) fn watch_past(&mut self, title: &str, channel: &str, key: &str, start: i64, end: i64) {
+        // Broadcasts run late, so a few minutes over.
+        let minutes = (end.min(now()) - start) / MIN + 5;
+        self.live.spare.clear();
+        self.play(Playing { title: title.to_string(), subtitle: Some(channel.to_string()), media_key: format!("past|{key}|{start}|{minutes}"), ..Default::default() }, vec![]);
+    }
+
+    // ---- reminders ---------------------------------------------------------------------------------------------------
+
+    pub(super) fn reminded(&self, id: &str) -> bool { self.prefs.reminders.iter().any(|r| r.id == id) }
+
+    pub(super) fn toggle_reminder(&mut self, r: crate::prefs::Reminder) {
+        if self.reminded(&r.id) { self.prefs.reminders.retain(|x| x.id != r.id); } else { self.prefs.reminders.push(r); }
+        self.prefs.save();
+    }
+
+    pub(super) fn toggle_team_reminder(&mut self, team: String) {
+        if self.prefs.remind_teams.contains(&team) { self.prefs.remind_teams.retain(|t| *t != team); } else { self.prefs.remind_teams.push(team); self.live.sport_at = 0.0; }
+        self.prefs.save();
+    }
+
+    /// Shows a banner when something asked about starts, wherever in the app the user is. The app has to be open.
+    pub(crate) fn poll_reminders(&mut self, tx: &mut Tx) -> bool {
+        if self.live.banner.as_ref().is_some_and(|b| self.clock > b.until) { self.live.banner = None; tx.animated(); return true; }
+        if self.prefs.reminders.is_empty() && self.prefs.remind_teams.is_empty() { return false; }
+        // Teams' games are only known from the schedule, so it's read now and then when nothing else asks for it.
+        if !self.prefs.remind_teams.is_empty() && !self.live.sport_pending && self.clock >= self.live.sport_at {
+            self.load_sport();
+            if !self.live.view_is_sport() { self.live.sport_at = self.clock + 1800.0; }
+        }
+        let t = now();
+        let due = |at: i64| (0..15 * MIN).contains(&(t - at));
+        let games = self.live.sport.events.iter().filter(|e| due(e.start) && !e.done && e.sides.iter().any(|x| self.prefs.remind_teams.contains(&x.id)))
+            .map(|e| crate::prefs::Reminder { id: e.id.clone(), title: e.title.clone(), at: e.start, keys: e.best().map(|w| w.keys.clone()).unwrap_or_default() });
+        let next = self.prefs.reminders.iter().filter(|r| due(r.at)).cloned().chain(games).find(|r| !self.live.reminded.contains(&r.id));
+        let old = self.prefs.reminders.len();
+        self.prefs.reminders.retain(|r| t - r.at < 15 * MIN);
+        if self.prefs.reminders.len() != old { self.prefs.save(); }
+        tx.wake_after_key(rune::WakeKey::new(0x52454d49), Duration::from_secs(20));
+        let Some(r) = next else { return false };
+        self.live.reminded.insert(r.id.clone());
+        // Its streams as they are now: they're often named only on the day.
+        let keys = self.live.event(&r.id).and_then(|e| e.best()).map(|w| w.keys.clone()).unwrap_or(r.keys);
+        self.live.banner = Some(Banner { title: r.title, keys, until: self.clock + 45.0 });
+        tx.animated();
+        true
+    }
+}
+
+impl Guide {
+    fn view_is_sport(&self) -> bool { self.tab() == View::Sport }
+
+    /// The parental controls apply to a game's streams too.
+    fn hide_ways(&mut self) {
+        if self.hidden.is_empty() || self.data.channels.is_empty() { return; }
+        let hidden: std::collections::HashSet<&str> = self.data.channels.iter().filter(|c| self.hidden.contains(&c.category)).map(|c| c.key.as_str()).collect();
+        for e in &mut self.sport.events {
+            for w in &mut e.ways {
+                let before = w.keys.len();
+                w.keys.retain(|k| !hidden.contains(k.as_str()));
+                w.stations.retain(|(_, k)| !hidden.contains(k.as_str()));
+                w.count = w.count.saturating_sub(before - w.keys.len());
+            }
+            e.ways.retain(|w| !w.keys.is_empty());
+        }
+    }
+}
+
+/// "76ers at Lakers is starting", over any page and the player.
+pub(super) fn banner(s: &State, w: f32) -> Option<El> {
+    let b = s.live.banner.as_ref()?;
+    let (title, keys) = (b.title.clone(), b.keys.clone());
+    let wide = (w - 32.0).min(460.0);
+    let mut r = glass(row().key("live-banner").w(wide).min_h(60.0).py(10.0).pl(18.0).pr(10.0).gap(12.0).radius(18.0).items_center(), 32.0, 0.8).border(1.0, white(0.18))
+        .child(col().grow(1.0).shrink().gap(2.0).child(label(b.title.clone(), 15.0, 600.0, c(INK)).truncate()).child(label("Starting now", 13.0, 400.0, c(DIM))));
+    if !keys.is_empty() {
+        r = r.child(pick("banner-watch".into(), "Watch", true).tv().on_press(move |s: &mut State| { s.live.banner = None; s.watch_keys(&title, &keys); }));
+    }
+    r = r.child(el().key("banner-close").size(36.0, 36.0).radius(18.0).center().hover_fill(white(0.14)).cursor(Cursor::Pointer).help("Dismiss")
+        .child(icon(&icons::CLOSE, 16.0).color(white(0.8))).tv().on_press(|s: &mut State| s.live.banner = None));
+    Some(el().key("live-banner-at").pin(Some(((w - wide) / 2.0).max(16.0)), Some(18.0), None, None).child(r))
+}
+
+/// The open list of copies or stations.
+pub(super) fn sheet(s: &State, w: f32, h: f32) -> Option<El> {
+    let sheet = s.live.sheet.as_ref()?;
+    let wide = (w - 32.0).min(460.0);
+    let count = sheet.rows.len();
+    let list = col().key("sheet-rows").w_full().growth(GrowthSpec::default()).virtual_rows(count, 62.0,
+        |_: &State, i| Cow::Owned(format!("sheet-{i}")),
+        |s: &State, i| {
+            let Some((name, note, keys)) = s.live.sheet.as_ref().and_then(|x| x.rows.get(i)) else { return el().h(62.0) };
+            let (title, keys) = (s.live.sheet.as_ref().map(|x| x.title.clone()).unwrap_or_default(), keys.clone());
+            let row = line(Line { key: format!("sheet-row-{i}"), title: name.clone(), sub: note.clone(), note: None, first: false, play: true }).h(56.0);
+            let row = if i == 0 { row.tv_first() } else { row.tv() };
+            el().w_full().h(62.0).child(row.on_press(move |s: &mut State| s.watch_keys(&title, &keys)))
+        });
+    let body = col().key("live-sheet").w(wide).padding(20.0).gap(14.0).radius(20.0).fill(c(0x1B1B1B)).border(1.0, white(0.14))
+        .child(row().items_center().gap(12.0).child(label(sheet.title.clone(), 18.0, 700.0, c(INK)).truncate().grow(1.0).shrink())
+            .child(pick("sheet-close".into(), "Close", false).tv().on_press(|s: &mut State| s.live.sheet = None)))
+        .child(col().key("sheet-list").w_full().h((count as f32 * 62.0).min(h - 190.0)).scroll(ScrollSpec::default()).child(list));
+    Some(el().key("live-sheet-shade").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(black(0.6)).center()
+        .on_press(|s: &mut State| s.live.sheet = None).child(body.on_press(|_: &mut State| {}).tv_scope()))
 }

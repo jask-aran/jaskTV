@@ -36,6 +36,9 @@ pub struct Prefs {
     pub hidden: Vec<String>,
     /// Show hidden categories anyway (set from the parental controls, behind the PIN).
     pub hidden_unlocked: bool,
+    /// Games and programmes to be told about when they start, and teams to be told about every time. This device only.
+    pub reminders: Vec<Reminder>,
+    pub remind_teams: Vec<String>,
     /// The one-time welcome choice was made (sign in, add a playlist, use a server, or not now): never shown again.
     pub welcomed: bool,
     /// A server entered by hand (Settings / welcome): its address, and its access secret when it has one.
@@ -43,6 +46,11 @@ pub struct Prefs {
     pub server_base: String,
     pub server_secret: String,
 }
+
+/// `at`: when it starts (ms). `keys`: the channels to open, best first.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Reminder { pub id: String, pub title: String, pub at: i64, pub keys: Vec<String> }
 
 /// A hash of a PIN, so the settings file doesn't hold it as written. The same hash the Compose app
 /// syncs (SHA-256 of "opentv-pin::<pin>"), so a PIN set here unlocks there and the other way round.
@@ -52,7 +60,7 @@ pub fn pin_hash(pin: &str) -> String {
 }
 
 impl Default for Prefs {
-    fn default() -> Self { Prefs { size: 0, glass: 1, background: 0, reduce_motion: false, autoplay: true, audio_language: 0, source_height: 0, subtitles: 0, match_frame_rate: true, fill: false, volume: 1.0, tmdb_key: String::new(), omdb_key: String::new(), pin: String::new(), hidden: Vec::new(), hidden_unlocked: false, welcomed: false, server_base: String::new(), server_secret: String::new() } }
+    fn default() -> Self { Prefs { size: 0, glass: 1, background: 0, reduce_motion: false, autoplay: true, audio_language: 0, source_height: 0, subtitles: 0, match_frame_rate: true, fill: false, volume: 1.0, tmdb_key: String::new(), omdb_key: String::new(), pin: String::new(), hidden: Vec::new(), hidden_unlocked: false, reminders: Vec::new(), remind_teams: Vec::new(), welcomed: false, server_base: String::new(), server_secret: String::new() } }
 }
 
 #[cfg(target_os = "android")]
