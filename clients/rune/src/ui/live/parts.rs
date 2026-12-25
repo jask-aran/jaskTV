@@ -161,8 +161,8 @@ pub(super) fn ring(e: El, on: bool) -> El {
 pub(super) fn tick() -> El { el().size(20.0, 20.0).radius(10.0).center().fill(c(PAPER)).child(icon(&icons::CHECK, 14.0).color(Color::BLACK)) }
 
 /// How far a card grows under the pointer or the remote, as the app's other cards do: further on a TV, where it's what
-/// says which one you're on. A row of cards runs from one
-/// edge of the screen to the other, with room above and below, so neither the growth nor the ring is cut off.
+/// says which one you're on. Its rows of cards run edge to edge, with room above and below, so neither the growth nor
+/// the ring is cut off.
 fn growth() -> f32 { if on_tv() { 1.06 } else { 1.03 } }
 
 fn lifted(e: El) -> El { if on_tv() { e.focus_ring(2.0, 3.0, Color::WHITE) } else { e } }
