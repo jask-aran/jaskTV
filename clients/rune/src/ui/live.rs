@@ -659,7 +659,7 @@ fn select_group(s: &mut State, i: usize, tx: &mut Tx) {
 fn picker(g: &Guide, p: Page, h: f32) -> El {
     let group = g.picker == Some(Picker::Group);
     // Under the button that opened it: the groups' stands beside the tabs, except on a phone.
-    let (x, y) = match (group, p.fit) { (false, Fit::Tv) => (0.0, 72.0), (false, _) => (0.0, 90.0), (_, Fit::Tv) => (185.0, 32.0), (_, Fit::Phone) => (0.0, 46.0), _ => (208.0, 46.0) };
+    let (x, y) = match (group, p.fit) { (false, Fit::Tv) => (0.0, 64.0), (false, _) => (0.0, 90.0), (_, Fit::Tv) => (185.0, 30.0), (_, Fit::Phone) => (0.0, 46.0), _ => (208.0, 46.0) };
     let count = if group { g.groups.len() } else { 4 };
     let list = col()
         .key("guide-choices")
@@ -856,7 +856,7 @@ fn guide_page(s: &State, w: f32, h: f32) -> El {
     let left = g.left();
     let mut controls = row()
         .w_full()
-        .h(if p.tv() { 28.0 } else { 42.0 })
+        .h(if p.tv() { 24.0 } else { 42.0 })
         .gap(if p.phone() { 8.0 } else { 14.0 })
         .items_center()
         .children((!p.phone()).then(|| switch(s, p)))
@@ -880,12 +880,12 @@ fn guide_page(s: &State, w: f32, h: f32) -> El {
     }
     let at = px(g.now - left);
     let mut ruler = el().size(width - side, 46.0).clip_rounded(0.0);
+    let now_on = at >= 0.0 && at < width - side && !g.rows.is_empty();
     let first = left - left.rem_euclid(30 * MIN);
     for n in 0..=(span / (30 * MIN) + 1) {
         let t = first + n * 30 * MIN;
-        if (px(t - left) + 28.0 - at).abs() > 58.0 && px(t - left) + 58.0 < width - side { ruler = ruler.child(label(clock(t), 13.0, 500.0, c(DIM)).absolute(px(t - left), 15.0)); }
+        if (!now_on || (px(t - left) + 28.0 - at).abs() > 58.0) && px(t - left) + 58.0 < width - side { ruler = ruler.child(label(clock(t), 13.0, 500.0, c(DIM)).absolute(px(t - left), 15.0)); }
     }
-    let now_on = at >= 0.0 && at < width - side && !g.rows.is_empty();
     if now_on { ruler = ruler.child(now_pill(g.now).absolute((at - 25.0).max(0.0), 13.0)); }
     let days = (left - g.now.div_euclid(MIN) * MIN + local(g.now) * MIN)
         .div_euclid(DAY)
@@ -905,13 +905,13 @@ fn guide_page(s: &State, w: f32, h: f32) -> El {
         .absolute(p.inset, super::header() + if p.tv() { 0.0 } else { 8.0 } + above)
         .size(width, height)
         // Under the rows, so it shows between them and never runs through a title.
-        .children(now_on.then(|| el().pin(Some(side + at - 0.75), Some(if p.tv() { 70.0 } else { 84.0 }), None, Some(0.0)).w(1.5).fill(c(0xD0393F))))
+        .children(now_on.then(|| el().pin(Some(side + at - 0.75), Some(if p.tv() { 66.0 } else { 84.0 }), None, Some(0.0)).w(1.5).fill(c(0xD0393F))))
         .child(controls)
         .child(header);
     let trouble = g.error.filter(|_| !g.rows.is_empty());
     if let Some(e) = trouble { root = root.child(label(e, 13.0, 500.0, white(0.8)).h(24.0)); }
     if g.rows.is_empty() {
-        root = root.child(message(if g.error.is_some() {
+        root = root.child(blank(p, if g.error.is_some() {
             "Couldn’t load channels. Retrying…"
         } else if !g.loaded {
             "Loading channels…"
@@ -921,7 +921,7 @@ fn guide_page(s: &State, w: f32, h: f32) -> El {
             "No sports channels in the guide right now."
         } else {
             "No channels yet. Check your playlists in Settings."
-        }).h(360.0));
+        }));
     } else {
         let rows = col()
             .key("guide-rows")
@@ -940,7 +940,7 @@ fn guide_page(s: &State, w: f32, h: f32) -> El {
             col()
                 .key(GRID)
                 .w_full()
-                .h(height - if p.tv() { 74.0 } else { 88.0 } - if trouble.is_some() { 24.0 } else { 0.0 })
+                .h(height - if p.tv() { 70.0 } else { 88.0 } - if trouble.is_some() { 24.0 } else { 0.0 })
                 .scroll_xy()
                 .on_scroll_offset_state(|s: &mut State, pos, tx| {
                     if s.live.x == pos.offset[0] {

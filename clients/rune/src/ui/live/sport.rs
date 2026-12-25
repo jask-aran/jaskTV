@@ -59,7 +59,7 @@ pub(super) fn page(s: &State, w: f32, h: f32) -> El {
     if g.sport.loaded && g.sport.followed.is_empty() { return nothing_followed(s, p); }
     if p.tv() { return tv_page(s, p, h); }
     let mut page = scroll_page(p, if p.phone() { 14.0 } else { 18.0 }).child(top(s, p));
-    if let Some(words) = waiting(g) { return page.child(message(words).w(p.width).h(360.0)); }
+    if let Some(words) = waiting(g) { return page.child(blank(p, words)); }
     let only = g.only.as_deref();
     let weekend = only.filter(|k| g.is_meeting(k)).map(|k| g.weekend(k)).unwrap_or_default();
     if !weekend.is_empty() { return page.child(weekend_page(s, p, &weekend)); }
@@ -259,7 +259,8 @@ fn span_bar(s: &State, all: &[Ev], info: &SportInfo, w: f32) -> El {
     let (note, ink) = if info.meeting { (if e.live { format!("{} now", e.session.clone().unwrap_or_default()) } else { format!("{}, {} {}", e.session.clone().unwrap_or_default(), &weekday(day_of(e.start))[..3], clock(e.start)) }, if e.live { RED_TEXT } else { DIM }) }
         else if e.live { ([e.detail.clone().filter(|_| !slim).map(|d| d.split(',').next().unwrap_or("").to_string()), e.sides.iter().find(|x| x.score.is_some()).and_then(|x| Some(format!("{} {}", x.short, x.score.clone()?)))].into_iter().flatten().collect::<Vec<_>>().join(", "), RED_TEXT) }
         else { (e.detail.clone().unwrap_or_default(), DIM) };
-    r = r.child(label(note, if w < 340.0 { 12.0 } else { 14.0 }, 600.0, c(ink)).truncate()).child(el().grow(1.0));
+    let note = label(note, if w < 340.0 { 12.0 } else { 14.0 }, 600.0, c(ink));
+    r = r.child(if info.meeting { note } else { note.truncate() }).child(el().grow(1.0));
     if have { r = r.child(dot(GREEN, 7.0)); }
     if !info.meeting && w > 520.0 { let (a, b) = clock_parts(e.first_day.unwrap_or(e.start)); r = r.child(label(format!("{a}{b} each day"), 13.0, 400.0, c(DIM))); }
     let (id, sport) = (e.id.clone(), e.sport.clone());
@@ -359,7 +360,7 @@ fn phone_day(s: &State, p: Page) -> El {
         if live {
             foot = foot.children(e.detail.clone().or_else(|| e.session.clone()).map(|d| label(d, 13.0, 600.0, c(RED_TEXT)).truncate().shrink())).children(e.close.then(close_tag)).child(el().grow(1.0));
             let n = e.streams();
-            foot = foot.children(if n > 0 { Some(plural(n, "stream")) } else { e.having() }.map(|x| label(x, 13.0, 400.0, c(DIM)).truncate().max_w(130.0)));
+            foot = foot.child(if n > 0 { label(plural(n, "stream"), 13.0, 400.0, c(DIM)) } else { label(e.having().unwrap_or_default(), 13.0, 400.0, c(DIM)).truncate().max_w(130.0) });
         } else if e.done { foot = foot.child(label(e.detail.clone().unwrap_or_else(|| "Ended".into()), 13.0, 400.0, c(DIM)).truncate()); }
         else if let Some(have) = e.having() { foot = foot.child(dot(GREEN, 7.0)).child(label(have, 13.0, 600.0, c(GREEN)).truncate().shrink()); }
         else { foot = foot.child(label(about(s, e), 13.0, 400.0, c(DIM)).truncate()); }
@@ -480,7 +481,7 @@ fn game_panel(s: &State, p: Page, e: Ev) -> El {
 pub(super) fn game_page(s: &State, id: &str, w: f32, _h: f32) -> El {
     let p = Page::of(w);
     let g = &s.live;
-    let Some(e) = g.event(id) else { return scroll_page(p, 14.0).child(row().child(back_button(false))).child(message("This game isn’t in the schedule any more.").w(p.width)) };
+    let Some(e) = g.event(id) else { return scroll_page(p, 14.0).child(row().child(back_button(false))).child(blank(p, "This game isn’t in the schedule any more.")) };
     // With room beside it, the ways to watch stand in a panel at the right.
     let two = p.wide() || p.tv();
     let wide = if two { p.width - p.panel - 28.0 } else { p.width.min(760.0) };
@@ -805,10 +806,11 @@ fn tv_page(s: &State, p: Page, h: f32) -> El {
     let tabs = row().w(p.width).items_center().gap(14.0).child(switch(s, p)).child(el().grow(1.0))
         .child(pick("sport-choose".into(), "Choose sports", false).tv().on_press(|s: &mut State, tx: &mut Tx| open_choose(s, tx)));
     let page = col().key("page").w_full().h_full().pt(super::super::header()).gap(9.0).child(tabs.ml(p.inset));
-    if let Some(words) = waiting(g) { return page.child(message(words).w(p.width).h(300.0).ml(p.inset)); }
+    if let Some(words) = waiting(g) { return page.child(blank(p, words).ml(p.inset)); }
     let upcoming: Vec<Ev> = (today..today + 7).flat_map(|d| g.on(d, None)).filter(|e| !e.done).collect();
     let focus = g.focus(&upcoming);
-    let mut rows = col().key("live-rows").w_full().h((h - super::super::header() - 24.0 - 9.0 - 170.0 - 12.0).max(120.0)).scroll(ScrollSpec { stick_bottom: false }).gap(3.0).pb(20.0);
+    let above = if focus.is_some() { 179.0 } else { 0.0 };
+    let mut rows = col().key("live-rows").w_full().h((h - super::super::header() - 24.0 - 9.0 - above - 3.0).max(120.0)).scroll(ScrollSpec { stick_bottom: false }).gap(3.0).pb(20.0);
     for key in &g.sport.followed {
         let Some(info) = g.sport_info(key) else { continue };
         let mut seen = std::collections::HashSet::new();

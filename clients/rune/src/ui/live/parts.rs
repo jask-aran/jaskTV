@@ -47,7 +47,7 @@ pub(super) fn scroll_page(p: Page, gap: f32) -> El {
     // On a TV, whatever the remote reaches stops short of the bar and the bottom edge, with its heading in view.
     let page = col().key("page").w_full().h_full().scroll(ScrollSpec { stick_bottom: false });
     let page = if p.tv() { page.scroll_margin(super::super::header() + 40.0) } else { page };
-    page.pl(p.inset).pt(super::super::header() + 8.0).pb(48.0 + foot()).gap(gap)
+    page.pl(p.inset).pt(super::super::header() + if p.tv() { 0.0 } else { 8.0 }).pb(48.0 + foot()).gap(gap)
 }
 
 /// Sport, TV and Guide, as one switch (separate pills on a TV, where focus moves between them).
@@ -87,6 +87,11 @@ pub(super) fn pick(key: String, name: &str, on: bool) -> El {
 pub(super) fn chips(p: Page, key: &str, list: Vec<El>) -> El {
     if p.phone() { row().key(key.to_string()).w(p.width + 16.0).scroll_x().gap(8.0).pr(16.0).children(list) }
     else { row().key(key.to_string()).gap(10.0).flex_wrap().shrink().children(list) }
+}
+
+/// A page with nothing to show yet, or that couldn't load: why, in the middle.
+pub(super) fn blank(p: Page, words: &str) -> El {
+    col().w(p.width).h(if p.tv() { 300.0 } else { 360.0 }).center().child(label(words, if p.tv() { 14.0 } else { 16.0 }, 400.0, c(DIM)).wrap().align(Align::Center).max_w(p.width))
 }
 
 pub(super) fn heading(title: &str, sub: Option<String>) -> El {

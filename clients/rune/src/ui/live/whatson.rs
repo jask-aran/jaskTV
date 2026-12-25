@@ -98,7 +98,7 @@ pub(super) fn page(s: &State, w: f32, h: f32) -> El {
     let g = &s.live;
     if g.data.channels.is_empty() {
         let words = if g.error.is_some() { "Couldn’t load channels. Retrying…" } else if g.loaded { "No channels yet. Check your playlists in Settings." } else { "Loading channels…" };
-        return scroll_page(p, 14.0).child(row().child(switch(s, p))).child(message(words).w(p.width).h(360.0));
+        return scroll_page(p, 14.0).child(row().child(switch(s, p))).child(blank(p, words));
     }
     match p.fit { Fit::Tv => tv_page(s, p, h), Fit::Phone => phone_page(s, p), _ => wide_page(s, p) }
 }
@@ -159,7 +159,6 @@ fn wide_page(s: &State, p: Page) -> El {
     let shown: Vec<usize> = sections.iter().flat_map(|x| x.2.iter().copied()).collect();
     let focus = g.chosen_programme(&shown);
     let mut board = col().w(p.width).gap(8.0).child(el().w(1.5).pin(Some(LEAD + at - 0.75), Some(22.0), None, Some(0.0)).fill(c(0xD0393F))).child(ruler);
-    if g.data.guide_loading && !shown.iter().any(|&i| g.showing(i).is_some()) { board = board.child(label("Loading the programme guide. Channels are ready to watch.", 14.0, 400.0, c(DIM))); }
     for (n, (title, sub, list, mine)) in sections.into_iter().enumerate() {
         if list.is_empty() && n > 0 { continue; }
         let key = format!("tv-rows-{title}");
@@ -231,7 +230,7 @@ fn channel_row(s: &State, p: Page, card: usize, from: i64, scale: f32, focus: Op
         line = line.child(row().key("prog-none").w(width).h(H).px(16.0).radius(10.0).items_center().fill(c(0x181818)).hover_fill(c(0x222222)).press_fill(c(0x2C2C2C)).cursor(Cursor::Pointer)
             .child(label(if g.data.guide_loading { "Loading guide…".to_string() } else { format!("Watch {}", cd.name) }, 14.0, 500.0, c(DIM))).tv().on_press(move |s: &mut State| watch_card(s, card)));
     }
-    let name = col().key("chan").w(LEAD).h(H).justify_center().cursor(Cursor::Pointer).help(format!("Watch {}", cd.name)).child(mark(s, cd, 58.0, 40.0, 13.0)).tv().on_press(move |s: &mut State| watch_card(s, card));
+    let name = col().key("chan").w(LEAD).h(H).justify_center().cursor(Cursor::Pointer).help(format!("Watch {}", cd.name)).child(mark(s, cd, if cd.logo.is_some() { 58.0 } else { 66.0 }, 40.0, 12.5)).tv().on_press(move |s: &mut State| watch_card(s, card));
     row().key(format!("tvrow-{}", cd.key)).w(p.width).child(name).child(line)
 }
 
@@ -408,7 +407,8 @@ fn tv_page(s: &State, p: Page, h: f32) -> El {
         .child(pick("tv-edit".into(), if mine { "Edit your channels" } else { "Choose your channels" }, false).tv().on_press(|s: &mut State, tx: &mut Tx| open_picker(s, tx)))
         .child(pick("tv-all".into(), "All channels", false).tv().on_press(|s: &mut State, tx: &mut Tx| s.live_view(View::Channels, tx)));
     let hero_h = 160.0;
-    let mut rows = col().key("live-rows").w_full().h((h - super::super::header() - 24.0 - 9.0 - hero_h - 12.0).max(120.0)).scroll(ScrollSpec { stick_bottom: false }).gap(4.0).pb(20.0);
+    let above = if focus.is_some() { hero_h + 9.0 } else { 0.0 };
+    let mut rows = col().key("live-rows").w_full().h((h - super::super::header() - 24.0 - 9.0 - above - 3.0).max(120.0)).scroll(ScrollSpec { stick_bottom: false }).gap(4.0).pb(20.0);
     let shelf = |title: String, line: String, cards: Vec<El>| col().key(line.clone()).w_full().child(label(title, 14.0, 700.0, c(INK)).pl(p.inset)).child(row().key(format!("{line}-cards")).w_full().scroll_x().scroll_margin(p.inset).gap(11.0).pt(9.0).pb(4.0).pl(p.inset).pr(48.0).children(cards));
     let cards: Vec<El> = lead.iter().take(40).map(|&i| {
         let cd = &g.data.cards[i];

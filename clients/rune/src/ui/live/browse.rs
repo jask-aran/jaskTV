@@ -218,7 +218,7 @@ pub(super) fn picker_page(s: &State, w: f32) -> El {
             let key = cd.key.clone();
             let mut t = ring(col().key(format!("mine-{}", cd.key)).w(each).h(h).px(if tv { 8.0 } else { 12.0 }).py(if tv { 7.0 } else { 11.0 }).gap(4.0).radius(12.0).justify_end().cursor(Cursor::Pointer), on);
             if cd.logo.is_some() { t = t.child(row().h(if tv { 24.0 } else { 38.0 }).items_center().child(mark(s, cd, (each - 24.0).min(74.0), if tv { 24.0 } else { 38.0 }, 13.0))).child(label(cd.name.clone(), if tv { 11.5 } else { 14.0 }, 600.0, c(INK)).truncate()); }
-            else { t = t.child(label(cd.name.clone(), if tv { 13.0 } else { 16.0 }, 600.0, c(INK)).wrap().max_lines(3)); }
+            else { t = t.child(label(cd.name.clone(), if tv { 13.0 } else if p.phone() { 14.0 } else { 16.0 }, 600.0, c(INK)).wrap().max_lines(3)); }
             t = t.child(label(plural(cd.copies.len(), "stream"), if tv { 10.0 } else { 12.0 }, 400.0, c(DIM)));
             if on { t = t.child(el().pin(None, Some(9.0), Some(9.0), None).child(tick())); }
             grow(t).tv().on_press(move |s: &mut State| if let Some(o) = &mut s.live.order { if let Some(at) = o.iter().position(|k| *k == key) { o.remove(at); } else { o.push(key.clone()); } })
