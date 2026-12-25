@@ -1,0 +1,761 @@
+//! What is on, and where: the guide's programmes, the sports schedules and the provider's event slots joined into
+//! one list of [`Listing`]s, each with every [`Way`] to watch it. A game and an ordinary programme are the same
+//! kind of thing here; a game only has more evidence to go by.
+
+use super::channels::{Channels, EventSlot, LiveChannel};
+use super::classify::Genre;
+use super::events::{
+    slot_day, slot_names, slot_title, sport_by_key, title_words, Shape, SlotState, SportEvent, Wanted, DAY, HOUR, MINUTE,
+};
+use super::{names, rx};
+use crate::matching::fold_superscripts;
+use regex::Regex;
+use serde::Serialize;
+use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
+
+/// How we know a stream shows something. Strongest first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Evidence {
+    /// The provider's own event slot names it.
+    Slot,
+    /// The guide lists it on the channel at that time.
+    Guide,
+    /// The schedule names the network, and we have the channel.
+    Broadcaster,
+    /// The series' own channel (Sky Sports F1).
+    Dedicated,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum When {
+    Now,
+    Later,
+    Replay,
+}
+
+/// One way to watch a listing.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Way {
+    pub title: String,
+    pub region: String,
+    pub logo: Option<String>,
+    pub evidence: Evidence,
+    pub when: When,
+    /// The streams to try, best first.
+    pub copies: Vec<String>,
+}
+
+/// Something on TV now or soon.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Listing {
+    pub id: String,
+    pub title: String,
+    /// The [`super::events::SPORTS`] key, for sport.
+    pub sport: Option<String>,
+    pub genre: Genre,
+    /// Missing for a slot whose event no schedule lists.
+    pub start: Option<i64>,
+    pub end: Option<i64>,
+    pub on: bool,
+    pub finished: bool,
+    /// The scheduled event, when a schedule lists it.
+    pub event: Option<SportEvent>,
+    /// Strongest evidence first. An event with none is still listed: it is on, just not on these channels.
+    pub ways: Vec<Way>,
+}
+
+/// Ways listed for one thing: past this they are more of the same.
+const WAYS: usize = 8;
+
+/// A programme on one channel.
+struct Airing<'a> {
+    channel: &'a LiveChannel,
+    title: &'a str,
+    /// [`title_words`], for programmes that may be a game.
+    words: String,
+    sport: Option<&'static str>,
+    start: i64,
+    end: i64,
+    /// Highlights, previews, magazine shows: about a sport, not one being played.
+    replay: bool,
+    matchup: bool,
+}
+
+/// What a programme's title says, worked out once per title.
+#[derive(Clone, Copy, Default)]
+struct Title {
+    sport: Option<&'static str>,
+    matchup: bool,
+    replay: bool,
+    filler: bool,
+}
+
+/// A programme in a guide: start, end, title.
+pub type Programme = (i64, i64, String);
+
+pub struct Finder<'a> {
+    channels: &'a Channels,
+    /// Those with something to match.
+    slots: Vec<&'a EventSlot>,
+    airings: Vec<Airing<'a>>,
+    by_key: HashMap<String, Vec<&'a LiveChannel>>,
+    regions: &'a [String],
+    now: i64,
+}
+
+impl<'a> Finder<'a> {
+    /// `guide` gives a guide id's programmes, in time order. `regions`: the ones the viewer picked, or none for all.
+    pub fn new(
+        channels: &'a Channels,
+        guide: impl Fn(&str) -> Option<&'a [Programme]>,
+        regions: &'a [String],
+        now: i64,
+    ) -> Self {
+        let slots = channels.slots.iter().filter(|s| !s.words.is_empty()).collect();
+        let mut by_key: HashMap<String, Vec<&LiveChannel>> = HashMap::new();
+        for c in &channels.channels {
+            by_key.entry(names::key(&names::clean(&c.name))).or_default().push(c);
+            if c.key.contains(":call:") {
+                by_key.entry(c.key.clone()).or_default().push(c);
+            }
+        }
+        let mut titles: HashMap<&str, Title> = HashMap::new();
+        let mut airings = Vec::new();
+        for channel in &channels.channels {
+            // Several guides can list one channel: the first with anything on in the next day.
+            let Some(list) = channel.guides.iter().filter_map(|g| guide(g)).find_map(|l| {
+                let from = l.partition_point(|p| p.0 < now - 12 * HOUR);
+                let day = &l[from..l.partition_point(|p| p.0 < now + DAY)];
+                day.iter().any(|p| p.1 > now).then_some(day)
+            }) else {
+                continue;
+            };
+            for (start, end, title) in list.iter().filter(|p| p.1 > now) {
+                let t = *titles.entry(title).or_insert_with(|| read_title(title));
+                let sporting = t.sport.is_some() || (t.matchup && channel.genre == Genre::Sports);
+                // Later programmes are only of interest here when they may be a game; the guide page has the rest.
+                if t.filler || (*start > now && !sporting && !t.matchup) {
+                    continue;
+                }
+                airings.push(Airing {
+                    channel,
+                    title: title.trim(),
+                    words: if t.matchup || t.sport.is_some() { title_words(title) } else { String::new() },
+                    sport: t.sport,
+                    start: *start,
+                    end: *end,
+                    replay: t.replay,
+                    matchup: t.matchup,
+                });
+            }
+        }
+        Finder { channels, slots, airings, by_key, regions, now }
+    }
+
+    fn home(&self, region: &str) -> bool {
+        self.regions.iter().any(|r| r == region)
+    }
+
+    /// Everything on now or coming up: the followed sports' events, then what the guide has on in the viewer's
+    /// regions, then slots naming a followed sport that no schedule lists.
+    pub fn listings(&self, events: &[SportEvent], followed: &[String]) -> Vec<Listing> {
+        let mut taken: HashSet<usize> = HashSet::new();
+        let mut used: HashSet<String> = HashSet::new();
+        let mut out: Vec<Listing> = Vec::new();
+        let dedicated: HashMap<&str, Vec<&LiveChannel>> = followed
+            .iter()
+            .filter(|s| sport_by_key(s).is_some_and(|s| s.shape == Shape::Meeting))
+            .map(|s| (s.as_str(), self.sport_channels(s).into_iter().take(3).collect()))
+            .collect();
+        for event in events {
+            let mut event = event.clone();
+            event.settle(self.now);
+            let mut ways = self.ways(&event, dedicated.get(event.sport.as_str()).map_or(&[], Vec::as_slice), &mut taken);
+            used.extend(ways.iter().filter(|w| w.evidence == Evidence::Slot).flat_map(|w| w.copies.iter().cloned()));
+            ways.truncate(WAYS);
+            out.push(Listing {
+                id: event.id.clone(),
+                title: event.title.clone(),
+                sport: Some(event.sport.clone()),
+                genre: Genre::Sports,
+                start: Some(event.start),
+                end: event.end,
+                on: event.on(self.now),
+                finished: event.finished,
+                ways,
+                event: Some(event),
+            });
+        }
+        out.extend(self.programmes(&taken));
+        out.extend(self.loose_slots(followed, &used));
+        out
+    }
+
+    fn ways(&self, event: &SportEvent, dedicated: &[&'a LiveChannel], taken: &mut HashSet<usize>) -> Vec<Way> {
+        let on = event.on(self.now);
+        let when = if on { When::Now } else { When::Later };
+        let wanted = Wanted::new(event);
+        let meeting = event.shape() == Shape::Meeting;
+        let mut ways: Vec<Way> = Vec::new();
+
+        // The provider's event slots. One naming another session of the weekend is that session's.
+        let session = session_of(event.session.as_deref().unwrap_or(&event.title));
+        let named: Vec<_> = self
+            .slots
+            .iter()
+            .filter_map(|slot| {
+                let off = slot_names(&slot.name, &slot.words, event, &wanted, self.now)?;
+                let other = session.is_some() && session_of(&slot.name).is_some_and(|s| Some(s) != session);
+                let when = match slot.state {
+                    // Only a slot that says so is a replay; one still naming a finished game is just out of date.
+                    SlotState::Replay => When::Replay,
+                    _ if event.finished => return None,
+                    // "NEXT | …" while the event is on is a later broadcast: that slot has no picture yet.
+                    SlotState::Upcoming if on => return None,
+                    _ => when,
+                };
+                (!other).then_some((slot, off, when))
+            })
+            .collect();
+        // A listing repeated daily ("Sri Lanka vs Pakistan") mustn't stand in for the right day's slot.
+        let nearest = named.iter().map(|n| n.1).min().unwrap_or(0);
+        for (slot, off, when) in named {
+            if off == nearest {
+                add(&mut ways, Way {
+                    title: slot_family(slot, Some(&event.sport)),
+                    region: slot.region.clone(),
+                    logo: slot.logo.clone(),
+                    evidence: Evidence::Slot,
+                    when,
+                    copies: vec![slot.id.clone()],
+                });
+            }
+        }
+        if !event.finished {
+            // The guide: a programme naming both sides at the time. In a race weekend one session runs at a time,
+            // so any live programme of the sport is it.
+            let networks: Vec<String> = event
+                .broadcasters
+                .iter()
+                .filter(|b| !b.contains('+'))
+                .map(|b| names::words(b))
+                .filter(|w| w.len() >= 5)
+                .collect();
+            let from = event.start - 30 * MINUTE;
+            let to = event.end.unwrap_or(event.start + 4 * HOUR);
+            for (i, a) in self.airings.iter().enumerate() {
+                if a.replay || a.start >= to || a.end <= from {
+                    continue;
+                }
+                let of_sport = a.sport == Some(event.sport.as_str());
+                // "Live: NBA Basketball" on a local station of the network the schedule gives the game to.
+                let network = || {
+                    of_sport && !a.matchup && a.channel.region == "US" && (a.start - event.start).abs() <= 45 * MINUTE && {
+                        let name = names::words(&a.channel.name);
+                        networks.iter().any(|n| name.contains(n.as_str()))
+                    }
+                };
+                if wanted.in_title(&a.words, of_sport) || (meeting && of_sport) || network() {
+                    taken.insert(i);
+                    add(&mut ways, channel_way(a.channel, Evidence::Guide, when));
+                }
+            }
+            // ESPN names American networks.
+            for c in event.broadcasters.iter().flat_map(|b| self.broadcaster(b)) {
+                add(&mut ways, channel_way(c, Evidence::Broadcaster, when));
+            }
+            // A series' own channel carries every session, before any slot is named for it. Only for race
+            // weekends: a cricket channel carries only some of the series.
+            for c in dedicated {
+                add(&mut ways, channel_way(c, Evidence::Dedicated, when));
+            }
+        }
+        // For a race weekend, a channel named for the series before a general one the guide lists: "Formula 1" on a
+        // general channel is often a feature about it.
+        let own = meeting.then(|| channel_words(&event.sport)).flatten();
+        ways.sort_by_cached_key(|w| {
+            (
+                w.when == When::Replay,
+                !own.is_some_and(|o| o.is_match(&w.title)),
+                !self.home(&w.region),
+                w.title == UNNAMED_SLOT, // "FloSports" before a plain "Event stream"
+                w.evidence,
+            )
+        });
+        ways
+    }
+
+    /// The channels a schedule's network name means. Streaming services ("ESPN+") aren't channels.
+    fn broadcaster(&self, name: &str) -> impl Iterator<Item = &'a LiveChannel> + '_ {
+        let key = if name.contains('+') || name.to_lowercase().contains("streaming") { String::new() } else { names::key(name) };
+        let mut keys = if key.len() < 2 { vec![] } else { vec![format!("{key}usa"), format!("{key}hd"), key] };
+        // A local station ("KJZZ-TV") goes by its call sign.
+        keys.extend(name.split('-').next().map(|call| format!("US:call:{call}")));
+        keys.into_iter().flat_map(|k| self.by_key.get(&k).into_iter().flatten().copied()).filter(|c| c.region == "US")
+    }
+
+    /// The guide's programmes no event took: on now in the viewer's regions, and later ones that look like a game.
+    /// The same programme at the same time on several channels is one listing.
+    fn programmes(&self, taken: &HashSet<usize>) -> Vec<Listing> {
+        let mut at: HashMap<(String, i64), usize> = HashMap::new();
+        let mut out: Vec<Listing> = Vec::new();
+        for (i, a) in self.airings.iter().enumerate() {
+            let on = a.start <= self.now;
+            if taken.contains(&i) || (!self.regions.is_empty() && !self.home(&a.channel.region)) || (!on && a.replay) {
+                continue;
+            }
+            let when = if on { When::Now } else { When::Later };
+            let way = channel_way(a.channel, Evidence::Guide, when);
+            let mut key = names::key(a.title);
+            if key.is_empty() {
+                key = a.title.to_lowercase();
+            }
+            // Guides disagree by a few minutes; either neighbouring quarter hour is the same showing.
+            let slot = (a.start + 7 * MINUTE).div_euclid(15 * MINUTE);
+            let same = [slot, slot - 1, slot + 1].iter().find_map(|s| at.get(&(key.clone(), *s)).copied());
+            if let Some(l) = same {
+                add(&mut out[l].ways, way);
+                continue;
+            }
+            at.insert((key.clone(), slot), out.len());
+            out.push(Listing {
+                id: format!("tv:{key}:{slot}"),
+                title: a.title.to_string(),
+                sport: a.sport.map(str::to_string),
+                genre: if a.sport.is_some() { Genre::Sports } else { a.channel.genre },
+                start: Some(a.start),
+                end: Some(a.end),
+                on,
+                finished: false,
+                event: None,
+                ways: vec![way],
+            });
+        }
+        for l in &mut out {
+            l.ways.truncate(WAYS);
+        }
+        out
+    }
+
+    /// Slots naming a followed sport that no schedule lists (a T10 league). When they are on isn't known.
+    fn loose_slots(&self, followed: &[String], used: &HashSet<String>) -> Vec<Listing> {
+        let mut out: Vec<Listing> = Vec::new();
+        for slot in &self.slots {
+            if used.contains(&slot.id) || slot.state == SlotState::Replay {
+                continue;
+            }
+            // It must name an event, not only the sport: "F1: A DRIVER" is an onboard camera, "NBA Today" a talk show.
+            let Some(sport) = followed.iter().find(|s| {
+                let Some(own) = channel_words(s) else { return false };
+                let league = s.as_str() == "cricket" && cricket_leagues().is_match(&slot.name);
+                if !league && (!own.is_match(&slot.name) || slot.words.contains(" f1 academy ")) {
+                    return false;
+                }
+                league || eventish().is_match(&slot_tag().replace(&slot.name, ""))
+            }) else {
+                continue;
+            };
+            // Out of date, or too far off. Its day ends well into the next one in another time zone.
+            if let Some(day) = slot_day(&slot.name, self.now.div_euclid(DAY)) {
+                if day * DAY + 36 * HOUR < self.now || day * DAY > self.now + 7 * DAY {
+                    continue;
+                }
+            }
+            let title = slot_title(&slot.name);
+            let on = slot.state == SlotState::Live;
+            let way = Way {
+                title: slot_family(slot, Some(sport)),
+                region: slot.region.clone(),
+                logo: slot.logo.clone(),
+                evidence: Evidence::Slot,
+                when: if on { When::Now } else { When::Later },
+                copies: vec![slot.id.clone()],
+            };
+            // The provider copies one event into several regions' groups.
+            let id = format!("slot:{sport}:{}", names::words(&title).trim().replace(' ', "-"));
+            if let Some(l) = out.iter_mut().find(|l| l.id == id) {
+                l.on |= on;
+                add(&mut l.ways, way);
+                continue;
+            }
+            out.push(Listing {
+                id,
+                title,
+                sport: Some(sport.clone()),
+                genre: Genre::Sports,
+                start: None,
+                end: None,
+                on,
+                finished: false,
+                event: None,
+                ways: vec![way],
+            });
+        }
+        out
+    }
+
+    /// The channels for one sport (F1 TV, Willow), the viewer's regions and known channels first.
+    pub fn sport_channels(&self, sport: &str) -> Vec<&'a LiveChannel> {
+        let Some(own) = channel_words(sport) else { return Vec::new() };
+        let all: Vec<&LiveChannel> = self
+            .channels
+            .channels
+            .iter()
+            .filter(|c| {
+                let theme = c.category.split_once('|').map_or(c.category.as_str(), |(_, t)| t);
+                (own.is_match(&c.name) || (own.is_match(theme) && !feed_category().is_match(theme)))
+                    && !not_live().is_match(&c.name)
+                    && !side_feed(&c.name)
+            })
+            .collect();
+        // Other regions' unknown channels only when there is little else.
+        let near: Vec<&LiveChannel> =
+            all.iter().copied().filter(|c| c.identity.is_some() || self.home(&c.region)).collect();
+        let mut pool = if near.len() >= 4 { near } else { all };
+        // Numbered feeds ("League Pass 10") last.
+        pool.sort_by_cached_key(|c| {
+            (numbered().is_match(&c.name), !self.home(&c.region), c.identity.is_none(), c.name.clone())
+        });
+        pool
+    }
+}
+
+fn channel_way(c: &LiveChannel, evidence: Evidence, when: When) -> Way {
+    Way {
+        title: c.name.clone(),
+        region: c.region.clone(),
+        logo: c.logo.clone(),
+        evidence,
+        when,
+        copies: c.copies.clone(),
+    }
+}
+
+/// Adds a way. One already listed under that name and time keeps its (stronger) evidence and gains the copies.
+fn add(ways: &mut Vec<Way>, way: Way) {
+    match ways.iter_mut().find(|w| w.title == way.title && w.when == way.when && (w.evidence == Evidence::Slot || w.region == way.region)) {
+        Some(w) => {
+            for c in way.copies {
+                if !w.copies.contains(&c) {
+                    w.copies.push(c);
+                }
+            }
+        }
+        None => ways.push(way),
+    }
+}
+
+// ---- Words -------------------------------------------------------------------------------------------------------
+
+/// How a sport's own channels, and slots, are named.
+fn channel_words(sport: &str) -> Option<&'static Regex> {
+    static WORDS: OnceLock<HashMap<&'static str, Regex>> = OnceLock::new();
+    WORDS
+        .get_or_init(|| {
+            compile(&[
+                ("f1", r"\bF1\b|FORMULA 1|FORMULA ONE"),
+                ("cricket", r"CRICKET|WILLOW"),
+                ("nba", r"\bNBA\b"),
+                ("nfl", r"NFL NETWORK|NFL RED ?ZONE"),
+                ("nhl", r"NHL NETWORK"),
+                ("mlb", r"MLB NETWORK"),
+                ("afl", r"FOX FOOTY|\bAFL\b"),
+                ("nrl", r"FOX LEAGUE|\bNRL\b"),
+                ("motogp", r"MOTO ?GP"),
+                ("indycar", r"INDY ?CAR"),
+                ("nascar", r"NASCAR"),
+                ("ufc", r"\bUFC\b"),
+            ])
+        })
+        .get(sport)
+}
+
+/// How a guide's titles name a sport. Sports always listed as a matchup need none.
+const TITLE_WORDS: &[(&str, &str)] = &[
+    ("cricket", r"cricket|\bashes\b|\btest\b.{0,24}\bday\b|\bday \d\b.{0,24}\btest\b|\bW?BBL\b|big bash|\bIPL\b|\bPSL\b|\bCPL\b|\bSA20\b|\bILT20\b|\bT20|\bT10\b|\bODI\b|one[- ]day int|sheffield shield|ranji trophy|the hundred|blackcaps|white ferns|proteas|windies"),
+    ("f1", r"formula 1|formula one|\bF1\b"),
+    ("motogp", r"moto ?gp|\bmoto[23]\b"),
+    ("indycar", r"indy ?car|indy 500"),
+    ("nascar", r"nascar"),
+    ("nba", r"\bNBA\b"),
+    ("nfl", r"\bNFL\b"),
+    ("nhl", r"\bNHL\b"),
+    ("mlb", r"\bMLB\b"),
+    ("afl", r"\bAFLW?\b"),
+    ("nrl", r"\bNRLW?\b|state of origin"),
+    ("ufc", r"\bUFC\b"),
+];
+
+fn compile(words: &[(&'static str, &str)]) -> HashMap<&'static str, Regex> {
+    words.iter().map(|(k, w)| (*k, Regex::new(&format!("(?i){w}")).expect("pattern"))).collect()
+}
+
+rx!(replay_title, r"(?i)highlights|\bhlts\b|classic|reload|replay|rewind|review|best of|in 30|preview|magazine|news|podcast|documentary|greatest|countdown|\bshow\b|talk|academy|\(R\)");
+rx!(matchup_title, r"(?i)\S\s+(v|vs\.?)\s+\S");
+// What guides write when they have nothing to say.
+rx!(filler_title, r"(?i)^\W*$|^(no (information|programme|program|data|epg)\b.*|to be announced|tba|off air|sign off|paid programm?ing|programming|teleshopping|close ?down|time ?shift \d+)\W*$");
+
+fn read_title(title: &str) -> Title {
+    static SPORTS: OnceLock<Vec<(&'static str, Regex)>> = OnceLock::new();
+    let sports = SPORTS.get_or_init(|| {
+        let mut all = compile(TITLE_WORDS);
+        TITLE_WORDS.iter().map(|(k, _)| (*k, all.remove(k).unwrap())).collect()
+    });
+    // The F1 Academy is another series.
+    let academy = title.to_lowercase().contains("f1 academy");
+    Title {
+        sport: sports.iter().find(|(k, w)| !(academy && *k == "f1") && w.is_match(title)).map(|(k, _)| *k),
+        matchup: matchup_title().is_match(title),
+        replay: replay_title().is_match(title),
+        filler: filler_title().is_match(title),
+    }
+}
+
+rx!(slot_tag, r"^\s*[A-Za-z0-9&+]{1,10}(?:\s*\d{1,3})?\s*:\s*");
+rx!(eventish, r"(?i)\b(vs?\.?|at)\s+\S|\s@\s|\bGP\b|GRAND PRIX|\bRACE\b|QUALI|PRACTICE|SPRINT|\bFP\d|\bMATCH\b|\bFINAL");
+// Slots often name only the competition. Not for channel names, where these words mean other things.
+rx!(cricket_leagues, r"(?i)\bT10\b|\bT20|\bIPL\b|\bW?BBL\b|BIG BASH|\bSA20\b|\bILT20\b|\bODI\b|SHEFFIELD SHIELD|RANJI TROPHY");
+rx!(feed_category, r"(?i)PPV|TEAM|REPLAY|EVENT|PASS");
+rx!(not_live, r"(?i)\b(REPLAY|HIGHLIGHTS|INFO)\b");
+rx!(numbered, r"\s\d{1,3}$");
+
+rx!(side_words, r"(?i)ON[ -]?B+OARD|\bBONUS\b|PIT ?LANE|DRIVER (TRACKER|CAM)|\bTRACKER\b|\bTRACKING\b|\bTIMING\b|DATA CHANNEL|-DATA\b|\bF1 CAR\b|\bCAR CAM|\bON ?CAM\b|HELICOPTER|\bAMBIENT\b|360 ?CAM");
+// "F1: A DRIVER | A F1 TEAM | ABC". The middle must be a team: a channel that merely ends "| ABC" stays.
+rx!(driver_feed, r"(?i)\|\s*[^|]*\b(TEAM|RACING|SCUDERIA|MOTORSPORTS?|F1)\b[^|]*\|\s*[A-Z]{3}\s*$");
+
+/// An onboard camera, a driver's feed, the pit lane or timing data: not something to watch the sport on.
+pub(super) fn side_feed(name: &str) -> bool {
+    side_words().is_match(name) || driver_feed().is_match(name)
+}
+
+rx!(session_name, r"(?i)\b(?:(?:FREE\s+)?PRACTICE|FP)\s*(\d)|\b(SPRINT\s+QUALI\w*|SPRINT\s+SHOOTOUT|SPRINT|QUAL\w*|RACE)\b");
+
+/// The session of a race weekend a text names.
+fn session_of(text: &str) -> Option<&'static str> {
+    let c = session_name().captures(text)?;
+    if let Some(n) = c.get(1) {
+        return Some(match n.as_str() {
+            "1" => "P1",
+            "2" => "P2",
+            "3" => "P3",
+            _ => "P",
+        });
+    }
+    let s = c[2].to_uppercase();
+    Some(match s.as_str() {
+        "RACE" => "RACE",
+        "SPRINT" => "SPRINT",
+        s if s.starts_with("SPRINT") => "SQ",
+        _ => "QUALI",
+    })
+}
+
+/// What a slot is called when its category says nothing true about it.
+const UNNAMED_SLOT: &str = "Event stream";
+rx!(slot_suffix, r"(?i)\s+(PPV|VIP|RAW|HD|60FPS|EVENTS?)\b.*$");
+
+/// The provider's name for a slot's family: "US| ESPN+ PPV" → "ESPN+". Providers file other sports' games under
+/// "SOCCER PPV", so a family named for another sport than `sport` isn't used.
+fn slot_family(slot: &EventSlot, sport: Option<&str>) -> String {
+    static FAMILIES: OnceLock<Vec<(Regex, &'static [&'static str])>> = OnceLock::new();
+    let families = FAMILIES.get_or_init(|| {
+        let all: &[(&str, &'static [&'static str])] = &[
+            (r"\b(SOCCER|FUTBOL|FÚTBOL|FUSSBALL|CALCIO)\b", &["epl", "ucl", "aleague"]),
+            (r"\bFOOTBALL\b", &["epl", "ucl", "aleague", "nfl", "ncaaf"]),
+            (r"\bCRICKET\b", &["cricket"]),
+            (r"\b(NBA|BASKETBALL)\b", &["nba", "ncaab"]),
+            (r"\bNFL\b", &["nfl"]),
+            (r"\b(NHL|HOCKEY)\b", &["nhl"]),
+            (r"\b(MLB|BASEBALL)\b", &["mlb"]),
+            (r"\b(UFC|MMA)\b", &["ufc"]),
+            (r"\bF1\b|FORMULA 1|FORMULA ONE", &["f1"]),
+            (r"MOTO ?GP", &["motogp"]),
+            (r"\bNASCAR\b", &["nascar"]),
+            (r"INDY ?CAR", &["indycar"]),
+            (r"\bAFL\b", &["afl"]),
+            (r"\bNRL\b", &["nrl"]),
+        ];
+        all.iter().map(|(w, s)| (Regex::new(&format!("(?i){w}")).expect("pattern"), *s)).collect()
+    });
+    let folded = fold_superscripts(&slot.category);
+    let family = folded.split_once('|').map_or(folded.as_str(), |(_, f)| f).trim();
+    let family = slot_suffix().replace(family, "");
+    let wrong = sport.is_some_and(|s| families.iter().any(|(w, fits)| !fits.contains(&s) && w.is_match(&family)));
+    if family.trim().is_empty() || wrong {
+        return UNNAMED_SLOT.into();
+    }
+    let word = |w: &str| {
+        let keep = w.chars().count() <= 4 || !w.chars().all(char::is_alphabetic);
+        if keep { w.to_string() } else { names::title_word(w) }
+    };
+    family.split_whitespace().map(word).collect::<Vec<_>>().join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::channels::{build, Row};
+    use super::super::events::{utc, variants, Side};
+    use super::super::identity::Identities;
+    use super::*;
+
+    const NOW: &str = "2026-11-18T01:30:00Z";
+
+    fn row(id: &str, name: &str, category: &str, guide: &str) -> Row {
+        Row { id: id.into(), name: name.into(), category: category.into(), guides: guide.split_whitespace().map(String::from).collect(), logo: None }
+    }
+    fn game() -> SportEvent {
+        let side = |names: &[&str]| Side { names: variants(names.iter().copied()), ..Default::default() };
+        SportEvent {
+            id: "g".into(), sport: "nba".into(), title: "Alpha Owls at Beta Foxes".into(),
+            sides: vec![side(&["Alpha Owls", "Owls"]), side(&["Beta Foxes", "Foxes"])],
+            start: utc("2026-11-18T01:00Z").unwrap(), live: true, broadcasters: vec!["Example Net".into(), "Svc+".into()], days: 1,
+            ..Default::default()
+        }
+    }
+    fn find(rows: &[Row], guide: &[(&str, Vec<Programme>)], events: &[SportEvent], follow: &[&str], regions: &[&str]) -> Vec<Listing> {
+        let channels = build(rows, &Identities::default());
+        let regions: Vec<String> = regions.iter().map(|r| r.to_string()).collect();
+        let follow: Vec<String> = follow.iter().map(|r| r.to_string()).collect();
+        let by_id = |id: &str| guide.iter().find(|(g, _)| *g == id).map(|(_, l)| l.as_slice());
+        Finder::new(&channels, by_id, &regions, utc(NOW).unwrap()).listings(events, &follow)
+    }
+    fn at(start: &str, end: &str, title: &str) -> Programme {
+        (utc(start).unwrap(), utc(end).unwrap(), title.into())
+    }
+
+    #[test]
+    fn a_game_gathers_every_way_to_watch_it() {
+        let all = find(
+            &[
+                row("s1", "US (SVC 005) | Owls vs. Foxes (2026-11-17 20:00:10)", "US| PEACOCK PPV", ""),
+                row("s2", "NEXT | Owls vs. Foxes | 2026-11-18", "US| LATER PPV", ""),
+                row("s3", "Owls vs. Foxes replay (2026-11-17)", "US| REPLAY PPV", ""),
+                row("s4", "- NO EVENT STREAMING - | PPV 9", "US| PEACOCK PPV", ""),
+                row("c1", "AU: GENERAL SPORT 3 HD", "AU| SPORTS", "gs3"),
+                row("c2", "US: EXAMPLE NET HD", "US| ENTERTAINMENT", ""),
+                row("c3", "UK: EXAMPLE NET", "UK| ENTERTAINMENT", ""),
+            ],
+            &[("gs3", vec![at("2026-11-18T00:50Z", "2026-11-18T04:00Z", "NBA: Owls v Foxes")])],
+            &[game()],
+            &["nba"],
+            &["AU"],
+        );
+        assert_eq!(all.len(), 1, "the guide's programme is the game, not a second listing: {all:#?}");
+        let ways: Vec<_> = all[0].ways.iter().map(|w| (w.title.as_str(), w.evidence, w.when, w.copies.join(","))).collect();
+        assert_eq!(ways, [
+            ("General Sport 3", Evidence::Guide, When::Now, "c1".into()),
+            ("Peacock", Evidence::Slot, When::Now, "s1".into()),
+            ("Example NET", Evidence::Broadcaster, When::Now, "c2".into()),
+            ("Replay", Evidence::Slot, When::Replay, "s3".into()),
+        ]);
+        assert!(all[0].on);
+    }
+
+    #[test]
+    fn a_guide_may_name_the_cities_or_only_the_sport() {
+        let mut e = game();
+        e.sides[0].place = Some("Alphaville".into());
+        e.sides[1].place = Some("Beta City".into());
+        let rows = [
+            row("cities", "UK: GENERAL SPORT 3", "UK| SPORTS", "a"),
+            row("hockey", "UK: GENERAL SPORT 4", "UK| SPORTS", "b"),
+            row("station", "US: EXAMPLE NET 5 AFFILIATE", "US| NEWS", "c"),
+            row("another", "US: DIFFERENT 6 AFFILIATE", "US| NEWS", "c"),
+        ];
+        let show = |t: &str| vec![at("2026-11-18T01:00Z", "2026-11-18T04:00Z", t)];
+        let guide = [("a", show("Alphaville vs Beta City - NBA Season")), ("b", show("NHL: Alphaville vs Beta City")), ("c", show("Live: NBA Basketball"))];
+        let all = find(&rows, &guide, &[e], &["nba"], &[]);
+        let mut copies: Vec<_> = all[0].ways.iter().map(|w| w.copies.join(",")).collect();
+        copies.sort();
+        assert_eq!(copies, ["cities", "station"], "{all:#?}");
+    }
+
+    #[test]
+    fn a_finished_game_offers_only_replays() {
+        let over = SportEvent { live: false, finished: true, ..game() };
+        let rows = [
+            row("s1", "US (SVC 005) | Owls vs. Foxes (2026-11-17 20:00:10)", "US| PEACOCK PPV", ""),
+            row("c2", "US: EXAMPLE NET HD", "US| ENTERTAINMENT", ""),
+        ];
+        assert_eq!(find(&rows, &[], &[over], &["nba"], &[])[0].ways, []);
+    }
+
+    #[test]
+    fn a_race_weekends_sessions_stay_apart() {
+        let session = |name: &str, start: &str, words: &[&str]| SportEvent {
+            id: name.into(), sport: "f1".into(), title: format!("Example Grand Prix · {name}"), session: Some(name.into()),
+            start: utc(start).unwrap(), end: Some(utc(start).unwrap() + HOUR),
+            word_groups: vec![vec!["Example".into()], words.iter().map(|w| w.to_string()).collect()], ..Default::default()
+        };
+        let all = find(
+            &[
+                row("p1", "EXAMPLE: PRACTICE 1 | Tue 17 Nov", "US| SVC F1 PPV", ""),
+                row("p3", "EXAMPLE: PRACTICE 3 | Wed 18 Nov", "US| SVC F1 PPV", ""),
+                row("cam", "EXAMPLE: PRACTICE 1 ONBOARD", "US| SVC F1 PPV", ""),
+                row("sky", "UK: SKY SPORTS F1 HD", "UK| SPORTS", ""),
+            ],
+            &[],
+            &[session("Practice 1", "2026-11-18T01:00Z", &["practice", "fp1"]), session("Practice 3", "2026-11-18T20:00Z", &["practice", "fp3"])],
+            &["f1"],
+            &["GB"],
+        );
+        let ways = |i: usize| all[i].ways.iter().map(|w| w.copies.join(",")).collect::<Vec<_>>();
+        assert_eq!(ways(0), ["sky", "p1"]);
+        assert_eq!(ways(1), ["sky", "p3"]);
+        assert_eq!((all[0].on, all[1].on), (true, false));
+    }
+
+    #[test]
+    fn one_programme_on_several_channels_is_one_listing() {
+        let rows = [
+            row("1", "UK: EXAMPLE ONE HD", "UK| GENERAL", "e1"),
+            row("2", "UK: OTHER CITY", "UK| GENERAL", "e2"),
+            row("3", "FR: EXAMPLE TROIS", "FR| GENERAL", "e3"),
+        ];
+        let show = |a: &str| vec![at(a, "2026-11-18T02:00Z", "Example Bake Off"), at("2026-11-18T02:00Z", "2026-11-18T03:00Z", "The News")];
+        let guide = [("e1", show("2026-11-18T01:00Z")), ("e2", show("2026-11-18T01:05Z")), ("e3", show("2026-11-18T01:00Z"))];
+        let all = find(&rows, &guide, &[], &[], &["GB"]);
+        assert_eq!(all.len(), 1, "{all:#?}");
+        assert_eq!(all[0].ways.len(), 2);
+        assert_eq!((all[0].genre, all[0].on), (Genre::Entertainment, true));
+        assert_eq!(find(&rows, &[("e1", vec![at("2026-11-18T01:00Z", "2026-11-18T02:00Z", "No information")])], &[], &[], &[]).len(), 0);
+    }
+
+    #[test]
+    fn a_later_game_no_schedule_lists_is_still_found() {
+        let rows = [row("1", "AU: GENERAL SPORT 3 HD", "AU| SPORTS", "gs3"), row("2", "ABU T10 LEAGUE - 22ND MATCH", "US| SOCCER PPV", "")];
+        let guide = [("gs3", vec![
+            at("2026-11-18T01:00Z", "2026-11-18T02:00Z", "Golf Weekly"),
+            at("2026-11-18T05:00Z", "2026-11-18T08:00Z", "Alpha v Beta"),
+            at("2026-11-18T08:00Z", "2026-11-18T09:00Z", "Alpha v Beta Highlights"),
+        ])];
+        let all = find(&rows, &guide, &[], &["cricket"], &["AU"]);
+        let shown: Vec<_> = all.iter().map(|l| (l.title.as_str(), l.sport.as_deref(), l.on)).collect();
+        assert_eq!(shown, [("Golf Weekly", None, true), ("Alpha v Beta", None, false), ("ABU T10 LEAGUE - 22ND MATCH", Some("cricket"), false)]);
+        assert_eq!(all[2].ways[0].title, UNNAMED_SLOT, "not soccer");
+    }
+
+    #[test]
+    fn a_game_on_many_slots_is_still_one_listing() {
+        let mut rows: Vec<Row> = (0..12)
+            .map(|i| row(&format!("s{i}"), "Owls vs. Foxes NBA (2026-11-17 20:00:10)", &format!("US| FAMILY{i} PPV"), ""))
+            .collect();
+        rows.push(row("talk", "NBA: NBA Today", "US| ESPN+ PPV", ""));
+        let all = find(&rows, &[], &[game()], &["nba"], &[]);
+        assert_eq!((all.len(), all[0].ways.len()), (1, WAYS), "{all:#?}");
+    }
+
+    #[test]
+    fn side_feeds_and_sessions() {
+        assert!(side_feed("F1: A DRIVER | EXAMPLE F1 TEAM | ABC"));
+        assert!(side_feed("F1 PIT LANE"));
+        assert!(!side_feed("US: EXAMPLE | ABC"));
+        assert_eq!(session_of("GP: FREE PRACTICE 3"), Some("P3"));
+        assert_eq!(session_of("Sprint Qualifying"), Some("SQ"));
+        assert_eq!(session_of("Qual"), Some("QUALI"));
+        assert_eq!(session_of("Example Grand Prix"), None);
+    }
+}

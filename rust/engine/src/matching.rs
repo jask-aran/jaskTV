@@ -62,7 +62,7 @@ fn re(cell: &'static OnceLock<Regex>, pattern: &str) -> &'static Regex {
 
 // ---- ChannelNameNormalizer (the parts VodTitleCleaner uses) ----
 
-fn quality_rank_of_token(token: &str) -> Option<u32> {
+pub(crate) fn quality_rank_of_token(token: &str) -> Option<u32> {
     Some(match token.to_uppercase().as_str() {
         "8K" => 500,
         "4K" | "UHD" | "FUHD" | "2160P" => 400,
@@ -73,7 +73,7 @@ fn quality_rank_of_token(token: &str) -> Option<u32> {
     })
 }
 
-fn is_stream_marker(token: &str) -> bool {
+pub(crate) fn is_stream_marker(token: &str) -> bool {
     matches!(token.to_uppercase().as_str(), "RAW" | "HEVC" | "H265" | "H.265" | "H264" | "H.264" | "AV1" | "50FPS" | "60FPS"
         | "25FPS" | "30FPS" | "FPS" | "HDR" | "DOLBY" | "VISION" | "PLUS")
 }
@@ -88,7 +88,7 @@ pub fn fold_superscripts(raw: &str) -> String {
         let (a, _, b) = (it.next()?, it.next()?, it.next()?);
         Some((a, b))
     }).collect());
-    raw.chars().map(|c| *map.get(&c).unwrap_or(&c)).collect()
+    raw.chars().map(|c| if c.is_ascii() { c } else { *map.get(&c).unwrap_or(&c) }).collect()
 }
 
 // ---- VodTitleCleaner ----

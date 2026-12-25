@@ -1,0 +1,438 @@
+//! Sporting events, and whether a slot's name or a programme's title means one. Times come from the schedule;
+//! what a slot says about its own time is only a hint.
+
+use super::{names, rx};
+use serde::{Deserialize, Serialize};
+
+pub const MINUTE: i64 = 60_000;
+pub const HOUR: i64 = 60 * MINUTE;
+pub const DAY: i64 = 24 * HOUR;
+
+/// How a sport's schedule is laid out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shape {
+    /// Many games at once (NBA).
+    League,
+    /// One event at a time, a weekend of sessions (motorsport).
+    Meeting,
+    /// Series and tournaments everywhere, some matches over days (cricket).
+    Series,
+}
+
+/// A sport a profile can follow (the `followedSports` setting holds the keys).
+pub struct Sport {
+    pub key: &'static str,
+    pub label: &'static str,
+    /// ESPN's `sports/<path>/scoreboard`, for the sports read from there.
+    pub espn: Option<&'static str>,
+    pub shape: Shape,
+}
+
+const fn sport(key: &'static str, label: &'static str, espn: Option<&'static str>, shape: Shape) -> Sport {
+    Sport { key, label, espn, shape }
+}
+
+pub const SPORTS: &[Sport] = &[
+    sport("nba", "NBA", Some("basketball/nba"), Shape::League),
+    sport("f1", "Formula 1", None, Shape::Meeting),
+    sport("motogp", "MotoGP", None, Shape::Meeting),
+    sport("indycar", "IndyCar", Some("racing/irl"), Shape::Meeting),
+    sport("nascar", "NASCAR", Some("racing/nascar-premier"), Shape::Meeting),
+    sport("cricket", "Cricket", None, Shape::Series),
+    sport("nfl", "NFL", Some("football/nfl"), Shape::League),
+    sport("nhl", "NHL", Some("hockey/nhl"), Shape::League),
+    sport("mlb", "MLB", Some("baseball/mlb"), Shape::League),
+    sport("ncaab", "College basketball", Some("basketball/mens-college-basketball"), Shape::League),
+    sport("ncaaf", "College football", Some("football/college-football"), Shape::League),
+    sport("epl", "Premier League", Some("soccer/eng.1"), Shape::League),
+    sport("ucl", "Champions League", Some("soccer/uefa.champions"), Shape::League),
+    sport("aleague", "A-League Men", Some("soccer/aus.1"), Shape::League),
+    sport("afl", "AFL", Some("australian-football/afl"), Shape::League),
+    sport("nrl", "NRL", Some("rugby-league/3"), Shape::League),
+    sport("ufc", "UFC", Some("mma/ufc"), Shape::League),
+];
+
+pub fn sport_by_key(key: &str) -> Option<&'static Sport> {
+    SPORTS.iter().find(|s| s.key == key)
+}
+
+/// One side of a game, with every name a provider might write for it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Side {
+    pub names: Vec<String>,
+    #[serde(default)]
+    pub logo: Option<String>,
+    /// `rrggbb`
+    #[serde(default)]
+    pub colour: Option<String>,
+    #[serde(default)]
+    pub short: Option<String>,
+    /// A team's city. Teams of many sports share it, so it only counts beside the sport's name.
+    #[serde(default)]
+    pub place: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SportEvent {
+    pub id: String,
+    pub sport: String,
+    pub league: String,
+    pub title: String,
+    pub sides: Vec<Side>,
+    pub start: i64,
+    pub end: Option<i64>,
+    /// The schedule says it is being played.
+    pub live: bool,
+    pub finished: bool,
+    /// Networks the schedule names (ESPN: the US ones).
+    pub broadcasters: Vec<String>,
+    /// For events without two sides: a name must hold one of every group ("Las Vegas"; "practice", "fp1").
+    pub word_groups: Vec<Vec<String>>,
+    pub league_logo: Option<String>,
+    /// Events that belong together: a race weekend's sessions, a Test's days.
+    pub meeting: Option<String>,
+    /// Which part this is: "Qualifying", "2nd Test · Day 3".
+    pub session: Option<String>,
+    /// The playoff series or cup round, where a league has one.
+    pub group: Option<String>,
+    /// A match over several days: when its first day starts, and how many it has.
+    pub first_day: Option<i64>,
+    pub days: u32,
+}
+
+/// Without a live flag from the schedule, an event is over this long after its start.
+const PLAY_WINDOW: i64 = 5 * HOUR;
+
+impl SportEvent {
+    /// Marks an event over once its time has passed. One flagged live is still on, however late it runs.
+    pub fn settle(&mut self, now: i64) {
+        let end = self.end.unwrap_or(i64::MAX).min(self.start + PLAY_WINDOW);
+        self.finished |= !self.live && now >= end;
+    }
+
+    /// On air (call [`Self::settle`] first): from ten minutes before the start.
+    pub fn on(&self, now: i64) -> bool {
+        !self.finished && (self.live || now >= self.start - 10 * MINUTE)
+    }
+
+    pub fn shape(&self) -> Shape {
+        sport_by_key(&self.sport).map_or(Shape::League, |s| s.shape)
+    }
+}
+
+/// Names a team goes by: "Adelaide Strikers Women" is also written "Adelaide Strikers". Short codes collide
+/// across sports ("BOS"), so none are used.
+pub fn variants<'a>(given: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for name in given.into_iter().map(str::trim).filter(|n| n.chars().count() >= 3 && *n != "null") {
+        let bare = [" Women", " Men", " W"].iter().fold(name, |n, end| n.strip_suffix(end).unwrap_or(n));
+        for n in [name, bare] {
+            let code = n.contains('-') && n.len() <= 5;
+            if !code && !out.iter().any(|o| o == n) {
+                out.push(n.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// An event's names, ready to look for in many texts.
+pub struct Wanted {
+    groups: Vec<Vec<String>>,
+    places: Vec<String>,
+    two_sided: bool,
+}
+
+impl Wanted {
+    pub fn new(event: &SportEvent) -> Self {
+        let words = |names: &Vec<String>| {
+            // Under three letters is too short to mean anything.
+            names.iter().map(|n| names::words(n)).filter(|w| w.len() >= 5).collect::<Vec<_>>()
+        };
+        let two_sided = event.sides.len() >= 2;
+        let groups = if two_sided {
+            event.sides.iter().map(|s| words(&s.names)).collect()
+        } else {
+            event.word_groups.iter().map(words).collect()
+        };
+        let mut places: Vec<String> = event.sides.iter().filter_map(|s| s.place.as_deref()).map(names::words).collect();
+        places.dedup();
+        if places.len() != event.sides.len() {
+            places.clear(); // one city's derby, or a side without one
+        }
+        Wanted { groups, places, two_sided }
+    }
+
+    /// Whether the text ([`names::words`]) names every side, or every word group.
+    pub fn named_in(&self, text: &str) -> bool {
+        !self.groups.is_empty() && self.groups.iter().all(|g| g.iter().any(|w| text.contains(w.as_str())))
+    }
+
+    /// Whether a guide's title ([`title_words`]) names both sides. One that names the sport too may give their
+    /// cities: "San Antonio vs New York - NBA Season".
+    pub fn in_title(&self, words: &str, of_sport: bool) -> bool {
+        let side = |(i, g): (usize, &Vec<String>)| {
+            g.iter().any(|w| words.contains(w.as_str()))
+                || (of_sport && self.places.get(i).is_some_and(|p| p.len() >= 5 && words.contains(p.as_str())))
+        };
+        self.two_sided && self.groups.iter().enumerate().all(side)
+    }
+}
+
+/// A guide title's words, with national teams' nicknames as their countries: "BLACKCAPS v India".
+pub fn title_words(title: &str) -> String {
+    let mut text = names::words(title);
+    for (nick, country) in [
+        (" black caps ", " new zealand "), (" blackcaps ", " new zealand "), (" white ferns ", " new zealand "),
+        (" proteas ", " south africa "), (" windies ", " west indies "), (" southern stars ", " australia "),
+    ] {
+        if text.contains(nick) {
+            text = text.replace(nick, country);
+        }
+    }
+    text
+}
+
+// ---- A slot's name -----------------------------------------------------------------------------------------------
+
+/// What an event slot's name says it is doing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlotState {
+    /// Nothing scheduled: "NO EVENT STREAMING", or just the slot's number.
+    Idle,
+    Upcoming,
+    Live,
+    Ended,
+    Replay,
+    /// Names an event without saying when.
+    Named,
+}
+
+rx!(ended, r"(?i)^\s*(ENDED|END)\b");
+rx!(placeholder, r"(?i)NO EVENT|\b209\d-\d\d-\d\d");
+// Only a service tag and a number: ":MAX SE  15", "UFC 10:".
+rx!(bare_slot, r"^[\s:(]*[A-Za-z0-9+&.'():| ]{0,34}?\s*\d{1,4}\s*(\([A-Z]\))?\s*:?\s*$");
+rx!(replay_words, r"(?i)\b(replay|replays|rebroadcast|highlights|rewind|condensed|re-air|encore|best of|in 30|full match|recap|review)\b|\(R\)");
+rx!(next_mark, r"(?i)^\s*(NEXT|UPCOMING|SOON)\b");
+rx!(live_mark, r"(?i)^\s*LIVE\b");
+rx!(matchup, r"(?i)\b(vs?\.?|at)\s+\S|\s@\s[A-Za-z]");
+
+pub fn slot_state(name: &str, category: &str) -> SlotState {
+    if ended().is_match(name) {
+        SlotState::Ended
+    } else if !matchup().is_match(name) && (placeholder().is_match(name) || bare_slot().is_match(name.trim())) {
+        SlotState::Idle
+    } else if replay_words().is_match(name) || category.to_uppercase().contains("REPLAY") {
+        SlotState::Replay
+    } else if next_mark().is_match(name) {
+        SlotState::Upcoming
+    } else if live_mark().is_match(name) {
+        SlotState::Live
+    } else {
+        SlotState::Named
+    }
+}
+
+rx!(ymd, r"\b(20\d\d)-(\d\d)-(\d\d)\b");
+rx!(dmy, r"\b(\d\d)-(\d\d)-(20\d\d)\b");
+rx!(month_day, r"(?i)\b(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.? (\d{1,2})\b");
+rx!(day_month, r"(?i)\b(\d{1,2}) (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\b");
+
+/// The day (since 1970) a slot's name gives, if any. One without a year is in whichever year is nearest `about`.
+pub(super) fn slot_day(name: &str, about: i64) -> Option<i64> {
+    let n = |s: &str| s.parse::<i64>().unwrap_or(0);
+    let month = |s: &str| {
+        const MONTHS: &str = "janfebmaraprmayjunjulaugsepoctnovdec";
+        MONTHS.find(&s[..3].to_lowercase()).map_or(1, |i| i as i64 / 3 + 1)
+    };
+    let nearest = |m: i64, d: i64| {
+        let year = date(about).0;
+        (year - 1..=year + 1).map(|y| days(y, m, d)).min_by_key(|day| (day - about).abs())
+    };
+    if let Some(c) = ymd().captures(name) {
+        return Some(days(n(&c[1]), n(&c[2]), n(&c[3])));
+    }
+    if let Some(c) = dmy().captures(name) {
+        return Some(days(n(&c[3]), n(&c[2]), n(&c[1])));
+    }
+    for c in month_day().captures_iter(name) {
+        // "Nov 19:00" is a time, not the 19th.
+        let after = name[c.get(0).unwrap().end()..].as_bytes();
+        let time = matches!(after.first(), Some(b':' | b'.')) && after.get(1).is_some_and(u8::is_ascii_digit);
+        if !time {
+            return nearest(month(&c[1]), n(&c[2]));
+        }
+    }
+    day_month().captures(name).and_then(|c| nearest(month(&c[2]), n(&c[1])))
+}
+
+/// A slot's event in its provider's words, without the status, date, slot number and package around it:
+/// "NEXT | BOS - CELTICS VS ORL - MAGIC | Mon 16 Nov 18:00 EST (US) | 8K EXCLUSIVE | US: NBA PASS PPV 1".
+pub(super) fn slot_title(name: &str) -> String {
+    let part = name
+        .split('|')
+        .map(str::trim)
+        .find(|p| !p.is_empty() && !around().is_match(p) && !(slot_day(p, 0).is_some() && dated().is_match(p)))
+        .unwrap_or(name);
+    let part = trailing().replace(part, "");
+    let part = leading().replace(&part, "");
+    let part = repeated().replace(&part, "");
+    if part.trim().is_empty() { name.trim().to_string() } else { part.trim().to_string() }
+}
+rx!(around, r"(?i)^(NEXT|LIVE|UPCOMING|SOON|\d*K? ?EXCLUSIVE|[A-Z]{2,4}: .*\b(PPV|EVENT) ?\d*|(\(?[A-Z]{2,3}\)? ?)?\([^)]*\))$");
+// Nothing but a date and time (and its zone).
+rx!(dated, r"(?i)^(Mon|Tue|Wed|Thu|Fri|Sat|Sun)?[a-z]*,? ?(\d{1,2} [a-z]{3}|\d\d-\d\d-\d{4}|\d{4}-\d\d-\d\d)\b");
+rx!(trailing, r"(?i)\s*(@ (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]* \d.*|\(20\d\d-\d\d-\d\d[^)]*\)|:[A-Z0-9+& ]+\s\d{1,3})\s*$");
+// A status, the service's tag and the season's year: "svclive: 2026 Alpha vs Beta".
+rx!(leading, r"(?i)^\s*((NEXT|LIVE|UPCOMING|SOON)\s*[:-]\s*)?([a-z0-9&+]{1,10}\s*:\s+)?(20\d\d\s+)?");
+// The same names again, shorter: "Alpha Owls vs Beta Foxes (Owls vs Foxes)".
+rx!(repeated, r"\s*\([^()]*(\([^()]*\))?\)\s*$");
+
+/// Whether a slot carries this event, and how many days its own date is off (0 when it has none; its time zone is
+/// unknown, so one day is allowed). `text` is the name's [`names::words`].
+pub fn slot_names(slot: &str, text: &str, event: &SportEvent, wanted: &Wanted, now: i64) -> Option<i64> {
+    if !wanted.named_in(text) || ended().is_match(slot) {
+        return None;
+    }
+    let day = event.start.div_euclid(DAY);
+    match slot_day(slot, day).map(|d| (d - day).abs()) {
+        Some(off) => (off <= 1).then_some(off),
+        // No date: only an event about now can be the one meant.
+        None => (now - 6 * HOUR..=now + 30 * HOUR).contains(&event.start).then_some(0),
+    }
+}
+
+// ---- Dates -------------------------------------------------------------------------------------------------------
+
+/// Days since 1970 of a calendar date.
+pub(crate) fn days(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468
+}
+
+/// The calendar date (year, month, day) of a day since 1970.
+pub fn date(day: i64) -> (i64, i64, i64) {
+    let z = day + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (yoe + era * 400 + i64::from(m <= 2), m, doy - (153 * mp + 2) / 5 + 1)
+}
+
+rx!(iso, r"^(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d)(?::(\d\d)(?:\.\d+)?)?(?:Z|([+-])(\d\d):?(\d\d))$");
+
+/// A schedule's time as UTC ms: "2026-11-19T15:30Z", "2026-11-19T15:30:00+0100". One without a zone gives nothing.
+pub fn utc(text: &str) -> Option<i64> {
+    let c = iso().captures(text.trim())?;
+    let n = |i: usize| c.get(i).map_or(0, |m| m.as_str().parse::<i64>().unwrap_or(0));
+    let offset = (n(8) * 60 + n(9)) * if &c.get(7).map_or("+", |m| m.as_str()) == &"-" { -1 } else { 1 };
+    Some(days(n(1), n(2), n(3)) * DAY + (n(4) * 60 + n(5) - offset) * MINUTE + n(6) * 1000)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn game(at: &str) -> SportEvent {
+        let side = |names: &[&str]| Side { names: variants(names.iter().copied()), ..Default::default() };
+        SportEvent {
+            title: "Alpha Owls at Beta Foxes".into(),
+            sides: vec![side(&["Alpha Owls", "Owls"]), side(&["Beta Foxes", "Foxes"])],
+            start: utc(at).unwrap(),
+            ..Default::default()
+        }
+    }
+    fn carries(slot: &str, e: &SportEvent, now: i64) -> bool {
+        slot_names(slot, &names::words(slot), e, &Wanted::new(e), now).is_some()
+    }
+
+    #[test]
+    fn a_slot_must_name_both_sides_on_the_right_day() {
+        let e = game("2026-11-18T01:00:00Z");
+        let now = e.start - 6 * HOUR;
+        assert!(carries("US (SVC 005) | Owls vs. Foxes (2026-11-17 20:00:10)", &e, now));
+        assert!(carries("Owls vs Foxes @ Nov 17 8:00 PM :SVC  04", &e, now));
+        assert!(carries("Owls vs Foxes", &e, now));
+        assert!(!carries("Owls vs Foxes", &e, now - 5 * DAY));
+        assert!(!carries("NEXT | OWLS VS FOXES | Mon 15 Nov 19:00 EST (US)", &e, now));
+        assert!(!carries("US (SVC 006) | Owls vs. Bears (2026-11-17 20:00:10)", &e, now));
+        assert!(!carries("End | Owls vs. Foxes | all | 17-11-2026 | 00:00 (GMT)", &e, now));
+        // Another sport's game between the same cities.
+        assert!(!carries("US (SVC+ 241) | Hockey: Alpha vs. Beta (2026-11-17 18:30:40)", &e, now));
+    }
+
+    #[test]
+    fn a_date_without_a_year_works_across_new_year() {
+        let e = game("2027-01-01T01:00:00Z");
+        assert!(carries("Owls vs Foxes @ Dec 31 8:00 PM", &e, e.start - HOUR));
+        assert!(!carries("Owls vs Foxes @ Dec 28 8:00 PM", &e, e.start - HOUR));
+    }
+
+    #[test]
+    fn slot_titles() {
+        for (name, title) in [
+            ("NEXT | ALP - OWLS VS BET - FOXES | Mon 16 Nov 18:00 EST (US) | 8K EXCLUSIVE | US: SVC PASS PPV 1", "ALP - OWLS VS BET - FOXES"),
+            ("US (SVC 005) | Owls vs. Foxes (2026-11-17 20:00:10)", "Owls vs. Foxes"),
+            ("(MX) (SVC 10) | Example Series _ Final (2026-11-20 20:55:00)", "Example Series _ Final"),
+            ("Owls vs Foxes @ Nov 16 7:30 PM :Svc+  09", "Owls vs Foxes"),
+            ("Next | Owls Vs Foxes || English | SVC | 16-11-2026 | 23:40 (GMT) | 8K EXCLUSIVE | XX: AR PPV 22", "Owls Vs Foxes"),
+            ("svclive: 2026 Alpha Owls vs Beta Foxes - Cricket (Owls vs Foxes) (2026-11-29 05:00:00)", "Alpha Owls vs Beta Foxes - Cricket"),
+            ("Example T10 League 2026 - 22nd Match", "Example T10 League 2026 - 22nd Match"),
+        ] {
+            assert_eq!(slot_title(name), title, "{name}");
+        }
+    }
+
+    #[test]
+    fn slot_states() {
+        use SlotState::*;
+        for (name, category, state) in [
+            ("- NO EVENT STREAMING - | 8K EXCLUSIVE | US: SVC PPV 210", "US| SVC PPV", Idle),
+            (":SVC SE  15", "SE| SVC PPV", Idle),
+            ("US (SVC+ 556) |  (2098-12-31 08:01:04)", "US| SVC+ PPV", Idle),
+            ("Svc Event 08 :", "XX| SVC PPV", Idle),
+            ("(JM) SVC PLAY 89 (D)", "US| SVC PLAY PPV", Idle),
+            ("svcwrestling: Example Holiday Classic (Mat 2) (2026-11-27 10:00:00)", "US| SVC PPV", Named),
+            ("svccheer: 2026 REBROADCAST: Example Spectacular (2026-12-06 04:50:00)", "US| SVC PPV", Replay),
+            ("ENDED | ALPHA VS. BETA | Sun 15 Nov 14:00 EST (US)", "US| SVC PPV", Ended),
+            ("Svc Owls in 30: Foxes vs. Owls A @ Nov 16 12:30 :SVC+  32", "CA| SVC+ PPV", Replay),
+            ("Alpha vs Beta", "US| SOCCER REPLAY", Replay),
+            ("NEXT | PLACE: RACE | Sat 21 Nov 21:50 EST (US)", "US| SVC F1 PPV", Upcoming),
+            ("LIVE | ALPHA VS. BETA | Mon 16 Nov 15:30 EST (US)", "US| SVC PPV", Live),
+            ("US (SVC 005) | Owls vs. Foxes (2026-11-17 19:00:10)", "US| SVC PPV", Named),
+        ] {
+            assert_eq!(slot_state(name, category), state, "{name}");
+        }
+    }
+
+    #[test]
+    fn times() {
+        assert_eq!(utc("1970-01-02T00:00Z"), Some(DAY));
+        assert_eq!(utc("2026-11-19T15:30:00+0100"), utc("2026-11-19T14:30Z"));
+        assert_eq!(utc("2026-11-19T15:30:00-05:00"), utc("2026-11-19T20:30:00.000Z"));
+        assert_eq!(utc("2026-11-19"), None);
+        for d in [-1, 0, 11_016, 20_776, 21_000] {
+            let (y, m, dd) = date(d);
+            assert_eq!(days(y, m, dd), d);
+        }
+        assert_eq!(date(utc("2028-02-29T10:00Z").unwrap() / DAY), (2028, 2, 29));
+    }
+
+    #[test]
+    fn an_event_ends() {
+        let mut e = game("2026-11-18T01:00:00Z");
+        assert!(e.on(e.start - 5 * MINUTE) && !e.on(e.start - 20 * MINUTE));
+        e.live = true;
+        e.settle(e.start + 9 * HOUR);
+        assert!(e.on(e.start + 9 * HOUR), "running over");
+        e.live = false;
+        e.settle(e.start + 6 * HOUR);
+        assert!(e.finished);
+    }
+}

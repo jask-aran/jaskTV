@@ -2,12 +2,13 @@
 //! schedules across SD/HD variants. Channel keys use Android's playlist uid and stream id.
 use super::*;
 use crate::guides::{attr, xmltv_ms};
+use jasktv_engine::live::{channels::Row, names};
 use quick_xml::events::Event;
 use std::io::{BufRead, BufReader, Read};
 
 const LIVE: &str = "get_live_streams";
 const HOUR: i64 = 3_600_000;
-type Programme = (i64, i64, String);
+pub(super) type Programme = (i64, i64, String);
 
 #[derive(Default)]
 pub(super) struct Guide {
@@ -23,7 +24,7 @@ struct Listing {
     guide_pending: bool,
     stations: Vec<Value>,
     categories: HashMap<String, String>,
-    schedules: HashMap<String, Vec<Programme>>,
+    schedules: Arc<HashMap<String, Vec<Programme>>>,
     aliases: HashMap<String, String>,
     normalized_aliases: HashMap<String, String>,
 }
@@ -59,7 +60,41 @@ impl Listing {
         }
     }
 
+    /// The list's streams, without those the viewer hid and adult ones.
+    fn rows(&self, uid: &str, marks: &HashMap<String, Value>, hidden: &[String], out: &mut Vec<Row>) {
+        let unseen: HashSet<&String> = self
+            .categories
+            .iter()
+            .filter(|(_, name)| name.to_uppercase().contains("ADULT") || is_hidden(name, hidden))
+            .map(|(id, _)| id)
+            .collect();
+        for v in &self.stations {
+            let id = text(&v["stream_id"]);
+            let key = format!("{uid}|{id}");
+            let mark = marks.get(&key).unwrap_or(&Value::Null);
+            let category = text(&v["category_id"]);
+            let adult = text(&v["is_adult"]) == "1";
+            if id.parse::<u64>().is_err() || mark["h"] == true || adult || unseen.contains(&category) {
+                continue;
+            }
+            let category = self.categories.get(&category).cloned().unwrap_or_default();
+            let name = text(&v["name"]);
+            // The provider's own id, then the guide that lists this very name (core's network guide does).
+            let mut guides = vec![text(&v["epg_channel_id"])];
+            guides.extend(self.aliases.get(&name.to_lowercase()).cloned());
+            guides.retain(|g| !g.is_empty());
+            out.push(Row {
+                id: key,
+                name: mark["n"].as_str().map_or(name, str::to_string),
+                category,
+                guides,
+                logo: v["stream_icon"].as_str().filter(|s| s.starts_with("http")).map(str::to_string),
+            });
+        }
+    }
+
     fn read_guides(&mut self, paths: &[(PathBuf, SystemTime)]) {
+        let mut schedules: HashMap<String, Vec<Programme>> = HashMap::new();
         for (path, _) in paths {
             // Keep the provider's schedule when the supplementary guide has the same id.
             let mut programmes = HashMap::new();
@@ -67,10 +102,11 @@ impl Listing {
                 for (id, mut list) in programmes {
                     list.sort_unstable();
                     list.dedup_by_key(|p| p.0);
-                    self.schedules.entry(id).or_insert(list);
+                    schedules.entry(id).or_insert(list);
                 }
             }
         }
+        self.schedules = Arc::new(schedules);
     }
 
     fn read_xml(
@@ -277,13 +313,7 @@ impl Guide {
             guide_loading |= self.refresh_guide(core, &source, listing);
             stale |= core.provider.file(&source, LIVE).is_none() && !listing.stations.is_empty();
             // Partial event-slot refreshes live in Deltas until the next full list.
-            let changes = core
-                .provider
-                .deltas
-                .as_ref()
-                .and_then(|d| d.since(&source, LIVE, d.indexed(&source, LIVE)?))
-                .and_then(|(json, _, _)| serde_json::from_str::<Vec<Value>>(&json).ok())
-                .unwrap_or_default();
+            let changes = renamed(core, &source);
             let slots: HashMap<_, _> = changes.iter().map(|v| (text(&v["stream_id"]), v)).collect();
             let mut ids = HashMap::new();
             for station in &listing.stations {
@@ -344,7 +374,89 @@ impl Guide {
     }
 }
 
+/// The event slots the provider has renamed since the last full list, by stream id.
+fn renamed(core: &Core, source: &str) -> Vec<Value> {
+    core.provider
+        .deltas
+        .as_ref()
+        .and_then(|d| d.since(source, LIVE, d.indexed(source, LIVE)?))
+        .and_then(|(json, _, _)| serde_json::from_str(&json).ok())
+        .unwrap_or_default()
+}
+
+/// Whether a category is one the viewer hid: by its name (Rune), or by its cleaned key with or without the country
+/// (the Android app: "GB:news", "news").
+fn is_hidden(category: &str, hidden: &[String]) -> bool {
+    if hidden.is_empty() {
+        return false;
+    }
+    let n = names::normalize(category);
+    let key = names::key(&n.base);
+    let with_country = n.region.map(|r| format!("{r}:{key}"));
+    hidden.iter().any(|h| h == category || *h == key || Some(h) == with_country.as_ref())
+}
+
+/// The enabled playlists with live channels: (playlist uid, provider key).
+fn sources(core: &Core) -> Vec<(String, String)> {
+    let playlists = core.link.synced(|s| s.playlists.clone());
+    playlists
+        .into_iter()
+        .filter(|(_, p)| {
+            matches!(p["kind"].as_str(), Some("XTREAM" | "M3U" | "STALKER")) && p["enabled"] != false
+        })
+        .map(|(uid, p)| {
+            let kind = p["kind"].as_str().unwrap_or("");
+            let source = crate::provider::source_key(kind, &text(&p["url"]), &text(&p["username"]));
+            (uid, source)
+        })
+        .collect()
+}
+
+/// One playlist's live list as [`super::whats_on`] reads it.
+pub(super) struct Stations {
+    /// Which files it was read from: changes when the list or its guide does.
+    pub versions: Vec<(PathBuf, SystemTime)>,
+    pub schedules: Arc<HashMap<String, Vec<Programme>>>,
+    /// Stream key to its slot's new name.
+    pub renamed: HashMap<String, String>,
+}
+
 impl Guide {
+    /// Every playlist's guide and what it was read from, and whether a guide is still being read.
+    pub(super) fn stations(&self, core: &Core) -> (Vec<Stations>, bool) {
+        let mut cache = self.listings.lock().unwrap();
+        let mut loading = false;
+        let out = sources(core)
+            .into_iter()
+            .map(|(uid, source)| {
+                let listing = cache.entry(source.clone()).or_default();
+                listing.refresh_lists(core, &source);
+                loading |= self.refresh_guide(core, &source, listing);
+                Stations {
+                    versions: listing.lists.iter().chain(&listing.guides).cloned().collect(),
+                    schedules: listing.schedules.clone(),
+                    renamed: renamed(core, &source)
+                        .iter()
+                        .map(|v| (format!("{uid}|{}", text(&v["stream_id"])), text(&v["name"])))
+                        .collect(),
+                }
+            })
+            .collect();
+        (out, loading)
+    }
+
+    /// Every stream of every playlist, for sorting into channels.
+    pub(super) fn rows(&self, core: &Core, marks: &HashMap<String, Value>, hidden: &[String]) -> Vec<Row> {
+        let cache = self.listings.lock().unwrap();
+        let mut out = Vec::new();
+        for (uid, source) in sources(core) {
+            if let Some(listing) = cache.get(&source) {
+                listing.rows(&uid, marks, hidden, &mut out);
+            }
+        }
+        out
+    }
+
     /// One station's synthesised entry (an M3U direct URL, a Stalker's portal cmd), by stream id.
     fn station(&self, source: &str, id: &str) -> Option<Value> {
         let listings = self.listings.lock().unwrap();
@@ -434,4 +546,62 @@ pub(super) fn favourite(core: &Core, body: Option<&[u8]>) -> (u16, Value) {
     mark["f"] = v["favourite"].clone();
     let ok = core.link.put_record("cm", key, mark).is_ok();
     (200, json!({"ok":ok}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hidden_categories_match_as_either_app_saves_them() {
+        let hide = |h: &str| is_hidden("UK| NEWS ᴴᴰ", &[h.to_string()]);
+        assert!(hide("UK| NEWS ᴴᴰ") && hide("news") && hide("UK:news"));
+        assert!(!hide("US:news") && !hide("newsround"));
+        assert!(!is_hidden("UK| NEWS ᴴᴰ", &[]));
+    }
+
+    /// `JASKTV_LIVE=<provider folder>:<guide.xml.gz>:<catalogue.json> cargo test --release -- --ignored whats_on`:
+    /// what is on now in real lists and guides, for regions the account needn't have picked.
+    #[test]
+    #[ignore = "needs a real provider's files"]
+    fn whats_on_in_real_lists() {
+        use jasktv_engine::live::{channels, classify::Genre, find::Finder, identity::Identities};
+        let given = std::env::var("JASKTV_LIVE").expect("JASKTV_LIVE");
+        let [dir, guide, known] = given.split(':').map(PathBuf::from).collect::<Vec<_>>().try_into().unwrap();
+        let t = std::time::Instant::now();
+        let mut l = Listing {
+            stations: rows(Some(dir.join("get_live_streams.json"))),
+            categories: rows(Some(dir.join("get_live_categories.json")))
+                .iter()
+                .map(|v| (text(&v["category_id"]), text(&v["category_name"])))
+                .collect(),
+            ..Default::default()
+        };
+        l.read_guides(&versions(&[Some(dir.join("xmltv.xml")), Some(guide)]));
+        println!("read in {:?}: {} guide channels", t.elapsed(), l.schedules.len());
+        let t = std::time::Instant::now();
+        let known = Identities::new(serde_json::from_slice(&std::fs::read(known).unwrap()).unwrap());
+        let mut list = Vec::new();
+        l.rows("p", &HashMap::new(), &[], &mut list);
+        println!("rows and catalogue in {:?}", t.elapsed());
+        let t = std::time::Instant::now();
+        let all = channels::build(&list, &known);
+        println!("{} streams sorted in {:?}", list.len(), t.elapsed());
+        for region in ["AU", "GB", "US", "JP"] {
+            let here: Vec<_> = all.channels.iter().filter(|c| c.region == region).collect();
+            let listed = here.iter().filter(|c| c.guides.iter().any(|g| l.schedules.contains_key(g))).count();
+            let regions = [region.to_string()];
+            let t = std::time::Instant::now();
+            let find = Finder::new(&all, |g| l.schedules.get(g).map(Vec::as_slice), &regions, now_ms());
+            let on = find.listings(&[], &[]);
+            println!("{region}: {} channels, {listed} in a guide; {} listings in {:?}, {} on several channels, {} later games", here.len(), on.len(),
+                t.elapsed(), on.iter().filter(|x| x.ways.len() > 1).count(), on.iter().filter(|x| !x.on).count());
+            let mut shown = on.iter().filter(|x| x.genre != Genre::Sports).step_by((on.len() / 14).max(1)).take(14).collect::<Vec<_>>();
+            shown.extend(on.iter().filter(|x| x.genre == Genre::Sports).take(14));
+            for x in shown {
+                let ways: Vec<_> = x.ways.iter().take(4).map(|w| w.title.as_str()).collect();
+                println!("   {:?} on={} {:?} {} | {}", x.genre, x.on, x.sport, x.title, ways.join("; "));
+            }
+        }
+    }
 }

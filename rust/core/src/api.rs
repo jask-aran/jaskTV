@@ -38,9 +38,11 @@ mod source_policy;
 mod sources;
 use source_policy::SourcePolicy;
 mod warm;
+mod whats_on;
 
 pub struct Api {
     live: live::Guide,
+    whats_on: whats_on::WhatsOn,
     jellyfin: jellyfin::Jellyfin,
     remote_media: remote_media::RemoteMedia,
     warm: warm::Warmer,
@@ -936,6 +938,7 @@ impl Api {
         let views = crate::cache::ViewCache::new(dir.join("views"));
         Arc::new(Api {
             live: Default::default(),
+            whats_on: whats_on::WhatsOn::new(dir.join("live")),
             jellyfin: jellyfin::Jellyfin::new(dir.clone()),
             remote_media: remote_media::RemoteMedia::new(dir.join("remote-media.cache")),
             warm: warm::Warmer::default(),
@@ -975,6 +978,10 @@ impl Api {
     /// Keeps the join fresh: at start, then every ten minutes (the lists change a few times a day).
     pub fn run(self: Arc<Self>, core: Arc<Core>) {
         self.warm.start(core.clone());
+        {
+            let core = core.clone();
+            std::thread::spawn(move || core.api.whats_on.run(&core));
+        }
         {
             let core = core.clone();
             std::thread::spawn(move || loop {
@@ -1320,6 +1327,8 @@ impl Api {
                 }
                 return Some((200, v));
             }
+            // What is on and where, sport and other TV together (whats_on.rs).
+            ["live", "on"] => return Some((200, self.whats_on.get(core))),
             ["live", "favourite"] => return Some(live::favourite(core, body)),
             // Playlists and the API keys: entered in a client's settings, signed in or not (local records
             // while signed out — see Link::flush_pending). Answered before the catalogue index exists.

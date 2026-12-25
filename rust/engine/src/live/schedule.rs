@@ -1,0 +1,408 @@
+//! The sports schedules, read into [`SportEvent`]s: ESPN's site feeds, Jolpica for Formula 1 and MotoGP's own.
+//! ESPN's and MotoGP's are undocumented and can change without notice: anything missing is skipped, never guessed.
+
+use super::events::{date, utc, variants, Shape, Side, Sport, SportEvent, DAY, HOUR, MINUTE};
+use super::names::title_word;
+use serde_json::Value;
+
+/// One schedule to download, the name its copy is kept under and how long that stays good.
+pub struct Feed {
+    pub name: String,
+    pub url: String,
+    pub fresh_minutes: i64,
+}
+
+/// What to download for a sport, for the days around `now`.
+pub fn feeds(sport: &Sport, now: i64) -> Vec<Feed> {
+    let today = now.div_euclid(DAY);
+    let year = date(today).0;
+    let feed = |name: String, url: String, fresh_minutes| Feed { name, url, fresh_minutes };
+    let espn = |path: &str| format!("https://site.api.espn.com/apis/site/v2/sports/{path}/scoreboard");
+    match (sport.key, sport.espn) {
+        ("f1", _) => (year..=year + i64::from(date(today).1 == 12))
+            .map(|y| feed(format!("f1-{y}"), format!("https://api.jolpi.ca/ergast/f1/{y}/races/?limit=100"), 360))
+            .collect(),
+        ("motogp", _) => vec![feed(
+            format!("motogp-{year}"),
+            format!("https://api.pulselive.motogp.com/motogp/v1/events?seasonYear={year}"),
+            360,
+        )],
+        ("cricket", _) => vec![feed(
+            "cricket".into(),
+            "https://site.web.api.espn.com/apis/v2/scoreboard/header?sport=cricket".into(),
+            20,
+        )],
+        // Undated, a racing scoreboard is the current or next meeting with all its sessions.
+        (key, Some(path)) if sport.shape == Shape::Meeting => vec![feed(key.into(), espn(path), 20)],
+        // ESPN refuses date ranges: one request a day.
+        (key, Some(path)) => (-1..=3)
+            .map(|d| {
+                let (y, m, dd) = date(today + d);
+                let day = format!("{y}{m:02}{dd:02}");
+                feed(format!("{key}-{day}"), format!("{}?dates={day}", espn(path)), if d <= 0 { 20 } else { 360 })
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// The events in one downloaded feed, or none if it isn't JSON.
+pub fn parse(sport: &Sport, text: &[u8], now: i64) -> Option<Vec<SportEvent>> {
+    let v: Value = serde_json::from_slice(text).ok()?;
+    Some(match (sport.key, sport.shape) {
+        ("f1", _) => formula1(&v, now),
+        ("motogp", _) => motogp(&v),
+        ("cricket", _) => cricket(&v, now),
+        (_, Shape::Meeting) => racing(sport, &v),
+        _ => scoreboard(sport, &v),
+    })
+}
+
+fn list(v: &Value) -> &[Value] {
+    v.as_array().map_or(&[], Vec::as_slice)
+}
+fn text(v: &Value) -> Option<&str> {
+    v.as_str().map(str::trim).filter(|s| !s.is_empty() && *s != "null")
+}
+fn owned(v: &Value) -> Option<String> {
+    text(v).map(str::to_string)
+}
+fn id(v: &Value) -> String {
+    v.as_str().map_or_else(|| v.to_string(), str::to_string)
+}
+fn colour(v: &Value) -> Option<String> {
+    let hex = text(v)?.trim_start_matches('#');
+    (hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit())).then(|| hex.to_lowercase())
+}
+/// The networks ESPN lists for a competition.
+fn networks(c: &Value) -> Vec<String> {
+    let geo = list(&c["geoBroadcasts"]).iter().filter_map(|b| owned(&b["media"]["shortName"]));
+    let named = list(&c["broadcasts"]).iter().flat_map(|b| list(&b["names"])).filter_map(owned);
+    let mut out: Vec<String> = Vec::new();
+    for n in geo.chain(named) {
+        if !out.contains(&n) {
+            out.push(n);
+        }
+    }
+    out
+}
+
+/// Words a provider uses for a racing session; any one names it in a slot.
+fn session_words(session: &str) -> Vec<String> {
+    let s = session.to_lowercase();
+    if s.starts_with("fp") || s.contains("practice") {
+        let digit = s.chars().last().filter(char::is_ascii_digit).map(String::from).unwrap_or_default();
+        vec!["practice".into(), format!("fp{digit}")]
+    } else if s.starts_with("sprint q") || s.contains("shootout") {
+        vec!["sprint qualifying".into(), "sprint quali".into(), "sprint shootout".into()]
+    } else if s.contains("qual") || s.starts_with('q') {
+        vec!["qualifying".into(), "quali".into()]
+    } else if s.contains("sprint") || s == "spr" {
+        vec!["sprint".into()]
+    } else {
+        // "Las Vegas Grand Prix: Practice" isn't the race: [`super::find`] checks the session as well.
+        vec!["race".into(), "grand prix".into()]
+    }
+}
+
+fn formula1(v: &Value, now: i64) -> Vec<SportEvent> {
+    const SESSIONS: &[(&str, &str, i64)] = &[
+        ("FirstPractice", "Practice 1", 70),
+        ("SecondPractice", "Practice 2", 70),
+        ("ThirdPractice", "Practice 3", 70),
+        ("SprintQualifying", "Sprint qualifying", 60),
+        ("SprintShootout", "Sprint qualifying", 60),
+        ("Sprint", "Sprint", 60),
+        ("Qualifying", "Qualifying", 80),
+        ("", "Race", 150),
+    ];
+    let mut out = Vec::new();
+    for race in list(&v["MRData"]["RaceTable"]["Races"]) {
+        let Some(name) = text(&race["raceName"]) else { continue };
+        let place = name.replace("Grand Prix", "").trim().to_string();
+        for (field, session, minutes) in SESSIONS {
+            let at = if field.is_empty() { race } else { &race[*field] };
+            // A date without a time must never quietly become midnight.
+            let (Some(day), Some(time)) = (text(&at["date"]), text(&at["time"])) else { continue };
+            let Some(start) = utc(&format!("{day}T{time}")) else { continue };
+            // The schedule gives no end: a session's usual length and a little for delays.
+            let end = start + minutes * MINUTE;
+            out.push(SportEvent {
+                id: format!("f1:{}:{}:{session}", id(&race["season"]), id(&race["round"])),
+                sport: "f1".into(),
+                league: "Formula 1".into(),
+                title: format!("{name} · {session}"),
+                start,
+                end: Some(end),
+                live: start <= now && now < end,
+                finished: now >= end,
+                word_groups: vec![vec![place.clone(), name.into()], session_words(session)],
+                league_logo: Some("https://a.espncdn.com/i/teamlogos/leagues/500/f1.png".into()),
+                meeting: Some(format!("f1:{}:{}", id(&race["season"]), id(&race["round"]))),
+                session: Some(session.to_string()),
+                days: 1,
+                ..Default::default()
+            });
+        }
+    }
+    out
+}
+
+fn motogp(v: &Value) -> Vec<SportEvent> {
+    let mut out = Vec::new();
+    for gp in list(v).iter().filter(|g| g["kind"] == "GP") {
+        let place = text(&gp["additional_name"]).map(title_word);
+        let title = match &place {
+            Some(p) => format!("{p} Grand Prix"),
+            None => owned(&gp["name"]).unwrap_or_default(),
+        };
+        let places: Vec<String> = place.clone().into_iter().chain(owned(&gp["circuit"]["country"])).collect();
+        for b in list(&gp["broadcasts"]) {
+            let short = b["shortname"].as_str().unwrap_or("");
+            if b["type"] != "SESSION" || b["category"]["acronym"] != "MGP" || short == "WUP" {
+                continue;
+            }
+            let Some(start) = text(&b["date_start"]).and_then(utc) else { continue };
+            let session = match short {
+                "FP1" => "Practice 1",
+                "FP2" => "Practice 2",
+                "PR" => "Practice",
+                "Q1" => "Qualifying 1",
+                "Q2" => "Qualifying 2",
+                "SPR" => "Sprint",
+                "RAC" => "Race",
+                _ => text(&b["name"]).unwrap_or("Session"),
+            };
+            out.push(SportEvent {
+                id: format!("motogp:{}", id(&b["id"])),
+                sport: "motogp".into(),
+                league: "MotoGP".into(),
+                title: format!("{title} · {session}"),
+                start,
+                end: text(&b["date_end"]).and_then(utc),
+                live: b["live"] == true || b["status"] == "STARTED",
+                finished: b["status"] == "FINISHED",
+                word_groups: vec![vec!["MotoGP".into(), "Moto GP".into()], places.clone(), session_words(session)],
+                meeting: Some(format!("motogp:{}", id(&gp["id"]))),
+                session: Some(session.into()),
+                days: 1,
+                ..Default::default()
+            });
+        }
+    }
+    out
+}
+
+/// ESPN's racing: each competition of the meeting is a session.
+fn racing(sport: &Sport, v: &Value) -> Vec<SportEvent> {
+    let league = &v["leagues"][0];
+    let league_name = text(&league["name"]).unwrap_or(sport.label);
+    let mut out = Vec::new();
+    for event in list(&v["events"]) {
+        let name = text(&event["name"]).unwrap_or(sport.label);
+        // "NASCAR Cup Series at Miami" → "Miami"; "Grand Prix of Monterey" → "Monterey".
+        let place = [" at ", " of "].iter().find_map(|w| name.rsplit_once(w)).map_or(name, |(_, p)| p.trim());
+        let sessions = list(&event["competitions"]);
+        for c in sessions {
+            let Some(start) = text(&c["date"]).and_then(utc) else { continue };
+            let session = text(&c["type"]["abbreviation"]).unwrap_or("Race");
+            let mut word_groups = vec![
+                vec![sport.label.to_string(), league_name.to_string()],
+                vec![place.to_string(), name.to_string()],
+            ];
+            let mut title = name.to_string();
+            if sessions.len() > 1 {
+                word_groups.push(session_words(session));
+                title = format!("{name} · {session}");
+            }
+            let state = c["status"]["type"]["state"].as_str();
+            out.push(SportEvent {
+                id: format!("espn:{}:{}:{}", sport.key, id(&event["id"]), id(&c["id"])),
+                sport: sport.key.into(),
+                league: league_name.into(),
+                title,
+                start,
+                live: state == Some("in"),
+                finished: state == Some("post"),
+                broadcasters: networks(c),
+                word_groups,
+                league_logo: owned(&league["logos"][0]["href"]),
+                meeting: Some(format!("{}:{}", sport.key, id(&event["id"]))),
+                session: Some(session.into()),
+                days: 1,
+                ..Default::default()
+            });
+        }
+    }
+    out
+}
+
+fn scoreboard(sport: &Sport, v: &Value) -> Vec<SportEvent> {
+    let league = &v["leagues"][0];
+    let event_of = |event: &Value| {
+        let c = event["competitions"].get(0)?;
+        let start = text(&event["date"]).and_then(utc)?;
+        let sides: Vec<Side> = list(&c["competitors"])
+            .iter()
+            .map(|s| {
+                let team = if s["team"].is_object() { &s["team"] } else { &s["athlete"] };
+                Side {
+                    names: variants(["displayName", "shortDisplayName", "name"].iter().filter_map(|k| text(&team[*k]))),
+                    logo: owned(&team["logo"]),
+                    colour: colour(&team["color"]),
+                    short: owned(&team["shortDisplayName"]),
+                    place: owned(&team["location"]),
+                }
+            })
+            .collect();
+        let state = [&c["status"], &event["status"]].iter().find_map(|s| s["type"]["state"].as_str());
+        // A playoff series ("East 1st Round: Celtics v Heat"), else a note ("NBA Cup · West Group B").
+        let series = text(&c["series"]["title"]).map(|title| {
+            let mut teams: Vec<&str> =
+                sides.iter().filter_map(|s| s.short.as_deref().or(s.names.first().map(String::as_str))).collect();
+            teams.sort_unstable();
+            format!("{title}: {}", teams.join(" v "))
+        });
+        Some(SportEvent {
+            id: format!("espn:{}:{}", sport.key, id(&event["id"])),
+            sport: sport.key.into(),
+            league: text(&league["name"]).unwrap_or(sport.label).into(),
+            title: owned(&event["name"])?,
+            start,
+            live: state == Some("in"),
+            finished: state == Some("post"),
+            broadcasters: networks(c),
+            league_logo: owned(&league["logos"][0]["href"]),
+            group: series.or_else(|| list(&c["notes"]).iter().find_map(|n| owned(&n["headline"]))),
+            sides,
+            days: 1,
+            ..Default::default()
+        })
+    };
+    list(&v["events"]).iter().filter_map(event_of).collect()
+}
+
+/// ESPN's cricket. A match over several days stays "in" overnight with the summary "Stumps": then it isn't on,
+/// and its next day's play is what's coming. The event is the current day's play.
+fn cricket(v: &Value, now: i64) -> Vec<SportEvent> {
+    let mut out = Vec::new();
+    for league in list(&v["sports"][0]["leagues"]) {
+        for event in list(&league["events"]) {
+            let (Some(first), Some(title)) = (text(&event["date"]).and_then(utc), text(&event["name"])) else { continue };
+            let sides = list(&event["competitors"])
+                .iter()
+                .map(|s| Side {
+                    names: variants(["displayName", "shortDisplayName"].iter().filter_map(|k| text(&s[*k]))),
+                    logo: owned(&s["logo"]),
+                    colour: colour(&s["color"]),
+                    ..Default::default()
+                })
+                .collect();
+            let status = event["status"].as_str().unwrap_or("");
+            let started = status != "pre";
+            // The end is the last day plus one: a one-day game's is under 2½ days after its start, a Test's over 3.
+            let end = text(&event["endDate"]).and_then(utc);
+            let days = end.filter(|e| e - first > 3 * DAY).map_or(1, |e| (e - first) / DAY);
+            let stumps = status == "in"
+                && event["summary"].as_str().is_some_and(|s| s.trim_start().to_lowercase().starts_with("stumps"));
+            let today = (now - first).max(0) / DAY;
+            let over = stumps && today + 1 >= days;
+            let day = if days > 1 && started { (today + i64::from(stumps && !over)).min(days - 1) } else { 0 };
+            // "2nd Test, Sri Lanka tour of Pakistan at Rawalpindi, Nov 17-21" → "2nd Test".
+            let what = text(&event["description"]).and_then(|d| d.split(',').next()).map(str::trim).filter(|w| !w.is_empty());
+            let part: Vec<String> = what
+                .map(str::to_string)
+                .into_iter()
+                .chain((days > 1 && started).then(|| format!("Day {}", day + 1)))
+                .collect();
+            let start = first + day * DAY;
+            out.push(SportEvent {
+                id: format!("espn:cricket:{}", id(&event["id"])),
+                sport: "cricket".into(),
+                league: text(&league["name"]).unwrap_or("Cricket").into(),
+                title: title.into(),
+                sides,
+                start,
+                // A day's play and its breaks. The feed's own end is only good to a day or two.
+                end: Some(start + 9 * HOUR),
+                live: status == "in" && !stumps,
+                finished: status == "post" || over,
+                meeting: (days > 1).then(|| format!("cricket:{}", id(&event["id"]))),
+                session: (!part.is_empty()).then(|| part.join(" · ")),
+                first_day: (days > 1).then_some(first),
+                days: days as u32,
+                ..Default::default()
+            });
+        }
+    }
+    out
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::super::events::sport_by_key;
+    use super::*;
+    use serde_json::json;
+
+    fn read(key: &str, v: Value, now: &str) -> Vec<SportEvent> {
+        parse(sport_by_key(key).unwrap(), v.to_string().as_bytes(), utc(now).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_grand_prix_is_one_meeting_of_sessions() {
+        let race = json!({"season": "2026", "round": "22", "raceName": "Las Vegas Grand Prix",
+            "date": "2026-11-22", "time": "04:00:00Z", "Qualifying": {"date": "2026-11-21", "time": "04:00:00Z"},
+            "FirstPractice": {"date": "2026-11-20"}});
+        let all = read("f1", json!({"MRData": {"RaceTable": {"Races": [race]}}}), "2026-11-21T04:30Z");
+        let shown: Vec<_> = all.iter().map(|e| (e.session.as_deref().unwrap(), e.live)).collect();
+        assert_eq!(shown, [("Qualifying", true), ("Race", false)], "no time, no session");
+        assert_eq!(all[0].meeting, all[1].meeting);
+        assert_eq!(all[0].word_groups[0][0], "Las Vegas");
+    }
+
+    #[test]
+    fn a_test_at_stumps_is_its_next_day() {
+        let test = |status: &str, summary: &str, now: &str| {
+            let event = json!({"id": 7, "date": "2026-11-14T08:00Z", "endDate": "2026-11-19T23:59Z", "name": "A v B",
+                "description": "1st Test, B tour of A", "status": status, "summary": summary,
+                "competitors": [{"displayName": "Alpha"}, {"displayName": "Beta"}]});
+            read("cricket", json!({"sports": [{"leagues": [{"name": "Tour", "events": [event]}]}]}), now).remove(0)
+        };
+        let playing = test("in", "Day 3", "2026-11-16T10:00Z");
+        assert!(playing.live);
+        assert_eq!((playing.session.as_deref(), playing.days), (Some("1st Test · Day 3"), 5));
+        let night = test("in", "Stumps, day 3", "2026-11-16T18:00Z");
+        assert!(!night.live && !night.finished);
+        assert_eq!(night.session.as_deref(), Some("1st Test · Day 4"));
+        assert_eq!(night.start, utc("2026-11-17T08:00Z").unwrap());
+        assert!(test("in", "Stumps", "2026-11-18T18:00Z").finished);
+    }
+
+    #[test]
+    fn a_game_has_its_sides_networks_and_state() {
+        let v = json!({"leagues": [{"name": "Example League"}], "events": [{"id": "1", "date": "2026-11-18T01:00Z",
+            "name": "Alpha Owls at Beta Foxes", "competitions": [{
+                "competitors": [{"team": {"displayName": "Beta Foxes", "shortDisplayName": "Foxes", "color": "#00FF00"}},
+                    {"team": {"displayName": "Alpha Owls", "abbreviation": "ALP"}}],
+                "status": {"type": {"state": "in"}}, "geoBroadcasts": [{"media": {"shortName": "ESPN"}}],
+                "broadcasts": [{"names": ["ESPN", "ABC"]}]}]}, {"id": "2"}]});
+        let all = read("nba", v, "2026-11-18T01:30Z");
+        assert_eq!(all.len(), 1, "an entry with no time is skipped");
+        assert_eq!(all[0].broadcasters, ["ESPN", "ABC"]);
+        assert_eq!(all[0].sides[0].names, ["Beta Foxes", "Foxes"]);
+        assert_eq!(all[0].sides[0].colour.as_deref(), Some("00ff00"));
+        assert!(all[0].live);
+        assert!(parse(sport_by_key("nba").unwrap(), b"<html>", 0).is_none());
+    }
+
+    #[test]
+    fn feeds_for_the_days_around_now() {
+        let names = |key: &str| -> Vec<String> {
+            feeds(sport_by_key(key).unwrap(), utc("2026-12-31T10:00Z").unwrap()).into_iter().map(|f| f.name).collect()
+        };
+        assert_eq!(names("nba"), ["nba-20261230", "nba-20261231", "nba-20270101", "nba-20270102", "nba-20270103"]);
+        assert_eq!(names("f1"), ["f1-2026", "f1-2027"]);
+        assert_eq!(names("indycar"), ["indycar"]);
+    }
+}
