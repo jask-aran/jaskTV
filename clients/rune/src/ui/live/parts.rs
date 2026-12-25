@@ -74,7 +74,7 @@ pub(super) fn switch(s: &State, p: Page) -> El {
 /// A filter chip: white when it's the one chosen.
 pub(super) fn pick(key: String, name: &str, on: bool) -> El {
     let small = on_tv();
-    el().key(key).h(if small { 24.0 } else { 38.0 }).px(if small { 12.0 } else { 15.0 }).radius(19.0).shrink_none().center().cursor(Cursor::Pointer)
+    el().key(key).h(if small { 24.0 } else { 38.0 }).px(if small { 12.0 } else { 15.0 }).radius(19.0).center().cursor(Cursor::Pointer)
         .fill(if on { Color::WHITE } else { white(0.1) }).hover_fill(if on { Color::WHITE } else { white(0.18) })
         .child(label(name, if small { 11.5 } else { 14.0 }, 600.0, if on { Color::BLACK } else { c(INK) }))
 }
@@ -102,7 +102,7 @@ pub(super) fn image(s: &State, src: Option<&str>, w: f32, h: f32) -> El {
 }
 
 /// A side's badge; its short name where the source has none (fighters).
-pub(super) fn badge(s: &State, side: &Side, w: f32, h: f32) -> El {
+pub(super) fn crest(s: &State, side: &Club, w: f32, h: f32) -> El {
     if side.logo.is_some() { return image(s, side.logo.as_deref(), w, h); }
     let letters: String = side.short.chars().filter(|c| c.is_alphanumeric()).take(3).collect::<String>().to_uppercase();
     el().size(w, h).center().child(label(letters, h * 0.36, 700.0, white(0.75)))
@@ -112,7 +112,7 @@ pub(super) fn dot(rgb: u32, size: f32) -> El { el().size(size, size).radius(size
 
 pub(super) fn tag(name: &str, fill: u32, ink: Color) -> El {
     let small = on_tv();
-    el().h(if small { 17.0 } else { 23.0 }).px(if small { 6.0 } else { 10.0 }).radius(12.0).shrink_none().center().fill(c(fill)).child(label(name, if small { 10.5 } else { 12.0 }, 700.0, ink))
+    el().h(if small { 17.0 } else { 23.0 }).px(if small { 6.0 } else { 10.0 }).radius(12.0).center().fill(c(fill)).child(label(name, if small { 10.5 } else { 12.0 }, 700.0, ink))
 }
 pub(super) fn close_tag() -> El { tag("Close game", AMBER, Color::BLACK) }
 
@@ -140,7 +140,7 @@ pub(super) fn line(l: Line) -> El {
         .fill(if l.first { c(PAPER) } else { c(ROW_FILL) }).hover_fill(if l.first { Color::WHITE } else { c(0x303030) }).cursor(Cursor::Pointer);
     if l.play { r = r.child(icon(&icons::PLAY, 16.0).color(ink)); }
     r = r.child(words);
-    if let Some(n) = l.note { r = r.child(label(n, 13.0, 600.0, dim).shrink_none()); }
+    if let Some(n) = l.note { r = r.child(label(n, 13.0, 600.0, dim)); }
     r
 }
 
@@ -148,7 +148,7 @@ pub(super) fn line(l: Line) -> El {
 pub(super) fn toggle_line(key: &str, title: String, sub: &str, on: bool) -> El {
     row().key(key.to_string()).w_full().h(60.0).px(14.0).radius(12.0).items_center().fill(c(TILE_FILL)).hover_fill(c(0x222222)).cursor(Cursor::Pointer)
         .child(col().grow(1.0).shrink().gap(3.0).child(label(title, 15.0, 600.0, c(INK)).truncate()).child(label(sub, 13.0, 400.0, c(DIM)).truncate()))
-        .child(el().w(48.0).h(28.0).radius(14.0).shrink_none().fill(if on { c(PAPER) } else { c(0x353535) })
+        .child(el().w(48.0).h(28.0).radius(14.0).fill(if on { c(PAPER) } else { c(0x353535) })
             .child(el().size(22.0, 22.0).radius(11.0).absolute(if on { 23.0 } else { 3.0 }, 3.0).fill(if on { c(0x141414) } else { c(0xA8A4A0) })))
 }
 

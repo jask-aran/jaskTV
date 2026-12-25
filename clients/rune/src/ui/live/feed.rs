@@ -8,7 +8,7 @@ pub(super) const HOUR: i64 = 60 * MIN;
 
 #[derive(Clone, Default, Deserialize)]
 #[serde(default)]
-pub(crate) struct Side { pub id: String, pub name: String, pub short: String, pub logo: Option<String>, pub colour: Option<String>, pub score: Option<String>, pub lines: Vec<String> }
+pub(crate) struct Club { pub id: String, pub name: String, pub short: String, pub logo: Option<String>, pub colour: Option<String>, pub score: Option<String>, pub lines: Vec<String> }
 
 /// One way to watch a game: a stream named for it, a channel the guide lists it on, or a channel that carries it.
 #[derive(Clone, Default, Deserialize)]
@@ -20,7 +20,7 @@ pub(crate) struct Way { pub title: String, pub kind: String, pub regions: Vec<St
 pub(crate) struct Event {
     pub id: String, pub sport: String, pub league: String, pub title: String, pub start: i64, pub end: Option<i64>, pub live: bool, pub done: bool,
     pub detail: Option<String>, pub detail_long: Option<String>, pub close: bool, pub meeting: Option<String>, pub session: Option<String>,
-    pub first_day: Option<i64>, pub days: i64, pub leaders: Vec<[String; 3]>, pub sides: Vec<Side>, pub ways: Vec<Way>,
+    pub first_day: Option<i64>, pub days: i64, pub leaders: Vec<[String; 3]>, pub sides: Vec<Club>, pub ways: Vec<Way>,
 }
 
 #[derive(Clone, Default, Deserialize)]

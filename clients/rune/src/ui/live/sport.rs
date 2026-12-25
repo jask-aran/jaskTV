@@ -197,7 +197,7 @@ fn game_cell(s: &State, e: Ev, w: f32) -> El {
     let ink = if e.live { c(RED_TEXT) } else if have { c(INK) } else { c(DIM) };
     let size = 26.0f32.min((w - 14.0) / 2.0);
     let mut badges = row().gap(7.0).justify_center();
-    if e.sides.len() == 2 { for x in &e.sides { badges = badges.child(badge(s, x, size, 26.0)); } }
+    if e.sides.len() == 2 { for x in &e.sides { badges = badges.child(crest(s, x, size, 26.0)); } }
     else { badges = badges.child(label(e.title.clone(), 12.0, 600.0, c(INK)).truncate().h(26.0)); }
     if e.done { badges = badges.opacity(0.45); }
     let (id, day) = (e.id.clone(), e.day());
@@ -218,7 +218,7 @@ fn span_bar(s: &State, all: &[Ev], info: &SportInfo, w: f32) -> El {
     let have = e.best().is_some();
     let mut r = row().key(format!("span-{}", e.meeting.as_deref().unwrap_or(&e.id))).w(w).h(46.0).px(14.0).gap(12.0).radius(10.0).items_center().cursor(Cursor::Pointer);
     r = if e.live { r.fill(c(RED_FILL)).border(2.0, c(RED)) } else { r.fill(c(0x202020)).hover_fill(c(0x2C2C2C)) };
-    for x in e.sides.iter().filter(|x| x.logo.is_some()) { r = r.child(badge(s, x, 34.0, 24.0)); }
+    for x in e.sides.iter().filter(|x| x.logo.is_some()) { r = r.child(crest(s, x, 34.0, 24.0)); }
     let title = match (&e.session, info.meeting) { (Some(x), false) => format!("{}, {x}", e.title), _ => e.title.clone() };
     r = r.child(label(title, 14.0, 600.0, c(INK)).truncate().shrink());
     let (note, ink) = if info.meeting { (if e.live { format!("{} is on", e.session.clone().unwrap_or_default()) } else { format!("{}, {} {}", e.session.clone().unwrap_or_default(), &weekday(day_of(e.start))[..3], clock(e.start)) }, if e.live { RED_TEXT } else { DIM }) }
@@ -226,7 +226,7 @@ fn span_bar(s: &State, all: &[Ev], info: &SportInfo, w: f32) -> El {
         else { (e.detail.clone().unwrap_or_default(), DIM) };
     r = r.child(label(note, 14.0, 600.0, c(ink)).truncate().shrink()).child(el().grow(1.0));
     if have { r = r.child(dot(GREEN, 7.0)); }
-    if !info.meeting && w > 420.0 { let (a, b) = clock_parts(e.first_day.unwrap_or(e.start)); r = r.child(label(format!("{a}{b} each day"), 13.0, 400.0, c(DIM)).shrink_none()); }
+    if !info.meeting && w > 420.0 { let (a, b) = clock_parts(e.first_day.unwrap_or(e.start)); r = r.child(label(format!("{a}{b} each day"), 13.0, 400.0, c(DIM))); }
     let (id, sport) = (e.id.clone(), e.sport.clone());
     let meeting = info.meeting;
     r.tv().on_press(move |s: &mut State, tx: &mut Tx| {
@@ -267,7 +267,7 @@ fn game_row(s: &State, e: Ev, p: Page, on: bool) -> El {
     let (time, ink) = when(e);
     let mut r = ring(row().key(format!("game-{}", e.id)).w_full().h(72.0).px(18.0).gap(14.0).radius(12.0).items_center().cursor(Cursor::Pointer), on)
         .child(label(time, 14.0, 600.0, c(ink)).w(70.0));
-    if e.sides.len() == 2 { r = r.child(row().gap(10.0).children(e.sides.iter().map(|x| badge(s, x, 38.0, 38.0)))); }
+    if e.sides.len() == 2 { r = r.child(row().gap(10.0).children(e.sides.iter().map(|x| crest(s, x, 38.0, 38.0)))); }
     r = r.child(col().grow(1.0).shrink().gap(4.0).child(label(e.title.clone(), 16.0, 600.0, c(INK)).truncate()).child(label(about(s, e), 13.0, 400.0, c(DIM)).truncate()));
     if e.close { r = r.child(close_tag()); }
     if let Some(score) = e.score() {
@@ -304,7 +304,7 @@ fn phone_day(s: &State, p: Page) -> El {
         card = if e.live { card.fill(c(RED_FILL)).border(1.5, c(RED)) } else { card.fill(c(TILE_FILL)).hover_fill(c(0x202020)) };
         if e.sides.len() == 2 {
             for x in &e.sides {
-                card = card.child(row().h(28.0).gap(12.0).items_center().child(badge(s, x, 34.0, 28.0)).child(label(x.short.clone(), 16.0, 600.0, c(INK)).truncate().grow(1.0).shrink())
+                card = card.child(row().h(28.0).gap(12.0).items_center().child(crest(s, x, 34.0, 28.0)).child(label(x.short.clone(), 16.0, 600.0, c(INK)).truncate().grow(1.0).shrink())
                     .children(x.score.clone().map(|n| label(n, 18.0, 700.0, c(INK)))));
             }
         } else { card = card.child(label(e.title.clone(), 16.0, 600.0, c(INK)).wrap().max_lines(2)); }
@@ -405,7 +405,7 @@ fn poster(s: &State, e: Ev, h: f32, scale: f32) -> El {
     }
     let size = 88.0 * scale;
     let mut r = row().w_full().h_full().px(16.0 * scale).items_center().justify_between();
-    if e.sides.len() == 2 { r = r.child(badge(s, &e.sides[0], size, size)).child(mid.shrink()).child(badge(s, &e.sides[1], size, size)); }
+    if e.sides.len() == 2 { r = r.child(crest(s, &e.sides[0], size, size)).child(mid.shrink()).child(crest(s, &e.sides[1], size, size)); }
     else { r = r.justify_center().child(label(e.title.clone(), 22.0 * scale, 700.0, Color::WHITE).wrap()); }
     b.child(r)
 }
@@ -759,7 +759,7 @@ fn tv_hero(s: &State, e: Ev, p: Page) -> El {
     if e.sides.len() == 2 {
         let mid = col().center().gap(3.0).child(label(score.clone().unwrap_or(when.clone()), if score.is_some() { 36.0 } else { 22.0 }, 800.0, c(INK)))
             .children(e.detail_long.clone().filter(|_| score.is_some()).map(|d| label(d, 12.0, 600.0, c(INK))));
-        words = words.child(row().h(62.0).gap(28.0).items_center().child(badge(s, &e.sides[0], 60.0, 60.0)).child(mid).child(badge(s, &e.sides[1], 60.0, 60.0)));
+        words = words.child(row().h(62.0).gap(28.0).items_center().child(crest(s, &e.sides[0], 60.0, 60.0)).child(mid).child(crest(s, &e.sides[1], 60.0, 60.0)));
     } else { words = words.child(label(when, 22.0, 800.0, c(INK))); }
     let have = match (e.best(), e.ways.iter().filter(|w| !w.replay).map(|w| w.count.max(1)).sum::<usize>()) {
         (None, _) => "None of your streams has it yet".to_string(),
@@ -770,7 +770,7 @@ fn tv_hero(s: &State, e: Ev, p: Page) -> El {
     words = words.child(label(title, 14.0, 600.0, c(INK)).truncate()).child(label(have, 12.0, 400.0, c(DIM)).truncate());
     // There's no picture of the game until it plays, so the teams' colours stand in for one.
     let mut face = row().w_full().h_full().center().gap(40.0);
-    if e.sides.iter().any(|x| x.logo.is_some()) { face = face.children(e.sides.iter().map(|x| badge(s, x, 84.0, 84.0))); }
+    if e.sides.iter().any(|x| x.logo.is_some()) { face = face.children(e.sides.iter().map(|x| crest(s, x, 84.0, 84.0))); }
     else if let Some(l) = info.and_then(|i| i.logo.as_deref()) { face = face.child(image(s, Some(l), 130.0, 70.0)); }
     let art = clash(el().w(302.0).h(170.0).radius(12.0).clip_rounded(12.0), e, info).child(face);
     row().w(p.width).h(170.0).gap(28.0).child(art).child(words)
@@ -782,7 +782,7 @@ fn tv_card(s: &State, e: Ev, info: &SportInfo, line: &str) -> El {
     let mut b = col().key(me.clone()).w(165.0).h(93.0).px(10.0).py(8.0).gap(5.0).radius(10.0).justify_between().cursor(Cursor::Pointer).fill(c(if e.live { RED_FILL } else { 0x1A1A1A }));
     if e.sides.len() == 2 {
         for x in &e.sides {
-            b = b.child(row().h(24.0).gap(8.0).items_center().child(badge(s, x, 26.0, 22.0)).child(label(x.short.clone(), 13.0, 600.0, c(INK)).truncate().grow(1.0).shrink()).children(x.score.clone().filter(|_| e.live).map(|n| label(n, 14.0, 700.0, c(INK)))));
+            b = b.child(row().h(24.0).gap(8.0).items_center().child(crest(s, x, 26.0, 22.0)).child(label(x.short.clone(), 13.0, 600.0, c(INK)).truncate().grow(1.0).shrink()).children(x.score.clone().filter(|_| e.live).map(|n| label(n, 14.0, 700.0, c(INK)))));
         }
     } else { b = b.child(label(if info.meeting { e.session.clone().unwrap_or_default() } else { e.title.clone() }, 13.0, 600.0, c(INK)).wrap().max_lines(2)).child(label(e.title.clone(), 11.0, 400.0, c(DIM)).truncate()); }
     let (words, ink) = if e.live { (e.detail.clone().unwrap_or_else(|| "Live".into()), c(RED_TEXT)) } else { (clock(e.start), if have { c(INK) } else { c(DIM) }) };
