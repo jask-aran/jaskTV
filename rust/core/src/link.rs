@@ -852,7 +852,7 @@ impl Link {
             } else {
                 if !self.in_app() || coll != "wp" { synced.stamps.insert((coll.to_string(), key.to_string()), stamp); }
                 if matches!(coll, "lease" | "snap" | "core" | "cm" | "tv") {
-                    if let Some(value) = value { synced.shared.insert((coll.to_string(), key.to_string()), value); }
+                    match value { Some(value) => { synced.shared.insert((coll.to_string(), key.to_string()), value); } None => { synced.shared.remove(&(coll.to_string(), key.to_string())); } }
                 }
             }
         }
@@ -873,7 +873,7 @@ impl Link {
                 }
             }
         }
-        if matches!(coll, "wp" | "fv" | "cw" | "pl" | "st" | "sk") { self.save_synced(); }
+        if matches!(coll, "wp" | "fv" | "cw" | "pl" | "st" | "sk" | "cm" | "tv") { self.save_synced(); }
         Ok(())
     }
 

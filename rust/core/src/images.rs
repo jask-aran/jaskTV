@@ -5,6 +5,9 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+/// Team and league logos, from ESPN's image host.
+fn is_logo(path: &str) -> bool { path.starts_with("i/teamlogos/") || path.starts_with("i/leaguelogos/") }
+
 pub struct Images { flights: crate::flight::Flights<()>, dir: PathBuf, cap_bytes: u64, writes: AtomicUsize, http: ureq::Agent }
 
 impl Images {
@@ -14,8 +17,8 @@ impl Images {
             http: ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(10)).timeout(Duration::from_secs(30)).build() }
     }
 
-    /// The image at a TMDB path ("t/p/<size>/<file>"): from disk, else fetched and kept. None: not a TMDB image path,
-    /// or TMDB doesn't have it.
+    /// The image at a TMDB path ("t/p/<size>/<file>") or a team logo's ("i/teamlogos/…"): from disk, else fetched and
+    /// kept. None: neither of those, or the host doesn't have it.
     pub fn get(&self, path: &str) -> Option<(PathBuf, &'static str)> {
         self.load(path, true)
     }
@@ -25,7 +28,7 @@ impl Images {
     }
 
     fn load(&self, path: &str, touch: bool) -> Option<(PathBuf, &'static str)> {
-        let ok = path.starts_with("t/p/") && path.len() < 200 && !path.contains("..")
+        let ok = (path.starts_with("t/p/") || is_logo(path)) && path.len() < 200 && !path.contains("..")
             && path.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-' | b'.'));
         if !ok { return None; }
         let kind = if path.ends_with(".png") { "image/png" } else if path.ends_with(".svg") { "image/svg+xml" } else { "image/jpeg" };
@@ -47,7 +50,9 @@ impl Images {
     }
 
     fn fetch(&self, path: &str, file: &std::path::Path) -> Option<()> {
-        let resp = self.http.get(&format!("https://image.tmdb.org/{path}")).call().ok()?;
+        let get = |path: &str| self.http.get(&format!("https://{}/{path}", if is_logo(path) { "a.espncdn.com" } else { "image.tmdb.org" })).call().ok();
+        // Not every logo has a version for dark pages.
+        let resp = get(path).or_else(|| if path.contains("/500-dark/") { get(&path.replace("/500-dark/", "/500/")) } else { None })?;
         let tmp = self.dir.join(format!("{}.part", path.replace('/', "_")));
         let mut out = std::fs::File::create(&tmp).ok()?;
         std::io::copy(&mut std::io::Read::take(resp.into_reader(), 20 << 20), &mut out).ok()?;

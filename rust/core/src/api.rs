@@ -32,6 +32,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 mod servers;
 mod remote_media;
 mod live;
+mod channels;
+mod sports;
 mod sources;
 mod source_policy;
 use source_policy::SourcePolicy;
@@ -39,6 +41,7 @@ mod warm;
 
 pub struct Api {
     live: live::Guide,
+    sports: Arc<sports::Sports>,
     remote_media: remote_media::RemoteMedia,
     warm: warm::Warmer,
     series_loads: crate::flight::Flights<Arc<Value>>,
@@ -439,7 +442,7 @@ impl Api {
             }).collect())
             .unwrap_or_default();
         let _ = std::fs::create_dir_all(dir.join("fingerprints-provider"));
-        Arc::new(Api { live: Default::default(), remote_media: remote_media::RemoteMedia::new(dir.join("remote-media.cache")), warm: warm::Warmer::default(), series_loads: crate::flight::Flights::new(), index: RwLock::new(None), building: AtomicBool::new(false), dir, own: Mutex::new(own), skips: Mutex::new(skips), skips_busy: AtomicBool::new(false),
+        Arc::new(Api { live: Default::default(), sports: Default::default(), remote_media: remote_media::RemoteMedia::new(dir.join("remote-media.cache")), warm: warm::Warmer::default(), series_loads: crate::flight::Flights::new(), index: RwLock::new(None), building: AtomicBool::new(false), dir, own: Mutex::new(own), skips: Mutex::new(skips), skips_busy: AtomicBool::new(false),
             pcm_queue: Mutex::new(VecDeque::new()), pcm_ready: Condvar::new(), pcm_started: AtomicBool::new(false), pcm_active: Mutex::new(None), model_segs: Mutex::new(model_segs), model_partial: Mutex::new(HashMap::new()),
             rankings: Mutex::new(HashMap::new()), series: Mutex::new(HashMap::new()), probes: Mutex::new(HashMap::new()),
             redirects: Mutex::new(HashMap::new()), torrents: Mutex::new(HashMap::new()), sizes: Mutex::new(HashMap::new()) })
@@ -498,6 +501,12 @@ impl Api {
             ["owned"] => return Some((200, json!(owned(core).into_iter().map(|o| o.card).collect::<Vec<_>>()))),
             ["live"] => return Some((200, self.live.window(core, query))),
             ["live", "favourite"] => return Some(live::favourite(core, body)),
+            ["live", "tv"] => return Some((200, live::tv(core))),
+            ["live", "mytv"] => return Some(live::set_mytv(core, body)),
+            ["live", "sports"] => return Some((200, sports::sports(core))),
+            ["live", "teams"] => return Some(sports::teams(core, query)),
+            ["live", "table"] => return Some(sports::table(core, query)),
+            ["live", "prefs"] => return Some(sports::set_prefs(core, body)),
             // Playlists and the API keys: entered in a client's settings, signed in or not (local records
             // while signed out — see Link::flush_pending). Answered before the catalogue index exists.
             ["playlists"] => return Some((200, playlist_rows(core))),
@@ -631,6 +640,7 @@ impl Api {
             return None;
         }
         if key.starts_with("tor:") { return self.torrent_url(core, key, "127.0.0.1").map(|u| (u, None)); }
+        if key.starts_with("past|") { return live::past(core, key); }
         let mut parts = key.splitn(3, '|');
         let (kind, uid, rest) = (parts.next()?, parts.next()?, parts.next()?);
         let li = ix.logins.iter().position(|l| l.uid == uid)?;
@@ -1392,6 +1402,7 @@ impl Api {
         let host = request.headers().iter().find(|h| h.field.equiv("Host")).map(|h| h.value.as_str().to_string()).unwrap_or_else(|| "127.0.0.1".into());
         // Do not probe a live channel first. A second connection can exhaust the playlist's limit.
         let to = if key.starts_with("live|") { live::direct(core, key) }
+        else if key.starts_with("past|") { live::past(core, key).map(|p| p.0) }
         else if key.starts_with("tor:") { self.torrent_url(core, key, &host) } else if let Some(id) = key.strip_prefix("own:") { core.media.as_ref().and_then(|m| m.file(id))
             .map(|p| format!("/media/{id}/file.{}", p.extension().and_then(|e| e.to_str()).unwrap_or("mkv"))) } else {
             self.index().and_then(|ix| self.source(core, &ix, key)).map(|(input, agent)| self.redirected(&input, agent.as_deref()))
