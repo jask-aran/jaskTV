@@ -13,13 +13,13 @@ impl Guide {
     /// A day's events for a sport (or all): a race weekend and a Test count on each of their days, a game still going
     /// past midnight on today; followed teams first.
     fn on(&self, day: i64, only: Option<&str>) -> Vec<Ev<'_>> {
-        let mut out: Vec<Ev> = self.sport.events.iter().filter(|e| (e.on_day(day) || self.on_now(e, day)) && only.is_none_or(|k| e.sport == k) && !(day > self.today() && e.done)).collect();
-        out.sort_by_key(|e| (e.done, !self.on_now(e, day), !self.mine(e), if self.on_now(e, day) && e.best().is_none() { i64::MAX } else { e.start }));
+        let mut out: Vec<Ev> = self.sport.events.iter().filter(|e| (e.on_day(day) || self.live_on(e, day)) && only.is_none_or(|k| e.sport == k) && !(day > self.today() && e.done)).collect();
+        out.sort_by_key(|e| (e.done, !self.live_on(e, day), !self.mine(e), if self.live_on(e, day) && e.best().is_none() { i64::MAX } else { e.start }));
         out
     }
 
     /// Live, as far as this day's list is concerned: a Test on now is still to come on its later days.
-    fn on_now(&self, e: Ev, day: i64) -> bool { e.live && day == self.today() }
+    fn live_on(&self, e: Ev, day: i64) -> bool { e.live && day == self.today() }
 
     /// The event the panel and a TV's big picture show: the one chosen, else the first live one with a stream, else what's next.
     fn focus<'a>(&'a self, list: &[Ev<'a>]) -> Option<Ev<'a>> {
@@ -270,7 +270,7 @@ fn when(e: Ev, on: bool) -> (String, u32) {
 }
 
 fn game_row(s: &State, e: Ev, p: Page, on: bool) -> El {
-    let live = s.live.on_now(e, s.live.shown_day());
+    let live = s.live.live_on(e, s.live.shown_day());
     let (time, ink) = when(e, live);
     let mut r = ring(row().key(format!("game-{}", e.id)).w_full().h(72.0).px(18.0).gap(14.0).radius(12.0).items_center().cursor(Cursor::Pointer), on)
         .child(label(time, 14.0, 600.0, c(ink)).w(70.0));
@@ -305,7 +305,7 @@ fn phone_day(s: &State, p: Page) -> El {
     if list.is_empty() { out = out.child(label("No games.", 15.0, 400.0, c(DIM)).pt(10.0)); }
     let most = if g.more.contains("today") { usize::MAX } else { 20 };
     for e in list.iter().take(most) {
-        let live = g.on_now(e, g.shown_day());
+        let live = g.live_on(e, g.shown_day());
         let (time, ink) = if live || e.done { when(e, live) } else { (clock_parts(e.start).0, INK) };
         let id = e.id.clone();
         let mut card = col().key(format!("game-{}", e.id)).grow(1.0).shrink().px(14.0).py(12.0).gap(8.0).radius(14.0).cursor(Cursor::Pointer);
@@ -445,10 +445,9 @@ pub(super) fn game_page(s: &State, id: &str, w: f32, _h: f32) -> El {
     let head = el().w(if p.phone() { w } else { wide }).child(poster(s, e, if p.phone() { 190.0 } else if p.tv() { 150.0 } else { 210.0 }, if p.tv() { 0.9 } else { scale }))
         .children(e.live.then(|| el().pin(None, Some(14.0), Some(14.0), None).child(tag("Live", 0xC9323A, Color::WHITE))));
     // A phone's picture runs edge to edge under the bar, with Back over it.
-    let mut page = if p.phone() {
-        scroll_page(p, 14.0).pl(0.0).child(head.child(el().pin(Some(12.0), Some(12.0), None, None).child(back_button())))
-    } else { scroll_page(p, 14.0).child(row().child(back_button())) };
-    let mut body = col().w(wide).gap(12.0).children((!p.phone()).then_some(head));
+    let (mut page, mut body) = if p.phone() {
+        (scroll_page(p, 14.0).pl(0.0).child(head.child(el().pin(Some(12.0), Some(12.0), None, None).child(back_button()))), col().w(wide).gap(12.0))
+    } else { (scroll_page(p, 14.0).child(row().child(back_button())), col().w(wide).gap(12.0).child(head)) };
     if p.phone() { body = body.ml(p.inset); }
     let when = if e.live { about(s, e) } else if e.done { format!("{}, ended", about(s, e)) } else {
         let day = day_of(e.start);
