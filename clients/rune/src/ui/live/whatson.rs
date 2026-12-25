@@ -152,7 +152,7 @@ fn wide_page(s: &State, p: Page) -> El {
     let mut ruler = el().w(p.width - LEAD).h(26.0).ml(LEAD);
     for n in 0..((p.width - LEAD) / half) as i64 + 1 {
         let t = from + n * 30 * MIN;
-        if x(t) + 60.0 < p.width - LEAD && (x(t) + 30.0 - at).abs() > 46.0 { ruler = ruler.child(label(clock(t), 13.0, 500.0, c(DIM)).absolute(x(t), 4.0)); }
+        if x(t) + 60.0 < p.width - LEAD && (x(t) + 28.0 - at).abs() > 58.0 { ruler = ruler.child(label(clock(t), 13.0, 500.0, c(DIM)).absolute(x(t), 4.0)); }
     }
     ruler = ruler.child(now_pill(g.now).absolute(at - 25.0, 1.0));
     let sections = sections(g);
@@ -386,7 +386,7 @@ fn phone_page(s: &State, p: Page) -> El {
             let mut words = col().grow(1.0).shrink().gap(4.0).child(label(now.map(|x| x.2.clone()).unwrap_or_else(|| cd.name.clone()), 16.0, 600.0, c(INK)).truncate());
             words = words.child(label(now.map(|x| format!("{}, {} left", cd.name, length(x.1 - g.now))).unwrap_or_else(|| "Watch live".into()), 13.0, 400.0, c(DIM)).truncate());
             if let Some(x) = now { words = words.child(el().w_full().pt(3.0).child(bar(done_bar(g.now, x), 4.0))); }
-            page = page.child(row().key(format!("phone-{}", cd.key)).w(p.width).gap(12.0).items_center().cursor(Cursor::Pointer).child(face).child(words).tv().on_press(move |s: &mut State| watch_card(s, card)));
+            page = page.child(row().key(format!("phone-{}", cd.key)).w(p.width).gap(12.0).items_center().cursor(Cursor::Pointer).press_scale(0.98).child(face).child(words).tv().on_press(move |s: &mut State| watch_card(s, card)));
         }
         if list.len() > most { page = page.child(row().child(pick(format!("{key}-all"), &format!("See all {}", list.len()), false).tv().on_press(move |s: &mut State, tx: &mut Tx| { s.live.more.insert(key.clone()); tx.instant(); }))); }
     }

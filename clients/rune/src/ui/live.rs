@@ -883,7 +883,7 @@ fn guide_page(s: &State, w: f32, h: f32) -> El {
     let first = left - left.rem_euclid(30 * MIN);
     for n in 0..=(span / (30 * MIN) + 1) {
         let t = first + n * 30 * MIN;
-        if (px(t - left) + 30.0 - at).abs() > 52.0 && px(t - left) + 58.0 < width - side { ruler = ruler.child(label(clock(t), 13.0, 500.0, c(DIM)).absolute(px(t - left), 15.0)); }
+        if (px(t - left) + 28.0 - at).abs() > 58.0 && px(t - left) + 58.0 < width - side { ruler = ruler.child(label(clock(t), 13.0, 500.0, c(DIM)).absolute(px(t - left), 15.0)); }
     }
     let now_on = at >= 0.0 && at < width - side && !g.rows.is_empty();
     if now_on { ruler = ruler.child(now_pill(g.now).absolute((at - 25.0).max(0.0), 13.0)); }

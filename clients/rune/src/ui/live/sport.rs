@@ -161,10 +161,13 @@ fn week_grid(s: &State, p: Page) -> El {
     for d in today..today + 7 {
         let on = d == g.shown_day();
         let ink = if on { Color::BLACK } else { c(INK) };
-        let name = if day_w < 140.0 && d - today > 1 { &weekday(d)[..3] } else { day_name(d, today) };
+        // "Sun 27" where a day has no room for "Tomorrow 27 Dec".
+        let slim = day_w < 110.0;
+        let name = if (day_w < 140.0 && d - today > 1) || (slim && d > today) { &weekday(d)[..3] } else { day_name(d, today) };
+        let date = if slim { date_number(d).to_string() } else { date_short(d) };
         head = head.child(row().key(format!("week-day-{d}")).w(day_w).h_full().px(10.0).gap(6.0).items_center().corners([9.0, 9.0, 0.0, 0.0]).fill(if on { c(PAPER) } else { white(0.0) }).hover_fill(if on { c(PAPER) } else { white(0.07) }).press_fill(if on { c(PAPER) } else { white(0.14) })
             .cursor(Cursor::Pointer).tv().on_press(move |s: &mut State, tx: &mut Tx| { s.live.day = Some(d); s.live.chosen = None; tx.instant(); })
-            .child(label(name, 14.0, 700.0, ink)).child(label(date_short(d), 12.0, 400.0, if on { black(0.6) } else { c(DIM) }).truncate().shrink()));
+            .child(label(name, 14.0, 700.0, ink)).child(label(date, 12.0, 400.0, if on { black(0.6) } else { c(DIM) }).truncate().shrink()));
     }
     let mut grid = col().w_full().child(head).child(line());
     for key in &g.sport.followed {
@@ -248,11 +251,13 @@ fn span_bar(s: &State, all: &[Ev], info: &SportInfo, w: f32) -> El {
     let mut r = row().key(format!("span-{}", e.meeting.as_deref().unwrap_or(&e.id))).w(w).h(46.0).px(14.0).gap(12.0).radius(10.0).items_center().cursor(Cursor::Pointer);
     r = if e.live { r.fill(c(RED_FILL)).hover_fill(c(0x381B1D)).press_fill(c(0x452124)).border(2.0, c(RED)) } else { r.fill(c(0x202020)).hover_fill(c(0x2C2C2C)).press_fill(c(0x363636)) };
     for x in e.sides.iter().filter(|x| x.logo.is_some()) { r = r.child(crest(s, x, 30.0, 30.0)); }
-    let title = match (&e.session, info.meeting) { (Some(x), false) => format!("{}, {x}", e.title), _ => e.title.clone() };
+    // A narrow bar keeps the names and the score, and leaves out which Test and which day.
+    let slim = w < 520.0;
+    let title = match (&e.session, info.meeting || slim) { (Some(x), false) => format!("{}, {x}", e.title), _ => e.title.clone() };
     r = r.child(label(title, 14.0, 600.0, c(INK)).truncate().shrink());
     if w < 340.0 { r = r.gap(9.0).px(12.0); }
     let (note, ink) = if info.meeting { (if e.live { format!("{} now", e.session.clone().unwrap_or_default()) } else { format!("{}, {} {}", e.session.clone().unwrap_or_default(), &weekday(day_of(e.start))[..3], clock(e.start)) }, if e.live { RED_TEXT } else { DIM }) }
-        else if e.live { ([e.detail.clone().map(|d| d.split(',').next().unwrap_or("").to_string()), e.sides.iter().find(|x| x.score.is_some()).and_then(|x| Some(format!("{} {}", x.short, x.score.clone()?)))].into_iter().flatten().collect::<Vec<_>>().join(", "), RED_TEXT) }
+        else if e.live { ([e.detail.clone().filter(|_| !slim).map(|d| d.split(',').next().unwrap_or("").to_string()), e.sides.iter().find(|x| x.score.is_some()).and_then(|x| Some(format!("{} {}", x.short, x.score.clone()?)))].into_iter().flatten().collect::<Vec<_>>().join(", "), RED_TEXT) }
         else { (e.detail.clone().unwrap_or_default(), DIM) };
     r = r.child(label(note, if w < 340.0 { 12.0 } else { 14.0 }, 600.0, c(ink)).truncate()).child(el().grow(1.0));
     if have { r = r.child(dot(GREEN, 7.0)); }
@@ -596,12 +601,12 @@ fn table_view(s: &State, e: Ev, w: f32) -> El {
     let mut out = holder().pt(4.0);
     let ours = |id: &str| e.sides.iter().any(|x| x.id == id);
     for t in tables.iter().filter(|t| tables.len() == 1 || t.rows.iter().any(|r| ours(&r.id))) {
-        let each = if w < 420.0 { 40.0 } else { 52.0 };
-        let mut head = row().w_full().h(30.0).pr(8.0).gap(10.0).items_center().child(label(t.name.clone(), size, 700.0, c(INK)).truncate().grow(1.0).shrink());
+        let (each, gap) = if w < 420.0 { (36.0, 5.0) } else { (52.0, 10.0) };
+        let mut head = row().w_full().h(30.0).pr(8.0).gap(gap).items_center().child(label(t.name.clone(), size, 700.0, c(INK)).truncate().grow(1.0).shrink());
         for x in &t.columns { head = head.child(row().w(each).justify_end().child(label(x.clone(), size - 1.5, 500.0, c(DIM)))); }
         out = out.child(head);
         for (n, r) in t.rows.iter().enumerate() {
-            let mut line = row().w_full().h(high).px(8.0).gap(10.0).radius(8.0).items_center().fill(white(if ours(&r.id) { 0.12 } else { 0.0 }))
+            let mut line = row().w_full().h(high).px(8.0).gap(gap).radius(8.0).items_center().fill(white(if ours(&r.id) { 0.12 } else { 0.0 }))
                 .child(label((n + 1).to_string(), size - 1.0, 500.0, c(DIM)).w(20.0)).child(image(s, r.logo.as_deref(), high * 0.6, high * 0.6)).child(label(r.name.clone(), size, 600.0, c(INK)).truncate().grow(1.0).shrink());
             for x in &r.values { line = line.child(row().w(each).justify_end().child(label(x.clone(), size - 1.0, 500.0, white(0.82)))); }
             // Something for a remote to stand on, so the table scrolls.

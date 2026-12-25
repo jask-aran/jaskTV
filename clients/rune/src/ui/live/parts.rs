@@ -44,7 +44,10 @@ impl Page {
 
 /// A Live TV page: one column that scrolls, clear of the bars.
 pub(super) fn scroll_page(p: Page, gap: f32) -> El {
-    col().key("page").w_full().h_full().scroll(ScrollSpec { stick_bottom: false }).pl(p.inset).pt(super::super::header() + 8.0).pb(48.0 + foot()).gap(gap)
+    // On a TV, whatever the remote reaches stops short of the bar and the bottom edge, with its heading in view.
+    let page = col().key("page").w_full().h_full().scroll(ScrollSpec { stick_bottom: false });
+    let page = if p.tv() { page.scroll_margin(super::super::header() + 40.0) } else { page };
+    page.pl(p.inset).pt(super::super::header() + 8.0).pb(48.0 + foot()).gap(gap)
 }
 
 /// Sport, TV and Guide, as one switch (separate pills on a TV, where focus moves between them).
@@ -188,12 +191,12 @@ pub(super) fn land(_: &mut Tx, _: String) {}
 fn lifted(e: El) -> El { if on_tv() { e.focus_ring(2.0, 3.0, Color::WHITE) } else { e } }
 
 /// A card that grows whole.
-pub(super) fn grow(e: El) -> El { lifted(e.hover_scale(growth()).hover_motion(Spring::new(0.28, 0.0), Spring::new(0.22, 0.0))) }
+pub(super) fn grow(e: El) -> El { lifted(e.hover_scale(growth()).press_scale(0.98).hover_motion(Spring::new(0.28, 0.0), Spring::new(0.22, 0.0))) }
 
 /// A picture that grows, and takes the ring, for the card around it (`grows`), whose words stay put. The ring goes on a
 /// box around the picture, which clips to its own corners.
 pub(super) fn grow_face(e: El, radius: f32) -> El { lifted(el().radius(radius).group_scale(growth()).child(e)) }
-pub(super) fn grows(e: El) -> El { e.hover_group().hover_motion(Spring::new(0.28, 0.0), Spring::new(0.22, 0.0)) }
+pub(super) fn grows(e: El) -> El { e.press_scale(0.98).hover_group().hover_motion(Spring::new(0.28, 0.0), Spring::new(0.22, 0.0)) }
 
 /// On a TV, what the big picture shows follows the remote's focus, and the focused row comes to the top of the list.
 #[cfg(target_os = "android")]
@@ -222,10 +225,12 @@ pub(super) fn colour(hex: Option<&str>) -> Option<Color> { hex.and_then(|h| u32:
 pub(super) fn clash(e: El, ev: &Event, sport: Option<&SportInfo>) -> El {
     let base = sport.and_then(|s| u32::from_str_radix(&s.colour, 16).ok()).unwrap_or(0x2A2A2A);
     let of = |i: usize| {
-        let rgb = ev.sides.get(i).and_then(|x| u32::from_str_radix(x.colour.as_deref()?, 16).ok()).unwrap_or(base);
-        let part = |by: u32| ((rgb >> by) & 0xFF) as f32 / 255.0;
-        let light = 0.2126 * part(16) + 0.7152 * part(8) + 0.0722 * part(0);
-        c(rgb).alpha((0.85 - (light - 0.2) * 0.9).clamp(0.4, 0.85))
+        let light = |rgb: u32| { let part = |by: u32| ((rgb >> by) & 0xFF) as f32 / 255.0; 0.2126 * part(16) + 0.7152 * part(8) + 0.0722 * part(0) };
+        // Yellows and pale greys turn to mud once they're dark enough: the sport's own colour does better there.
+        match ev.sides.get(i).and_then(|x| u32::from_str_radix(x.colour.as_deref()?, 16).ok()).filter(|x| light(*x) < 0.6) {
+            Some(rgb) => c(rgb).alpha((0.85 - (light(rgb) - 0.2) * 0.9).clamp(0.4, 0.85)),
+            None => c(base).alpha(if i == 0 { 0.85 } else { 0.5 }),
+        }
     };
     e.fill(c(0x141414)).linear_gradient(std::f32::consts::FRAC_PI_2, [(0.0, of(0)), (1.0, of(1))])
 }
