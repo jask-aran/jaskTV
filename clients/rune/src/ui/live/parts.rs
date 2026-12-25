@@ -213,7 +213,7 @@ pub(super) fn follow(e: El, _line: &str, _me: &str, _f: impl Fn(&mut State) + 's
 pub(super) fn back_button(over: bool) -> El {
     let (fill, hover, press) = if over { (black(0.5), black(0.7), black(0.8)) } else { (white(0.1), white(0.18), white(0.26)) };
     el().key("live-back").size(44.0, 44.0).radius(22.0).center().fill(fill).hover_fill(hover).press_fill(press).cursor(Cursor::Pointer).help("Back")
-        .child(icon(&icons::BACK, 20.0).color(Color::WHITE)).tv().on_press(|s: &mut State, tx: &mut Tx| s.live_back(tx))
+        .child(icon(&icons::BACK, 20.0).color(Color::WHITE)).tv().on_press(|s: &mut State, tx: &mut Tx| { s.live_back(tx); })
 }
 
 pub(super) fn colour(hex: Option<&str>) -> Option<Color> { hex.and_then(|h| u32::from_str_radix(h, 16).ok()).map(c) }
