@@ -208,12 +208,12 @@ pub(super) fn picker_page(s: &State, w: f32) -> El {
     let side = if p.wide() { (p.width * 0.27).clamp(290.0, 360.0) } else { p.width };
     let main = if p.wide() { p.width - side - 28.0 } else { p.width };
     let list = g.kind_of(&region, kind);
-    let (cols, each) = p.columns(main, if tv { 118.0 } else if p.phone() { 104.0 } else { 140.0 }, if tv { 8.0 } else { 12.0 });
+    let (cols, each) = p.columns(main, if tv { 118.0 } else if p.phone() { 104.0 } else { 140.0 }, if tv { 11.0 } else { 12.0 });
     let h = if tv { 82.0 } else { 118.0 };
-    let mut tiles = col().w(main).gap(if tv { 8.0 } else { 12.0 });
+    let mut tiles = col().w(main).gap(if tv { 11.0 } else { 12.0 });
     let most = if g.more.contains("picker") { list.len().min(600) } else { cols * 8 };
     for chunk in list[..most.min(list.len())].chunks(cols) {
-        tiles = tiles.child(row().gap(if tv { 8.0 } else { 12.0 }).children(chunk.iter().map(|&i| {
+        tiles = tiles.child(row().gap(if tv { 11.0 } else { 12.0 }).children(chunk.iter().map(|&i| {
             let cd = &g.data.cards[i];
             let on = order.contains(&cd.key);
             let key = cd.key.clone();

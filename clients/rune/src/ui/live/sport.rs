@@ -696,8 +696,8 @@ pub(super) fn choose_page(s: &State, w: f32) -> El {
     let title = if tv { 18.0 } else { 30.0 };
     let done = pick("choose-done".into(), "Done", true).tv().on_press(|s: &mut State, tx: &mut Tx| save_choice(s, tx));
     let mut page = scroll_page(p, if tv { 10.0 } else { 16.0 }).child(row().w(p.width).items_center().child(label("Your sports", title, 700.0, c(INK)).grow(1.0)).child(done));
-    let (cols, tile) = match p.fit { Fit::Phone => p.columns(p.width, 104.0, 10.0), Fit::Tv => p.columns(p.width, 130.0, 8.0), _ => p.columns(p.width, 170.0, 12.0) };
-    let (gap, h) = if tv { (8.0, 62.0) } else if p.phone() { (10.0, 92.0) } else { (12.0, 112.0) };
+    let (cols, tile) = match p.fit { Fit::Phone => p.columns(p.width, 104.0, 10.0), Fit::Tv => p.columns(p.width, 130.0, 11.0), _ => p.columns(p.width, 170.0, 12.0) };
+    let (gap, h) = if tv { (11.0, 62.0) } else if p.phone() { (10.0, 92.0) } else { (12.0, 112.0) };
     for chunk in g.sport.sports.chunks(cols) {
         page = page.child(row().gap(gap).children(chunk.iter().map(|i| {
             let on = d.sports.contains(&i.key);
@@ -715,10 +715,10 @@ pub(super) fn choose_page(s: &State, w: f32) -> El {
         page = page.child(heading(&format!("{} teams", i.label), Some("Their games come first".into())).pt(if tv { 4.0 } else { 10.0 }).key(format!("teams-head-{key}"))
             .on_visible({ let key = key.clone(); move |s: &mut State, on: bool, _: &mut Tx| if on { s.load_teams(&key); } }));
         let Some(Some(teams)) = g.teams.get(&key) else { page = page.child(label("Loading teams…", 14.0, 400.0, c(DIM))); continue };
-        let (cols, tile) = p.columns(p.width, if tv { 50.0 } else { 74.0 }, 9.0);
+        let (cols, tile) = p.columns(p.width, if tv { 50.0 } else { 74.0 }, 10.0);
         let h = if tv { 36.0 } else { 62.0 };
         for chunk in teams.chunks(cols) {
-            page = page.child(row().gap(9.0).children(chunk.iter().map(|t| {
+            page = page.child(row().gap(10.0).children(chunk.iter().map(|t| {
                 let id = t.id.clone();
                 grow(ring(el().key(format!("pick-team-{}", t.id)).w(tile).h(h).radius(11.0).center().cursor(Cursor::Pointer).help(t.name.clone()), d.teams.contains(&t.id)))
                     .child(if t.logo.is_some() { image(s, t.logo.as_deref(), tile * 0.7, h * 0.7) } else { label(t.short.clone(), 11.0, 600.0, c(INK)).truncate() })
@@ -773,7 +773,7 @@ fn tv_page(s: &State, p: Page, h: f32) -> El {
         }
         if cards.is_empty() { continue; }
         rows = rows.child(col().key(line.clone()).w_full().child(label(info.label.clone(), 14.0, 700.0, c(INK)).pl(LIFT))
-            .child(row().key(format!("{line}-cards")).w_full().scroll_x().gap(11.0).py(9.0).pl(LIFT).pr(48.0).children(cards)));
+            .child(row().key(format!("{line}-cards")).w_full().scroll_x().scroll_margin(40.0).gap(11.0).py(9.0).pl(LIFT).pr(48.0).children(cards)));
     }
     if let Some(later) = after_that(s, p) { rows = rows.child(later.ml(LIFT)); }
     page.children(focus.map(|e| tv_hero(s, e, p).ml(LIFT))).child(rows)

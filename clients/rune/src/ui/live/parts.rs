@@ -170,8 +170,9 @@ fn lifted(e: El) -> El { if on_tv() { e.focus_ring(2.0, 3.0, Color::WHITE) } els
 /// A card that grows whole.
 pub(super) fn grow(e: El) -> El { lifted(e.hover_scale(growth()).hover_motion(Spring::new(0.28, 0.0), Spring::new(0.22, 0.0))) }
 
-/// A picture that grows, and takes the ring, for the card around it (`grows`), whose words stay put.
-pub(super) fn grow_face(e: El) -> El { lifted(e.group_scale(growth())) }
+/// A picture that grows, and takes the ring, for the card around it (`grows`), whose words stay put. The ring goes on a
+/// box around the picture, which clips to its own corners.
+pub(super) fn grow_face(e: El, radius: f32) -> El { lifted(el().radius(radius).group_scale(growth()).child(e)) }
 pub(super) fn grows(e: El) -> El { e.hover_group().hover_motion(Spring::new(0.28, 0.0), Spring::new(0.22, 0.0)) }
 
 /// On a TV, what the big picture shows follows the remote's focus, and the focused row comes to the top of the list.
@@ -181,6 +182,8 @@ pub(super) fn follow(e: El, line: &str, me: &str, f: impl Fn(&mut State) + 'stat
     e.on_focus_change(move |s: &mut State, on: bool, tx: &mut Tx| {
         if on { f(s); }
         super::super::line_focus(s, on, tx, &line, &me, 0.0);
+        // Placing the row takes over from the scroll that focus does by itself, so the card is brought in along it too.
+        if on { tx.scroll_into_view_in(line.clone(), me.clone()); }
     })
 }
 #[cfg(not(target_os = "android"))]
