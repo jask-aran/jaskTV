@@ -59,6 +59,8 @@ pub struct Api {
     skips: Mutex<HashMap<String, Value>>,
     /// An idle fingerprint pass is running (see idle_skips).
     skips_busy: AtomicBool,
+    /// Until when the idle detection rests, and the last play it knew of (see `idle_skips`).
+    skips_rest: Mutex<Option<(Instant, u64)>>,
     /// Single-worker queue for EfficientAT PCM classification (avoids concurrent ONNX/RAM spikes).
     pcm_queue: Mutex<VecDeque<PcmJob>>,
     pcm_ready: Condvar,
@@ -890,6 +892,13 @@ fn home_no_wait(parts: &[&str], has_body: bool) -> bool {
     !has_body && matches!(parts, ["home", "movies" | "shows"])
 }
 
+/// What looking at one show came to while idle.
+enum IdleShow {
+    Nothing,
+    Worked,
+    Busy,
+}
+
 impl Api {
     pub fn new(dir: PathBuf) -> Arc<Self> {
         let _ = std::fs::create_dir_all(&dir);
@@ -940,6 +949,7 @@ impl Api {
             own: Mutex::new(own),
             skips: Mutex::new(skips),
             skips_busy: AtomicBool::new(false),
+            skips_rest: Mutex::new(None),
             pcm_queue: Mutex::new(VecDeque::new()),
             pcm_ready: Condvar::new(),
             pcm_started: AtomicBool::new(false),
@@ -1676,19 +1686,33 @@ impl Api {
         if crate::skips::playback_wanted() {
             return;
         }
+        // Looking costs too: it reads the saved prints of every episode of six shows and asks the provider whether
+        // it is busy. So after a pass with nothing to do it rests, until something was played or a while went by.
+        let played = crate::skips::last_play_ms();
+        let resting = |&(until, seen): &(Instant, u64)| seen == played && Instant::now() < until;
+        if self.skips_rest.lock().unwrap().as_ref().is_some_and(resting) {
+            return;
+        }
         if self.skips_busy.swap(true, Ordering::SeqCst) {
             return;
         }
         let (api, core) = (self.clone(), core.clone());
         std::thread::spawn(move || {
+            let mut rest = Some(Duration::from_secs(600));
             for show_id in api.idle_targets(&core) {
-                if !api.idle_show(&core, show_id) {
-                    break;
+                match api.idle_show(&core, show_id) {
+                    IdleShow::Nothing => continue,
+                    IdleShow::Worked => rest = None,
+                    IdleShow::Busy => {
+                        rest = Some(Duration::from_secs(60));
+                        break;
+                    }
                 }
                 // Pace the pass: fetching + classifying is real CPU/network work in this process;
                 // without gaps it starves the UI whenever nothing is playing.
                 std::thread::sleep(Duration::from_secs(10));
             }
+            *api.skips_rest.lock().unwrap() = rest.map(|d| (Instant::now() + d, played));
             api.skips_busy.store(false, Ordering::SeqCst);
         });
     }
@@ -1732,16 +1756,16 @@ impl Api {
     /// aborted; prints saved, model not yet classified) resumes fetching only what is missing
     /// instead of refetching whole episodes — and a short episode's complete prints, judged
     /// against its own length, are not refetched forever under absolute thresholds.
-    /// False: the provider is busy — the pass stops and retries on a later trigger.
-    fn idle_show(self: &Arc<Self>, core: &Core, tmdb_id: i64) -> bool {
-        let Some(ix) = self.index() else { return true };
+    /// Busy: the provider has a stream open — the pass stops and retries on a later trigger.
+    fn idle_show(self: &Arc<Self>, core: &Core, tmdb_id: i64) -> IdleShow {
+        let Some(ix) = self.index() else { return IdleShow::Nothing };
         let Some(c) = Self::preferred_show(&ix, tmdb_id, SourcePolicy::default()) else {
-            return true;
+            return IdleShow::Nothing;
         };
         let login = &ix.logins[c.login];
         let source = crate::provider::source_key("XTREAM", &login.url, &login.user);
         if !core.provider.idle_ok(&source) {
-            return false;
+            return IdleShow::Busy;
         }
         let episodes = self.provider_episodes(core, &ix, c.login, &c.series, &self.positions(core));
         let cache = self.dir.join("fingerprints-provider");
@@ -1781,16 +1805,16 @@ impl Api {
             .find(|&j| needs(&episodes[j]))
             .or_else(|| episodes.iter().position(|e| needs(e)))
         else {
-            return true;
+            return IdleShow::Nothing;
         };
         let mut fingerprinted = false;
         for j in i.saturating_sub(2)..(i + 3).min(episodes.len()) {
             if needs(&episodes[j]) {
                 if !core.provider.idle_ok(&source) {
-                    return false;
+                    return IdleShow::Busy;
                 }
                 match self.idle_episode(core, &ix, &episodes[j], &source) {
-                    None => return false,
+                    None => return IdleShow::Busy,
                     Some(worked) => fingerprinted |= worked,
                 }
                 // Pace: each episode is several provider fetches plus in-process classification.
@@ -1809,7 +1833,7 @@ impl Api {
                 }
             }
         }
-        true
+        if fingerprinted { IdleShow::Worked } else { IdleShow::Nothing }
     }
 
     /// The widest PCM segment classified for a key/field so far, if any.

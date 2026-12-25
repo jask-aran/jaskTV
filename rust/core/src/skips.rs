@@ -31,8 +31,13 @@ pub fn note_playback() {
     LAST_PLAY_MS.store(now, Ordering::SeqCst);
 }
 
+/// When something was last played (0: not since the start).
+pub fn last_play_ms() -> u64 {
+    LAST_PLAY_MS.load(Ordering::SeqCst)
+}
+
 pub fn playback_wanted() -> bool {
-    let last = LAST_PLAY_MS.load(Ordering::SeqCst);
+    let last = last_play_ms();
     if last == 0 {
         return false;
     }
