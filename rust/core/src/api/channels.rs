@@ -1,8 +1,6 @@
 //! What a provider's live stream is and what to call it, ported from the Compose app (ChannelNameNormalizer,
 //! LiveClassifier, LiveFinder): the provider lists every quality and package of a channel as a stream of its own, next
 //! to numbered event slots, 24/7 loops and divider rows. A `Class` says which it is and which channel it belongs to.
-use regex_lite::Regex;
-use std::sync::OnceLock;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind { Channel, Slot, Loop, Header }
@@ -23,8 +21,8 @@ pub struct Class {
 
 macro_rules! re {
     ($pattern:expr) => {{
-        static RE: OnceLock<Regex> = OnceLock::new();
-        RE.get_or_init(|| Regex::new($pattern).expect("a valid pattern"))
+        static RE: std::sync::OnceLock<regex_lite::Regex> = std::sync::OnceLock::new();
+        RE.get_or_init(|| regex_lite::Regex::new($pattern).expect("a valid pattern"))
     }};
 }
 pub(super) use re;
