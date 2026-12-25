@@ -15,6 +15,8 @@ struct Library {
     base: String,
     secret: String,
     files: Vec<MediaFile>,
+    /// The server's `ETag` for this list, once it was read from there (not from the cache on disk).
+    tag: Option<String>,
 }
 
 pub(super) struct RemoteMedia {
@@ -139,6 +141,7 @@ impl RemoteMedia {
                     base,
                     secret,
                     files: cached.files,
+                    tag: None,
                 })
             });
         let changed = owned_files_changed(
@@ -184,15 +187,29 @@ impl RemoteMedia {
             if secret.is_empty() {
                 continue;
             }
-            let Ok(response) = agent
+            let held = self.library.read().unwrap().as_ref().and_then(|l| {
+                (l.owner == owner && l.base == base && l.secret == secret).then(|| l.tag.clone())?
+            });
+            let mut ask = agent
                 .get(&format!("{base}/media"))
                 .set("Authorization", &format!("Bearer {secret}"))
-                .call()
-            else {
+                .set("Accept-Encoding", "gzip");
+            if let Some(tag) = &held {
+                ask = ask.set("If-None-Match", tag);
+            }
+            let Ok(response) = ask.call() else {
                 continue;
             };
+            if response.status() == 304 {
+                // The list held is still the server's: nothing to read, compare or write.
+                *checked = Some(Instant::now());
+                return;
+            }
+            let tag = response.header("ETag").map(str::to_string);
             let Ok(list) =
-                serde_json::from_reader::<_, FileList>(response.into_reader().take(64 << 20))
+                serde_json::from_reader::<_, FileList>(std::io::BufReader::new(
+                    crate::list_body(response).take(64 << 20),
+                ))
             else {
                 continue;
             };
@@ -212,6 +229,7 @@ impl RemoteMedia {
                 base,
                 secret,
                 files,
+                tag,
             });
             if populated {
                 break;
@@ -369,6 +387,7 @@ mod tests {
             base: base.into(),
             secret: secret.into(),
             files,
+            tag: None,
         }
     }
 

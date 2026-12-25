@@ -1155,14 +1155,7 @@ impl Provider {
         let mut out =
             std::io::BufWriter::new(std::fs::File::create(&tmp).map_err(|e| e.to_string())?);
         // Hash while copying: the stamp costs no extra read of a tens-of-MB list.
-        let gzipped = resp.header("Content-Encoding") == Some("gzip");
-        let body = resp.into_reader();
-        let body: Box<dyn Read + Send> = if gzipped {
-            Box::new(flate2::read::GzDecoder::new(body))
-        } else {
-            body
-        };
-        let mut reader = body.take(1 << 30);
+        let mut reader = crate::list_body(resp).take(1 << 30);
         let (bytes, hex) = copy_hashing(&mut reader, &mut out)
             .map_err(|e| format!("download cut off: {}", e.kind()))?;
         out.flush().map_err(|e| e.to_string())?;

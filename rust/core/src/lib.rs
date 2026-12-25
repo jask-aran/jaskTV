@@ -329,14 +329,15 @@ fn lan_ip() -> String {
         .unwrap_or_else(|| "127.0.0.1".into())
 }
 
-/// A cached list, sent only when it differs from the copy the asker holds (`If-None-Match` with the list's sha256, its
-/// `ETag`) and gzipped for whoever takes that: the lists run to 75 MB each, compress several times over, and are often
-/// the same as six hours ago.
+/// A list, sent only when it differs from the copy the asker holds (`If-None-Match` with its `ETag`, here the sha256 of
+/// its bytes) and gzipped for whoever takes that. A provider's lists run to 75 MB each, compress several times over,
+/// and are often the same as six hours ago; your own files' list is asked for every few seconds.
 fn respond_list(
     request: tiny_http::Request,
-    file: std::fs::File,
-    stamp: Option<(u64, String)>,
-    headers: impl Iterator<Item = tiny_http::Header>,
+    body: impl std::io::Read,
+    len: Option<usize>,
+    sha256: Option<&str>,
+    mut headers: Vec<tiny_http::Header>,
 ) -> std::io::Result<()> {
     let asked = |name: &'static str| {
         request
@@ -346,23 +347,33 @@ fn respond_list(
             .map(|h| h.value.as_str().to_string())
             .unwrap_or_default()
     };
-    let tag = stamp.map(|(_, hex)| format!("\"{hex}\""));
-    let mut headers: Vec<_> = headers.collect();
     headers.push(header("Vary", "Accept-Encoding"));
-    if let Some(tag) = &tag {
+    if let Some(hex) = sha256 {
         // Weak: the same list whether or not it travels gzipped.
-        headers.push(header("ETag", &format!("W/{tag}")));
-        if asked("If-None-Match").split(',').any(|t| t.trim().trim_start_matches("W/") == tag) {
+        headers.push(header("ETag", &format!("W/\"{hex}\"")));
+        let holds = |t: &str| t.trim().trim_start_matches("W/").trim_matches('"') == hex;
+        if asked("If-None-Match").split(',').any(holds) {
             return request.respond(Response::new(304.into(), headers, std::io::empty(), Some(0), None));
         }
     }
     if asked("Accept-Encoding").split(',').any(|e| e.trim().split(';').next() == Some("gzip")) {
         headers.push(header("Content-Encoding", "gzip"));
-        let body = flate2::read::GzEncoder::new(std::io::BufReader::with_capacity(1 << 16, file), flate2::Compression::fast());
+        let body = std::io::BufReader::with_capacity(1 << 16, body);
+        let body = flate2::read::GzEncoder::new(body, flate2::Compression::fast());
         return request.respond(Response::new(200.into(), headers, body, None, None));
     }
-    let len = file.metadata().ok().map(|m| m.len() as usize);
-    request.respond(Response::new(200.into(), headers, file, len, None))
+    request.respond(Response::new(200.into(), headers, body, len, None))
+}
+
+/// The body of a list asked for with `Accept-Encoding: gzip`, unpacked.
+fn list_body(response: ureq::Response) -> Box<dyn std::io::Read + Send> {
+    let gzipped = response.header("Content-Encoding") == Some("gzip");
+    let body = response.into_reader();
+    if gzipped {
+        Box::new(flate2::read::GzDecoder::new(body))
+    } else {
+        body
+    }
 }
 
 fn load_config(arg: Option<String>, embedded: bool) -> Config {
@@ -1473,7 +1484,14 @@ impl Core {
                 }
             }
             (["media"], _) if authorised || local => match &self.media {
-                Some(m) => json_response(m.list()),
+                Some(m) => {
+                    use sha2::Digest;
+                    let list = m.list().to_string().into_bytes();
+                    let tag = format!("{:x}", sha2::Sha256::digest(&list));
+                    let headers = vec![header("Content-Type", "application/json; charset=utf-8")];
+                    let _ = respond_list(request, &list[..], Some(list.len()), Some(&tag), headers);
+                    return;
+                }
                 None => Response::from_string("no media").with_status_code(404),
             },
             (["media", id, _name], _) if authorised || local => {
@@ -1569,8 +1587,9 @@ impl Core {
                         .and_then(|d| d.indexed(source, action))
                         .map(|t| header("X-Core-Now", &t.to_string()));
                     let stamp = self.provider.content_stamp(source, action);
-                    let headers = [Some(header("Content-Type", kind)), now];
-                    let _ = respond_list(request, file, stamp, headers.into_iter().flatten());
+                    let len = file.metadata().ok().map(|m| m.len() as usize);
+                    let headers = [Some(header("Content-Type", kind)), now].into_iter().flatten().collect();
+                    let _ = respond_list(request, file, len, stamp.as_ref().map(|s| s.1.as_str()), headers);
                     return;
                 }
                 None => Response::from_string("not cached").with_status_code(404),
@@ -3351,7 +3370,7 @@ mod list_tests {
                 let request = server.recv().unwrap();
                 let file = std::fs::File::open(&served).unwrap();
                 let kind = header("Content-Type", "application/json");
-                respond_list(request, file, Some((list.len() as u64, "abc123".into())), std::iter::once(kind)).unwrap();
+                respond_list(request, file, Some(list.len()), Some("abc123"), vec![kind]).unwrap();
             }
             list
         });
