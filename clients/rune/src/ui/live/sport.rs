@@ -751,7 +751,7 @@ fn tv_page(s: &State, p: Page, h: f32) -> El {
     let today = g.today();
     let tabs = row().w(p.width).items_center().gap(14.0).child(switch(s, p)).child(el().grow(1.0))
         .child(pick("sport-choose".into(), "Choose sports", false).tv().on_press(|s: &mut State, tx: &mut Tx| open_choose(s, tx)));
-    let page = col().key("page").w_full().h_full().pl(p.inset - LIFT).pt(super::super::header()).gap(9.0).child(tabs.ml(LIFT));
+    let page = col().key("page").w_full().h_full().pt(super::super::header()).gap(9.0).child(tabs.ml(p.inset));
     if !g.sport.loaded || (g.sport.events.is_empty() && g.sport.loading) { return page.child(message("Loading this week’s games…").w(p.width).h(300.0)); }
     let upcoming: Vec<Ev> = (today..today + 7).flat_map(|d| g.on(d, None)).filter(|e| !e.done).collect();
     let focus = g.focus(&upcoming);
@@ -772,11 +772,11 @@ fn tv_page(s: &State, p: Page, h: f32) -> El {
             cards.push(tv_card(s, e, info, &line));
         }
         if cards.is_empty() { continue; }
-        rows = rows.child(col().key(line.clone()).w_full().child(label(info.label.clone(), 14.0, 700.0, c(INK)).pl(LIFT))
-            .child(row().key(format!("{line}-cards")).w_full().scroll_x().scroll_margin(40.0).gap(11.0).py(9.0).pl(LIFT).pr(48.0).children(cards)));
+        rows = rows.child(col().key(line.clone()).w_full().child(label(info.label.clone(), 14.0, 700.0, c(INK)).pl(p.inset))
+            .child(row().key(format!("{line}-cards")).w_full().scroll_x().scroll_margin(p.inset).gap(11.0).py(9.0).pl(p.inset).pr(48.0).children(cards)));
     }
-    if let Some(later) = after_that(s, p) { rows = rows.child(later.ml(LIFT)); }
-    page.children(focus.map(|e| tv_hero(s, e, p).ml(LIFT))).child(rows)
+    if let Some(later) = after_that(s, p) { rows = rows.child(later.ml(p.inset)); }
+    page.children(focus.map(|e| tv_hero(s, e, p).ml(p.inset))).child(rows)
 }
 
 fn tv_hero(s: &State, e: Ev, p: Page) -> El {
