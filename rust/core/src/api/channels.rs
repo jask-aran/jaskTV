@@ -128,6 +128,12 @@ pub fn display(name: &str) -> String {
     }).collect::<Vec<_>>().join(" ")
 }
 
+/// A shouted show title in title case, little words small: "MALCOLM IN THE MIDDLE" → "Malcolm in the Middle".
+fn title(name: &str) -> String {
+    if name.chars().any(|c| c.is_lowercase()) { return name.to_string(); }
+    name.split(' ').enumerate().map(|(i, w)| if i > 0 && ["IN", "THE", "OF", "AND", "A", "TO", "AT", "ON", "FOR"].contains(&w) { w.to_lowercase() } else if ACRONYMS.contains(&w) { w.to_string() } else { capital(w) }).collect::<Vec<_>>().join(" ")
+}
+
 /// Region codes as the app writes them (the provider's "UK" is GB).
 fn normal_region(code: &str) -> String { match code { "UK" => "GB".into(), "USA" => "US".into(), c => c.into() } }
 
@@ -211,7 +217,7 @@ pub fn classify(raw: &str, category: &str) -> Class {
     let call = if kind == Kind::Channel && (region == "US" || region == "CA") { call_sign(&folded) } else { None };
     let language = folded.split_once(':').map(|(tag, _)| tag.trim().to_uppercase()).filter(|t| LANGUAGES.contains(&t.as_str()));
     let mut name = display(&cleaned);
-    if kind == Kind::Loop { name = display(re!(r"(?i)^24/7\s*[:|-]?\s*").replace(&cleaned, "").trim()); }
+    if kind == Kind::Loop { name = title(re!(r"(?i)^24[/ ]7\s*[:|-]?\s*").replace(&cleaned, "").trim()); }
     if let Some(l) = &language { name.push_str(&format!(" · {}", capital(l))); }
     let id = key(&cleaned);
     let key = match (&call, id.is_empty()) {

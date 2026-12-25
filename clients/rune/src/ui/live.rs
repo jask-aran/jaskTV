@@ -1075,8 +1075,6 @@ impl Guide {
     /// The stream with this key, unless the parental controls hide it.
     fn find(&self, key: &str) -> Option<usize> { self.data.channels.iter().position(|c| c.key == key).filter(|&i| self.shown(i)) }
 
-    fn card_name(&self, ci: usize) -> &str { self.data.channels[ci].card.map(|c| self.data.cards[c].name.as_str()).unwrap_or(&self.data.channels[ci].name) }
-
     /// A card's programmes, from the first copy with a guide.
     fn programmes(&self, card: usize) -> &[(i64, i64, String)] {
         self.data.cards.get(card).and_then(|c| c.copies.iter().find(|&&i| !self.schedule(i).is_empty())).map(|&i| self.schedule(i)).unwrap_or(&[])
