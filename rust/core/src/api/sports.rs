@@ -353,6 +353,14 @@ fn parse_cricket(root: &Value, now: i64) -> Vec<Event> {
     }).collect()
 }
 
+/// A match worth showing without a stream: between Test nations, or in one of the big leagues.
+fn big_cricket(e: &Event) -> bool {
+    const NATIONS: [&str; 12] = ["afghanistan", "australia", "bangladesh", "england", "india", "ireland", "new zealand", "pakistan", "south africa", "sri lanka", "west indies", "zimbabwe"];
+    let nation = |s: &Side| { let name = s.name.to_lowercase(); NATIONS.contains(&name.trim_end_matches(" women")) };
+    let league = e.league.to_lowercase();
+    e.sides.len() == 2 && e.sides.iter().all(nation) || ["big bash", "indian premier league", "women's premier league", "the hundred", "sa20", "sheffield shield", "world cup", "champions trophy"].iter().any(|l| league.contains(l))
+}
+
 /// The first dated thing a source lists after `from`: ESPN's season calendar.
 fn calendar_next(root: &Value, from: i64) -> Option<(String, i64)> {
     list(&root["leagues"][0]["calendar"]).iter().filter_map(|c| match c.as_str() {
@@ -398,8 +406,20 @@ impl Sports {
                 }
                 loaded.then(|| Feed { next: first_after(&events), events, loaded })
             }
-            ("cricket", ..) => self.fetch(dir, agent, "cricket", "https://site.web.api.espn.com/apis/v2/scoreboard/header?sport=cricket", now, soon)
-                .map(|v| Feed { events: parse_cricket(&v, now), next: None, loaded: true }),
+            ("cricket", ..) => {
+                // The feed alone has what's on; asked by day, it has the week. A Test is in each of its days'.
+                const URL: &str = "https://site.web.api.espn.com/apis/v2/scoreboard/header?sport=cricket";
+                let mut events = parse_cricket(&self.fetch(dir, agent, "cricket", URL, now, soon)?, now);
+                let mut seen: HashSet<String> = events.iter().map(|e| e.id.clone()).collect();
+                for offset in 0..=7 {
+                    let (y, m, d) = civil(now / DAY + offset);
+                    let day = format!("{y}{m:02}{d:02}");
+                    let fresh = if offset == 0 { 10 * MIN } else { 6 * HOUR };
+                    let Some(v) = self.fetch(dir, agent, &format!("cricket-{day}"), &format!("{URL}&dates={day}"), now, fresh) else { continue };
+                    events.extend(parse_cricket(&v, now).into_iter().filter(|e| seen.insert(e.id.clone())));
+                }
+                Some(Feed { events, next: None, loaded: true })
+            }
             (key, Shape::Meeting, Some(path)) => self.fetch(dir, agent, key, &site(path), now, soon).map(|v| Feed { events: parse_racing(sp, &v), next: calendar_next(&v, week), loaded: true }),
             ("ufc", _, Some(path)) => self.fetch(dir, agent, "ufc", &site(path), now, soon).map(|v| {
                 let events = parse_scoreboard(sp, &v);
@@ -701,8 +721,8 @@ pub(super) fn sports(core: &Core) -> Value {
             let near = (is_live(e, now) || e.start >= now - DAY) && e.start <= now + 8 * DAY;
             if !(near || e.meeting.as_ref().is_some_and(|m| current.contains(m))) || !seen.insert(&e.id) { continue; }
             let found = ways(e, now, &slots, stations, &by_key, airings, &preferred);
-            // Cricket's feed lists every match anywhere: those with no badge and no stream stay out.
-            if sp.shape == Shape::Series && found.is_empty() && !(e.sides.len() == 2 && e.sides.iter().all(|s| s.logo.is_some())) { continue; }
+            // Cricket's feed lists every match anywhere: a small one shows only if there's a stream of it.
+            if sp.shape == Shape::Series && found.is_empty() && !big_cricket(e) { continue; }
             if !is_done(e, now) { shown += 1; }
             events.push((e.start, event_json(e, now, &found, &preferred)));
         }

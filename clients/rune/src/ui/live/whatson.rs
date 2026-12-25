@@ -149,7 +149,7 @@ fn wide_page(s: &State, p: Page) -> El {
     let sections = sections(g);
     let shown: Vec<usize> = sections.iter().flat_map(|x| x.2.iter().copied()).collect();
     let focus = g.chosen_programme(&shown);
-    let mut board = col().w(p.width).gap(8.0).child(el().absolute(LEAD + at - 0.75, 22.0).w(1.5).pin(None, None, None, Some(0.0)).fill(c(0xD0393F))).child(ruler);
+    let mut board = col().w(p.width).gap(8.0).child(el().w(1.5).pin(Some(LEAD + at - 0.75), Some(22.0), None, Some(0.0)).fill(c(0xD0393F))).child(ruler);
     if g.data.guide_loading && !shown.iter().any(|&i| g.showing(i).is_some()) { board = board.child(label("Loading the programme guide. Channels are ready to watch.", 14.0, 400.0, c(DIM))); }
     for (n, (title, sub, list, mine)) in sections.into_iter().enumerate() {
         if list.is_empty() && n > 0 { continue; }
@@ -225,7 +225,7 @@ fn channel_row(s: &State, p: Page, card: usize, from: i64, scale: f32, focus: Op
         line = line.child(row().key("prog-none").w(width).h(H).px(16.0).radius(10.0).items_center().fill(c(0x181818)).hover_fill(c(0x222222)).cursor(Cursor::Pointer)
             .child(label(if g.data.guide_loading { "Loading guide…".to_string() } else { format!("Watch {}", cd.name) }, 14.0, 500.0, c(DIM))).tv().on_press(move |s: &mut State| watch_card(s, card)));
     }
-    let name = el().key("chan").w(LEAD).h(H).justify_center().cursor(Cursor::Pointer).help(format!("Watch {}", cd.name)).child(mark(s, cd, 58.0, 40.0, 13.0)).tv().on_press(move |s: &mut State| watch_card(s, card));
+    let name = col().key("chan").w(LEAD).h(H).justify_center().cursor(Cursor::Pointer).help(format!("Watch {}", cd.name)).child(mark(s, cd, 58.0, 40.0, 13.0)).tv().on_press(move |s: &mut State| watch_card(s, card));
     row().key(format!("tvrow-{}", cd.key)).w(p.width).child(name).child(line)
 }
 

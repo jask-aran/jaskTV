@@ -324,6 +324,9 @@ fn region_name(code: &str) -> &str {
         "IN" => "India", "CA" => "Canada", "NZ" => "New Zealand",
         "IE" => "Ireland", "PK" => "Pakistan", "BD" => "Bangladesh",
         "FR" => "France", "DE" => "Germany", "ES" => "Spain", "IT" => "Italy",
+        "SE" => "Sweden", "DK" => "Denmark", "NO" => "Norway", "FI" => "Finland", "NL" => "Netherlands", "BE" => "Belgium",
+        "PT" => "Portugal", "PL" => "Poland", "GR" => "Greece", "TR" => "Turkey", "RO" => "Romania", "CH" => "Switzerland", "AT" => "Austria",
+        "BR" => "Brazil", "MX" => "Mexico", "AR" => "Argentina", "ZA" => "South Africa", "LK" => "Sri Lanka", "NP" => "Nepal",
         _ => code,
     }
 }

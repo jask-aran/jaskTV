@@ -72,7 +72,12 @@ pub(super) fn channels_page(s: &State, w: f32) -> El {
             head = head.child(el().key(format!("{key}-open")).cursor(Cursor::Pointer).child(label(format!("All {}", list.len()), 14.0, 400.0, c(DIM))).tv().on_press(move |s: &mut State, tx: &mut Tx| { s.live.more.insert(key.clone()); tx.instant(); }));
         }
         left = left.child(head);
-        for chunk in list[..most.min(list.len())].chunks(cols) { left = left.child(row().gap(10.0).children(chunk.iter().map(|&i| channel_card(s, p, i, each, p.wide() && focus.or(any) == Some(i))))); }
+        for chunk in list[..most.min(list.len())].chunks(cols) {
+            // A row is as tall as it needs to be: more where a channel says what's on.
+            let on_now = chunk.iter().any(|&i| g.showing(i).is_some());
+            let h = match (p.tv(), on_now) { (true, true) => 76.0, (true, false) => 56.0, (_, true) => 123.0, _ => 88.0 };
+            left = left.child(row().gap(10.0).children(chunk.iter().map(|&i| channel_card(s, p, i, each, h, p.wide() && focus.or(any) == Some(i)))));
+        }
     }
     if any.is_none() { left = left.child(label("No channels of this kind here.", 15.0, 400.0, c(DIM)).pt(20.0)); }
     let mut body = row().w(p.width).items_start().gap(28.0).child(left);
@@ -80,12 +85,12 @@ pub(super) fn channels_page(s: &State, w: f32) -> El {
     page.child(body)
 }
 
-fn channel_card(s: &State, p: Page, i: usize, w: f32, on: bool) -> El {
+fn channel_card(s: &State, p: Page, i: usize, w: f32, h: f32, on: bool) -> El {
     let g = &s.live;
     let cd = &g.data.cards[i];
     let now = g.showing(i);
     let tv = p.tv();
-    let mut b = ring(col().key(format!("chan-{}", cd.key)).w(w).h(if tv { 72.0 } else { 106.0 }).px(if tv { 10.0 } else { 14.0 }).py(if tv { 8.0 } else { 12.0 }).gap(5.0).radius(12.0).cursor(Cursor::Pointer), on);
+    let mut b = ring(col().key(format!("chan-{}", cd.key)).w(w).h(h).px(if tv { 10.0 } else { 14.0 }).py(if tv { 8.0 } else { 12.0 }).gap(5.0).radius(12.0).cursor(Cursor::Pointer), on);
     if cd.logo.is_some() { b = b.child(row().child(mark(s, cd, 64.0, if tv { 24.0 } else { 34.0 }, 14.0))).child(label(cd.name.clone(), if tv { 12.0 } else { 14.0 }, 600.0, c(INK)).truncate()); }
     else { b = b.child(label(cd.name.clone(), if tv { 14.0 } else { 17.0 }, 600.0, c(INK)).truncate()); }
     if let Some(x) = now {
