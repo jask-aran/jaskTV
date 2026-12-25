@@ -3515,6 +3515,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32) -> El {
         )
         .child(el().grow(1.0));
     // Play on / Devices lives with the other session controls, not up by the clock.
+    #[cfg(engine)]
     if net::embedded() {
         buttons = buttons.child(
             player_circle(&icons::TV, "Play on / Devices", 44.0)

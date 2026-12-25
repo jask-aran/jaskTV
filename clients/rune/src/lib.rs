@@ -2062,7 +2062,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     s.clock = now;
     // Returning from a title page: restore the scroll saved for this destination/scope.
     if s.open.len() < s.prev_open_len && s.open.is_empty() && s.results.is_none() && s.searched.is_empty() {
-        let y = if s.personal_collection.is_some() { s.personal_scroll } else { s.page_scroll[s.scroll_slot()] };
+        let y = s.page_scroll[s.filter_slot()];
         if y > 0.0 { tx.scroll_to_y("page", y); }
     }
     s.prev_open_len = s.open.len();
