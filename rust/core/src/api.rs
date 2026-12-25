@@ -981,6 +981,10 @@ impl Api {
         }
         let (mut seen, mut built) = (Value::Null, Instant::now());
         let started_at = Instant::now();
+        // The saved catalogue first: a title tapped right after opening waits for it. Working out what to watch for
+        // changes (below) reads the whole match table once, which took longer than the loading itself. The loop's
+        // first turn then finds the same fingerprint and rebuilds nothing.
+        self.rebuild(&core);
         loop {
             // Rebuild on VOD inputs, not live guide refreshes, provider error messages or
             // matcher progress text. The periodic rebuild still picks up metadata edits

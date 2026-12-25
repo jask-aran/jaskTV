@@ -46,6 +46,8 @@ pub struct Matcher {
     provider: Arc<Provider>,
     gate: Mutex<(Instant, Instant)>,
     state: Mutex<Value>,
+    /// The last counts, and what the database stood at then.
+    counted: Mutex<Option<((i64, i64), MatchResults, MatchResults)>>,
 }
 
 struct Title {
@@ -104,6 +106,7 @@ impl Matcher {
             provider,
             gate: Mutex::new((now, now)),
             state: Mutex::new(json!({})),
+            counted: Mutex::new(None),
         }))
     }
 
@@ -149,35 +152,42 @@ impl Matcher {
         f(&self.db.lock().unwrap())
     }
 
+    /// (films, shows) looked at and matched. Counting reads the whole match table (over 100 MB), and the catalogue's
+    /// loop asks every ten seconds, so it is counted again only after something was written: SQLite's own change
+    /// counters (this connection's writes, then anyone else's).
+    fn counts(&self) -> (MatchResults, MatchResults) {
+        let db = self.db.lock().unwrap();
+        let one = |sql: &str| db.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap_or(-1);
+        let stamp = (one("SELECT total_changes()"), one("PRAGMA data_version"));
+        let mut kept = self.counted.lock().unwrap();
+        if let Some((at, films, shows)) = *kept {
+            if at == stamp {
+                return (films, shows);
+            }
+        }
+        let count = |sql: &str| {
+            db.query_row(sql, [], |r| {
+                Ok(MatchResults {
+                    checked: r.get(0)?,
+                    matched: r.get(1)?,
+                })
+            })
+        };
+        let films = count("SELECT COUNT(*), COUNT(tmdbId) FROM movie_identity_matches");
+        let shows = count("SELECT COUNT(*), COUNT(CASE WHEN validated = 1 THEN 1 END) FROM canonical_shows");
+        // A failed count (busy, out of space) is asked again next time.
+        *kept = match (&films, &shows) {
+            (Ok(f), Ok(s)) => Some((stamp, *f, *s)),
+            _ => None,
+        };
+        (films.unwrap_or_default(), shows.unwrap_or_default())
+    }
+
     pub fn status(&self) -> Value {
         let mut v = self.state.lock().unwrap().clone();
-        let db = self.db.lock().unwrap();
-        let results = db
-            .query_row(
-                "SELECT COUNT(*), COUNT(tmdbId) FROM movie_identity_matches",
-                [],
-                |r| {
-                    Ok(MatchResults {
-                        checked: r.get(0)?,
-                        matched: r.get(1)?,
-                    })
-                },
-            )
-            .unwrap_or_default();
+        let (results, shows) = self.counts();
         v["films_matched"] = json!(results.matched);
         v["films_checked"] = json!(results.checked);
-        let shows = db
-            .query_row(
-                "SELECT COUNT(*), COUNT(CASE WHEN validated = 1 THEN 1 END) FROM canonical_shows",
-                [],
-                |r| {
-                    Ok(MatchResults {
-                        checked: r.get(0)?,
-                        matched: r.get(1)?,
-                    })
-                },
-            )
-            .unwrap_or_default();
         v["shows_checked"] = json!(shows.checked);
         v["shows_matched"] = json!(shows.matched);
         for (kind, part, phase, counts, summary) in [

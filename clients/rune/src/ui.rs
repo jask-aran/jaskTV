@@ -1339,6 +1339,7 @@ fn view_inner(s: &State, cx: &mut Cx<State>) -> El {
     // `Images::begin_view`).
     s.images.begin_view();
     s.nav_rows.borrow_mut().clear();
+    if s.library.is_some() { crate::startup::mark("app.home.built"); }
     // Cached for `Play::controls_shown` (lib.rs), which can run outside a view build.
     let (w, h) = cx.window_size();
     PLAYER_WINDOW_FITS.store(player_controls_fit(w, h), std::sync::atomic::Ordering::Relaxed);

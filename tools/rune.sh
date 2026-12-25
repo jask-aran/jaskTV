@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Builds the Rune client (clients/rune) on Windows, inside a Rune checkout so it shares Rune's patches, profile and
 # compiled crates: the client is copied in as examples/jasktv. `tools/rune.sh` builds the Windows app and copies it to
-# C:\Users\jaska\jaskTV-build\jasktv-rune.exe; `tools/rune.sh web` builds the WebAssembly app into the server's web/
+# C:\Users\jaska\jaskTV-build\jasktv-rune.exe (and jasktv-rune.dll, the app itself); `tools/rune.sh web` builds the WebAssembly app into the server's web/
 # folder (served at http://localhost:7000/web/).
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -42,10 +42,10 @@ if [ "${1:-}" != web ]; then prepare_rune "$rune" || exit 1; fi
 rust_dir="$(dirname "$rune")/jasktv-rust"
 if [ "${1:-}" != web ]; then
   mkdir -p "$rune/examples/jasktv"
-  rsync -a --delete clients/rune/ "$rune/examples/jasktv/" --exclude target
+  rsync -a --checksum --no-times --delete clients/rune/ "$rune/examples/jasktv/" --exclude target
   # The client runs core inside itself (rust/core): a copy of rust/ beside the Rune checkout, which the copied
   # Cargo.toml points at (its own workspace, so core keeps its settings).
-  rsync -a --delete rust/ "$rust_dir/" --exclude target --exclude dist
+  rsync -a --checksum --no-times --delete rust/ "$rust_dir/" --exclude target --exclude dist
   sed -i 's|path = "../../rust/core"|path = "../../../jasktv-rust/core"|' "$rune/examples/jasktv/Cargo.toml"
   grep -q '"examples/jasktv"' "$rune/Cargo.toml" || sed -i 's|    "examples/hello",|    "examples/hello",\n    "examples/jasktv",|' "$rune/Cargo.toml"
 fi
@@ -83,13 +83,15 @@ if [ -n "${RUNE_NO_RELAUNCH:-}" ]; then
   echo "built $rune/target/release/jasktv.exe; leaving the running client untouched"
   exit 0
 fi
-if [ "$rune/target/release/jasktv.exe" -nt "/mnt/c/Users/jaska/jaskTV-build/$name.exe" ]; then
+if [ "$rune/target/release/jasktv_rune.dll" -nt "/mnt/c/Users/jaska/jaskTV-build/$name.dll" ]; then
   # Remember the window's size/position (and maximized state) so the relaunch reopens where the
   # old instance closed, not at the default placement mid-episode.
   geom=$(powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(wslpath -w "$PWD/tools/winwindow.ps1")" -Name "$name" -Get 2>/dev/null | tr -d '\r' || true)
   running=$(cd /mnt/c && powershell.exe -NoProfile -Command "if (Get-Process $name -ErrorAction SilentlyContinue) { Stop-Process -Name $name; Start-Sleep 1; 'yes' }" | tr -d '\r')
+  # The exe is a small door to the app, which is the library of the same name beside it (clients/rune/src/main.rs).
+  cp "$rune/target/release/jasktv_rune.dll" "/mnt/c/Users/jaska/jaskTV-build/$name.dll"
   cp "$rune/target/release/jasktv.exe" "/mnt/c/Users/jaska/jaskTV-build/$name.exe"
-  echo "copied to jaskTV-build/$name.exe"
+  echo "copied to jaskTV-build/$name.exe and $name.dll"
   (cd /mnt/c && powershell.exe -NoProfile -Command "Start-Process 'C:\Users\jaska\jaskTV-build\\$name.exe' -WorkingDirectory 'C:\Users\jaska\jaskTV-build'")
   if [ -n "${geom:-}" ]; then powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(wslpath -w "$PWD/tools/winwindow.ps1")" -Name "$name" -Set "$geom" >/dev/null 2>&1 || true; fi
   echo "relaunched $name"

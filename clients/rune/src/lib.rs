@@ -26,6 +26,16 @@ mod ui;
 mod smtc;
 mod components;
 mod trace;
+#[cfg(not(target_arch = "wasm32"))]
+mod startup;
+#[cfg(target_arch = "wasm32")]
+mod startup {
+    pub fn begin() {}
+    pub fn mark(_: &'static str) {}
+    pub fn open() -> bool { false }
+    pub fn opening(_: f64) -> bool { false }
+    pub fn whole() {}
+}
 #[cfg(engine)]
 mod devices;
 
@@ -1501,8 +1511,10 @@ impl Images {
     pub(crate) fn redraw_soon(&self, tx: &mut Tx) {
         tx.live_only();
         if self.redraw_at.get().is_none() {
-            self.redraw_at.set(Some(tx.clock() + ART_REDRAW));
-            tx.wake_after(std::time::Duration::from_secs_f64(ART_REDRAW));
+            // Nothing moves yet while the app opens, so the first pictures needn't wait for company.
+            let wait = if startup::opening(tx.clock()) { ART_REDRAW.min(0.03) } else { ART_REDRAW };
+            self.redraw_at.set(Some(tx.clock() + wait));
+            tx.wake_after(std::time::Duration::from_secs_f64(wait));
         }
     }
 
@@ -1924,6 +1936,12 @@ impl Images {
         for url in &missing {
             self.request_prio(handle, url, net::ImagePriority::Focused);
         }
+    }
+
+    /// Whether every picture on screen is in (and there are some): the launch's end (`startup`).
+    fn all_shown(&self) -> bool {
+        let (urls, slots) = (self.visible_urls.borrow(), self.slots.borrow());
+        !urls.is_empty() && urls.keys().all(|url| slots.get(url).is_some_and(|slot| slot.image.as_ref().is_some_and(decoded_successfully)))
     }
 
     /// Estimated decoded bytes of currently visible-owned, loaded slots. When the
@@ -3927,6 +3945,7 @@ impl State {
                             let t0 = std::time::Instant::now();
                             if let Some(mut lib) = crate::net::cached_view(&library_key).and_then(|t| serde_json::from_str::<Library>(&t).ok()) {
                                 lib.cached = true;
+                                startup::mark("app.home.read");
                                 handle.update(move |s: &mut State, tx| {
                                     if s.cached_preload_gen != preload_gen || s.library.is_some() { return; }
                                     s.stale_library = true;
@@ -6939,6 +6958,7 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     }
     s.images.prune(now);
     s.images.reconcile_visible(&s.handle);
+    if startup::open() && s.library.is_some() && s.images.all_shown() { startup::whole(); }
     if let Some(d) = s.images.retry_due(&s.handle) { tx.wake_after(d); }
     // A fallback-substituted candidate that finished decoding since the last build:
     // folded into `changed` below so this poll rebuilds and publishes the new image.
@@ -8455,7 +8475,13 @@ fn setup_diagnostic(s: &mut State, waker: Waker, st: char) {
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen(start))]
+/// The door `main.rs` opens on Windows, where the app is a library beside a small exe.
+#[cfg(windows)]
+#[unsafe(no_mangle)]
+pub extern "C" fn jasktv_start() { start(); }
+
 pub fn start() {
+    startup::begin();
     // Android diagnostics first, before `App::new`/any GPU init: forward `debug.jasktv.*` system
     // properties to the env vars Rune/wgpu read (`setprop` before launch; inert when unset).
     #[cfg(target_os = "android")]
@@ -8504,8 +8530,10 @@ pub fn start() {
         // so hundreds of them don't hold hundreds of MB of pixels in system memory.
         let limits = rune::ImageLimits::new().with_gpu_only(gpu_only()).with_first_frame_only(true);
         s.images.cache = Some(ImageCache::new(waker.clone()).with_default_limits(limits));
+        startup::mark("app.setup");
         #[cfg(not(target_arch = "wasm32"))]
         net::start();
+        startup::mark("app.core");
         #[cfg(engine)]
         if net::embedded() { devices::start(s); }
         s.waker = Some(waker);
@@ -8566,6 +8594,7 @@ pub fn start() {
         // tradeoff is that a working `/api/watching` no longer fills Continue Watching
         // while `/api/library` itself is failing.
         if s.library.is_none() { s.load_library(); } else { s.load_downloads(); }
+        startup::mark("app.setup.done");
     });
     spec.poll = Some(poll);
     let app = App::new(spec)
@@ -8624,6 +8653,7 @@ pub fn start() {
     let ready = handle.clone();
     app.init(move || {
         let (prefs, prefs_note) = prefs::Prefs::load_checked();
+        startup::mark("app.prefs");
         let anime_default = prefs.anime_default;
         let nsfw_default = prefs.nsfw_default;
         // Seed the atomic glass setting before the first view builds any materials.

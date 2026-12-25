@@ -925,7 +925,7 @@ pub fn get<T: DeserializeOwned + Send + 'static>(handle: &AppHandle<State>, path
     pool::get(path, Box::new(move || {
         let body = pool::agent().get(&target).call().map_err(|e| e.to_string())
             .and_then(|mut r| r.body_mut().with_config().limit(64 << 20).read_to_vec().map_err(|e| e.to_string()));
-        if let Ok(bytes) = &body { note_api_response(bytes.len()); }
+        if let Ok(bytes) = &body { crate::startup::mark("app.core.ready"); note_api_response(bytes.len()); }
         let result = body.and_then(|b| serde_json::from_slice::<T>(&b).map_err(|e| e.to_string()));
         handle.update(move |s, tx| apply(s, result, tx));
     }));
@@ -1072,7 +1072,7 @@ fn image_core<T: Send + 'static>(handle: &AppHandle<State>, target: String, prio
     pool::image(target.clone(), priority, Box::new(move |state| {
         let bytes = fetch_image_bytes(&state, &target, priority);
         if state.generation() != pool::generation() { return; }
-        if let Some(bytes) = &bytes { note_image_loaded(bytes.len()); }
+        if let Some(bytes) = &bytes { crate::startup::mark("app.art.first"); note_image_loaded(bytes.len()); }
         let payload = bytes.map(prepare);
         let current = state.priority();
         arrived(&handle, target, Box::new(move |s: &mut State| apply(s, payload)), current, state.generation());
@@ -1393,6 +1393,8 @@ fn batcher_loop(foreground: bool) {
                 if timeout.timed_out() { break; }
             }
             let handle = g.handle.clone();
+            // A page's worth at once while the app opens; the time budget below still holds.
+            let quota = if foreground && crate::startup::open() { quota.max(32) } else { quota };
             let batch = drain_batch(&mut g.q, quota, pool::generation());
             // Claim the single pending slot under the queue lock (this thread is the
             // queue's only poster; `scheduled` cannot have been set during the window
