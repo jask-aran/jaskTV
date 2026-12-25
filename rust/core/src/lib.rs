@@ -329,6 +329,42 @@ fn lan_ip() -> String {
         .unwrap_or_else(|| "127.0.0.1".into())
 }
 
+/// A cached list, sent only when it differs from the copy the asker holds (`If-None-Match` with the list's sha256, its
+/// `ETag`) and gzipped for whoever takes that: the lists run to 75 MB each, compress several times over, and are often
+/// the same as six hours ago.
+fn respond_list(
+    request: tiny_http::Request,
+    file: std::fs::File,
+    stamp: Option<(u64, String)>,
+    headers: impl Iterator<Item = tiny_http::Header>,
+) -> std::io::Result<()> {
+    let asked = |name: &'static str| {
+        request
+            .headers()
+            .iter()
+            .find(|h| h.field.equiv(name))
+            .map(|h| h.value.as_str().to_string())
+            .unwrap_or_default()
+    };
+    let tag = stamp.map(|(_, hex)| format!("\"{hex}\""));
+    let mut headers: Vec<_> = headers.collect();
+    headers.push(header("Vary", "Accept-Encoding"));
+    if let Some(tag) = &tag {
+        // Weak: the same list whether or not it travels gzipped.
+        headers.push(header("ETag", &format!("W/{tag}")));
+        if asked("If-None-Match").split(',').any(|t| t.trim().trim_start_matches("W/") == tag) {
+            return request.respond(Response::new(304.into(), headers, std::io::empty(), Some(0), None));
+        }
+    }
+    if asked("Accept-Encoding").split(',').any(|e| e.trim().split(';').next() == Some("gzip")) {
+        headers.push(header("Content-Encoding", "gzip"));
+        let body = flate2::read::GzEncoder::new(std::io::BufReader::with_capacity(1 << 16, file), flate2::Compression::fast());
+        return request.respond(Response::new(200.into(), headers, body, None, None));
+    }
+    let len = file.metadata().ok().map(|m| m.len() as usize);
+    request.respond(Response::new(200.into(), headers, file, len, None))
+}
+
 fn load_config(arg: Option<String>, embedded: bool) -> Config {
     let path = arg
         .map(std::path::PathBuf::from)
@@ -1525,18 +1561,16 @@ impl Core {
                     } else {
                         "application/json; charset=utf-8"
                     };
-                    let mut reply =
-                        Response::from_file(file).with_header(header("Content-Type", kind));
                     // The whole list: the time to ask for changes from next.
-                    if let Some(t) = self
+                    let now = self
                         .provider
                         .deltas
                         .as_ref()
                         .and_then(|d| d.indexed(source, action))
-                    {
-                        reply = reply.with_header(header("X-Core-Now", &t.to_string()));
-                    }
-                    let _ = request.respond(reply);
+                        .map(|t| header("X-Core-Now", &t.to_string()));
+                    let stamp = self.provider.content_stamp(source, action);
+                    let headers = [Some(header("Content-Type", kind)), now];
+                    let _ = respond_list(request, file, stamp, headers.into_iter().flatten());
                     return;
                 }
                 None => Response::from_string("not cached").with_status_code(404),
@@ -3295,5 +3329,54 @@ fn run_commands(core: &Core) {
         }
         core.status_now
             .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+mod list_tests {
+    use super::*;
+    use std::io::Read;
+
+    /// One list served to: an old client, one that takes gzip, one that already holds it, one that holds another.
+    #[test]
+    fn a_list_travels_gzipped_and_only_when_it_changed() {
+        let path = std::env::temp_dir().join(format!("jasktv-list-{}.json", std::process::id()));
+        let list = r#"{"name":"US| A CHANNEL","stream_id":1},"#.repeat(20_000);
+        std::fs::write(&path, &list).unwrap();
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/", server.server_addr().to_ip().unwrap());
+        let served = path.clone();
+        let serving = std::thread::spawn(move || {
+            for _ in 0..4 {
+                let request = server.recv().unwrap();
+                let file = std::fs::File::open(&served).unwrap();
+                let kind = header("Content-Type", "application/json");
+                respond_list(request, file, Some((list.len() as u64, "abc123".into())), std::iter::once(kind)).unwrap();
+            }
+            list
+        });
+        let ask = |headers: &[(&str, &str)]| {
+            let r = headers.iter().fold(ureq::get(&base), |r, (k, v)| r.set(k, v)).call().unwrap();
+            let (status, gzipped) = (r.status(), r.header("Content-Encoding") == Some("gzip"));
+            assert_eq!(r.header("ETag"), Some("W/\"abc123\""));
+            let mut body = Vec::new();
+            r.into_reader().read_to_end(&mut body).unwrap();
+            (status, gzipped, body)
+        };
+        let plain = ask(&[]);
+        let small = ask(&[("Accept-Encoding", "gzip")]);
+        let same = ask(&[("Accept-Encoding", "gzip"), ("If-None-Match", "\"abc123\"")]);
+        let other = ask(&[("If-None-Match", "\"def456\"")]);
+        let list = serving.join().unwrap().into_bytes();
+        assert_eq!((plain.0, plain.1), (200, false));
+        assert!(plain.2 == list, "an old client gets the file as it is");
+        assert_eq!((small.0, small.1), (200, true));
+        assert!(small.2.len() * 5 < list.len());
+        let mut unpacked = Vec::new();
+        flate2::read::GzDecoder::new(&small.2[..]).read_to_end(&mut unpacked).unwrap();
+        assert!(unpacked == list, "the same list after unpacking");
+        assert_eq!((same.0, same.2.len()), (304, 0));
+        assert_eq!(other.0, 200);
+        let _ = std::fs::remove_file(&path);
     }
 }

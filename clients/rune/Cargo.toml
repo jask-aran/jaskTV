@@ -40,6 +40,9 @@ webpki-roots = "1"
 # synced copy of rust/ when it builds inside the Rune checkout.
 jasktv-core = { path = "../../rust/core" }
 
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+libc = "0.2"
+
 # The player's engine on Windows: FFmpeg (native/jp.c, built by build.rs) decoding into a D3D11 device of our own.
 # QR decoding in Rust for the native (NDK) camera scanner (src/platform qrscan in the Rune patch).
 [target.'cfg(target_os = "android")'.dependencies]

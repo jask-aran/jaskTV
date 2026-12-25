@@ -1092,20 +1092,25 @@ impl Provider {
         let synthetic = p.kind != "XTREAM" && LIVE.contains(&action);
         // Inside a client: the list as a jaskTV server in the account already has it (seconds over the home
         // network), else the provider.
+        let held = if self.link.in_app() { self.content_stamp(&p.key, action) } else { None };
         let from_server = if self.link.in_app() {
             self.link.servers().into_iter().find_map(|(base, secret)| {
                 let a = ureq::AgentBuilder::new()
                     .timeout_connect(Duration::from_secs(2))
                     .timeout(Duration::from_secs(600))
                     .build();
-                let r = a
+                let mut ask = a
                     .get(&format!("{base}/xtream/{}/{action}", p.key))
                     .set("Authorization", &format!("Bearer {secret}"))
-                    .call()
-                    .ok()?;
+                    .set("Accept-Encoding", "gzip");
+                if let Some((_, hex)) = &held {
+                    ask = ask.set("If-None-Match", &format!("\"{hex}\""));
+                }
+                let r = ask.call().ok()?;
                 eprintln!(
-                    "provider ({}): {action}: copying from the jaskTV server at {base}",
-                    p.name
+                    "provider ({}): {action}: {} at {base}",
+                    p.name,
+                    if r.status() == 304 { "unchanged on the jaskTV server" } else { "copying from the jaskTV server" }
                 );
                 Some(r)
             })
@@ -1114,6 +1119,13 @@ impl Provider {
         };
         if synthetic && from_server.is_none() {
             return self.fetch_synthetic(p, dir, action, previous);
+        }
+        // The server's list is the one already here: nothing travels and nothing is written.
+        if let (Some(r), Some((bytes, _))) = (&from_server, &held) {
+            if r.status() == 304 {
+                touch(&dir.join(file_name(action)));
+                return Ok((*bytes, previous, false));
+            }
         }
         let resp = match from_server {
             Some(r) => r,
@@ -1143,7 +1155,14 @@ impl Provider {
         let mut out =
             std::io::BufWriter::new(std::fs::File::create(&tmp).map_err(|e| e.to_string())?);
         // Hash while copying: the stamp costs no extra read of a tens-of-MB list.
-        let mut reader = resp.into_reader().take(1 << 30);
+        let gzipped = resp.header("Content-Encoding") == Some("gzip");
+        let body = resp.into_reader();
+        let body: Box<dyn Read + Send> = if gzipped {
+            Box::new(flate2::read::GzDecoder::new(body))
+        } else {
+            body
+        };
+        let mut reader = body.take(1 << 30);
         let (bytes, hex) = copy_hashing(&mut reader, &mut out)
             .map_err(|e| format!("download cut off: {}", e.kind()))?;
         out.flush().map_err(|e| e.to_string())?;

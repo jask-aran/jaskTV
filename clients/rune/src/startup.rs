@@ -87,13 +87,17 @@ fn process_age() -> Duration {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn process_age() -> Duration {
     // Field 22 of /proc/self/stat (after the name, which can hold spaces): when it started, in 1/100 s since boot.
     let age = || {
         let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
         let started: f64 = stat.rsplit_once(')')?.1.split_whitespace().nth(19)?.parse().ok()?;
-        let up: f64 = std::fs::read_to_string("/proc/uptime").ok()?.split_whitespace().next()?.parse().ok()?;
+        // Not /proc/uptime: Android doesn't let an app read it.
+        let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: fills the value above.
+        if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut now) } != 0 { return None; }
+        let up = now.tv_sec as f64 + now.tv_nsec as f64 / 1e9;
         Some(Duration::from_secs_f64((up - started / 100.0).clamp(0.0, 60.0)))
     };
     age().unwrap_or(Duration::ZERO)
