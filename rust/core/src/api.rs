@@ -378,13 +378,16 @@ fn remove_playlist(core: &Core, uid: &str) -> (u16, Value) {
 
 /// Settings a client enrols into sync: one record per key, so devices changing different
 /// settings never collide (the app's st collection, written through core).
-const ENROLLED_KEYS: [&str; 6] = [
+const ENROLLED_KEYS: [&str; 8] = [
     "desktop.uiScale",
     "desktop.subtitles",
     "desktop.sourceHeight",
     "desktop.audioLanguage",
     "pinHash",
     "hiddenCategories",
+    // What Live TV shows: country codes and sport keys, as lists.
+    "liveRegions",
+    "followedSports",
 ];
 
 /// The API keys' state for a client's settings (set or not, last four — never the key itself),

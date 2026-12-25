@@ -13,7 +13,7 @@ cp "$(wslpath -u "$win_target")/release/jasktv-core.exe" "$core/jasktv-core-upda
 if ! cmp -s "$(wslpath -u "$win_target")/release/jasktv-tray.exe" "$core/jasktv-tray.exe"; then
   taskkill.exe /IM jasktv-tray.exe /F >/dev/null 2>&1 || true; sleep 1
   cp "$(wslpath -u "$win_target")/release/jasktv-tray.exe" "$core/jasktv-tray.exe"
-  (cd "$core" && cmd.exe /c start "" jasktv-tray.exe >/dev/null 2>&1 &)
+  (cd "$core" && exec setsid cmd.exe /c start "" jasktv-tray.exe </dev/null >/dev/null 2>&1 &)
 fi
 before=$(stat -c %Y "$core/jasktv-core.exe")
 curl -s -o /dev/null -X POST localhost:7000/admin/update --data '' || { echo "the server isn't answering on localhost:7000"; exit 1; }
