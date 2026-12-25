@@ -158,19 +158,23 @@ fn week_grid(s: &State, p: Page) -> El {
             let (first, last) = (all.iter().map(|x| x.day()).min().unwrap_or(0), all.iter().map(|x| x.last_day()).max().unwrap_or(0));
             if last < today || first >= today + 7 || all.iter().all(|x| x.done) { continue; }
             let (from, to) = (first.max(today) - today, last.min(today + 6) - today);
-            bars.push(row().h(50.0).pl(lead + from as f32 * day_w + 4.0).child(span_bar(s, &all, info, (to - from + 1) as f32 * day_w - 8.0)));
+            bars.push(row().h(50.0).pl(from as f32 * day_w + 4.0).child(span_bar(s, &all, info, (to - from + 1) as f32 * day_w - 8.0)));
         }
         let games: Vec<Vec<Ev>> = (0..7).map(|n| g.on(today + n, Some(key)).into_iter().filter(|e| e.days <= 1 && !info.meeting).collect()).collect();
         if bars.is_empty() && games.iter().all(|d| d.is_empty()) { continue; }
-        let mut days = row().w_full().items_stretch();
         let name = col().w(lead).justify_center().gap(6.0).py(8.0)
             .children(info.logo.is_some().then(|| row().child(image(s, info.logo.as_deref(), 44.0, 40.0)))).child(label(info.label.clone(), 14.0, 600.0, c(INK)).wrap().max_lines(2));
-        days = days.child(name);
+        // Only bars: they stand beside the name, with no empty days under them.
+        if games.iter().all(|d| d.is_empty()) {
+            grid = grid.child(row().w_full().min_h(62.0).items_center().child(name).child(col().py(6.0).children(bars))).child(line());
+            continue;
+        }
+        let mut days = row().w_full().items_stretch().child(name);
         for (n, list) in games.iter().enumerate() {
             days = days.child(day_cell(s, list, today + n as i64, day_w, key, n == 0 && g.shown_day() == today));
         }
         let mut band = col().w_full();
-        if !bars.is_empty() { band = band.child(el().h(6.0)).children(bars); }
+        if !bars.is_empty() { band = band.child(col().pl(lead).pt(6.0).children(bars)); }
         grid = grid.child(band.child(days)).child(line());
     }
     grid
@@ -187,7 +191,7 @@ fn day_cell(s: &State, list: &[Ev], day: i64, w: f32, sport: &str, shade: bool) 
     }
     if list.len() > MOST {
         let k = sport.to_string();
-        b = b.child(el().key(format!("cell-more-{sport}-{day}")).h(28.0).px(10.0).radius(8.0).justify_center().hover_fill(white(0.1)).cursor(Cursor::Pointer).child(label(format!("{} more", list.len() - MOST), 12.0, 600.0, c(DIM)))
+        b = b.child(el().key(format!("cell-more-{sport}-{day}")).h(28.0).px(10.0).radius(8.0).center().hover_fill(white(0.1)).cursor(Cursor::Pointer).child(label(format!("{} more", list.len() - MOST), 12.0, 600.0, c(DIM)))
             .tv().on_press(move |s: &mut State, tx: &mut Tx| { s.live.day = Some(day); s.live.only = Some(k.clone()); s.live.day_mode = true; tx.instant(); }));
     }
     let _ = g;
@@ -225,10 +229,11 @@ fn span_bar(s: &State, all: &[Ev], info: &SportInfo, w: f32) -> El {
     for x in e.sides.iter().filter(|x| x.logo.is_some()) { r = r.child(crest(s, x, 40.0, 26.0)); }
     let title = match (&e.session, info.meeting) { (Some(x), false) => format!("{}, {x}", e.title), _ => e.title.clone() };
     r = r.child(label(title, 14.0, 600.0, c(INK)).truncate().shrink());
-    let (note, ink) = if info.meeting { (if e.live { format!("{} is on", e.session.clone().unwrap_or_default()) } else { format!("{}, {} {}", e.session.clone().unwrap_or_default(), &weekday(day_of(e.start))[..3], clock(e.start)) }, if e.live { RED_TEXT } else { DIM }) }
+    if w < 340.0 { r = r.gap(9.0).px(12.0); }
+    let (note, ink) = if info.meeting { (if e.live { format!("{} now", e.session.clone().unwrap_or_default()) } else { format!("{}, {} {}", e.session.clone().unwrap_or_default(), &weekday(day_of(e.start))[..3], clock(e.start)) }, if e.live { RED_TEXT } else { DIM }) }
         else if e.live { ([e.detail.clone().map(|d| d.split(',').next().unwrap_or("").to_string()), e.sides.iter().find(|x| x.score.is_some()).and_then(|x| Some(format!("{} {}", x.short, x.score.clone()?)))].into_iter().flatten().collect::<Vec<_>>().join(", "), RED_TEXT) }
         else { (e.detail.clone().unwrap_or_default(), DIM) };
-    r = r.child(label(note, 14.0, 600.0, c(ink)).truncate().shrink()).child(el().grow(1.0));
+    r = r.child(label(note, if w < 340.0 { 12.0 } else { 14.0 }, 600.0, c(ink)).truncate()).child(el().grow(1.0));
     if have { r = r.child(dot(GREEN, 7.0)); }
     if !info.meeting && w > 420.0 { let (a, b) = clock_parts(e.first_day.unwrap_or(e.start)); r = r.child(label(format!("{a}{b} each day"), 13.0, 400.0, c(DIM))); }
     let (id, sport) = (e.id.clone(), e.sport.clone());
@@ -318,7 +323,7 @@ fn phone_day(s: &State, p: Page) -> El {
         } else { card = card.child(label(e.title.clone(), 16.0, 600.0, c(INK)).wrap().max_lines(2)); }
         let mut foot = row().min_h(20.0).gap(8.0).items_center();
         if live {
-            foot = foot.children(e.detail.clone().map(|d| label(d, 13.0, 600.0, c(RED_TEXT)).truncate().shrink())).children(e.close.then(close_tag)).child(el().grow(1.0));
+            foot = foot.children(e.detail.clone().or_else(|| e.session.clone()).map(|d| label(d, 13.0, 600.0, c(RED_TEXT)).truncate().shrink())).children(e.close.then(close_tag)).child(el().grow(1.0));
             let n = e.streams();
             foot = foot.children(if n > 0 { Some(plural(n, "stream")) } else { e.having() }.map(|x| label(x, 13.0, 400.0, c(DIM)).truncate().shrink()));
         } else if e.done { foot = foot.child(label(e.detail.clone().unwrap_or_else(|| "Ended".into()), 13.0, 400.0, c(DIM)).truncate()); }
@@ -509,7 +514,7 @@ fn score_view(e: Ev) -> El {
     let mut out = col().w_full().gap(16.0).pt(4.0);
     let periods = e.sides.iter().map(|x| x.lines.len()).max().unwrap_or(0);
     if periods > 0 {
-        let cell = |t: String, w: f32, weight: f32, ink: Color| el().w(w).items_end().child(label(t, 14.0, weight, ink));
+        let cell = |t: String, w: f32, weight: f32, ink: Color| row().w(w).justify_end().child(label(t, 14.0, weight, ink));
         let each = if periods > 6 { 26.0 } else { 38.0 };
         let mut head = row().w_full().child(el().grow(1.0));
         for n in 1..=periods { head = head.child(cell(n.to_string(), each, 400.0, c(DIM))); }
@@ -523,8 +528,8 @@ fn score_view(e: Ev) -> El {
     if !e.leaders.is_empty() {
         if periods > 0 { out = out.child(el().w_full().h(1.0).fill(white(0.14))); }
         for [what, a, b] in &e.leaders {
-            out = out.child(row().w_full().h(28.0).items_center().gap(8.0).child(el().grow(1.0).w(0.0).child(label(a.clone(), 14.0, 600.0, c(INK)).truncate())).child(label(what.clone(), 13.0, 400.0, c(DIM)))
-                .child(el().grow(1.0).w(0.0).items_end().child(label(b.clone(), 14.0, 600.0, c(INK)).truncate())));
+            let side = |words: &str| row().w(0.0).grow(1.0).child(label(words.to_string(), 14.0, 600.0, c(INK)).truncate().shrink());
+            out = out.child(row().w_full().h(28.0).items_center().gap(8.0).child(side(a)).child(row().w(110.0).justify_center().child(label(what.clone(), 13.0, 400.0, c(DIM)).truncate())).child(side(b).justify_end()));
         }
     }
     out
@@ -544,13 +549,14 @@ fn table_view(s: &State, e: Ev, w: f32) -> El {
     for t in tables.iter().filter(|t| tables.len() == 1 || t.rows.iter().any(|r| ours(&r.id))) {
         let each = if w < 420.0 { 40.0 } else { 52.0 };
         let mut head = row().w_full().h(30.0).pr(8.0).gap(10.0).items_center().child(label(t.name.clone(), 13.0, 500.0, c(DIM)).truncate().grow(1.0).shrink());
-        for x in &t.columns { head = head.child(el().w(each).items_end().child(label(x.clone(), 12.0, 500.0, c(DIM)))); }
+        for x in &t.columns { head = head.child(row().w(each).justify_end().child(label(x.clone(), 12.0, 500.0, c(DIM)))); }
         out = out.child(head);
         for (n, r) in t.rows.iter().enumerate() {
             let mut line = row().w_full().h(40.0).px(8.0).gap(10.0).radius(8.0).items_center().fill(white(if ours(&r.id) { 0.12 } else { 0.0 }))
                 .child(label((n + 1).to_string(), 13.0, 500.0, c(DIM)).w(20.0)).child(image(s, r.logo.as_deref(), 24.0, 24.0)).child(label(r.name.clone(), 14.0, 600.0, c(INK)).truncate().grow(1.0).shrink());
-            for x in &r.values { line = line.child(el().w(each).items_end().child(label(x.clone(), 13.0, 500.0, white(0.82)))); }
-            out = out.child(line);
+            for x in &r.values { line = line.child(row().w(each).justify_end().child(label(x.clone(), 13.0, 500.0, white(0.82)))); }
+            // Something for a remote to stand on, so the table scrolls.
+            out = out.child(line.key(format!("table-{}", r.id)).tv());
         }
     }
     out
@@ -596,7 +602,7 @@ fn weekend_page(s: &State, p: Page, all: &[Ev]) -> El {
     let dates = if first == last { format!("{} {}", weekday(first), date_long(first)) } else { format!("{} {} to {} {}", weekday(first), date_number(first), weekday(last), date_long(last)) };
     let base = colour(info.map(|i| i.colour.as_str())).unwrap_or(c(0x3A3A3A));
     let hero = col().w_full().px(24.0).py(20.0).gap(7.0).radius(16.0).fill(c(0x140808)).linear_gradient(std::f32::consts::FRAC_PI_2, [(0.0, base), (1.0, base.alpha(0.18))])
-        .children(info.and_then(|i| i.logo.as_deref()).map(|l| row().child(image(s, Some(l), 86.0, 28.0))))
+        .children(info.and_then(|i| i.logo.as_deref()).map(|l| row().child(image(s, Some(l), 44.0, 44.0))))
         .children(info.filter(|i| i.logo.is_none()).map(|i| label(i.label.clone(), 14.0, 700.0, white(0.85))))
         .child(label(list[0].title.clone(), if p.phone() { 26.0 } else { 34.0 }, 800.0, Color::WHITE).wrap()).child(label(dates, 15.0, 400.0, white(0.92)));
     let focus = g.focus(&list);

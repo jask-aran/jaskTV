@@ -75,7 +75,7 @@ pub(super) fn channels_page(s: &State, w: f32) -> El {
         for chunk in list[..most.min(list.len())].chunks(cols) {
             // A row is as tall as it needs to be: more where a channel says what's on.
             let on_now = chunk.iter().any(|&i| g.showing(i).is_some());
-            let h = match (p.tv(), on_now) { (true, true) => 76.0, (true, false) => 56.0, (_, true) => 123.0, _ => 88.0 };
+            let h = match (p.tv(), on_now) { (true, true) => 86.0, (true, false) => 60.0, (_, true) => 123.0, _ => 88.0 };
             left = left.child(row().gap(10.0).children(chunk.iter().map(|&i| channel_card(s, p, i, each, h, p.wide() && focus.or(any) == Some(i)))));
         }
     }
@@ -209,7 +209,7 @@ pub(super) fn picker_page(s: &State, w: f32) -> El {
     let main = if p.wide() { p.width - side - 28.0 } else { p.width };
     let list = g.kind_of(&region, kind);
     let (cols, each) = p.columns(main, if tv { 118.0 } else if p.phone() { 104.0 } else { 140.0 }, if tv { 8.0 } else { 12.0 });
-    let h = if tv { 72.0 } else { 118.0 };
+    let h = if tv { 82.0 } else { 118.0 };
     let mut tiles = col().w(main).gap(if tv { 8.0 } else { 12.0 });
     let most = if g.more.contains("picker") { list.len().min(600) } else { cols * 8 };
     for chunk in list[..most.min(list.len())].chunks(cols) {

@@ -21,7 +21,7 @@ fn frame(s: &State, src: Option<&str>, w: f32, h: f32, r: f32) -> El { art(s, sr
 pub(super) fn mark(s: &State, card: &Card, w: f32, h: f32, size: f32) -> El {
     match card.logo.as_ref().and_then(|u| s.images.get(&s.handle, u)) {
         Some(img) => el().size(w, h).pixels_fit(img.pixels(), SurfaceFit::Fit),
-        None => el().w(w).h(h).justify_center().child(label(card.name.clone(), size, 700.0, c(INK)).wrap().max_lines(2)),
+        None => col().w(w).h(h).justify_center().child(label(card.name.clone(), size, 700.0, c(INK)).wrap().max_lines(2)),
     }
 }
 
