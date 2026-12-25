@@ -4238,7 +4238,7 @@ fn home_page(s: &State, i: usize, w: f32, h: f32) -> El {
     // grid, type chips, filters and downloads), so Movies/Shows are personal shelves + Discovery.
     let mut page = col().w_full().pt(page_header() + 8.0).gap(if on_tv() { tv_metrics::GAP_SECTION } else { 12.0 });
     let mut your_content = col().key("your-content").w_full().gap(if on_tv() { tv_metrics::GAP_SECTION } else { 12.0 }).pt(if compact() { 14.0 } else if on_tv() { tv_metrics::SECTION_TOP_PAD } else { 28.0 })
-        .child(browse_section_title("Your Content", Some("Your watchlist, viewing activity and media library.")));
+        .child(browse_section_title(if i == 1 { "Your Shows" } else { "Your Movies" }, Some("Your watchlist, viewing activity and media library.")));
     // Where the Your Content end cards jump: this home's Discovery hero, else the first
     // Discovery shelf's entry card (its remembered rotating active card when the rail
     // rotates); None while the catalogue is still loading or has neither.
