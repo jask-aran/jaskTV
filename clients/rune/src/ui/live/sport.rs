@@ -278,14 +278,18 @@ fn after_that(s: &State, p: Page) -> Option<El> {
     let g = &s.live;
     let mut later: Vec<&Later> = g.sport.later.iter().filter(|l| g.only.as_ref().is_none_or(|k| *k == l.sport)).collect();
     if later.is_empty() { return None; }
-    let mut r = row().w(p.width).min_h(56.0).py(8.0).gap(34.0).items_center().flex_wrap().child(label("After that", 14.0, 600.0, c(INK)).w(72.0));
+    // One under another on a phone, the names in line.
+    let phone = p.phone();
+    let mut r = if phone { col().w(p.width).pt(8.0).gap(12.0).child(label("After that", 17.0, 700.0, c(INK))) }
+        else { row().w(p.width).min_h(56.0).py(8.0).gap(34.0).items_center().flex_wrap().child(label("After that", 14.0, 600.0, c(INK)).w(72.0)) };
     let mut undated: Vec<String> = Vec::new();
     later.sort_by_key(|l| l.start.unwrap_or(i64::MAX));
     for l in later {
         let Some(info) = g.sport_info(&l.sport) else { continue };
         let Some(start) = l.start else { undated.push(info.label.clone()); continue };
-        r = r.child(row().gap(12.0).items_center().children(info.logo.is_some().then(|| image(s, info.logo.as_deref(), 52.0, 26.0)))
-            .children((info.logo.is_none() && l.title.is_some()).then(|| label(info.label.clone(), 14.0, 400.0, c(DIM))))
+        let lead = match &info.logo { Some(_) => Some(image(s, info.logo.as_deref(), 52.0, 26.0)), None => l.title.is_some().then(|| label(info.label.clone(), 14.0, 400.0, c(DIM))) };
+        let lead = if phone { lead.map(|x| row().w(60.0).h(26.0).items_center().child(x)) } else { lead };
+        r = r.child(row().gap(12.0).items_center().children(lead)
             .child(label(l.title.clone().unwrap_or_else(|| info.label.clone()), 14.0, 600.0, c(INK))).child(label(date_long(day_of(start)), 14.0, 400.0, c(DIM))));
     }
     if !undated.is_empty() {

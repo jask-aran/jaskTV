@@ -815,6 +815,8 @@ fn station_row(s: &State, i: usize, width: f32, side: f32) -> El {
                     .cursor(Cursor::Pointer)
                     .hover_fill(c(0x363636))
                     .press_fill(c(0x404040))
+                    // Inside its edge: the row it's in is cut off at the channel's name.
+                    .focus_ring(2.0, -2.0, Color::WHITE)
                     .tv().on_press(move |s: &mut State| s.tune(i));
             }
             line = line.child(block);
@@ -834,6 +836,7 @@ fn station_row(s: &State, i: usize, width: f32, side: f32) -> El {
                 .fill(c(0x121212))
                 .hover_fill(c(0x1C1C1C))
                 .press_fill(c(0x262626))
+                .focus_ring(2.0, -2.0, Color::WHITE)
                 .items_center()
                 .px(12.0)
                 .cursor(Cursor::Pointer)
@@ -969,7 +972,8 @@ pub(super) fn page(s: &State, w: f32, h: f32) -> El {
     // Android's bar has no back of its own: what scrolls under it fades out first, so the two never read together.
     if !cfg!(target_os = "android") { return page; }
     let bar = super::header();
-    el().w_full().h_full().child(page).child(el().key("live-shade").pin(Some(0.0), Some(0.0), Some(0.0), None).h(bar - 8.0).fill(black(0.92)))
+    // Pinned, so the page still runs on behind a phone's bottom bar.
+    el().w_full().h_full().child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).child(page)).child(el().key("live-shade").pin(Some(0.0), Some(0.0), Some(0.0), None).h(bar - 8.0).fill(black(0.92)))
         .child(el().key("live-shade-end").pin(Some(0.0), Some(bar - 8.0), Some(0.0), None).h(16.0).gradient(black(0.92), black(0.0)))
 }
 
