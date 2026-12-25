@@ -159,6 +159,20 @@ pub(super) fn ring(e: El, on: bool) -> El {
 
 pub(super) fn tick() -> El { el().size(20.0, 20.0).radius(10.0).center().fill(c(PAPER)).child(icon(&icons::CHECK, 14.0).color(Color::BLACK)) }
 
+/// How far a card grows under the pointer or the remote, as the app's other cards do: further on a TV, where it's what
+/// says which one you're on. Rows of cards leave `LIFT` around them, so neither the growth nor the ring is cut off.
+fn growth() -> f32 { if on_tv() { 1.06 } else { 1.03 } }
+pub(super) const LIFT: f32 = 12.0;
+
+fn lifted(e: El) -> El { if on_tv() { e.focus_ring(2.0, 3.0, Color::WHITE) } else { e } }
+
+/// A card that grows whole.
+pub(super) fn grow(e: El) -> El { lifted(e.hover_scale(growth()).hover_motion(Spring::new(0.28, 0.0), Spring::new(0.22, 0.0))) }
+
+/// A picture that grows, and takes the ring, for the card around it (`grows`), whose words stay put.
+pub(super) fn grow_face(e: El) -> El { lifted(e.group_scale(growth())) }
+pub(super) fn grows(e: El) -> El { e.hover_group().hover_motion(Spring::new(0.28, 0.0), Spring::new(0.22, 0.0)) }
+
 /// On a TV, what the big picture shows follows the remote's focus, and the focused row comes to the top of the list.
 #[cfg(target_os = "android")]
 pub(super) fn follow(e: El, line: &str, me: &str, f: impl Fn(&mut State) + 'static) -> El {

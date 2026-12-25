@@ -97,7 +97,7 @@ fn channel_card(s: &State, p: Page, i: usize, w: f32, h: f32, on: bool) -> El {
         b = b.child(label(x.2.clone(), if tv { 10.5 } else { 13.0 }, 400.0, c(DIM)).truncate()).child(el().grow(1.0)).child(bar(done_bar(g.now, x), if tv { 2.0 } else { 3.0 }));
     }
     let (wide, key) = (p.wide(), cd.key.clone());
-    b.tv().on_press(move |s: &mut State, tx: &mut Tx| {
+    grow(b).tv().on_press(move |s: &mut State, tx: &mut Tx| {
         if wide { s.live.channel = Some(key.clone()); tx.instant(); return; }
         // Without a panel: straight on where there's one copy, else the list of them.
         let g = &s.live;
@@ -222,7 +222,7 @@ pub(super) fn picker_page(s: &State, w: f32) -> El {
             else { t = t.child(label(cd.name.clone(), if tv { 13.0 } else { 16.0 }, 600.0, c(INK)).wrap().max_lines(2)); }
             t = t.child(label(plural(cd.copies.len(), "stream"), if tv { 10.0 } else { 12.0 }, 400.0, c(DIM)));
             if on { t = t.child(el().pin(None, Some(9.0), Some(9.0), None).child(tick())); }
-            t.tv().on_press(move |s: &mut State| if let Some(o) = &mut s.live.order { if let Some(at) = o.iter().position(|k| *k == key) { o.remove(at); } else { o.push(key.clone()); } })
+            grow(t).tv().on_press(move |s: &mut State| if let Some(o) = &mut s.live.order { if let Some(at) = o.iter().position(|k| *k == key) { o.remove(at); } else { o.push(key.clone()); } })
         })));
     }
     if list.is_empty() { tiles = tiles.child(label("No channels of this kind here.", 15.0, 400.0, c(DIM))); }

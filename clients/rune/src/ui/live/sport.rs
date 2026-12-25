@@ -707,7 +707,7 @@ pub(super) fn choose_page(s: &State, w: f32) -> El {
             if i.logo.is_some() { t = t.child(image(s, i.logo.as_deref(), tile * 0.6, h * 0.4)); }
             t = t.child(name);
             if on { t = t.child(el().pin(None, Some(if tv { 5.0 } else { 10.0 }), Some(if tv { 5.0 } else { 10.0 }), None).child(tick())); }
-            t.tv().on_press(move |s: &mut State| if let Some(d) = &mut s.live.draft { flip(&mut d.sports, &k); })
+            grow(t).tv().on_press(move |s: &mut State| if let Some(d) = &mut s.live.draft { flip(&mut d.sports, &k); })
         })));
     }
     for i in g.sport.sports.iter().filter(|i| i.teams && d.sports.contains(&i.key)) {
@@ -720,7 +720,7 @@ pub(super) fn choose_page(s: &State, w: f32) -> El {
         for chunk in teams.chunks(cols) {
             page = page.child(row().gap(9.0).children(chunk.iter().map(|t| {
                 let id = t.id.clone();
-                ring(el().key(format!("pick-team-{}", t.id)).w(tile).h(h).radius(11.0).center().cursor(Cursor::Pointer).help(t.name.clone()), d.teams.contains(&t.id))
+                grow(ring(el().key(format!("pick-team-{}", t.id)).w(tile).h(h).radius(11.0).center().cursor(Cursor::Pointer).help(t.name.clone()), d.teams.contains(&t.id)))
                     .child(if t.logo.is_some() { image(s, t.logo.as_deref(), tile * 0.7, h * 0.7) } else { label(t.short.clone(), 11.0, 600.0, c(INK)).truncate() })
                     .tv().on_press(move |s: &mut State| if let Some(d) = &mut s.live.draft { flip(&mut d.teams, &id); })
             })));
@@ -751,11 +751,11 @@ fn tv_page(s: &State, p: Page, h: f32) -> El {
     let today = g.today();
     let tabs = row().w(p.width).items_center().gap(14.0).child(switch(s, p)).child(el().grow(1.0))
         .child(pick("sport-choose".into(), "Choose sports", false).tv().on_press(|s: &mut State, tx: &mut Tx| open_choose(s, tx)));
-    let page = col().key("page").w_full().h_full().pl(p.inset).pt(super::super::header()).gap(9.0).child(tabs);
+    let page = col().key("page").w_full().h_full().pl(p.inset - LIFT).pt(super::super::header()).gap(9.0).child(tabs.ml(LIFT));
     if !g.sport.loaded || (g.sport.events.is_empty() && g.sport.loading) { return page.child(message("Loading this week’s games…").w(p.width).h(300.0)); }
     let upcoming: Vec<Ev> = (today..today + 7).flat_map(|d| g.on(d, None)).filter(|e| !e.done).collect();
     let focus = g.focus(&upcoming);
-    let mut rows = col().key("live-rows").w_full().h((h - super::super::header() - 24.0 - 9.0 - 170.0 - 12.0).max(120.0)).scroll(ScrollSpec { stick_bottom: false }).gap(9.0).pb(20.0);
+    let mut rows = col().key("live-rows").w_full().h((h - super::super::header() - 24.0 - 9.0 - 170.0 - 12.0).max(120.0)).scroll(ScrollSpec { stick_bottom: false }).gap(3.0).pb(20.0);
     for key in &g.sport.followed {
         let Some(info) = g.sport_info(key) else { continue };
         let mut seen = std::collections::HashSet::new();
@@ -772,11 +772,11 @@ fn tv_page(s: &State, p: Page, h: f32) -> El {
             cards.push(tv_card(s, e, info, &line));
         }
         if cards.is_empty() { continue; }
-        rows = rows.child(col().key(line.clone()).w_full().gap(6.0).child(label(info.label.clone(), 14.0, 700.0, c(INK)))
-            .child(row().key(format!("{line}-cards")).w_full().scroll_x().gap(11.0).py(4.0).px(4.0).pr(48.0).children(cards)));
+        rows = rows.child(col().key(line.clone()).w_full().child(label(info.label.clone(), 14.0, 700.0, c(INK)).pl(LIFT))
+            .child(row().key(format!("{line}-cards")).w_full().scroll_x().gap(11.0).py(9.0).pl(LIFT).pr(48.0).children(cards)));
     }
-    if let Some(later) = after_that(s, p) { rows = rows.child(later); }
-    page.children(focus.map(|e| tv_hero(s, e, p))).child(rows)
+    if let Some(later) = after_that(s, p) { rows = rows.child(later.ml(LIFT)); }
+    page.children(focus.map(|e| tv_hero(s, e, p).ml(LIFT))).child(rows)
 }
 
 fn tv_hero(s: &State, e: Ev, p: Page) -> El {
@@ -820,5 +820,5 @@ fn tv_card(s: &State, e: Ev, info: &SportInfo, line: &str) -> El {
     let (words, ink) = if e.live { (e.detail.clone().unwrap_or_else(|| "Live".into()), c(RED_TEXT)) } else { (clock(e.start), if have { c(INK) } else { c(DIM) }) };
     b = b.child(row().h(15.0).gap(6.0).items_center().children((have && !e.live).then(|| dot(GREEN, 5.0))).child(label(words, 11.5, 600.0, ink).truncate().shrink()));
     let (id, open) = (e.id.clone(), e.id.clone());
-    follow(b, line, &me, move |s| s.live.chosen = Some(id.clone())).tv().on_press(move |s: &mut State, tx: &mut Tx| s.live_view(View::Game(open.clone()), tx))
+    follow(grow(b), line, &me, move |s| s.live.chosen = Some(id.clone())).tv().on_press(move |s: &mut State, tx: &mut Tx| s.live_view(View::Game(open.clone()), tx))
 }

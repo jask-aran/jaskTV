@@ -311,7 +311,7 @@ fn loop_shelf(g: &Guide) -> Option<Shelf> {
 fn poster_card(s: &State, key: String, w: f32, h: f32, title: &str, sub: &str, src: Option<&str>, small: bool) -> El {
     let mut face = frame(s, src, w, h, if small { 9.0 } else { 11.0 });
     if src.is_none() { face = face.center().child(label(title.to_string(), if small { 12.0 } else { 16.0 }, 700.0, white(0.85)).wrap().max_lines(2).max_w(w - 20.0)); }
-    let mut b = col().key(key).w(w).gap(if small { 3.0 } else { 4.0 }).cursor(Cursor::Pointer).child(face).child(label(title.to_string(), if small { 12.0 } else { 15.0 }, 600.0, c(INK)).truncate().pt(if small { 3.0 } else { 5.0 }));
+    let mut b = grows(col().key(key).w(w).gap(if small { 3.0 } else { 4.0 }).cursor(Cursor::Pointer)).child(grow_face(face)).child(label(title.to_string(), if small { 12.0 } else { 15.0 }, 600.0, c(INK)).truncate().pt(if small { 7.0 } else { 5.0 }));
     if !sub.is_empty() { b = b.child(label(sub.to_string(), if small { 11.0 } else { 13.0 }, 400.0, c(DIM)).truncate()); }
     b
 }
@@ -325,7 +325,7 @@ fn shelf_grid(s: &State, p: Page, x: Shelf, w: f32) -> Vec<El> {
         head = head.child(el().grow(1.0)).child(pick(format!("shelf-{k}"), "See all", false).h(30.0).tv().on_press(move |s: &mut State, tx: &mut Tx| { s.live.more.insert(k.to_string()); tx.instant(); }));
     }
     let mut out = vec![head.w(w).pt(8.0)];
-    let cards: Vec<El> = x.cards.into_iter().take(most).enumerate().map(|(n, (t, sub, src, f))| poster_card(s, format!("{}-{n}", x.key), each, (each * 0.5625).floor(), &t, &sub, src.as_deref(), false).hover_scale(1.02).tv().on_press(move |s: &mut State| f(s))).collect();
+    let cards: Vec<El> = x.cards.into_iter().take(most).enumerate().map(|(n, (t, sub, src, f))| poster_card(s, format!("{}-{n}", x.key), each, (each * 0.5625).floor(), &t, &sub, src.as_deref(), false).tv().on_press(move |s: &mut State| f(s))).collect();
     let mut cards = cards.into_iter().peekable();
     while cards.peek().is_some() { out.push(row().gap(12.0).children(cards.by_ref().take(cols).collect::<Vec<_>>())); }
     out
@@ -339,7 +339,7 @@ fn news(s: &State, p: Page, w: f32) -> Vec<El> {
     if list.is_empty() { return vec![]; }
     let (cols, each) = p.columns(w, 170.0, 12.0);
     vec![heading("News", None).pt(8.0), row().gap(12.0).children(list.into_iter().take(cols).map(|i| {
-        el().key(format!("news-{i}")).w(each).h(84.0).radius(12.0).center().fill(c(TILE_FILL)).hover_fill(c(0x222222)).cursor(Cursor::Pointer).help(s.live.data.cards[i].name.clone())
+        grow(el().key(format!("news-{i}")).w(each).h(84.0).radius(12.0).center().fill(c(TILE_FILL)).hover_fill(c(0x222222)).cursor(Cursor::Pointer).help(s.live.data.cards[i].name.clone()))
             .child({ let cd = &s.live.data.cards[i]; if cd.logo.is_some() { mark(s, cd, each * 0.5, 44.0, 15.0) } else { label(cd.name.clone(), 15.0, 700.0, c(INK)).truncate() } })
             .tv().on_press(move |s: &mut State| watch_card(s, i))
     }))]
@@ -389,8 +389,8 @@ fn tv_page(s: &State, p: Page, h: f32) -> El {
         .child(pick("tv-edit".into(), if mine { "Edit your channels" } else { "Choose your channels" }, false).tv().on_press(|s: &mut State, tx: &mut Tx| open_picker(s, tx)))
         .child(pick("tv-all".into(), "All channels", false).tv().on_press(|s: &mut State, tx: &mut Tx| s.live_view(View::Channels, tx)));
     let hero_h = 160.0;
-    let mut rows = col().key("live-rows").w_full().h((h - super::super::header() - 24.0 - 9.0 - hero_h - 12.0).max(120.0)).scroll(ScrollSpec { stick_bottom: false }).gap(10.0).pb(20.0);
-    let shelf = |title: String, line: String, cards: Vec<El>| col().key(line.clone()).w_full().gap(5.0).child(label(title, 14.0, 700.0, c(INK))).child(row().key(format!("{line}-cards")).w_full().scroll_x().gap(11.0).py(4.0).px(4.0).pr(48.0).children(cards));
+    let mut rows = col().key("live-rows").w_full().h((h - super::super::header() - 24.0 - 9.0 - hero_h - 12.0).max(120.0)).scroll(ScrollSpec { stick_bottom: false }).gap(4.0).pb(20.0);
+    let shelf = |title: String, line: String, cards: Vec<El>| col().key(line.clone()).w_full().child(label(title, 14.0, 700.0, c(INK)).pl(LIFT)).child(row().key(format!("{line}-cards")).w_full().scroll_x().gap(11.0).pt(9.0).pb(4.0).pl(LIFT).pr(48.0).children(cards));
     let cards: Vec<El> = lead.iter().take(40).map(|&i| {
         let cd = &g.data.cards[i];
         let now = g.showing(i);
@@ -399,7 +399,7 @@ fn tv_page(s: &State, p: Page, h: f32) -> El {
         let mut face = frame(s, src.as_deref(), 165.0, 93.0, 9.0);
         if src.is_none() { face = face.center().child(mark(s, cd, 90.0, 46.0, 14.0)); }
         if let Some(x) = now { face = face.child(el().pin(Some(7.0), None, Some(7.0), Some(7.0)).child(bar(done_bar(g.now, x), 2.0))); }
-        let b = col().key(me.clone()).w(165.0).gap(2.0).cursor(Cursor::Pointer).child(face).child(label(now.map(|x| x.2.clone()).unwrap_or_else(|| cd.name.clone()), 12.0, 600.0, c(INK)).truncate().pt(3.0))
+        let b = grows(col().key(me.clone()).w(165.0).gap(2.0).cursor(Cursor::Pointer)).child(grow_face(face)).child(label(now.map(|x| x.2.clone()).unwrap_or_else(|| cd.name.clone()), 12.0, 600.0, c(INK)).truncate().pt(8.0))
             .child(label(if now.is_some() { cd.name.clone() } else { "Watch live".into() }, 11.0, 400.0, c(DIM)).truncate());
         let start = now.map_or(0, |x| x.0);
         follow(b, "line-tv-mine", &me, move |s| s.live.programme = Some((i, start))).tv().on_press(move |s: &mut State| watch_card(s, i))
@@ -413,7 +413,7 @@ fn tv_page(s: &State, p: Page, h: f32) -> El {
         }).collect();
         rows = rows.child(shelf(x.title, line, cards));
     }
-    col().key("page").w_full().h_full().pl(p.inset).pt(super::super::header()).gap(9.0).child(tabs).children(focus.map(|(card, x)| tv_hero(s, p, card, x, hero_h))).child(rows)
+    col().key("page").w_full().h_full().pl(p.inset - LIFT).pt(super::super::header()).gap(9.0).child(tabs.ml(LIFT)).children(focus.map(|(card, x)| tv_hero(s, p, card, x, hero_h).ml(LIFT))).child(rows)
 }
 
 fn tv_hero(s: &State, p: Page, card: usize, x: &Prog, h: f32) -> El {
