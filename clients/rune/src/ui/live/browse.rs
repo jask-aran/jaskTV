@@ -53,7 +53,7 @@ pub(super) fn channels_page(s: &State, w: f32) -> El {
         pick(format!("kind-{}", k.unwrap_or("all")), k.unwrap_or("Everything"), g.channel_kind == k).tv().on_press(move |s: &mut State, tx: &mut Tx| { s.live.channel_kind = k; tx.instant(); })
     }).collect::<Vec<_>>();
     let mut page = scroll_page(p, if p.tv() { 10.0 } else { 16.0 });
-    page = if p.phone() { page.child(switch(s, p)).child(chips(p, "channel-regions", region_chips(s, 3))).child(chips(p, "channel-kinds", kinds())) }
+    page = if p.phone() || p.fit == Fit::Medium { page.child(switch(s, p)).child(chips(p, "channel-regions", region_chips(s, 3))).child(chips(p, "channel-kinds", kinds())) }
         else { page.child(row().w(p.width).gap(24.0).items_center().child(switch(s, p)).child(chips(p, "channel-regions", region_chips(s, 3)).grow(1.0)).child(row().gap(10.0).children(kinds()))) };
     let main = p.main();
     let (cols, each) = p.columns(main, if p.tv() { 150.0 } else if p.phone() { 160.0 } else { 178.0 }, 10.0);
@@ -203,7 +203,7 @@ pub(super) fn picker_page(s: &State, w: f32) -> El {
     let kinds: Vec<El> = KINDS.iter().filter(|(k, _)| *k == kind || !g.kind_of(&region, k).is_empty()).map(|(k, _)| {
         pick(format!("pick-kind-{k}"), k, *k == kind).tv().on_press(move |s: &mut State, tx: &mut Tx| { s.live.channel_kind = Some(k); tx.instant(); })
     }).collect();
-    page = if p.phone() { page.child(chips(p, "pick-regions", region_chips(s, 3))).child(chips(p, "pick-kinds", kinds)) } else { page.child(row().w(p.width).gap(28.0).child(row().gap(8.0).children(region_chips(s, 3))).child(chips(p, "pick-kinds", kinds).grow(1.0))) };
+    page = if p.phone() || p.fit == Fit::Medium { page.child(chips(p, "pick-regions", region_chips(s, 3))).child(chips(p, "pick-kinds", kinds)) } else { page.child(row().w(p.width).gap(28.0).child(row().gap(8.0).children(region_chips(s, 3))).child(chips(p, "pick-kinds", kinds).grow(1.0))) };
     // Beside the grid on a wide page; above it, shorter, elsewhere.
     let side = if p.wide() { (p.width * 0.27).clamp(290.0, 360.0) } else { p.width };
     let main = if p.wide() { p.width - side - 28.0 } else { p.width };

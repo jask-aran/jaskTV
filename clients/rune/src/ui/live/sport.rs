@@ -42,9 +42,9 @@ fn about(s: &State, e: Ev) -> String {
     let mut parts = vec![sport];
     if e.sport == "cricket" {
         parts.push(match (&e.session, e.days > 1) { (Some(x), true) => x.clone(), _ => e.league.clone() });
-        if e.days > 1 && e.live { parts.push(format!("day {}", day_of(e.start) - e.day() + 1)); }
+        if g.live_on(e, g.shown_day()) && e.days > 1 { parts.push(format!("day {}", day_of(e.start) - e.day() + 1)); }
     } else if let Some(x) = e.session.as_ref().filter(|_| g.is_meeting(&e.sport) || e.sport == "ufc") { parts.push(x.clone()); }
-    if e.live && e.days <= 1 { parts.push(format!("started {}", clock(e.start))); }
+    if e.live && e.days <= 1 && e.sides.len() == 2 { parts.push(format!("started {}", clock(e.start))); }
     parts.join(", ")
 }
 
@@ -104,6 +104,10 @@ fn top(s: &State, p: Page) -> El {
     if p.phone() {
         list.push(choose());
         return col().gap(14.0).child(switch(s, p)).child(chips(p, "sport-chips", list));
+    }
+    // A tablet on its end has no room for the sports beside the tabs.
+    if p.fit == Fit::Medium {
+        return col().gap(14.0).child(row().w(p.width).items_center().child(switch(s, p)).child(el().grow(1.0)).child(choose())).child(chips(p, "sport-chips", list));
     }
     row().w(p.width).gap(24.0).items_center().child(switch(s, p)).child(chips(p, "sport-chips", list).grow(1.0)).child(choose())
 }
@@ -235,7 +239,7 @@ fn span_bar(s: &State, all: &[Ev], info: &SportInfo, w: f32) -> El {
         else { (e.detail.clone().unwrap_or_default(), DIM) };
     r = r.child(label(note, if w < 340.0 { 12.0 } else { 14.0 }, 600.0, c(ink)).truncate()).child(el().grow(1.0));
     if have { r = r.child(dot(GREEN, 7.0)); }
-    if !info.meeting && w > 420.0 { let (a, b) = clock_parts(e.first_day.unwrap_or(e.start)); r = r.child(label(format!("{a}{b} each day"), 13.0, 400.0, c(DIM))); }
+    if !info.meeting && w > 520.0 { let (a, b) = clock_parts(e.first_day.unwrap_or(e.start)); r = r.child(label(format!("{a}{b} each day"), 13.0, 400.0, c(DIM))); }
     let (id, sport) = (e.id.clone(), e.sport.clone());
     let meeting = info.meeting;
     r.tv().on_press(move |s: &mut State, tx: &mut Tx| {

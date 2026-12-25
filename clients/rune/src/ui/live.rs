@@ -848,7 +848,9 @@ fn guide_page(s: &State, w: f32, h: f32) -> El {
     let g = &s.live;
     let p = Page::of(w);
     let width = (w - page_start() - 44.0).max(300.0);
-    let height = (h - super::header() - 26.0).max(230.0);
+    // A phone's switch takes a line of its own, above the guide's own controls.
+    let above = if p.phone() { 54.0 } else { 0.0 };
+    let height = (h - super::header() - 26.0 - above).max(230.0);
     let span = millis(width - TILE);
     let left = g.left();
     let mut controls = row()
@@ -856,7 +858,7 @@ fn guide_page(s: &State, w: f32, h: f32) -> El {
         .h(42.0)
         .gap(8.0)
         .items_center()
-        .child(switch(s, p))
+        .children((!p.phone()).then(|| switch(s, p)))
         .child(
             chip(&format!("{}  ▾", g.group.title()))
                 .max_w(218.0)
@@ -905,7 +907,7 @@ fn guide_page(s: &State, w: f32, h: f32) -> El {
         )
         .child(ruler);
     let mut root = col()
-        .absolute(page_start() + 22.0, super::header() + 8.0)
+        .absolute(page_start() + 22.0, super::header() + 8.0 + above)
         .size(width, height)
         .child(controls)
         .child(header);
@@ -963,6 +965,10 @@ fn guide_page(s: &State, w: f32, h: f32) -> El {
     }
     if g.picker.is_some() {
         root = root.child(picker(g, height, width));
+    }
+    if p.phone() {
+        let tabs = switch(s, p);
+        return el().w_full().h_full().child(tabs.absolute(p.inset, super::header() + 8.0)).child(root);
     }
     root
 }
