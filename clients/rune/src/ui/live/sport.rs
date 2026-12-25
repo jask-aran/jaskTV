@@ -313,7 +313,7 @@ fn game_row(s: &State, e: Ev, p: Page, on: bool) -> El {
         let size = if score.chars().count() > 9 { 15.0 } else { 19.0 };
         r = r.child(col().items_end().gap(3.0).child(label(score, size, 700.0, c(INK))).children(e.detail.clone().map(|d| label(d, 12.0, 500.0, c(if live { RED_TEXT } else { DIM })).truncate().max_w(if tight { 96.0 } else { 150.0 }))));
     }
-    let have = e.having().filter(|_| !e.done);
+    let have = if e.done { None } else if tight && e.streams() > 0 { Some(plural(e.streams(), "stream")) } else { e.having() };
     if have.is_some() || !tight { r = r.child(row().w(if tight { 104.0 } else { 150.0 }).gap(8.0).items_center().justify_end().children(have.map(|x| row().gap(8.0).items_center().shrink().child(dot(GREEN, 7.0)).child(label(x, 14.0, 600.0, c(GREEN)).truncate().shrink())))); }
     let id = e.id.clone();
     r.tv().on_press(move |s: &mut State, tx: &mut Tx| choose(s, &id, p, tx))
@@ -529,7 +529,7 @@ pub(super) fn game_page(s: &State, id: &str, w: f32, _h: f32) -> El {
         body = body.child(subheading("Where it will be"));
         let list = ways(s, e, false);
         body = if list.is_empty() { body.child(none()) } else { body.children(list) };
-        if table { body = body.child(subheading("Table")).child(table_view(s, e, wide)); }
+        if table { body = body.child(table_view(s, e, wide)); }
         return page.child(body);
     }
     let mut tabs: Vec<(&str, u8)> = Vec::new();

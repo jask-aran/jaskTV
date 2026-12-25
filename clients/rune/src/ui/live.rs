@@ -656,8 +656,10 @@ fn select_group(s: &mut State, i: usize, tx: &mut Tx) {
     tx.instant();
 }
 
-fn picker(g: &Guide, h: f32, width: f32) -> El {
+fn picker(g: &Guide, p: Page, h: f32) -> El {
     let group = g.picker == Some(Picker::Group);
+    // Under the button that opened it: the groups' stands beside the tabs, except on a phone.
+    let (x, y) = match (group, p.fit) { (false, Fit::Tv) => (0.0, 72.0), (false, _) => (0.0, 90.0), (_, Fit::Tv) => (185.0, 32.0), (_, Fit::Phone) => (0.0, 46.0), _ => (208.0, 46.0) };
     let count = if group { g.groups.len() } else { 4 };
     let list = col()
         .key("guide-choices")
@@ -673,15 +675,19 @@ fn picker(g: &Guide, h: f32, width: f32) -> El {
                 } else {
                     day(i as i64)
                 };
-                el().w_full()
+                let on = group && s.live.groups.get(i).is_some_and(|x| *x == s.live.group);
+                row().w_full()
                     .h(38.0)
-                    .px(10.0)
+                    .px(12.0)
+                    .gap(10.0)
                     .radius(8.0)
-                    .justify_center()
+                    .items_center()
+                    .focus_ring(2.0, 0.0, Color::WHITE)
                     .hover_fill(white(0.12))
                     .press_fill(white(0.2))
                     .cursor(Cursor::Pointer)
-                    .child(label(name, 14.0, 500.0, Color::WHITE).truncate())
+                    .child(label(name, 14.0, if on { 700.0 } else { 500.0 }, c(INK)).truncate().grow(1.0).shrink())
+                    .children(on.then(|| icon(&icons::CHECK, 15.0).color(c(INK))))
                     .tv()
                     .on_press(move |s: &mut State, tx: &mut Tx| {
                         if group {
@@ -701,9 +707,9 @@ fn picker(g: &Guide, h: f32, width: f32) -> El {
         .child(
             col()
                 .key(if group { "live-groups" } else { "live-days" })
-                .absolute(0.0, if group { 44.0 } else { 90.0 })
-                .w((if group { 330.0f32 } else { 180.0 }).min(width))
-                .h((count as f32 * 38.0 + 16.0).min(h - 108.0))
+                .absolute(x, y)
+                .w((if group { 300.0f32 } else { 180.0 }).min(p.width))
+                .h((count as f32 * 38.0 + 16.0).min(h - y - 12.0))
                 .px(8.0)
                 .py(8.0)
                 .fill(c(0x1F1F1F))
@@ -877,7 +883,7 @@ fn guide_page(s: &State, w: f32, h: f32) -> El {
     let first = left - left.rem_euclid(30 * MIN);
     for n in 0..=(span / (30 * MIN) + 1) {
         let t = first + n * 30 * MIN;
-        if (px(t - left) + 30.0 - at).abs() > 52.0 { ruler = ruler.child(label(clock(t), 13.0, 500.0, c(DIM)).absolute(px(t - left), 15.0)); }
+        if (px(t - left) + 30.0 - at).abs() > 52.0 && px(t - left) + 58.0 < width - side { ruler = ruler.child(label(clock(t), 13.0, 500.0, c(DIM)).absolute(px(t - left), 15.0)); }
     }
     let now_on = at >= 0.0 && at < width - side && !g.rows.is_empty();
     if now_on { ruler = ruler.child(now_pill(g.now).absolute((at - 25.0).max(0.0), 13.0)); }
@@ -948,7 +954,7 @@ fn guide_page(s: &State, w: f32, h: f32) -> El {
         );
     }
     if g.picker.is_some() {
-        root = root.child(picker(g, height, width));
+        root = root.child(picker(g, p, height));
     }
     if p.phone() {
         let tabs = switch(s, p);
@@ -959,7 +965,15 @@ fn guide_page(s: &State, w: f32, h: f32) -> El {
 
 pub(super) fn page(s: &State, w: f32, h: f32) -> El {
     sport::PAGE_W.with(|x| x.set(w));
-    if !s.live.search.is_empty() { return search_page(s, w); }
+    let page = if s.live.search.is_empty() { view_page(s, w, h) } else { search_page(s, w) };
+    // Android's bar has no back of its own: what scrolls under it fades out first, so the two never read together.
+    if !cfg!(target_os = "android") { return page; }
+    let bar = super::header();
+    el().w_full().h_full().child(page).child(el().key("live-shade").pin(Some(0.0), Some(0.0), Some(0.0), None).h(bar - 8.0).fill(black(0.92)))
+        .child(el().key("live-shade-end").pin(Some(0.0), Some(bar - 8.0), Some(0.0), None).h(16.0).gradient(black(0.92), black(0.0)))
+}
+
+fn view_page(s: &State, w: f32, h: f32) -> El {
     match &s.live.view {
         View::Sport => sport::page(s, w, h),
         View::Game(id) => sport::game_page(s, id, w, h),
@@ -1286,12 +1300,12 @@ pub(super) fn sheet(s: &State, w: f32, h: f32) -> Option<El> {
             let Some((name, note, keys)) = s.live.sheet.as_ref().and_then(|x| x.rows.get(i)) else { return el().h(62.0) };
             let (title, keys) = (s.live.sheet.as_ref().map(|x| x.title.clone()).unwrap_or_default(), keys.clone());
             let row = line(Line { key: format!("sheet-row-{i}"), title: name.clone(), sub: note.clone(), note: None, first: false, play: true }).h(56.0);
-            el().w_full().h(62.0).child(row.tv().on_press(move |s: &mut State| s.watch_keys(&title, &keys)))
+            el().w_full().h(62.0).px(5.0).pt(5.0).child(row.tv().on_press(move |s: &mut State| s.watch_keys(&title, &keys)))
         });
-    let body = col().key("live-sheet").w(wide).padding(20.0).gap(14.0).radius(20.0).fill(c(0x1B1B1B)).border(1.0, white(0.14))
-        .child(row().items_center().gap(12.0).child(label(sheet.title.clone(), 18.0, 700.0, c(INK)).truncate().grow(1.0).shrink())
+    let body = col().key("live-sheet").w(wide).padding(15.0).gap(9.0).radius(20.0).fill(c(0x1B1B1B)).border(1.0, white(0.14))
+        .child(row().px(5.0).pt(3.0).items_center().gap(12.0).child(label(sheet.title.clone(), 18.0, 700.0, c(INK)).truncate().grow(1.0).shrink())
             .child(pick("sheet-close".into(), "Close", false).tv().on_press(|s: &mut State, tx: &mut Tx| { s.live_back(tx); })))
-        .child(col().key("sheet-list").w_full().h((count as f32 * 62.0).min(h - 190.0)).scroll(ScrollSpec::default()).child(list));
+        .child(col().key("sheet-list").w_full().h((count as f32 * 62.0 + 5.0).min(h - 190.0)).scroll(ScrollSpec::default()).child(list));
     Some(el().key("live-sheet-shade").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(black(0.6)).center()
         .on_press(|s: &mut State, tx: &mut Tx| { s.live_back(tx); }).child(body.on_press(|_: &mut State| {}).tv_scope()))
 }

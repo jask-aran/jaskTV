@@ -218,9 +218,14 @@ pub(super) fn back_button(over: bool) -> El {
 
 pub(super) fn colour(hex: Option<&str>) -> Option<Color> { hex.and_then(|h| u32::from_str_radix(h, 16).ok()).map(c) }
 
-/// Two teams' colours side by side, each kept dark enough for white words.
+/// Two teams' colours side by side, a bright one held back so white words and its own badge still show on it.
 pub(super) fn clash(e: El, ev: &Event, sport: Option<&SportInfo>) -> El {
-    let base = colour(sport.map(|s| s.colour.as_str())).unwrap_or(c(0x2A2A2A));
-    let of = |i: usize| ev.sides.get(i).and_then(|x| colour(x.colour.as_deref())).unwrap_or(base);
-    e.fill(c(0x141414)).linear_gradient(std::f32::consts::FRAC_PI_2, [(0.0, of(0).alpha(0.85)), (1.0, of(1).alpha(0.85))])
+    let base = sport.and_then(|s| u32::from_str_radix(&s.colour, 16).ok()).unwrap_or(0x2A2A2A);
+    let of = |i: usize| {
+        let rgb = ev.sides.get(i).and_then(|x| u32::from_str_radix(x.colour.as_deref()?, 16).ok()).unwrap_or(base);
+        let part = |by: u32| ((rgb >> by) & 0xFF) as f32 / 255.0;
+        let light = 0.2126 * part(16) + 0.7152 * part(8) + 0.0722 * part(0);
+        c(rgb).alpha((0.85 - (light - 0.2) * 0.9).clamp(0.4, 0.85))
+    };
+    e.fill(c(0x141414)).linear_gradient(std::f32::consts::FRAC_PI_2, [(0.0, of(0)), (1.0, of(1))])
 }

@@ -213,7 +213,7 @@ fn channel_row(s: &State, p: Page, card: usize, from: i64, scale: f32, focus: Op
         let mut tile = row().key(format!("prog-{start}")).absolute(a, 0.0).size(w, H).radius(10.0).clip_rounded(10.0).cursor(Cursor::Pointer).help(format!("{title}, {} to {}", clock(start), clock(stop)));
         tile = tile.fill(c(if live { 0x2C2C2C } else { 0x181818 })).hover_fill(c(if live { 0x363636 } else { 0x222222 })).press_fill(c(if live { 0x404040 } else { 0x2C2C2C }));
         if stop <= g.now { tile = tile.opacity(0.6); }
-        if let Some(src) = backdrop(&about).filter(|_| w > 210.0) { tile = tile.child(art(s, Some(&src), "w300", el().w(108.0).h(H))); }
+        if let Some(src) = backdrop(&about).filter(|_| w > 250.0) { tile = tile.child(art(s, Some(&src), "w300", el().w(108.0).h(H))); }
         if w > 70.0 { tile = tile.child(col().grow(1.0).shrink().px(14.0).justify_center().h_full().gap(4.0).child(label(title.clone(), 15.0, 600.0, c(INK)).truncate()).child(label(sub, 13.0, 400.0, c(DIM)).truncate())); }
         if on { tile = tile.border(2.0, c(PAPER)); }
         let wide = p.wide();
