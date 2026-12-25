@@ -77,7 +77,7 @@ struct ViewEnvelope {
 
 fn prune_views(dir: &Path) {
     const MAX_FILES: usize = 512;
-    const MAX_BYTES: u64 = 256 << 20;
+    const MAX_BYTES: u64 = 64 << 20;
     let mut files = Vec::new();
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let Ok(meta) = entry.metadata() else { continue };
@@ -102,8 +102,15 @@ fn prune_views(dir: &Path) {
     }
 }
 
+/// The file a page is saved in. Live asks for a new window every half hour (`from=`) and its answer runs to 14 MB, so
+/// all its windows share one file: only the newest is worth anything, and the key inside says which one it is.
+fn view_path(dir: &Path, key: &str) -> PathBuf {
+    let name = if key.starts_with("live?") { "live" } else { key };
+    dir.join(format!("{}.json", key_hash(name)))
+}
+
 fn read_view(dir: &Path, key: &str) -> Option<Value> {
-    let bytes = std::fs::read(dir.join(format!("{}.json", key_hash(key)))).ok()?;
+    let bytes = std::fs::read(view_path(dir, key)).ok()?;
     let envelope: ViewEnvelope = serde_json::from_slice(&bytes).ok()?;
     (envelope.version == VERSION && envelope.key == key && envelope.saved_at > 0)
         .then_some(envelope.body)
@@ -134,7 +141,8 @@ impl ViewCache {
                 .name("jasktv-view-cache".into())
                 .spawn(move || {
                     let (lock, ready) = &*pending;
-                    let mut written: HashMap<String, Value> = HashMap::new();
+                    // What each file was last written with, as a hash: the pages themselves can be large.
+                    let mut written: HashMap<PathBuf, u64> = HashMap::new();
                     let mut writes = 0usize;
                     loop {
                         let batch = {
@@ -145,7 +153,14 @@ impl ViewCache {
                             std::mem::take(&mut *slots)
                         };
                         for (key, body) in batch {
-                            if written.get(&key) == Some(&body) {
+                            let path = view_path(&dir, &key);
+                            let hash = {
+                                use std::hash::{Hash, Hasher};
+                                let mut h = std::hash::DefaultHasher::new();
+                                (&key, body.to_string()).hash(&mut h);
+                                h.finish()
+                            };
+                            if written.get(&path) == Some(&hash) {
                                 continue;
                             }
                             let envelope = ViewEnvelope {
@@ -157,9 +172,8 @@ impl ViewCache {
                             let Ok(bytes) = serde_json::to_vec(&envelope) else {
                                 continue;
                             };
-                            let path = dir.join(format!("{}.json", key_hash(&key)));
                             if atomic_write(&path, &bytes).is_ok() {
-                                written.insert(key, envelope.body);
+                                written.insert(path, hash);
                                 writes += 1;
                                 if written.len() > 256 {
                                     written.clear();
@@ -198,6 +212,25 @@ impl ViewCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_keeps_only_its_newest_window() {
+        let dir = std::env::temp_dir().join(format!("jasktv-live-view-{}", std::process::id()));
+        let cache = ViewCache::new(dir.clone());
+        for from in ["live?from=1000", "live?from=2000"] {
+            cache.put(from, &serde_json::json!({ "from": from }));
+            for _ in 0..200 {
+                if cache.get(from).is_some() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert_eq!(cache.get(from).unwrap()["from"], from);
+        }
+        assert!(cache.get("live?from=1000").is_none(), "the old window is gone, not shown for the new one");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn view_round_trip_and_key_mismatch() {
