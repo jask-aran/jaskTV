@@ -94,13 +94,14 @@ fn region_chips(s: &State, first: usize) -> Vec<El> {
     let now = g.region.as_deref().unwrap_or(&g.browse.region);
     let most = if g.more.contains("regions") { all.len() } else { first.max(g.browse.homes) };
     let shown: Vec<_> = all.iter().enumerate().filter(|(i, r)| *i < most || r.code == now).map(|(_, r)| r).collect();
+    let next = all.iter().enumerate().find(|(i, r)| *i >= most && r.code != now).map_or(String::new(), |(_, r)| format!("region-{}", r.code));
     let mut list: Vec<El> = shown.into_iter().map(|r| {
         let k = r.code.clone();
         // Core names every group; the page's own short names ("UK") where it has one.
         let name = match country(&r.code) { short if short != r.code || r.code == "US" => short, _ => &r.name };
         pick(format!("region-{}", r.code), name, r.code == now).stop().on_press(move |s: &mut State, tx: &mut Tx| s.choose_region(k.clone(), tx))
     }).collect();
-    if all.len() > most { list.push(pick("region-more".into(), "More countries", false).stop().on_press(|s: &mut State, tx: &mut Tx| { s.live.more.insert("regions".into()); tx.instant(); })); }
+    if all.len() > most { list.push(pick("region-more".into(), "More countries", false).stop().on_press(move |s: &mut State, tx: &mut Tx| show_more(s, tx, "regions", &next))); }
     list
 }
 
@@ -159,8 +160,8 @@ pub(super) fn channels_page(s: &State, w: f32) -> El {
         let mut head = heading(title, None).h(34.0);
         if list.len() > most {
             sport::remote_row(s, format!("head-{key}"), vec![format!("{key}-all")], None, None);
-            let k = key.clone();
-            head = head.child(see_all(key.clone(), list.len()).stop().on_press(move |s: &mut State, tx: &mut Tx| { s.live.more.insert(k.clone()); tx.instant(); }));
+            let (k, next) = (key.clone(), b.cards.get(list[most]).map_or(String::new(), |x| format!("chan-{}", x.mark.key)));
+            head = head.child(see_all(key.clone(), list.len()).stop().on_press(move |s: &mut State, tx: &mut Tx| show_more(s, tx, &k, &next)));
         }
         // Rows are as tall as the fullest card needs: a logo takes a line, and so does what's on.
         let on_now = list[..most].iter().any(|&i| b.cards[i].now.is_some());
@@ -222,7 +223,7 @@ fn copies_panel(s: &State, p: Page, d: &Detail) -> El {
             let t = cd.name.clone();
             b = b.child(line(Line { key: format!("copy-{i}"), title: q, sub: from, note: None, first: false, play: true }).stop().on_press(move |s: &mut State| s.watch_keys(&t, "", &keys)));
         }
-        if n > most { b = b.child(row().child(pick("copies-more".into(), &format!("{} more", n - most), false).stop().on_press(|s: &mut State, tx: &mut Tx| { s.live.more.insert("copies".into()); tx.instant(); }))); }
+        if n > most { b = b.child(row().child(pick("copies-more".into(), &format!("{} more", n - most), false).stop().on_press(|s: &mut State, tx: &mut Tx| show_more(s, tx, "copies", "copy-5")))); }
     }
     // Its sisters: "CNN International" beside "CNN".
     if !d.sisters.is_empty() {
@@ -283,7 +284,8 @@ pub(super) fn picker_page(s: &State, w: f32) -> El {
     let most = if p.wide() || g.more.contains("picker") { list.len() } else { (cols * 8).min(list.len()) };
     let mut tiles = col().w(main).child(tile_rows(format!("pick-{}-{kind}", g.browse.region), &list[..most], cols, gap, h, move |s, i| pick_tile(s, p, i, each, h)));
     if list.is_empty() { tiles = tiles.child(label("No channels of this kind here.", 15.0, 400.0, c(DIM))); }
-    if list.len() > most { tiles = tiles.child(row().child(pick("picker-more".into(), &format!("{} more in this list", list.len() - most), false).stop().on_press(|s: &mut State, tx: &mut Tx| { s.live.more.insert("picker".into()); tx.instant(); }))); }
+    let next = list.get(most).and_then(|&i| g.browse.cards.get(i)).map_or(String::new(), |x| format!("mine-{}", x.mark.key));
+    if list.len() > most { tiles = tiles.child(row().child(pick("picker-more".into(), &format!("{} more in this list", list.len() - most), false).stop().on_press(move |s: &mut State, tx: &mut Tx| show_more(s, tx, "picker", &next)))); }
     let panel = order_panel(s, p, order, side);
     if p.wide() { page.child(row().w(p.width).items_start().gap(28.0).child(tiles).child(panel)) } else { page.child(tiles).child(panel) }
 }

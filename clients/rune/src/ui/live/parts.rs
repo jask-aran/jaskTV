@@ -283,6 +283,12 @@ fn growth() -> f32 { 1.03 }
 
 /// On a TV, puts the remote on `key` once its page is up: a page that opens over the card it came from takes the card,
 /// and the remote's place with it.
+/// The rest of a list, asked for with a button that goes with the press: a remote goes on to `next`, the first of them.
+pub(super) fn show_more(s: &mut State, tx: &mut Tx, list: &str, next: &str) {
+    s.live.more.insert(list.to_string());
+    land(tx, next.to_string());
+    tx.instant();
+}
 pub(super) fn land(tx: &mut Tx, key: String) { if on_tv() { tx.focus_when_shown(key, true); } }
 
 fn lifted(e: El) -> El { if on_tv() { e.focus_ring(2.0, 3.0, Color::WHITE) } else { e } }

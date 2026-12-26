@@ -1653,6 +1653,12 @@ mod tests {
             assert!(!been.contains(&on));
             been.push(on);
         }
+        // The button for the rest goes as it's pressed: the remote goes on to the first of them.
+        rt.update(|s, tx| { s.live.channel_kind = None; tx.focus_when_shown("kind-all", true); tx.instant(); });
+        for _ in 0..10 { rt.frame(1.0 / 60.0); }
+        assert_eq!(press(&mut rt, rune::Key::Down), "all-Entertainment-all");
+        let on = press(&mut rt, rune::Key::Enter);
+        assert!(on.starts_with("chan-") && at(&rt, "all-Entertainment-all").is_none(), "{on}");
         rt.update(|s, tx| { s.live.view = View::Sport; tx.focus_when_shown("live-tab-0", true); tx.instant(); });
         for _ in 0..10 { rt.frame(1.0 / 60.0); }
         assert_eq!(press(&mut rt, rune::Key::Up), "nav-3", "up to the page's own place in the bar");

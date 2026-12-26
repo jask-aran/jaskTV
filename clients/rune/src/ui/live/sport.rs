@@ -108,7 +108,7 @@ pub(super) fn page(s: &State, w: f32, h: f32) -> El {
     for e in list.iter().take(most) { remote_row(s, format!("game-{}", e.id), vec![format!("game-{}", e.id)], None, None); }
     if list.len() > most { remote_row(s, "more-today".into(), vec!["more-today".into()], None, None); }
     for e in list.iter().take(most) { rows = rows.child(game_row(s, e, p, p.beside() && focus.is_some_and(|f| f.id == e.id))); }
-    if list.len() > most { rows = rows.child(more_button("today", list.len() - most)); }
+    if list.len() > most { rows = rows.child(more_button("today", list.len() - most, format!("game-{}", list[most].id))); }
     let mut body = row().w(p.width).items_start().gap(28.0).child(rows);
     if let Some(e) = focus.filter(|_| p.beside()) { body = body.child(game_panel(s, p, e)); }
     page.child(body).children(later)
@@ -172,8 +172,8 @@ fn quiet(g: &Guide, day: i64) -> String {
     }
 }
 
-fn more_button(key: &'static str, n: usize) -> El {
-    row().child(pick(format!("more-{key}"), &format!("{n} more"), false).stop().on_press(move |s: &mut State, tx: &mut Tx| { s.live.more.insert(key.to_string()); tx.instant(); }))
+fn more_button(key: &'static str, n: usize, next: String) -> El {
+    row().child(pick(format!("more-{key}"), &format!("{n} more"), false).stop().on_press(move |s: &mut State, tx: &mut Tx| show_more(s, tx, key, &next)))
 }
 
 /// The tabs, the followed sports and the way to change them.
@@ -435,7 +435,7 @@ fn where_to(s: &State, e: Ev, w: f32, slim: bool) -> El {
     let mut tiles: Vec<El> = list[..most].iter().enumerate().map(|(n, x)| way_tile(s, e, x, n == 0 && best.is_some(), n, WAY_W)).collect();
     if most < list.len() {
         tiles.push(lit(row().key("ways-more").w(WAY_W).h(36.0).radius(8.0).center().cursor(Cursor::Pointer).fill(c(ROW_FILL)).hover_fill(c(0x303030)).press_fill(c(0x3A3A3A)).child(lit_ink(label(format!("{} more", list.len() - most), 12.5, 600.0, c(INK)))), false)
-            .stop().on_press(|s: &mut State| { s.live.more.insert(OPEN_WAYS.into()); }));
+            .stop().on_press(move |s: &mut State, tx: &mut Tx| show_more(s, tx, OPEN_WAYS, &format!("way-{most}"))));
     }
     let mut tiles = tiles.into_iter().peekable();
     while tiles.peek().is_some() { out = out.child(row().gap(7.0).children(tiles.by_ref().take(across))); }
@@ -1107,10 +1107,11 @@ fn ways(s: &State, e: Ev, lead: bool) -> Vec<El> {
         let most = if s.live.more.contains(&key) || list.len() <= 5 { list.len() } else { 4 };
         for (n, w) in list.iter().take(most) { out.push(way_line(s, e, w, false, n + 1)); }
         if list.len() > most {
+            let next = format!("way-{}", list[most].0 + 1);
             let mut from: Vec<String> = Vec::new();
             for r in list[most..].iter().flat_map(|(_, w)| &w.regions) { if !from.contains(r) { from.push(r.clone()); } }
             out.push(line(Line { key: format!("{key}-more"), title: format!("{} more", list.len() - most), sub: countries(&from, 4), note: None, first: false, play: false })
-                .stop().on_press(move |s: &mut State, tx: &mut Tx| { s.live.more.insert(key.clone()); tx.instant(); }));
+                .stop().on_press(move |s: &mut State, tx: &mut Tx| show_more(s, tx, &key, &next)));
         }
     }
     out.extend(elsewhere(e));
@@ -1580,7 +1581,8 @@ pub(super) fn choose_page(s: &State, w: f32) -> El {
         let k = r.clone();
         pick(format!("pick-region-{r}"), region_name(&r), on).stop().on_press(move |s: &mut State| if let Some(d) = &mut s.live.draft { flip(&mut d.regions, &k); })
     }).collect();
-    if !all && !others.is_empty() { list.push(pick("more-countries".into(), "More countries", false).stop().on_press(|s: &mut State, tx: &mut Tx| { s.live.more.insert("countries".into()); tx.instant(); })); }
+    let next = others.first().map_or(String::new(), |r| format!("pick-region-{r}"));
+    if !all && !others.is_empty() { list.push(pick("more-countries".into(), "More countries", false).stop().on_press(move |s: &mut State, tx: &mut Tx| show_more(s, tx, "countries", &next))); }
     page.child(heading("Countries", Some("Their channels and streams come first".into())).pt(10.0)).child(row().w(p.width).gap(10.0).flex_wrap().children(list))
 }
 

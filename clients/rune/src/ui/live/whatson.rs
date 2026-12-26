@@ -147,8 +147,9 @@ fn wide_page(s: &State, p: Page) -> El {
         let mut head = heading(&title, sub).h(38.0);
         if g.kind == 0 && n == 0 { head = head.child(pick("tv-edit".into(), if mine { "Edit" } else { "Choose yours" }, false).h(30.0).fill(c(0x1D1D1D)).stop().on_press(|s: &mut State, tx: &mut Tx| open_picker(s, tx))); }
         if list.len() > most {
-            let k = key.clone();
-            head = head.child(see_all(key.clone(), list.len()).stop().on_press(move |s: &mut State, tx: &mut Tx| { s.live.more.insert(k.clone()); tx.instant(); }));
+            let (k, cd) = (key.clone(), &g.tv.cards[list[most]].key);
+            let next = g.showing(list[most]).map_or(format!("prog-none-{cd}"), |x| format!("prog-{cd}-{}", x.0));
+            head = head.child(see_all(key.clone(), list.len()).stop().on_press(move |s: &mut State, tx: &mut Tx| show_more(s, tx, &k, &next)));
         }
         let buttons = [(g.kind == 0 && n == 0).then(|| "tv-edit".to_string()), (list.len() > most).then(|| format!("{key}-all"))].into_iter().flatten().collect();
         sport::remote_row(s, format!("head-{key}"), buttons, None, (n == 0).then_some("live-tab-1"));
@@ -355,7 +356,7 @@ fn shelf_grid(s: &State, p: Page, x: Shelf, w: f32) -> Vec<El> {
     let middle = |i: usize| i as f32 * (each + 12.0) + each / 2.0 - LEAD;
     if n > most {
         sport::remote_row(s, format!("head-{}", x.key()), vec![format!("shelf-{}-all", x.key())], None, None);
-        head = head.child(see_all(format!("shelf-{}", x.key()), n).stop().on_press(move |s: &mut State, tx: &mut Tx| { s.live.more.insert(x.key().to_string()); tx.instant(); }));
+        head = head.child(see_all(format!("shelf-{}", x.key()), n).stop().on_press(move |s: &mut State, tx: &mut Tx| show_more(s, tx, x.key(), &format!("{}-{most}", x.key()))));
     }
     let mut out = vec![head.w(w).h(38.0)];
     for at in (0..most).step_by(cols) {

@@ -38,7 +38,8 @@ pub(super) fn month_page(s: &State, p: Page) -> El {
     let mut grid = col().w(p.width).child(names.pb(8.0));
     let start = first - (first + 3).rem_euclid(7);
     let open = g.month_day.filter(|d| (first..next).contains(d));
-    let mut week = start;
+    // A TV shows two weeks at a time: this month starts there at this week.
+    let mut week = if p.tv() && first <= today && today < next { today - (today + 3).rem_euclid(7) } else { start };
     remote_row(s, "month-turn".into(), vec!["month-back".into(), "month-on".into()], Some("month-on".into()), None);
     while week < next {
         let days = (week..week + 7).enumerate().filter(|(_, d)| (first..next).contains(d)).map(|(n, d)| (format!("month-{d}"), (n as f32 + 0.5) * day_w)).collect();
@@ -125,7 +126,8 @@ fn day_panel(s: &State, p: Page, first: i64, day: i64) -> El {
         }
         if games.len() > most {
             remote_row(s, format!("more-{more}"), vec![format!("more-{more}")], None, None);
-            out = out.child(row().child(pick(format!("more-{more}"), &format!("{} more", games.len() - most), false).stop().on_press(move |s: &mut State, tx: &mut Tx| { s.live.more.insert(more.clone()); tx.instant(); })));
+            let next = format!("game-{}", games[most].id);
+            out = out.child(row().child(pick(format!("more-{more}"), &format!("{} more", games.len() - most), false).stop().on_press(move |s: &mut State, tx: &mut Tx| show_more(s, tx, &more, &next))));
         }
     }
     out
