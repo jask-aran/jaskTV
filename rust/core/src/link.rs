@@ -816,6 +816,38 @@ impl Link {
         Ok(name)
     }
 
+    /// The account's address and the devices signed in to it, this one marked.
+    pub fn account_devices(&self) -> Result<serde_json::Value, String> {
+        let (token, client) = self.approve_auth()?;
+        let me = client.me(&token).map_err(|e| e.message)?;
+        let own = self.identity().map(|(id, _)| id);
+        let devices: Vec<serde_json::Value> = me["devices"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|d| serde_json::json!({ "id": d["id"], "name": d["name"], "kind": d["kind"], "lastSeen": d["lastSeen"],
+                "this": own.is_some() && d["id"].as_str() == own.as_deref() }))
+            .collect();
+        Ok(serde_json::json!({ "email": me["user"]["email"], "devices": devices }))
+    }
+
+    /// Signs another device out of the account. This one leaves with [Self::logout], which also clears what it holds.
+    pub fn remove_account_device(&self, id: &str) -> Result<serde_json::Value, String> {
+        if id.is_empty() || id.len() > 64 || !id.bytes().all(|c| c.is_ascii_hexdigit() || c == b'-') {
+            return Err("That isn't one of your devices.".into());
+        }
+        if self.identity().is_some_and(|(own, _)| own == id) {
+            return Err("Sign out to take this device off your account.".into());
+        }
+        let (token, client) = self.approve_auth()?;
+        match client.remove_device(&token, id) {
+            // Already gone is what was asked for.
+            Ok(_) => Ok(serde_json::json!({ "ok": true })),
+            Err(e) if e.status == 404 => Ok(serde_json::json!({ "ok": true })),
+            Err(e) => Err(e.message),
+        }
+    }
+
     fn approve_auth(&self) -> Result<(String, AccountClient), String> {
         let token = self
             .saved
@@ -1103,7 +1135,7 @@ impl Link {
         }
         let link = client.pair_link(&start.code, &public);
         let fingerprint = crypto::pair_fingerprint(&public);
-        eprintln!("\njasktv-core isn't signed in. On your phone: jaskTV → Settings → Account → Sign in a TV,");
+        eprintln!("\njasktv-core isn't signed in. On a device that is: jaskTV → Settings → Account & devices,");
         eprintln!("scan this code (or enter {} {}), check the same code appears on both screens, and approve.\n", &start.code[..4], &start.code[4..]);
         if let Ok(qr) = qrcode::QrCode::new(link.as_bytes()) {
             eprintln!(
@@ -2555,6 +2587,18 @@ mod tests {
         drop(link);
         let link = Link::load(dir.join("jasktv-core-state.json"), &url, 7000, "full", vec![]);
         assert!(link.synced(|s| s.playlists.contains_key("p1")), "kept across a restart");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Only another device's id reaches the account server: never a path, and never this device's own.
+    #[test]
+    fn only_another_device_is_signed_out() {
+        let saved = complete_saved();
+        let own = saved.device_id.clone().unwrap();
+        let (dir, link) = load_saved("device-remove", saved, "http://127.0.0.1:9");
+        for id in ["", "../v1/account", "a/b", own.as_str()] {
+            assert!(link.remove_account_device(id).is_err(), "{id}");
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 

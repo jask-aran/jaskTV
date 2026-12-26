@@ -99,8 +99,6 @@ pub(crate) const SETTINGS_TITLE: f32 = 13.5;
 pub(crate) const SETTINGS_TITLE_WEIGHT: f32 = 500.0;
 /// Settings row subtitle (was 13.5pt on TV zoomed: 11.5pt physical).
 pub(crate) const SETTINGS_SUB: f32 = 11.5;
-/// Settings section header (was 11pt zoomed).
-pub(crate) const SETTINGS_SECTION: f32 = 9.5;
 /// Control/chip label (was 15pt on TV zoomed: 12.75pt physical).
 pub(crate) const CONTROL_LABEL: f32 = 13.0;
 /// Small control label/count (was 13pt on TV zoomed: 11pt physical).
@@ -250,14 +248,13 @@ pub(crate) const FILTER_TOGGLE_W: f32 = 32.0;
 pub(crate) const FILTER_TOGGLE_H: f32 = 19.0;
 pub(crate) const FILTER_TOGGLE_KNOB: f32 = 15.0;
 /// Settings button (was 46pt tall, 15pt label, on TV zoomed).
-pub(crate) const SETTINGS_BUTTON_H: f32 = 39.0;
+pub(crate) const SETTINGS_BUTTON_H: f32 = 34.0;
 pub(crate) const SETTINGS_BUTTON_LABEL: f32 = 13.0;
 /// Settings row minimum height (was 68pt on TV zoomed).
-pub(crate) const SETTINGS_ROW_MIN_H: f32 = 58.0;
-/// Settings column width cap, physical (Compose's 720dp column at native scale)
-/// and floor (was 260pt zoomed).
-pub(crate) const SETTINGS_COL_MAX_W: f32 = 720.0;
-pub(crate) const SETTINGS_COL_MIN_W: f32 = 221.0;
+pub(crate) const SETTINGS_ROW_MIN_H: f32 = 48.0;
+/// The list of pages beside a Settings page, and the widest a page's cards get.
+pub(crate) const SETTINGS_LIST_W: f32 = 196.0;
+pub(crate) const SETTINGS_PAGE_MAX_W: f32 = 620.0;
 /// Source-sheet chips/rows (was 44pt tall on TV zoomed) and their close circle.
 pub(crate) const SHEET_CHIP_H: f32 = 37.0;
 /// Season-download start button (was 48pt tall, 20pt padding, on TV zoomed).
@@ -431,12 +428,6 @@ pub(crate) fn title_hero_height(w: f32, h: f32) -> f32 {
     (h * TITLE_HERO_FRAC).clamp(TITLE_HERO_MIN_H, (w * TITLE_HERO_W_FRAC).max(TITLE_HERO_MIN_H))
 }
 
-/// Settings column width for a native window width between its insets
-/// (Compose's 720dp column target at native scale).
-pub(crate) fn settings_column(w: f32, pad: f32, right: f32) -> f32 {
-    (w - pad - right).clamp(SETTINGS_COL_MIN_W, SETTINGS_COL_MAX_W)
-}
-
 /// The experimental debug TV zoom (`JASKTV_TV_ZOOM` env, forwarded from the
 /// `debug.jasktv.tvzoom` Android property): only an explicit numeric value in
 /// 0.75..=1.0 is honoured; unset, malformed or out-of-range reads native (1.0).
@@ -471,7 +462,7 @@ mod tests {
     #[test]
     fn type_tokens_stay_readable_at_native_density() {
         // Smallest text is the 9.5pt badge/caption floor: 19 physical px.
-        for size in [BADGE, SMALL_CAPTION, CARD_FACTS, VIEW_ALL_LABEL, SETTINGS_SECTION] {
+        for size in [BADGE, SMALL_CAPTION, CARD_FACTS, VIEW_ALL_LABEL] {
             assert!(size >= 9.0, "token {size}pt below the readability floor");
             assert!(size * PHYS_PER_PT >= 18.0);
         }
@@ -522,7 +513,6 @@ mod tests {
         assert!((hero_height(DESIGN_W, DESIGN_H) - 298.5).abs() < 0.5);
         assert_eq!(title_hero_height(DESIGN_W, DESIGN_H), TITLE_HERO_MIN_H);
         // Settings column reaches Compose's 720dp target inside the TV frame.
-        assert_eq!(settings_column(DESIGN_W, PAGE_INSET + PAGE_CONTENT_INSET, PAGE_RIGHT), 720.0);
     }
 
     #[test]

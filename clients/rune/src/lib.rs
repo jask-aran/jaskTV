@@ -894,7 +894,7 @@ pub struct State {
     /// The sign-in page was opened on purpose (welcome / Settings); signing in is optional, never a gate.
     pub show_sign_in: bool,
     /// A /pair link opened with the app (Android App Link / incoming URL) waiting for the account
-    /// status before it becomes the Settings → Account approval screen.
+    /// status before it becomes the question on Settings → Account & devices.
     pending_open_url: Option<String>,
     /// The playlists core holds, for Settings (once asked).
     pub playlists: Option<Vec<model::PlaylistRow>>,
@@ -946,6 +946,17 @@ pub struct State {
     pub jellyfin_busy: bool,
     jellyfin_check_at: f64,
     pub account_note: Option<String>,
+    /// The Settings page that's open: None is a phone's list, and the first page where the list is beside it.
+    pub(crate) settings_page: Option<ui::settings::Page>,
+    /// The form or question open on a Settings page, one at a time.
+    pub(crate) settings_form: Option<&'static str>,
+    /// The device or playlist whose removal is being asked about.
+    pub(crate) settings_remove: Option<String>,
+    /// A remote is in the list of pages, so moving along it turns them.
+    pub(crate) settings_in_list: bool,
+    /// `/account/devices`: the account's address and the devices signed in to it.
+    pub(crate) account_devices: Option<serde_json::Value>,
+    account_devices_asked: u64,
     /// The enrolled settings as core last held them (applied at load): a local change enrols only
     /// what differs from this, so untouched keys never overwrite a newer account value.
     pub enrolled_cache: Option<serde_json::Map<String, serde_json::Value>>,
@@ -3015,12 +3026,13 @@ impl State {
     }
 
     /// Opens the pair link from an incoming URL (Android App Link or custom link): once the
-    /// account status is known this lands on Settings → Account with the code filled and checked,
+    /// account status is known this lands on Settings → Account & devices with the code filled and checked,
     /// the same screen as the in-app "Scan TV QR code" flow. Ignored for any foreign link.
     pub fn accept_open_url(&mut self, url: &str, tx: &mut Tx) {
         let trimmed = url.trim();
         if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) { return; }
-        if !trimmed.contains("/pair") || !trimmed.contains("c=") { return; }
+        // A code to approve, or one a signed-in device is showing for this one to use.
+        if !trimmed.contains("/pair") || !(trimmed.contains("c=") || trimmed.contains("#invite=")) { return; }
         self.pending_open_url = Some(trimmed.to_string());
         if self.account.is_some() {
             self.consume_pending_open_url(tx);
@@ -3037,9 +3049,83 @@ impl State {
         self.stop_qr_scan();
         self.qr_for_server = false;
         self.approve_pending = None;
-        self.select(Dest::Settings, tx);
+        self.open_settings(ui::settings::Page::Account, tx);
         self.route_qr_text(url);
         self.handle.wake();
+    }
+
+    /// Opens Settings at one of its pages.
+    pub(crate) fn open_settings(&mut self, page: ui::settings::Page, tx: &mut Tx) {
+        self.select(Dest::Settings, tx);
+        self.show_settings_page(Some(page), tx);
+    }
+
+    /// Turns to a page of Settings; None is a phone's list of them.
+    pub(crate) fn show_settings_page(&mut self, page: Option<ui::settings::Page>, tx: &mut Tx) {
+        self.stir(tx);
+        if tx.text_focused() { tx.blur(); }
+        let left = std::mem::replace(&mut self.settings_page, page);
+        self.settings_form = None;
+        self.settings_remove = None;
+        // What was said about the page being left. A note that comes with the page being opened is set after this.
+        self.account_note = None;
+        if page == Some(ui::settings::Page::Account) { self.load_account_devices(); self.account_at = -10.0; }
+        self.page_scroll[self.scroll_slot()] = 0.0;
+        tx.scroll_to_y("page", 0.0);
+        // On a phone the page and the list replace each other, so a keyboard's place goes with them.
+        if !ui::settings::beside() && tx.focus_visible() {
+            match (page, left) {
+                (Some(_), _) => tx.focus_when_shown("settings-back", true),
+                (None, Some(p)) => tx.focus_when_shown(p.key(), true),
+                _ => {}
+            }
+        }
+    }
+
+    /// Back within Settings: closes the open form, then goes to the list. False when there's nowhere to go back to.
+    fn settings_back(&mut self, tx: &mut Tx) -> bool {
+        if self.settings_form.take().is_some() | self.settings_remove.take().is_some() { return true; }
+        if std::mem::take(&mut self.adding_playlist) { return true; }
+        if !ui::settings::beside() {
+            if self.settings_page.is_none() { return false; }
+            self.show_settings_page(None, tx);
+            return true;
+        }
+        let key = self.settings_page.unwrap_or(ui::settings::Page::Account).key();
+        // From the page to its line in the list, on a remote; from the list, out.
+        if !ui::tv_layout() || tx.focused().is_none_or(|k| k.starts_with("settings-to-") || ui::is_tv_nav_focus(Some(k))) { return false; }
+        tx.focus(key, true);
+        true
+    }
+
+    pub(crate) fn load_account_devices(&mut self) {
+        self.account_devices_asked += 1;
+        let asked = self.account_devices_asked;
+        net::get(&self.handle, "/account/devices", move |s: &mut State, r: Result<serde_json::Value, String>, _| {
+            if s.account_devices_asked != asked { return; }
+            // A server from before this answers with an error: the page does without the list.
+            match r { Ok(v) if v["devices"].is_array() => s.account_devices = Some(v), Ok(_) => s.account_devices = None, Err(_) => {} }
+        });
+    }
+
+    /// Signs another device out of the account.
+    pub(crate) fn remove_account_device(&mut self, id: String) {
+        self.settings_remove = None;
+        net::post_then(&self.handle, "/account/device-remove", serde_json::json!({ "id": id }).to_string(), |s: &mut State, r, _| {
+            s.account_note = match r {
+                Ok(v) if v["ok"] == true => None,
+                Ok(v) => Some(v["error"].as_str().unwrap_or("Couldn’t sign that device out").to_string()),
+                Err(e) => Some(format!("Couldn’t sign that device out ({e})")),
+            };
+            s.load_account_devices();
+        });
+    }
+
+    /// Signed out: uses the code a signed-in device is showing, as scanning it does.
+    pub(crate) fn claim_typed(&mut self) {
+        let code: String = self.approve_code_edit.text.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_uppercase();
+        if code.len() != 8 { self.account_note = Some("That code isn’t 8 characters. Check the other device and try again.".into()); return; }
+        self.join_scan_claim(String::new(), code);
     }
 
     pub fn open_sign_in(&mut self) {
@@ -3064,6 +3150,8 @@ impl State {
             s.account_epoch = s.account_epoch.wrapping_add(1);
             invalidate_home_scope(&mut s.home_in_flight, &mut s.homes, &mut s.stale_homes);
             s.account = None;
+            s.account_devices = None;
+            s.account_devices_asked += 1;
             s.account_sync_until = 0.0;
             s.approve_pending = None;
             s.join_showing = None;
@@ -3143,6 +3231,7 @@ impl State {
                         s.load_owned(); s.load_library(); s.load_home(0, tx.clock()); s.load_home(1, tx.clock());
                     } else if connected {
                         s.jellyfin_password = TextEdit::new("").secure();
+                        if matches!(action, "password" | "quick-check") { s.settings_form = None; }
                         s.jellyfin_note = Some(catalog_error.unwrap_or_else(|| "Jellyfin connected.".into()));
                         s.load_owned(); s.load_library(); s.load_home(0, tx.clock()); s.load_home(1, tx.clock());
                     }
@@ -3215,7 +3304,7 @@ impl State {
         let note_name = name.clone();
         net::post_then(&self.handle, &format!("{url}/pair-begin"), "{}".into(), move |s, r, _| {
             match r {
-                Ok(_) => s.account_note = Some(format!("{note_name} is showing a pairing code — enter it below within 5 minutes.")),
+                Ok(_) => s.account_note = Some(format!("{note_name} is showing a pairing code. Enter it below within 5 minutes.")),
                 Err(e) => s.account_note = Some(format!("Couldn't reach {note_name} to start pairing ({e})")),
             }
         });
@@ -3363,6 +3452,7 @@ impl State {
                     net::post_then(&s.handle, "/api/pair-mesh", mbody, move |s, _, tx| {
                         s.set_manual_server_at(base.clone(), token, tx.clock());
                         s.pair_code_edit = TextEdit::new("");
+                        s.settings_form = None;
                         s.account_note = Some(format!("Paired with {}.", v["name"].as_str().unwrap_or("your server")));
                     });
                 }
@@ -3382,7 +3472,7 @@ impl State {
                     s.join_showing = Some((code, qr, s.clock + 600.0));
                     s.join_poll_at = 0.0;
                     s.approve_pending = None;
-                    s.account_note = Some("Show this QR to the other device (or read it the code).".into());
+                    s.account_note = None;
                 }
                 Ok(v) => s.account_note = Some(v["error"].as_str().unwrap_or("couldn't start an invitation").to_string()),
                 Err(e) => s.account_note = Some(format!("Couldn't show a sign-in QR ({e})")),
@@ -3407,7 +3497,7 @@ impl State {
             match r {
                 Ok(v) if v["error"].as_str().is_none() => {
                     let fp = s.account.as_ref().and_then(|a| a.pairing.as_ref().map(|p| p.fingerprint.clone())).unwrap_or_default();
-                    s.qr_note(format!("Claimed — waiting for the other device to approve… fingerprint {fp}"));
+                    s.qr_note(format!("Now let this device in on the other one. It should show {fp}."));
                 }
                 Ok(v) => s.qr_note(v["error"].as_str().unwrap_or("that invitation has expired or is already in use").to_string()),
                 Err(e) => s.qr_note(format!("Couldn't claim that invitation ({e})")),
@@ -3423,7 +3513,7 @@ impl State {
         }
         let code: String = self.approve_code_edit.text.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_uppercase();
         if code.len() != 8 {
-            self.account_note = Some("That code isn't 8 characters — check the TV and try again.".into());
+            self.account_note = Some("That code isn’t 8 characters. Check the other device and try again.".into());
             return;
         }
         let body = serde_json::json!({ "code": code }).to_string();
@@ -3460,7 +3550,8 @@ impl State {
                     s.approve_pending = None;
                     s.join_showing = None;
                     s.approve_code_edit = TextEdit::new("");
-                    s.account_note = Some(format!("{name} is signed in — check it shows you signed in."));
+                    s.account_note = Some(format!("{name} is signed in."));
+                    s.load_account_devices();
                 }
                 Ok(v) => s.account_note = Some(v["error"].as_str().unwrap_or("that code has expired or doesn't exist").to_string()),
                 Err(e) => s.account_note = Some(format!("Couldn't approve it ({e})")),
@@ -3487,7 +3578,7 @@ impl State {
             self.qr_camera_since = 0.0;
             self.qr_camera_try = 0.0;
             self.qr_preview = None;
-            self.qr_note("Point the camera at the TV's QR code…".into());
+            self.qr_note("Point the camera at the other device’s code…".into());
         }
         #[cfg(not(target_os = "android"))]
         {
@@ -3571,7 +3662,8 @@ impl State {
                     s.prefs.tmdb_key = key.clone();
                     s.save_prefs_checked();
                     s.tmdb_key_edit = TextEdit::new("").secure();
-                    s.account_note = Some("TMDB key saved.".into());
+                    s.settings_form = None;
+                    s.account_note = Some(if key.is_empty() { "TMDB key removed." } else { "TMDB key saved." }.into());
                     s.load_settings_keys();
                     s.load_home(0, tx.clock()); s.load_home(1, tx.clock());
                 }
@@ -3590,7 +3682,8 @@ impl State {
                     s.prefs.omdb_key = key.clone();
                     s.save_prefs_checked();
                     s.omdb_key_edit = TextEdit::new("").secure();
-                    s.account_note = Some("OMDB key saved.".into());
+                    s.settings_form = None;
+                    s.account_note = Some(if key.is_empty() { "OMDb key removed." } else { "OMDb key saved." }.into());
                     s.load_settings_keys();
                 }
                 Err(e) => s.account_note = Some(format!("Couldn't save the key ({e})")),
@@ -3620,6 +3713,8 @@ impl State {
         self.cached_preload_gen = self.cached_preload_gen.wrapping_add(1);
         self.account_epoch = self.account_epoch.wrapping_add(1);
         self.account = None;
+        self.account_devices = None;
+        self.account_devices_asked += 1;
         self.account_sync_until = 0.0;
         self.account_at = -10.0;
         self.server = ServerState::Checking;
@@ -3715,6 +3810,7 @@ impl State {
             // code as expired, just as the manual tap would.
             let auto_approve = auto_approve_staged(was_in_account, s.in_account(), &s.approve_code_edit.text, s.approve_pending.is_some());
             if auto_approve { s.approve_pair_check(); }
+            if s.dest == Dest::Settings && s.in_account() && !was_in_account { s.approve_code_edit = TextEdit::new(""); s.account_note = None; s.load_account_devices(); }
             if s.signed_in() && (joined || s.server_due == 0.0) { s.check_servers(); }
             if s.pending_open_url.is_some() { s.consume_pending_open_url(tx); }
         });
@@ -4469,7 +4565,11 @@ impl State {
             if let Some(i) = d.home() { self.load_home(i, tx.clock()); }
             if d == Dest::Library { self.load_library(); self.load_owned(); }
             if d == Dest::Home { self.load_library(); }
-            if d == Dest::Settings { self.load_playlists(); self.load_settings_keys(); self.load_server_health(); self.load_discovered(); self.load_jellyfin(); }
+            if d == Dest::Settings {
+                self.settings_page = None; self.settings_form = None; self.settings_remove = None;
+                self.page_scroll[self.scroll_slot()] = 0.0;
+                if self.in_account() { self.load_account_devices(); }
+                self.load_playlists(); self.load_settings_keys(); self.load_server_health(); self.load_discovered(); self.load_jellyfin(); }
         }
         // The selected top tab / sidebar row is the destination's stable focus. A nav press keeps
         // its own focus (the element stays mounted); a programmatic route change or leaving a text
@@ -7291,7 +7391,8 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let stale = s.stale_library || s.dest.home().is_some_and(|i| s.stale_homes[i]);
     // Keep the pairing code fresh while the sign-in page is open: the core mints a new code
     // when one expires, and this poll brings it to the page within a few seconds.
-    let pairing_wait = s.show_sign_in && !s.in_account();
+    let on_account = s.dest == Dest::Settings && s.open.is_empty() && s.settings_page.is_none_or(|p| p == ui::settings::Page::Account) && (s.settings_page.is_some() || ui::settings::beside());
+    let pairing_wait = (s.show_sign_in || on_account) && !s.in_account();
     let waiting = syncing || stale || s.account.is_none() || pairing_wait || (s.dest.home().is_some_and(|i| s.scope[i] == 1 && s.server_media_pending(i)))
         || (!no_playlists_no_account && s.dest.home().is_some_and(|i| s.homes[i].as_ref().is_none_or(|h| !h.catalogue_ready && h.all.is_empty() && h.shelves.is_empty())));
     let every = if waiting { if now < 10.0 { 0.5 } else { 3.0 } } else { 30.0 };
@@ -7457,7 +7558,7 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         if now > deadline {
             s.join_showing = None;
             s.approve_pending = None;
-            s.account_note = Some("That sign-in QR expired — show a new one.".into());
+            s.account_note = Some("That code ran out. Show a new one.".into());
             changed = true;
         } else if now - s.join_poll_at >= 3.0 {
             s.join_poll_at = now;
@@ -7492,7 +7593,7 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 if s.qr_camera_since <= 0.0 { s.qr_camera_since = now; }
                 if now - s.qr_camera_since > 10.0 {
                     s.stop_qr_scan();
-                    s.qr_note("Camera couldn't start on this phone — type the TV's code instead.".into());
+                    s.qr_note("The camera couldn’t start. Type the code instead.".into());
                     changed = true;
                 } else if s.qr_camera_try <= 0.0 || now - s.qr_camera_try >= 2.0 {
                     s.qr_camera_try = now;
@@ -8442,6 +8543,7 @@ fn on_key_inner(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Escape if !s.open.is_empty() => { s.back(tx); true }
         Key::Escape if !s.query.text.is_empty() => { s.query = TextEdit::new(""); true }
         Key::Escape if s.personal_collection.is_some() => { s.back(tx); true }
+        Key::Escape if s.dest == Dest::Settings && !tx.key_repeat() && s.settings_back(tx) => true,
         _ => { tx.wake_after(std::time::Duration::from_millis(150)); false }
     }
 }
@@ -8808,7 +8910,7 @@ fn first_state(handle: AppHandle<State>, prefs: prefs::Prefs, prefs_note: Option
         server_addr_edit: TextEdit::new(""), server_secret_edit: TextEdit::new("").secure(),
         jellyfin_address: TextEdit::new(""), jellyfin_user: TextEdit::new(""), jellyfin_password: TextEdit::new("").secure(),
         jellyfin_status: None, jellyfin_found: Vec::new(), jellyfin_note: None, jellyfin_busy: false, jellyfin_check_at: 0.0,
-        account_note: None, enrolled_cache: None, enrolled_dirty: BTreeSet::new(), enrolled_request: 0, enrolled_scope: 0, enrolled_inflight: false, enrolled_seed: true, prefs_note,
+        account_note: None, settings_page: None, settings_form: None, settings_remove: None, settings_in_list: false, account_devices: None, account_devices_asked: 0, enrolled_cache: None, enrolled_dirty: BTreeSet::new(), enrolled_request: 0, enrolled_scope: 0, enrolled_inflight: false, enrolled_seed: true, prefs_note,
         searched: String::new(),
         search_due: None,
         search_generation: 0,

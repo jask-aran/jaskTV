@@ -153,6 +153,9 @@ impl AccountClient {
 
     pub fn me(&self, token: &str) -> Result<serde_json::Value, AccountError> { self.call("GET", "/v1/me", Some(token), None) }
 
+    /// Signs another device out and takes it off the account.
+    pub fn remove_device(&self, token: &str, id: &str) -> Result<serde_json::Value, AccountError> { self.call("DELETE", &format!("/v1/devices/{id}"), Some(token), None) }
+
     pub fn pull(&self, token: &str, since: i64) -> Result<PullResult, AccountError> {
         self.call("GET", &format!("/v1/sync?since={since}"), Some(token), None)
     }

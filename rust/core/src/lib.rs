@@ -1323,6 +1323,32 @@ impl Core {
                     Err(e) => json_response(json!({"error":e})),
                 }
             }
+            // Who the account is and the devices signed in to it, for the app's Settings.
+            (["account", "devices"], _)
+                if authorised && *request.method() == tiny_http::Method::Get =>
+            {
+                json_response(
+                    self.link
+                        .account_devices()
+                        .unwrap_or_else(|e| json!({ "error": e })),
+                )
+            }
+            // Signing one of them out: {id}.
+            (["account", "device-remove"], _)
+                if authorised && *request.method() == tiny_http::Method::Post =>
+            {
+                let mut body = String::new();
+                let _ = std::io::Read::read_to_string(
+                    &mut std::io::Read::take(request.as_reader(), 16 * 1024),
+                    &mut body,
+                );
+                let v: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                json_response(
+                    self.link
+                        .remove_account_device(v["id"].as_str().unwrap_or(""))
+                        .unwrap_or_else(|e| json!({ "error": e })),
+                )
+            }
             // Approving another device's sign-in code from a signed-in app (the phone approver): {code}.
             (["account", "pair-info"], _)
                 if authorised && *request.method() == tiny_http::Method::Post =>
@@ -2539,7 +2565,7 @@ impl Core {
                     .min_dimensions(240, 240).dark_color(qrcode::render::svg::Color("#111"))
                     .light_color(qrcode::render::svg::Color("#fff")).build()).unwrap_or_default();
                 format!("<h2>Sign this server in to your account</h2>\
-                    <p>On your phone: jaskTV → Settings → Account → <b>Sign in a TV</b>, then scan this code.</p>\
+                    <p>On a device that’s signed in: jaskTV → Settings → <b>Account &amp; devices</b>, then scan this code.</p>\
                     <div class=qr>{qr}</div>\
                     <p>Or enter <b class=code>{} {}</b>. Your phone should show <b>{}</b>.</p>\
                     <p class=dim>The code changes every few minutes; this page shows the current one when reloaded.</p>",

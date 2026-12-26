@@ -1,0 +1,516 @@
+//! Settings: a short list of pages, each about one thing. A TV and a desktop keep the list beside the page; a phone
+//! opens a page from the list and goes back to it. Letting a device in, and being let in, are both on Account & devices.
+use super::*;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Page { Account, Sources, Playback, Look, Server, Parental, About }
+
+impl Page {
+    pub(crate) const ALL: [Page; 7] = [Page::Account, Page::Sources, Page::Playback, Page::Look, Page::Server, Page::Parental, Page::About];
+
+    fn name(self) -> &'static str {
+        match self {
+            Page::Account => "Account & devices",
+            Page::Sources => "Playlists & services",
+            Page::Playback => "Playback",
+            Page::Look => "Appearance",
+            Page::Server => "Home server",
+            Page::Parental => "Parental controls",
+            Page::About => "About",
+        }
+    }
+
+    fn icon(self) -> &'static rune::Icon {
+        match self {
+            Page::Account => &PERSON,
+            Page::Sources => &icons::LAYERS,
+            Page::Playback => &icons::PLAY,
+            Page::Look => &icons::CONTRAST,
+            Page::Server => &icons::SERVER,
+            Page::Parental => &icons::LOCK,
+            Page::About => &icons::INFO,
+        }
+    }
+
+    /// Its key in the list, where Back on a TV returns.
+    pub(crate) fn key(self) -> String { format!("settings-to-{}", Page::ALL.iter().position(|p| *p == self).unwrap_or(0)) }
+}
+
+static BESIDE: AtomicBool = AtomicBool::new(true);
+/// Whether the list stands beside the open page, as last laid out.
+pub(crate) fn beside() -> bool { BESIDE.load(Ordering::Relaxed) }
+/// Decides it for this layout: `w` is the window's width.
+pub(crate) fn lay_out(w: f32) { BESIDE.store(!compact() && w - page_start() >= 620.0, Ordering::Relaxed); }
+
+fn list_w() -> f32 { if on_tv() { tv_metrics::SETTINGS_LIST_W } else { 220.0 } }
+/// Left of the list, and between it and the page.
+fn list_x() -> f32 { page_start() + if on_tv() { content_inset() } else { 28.0 } }
+fn between() -> f32 { if on_tv() { 24.0 } else { 32.0 } }
+
+/// The page showing: the first one until another is chosen.
+fn shown(s: &State) -> Page { s.settings_page.unwrap_or(Page::Account) }
+
+/// The list beside the page.
+pub(super) fn list(s: &State, header: f32, under_header: bool) -> El {
+    let (open, tv) = (shown(s), on_tv());
+    let mut list = col().key("settings-list").w(list_w()).gap(2.0).directional_focus()
+        .chain_on_focus_within_change(|s: &mut State, within, tx: &mut Tx| { if !within { s.settings_in_list = false; } tx.live_only(); });
+    for p in Page::ALL {
+        let on = p == open;
+        let mut line = row().key(p.key()).w_full().h(if tv { 38.0 } else { 36.0 }).radius(11.0).px(if tv { 11.0 } else { 10.0 }).gap(10.0).items_center().cursor(Cursor::Pointer)
+            .fill(white(if on { 0.16 } else { 0.0 })).hover_fill(white(if on { 0.16 } else { 0.08 }))
+            .tv().on_press(move |s: &mut State, tx: &mut Tx| s.show_settings_page(Some(p), tx))
+            .child(icon(p.icon(), if tv { 17.0 } else { 19.0 }).color(if on { Color::WHITE } else { c(0xB0B0B0) }))
+            .child(label(p.name(), if tv { tv_metrics::CONTROL_LABEL } else { 14.0 }, if on { 600.0 } else { 500.0 }, if on { Color::WHITE } else { c(0xC8C8C8) }).truncate().grow(1.0).shrink());
+        // A remote turns the pages by moving along the list; Right goes in. Coming back, the arrow lands on whichever
+        // line is nearest, so it's put on the page that's open instead of turning to another.
+        if tv {
+            line = line.chain_on_focus_change(move |s: &mut State, on, tx: &mut Tx| {
+                if !on { return tx.live_only(); }
+                let came_in = !std::mem::replace(&mut s.settings_in_list, true);
+                if shown(s) == p { tx.live_only() } else if came_in { tx.focus(shown(s).key(), true) } else { s.show_settings_page(Some(p), tx) }
+            });
+        }
+        if on { line = line.autofocus(); }
+        if p == Page::Account && s.approve_pending.is_some() { line = line.child(el().size(8.0, 8.0).radius(4.0).fill(c(0x7BD88F))); }
+        list = list.child(line);
+    }
+    col().h_full().w(list_x() + list_w() + between()).pl(list_x()).pt(if under_header { header } else { 0.0 } + page_header() + 16.0).child(list)
+}
+
+pub(super) fn page(s: &State, w: f32) -> El {
+    if beside() {
+        let avail = w - list_x() - list_w() - between() - if on_tv() { right_pad() } else { 32.0 };
+        let width = avail.clamp(240.0, if on_tv() { tv_metrics::SETTINGS_PAGE_MAX_W } else { 680.0 });
+        return col().key(format!("settings-{:?}", shown(s))).pt(page_header() + 16.0).pb(48.0).gap(if on_tv() { 14.0 } else { 20.0 }).w(width).children(cards(s, shown(s), width));
+    }
+    // A phone, or a narrow window.
+    let (pad, width) = if compact() { (16.0, w - 32.0) } else { (page_start() + 16.0, (w - page_start() - 32.0).max(240.0)) };
+    let body = col().key("settings").pl(pad).pt(page_header() + 12.0).pb(48.0).gap(18.0).w(pad + width);
+    match s.settings_page {
+        Some(p) => body.child(row().w_full().gap(12.0).items_center()
+                .child(glass_circle_in_page(&icons::BACK, "Settings", 40.0).key("settings-back").on_press(|s: &mut State, tx: &mut Tx| s.show_settings_page(None, tx)))
+                .child(label(p.name(), 22.0, 700.0, c(INK)).truncate().shrink()))
+            .children(cards(s, p, width)),
+        None => {
+            let rows = Page::ALL.into_iter().map(|p| {
+                let mut words = col().grow(1.0).shrink().min_w(0.0).gap(1.0).child(label(p.name(), 15.0, 600.0, c(INK)).truncate());
+                if let Some(now) = now_line(s, p) { words = words.child(label(now, 12.0, 400.0, white(0.55)).truncate()); }
+                row().key(p.key()).w_full().h(58.0).px(16.0).gap(14.0).items_center().cursor(Cursor::Pointer).hover_fill(white(0.06)).tv()
+                    .on_press(move |s: &mut State, tx: &mut Tx| s.show_settings_page(Some(p), tx))
+                    .child(icon(p.icon(), 21.0).color(c(0xC8C8C8))).child(words)
+                    .child(icon(&icons::CHEVRON_RIGHT, 16.0).color(white(0.4)))
+            }).collect();
+            body.child(dest_heading(&icons::GEAR, "Settings")).child(card(rows))
+        }
+    }
+}
+
+/// How a page stands, under its name in a phone's list.
+fn now_line(s: &State, p: Page) -> Option<String> {
+    Some(match p {
+        Page::Account => if s.in_account() { email(s).unwrap_or("Signed in").to_string() } else { "Not signed in".into() },
+        Page::Sources => match s.playlists.as_ref()?.len() { 0 => "No playlists yet".into(), 1 => "1 playlist".into(), n => format!("{n} playlists") },
+        Page::Playback => format!("Subtitles {}", ["off", "in English", "when it isn’t in English"][s.prefs.subtitles.min(2) as usize]),
+        Page::Look => return None,
+        Page::Server => server_labels(&s.server).0.to_string(),
+        Page::Parental => (if s.prefs.pin.is_empty() { "No PIN" } else { "PIN set" }).to_string(),
+        Page::About => concat!("Version ", env!("CARGO_PKG_VERSION")).into(),
+    })
+}
+
+fn cards(s: &State, p: Page, w: f32) -> Vec<El> {
+    let mut out = Vec::new();
+    if let Some(note) = &s.prefs_note { out.push(label(note.clone(), 13.0, 500.0, c(0xFF9A8A)).wrap()); }
+    if let Some(note) = s.account_note.as_ref().filter(|_| matches!(p, Page::Account | Page::Sources | Page::Server)) {
+        out.push(row().key("settings-note").w_full().radius(12.0).px(14.0).py(10.0).gap(10.0).items_center().fill(white(0.08))
+            .child(icon(&icons::INFO, 17.0).color(white(0.7))).child(label(note.clone(), 13.0, 500.0, c(INK)).wrap().grow(1.0).shrink()));
+    }
+    out.extend(match p {
+        Page::Account => account(s, w),
+        Page::Sources => sources(s),
+        Page::Playback => playback(s),
+        Page::Look => look(s),
+        Page::Server => server(s),
+        Page::Parental => vec![card(parental_rows(s))],
+        Page::About => about(s),
+    });
+    out
+}
+
+// ---- parts -------------------------------------------------------------------------------------------------------
+
+/// A card without a name over it, for a page whose own name says it.
+fn card(rows: Vec<El>) -> El {
+    let n = rows.len();
+    let mut card = glass_flat(col().w_full().radius(if on_tv() { 15.0 } else { 18.0 }), 0.55);
+    for (i, r) in rows.into_iter().enumerate() {
+        card = card.child(r);
+        if i + 1 < n { card = card.child(el().mx(if on_tv() { 14.0 } else { 16.0 }).h(1.0).fill(white(0.07))); }
+    }
+    card
+}
+
+fn inset(e: El) -> El { el().w_full().px(if on_tv() { 14.0 } else { 16.0 }).py(if on_tv() { 8.0 } else { 10.0 }).child(e) }
+fn small(t: impl Into<String>) -> El { label(t, if on_tv() { tv_metrics::SETTINGS_SUB } else { 12.5 }, 400.0, white(0.6)).wrap() }
+/// A field with its button beside it.
+fn entry(field: El, go: El) -> El { inset(row().w_full().gap(10.0).items_center().child(field).child(go)) }
+
+/// Opens a form under its row, and closes it again. One is open at a time.
+fn opener(form: &'static str, s: &State, name: &str) -> El {
+    let open = s.settings_form == Some(form);
+    button(format!("open-{form}"), if open { "Cancel" } else { name }, move |s, _| s.settings_form = if s.settings_form == Some(form) { None } else { Some(form) })
+}
+
+// ---- Account & devices -------------------------------------------------------------------------------------------
+
+fn email(s: &State) -> Option<&str> { s.account_devices.as_ref()?["email"].as_str() }
+
+fn account(s: &State, w: f32) -> Vec<El> {
+    if s.account.is_none() { return vec![card(vec![inset(small("Checking your account…"))])]; }
+    if !s.in_account() { return vec![signed_out(), be_let_in(s, w)]; }
+    let mut out = vec![card(vec![if s.settings_form == Some("sign-out") {
+        setting("Sign out of this device?", Some("What came from your account leaves this device. It stays on your others."), row().gap(8.0)
+            .child(button("sign-out-no", "Cancel", |s, _| s.settings_form = None))
+            .child(main_button("sign-out", "Sign out", |s, _| { s.settings_form = None; s.sign_out(); })))
+    } else {
+        setting(email(s).unwrap_or("Signed in"), Some("Playlists, settings and watch history are the same on all your devices"),
+            button("open-sign-out", "Sign out", |s, _| s.settings_form = Some("sign-out")))
+    }])];
+    out.push(let_in(s, w));
+    if let Some(d) = devices(s) { out.push(d); }
+    #[cfg(engine)]
+    if on_tv() {
+        out.push(card(vec![setting("Play on another device", Some("Or use this one as its remote"), button("open-devices", "Choose", |s, _| crate::devices::show(s, None)))]));
+    }
+    out
+}
+
+fn signed_out() -> El {
+    let go = if on_tv() { el() } else { main_button("open-sign-in", "Sign in", |s, _| s.open_sign_in()) };
+    card(vec![setting("Not signed in", Some("Sign in to have your playlists, settings and watch history on every device. Everything here works without it."), go)])
+}
+
+/// A code to scan and to type, with what to do beside it, or under it where it's narrow.
+fn code_and_steps(qr: &[String], code: &str, title: &str, steps: &str, extra: Option<El>, w: f32) -> El {
+    let narrow = w < 430.0;
+    let mut words = col().gap(8.0).child(label(title, if on_tv() { tv_metrics::SETTINGS_TITLE } else { 14.0 }, 600.0, c(INK)).wrap())
+        .child(small(steps)).child(label(pair_code_text(code), if on_tv() { 23.0 } else { 26.0 }, 700.0, Color::WHITE));
+    if let Some(e) = extra { words = words.child(e); }
+    let block = if qr.is_empty() { el() } else { qr_block_sized(qr, if on_tv() { 120.0 } else { 140.0 }) };
+    inset(if narrow { col().w_full().gap(14.0).child(words.w_full()).child(row().w_full().justify_center().child(block)) }
+        else { row().w_full().gap(20.0).items_center().child(block).child(words.grow(1.0).shrink().min_w(0.0)) })
+}
+
+/// Signed out: this device's own code, for one that's signed in to scan or type; or that one's code, typed here.
+fn be_let_in(s: &State, w: f32) -> El {
+    let a = s.account.as_ref();
+    let mut rows = vec![match a.and_then(|a| a.pairing.as_ref()) {
+        Some(p) => {
+            let check = (!p.fingerprint.trim().is_empty()).then(|| small(format!("It should also show {}", p.fingerprint.trim())));
+            code_and_steps(&p.qr, &p.code, "Give this code to the other device", "There, open Settings, then Account & devices, and scan or type it.", check, w)
+        }
+        None => inset(small(a.map(|a| a.account_message.trim()).filter(|m| !m.is_empty()).unwrap_or("Getting a code…").to_string())),
+    }];
+    if cfg!(target_os = "android") && !on_tv() {
+        rows.push(setting("Or scan the other device’s code", None, button("claim-scan", "Scan", |s, _| s.start_qr_scan(false))));
+    }
+    rows.push(entry(text_field(&s.approve_code_edit, "approve-code", "Or type the other device’s code", |s| &mut s.approve_code_edit), button("claim-code", "Continue", |s, _| s.claim_typed())));
+    section("Use a device that’s signed in", rows)
+}
+
+/// Signed in: letting another device in, with its code or by giving it one.
+fn let_in(s: &State, w: f32) -> El {
+    let rows = if let Some((code, name, check)) = &s.approve_pending {
+        let mut words = col().w_full().gap(6.0)
+            .child(label(format!("Let {} into your account?", if name.is_empty() { "this device" } else { name }), if on_tv() { 15.0 } else { 17.0 }, 700.0, Color::WHITE).wrap())
+            .child(small("Only if it’s yours, and it’s showing this same code. It will get your playlists and everything else in your account."))
+            .child(label(pair_code_text(code), if on_tv() { 23.0 } else { 26.0 }, 700.0, Color::WHITE));
+        if !check.trim().is_empty() { words = words.child(small(format!("and {}", check.trim()))); }
+        vec![inset(words.child(row().gap(10.0).pt(4.0)
+            // Focus rests on the answer that lets nobody in.
+            .child(button("approve-cancel", "Don’t let it in", |s, _| { s.cancel_join(); s.approve_pending = None; s.approve_code_edit = rune::TextEdit::new(""); s.account_note = None; }).autofocus())
+            .child(main_button("approve-confirm", "Let it in", |s, _| s.approve_pair_confirm()))))]
+    } else if let Some((code, qr, _)) = &s.join_showing {
+        vec![code_and_steps(qr, code, "Scan or type this on the other device", "There, open Settings, then Account & devices. You’ll be asked here before it’s let in.",
+            Some(row().child(button("join-cancel", "Cancel", |s, _| { s.cancel_join(); s.account_note = None; }))), w)]
+    } else {
+        let mut rows = Vec::new();
+        if cfg!(target_os = "android") && !on_tv() {
+            rows.push(setting("Scan the code it’s showing", None, main_button("approve-scan", "Scan", |s, _| s.start_qr_scan(false))));
+        }
+        rows.push(entry(text_field(&s.approve_code_edit, "approve-code", "Type the code it’s showing", |s| &mut s.approve_code_edit), button("approve-check", "Continue", |s, _| s.approve_pair_check())));
+        rows.push(setting("Or show a code here", Some("For the other device to scan or type"), button("join-show", "Show code", |s, _| s.show_join_qr())));
+        rows
+    };
+    section("Sign in another device", rows)
+}
+
+/// The devices in the account, this one first. None while they aren't known, as with a server from before it told.
+fn devices(s: &State) -> Option<El> {
+    let list = s.account_devices.as_ref()?["devices"].as_array().filter(|l| !l.is_empty())?;
+    let mut list: Vec<&serde_json::Value> = list.iter().collect();
+    list.sort_by_key(|d| (d["this"] != true, -d["lastSeen"].as_i64().unwrap_or(0)));
+    let rows = list.into_iter().filter_map(|d| {
+        let id = d["id"].as_str()?.to_string();
+        let (name, kind, this) = (d["name"].as_str().filter(|n| !n.is_empty()).unwrap_or("A device"), d["kind"].as_str().unwrap_or(""), d["this"] == true);
+        let seen = if this { "This device".to_string() } else {
+            ago(d["lastSeen"].as_i64().unwrap_or(0) / 1000).map_or_else(|| "Signed in".into(), |t| format!("Last used {t}"))
+        };
+        let asked = s.settings_remove.as_deref() == Some(id.as_str());
+        let glyph = match kind { "phone" => &icons::PHONE, "tablet" => &icons::TABLET, "core" | "server" => &icons::SERVER, _ => &icons::TV };
+        let words = col().grow(1.0).shrink().min_w(0.0).gap(1.0)
+            .child(label(name, if on_tv() { tv_metrics::SETTINGS_TITLE } else { 14.0 }, 600.0, c(INK)).truncate())
+            .child(label(if asked { "Sign it out of your account?".to_string() } else { seen }, if on_tv() { tv_metrics::SETTINGS_SUB } else { 12.0 }, 400.0, white(0.55)).truncate());
+        let mut line = row().w_full().min_h(if on_tv() { tv_metrics::SETTINGS_ROW_MIN_H } else { 50.0 }).px(if on_tv() { 14.0 } else { 16.0 }).py(7.0).gap(12.0).items_center()
+            .child(icon(glyph, 20.0).color(white(0.7))).child(words);
+        if asked {
+            line = line.child(button(format!("device-keep-{id}"), "Cancel", |s, _| s.settings_remove = None))
+                .child(main_button(format!("device-out-{id}"), "Sign out", move |s, _| s.remove_account_device(id.clone())));
+        } else if !this {
+            // The same key as Cancel, so a remote stays where it is when the question comes.
+            line = line.child(button(format!("device-keep-{id}"), "Sign out", move |s, _| s.settings_remove = Some(id.clone())));
+        }
+        Some(line)
+    }).collect();
+    Some(section("Your devices", rows))
+}
+
+// ---- Playlists & services ----------------------------------------------------------------------------------------
+
+fn sources(s: &State) -> Vec<El> {
+    vec![section("Playlists", playlists(s)), section("Jellyfin", jellyfin(s)), section("Film and show details", keys(s))]
+}
+
+fn playlists(s: &State) -> Vec<El> {
+    let mut rows: Vec<El> = match &s.playlists {
+        None => vec![inset(small("Loading…"))],
+        Some(list) => list.iter().map(|p| playlist(s, p)).collect(),
+    };
+    if let Some(n) = &s.playlist_note { rows.push(inset(small(n.clone()))); }
+    if s.adding_playlist { rows.extend(add_playlist(s)); } else {
+        let none = s.playlists.as_ref().is_some_and(|l| l.is_empty());
+        rows.push(setting(if none { "No playlists yet" } else { "Another playlist" }, Some("Xtream, M3U or Stalker"), button("add-playlist-open", "Add", |s, _| s.adding_playlist = true)));
+    }
+    rows
+}
+
+fn playlist(s: &State, p: &crate::PlaylistRow) -> El {
+    let kind = match p.kind.as_str() { "XTREAM" => "Xtream", "M3U" => "M3U", "STALKER" => "Stalker", other => other };
+    let host = p.url.split("://").nth(1).and_then(|r| r.split('/').next()).unwrap_or(&p.url);
+    let name = if p.name.is_empty() { host } else { &p.name };
+    let (uid, on) = (p.uid.clone(), p.enabled);
+    if s.settings_remove.as_deref() == Some(uid.as_str()) {
+        return setting(&format!("Remove {name}?"), Some("From all your devices"), row().gap(8.0)
+            .child(button(format!("pl-remove-{uid}"), "Cancel", |s, _| s.settings_remove = None))
+            .child(main_button(format!("pl-gone-{uid}"), "Remove", move |s, _| { s.settings_remove = None; s.remove_playlist(uid.clone()); })));
+    }
+    let (flip, gone) = (uid.clone(), uid.clone());
+    setting(name, Some(&format!("{kind} · {host}{}", if on { "" } else { " · off" })), row().gap(8.0).items_center()
+        .child(button(format!("pl-remove-{uid}"), "Remove", move |s, _| s.settings_remove = Some(gone.clone())))
+        .child(button(format!("pl-toggle-{uid}"), if on { "Turn off" } else { "Turn on" }, move |s, _| s.set_playlist_enabled(flip.clone(), !on))))
+}
+
+fn add_playlist(s: &State) -> Vec<El> {
+    let hint = match s.pl_kind { 1 => "https://example.com/list.m3u", 2 => "http://portal.example:8080", _ => "http://provider.example:8000" };
+    let line = |f: El| row().w_full().child(f);
+    let mut fields = col().w_full().gap(8.0)
+        .child(line(text_field(&s.pl_name, "pl-name", "Name (optional)", |s| &mut s.pl_name)))
+        .child(line(text_field(&s.pl_url, "pl-url", hint, |s| &mut s.pl_url)));
+    fields = match s.pl_kind {
+        2 => fields.child(line(text_field(&s.pl_mac, "pl-mac", "MAC address (AA:BB:CC:DD:EE:FF)", |s| &mut s.pl_mac))),
+        1 => fields,
+        _ => fields.child(line(text_field(&s.pl_user, "pl-user", "Xtream username", |s| &mut s.pl_user)))
+            .child(line(text_field(&s.pl_pass, "pl-pass", "Xtream password", |s| &mut s.pl_pass))),
+    };
+    vec![
+        setting_choice("Kind", None, segmented("pl-kind", &["Xtream", "M3U", "Stalker"], s.pl_kind as usize, |s, i, tx| { s.pl_kind = i as u8; s.stir(tx); })),
+        inset(fields),
+        inset(row().gap(10.0).child(main_button("add-playlist", "Add playlist", |s, _| s.add_playlist())).child(button("cancel-playlist", "Cancel", |s, _| s.adding_playlist = false))),
+    ]
+}
+
+fn jellyfin(s: &State) -> Vec<El> {
+    let mut rows = Vec::new();
+    let known = s.jellyfin_status.as_ref().and_then(|v| v["servers"].as_array()).map_or(&[][..], |l| l.as_slice());
+    for server in known {
+        let Some(key) = server["key"].as_str().map(str::to_string) else { continue };
+        let state = server["catalogError"].as_str().map_or_else(|| if server["refreshed"].is_null() { "Loading its library…".to_string() }
+            else { format!("{} files", server["count"].as_u64().unwrap_or(0)) }, str::to_string);
+        rows.push(setting(server["address"].as_str().unwrap_or("Jellyfin"), Some(&state),
+            button(format!("disconnect-{key}"), "Disconnect", move |s, _| s.jellyfin_action_for("disconnect", Some(key.clone())))));
+    }
+    let open = s.settings_form == Some("jellyfin");
+    let mut add = row().gap(8.0);
+    if !known.is_empty() && !open { add = add.child(button("jellyfin-refresh", "Refresh", |s, _| s.jellyfin_action("refresh"))); }
+    rows.push(setting(if known.is_empty() { "Your Jellyfin server" } else { "Another server" }, Some("Its films and shows join your library"), add.child(opener("jellyfin", s, "Connect"))));
+    if let Some(code) = s.jellyfin_status.as_ref().and_then(|v| v["code"].as_str()) {
+        rows.push(setting(&format!("Quick Connect code: {code}"), Some("Enter it in Jellyfin, where you’re signed in"), button("jellyfin-cancel", "Cancel", |s, _| s.jellyfin_action("quick-cancel"))));
+    }
+    if open {
+        rows.push(setting("Look on this network", None, button("jellyfin-discover", "Find servers", |s, _| s.discover_jellyfin())));
+        for (i, found) in s.jellyfin_found.iter().enumerate() {
+            let address = found["address"].as_str().unwrap_or("").to_string();
+            let pick = address.clone();
+            rows.push(setting(found["name"].as_str().unwrap_or("Jellyfin"), Some(&address), button(format!("jellyfin-found-{i}"), "Choose", move |s, _| s.jellyfin_address = rune::TextEdit::new(pick.clone()))));
+        }
+        let line = |f: El| row().w_full().child(f);
+        rows.push(inset(col().w_full().gap(8.0)
+            .child(line(text_field(&s.jellyfin_address, "jellyfin-address", "http://server:8096", |s| &mut s.jellyfin_address)))
+            .child(line(text_field(&s.jellyfin_user, "jellyfin-user", "Jellyfin username", |s| &mut s.jellyfin_user)))
+            .child(line(text_field(&s.jellyfin_password, "jellyfin-password", "Jellyfin password", |s| &mut s.jellyfin_password)))
+            .child(row().gap(10.0).pt(2.0).child(main_button("jellyfin-password-signin", "Sign in", |s, _| s.jellyfin_action("password")))
+                .child(button("jellyfin-quick", "Quick Connect", |s, _| s.jellyfin_action("quick-start"))))));
+    }
+    if let Some(note) = &s.jellyfin_note { rows.push(inset(small(note.clone()))); }
+    rows
+}
+
+/// The keys for what's written about films and shows, and their scores.
+fn keys(s: &State) -> Vec<El> {
+    let mut rows = vec![setting("TMDB key", Some(&match &s.tmdb_hint { Some(h) => format!("Posters, casts and descriptions · {h}"), None => "Needed for posters, casts and descriptions. Free at themoviedb.org".to_string() }),
+        opener("tmdb", s, if s.tmdb_hint.is_some() { "Change" } else { "Add" }))];
+    if s.settings_form == Some("tmdb") {
+        rows.push(entry(text_field(&s.tmdb_key_edit, "tmdb-key", "Paste your TMDB key", |s| &mut s.tmdb_key_edit), main_button("save-tmdb", if s.tmdb_key_edit.text.trim().is_empty() && s.tmdb_hint.is_some() { "Remove key" } else { "Save" }, |s, _| s.save_tmdb_key())));
+    }
+    rows.push(setting("OMDb key", Some(&match &s.omdb_hint { Some(h) => format!("IMDb, Rotten Tomatoes and Metacritic scores · {h}"), None => "Adds IMDb, Rotten Tomatoes and Metacritic scores. Free at omdbapi.com".to_string() }),
+        opener("omdb", s, if s.omdb_hint.is_some() { "Change" } else { "Add" })));
+    if s.settings_form == Some("omdb") {
+        rows.push(entry(text_field(&s.omdb_key_edit, "omdb-key", "Paste your OMDb key", |s| &mut s.omdb_key_edit), main_button("save-omdb", if s.omdb_key_edit.text.trim().is_empty() && s.omdb_hint.is_some() { "Remove key" } else { "Save" }, |s, _| s.save_omdb_key())));
+    }
+    rows
+}
+
+// ---- Playback ----------------------------------------------------------------------------------------------------
+
+fn playback(s: &State) -> Vec<El> {
+    let p = &s.prefs;
+    #[allow(unused_mut)]
+    let mut watching = vec![
+        setting_choice("Picture quality", Some("Display picks the best version your screen can show"), segmented("source-height", &["Display", "Highest", "720p", "1080p", "1440p", "4K"],
+            [0, 1, 720, 1080, 1440, 2160].iter().position(|h| *h == p.source_height).unwrap_or(0), |s, i, tx| s.set_source_height([0, 1, 720, 1080, 1440, 2160][i], tx))),
+        #[cfg(engine)]
+        setting("Play the next episode by itself", None, toggle("autoplay", p.autoplay, |s, tx| s.set_prefs(|p| p.autoplay = !p.autoplay, tx))),
+    ];
+    #[cfg(target_os = "android")]
+    if on_tv() {
+        watching.push(setting("Match frame rate", Some("The screen changes its refresh rate to suit what’s playing"), toggle("match-fps", p.match_frame_rate, |s, tx| s.set_prefs(|p| p.match_frame_rate = !p.match_frame_rate, tx))));
+    }
+    #[allow(unused_mut)]
+    let mut out = vec![card(watching)];
+    #[cfg(engine)]
+    {
+        out.push(section("Languages", vec![
+            setting_choice("Audio", None, segmented("audio-language", &["File's default", "English", "Original"], p.audio_language as usize, |s, i, tx| s.set_prefs(|p| p.audio_language = i as u8, tx))),
+            setting_choice("Subtitles", None, segmented("subtitles", &["Off", "English", "When the audio isn't English"], p.subtitles as usize, |s, i, tx| s.set_prefs(|p| p.subtitles = i as u8, tx))),
+        ]));
+        let phone = cfg!(target_os = "android") && !on_tv();
+        #[allow(unused_mut)]
+        let mut kept = vec![setting_choice(if phone { "Memory for films on Wi-Fi" } else { "Memory for films" }, Some("More makes skipping instant further ahead and back. From the next film"), memory_choice(p, false))];
+        if phone { kept.push(setting_choice("Memory for films on mobile data", Some("Less uses less data when you stop early"), memory_choice(p, true))); }
+        #[cfg(windows)]
+        kept.push(setting("Disk cache", Some("Keeps what you stream on disk too, up to 4 GB a film"), toggle("disk-cache", p.disk_cache, |s, tx| s.set_prefs(|p| p.disk_cache = !p.disk_cache, tx))));
+        out.push(section("Loading ahead", kept));
+    }
+    out
+}
+
+/// How much memory a film may take, from this device's sizes.
+#[cfg(engine)]
+fn memory_choice(p: &crate::prefs::Prefs, mobile: bool) -> El {
+    const NAMES: [(u32, &str); 13] = [(64, "64 MB"), (96, "96 MB"), (100, "100 MB"), (128, "128 MB"), (150, "150 MB"), (200, "200 MB"),
+        (256, "256 MB"), (300, "300 MB"), (384, "384 MB"), (448, "448 MB"), (512, "512 MB"), (768, "768 MB"), (1024, "1 GB")];
+    static WIFI: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
+    static MOBILE: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
+    let (sizes, _) = crate::prefs::memory_options(mobile);
+    let names = if mobile { &MOBILE } else { &WIFI }
+        .get_or_init(|| sizes.iter().map(|mb| NAMES.iter().find(|n| n.0 == *mb).map_or("2 GB", |n| n.1)).collect());
+    let on = sizes.iter().position(|mb| *mb == p.film_memory(mobile)).unwrap_or(0);
+    if mobile {
+        segmented("memory-mobile", names, on, |s, i, tx| s.set_prefs(|p| p.memory_mobile = crate::prefs::memory_options(true).0[i], tx))
+    } else {
+        segmented("memory", names, on, |s, i, tx| s.set_prefs(|p| p.memory = crate::prefs::memory_options(false).0[i], tx))
+    }
+}
+
+// ---- Appearance --------------------------------------------------------------------------------------------------
+
+fn look(s: &State) -> Vec<El> {
+    let p = &s.prefs;
+    let size_now = format!("Automatic is {:.0}% here", s.fit_zoom * 100.0);
+    // The applied percent is always one of the steps (`card_grow_percent` snaps to them).
+    let grow = [8u8, 10, 12, 15].iter().position(|x| *x == p.card_grow_percent(on_tv())).unwrap_or(0);
+    let mut screen = vec![
+        setting_choice("Interface size", (p.size == 0).then_some(size_now.as_str()), segmented("size", &["Auto", "100%", "115%", "130%", "150%"], match p.size { 100 => 1, 115 => 2, 130 => 3, 150 => 4, _ => 0 },
+            |s, i, tx| s.set_prefs(|p| p.size = [0, 100, 115, 130, 150][i], tx))),
+        setting_choice("Glass", None, segmented("glass", &["Clear", "Frosted", "Solid"], p.glass.min(2) as usize, |s, i, tx| s.set_prefs(|p| p.glass = i as u8, tx))),
+        setting_choice("Background", Some("Takes its colour from the art on screen"), segmented("background", &["Moving", "Still", "Off"], p.effective_background(on_tv()).min(2) as usize,
+            |s, i, tx| s.set_prefs(|p| { p.background = i as u8; p.background_chosen = true; }, tx))),
+        setting("Reduce motion", None, toggle("reduce-motion", p.reduce_motion, |s, tx| s.set_prefs(|p| p.reduce_motion = !p.reduce_motion, tx))),
+    ];
+    if on_tv() { screen.push(setting("Navigation sounds", None, toggle("nav-sounds", p.nav_sounds, |s, tx| s.set_prefs(|p| p.nav_sounds = !p.nav_sounds, tx)))); }
+    let mut posters = vec![
+        setting("Titles under posters", None, toggle("show-card-titles", p.show_card_titles(on_tv()), |s, tx| s.set_prefs(|p| p.show_card_titles = Some(!p.show_card_titles(on_tv())), tx))),
+        setting_choice("Selected posters grow", None, segmented("card-grow", &["8%", "10%", "12%", "15%"], grow, |s, i, tx| s.set_prefs(|p| p.card_grow = Some([8, 10, 12, 15][i]), tx))),
+        setting_choice("Continue watching", None, segmented("continue-style", &["Combined", "Poster + episode"], usize::from(p.continue_pair), |s, i, tx| s.set_prefs(|p| p.continue_pair = i == 1, tx))),
+    ];
+    if on_tv() { posters.push(setting("Rows move, not the selection", None, toggle("rotate-carousels", p.rotate_carousels, |s, tx| s.set_prefs(|p| p.rotate_carousels = !p.rotate_carousels, tx)))); }
+    vec![card(screen), section("Posters", posters), section("Library filters", vec![
+        setting_choice("Several genres", None, segmented("genre-match", &["Any of them", "All of them"], usize::from(p.genre_match_all), |s, i, tx| s.set_prefs(|p| p.genre_match_all = i == 1, tx))),
+        setting("Start with anime shown", None, toggle("anime-default", p.anime_default, |s, tx| { s.set_prefs(|p| p.anime_default = !p.anime_default, tx); s.anime.fill(s.prefs.anime_default); })),
+        setting("Start with NSFW shown", None, toggle("nsfw-default", p.nsfw_default, |s, tx| { s.set_prefs(|p| p.nsfw_default = !p.nsfw_default, tx); s.nsfw.fill(s.prefs.nsfw_default); })),
+    ])]
+}
+
+// ---- Home server -------------------------------------------------------------------------------------------------
+
+fn server(s: &State) -> Vec<El> {
+    let (name, detail) = server_labels(&s.server);
+    let health = s.server_health.as_ref();
+    let own = s.prefs.server_base.is_empty();
+    // What this app talks to: the core inside it, unless a server was entered by address.
+    let core = match health {
+        _ if net::refused().is_some() => format!("{} no longer accepts this device. Pair it again below.", net::shown_base()),
+        None => "Checking…".into(),
+        Some(h) if h["unreachable"] == true => format!("Can’t be reached at {}", net::shown_base()),
+        Some(h) => format!("Version {}{}", h["version"].as_str().unwrap_or("?"), if own { String::new() } else { format!(" · {}", net::shown_base()) }),
+    };
+    let mut status = vec![
+        setting(name, Some(&detail), button("refresh-server", "Check", |s, _| { if s.server_due.is_finite() { s.check_servers(); } s.load_server_health(); })),
+        setting(if own { "This app runs on its own" } else { "This app runs on that server" }, Some(&core), button("open-dashboard", "Dashboard", |s, _| net::open_dashboard(&s.handle))),
+    ];
+    if !own { status.push(setting("Go back to running on its own", None, button("clear-server", "Disconnect", |s, _| s.set_manual_server(String::new(), String::new())))); }
+    let mut pair = Vec::new();
+    for (name, url) in &s.discovered {
+        let (to, called) = (url.clone(), name.clone());
+        pair.push(setting(name, Some(url), button(format!("peer-{url}"), "Pair", move |s, _| { s.settings_form = Some("server"); s.select_peer_server(to.clone(), called.clone()); })));
+    }
+    pair.push(setting(if s.discovered.is_empty() { "Connect to a server" } else { "Another server" }, Some("With its address and the code it shows under Devices"), opener("server", s, "Connect")));
+    if s.settings_form == Some("server") {
+        let line = |f: El| row().w_full().child(f);
+        let mut go = row().gap(10.0).pt(2.0).child(main_button("pair-server", "Pair", |s, _| s.pair_with_code()));
+        if cfg!(target_os = "android") && !on_tv() { go = go.child(button("scan-pair-server", "Scan its code", |s, _| s.start_qr_scan(true))); }
+        pair.push(inset(col().w_full().gap(8.0)
+            .child(line(text_field(&s.server_addr_edit, "server-addr", "https://192.168.1.20:7000", |s| &mut s.server_addr_edit)))
+            .child(line(text_field(&s.pair_code_edit, "pair-code", "Pairing code", |s| &mut s.pair_code_edit))).child(go)));
+        pair.push(inset(col().w_full().gap(8.0).child(small("Or with its access secret, instead of a code"))
+            .child(row().w_full().gap(10.0).items_center().child(text_field(&s.server_secret_edit, "server-secret", "Access secret", |s| &mut s.server_secret_edit))
+                .child(button("set-server", "Use", |s, _| s.set_manual_server(s.server_addr_edit.text.clone(), s.server_secret_edit.text.clone()))))));
+    }
+    vec![card(status), section("Pair with a server", pair)]
+}
+
+// ---- About -------------------------------------------------------------------------------------------------------
+
+fn about(s: &State) -> Vec<El> {
+    #[cfg(target_os = "android")]
+    let player = if crate::android::player_engine_exo() { "ExoPlayer, with MediaCodec" } else { "mpv, with MediaCodec" };
+    #[cfg(not(target_os = "android"))]
+    let player = if cfg!(windows) { "FFmpeg 8.1, on the graphics card" } else { "The browser’s" };
+    let mut rows = vec![setting("jaskTV", Some(concat!("Version ", env!("CARGO_PKG_VERSION"))), el()), setting("Player", Some(player), el())];
+    if !cfg!(target_os = "android") { rows.push(setting("Keys", Some("Space or K plays and pauses · ← → skip 10 s · ↑ ↓ volume · M mute · F full screen · Esc back"), el())); }
+    let matching = s.matching.as_ref().map(|m| format!("{}\n{}", m.film_summary, m.show_summary));
+    rows.push(setting("Playlist titles matched to TMDB", matching.as_deref(), button("refresh-matching", if matching.is_some() { "Refresh" } else { "Show" }, |s, _| s.load_matching())));
+    vec![card(rows)]
+}
