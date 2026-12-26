@@ -234,7 +234,10 @@ impl<'a> Finder<'a> {
                 // Still named for a game that is over, or as the next one when it has begun: not a way to watch it,
                 // nor another one to come.
                 let wanted = Wanted::new(&event);
-                let old = self.slots.iter().filter(|s| slot_names(&s.name, &s.words, &event, &wanted, self.now, || names_sport(&event.sport, &s.name)).is_some());
+                // A slot can keep a finished game's name, and its "LIVE", for hours. Without a date it's still that game,
+                // which is long past being "about now".
+                let now = if event.finished && event.start > self.now - 48 * HOUR { self.now.min(event.start + HOUR) } else { self.now };
+                let old = self.slots.iter().filter(|s| slot_names(&s.name, &s.words, &event, &wanted, now, || names_sport(&event.sport, &s.name)).is_some());
                 used.extend(old.map(|s| s.id.clone()));
             }
             let elsewhere = if event.finished { Vec::new() } else { self.elsewhere(&event, &ways) };
@@ -990,6 +993,19 @@ mod tests {
         ];
         let all = find(&rows, &[], &[over], &["nba"], &[]);
         assert_eq!((all.len(), &all[0].ways), (1, &vec![]));
+    }
+
+    #[test]
+    fn a_finished_games_slot_isnt_another_game_on_now() {
+        let rows = [row("s1", "LIVE | NBA: Alpha Owls Vs Beta Foxes", "US| NBA PPV", "")];
+        for hours in [3, 7, 20] {
+            let over = SportEvent { live: false, finished: true, start: utc(NOW).unwrap() - hours * HOUR, ..game() };
+            let all = find(&rows, &[], &[over], &["nba"], &[]);
+            assert_eq!(all.len(), 1, "{hours} hours after it began: {all:#?}");
+            assert!(!all[0].on && all[0].ways.is_empty());
+        }
+        // One no schedule has is still shown.
+        assert!(find(&rows, &[], &[], &["nba"], &[]).iter().any(|l| l.on));
     }
 
     #[test]

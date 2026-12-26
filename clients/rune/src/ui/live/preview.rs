@@ -12,6 +12,12 @@ pub(super) struct Preview {
     /// The game it's for, and its streams still to try after the one opening.
     event: String,
     rest: Vec<String>,
+    /// The playlist found to have nothing else open, whether one is being asked about, and whether one was in use.
+    free: String,
+    asking: bool,
+    in_use: bool,
+    /// Whether a stream has been opened already.
+    tried: bool,
     /// The stream being shown, as the player names it.
     #[cfg_attr(not(engine), allow(dead_code))]
     media_key: String,
@@ -21,6 +27,22 @@ pub(super) struct Preview {
     #[cfg(engine)]
     video: Option<Box<dyn crate::backend::Backend>>,
 }
+
+/// What a preview does next.
+#[derive(Debug, PartialEq)]
+enum Next { Ask(String), Open(String), GiveUp }
+
+/// Each playlist is its own account, and one stream of it may be all it allows: it's asked about before the first of
+/// its streams opens, not only the first playlist's.
+fn next(rest: &mut Vec<String>, free: &str) -> Next {
+    match rest.first() {
+        None => Next::GiveUp,
+        Some(k) if playlist(k) != free => Next::Ask(k.clone()),
+        Some(_) => Next::Open(rest.remove(0)),
+    }
+}
+
+fn playlist(key: &str) -> &str { key.split('|').next().unwrap_or("") }
 
 pub(super) fn can_preview() -> bool { cfg!(windows) }
 
@@ -38,38 +60,58 @@ impl Guide {
 impl State {
     fn start_preview(&mut self, event: &str) {
         let Some(keys) = self.live.event(event).and_then(|e| e.best()).map(|w| w.keys.clone()) else { return };
-        let Some(first) = keys.first().cloned() else { return };
+        if keys.is_empty() { return; }
         self.live.preview = Some(Preview {
-            event: event.to_string(), rest: keys.into_iter().take(TRIES).collect(), media_key: String::new(), until: f64::MAX, note: None,
+            event: event.to_string(), rest: keys.into_iter().take(TRIES).collect(), free: String::new(), asking: false, in_use: false, tried: false, media_key: String::new(), until: f64::MAX, note: None,
             #[cfg(engine)]
             video: None,
         });
-        let event = event.to_string();
-        net::get(&self.handle, &format!("/api/live/idle?k={}", crate::enc(&first)), move |s, r: Result<Idle, String>, tx| {
-            let clock = s.clock;
+        self.next_preview();
+    }
+
+    /// Whether a stream's playlist has nothing else open; then its streams are tried, or passed over.
+    fn ask_preview(&mut self, key: String) {
+        let Some(p) = &mut self.live.preview else { return };
+        (p.asking, p.until) = (true, f64::MAX);
+        let event = p.event.clone();
+        net::get(&self.handle, &format!("/api/live/idle?k={}", crate::enc(&key)), move |s, r: Result<Idle, String>, tx| {
             // Closed, or another game's asked for, since.
-            let Some(p) = s.live.preview.as_mut().filter(|p| p.event == event) else { return };
-            if r.is_ok_and(|x| x.idle) { s.next_preview(); } else { (p.note, p.until) = (Some("Something else is using your streams"), clock + 6.0); }
+            let Some(p) = s.live.preview.as_mut().filter(|p| p.asking && p.event == event) else { return };
+            p.asking = false;
+            if r.is_ok_and(|x| x.idle) { p.free = playlist(&key).to_string(); } else {
+                p.in_use = true;
+                p.rest.retain(|k| playlist(k) != playlist(&key));
+            }
+            s.next_preview();
             tx.wake_after(Duration::from_millis(250));
             tx.instant();
         });
     }
 
-    /// Opens the next of the preview's streams, or says none had a picture.
+    /// Opens the next of the preview's streams, or says why there's nothing to see.
     fn next_preview(&mut self) {
         let clock = self.clock;
         let Some(p) = &mut self.live.preview else { return };
         #[cfg(engine)]
         { p.video = None; }
-        if p.rest.is_empty() { (p.note, p.until) = (Some("No picture from this channel right now"), clock + 6.0); return; }
-        p.media_key = format!("live|{}", p.rest.remove(0));
+        let key = match next(&mut p.rest, &p.free) {
+            Next::Ask(key) => return self.ask_preview(key),
+            Next::Open(key) => key,
+            Next::GiveUp => {
+                (p.note, p.until) = (Some(if p.in_use { "Something else is using your streams" } else { "No picture from this channel right now" }), clock + 6.0);
+                return;
+            }
+        };
+        p.media_key = format!("live|{key}");
         p.until = clock + LASTS;
+        #[cfg_attr(not(engine), allow(unused_variables))]
+        let again = std::mem::replace(&mut p.tried, true);
         #[cfg(engine)]
         {
             let mut prefs = self.prefs.clone();
             prefs.volume = 0.0;
             // A little after a copy that wouldn't open, whose connection has to close first.
-            let video = crate::backend::open(net::url(&format!("/api/direct?k={}", crate::enc(&p.media_key))), 0.0, self.waker.clone(), prefs, Duration::from_millis(if p.rest.len() + 1 < TRIES { 700 } else { 0 }));
+            let video = crate::backend::open(net::url(&format!("/api/direct?k={}", crate::enc(&p.media_key))), 0.0, self.waker.clone(), prefs, Duration::from_millis(if again { 700 } else { 0 }));
             video.set_volume(0.0);
             p.video = Some(video);
         }
@@ -123,4 +165,21 @@ pub(super) fn screen(s: &State, e: &Event, w: f32, h: f32) -> Option<El> {
 pub(super) fn over(s: &State, e: &Event, picture: El, w: f32, h: f32) -> El {
     picture.children(screen(s, e, w, h).map(|x| el().pin(Some(0.0), Some(0.0), None, None).child(x)))
         .children(button(s, e).map(|b| el().pin(None, None, Some(10.0), Some(10.0)).child(b)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_preview_asks_about_every_playlist_it_moves_on_to() {
+        let mut rest: Vec<String> = ["a|1", "a|2", "b|3"].map(String::from).to_vec();
+        assert_eq!(next(&mut rest, ""), Next::Ask("a|1".into()));
+        assert_eq!(next(&mut rest, "a"), Next::Open("a|1".into()));
+        assert_eq!(next(&mut rest, "a"), Next::Open("a|2".into()));
+        assert_eq!(next(&mut rest, "a"), Next::Ask("b|3".into()), "another account, which may be in use");
+        assert_eq!(rest.len(), 1);
+        assert_eq!(next(&mut rest, "b"), Next::Open("b|3".into()));
+        assert_eq!(next(&mut rest, "b"), Next::GiveUp);
+    }
 }
