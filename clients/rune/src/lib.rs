@@ -9265,7 +9265,7 @@ mod tests {
             let mut png = Vec::new();
             image::RgbaImage::from_pixel(100, 150, image::Rgba([n as u8 * 9, 80, 40, 255])).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
             let mut key = [0u8; 32]; key[0] = n as u8 + 1;
-            let (image, filled) = net::PreparedImage { key, bytes: png.into() }.load_into(&cache, &f.pixels);
+            let (image, filled) = net::PreparedImage { key, bytes: png.into(), edge: None }.load_into(&cache, &f.pixels);
             assert!(filled, "a new picture takes the handle");
             f.shown.set(1.0);
             image.wait().unwrap();
@@ -9290,7 +9290,7 @@ mod tests {
         // The same picture under another URL is not decoded twice, and can't move into a second handle.
         let mut key = [0u8; 32]; key[0] = 1;
         let other = rune::Pixels::new();
-        assert!(!net::PreparedImage { key, bytes: Vec::new().into() }.load_into(&cache, &other).1);
+        assert!(!net::PreparedImage { key, bytes: Vec::new().into(), edge: None }.load_into(&cache, &other).1);
     }
 
     #[test]

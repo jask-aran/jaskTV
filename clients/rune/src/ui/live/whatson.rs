@@ -16,12 +16,14 @@ fn backdrop(a: &About) -> Option<String> { a.art.as_ref().and_then(|a| a.backdro
 fn frame(s: &State, src: Option<&str>, w: f32, h: f32, r: f32) -> El { art(s, src, if w > 260.0 { "w780" } else { "w500" }, el().size(w, h).radius(r).clip_rounded(r).fill(c(0x242424))) }
 
 /// Whether a channel's logo is here to draw: some never load.
-pub(super) fn has_mark(s: &State, logo: &Option<String>) -> bool { logo.as_ref().is_some_and(|u| s.images.get(&s.handle, u).is_some()) }
+pub(super) fn has_mark(s: &State, logo: &Option<String>) -> bool { logo.as_ref().is_some_and(|u| s.images.get(&s.handle, &channel_logo(u)).is_some()) }
+/// The one size a channel's logo is kept in, whatever shows it.
+pub(super) fn channel_logo(url: &str) -> String { fitted(url.to_string(), 74.0) }
 
 /// A channel's logo at its own shape within `w` by `h`, so what holds it can stand it at an edge or in the middle; its
 /// name where it has none.
 pub(super) fn mark(s: &State, logo: &Option<String>, name: &str, w: f32, h: f32, size: f32) -> El {
-    match logo.as_ref().and_then(|u| s.images.get(&s.handle, u)) {
+    match logo.as_ref().map(|u| channel_logo(u)).and_then(|u| s.images.get(&s.handle, &u)) {
         Some(img) => {
             let [iw, ih] = img.size().map_or([w, h], |[a, b]| [a.max(1) as f32, b.max(1) as f32]);
             let fit = (w / iw).min(h / ih);

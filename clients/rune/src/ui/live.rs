@@ -734,7 +734,7 @@ fn station_row(s: &State, i: usize, width: f32, side: f32) -> El {
         .help(details)
         // Inside its edge: it and the star touch.
         .stop().focus_ring(2.0, -2.0, Color::WHITE).on_press(move |s: &mut State| s.tune(i));
-    if let Some(img) = ch.logo.as_ref().and_then(|url| s.images.get(&s.handle, url)) {
+    if let Some(img) = ch.logo.as_ref().and_then(|url| s.images.get(&s.handle, &fitted(url.clone(), 48.0))) {
         let logo = if small { 28.0 } else { 38.0 };
         station = station.child(el().size(logo, logo).pixels_fit(img.pixels(), SurfaceFit::Fit));
     }
@@ -1042,7 +1042,7 @@ pub(super) fn now_pill(t: i64) -> El { el().w(50.0).h(21.0).radius(11.0).center(
 
 /// A channel's logo; a plain screen in its place where it has none.
 fn logo(s: &State, ch: &Channel, size: f32) -> El {
-    match ch.logo.as_ref().and_then(|url| s.images.get(&s.handle, url)) {
+    match ch.logo.as_ref().and_then(|url| s.images.get(&s.handle, &fitted(url.clone(), size))) {
         Some(img) => el().size(size, size).pixels_fit(img.pixels(), SurfaceFit::Fit),
         None => el().size(size, size).center().child(icon(&icons::LIVE, size * 0.5).color(white(0.35))),
     }

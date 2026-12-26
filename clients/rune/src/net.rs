@@ -423,19 +423,28 @@ impl RequestState {
 pub struct PreparedImage {
     pub key: [u8; 32],
     pub bytes: std::sync::Arc<[u8]>,
+    /// Decoded to fit a square this many pixels wide (`small`); none: at its own size.
+    pub edge: Option<u32>,
 }
+
+/// The address of a picture wanted no larger than `edge` pixels: a logo comes 500 wide and is drawn at 40. Small ones share
+/// one texture, so a page full of them is a few draws instead of one each. The file fetched is the same.
+pub fn small(url: &str, edge: u32) -> String { format!("{url}#{edge}") }
+fn edge_of(url: &str) -> Option<u32> { url.split_once('#').and_then(|(_, e)| e.parse().ok()) }
 
 impl PreparedImage {
     /// Registers this image in `cache` under its precomputed key: O(1) on a cache hit,
     /// and on a miss the bytes convert by Arc clone (no copy) and decode off-thread in
     /// Rune, exactly as `ImageCache::load` would — without the full-image hash here.
     pub fn load(&self, cache: &rune::ImageCache) -> rune::Image {
+        if let Some(e) = self.edge { return cache.load_resized(self.bytes.clone(), [e as f32, e as f32], 1.0, rune::SurfaceFit::Fit); }
         cache.load_keyed(self.key, self.bytes.clone())
     }
 
     /// [`Self::load`] into a handle cards already show (`Images::filling`); `false` when it could not be used.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn load_into(&self, cache: &rune::ImageCache, pixels: &rune::Pixels) -> (rune::Image, bool) {
+        if self.edge.is_some() { return (self.load(cache), false); }
         cache.load_keyed_into(self.key, self.bytes.clone(), pixels)
     }
 }
@@ -1125,7 +1134,7 @@ fn fetch_image_bytes(state: &RequestState, target: &str, priority: ImagePriority
     let attempts = if priority.foreground() { 2 } else { 1 };
     for attempt in 0..attempts {
         if state.generation() != pool::generation() { return None; }
-        match pool::agent().get(target).call().map_err(|e| e.to_string())
+        match pool::agent().get(target.split('#').next().unwrap_or(target)).call().map_err(|e| e.to_string())
             .and_then(|mut r| r.body_mut().with_config().limit(16 << 20).read_to_vec().map_err(|e| e.to_string())) {
             Ok(bytes) if plausible_image(&bytes) => return Some(bytes),
             Ok(_) => log_image_failure(target, "response was not an image"),
@@ -1190,15 +1199,16 @@ pub fn image_bytes(handle: &AppHandle<State>, target: String, _ahead: bool, appl
 /// the same preparation runs there, as it must.
 pub fn image_prepared(handle: &AppHandle<State>, target: String, priority: ImagePriority,
     apply: impl FnOnce(&mut State, Option<PreparedImage>) + Send + 'static) -> bool {
+    let edge = edge_of(&target);
     #[cfg(not(target_arch = "wasm32"))]
-    { image_core(handle, target, priority, |b| PreparedImage { key: image_key(&b), bytes: std::sync::Arc::from(b) }, apply) }
+    { image_core(handle, target, priority, move |b| PreparedImage { key: image_key(&b), bytes: std::sync::Arc::from(b), edge }, apply) }
     #[cfg(target_arch = "wasm32")]
     {
         note_image_request();
         let handle = handle.clone();
         wasm_bindgen_futures::spawn_local(async move {
             let prepared = web::fetch_bytes(&target, None).await.ok().filter(|b| plausible_image(b))
-                .map(|b| PreparedImage { key: image_key(&b), bytes: std::sync::Arc::from(b) });
+                .map(|b| PreparedImage { key: image_key(&b), bytes: std::sync::Arc::from(b), edge });
             if let Some(p) = &prepared { note_image_loaded(p.bytes.len()); }
             handle.update(move |s, _| apply(s, prepared));
         });

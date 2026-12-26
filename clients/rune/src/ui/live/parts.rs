@@ -153,11 +153,17 @@ pub(super) fn see_all(key: String, n: usize) -> El {
         .child(lit_ink(label(format!("See all {n}"), 14.0, 400.0, c(DIM)))), false)
 }
 
+/// `url` for a picture drawn `size` points at its longest: a small one decoded to about that (`net::small`).
+pub(super) fn fitted(url: String, size: f32) -> String {
+    let px = size * if on_tv() { 1.7 } else if cfg!(target_os = "android") { 3.75 } else { 2.0 };
+    match [64, 96, 128, 160, 224].into_iter().find(|e| px <= *e as f32) { Some(e) => net::small(&url, e), None => url }
+}
+
 /// A picture from core or a playlist, whole inside its box; empty until it arrives.
 pub(super) fn image(s: &State, src: Option<&str>, w: f32, h: f32) -> El {
     let b = el().size(w, h);
     let Some(src) = src.filter(|x| !x.is_empty()) else { return b };
-    let url = net::image(src, "w300");
+    let url = fitted(net::image(src, "w300"), w.max(h));
     match s.images.get(&s.handle, &url) {
         // A sport's mark from elsewhere than ESPN may be made for white paper.
         Some(img) if src.starts_with("/img/web/") => logo(b, &url, &img),
@@ -283,13 +289,14 @@ fn growth() -> f32 { 1.03 }
 
 /// On a TV, puts the remote on `key` once its page is up: a page that opens over the card it came from takes the card,
 /// and the remote's place with it.
+pub(super) fn land(tx: &mut Tx, key: String) { if on_tv() { tx.focus_when_shown(key, true); } }
+
 /// The rest of a list, asked for with a button that goes with the press: a remote goes on to `next`, the first of them.
 pub(super) fn show_more(s: &mut State, tx: &mut Tx, list: &str, next: &str) {
     s.live.more.insert(list.to_string());
     land(tx, next.to_string());
     tx.instant();
 }
-pub(super) fn land(tx: &mut Tx, key: String) { if on_tv() { tx.focus_when_shown(key, true); } }
 
 fn lifted(e: El) -> El { if on_tv() { e.focus_ring(2.0, 3.0, Color::WHITE) } else { e } }
 
