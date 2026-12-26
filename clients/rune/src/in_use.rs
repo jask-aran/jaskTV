@@ -160,4 +160,23 @@ mod tests {
         assert!(!u.refused("5XX: 503") && u.refused("Playback failed (HTTP 409)") && !u.refused("409"), "asked about once");
         assert!(address("live|a|1", false).ends_with("/api/direct?k=live%7Ca%7C1&ask=1") && !address("live|a|1", true).contains("ask"));
     }
+
+    #[test]
+    fn the_player_says_who_has_the_stream_and_ok_stops_it_there() {
+        let app = App::new(AppSpec::without_init("t", (960.0, 540.0), crate::ui::view));
+        let mut s = first_state(app.handle(), prefs::Prefs { welcomed: true, ..Default::default() }, None, true, true);
+        s.play(Playing { title: "Dune".into(), media_key: "movie|a|1".into(), ..Default::default() }, vec![]);
+        let h = Holder { device: "d".into(), name: "Living room TV".into(), title: "A very long programme name that has to take two lines on a small window".into(), can_stop: true, ..Default::default() };
+        let p = s.play.as_mut().unwrap();
+        (p.error, p.in_use.holder) = (Some(h.words()), Some(h));
+        let mut rt = rune::Runtime::new(s, crate::ui::view, (960.0, 540.0), rune::Env::new(true, 1.0));
+        rt.update(|_, tx| tx.focus_when_shown("retry-playback", true));
+        for _ in 0..30 { rt.frame(1.0 / 60.0); }
+        let r = rt.presented("retry-playback").expect("the button is shown").0;
+        assert!(r[0] > 200.0 && r[0] + r[2] < 760.0 && r[1] > 200.0 && r[1] + r[3] < 480.0, "in the middle: {r:?}");
+        assert_eq!(rt.core().focused_key().as_deref(), Some("retry-playback"));
+        rt.key(rune::KeyEvent { key: rune::Key::Enter, mods: Default::default() });
+        for _ in 0..5 { rt.frame(1.0 / 60.0); }
+        assert!(rt.state.play.as_ref().unwrap().in_use.stopping, "OK stops it there");
+    }
 }
