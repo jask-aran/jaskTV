@@ -146,7 +146,9 @@ pub(super) fn remote_line(s: &State, line: String, stops: Vec<(String, f32)>, fi
 /// The rows over the games: the tabs, the sports, and over a week what's on now.
 fn remote_top(s: &State, on_now: bool) {
     let g = &s.live;
-    let tabs = (0..3).map(|i| format!("live-tab-{i}")).chain(["Week", "Day", "Month"].map(|n| format!("sport-span-{n}"))).chain(["sport-choose".to_string()]).collect();
+    // As `spans` has them: a stop that isn't there would hold the remote up.
+    let day = !g.only.as_deref().is_some_and(|k| g.is_meeting(k));
+    let tabs = (0..3).map(|i| format!("live-tab-{i}")).chain(["Week", "Day", "Month"].into_iter().filter(|n| day || *n != "Day").map(|n| format!("sport-span-{n}"))).chain(["sport-choose".to_string()]).collect();
     remote_row(s, "live-tabs".into(), tabs, None, None);
     let sports = ["sport-all".to_string()].into_iter().chain(g.sport.followed.iter().filter(|k| g.sport_info(k).is_some()).map(|k| format!("sport-{k}"))).collect();
     remote_row(s, "live-sports".into(), sports, g.only.as_ref().map(|k| format!("sport-{k}")), Some("live-tab-0"));
@@ -1563,12 +1565,18 @@ fn save_choice(s: &mut State, tx: &mut Tx) {
         // The account's settings, which every device shares: sets in one order whoever writes them, countries as chosen.
         let sorted = |list: &[String]| { let mut l = list.to_vec(); l.sort(); l };
         let body = serde_json::json!({ "followedSports": sorted(&d.sports), "followedTeams": sorted(&d.teams), "liveRegions": d.regions });
+        let kept = d.clone();
         // Shown at once; the schedule for a new sport follows.
         s.live.sport.followed = s.live.sport.sports.iter().filter(|i| d.sports.contains(&i.key)).map(|i| i.key.clone()).collect();
         s.live.sport.teams = d.teams;
         s.live.sport.regions = d.regions.clone();
         if s.live.only.as_ref().is_some_and(|k| !s.live.sport.followed.contains(k)) { s.live.only = None; }
-        net::post_then(&s.handle, "/api/settings", body.to_string(), |s, r, _| {
+        net::post_then(&s.handle, "/api/settings", body.to_string(), move |s, r, tx| {
+            // Back to the choice as it was made, to press Done again: what's read next is the old one.
+            if r.is_err() && s.play.is_none() && s.dest.is_live_page() && s.live.draft.is_none() {
+                s.live.draft = Some(kept);
+                s.live_view(View::Choose, tx);
+            }
             s.live.error = r.is_err().then_some("Couldn’t save your sports. Check your connection.");
             s.live.sport_at = 0.0;
             s.live.tv_at = 0.0;
@@ -1584,7 +1592,8 @@ pub(super) fn choose_page(s: &State, w: f32) -> El {
     let d = g.draft.clone().unwrap_or_default();
     let title = 30.0;
     let done = pick("choose-done".into(), "Done", true).stop().on_press(|s: &mut State, tx: &mut Tx| save_choice(s, tx));
-    let mut page = scroll_page(p, 16.0).child(row().w(p.width).items_center().child(label("Your sports", title, 700.0, c(INK)).grow(1.0)).child(done));
+    let mut page = scroll_page(p, 16.0).child(row().w(p.width).items_center().child(label("Your sports", title, 700.0, c(INK)).grow(1.0)).child(done))
+        .children(g.error.map(|e| label(e, 14.0, 400.0, c(0xFF9A8A)).wrap()));
     let (cols, tile) = match p.fit { Fit::Phone => p.columns(p.width, 104.0, 10.0), _ => p.columns(p.width, 170.0, 12.0) };
     let (gap, h) = if p.phone() { (10.0, 92.0) } else { (12.0, 112.0) };
     remote_row(s, "choose-done".into(), vec!["choose-done".into()], None, None);

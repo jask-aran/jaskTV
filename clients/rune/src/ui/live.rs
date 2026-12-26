@@ -615,6 +615,7 @@ impl State {
         let Some(c) = self.live.data.channels.get(ci) else { return };
         if !self.prefs.hidden_unlocked && self.prefs.hidden.contains(&c.category) { return; }
         self.live.spare.clear();
+        self.live.tried = 0;
         self.live.offer = Some(Offer::stream(&c.key, &c.name));
         let item = Playing {
             title: c.name.clone(),
@@ -1094,14 +1095,7 @@ fn logo(s: &State, ch: &Channel, size: f32) -> El {
     }
 }
 
-fn watch(s: &mut State, ci: usize) {
-    // Keep channel up and down working from here: the channel has to be in the guide's current list.
-    if !s.live.rows.contains(&ci) {
-        s.live.group = Group::All;
-        s.live.filter();
-    }
-    s.tune_channel(ci);
-}
+fn watch(s: &mut State, ci: usize) { s.tune_channel(ci); }
 
 /// A saved channel: its logo, name and what's on, as the Compose app's My TV tiles.
 fn channel_tile(s: &State, ci: usize, w: f32) -> El {
@@ -1176,6 +1170,8 @@ impl State {
     fn poll_feeds(&mut self, tx: &mut Tx) {
         let clock = self.clock;
         let g = &mut self.live;
+        // The page was closed since, and read less often: its scores are old.
+        if g.view_is_sport() && g.sport_at > clock + 300.0 && g.sport_at < f64::MAX { g.sport_at = clock; }
         if matches!(g.tab(), View::Sport) && !g.sport_pending && clock >= g.sport_at { self.load_sport(); }
         if matches!(self.live.tab(), View::Sport) && self.live.span == Span::Month && self.live.sport.loaded { self.load_month(month_first(day_of(self.live.now), self.live.month)); }
         self.load_open_game();
@@ -1226,7 +1222,8 @@ impl State {
             match r {
                 Ok(on) => {
                     let f = on.feed(now());
-                    g.sport_at = s.clock + if f.loading { 2.0 } else if f.events.iter().any(|e| e.live) { 60.0 } else { 300.0 };
+                    // Read only for the reminders when the page isn't open: now and then.
+                    g.sport_at = s.clock + if f.loading { 2.0 } else if !g.view_is_sport() { 1800.0 } else if f.events.iter().any(|e| e.live) { 60.0 } else { 300.0 };
                     g.sport = f;
                 }
                 Err(_) => g.sport_at = s.clock + 15.0,
@@ -1283,6 +1280,7 @@ impl State {
         // Broadcasts run late, so a few minutes over.
         let minutes = (end.min(now()) - start) / MIN + 5;
         self.live.spare.clear();
+        self.live.tried = 0;
         self.live.offer = None;
         self.play(Playing { title: title.to_string(), subtitle: Some(channel.to_string()), media_key: format!("past|{key}|{start}|{minutes}"), ..Default::default() }, vec![]);
     }
@@ -1318,7 +1316,6 @@ impl State {
         // Teams' games are only known from the schedule, so it's read now and then when nothing else asks for it.
         if !self.prefs.remind_teams.is_empty() && !self.live.sport_pending && self.clock >= self.live.sport_at {
             self.load_sport();
-            if !self.live.view_is_sport() { self.live.sport_at = self.clock + 1800.0; }
         }
         let t = now();
         let due = |at: i64| (0..15 * MIN).contains(&(t - at));

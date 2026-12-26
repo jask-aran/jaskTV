@@ -288,6 +288,9 @@ pub struct Play {
     was_playing: bool,
     #[cfg(engine)]
     recovery_tries: u32,
+    /// When the last of them was (on `clock`).
+    #[cfg(engine)]
+    recovered_at: f64,
     #[cfg(engine)]
     pause_after_recovery: bool,
     /// Controls show until this time (on the poll clock); moving the pointer brings them back.
@@ -577,6 +580,20 @@ fn sign_up_page(pairing: Option<&str>) -> String {
 fn emailed_code(url: &str) -> Option<&str> {
     let code = url.split_once("/open/")?.1.split(['?', '#', '/']).next()?;
     (code.len() == 6 && code.bytes().all(|c| c.is_ascii_digit())).then_some(code)
+}
+
+/// Why core didn't do what was asked, if it didn't.
+fn refusal(r: Result<serde_json::Value, String>, what: &str) -> Option<String> {
+    match r {
+        Ok(v) => v["error"].as_str().map(|e| format!("{what} ({e})")),
+        Err(e) => Some(format!("{what} ({e})")),
+    }
+}
+
+/// The code in an invitation's link: one that a signed-in device shows for another to use.
+fn invitation(link: &str) -> Option<String> {
+    let code: String = link.split_once("#invite=")?.1.chars().take_while(|c| c.is_ascii_alphanumeric()).collect();
+    (code.len() == 8).then_some(code)
 }
 
 /// Whether this /health answer is the transition into the account: the account
@@ -962,6 +979,10 @@ pub struct State {
     /// once checked, (code, device name, fingerprint) awaiting confirmation.
     pub approve_code_edit: TextEdit,
     pub approve_pending: Option<(String, String, String)>,
+    /// The last sign-in code that was scanned, and the key its QR code has.
+    approve_scanned: Option<(String, String)>,
+    /// When a title or person page that couldn't be loaded is asked for again (on `clock`).
+    pub(crate) page_retry: Option<f64>,
     /// A join invitation this signed-in device is showing (code, QR module rows, poll deadline).
     pub join_showing: Option<(String, Vec<String>, f64)>,
     join_poll_at: f64,
@@ -3105,7 +3126,15 @@ impl State {
         self.qr_for_server = false;
         self.approve_pending = None;
         self.open_settings(ui::settings::Page::Account, tx);
-        self.route_qr_text(url);
+        // A code for this device to use puts it, and the playlists on it, on the account of whoever made the code. A link
+        // can come from anyone, so it only fills the code in, for a press on Continue.
+        match invitation(&url).filter(|_| !self.in_account()) {
+            Some(code) => {
+                self.approve_code_edit = TextEdit::new(&code);
+                self.account_note = Some("This link puts this device, with its playlists, on the account of whoever sent it. Press Continue only if you know whose it is.".into());
+            }
+            None => self.route_qr_text(url),
+        }
         self.handle.wake();
     }
 
@@ -3180,6 +3209,8 @@ impl State {
     pub(crate) fn claim_typed(&mut self) {
         let code: String = self.approve_code_edit.text.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_uppercase();
         if code.len() != 8 { self.account_note = Some("That code isn’t 8 characters. Check the other device and try again.".into()); return; }
+        // Used up: left there, it would be checked as another device's once this one is in.
+        self.approve_code_edit = TextEdit::new("");
         self.join_scan_claim(String::new(), code);
     }
 
@@ -3608,11 +3639,15 @@ impl State {
 
     pub fn set_playlist_enabled(&mut self, uid: String, enabled: bool) {
         let body = serde_json::json!({ "enabled": enabled }).to_string();
-        net::post_then(&self.handle, &format!("/api/playlists/{}/enabled", enc(&uid)), body, |s: &mut State, _, _| s.load_playlists());
+        net::post_then(&self.handle, &format!("/api/playlists/{}/enabled", enc(&uid)), body, |s: &mut State, r, _| {
+            s.playlist_note = refusal(r, "Couldn’t change that playlist");
+            s.load_playlists();
+        });
     }
 
     pub fn remove_playlist(&mut self, uid: String) {
-        net::post_then(&self.handle, &format!("/api/playlists/{}/remove", enc(&uid)), "{}".to_string(), |s: &mut State, _, tx| {
+        net::post_then(&self.handle, &format!("/api/playlists/{}/remove", enc(&uid)), "{}".to_string(), |s: &mut State, r, tx| {
+            s.playlist_note = refusal(r, "Couldn’t remove that playlist");
             s.load_playlists();
             s.load_home(0, tx.clock()); s.load_home(1, tx.clock()); s.load_library();
         });
@@ -3708,7 +3743,7 @@ impl State {
             self.account_note = Some("That code isn’t 8 characters. Check the other device and try again.".into());
             return;
         }
-        let body = serde_json::json!({ "code": code }).to_string();
+        let body = serde_json::json!({ "code": code, "key": self.scanned_key(&code) }).to_string();
         net::post_then(&self.handle, "/account/pair-info", body, move |s, r, _| {
             match r {
                 Ok(v) if v["error"].as_str().is_none() => {
@@ -3723,6 +3758,11 @@ impl State {
         });
     }
 
+    /// The device's own key from its QR code, where that is how the code got here: core lets in no other.
+    fn scanned_key(&self, code: &str) -> String {
+        self.approve_scanned.as_ref().filter(|(c, _)| c == code).map(|(_, k)| k.clone()).unwrap_or_default()
+    }
+
     /// Approves the checked device: this phone seals the account key to it (via core), and it signs itself in.
     pub fn approve_pair_confirm(&mut self) {
         // Re-check sign-in at confirm time (the pending check may predate a
@@ -3734,7 +3774,7 @@ impl State {
             return;
         }
         let Some((code, _, fingerprint)) = self.approve_pending.clone() else { return };
-        let body = serde_json::json!({ "code": code, "fingerprint": fingerprint }).to_string();
+        let body = serde_json::json!({ "code": code, "fingerprint": fingerprint, "key": self.scanned_key(&code) }).to_string();
         net::post_then(&self.handle, "/account/pair-approve", body, move |s, r, _| {
             match r {
                 Ok(v) if v["error"].as_str().is_none() => {
@@ -3797,13 +3837,9 @@ impl State {
             self.qr_note("Scan cancelled.".into());
             return;
         }
-        if let Some(pos) = t.find("#invite=") {
-            let code: String = t[pos + 8..].chars().take_while(|c| c.is_ascii_alphanumeric()).collect();
-            let server = t[..pos].trim_end_matches("/pair").to_string();
-            if code.len() == 8 {
-                self.join_scan_claim(server, code);
-                return;
-            }
+        if let Some(code) = invitation(&t) {
+            self.join_scan_claim(String::new(), code);
+            return;
         }
         if t.starts_with("jasktv://join?") {
             let gp = |key: &str| -> Option<String> {
@@ -3833,9 +3869,10 @@ impl State {
             self.pair_code_edit = TextEdit::new(&t);
             self.qr_note("Code scanned — tap Pair (check the server address above).".into());
         } else {
-            let raw = param("c").or_else(|| param("code")).unwrap_or(t);
+            let raw = param("c").or_else(|| param("code")).unwrap_or_else(|| t.clone());
             let code: String = raw.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_uppercase();
             self.approve_code_edit = TextEdit::new(&code);
+            self.approve_scanned = t.split_once("&k=").map(|(_, k)| (code.clone(), k.split('&').next().unwrap_or("").to_string()));
             if self.in_account() {
                 self.qr_note("Code scanned — checking…".into());
                 self.approve_pair_check();
@@ -3888,6 +3925,8 @@ impl State {
     /// with the last poll clock. The pairing callback uses `set_manual_server_at` with
     /// `Tx::clock()` instead.
     pub fn set_manual_server(&mut self, address: String, secret: String) {
+        // Nothing typed isn't "go back to running on its own", which has no secret either and only its own button asks for.
+        if address.trim().is_empty() && !secret.trim().is_empty() { self.account_note = Some("Enter the server’s address.".into()); return; }
         self.set_manual_server_at(address, secret, self.clock);
     }
 
@@ -3929,11 +3968,20 @@ impl State {
         self.check_account();
     }
 
+    /// Whether a page with this device's sign-in code is open: the sign-in page, or Settings' own.
+    fn shows_code(&self) -> bool {
+        let on_account = self.dest == Dest::Settings && self.open.is_empty() && self.settings_page.is_none_or(|p| p == ui::settings::Page::Account)
+            && (self.settings_page.is_some() || ui::settings::beside());
+        (self.show_sign_in || on_account) && !self.in_account()
+    }
+
     /// Asks core whether it's in the account; once it joins, Home loads.
     fn check_account(&mut self) {
         self.account_request = self.account_request.wrapping_add(1);
         let request = self.account_request;
-        net::get(&self.handle, "/health", move |s: &mut State, r: Result<Account, String>, tx| {
+        // Core makes this device's sign-in code only while a page shows it.
+        let path = if self.shows_code() { "/health?pair=1" } else { "/health" };
+        net::get(&self.handle, path, move |s: &mut State, r: Result<Account, String>, tx| {
             if !account_response_fresh(request, s.account_request) { return; }
             let Ok(a) = r else { return };
             let joined = !s.signed_in() && a.account != "signing_in";
@@ -4015,7 +4063,10 @@ impl State {
         if email.is_empty() || password.is_empty() { self.sign_in_note = Some("Enter your email and password".into()); return; }
         self.signing_in = true;
         self.sign_in_note = None;
-        net::post_then(&self.handle, "/account/login", serde_json::json!({ "email": email, "password": password }).to_string(), |s: &mut State, r, tx| {
+        let asked = self.sign_asked;
+        net::post_then(&self.handle, "/account/login", serde_json::json!({ "email": email, "password": password }).to_string(), move |s: &mut State, r, tx| {
+            // Another step is showing by now, and this isn't about it.
+            if s.sign_asked != asked && !r.as_ref().is_ok_and(|v| v["ok"] == true) { return; }
             s.signing_in = false;
             match r {
                 Ok(v) if v["ok"] == true => {
@@ -4979,7 +5030,7 @@ impl State {
     /// TV branch of `on_key`, and poll adds its own layout test.)
     fn up_hold_blocked(&self) -> bool {
         let blocked = self.play.is_some() || self.tv_keys || self.tv_keyboard_system
-            || self.show_sign_in || self.welcome_shown() || self.scanning_qr
+            || self.show_sign_in || self.recovery.is_some() || self.welcome_shown() || self.scanning_qr
             || self.pin_entry.is_some() || self.menu.is_some() || self.downloads_open || self.tv_context.is_some()
             || self.open.last().is_some_and(|o| o.sources.is_some())
             || self.show_sources_open || self.show_season_download_open;
@@ -5519,6 +5570,7 @@ impl State {
                 let key = entry.card.key.clone();
                 net::get(&self.handle, &format!("/api/owned-title?key={}", enc(&key)), move |s: &mut State, r: Result<TitlePage, String>, tx| {
                     if s.open.is_empty() { tx.live_only(); } // as below
+                    if r.is_err() { s.page_retry = Some(s.clock + 3.0); }
                     if let Ok(page) = r {
                         let season = page.merged().first().map(|(e, _)| e.season).unwrap_or(1);
                         for o in s.open.iter_mut().filter(|o| o.card.key == key) { o.season = season; o.page = Some(page.clone()); }
@@ -5544,7 +5596,7 @@ impl State {
             // Asked for ahead, while its card has focus: only an open title page shows any of it.
             if s.open.is_empty() { tx.live_only(); }
             let current = |(at, o): &(f64, Open)| *at == stamp && matches(o);
-            let Ok(page) = r else { s.titles.retain(|item| !current(item)); return };
+            let Ok(page) = r else { s.titles.retain(|item| !current(item)); s.page_retry = Some(s.clock + 3.0); return };
             let eps = page.merged();
             let season = page.continuation.as_ref().and_then(|w| w.season).or_else(|| eps.first().map(|(e, _)| e.season)).unwrap_or(1);
             if let Some((_, cached)) = s.titles.iter_mut().find(|item| current(item)) {
@@ -5659,8 +5711,12 @@ impl State {
             let stop = title_entry_stop_key(self);
             tx.focus_when_shown(stop, true);
         }
+        self.load_person(id);
+    }
+
+    fn load_person(&mut self, id: i64) {
         net::get(&self.handle, &format!("/meta/tmdb/person/{id}?append_to_response=combined_credits"), move |s: &mut State, r: Result<serde_json::Value, String>, _| {
-            let Ok(v) = r else { return };
+            let Ok(v) = r else { s.page_retry = Some(s.clock + 3.0); return };
             let page = PersonPage::from_tmdb(&v);
             for o in s.open.iter_mut() {
                 if let Some((pid, slot @ None)) = &mut o.person { if *pid == id { *slot = Some(page.clone()); } }
@@ -6477,7 +6533,6 @@ impl State {
         self.cancel_tv_holds();
         self.clear_card_grow();
         self.pin_entry = None;
-        self.sleep = None;
         self.play_focus_pending = true;
         self.images.on_route_change();
         self.stamp_play_identity(&mut item, &mut queue);
@@ -6499,6 +6554,8 @@ impl State {
             tail_match: LiveMatcher::default(),
             #[cfg(engine)]
             recovery_tries: 0,
+            #[cfg(engine)]
+            recovered_at: 0.0,
             #[cfg(engine)]
             pause_after_recovery: false,
             shown_until: self.clock + 3.0, controls_pinned: false, tv_controls_hidden: false, scrub: None, hover_at: None, error: None, retry_requested: false, retry_at: 0.0,
@@ -6617,6 +6674,8 @@ impl State {
     /// Leaves the player, and full screen with it: the window's frame (caption buttons, resize edges, snap) only
     /// comes back when Rune leaves full screen.
     pub fn stop(&mut self, tx: &mut Tx) {
+        // The sleep timer is for the evening, not the episode: the next one starting keeps it, leaving the player ends it.
+        self.sleep = None;
         self.flush_volume();
         #[cfg(engine)]
         devices::playback_changed(self);
@@ -7588,8 +7647,7 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let stale = s.stale_library || s.dest.home().is_some_and(|i| s.stale_homes[i]);
     // Keep the pairing code fresh while the sign-in page is open: the core mints a new code
     // when one expires, and this poll brings it to the page within a few seconds.
-    let on_account = s.dest == Dest::Settings && s.open.is_empty() && s.settings_page.is_none_or(|p| p == ui::settings::Page::Account) && (s.settings_page.is_some() || ui::settings::beside());
-    let pairing_wait = (s.show_sign_in || on_account) && !s.in_account();
+    let pairing_wait = s.shows_code();
     let waiting = syncing || stale || s.account.is_none() || pairing_wait || (s.dest.home().is_some_and(|i| s.scope[i] == 1 && s.server_media_pending(i)))
         || (!no_playlists_no_account && s.dest.home().is_some_and(|i| s.homes[i].as_ref().is_none_or(|h| !h.catalogue_ready && h.all.is_empty() && h.shelves.is_empty())));
     let every = if waiting { if now < 10.0 { 0.5 } else { 3.0 } } else { 30.0 };
@@ -7597,6 +7655,8 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if waiting { tx.wake_after(std::time::Duration::from_secs_f64(every)); }
     if now - s.account_at > every {
         s.account_at = now;
+        // The account server didn't say how it signs people in: asked again.
+        if s.show_sign_in && s.sign_codes.is_none() { s.load_sign_in_methods(); }
         s.check_account();
         // Home again while it isn't there (core may still be fetching the account's playlists), or
         // while showing startup's cached copy so the live one replaces it once the catalogue is ready.
@@ -7855,12 +7915,29 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         s.sync_desktop_header();
         changed = true;
     }
+    // A page whose request failed (core still reading the playlists, say) said "Loading…" for good.
+    if let Some(at) = s.page_retry {
+        if now >= at {
+            s.page_retry = None;
+            match s.open.last().map(|o| (o.card.clone(), o.page.is_none(), o.person.as_ref().map(|(id, page)| (*id, page.is_none())))) {
+                Some((_, _, Some((id, true)))) => s.load_person(id),
+                Some((card, true, None)) => { let _ = s.title(card); }
+                _ => {}
+            }
+        } else {
+            tx.wake_after(std::time::Duration::from_secs_f64(at - now));
+        }
+    }
     if let Some(due) = s.search_due {
         if now >= due {
             s.search_due = None;
             let generation = s.search_generation;
             net::get(&s.handle, &format!("/api/search?q={}", enc(&s.searched)), move |s: &mut State, r: Result<Vec<Card>, String>, _| {
-                if s.search_generation == generation { s.results = Some(r.unwrap_or_default()); s.bump_listing_rev(); }
+                if s.search_generation != generation { return; }
+                // Not "nothing matches": it wasn't looked for. Again in a moment.
+                let Ok(found) = r else { s.search_due = Some(s.clock + 3.0); return };
+                s.results = Some(found);
+                s.bump_listing_rev();
             });
         } else {
             tx.wake_after(std::time::Duration::from_secs_f64(due - now));
@@ -7999,16 +8076,20 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                     tx.wake_after(std::time::Duration::from_millis(250));
                     return true;
                 }
-                if !p.is_live() && (was_opened || p.recovery_tries > 0) && p.recovery_tries < 2 {
+                let live = p.is_live();
+                let most = if live { 4 } else { 2 };
+                if (was_opened || p.recovery_tries > 0) && p.recovery_tries < most {
+                    let at = if live { 0.0 } else { at };
                     p.recovery_tries += 1;
+                    p.recovered_at = now;
                     save_position(&s.handle, p, false);
                     p.offset = at;
                     p.opened = false;
                     p.pause_after_recovery |= !was_playing;
                     flush_tap(p);
                     reset_tap(p);
-                    let url = net::url(&format!("/api/direct?k={}", enc(&p.item.media_key)));
-                    p.video = Some(backend::open(url, at, waker.clone(), prefs.clone(), std::time::Duration::from_secs(1)));
+                    // Asked for as the first time: another device may have taken the stream, and is not cut off.
+                    p.video = Some(backend::open(p.address(), at, waker.clone(), prefs.clone(), std::time::Duration::from_secs(p.recovery_tries.into())));
                     p.apply_volume();
                     tx.wake_after(std::time::Duration::from_millis(250));
                     return true;
@@ -8022,7 +8103,7 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                     p.busy_tries += 1;
                     eprintln!("jasktv: the provider is busy ({why}); trying again ({})", p.busy_tries);
                     let at = if p.is_live() { 0.0 } else { p.checkpoint };
-                    let url = net::url(&format!("/api/direct?k={}", enc(&p.item.media_key)));
+                    let url = p.address();
                     flush_tap(p);
                     reset_tap(p);
                     // 2 s apart, about 20 s in all: providers can take that long to let go of a closed stream.
@@ -8048,8 +8129,20 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 tx.wake_after(std::time::Duration::from_millis(250));
                 return true;
             }
-            if v.ended() {
-                if p.is_live() {
+            // It has played well since: a drop later in a long film is a first one again.
+            if p.recovery_tries > 0 && v.playing() && !v.loading() && now - p.recovered_at > 60.0 { p.recovery_tries = 0; }
+            // With autoplay off a film stays at its end, once.
+            if v.ended() && (p.is_live() || s.prefs.autoplay || v.playing()) {
+                // Many providers close a channel's connection now and then. Only one that stays closed has ended.
+                if p.is_live() && p.recovery_tries < 4 {
+                    p.recovery_tries += 1;
+                    p.recovered_at = now;
+                    p.opened = false;
+                    flush_tap(p);
+                    reset_tap(p);
+                    p.video = Some(backend::open(p.address(), 0.0, waker.clone(), prefs.clone(), std::time::Duration::from_secs(p.recovery_tries.into())));
+                    p.apply_volume();
+                } else if p.is_live() {
                     p.error = Some("The live broadcast ended.".into());
                     p.video = None;
                 } else if s.prefs.autoplay { s.next(tx); } else { v.set_playing(false); }
@@ -8694,6 +8787,8 @@ fn on_key_inner(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         // Let the modal TV keyboard dismiss itself and restore focus to its trigger.
         return false;
     }
+    // The recovery code's page covers the one behind it, and is left by its own button.
+    if matches!(&ev.key, Key::Escape) && s.recovery.is_some() && s.in_account() && s.play.is_none() { return true; }
     if matches!(&ev.key, Key::Escape) && s.show_sign_in && !s.scanning_qr && s.recovery.is_none() {
         if !tx.key_repeat() { s.sign_in_back(tx); }
         return true;
@@ -8872,12 +8967,12 @@ fn setup_diagnostic(s: &mut State, waker: Waker, st: char) {
     }
 }
 
-#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen(start))]
 /// The door `main.rs` opens on Windows, where the app is a library beside a small exe.
 #[cfg(windows)]
 #[unsafe(no_mangle)]
 pub extern "C" fn jasktv_start() { start(); }
 
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen(start))]
 pub fn start() {
     startup::begin();
     // Android diagnostics first, before `App::new`/any GPU init: forward `debug.jasktv.*` system
@@ -9106,7 +9201,7 @@ fn first_state(handle: AppHandle<State>, prefs: prefs::Prefs, prefs_note: Option
         playlists: None, playlist_note: None, adding_playlist: false, pl_kind: 0,
         pl_name: TextEdit::new(""), pl_url: TextEdit::new(""), pl_user: TextEdit::new(""),
         pl_pass: TextEdit::new("").secure(), pl_mac: TextEdit::new(""),
-        tmdb_key_edit: TextEdit::new("").secure(), tmdb_hint: None, pair_code_edit: TextEdit::new(""), approve_code_edit: TextEdit::new(""), approve_pending: None, join_showing: None, join_poll_at: 0.0, scanning_qr: false, qr_for_server: false, qr_started_at: 0.0, qr_last_frame: 0.0, qr_camera_since: 0.0, qr_camera_try: 0.0, qr_preview: None, qr_preview_ver: 0,
+        tmdb_key_edit: TextEdit::new("").secure(), tmdb_hint: None, pair_code_edit: TextEdit::new(""), approve_code_edit: TextEdit::new(""), approve_pending: None, approve_scanned: None, page_retry: None, join_showing: None, join_poll_at: 0.0, scanning_qr: false, qr_for_server: false, qr_started_at: 0.0, qr_last_frame: 0.0, qr_camera_since: 0.0, qr_camera_try: 0.0, qr_preview: None, qr_preview_ver: 0,
         omdb_key_edit: TextEdit::new("").secure(), omdb_hint: None, server_health: None, discovered: Vec::new(),
         server_addr_edit: TextEdit::new(""), server_secret_edit: TextEdit::new("").secure(),
         jellyfin_address: TextEdit::new(""), jellyfin_user: TextEdit::new(""), jellyfin_password: TextEdit::new("").secure(),

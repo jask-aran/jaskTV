@@ -363,7 +363,9 @@ impl Exo {
                     // intent (true on a fresh open) so it is honored rather than discarded.
                     // While the display is matched it only loads.
                     let held = matching.load(Ordering::Acquire);
-                    crate::android::exo_set_playing(generation, want.load(Ordering::Acquire) && !held);
+                    // Nor when the app was left meanwhile: the host dropped that pause, not knowing this stream yet.
+                    let left = STOPPED_GEN.load(Ordering::Acquire) == generation;
+                    crate::android::exo_set_playing(generation, want.load(Ordering::Acquire) && !held && !left);
                     if held {
                         match_frame_rate(&Matching { generation, url: &url, live: url_is_live(&url), closed: &closed, want: &want, volume: &volume, begin_at: &begin_at });
                         matching.store(false, Ordering::Release);

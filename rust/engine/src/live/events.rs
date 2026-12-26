@@ -277,14 +277,14 @@ impl Squad {
     }
 
     fn playing(event: &SportEvent) -> Option<Squad> {
-        let alone = ["tennis", "ufc", "boxing", "wwe", "golf"].contains(&event.sport.as_str());
+        let alone = ["tennis", "golf", "ufc", "pfl", "boxing", "wwe", "darts", "snooker"].contains(&event.sport.as_str());
         if event.sides.len() < 2 || alone {
             return None;
         }
         let names = event.sides.iter().flat_map(|s| s.names.iter().map(String::as_str)).chain([event.title.as_str(), event.league.as_str()]);
         let mut squad = Squad::of(&names.map(names::words).collect::<String>());
         let league = names::words(&event.league);
-        squad.women |= event.sport == "wsl" || [" wnba ", " nwsl ", " wsl ", " wpl ", " wbbl ", " wncl ", " liga f "].iter().any(|l| league.contains(l));
+        squad.women |= matches!(event.sport.as_str(), "wsl" | "wnba") || [" wnba ", " nwsl ", " wsl ", " wpl ", " wbbl ", " wncl ", " liga f "].iter().any(|l| league.contains(l));
         Some(squad)
     }
 }

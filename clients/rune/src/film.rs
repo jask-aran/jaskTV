@@ -192,7 +192,10 @@ impl Shared {
             st = lock(&self.state);
             (st.connections, st.jumps_kept) = (remote.connections, remote.jumps_kept);
             if let Some(size) = remote.size() && st.size != Some(size) {
-                if st.size.is_some() {
+                let another = st.size.replace(size).is_some();
+                self.moved.notify_all();
+                // The first answer has the size and the first bytes, which came off the connection and are kept.
+                if another {
                     // What was kept is of another file: start over, and have the player do so too.
                     if let Some(file) = &self.file { let _ = std::fs::remove_file(file); }
                     st.blocks.clear();
@@ -200,10 +203,8 @@ impl Shared {
                     st.coming = 0..0;
                     (st.from_disk, st.playing, st.want) = (false, false, 0);
                     st.failed = Some(Fail::Network);
+                    continue;
                 }
-                st.size = Some(size);
-                self.moved.notify_all();
-                continue;
             }
             match got {
                 Ok(Got::Bytes(n)) => { st.add(at, &buf[..n]); st.network += n as u64; self.moved.notify_all(); }

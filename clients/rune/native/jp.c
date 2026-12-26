@@ -243,6 +243,8 @@ static void tap_append(Jp *j, const short *src, int n, double t) {
         AcquireSRWLockExclusive(&j->tap_lock);
     }
     if (j->tap_pts < 0.0 && t >= 0.0) j->tap_pts = t;
+    // More than the ring holds (a sound track that claims a tiny sample rate): only the end of it stays.
+    if (n > TAP_CAP) { j->tap_total += (unsigned long long)(n - TAP_CAP); src += n - TAP_CAP; n = TAP_CAP; }
     int pos = (int)(j->tap_total % TAP_CAP);
     int first = TAP_CAP - pos < n ? TAP_CAP - pos : n;
     memcpy(j->tap + pos, src, (size_t)first * sizeof(short));
@@ -291,6 +293,7 @@ static void tap32_append(Jp *j, const short *src, int n, double t) {
         AcquireSRWLockExclusive(&j->tap_lock);
     }
     if (j->tap_pts < 0.0 && t >= 0.0) j->tap_pts = t;
+    if (n > TAP32_CAP) { j->tap32_total += (unsigned long long)(n - TAP32_CAP); src += n - TAP32_CAP; n = TAP32_CAP; } // as in tap_append
     int pos = (int)(j->tap32_total % TAP32_CAP);
     int first = TAP32_CAP - pos < n ? TAP32_CAP - pos : n;
     memcpy(j->tap32 + pos, src, (size_t)first * sizeof(short));

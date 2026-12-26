@@ -248,7 +248,12 @@ fn move_to(s: &mut State, key: &str, to: usize) {
 fn save_order(s: &mut State, tx: &mut Tx) {
     if let Some(order) = s.live.order.take() {
         let keys: Vec<&String> = order.iter().map(|m| &m.key).collect();
-        net::post_then(&s.handle, "/api/live/mytv", serde_json::json!({ "cards": keys }).to_string(), |s, r, tx| {
+        net::post_then(&s.handle, "/api/live/mytv", serde_json::json!({ "cards": keys }).to_string(), move |s, r, tx| {
+            // Back to the order as it was made, to press Done again.
+            if r.is_err() && s.play.is_none() && s.dest.is_live_page() && s.live.order.is_none() {
+                s.live.order = Some(order);
+                s.live_view(View::Picker, tx);
+            }
             s.live.error = r.is_err().then_some("Couldn’t save your channels. Check your connection.");
             (s.live.refresh, s.live.tv_at) = (0.0, 0.0);
             s.poll_live(tx);
@@ -264,7 +269,8 @@ pub(super) fn picker_page(s: &State, w: f32) -> El {
     let order = g.order.as_deref().unwrap_or_default();
     let kind = g.channel_kind.unwrap_or("Main channels");
     let done = pick("picker-done".into(), "Done", true).stop().on_press(|s: &mut State, tx: &mut Tx| save_order(s, tx));
-    let mut page = scroll_page(p, 16.0).child(row().w(p.width).items_center().child(label("Your channels", 30.0, 700.0, c(INK)).grow(1.0)).child(done));
+    let mut page = scroll_page(p, 16.0).child(row().w(p.width).items_center().child(label("Your channels", 30.0, 700.0, c(INK)).grow(1.0)).child(done))
+        .children(g.error.map(|e| label(e, 14.0, 400.0, c(0xFF9A8A)).wrap()));
     let kinds: Vec<El> = KINDS.iter().filter(|(k, _)| *k == kind || !g.browse.of(k).is_empty()).map(|(k, _)| {
         pick(format!("pick-kind-{k}"), k, *k == kind).stop().on_press(move |s: &mut State, tx: &mut Tx| { s.live.channel_kind = Some(k); tx.instant(); })
     }).collect();

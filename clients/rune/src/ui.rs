@@ -5149,7 +5149,7 @@ fn title_page(s: &State, open: &crate::Open, w: f32, h: f32) -> El {
         }
         col().w_full().pb(60.0).gap(0.0).child(hero).child(below)
     };
-    if page.is_none() && card.tmdb.is_some() { body = body.child(el().pl(page_start() + inset).pr(page_right(inset)).child(label("Loading…", 14.0, 400.0, c(DIM)).wrap())); }
+    if page.is_none() && card.tmdb.is_some() { body = body.child(el().pl(page_start() + inset).pr(page_right(inset)).child(label(if s.page_retry.is_some() { "Couldn’t load this. Trying again…" } else { "Loading…" }, 14.0, 400.0, c(DIM)).wrap())); }
     if card.show && page.is_some() {
         if !eps.is_empty() { body = body.child(episodes(s, &eps, open.season, open.downloaded_only, card, d, w)); }
         else if !open.guide.is_empty() { body = body.child(guide(s, open, d, w)); }
@@ -7551,7 +7551,7 @@ fn source_line(s: &State, card: &Card, src: &Source, is_default: bool, episode: 
         tmdb: card.tmdb, show: card.show, season: episode.map(|e| e.0), episode: episode.map(|e| e.1),
         subtitle: card.show.then(|| card.title.clone()),
         start: src.position.as_ref().filter(|p| !p.finished()).map(|p| p.p)
-            .or_else(|| previous.and_then(|p| p.start)).filter(|at| probe.as_ref().is_none_or(|p| *at < (p.duration * 1000.0) as i64)),
+            .or_else(|| previous.and_then(|p| p.start)).filter(|at| probe.as_ref().is_none_or(|p| p.duration <= 0.0 || *at < (p.duration * 1000.0) as i64)),
         ..Default::default() };
     let file = src.file.clone().unwrap_or_default();
     let btn_h = if on_tv() { tv_metrics::SHEET_CHIP_H } else if compact() { 40.0 } else if narrow { 32.0 } else { 36.0 };
