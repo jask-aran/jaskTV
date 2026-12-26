@@ -116,6 +116,14 @@ pub(super) fn pick(key: String, name: &str, on: bool) -> El {
         .child(lit_ink(label(name, 14.0, 600.0, on_ink(on)))), on)
 }
 
+/// [`pick`] with an arrow after its name, or alone.
+pub(super) fn pick_with(key: String, name: &str, arrow: &'static rune::Icon) -> El {
+    lit(row().key(key).h(38.0).px(if name.is_empty() { 11.0 } else { 15.0 }).gap(8.0).radius(19.0).items_center().justify_center().cursor(Cursor::Pointer)
+        .fill(white(0.1)).hover_fill(white(0.18)).press_fill(white(0.26))
+        .children((!name.is_empty()).then(|| lit_ink(label(name, 14.0, 600.0, c(INK)).truncate().shrink())))
+        .child(lit_ink(icon(arrow, 15.0).color(c(INK)))), false)
+}
+
 /// [`pick`] with a sport's own mark before its name.
 pub(super) fn pick_sport(s: &State, key: String, info: &SportInfo, on: bool) -> El {
     let (h, mark) = (38.0, 21.0);

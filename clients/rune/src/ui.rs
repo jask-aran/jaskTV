@@ -8360,7 +8360,8 @@ fn desktop_dense_plan(
         speed: has_video && row_secondary,
         // Of a film or an episode its sources, of a live game or channel its streams.
         sources: has_tmdb && row_secondary,
-        episodes: has_tmdb && is_show && !live && row_secondary,
+        // Of a show its episodes, of a live stream what else is on.
+        episodes: (has_tmdb || live) && is_show && row_secondary,
         sleep: row_secondary,
         aspect: true,
         fullscreen,
@@ -8403,7 +8404,7 @@ fn desktop_dense_plan(
     enable!(speed = has_video && row_secondary);
     enable!(devices = embedded && row_secondary);
     enable!(sources = has_tmdb && row_secondary);
-    enable!(episodes = has_tmdb && is_show && !live && row_secondary);
+    enable!(episodes = (has_tmdb || live) && is_show && row_secondary);
     enable!(sleep = row_secondary);
     enable!(pip = pip);
     enable!(mute = true);
@@ -8583,7 +8584,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
         let desktop_time_w = player_time_width(&player_time_text(dur, dur, live), 14.0);
         desktop_dense_plan(
             bar_w_early, btn, bar_gap, desktop_time_w, compact, row_secondary, live,
-            !p.queue.is_empty(), direct_video, if live { s.can_choose_stream() } else { p.item.tmdb.is_some() }, p.item.show,
+            !p.queue.is_empty(), direct_video, if live { s.can_choose_stream() } else { p.item.tmdb.is_some() }, live || p.item.show,
             direct_cast, cfg!(not(target_os = "android")), s.sleep.is_some(), centre, direct_pip, tv,
         )
     };
@@ -8863,8 +8864,9 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
     let fraction = if dur > 0.0 { (at / dur) as f32 } else { 0.0 };
     let bar_w = (w - pad_l - pad_r).max(1.0);
     let mut title = col().gap(if phone { 2.0 } else { 3.0 }).grow(1.0).min_w(0.0).window_drag();
-    if let Some(series) = &p.item.subtitle {
-        title = title.child(label(series.clone(), if phone { 11.0 } else if tv { tv_metrics::PLAYER_SERIES } else { 13.0 }, 500.0, white(0.7)).truncate());
+    let (series, name) = live::player_title(s, p);
+    if let Some(series) = series {
+        title = title.child(label(series, if phone { 11.0 } else if tv { tv_metrics::PLAYER_SERIES } else { 13.0 }, 500.0, white(0.7)).truncate());
     }
     // Windowed, the row sits below a band that moves the window (Windows' caption buttons sit over its right end),
     // so the clock reaches the corner as in the Compose app.
@@ -8887,7 +8889,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
                 .tv()
                 .on_press(|s: &mut State, tx: &mut Tx| s.stop(tx)),
         )
-        .child(title.child(label(p.item.title.clone(), if phone { 18.0 } else if tv { tv_metrics::PLAYER_TITLE } else { 20.0 }, if tv { tv_metrics::PLAYER_TITLE_WEIGHT } else { 600.0 }, Color::WHITE).truncate()));
+        .child(title.child(label(name, if phone { 18.0 } else if tv { tv_metrics::PLAYER_TITLE } else { 20.0 }, if tv { tv_metrics::PLAYER_TITLE_WEIGHT } else { 600.0 }, Color::WHITE).truncate()));
     #[cfg(engine)]
     let top = {
         // The clock shrinks/truncates against the title (grow + min_w 0 above) and the
@@ -9134,7 +9136,8 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
                 Color::WHITE,
             ))) };
     if p.is_live() {
-        if dense_plan.skips {
+        // A game has no channel up and down: On now has the others.
+        if dense_plan.skips && s.can_zap() {
         for (word, key, step) in [("CH −", "channel-prev", -1), ("CH +", "channel-next", 1)] {
             buttons = buttons.child(
                 el().key(key).h(btn)
@@ -9257,12 +9260,12 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
     // formatted width (time_w, sized into the row by player_row_density above) and
     // refuses to shrink, so flex gives up spacer and gaps — never duration digits.
     if row_secondary && dense_plan.time {
-        let mut time_label = label(
-            player_time_text(at, dur, p.is_live()),
-            if tv { tv_metrics::PLAYER_TIME } else { 14.0 },
-            500.0,
-            white(0.9),
-        );
+        let size = if tv { tv_metrics::PLAYER_TIME } else { 14.0 };
+        // Red while it's live, grey once paused: it's behind then.
+        let mut time_label = if live {
+            row().gap(6.0).items_center().child(el().size(8.0, 8.0).radius(4.0).fill(if playing { c(0xFF5A62) } else { white(0.5) }))
+                .child(label("Live", size, 700.0, white(if playing { 0.95 } else { 0.6 })))
+        } else { label(player_time_text(at, dur, false), size, 500.0, white(0.9)) };
         if tv { time_label = time_label.w(time_w).min_w(time_w).shrink_by(0.0); }
         buttons = buttons.child(time_label.pl(6.0));
     }
@@ -9346,6 +9349,10 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
     if p.is_live() && dense_plan.sources {
         buttons = buttons.child(player_circle(&icons::LAYERS, "Streams", btn).key("player-streams").tv()
             .on_press(|s: &mut State, tx: &mut Tx| s.open_player_streams("player-streams", tx)));
+    }
+    if p.is_live() && dense_plan.episodes {
+        buttons = buttons.child(player_circle(&icons::LIBRARY, "On now", btn).key("player-on-now").tv()
+            .on_press(|s: &mut State, tx: &mut Tx| s.open_on_now("player-on-now", tx)));
     }
     // Sources and Episodes popovers (VOD with a known title; episodes only for shows).
     if p.item.tmdb.is_some() && !p.is_live() && row_secondary {
@@ -9495,7 +9502,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
             .justify_end()
             .gradient(black(0.0), black(0.75));
         let bottom = if p.is_live() {
-            bottom
+            bottom.children(live::player_strip(s, bar_w, if tv { 0.85 } else if phone { 0.88 } else { 1.0 }))
         } else {
             bottom.child(seek)
         };
@@ -9683,6 +9690,14 @@ fn player_more_sheet(s: &State, p: &Play, w: f32, h: f32, pad_t: f32, pad_b: f32
     let mut body = col().w_full().gap(2.0).px(if tv { 4.0 } else { 6.0 }).pb(if tv { 6.0 } else { 8.0 });
     let live = p.is_live();
     if live {
+        body = body.child(row_btn("more-on-now", &icons::LIBRARY, "On now", None, "On now")
+            .on_press(|s: &mut State, tx: &mut Tx| s.open_on_now("player-more", tx)));
+    }
+    if live && s.can_choose_stream() {
+        body = body.child(row_btn("more-streams", &icons::LAYERS, "Streams", None, "Streams")
+            .on_press(|s: &mut State, tx: &mut Tx| s.open_player_streams("player-more", tx)));
+    }
+    if live && s.can_zap() {
         body = body.child(
             row_btn("more-ch-prev", &icons::CHEVRON_LEFT, "Previous channel", None, "Previous channel (←)")
                 .on_press(|s: &mut State| {
@@ -9697,10 +9712,6 @@ fn player_more_sheet(s: &State, p: &Play, w: f32, h: f32, pad_t: f32, pad_b: f32
                     s.channel(1);
                 }),
         );
-        if s.can_choose_stream() {
-            body = body.child(row_btn("more-streams", &icons::LAYERS, "Streams", None, "Streams")
-                .on_press(|s: &mut State, tx: &mut Tx| s.open_player_streams("player-more", tx)));
-        }
     }
     #[cfg(engine)]
     if let Some(v) = &p.video {

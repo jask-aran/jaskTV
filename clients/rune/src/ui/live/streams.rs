@@ -2,6 +2,7 @@
 //! it was the last time it played here. Opened with "All 12 streams", by holding a way to watch (OK, a finger or a right
 //! click), and by the player's Streams button. The menu a held programme opens is here too.
 use super::*;
+use super::whatson::mark;
 use crate::{TvContextAction, TvFocusContext};
 use std::rc::Rc;
 
@@ -27,10 +28,19 @@ pub(super) struct Choice {
     pub keys: Vec<String>,
     /// What the player says it's on.
     pub on: String,
+    /// On now: whose it is, and where it goes.
+    pub logo: Option<String>,
+    pub go: Option<player::Go>,
 }
 
 /// `over`: it's the player's, and goes when the player does.
-pub(super) struct Sheet { offer: Offer, rows: Vec<Choice>, over: bool }
+pub(super) struct Sheet { offer: Offer, pub rows: Vec<Choice>, over: bool }
+
+impl Sheet {
+    /// The player's list of what else is on.
+    pub(super) fn on_now(rows: Vec<Choice>) -> Sheet { Sheet { offer: Offer { title: "On now".into(), ..Default::default() }, rows, over: true } }
+    pub(super) fn is_on_now(&self) -> bool { self.over && self.offer.ways.is_empty() }
+}
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
@@ -113,7 +123,7 @@ impl Offer {
 
 impl State {
     /// The stream the player has.
-    fn live_key(&self) -> Option<&str> { self.play.as_ref().and_then(|p| p.item.media_key.strip_prefix("live|")) }
+    pub(super) fn live_key(&self) -> Option<&str> { self.play.as_ref().and_then(|p| p.item.media_key.strip_prefix("live|")) }
 
     /// [`State::choose_stream`], with the remote going back to `from` afterwards.
     pub(crate) fn choose_stream_from(&mut self, offer: Offer, from: Option<String>, tx: &mut Tx) {
@@ -125,10 +135,8 @@ impl State {
     pub(crate) fn choose_stream(&mut self, offer: Offer, tx: &mut Tx) {
         let (path, title) = (offer.path(), offer.title.clone());
         let rows = offer.rows(&[], self.live_key());
-        self.live.leave(tx);
-        self.live.sheet = Some(Sheet { offer, rows, over: self.play.is_some() });
-        land(tx, "sheet-row-0".into());
-        tx.instant();
+        let over = self.play.is_some();
+        self.open_list(Sheet { offer, rows, over }, tx);
         net::get(&self.handle, &path, move |s, r: Result<Known, String>, tx| {
             let Ok(known) = r else { return };
             // Closed since, or another list is open.
@@ -137,6 +145,13 @@ impl State {
             if let Some(sheet) = &mut s.live.sheet { sheet.rows = rows; }
             tx.instant();
         });
+    }
+
+    pub(super) fn open_list(&mut self, sheet: Sheet, tx: &mut Tx) {
+        self.live.leave(tx);
+        self.live.sheet = Some(sheet);
+        land(tx, "sheet-row-0".into());
+        tx.instant();
     }
 
     /// Plays an offer's best stream.
@@ -169,21 +184,21 @@ impl State {
     /// Plays a row of the open list. In the player the sound, the picture's fit and where channel up and down go stay.
     fn pick_stream(&mut self, i: usize, tx: &mut Tx) {
         let Some((offer, row)) = self.live.sheet.as_ref().and_then(|x| Some((x.offer.clone(), x.rows.get(i)?.clone()))) else { return };
-        let Some(was) = self.play.as_ref().map(|p| (p.item.title.clone(), p.volume, p.muted, p.fill)) else {
+        if let Some(to) = &row.go {
+            if row.note == "Playing" { self.close_streams(tx); } else { self.go(to); }
+            return;
+        }
+        let Some(title) = self.play.as_ref().map(|p| p.item.title.clone()) else {
             self.watch_keys(&offer.title, &row.on, &row.keys);
             self.keep_offer(offer);
             return;
         };
         // The one that's on: nothing to change.
         if row.keys.len() == 1 && self.live_key() == row.keys.first().map(String::as_str) && self.play.as_ref().is_some_and(|p| p.error.is_none()) { self.close_streams(tx); return; }
-        let (zap, zap_at, from) = (std::mem::take(&mut self.live.zap), std::mem::take(&mut self.live.zap_at), self.live.played_from.clone());
-        self.watch_keys(&was.0, &row.on, &row.keys);
-        (self.live.zap, self.live.zap_at, self.live.played_from) = (zap, zap_at, from);
+        let (zap, zap_at) = (std::mem::take(&mut self.live.zap), std::mem::take(&mut self.live.zap_at));
+        self.switching(|s| s.watch_keys(&title, &row.on, &row.keys));
+        (self.live.zap, self.live.zap_at) = (zap, zap_at);
         self.live.offer = Some(offer);
-        if let Some(p) = &mut self.play {
-            (p.volume, p.muted, p.fill) = (was.1, was.2, was.3);
-            p.apply_volume();
-        }
     }
 
     fn close_streams(&mut self, tx: &mut Tx) {
@@ -249,13 +264,17 @@ pub(crate) fn sheet(s: &State, w: f32, h: f32) -> Option<El> {
     let list = col().key("sheet-rows").w_full().growth(GrowthSpec::default()).virtual_rows(count, tall,
         |_: &State, i| Cow::Owned(format!("sheet-{i}")),
         move |s: &State, i| match s.live.sheet.as_ref().and_then(|x| x.rows.get(i)) {
-            Some(x) => el().w_full().h(tall).px(5.0).pt(5.0).child(choice(x, i, k)),
+            Some(x) => el().w_full().h(tall).px(5.0).pt(5.0).child(choice(s, x, i, k)),
             None => el().h(tall),
         });
     let body = col().key("live-sheet").w(wide).padding(15.0 * k).gap(9.0).radius(20.0).fill(c(0x1B1B1B)).border(1.0, white(0.14))
         .child(row().px(5.0).pt(3.0).items_center().gap(12.0).child(label(sheet.offer.title.clone(), 18.0 * k, 700.0, c(INK)).truncate().grow(1.0).shrink())
             .child(pick("sheet-close".into(), "Close", false).stop().on_press(|s: &mut State, tx: &mut Tx| s.close_streams(tx))))
-        .child(col().key("sheet-list").w_full().h((count as f32 * tall + 5.0).min(h - 150.0).max(tall)).scroll(ScrollSpec::default()).child(list));
+        .child(col().key("sheet-list").w_full().h((count as f32 * tall + 5.0).min(h - 150.0).max(if count > 0 { tall } else { 0.0 })).scroll(ScrollSpec::default()).child(list));
+    // On now, before its first answer or with nothing else on.
+    let body = if count > 0 { body } else {
+        body.child(label(if s.live.tv_pending || s.live.sport_pending { "Loading…" } else { "Nothing else is on." }, 14.0 * k, 400.0, c(DIM)).px(5.0).pb(8.0))
+    };
     Some(el().key("live-sheet-shade").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(black(0.6)).center()
         .on_press(|s: &mut State, tx: &mut Tx| s.close_streams(tx)).child(body.on_press(|_: &mut State| {})
             .modal(true, |s: &mut State| {
@@ -267,11 +286,11 @@ pub(crate) fn sheet(s: &State, w: f32, h: f32) -> Option<El> {
 }
 
 /// A stream: how sharp it is, whose it is, and what there is to say about it.
-fn choice(x: &Choice, i: usize, k: f32) -> El {
+fn choice(s: &State, x: &Choice, i: usize, k: f32) -> El {
     let mut words = col().grow(1.0).shrink().gap(2.0).child(lit_ink(label(x.title.clone(), 15.0 * k, 600.0, c(INK)).truncate()));
     if !x.sub.is_empty() { words = words.child(lit_ink(label(x.sub.clone(), 13.0 * k, 400.0, c(DIM)).truncate())); }
     let lead = el().w(62.0 * k);
-    let lead = if x.sharp.is_empty() { lead.child(lit_ink(icon(&icons::PLAY, 15.0 * k).color(c(INK)))) } else { lead.child(lit_ink(label(x.sharp.clone(), 14.0 * k, 700.0, c(INK)).truncate())) };
+    let lead = if x.logo.is_some() { lead.child(mark(s, &x.logo, "", 46.0 * k, 32.0 * k, 12.0 * k)) } else if x.sharp.is_empty() { lead.child(lit_ink(icon(&icons::PLAY, 15.0 * k).color(c(INK)))) } else { lead.child(lit_ink(label(x.sharp.clone(), 14.0 * k, 700.0, c(INK)).truncate())) };
     let mut r = lit(row().key(format!("sheet-row-{i}")).w_full().h(56.0 * k).px(14.0 * k).gap(12.0 * k).radius(11.0).items_center().cursor(Cursor::Pointer)
         .fill(c(ROW_FILL)).hover_fill(c(0x303030)).press_fill(c(0x3A3A3A)), false).child(lead).child(words);
     if !x.note.is_empty() { r = r.child(lit_ink(label(x.note, 12.5 * k, 600.0, c(if x.note == "Playing" { GREEN } else { DIM })))); }

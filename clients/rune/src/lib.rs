@@ -329,7 +329,7 @@ fn player_focus_keeps_controls(key: Option<&str>) -> bool {
     matches!(key, Some(
         "pause" | "rewind" | "forward" | "seek" | "volume-slider" | "speed" | "sleep"
         | "player-next" | "player-mute" | "channel-prev" | "channel-next"
-        | "player-back" | "player-devices" | "player-sources" | "player-streams" | "player-episodes"
+        | "player-back" | "player-devices" | "player-sources" | "player-streams" | "player-on-now" | "player-episodes"
         | "player-tracks" | "player-pip" | "quality" | "retry-playback" | "stream-info" | "player-more" | "player-aspect"
     ))
 }
@@ -7580,6 +7580,7 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         s.start_fallback();
     }
     s.poll_in_use(now);
+    s.poll_watching();
     // A live stream that never opened: the channel's next copy, while there is one.
     if s.play.as_ref().is_some_and(|p| p.is_live() && !p.opened && p.error.is_some() && p.retry_at == 0.0 && p.in_use.holder.is_none()) && s.next_copy() { return true; }
     // Play pressed in the error state, or a busy-provider error whose retry time came: reopen at the checkpoint.
@@ -8148,6 +8149,11 @@ fn on_key_inner(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
                         }
                         return true;
                     }
+                    // Down goes to what else is on; Up, and Down in a film, to the controls.
+                    Key::Down if live => {
+                        if !tx.key_repeat() { s.open_on_now("pause", tx); }
+                        return true;
+                    }
                     Key::Up | Key::Down => {
                         if let Some(p) = &mut s.play {
                             p.tv_controls_hidden = false;
@@ -8279,6 +8285,12 @@ fn on_key_inner(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
                         tx.instant();
                         s.fullscreen = !s.fullscreen;
                         tx.set_full_screen(s.fullscreen);
+                        return true;
+                    }
+                    // Under a live stream's controls is what else is on.
+                    Key::Down if live && !matches!(tx.focused(), Some("player-back" | "quality" | "stream-info" | "retry-playback")) => {
+                        let from = tx.focused().unwrap_or("pause").to_string();
+                        if !tx.key_repeat() { s.open_on_now(&from, tx); }
                         return true;
                     }
                     // Up/Down with a transport control focused: directional move
@@ -10573,7 +10585,7 @@ mod tests {
 
     #[test]
     fn player_focus_keeps_controls_only_for_transport_stops() {
-        for key in ["pause", "rewind", "forward", "seek", "volume-slider", "speed", "sleep", "player-back", "player-devices", "player-sources", "player-streams", "player-episodes", "player-tracks", "player-pip", "quality", "retry-playback", "stream-info", "player-more", "player-aspect"] {
+        for key in ["pause", "rewind", "forward", "seek", "volume-slider", "speed", "sleep", "player-back", "player-devices", "player-sources", "player-streams", "player-on-now", "player-episodes", "player-tracks", "player-pip", "quality", "retry-playback", "stream-info", "player-more", "player-aspect"] {
             assert!(player_focus_keeps_controls(Some(key)), "{key}");
         }
         // The skip pill works over hidden controls by design; nav/page keys are not

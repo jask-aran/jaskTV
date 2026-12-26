@@ -9,6 +9,7 @@ mod browse;
 mod feed;
 mod month;
 mod parts;
+mod player;
 mod preview;
 mod sport;
 mod streams;
@@ -16,9 +17,10 @@ mod whatson;
 
 use feed::*;
 use parts::*;
+pub(crate) use player::{player_strip, player_title};
 pub(crate) use streams::Offer;
 pub(super) use streams::sheet;
-use streams::{holds, menu, open_menu, Sheet};
+use streams::{holds, menu, open_menu, Choice, Sheet};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const MIN: i64 = 60_000;
@@ -179,6 +181,10 @@ pub(crate) struct Guide {
     sheet: Option<Sheet>,
     /// What's playing, with its other streams, for the player's list.
     offer: Option<Offer>,
+    /// The channel that's playing with its programmes, the stream it was asked for by, and when to ask again.
+    watching: Option<Card>,
+    watching_for: String,
+    watching_at: f64,
     /// Where the remote was as each page and list over the tab opened, to put it back.
     came: Vec<(String, f32)>,
     /// How far down the page is.
@@ -868,15 +874,17 @@ fn guide_page(s: &State, w: f32, h: f32) -> El {
         .items_center()
         .children((!p.phone()).then(|| switch(s, p)))
         .child(
-            pick("guide-group".into(), &format!("{}  ▾", g.group.title()), false)
+            pick_with("guide-group".into(), &g.group.title(), &icons::CHEVRON_DOWN)
                 .max_w(218.0)
                 .stop()
                 .on_press(|s: &mut State, tx: &mut Tx| { s.live.picker = Some(Picker::Group); tx.instant(); }),
         )
         .children((!p.phone() && !g.rows.is_empty()).then(|| label(plural(g.rows.len(), "channel"), 14.0, 400.0, c(DIM)).shrink().truncate()))
         .child(el().grow(1.0));
-    for (name, delta) in [("‹", -span), ("Now", 0), ("›", span)] {
-        controls = controls.child(pick(format!("guide-{delta}"), name, false).stop().on_press(move |s: &mut State, tx: &mut Tx| {
+    for (arrow, delta) in [(Some((&icons::CHEVRON_LEFT, "Earlier")), -span), (None, 0), (Some((&icons::CHEVRON_RIGHT, "Later")), span)] {
+        let key = format!("guide-{delta}");
+        let button = match arrow { Some((arrow, help)) => pick_with(key, "", arrow).help(help), None => pick(key, "Now", false) };
+        controls = controls.child(button.stop().on_press(move |s: &mut State, tx: &mut Tx| {
             let x = if delta == 0 {
                 px((now() - s.live.origin).div_euclid(30 * MIN) * 30 * MIN)
             } else {
@@ -900,7 +908,7 @@ fn guide_page(s: &State, w: f32, h: f32) -> El {
         .items_center()
         .child(
             row().w(side).child(
-                pick("guide-day".into(), &format!("{}  ▾", day(g.day_shown())), false)
+                pick_with("guide-day".into(), &day(g.day_shown()), &icons::CHEVRON_DOWN)
                     .stop()
                     .on_press(|s: &mut State, tx: &mut Tx| { s.live.picker = Some(Picker::Day); tx.instant(); }),
             ),
@@ -1141,23 +1149,7 @@ impl State {
         if matches!(self.live.tab(), View::Sport) && self.live.span == Span::Month && self.live.sport.loaded { self.load_month(month_first(day_of(self.live.now), self.live.month)); }
         self.load_open_game();
         let g = &mut self.live;
-        if matches!(g.tab(), View::Tv) && !g.tv_pending && clock >= g.tv_at {
-            g.tv_pending = true;
-            net::get(&self.handle, "/api/live/tv", |s, r: Result<TvFeed, String>, tx| {
-                let g = &mut s.live;
-                g.tv_pending = false;
-                match r {
-                    Ok(mut f) => {
-                        // Pictures come once the catalogue has been read, a minute or so after a start.
-                        g.tv_at = s.clock + if f.loading { 2.0 } else if f.guide_loading { 5.0 } else if f.art.is_empty() { 20.0 } else { 300.0 };
-                        f.loaded = true;
-                        g.tv = f;
-                    }
-                    Err(_) => { g.tv_at = s.clock + 15.0; g.tv.failed = !g.tv.loaded; }
-                }
-                tx.instant();
-            });
-        }
+        if matches!(g.tab(), View::Tv) && !g.tv_pending && clock >= g.tv_at { self.load_tv(); }
         let g = &mut self.live;
         if matches!(g.view, View::Channels | View::Picker) && !g.browse_pending && clock >= g.browse_at { self.load_browse(); }
         let _ = tx;
@@ -1167,6 +1159,25 @@ impl State {
     pub(crate) fn load_categories(&mut self) {
         net::get(&self.handle, "/api/live/categories", |s, r: Result<Vec<String>, String>, tx| {
             if let Ok(all) = r { s.live.categories = all; tx.instant(); }
+        });
+    }
+
+    fn load_tv(&mut self) {
+        self.live.tv_pending = true;
+        net::get(&self.handle, "/api/live/tv", |s, r: Result<TvFeed, String>, tx| {
+            let g = &mut s.live;
+            g.tv_pending = false;
+            match r {
+                Ok(mut f) => {
+                    // Pictures come once the catalogue has been read, a minute or so after a start.
+                    g.tv_at = s.clock + if f.loading { 2.0 } else if f.guide_loading { 5.0 } else if f.art.is_empty() { 20.0 } else { 300.0 };
+                    f.loaded = true;
+                    g.tv = f;
+                }
+                Err(_) => { g.tv_at = s.clock + 15.0; g.tv.failed = !g.tv.loaded; }
+            }
+            s.refresh_on_now();
+            tx.instant();
         });
     }
 
@@ -1183,6 +1194,7 @@ impl State {
                 }
                 Err(_) => g.sport_at = s.clock + 15.0,
             }
+            s.refresh_on_now();
             tx.instant();
         });
     }

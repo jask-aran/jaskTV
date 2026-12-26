@@ -1086,6 +1086,9 @@ fn offer_way(e: Ev, w: &Way) -> Offer {
     Offer { title: e.title.clone(), ways, game: Some(e.id.clone()), channel: None }
 }
 
+/// The best way to watch a game, to go to it from the player.
+pub(super) fn best_offer(e: Ev) -> Option<Offer> { e.best().map(|w| offer_way(e, w)) }
+
 /// The ways a game's streams are chosen from, the best first. Replays only where there's nothing else.
 fn to_choose<'a>(e: Ev<'a>) -> impl Iterator<Item = &'a Way> {
     let best = e.best();
