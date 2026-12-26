@@ -129,13 +129,13 @@ pub(super) fn channels_page(s: &State, w: f32) -> El {
     let kinds = || [None, Some("News"), Some("Movies"), Some("Kids"), Some("Documentary")].into_iter().map(|k| {
         pick(format!("kind-{}", k.unwrap_or("all")), k.unwrap_or("Everything"), g.channel_kind == k).stop().on_press(move |s: &mut State, tx: &mut Tx| { s.live.channel_kind = k; s.live.detail = None; s.show_first(); tx.instant(); })
     }).collect::<Vec<_>>();
-    let mut page = scroll_page(p, if p.tv() { 10.0 } else { 16.0 });
+    let mut page = scroll_page(p, 16.0);
     // On a TV too the kinds have a line of their own: beside the countries both wrapped.
     page = if !p.wide() { page.child(row().child(switch(s, p))).child(chips(p, "channel-regions", region_chips(s, 3))).child(chips(p, "channel-kinds", kinds())) }
         else { page.child(row().w(p.width).gap(24.0).items_center().child(switch(s, p)).child(chips(p, "channel-regions", region_chips(s, 3)).grow(1.0)).child(row().gap(10.0).children(kinds()))) };
     if let Some(words) = waiting(g) { return page.child(blank(p, words)); }
     let main = p.main();
-    let (cols, each) = p.columns(main, if p.tv() { 150.0 } else if p.phone() { 160.0 } else { 178.0 }, 10.0);
+    let (cols, each) = p.columns(main, if p.phone() { 160.0 } else { 178.0 }, 10.0);
     let focus = g.detail.as_ref().filter(|_| p.wide()).map(|d| d.card.key.clone());
     let mut left = col().w(main).gap(10.0);
     let mut any = false;
@@ -146,7 +146,7 @@ pub(super) fn channels_page(s: &State, w: f32) -> El {
         any = true;
         let key = format!("all-{title}");
         let most = if g.more.contains(&key) || g.channel_kind.is_some() { list.len() } else { cols.min(list.len()) };
-        let mut head = heading(title, None).h(if p.tv() { 26.0 } else { 34.0 });
+        let mut head = heading(title, None).h(34.0);
         if list.len() > most {
             let k = key.clone();
             head = head.child(see_all(key.clone(), list.len()).stop().on_press(move |s: &mut State, tx: &mut Tx| { s.live.more.insert(k.clone()); tx.instant(); }));
@@ -154,7 +154,7 @@ pub(super) fn channels_page(s: &State, w: f32) -> El {
         // Rows are as tall as the fullest card needs: a logo takes a line, and so does what's on.
         let on_now = list[..most].iter().any(|&i| b.cards[i].now.is_some());
         let logos = list[..most].iter().any(|&i| b.cards[i].mark.logo.is_some());
-        let h = match (p.tv(), on_now, logos) { (true, true, true) => 88.0, (true, true, _) => 64.0, (true, false, true) => 62.0, (true, ..) => 44.0, (_, true, true) => 123.0, (_, true, _) => 90.0, (_, false, true) => 88.0, _ => 60.0 };
+        let h = match (on_now, logos) { (true, true) => 123.0, (true, _) => 90.0, (false, true) => 88.0, _ => 60.0 };
         let on = focus.clone();
         left = left.child(head).child(tile_rows(format!("{}-{key}", b.region), &list[..most], cols, 10.0, h, move |s, i| channel_card(s, p, i, each, h, on.as_deref())));
     }
@@ -168,12 +168,11 @@ fn channel_card(s: &State, p: Page, i: usize, w: f32, h: f32, focus: Option<&str
     let g = &s.live;
     let Some(cd) = g.browse.cards.get(i) else { return el().size(w, h) };
     let m = &cd.mark;
-    let tv = p.tv();
-    let mut b = ring(col().key(format!("chan-{}", m.key)).w(w).h(h).px(if tv { 10.0 } else { 14.0 }).py(if tv { 8.0 } else { 12.0 }).gap(5.0).radius(12.0).cursor(Cursor::Pointer), focus == Some(&m.key));
-    if has_mark(s, &m.logo) { b = b.child(row().h(if tv { 24.0 } else { 34.0 }).items_center().child(mark(s, &m.logo, &m.name, 64.0, if tv { 24.0 } else { 34.0 }, 14.0))).child(label(m.name.clone(), if tv { 12.0 } else { 14.0 }, 600.0, c(INK)).truncate()); }
-    else { b = b.child(label(m.name.clone(), if tv { 14.0 } else { 17.0 }, 600.0, c(INK)).truncate()); }
+    let mut b = ring(col().key(format!("chan-{}", m.key)).w(w).h(h).px(14.0).py(12.0).gap(5.0).radius(12.0).cursor(Cursor::Pointer), focus == Some(&m.key));
+    if has_mark(s, &m.logo) { b = b.child(row().h(34.0).items_center().child(mark(s, &m.logo, &m.name, 64.0, 34.0, 14.0))).child(label(m.name.clone(), 14.0, 600.0, c(INK)).truncate()); }
+    else { b = b.child(label(m.name.clone(), 17.0, 600.0, c(INK)).truncate()); }
     if let Some(x) = cd.now.as_ref().filter(|x| x.1 > g.now) {
-        b = b.child(label(x.2.clone(), if tv { 10.5 } else { 13.0 }, 400.0, c(DIM)).truncate()).child(el().grow(1.0)).child(bar(done_bar(g.now, x), if tv { 2.0 } else { 3.0 }));
+        b = b.child(label(x.2.clone(), 13.0, 400.0, c(DIM)).truncate()).child(el().grow(1.0)).child(bar(done_bar(g.now, x), 3.0));
     }
     let (wide, key) = (p.wide(), m.key.clone());
     grow(b).stop().on_press(move |s: &mut State, _: &mut Tx| {
@@ -246,11 +245,10 @@ fn save_order(s: &mut State, tx: &mut Tx) {
 pub(super) fn picker_page(s: &State, w: f32) -> El {
     let p = Page::of(w);
     let g = &s.live;
-    let tv = p.tv();
     let order = g.order.as_deref().unwrap_or_default();
     let kind = g.channel_kind.unwrap_or("Main channels");
     let done = pick("picker-done".into(), "Done", true).stop().on_press(|s: &mut State, tx: &mut Tx| save_order(s, tx));
-    let mut page = scroll_page(p, if tv { 10.0 } else { 16.0 }).child(row().w(p.width).items_center().child(label("Your channels", if tv { 18.0 } else { 30.0 }, 700.0, c(INK)).grow(1.0)).child(done));
+    let mut page = scroll_page(p, 16.0).child(row().w(p.width).items_center().child(label("Your channels", 30.0, 700.0, c(INK)).grow(1.0)).child(done));
     let kinds: Vec<El> = KINDS.iter().filter(|(k, _)| *k == kind || !g.browse.of(k).is_empty()).map(|(k, _)| {
         pick(format!("pick-kind-{k}"), k, *k == kind).stop().on_press(move |s: &mut State, tx: &mut Tx| { s.live.channel_kind = Some(k); tx.instant(); })
     }).collect();
@@ -260,9 +258,9 @@ pub(super) fn picker_page(s: &State, w: f32) -> El {
     let main = if p.wide() { p.width - side - 28.0 } else { p.width };
     if let Some(words) = waiting(g) { return page.child(blank(p, words)); }
     let list = g.browse.of(kind);
-    let gap = if tv { 11.0 } else { 12.0 };
-    let (cols, each) = p.columns(main, if tv { 118.0 } else if p.phone() { 104.0 } else { 140.0 }, gap);
-    let h = if tv { 82.0 } else { 118.0 };
+    let gap = 12.0;
+    let (cols, each) = p.columns(main, if p.phone() { 104.0 } else { 140.0 }, gap);
+    let h = 118.0;
     // On a narrow page the order comes after the channels, so a long list is cut short of it.
     let most = if p.wide() || g.more.contains("picker") { list.len() } else { (cols * 8).min(list.len()) };
     let mut tiles = col().w(main).child(tile_rows(format!("pick-{}-{kind}", g.browse.region), &list[..most], cols, gap, h, move |s, i| pick_tile(s, p, i, each, h)));
@@ -274,14 +272,13 @@ pub(super) fn picker_page(s: &State, w: f32) -> El {
 
 fn pick_tile(s: &State, p: Page, i: usize, w: f32, h: f32) -> El {
     let g = &s.live;
-    let tv = p.tv();
     let Some(cd) = g.browse.cards.get(i) else { return el().size(w, h) };
     let m = &cd.mark;
     let on = g.order.as_ref().is_some_and(|o| o.iter().any(|x| x.key == m.key));
-    let mut t = ring(col().key(format!("mine-{}", m.key)).w(w).h(h).px(if tv { 8.0 } else { 12.0 }).py(if tv { 7.0 } else { 11.0 }).gap(4.0).radius(12.0).justify_end().cursor(Cursor::Pointer), on);
-    if has_mark(s, &m.logo) { t = t.child(row().h(if tv { 24.0 } else { 38.0 }).items_center().child(mark(s, &m.logo, &m.name, (w - 24.0).min(74.0), if tv { 24.0 } else { 38.0 }, 13.0))).child(label(m.name.clone(), if tv { 11.5 } else { 14.0 }, 600.0, c(INK)).truncate()); }
-    else { t = t.child(label(m.name.clone(), if tv { 13.0 } else if p.phone() { 14.0 } else { 16.0 }, 600.0, c(INK)).wrap().max_lines(3)); }
-    t = t.child(label(plural(cd.streams, "stream"), if tv { 10.0 } else { 12.0 }, 400.0, c(DIM)));
+    let mut t = ring(col().key(format!("mine-{}", m.key)).w(w).h(h).px(12.0).py(11.0).gap(4.0).radius(12.0).justify_end().cursor(Cursor::Pointer), on);
+    if has_mark(s, &m.logo) { t = t.child(row().h(38.0).items_center().child(mark(s, &m.logo, &m.name, (w - 24.0).min(74.0), 38.0, 13.0))).child(label(m.name.clone(), 14.0, 600.0, c(INK)).truncate()); }
+    else { t = t.child(label(m.name.clone(), if p.phone() { 14.0 } else { 16.0 }, 600.0, c(INK)).wrap().max_lines(3)); }
+    t = t.child(label(plural(cd.streams, "stream"), 12.0, 400.0, c(DIM)));
     if on { t = t.child(el().pin(None, Some(9.0), Some(9.0), None).child(tick())); }
     let m = m.clone();
     grow(t).stop().on_press(move |s: &mut State| if let Some(o) = &mut s.live.order { if let Some(at) = o.iter().position(|x| x.key == m.key) { o.remove(at); } else { o.push(m.clone()); } })
@@ -289,18 +286,17 @@ fn pick_tile(s: &State, p: Page, i: usize, w: f32, h: f32) -> El {
 
 /// My TV's order: drag a row, or move it with its arrows (the only way with a remote).
 fn order_panel(s: &State, p: Page, order: &[Mark], w: f32) -> El {
-    let tv = p.tv();
     let mut b = col().key("order").w(w).px(16.0).py(18.0).gap(8.0).radius(18.0).fill(c(TILE_FILL).alpha(0.96))
-        .child(row().w_full().px(4.0).pb(4.0).items_center().child(label("In this order", if tv { 13.0 } else { 17.0 }, 700.0, c(INK)).grow(1.0)).children((!order.is_empty() && !tv).then(|| label("Drag to move", 13.0, 400.0, c(DIM)))));
+        .child(row().w_full().px(4.0).pb(4.0).items_center().child(label("In this order", 17.0, 700.0, c(INK)).grow(1.0)).children((!order.is_empty() && !p.tv()).then(|| label("Drag to move", 13.0, 400.0, c(DIM)))));
     if order.is_empty() { return b.child(label("Choose channels and they line up here.", 14.0, 400.0, c(DIM)).wrap()); }
     for (n, m) in order.iter().enumerate() {
         let key = &m.key;
         let round = |id: String, i: &'static rune::Icon, help: &str| el().key(id).size(30.0, 30.0).radius(15.0).center().hover_fill(white(0.14)).cursor(Cursor::Pointer).help(help).child(icon(i, 15.0).color(white(0.75))).stop();
         let (up, down, off, drag) = (key.clone(), key.clone(), key.clone(), key.clone());
-        let mut r = row().key(format!("order-{key}")).w_full().h(if tv { 38.0 } else { 50.0 }).pl(12.0).pr(6.0).gap(8.0).radius(10.0).items_center().fill(c(ROW_FILL)).hover_fill(c(0x2B2B2B)).cursor(Cursor::Grab)
+        let mut r = row().key(format!("order-{key}")).w_full().h(50.0).pl(12.0).pr(6.0).gap(8.0).radius(10.0).items_center().fill(c(ROW_FILL)).hover_fill(c(0x2B2B2B)).cursor(Cursor::Grab)
             .child(label((n + 1).to_string(), 13.0, 400.0, c(DIM)).w(20.0));
         if has_mark(s, &m.logo) { r = r.child(row().w(46.0).child(mark(s, &m.logo, &m.name, 46.0, 30.0, 12.0))); }
-        r = r.child(label(m.name.clone(), if tv { 12.0 } else { 15.0 }, 600.0, c(INK)).truncate().grow(1.0).shrink());
+        r = r.child(label(m.name.clone(), 15.0, 600.0, c(INK)).truncate().grow(1.0).shrink());
         if n > 0 { r = r.child(round(format!("up-{key}"), &icons::CHEVRON_LEFT, "Move up").icon_turn().on_press(move |s: &mut State| move_to(s, &up, n - 1))); }
         if n + 1 < order.len() { r = r.child(round(format!("down-{key}"), &icons::CHEVRON_RIGHT, "Move down").icon_turn().on_press(move |s: &mut State| move_to(s, &down, n + 1))); }
         r = r.child(round(format!("off-{key}"), &icons::CLOSE, "Remove").on_press(move |s: &mut State| if let Some(o) = &mut s.live.order { o.retain(|x| x.key != off); }));

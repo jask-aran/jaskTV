@@ -21,6 +21,9 @@ pub(crate) const PHYS_PER_PT: f32 = 2.0;
 
 // ---- top bar (original authored values; pixel-identical to the counter-scaled preview) ----
 
+/// Live TV on a TV is the desktop's own pages, drawn at this size: a week, its games and their numbers fit across. The
+/// bar over them keeps its size (`Chrome::unit`).
+pub(crate) const LIVE_ZOOM: f32 = 0.8;
 pub(crate) const TOPBAR_INSET: f32 = 28.0;
 pub(crate) const TOPBAR_TOP_PAD: f32 = 24.0;
 pub(crate) const TOPBAR_BAR_H: f32 = 102.0;

@@ -764,6 +764,8 @@ struct Chrome {
     foot: f32,
     compact: bool,
     tv: bool,
+    /// What one point of the TV's own sizes (`tv_metrics`) is on this page: more than one where the page is drawn smaller.
+    unit: f32,
     /// Heights of the system's status and navigation bars the page draws under (0 where it doesn't). `header`,
     /// `page_top` and `foot` already include them; only something pinned to a screen edge adds them itself.
     bars: [f32; 2],
@@ -798,7 +800,13 @@ fn inner_w(w: f32) -> f32 { w }
 fn inner_h(h: f32) -> f32 { h }
 /// The content inset inside the page frame: the TV token on TV, 16pt elsewhere
 /// (desktop sidebar pages and phones keep their existing inset).
-pub(crate) fn content_inset() -> f32 { if on_tv() { tv_metrics::PAGE_CONTENT_INSET } else { 16.0 } }
+pub(crate) fn content_inset() -> f32 { if on_tv() { tv_metrics::PAGE_CONTENT_INSET * unit() } else { 16.0 } }
+/// See `Chrome::unit`.
+fn unit() -> f32 { CHROME_STATE.with(|s| s.chrome.get().unit) }
+/// One of Live TV's pages is what shows, with nothing over the whole window.
+fn live_pages_shown(s: &State) -> bool {
+    s.dest.is_live_page() && s.open.is_empty() && s.play.is_none() && !s.show_sign_in && !s.welcome_shown()
+}
 // One thread_local for the chrome cell and the waves shader spec (see the Android pthread-key
 // note in components.rs): one key instead of two. The spec is built on first chrome access;
 // it is a plain source holder, so that is not a measurable cost.
@@ -810,7 +818,7 @@ struct ChromeState {
 
 thread_local! {
     static CHROME_STATE: ChromeState = ChromeState {
-        chrome: const { std::cell::Cell::new(Chrome { start: GAP + SIDEBAR_W, header: DESKTOP_HEADER, page_top: 0.0, foot: 0.0, compact: false, tv: false, bars: [0.0; 2] }) },
+        chrome: const { std::cell::Cell::new(Chrome { start: GAP + SIDEBAR_W, header: DESKTOP_HEADER, page_top: 0.0, foot: 0.0, compact: false, tv: false, unit: 1.0, bars: [0.0; 2] }) },
         initialized: const { std::cell::Cell::new(false) },
         waves: ShaderSpec::new(WAVES_WGSL),
     };
@@ -825,7 +833,7 @@ pub(crate) fn chrome_initialized() -> bool { CHROME_STATE.with(|s| s.initialized
 pub(crate) fn page_start() -> f32 { CHROME_STATE.with(|s| { let c = &s.chrome;  c.get().start }) }
 /// Right page padding: the 16pt content inset everywhere, plus the TV safe inset on TV so
 /// page text/cards stay out of the right overscan (the left already starts at TV_INSET).
-pub(crate) fn right_pad() -> f32 { if on_tv() { tv_metrics::PAGE_RIGHT } else { 16.0 } }
+pub(crate) fn right_pad() -> f32 { if on_tv() { tv_metrics::PAGE_RIGHT * unit() } else { 16.0 } }
 /// Right page padding for a container whose off-TV inset is `nominal` (16pt, or 44pt on
 /// desktop title pages): on TV every page's right inset is the safe one above.
 fn page_right(nominal: f32) -> f32 { if on_tv() { right_pad() } else { nominal } }
@@ -1364,7 +1372,9 @@ fn view_inner(s: &State, cx: &mut Cx<State>) -> El {
     let tv_now = on_tv() || !cx.touch_controls();
     #[cfg(not(target_os = "android"))]
     let tv_now = on_tv();
-    cx.zoom(if tv_now { zoom * tv_debug_zoom() } else { zoom });
+    // Live TV's pages are the desktop's, smaller; the bar over them is drawn as much larger, so it stays as it is.
+    let unit = if tv_now && live_pages_shown(s) { 1.0 / tv_metrics::LIVE_ZOOM } else { 1.0 };
+    cx.zoom(if tv_now { zoom * tv_debug_zoom() / unit } else { zoom });
     // Focus reveal glides on every TV page, long lists included. Forcing reduced
     // motion on Settings/Library/title/search/personal pages (the old `tv_list`
     // trim) made their reveal instant — the viewport jumped instead of following
@@ -1392,12 +1402,12 @@ fn view_inner(s: &State, cx: &mut Cx<State>) -> El {
         // here because the CHROME closures shadow `s` with the chrome state.
         let tv_browse = forced_tv() && s.open.is_empty();
         if forced_phone() {
-            set_chrome(Chrome { start: 0.0, header: PHONE_HEADER, page_top: PHONE_HEADER, foot: PHONE_FOOT, compact: true, tv: false, bars: [0.0; 2] });
+            set_chrome(Chrome { start: 0.0, header: PHONE_HEADER, page_top: PHONE_HEADER, foot: PHONE_FOOT, compact: true, tv: false, unit: 1.0, bars: [0.0; 2] });
         } else if forced_tv() {
-            set_chrome(Chrome { start: TV_INSET, header: TV_BAR_H, page_top: if tv_browse { 0.0 } else { TV_BAR_H }, foot: 0.0, compact: false, tv: true, bars: [0.0; 2] });
+            set_chrome(Chrome { start: TV_INSET * unit, header: TV_BAR_H * unit, page_top: if tv_browse { 0.0 } else { TV_BAR_H }, foot: 0.0, compact: false, tv: true, unit, bars: [0.0; 2] });
         } else {
             let sw = if w < 700.0 { 144.0 } else if w < 900.0 { 168.0 } else if w < 1150.0 { 196.0 } else { SIDEBAR_W };
-            set_chrome(Chrome { start: GAP + sw, header: DESKTOP_HEADER, page_top: 0.0, foot: 0.0, compact: false, tv: false, bars: [0.0; 2] });
+            set_chrome(Chrome { start: GAP + sw, header: DESKTOP_HEADER, page_top: 0.0, foot: 0.0, compact: false, tv: false, unit: 1.0, bars: [0.0; 2] });
         }
     }
     // Diagnostic stages A/B (temporary): A is the empty CANVAS window only; B a static
@@ -1421,7 +1431,7 @@ fn view_inner(s: &State, cx: &mut Cx<State>) -> El {
             let tv = !cx.touch_controls();
             let compact_tv = !tv && (w - sl - sr) < 600.0;
             set_chrome(if compact_tv {
-                Chrome { start: 0.0, header: PHONE_HEADER, page_top: PHONE_HEADER, foot: PHONE_FOOT, compact: true, tv, bars: [0.0; 2] }
+                Chrome { start: 0.0, header: PHONE_HEADER, page_top: PHONE_HEADER, foot: PHONE_FOOT, compact: true, tv, unit: 1.0, bars: [0.0; 2] }
             } else {
                 Chrome {
                     start: if tv { TV_INSET } else { 16.0 },
@@ -1430,6 +1440,7 @@ fn view_inner(s: &State, cx: &mut Cx<State>) -> El {
                     foot: 0.0,
                     compact: false,
                     tv,
+                    unit: 1.0,
                 bars: [0.0; 2],
             }
             });
@@ -1475,16 +1486,18 @@ fn view_inner(s: &State, cx: &mut Cx<State>) -> El {
                 foot: PHONE_FOOT,
                 compact: true,
                 tv,
+                unit: 1.0,
                 bars: [0.0; 2],
             }
         } else {
             Chrome {
-                start: if tv { TV_INSET } else { 16.0 },
-                header: if tv { TV_BAR_H } else { TOP_BAR },
+                start: if tv { TV_INSET * unit } else { 16.0 },
+                header: if tv { TV_BAR_H * unit } else { TOP_BAR },
                 page_top: tv_page_top,
                 foot: 0.0,
                 compact: false,
                 tv,
+                unit,
                 bars: [0.0; 2],
             }
         };

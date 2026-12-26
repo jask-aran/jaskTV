@@ -21,7 +21,7 @@ const MIN: i64 = 60_000;
 const DAY: i64 = 1440 * MIN;
 const ROW: f32 = 72.0;
 /// The guide's channel column, narrower on a phone so the programmes get most of the screen.
-fn tile(p: Page) -> f32 { if p.phone() { 142.0 } else if p.tv() { 190.0 } else { 210.0 } }
+fn tile(p: Page) -> f32 { if p.phone() { 142.0 } else { 210.0 } }
 const SCALE: f32 = 5.0; // points per minute
 const GRID: &str = "live-grid";
 
@@ -161,8 +161,6 @@ pub(crate) struct Guide {
     tables: HashMap<String, (f64, Option<Vec<Table>>)>,
     /// Games opened, in full: when each was asked for, and the answer.
     details: HashMap<String, (f64, Option<GameDetail>)>,
-    /// What a TV's big picture turns to, and when.
-    turning: Option<(f64, Shown)>,
     /// The TV tab: which kind of programme, and the one chosen (its channel's key and start).
     kind: u8,
     programme: Option<(String, i64)>,
@@ -341,7 +339,7 @@ impl Guide {
 
     /// The key of the part of this page that scrolls up and down.
     pub(crate) fn scroller(&self) -> &'static str {
-        if self.guide_shown() { GRID } else if on_tv() && self.search.is_empty() && matches!(self.view, View::Sport | View::Tv) { "live-rows" } else { "page" }
+        if self.guide_shown() { GRID } else { "page" }
     }
 
     /// One step back inside Live TV; false on a tab.
@@ -555,10 +553,8 @@ impl State {
             );
         }
         self.poll_feeds(tx);
-        let clock = self.clock;
-        let turned = self.live.turning.take_if(|t| clock >= t.0).is_some_and(|(_, to)| self.live.turn(to));
         tx.wake_after_key(rune::WakeKey::new(0x4c495645), Duration::from_secs(if self.live.settling() { 2 } else { 10 }));
-        changed || turned
+        changed
     }
 
     fn favourite(&mut self, i: usize) {
@@ -647,7 +643,7 @@ fn select_group(s: &mut State, i: usize, tx: &mut Tx) {
 fn picker(g: &Guide, p: Page, h: f32) -> El {
     let group = g.picker == Some(Picker::Group);
     // Under the button that opened it: the groups' stands beside the tabs, except on a phone.
-    let (x, y) = match (group, p.fit) { (false, Fit::Tv) => (0.0, 64.0), (false, _) => (0.0, 90.0), (_, Fit::Tv) => (185.0, 30.0), (_, Fit::Phone) => (0.0, 46.0), _ => (208.0, 46.0) };
+    let (x, y) = match (group, p.fit) { (false, _) => (0.0, 90.0), (_, Fit::Phone) => (0.0, 46.0), _ => (208.0, 46.0) };
     let count = if group { g.groups.len() } else { 4 };
     let list = col()
         .key("guide-choices")
@@ -855,12 +851,12 @@ fn guide_page(s: &State, w: f32, h: f32) -> El {
     // A phone's switch takes a line of its own, above the guide's own controls.
     let above = if p.phone() { 56.0 } else { 0.0 };
     // Clear of a phone's bottom bar too (`foot` is 0 elsewhere).
-    let height = (h - page_header() - foot() - if p.tv() { 14.0 } else { 26.0 } - above).max(160.0);
+    let height = (h - page_header() - foot() - 26.0 - above).max(160.0);
     let span = millis(width - side);
     let left = g.left();
     let mut controls = row()
         .w_full()
-        .h(if p.tv() { 24.0 } else { 42.0 })
+        .h(42.0)
         .gap(if p.phone() { 8.0 } else { 14.0 })
         .items_center()
         .children((!p.phone()).then(|| switch(s, p)))
@@ -870,7 +866,7 @@ fn guide_page(s: &State, w: f32, h: f32) -> El {
                 .stop()
                 .on_press(|s: &mut State, tx: &mut Tx| { s.live.picker = Some(Picker::Group); tx.instant(); }),
         )
-        .children((!p.phone() && !g.rows.is_empty()).then(|| label(plural(g.rows.len(), "channel"), if p.tv() { 11.5 } else { 14.0 }, 400.0, c(DIM)).shrink().truncate()))
+        .children((!p.phone() && !g.rows.is_empty()).then(|| label(plural(g.rows.len(), "channel"), 14.0, 400.0, c(DIM)).shrink().truncate()))
         .child(el().grow(1.0));
     for (name, delta) in [("‹", -span), ("Now", 0), ("›", span)] {
         controls = controls.child(pick(format!("guide-{delta}"), name, false).stop().on_press(move |s: &mut State, tx: &mut Tx| {
@@ -907,7 +903,7 @@ fn guide_page(s: &State, w: f32, h: f32) -> El {
         .absolute(p.inset, page_header() + 8.0 + above)
         .size(width, height)
         // Under the rows, so it shows between them and never runs through a title.
-        .children(now_on.then(|| el().pin(Some(side + at - 0.75), Some(if p.tv() { 66.0 } else { 84.0 }), None, Some(0.0)).w(1.5).fill(c(0xD0393F))))
+        .children(now_on.then(|| el().pin(Some(side + at - 0.75), Some(84.0), None, Some(0.0)).w(1.5).fill(c(0xD0393F))))
         .child(controls)
         .child(header);
     let trouble = g.error.filter(|_| !g.rows.is_empty());
@@ -947,7 +943,7 @@ fn guide_page(s: &State, w: f32, h: f32) -> El {
             col()
                 .key(GRID)
                 .w_full()
-                .h(height - if p.tv() { 70.0 } else { 88.0 } - if trouble.is_some() { 24.0 } else { 0.0 })
+                .h(height - 88.0 - if trouble.is_some() { 24.0 } else { 0.0 })
                 .scroll_xy()
                 .on_scroll_offset_state(|s: &mut State, pos, tx| {
                     if s.live.x == pos.offset[0] {
@@ -988,7 +984,7 @@ fn view_page(s: &State, w: f32, h: f32) -> El {
         View::Sport => sport::page(s, w, h),
         View::Game(id) => sport::game_page(s, id, w, h),
         View::Choose => sport::choose_page(s, w),
-        View::Tv => whatson::page(s, w, h),
+        View::Tv => whatson::page(s, w),
         View::Channels => browse::channels_page(s, w),
         View::Picker => browse::picker_page(s, w),
         View::Guide => guide_page(s, w, h),
@@ -1010,7 +1006,7 @@ fn search_page(s: &State, w: f32) -> El {
         })
         .pt(live_page_top() + 8.0)
         .pb(48.0 + foot())
-        .gap(if p.tv() { 11.0 } else { 12.0 })
+        .gap(12.0)
         .child(heading("Channels", None).pl(inset));
     if g.search_rows.is_empty() {
         return page.child(
@@ -1029,7 +1025,7 @@ fn search_page(s: &State, w: f32) -> El {
             .pl(inset),
         );
     }
-    let gap = if p.tv() { 11.0 } else { 12.0 };
+    let gap = 12.0;
     let (columns, each) = p.columns(p.width, 230.0, gap);
     for chunk in g.search_rows.chunks(columns) {
         let mut line = row().gap(gap).pl(inset);
@@ -1090,14 +1086,6 @@ impl Guide {
         }
         self.view = match page { "tv" => View::Tv, "guide" => View::Guide, "channels" => View::Channels, "choose" => View::Choose, "picker" => View::Picker, _ => View::Sport };
         self.under = if matches!(self.view, View::Channels | View::Picker) { View::Tv } else { View::Sport };
-    }
-
-    /// Turns the big picture; false when it's there already.
-    fn turn(&mut self, to: Shown) -> bool {
-        match to {
-            Shown::Game(id) => self.chosen.replace(id.clone()) != Some(id),
-            Shown::Programme(key, start) => self.programme.replace((key.clone(), start)) != Some((key, start)),
-        }
     }
 
     /// Core is still working something out: ask again soon.
@@ -1393,7 +1381,10 @@ mod tests {
         assert!(press(&mut rt, "d") && rt.state.live.chosen.as_deref() == Some("d"));
         assert!(!press(&mut rt, "d"));
         assert!(press(&mut rt, "b"));
-        assert!(rt.state.close_week_game() && !rt.state.close_week_game());
+        let closed = std::rc::Rc::new(std::cell::Cell::new((false, true)));
+        let seen = closed.clone();
+        rt.update(move |s, tx| seen.set((s.close_week_game(tx), s.close_week_game(tx))));
+        assert_eq!(closed.get(), (true, false));
         // One low in the week brings its whole panel into view.
         rt.state.live.sport.events = (0..11).map(|n| Event { id: format!("g{n}"), sport: "nba".into(), title: format!("Game {n}"), start: rt.state.live.now + DAY, days: 1, ..Default::default() }).collect();
         rt.set_viewport((1240.0, 560.0), 1.0);
@@ -1571,37 +1562,51 @@ mod tests {
         (g.sport_at, g.tv_at, g.browse_at) = (f64::MAX, f64::MAX, f64::MAX);
     }
 
-    /// `JASKTV_TV=1 JASKTV_ANSWERS=… cargo test remote_walk -- --ignored --nocapture`: the remote goes down into a TV
-    /// page's rows and along one. Each step lands on a card, and the page is built again once, when the remote rests.
+    /// `JASKTV_TV=1 cargo test a_tv_has_the_desktops_week -- --ignored`: the bar over Live TV is the size it is on Home,
+    /// and the remote goes down into the week, opens a game, goes into its card, and Back returns it to the game.
     #[test]
-    #[ignore = "needs real answers"]
-    fn remote_walk() {
+    #[ignore = "a run of its own, with JASKTV_TV=1"]
+    fn a_tv_has_the_desktops_week() {
+        fn at(rt: &rune::Runtime<State>, key: &str) -> Option<[f32; 4]> { rt.presented(key).map(|r| r.0) }
         assert!(on_tv(), "set JASKTV_TV=1");
-        for (name, view) in [("sport", View::Sport), ("tv", View::Tv)] {
-            let mut rt = runtime(view, (960.0, 540.0), answered);
-            rt.hooks.on_key_capture = Some(crate::on_key);
-            rt.hooks.on_key_up_capture = Some(crate::on_key_up);
-            let mut press = |key: rune::Key, frames: usize| {
-                rt.key(rune::KeyEvent { key: key.clone(), mods: Default::default() });
-                rt.key_up(rune::KeyEvent { key, mods: Default::default() });
-                std::thread::sleep(Duration::from_millis(90)); // `tv_arrow_gate` goes by the wall clock
-                let before = rt.core().commit.view_commits();
-                for _ in 0..frames { rt.frame(1.0 / 60.0); }
-                (rt.core().focused_key().unwrap_or_default().to_string(), rt.core().commit.view_commits() - before)
-            };
-            let down: Vec<_> = (0..4).map(|_| press(rune::Key::Down, 30)).collect();
-            println!("walk {name} down {down:?}");
-            let along: Vec<_> = (0..8).map(|_| press(rune::Key::Right, 9)).collect();
-            println!("walk {name} right {along:?}");
-            let (rests, _) = press(rune::Key::Left, 60);
-            // The app's own poll, which this has none of, once the remote has rested.
-            let turned = std::rc::Rc::new(std::cell::Cell::new(false));
-            let seen = turned.clone();
-            rt.update(move |s, tx| { s.clock += 1.0; seen.set(s.poll_live(tx)); });
-            let shows = if name == "sport" { rt.state.live.chosen.clone() } else { rt.state.live.programme.as_ref().map(|p| p.0.clone()) };
-            println!("walk {name} rests {rests:?}, turned {} to {shows:?}", turned.get());
-            if name == "sport" { assert_eq!(shows.map(|id| format!("tv-{id}")), Some(rests)); }
-        }
+        let mut rt = runtime(View::Sport, (960.0, 540.0), |g| {
+            let side = |n: &str| Club { name: n.into(), short: n.into(), ..Default::default() };
+            let start = g.now.div_euclid(DAY) * DAY + DAY;
+            let game = |n: i64| Event { id: format!("g{n}"), sport: "nba".into(), title: format!("Game {n}"), start: start + n * HOUR, days: 1, sides: vec![side("Home"), side("Away")], ..Default::default() };
+            g.sport = SportFeed { loaded: true, followed: vec!["nba".into()], sports: vec![SportInfo { key: "nba".into(), label: "NBA".into(), teams: true, ..Default::default() }], events: (0..6).map(game).collect(), ..Default::default() };
+            g.sport_at = f64::MAX;
+        });
+        rt.hooks.on_key_capture = Some(crate::on_key);
+        rt.hooks.on_key_up_capture = Some(crate::on_key_up);
+        let size = |rt: &rune::Runtime<State>, key: &str| at(rt, key).map(|r| r.map(|v| v * rt.core().zoom()));
+        let bar = size(&rt, "nav-3").unwrap();
+        let cell = size(&rt, "cell-g0").expect("the week is what shows");
+        assert!(cell[2] * 7.0 < 960.0 && cell[1] < 540.0, "{cell:?}");
+        let mut press = |rt: &mut rune::Runtime<State>, key: rune::Key| {
+            rt.key(rune::KeyEvent { key: key.clone(), mods: Default::default() });
+            rt.key_up(rune::KeyEvent { key, mods: Default::default() });
+            std::thread::sleep(Duration::from_millis(90)); // `tv_arrow_gate` goes by the wall clock
+            for _ in 0..40 { rt.frame(1.0 / 60.0); }
+            rt.core().focused_key().unwrap_or_default().to_string()
+        };
+        rt.update(|_, tx| tx.focus_when_shown("nav-3", true));
+        for _ in 0..10 { rt.frame(1.0 / 60.0); }
+        let mut been = Vec::new();
+        while been.len() < 8 && !been.last().is_some_and(|k: &String| k.starts_with("cell-")) { been.push(press(&mut rt, rune::Key::Down)); }
+        println!("walk down {been:?}");
+        let game = been.last().unwrap().clone();
+        assert!(game.starts_with("cell-"), "{been:?}");
+        press(&mut rt, rune::Key::Enter);
+        assert!(at(&rt, "week-panel").is_some(), "OK opens the game in the week");
+        let inside = press(&mut rt, rune::Key::Down);
+        println!("walk into {inside}");
+        assert!(["week-panel-", "remind"].iter().any(|k| inside.starts_with(k)) || inside.starts_with("way-"), "{inside}");
+        assert_eq!(press(&mut rt, rune::Key::Escape), game, "Back closes it");
+        assert!(at(&rt, "week-panel").is_none());
+        rt.update(|s, tx| { s.dest = Dest::Home; tx.instant(); });
+        for _ in 0..10 { rt.frame(1.0 / 60.0); }
+        let home = size(&rt, "nav-3").unwrap();
+        assert!(bar.iter().zip(home).all(|(a, b)| (a - b).abs() < 1.5), "the bar stays as it is: {bar:?} {home:?}");
     }
 
     /// `JASKTV_ANSWERS=<folder of on, tv, gb and bbc .json> cargo test --release live_page_cost -- --ignored --nocapture`

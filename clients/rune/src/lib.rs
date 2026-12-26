@@ -8317,7 +8317,7 @@ fn on_key_inner(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if matches!(&ev.key, Key::Escape) && s.scanning_qr { s.stop_qr_scan(); s.qr_note("Scan cancelled.".into()); return true; }
     if s.dest.is_live_page() && matches!(&ev.key, Key::Escape) {
         if s.live.close_picker() { tx.instant(); return true; }
-        if s.open.is_empty() && (s.close_week_game() || s.live_back(tx)) { return true; }
+        if s.open.is_empty() && (s.close_week_game(tx) || s.live_back(tx)) { return true; }
     }
     // Back while the season picker is still loading: there is no modal trap yet (it waits for
     // the source cards to autofocus), so handle it here instead of falling through to activity exit.

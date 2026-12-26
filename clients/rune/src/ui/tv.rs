@@ -10,6 +10,7 @@ use crate::components::{GlassKind, glass_material};
 /// progress bar, else failed/queued counts. Idle (nothing pending and the popover closed) is the
 /// plain `glass_circle`, exactly as in `bars`.
 fn downloads_pill(s: &State) -> El {
+    let u = unit();
     // One pass over the saves list (this pill rebuilds with the top bar on every view):
     // pending/running/queued/failed together instead of four separate scans.
     let (mut pending, mut queued, mut failed) = (false, 0usize, 0usize);
@@ -24,7 +25,7 @@ fn downloads_pill(s: &State) -> El {
         }
     }
     if !pending && !s.downloads_open {
-        return glass_circle(&icons::DOWNLOAD, "Downloads", tv_metrics::TOPBAR_CIRCLE).key("nav-downloads").tv()
+        return glass_circle(&icons::DOWNLOAD, "Downloads", tv_metrics::TOPBAR_CIRCLE * u).key("nav-downloads").tv()
             .on_press(|s: &mut State| s.toggle_downloads());
     }
     let speed: u64 = running.iter().map(|d| d.speed).fold(0u64, u64::saturating_add);
@@ -53,10 +54,10 @@ fn downloads_pill(s: &State) -> El {
     } else {
         white(0.7)
     };
-    let mut text_col = col().gap(tv_metrics::TOPBAR_DL_GAP).shrink()
-        .child(label(status, tv_metrics::TOPBAR_DL_LABEL, 600.0, Color::WHITE).truncate());
+    let mut text_col = col().gap(tv_metrics::TOPBAR_DL_GAP * u).shrink()
+        .child(label(status, tv_metrics::TOPBAR_DL_LABEL * u, 600.0, Color::WHITE).truncate());
     if !running.is_empty() {
-        text_col = text_col.child(download_bar(frac, tv_metrics::TOPBAR_DL_BAR_W, Color::WHITE));
+        text_col = text_col.child(download_bar(frac, tv_metrics::TOPBAR_DL_BAR_W * u, Color::WHITE));
     }
     // No backdrop blur here (nor anywhere on TV now — see components::glass): the pill uses the
     // shared glass material (same neutral tint, sheen and rim as the `glass_circle` it swaps
@@ -64,7 +65,7 @@ fn downloads_pill(s: &State) -> El {
     // hero art. `.shrink()` (the status label already truncates) lets the pill give up width
     // under bar pressure so the fixed-size Settings gear beside it is never pushed off the bar.
     glass_material(
-        row().key("nav-downloads").h(tv_metrics::TOPBAR_CIRCLE).px(tv_metrics::TOPBAR_DL_PX).gap(tv_metrics::TOPBAR_DL_PILL_GAP).radius(tv_metrics::TOPBAR_DL_RADIUS).items_center().shrink(),
+        row().key("nav-downloads").h(tv_metrics::TOPBAR_CIRCLE * u).px(tv_metrics::TOPBAR_DL_PX * u).gap(tv_metrics::TOPBAR_DL_PILL_GAP * u).radius(tv_metrics::TOPBAR_DL_RADIUS * u).items_center().shrink(),
         GlassKind::Transparent,
         16.0,
         if s.downloads_open { 0.58 } else { 0.48 },
@@ -74,7 +75,7 @@ fn downloads_pill(s: &State) -> El {
         .help("Downloads")
         .tv()
         .on_press(|s: &mut State| s.toggle_downloads())
-        .child(icon(&icons::DOWNLOAD, tv_metrics::TOPBAR_DL_ICON).color(icon_color))
+        .child(icon(&icons::DOWNLOAD, tv_metrics::TOPBAR_DL_ICON * u).color(icon_color))
         .child(text_col)
 }
 
@@ -85,6 +86,8 @@ fn downloads_pill(s: &State) -> El {
 /// first shelf card (see the `on_key` below), never at a shelf heading's "View all" pill. No
 /// autofocus anywhere here: a nav press keeps its own focus (`select` preserves it).
 pub(super) fn tv_bars(s: &State, _w: f32, root: El) -> El {
+    // The bar is the same on every page, also on one drawn smaller.
+    let u = unit();
     let on = |d: Dest| d == s.dest && s.searched.is_empty() && s.open.is_empty();
     // Sized for the 904pt bar (960dp logical width less 2×28pt top-bar inset at native
     // scale): the cuts here and in the tabs below bring the bar's intrinsic width to
@@ -92,12 +95,12 @@ pub(super) fn tv_bars(s: &State, _w: f32, root: El) -> El {
     // shrinking/clipping the wordmark. Every size is a `tv_metrics` top-bar token at its
     // original authored value, so the bar draws pixel-identically to the counter-scaled
     // preview now that TV rendering is native (no zoom to counter-scale against).
-    let wm_w = tv_metrics::TOPBAR_WORDMARK_W;
+    let wm_w = (tv_metrics::TOPBAR_WORDMARK_W * u);
     let wm_h = wm_w * 23.3 / 136.3;
     let wordmark = el().w(wm_w).h(wm_h).shrink().clip_corners([0.0; 4])
         .child(icon(&icons::WORDMARK, wm_w).color(c(0xF4F4F4))
             .pin(Some(0.0), Some((wm_h - wm_w) / 2.0), None, None));
-    let mut tabs = glass(row().key("tabs").h(tv_metrics::TOPBAR_TABS_H).radius(tv_metrics::TOPBAR_TABS_RADIUS).padding(tv_metrics::TOPBAR_TABS_PAD).gap(tv_metrics::TOPBAR_TABS_GAP).items_center(), 36.0, 0.42);
+    let mut tabs = glass(row().key("tabs").h(tv_metrics::TOPBAR_TABS_H * u).radius(tv_metrics::TOPBAR_TABS_RADIUS * u).padding(tv_metrics::TOPBAR_TABS_PAD * u).gap(tv_metrics::TOPBAR_TABS_GAP * u).items_center(), 36.0 * u, 0.42);
     for (i, d) in Dest::ALL.iter().copied().enumerate() {
         let sel = on(d);
         // Compose tab states (geometry unchanged): selected is a flat white .30 pill (no
@@ -107,7 +110,7 @@ pub(super) fn tv_bars(s: &State, _w: f32, root: El) -> El {
         // the dark-on-light swap needs no rebuild); unselected reads neutral grey. The tab
         // therefore opts out of `tv()`'s TV ring (`no_focus_ring` below): the solid pill is
         // itself the focus treatment, and a ring would only crowd the 4pt tabs padding.
-        let tab = row().key(format!("nav-{i}")).h(tv_metrics::TOPBAR_TAB_H).px(tv_metrics::TOPBAR_TAB_PX).gap(tv_metrics::TOPBAR_TAB_GAP).center().radius(tv_metrics::TOPBAR_TAB_RADIUS).hover_group()
+        let tab = row().key(format!("nav-{i}")).h(tv_metrics::TOPBAR_TAB_H * u).px(tv_metrics::TOPBAR_TAB_PX * u).gap(tv_metrics::TOPBAR_TAB_GAP * u).center().radius(tv_metrics::TOPBAR_TAB_RADIUS * u).hover_group()
             .fill(if sel { white(0.30) } else { white(0.0) })
             .hover_fill(c(0xF4F4F4))
             .border(1.0, Color::TRANSPARENT)
@@ -116,25 +119,25 @@ pub(super) fn tv_bars(s: &State, _w: f32, root: El) -> El {
             .tv()
             .focus_fill(c(0xF4F4F4)).no_focus_ring()
             .on_press(move |s: &mut State, tx: &mut Tx| s.select(d, tx))
-            .child(icon(dest_icon(d), tv_metrics::TOPBAR_TAB_ICON).color(if sel { Color::WHITE } else { c(0xA6A29E) }).group_color(c(0x141312)))
-            .child(label(d.label(), tv_metrics::TOPBAR_TAB_LABEL, if sel { 650.0 } else { 500.0 }, if sel { Color::WHITE } else { c(0xD8D5D0) }).group_color(c(0x141312)).truncate().shrink());
+            .child(icon(dest_icon(d), tv_metrics::TOPBAR_TAB_ICON * u).color(if sel { Color::WHITE } else { c(0xA6A29E) }).group_color(c(0x141312)))
+            .child(label(d.label(), tv_metrics::TOPBAR_TAB_LABEL * u, if sel { 650.0 } else { 500.0 }, if sel { Color::WHITE } else { c(0xD8D5D0) }).group_color(c(0x141312)).truncate().shrink());
         tabs = tabs.child(tab);
     }
     // A submitted search (or the search keyboard open) marks the button with a rim, as the
     // selected Settings gear and the active downloads pill are marked; focus itself stays the
     // glass wash, so the two never read as one state.
-    let mut search = glass_circle(&icons::SEARCH, "Search", tv_metrics::TOPBAR_CIRCLE).key("nav-search").tv()
+    let mut search = glass_circle(&icons::SEARCH, "Search", tv_metrics::TOPBAR_CIRCLE * u).key("nav-search").tv()
         .on_press(|s: &mut State| s.open_tv_keyboard("search"));
     if !s.searched.is_empty() || (s.tv_keys && s.tv_field_key == "search") {
         search = search.border(1.5, white(0.5));
     }
     let downloads = downloads_pill(s);
-    let mut settings = glass_circle(&icons::GEAR, "Settings", tv_metrics::TOPBAR_CIRCLE).key("nav-settings").tv()
+    let mut settings = glass_circle(&icons::GEAR, "Settings", tv_metrics::TOPBAR_CIRCLE * u).key("nav-settings").tv()
         .on_press(|s: &mut State, tx: &mut Tx| s.select(Dest::Settings, tx));
     if on(Dest::Settings) {
         settings = settings.border(2.0, white(0.7));
     }
-    let buttons = row().gap(tv_metrics::TOPBAR_BUTTON_GAP).items_center().child(search).child(downloads).child(settings);
+    let buttons = row().gap(tv_metrics::TOPBAR_BUTTON_GAP * u).items_center().child(search).child(downloads).child(settings);
     // Left at the first tab / Right at the Settings gear must not fall through the bar's
     // directional scope into the page: consume the key at the ends. Down must not fall
     // through either — the nearest focusable stop below the bar is the first shelf
@@ -159,8 +162,8 @@ pub(super) fn tv_bars(s: &State, _w: f32, root: El) -> El {
         // sit on uniform canvas. The whole row dims on scroll instead (see
         // `live_opacity` below and `sync_tv_bar_opacity` in lib.rs — full opacity at
         // scroll 0, while search or a menu is engaged, and while focus is in the bar).
-        .child(row().key("tv-topbar").pin(Some(tv_metrics::TOPBAR_INSET), Some(tv_metrics::TOPBAR_TOP_PAD), Some(tv_metrics::TOPBAR_INSET), None).h(tv_metrics::TOPBAR_ROW_H)
-            .gap(tv_metrics::TOPBAR_BAR_GAP).items_center().directional_focus().live_opacity(&s.tv_bar_opacity)
+        .child(row().key("tv-topbar").pin(Some(tv_metrics::TOPBAR_INSET * u), Some(tv_metrics::TOPBAR_TOP_PAD * u), Some(tv_metrics::TOPBAR_INSET * u), None).h(tv_metrics::TOPBAR_ROW_H * u)
+            .gap(tv_metrics::TOPBAR_BAR_GAP * u).items_center().directional_focus().live_opacity(&s.tv_bar_opacity)
             .on_key(move |s: &mut State, ev: &rune::KeyEvent, tx: &mut Tx| {
                 if ev.mods.ctrl || ev.mods.cmd || ev.mods.alt || ev.mods.shift || ev.mods.logo { return false; }
                 let Some(focused) = tx.focused().map(str::to_owned) else { return false };

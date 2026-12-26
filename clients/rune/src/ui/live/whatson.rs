@@ -67,14 +67,14 @@ fn film_reminder(g: &Guide, card: usize, x: &Prog) -> Reminder {
     Reminder { id: format!("{}|{}", cd.key, x.0), title: format!("{} on {}", x.2, cd.name), at: x.0, keys: cd.keys.clone() }
 }
 
-pub(super) fn page(s: &State, w: f32, h: f32) -> El {
+pub(super) fn page(s: &State, w: f32) -> El {
     let p = Page::of(w);
     let g = &s.live;
     if g.tv.cards.is_empty() {
         let words = if g.tv.failed { "Couldn’t load channels. Retrying…" } else if g.tv.loaded && !g.tv.loading { "No channels yet. Check your playlists in Settings." } else { "Loading channels…" };
         return scroll_page(p, 14.0).child(row().child(switch(s, p))).child(blank(p, words));
     }
-    match p.fit { Fit::Tv => tv_page(s, p, h), Fit::Phone => phone_page(s, p), _ => wide_page(s, p) }
+    match p.fit { Fit::Phone => phone_page(s, p), _ => wide_page(s, p) }
 }
 
 fn kinds(s: &State) -> Vec<El> {
@@ -392,82 +392,4 @@ fn phone_page(s: &State, p: Page) -> El {
         page = page.child(heading(&x.title(g), None).pt(6.0)).child(cards_row(s, &format!("shelf-{}", x.key()), p.inset, keys, 168.0, 0.0, move |s, n| x.card(s, n, 168.0, 95.0, false)).w(p.width + 2.0 * p.inset).ml(-p.inset));
     }
     page.child(row().pt(6.0).child(pick("tv-all".into(), "All channels", false).stop().on_press(|s: &mut State, tx: &mut Tx| s.live_view(View::Channels, tx))))
-}
-
-// ---- a TV ---------------------------------------------------------------------------------------------------------------------------
-
-fn tv_page(s: &State, p: Page, h: f32) -> El {
-    let g = &s.live;
-    let (lead, mine) = (&g.tv.lead, g.tv.mine);
-    let focus = g.chosen_programme(if g.tv.main.is_empty() { lead } else { &g.tv.main });
-    let tabs = row().w(p.width).items_center().gap(8.0).child(switch(s, p)).child(el().grow(1.0))
-        .child(pick("tv-edit".into(), if mine { "Edit your channels" } else { "Choose your channels" }, false).stop().on_press(|s: &mut State, tx: &mut Tx| open_picker(s, tx)))
-        .child(pick("tv-all".into(), "All channels", false).stop().on_press(|s: &mut State, tx: &mut Tx| s.live_view(View::Channels, tx)));
-    let hero_h = 160.0;
-    let above = if focus.is_some() { hero_h + 9.0 } else { 0.0 };
-    let mut rows = col().key("live-rows").w_full().h((h - 8.0 - 24.0 - 9.0 - above - 3.0).max(120.0)).scroll(ScrollSpec { stick_bottom: false }).scroll_margin(32.0).gap(4.0).pb(20.0);
-    let shelf = |title: String, line: &str, cards: El| col().key(line.to_string()).w_full().child(label(title, 14.0, 700.0, c(INK)).pl(p.inset)).child(cards);
-    if !lead.is_empty() {
-        let keys = lead.iter().map(|&i| format!("mine-{}", g.tv.cards[i].key)).collect();
-        let title = if mine { "On your channels".into() } else { format!("Main {} channels", g.home()) };
-        rows = rows.child(shelf(title, "line-tv-mine", cards_row(s, "line-tv-mine", p.inset, keys, 165.0, 9.0, |s, n| tv_channel(s, "line-tv-mine", s.live.tv.lead.get(n)))));
-    }
-    if !g.tv.main.is_empty() {
-        let keys = g.tv.main.iter().map(|&i| format!("mine-{}", g.tv.cards[i].key)).collect();
-        rows = rows.child(shelf(format!("Main {} channels", g.home()), "line-tv-main", cards_row(s, "line-tv-main", p.inset, keys, 165.0, 9.0, |s, n| tv_channel(s, "line-tv-main", s.live.tv.main.get(n)))));
-    }
-    for x in [Shelf::Night, Shelf::Loops] {
-        let n = x.count(g);
-        if n == 0 { continue; }
-        let line = format!("line-tv-{}", x.key());
-        let keys = (0..n).map(|n| format!("{}-{n}", x.key())).collect();
-        let to = line.clone();
-        let cards = cards_row(s, &line, p.inset, keys, 165.0, 9.0, move |s, n| follow(x.card(s, n, 165.0, 93.0, true), &to, &format!("{}-{n}", x.key()), None));
-        rows = rows.child(shelf(x.title(g), &line, cards));
-    }
-    col().key("page").w_full().h_full().pt(8.0).gap(9.0).child(ends(tabs, "live-tab-0".into(), "tv-all".into()).ml(p.inset)).children(focus.map(|(card, x)| tv_hero(s, p, card, x, hero_h).ml(p.inset))).child(rows)
-}
-
-/// One of the viewer's channels on a TV: what's on, and the big picture follows it.
-fn tv_channel(s: &State, line: &'static str, at: Option<&usize>) -> El {
-    let g = &s.live;
-    let Some(&i) = at else { return el().w(165.0) };
-    let cd = &g.tv.cards[i];
-    let now = g.showing(i);
-    let src = now.and_then(|x| backdrop(&g.about(x)));
-    let me = format!("mine-{}", cd.key);
-    let mut face = frame(s, src.as_deref(), 165.0, 93.0, 9.0);
-    if src.is_none() { face = stand_in(s, face, &cd.logo, &cd.name, 90.0, 46.0, 14.0); }
-    if let Some(x) = now { face = face.child(el().pin(Some(7.0), None, Some(7.0), Some(7.0)).child(bar(done_bar(g.now, x), 2.0))); }
-    let b = grows(col().key(me.clone()).w(165.0).gap(2.0).cursor(Cursor::Pointer)).child(grow_face(face, 9.0)).child(label(now.map(|x| x.2.clone()).unwrap_or_else(|| cd.name.clone()), 12.0, 600.0, c(INK)).truncate().pt(8.0))
-        .child(label(if now.is_some() { cd.name.clone() } else { "Watch live".into() }, 11.0, 400.0, c(DIM)).truncate());
-    let (start, key) = (now.map_or(0, |x| x.0), cd.key.clone());
-    follow(b, line, &me, Some(Shown::Programme(key, start))).stop().on_press(move |s: &mut State| watch_card(s, i))
-}
-
-fn tv_hero(s: &State, p: Page, card: usize, x: &Prog, h: f32) -> El {
-    let g = &s.live;
-    let cd = &g.tv.cards[card];
-    let about = g.about(x);
-    let next = g.programmes(card).iter().find(|n| n.0 >= x.1 - MIN);
-    let year = about.art.as_ref().and_then(|a| a.year).filter(|_| about.film);
-    let mut words = match (about.film, year) { (true, Some(y)) => format!("Film, {y}. "), (true, None) => "Film. ".into(), _ => String::new() };
-    words.push_str(&format!("{} left", length(x.1 - g.now)));
-    if let Some(n) = next { words.push_str(&format!(", then {} at {}", n.2, clock(n.0))); }
-    let button = |key: &str, t: String| el().key(key.to_string()).h(28.0).px(14.0).radius(14.0).center().fill(white(0.13)).press_fill(white(0.26)).cursor(Cursor::Pointer).child(label(t, 12.0, 600.0, c(INK)).truncate()).stop();
-    let mut actions = row().gap(8.0);
-    if let Some(key) = catch_up(g, card, x.0) {
-        let (t, ch, start, end) = (x.2.clone(), cd.name.clone(), x.0, x.1);
-        actions = actions.child(button("hero-start", "Start from the beginning".into()).on_press(move |s: &mut State| s.watch_past(&t, &ch, &key, start, end)));
-    }
-    if let Some(n) = next {
-        let r = film_reminder(g, card, n);
-        let set = s.reminded(&r.id);
-        actions = actions.child(button("hero-remind", if set { format!("Reminder set for {}", n.2) } else { format!("Remind me about {}", n.2) }).max_w(300.0).on_press(move |s: &mut State| s.toggle_reminder(r.clone())));
-    }
-    let src = backdrop(&about);
-    let mut face = frame(s, src.as_deref(), 284.0, h, 12.0);
-    if src.is_none() { face = stand_in(s, face, &cd.logo, &cd.name, 170.0, 70.0, 20.0); }
-    row().w(p.width).h(h).gap(28.0).child(face).child(col().grow(1.0).shrink().justify_center().gap(8.0).child(row().child(mark(s, &cd.logo, &cd.name, if cd.logo.is_some() { 60.0 } else { 300.0 }, 34.0, 13.0)))
-        .child(label(x.2.clone(), 27.0, 700.0, c(INK)).truncate()).child(label(words, 12.5, 400.0, c(DIM)).truncate()).child(actions))
 }
