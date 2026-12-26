@@ -102,7 +102,7 @@ impl Offer {
             let named = x.and_then(|x| x.name.clone()).filter(|n| !n.is_empty());
             let title = if self.channel.is_none() { named.unwrap_or_else(|| way.to_string()) } else if words.is_empty() { format!("Stream {n}") } else { words.remove(0) };
             let note = if playing == Some(key) { "Playing" } else { x.map_or("", trouble) };
-            Choice { sharp: x.map(sharp).unwrap_or_default(), title, sub: words.join(", "), note, keys: vec![key.to_string()], on: way.to_string() }
+            Choice { sharp: x.map(sharp).unwrap_or_default(), title, sub: words.join(", "), note, keys: vec![key.to_string()], on: way.to_string(), go: None }
         };
         if self.channel.is_some() && !known.is_empty() {
             let name = self.ways.first().map_or("", |w| w.0.as_str());
@@ -132,13 +132,14 @@ impl State {
     /// Lists an offer's streams over the page or the player: their names at once, and what is known of them as it comes.
     pub(crate) fn choose_stream(&mut self, offer: Offer, tx: &mut Tx) {
         let (path, title) = (offer.path(), offer.title.clone());
+        let asked = path.clone();
         let rows = offer.rows(&[], self.live_key());
         let over = self.play.is_some();
         self.open_list(Sheet { offer, rows, over }, tx);
         net::get(&self.handle, &path, move |s, r: Result<Known, String>, tx| {
             let Ok(known) = r else { return };
             // Closed since, or another list is open.
-            let Some(sheet) = s.live.sheet.as_ref().filter(|x| x.offer.title == title && x.offer.path() == path) else { return };
+            let Some(sheet) = s.live.sheet.as_ref().filter(|x| x.offer.title == title && x.offer.path() == asked) else { return };
             let rows = sheet.offer.rows(&known.streams, s.live_key());
             if let Some(sheet) = &mut s.live.sheet { sheet.rows = rows; }
             tx.instant();

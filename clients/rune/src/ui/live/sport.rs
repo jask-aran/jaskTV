@@ -381,9 +381,6 @@ fn flip_detail(s: &mut State, tx: &mut Tx) {
     land(tx, "week-panel-more".into());
 }
 
-/// The badges and score, the score by period and the best players, down a picture of where it's played. One still to
-/// come has its time and the reminders; a preview takes the badges' place. Not `full`, only the badges, and the periods
-/// of one being played.
 /// While scores are hidden: this one, asked for.
 fn show_score(e: Ev) -> Option<El> {
     e.secret.as_ref()?;
@@ -398,6 +395,9 @@ fn show_score(e: Ev) -> Option<El> {
     }))
 }
 
+/// The badges and score, the score by period and the best players, down a picture of where it's played. One still to
+/// come has its time and the reminders; a preview takes the badges' place. Not `full`, only the badges, and the periods
+/// of one being played.
 fn score_card(s: &State, e: Ev, w: f32, full: bool) -> El {
     let inside = w - 32.0;
     let lines = e.sides.iter().any(|x| !x.lines.is_empty());

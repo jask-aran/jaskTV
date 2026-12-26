@@ -246,6 +246,9 @@ pub(super) fn on_now_over(s: &State, sheet: &Sheet, w: f32) -> El {
         .child(body.role("dialog").label("On now").on_press(|_: &mut State| {}).modal_tx(true, |s: &mut State, tx: &mut Tx| s.close_streams(tx)).tv_scope())
 }
 
+/// A score as short as a card needs: of a cricket side's two innings, "217 & 143/5", the one it's in.
+fn brief(score: &str) -> &str { score.rsplit(" & ").next().unwrap_or(score).trim() }
+
 /// One thing on now: a game's two sides with their scores and how far it is, or a channel's logo, its programme and how
 /// far through that is.
 fn on_now_card(s: &State, x: &Choice, i: usize, k: f32) -> El {
@@ -260,7 +263,7 @@ fn on_now_card(s: &State, x: &Choice, i: usize, k: f32) -> El {
     if let Some(e) = game.filter(|e| e.sides.len() == 2) {
         let sides = col().grow(1.0).shrink().gap(7.0 * k).children(e.sides.iter().map(|side| {
             row().w_full().gap(9.0 * k).items_center().child(crest(s, side, 24.0 * k, 24.0 * k)).child(label(side.short.clone(), 14.0 * k, 600.0, c(INK)).truncate().grow(1.0).shrink())
-                .children(side.score.clone().filter(|x| !x.is_empty()).map(|x| label(x, 17.0 * k, 700.0, Color::WHITE)))
+                .children(side.score.as_deref().map(brief).filter(|x| !x.is_empty()).map(|x| label(x, 17.0 * k, 700.0, Color::WHITE)))
         }));
         let state = if !x.note.is_empty() { note(ink) } else if e.live { label("Live", 11.5 * k, 700.0, c(RED_TEXT)) } else { label("", 11.5 * k, 700.0, c(DIM)) };
         let how = col().w(76.0 * k).gap(4.0 * k).child(state)
@@ -346,6 +349,11 @@ fn score_strip(s: &State, e: &Event, w: f32, k: f32) -> Option<El> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cards_score_is_the_innings_a_side_is_in() {
+        assert_eq!([brief("217 & 143/5"), brief("339 & 295/9d"), brief("81/3"), brief("104"), brief("")], ["143/5", "295/9d", "81/3", "104", ""]);
+    }
 
     /// New answers don't move a card a remote may be on, nor say the last one watched twice.
     #[test]
