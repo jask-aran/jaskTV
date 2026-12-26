@@ -1600,9 +1600,19 @@ mod tests {
         assert!(at(&rt, "week-panel").is_some(), "OK opens the game in the week");
         let inside = press(&mut rt, rune::Key::Down);
         println!("walk into {inside}");
-        assert!(["week-panel-", "remind"].iter().any(|k| inside.starts_with(k)) || inside.starts_with("way-"), "{inside}");
+        assert_eq!(inside, "remind", "with no way to watch it yet, the reminder");
         assert_eq!(press(&mut rt, rune::Key::Escape), game, "Back closes it");
         assert!(at(&rt, "week-panel").is_none());
+        rt.update(|_, tx| tx.focus_when_shown("live-tab-0", true));
+        for _ in 0..10 { rt.frame(1.0 / 60.0); }
+        for (tab, view) in [("live-tab-1", View::Tv), ("live-tab-2", View::Guide)] {
+            assert_eq!(press(&mut rt, rune::Key::Right), tab);
+            assert_eq!(press(&mut rt, rune::Key::Enter), tab, "a tab keeps the remote when it opens");
+            assert!(rt.state.live.view == view);
+        }
+        for _ in 0..2 { press(&mut rt, rune::Key::Left); }
+        assert_eq!(press(&mut rt, rune::Key::Enter), "live-tab-0");
+        assert_eq!(press(&mut rt, rune::Key::Up), "nav-3", "up to the page's own place in the bar");
         rt.update(|s, tx| { s.dest = Dest::Home; tx.instant(); });
         for _ in 0..10 { rt.frame(1.0 / 60.0); }
         let home = size(&rt, "nav-3").unwrap();
