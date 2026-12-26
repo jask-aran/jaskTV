@@ -100,6 +100,8 @@ pub struct Provider {
     counting: std::sync::atomic::AtomicBool,
     /// When Live TV last asked for the event slots, and when they were last brought up to date (see `follow_slots`).
     slots_asked: std::sync::atomic::AtomicI64,
+    /// The followed sports' names and the viewer's countries: whose event categories are read first.
+    slots_first: Mutex<(Vec<String>, Vec<String>)>,
     slots_done: std::sync::atomic::AtomicI64,
     slots_version: std::sync::atomic::AtomicU64,
     /// Per source: the server's time to ask for changes from next, and the list those go on top of.
@@ -169,6 +171,7 @@ impl Provider {
             accounts: Default::default(),
             counting: Default::default(),
             slots_asked: Default::default(),
+            slots_first: Default::default(),
             slots_done: Default::default(),
             slots_version: Default::default(),
             slots_from: Default::default(),
@@ -469,7 +472,9 @@ impl Provider {
     }
 
     /// Someone looks at what's on: an app's core follows the event slots for as long as this is called.
-    pub fn want_slots(&self) {
+    /// `sports` and `regions`: what they follow, which an app with no server to copy from reads first.
+    pub fn want_slots(&self, sports: Vec<String>, regions: Vec<String>) {
+        *self.slots_first.lock().unwrap() = (sports, regions);
         self.slots_asked.store(now_ms(), std::sync::atomic::Ordering::SeqCst);
     }
 
@@ -518,10 +523,12 @@ impl Provider {
             .collect();
         let mut all: Vec<(String, i64)> =
             busy.iter().map(|(c, t)| (c.clone(), *t)).collect();
-        for c in self.slot_categories(&p.key) {
+        let mut names = std::collections::HashMap::new();
+        for (c, name) in self.slot_categories(&p.key) {
             if !busy.contains_key(&c) {
-                all.push((c, 0));
+                all.push((c.clone(), 0));
             }
+            names.insert(c, name);
         }
         let mut due: Vec<(String, i64)> = all
             .into_iter()
@@ -540,11 +547,9 @@ impl Provider {
                     >= every
             })
             .collect();
+        let (sports, regions) = self.slots_first.lock().unwrap().clone();
         due.sort_by_key(|(c, _)| {
-            checked
-                .get(&(p.key.clone(), c.clone()))
-                .copied()
-                .unwrap_or(0)
+            (names.get(c).map_or(2, |n| slot_rank(n, &sports, &regions)), checked.get(&(p.key.clone(), c.clone())).copied().unwrap_or(0))
         });
         let (mut renamed, mut cats) = (0usize, 0usize);
         for (c, _) in due.into_iter().take(12) {
@@ -585,7 +590,7 @@ impl Provider {
     }
 
     /// Live categories named as event slots ("US| SOCCER PPV", "US| PPV EVENT"), from core's copy of the categories.
-    fn slot_categories(&self, key: &str) -> Vec<String> {
+    fn slot_categories(&self, key: &str) -> Vec<(String, String)> {
         let Ok(text) =
             std::fs::read_to_string(self.dir.join(key).join(file_name("get_live_categories")))
         else {
@@ -606,7 +611,7 @@ impl Provider {
                     .as_str()
                     .map(str::to_string)
                     .or_else(|| c["category_id"].as_i64().map(|i| i.to_string()))?;
-                slot.then_some(id)
+                slot.then_some((id, name))
             })
             .collect()
     }
@@ -1358,6 +1363,29 @@ impl Provider {
     }
 }
 
+/// How soon an event category is read: 0 for one named for a followed sport ("US| NBA PPV"), 1 for one of the viewer's
+/// countries, 2 for the rest. `name` in capitals.
+fn slot_rank(name: &str, sports: &[String], regions: &[String]) -> u8 {
+    let plain = |t: &str| {
+        let t: String = t.to_uppercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { ' ' }).collect();
+        format!(" {} ", t.split_whitespace().collect::<Vec<_>>().join(" "))
+    };
+    let (country, title) = name.split_once('|').unwrap_or(("", name));
+    let title = plain(title);
+    let named = |s: &String| {
+        let s = plain(s);
+        !s.trim().is_empty() && title.contains(&s)
+    };
+    let country = match country.trim() { "GB" => "UK", c => c };
+    if sports.iter().any(named) {
+        0
+    } else if regions.iter().any(|r| match r.as_str() { "GB" => "UK", r => r }.eq_ignore_ascii_case(country)) {
+        1
+    } else {
+        2
+    }
+}
+
 /// What changed in a list since `since` at a jaskTV server, and the time to ask from next. None: it isn't there, or it
 /// has only the whole list to give (which isn't read).
 fn changes_at(base: &str, secret: &str, source: &str, action: &str, since: i64) -> Option<(Vec<u8>, i64)> {
@@ -1612,6 +1640,15 @@ mod tests {
         ));
         let _ = std::fs::create_dir_all(&d);
         d
+    }
+
+    #[test]
+    fn followed_sports_event_categories_come_first() {
+        let (sports, regions) = (["nba", "NBA", "f1", "Formula 1"].map(String::from), ["GB", "AU"].map(String::from));
+        let rank = |name: &str| slot_rank(name, &sports, &regions);
+        assert_eq!(["US| NBA PASS PPV ⁸ᴷ", "ES| F1 PPV", "UK| FORMULA 1 PPV", "NBA EVENTS"].map(rank), [0; 4]);
+        assert_eq!(["UK| UEFA PPV", "AU| STAN PPV"].map(rank), [1; 2]);
+        assert_eq!(["US| WNBA PPV", "DE| SOCCER PPV", "PPV"].map(rank), [2; 3]);
     }
 
     #[test]

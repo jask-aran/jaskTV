@@ -144,8 +144,9 @@ impl WhatsOn {
     }
 
     pub(super) fn get(&self, core: &Core) -> Value {
-        core.provider.want_slots();
         let choices = choices(core);
+        let names = choices.sports.iter().flat_map(|k| [Some(k.clone()), sport_by_key(k).map(|s| s.label.to_string())]).flatten().collect();
+        core.provider.want_slots(names, choices.regions.clone());
         let current = self.current(core, &choices);
         if !current {
             self.ask();
