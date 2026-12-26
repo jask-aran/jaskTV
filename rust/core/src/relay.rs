@@ -1,0 +1,372 @@
+//! Who is watching, between devices that aren't on one network. The account server passes a message of type "presence"
+//! on to the account's other devices, stores nothing, and can't read it: it is sealed with the account key, as the
+//! older app's (AccountManager.announce) is. It sees which device sends, when, and how much.
+//!
+//! Sent when something starts, stops or pauses, and once a minute while it plays; nothing while nothing does. A device
+//! that has just connected asks the others. Only what is watched goes this way, and "stop it there": that names
+//! the play it means, so one that comes late or twice can't end a later play.
+
+use crate::handoff::CastItem;
+use crate::Core;
+use jasktv_engine::crypto::{self, AccountKey};
+use jasktv_engine::random_hex;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+/// How often a play is told of again.
+const AGAIN: Duration = Duration::from_secs(60);
+/// How long after connecting an app knows its account.
+const SETTLED: Duration = Duration::from_secs(6);
+/// The account server drops longer ones (16 KB, with what it adds) without a word.
+const MOST: usize = 8 * 1024;
+
+/// What was last heard from a device that isn't linked: the play it named, when by its own clock, and when by ours.
+struct Far {
+    play: String,
+    at: i64,
+    heard: Instant,
+}
+
+#[derive(Default)]
+struct State {
+    /// What plays here: its media key and the random name this play goes by.
+    play: Option<(String, String)>,
+    /// What was last sent: play, title, paused.
+    said: Option<(String, String, bool)>,
+    said_at: Option<Instant>,
+    /// Another device asked, or this one has just connected: say it (again) now.
+    ask: bool,
+    /// When to ask a second time: at its start an app doesn't know its account's devices and playlists yet.
+    ask_later: Option<Instant>,
+    again: bool,
+    answered: Option<Instant>,
+    /// Stops to send, already sealed.
+    stops: Vec<String>,
+    far: HashMap<String, Far>,
+}
+
+static STATE: Mutex<Option<State>> = Mutex::new(None);
+
+fn with<T>(f: impl FnOnce(&mut State) -> T) -> T {
+    f(STATE.lock().unwrap().get_or_insert_with(State::default))
+}
+
+fn clip(s: &str, most: usize) -> String {
+    s.chars().filter(|c| !c.is_control()).take(most).collect()
+}
+
+/// What this device's player has open, without where it is in it.
+fn playing(presence: &Value) -> Option<(CastItem, String, String, bool)> {
+    let mut item: CastItem = serde_json::from_value(presence["item"].clone()).ok()?;
+    item.media_key()?;
+    let text = |k: &str| clip(presence[k].as_str().unwrap_or(""), 200);
+    let title = if text("title").is_empty() { clip(&item.title, 200) } else { text("title") };
+    (item.title, item.position_ms, item.duration_ms) = (title.clone(), 0, 0);
+    Some((item, title, text("detail"), presence["playing"] == false))
+}
+
+/// Whether the player moved on to something the other networks are told of: it says where it is every second.
+pub fn differs(was: &Value, now: &Value) -> bool {
+    ["item/id", "item/playlist", "item/kind", "title", "playing"].iter().any(|k| {
+        let at = |v: &Value| v.pointer(&format!("/{k}")).cloned();
+        at(was) != at(now)
+    })
+}
+
+impl State {
+    /// The message to send now, if there is something to say. `me`: this device's id and name.
+    fn next(&mut self, presence: &Value, me: (&str, &str), key: &AccountKey, clock: i64) -> Option<String> {
+        let now = playing(presence);
+        let media = now.as_ref().and_then(|(i, ..)| i.media_key());
+        match (&self.play, media) {
+            (Some((was, _)), Some(is)) if *was == is => {}
+            (_, Some(is)) => self.play = Some((is, random_hex(16))),
+            (_, None) => self.play = None,
+        }
+        let play = self.play.as_ref().map(|(_, id)| id.clone());
+        let say = play.clone().zip(now.as_ref()).map(|(id, (_, title, _, paused))| (id, title.clone(), *paused));
+        let due = say.is_some() && self.said_at.is_none_or(|at| at.elapsed() >= AGAIN);
+        let answer = std::mem::take(&mut self.again) && say.is_some();
+        if say == self.said && !due && !answer && !self.ask {
+            return None;
+        }
+        let mut p = json!({ "device": me.0, "name": clip(me.1, 60), "at": clock });
+        if let (Some((item, title, detail, paused)), Some(id)) = (now, &play) {
+            p["title"] = json!(title);
+            p["detail"] = json!(detail);
+            p["kind"] = json!(item.kind);
+            p["playing"] = json!(!paused);
+            p["item"] = json!(item);
+            p["play"] = json!(id);
+        }
+        // The shape the older app sends and reads (Announce): it shows these in its device list.
+        let sealed = crypto::seal(key, "presence", me.0, &json!({ "now": p, "ask": std::mem::take(&mut self.ask) }).to_string());
+        (self.said, self.said_at) = (say, Some(Instant::now()));
+        Some(json!({ "t": "presence", "sealed": sealed }).to_string()).filter(|m| m.len() <= MOST)
+    }
+
+    /// Whether a stop that names `play`, and when we last said we play it, is meant for what plays here now.
+    fn means_this(&self, stop: &Value, me: &str, from: &str, clock: i64) -> bool {
+        // [seen] is this device's own time, sent back: no other clock counts.
+        let fresh = stop["seen"].as_i64().is_some_and(|t| (0..3 * 60_000).contains(&(clock - t)));
+        fresh && stop["to"] == me && stop["from"] == from && self.play.as_ref().is_some_and(|(_, id)| stop["play"] == **id)
+    }
+}
+
+/// What the live connection has to send now.
+pub fn outgoing(core: &Core) -> Vec<String> {
+    let Some((me, key)) = core.link.identity() else { return Vec::new() };
+    let presence = if core.link.in_app() { crate::lanpeer::local_presence() } else { Value::Null };
+    let name = core.link.name();
+    with(|s| {
+        if s.ask_later.is_some_and(|at| at <= Instant::now()) {
+            (s.ask, s.ask_later) = (true, None);
+        }
+        let mut out = std::mem::take(&mut s.stops);
+        out.extend(s.next(&presence, (&me, &name), &key, crate::link::now_ms()));
+        out
+    })
+}
+
+/// The live connection is there (again): what plays elsewhere is asked for, and what plays here is said.
+pub fn connected() {
+    with(|s| (s.ask, s.ask_later, s.said, s.said_at) = (true, Some(Instant::now() + SETTLED), None, None));
+}
+
+/// Asks the other devices now what they play.
+pub fn ask() {
+    with(|s| s.ask = true);
+    wake();
+}
+
+/// How long until something is to be sent though nothing happens.
+pub fn until_next() -> Duration {
+    with(|s| {
+        let again = s.said.as_ref().and(s.said_at).map(|at| at + AGAIN);
+        let next = [s.ask_later, again].into_iter().flatten().min();
+        next.map_or(Duration::MAX, |at| at.saturating_duration_since(Instant::now()) + Duration::from_millis(20))
+    })
+}
+
+/// A message the account server passed on.
+pub fn received(core: &Core, text: &str) {
+    let Ok(m) = serde_json::from_str::<Value>(text) else { return };
+    let (Some(from), Some((me, key))) = (m["from"].as_str(), core.link.identity()) else { return };
+    if from == me || !core.lan.allowed(from) {
+        return;
+    }
+    // Sealed for its sender's id: one that another device sent doesn't open.
+    let open = |k: &str, kind: &str| crypto::open(&key, kind, from, m[k].as_str()?).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok());
+    if let Some(stop) = open("stop", "stop") {
+        if core.link.in_app() && with(|s| s.means_this(&stop, &me, from, crate::link::now_ms())) {
+            crate::lanpeer::receive(json!({ "type": "release", "from": from }));
+        }
+        return;
+    }
+    let Some(said) = open("sealed", "presence") else { return };
+    if said["ask"] == true {
+        // Once in a while: a device whose connection keeps breaking asks every time.
+        let mine = with(|s| {
+            let due = s.answered.is_none_or(|at| at.elapsed() > Duration::from_secs(4));
+            if due {
+                (s.answered, s.again) = (Some(Instant::now()), true);
+            }
+            due
+        });
+        if mine {
+            wake();
+        }
+    }
+    let p = &said["now"];
+    // What a linked device says over its link is newer.
+    if p["device"] != from || core.lan.linked().iter().any(|d| d == from) {
+        return;
+    }
+    let at = p["at"].as_i64().unwrap_or(0);
+    let news = with(|s| {
+        if s.far.get(from).is_some_and(|f| f.at > at && f.heard.elapsed() < Duration::from_secs(300)) {
+            return false;
+        }
+        let play = p["play"].as_str().unwrap_or("").to_string();
+        s.far.insert(from.to_string(), Far { play, at, heard: Instant::now() });
+        true
+    });
+    if news {
+        crate::logins::heard_far(core, from, p);
+    }
+}
+
+/// Whether what `device` plays can be stopped from here, over the account server.
+pub fn can_stop(device: &str) -> bool {
+    with(|s| s.far.get(device).is_some_and(|f| !f.play.is_empty() && f.heard.elapsed() < AGAIN * 2))
+}
+
+/// Has `device` let go of what it last said it plays. False: it said nothing lately.
+pub fn stop(core: &Core, device: &str) -> bool {
+    let Some((me, key)) = core.link.identity().filter(|_| can_stop(device)) else { return false };
+    let sent = with(|s| {
+        let Some(f) = s.far.get(device) else { return false };
+        let stop = json!({ "from": me, "to": device, "play": f.play, "seen": f.at });
+        s.stops.push(json!({ "t": "presence", "stop": crypto::seal(&key, "stop", &me, &stop.to_string()) }).to_string());
+        true
+    });
+    wake();
+    sent
+}
+
+/// Ends the live connection's wait: something may have to be sent.
+pub fn wake() {
+    if let Some(w) = WAKER.lock().unwrap().as_ref() {
+        let _ = w.send(&[1]);
+    }
+}
+
+static WAKER: Mutex<Option<std::net::UdpSocket>> = Mutex::new(None);
+
+/// Waits until the live connection has something to read or something to send, however long nothing happens: a phone
+/// isn't woken to look.
+pub struct Waiter(std::net::UdpSocket);
+
+impl Waiter {
+    pub fn new() -> Option<Waiter> {
+        let mine = std::net::UdpSocket::bind("127.0.0.1:0").ok()?;
+        let other = std::net::UdpSocket::bind("127.0.0.1:0").ok()?;
+        other.connect(mine.local_addr().ok()?).ok()?;
+        mine.connect(other.local_addr().ok()?).ok()?;
+        mine.set_nonblocking(true).ok()?;
+        other.set_nonblocking(true).ok()?;
+        *WAKER.lock().unwrap() = Some(other);
+        Some(Waiter(mine))
+    }
+
+    /// False: `most` went by and nothing came.
+    pub fn wait(&self, stream: &std::net::TcpStream, most: Duration) -> bool {
+        let came = poll(stream, &self.0, most);
+        let mut b = [0; 16];
+        while self.0.recv(&mut b).is_ok() {}
+        came
+    }
+}
+
+#[cfg(unix)]
+fn poll(a: &std::net::TcpStream, b: &std::net::UdpSocket, most: Duration) -> bool {
+    use std::os::fd::AsRawFd;
+    #[repr(C)]
+    struct Fd {
+        fd: i32,
+        events: i16,
+        revents: i16,
+    }
+    extern "C" {
+        fn poll(fds: *mut Fd, n: std::ffi::c_ulong, timeout: i32) -> i32;
+    }
+    // POLLIN
+    let mut fds = [a.as_raw_fd(), b.as_raw_fd()].map(|fd| Fd { fd, events: 1, revents: 0 });
+    // SAFETY: two entries laid out as struct pollfd, of sockets that outlive the call.
+    unsafe { poll(fds.as_mut_ptr(), 2, most.as_millis() as i32) != 0 }
+}
+
+#[cfg(windows)]
+fn poll(a: &std::net::TcpStream, b: &std::net::UdpSocket, most: Duration) -> bool {
+    use std::os::windows::io::AsRawSocket;
+    #[repr(C)]
+    struct Fd {
+        fd: usize,
+        events: i16,
+        revents: i16,
+    }
+    #[link(name = "ws2_32")]
+    extern "system" {
+        fn WSAPoll(fds: *mut Fd, n: u32, timeout: i32) -> i32;
+    }
+    // POLLRDNORM
+    let mut fds = [a.as_raw_socket(), b.as_raw_socket()].map(|s| Fd { fd: s as usize, events: 0x100, revents: 0 });
+    // SAFETY: two entries laid out as WSAPOLLFD, of sockets that outlive the call.
+    unsafe { WSAPoll(fds.as_mut_ptr(), 2, most.as_millis() as i32) != 0 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const KEY: AccountKey = [7; 32];
+    fn film(id: &str, playing: bool) -> Value {
+        json!({ "title": "A film", "detail": "", "playing": playing, "positionMs": 5, "item": { "kind": "movie", "playlist": "p", "id": id, "title": "A film", "positionMs": 5, "durationMs": 9 } })
+    }
+    fn read(m: &str) -> Value {
+        let m: Value = serde_json::from_str(m).unwrap();
+        assert_eq!(m["t"], "presence");
+        serde_json::from_str(&crypto::open(&KEY, "presence", "tv", m["sealed"].as_str().unwrap()).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn only_changes_are_said_and_nothing_while_nothing_plays() {
+        let mut s = State::default();
+        let mut say = |p: &Value| s.next(p, ("tv", "TV"), &KEY, 1000);
+        assert_eq!(say(&json!({})), None);
+        let first = say(&film("1", true)).unwrap();
+        assert!(!first.contains("A film") && !first.contains("tv"), "sealed");
+        let first = read(&first);
+        assert_eq!((&first["now"]["title"], &first["now"]["item"]["positionMs"], &first["now"]["at"]), (&"A film".into(), &0.into(), &1000.into()));
+        assert_eq!(say(&film("1", true)), None);
+        let paused = read(&say(&film("1", false)).unwrap());
+        assert!(paused["now"]["playing"] == false && paused["now"]["play"] == first["now"]["play"], "the same play");
+        let next = read(&say(&film("2", true)).unwrap());
+        assert_ne!(next["now"]["play"], first["now"]["play"]);
+        assert!(read(&say(&json!({ "remote": true })).unwrap())["now"]["item"].is_null(), "it ended");
+        assert_eq!(say(&json!({})), None);
+        assert_ne!(read(&say(&film("2", true)).unwrap())["now"]["play"], next["now"]["play"], "the same film again is another play");
+        s.said_at = Instant::now().checked_sub(AGAIN);
+        assert!(s.next(&film("2", true), ("tv", "TV"), &KEY, 1000).is_some(), "once a minute");
+    }
+
+    #[test]
+    fn a_player_going_on_wakes_nobody() {
+        let mut later = film("1", true);
+        later["positionMs"] = json!(1005);
+        later["item"]["positionMs"] = json!(1005);
+        assert!(!differs(&film("1", true), &later) && !differs(&json!({}), &json!({ "remote": true })));
+        assert!(differs(&film("1", true), &film("1", false)) && differs(&film("1", true), &film("2", true)));
+        assert!(differs(&Value::Null, &film("1", true)) && differs(&film("1", true), &Value::Null));
+    }
+
+    #[test]
+    fn a_long_title_still_goes() {
+        let mut p = film("1", true);
+        (p["title"], p["detail"]) = (json!("Ж".repeat(9000)), json!("Ж".repeat(9000)));
+        assert!(State::default().next(&p, ("tv", &"n".repeat(500)), &KEY, 1).is_some());
+    }
+
+    #[test]
+    fn a_stop_ends_only_the_play_it_names() {
+        let mut s = State::default();
+        let id = read(&s.next(&film("1", true), ("tv", "TV"), &KEY, 1_000).unwrap())["now"]["play"].clone();
+        let stop = json!({ "from": "phone", "to": "tv", "play": id, "seen": 1_000 });
+        assert!(s.means_this(&stop, "tv", "phone", 30_000));
+        assert!(!s.means_this(&stop, "tv", "tablet", 30_000), "another sender");
+        assert!(!s.means_this(&stop, "phone", "phone", 30_000), "for another device");
+        assert!(!s.means_this(&stop, "tv", "phone", 1_000 + 3 * 60_000), "kept back");
+        s.next(&json!({}), ("tv", "TV"), &KEY, 2_000);
+        assert!(!s.means_this(&stop, "tv", "phone", 30_000), "nothing plays");
+        s.next(&film("1", true), ("tv", "TV"), &KEY, 3_000);
+        assert!(!s.means_this(&stop, "tv", "phone", 30_000), "a later play of the same film");
+    }
+
+    #[test]
+    fn a_wait_ends_when_woken() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let stream = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let w = Waiter::new().unwrap();
+        assert!(!w.wait(&stream, Duration::from_millis(30)));
+        wake();
+        wake();
+        let t = Instant::now();
+        assert!(w.wait(&stream, Duration::from_secs(5)) && t.elapsed() < Duration::from_secs(1));
+        assert!(!w.wait(&stream, Duration::from_millis(30)), "once");
+        use std::io::Write;
+        l.accept().unwrap().0.write_all(b"x").unwrap();
+        assert!(w.wait(&stream, Duration::from_secs(5)));
+    }
+}

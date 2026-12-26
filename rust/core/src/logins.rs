@@ -19,6 +19,8 @@ use std::time::{Duration, Instant};
 
 /// A device not heard from for this long has nothing open.
 const SILENT: Duration = Duration::from_secs(45);
+/// The same for one on another network, that says it once a minute.
+const SILENT_FAR: Duration = Duration::from_secs(150);
 /// How often an app's core repeats what it has open.
 const TELL: Duration = Duration::from_secs(15);
 /// How long a paused player keeps others from playing without being asked.
@@ -79,9 +81,19 @@ struct Row {
     paused: Option<Instant>,
     /// It was told to let go of its stream, and hasn't played since. (The older app goes on showing the title, paused.)
     released: bool,
+    /// Heard through the account server (relay.rs): once a minute, not every few seconds.
+    far: bool,
 }
 
 impl Row {
+    fn silent(&self) -> Duration {
+        if self.far {
+            SILENT_FAR
+        } else {
+            SILENT
+        }
+    }
+
     fn blocks(&self, now: Instant) -> bool {
         self.open.kind.watched() && !self.released && self.paused.is_none_or(|at| now.saturating_duration_since(at) < PAUSED)
     }
@@ -171,10 +183,11 @@ impl State {
                     }
                     // Presence says only that it is paused, not since when: the earliest that was heard counts.
                     r.released &= paused.is_some() && r.open.title == o.title;
+                    r.far = false;
                     r.paused = paused.map(|at| r.paused.map_or(at, |was| was.min(at)));
                     (r.open, r.heard, r.name) = (o, now, name.to_string());
                 }
-                None => rows.push(Row { device: device.into(), name: name.into(), open: o, since: now, heard: now, paused, released: false }),
+                None => rows.push(Row { device: device.into(), name: name.into(), open: o, since: now, heard: now, paused, released: false, far: false }),
             }
         }
         self.sweep(now);
@@ -184,7 +197,7 @@ impl State {
         for (login, rows) in self.rows.iter_mut() {
             let mut gone = Vec::new();
             rows.retain(|r| {
-                let heard = now.saturating_duration_since(r.heard) < SILENT;
+                let heard = now.saturating_duration_since(r.heard) < r.silent();
                 if !heard {
                     gone.push(r.clone());
                 }
@@ -366,6 +379,29 @@ fn heard(core: &Core, device: &str, p: &Value) {
     give_way();
 }
 
+/// The link to `device` closed. It may have gone, or only left the network: what it played counts for a few seconds
+/// more, and it is asked over the account server.
+pub(crate) fn link_closed(device: &str) {
+    let gone = Instant::now().checked_sub(SILENT - Duration::from_secs(8));
+    {
+        let mut state = LOGINS.state.lock().unwrap();
+        for r in state.rows.values_mut().flatten().filter(|r| r.device == device && !r.far) {
+            r.heard = gone.map_or(r.heard, |at| at.min(r.heard));
+        }
+    }
+    crate::relay::ask();
+}
+
+/// The same from a device on another network, over the account server (relay.rs).
+pub(crate) fn heard_far(core: &Core, device: &str, p: &Value) {
+    heard(core, device, p);
+    let mut state = LOGINS.state.lock().unwrap();
+    for r in state.rows.values_mut().flatten().filter(|r| r.device == device && r.open.id == PLAYER) {
+        r.far = true;
+        crate::skips::note_device();
+    }
+}
+
 fn tidy(o: Open) -> Open {
     Open { id: clip(&o.id, 40), title: clip(&o.title, 120), detail: clip(&o.detail, 120), ..o }
 }
@@ -462,7 +498,7 @@ pub fn claimed(core: &Core, body: Option<&[u8]>) -> (u16, Value) {
         // Its last file may have closed a moment ago, before it said so.
         let its_own = rows.iter().any(|r| r.device == device);
         rows.retain(|r| r.device != device || r.open.id != CLAIM);
-        rows.push(Row { device: device.clone(), name: clip(&c.name, 60), open, since: now, heard: now, paused: None, released: false });
+        rows.push(Row { device: device.clone(), name: clip(&c.name, 60), open, since: now, heard: now, paused: None, released: false, far: false });
         its_own || !state.just_ended(&login, now).is_empty()
     };
     let free = || match core.provider.count(&login, ASK) {
@@ -491,7 +527,7 @@ pub(crate) fn claim(core: &Core, login: &str, kind: Kind) -> Option<bool> {
 
 /// What a file is, from the home server, which reads it once for every device, or with none from the device that reads
 /// for the others (home.rs). None: it doesn't know, or not soon.
-pub fn details(core: &Core, key: &str) -> Option<Value> {
+pub fn details(key: &str) -> Option<Value> {
     let path = format!("/api/probe?k={}", crate::search::enc(key));
     let known = |got: crate::home::Got| serde_json::from_slice::<Value>(&got.body).ok().filter(|v| v["duration"].is_number());
     // A device that can't read files itself waits as long as the reading takes.
@@ -658,6 +694,7 @@ fn tell(core: &Core) {
             }
         }
         player = now;
+        give_way();
         let served = LOGINS.server.load(Ordering::SeqCst);
         if served != server {
             // Another one, or the same started anew: it knows nothing of this device yet.
@@ -766,6 +803,8 @@ fn watch(core: &Core) {
 const PATIENCE: Duration = Duration::from_millis(300);
 /// How lately a device must have been heard from to keep another from playing: nearby ones speak every 5 s, others 15.
 const FRESH: u64 = 20;
+/// On another network, over the account server: once a minute.
+const FRESH_FAR: u64 = 75;
 
 /// GET /api/logins/ask?k=<media key>: would playing this need a stream another of our devices is on? {"holder": null},
 /// or who to ask, as the app shows it. Answered in a moment whatever the server does, and only ever about devices
@@ -803,7 +842,7 @@ fn in_the_way(login: &Value, me: &str) -> Option<Value> {
         o["device"] != me
             && o["blocks"] == true
             && o["kind"] == "play"
-            && o["heard"].as_u64().is_some_and(|s| s <= FRESH)
+            && o["heard"].as_u64().is_some_and(|s| s <= if o["far"] == true { FRESH_FAR } else { FRESH })
             && (o["paused"] == true || !nothing_open || o["seconds"].as_u64().unwrap_or(0) < 30)
     });
     let allowed = login["allowed"].as_u64().unwrap_or(1).max(1) as usize;
@@ -812,14 +851,16 @@ fn in_the_way(login: &Value, me: &str) -> Option<Value> {
 }
 
 /// POST /api/logins/stop {k, device}: has that device let go of its stream, and answers once it has: {"ok": true}, or
-/// {"ok": false, "error"} to show. Told directly when that device is linked to this one, else by the home server.
+/// {"ok": false, "error"} to show. Told directly when that device is linked to this one, over the account server when it
+/// said there what it plays, else by the home server.
 pub fn stop(core: &Core, body: Option<&[u8]>) -> (u16, Value) {
     let v = body.and_then(|b| serde_json::from_slice::<Value>(b).ok()).unwrap_or(Value::Null);
     let failed = |e: &str| (200, json!({ "ok": false, "error": e }));
     let (Some(device), Some(playlist)) = (v["device"].as_str(), v["k"].as_str().and_then(|k| k.split('|').nth(1))) else {
         return (400, json!({ "error": "expected {k, device}" }));
     };
-    if core.link.in_app() && !core.lan.linked().iter().any(|d| d == device) {
+    let linked = core.lan.linked().iter().any(|d| d == device);
+    if core.link.in_app() && !linked && !crate::relay::can_stop(device) {
         return match post(core, "stop", &v, LET_GO + Duration::from_secs(4)) {
             Some(answer) => (200, answer),
             None => failed("That device can't be reached from here."),
@@ -836,8 +877,8 @@ pub fn stop(core: &Core, body: Option<&[u8]>) -> (u16, Value) {
         Some((row.name.clone(), row.paused.is_some()))
     };
     let Some((name, was_paused)) = state_of() else { return (200, json!({ "ok": true })) };
-    if !core.lan.command(device, json!({ "type": "release" })) {
-        return failed(&format!("{name} isn't on the home network, so it can't be stopped from here."));
+    if !core.lan.command(device, json!({ "type": "release" })) && (linked || !crate::relay::stop(core, device)) {
+        return failed(&format!("{name} can't be reached from here."));
     }
     let told = Instant::now();
     loop {
@@ -905,7 +946,7 @@ fn table(core: &Core) -> Value {
                 ours.push(json!({ "device": r.device, "name": r.name, "kind": r.open.kind, "title": r.open.title, "detail": r.open.detail,
                     "seconds": now.saturating_duration_since(r.since).as_secs(), "heard": now.saturating_duration_since(r.heard).as_secs(),
                     "paused": r.paused.is_some(), "pausedFor": r.paused.map(|at| now.saturating_duration_since(at).as_secs()),
-                    "blocks": r.blocks(now), "canStop": near.contains(&r.device) }));
+                    "blocks": r.blocks(now), "far": r.far, "canStop": near.contains(&r.device) || (r.far && crate::relay::can_stop(&r.device)) }));
             }
             for (_, o) in own.iter().filter(|(l, _)| *l == login) {
                 // A browser playing through this server isn't a device of the account.

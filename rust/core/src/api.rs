@@ -2921,7 +2921,7 @@ impl Api {
             }
             let started = Instant::now();
             // The home server reads for every device; a phone couldn't itself.
-            if let Some(v) = core.link.in_app().then(|| crate::logins::details(core, key)).flatten() {
+            if let Some(v) = core.link.in_app().then(|| crate::logins::details(key)).flatten() {
                 self.probes.lock().unwrap().insert(key.to_string(), v);
                 self.probes_rev.fetch_add(1, Ordering::Relaxed);
                 return known();
