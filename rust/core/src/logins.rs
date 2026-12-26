@@ -41,6 +41,8 @@ pub enum Use {
     Preview,
     /// Reading a file's details for a page someone looks at.
     Details,
+    /// Saving a film to a library.
+    Save,
     /// Finding intros and credits while nothing plays.
     Idle,
 }
@@ -463,6 +465,15 @@ pub fn free_of_others(login: &str) -> bool {
     !state.used_by_others(login, "", now)
 }
 
+/// How many players of ours are on `login` now, on any device.
+pub fn watching(login: &str) -> usize {
+    let here = GATE.held().iter().filter(|h| h.login == login && h.kind.watched()).count();
+    let now = Instant::now();
+    let mut state = LOGINS.state.lock().unwrap();
+    state.sweep(now);
+    here + state.rows.get(login).into_iter().flatten().filter(|r| r.blocks(now)).count()
+}
+
 /// A row that stands for a claim until its device tells what it opened with it.
 const CLAIM: &str = "claim";
 
@@ -484,7 +495,11 @@ pub fn claimed(core: &Core, body: Option<&[u8]>) -> (u16, Value) {
         return (404, json!({ "error": "no such playlist here" }));
     };
     let device = clip(&c.device, 80);
-    let kind = if c.kind == Use::Details { Kind::Look } else { Kind::Idle };
+    let kind = match c.kind {
+        Use::Details => Kind::Look,
+        Use::Save => Kind::Save,
+        _ => Kind::Idle,
+    };
     let just_ended = {
         let mut state = LOGINS.state.lock().unwrap();
         let now = Instant::now();
@@ -502,6 +517,8 @@ pub fn claimed(core: &Core, body: Option<&[u8]>) -> (u16, Value) {
         its_own || !state.just_ended(&login, now).is_empty()
     };
     let free = || match core.provider.count(&login, ASK) {
+        // A count alone doesn't stop what a person asked for: the provider says so if it won't have it.
+        _ if kind == Kind::Save => true,
         Some(0) => true,
         // What is counted is the stream that ended last: a page's next file doesn't wait for that.
         Some(1) => just_ended && kind == Kind::Look,
@@ -519,7 +536,11 @@ pub fn claimed(core: &Core, body: Option<&[u8]>) -> (u16, Value) {
 /// An app's core, before background work on `login`: does the home server let it? None: there is none to ask.
 pub(crate) fn claim(core: &Core, login: &str, kind: Kind) -> Option<bool> {
     let (device, _) = core.link.identity()?;
-    let kind = if kind == Kind::Look { Use::Details } else { Use::Idle };
+    let kind = match kind {
+        Kind::Look => Use::Details,
+        Kind::Save => Use::Save,
+        Kind::Idle => Use::Idle,
+    };
     let playlist = core.api.playlist_of_login(core, login)?;
     let v = post(core, "claim", &json!({ "device": device, "name": core.link.name(), "playlist": playlist, "kind": kind }), Duration::from_secs(4))?;
     v["leave"].as_bool()
