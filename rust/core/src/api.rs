@@ -2909,7 +2909,9 @@ impl Api {
         let key = query.get("k").cloned().unwrap_or_default();
         let ask = Ask::of(query, Duration::from_secs(60));
         let core = self.core.get().and_then(std::sync::Weak::upgrade);
-        crate::library::on_its_own(request, move |request| {
+        // Most of these wait for their turn: they never use up the places films go out from.
+        static ASKING: crate::library::Room = crate::library::Room::new(48);
+        crate::library::in_room(&ASKING, request, move |request| {
             let found = core.and_then(|core| {
                 let ix = core.api.index()?;
                 core.api.probe(&core, &ix, &key, ask)
@@ -6669,6 +6671,17 @@ mod playback_tests {
             assert_eq!(location(to).expect(to).value.as_str(), want);
         }
         assert!(location("").is_none() && location(" \n").is_none());
+    }
+
+    #[test]
+    fn a_saved_address_never_holds_the_token() {
+        let core = "http://127.0.0.1:7000";
+        let direct = |id: &str| format!("{core}/api/direct?k=own%3A{id}");
+        // A file here, and a Jellyfin or another server's film, which core opens through itself with its token.
+        assert_eq!(sources::saved_address("own:12", "D:\\Films\\a.mkv".into(), core), direct("12"));
+        assert_eq!(sources::saved_address("own:jf-1", format!("{core}/s/secret/api/direct?k=own%3Ajf-1"), core), direct("jf-1"));
+        let provider = "http://tv.example/movie/u/p/1.mkv";
+        assert_eq!(sources::saved_address("movie|a|1", provider.into(), core), provider);
     }
 
     #[test]

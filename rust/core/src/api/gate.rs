@@ -12,7 +12,7 @@
 
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::process::{Child, ChildStdout, Command, Stdio};
+use std::process::{ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -39,7 +39,7 @@ pub(crate) enum Kind {
 #[derive(Default)]
 pub(crate) struct Stop {
     stopped: AtomicBool,
-    child: Mutex<Option<Child>>,
+    child: Mutex<Option<program::Program>>,
 }
 
 impl Stop {
@@ -51,7 +51,7 @@ impl Stop {
     fn stop(&self) {
         self.stopped.store(true, Ordering::SeqCst);
         if let Some(c) = self.child.lock().unwrap().as_mut() {
-            let _ = c.kill();
+            c.kill();
         }
     }
 
@@ -59,8 +59,7 @@ impl Stop {
     pub fn end(&self) {
         self.stopped.store(true, Ordering::SeqCst);
         if let Some(mut c) = self.child.lock().unwrap().take() {
-            let _ = c.kill();
-            let _ = c.wait();
+            c.end();
         }
     }
 
@@ -70,8 +69,8 @@ impl Stop {
         if self.stopped() {
             return None;
         }
-        let mut child = cmd.spawn().ok()?;
-        let out = child.stdout.take();
+        let mut child = program::Program::start(cmd)?;
+        let out = child.output();
         *held = Some(child);
         Some(out)
     }
@@ -84,15 +83,14 @@ impl Stop {
                 let mut held = self.child.lock().unwrap();
                 let Some(c) = held.as_mut() else { return false };
                 let late = started.elapsed() > limit;
-                match c.try_wait() {
-                    Ok(Some(s)) => {
+                match c.finished() {
+                    Ok(Some(good)) => {
                         *held = None;
-                        return s.success() && !self.stopped();
+                        return good && !self.stopped();
                     }
                     Ok(None) if !late => {}
                     _ => {
-                        let _ = c.kill();
-                        let _ = c.wait();
+                        c.end();
                         *held = None;
                         return false;
                     }
@@ -104,6 +102,17 @@ impl Stop {
 
     /// Runs `cmd` to its end and returns what it printed. None: it failed, was stopped, or took longer than `limit`.
     pub fn output(&self, cmd: &mut Command, limit: Duration) -> Option<Vec<u8>> {
+        self.run(cmd, limit).and_then(|(bytes, good)| good.then_some(bytes))
+    }
+
+    /// As [`Self::output`], but what a program printed before it failed counts too.
+    pub fn printed(&self, cmd: &mut Command, limit: Duration) -> Option<Vec<u8>> {
+        let started = Instant::now();
+        let (bytes, good) = self.run(cmd, limit)?;
+        (good || (!self.stopped() && started.elapsed() < limit)).then_some(bytes)
+    }
+
+    fn run(&self, cmd: &mut Command, limit: Duration) -> Option<(Vec<u8>, bool)> {
         cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
         let mut out = self.spawn(cmd)??;
         std::thread::scope(|scope| {
@@ -112,7 +121,7 @@ impl Stop {
                 std::io::Read::read_to_end(&mut out, &mut bytes).ok().map(|_| bytes)
             });
             let good = self.wait(limit);
-            read.join().ok().flatten().filter(|_| good)
+            read.join().ok().flatten().map(|bytes| (bytes, good))
         })
     }
 }
@@ -415,6 +424,180 @@ impl Drop for Streaming {
     }
 }
 
+/// A program that ends with everything it started. On Windows `ffmpeg` is often a package manager's launcher
+/// (Chocolatey's), which starts the real one as a second process: killing the launcher alone leaves that one
+/// running, its connection to the provider with it. There both are kept in one job, and the job is ended.
+mod program {
+    use std::process::{Child, ChildStdout, Command};
+
+    pub struct Program {
+        child: Child,
+        #[cfg(windows)]
+        job: Option<job::Job>,
+    }
+
+    impl Program {
+        pub fn start(cmd: &mut Command) -> Option<Program> {
+            let child = cmd.spawn().ok()?;
+            Some(Program {
+                // At once: a launcher takes far longer than this to start its own program.
+                #[cfg(windows)]
+                job: job::Job::of(&child),
+                child,
+            })
+        }
+
+        pub fn output(&mut self) -> Option<ChildStdout> {
+            self.child.stdout.take()
+        }
+
+        /// Never waits.
+        pub fn kill(&mut self) {
+            #[cfg(windows)]
+            if let Some(job) = &self.job {
+                job.kill();
+            }
+            let _ = self.child.kill();
+        }
+
+        /// Kills it and waits until all of it is gone.
+        pub fn end(&mut self) {
+            self.kill();
+            let _ = self.child.wait();
+            #[cfg(windows)]
+            if let Some(job) = &self.job {
+                job.wait();
+            }
+        }
+
+        /// Whether it has ended by itself, and well.
+        pub fn finished(&mut self) -> std::io::Result<Option<bool>> {
+            Ok(self.child.try_wait()?.map(|s| s.success()))
+        }
+    }
+
+    #[cfg(windows)]
+    mod job {
+        use std::ffi::c_void;
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn CreateJobObjectW(security: *const c_void, name: *const u16) -> *mut c_void;
+            fn SetInformationJobObject(job: *mut c_void, class: i32, info: *const c_void, len: u32) -> i32;
+            fn QueryInformationJobObject(job: *mut c_void, class: i32, info: *mut c_void, len: u32, used: *mut u32) -> i32;
+            fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
+            fn TerminateJobObject(job: *mut c_void, code: u32) -> i32;
+        }
+
+        /// JOBOBJECT_BASIC_ACCOUNTING_INFORMATION (class 1).
+        #[repr(C)]
+        #[derive(Default)]
+        struct Accounting {
+            times: [i64; 4],
+            page_faults: u32,
+            total: u32,
+            active: u32,
+            terminated: u32,
+        }
+
+        /// JOBOBJECT_EXTENDED_LIMIT_INFORMATION (class 9).
+        #[repr(C)]
+        #[derive(Default)]
+        struct Limits {
+            times: [i64; 2],
+            flags: u32,
+            working_set: [usize; 2],
+            active: u32,
+            affinity: usize,
+            priority: u32,
+            scheduling: u32,
+            io: [u64; 6],
+            memory: [usize; 4],
+        }
+        /// JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: also when core itself goes away.
+        const KILL_ON_CLOSE: u32 = 0x2000;
+
+        pub struct Job(OwnedHandle);
+
+        impl Job {
+            /// None: Windows refused, and killing the program itself is all there is.
+            pub fn of(child: &std::process::Child) -> Option<Job> {
+                let limits = Limits { flags: KILL_ON_CLOSE, ..Default::default() };
+                unsafe {
+                    let raw = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+                    if raw.is_null() {
+                        return None;
+                    }
+                    let job = Job(OwnedHandle::from_raw_handle(raw as _));
+                    let set = SetInformationJobObject(raw, 9, &limits as *const Limits as _, size_of::<Limits>() as u32);
+                    (set != 0 && AssignProcessToJobObject(raw, child.as_raw_handle() as _) != 0).then_some(job)
+                }
+            }
+
+            pub fn kill(&self) {
+                unsafe { TerminateJobObject(self.0.as_raw_handle() as _, 1) };
+            }
+
+            /// Ended programs take a moment to go; not for ever, whatever Windows says.
+            pub fn wait(&self) {
+                for _ in 0..200 {
+                    let mut now = Accounting::default();
+                    let asked = unsafe {
+                        QueryInformationJobObject(self.0.as_raw_handle() as _, 1, &mut now as *mut Accounting as _,
+                            size_of::<Accounting>() as u32, std::ptr::null_mut())
+                    };
+                    if asked == 0 || now.active == 0 {
+                        return;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    /// `cmd` starts `ping` as a second process, as a launcher does; both print to the same pipe.
+    fn launcher() -> Command {
+        let mut c = Command::new("cmd");
+        c.args(["/c", "ping -n 30 127.0.0.1"]);
+        c
+    }
+
+    #[test]
+    fn what_a_launcher_started_ends_too() {
+        let stop = Stop::default();
+        let mut c = launcher();
+        c.stdout(Stdio::piped());
+        let mut out = stop.spawn(&mut c).unwrap().unwrap();
+        std::thread::sleep(Duration::from_secs(1));
+        let started = Instant::now();
+        stop.end();
+        assert!(started.elapsed() < Duration::from_secs(1), "took {:?}", started.elapsed());
+        // The pipe closes only once every program holding it is gone.
+        std::io::Read::read_to_end(&mut out, &mut Vec::new()).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(2), "took {:?}", started.elapsed());
+    }
+
+    #[test]
+    fn a_launched_program_that_hangs_is_given_up() {
+        let started = Instant::now();
+        assert!(Stop::default().output(&mut launcher(), Duration::from_secs(1)).is_none());
+        assert!(started.elapsed() < Duration::from_secs(5), "took {:?}", started.elapsed());
+    }
+
+    #[test]
+    fn a_program_that_ends_by_itself_is_read_whole() {
+        let mut c = Command::new("cmd");
+        c.args(["/c", "echo hi"]);
+        assert_eq!(Stop::default().output(&mut c, Duration::from_secs(10)).as_deref(), Some(&b"hi\r\n"[..]));
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -595,5 +778,14 @@ mod tests {
         let mut echo = Command::new("echo");
         echo.arg("hi");
         assert_eq!(stop.output(&mut echo, Duration::from_secs(5)).as_deref(), Some(&b"hi\n"[..]));
+        // What came before a failure counts for some; what came before it was given up never does.
+        let sh = |script: &str| {
+            let mut c = Command::new("sh");
+            c.args(["-c", script]);
+            c
+        };
+        assert!(stop.output(&mut sh("echo hi; exit 1"), Duration::from_secs(5)).is_none());
+        assert_eq!(stop.printed(&mut sh("echo hi; exit 1"), Duration::from_secs(5)).as_deref(), Some(&b"hi\n"[..]));
+        assert!(stop.printed(&mut sh("echo hi; exec sleep 30"), Duration::from_millis(200)).is_none());
     }
 }

@@ -30,6 +30,16 @@ use super::*;
 use jasktv_engine::release::Release;
 use std::collections::BTreeMap;
 
+/// Where the library fetches a copy from, as it is kept on disk. Your own copies come through core's /api/direct,
+/// whatever they are: named without core's token, which `Library::own_token` adds when it fetches.
+pub(super) fn saved_address(key: &str, source: String, core: &str) -> String {
+    if key.starts_with("own:") {
+        format!("{core}/api/direct?k={}", crate::search::enc(key))
+    } else {
+        source
+    }
+}
+
 /// A torrent the last search found, by its key ("tor:<hash or n>"): its link and name for TorrServer.
 #[derive(Clone)]
 pub(super) struct Torrent {
@@ -896,17 +906,7 @@ impl Api {
                 .ok_or("TorrServer couldn't open that torrent")?
         } else {
             let (u, _) = self.source(core, ix, key).ok_or("can't find that copy")?;
-            // A local server file resolves to a path: fetch it back through /api/direct so the library can
-            // copy it like any other source. Jellyfin/remote copies already resolve to an http(s) URL.
-            if key.starts_with("own:") && !u.starts_with("http://") && !u.starts_with("https://") {
-                format!(
-                    "{}/api/direct?k={}",
-                    core.link.local_address(),
-                    crate::search::enc(key)
-                )
-            } else {
-                u
-            }
+            saved_address(key, u, &core.link.local_address())
         };
         let show = v["show"].as_bool().unwrap_or(false);
         let tmdb = v["tmdb"].as_i64().ok_or("no tmdb")?;
