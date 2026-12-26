@@ -646,8 +646,8 @@ impl State {
         let g = &self.live;
         if let Some(i) = g.rows.iter().position(|&i| g.data.channels[i].key == key) {
             let (volume, muted, fill) = (p.volume, p.muted, p.fill);
-            self.live.played_from = None;
             self.tune((i as isize + delta).rem_euclid(g.rows.len() as isize) as usize);
+            self.live.played_from = None;
             if let Some(next) = &mut self.play {
                 next.volume = volume;
                 next.muted = muted;
