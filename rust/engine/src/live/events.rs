@@ -257,6 +257,11 @@ rx!(next_mark, r"(?i)^\s*(NEXT|UPCOMING|SOON)\b");
 rx!(live_mark, r"(?i)^\s*LIVE\b");
 rx!(matchup, r"(?i)\b(vs?\.?|at)\s+\S|\s@\s[A-Za-z]");
 
+/// Whether a slot's title names two sides.
+pub(super) fn two_sided(title: &str) -> bool {
+    matchup().is_match(title)
+}
+
 pub fn slot_state(name: &str, category: &str) -> SlotState {
     if ended().is_match(name) {
         SlotState::Ended
@@ -329,13 +334,17 @@ rx!(leading, r"(?i)^\s*((NEXT|LIVE|UPCOMING|SOON)\s*[:-]\s*)?([a-z0-9&+]{1,10}\s
 rx!(repeated, r"\s*\([^()]*(\([^()]*\))?\)\s*$");
 
 /// Whether a slot carries this event, and how many days its own date is off (0 when it has none; its time zone is
-/// unknown, so one day is allowed). `text` is the name's [`names::words`].
-pub fn slot_names(slot: &str, text: &str, event: &SportEvent, wanted: &Wanted, now: i64) -> Option<i64> {
-    if !wanted.named_in(text) || ended().is_match(slot) {
+/// unknown, so one day is allowed). `text` is the name's [`names::words`]. `of_sport`: whether it names the sport, asked
+/// only when that would settle it: "NBA: Oklahoma City vs Minnesota" gives the sides by their cities.
+pub fn slot_names(slot: &str, text: &str, event: &SportEvent, wanted: &Wanted, now: i64, of_sport: impl Fn() -> bool) -> Option<i64> {
+    let named = wanted.named_in(text) || (wanted.in_title(text, true) && of_sport());
+    if !named || ended().is_match(slot) {
         return None;
     }
     let day = event.start.div_euclid(DAY);
-    match slot_day(slot, day).map(|d| (d - day).abs()) {
+    // An American evening is the next day by UTC: "Fri 25 Dec 19:00 EST" is the right day for the 26th at 00:00.
+    let evening = event.start.rem_euclid(DAY) < 9 * HOUR;
+    match slot_day(slot, day).map(|d| if evening && d == day - 1 { 0 } else { (d - day).abs() }) {
         Some(off) => (off <= 1).then_some(off),
         // No date: only an event about now can be the one meant.
         None => (now - 6 * HOUR..=now + 30 * HOUR).contains(&event.start).then_some(0),
@@ -389,7 +398,7 @@ mod tests {
         }
     }
     fn carries(slot: &str, e: &SportEvent, now: i64) -> bool {
-        slot_names(slot, &names::words(slot), e, &Wanted::new(e), now).is_some()
+        slot_names(slot, &names::words(slot), e, &Wanted::new(e), now, || false).is_some()
     }
 
     #[test]

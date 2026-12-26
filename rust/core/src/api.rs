@@ -32,7 +32,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod jellyfin;
 mod live;
-mod live_extras;
+mod live_pages;
 mod remote_media;
 mod servers;
 mod source_policy;
@@ -44,6 +44,7 @@ mod whats_on;
 pub struct Api {
     live: live::Guide,
     whats_on: whats_on::WhatsOn,
+    live_pages: live_pages::Pages,
     jellyfin: jellyfin::Jellyfin,
     remote_media: remote_media::RemoteMedia,
     warm: warm::Warmer,
@@ -944,6 +945,7 @@ impl Api {
         Arc::new(Api {
             live: Default::default(),
             whats_on: whats_on::WhatsOn::new(dir.join("live")),
+            live_pages: Default::default(),
             jellyfin: jellyfin::Jellyfin::new(dir.clone()),
             remote_media: remote_media::RemoteMedia::new(dir.join("remote-media.cache")),
             warm: warm::Warmer::default(),
@@ -1332,16 +1334,22 @@ impl Api {
                 }
                 return Some((200, v));
             }
-            // What is on and where, sport and other TV together (whats_on.rs).
+            // The followed sports' events and where they are on (whats_on.rs).
             ["live", "on"] => return Some((200, self.whats_on.get(core))),
             ["live", "favourite"] => return Some(live::favourite(core, body)),
-            // What Live TV's pages show beside it (live_extras.rs).
+            // What Live TV's other pages show (live_pages.rs).
             ["live", what @ ("teams" | "table")] => {
                 let found = self.whats_on.page(what, query.get("sport"));
                 return Some(found.map_or_else(|| (404, json!({ "error": "none for that sport" })), |v| (200, v)));
             }
-            ["live", "tv"] => return Some((200, live_extras::tv(core))),
-            ["live", "mytv"] => return Some(live_extras::set_mytv(core, body)),
+            ["live", "tv"] => return Some((200, live_pages::tv(core))),
+            ["live", "channels"] => return Some((200, live_pages::channels(core, query.get("region")))),
+            ["live", "channel"] => {
+                let found = live_pages::channel(core, query.get("key"));
+                return Some(found.map_or_else(|| (404, json!({ "error": "no such channel" })), |v| (200, v)));
+            }
+            ["live", "categories"] => return Some((200, live_pages::categories(core))),
+            ["live", "mytv"] => return Some(live_pages::set_mytv(core, body)),
             // Playlists and the API keys: entered in a client's settings, signed in or not (local records
             // while signed out — see Link::flush_pending). Answered before the catalogue index exists.
             ["playlists"] => return Some((200, playlist_rows(core))),
@@ -1654,7 +1662,7 @@ impl Api {
             return self.torrent_url(core, key, "127.0.0.1").map(|u| (u, None));
         }
         if key.starts_with("past|") {
-            return live_extras::past(core, key);
+            return live_pages::past(core, key);
         }
         let mut parts = key.splitn(3, '|');
         let (kind, uid, rest) = (parts.next()?, parts.next()?, parts.next()?);
@@ -3030,7 +3038,7 @@ impl Api {
         let to = if key.starts_with("live|") {
             live::direct(core, key)
         } else if key.starts_with("past|") {
-            live_extras::past(core, key).map(|p| p.0)
+            live_pages::past(core, key).map(|p| p.0)
         } else if key.starts_with("tor:") {
             self.torrent_url(core, key, &host)
         } else if let Some(id) = key.strip_prefix("own:") {

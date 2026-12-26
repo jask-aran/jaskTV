@@ -1950,12 +1950,12 @@ fn parental_rows(s: &State) -> Vec<El> {
             }),
         ),
     ];
-    let categories = s.live.categories();
+    let categories = s.live.categories.clone();
     if categories.is_empty() {
         rows.push(setting(
             "Hidden categories",
-            Some("Open Live TV once to list its categories here"),
-            el(),
+            Some("Your playlist’s live categories show here"),
+            el().size(1.0, 1.0).on_shown(|s: &mut State, on, _| if on { s.load_categories(); }),
         ));
     }
     for (i, name) in categories.into_iter().enumerate() {

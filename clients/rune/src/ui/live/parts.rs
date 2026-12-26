@@ -217,9 +217,17 @@ pub(super) fn grow(e: El) -> El { lifted(e.hover_scale(growth()).press_scale(0.9
 pub(super) fn grow_face(e: El, radius: f32) -> El { lifted(el().radius(radius).group_scale(growth()).child(e)) }
 pub(super) fn grows(e: El) -> El { e.press_scale(0.98).hover_group().hover_motion(Spring::new(0.28, 0.0), Spring::new(0.22, 0.0)) }
 
-/// On a TV, what the big picture shows follows the remote's focus (`f`), and each row of cards remembers the one last
-/// used on it, as the app's other shelves do (`Tv::tv_follow`).
-pub(super) fn follow(e: El, line: &str, me: &str, f: impl Fn(&mut State) + 'static) -> El {
+/// What a TV's big picture is about: a game, or a channel's programme (its key and start).
+#[derive(Clone, PartialEq)]
+pub(super) enum Shown { Game(String), Programme(String, i64) }
+
+/// How long the remote rests on a card before the big picture turns to it. Building the page again takes longer than a
+/// frame on a TV, so along a row it happens once, at the end, and the cards glide.
+const RESTS: f64 = 0.2;
+
+/// On a TV, the big picture follows the remote's focus (`shown`), and each row of cards remembers the one last used on
+/// it, as the app's other shelves do (`Tv::tv_follow`).
+pub(super) fn follow(e: El, line: &str, me: &str, shown: Option<Shown>) -> El {
     let (line, me) = (line.to_string(), me.to_string());
     e.on_focus_change(move |s: &mut State, on: bool, tx: &mut Tx| {
         if !on { tx.live_only(); return; }
@@ -234,7 +242,9 @@ pub(super) fn follow(e: El, line: &str, me: &str, f: impl Fn(&mut State) + 'stat
             }
         }
         s.row_focus.insert(line.clone(), me.clone());
-        f(s);
+        s.live.turning = shown.clone().map(|x| (s.clock + RESTS, x));
+        if shown.is_some() { tx.wake_after(Duration::from_secs_f64(RESTS + 0.01)); }
+        tx.live_only();
     })
 }
 

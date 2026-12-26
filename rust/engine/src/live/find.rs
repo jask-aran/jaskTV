@@ -5,7 +5,7 @@
 use super::channels::{Channels, EventSlot, LiveChannel};
 use super::classify::Genre;
 use super::events::{
-    slot_day, slot_names, slot_title, sport_by_key, title_words, Shape, SlotState, SportEvent, Wanted, DAY, HOUR, MINUTE,
+    slot_day, slot_names, slot_title, sport_by_key, title_words, two_sided, Shape, SlotState, SportEvent, Wanted, DAY, HOUR, MINUTE,
 };
 use super::{names, rx};
 use crate::matching::fold_superscripts;
@@ -46,6 +46,10 @@ pub struct Way {
     pub when: When,
     /// The streams to try, best first.
     pub copies: Vec<String>,
+    /// The sharpest of them ([`names::Normalized::quality`]).
+    pub quality: u32,
+    /// The countries they are from. A provider's groups that aren't countries ("4K") say nothing.
+    pub regions: Vec<String>,
     /// For an American network, its local stations (name, best stream): which one is the viewer's to say.
     pub stations: Vec<(String, String)>,
 }
@@ -170,10 +174,24 @@ impl<'a> Finder<'a> {
         self.regions.iter().any(|r| r == region)
     }
 
-    /// Everything on now or coming up: the followed sports' events, then what the guide has on in the viewer's
-    /// regions, then slots naming a followed sport that no schedule lists.
+    /// Everything on now or coming up: [`Finder::sport`], and what the guide has on in the viewer's regions.
     pub fn listings(&self, events: &[SportEvent], followed: &[String]) -> Vec<Listing> {
-        let mut taken: HashSet<usize> = HashSet::new();
+        let mut taken = HashSet::new();
+        let (mut out, used) = self.events(events, followed, &mut taken);
+        out.extend(self.programmes(&taken));
+        out.extend(self.loose_slots(followed, &used));
+        out
+    }
+
+    /// The followed sports' events, then slots naming one that no schedule lists.
+    pub fn sport(&self, events: &[SportEvent], followed: &[String]) -> Vec<Listing> {
+        let (mut out, used) = self.events(events, followed, &mut HashSet::new());
+        out.extend(self.loose_slots(followed, &used));
+        out
+    }
+
+    /// The events, and the slots named for them. `taken`: the airings that are one of them.
+    fn events(&self, events: &[SportEvent], followed: &[String], taken: &mut HashSet<usize>) -> (Vec<Listing>, HashSet<String>) {
         let mut used: HashSet<String> = HashSet::new();
         let mut out: Vec<Listing> = Vec::new();
         let dedicated: HashMap<&str, Vec<&LiveChannel>> = followed
@@ -184,15 +202,16 @@ impl<'a> Finder<'a> {
         for event in events {
             let mut event = event.clone();
             event.settle(self.now);
-            let mut ways = self.ways(&event, dedicated.get(event.sport.as_str()).map_or(&[], Vec::as_slice), &mut taken);
+            let mut ways = self.ways(&event, dedicated.get(event.sport.as_str()).map_or(&[], Vec::as_slice), taken);
             if event.minor && ways.is_empty() {
                 continue;
             }
             used.extend(ways.iter().filter(|w| w.evidence == Evidence::Slot).flat_map(|w| w.copies.iter().cloned()));
-            if event.finished {
-                // Still named for a game that is over: not a way to watch it, nor another one to come.
+            if event.finished || event.on(self.now) {
+                // Still named for a game that is over, or as the next one when it has begun: not a way to watch it,
+                // nor another one to come.
                 let wanted = Wanted::new(&event);
-                let old = self.slots.iter().filter(|s| slot_names(&s.name, &s.words, &event, &wanted, self.now).is_some());
+                let old = self.slots.iter().filter(|s| slot_names(&s.name, &s.words, &event, &wanted, self.now, || names_sport(&event.sport, &s.name)).is_some());
                 used.extend(old.map(|s| s.id.clone()));
             }
             ways.truncate(WAYS);
@@ -209,9 +228,7 @@ impl<'a> Finder<'a> {
                 event: Some(event),
             });
         }
-        out.extend(self.programmes(&taken));
-        out.extend(self.loose_slots(followed, &used));
-        out
+        (out, used)
     }
 
     fn ways(&self, event: &SportEvent, dedicated: &[&'a LiveChannel], taken: &mut HashSet<usize>) -> Vec<Way> {
@@ -227,7 +244,7 @@ impl<'a> Finder<'a> {
             .slots
             .iter()
             .filter_map(|slot| {
-                let off = slot_names(&slot.name, &slot.words, event, &wanted, self.now)?;
+                let off = slot_names(&slot.name, &slot.words, event, &wanted, self.now, || names_sport(&event.sport, &slot.name))?;
                 let other = session.is_some() && session_of(&slot.name).is_some_and(|s| Some(s) != session);
                 let when = match slot.state {
                     // Only a slot that says so is a replay; one still naming a finished game is just out of date.
@@ -251,6 +268,8 @@ impl<'a> Finder<'a> {
                     evidence: Evidence::Slot,
                     when,
                     copies: vec![slot.id.clone()],
+                    quality: slot.quality,
+                    regions: country(&slot.region),
                     stations: Vec::new(),
                 });
             }
@@ -296,6 +315,9 @@ impl<'a> Finder<'a> {
         }
         // For a race weekend, a channel named for the series before a general one the guide lists: "Formula 1" on a
         // general channel is often a feature about it.
+        for w in &mut ways {
+            w.regions.sort_by_key(|r| self.regions.iter().position(|h| h == r).unwrap_or(usize::MAX));
+        }
         let own = meeting.then(|| channel_words(&event.sport)).flatten();
         ways.sort_by_cached_key(|w| {
             (
@@ -385,6 +407,13 @@ impl<'a> Finder<'a> {
             }) else {
                 continue;
             };
+            // A race series' calendar has every session, so one it doesn't list is an old race. A league's has every
+            // game: only a slot naming two sides may be one it writes differently.
+            match sport_by_key(sport).map(|s| s.shape) {
+                Some(Shape::Meeting) => continue,
+                Some(Shape::League) if !two_sided(&slot_title(&slot.name)) => continue,
+                _ => {}
+            }
             // Out of date, or too far off. Its day ends well into the next one in another time zone.
             if let Some(day) = slot_day(&slot.name, self.now.div_euclid(DAY)) {
                 if day * DAY + 36 * HOUR < self.now || day * DAY > self.now + 7 * DAY {
@@ -400,6 +429,8 @@ impl<'a> Finder<'a> {
                 evidence: Evidence::Slot,
                 when: if on { When::Now } else { When::Later },
                 copies: vec![slot.id.clone()],
+                quality: slot.quality,
+                regions: country(&slot.region),
                 stations: Vec::new(),
             };
             // The provider copies one event into several regions' groups.
@@ -468,11 +499,16 @@ impl<'a> Finder<'a> {
     }
 }
 
+/// A region as a list of countries: none for a group that isn't one.
+fn country(region: &str) -> Vec<String> {
+    if region.len() == 2 { vec![region.to_string()] } else { Vec::new() }
+}
+
 /// The American networks whose programmes go out on local stations.
-const NETWORKS: &[&str] = &["ABC", "NBC", "CBS", "FOX", "CW"];
+const NETWORKS: &[&str] = &["TELEMUNDO", "UNIVISION", "ABC", "NBC", "CBS", "FOX", "CW", "PBS", "ION"];
 
 /// The network a local station (one known by its call sign) belongs to, by any of the names it goes by.
-fn network_of(c: &LiveChannel) -> Option<&'static str> {
+pub(super) fn network_of(c: &LiveChannel) -> Option<&'static str> {
     if c.region != "US" || !c.key.contains(":call:") {
         return None;
     }
@@ -492,6 +528,8 @@ fn channel_way(c: &LiveChannel, evidence: Evidence, when: When) -> Way {
         evidence,
         when,
         copies: c.copies.clone(),
+        quality: c.qualities.iter().copied().max().unwrap_or(0),
+        regions: country(&c.region),
     }
 }
 
@@ -499,6 +537,12 @@ fn channel_way(c: &LiveChannel, evidence: Evidence, when: When) -> Way {
 fn add(ways: &mut Vec<Way>, way: Way) {
     match ways.iter_mut().find(|w| w.title == way.title && w.when == way.when && (w.evidence == Evidence::Slot || w.region == way.region)) {
         Some(w) => {
+            w.quality = w.quality.max(way.quality);
+            for r in way.regions {
+                if !w.regions.contains(&r) {
+                    w.regions.push(r);
+                }
+            }
             for c in way.copies {
                 if !w.copies.contains(&c) {
                     w.copies.push(c);
@@ -515,6 +559,10 @@ fn add(ways: &mut Vec<Way>, way: Way) {
 }
 
 // ---- Words -------------------------------------------------------------------------------------------------------
+
+fn names_sport(sport: &str, name: &str) -> bool {
+    channel_words(sport).is_some_and(|w| w.is_match(name))
+}
 
 /// How a sport's own channels, and slots, are named.
 fn channel_words(sport: &str) -> Option<&'static Regex> {
@@ -754,6 +802,35 @@ mod tests {
         let mut copies: Vec<_> = all[0].ways.iter().map(|w| w.copies.join(",")).collect();
         copies.sort();
         assert_eq!(copies, ["cities", "station"], "{all:#?}");
+    }
+
+    #[test]
+    fn an_american_evenings_date_and_cities_name_the_game() {
+        // 00:30 UTC on the 18th is the evening of the 17th there.
+        let mut e = game();
+        for (side, place) in e.sides.iter_mut().zip(["Alpha City", "Betaville"]) {
+            side.place = Some(place.into());
+        }
+        let rows = [
+            row("utc", "Live | Owls @ Foxes | NBA | 2026-11-18", "BE| DAZN PPV", ""),
+            row("est", "LIVE | ALP - OWLS VS BET - FOXES | Tue 17 Nov 19:30 EST (US) | US: NBA PASS PPV 4", "US| NBA PASS PPV", ""),
+            row("city", "NBA: Alpha City vs Betaville @ Nov 17 7:30 PM :Example+  01", "CA| EXAMPLE PPV", ""),
+            row("other", "Hockey: Alpha City vs Betaville @ Nov 17 7:30 PM :Example+  02", "CA| EXAMPLE PPV", ""),
+        ];
+        let all = find(&rows, &[], &[e], &["nba"], &[]);
+        assert_eq!(all.len(), 1, "{all:#?}");
+        let mut copies: Vec<_> = all[0].ways.iter().flat_map(|w| w.copies.clone()).collect();
+        copies.sort();
+        assert_eq!(copies, ["city", "est", "utc"], "{all:#?}");
+    }
+
+    #[test]
+    fn an_old_race_and_a_talk_show_are_not_events() {
+        let rows = [
+            row("race", "Live | Example Indy 200 | IndyCar Practice 2 2026 | DK: EXAMPLE PPV 56", "DK| EXAMPLE PPV", ""),
+            row("talk", "NBA Tip-Off @ Nov 18 11:00 :Example+  18", "CA| EXAMPLE PPV", ""),
+        ];
+        assert_eq!(find(&rows, &[], &[], &["nba", "indycar"], &[]), []);
     }
 
     #[test]

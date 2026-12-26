@@ -6,6 +6,7 @@
 //!  - [`classify`]: what a stream is (channel, event slot, loop, radio, divider), its region and genre.
 //!  - [`identity`]: the real channel a name or guide id means (IPTV-org's public catalogue).
 //!  - [`channels`]: one [`channels::LiveChannel`] per real channel, holding all its copies.
+//!  - [`lineup`]: the channels each country knows, in its order, and which of the provider's are they.
 //!  - [`schedule`]: the sports schedules, read into [`events::SportEvent`]s.
 //!  - [`events`]: whether a slot name or programme title names an event, and when it is on.
 //!  - [`find`]: the join: [`find::Listing`]s, each with its ways to watch, strongest evidence first.
@@ -17,6 +18,7 @@ pub mod classify;
 pub mod events;
 pub mod find;
 pub mod identity;
+pub mod lineup;
 pub mod names;
 pub mod schedule;
 

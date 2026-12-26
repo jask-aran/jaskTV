@@ -1,6 +1,6 @@
 //! Live TV: Sport (the week's games), TV (what's on your channels) and the Guide, a timeline of every channel with
-//! one horizontal offset for the ruler and the rows and a frozen station column. This file holds the channels and
-//! the guide; the other pages are in `live/`.
+//! one horizontal offset for the ruler and the rows and a frozen station column. This file holds the guide and what
+//! the pages share; the other pages are in `live/`.
 use super::*;
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -33,49 +33,18 @@ struct Channel {
     schedule: Option<usize>,
     #[serde(default)]
     saved_order: Option<i64>,
-    /// The channel this stream is a copy of (into `Window::cards`); none for event slots and 24/7 loops.
+    /// Its country and kind: a place in `Window::groups`, once core has sorted the streams.
     #[serde(default)]
-    card: Option<usize>,
-    /// What it is when it isn't a copy of a channel: "slot" (an event's), "loop" (24/7) or "radio".
-    #[serde(default)]
-    kind: Option<String>,
-    /// 500 8K, 400 4K, 300 Full HD, 200 HD, 100 SD, 0 unsaid.
-    #[serde(default)]
-    quality: i64,
-    /// Its country: its channel's, or an event slot's own.
-    #[serde(default)]
-    region: String,
-    #[serde(skip)]
-    genre: Genre,
+    group: Option<usize>,
 }
 
-/// A channel with all its copies, as the pages show it.
-#[derive(Clone, Default, Deserialize)]
-#[serde(default)]
-struct Card {
-    key: String,
-    name: String,
-    region: String,
-    genre: String,
-    service: Option<String>,
-    logo: Option<String>,
-    /// Its place among its country's main channels.
-    main: Option<usize>,
-    /// The stream its past programmes play from, and how many days back they go.
-    archive: Option<(String, i64)>,
-    /// Its streams the account may see, best first.
-    #[serde(skip)]
-    copies: Vec<usize>,
-    /// Its place in My TV.
-    #[serde(skip)]
-    saved: Option<i64>,
-}
-
+/// Every stream and what's on it: the guide's, and search's. The other pages have small answers of their own (`feed`).
 #[derive(Default, Deserialize)]
 struct Window {
     channels: Vec<Channel>,
+    /// (country, kind) of the streams.
     #[serde(default)]
-    cards: Vec<Card>,
+    groups: Vec<(String, Genre)>,
     schedules: Vec<Vec<(i64, i64, String)>>,
     from: i64,
     until: i64,
@@ -102,6 +71,11 @@ enum Group {
     Genre(Genre),
     Region(String),
     Category(String),
+}
+
+impl Window {
+    fn region(&self, c: &Channel) -> &str { c.group.and_then(|g| self.groups.get(g)).map_or("", |g| &g.0) }
+    fn genre(&self, c: &Channel) -> Genre { c.group.and_then(|g| self.groups.get(g)).map_or(Genre::Other, |g| g.1) }
 }
 
 impl Group {
@@ -173,15 +147,22 @@ pub(crate) struct Guide {
     more: std::collections::HashSet<String>,
     teams: HashMap<String, Option<Vec<Club>>>,
     tables: HashMap<String, (f64, Option<Vec<Table>>)>,
-    /// The TV tab: which kind of programme, and the one chosen (its card and start).
+    /// What a TV's big picture turns to, and when.
+    turning: Option<(f64, Shown)>,
+    /// The TV tab: which kind of programme, and the one chosen (its channel's key and start).
     kind: u8,
-    programme: Option<(usize, i64)>,
-    /// All channels and the picker: country, kind, channel.
+    programme: Option<(String, i64)>,
+    /// All channels and the picker: a country's channels, the kind shown, and the one chosen with all its streams.
+    browse: Browse,
+    browse_at: f64,
+    browse_pending: bool,
     region: Option<String>,
     channel_kind: Option<&'static str>,
-    channel: Option<String>,
+    detail: Option<Detail>,
+    /// The channel asked for last: an earlier one's answer comes too late.
+    detail_for: String,
     draft: Option<Draft>,
-    order: Option<Vec<String>>,
+    order: Option<Vec<Mark>>,
     sheet: Option<Sheet>,
     /// Where the remote was as each page and list over the tab opened, to put it back.
     came: Vec<String>,
@@ -191,8 +172,9 @@ pub(crate) struct Guide {
     reminded: std::collections::HashSet<String>,
     /// Other copies of what's playing, tried when one won't open.
     spare: Vec<String>,
-    /// My TV and starred channels, as cards.
-    mine: Vec<usize>,
+    /// The TV page's channels (their keys) that what's playing was started among, and which of them it is.
+    zap: Vec<String>,
+    zap_at: String,
     data: Window,
     group: Group,
     groups: Vec<Group>,
@@ -206,6 +188,8 @@ pub(crate) struct Guide {
     saving: bool,
     refresh: f64,
     error: Option<&'static str>,
+    /// Every live category there is, for the parental controls to list.
+    pub(crate) categories: Vec<String>,
     /// Categories hidden by the parental controls (empty when unlocked).
     hidden: Vec<String>,
     loaded: bool,
@@ -257,10 +241,12 @@ fn millis(x: f32) -> i64 {
     (x / SCALE * MIN as f32) as i64
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+/// Core's word for a stream's kind (`live_pages::groups`).
+#[derive(Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
 enum Genre {
     News, Sports, Entertainment, Movies, Kids, Documentary, Music, Lifestyle,
-    Local, Religious, Loops, #[default] Other,
+    Local, Religious, #[serde(rename = "loop")] Loops, #[default] #[serde(other)] Other,
 }
 
 impl Genre {
@@ -273,18 +259,6 @@ impl Genre {
             Self::Movies => "Movies", Self::Kids => "Kids", Self::Documentary => "Documentary",
             Self::Music => "Music", Self::Lifestyle => "Lifestyle", Self::Local => "Local stations",
             Self::Religious => "Religious", Self::Loops => "24/7 shows", Self::Other => "More channels",
-        }
-    }
-    /// Core's word for it (the engine's `live::classify::Genre`), or what kind of stream it is instead.
-    fn of(genre: Option<&str>, kind: Option<&str>) -> Self {
-        match (kind, genre) {
-            (Some("slot"), _) => Self::Sports, (Some("loop"), _) => Self::Loops, (Some("radio"), _) => Self::Music,
-            (_, Some(g)) => match g {
-                "news" => Self::News, "sports" => Self::Sports, "entertainment" => Self::Entertainment, "movies" => Self::Movies, "kids" => Self::Kids,
-                "documentary" => Self::Documentary, "music" => Self::Music, "lifestyle" => Self::Lifestyle, "local" => Self::Local, "religious" => Self::Religious,
-                _ => Self::Other,
-            },
-            _ => Self::Other,
         }
     }
 }
@@ -305,7 +279,6 @@ fn region_name(code: &str) -> &str {
 /// Desktop's header fades as the page under it scrolls.
 fn report_desktop_header_scroll(s: &mut State, y: f32) { if desktop_layout() { s.set_tv_scroll(y); } }
 
-fn is_sport(c: &Channel) -> bool { c.genre == Genre::Sports }
 fn is_header(c: &Channel) -> bool {
     let n = c.name.trim();
     n.contains("###") || n.starts_with("===") || n.starts_with("***") || n.starts_with("---") || n.starts_with("★★★")
@@ -316,18 +289,12 @@ impl Guide {
     fn set_groups(&mut self, names: std::collections::BTreeSet<String>) {
         self.groups = vec![Group::All, Group::MyTv, Group::Favourites, Group::Sports];
         self.groups.extend(Genre::ALL.into_iter().filter(|g| *g != Genre::Sports).map(Group::Genre));
-        let regions: std::collections::BTreeSet<_> = self.data.channels.iter().filter(|ch| !ch.region.is_empty()).map(|ch| ch.region.clone()).collect();
+        let regions: std::collections::BTreeSet<_> = self.data.groups.iter().filter(|g| !g.0.is_empty()).map(|g| g.0.clone()).collect();
         self.groups.extend(regions.into_iter().map(Group::Region));
         self.groups.extend(names.into_iter().filter(|n| !self.hidden.contains(n)).map(Group::Category));
         if matches!(&self.group, Group::Category(n) if self.hidden.contains(n)) {
             self.group = Group::All;
         }
-    }
-
-    /// Every category in the guide, for the parental controls.
-    pub(crate) fn categories(&self) -> Vec<String> {
-        let set: std::collections::BTreeSet<&String> = self.data.channels.iter().map(|c| &c.category).collect();
-        set.into_iter().cloned().collect()
     }
 
     fn shown(&self, ci: usize) -> bool {
@@ -412,9 +379,9 @@ impl Guide {
                     Group::All => true,
                     Group::MyTv => my_tv(c),
                     Group::Favourites => c.favourite,
-                    Group::Sports => is_sport(c),
-                    Group::Genre(genre) => c.genre == *genre,
-                    Group::Region(region) => c.region == *region,
+                    Group::Sports => self.data.genre(c) == Genre::Sports,
+                    Group::Genre(genre) => self.data.genre(c) == *genre,
+                    Group::Region(region) => self.data.region(c) == region,
                     Group::Category(name) => c.category == *name,
                 };
                 keep.then_some(i)
@@ -423,26 +390,9 @@ impl Guide {
         if self.group == Group::MyTv {
             self.rows.sort_by_key(|&i| self.data.channels[i].saved_order.unwrap_or(i64::MAX));
         } else if matches!(self.group, Group::Genre(_) | Group::Sports) {
-            let preferred = &self.data.preferred_regions;
-            let channels = &self.data.channels;
-            self.rows.sort_by_key(|&i| (!preferred.contains(&channels[i].region), !my_tv(&channels[i])));
+            let data = &self.data;
+            self.rows.sort_by_cached_key(|&i| (!data.preferred_regions.iter().any(|r| r == data.region(&data.channels[i])), !my_tv(&data.channels[i])));
         }
-        // Each channel's copies: the one saved in My TV first, then the sharpest (8K after 4K: few screens show it).
-        let mut cards = std::mem::take(&mut self.data.cards);
-        for card in &mut cards { card.copies.clear(); card.saved = None; }
-        let mut starred = Vec::new();
-        for (i, ch) in self.data.channels.iter().enumerate() {
-            let Some(card) = ch.card.and_then(|c| cards.get_mut(c)).filter(|_| self.shown(i)) else { continue };
-            card.copies.push(i);
-            if let Some(order) = ch.saved_order { card.saved = Some(card.saved.map_or(order, |s| s.min(order))); }
-            if ch.favourite { starred.push(ch.card.unwrap()); }
-        }
-        let channels = &self.data.channels;
-        for card in &mut cards { card.copies.sort_by_key(|&i| (channels[i].saved_order.is_none(), channels[i].quality > 400, -channels[i].quality)); }
-        self.mine = (0..cards.len()).filter(|&i| cards[i].saved.is_some()).collect();
-        self.mine.sort_by_key(|&i| cards[i].saved);
-        for i in starred { if !self.mine.contains(&i) { self.mine.push(i); } }
-        self.data.cards = cards;
         self.refresh_search();
     }
 
@@ -481,7 +431,7 @@ impl Guide {
                 };
                 Some((
                     rank,
-                    !self.data.preferred_regions.contains(&channel.region),
+                    !self.data.preferred_regions.iter().any(|r| r == self.data.region(channel)),
                     !my_tv(channel),
                     name.len(),
                     i,
@@ -514,15 +464,14 @@ fn apply_window(g: &mut Guide, clock: f64, data: Window, tx: &mut Tx) {
     } else if data.sorting {
         g.refresh = clock + 2.0;
     } else if !data.channels.is_empty() && !data.guide_loading {
-        g.refresh = clock + 60.0;
+        // The grid runs hours past the screen, so only renamed event slots are missed by a later read.
+        g.refresh = clock + 300.0;
     }
     g.error = None;
     let names = data.channels.iter().map(|c| c.category.clone()).collect::<std::collections::BTreeSet<_>>();
     g.data = data;
-    g.fill_cards();
     g.set_groups(names);
     g.filter();
-    g.fill_ways();
     tx.instant();
 }
 
@@ -537,7 +486,7 @@ impl State {
         };
         if hidden_changed {
             self.live.hidden = if self.prefs.hidden_unlocked { Vec::new() } else { self.prefs.hidden.clone() };
-            self.live.sport_at = 0.0;
+            (self.live.sport_at, self.live.tv_at) = (0.0, 0.0);
             let names = self.live.data.channels.iter().map(|c| c.category.clone()).collect();
             self.live.set_groups(names);
             self.live.filter();
@@ -553,7 +502,9 @@ impl State {
         }
         let left = g.left();
         let outside = left < g.data.from || left + 4 * 60 * MIN > g.data.until;
-        if !g.pending && !g.saving && (self.clock >= g.refresh || (outside && g.error.is_none())) {
+        // Only the grid and the search read every stream; it is megabytes with a big playlist.
+        let wanted = g.view == View::Guide || !g.search.is_empty();
+        if wanted && !g.pending && !g.saving && (self.clock >= g.refresh || (outside && g.error.is_none())) {
             g.pending = true;
             let from = left - 60 * MIN;
             let from_text = from.to_string();
@@ -587,8 +538,10 @@ impl State {
             );
         }
         self.poll_feeds(tx);
-        tx.wake_after_key(rune::WakeKey::new(0x4c495645), Duration::from_secs(if self.live.sport.loading || self.live.data.sorting { 2 } else { 10 }));
-        changed
+        let clock = self.clock;
+        let turned = self.live.turning.take_if(|t| clock >= t.0).is_some_and(|(_, to)| self.live.turn(to));
+        tx.wake_after_key(rune::WakeKey::new(0x4c495645), Duration::from_secs(if self.live.settling() { 2 } else { 10 }));
+        changed || turned
     }
 
     fn favourite(&mut self, i: usize) {
@@ -611,6 +564,7 @@ impl State {
                     c.favourite = !c.favourite;
                 }
                 s.live.filter();
+                s.live.tv_at = 0.0;
                 s.live.error = None;
             } else {
                 s.live.error = Some("Couldn’t save favourite. Check your connection.");
@@ -629,6 +583,7 @@ impl State {
         let Some(c) = self.live.data.channels.get(ci) else { return };
         if !self.prefs.hidden_unlocked && self.prefs.hidden.contains(&c.category) { return; }
         self.live.spare.clear();
+        self.live.zap.clear();
         let item = Playing {
             title: c.name.clone(),
             subtitle: Some(c.category.clone()),
@@ -644,9 +599,13 @@ impl State {
             return;
         };
         let g = &self.live;
-        if let Some(i) = g.rows.iter().position(|&i| g.data.channels[i].key == key) {
+        let step = |at: usize, of: usize| (at as isize + delta).rem_euclid(of as isize) as usize;
+        // Along the channels it was started among, else down the guide.
+        let among = g.zap.iter().position(|c| *c == g.zap_at).map(|at| g.zap[step(at, g.zap.len())].clone());
+        let row = g.rows.iter().position(|&i| g.data.channels[i].key == key).map(|at| step(at, g.rows.len()));
+        if among.is_some() || row.is_some() {
             let (volume, muted, fill) = (p.volume, p.muted, p.fill);
-            self.tune((i as isize + delta).rem_euclid(g.rows.len() as isize) as usize);
+            if let Some(c) = among { self.watch_tv(&c); } else if let Some(row) = row { self.tune(row); }
             self.live.played_from = None;
             if let Some(next) = &mut self.play {
                 next.volume = volume;
@@ -1077,15 +1036,12 @@ fn logo(s: &State, ch: &Channel, size: f32) -> El {
 }
 
 fn watch(s: &mut State, ci: usize) {
-    let key = s.live.data.channels.get(ci).map(|c| c.key.clone());
     // Keep channel up and down working from here: the channel has to be in the guide's current list.
     if !s.live.rows.contains(&ci) {
         s.live.group = Group::All;
         s.live.filter();
     }
-    if key.is_some() {
-        s.tune_channel(ci);
-    }
+    s.tune_channel(ci);
 }
 
 /// A saved channel: its logo, name and what's on, as the Compose app's My TV tiles.
@@ -1104,40 +1060,23 @@ fn channel_tile(s: &State, ci: usize, w: f32) -> El {
 
 
 impl Guide {
-    /// Gives each stream its channel's kind and country. Until core has sorted them, every stream is a channel of its own.
-    fn fill_cards(&mut self) {
-        let d = &mut self.data;
-        for ch in &mut d.channels {
-            let card = ch.card.and_then(|c| d.cards.get(c));
-            ch.genre = Genre::of(card.map(|c| c.genre.as_str()), ch.kind.as_deref());
-            if let Some(c) = card { ch.region.clone_from(&c.region); }
+    /// Opens on a page by its name, for looking at one without clicking to it (`JASKTV_START`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn start_on(&mut self, page: &str) {
+        self.view = match page { "tv" => View::Tv, "guide" => View::Guide, "channels" => View::Channels, "choose" => View::Choose, "picker" => View::Picker, _ => View::Sport };
+        self.under = if matches!(self.view, View::Channels | View::Picker) { View::Tv } else { View::Sport };
+    }
+
+    /// Turns the big picture; false when it's there already.
+    fn turn(&mut self, to: Shown) -> bool {
+        match to {
+            Shown::Game(id) => self.chosen.replace(id.clone()) != Some(id),
+            Shown::Programme(key, start) => self.programme.replace((key.clone(), start)) != Some((key, start)),
         }
-        if !d.cards.is_empty() { return; }
-        for (i, ch) in d.channels.iter_mut().enumerate() {
-            d.cards.push(Card { key: ch.key.clone(), name: ch.name.clone(), region: ch.region.clone(), genre: ch.genre.label().to_lowercase(), logo: ch.logo.clone(), ..Default::default() });
-            ch.card = Some(i);
-        }
     }
 
-    /// The stream with this key, unless the parental controls hide it.
-    fn find(&self, key: &str) -> Option<usize> { self.data.channels.iter().position(|c| c.key == key).filter(|&i| self.shown(i)) }
-
-    /// A card's programmes, from the first copy with a guide.
-    fn programmes(&self, card: usize) -> &[(i64, i64, String)] {
-        self.data.cards.get(card).and_then(|c| c.copies.iter().find(|&&i| !self.schedule(i).is_empty())).map(|&i| self.schedule(i)).unwrap_or(&[])
-    }
-
-    fn showing(&self, card: usize) -> Option<&(i64, i64, String)> { self.programmes(card).iter().find(|p| p.0 <= self.now && p.1 > self.now) }
-
-    /// The countries the account put first, or those most of its channels are from.
-    fn home_regions(&self) -> Vec<String> {
-        if !self.data.preferred_regions.is_empty() { return self.data.preferred_regions.clone(); }
-        let mut n: HashMap<&str, usize> = HashMap::new();
-        for c in &self.data.cards { if c.region.len() == 2 { *n.entry(c.region.as_str()).or_default() += 1; } }
-        let mut n: Vec<_> = n.into_iter().collect();
-        n.sort_by_key(|(r, k)| (std::cmp::Reverse(*k), *r));
-        n.into_iter().take(3).map(|(r, _)| r.to_string()).collect()
-    }
+    /// Core is still working something out: ask again soon.
+    fn settling(&self) -> bool { self.sport.loading || self.tv.loading || self.browse.loading || self.data.sorting }
 }
 
 impl State {
@@ -1155,6 +1094,7 @@ impl State {
             View::Choose => format!("pick-sport-{}", g.sport.sports.first().map(|i| i.key.as_str()).unwrap_or("")),
             View::Channels => "kind-all".into(), View::Picker => "pick-kind-Main channels".into(),
         });
+        if matches!(g.view, View::Channels | View::Picker) { g.browse_at = 0.0; }
         if g.view != View::Guide && g.x != 0.0 { g.x = 0.0; tx.scroll_to_x(GRID, 0.0); }
         tx.scroll_to_y("page", 0.0);
         report_desktop_header_scroll(self, 0.0);
@@ -1183,24 +1123,33 @@ impl State {
         let g = &mut self.live;
         if matches!(g.tab(), View::Sport) && !g.sport_pending && clock >= g.sport_at { self.load_sport(); }
         let g = &mut self.live;
-        if matches!(g.tab(), View::Tv) && g.loaded && !g.tv_pending && clock >= g.tv_at {
+        if matches!(g.tab(), View::Tv) && !g.tv_pending && clock >= g.tv_at {
             g.tv_pending = true;
             net::get(&self.handle, "/api/live/tv", |s, r: Result<TvFeed, String>, tx| {
                 let g = &mut s.live;
                 g.tv_pending = false;
                 match r {
                     Ok(mut f) => {
-                        f.loaded = true;
                         // Pictures come once the catalogue has been read, a minute or so after a start.
-                        g.tv_at = s.clock + if f.loading { 2.0 } else if f.art.is_empty() || g.data.guide_loading { 20.0 } else { 600.0 };
+                        g.tv_at = s.clock + if f.loading { 2.0 } else if f.art.is_empty() || f.guide_loading { 20.0 } else { 300.0 };
+                        f.loaded = true;
                         g.tv = f;
                     }
-                    Err(_) => g.tv_at = s.clock + 30.0,
+                    Err(_) => { g.tv_at = s.clock + 15.0; g.tv.failed = !g.tv.loaded; }
                 }
                 tx.instant();
             });
         }
+        let g = &mut self.live;
+        if matches!(g.view, View::Channels | View::Picker) && !g.browse_pending && clock >= g.browse_at { self.load_browse(); }
         let _ = tx;
+    }
+
+    /// The playlist's live categories, for the parental controls.
+    pub(crate) fn load_categories(&mut self) {
+        net::get(&self.handle, "/api/live/categories", |s, r: Result<Vec<String>, String>, tx| {
+            if let Ok(all) = r { s.live.categories = all; tx.instant(); }
+        });
     }
 
     fn load_sport(&mut self) {
@@ -1213,7 +1162,6 @@ impl State {
                     let f = on.feed(now());
                     g.sport_at = s.clock + if f.loading { 2.0 } else if f.events.iter().any(|e| e.live) { 60.0 } else { 300.0 };
                     g.sport = f;
-                    g.fill_ways();
                 }
                 Err(_) => g.sport_at = s.clock + 15.0,
             }
@@ -1221,24 +1169,31 @@ impl State {
         });
     }
 
-    /// Plays the first of a channel's or game's streams that opens.
-    pub(super) fn watch_keys(&mut self, title: &str, keys: &[String]) {
-        let known: Vec<String> = if self.live.data.channels.is_empty() { keys.to_vec() } else { keys.iter().filter(|k| self.live.find(k).is_some()).cloned().collect() };
-        let Some((first, rest)) = known.split_first() else { return };
+    /// Plays the first of a channel's or game's streams that opens. `sub`: the channel it's on, or what the stream is.
+    pub(super) fn watch_keys(&mut self, title: &str, sub: &str, keys: &[String]) {
+        let Some((first, rest)) = keys.split_first() else { return };
         self.live.spare = rest.iter().take(5).cloned().collect();
+        self.live.zap.clear();
         let opener = self.live.sheet.take().and_then(|_| self.live.came.pop());
-        self.open_stream(title, &first.clone());
+        self.open_stream(title, Some(sub.to_string()).filter(|x| !x.is_empty() && x != title), first);
         // From a list over the page, which is gone now: what opened it.
         if opener.is_some() { self.live.played_from = opener; }
     }
 
-    fn open_stream(&mut self, title: &str, key: &str) {
-        let ci = self.live.find(key);
-        if let Some(ci) = ci {
-            // Channel up and down go through the guide's list, so the channel has to be in it.
-            if !self.live.rows.contains(&ci) { self.live.group = Group::All; self.live.filter(); }
-        }
-        let subtitle = ci.map(|ci| self.live.data.channels[ci].category.clone());
+    /// Plays one of the TV page's channels. Channel up and down then go along the list it's in.
+    pub(super) fn watch_tv(&mut self, key: &str) {
+        let g = &self.live;
+        let Some(at) = g.tv.cards.iter().position(|c| c.key == key) else { return };
+        let card = &g.tv.cards[at];
+        let title = g.showing(at).map_or_else(|| card.name.clone(), |x| x.2.clone());
+        let (name, keys) = (card.name.clone(), card.keys.clone());
+        let list = [&g.tv.lead, &g.tv.main, &g.tv.films, &g.tv.news, &g.tv.documentary, &g.tv.kids].into_iter().find(|l| l.contains(&at));
+        let zap = list.map(|l| l.iter().map(|&i| g.tv.cards[i].key.clone()).collect()).unwrap_or_default();
+        self.watch_keys(&title, &name, &keys);
+        (self.live.zap, self.live.zap_at) = (zap, key.to_string());
+    }
+
+    fn open_stream(&mut self, title: &str, subtitle: Option<String>, key: &str) {
         self.play(Playing { title: title.to_string(), subtitle, media_key: format!("live|{key}"), ..Default::default() }, vec![]);
     }
 
@@ -1246,8 +1201,8 @@ impl State {
     pub(crate) fn next_copy(&mut self) -> bool {
         if self.live.spare.is_empty() { return false; }
         let key = self.live.spare.remove(0);
-        let Some(title) = self.play.as_ref().map(|p| p.item.title.clone()) else { return false };
-        self.open_stream(&title, &key);
+        let Some((title, sub)) = self.play.as_ref().map(|p| (p.item.title.clone(), p.item.subtitle.clone())) else { return false };
+        self.open_stream(&title, sub, &key);
         true
     }
 
@@ -1256,6 +1211,7 @@ impl State {
         // Broadcasts run late, so a few minutes over.
         let minutes = (end.min(now()) - start) / MIN + 5;
         self.live.spare.clear();
+        self.live.zap.clear();
         self.play(Playing { title: title.to_string(), subtitle: Some(channel.to_string()), media_key: format!("past|{key}|{start}|{minutes}"), ..Default::default() }, vec![]);
     }
 
@@ -1303,33 +1259,6 @@ impl State {
 
 impl Guide {
     fn view_is_sport(&self) -> bool { self.tab() == View::Sport }
-
-    /// What the channel list says of a game's streams: where they're from, how sharp, and that the parental controls hide them.
-    fn fill_ways(&mut self) {
-        if self.data.channels.is_empty() { return; }
-        let of: HashMap<&str, &Channel> = self.data.channels.iter().map(|c| (c.key.as_str(), c)).collect();
-        for w in self.sport.events.iter_mut().flat_map(|e| &mut e.ways) {
-            let streams = || w.keys.iter().filter_map(|k| of.get(k.as_str()));
-            let quality = streams().map(|c| c.quality).max().unwrap_or(0);
-            let mut regions = vec![w.region.clone()];
-            for c in streams() { if !regions.contains(&c.region) { regions.push(c.region.clone()); } }
-            // Some groups of a provider's aren't countries ("4K"), and then say nothing.
-            regions.retain(|r| r.len() == 2);
-            regions.sort_by_key(|r| !self.data.preferred_regions.contains(r));
-            (w.quality, w.regions) = (quality, regions);
-        }
-        if self.hidden.is_empty() { return; }
-        let hidden: std::collections::HashSet<&str> = self.data.channels.iter().filter(|c| self.hidden.contains(&c.category)).map(|c| c.key.as_str()).collect();
-        for e in &mut self.sport.events {
-            for w in &mut e.ways {
-                let before = w.keys.len();
-                w.keys.retain(|k| !hidden.contains(k.as_str()));
-                w.stations.retain(|(_, k)| !hidden.contains(k.as_str()));
-                w.count = w.count.saturating_sub(before - w.keys.len());
-            }
-            e.ways.retain(|w| !w.keys.is_empty());
-        }
-    }
 }
 
 /// "76ers at Lakers is starting", over any page and the player.
@@ -1340,7 +1269,7 @@ pub(super) fn banner(s: &State, w: f32) -> Option<El> {
     let mut r = glass(row().key("live-banner").w(wide).min_h(60.0).py(10.0).pl(18.0).pr(10.0).gap(12.0).radius(18.0).items_center(), 32.0, 0.8).border(1.0, white(0.18))
         .child(col().grow(1.0).shrink().gap(2.0).child(label(b.title.clone(), 15.0, 600.0, c(INK)).truncate()).child(label("Starting now", 13.0, 400.0, c(DIM))));
     if !keys.is_empty() {
-        r = r.child(pick("banner-watch".into(), "Watch", true).stop().on_press(move |s: &mut State| { s.live.banner = None; s.watch_keys(&title, &keys); }));
+        r = r.child(pick("banner-watch".into(), "Watch", true).stop().on_press(move |s: &mut State| { s.live.banner = None; s.watch_keys(&title, "", &keys); }));
     }
     r = r.child(el().key("banner-close").size(36.0, 36.0).radius(18.0).center().hover_fill(white(0.14)).cursor(Cursor::Pointer).help("Dismiss")
         .child(icon(&icons::CLOSE, 16.0).color(white(0.8))).press_fill(white(0.24)).stop().on_press(|s: &mut State| s.live.banner = None));
@@ -1356,9 +1285,9 @@ pub(super) fn sheet(s: &State, w: f32, h: f32) -> Option<El> {
         |_: &State, i| Cow::Owned(format!("sheet-{i}")),
         |s: &State, i| {
             let Some((name, note, keys)) = s.live.sheet.as_ref().and_then(|x| x.rows.get(i)) else { return el().h(62.0) };
-            let (title, keys) = (s.live.sheet.as_ref().map(|x| x.title.clone()).unwrap_or_default(), keys.clone());
+            let (title, sub, keys) = (s.live.sheet.as_ref().map(|x| x.title.clone()).unwrap_or_default(), name.clone(), keys.clone());
             let row = line(Line { key: format!("sheet-row-{i}"), title: name.clone(), sub: note.clone(), note: None, first: false, play: true }).h(56.0);
-            el().w_full().h(62.0).px(5.0).pt(5.0).child(row.stop().on_press(move |s: &mut State| s.watch_keys(&title, &keys)))
+            el().w_full().h(62.0).px(5.0).pt(5.0).child(row.stop().on_press(move |s: &mut State| s.watch_keys(&title, &sub, &keys)))
         });
     let body = col().key("live-sheet").w(wide).padding(15.0).gap(9.0).radius(20.0).fill(c(0x1B1B1B)).border(1.0, white(0.14))
         .child(row().px(5.0).pt(3.0).items_center().gap(12.0).child(label(sheet.title.clone(), 18.0, 700.0, c(INK)).truncate().grow(1.0).shrink())
@@ -1367,4 +1296,77 @@ pub(super) fn sheet(s: &State, w: f32, h: f32) -> Option<El> {
     Some(el().key("live-sheet-shade").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(black(0.6)).center()
         .on_press(|s: &mut State, tx: &mut Tx| { s.live_back(tx); }).child(body.on_press(|_: &mut State| {})
             .modal(true, |s: &mut State| { s.live.sheet = None; s.live.came.pop(); }).tv_scope()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rune::{App, AppSpec};
+
+    fn runtime(view: View, (w, h): (f32, f32), fill: impl FnOnce(&mut Guide)) -> rune::Runtime<State> {
+        let app = App::new(AppSpec::without_init("t", (w, h), crate::ui::view));
+        let mut s = crate::first_state(app.handle(), crate::prefs::Prefs { welcomed: true, ..Default::default() }, None, true, true);
+        s.dest = Dest::Live;
+        s.live.now = now();
+        fill(&mut s.live);
+        s.live.view = view;
+        let mut rt = rune::Runtime::new(s, crate::ui::view, (w, h), rune::Env::new(true, 1.0));
+        for _ in 0..30 { rt.frame(1.0 / 60.0); }
+        rt
+    }
+
+    fn browse(n: usize) -> Browse {
+        let card = |i: usize| serde_json::json!({ "key": format!("GB:{i}"), "name": format!("Channel {i}"), "genre": "entertainment", "main": false, "streams": 2, "now": [0, 1, "A programme"] });
+        let mut b: Browse = serde_json::from_value(serde_json::json!({ "region": "GB", "homes": 1, "countries": [{ "code": "GB", "name": "United Kingdom" }], "cards": (0..n).map(card).collect::<Vec<_>>() })).unwrap();
+        b.sort();
+        b.loaded = true;
+        b
+    }
+
+    /// A country's whole list opened at once builds the rows near the screen, however many channels it has.
+    #[test]
+    fn a_long_channel_list_builds_only_what_is_near_the_screen() {
+        let nodes = |n: usize| {
+            let rt = runtime(View::Channels, (1440.0, 900.0), |g| { g.browse = browse(n); g.more.insert("all-Entertainment".into()); });
+            rt.instances.len()
+        };
+        let (few, many) = (nodes(200), nodes(4000));
+        assert!(few > 50, "the channels are drawn: {few}");
+        assert!(many < few * 2, "4,000 channels draw {many} shapes, 200 draw {few}");
+    }
+
+    /// `JASKTV_ANSWERS=<folder of on, tv, gb and bbc .json> cargo test --release live_page_cost -- --ignored --nocapture`
+    /// (and `JASKTV_TV=1`): what building each page again costs with real answers.
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn live_page_cost() {
+        let dir = std::path::PathBuf::from(std::env::var("JASKTV_ANSWERS").expect("JASKTV_ANSWERS"));
+        let read = |n: &str| std::fs::read(dir.join(format!("{n}.json"))).unwrap();
+        let sizes: &[(&str, f32, f32)] = if on_tv() { &[("tv", 960.0, 540.0)] } else { &[("desktop", 1440.0, 900.0), ("phone", 384.0, 832.0)] };
+        for &(what, w, h) in sizes {
+            for (name, view) in [("Sport", View::Sport), ("TV", View::Tv), ("Channels", View::Channels), ("Picker", View::Picker), ("Choose", View::Choose)] {
+                let t = std::time::Instant::now();
+                let mut rt = runtime(view, (w, h), |g| {
+                    g.sport = serde_json::from_slice::<OnTv>(&read("on")).unwrap().feed(g.now);
+                    g.tv = serde_json::from_slice(&read("tv")).unwrap();
+                    g.tv.loaded = true;
+                    g.browse = serde_json::from_slice(&read("gb")).unwrap();
+                    g.browse.sort();
+                    g.browse.loaded = true;
+                    g.detail = serde_json::from_slice(&read("bbc")).ok();
+                    g.order = Some(g.browse.mine.clone());
+                    g.more.insert("all-Entertainment".into());
+                });
+                let first = t.elapsed();
+                let mut cost: Vec<f64> = (0..60).map(|_| {
+                    rt.update(|_, _| {});
+                    let t = std::time::Instant::now();
+                    rt.frame(1.0 / 60.0);
+                    t.elapsed().as_secs_f64() * 1e3
+                }).collect();
+                cost.sort_by(f64::total_cmp);
+                println!("page {what} {name}: rebuilt in {:.2} ms (worst {:.2}), {} shapes, first shown {first:.0?}", cost[30], cost[59], rt.instances.len());
+            }
+        }
+    }
 }

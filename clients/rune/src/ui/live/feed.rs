@@ -16,9 +16,9 @@ pub(crate) struct Club { pub id: String, pub name: String, pub short: String, pu
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Evidence { #[default] Slot, Guide, Broadcaster, Dedicated }
 
-/// One way to watch a game. `regions` and `quality` are its streams', from the channel list.
+/// One way to watch a game. `regions` and `quality` are its streams'.
 #[derive(Clone, Default)]
-pub(crate) struct Way { pub title: String, pub from: Evidence, pub region: String, pub regions: Vec<String>, pub replay: bool, pub quality: i64, pub count: usize, pub keys: Vec<String>, pub stations: Vec<(String, String)> }
+pub(crate) struct Way { pub title: String, pub from: Evidence, pub regions: Vec<String>, pub replay: bool, pub quality: i64, pub count: usize, pub keys: Vec<String>, pub stations: Vec<(String, String)> }
 
 /// A game, a race session, or one that only a stream is named for.
 #[derive(Clone, Default)]
@@ -43,12 +43,12 @@ pub(crate) struct Later { pub sport: String, pub title: Option<String>, pub star
 pub(crate) struct Extras { pub drivers: Vec<(String, String)>, pub feeds: Vec<(String, String)> }
 
 #[derive(Default)]
-pub(crate) struct SportFeed { pub loading: bool, pub followed: Vec<String>, pub teams: Vec<String>, pub regions: Vec<String>, pub sports: Vec<SportInfo>, pub events: Vec<Event>, pub later: Vec<Later>, pub extras: HashMap<String, Extras>, pub loaded: bool }
+pub(crate) struct SportFeed { pub loading: bool, pub followed: Vec<String>, pub teams: Vec<String>, pub regions: Vec<String>, pub countries: Vec<String>, pub sports: Vec<SportInfo>, pub events: Vec<Event>, pub later: Vec<Later>, pub extras: HashMap<String, Extras>, pub loaded: bool }
 
-/// Core's answer as it comes. What's in it besides sport is the guide's, which the TV page shows by channel.
+/// Core's answer as it comes.
 #[derive(Default, Deserialize)]
 #[serde(default)]
-pub(crate) struct OnTv { loading: bool, listings: Vec<Listing>, later: Vec<Later>, side_feeds: HashMap<String, Vec<SideFeed>>, chosen: Chosen, sports: Vec<SportInfo> }
+pub(crate) struct OnTv { loading: bool, listings: Vec<Listing>, later: Vec<Later>, side_feeds: HashMap<String, Vec<SideFeed>>, chosen: Chosen, sports: Vec<SportInfo>, regions: Vec<Country> }
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
@@ -76,7 +76,7 @@ pub(crate) struct Team { id: Option<String>, names: Vec<String>, short: Option<S
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
-struct ListedWay { title: String, region: String, evidence: Evidence, when: String, copies: Vec<String>, stations: Vec<(String, String)> }
+struct ListedWay { title: String, regions: Vec<String>, quality: i64, evidence: Evidence, when: String, copies: Vec<String>, stations: Vec<(String, String)> }
 
 /// A logo through core's image cache, so a browser asks nothing of another site; drawn for a dark page where there's one.
 fn logo_path(url: Option<String>) -> Option<String> {
@@ -98,7 +98,7 @@ fn series(league: &str) -> String {
 
 impl Listing {
     fn event(self, sport: &SportInfo, now: i64) -> Event {
-        let ways = self.ways.into_iter().map(|w| Way { title: w.title, from: w.evidence, region: w.region, regions: vec![], replay: w.when == "replay", quality: 0, count: w.copies.len(), keys: w.copies, stations: w.stations }).collect();
+        let ways = self.ways.into_iter().map(|w| Way { title: w.title, from: w.evidence, regions: w.regions, replay: w.when == "replay", quality: w.quality, count: w.copies.len(), keys: w.copies, stations: w.stations }).collect();
         let untimed = self.start.is_none();
         let start = self.start.unwrap_or_else(|| now + (1439 - local(now)) * MIN);
         let base = Event { id: self.id, sport: sport.key.clone(), start, untimed, live: self.on, done: self.finished, ways, days: 1, ..Default::default() };
@@ -121,9 +121,7 @@ impl OnTv {
         let sports: Vec<SportInfo> = self.sports.into_iter().map(|s| SportInfo { logo: logo_path(s.logo), ..s }).collect();
         let known = |key: &str| sports.iter().find(|s| s.key == key);
         let followed: Vec<String> = sports.iter().filter(|s| self.chosen.sports.contains(&s.key)).map(|s| s.key.clone()).collect();
-        // What the guide has for a sport and no schedule lists is a talk show or an old game: that's the TV page's.
-        let games = self.listings.into_iter().filter(|l| l.event.is_some() || l.ways.iter().any(|w| w.evidence == Evidence::Slot));
-        let events = games.filter_map(|l| { let sport = l.sport.as_deref().filter(|k| followed.iter().any(|f| f == k)).and_then(known)?; Some(l.event(sport, now)) }).collect();
+        let events = self.listings.into_iter().filter_map(|l| { let sport = l.sport.as_deref().filter(|k| followed.iter().any(|f| f == k)).and_then(known)?; Some(l.event(sport, now)) }).collect();
         let short = |t: String| t.trim_start_matches("UFC Fight Night: ").replace(" vs. ", " v ");
         let later = self.later.into_iter().map(|l| Later { title: l.title.map(short), ..l }).collect();
         let extras = self.side_feeds.into_iter().map(|(sport, all)| {
@@ -131,7 +129,7 @@ impl OnTv {
             let pair = |f: SideFeed| (f.name, f.copy);
             (sport, Extras { drivers: drivers.into_iter().map(pair).collect(), feeds: feeds.into_iter().take(12).map(pair).collect() })
         }).collect();
-        SportFeed { loading: self.loading, followed, teams: self.chosen.teams, regions: self.chosen.regions, events, later, extras, sports, loaded: true }
+        SportFeed { loading: self.loading, followed, teams: self.chosen.teams, regions: self.chosen.regions, countries: self.regions.into_iter().map(|c| c.code).collect(), events, later, extras, sports, loaded: true }
     }
 }
 
@@ -141,7 +139,7 @@ pub(crate) struct Art { pub id: i64, pub title: String, pub year: Option<i64>, p
 
 #[derive(Clone, Default, Deserialize)]
 #[serde(default)]
-pub(crate) struct Past { pub title: String, pub start: i64, pub end: i64, pub channel: String, pub key: String, pub art: Option<String>, pub poster: Option<String> }
+pub(crate) struct Past { pub title: String, pub start: i64, pub end: i64, pub channel: String, pub logo: Option<String>, pub key: String, pub art: Option<String>, pub poster: Option<String> }
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
@@ -149,11 +147,70 @@ pub(crate) struct PastNight { pub region: Option<String>, pub days: i64, pub ite
 
 #[derive(Clone, Default, Deserialize)]
 #[serde(default)]
-pub(crate) struct Loop { pub name: String, pub key: String, pub art: Option<String>, pub poster: Option<String> }
+pub(crate) struct Loop { pub name: String, pub logo: Option<String>, pub key: String, pub art: Option<String>, pub poster: Option<String> }
 
+/// A programme: start, end, title.
+pub(super) type Prog = (i64, i64, String);
+
+/// One of the TV page's channels, ready to draw and to play.
+#[derive(Clone, Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct Card {
+    pub key: String, pub name: String, pub logo: Option<String>,
+    /// The stream its past programmes play from, and how many days back they go.
+    pub archive: Option<(String, i64)>,
+    /// Its streams, the first to try first.
+    pub keys: Vec<String>,
+    /// From an hour ago to some hours on.
+    pub on: Vec<Prog>,
+}
+
+/// The TV page (`/api/live/tv`). Its lists are places in `cards`.
 #[derive(Default, Deserialize)]
 #[serde(default)]
-pub(crate) struct TvFeed { pub loading: bool, pub art: HashMap<String, (Option<Art>, Option<Art>)>, pub past: PastNight, pub loops: Vec<Loop>, #[serde(skip)] pub loaded: bool }
+pub(crate) struct TvFeed {
+    pub loading: bool, pub guide_loading: bool, pub regions: Vec<String>, pub mine: bool, pub cards: Vec<Card>,
+    /// The main channels, when `lead` is a few of the viewer's own.
+    pub lead: Vec<usize>, pub main: Vec<usize>, pub films: Vec<usize>, pub news: Vec<usize>, pub documentary: Vec<usize>, pub kids: Vec<usize>,
+    pub art: HashMap<String, (Option<Art>, Option<Art>)>, pub past: Option<PastNight>, pub loops: Vec<Loop>,
+    #[serde(skip)] pub loaded: bool, #[serde(skip)] pub failed: bool,
+}
+
+#[derive(Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub(crate) struct Country { pub code: String, pub name: String }
+
+/// A channel by its key, with enough to draw it.
+#[derive(Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub(crate) struct Mark { pub key: String, pub name: String, pub logo: Option<String> }
+
+/// One of a country's channels, in All channels and the picker.
+#[derive(Clone, Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct Listed { #[serde(flatten)] pub mark: Mark, pub genre: String, pub main: bool, pub streams: usize, pub now: Option<Prog> }
+
+/// A country's channels (`/api/live/channels`), in the order its line-up has them.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct Browse {
+    pub loading: bool, pub guide_loading: bool, pub region: String, pub cards: Vec<Listed>, pub mine: Vec<Mark>,
+    /// The viewer's own first: `homes` of them.
+    pub countries: Vec<Country>, pub homes: usize,
+    /// Places in `cards`, by kind (`browse::KINDS`).
+    #[serde(skip)] pub kinds: Vec<Vec<usize>>,
+    #[serde(skip)] pub loaded: bool, #[serde(skip)] pub failed: bool,
+}
+
+/// A channel with all its streams (`/api/live/channel`).
+#[derive(Clone, Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct Detail { #[serde(flatten)] pub card: Card, pub streams: Vec<Stream>, pub countries: usize, pub sisters: Vec<Mark> }
+
+/// One stream: a regional version ("BBC One Wales") says which.
+#[derive(Clone, Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct Stream { pub key: String, pub quality: i64, pub region: String, pub service: Option<String>, pub version: Option<String> }
 
 #[derive(Clone, Default, Deserialize)]
 #[serde(default)]
@@ -245,6 +302,8 @@ pub(super) fn length(ms: i64) -> String {
 
 /// A country as a chip names it ("UK").
 pub(super) fn country(code: &str) -> &str { match code { "GB" => "UK", "US" => "US", c => region_name(c) } }
+/// "UK", "Australian": a country before "TV" or "channels".
+pub(super) fn of_country(code: &str) -> &str { match code { "AU" => "Australian", "CA" => "Canadian", "IE" => "Irish", "IN" => "Indian", c => country(c) } }
 /// The same after "on": "the UK and the US".
 pub(super) fn countries(codes: &[String], most: usize) -> String {
     let named: Vec<&str> = codes.iter().take(most).map(|c| country(c)).collect();

@@ -400,7 +400,7 @@ fn way_line(e: Ev, w: &Way, first: bool, n: usize) -> El {
     let (title, keys, stations) = (e.title.clone(), w.keys.clone(), w.stations.clone());
     let name = w.title.clone();
     line(Line { key: format!("way-{n}"), title: w.title.clone(), sub: way_sub(e, w), note: way_note(w), first, play: true }).stop().on_press(move |s: &mut State, tx: &mut Tx| {
-        if stations.is_empty() { s.watch_keys(&title, &keys); }
+        if stations.is_empty() { s.watch_keys(&title, &name, &keys); }
         else { s.open_sheet(name.clone(), stations.iter().map(|(n, k)| (n.clone(), String::new(), vec![k.clone()])).collect(), tx); }
     })
 }
@@ -518,7 +518,7 @@ pub(super) fn game_page(s: &State, id: &str, w: f32, _h: f32) -> El {
             let button = row().key("game-watch").w_full().h(52.0).radius(26.0).center().gap(12.0).fill(c(PAPER)).hover_fill(Color::WHITE).press_fill(c(0xD9D6D1)).px(20.0).cursor(Cursor::Pointer)
                 .child(icon(&icons::PLAY, 16.0).color(Color::BLACK)).child(label(format!("Watch on {}", b.title), 16.0, 600.0, Color::BLACK).truncate().shrink());
             body = body.child(button.stop().on_press(move |s: &mut State, tx: &mut Tx| {
-                if stations.is_empty() { s.watch_keys(&title, &keys); } else { s.open_sheet(name.clone(), stations.iter().map(|(n, k)| (n.clone(), String::new(), vec![k.clone()])).collect(), tx); }
+                if stations.is_empty() { s.watch_keys(&title, &name, &keys); } else { s.open_sheet(name.clone(), stations.iter().map(|(n, k)| (n.clone(), String::new(), vec![k.clone()])).collect(), tx); }
             }));
         }
     }
@@ -688,7 +688,7 @@ fn weekend_page(s: &State, p: Page, all: &[Ev]) -> El {
     if let Some(x) = extras.filter(|x| !x.drivers.is_empty()) {
         let on = x.drivers.iter().map(|(name, key)| {
             let (t, k) = (format!("{name}, {title}"), key.clone());
-            pick(format!("driver-{name}"), name, false).stop().on_press(move |s: &mut State| s.watch_keys(&t, std::slice::from_ref(&k)))
+            pick(format!("driver-{name}"), name, false).stop().on_press(move |s: &mut State| s.watch_keys(&t, "", std::slice::from_ref(&k)))
         });
         rows = rows.child(subheading("Driver cameras")).child(row().gap(8.0).flex_wrap().children(on));
     }
@@ -697,7 +697,7 @@ fn weekend_page(s: &State, p: Page, all: &[Ev]) -> El {
             b = b.child(subheading("More from the track"));
             for (n, (name, key)) in x.feeds.iter().enumerate() {
                 let (t, k) = (format!("{name}, {title}"), key.clone());
-                b = b.child(line(Line { key: format!("feed-{n}"), title: name.clone(), sub: String::new(), note: None, first: false, play: true }).stop().on_press(move |s: &mut State| s.watch_keys(&t, std::slice::from_ref(&k))));
+                b = b.child(line(Line { key: format!("feed-{n}"), title: name.clone(), sub: String::new(), note: None, first: false, play: true }).stop().on_press(move |s: &mut State| s.watch_keys(&t, "", std::slice::from_ref(&k))));
             }
         }
         b
@@ -717,8 +717,7 @@ fn weekend_page(s: &State, p: Page, all: &[Ev]) -> El {
 
 pub(super) fn open_choose(s: &mut State, tx: &mut Tx) {
     let f = &s.live.sport;
-    let regions = if f.regions.is_empty() { s.live.data.preferred_regions.clone() } else { f.regions.clone() };
-    s.live.draft = Some(Draft { sports: f.followed.clone(), teams: f.teams.clone(), regions });
+    s.live.draft = Some(Draft { sports: f.followed.clone(), teams: f.teams.clone(), regions: f.regions.clone() });
     s.live_view(View::Choose, tx);
 }
 
@@ -733,7 +732,6 @@ fn save_choice(s: &mut State, tx: &mut Tx) {
         s.live.sport.followed = s.live.sport.sports.iter().filter(|i| d.sports.contains(&i.key)).map(|i| i.key.clone()).collect();
         s.live.sport.teams = d.teams;
         s.live.sport.regions = d.regions.clone();
-        s.live.data.preferred_regions = d.regions;
         if s.live.only.as_ref().is_some_and(|k| !s.live.sport.followed.contains(k)) { s.live.only = None; }
         net::post_then(&s.handle, "/api/settings", body.to_string(), |s, r, _| {
             s.live.error = r.is_err().then_some("Couldn’t save your sports. Check your connection.");
@@ -792,9 +790,7 @@ pub(super) fn choose_page(s: &State, w: f32) -> El {
     // Countries your channels are from, the usual ones first.
     let mut codes: Vec<String> = d.regions.clone();
     for r in ["GB", "US", "AU", "NZ", "CA", "IN"] { if !codes.iter().any(|x| x == r) { codes.push(r.into()); } }
-    let mut others: Vec<String> = g.data.cards.iter().map(|c| c.region.clone()).filter(|r| r.len() == 2 && !codes.contains(r)).collect();
-    others.sort();
-    others.dedup();
+    let others: Vec<String> = g.sport.countries.iter().filter(|r| r.len() == 2 && !codes.contains(r)).cloned().collect();
     let all = g.more.contains("countries");
     if all { codes.extend(others.iter().cloned()); }
     let mut list: Vec<El> = codes.into_iter().map(|r| {
@@ -816,31 +812,25 @@ fn tv_page(s: &State, p: Page, h: f32) -> El {
         .child(pick("sport-choose".into(), "Choose sports", false).stop().on_press(|s: &mut State, tx: &mut Tx| open_choose(s, tx)));
     let page = col().key("page").w_full().h_full().pt(8.0).gap(9.0).child(ends(tabs, "live-tab-0".into(), "sport-choose".into()).ml(p.inset));
     if let Some(words) = waiting(g) { return page.child(blank(p, words).ml(p.inset)); }
-    let upcoming: Vec<Ev> = (today..today + 7).flat_map(|d| g.on(d, None)).filter(|e| !e.done).collect();
+    // A Test is on several of the days: the first one counts.
+    let mut seen = std::collections::HashSet::new();
+    let upcoming: Vec<Ev> = (today..today + 7).flat_map(|d| g.on(d, None)).filter(|e| !e.done && seen.insert(e.id.as_str())).collect();
     let focus = g.focus(&upcoming);
     let above = if focus.is_some() { 179.0 } else { 0.0 };
     let mut rows = col().key("live-rows").w_full().h((h - 8.0 - 24.0 - 9.0 - above - 3.0).max(120.0)).scroll(ScrollSpec { stick_bottom: false }).scroll_margin(32.0).gap(3.0).pb(20.0);
     for key in &g.sport.followed {
         let Some(info) = g.sport_info(key) else { continue };
-        let mut seen = std::collections::HashSet::new();
         let line = format!("line-sport-{key}");
-        let mut cards: Vec<El> = Vec::new();
-        let (mut first, mut last) = (None, String::new());
-        let mut day = today;
-        for e in upcoming.iter().filter(|e| e.sport == *key) {
-            if !seen.insert(&e.id) || cards.len() > 60 { continue; }
-            let d = e.day().max(today);
-            if d != day && d - today < 7 {
-                day = d;
-                cards.push(col().w(48.0).h(93.0).justify_center().gap(2.0).child(label(&weekday(d)[..3], 12.0, 700.0, c(INK))).child(label(date_short(d), 11.0, 400.0, c(DIM))));
-            }
-            last = format!("tv-{}", e.id);
-            first.get_or_insert_with(|| last.clone());
-            cards.push(tv_card(s, e, info, &line));
-        }
-        let Some(first) = first else { continue };
-        rows = rows.child(col().key(line.clone()).w_full().child(label(info.label.clone(), 14.0, 700.0, c(INK)).pl(p.inset))
-            .child(ends(row().key(format!("{line}-cards")).w_full().scroll_x().scroll_margin(p.inset).gap(11.0).py(9.0).pl(p.inset).pr(48.0).children(cards), first, last)));
+        // Their places in the week's events; the row builds only the cards near the screen.
+        let list: Vec<usize> = upcoming.iter().filter(|e| e.sport == *key).filter_map(|e| g.sport.events.iter().position(|x| x.id == e.id)).collect();
+        if list.is_empty() { continue; }
+        let keys = list.iter().map(|&i| format!("tv-{}", g.sport.events[i].id)).collect();
+        let to = line.clone();
+        let cards = super::whatson::cards_row(s, &line, p.inset, keys, 165.0, 9.0, move |s, n| {
+            let e = &s.live.sport.events[list[n]];
+            s.live.sport_info(&e.sport).map_or_else(el, |info| tv_card(s, e, info, &to))
+        });
+        rows = rows.child(col().key(line).w_full().child(label(info.label.clone(), 14.0, 700.0, c(INK)).pl(p.inset)).child(cards));
     }
     if upcoming.is_empty() { rows = rows.child(col().w(p.width).ml(p.inset).pt(90.0).center().child(label("No games for your sports this week.", 14.0, 400.0, c(DIM)))); }
     if let Some(later) = after_that(s, p) { rows = rows.child(later.ml(p.inset)); }
@@ -888,8 +878,10 @@ fn tv_card(s: &State, e: Ev, info: &SportInfo, line: &str) -> El {
         let (name, under) = if info.meeting { (e.session.clone().unwrap_or_default(), Some(e.title.clone())) } else { (e.title.clone(), e.session.clone()) };
         b = b.child(label(name, 13.0, 600.0, c(INK)).wrap().max_lines(2)).children(under.map(|x| label(x, 11.0, 400.0, c(DIM)).truncate()));
     }
-    let (words, ink) = if e.live { (e.detail.clone().unwrap_or_else(|| "Live".into()), c(RED_TEXT)) } else { (clock(e.start), if have { c(INK) } else { c(DIM) }) };
+    let day = day_of(e.start);
+    let time = match day - s.live.today() { ..=0 => clock(e.start), 1 => format!("Tomorrow {}", clock(e.start)), _ => format!("{} {}, {}", &weekday(day)[..3], date_number(day), clock(e.start)) };
+    let (words, ink) = if e.live { (e.detail.clone().unwrap_or_else(|| "Live".into()), c(RED_TEXT)) } else { (time, if have { c(INK) } else { c(DIM) }) };
     b = b.child(row().h(15.0).gap(6.0).items_center().children((have && !e.live).then(|| dot(GREEN, 5.0))).child(label(words, 11.5, 600.0, ink).truncate().shrink()));
     let (id, open) = (e.id.clone(), e.id.clone());
-    follow(grow(b), line, &me, move |s| s.live.chosen = Some(id.clone())).stop().on_press(move |s: &mut State, tx: &mut Tx| s.live_view(View::Game(open.clone()), tx))
+    follow(grow(b), line, &me, Some(Shown::Game(id))).stop().on_press(move |s: &mut State, tx: &mut Tx| s.live_view(View::Game(open.clone()), tx))
 }

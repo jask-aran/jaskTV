@@ -5,6 +5,7 @@ use super::classify::{self, Category, Genre, Kind};
 use super::events::{slot_state, SlotState};
 use super::find::side_feed;
 use super::identity::Identities;
+use super::lineup::{self, Lineup};
 use super::{names, rx};
 use crate::matching::fold_superscripts;
 use std::collections::HashMap;
@@ -57,6 +58,8 @@ pub struct EventSlot {
     pub region: String,
     pub category: String,
     pub logo: Option<String>,
+    /// [`names::Normalized::quality`] of the name.
+    pub quality: u32,
     pub(super) state: SlotState,
     /// [`names::words`] of the name; empty when the slot has nothing worth matching.
     pub(super) words: String,
@@ -66,6 +69,7 @@ impl EventSlot {
     fn read_name(&mut self) {
         self.state = slot_state(&self.name, &self.category);
         let empty = matches!(self.state, SlotState::Idle | SlotState::Ended) || side_feed(&self.name);
+        self.quality = names::normalize(&self.name).quality;
         self.words = if empty { String::new() } else { names::words(&self.name) };
     }
 }
@@ -73,6 +77,8 @@ impl EventSlot {
 #[derive(Default)]
 pub struct Channels {
     pub channels: Vec<LiveChannel>,
+    /// The channels each country knows, as places in `channels`.
+    pub lineup: Lineup,
     /// 24/7 single-show streams.
     pub loops: Vec<LiveChannel>,
     pub radio: Vec<LiveChannel>,
@@ -101,6 +107,7 @@ pub fn build(rows: &[Row], identities: &Identities) -> Channels {
                     region: class.region,
                     category: row.category.clone(),
                     logo: row.logo.clone(),
+                    quality: 0,
                     state: SlotState::Idle,
                     words: String::new(),
                 };
@@ -139,7 +146,8 @@ pub fn build(rows: &[Row], identities: &Identities) -> Channels {
     for list in [&mut channels, &mut loops, &mut radio] {
         list.sort_by_cached_key(|c| (c.name.to_lowercase(), c.key.clone()));
     }
-    Channels { channels, loops, radio, slots }
+    let lineup = lineup::build(&mut channels, identities);
+    Channels { channels, lineup, loops, radio, slots }
 }
 
 fn group_key(row: &Row, class: &classify::Class, name: &str) -> String {

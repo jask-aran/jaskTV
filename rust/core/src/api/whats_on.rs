@@ -1,5 +1,6 @@
-//! What is on live TV and which channels carry it (`GET /api/live/on`): the followed sports' events and the guide's
-//! programmes, each with its ways to watch, worked out by [`jasktv_engine::live`].
+//! What the followed sports have on and which channels carry it (`GET /api/live/on`), each event with its ways to
+//! watch, worked out by [`jasktv_engine::live`]. Also keeps the provider's list sorted into channels, for the rest of
+//! Live TV ([`super::live_pages`]).
 //!
 //! An answer never waits: it is the last one made, and one over a minute old starts a pass on its own thread.
 //! A pass sorts the provider's list into channels (only when the list, its guide or the marks changed), refreshes
@@ -78,6 +79,11 @@ impl WhatsOn {
             return None;
         }
         Some(self.channels.read().unwrap())
+    }
+
+    /// Goes up when the channels are sorted again.
+    pub(super) fn made(&self) -> u64 {
+        self.made.load(Ordering::Acquire)
     }
 
     fn ask(&self) {
@@ -190,7 +196,7 @@ impl WhatsOn {
         let now = now_ms();
         let guide = |id: &str| stations.iter().find_map(|s| s.schedules.get(id)).map(Vec::as_slice);
         let finder = Finder::new(&channels, guide, &choices.regions, now);
-        let mut listings = finder.listings(&work.events, &choices.sports);
+        let mut listings = finder.sport(&work.events, &choices.sports);
         let feeds = choices.sports.iter().map(|s| (s, finder.side_feeds(s))).filter(|(_, f)| !f.is_empty());
         let side_feeds: serde_json::Map<String, Value> = feeds.map(|(s, f)| (s.clone(), json!(f))).collect();
         listings.sort_by_key(|l: &Listing| (!l.on, l.start.unwrap_or(i64::MAX)));

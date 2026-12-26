@@ -291,10 +291,10 @@ impl Guide {
                 .unwrap_or_default();
             (s.playlists.clone(), marks, saved, regions)
         });
-        // Which real channel each stream is a copy of. Before the first sort is done, a plain list; ask again.
+        // What each stream is. Before the first sort is done, a plain list; ask again.
         let sorted = core.api.whats_on.channels();
         let sorting = sorted.is_none();
-        let (cards, of) = sorted.as_deref().map(live_extras::cards).unwrap_or_default();
+        let (groups, of) = sorted.as_deref().map(live_pages::groups).unwrap_or_default();
         let mut cache = self.listings.lock().unwrap();
         let mut channels = Vec::new();
         let mut schedules = Vec::new();
@@ -370,12 +370,12 @@ impl Guide {
                 channels.push(json!({"key":key,"name":marks["n"].as_str().or_else(|| saved.map(|(_, label)| label.as_str()).filter(|label| !label.is_empty())).unwrap_or(&name),"category":category,
                     "logo":logo,"favourite":marks["f"]==true,"saved_order":saved.map(|(order, _)| order),"schedule":schedule}));
                 if let (Some(row), Some(of)) = (channels.last_mut(), of.get(key.as_str())) {
-                    live_extras::mark(row, of);
+                    row["group"] = json!(of);
                 }
             }
         }
         cache.retain(|k, _| active.contains(k));
-        let mut response = json!({"from":from,"until":until,"stale":stale,"preferred_regions":preferred_regions,"guide_loading":guide_loading,"sorting":sorting,"cards":cards});
+        let mut response = json!({"from":from,"until":until,"stale":stale,"preferred_regions":preferred_regions,"guide_loading":guide_loading,"sorting":sorting,"groups":groups});
         response["channels"] = Value::Array(channels);
         response["schedules"] = Value::Array(schedules);
         response
@@ -463,6 +463,18 @@ impl Guide {
             }
         }
         out
+    }
+
+    /// The names of every playlist's live categories, in order.
+    pub(super) fn categories(&self, core: &Core) -> Vec<String> {
+        let mut cache = self.listings.lock().unwrap();
+        let mut out = std::collections::BTreeSet::new();
+        for (_, source) in sources(core) {
+            let listing = cache.entry(source.clone()).or_default();
+            listing.refresh_lists(core, &source);
+            out.extend(listing.categories.values().cloned());
+        }
+        out.into_iter().collect()
     }
 
     /// One station's synthesised entry (an M3U direct URL, a Stalker's portal cmd), by stream id.
@@ -595,6 +607,16 @@ mod tests {
         let t = std::time::Instant::now();
         let all = channels::build(&list, &known);
         println!("{} streams sorted in {:?}", list.len(), t.elapsed());
+        for region in ["GB", "AU", "US"] {
+            let here = || all.lineup.entries.iter().filter(|e| e.region == region);
+            let found = here().filter(|e| !e.channels.is_empty()).count();
+            let missing: Vec<_> = here().filter(|e| e.channels.is_empty()).map(|e| e.name).collect();
+            println!("{region} line-up: {found} of {}; not on the playlist: {}", here().count(), missing.join(", "));
+            for e in here().filter(|e| e.channels.len() > 1).take(12) {
+                let of = |i: &usize| all.channels[*i].name.as_str();
+                println!("   {} is {}, and {} more: {}", e.name, of(&e.channels[0]), e.channels.len() - 1, e.channels[1..].iter().take(5).map(of).collect::<Vec<_>>().join("; "));
+            }
+        }
         for region in ["AU", "GB", "US", "JP"] {
             let here: Vec<_> = all.channels.iter().filter(|c| c.region == region).collect();
             let listed = here.iter().filter(|c| c.guides.iter().any(|g| l.schedules.contains_key(g))).count();

@@ -112,14 +112,14 @@ impl Identities {
 
     /// The one channel of `country` a cleaned name means, or none.
     pub fn named(&self, name: &str, country: &str) -> Option<&Identity> {
-        let mut here = self
-            .by_key
-            .get(&names::alias_key(name))?
-            .iter()
-            .map(|&i| &self.all[i as usize])
-            .filter(|c| c.country == country);
-        let one = here.next()?;
-        here.next().is_none().then_some(one)
+        let key = names::alias_key(name);
+        let mut here: Vec<&Identity> =
+            self.by_key.get(&key)?.iter().map(|&i| &self.all[i as usize]).filter(|c| c.country == country).collect();
+        // Of several that answer to it, the one it is the name of: "BBC 1" is also an old name of others.
+        if here.len() > 1 {
+            here.retain(|c| names::alias_key(&c.name) == key);
+        }
+        if here.len() == 1 { Some(here[0]) } else { None }
     }
 
     /// The channel a provider's guide id names ("cnn.us"), in any case.
