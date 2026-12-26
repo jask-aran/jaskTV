@@ -331,7 +331,9 @@ impl<'a> Finder<'a> {
                         networks.iter().any(|n| name.contains(n.as_str()))
                     }
                 };
-                if wanted.in_title(&a.words, of_sport) || (meeting && of_sport && (!tournament || (a.start <= self.now && self.now < a.end))) || network() {
+                // "BBL" on a channel, as the game starts: the league says which game by when it's on.
+                let league = || of_sport && !a.matchup && (a.start - event.start).abs() <= 60 * MINUTE && wanted.is_league(&a.words);
+                if wanted.in_title(&a.words, of_sport) || league() || (meeting && of_sport && (!tournament || (a.start <= self.now && self.now < a.end))) || network() {
                     taken.insert(i);
                     add(&mut ways, channel_way(a.channel, Evidence::Guide, when));
                 }
@@ -940,6 +942,35 @@ mod tests {
         let mut copies: Vec<_> = all[0].ways.iter().map(|w| w.copies.join(",")).collect();
         copies.sort();
         assert_eq!(copies, ["cities", "station"], "{all:#?}");
+    }
+
+    #[test]
+    fn a_guide_may_shorten_the_clubs_or_name_only_the_league() {
+        let mut e = game();
+        e.sport = "cricket".into();
+        e.league = "Big Bash League".into();
+        for (side, name) in e.sides.iter_mut().zip(["Sydney Sixers", "Brisbane Heat"]) {
+            (side.names, side.place) = (vec![name.into()], Some("Australia".into()));
+        }
+        let rows = [
+            row("clubs", "AU: GENERAL SPORT 3", "AU| SPORTS", "a"),
+            row("league", "AU: GENERAL 7", "AU| GENERAL", "b"),
+            row("later", "AU: GENERAL 8", "AU| GENERAL", "c"),
+            row("hockey", "US: GENERAL SPORT 4", "US| SPORTS", "d"),
+            row("one", "AU: GENERAL SPORT 5", "AU| SPORTS", "e"),
+        ];
+        let show = |t: &str| vec![at("2026-11-18T01:00Z", "2026-11-18T04:00Z", t)];
+        let guide = [
+            ("a", show("LIVE: BBL - Sixers v Heat")), ("b", show("BBL")), ("c", vec![at("2026-11-18T04:00Z", "2026-11-18T07:00Z", "BBL")]),
+            ("d", show("NHL: Sixers v Heat")), ("e", show("LIVE: BBL - Sixers v Stars")),
+        ];
+        let all = find(&rows, &guide, &[e.clone()], &["cricket"], &["AU"]);
+        let mut copies: Vec<_> = all[0].ways.iter().map(|w| w.copies.join(",")).collect();
+        copies.sort();
+        assert_eq!(copies, ["clubs", "league"], "{all:#?}");
+        // A country is only ever its whole name.
+        (e.sides[0].names, e.sides[0].place) = (vec!["South Africa".into()], Some("South Africa".into()));
+        assert!(!Wanted::new(&e).in_title(&title_words("LIVE: BBL - Africa v Heat"), true));
     }
 
     #[test]

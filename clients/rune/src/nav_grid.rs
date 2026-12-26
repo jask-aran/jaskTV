@@ -15,7 +15,7 @@
 pub enum Dir { Up, Down, Left, Right }
 
 /// One row of stops, top to bottom in page order.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Row {
     /// The shelf's row key: `State::row_focus` remembers its last stop under it.
     pub line: String,
@@ -27,6 +27,20 @@ pub struct Row {
     pub carousel: Option<String>,
     /// The row handles Left/Right itself (the hero, a rotating rail).
     pub own_sideways: bool,
+    /// Where each stop is across the page, for rows that share columns (a week's days): Up and Down between them keep
+    /// the column. Empty: the row has none, and is entered where it was left.
+    pub at: Vec<f32>,
+    /// Where the row is entered the first time; none: at its first stop.
+    pub first: Option<String>,
+    /// What is brought into view with any of its stops: the card they are in.
+    pub reveal: Option<String>,
+}
+
+impl Row {
+    /// The stop nearest to the column at `x`.
+    pub fn nearest(&self, x: f32) -> Option<usize> {
+        (0..self.at.len().min(self.stops.len())).min_by(|&a, &b| (self.at[a] - x).abs().total_cmp(&(self.at[b] - x).abs()))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -123,6 +137,13 @@ mod tests {
         for r in 1..4 {
             for stop in &page()[r].stops { assert_ne!(step(&page(), stop, Dir::Up), Some(Step::TopBar), "{stop}"); }
         }
+    }
+
+    #[test]
+    fn a_row_with_columns_is_entered_at_the_nearest() {
+        let week = Row { stops: vec!["sat".into(), "mon".into(), "fri".into()], at: vec![100.0, 300.0, 700.0], ..Default::default() };
+        assert_eq!([90.0, 210.0, 480.0, 900.0].map(|x| week.nearest(x)), [Some(0), Some(1), Some(1), Some(2)]);
+        assert_eq!(Row::default().nearest(5.0), None);
     }
 
     #[test]

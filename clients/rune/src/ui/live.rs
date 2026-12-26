@@ -1591,18 +1591,28 @@ mod tests {
         };
         rt.update(|_, tx| tx.focus_when_shown("nav-3", true));
         for _ in 0..10 { rt.frame(1.0 / 60.0); }
-        let mut been = Vec::new();
-        while been.len() < 8 && !been.last().is_some_and(|k: &String| k.starts_with("cell-")) { been.push(press(&mut rt, rune::Key::Down)); }
-        println!("walk down {been:?}");
-        let game = been.last().unwrap().clone();
-        assert!(game.starts_with("cell-"), "{been:?}");
+        // Row by row, and in the same column among the games.
+        let down: Vec<_> = (0..4).map(|_| press(&mut rt, rune::Key::Down)).collect();
+        assert_eq!(down, ["live-tab-0", "sport-all", "cell-g0", "cell-g2"]);
+        assert_eq!(press(&mut rt, rune::Key::Right), "cell-g3");
+        assert_eq!(press(&mut rt, rune::Key::Down), "cell-g5");
+        assert_eq!(press(&mut rt, rune::Key::Up), "cell-g3");
         press(&mut rt, rune::Key::Enter);
         assert!(at(&rt, "week-panel").is_some(), "OK opens the game in the week");
-        let inside = press(&mut rt, rune::Key::Down);
-        println!("walk into {inside}");
-        assert_eq!(inside, "remind", "with no way to watch it yet, the reminder");
-        assert_eq!(press(&mut rt, rune::Key::Escape), game, "Back closes it");
+        // Into its card, from its top, and out of it to the next line, in the same column.
+        assert_eq!(press(&mut rt, rune::Key::Down), "week-panel-more");
+        assert_eq!(press(&mut rt, rune::Key::Enter), "week-panel-more", "More detail keeps the remote");
+        assert!(rt.state.prefs.game_detail);
+        assert_eq!(press(&mut rt, rune::Key::Down), "remind");
+        assert_eq!(press(&mut rt, rune::Key::Down), "cell-g5");
+        assert_eq!(press(&mut rt, rune::Key::Up), "remind");
+        assert_eq!(press(&mut rt, rune::Key::Up), "week-panel-more");
+        assert_eq!(press(&mut rt, rune::Key::Enter), "week-panel-more", "and so does Less");
+        assert!(!rt.state.prefs.game_detail);
+        press(&mut rt, rune::Key::Down);
+        assert_eq!(press(&mut rt, rune::Key::Escape), "cell-g3", "Back closes it");
         assert!(at(&rt, "week-panel").is_none());
+        assert_eq!([(); 4].map(|_| press(&mut rt, rune::Key::Up)), ["cell-g1", "sport-all", "live-tab-0", "nav-3"]);
         rt.update(|_, tx| tx.focus_when_shown("live-tab-0", true));
         for _ in 0..10 { rt.frame(1.0 / 60.0); }
         for (tab, view) in [("live-tab-1", View::Tv), ("live-tab-2", View::Guide)] {

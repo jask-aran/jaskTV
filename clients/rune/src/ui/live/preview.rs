@@ -136,10 +136,14 @@ impl State {
 struct Idle { idle: bool }
 
 /// The button that starts a game's preview, or ends it and says how it's going.
+/// Whether a game's card has the button.
+pub(super) fn offered(e: &Event) -> bool { can_preview() && e.live && e.best().is_some() }
+
 pub(super) fn button(s: &State, e: &Event) -> Option<El> {
-    if !can_preview() || !e.live || e.best().is_none() { return None; }
+    if !offered(e) { return None; }
     let pill = |name: &str, play: bool| row().key("preview").h(30.0).px(12.0).gap(7.0).radius(15.0).items_center().cursor(Cursor::Pointer).fill(black(0.55)).hover_fill(black(0.75)).press_fill(black(0.9)).border(1.0, white(0.22))
-        .children(play.then(|| icon(&icons::PLAY, 11.0).color(Color::WHITE))).child(label(name, 12.0, 600.0, Color::WHITE)).stop();
+        .children(play.then(|| lit_ink(icon(&icons::PLAY, 11.0).color(Color::WHITE)))).child(lit_ink(label(name, 12.0, 600.0, Color::WHITE))).stop();
+    let pill = |name: &str, play: bool| lit(pill(name, play), false);
     let Some(p) = s.live.previews(e) else {
         let id = e.id.clone();
         return Some(pill("Preview", true).on_press(move |s: &mut State, _: &mut Tx| s.start_preview(&id)));

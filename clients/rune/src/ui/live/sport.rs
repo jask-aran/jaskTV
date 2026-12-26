@@ -84,7 +84,7 @@ pub(super) fn page(s: &State, w: f32, h: f32) -> El {
     if !up { bar = bar.child(el().grow(1.0)).child(key_to_dots()); }
     if !up || g.span == Span::Day { page = page.child(bar); }
     let mut week = col().w(p.width);
-    if g.span == Span::Week { week = week.children(now_strip(s, p)).child(week_grid(s, p)); }
+    if g.span == Span::Week { remote_top(s); week = week.children(now_strip(s, p)).child(week_grid(s, p)); }
     if let Some(later) = after_that(s, p) { week = week.child(later); }
     page = page.child(week);
     // The week says it all; a day has its list, and a panel beside it.
@@ -118,6 +118,29 @@ fn spans(s: &State, p: Page) -> El {
         pick(format!("sport-span-{name}"), name, g.span == to || (!day && to == Span::Week && g.span == Span::Day)).stop()
             .on_press(move |s: &mut State, tx: &mut Tx| { s.live.span = to; s.live.month_day = None; tx.instant(); })
     }))
+}
+
+/// One of the week's rows for a remote (`nav_grid`), listed in the order the page shows them.
+fn remote_row(s: &State, line: String, stops: Vec<String>, first: Option<String>, reveal: Option<&str>) {
+    if stops.is_empty() || !on_tv() { return; }
+    s.nav_rows.borrow_mut().push(crate::nav_grid::Row { line, stops, first, reveal: reveal.map(str::to_string), ..Default::default() });
+}
+/// The same for a row of the week itself, whose stops have a place across it.
+fn remote_line(s: &State, line: String, stops: Vec<(String, f32)>, first: Option<String>) {
+    if stops.is_empty() || !on_tv() { return; }
+    let (stops, at) = stops.into_iter().unzip();
+    s.nav_rows.borrow_mut().push(crate::nav_grid::Row { line, stops, at, first, ..Default::default() });
+}
+
+/// The rows over the week: the tabs, the sports, and what's on now.
+fn remote_top(s: &State) {
+    let g = &s.live;
+    let tabs = (0..3).map(|i| format!("live-tab-{i}")).chain(["Week", "Day", "Month"].map(|n| format!("sport-span-{n}"))).chain(["sport-choose".to_string()]).collect();
+    remote_row(s, "live-tabs".into(), tabs, None, None);
+    let sports = ["sport-all".to_string()].into_iter().chain(g.sport.followed.iter().filter(|k| g.sport_info(k).is_some()).map(|k| format!("sport-{k}"))).collect();
+    remote_row(s, "live-sports".into(), sports, g.only.as_ref().map(|k| format!("sport-{k}")), Some("live-tab-0"));
+    let now = g.on(g.today(), g.only.as_deref()).into_iter().filter(|e| e.live).flat_map(|e| [Some(format!("now-{}", e.id)), e.best().map(|_| format!("now-play-{}", e.id))]).flatten().collect();
+    remote_row(s, "live-now".into(), now, None, Some("live-tab-0"));
 }
 
 /// What stands in for the week while it loads, or when it can't.
@@ -221,6 +244,8 @@ fn week_grid(s: &State, p: Page) -> El {
             let (from, to) = (first.max(today) - today, last.min(today + 6) - today);
             let e = all.iter().find(|e| e.live).or_else(|| all.iter().filter(|e| !e.done).min_by_key(|e| e.start)).copied().unwrap_or(all[0]);
             let open = !info.meeting && g.is_open(p, e);
+            let key = format!("span-{}", e.meeting.as_deref().unwrap_or(&e.id));
+            remote_line(s, key.clone(), vec![(key, lead + (from + to + 1) as f32 / 2.0 * day_w)], None);
             bars.push(row().key(format!("bar-{}", e.meeting.as_deref().unwrap_or(&e.id))).h(50.0).items_start().pl(from as f32 * day_w + 4.0).child(span_bar(s, e, info, (to - from + 1) as f32 * day_w - 8.0, open)));
             if open { bars.push(week_panel(s, e, day_w * 7.0 - 8.0, (from == 0, to == 6))); }
         }
@@ -247,6 +272,9 @@ fn game_lines(s: &State, p: Page, games: &[Vec<Ev>], day_w: f32, sport: &str) ->
     for l in 0..lines {
         let here = |d: &'_ Vec<Ev<'_>>| -> std::ops::Range<usize> { let n = d.len().min(MOST); (l * across).min(n)..((l + 1) * across).min(n) };
         let open = games.iter().flat_map(|d| &d[here(d)]).copied().find(|e| s.live.is_open(p, e));
+        let cells: Vec<(Ev, f32)> = games.iter().enumerate().flat_map(|(n, d)| d[here(d)].iter().enumerate().map(move |(i, e)| (*e, n as f32 * day_w + 4.0 + i as f32 * (cell_w + 5.0) + cell_w / 2.0))).collect();
+        let first = cells.iter().find(|(e, _)| !e.done).map(|(e, _)| format!("cell-{}", e.id));
+        remote_line(s, format!("line-{sport}-{l}"), cells.into_iter().map(|(e, x)| (format!("cell-{}", e.id), p.width - 7.0 * day_w + x)).collect(), first);
         let (above, below) = (if l == 0 { 8.0 } else { 2.5 }, if l + 1 == lines { 8.0 } else { 2.5 });
         out.push(row().key(format!("line-{sport}-{l}")).w_full().items_stretch().children(games.iter().enumerate().map(|(n, d)| {
             // The open game's cell reaches down to its panel.
@@ -261,6 +289,7 @@ fn game_lines(s: &State, p: Page, games: &[Vec<Ev>], day_w: f32, sport: &str) ->
         }
     }
     if games.iter().any(|d| d.len() > MOST) {
+        remote_line(s, format!("line-{sport}-more"), games.iter().enumerate().filter(|(_, d)| d.len() > MOST).map(|(n, _)| (format!("cell-more-{sport}-{}", today + n as i64), p.width - 7.0 * day_w + (n as f32 + 0.5) * day_w)).collect(), None);
         out.push(row().w_full().pb(8.0).children(games.iter().enumerate().map(|(n, d)| {
             let (k, day) = (sport.to_string(), today + n as i64);
             el().w(day_w).px(4.0).children((d.len() > MOST).then(|| el().key(format!("cell-more-{sport}-{day}")).w_full().h(28.0).radius(8.0).center().hover_fill(white(0.1)).cursor(Cursor::Pointer).child(label(format!("{} more", d.len() - MOST), 12.0, 600.0, c(DIM)))
@@ -285,20 +314,20 @@ fn week_panel(s: &State, e: Ev, w: f32, flush: (bool, bool)) -> El {
     };
     let table = g.sport_info(&e.sport).is_some_and(|i| i.teams);
     let full = table && s.prefs.game_detail;
+    remote_panel(s, e, w - 32.0, full);
     let head = row().w_full().h(36.0).gap(12.0).items_center().child(label(e.title.clone(), 17.0, 700.0, c(INK)).truncate().shrink())
         .children(if e.live { Some(tag("Live", 0xC9323A, Color::WHITE)) } else if e.done { Some(tag("Ended", 0xEFECE6, Color::BLACK)) } else { None }).child(label(note, 13.0, 400.0, c(DIM)).truncate().shrink()).child(el().grow(1.0))
-        .children(table.then(|| row().key("week-panel-more").h(32.0).pl(14.0).pr(10.0).gap(6.0).radius(16.0).items_center().fill(white(0.1)).hover_fill(white(0.18)).press_fill(white(0.26)).cursor(Cursor::Pointer)
-            .child(label(if full { "Less" } else { "More detail" }, 13.0, 600.0, c(INK))).child(icon(if full { &icons::CHEVRON_UP } else { &icons::CHEVRON_DOWN }, 14.0).color(c(INK))).stop().on_press(flip_detail)))
-        .child(el().key("week-panel-close").size(36.0, 36.0).radius(18.0).center().hover_fill(white(0.14)).press_fill(white(0.24)).cursor(Cursor::Pointer).help("Close").child(icon(&icons::CLOSE, 16.0).color(white(0.8)))
-            .stop().on_press(|s: &mut State| s.live.chosen = None));
+        .children(table.then(|| lit(row().key("week-panel-more").h(32.0).pl(14.0).pr(10.0).gap(6.0).radius(16.0).items_center().fill(white(0.1)).hover_fill(white(0.18)).press_fill(white(0.26)).cursor(Cursor::Pointer)
+            .child(lit_ink(label(if full { "Less" } else { "More detail" }, 13.0, 600.0, c(INK)))).child(lit_ink(icon(if full { &icons::CHEVRON_UP } else { &icons::CHEVRON_DOWN }, 14.0).color(c(INK)))), false).stop().on_press(flip_detail)))
+        // A remote has Back, and OK on the game.
+        .children((!on_tv()).then(|| el().key("week-panel-close").size(36.0, 36.0).radius(18.0).center().hover_fill(white(0.14)).press_fill(white(0.24)).cursor(Cursor::Pointer).help("Close").child(icon(&icons::CLOSE, 16.0).color(white(0.8)))
+            .stop().on_press(|s: &mut State| s.live.chosen = None)));
     let inside = w - 32.0;
     let (left_w, table_w) = if w > 1250.0 { (340.0, 330.0) } else { (280.0, 264.0) };
     let shell = || col().w(w).px(16.0).pt(8.0).pb(16.0).gap(10.0).corners([if flush.0 { 0.0 } else { 12.0 }, if flush.1 { 0.0 } else { 12.0 }, 12.0, 12.0]).fill(c(OPEN_FILL));
     let whole = |body: El| el().key("week-panel").w_full().px(4.0).pb(8.0).child(body);
     if !full {
-        // In a narrow window the names need the width more than the picture does.
-        let left_w = if inside < 900.0 { 236.0 } else { left_w };
-        let room = inside - left_w - 20.0;
+        let (left_w, room) = (slim_left(inside), slim_room(inside));
         let mut card = score_card(s, e, left_w, false);
         if table && !on_tv() { card = card.key("week-panel-score").cursor(Cursor::Pointer).stop().on_press(flip_detail); }
         let lines = e.sides.iter().any(|x| !x.lines.is_empty());
@@ -380,17 +409,15 @@ const OPEN_WAYS: &str = "week-panel-ways";
 fn where_to(s: &State, e: Ev, w: f32, slim: bool) -> El {
     let best = e.best();
     let list: Vec<&Way> = best.into_iter().chain(e.ways.iter().filter(|w| best.is_none_or(|b| !std::ptr::eq(b, *w)))).collect();
-    const EACH: f32 = 154.0;
-    let across = ((w + 7.0) / (EACH + 7.0)).floor().max(1.0) as usize;
-    let most = if slim && list.len() > 2 * across && !s.live.more.contains(OPEN_WAYS) { 2 * across - 1 } else { list.len() };
+    let (across, most) = ways_across(s, e, w, slim);
     let missing = (!e.done && !e.elsewhere.is_empty()).then(|| label(format!("Not in your playlist: {}", e.elsewhere.join(", ")), 12.0, 400.0, c(DIM)));
     let mut out = col().w(w).gap(7.0);
     out = if list.is_empty() || best.is_none() && !e.done { out.child(label(nowhere(e), 13.0, 400.0, c(DIM)).wrap()).children(missing.map(|m| m.wrap().max_lines(2))) } else {
         out.child(row().w(w).gap(14.0).items_center().child(label(if e.done { "Replays" } else { "Where to watch" }, 13.0, 700.0, c(INK))).children(missing.map(|m| m.truncate().shrink())))
     };
-    let mut tiles: Vec<El> = list[..most].iter().enumerate().map(|(n, x)| way_tile(s, e, x, n == 0 && best.is_some(), n, EACH)).collect();
+    let mut tiles: Vec<El> = list[..most].iter().enumerate().map(|(n, x)| way_tile(s, e, x, n == 0 && best.is_some(), n, WAY_W)).collect();
     if most < list.len() {
-        tiles.push(row().key("ways-more").w(EACH).h(36.0).radius(8.0).center().cursor(Cursor::Pointer).fill(c(ROW_FILL)).hover_fill(c(0x303030)).press_fill(c(0x3A3A3A)).child(label(format!("{} more", list.len() - most), 12.5, 600.0, c(INK)))
+        tiles.push(lit(row().key("ways-more").w(WAY_W).h(36.0).radius(8.0).center().cursor(Cursor::Pointer).fill(c(ROW_FILL)).hover_fill(c(0x303030)).press_fill(c(0x3A3A3A)).child(lit_ink(label(format!("{} more", list.len() - most), 12.5, 600.0, c(INK)))), false)
             .stop().on_press(|s: &mut State| { s.live.more.insert(OPEN_WAYS.into()); }));
     }
     let mut tiles = tiles.into_iter().peekable();
@@ -398,20 +425,69 @@ fn where_to(s: &State, e: Ev, w: f32, slim: bool) -> El {
     out
 }
 
+const WAY_W: f32 = 154.0;
+/// How many ways to watch fit side by side, and how many are shown: two lines of them in a slim card.
+fn ways_across(s: &State, e: Ev, w: f32, slim: bool) -> (usize, usize) {
+    let across = ((w + 7.0) / (WAY_W + 7.0)).floor().max(1.0) as usize;
+    (across, if slim && e.ways.len() > 2 * across && !s.live.more.contains(OPEN_WAYS) { 2 * across - 1 } else { e.ways.len() })
+}
+
+/// The open game's card for a remote, from its top: More detail, the table's two sides, then the reminders and the ways
+/// to watch, which stand beside each other in a slim card. It's entered at the best way to watch.
+fn remote_panel(s: &State, e: Ev, inside: f32, full: bool) {
+    if !on_tv() { return; }
+    let line = |n: &str| format!("panel-{n}-{}", e.id);
+    let teams = s.live.sport_info(&e.sport).is_some_and(|i| i.teams);
+    let card = Some("week-panel");
+    if teams { remote_row(s, line("more"), vec!["week-panel-more".into()], None, card); }
+    if full && table_sides(s, e).is_some() { remote_row(s, line("table"), vec!["standings-0".into(), "standings-1".into()], None, card); }
+    let mut left: Vec<String> = Vec::new();
+    if super::preview::offered(e) { left.push("preview".into()); }
+    if !(e.live || e.done || e.untimed || e.all_day) {
+        left.push("remind".into());
+        left.extend(e.sides.iter().filter(|x| teams && !x.id.is_empty()).map(|x| format!("remind-{}", x.id)));
+    }
+    let shown = if full { !(e.done && e.ways.is_empty()) } else { !e.done || !e.ways.is_empty() };
+    let (across, most) = ways_across(s, e, if full { inside } else { slim_room(inside) }, !full);
+    let mut ways: Vec<String> = if shown { (0..most).map(|n| format!("way-{n}")).collect() } else { vec![] };
+    if shown && most < e.ways.len() { ways.push("ways-more".into()); }
+    let mut lines: Vec<Vec<String>> = ways.chunks(across).map(<[String]>::to_vec).collect();
+    if full { remote_row(s, line("remind"), left, None, card); }
+    else if lines.is_empty() { lines.push(left); } else { lines[0].splice(0..0, left); }
+    for (n, stops) in lines.into_iter().enumerate() {
+        let first = stops.iter().find(|k| k.starts_with("way")).cloned();
+        remote_row(s, line(&format!("ways-{n}")), stops, first, card);
+    }
+}
+
+/// What a slim card has beside its picture.
+fn slim_room(inside: f32) -> f32 { inside - slim_left(inside) - 20.0 }
+/// In a narrow window the names need the width more than the picture does.
+fn slim_left(inside: f32) -> f32 { if inside < 900.0 { 236.0 } else if inside > 1218.0 { 340.0 } else { 280.0 } }
+
+/// The two sides' tables, where they aren't in one.
+fn table_sides(s: &State, e: Ev) -> Option<(usize, usize)> {
+    let tables = s.live.tables.get(&e.sport)?.1.as_ref()?;
+    let of = |i: usize| e.sides.get(i).and_then(|x| tables.iter().position(|t| t.teams.iter().any(|r| r.0.id == x.id)));
+    of(0).zip(of(1)).filter(|(a, b)| a != b)
+}
+
 /// A way to watch, small: its logo and name, over how many streams it has. A green dot for having it, or while the game
 /// is being played, a red one and "Live". Which countries it's from shows on hover.
 fn way_tile(s: &State, e: Ev, w: &Way, first: bool, n: usize, each: f32) -> El {
     let (title, way) = (e.title.clone(), w.clone());
+    // On a TV white is where the remote is, so the best one is first, not white.
+    let first = first && !on_tv();
     let (ink, dim) = if first { (Color::BLACK, black(0.6)) } else { (c(INK), c(DIM)) };
     let on_now = e.live && !w.replay;
     let (mark, red) = if first { (0x1E8E5A, 0xC9323A) } else { (GREEN, 0xFF5A62) };
     let count = if w.stations.is_empty() { plural(w.count.max(1), "stream") } else { "Choose city".into() };
     let more: Vec<String> = [Some(way_name(w)), Some(way_sub(w)).filter(|x| !x.is_empty()), super::super::quality(w.quality).map(str::to_string)].into_iter().flatten().collect();
-    row().key(format!("way-{n}")).w(each).h(36.0).pl(5.0).pr(9.0).gap(8.0).radius(8.0).items_center().cursor(Cursor::Pointer).help(more.join(", "))
+    lit(row().key(format!("way-{n}")).w(each).h(36.0).pl(5.0).pr(9.0).gap(8.0).radius(8.0).items_center().cursor(Cursor::Pointer).help(more.join(", "))
         .fill(if first { c(PAPER) } else { c(ROW_FILL) }).hover_fill(if first { Color::WHITE } else { c(0x303030) }).press_fill(if first { c(0xD9D6D1) } else { c(0x3A3A3A) })
         .child(way_plate(s, e, w, 38.0, 26.0))
-        .child(col().grow(1.0).shrink().gap(1.0).child(label(way_name(w), 12.5, 600.0, ink).truncate())
-            .child(row().gap(5.0).items_center().child(dot(if on_now { red } else { mark }, 6.0)).children(on_now.then(|| label("Live", 10.5, 700.0, c(red)))).child(label(count, 10.5, 500.0, dim).truncate())))
+        .child(col().grow(1.0).shrink().gap(1.0).child(lit_ink(label(way_name(w), 12.5, 600.0, ink).truncate()))
+            .child(row().gap(5.0).items_center().child(dot(if on_now { red } else { mark }, 6.0)).children(on_now.then(|| label("Live", 10.5, 700.0, c(red)))).child(lit_ink(label(count, 10.5, 500.0, dim).truncate())))), false)
         .stop().on_press(move |s: &mut State, tx: &mut Tx| play_way(s, &title, &way, tx))
 }
 
@@ -539,7 +615,7 @@ fn standings(s: &State, e: Ev, w: f32) -> El {
     };
     let of = |i: usize| e.sides.get(i).and_then(|x| tables.iter().position(|t| t.teams.iter().any(|r| r.0.id == x.id)));
     let (one, two) = (of(0), of(1));
-    let split = one.is_some() && two.is_some() && one != two;
+    let split = table_sides(s, e).is_some();
     let other = split && s.live.more.contains(OTHER_TABLE);
     let Some(t) = (if other { two } else { one.or(two) }).or((tables.len() == 1).then_some(0)).and_then(|i| tables.get(i)) else { return holder() };
     let each = if w < 300.0 { 33.0 } else { 37.0 };
@@ -547,8 +623,8 @@ fn standings(s: &State, e: Ev, w: f32) -> El {
         row().grow(1.0).gap(4.0).children([one, two].into_iter().flatten().enumerate().map(|(n, i)| {
             let on = other == (n == 1);
             let name = tables[i].name.split(' ').next().unwrap_or("").to_string();
-            row().key(format!("standings-{n}")).h(24.0).px(8.0).gap(5.0).radius(12.0).items_center().cursor(Cursor::Pointer).fill(white(if on { 0.18 } else { 0.0 })).hover_fill(white(0.22)).press_fill(white(0.3)).help(tables[i].name.clone())
-                .child(crest(s, &e.sides[n], 16.0, 16.0)).children((w > 300.0).then(|| label(name, 11.0, 600.0, if on { c(INK) } else { c(DIM) })))
+            lit(row().key(format!("standings-{n}")).h(24.0).px(8.0).gap(5.0).radius(12.0).items_center().cursor(Cursor::Pointer).fill(white(if on { 0.18 } else { 0.0 })).hover_fill(white(0.22)).press_fill(white(0.3)).help(tables[i].name.clone())
+                .child(crest(s, &e.sides[n], 16.0, 16.0)).children((w > 300.0).then(|| lit_ink(label(name, 11.0, 600.0, if on { c(INK) } else { c(DIM) })))), on)
                 .stop().on_press(move |s: &mut State| if n == 1 { s.live.more.insert(OTHER_TABLE.into()); } else { s.live.more.remove(OTHER_TABLE); })
         }))
     } else { row().grow(1.0).shrink().child(label(t.name.clone(), 13.0, 700.0, c(INK)).truncate()) };
@@ -606,21 +682,10 @@ fn game_cell(s: &State, e: Ev, w: f32, open: bool) -> El {
         .child(badges)
         .child(row().h(15.0).gap(5.0).justify_center().items_center().children((have && !e.live).then(|| dot(GREEN, 6.0))).child(label(words, 12.0, if have || e.live { 600.0 } else { 500.0 }, ink).truncate().max_w(w - 10.0)));
     cell = if open { cell.corners([9.0, 9.0, 0.0, 0.0]).fill(c(OPEN_FILL)).hover_fill(c(0x303030)).press_fill(c(0x3A3A3A)) } else if e.live { cell.fill(c(RED_FILL)).hover_fill(c(0x381B1D)).press_fill(c(0x452124)).border(2.0, c(RED)) } else if have { cell.fill(c(0x202020)).hover_fill(c(0x2C2C2C)).press_fill(c(0x363636)) } else { cell.hover_fill(white(0.08)).press_fill(white(0.15)) };
-    into_panel(cell, e, open).stop().on_press(move |s: &mut State, tx: &mut Tx| {
+    cell.stop().on_press(move |s: &mut State, tx: &mut Tx| {
         s.live.day = Some(day);
         let p = s.live_width();
         open_in_week(s, &id, p, tx);
-    })
-}
-
-/// Down from the week's open game goes to the best way to watch it, else to its reminder, wherever they are in its card.
-fn into_panel(cell: El, e: Ev, open: bool) -> El {
-    if !open || !on_tv() { return cell; }
-    let to = match landing(e) { "way-1" => "way-0", "live-back" => "week-panel-close", x => x };
-    cell.on_key(move |_: &mut State, ev: &rune::KeyEvent, tx: &mut Tx| {
-        if !matches!(ev.key, rune::Key::Down) { return false; }
-        tx.focus_when_shown(to, true);
-        true
     })
 }
 
@@ -644,7 +709,7 @@ fn span_bar(s: &State, e: Ev, info: &SportInfo, w: f32, open: bool) -> El {
     if !info.meeting && !e.all_day && w > 520.0 { let (a, b) = clock_parts(e.first_day.unwrap_or(e.start)); r = r.child(label(format!("{a}{b} each day"), 13.0, 400.0, c(DIM))); }
     let (id, sport) = (e.id.clone(), e.sport.clone());
     let meeting = info.meeting;
-    into_panel(r, e, open).stop().on_press(move |s: &mut State, tx: &mut Tx| {
+    r.stop().on_press(move |s: &mut State, tx: &mut Tx| {
         if meeting { s.live.only = Some(sport.clone()); s.live.chosen = Some(id.clone()); tx.instant(); return; }
         s.live.day = None;
         let p = s.live_width();
@@ -739,8 +804,9 @@ fn now_tile(s: &State, e: Ev, w: f32) -> El {
     let mut out = row().key(format!("now-{}", e.id)).w(w).h(58.0).px(12.0).gap(11.0).radius(12.0).items_center().fill(c(ROW_FILL)).hover_fill(c(0x303030)).press_fill(c(0x3A3A3A)).cursor(Cursor::Pointer).child(faces).child(words);
     if let Some(b) = e.best() {
         let (title, way) = (e.title.clone(), b.clone());
-        out = out.child(el().key(format!("now-play-{}", e.id)).size(34.0, 34.0).radius(17.0).center().fill(c(PAPER)).hover_fill(Color::WHITE).press_fill(c(0xD9D6D1)).cursor(Cursor::Pointer).help(format!("Watch on {}", way_name(b)))
-            .child(icon(&icons::PLAY, 13.0).color(Color::BLACK)).stop().on_press(move |s: &mut State, tx: &mut Tx| play_way(s, &title, &way, tx)));
+        let tv = on_tv();
+        out = out.child(lit(el().key(format!("now-play-{}", e.id)).size(34.0, 34.0).radius(17.0).center().fill(if tv { white(0.16) } else { c(PAPER) }).hover_fill(Color::WHITE).press_fill(c(0xD9D6D1)).cursor(Cursor::Pointer).help(format!("Watch on {}", way_name(b)))
+            .child(lit_ink(icon(&icons::PLAY, 13.0).color(if tv { Color::WHITE } else { Color::BLACK }))), false).stop().on_press(move |s: &mut State, tx: &mut Tx| play_way(s, &title, &way, tx)));
     }
     out.stop().on_press(move |s: &mut State, tx: &mut Tx| if in_week { open_in_week(s, &id, p, tx) } else { choose(s, &id, p, tx) })
 }
@@ -1039,18 +1105,18 @@ fn reminders(s: &State, e: Ev) -> Vec<El> {
 
 /// The reminders on one line, for the slim card: this game, and by its badge, every game of either side.
 fn remind_line(s: &State, e: Ev, bells: bool) -> El {
-    let look = |b: El, on: bool| b.h(32.0).radius(16.0).items_center().justify_center().cursor(Cursor::Pointer)
-        .fill(if on { c(PAPER) } else { black(0.45) }).hover_fill(if on { Color::WHITE } else { white(0.22) }).press_fill(if on { white(0.8) } else { white(0.3) });
+    let look = |b: El, on: bool| lit(b.h(32.0).radius(16.0).items_center().justify_center().cursor(Cursor::Pointer)
+        .fill(if on { c(PAPER) } else { black(0.45) }).hover_fill(if on { Color::WHITE } else { white(0.22) }).press_fill(if on { white(0.8) } else { white(0.3) }), on);
     let (r, on) = (reminder(e), s.reminded(&e.id));
-    let ink = if on { Color::BLACK } else { Color::WHITE };
+    let ink = if on && !on_tv() { Color::BLACK } else { Color::WHITE };
     let mut line = row().w_full().gap(6.0).items_center()
-        .child(look(row().key("remind").px(12.0).gap(7.0), on).help("While jaskTV is open").child(icon(if on { &icons::CHECK } else { &icons::BELL }, 15.0).color(ink)).child(label("Remind me", 13.0, 600.0, ink))
+        .child(look(row().key("remind").px(12.0).gap(7.0), on).help("While jaskTV is open").child(icon(if on { &icons::CHECK } else { &icons::BELL }, 15.0).color(ink).group_color(if on_tv() { Color::BLACK } else { ink })).child(lit_ink(label("Remind me", 13.0, 600.0, ink)))
             .stop().on_press(move |s: &mut State| s.toggle_reminder(r.clone())));
     let teams = s.live.sport_info(&e.sport).is_some_and(|i| i.teams);
     for side in e.sides.iter().filter(|x| teams && !x.id.is_empty()) {
         let (id, on) = (side.id.clone(), s.prefs.remind_teams.contains(&side.id));
         line = line.child(look(row().key(format!("remind-{id}")).px(8.0).gap(4.0), on).help(format!("Remind me of every {} game", side.short))
-            .children((on || bells).then(|| icon(if on { &icons::CHECK } else { &icons::BELL }, 12.0).color(if on { Color::BLACK } else { white(0.75) }))).child(crest(s, side, 19.0, 19.0))
+            .children((on || bells).then(|| icon(if on { &icons::CHECK } else { &icons::BELL }, 12.0).color(if on && !on_tv() { Color::BLACK } else { white(0.75) }).group_color(if on_tv() || on { Color::BLACK } else { white(0.75) }))).child(crest(s, side, 19.0, 19.0))
             .stop().on_press(move |s: &mut State| s.toggle_team_reminder(id.clone())));
     }
     line
@@ -1058,12 +1124,13 @@ fn remind_line(s: &State, e: Ev, bells: bool) -> El {
 
 /// The same as small pills: this game, and every game of either side.
 fn remind_pills(s: &State, e: Ev, teams: bool) -> El {
-    let pill = |key: String, face: El, name: String, on: bool| row().key(key).h(32.0).pl(9.0).pr(13.0).gap(7.0).radius(16.0).items_center().cursor(Cursor::Pointer)
+    let ink = |on: bool| if on && !on_tv() { Color::BLACK } else { c(INK) };
+    let pill = |key: String, face: El, name: String, on: bool| lit(row().key(key).h(32.0).pl(9.0).pr(13.0).gap(7.0).radius(16.0).items_center().cursor(Cursor::Pointer)
         .fill(if on { c(PAPER) } else { white(0.1) }).hover_fill(if on { Color::WHITE } else { white(0.18) }).press_fill(if on { white(0.8) } else { white(0.26) })
-        .child(if on { icon(&icons::CHECK, 15.0).color(Color::BLACK) } else { face }).child(label(name, 13.0, 600.0, if on { Color::BLACK } else { c(INK) }));
+        .child(if on { lit_ink(icon(&icons::CHECK, 15.0).color(ink(true))) } else { face }).child(lit_ink(label(name, 13.0, 600.0, ink(on)))), on);
     let r = reminder(e);
     let mut pills = row().w_full().gap(6.0).flex_wrap()
-        .child(pill("remind".into(), icon(&icons::BELL, 15.0).color(Color::WHITE), "This game".into(), s.reminded(&e.id)).stop().on_press(move |s: &mut State| s.toggle_reminder(r.clone())));
+        .child(pill("remind".into(), lit_ink(icon(&icons::BELL, 15.0).color(Color::WHITE)), "This game".into(), s.reminded(&e.id)).stop().on_press(move |s: &mut State| s.toggle_reminder(r.clone())));
     for side in e.sides.iter().filter(|x| teams && !x.id.is_empty()) {
         let id = side.id.clone();
         pills = pills.child(pill(format!("remind-{id}"), crest(s, side, 18.0, 18.0), format!("All {} games", side.short), s.prefs.remind_teams.contains(&side.id)).stop().on_press(move |s: &mut State| s.toggle_team_reminder(id.clone())));

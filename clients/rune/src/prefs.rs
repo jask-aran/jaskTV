@@ -448,6 +448,8 @@ impl Prefs {
     /// Saves and logs any error (the original API for callers outside the Settings page).
     /// Settings changes use `try_save` so the error is shown on the Settings page too.
     pub fn save(&self) {
+        // A test presses the app's buttons: it mustn't write this computer's own settings.
+        if cfg!(test) { return; }
         if let Err(e) = self.try_save() { eprintln!("jasktv: couldn't save settings: {e}"); }
     }
 }

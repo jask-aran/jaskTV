@@ -1140,6 +1140,8 @@ pub struct State {
     pub nav_rows: RefCell<Vec<nav_grid::Row>>,
     /// A grid step still waiting for its stop to mount.
     nav_pending: Option<nav_grid::Pending>,
+    /// The column the D-pad is in, among rows that share columns (`nav_grid::Row::at`).
+    pub nav_x: Option<f32>,
     pub carousel_active: HashMap<String, usize>,
     /// Card focus growth: the keyboard-focused card key and the pointer-hovered card key. A
     /// focused/hovered card reserves extra slot padding so neighbours move aside and the scaled
@@ -4840,6 +4842,11 @@ impl State {
         let Some(at) = nav_grid::cursor(self.nav_pending.as_ref(), focused.as_deref(), now).map(str::to_owned) else { return false };
         let waiting = focused.as_deref() != Some(at.as_str());
         let step = nav_grid::step(&self.nav_rows.borrow(), &at, dir);
+        if let Some((row, n)) = self.nav_rows.borrow().iter().find_map(|r| r.stops.iter().position(|k| *k == at).map(|n| (r, n))) {
+            if row.carousel.is_none() { self.row_focus.insert(row.line.clone(), at.clone()); }
+            // It got here another way than down this column.
+            if !row.at.is_empty() && self.nav_x.and_then(|x| row.nearest(x)) != Some(n) { self.nav_x = row.at.get(n).copied(); }
+        }
         let to = match step {
             None => return false,
             Some(Step::Stay) => { if waiting { self.grid_ask_again(tx); } return true; }
@@ -4849,7 +4856,7 @@ impl State {
                 return true;
             }
             Some(Step::To(to)) if !waiting && matches!(dir, Dir::Left | Dir::Right)
-                && self.nav_rows.borrow().iter().find(|row| row.stops.contains(&to)).is_some_and(|row| ui::nav_stop_drawn(row, &to)) => return false,
+                && self.nav_rows.borrow().iter().find(|row| row.stops.contains(&to)).is_some_and(|row| row.carousel.is_some() && ui::nav_stop_drawn(row, &to)) => return false,
             Some(Step::To(to)) => to,
             Some(Step::Enter(r)) => ui::nav_row_target(self, &self.nav_rows.borrow()[r]),
         };
@@ -4863,6 +4870,8 @@ impl State {
         self.skip_row_memory_once = Some(to.clone());
         let item = ui::episode_poster_reveal_key(&to);
         let row = ui::discovery_reveal_key(self, &item);
+        let whole = self.nav_rows.borrow().iter().find(|r| r.stops.contains(&to)).and_then(|r| r.reveal.clone());
+        if let Some(whole) = whole { tx.glide_into_view_in("page", whole); }
         tx.glide_into_view_in("page", row.clone());
         if row != item { tx.glide_into_view_in("page", item); }
         tx.focus_when_shown(to, true);
@@ -8778,6 +8787,7 @@ fn first_state(handle: AppHandle<State>, prefs: prefs::Prefs, prefs_note: Option
         last_card_row: None,
         skip_row_memory_once: None,
         nav_rows: RefCell::new(Vec::new()),
+        nav_x: None,
         nav_pending: None,
         carousel_active: HashMap::new(),
         card_grow_focus: None,
