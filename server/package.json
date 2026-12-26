@@ -6,7 +6,7 @@
     "dev": "wrangler dev",
     "types": "wrangler types",
     "deploy:staging": "wrangler deploy --env staging",
-    "test": "node --experimental-strip-types --no-warnings --import ./test/cf-stub.mjs --test test/account.test.mjs"
+    "test": "node --experimental-strip-types --no-warnings --import ./test/cf-stub.mjs --test test/account.test.mjs test/http.test.mjs"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^5.20261117.1",

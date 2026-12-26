@@ -8,10 +8,12 @@ export { Account };
  * jaskTV account API (v1). Sign-in is optional in the app; once signed in, a device syncs its playlists and
  * preferences (encrypted on the device) through its account's Durable Object.
  *
- *   POST   /v1/auth/register { email, loginKey, device } → { token, deviceId, user }
+ *   POST   /v1/auth/register → 403 verify_email (older apps still ask; accounts are only made from an emailed link)
+ *   POST   /v1/auth/signup-request { email } → { ok } (always; a one-time link is emailed if there's no account yet)
+ *   POST   /v1/auth/signup   { email, token, loginKey, device } → { token, deviceId, user }
  *   POST   /v1/auth/login    { email, loginKey, device } → { token, deviceId, user }
  *   POST   /v1/auth/reset-request { email } → { ok } (always; a one-time link is emailed only if the account has a password)
- *   POST   /v1/auth/reset    { token, loginKey } → { ok } (spends the link; every session is signed out)
+ *   POST   /v1/auth/reset    { token, loginKey } → { ok } (spends the link; every device is signed out and removed)
  *   POST   /v1/auth/google   { idToken, device: { name, kind } } → { token, deviceId, user }
  *   POST   /v1/auth/signout
  *   GET    /v1/me            → { user, devices, vault, rev }
@@ -48,8 +50,10 @@ async function route(request: Request, env: Env): Promise<Response> {
   const method = request.method;
 
   if (path === "/v1/health") return json({ ok: true, environment: env.ENVIRONMENT });
+  const limit = method === "POST" ? limitFor(path) : null;
+  if (limit) await limited(request, env[limit], path);
   if (method === "POST" && path === "/v1/auth/google") return signIn(request, env);
-  if (method === "POST" && path === "/v1/auth/register") return register(request, env);
+  if (method === "POST" && path === "/v1/auth/register") return register(url);
   if (method === "POST" && path === "/v1/auth/login") return login(request, env);
   if (method === "POST" && path === "/v1/auth/reset-request") return resetRequest(request, env);
   if (method === "POST" && path === "/v1/auth/reset") return resetPassword(request, env);
@@ -78,7 +82,7 @@ async function route(request: Request, env: Env): Promise<Response> {
       throw new HttpError(409, "no_invite", "That invitation expired or is already in use.");
     return json({ ok: true });
   }
-  if (path === "/admin") return adminPage();
+  if (method === "GET" && path === "/admin") return adminPage();
   if (path.startsWith("/v1/admin/")) return adminApi(request, env, path);
 
   const { userId, deviceId, account } = await authenticate(request, env);
@@ -211,6 +215,38 @@ async function route(request: Request, env: Env): Promise<Response> {
   throw new HttpError(404, "not_found", "No such endpoint");
 }
 
+// ---- Limits per address ----
+// Cloudflare counts these per location and roughly, so they only slow floods down; the strict limit on password
+// guesses is the count kept with the account (see login). A home's devices share one address, and a TV showing a
+// code asks for the answer every 2 to 5 seconds, so that one is far higher (see ratelimits in wrangler.jsonc).
+
+type Limit = "AUTH_LIMIT" | "PAIR_LIMIT" | "POLL_LIMIT";
+
+function limitFor(path: string): Limit | null {
+  if (["/v1/auth/login", "/v1/auth/google", "/v1/auth/signup-request", "/v1/auth/signup", "/v1/auth/reset-request", "/v1/auth/reset"].includes(path)) return "AUTH_LIMIT";
+  if (path === "/v1/pair/start" || /^\/v1\/invite\/[^/]+\/claim$/.test(path)) return "PAIR_LIMIT";
+  if (/^\/v1\/pair\/[^/]+\/take$/.test(path)) return "POLL_LIMIT";
+  return null;
+}
+
+async function limited(request: Request, limiter: RateLimit | undefined, path: string) {
+  const ip = request.headers.get("CF-Connecting-IP");
+  if (!limiter || !ip) return;
+  // Counted per endpoint, whatever code is in the path: a new code each time mustn't start a new count.
+  const { success } = await limiter.limit({ key: `${path.replace(/\/[0-9A-Z]{8}\//, "/")}|${network(ip)}` });
+  if (!success) throw new HttpError(429, "slow_down", "Too many tries from this network. Wait a minute and try again.");
+}
+
+/** An IPv4 address, or the /64 an IPv6 one is in (one home or server holds a whole /64). */
+export function network(ip: string): string {
+  if (!ip.includes(":")) return ip;
+  const [head, tail] = ip.toLowerCase().split("::");
+  const front = head ? head.split(":") : [];
+  const back = tail ? tail.split(":") : [];
+  const groups = tail === undefined ? front : [...front, ...Array(Math.max(0, 8 - front.length - back.length)).fill("0"), ...back];
+  return groups.slice(0, 4).map((g) => g.replace(/^0+(?=.)/, "")).join(":") + "::/64";
+}
+
 const BLOB_MAX = 100 * 1024 * 1024;
 const BLOB_COUNT = 200;
 
@@ -223,10 +259,15 @@ async function signIn(request: Request, env: Env): Promise<Response> {
   let user = await db.prepare("SELECT id, email, name FROM users WHERE google_sub = ?").bind(identity.sub)
     .first<{ id: string; email: string; name: string | null }>();
   if (!user) {
+    // Never a second account for an address, and never joined to the one there by itself: that one's owner signs in
+    // with their password. One statement, so two sign-ins at once can't both make one.
     const id = crypto.randomUUID();
-    await db.prepare("INSERT INTO users (id, google_sub, email, name, created_at) VALUES (?, ?, ?, ?, ?)")
+    const made = await db.prepare("INSERT INTO users (id, google_sub, email, name, created_at) SELECT ?1, ?2, ?3, ?4, ?5 "
+      + "WHERE NOT EXISTS (SELECT 1 FROM users WHERE email = ?3 OR google_sub = ?2)")
       .bind(id, identity.sub, email, identity.name ?? null, Date.now()).run();
-    user = { id, email, name: identity.name ?? null };
+    user = made.meta.changes ? { id, email, name: identity.name ?? null }
+      : await db.prepare("SELECT id, email, name FROM users WHERE google_sub = ?").bind(identity.sub).first<{ id: string; email: string; name: string | null }>();
+    if (!user) throw new HttpError(409, "exists", "There's already an account for this email. Sign in with its password instead.");
   }
   const name = typeof body.device?.name === "string" && body.device.name.trim() ? body.device.name.trim() : "Device";
   const kind = typeof body.device?.kind === "string" ? body.device.kind : "phone";
@@ -258,45 +299,39 @@ async function readPasswordBody(request: Request) {
   return { email, loginKey: body.loginKey, device: body.device };
 }
 
-async function register(request: Request, env: Env): Promise<Response> {
-  const { email, loginKey, device } = await readPasswordBody(request);
-  const db = env.DB;
-  const existing = await db.prepare("SELECT id FROM users WHERE email = ?").bind(email).first();
-  if (existing) throw new HttpError(409, "exists", "There's already an account for this email: sign in instead");
-  const { hash, salt } = await hashLoginKey(loginKey);
-  const id = crypto.randomUUID();
-  await db.prepare("INSERT INTO users (id, email, created_at, password_hash, password_salt) VALUES (?, ?, ?, ?, ?)")
-    .bind(id, email, Date.now(), hash, salt).run();
-  return session(env, { id, email }, device);
+/** Older apps' "Create account": an account is only made by someone who can read the address's mail (see signup). */
+function register(url: URL): Response {
+  return json({ error: "verify_email", message: `To create an account, open ${url.host}/panel/ in a browser and choose Create account. We'll email you a link. Then sign in here.` }, 403);
 }
 
 async function login(request: Request, env: Env): Promise<Response> {
   const { email, loginKey, device } = await readPasswordBody(request);
   const db = env.DB;
-  const user = await db.prepare("SELECT id, email, name, password_hash, password_salt, failed_logins, locked_until FROM users WHERE email = ?")
-    .bind(email).first<{ id: string; email: string; name: string | null; password_hash: string | null; password_salt: string | null; failed_logins: number; locked_until: number }>();
+  const user = await db.prepare("SELECT id, email, name, password_hash, password_salt FROM users WHERE email = ?")
+    .bind(email).first<{ id: string; email: string; name: string | null; password_hash: string | null; password_salt: string | null }>();
   // The same answer for an unknown email and a wrong password.
   const wrong = new HttpError(401, "wrong_password", "Wrong email or password");
   if (!user || !user.password_hash || !user.password_salt) {
     await hashLoginKey(loginKey); // Same time as a real check.
     throw wrong;
   }
-  if (user.locked_until > Date.now()) throw new HttpError(429, "locked", "Too many wrong attempts. Try again in 15 minutes.");
+  // The try is counted before the password is checked, in one statement: tries sent at once each take their own
+  // count, and the last one allowed sets the lock. After a lock has run out the count starts again.
+  const now = Date.now();
+  const tries = "CASE WHEN locked_until > 0 THEN 1 ELSE failed_logins + 1 END";
+  const counted = await db.prepare(`UPDATE users SET failed_logins = ${tries}, locked_until = CASE WHEN ${tries} >= ?1 THEN ?2 ELSE 0 END `
+    + "WHERE id = ?3 AND locked_until <= ?4 RETURNING failed_logins").bind(MAX_FAILURES, now + LOCK_MS, user.id, now).first();
+  if (!counted) throw new HttpError(429, "locked", "Too many wrong attempts. Try again in 15 minutes.");
   const { hash } = await hashLoginKey(loginKey, user.password_salt);
-  if (!sameHex(hash, user.password_hash)) {
-    const failures = user.failed_logins + 1;
-    await db.prepare("UPDATE users SET failed_logins = ?, locked_until = ? WHERE id = ?")
-      .bind(failures >= MAX_FAILURES ? 0 : failures, failures >= MAX_FAILURES ? Date.now() + LOCK_MS : 0, user.id).run();
-    throw wrong;
-  }
-  if (user.failed_logins > 0) await db.prepare("UPDATE users SET failed_logins = 0 WHERE id = ?").bind(user.id).run();
+  if (!sameHex(hash, user.password_hash)) throw wrong;
+  await db.prepare("UPDATE users SET failed_logins = 0, locked_until = 0 WHERE id = ?").bind(user.id).run();
   return session(env, { id: user.id, email: user.email, name: user.name ?? undefined }, device);
 }
 
 /**
  * Password reset for a forgotten password. The link carries `rst1.<user id>.<secret>`; only the secret's hash is
- * held (in the account's object, for an hour, once). Spending it revokes every session; the new password's login
- * key is derived by the device from the new password exactly as at register. The vault is untouched: it stays
+ * held (in the account's object, for an hour, once). Spending it signs every device out; the new password's login
+ * key is derived by the device from the new password exactly as at sign-up. The vault is untouched: it stays
  * sealed to the recovery code, which is how a reset device re-opens the account's data.
  */
 /**
@@ -330,7 +365,7 @@ async function signupRequest(request: Request, env: Env): Promise<Response> {
 
 /**
  * Sign-up, step 2: spend the emailed link (by email + secret) and create the account with the password's login
- * key, exactly as register does — the invite (when required) is consumed in the same batch.
+ * key. The account is made and the link spent together, so a link used twice at once makes one account.
  */
 async function signup(request: Request, env: Env): Promise<Response> {
   const body = await readJson<{ email?: unknown; token?: unknown; loginKey?: unknown; device?: { name?: unknown; kind?: unknown } }>(request, 8 * 1024);
@@ -346,15 +381,15 @@ async function signup(request: Request, env: Env): Promise<Response> {
     await hashLoginKey(body.loginKey);
     throw new HttpError(400, "signup_invalid", "That verification link is invalid or expired");
   }
-  const existing = await db.prepare("SELECT id FROM users WHERE email = ?").bind(email).first();
-  if (existing) throw new HttpError(409, "exists", "There's already an account for this email: sign in instead");
   const { hash, salt } = await hashLoginKey(body.loginKey);
   const id = crypto.randomUUID();
-  const batch = [
-    db.prepare("INSERT INTO users (id, email, created_at, password_hash, password_salt) VALUES (?, ?, ?, ?, ?)").bind(id, email, Date.now(), hash, salt),
-    db.prepare("DELETE FROM signup_tokens WHERE email = ?").bind(email),
-  ];
-  await db.batch(batch);
+  const [made] = await db.batch([
+    db.prepare("INSERT INTO users (id, email, created_at, password_hash, password_salt) SELECT ?1, ?2, ?3, ?4, ?5 "
+      + "WHERE NOT EXISTS (SELECT 1 FROM users WHERE email = ?2) AND EXISTS (SELECT 1 FROM signup_tokens WHERE email = ?2 AND token_hash = ?6)")
+      .bind(id, email, Date.now(), hash, salt, row.token_hash),
+    db.prepare("DELETE FROM signup_tokens WHERE email = ? AND token_hash = ?").bind(email, row.token_hash),
+  ]);
+  if (!made.meta.changes) throw new HttpError(409, "exists", "There's already an account for this email: sign in instead");
   return session(env, { id, email }, body.device);
 }
 
@@ -502,8 +537,9 @@ async function deleteAccountEverywhere(env: Env, userId: string) {
     if (listed.objects.length === 0) break;
     await env.BLOBS.delete(listed.objects.map((o) => o.key));
   }
-  await env.ACCOUNT.getByName(userId).wipe();
+  // The directory row first: a sign-in during the wipe would otherwise put a device back into the emptied object.
   await env.DB.prepare("DELETE FROM users WHERE id = ?").bind(userId).run();
+  await env.ACCOUNT.getByName(userId).wipe();
 }
 
 // ---- Admin panel + API (operator only: ADMIN_TOKEN secret, never a user session) ----
@@ -653,9 +689,23 @@ function parseItem(raw: unknown): IncomingItem {
   };
 }
 
+/** The body as JSON, read no further than [maxBytes]. */
 async function readJson<T>(request: Request, maxBytes: number): Promise<T> {
-  const text = await request.text();
-  if (text.length > maxBytes) throw new HttpError(413, "too_large", "Request too large");
+  const tooLarge = () => new HttpError(413, "too_large", "Request too large");
+  if (Number(request.headers.get("content-length") ?? 0) > maxBytes) throw tooLarge();
+  const decoder = new TextDecoder();
+  let text = "", bytes = 0;
+  if (request.body) {
+    const reader = request.body.getReader();
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      bytes += value.byteLength;
+      if (bytes > maxBytes) { await reader.cancel().catch(() => {}); throw tooLarge(); }
+      text += decoder.decode(value, { stream: true });
+    }
+  }
+  text += decoder.decode();
   try { return JSON.parse(text) as T; } catch { throw new HttpError(400, "bad_request", "Invalid JSON"); }
 }
 
@@ -664,5 +714,7 @@ function json(body: unknown, status = 200): Response {
 }
 
 class HttpError extends Error {
-  constructor(readonly status: number, readonly code: string, message: string) { super(message); }
+  readonly status: number;
+  readonly code: string;
+  constructor(status: number, code: string, message: string) { super(message); this.status = status; this.code = code; }
 }
