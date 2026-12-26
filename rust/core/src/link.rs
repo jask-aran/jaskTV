@@ -1471,14 +1471,32 @@ impl Link {
                     };
                     // A device with an old key (the account was started again since) would have this one write what no
                     // other device can open.
-                    let right = client.me(&r.token).map(|me| crypto::is_vault_key(me["vault"].as_str().unwrap_or(""), &account_key));
+                    // A moment without the network mustn't cost the approval, so that's asked again for a while.
+                    let mut me = client.me(&r.token);
+                    for wait in [1, 2, 3, 4] {
+                        // Refused is an answer: that sign-in was taken off the account already.
+                        if !me.as_ref().is_err_and(|e| e.status != 401) || self.woke_since(epoch) {
+                            break;
+                        }
+                        self.wait_run(Duration::from_secs(wait));
+                        me = client.me(&r.token);
+                    }
+                    // Signed in another way while that was asked: that one stands.
+                    let signed_in = account_complete(&self.saved.lock().unwrap());
+                    if signed_in {
+                        let _ = client.sign_out(&r.token);
+                        return;
+                    }
+                    let right = me.map(|me| crypto::is_vault_key(me["vault"].as_str().unwrap_or(""), &account_key));
                     if !matches!(right, Ok(true)) {
                         let _ = client.sign_out(&r.token);
-                        self.set_status(Status::Waiting(match right {
-                            Ok(_) => "The device that approved this has an old key. Sign out and in again there first.".into(),
-                            Err(e) => format!("Can't finish signing in: {e}. Showing a new code…"),
-                        }));
-                        self.wait_run(Duration::from_secs(8));
+                        // The first says what to do on the other device, so it stays up long enough to be read from a sofa.
+                        let (say, wait) = match right {
+                            Ok(_) => ("The device that approved this has an old key. Sign out and in again there first.".into(), 30),
+                            Err(e) => (format!("Can't finish signing in: {e}. Showing a new code…"), 8),
+                        };
+                        self.set_status(Status::Waiting(say));
+                        self.wait_run(Duration::from_secs(wait));
                         return;
                     }
                     let previous = self.saved.lock().unwrap().clone();
