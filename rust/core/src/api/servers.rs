@@ -92,31 +92,30 @@ fn tailnet_candidates() -> Vec<String> {
         use std::os::windows::process::CommandExt;
         ts_cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW: no console flash from this GUI app
     }
-    if let Ok(out) = ts_cmd.output() {
-        if out.status.success() {
-            if let Ok(v) = serde_json::from_slice::<Value>(&out.stdout) {
-                let own: Vec<String> = v["Self"]["TailscaleIPs"]
-                    .as_array()
-                    .map(|a| {
+    // A Tailscale that hangs would keep the request's worker, and there are four.
+    if let Some(out) = super::gate::Stop::default().output(&mut ts_cmd, Duration::from_secs(3)) {
+        if let Ok(v) = serde_json::from_slice::<Value>(&out) {
+            let own: Vec<String> = v["Self"]["TailscaleIPs"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if let Some(peers) = v["Peer"].as_object() {
+                for peer in peers.values() {
+                    if peer["Online"].as_bool() != Some(true) {
+                        continue;
+                    }
+                    if let Some(ip) = peer["TailscaleIPs"].as_array().and_then(|a| {
                         a.iter()
                             .filter_map(serde_json::Value::as_str)
-                            .map(str::to_string)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                if let Some(peers) = v["Peer"].as_object() {
-                    for peer in peers.values() {
-                        if peer["Online"].as_bool() != Some(true) {
-                            continue;
-                        }
-                        if let Some(ip) = peer["TailscaleIPs"].as_array().and_then(|a| {
-                            a.iter()
-                                .filter_map(serde_json::Value::as_str)
-                                .find(|s| s.parse::<std::net::Ipv4Addr>().is_ok())
-                        }) {
-                            if !own.iter().any(|o| o == ip) && !ips.iter().any(|o| o == ip) {
-                                ips.push(ip.to_string());
-                            }
+                            .find(|s| s.parse::<std::net::Ipv4Addr>().is_ok())
+                    }) {
+                        if !own.iter().any(|o| o == ip) && !ips.iter().any(|o| o == ip) {
+                            ips.push(ip.to_string());
                         }
                     }
                 }

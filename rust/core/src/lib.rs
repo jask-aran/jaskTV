@@ -1085,6 +1085,12 @@ fn request_class(url: &str) -> usize {
 
 type Reply = Response<std::io::Cursor<Vec<u8>>>;
 
+/// Whether part of the request's body may still be on its way (tiny_http has read those of up to 1024 bytes).
+fn unread_body(request: &Request) -> bool {
+    request.body_length().is_some_and(|n| n > 1024)
+        || request.headers().iter().any(|h| h.field.equiv("Transfer-Encoding") || h.field.equiv("Expect"))
+}
+
 impl Core {
     fn handle(&self, mut request: Request) {
         let (raw_path, query) = match request.url().split_once('?') {
@@ -1134,6 +1140,22 @@ impl Core {
             return;
         }
         let in_app = self.link.in_app();
+        // A request with a body still to come keeps whoever answers it until it has all arrived, and anyone can say one is
+        // coming and send nothing. The small ones have been read already; without the secret there's no other kind.
+        if !authorised && unread_body(&request) {
+            std::thread::spawn(move || request.respond(Response::from_string("too large").with_status_code(413)));
+            return;
+        }
+        // A device let in by a code shown on this server may use it, but isn't the account's: with its token it could
+        // otherwise put itself on the account, or make a new recovery code and read it.
+        if matches!(path.trim_start_matches('/').split('/').next(), Some("account" | "admin"))
+            && presented.is_some_and(|p| self.link.paired_client_ok(p))
+        {
+            let _ = request.respond(
+                json_response(json!({ "error": "A device paired with a code can't change the server or its account." })).with_status_code(403),
+            );
+            return;
+        }
         let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
         let response = match (parts.as_slice(), authorised) {
             // The server's address is its dashboard (with the secret, or a browser that opened it from the tray or
@@ -1143,7 +1165,7 @@ impl Core {
                 query.get("note").map(String::as_str).unwrap_or(""),
                 &self.overview_page(),
             )),
-            ([""], _) if !in_app => html(self.setup_page()),
+            ([""], _) if !in_app => html(self.setup_page(false)),
             (["open"], _) if query.get("t").is_some_and(|t| self.tickets.take(t)) => {
                 Response::from_string("")
                     .with_status_code(303)
@@ -2249,7 +2271,7 @@ impl Core {
         };
         let mut out = String::new();
         if matches!(self.link.status(), Status::Pairing { .. }) {
-            let page = self.setup_page();
+            let page = self.setup_page(true);
             if let Some(i) = page.find("<h2>") {
                 out += &format!("<div class=card style=margin-top:14px>{}</div>", &page[i..]);
             }
@@ -2604,8 +2626,15 @@ impl Core {
     }
 
     /// The page at core's address: sign-in while it isn't signed in, then where it stands. Never shows the secret.
-    fn setup_page(&self) -> String {
+    /// What the server's address shows. Anyone on the network can open it, so without the secret ([known]) it gives no
+    /// sign-in code (whoever approved it would have the server, and its playlists, on their account) and no email.
+    fn setup_page(&self, known: bool) -> String {
+        const OPEN: &str = "<p>To set it up or open its dashboard: the jaskTV icon by the clock on that computer, or \
+            <code>jasktv-core dashboard</code> there.</p>";
         let body = match self.link.status() {
+            Status::Pairing { .. } if !known => format!("<h2>Not signed in</h2><p>This server isn't on a jaskTV account yet.</p>{OPEN}"),
+            Status::SignedIn { .. } if !known => format!("<h2>Signed in</h2><p>Devices on the same jaskTV account find this server on \
+                their own.</p>{OPEN}"),
             Status::Standalone => "<p>This server isn't connected to a jaskTV account (no <code>account_server</code> in its config). \
                 Devices can still use it by the address printed in its console.</p>".to_string(),
             Status::Waiting(message) => format!("<p>{}</p>", escape(&message)),

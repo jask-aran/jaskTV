@@ -68,7 +68,7 @@ fn auth(core: &Core) -> String {
 }
 
 #[derive(Clone, PartialEq, Eq)]
-struct Connection {
+pub(super) struct Connection {
     key: String,
     base: String,
     token: String,
@@ -530,6 +530,20 @@ impl Jellyfin {
             .flat_map(|d| d.positions.iter().map(|(k, v)| (k.clone(), v.clone())))
             .collect()
     }
+    /// The background round, every 30 seconds. Reading a library is the whole of it, 200 titles at a time, so that's done
+    /// when a server was added or changed or didn't answer, else every five minutes, and never while something plays.
+    pub(super) fn keep(&self, core: &Core, read: &mut Option<(Vec<Connection>, Instant)>) {
+        let now = connections(core);
+        let same = read.as_ref().is_some_and(|(before, _)| *before == now);
+        let recent = read.as_ref().is_some_and(|(_, at)| at.elapsed() < Duration::from_secs(300));
+        if same && (recent || crate::skips::playback_wanted()) {
+            return;
+        }
+        self.refresh(core);
+        let failed = self.catalog.read().unwrap().values().any(|c| c.error.is_some());
+        *read = (!failed).then(|| (now, Instant::now()));
+    }
+
     pub(super) fn refresh(&self, core: &Core) {
         let _refresh = self.refresh_lock.lock().unwrap();
         let connections = connections(core);
@@ -740,8 +754,9 @@ impl Jellyfin {
             &c.base,
             &format!("/Items/{item}/PlaybackInfo?UserId={}", c.user),
             Some(&c.token),
-        )
-        .unwrap_or(Value::Null);
+        );
+        let answered = reply.is_ok();
+        let reply = reply.unwrap_or(Value::Null);
         let source = reply["MediaSources"].as_array().and_then(|sources| {
             sources
                 .iter()
@@ -763,10 +778,10 @@ impl Jellyfin {
             }),
             at: Instant::now(),
         };
-        self.playback
-            .lock()
-            .unwrap()
-            .insert(full_id.to_string(), p.clone());
+        // Without an answer this is a guess: the next request asks again.
+        if answered {
+            self.playback.lock().unwrap().insert(full_id.to_string(), p.clone());
+        }
         p
     }
 

@@ -84,6 +84,8 @@ pub struct Api {
     // A candidate from a partial segment is useful during this play, but only a completed
     // classification may publish a model range to disk or the account.
     model_partial: Mutex<HashMap<(String, bool), [f64; 2]>>,
+    /// Episodes the idle pass couldn't open, and when.
+    idle_dead: Mutex<HashMap<String, Instant>>,
     rankings: Mutex<HashMap<&'static str, (Instant, Arc<Vec<(&'static str, Vec<i64>)>>)>>,
     series: Mutex<HashMap<String, (Instant, Arc<Value>)>>,
     series_refreshes: Arc<Mutex<HashMap<String, Instant>>>,
@@ -309,10 +311,11 @@ fn add_playlist(core: &Core, body: Option<&[u8]>) -> (u16, Value) {
         "M3U" => match agent(15).get(&url).call() {
             Ok(r) => {
                 use std::io::Read as _;
-                let mut head = String::new();
-                let mut limited = r.into_reader().take(64 * 1024);
-                let _ = limited.read_to_string(&mut head);
-                if !head.trim_start().to_lowercase().starts_with("#extm3u") {
+                // As bytes: the cut can fall inside a letter, and older lists aren't UTF-8.
+                let mut head = Vec::new();
+                let _ = r.into_reader().take(4096).read_to_end(&mut head);
+                let head = String::from_utf8_lossy(&head);
+                if !head.trim_start_matches(|c: char| c == '\u{feff}' || c.is_whitespace()).to_lowercase().starts_with("#extm3u") {
                     return err("that isn't an M3U playlist");
                 }
             }
@@ -976,6 +979,7 @@ impl Api {
             model_segs: Mutex::new(model_segs),
             model_partial: Mutex::new(HashMap::new()),
             rankings: Mutex::new(HashMap::new()),
+            idle_dead: Mutex::new(HashMap::new()),
             series: Mutex::new(HashMap::new()),
             series_refreshes: Arc::new(Mutex::new(HashMap::new())),
             probes: Mutex::new(HashMap::new()),
@@ -1002,9 +1006,12 @@ impl Api {
         }
         {
             let core = core.clone();
-            std::thread::spawn(move || loop {
-                core.api.jellyfin.refresh(&core);
-                std::thread::sleep(Duration::from_secs(30));
+            std::thread::spawn(move || {
+                let mut read = None;
+                loop {
+                    core.api.jellyfin.keep(&core, &mut read);
+                    std::thread::sleep(Duration::from_secs(30));
+                }
             });
         }
         if core.link.in_app() {
@@ -1857,12 +1864,20 @@ impl Api {
                 }
             })
         };
+        // One that wouldn't open is left alone for a while: the first gap is always taken first, so it held up every
+        // episode after it.
+        let dead: HashSet<String> = {
+            let mut dead = self.idle_dead.lock().unwrap();
+            dead.retain(|_, at| at.elapsed() < Duration::from_secs(6 * 3600));
+            dead.keys().cloned().collect()
+        };
         let needs = |e: &Value| {
-            needs_prints(e)
-                || e["mediaKey"].as_str().is_some_and(|k| {
-                    let (h, t) = self.model_needed(&core.link, k);
-                    h || t
-                })
+            !e["mediaKey"].as_str().is_some_and(|k| dead.contains(k))
+                && (needs_prints(e)
+                    || e["mediaKey"].as_str().is_some_and(|k| {
+                        let (h, t) = self.model_needed(&core.link, k);
+                        h || t
+                    }))
         };
         // Window around the latest meaningful position first (the episode being watched and its
         // neighbours — the next episode's detection depends on these), then the earliest gap.
@@ -2095,15 +2110,19 @@ impl Api {
         let Some(key) = ep["mediaKey"].as_str() else {
             return Some(false);
         };
+        let dead = || {
+            self.idle_dead.lock().unwrap().insert(key.to_string(), Instant::now());
+            Some(false)
+        };
         let Some((input, agent)) = self.source(core, ix, key) else {
-            return Some(false);
+            return dead();
         };
         let Some(probe) = self.probe(core, ix, key, Ask::Idle, None) else {
-            return if crate::skips::idle_rests() { None } else { Some(false) };
+            return if crate::skips::idle_rests() { None } else { dead() };
         };
         let duration = probe["duration"].as_f64().unwrap_or(0.0);
         if duration <= 0.0 {
-            return Some(false);
+            return dead();
         }
         let cache = self.dir.join("fingerprints-provider");
         let prints_now = crate::skips::read_prints(&cache, &print_id(key));
@@ -2723,18 +2742,9 @@ impl Api {
                 .as_str()
                 .and_then(|k| crate::skips::read_prints(&cache, &print_id(k)))
         };
-        let ref_frames =
-            |range: Option<[f64; 2]>, from: f64, prints: &[u32], max_frames: usize| -> Vec<u32> {
-                let Some(r) = range else { return Vec::new() };
-                let a = (((r[0] - from) / crate::skips::STEP).floor()).max(0.0) as usize;
-                let b = (((r[1] - from) / crate::skips::STEP).ceil()).max(0.0) as usize;
-                if a >= prints.len() {
-                    return Vec::new();
-                }
-                prints[a..b.min(prints.len()).min(a + max_frames)].to_vec()
-            };
         for j in i.saturating_sub(2)..(i + 3).min(episodes.len()) {
-            let Some(mine) = load(&episodes[j]) else {
+            // Without a length, the end of a match can't be told from the end of the episode.
+            let Some(mine) = load(&episodes[j]).filter(|p| p.duration > 0.0) else {
                 continue;
             };
             let (mut intros, mut credits, mut compared) = (Vec::new(), Vec::new(), 0usize);
@@ -2785,8 +2795,8 @@ impl Api {
             let Some(key) = episodes[j]["mediaKey"].as_str() else {
                 continue;
             };
-            let intro_refs = ref_frames(intro, 0.0, &mine.head, 1406);
-            let credits_refs = ref_frames(credits, mine.tail_from, &mine.tail, 1875);
+            let intro_refs = range_refs(intro, 0.0, &mine.head, 1406);
+            let credits_refs = range_refs(credits, mine.tail_from, &mine.tail, 1875);
             self.store_skips(
                 &core.link,
                 key,
@@ -3293,7 +3303,9 @@ impl Api {
     fn rankings(&self, core: &Core, shows: bool) -> Arc<Vec<(&'static str, Vec<i64>)>> {
         let kind = if shows { "shows" } else { "movies" };
         if let Some((at, r)) = self.rankings.lock().unwrap().get(kind) {
-            if at.elapsed() < Duration::from_secs(6 * 3600) && !r.is_empty() {
+            // One that came back without all its lists is asked for again soon.
+            let keep = if r.iter().all(|(_, ids)| !ids.is_empty()) { 6 * 3600 } else { 300 };
+            if at.elapsed() < Duration::from_secs(keep) && !r.is_empty() {
                 return r.clone();
             }
         }
@@ -4739,7 +4751,8 @@ fn quality_label(q: i32) -> Option<&'static str> {
 /// "Silo - S01E02 - Holston's Pick" → "Holston's Pick".
 fn episode_name(raw: &str) -> String {
     let t = raw.trim();
-    let up = t.to_uppercase();
+    // Only ASCII letters: the capitals of others can be longer, and a place in `up` is used in `t`.
+    let up = t.to_ascii_uppercase();
     let bytes = up.as_bytes();
     for i in 0..bytes.len().saturating_sub(3) {
         if bytes[i] == b'S' && bytes[i + 1].is_ascii_digit() {
@@ -6739,6 +6752,13 @@ mod playback_tests {
         assert_eq!(sources::saved_address("own:jf-1", format!("{core}/s/secret/api/direct?k=own%3Ajf-1"), core), direct("jf-1"));
         let provider = "http://tv.example/movie/u/p/1.mkv";
         assert_eq!(sources::saved_address("movie|a|1", provider.into(), core), provider);
+    }
+
+    #[test]
+    fn an_episode_name_survives_letters_whose_capitals_are_longer() {
+        assert_eq!(episode_name("Μαΐου - S01E02 - Τίτλος"), "Τίτλος");
+        assert_eq!(episode_name("Kırmızı s1e2 Bölüm"), "Bölüm");
+        assert_eq!(episode_name("Μαΐου ΰΰΰΰ S01E02"), "Μαΐου ΰΰΰΰ S01E02");
     }
 
     #[test]

@@ -408,8 +408,9 @@ impl Shared {
             ),
         ] {
             let Some(file) = file else { continue };
-            // The base: only when this core has nothing from it yet. The changes: when there's something newer.
-            if upto <= at || (file.ends_with("-base") && at > 0) {
+            // The base too, whenever it's newer than what's here: the changes start from it, so the time between what
+            // this core has and a new base is in nothing else.
+            if upto <= at {
                 continue;
             }
             let sealed = client
