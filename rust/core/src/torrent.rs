@@ -1,30 +1,12 @@
 //! Streams a torrent's file from TorrServer to a device. TorrServer has no sign-in and lets anyone who reaches it
 //! change its settings, so it listens on this machine only and core passes its streams on to those with the secret.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tiny_http::{Header, Request, Response, StatusCode};
 
-/// Streams going at once; more are turned away rather than using up this machine's threads.
-const MOST: usize = 16;
-static RUNNING: AtomicUsize = AtomicUsize::new(0);
-
-struct Running;
-impl Drop for Running {
-    fn drop(&mut self) {
-        RUNNING.fetch_sub(1, Ordering::SeqCst);
-    }
-}
-
-/// Answers `request` with what `url` (TorrServer's stream) sends, from its own thread: a film takes hours.
+/// Answers `request` with what `url` (TorrServer's stream) sends.
 pub fn relay(request: Request, url: String) {
-    let running = Running;
-    if RUNNING.fetch_add(1, Ordering::SeqCst) >= MOST {
-        let _ = request.respond(Response::empty(503));
-        return;
-    }
-    std::thread::spawn(move || {
-        let _running = running;
+    crate::library::on_its_own(request, move |request| {
         static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
         let agent = AGENT.get_or_init(|| {
             ureq::AgentBuilder::new()

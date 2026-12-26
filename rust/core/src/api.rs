@@ -3076,7 +3076,8 @@ impl Api {
 
     /// Sends a player straight to a media key's file (a redirect to where the provider keeps it, or this PC's
     /// /media URL), so a player that reads MKV and seeks by byte range (Media Foundation, mpv) plays it as it is.
-    pub fn direct(&self, core: &Core, request: tiny_http::Request, key: &str, resolve_only: bool) {
+    /// `prefix`: what core's own addresses start with for this asker (`crate::located`).
+    pub fn direct(&self, core: &Core, request: tiny_http::Request, key: &str, resolve_only: bool, prefix: &str) {
         let by = request.remote_addr().map(|a| a.ip());
         // What core itself runs on this login ends here, before the player is told where to go.
         let free = login_of(core, key).is_none_or(|login| GATE.play(&login, key, by));
@@ -3143,7 +3144,7 @@ impl Api {
                     }
                 })
         };
-        let reply = match to.as_deref().and_then(location) {
+        let reply = match to.and_then(|to| location(&crate::located(prefix, &to))) {
             Some(to) => tiny_http::Response::from_string("")
                 .with_status_code(302)
                 .with_header(to)

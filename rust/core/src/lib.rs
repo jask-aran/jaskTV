@@ -1460,7 +1460,13 @@ impl Core {
                     request,
                     query.get("k").map(String::as_str).unwrap_or(""),
                     query.get("resolve").map(String::as_str) == Some("1"),
+                    &prefix,
                 );
+                return;
+            }
+            // Answered from its own thread: it may wait for the playlist's one stream.
+            (["api", "probe"], true) => {
+                self.api.probe_reply(request, &query);
                 return;
             }
             // A tap segment's 32 kHz PCM (gzipped s16le): too large for the generic API body's limit.
