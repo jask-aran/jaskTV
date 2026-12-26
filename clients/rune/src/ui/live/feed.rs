@@ -65,13 +65,14 @@ struct Listing { id: String, title: String, sport: Option<String>, start: Option
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct Fixture {
-    league: String, sides: Vec<Side>, stage: Option<String>, close: bool, meeting: Option<String>, session: Option<String>, first_day: Option<i64>, days: i64,
+    league: String, sides: Vec<Team>, stage: Option<String>, close: bool, meeting: Option<String>, session: Option<String>, first_day: Option<i64>, days: i64,
     leaders: Vec<[String; 3]>,
 }
 
-#[derive(Default, Deserialize)]
+/// A side as core writes it, in a game, a list of teams or a table.
+#[derive(Clone, Default, Deserialize)]
 #[serde(default)]
-pub(crate) struct Side { id: Option<String>, names: Vec<String>, short: Option<String>, logo: Option<String>, colour: Option<String>, score: Option<String>, periods: Vec<String> }
+pub(crate) struct Team { id: Option<String>, names: Vec<String>, short: Option<String>, logo: Option<String>, colour: Option<String>, score: Option<String>, periods: Vec<String> }
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
@@ -83,7 +84,7 @@ fn logo_path(url: Option<String>) -> Option<String> {
     Some(match url.strip_prefix("https://a.espncdn.com/").filter(|p| p.starts_with("i/")) { Some(p) => format!("/img/{}", p.replace("/500/", "/500-dark/")), None => url })
 }
 
-impl Side {
+impl Team {
     pub(crate) fn club(self) -> Club {
         let name = self.names.first().cloned().unwrap_or_default();
         Club { id: self.id.unwrap_or_default(), short: self.short.unwrap_or_else(|| name.clone()), name, logo: logo_path(self.logo), colour: self.colour.filter(|c| c != "000000"), score: self.score, lines: self.periods }
@@ -102,7 +103,7 @@ impl Listing {
         let start = self.start.unwrap_or_else(|| now + (1439 - local(now)) * MIN);
         let base = Event { id: self.id, sport: sport.key.clone(), start, untimed, live: self.on, done: self.finished, ways, days: 1, ..Default::default() };
         let Some(f) = self.event else { return Event { title: self.title, league: sport.label.clone(), ..base } };
-        let sides: Vec<Club> = f.sides.into_iter().map(Side::club).collect();
+        let sides: Vec<Club> = f.sides.into_iter().map(Team::club).collect();
         let title = match sides.as_slice() {
             [a, b] => format!("{} {} {}", a.short, if sport.away_first { "at" } else { "v" }, b.short),
             _ => f.session.as_ref().and_then(|s| self.title.strip_suffix(&format!(" · {s}"))).unwrap_or(&self.title).to_string(),
@@ -154,7 +155,7 @@ pub(crate) struct TvFeed { pub loading: bool, pub art: HashMap<String, (Option<A
 
 #[derive(Clone, Default, Deserialize)]
 #[serde(default)]
-pub(crate) struct Table { pub name: String, pub columns: Vec<String>, rows: Vec<(Side, Vec<String>)>, #[serde(skip)] pub teams: Vec<(Club, Vec<String>)> }
+pub(crate) struct Table { pub name: String, pub columns: Vec<String>, rows: Vec<(Team, Vec<String>)>, #[serde(skip)] pub teams: Vec<(Club, Vec<String>)> }
 
 impl Table {
     pub(crate) fn read(mut self) -> Self { self.teams = std::mem::take(&mut self.rows).into_iter().map(|(s, v)| (s.club(), v)).collect(); self }

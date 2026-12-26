@@ -642,8 +642,8 @@ impl State {
         if self.live.teams.contains_key(sport) { return; }
         self.live.teams.insert(sport.to_string(), None);
         let key = sport.to_string();
-        net::get(&self.handle, &format!("/api/live/teams?sport={sport}"), move |s, r: Result<Vec<Side>, String>, tx| {
-            match r { Ok(t) => { s.live.teams.insert(key, Some(t.into_iter().map(Side::club).collect())); } Err(_) => { s.live.teams.remove(&key); } }
+        net::get(&self.handle, &format!("/api/live/teams?sport={sport}"), move |s, r: Result<Vec<Team>, String>, tx| {
+            match r { Ok(t) => { s.live.teams.insert(key, Some(t.into_iter().map(Team::club).collect())); } Err(_) => { s.live.teams.remove(&key); } }
             tx.instant();
         });
     }
