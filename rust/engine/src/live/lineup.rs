@@ -186,21 +186,55 @@ fn places(code: &str) -> (&'static [&'static str], &'static [&'static str]) {
 
 /// "9NOW 9GEM QLD" → "9gem": a name without the broadcaster's app before it and the region after it.
 fn without_place(name: &str, code: &str) -> Option<String> {
+    split_place(name, code).map(|s| s.0)
+}
+
+/// [`without_place`], and the region that came off.
+fn split_place(name: &str, code: &str) -> Option<(String, String)> {
     let regions = places(code).0;
     let words = names::words(name);
     let all: Vec<&str> = words.split_whitespace().collect();
-    let mut left = &all[..];
-    if code == "AU" && left.len() > 1 && matches!(left[0], "9now" | "7now" | "7plus" | "10play") {
-        left = &left[1..];
-    }
-    while left.len() > 1 && regions.contains(&left[left.len() - 1]) {
-        let island = left[left.len() - 1].starts_with("island");
-        left = &left[..left.len() - 1];
-        if island && left.len() > 1 && left[left.len() - 1] == "channel" {
-            left = &left[..left.len() - 1];
+    let app = code == "AU" && all.len() > 1 && matches!(all[0], "9now" | "7now" | "7plus" | "10play");
+    let (start, mut end) = (usize::from(app), all.len());
+    while end > start + 1 && regions.contains(&all[end - 1]) {
+        end -= 1;
+        // "Channel Islands" is a place, "Discovery Channel" isn't.
+        if all[end].starts_with("island") && end > start + 1 && all[end - 1] == "channel" {
+            end -= 1;
         }
     }
-    (left.len() < all.len()).then(|| names::key(&left.join(" ")))
+    (app || end < all.len()).then(|| (names::key(&all[start..end].join(" ")), all[end..].join(" ")))
+}
+
+/// Which channel of the line-up a name is and whose version of it, in words two lists would agree on: "9NOW CHANNEL 9
+/// (QLD)" and a guide's "9 Brisbane" are both Channel 9 in Brisbane. A name without a place is the capital's.
+pub fn version(name: &str, code: &str) -> Option<(&'static str, String)> {
+    // Only where channels have regional versions: elsewhere their names already say it all.
+    let country = COUNTRIES.iter().find(|c| c.code == code && !places(code).0.is_empty())?;
+    let name = names::clean(name);
+    if timeshift().is_match(&name) {
+        return None;
+    }
+    let entry = |key: &str| {
+        let is = |n: &&&str| n.split('|').any(|n| names::key(n) == key);
+        country.names.iter().find(is).and_then(|n| n.split('|').next())
+    };
+    let home = places(code).1.first().copied().unwrap_or("");
+    if let Some(e) = entry(&names::key(&name)) {
+        return Some((e, home.to_string()));
+    }
+    let (key, place) = split_place(&name, code)?;
+    let place = match (code, place.as_str()) {
+        (_, "") | ("AU", "nsw" | "national" | "newcastle" | "lismore" | "act" | "canberra" | "regional") => home,
+        ("AU", "vic") => "melbourne",
+        ("AU", "qld" | "gold coast") => "brisbane",
+        ("AU", "sa") => "adelaide",
+        ("AU", "wa") => "perth",
+        ("AU", "tas") => "hobart",
+        ("AU", "nt") => "darwin",
+        (_, p) => p,
+    };
+    Some((entry(&key)?, place.to_string()))
 }
 
 /// Which version of a channel stands for it, best first: its own plain name, then the capital's.
@@ -295,6 +329,17 @@ mod tests {
         assert!(entry(&all, "ITV1", "GB").is_empty(), "an hour behind isn't ITV1");
         let gem = entry(&all, "9Gem", "AU");
         assert_eq!((gem.len(), names::key(&gem[0])), (2, "9now9gemnsw".into()), "{gem:?}");
+    }
+
+    #[test]
+    fn two_lists_agree_on_a_citys_version() {
+        let same = [("AU: 9NOW CHANNEL 9 (QLD) ᴿᴬᵂ", "9 Brisbane"), ("AU: 9NOW 9GO! (NSW)", "9Go! Sydney"), ("AU: CHANNEL7 SYDNEY HD", "7 Sydney"), ("AU: 7MATE MELBOURNE", "7mate Melbourne"), ("AU: ABC KIDS NATIONAL", "ABC Kids Sydney")];
+        for (stream, guide) in same {
+            assert!(version(stream, "AU").is_some(), "{stream}");
+            assert_eq!(version(stream, "AU"), version(guide, "AU"), "{stream} and {guide}");
+        }
+        assert_ne!(version("AU: 9NOW CHANNEL 9 (QLD)", "AU"), version("9 Sydney", "AU"));
+        assert_eq!(version("AU: BONDI VET HD", "AU"), None);
     }
 
     #[test]

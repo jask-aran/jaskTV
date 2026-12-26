@@ -15,6 +15,7 @@ use crate::link::Link;
 use crate::matcher::Matcher;
 use crate::provider::Provider;
 use jasktv_engine::crypto;
+use jasktv_engine::live::lineup;
 use quick_xml::events::{BytesEnd, BytesStart, BytesText, Event};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -320,6 +321,14 @@ impl Guides {
                     }
                 }
             }
+            // Broadcasters name a city's version each their own way: both sides by the country's line-up. No guess
+            // here either: a stream takes only its own city's.
+            let mut by_version: HashMap<(&str, String), String> = HashMap::new();
+            for (id, names) in &channels {
+                for v in names.iter().filter_map(|n| lineup::version(n, region)) {
+                    by_version.entry(v).or_insert_with(|| id.clone());
+                }
+            }
             // A station's main channel (-DT, -TV) before its subchannels (-DT2).
             for ids in by_call.values_mut() {
                 ids.sort_by_key(|i| (!(i.contains("-DT.") || i.contains("-TV.")), i.len()));
@@ -337,7 +346,8 @@ impl Guides {
                             .get(&key(&s.name))
                             .filter(|ids| ids.len() == 1)
                             .and_then(|ids| ids.iter().next().cloned())
-                    });
+                    })
+                    .or_else(|| by_version.get(&lineup::version(&s.name, region)?).cloned());
                 if let Some(id) = hit {
                     matched.entry(id).or_default().push(s.name.clone());
                 }

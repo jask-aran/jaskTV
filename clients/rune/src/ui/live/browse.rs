@@ -96,7 +96,7 @@ fn region_chips(s: &State, first: usize) -> Vec<El> {
     let mut list: Vec<El> = all.iter().enumerate().filter(|(i, r)| *i < most || r.code == now).map(|(_, r)| {
         let k = r.code.clone();
         // Core names every group; the page's own short names ("UK") where it has one.
-        let name = match country(&r.code) { short if short != r.code => short, _ => &r.name };
+        let name = match country(&r.code) { short if short != r.code || r.code == "US" => short, _ => &r.name };
         pick(format!("region-{}", r.code), name, r.code == now).stop().on_press(move |s: &mut State, tx: &mut Tx| s.choose_region(k.clone(), tx))
     }).collect();
     if all.len() > most { list.push(pick("region-more".into(), "More countries", false).stop().on_press(|s: &mut State, tx: &mut Tx| { s.live.more.insert("regions".into()); tx.instant(); })); }
@@ -130,7 +130,8 @@ pub(super) fn channels_page(s: &State, w: f32) -> El {
         pick(format!("kind-{}", k.unwrap_or("all")), k.unwrap_or("Everything"), g.channel_kind == k).stop().on_press(move |s: &mut State, tx: &mut Tx| { s.live.channel_kind = k; s.live.detail = None; s.show_first(); tx.instant(); })
     }).collect::<Vec<_>>();
     let mut page = scroll_page(p, if p.tv() { 10.0 } else { 16.0 });
-    page = if p.phone() || p.fit == Fit::Medium { page.child(row().child(switch(s, p))).child(chips(p, "channel-regions", region_chips(s, 3))).child(chips(p, "channel-kinds", kinds())) }
+    // On a TV too the kinds have a line of their own: beside the countries both wrapped.
+    page = if !p.wide() { page.child(row().child(switch(s, p))).child(chips(p, "channel-regions", region_chips(s, 3))).child(chips(p, "channel-kinds", kinds())) }
         else { page.child(row().w(p.width).gap(24.0).items_center().child(switch(s, p)).child(chips(p, "channel-regions", region_chips(s, 3)).grow(1.0)).child(row().gap(10.0).children(kinds()))) };
     if let Some(words) = waiting(g) { return page.child(blank(p, words)); }
     let main = p.main();
@@ -253,7 +254,7 @@ pub(super) fn picker_page(s: &State, w: f32) -> El {
     let kinds: Vec<El> = KINDS.iter().filter(|(k, _)| *k == kind || !g.browse.of(k).is_empty()).map(|(k, _)| {
         pick(format!("pick-kind-{k}"), k, *k == kind).stop().on_press(move |s: &mut State, tx: &mut Tx| { s.live.channel_kind = Some(k); tx.instant(); })
     }).collect();
-    page = if p.phone() || p.fit == Fit::Medium { page.child(chips(p, "pick-regions", region_chips(s, 3))).child(chips(p, "pick-kinds", kinds)) } else { page.child(row().w(p.width).gap(28.0).child(row().gap(8.0).children(region_chips(s, 3))).child(chips(p, "pick-kinds", kinds).grow(1.0))) };
+    page = if !p.wide() { page.child(chips(p, "pick-regions", region_chips(s, 3))).child(chips(p, "pick-kinds", kinds)) } else { page.child(row().w(p.width).gap(28.0).child(row().gap(8.0).children(region_chips(s, 3))).child(chips(p, "pick-kinds", kinds).grow(1.0))) };
     // Beside the grid on a wide page; above it, shorter, elsewhere.
     let side = if p.wide() { (p.width * 0.27).clamp(290.0, 360.0) } else { p.width };
     let main = if p.wide() { p.width - side - 28.0 } else { p.width };
