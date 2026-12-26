@@ -35,8 +35,11 @@ impl Page {
     pub fn tv(self) -> bool { self.tv }
     pub fn phone(self) -> bool { self.fit == Fit::Phone }
     pub fn wide(self) -> bool { self.fit == Fit::Wide }
+    /// Lists have a panel beside them for the one chosen. Not on a TV: a remote would have to cross to it, so there OK opens
+    /// a page of its own.
+    pub fn beside(self) -> bool { self.wide() && !self.tv }
     /// The width beside the panel, where there is one.
-    pub fn main(self) -> f32 { if self.wide() { self.width - self.panel - 28.0 } else { self.width } }
+    pub fn main(self) -> f32 { if self.beside() { self.width - self.panel - 28.0 } else { self.width } }
     /// How many tiles at least `least` wide fit across `w`, and their width.
     pub fn columns(self, w: f32, least: f32, gap: f32) -> (usize, f32) {
         let n = ((w + gap) / (least + gap)).floor().max(1.0);

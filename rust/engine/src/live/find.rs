@@ -333,7 +333,13 @@ impl<'a> Finder<'a> {
                 };
                 // "BBL" on a channel, as the game starts: the league says which game by when it's on.
                 let league = || of_sport && !a.matchup && (a.start - event.start).abs() <= 60 * MINUTE && wanted.is_league(&a.words);
-                if wanted.in_title(&a.words, of_sport) || league() || (meeting && of_sport && (!tournament || (a.start <= self.now && self.now < a.end))) || network() {
+                if !wanted.in_title(&a.words, of_sport) && league() {
+                    // It may be, less surely than one that names the game.
+                    taken.insert(i);
+                    add(&mut ways, channel_way(a.channel, Evidence::Broadcaster, when));
+                    continue;
+                }
+                if wanted.in_title(&a.words, of_sport) || (meeting && of_sport && (!tournament || (a.start <= self.now && self.now < a.end))) || network() {
                     taken.insert(i);
                     add(&mut ways, channel_way(a.channel, Evidence::Guide, when));
                 }
@@ -968,6 +974,7 @@ mod tests {
         let mut copies: Vec<_> = all[0].ways.iter().map(|w| w.copies.join(",")).collect();
         copies.sort();
         assert_eq!(copies, ["clubs", "league"], "{all:#?}");
+        assert_eq!(all[0].ways[0].copies, ["clubs"], "the one that names the game first");
         // A country is only ever its whole name.
         (e.sides[0].names, e.sides[0].place) = (vec!["South Africa".into()], Some("South Africa".into()));
         assert!(!Wanted::new(&e).in_title(&title_words("LIVE: BBL - Africa v Heat"), true));

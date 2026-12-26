@@ -159,14 +159,13 @@ fn wide_page(s: &State, p: Page) -> El {
         board = board.child(col().w_full().gap(8.0).child(now).children(list.iter().take(most).map(|&card| channel_row(s, p, card, from, scale, focus.filter(|_| !p.tv()).map(|(c, x)| (c, x.0))))));
     }
     page = page.child(board);
-    // A TV has no panel beside these.
-    let room = if p.tv() { p.width } else { p.main() };
+    let room = p.main();
     let mut left = col().w(room).gap(12.0);
     if matches!(g.kind, 0..=2) { left = left.children(last_night(s, p, room)); }
     if matches!(g.kind, 0 | 2 | 5) { left = left.children(always_on(s, p, room)); }
     if g.kind == 0 { left = left.children(news(s, p, room)); }
     let mut body = row().w(p.width).items_start().gap(28.0).pt(8.0).child(left);
-    if let Some((card, x)) = focus.filter(|_| p.wide() && !p.tv()) { body = body.child(programme(s, p, card, x, &shown)); }
+    if let Some((card, x)) = focus.filter(|_| p.beside()) { body = body.child(programme(s, p, card, x, &shown)); }
     page.child(body)
 }
 
@@ -202,12 +201,14 @@ fn channel_row(s: &State, p: Page, card: usize, from: i64, scale: f32, focus: Op
         tile = tile.fill(c(if live { 0x2C2C2C } else { 0x181818 })).hover_fill(c(if live { 0x363636 } else { 0x222222 })).press_fill(c(if live { 0x404040 } else { 0x2C2C2C }));
         if stop <= g.now { tile = tile.opacity(0.6); }
         if let Some(src) = backdrop(&about).filter(|_| w > 250.0) { tile = tile.child(art(s, Some(&src), "w300", el().w(108.0).h(H))); }
-        if w > 70.0 { tile = tile.child(col().grow(1.0).shrink().px(14.0).justify_center().h_full().gap(4.0).child(label(title.clone(), 15.0, 600.0, c(INK)).truncate()).child(label(sub, 13.0, 400.0, c(DIM)).truncate())); }
+        if w > 70.0 { tile = tile.child(col().grow(1.0).shrink().px(14.0).justify_center().h_full().gap(4.0).child(lit_ink(label(title.clone(), 15.0, 600.0, c(INK)).truncate())).child(lit_ink(label(sub, 13.0, 400.0, c(DIM)).truncate()))); }
         if on { tile = tile.border(2.0, c(PAPER)); }
         // On a TV the panel is further down than the screen shows: a press plays it, or sets its reminder.
-        let (wide, key) = (p.wide() && !p.tv(), cd.key.clone());
+        let (wide, key) = (p.beside(), cd.key.clone());
         if stop > g.now {
             stops.push((me, (a + b) / 2.0));
+            // The row clips a ring to its own edges, so the whole tile is white under the remote.
+            tile = lit(tile, false);
             tile = tile.stop().on_press(move |s: &mut State, tx: &mut Tx| {
                 // A press chooses it for the panel; where there's no panel, it plays what's on.
                 if wide { s.live.programme = Some((key.clone(), start)); tx.instant(); }

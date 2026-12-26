@@ -69,7 +69,7 @@ fn open_in_week(s: &mut State, id: &str, p: Page, tx: &mut Tx) {
 
 fn choose(s: &mut State, id: &str, p: Page, tx: &mut Tx) {
     s.live.chosen = Some(id.to_string());
-    if p.wide() { tx.instant(); } else { s.live_view(View::Game(id.to_string()), tx); }
+    if p.beside() { tx.instant(); } else { s.live_view(View::Game(id.to_string()), tx); }
 }
 
 pub(super) fn page(s: &State, w: f32, h: f32) -> El {
@@ -80,6 +80,7 @@ pub(super) fn page(s: &State, w: f32, h: f32) -> El {
     if let Some(words) = waiting(g) { return page.child(blank(p, words)); }
     let only = g.only.as_deref();
     let weekend = only.filter(|k| g.is_meeting(k)).map(|k| g.weekend(k)).unwrap_or_default();
+    remote_top(s, g.span == Span::Week && weekend.is_empty());
     if g.span == Span::Month { return page.children((!spans_up(g, p)).then(|| spans(s, p))).child(super::month::month_page(s, p)); }
     if !weekend.is_empty() { return page.children((!spans_up(g, p)).then(|| spans(s, p))).child(weekend_page(s, p, &weekend)); }
     if p.phone() { return phone_page(s, p, h); }
@@ -89,7 +90,7 @@ pub(super) fn page(s: &State, w: f32, h: f32) -> El {
     if !up { bar = bar.child(el().grow(1.0)).child(key_to_dots()); }
     if !up || g.span == Span::Day { page = page.child(bar); }
     let mut week = col().w(p.width);
-    if g.span == Span::Week { remote_top(s); week = week.children(now_strip(s, p)).child(week_grid(s, p)); }
+    if g.span == Span::Week { week = week.children(now_strip(s, p)).child(week_grid(s, p)); }
     if let Some(later) = after_that(s, p) { week = week.child(later); }
     page = page.child(week);
     // The week says it all; a day has its list, and a panel beside it.
@@ -101,10 +102,13 @@ pub(super) fn page(s: &State, w: f32, h: f32) -> El {
     if list.is_empty() { rows = rows.child(label(quiet(g, day), 15.0, 400.0, c(DIM)).wrap().pt(6.0)); }
     let focus = g.focus(&list);
     let most = if g.more.contains("today") { usize::MAX } else { 14 };
-    for e in list.iter().take(most) { rows = rows.child(game_row(s, e, p, p.wide() && focus.is_some_and(|f| f.id == e.id))); }
+    remote_row(s, "live-days".into(), (g.today()..g.today() + 7).map(|d| format!("day-{d}")).collect(), Some(format!("day-{day}")), None);
+    for e in list.iter().take(most) { remote_row(s, format!("game-{}", e.id), vec![format!("game-{}", e.id)], None, None); }
+    if list.len() > most { remote_row(s, "more-today".into(), vec!["more-today".into()], None, None); }
+    for e in list.iter().take(most) { rows = rows.child(game_row(s, e, p, p.beside() && focus.is_some_and(|f| f.id == e.id))); }
     if list.len() > most { rows = rows.child(more_button("today", list.len() - most)); }
     let mut body = row().w(p.width).items_start().gap(28.0).child(rows);
-    if let Some(e) = focus.filter(|_| p.wide()) { body = body.child(game_panel(s, p, e)); }
+    if let Some(e) = focus.filter(|_| p.beside()) { body = body.child(game_panel(s, p, e)); }
     page.child(body)
 }
 
@@ -137,13 +141,14 @@ pub(super) fn remote_line(s: &State, line: String, stops: Vec<(String, f32)>, fi
     s.nav_rows.borrow_mut().push(crate::nav_grid::Row { line, stops, at, first, ..Default::default() });
 }
 
-/// The rows over the week: the tabs, the sports, and what's on now.
-fn remote_top(s: &State) {
+/// The rows over the games: the tabs, the sports, and over a week what's on now.
+fn remote_top(s: &State, on_now: bool) {
     let g = &s.live;
     let tabs = (0..3).map(|i| format!("live-tab-{i}")).chain(["Week", "Day", "Month"].map(|n| format!("sport-span-{n}"))).chain(["sport-choose".to_string()]).collect();
     remote_row(s, "live-tabs".into(), tabs, None, None);
     let sports = ["sport-all".to_string()].into_iter().chain(g.sport.followed.iter().filter(|k| g.sport_info(k).is_some()).map(|k| format!("sport-{k}"))).collect();
     remote_row(s, "live-sports".into(), sports, g.only.as_ref().map(|k| format!("sport-{k}")), Some("live-tab-0"));
+    if !on_now { return; }
     let now = g.on(g.today(), g.only.as_deref()).into_iter().filter(|e| e.live).flat_map(|e| [Some(format!("now-{}", e.id)), e.best().map(|_| format!("now-play-{}", e.id))]).flatten().collect();
     remote_row(s, "live-now".into(), now, None, Some("live-tab-0"));
 }
@@ -386,7 +391,8 @@ fn score_card(s: &State, e: Ev, w: f32, full: bool) -> El {
             let mut mid = col().center().gap(4.0).shrink();
             match e.score().filter(|_| e.live || e.done) {
                 Some(x) => {
-                    let size = match x.chars().count() { 0..=7 => 32.0, 8..=10 => 24.0, _ => 18.0 };
+                    // Between two badges, in a narrow card there is little room for "169/7–72/3".
+                    let size = match (x.chars().count(), w < 260.0) { (0..=7, false) => 32.0, (0..=7, true) => 26.0, (8..=10, false) => 24.0, (_, false) => 18.0, _ => 15.0 };
                     mid = mid.child(label(x, size, 800.0, Color::WHITE)).children(e.detail_long.clone().or(e.detail.clone()).map(|d| label(d, 12.5, 600.0, white(0.9)).wrap().max_lines(2).align(Align::Center).max_w(inside - 150.0)));
                 }
                 None => mid = mid.child(label(when(e, e.live).0, 20.0, 700.0, Color::WHITE)),
@@ -1354,6 +1360,7 @@ impl State {
         // Its panel goes, and a remote inside it: back on the game it was opened from.
         let Some(from) = open.map(|e| format!("{}-{}", if e.days > 1 { "span" } else { "cell" }, e.meeting.as_deref().filter(|_| e.days > 1).unwrap_or(&e.id))) else { return false };
         self.live.chosen = None;
+        if on_tv() { tx.scroll_into_view(from.clone()); }
         land(tx, from);
         tx.instant();
         true
@@ -1430,9 +1437,10 @@ fn weekend_page(s: &State, p: Page, all: &[Ev]) -> El {
     let next = list.iter().find(|e| !e.live && !e.done).map(|e| e.id.clone());
     let mut rows = col().w(p.main()).gap(10.0).child(hero);
     for e in &list {
-        let on = p.wide() && focus.is_some_and(|f| f.id == e.id);
+        let on = p.beside() && focus.is_some_and(|f| f.id == e.id);
         let (tag, ink) = if e.done { ("Done", DIM) } else if e.live { ("Live", RED_TEXT) } else if next.as_deref() == Some(&e.id) { ("Next", INK) } else { ("", DIM) };
         let day = day_of(e.start);
+        remote_row(s, format!("session-{}", e.id), vec![format!("session-{}", e.id)], None, None);
         let mut r = ring(row().key(format!("session-{}", e.id)).w_full().h(if p.phone() { 66.0 } else { 74.0 }).px(20.0).radius(14.0).items_center().cursor(Cursor::Pointer), on)
             .child(label(tag, 14.0, 600.0, c(ink)).w(if p.phone() { 52.0 } else { 70.0 }))
             .child(col().grow(1.0).shrink().gap(3.0).child(label(e.session.clone().unwrap_or_else(|| "Race".into()), 17.0, 600.0, c(INK)).truncate()).child(label(format!("{} {}", &weekday(day)[..3], at_time(e)), 13.0, 400.0, c(DIM))));
@@ -1453,6 +1461,10 @@ fn weekend_page(s: &State, p: Page, all: &[Ev]) -> El {
         });
         rows = rows.child(subheading("Driver cameras")).child(row().gap(8.0).flex_wrap().children(on));
     }
+    if let Some(x) = extras.filter(|_| p.tv()) {
+        remote_row(s, "drivers".into(), x.drivers.iter().map(|(name, _)| format!("driver-{name}")).collect(), None, None);
+        for n in 0..x.feeds.len() { remote_row(s, format!("feed-{n}"), vec![format!("feed-{n}")], None, None); }
+    }
     let track = |mut b: El| {
         if let Some(x) = extras.filter(|x| !x.feeds.is_empty()) {
             b = b.child(subheading("More from the track"));
@@ -1463,7 +1475,7 @@ fn weekend_page(s: &State, p: Page, all: &[Ev]) -> El {
         }
         b
     };
-    if !p.wide() { return track(rows); }
+    if !p.beside() { return track(rows); }
     let mut side = panel(p);
     if let Some(e) = focus {
         side = side.child(label(e.session.clone().unwrap_or_default(), 22.0, 700.0, c(INK)));
@@ -1513,11 +1525,13 @@ pub(super) fn choose_page(s: &State, w: f32) -> El {
     let mut page = scroll_page(p, 16.0).child(row().w(p.width).items_center().child(label("Your sports", title, 700.0, c(INK)).grow(1.0)).child(done));
     let (cols, tile) = match p.fit { Fit::Phone => p.columns(p.width, 104.0, 10.0), _ => p.columns(p.width, 170.0, 12.0) };
     let (gap, h) = if p.phone() { (10.0, 92.0) } else { (12.0, 112.0) };
+    remote_row(s, "choose-done".into(), vec!["choose-done".into()], None, None);
     let mut tiles = col().w(p.width).gap(gap);
     let mut groups: Vec<(&str, Vec<&SportInfo>)> = Vec::new();
     for i in &g.sport.sports { match groups.iter_mut().find(|x| x.0 == i.group) { Some(x) => x.1.push(i), None => groups.push((&i.group, vec![i])) } }
     for (group, chunk, first) in groups.iter().flat_map(|(name, all)| all.chunks(cols).enumerate().map(move |(n, x)| (*name, x, n == 0))) {
         if first && !group.is_empty() { tiles = tiles.child(heading(group, None).pt(10.0)); }
+        remote_line(s, format!("sports-{group}-{}", chunk[0].key), chunk.iter().enumerate().map(|(n, i)| (format!("pick-sport-{}", i.key), (n as f32 + 0.5) * (tile + gap))).collect(), None);
         let at = |i: Option<&SportInfo>| format!("pick-sport-{}", i.map_or("", |i| i.key.as_str()));
         tiles = tiles.child(ends(row().gap(gap), at(chunk.first().copied()), at(chunk.last().copied())).children(chunk.iter().map(|i| {
             let on = d.sports.contains(&i.key);
@@ -1540,6 +1554,7 @@ pub(super) fn choose_page(s: &State, w: f32) -> El {
         let h = 62.0;
         let mut tiles = col().w(p.width).gap(10.0);
         for chunk in teams.chunks(cols) {
+            remote_line(s, format!("teams-{}", chunk[0].id), chunk.iter().enumerate().map(|(n, t)| (format!("pick-team-{}", t.id), (n as f32 + 0.5) * (tile + 10.0))).collect(), None);
             let at = |t: Option<&Club>| format!("pick-team-{}", t.map_or("", |t| t.id.as_str()));
             tiles = tiles.child(ends(row().gap(10.0), at(chunk.first()), at(chunk.last())).children(chunk.iter().map(|t| {
                 let id = t.id.clone();
@@ -1556,6 +1571,8 @@ pub(super) fn choose_page(s: &State, w: f32) -> El {
     let others: Vec<String> = g.sport.countries.iter().filter(|r| r.len() == 2 && !codes.contains(r)).cloned().collect();
     let all = g.more.contains("countries");
     if all { codes.extend(others.iter().cloned()); }
+    let stops = codes.iter().map(|r| format!("pick-region-{r}")).chain((!all && !others.is_empty()).then(|| "more-countries".to_string())).collect();
+    remote_row(s, "countries".into(), stops, None, None);
     let mut list: Vec<El> = codes.into_iter().map(|r| {
         let on = d.regions.contains(&r);
         let k = r.clone();

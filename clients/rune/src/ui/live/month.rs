@@ -1,6 +1,6 @@
 //! The Sport tab's Month: a calendar of the followed sports, each day with its games, a day opened under its week. The
 //! week ahead comes from the main answer, which knows the ways to watch; the rest of the month is only the schedule.
-use super::sport::game_tile;
+use super::sport::{game_tile, remote_line, remote_row};
 use super::*;
 
 /// Months ahead the schedule is worth showing for.
@@ -39,7 +39,10 @@ pub(super) fn month_page(s: &State, p: Page) -> El {
     let start = first - (first + 3).rem_euclid(7);
     let open = g.month_day.filter(|d| (first..next).contains(d));
     let mut week = start;
+    remote_row(s, "month-turn".into(), vec!["month-back".into(), "month-on".into()], Some("month-on".into()), None);
     while week < next {
+        let days = (week..week + 7).enumerate().filter(|(_, d)| (first..next).contains(d)).map(|(n, d)| (format!("month-{d}"), (n as f32 + 0.5) * day_w)).collect();
+        remote_line(s, format!("month-week-{week}"), days, (week..week + 7).contains(&today).then(|| format!("month-{today}")));
         grid = grid.child(el().w_full().h(1.0).fill(white(0.12)))
             .child(row().w_full().items_stretch().children((week..week + 7).map(|d| if (first..next).contains(&d) { cell(s, p, first, d, day_w, open == Some(d)) } else { el().w(day_w) })));
         if let Some(d) = open.filter(|d| !p.phone() && (week..week + 7).contains(d)) { grid = grid.child(day_panel(s, p, first, d)); }
@@ -116,8 +119,12 @@ fn day_panel(s: &State, p: Page, first: i64, day: i64) -> El {
         let more = format!("month-{key}");
         let most = if g.more.contains(&more) { games.len() } else { across * 3 };
         out = out.child(row().gap(9.0).items_center().child(image(s, info.logo.as_deref(), 30.0, 20.0)).child(label(info.label.clone(), 14.0, 600.0, c(INK))));
-        for line in games[..games.len().min(most)].chunks(across) { out = out.child(row().gap(8.0).items_stretch().children(line.iter().map(|e| game_tile(s, p, e, each, false)))); }
+        for line in games[..games.len().min(most)].chunks(across) {
+            remote_line(s, format!("month-games-{}", line[0].id), line.iter().enumerate().map(|(n, e)| (format!("game-{}", e.id), inset + (n as f32 + 0.5) * (each + 8.0))).collect(), None);
+            out = out.child(row().gap(8.0).items_stretch().children(line.iter().map(|e| game_tile(s, p, e, each, false))));
+        }
         if games.len() > most {
+            remote_row(s, format!("more-{more}"), vec![format!("more-{more}")], None, None);
             out = out.child(row().child(pick(format!("more-{more}"), &format!("{} more", games.len() - most), false).stop().on_press(move |s: &mut State, tx: &mut Tx| { s.live.more.insert(more.clone()); tx.instant(); })));
         }
     }
