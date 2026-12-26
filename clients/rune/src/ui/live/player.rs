@@ -9,6 +9,10 @@ const PROGRAMMES: f64 = 1800.0;
 /// How many of the things watched are remembered.
 const BEEN: usize = 6;
 
+/// What a card of On now says of what's on, and of what was before it.
+pub(super) const PLAYING: &str = "Playing";
+const LAST: &str = "Last watched";
+
 /// Where a row of On now goes. `Back`: to what was watched before this.
 #[derive(Clone)]
 pub(super) enum Go { Game(String), Channel(String), Back(Offer) }
@@ -98,30 +102,6 @@ impl State {
         games
     }
 
-    /// The game `delta` along from the one that's playing.
-    pub(super) fn game_beside(&self, delta: isize) -> Option<String> {
-        let on = self.playing_game()?.id.as_str();
-        let games = self.live_games();
-        let to = match games.iter().position(|e| e.id == on) {
-            Some(at) => (at as isize + delta).rem_euclid(games.len() as isize) as usize,
-            // Over, or not live by the schedule yet: into the list at its near end.
-            None => if delta < 0 { games.len().checked_sub(1)? } else { 0 },
-        };
-        games.get(to).map(|e| e.id.clone()).filter(|id| id != on)
-    }
-
-    /// Whether channel up and down have anywhere to go: along the channels, or from game to game.
-    pub(crate) fn can_zap(&self) -> bool { self.in_channels() || self.game_beside(1).is_some() }
-
-    /// Channel up or down by an arrow key, which goes along channels only: leaving a game takes a button that says so.
-    pub(crate) fn arrow_channel(&mut self, delta: isize) { if self.in_channels() { self.channel(delta); } }
-
-    /// Whether what's playing is one of a list of channels.
-    fn in_channels(&self) -> bool {
-        let g = &self.live;
-        g.zap.len() > 1 && g.zap.contains(&g.zap_at) || g.rows.len() > 1 && self.live_key().is_some_and(|key| g.rows.iter().any(|&i| g.data.channels[i].key == key))
-    }
-
     /// Starts something else from the player: the sound, the picture's fit and what Back goes to stay.
     pub(super) fn switching(&mut self, start: impl FnOnce(&mut State)) {
         let was = self.play.as_ref().map(|p| (p.volume, p.muted, p.fill));
@@ -148,6 +128,7 @@ impl State {
 
     /// What else is on, over the picture. `from`: the button, for the remote to go back to.
     pub(crate) fn open_on_now(&mut self, from: &str, tx: &mut Tx) {
+        if on_now_open(self) || self.live_key().is_none() { return; }
         let clock = self.clock;
         let Some(p) = &mut self.play else { return };
         p.close_panels();
@@ -157,7 +138,9 @@ impl State {
         self.live.now = now();
         self.load_now();
         let rows = self.on_now();
-        self.open_list(Sheet::on_now(rows), tx);
+        // On what was watched last, so Down and OK go back and forth between two.
+        let at = rows.iter().position(|x| x.note == LAST).or_else(|| rows.iter().position(|x| x.note != PLAYING)).unwrap_or(0);
+        self.open_list_at(Sheet::on_now(rows), at, tx);
         if let Some(came) = self.live.came.last_mut() { came.0 = from.to_string(); }
     }
 
@@ -165,16 +148,16 @@ impl State {
     pub(super) fn refresh_on_now(&mut self) {
         if !self.live.sheet.as_ref().is_some_and(Sheet::is_on_now) { return; }
         let rows = self.on_now();
-        if let Some(sheet) = &mut self.live.sheet { sheet.rows = rows; }
+        if let Some(sheet) = &mut self.live.sheet { sheet.rows = settle(std::mem::take(&mut sheet.rows), rows); }
     }
 
     /// Games being played that the account has, and what's on the channels the viewer saved (their country's main ones
-    /// until there are any); first the kind that's playing.
+    /// until there are any). What was watched last is first of its kind.
     fn on_now(&self) -> Vec<Choice> {
         let g = &self.live;
         let (key, game) = (self.live_key(), self.playing_game().map(|e| e.id.as_str()));
-        let note = |on: bool| if on { "Playing" } else { "" };
-        let games: Vec<Choice> = self.live_games().into_iter().take(30).map(|e| {
+        let note = |on: bool| if on { PLAYING } else { "" };
+        let mut games: Vec<Choice> = self.live_games().into_iter().take(30).map(|e| {
             let info = g.sport_info(&e.sport);
             let stage = [e.score(), e.detail.clone().or_else(|| e.session.clone())].into_iter().flatten().collect::<Vec<_>>().join(", ");
             Choice {
@@ -187,7 +170,7 @@ impl State {
             Some(x) => x.cards.iter().collect(),
             None => g.tv.lead.iter().chain(g.tv.main.iter().filter(|_| !g.tv.mine)).filter_map(|&i| g.tv.cards.get(i)).take(16).collect(),
         };
-        let channels: Vec<Choice> = cards.into_iter().map(|card| {
+        let mut channels: Vec<Choice> = cards.into_iter().map(|card| {
             let on = around(&card.on, g.now).0;
             Choice {
                 title: on.map_or_else(|| card.name.clone(), |x| x.2.clone()), sub: on.map(|x| format!("{}, {} left", card.name, length(x.1 - g.now))).unwrap_or_default(),
@@ -195,10 +178,44 @@ impl State {
             }
         }).collect();
         let on = g.offer.as_ref().map(|o| o.title.as_str());
-        let back = g.been.iter().rev().find(|o| Some(o.title.as_str()) != on).map(|o| Choice { title: o.title.clone(), sub: "Watched before this".into(), go: Some(Go::Back(o.clone())), ..Default::default() });
-        let (first, then) = if game.is_some() { (games, channels) } else { (channels, games) };
-        back.into_iter().chain(first).chain(then).collect()
+        if let Some(last) = g.been.iter().rev().find(|o| Some(o.title.as_str()) != on) {
+            let list = if last.game.is_some() { &mut games } else { &mut channels };
+            let at = list.iter().position(|x| match &x.go {
+                Some(Go::Game(id)) => last.game.as_ref() == Some(id),
+                Some(Go::Channel(key)) => g.card(key).is_some_and(|c| last.ways.iter().flat_map(|w| &w.1).any(|k| c.keys.contains(k))),
+                _ => false,
+            });
+            match at {
+                Some(at) if list[at].note.is_empty() => {
+                    let mut row = list.remove(at);
+                    row.note = LAST;
+                    // Its name, beside that: there's no room for how long is left, which its bar shows.
+                    if let Some(Go::Channel(key)) = &row.go { if let Some(card) = g.card(key).filter(|_| !row.sub.is_empty()) { row.sub = card.name.clone(); } }
+                    list.insert(0, row);
+                }
+                Some(_) => {}
+                // A game that isn't among those being played is over.
+                None if last.game.is_some() => {}
+                None => list.insert(0, Choice { title: last.title.clone(), note: LAST, go: Some(Go::Back(last.clone())), ..Default::default() }),
+            }
+        }
+        games.into_iter().chain(channels).collect()
     }
+}
+
+/// The list with its new answers, each row where it was: a card must not become another under a remote. What's gone stays
+/// until the list is opened again, and what's new goes last.
+fn settle(old: Vec<Choice>, new: Vec<Choice>) -> Vec<Choice> {
+    let same = |a: &Choice, b: &Choice| match (&a.go, &b.go) {
+        (Some(Go::Game(a)), Some(Go::Game(b))) | (Some(Go::Channel(a)), Some(Go::Channel(b))) => a == b,
+        // What was watched last, before and after its card came.
+        (Some(Go::Game(_)), _) | (_, Some(Go::Game(_))) => false,
+        _ => a.note == LAST && b.note == LAST,
+    };
+    let mut new: Vec<Option<Choice>> = new.into_iter().map(Some).collect();
+    let mut out: Vec<Choice> = old.into_iter().map(|row| new.iter_mut().find(|x| matches!(&**x, Some(x) if same(&row, x))).and_then(Option::take).unwrap_or(row)).collect();
+    out.extend(new.into_iter().flatten());
+    out
 }
 
 /// Whether On now is over the player, in the place of its buttons.
@@ -213,11 +230,7 @@ pub(super) fn on_now_over(s: &State, sheet: &Sheet, w: f32) -> El {
     let inset = if tv { tv_metrics::PLAYER_PAD_X } else if crate::ui::phone_layout() { 16.0 } else { 28.0 };
     // Room round the cards for a remote's ring, which the line would cut off.
     let ring: f32 = if tv { 5.0 } else { 0.0 };
-    let game = |x: &Choice| matches!(x.go, Some(Go::Game(_)));
-    let (mut games, mut channels): (Vec<usize>, Vec<usize>) = (0..sheet.rows.len()).filter(|&i| !matches!(sheet.rows[i].go, Some(Go::Back(_)))).partition(|&i| game(&sheet.rows[i]));
-    let games_first = sheet.rows.iter().find(|x| !matches!(x.go, Some(Go::Back(_)))).is_none_or(game);
-    // What was watched before leads the first line.
-    if matches!(sheet.rows.first().and_then(|x| x.go.as_ref()), Some(Go::Back(_))) { if games_first { games.insert(0, 0) } else { channels.insert(0, 0) } }
+    let (games, channels): (Vec<usize>, Vec<usize>) = (0..sheet.rows.len()).partition(|&i| matches!(sheet.rows[i].go, Some(Go::Game(_))));
     let line = |name: &str, key: &str, list: &[usize]| (!list.is_empty()).then(|| {
         let at = |i: Option<&usize>| format!("sheet-row-{}", i.copied().unwrap_or(0));
         let cards = row().key(key.to_string()).w(w).scroll_x().scroll_x_wheel(true).scroll_mouse_drag(true).scroll_margin(inset).gap(10.0 * k).px(inset).py(ring)
@@ -226,40 +239,49 @@ pub(super) fn on_now_over(s: &State, sheet: &Sheet, w: f32) -> El {
     });
     let games = line("Games on now", "on-now-games", &games);
     let channels = line(if s.live.now_feed.as_ref().map_or(s.live.tv.mine, |x| x.saved) { "Your channels" } else { "On TV" }, "on-now-channels", &channels);
-    let (first, then) = if games_first { (games, channels) } else { (channels, games) };
-    let mut body = col().key("on-now").pin(Some(0.0), None, Some(0.0), Some(0.0)).pt(70.0 * k).pb(if tv { 27.0 } else { 22.0 }).gap(14.0 * k).gradient(black(0.0), black(0.88)).children(first).children(then);
+    let mut body = col().key("on-now").pin(Some(0.0), None, Some(0.0), Some(0.0)).pt(70.0 * k).pb(if tv { 27.0 } else { 22.0 }).gap(14.0 * k).gradient(black(0.0), black(0.88)).children(games).children(channels);
     // Before the first answer, or with nothing else on.
     if sheet.rows.is_empty() { body = body.child(label(if s.live.now_pending { "Loading…" } else { "Nothing else is on." }, 15.0 * k, 500.0, white(0.85)).pl(inset).pb(10.0)); }
     el().key("on-now-shade").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).on_press(|s: &mut State, tx: &mut Tx| s.close_streams(tx))
         .child(body.role("dialog").label("On now").on_press(|_: &mut State| {}).modal_tx(true, |s: &mut State, tx: &mut Tx| s.close_streams(tx)).tv_scope())
 }
 
-/// One thing on now: a game's two sides and how it stands, or a channel's logo, its programme and how far through it is.
+/// One thing on now: a game's two sides with their scores and how far it is, or a channel's logo, its programme and how
+/// far through that is.
 fn on_now_card(s: &State, x: &Choice, i: usize, k: f32) -> El {
-    let playing = x.note == "Playing";
+    let playing = x.note == PLAYING;
+    let note = |ink: Color| label(x.note, 11.5 * k, 700.0, ink);
+    let ink = if playing { c(GREEN) } else { white(0.95) };
     let logo = |logo: &Option<String>, name: &str| el().w(56.0 * k).h(38.0 * k).center().child(mark(s, logo, name, 56.0 * k, 38.0 * k, 11.0 * k));
+    let game = match &x.go { Some(Go::Game(id)) => s.live.event(id), _ => None };
+    let card = row().key(format!("sheet-row-{i}")).w(292.0 * k).h(74.0 * k).px(13.0 * k).gap(12.0 * k).radius(12.0 * k).items_center().cursor(Cursor::Pointer)
+        .fill(if playing { c(0x1C2B24).alpha(0.95) } else { c(0x1D1D1D).alpha(0.92) }).hover_fill(c(0x303030)).press_fill(c(0x3A3A3A)).border(1.5, if playing { c(GREEN) } else { white(0.1) })
+        .stop().focus_fill(c(0x424242)).on_press(move |s: &mut State, tx: &mut Tx| s.pick_stream(i, tx));
+    if let Some(e) = game.filter(|e| e.sides.len() == 2) {
+        let sides = col().grow(1.0).shrink().gap(7.0 * k).children(e.sides.iter().map(|side| {
+            row().w_full().gap(9.0 * k).items_center().child(crest(s, side, 24.0 * k, 24.0 * k)).child(label(side.short.clone(), 14.0 * k, 600.0, c(INK)).truncate().grow(1.0).shrink())
+                .children(side.score.clone().filter(|x| !x.is_empty()).map(|x| label(x, 17.0 * k, 700.0, Color::WHITE)))
+        }));
+        let state = if !x.note.is_empty() { note(ink) } else if e.live { label("Live", 11.5 * k, 700.0, c(RED_TEXT)) } else { label("", 11.5 * k, 700.0, c(DIM)) };
+        let how = col().w(76.0 * k).gap(4.0 * k).child(state)
+            .children(e.detail.clone().or_else(|| e.session.clone()).filter(|x| !x.is_empty()).map(|x| label(x, 12.0 * k, 500.0, white(0.8)).truncate()));
+        return card.child(sides).child(el().w(1.0).h(40.0 * k).fill(white(0.14))).child(how);
+    }
     let mut done = None;
     let face = match &x.go {
-        Some(Go::Game(id)) => match s.live.event(id) {
-            Some(Event { sides, .. }) if sides.len() == 2 => row().gap(5.0 * k).children(sides.iter().map(|side| crest(s, side, 32.0 * k, 32.0 * k))),
-            e => logo(&e.and_then(|e| s.live.sport_info(&e.sport)).and_then(|i| i.logo.clone()), &x.title),
-        },
+        Some(Go::Game(_)) => logo(&game.and_then(|e| s.live.sport_info(&e.sport)).and_then(|i| i.logo.clone()), &x.title),
         Some(Go::Channel(key)) => {
             let card = s.live.card(key);
             done = card.and_then(|x| around(&x.on, s.live.now).0).map(|p| done_bar(s.live.now, p));
             logo(&card.and_then(|x| x.logo.clone()), card.map_or("", |x| x.name.as_str()))
         }
-        _ => el().size(38.0 * k, 38.0 * k).radius(19.0 * k).center().fill(white(0.14)).child(icon(&icons::BACK, 17.0 * k).color(Color::WHITE)),
+        _ => logo(&None, &x.title),
     };
-    let live = matches!(x.go, Some(Go::Game(_)));
     let mut state = row().w_full().gap(6.0 * k).items_center();
-    if playing { state = state.child(label("Playing", 11.5 * k, 700.0, c(GREEN))); } else if live { state = state.child(dot(0xFF5A62, 7.0 * k)); }
-    let mut words = col().grow(1.0).shrink().gap(4.0 * k).child(label(x.title.clone(), 14.0 * k, 700.0, c(INK)).truncate()).child(state.child(label(x.sub.clone(), 12.0 * k, 500.0, white(0.8)).truncate().shrink()));
-    if let Some(done) = done { words = words.child(bar(done, 3.0)); }
-    row().key(format!("sheet-row-{i}")).w(280.0 * k).h(70.0 * k).px(12.0 * k).gap(12.0 * k).radius(12.0 * k).items_center().cursor(Cursor::Pointer)
-        .fill(c(0x1D1D1D).alpha(0.92)).hover_fill(c(0x303030)).press_fill(c(0x3A3A3A)).border(1.5, if playing { c(GREEN).alpha(0.7) } else { white(0.1) })
-        .child(face).child(words).stop().focus_fill(c(0x424242))
-        .on_press(move |s: &mut State, tx: &mut Tx| s.pick_stream(i, tx))
+    if !x.note.is_empty() { state = state.child(note(ink)); }
+    let words = col().grow(1.0).shrink().gap(4.0 * k).child(label(x.title.clone(), 14.0 * k, 700.0, c(INK)).truncate())
+        .child(state.child(label(x.sub.clone(), 12.0 * k, 500.0, white(0.8)).truncate().shrink())).children(done.map(|done| bar(done, 3.0)));
+    card.child(face).child(words)
 }
 
 /// The two lines at the top of the player: the channel, then what's on it now, which changes while it plays.
@@ -324,6 +346,17 @@ fn score_strip(s: &State, e: &Event, w: f32, k: f32) -> Option<El> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// New answers don't move a card a remote may be on, nor say the last one watched twice.
+    #[test]
+    fn on_nows_cards_stay_where_they_are() {
+        let game = |id: &str, title: &str| Choice { title: title.into(), go: Some(Go::Game(id.into())), ..Default::default() };
+        let channel = |key: &str, note| Choice { title: key.into(), note, go: Some(Go::Channel(key.into())), ..Default::default() };
+        let back = Choice { title: "sbs".into(), note: LAST, go: Some(Go::Back(Offer::default())), ..Default::default() };
+        let out = settle(vec![game("a", "1"), game("b", "1"), back], vec![game("c", "2"), game("b", "2"), channel("sbs", LAST), channel("abc", "")]);
+        assert_eq!(out.iter().map(|x| x.title.as_str()).collect::<Vec<_>>(), ["1", "2", "sbs", "2", "abc"]);
+        assert!(matches!(&out[2].go, Some(Go::Channel(_))));
+    }
 
     /// What's next is the programme after the one that's on, or the first to come in a gap.
     #[test]

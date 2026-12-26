@@ -206,9 +206,6 @@ pub(crate) struct Guide {
     reminded: std::collections::HashSet<String>,
     /// Other copies of what's playing, tried when one won't open.
     spare: Vec<String>,
-    /// The TV page's channels (their keys) that what's playing was started among, and which of them it is.
-    zap: Vec<String>,
-    zap_at: String,
     data: Window,
     group: Group,
     groups: Vec<Group>,
@@ -618,7 +615,6 @@ impl State {
         let Some(c) = self.live.data.channels.get(ci) else { return };
         if !self.prefs.hidden_unlocked && self.prefs.hidden.contains(&c.category) { return; }
         self.live.spare.clear();
-        self.live.zap.clear();
         self.live.offer = Some(Offer::stream(&c.key, &c.name));
         let item = Playing {
             title: c.name.clone(),
@@ -627,32 +623,6 @@ impl State {
             ..Default::default()
         };
         self.play(item, vec![]);
-    }
-
-    pub(crate) fn channel(&mut self, delta: isize) {
-        let Some(p) = &self.play else { return };
-        let Some(key) = p.item.media_key.strip_prefix("live|") else {
-            return;
-        };
-        let g = &self.live;
-        let step = |at: usize, of: usize| (at as isize + delta).rem_euclid(of as isize) as usize;
-        // Along the channels it was started among, else down the guide.
-        let among = g.zap.iter().position(|c| *c == g.zap_at).map(|at| g.zap[step(at, g.zap.len())].clone());
-        let row = g.rows.iter().position(|&i| g.data.channels[i].key == key).map(|at| step(at, g.rows.len()));
-        if among.is_none() && row.is_none() {
-            // A game: the next one being played.
-            if let Some(id) = self.game_beside(delta) { self.go(&player::Go::Game(id)); }
-        } else {
-            let (volume, muted, fill) = (p.volume, p.muted, p.fill);
-            if let Some(c) = among { self.watch_tv(&c); } else if let Some(row) = row { self.tune(row); }
-            self.live.played_from = None;
-            if let Some(next) = &mut self.play {
-                next.volume = volume;
-                next.muted = muted;
-                next.fill = fill;
-                next.apply_volume();
-            }
-        }
     }
 }
 
@@ -1270,7 +1240,6 @@ impl State {
     pub(super) fn watch_keys(&mut self, title: &str, sub: &str, keys: &[String]) {
         let Some((first, rest)) = keys.split_first() else { return };
         self.live.spare = rest.iter().take(5).cloned().collect();
-        self.live.zap.clear();
         self.live.tried = 0;
         self.live.offer = Some(Offer { title: title.to_string(), ways: vec![(if sub.is_empty() { title } else { sub }.to_string(), keys.to_vec())], ..Default::default() });
         let opener = self.live.sheet.take().and_then(|_| self.live.came.pop()).map(|c| c.0);
@@ -1279,19 +1248,14 @@ impl State {
         if opener.is_some() { self.live.played_from = opener; }
     }
 
-    /// Plays one of the TV page's channels. Channel up and down then go along the list it's in.
+    /// Plays one of the TV page's channels, or of On now's.
     pub(crate) fn watch_tv(&mut self, key: &str) {
         let g = &self.live;
         let Some(card) = g.card(key) else { return };
         let t = now();
         let title = card.on.iter().find(|x| x.0 <= t && x.1 > t).map_or_else(|| card.name.clone(), |x| x.2.clone());
         let (name, keys) = (card.name.clone(), card.keys.clone());
-        let at = g.tv.cards.iter().position(|c| c.key == key);
-        let list = [&g.tv.lead, &g.tv.main, &g.tv.films, &g.tv.news, &g.tv.documentary, &g.tv.kids].into_iter().find(|l| at.is_some_and(|at| l.contains(&at)));
-        let zap = list.map(|l| l.iter().map(|&i| g.tv.cards[i].key.clone()).collect())
-            .unwrap_or_else(|| g.now_feed.iter().flat_map(|x| &x.cards).map(|c| c.key.clone()).collect());
         self.watch_keys(&title, &name, &keys);
-        (self.live.zap, self.live.zap_at) = (zap, key.to_string());
         self.keep_offer(Offer::channel(key, &name, &keys));
     }
 
@@ -1319,7 +1283,6 @@ impl State {
         // Broadcasts run late, so a few minutes over.
         let minutes = (end.min(now()) - start) / MIN + 5;
         self.live.spare.clear();
-        self.live.zap.clear();
         self.live.offer = None;
         self.play(Playing { title: title.to_string(), subtitle: Some(channel.to_string()), media_key: format!("past|{key}|{start}|{minutes}"), ..Default::default() }, vec![]);
     }

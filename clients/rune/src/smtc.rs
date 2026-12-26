@@ -91,7 +91,7 @@ fn find_window() -> Option<HWND> {
 }
 
 /// SMTC button numbers are SystemMediaTransportControlsButton's values; the actions mirror
-/// `on_key`'s Key::Media handling exactly (live channel up/down, queue next, restart-if-past-15s).
+/// `on_key`'s Key::Media handling exactly (On now over a live stream, queue next, restart-if-past-15s).
 #[cfg(windows)]
 fn command(s: &mut State, tx: &mut Tx, button: i32) {
     let Some(p) = s.play.as_ref() else { return };
@@ -102,10 +102,9 @@ fn command(s: &mut State, tx: &mut Tx, button: i32) {
         2 => s.stop(tx),
         4 => s.seek_to(t + 10.0),
         5 => s.seek_to(t - 10.0),
-        6 => if live { s.channel(1); } else if queued { s.next(tx); }
-        7 => if live { s.channel(-1); } else if t > 15.0 { s.seek_to(0.0); }
-        8 => if live { s.channel(1); }
-        9 => if live { s.channel(-1); }
+        6 => if live { s.open_on_now("pause", tx); } else if queued { s.next(tx); }
+        7 => if live { s.open_on_now("pause", tx); } else if t > 15.0 { s.seek_to(0.0); }
+        8 | 9 => if live { s.open_on_now("pause", tx); }
         _ => {}
     }
 }

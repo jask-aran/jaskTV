@@ -8252,7 +8252,6 @@ fn player_circle(i: &'static rune::Icon, help: &str, size: f32) -> El {
 // Conservative desktop dense-row reserves (measured label pills plus margin, so a different
 // font hint/metrics cannot tip the row into overflow/wrap).
 const DESKTOP_PAUSE_W: f32 = 124.0;
-const DESKTOP_CH_PILL_W: f32 = 72.0;
 const DESKTOP_VOLUME_W: f32 = 110.0;
 const DESKTOP_TRACK_PILL_W: f32 = 216.0;
 const DESKTOP_SLEEP_EXTRA_W: f32 = 64.0;
@@ -8292,13 +8291,11 @@ fn desktop_dense_plan_width(
     btn: f32,
     gap: f32,
     time_w: f32,
-    live: bool,
     sleep_active: bool,
 ) -> f32 {
     let (mut width, mut children) = if plan.pause { (DESKTOP_PAUSE_W, 1.0f32) } else { (0.0, 0.0) };
     if plan.skips {
-        let w = if live { DESKTOP_CH_PILL_W } else { btn };
-        width += w * 2.0;
+        width += btn * 2.0;
         children += 2.0;
     }
     if plan.next { width += btn; children += 1.0; }
@@ -8339,14 +8336,14 @@ fn desktop_dense_plan(
     embedded: bool,
     fullscreen: bool,
     sleep_active: bool,
-    // A phone: the transport is in the middle of the picture (a live channel's CH buttons stay here).
+    // A phone: the transport is in the middle of the picture.
     centre: bool,
     pip: bool,
     // A TV: no volume slider, and icons before anything goes behind More.
     tv: bool,
 ) -> DesktopDensePlan {
     let labels = row_secondary && !compact;
-    let skips = live || !centre;
+    let skips = !live && !centre;
     let all = DesktopDensePlan {
         pause: !centre,
         skips,
@@ -8369,7 +8366,7 @@ fn desktop_dense_plan(
         more: false,
         more_label: false,
     };
-    let width_of = |p: &DesktopDensePlan| desktop_dense_plan_width(p, btn, gap, time_w, live, sleep_active);
+    let width_of = |p: &DesktopDensePlan| desktop_dense_plan_width(p, btn, gap, time_w, sleep_active);
     if width_of(&all) <= bar_w { return all; }
     let icons = DesktopDensePlan { tracks_label: false, ..all };
     if tv && width_of(&icons) <= bar_w { return icons; }
@@ -8422,7 +8419,7 @@ mod desktop_player_tests {
         assert!(full.skips && full.next && full.mute && full.volume && full.time);
         assert!(full.devices && full.tracks && full.tracks_label && full.speed);
         assert!(full.sources && full.sleep && full.aspect && full.fullscreen);
-        assert!(desktop_dense_plan_width(&full, 44.0, 10.0, 110.5, false, false) <= 1544.0);
+        assert!(desktop_dense_plan_width(&full, 44.0, 10.0, 110.5, false) <= 1544.0);
     }
 
     #[test]
@@ -8434,7 +8431,7 @@ mod desktop_player_tests {
         assert!(p.time && p.skips && p.mute && p.next);
         assert!(p.aspect && p.fullscreen);
         assert!(p.tracks && p.speed && !p.devices && !p.sources);
-        assert!(desktop_dense_plan_width(&p, 44.0, 10.0, 110.5, false, false) <= 800.0);
+        assert!(desktop_dense_plan_width(&p, 44.0, 10.0, 110.5, false) <= 800.0);
     }
 
     #[test]
@@ -8442,7 +8439,7 @@ mod desktop_player_tests {
         let p = desktop_dense_plan(560.0, 44.0, 10.0, 110.5, true, true, false, true, true, true, true, true, true, false, false, false, false);
         assert!(p.more);
         assert!(p.time);
-        assert!(desktop_dense_plan_width(&p, 44.0, 10.0, 110.5, false, false) <= 560.0);
+        assert!(desktop_dense_plan_width(&p, 44.0, 10.0, 110.5, false) <= 560.0);
         // At an absurd width only the mandatory Pause pill, spacer and More pill remain.
         let tiny = desktop_dense_plan(240.0, 44.0, 10.0, 110.5, true, true, false, true, true, true, true, true, true, false, false, false, false);
         let expected = DesktopDensePlan { pause: true, more: true, more_label: false, ..Default::default() };
@@ -8453,10 +8450,10 @@ mod desktop_player_tests {
     fn active_sleep_pill_is_budgeted() {
         let wide = desktop_dense_plan(1544.0, 44.0, 10.0, 110.5, false, true, false, true, true, true, true, true, true, true, false, false, false);
         assert!(wide.sleep && !wide.more);
-        let bar_w = desktop_dense_plan_width(&wide, 44.0, 10.0, 110.5, false, true) - 1.0;
+        let bar_w = desktop_dense_plan_width(&wide, 44.0, 10.0, 110.5, true) - 1.0;
         let tight = desktop_dense_plan(bar_w, 44.0, 10.0, 110.5, false, true, false, true, true, true, true, true, true, true, false, false, false);
         assert!(tight.more);
-        assert!(desktop_dense_plan_width(&tight, 44.0, 10.0, 110.5, false, true) <= bar_w);
+        assert!(desktop_dense_plan_width(&tight, 44.0, 10.0, 110.5, true) <= bar_w);
     }
 
     #[test]
@@ -8470,7 +8467,7 @@ mod desktop_player_tests {
         // Upright, the rest waits behind More and the row still fits.
         let up = desktop_dense_plan(328.0, 44.0, 8.0, 110.5, true, true, false, true, true, true, true, true, false, false, true, true, false);
         assert!(up.more && !up.mute);
-        assert!(desktop_dense_plan_width(&up, 44.0, 8.0, 110.5, false, false) <= 328.0);
+        assert!(desktop_dense_plan_width(&up, 44.0, 8.0, 110.5, false) <= 328.0);
     }
 }
 
@@ -8500,7 +8497,7 @@ mod tv_player_row_tests {
                 assert!(!p.more && !p.volume, "{time} show {show}: {p:?}");
                 assert!(p.pause && p.skips && p.mute && p.time && p.devices && p.tracks && p.speed && p.sources && p.sleep && p.aspect);
                 assert_eq!((p.next, p.episodes), (show, show));
-                assert!(desktop_dense_plan_width(&p, btn, gap, time_w, false, sleeping) <= bar_w);
+                assert!(desktop_dense_plan_width(&p, btn, gap, time_w, sleeping) <= bar_w);
             }
         }
     }
@@ -9136,30 +9133,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
                 600.0,
                 Color::WHITE,
             ))) };
-    if p.is_live() {
-        // A game has no channel up and down: On now has the others.
-        if dense_plan.skips && s.can_zap() {
-        for (word, key, step) in [("CH −", "channel-prev", -1), ("CH +", "channel-next", 1)] {
-            buttons = buttons.child(
-                el().key(key).h(btn)
-                    .px(14.0)
-                    .radius(btn / 2.0)
-                    .center()
-                    .fill(white(0.20))
-                    .hover_fill(white(0.32))
-                    .cursor(Cursor::Pointer)
-                    .help(if step < 0 {
-                        "Previous channel (←)"
-                    } else {
-                        "Next channel (→)"
-                    })
-                    .tv()
-                    .on_press(move |s: &mut State| s.channel(step))
-                    .child(label(word, if tv { tv_metrics::PLAYER_TIME } else { 14.0 }, 600.0, Color::WHITE)),
-            );
-        }
-        }
-    } else if !centre && dense_plan.skips {
+    if !centre && dense_plan.skips {
         for (image, help, key, delta) in [
             (&icons::REWIND, "Back 10 s (←)", "rewind", -10.0),
             (&icons::FORWARD, "Forward 10 s (→)", "forward", 10.0),
@@ -9698,22 +9672,6 @@ fn player_more_sheet(s: &State, p: &Play, w: f32, h: f32, pad_t: f32, pad_b: f32
     if live && s.can_choose_stream() {
         body = body.child(row_btn("more-streams", &icons::LAYERS, "Streams", None, "Streams")
             .on_press(|s: &mut State, tx: &mut Tx| s.open_player_streams("player-more", tx)));
-    }
-    if live && s.can_zap() {
-        body = body.child(
-            row_btn("more-ch-prev", &icons::CHEVRON_LEFT, "Previous channel", None, "Previous channel (←)")
-                .on_press(|s: &mut State| {
-                    if let Some(p) = &mut s.play { p.close_panels(); p.shown_until = s.clock + 3.0; }
-                    s.channel(-1);
-                }),
-        )
-        .child(
-            row_btn("more-ch-next", &icons::CHEVRON_RIGHT, "Next channel", None, "Next channel (→)")
-                .on_press(|s: &mut State| {
-                    if let Some(p) = &mut s.play { p.close_panels(); p.shown_until = s.clock + 3.0; }
-                    s.channel(1);
-                }),
-        );
     }
     #[cfg(engine)]
     if let Some(v) = &p.video {

@@ -307,9 +307,8 @@ fn receive(s: &mut State, tx: &mut Tx, cmd: Value) {
             // 85/126/127 toggle play here instead. Menu (82) becomes ContextMenu for the
             // focused card/episode, not the Devices sheet. Info (165) toggles the player's
             // stream-stats panel and is harmless while browsing. Channel up/down (166/167)
-            // zap directly on a live player; `channel` is a no-op without one and there is
-            // no public browse-side zap (`tune` is private to ui::live), so browsing keeps
-            // the PageUp/PageDown scroll fallthrough — live never scrolls. Media stop (86)
+            // open On now over a live stream; browsing keeps the PageUp/PageDown scroll
+            // fallthrough. Media stop (86)
             // and ±10s rewind/fast-forward (89/90) act on the player only.
             let code = cmd["key"].as_i64().unwrap_or(0);
             let key = match code {
@@ -334,8 +333,7 @@ fn receive(s: &mut State, tx: &mut Tx, cmd: Value) {
                     tx.scroll_to_y("live-grid", 0.0);
                     return;
                 }
-                166 if s.play.as_ref().is_some_and(|p| p.is_live()) => { s.channel(1); return; }
-                167 if s.play.as_ref().is_some_and(|p| p.is_live()) => { s.channel(-1); return; }
+                166 | 167 if s.play.as_ref().is_some_and(|p| p.is_live()) => { s.open_on_now("pause", tx); return; }
                 166 => Key::PageUp, 167 => Key::PageDown,
                 _ => return,
             };
@@ -444,7 +442,7 @@ fn pad(id: &str, avail_w: f32, playing: bool, phone: bool) -> El {
             .child(line().child(action("−10 s","seek",-10000)).child(action("Play / pause","playPause",0))
                 .child(action("+10 s","seek",10000)).child(action("Stop","stop",0)))
             .child(line().child(action("Vol −","volume",-1)).child(action("Vol +","volume",1))
-                .child(key("Ch −",167)).child(key("Ch +",166)));
+                .child(key("On now",166)));
     }
     // Phone pad: a circular D-pad (arrow glyphs around a big OK) over labelled 54pt rows.
     // Widths derive from the card's inner width so 360dp and 412dp phones fit with no wrap:
@@ -486,12 +484,11 @@ fn pad(id: &str, avail_w: f32, playing: bool, phone: bool) -> El {
             .child(pad_button(id, "", "Play / pause", Some(if playing { &icons::PAUSE } else { &icons::PLAY }), json!({"type":"playPause","ms":0}), play_d, play_d, play_d / 2.0, true))
             .child(abtn("+10 s", "Forward 10 seconds", Some(&icons::FORWARD), "seek", 10000, side_w, 54.0, 16.0))
             .child(abtn("Stop", "Stop", Some(&icons::STOP), "stop", 0, side_w, 54.0, 16.0)))
-        .child(quad(
-            abtn("Vol −", "Volume down", Some(&icons::VOLUME_DOWN), "volume", -1, key_w, 54.0, 16.0),
-            abtn("Vol +", "Volume up", Some(&icons::VOLUME_UP), "volume", 1, key_w, 54.0, 16.0),
-            kbtn("Ch −", "Channel down", Some(&icons::CHEVRON_DOWN), 167, key_w, 54.0, 16.0),
-            kbtn("Ch +", "Channel up", Some(&icons::CHEVRON_UP), 166, key_w, 54.0, 16.0),
-        ))
+        // Live TV: what else is on, over the picture, in the room of two buttons.
+        .child(row().w_full().gap(8.0).items_center().justify_center()
+            .child(abtn("Vol −", "Volume down", Some(&icons::VOLUME_DOWN), "volume", -1, key_w, 54.0, 16.0))
+            .child(abtn("Vol +", "Volume up", Some(&icons::VOLUME_UP), "volume", 1, key_w, 54.0, 16.0))
+            .child(kbtn("On now", "What else is on", Some(&icons::LIBRARY), 166, 2.0 * key_w + 8.0, 54.0, 16.0)))
 }
 
 fn known_kind(kind: &str) -> bool {

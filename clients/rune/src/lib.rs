@@ -328,7 +328,7 @@ pub struct Play {
 fn player_focus_keeps_controls(key: Option<&str>) -> bool {
     matches!(key, Some(
         "pause" | "rewind" | "forward" | "seek" | "volume-slider" | "speed" | "sleep"
-        | "player-next" | "player-mute" | "channel-prev" | "channel-next"
+        | "player-next" | "player-mute"
         | "player-back" | "player-devices" | "player-sources" | "player-streams" | "player-on-now" | "player-episodes"
         | "player-tracks" | "player-pip" | "quality" | "retry-playback" | "stream-info" | "player-more" | "player-aspect"
     ))
@@ -7901,8 +7901,8 @@ fn media_key_action(s: &mut State, m: &rune::MediaKey, tx: &mut Tx) -> bool {
         MediaKey::Pause => { if playing { if let Some(p) = &mut s.play { p.toggle(); } } }
         MediaKey::FastForward => s.seek_to(t + 10.0),
         MediaKey::Rewind => s.seek_to(t - 10.0),
-        MediaKey::Next => { if live { s.channel(1); } else if queued { s.next(tx); } else { return false; } }
-        MediaKey::Previous => { if live { s.channel(-1); } else if t > 15.0 { s.seek_to(0.0); } else { return false; } }
+        MediaKey::Next => { if live { s.open_on_now("pause", tx); } else if queued { s.next(tx); } else { return false; } }
+        MediaKey::Previous => { if live { s.open_on_now("pause", tx); } else if t > 15.0 { s.seek_to(0.0); } else { return false; } }
         MediaKey::Stop => s.stop(tx),
         _ => return false,
     }
@@ -8132,8 +8132,8 @@ fn on_key_inner(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
                         }
                         return true;
                     }
-                    Key::Left | Key::Right => {
-                        // Blind seek/zap shows the controls transiently for feedback
+                    Key::Left | Key::Right if !live => {
+                        // Blind seek shows the controls transiently for feedback
                         // (no focus change, not pinned): repeats keep landing here
                         // via the focused-nothing shown branch and keep seeking.
                         if let Some(p) = &mut s.play {
@@ -8141,27 +8141,24 @@ fn on_key_inner(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
                             p.controls_pinned = false;
                             p.shown_until = s.clock + 3.0;
                         }
-                        if live {
-                            s.arrow_channel(if matches!(ev.key, Key::Left) { -1 } else { 1 });
+                        let step = if tx.key_repeat() {
+                            s.tv_seek_repeat = s.tv_seek_repeat.saturating_add(1);
+                            10.0 * (1.0 + (s.tv_seek_repeat / 4) as f64).min(6.0)
                         } else {
-                            let step = if tx.key_repeat() {
-                                s.tv_seek_repeat = s.tv_seek_repeat.saturating_add(1);
-                                10.0 * (1.0 + (s.tv_seek_repeat / 4) as f64).min(6.0)
-                            } else {
-                                s.tv_seek_repeat = 0;
-                                10.0
-                            };
-                            let at = if matches!(ev.key, Key::Left) { t - step } else { t + step };
-                            s.seek_to(at);
-                        }
+                            s.tv_seek_repeat = 0;
+                            10.0
+                        };
+                        let at = if matches!(ev.key, Key::Left) { t - step } else { t + step };
+                        s.seek_to(at);
                         return true;
                     }
-                    // Down goes to what else is on; Up, and Down in a film, to the controls.
-                    Key::Down if live => {
+                    // In a live stream Down goes to what else is on, as a remote's channel keys do; the rest raise the
+                    // controls.
+                    Key::Down | Key::PageUp | Key::PageDown if live => {
                         if !tx.key_repeat() { s.open_on_now("pause", tx); }
                         return true;
                     }
-                    Key::Up | Key::Down => {
+                    Key::Up | Key::Down | Key::Left | Key::Right => {
                         if let Some(p) = &mut s.play {
                             p.tv_controls_hidden = false;
                             p.controls_pinned = true;
@@ -8177,11 +8174,6 @@ fn on_key_inner(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
                         return true;
                     }
                     Key::Media(m) => return media_key_action(s, m, tx),
-                    // Channel Up/Down ride PageUp/PageDown (the physical remote remaps them, and a
-                    // LAN remote sends them here): zap live channels instead of scrolling/seeking.
-                    // Off live they fall through as before (nothing claimed them in the player).
-                    Key::PageUp if live => { s.channel(1); return true; }
-                    Key::PageDown if live => { s.channel(-1); return true; }
                     Key::ContextMenu if !tx.key_repeat() => {
                         if let Some(p) = &mut s.play {
                             p.tv_controls_hidden = false;
@@ -8236,7 +8228,8 @@ fn on_key_inner(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
                             return true;
                         }
                         None if live => {
-                            s.arrow_channel(if matches!(ev.key, Key::Left) { -1 } else { 1 });
+                            if let Some(p) = &mut s.play { p.shown_until = s.clock + 3.0; }
+                            tx.focus_when_shown("pause", true);
                             return true;
                         }
                         None => {
@@ -8273,8 +8266,7 @@ fn on_key_inner(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
                         }
                         return true;
                     }
-                    Key::PageUp if live => { s.channel(1); return true; }
-                    Key::PageDown if live => { s.channel(-1); return true; }
+                    Key::PageUp | Key::PageDown if live => { s.open_on_now("pause", tx); return true; }
                     Key::ContextMenu if !tx.key_repeat() => {
                         if let Some(p) = &mut s.play {
                             p.controls_pinned = true;
@@ -8347,10 +8339,8 @@ fn on_key_inner(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             Key::Text(k) if !ctrl && !tx.key_repeat() && (k == " " || k.eq_ignore_ascii_case("k")) => { p.toggle(); return true; }
             Key::Text(k) if !ctrl && k.eq_ignore_ascii_case("f") => { tx.instant(); s.fullscreen = !s.fullscreen; tx.set_full_screen(s.fullscreen); return true; }
             Key::Text(k) if !ctrl && !tx.key_repeat() && k.eq_ignore_ascii_case("c") && p.is_live() => { s.open_on_now("player-on-now", tx); return true; }
-            Key::Left if p.is_live() => { s.arrow_channel(-1); return true; }
-            Key::Right if p.is_live() => { s.arrow_channel(1); return true; }
-            Key::PageUp if p.is_live() => { s.channel(1); return true; }
-            Key::PageDown if p.is_live() => { s.channel(-1); return true; }
+            Key::Left | Key::Right if p.is_live() => return true,
+            Key::PageUp | Key::PageDown if p.is_live() => { s.open_on_now("pause", tx); return true; }
             // Channel keys off live fall through (no seek/scroll claim here, as before).
             #[cfg(target_os = "android")]
             Key::ContextMenu if !tx.key_repeat() => { tx.focus("pause", true); return true; }

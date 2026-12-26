@@ -145,10 +145,13 @@ impl State {
         });
     }
 
-    pub(super) fn open_list(&mut self, sheet: Sheet, tx: &mut Tx) {
+    pub(super) fn open_list(&mut self, sheet: Sheet, tx: &mut Tx) { self.open_list_at(sheet, 0, tx); }
+
+    /// `at`: the row a remote starts on.
+    pub(super) fn open_list_at(&mut self, sheet: Sheet, at: usize, tx: &mut Tx) {
         self.live.leave(tx);
         self.live.sheet = Some(sheet);
-        land(tx, "sheet-row-0".into());
+        land(tx, format!("sheet-row-{at}"));
         tx.instant();
     }
 
@@ -179,11 +182,11 @@ impl State {
         self.choose_stream_from(offer, Some(from.to_string()), tx);
     }
 
-    /// Plays a row of the open list. In the player the sound, the picture's fit and where channel up and down go stay.
+    /// Plays a row of the open list. In the player the sound and the picture's fit stay.
     pub(super) fn pick_stream(&mut self, i: usize, tx: &mut Tx) {
         let Some((offer, row)) = self.live.sheet.as_ref().and_then(|x| Some((x.offer.clone(), x.rows.get(i)?.clone()))) else { return };
         if let Some(to) = &row.go {
-            if row.note == "Playing" { self.close_streams(tx); } else { self.go(to); }
+            if row.note == player::PLAYING { self.close_streams(tx); } else { self.go(to); }
             return;
         }
         let Some(title) = self.play.as_ref().map(|p| p.item.title.clone()) else {
@@ -193,9 +196,7 @@ impl State {
         };
         // The one that's on: nothing to change.
         if row.keys.len() == 1 && self.live_key() == row.keys.first().map(String::as_str) && self.play.as_ref().is_some_and(|p| p.error.is_none()) { self.close_streams(tx); return; }
-        let (zap, zap_at) = (std::mem::take(&mut self.live.zap), std::mem::take(&mut self.live.zap_at));
         self.switching(|s| s.watch_keys(&title, &row.on, &row.keys));
-        (self.live.zap, self.live.zap_at) = (zap, zap_at);
         self.live.offer = Some(offer);
     }
 
