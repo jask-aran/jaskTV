@@ -17,7 +17,7 @@ mod whatson;
 
 use feed::*;
 use parts::*;
-pub(crate) use player::{player_strip, player_title};
+pub(crate) use player::{on_now_open, opening, player_strip, player_title, ways_out};
 pub(crate) use streams::Offer;
 pub(super) use streams::sheet;
 use streams::{holds, menu, open_menu, Choice, Sheet};
@@ -132,7 +132,7 @@ struct Draft { sports: Vec<String>, teams: Vec<String>, regions: Vec<String> }
 enum Span { #[default] Week, Day, Month }
 
 /// A game or programme that has just started and was asked about.
-struct Banner { title: String, keys: Vec<String>, until: f64 }
+struct Banner { title: String, note: String, offer: Offer, until: f64 }
 
 #[derive(Default)]
 pub(crate) struct Guide {
@@ -181,6 +181,16 @@ pub(crate) struct Guide {
     sheet: Option<Sheet>,
     /// What's playing, with its other streams, for the player's list.
     offer: Option<Offer>,
+    /// What has been watched, latest last, to go back to from the player.
+    been: Vec<Offer>,
+    /// How many of its streams wouldn't open before the one that's opening.
+    tried: usize,
+    /// What On now offers, once asked for, and when to ask again.
+    now_feed: Option<Now>,
+    now_pending: bool,
+    now_at: f64,
+    /// Games whose score was asked for while scores are hidden.
+    revealed: std::collections::HashSet<String>,
     /// The channel that's playing with its programmes, the stream it was asked for by, and when to ask again.
     watching: Option<Card>,
     watching_for: String,
@@ -224,6 +234,9 @@ pub(crate) struct Guide {
 fn now() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as i64
 }
+
+/// The minute it is, for what only shows times to the minute.
+pub(crate) fn minute() -> i64 { now() / MIN }
 
 fn local(t: i64) -> i64 {
     #[cfg(windows)]
@@ -626,7 +639,10 @@ impl State {
         // Along the channels it was started among, else down the guide.
         let among = g.zap.iter().position(|c| *c == g.zap_at).map(|at| g.zap[step(at, g.zap.len())].clone());
         let row = g.rows.iter().position(|&i| g.data.channels[i].key == key).map(|at| step(at, g.rows.len()));
-        if among.is_some() || row.is_some() {
+        if among.is_none() && row.is_none() {
+            // A game: the next one being played.
+            if let Some(id) = self.game_beside(delta) { self.go(&player::Go::Game(id)); }
+        } else {
             let (volume, muted, fill) = (p.volume, p.muted, p.fill);
             if let Some(c) = among { self.watch_tv(&c); } else if let Some(row) = row { self.tune(row); }
             self.live.played_from = None;
@@ -802,19 +818,31 @@ fn station_row(s: &State, i: usize, width: f32, side: f32) -> El {
                 between(*start, *stop)
             };
             let mut block = col()
-                .key(format!("{}-{}", if current { "now" } else { "later" }, if current { ch.key.clone() } else { start.to_string() }))
+                .key(guide_key(&ch.key, *start, current))
                 .absolute(x, 0.0)
                 .size((w - 5.0).max(1.0), ROW - 6.0)
                 .radius(10.0)
                 .fill(c(if current { 0x2C2C2C } else { 0x181818 }))
                 .help(&format!("{title}, {info}"));
+            let ahead = *start > g.now;
+            let set = ahead && !s.prefs.reminders.is_empty() && s.reminded(&reminder_id(&ch.key, *start));
             if w > 60.0 {
                 block = block
                     .px(10.0)
                     .justify_center()
                     .gap(4.0)
                     .child(label(title, 14.0, 600.0, c(INK)).truncate())
-                    .child(label(info, 12.0, 400.0, c(DIM)).truncate());
+                    .child(row().gap(6.0).items_center().children(set.then(|| icon(&icons::BELL, 12.0).color(c(INK)))).child(label(info, 12.0, 400.0, c(DIM)).truncate().shrink()));
+            }
+            if ahead {
+                let start = *start;
+                block = block
+                    .cursor(Cursor::Pointer)
+                    .hover_fill(c(0x222222))
+                    .press_fill(c(0x2C2C2C))
+                    .stop()
+                    .focus_ring(2.0, -2.0, Color::WHITE)
+                    .on_press(move |s: &mut State, tx: &mut Tx| { s.remind_programme(i, start); tx.instant(); });
             }
             if current {
                 block = block
@@ -855,6 +883,36 @@ fn station_row(s: &State, i: usize, width: f32, side: f32) -> El {
         ));
     }
     row().h(ROW).pl(g.x.max(0.0)).gap(6.0).child(tile).child(line)
+}
+
+/// A programme's key in the guide: "now-" and its channel for what's on.
+fn guide_key(channel: &str, start: i64, current: bool) -> String { if current { format!("now-{channel}") } else { format!("later-{channel}-{start}") } }
+fn reminder_id(channel: &str, start: i64) -> String { format!("{channel}|{start}") }
+
+/// The programme before or after the guide's `focused` one: its key and times. None at either end, where a remote's step
+/// is the page's own.
+fn guide_beside(list: &[Prog], channel: &str, focused: &str, now: i64, right: bool) -> Option<(String, i64, i64)> {
+    let on = |x: &Prog| x.0 <= now && x.1 > now;
+    let at = if focused == guide_key(channel, 0, true) { list.iter().position(on)? }
+        else { let start: i64 = focused.rsplit_once('-')?.1.parse().ok()?; list.iter().position(|x| x.0 == start)? };
+    let to = if right { list.get(at + 1)? } else { list.get(at.checked_sub(1)?)? };
+    // What's over can't be watched from here.
+    (to.1 > now).then(|| (guide_key(channel, to.0, on(to)), to.0, to.1))
+}
+
+/// Left and Right on a TV go along a channel's programmes, bringing the time they're at into view. `span`: how much of it
+/// the guide shows.
+fn guide_step(s: &mut State, span: i64, right: bool, tx: &mut Tx) -> bool {
+    let Some(focused) = tx.focused().map(str::to_string) else { return false };
+    let Some(rest) = focused.strip_prefix("now-").or_else(|| focused.strip_prefix("later-").and_then(|r| r.rsplit_once('-')).map(|r| r.0)) else { return false };
+    let g = &s.live;
+    let Some(ci) = g.data.channels.iter().position(|c| c.key == rest) else { return false };
+    // Past the last there's only the buttons over the guide; before what's on is the channel itself.
+    let Some((key, start, stop)) = guide_beside(g.schedule(ci), rest, &focused, g.now, right) else { return right };
+    let left = g.left();
+    if stop < left + 10 * MIN || start > left + span - 30 * MIN { tx.scroll_to_x(GRID, px(start - 30 * MIN - g.origin).max(0.0)); }
+    tx.focus_when_shown(key, true);
+    true
 }
 
 fn guide_page(s: &State, w: f32, h: f32) -> El {
@@ -949,10 +1007,13 @@ fn guide_page(s: &State, w: f32, h: f32) -> El {
                 move |s: &State, i| station_row(s, i, width, side),
             )
             .virtual_rows_version(g.version);
-        // On a TV, Up and Down go along the channels, and Left and Right stay on a channel's row: what's on now is the
-        // last stop, with nothing past it but the buttons over the guide.
+        // On a TV, Up and Down go along the channels, and Left and Right along a channel's programmes.
         let grid = |e: El| if !p.tv() { e } else {
-            e.directional_focus().on_key(|_: &mut State, ev: &rune::KeyEvent, tx: &mut Tx| matches!(ev.key, rune::Key::Right) && tx.focused().is_some_and(|f| f.starts_with("now-")))
+            e.directional_focus().on_key(move |s: &mut State, ev: &rune::KeyEvent, tx: &mut Tx| match ev.key {
+                rune::Key::Right => guide_step(s, span, true, tx),
+                rune::Key::Left => guide_step(s, span, false, tx),
+                _ => false,
+            })
         };
         root = root.child(grid(
             col()
@@ -1162,6 +1223,13 @@ impl State {
         });
     }
 
+    /// Hides or shows how every game is going, as the viewer has it, but for those asked for.
+    pub(super) fn conceal_scores(&mut self) {
+        let hide = self.prefs.hide_scores;
+        let g = &mut self.live;
+        for e in g.sport.events.iter_mut().chain(g.months.values_mut().filter_map(|m| m.1.as_mut()).flatten()) { e.conceal(hide && !g.revealed.contains(&e.id)); }
+    }
+
     fn load_tv(&mut self) {
         self.live.tv_pending = true;
         net::get(&self.handle, "/api/live/tv", |s, r: Result<TvFeed, String>, tx| {
@@ -1176,7 +1244,6 @@ impl State {
                 }
                 Err(_) => { g.tv_at = s.clock + 15.0; g.tv.failed = !g.tv.loaded; }
             }
-            s.refresh_on_now();
             tx.instant();
         });
     }
@@ -1194,7 +1261,7 @@ impl State {
                 }
                 Err(_) => g.sport_at = s.clock + 15.0,
             }
-            s.refresh_on_now();
+            s.conceal_scores();
             tx.instant();
         });
     }
@@ -1204,6 +1271,7 @@ impl State {
         let Some((first, rest)) = keys.split_first() else { return };
         self.live.spare = rest.iter().take(5).cloned().collect();
         self.live.zap.clear();
+        self.live.tried = 0;
         self.live.offer = Some(Offer { title: title.to_string(), ways: vec![(if sub.is_empty() { title } else { sub }.to_string(), keys.to_vec())], ..Default::default() });
         let opener = self.live.sheet.take().and_then(|_| self.live.came.pop()).map(|c| c.0);
         self.open_stream(title, Some(sub.to_string()).filter(|x| !x.is_empty() && x != title), first);
@@ -1214,12 +1282,14 @@ impl State {
     /// Plays one of the TV page's channels. Channel up and down then go along the list it's in.
     pub(crate) fn watch_tv(&mut self, key: &str) {
         let g = &self.live;
-        let Some(at) = g.tv.cards.iter().position(|c| c.key == key) else { return };
-        let card = &g.tv.cards[at];
-        let title = g.showing(at).map_or_else(|| card.name.clone(), |x| x.2.clone());
+        let Some(card) = g.card(key) else { return };
+        let t = now();
+        let title = card.on.iter().find(|x| x.0 <= t && x.1 > t).map_or_else(|| card.name.clone(), |x| x.2.clone());
         let (name, keys) = (card.name.clone(), card.keys.clone());
-        let list = [&g.tv.lead, &g.tv.main, &g.tv.films, &g.tv.news, &g.tv.documentary, &g.tv.kids].into_iter().find(|l| l.contains(&at));
-        let zap = list.map(|l| l.iter().map(|&i| g.tv.cards[i].key.clone()).collect()).unwrap_or_default();
+        let at = g.tv.cards.iter().position(|c| c.key == key);
+        let list = [&g.tv.lead, &g.tv.main, &g.tv.films, &g.tv.news, &g.tv.documentary, &g.tv.kids].into_iter().find(|l| at.is_some_and(|at| l.contains(&at)));
+        let zap = list.map(|l| l.iter().map(|&i| g.tv.cards[i].key.clone()).collect())
+            .unwrap_or_else(|| g.now_feed.iter().flat_map(|x| &x.cards).map(|c| c.key.clone()).collect());
         self.watch_keys(&title, &name, &keys);
         (self.live.zap, self.live.zap_at) = (zap, key.to_string());
         self.keep_offer(Offer::channel(key, &name, &keys));
@@ -1238,6 +1308,7 @@ impl State {
         }
         if self.live.spare.is_empty() { return false; }
         let key = self.live.spare.remove(0);
+        self.live.tried += 1;
         let Some((title, sub)) = self.play.as_ref().map(|p| (p.item.title.clone(), p.item.subtitle.clone())) else { return false };
         self.open_stream(&title, sub, &key);
         true
@@ -1260,6 +1331,16 @@ impl State {
     pub(crate) fn toggle_reminder(&mut self, r: crate::prefs::Reminder) {
         if self.reminded(&r.id) { self.prefs.reminders.retain(|x| x.id != r.id); } else { self.prefs.reminders.push(r); }
         self.prefs.save();
+    }
+
+    /// Sets or takes back the reminder of a programme to come in the guide's row `i`.
+    fn remind_programme(&mut self, i: usize, start: i64) {
+        let g = &self.live;
+        let Some(&ci) = g.rows.get(i) else { return };
+        let ch = &g.data.channels[ci];
+        let Some(x) = g.schedule(ci).iter().find(|x| x.0 == start) else { return };
+        let r = crate::prefs::Reminder { id: reminder_id(&ch.key, start), title: format!("{} on {}", x.2, ch.name), at: start, keys: vec![ch.key.clone()] };
+        self.toggle_reminder(r);
     }
 
     pub(super) fn toggle_team_reminder(&mut self, team: String) {
@@ -1285,11 +1366,28 @@ impl State {
         self.prefs.reminders.retain(|r| t - r.at < 15 * MIN);
         if self.prefs.reminders.len() != old { self.prefs.save(); }
         tx.wake_after_key(rune::WakeKey::new(0x52454d49), Duration::from_secs(20));
-        let Some(r) = next else { return false };
+        let Some(r) = next else { return self.close_finish(tx) };
         self.live.reminded.insert(r.id.clone());
         // Its streams as they are now: they're often named only on the day.
-        let keys = self.live.event(&r.id).and_then(|e| e.best()).map(|w| w.keys.clone()).unwrap_or(r.keys);
-        self.live.banner = Some(Banner { title: r.title, keys, until: self.clock + 45.0 });
+        let offer = self.live.event(&r.id).and_then(sport::best_offer).unwrap_or_else(|| Offer { title: r.title.clone(), ways: if r.keys.is_empty() { vec![] } else { vec![(r.title.clone(), r.keys)] }, ..Default::default() });
+        self.live.banner = Some(Banner { title: r.title, note: "Starting now".into(), offer, until: self.clock + 45.0 });
+        tx.animated();
+        true
+    }
+
+    /// A game of a team there are reminders for has become close: said once, unless it's what is on. Never while its
+    /// score is hidden (`Event::conceal`).
+    fn close_finish(&mut self, tx: &mut Tx) -> bool {
+        if self.live.banner.is_some() { return false; }
+        let id = |e: &Event| format!("close|{}", e.id);
+        let on = self.playing_game().map(|e| e.id.clone());
+        let found = self.live.sport.events.iter().find(|e| e.live && e.close && on.as_ref() != Some(&e.id) && !self.live.reminded.contains(&id(e)) && e.sides.iter().any(|x| self.prefs.remind_teams.contains(&x.id)));
+        let Some((told, banner)) = found.map(|e| (id(e), Banner {
+            title: e.title.clone(), note: ["Close game".to_string()].into_iter().chain(e.score()).chain(e.detail.clone()).collect::<Vec<_>>().join(", "),
+            offer: sport::best_offer(e).unwrap_or_default(), until: self.clock + 30.0,
+        })) else { return false };
+        self.live.reminded.insert(told);
+        self.live.banner = Some(banner);
         tx.animated();
         true
     }
@@ -1302,12 +1400,12 @@ impl Guide {
 /// "76ers at Lakers is starting", over any page and the player.
 pub(super) fn banner(s: &State, w: f32) -> Option<El> {
     let b = s.live.banner.as_ref()?;
-    let (title, keys) = (b.title.clone(), b.keys.clone());
+    let offer = b.offer.clone();
     let wide = (w - 32.0).min(460.0);
     let mut r = glass(row().key("live-banner").w(wide).min_h(60.0).py(10.0).pl(18.0).pr(10.0).gap(12.0).radius(18.0).items_center(), 32.0, 0.8).border(1.0, white(0.18))
-        .child(col().grow(1.0).shrink().gap(2.0).child(label(b.title.clone(), 15.0, 600.0, c(INK)).truncate()).child(label("Starting now", 13.0, 400.0, c(DIM))));
-    if !keys.is_empty() {
-        r = r.child(pick("banner-watch".into(), "Watch", true).stop().on_press(move |s: &mut State| { s.live.banner = None; s.watch_keys(&title, "", &keys); }));
+        .child(col().grow(1.0).shrink().gap(2.0).child(label(b.title.clone(), 15.0, 600.0, c(INK)).truncate()).child(label(b.note.clone(), 13.0, 400.0, c(DIM)).truncate()));
+    if offer.count() > 0 {
+        r = r.child(pick("banner-watch".into(), "Watch", true).stop().on_press(move |s: &mut State| { s.live.banner = None; s.switching(|s| s.watch_offer(&offer)); }));
     }
     r = r.child(el().key("banner-close").size(36.0, 36.0).radius(18.0).center().hover_fill(white(0.14)).cursor(Cursor::Pointer).help("Dismiss")
         .child(icon(&icons::CLOSE, 16.0).color(white(0.8))).press_fill(white(0.24)).stop().on_press(|s: &mut State| s.live.banner = None));
@@ -1337,6 +1435,47 @@ mod tests {
         b.sort();
         b.loaded = true;
         b
+    }
+
+    /// Hidden, a game says nothing of how it's going; asked for, it's all back.
+    #[test]
+    fn a_hidden_score_comes_back_whole() {
+        let side = |score: &str| Club { score: Some(score.into()), lines: vec!["30".into()], ..Default::default() };
+        let mut e = Event { id: "a".into(), live: true, close: true, detail: Some("4th, 2:41".into()), leaders: vec![["Points".into(), "A".into(), "B".into()]], sides: vec![side("108"), side("110")], ..Default::default() };
+        e.conceal(true);
+        assert!(e.score().is_none() && e.detail.is_none() && !e.close && e.leaders.is_empty() && e.sides.iter().all(|x| x.lines.is_empty()));
+        e.conceal(true);
+        e.conceal(false);
+        assert_eq!((e.score().as_deref(), e.detail.as_deref(), e.close, e.leaders.len(), e.sides[1].lines.len()), (Some("108–110"), Some("4th, 2:41"), true, 1, 1));
+        // One to come has nothing to hide.
+        let mut later = Event::default();
+        later.conceal(true);
+        assert!(later.secret.is_none());
+    }
+
+    /// Left and Right in the guide go from programme to programme, not back to one that's over.
+    #[test]
+    fn a_remote_goes_along_a_channels_programmes() {
+        let list: Vec<Prog> = (0..4).map(|n| (n * 30 * MIN, (n + 1) * 30 * MIN, format!("Programme {n}"))).collect();
+        let step = |from: &str, right: bool| guide_beside(&list, "p|1-a", from, 40 * MIN, right).map(|x| x.0);
+        let later = |n: i64| format!("later-p|1-a-{}", n * 30 * MIN);
+        assert_eq!(step("now-p|1-a", true), Some(later(2)));
+        assert_eq!(step(&later(2), true), Some(later(3)));
+        assert_eq!(step(&later(3), true), None);
+        assert_eq!(step(&later(2), false).as_deref(), Some("now-p|1-a"));
+        assert_eq!(step("now-p|1-a", false), None);
+    }
+
+    /// On now's answer: the games as the Sport page has them, and the channels as they come.
+    #[test]
+    fn on_now_reads_its_small_answer() {
+        let feed: NowFeed = serde_json::from_value(serde_json::json!({
+            "listings": [{ "id": "g", "title": "A v B", "sport": "nba", "on": true, "start": 1, "ways": [{ "title": "ESPN", "copies": ["p|1"], "when": "live" }] }],
+            "sports": [{ "key": "nba", "label": "NBA" }], "chosen": { "sports": ["nba"], "teams": [], "regions": [] },
+            "cards": [{ "key": "AU:sbs", "name": "SBS", "keys": ["p|2"], "on": [[0, 9, "News"]] }], "saved": true,
+        })).unwrap();
+        let (sport, cards, saved) = feed.split(5);
+        assert_eq!((sport.events.len(), sport.events[0].best().map(|w| w.keys.len()), cards[0].on.len(), saved), (1, Some(1), 1, true));
     }
 
     /// A country's whole list opened at once builds the rows near the screen, however many channels it has.

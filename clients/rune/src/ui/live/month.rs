@@ -146,6 +146,7 @@ impl State {
             // Part of a month is asked for again soon.
             let at = if made.as_ref().is_some_and(|m| m.0) { at - 870.0 } else { at };
             s.live.months.insert(first, (at, made.map(|m| m.1)));
+            s.conceal_scores();
             tx.instant();
         });
     }

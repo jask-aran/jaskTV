@@ -34,7 +34,13 @@ pub(crate) struct Event {
     pub elsewhere: Vec<String>,
     /// Where it's played.
     pub photo: Option<String>, pub leaders: Vec<[String; 3]>, pub sides: Vec<Club>, pub ways: Vec<Way>,
+    /// How it's going, set aside while scores are hidden.
+    pub secret: Option<Box<Secret>>,
 }
+
+/// What gives a game away: each side's score and periods, who leads, and the words for its stage.
+#[derive(Clone, Default)]
+pub(crate) struct Secret { sides: Vec<(Option<String>, Vec<String>)>, leaders: Vec<[String; 3]>, detail: Option<String>, detail_long: Option<String>, close: bool }
 
 #[derive(Clone, Default, Deserialize)]
 #[serde(default)]
@@ -175,6 +181,18 @@ pub(super) fn month_first(today: i64, ahead: i64) -> i64 {
 /// "January 2027", and "2027-01" as core takes it.
 pub(super) fn month_name(first: i64) -> (String, String) { let (y, m, _) = civil(first); (format!("{} {y}", MONTHS[m - 1]), format!("{y}-{m:02}")) }
 
+/// What the player offers to go to (`/api/live/now`): games on now, as the Sport page has them, and the viewer's channels
+/// with what's on. `saved`: they are channels the viewer chose.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct NowFeed { #[serde(flatten)] on: OnTv, pub cards: Vec<Card>, pub saved: bool }
+
+/// [`NowFeed`] as it's held: the games by id, in order, which are among the Sport page's.
+#[derive(Default)]
+pub(crate) struct Now { pub games: Vec<String>, pub cards: Vec<Card>, pub saved: bool }
+
+impl NowFeed { pub(crate) fn split(self, now: i64) -> (SportFeed, Vec<Card>, bool) { (self.on.feed(now), self.cards, self.saved) } }
+
 impl OnTv {
     pub(crate) fn feed(self, now: i64) -> SportFeed {
         let sports: Vec<SportInfo> = self.sports.into_iter().map(|s| SportInfo { logo: logo_path(s.logo), ..s }).collect();
@@ -290,6 +308,21 @@ impl Table {
 }
 
 impl Event {
+    /// Sets how it's going aside, or puts it back.
+    pub fn conceal(&mut self, hide: bool) {
+        if !hide {
+            let Some(was) = self.secret.take() else { return };
+            for (side, (score, lines)) in self.sides.iter_mut().zip(was.sides) { (side.score, side.lines) = (score, lines); }
+            (self.leaders, self.detail, self.detail_long, self.close) = (was.leaders, was.detail, was.detail_long, was.close);
+        } else if self.secret.is_none() && (self.live || self.done) {
+            let secret = Secret {
+                sides: self.sides.iter_mut().map(|x| (x.score.take(), std::mem::take(&mut x.lines))).collect(),
+                leaders: std::mem::take(&mut self.leaders), detail: self.detail.take(), detail_long: self.detail_long.take(), close: std::mem::take(&mut self.close),
+            };
+            // One with nothing to hide has nothing to show either.
+            if secret.sides.iter().any(|x| x.0.is_some() || !x.1.is_empty()) || !secret.leaders.is_empty() || secret.detail.is_some() { self.secret = Some(Box::new(secret)); }
+        }
+    }
     /// Its days as day numbers: a Test runs across several.
     pub fn day(&self) -> i64 { day_of(self.first_day.unwrap_or(self.start)) }
     pub fn last_day(&self) -> i64 { self.day() + self.days.max(1) - 1 }

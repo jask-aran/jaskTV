@@ -7811,8 +7811,15 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             let overlay_hidden = hidden_native && p.video.as_ref().is_some_and(|v| v.overlay());
             #[cfg(not(engine))]
             let overlay_hidden = false;
-            let now_drawn = ((!playing || hidden_native) && !opening && p.error.is_none())
-                .then(|| ((p.time() * 4.0) as i64, read_to));
+            // A live stream's controls and lists have no running clock: what they show changes by the minute, or with an
+            // answer or a press, which draw them themselves.
+            #[cfg(engine)]
+            let (badge, words) = p.video.as_ref().map_or((false, false), |v| (v.badge().is_some(), v.subtitle_track() >= 0));
+            #[cfg(not(engine))]
+            let (badge, words) = (false, false);
+            let still = p.is_live() && playing && !words && !p.stats_open_active() && p.in_use.holder.is_none();
+            let now_drawn = if opening || p.error.is_some() { None } else if still { Some((ui::live::minute(), badge as i64)) }
+                else { (!playing || hidden_native).then(|| ((p.time() * 4.0) as i64, read_to)) };
             // Overlay backends render subtitles themselves (ExoPlayer's SubtitleView) and
             // their `subtitle_at` is None by design, so asking per poll would only re-read
             // the time for a guaranteed None; non-overlay hidden playback still tracks cues.
@@ -8135,7 +8142,7 @@ fn on_key_inner(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
                             p.shown_until = s.clock + 3.0;
                         }
                         if live {
-                            s.channel(if matches!(ev.key, Key::Left) { -1 } else { 1 });
+                            s.arrow_channel(if matches!(ev.key, Key::Left) { -1 } else { 1 });
                         } else {
                             let step = if tx.key_repeat() {
                                 s.tv_seek_repeat = s.tv_seek_repeat.saturating_add(1);
@@ -8229,7 +8236,7 @@ fn on_key_inner(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
                             return true;
                         }
                         None if live => {
-                            s.channel(if matches!(ev.key, Key::Left) { -1 } else { 1 });
+                            s.arrow_channel(if matches!(ev.key, Key::Left) { -1 } else { 1 });
                             return true;
                         }
                         None => {
@@ -8288,7 +8295,7 @@ fn on_key_inner(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
                         return true;
                     }
                     // Under a live stream's controls is what else is on.
-                    Key::Down if live && !matches!(tx.focused(), Some("player-back" | "quality" | "stream-info" | "retry-playback")) => {
+                    Key::Down if live && !matches!(tx.focused(), Some("player-back" | "quality" | "stream-info" | "retry-playback" | "error-streams" | "error-on-now")) => {
                         let from = tx.focused().unwrap_or("pause").to_string();
                         if !tx.key_repeat() { s.open_on_now(&from, tx); }
                         return true;
@@ -8339,8 +8346,9 @@ fn on_key_inner(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             Key::Escape => { if s.fullscreen { tx.instant(); s.fullscreen = false; tx.set_full_screen(false); } else { s.stop(tx); } return true; }
             Key::Text(k) if !ctrl && !tx.key_repeat() && (k == " " || k.eq_ignore_ascii_case("k")) => { p.toggle(); return true; }
             Key::Text(k) if !ctrl && k.eq_ignore_ascii_case("f") => { tx.instant(); s.fullscreen = !s.fullscreen; tx.set_full_screen(s.fullscreen); return true; }
-            Key::Left if p.is_live() => { s.channel(-1); return true; }
-            Key::Right if p.is_live() => { s.channel(1); return true; }
+            Key::Text(k) if !ctrl && !tx.key_repeat() && k.eq_ignore_ascii_case("c") && p.is_live() => { s.open_on_now("player-on-now", tx); return true; }
+            Key::Left if p.is_live() => { s.arrow_channel(-1); return true; }
+            Key::Right if p.is_live() => { s.arrow_channel(1); return true; }
             Key::PageUp if p.is_live() => { s.channel(1); return true; }
             Key::PageDown if p.is_live() => { s.channel(-1); return true; }
             // Channel keys off live fall through (no seek/scroll claim here, as before).

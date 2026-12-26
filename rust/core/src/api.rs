@@ -1372,6 +1372,7 @@ impl Api {
                 let found = live_pages::channel(core, query.get("key"), query.get("stream"));
                 return Some(found.map_or_else(|| (404, json!({ "error": "no such channel" })), |v| (200, v)));
             }
+            ["live", "now"] => return Some((200, live_pages::now_page(core))),
             ["live", "streams"] => return Some((200, live_pages::streams(core, query.get("k")))),
             ["live", "seen"] => return Some(live_pages::saw(core, body)),
             ["live", "categories"] => return Some((200, live_pages::categories(core))),

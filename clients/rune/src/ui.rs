@@ -8699,7 +8699,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
                         .wrap()
                         .max_w(640.0),
                 )
-                .child(
+                .child(row().gap(10.0).items_center().child(
                     el().key("retry-playback")
                         .h(40.0)
                         .px(20.0)
@@ -8711,7 +8711,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
                         .tv()
                         .on_press(|s: &mut State| s.retry_playback())
                         .child(label("Retry playback", 14.0, 600.0, Color::WHITE)),
-                ),
+                ).children(live::ways_out(s))),
         );
     } else if p.loading() || p.stalled() {
         // A ring turning, bright at one end and fading round to nothing, as the Android player's spinner.
@@ -8731,6 +8731,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
                         .rotate(turn),
                 ),
         );
+        if p.loading() { root = root.children(live::opening(s, p, ring, if tv { 0.85 } else { 1.0 })); }
     }
     // The Sources and Episodes popovers, over the picture — mounted last (see mount_sheets
     // calls at the early return and after the controls) so they paint above the control grid
@@ -9351,7 +9352,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
             .on_press(|s: &mut State, tx: &mut Tx| s.open_player_streams("player-streams", tx)));
     }
     if p.is_live() && dense_plan.episodes {
-        buttons = buttons.child(player_circle(&icons::LIBRARY, "On now", btn).key("player-on-now").tv()
+        buttons = buttons.child(player_circle(&icons::LIBRARY, if on_tv() { "On now" } else { "On now (C)" }, btn).key("player-on-now").tv()
             .on_press(|s: &mut State, tx: &mut Tx| s.open_on_now("player-on-now", tx)));
     }
     // Sources and Episodes popovers (VOD with a known title; episodes only for shows).
@@ -9508,7 +9509,8 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
         };
         bottom.child(buttons.w(bar_w))
     };
-    root = mount_sheets(root.child(top).child(bottom));
+    // On now takes the buttons' place.
+    root = mount_sheets(root.child(top).children((!live::on_now_open(s)).then_some(bottom)));
     if windowed && !phone {
         root = root.child(
             el().key("player-drag")

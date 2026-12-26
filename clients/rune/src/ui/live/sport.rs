@@ -384,6 +384,20 @@ fn flip_detail(s: &mut State, tx: &mut Tx) {
 /// The badges and score, the score by period and the best players, down a picture of where it's played. One still to
 /// come has its time and the reminders; a preview takes the badges' place. Not `full`, only the badges, and the periods
 /// of one being played.
+/// While scores are hidden: this one, asked for.
+fn show_score(e: Ev) -> Option<El> {
+    e.secret.as_ref()?;
+    let id = e.id.clone();
+    Some(pick("show-score".into(), "Show score", false).h(32.0).stop().on_press(move |s: &mut State, tx: &mut Tx| {
+        s.live.revealed.insert(id.clone());
+        s.conceal_scores();
+        // The button goes with the press.
+        let next = if s.live.view == View::Sport { "week-panel-more" } else { s.live.event(&id).map_or("live-back", landing) };
+        land(tx, next.into());
+        tx.instant();
+    }))
+}
+
 fn score_card(s: &State, e: Ev, w: f32, full: bool) -> El {
     let inside = w - 32.0;
     let lines = e.sides.iter().any(|x| !x.lines.is_empty());
@@ -408,6 +422,7 @@ fn score_card(s: &State, e: Ev, w: f32, full: bool) -> El {
         }
     };
     let mut parts = vec![top];
+    parts.extend(show_score(e).map(|b| row().child(b)));
     if lines && (full || e.live) { parts.push(periods_view(e, inside)); }
     if full && !e.leaders.is_empty() { parts.push(leaders_view(e, inside)); }
     parts.extend(super::preview::button(s, e).map(|b| row().child(b)));
@@ -464,6 +479,7 @@ fn remote_panel(s: &State, e: Ev, inside: f32, full: bool) {
     if teams { remote_row(s, line("more"), vec!["week-panel-more".into()], None, card); }
     if full && table_sides(s, e).is_some() { remote_row(s, line("table"), vec!["standings-0".into(), "standings-1".into()], None, card); }
     let mut left: Vec<String> = Vec::new();
+    if e.secret.is_some() { left.push("show-score".into()); }
     if super::preview::offered(e) { left.push("preview".into()); }
     if !(e.live || e.done || e.untimed || e.all_day) {
         left.push("remind".into());
@@ -569,7 +585,8 @@ fn placing(s: &State, e: Ev, club: &Club) -> Option<String> {
 /// The numbers behind a game, a side to each half: the players' box score, or before it starts how each has been going
 /// and who is out; then how the two compare. None where the schedule has no more than the score.
 fn facts(s: &State, e: Ev, w: f32) -> Option<El> {
-    if e.sides.len() != 2 { return None; }
+    // The box score says who won.
+    if e.sides.len() != 2 || e.secret.is_some() { return None; }
     let d = match s.live.details.get(&e.id) {
         Some((_, Some(d))) => d,
         Some((at, None)) if *at > 0.0 => return None,
@@ -1266,7 +1283,8 @@ pub(super) fn game_page(s: &State, id: &str, w: f32, _h: f32) -> El {
         let on = match day - g.today() { 0 => "today".to_string(), 1 => "tomorrow".into(), _ => format!("{} {}", weekday(day), date_short(day)) };
         format!("{}, {on} {}{}", about(s, e), at_time(e), if (1..24 * HOUR).contains(&left) { format!(". Starts in {}", length(left)) } else { String::new() })
     };
-    body = body.child(label(e.title.clone(), 24.0, 700.0, c(INK)).wrap()).child(row().gap(10.0).items_center().child(label(when, 14.0, 400.0, c(DIM)).wrap().shrink()).children(e.close.then(close_tag)));
+    body = body.child(label(e.title.clone(), 24.0, 700.0, c(INK)).wrap()).child(row().gap(10.0).items_center().child(label(when, 14.0, 400.0, c(DIM)).wrap().shrink()).children(e.close.then(close_tag)))
+        .children(show_score(e).map(|b| row().child(b)));
     if e.live && !two {
         if let Some(b) = e.best() {
             let (offer, ask) = (offer_way(e, b), !b.stations.is_empty());
@@ -1624,7 +1642,17 @@ pub(super) fn choose_page(s: &State, w: f32) -> El {
     }).collect();
     let next = others.first().map_or(String::new(), |r| format!("pick-region-{r}"));
     if !all && !others.is_empty() { list.push(pick("more-countries".into(), "More countries", false).stop().on_press(move |s: &mut State, tx: &mut Tx| show_more(s, tx, "countries", &next))); }
+    let hide = s.prefs.hide_scores;
+    remote_row(s, "choose-scores".into(), vec!["choose-scores".into()], None, None);
+    let scores = pick("choose-scores".into(), "Hide scores", hide).stop().on_press(|s: &mut State, tx: &mut Tx| {
+        s.prefs.hide_scores = !s.prefs.hide_scores;
+        s.prefs.save();
+        s.live.revealed.clear();
+        s.conceal_scores();
+        tx.instant();
+    });
     page.child(heading("Countries", Some("Their channels and streams come first".into())).pt(10.0)).child(row().w(p.width).gap(10.0).flex_wrap().children(list))
+        .child(heading("Scores", Some("On this device".into())).pt(10.0)).child(row().child(scores))
 }
 
 /// What a game with no stream or channel says: nothing final while the channel lists are still on their way.

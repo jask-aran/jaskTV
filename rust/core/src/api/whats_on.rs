@@ -143,14 +143,40 @@ impl WhatsOn {
             && self.answer.lock().unwrap().as_ref().is_some_and(|(at, c, _)| at.elapsed() < FRESH && c == choices)
     }
 
-    pub(super) fn get(&self, core: &Core) -> Value {
-        let choices = choices(core);
+    /// Has the answer for `choices` made again when it's due. Whether it isn't.
+    fn keep(&self, core: &Core, choices: &Choices) -> bool {
         let names = choices.sports.iter().flat_map(|k| [Some(k.clone()), sport_by_key(k).map(|s| s.label.to_string())]).flatten().collect();
         core.provider.want_slots(names, choices.regions.clone());
-        let current = self.current(core, &choices);
+        let current = self.current(core, choices);
         if !current {
             self.ask();
         }
+        current
+    }
+
+    /// The games being played that there's a stream of, for the player: a few, those of followed teams first and then
+    /// the close ones. The answer has the shape of [`WhatsOn::get`]'s, and nothing is worked out for it.
+    pub(super) fn playing(&self, core: &Core) -> Value {
+        let choices = choices(core);
+        self.keep(core, &choices);
+        let held = self.answer.lock().unwrap().as_ref().map(|a| a.2.clone());
+        let held = held.or_else(|| core.api.views.get(VIEW).map(Arc::new));
+        let teams = followed_teams(core);
+        let mut games: Vec<Value> = held.as_ref().and_then(|v| v["listings"].as_array()).map_or_else(Vec::new, |all| playing(all, &choices.sports, &teams));
+        let trouble = super::live_pages::trouble(core);
+        for way in games.iter_mut().filter_map(|l| l.get_mut("ways").and_then(Value::as_array_mut)).flatten() {
+            super::live_pages::troubled_last(way, &trouble);
+        }
+        let mut infos = sports();
+        if let Some(all) = infos.as_array_mut() {
+            all.retain(|s| games.iter().any(|g| g["sport"] == s["key"]));
+        }
+        json!({"listings": games, "sports": infos, "chosen": {"sports": choices.sports, "teams": teams, "regions": choices.regions}})
+    }
+
+    pub(super) fn get(&self, core: &Core) -> Value {
+        let choices = choices(core);
+        let current = self.keep(core, &choices);
         let held = self.answer.lock().unwrap().clone();
         // The last launch's answer is one, until this launch has its own.
         let mut v = match held {
@@ -159,6 +185,13 @@ impl WhatsOn {
             Some((_, _, v)) => still_wanted((*v).clone(), &choices.sports),
             None => core.api.views.get(VIEW).unwrap_or_else(|| json!({"listings": []})),
         };
+        let trouble = super::live_pages::trouble(core);
+        if !trouble.is_empty() {
+            let listings = v["listings"].as_array_mut().into_iter().flatten();
+            for way in listings.filter_map(|l| l.get_mut("ways").and_then(Value::as_array_mut)).flatten() {
+                super::live_pages::troubled_last(way, &trouble);
+            }
+        }
         // Its slots are being brought up to date too: the page asks again shortly.
         v["loading"] = json!(!current || core.provider.slots_due());
         v["streams_loading"] = json!(core.provider.live_lists_due());
@@ -662,6 +695,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_player_is_offered_the_viewers_own_games_first() {
+        let game = |id: &str, sport: &str, side: &str, on: bool, close: bool, when: &str| {
+            json!({"id": id, "sport": sport, "on": on, "finished": false, "start": 1, "ways": [{"when": when}], "event": {"close": close, "sides": [{"id": side}]}})
+        };
+        let all = [
+            game("other", "nba", "nba:1", true, false, "live"),
+            game("close", "nba", "nba:2", true, true, "live"),
+            game("mine", "nba", "nba:3", true, false, "live"),
+            game("later", "nba", "nba:3", false, false, "live"),
+            game("replay", "nba", "nba:3", true, false, "replay"),
+            game("unfollowed", "nfl", "nfl:3", true, true, "live"),
+        ];
+        let out = playing(&all, &["nba".into()], &["nba:3".into()]);
+        assert_eq!(out.iter().map(|g| g["id"].as_str().unwrap()).collect::<Vec<_>>(), ["mine", "close", "other"]);
+    }
+
+    #[test]
     fn a_venues_picture_is_a_photograph_of_a_venue() {
         let page = |index: i64, about: &str, url: &str| json!({"index": index, "description": about, "thumbnail": {"source": url}});
         let v = json!({"query": {"pages": {
@@ -692,6 +742,25 @@ fn sports() -> Value {
         })
     };
     SPORTS.iter().map(one).collect()
+}
+
+/// The most games the player offers to go to.
+const PLAYING: usize = 12;
+
+/// Of `all`, those on now that can be watched, the viewer's teams' first.
+fn playing(all: &[Value], sports: &[String], teams: &[String]) -> Vec<Value> {
+    let on = |l: &&Value| {
+        l["on"] == true && l["finished"] != true
+            && l["sport"].as_str().is_some_and(|s| sports.iter().any(|w| w == s))
+            && l["ways"].as_array().is_some_and(|w| w.iter().any(|w| w["when"] != "replay"))
+    };
+    let mine = |l: &Value| {
+        let sides = l["event"]["sides"].as_array();
+        sides.is_some_and(|all| all.iter().any(|x| x["id"].as_str().is_some_and(|id| teams.iter().any(|t| t == id))))
+    };
+    let mut out: Vec<&Value> = all.iter().filter(on).collect();
+    out.sort_by_key(|l| (!mine(l), l["event"]["close"] != true, l["start"].as_i64().unwrap_or(i64::MAX)));
+    out.into_iter().take(PLAYING).cloned().collect()
 }
 
 /// The teams whose games come first (`sport:number`, as the schedules give them).

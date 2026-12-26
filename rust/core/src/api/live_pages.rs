@@ -2,6 +2,8 @@
 //!
 //!  - `GET /api/live/tv`: the viewer's channels (or their country's main ones), films, news and the like, with what is
 //!    on each; pictures for those programmes; last night's to catch up on; the 24/7 channels;
+//!  - `GET /api/live/now`: what the player offers to go to: games on now and the viewer's channels, only what a card
+//!    of each needs;
 //!  - `GET /api/live/channels?region=`: a country's channels, one row each, as its line-up orders them;
 //!  - `GET /api/live/channel?key=` (or `?stream=`, one of its streams): one channel's streams, regional versions and
 //!    sisters;
@@ -58,6 +60,9 @@ struct Seen {
     at: i64,
 }
 
+/// How long a stream that wouldn't open is tried after the others. Providers mend them, so not for long.
+const TROUBLE: i64 = 2 * HOUR;
+
 /// How many streams are remembered; the ones played longest ago go first.
 const SEEN: usize = 600;
 
@@ -83,6 +88,19 @@ impl Pages {
             let saved = std::fs::read(seen_file(core)).ok();
             saved.and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
         }))
+    }
+}
+
+/// The streams that wouldn't open here a short while ago.
+pub(super) fn trouble(core: &Core) -> HashSet<String> {
+    let from = now_ms() - TROUBLE;
+    core.api.live_pages.with_seen(core, |all| all.iter().filter(|(_, s)| !s.ok && s.at > from).map(|(k, _)| k.clone()).collect())
+}
+
+/// Puts the streams that wouldn't open after the rest of a way's, as they were otherwise.
+pub(super) fn troubled_last(way: &mut Value, trouble: &HashSet<String>) {
+    if let Some(copies) = way.get_mut("copies").and_then(Value::as_array_mut) {
+        copies.sort_by_key(|k| k.as_str().is_some_and(|k| trouble.contains(k)));
     }
 }
 
@@ -129,6 +147,8 @@ struct Shown<'a> {
     all: &'a Channels,
     stations: &'a [live::Stations],
     now: i64,
+    /// Streams to try last ([`trouble`]).
+    trouble: HashSet<String>,
 }
 
 impl<'a> Shown<'a> {
@@ -166,7 +186,7 @@ impl<'a> Shown<'a> {
     fn streams(&self, i: usize, first: Option<&str>) -> Vec<(&'a str, u32)> {
         let c = &self.all.channels[i];
         let mut out: Vec<(&str, u32)> = c.copies.iter().map(String::as_str).zip(c.qualities.iter().copied()).collect();
-        out.sort_by_key(|(k, q)| (Some(*k) != first, *q > 400, std::cmp::Reverse(*q)));
+        out.sort_by_key(|(k, q)| (self.trouble.contains(*k), Some(*k) != first, *q > 400, std::cmp::Reverse(*q)));
         out
     }
 
@@ -276,7 +296,7 @@ fn genre_word(g: Genre) -> &'static str {
 pub(super) fn channels(core: &Core, region: Option<&String>) -> Value {
     let (stations, guide_loading) = core.api.live.stations(core);
     let Some(all) = core.api.whats_on.channels() else { return json!({"loading": true}) };
-    let shown = Shown { all: &all, stations: &stations, now: now_ms() };
+    let shown = Shown { all: &all, stations: &stations, now: now_ms(), trouble: trouble(core) };
     let homes = homes(core, &all);
     let region = region.cloned().or_else(|| homes.first().cloned()).unwrap_or_default();
     let mut list: Vec<_> = (0..all.channels.len())
@@ -317,7 +337,7 @@ pub(super) fn channels(core: &Core, region: Option<&String>) -> Value {
 pub(super) fn channel(core: &Core, key: Option<&String>, stream: Option<&String>) -> Option<Value> {
     let (stations, _) = core.api.live.stations(core);
     let all = core.api.whats_on.channels()?;
-    let shown = Shown { all: &all, stations: &stations, now: now_ms() };
+    let shown = Shown { all: &all, stations: &stations, now: now_ms(), trouble: trouble(core) };
     let at = all.channels.iter().position(|c| Some(&c.key) == key || stream.is_some_and(|s| c.copies.contains(s)))?;
     let name = shown.name(at);
     let homes = homes(core, &all);
@@ -502,7 +522,7 @@ pub(super) fn tv(core: &Core) -> Value {
             return (**v).clone();
         }
     }
-    let shown = Shown { all: &all, stations: &stations, now: now_ms() };
+    let shown = Shown { all: &all, stations: &stations, now: now_ms(), trouble: trouble(core) };
     let mut v = tv_page(&shown, &from.regions, &mine, index.as_deref());
     // After a start the guide takes longer to read than the channels: the last answer's programmes until it has.
     if guide_loading && stations.iter().all(|s| s.schedules.is_empty()) {
@@ -760,6 +780,61 @@ pub(super) fn categories(core: &Core) -> Value {
     json!(core.api.live.categories(core))
 }
 
+/// The most channels the player offers to go to.
+const NOW: usize = 16;
+
+/// What the player offers to go to without leaving it. By what the viewer follows and watches: games of their sports,
+/// their teams' first (`WhatsOn::playing`), and their channels in their order, then those they watched last. It's asked
+/// for while something plays, so nothing is worked out for it that isn't already here.
+pub(super) fn now_page(core: &Core) -> Value {
+    let mut out = core.api.whats_on.playing(core);
+    let (stations, _) = core.api.live.stations(core);
+    let mut cards: Vec<Value> = Vec::new();
+    let mut saved = false;
+    if let Some(all) = core.api.whats_on.channels() {
+        let shown = Shown { all: &all, stations: &stations, now: now_ms(), trouble: trouble(core) };
+        let mut list: Vec<(usize, Option<String>)> = mine(core, &all).into_iter().map(|(i, k)| (i, Some(k))).collect();
+        saved = !list.is_empty();
+        for i in watched(core, &all) {
+            if !list.iter().any(|x| x.0 == i) {
+                list.push((i, None));
+            }
+        }
+        cards = list.iter().take(NOW).map(|(i, first)| shown.card(*i, first.as_deref())).collect();
+    }
+    // Nothing saved or watched yet: the TV page's, when it has been made.
+    if cards.is_empty() {
+        if let Some((_, _, v)) = core.api.live_pages.tv.lock().unwrap().as_ref() {
+            let places = v["lead"].as_array().into_iter().chain(v["main"].as_array()).flatten();
+            cards = places.filter_map(|i| v["cards"].get(i.as_u64()? as usize)).take(NOW).cloned().collect();
+        }
+    }
+    let now = now_ms();
+    for card in &mut cards {
+        if let Some(on) = card.get_mut("on").and_then(Value::as_array_mut) {
+            on.retain(|p| p[1].as_i64().is_some_and(|end| end > now));
+            on.truncate(2);
+        }
+    }
+    out["cards"] = json!(cards);
+    out["saved"] = json!(saved);
+    out
+}
+
+/// The channels whose streams played here, the latest first.
+fn watched(core: &Core, all: &Channels) -> Vec<usize> {
+    let mut keys: Vec<(i64, String)> =
+        core.api.live_pages.with_seen(core, |seen| seen.iter().filter(|(_, s)| s.ok).map(|(k, s)| (s.at, k.clone())).collect());
+    keys.sort_by(|a, b| b.cmp(a));
+    keys.truncate(3 * NOW);
+    let wanted: HashSet<&str> = keys.iter().map(|k| k.1.as_str()).collect();
+    let mut of: HashMap<&str, usize> = HashMap::new();
+    for (i, c) in all.channels.iter().enumerate().filter(|_| !wanted.is_empty()) {
+        of.extend(c.copies.iter().filter(|k| wanted.contains(k.as_str())).map(|k| (k.as_str(), i)));
+    }
+    keys.iter().filter_map(|k| of.get(k.1.as_str()).copied()).collect()
+}
+
 /// `{cards: [channel keys, in order]}`: the viewer's channels as the picker left them. Only what changed is written.
 pub(super) fn set_mytv(core: &Core, body: Option<&[u8]>) -> (u16, Value) {
     let asked = body.and_then(|b| serde_json::from_slice::<Value>(b).ok());
@@ -803,6 +878,17 @@ pub(super) fn set_mytv(core: &Core, body: Option<&[u8]>) -> (u16, Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stream_that_wouldnt_open_is_tried_last() {
+        let mut way = json!({"copies": ["a", "b", "c"]});
+        troubled_last(&mut way, &HashSet::from(["a".to_string()]));
+        assert_eq!(way["copies"], json!(["b", "c", "a"]));
+        // One without copies is left alone.
+        let mut none = json!({"title": "Replay"});
+        troubled_last(&mut none, &HashSet::from(["a".to_string()]));
+        assert_eq!(none["title"], "Replay");
+    }
 
     #[test]
     fn a_stream_that_wont_open_keeps_what_it_was() {
