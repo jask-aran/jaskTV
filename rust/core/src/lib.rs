@@ -938,6 +938,11 @@ fn serve(cfg: Config, server: Arc<Server>, port: u16, launch_token: Option<Strin
                 std::thread::spawn(move || c.scan_media());
             }
         }));
+        let weak = Arc::downgrade(&core);
+        *l.may.lock().unwrap() = Some(Box::new(move |item| match weak.upgrade() {
+            Some(core) => api::may_save(&core, item.source_key.as_deref(), &item.source),
+            None => library::May::Wait,
+        }));
         std::thread::spawn(move || l.run());
     }
     // Your own media: scanned at start and every half hour (new files appear on their own).

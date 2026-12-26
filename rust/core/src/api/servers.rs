@@ -151,6 +151,7 @@ fn probe_tailnet(agent: &ureq::Agent, ip: &str) -> Option<Value> {
 
 fn probe(agent: &ureq::Agent, server: &ServerRecord) -> ((bool, bool, bool), Value) {
     let auth = format!("Bearer {}", server.secret);
+    let mut refused = false;
     for (public, bases) in [(false, &server.near), (true, &server.far)] {
         for base in bases {
             if server.secret.is_empty() {
@@ -169,6 +170,10 @@ fn probe(agent: &ureq::Agent, server: &ServerRecord) -> ((bool, bool, bool), Val
             }) else {
                 continue;
             };
+            if h["core"] == true && !h["provider"].is_object() {
+                // It says only its name: this secret isn't its secret any more.
+                refused = true;
+            }
             if h["core"] != true || !h["provider"].is_object() {
                 continue;
             }
@@ -190,6 +195,7 @@ fn probe(agent: &ureq::Agent, server: &ServerRecord) -> ((bool, bool, bool), Val
                 let shows = library.owned.iter().filter(|c| c.show).count();
                 Some(((library.owned.len() - shows) as u64, shows as u64))
             });
+            refused_since(&server.name, false);
             return (
                 (false, server.helper, public),
                 summary(&server.name, Some(public), &h, library),
@@ -198,8 +204,24 @@ fn probe(agent: &ureq::Agent, server: &ServerRecord) -> ((bool, bool, bool), Val
     }
     (
         (true, server.helper, true),
-        json!({ "name": server.name, "reachable": false }),
+        json!({ "name": server.name, "reachable": false, "refused": refused_since(&server.name, refused) }),
     )
+}
+
+/// Since when `name` has turned this device's secret down (unix ms). None: it doesn't, or can't be reached.
+fn refused_since(name: &str, refused: bool) -> Option<i64> {
+    static SINCE: std::sync::Mutex<Vec<(String, i64)>> = std::sync::Mutex::new(Vec::new());
+    let mut all = SINCE.lock().unwrap();
+    if !refused {
+        all.retain(|(n, _)| n != name);
+        return None;
+    }
+    if let Some((_, at)) = all.iter().find(|(n, _)| n == name) {
+        return Some(*at);
+    }
+    let now = crate::link::now_ms();
+    all.push((name.to_string(), now));
+    Some(now)
 }
 
 fn counts(library: &Value) -> Option<(u64, u64)> {
@@ -221,4 +243,34 @@ fn summary(name: &str, public: Option<bool>, h: &Value, library: Option<(u64, u6
             "show_summary": h["matching"]["show_summary"].as_str().unwrap_or_default()
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_server_that_turns_this_devices_secret_down_says_so() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", server.server_addr().to_ip().unwrap());
+        std::thread::spawn(move || {
+            for r in server.incoming_requests() {
+                let known = r.headers().iter().any(|h| h.field.equiv("Authorization") && h.value.as_str() == "Bearer good");
+                // As core's /health does it: without the secret only what it is.
+                let body = if known { json!({ "core": true, "name": "PC", "provider": {}, "library": { "films": 1, "shows": 2 } }) } else { json!({ "core": true, "name": "PC" }) };
+                let _ = r.respond(tiny_http::Response::from_string(body.to_string()));
+            }
+        });
+        let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(4)).build();
+        let ask = |secret: &str, base: &str| probe(&agent, &ServerRecord { name: "Test PC".into(), helper: false, secret: secret.into(), near: vec![base.into()], far: vec![] }).1;
+        assert_eq!(ask("good", &base)["reachable"], true);
+        let first = ask("old", &base);
+        assert!(first["reachable"] == false && first["refused"].as_i64().is_some_and(|t| t > 0));
+        assert_eq!(ask("old", &base)["refused"], first["refused"], "since the first time");
+        assert_eq!(ask("good", &base)["reachable"], true);
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let hangs_up = format!("http://{}", l.local_addr().unwrap());
+        std::thread::spawn(move || l.incoming().for_each(drop));
+        assert!(ask("old", &hangs_up)["refused"].is_null(), "out of reach is something else");
+    }
 }

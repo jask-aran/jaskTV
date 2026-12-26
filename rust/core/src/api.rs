@@ -4413,12 +4413,30 @@ fn background(core: &Core, login: &str, kind: Kind, wait: Duration) -> Option<Le
         if !crate::logins::free_of_others(login) {
             return Leave::No;
         }
-        if free || core.provider.idle_ok(login) {
+        // A person asked for a save: a count alone, often our own last stream, doesn't stop it.
+        if free || kind == Kind::Save || core.provider.idle_ok(login) {
             Leave::Yes
         } else {
             Leave::Counted
         }
     })
+}
+
+/// Whether the library may fetch a copy now (library.rs): one from a playlist only while no more of the account's
+/// devices play than leave it a stream.
+pub(crate) fn may_save(core: &Arc<Core>, key: Option<&str>, address: &str) -> crate::library::May {
+    use crate::library::{May, Permit};
+    let Some(login) = key.and_then(|k| login_of(core, k)).or_else(|| core.provider.login_at(address)) else {
+        return May::Go(None);
+    };
+    if core.provider.streams_allowed(&login) > 1 {
+        let core = core.clone();
+        let full = move || crate::logins::watching(&login) >= core.provider.streams_allowed(&login);
+        return if full() { May::Wait } else { May::Go(Some(Permit { stopped: Box::new(full), held: None })) };
+    }
+    let Some(lease) = background(core, &login, Kind::Save, Duration::ZERO) else { return May::Wait };
+    let stop = lease.stop.clone();
+    May::Go(Some(Permit { stopped: Box::new(move || stop.stopped()), held: Some(Box::new(lease)) }))
 }
 
 /// A Location header for an address from a playlist or a provider. What a header can't carry (spaces, line breaks,

@@ -515,6 +515,19 @@ impl Provider {
         self.deltas.as_ref()?.since(source, "get_live_streams", since).map(|(changed, _, now)| (changed, now))
     }
 
+    /// The login a saved address goes through: its playlist's server and user name are in it.
+    pub fn login_at(&self, address: &str) -> Option<String> {
+        self.link.synced(|s| {
+            s.playlists.values().find_map(|p| {
+                let t = |k: &str| p[k].as_str().unwrap_or("");
+                let rest = address.strip_prefix(t("url").trim_end_matches('/')).filter(|r| !t("url").is_empty() && r.starts_with('/'))?;
+                let user = t("username");
+                let named = !user.is_empty() && rest.split(['/', '?', '&', '=']).any(|part| part == user || part == crate::search::enc(user));
+                named.then(|| source_key(t("kind"), t("url"), user))
+            })
+        })
+    }
+
     /// Whether `text` holds a playlist's user name or password (ones too short to tell from a number aren't looked for).
     pub fn names_a_login(&self, text: &str) -> bool {
         self.link.synced(|s| {

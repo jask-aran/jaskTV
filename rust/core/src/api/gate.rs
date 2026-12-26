@@ -52,6 +52,16 @@ pub(crate) enum Leave {
 pub(crate) enum Kind {
     Idle,
     Look,
+    /// Saving a film to the library: a person asked for it, but whoever plays goes first.
+    Save,
+}
+
+impl Kind {
+    /// Whether this ends at once for `other`. Reading a file's details waits for a save to pause by itself: closing and
+    /// opening a stream for every page would cost the save minutes each time.
+    fn yields(self, other: Kind) -> bool {
+        self == Kind::Idle && other != Kind::Idle
+    }
 }
 
 /// Stops a piece of work from another thread: the program it runs is killed, which closes its connection.
@@ -327,7 +337,7 @@ impl Gate {
             }
             match state.logins.get(login).and_then(|l| l.holder.as_ref()) {
                 None => return true,
-                Some(h) if h.kind < kind => h.stop.stop(),
+                Some(h) if h.kind.yields(kind) => h.stop.stop(),
                 Some(_) => return false,
             }
             let left = until.saturating_duration_since(Instant::now());
@@ -345,7 +355,11 @@ impl Gate {
         let mut out = Vec::new();
         for (login, l) in &state.logins {
             if let Some(h) = l.holder.as_ref().filter(|h| h.open) {
-                let kind = if h.kind == Kind::Look { Use::Details } else { Use::Idle };
+                let kind = match h.kind {
+                    Kind::Look => Use::Details,
+                    Kind::Save => Use::Save,
+                    Kind::Idle => Use::Idle,
+                };
                 out.push(Held { id: h.id, login: login.clone(), kind, live: false, since: h.since });
             }
             if let Some(p) = state.at_play(login).filter(|_| wanted) {
@@ -475,7 +489,7 @@ impl Gate {
                     recent(l.released, LAG),
                 );
             };
-            if h.kind < kind {
+            if h.kind.yields(kind) {
                 h.stop.stop();
             }
             let left = deadline.saturating_duration_since(Instant::now());
@@ -1019,6 +1033,26 @@ mod tests {
         drop(g.background("a", Kind::Look, NOW, |_| Leave::Yes));
         assert!(g.background("a", Kind::Look, NOW, |_| Leave::Counted).is_some());
         assert!(g.background("a", Kind::Look, NOW, |_| Leave::No).is_none());
+    }
+
+    #[test]
+    fn a_save_gives_way_to_players_and_not_to_pages() {
+        let g = quiet();
+        let save = g.background("a", Kind::Save, NOW, |_| Leave::Yes).unwrap();
+        assert!(g.background("a", Kind::Look, NOW, |_| Leave::Yes).is_none() && save.ok(), "a page waits its turn");
+        assert!(!g.make_way("a", Kind::Look) && save.ok());
+        g.away("b");
+        assert!(save.ok(), "another login");
+        g.away("a");
+        assert!(!save.ok(), "someone watches on another device");
+        drop(save);
+        let g = quiet();
+        let idle = g.background("a", Kind::Idle, NOW, |_| Leave::Yes).unwrap();
+        assert!(g.background("a", Kind::Save, NOW, |_| Leave::Yes).is_none() && !idle.ok(), "fingerprinting leaves at once");
+        drop(idle);
+        let save = g.background("a", Kind::Save, NOW, |_| Leave::Yes).unwrap();
+        g.play("a", "movie|1", HERE, 1);
+        assert!(!save.ok());
     }
 
     #[test]
