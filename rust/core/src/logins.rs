@@ -489,10 +489,14 @@ pub(crate) fn claim(core: &Core, login: &str, kind: Kind) -> Option<bool> {
     v["leave"].as_bool()
 }
 
-/// What a file is, from the home server, which reads it once for every device. None: it doesn't know, or not soon.
+/// What a file is, from the home server, which reads it once for every device, or with none from the device that reads
+/// for the others (home.rs). None: it doesn't know, or not soon.
 pub fn details(core: &Core, key: &str) -> Option<Value> {
-    let v = ask(core, |base| AGENT.get(&format!("{base}/api/probe?k={}", crate::search::enc(key))), None, Duration::from_secs(8))?;
-    v["duration"].is_number().then_some(v)
+    let path = format!("/api/probe?k={}", crate::search::enc(key));
+    let known = |got: crate::home::Got| serde_json::from_slice::<Value>(&got.body).ok().filter(|v| v["duration"].is_number());
+    // A device that can't read files itself waits as long as the reading takes.
+    let within = Duration::from_secs(if crate::skips::tools().is_some() { 8 } else { 25 });
+    crate::home::get(&path, within).and_then(known)
 }
 
 /// How long after a film was opened the app's player has to say that it plays it.
@@ -571,9 +575,33 @@ pub fn served(core: &Core) -> bool {
 static AGENT: std::sync::LazyLock<ureq::Agent> =
     std::sync::LazyLock::new(|| ureq::AgentBuilder::new().redirects(0).timeout_connect(Duration::from_millis(1500)).build());
 
+/// Whether there is a home server to ask: one is known, and it wasn't out of reach moments ago.
+pub(crate) fn reachable(core: &Core) -> bool {
+    server(core).is_some() && !AWAY.lock().unwrap().is_some_and(|at| at.elapsed() < Duration::from_secs(30))
+}
+
+/// What the home server has at `path`; of a list, only its changes.
+pub(crate) fn fetch(core: &Core, path: &str, within: Duration) -> Option<crate::home::Got> {
+    ask_as(core, |base| AGENT.get(&format!("{base}{path}")), None, within, |r| {
+        let delta = r.header("X-Core-Delta").is_some();
+        let now = r.header("X-Core-Now").and_then(|t| t.parse().ok());
+        if path.contains("since=") && !delta {
+            // The whole list: tens of MB, and not what was asked for.
+            return None;
+        }
+        let mut body = Vec::new();
+        std::io::Read::read_to_end(&mut std::io::Read::take(r.into_reader(), 32 << 20), &mut body).ok()?;
+        Some(crate::home::Got { body, delta, now })
+    })
+}
+
+fn ask(core: &Core, request: impl Fn(&str) -> ureq::Request, body: Option<&Value>, within: Duration) -> Option<Value> {
+    ask_as(core, request, body, within, |r| r.into_json().ok())
+}
+
 /// One request to the server, at the first of its addresses that answers; that one is asked first the next time. When
 /// none does, nobody waits for it again for half a minute.
-fn ask(core: &Core, request: impl Fn(&str) -> ureq::Request, body: Option<&Value>, within: Duration) -> Option<Value> {
+fn ask_as<T>(core: &Core, request: impl Fn(&str) -> ureq::Request, body: Option<&Value>, within: Duration, read: impl Fn(ureq::Response) -> Option<T>) -> Option<T> {
     static LAST: Mutex<String> = Mutex::new(String::new());
     if AWAY.lock().unwrap().is_some_and(|at| at.elapsed() < Duration::from_secs(30)) {
         return None;
@@ -590,7 +618,7 @@ fn ask(core: &Core, request: impl Fn(&str) -> ureq::Request, body: Option<&Value
         match r {
             Ok(r) => {
                 *LAST.lock().unwrap() = base;
-                return r.into_json().ok();
+                return read(r);
             }
             // It answered, but not with that (an older server, or it can't say): its other addresses won't either.
             Err(ureq::Error::Status(..)) => return None,

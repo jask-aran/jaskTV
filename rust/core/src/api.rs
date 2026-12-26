@@ -1761,8 +1761,8 @@ impl Api {
         let (api, core) = (self.clone(), core.clone());
         std::thread::spawn(move || {
             let mut rest = Some(Duration::from_secs(600));
-            // The home server reads for every device: an app only where there is none.
-            let served = core.link.in_app() && crate::logins::served(&core);
+            // The home server reads for every device, or with none the keeper (home.rs): an app only where it is that.
+            let served = core.link.in_app() && (crate::logins::served(&core) || crate::home::another_reads(&core));
             if served {
                 rest = Some(Duration::from_secs(60));
             }
@@ -2926,8 +2926,25 @@ impl Api {
                 self.probes_rev.fetch_add(1, Ordering::Relaxed);
                 return known();
             }
-            self.read_probe(core, ix, key, Ask::Look(wait.saturating_sub(started.elapsed())), by)
+            self.probe_here(core, ix, key, wait.saturating_sub(started.elapsed()))
         })
+    }
+
+    /// Reads it on this device, for whoever asks. Apart from what waits for another device's answer: two devices that
+    /// ask each other must not wait for each other.
+    fn probe_here(&self, core: &Core, ix: &Index, key: &str, wait: Duration) -> Option<Value> {
+        self.probe_loads.get(format!("here|{key}").into(), || {
+            if let Some(mut v) = self.probes.lock().unwrap().get(key).cloned() {
+                self.overlay_skips(core, key, &mut v);
+                return Some(v);
+            }
+            self.read_probe(core, ix, key, Ask::Look(wait), None)
+        })
+    }
+
+    /// A file's details for a linked device (home.rs).
+    pub(crate) fn details_here(&self, core: &Core, key: &str) -> Option<Value> {
+        self.probe_here(core, &*self.index()?, key, Duration::from_secs(15))
     }
 
     fn read_probe(&self, core: &Core, ix: &Index, key: &str, ask: Ask, by: Option<std::net::IpAddr>) -> Option<Value> {

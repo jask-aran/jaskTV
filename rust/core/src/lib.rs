@@ -15,12 +15,14 @@ mod cache;
 mod deltas;
 mod flight;
 mod handoff;
+mod home;
 mod images;
 mod library;
 mod media;
 mod update;
 pub use handoff::CastItem;
 mod lanpeer;
+pub use home::set_device_state;
 pub use lanpeer::{on_remote_command, set_presence};
 mod link;
 mod logins;
@@ -924,6 +926,7 @@ fn serve(cfg: Config, server: Arc<Server>, port: u16, launch_token: Option<Strin
         std::thread::spawn(move || core.api.clone().run(core));
     }
     logins::start(&core);
+    home::start(&core);
     if let Some(l) = core.library.clone() {
         let link = core.link.clone();
         *l.own_token.lock().unwrap() = Some(Box::new(move |url| link.token_for(url)));

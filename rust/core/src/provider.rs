@@ -105,6 +105,8 @@ pub struct Provider {
     /// The followed sports' names and the viewer's countries: whose event categories are read first.
     slots_first: Mutex<(Vec<String>, Vec<String>)>,
     slots_done: std::sync::atomic::AtomicI64,
+    /// When they were last read from the provider, not copied.
+    slots_read: std::sync::atomic::AtomicI64,
     slots_version: std::sync::atomic::AtomicU64,
     /// Per source: the server's time to ask for changes from next, and the list those go on top of.
     slots_from: Mutex<std::collections::HashMap<String, (i64, String)>>,
@@ -176,6 +178,7 @@ impl Provider {
             slots_asked: Default::default(),
             slots_first: Default::default(),
             slots_done: Default::default(),
+            slots_read: Default::default(),
             slots_version: Default::default(),
             slots_from: Default::default(),
         })
@@ -494,6 +497,30 @@ impl Provider {
     pub fn slots_due(&self) -> bool {
         let at = |v: &std::sync::atomic::AtomicI64| v.load(std::sync::atomic::Ordering::SeqCst);
         self.live && self.link.in_app() && at(&self.slots_asked) - at(&self.slots_done) > 55_000
+    }
+
+    /// The slots were just read from the provider here, so what [`Self::slots_since`] says is news.
+    pub fn note_slots_read(&self) {
+        self.slots_read.store(now_ms(), std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// For a linked device with no server (home.rs): the slots renamed since `since`, and the time to ask from next.
+    /// This device follows them from now on, as if someone looked at them here. None: it hasn't read them lately.
+    pub fn slots_since(&self, source: &str, since: i64) -> Option<(String, i64)> {
+        self.slots_asked.store(now_ms(), std::sync::atomic::Ordering::SeqCst);
+        if now_ms() - self.slots_read.load(std::sync::atomic::Ordering::SeqCst) > 150_000 {
+            return None;
+        }
+        self.deltas.as_ref()?.since(source, "get_live_streams", since).map(|(changed, _, now)| (changed, now))
+    }
+
+    /// Whether `text` holds a playlist's user name or password (ones too short to tell from a number aren't looked for).
+    pub fn names_a_login(&self, text: &str) -> bool {
+        self.link.synced(|s| {
+            s.playlists.values().any(|p| {
+                ["username", "password"].iter().any(|k| p[*k].as_str().is_some_and(|v| v.len() >= 5 && text.contains(v)))
+            })
+        })
     }
 
     /// Goes up when a slot is renamed.

@@ -593,6 +593,13 @@ pub extern "system" fn Java_app_jasktv_rune_JaskActivityKt_nativeDisplayLines(_e
     DISPLAY_LINES.store(lines.max(0) as u32, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Called by DeviceState (JaskActivity.kt) as the app starts and whenever it changes: what this device is, and whether
+/// it may do background work for the others (jasktv-core's home.rs).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_jasktv_rune_JaskActivityKt_nativeDeviceState(_env: *mut c_void, _class: *mut c_void, tv: u8, power: u8, metered: u8) {
+    jasktv_core::set_device_state(tv != 0, Some(power != 0), Some(metered != 0));
+}
+
 // The film in memory (film.rs) for ExoPlayer: Provider.kt reads it through these.
 
 /// The films being played, by the number Provider.kt knows them by: normally one.
