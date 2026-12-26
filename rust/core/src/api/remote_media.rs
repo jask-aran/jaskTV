@@ -300,8 +300,8 @@ impl RemoteMedia {
             .is_some_and(|l| l.files.iter().any(|f| f.id == id))
     }
 
-    /// Forward one media request with its Range and length. Streaming stays on the request's
-    /// worker, without buffering the file or exposing the account server's access secret.
+    /// Forward one media request with its Range and length. It streams from its own thread, without
+    /// buffering the file or exposing the account server's access secret.
     pub(super) fn serve(&self, core: &Core, request: tiny_http::Request, id: &str) {
         self.restore(core);
         let route = self.library.read().unwrap().as_ref().and_then(|l| {
@@ -364,7 +364,9 @@ impl RemoteMedia {
             length,
             None,
         );
-        let _ = request.respond(reply);
+        crate::library::on_its_own(request, move |request| {
+            let _ = request.respond(reply);
+        });
     }
 }
 

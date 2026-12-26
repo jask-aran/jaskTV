@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -535,6 +536,91 @@ fn free_bytes(dir: &PathBuf) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_range_header_never_asks_for_more_than_there_is() {
+        let bytes = |start, count| Part::Bytes { start, count };
+        for (range, len, want) in [
+            ("bytes=0-0", 1000, bytes(0, 1)),
+            ("bytes=0-", 1000, bytes(0, 1000)),
+            ("bytes=100-199", 1000, bytes(100, 100)),
+            ("Bytes=100-199", 1000, bytes(100, 100)),
+            ("bytes=999-", 1000, bytes(999, 1)),
+            ("bytes=500-99999", 1000, bytes(500, 500)),
+            ("bytes=0-18446744073709551615", 1000, bytes(0, 1000)),
+            ("bytes=0-99999999999999999999999", 1000, bytes(0, 1000)),
+            ("bytes=-100", 1000, bytes(900, 100)),
+            ("bytes=-5000", 1000, bytes(0, 1000)),
+            // Past the end, and the last no bytes: valid, and there is nothing to send.
+            ("bytes=1000-", 1000, Part::Outside),
+            ("bytes=99999999999999999999999-", 1000, Part::Outside),
+            ("bytes=-0", 1000, Part::Outside),
+            ("bytes=0-", 0, Part::Outside),
+            ("bytes=0-0", 0, Part::Outside),
+            ("bytes=-5", 0, Part::Outside),
+            // Not a range (the end before the start included): the whole file.
+            ("bytes=500-100", 1000, Part::Whole),
+            ("bytes=5000-100", 1000, Part::Whole),
+            ("bytes=0-1,5-9", 1000, Part::Whole),
+            ("bytes=-", 1000, Part::Whole),
+            ("bytes=", 1000, Part::Whole),
+            ("bytes=+5-9", 1000, Part::Whole),
+            ("bytes=a-b", 1000, Part::Whole),
+            ("bytes=--5", 1000, Part::Whole),
+            ("items=0-5", 1000, Part::Whole),
+            ("", 1000, Part::Whole),
+        ] {
+            assert_eq!(part(range, len), want, "{range:?} of {len}");
+        }
+    }
+
+    /// One request over a real connection: the head and the body.
+    fn ask(port: u16, range: &str) -> (String, Vec<u8>) {
+        let mut c = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let range = if range.is_empty() { String::new() } else { format!("Range: {range}\r\n") };
+        write!(c, "GET / HTTP/1.1\r\nHost: x\r\n{range}Connection: close\r\n\r\n").unwrap();
+        let mut all = Vec::new();
+        c.read_to_end(&mut all).unwrap();
+        let at = all.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        (String::from_utf8(all[..at].to_vec()).unwrap(), all[at + 4..].to_vec())
+    }
+
+    #[test]
+    fn a_player_that_stops_reading_doesnt_hold_the_worker() {
+        let dir = temp_dir("serve");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("film.mkv");
+        std::fs::write(&path, vec![7u8; 32 << 20]).unwrap();
+        let empty = dir.join("empty.mkv");
+        std::fs::write(&empty, b"").unwrap();
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let port = server.server_addr().to_ip().unwrap().port();
+        // One worker, as core's media workers do it.
+        std::thread::spawn(move || {
+            for request in server.incoming_requests() {
+                let file = if request.url() == "/empty" { &empty } else { &path };
+                serve(request, file);
+            }
+        });
+        // Paused players: asked for the whole film, never read it.
+        let paused: Vec<_> = (0..6)
+            .map(|_| {
+                let mut c = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+                c.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+                c
+            })
+            .collect();
+        let (head, body) = ask(port, "bytes=10-19");
+        assert!(head.starts_with("HTTP/1.1 206") && body == [7u8; 10], "{head}");
+        assert!(head.contains("Content-Range: bytes 10-19/33554432"), "{head}");
+        let (head, body) = ask(port, "bytes=500-100");
+        // At least: tiny_http sends a long answer in chunks, whose own framing is counted here.
+        assert!(head.starts_with("HTTP/1.1 200") && body.len() >= 32 << 20, "{head}");
+        let (head, _) = ask(port, "bytes=99999999-");
+        assert!(head.starts_with("HTTP/1.1 416") && head.contains("bytes */33554432"), "{head}");
+        drop(paused);
+        let _ = std::fs::remove_dir_all(dir);
+    }
     use std::sync::atomic::{AtomicU64, Ordering};
 
     fn temp_dir(tag: &str) -> PathBuf {
@@ -672,29 +758,22 @@ pub fn serve(request: tiny_http::Request, path: &PathBuf) {
         "avi" => "video/x-msvideo",
         _ => "video/mp4",
     };
-    let range = request
+    let asked = request
         .headers()
         .iter()
         .find(|h| h.field.equiv("Range"))
-        .map(|h| h.value.as_str().to_string())
-        .and_then(|r| r.strip_prefix("bytes=").map(str::to_string))
-        .and_then(|r| {
-            let (a, b) = r.split_once('-')?;
-            Some((a.parse::<u64>().ok(), b.parse::<u64>().ok()))
-        });
-    let (start, end, status) = match range {
-        Some((Some(a), b)) if a < len => (a, b.unwrap_or(len - 1).min(len - 1), 206),
-        Some((None, Some(n))) if n > 0 => (len.saturating_sub(n), len - 1, 206),
-        Some(_) => {
+        .map(|h| h.value.as_str());
+    let (start, count, status) = match asked.map_or(Part::Whole, |r| part(r, len)) {
+        Part::Whole => (0, len, 200),
+        Part::Bytes { start, count } => (start, count, 206),
+        Part::Outside => {
             let _ = request.respond(
                 tiny_http::Response::empty(416)
                     .with_header(header("Content-Range", &format!("bytes */{len}"))),
             );
             return;
         }
-        None => (0, len.saturating_sub(1), 200),
     };
-    let count = if len == 0 { 0 } else { end - start + 1 };
     if file.seek(SeekFrom::Start(start)).is_err() {
         let _ = request.respond(tiny_http::Response::empty(500));
         return;
@@ -706,15 +785,81 @@ pub fn serve(request: tiny_http::Request, path: &PathBuf) {
     if status == 206 {
         headers.push(header(
             "Content-Range",
-            &format!("bytes {start}-{end}/{len}"),
+            &format!("bytes {start}-{}/{len}", start + count - 1),
         ));
     }
     let response = tiny_http::Response::new(
         tiny_http::StatusCode(status),
         headers,
         file.take(count),
-        Some(count as usize),
+        // More than a 32-bit device can count goes without a length.
+        usize::try_from(count).ok(),
         None,
     );
-    let _ = request.respond(response);
+    on_its_own(request, move |request| {
+        let _ = request.respond(response);
+    });
+}
+
+/// What a Range header asks of a file of `len` bytes (RFC 9110, 14.1.2 and 14.2).
+#[derive(Debug, PartialEq)]
+enum Part {
+    /// No range, or one that isn't valid or asks for several parts: the whole file.
+    Whole,
+    /// Never empty.
+    Bytes { start: u64, count: u64 },
+    /// Valid, but the file has no such bytes.
+    Outside,
+}
+
+fn part(range: &str, len: u64) -> Part {
+    let number = |s: &str| {
+        // Digits only (`parse` takes a sign too); one too large for u64 is past any file's end.
+        (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())).then(|| s.parse::<u64>().unwrap_or(u64::MAX))
+    };
+    let Some((first, last)) = range
+        .trim()
+        .split_once('=')
+        .filter(|(unit, _)| unit.eq_ignore_ascii_case("bytes"))
+        .and_then(|(_, r)| r.trim().split_once('-'))
+    else {
+        return Part::Whole;
+    };
+    let (start, end) = match (first, number(first), last, number(last)) {
+        (_, Some(a), "", _) => (a, u64::MAX),
+        (_, Some(a), _, Some(b)) if b >= a => (a, b),
+        ("", _, _, Some(0)) => return Part::Outside,
+        ("", _, _, Some(n)) => (len.saturating_sub(n), u64::MAX),
+        _ => return Part::Whole,
+    };
+    if start >= len {
+        return Part::Outside;
+    }
+    Part::Bytes { start, count: end.min(len - 1) - start + 1 }
+}
+
+/// Files and streams going out at once. A paused player keeps its own.
+const SENDING: usize = 48;
+static SENDS: AtomicUsize = AtomicUsize::new(0);
+
+/// Answers a request from a thread of its own: a film takes as long as it is watched, and core has only a few
+/// workers. Too many already: 503.
+pub(crate) fn on_its_own(request: tiny_http::Request, answer: impl FnOnce(tiny_http::Request) + Send + 'static) {
+    struct Sending;
+    impl Drop for Sending {
+        fn drop(&mut self) {
+            SENDS.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+    let taken = SENDS.fetch_add(1, Ordering::SeqCst);
+    let sending = Sending;
+    if taken >= SENDING {
+        let _ = request.respond(tiny_http::Response::empty(503));
+        return;
+    }
+    // No thread to be had: the closure is dropped, and tiny_http answers 500 for the request inside it.
+    let _ = std::thread::Builder::new().name("core-send".into()).spawn(move || {
+        let _sending = sending;
+        answer(request);
+    });
 }
