@@ -36,6 +36,8 @@ pub(super) struct WhatsOn {
     channels: RwLock<Channels>,
     /// Goes up when `channels` is made again.
     made: AtomicU64,
+    /// The event slots the answer was made from (`Provider::slots_version`).
+    slots: AtomicU64,
     /// Games told in full, as last asked for.
     details: Mutex<HashMap<String, (Instant, bool, Arc<Value>)>>,
 }
@@ -95,6 +97,7 @@ impl WhatsOn {
             answer: Mutex::default(),
             channels: RwLock::default(),
             made: AtomicU64::new(0),
+            slots: AtomicU64::new(0),
             details: Mutex::default(),
         }
     }
@@ -129,19 +132,21 @@ impl WhatsOn {
                 }
                 *wanted = false;
             }
-            if !self.current(&choices(core)) {
+            if !self.current(core, &choices(core)) {
                 self.pass(core, &mut work);
             }
         }
     }
 
-    fn current(&self, choices: &Choices) -> bool {
-        self.answer.lock().unwrap().as_ref().is_some_and(|(at, c, _)| at.elapsed() < FRESH && c == choices)
+    fn current(&self, core: &Core, choices: &Choices) -> bool {
+        self.slots.load(Ordering::Acquire) == core.provider.slots_version()
+            && self.answer.lock().unwrap().as_ref().is_some_and(|(at, c, _)| at.elapsed() < FRESH && c == choices)
     }
 
     pub(super) fn get(&self, core: &Core) -> Value {
+        core.provider.want_slots();
         let choices = choices(core);
-        let current = self.current(&choices);
+        let current = self.current(core, &choices);
         if !current {
             self.ask();
         }
@@ -153,7 +158,8 @@ impl WhatsOn {
             Some((_, _, v)) => still_wanted((*v).clone(), &choices.sports),
             None => core.api.views.get(VIEW).unwrap_or_else(|| json!({"listings": []})),
         };
-        v["loading"] = json!(!current);
+        // Its slots are being brought up to date too: the page asks again shortly.
+        v["loading"] = json!(!current || core.provider.slots_due());
         // What the viewer chose, and what there is to choose from.
         v["chosen"] = json!({"regions": choices.regions, "sports": choices.sports, "teams": followed_teams(core)});
         v["sports"] = sports();
@@ -194,6 +200,7 @@ impl WhatsOn {
 
     fn answer_with(&self, core: &Core, work: &mut Work) {
         let choices = choices(core);
+        self.slots.store(core.provider.slots_version(), Ordering::Release);
         let (stations, guide_loading) = core.api.live.stations(core);
         let marks: HashMap<String, Value> = core.link.synced(|s| {
             let marks = s.shared.iter().filter(|((kind, _), _)| kind == "cm");

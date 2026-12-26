@@ -90,6 +90,12 @@ pub struct Provider {
     stalker: Mutex<std::collections::HashMap<String, (String, String, i64)>>,
     /// How many streams each account allows at once, by source key, as it last said.
     allowed: Mutex<std::collections::HashMap<String, usize>>,
+    /// When Live TV last asked for the event slots, and when they were last brought up to date (see `follow_slots`).
+    slots_asked: std::sync::atomic::AtomicI64,
+    slots_done: std::sync::atomic::AtomicI64,
+    slots_version: std::sync::atomic::AtomicU64,
+    /// Per source: the server's time to ask for changes from next, and the list those go on top of.
+    slots_from: Mutex<std::collections::HashMap<String, (i64, String)>>,
 }
 
 impl Provider {
@@ -153,6 +159,10 @@ impl Provider {
             state: Mutex::new(state),
             stalker: Mutex::new(std::collections::HashMap::new()),
             allowed: Default::default(),
+            slots_asked: Default::default(),
+            slots_done: Default::default(),
+            slots_version: Default::default(),
+            slots_from: Default::default(),
         })
     }
 
@@ -419,104 +429,149 @@ impl Provider {
         }
         let mut checked: std::collections::HashMap<(String, String), i64> =
             std::collections::HashMap::new();
-        // On embedded Android the slot pass (up to twelve category fetches and renames)
-        // waits until the UI has had its first minutes, then takes fewer categories per
-        // pass with a breath between them; stale event names in Live for a few minutes
-        // beat frame drops on the page in front of the viewer.
-        let embedded = self.embedded_android();
-        // A sign-in landing during the wait ends it at once, like the main pass
-        // (see [Provider::wait_out_deferral]): the new account's event slots
-        // should not wait out the startup deferral either — the stagger is a
-        // startup-only span, never a post-sign-in trail.
-        self.wait_out_deferral(
-            self.link.sign_in_epoch(),
-            if embedded {
-                crate::link::embedded_deferral(crate::link::DeferredJob::Slots)
-            } else {
-                Duration::from_secs(90)
-            },
-        );
+        if self.link.in_app() {
+            return self.follow_slots(checked);
+        }
+        self.wait_out_deferral(self.link.sign_in_epoch(), Duration::from_secs(90));
         loop {
             std::thread::sleep(Duration::from_secs(60));
-            let Some(deltas) = &self.deltas else { return };
-            let now = now_ms();
             for p in self.playlists().into_iter().filter(|p| p.kind == "XTREAM") {
-                // An embedded client should not contend with its own playing stream for slot refreshes.
-                if self.link.in_app() && !matches!(self.busy(&p), Ok(false)) {
-                    continue;
-                }
-                // Busy categories (changed lately), then every event-slot category by its name (PPV, EVENT), so one
-                // that comes to life between the 6-hourly full passes is found within half an hour.
-                let busy: std::collections::HashMap<String, i64> = deltas
-                    .busy_categories(&p.key, "get_live_streams")
-                    .into_iter()
-                    .collect();
-                let mut all: Vec<(String, i64)> =
-                    busy.iter().map(|(c, t)| (c.clone(), *t)).collect();
-                for c in self.slot_categories(&p.key) {
-                    if !busy.contains_key(&c) {
-                        all.push((c, 0));
-                    }
-                }
-                let mut due: Vec<(String, i64)> = all
-                    .into_iter()
-                    .filter(|(c, last)| {
-                        let every = if now - last < 2 * 3_600_000 {
-                            3 * 60_000
-                        } else if now - last < 86_400_000 {
-                            15 * 60_000
-                        } else {
-                            30 * 60_000
-                        };
-                        now - checked
-                            .get(&(p.key.clone(), c.clone()))
-                            .copied()
-                            .unwrap_or(0)
-                            >= every
-                    })
-                    .collect();
-                due.sort_by_key(|(c, _)| {
-                    checked
-                        .get(&(p.key.clone(), c.clone()))
-                        .copied()
-                        .unwrap_or(0)
-                });
-                let (mut renamed, mut cats) = (0usize, 0usize);
-                for (c, _) in due.into_iter().take(if embedded { 4 } else { 12 }) {
-                    if embedded {
-                        std::thread::sleep(Duration::from_millis(200));
-                    }
-                    checked.insert((p.key.clone(), c.clone()), now);
-                    let (agent, _) = self.agent(&p, Duration::from_secs(30));
-                    let url = format!(
-                        "{}&category_id={}",
-                        Self::api_url(&p, Some("get_live_streams")),
-                        crate::search::enc(&c)
-                    );
-                    let mut body = Vec::new();
-                    let ok = agent
-                        .get(&url)
-                        .call()
-                        .ok()
-                        .map(|r| r.into_reader().take(8 << 20).read_to_end(&mut body).is_ok())
-                        .unwrap_or(false);
-                    if !ok {
-                        continue;
-                    }
-                    if let Ok(n) = deltas.apply_partial(&p.key, "get_live_streams", &body) {
-                        if n > 0 {
-                            renamed += n;
-                            cats += 1;
-                        }
-                    }
-                }
-                if renamed > 0 {
-                    eprintln!(
-                        "provider ({}): slots: {renamed} renamed in {cats} categories",
-                        p.name
-                    );
+                self.read_slots(&p, &mut checked);
+            }
+        }
+    }
+
+    /// The same inside an app, only while someone looks at Live TV. A server in the account keeps the slots for every
+    /// device: its changes are copied, whoever is watching, so devices neither compete for the provider nor disagree.
+    /// Only without one does the app ask the provider itself, and not while it plays.
+    fn follow_slots(&self, mut checked: std::collections::HashMap<(String, String), i64>) {
+        loop {
+            std::thread::sleep(Duration::from_millis(500));
+            if !self.slots_due() {
+                continue;
+            }
+            for p in self.playlists() {
+                if self.copy_slots(&p).is_none() && p.kind == "XTREAM" && !crate::skips::playback_wanted() {
+                    self.read_slots(&p, &mut checked);
                 }
             }
+            self.slots_done.store(now_ms(), std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// Someone looks at what's on: an app's core follows the event slots for as long as this is called.
+    pub fn want_slots(&self) {
+        self.slots_asked.store(now_ms(), std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether what's on is about to be told apart afresh: asked for, and not looked at in the last minute.
+    pub fn slots_due(&self) -> bool {
+        let at = |v: &std::sync::atomic::AtomicI64| v.load(std::sync::atomic::Ordering::SeqCst);
+        self.live && self.link.in_app() && at(&self.slots_asked) - at(&self.slots_done) > 55_000
+    }
+
+    /// Goes up when a slot is renamed.
+    pub fn slots_version(&self) -> u64 {
+        self.slots_version.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Takes the slots renamed since the last time from a server in the account. None: no server has them.
+    fn copy_slots(&self, p: &Playlist) -> Option<usize> {
+        let action = "get_live_streams";
+        let deltas = self.deltas.as_ref()?;
+        deltas.indexed(&p.key, action)?;
+        // A whole list copied since is the server's last full one, older than its renames: start over from there.
+        let list = self.content_stamp(&p.key, action).map(|(_, hex)| hex).unwrap_or_default();
+        let since = match self.slots_from.lock().unwrap().get(&p.key) {
+            Some((at, of)) if *of == list => *at,
+            _ => now_ms() - 86_400_000,
+        };
+        let (body, now) = self.link.servers().into_iter().find_map(|(base, secret)| changes_at(&base, &secret, &p.key, action, since))?;
+        let n = deltas.apply_partial(&p.key, action, &body).ok()?;
+        self.slots_from.lock().unwrap().insert(p.key.clone(), (now, list));
+        if n > 0 {
+            self.slots_version.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            eprintln!("provider ({}): slots: {n} renamed, from the jaskTV server", p.name);
+        }
+        Some(n)
+    }
+
+    /// Re-reads the event categories that are due from the provider, up to twelve.
+    fn read_slots(&self, p: &Playlist, checked: &mut std::collections::HashMap<(String, String), i64>) {
+        let Some(deltas) = &self.deltas else { return };
+        let now = now_ms();
+        let embedded = self.embedded_android();
+        // Busy categories (changed lately), then every event-slot category by its name (PPV, EVENT), so one
+        // that comes to life between the 6-hourly full passes is found within half an hour.
+        let busy: std::collections::HashMap<String, i64> = deltas
+            .busy_categories(&p.key, "get_live_streams")
+            .into_iter()
+            .collect();
+        let mut all: Vec<(String, i64)> =
+            busy.iter().map(|(c, t)| (c.clone(), *t)).collect();
+        for c in self.slot_categories(&p.key) {
+            if !busy.contains_key(&c) {
+                all.push((c, 0));
+            }
+        }
+        let mut due: Vec<(String, i64)> = all
+            .into_iter()
+            .filter(|(c, last)| {
+                let every = if now - last < 2 * 3_600_000 {
+                    3 * 60_000
+                } else if now - last < 86_400_000 {
+                    15 * 60_000
+                } else {
+                    30 * 60_000
+                };
+                now - checked
+                    .get(&(p.key.clone(), c.clone()))
+                    .copied()
+                    .unwrap_or(0)
+                    >= every
+            })
+            .collect();
+        due.sort_by_key(|(c, _)| {
+            checked
+                .get(&(p.key.clone(), c.clone()))
+                .copied()
+                .unwrap_or(0)
+        });
+        let (mut renamed, mut cats) = (0usize, 0usize);
+        for (c, _) in due.into_iter().take(12) {
+            if embedded {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            checked.insert((p.key.clone(), c.clone()), now);
+            let (agent, _) = self.agent(p, Duration::from_secs(30));
+            let url = format!(
+                "{}&category_id={}",
+                Self::api_url(p, Some("get_live_streams")),
+                crate::search::enc(&c)
+            );
+            let mut body = Vec::new();
+            let ok = agent
+                .get(&url)
+                .call()
+                .ok()
+                .map(|r| r.into_reader().take(8 << 20).read_to_end(&mut body).is_ok())
+                .unwrap_or(false);
+            if !ok {
+                continue;
+            }
+            if let Ok(n) = deltas.apply_partial(&p.key, "get_live_streams", &body) {
+                if n > 0 {
+                    renamed += n;
+                    cats += 1;
+                }
+            }
+        }
+        if renamed > 0 {
+            self.slots_version.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            eprintln!(
+                "provider ({}): slots: {renamed} renamed in {cats} categories",
+                p.name
+            );
         }
     }
 
@@ -1236,6 +1291,18 @@ impl Provider {
     }
 }
 
+/// What changed in a list since `since` at a jaskTV server, and the time to ask from next. None: it isn't there, or it
+/// has only the whole list to give (which isn't read).
+fn changes_at(base: &str, secret: &str, source: &str, action: &str, since: i64) -> Option<(Vec<u8>, i64)> {
+    let agent = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(2)).timeout(Duration::from_secs(30)).build();
+    let r = agent.get(&format!("{base}/xtream/{source}/{action}?since={since}")).set("Authorization", &format!("Bearer {secret}")).call().ok()?;
+    r.header("X-Core-Delta")?;
+    let now = r.header("X-Core-Now")?.parse().ok()?;
+    let mut body = Vec::new();
+    r.into_reader().take(32 << 20).read_to_end(&mut body).ok()?;
+    Some((body, now))
+}
+
 /// How many elements a JSON array file holds, read as a stream (lists run to tens of MB). Not an array: an error.
 fn count_array(path: &std::path::Path) -> Result<usize, String> {
     struct Counter(usize);
@@ -1478,6 +1545,27 @@ mod tests {
         ));
         let _ = std::fs::create_dir_all(&d);
         d
+    }
+
+    #[test]
+    fn a_servers_changes_are_taken_but_not_its_whole_list() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", server.server_addr());
+        let answers = std::thread::spawn(move || {
+            for whole in [false, true] {
+                let r = server.recv().unwrap();
+                assert_eq!(r.url(), "/xtream/key/get_live_streams?since=5");
+                assert!(r.headers().iter().any(|h| h.field.equiv("Authorization") && h.value == "Bearer secret"));
+                let mut reply = tiny_http::Response::from_string("[]").with_header("X-Core-Now: 9".parse::<tiny_http::Header>().unwrap());
+                if !whole { reply = reply.with_header("X-Core-Delta: 1".parse::<tiny_http::Header>().unwrap()); }
+                r.respond(reply).unwrap();
+            }
+        });
+        let ask = || changes_at(&base, "secret", "key", "get_live_streams", 5);
+        assert_eq!(ask(), Some((b"[]".to_vec(), 9)));
+        assert_eq!(ask(), None);
+        answers.join().unwrap();
+        assert_eq!(ask(), None, "no server");
     }
 
     #[test]
