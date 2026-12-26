@@ -285,6 +285,8 @@ fn week_panel(s: &State, e: Ev, w: f32, flush: (bool, bool)) -> El {
     let shell = || col().w(w).px(16.0).pt(8.0).pb(16.0).gap(10.0).corners([if flush.0 { 0.0 } else { 12.0 }, if flush.1 { 0.0 } else { 12.0 }, 12.0, 12.0]).fill(c(OPEN_FILL));
     let whole = |body: El| el().key("week-panel").w_full().px(4.0).pb(8.0).child(body);
     if !full {
+        // In a narrow window the names need the width more than the picture does.
+        let left_w = if inside < 900.0 { 236.0 } else { left_w };
         let room = inside - left_w - 20.0;
         let mut card = score_card(s, e, left_w, false);
         if table { card = card.cursor(Cursor::Pointer).stop().on_press(flip_detail); }
@@ -292,8 +294,11 @@ fn week_panel(s: &State, e: Ev, w: f32, flush: (bool, bool)) -> El {
         let mut side = col().w(room).gap(10.0);
         // One that's over has how it went; the rest, where to watch.
         if e.done && (lines || !e.leaders.is_empty()) {
-            let each = if lines && !e.leaders.is_empty() { ((room - 32.0) / 2.0).floor() } else { room.min(460.0) };
-            side = side.child(row().w(room).gap(32.0).pt(6.0).items_start().children(lines.then(|| col().w(each).child(periods_view(e, each)))).children((!e.leaders.is_empty()).then(|| col().w(each).pt(4.0).child(leaders_view(e, each)))));
+            let both = lines && !e.leaders.is_empty();
+            let gap = if room < 640.0 { 20.0 } else { 32.0 };
+            let each = if !both { room.min(460.0) } else if room < 640.0 { 176.0 } else { ((room - gap) / 2.0).floor() };
+            let rest = if both { room - gap - each } else { each };
+            side = side.child(row().w(room).gap(gap).pt(6.0).items_start().children(lines.then(|| col().w(each).child(periods_view(e, each)))).children((!e.leaders.is_empty()).then(|| col().w(rest).pt(4.0).child(leaders_view(e, rest)))));
         }
         if !e.done || !e.ways.is_empty() || !lines && e.leaders.is_empty() { side = side.child(where_to(s, e, room, true)); }
         if !reminders(s, e).is_empty() { side = side.child(remind_pills(s, e, table, true)); }
