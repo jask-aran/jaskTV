@@ -271,6 +271,17 @@ mod tests {
         assert_eq!(key_mark(&key), "c78cc4324d06e8311e056dd31ea3bda25ae65d43");
     }
 
+    /// What the account's pairing page sealed for a TV opens on it, with the key pair here being a made-up TV's.
+    #[test]
+    fn a_key_sealed_by_the_pairing_page_opens() {
+        let secret = STANDARD.decode("hMIpsyInr8cA6R3Ng7eh6rqFQokGews9AgfP7abTT8k=").unwrap();
+        let tv = PairKey { secret: SecretKey::from_slice(&secret).unwrap() };
+        assert_eq!(tv.public_text(), "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEzPo5kKsG6y7siOMgilwJBdW-upEAzaxJ66PyWPF6ZrkBrt0qESl_iEYBex8ayn0uMqnAFG4uaiuYmayRXqW8og");
+        assert_eq!(pair_fingerprint(&tv.public_text()), "573478");
+        let key = tv.open_from_phone("MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE0NNoOfBrLrB-0FjmtRBquF9jsJNjYHhUsren-N1aJbVA8C5q_fR_-ZU3Nv7KTk2Kqp0yj0zBgm2NMqFi4DDpkw", "ABCD2345", "js1:lJis7OsR5pOVZPrfzsr3tpAVmDcYMkeCpJVNp84ZpbwCUzQyuB0UY24l9W/Q6V7HSQj8MuUfIyZ/5E/y5RL87PZB24slxYmW").unwrap();
+        assert_eq!(key_to_text(&key), "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=");
+    }
+
     #[test]
     fn a_new_recovery_code_opens_what_it_locked() {
         let (key, code) = (new_account_key(), new_recovery_code());

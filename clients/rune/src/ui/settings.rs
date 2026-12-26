@@ -196,7 +196,7 @@ fn account(s: &State, w: f32) -> Vec<El> {
 
 fn signed_out() -> El {
     card(vec![setting("Not signed in", Some("Sign in to have your playlists, settings and watch history on every device. Everything here works without it."),
-        main_button("open-sign-in", "Use email", |s, tx| { s.open_sign_in(); s.sign_in_step(crate::SignStep::Email, tx); }))])
+        main_button("open-sign-in", "Sign in", |s, tx| { s.open_sign_in(); if on_tv() { tx.focus_when_shown("signin-back", true); } }))])
 }
 
 /// A code to scan and to type, with what to do beside it, or under it where it's narrow.

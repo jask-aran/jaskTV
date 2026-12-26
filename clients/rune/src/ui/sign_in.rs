@@ -5,7 +5,7 @@ use crate::SignStep;
 
 fn text_w(w: f32) -> f32 { (w - 48.0).clamp(200.0, 340.0) }
 
-fn words(t: impl Into<String>, w: f32) -> El { label(t, if on_tv() { 12.0 } else { 14.0 }, 400.0, c(0xA6A6A6)).wrap().max_w(w).align(Align::Center) }
+fn words(t: impl Into<String>, w: f32) -> El { label(t, if on_tv() { 13.5 } else { 14.0 }, 400.0, c(0xB4B4B4)).wrap().max_w(w).align(Align::Center) }
 fn heading(t: &str, w: f32) -> El { label(t, if on_tv() { 21.0 } else { 26.0 }, 800.0, Color::WHITE).wrap().max_w(w).align(Align::Center) }
 
 /// A field with a shape of its own; Return goes on to the next step.
@@ -84,8 +84,12 @@ fn own_code(s: &State, w: f32, qr: f32) -> El {
         let why = s.account.as_ref().map(|a| a.account_message.trim()).filter(|m| !m.is_empty()).unwrap_or("Getting a code…").to_string();
         return body.child(words(why, w));
     };
-    body = body.child(words("On a device that’s signed in, open Settings, then Account & devices. Scan this, or type the code.", w))
+    // Where codes are emailed, the same QR code opens a page that makes an account in a browser and signs this device in.
+    let online = s.sign_codes == Some(true);
+    body = body.child(words(if online { "Scan this with your phone’s camera. You can make your account there, without an app." }
+            else { "On a device that’s signed in, open Settings, then Account & devices. Scan this, or type the code." }, w))
         .child(qr_block_sized(&p.qr, qr)).child(label(pair_code_text(&p.code), if on_tv() { 26.0 } else { 24.0 }, 700.0, Color::WHITE));
+    if online { body = body.child(words(format!("Or go to {} and type the code", net::SET_UP_AT), w)); }
     if !p.fingerprint.trim().is_empty() { body = body.child(words(format!("Before you let it in there, check it says {}", p.fingerprint.trim()), w)); }
     body
 }
@@ -95,11 +99,11 @@ pub(super) fn page(s: &State, w: f32, h: f32) -> El {
     let wide = !on_tv() && !cfg!(target_os = "android") && !forced_phone() && w >= 820.0;
     let body = if on_tv() && s.sign_step == SignStep::Scan {
         let qr = if h < 408.0 { tv_metrics::SIGNIN_QR_SMALL } else if h < tv_metrics::SHORT_PAGE_H { tv_metrics::SIGNIN_QR } else { tv_metrics::SIGNIN_QR_LARGE };
-        col().items_center().gap(9.0).child(heading("Sign in to jaskTV", 500.0)).child(own_code(s, tv_metrics::SIGNIN_TEXT_MAX_W, qr))
+        col().items_center().gap(9.0).child(heading(if s.sign_codes == Some(true) { "Sign in or sign up" } else { "Sign in to jaskTV" }, 500.0)).child(own_code(s, tv_metrics::SIGNIN_TEXT_MAX_W, qr))
             .child(link("sign-by-email", "Use your email instead", |s, tx| s.sign_in_step(if s.sign_codes == Some(false) { SignStep::Password } else { SignStep::Email }, tx)))
     } else if wide && s.sign_step != SignStep::Locked {
         row().gap(64.0).items_center().child(step(s, tw)).child(el().w(1.0).h(300.0).fill(white(0.12)))
-            .child(col().items_center().gap(14.0).child(label("Or use another device", 17.0, 700.0, Color::WHITE)).child(own_code(s, 280.0, 180.0)))
+            .child(col().items_center().gap(14.0).child(label("Or use your phone", 17.0, 700.0, Color::WHITE)).child(own_code(s, 280.0, 180.0)))
     } else {
         let mut one = col().items_center().gap(6.0).child(step(s, tw));
         if !on_tv() && s.sign_step != SignStep::Locked {

@@ -724,8 +724,8 @@ impl Link {
             }
         };
         let vault = me["vault"].as_str().unwrap_or("").to_string();
-        // No key kept, and no other device that could have one: a new account.
-        if vault.is_empty() && me["devices"].as_array().is_some_and(|d| d.len() <= 1) {
+        // Whoever makes an account's key keeps it there at once, so with none there it's new, whatever else is signed in.
+        if vault.is_empty() {
             let (key, recovery) = (crypto::new_account_key(), crypto::new_recovery_code());
             let wrapped = crypto::wrap_recovery(&key, &recovery).ok_or("Couldn't make the account's key")?;
             match client.put_vault(&signed.token, &format!("|{wrapped}|{}", crypto::key_mark(&key)), false) {

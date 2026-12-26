@@ -10811,7 +10811,7 @@ fn welcome_page(s: &State, w: f32, h: f32) -> El {
                 .child(wordmark)
                 .child(label("Welcome to jaskTV", if on_tv() { 22.0 } else { 26.0 }, 700.0, white(1.0)).wrap().max_w(if on_tv() { 306.0 } else { 360.0 }))
                 .child(label("Watch from your own playlists and files. Signing in is optional — it only turns syncing on, so your playlists, settings and watch state follow you to your other devices.", if on_tv() { 11.5 } else { 13.5 }, 400.0, c(DIM)).wrap().max_w(if on_tv() { 306.0 } else { 360.0 }))
-                .child(choice("welcome-signin", "Sign in", "Your playlists and history on every device", |s, tx| { s.open_sign_in(); tx.focus_when_shown(if on_tv() { "signin-back" } else { "sign-email" }, true); }).tv_first())
+                .child(choice("welcome-signin", "Sign in or sign up", "Your playlists and history on every device", |s, tx| { s.open_sign_in(); tx.focus_when_shown(if on_tv() { "signin-back" } else { "sign-email" }, true); }).tv_first())
                 .child(choice("welcome-playlist", "Add a playlist", "Xtream, M3U or Stalker — nothing to sign up for", |s, tx| { s.mark_welcomed(); s.adding_playlist = true; s.open_settings(settings::Page::Sources, tx); }))
                 .child(choice("welcome-server", "Use a server near you", "A jaskTV server on this network, by address", |s, tx| { s.mark_welcomed(); s.open_settings(settings::Page::Server, tx); }))
                 .child(choice("welcome-skip", "Not now", "Browse whatever is here; set up later in Settings", |s, tx| { s.mark_welcomed(); s.stir(tx); let key = format!("nav-{}", Dest::ALL.iter().position(|&x| x == s.dest).unwrap_or(0)); tx.focus_when_shown(key, true); }))
