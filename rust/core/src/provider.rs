@@ -98,6 +98,8 @@ pub struct Provider {
     /// What each account last said of its streams, by source key.
     accounts: Mutex<std::collections::HashMap<String, Account>>,
     counting: std::sync::atomic::AtomicBool,
+    /// Held while a live list is fetched: Live TV and the list loop can both want one at once.
+    live_fetch: Mutex<()>,
     /// When Live TV last asked for the event slots, and when they were last brought up to date (see `follow_slots`).
     slots_asked: std::sync::atomic::AtomicI64,
     /// The followed sports' names and the viewer's countries: whose event categories are read first.
@@ -170,6 +172,7 @@ impl Provider {
             stalker: Mutex::new(std::collections::HashMap::new()),
             accounts: Default::default(),
             counting: Default::default(),
+            live_fetch: Default::default(),
             slots_asked: Default::default(),
             slots_first: Default::default(),
             slots_done: Default::default(),
@@ -361,26 +364,11 @@ impl Provider {
                         if forced {
                             return true;
                         }
-                        let state = self
-                            .state
-                            .lock()
-                            .unwrap()
-                            .get(&format!("{}/{a}", p.key))
-                            .cloned()
-                            .unwrap_or_default();
-                        let age =
-                            Duration::from_millis((now_ms() - state.fetched_at).max(0) as u64);
-                        let every = if state.last_error.is_some() {
-                            BUSY_RETRY
-                        } else {
-                            policy(a).0
-                        };
-                        if age < every {
-                            wait = wait.min(every - age);
-                            false
-                        } else {
-                            true
+                        let left = self.good_for(&p.key, a);
+                        if !left.is_zero() {
+                            wait = wait.min(left);
                         }
+                        left.is_zero()
                     })
                     .collect();
                 if due.is_empty() {
@@ -463,6 +451,13 @@ impl Provider {
                 continue;
             }
             for p in self.playlists() {
+                // Changes are worth nothing without the list they are changes to: an app just opened, or just installed,
+                // doesn't leave Live TV waiting for the list loop's first turn.
+                let overdue = self.live_overdue(&p);
+                if !overdue.is_empty() {
+                    self.refresh(&p, &overdue, None);
+                    self.slots_version.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
                 if self.copy_slots(&p).is_none() && p.kind == "XTREAM" && !crate::skips::playback_wanted() {
                     self.read_slots(&p, &mut checked);
                 }
@@ -479,6 +474,23 @@ impl Provider {
     }
 
     /// Whether what's on is about to be told apart afresh: asked for, and not looked at in the last minute.
+    /// Whether an app's own channel lists are missing or old, so what is said of a game's streams isn't the last word.
+    pub fn live_lists_due(&self) -> bool {
+        self.live && self.link.in_app() && self.playlists().iter().any(|p| !self.live_overdue(p).is_empty())
+    }
+
+    fn live_overdue(&self, p: &Playlist) -> Vec<&'static str> {
+        LIVE.into_iter().filter(|a| self.good_for(&p.key, a).is_zero()).collect()
+    }
+
+    /// How long until a list is due again: nothing left when it is due now.
+    fn good_for(&self, key: &str, action: &str) -> Duration {
+        let state = self.state.lock().unwrap().get(&format!("{key}/{action}")).cloned().unwrap_or_default();
+        // An app's live list that nothing is tracked of can't take a server's changes: soon due, however new it is.
+        let bare = action == "get_live_streams" && self.link.in_app() && self.deltas.as_ref().is_some_and(|d| d.indexed(key, action).is_none());
+        good_for(&state, action, bare, now_ms())
+    }
+
     pub fn slots_due(&self) -> bool {
         let at = |v: &std::sync::atomic::AtomicI64| v.load(std::sync::atomic::Ordering::SeqCst);
         self.live && self.link.in_app() && at(&self.slots_asked) - at(&self.slots_done) > 55_000
@@ -1126,13 +1138,17 @@ impl Provider {
                 std::thread::sleep(Duration::from_secs(3));
             }
             let id = format!("{}/{action}", p.key);
-            let before = self
-                .state
-                .lock()
-                .unwrap()
-                .get(&id)
-                .cloned()
-                .unwrap_or_default();
+            let state = || self.state.lock().unwrap().get(&id).cloned().unwrap_or_default();
+            let mut before = state();
+            let _one = LIVE.contains(&action).then(|| self.live_fetch.lock().unwrap_or_else(|e| e.into_inner()));
+            if _one.is_some() {
+                // The other one fetched it while this one waited.
+                let now = state();
+                if now.fetched_at != before.fetched_at && now.last_error.is_none() {
+                    continue;
+                }
+                before = now;
+            }
             let started = std::time::Instant::now();
             match self.fetch(
                 p,
@@ -1361,6 +1377,11 @@ impl Provider {
         }
         Ok((bytes, items, changed))
     }
+}
+
+fn good_for(state: &ListState, action: &str, bare: bool, now: i64) -> Duration {
+    let every = if state.last_error.is_some() || bare { BUSY_RETRY } else { policy(action).0 };
+    every.saturating_sub(Duration::from_millis((now - state.fetched_at).max(0) as u64))
 }
 
 /// How soon an event category is read: 0 for one named for a followed sport ("US| NBA PPV"), 1 for one of the viewer's
@@ -1640,6 +1661,19 @@ mod tests {
         ));
         let _ = std::fs::create_dir_all(&d);
         d
+    }
+
+    #[test]
+    fn a_missing_or_old_live_list_is_due_and_a_failed_one_rests() {
+        let (now, hour) = (1_800_000_000_000, 3_600_000);
+        let due = |fetched_at: i64, error: Option<&str>, bare: bool| {
+            let state = ListState { fetched_at, last_error: error.map(String::from), ..Default::default() };
+            good_for(&state, LIVE[1], bare, now).is_zero()
+        };
+        assert!(due(0, None, false), "never fetched");
+        assert!(due(now - 7 * hour, None, false) && !due(now - hour, None, false));
+        assert!(due(now - hour, Some("busy"), false) && !due(now - 60_000, Some("busy"), false));
+        assert!(due(now - hour, None, true) && !due(now - 60_000, None, true), "nothing tracked of it");
     }
 
     #[test]

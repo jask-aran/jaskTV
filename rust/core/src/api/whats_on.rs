@@ -161,6 +161,7 @@ impl WhatsOn {
         };
         // Its slots are being brought up to date too: the page asks again shortly.
         v["loading"] = json!(!current || core.provider.slots_due());
+        v["streams_loading"] = json!(core.provider.live_lists_due());
         // What the viewer chose, and what there is to choose from.
         v["chosen"] = json!({"regions": choices.regions, "sports": choices.sports, "teams": followed_teams(core)});
         v["sports"] = sports();

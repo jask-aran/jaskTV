@@ -812,7 +812,7 @@ fn now_card(s: &State, e: Ev, w: f32) -> El {
     faces = if let [a, b] = e.sides.as_slice() { faces.child(crest(s, a, 76.0, 76.0)).child(mid).child(crest(s, b, 76.0, 76.0)) }
         else { faces.justify_center().gap(18.0).children(s.live.sport_info(&e.sport).and_then(|i| i.logo.as_deref()).map(|l| image(s, Some(l), 80.0, 50.0))).child(mid) };
     let mut words = col().grow(1.0).shrink().gap(3.0).child(label(e.title.clone(), 16.0, 700.0, Color::WHITE).wrap().max_lines(2))
-        .child(label(e.having().unwrap_or_else(|| "Not on your channels".into()), 13.0, 500.0, white(0.75)).truncate());
+        .child(label(e.having().unwrap_or_else(|| not_there(s).into()), 13.0, 500.0, white(0.75)).truncate());
     if e.close { words = words.child(row().child(close_tag())); }
     let mut foot = row().w_full().px(16.0).pb(14.0).gap(12.0).items_end().grow(1.0).child(words);
     if let Some(b) = e.best() {
@@ -912,7 +912,7 @@ pub(super) fn game_tile(s: &State, p: Page, e: Ev, w: f32, wide: bool) -> El {
         _ if month && !e.done && !e.live => row().w_full().gap(6.0).items_center().children(have.is_some().then(|| dot(GREEN, 6.0))).child(label(at_time(e), 12.0, 600.0, white(0.9)).truncate()),
         (Some(x), _) => row().w_full().gap(6.0).items_center().children(mark()).child(dot(GREEN, 6.0)).child(label(x.clone(), 12.0, 600.0, white(0.9)).truncate().shrink()),
         (None, true) => row().w_full().gap(6.0).items_center().children(mark()).child(label(e.detail.clone().unwrap_or_else(|| "Ended".into()), 12.0, 400.0, white(0.7)).truncate()),
-        (None, false) => row().w_full().gap(6.0).items_center().children(mark()).child(label("Not on your channels", 12.0, 400.0, white(0.6)).truncate()),
+        (None, false) => row().w_full().gap(6.0).items_center().children(mark()).child(label(not_there(s), 12.0, 400.0, white(0.6)).truncate()),
     };
     let mut body = col().grow(1.0).shrink().gap(8.0).child(sides).child(foot);
     // Cricket is many things: which match this is.
@@ -937,7 +937,7 @@ fn weekend_card(s: &State, e: Ev, w: f32) -> El {
     let sport = e.sport.clone();
     let head = row().key(format!("weekend-{}", e.id)).w_full().px(13.0).py(11.0).gap(11.0).items_center().cursor(Cursor::Pointer).press_fill(white(0.1))
         .children(info.and_then(|i| i.logo.as_deref()).map(|l| image(s, Some(l), 46.0, 28.0)))
-        .child(col().grow(1.0).shrink().gap(2.0).child(label(e.title.clone(), 16.0, 700.0, Color::WHITE).truncate()).child(label(e.having().unwrap_or_else(|| "Not on your channels".into()), 12.0, 500.0, white(0.75)).truncate()))
+        .child(col().grow(1.0).shrink().gap(2.0).child(label(e.title.clone(), 16.0, 700.0, Color::WHITE).truncate()).child(label(e.having().unwrap_or_else(|| not_there(s).into()), 12.0, 500.0, white(0.75)).truncate()))
         .stop().on_press(move |s: &mut State, tx: &mut Tx| { s.live.only = Some(sport.clone()); tx.instant(); });
     let rows = all.into_iter().map(|x| {
         let (id, next) = (x.id.clone(), x.id == e.id);
@@ -1160,7 +1160,7 @@ pub(super) fn game_page(s: &State, id: &str, w: f32, _h: f32) -> El {
             .child(el().pin(Some(0.0), None, Some(0.0), Some(0.0)).h(2.0).fill(white(if i == on { 1.0 } else { 0.0 })))
             .stop().on_press(move |s: &mut State, tx: &mut Tx| { s.live.game_tab = i; tx.instant(); })
     }))).child(el().w_full().h(1.0).fill(white(0.14))));
-    body = match on { 0 => body.child(score_view(e, wide)).children(facts(s, e, wide)), 1 => { let list = ways(s, e, true); if list.is_empty() { body.child(label("None of your streams or channels has it.", 14.0, 400.0, c(DIM))) } else { body.children(list) } } _ => body.child(table_view(s, e, wide)) };
+    body = match on { 0 => body.child(score_view(e, wide)).children(facts(s, e, wide)), 1 => { let list = ways(s, e, true); if list.is_empty() { body.child(label(if s.live.sport.streams_loading { "Checking your streams…" } else { "None of your streams or channels has it." }, 14.0, 400.0, c(DIM))) } else { body.children(list) } } _ => body.child(table_view(s, e, wide)) };
     page = page.child(body);
     page
 }
@@ -1468,6 +1468,11 @@ pub(super) fn choose_page(s: &State, w: f32) -> El {
 
 // ---- a TV --------------------------------------------------------------------------------------------------------------------------
 
+/// What a game with no stream or channel says: nothing final while the channel lists are still on their way.
+fn not_there(s: &State) -> &'static str {
+    if s.live.sport.streams_loading { "Checking your streams…" } else { "Not on your channels" }
+}
+
 /// The focused game across the top, and a row of games for each sport under it.
 fn tv_page(s: &State, p: Page, h: f32) -> El {
     let g = &s.live;
@@ -1516,6 +1521,7 @@ fn tv_hero(s: &State, e: Ev, p: Page) -> El {
         words = words.child(row().h(62.0).gap(28.0).items_center().child(crest(s, &e.sides[0], 60.0, 60.0)).child(mid).child(crest(s, &e.sides[1], 60.0, 60.0)));
     } else { words = words.child(label(when, 22.0, 800.0, c(INK))); }
     let have = match (e.best(), e.ways.iter().filter(|w| !w.replay).map(|w| w.count.max(1)).sum::<usize>()) {
+        (None, _) if s.live.sport.streams_loading => "Checking your streams…".to_string(),
         (None, _) => "None of your streams has it yet".to_string(),
         (Some(w), 1) => w.title.clone(),
         (Some(w), n) => format!("{}, and {n} more. Press OK to choose", w.title, n = n - 1),

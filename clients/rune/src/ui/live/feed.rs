@@ -49,12 +49,12 @@ pub(crate) struct Later { pub sport: String, pub title: Option<String>, pub star
 pub(crate) struct Extras { pub drivers: Vec<(String, String)>, pub feeds: Vec<(String, String)> }
 
 #[derive(Default)]
-pub(crate) struct SportFeed { pub loading: bool, pub followed: Vec<String>, pub teams: Vec<String>, pub regions: Vec<String>, pub countries: Vec<String>, pub sports: Vec<SportInfo>, pub events: Vec<Event>, pub later: Vec<Later>, pub extras: HashMap<String, Extras>, pub loaded: bool }
+pub(crate) struct SportFeed { pub loading: bool, pub streams_loading: bool, pub followed: Vec<String>, pub teams: Vec<String>, pub regions: Vec<String>, pub countries: Vec<String>, pub sports: Vec<SportInfo>, pub events: Vec<Event>, pub later: Vec<Later>, pub extras: HashMap<String, Extras>, pub loaded: bool }
 
 /// Core's answer as it comes.
 #[derive(Default, Deserialize)]
 #[serde(default)]
-pub(crate) struct OnTv { loading: bool, listings: Vec<Listing>, later: Vec<Later>, side_feeds: HashMap<String, Vec<SideFeed>>, chosen: Chosen, sports: Vec<SportInfo>, regions: Vec<Country> }
+pub(crate) struct OnTv { loading: bool, streams_loading: bool, listings: Vec<Listing>, later: Vec<Later>, side_feeds: HashMap<String, Vec<SideFeed>>, chosen: Chosen, sports: Vec<SportInfo>, regions: Vec<Country> }
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
@@ -188,7 +188,7 @@ impl OnTv {
             let pair = |f: SideFeed| (f.name, f.copy);
             (sport, Extras { drivers: drivers.into_iter().map(pair).collect(), feeds: feeds.into_iter().take(12).map(pair).collect() })
         }).collect();
-        SportFeed { loading: self.loading, followed, teams: self.chosen.teams, regions: self.chosen.regions, countries: self.regions.into_iter().map(|c| c.code).collect(), events, later, extras, sports, loaded: true }
+        SportFeed { loading: self.loading, streams_loading: self.streams_loading, followed, teams: self.chosen.teams, regions: self.chosen.regions, countries: self.regions.into_iter().map(|c| c.code).collect(), events, later, extras, sports, loaded: true }
     }
 }
 
