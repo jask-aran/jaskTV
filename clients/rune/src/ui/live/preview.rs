@@ -93,22 +93,34 @@ impl State {
 #[serde(default)]
 struct Idle { idle: bool }
 
-/// Lays the preview, or the button for one, over a game's picture.
-pub(super) fn over(s: &State, e: &Event, picture: El, radius: f32) -> El {
-    if !can_preview() || !e.live || e.best().is_none() { return picture; }
-    let button = |key: &str, name: &str, play: bool| row().key(key.to_string()).pin(None, None, Some(10.0), Some(10.0)).h(30.0).px(12.0).gap(7.0).radius(15.0).items_center().cursor(Cursor::Pointer)
-        .fill(black(0.6)).hover_fill(black(0.8)).press_fill(black(0.9)).border(1.0, white(0.22)).children(play.then(|| icon(&icons::PLAY, 11.0).color(Color::WHITE))).child(label(name, 12.0, 600.0, Color::WHITE)).stop();
+/// The button that starts a game's preview, or ends it and says how it's going.
+pub(super) fn button(s: &State, e: &Event) -> Option<El> {
+    if !can_preview() || !e.live || e.best().is_none() { return None; }
+    let pill = |name: &str, play: bool| row().key("preview").h(30.0).px(12.0).gap(7.0).radius(15.0).items_center().cursor(Cursor::Pointer).fill(black(0.55)).hover_fill(black(0.75)).press_fill(black(0.9)).border(1.0, white(0.22))
+        .children(play.then(|| icon(&icons::PLAY, 11.0).color(Color::WHITE))).child(label(name, 12.0, 600.0, Color::WHITE)).stop();
     let Some(p) = s.live.previews(e) else {
         let id = e.id.clone();
-        return picture.child(button("preview", "Preview", true).on_press(move |s: &mut State, _: &mut Tx| s.start_preview(&id)));
+        return Some(pill("Preview", true).on_press(move |s: &mut State, _: &mut Tx| s.start_preview(&id)));
     };
-    let stop = |name: &str| button("preview", name, false).on_press(|s: &mut State, _: &mut Tx| s.live.preview = None);
-    if let Some(note) = p.note { return picture.child(stop(note)); }
     #[cfg(engine)]
-    if let Some(v) = p.video.as_ref().filter(|v| !v.loading()) {
-        let whole = el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).radius(radius).inert().native_surface(v.surface(), SurfaceFit::Fill);
-        return picture.child(whole).child(stop("Stop"));
+    let playing = p.video.as_ref().is_some_and(|v| !v.loading());
+    #[cfg(not(engine))]
+    let playing = false;
+    Some(pill(p.note.unwrap_or(if playing { "Stop preview" } else { "Opening…" }), false).on_press(|s: &mut State, _: &mut Tx| s.live.preview = None))
+}
+
+/// The preview's picture, once there is one.
+pub(super) fn screen(s: &State, e: &Event, w: f32, h: f32) -> Option<El> {
+    #[cfg(engine)]
+    if let Some(v) = s.live.previews(e).filter(|p| p.note.is_none()).and_then(|p| p.video.as_ref()).filter(|v| !v.loading()) {
+        return Some(el().size(w, h).radius(10.0).clip_rounded(10.0).fill(Color::BLACK).native_surface(v.surface(), SurfaceFit::Fill));
     }
-    let _ = radius;
-    picture.child(stop("Opening…"))
+    let _ = (s, e, w, h);
+    None
+}
+
+/// Both, laid over a game's picture.
+pub(super) fn over(s: &State, e: &Event, picture: El, w: f32, h: f32) -> El {
+    picture.children(screen(s, e, w, h).map(|x| el().pin(Some(0.0), Some(0.0), None, None).child(x)))
+        .children(button(s, e).map(|b| el().pin(None, None, Some(10.0), Some(10.0)).child(b)))
 }

@@ -168,7 +168,12 @@ impl WhatsOn {
         let reread = if work.playing.is_empty() { REREAD } else { FRESH };
         let due = work.events_for.as_ref().is_none_or(|(at, s)| at.elapsed() >= reread || *s != sports);
         if due {
+            let was = work.playing.clone();
             self.events(&sports, work);
+            // One found being played only now, as after a restart: its copy may be from long before.
+            if work.playing.iter().any(|f| !was.contains(f)) {
+                self.events(&sports, work);
+            }
             work.events_for = Some((Instant::now(), sports));
             self.show_photos(work);
         }

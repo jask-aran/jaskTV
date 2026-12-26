@@ -261,6 +261,34 @@ fn close_game(sport: &str, status: &Value, sides: &[Side]) -> bool {
 }
 
 /// The best performers of a game being played or over. Before it starts ESPN gives season averages there.
+/// What two sides are compared by, where the schedule counts it: basketball's and football's.
+const COMPARED: &[(&str, &str)] = &[
+    ("fieldGoalPct", "Shooting %"),
+    ("threePointFieldGoalPct", "3 pointers %"),
+    ("freeThrowPct", "Free throws %"),
+    ("rebounds", "Rebounds"),
+    ("assists", "Assists"),
+    ("possessionPct", "Possession %"),
+    ("totalShots", "Shots"),
+    ("shotsOnTarget", "On target"),
+    ("wonCorners", "Corners"),
+    ("foulsCommitted", "Fouls"),
+];
+
+fn compared(a: &Value, b: &Value) -> Vec<[String; 3]> {
+    let of = |v: &Value, name: &str| owned(&list(&v["statistics"]).iter().find(|s| s["name"] == *name)?["displayValue"]);
+    let out: Vec<_> = COMPARED.iter().filter_map(|(name, label)| Some([label.to_string(), of(a, name)?, of(b, name)?])).collect();
+    // One alone (hockey's assists) says little.
+    if out.len() > 1 { out } else { Vec::new() }
+}
+
+/// "— Victor Example had 41 points …": what a finished game's report says, without its dateline.
+fn recap(c: &Value) -> Option<[String; 2]> {
+    let h = list(&c["headlines"]).iter().find(|h| h["type"] == "Recap")?;
+    let words = text(&h["description"]).map(|d| d.split_once("— ").filter(|(place, _)| place.len() < 40).map_or(d, |x| x.1)).unwrap_or("");
+    Some([owned(&h["shortLinkText"])?, words.trim().to_string()])
+}
+
 fn leaders(a: &Value, b: &Value) -> Vec<[String; 3]> {
     let best = |v: &Value, name: &Value| {
         let l = &list(&v["leaders"]).iter().find(|l| l["name"] == *name)?["leaders"][0];
@@ -552,6 +580,11 @@ fn scoreboard(sport: &Sport, v: &Value) -> Vec<SportEvent> {
                 [a, b, ..] if begun => leaders(a, b),
                 _ => Vec::new(),
             },
+            stats: match competitors[..] {
+                [a, b, ..] if begun => compared(a, b),
+                _ => Vec::new(),
+            },
+            recap: recap(c).filter(|_| state == Some("post")),
             sides,
             days: 1,
             venue: owned(&c["venue"]["fullName"]),
@@ -706,6 +739,19 @@ mod tests {
         let rain = test("in", "Match delayed by rain", "2026-11-16T12:00Z");
         assert!(rain.live && rain.stage.as_deref().is_some_and(|s| s.ends_with("rain delay")), "{:?}", rain.stage);
         assert_eq!(test("in", "Tea", "2026-11-16T12:00Z").stage.as_deref(), Some("Day 3, tea"));
+    }
+
+    #[test]
+    fn a_finished_game_has_its_report_and_how_the_sides_compare() {
+        let side = |way: &str, pct: &str| json!({"homeAway": way, "team": {"displayName": format!("{way} Owls")}, "score": "9", "statistics": [{"name": "fieldGoalPct", "displayValue": pct}, {"name": "rebounds", "displayValue": "40"}, {"name": "odd", "displayValue": "1"}]});
+        let v = |state: &str| json!({"events": [{"id": "1", "date": "2026-11-17T01:00Z", "name": "A at B", "competitions": [{"competitors": [side("home", "42.4"), side("away", "33.7")],
+            "status": {"type": {"state": state}}, "headlines": [{"type": "Recap", "shortLinkText": "Owls win", "description": "EXAMPLE CITY — An Owl had 41 points."}]}]}]});
+        let e = read("nba", v("post"), "2026-11-18T01:00Z").remove(0);
+        assert_eq!(e.recap, Some(["Owls win".into(), "An Owl had 41 points.".into()]));
+        assert_eq!((e.stats.len(), e.stats[0][0].as_str()), (2, "Shooting %"));
+        let first = if e.sides[0].names[0].starts_with("away") { "33.7" } else { "42.4" };
+        assert_eq!(e.stats[0][1], first, "in the sides' order");
+        assert!(read("nba", v("pre"), "2026-11-16T01:00Z").remove(0).stats.is_empty());
     }
 
     #[test]

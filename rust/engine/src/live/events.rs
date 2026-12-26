@@ -190,6 +190,10 @@ pub struct SportEvent {
     pub close: bool,
     /// The game's best performers: what in, then each side's ("Points", "A Player, 31", "B Player, 34").
     pub leaders: Vec<[String; 3]>,
+    /// How the sides compare so far: what's counted, then each side's.
+    pub stats: Vec<[String; 3]>,
+    /// A finished game in a headline and a sentence or two.
+    pub recap: Option<[String; 2]>,
     /// On for the whole of its days: the schedule gives no times.
     pub all_day: bool,
     /// Where it's played, and a picture of it once core has one ([`super::schedule`] knows where some are).

@@ -247,9 +247,12 @@ pub(super) fn line_with(l: Line, lead: Option<El>) -> El {
     if !l.sub.is_empty() { words = words.child(label(l.sub, if tv { 11.0 } else { 13.0 }, 400.0, dim).wrap().max_lines(2)); }
     let mut r = row().key(l.key).w_full().min_h(if tv { 44.0 } else { 58.0 }).py(if tv { 6.0 } else { 9.0 }).px(if tv { 12.0 } else { 16.0 }).gap(if tv { 11.0 } else { 14.0 }).radius(if tv { 9.0 } else { 11.0 }).items_center()
         .fill(if l.first { c(PAPER) } else { c(ROW_FILL) }).hover_fill(if l.first { Color::WHITE } else { c(0x303030) }).press_fill(if l.first { c(0xD9D6D1) } else { c(0x3A3A3A) }).cursor(Cursor::Pointer);
+    let have = lead.is_some();
     if let Some(x) = lead { r = r.child(x); }
     else if l.play { r = r.child(icon(&icons::PLAY, if tv { 13.0 } else { 16.0 }).color(ink)); }
     r = r.child(words);
+    // The same dot as in the week: you have it.
+    if have { r = r.child(dot(if l.first { 0x1E8E5A } else { GREEN }, if tv { 6.0 } else { 8.0 })); }
     if let Some(n) = l.note { r = r.child(label(n, if tv { 11.0 } else { 13.0 }, 600.0, dim)); }
     r
 }
