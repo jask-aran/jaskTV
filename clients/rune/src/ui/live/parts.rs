@@ -47,7 +47,7 @@ impl Page {
 /// A Live TV page: one column that scrolls, clear of the bars.
 pub(super) fn scroll_page(p: Page, gap: f32) -> El {
     // On a TV, whatever the remote reaches stops short of the bar and the bottom edge, with its heading in view.
-    col().key("page").w_full().h_full().scroll(ScrollSpec { stick_bottom: false }).scroll_margin(if p.tv() { 40.0 } else { live_page_top() + 8.0 })
+    col().key("page").w_full().h_full().scroll(ScrollSpec { stick_bottom: false }).scroll_margin(if p.tv() { 16.0 } else { live_page_top() + 8.0 })
         .on_scroll_offset_state(|s: &mut State, pos, tx| { tx.live_only(); s.live.page_y = pos.offset[1]; report_desktop_header_scroll(s, pos.offset[1]); })
         .pl(p.inset).pt(live_page_top() + 8.0).pb(48.0 + foot()).gap(gap)
 }
@@ -146,8 +146,8 @@ pub(super) fn subheading(title: &str) -> El { label(title, 13.0, 500.0, white(0.
 
 /// What opens the rest of a list, beside its heading.
 pub(super) fn see_all(key: String, n: usize) -> El {
-    el().key(format!("{key}-all")).h(30.0).px(8.0).radius(15.0).center().hover_fill(white(0.1)).press_fill(white(0.2)).cursor(Cursor::Pointer)
-        .child(label(format!("See all {n}"), 14.0, 400.0, c(DIM)))
+    lit(el().key(format!("{key}-all")).h(30.0).px(8.0).radius(15.0).center().hover_fill(white(0.1)).press_fill(white(0.2)).cursor(Cursor::Pointer)
+        .child(lit_ink(label(format!("See all {n}"), 14.0, 400.0, c(DIM)))), false)
 }
 
 /// A picture from core or a playlist, whole inside its box; empty until it arrives.

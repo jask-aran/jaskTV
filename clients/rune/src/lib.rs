@@ -6409,6 +6409,10 @@ fn sample(st: &mut StreamStats, r: backend::Reading, now: f64) {
     st.recent_drops = st.drops.back().unwrap_or(&0) - st.drops.front().unwrap_or(&0);
 }
 
+/// Whether a live stream this long (seconds; 0: no length, as a broadcast has none) is a clip the provider plays while a
+/// channel has nothing on: on 2026-12-26 a cricket match's was 15 s of black.
+fn stand_in_clip(duration: f64) -> bool { duration > 0.5 && duration <= 120.0 }
+
 fn update_checkpoint(p: &mut Play) {
     if p.is_live() || p.error.is_some() { return; }
     #[cfg(engine)]
@@ -7616,6 +7620,17 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             if p.pause_after_recovery && !v.loading() {
                 v.set_playing(false);
                 p.pause_after_recovery = false;
+            }
+            // The provider's stand-in for a channel with nothing on it: the next copy, as after one that never opened.
+            if p.is_live() && p.error.is_none() && !v.loading() && stand_in_clip(v.duration()) {
+                eprintln!("jasktv: a live stream {:.0} s long: the provider's placeholder", v.duration());
+                p.error = Some("Nothing is on this stream right now. Try another one.".into());
+                p.opened = false;
+                flush_tap(p);
+                reset_tap(p);
+                p.video = None;
+                tx.wake_after(std::time::Duration::from_millis(16));
+                return true;
             }
             let why = v.failed().or_else(|| v.open_timed_out().then(|| "5XX: open timed out".to_string()));
             if let Some(why) = why {

@@ -1597,10 +1597,10 @@ mod tests {
         assert_eq!(press(&mut rt, rune::Key::Right), "cell-g3");
         assert_eq!(press(&mut rt, rune::Key::Down), "cell-g5");
         assert_eq!(press(&mut rt, rune::Key::Up), "cell-g3");
-        press(&mut rt, rune::Key::Enter);
-        assert!(at(&rt, "week-panel").is_some(), "OK opens the game in the week");
-        // Into its card, from its top, and out of it to the next line, in the same column.
-        assert_eq!(press(&mut rt, rune::Key::Down), "week-panel-more");
+        assert_eq!(press(&mut rt, rune::Key::Enter), "remind", "OK opens the game, and goes into its card: no way to watch it yet, so its reminder");
+        assert!(at(&rt, "week-panel").is_some());
+        // Row by row through the card, and out of it to the next line, in the same column.
+        assert_eq!(press(&mut rt, rune::Key::Up), "week-panel-more");
         assert_eq!(press(&mut rt, rune::Key::Enter), "week-panel-more", "More detail keeps the remote");
         assert!(rt.state.prefs.game_detail);
         assert_eq!(press(&mut rt, rune::Key::Down), "remind");

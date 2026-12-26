@@ -59,7 +59,12 @@ fn open_in_week(s: &mut State, id: &str, p: Page, tx: &mut Tx) {
     if !opens_in_place(p) { return choose(s, id, p, tx); }
     s.live.more.remove(OTHER_TABLE);
     s.live.more.remove(OPEN_WAYS);
-    if s.live.chosen.take().is_none_or(|was| was != id) { s.live.chosen = Some(id.to_string()); tx.scroll_into_view("week-panel"); }
+    if s.live.chosen.take().is_none_or(|was| was != id) {
+        s.live.chosen = Some(id.to_string());
+        tx.scroll_into_view("week-panel");
+        // A remote goes into the card: OK opens a game, and OK again plays it.
+        if let Some(e) = s.live.event(id) { land(tx, panel_start(e).into()); }
+    }
 }
 
 fn choose(s: &mut State, id: &str, p: Page, tx: &mut Tx) {
@@ -121,12 +126,12 @@ fn spans(s: &State, p: Page) -> El {
 }
 
 /// One of the week's rows for a remote (`nav_grid`), listed in the order the page shows them.
-fn remote_row(s: &State, line: String, stops: Vec<String>, first: Option<String>, reveal: Option<&str>) {
+pub(super) fn remote_row(s: &State, line: String, stops: Vec<String>, first: Option<String>, reveal: Option<&str>) {
     if stops.is_empty() || !on_tv() { return; }
     s.nav_rows.borrow_mut().push(crate::nav_grid::Row { line, stops, first, reveal: reveal.map(str::to_string), ..Default::default() });
 }
 /// The same for a row of the week itself, whose stops have a place across it.
-fn remote_line(s: &State, line: String, stops: Vec<(String, f32)>, first: Option<String>) {
+pub(super) fn remote_line(s: &State, line: String, stops: Vec<(String, f32)>, first: Option<String>) {
     if stops.is_empty() || !on_tv() { return; }
     let (stops, at) = stops.into_iter().unzip();
     s.nav_rows.borrow_mut().push(crate::nav_grid::Row { line, stops, at, first, ..Default::default() });
@@ -218,16 +223,18 @@ fn week_grid(s: &State, p: Page) -> El {
     let mut head = row().w_full().h(40.0).child(el().w(lead));
     for d in today..today + 7 {
         let on = d == today;
-        let ink = if on { Color::BLACK } else { c(INK) };
+        // On a TV white is where the remote is.
+        let ink = if on && !on_tv() { Color::BLACK } else { c(INK) };
+        let paper = if on_tv() { white(0.3) } else { c(PAPER) };
         // "Sun 27" where a day has no room for "Tomorrow 27 Dec".
         let slim = day_w < 110.0;
         let name = if (day_w < 140.0 && d - today > 1) || (slim && d > today) { &weekday(d)[..3] } else { day_name(d, today) };
         let date = if slim { date_number(d).to_string() } else { date_short(d) };
         // A remote goes straight down to the games: the Day button does the same.
         let stop = |e: El| if p.tv() { e } else { e.stop() };
-        head = head.child(stop(row().key(format!("week-day-{d}")).w(day_w).h_full().px(10.0).gap(6.0).items_center().corners([9.0, 9.0, 0.0, 0.0]).fill(if on { c(PAPER) } else { white(0.0) }).hover_fill(if on { c(PAPER) } else { white(0.07) }).press_fill(if on { c(PAPER) } else { white(0.14) })
+        head = head.child(stop(row().key(format!("week-day-{d}")).w(day_w).h_full().px(10.0).gap(6.0).items_center().corners([9.0, 9.0, 0.0, 0.0]).fill(if on { paper } else { white(0.0) }).hover_fill(if on { paper } else { white(0.07) }).press_fill(if on { paper } else { white(0.14) })
             .cursor(Cursor::Pointer)).on_press(move |s: &mut State, tx: &mut Tx| { s.live.day = Some(d); s.live.span = Span::Day; s.live.chosen = None; tx.instant(); })
-            .child(label(name, 14.0, 700.0, ink)).child(label(date, 12.0, 400.0, if on { black(0.6) } else { c(DIM) }).truncate().shrink()));
+            .child(label(name, 14.0, 700.0, ink)).child(label(date, 12.0, 400.0, if on && !on_tv() { black(0.6) } else { c(DIM) }).truncate().shrink()));
     }
     let mut grid = col().w_full().child(head).child(line());
     for key in &g.sport.followed {
@@ -363,6 +370,8 @@ fn flip_detail(s: &mut State, tx: &mut Tx) {
     s.prefs.game_detail = !s.prefs.game_detail;
     s.prefs.save();
     tx.scroll_into_view("week-panel");
+    // Of a card taller than the screen, the end the remote is at.
+    land(tx, "week-panel-more".into());
 }
 
 /// The badges and score, the score by period and the best players, down a picture of where it's played. One still to
@@ -458,6 +467,11 @@ fn remote_panel(s: &State, e: Ev, inside: f32, full: bool) {
         let first = stops.iter().find(|k| k.starts_with("way")).cloned();
         remote_row(s, line(&format!("ways-{n}")), stops, first, card);
     }
+}
+
+/// Where a remote starts in the open game's card.
+fn panel_start(e: Ev) -> &'static str {
+    match landing(e) { "remind" => "remind", "way-0" => "way-0", _ if !e.ways.is_empty() => "way-0", _ => "week-panel-more" }
 }
 
 /// What a slim card has beside its picture.
@@ -629,7 +643,8 @@ fn standings(s: &State, e: Ev, w: f32) -> El {
         }))
     } else { row().grow(1.0).shrink().child(label(t.name.clone(), 13.0, 700.0, c(INK)).truncate()) };
     let head = row().w_full().h(26.0).pr(6.0).items_center().child(title).children(t.columns.iter().map(|x| row().w(each).justify_end().child(label(x.clone(), 11.0, 500.0, c(DIM)))));
-    let high = (346.0 / t.teams.len().max(1) as f32).clamp(19.0, 25.0);
+    // A TV has less height: the whole card fits on it.
+    let high = (if on_tv() { 285.0 } else { 346.0 } / t.teams.len().max(1) as f32).clamp(19.0, 25.0);
     holder().child(head).children(t.teams.iter().enumerate().map(|(n, (r, values))| {
         let ours = e.sides.iter().any(|x| x.id == r.id);
         row().w_full().h(high).pl(4.0).pr(6.0).gap(6.0).radius(5.0).items_center().fill(white(if ours { 0.14 } else { 0.0 }))

@@ -750,7 +750,8 @@ class ExoHost(
         snapshot = listOf(
             currentGen.toString(),
             p.currentPosition.toString(),
-            if (dur == C.TIME_UNSET) "-1" else dur.toString(),
+            // A live playlist's window has a length, but the broadcast has none.
+            if (dur == C.TIME_UNSET || p.isCurrentMediaItemDynamic) "-1" else dur.toString(),
             if (p.bufferedPosition == C.TIME_UNSET) "0" else p.bufferedPosition.toString(),
             p.playbackState.toString(),
             if (p.isPlaying) "1" else "0",
