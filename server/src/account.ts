@@ -22,6 +22,10 @@ export interface Env {
   MAIL_FROM?: string;
   /** SHA-256 fingerprints of the app's signing certificates, comma-separated (for Android app links). */
   ANDROID_CERTS?: string;
+  /** Requests a minute from one address (see limited in index.ts). Unset: no such limit. */
+  AUTH_LIMIT?: RateLimit;
+  PAIR_LIMIT?: RateLimit;
+  POLL_LIMIT?: RateLimit;
 }
 
 export interface DeviceInfo { name: string; kind: string }
@@ -64,13 +68,22 @@ export function itemProblem(it: IncomingItem): string | null {
 }
 
 export class Account extends DurableObject<Env> {
-  private sql: SqlStorage;
+  private ready = false;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
-    this.sql = ctx.storage.sql;
-    ctx.blockConcurrencyWhile(async () => {
-      this.sql.exec(`
+    // Keep-alives are answered without waking the object, so idle connected TVs cost nothing.
+    ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
+  }
+
+  /**
+   * The object's database, with its tables. They're made on first use and again after [clear], which drops them while
+   * the object may still be in memory: a deleted account's devices must be told they're signed out, not get an error.
+   */
+  private get sql(): SqlStorage {
+    const sql = this.ctx.storage.sql;
+    if (!this.ready) {
+      sql.exec(`
         CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS devices (id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL,
           created_at INTEGER NOT NULL, last_seen INTEGER NOT NULL);
@@ -81,10 +94,18 @@ export class Account extends DurableObject<Env> {
         CREATE TABLE IF NOT EXISTS records (id TEXT PRIMARY KEY, stamp TEXT NOT NULL, seq INTEGER NOT NULL, data TEXT NOT NULL);
         CREATE INDEX IF NOT EXISTS records_seq ON records(seq);
         CREATE TABLE IF NOT EXISTS reset_tokens (token_hash TEXT PRIMARY KEY, expires_at INTEGER NOT NULL, issued_at INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS pairing (k TEXT PRIMARY KEY, v TEXT NOT NULL);
       `);
-    });
-    // Keep-alives are answered without waking the object, so idle connected TVs cost nothing.
-    ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
+      this.ready = true;
+    }
+    return sql;
+  }
+
+  /** Deletes everything the object stores, its tables included. */
+  private async clear(): Promise<void> {
+    this.ready = false;
+    await this.ctx.storage.deleteAll();
+    this.ready = false; // something may have run while that was awaited
   }
 
   private meta(key: string): string | null {
@@ -114,14 +135,21 @@ export class Account extends DurableObject<Env> {
 
   async createSession(user: { id: string; email: string; name?: string }, device: DeviceInfo): Promise<{ token: string; deviceId: string }> {
     this.setMeta("user", JSON.stringify(user));
-    const count = this.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM devices").one().n;
-    if (count >= LIMITS.devices) throw new Error("Too many devices on this account; remove one first");
     const deviceId = crypto.randomUUID();
+    const secret = randomToken();
+    const hash = await sha256(secret);
     const now = Date.now();
+    // Nothing is awaited from here on, so another sign-in can't see this device before it has its session.
+    const count = this.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM devices").one().n;
+    if (count >= LIMITS.devices) {
+      // Devices with no session can never come back (a sign-in is always a new device): they make room, oldest first.
+      this.sql.exec("DELETE FROM devices WHERE id IN (SELECT id FROM devices WHERE id NOT IN (SELECT device_id FROM sessions) ORDER BY last_seen LIMIT ?)",
+        count - LIMITS.devices + 1);
+      if (this.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM devices").one().n >= LIMITS.devices) throw new Error("Too many devices on this account; remove one first");
+    }
     this.sql.exec("INSERT INTO devices (id, name, kind, created_at, last_seen) VALUES (?, ?, ?, ?, ?)",
       deviceId, device.name.slice(0, 60), device.kind.slice(0, 20), now, now);
-    const secret = randomToken();
-    this.sql.exec("INSERT INTO sessions (token_hash, device_id, created_at) VALUES (?, ?, ?)", await sha256(secret), deviceId, now);
+    this.sql.exec("INSERT INTO sessions (token_hash, device_id, created_at) VALUES (?, ?, ?)", hash, deviceId, now);
     return { token: `jt1.${user.id}.${secret}`, deviceId };
   }
 
@@ -137,10 +165,15 @@ export class Account extends DurableObject<Env> {
     this.removeDeviceRows(deviceId);
   }
 
-  /** Admin: revoke every session (devices stay listed; they sign in again as new device rows). */
+  /** Admin: signs every device out and takes it off the account (signing in again makes a new device). */
   async revokeSessions(): Promise<void> {
+    this.removeAllDevices("Signed out by admin");
+  }
+
+  private removeAllDevices(reason: string) {
     this.sql.exec("DELETE FROM sessions");
-    for (const ws of this.ctx.getWebSockets()) ws.close(4001, "Signed out by admin");
+    this.sql.exec("DELETE FROM devices");
+    for (const ws of this.ctx.getWebSockets()) ws.close(4001, reason);
   }
 
   async removeDevice(deviceId: string): Promise<boolean> {
@@ -298,7 +331,6 @@ export class Account extends DurableObject<Env> {
 
   /** The TV starts a pairing: its one-time public key, its name, and a hash of the secret it'll collect with. */
   async pairStart(p: { tvKey: string; device: DeviceInfo; secretHash: string }): Promise<{ expiresAt: number }> {
-    this.sql.exec("CREATE TABLE IF NOT EXISTS pairing (k TEXT PRIMARY KEY, v TEXT NOT NULL)");
     const expiresAt = Date.now() + PAIR_MS;
     this.sql.exec("INSERT OR REPLACE INTO pairing (k, v) VALUES ('p', ?)", JSON.stringify({ ...p, expiresAt, state: "pending" }));
     await this.ctx.storage.setAlarm(expiresAt + 60_000);
@@ -306,7 +338,6 @@ export class Account extends DurableObject<Env> {
   }
 
   private pairing(): any | null {
-    this.sql.exec("CREATE TABLE IF NOT EXISTS pairing (k TEXT PRIMARY KEY, v TEXT NOT NULL)");
     const row = this.sql.exec<{ v: string }>("SELECT v FROM pairing WHERE k = 'p'").toArray()[0];
     const p = row ? JSON.parse(row.v) : null;
     return p && p.expiresAt > Date.now() ? p : null;
@@ -331,7 +362,7 @@ export class Account extends DurableObject<Env> {
     const p = this.pairing();
     if (!p || p.secretHash !== secretHash) return { state: "expired" };
     if (p.state !== "approved") return { state: "pending" };
-    await this.ctx.storage.deleteAll();
+    await this.clear();
     return { state: "approved", result: p.result };
   }
 
@@ -343,7 +374,6 @@ export class Account extends DurableObject<Env> {
   }
 
   async inviteStart(owner: string): Promise<{ expiresAt: number }> {
-    this.sql.exec("CREATE TABLE IF NOT EXISTS pairing (k TEXT PRIMARY KEY, v TEXT NOT NULL)");
     const expiresAt = Date.now() + PAIR_MS;
     this.sql.exec("INSERT OR REPLACE INTO pairing (k, v) VALUES ('p', ?)", JSON.stringify({ owner, expiresAt, state: "inviting" }));
     await this.ctx.storage.setAlarm(expiresAt + 60_000);
@@ -380,19 +410,18 @@ export class Account extends DurableObject<Env> {
     return true;
   }
 
-  /** Spends a reset token (once, unexpired only). Every session is revoked, so the old password dies everywhere. */
+  /** Spends a reset token (once, unexpired only). Every device is signed out and removed, so the old password dies everywhere. */
   async consumeReset(tokenHash: string): Promise<boolean> {
     const row = this.sql.exec<{ expires_at: number }>("SELECT expires_at FROM reset_tokens WHERE token_hash = ?", tokenHash).toArray()[0];
     if (!row || row.expires_at <= Date.now()) return false;
     this.sql.exec("DELETE FROM reset_tokens");
-    this.sql.exec("DELETE FROM sessions");
-    for (const ws of this.ctx.getWebSockets()) ws.close(4001, "Password reset");
+    this.removeAllDevices("Password reset");
     return true;
   }
 
   async alarm(): Promise<void> {
     // Only pairing objects set alarms: an expired pairing leaves nothing behind.
-    if (this.meta("user") === null) await this.ctx.storage.deleteAll();
+    if (this.meta("user") === null) await this.clear();
   }
 
   // ---- Live connection ----
@@ -460,7 +489,7 @@ export class Account extends DurableObject<Env> {
   /** Deletes everything this account holds (account deletion). */
   async wipe(): Promise<void> {
     for (const ws of this.ctx.getWebSockets()) ws.close(4002, "Account deleted");
-    await this.ctx.storage.deleteAll();
+    await this.clear();
   }
 }
 
