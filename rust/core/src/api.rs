@@ -1347,6 +1347,10 @@ impl Api {
                 let idle = query.get("k").and_then(|k| k.split('|').next()).is_some_and(|uid| core.provider.idle_uid(uid));
                 return Some((200, json!({ "idle": idle })));
             }
+            ["live", "game"] => {
+                let found = self.whats_on.game(query.get("id"));
+                return Some(found.map_or_else(|| (404, json!({ "error": "nothing more on that game" })), |v| (200, v)));
+            }
             ["live", "month"] => {
                 let found = self.whats_on.month(core, query.get("month"));
                 return Some(found.map_or_else(|| (400, json!({ "error": "month: 2027-01" })), |v| (200, v)));

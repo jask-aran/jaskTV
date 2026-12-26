@@ -127,6 +127,165 @@ pub fn next(sport: &Sport, text_of: &[u8], from: i64) -> Option<(Option<String>,
     calendar.chain(listed).filter(|(_, at)| *at > from).min_by_key(|(_, at)| *at)
 }
 
+// ---- One game -----------------------------------------------------------------------------------------------------
+
+/// Everything known of one game beyond its score, by side.
+#[derive(Debug, Default, PartialEq, Serialize)]
+pub struct Detail {
+    pub sides: Vec<SideDetail>,
+    /// Over: it won't change any more.
+    pub over: bool,
+}
+
+#[derive(Debug, Default, PartialEq, Serialize)]
+pub struct SideDetail {
+    /// As [`Side::id`].
+    pub id: String,
+    /// Its last games before this one, latest first.
+    pub form: Vec<Past>,
+    /// Players who are out or doubtful: name and how.
+    pub out: Vec<[String; 2]>,
+    /// The box score, in the sport's own parts.
+    pub players: Vec<Group>,
+    /// What's counted of the whole side: a label and its count.
+    pub stats: Vec<[String; 2]>,
+}
+
+#[derive(Debug, Default, PartialEq, Serialize)]
+pub struct Past {
+    /// "W", "L" or "D".
+    pub result: String,
+    pub score: String,
+    pub away: bool,
+    pub opponent: String,
+    pub logo: Option<String>,
+}
+
+#[derive(Debug, Default, PartialEq, Serialize)]
+pub struct Group {
+    pub name: String,
+    /// Most telling first: a narrow page drops the last ones.
+    pub columns: Vec<String>,
+    pub rows: Vec<(String, Vec<String>)>,
+}
+
+/// Where one of [`feeds`]' games is told in full: a league's, by its event's id.
+pub fn detail_url(sport: &Sport, event: &str) -> Option<String> {
+    let path = sport.espn.filter(|p| sport.shape == Shape::League && !sport.is_card() && !p.contains(','))?;
+    let id = event.strip_prefix("espn:")?.strip_prefix(sport.key)?.strip_prefix(':')?;
+    let plain = !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit());
+    plain.then(|| format!("https://site.api.espn.com/apis/site/v2/sports/{path}/summary?event={id}"))
+}
+
+/// The parts of a box score worth showing: the source's name, ours, its columns, and how many players.
+type Part = (&'static [&'static str], &'static str, &'static [&'static str], usize);
+
+fn parts(sport: &Sport) -> &'static [Part] {
+    match sport.key {
+        "nba" | "nbl" | "wnba" | "ncaab" => &[(&[""], "", &["PTS", "REB", "AST", "FG", "3PT", "MIN"], 10)],
+        "nfl" | "ncaaf" => &[
+            (&["passing"], "Passing", &["YDS", "TD", "INT", "C/ATT"], 1),
+            (&["rushing"], "Rushing", &["YDS", "TD", "CAR"], 2),
+            (&["receiving"], "Receiving", &["YDS", "TD", "REC"], 4),
+        ],
+        "nhl" => &[(&["forwards", "defenses"], "Skaters", &["G", "A", "S", "+/-", "TOI"], 8), (&["goalies"], "Goalies", &["SV", "GA", "SV%"], 1)],
+        "mlb" => &[(&["batting"], "Batting", &["H", "R", "RBI", "HR", "AB"], 7), (&["pitching"], "Pitching", &["IP", "K", "H", "ER"], 3)],
+        _ => &[],
+    }
+}
+
+/// A side's counts by the source's name, and ours.
+const COUNTED: &[(&str, &str)] = &[
+    // Basketball
+    ("fieldGoalPct", "FG%"), ("threePointFieldGoalPct", "3PT%"), ("freeThrowPct", "FT%"), ("totalRebounds", "Rebounds"), ("assists", "Assists"),
+    ("steals", "Steals"), ("blocks", "Blocks"), ("totalTurnovers", "Turnovers"), ("pointsInPaint", "In the paint"), ("fastBreakPoints", "Fast break"),
+    // American football
+    ("totalYards", "Total yards"), ("netPassingYards", "Passing"), ("rushingYards", "Rushing"), ("firstDowns", "First downs"), ("thirdDownEff", "Third downs"), ("possessionTime", "Possession"),
+    // Hockey
+    ("shotsTotal", "Shots"), ("hits", "Hits"), ("blockedShots", "Blocked"), ("powerPlayPct", "Power play %"), ("faceoffPercent", "Faceoffs %"), ("penaltyMinutes", "Penalty mins"),
+    // Football
+    ("possessionPct", "Possession %"), ("totalShots", "Shots"), ("shotsOnTarget", "On target"), ("wonCorners", "Corners"), ("foulsCommitted", "Fouls"), ("yellowCards", "Yellows"), ("saves", "Saves"),
+];
+
+pub fn detail(sport: &Sport, text_of: &[u8]) -> Option<Detail> {
+    let v: Value = serde_json::from_slice(text_of).ok()?;
+    let game = &v["header"]["competitions"][0];
+    let state = game["status"]["type"]["state"].as_str();
+    let mut sides: Vec<SideDetail> = Vec::new();
+    for c in list(&game["competitors"]) {
+        let own = id(if c["team"]["id"].is_null() { &c["id"] } else { &c["team"]["id"] });
+        // Each part of the answer lists the sides in an order of its own.
+        let of = |all: &'_ Value| -> Value { list(all).iter().find(|x| id(&x["team"]["id"]) == own).cloned().unwrap_or(Value::Null) };
+        let past = |g: &Value| {
+            Some(Past {
+                result: owned(&g["gameResult"])?,
+                score: owned(&g["score"])?,
+                away: g["atVs"] == "@",
+                opponent: owned(&g["opponent"]["abbreviation"]).or_else(|| owned(&g["opponent"]["displayName"]))?,
+                logo: owned(&g["opponentLogo"]),
+            })
+        };
+        let mut form: Vec<(Option<i64>, Past)> = list(&of(&v["lastFiveGames"])["events"]).iter().filter_map(|g| Some((text(&g["gameDate"]).and_then(utc), past(g)?))).collect();
+        form.sort_by_key(|g| std::cmp::Reverse(g.0));
+        let hurt = of(&v["injuries"]);
+        let out = list(&hurt["injuries"]).iter().filter_map(|i| Some([owned(&i["athlete"]["shortName"]).or_else(|| owned(&i["athlete"]["displayName"]))?, owned(&i["status"])?])).collect();
+        let counts = of(&v["boxscore"]["teams"]);
+        let begun = matches!(state, Some("in" | "post"));
+        let count = |(name, label): &(&str, &str)| {
+            let s = list(&counts["statistics"]).iter().find(|s| s["name"] == *name)?;
+            Some([label.to_string(), owned(&s["displayValue"])?])
+        };
+        let mut stats: Vec<[String; 2]> = COUNTED.iter().filter(|_| begun).filter_map(count).collect();
+        stats.truncate(10);
+        sides.push(SideDetail {
+            id: format!("{}:{own}", sport.key),
+            form: form.into_iter().map(|g| g.1).take(5).collect(),
+            out,
+            players: if begun { box_score(sport, &of(&v["boxscore"]["players"]), &v["keyEvents"], &own) } else { Vec::new() },
+            stats,
+        });
+    }
+    (!sides.is_empty()).then_some(Detail { sides, over: state == Some("post") })
+}
+
+fn box_score(sport: &Sport, side: &Value, events: &Value, own: &str) -> Vec<Group> {
+    let mut out = Vec::new();
+    for (names, title, columns, most) in parts(sport) {
+        let mut rows: Vec<(String, Vec<String>)> = Vec::new();
+        for g in list(&side["statistics"]) {
+            let name = text(&g["name"]).or_else(|| text(&g["type"])).unwrap_or("");
+            if !names.contains(&name) {
+                continue;
+            }
+            let labels: Vec<&str> = list(&g["labels"]).iter().filter_map(Value::as_str).collect();
+            let at: Vec<Option<usize>> = columns.iter().map(|c| labels.iter().position(|l| l == c)).collect();
+            for p in list(&g["athletes"]) {
+                let who = &p["athlete"];
+                let (Some(name), stats) = (owned(&who["shortName"]).or_else(|| owned(&who["displayName"])), list(&p["stats"])) else { continue };
+                // One who didn't play has none.
+                if !stats.is_empty() {
+                    rows.push((name, at.iter().map(|i| i.and_then(|i| owned(&stats[i.min(stats.len() - 1)])).unwrap_or_default()).collect()));
+                }
+            }
+        }
+        // By the first column, then the next: the scorers, the longest gainers.
+        let n = |r: &(String, Vec<String>), i: usize| r.1.get(i).and_then(|x| x.parse::<f64>().ok()).unwrap_or(0.0);
+        if *title != "Pitching" {
+            rows.sort_by(|a, b| n(b, 0).total_cmp(&n(a, 0)).then(n(b, 1).total_cmp(&n(a, 1))).then(n(b, 2).total_cmp(&n(a, 2))));
+        }
+        rows.truncate(*most);
+        if !rows.is_empty() {
+            out.push(Group { name: title.to_string(), columns: columns.iter().map(|c| c.to_string()).collect(), rows });
+        }
+    }
+    let goals = list(events).iter().filter(|e| e["scoringPlay"] == true && e["shootout"] != true && id(&e["team"]["id"]) == own);
+    let goals: Vec<_> = goals.filter_map(|e| Some((owned(&e["participants"][0]["athlete"]["displayName"])?, vec![owned(&e["clock"]["displayValue"])?]))).collect();
+    if !goals.is_empty() {
+        out.push(Group { name: "Goals".into(), columns: vec![String::new()], rows: goals });
+    }
+    out
+}
+
 // ---- Teams and tables --------------------------------------------------------------------------------------------
 
 pub fn teams_feed(sport: &Sport) -> Option<Feed> {
@@ -261,34 +420,6 @@ fn close_game(sport: &str, status: &Value, sides: &[Side]) -> bool {
 }
 
 /// The best performers of a game being played or over. Before it starts ESPN gives season averages there.
-/// What two sides are compared by, where the schedule counts it: basketball's and football's.
-const COMPARED: &[(&str, &str)] = &[
-    ("fieldGoalPct", "Shooting %"),
-    ("threePointFieldGoalPct", "3 pointers %"),
-    ("freeThrowPct", "Free throws %"),
-    ("rebounds", "Rebounds"),
-    ("assists", "Assists"),
-    ("possessionPct", "Possession %"),
-    ("totalShots", "Shots"),
-    ("shotsOnTarget", "On target"),
-    ("wonCorners", "Corners"),
-    ("foulsCommitted", "Fouls"),
-];
-
-fn compared(a: &Value, b: &Value) -> Vec<[String; 3]> {
-    let of = |v: &Value, name: &str| owned(&list(&v["statistics"]).iter().find(|s| s["name"] == *name)?["displayValue"]);
-    let out: Vec<_> = COMPARED.iter().filter_map(|(name, label)| Some([label.to_string(), of(a, name)?, of(b, name)?])).collect();
-    // One alone (hockey's assists) says little.
-    if out.len() > 1 { out } else { Vec::new() }
-}
-
-/// "— Victor Example had 41 points …": what a finished game's report says, without its dateline.
-fn recap(c: &Value) -> Option<[String; 2]> {
-    let h = list(&c["headlines"]).iter().find(|h| h["type"] == "Recap")?;
-    let words = text(&h["description"]).map(|d| d.split_once("— ").filter(|(place, _)| place.len() < 40).map_or(d, |x| x.1)).unwrap_or("");
-    Some([owned(&h["shortLinkText"])?, words.trim().to_string()])
-}
-
 fn leaders(a: &Value, b: &Value) -> Vec<[String; 3]> {
     let best = |v: &Value, name: &Value| {
         let l = &list(&v["leaders"]).iter().find(|l| l["name"] == *name)?["leaders"][0];
@@ -580,11 +711,6 @@ fn scoreboard(sport: &Sport, v: &Value) -> Vec<SportEvent> {
                 [a, b, ..] if begun => leaders(a, b),
                 _ => Vec::new(),
             },
-            stats: match competitors[..] {
-                [a, b, ..] if begun => compared(a, b),
-                _ => Vec::new(),
-            },
-            recap: recap(c).filter(|_| state == Some("post")),
             sides,
             days: 1,
             venue: owned(&c["venue"]["fullName"]),
@@ -655,7 +781,8 @@ fn cricket(sport: &Sport, v: &Value, now: i64) -> Vec<SportEvent> {
                 .chain((days > 1 && started).then(|| format!("Day {}", day + 1)))
                 .collect();
             let start = first + day * DAY;
-            let today = (days > 1 && started).then(|| format!("Day {}", day + 1));
+            // At stumps the event is its next day's play, but the score is the day's just over.
+            let today = (days > 1 && started).then(|| format!("Day {}", today.min(days - 1) + 1));
             let stage = match status {
                 "in" if stumps => Some(format!("{}, stumps", today.unwrap_or_else(|| "Play over".into()))),
                 "in" => {
@@ -734,6 +861,7 @@ mod tests {
         let night = test("in", "Stumps, day 3", "2026-11-16T18:00Z");
         assert!(!night.live && !night.finished);
         assert_eq!(night.session.as_deref(), Some("1st Test · Day 4"));
+        assert_eq!(night.stage.as_deref(), Some("Day 3, stumps"));
         assert_eq!(night.start, utc("2026-11-17T08:00Z").unwrap());
         assert!(test("in", "Stumps", "2026-11-18T18:00Z").finished);
         let rain = test("in", "Match delayed by rain", "2026-11-16T12:00Z");
@@ -742,16 +870,50 @@ mod tests {
     }
 
     #[test]
-    fn a_finished_game_has_its_report_and_how_the_sides_compare() {
-        let side = |way: &str, pct: &str| json!({"homeAway": way, "team": {"displayName": format!("{way} Owls")}, "score": "9", "statistics": [{"name": "fieldGoalPct", "displayValue": pct}, {"name": "rebounds", "displayValue": "40"}, {"name": "odd", "displayValue": "1"}]});
-        let v = |state: &str| json!({"events": [{"id": "1", "date": "2026-11-17T01:00Z", "name": "A at B", "competitions": [{"competitors": [side("home", "42.4"), side("away", "33.7")],
-            "status": {"type": {"state": state}}, "headlines": [{"type": "Recap", "shortLinkText": "Owls win", "description": "EXAMPLE CITY — An Owl had 41 points."}]}]}]});
-        let e = read("nba", v("post"), "2026-11-18T01:00Z").remove(0);
-        assert_eq!(e.recap, Some(["Owls win".into(), "An Owl had 41 points.".into()]));
-        assert_eq!((e.stats.len(), e.stats[0][0].as_str()), (2, "Shooting %"));
-        let first = if e.sides[0].names[0].starts_with("away") { "33.7" } else { "42.4" };
-        assert_eq!(e.stats[0][1], first, "in the sides' order");
-        assert!(read("nba", v("pre"), "2026-11-16T01:00Z").remove(0).stats.is_empty());
+    fn a_game_told_in_full_goes_by_side() {
+        let nba = sport_by_key("nba").unwrap();
+        assert!(detail_url(nba, "espn:nba:42").unwrap().ends_with("basketball/nba/summary?event=42"));
+        assert_eq!((detail_url(nba, "espn:nba:4&x"), detail_url(nba, "espn:nbl:42"), detail_url(sport_by_key("f1").unwrap(), "espn:f1:1")), (None, None, None));
+        let man = |name: &str, stats: &[&str]| json!({"athlete": {"shortName": name}, "stats": stats});
+        let v = |state: &str| json!({
+            "header": {"competitions": [{"status": {"type": {"state": state}}, "competitors": [{"team": {"id": "2"}}, {"team": {"id": "1"}}]}]},
+            "boxscore": {
+                "teams": [{"team": {"id": "1"}, "statistics": [{"name": "fieldGoalPct", "displayValue": "34"}, {"name": "odd", "displayValue": "9"}]}],
+                "players": [{"team": {"id": "1"}, "statistics": [{"labels": ["MIN", "PTS", "REB"], "athletes": [man("A. Low", &["30", "7", "1"]), man("B. High", &["31", "41", "13"]), man("C. Sat", &[])]}]}]
+            },
+            "lastFiveGames": [{"team": {"id": "2"}, "events": [
+                {"gameResult": "L", "score": "9-8", "atVs": "@", "gameDate": "2026-12-17T00:00Z", "opponent": {"abbreviation": "OLD"}},
+                {"gameResult": "W", "score": "7-6", "atVs": "vs", "gameDate": "2026-12-19T00:00Z", "opponent": {"abbreviation": "NEW"}}]}],
+            "injuries": [{"team": {"id": "2"}, "injuries": [{"athlete": {"shortName": "D. Out"}, "status": "Out"}]}]});
+        let read = |state| detail(nba, v(state).to_string().as_bytes()).unwrap();
+        let d = read("post");
+        assert!(d.over && d.sides[0].id == "nba:2" && d.sides[0].players.is_empty());
+        assert_eq!(d.sides[0].form.iter().map(|g| g.opponent.as_str()).collect::<Vec<_>>(), ["NEW", "OLD"]);
+        assert_eq!(d.sides[0].out, [["D. Out".to_string(), "Out".to_string()]]);
+        let g = &d.sides[1].players[0];
+        assert_eq!(g.rows.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), ["B. High", "A. Low"], "by points; one who sat out isn't there");
+        assert_eq!((g.columns[0].as_str(), g.rows[0].1[0].as_str(), g.rows[0].1[2].as_str()), ("PTS", "41", ""));
+        assert_eq!(d.sides[1].stats, [["FG%".to_string(), "34".to_string()]]);
+        // Before it starts those are the season's, not the game's.
+        assert!(!read("pre").over && read("pre").sides[1].stats.is_empty() && read("pre").sides[1].players.is_empty());
+    }
+
+    /// `JASKTV_FEEDS=<folder> cargo test real_games -- --ignored --nocapture`: reads `summary_<sport>_<any>.json` files.
+    #[test]
+    #[ignore = "needs downloaded games"]
+    fn real_games() {
+        for f in std::fs::read_dir(std::env::var("JASKTV_FEEDS").expect("JASKTV_FEEDS")).unwrap().flatten() {
+            let name = f.file_name().to_string_lossy().into_owned();
+            let Some(sport) = name.strip_prefix("summary_").and_then(|n| sport_by_key(n.split('_').next()?)) else { continue };
+            let d = detail(sport, &std::fs::read(f.path()).unwrap()).expect(&name);
+            println!("{name}: {} bytes", serde_json::to_string(&d).unwrap().len());
+            for s in &d.sides {
+                println!("  {} form {} out {} stats {:?}", s.id, s.form.len(), s.out.len(), s.stats);
+                for g in &s.players {
+                    println!("    {} {:?} {:?}", g.name, g.columns, g.rows.iter().take(3).collect::<Vec<_>>());
+                }
+            }
+        }
     }
 
     #[test]

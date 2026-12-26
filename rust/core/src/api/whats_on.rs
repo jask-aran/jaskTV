@@ -36,6 +36,8 @@ pub(super) struct WhatsOn {
     channels: RwLock<Channels>,
     /// Goes up when `channels` is made again.
     made: AtomicU64,
+    /// Games told in full, as last asked for.
+    details: Mutex<HashMap<String, (Instant, bool, Arc<Value>)>>,
 }
 
 /// The settings an answer was made for.
@@ -93,6 +95,7 @@ impl WhatsOn {
             answer: Mutex::default(),
             channels: RwLock::default(),
             made: AtomicU64::new(0),
+            details: Mutex::default(),
         }
     }
 
@@ -447,6 +450,27 @@ impl WhatsOn {
         }
         let missing = feeds.iter().flatten().any(|f| modified(&self.path(f)).is_none());
         Some(json!({"listings": out, "partial": missing}))
+    }
+
+    /// One game in full: its box score, the sides' last games and who is out. Half a megabyte at the source, so only for
+    /// a game someone has opened, and only what's shown of it is kept.
+    pub(super) fn game(&self, id: Option<&String>) -> Option<Value> {
+        let id = id?;
+        let sport = sport_by_key(id.split(':').nth(1)?)?;
+        let url = schedule::detail_url(sport, id)?;
+        let held = self.details.lock().unwrap().get(id).cloned();
+        if let Some((_, _, v)) = held.as_ref().filter(|(at, over, _)| *over || at.elapsed() < FRESH) {
+            return Some((**v).clone());
+        }
+        let read = download(&url, 16 << 20).map_err(|e| eprintln!("live: a game: {e}")).ok().and_then(|text| schedule::detail(sport, &text));
+        let Some(found) = read else { return held.map(|h| (*h.2).clone()) };
+        let v = json!(found);
+        let mut details = self.details.lock().unwrap();
+        if details.len() >= 60 {
+            details.clear();
+        }
+        details.insert(id.clone(), (Instant::now(), found.over, Arc::new(v.clone())));
+        Some(v)
     }
 
     /// A league's teams, or its tables: asked for by the page that shows them, and answered when they are here.
