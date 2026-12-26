@@ -15,12 +15,14 @@ mod cache;
 mod deltas;
 mod flight;
 mod handoff;
+mod home;
 mod images;
 mod library;
 mod media;
 mod update;
 pub use handoff::CastItem;
 mod lanpeer;
+pub use home::set_device_state;
 pub use lanpeer::{on_remote_command, set_presence};
 mod link;
 mod logins;
@@ -924,6 +926,7 @@ fn serve(cfg: Config, server: Arc<Server>, port: u16, launch_token: Option<Strin
         std::thread::spawn(move || core.api.clone().run(core));
     }
     logins::start(&core);
+    home::start(&core);
     if let Some(l) = core.library.clone() {
         let link = core.link.clone();
         *l.own_token.lock().unwrap() = Some(Box::new(move |url| link.token_for(url)));
@@ -1067,6 +1070,8 @@ fn request_class(url: &str) -> usize {
         ["img", ..] => 2,
         ["api", "direct" | "stream"] | ["media", _, _] | ["torrent", _] => 3,
         ["library", _, name] if *name != "remove" => 3,
+        // It waits for another device.
+        ["api", "logins", "stop"] => 1,
         ["api", "position" | "devices" | "logins" | "watchlist", ..] | ["api", "skips"] | ["health"] => 0,
         _ => 1,
     }
@@ -1463,6 +1468,7 @@ impl Core {
                     query.get("k").map(String::as_str).unwrap_or(""),
                     query.get("resolve").map(String::as_str) == Some("1"),
                     &prefix,
+                    query.get("ask").map(String::as_str) == Some("1"),
                 );
                 return;
             }
@@ -1484,7 +1490,7 @@ impl Core {
                 // Embedded device controls are for the native client only. A website must not
                 // be able to read presence or send commands through the loopback API.
                 if in_app
-                    && rest.first() == Some(&"devices")
+                    && matches!(rest.first(), Some(&"devices" | &"logins"))
                     && (!request.remote_addr().is_some_and(|a| a.ip().is_loopback())
                         || !host.starts_with("127.0.0.1:")
                         || request
