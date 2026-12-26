@@ -1431,6 +1431,14 @@ mod tests {
                 g.details.insert("a".into(), (f64::MAX, Some(GameDetail { sides: vec![side(1), side(2)] })));
             });
             for _ in 0..5 { rt.frame(1.0 / 60.0); }
+            // Slim until asked, and then for good.
+            let slim = rt.presented("week-panel").unwrap().0;
+            assert!(slim[3] < 290.0 && rt.presented("game-standings").is_none(), "{slim:?}");
+            assert_eq!((rt.presented("way-2").is_some(), rt.presented("ways-more").is_some(), rt.presented("way-6").is_some()), (!over, !over, false));
+            assert!(rt.presented("week-panel-more").is_some());
+            // Not by a press: that writes this computer's settings.
+            rt.update(|s, _| s.prefs.game_detail = true);
+            for _ in 0..90 { rt.frame(1.0 / 60.0); }
             let at = |key: &str| rt.presented(key).map(|r| r.0);
             let (panel, table) = (at("week-panel").unwrap(), at("game-standings").expect("the table"));
             assert!(table[3] > 330.0, "every team is there: {table:?}");

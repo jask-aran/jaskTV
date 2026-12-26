@@ -58,6 +58,7 @@ fn opens_in_place(p: Page) -> bool { !p.tv() && p.width >= 820.0 }
 fn open_in_week(s: &mut State, id: &str, p: Page, tx: &mut Tx) {
     if !opens_in_place(p) { return choose(s, id, p, tx); }
     s.live.more.remove(OTHER_TABLE);
+    s.live.more.remove(OPEN_WAYS);
     if s.live.chosen.take().is_none_or(|was| was != id) { s.live.chosen = Some(id.to_string()); tx.scroll_into_view("week-panel"); }
 }
 
@@ -261,7 +262,8 @@ fn game_lines(s: &State, p: Page, games: &[Vec<Ev>], day_w: f32, sport: &str) ->
 /// The fill of the open game's cell and its panel, one shape.
 const OPEN_FILL: u32 = 0x2E2E2E;
 
-/// The week's open game, under the line it's in. Three columns of one height: the score over a picture of where it's
+/// The week's open game, under the line it's in. Slim, it's the score and where to watch; "More detail" (kept for the
+/// next games too) makes it three columns of one height: the score over a picture of where it's
 /// played, the numbers behind it, and the league table; then where to watch it, across the card, as many lines as it
 /// has streams. `flush`: its game's cell is at the left or right end of the line, so that corner carries straight on.
 fn week_panel(s: &State, e: Ev, w: f32, flush: (bool, bool)) -> El {
@@ -270,32 +272,63 @@ fn week_panel(s: &State, e: Ev, w: f32, flush: (bool, bool)) -> El {
         let day = day_of(e.start);
         format!("{}, {} {}", about(s, e), match day - g.today() { 0 => "today".to_string(), 1 => "tomorrow".into(), _ => weekday(day).to_string() }, at_time(e))
     };
+    let table = g.sport_info(&e.sport).is_some_and(|i| i.teams);
+    let full = table && s.prefs.game_detail;
     let head = row().w_full().h(36.0).gap(12.0).items_center().child(label(e.title.clone(), 17.0, 700.0, c(INK)).truncate().shrink())
-        .children(if e.live { Some(tag("Live", 0xC9323A, Color::WHITE)) } else if e.done { Some(tag("Final", 0xEFECE6, Color::BLACK)) } else { None }).child(label(note, 13.0, 400.0, c(DIM)).truncate().shrink()).child(el().grow(1.0))
+        .children(if e.live { Some(tag("Live", 0xC9323A, Color::WHITE)) } else if e.done { Some(tag("Ended", 0xEFECE6, Color::BLACK)) } else { None }).child(label(note, 13.0, 400.0, c(DIM)).truncate().shrink()).child(el().grow(1.0))
+        .children(table.then(|| row().key("week-panel-more").h(32.0).pl(14.0).pr(10.0).gap(6.0).radius(16.0).items_center().fill(white(0.1)).hover_fill(white(0.18)).press_fill(white(0.26)).cursor(Cursor::Pointer)
+            .child(label(if full { "Less" } else { "More detail" }, 13.0, 600.0, c(INK))).child(icon(if full { &icons::CHEVRON_UP } else { &icons::CHEVRON_DOWN }, 14.0).color(c(INK))).stop().on_press(flip_detail)))
         .child(el().key("week-panel-close").size(36.0, 36.0).radius(18.0).center().hover_fill(white(0.14)).press_fill(white(0.24)).cursor(Cursor::Pointer).help("Close").child(icon(&icons::CLOSE, 16.0).color(white(0.8)))
             .stop().on_press(|s: &mut State| s.live.chosen = None));
     let inside = w - 32.0;
     let (left_w, table_w) = if w > 1250.0 { (340.0, 330.0) } else { (280.0, 264.0) };
-    let table = g.sport_info(&e.sport).is_some_and(|i| i.teams);
-    let room = inside - left_w - 24.0 - if table { table_w + 24.0 } else { 0.0 };
-    let mut cols = row().w(inside).gap(24.0).items_stretch().child(score_card(s, e, left_w));
+    let shell = || col().w(w).px(16.0).pt(8.0).pb(16.0).gap(10.0).corners([if flush.0 { 0.0 } else { 12.0 }, if flush.1 { 0.0 } else { 12.0 }, 12.0, 12.0]).fill(c(OPEN_FILL));
+    let whole = |body: El| el().key("week-panel").w_full().px(4.0).pb(8.0).child(body);
+    if !full {
+        // In a narrow window the names need the width more than the picture does.
+        let left_w = if inside < 900.0 { 236.0 } else { left_w };
+        let room = inside - left_w - 20.0;
+        let mut card = score_card(s, e, left_w, false);
+        if table { card = card.cursor(Cursor::Pointer).stop().on_press(flip_detail); }
+        let lines = e.sides.iter().any(|x| !x.lines.is_empty());
+        let mut side = col().w(room).gap(10.0);
+        // One that's over has how it went; the rest, where to watch.
+        if e.done && (lines || !e.leaders.is_empty()) {
+            let both = lines && !e.leaders.is_empty();
+            let gap = if room < 640.0 { 20.0 } else { 32.0 };
+            let each = if !both { room.min(460.0) } else if room < 640.0 { 176.0 } else { ((room - gap) / 2.0).floor() };
+            let rest = if both { room - gap - each } else { each };
+            side = side.child(row().w(room).gap(gap).pt(6.0).items_start().children(lines.then(|| col().w(each).child(periods_view(e, each)))).children((!e.leaders.is_empty()).then(|| col().w(rest).pt(4.0).child(leaders_view(e, rest)))));
+        }
+        if !e.done || !e.ways.is_empty() || !lines && e.leaders.is_empty() { side = side.child(where_to(s, e, room, true)); }
+        if !reminders(s, e).is_empty() { side = side.child(remind_pills(s, e, table, true)); }
+        return whole(shell().child(head).child(row().w(inside).gap(20.0).items_stretch().child(card).child(side)));
+    }
+    let room = inside - left_w - 24.0 - table_w - 24.0;
+    let mut cols = row().w(inside).gap(24.0).items_stretch().child(score_card(s, e, left_w, true));
     // Where the middle would be too thin for names, the numbers have a line of their own.
-    let below = room < 330.0 && table;
+    let below = room < 330.0;
     let told = facts(s, e, if below { inside } else { room });
-    // A match with no more to it than its score has its streams beside that.
-    let beside = told.is_none() && !table;
     let mut under = None;
     let table_w = if below { inside - left_w - 24.0 } else { table_w };
-    if beside { cols = cols.child(where_to(s, e, room)); } else if below { under = told; } else { cols = cols.child(col().w(room).children(told)); }
-    if table { cols = cols.child(col().w(table_w).child(standings(s, e, table_w))); }
-    let mut body = col().w(w).px(16.0).pt(8.0).pb(16.0).gap(10.0).corners([if flush.0 { 0.0 } else { 12.0 }, if flush.1 { 0.0 } else { 12.0 }, 12.0, 12.0]).fill(c(OPEN_FILL)).child(head).child(cols).children(under.map(|x| el().pt(4.0).child(x)));
-    if !beside && !(e.done && e.ways.is_empty()) { body = body.child(el().w_full().h(1.0).fill(white(0.1))).child(where_to(s, e, inside)); }
-    el().key("week-panel").w_full().px(4.0).pb(8.0).child(body)
+    if below { under = told; } else { cols = cols.child(col().w(room).children(told)); }
+    cols = cols.child(col().w(table_w).child(standings(s, e, table_w)));
+    let mut body = shell().child(head).child(cols).children(under.map(|x| el().pt(4.0).child(x)));
+    if !(e.done && e.ways.is_empty()) { body = body.child(el().w_full().h(1.0).fill(white(0.1))).child(where_to(s, e, inside, false)); }
+    whole(body)
+}
+
+/// Opens or folds the open game's numbers and table, for the games opened after it too.
+fn flip_detail(s: &mut State, tx: &mut Tx) {
+    s.prefs.game_detail = !s.prefs.game_detail;
+    s.prefs.save();
+    tx.scroll_into_view("week-panel");
 }
 
 /// The badges and score, the score by period and the best players, down a picture of where it's played. One still to
-/// come has its time and the reminders; a preview takes the badges' place.
-fn score_card(s: &State, e: Ev, w: f32) -> El {
+/// come has its time and the reminders; a preview takes the badges' place. Not `full`, only the badges, and the periods
+/// of one being played.
+fn score_card(s: &State, e: Ev, w: f32, full: bool) -> El {
     let inside = w - 32.0;
     let lines = e.sides.iter().any(|x| !x.lines.is_empty());
     let top = match super::preview::screen(s, e, inside, inside * 9.0 / 16.0) {
@@ -305,7 +338,7 @@ fn score_card(s: &State, e: Ev, w: f32) -> El {
             match e.score().filter(|_| e.live || e.done) {
                 Some(x) => {
                     let size = match x.chars().count() { 0..=7 => 32.0, 8..=10 => 24.0, _ => 18.0 };
-                    mid = mid.child(label(x, size, 800.0, Color::WHITE)).children(e.detail_long.clone().or(e.detail.clone()).filter(|d| d != "Final").map(|d| label(d, 12.5, 600.0, white(0.9)).wrap().max_lines(2).align(Align::Center).max_w(inside - 150.0)));
+                    mid = mid.child(label(x, size, 800.0, Color::WHITE)).children(e.detail_long.clone().or(e.detail.clone()).map(|d| label(d, 12.5, 600.0, white(0.9)).wrap().max_lines(2).align(Align::Center).max_w(inside - 150.0)));
                 }
                 None => mid = mid.child(label(when(e, e.live).0, 20.0, 700.0, Color::WHITE)),
             }
@@ -316,25 +349,36 @@ fn score_card(s: &State, e: Ev, w: f32) -> El {
         }
     };
     let mut parts = vec![top];
-    if lines { parts.push(periods_view(e, inside)); }
-    if !e.leaders.is_empty() { parts.push(leaders_view(e, inside)); }
+    if lines && (full || e.live) { parts.push(periods_view(e, inside)); }
+    if full && !e.leaders.is_empty() { parts.push(leaders_view(e, inside)); }
     parts.extend(super::preview::button(s, e).map(|b| row().child(b)));
-    parts.extend(reminders(s, e));
+    if full { parts.extend(reminders(s, e)); }
+    // Alone in a card beside a taller list, the badges sit in its middle.
+    let alone = parts.len() == 1;
     backing(s, el().w(w).radius(10.0).clip_rounded(10.0), e).child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(black(0.25)).inert())
-        .child(col().w(w).h_full().padding(16.0).gap(18.0).justify_between().children(parts))
+        .child({ let b = col().w(w).h_full().min_h(if full { 0.0 } else { 118.0 }).padding(16.0).gap(18.0).children(parts); if alone { b.justify_center() } else { b.justify_between() } })
 }
 
-/// Every channel and stream for a game, small, and the networks the account hasn't got.
-fn where_to(s: &State, e: Ev, w: f32) -> El {
+/// In `Guide::more` when the slim card shows every stream.
+const OPEN_WAYS: &str = "week-panel-ways";
+
+/// Every channel and stream for a game, small, and the networks the account hasn't got; `slim`, two lines of them until
+/// asked for the rest.
+fn where_to(s: &State, e: Ev, w: f32, slim: bool) -> El {
     let best = e.best();
     let list: Vec<&Way> = best.into_iter().chain(e.ways.iter().filter(|w| best.is_none_or(|b| !std::ptr::eq(b, *w)))).collect();
-    let across = ((w + 8.0) / 250.0).floor().clamp(1.0, 6.0) as usize;
+    let across = ((w + 8.0) / if slim { 215.0 } else { 250.0 }).floor().clamp(1.0, 6.0) as usize;
     let each = ((w - 8.0 * (across - 1) as f32) / across as f32).floor();
     let mut out = col().w(w).gap(8.0);
     out = out.child(if list.is_empty() || best.is_none() && !e.done { label(nowhere(e), 13.0, 400.0, c(DIM)).wrap() } else { label(if e.done { "Replays" } else { "Where to watch" }, 13.0, 700.0, c(INK)) });
-    for (l, line) in list.chunks(across).enumerate() {
-        out = out.child(row().gap(8.0).children(line.iter().enumerate().map(|(i, x)| way_tile(s, e, x, l == 0 && i == 0 && best.is_some(), l * across + i, each))));
+    let most = if slim && list.len() > 2 * across && !s.live.more.contains(OPEN_WAYS) { 2 * across - 1 } else { list.len() };
+    let mut tiles: Vec<El> = list[..most].iter().enumerate().map(|(n, x)| way_tile(s, e, x, n == 0 && best.is_some(), n, each)).collect();
+    if most < list.len() {
+        tiles.push(row().key("ways-more").w(each).h(42.0).radius(9.0).center().cursor(Cursor::Pointer).fill(c(ROW_FILL)).hover_fill(c(0x303030)).press_fill(c(0x3A3A3A)).child(label(format!("{} more", list.len() - most), 13.0, 600.0, c(INK)))
+            .stop().on_press(|s: &mut State| { s.live.more.insert(OPEN_WAYS.into()); }));
     }
+    let mut tiles = tiles.into_iter().peekable();
+    while tiles.peek().is_some() { out = out.child(row().gap(8.0).children(tiles.by_ref().take(across))); }
     out.children(elsewhere(e))
 }
 
@@ -484,7 +528,7 @@ fn way_plate(s: &State, e: Ev, w: &Way, pw: f32, ph: f32) -> El {
 fn game_cell(s: &State, e: Ev, w: f32, open: bool) -> El {
     let have = e.best().is_some() && !e.done;
     let (a, b) = clock_parts(e.start);
-    let words = if e.done { "Final".to_string() } else if e.live { e.score().unwrap_or_else(|| "Live".into()) } else { format!("{a}{b}") };
+    let words = if e.done { "Ended".to_string() } else if e.live { e.score().unwrap_or_else(|| "Live".into()) } else { format!("{a}{b}") };
     let ink = if e.live { c(RED_TEXT) } else if have { c(INK) } else { c(DIM) };
     let size = 26.0f32.min((w - 14.0) / 2.0);
     let mut badges = row().gap(7.0).justify_center();
@@ -881,7 +925,7 @@ fn reminder(e: Ev) -> Reminder { Reminder { id: e.id.clone(), title: e.title.clo
 fn reminders(s: &State, e: Ev) -> Vec<El> {
     if e.live || e.done || e.untimed || e.all_day { return vec![]; }
     let teams = s.live.sport_info(&e.sport).is_some_and(|i| i.teams);
-    if !on_tv() { return vec![remind_pills(s, e, teams)]; }
+    if !on_tv() { return vec![remind_pills(s, e, teams, false)]; }
     let r = reminder(e);
     let mut out = vec![toggle_line("remind", "Remind me".into(), "When it starts, if jaskTV is open", s.reminded(&e.id)).stop().on_press(move |s: &mut State| s.toggle_reminder(r.clone()))];
     for side in e.sides.iter().filter(|x| teams && !x.id.is_empty()) {
@@ -891,19 +935,20 @@ fn reminders(s: &State, e: Ev) -> Vec<El> {
     out
 }
 
-/// The same as small pills: this game, and every game of either side.
-fn remind_pills(s: &State, e: Ev, teams: bool) -> El {
+/// The same as small pills: this game, and every game of either side; on one line with its words, or under them.
+fn remind_pills(s: &State, e: Ev, teams: bool, line: bool) -> El {
     let pill = |key: String, face: El, name: String, on: bool| row().key(key).h(32.0).pl(9.0).pr(13.0).gap(7.0).radius(16.0).items_center().cursor(Cursor::Pointer)
         .fill(if on { c(PAPER) } else { white(0.1) }).hover_fill(if on { Color::WHITE } else { white(0.18) }).press_fill(if on { white(0.8) } else { white(0.26) })
         .child(if on { icon(&icons::CHECK, 15.0).color(Color::BLACK) } else { face }).child(label(name, 13.0, 600.0, if on { Color::BLACK } else { c(INK) }));
     let r = reminder(e);
-    let mut pills = row().w_full().gap(6.0).flex_wrap()
+    let words = || label(if line { "Remind me" } else { "Remind me, while jaskTV is open" }, if line { 13.0 } else { 12.0 }, 400.0, c(DIM));
+    let mut pills = row().w_full().gap(6.0).items_center().flex_wrap().children(line.then(|| words().help("While jaskTV is open")))
         .child(pill("remind".into(), icon(&icons::BELL, 15.0).color(Color::WHITE), "This game".into(), s.reminded(&e.id)).stop().on_press(move |s: &mut State| s.toggle_reminder(r.clone())));
     for side in e.sides.iter().filter(|x| teams && !x.id.is_empty()) {
         let id = side.id.clone();
         pills = pills.child(pill(format!("remind-{id}"), crest(s, side, 18.0, 18.0), format!("All {} games", side.short), s.prefs.remind_teams.contains(&side.id)).stop().on_press(move |s: &mut State| s.toggle_team_reminder(id.clone())));
     }
-    col().w_full().gap(8.0).child(label("Remind me, while jaskTV is open", 12.0, 400.0, c(DIM))).child(pills)
+    if line { pills } else { col().w_full().gap(8.0).child(words()).child(pills) }
 }
 
 /// The two badges on their teams' colours, with the score between them.
@@ -1129,7 +1174,7 @@ impl State {
     pub(super) fn load_open_game(&mut self) {
         let clock = self.clock;
         let g = &self.live;
-        let id = match &g.view { View::Game(id) => Some(id), View::Sport => g.chosen.as_ref(), _ => None };
+        let id = match &g.view { View::Game(id) => Some(id), View::Sport if self.prefs.game_detail || g.span == Span::Day => g.chosen.as_ref(), _ => None };
         let Some(e) = id.and_then(|id| g.event(id)).filter(|e| e.sides.len() == 2) else { return };
         let stands = if e.live { 60.0 } else { 900.0 };
         // 0: asked for, and not here yet.

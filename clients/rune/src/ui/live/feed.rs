@@ -115,10 +115,12 @@ impl Listing {
             _ => f.session.as_ref().and_then(|s| self.title.strip_suffix(&format!(" · {s}"))).unwrap_or(&self.title).to_string(),
         };
         let session = f.session.map(|s| s.split(" · Day ").next().unwrap_or("").to_string()).filter(|s| !s.is_empty() && !s.starts_with("Day "));
+        // "Final" is a grand final to many; the card says it has ended, so only how is left ("Final/OT").
+        let stage = f.stage.and_then(|t| match t.strip_prefix("Final") { Some("") => None, Some(how) => Some(how.trim_start_matches('/').to_string()), None => Some(t) });
         // "4th, 2:41" has room to be "4th quarter, 2:41" where it stands alone.
-        let long = f.stage.as_deref().and_then(|d| d.split_once(", ")).filter(|(n, clock)| ["1st", "2nd", "3rd", "4th"].contains(n) && clock.contains(':') && matches!(sport.key.as_str(), "nba" | "nfl" | "ncaaf" | "afl"));
-        let detail_long = long.map(|(n, clock)| format!("{n} quarter, {clock}")).or_else(|| f.stage.clone());
-        Event { title, league: series(&f.league), sides, session, close: f.close && self.on, detail: f.stage, detail_long, meeting: f.meeting, first_day: f.first_day, days: f.days.max(1), leaders: f.leaders, all_day: f.all_day, photo: f.photo, ..base }
+        let long = stage.as_deref().and_then(|d| d.split_once(", ")).filter(|(n, clock)| ["1st", "2nd", "3rd", "4th"].contains(n) && clock.contains(':') && matches!(sport.key.as_str(), "nba" | "nfl" | "ncaaf" | "afl"));
+        let detail_long = long.map(|(n, clock)| format!("{n} quarter, {clock}")).or_else(|| stage.clone());
+        Event { title, league: series(&f.league), sides, session, close: f.close && self.on, detail: stage, detail_long, meeting: f.meeting, first_day: f.first_day, days: f.days.max(1), leaders: f.leaders, all_day: f.all_day, photo: f.photo, ..base }
     }
 }
 
