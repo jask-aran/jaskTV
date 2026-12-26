@@ -170,6 +170,12 @@ object AccountCrypto {
         }
     }
 
+    /** Says which key a vault holds without giving it ([Vault.mark]), as the other apps make it. */
+    fun keyMark(accountKey: ByteArray): String {
+        val h = Mac.getInstance("HmacSHA256").apply { init(SecretKeySpec(accountKey, "HmacSHA256")) }.doFinal("file\u0000which key".toByteArray())
+        return h.copyOf(20).joinToString("") { "%02x".format(it) }
+    }
+
     /** A stable id for a playlist across devices, from what identifies it (never stored in clear on the server). */
     fun sourceSyncId(accountKey: ByteArray, kind: String, url: String, username: String?, mac: String?): String {
         val h = Mac.getInstance("HmacSHA256").apply { init(SecretKeySpec(accountKey, "HmacSHA256")) }

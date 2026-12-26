@@ -291,11 +291,16 @@ class AccountManager private constructor(private val context: Context) {
             val error = runCatching {
                 val keys = kotlinx.coroutines.withContext(Dispatchers.Default) { AccountCrypto.passwordKeys(s.email, password) }
                 val current = api.me(token(s)).vault?.let(AccountCrypto.Vault::parse)
+                checkKey(current, accountKey)
                 api.changePassword(token(s), keys.loginKey, AccountCrypto.Vault(AccountCrypto.wrapWithKey(accountKey, keys.wrapKey), current?.recovery, current?.mark).encode())
             }.exceptionOrNull()?.let { it.message ?: "Couldn't change the password" }
             kotlinx.coroutines.withContext(Dispatchers.Main) { done(error) }
         }
     }
+
+    /** The account was started again since this device got its key: locked with that one, the data would open for nobody. */
+    private fun checkKey(vault: AccountCrypto.Vault?, accountKey: ByteArray) =
+        check(vault?.mark == null || vault.mark == AccountCrypto.keyMark(accountKey)) { "this device has an old key. Sign out here and in again" }
 
     fun newRecoveryCode() {
         val s = state ?: return
@@ -306,6 +311,7 @@ class AccountManager private constructor(private val context: Context) {
             // Keeps the password's copy; only the recovery code's copy changes.
             runCatching {
                 val current = api.me(token(s)).vault?.let(AccountCrypto.Vault::parse)
+                checkKey(current, accountKey)
                 val stored = api.putVault(token(s), AccountCrypto.Vault(current?.password, AccountCrypto.wrap(accountKey, code), current?.mark).encode(), replace = true)
                 // Shown all the same, it would be a code that opens nothing.
                 check(stored.stored) { "the server kept the old one" }
