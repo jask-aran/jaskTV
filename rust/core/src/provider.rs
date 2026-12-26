@@ -587,14 +587,15 @@ impl Provider {
         p.kind == "XTREAM" && matches!(self.busy(&p), Ok(false))
     }
 
-    /// [`Self::idle_ok`] for a synced playlist's own id, as live streams name theirs.
+    /// [`Self::idle_ok`] for a synced playlist's own id, as live streams name theirs. No, too, while core itself holds
+    /// the login or has just sent a player to it.
     pub fn idle_uid(&self, uid: &str) -> bool {
         let key = self.link.synced(|s| {
             let p = s.playlists.get(uid)?;
             let text = |k: &str| p.get(k).and_then(Value::as_str).unwrap_or("");
             Some(source_key(text("kind"), text("url"), text("username")))
         });
-        key.is_some_and(|k| self.idle_ok(&k))
+        key.is_some_and(|k| !crate::api::gate::GATE.in_use(&k) && self.idle_ok(&k))
     }
 
     /// Whether the account has a stream open (its one connection in use).

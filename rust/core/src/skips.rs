@@ -10,6 +10,7 @@
 //!
 //! Films only get chapters: there's no second film to compare with.
 
+use crate::api::gate::Stop;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -29,6 +30,7 @@ pub fn note_playback() {
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
     LAST_PLAY_MS.store(now, Ordering::SeqCst);
+    crate::api::gate::GATE.played();
 }
 
 /// When something was last played (0: not since the start).
@@ -217,12 +219,12 @@ pub fn from_chapters(p: &Probe) -> (Option<[f64; 2]>, Option<[f64; 2]>) {
 
 /// Fingerprints of `len` seconds from `from`; 0 marks a silent frame (it never agrees with anything).
 pub fn fingerprint(path: &Path, from: f64, len: f64) -> Option<Vec<u32>> {
-    fingerprint_ua(path, from, len, "")
+    fingerprint_ua(path, from, len, "", &Stop::default())
 }
 
-/// As `fingerprint`, with a User-Agent for provider URLs that require one.
-pub fn fingerprint_ua(path: &Path, from: f64, len: f64, ua: &str) -> Option<Vec<u32>> {
-    decode_pcm(path, from, len, ua, RATE).map(|pcm| prints(&pcm))
+/// As `fingerprint`, with a User-Agent for provider URLs that require one, and `stop` to end it from elsewhere.
+pub fn fingerprint_ua(path: &Path, from: f64, len: f64, ua: &str, stop: &Stop) -> Option<Vec<u32>> {
+    decode_pcm(path, from, len, ua, RATE, stop).map(|pcm| prints(&pcm))
 }
 
 /// 32 kHz mono PCM of `len` seconds from `from` (the embedding classifier's input), fetched the
@@ -230,8 +232,8 @@ pub fn fingerprint_ua(path: &Path, from: f64, len: f64, ua: &str) -> Option<Vec<
 /// Normalised to [-1, 1], as `efficientat_mel` (and client taps, which divide by 32768 in
 /// `ingest_pcm`) expect; `decode_pcm`'s raw i16 scale is kept only for `prints`, whose silence
 /// gate is calibrated in those units. (The public `prints_of` scale is unchanged for older clients.)
-pub fn pcm_ua(path: &Path, from: f64, len: f64, ua: &str) -> Option<Vec<f32>> {
-    decode_pcm(path, from, len, ua, PCM_RATE).map(|mut pcm| {
+pub fn pcm_ua(path: &Path, from: f64, len: f64, ua: &str, stop: &Stop) -> Option<Vec<f32>> {
+    decode_pcm(path, from, len, ua, PCM_RATE, stop).map(|mut pcm| {
         for s in &mut pcm {
             *s /= 32768.0;
         }
@@ -244,8 +246,8 @@ pub fn pcm_ua(path: &Path, from: f64, len: f64, ua: &str) -> Option<Vec<f32>> {
 /// the same output-rate conversion a separate decode would use, so the provider range is fetched
 /// once instead of twice and neither result is a re-derived approximation of the other (naive
 /// every-4th-sample decimation would alias into the fingerprint bands). Falls back callerside to
-/// the separate decodes if this fails; aborts (None) on provider URLs once playback is wanted.
-pub fn segment_ua(path: &Path, from: f64, len: f64, ua: &str) -> Option<(Vec<u32>, Vec<f32>)> {
+/// the separate decodes if this fails; `stop` ends it (None) the moment something plays.
+pub fn segment_ua(path: &Path, from: f64, len: f64, ua: &str, stop: &Stop) -> Option<(Vec<u32>, Vec<f32>)> {
     let (ffmpeg, _) = tools()?;
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let n = SEQ.fetch_add(1, Ordering::SeqCst);
@@ -257,11 +259,6 @@ pub fn segment_ua(path: &Path, from: f64, len: f64, ua: &str) -> Option<(Vec<u32
         let _ = std::fs::remove_file(b);
     };
     cleanup(&p8, &p32);
-    let is_url = path.to_string_lossy().starts_with("http://")
-        || path.to_string_lossy().starts_with("https://");
-    if is_url && playback_wanted() {
-        return None;
-    }
     let mut c = Command::new(ffmpeg);
     c.args([
         "-v",
@@ -296,33 +293,9 @@ pub fn segment_ua(path: &Path, from: f64, len: f64, ua: &str) -> Option<(Vec<u32
         .stderr(Stdio::null())
         .stdin(Stdio::null());
     hide_window(&mut c);
-    let mut child = c.spawn().ok()?;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if !status.success() {
-                    cleanup(&p8, &p32);
-                    return None;
-                }
-                break;
-            }
-            Ok(None) => {
-                if is_url && playback_wanted() {
-                    // Provider URLs only, as in decode_pcm: local files must not abort.
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    cleanup(&p8, &p32);
-                    return None;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(100));
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                cleanup(&p8, &p32);
-                return None;
-            }
-        }
+    if stop.spawn(&mut c).is_none() || !stop.wait(SEGMENT_LIMIT) {
+        cleanup(&p8, &p32);
+        return None;
     }
     let b8 = std::fs::read(&p8).ok();
     let b32 = std::fs::read(&p32).ok();
@@ -343,9 +316,12 @@ pub fn segment_ua(path: &Path, from: f64, len: f64, ua: &str) -> Option<(Vec<u32
     Some((prints, pcm32))
 }
 
-/// Decodes `len` seconds from `from` at `rate`; aborts (None) on provider URLs once playback is
-/// wanted, so idle fetches never compete with a stream the user just started.
-fn decode_pcm(path: &Path, from: f64, len: f64, ua: &str, rate: u32) -> Option<Vec<f32>> {
+/// The longest a provider may take over one segment, before it is given up.
+const SEGMENT_LIMIT: std::time::Duration = std::time::Duration::from_secs(1800);
+
+/// Decodes `len` seconds from `from` at `rate`. None once `stop` ends it, so an idle fetch never competes with a
+/// stream someone just started.
+fn decode_pcm(path: &Path, from: f64, len: f64, ua: &str, rate: u32, stop: &Stop) -> Option<Vec<f32>> {
     let (ffmpeg, _) = tools()?;
     let mut c = Command::new(ffmpeg);
     c.args([
@@ -380,35 +356,13 @@ fn decode_pcm(path: &Path, from: f64, len: f64, ua: &str, rate: u32) -> Option<V
         .stderr(Stdio::null())
         .stdin(Stdio::null());
     hide_window(&mut c);
-    let mut child = c.spawn().ok()?;
+    let mut out = stop.spawn(&mut c)??;
     let mut bytes = Vec::with_capacity((len as usize + 1) * rate as usize * 2);
-    {
-        let mut out = child.stdout.take()?;
-        let mut buf = [0u8; 65536];
-        loop {
-            match out.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    bytes.extend_from_slice(&buf[..n]);
-                    // Provider URLs only: local files are free to read and must not abort.
-                    let url = path.to_string_lossy();
-                    if (url.starts_with("http://") || url.starts_with("https://"))
-                        && playback_wanted()
-                    {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return None;
-                    }
-                }
-                Err(_) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return None;
-                }
-            }
-        }
+    let read = out.read_to_end(&mut bytes);
+    stop.wait(std::time::Duration::from_secs(5));
+    if read.is_err() || stop.stopped() {
+        return None;
     }
-    let _ = child.wait();
     let pcm: Vec<f32> = bytes
         .chunks_exact(2)
         .map(|b| i16::from_le_bytes([b[0], b[1]]) as f32)
