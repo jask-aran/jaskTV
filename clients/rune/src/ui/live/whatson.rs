@@ -43,7 +43,7 @@ impl Guide {
         self.programme.as_ref().and_then(|(key, start)| {
             let card = self.tv.cards.iter().position(|c| c.key == *key)?;
             self.programmes(card).iter().find(|x| x.0 == *start && x.1 > self.now).map(|x| (card, x))
-        }).or_else(|| list.iter().filter_map(|&i| self.showing(i).map(|x| (i, x))).max_by_key(|(_, x)| { let a = self.about(x); (a.film, a.art.is_some()) }))
+        }).or_else(|| list.iter().filter_map(|&i| self.showing(i).map(|x| (i, x))).max_by_key(|(_, x)| { let a = self.about(x); (x.1 - self.now > 10 * MIN, a.film, a.art.is_some()) }))
     }
 
     /// Films core found that are still on.

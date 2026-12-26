@@ -1335,26 +1335,66 @@ mod tests {
         assert!(many < few * 2, "4,000 channels draw {many} shapes, 200 draw {few}");
     }
 
+    /// What core said, in place of asking it.
+    fn answered(g: &mut Guide) {
+        let dir = std::path::PathBuf::from(std::env::var("JASKTV_ANSWERS").expect("JASKTV_ANSWERS"));
+        let read = |n: &str| std::fs::read(dir.join(format!("{n}.json"))).unwrap();
+        g.sport = serde_json::from_slice::<OnTv>(&read("on")).unwrap().feed(g.now);
+        g.tv = serde_json::from_slice(&read("tv")).unwrap();
+        g.tv.loaded = true;
+        g.browse = serde_json::from_slice(&read("gb")).unwrap();
+        g.browse.sort();
+        g.browse.loaded = true;
+        g.detail = serde_json::from_slice(&read("bbc")).ok();
+        g.order = Some(g.browse.mine.clone());
+        // Nothing is fetched over them.
+        (g.sport_at, g.tv_at, g.browse_at) = (f64::MAX, f64::MAX, f64::MAX);
+    }
+
+    /// `JASKTV_TV=1 JASKTV_ANSWERS=… cargo test remote_walk -- --ignored --nocapture`: the remote goes down into a TV
+    /// page's rows and along one. Each step lands on a card, and the page is built again once, when the remote rests.
+    #[test]
+    #[ignore = "needs real answers"]
+    fn remote_walk() {
+        assert!(on_tv(), "set JASKTV_TV=1");
+        for (name, view) in [("sport", View::Sport), ("tv", View::Tv)] {
+            let mut rt = runtime(view, (960.0, 540.0), answered);
+            rt.hooks.on_key_capture = Some(crate::on_key);
+            rt.hooks.on_key_up_capture = Some(crate::on_key_up);
+            let mut press = |key: rune::Key, frames: usize| {
+                rt.key(rune::KeyEvent { key: key.clone(), mods: Default::default() });
+                rt.key_up(rune::KeyEvent { key, mods: Default::default() });
+                std::thread::sleep(Duration::from_millis(90)); // `tv_arrow_gate` goes by the wall clock
+                let before = rt.core().commit.view_commits();
+                for _ in 0..frames { rt.frame(1.0 / 60.0); }
+                (rt.core().focused_key().unwrap_or_default().to_string(), rt.core().commit.view_commits() - before)
+            };
+            let down: Vec<_> = (0..4).map(|_| press(rune::Key::Down, 30)).collect();
+            println!("walk {name} down {down:?}");
+            let along: Vec<_> = (0..8).map(|_| press(rune::Key::Right, 9)).collect();
+            println!("walk {name} right {along:?}");
+            let (rests, _) = press(rune::Key::Left, 60);
+            // The app's own poll, which this has none of, once the remote has rested.
+            let turned = std::rc::Rc::new(std::cell::Cell::new(false));
+            let seen = turned.clone();
+            rt.update(move |s, tx| { s.clock += 1.0; seen.set(s.poll_live(tx)); });
+            let shows = if name == "sport" { rt.state.live.chosen.clone() } else { rt.state.live.programme.as_ref().map(|p| p.0.clone()) };
+            println!("walk {name} rests {rests:?}, turned {} to {shows:?}", turned.get());
+            if name == "sport" { assert_eq!(shows.map(|id| format!("tv-{id}")), Some(rests)); }
+        }
+    }
+
     /// `JASKTV_ANSWERS=<folder of on, tv, gb and bbc .json> cargo test --release live_page_cost -- --ignored --nocapture`
     /// (and `JASKTV_TV=1`): what building each page again costs with real answers.
     #[test]
     #[ignore = "a measurement, not a check"]
     fn live_page_cost() {
-        let dir = std::path::PathBuf::from(std::env::var("JASKTV_ANSWERS").expect("JASKTV_ANSWERS"));
-        let read = |n: &str| std::fs::read(dir.join(format!("{n}.json"))).unwrap();
         let sizes: &[(&str, f32, f32)] = if on_tv() { &[("tv", 960.0, 540.0)] } else { &[("desktop", 1440.0, 900.0), ("phone", 384.0, 832.0)] };
         for &(what, w, h) in sizes {
             for (name, view) in [("Sport", View::Sport), ("TV", View::Tv), ("Channels", View::Channels), ("Picker", View::Picker), ("Choose", View::Choose)] {
                 let t = std::time::Instant::now();
                 let mut rt = runtime(view, (w, h), |g| {
-                    g.sport = serde_json::from_slice::<OnTv>(&read("on")).unwrap().feed(g.now);
-                    g.tv = serde_json::from_slice(&read("tv")).unwrap();
-                    g.tv.loaded = true;
-                    g.browse = serde_json::from_slice(&read("gb")).unwrap();
-                    g.browse.sort();
-                    g.browse.loaded = true;
-                    g.detail = serde_json::from_slice(&read("bbc")).ok();
-                    g.order = Some(g.browse.mine.clone());
+                    answered(g);
                     g.more.insert("all-Entertainment".into());
                 });
                 let first = t.elapsed();

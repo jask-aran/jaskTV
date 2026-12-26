@@ -29,6 +29,8 @@ macro_rules! rx {
     };
 }
 
+/// The TV page's last answer on disk.
+const VIEW: &str = "live/tv";
 /// How long the TV page's answer stands. What's on now is the app's to work out from the times in it.
 const FRESH: Duration = Duration::from_secs(5 * 60);
 
@@ -367,7 +369,12 @@ const FEW: usize = 6;
 
 pub(super) fn tv(core: &Core) -> Value {
     let (stations, guide_loading) = core.api.live.stations(core);
-    let Some(all) = core.api.whats_on.channels() else { return json!({"loading": true}) };
+    let Some(all) = core.api.whats_on.channels() else {
+        // The channels are sorted a few seconds after a start: until then, the page as it last was.
+        let mut last = core.api.views.get(VIEW).unwrap_or_else(|| json!({}));
+        last["loading"] = json!(true);
+        return last;
+    };
     let index = core.api.index();
     let mine = mine(core, &all);
     let from = TvFrom {
@@ -385,6 +392,9 @@ pub(super) fn tv(core: &Core) -> Value {
     let shown = Shown { all: &all, stations: &stations, now: now_ms() };
     let mut v = tv_page(&shown, &from.regions, &mine, index.as_deref());
     v["guide_loading"] = json!(guide_loading);
+    if !guide_loading {
+        core.api.views.put(VIEW, &v);
+    }
     *held = Some((from, Instant::now(), Arc::new(v.clone())));
     v
 }
