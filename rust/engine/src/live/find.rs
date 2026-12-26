@@ -265,6 +265,10 @@ impl<'a> Finder<'a> {
             .iter()
             .filter_map(|slot| {
                 let off = slot_names(&slot.name, &slot.words, event, &wanted, self.now, || names_sport(&event.sport, &slot.name))?;
+                // Two sports have their Knights and Titans: "Rugby 12: Knights vs Titans" isn't the cricket.
+                if slot.name.split_once(':').is_some_and(|(head, _)| names_another(head, &event.sport)) {
+                    return None;
+                }
                 let other = session.is_some() && session_of(&slot.name).is_some_and(|s| Some(s) != session);
                 let when = match slot.state {
                     // Only a slot that says so is a replay; one still naming a finished game is just out of date.
@@ -537,11 +541,20 @@ pub(super) fn network_of(c: &LiveChannel) -> Option<&'static str> {
     NETWORKS.iter().find(|n| in_words(&name, n)).or_else(|| NETWORKS.iter().find(|n| in_words(&theme, n))).copied()
 }
 
+rx!(station, r"^(.+?),? [A-Z]{2} ([KW][A-Z]{2,3})\b");
+
+/// "SALT LAKE CITY UT KJZZ IND 14 A3 PHILADELPHIA" → "KJZZ Salt Lake City".
+fn station_name(name: &str) -> String {
+    let Some(m) = station().captures(name) else { return name.to_string() };
+    let city: Vec<String> = m[1].split_whitespace().map(names::title_word).collect();
+    format!("{} {}", &m[2], city.join(" "))
+}
+
 fn channel_way(c: &LiveChannel, evidence: Evidence, when: When) -> Way {
     // A network's stations are one way, with the station to choose: fifty of them would crowd out the rest.
     let network = network_of(c);
     Way {
-        title: network.map_or_else(|| c.name.clone(), str::to_string),
+        title: network.map_or_else(|| station_name(&c.name), str::to_string),
         stations: network.and(c.copies.first()).map(|best| (c.name.clone(), best.clone())).into_iter().collect(),
         region: c.region.clone(),
         logo: c.logo.clone(),
@@ -708,9 +721,8 @@ fn session_of(text: &str) -> Option<&'static str> {
 const UNNAMED_SLOT: &str = "Event stream";
 rx!(slot_suffix, r"(?i)\s+(PPV|VIP|RAW|HD|60FPS|EVENTS?)\b.*$");
 
-/// The provider's name for a slot's family: "US| ESPN+ PPV" → "ESPN+". Providers file other sports' games under
-/// "SOCCER PPV", so a family named for another sport than `sport` isn't used.
-fn slot_family(slot: &EventSlot, sport: Option<&str>) -> String {
+/// Whether a slot's heading ("Rugby 12", "US| SOCCER PPV") is another sport's than `sport`.
+fn names_another(heading: &str, sport: &str) -> bool {
     static FAMILIES: OnceLock<Vec<(Regex, &'static [&'static str])>> = OnceLock::new();
     let families = FAMILIES.get_or_init(|| {
         let all: &[(&str, &'static [&'static str])] = &[
@@ -727,14 +739,20 @@ fn slot_family(slot: &EventSlot, sport: Option<&str>) -> String {
             (r"\bNASCAR\b", &["nascar"]),
             (r"INDY ?CAR", &["indycar"]),
             (r"\bAFL\b", &["afl"]),
-            (r"\bNRL\b", &["nrl"]),
+            (r"\b(NRL|RUGBY)\b", &["nrl"]),
         ];
         all.iter().map(|(w, s)| (Regex::new(&format!("(?i){w}")).expect("pattern"), *s)).collect()
     });
+    families.iter().any(|(w, fits)| !fits.contains(&sport) && w.is_match(heading))
+}
+
+/// The provider's name for a slot's family: "US| ESPN+ PPV" → "ESPN+". Providers file other sports' games under
+/// "SOCCER PPV", so a family named for another sport than `sport` isn't used.
+fn slot_family(slot: &EventSlot, sport: Option<&str>) -> String {
     let folded = fold_superscripts(&slot.category);
     let family = folded.split_once('|').map_or(folded.as_str(), |(_, f)| f).trim();
     let family = slot_suffix().replace(family, "");
-    let wrong = sport.is_some_and(|s| families.iter().any(|(w, fits)| !fits.contains(&s) && w.is_match(&family)));
+    let wrong = sport.is_some_and(|s| names_another(&family, s));
     if family.trim().is_empty() || wrong {
         return UNNAMED_SLOT.into();
     }
@@ -930,6 +948,18 @@ mod tests {
         let shown: Vec<_> = all.iter().map(|l| (l.title.as_str(), l.sport.as_deref(), l.on)).collect();
         assert_eq!(shown, [("Golf Weekly", None, true), ("Alpha v Beta", None, false), ("ABU T10 LEAGUE - 22ND MATCH", Some("cricket"), false)]);
         assert_eq!(all[2].ways[0].title, UNNAMED_SLOT, "not soccer");
+    }
+
+    #[test]
+    fn a_slot_headed_with_another_sport_isnt_the_game() {
+        assert!(names_another("Rugby 12", "cricket") && names_another("SOCCER 3", "nba"));
+        assert!(!names_another("Rugby 12", "nrl") && !names_another("NBA 04", "nba") && !names_another("US (ESPN+ 12)", "cricket"));
+    }
+
+    #[test]
+    fn a_local_station_goes_by_its_call_sign_and_city() {
+        assert_eq!(station_name("SALT LAKE CITY UT KJZZ IND 14 A3 PHILADELPHIA city"), "KJZZ Salt Lake City");
+        assert_eq!(station_name("Fox Cricket"), "Fox Cricket");
     }
 
     #[test]

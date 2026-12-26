@@ -140,6 +140,8 @@ pub(crate) struct Guide {
     only: Option<String>,
     day: Option<i64>,
     day_mode: bool,
+    /// When a phone's day strip was last pressed: the page then moves by itself, and which day it passes isn't news.
+    day_pressed: f64,
     chosen: Option<String>,
     /// The game page's Score, Streams and Table.
     game_tab: u8,
@@ -165,7 +167,9 @@ pub(crate) struct Guide {
     order: Option<Vec<Mark>>,
     sheet: Option<Sheet>,
     /// Where the remote was as each page and list over the tab opened, to put it back.
-    came: Vec<String>,
+    came: Vec<(String, f32)>,
+    /// How far down the page is.
+    page_y: f32,
     /// What was pressed to start what's playing, to go back to after it.
     pub(crate) played_from: Option<String>,
     banner: Option<Banner>,
@@ -344,7 +348,7 @@ impl Guide {
     }
 
     /// Remembers what the remote is on, before something opens over it.
-    fn leave(&mut self, tx: &Tx) { self.came.push(tx.focused_path().and_then(|p| p.rsplit('/').next()).unwrap_or("").to_string()); }
+    fn leave(&mut self, tx: &Tx) { self.came.push((tx.focused_path().and_then(|p| p.rsplit('/').next()).unwrap_or("").to_string(), self.page_y)); }
 
     fn open(&mut self, v: View) {
         if self.view == self.tab() { self.under = self.view.clone(); }
@@ -1106,7 +1110,11 @@ impl State {
     /// One step back inside Live TV, with a remote back where it was; false on a tab.
     pub(crate) fn live_back(&mut self, tx: &mut Tx) -> bool {
         if !self.live.back() { return false; }
-        if let Some(key) = self.live.came.pop() { land(tx, key); }
+        if let Some((key, y)) = self.live.came.pop() {
+            land(tx, key);
+            // A remote's page follows what it lands on.
+            if !on_tv() { tx.scroll_to_instant("page", 0.0, y); }
+        }
         tx.instant();
         true
     }
@@ -1176,7 +1184,7 @@ impl State {
         let Some((first, rest)) = keys.split_first() else { return };
         self.live.spare = rest.iter().take(5).cloned().collect();
         self.live.zap.clear();
-        let opener = self.live.sheet.take().and_then(|_| self.live.came.pop());
+        let opener = self.live.sheet.take().and_then(|_| self.live.came.pop()).map(|c| c.0);
         self.open_stream(title, Some(sub.to_string()).filter(|x| !x.is_empty() && x != title), first);
         // From a list over the page, which is gone now: what opened it.
         if opener.is_some() { self.live.played_from = opener; }
@@ -1372,6 +1380,64 @@ mod tests {
         assert!(press(&mut rt, "g3"));
         let panel = at(&rt, "week-panel").unwrap();
         assert!(panel[1] > 0.0 && panel[1] + panel[3] <= 561.0, "in view: {panel:?}");
+    }
+
+    /// A phone's week is one page: the day strip marks the day scrolled to, a day pressed comes up under it, and games
+    /// nothing shows wait to be asked for.
+    #[test]
+    fn a_phones_week_is_one_timeline() {
+        let mut rt = runtime(View::Sport, (412.0, 892.0), |g| {
+            let way = |id: &str| Way { title: "NBA".into(), keys: vec![format!("k-{id}")], count: 1, ..Default::default() };
+            let game = |id: String, n: i64, have: bool| Event { ways: if have { vec![way(&id)] } else { vec![] }, sport: "nba".into(), title: format!("Game {id}"), start: g.now + n * DAY, days: 1, id, ..Default::default() };
+            let mut events: Vec<Event> = (1..7).flat_map(|d| (0..4).map(move |i| (d, i))).map(|(d, i)| game(format!("{d}-{i}"), d, i < 3)).collect();
+            events.push(Event { live: true, start: g.now - MIN, ..game("on".into(), 0, true) });
+            g.sport = SportFeed { loaded: true, followed: vec!["nba".into()], sports: vec![SportInfo { key: "nba".into(), label: "NBA".into(), ..Default::default() }], events, ..Default::default() };
+            g.sport_at = f64::MAX;
+        });
+        let at = |rt: &rune::Runtime<State>, key: &str| rt.presented(key).map(|r| r.0);
+        let mut time = 0.0;
+        let mut tap = |rt: &mut rune::Runtime<State>, x: f32, y: f32| {
+            time += 1.0;
+            rt.touch(1, rune::TouchPhase::Started, x, y, time);
+            for _ in 0..4 { rt.frame(1.0 / 60.0); }
+            rt.touch(1, rune::TouchPhase::Ended, x, y, time + 0.07);
+            rt.frame(1.0 / 60.0);
+        };
+        let today = day_of(rt.state.live.now);
+        assert!(at(&rt, "now-on").is_some() && at(&rt, "game-1-0").is_some());
+        assert!(at(&rt, "game-1-3").is_none(), "nothing shows it");
+        let strip = at(&rt, &format!("strip-{today}")).unwrap();
+        rt.state.clock = 10.0;
+        rt.wheel(200.0, 700.0, -1000.0);
+        for _ in 0..60 { rt.frame(1.0 / 60.0); }
+        assert!(rt.state.live.day.is_some_and(|d| d > today), "the strip follows: {:?}", rt.state.live.day);
+        let day = today + 3;
+        let held = at(&rt, &format!("strip-{day}")).unwrap();
+        assert!(held[1] < strip[1] && held[1] > 40.0, "the strip stays in view: {held:?}");
+        tap(&mut rt, held[0] + 20.0, held[1] + 20.0);
+        for _ in 0..30 { rt.frame(1.0 / 60.0); }
+        // Pressed over a game that has gone behind it, it's still the strip that's pressed.
+        for n in 0..12 {
+            rt.wheel(200.0, 700.0, if n < 6 { 37.0 } else { -53.0 });
+            for _ in 0..40 { rt.frame(1.0 / 60.0); }
+            let held = at(&rt, &format!("strip-{}", today + 5)).unwrap();
+            tap(&mut rt, held[0] + 20.0, held[1] + 20.0);
+            rt.frame(1.0 / 60.0);
+            assert!(rt.state.live.view == View::Sport && rt.state.live.day == Some(today + 5), "try {n}: {:?}", rt.state.live.day);
+            let back = at(&rt, &format!("strip-{day}")).unwrap();
+            tap(&mut rt, back[0] + 20.0, back[1] + 20.0);
+            for _ in 0..30 { rt.frame(1.0 / 60.0); }
+        }
+        // Back from a game, the page is where it was.
+        let before = at(&rt, &format!("day-{day}")).unwrap();
+        rt.update(move |s, tx| s.live_view(View::Game(format!("{}-0", 3)), tx));
+        for _ in 0..20 { rt.frame(1.0 / 60.0); }
+        rt.update(|s, tx| { s.live_back(tx); });
+        for _ in 0..20 { rt.frame(1.0 / 60.0); }
+        assert!((at(&rt, &format!("day-{day}")).unwrap()[1] - before[1]).abs() < 1.0);
+        let under = at(&rt, &format!("day-{day}")).unwrap();
+        assert_eq!(rt.state.live.day, Some(day));
+        assert!((under[1] - held[1] - held[3]).abs() < 16.0, "it comes up under the strip: {under:?} {held:?}");
     }
 
     /// What core said, in place of asking it.

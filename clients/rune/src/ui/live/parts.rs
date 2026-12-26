@@ -46,7 +46,7 @@ impl Page {
 pub(super) fn scroll_page(p: Page, gap: f32) -> El {
     // On a TV, whatever the remote reaches stops short of the bar and the bottom edge, with its heading in view.
     col().key("page").w_full().h_full().scroll(ScrollSpec { stick_bottom: false }).scroll_margin(if p.tv() { 40.0 } else { live_page_top() + 8.0 })
-        .on_scroll_offset_state(|s: &mut State, pos, tx| { tx.live_only(); report_desktop_header_scroll(s, pos.offset[1]); })
+        .on_scroll_offset_state(|s: &mut State, pos, tx| { tx.live_only(); s.live.page_y = pos.offset[1]; report_desktop_header_scroll(s, pos.offset[1]); })
         .pl(p.inset).pt(live_page_top() + 8.0).pb(48.0 + foot()).gap(gap)
 }
 
@@ -102,7 +102,8 @@ pub(super) fn pick(key: String, name: &str, on: bool) -> El {
 
 /// A row of chips: one line that swipes on a phone, wrapping where there's room.
 pub(super) fn chips(p: Page, key: &str, list: Vec<El>) -> El {
-    if p.phone() { row().key(key.to_string()).w(p.width + 16.0).scroll_x().gap(8.0).pr(16.0).children(list) }
+    // Edge to edge, with the page's inset at each end of the row: chips swiped away leave at the screen's edge.
+    if p.phone() { row().key(key.to_string()).w(p.width + 2.0 * p.inset).ml(-p.inset).scroll_x().gap(8.0).px(p.inset).children(list) }
     else { row().key(key.to_string()).gap(10.0).flex_wrap().shrink().children(list) }
 }
 
