@@ -90,6 +90,9 @@ pub struct Api {
     /// Where a provider URL redirects to, for a few minutes: each request ffmpeg makes to the provider's own URL is
     /// two round trips (the redirect, then the file), and a seek in an MKV makes about six requests.
     redirects: Mutex<HashMap<String, (Instant, String)>>,
+    /// Providers (scheme and host) that send files themselves instead of redirecting: asking them where one is takes
+    /// the account's stream for a moment, and the player would be refused.
+    straight: Mutex<HashSet<String>>,
     /// The torrents the last searches found, by source key (sources.rs).
     torrents: Mutex<HashMap<String, sources::Torrent>>,
     /// Provider files' sizes in bytes, by media key (asked once: a one-byte range request).
@@ -974,6 +977,7 @@ impl Api {
             series_refreshes: Arc::new(Mutex::new(HashMap::new())),
             probes: Mutex::new(HashMap::new()),
             redirects: Mutex::new(HashMap::new()),
+            straight: Mutex::new(HashSet::new()),
             torrents: Mutex::new(HashMap::new()),
             sizes: Mutex::new(HashMap::new()),
             owned_cache: Mutex::new(None),
@@ -3031,6 +3035,10 @@ impl Api {
         if let Some(to) = self.known_redirect(input) {
             return to;
         }
+        let host = input.splitn(4, '/').take(3).collect::<Vec<_>>().join("/");
+        if self.straight.lock().unwrap().contains(&host) {
+            return input.to_string();
+        }
         let mut b = ureq::AgentBuilder::new()
             .redirects(0)
             .timeout_connect(Duration::from_secs(5))
@@ -3047,9 +3055,15 @@ impl Api {
                 .map(str::to_string),
             _ => None,
         };
+        let sent = matches!(&reply, Ok(r) if (200..300).contains(&r.status()));
         // Both hold the connection open; the player's own comes next.
         drop(reply);
         drop(agent);
+        if sent {
+            // That was a stream to this provider. Once per provider, it gets a moment to notice the end of it.
+            self.straight.lock().unwrap().insert(host);
+            std::thread::sleep(Duration::from_millis(400));
+        }
         let Some(to) = to else {
             return input.to_string();
         };
@@ -6689,6 +6703,10 @@ mod playback_tests {
         }
         assert_eq!(api.known_redirect(&format!("{address}?true")).as_deref(), Some("http://cdn.example/1.mkv"));
         assert!(api.known_redirect(&format!("{address}?false")).is_none());
+        // It sent the file itself: it isn't asked again (nothing accepts here, so asking would take 8 s).
+        let started = Instant::now();
+        assert_eq!(api.redirected(&format!("{address}?again"), None), format!("{address}?again"));
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 }
 
