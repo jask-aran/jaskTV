@@ -78,23 +78,37 @@ if [ -n "${DECKARD:-}" ]; then
   deckard_env="set DECKARD_FFMPEG_DIR=$deckard_win&& "
 fi
 (cd /mnt/c && cmd.exe /c "cd /d $win_rune && set CARGO_PROFILE_RELEASE_OPT_LEVEL=3&& $deckard_env%USERPROFILE%\.cargo\bin\cargo.exe build --release -p jasktv $features 2>&1") | tail -${TAIL:-60}
-# A successful build closes the running copy, replaces it and opens the new one (RUNE_NO_RELAUNCH=1 to skip).
+# A successful build is put in place for the next time the app is opened. The running copy is left alone and no window opens:
+# this PC is in use. (Windows lets a file in use be renamed, not replaced.) RUNE_RELAUNCH=1 closes it and opens the new one,
+# only when the person at the PC asks for that. RUNE_NO_RELAUNCH=1 leaves the installed files as they are too.
 if [ -n "${RUNE_NO_RELAUNCH:-}" ]; then
-  echo "built $rune/target/release/jasktv.exe; leaving the running client untouched"
+  echo "built $rune/target/release/jasktv.exe; leaving the installed client untouched"
   exit 0
 fi
 if [ "$rune/target/release/jasktv_rune.dll" -nt "/mnt/c/Users/jaska/jaskTV-build/$name.dll" ]; then
-  # Remember the window's size/position (and maximized state) so the relaunch reopens where the
-  # old instance closed, not at the default placement mid-episode.
-  geom=$(powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(wslpath -w "$PWD/tools/winwindow.ps1")" -Name "$name" -Get 2>/dev/null | tr -d '\r' || true)
-  running=$(cd /mnt/c && powershell.exe -NoProfile -Command "if (Get-Process $name -ErrorAction SilentlyContinue) { Stop-Process -Name $name; Start-Sleep 1; 'yes' }" | tr -d '\r')
+  if [ -n "${RUNE_RELAUNCH:-}" ]; then
+    # Remember the window's size/position (and maximized state) so the relaunch reopens where the
+    # old instance closed, not at the default placement mid-episode.
+    geom=$(powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(wslpath -w "$PWD/tools/winwindow.ps1")" -Name "$name" -Get 2>/dev/null | tr -d '\r' || true)
+    (cd /mnt/c && powershell.exe -NoProfile -Command "if (Get-Process $name -ErrorAction SilentlyContinue) { Stop-Process -Name $name; Start-Sleep 1 }")
+  fi
   # The exe is a small door to the app, which is the library of the same name beside it (clients/rune/src/main.rs).
-  cp "$rune/target/release/jasktv_rune.dll" "/mnt/c/Users/jaska/jaskTV-build/$name.dll"
-  cp "$rune/target/release/jasktv.exe" "/mnt/c/Users/jaska/jaskTV-build/$name.exe"
+  out=/mnt/c/Users/jaska/jaskTV-build
+  rm -f "$out/$name.old.dll" "$out/$name.old.exe" 2>/dev/null || true
+  # A copy still running from an earlier swap keeps its files: another name then.
+  old=old; [ -e "$out/$name.old.dll" ] && old=old-$(date +%s)
+  if [ -e "$out/$name.dll" ]; then mv "$out/$name.dll" "$out/$name.$old.dll"; fi
+  if [ -e "$out/$name.exe" ]; then mv "$out/$name.exe" "$out/$name.$old.exe"; fi
+  cp "$rune/target/release/jasktv_rune.dll" "$out/$name.dll"
+  cp "$rune/target/release/jasktv.exe" "$out/$name.exe"
   echo "copied to jaskTV-build/$name.exe and $name.dll"
-  (cd /mnt/c && powershell.exe -NoProfile -Command "Start-Process 'C:\Users\jaska\jaskTV-build\\$name.exe' -WorkingDirectory 'C:\Users\jaska\jaskTV-build'")
-  if [ -n "${geom:-}" ]; then powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(wslpath -w "$PWD/tools/winwindow.ps1")" -Name "$name" -Set "$geom" >/dev/null 2>&1 || true; fi
-  echo "relaunched $name"
+  if [ -n "${RUNE_RELAUNCH:-}" ]; then
+    (cd /mnt/c && powershell.exe -NoProfile -Command "Start-Process 'C:\Users\jaska\jaskTV-build\\$name.exe' -WorkingDirectory 'C:\Users\jaska\jaskTV-build'")
+    if [ -n "${geom:-}" ]; then powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(wslpath -w "$PWD/tools/winwindow.ps1")" -Name "$name" -Set "$geom" >/dev/null 2>&1 || true; fi
+    echo "relaunched $name"
+  else
+    echo "in place: opens with the new version next time"
+  fi
 fi
 # The player's FFmpeg DLLs (see clients/rune/build.rs) beside the exe.
 ff=/mnt/c/Users/jaska/jaskTV-build/ffmpeg/ffmpeg-n8.1-latest-win64-gpl-shared-8.1/bin
