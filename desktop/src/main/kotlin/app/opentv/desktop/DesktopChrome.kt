@@ -215,7 +215,7 @@ private fun ServerStatus() {
     TooltipArea(if (s != null) listOfNotNull("Open the server's dashboard", matching).joinToString("\n") else "Start the jaskTV server from the tray to see your own media") {
         Row(Modifier.fillMaxWidth().height(52.dp).clip(RoundedCornerShape(14.dp)).background(Color.White.copy(alpha = if (hovered) .08f else 0f))
             .hoverable(interaction).pointerHoverIcon(PointerIcon.Hand)
-            .clickable(interaction, null) { runCatching { java.awt.Desktop.getDesktop().browse(java.net.URI(ServerMedia.BASE)) } }
+            .clickable(interaction, null) { Thread { ServerMedia.openDashboard() }.start() }
             .padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.size(34.dp)) {
                 Box(Modifier.fillMaxSize().clip(RoundedCornerShape(10.dp)).background(Color.White.copy(alpha = .08f)), contentAlignment = Alignment.Center) {

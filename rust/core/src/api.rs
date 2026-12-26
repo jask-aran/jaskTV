@@ -1524,7 +1524,7 @@ impl Api {
             },
             ["season", id, n] => (200, season(core, id, n)),
             ["scores", imdb] => (200, scores(core, imdb)),
-            ["probe"] => match query.get("k").and_then(|k| self.probe(core, &ix, k, Ask::of(query, Duration::from_secs(4)))) {
+            ["probe"] => match query.get("k").and_then(|k| self.probe(core, &ix, k, Ask::of(query, Duration::from_secs(4)), None)) {
                 Some(v) => (200, v),
                 None => (404, json!({ "error": "can't open that" })),
             },
@@ -2079,7 +2079,7 @@ impl Api {
         let Some((input, agent)) = self.source(core, ix, key) else {
             return Some(false);
         };
-        let Some(probe) = self.probe(core, ix, key, Ask::Idle) else {
+        let Some(probe) = self.probe(core, ix, key, Ask::Idle, None) else {
             return if crate::skips::playback_wanted() { None } else { Some(false) };
         };
         let duration = probe["duration"].as_f64().unwrap_or(0.0);
@@ -2906,15 +2906,17 @@ impl Api {
     /// GET /api/probe?k=[&play=1], answered from a thread of its own: a page asks for a dozen files at once, and a
     /// playlist's are read one at a time.
     pub fn probe_reply(&self, request: tiny_http::Request, query: &HashMap<String, String>) {
+        let by = request.remote_addr().map(|a| a.ip());
         let key = query.get("k").cloned().unwrap_or_default();
-        let ask = Ask::of(query, Duration::from_secs(60));
+        // Less than the clients wait themselves (30 s).
+        let ask = Ask::of(query, Duration::from_secs(20));
         let core = self.core.get().and_then(std::sync::Weak::upgrade);
         // Most of these wait for their turn: they never use up the places films go out from.
         static ASKING: crate::library::Room = crate::library::Room::new(48);
         crate::library::in_room(&ASKING, request, move |request| {
             let found = core.and_then(|core| {
                 let ix = core.api.index()?;
-                core.api.probe(&core, &ix, &key, ask)
+                core.api.probe(&core, &ix, &key, ask, by)
             });
             let (code, body) = found.map_or_else(|| (404, json!({ "error": "can't open that" })), |v| (200, v));
             let mut reply = tiny_http::Response::from_string(body.to_string()).with_status_code(code);
@@ -2927,7 +2929,7 @@ impl Api {
 
     /// A media key's length and codecs, from ffprobe (once per key). A playlist's file is only opened when `ask` may
     /// have the login (gate.rs): None while it is in use, unless it was read before.
-    fn probe(&self, core: &Core, ix: &Index, key: &str, ask: Ask) -> Option<Value> {
+    fn probe(&self, core: &Core, ix: &Index, key: &str, ask: Ask, by: Option<std::net::IpAddr>) -> Option<Value> {
         let known = || {
             let mut v = self.probes.lock().unwrap().get(key)?.clone();
             self.overlay_skips(core, key, &mut v);
@@ -2950,7 +2952,7 @@ impl Api {
         let printed = match (login.as_deref(), ask) {
             (None, _) => run(&gate::Stop::default(), &mut c)?,
             (Some(login), Ask::Play) => {
-                let playing = GATE.stream(Some(login), None)?;
+                let playing = GATE.stream(Some(login), by, core.provider.streams_allowed(login))?;
                 run(&playing.stop, &mut c)?
             }
             (Some(login), Ask::Look(wait)) => {
@@ -3086,7 +3088,7 @@ impl Api {
     pub fn direct(&self, core: &Core, request: tiny_http::Request, key: &str, resolve_only: bool, prefix: &str) {
         let by = request.remote_addr().map(|a| a.ip());
         // What core itself runs on this login ends here, before the player is told where to go.
-        let free = login_of(core, key).is_none_or(|login| GATE.play(&login, key, by));
+        let free = login_of(core, key).is_none_or(|login| GATE.play(&login, key, by, core.provider.streams_allowed(&login)));
         crate::skips::note_playback();
         if let Some(id) = key.strip_prefix("own:") {
             if id.starts_with("jf-") {
@@ -3165,7 +3167,7 @@ impl Api {
     /// Plays a media key as fragmented MP4 from `start` seconds: the video as it is, the sound as stereo AAC, so a
     /// browser or Media Foundation can play what the provider sends as MKV, TS, AC3 or DTS. ffmpeg runs for as long
     /// as the client reads; the answer goes from its own thread, so long plays don't hold the server's workers.
-    /// A playlist's login has one at a time: a new play or a seek ends the one before it (gate.rs).
+    /// A new play or a seek ends the same player's one before it (gate.rs).
     pub fn stream(&self, core: &Core, request: tiny_http::Request, key: &str, start: f64) {
         let source = self.index().and_then(|ix| self.source(core, &ix, key));
         let (Some((input, agent)), Some((ffmpeg, _))) = (source, crate::skips::tools()) else {
@@ -3174,7 +3176,9 @@ impl Api {
             return;
         };
         let by = request.remote_addr().map(|a| a.ip());
-        let playing = GATE.stream(login_of(core, key).as_deref(), by);
+        let login = login_of(core, key);
+        let allowed = login.as_deref().map_or(1, |l| core.provider.streams_allowed(l));
+        let playing = GATE.stream(login.as_deref(), by, allowed);
         crate::skips::note_playback();
         let Some(playing) = playing else {
             let _ = request.respond(tiny_http::Response::from_string("too many streams").with_status_code(503));
@@ -3905,6 +3909,9 @@ impl Api {
         let record = json!({ "p": p, "d": d, "t": now_ms() });
         if v["final"] != true {
             crate::skips::note_playback();
+        }
+        if let Some(login) = login_of(core, key) {
+            GATE.heard(&login, key, v["final"] == true);
         }
         if let Some(id) = key.strip_prefix("own:jf-") {
             if !self.jellyfin.contains(core, &format!("jf-{id}")) {

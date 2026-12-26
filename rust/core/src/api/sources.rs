@@ -766,7 +766,7 @@ impl Api {
             )
         });
 
-        // Exact sizes on request, for the one playlist copy named: four at a time, at most 32 keys, remembered.
+        // Exact sizes on request, for the one playlist copy named: at most 32 keys, remembered.
         if sizes {
             if let Some(want) = source_id {
                 let missing: Vec<String> = copies
@@ -842,8 +842,9 @@ impl Api {
             let Some(lease) = background(core, &login, gate::Kind::Look, Duration::from_secs(4)) else {
                 continue;
             };
-            // Four at a time: providers cap how many connections an account may hold.
-            for batch in keys.chunks(4).take_while(|_| lease.ok()) {
+            // As many at a time as the account allows, four at most.
+            let together = core.provider.streams_allowed(&login).min(4);
+            for batch in keys.chunks(together).take_while(|_| lease.ok()) {
                 std::thread::scope(|scope| {
                     for key in batch {
                         scope.spawn(move || {

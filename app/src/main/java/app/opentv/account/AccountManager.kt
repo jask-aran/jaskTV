@@ -64,7 +64,7 @@ import okhttp3.WebSocketListener
 class AccountManager private constructor(private val context: Context) {
     sealed interface Status {
         /** Signed out. [available]: this build has an account server; [google]: Google sign-in is set up too. */
-        data class SignedOut(val available: Boolean, val error: String? = null, val google: Boolean = false) : Status
+        data class SignedOut(val available: Boolean, val error: String? = null, val google: Boolean = false, val note: String? = null) : Status
         data class Working(val message: String) : Status
         /** Signed in on a device that doesn't have the account key yet: needs the recovery code. */
         data class Locked(val email: String, val error: String? = null) : Status
@@ -178,16 +178,15 @@ class AccountManager private constructor(private val context: Context) {
 
     /**
      * Email and password. The password never leaves the device: it becomes a login key (sent) and an unlock key
-     * (kept), so signing in on a new device also unlocks its synced data. [create]: a new account (invited emails only).
+     * (kept), so signing in on a new device also unlocks its synced data.
      */
-    fun signInWithPassword(email: String, password: String, create: Boolean) {
+    fun signInWithPassword(email: String, password: String) {
         val api = server ?: return
         scope.launch {
-            _status.value = Status.Working(if (create) "Creating your account…" else "Signing in…")
+            _status.value = Status.Working("Signing in…")
             val keys = kotlinx.coroutines.withContext(Dispatchers.Default) { AccountCrypto.passwordKeys(email, password) }
             val result = runCatching {
-                if (create) api.register(email.trim(), keys.loginKey, deviceName(), deviceKind())
-                else api.login(email.trim(), keys.loginKey, deviceName(), deviceKind())
+                api.login(email.trim(), keys.loginKey, deviceName(), deviceKind())
             }
             val signed = result.getOrElse { e ->
                 Log.w(TAG, "Password sign-in failed", e)
@@ -198,6 +197,20 @@ class AccountManager private constructor(private val context: Context) {
             file.write(state)
             pendingWrap = keys.wrapKey
             setUpKey()
+        }
+    }
+
+    /** A new account is made in a browser, from a link emailed to its address; then it signs in here. */
+    fun createAccount(email: String) {
+        val api = server ?: return
+        scope.launch {
+            _status.value = Status.Working("Sending the link…")
+            runCatching { api.requestAccount(email.trim()) }.onSuccess {
+                publish()
+                (_status.value as? Status.SignedOut)?.let {
+                    _status.value = it.copy(note = "Check your email: open the link we sent to ${email.trim()} to choose a password, then sign in here.")
+                }
+            }.onFailure { e -> publish(if (e is AccountError) e.message else "Couldn't reach the account server: ${e.message}") }
         }
     }
 

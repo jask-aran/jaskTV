@@ -1012,6 +1012,15 @@ pub fn post_then(handle: &AppHandle<State>, path: &str, body: String,
     });
 }
 
+/// Opens the server's dashboard in the browser, through a link that works once: the token or secret in [`base`] would
+/// stay in the browser's history.
+pub fn open_dashboard(handle: &AppHandle<State>) {
+    post_then(handle, "/admin/open-link", String::new(), |_, r, tx| {
+        let path = r.ok().and_then(|v| v["path"].as_str().map(str::to_string)).unwrap_or_else(|| "/".into());
+        let _ = tx.open_url(&format!("{}{path}", shown_base()));
+    });
+}
+
 /// Any bytes from the server (natively on the image threads; in the browser with fetch).
 pub fn bytes(handle: &AppHandle<State>, target: String, apply: impl FnOnce(&mut State, Option<Vec<u8>>) + Send + 'static) {
     #[cfg(not(target_arch = "wasm32"))]
