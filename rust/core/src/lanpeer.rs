@@ -44,9 +44,20 @@ pub fn on_remote_command(receive: impl Fn(Value) + Send + Sync + 'static) {
 }
 
 pub fn set_presence(playing: Value) {
+    let far = crate::relay::differs(&LOCAL.lock().unwrap(), &playing);
     *LOCAL.lock().unwrap() = playing;
     CHANGED.notify_all();
     crate::logins::news();
+    if far {
+        crate::relay::wake();
+    }
+}
+
+/// Gives the app around this core a command from another device.
+pub(crate) fn receive(command: Value) {
+    if let Some(receive) = RECEIVE.get() {
+        receive(command);
+    }
 }
 
 /// The linked devices hear from this one now, not at the next heartbeat.
@@ -432,7 +443,7 @@ impl LanPeer {
 
     /// Whether a device that proved it holds the mesh key may link. Signed in: only while it is on the account.
     /// Without an account the key comes from pairing with a server, and changes when a paired device is revoked.
-    fn allowed(&self, id: &str) -> bool {
+    pub(crate) fn allowed(&self, id: &str) -> bool {
         let Some((me, _)) = self.link.identity() else {
             return true;
         };
@@ -894,13 +905,11 @@ impl LanPeer {
                 self.presence.lock().unwrap().insert(device.clone(), p);
             }
             if self.link.in_app() && f["to"] == me && f["command"]["type"].is_string() {
-                if let Some(receive) = RECEIVE.get() {
-                    // Keep the sender device id on the command so a phone receiving an
-                    // "openRemote" request knows which device to point its remote at.
-                    let mut command = f["command"].clone();
-                    command["from"] = f["from"].clone();
-                    receive(command);
-                }
+                // Keep the sender device id on the command so a phone receiving an
+                // "openRemote" request knows which device to point its remote at.
+                let mut command = f["command"].clone();
+                command["from"] = f["from"].clone();
+                receive(command);
             }
         }
         let mut writers = self.writers.lock().unwrap();
@@ -915,7 +924,11 @@ impl LanPeer {
             // Whoever waits for an answer from it goes on without.
             self.asked.lock().unwrap().retain(|_, (of, _)| *of != device);
         }
+        let closed = !writers.contains_key(&device);
         drop(writers);
+        if closed {
+            crate::logins::link_closed(&device);
+        }
         if server {
             crate::logins::server_changed();
         }

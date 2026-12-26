@@ -29,6 +29,7 @@ mod logins;
 mod matcher;
 mod peers;
 mod provider;
+mod relay;
 mod search;
 mod services;
 mod shared;
@@ -3329,6 +3330,7 @@ fn install_service(role: &str) {
 /// command back with {done, ok, message}. A command older than five minutes is answered "expired", never run, so a
 /// core coming back after a while (or reading the account from the start) doesn't replay old ones.
 fn live(core: Arc<Core>) {
+    use std::time::Instant;
     use tungstenite::client::IntoClientRequest;
     let mut backoff = 5;
     loop {
@@ -3354,7 +3356,8 @@ fn live(core: Arc<Core>) {
         match tungstenite::connect(request) {
             Ok((mut ws, _)) => {
                 backoff = 5;
-                let timeout = Some(Duration::from_secs(25));
+                // Read until nothing more comes for this long; the wait for the next is the Waiter's.
+                let timeout = Some(Duration::from_millis(50));
                 match ws.get_mut() {
                     tungstenite::stream::MaybeTlsStream::Plain(s) => {
                         let _ = s.set_read_timeout(timeout);
@@ -3364,42 +3367,68 @@ fn live(core: Arc<Core>) {
                     }
                     _ => {}
                 }
-                let mut quiet = 0;
-                loop {
-                    match ws.read() {
-                        Ok(tungstenite::Message::Text(text)) => {
-                            quiet = 0;
-                            // A push carries the records themselves: take them in as they are. Reading the account
-                            // back after every push (as core did) cost the account server two requests per core
-                            // for every write any device made. Only a gap (a push core can't place) reads it.
-                            if text.contains("\"t\":\"records\"") {
-                                if !core.link.take_pushed(&text) {
-                                    core.link.catch_up_now();
-                                }
-                                run_commands(&core);
-                            } else if text.contains("\"t\":\"hello\"") {
-                                // (Re)connected: catch up on whatever was missed while away.
-                                core.link.catch_up_now();
-                                run_commands(&core);
-                            }
+                let Some(waiter) = relay::Waiter::new() else {
+                    std::thread::sleep(Duration::from_secs(30));
+                    continue;
+                };
+                relay::connected();
+                let beat = Duration::from_secs(25);
+                let (mut heard, mut pinged) = (Instant::now(), Instant::now());
+                'open: loop {
+                    for m in relay::outgoing(&core) {
+                        if ws.send(tungstenite::Message::Text(m)).is_err() {
+                            break 'open;
                         }
-                        Ok(_) => quiet = 0,
-                        Err(tungstenite::Error::Io(e))
-                            if matches!(
-                                e.kind(),
-                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                            ) =>
-                        {
-                            // Quiet: keep the connection alive (the server answers "ping" with "pong"); give up after a minute of silence.
-                            quiet += 1;
-                            if quiet > 2
-                                || ws.send(tungstenite::Message::Text("ping".into())).is_err()
+                    }
+                    // Everything there is, before the wait: some of it may be in the connection's own buffers already.
+                    loop {
+                        let text = match ws.read() {
+                            Ok(tungstenite::Message::Text(text)) => text,
+                            Ok(_) => {
+                                heard = Instant::now();
+                                continue;
+                            }
+                            Err(tungstenite::Error::Io(e))
+                                if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) =>
                             {
                                 break;
                             }
+                            Err(_) => break 'open,
+                        };
+                        heard = Instant::now();
+                        // A push carries the records themselves: take them in as they are. Reading the account
+                        // back after every push (as core did) cost the account server two requests per core
+                        // for every write any device made. Only a gap (a push core can't place) reads it.
+                        if text.contains("\"t\":\"records\"") {
+                            if !core.link.take_pushed(&text) {
+                                core.link.catch_up_now();
+                            }
+                            run_commands(&core);
+                        } else if text.contains("\"t\":\"hello\"") {
+                            // (Re)connected: catch up on whatever was missed while away.
+                            core.link.catch_up_now();
+                            run_commands(&core);
+                        } else if text.contains("\"t\":\"presence\"") {
+                            relay::received(&core, &text);
                         }
-                        Err(_) => break,
                     }
+                    // Quiet: keep the connection alive (the server answers "ping" with "pong"); give up after a minute
+                    // and more of silence.
+                    if heard.elapsed() > beat * 3 {
+                        break;
+                    }
+                    if heard.elapsed() >= beat && pinged.elapsed() >= beat {
+                        pinged = Instant::now();
+                        if ws.send(tungstenite::Message::Text("ping".into())).is_err() {
+                            break;
+                        }
+                    }
+                    let stream = match ws.get_ref() {
+                        tungstenite::stream::MaybeTlsStream::Plain(s) => s,
+                        tungstenite::stream::MaybeTlsStream::Rustls(s) => s.get_ref(),
+                        _ => break,
+                    };
+                    waiter.wait(stream, beat.min(relay::until_next()));
                 }
             }
             Err(tungstenite::Error::Http(r)) if r.status() == 401 => {
