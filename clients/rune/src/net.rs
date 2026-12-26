@@ -236,7 +236,8 @@ pub fn start() {
                     let _ = EMBEDDED.set(());
                     #[cfg(not(target_arch = "wasm32"))]
                     let _ = EMBEDDED_DIR.set(dir);
-                    eprintln!("jasktv: core running in this app at {url}"); url }
+                    // The address carries this launch's token: never in the log.
+                    eprintln!("jasktv: core running in this app at {}", without_token(&url)); url }
                 Err(e) => { eprintln!("jasktv: couldn't start core in this app ({e}); using the one on this PC"); "http://127.0.0.1:7000".into() }
             }
         }
@@ -253,6 +254,19 @@ pub fn base() -> String {
     { BASE.get().cloned().unwrap_or_else(|| "http://127.0.0.1:7000".into()) }
     #[cfg(target_arch = "wasm32")]
     { String::new() }
+}
+
+/// A core address without the token or secret in it, for the log and the screen.
+fn without_token(base: &str) -> &str { base.split("/s/").next().unwrap_or(base) }
+
+/// The core's address to show a person.
+pub fn shown_base() -> String { without_token(&base()).to_string() }
+
+/// A root-relative address core answered with, as a full URL. Core puts the asker's token on its own ("/s/<token>/media/…");
+/// an older server doesn't, so then it goes after the whole base.
+pub fn located(path: &str) -> String {
+    let base = base();
+    if path.starts_with("/s/") { format!("{}{path}", without_token(&base)) } else { format!("{base}{path}") }
 }
 
 /// A server path or an absolute URL, as a full URL.

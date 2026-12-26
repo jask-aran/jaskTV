@@ -467,7 +467,10 @@ impl Services {
                 let mut cmd = Command::new(&program);
                 match k {
                     Kind::TorrServer => {
-                        cmd.arg("-p")
+                        // This machine only: it has no sign-in (core passes its streams on, see torrent.rs).
+                        cmd.arg("--ip")
+                            .arg("127.0.0.1")
+                            .arg("-p")
                             .arg(TORRSERVER_PORT.to_string())
                             .arg("-d")
                             .arg(home.join("data"));

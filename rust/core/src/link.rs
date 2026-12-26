@@ -274,6 +274,8 @@ pub struct Link {
     /// Core inside an app (the desktop client): it joins the account as that device ("desktop") and only reads it,
     /// never writing a server record, so no other device takes it for a jaskTV server.
     in_app: std::sync::atomic::AtomicBool,
+    /// In an app: the token its own requests carry, made at each start and never saved.
+    launch_token: std::sync::OnceLock<String>,
     /// When each position last went to the account (see [POSITION_EVERY]).
     positions_sent: Mutex<std::collections::HashMap<String, Instant>>,
     /// The live pairing code, if one is showing (in memory only: a restart forgets it, by design).
@@ -294,7 +296,8 @@ pub struct Link {
 }
 
 impl Link {
-    pub fn set_in_app(&self) {
+    pub fn set_in_app(&self, launch_token: String) {
+        let _ = self.launch_token.set(launch_token);
         self.in_app.store(true, std::sync::atomic::Ordering::SeqCst);
     }
     pub fn in_app(&self) -> bool {
@@ -360,6 +363,7 @@ impl Link {
             advertise,
             public_url: Mutex::new(String::new()),
             in_app: Default::default(),
+            launch_token: Default::default(),
             positions_sent: Mutex::new(Default::default()),
             position_flusher: std::sync::Once::new(),
             pairing: Mutex::new(None),
@@ -497,6 +501,22 @@ impl Link {
     pub fn new_secret(&self) {
         self.saved.lock().unwrap().access_secret = crypto::random_secret(24);
         self.save();
+        self.wake_run();
+    }
+
+    /// Whether a request carrying `presented` may use core: the access secret, a paired client's token, or (inside an
+    /// app) this launch's token.
+    pub fn token_ok(&self, presented: &str) -> bool {
+        !presented.is_empty()
+            && (self.launch_token.get().is_some_and(|t| t == presented)
+                || presented == self.access_secret()
+                || self.paired_client_ok(presented))
+    }
+
+    /// What a browser signed in to this server's pages holds (see access.rs): made from the access secret, so a new
+    /// secret signs every browser out, and it can't be used anywhere the secret is asked for.
+    pub fn browser_cookie(&self) -> String {
+        hash_text(&format!("browser|{}", self.access_secret()))
     }
 
     /// The account's playlists and settings as core last read them.
@@ -1285,8 +1305,28 @@ impl Link {
         self.saved.lock().unwrap().tag.clone()
     }
 
+    /// This core's own address for the programs it runs (ffmpeg), with the token they need in it.
     pub(crate) fn local_url(&self) -> String {
+        format!("{}/s/{}", self.local_address(), self.own_token())
+    }
+
+    /// The same without the token, for an address that is saved: see [Self::token_for].
+    pub(crate) fn local_address(&self) -> String {
         format!("http://127.0.0.1:{}", self.port)
+    }
+
+    fn own_token(&self) -> String {
+        self.launch_token
+            .get()
+            .cloned()
+            .unwrap_or_else(|| self.access_secret())
+    }
+
+    /// The token to send with a request to `url`, when that is this core.
+    pub(crate) fn token_for(&self, url: &str) -> Option<String> {
+        url.strip_prefix(&self.local_address())?
+            .starts_with('/')
+            .then(|| self.own_token())
     }
 
     /// Commands for this core taken from the account since the last call (key, value).

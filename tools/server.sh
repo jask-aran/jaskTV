@@ -16,7 +16,9 @@ if ! cmp -s "$(wslpath -u "$win_target")/release/jasktv-tray.exe" "$core/jasktv-
   (cd "$core" && exec setsid cmd.exe /c start "" jasktv-tray.exe </dev/null >/dev/null 2>&1 &)
 fi
 before=$(stat -c %Y "$core/jasktv-core.exe")
-curl -s -o /dev/null -X POST localhost:7000/admin/update --data '' || { echo "the server isn't answering on localhost:7000"; exit 1; }
+# The access secret goes to curl on standard input, never on a command line.
+auth() { python3 -c 'import json,sys; print("header = \"Authorization: Bearer " + json.load(open(sys.argv[1]))["access_secret"] + "\"")' "$core/jasktv-core-state.json"; }
+auth | curl -s -f -K - -o /dev/null -X POST localhost:7000/admin/update --data '' || { echo "the server isn't answering on localhost:7000"; exit 1; }
 for _ in $(seq 60); do
   sleep 1
   if [ "$(stat -c %Y "$core/jasktv-core.exe")" != "$before" ] && curl -sf localhost:7000/health >/dev/null; then

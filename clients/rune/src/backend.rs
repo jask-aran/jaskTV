@@ -89,7 +89,7 @@ fn normalize_redirect(original: &str, location: Option<&str>) -> String {
     if loc.starts_with("http://") || loc.starts_with("https://") || loc.starts_with("rtsp://") {
         loc.to_string()
     } else if loc.starts_with('/') {
-        format!("{}{loc}", crate::net::base())
+        crate::net::located(loc)
     } else {
         original.to_string()
     }
@@ -236,6 +236,9 @@ mod tests {
         // Root-relative goes against the server base (own: files).
         let rel = normalize_redirect(orig, Some("/media/7/file.mkv"));
         assert!(rel.ends_with("/media/7/file.mkv") && rel != orig);
+        // Core already put the token on: it isn't put on twice.
+        let own = normalize_redirect(orig, Some("/s/token/media/7/file.mkv"));
+        assert!(own.starts_with("http://") && own.ends_with("/s/token/media/7/file.mkv") && own.matches("/s/").count() == 1);
         // Missing/empty/other-scheme Locations keep the original URL.
         assert_eq!(normalize_redirect(orig, None), orig);
         assert_eq!(normalize_redirect(orig, Some("")), orig);

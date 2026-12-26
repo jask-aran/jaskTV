@@ -62,6 +62,51 @@ pub struct LanPeer {
     presence: Mutex<HashMap<String, Value>>,
     /// The account's devices (GET /v1/me), refreshed at most once a minute.
     devices: Mutex<(Option<Instant>, Vec<Value>)>,
+    /// Their ids as last read, kept on disk.
+    roster: Mutex<Roster>,
+}
+
+/// The account's device ids as the account server last gave them, kept beside the caches: until this start has read
+/// them (or with no internet), these are the devices linked to. A device taken off the account still holds its key, so
+/// with no list at all nobody is let in.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct Roster {
+    #[serde(skip)]
+    path: std::path::PathBuf,
+    /// Whose list it is: this device's own id, new with every sign-in.
+    me: String,
+    ids: Vec<String>,
+}
+
+impl Roster {
+    fn load(path: std::path::PathBuf) -> Self {
+        let held: Roster = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default();
+        Roster { path, ..held }
+    }
+
+    fn has(&self, me: &str, id: &str) -> bool {
+        self.me == me && self.ids.iter().any(|d| d == id)
+    }
+
+    /// Takes the list just read; true when a device that was on it no longer is.
+    fn update(&mut self, me: &str, mut ids: Vec<String>) -> bool {
+        ids.sort();
+        if self.me == me && self.ids == ids {
+            return false;
+        }
+        let gone = self.me == me && self.ids.iter().any(|d| !ids.contains(d));
+        self.me = me.to_string();
+        self.ids = ids;
+        let text = serde_json::to_string(self).unwrap_or_default();
+        let tmp = self.path.with_extension("tmp");
+        if std::fs::write(&tmp, text).is_ok() {
+            let _ = std::fs::rename(&tmp, &self.path);
+        }
+        gone
+    }
 }
 
 fn now() -> i64 {
@@ -115,6 +160,9 @@ impl LanPeer {
             writers: Mutex::new(HashMap::new()),
             presence: Mutex::new(HashMap::new()),
             devices: Mutex::new((None, Vec::new())),
+            roster: Mutex::new(Roster::load(
+                crate::base_dir().join("cache").join("devices.json"),
+            )),
             http_base,
             discovered: Mutex::new(HashMap::new()),
         });
@@ -281,9 +329,13 @@ impl LanPeer {
         Value::Array(rows)
     }
 
+    /// Whether a device that proved it holds the mesh key may link. Signed in: only while it is on the account.
+    /// Without an account the key comes from pairing with a server, and changes when a paired device is revoked.
     fn allowed(&self, id: &str) -> bool {
-        let devices = self.devices.lock().unwrap();
-        devices.1.is_empty() || devices.1.iter().any(|d| d["id"] == id)
+        let Some((me, _)) = self.link.identity() else {
+            return true;
+        };
+        self.roster.lock().unwrap().has(&me, id)
     }
 
     fn refresh_devices(&self) {
@@ -304,18 +356,40 @@ impl LanPeer {
             if let Ok(v) = client.me(&token) {
                 let mut devices = self.devices.lock().unwrap();
                 if self.link.identity().is_some_and(|(id, _)| id == me) {
-                    devices.1 = v["devices"].as_array().cloned().unwrap_or_default();
+                    let list = v["devices"].as_array().cloned().unwrap_or_default();
+                    let ids = list
+                        .iter()
+                        .filter_map(|d| d["id"].as_str().map(str::to_string))
+                        .collect();
+                    devices.1 = list;
+                    drop(devices);
+                    if self.roster.lock().unwrap().update(&me, ids) && !self.link.in_app() {
+                        // It knew this server's secret from the account: the devices still on it read the new one there.
+                        eprintln!("jasktv-core: a device left the account; new access secret");
+                        self.link.new_secret();
+                    }
                 }
             }
         }
     }
 
     pub fn run(self: Arc<Self>) {
-        if self.link.in_app() {
+        {
+            // An app shows the list; a server only has to notice who joined or left, and asks less.
             let this = self.clone();
+            let every = Duration::from_secs(if self.link.in_app() { 10 } else { 300 });
             std::thread::spawn(move || loop {
                 this.refresh_devices();
-                std::thread::sleep(Duration::from_secs(10));
+                // Signed in since: read the list now, not at the next turn.
+                let mut slept = Duration::ZERO;
+                while slept < every {
+                    std::thread::sleep(Duration::from_secs(5));
+                    slept += Duration::from_secs(5);
+                    let me = this.link.identity().map(|(me, _)| me).unwrap_or_default();
+                    if !me.is_empty() && this.roster.lock().unwrap().me != me {
+                        break;
+                    }
+                }
             });
         }
         loop {
@@ -548,6 +622,10 @@ impl LanPeer {
         let hello = read(&mut reader, MAX_HELLO)?;
         let device = hello["from"].as_str()?.to_string();
         let theirs = hello["nonce"].as_str()?.to_string();
+        if device != me && !device.is_empty() && !self.allowed(&device) {
+            // It holds the key but isn't on the list: perhaps it just joined, and it asks again in a few seconds.
+            self.refresh_devices();
+        }
         if device == me || device.is_empty() || theirs.is_empty() || !self.allowed(&device) {
             return None;
         }
@@ -719,7 +797,25 @@ impl LanPeer {
 
 #[cfg(test)]
 mod copies_tests {
-    use super::Copies;
+    use super::{Copies, Roster};
+
+    #[test]
+    fn only_devices_last_seen_on_the_account_link() {
+        let path = std::env::temp_dir().join(format!("jasktv-roster-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let ids = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let mut r = Roster::load(path.clone());
+        assert!(!r.has("me", "tv") && !r.has("", ""), "no list yet: nobody");
+        assert!(!r.update("me", ids(&["me", "tv", "phone"])), "the first list removes nobody");
+        assert!(!r.update("me", ids(&["phone", "me", "tv", "tablet"])), "joining isn't leaving");
+        let mut r = Roster::load(path.clone());
+        assert!(r.has("me", "tv"), "kept for a start with no internet");
+        assert!(!r.has("me-again", "tv"), "another sign-in's list doesn't count");
+        assert!(r.update("me", ids(&["me", "phone", "tablet"])), "the TV left");
+        assert!(!r.has("me", "tv"));
+        assert!(!r.update("me-again", ids(&["me-again"])), "a new sign-in isn't devices leaving");
+        let _ = std::fs::remove_file(&path);
+    }
 
     #[test]
     fn a_table_is_copied_once_a_day_across_launches() {

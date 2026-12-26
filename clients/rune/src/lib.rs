@@ -5569,7 +5569,11 @@ impl State {
                 if s.probes.contains_key(&key) { continue; }
                 s.probes.insert(key.clone(), None);
                 net::get(&s.handle, &format!("/api/probe?k={}", enc(&key)), move |s: &mut State, r: Result<model::Probe, String>, _| {
-                    if let Ok(p) = r { s.probes.insert(key, Some(p)); }
+                    match r {
+                        Ok(p) => { s.probes.insert(key, Some(p)); }
+                        // Not read while the playlist's one stream was in use: asked again the next time the sheet opens.
+                        Err(_) => { s.probes.remove(&key); }
+                    }
                 });
             }
             // First data for a still-open sheet: land focus on its emph row (playing, else
@@ -6215,7 +6219,8 @@ impl State {
         { flush_tap(p); reset_tap(p); p.video = None; }
         p.close_panels();
         let key = p.item.media_key.clone();
-        net::get(&self.handle, &format!("/api/probe?k={}", enc(&key)), move |s: &mut State, r: Result<Probe, String>, _| {
+        // play=1: this is the player asking, so it gets the playlist's one stream.
+        net::get(&self.handle, &format!("/api/probe?k={}&play=1", enc(&key)), move |s: &mut State, r: Result<Probe, String>, _| {
             let Some(p) = s.play.as_mut().filter(|p| p.item.media_key == key) else { return };
             match r {
                 Ok(probe) => {

@@ -837,13 +837,10 @@ impl Jellyfin {
             .into_iter()
             .filter_map(|name| tiny_http::Header::from_bytes(name, response.header(name)?).ok())
             .collect();
-        let _ = request.respond(tiny_http::Response::new(
-            tiny_http::StatusCode(status),
-            headers,
-            response.into_reader(),
-            length,
-            None,
-        ));
+        let reply = tiny_http::Response::new(tiny_http::StatusCode(status), headers, response.into_reader(), length, None);
+        crate::library::on_its_own(request, move |request| {
+            let _ = request.respond(reply);
+        });
     }
 
     pub(super) fn image(&self, core: &Core, request: tiny_http::Request, id: &str, kind: &str) {

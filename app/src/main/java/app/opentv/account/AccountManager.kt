@@ -110,7 +110,16 @@ class AccountManager private constructor(private val context: Context) {
             else -> { android.util.Log.w("jaskAccount", "secure storage not ready: ${error::class.simpleName}"); null }
         }
     }
+    /** The account's devices as the server last gave them; their ids are kept for [onAccount] until the next read. */
     private var devices: List<AccountDevice> = emptyList()
+        set(value) { field = value; if (value.isNotEmpty()) lanPrefs.edit().putStringSet("devices", value.map { it.id }.toSet()).apply() }
+
+    /**
+     * Whether a device is on the account: by this start's list, or the last one read when there is none yet (no
+     * internet). A device taken off the account still holds its key, so with no list at all nobody is let in.
+     */
+    private fun onAccount(id: String): Boolean =
+        if (devices.isNotEmpty()) devices.any { it.id == id } else lanPrefs.getStringSet("devices", null)?.contains(id) == true
     private var syncing = false
     private var watchers: Job? = null
     private var socket: WebSocket? = null
@@ -527,7 +536,7 @@ class AccountManager private constructor(private val context: Context) {
             onLinked = { kickPresence(); app.opentv.catalogue.MatchingProgress.deviceLinked(context) },
             onEndpoint = { ep -> lanPrefs.edit().putString("ep:" + ep.device, "${ep.host}:${ep.port}").apply() },
             // Only devices still on the account (a removed one keeps the key until it next reaches the server).
-            allowed = { id -> devices.isEmpty() || devices.any { it.id == id } },
+            allowed = ::onAccount,
             // LAN sync: another device asks for a source's catalogue that this one already has.
             onBulk = { req, emit ->
                 val graph = ServiceLocator.get(context)
@@ -1003,7 +1012,7 @@ class AccountManager private constructor(private val context: Context) {
         socket?.close(1000, "Signed out"); socket = null
         lan?.stop(); lan = null; discovery?.stop(); discovery = null; engine = null; nearby.value = emptyMap()
         runCatching { store.clear() }
-        state = null; devices = emptyList(); pendingWrap = null
+        state = null; devices = emptyList(); lanPrefs.edit().remove("devices").apply(); pendingWrap = null
         file.write(null)
     }
 

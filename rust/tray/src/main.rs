@@ -53,6 +53,12 @@ mod win {
             self.agent().get(&format!("http://127.0.0.1:{}/health", self.port)).set("Authorization", &format!("Bearer {}", self.secret()))
                 .call().ok()?.into_json().ok()
         }
+        /// The dashboard, through a one-time link that signs the browser in (the secret stays out of its history).
+        fn page(&self) -> String {
+            let path = self.agent().post(&format!("http://127.0.0.1:{}/admin/open-link", self.port)).set("Authorization", &format!("Bearer {}", self.secret()))
+                .send_string("").ok().and_then(|r| r.into_json::<Value>().ok()).and_then(|v| v["path"].as_str().map(str::to_string));
+            format!("http://localhost:{}{}", self.port, path.unwrap_or_else(|| "/".into()))
+        }
         fn action(&self, path: &str) -> String {
             match self.agent().post(&format!("http://127.0.0.1:{}/action/{path}", self.port)).set("Authorization", &format!("Bearer {}", self.secret())).call() {
                 Ok(r) => r.into_json::<Value>().ok().and_then(|v| v["message"].as_str().map(str::to_string)).unwrap_or_else(|| "done".into()),
@@ -203,7 +209,7 @@ mod win {
             if let Ok(ev) = MenuEvent::receiver().try_recv() {
                 let id = ev.id;
                 let mut said = None;
-                if id == page.id() { open(&format!("http://localhost:{}/", core.port)); }
+                if id == page.id() { open(&core.page()); }
                 else if id == panel.id() { open(&core.panel); }
                 else if id == start_srv.id() { said = Some(service("start")); }
                 else if id == stop_srv.id() { said = Some(service("stop")); }
