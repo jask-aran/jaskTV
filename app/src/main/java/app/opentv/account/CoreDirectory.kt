@@ -102,7 +102,18 @@ object CoreDirectory {
         if (r != before) recheck()
     }
 
-    /** Network discovery found device [id] at [host]: if it's a core, that's its current home-network address. */
+    /** Signed out: the account's servers, their secrets and what was copied from them. */
+    fun clear() {
+        records.clear(); lanSeen.clear()
+        prefs?.edit()?.clear()?.apply()
+        copies?.edit()?.clear()?.apply()
+        _available.value = emptyList()
+    }
+
+    /**
+     * Device [id] is at [host], and has proved it's on the account: if it's a core, that's its current home-network
+     * address. Never from an announcement alone, which anyone on the network can make: the secret is sent there.
+     */
     fun seen(id: String, host: String) {
         val held = lanSeen[id].orEmpty()
         if (held.firstOrNull() == host) return

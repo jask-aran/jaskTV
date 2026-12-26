@@ -198,6 +198,8 @@ class EpgRepository(
                 if (network && feed.builtIn && feed.url?.contains("epgshare01") == true) continue
                 // A local file has no provider host from which xmltv.php can be inferred.
                 val provider = feed.providerSourceId?.let { sourceDao.byId(it) }
+                // Its playlist was removed: failing for good, it had every update tried again.
+                if (feed.providerSourceId != null && provider == null) { feedDao.delete(feed.id); continue }
                 if (provider?.isLocalPlaylist == true && provider.epgUrl.isNullOrBlank()) continue
                 if (!force && nowUtcMillis - feed.lastSyncMillis < REFRESH_INTERVAL_MILLIS) {
                     succeeded++
@@ -443,7 +445,7 @@ class EpgRepository(
         val builtIns = all.filter { it.builtIn }
         if (builtIns.isEmpty()) return
         val pristine = builtIns.all { !it.enabled && it.lastSyncMillis == 0L } &&
-            all.none { !it.builtIn && it.providerSourceId == null }
+            all.none { !it.builtIn && it.providerSourceId == null && it.url != app.opentv.account.NetworkGuide.URL }
         if (!pristine) return
 
         val regionCounts = HashMap<String, Int>()

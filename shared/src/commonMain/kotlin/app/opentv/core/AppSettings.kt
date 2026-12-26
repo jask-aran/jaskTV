@@ -85,9 +85,11 @@ class AppSettings(private val prefs: Prefs) {
     private val _liveRegions = MutableStateFlow(readLiveRegions(_activeProfileId.value))
     val liveRegions: StateFlow<Set<String>?> = _liveRegions.asStateFlow()
 
-    fun setLiveRegions(regions: Set<String>) {
-        prefs.edit().putStringSet("live_regions_${_activeProfileId.value}", regions).apply()
-        _liveRegions.value = regions
+    fun liveRegionsOf(profile: Long): Set<String>? = readLiveRegions(profile)
+
+    fun setLiveRegions(regions: Set<String>, profile: Long = _activeProfileId.value) {
+        prefs.edit().putStringSet("live_regions_$profile", regions).apply()
+        if (profile == _activeProfileId.value) _liveRegions.value = regions
     }
 
     private fun readLiveRegions(profile: Long): Set<String>? =
@@ -97,9 +99,11 @@ class AppSettings(private val prefs: Prefs) {
     private val _followedSports = MutableStateFlow(readFollowedSports(_activeProfileId.value))
     val followedSports: StateFlow<Set<String>> = _followedSports.asStateFlow()
 
-    fun setFollowedSports(sports: Set<String>) {
-        prefs.edit().putStringSet("followed_sports_${_activeProfileId.value}", sports).apply()
-        _followedSports.value = sports
+    fun followedSportsOf(profile: Long): Set<String> = readFollowedSports(profile)
+
+    fun setFollowedSports(sports: Set<String>, profile: Long = _activeProfileId.value) {
+        prefs.edit().putStringSet("followed_sports_$profile", sports).apply()
+        if (profile == _activeProfileId.value) _followedSports.value = sports
     }
 
     private fun readFollowedSports(profile: Long): Set<String> =

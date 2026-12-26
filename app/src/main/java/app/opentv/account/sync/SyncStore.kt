@@ -65,6 +65,9 @@ class SyncStore(context: Context, name: String = "jask-sync.db") : SQLiteOpenHel
         readableDatabase.rawQuery("SELECT uid FROM ids WHERE kind = ? AND local = ?", arrayOf(kind, local)).use { if (it.moveToFirst()) it.getString(0) else null }
     fun localFor(kind: String, uid: String): String? =
         readableDatabase.rawQuery("SELECT local FROM ids WHERE kind = ? AND uid = ?", arrayOf(kind, uid)).use { if (it.moveToFirst()) it.getString(0) else null }
+    /** Every link of one kind: local to uid. */
+    fun links(kind: String): Map<String, String> =
+        readableDatabase.rawQuery("SELECT local, uid FROM ids WHERE kind = ?", arrayOf(kind)).use { c -> buildMap { while (c.moveToNext()) put(c.getString(0), c.getString(1)) } }
     fun link(kind: String, local: String, uid: String) {
         writableDatabase.execSQL("DELETE FROM ids WHERE kind = ? AND (local = ? OR uid = ?)", arrayOf(kind, local, uid))
         writableDatabase.execSQL("INSERT INTO ids (kind, local, uid) VALUES (?, ?, ?)", arrayOf(kind, local, uid))

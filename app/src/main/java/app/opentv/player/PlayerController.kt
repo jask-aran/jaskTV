@@ -110,6 +110,8 @@ class PlayerController(
     private var switchJob: Job? = null
     private var current: PlaybackRequest? = null
     private var consecutiveFailures = 0
+    /** The request the player holds now ([current] may still be waiting to be opened). */
+    private var loaded: PlaybackRequest? = null
 
     /**
      * Held so the User-Agent can be swapped per source before each tune.
@@ -264,7 +266,7 @@ class PlayerController(
                     if (consecutiveFailures < MAX_AUTO_RESTARTS && request != null) {
                         scope.launch {
                             delay(AUTO_RESTART_DELAY_MILLIS)
-                            if (current == request) play(request, debounce = false)
+                            if (current == request) start(fromHere(request), debounce = false)
                         }
                     }
                 }
@@ -272,6 +274,15 @@ class PlayerController(
         }
 
     override fun play(request: PlaybackRequest, debounce: Boolean) {
+        consecutiveFailures = 0
+        start(request, debounce)
+    }
+
+    /** [request] from where it had got to: opened again from its first start, a film's place would be saved over with that. */
+    private fun fromHere(request: PlaybackRequest): PlaybackRequest =
+        if (request.isLive || loaded != request) request else request.copy(startPositionMillis = player.currentPosition.coerceAtLeast(0L))
+
+    private fun start(request: PlaybackRequest, debounce: Boolean) {
         // Cancelling here is what makes fast channel-changing safe: the previous switch never
         // reaches the player, so we never stack prepares.
         switchJob?.cancel()
@@ -282,7 +293,6 @@ class PlayerController(
         switchJob = scope.launch {
             if (debounce) delay(switchDebounceMillis)
 
-            consecutiveFailures = 0
             httpFactory.setDefaultRequestProperties(mapOf("User-Agent" to request.userAgent))
             _state.value = PlaybackState.Buffering(request.title)
 
@@ -305,6 +315,7 @@ class PlayerController(
                 stop()
                 clearMediaItems()
                 setMediaItem(mediaItem)
+                loaded = request
                 if (!request.isLive && request.startPositionMillis > 0) {
                     seekTo(request.startPositionMillis)
                 }
@@ -315,7 +326,7 @@ class PlayerController(
     }
 
     override fun retry() {
-        current?.let { play(it, debounce = false) }
+        current?.let { play(fromHere(it), debounce = false) }
     }
 
     override fun setPlaying(playing: Boolean) {

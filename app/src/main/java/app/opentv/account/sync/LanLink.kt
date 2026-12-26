@@ -177,8 +177,6 @@ class LanLink(
 
     /** A device of this account (or, from network discovery, possibly someone else's) is at [endpoint]: dial until linked. */
     fun connect(endpoint: Endpoint) {
-        // Cores announce themselves like devices: this is a core's current home-network address.
-        app.opentv.account.CoreDirectory.seen(endpoint.device, endpoint.host)
         if (endpoint.device == deviceId || !allowed(endpoint.device)) return
         known[endpoint.device] = endpoint
         if (peers.containsKey(endpoint.device)) return
@@ -232,6 +230,8 @@ class LanLink(
         peers[p.device] = p
         _linked.value = peers.keys.toSet()
         if (p.dialled) known[p.device]?.let(onEndpoint)
+        // Cores link like devices: this is a core's current home-network address.
+        p.socket.inetAddress?.hostAddress?.let { app.opentv.account.CoreDirectory.seen(p.device, it.substringBefore('%')) }
         onLinked(p.device)
     }
 

@@ -200,6 +200,9 @@ class DownloadRepository(
         return stripped.ifBlank { cleaned }.replace(Regex("""[\\/:*?"<>|\p{Cntrl}]"""), " ").replace(Regex("""\s+"""), " ").trim().trim('.').take(80)
     }
 
+    /** The year a name ends with ("Dune (1984)"), which tells two films of one name apart. */
+    private fun yearOf(name: String): String? = Regex("""[(\[]\s*((?:19|20)\d{2})\s*[)\]]""").findAll(name).lastOrNull()?.groupValues?.get(1)
+
     /** What two names must share to be the same title: letters and digits only, any case. */
     private fun keyOf(name: String) = clean(name).lowercase().filter(Char::isLetterOrDigit)
 
@@ -210,7 +213,7 @@ class DownloadRepository(
     /** Where [d] belongs in the shared layout. */
     private fun expectedFile(d: Download, root: File = dir()): File {
         val ext = extensionOf(d)
-        if (!isEpisode(d)) return File(File(root, "Movies"), "${clean(d.title).ifBlank { "Film" }}.$ext")
+        if (!isEpisode(d)) return File(File(root, "Movies"), "${clean(d.title).ifBlank { "Film" }}${yearOf(d.title)?.let { " ($it)" }.orEmpty()}.$ext")
         val show = clean(d.seriesTitle!!).ifBlank { "Show" }
         val c = code(d.season!!, d.episode!!)
         // The episode's own name: what follows its SxxEyy in the provider's title, else the title minus the show's name.
@@ -232,7 +235,10 @@ class DownloadRepository(
                 val c = code(season, episode).lowercase()
                 showDir.walkTopDown().maxDepth(2).firstOrNull { video(it) && c in it.name.lowercase() }
             } else {
-                File(root, "Movies").listFiles()?.firstOrNull { video(it) && keyOf(it.nameWithoutExtension) == keyOf(title) }
+                val year = yearOf(title)
+                File(root, "Movies").listFiles()?.filter { video(it) && keyOf(it.nameWithoutExtension) == keyOf(title) }.orEmpty()
+                    .filter { f -> yearOf(f.nameWithoutExtension).let { it == null || year == null || it == year } }
+                    .let { all -> all.firstOrNull { yearOf(it.nameWithoutExtension) == year } ?: all.firstOrNull() }
             }
         }.getOrNull()
     }

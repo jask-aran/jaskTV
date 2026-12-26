@@ -29,6 +29,9 @@ object AccountShared {
         if (value == null) p.edit().remove("$coll/$key").apply() else p.edit().putString("$coll/$key", value.toString()).apply()
     }
 
+    /** Signed out. */
+    fun clear() { prefs?.edit()?.clear()?.apply() }
+
     fun get(coll: String, key: String): JsonObject? =
         prefs?.getString("$coll/$key", null)?.let { runCatching { json.parseToJsonElement(it).jsonObject }.getOrNull() }
 

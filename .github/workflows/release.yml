@@ -48,6 +48,8 @@ jobs:
         run: |
           if [[ "$GITHUB_REF_NAME" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
             NAME="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.${BASH_REMATCH[3]}"
+            # Past 99 a part runs into the next one: 1.0.100 would count as 1.1.0, and 1.1.0 then as no update.
+            if (( BASH_REMATCH[2] > 99 || BASH_REMATCH[3] > 99 )); then echo "::error::Version parts go up to 99: $NAME"; exit 1; fi
             CODE=$(( BASH_REMATCH[1] * 10000 + BASH_REMATCH[2] * 100 + BASH_REMATCH[3] ))
           else
             NAME="0.0.${GITHUB_RUN_NUMBER}"; CODE=1

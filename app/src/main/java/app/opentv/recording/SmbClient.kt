@@ -133,7 +133,7 @@ object SmbClient {
     }
 
     /** Open the file named by [locator] for writing. Caller writes to [SmbWriteHandle.output]. */
-    fun openForWrite(config: SmbConfig, locator: String): SmbWriteHandle {
+    fun openForWrite(config: SmbConfig, locator: String, append: Boolean = false): SmbWriteHandle {
         val parsed = parse(locator)
         val cfg = config.copy(host = parsed.host, share = parsed.share)
         val q = connect(cfg)
@@ -142,15 +142,16 @@ object SmbClient {
             ensureFolder(q.share, folder)
             val file = q.share.openFile(
                 parsed.path.replace('/', '\\'),
-                EnumSet.of(AccessMask.GENERIC_WRITE),
+                // Appending asks for the file's length first.
+                if (append) EnumSet.of(AccessMask.GENERIC_WRITE, AccessMask.FILE_READ_ATTRIBUTES) else EnumSet.of(AccessMask.GENERIC_WRITE),
                 null,
                 SMB2ShareAccess.ALL,
-                SMB2CreateDisposition.FILE_OVERWRITE_IF,
+                if (append) SMB2CreateDisposition.FILE_OPEN_IF else SMB2CreateDisposition.FILE_OVERWRITE_IF,
                 null,
             )
             return SmbWriteHandle(
                 q.client, q.connection, q.session, q.share, file,
-                file.outputStream, locator,
+                file.getOutputStream(append), locator,
             )
         } catch (t: Throwable) {
             runCatching { q.share.close() }

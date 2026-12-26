@@ -83,14 +83,16 @@ class RecordingService : Service() {
             return
         }
 
-        var total = 0L
+        // Tried again: what was recorded before stays, and this goes after it.
+        val before = recording.sizeBytes.coerceAtLeast(0L)
+        var total = before
         var error: String? = null
         var sink: RecordingStorage.Sink? = null
         try {
             repo.markStarted(id, System.currentTimeMillis())
             // Announce the live capture so the player can watch this file while it grows.
             RecordingLiveState.markActive(id, recording.filePath)
-            sink = RecordingStorage.openSink(applicationContext, graph.settings, recording.filePath)
+            sink = RecordingStorage.openSink(applicationContext, graph.settings, recording.filePath, append = before > 0)
             // A USB (SAF) sink only learns its real content:// URI when the document is created —
             // persist it onto the row so the finished recording plays back and deletes correctly.
             sink.resolvedLocator?.let { actual ->
@@ -101,8 +103,10 @@ class RecordingService : Service() {
             }
 
             val buffer = ByteArray(BUFFER_BYTES)
-            var lastReport = 0L
+            var lastReport = total
             var deadReconnects = 0
+            // The place it's written to failed (full, unplugged): another connection doesn't help that.
+            var unwritable: java.io.IOException? = null
 
             // Reconnect loop. Real IPTV `.ts` live endpoints commonly serve a rolling ~30s window and
             // then close the socket, expecting the client to re-request (ExoPlayer does this on its own
@@ -120,15 +124,15 @@ class RecordingService : Service() {
                 val call = graph.streamingHttpClient.newCall(request)
                 captures[id]?.call = call
 
-                val bytesThisLeg = try {
+                var leg = 0L
+                try {
                     call.execute().use { response ->
                         if (!response.isSuccessful) throw java.io.IOException("HTTP ${response.code}")
                         val input = response.body?.byteStream() ?: throw java.io.IOException("Empty response")
-                        var leg = 0L
                         while (kotlin.coroutines.coroutineContext[Job]?.isActive == true) {
                             val read = input.read(buffer)
                             if (read < 0) break
-                            sink.output.write(buffer, 0, read)
+                            try { sink.output.write(buffer, 0, read) } catch (t: java.io.IOException) { unwritable = t; break }
                             total += read
                             leg += read
                             if (scheduledEnd > 0 && System.currentTimeMillis() >= scheduledEnd) break
@@ -137,28 +141,32 @@ class RecordingService : Service() {
                                 repo.setSize(id, total)
                             }
                         }
-                        leg
                     }
                 } catch (t: kotlinx.coroutines.CancellationException) {
                     throw t
                 } catch (t: java.io.IOException) {
                     // A dropped connection isn't a failure — reconnect and carry on.
                     Log.i(TAG, "Recording $id connection dropped (${t.message}); reconnecting")
-                    0L
                 }
 
-                // Nothing arrived this leg: count it, and give up only after several in a row so a
-                // truly dead stream can't spin forever. A leg that delivered bytes resets the counter.
-                if (bytesThisLeg <= 0L) {
-                    if (++deadReconnects >= MAX_DEAD_RECONNECTS) {
-                        if (total == 0L) error = getString(R.string.rec_error_nothing)
+                unwritable?.let { if (total == before) error = it.message ?: it.javaClass.simpleName }
+                if (unwritable != null) break
+
+                // Nothing arrived this leg: wait longer each time. One with an end is tried until then (a router
+                // restarting mustn't cost the rest of a match); without one, a dead stream is given up on after
+                // several in a row. A leg that delivered bytes resets the counter.
+                if (leg <= 0L) {
+                    if (++deadReconnects >= MAX_DEAD_RECONNECTS && scheduledEnd <= 0) {
+                        if (total == before) error = getString(R.string.rec_error_nothing)
                         break
                     }
-                    kotlinx.coroutines.delay(RECONNECT_BACKOFF_MILLIS)
+                    kotlinx.coroutines.delay((RECONNECT_BACKOFF_MILLIS shl (deadReconnects - 1).coerceAtMost(4)).coerceAtMost(
+                        if (scheduledEnd > 0) (scheduledEnd - System.currentTimeMillis()).coerceAtLeast(0L) else Long.MAX_VALUE))
                 } else {
                     deadReconnects = 0
                 }
             }
+            if (total == before && error == null) error = getString(R.string.rec_error_nothing)
         } catch (t: Throwable) {
             // A cancelled stop is a clean finish, not an error.
             if (t is kotlinx.coroutines.CancellationException) {
@@ -172,14 +180,17 @@ class RecordingService : Service() {
             RecordingLiveState.markInactive(id)
             runCatching { sink?.close() }
             val ok = total > 0 && error == null
-            runCatching {
-                repo.markFinished(
-                    id = id,
-                    ok = ok,
-                    atMillis = System.currentTimeMillis(),
-                    bytes = total,
-                    error = if (ok) null else (error ?: getString(R.string.rec_error_nothing)),
-                )
+            // Stopped by hand, this coroutine is cancelled, and nothing it waits for would run.
+            kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                runCatching {
+                    repo.markFinished(
+                        id = id,
+                        ok = ok,
+                        atMillis = System.currentTimeMillis(),
+                        bytes = total,
+                        error = if (ok) null else (error ?: getString(R.string.rec_error_nothing)),
+                    )
+                }
             }
             finish(id)
         }

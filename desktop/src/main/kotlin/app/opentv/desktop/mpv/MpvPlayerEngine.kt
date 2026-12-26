@@ -200,7 +200,8 @@ class MpvPlayerEngine : PlayerEngine {
     }
 
     override fun retry() {
-        current?.let { play(it, debounce = false) }
+        // From where it had got to: its first start would be saved over the place it reached.
+        current?.let { play(if (it.isLive || currentPositionMillis <= 0L) it else it.copy(startPositionMillis = currentPositionMillis), debounce = false) }
     }
 
     override fun setPlaying(playing: Boolean) {
@@ -224,6 +225,8 @@ class MpvPlayerEngine : PlayerEngine {
         playJob?.cancel()
         scope.cancel()
         renderThread.join(2_000)
+        // The event thread reads from mpv too: gone under it, that is a crash. It looks up ten times a second.
+        eventThread.join(2_000)
         lib.mpv_terminate_destroy(handle)
     }
 

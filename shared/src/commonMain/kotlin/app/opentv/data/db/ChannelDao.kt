@@ -218,11 +218,11 @@ interface ChannelDao {
     suspend fun setEpgOverride(id: Long, epgId: String?)
 
     /** What the user set on channels (favourite, hidden, renamed), by provider key, for account sync. */
-    @Query("SELECT sourceId, streamId, favourite, hidden, customName FROM channels WHERE favourite = 1 OR hidden = 1 OR customName IS NOT NULL")
+    @Query("SELECT id, sourceId, streamId, favourite, hidden, customName FROM channels WHERE favourite = 1 OR hidden = 1 OR customName IS NOT NULL")
     suspend fun userMarks(): List<ChannelMarkRow>
 
     /** Channels with a guide chosen by hand (account sync carries these to other devices). */
-    @Query("SELECT sourceId, streamId, epgOverrideId FROM channels WHERE epgOverrideId IS NOT NULL")
+    @Query("SELECT id, sourceId, streamId, epgOverrideId FROM channels WHERE epgOverrideId IS NOT NULL")
     suspend fun epgOverrides(): List<EpgOverrideRow>
 
     @Query("SELECT * FROM channels")
@@ -330,7 +330,7 @@ data class LiveFindRow(
 data class StreamName(val streamId: String, val name: String)
 
 /** A user's marks on one provider stream. */
-data class ChannelMarkRow(val sourceId: Long, val streamId: String, val favourite: Boolean, val hidden: Boolean, val customName: String?)
+data class ChannelMarkRow(val id: Long, val sourceId: Long, val streamId: String, val favourite: Boolean, val hidden: Boolean, val customName: String?)
 
 /** A hand-chosen guide for one provider stream. */
-data class EpgOverrideRow(val sourceId: Long, val streamId: String, val epgOverrideId: String)
+data class EpgOverrideRow(val id: Long, val sourceId: Long, val streamId: String, val epgOverrideId: String)

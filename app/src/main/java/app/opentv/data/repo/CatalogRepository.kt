@@ -657,7 +657,11 @@ class CatalogRepository(
     suspend fun ensureEpisodes(source: Source, seriesId: String) {
         if (source.kind != SourceKind.XTREAM) return
         runCatching { api.episodes(source, seriesId) }
-            .onSuccess { if (it.isNotEmpty()) episodeDao.upsertAll(it) }
+            .onSuccess { fresh ->
+                // Onto their rows: without its id a known episode isn't written at all, and keeps its old address and name.
+                val ids = episodeDao.forSeries(source.id, seriesId).associate { it.episodeId to it.id }
+                if (fresh.isNotEmpty()) episodeDao.upsertAll(fresh.map { it.copy(id = ids[it.episodeId] ?: 0L) })
+            }
             .onFailure { Log.w(TAG, "Episode fetch failed for series $seriesId", it) }
     }
 

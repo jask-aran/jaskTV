@@ -39,6 +39,9 @@ class AccountPrefs(context: Context, private val s: AppSettings, private val dev
         Pref(key, { JsonPrimitive(get()) }, { e -> e.jsonPrimitive.intOrNull?.let(set) })
     private fun text(key: String, get: () -> String, set: (String) -> Unit) =
         Pref(key, { JsonPrimitive(get()) }, { e -> e.jsonPrimitive.contentOrNull?.let(set) })
+    /** A key or an address that can be taken off again: no value is an empty one. */
+    private fun secret(key: String, get: () -> String, set: (String) -> Unit) =
+        Pref(key, { JsonPrimitive(get()) }, { e -> set(e.jsonPrimitive.contentOrNull.orEmpty()) })
     private fun set(key: String, get: () -> Set<String>?, put: (Set<String>) -> Unit) =
         Pref(key, { get()?.sorted()?.let { JsonArray(it.map(::JsonPrimitive)) } }, { e -> put(e.jsonArray.mapNotNull { it.jsonPrimitive.contentOrNull }.toSet()) })
     private fun list(key: String, get: () -> List<String>, put: (List<String>) -> Unit) =
@@ -48,8 +51,9 @@ class AccountPrefs(context: Context, private val s: AppSettings, private val dev
 
     private val prefs = listOf(
         // Live TV
-        set("liveRegions", { s.liveRegions.value }, s::setLiveRegions),
-        set("followedSports", { s.followedSports.value }, s::setFollowedSports),
+        // Kept per profile here, once in the account: the first profile's. Another one's would replace them everywhere.
+        set("liveRegions", { s.liveRegionsOf(1L) }, { s.setLiveRegions(it, 1L) }),
+        set("followedSports", { s.followedSportsOf(1L) }, { s.setFollowedSports(it, 1L) }),
         bool("guidePreviewVideo", { s.guidePreviewVideo.value }, s::setGuidePreviewVideo),
         bool("guidePreviewSound", { s.guidePreviewSound.value }, s::setGuidePreviewSound),
         enum("channelLayout", { s.channelLayout.value }, s::setChannelLayout),
@@ -88,12 +92,12 @@ class AccountPrefs(context: Context, private val s: AppSettings, private val dev
         text("$deviceKind.glass", { s.glassMode.value }, s::setGlassMode),
         bool("$deviceKind.autoRotate", { s.phoneAutoRotate.value }, s::setPhoneAutoRotate),
         // Services: API keys and add-ons
-        text("tmdbKey", { s.tmdbApiKey.value }, s::setTmdbApiKey),
-        text("omdbKey", { s.omdbApiKey.value }, s::setOmdbApiKey),
+        secret("tmdbKey", { s.tmdbApiKey.value }, s::setTmdbApiKey),
+        secret("omdbKey", { s.omdbApiKey.value }, s::setOmdbApiKey),
         // Your own torrent services, when you run them yourself rather than through jasktv-core.
-        text("prowlarrUrl", { s.prowlarrUrl.value }, s::setProwlarrUrl),
-        text("prowlarrKey", { s.prowlarrKey.value }, s::setProwlarrKey),
-        text("torrServerUrl", { s.torrServerUrl.value }, s::setTorrServerUrl),
+        secret("prowlarrUrl", { s.prowlarrUrl.value }, s::setProwlarrUrl),
+        secret("prowlarrKey", { s.prowlarrKey.value }, s::setProwlarrKey),
+        secret("torrServerUrl", { s.torrServerUrl.value }, s::setTorrServerUrl),
         Pref("stremioAddons", { json.encodeToJsonElement(ListSerializer(StremioAddon.serializer()), s.stremioAddons.value) }, { e ->
             runCatching { s.setStremioAddons(json.decodeFromJsonElement(ListSerializer(StremioAddon.serializer()), e)) }
         }),

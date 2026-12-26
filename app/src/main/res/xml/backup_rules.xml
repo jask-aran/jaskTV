@@ -1,5 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- The account file holds secrets sealed by this device's Keystore key, which backups cannot carry. -->
+<!-- The account file holds secrets sealed by this device's Keystore key, which backups cannot carry. The rest is this
+     device's own part in the account (its records, its servers' secrets), read again on signing in. -->
 <full-backup-content>
     <exclude domain="file" path="jask-account.json" />
+    <exclude domain="database" path="jask-sync.db" />
+    <exclude domain="database" path="jask-sync.db-wal" />
+    <exclude domain="sharedpref" path="jask_core.xml" />
+    <exclude domain="sharedpref" path="jask_core_lists.xml" />
+    <exclude domain="sharedpref" path="jask_account_shared.xml" />
+    <exclude domain="sharedpref" path="jask_lan.xml" />
 </full-backup-content>

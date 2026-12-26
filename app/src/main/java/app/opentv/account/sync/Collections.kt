@@ -48,6 +48,11 @@ class SyncIds(private val store: SyncStore) {
     /** Remembers which local row a record was last seen as (so a missing row can be told from a renumbered one). */
     fun note(kind: String, local: String, key: String) { if (store.uidFor(kind, local) != key) store.link(kind, local, key) }
     fun noted(kind: String, key: String): String? = store.localFor(kind, key)
+    /** [note] for many at once: only what isn't noted yet is written. */
+    fun noteAll(kind: String, rows: Map<String, String>) {
+        val held = store.links(kind)
+        for ((local, key) in rows) if (held[local] != key) store.link(kind, local, key)
+    }
 
     companion object {
         const val SOURCE = "source"; const val PROFILE = "profile"; const val COLLECTION = "collection"
@@ -127,7 +132,7 @@ class AppCollections(
     val settingsColl = object : SyncCollection {
         override val name = "st"
         override suspend fun snapshot() = prefs.read()
-        override suspend fun apply(key: String, value: JsonElement?): Boolean { if (value != null) prefs.apply(mapOf(key to value)); return true }
+        override suspend fun apply(key: String, value: JsonElement?): Boolean { prefs.apply(mapOf(key to (value ?: kotlinx.serialization.json.JsonNull))); return true }
         override suspend fun removedHere(key: String) = false
     }
 
@@ -138,7 +143,7 @@ class AppCollections(
         override suspend fun apply(key: String, value: JsonElement?): Boolean {
             val id = profileId(key)
             if (value == null) {
-                if (id != null && id != 1L) { db.profiles().deletePositions(id); db.collections().deleteProfileCollections(id); db.profiles().delete(id); ids.unlink(SyncIds.PROFILE, id) }
+                if (id != null && id != 1L) { if (settings.activeProfileId.value == id) settings.setActiveProfile(1L); db.profiles().deletePositions(id); db.collections().deleteProfileCollections(id); db.profiles().delete(id); ids.unlink(SyncIds.PROFILE, id) }
                 return true
             }
             val name = value.o.str("name") ?: return true
@@ -159,8 +164,9 @@ class AppCollections(
         override suspend fun snapshot(): Map<String, JsonElement> {
             val out = HashMap<String, JsonElement>()
             val rows = db.positions().all()
-            val movies = db.movies().byIds(rows.mapNotNull { it.mediaKey.removePrefix("movie:").takeIf { k -> it.mediaKey.startsWith("movie:") }?.toLongOrNull() })
-                .associateBy { it.id }
+            // In parts: SQLite takes at most 999 in one question.
+            val movies = rows.mapNotNull { it.mediaKey.removePrefix("movie:").takeIf { k -> it.mediaKey.startsWith("movie:") }?.toLongOrNull() }
+                .chunked(900).flatMap { db.movies().byIds(it) }.associateBy { it.id }
             for (p in rows) {
                 val prof = profileUid(p.profileId) ?: continue
                 val (kind, local) = p.mediaKey.split(':', limit = 2).takeIf { it.size == 2 } ?: continue
@@ -217,9 +223,19 @@ class AppCollections(
     /** Your marks on channels: favourite, hidden, renamed. Key: "<playlist>|<stream id>". */
     val channelMarks = object : SyncCollection {
         override val name = "cm"
-        override suspend fun snapshot() = db.channels().userMarks().mapNotNull { r ->
-            sourceUid(r.sourceId)?.let { "$it|${r.streamId}" to obj("f" to r.favourite, "h" to r.hidden, "n" to r.customName) as JsonElement }
-        }.toMap()
+        override suspend fun snapshot(): Map<String, JsonElement> {
+            val rows = HashMap<String, String>()
+            val uids = HashMap<Long, String?>()
+            val out = HashMap<String, JsonElement>()
+            for (r in db.channels().userMarks()) {
+                val key = "${uids.getOrPut(r.sourceId) { sourceUid(r.sourceId) } ?: continue}|${r.streamId}"
+                rows[r.id.toString()] = key
+                out[key] = obj("f" to r.favourite, "h" to r.hidden, "n" to r.customName)
+            }
+            ids.noteAll("cm", rows)
+            return out
+        }
+        private suspend fun row(key: String) = split(key, 2)?.let { (pl, stream) -> sourceId(pl)?.let { db.channels().byProviderKey(it, stream) } }
         override suspend fun apply(key: String, value: JsonElement?): Boolean {
             val (pl, stream) = split(key, 2) ?: return true
             val ch = sourceId(pl)?.let { db.channels().byProviderKey(it, stream) } ?: return value == null
@@ -228,13 +244,15 @@ class AppCollections(
             if (ch.favourite != fav) db.channels().setFavourite(ch.id, fav)
             if (ch.hidden != hidden) db.channels().setHidden(ch.id, hidden)
             if (ch.customName != nm) db.channels().setCustomName(ch.id, nm)
+            if (v != null) ids.note("cm", ch.id.toString(), key)
             return true
         }
+        /** Only on the row that had them: one the provider left out once and sent again is a new row, without its marks. */
         override suspend fun removedHere(key: String): Boolean {
-            val (pl, stream) = split(key, 2) ?: return false
-            val ch = sourceId(pl)?.let { db.channels().byProviderKey(it, stream) } ?: return false
-            return !ch.favourite && !ch.hidden && ch.customName == null
+            val ch = row(key) ?: return false
+            return ids.noted("cm", key) == ch.id.toString() && !ch.favourite && !ch.hidden && ch.customName == null
         }
+        override suspend fun cameBack(key: String) = row(key)?.let { ids.noted("cm", key) != it.id.toString() } ?: false
     }
 
     /** Favourite films and shows. Key: "movie|<playlist>|<id>" or "show|…". */
@@ -348,6 +366,9 @@ class AppCollections(
             val profile = profileId(prof) ?: return value == null
             if (value == null) { db.savedTv().remove(profile, identity); return true }
             val v = value.o
+            // Its playlist isn't here yet: applied without it, this device would send that back as a change.
+            val source = v.str("s")
+            if (source != null && sourceId(source) == null) return false
             db.savedTv().save(SavedTvChannel(profile, identity, v.str("l").orEmpty(), v.str("s")?.let(::sourceId), v.str("id"), v["i"]?.jsonPrimitive?.int ?: 0))
             return true
         }
@@ -393,7 +414,9 @@ class AppCollections(
                     f.url != null -> out["url|${f.url}"] = obj("on" to f.enabled, "name" to f.name)
                 }
             }
-            db.channels().epgOverrides().forEach { o -> sourceUid(o.sourceId)?.let { out["guide|$it|${o.streamId}"] = JsonPrimitive(o.epgOverrideId) } }
+            val rows = HashMap<String, String>()
+            db.channels().epgOverrides().forEach { o -> sourceUid(o.sourceId)?.let { val k = "guide|$it|${o.streamId}"; out[k] = JsonPrimitive(o.epgOverrideId); rows[o.id.toString()] = k } }
+            ids.noteAll("gd", rows)
             db.channelAliases().observeAll().first().forEach { a -> sourceUid(a.sourceId)?.let { out["ident|$it|${a.streamId}"] = obj("id" to a.iptvOrgId, "l" to a.label) } }
             return out
         }
@@ -422,6 +445,7 @@ class AppCollections(
                     if (kind == "guide") {
                         val epg = value?.jsonPrimitive?.contentOrNull
                         if (ch.epgOverrideId != epg) db.channels().setEpgOverride(ch.id, epg)
+                        if (epg != null) ids.note("gd", ch.id.toString(), key)
                     } else if (value == null) db.channelAliases().remove(source, stream)
                     else db.channelAliases().save(ChannelAliasOverride(source, stream, value.o.str("id").orEmpty(), value.o.str("l").orEmpty()))
                 }
@@ -436,10 +460,17 @@ class AppCollections(
                     val (pl, stream) = split(rest, 2) ?: return false
                     val source = sourceId(pl) ?: return false
                     val ch = db.channels().byProviderKey(source, stream) ?: return false
-                    if (kind == "guide") ch.epgOverrideId == null else db.channelAliases().find(source, stream) == null
+                    // As for a channel's marks: only on the row that had it.
+                    if (kind == "guide") ids.noted("gd", key) == ch.id.toString() && ch.epgOverrideId == null else db.channelAliases().find(source, stream) == null
                 }
                 else -> false
             }
+        }
+        override suspend fun cameBack(key: String): Boolean {
+            val (kind, pl, stream) = split(key, 3) ?: return false
+            if (kind != "guide") return false
+            val ch = sourceId(pl)?.let { db.channels().byProviderKey(it, stream) } ?: return false
+            return ids.noted("gd", key) != ch.id.toString()
         }
     }
 

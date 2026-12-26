@@ -132,6 +132,8 @@ class AccountManager private constructor(private val context: Context) {
 
     private fun publish(error: String? = null) {
         val s = state
+        // A new recovery code is shown once: a sync ending meanwhile mustn't take it off the screen (see acknowledgeCode).
+        if (_status.value is Status.SaveCode && s?.keySealed != null) return
         _status.value = when {
             s == null -> Status.SignedOut(available, error ?: if (lostKeys) "This device's secure storage was reset, so it was signed out. Sign in again: your synced data is safe on the server." else null, google)
             s.keySealed == null -> Status.Locked(s.email, error)
@@ -251,6 +253,7 @@ class AccountManager private constructor(private val context: Context) {
     }
 
     fun acknowledgeCode() {
+        _status.value = Status.Working("")
         publish()
         begin()
     }
@@ -288,7 +291,7 @@ class AccountManager private constructor(private val context: Context) {
             val error = runCatching {
                 val keys = kotlinx.coroutines.withContext(Dispatchers.Default) { AccountCrypto.passwordKeys(s.email, password) }
                 val current = api.me(token(s)).vault?.let(AccountCrypto.Vault::parse)
-                api.changePassword(token(s), keys.loginKey, AccountCrypto.Vault(AccountCrypto.wrapWithKey(accountKey, keys.wrapKey), current?.recovery).encode())
+                api.changePassword(token(s), keys.loginKey, AccountCrypto.Vault(AccountCrypto.wrapWithKey(accountKey, keys.wrapKey), current?.recovery, current?.mark).encode())
             }.exceptionOrNull()?.let { it.message ?: "Couldn't change the password" }
             kotlinx.coroutines.withContext(Dispatchers.Main) { done(error) }
         }
@@ -303,7 +306,9 @@ class AccountManager private constructor(private val context: Context) {
             // Keeps the password's copy; only the recovery code's copy changes.
             runCatching {
                 val current = api.me(token(s)).vault?.let(AccountCrypto.Vault::parse)
-                api.putVault(token(s), AccountCrypto.Vault(current?.password, AccountCrypto.wrap(accountKey, code)).encode(), replace = true)
+                val stored = api.putVault(token(s), AccountCrypto.Vault(current?.password, AccountCrypto.wrap(accountKey, code), current?.mark).encode(), replace = true)
+                // Shown all the same, it would be a code that opens nothing.
+                check(stored.stored) { "the server kept the old one" }
             }
                 .onSuccess { _status.value = Status.SaveCode(s.email, code) }
                 .onFailure { publish("Couldn't change the recovery code: ${it.message}") }
@@ -380,14 +385,20 @@ class AccountManager private constructor(private val context: Context) {
         }
         syncing = false
         app.opentv.core.StatusBus.end("account")
+        // Signed out meanwhile: written now, the account would be back.
+        if (!still(s)) return@withLock
         result.onSuccess {
             state = s.copy(lastSyncAt = System.currentTimeMillis(), lastError = null); file.write(state)
             publish()
         }.onFailure { failed(s, it) }
     }
 
+    /** Whether this device is still signed in as it was in [s]. */
+    private fun still(s: AccountState) = state?.tokenSealed == s.tokenSealed
+
     private fun failed(s: AccountState, e: Throwable) {
         Log.w(TAG, "Sync failed", e)
+        if (!still(s)) return
         if (e is AccountError && e.code == "signed_out") { forget(); publish("This device was signed out."); return }
         state = s.copy(lastError = "Last sync failed: ${e.message}"); file.write(state); publish()
     }
@@ -397,7 +408,7 @@ class AccountManager private constructor(private val context: Context) {
         val s = state ?: return
         val e = engine ?: return
         runCatching { e.push(colls) }.onFailure { failed(s, it) }.onSuccess {
-            if (s.lastError != null) { state = s.copy(lastError = null); file.write(state); publish() }
+            if (s.lastError != null && still(s)) { state = s.copy(lastError = null); file.write(state); publish() }
         }
     }
 
@@ -1005,8 +1016,8 @@ class AccountManager private constructor(private val context: Context) {
         val s = state ?: return
         scope.launch {
             runCatching { server?.signOut(token(s)) }
-            forget()
-            publish()
+            // Not in the middle of a sync, which would put records back into the emptied store.
+            syncLock.withLock { forget(); publish() }
         }
     }
 
@@ -1015,7 +1026,7 @@ class AccountManager private constructor(private val context: Context) {
         val s = state ?: return
         scope.launch {
             runCatching { server?.deleteAccount(token(s)) }
-                .onSuccess { forget(); publish() }
+                .onSuccess { syncLock.withLock { forget(); publish() } }
                 .onFailure { publish("Couldn't delete the account: ${it.message}") }
         }
     }
@@ -1025,6 +1036,8 @@ class AccountManager private constructor(private val context: Context) {
         socket?.close(1000, "Signed out"); socket = null
         lan?.stop(); lan = null; discovery?.stop(); discovery = null; engine = null; nearby.value = emptyMap()
         runCatching { store.clear() }
+        // Its servers' addresses and secrets go with it.
+        CoreDirectory.clear(); AccountShared.clear()
         state = null; devices = emptyList(); lanPrefs.edit().remove("devices").apply(); pendingWrap = null
         file.write(null)
     }

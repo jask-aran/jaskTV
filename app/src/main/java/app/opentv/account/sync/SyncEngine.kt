@@ -27,6 +27,11 @@ interface SyncCollection {
      * exists here and the mark is gone; an item that just isn't loaded (or was dropped by the provider) is not a removal.
      */
     suspend fun removedHere(key: String): Boolean
+    /**
+     * What a record names was gone from here and is back as a new row, without the mark: put it on again. (A channel the
+     * provider left out of one refresh, which is not the same as its mark being taken off.)
+     */
+    suspend fun cameBack(key: String): Boolean = false
     /** When a value was really made (a resume point's watch time), to stamp it with; null: now. */
     fun madeAt(value: JsonElement): Long? = null
 }
@@ -178,6 +183,7 @@ class SyncEngine(
                 // loses to the account's (its defaults mustn't override settings made elsewhere).
                 val made = coll.madeAt(v)
                 when {
+                    held == null && v is kotlinx.serialization.json.JsonNull -> Unit
                     held == null -> write(coll.name, k, v, if (joining && made == null) clock.seed() else stampFor(coll, v))
                     held.state == SyncStore.PENDING || sameValue(held.value, v) -> Unit
                     made != null && made + clock.offset > StampClock.timeOf(held.stamp) -> write(coll.name, k, v, stampFor(coll, v))
@@ -194,6 +200,8 @@ class SyncEngine(
             val local = runCatching { coll.snapshot() }.onFailure { Log.w(TAG, "Snapshot ${coll.name} failed", it) }.getOrNull() ?: continue
             for ((k, v) in local) {
                 val held = store.byKey(coll.name, k)
+                // Nothing set here and nothing known of it: nothing to say.
+                if (held == null && v is kotlinx.serialization.json.JsonNull) continue
                 if (held == null) { write(coll.name, k, v, stampFor(coll, v)); continue }
                 if (held.state == SyncStore.PENDING || sameValue(held.value, v)) continue
                 // Changed here. A value made before the one held (an older resume point) loses: put the held one back.
@@ -206,6 +214,8 @@ class SyncEngine(
             for (held in store.inColl(coll.name)) {
                 if (held.value == null || held.state == SyncStore.PENDING || held.key in local) continue
                 if (runCatching { coll.removedHere(held.key) }.getOrDefault(false)) write(coll.name, held.key, null, clock.next())
+                else runCatching { if (coll.cameBack(held.key)) coll.apply(held.key, json.parseToJsonElement(held.value)) }
+                    .onFailure { Log.w(TAG, "Putting back ${coll.name}/${held.key} failed", it) }
             }
         }
     }
@@ -219,7 +229,8 @@ class SyncEngine(
      * re-put, and echoed between devices indefinitely.
      */
     private fun sameValue(stored: String?, v: JsonElement): Boolean {
-        if (stored == null) return false
+        // A setting taken off (a PIN, a key) is no value on one side and an empty one on the other.
+        if (stored == null) return v is kotlinx.serialization.json.JsonNull || v == kotlinx.serialization.json.JsonPrimitive("")
         if (stored == v.toString()) return true
         return runCatching { json.parseToJsonElement(stored) == v }.getOrDefault(false)
     }

@@ -162,11 +162,11 @@ object AccountCrypto {
      * recovery code. Stored as "<password wrap>|<recovery wrap>"; either part may be empty. A bare "jv1:…" is the
      * recovery wrap alone.
      */
-    data class Vault(val password: String?, val recovery: String?) {
-        fun encode() = (password ?: "") + "|" + (recovery ?: "")
+    data class Vault(val password: String?, val recovery: String?, /** Which key it holds, for the server; kept as it came. */ val mark: String? = null) {
+        fun encode() = (password ?: "") + "|" + (recovery ?: "") + (mark?.let { "|$it" } ?: "")
         companion object {
             fun parse(text: String): Vault = if (!text.contains('|')) Vault(null, text)
-                else text.split('|', limit = 2).let { Vault(it[0].ifBlank { null }, it[1].ifBlank { null }) }
+                else text.split('|', limit = 3).let { Vault(it[0].ifBlank { null }, it[1].ifBlank { null }, it.getOrNull(2)?.ifBlank { null }) }
         }
     }
 

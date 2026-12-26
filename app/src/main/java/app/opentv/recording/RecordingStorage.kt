@@ -91,9 +91,10 @@ object RecordingStorage {
      * persists that so the finished recording can be found again. Throws with a human-readable
      * message when the USB drive / folder grant is missing, rather than crashing the capture.
      */
-    fun openSink(context: Context, settings: AppSettings, locator: String): Sink = when {
+    /** [append]: after what the file already holds, else in its place. */
+    fun openSink(context: Context, settings: AppSettings, locator: String, append: Boolean = false): Sink = when {
         SmbClient.isSmb(locator) -> {
-            val handle = SmbClient.openForWrite(smbConfig(settings), locator)
+            val handle = SmbClient.openForWrite(smbConfig(settings), locator, append)
             Sink(handle.output) { handle.close() }
         }
         isUsbPlaceholder(locator) ->
@@ -101,14 +102,14 @@ object RecordingStorage {
         isContent(locator) -> {
             // A USB recording whose document already exists (e.g. re-opened): write into it.
             val uri = Uri.parse(locator)
-            val out = context.contentResolver.openOutputStream(uri, "w")
+            val out = context.contentResolver.openOutputStream(uri, if (append) "wa" else "w")
                 ?: throw IOException(context.getString(R.string.rec_error_usb_unavailable))
             Sink(out, resolvedLocator = locator) { runCatching { out.flush(); out.close() } }
         }
         else -> {
             val file = File(locator)
             file.parentFile?.mkdirs()
-            val out = FileOutputStream(file)
+            val out = FileOutputStream(file, append)
             Sink(out) { runCatching { out.close() } }
         }
     }
