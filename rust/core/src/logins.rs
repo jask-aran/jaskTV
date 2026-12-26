@@ -584,12 +584,13 @@ fn here(core: &Core) -> Vec<(String, Open)> {
     out
 }
 
-/// The account's home server: its addresses, with its secret. Never a helper, and the same one from every device.
-fn server(core: &Core) -> Option<(String, Vec<String>)> {
+/// Where the account's home server may be, as (secret, address), in the same order on every device. Never a helper. More
+/// than one server: one that was replaced, or left the account and came back, leaves its old record behind, so whoever
+/// asks goes on to the next when one is gone or knows another secret.
+fn servers(core: &Core) -> Vec<(String, String)> {
     let mut all: Vec<_> = core.link.server_records().into_iter().filter(|r| !r.helper && !r.secret.is_empty()).collect();
     all.sort_by(|a, b| (&a.name, &a.secret).cmp(&(&b.name, &b.secret)));
-    let r = all.into_iter().next()?;
-    Some((r.secret, r.near.into_iter().chain(r.far).collect()))
+    all.into_iter().flat_map(|r| r.near.into_iter().chain(r.far).map(move |base| (r.secret.clone(), base))).collect()
 }
 
 /// Whether the home server answered when it was last asked ([`served`]).
@@ -619,11 +620,11 @@ pub fn served(core: &Core) -> bool {
         }
     }
     let agent = ureq::AgentBuilder::new().redirects(0).timeout_connect(Duration::from_millis(1500)).timeout(Duration::from_secs(4)).build();
-    let up = server(core).is_some_and(|(_, bases)| {
-        bases.iter().any(|b| {
-            let health = agent.get(&format!("{b}/health")).call().ok().and_then(|r| r.into_json::<Value>().ok());
-            health.is_some_and(|h| h["core"] == true)
-        })
+    // By something it only answers with its secret: one that knows another secret now does nothing for this device. (An
+    // older server doesn't have it, but does the reading.)
+    let up = servers(core).iter().any(|(secret, b)| {
+        let answer = agent.get(&format!("{b}/api/logins")).set("Authorization", &format!("Bearer {secret}")).call();
+        matches!(answer, Ok(_) | Err(ureq::Error::Status(404, _)))
     });
     *seen = Some((Instant::now(), up));
     up
@@ -634,7 +635,7 @@ static AGENT: std::sync::LazyLock<ureq::Agent> =
 
 /// Whether there is a home server to ask: one is known, and it wasn't out of reach moments ago.
 pub(crate) fn reachable(core: &Core) -> bool {
-    server(core).is_some() && !AWAY.lock().unwrap().is_some_and(|at| at.elapsed() < Duration::from_secs(30))
+    !servers(core).is_empty() && !AWAY.lock().unwrap().is_some_and(|at| at.elapsed() < Duration::from_secs(30))
 }
 
 /// What the home server has at `path`; of a list, only its changes.
@@ -656,17 +657,23 @@ fn ask(core: &Core, request: impl Fn(&str) -> ureq::Request, body: Option<&Value
     ask_as(core, request, body, within, |r| r.into_json().ok())
 }
 
-/// One request to the server, at the first of its addresses that answers; that one is asked first the next time. When
-/// none does, nobody waits for it again for half a minute.
+/// One request to the server, at the first of its addresses that answers; that one is asked first for the next few
+/// minutes. When none does, nobody waits for it again for half a minute.
 fn ask_as<T>(core: &Core, request: impl Fn(&str) -> ureq::Request, body: Option<&Value>, within: Duration, read: impl Fn(ureq::Response) -> Option<T>) -> Option<T> {
-    static LAST: Mutex<String> = Mutex::new(String::new());
+    static LAST: Mutex<Option<((String, String), Instant)>> = Mutex::new(None);
     if AWAY.lock().unwrap().is_some_and(|at| at.elapsed() < Duration::from_secs(30)) {
         return None;
     }
-    let (secret, mut bases) = server(core)?;
-    let last = LAST.lock().unwrap().clone();
-    bases.sort_by_key(|b| *b != last);
-    for base in bases {
+    let mut bases = servers(core);
+    if bases.is_empty() {
+        return None;
+    }
+    // Not for good: with two servers every device has to come back to the first.
+    let last = LAST.lock().unwrap().clone().filter(|(_, since)| since.elapsed() < Duration::from_secs(300));
+    if let Some((last, _)) = &last {
+        bases.sort_by_key(|b| b != last);
+    }
+    for (secret, base) in bases {
         let r = request(&base).timeout(within).set("Authorization", &format!("Bearer {secret}"));
         let r = match body {
             Some(v) => r.send_string(&v.to_string()),
@@ -674,9 +681,14 @@ fn ask_as<T>(core: &Core, request: impl Fn(&str) -> ureq::Request, body: Option<
         };
         match r {
             Ok(r) => {
-                *LAST.lock().unwrap() = base;
+                let at = (secret, base);
+                if last.is_none_or(|(l, _)| l != at) {
+                    *LAST.lock().unwrap() = Some((at, Instant::now()));
+                }
                 return read(r);
             }
+            // Its record is an old one: the server has another secret now, or another took its address.
+            Err(ureq::Error::Status(401 | 403, _)) => {}
             // It answered, but not with that (an older server, or it can't say): its other addresses won't either.
             Err(ureq::Error::Status(..)) => return None,
             Err(ureq::Error::Transport(t)) if !matches!(t.kind(), ureq::ErrorKind::ConnectionFailed | ureq::ErrorKind::Dns) => return None,

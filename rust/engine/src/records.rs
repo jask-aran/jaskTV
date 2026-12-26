@@ -77,18 +77,39 @@ impl StampClock {
     }
     pub fn observe_server(&self, server_now: i64) {
         let mut s = self.state.lock().unwrap();
-        let measured = server_now - wall();
-        s.0 = if s.0 == 0 { measured } else { (s.0 * 3 + measured) / 4 };
+        measure(&mut s, server_now - wall(), wall());
     }
-    pub fn next(&self) -> String {
+    /// The server's clock as last seen (ms). Uses up no stamp.
+    pub fn now(&self) -> i64 { (wall() + self.state.lock().unwrap().0).max(1) }
+    pub fn next(&self) -> String { self.next_after("") }
+    /// A stamp that is also newer than [held], which another device wrote and whose clock may be ahead of this one's.
+    pub fn next_after(&self, held: &str) -> String {
         let mut s = self.state.lock().unwrap();
-        let ms = (wall() + s.0).max(1);
-        if ms > s.1 { s.1 = ms; s.2 = 0 } else { s.2 += 1 }
+        let now = (wall() + s.0).max(1);
+        advance(&mut s, now, held);
         format!("{:013}-{:04x}-{}", s.1.min(9_999_999_999_999), s.2.min(0xffff), self.tag)
     }
     /// A stamp that loses to any real edit: a device that gathered records while signed out seeds the
     /// account with these, so anything the account already has (or gets meanwhile) wins, as in the app.
     pub fn seed(&self) -> String { format!("{:013}-{:04x}-{}", 1, 0, self.tag) }
+}
+
+/// Takes in how far the server's clock is ahead. Small differences are the network's and are averaged out; a large one is
+/// this machine's clock having been set, and stamps given out by the wrong time are forgotten with it: the server refuses
+/// any more than five minutes ahead, so going on from them would keep this device from writing until the time came.
+fn measure(s: &mut (i64, i64, u32), measured: i64, wall: i64) {
+    s.0 = if s.0 == 0 || (measured - s.0).abs() > 60_000 { measured } else { (s.0 * 3 + measured) / 4 };
+    let now = wall + s.0;
+    if s.1 > now + 5 * 60_000 { (s.1, s.2) = (now, 0) }
+}
+
+/// Moves on to the stamp after the last one and after [held].
+fn advance(s: &mut (i64, i64, u32), now: i64, held: &str) {
+    let part = |r: std::ops::Range<usize>, radix| held.get(r).and_then(|t| i64::from_str_radix(t, radix).ok());
+    if let (Some(ms), Some(n)) = (part(0..13, 10), part(14..18, 16)) {
+        if (ms, n) > (s.1, i64::from(s.2)) { (s.1, s.2) = (ms, n as u32) }
+    }
+    if now > s.1 { (s.1, s.2) = (now, 0) } else if s.2 >= 0xffff { (s.1, s.2) = (s.1 + 1, 0) } else { s.2 += 1 }
 }
 
 fn wall() -> i64 { SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0) }
@@ -114,5 +135,36 @@ impl AccountClient {
             if !page.more || page.records.is_empty() { break; }
         }
         Ok((out, since))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stamp_passes_one_from_a_clock_that_is_ahead() {
+        let clock = StampClock::new("abcdefgh");
+        let held = format!("{:013}-{:04x}-{}", wall() + 200_000, 7, "zzzzzzzz");
+        let (a, b) = (clock.next_after(&held), clock.next());
+        assert!(a > held && b > a, "{held} {a} {b}");
+        assert!(StampClock::new("abcdefgh").next_after("not a stamp") > format!("{:013}", wall() - 1000));
+    }
+
+    #[test]
+    fn a_clock_put_right_stops_stamping_the_future() {
+        const HOUR: i64 = 3_600_000;
+        let mut s = (0, 0, 0);
+        // Ten hours behind at first, then set to the right time.
+        measure(&mut s, 10 * HOUR, 1_000 * HOUR);
+        advance(&mut s, 1_010 * HOUR + 10 * HOUR, "");
+        measure(&mut s, 0, 1_010 * HOUR);
+        assert_eq!(s.0, 0);
+        advance(&mut s, 1_010 * HOUR + 1, "");
+        assert_eq!(s.1, 1_010 * HOUR + 1);
+        // The network's own few milliseconds change nothing suddenly.
+        let mut s = (100, 5_000, 0);
+        measure(&mut s, 180, 5_000);
+        assert_eq!((s.0, s.1), (120, 5_000));
     }
 }

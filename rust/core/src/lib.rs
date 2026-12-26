@@ -1174,6 +1174,10 @@ impl Core {
                     .with_header(header("Cache-Control", "no-store"))
             }
             (["health"], _) => {
+                // The app's sign-in page is open: it shows this device's code.
+                if authorised && query.contains_key("pair") {
+                    self.link.want_code();
+                }
                 // An app's own core has no services to report, and its app asks often.
                 let mut h = self.health(authorised && !in_app);
                 if authorised && !in_app {
@@ -1354,6 +1358,7 @@ impl Core {
             (["account", "methods"], _)
                 if authorised && *request.method() == tiny_http::Method::Get =>
             {
+                self.link.want_code();
                 json_response(self.link.sign_in_methods().unwrap_or_else(|e| json!({ "error": e })))
             }
             (
@@ -1431,7 +1436,7 @@ impl Core {
                 );
                 let v: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
                 let code = v["code"].as_str().unwrap_or("");
-                match self.link.pair_approve_info(code) {
+                match self.link.pair_approve_info(code, v["key"].as_str().unwrap_or("")) {
                     Ok(info) => json_response(info),
                     Err(e) => json_response(json!({ "error": e })),
                 }
@@ -1448,7 +1453,7 @@ impl Core {
                 let code = v["code"].as_str().unwrap_or("");
                 match self
                     .link
-                    .pair_approve(code, v["fingerprint"].as_str().unwrap_or(""))
+                    .pair_approve(code, v["fingerprint"].as_str().unwrap_or(""), v["key"].as_str().unwrap_or(""))
                 {
                     Ok(name) => json_response(json!({ "ok": true, "name": name })),
                     Err(e) => json_response(json!({ "error": e })),
@@ -2271,6 +2276,7 @@ impl Core {
         };
         let mut out = String::new();
         if matches!(self.link.status(), Status::Pairing { .. }) {
+            self.link.want_code();
             let page = self.setup_page(true);
             if let Some(i) = page.find("<h2>") {
                 out += &format!("<div class=card style=margin-top:14px>{}</div>", &page[i..]);
@@ -3434,6 +3440,35 @@ fn install_service(role: &str) {
     let _ = exe;
 }
 
+/// Opens the live connection. Each step has a limit: `tungstenite::connect` has none, so a network that went away half way
+/// through left it waiting for good.
+fn open_live(request: tungstenite::handshake::client::Request) -> Result<Live, tungstenite::Error> {
+    use std::net::ToSocketAddrs;
+    let late = || tungstenite::Error::Io(std::io::ErrorKind::TimedOut.into());
+    let host = request.uri().host().unwrap_or("").trim_matches(['[', ']']).to_string();
+    let port = request.uri().port_u16().unwrap_or(if request.uri().scheme_str() == Some("ws") { 80 } else { 443 });
+    let mut last = late();
+    for at in (host.as_str(), port).to_socket_addrs()? {
+        let stream = match std::net::TcpStream::connect_timeout(&at, Duration::from_secs(10)) {
+            Ok(s) => s,
+            Err(e) => {
+                last = e.into();
+                continue;
+            }
+        };
+        stream.set_nodelay(true)?;
+        stream.set_read_timeout(Some(Duration::from_secs(15)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(15)))?;
+        return match tungstenite::client_tls(request, stream) {
+            Ok((ws, _)) => Ok(ws),
+            Err(tungstenite::HandshakeError::Failure(e)) => Err(e),
+            Err(tungstenite::HandshakeError::Interrupted(_)) => Err(late()),
+        };
+    }
+    Err(last)
+}
+type Live = tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<std::net::TcpStream>>;
+
 /// Core's live connection to the account server (the same one the apps hold): whenever records change, core reads
 /// them and runs any command for it (collection "cmd", key "<core id>/<id>", value {action, at, …}), then writes the
 /// command back with {done, ok, message}. A command older than five minutes is answered "expired", never run, so a
@@ -3462,8 +3497,8 @@ fn live(core: Arc<Core>) {
         if let Ok(v) = format!("Bearer {token}").parse() {
             request.headers_mut().insert("Authorization", v);
         }
-        match tungstenite::connect(request) {
-            Ok((mut ws, _)) => {
+        match open_live(request) {
+            Ok(mut ws) => {
                 backoff = 5;
                 // Read until nothing more comes for this long; the wait for the next is the Waiter's.
                 let timeout = Some(Duration::from_millis(50));
