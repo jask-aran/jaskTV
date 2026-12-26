@@ -2815,6 +2815,7 @@ fn server_labels(state: &ServerState) -> (&str, String) {
         ServerState::Checking => ("Your server", "Looking…".into()),
         ServerState::Unavailable => ("Your server", "Status unavailable".into()),
         ServerState::Offline => ("No server", "Everything runs on this PC".into()),
+        ServerState::Refused(name) => (name, "No longer accepts this device. Pair it again in Settings".into()),
         ServerState::Connected(server) => (&server.name, match server.library {
             Some((0, 0)) => "Empty library".into(),
             Some((films, shows)) => if films > 0 && shows > 0 { format!("{films}+{shows} titles") }
@@ -5835,7 +5836,15 @@ pub(crate) fn download_status_text(d: &DownloadItem) -> String {
             else if d.got > 0.0 { parts.push(bytes_text(d.got)); }
             parts.join(" · ")
         }
-        "queued" => if d.size > 0.0 { format!("Waiting to download · {}", bytes_text(d.size)) } else { "Waiting to download".into() },
+        "queued" => {
+            let why = match d.waiting.as_deref() {
+                Some("playing") => "Waiting while your playlist’s stream is in use",
+                Some("refused") => "Your provider refused it. Trying again soon",
+                _ => "Waiting to download",
+            };
+            if d.got > 0.0 && d.size > 0.0 { format!("{why} · {} of {}", bytes_text(d.got), bytes_text(d.size)) }
+            else if d.size > 0.0 { format!("{why} · {}", bytes_text(d.size)) } else { why.into() }
+        }
         "failed" => {
             let mut text = "Download failed".to_string();
             if let Some(e) = d.error.as_deref().filter(|e| !e.trim().is_empty()) { text.push_str(&format!(" · {e}")); }
@@ -7544,7 +7553,7 @@ fn source_line(s: &State, card: &Card, src: &Source, is_default: bool, episode: 
                 .child(icon(&icons::CHECK, 16.0).color(Color::WHITE)).child(label("Downloaded", 12.0, 600.0, Color::WHITE))),
         Some(d) if d.state == "queued" => Some(
             row().key(format!("dl-queued-{}", src.key)).h(btn_h).px(if on_tv() { 10.0 } else { 12.0 }).gap(if on_tv() { 5.0 } else { 6.0 }).radius(if on_tv() { 15.0 } else { 18.0 }).items_center().fill(white(0.08))
-                .help("Waiting to download")
+                .help(download_status_text(d))
                 .child(label("Queued", 12.0, 600.0, Color::WHITE))),
         Some(d) if d.state == "running" => {
             let text = if d.size > 0.0 { format!("{:.0}%", download_frac(d) * 100.0) } else { "Downloading".into() };
@@ -8501,6 +8510,21 @@ fn aspect_box(w: f32, h: f32, aspect: f32, fill: bool) -> (f32, f32) {
     if (w / h > aspect) != fill { (h * aspect, h) } else { (w, w / aspect) }
 }
 
+/// Another device has the playlist's stream: whose, what they watch, and stopping it there (in_use.rs).
+fn in_use_card(p: &crate::Play, h: &crate::in_use::Holder) -> El {
+    let u = &p.in_use;
+    let under = if u.stopping { "Stopping it there…".to_string() }
+        else if let Some(why) = &u.failed { why.clone() }
+        else { "Your playlist has no other stream free. This plays as soon as that one stops.".into() };
+    let text = |t: String, size: f32, weight: f32, ink: Color| label(t, size, weight, ink).wrap().align(Align::Center).max_w(560.0);
+    let can = h.can_stop && !u.stopping;
+    let button = el().key("retry-playback").h(46.0).px(24.0).radius(23.0).center().fill(if can { Color::WHITE } else { white(0.15) }).hover_fill(if can { white(0.86) } else { white(0.25) }).cursor(Cursor::Pointer).tv()
+        .on_press(move |s: &mut State| if can { s.stop_it_there() } else if s.play.as_ref().is_some_and(|p| !p.in_use.stopping) { s.retry_playback() })
+        .child(label(if can { "Stop it there and play here" } else if u.stopping { "Stopping…" } else { "Try again" }, 15.0, 600.0, if can { Color::BLACK } else { Color::WHITE }));
+    col().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center().gap(12.0).px(24.0)
+        .child(text(h.words(), 20.0, 600.0, Color::WHITE)).child(text(under, 14.0, 400.0, white(0.7))).child(el().h(8.0)).child(button)
+}
+
 fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> El {
     let (t, dur) = (p.time(), p.duration);
     // A phone turned sideways is short (about 360-430 pt tall): the desktop chrome at desktop sizes
@@ -8660,7 +8684,9 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
             );
         }
     }
-    if let Some(e) = &p.error {
+    if let Some(h) = &p.in_use.holder {
+        root = root.child(in_use_card(p, h));
+    } else if let Some(e) = &p.error {
         root = root.child(
             col()
                 .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
@@ -10655,6 +10681,7 @@ fn settings_page(s: &State, w: f32) -> El {
     let health = s.server_health.as_ref();
     let health_name = health.and_then(|h| h["name"].as_str()).unwrap_or("jaskTV Server");
     let health_detail = match health {
+        _ if net::refused().is_some() => format!("{} no longer accepts this device’s secret. Enter the new one in Your server below, or pair again.", net::shown_base()),
         None => "Not checked yet — Refresh asks the server.".to_string(),
         Some(h) if h["unreachable"].as_bool() == Some(true) => format!("Unreachable at {}. Check the address in Your server below.", net::shown_base()),
         Some(h) => {

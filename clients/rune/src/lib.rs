@@ -5,6 +5,7 @@
 mod icons;
 mod model;
 mod nav_grid;
+mod in_use;
 mod net;
 mod sound;
 pub mod prefs;
@@ -224,6 +225,8 @@ pub struct Play {
     /// Keep the last paused server picture until the replacement stream is ready.
     pub previous: Option<Player>,
     pub opened: bool,
+    /// Another of the account's devices has the stream.
+    pub in_use: in_use::InUse,
     pub player: Option<Player>,
     pub item: Playing,
     pub queue: Vec<Playing>,
@@ -3737,9 +3740,11 @@ impl State {
         net::get(&self.handle, "/api/servers", move |s, r: Result<Vec<ServerStatus>, String>, tx| {
             if request != s.server_request { return; }
             s.server = match r {
-                Ok(rows) => rows.into_iter().find(|r| r.reachable)
-                    .map(ServerState::Connected).unwrap_or(ServerState::Offline),
-                Err(_) => ServerState::Unavailable,
+                Ok(mut rows) => match rows.iter().position(|r| r.reachable) {
+                    Some(i) => ServerState::Connected(rows.swap_remove(i)),
+                    None => rows.into_iter().find(|r| r.refused.is_some()).map_or(ServerState::Offline, |r| ServerState::Refused(r.name)),
+                },
+                Err(_) => match net::refused() { Some(r) => ServerState::Refused(r.server), None => ServerState::Unavailable },
             };
             if matches!(&s.server, ServerState::Connected(_)) && (s.dest == Dest::Library || (0..2).any(|i| s.server_media_pending(i))) {
                 s.load_owned();
@@ -6154,9 +6159,9 @@ impl State {
         #[cfg(engine)]
         let carried = previewed.is_some();
         #[cfg(engine)]
-        let video = previewed.unwrap_or_else(|| backend::open(net::url(&format!("/api/direct?k={}", enc(&item.media_key))), start, self.waker.clone(), self.prefs.clone(), std::time::Duration::ZERO));
+        let video = previewed.unwrap_or_else(|| backend::open(in_use::address(&item.media_key, false), start, self.waker.clone(), self.prefs.clone(), std::time::Duration::ZERO));
         self.play = Some(Play {
-            player: None, previous: None, opened: false, item, queue, offset: start, duration: 0.0,
+            player: None, previous: None, opened: false, in_use: Default::default(), item, queue, offset: start, duration: 0.0,
             saved_at: self.clock, checkpoint: start, last_saved: None, was_playing: false,
             tap_gen: u32::MAX, tap_pts: -1.0, tap_from: 0, head_buf: SampleBuf::default(), head_from: 0.0, head32_from: 0.0, head_done: start >= 30.0, head_uploaded: false, head_sent: 0,
             tail_buf: SampleBuf::default(), tail_sent: 0, tail_from: 0.0, tail32_from: 0.0, tail_active: false, tail_done: false, skips_checked_at: 0.0, intro_provisional: false, credits_provisional: false,
@@ -6189,6 +6194,8 @@ impl State {
             p.volume = p.volume.clamp(0.0, max);
             if carried { p.apply_volume(); }
         }
+        #[cfg(engine)]
+        if !carried { self.ask_who_plays(); }
         #[cfg(not(engine))]
         if self.play.as_ref().is_some_and(Play::is_live) {
             let p = self.play.as_mut().unwrap();
@@ -6203,6 +6210,7 @@ impl State {
         let Some(p) = &mut self.play else { return };
         let at = if p.is_live() { 0.0 } else { p.checkpoint };
         p.error = None;
+        p.in_use.again();
         p.opened = false;
         p.offset = at;
         #[cfg(engine)]
@@ -6214,9 +6222,10 @@ impl State {
             // captured and reset, so its generation can't collide with the old one's.
             flush_tap(p);
             reset_tap(p);
-            p.video = Some(backend::open(net::url(&format!("/api/direct?k={}", enc(&p.item.media_key))), at,
+            p.video = Some(backend::open(p.address(), at,
                 self.waker.clone(), self.prefs.clone(), std::time::Duration::ZERO));
             p.apply_volume();
+            self.ask_who_plays();
         }
         #[cfg(not(engine))]
         self.fall_back(at);
@@ -7533,8 +7542,9 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         if let Some(p) = &mut s.play { p.fallback_requested = false; }
         s.start_fallback();
     }
+    s.poll_in_use(now);
     // A live stream that never opened: the channel's next copy, while there is one.
-    if s.play.as_ref().is_some_and(|p| p.is_live() && !p.opened && p.error.is_some() && p.retry_at == 0.0) && s.next_copy() { return true; }
+    if s.play.as_ref().is_some_and(|p| p.is_live() && !p.opened && p.error.is_some() && p.retry_at == 0.0 && p.in_use.holder.is_none()) && s.next_copy() { return true; }
     // Play pressed in the error state, or a busy-provider error whose retry time came: reopen at the checkpoint.
     if s.play.as_ref().is_some_and(|p| p.retry_requested || (p.retry_at > 0.0 && now >= p.retry_at)) {
         if let Some(p) = &mut s.play { p.retry_requested = false; p.retry_at = 0.0; }
@@ -7632,7 +7642,10 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 tx.wake_after(std::time::Duration::from_millis(16));
                 return true;
             }
+            // Refused because another device has the stream? The answer to that says so in a moment.
+            if !p.opened && p.asking() && v.failed().is_some() { tx.wake_after(std::time::Duration::from_millis(50)); return changed; }
             let why = v.failed().or_else(|| v.open_timed_out().then(|| "5XX: open timed out".to_string()));
+            if why.as_deref().is_some_and(|why| p.in_use.refused(why)) { p.opened = false; tx.wake_after(std::time::Duration::from_millis(16)); return true; }
             if let Some(why) = why {
                 let at = p.checkpoint;
                 let was_playing = v.playing();

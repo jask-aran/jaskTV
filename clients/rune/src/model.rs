@@ -7,6 +7,8 @@ use serde::Deserialize;
 pub struct ServerStatus {
     pub name: String,
     pub reachable: bool,
+    /// Since when it turns this device's secret down (unix ms).
+    pub refused: Option<i64>,
     pub public: Option<bool>,
     pub library: Option<(u64, u64)>,
     pub prowlarr: Option<bool>,
@@ -20,6 +22,8 @@ pub enum ServerState {
     Checking,
     Unavailable,
     Offline,
+    /// It answers, but no longer takes this device's secret.
+    Refused(String),
     Connected(ServerStatus),
 }
 
@@ -388,6 +392,9 @@ pub struct DownloadItem {
     pub speed: u64,
     /// Millisecond timestamp of the last progress update.
     pub updated_at: i64,
+    /// Why a queued copy isn't fetched yet: "playing" (its playlist's stream is in use) or "refused" (the provider said
+    /// no; core tries again).
+    pub waiting: Option<String>,
 }
 
 #[derive(Deserialize, Clone, Debug, Default, PartialEq)]
