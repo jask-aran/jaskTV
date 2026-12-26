@@ -72,8 +72,6 @@ pub struct Listing {
     pub end: Option<i64>,
     pub on: bool,
     pub finished: bool,
-    /// Highlights, a preview, a magazine show: about the sport, not it being played.
-    pub replay: bool,
     /// The scheduled event, when a schedule lists it.
     pub event: Option<SportEvent>,
     /// Strongest evidence first. An event with none is still listed: it is on, just not on these channels.
@@ -191,6 +189,12 @@ impl<'a> Finder<'a> {
                 continue;
             }
             used.extend(ways.iter().filter(|w| w.evidence == Evidence::Slot).flat_map(|w| w.copies.iter().cloned()));
+            if event.finished {
+                // Still named for a game that is over: not a way to watch it, nor another one to come.
+                let wanted = Wanted::new(&event);
+                let old = self.slots.iter().filter(|s| slot_names(&s.name, &s.words, &event, &wanted, self.now).is_some());
+                used.extend(old.map(|s| s.id.clone()));
+            }
             ways.truncate(WAYS);
             out.push(Listing {
                 id: event.id.clone(),
@@ -201,7 +205,6 @@ impl<'a> Finder<'a> {
                 end: event.end,
                 on: event.on(self.now),
                 finished: event.finished,
-                replay: false,
                 ways,
                 event: Some(event),
             });
@@ -354,7 +357,6 @@ impl<'a> Finder<'a> {
                 end: Some(a.end),
                 on,
                 finished: false,
-                replay: a.replay,
                 event: None,
                 ways: vec![way],
             });
@@ -416,7 +418,6 @@ impl<'a> Finder<'a> {
                 end: None,
                 on,
                 finished: false,
-                replay: false,
                 event: None,
                 ways: vec![way],
             });
@@ -775,7 +776,8 @@ mod tests {
             row("s1", "US (SVC 005) | Owls vs. Foxes (2026-11-17 20:00:10)", "US| PEACOCK PPV", ""),
             row("c2", "US: EXAMPLE NET HD", "US| ENTERTAINMENT", ""),
         ];
-        assert_eq!(find(&rows, &[], &[over], &["nba"], &[])[0].ways, []);
+        let all = find(&rows, &[], &[over], &["nba"], &[]);
+        assert_eq!((all.len(), &all[0].ways), (1, &vec![]));
     }
 
     #[test]

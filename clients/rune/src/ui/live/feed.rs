@@ -20,7 +20,7 @@ pub(crate) enum Evidence { #[default] Slot, Guide, Broadcaster, Dedicated }
 #[derive(Clone, Default)]
 pub(crate) struct Way { pub title: String, pub from: Evidence, pub region: String, pub regions: Vec<String>, pub replay: bool, pub quality: i64, pub count: usize, pub keys: Vec<String>, pub stations: Vec<(String, String)> }
 
-/// A game, a race session, or something of a sport the guide or a stream's name has and no schedule does.
+/// A game, a race session, or one that only a stream is named for.
 #[derive(Clone, Default)]
 pub(crate) struct Event {
     pub id: String, pub sport: String, pub league: String, pub title: String, pub start: i64, pub live: bool, pub done: bool,
@@ -60,7 +60,7 @@ struct SideFeed { name: String, driver: bool, copy: String }
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
-struct Listing { id: String, title: String, sport: Option<String>, start: Option<i64>, on: bool, finished: bool, replay: bool, event: Option<Fixture>, ways: Vec<ListedWay> }
+struct Listing { id: String, title: String, sport: Option<String>, start: Option<i64>, on: bool, finished: bool, event: Option<Fixture>, ways: Vec<ListedWay> }
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
@@ -121,7 +121,9 @@ impl OnTv {
         let sports: Vec<SportInfo> = self.sports.into_iter().map(|s| SportInfo { logo: logo_path(s.logo), ..s }).collect();
         let known = |key: &str| sports.iter().find(|s| s.key == key);
         let followed: Vec<String> = sports.iter().filter(|s| self.chosen.sports.contains(&s.key)).map(|s| s.key.clone()).collect();
-        let events = self.listings.into_iter().filter(|l| !l.replay).filter_map(|l| { let sport = l.sport.as_deref().filter(|k| followed.iter().any(|f| f == k)).and_then(known)?; Some(l.event(sport, now)) }).collect();
+        // What the guide has for a sport and no schedule lists is a talk show or an old game: that's the TV page's.
+        let games = self.listings.into_iter().filter(|l| l.event.is_some() || l.ways.iter().any(|w| w.evidence == Evidence::Slot));
+        let events = games.filter_map(|l| { let sport = l.sport.as_deref().filter(|k| followed.iter().any(|f| f == k)).and_then(known)?; Some(l.event(sport, now)) }).collect();
         let short = |t: String| t.trim_start_matches("UFC Fight Night: ").replace(" vs. ", " v ");
         let later = self.later.into_iter().map(|l| Later { title: l.title.map(short), ..l }).collect();
         let extras = self.side_feeds.into_iter().map(|(sport, all)| {

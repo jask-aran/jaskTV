@@ -245,7 +245,7 @@ impl WhatsOn {
                     None => eprintln!("live: the {} schedule can't be read", feed.name),
                 }
             }
-            let coming = |e: &SportEvent| !e.finished && !e.minor && e.start <= now + schedule::DAYS * DAY;
+            let coming = |e: &SportEvent| !e.finished && !e.minor && (e.live || e.start >= now - DAY) && e.start <= now + schedule::DAYS * DAY;
             if read && !out[from..].iter().any(coming) {
                 let (title, start) = next.unzip();
                 work.later.push(json!({"sport": sport.key, "title": title.flatten(), "start": start}));
