@@ -217,7 +217,8 @@ pub(super) fn tv(core: &Core) -> Value {
         let kept: Vec<_> = kept.filter_map(|c| Some((c, c.archive.as_ref()?))).collect();
         let mut found: Vec<((bool, usize, i64), Value)> = Vec::new();
         for (c, (copy, _)) in &kept {
-            let Some(rank) = if mine(c) { Some(0) } else { main_rank(c).map(|r| r + 1) } else { continue };
+            let rank = if mine(c) { Some(0) } else { main_rank(c).map(|r| r + 1) };
+            let Some(rank) = rank else { continue };
             for (start, end, title) in guide(c) {
                 if *start < from || *start >= to || *end > now || end - start < 25 * MINUTE {
                     continue;
