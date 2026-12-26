@@ -38,7 +38,7 @@ mod remote_media;
 mod servers;
 mod source_policy;
 mod sources;
-use gate::{Kind, Lease, GATE};
+use gate::{Kind, Lease, Leave, GATE};
 use source_policy::SourcePolicy;
 mod warm;
 mod whats_on;
@@ -53,6 +53,8 @@ pub struct Api {
     remote_media: remote_media::RemoteMedia,
     warm: warm::Warmer,
     series_loads: crate::flight::Flights<Arc<Value>>,
+    /// Files whose details are being read for a page: whoever else asks meanwhile shares the answer.
+    probe_loads: crate::flight::Flights<Value>,
     index: RwLock<Option<Arc<Index>>>,
     building: AtomicBool,
     index_wait: Mutex<()>,
@@ -956,6 +958,7 @@ impl Api {
             remote_media: remote_media::RemoteMedia::new(dir.join("remote-media.cache")),
             warm: warm::Warmer::default(),
             series_loads: crate::flight::Flights::new(),
+            probe_loads: crate::flight::Flights::new(),
             index: RwLock::new(None),
             building: AtomicBool::new(false),
             index_wait: Mutex::new(()),
@@ -1450,6 +1453,9 @@ impl Api {
             // Who is using each playlist, over every device of the account (logins.rs).
             ["logins"] => return Some((200, crate::logins::view(core))),
             ["logins", "use"] => return Some(crate::logins::used(core, body)),
+            ["logins", "ask"] => return Some((200, crate::logins::asked(core, query.get("k").map(String::as_str).unwrap_or("")))),
+            ["logins", "stop"] => return Some(crate::logins::stop(core, body)),
+            ["logins", "claim"] => return Some(crate::logins::claimed(core, body)),
             ["devices", id, "command"] => {
                 return Some(
                     match body.and_then(|b| serde_json::from_slice::<Value>(b).ok()) {
@@ -1755,8 +1761,8 @@ impl Api {
         let (api, core) = (self.clone(), core.clone());
         std::thread::spawn(move || {
             let mut rest = Some(Duration::from_secs(600));
-            // The home server reads for every device: an app only where there is none.
-            let served = core.link.in_app() && crate::logins::served(&core);
+            // The home server reads for every device, or with none the keeper (home.rs): an app only where it is that.
+            let served = core.link.in_app() && (crate::logins::served(&core) || crate::home::another_reads(&core));
             if served {
                 rest = Some(Duration::from_secs(60));
             }
@@ -1765,7 +1771,9 @@ impl Api {
                     IdleShow::Nothing => continue,
                     IdleShow::Worked => rest = None,
                     IdleShow::Busy => {
-                        rest = Some(Duration::from_secs(60));
+                        static STRANGERS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                        let strangers = crate::logins::strangers(&core);
+                        rest = Some(crate::logins::rest_for(strangers, STRANGERS.swap(strangers, Ordering::SeqCst)));
                         break;
                     }
                 }
@@ -2856,6 +2864,11 @@ impl Api {
         }
     }
 
+    /// The core this belongs to, for a thread of its own.
+    pub(crate) fn core(&self) -> Option<Arc<Core>> {
+        self.core.get()?.upgrade()
+    }
+
     /// The login a playlist of the account plays from.
     pub(crate) fn login_of_playlist(&self, core: &Core, uid: &str) -> Option<String> {
         login_of(core, &format!("live|{uid}|"))
@@ -2901,6 +2914,40 @@ impl Api {
         if let Some(v) = known() {
             return Some(v);
         }
+        let Ask::Look(wait) = ask else { return self.read_probe(core, ix, key, ask, by) };
+        self.probe_loads.get(key.into(), || {
+            if let Some(v) = known() {
+                return Some(v);
+            }
+            let started = Instant::now();
+            // The home server reads for every device; a phone couldn't itself.
+            if let Some(v) = core.link.in_app().then(|| crate::logins::details(key)).flatten() {
+                self.probes.lock().unwrap().insert(key.to_string(), v);
+                self.probes_rev.fetch_add(1, Ordering::Relaxed);
+                return known();
+            }
+            self.probe_here(core, ix, key, wait.saturating_sub(started.elapsed()))
+        })
+    }
+
+    /// Reads it on this device, for whoever asks. Apart from what waits for another device's answer: two devices that
+    /// ask each other must not wait for each other.
+    fn probe_here(&self, core: &Core, ix: &Index, key: &str, wait: Duration) -> Option<Value> {
+        self.probe_loads.get(format!("here|{key}").into(), || {
+            if let Some(mut v) = self.probes.lock().unwrap().get(key).cloned() {
+                self.overlay_skips(core, key, &mut v);
+                return Some(v);
+            }
+            self.read_probe(core, ix, key, Ask::Look(wait), None)
+        })
+    }
+
+    /// A file's details for a linked device (home.rs).
+    pub(crate) fn details_here(&self, core: &Core, key: &str) -> Option<Value> {
+        self.probe_here(core, &*self.index()?, key, Duration::from_secs(15))
+    }
+
+    fn read_probe(&self, core: &Core, ix: &Index, key: &str, ask: Ask, by: Option<std::net::IpAddr>) -> Option<Value> {
         let (input, agent) = self.source(core, ix, key)?;
         let (_, ffprobe) = crate::skips::tools()?;
         let mut c = std::process::Command::new(ffprobe);
@@ -2920,10 +2967,6 @@ impl Api {
             }
             (Some(login), Ask::Look(wait)) => {
                 let lease = background(core, login, Kind::Look, wait)?;
-                // Another request may have read it while this one waited.
-                if let Some(v) = known() {
-                    return Some(v);
-                }
                 run(&lease.stop, &mut c)?
             }
             (Some(login), Ask::Idle) => {
@@ -3048,7 +3091,14 @@ impl Api {
     /// Sends a player straight to a media key's file (a redirect to where the provider keeps it, or this PC's
     /// /media URL), so a player that reads MKV and seeks by byte range (Media Foundation, mpv) plays it as it is.
     /// `prefix`: what core's own addresses start with for this asker (`crate::located`).
-    pub fn direct(&self, core: &Core, request: tiny_http::Request, key: &str, resolve_only: bool, prefix: &str) {
+    /// `ask`: when another of our devices is on the playlist's last stream, 409 and who it is, instead (logins.rs).
+    pub fn direct(&self, core: &Core, request: tiny_http::Request, key: &str, resolve_only: bool, prefix: &str, ask: bool) {
+        if let Some(holder) = ask.then(|| crate::logins::holder(core, key)).flatten() {
+            let body = json!({ "error": "in use", "holder": holder }).to_string();
+            let json = tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json; charset=utf-8"[..]).unwrap();
+            let _ = request.respond(tiny_http::Response::from_string(body).with_status_code(409).with_header(json));
+            return;
+        }
         let by = request.remote_addr().map(|a| a.ip());
         // What core itself runs on this login ends here, before the player is told where to go.
         let free = login_of(core, key).is_none_or(|login| GATE.play(&login, key, by, core.provider.streams_allowed(&login)));
@@ -4350,9 +4400,43 @@ fn login_of(core: &Core, key: &str) -> Option<String> {
     })
 }
 
-/// A playlist login for background work, once the account reports no stream open (gate.rs).
+/// A playlist login for background work, once no device of the account is on it (logins.rs) and the account reports no
+/// stream open (gate.rs).
 fn background(core: &Core, login: &str, kind: Kind, wait: Duration) -> Option<Lease<'static>> {
-    GATE.background(login, kind, wait, || core.provider.idle_ok(login))
+    GATE.background(login, kind, wait, |free| {
+        if core.link.in_app() {
+            // The home server knows of every device, and asks the provider itself.
+            if let Some(leave) = crate::logins::claim(core, login, kind) {
+                return if leave { Leave::Yes } else { Leave::No };
+            }
+        }
+        if !crate::logins::free_of_others(login) {
+            return Leave::No;
+        }
+        // A person asked for a save: a count alone, often our own last stream, doesn't stop it.
+        if free || kind == Kind::Save || core.provider.idle_ok(login) {
+            Leave::Yes
+        } else {
+            Leave::Counted
+        }
+    })
+}
+
+/// Whether the library may fetch a copy now (library.rs): one from a playlist only while no more of the account's
+/// devices play than leave it a stream.
+pub(crate) fn may_save(core: &Arc<Core>, key: Option<&str>, address: &str) -> crate::library::May {
+    use crate::library::{May, Permit};
+    let Some(login) = key.and_then(|k| login_of(core, k)).or_else(|| core.provider.login_at(address)) else {
+        return May::Go(None);
+    };
+    if core.provider.streams_allowed(&login) > 1 {
+        let core = core.clone();
+        let full = move || crate::logins::watching(&login) >= core.provider.streams_allowed(&login);
+        return if full() { May::Wait } else { May::Go(Some(Permit { stopped: Box::new(full), held: None })) };
+    }
+    let Some(lease) = background(core, &login, Kind::Save, Duration::ZERO) else { return May::Wait };
+    let stop = lease.stop.clone();
+    May::Go(Some(Permit { stopped: Box::new(move || stop.stopped()), held: Some(Box::new(lease)) }))
 }
 
 /// A Location header for an address from a playlist or a provider. What a header can't carry (spaces, line breaks,

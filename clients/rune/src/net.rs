@@ -30,9 +30,52 @@ pub fn set_manual(base: String, secret: String) {
         else if secret.is_empty() || base.contains("/s/") { base }
         else { format!("{base}/s/{secret}") };
     *MANUAL.lock().unwrap() = (!composed.is_empty()).then_some(composed);
+    *REFUSED.lock().unwrap() = None;
 }
 
-pub fn clear_manual() { *MANUAL.lock().unwrap() = None; }
+pub fn clear_manual() {
+    *MANUAL.lock().unwrap() = None;
+    *REFUSED.lock().unwrap() = None;
+}
+
+/// The server entered by hand answers, but turns the secret entered with it down.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Refused {
+    /// Its address, without the secret.
+    pub server: String,
+    /// Since when, in unix ms.
+    pub since: i64,
+}
+
+static REFUSED: std::sync::Mutex<Option<Refused>> = std::sync::Mutex::new(None);
+
+/// Whether the server entered by hand no longer takes its secret (it was changed there, or typed wrong). None: it does,
+/// it can't be reached, or there is none. Known from the requests the app makes anyway; an accepted one clears it.
+pub fn refused() -> Option<Refused> { REFUSED.lock().unwrap().clone() }
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+fn now_ms() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as i64
+}
+
+/// Takes note of how a request to `target` was answered: `status` 401, or None when it went well. A server's only
+/// other 401 is for a wrong pairing code.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+fn note_answer(target: &str, status: Option<u16>) {
+    if !matches!(status, None | Some(401)) || target.contains("/pair") { return; }
+    // Asked first: this runs for every request, and most apps have no server entered.
+    let Some(base) = MANUAL.lock().unwrap().clone() else { return };
+    // "/s/…" must follow the address whole: an answer to an address used before says nothing about this one.
+    if !target.strip_prefix(base.as_str()).is_some_and(|rest| rest.starts_with('/')) { return; }
+    // Anyone may ask for these: that they were answered doesn't mean the secret was taken.
+    let open = target[base.len()..].split('?').next().is_some_and(|p| p == "/health");
+    let mut refused = REFUSED.lock().unwrap();
+    match status {
+        Some(_) if refused.is_none() => *refused = Some(Refused { server: without_token(&base).to_string(), since: now_ms() }),
+        None if !open => *refused = None,
+        _ => {}
+    }
+}
 
 /// Temporary Phase-2 diagnostic workload counters (remove with the stages): proof of what
 /// the staged launches actually did, so a memory snapshot is never trusted blindly. They
@@ -934,6 +977,16 @@ pub fn cancel_route_images() {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn answer<T>(target: &str, r: Result<T, ureq::Error>) -> Result<T, String> {
+    match &r {
+        Ok(_) => note_answer(target, None),
+        Err(ureq::Error::StatusCode(code)) => note_answer(target, Some(*code)),
+        Err(_) => {}
+    }
+    r.map_err(|e| e.to_string())
+}
+
 /// GETs `path` from the server and hands the parsed answer to `apply` on the UI thread.
 pub fn get<T: DeserializeOwned + Send + 'static>(handle: &AppHandle<State>, path: &str,
     apply: impl FnOnce(&mut State, Result<T, String>, &mut Tx) + Send + 'static) {
@@ -942,7 +995,7 @@ pub fn get<T: DeserializeOwned + Send + 'static>(handle: &AppHandle<State>, path
     note_api_request();
     #[cfg(not(target_arch = "wasm32"))]
     pool::get(path, Box::new(move || {
-        let body = pool::agent().get(&target).call().map_err(|e| e.to_string())
+        let body = answer(&target, pool::agent().get(&target).call())
             .and_then(|mut r| r.body_mut().with_config().limit(64 << 20).read_to_vec().map_err(|e| e.to_string()));
         if let Ok(bytes) = &body { crate::startup::mark("app.core.ready"); note_api_response(bytes.len()); }
         let result = body.and_then(|b| serde_json::from_slice::<T>(&b).map_err(|e| e.to_string()));
@@ -999,7 +1052,7 @@ pub fn post_then(handle: &AppHandle<State>, path: &str, body: String,
     note_api_request();
     #[cfg(not(target_arch = "wasm32"))]
     pool::post(path, Box::new(move || {
-        let body = pool::agent().post(&target).header("Content-Type", "text/plain").send(body.as_bytes()).map_err(|e| e.to_string())
+        let body = answer(&target, pool::agent().post(&target).header("Content-Type", "text/plain").send(body.as_bytes()))
             .and_then(|mut r| r.body_mut().read_to_vec().map_err(|e| e.to_string()));
         if let Ok(bytes) = &body { note_api_response(bytes.len()); }
         let result = body.and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string()));
@@ -1515,6 +1568,29 @@ pub use pool::{promote, promote_priority};
 mod tests {
     use super::*;
     use std::collections::VecDeque;
+
+    #[test]
+    fn a_server_that_turns_its_secret_down_is_known() {
+        set_manual("http://10.0.0.1:7000/".into(), "old".into());
+        let at = "http://10.0.0.1:7000/s/old";
+        assert_eq!(refused(), None);
+        note_answer(&format!("{at}/api/home"), Some(401));
+        let first = refused().unwrap();
+        assert!(first.server == "http://10.0.0.1:7000" && first.since > 0, "without the secret");
+        note_answer(&format!("{at}/api/library"), Some(401));
+        note_answer(&format!("{at}/api/library"), Some(500));
+        note_answer(&format!("{at}/health"), None);
+        assert_eq!(refused(), Some(first), "since the first one");
+        note_answer(&format!("{at}/api/home"), None);
+        assert_eq!(refused(), None, "it takes it again");
+        note_answer(&format!("{at}/api/home"), Some(401));
+        set_manual("http://10.0.0.1:7000".into(), "new".into());
+        assert_eq!(refused(), None, "another secret");
+        note_answer(&format!("{at}/api/home"), Some(401));
+        note_answer("http://127.0.0.1:7391/s/x/api/home", Some(401));
+        assert_eq!(refused(), None, "a late answer to the old one, and the app's own core");
+        clear_manual();
+    }
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]

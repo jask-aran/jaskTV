@@ -5,11 +5,45 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
+
+/// How often waiting copies are looked at again.
+const LOOK: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 5_000 });
+/// How long a playlist's copy waits after its provider refused it or cut it off, and how often that may happen in a row.
+const REFUSED: Duration = Duration::from_millis(if cfg!(test) { 60 } else { 120_000 });
+const REFUSALS: u32 = 15;
+
+/// Whether a copy may be fetched now. A playlist's file takes the stream its account allows: players go first.
+pub enum May {
+    Go(Option<Permit>),
+    Wait,
+}
+
+/// The login a copy is fetched through, for as long as this is held.
+pub struct Permit {
+    /// Something plays: let go of the connection.
+    pub stopped: Box<dyn Fn() -> bool + Send>,
+    pub held: Option<Box<dyn std::any::Any + Send>>,
+}
+
+/// How a fetch ended, when it didn't fail for good.
+enum End {
+    Done,
+    /// It gave way to a player: the rest later.
+    Paused,
+    /// The provider said no, or stopped sending: later too.
+    Refused(String),
+}
+
+/// What a provider answers when its account is in use elsewhere, or it is out of order for a while.
+fn passing(status: u16) -> bool {
+    matches!(status, 401 | 403 | 406 | 408 | 409 | 423 | 429 | 456 | 458 | 500..=599)
+}
 
 /// How long `/api/saves` reuses a free-space reading before probing the disk again.
 const FREE_TTL: Duration = Duration::from_secs(2);
@@ -60,6 +94,9 @@ pub struct Item {
     pub poster: Option<String>,
     /// "queued", "running", "done", "failed".
     pub state: String,
+    /// Why a queued copy isn't fetched yet: "playing" (its playlist's stream is in use) or "refused" (the provider said
+    /// no; it is tried again). Null: it is only waiting for its turn.
+    pub waiting: Option<String>,
     pub error: Option<String>,
     pub size: u64,
     pub got: u64,
@@ -88,6 +125,8 @@ pub struct Library {
     pub on_done: Mutex<Option<Box<dyn Fn() + Send>>>,
     /// The token to send when a copy is fetched from this core itself (saved addresses don't hold it).
     pub own_token: Mutex<Option<Box<dyn Fn(&str) -> Option<String> + Send>>>,
+    /// Asked before each fetch; without it everything may go.
+    pub may: Mutex<Option<Box<dyn Fn(&Item) -> May + Send>>>,
 }
 
 fn now_ms() -> i64 {
@@ -153,6 +192,7 @@ impl Library {
             free: Mutex::new(FreeCache::default()),
             on_done: Mutex::new(None),
             own_token: Mutex::new(None),
+            may: Mutex::new(None),
         }
     }
 
@@ -320,41 +360,80 @@ impl Library {
             .map(|i| (self.dir.join(&i.file), i.file.clone()))
     }
 
-    /// Fetches queued copies, one at a time, for as long as core runs.
-    pub fn run(&self) {
+    /// The next copy that may be fetched. Waits for one.
+    fn next(&self, refused: &HashMap<String, (u32, Instant)>) -> (Item, Option<Permit>) {
         loop {
-            let next = {
+            let queued: Vec<Item> = {
                 let mut items = self.items.lock().unwrap();
-                loop {
-                    if let Some(i) = items.iter_mut().find(|i| i.state == "queued") {
-                        i.state = "running".into();
-                        i.speed = 0;
-                        i.updated_at = now_ms();
-                        break i.clone();
-                    }
+                while !items.iter().any(|i| i.state == "queued") {
                     items = self.wake.wait(items).unwrap();
                 }
+                items.iter().filter(|i| i.state == "queued").cloned().collect()
             };
-            let result = self.fetch(&next);
-            let mut items = self.items.lock().unwrap();
-            if let Some(i) = items.iter_mut().find(|i| i.id == next.id) {
-                match result {
-                    Ok(()) => {
-                        i.state = "done".into();
-                        i.error = None;
+            // Asked without the list's lock: it may take a moment. One that has to wait doesn't hold up the others.
+            for item in queued {
+                let later = refused.get(&item.id).is_some_and(|(_, until)| Instant::now() < *until);
+                let may = if later { May::Wait } else { self.may.lock().unwrap().as_ref().map_or(May::Go(None), |may| may(&item)) };
+                let mut items = self.items.lock().unwrap();
+                let Some(i) = items.iter_mut().find(|i| i.id == item.id && i.state == "queued") else { continue };
+                match may {
+                    May::Go(permit) => {
+                        i.state = "running".into();
+                        i.waiting = None;
                         i.speed = 0;
                         i.updated_at = now_ms();
+                        return (i.clone(), permit);
+                    }
+                    May::Wait => i.waiting = Some(if later { "refused" } else { "playing" }.into()),
+                }
+            }
+            let items = self.items.lock().unwrap();
+            drop(self.wake.wait_timeout(items, LOOK).unwrap());
+        }
+    }
+
+    /// Fetches queued copies, one at a time, for as long as core runs.
+    pub fn run(&self) {
+        let mut refused: HashMap<String, (u32, Instant)> = HashMap::new();
+        loop {
+            let (next, permit) = self.next(&refused);
+            let result = self.fetch(&next, permit.as_ref());
+            // The connection is closed by now: whoever waits for the login may have it.
+            drop(permit);
+            let mut items = self.items.lock().unwrap();
+            refused.retain(|id, _| items.iter().any(|i| i.id == *id));
+            if let Some(i) = items.iter_mut().find(|i| i.id == next.id) {
+                i.speed = 0;
+                i.updated_at = now_ms();
+                // Some of it came: it isn't refused for good.
+                if i.got > next.got {
+                    refused.remove(&next.id);
+                }
+                let times = refused.get(&next.id).map_or(0, |(n, _)| *n) + 1;
+                match result {
+                    Ok(End::Done) => {
+                        i.state = "done".into();
+                        i.error = None;
                         eprintln!("library: saved {}", i.file);
                         if let Some(f) = self.on_done.lock().unwrap().as_ref() {
                             f();
                         }
                     }
-                    Err(e) => {
+                    Ok(End::Paused) => {
+                        i.state = "queued".into();
+                        i.waiting = Some("playing".into());
+                    }
+                    Ok(End::Refused(e)) if times < REFUSALS => {
+                        eprintln!("library: {} waits: {e}", i.title);
+                        i.state = "queued".into();
+                        i.waiting = Some("refused".into());
+                        refused.insert(next.id.clone(), (times, Instant::now() + REFUSED));
+                    }
+                    Err(e) | Ok(End::Refused(e)) => {
                         i.state = "failed".into();
-                        i.speed = 0;
-                        i.updated_at = now_ms();
                         eprintln!("library: {} failed: {e}", i.title);
                         i.error = Some(e);
+                        refused.remove(&next.id);
                     }
                 }
             }
@@ -375,7 +454,7 @@ impl Library {
         }
     }
 
-    fn fetch(&self, item: &Item) -> Result<(), String> {
+    fn fetch(&self, item: &Item, permit: Option<&Permit>) -> Result<End, String> {
         let mut name = item.file.clone();
         let part = |n: &str| self.dir.join(format!("{n}.part"));
         let have = if name.is_empty() {
@@ -391,12 +470,23 @@ impl Library {
         if have > 0 {
             request = request.set("Range", &format!("bytes={have}-"));
         }
-        let response = request.call().map_err(|e| match e {
-            ureq::Error::Status(code, _) => {
-                format!("The source refused the download (HTTP {code}).")
+        let response = match request.call() {
+            Ok(r) => r,
+            Err(ureq::Error::Status(416, _)) if have > 0 => {
+                // Nothing after what is here: the file on the other side changed. From the start next time.
+                let _ = std::fs::remove_file(part(&name));
+                return Ok(End::Refused("The source has a different file now.".into()));
             }
-            e => format!("Couldn't reach the source: {e}"),
-        })?;
+            Err(ureq::Error::Status(code, _)) => {
+                let e = format!("The source refused the download (HTTP {code}).");
+                return if permit.is_some() && passing(code) { Ok(End::Refused(e)) } else { Err(e) };
+            }
+            Err(e) => {
+                // Never the address: it can hold a login, and this is shown and logged.
+                let e = format!("Couldn't reach the source: {}", e.kind());
+                return if permit.is_some() { Ok(End::Refused(e)) } else { Err(e) };
+            }
+        };
         let resumed = have > 0 && response.status() == 206;
         if name.is_empty() {
             name = file_name(
@@ -432,13 +522,22 @@ impl Library {
             i.updated_at = now_ms();
         });
         loop {
-            let n = reader.read(&mut buf).map_err(|e| {
-                if e.kind() == std::io::ErrorKind::UnexpectedEof {
-                    "The source closed the connection before the download finished.".to_string()
-                } else {
-                    format!("The download stopped: {e}")
+            if permit.is_some_and(|p| (p.stopped)()) {
+                self.set(&item.id, |i| i.got = got);
+                return Ok(End::Paused);
+            }
+            let n = match reader.read(&mut buf) {
+                Ok(n) => n,
+                Err(e) => {
+                    let e = if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                        "The source closed the connection before the download finished.".to_string()
+                    } else {
+                        format!("The download stopped: {e}")
+                    };
+                    self.set(&item.id, |i| i.got = got);
+                    return if permit.is_some() { Ok(End::Refused(e)) } else { Err(e) };
                 }
-            })?;
+            };
             if n == 0 {
                 break;
             }
@@ -469,7 +568,9 @@ impl Library {
         }
         drop(out);
         if total > 0 && got < total {
-            return Err(format!("The source stopped after {got} of {total} bytes."));
+            let e = format!("The source stopped after {got} of {total} bytes.");
+            self.set(&item.id, |i| i.got = got);
+            return if permit.is_some() { Ok(End::Refused(e)) } else { Err(e) };
         }
         // Cancelled while downloading (the loop only notices at a progress sample): don't keep its file.
         if !self.set(&item.id, |_| {}) {
@@ -485,7 +586,7 @@ impl Library {
             i.speed = 0;
             i.updated_at = now_ms();
         });
-        Ok(())
+        Ok(End::Done)
     }
 }
 
@@ -647,6 +748,118 @@ mod tests {
             std::env::temp_dir().join(format!("jasktv-library-{tag}-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         dir
+    }
+
+    /// A source that sends slowly and keeps to ranges. `refuse`: how many requests it answers with 503 first. Returns its
+    /// address and what was asked for.
+    fn source(file: &'static [u8], refuse: usize) -> (String, std::sync::Arc<Mutex<Vec<String>>>) {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = format!("http://{}/movie/me/pw/1.mkv", l.local_addr().unwrap());
+        let asked = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        std::thread::spawn(move || {
+            for (n, c) in l.incoming().enumerate() {
+                let mut c = c.unwrap();
+                let mut head = String::new();
+                let mut r = std::io::BufReader::new(c.try_clone().unwrap());
+                while !head.ends_with("\r\n\r\n") {
+                    std::io::BufRead::read_line(&mut r, &mut head).unwrap();
+                }
+                let from = head.to_lowercase().lines().find_map(|l| Some(l.strip_prefix("range: bytes=")?.trim_end_matches('-').parse::<usize>().unwrap()));
+                seen.lock().unwrap().push(from.map_or("all".to_string(), |f| f.to_string()));
+                if n < refuse {
+                    let _ = write!(c, "HTTP/1.1 503 Busy\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    continue;
+                }
+                let rest = &file[from.unwrap_or(0)..];
+                let _ = write!(c, "HTTP/1.1 {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", if from.is_some() { "206 Part" } else { "200 OK" }, rest.len());
+                for piece in rest.chunks(10_000) {
+                    if c.write_all(piece).is_err() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+        });
+        (at, asked)
+    }
+
+    fn film() -> &'static [u8] {
+        (0..600_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect::<Vec<_>>().leak()
+    }
+
+    fn until(what: &str, f: impl Fn() -> bool) {
+        let end = Instant::now() + Duration::from_secs(20);
+        while !f() {
+            assert!(Instant::now() < end, "{what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn running(may: impl Fn(&Item) -> May + Send + 'static) -> std::sync::Arc<Library> {
+        let lib = std::sync::Arc::new(Library::new(temp_dir("may")));
+        *lib.may.lock().unwrap() = Some(Box::new(may));
+        let l = lib.clone();
+        std::thread::spawn(move || l.run());
+        lib
+    }
+
+    #[test]
+    fn a_save_pauses_for_a_player_and_goes_on_from_there() {
+        use std::sync::{atomic::AtomicBool, Arc};
+        let (plays, holds) = (Arc::new(AtomicBool::new(false)), Arc::new(()));
+        let (p, h) = (plays.clone(), holds.clone());
+        let lib = running(move |item| {
+            if !item.source.contains("/movie/") {
+                return May::Go(None);
+            }
+            if p.load(Ordering::SeqCst) {
+                return May::Wait;
+            }
+            let p = p.clone();
+            May::Go(Some(Permit { stopped: Box::new(move || p.load(Ordering::SeqCst)), held: Some(Box::new(h.clone())) }))
+        });
+        let (at, asked) = source(film(), 0);
+        let id = lib.add(&body("Film", &at)).unwrap();
+        let state = |id: &str| lib.items.lock().unwrap().iter().find(|i| i.id == id).cloned().unwrap();
+        until("it begins", || state(&id).got > 0 || std::fs::metadata(lib.dir.join(format!("{}.part", state(&id).file))).is_ok_and(|m| m.len() > 50_000));
+        plays.store(true, Ordering::SeqCst);
+        until("it pauses", || state(&id).waiting.as_deref() == Some("playing"));
+        assert_eq!((state(&id).state.as_str(), Arc::strong_count(&holds)), ("queued", 2), "the login is free");
+        let got = state(&id).got;
+        assert!(got > 0 && got < 600_000);
+        // What needs no login doesn't wait behind it.
+        let other = lib.add(&body("Own", &at.replace("/movie/", "/own/"))).unwrap();
+        until("the other is saved", || state(&other).state == "done");
+        assert_eq!(state(&id).state, "queued");
+        plays.store(false, Ordering::SeqCst);
+        until("it is saved", || state(&id).state == "done");
+        assert_eq!(*asked.lock().unwrap(), ["all", "all", &got.to_string()], "it went on from where it was");
+        assert!(std::fs::read(lib.dir.join(state(&id).file)).unwrap() == film());
+        assert_eq!(state(&id).waiting, None);
+        let _ = std::fs::remove_dir_all(&lib.dir);
+    }
+
+    #[test]
+    fn a_refusal_is_tried_again_only_for_a_playlists_file() {
+        let lib = running(|item| if item.title == "Film" { May::Go(Some(Permit { stopped: Box::new(|| false), held: None })) } else { May::Go(None) });
+        let (at, asked) = source(film(), 2);
+        let id = lib.add(&body("Film", &at)).unwrap();
+        let state = |id: &str| lib.items.lock().unwrap().iter().find(|i| i.id == id).cloned().unwrap();
+        until("it waits", || state(&id).waiting.as_deref() == Some("refused"));
+        until("it is saved", || state(&id).state == "done");
+        assert_eq!(asked.lock().unwrap().len(), 3);
+        let (at, _) = source(film(), 1);
+        let id = lib.add(&body("Other", &at)).unwrap();
+        until("it fails", || state(&id).state == "failed");
+        // One that hangs up every time: tried for a while, then it fails, and what is shown doesn't hold the address.
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = format!("http://{}/movie/me/secretpw/2.mkv", l.local_addr().unwrap());
+        std::thread::spawn(move || l.incoming().for_each(drop));
+        let id = lib.add(&body("Film", &at)).unwrap();
+        until("it gives up", || state(&id).state == "failed");
+        assert!(!state(&id).error.unwrap().contains("secretpw"));
+        let _ = std::fs::remove_dir_all(&lib.dir);
     }
 
     fn body(title: &str, url: &str) -> Value {

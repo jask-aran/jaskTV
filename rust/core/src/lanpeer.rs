@@ -6,6 +6,7 @@
 //! Frames are JSON lines sealed with the account key; see `jasktv_engine::lan` for the handshake. Before a connection
 //! proves it holds the key it gets 5 s and 64 KB; at most 16 such connections at once.
 
+use crate::home::{Got, Offer};
 use crate::link::Link;
 use crate::matcher::Matcher;
 use jasktv_engine::crypto::{self, AccountKey};
@@ -14,7 +15,8 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -42,9 +44,26 @@ pub fn on_remote_command(receive: impl Fn(Value) + Send + Sync + 'static) {
 }
 
 pub fn set_presence(playing: Value) {
+    let far = crate::relay::differs(&LOCAL.lock().unwrap(), &playing);
     *LOCAL.lock().unwrap() = playing;
     CHANGED.notify_all();
     crate::logins::news();
+    if far {
+        crate::relay::wake();
+    }
+}
+
+/// Gives the app around this core a command from another device.
+pub(crate) fn receive(command: Value) {
+    if let Some(receive) = RECEIVE.get() {
+        receive(command);
+    }
+}
+
+/// The linked devices hear from this one now, not at the next heartbeat.
+pub(crate) fn say_now() {
+    let _held = LOCAL.lock().unwrap();
+    CHANGED.notify_all();
 }
 
 /// What the app around this core last said it is doing.
@@ -66,6 +85,14 @@ pub struct LanPeer {
     writers: Mutex<HashMap<String, (Arc<Mutex<TcpStream>>, String)>>,
     /// The latest presence each device sent over its link (what it's playing), with when it arrived.
     presence: Mutex<HashMap<String, Value>>,
+    /// What each linked device does for the others (home.rs), and when it last said so.
+    offers: Mutex<HashMap<String, (Offer, Instant)>>,
+    /// Questions sent to linked devices that wait for their answer: which device, and where its pieces go.
+    asked: Mutex<HashMap<u64, (String, Sender<Value>)>>,
+    questions: AtomicU64,
+    /// Answers a linked device's question: a path of the few home.rs knows.
+    answer: OnceLock<Box<dyn Fn(&str) -> Option<Got> + Send + Sync>>,
+    answering: AtomicUsize,
     /// Told of each presence as it comes, with the device's id.
     heard: OnceLock<Box<dyn Fn(&str, &Value) + Send + Sync>>,
     /// The account's devices (GET /v1/me), refreshed at most once a minute.
@@ -168,6 +195,11 @@ impl LanPeer {
             writers: Mutex::new(HashMap::new()),
             presence: Mutex::new(HashMap::new()),
             heard: OnceLock::new(),
+            offers: Mutex::default(),
+            asked: Mutex::default(),
+            questions: AtomicU64::new(1),
+            answer: OnceLock::new(),
+            answering: AtomicUsize::new(0),
             devices: Mutex::new((None, Vec::new())),
             roster: Mutex::new(Roster::load(
                 crate::base_dir().join("cache").join("devices.json"),
@@ -230,11 +262,78 @@ impl LanPeer {
         rows
     }
 
-    /// Devices linked to core right now.
+    /// Calls `heard` with each device's presence as it arrives.
     pub(crate) fn on_presence(&self, heard: impl Fn(&str, &Value) + Send + Sync + 'static) {
         let _ = self.heard.set(Box::new(heard));
     }
 
+    pub(crate) fn on_ask(&self, answer: impl Fn(&str) -> Option<Got> + Send + Sync + 'static) {
+        let _ = self.answer.set(Box::new(answer));
+    }
+
+    /// What the linked devices heard from lately do for others.
+    pub(crate) fn offers(&self) -> Vec<(String, Offer)> {
+        let all = self.offers.lock().unwrap();
+        all.iter().filter(|(_, (_, at))| at.elapsed() < crate::home::GONE).map(|(id, (o, _))| (id.clone(), *o)).collect()
+    }
+
+    /// Asks a linked device for `path`. None: it has no answer, the link closed, or `within` went by.
+    pub(crate) fn ask(&self, device: &str, path: &str, within: Duration) -> Option<Got> {
+        let until = Instant::now() + within;
+        let n = self.questions.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.asked.lock().unwrap().insert(n, (device.to_string(), tx));
+        let read = || {
+            if !self.send_to(device, json!({ "ask": n, "path": path })) {
+                return None;
+            }
+            let mut got = Got::default();
+            loop {
+                let piece = rx.recv_timeout(until.saturating_duration_since(Instant::now())).ok()?;
+                got.body.extend_from_slice(piece["body"].as_str()?.as_bytes());
+                if got.body.len() > 4 << 20 {
+                    return None;
+                }
+                if piece["last"] == true {
+                    (got.delta, got.now) = (piece["delta"] == true, piece["now"].as_i64());
+                    return Some(got);
+                }
+            }
+        };
+        let got = read();
+        self.asked.lock().unwrap().remove(&n);
+        got
+    }
+
+    /// Works out the answer on a thread of its own, and sends it in pieces: heartbeats and remote keys go in between.
+    fn answer_to(self: &Arc<Self>, device: String, n: u64, path: String) {
+        if self.answering.fetch_add(1, Ordering::SeqCst) >= 8 {
+            self.answering.fetch_sub(1, Ordering::SeqCst);
+            self.send_to(&device, json!({ "answer": n }));
+            return;
+        }
+        let this = self.clone();
+        std::thread::spawn(move || {
+            // A panic in an answer must not use up its place.
+            let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| this.answer.get()?(&path))).ok().flatten();
+            this.answering.fetch_sub(1, Ordering::SeqCst);
+            let Some((text, got)) = got.and_then(|g| Some((String::from_utf8(g.body.clone()).ok()?, g))) else {
+                this.send_to(&device, json!({ "answer": n }));
+                return;
+            };
+            for (piece, last) in pieces(&text, PIECE) {
+                let mut f = json!({ "answer": n, "body": piece, "last": last });
+                if last {
+                    (f["delta"], f["now"]) = (json!(got.delta), json!(got.now));
+                }
+                if !this.send_to(&device, f) {
+                    return;
+                }
+            }
+        });
+    }
+
+    /// Devices linked to core right now.
     pub fn linked(&self) -> Vec<String> {
         self.writers.lock().unwrap().keys().cloned().collect()
     }
@@ -344,7 +443,7 @@ impl LanPeer {
 
     /// Whether a device that proved it holds the mesh key may link. Signed in: only while it is on the account.
     /// Without an account the key comes from pairing with a server, and changes when a paired device is revoked.
-    fn allowed(&self, id: &str) -> bool {
+    pub(crate) fn allowed(&self, id: &str) -> bool {
         let Some((me, _)) = self.link.identity() else {
             return true;
         };
@@ -720,6 +819,9 @@ impl LanPeer {
                 {
                     let t = now();
                     let mut f = json!({"from": me, "at": t, "sid": theirs, "ping": t});
+                    if !this.link.in_app() {
+                        f["server"] = json!(true);
+                    }
                     if this.link.in_app() {
                         let mut p = LOCAL.lock().unwrap().clone();
                         if !p.is_object() {
@@ -733,6 +835,7 @@ impl LanPeer {
                             p["at"] = json!(t);
                         }
                         f["presence"] = p;
+                        f["offer"] = json!(crate::home::offer());
                     }
                     let line = crypto::seal(&key, "lan", "frame", &f.to_string());
                     if writeln!(out.lock().unwrap(), "{line}").is_err() {
@@ -748,12 +851,17 @@ impl LanPeer {
                 let _ = out.lock().unwrap().shutdown(std::net::Shutdown::Both);
             });
         }
+        let mut server = false;
         while let Some(f) = read(&mut reader, MAX_FRAME) {
             if !self.current(me, key) || !self.active(&device, &out) || !self.allowed(&device) {
                 break;
             }
             if f["sid"] != mine || f["from"] != device {
                 continue;
+            }
+            if f["server"] == true && !server && self.link.in_app() {
+                server = true;
+                crate::logins::server_changed();
             }
             if let Some(p) = f["ping"].as_i64() {
                 if !send(&out, &theirs, json!({ "pong": p })) {
@@ -771,6 +879,19 @@ impl LanPeer {
                     self.link.receive_records(key, records);
                 }
             }
+            if self.link.in_app() {
+                if let Ok(o) = serde_json::from_value::<Offer>(f["offer"].clone()) {
+                    self.offers.lock().unwrap().insert(device.clone(), (o, Instant::now()));
+                }
+                if let (Some(n), Some(path)) = (f["ask"].as_u64(), f["path"].as_str()) {
+                    self.answer_to(device.clone(), n, path.to_string());
+                }
+                if let Some(n) = f["answer"].as_u64() {
+                    if let Some((_, to)) = self.asked.lock().unwrap().get(&n).filter(|(of, _)| *of == device) {
+                        let _ = to.send(f.clone());
+                    }
+                }
+            }
             if f["presence"]["device"] == device {
                 let mut p = f["presence"].clone();
                 // Its app is in front ("remote": it takes a remote's keys), or a player is open there.
@@ -784,13 +905,11 @@ impl LanPeer {
                 self.presence.lock().unwrap().insert(device.clone(), p);
             }
             if self.link.in_app() && f["to"] == me && f["command"]["type"].is_string() {
-                if let Some(receive) = RECEIVE.get() {
-                    // Keep the sender device id on the command so a phone receiving an
-                    // "openRemote" request knows which device to point its remote at.
-                    let mut command = f["command"].clone();
-                    command["from"] = f["from"].clone();
-                    receive(command);
-                }
+                // Keep the sender device id on the command so a phone receiving an
+                // "openRemote" request knows which device to point its remote at.
+                let mut command = f["command"].clone();
+                command["from"] = f["from"].clone();
+                receive(command);
             }
         }
         let mut writers = self.writers.lock().unwrap();
@@ -801,6 +920,17 @@ impl LanPeer {
             writers.remove(&device);
             self.rtt.lock().unwrap().remove(&device);
             self.presence.lock().unwrap().remove(&device);
+            self.offers.lock().unwrap().remove(&device);
+            // Whoever waits for an answer from it goes on without.
+            self.asked.lock().unwrap().retain(|_, (of, _)| *of != device);
+        }
+        let closed = !writers.contains_key(&device);
+        drop(writers);
+        if closed {
+            crate::logins::link_closed(&device);
+        }
+        if server {
+            crate::logins::server_changed();
         }
         let _ = stream.shutdown(std::net::Shutdown::Both);
         Some(())
@@ -812,6 +942,35 @@ impl LanPeer {
             .unwrap()
             .get(device)
             .is_some_and(|(o, _)| Arc::ptr_eq(o, out))
+    }
+}
+
+/// How much of an answer goes out at once.
+const PIECE: usize = 64 * 1024;
+
+/// `text` in pieces of at most `most` bytes, and whether each is the last. There is always one.
+fn pieces(mut text: &str, most: usize) -> Vec<(&str, bool)> {
+    let mut out = Vec::new();
+    while text.len() > most {
+        let at = (1..=most).rev().find(|i| text.is_char_boundary(*i)).unwrap_or(text.len());
+        out.push((&text[..at], false));
+        text = &text[at..];
+    }
+    out.push((text, true));
+    out
+}
+
+#[cfg(test)]
+mod pieces_tests {
+    #[test]
+    fn an_answer_comes_together_again() {
+        for text in ["", "a", "abcd", "abcde", "zażółć gęślą jaźń ⚽⚽", "0123456789abcdef"] {
+            let p = super::pieces(text, 4);
+            assert_eq!(p.iter().map(|(t, _)| *t).collect::<String>(), text);
+            assert!(p.iter().all(|(t, _)| t.len() <= 4));
+            assert_eq!(p.iter().filter(|(_, last)| *last).count(), 1);
+            assert!(p.last().unwrap().1);
+        }
     }
 }
 

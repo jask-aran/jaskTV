@@ -2,6 +2,10 @@ package app.jasktv.rune
 
 import android.Manifest
 import android.app.PictureInPictureParams
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.content.res.Configuration
@@ -15,6 +19,10 @@ import android.util.Log
 import android.util.Rational
 import android.media.AudioAttributes
 import android.media.SoundPool
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.os.BatteryManager
 import android.provider.Settings
 import android.view.Display
 import android.view.KeyEvent
@@ -34,6 +42,52 @@ private external fun nativeStopped()
 
 /** The lines of the display mode in use, for the "Match display" source setting (android.rs). */
 private external fun nativeDisplayLines(lines: Int)
+
+/** What this device is and whether it is on power and on mobile data (android.rs). */
+private external fun nativeDeviceState(tv: Boolean, power: Boolean, metered: Boolean)
+
+/**
+ * Tells the native side, at the start and whenever it changes, what decides if this device does background work for the
+ * account's other devices when there is no home server: never a phone on its battery or on mobile data.
+ */
+private object DeviceState {
+    private var started = false
+    private var tv = false
+    @Volatile private var power = false
+    @Volatile private var metered = true
+
+    fun start(context: Context, isTv: Boolean) {
+        if (started) return
+        started = true
+        tv = isTv
+        val app = context.applicationContext
+        runCatching {
+            // Sticky: registering without a receiver only reads the last one.
+            val now = app.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+            power = (now?.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) ?: 0) != 0
+            val changes = IntentFilter(Intent.ACTION_POWER_CONNECTED).apply { addAction(Intent.ACTION_POWER_DISCONNECTED) }
+            app.registerReceiver(object : BroadcastReceiver() {
+                override fun onReceive(context: Context, intent: Intent) {
+                    power = intent.action == Intent.ACTION_POWER_CONNECTED
+                    tell()
+                }
+            }, changes)
+        }
+        runCatching {
+            val network = app.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            network.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
+                override fun onCapabilitiesChanged(net: Network, can: NetworkCapabilities) {
+                    val now = !can.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+                    if (now != metered) { metered = now; tell() }
+                }
+                override fun onLost(net: Network) { metered = true; tell() }
+            })
+        }
+        tell()
+    }
+
+    private fun tell() { runCatching { nativeDeviceState(tv, power, metered) } }
+}
 
 /**
  * Rune's host activity with what the old app did around the player: a phone browses upright and turns on its side
@@ -164,6 +218,7 @@ class JaskActivity : RuneActivity() {
         super.onCreate(savedInstanceState)
         current = WeakReference(this)
         display()?.mode?.let { m -> runCatching { nativeDisplayLines(minOf(m.physicalWidth, m.physicalHeight)) } }
+        DeviceState.start(this, isTv())
         // RuneActivity set RuneView (or a splash wrapper) as the content view. Re-parent
         // RuneView into our own frame and add the Exo host at index 0 underneath it. RuneView's
         // surface lifecycle is built for detach/reattach across recreation, and focus is
