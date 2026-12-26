@@ -10,7 +10,20 @@ use std::time::{Duration, SystemTime};
 
 /// Team and league logos, from ESPN's image host.
 fn is_logo(path: &str) -> bool {
-    path.starts_with("i/teamlogos/") || path.starts_with("i/leaguelogos/")
+    path.starts_with("i/teamlogos/") || path.starts_with("i/leaguelogos/") || path.starts_with("i/espn/teamlogos/")
+}
+
+/// Other sites' pictures core has given out ("web/<hash>.jpg"), by that path: only these are fetched, never an address a
+/// client makes up.
+static WEB: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+
+/// The address a client asks core for `url` at.
+pub fn web(url: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let hash: String = Sha256::digest(url.as_bytes()).iter().take(12).map(|b| format!("{b:02x}")).collect();
+    let path = format!("web/{hash}.{}", if url.contains(".png") { "png" } else { "jpg" });
+    WEB.get_or_init(Default::default).lock().unwrap().entry(path.clone()).or_insert_with(|| url.to_string());
+    format!("/img/{path}")
 }
 
 /// How stale a cached file's mtime must be before a hit touches it again (see `load`).
@@ -130,7 +143,7 @@ impl Images {
     }
 
     fn load(&self, path: &str, priority: Priority) -> Option<(PathBuf, &'static str)> {
-        let ok = (path.starts_with("t/p/") || is_logo(path))
+        let ok = (path.starts_with("t/p/") || path.starts_with("web/") || is_logo(path))
             && path.len() < 200
             && !path.contains("..")
             && path
@@ -232,11 +245,18 @@ impl Images {
     }
 
     fn fetch(&self, path: &str, file: &std::path::Path) -> Option<()> {
+        if path.starts_with("web/") {
+            let url = WEB.get()?.lock().unwrap().get(path)?.clone();
+            return self.keep(path, file, self.http.get(&url).set("User-Agent", "jasktv-core").call().ok()?);
+        }
         let host = if is_logo(path) { "a.espncdn.com" } else { "image.tmdb.org" };
         let get = |path: &str| self.http.get(&format!("https://{host}/{path}")).call().ok();
         // Not every logo has a version for dark pages.
         let plain = || get(&path.replace("/500-dark/", "/500/")).filter(|_| path.contains("/500-dark/"));
-        let resp = get(path).or_else(plain)?;
+        self.keep(path, file, get(path).or_else(plain)?)
+    }
+
+    fn keep(&self, path: &str, file: &std::path::Path, resp: ureq::Response) -> Option<()> {
         let tmp = self.dir.join(format!("{}.part", path.replace('/', "_")));
         let mut out = std::fs::File::create(&tmp).ok()?;
         std::io::copy(

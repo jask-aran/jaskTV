@@ -8562,9 +8562,9 @@ pub fn start() {
                     s.play(Playing { media_key: key.to_string(), title: "Test".into(), start: ms, ..Default::default() }, vec![]);
                 }
             }
-            // live:<page> opens Live TV on one of its pages ("sport", "tv", "guide", "channels", "choose", "picker").
+            // live:<page> opens Live TV on one of its pages ("sport", "tv", "guide", "channels", "choose", "picker", "month:<ahead>:<day>").
             if let Some(page) = start.strip_prefix("live:") { s.dest = Dest::Live; s.live.start_on(page); }
-            let p: Vec<&str> = start.split(':').collect();
+            let p: Vec<&str> = if start.starts_with("live:") { Vec::new() } else { start.split(':').collect() };
             if let (Some(what), Some(kind), Some(Ok(tmdb))) = (p.first(), p.get(1), p.get(2).map(|t| t.parse::<i64>())) {
                 let show = *kind == "show";
                 let card = Card { key: format!("{kind}:{tmdb}"), tmdb: Some(tmdb), show, ..Default::default() };

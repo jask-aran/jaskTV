@@ -25,7 +25,7 @@ pub(super) fn mark(s: &State, logo: &Option<String>, name: &str, w: f32, h: f32,
         Some(img) => {
             let [iw, ih] = img.size().map_or([w, h], |[a, b]| [a.max(1) as f32, b.max(1) as f32]);
             let fit = (w / iw).min(h / ih);
-            el().size(iw * fit, ih * fit).pixels_fit(img.pixels(), SurfaceFit::Fit)
+            super::parts::logo(el().size(iw * fit, ih * fit), logo.as_deref().unwrap_or(""), &img)
         }
         None => label(name.to_string(), size, 700.0, c(INK)).wrap().max_lines(2).max_w(w),
     }

@@ -17,6 +17,8 @@ pub enum Shape {
     Meeting,
     /// Series and tournaments everywhere, some matches over days (cricket).
     Series,
+    /// One competition over days, with many matches or rounds inside it (tennis, golf).
+    Tournament,
 }
 
 /// A sport a profile can follow (the `followedSports` setting holds the keys).
@@ -36,43 +38,95 @@ const fn sport(key: &'static str, label: &'static str, espn: Option<&'static str
 }
 
 impl Sport {
-    /// `logo` is a path under [`LOGOS`].
+    /// The part of a picker it's in.
+    pub fn group(&self) -> &'static str {
+        match self.key {
+            "nba" | "nbl" | "wnba" | "ncaab" => "Basketball",
+            "f1" | "motogp" | "indycar" | "nascar" => "Motorsport",
+            "cricket" | "afl" | "nrl" | "rugby" => "Cricket, AFL and rugby",
+            "nfl" | "ncaaf" | "nhl" | "mlb" => "American football, hockey and baseball",
+            "ufc" | "pfl" | "boxing" | "wwe" => "Fighting",
+            "tennis" | "golf" | "darts" | "snooker" => "Tennis, golf and more",
+            _ => "Football",
+        }
+    }
+
+    /// A fight card: one event of many bouts.
+    pub fn is_card(&self) -> bool {
+        matches!(self.key, "ufc" | "pfl")
+    }
+
+    /// `logo` is a path under [`LOGOS`], or a whole address.
     const fn look(self, logo: &'static str, colour: &'static str) -> Sport {
         Sport { logo: if logo.is_empty() { None } else { Some(logo) }, colour, ..self }
     }
 
     /// Written "Away at Home", as American leagues are; elsewhere "Home v Away".
     pub fn away_first(&self) -> bool {
-        matches!(self.key, "nba" | "nfl" | "nhl" | "mlb" | "ncaab" | "ncaaf")
+        matches!(self.key, "nba" | "wnba" | "nfl" | "nhl" | "mlb" | "ncaab" | "ncaaf")
     }
 
     /// Whether a viewer can follow teams of it, and it has a table to show.
     pub fn has_teams(&self) -> bool {
-        self.espn.is_some() && self.shape == Shape::League && !matches!(self.key, "ufc" | "ncaab" | "ncaaf")
+        // Several competitions together have no one table; a cup's sides change every round.
+        self.espn.is_some_and(|p| !p.contains(','))
+            && self.shape == Shape::League
+            && !self.is_card()
+            && !matches!(self.key, "ncaab" | "ncaaf" | "facup")
     }
 }
 
 /// Where the logo paths above are; ESPN's teams' logos are there too.
 pub const LOGOS: &str = "https://a.espncdn.com/i/";
 
+/// ESPN's drawn icons, for sports without a league's logo.
+macro_rules! drawn {
+    ($name:literal) => { concat!("https://a.espncdn.com/redesign/assets/img/icons/", $name, ".png") };
+}
+/// Wikimedia Commons, in the public domain.
+const MOTOGP: &str = "https://thumb.wikimedia.org/wikipedia/commons/thumb/f/f9/MotoGP_logo_%282024%29.svg/500px-MotoGP_logo_%282024%29.svg.png";
+
 pub const SPORTS: &[Sport] = &[
     sport("nba", "NBA", Some("basketball/nba"), Shape::League).look("teamlogos/leagues/500-dark/nba.png", "1d428a"),
-    sport("cricket", "Cricket", None, Shape::Series).look("", "1e6b3a"),
-    sport("f1", "Formula 1", None, Shape::Meeting).look("teamlogos/leagues/500-dark/f1.png", "b0120a"),
-    sport("motogp", "MotoGP", None, Shape::Meeting).look("", "8e1218"),
-    sport("indycar", "IndyCar", Some("racing/irl"), Shape::Meeting).look("", "1b3f8b"),
-    sport("ufc", "UFC", Some("mma/ufc"), Shape::League).look("teamlogos/leagues/500-dark/ufc.png", "7a0a0a"),
-    sport("nfl", "NFL", Some("football/nfl"), Shape::League).look("teamlogos/leagues/500-dark/nfl.png", "013369"),
-    sport("epl", "Premier League", Some("soccer/eng.1"), Shape::League).look("leaguelogos/soccer/500-dark/23.png", "3d195b"),
-    sport("ucl", "Champions League", Some("soccer/uefa.champions"), Shape::League).look("leaguelogos/soccer/500-dark/2.png", "0a1a5c"),
-    sport("aleague", "A-League Men", Some("soccer/aus.1"), Shape::League).look("leaguelogos/soccer/500-dark/1308.png", "2e3a46"),
+    sport("nbl", "NBL", Some("basketball/nbl"), Shape::League).look("teamlogos/leagues/500-dark/nbl.png", "7a3410"),
+    sport("wnba", "WNBA", Some("basketball/wnba"), Shape::League).look("teamlogos/leagues/500-dark/wnba.png", "7a2c08"),
+    sport("ncaab", "College basketball", Some("basketball/mens-college-basketball"), Shape::League).look(drawn!("NCAASports_MensBasketball"), "0a2f5c"),
+    sport("cricket", "Cricket", None, Shape::Series).look(drawn!("ESPN-icon-cricket"), "1e6b3a"),
     sport("afl", "AFL", Some("australian-football/afl"), Shape::League).look("teamlogos/leagues/500-dark/afl.png", "0b2a4a"),
     sport("nrl", "NRL", Some("rugby-league/3"), Shape::League).look("teamlogos/leagues/500-dark/nrl.png", "0b5e2b"),
+    // The English Premiership, Super Rugby, the URC, the Champions Cup and the Six Nations.
+    sport("rugby", "Rugby union", Some("rugby/267979,rugby/242041,rugby/270557,rugby/271937,rugby/180659"), Shape::League).look(drawn!("ESPN-icon-rugby"), "234a3a"),
+    sport("f1", "Formula 1", None, Shape::Meeting).look("teamlogos/leagues/500-dark/f1.png", "b0120a"),
+    sport("motogp", "MotoGP", None, Shape::Meeting).look(MOTOGP, "8e1218"),
+    sport("indycar", "IndyCar", Some("racing/irl"), Shape::Meeting).look("espn/teamlogos/500/indycar_series.png", "1b3f8b"),
+    sport("nascar", "NASCAR", Some("racing/nascar-premier"), Shape::Meeting).look(drawn!("ESPN-icon-NASCAR"), "13306b"),
+    sport("epl", "Premier League", Some("soccer/eng.1"), Shape::League).look("leaguelogos/soccer/500-dark/23.png", "3d195b"),
+    sport("ucl", "Champions League", Some("soccer/uefa.champions"), Shape::League).look("leaguelogos/soccer/500-dark/2.png", "0a1a5c"),
+    sport("europa", "Europa League", Some("soccer/uefa.europa"), Shape::League).look("leaguelogos/soccer/500-dark/2310.png", "7a3a05"),
+    sport("efl", "EFL Championship", Some("soccer/eng.2"), Shape::League).look("leaguelogos/soccer/500-dark/24.png", "1a2f6b"),
+    sport("facup", "FA Cup", Some("soccer/eng.fa"), Shape::League).look("leaguelogos/soccer/500-dark/40.png", "7a0f16"),
+    sport("laliga", "La Liga", Some("soccer/esp.1"), Shape::League).look("leaguelogos/soccer/500-dark/15.png", "7a1d1a"),
+    sport("bundesliga", "Bundesliga", Some("soccer/ger.1"), Shape::League).look("leaguelogos/soccer/500-dark/10.png", "8a0610"),
+    sport("seriea", "Serie A", Some("soccer/ita.1"), Shape::League).look("leaguelogos/soccer/500-dark/12.png", "0a3f8a"),
+    sport("ligue1", "Ligue 1", Some("soccer/fra.1"), Shape::League).look("leaguelogos/soccer/500-dark/9.png", "17324a"),
+    sport("spfl", "Scottish Premiership", Some("soccer/sco.1"), Shape::League).look("leaguelogos/soccer/500-dark/45.png", "1c2f55"),
+    sport("aleague", "A-League Men", Some("soccer/aus.1"), Shape::League).look("leaguelogos/soccer/500-dark/1308.png", "2e3a46"),
+    sport("mls", "MLS", Some("soccer/usa.1"), Shape::League).look("leaguelogos/soccer/500-dark/19.png", "12305c"),
+    sport("saudi", "Saudi Pro League", Some("soccer/ksa.1"), Shape::League).look("leaguelogos/soccer/500-dark/2488.png", "0e4a3a"),
+    sport("wsl", "Women's Super League", Some("soccer/eng.w.1"), Shape::League).look("leaguelogos/soccer/500-dark/2314.png", "4a1550"),
+    sport("nfl", "NFL", Some("football/nfl"), Shape::League).look("teamlogos/leagues/500-dark/nfl.png", "013369"),
+    sport("ncaaf", "College football", Some("football/college-football"), Shape::League).look(drawn!("NCAASports_Football"), "0a2f5c"),
     sport("nhl", "NHL", Some("hockey/nhl"), Shape::League).look("teamlogos/leagues/500-dark/nhl.png", "2b2b2b"),
     sport("mlb", "MLB", Some("baseball/mlb"), Shape::League).look("teamlogos/leagues/500-dark/mlb.png", "041e42"),
-    sport("nascar", "NASCAR", Some("racing/nascar-premier"), Shape::Meeting).look("", "13306b"),
-    sport("ncaab", "College basketball", Some("basketball/mens-college-basketball"), Shape::League),
-    sport("ncaaf", "College football", Some("football/college-football"), Shape::League),
+    sport("tennis", "Tennis", Some("tennis/atp,tennis/wta"), Shape::Tournament).look(drawn!("ESPN-icon-tennis"), "3f5c12"),
+    sport("golf", "Golf", Some("golf/pga,golf/eur,golf/lpga,golf/liv"), Shape::Tournament).look(drawn!("ESPN-icon-golf"), "1d5c34"),
+    sport("ufc", "UFC", Some("mma/ufc"), Shape::League).look("teamlogos/leagues/500-dark/ufc.png", "7a0a0a"),
+    sport("pfl", "PFL", Some("mma/pfl"), Shape::League).look("teamlogos/leagues/500/pfl.png", "1a2550"),
+    // Without a schedule: only what the provider names a slot for, on its day.
+    sport("boxing", "Boxing", None, Shape::Series).look(drawn!("ESPN-icon-boxing"), "7a1f1f"),
+    sport("wwe", "WWE", None, Shape::Series).look("teamlogos/leagues/500-dark/wwe.png", "3a0a0a"),
+    sport("darts", "Darts", None, Shape::Series).look(drawn!("ESPN-icon-darts"), "6b1a1a"),
+    sport("snooker", "Snooker", None, Shape::Series).look(drawn!("ESPN-icon-snooker"), "14502c"),
 ];
 
 pub fn sport_by_key(key: &str) -> Option<&'static Sport> {
@@ -136,6 +190,13 @@ pub struct SportEvent {
     pub close: bool,
     /// The game's best performers: what in, then each side's ("Points", "A Player, 31", "B Player, 34").
     pub leaders: Vec<[String; 3]>,
+    /// On for the whole of its days: the schedule gives no times.
+    pub all_day: bool,
+    /// Where it's played, and a picture of it once core has one ([`super::schedule`] knows where some are).
+    pub venue: Option<String>,
+    pub photo: Option<String>,
+    #[serde(skip)]
+    pub photos: Vec<String>,
     /// A match few follow (cricket's feed has them all): only listed when there is a way to watch it.
     pub minor: bool,
 }
@@ -146,13 +207,16 @@ const PLAY_WINDOW: i64 = 5 * HOUR;
 impl SportEvent {
     /// Marks an event over once its time has passed. One flagged live is still on, however late it runs.
     pub fn settle(&mut self, now: i64) {
+        if self.all_day {
+            return;
+        }
         let end = self.end.unwrap_or(i64::MAX).min(self.start + PLAY_WINDOW);
         self.finished |= !self.live && now >= end;
     }
 
     /// On air (call [`Self::settle`] first): from ten minutes before the start.
     pub fn on(&self, now: i64) -> bool {
-        !self.finished && (self.live || now >= self.start - 10 * MINUTE)
+        !self.finished && (self.live || (!self.all_day && now >= self.start - 10 * MINUTE))
     }
 
     pub fn shape(&self) -> Shape {

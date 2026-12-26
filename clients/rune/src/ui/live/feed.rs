@@ -18,7 +18,7 @@ pub(crate) enum Evidence { #[default] Slot, Guide, Broadcaster, Dedicated }
 
 /// One way to watch a game. `regions` and `quality` are its streams'.
 #[derive(Clone, Default)]
-pub(crate) struct Way { pub title: String, pub from: Evidence, pub regions: Vec<String>, pub replay: bool, pub quality: i64, pub count: usize, pub keys: Vec<String>, pub stations: Vec<(String, String)> }
+pub(crate) struct Way { pub title: String, pub logo: Option<String>, pub from: Evidence, pub regions: Vec<String>, pub replay: bool, pub quality: i64, pub count: usize, pub keys: Vec<String>, pub stations: Vec<(String, String)> }
 
 /// A game, a race session, or one that only a stream is named for.
 #[derive(Clone, Default)]
@@ -27,12 +27,18 @@ pub(crate) struct Event {
     /// Nothing says when it's on: `start` only puts it at the end of today's.
     pub untimed: bool,
     pub detail: Option<String>, pub detail_long: Option<String>, pub close: bool, pub meeting: Option<String>, pub session: Option<String>,
-    pub first_day: Option<i64>, pub days: i64, pub leaders: Vec<[String; 3]>, pub sides: Vec<Club>, pub ways: Vec<Way>,
+    pub first_day: Option<i64>, pub days: i64,
+    /// On for the whole of its days: a tournament, which has no times.
+    pub all_day: bool,
+    /// Networks showing it that the account has nothing for.
+    pub elsewhere: Vec<String>,
+    /// Where it's played.
+    pub photo: Option<String>, pub leaders: Vec<[String; 3]>, pub sides: Vec<Club>, pub ways: Vec<Way>,
 }
 
 #[derive(Clone, Default, Deserialize)]
 #[serde(default)]
-pub(crate) struct SportInfo { pub key: String, pub label: String, pub logo: Option<String>, pub colour: String, pub teams: bool, pub meeting: bool, pub away_first: bool }
+pub(crate) struct SportInfo { pub key: String, pub label: String, pub logo: Option<String>, pub colour: String, pub group: String, pub teams: bool, pub meeting: bool, pub away_first: bool }
 
 #[derive(Clone, Default, Deserialize)]
 #[serde(default)]
@@ -60,13 +66,13 @@ struct SideFeed { name: String, driver: bool, copy: String }
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
-struct Listing { id: String, title: String, sport: Option<String>, start: Option<i64>, on: bool, finished: bool, event: Option<Fixture>, ways: Vec<ListedWay> }
+struct Listing { id: String, title: String, sport: Option<String>, start: Option<i64>, on: bool, finished: bool, event: Option<Fixture>, ways: Vec<ListedWay>, elsewhere: Vec<String> }
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct Fixture {
     league: String, sides: Vec<Team>, stage: Option<String>, close: bool, meeting: Option<String>, session: Option<String>, first_day: Option<i64>, days: i64,
-    leaders: Vec<[String; 3]>,
+    leaders: Vec<[String; 3]>, all_day: bool, photo: Option<String>,
 }
 
 /// A side as core writes it, in a game, a list of teams or a table.
@@ -76,7 +82,7 @@ pub(crate) struct Team { id: Option<String>, names: Vec<String>, short: Option<S
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
-struct ListedWay { title: String, regions: Vec<String>, quality: i64, evidence: Evidence, when: String, copies: Vec<String>, stations: Vec<(String, String)> }
+struct ListedWay { title: String, logo: Option<String>, regions: Vec<String>, quality: i64, evidence: Evidence, when: String, copies: Vec<String>, stations: Vec<(String, String)> }
 
 /// A logo through core's image cache, so a browser asks nothing of another site; drawn for a dark page where there's one.
 fn logo_path(url: Option<String>) -> Option<String> {
@@ -98,10 +104,10 @@ fn series(league: &str) -> String {
 
 impl Listing {
     fn event(self, sport: &SportInfo, now: i64) -> Event {
-        let ways = self.ways.into_iter().map(|w| Way { title: w.title, from: w.evidence, regions: w.regions, replay: w.when == "replay", quality: w.quality, count: w.copies.len(), keys: w.copies, stations: w.stations }).collect();
+        let ways = self.ways.into_iter().map(|w| Way { title: w.title, logo: w.logo, from: w.evidence, regions: w.regions, replay: w.when == "replay", quality: w.quality, count: w.copies.len(), keys: w.copies, stations: w.stations }).collect();
         let untimed = self.start.is_none();
         let start = self.start.unwrap_or_else(|| now + (1439 - local(now)) * MIN);
-        let base = Event { id: self.id, sport: sport.key.clone(), start, untimed, live: self.on, done: self.finished, ways, days: 1, ..Default::default() };
+        let base = Event { id: self.id, sport: sport.key.clone(), start, untimed, live: self.on, done: self.finished, ways, elsewhere: self.elsewhere, days: 1, ..Default::default() };
         let Some(f) = self.event else { return Event { title: self.title, league: sport.label.clone(), ..base } };
         let sides: Vec<Club> = f.sides.into_iter().map(Team::club).collect();
         let title = match sides.as_slice() {
@@ -112,9 +118,29 @@ impl Listing {
         // "4th, 2:41" has room to be "4th quarter, 2:41" where it stands alone.
         let long = f.stage.as_deref().and_then(|d| d.split_once(", ")).filter(|(n, clock)| ["1st", "2nd", "3rd", "4th"].contains(n) && clock.contains(':') && matches!(sport.key.as_str(), "nba" | "nfl" | "ncaaf" | "afl"));
         let detail_long = long.map(|(n, clock)| format!("{n} quarter, {clock}")).or_else(|| f.stage.clone());
-        Event { title, league: series(&f.league), sides, session, close: f.close && self.on, detail: f.stage, detail_long, meeting: f.meeting, first_day: f.first_day, days: f.days.max(1), leaders: f.leaders, ..base }
+        Event { title, league: series(&f.league), sides, session, close: f.close && self.on, detail: f.stage, detail_long, meeting: f.meeting, first_day: f.first_day, days: f.days.max(1), leaders: f.leaders, all_day: f.all_day, photo: f.photo, ..base }
     }
 }
+
+/// A month's events (`/api/live/month`), read with the sports the main answer has.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct MonthFeed { listings: Vec<Listing>, pub partial: bool }
+
+impl MonthFeed {
+    pub(crate) fn events(self, sports: &[SportInfo], now: i64) -> Vec<Event> {
+        self.listings.into_iter().filter_map(|l| { let sport = sports.iter().find(|s| Some(&s.key) == l.sport.as_ref())?; Some(l.event(sport, now)) }).collect()
+    }
+}
+
+/// The day number of the first of the month `ahead` months after `today`'s.
+pub(super) fn month_first(today: i64, ahead: i64) -> i64 {
+    let mut first = today - civil(today).2 + 1;
+    for _ in 0..ahead { first += 32; first -= civil(first).2 - 1; }
+    first
+}
+/// "January 2027", and "2027-01" as core takes it.
+pub(super) fn month_name(first: i64) -> (String, String) { let (y, m, _) = civil(first); (format!("{} {y}", MONTHS[m - 1]), format!("{y}-{m:02}")) }
 
 impl OnTv {
     pub(crate) fn feed(self, now: i64) -> SportFeed {
@@ -329,7 +355,9 @@ impl Guide {
     }
 
     /// The event with this id, as last heard.
-    pub(super) fn event(&self, id: &str) -> Option<&Event> { self.sport.events.iter().find(|e| e.id == id) }
+    pub(super) fn event(&self, id: &str) -> Option<&Event> {
+        self.sport.events.iter().chain(self.months.values().filter_map(|m| m.1.as_ref()).flatten()).find(|e| e.id == id)
+    }
     pub(super) fn sport_info(&self, key: &str) -> Option<&SportInfo> { self.sport.sports.iter().find(|s| s.key == key) }
     /// A followed team plays in it.
     pub(super) fn mine(&self, e: &Event) -> bool { e.sides.iter().any(|s| self.sport.teams.contains(&s.id)) }

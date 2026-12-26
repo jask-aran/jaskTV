@@ -8,6 +8,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 /// One schedule to download, the name its copy is kept under and how long that stays good.
+#[derive(Clone)]
 pub struct Feed {
     pub name: String,
     pub url: String,
@@ -39,12 +40,51 @@ pub fn feeds(sport: &Sport, now: i64) -> Vec<Feed> {
                 .collect()
         }
         // Undated, a racing scoreboard is the current or next meeting with all its sessions, and UFC's the next card.
-        (key, Some(path)) if sport.shape == Shape::Meeting || key == "ufc" => vec![feed(key.into(), espn(path), 20)],
+        (key, Some(path)) if sport.shape == Shape::Meeting || sport.is_card() => vec![feed(key.into(), espn(path), 20)],
+        // A tournament's is the current or next one, whole.
+        (key, Some(paths)) if sport.shape == Shape::Tournament => {
+            paths.split(',').map(|p| feed(format!("{key}-{}", p.rsplit('/').next().unwrap_or(p)), espn(p), 20)).collect()
+        }
+        (key, Some(paths)) if paths.contains(',') => paths
+            .split(',')
+            .flat_map(|p| (0..=DAYS).map(move |d| (p, d)))
+            .map(|(p, d)| {
+                let day = compact(today + d);
+                feed(format!("{key}-{}-{day}", p.rsplit('/').next().unwrap_or(p)), format!("{}?dates={day}", espn(p)), if d == 0 { 20 } else { 360 })
+            })
+            .collect(),
         // ESPN refuses date ranges: one request a day.
         (key, Some(path)) => (-1..=DAYS)
             .map(|d| {
                 let day = compact(today + d);
                 feed(format!("{key}-{day}"), format!("{}?dates={day}", espn(path)), if d <= 0 { 20 } else { 360 })
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Where a whole month is (`first`: the day number of its first). Leagues' days are American, so the last day before it
+/// is read too: that evening's games are on the first in Europe and Australia.
+pub fn month_feeds(sport: &Sport, first: i64) -> Vec<Feed> {
+    let (y, m, _) = date(first);
+    let month = format!("{y}{m:02}");
+    let before = compact(first - 1);
+    let feed = |name: String, url: String| Feed { name, url, fresh_minutes: 360 };
+    match (sport.key, sport.espn) {
+        ("f1" | "motogp", _) => feeds(sport, first * DAY),
+        ("cricket", _) => {
+            let url = "https://site.web.api.espn.com/apis/v2/scoreboard/header?sport=cricket&dates=";
+            vec![feed(format!("cricket-m{month}"), format!("{url}{month}")), feed(format!("cricket-{before}"), format!("{url}{before}"))]
+        }
+        (key, Some(paths)) => paths
+            .split(',')
+            .flat_map(|p| {
+                let name = if paths.contains(',') { format!("{key}-{}", p.rsplit('/').next().unwrap_or(p)) } else { key.to_string() };
+                let url = format!("https://site.api.espn.com/apis/site/v2/sports/{p}/scoreboard?limit=1000&dates=");
+                let whole = feed(format!("{name}-m{month}"), format!("{url}{month}"));
+                let eve = (sport.shape == Shape::League && !sport.is_card()).then(|| feed(format!("{name}-{before}"), format!("{url}{before}")));
+                std::iter::once(whole).chain(eve)
             })
             .collect(),
         _ => Vec::new(),
@@ -68,6 +108,7 @@ pub fn parse(sport: &Sport, text: &[u8], now: i64) -> Option<Vec<SportEvent>> {
         ("motogp", _) => motogp(&v),
         ("cricket", _) => cricket(sport, &v, now),
         (_, Shape::Meeting) => racing(sport, &v),
+        (_, Shape::Tournament) => tournaments(sport, &v, now),
         _ => scoreboard(sport, &v),
     })
 }
@@ -95,7 +136,7 @@ pub fn teams_feed(sport: &Sport) -> Option<Feed> {
 }
 
 pub fn table_feed(sport: &Sport) -> Option<Feed> {
-    let path = sport.espn.filter(|_| sport.shape == Shape::League)?;
+    let path = sport.espn.filter(|p| sport.shape == Shape::League && !p.contains(','))?;
     let url = format!("https://site.api.espn.com/apis/v2/sports/{path}/standings");
     Some(Feed { name: format!("table-{}", sport.key), url, fresh_minutes: 20 })
 }
@@ -186,7 +227,9 @@ fn side(sport: &Sport, v: &Value) -> Side {
     let period = |l: &Value| owned(&l["displayValue"]).or_else(|| l["value"].as_f64().map(|n| format!("{n:.0}")));
     Side {
         names: variants(["displayName", "shortDisplayName", "name"].iter().filter_map(|k| text(&team[*k]))),
-        logo: owned(&team["logo"]).or_else(|| owned(&team["logos"][0]["href"])),
+        logo: owned(&team["logo"]).or_else(|| owned(&team["logos"][0]["href"]))
+            // A fighter goes by their country's flag.
+            .or_else(|| owned(&team["flag"]["href"])),
         colour: colour(&team["color"]),
         short: owned(&team["shortDisplayName"]),
         place: owned(&team["location"]),
@@ -299,6 +342,7 @@ fn formula1(v: &Value, now: i64) -> Vec<SportEvent> {
                 meeting: Some(format!("f1:{}:{}", id(&race["season"]), id(&race["round"]))),
                 session: Some(session.to_string()),
                 days: 1,
+                venue: owned(&race["Circuit"]["circuitName"]),
                 ..Default::default()
             });
         }
@@ -344,6 +388,8 @@ fn motogp(v: &Value) -> Vec<SportEvent> {
                 meeting: Some(format!("motogp:{}", id(&gp["id"]))),
                 session: Some(session.into()),
                 days: 1,
+                venue: owned(&gp["circuit"]["name"]),
+                photos: list(&gp["assets"]).iter().filter(|a| a["type"] == "BACKGROUND").filter_map(|a| owned(&a["path"])).collect(),
                 ..Default::default()
             });
         }
@@ -388,9 +434,60 @@ fn racing(sport: &Sport, v: &Value) -> Vec<SportEvent> {
                 meeting: Some(format!("{}:{}", sport.key, id(&event["id"]))),
                 session: Some(session.into()),
                 days: 1,
+                venue: owned(&event["circuit"]["fullName"]).or_else(|| owned(&c["venue"]["fullName"])),
                 ..Default::default()
             });
         }
+    }
+    out
+}
+
+/// Where ESPN has a picture of an arena, if it has: for these leagues it mostly does.
+fn arenas(sport: &Sport, venue: &Value) -> Vec<String> {
+    let league = match sport.key {
+        k @ ("nba" | "wnba" | "nfl" | "nhl" | "mlb" | "afl") => k,
+        "ncaaf" => "college-football",
+        _ => return Vec::new(),
+    };
+    let id = id(venue);
+    if id.is_empty() {
+        return Vec::new();
+    }
+    ["day", "day/interior"].iter().map(|w| format!("https://a.espncdn.com/i/venues/{league}/{w}/{id}.jpg")).collect()
+}
+
+/// ESPN's tennis and golf: a competition over days, with no times for any of them.
+fn tournaments(sport: &Sport, v: &Value, now: i64) -> Vec<SportEvent> {
+    let league = &v["leagues"][0];
+    let mut out = Vec::new();
+    for event in list(&v["events"]) {
+        let (Some(name), Some(first)) = (text(&event["name"]), text(&event["date"]).and_then(utc)) else { continue };
+        let last = text(&event["endDate"]).and_then(utc).unwrap_or(first).max(first);
+        // Tennis's end is the last minute of its last day, golf's the last day's start.
+        let days = (last - first) / DAY + 1;
+        let state = event["status"]["type"]["state"].as_str();
+        let inside = list(&event["groupings"]).iter().flat_map(|g| list(&g["competitions"])).chain(list(&event["competitions"]));
+        let playing = inside.into_iter().any(|c| c["status"]["type"]["name"] == "STATUS_IN_PROGRESS");
+        let today = ((now - first).max(0) / DAY).min(days - 1);
+        let key = format!("{}:{}", sport.key, id(&event["id"]));
+        out.push(SportEvent {
+            id: format!("espn:{key}"),
+            sport: sport.key.into(),
+            league: text(&league["name"]).unwrap_or(sport.label).into(),
+            title: name.split(" presented by ").next().unwrap_or(name).into(),
+            start: first + today * DAY,
+            end: Some(first + (today + 1) * DAY),
+            live: state == Some("in") && playing,
+            finished: state == Some("post"),
+            word_groups: vec![vec![name.into(), name.split(" presented by ").next().unwrap_or(name).into()]],
+            meeting: Some(key),
+            session: (days > 1 && state == Some("in")).then(|| format!("Day {}", today + 1)),
+            first_day: Some(first),
+            days: days as u32,
+            all_day: true,
+            venue: owned(&event["venue"]["displayName"]),
+            ..Default::default()
+        });
     }
     out
 }
@@ -400,7 +497,7 @@ fn scoreboard(sport: &Sport, v: &Value) -> Vec<SportEvent> {
     let event_of = |event: &Value| {
         let bouts = list(&event["competitions"]);
         // A fight card's last bout is its main event; the card is on from its first.
-        let card = sport.key == "ufc";
+        let card = sport.is_card();
         let c = if card { bouts.last()? } else { bouts.first()? };
         let start = text(&event["date"]).and_then(utc)?;
         // In the order the game is written.
@@ -457,6 +554,8 @@ fn scoreboard(sport: &Sport, v: &Value) -> Vec<SportEvent> {
             },
             sides,
             days: 1,
+            venue: owned(&c["venue"]["fullName"]),
+            photos: arenas(sport, &c["venue"]["id"]),
             ..Default::default()
         })
     };
@@ -556,6 +655,7 @@ fn cricket(sport: &Sport, v: &Value, now: i64) -> Vec<SportEvent> {
                 session: (!part.is_empty()).then(|| part.join(" · ")),
                 first_day: (days > 1).then_some(first),
                 days: days as u32,
+                venue: owned(&event["location"]),
                 ..Default::default()
             });
         }
@@ -609,6 +709,19 @@ mod tests {
     }
 
     #[test]
+    fn a_tournament_is_one_event_over_its_days() {
+        let v = |state: &str, bout: &str| json!({"leagues": [{"name": "ATP"}], "events": [{"id": "7", "name": "Example Open presented by Acme",
+            "date": "2026-11-16T05:00Z", "endDate": "2026-11-23T04:59Z", "status": {"type": {"state": state}}, "venue": {"displayName": "Centre Court, Example"},
+            "groupings": [{"competitions": [{"status": {"type": {"name": bout}}}]}]}]});
+        let e = read("tennis", v("in", "STATUS_IN_PROGRESS"), "2026-11-18T10:00Z").remove(0);
+        assert_eq!((e.title.as_str(), e.days, e.session.as_deref()), ("Example Open", 7, Some("Day 3")));
+        assert!(e.live && e.all_day && e.on(utc("2026-11-18T10:00Z").unwrap()));
+        let mut night = read("tennis", v("in", "STATUS_FINAL"), "2026-11-18T23:00Z").remove(0);
+        night.settle(utc("2026-11-18T23:00Z").unwrap());
+        assert!(!night.live && !night.finished && !night.on(utc("2026-11-18T23:00Z").unwrap()));
+    }
+
+    #[test]
     fn a_game_has_its_sides_networks_and_state() {
         let v = json!({"leagues": [{"name": "Example League"}], "events": [{"id": "1", "date": "2026-11-18T01:00Z",
             "name": "Alpha Owls at Beta Foxes", "competitions": [{
@@ -625,6 +738,28 @@ mod tests {
         assert!(parse(sport_by_key("nba").unwrap(), b"<html>", 0).is_none());
     }
 
+    /// `JASKTV_FEEDS=<folder> cargo test real_schedules -- --ignored --nocapture`: lists the addresses each sport asks
+    /// for in `urls.txt`, and reads whichever of their answers are there as `<name>.json`.
+    #[test]
+    #[ignore = "needs downloaded schedules"]
+    fn real_schedules() {
+        let dir = std::path::PathBuf::from(std::env::var("JASKTV_FEEDS").expect("JASKTV_FEEDS"));
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
+        let mut urls = String::new();
+        for sport in super::super::events::SPORTS {
+            let mut events = Vec::new();
+            for f in feeds(sport, now) {
+                urls += &format!("{}\t{}\n", f.name, f.url);
+                let Ok(text) = std::fs::read(dir.join(format!("{}.json", f.name))) else { continue };
+                events.extend(parse(sport, &text, now).expect(&f.name));
+            }
+            let badges = events.iter().flat_map(|e| &e.sides).filter(|s| s.logo.is_none()).count();
+            let venues = events.iter().filter(|e| e.venue.is_some()).count();
+            println!("{:12} {:3} events, {venues:3} with a venue, {badges:3} sides without a badge, e.g. {:?}", sport.key, events.len(), events.iter().find(|e| !e.finished).or(events.first()).map(|e| (&e.title, &e.league, &e.venue, e.days)));
+        }
+        std::fs::write(dir.join("urls.txt"), urls).unwrap();
+    }
+
     #[test]
     fn feeds_for_the_days_around_now() {
         let names = |key: &str| -> Vec<String> {
@@ -634,5 +769,12 @@ mod tests {
         assert_eq!((nba.len(), nba[0].as_str(), nba[2].as_str()), (9, "nba-20261230", "nba-20270101"));
         assert_eq!(names("f1"), ["f1-2026", "f1-2027"]);
         assert_eq!(names("indycar"), ["indycar"]);
+        assert_eq!(names("tennis"), ["tennis-atp", "tennis-wta"]);
+        assert_eq!((names("rugby").len(), names("rugby")[1].as_str()), (40, "rugby-267979-20270101"));
+        assert!(names("boxing").is_empty());
+        let month = |key| month_feeds(sport_by_key(key).unwrap(), utc("2027-01-01T00:00Z").unwrap() / DAY).into_iter().map(|f| f.name).collect::<Vec<_>>();
+        assert_eq!(month("nba"), ["nba-m202701", "nba-20261231"]);
+        assert_eq!(month("tennis"), ["tennis-atp-m202701", "tennis-wta-m202701"]);
+        assert_eq!(month("f1"), ["f1-2027"]);
     }
 }

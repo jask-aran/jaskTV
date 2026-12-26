@@ -7,6 +7,7 @@ use std::collections::HashMap;
 
 mod browse;
 mod feed;
+mod month;
 mod parts;
 mod sport;
 mod whatson;
@@ -122,6 +123,10 @@ struct Draft { sports: Vec<String>, teams: Vec<String>, regions: Vec<String> }
 /// A list over the page: a channel's copies, a network's local stations. Label, note, stream keys.
 struct Sheet { title: String, rows: Vec<(String, String, Vec<String>)> }
 
+/// How much of the calendar the Sport tab shows.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Span { #[default] Week, Day, Month }
+
 /// A game or programme that has just started and was asked about.
 struct Banner { title: String, keys: Vec<String>, until: f64 }
 
@@ -139,7 +144,11 @@ pub(crate) struct Guide {
     /// The Sport tab: one sport or all, the day shown (none: today), the week grid or a day's list, the game chosen.
     only: Option<String>,
     day: Option<i64>,
-    day_mode: bool,
+    span: Span,
+    /// The Month view: how many months ahead it is, the day opened in it, and each month read (when, by its first day).
+    month: i64,
+    month_day: Option<i64>,
+    months: HashMap<i64, (f64, Option<Vec<Event>>)>,
     /// When a phone's day strip was last pressed: the page then moves by itself, and which day it passes isn't news.
     day_pressed: f64,
     chosen: Option<String>,
@@ -1069,6 +1078,12 @@ impl Guide {
     pub(crate) fn start_on(&mut self, page: &str) {
         // "game:<id>": the week with that game open.
         self.chosen = page.strip_prefix("game:").map(str::to_string);
+        // "month:<months ahead>:<day of it>": the Month view, with that day open.
+        if let Some(rest) = page.strip_prefix("month") {
+            let mut n = rest.split(':').skip(1).filter_map(|x| x.parse::<i64>().ok());
+            (self.span, self.month) = (Span::Month, n.next().unwrap_or(0));
+            self.month_day = n.next().map(|d| month_first(day_of(now()), self.month) + d - 1);
+        }
         self.view = match page { "tv" => View::Tv, "guide" => View::Guide, "channels" => View::Channels, "choose" => View::Choose, "picker" => View::Picker, _ => View::Sport };
         self.under = if matches!(self.view, View::Channels | View::Picker) { View::Tv } else { View::Sport };
     }
@@ -1132,6 +1147,7 @@ impl State {
         let clock = self.clock;
         let g = &mut self.live;
         if matches!(g.tab(), View::Sport) && !g.sport_pending && clock >= g.sport_at { self.load_sport(); }
+        if matches!(self.live.tab(), View::Sport) && self.live.span == Span::Month && self.live.sport.loaded { self.load_month(month_first(day_of(self.live.now), self.live.month)); }
         let g = &mut self.live;
         if matches!(g.tab(), View::Tv) && !g.tv_pending && clock >= g.tv_at {
             g.tv_pending = true;
@@ -1380,6 +1396,45 @@ mod tests {
         assert!(press(&mut rt, "g3"));
         let panel = at(&rt, "week-panel").unwrap();
         assert!(panel[1] > 0.0 && panel[1] + panel[3] <= 561.0, "in view: {panel:?}");
+    }
+
+    /// A black logo is redrawn in white, one with white inside gets a pale plate, and the rest stay as they are.
+    #[test]
+    fn dark_logos_show_on_dark_pages() {
+        let of = |parts: &[([u8; 4], usize)]| dark_logo(&parts.iter().flat_map(|(p, n)| p.repeat(*n)).collect::<Vec<u8>>());
+        let (black, white, red, clear) = ([0, 0, 0, 255], [255, 255, 255, 255], [220, 20, 30, 255], [0, 0, 0, 0]);
+        assert_eq!(of(&[(black, 500), (clear, 500)]), Some(true));
+        assert_eq!(of(&[(black, 300), (red, 200), (clear, 500)]), Some(true));
+        assert_eq!(of(&[(black, 400), (white, 100), (clear, 500)]), Some(false));
+        assert_eq!(of(&[(red, 500), (clear, 500)]), None);
+        assert_eq!(of(&[(black, 900), (white, 100)]), None, "it has its own background");
+    }
+
+    /// The month lays out all its days, a day pressed opens under its week, and a game of a later month has its page.
+    #[test]
+    fn a_month_opens_its_days() {
+        for size in [(1440.0, 1000.0), (412.0, 892.0)] {
+            let mut rt = runtime(View::Sport, size, |g| {
+                g.sport = SportFeed { loaded: true, followed: vec!["nba".into()], sports: vec![SportInfo { key: "nba".into(), label: "NBA".into(), ..Default::default() }], ..Default::default() };
+                g.sport_at = f64::MAX;
+                g.span = Span::Month;
+                g.month = 1;
+                let first = month_first(day_of(g.now), 1);
+                let game = |n: i64| Event { id: format!("m{n}"), sport: "nba".into(), title: format!("Game {n}"), start: g.now + (first + n - day_of(g.now)) * DAY, days: 1, ..Default::default() };
+                g.months.insert(first, (f64::MAX, Some((0..28).map(game).collect())));
+            });
+            let first = month_first(day_of(rt.state.live.now), 1);
+            let r = rt.presented(&format!("month-{}", first + 8)).expect("a day").0;
+            assert!(rt.presented("game-m8").is_none());
+            rt.pointer_move(r[0] + 12.0, r[1] + 12.0);
+            rt.pointer_down(r[0] + 12.0, r[1] + 12.0);
+            rt.pointer_up(r[0] + 12.0, r[1] + 12.0);
+            for _ in 0..60 { rt.frame(1.0 / 60.0); }
+            let tile = rt.presented("game-m8").expect("its game").0;
+            assert!(tile[1] > r[1] + r[3] - 1.0 && rt.presented("game-m9").is_none(), "{tile:?} under {r:?}");
+            assert!(rt.state.live.event("m20").is_some());
+        }
+        assert_eq!((month_name(month_first(20_818, 0)).1, month_name(month_first(20_818, 2)).1), ("2026-12".into(), "2027-02".into()));
     }
 
     /// A phone's week is one page: the day strip marks the day scrolled to, a day pressed comes up under it, and games

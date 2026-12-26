@@ -80,6 +80,8 @@ pub struct Listing {
     pub event: Option<SportEvent>,
     /// Strongest evidence first. An event with none is still listed: it is on, just not on these channels.
     pub ways: Vec<Way>,
+    /// The networks the schedule says show it that none of the ways is.
+    pub elsewhere: Vec<String>,
 }
 
 /// Ways listed for one thing: past this they are more of the same.
@@ -136,6 +138,7 @@ pub struct Finder<'a> {
     by_key: HashMap<String, Vec<&'a LiveChannel>>,
     regions: &'a [String],
     now: i64,
+    services: std::cell::RefCell<HashMap<String, std::rc::Rc<HashSet<String>>>>,
 }
 
 impl<'a> Finder<'a> {
@@ -187,7 +190,7 @@ impl<'a> Finder<'a> {
                 });
             }
         }
-        Finder { channels, slots, airings, by_key, regions, now }
+        Finder { channels, slots, airings, by_key, regions, now, services: Default::default() }
     }
 
     fn home(&self, region: &str) -> bool {
@@ -216,7 +219,7 @@ impl<'a> Finder<'a> {
         let mut out: Vec<Listing> = Vec::new();
         let dedicated: HashMap<&str, Vec<&LiveChannel>> = followed
             .iter()
-            .filter(|s| sport_by_key(s).is_some_and(|s| s.shape == Shape::Meeting))
+            .filter(|s| sport_by_key(s).is_some_and(|s| matches!(s.shape, Shape::Meeting | Shape::Tournament)))
             .map(|s| (s.as_str(), self.sport_channels(s).into_iter().take(6).collect()))
             .collect();
         for event in events {
@@ -234,6 +237,7 @@ impl<'a> Finder<'a> {
                 let old = self.slots.iter().filter(|s| slot_names(&s.name, &s.words, &event, &wanted, self.now, || names_sport(&event.sport, &s.name)).is_some());
                 used.extend(old.map(|s| s.id.clone()));
             }
+            let elsewhere = if event.finished { Vec::new() } else { self.elsewhere(&event, &ways) };
             ways.truncate(WAYS);
             out.push(Listing {
                 id: event.id.clone(),
@@ -245,6 +249,7 @@ impl<'a> Finder<'a> {
                 on: event.on(self.now),
                 finished: event.finished,
                 ways,
+                elsewhere,
                 event: Some(event),
             });
         }
@@ -255,7 +260,8 @@ impl<'a> Finder<'a> {
         let on = event.on(self.now);
         let when = if on { When::Now } else { When::Later };
         let wanted = Wanted::new(event);
-        let meeting = event.shape() == Shape::Meeting;
+        let tournament = event.shape() == Shape::Tournament;
+        let meeting = tournament || event.shape() == Shape::Meeting;
         let mut ways: Vec<Way> = Vec::new();
 
         // The provider's event slots. One naming another session of the weekend is that session's.
@@ -322,7 +328,7 @@ impl<'a> Finder<'a> {
                         networks.iter().any(|n| name.contains(n.as_str()))
                     }
                 };
-                if wanted.in_title(&a.words, of_sport) || (meeting && of_sport) || network() {
+                if wanted.in_title(&a.words, of_sport) || (meeting && of_sport && (!tournament || (a.start <= self.now && self.now < a.end))) || network() {
                     taken.insert(i);
                     add(&mut ways, channel_way(a.channel, Evidence::Guide, when));
                 }
@@ -353,6 +359,35 @@ impl<'a> Finder<'a> {
             )
         });
         ways
+    }
+
+    /// The services the provider has event slots of, folded as in [`Self::elsewhere`]: theirs are named for a game only
+    /// in its last days, so one with nothing for it yet may still get it.
+    fn services(&self, sport: &str) -> std::rc::Rc<HashSet<String>> {
+        let mut known = self.services.borrow_mut();
+        known.entry(sport.to_string()).or_insert_with(|| {
+            let names = self.slots.iter().map(|s| slot_family(s, Some(sport)).to_lowercase().replace("league", ""));
+            std::rc::Rc::new(names.map(|n| n.chars().filter(|c| c.is_alphanumeric() || *c == '+').collect()).collect())
+        }).clone()
+    }
+
+    /// The schedule's networks the account has nothing for, as far as their names tell.
+    fn elsewhere(&self, event: &SportEvent, ways: &[Way]) -> Vec<String> {
+        // "NBA League Pass" is "NBA PASS" here.
+        let fold = |n: &str| n.to_lowercase().replace("league", "").chars().filter(|c| c.is_alphanumeric() || *c == '+').collect::<String>();
+        let have: Vec<String> = ways.iter().map(|w| fold(&w.title)).collect();
+        let mut out: Vec<String> = Vec::new();
+        for b in &event.broadcasters {
+            // "DAZN SAS" is DAZN, with the Spurs' own commentary.
+            let b = if b.starts_with("DAZN ") { "DAZN" } else { b.as_str() };
+            // A team's own site or app isn't a channel.
+            let known = b.contains(".com") || b.ends_with(" App") || have.contains(&fold(b)) || self.services(&event.sport).contains(&fold(b)) || self.broadcaster(b).next().is_some();
+            if !known && !out.iter().any(|x| x == b) {
+                out.push(b.to_string());
+            }
+        }
+        out.truncate(6);
+        out
     }
 
     /// The channels a schedule's network name means. Streaming services ("ESPN+") aren't channels.
@@ -405,6 +440,7 @@ impl<'a> Finder<'a> {
                 finished: false,
                 event: None,
                 ways: vec![way],
+                elsewhere: Vec::new(),
             });
         }
         for l in &mut out {
@@ -434,7 +470,11 @@ impl<'a> Finder<'a> {
             // A race series' calendar has every session, so one it doesn't list is an old race. A league's has every
             // game: only a slot naming two sides may be one it writes differently.
             match sport_by_key(sport).map(|s| s.shape) {
-                Some(Shape::Meeting) => continue,
+                Some(Shape::Meeting | Shape::Tournament) => continue,
+                // With no schedule at all, only a slot that says it's for today: undated ones stay up for months.
+                Some(Shape::Series) if sport != "cricket" => {
+                    if slot_day(&slot.name, self.now.div_euclid(DAY)).is_none_or(|d| d * DAY > self.now) { continue; }
+                }
                 Some(Shape::League) if !two_sided(&slot_title(&slot.name)) => continue,
                 _ => {}
             }
@@ -475,6 +515,7 @@ impl<'a> Finder<'a> {
                 finished: false,
                 event: None,
                 ways: vec![way],
+                elsewhere: Vec::new(),
             });
         }
         out
@@ -533,12 +574,37 @@ const NETWORKS: &[&str] = &["TELEMUNDO", "UNIVISION", "ABC", "NBC", "CBS", "FOX"
 
 /// The network a local station (one known by its call sign) belongs to, by any of the names it goes by.
 pub(super) fn network_of(c: &LiveChannel) -> Option<&'static str> {
-    if c.region != "US" || !c.key.contains(":call:") {
+    if c.region != "US" {
+        return None;
+    }
+    // "ABC 22 Burlington": a station by its number.
+    if let Some(m) = numbered_station().captures(&c.name) {
+        return NETWORKS.iter().find(|n| **n == &m[1]).copied();
+    }
+    if !c.key.contains(":call:") {
         return None;
     }
     let (name, theme) = (names::words(&c.name), names::words(&c.category));
     let in_words = |text: &str, n: &str| text.contains(&names::words(n));
     NETWORKS.iter().find(|n| in_words(&name, n)).or_else(|| NETWORKS.iter().find(|n| in_words(&theme, n))).copied()
+}
+
+rx!(numbered_station, r"^(ABC|NBC|CBS|FOX|CW|PBS) \d{1,2}\b");
+
+/// A network's own logo (Wikimedia Commons, public domain): the provider has only its stations'.
+fn network_logo(network: &str) -> Option<String> {
+    let file = match network {
+        "ABC" => "2/2f/ABC-2021-LOGO.svg/330px-ABC-2021-LOGO.svg.png",
+        "NBC" => "3/3f/NBC_logo.svg/330px-NBC_logo.svg.png",
+        "CBS" => "e/ee/CBS_logo_%282020%29.svg/330px-CBS_logo_%282020%29.svg.png",
+        "FOX" => "c/c0/Fox_Broadcasting_Company_logo_%282019%29.svg/330px-Fox_Broadcasting_Company_logo_%282019%29.svg.png",
+        "CW" => "b/b1/The_CW_2024.svg/330px-The_CW_2024.svg.png",
+        "ION" => "2/28/Ion_logo.svg/330px-Ion_logo.svg.png",
+        "TELEMUNDO" => "6/68/Telemundo_logo_2018.svg/330px-Telemundo_logo_2018.svg.png",
+        "UNIVISION" => "a/af/Logo_Univision_2019.svg/330px-Logo_Univision_2019.svg.png",
+        _ => return None,
+    };
+    Some(format!("https://thumb.wikimedia.org/wikipedia/commons/thumb/{file}"))
 }
 
 rx!(station, r"^(.+?),? [A-Z]{2} ([KW][A-Z]{2,3})\b");
@@ -557,7 +623,7 @@ fn channel_way(c: &LiveChannel, evidence: Evidence, when: When) -> Way {
         title: network.map_or_else(|| station_name(&c.name), str::to_string),
         stations: network.and(c.copies.first()).map(|best| (c.name.clone(), best.clone())).into_iter().collect(),
         region: c.region.clone(),
-        logo: c.logo.clone(),
+        logo: network.map_or_else(|| c.logo.clone(), network_logo),
         evidence,
         when,
         copies: c.copies.clone(),
@@ -615,6 +681,21 @@ fn channel_words(sport: &str) -> Option<&'static Regex> {
                 ("indycar", r"INDY ?CAR"),
                 ("nascar", r"NASCAR"),
                 ("ufc", r"\bUFC\b"),
+                ("pfl", r"\bPFL\b"),
+                ("boxing", r"\bBOXING\b"),
+                ("wwe", r"\bWWE\b"),
+                ("darts", r"\bDARTS\b"),
+                ("snooker", r"\bSNOOKER\b"),
+                ("tennis", r"\bTENNIS\b|\bATP\b|\bWTA\b"),
+                ("golf", r"\bGOLF\b|\bPGA\b"),
+                ("rugby", r"\bRUGBY\b"),
+                ("nbl", r"\bNBL\b"),
+                ("wnba", r"\bWNBA\b"),
+                ("laliga", r"\bLA ?LIGA"),
+                ("bundesliga", r"\bBUNDESLIGA\b"),
+                ("seriea", r"\bSERIE A\b"),
+                ("ligue1", r"\bLIGUE 1\b"),
+                ("mls", r"\bMLS\b"),
             ])
         })
         .get(sport)
@@ -634,13 +715,20 @@ const TITLE_WORDS: &[(&str, &str)] = &[
     ("afl", r"\bAFLW?\b"),
     ("nrl", r"\bNRLW?\b|state of origin"),
     ("ufc", r"\bUFC\b"),
+    ("tennis", r"\btennis\b|\bATP\b|\bWTA\b|wimbledon|roland[- ]garros"),
+    ("golf", r"\bgolf\b|\bPGA\b"),
+    ("rugby", r"\brugby (union|premiership|championship)\b|super rugby|six nations"),
+    ("darts", r"\bdarts\b"),
+    ("snooker", r"\bsnooker\b"),
+    ("boxing", r"\bboxing\b"),
+    ("wwe", r"\bWWE\b"),
 ];
 
 fn compile(words: &[(&'static str, &str)]) -> HashMap<&'static str, Regex> {
     words.iter().map(|(k, w)| (*k, Regex::new(&format!("(?i){w}")).expect("pattern"))).collect()
 }
 
-rx!(replay_title, r"(?i)highlights|\bhlts\b|classic|reload|replay|rewind|review|best of|in 30|preview|magazine|news|podcast|documentary|greatest|countdown|\bshow\b|talk|academy|\(R\)");
+rx!(replay_title, r"(?i)highlights|\bhlts\b|classic|reload|replay|rewind|review|best of|in 30|preview|magazine|weekly|news|podcast|documentary|greatest|countdown|\bshow\b|talk|academy|\(R\)");
 rx!(matchup_title, r"(?i)\S\s+(v|vs\.?)\s+\S");
 // What guides write when they have nothing to say.
 rx!(filler_title, r"(?i)^\W*$|^(no (information|programme|program|data|epg)\b.*|to be announced|tba|off air|sign off|paid programm?ing|programming|teleshopping|close ?down|time ?shift \d+)\W*$");
@@ -721,25 +809,34 @@ fn session_of(text: &str) -> Option<&'static str> {
 const UNNAMED_SLOT: &str = "Event stream";
 rx!(slot_suffix, r"(?i)\s+(PPV|VIP|RAW|HD|60FPS|EVENTS?)\b.*$");
 
+const SOCCER: &[&str] = &["epl", "ucl", "europa", "efl", "facup", "laliga", "bundesliga", "seriea", "ligue1", "spfl", "aleague", "mls", "saudi", "wsl"];
+/// What "football" may mean, depending on who says it.
+const FOOTBALL: &[&str] = &["epl", "ucl", "europa", "efl", "facup", "laliga", "bundesliga", "seriea", "ligue1", "spfl", "aleague", "mls", "saudi", "wsl", "nfl", "ncaaf"];
+
 /// Whether a slot's heading ("Rugby 12", "US| SOCCER PPV") is another sport's than `sport`.
 fn names_another(heading: &str, sport: &str) -> bool {
     static FAMILIES: OnceLock<Vec<(Regex, &'static [&'static str])>> = OnceLock::new();
     let families = FAMILIES.get_or_init(|| {
         let all: &[(&str, &'static [&'static str])] = &[
-            (r"\b(SOCCER|FUTBOL|FÚTBOL|FUSSBALL|CALCIO)\b", &["epl", "ucl", "aleague"]),
-            (r"\bFOOTBALL\b", &["epl", "ucl", "aleague", "nfl", "ncaaf"]),
+            (r"\b(SOCCER|FUTBOL|FÚTBOL|FUSSBALL|CALCIO)\b", SOCCER),
+            (r"\bFOOTBALL\b", FOOTBALL),
             (r"\bCRICKET\b", &["cricket"]),
-            (r"\b(NBA|BASKETBALL)\b", &["nba", "ncaab"]),
+            (r"\b(NBA|BASKETBALL)\b", &["nba", "ncaab", "nbl", "wnba"]),
             (r"\bNFL\b", &["nfl"]),
             (r"\b(NHL|HOCKEY)\b", &["nhl"]),
             (r"\b(MLB|BASEBALL)\b", &["mlb"]),
-            (r"\b(UFC|MMA)\b", &["ufc"]),
+            (r"\b(UFC|MMA)\b", &["ufc", "pfl"]),
             (r"\bF1\b|FORMULA 1|FORMULA ONE", &["f1"]),
             (r"MOTO ?GP", &["motogp"]),
             (r"\bNASCAR\b", &["nascar"]),
             (r"INDY ?CAR", &["indycar"]),
             (r"\bAFL\b", &["afl"]),
-            (r"\b(NRL|RUGBY)\b", &["nrl"]),
+            (r"\bNRL\b", &["nrl"]),
+            (r"\bRUGBY\b", &["nrl", "rugby"]),
+            (r"\bTENNIS\b", &["tennis"]),
+            (r"\bGOLF\b", &["golf"]),
+            (r"\bDARTS\b", &["darts"]),
+            (r"\bSNOOKER\b", &["snooker"]),
         ];
         all.iter().map(|(w, s)| (Regex::new(&format!("(?i){w}")).expect("pattern"), *s)).collect()
     });
@@ -936,6 +1033,34 @@ mod tests {
         assert_eq!(find(&rows, &[("e1", vec![at("2026-11-18T01:00Z", "2026-11-18T02:00Z", "No information")])], &[], &[], &[]).len(), 0);
     }
 
+    /// A network the account has no channel or event streams of is said so; one it has isn't, nor a team's own app.
+    #[test]
+    fn networks_the_account_lacks_are_named() {
+        let mut e = game();
+        e.start = utc("2026-11-21T01:00Z").unwrap();
+        e.live = false;
+        e.broadcasters = ["Example Net", "NBA League Pass", "DAZN OWL", "Owls App", "owls.com", "Far Sports", "Far Sports"].map(String::from).into();
+        let rows = [
+            row("c", "US: EXAMPLE NET HD", "US| ENTERTAINMENT", ""),
+            row("p", "US (NBA PASS 01) | Gulls vs. Terns (2026-11-18 20:00:10)", "US| NBA PASS PPV", ""),
+            row("d", "BE (DAZN 01) | Gulls vs. Terns (2026-11-18 20:00:10)", "BE| DAZN PPV", ""),
+        ];
+        let all = find(&rows, &[], &[e], &["nba"], &["US"]);
+        let l = all.iter().find(|l| l.id == "g").unwrap();
+        assert_eq!((l.elsewhere.as_slice(), l.ways[0].title.as_str()), (["Far Sports".to_string()].as_slice(), "Example NET"));
+    }
+
+    /// "ABC 22 Burlington" is one of ABC's stations, under ABC's own logo.
+    #[test]
+    fn a_numbered_station_is_its_networks() {
+        let mut e = game();
+        e.broadcasters = vec!["ABC".into()];
+        let guide = [("a", vec![at("2026-11-18T01:00Z", "2026-11-18T04:00Z", "NBA: Owls v Foxes")])];
+        let all = find(&[row("b", "US: ABC 22 BURLINGTON", "US| ABC", "a")], &guide, &[e], &["nba"], &["US"]);
+        let w = &all[0].ways[0];
+        assert_eq!((w.title.as_str(), w.stations.len(), w.logo.is_some()), ("ABC", 1, true));
+    }
+
     #[test]
     fn a_later_game_no_schedule_lists_is_still_found() {
         let rows = [row("1", "AU: GENERAL SPORT 3 HD", "AU| SPORTS", "gs3"), row("2", "ABU T10 LEAGUE - 22ND MATCH", "US| SOCCER PPV", "")];
@@ -946,7 +1071,7 @@ mod tests {
         ])];
         let all = find(&rows, &guide, &[], &["cricket"], &["AU"]);
         let shown: Vec<_> = all.iter().map(|l| (l.title.as_str(), l.sport.as_deref(), l.on)).collect();
-        assert_eq!(shown, [("Golf Weekly", None, true), ("Alpha v Beta", None, false), ("ABU T10 LEAGUE - 22ND MATCH", Some("cricket"), false)]);
+        assert_eq!(shown, [("Golf Weekly", Some("golf"), true), ("Alpha v Beta", None, false), ("ABU T10 LEAGUE - 22ND MATCH", Some("cricket"), false)]);
         assert_eq!(all[2].ways[0].title, UNNAMED_SLOT, "not soccer");
     }
 

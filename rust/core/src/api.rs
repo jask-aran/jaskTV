@@ -1342,6 +1342,10 @@ impl Api {
                 let found = self.whats_on.page(what, query.get("sport"));
                 return Some(found.map_or_else(|| (404, json!({ "error": "none for that sport" })), |v| (200, v)));
             }
+            ["live", "month"] => {
+                let found = self.whats_on.month(core, query.get("month"));
+                return Some(found.map_or_else(|| (400, json!({ "error": "month: 2027-01" })), |v| (200, v)));
+            }
             ["live", "tv"] => return Some((200, live_pages::tv(core))),
             ["live", "channels"] => return Some((200, live_pages::channels(core, query.get("region")))),
             ["live", "channel"] => {

@@ -10,7 +10,7 @@ use super::*;
 use jasktv_engine::live::{
     channels::{self, Channels},
     classify::region_label,
-    events::{sport_by_key, SportEvent, DAY, LOGOS as LEAGUE_LOGOS, SPORTS},
+    events::{self, sport_by_key, SportEvent, DAY, LOGOS as LEAGUE_LOGOS, SPORTS},
     find::{Finder, Listing, Titles},
     identity::{self, Identities},
     schedule::{self, Feed},
@@ -61,6 +61,14 @@ struct Work {
     /// Each schedule as last read, by name: a week of a league is nine files, and a pass a minute reads them all.
     read: HashMap<String, ReadFeed>,
     titles: Titles,
+    /// Each venue's picture; none where there isn't one. Kept on disk: a venue is looked up once.
+    photos: Option<HashMap<String, Photo>>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Photo {
+    url: Option<String>,
+    at: i64,
 }
 
 struct ReadFeed {
@@ -162,8 +170,12 @@ impl WhatsOn {
         if due {
             self.events(&sports, work);
             work.events_for = Some((Instant::now(), sports));
+            self.show_photos(work);
         }
         self.answer_with(core, work);
+        if self.find_photos(work) {
+            self.answer_with(core, work);
+        }
         if self.catalogue_old() {
             self.fetch_catalogue(&mut work.failed);
             if first {
@@ -330,6 +342,108 @@ impl WhatsOn {
         failed.extend(refused.into_inner().unwrap().into_iter().map(|name| (name, Instant::now())));
     }
 
+    // ---- Venues' pictures ----------------------------------------------------------------------------------------
+
+    fn photos_file(&self) -> PathBuf {
+        self.dir.with_file_name("venue-photos.json")
+    }
+
+    /// Gives each event its venue's picture, where that's known.
+    fn show_photos(&self, work: &mut Work) {
+        let photos = work.photos.get_or_insert_with(|| {
+            std::fs::read(self.photos_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+        });
+        for e in &mut work.events {
+            let known = e.venue.as_ref().and_then(|v| photos.get(v)).and_then(|p| p.url.as_deref());
+            e.photo = known.map(|url| crate::images::web(&sized(url)));
+        }
+    }
+
+    /// Looks for the pictures of venues not looked for yet; whether any was found. Only a venue's name is asked for.
+    fn find_photos(&self, work: &mut Work) -> bool {
+        let now = now_ms();
+        let Some(photos) = &work.photos else { return false };
+        let mut todo: Vec<(String, Vec<String>)> = Vec::new();
+        for e in &work.events {
+            let Some(v) = &e.venue else { continue };
+            // One without a picture is asked about again now and then.
+            let known = photos.get(v).is_some_and(|p| p.url.is_some() || now - p.at < 30 * DAY);
+            if !known && !resting(&work.failed, "photos") && !todo.iter().any(|t| t.0 == *v) {
+                todo.push((v.clone(), e.photos.clone()));
+            }
+        }
+        todo.truncate(48);
+        if todo.is_empty() {
+            return false;
+        }
+        // ESPN's first, then the rest from Wikipedia, which answers only so often. An error isn't an answer: that venue,
+        // and those after it, are asked about again.
+        todo.sort_by_key(|t| t.1.is_empty());
+        let mut found = Vec::new();
+        // A few a pass, so scores aren't kept waiting; the rest next time.
+        let (mut wiki, mut refused) = (8, false);
+        for (venue, tries) in &todo {
+            let url = match espn_photo(tries) {
+                Ok(None) if wiki > 0 => {
+                    wiki -= 1;
+                    std::thread::sleep(Duration::from_millis(700));
+                    wiki_photo_of(venue)
+                }
+                Ok(Some(url)) => Ok(Some(url)),
+                Ok(None) => break,
+                Err(e) => Err(e),
+            };
+            match url {
+                Ok(url) => found.push((venue.clone(), Photo { url, at: now })),
+                Err(e) => {
+                    eprintln!("live: a venue's picture: {e}");
+                    refused = true;
+                    break;
+                }
+            }
+        }
+        if refused {
+            work.failed.insert("photos".into(), Instant::now());
+        }
+        let any = found.iter().any(|f| f.1.url.is_some());
+        let photos = work.photos.get_or_insert_with(HashMap::new);
+        photos.extend(found);
+        if let Ok(text) = serde_json::to_vec(photos) {
+            save(&self.photos_file(), &text);
+        }
+        self.show_photos(work);
+        any
+    }
+
+    /// The followed sports' events in a month ("2027-01"), without ways to watch: streams are named for a game in its
+    /// last days, and those are in the main answer. Asked for by the page that shows it, and answered when it's here.
+    pub(super) fn month(&self, core: &Core, month: Option<&String>) -> Option<Value> {
+        let first = events::utc(&format!("{}-01T00:00Z", month?))? / DAY;
+        let (now, sports) = (now_ms(), choices(core).sports);
+        let sports: Vec<_> = sports.iter().filter_map(|s| sport_by_key(s)).collect();
+        let feeds: Vec<Vec<Feed>> = sports.iter().map(|s| schedule::month_feeds(s, first)).collect();
+        self.fetch(&feeds.concat(), &mut HashMap::new());
+        let photos: HashMap<String, Photo> = std::fs::read(self.photos_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for (sport, feeds) in sports.iter().zip(&feeds) {
+            let read = feeds.iter().filter_map(|f| schedule::parse(sport, &self.copy(f)?, now)).flatten();
+            for mut e in read.filter(|e| !e.minor) {
+                e.settle(now);
+                // A day either side: the viewer's month isn't the one in Greenwich.
+                let (from, to) = (e.first_day.unwrap_or(e.start) / DAY, e.start / DAY + i64::from(e.days));
+                if to < first - 1 || from > first + 32 || !seen.insert(e.id.clone()) {
+                    continue;
+                }
+                // Those known from the weeks shown so far.
+                e.photo = e.venue.as_ref().and_then(|v| photos.get(v)?.url.as_deref()).map(|url| crate::images::web(&sized(url)));
+                out.push(json!({"id": e.id, "title": e.title, "sport": e.sport, "start": e.start, "on": e.on(now), "finished": e.finished, "ways": [], "event": e}));
+            }
+        }
+        let missing = feeds.iter().flatten().any(|f| modified(&self.path(f)).is_none());
+        Some(json!({"listings": out, "partial": missing}))
+    }
+
     /// A league's teams, or its tables: asked for by the page that shows them, and answered when they are here.
     pub(super) fn page(&self, what: &str, sport: Option<&String>) -> Option<Value> {
         let sport = sport_by_key(sport?)?;
@@ -380,6 +494,61 @@ impl WhatsOn {
             }
         }
     }
+}
+
+/// A picture at about the size it's drawn: some of ESPN's are 2000 across.
+fn sized(url: &str) -> String {
+    match url.strip_prefix("https://a.espncdn.com") {
+        Some(path) => format!("https://a.espncdn.com/combiner/i?img={path}&w=800&h=450"),
+        None => url.to_string(),
+    }
+}
+
+/// The first of `tries` that is there.
+fn espn_photo(tries: &[String]) -> Result<Option<String>, String> {
+    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(12)).user_agent("jasktv-core").build();
+    for url in tries {
+        match agent.head(url).call() {
+            Ok(_) => return Ok(Some(url.clone())),
+            Err(ureq::Error::Status(404, _)) => {}
+            Err(ureq::Error::Status(code, _)) => return Err(format!("ESPN answered {code}")),
+            Err(e) => return Err(e.kind().to_string()),
+        }
+    }
+    Ok(None)
+}
+
+/// A venue's picture from its article on Wikipedia.
+fn wiki_photo_of(venue: &str) -> Result<Option<String>, String> {
+    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(12)).user_agent("jasktv-core").build();
+    let reply = agent
+        .get("https://en.wikipedia.org/w/api.php")
+        .query_pairs([
+            ("action", "query"), ("format", "json"), ("generator", "search"), ("gsrlimit", "3"), ("gsrsearch", venue),
+            ("prop", "pageimages|description"), ("piprop", "thumbnail"), ("pithumbsize", "960"),
+        ])
+        .call()
+        .map_err(|e| match e { ureq::Error::Status(code, _) => format!("Wikipedia answered {code}"), e => e.kind().to_string() })?;
+    let text = reply.into_string().map_err(|e| e.to_string())?;
+    let v: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    // Asked too often, it says so in an ordinary answer.
+    if let Some(code) = v["error"]["code"].as_str() {
+        return Err(format!("Wikipedia: {code}"));
+    }
+    Ok(wiki_photo(&v))
+}
+
+/// The best match that is a venue and has a photograph: a drawing (a circuit's map, a club's badge) is a PNG or SVG.
+fn wiki_photo(v: &Value) -> Option<String> {
+    let mut pages: Vec<&Value> = v["query"]["pages"].as_object()?.values().collect();
+    pages.sort_by_key(|p| p["index"].as_i64().unwrap_or(i64::MAX));
+    pages.into_iter().find_map(|p| {
+        let about = p["description"].as_str().unwrap_or("").to_lowercase();
+        let place = ["stadium", "ground", "arena", "circuit", "track", "speedway", "venue", "golf", "park", "oval", "tennis"];
+        let url = p["thumbnail"]["source"].as_str()?.split('?').next()?;
+        let photo = [".jpg", ".jpeg"].iter().any(|e| url.to_lowercase().ends_with(e));
+        (photo && place.iter().any(|w| about.contains(w))).then(|| url.to_string())
+    })
 }
 
 fn resting(failed: &HashMap<String, Instant>, name: &str) -> bool {
@@ -455,6 +624,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_venues_picture_is_a_photograph_of_a_venue() {
+        let page = |index: i64, about: &str, url: &str| json!({"index": index, "description": about, "thumbnail": {"source": url}});
+        let v = json!({"query": {"pages": {
+            "1": page(3, "Stadium in Example", "https://x/c.jpg"), "2": page(1, "English footballer", "https://x/a.jpg"),
+            "3": page(2, "Motorsport race track", "https://x/map.svg.png"), "4": page(4, "Cricket ground", "https://x/d.jpg"),
+        }}});
+        assert_eq!(wiki_photo(&v).as_deref(), Some("https://x/c.jpg"));
+        assert_eq!(wiki_photo(&json!({"batchcomplete": ""})), None);
+        assert!(crate::images::web("https://x/a.jpg?w=1").starts_with("/img/web/"));
+    }
+
+    #[test]
     fn a_dropped_sport_goes_at_once_and_the_rest_stays() {
         let v = json!({"listings": [{"sport": "nba"}, {"sport": "ufc"}], "later": [{"sport": "ufc"}], "side_feeds": {"nba": [], "ufc": []}});
         let v = still_wanted(v, &["nba".to_string(), "f1".to_string()]);
@@ -468,7 +649,8 @@ fn sports() -> Value {
         json!({
             "key": s.key, "label": s.label, "colour": s.colour, "teams": s.has_teams(), "away_first": s.away_first(),
             "meeting": s.shape == jasktv_engine::live::events::Shape::Meeting,
-            "logo": s.logo.map(|l| format!("{LEAGUE_LOGOS}{l}")),
+            "logo": s.logo.map(|l| if l.starts_with("https:") { crate::images::web(l) } else { format!("{LEAGUE_LOGOS}{l}") }),
+            "group": s.group(),
         })
     };
     SPORTS.iter().map(one).collect()

@@ -100,6 +100,17 @@ pub(super) fn pick(key: String, name: &str, on: bool) -> El {
         .child(label(name, if small { 11.5 } else { 14.0 }, 600.0, if on { Color::BLACK } else { c(INK) }))
 }
 
+/// [`pick`] with a sport's own mark before its name.
+pub(super) fn pick_sport(s: &State, key: String, info: &SportInfo, on: bool) -> El {
+    let small = on_tv();
+    let (h, mark) = if small { (24.0, 14.0) } else { (38.0, 21.0) };
+    row().key(key).h(h).pl(if small { 9.0 } else { 11.0 }).pr(if small { 12.0 } else { 15.0 }).gap(if small { 6.0 } else { 8.0 }).radius(19.0).items_center().cursor(Cursor::Pointer)
+        .fill(if on { Color::WHITE } else { white(0.1) }).hover_fill(if on { Color::WHITE } else { white(0.18) }).press_fill(if on { white(0.82) } else { white(0.26) })
+        // Its mark is drawn for a dark page, so it keeps one when the chip is white.
+        .children(info.logo.is_some().then(|| el().h(mark + 5.0).px(4.0).radius(8.0).center().fill(if on { c(0x1A1A1A) } else { white(0.0) }).child(image(s, info.logo.as_deref(), mark * 1.25, mark))))
+        .child(label(info.label.clone(), if small { 11.5 } else { 14.0 }, 600.0, if on { Color::BLACK } else { c(INK) }))
+}
+
 /// A row of chips: one line that swipes on a phone, wrapping where there's room.
 pub(super) fn chips(p: Page, key: &str, list: Vec<El>) -> El {
     // Edge to edge, with the page's inset at each end of the row: chips swiped away leave at the screen's edge.
@@ -132,7 +143,66 @@ pub(super) fn see_all(key: String, n: usize) -> El {
 pub(super) fn image(s: &State, src: Option<&str>, w: f32, h: f32) -> El {
     let b = el().size(w, h);
     let Some(src) = src.filter(|x| !x.is_empty()) else { return b };
-    match s.images.get(&s.handle, &net::image(src, "w300")) { Some(img) => b.pixels_fit(img.pixels(), SurfaceFit::Fit), None => b }
+    let url = net::image(src, "w300");
+    match s.images.get(&s.handle, &url) {
+        // A sport's mark from elsewhere than ESPN may be made for white paper.
+        Some(img) if src.starts_with("/img/web/") => logo(b, &url, &img),
+        Some(img) => b.pixels_fit(img.pixels(), SurfaceFit::Fit),
+        None => b,
+    }
+}
+
+/// How a logo shows on this app's dark pages.
+#[derive(Clone)]
+pub(super) enum LogoLook {
+    /// As it is.
+    Plain,
+    /// Its black parts redrawn in white: it has nothing light of its own.
+    White(rune::image::Pixels),
+    /// Black with white inside it: it needs a pale plate.
+    Pale,
+}
+
+/// Draws a logo, its black parts in white where they'd be lost.
+pub(super) fn logo(b: El, url: &str, img: &rune::Image) -> El {
+    match logo_look(url, img) { LogoLook::White(px) => b.pixels_fit(&px, SurfaceFit::Fit), _ => b.pixels_fit(img.pixels(), SurfaceFit::Fit) }
+}
+
+/// Worked out once for each logo, from its pixels.
+pub(super) fn logo_look(url: &str, img: &rune::Image) -> LogoLook {
+    thread_local! { static KNOWN: std::cell::RefCell<std::collections::HashMap<String, LogoLook>> = Default::default(); }
+    if let Some(l) = KNOWN.with(|k| k.borrow().get(url).cloned()) { return l; }
+    let Some((w, h, mut px)) = img.to_rgba() else { return LogoLook::Plain };
+    let look = match dark_logo(&px) {
+        None => LogoLook::Plain,
+        Some(false) => LogoLook::Pale,
+        Some(true) => {
+            for p in px.chunks_exact_mut(4) {
+                // Greys at the edges turn over with the black; a colour stays.
+                let (hi, lo) = (p[0].max(p[1]).max(p[2]), p[0].min(p[1]).min(p[2]));
+                if hi - lo < 50 && hi < 128 { for x in &mut p[..3] { *x = 255 - *x; } }
+            }
+            LogoLook::White(rune::image::Pixels::from_rgba(w, h, px))
+        }
+    };
+    KNOWN.with(|k| k.borrow_mut().insert(url.to_string(), look.clone()));
+    look
+}
+
+/// Whether much of a logo is too dark for a dark page (none: it isn't), and whether white would do for those parts.
+pub(super) fn dark_logo(px: &[u8]) -> Option<bool> {
+    let (mut all, mut seen, mut dark, mut light) = (0, 0, 0, 0);
+    for p in px.chunks_exact(4).step_by((px.len() / 4 / 4000).max(1)) {
+        all += 1;
+        if p[3] < 128 { continue; }
+        seen += 1;
+        let luma = 0.2126 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[2] as f32;
+        if luma <= 60.0 { dark += 1; }
+        if luma >= 200.0 { light += 1; }
+    }
+    // One that fills its own box brings its background with it.
+    if seen == 0 || seen * 20 >= all * 19 || dark * 10 <= seen * 3 { return None; }
+    Some(light * 20 < seen)
 }
 
 /// A side's badge; its short name where the source has none (fighters).
@@ -166,7 +236,10 @@ pub(super) fn panel(p: Page) -> El { let tv = p.tv(); col().key("live-panel").w(
 /// One thing to press in a panel or list: what plays, a line about it, and a note at the right.
 pub(super) struct Line { pub key: String, pub title: String, pub sub: String, pub note: Option<String>, pub first: bool, pub play: bool }
 
-pub(super) fn line(l: Line) -> El {
+pub(super) fn line(l: Line) -> El { line_with(l, None) }
+
+/// [`line`] led by a channel's logo.
+pub(super) fn line_with(l: Line, lead: Option<El>) -> El {
     let (ink, dim) = if l.first { (Color::BLACK, black(0.62)) } else { (c(INK), c(DIM)) };
     // Smaller on a TV, as all its words are.
     let tv = on_tv();
@@ -174,7 +247,8 @@ pub(super) fn line(l: Line) -> El {
     if !l.sub.is_empty() { words = words.child(label(l.sub, if tv { 11.0 } else { 13.0 }, 400.0, dim).wrap().max_lines(2)); }
     let mut r = row().key(l.key).w_full().min_h(if tv { 44.0 } else { 58.0 }).py(if tv { 6.0 } else { 9.0 }).px(if tv { 12.0 } else { 16.0 }).gap(if tv { 11.0 } else { 14.0 }).radius(if tv { 9.0 } else { 11.0 }).items_center()
         .fill(if l.first { c(PAPER) } else { c(ROW_FILL) }).hover_fill(if l.first { Color::WHITE } else { c(0x303030) }).press_fill(if l.first { c(0xD9D6D1) } else { c(0x3A3A3A) }).cursor(Cursor::Pointer);
-    if l.play { r = r.child(icon(&icons::PLAY, if tv { 13.0 } else { 16.0 }).color(ink)); }
+    if let Some(x) = lead { r = r.child(x); }
+    else if l.play { r = r.child(icon(&icons::PLAY, if tv { 13.0 } else { 16.0 }).color(ink)); }
     r = r.child(words);
     if let Some(n) = l.note { r = r.child(label(n, if tv { 11.0 } else { 13.0 }, 600.0, dim)); }
     r
@@ -258,16 +332,11 @@ pub(super) fn back_button(over: bool) -> El {
 
 pub(super) fn colour(hex: Option<&str>) -> Option<Color> { hex.and_then(|h| u32::from_str_radix(h, 16).ok()).map(c) }
 
-/// Two teams' colours side by side, a bright one held back so white words and its own badge still show on it.
-pub(super) fn clash(e: El, ev: &Event, sport: Option<&SportInfo>) -> El {
-    let base = sport.and_then(|s| u32::from_str_radix(&s.colour, 16).ok()).unwrap_or(0x2A2A2A);
-    let of = |i: usize| {
-        let light = |rgb: u32| { let part = |by: u32| ((rgb >> by) & 0xFF) as f32 / 255.0; 0.2126 * part(16) + 0.7152 * part(8) + 0.0722 * part(0) };
-        // Yellows and pale greys turn to mud once they're dark enough: the sport's own colour does better there.
-        match ev.sides.get(i).and_then(|x| u32::from_str_radix(x.colour.as_deref()?, 16).ok()).filter(|x| light(*x) < 0.6) {
-            Some(rgb) => c(rgb).alpha((0.85 - (light(rgb) - 0.2) * 0.9).clamp(0.4, 0.85)),
-            None => c(base).alpha(if i == 0 { 0.85 } else { 0.5 }),
-        }
-    };
-    e.fill(c(0x141414)).linear_gradient(std::f32::consts::FRAC_PI_2, [(0.0, of(0)), (1.0, of(1))])
+/// What a game's card stands on: a picture of where it's played, dark enough for white words, else a plain dark card.
+/// For an element that clips to its corners, before its other children.
+pub(super) fn backing(s: &State, e: El, ev: &Event) -> El {
+    if ev.photo.is_none() { return e.fill(c(0x212121)); }
+    let whole = || el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0));
+    e.fill(c(0x1A1A1A)).child(art(s, ev.photo.as_deref(), "w780", whole()))
+        .child(whole().linear_gradient(std::f32::consts::FRAC_PI_2, [(0.0, black(0.74)), (1.0, black(0.46))]).inert())
 }
