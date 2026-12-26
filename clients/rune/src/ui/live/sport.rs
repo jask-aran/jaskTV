@@ -343,7 +343,9 @@ fn score_card(s: &State, e: Ev, w: f32, full: bool) -> El {
                 None => mid = mid.child(label(when(e, e.live).0, 20.0, 700.0, Color::WHITE)),
             }
             if e.sides.len() == 2 {
-                let badge = |i: usize| crest(s, &e.sides[i], 66.0, 66.0).opacity(if lost(e, i) { 0.4 } else { 1.0 });
+                // The time needs room between them in a narrow card.
+                let big = if w < 260.0 { 54.0 } else { 66.0 };
+                let badge = |i: usize| crest(s, &e.sides[i], big, big).opacity(if lost(e, i) { 0.4 } else { 1.0 });
                 row().w_full().items_center().justify_between().child(badge(0)).child(mid).child(badge(1))
             } else { row().w_full().justify_center().child(mid) }
         }
@@ -352,7 +354,7 @@ fn score_card(s: &State, e: Ev, w: f32, full: bool) -> El {
     if lines && (full || e.live) { parts.push(periods_view(e, inside)); }
     if full && !e.leaders.is_empty() { parts.push(leaders_view(e, inside)); }
     parts.extend(super::preview::button(s, e).map(|b| row().child(b)));
-    parts.extend(reminders(s, e));
+    if full { parts.extend(reminders(s, e)); } else if !(e.live || e.done || e.untimed || e.all_day) { parts.push(remind_line(s, e, w >= 260.0)); }
     // Alone in a card beside a taller list, the badges sit in its middle.
     let alone = parts.len() == 1;
     backing(s, el().w(w).radius(10.0).clip_rounded(10.0), e).child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(black(0.25)).inert())
@@ -986,6 +988,25 @@ fn reminders(s: &State, e: Ev) -> Vec<El> {
         out.push(toggle_line(&format!("remind-{id}"), format!("Every {} game", side.short), "Remind me each time", s.prefs.remind_teams.contains(&side.id)).stop().on_press(move |s: &mut State| s.toggle_team_reminder(id.clone())));
     }
     out
+}
+
+/// The reminders on one line, for the slim card: this game, and by its badge, every game of either side.
+fn remind_line(s: &State, e: Ev, bells: bool) -> El {
+    let look = |b: El, on: bool| b.h(32.0).radius(16.0).items_center().justify_center().cursor(Cursor::Pointer)
+        .fill(if on { c(PAPER) } else { black(0.45) }).hover_fill(if on { Color::WHITE } else { white(0.22) }).press_fill(if on { white(0.8) } else { white(0.3) });
+    let (r, on) = (reminder(e), s.reminded(&e.id));
+    let ink = if on { Color::BLACK } else { Color::WHITE };
+    let mut line = row().w_full().gap(6.0).items_center()
+        .child(look(row().key("remind").px(12.0).gap(7.0), on).help("While jaskTV is open").child(icon(if on { &icons::CHECK } else { &icons::BELL }, 15.0).color(ink)).child(label("Remind me", 13.0, 600.0, ink))
+            .stop().on_press(move |s: &mut State| s.toggle_reminder(r.clone())));
+    let teams = s.live.sport_info(&e.sport).is_some_and(|i| i.teams);
+    for side in e.sides.iter().filter(|x| teams && !x.id.is_empty()) {
+        let (id, on) = (side.id.clone(), s.prefs.remind_teams.contains(&side.id));
+        line = line.child(look(row().key(format!("remind-{id}")).px(8.0).gap(4.0), on).help(format!("Remind me of every {} game", side.short))
+            .children((on || bells).then(|| icon(if on { &icons::CHECK } else { &icons::BELL }, 12.0).color(if on { Color::BLACK } else { white(0.75) }))).child(crest(s, side, 19.0, 19.0))
+            .stop().on_press(move |s: &mut State| s.toggle_team_reminder(id.clone())));
+    }
+    line
 }
 
 /// The same as small pills: this game, and every game of either side.
