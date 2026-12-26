@@ -1067,6 +1067,8 @@ fn request_class(url: &str) -> usize {
         ["img", ..] => 2,
         ["api", "direct" | "stream"] | ["media", _, _] | ["torrent", _] => 3,
         ["library", _, name] if *name != "remove" => 3,
+        // It waits for another device.
+        ["api", "logins", "stop"] => 1,
         ["api", "position" | "devices" | "logins" | "watchlist", ..] | ["api", "skips"] | ["health"] => 0,
         _ => 1,
     }
@@ -1463,6 +1465,7 @@ impl Core {
                     query.get("k").map(String::as_str).unwrap_or(""),
                     query.get("resolve").map(String::as_str) == Some("1"),
                     &prefix,
+                    query.get("ask").map(String::as_str) == Some("1"),
                 );
                 return;
             }

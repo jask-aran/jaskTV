@@ -1453,6 +1453,8 @@ impl Api {
             // Who is using each playlist, over every device of the account (logins.rs).
             ["logins"] => return Some((200, crate::logins::view(core))),
             ["logins", "use"] => return Some(crate::logins::used(core, body)),
+            ["logins", "ask"] => return Some((200, crate::logins::asked(core, query.get("k").map(String::as_str).unwrap_or("")))),
+            ["logins", "stop"] => return Some(crate::logins::stop(core, body)),
             ["logins", "claim"] => return Some(crate::logins::claimed(core, body)),
             ["devices", id, "command"] => {
                 return Some(
@@ -1769,7 +1771,9 @@ impl Api {
                     IdleShow::Nothing => continue,
                     IdleShow::Worked => rest = None,
                     IdleShow::Busy => {
-                        rest = Some(Duration::from_secs(60));
+                        static STRANGERS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                        let strangers = crate::logins::strangers(&core);
+                        rest = Some(crate::logins::rest_for(strangers, STRANGERS.swap(strangers, Ordering::SeqCst)));
                         break;
                     }
                 }
@@ -2860,6 +2864,11 @@ impl Api {
         }
     }
 
+    /// The core this belongs to, for a thread of its own.
+    pub(crate) fn core(&self) -> Option<Arc<Core>> {
+        self.core.get()?.upgrade()
+    }
+
     /// The login a playlist of the account plays from.
     pub(crate) fn login_of_playlist(&self, core: &Core, uid: &str) -> Option<String> {
         login_of(core, &format!("live|{uid}|"))
@@ -3065,7 +3074,14 @@ impl Api {
     /// Sends a player straight to a media key's file (a redirect to where the provider keeps it, or this PC's
     /// /media URL), so a player that reads MKV and seeks by byte range (Media Foundation, mpv) plays it as it is.
     /// `prefix`: what core's own addresses start with for this asker (`crate::located`).
-    pub fn direct(&self, core: &Core, request: tiny_http::Request, key: &str, resolve_only: bool, prefix: &str) {
+    /// `ask`: when another of our devices is on the playlist's last stream, 409 and who it is, instead (logins.rs).
+    pub fn direct(&self, core: &Core, request: tiny_http::Request, key: &str, resolve_only: bool, prefix: &str, ask: bool) {
+        if let Some(holder) = ask.then(|| crate::logins::holder(core, key)).flatten() {
+            let body = json!({ "error": "in use", "holder": holder }).to_string();
+            let json = tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json; charset=utf-8"[..]).unwrap();
+            let _ = request.respond(tiny_http::Response::from_string(body).with_status_code(409).with_header(json));
+            return;
+        }
         let by = request.remote_addr().map(|a| a.ip());
         // What core itself runs on this login ends here, before the player is told where to go.
         let free = login_of(core, key).is_none_or(|login| GATE.play(&login, key, by, core.provider.streams_allowed(&login)));
@@ -4376,7 +4392,8 @@ fn background(core: &Core, login: &str, kind: Kind, wait: Duration) -> Option<Le
             if let Some(leave) = crate::logins::claim(core, login, kind) {
                 return if leave { Leave::Yes } else { Leave::No };
             }
-        } else if !crate::logins::free_of_others(login) {
+        }
+        if !crate::logins::free_of_others(login) {
             return Leave::No;
         }
         if free || core.provider.idle_ok(login) {

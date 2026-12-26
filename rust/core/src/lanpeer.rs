@@ -230,11 +230,12 @@ impl LanPeer {
         rows
     }
 
-    /// Devices linked to core right now.
+    /// Calls `heard` with each device's presence as it arrives.
     pub(crate) fn on_presence(&self, heard: impl Fn(&str, &Value) + Send + Sync + 'static) {
         let _ = self.heard.set(Box::new(heard));
     }
 
+    /// Devices linked to core right now.
     pub fn linked(&self) -> Vec<String> {
         self.writers.lock().unwrap().keys().cloned().collect()
     }
@@ -720,6 +721,9 @@ impl LanPeer {
                 {
                     let t = now();
                     let mut f = json!({"from": me, "at": t, "sid": theirs, "ping": t});
+                    if !this.link.in_app() {
+                        f["server"] = json!(true);
+                    }
                     if this.link.in_app() {
                         let mut p = LOCAL.lock().unwrap().clone();
                         if !p.is_object() {
@@ -748,12 +752,17 @@ impl LanPeer {
                 let _ = out.lock().unwrap().shutdown(std::net::Shutdown::Both);
             });
         }
+        let mut server = false;
         while let Some(f) = read(&mut reader, MAX_FRAME) {
             if !self.current(me, key) || !self.active(&device, &out) || !self.allowed(&device) {
                 break;
             }
             if f["sid"] != mine || f["from"] != device {
                 continue;
+            }
+            if f["server"] == true && !server && self.link.in_app() {
+                server = true;
+                crate::logins::server_changed();
             }
             if let Some(p) = f["ping"].as_i64() {
                 if !send(&out, &theirs, json!({ "pong": p })) {
@@ -801,6 +810,10 @@ impl LanPeer {
             writers.remove(&device);
             self.rtt.lock().unwrap().remove(&device);
             self.presence.lock().unwrap().remove(&device);
+        }
+        drop(writers);
+        if server {
+            crate::logins::server_changed();
         }
         let _ = stream.shutdown(std::net::Shutdown::Both);
         Some(())
