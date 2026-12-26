@@ -285,6 +285,7 @@ fn week_panel(s: &State, e: Ev, w: f32, flush: (bool, bool)) -> El {
     // Over: how it went, and its replays only when there are some.
     let told = if e.done { story(e, room) } else { None };
     let quiet = told.is_some() && list.is_empty();
+    if !e.leaders.is_empty() && !players_fit(w - 16.0) { side = side.child(col().w_full().pb(8.0).child(leaders_view(e, room))); }
     side = side.children(told);
     if !quiet { side = side.child(if best.is_none() && list.is_empty() || best.is_none() && !e.done { label(nowhere(e), 14.0, 400.0, c(DIM)).wrap().py(6.0) } else { label(if e.done { "Replays" } else { "Where to watch" }, 14.0, 700.0, c(INK)) }); }
     let mut lines = lines.into_iter().peekable();
@@ -296,6 +297,9 @@ fn week_panel(s: &State, e: Ev, w: f32, flush: (bool, bool)) -> El {
     if side_w > 0.0 { body = body.child(col().w(side_w).child(table_view(s, e, side_w, true))); }
     el().key("week-panel").w_full().px(4.0).pb(8.0).child(col().w(w).padding(8.0).corners([if flush.0 { 0.0 } else { 12.0 }, if flush.1 { 0.0 } else { 12.0 }, 12.0, 12.0]).fill(c(OPEN_FILL)).child(scoreboard(s, e, w - 16.0)).child(col().w(w - 16.0).px(8.0).pt(14.0).pb(8.0).child(body)))
 }
+
+/// Whether the first band has room for the best players; without, they start the second.
+fn players_fit(w: f32) -> bool { w > 950.0 }
 
 /// The open game's first band: its name, then the badges and score, the score by period and the best players side by
 /// side. One still to come has its time, and the reminders. A preview takes the badges' place.
@@ -322,7 +326,7 @@ fn scoreboard(s: &State, e: Ev, w: f32) -> El {
         match e.score().filter(|_| e.live || e.done) {
             Some(x) => {
                 let size = match x.chars().count() { 0..=7 => 34.0, 8..=10 => 26.0, _ => 19.0 };
-                mid = mid.child(label(x, size, 800.0, Color::WHITE)).children(e.detail_long.clone().or(e.detail.clone()).map(|d| label(d, 13.0, 600.0, white(0.9)).wrap().max_lines(2).align(Align::Center).max_w(150.0)));
+                mid = mid.child(label(x, size, 800.0, Color::WHITE)).children(e.detail_long.clone().or(e.detail.clone()).filter(|d| d != "Final").map(|d| label(d, 13.0, 600.0, white(0.9)).wrap().max_lines(2).align(Align::Center).max_w(150.0)));
             }
             None => mid = mid.child(label(when(e, e.live).0, 21.0, 700.0, Color::WHITE)),
         }
@@ -330,15 +334,13 @@ fn scoreboard(s: &State, e: Ev, w: f32) -> El {
     }
     let used = if previewed { HIGH * 16.0 / 9.0 } else if w > 950.0 { 320.0 } else { 260.0 } + if previewed && !lines { 320.0 } else { 0.0 };
     // What's left is shared by the periods and the players, neither stretched across a wide window.
-    let two = lines && !e.leaders.is_empty();
     let left = w - 40.0 - used - 40.0;
-    let part = if two { ((left - 40.0) / 2.0).min(380.0) } else { left.min(420.0) };
-    if part > 180.0 {
-        if lines { parts.push(col().w(part).child(periods_view(e, part))); }
-        if !e.leaders.is_empty() { parts.push(col().w(part).child(leaders_view(e, part))); }
-    }
+    let players = !e.leaders.is_empty() && players_fit(w);
+    let part = if players { 250.0 } else { left.min(420.0) };
+    if lines { parts.push(col().w(part).child(periods_view(e, part))); }
+    if players { let rest = (left - if lines { part + 40.0 } else { 0.0 }).min(400.0); parts.push(col().w(rest).child(leaders_view(e, rest))); }
     let remind = reminders(s, e);
-    if !remind.is_empty() { parts.push(col().w(left.min(430.0)).children(remind)); }
+    if !remind.is_empty() { parts.push(col().w(left.min(520.0)).children(remind)); }
     let row = row().w_full().h(HIGH).items_center().justify_between().children(parts);
     backing(s, el().w(w).radius(9.0).clip_rounded(9.0), e).child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(black(0.3)).inert()).child(col().w(w).px(20.0).pt(10.0).pb(12.0).gap(4.0).child(head).child(row))
 }
@@ -996,8 +998,8 @@ fn leaders_view(e: Ev, w: f32) -> El {
 /// In `Guide::more` when a panel's table shows every team.
 const WHOLE_TABLE: &str = "whole-table";
 
-/// The league table holding these teams, asked for when it first shows; when `near`, only their places in it and those
-/// beside them until it's opened.
+/// The league table holding these teams, asked for when it first shows; when `near`, only their places in it (and those
+/// beside them, in one table) until it's opened.
 fn table_view(s: &State, e: Ev, w: f32, near: bool) -> El {
     let key = e.sport.clone();
     let holder = || col().key("game-table").w_full().gap(4.0);
@@ -1011,14 +1013,17 @@ fn table_view(s: &State, e: Ev, w: f32, near: bool) -> El {
     let whole = !near || s.live.more.contains(WHOLE_TABLE);
     let mut out = holder().pt(4.0);
     let ours = |id: &str| e.sides.iter().any(|x| x.id == id);
-    for t in tables.iter().filter(|t| tables.len() == 1 || t.teams.iter().any(|r| ours(&r.0.id))) {
+    let shown: Vec<&Table> = tables.iter().filter(|t| tables.len() == 1 || t.teams.iter().any(|r| ours(&r.0.id))).collect();
+    // Two sides of different tables are only their own lines: with their neighbours they'd set the whole card's height.
+    let around = if shown.len() > 1 { 0 } else { 1 };
+    for t in shown {
         let (each, gap) = if w < 420.0 { (36.0, 5.0) } else { (52.0, 10.0) };
         let mut head = row().w_full().h(30.0).pr(8.0).gap(gap).items_center().child(label(t.name.clone(), size, 700.0, c(INK)).truncate().grow(1.0).shrink());
         for x in &t.columns { head = head.child(row().w(each).justify_end().child(label(x.clone(), size - 1.5, 500.0, c(DIM)))); }
         out = out.child(head);
         let spots: Vec<usize> = t.teams.iter().enumerate().filter(|(_, r)| ours(&r.0.id)).map(|x| x.0).collect();
         for (n, (r, values)) in t.teams.iter().enumerate() {
-            if !whole && !spots.iter().any(|x| x.abs_diff(n) <= 1) { continue; }
+            if !whole && !spots.iter().any(|x| x.abs_diff(n) <= around) { continue; }
             let mut line = row().w_full().h(high).px(8.0).gap(gap).radius(8.0).items_center().fill(white(if ours(&r.id) { 0.12 } else { 0.0 }))
                 .child(label((n + 1).to_string(), size - 1.0, 500.0, c(DIM)).w(20.0)).child(image(s, r.logo.as_deref(), high * 0.6, high * 0.6)).child(label(r.short.clone(), size, 600.0, c(INK)).truncate().grow(1.0).shrink());
             for x in values { line = line.child(row().w(each).justify_end().child(label(x.clone(), size - 1.0, 500.0, white(0.82)))); }
