@@ -1,5 +1,5 @@
-//! Signing in: an emailed code, or a password where the account server still works that way, and the recovery code a
-//! new account is given. A device that's signed in can let this one in at any of these steps with the code it shows.
+//! Signing in: an emailed code, or a password where the account server still works that way, and a new recovery code.
+//! Accounts are made online, on the account server's page, which lets this device in at the end. A device that's signed in can let this one in at any of these steps with the code it shows.
 use super::*;
 use crate::SignStep;
 
@@ -40,14 +40,16 @@ fn step(s: &State, w: f32) -> El {
     let mut links = row().gap(4.0).flex_wrap().justify_center();
     match s.sign_step {
         SignStep::Email | SignStep::Scan => {
-            body = body.child(heading("Sign in or sign up", w)).child(words("Enter your email and we’ll send you a code. A new address gets a new account.", w))
+            body = body.child(heading("Sign in", w)).child(words("Enter your email and we’ll send you a code.", w))
                 .child(field(&s.email, "sign-email", "Email", w, |s| &mut s.email)).child(go(s, "Continue", w));
             links = links.child(link("sign-by-password", "Use a password", |s, tx| s.sign_in_step(SignStep::Password, tx)));
+            if !on_tv() { links = links.child(link("sign-up", "New here? Sign up online", |s, tx| s.sign_up(tx))); }
         }
         SignStep::Code => {
             body = body.child(heading("Check your email", w)).child(words(format!("Enter the six digits sent to {}. They work for ten minutes.", s.email.text.trim()), w))
                 .child(field(&s.sign_code, "sign-code", "Six-digit code", w, |s| &mut s.sign_code)).child(go(s, "Sign in", w));
             links = links.child(link("sign-again", "Send another", |s, tx| s.ask_sign_in_code(tx))).child(link("sign-other", "Change email", |s, tx| s.sign_in_step(SignStep::Email, tx)));
+            if !on_tv() { links = links.child(link("sign-up", "Sign up online", |s, tx| s.sign_up(tx))); }
         }
         SignStep::Locked => {
             body = body.child(heading("Unlock your account", w)).child(words("Your playlists and history are locked so only your devices can open them. Do one of these:", w));
@@ -73,6 +75,13 @@ fn step(s: &State, w: f32) -> El {
             if s.sign_codes == Some(true) { links = links.child(link("sign-by-code", "Email me a code instead", |s, tx| s.sign_in_step(SignStep::Email, tx))); }
         }
     }
+    if s.sign_up_open {
+        let check = s.account.as_ref().and_then(|a| a.pairing.as_ref()).map(|p| p.fingerprint.trim()).filter(|f| !f.is_empty());
+        body = body.child(words(match check {
+            Some(f) => format!("Finish in your browser. When it asks to let this device in, check it says {f}."),
+            None => "Finish in your browser, then sign in here.".to_string(),
+        }, w));
+    }
     if let Some(n) = &s.sign_in_note { body = body.child(label(n.clone(), if on_tv() { 12.0 } else { 13.5 }, 500.0, c(0xFFB4A6)).wrap().max_w(w).align(Align::Center)); }
     body.child(links)
 }
@@ -86,7 +95,7 @@ fn own_code(s: &State, w: f32, qr: f32) -> El {
     };
     // Where codes are emailed, the same QR code opens a page that makes an account in a browser and signs this device in.
     let online = s.sign_codes == Some(true);
-    body = body.child(words(if online { "Scan this with your phone’s camera. You can make your account there, without an app." }
+    body = body.child(words(if online { "Scan this with your phone’s camera to sign up or sign in. You don’t need an app." }
             else { "On a device that’s signed in, open Settings, then Account & devices. Scan this, or type the code." }, w))
         .child(qr_block_sized(&p.qr, qr)).child(label(pair_code_text(&p.code), if on_tv() { 26.0 } else { 24.0 }, 700.0, Color::WHITE));
     if online { body = body.child(words(format!("Or go to {} and type the code", net::SET_UP_AT), w)); }
@@ -99,7 +108,7 @@ pub(super) fn page(s: &State, w: f32, h: f32) -> El {
     let wide = !on_tv() && !cfg!(target_os = "android") && !forced_phone() && w >= 820.0;
     let body = if on_tv() && s.sign_step == SignStep::Scan {
         let qr = if h < 408.0 { tv_metrics::SIGNIN_QR_SMALL } else if h < tv_metrics::SHORT_PAGE_H { tv_metrics::SIGNIN_QR } else { tv_metrics::SIGNIN_QR_LARGE };
-        col().items_center().gap(9.0).child(heading(if s.sign_codes == Some(true) { "Sign in or sign up" } else { "Sign in to jaskTV" }, 500.0)).child(own_code(s, tv_metrics::SIGNIN_TEXT_MAX_W, qr))
+        col().items_center().gap(9.0).child(heading(if s.sign_codes == Some(true) { "Sign up or sign in" } else { "Sign in to jaskTV" }, 500.0)).child(own_code(s, tv_metrics::SIGNIN_TEXT_MAX_W, qr))
             .child(link("sign-by-email", "Use your email instead", |s, tx| s.sign_in_step(if s.sign_codes == Some(false) { SignStep::Password } else { SignStep::Email }, tx)))
     } else if wide && s.sign_step != SignStep::Locked {
         row().gap(64.0).items_center().child(step(s, tw)).child(el().w(1.0).h(300.0).fill(white(0.12)))

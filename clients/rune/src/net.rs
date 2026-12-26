@@ -171,8 +171,9 @@ pub fn cached_view(key: &str) -> Option<String> {
     { let _ = key; None }
 }
 
-/// Where a TV sends someone who has no app: the account server by its short name, to be typed.
+/// The account server's page by its short name, for typing: where a TV's code goes, and where an account is made.
 pub const SET_UP_AT: &str = "jasktv.jask-aran.com/pair";
+pub const SIGN_UP_AT: &str = "jasktv.jask-aran.com/join";
 
 /// The account server a fresh embedded core joins (the home core's, until accounts move).
 #[cfg(not(target_arch = "wasm32"))]

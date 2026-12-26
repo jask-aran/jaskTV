@@ -476,6 +476,9 @@ pub(crate) enum SignStep {
 pub struct Pairing {
     pub code: String,
     pub fingerprint: String,
+    /// What the QR code opens: the account server's page, with this device's code and key.
+    #[serde(default)]
+    pub link: String,
     /// The QR code, one string per row, '1' for a dark module.
     #[serde(default)]
     pub qr: Vec<String>,
@@ -560,6 +563,15 @@ fn auto_approve_staged(was_in_account: bool, in_account: bool, staged_code: &str
 /// kept forever by the poll's narrower re-ask gates. The window ends early once
 /// the account's content has actually landed ([account_sync_settled]).
 pub(crate) const ACCOUNT_SYNC_SECS: f64 = 300.0;
+
+/// The page an account is made on, from this device's pairing link when it has one. Not that link itself: a phone with this
+/// app opens it here instead of in a browser.
+fn sign_up_page(pairing: Option<&str>) -> String {
+    match pairing.and_then(|l| l.split_once("/pair#")) {
+        Some((server, device)) => format!("{server}/join#{device}"),
+        None => format!("https://{}", net::SIGN_UP_AT),
+    }
+}
 
 /// The code in an email's link to this app ("https://<account server>/open/123456").
 fn emailed_code(url: &str) -> Option<&str> {
@@ -921,6 +933,8 @@ pub struct State {
     /// Unlocking with the password rather than the recovery code, and whether the account has one.
     pub(crate) sign_password: bool,
     pub(crate) sign_has_password: bool,
+    /// The sign-up page was opened in a browser, and lets this device in when it's done.
+    pub(crate) sign_up_open: bool,
     /// Sign-in answers from before the page was left or a step went back are ignored.
     sign_asked: u64,
     /// A recovery code to show until it's been saved.
@@ -3180,6 +3194,7 @@ impl State {
         self.signing_in = false;
         self.sign_asked += 1;
         self.sign_codes = None;
+        self.sign_up_open = false;
         self.load_sign_in_methods();
         // Ask for the current pairing code at once; poll keeps it fresh while the page is open.
         self.account_at = -10.0;
@@ -3193,6 +3208,13 @@ impl State {
             s.sign_codes = Some(r.is_ok_and(|v| v["codes"] == true));
             if s.sign_codes == Some(false) && s.sign_step == SignStep::Email { s.sign_step = SignStep::Password; }
         });
+    }
+
+    /// Accounts are made online: opens that page in a browser, with this device's code so it's let in at the end.
+    pub(crate) fn sign_up(&mut self, tx: &mut Tx) {
+        let page = sign_up_page(self.account.as_ref().and_then(|a| a.pairing.as_ref()).map(|p| p.link.as_str()));
+        self.sign_up_open = tx.open_url(&page).is_ok();
+        self.sign_in_note = (!self.sign_up_open).then(|| format!("Couldn’t open your browser. Go to {}", net::SIGN_UP_AT));
     }
 
     /// Goes to a step of signing in.
@@ -9080,7 +9102,7 @@ fn first_state(handle: AppHandle<State>, prefs: prefs::Prefs, prefs_note: Option
         dest: Dest::Home,
         query: TextEdit::new(""),
         account: None, account_at: -10.0, account_sync_until: 0.0, email: TextEdit::new(""), password: TextEdit::new("").secure(),
-        sign_in_note: None, signing_in: false, sign_step: SignStep::Email, sign_codes: None, sign_code: TextEdit::new(""), sign_recovery: TextEdit::new(""), sign_password: false, sign_has_password: false, sign_asked: 0, recovery: None, recovery_copied: false, show_sign_in: false, pending_open_url: None,
+        sign_in_note: None, signing_in: false, sign_step: SignStep::Email, sign_codes: None, sign_code: TextEdit::new(""), sign_recovery: TextEdit::new(""), sign_password: false, sign_has_password: false, sign_up_open: false, sign_asked: 0, recovery: None, recovery_copied: false, show_sign_in: false, pending_open_url: None,
         playlists: None, playlist_note: None, adding_playlist: false, pl_kind: 0,
         pl_name: TextEdit::new(""), pl_url: TextEdit::new(""), pl_user: TextEdit::new(""),
         pl_pass: TextEdit::new("").secure(), pl_mac: TextEdit::new(""),
@@ -10070,6 +10092,12 @@ mod tests {
     }
 
     #[test]
+    fn signing_up_takes_this_devices_code_to_the_web_page() {
+        assert_eq!(sign_up_page(Some("https://a.invalid/pair#c=ABCD2345&k=KEY")), "https://a.invalid/join#c=ABCD2345&k=KEY");
+        assert!(sign_up_page(None).ends_with("/join") && sign_up_page(Some("")).starts_with("https://"));
+    }
+
+    #[test]
     fn an_emails_link_gives_only_a_six_digit_code() {
         assert_eq!(emailed_code("https://example.invalid/open/482913"), Some("482913"));
         assert_eq!(emailed_code("https://example.invalid/open/482913?x=1"), Some("482913"));
@@ -10083,13 +10111,13 @@ mod tests {
         let signing = Account {
             account: "signing_in".into(),
             account_message: "waiting".into(),
-            pairing: Some(Pairing { code: "AAAA".into(), fingerprint: "old".into(), qr: vec!["1".into()] }),
+            pairing: Some(Pairing { code: "AAAA".into(), fingerprint: "old".into(), link: String::new(), qr: vec!["1".into()] }),
             save_recovery: false,
         };
         let refreshed = Account {
             account: "signing_in".into(),
             account_message: "new code".into(),
-            pairing: Some(Pairing { code: "BBBB".into(), fingerprint: "new".into(), qr: vec!["0".into()] }),
+            pairing: Some(Pairing { code: "BBBB".into(), fingerprint: "new".into(), link: String::new(), qr: vec!["0".into()] }),
             save_recovery: false,
         };
         assert!(signing != refreshed);
