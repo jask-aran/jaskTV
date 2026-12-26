@@ -526,7 +526,12 @@ fn cricket(sport: &Sport, v: &Value, now: i64) -> Vec<SportEvent> {
             let today = (days > 1 && started).then(|| format!("Day {}", day + 1));
             let stage = match status {
                 "in" if stumps => Some(format!("{}, stumps", today.unwrap_or_else(|| "Play over".into()))),
-                "in" => [today, so_far].into_iter().flatten().reduce(|a, b| format!("{a}, {b}")),
+                "in" => {
+                    // "Match delayed by rain": else a score that stands still looks like a broken one.
+                    let summary = text(&event["fullStatus"]["summary"]).or_else(|| text(&event["summary"])).unwrap_or("").to_lowercase();
+                    let held = summary.contains("delay").then(|| if summary.contains("rain") { "rain delay" } else { "play delayed" }.to_string());
+                    [today, held.or(so_far)].into_iter().flatten().reduce(|a, b| format!("{a}, {b}"))
+                }
                 "post" => owned(&event["fullStatus"]["summary"]).or_else(|| owned(&event["summary"])),
                 _ => None,
             };
@@ -593,6 +598,8 @@ mod tests {
         assert_eq!(night.session.as_deref(), Some("1st Test · Day 4"));
         assert_eq!(night.start, utc("2026-11-17T08:00Z").unwrap());
         assert!(test("in", "Stumps", "2026-11-18T18:00Z").finished);
+        let rain = test("in", "Match delayed by rain", "2026-11-16T12:00Z");
+        assert!(rain.live && rain.stage.as_deref().is_some_and(|s| s.ends_with("rain delay")), "{:?}", rain.stage);
     }
 
     #[test]

@@ -1131,7 +1131,7 @@ impl State {
                 match r {
                     Ok(mut f) => {
                         // Pictures come once the catalogue has been read, a minute or so after a start.
-                        g.tv_at = s.clock + if f.loading { 2.0 } else if f.art.is_empty() || f.guide_loading { 20.0 } else { 300.0 };
+                        g.tv_at = s.clock + if f.loading { 2.0 } else if f.guide_loading { 5.0 } else if f.art.is_empty() { 20.0 } else { 300.0 };
                         f.loaded = true;
                         g.tv = f;
                     }

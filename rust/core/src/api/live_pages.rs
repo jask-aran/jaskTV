@@ -391,12 +391,28 @@ pub(super) fn tv(core: &Core) -> Value {
     }
     let shown = Shown { all: &all, stations: &stations, now: now_ms() };
     let mut v = tv_page(&shown, &from.regions, &mine, index.as_deref());
+    // After a start the guide takes longer to read than the channels: the last answer's programmes until it has.
+    if guide_loading && stations.iter().all(|s| s.schedules.is_empty()) {
+        if let Some(last) = core.api.views.get(VIEW).filter(|last| same_channels(last, &v)) {
+            v = last;
+        }
+    }
     v["guide_loading"] = json!(guide_loading);
     if !guide_loading {
         core.api.views.put(VIEW, &v);
     }
     *held = Some((from, Instant::now(), Arc::new(v.clone())));
     v
+}
+
+/// Whether two answers are of the same countries and lead with the same channels: else the older one would undo a
+/// change the viewer has just made.
+fn same_channels(a: &Value, b: &Value) -> bool {
+    let names = |v: &Value| -> Vec<Value> {
+        let lists = [&v["lead"], &v["main"]].into_iter().filter_map(Value::as_array).flatten();
+        lists.filter_map(Value::as_u64).map(|i| v["cards"][i as usize]["name"].clone()).collect()
+    };
+    a["regions"] == b["regions"] && a["mine"] == b["mine"] && names(a) == names(b)
 }
 
 fn tv_page(shown: &Shown, homes: &[String], mine: &[(usize, String)], index: Option<&Index>) -> Value {
@@ -668,5 +684,20 @@ pub(super) fn set_mytv(core: &Core, body: Option<&[u8]>) -> (u16, Value) {
     match result {
         Ok(()) => (200, json!({ "ok": true })),
         Err(e) => (400, json!({ "error": e })),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_saved_page_stands_in_only_for_the_same_channels() {
+        let page = |region: &str, lead: &str, programmes: usize| {
+            json!({"regions": [region], "mine": true, "lead": [1], "main": [0], "cards": [{"name": "SBS"}, {"name": lead, "on": vec![0; programmes]}]})
+        };
+        assert!(same_channels(&page("AU", "Fox Cricket", 4), &page("AU", "Fox Cricket", 0)));
+        assert!(!same_channels(&page("AU", "Fox Cricket", 4), &page("AU", "ABC TV", 0)));
+        assert!(!same_channels(&page("GB", "Fox Cricket", 4), &page("AU", "Fox Cricket", 0)));
     }
 }
