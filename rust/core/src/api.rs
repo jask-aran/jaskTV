@@ -38,7 +38,7 @@ mod remote_media;
 mod servers;
 mod source_policy;
 mod sources;
-use gate::{Kind, Lease, GATE};
+use gate::{Kind, Lease, Leave, GATE};
 use source_policy::SourcePolicy;
 mod warm;
 mod whats_on;
@@ -53,6 +53,8 @@ pub struct Api {
     remote_media: remote_media::RemoteMedia,
     warm: warm::Warmer,
     series_loads: crate::flight::Flights<Arc<Value>>,
+    /// Files whose details are being read for a page: whoever else asks meanwhile shares the answer.
+    probe_loads: crate::flight::Flights<Value>,
     index: RwLock<Option<Arc<Index>>>,
     building: AtomicBool,
     index_wait: Mutex<()>,
@@ -956,6 +958,7 @@ impl Api {
             remote_media: remote_media::RemoteMedia::new(dir.join("remote-media.cache")),
             warm: warm::Warmer::default(),
             series_loads: crate::flight::Flights::new(),
+            probe_loads: crate::flight::Flights::new(),
             index: RwLock::new(None),
             building: AtomicBool::new(false),
             index_wait: Mutex::new(()),
@@ -1450,6 +1453,7 @@ impl Api {
             // Who is using each playlist, over every device of the account (logins.rs).
             ["logins"] => return Some((200, crate::logins::view(core))),
             ["logins", "use"] => return Some(crate::logins::used(core, body)),
+            ["logins", "claim"] => return Some(crate::logins::claimed(core, body)),
             ["devices", id, "command"] => {
                 return Some(
                     match body.and_then(|b| serde_json::from_slice::<Value>(b).ok()) {
@@ -2901,6 +2905,23 @@ impl Api {
         if let Some(v) = known() {
             return Some(v);
         }
+        let Ask::Look(wait) = ask else { return self.read_probe(core, ix, key, ask, by) };
+        self.probe_loads.get(key.into(), || {
+            if let Some(v) = known() {
+                return Some(v);
+            }
+            let started = Instant::now();
+            // The home server reads for every device; a phone couldn't itself.
+            if let Some(v) = core.link.in_app().then(|| crate::logins::details(core, key)).flatten() {
+                self.probes.lock().unwrap().insert(key.to_string(), v);
+                self.probes_rev.fetch_add(1, Ordering::Relaxed);
+                return known();
+            }
+            self.read_probe(core, ix, key, Ask::Look(wait.saturating_sub(started.elapsed())), by)
+        })
+    }
+
+    fn read_probe(&self, core: &Core, ix: &Index, key: &str, ask: Ask, by: Option<std::net::IpAddr>) -> Option<Value> {
         let (input, agent) = self.source(core, ix, key)?;
         let (_, ffprobe) = crate::skips::tools()?;
         let mut c = std::process::Command::new(ffprobe);
@@ -2920,10 +2941,6 @@ impl Api {
             }
             (Some(login), Ask::Look(wait)) => {
                 let lease = background(core, login, Kind::Look, wait)?;
-                // Another request may have read it while this one waited.
-                if let Some(v) = known() {
-                    return Some(v);
-                }
                 run(&lease.stop, &mut c)?
             }
             (Some(login), Ask::Idle) => {
@@ -4350,9 +4367,24 @@ fn login_of(core: &Core, key: &str) -> Option<String> {
     })
 }
 
-/// A playlist login for background work, once the account reports no stream open (gate.rs).
+/// A playlist login for background work, once no device of the account is on it (logins.rs) and the account reports no
+/// stream open (gate.rs).
 fn background(core: &Core, login: &str, kind: Kind, wait: Duration) -> Option<Lease<'static>> {
-    GATE.background(login, kind, wait, || core.provider.idle_ok(login))
+    GATE.background(login, kind, wait, |free| {
+        if core.link.in_app() {
+            // The home server knows of every device, and asks the provider itself.
+            if let Some(leave) = crate::logins::claim(core, login, kind) {
+                return if leave { Leave::Yes } else { Leave::No };
+            }
+        } else if !crate::logins::free_of_others(login) {
+            return Leave::No;
+        }
+        if free || core.provider.idle_ok(login) {
+            Leave::Yes
+        } else {
+            Leave::Counted
+        }
+    })
 }
 
 /// A Location header for an address from a playlist or a provider. What a header can't carry (spaces, line breaks,

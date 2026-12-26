@@ -8,7 +8,7 @@
 //! Nothing here holds up a play: the app's core tells from a thread of its own, and with no server to tell, each core
 //! goes by what it knows itself (api/gate.rs). Rows name devices, titles and playlists, never a login or an address.
 
-use crate::api::gate::GATE;
+use crate::api::gate::{Kind, GATE};
 use crate::{handoff::CastItem, Core};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -154,6 +154,11 @@ impl State {
         }
         self.rows.retain(|_, rows| !rows.is_empty());
         self.ended.retain(|_, e| now.saturating_duration_since(e.at) < GIVE_UP);
+    }
+
+    /// Whether a device other than `but` uses `login` in a way background work must leave alone.
+    fn used_by_others(&self, login: &str, but: &str, now: Instant) -> bool {
+        self.rows.get(login).into_iter().flatten().any(|r| r.device != but && (!r.open.kind.watched() || r.blocks(now)))
     }
 
     /// Logins someone other than `but` is watching on.
@@ -316,6 +321,82 @@ pub fn used(core: &Core, body: Option<&[u8]>) -> (u16, Value) {
     (200, json!({ "leave": leave }))
 }
 
+/// The server's own background work: whether no other device is on `login`.
+pub fn free_of_others(login: &str) -> bool {
+    let mut state = LOGINS.state.lock().unwrap();
+    let now = Instant::now();
+    state.sweep(now);
+    !state.used_by_others(login, "", now)
+}
+
+/// A row that stands for a claim until its device tells what it opened with it.
+const CLAIM: &str = "claim";
+
+/// POST /api/logins/claim on the server: {device, name, playlist, kind}: may that device open a connection for
+/// background work now? {"leave": bool}. One device at a time gets it; the rest wait or do without.
+pub fn claimed(core: &Core, body: Option<&[u8]>) -> (u16, Value) {
+    #[derive(Deserialize)]
+    struct Claim {
+        device: String,
+        #[serde(default)]
+        name: String,
+        playlist: String,
+        kind: Use,
+    }
+    let Some(c) = body.and_then(|b| serde_json::from_slice::<Claim>(b).ok()).filter(|c| !c.device.is_empty() && !c.kind.watched()) else {
+        return (400, json!({ "error": "expected {device, name, playlist, kind}" }));
+    };
+    let Some(login) = core.api.login_of_playlist(core, &c.playlist).filter(|_| !core.link.in_app()) else {
+        return (404, json!({ "error": "no such playlist here" }));
+    };
+    let device = clip(&c.device, 80);
+    let kind = if c.kind == Use::Details { Kind::Look } else { Kind::Idle };
+    let just_ended = {
+        let mut state = LOGINS.state.lock().unwrap();
+        let now = Instant::now();
+        state.sweep(now);
+        if state.used_by_others(&login, &device, now) {
+            return (200, json!({ "leave": false }));
+        }
+        // Put down first, checked second: the server's own work looks here after taking its place in the gate.
+        let open = Open { id: CLAIM.into(), kind: c.kind, playlist: c.playlist, title: String::new(), detail: String::new(), paused: None };
+        let rows = state.rows.entry(login.clone()).or_default();
+        // Its last file may have closed a moment ago, before it said so.
+        let its_own = rows.iter().any(|r| r.device == device);
+        rows.retain(|r| r.device != device || r.open.id != CLAIM);
+        rows.push(Row { device: device.clone(), name: clip(&c.name, 60), open, since: now, heard: now, paused: None });
+        its_own || state.ended.get(&login).is_some_and(|e| now.saturating_duration_since(e.at) < state.linger())
+    };
+    let free = || match core.provider.count(&login, ASK) {
+        Some(0) => true,
+        // What is counted is the stream that ended last: a page's next file doesn't wait for that.
+        Some(1) => just_ended && kind == Kind::Look,
+        _ => false,
+    };
+    let leave = GATE.make_way(&login, kind) && free();
+    if !leave {
+        if let Some(rows) = LOGINS.state.lock().unwrap().rows.get_mut(&login) {
+            rows.retain(|r| r.device != device || r.open.id != CLAIM);
+        }
+    }
+    (200, json!({ "leave": leave }))
+}
+
+/// An app's core, before background work on `login`: does the home server let it? None: there is none to ask.
+pub(crate) fn claim(core: &Core, login: &str, kind: Kind) -> Option<bool> {
+    let (device, _) = core.link.identity()?;
+    let kind = if kind == Kind::Look { Use::Details } else { Use::Idle };
+    let playlist = core.api.playlist_of_login(core, login)?;
+    let v = post(core, "claim", &json!({ "device": device, "name": core.link.name(), "playlist": playlist, "kind": kind }), Duration::from_secs(4))?;
+    v["leave"].as_bool()
+}
+
+/// What a file is, from the home server, which reads it once for every device. None: it doesn't know, or not soon.
+pub fn details(core: &Core, key: &str) -> Option<Value> {
+    let v = ask(core, |base| AGENT.get(&format!("{base}/api/probe?k={}", crate::search::enc(key))), None, Duration::from_secs(8))?;
+    v["duration"].is_number().then_some(v)
+}
+
 /// Everything this core has open, as (login, what). In an app its player's own word comes first: the gate only knows
 /// that a player was sent somewhere, not that it closed.
 fn here(core: &Core) -> Vec<(String, Open)> {
@@ -368,32 +449,47 @@ pub fn served(core: &Core) -> bool {
     up
 }
 
-/// One request to the server, at the first of its addresses that answers; that one is asked first the next time.
-fn ask(core: &Core, body: Option<&Value>) -> Option<Value> {
-    static AGENT: std::sync::LazyLock<ureq::Agent> = std::sync::LazyLock::new(|| {
-        ureq::AgentBuilder::new().redirects(0).timeout_connect(Duration::from_millis(1500)).timeout(Duration::from_secs(4)).build()
-    });
+static AGENT: std::sync::LazyLock<ureq::Agent> =
+    std::sync::LazyLock::new(|| ureq::AgentBuilder::new().redirects(0).timeout_connect(Duration::from_millis(1500)).build());
+
+/// One request to the server, at the first of its addresses that answers; that one is asked first the next time. When
+/// none does, nobody waits for it again for half a minute.
+fn ask(core: &Core, request: impl Fn(&str) -> ureq::Request, body: Option<&Value>, within: Duration) -> Option<Value> {
     static LAST: Mutex<String> = Mutex::new(String::new());
+    static AWAY: Mutex<Option<Instant>> = Mutex::new(None);
+    if AWAY.lock().unwrap().is_some_and(|at| at.elapsed() < Duration::from_secs(30)) {
+        return None;
+    }
     let (secret, mut bases) = server(core)?;
     let last = LAST.lock().unwrap().clone();
     bases.sort_by_key(|b| *b != last);
     for base in bases {
-        let auth = format!("Bearer {secret}");
+        let r = request(&base).timeout(within).set("Authorization", &format!("Bearer {secret}"));
         let r = match body {
-            Some(v) => AGENT.post(&format!("{base}/api/logins/use")).set("Authorization", &auth).send_string(&v.to_string()),
-            None => AGENT.get(&format!("{base}/api/logins")).set("Authorization", &auth).call(),
+            Some(v) => r.send_string(&v.to_string()),
+            None => r.call(),
         };
         match r {
             Ok(r) => {
                 *LAST.lock().unwrap() = base;
                 return r.into_json().ok();
             }
-            // It answered, but doesn't know this (an older server) or us: its other addresses won't either.
+            // It answered, but not with that (an older server, or it can't say): its other addresses won't either.
             Err(ureq::Error::Status(..)) => return None,
+            Err(ureq::Error::Transport(t)) if !matches!(t.kind(), ureq::ErrorKind::ConnectionFailed | ureq::ErrorKind::Dns) => return None,
             Err(_) => {}
         }
     }
+    *AWAY.lock().unwrap() = Some(Instant::now());
     None
+}
+
+fn post(core: &Core, what: &str, body: &Value, within: Duration) -> Option<Value> {
+    ask(core, |base| AGENT.post(&format!("{base}/api/logins/{what}")), Some(body), within)
+}
+
+fn get(core: &Core, within: Duration) -> Option<Value> {
+    ask(core, |base| AGENT.get(&format!("{base}/api/logins")), None, within)
 }
 
 /// An app's core: tells the server what is open here when that changes, and again while anything is.
@@ -429,7 +525,7 @@ fn tell(core: &Core) {
             continue;
         }
         let Some((device, _)) = core.link.identity() else { continue };
-        let answer = ask(core, Some(&json!({ "device": device, "name": core.link.name(), "open": open })));
+        let answer = post(core, "use", &json!({ "device": device, "name": core.link.name(), "open": open }), Duration::from_secs(4));
         at = Instant::now();
         let Some(answer) = answer else {
             // No server, or an old one: as before there was one. What is open is told again when it is back.
@@ -492,7 +588,7 @@ fn watch(core: &Core) {
 /// it says what it knows itself (`"server": false`).
 pub fn view(core: &Core) -> Value {
     if core.link.in_app() {
-        if let Some(v) = ask(core, None).filter(|v| v["logins"].is_array()) {
+        if let Some(v) = get(core, Duration::from_secs(4)).filter(|v| v["logins"].is_array()) {
             return v;
         }
     }
@@ -598,6 +694,18 @@ mod tests {
         assert_eq!(s.watched(None, after(16)), ["a"], "it went on");
         s.set("tv", "TV", paused(16 * 60), |_| true, after(17));
         assert!(s.watched(None, after(17)).is_empty(), "a core knows since when");
+    }
+
+    #[test]
+    fn one_device_at_a_time_reads_in_the_background() {
+        let (mut s, t) = (State::default(), Instant::now());
+        assert!(!s.used_by_others("a", "tv", t));
+        s.set("tv", "TV", vec![open("claim", Use::Details, "")], |_| true, t);
+        assert!(!s.used_by_others("a", "tv", t) && s.used_by_others("a", "phone", t) && !s.used_by_others("b", "phone", t));
+        let mut paused = open("player", Use::Play, "X");
+        paused.1.paused = Some(PAUSED.as_secs());
+        s.set("tv", "TV", vec![paused], |_| true, t);
+        assert!(!s.used_by_others("a", "phone", t), "paused for long: not in the way");
     }
 
     #[test]

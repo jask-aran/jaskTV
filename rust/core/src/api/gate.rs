@@ -37,6 +37,16 @@ const AWAY: Duration = Duration::from_secs(25);
 
 pub(crate) static GATE: LazyLock<Gate> = LazyLock::new(|| Gate::new(crate::skips::playback_wanted, crate::skips::idle_rests));
 
+/// Whether background work may open a connection now.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Leave {
+    Yes,
+    /// The account counts a stream; it may be our own last one.
+    Counted,
+    /// Someone of ours uses it, or it can't be known.
+    No,
+}
+
 /// Background work, least important first.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub(crate) enum Kind {
@@ -306,6 +316,28 @@ impl Gate {
         }
     }
 
+    /// Another device's core wants `login` for background work: whether nothing here is on it. Fingerprinting leaves it
+    /// for a page someone looks at, and is gone when this returns.
+    pub fn make_way(&self, login: &str, kind: Kind) -> bool {
+        let until = Instant::now() + CLOSING;
+        let mut state = self.state.lock().unwrap();
+        loop {
+            if state.playing(login, (self.wanted)()) {
+                return false;
+            }
+            match state.logins.get(login).and_then(|l| l.holder.as_ref()) {
+                None => return true,
+                Some(h) if h.kind < kind => h.stop.stop(),
+                Some(_) => return false,
+            }
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            state = self.changed.wait_timeout(state, left).unwrap().0;
+        }
+    }
+
     /// Everything open here now, as far as core knows.
     pub fn held(&self) -> Vec<Held> {
         let wanted = (self.wanted)();
@@ -419,9 +451,10 @@ impl Gate {
         Some(Streaming { gate: self, id, stop, look })
     }
 
-    /// Waits up to `wait` for the login, then holds it for background work. `idle` asks the provider whether the
-    /// account has no stream open. None: something plays, or the login is in use.
-    pub fn background(&self, login: &str, kind: Kind, wait: Duration, idle: impl Fn() -> bool) -> Option<Lease<'_>> {
+    /// Waits up to `wait` for the login, then holds it for background work, if `leave` says so: it asks the home server
+    /// or the provider, and is told whether the account was found free moments ago. None: something plays, or the login
+    /// is in use.
+    pub fn background(&self, login: &str, kind: Kind, wait: Duration, leave: impl Fn(bool) -> Leave) -> Option<Lease<'_>> {
         let deadline = Instant::now() + wait;
         let mut state = self.state.lock().unwrap();
         let (mut lease, free, lagging) = loop {
@@ -452,12 +485,12 @@ impl Gate {
             state = self.changed.wait_timeout(state, left.min(Duration::from_millis(250))).unwrap().0;
         };
         drop(state);
-        if !free {
-            // Held first, asked second: nothing else here can open one in between. The account goes on counting the
-            // connection we closed last: a page's next file doesn't wait for that, fingerprinting has the time to.
-            if !idle() && !(lagging && kind == Kind::Look) {
-                return None;
-            }
+        // Held first, asked second: nothing else here can open one in between. The account goes on counting the
+        // connection we closed last: a page's next file doesn't wait for that, fingerprinting has the time to.
+        match leave(free) {
+            Leave::Yes => {}
+            Leave::Counted if lagging && kind == Kind::Look => {}
+            _ => return None,
         }
         if !lease.ok() {
             return None;
@@ -786,28 +819,28 @@ mod tests {
     #[test]
     fn background_work_waits_for_a_free_account() {
         let g = quiet();
-        assert!(g.background("a", Kind::Idle, NOW, || false).is_none(), "the account has a stream open");
-        let lease = g.background("a", Kind::Idle, NOW, || true).expect("free");
-        assert!(g.background("a", Kind::Idle, NOW, || true).is_none(), "one at a time");
-        assert!(g.background("b", Kind::Idle, NOW, || true).is_some(), "another login is its own");
+        assert!(g.background("a", Kind::Idle, NOW, |_| Leave::Counted).is_none(), "the account has a stream open");
+        let lease = g.background("a", Kind::Idle, NOW, |_| Leave::Yes).expect("free");
+        assert!(g.background("a", Kind::Idle, NOW, |_| Leave::Yes).is_none(), "one at a time");
+        assert!(g.background("b", Kind::Idle, NOW, |_| Leave::Yes).is_some(), "another login is its own");
         drop(lease);
         // Asked seconds ago: a page's next file doesn't ask again.
-        assert!(g.background("a", Kind::Look, NOW, || panic!("asked again")).is_some());
+        assert!(g.background("a", Kind::Look, NOW, |free| if free { Leave::Yes } else { panic!("asked again") }).is_some());
     }
 
     #[test]
     fn nothing_in_the_background_while_a_player_has_the_login() {
         let g = playing();
         assert!(g.play("a", "movie|1", HERE, 1));
-        assert!(g.background("a", Kind::Look, NOW, || panic!("no need to ask")).is_none());
-        assert!(g.background("b", Kind::Look, NOW, || true).is_some(), "another login's details can be read");
-        assert!(g.background("b", Kind::Idle, NOW, || true).is_none(), "idle work rests whatever plays");
+        assert!(g.background("a", Kind::Look, NOW, |free| if free { Leave::Yes } else { panic!("no need to ask") }).is_none());
+        assert!(g.background("b", Kind::Look, NOW, |_| Leave::Yes).is_some(), "another login's details can be read");
+        assert!(g.background("b", Kind::Idle, NOW, |_| Leave::Yes).is_none(), "idle work rests whatever plays");
     }
 
     #[test]
     fn a_play_kills_background_work_at_once() {
         let g = quiet();
-        let lease = g.background("a", Kind::Idle, NOW, || true).unwrap();
+        let lease = g.background("a", Kind::Idle, NOW, |_| Leave::Yes).unwrap();
         lease.stop.spawn(&mut sleeper()).expect("started");
         let started = Instant::now();
         assert!(g.play("a", "movie|1", HERE, 1));
@@ -820,9 +853,9 @@ mod tests {
     fn a_play_while_the_account_is_being_asked_wins() {
         let g = quiet();
         assert!(g
-            .background("a", Kind::Look, NOW, || {
+            .background("a", Kind::Look, NOW, |_| {
                 g.play("a", "movie|1", HERE, 1);
-                true
+                Leave::Yes
             })
             .is_none());
     }
@@ -830,8 +863,8 @@ mod tests {
     #[test]
     fn playing_anywhere_stops_idle_work_but_not_a_look() {
         let g = quiet();
-        let idle = g.background("a", Kind::Idle, NOW, || true).unwrap();
-        let look = g.background("b", Kind::Look, NOW, || true).unwrap();
+        let idle = g.background("a", Kind::Idle, NOW, |_| Leave::Yes).unwrap();
+        let look = g.background("b", Kind::Look, NOW, |_| Leave::Yes).unwrap();
         idle.stop.spawn(&mut sleeper()).unwrap();
         g.played();
         assert!(!idle.stop.wait(Duration::from_secs(5)) && idle.stop.stopped());
@@ -841,14 +874,14 @@ mod tests {
     #[test]
     fn a_look_goes_before_idle_work() {
         let g = quiet();
-        let idle = g.background("a", Kind::Idle, NOW, || true).unwrap();
+        let idle = g.background("a", Kind::Idle, NOW, |_| Leave::Yes).unwrap();
         idle.stop.spawn(&mut sleeper()).unwrap();
         std::thread::scope(|s| {
             s.spawn(move || {
                 idle.stop.wait(Duration::from_secs(20));
             });
             let started = Instant::now();
-            assert!(g.background("a", Kind::Look, Duration::from_secs(10), || true).is_some());
+            assert!(g.background("a", Kind::Look, Duration::from_secs(10), |_| Leave::Yes).is_some());
             assert!(started.elapsed() < Duration::from_secs(3));
         });
     }
@@ -856,20 +889,20 @@ mod tests {
     #[test]
     fn our_own_closed_connection_may_still_be_counted() {
         let g = quiet();
-        drop(g.background("a", Kind::Look, NOW, || true));
+        drop(g.background("a", Kind::Look, NOW, |_| Leave::Yes));
         g.state.lock().unwrap().logins.get_mut("a").unwrap().free = None;
-        assert!(g.background("a", Kind::Look, NOW, || false).is_some(), "a page's next file");
+        assert!(g.background("a", Kind::Look, NOW, |_| Leave::Counted).is_some(), "a page's next file");
         g.state.lock().unwrap().logins.get_mut("a").unwrap().free = None;
-        assert!(g.background("a", Kind::Idle, NOW, || false).is_none(), "fingerprinting waits until it is counted out");
+        assert!(g.background("a", Kind::Idle, NOW, |_| Leave::Counted).is_none(), "fingerprinting waits until it is counted out");
         g.state.lock().unwrap().logins.get_mut("a").unwrap().released = Some(Instant::now() - LAG);
-        assert!(g.background("a", Kind::Look, NOW, || false).is_none(), "by now it is someone else's");
+        assert!(g.background("a", Kind::Look, NOW, |_| Leave::Counted).is_none(), "by now it is someone else's");
     }
 
     #[test]
     fn idle_work_rests_while_a_device_is_in_use() {
         let g = Box::leak(Box::new(Gate::new(|| false, || true)));
-        assert!(g.background("a", Kind::Idle, NOW, || panic!("no need to ask")).is_none());
-        assert!(g.background("a", Kind::Look, NOW, || true).is_some());
+        assert!(g.background("a", Kind::Idle, NOW, |free| if free { Leave::Yes } else { panic!("no need to ask") }).is_none());
+        assert!(g.background("a", Kind::Look, NOW, |_| Leave::Yes).is_some());
     }
 
     #[test]
@@ -881,7 +914,7 @@ mod tests {
         assert!(first.stop.stopped() && first.stop.child.lock().unwrap().is_none(), "a seek ends the old one first");
         assert!(!second.stop.stopped());
         drop(first); // The old answer's thread ends later; the new one keeps its place.
-        assert!(g.background("a", Kind::Look, NOW, || true).is_none(), "a stream here holds the login");
+        assert!(g.background("a", Kind::Look, NOW, |_| Leave::Yes).is_none(), "a stream here holds the login");
         let more: Vec<_> = (0..STREAMS - 1).map(|_| g.stream(None, HERE, 1).expect("room")).collect();
         assert!(g.stream(None, HERE, 1).is_none(), "full");
         assert!(g.stream(Some("a"), HERE, 1).is_some(), "but a login's own next one takes its place");
@@ -907,7 +940,7 @@ mod tests {
     #[test]
     fn a_player_that_closed_or_went_quiet_frees_its_login() {
         let g = playing();
-        let look = || g.background("a", Kind::Look, NOW, || true).is_some();
+        let look = || g.background("a", Kind::Look, NOW, |_| Leave::Yes).is_some();
         g.play("a", "movie|1", HERE, 1);
         assert!(!look());
         g.heard("a", "movie|0", true);
@@ -923,7 +956,7 @@ mod tests {
     #[test]
     fn a_player_waits_a_moment_for_a_short_request_to_end() {
         let g = quiet();
-        let lease = g.background("a", Kind::Look, NOW, || true).unwrap();
+        let lease = g.background("a", Kind::Look, NOW, |_| Leave::Yes).unwrap();
         std::thread::scope(|s| {
             s.spawn(move || {
                 std::thread::sleep(Duration::from_millis(200));
@@ -935,7 +968,7 @@ mod tests {
             assert!(took >= Duration::from_millis(150) && took < Duration::from_millis(900), "{took:?}");
         });
         let q = quiet();
-        let _stuck = q.background("a", Kind::Look, NOW, || true).unwrap();
+        let _stuck = q.background("a", Kind::Look, NOW, |_| Leave::Yes).unwrap();
         let started = Instant::now();
         q.play("a", "movie|1", HERE, 1);
         assert!(started.elapsed() < CLOSING * 2, "but not for ever");
@@ -944,28 +977,56 @@ mod tests {
     #[test]
     fn another_devices_play_ends_background_work() {
         let g = quiet();
-        let idle = g.background("a", Kind::Idle, NOW, || true).unwrap();
-        let look = g.background("b", Kind::Look, NOW, || true).unwrap();
+        let idle = g.background("a", Kind::Idle, NOW, |_| Leave::Yes).unwrap();
+        let look = g.background("b", Kind::Look, NOW, |_| Leave::Yes).unwrap();
         idle.stop.spawn(&mut sleeper()).unwrap();
         assert_eq!(g.held().len(), 2);
         g.away("b");
         assert!(!idle.ok() && !look.ok(), "fingerprinting rests whatever is watched");
         assert!(!idle.stop.wait(Duration::from_secs(5)));
         drop((idle, look));
-        assert!(g.background("b", Kind::Look, NOW, || panic!("no need to ask")).is_none() && g.in_use("b", true));
-        assert!(g.background("a", Kind::Look, NOW, || true).is_some(), "another login's details can be read");
+        assert!(g.background("b", Kind::Look, NOW, |free| if free { Leave::Yes } else { panic!("no need to ask") }).is_none() && g.in_use("b", true));
+        assert!(g.background("a", Kind::Look, NOW, |_| Leave::Yes).is_some(), "another login's details can be read");
         assert!(!g.play("b", "movie|1", HERE, 1), "a play goes ahead, without a look at the address first");
         g.state.lock().unwrap().away.insert("a".into(), Instant::now() - AWAY);
         g.state.lock().unwrap().away.insert("b".into(), Instant::now() - AWAY);
-        assert!(g.background("a", Kind::Idle, NOW, || true).is_some());
+        assert!(g.background("a", Kind::Idle, NOW, |_| Leave::Yes).is_some());
+    }
+
+    #[test]
+    fn another_devices_details_go_before_fingerprints_here() {
+        let g = quiet();
+        assert!(g.make_way("a", Kind::Idle), "nothing here");
+        let idle = g.background("a", Kind::Idle, NOW, |_| Leave::Yes).unwrap();
+        idle.stop.spawn(&mut sleeper()).unwrap();
+        assert!(!g.make_way("a", Kind::Idle), "the same is no better");
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                idle.stop.wait(Duration::from_secs(20));
+            });
+            assert!(g.make_way("a", Kind::Look));
+        });
+        let look = g.background("a", Kind::Look, NOW, |_| Leave::Yes);
+        assert!(look.is_some() && !g.make_way("a", Kind::Look));
+        drop(look);
+        g.background("a", Kind::Look, NOW, |_| Leave::No);
+        drop(g.stream(Some("a"), HERE, 1).map(|_s| assert!(!g.make_way("a", Kind::Look), "a player stays")));
+    }
+
+    #[test]
+    fn someone_of_ours_is_never_taken_for_our_own_last_connection() {
+        let g = quiet();
+        drop(g.background("a", Kind::Look, NOW, |_| Leave::Yes));
+        assert!(g.background("a", Kind::Look, NOW, |_| Leave::Counted).is_some());
+        assert!(g.background("a", Kind::Look, NOW, |_| Leave::No).is_none());
     }
 
     #[test]
     fn what_closed_is_told_once() {
         let g = quiet();
-        drop(g.background("a", Kind::Look, NOW, || false));
+        drop(g.background("a", Kind::Look, NOW, |_| Leave::Counted));
         assert!(g.closed_since().is_empty(), "it never opened anything");
-        drop(g.background("a", Kind::Look, NOW, || true));
+        drop(g.background("a", Kind::Look, NOW, |_| Leave::Yes));
         let s = g.stream(Some("b"), HERE, 1).unwrap();
         s.stop.spawn(&mut sleeper()).unwrap();
         drop(s);
@@ -999,7 +1060,7 @@ mod tests {
     fn a_login_core_holds_or_just_handed_out_is_in_use() {
         let g = quiet();
         assert!(!g.in_use("a", false));
-        let lease = g.background("a", Kind::Look, NOW, || true);
+        let lease = g.background("a", Kind::Look, NOW, |_| Leave::Yes);
         assert!(g.in_use("a", false) && !g.in_use("b", false));
         drop(lease);
         assert!(!g.in_use("a", false));
