@@ -123,6 +123,8 @@ fn wide_page(s: &State, p: Page) -> El {
     let top = if p.wide() { ends(row().w(p.width).gap(24.0).items_center().child(switch(s, p)).child(chips(p, "tv-kinds", kinds(s)).grow(1.0)).child(end), "live-tab-0".into(), "tv-all".into()) }
         else { col().gap(14.0).child(row().w(p.width).items_center().child(switch(s, p)).child(el().grow(1.0)).child(end)).child(chips(p, "tv-kinds", kinds(s))) };
     let mut page = scroll_page(p, 16.0).child(top);
+    let tops = (0..3).map(|i| format!("live-tab-{i}")).chain((0..KINDS.len()).map(|i| format!("tv-kind-{i}"))).chain(["tv-regions".to_string(), "tv-all".into()]).collect();
+    sport::remote_row(s, "live-tabs-tv".into(), tops, Some("live-tab-1".into()), None);
     // Four and three quarter hours, from the half hour before last.
     let from = (g.now - 20 * MIN).div_euclid(30 * MIN) * 30 * MIN;
     let scale = (p.width - LEAD) / if p.wide() { 285.0 } else { 200.0 };
@@ -148,19 +150,22 @@ fn wide_page(s: &State, p: Page) -> El {
             let k = key.clone();
             head = head.child(see_all(key.clone(), list.len()).stop().on_press(move |s: &mut State, tx: &mut Tx| { s.live.more.insert(k.clone()); tx.instant(); }));
         }
+        let buttons = [(g.kind == 0 && n == 0).then(|| "tv-edit".to_string()), (list.len() > most).then(|| format!("{key}-all"))].into_iter().flatten().collect();
+        sport::remote_row(s, format!("head-{key}"), buttons, None, (n == 0).then_some("live-tab-1"));
         board = board.child(head);
         if list.is_empty() { board = board.child(label("Nothing on your channels right now.", 14.0, 400.0, c(DIM))); }
         // Now runs behind the rows, and stops short of the headings' words.
         let now = el().w(1.5).pin(Some(LEAD + at - 0.75), Some(0.0), None, Some(0.0)).fill(c(0xD0393F));
-        board = board.child(col().w_full().gap(8.0).child(now).children(list.iter().take(most).map(|&card| channel_row(s, p, card, from, scale, focus.map(|(c, x)| (c, x.0))))));
+        board = board.child(col().w_full().gap(8.0).child(now).children(list.iter().take(most).map(|&card| channel_row(s, p, card, from, scale, focus.filter(|_| !p.tv()).map(|(c, x)| (c, x.0))))));
     }
     page = page.child(board);
-    let mut left = col().w(p.main()).gap(12.0);
-    if matches!(g.kind, 0..=2) { left = left.children(last_night(s, p, p.main())); }
-    if matches!(g.kind, 0 | 2 | 5) { left = left.children(always_on(s, p, p.main())); }
-    if g.kind == 0 { left = left.children(news(s, p, p.main())); }
+    let room = p.main();
+    let mut left = col().w(room).gap(12.0);
+    if matches!(g.kind, 0..=2) { left = left.children(last_night(s, p, room)); }
+    if matches!(g.kind, 0 | 2 | 5) { left = left.children(always_on(s, p, room)); }
+    if g.kind == 0 { left = left.children(news(s, p, room)); }
     let mut body = row().w(p.width).items_start().gap(28.0).pt(8.0).child(left);
-    if let Some((card, x)) = focus.filter(|_| p.wide()) { body = body.child(programme(s, p, card, x, &shown)); }
+    if let Some((card, x)) = focus.filter(|_| p.beside()) { body = body.child(programme(s, p, card, x, &shown)); }
     page.child(body)
 }
 
@@ -172,6 +177,7 @@ fn channel_row(s: &State, p: Page, card: usize, from: i64, scale: f32, focus: Op
     let width = p.width - LEAD;
     let mut line = el().w(width).h(H).clip_rounded(0.0);
     let mut any = false;
+    let mut stops = Vec::new();
     let list = g.programmes(card);
     let mut i = 0;
     while i < list.len() {
@@ -190,14 +196,19 @@ fn channel_row(s: &State, p: Page, card: usize, from: i64, scale: f32, focus: Op
         let on = focus == Some((card, start));
         let mut sub = note(g, x, &about);
         if same > 1 { sub = format!("{sub}, {same} episodes"); }
-        let mut tile = row().key(format!("prog-{start}")).absolute(a, 0.0).size(w, H).radius(10.0).clip_rounded(10.0).cursor(Cursor::Pointer).help(format!("{title}, {} to {}", clock(start), clock(stop)));
+        let me = format!("prog-{}-{start}", cd.key);
+        let mut tile = row().key(me.clone()).absolute(a, 0.0).size(w, H).radius(10.0).clip_rounded(10.0).cursor(Cursor::Pointer).help(format!("{title}, {} to {}", clock(start), clock(stop)));
         tile = tile.fill(c(if live { 0x2C2C2C } else { 0x181818 })).hover_fill(c(if live { 0x363636 } else { 0x222222 })).press_fill(c(if live { 0x404040 } else { 0x2C2C2C }));
         if stop <= g.now { tile = tile.opacity(0.6); }
         if let Some(src) = backdrop(&about).filter(|_| w > 250.0) { tile = tile.child(art(s, Some(&src), "w300", el().w(108.0).h(H))); }
-        if w > 70.0 { tile = tile.child(col().grow(1.0).shrink().px(14.0).justify_center().h_full().gap(4.0).child(label(title.clone(), 15.0, 600.0, c(INK)).truncate()).child(label(sub, 13.0, 400.0, c(DIM)).truncate())); }
+        if w > 70.0 { tile = tile.child(col().grow(1.0).shrink().px(14.0).justify_center().h_full().gap(4.0).child(lit_ink(label(title.clone(), 15.0, 600.0, c(INK)).truncate())).child(lit_ink(label(sub, 13.0, 400.0, c(DIM)).truncate()))); }
         if on { tile = tile.border(2.0, c(PAPER)); }
-        let (wide, key) = (p.wide(), cd.key.clone());
+        // On a TV the panel is further down than the screen shows: a press plays it, or sets its reminder.
+        let (wide, key) = (p.beside(), cd.key.clone());
         if stop > g.now {
+            stops.push((me, (a + b) / 2.0));
+            // The row clips a ring to its own edges, so the whole tile is white under the remote.
+            tile = lit(tile, false);
             tile = tile.stop().on_press(move |s: &mut State, tx: &mut Tx| {
                 // A press chooses it for the panel; where there's no panel, it plays what's on.
                 if wide { s.live.programme = Some((key.clone(), start)); tx.instant(); }
@@ -208,10 +219,14 @@ fn channel_row(s: &State, p: Page, card: usize, from: i64, scale: f32, focus: Op
         line = line.child(tile);
     }
     if !any {
-        line = line.child(row().key("prog-none").w(width).h(H).px(16.0).radius(10.0).items_center().fill(c(0x181818)).hover_fill(c(0x222222)).press_fill(c(0x2C2C2C)).cursor(Cursor::Pointer)
+        let me = format!("prog-none-{}", cd.key);
+        stops.push((me.clone(), 0.0));
+        line = line.child(row().key(me).w(width).h(H).px(16.0).radius(10.0).items_center().fill(c(0x181818)).hover_fill(c(0x222222)).press_fill(c(0x2C2C2C)).cursor(Cursor::Pointer)
             .child(label(if g.tv.guide_loading { "Loading guide…".to_string() } else { format!("Watch {}", cd.name) }, 14.0, 500.0, c(DIM))).stop().on_press(move |s: &mut State| watch_card(s, card)));
     }
-    let name = col().key("chan").w(LEAD).h(H).justify_center().cursor(Cursor::Pointer).help(format!("Watch {}", cd.name)).child(mark(s, &cd.logo, &cd.name, if cd.logo.is_some() { 58.0 } else { 66.0 }, 40.0, 12.5)).stop().on_press(move |s: &mut State| watch_card(s, card));
+    sport::remote_line(s, format!("tvrow-{}", cd.key), stops, None);
+    let name = |e: El| if p.tv() { e } else { e.stop() };
+    let name = name(col().key("chan").w(LEAD).h(H).justify_center().cursor(Cursor::Pointer).help(format!("Watch {}", cd.name)).child(mark(s, &cd.logo, &cd.name, if cd.logo.is_some() { 58.0 } else { 66.0 }, 40.0, 12.5))).on_press(move |s: &mut State| watch_card(s, card));
     row().key(format!("tvrow-{}", cd.key)).w(p.width).child(name).child(line)
 }
 
@@ -336,11 +351,17 @@ fn shelf_grid(s: &State, p: Page, x: Shelf, w: f32) -> Vec<El> {
     let (cols, each) = p.columns(w, 170.0, 12.0);
     let most = if g.more.contains(x.key()) { n } else { n.min(cols * if x == Shelf::Night { 2 } else { 1 }) };
     let mut head = heading(&x.title(g), Some(x.sub(g)));
+    // Where a card's middle is, by the timeline's measure.
+    let middle = |i: usize| i as f32 * (each + 12.0) + each / 2.0 - LEAD;
     if n > most {
+        sport::remote_row(s, format!("head-{}", x.key()), vec![format!("shelf-{}-all", x.key())], None, None);
         head = head.child(see_all(format!("shelf-{}", x.key()), n).stop().on_press(move |s: &mut State, tx: &mut Tx| { s.live.more.insert(x.key().to_string()); tx.instant(); }));
     }
     let mut out = vec![head.w(w).h(38.0)];
-    for at in (0..most).step_by(cols) { out.push(row().gap(12.0).children((at..(at + cols).min(most)).map(|n| x.card(s, n, each, (each * 0.5625).floor(), false)))); }
+    for at in (0..most).step_by(cols) {
+        sport::remote_line(s, format!("shelf-{}-{at}", x.key()), (at..(at + cols).min(most)).map(|n| (format!("{}-{n}", x.key()), middle(n - at))).collect(), None);
+        out.push(row().gap(12.0).children((at..(at + cols).min(most)).map(|n| x.card(s, n, each, (each * 0.5625).floor(), false))));
+    }
     out
 }
 
@@ -351,6 +372,7 @@ fn news(s: &State, p: Page, w: f32) -> Vec<El> {
     let list = &s.live.tv.news;
     if list.is_empty() { return vec![]; }
     let (cols, each) = p.columns(w, 170.0, 12.0);
+    sport::remote_line(s, "live-news".into(), list.iter().take(cols).enumerate().map(|(n, i)| (format!("news-{i}"), n as f32 * (each + 12.0) + each / 2.0 - LEAD)).collect(), None);
     vec![heading("News", None).h(38.0), row().gap(12.0).children(list.iter().take(cols).map(|&i| {
         grow(el().key(format!("news-{i}")).w(each).h(84.0).radius(12.0).center().fill(c(TILE_FILL)).hover_fill(c(0x222222)).press_fill(c(0x2B2B2B)).cursor(Cursor::Pointer).help(s.live.tv.cards[i].name.clone()))
             .child({ let cd = &s.live.tv.cards[i]; mark(s, &cd.logo, &cd.name, if cd.logo.is_some() { each * 0.5 } else { each - 28.0 }, 44.0, 15.0).align(Align::Center) })

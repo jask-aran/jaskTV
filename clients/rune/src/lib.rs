@@ -1140,6 +1140,8 @@ pub struct State {
     pub nav_rows: RefCell<Vec<nav_grid::Row>>,
     /// A grid step still waiting for its stop to mount.
     nav_pending: Option<nav_grid::Pending>,
+    /// The column the D-pad is in, among rows that share columns (`nav_grid::Row::at`).
+    pub nav_x: Option<f32>,
     pub carousel_active: HashMap<String, usize>,
     /// Card focus growth: the keyboard-focused card key and the pointer-hovered card key. A
     /// focused/hovered card reserves extra slot padding so neighbours move aside and the scaled
@@ -4840,6 +4842,11 @@ impl State {
         let Some(at) = nav_grid::cursor(self.nav_pending.as_ref(), focused.as_deref(), now).map(str::to_owned) else { return false };
         let waiting = focused.as_deref() != Some(at.as_str());
         let step = nav_grid::step(&self.nav_rows.borrow(), &at, dir);
+        if let Some((row, n)) = self.nav_rows.borrow().iter().find_map(|r| r.stops.iter().position(|k| *k == at).map(|n| (r, n))) {
+            if row.carousel.is_none() { self.row_focus.insert(row.line.clone(), at.clone()); }
+            // It got here another way than down this column.
+            if !row.at.is_empty() && self.nav_x.and_then(|x| row.nearest(x)) != Some(n) { self.nav_x = row.at.get(n).copied(); }
+        }
         let to = match step {
             None => return false,
             Some(Step::Stay) => { if waiting { self.grid_ask_again(tx); } return true; }
@@ -4849,7 +4856,7 @@ impl State {
                 return true;
             }
             Some(Step::To(to)) if !waiting && matches!(dir, Dir::Left | Dir::Right)
-                && self.nav_rows.borrow().iter().find(|row| row.stops.contains(&to)).is_some_and(|row| ui::nav_stop_drawn(row, &to)) => return false,
+                && self.nav_rows.borrow().iter().find(|row| row.stops.contains(&to)).is_some_and(|row| row.carousel.is_some() && ui::nav_stop_drawn(row, &to)) => return false,
             Some(Step::To(to)) => to,
             Some(Step::Enter(r)) => ui::nav_row_target(self, &self.nav_rows.borrow()[r]),
         };
@@ -4863,6 +4870,8 @@ impl State {
         self.skip_row_memory_once = Some(to.clone());
         let item = ui::episode_poster_reveal_key(&to);
         let row = ui::discovery_reveal_key(self, &item);
+        let whole = self.nav_rows.borrow().iter().find(|r| r.stops.contains(&to)).and_then(|r| r.reveal.clone());
+        if let Some(whole) = whole { tx.glide_into_view_in("page", whole); }
         tx.glide_into_view_in("page", row.clone());
         if row != item { tx.glide_into_view_in("page", item); }
         tx.focus_when_shown(to, true);
@@ -6400,6 +6409,10 @@ fn sample(st: &mut StreamStats, r: backend::Reading, now: f64) {
     st.recent_drops = st.drops.back().unwrap_or(&0) - st.drops.front().unwrap_or(&0);
 }
 
+/// Whether a live stream this long (seconds; 0: no length, as a broadcast has none) is a clip the provider plays while a
+/// channel has nothing on: on 2026-12-26 a cricket match's was 15 s of black.
+fn stand_in_clip(duration: f64) -> bool { duration > 0.5 && duration <= 120.0 }
+
 fn update_checkpoint(p: &mut Play) {
     if p.is_live() || p.error.is_some() { return; }
     #[cfg(engine)]
@@ -7608,6 +7621,17 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 v.set_playing(false);
                 p.pause_after_recovery = false;
             }
+            // The provider's stand-in for a channel with nothing on it: the next copy, as after one that never opened.
+            if p.is_live() && p.error.is_none() && !v.loading() && stand_in_clip(v.duration()) {
+                eprintln!("jasktv: a live stream {:.0} s long: the provider's placeholder", v.duration());
+                p.error = Some("Nothing is on this stream right now. Try another one.".into());
+                p.opened = false;
+                flush_tap(p);
+                reset_tap(p);
+                p.video = None;
+                tx.wake_after(std::time::Duration::from_millis(16));
+                return true;
+            }
             let why = v.failed().or_else(|| v.open_timed_out().then(|| "5XX: open timed out".to_string()));
             if let Some(why) = why {
                 let at = p.checkpoint;
@@ -8778,6 +8802,7 @@ fn first_state(handle: AppHandle<State>, prefs: prefs::Prefs, prefs_note: Option
         last_card_row: None,
         skip_row_memory_once: None,
         nav_rows: RefCell::new(Vec::new()),
+        nav_x: None,
         nav_pending: None,
         carousel_active: HashMap::new(),
         card_grow_focus: None,

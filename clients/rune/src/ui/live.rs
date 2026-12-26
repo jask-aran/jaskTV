@@ -1591,18 +1591,28 @@ mod tests {
         };
         rt.update(|_, tx| tx.focus_when_shown("nav-3", true));
         for _ in 0..10 { rt.frame(1.0 / 60.0); }
-        let mut been = Vec::new();
-        while been.len() < 8 && !been.last().is_some_and(|k: &String| k.starts_with("cell-")) { been.push(press(&mut rt, rune::Key::Down)); }
-        println!("walk down {been:?}");
-        let game = been.last().unwrap().clone();
-        assert!(game.starts_with("cell-"), "{been:?}");
-        press(&mut rt, rune::Key::Enter);
-        assert!(at(&rt, "week-panel").is_some(), "OK opens the game in the week");
-        let inside = press(&mut rt, rune::Key::Down);
-        println!("walk into {inside}");
-        assert_eq!(inside, "remind", "with no way to watch it yet, the reminder");
-        assert_eq!(press(&mut rt, rune::Key::Escape), game, "Back closes it");
+        // Row by row, and in the same column among the games.
+        let down: Vec<_> = (0..4).map(|_| press(&mut rt, rune::Key::Down)).collect();
+        assert_eq!(down, ["live-tab-0", "sport-all", "cell-g0", "cell-g2"]);
+        assert_eq!(press(&mut rt, rune::Key::Right), "cell-g3");
+        assert_eq!(press(&mut rt, rune::Key::Down), "cell-g5");
+        assert_eq!(press(&mut rt, rune::Key::Up), "cell-g3");
+        assert_eq!(press(&mut rt, rune::Key::Enter), "remind", "OK opens the game, and goes into its card: no way to watch it yet, so its reminder");
+        assert!(at(&rt, "week-panel").is_some());
+        // Row by row through the card, and out of it to the next line, in the same column.
+        assert_eq!(press(&mut rt, rune::Key::Up), "week-panel-more");
+        assert_eq!(press(&mut rt, rune::Key::Enter), "week-panel-more", "More detail keeps the remote");
+        assert!(rt.state.prefs.game_detail);
+        assert_eq!(press(&mut rt, rune::Key::Down), "remind");
+        assert_eq!(press(&mut rt, rune::Key::Down), "cell-g5");
+        assert_eq!(press(&mut rt, rune::Key::Up), "remind");
+        assert_eq!(press(&mut rt, rune::Key::Up), "week-panel-more");
+        assert_eq!(press(&mut rt, rune::Key::Enter), "week-panel-more", "and so does Less");
+        assert!(!rt.state.prefs.game_detail);
+        press(&mut rt, rune::Key::Down);
+        assert_eq!(press(&mut rt, rune::Key::Escape), "cell-g3", "Back closes it");
         assert!(at(&rt, "week-panel").is_none());
+        assert_eq!([(); 4].map(|_| press(&mut rt, rune::Key::Up)), ["cell-g1", "sport-all", "live-tab-0", "nav-3"]);
         rt.update(|_, tx| tx.focus_when_shown("live-tab-0", true));
         for _ in 0..10 { rt.frame(1.0 / 60.0); }
         for (tab, view) in [("live-tab-1", View::Tv), ("live-tab-2", View::Guide)] {
@@ -1612,6 +1622,39 @@ mod tests {
         }
         for _ in 0..2 { press(&mut rt, rune::Key::Left); }
         assert_eq!(press(&mut rt, rune::Key::Enter), "live-tab-0");
+        // A day: its games one under another over the whole width, and OK opens one's own page.
+        let day = day_of(rt.state.live.sport.events[0].start);
+        rt.update(|s, tx| { s.live.span = Span::Day; s.live.day = Some(day); tx.instant(); });
+        let down: Vec<_> = (0..4).map(|_| press(&mut rt, rune::Key::Down)).collect();
+        assert_eq!(down, ["sport-all".to_string(), format!("day-{day}"), "game-g0".into(), "game-g1".into()]);
+        press(&mut rt, rune::Key::Enter);
+        assert!(rt.state.live.view == View::Game("g1".into()));
+        assert_eq!(press(&mut rt, rune::Key::Escape), "game-g1", "Back returns to it");
+        for _ in 0..4 { press(&mut rt, rune::Key::Up); }
+        // A month: into it at today, and down it in the same column.
+        rt.update(|s, tx| { s.live.span = Span::Month; tx.focus_when_shown("month-on", true); tx.instant(); });
+        for _ in 0..10 { rt.frame(1.0 / 60.0); }
+        let today = rt.state.live.today();
+        rt.state.nav_x = None;
+        let first = press(&mut rt, rune::Key::Down);
+        assert!(first.strip_prefix("month-").is_some_and(|d| d.parse::<i64>().is_ok()), "{first}");
+        for _ in 0..6 { press(&mut rt, rune::Key::Down); }
+        let last = rt.core().focused_key().unwrap_or_default().to_string();
+        assert!(last.strip_prefix("month-").and_then(|d| d.parse::<i64>().ok()).is_some_and(|d| d + 7 > month_first(today, 1)), "the last week: {last}");
+        rt.update(|s, tx| { s.live.span = Span::Week; tx.focus_when_shown("live-tab-0", true); tx.instant(); });
+        // Every channel: rows far down the list aren't built until the remote gets there.
+        rt.update(|s, tx| { s.live.browse = browse(400); s.live.browse_at = f64::MAX; s.live.channel_kind = Some("Entertainment"); s.live.view = View::Channels; tx.focus_when_shown("kind-all", true); tx.instant(); });
+        for _ in 0..10 { rt.frame(1.0 / 60.0); }
+        let mut been = Vec::new();
+        for _ in 0..14 {
+            let on = press(&mut rt, rune::Key::Down);
+            let r = size(&rt, &on).unwrap_or_default();
+            assert!(on.starts_with("chan-") && r[1] > 60.0 && r[1] + r[3] <= 540.0, "{on} at {r:?} after {been:?}");
+            assert!(!been.contains(&on));
+            been.push(on);
+        }
+        rt.update(|s, tx| { s.live.view = View::Sport; tx.focus_when_shown("live-tab-0", true); tx.instant(); });
+        for _ in 0..10 { rt.frame(1.0 / 60.0); }
         assert_eq!(press(&mut rt, rune::Key::Up), "nav-3", "up to the page's own place in the bar");
         rt.update(|s, tx| { s.dest = Dest::Home; tx.instant(); });
         for _ in 0..10 { rt.frame(1.0 / 60.0); }

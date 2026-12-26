@@ -552,12 +552,18 @@ fn row_entry_target(s: &State, keys: &[String], carousel: Option<&str>, line: Op
 fn nav_row(s: &State, line: &str, stops: Vec<String>, head: Option<String>, carousel: &str) {
     if !on_tv() || stops.is_empty() { return; }
     s.nav_rows.borrow_mut().push(crate::nav_grid::Row {
-        line: line.to_string(), stops, head, carousel: Some(carousel.to_string()), own_sideways: rotation_carousels_on(s),
+        line: line.to_string(), stops, head, carousel: Some(carousel.to_string()), own_sideways: rotation_carousels_on(s), ..Default::default()
     });
 }
 
-/// Where the D-pad enters a row: `row_entry_target`, as every other way in does.
+/// Where the D-pad enters a row: in the column it is in, for a row that has them, else where the row was left. A shelf:
+/// `row_entry_target`, as every other way in does.
 pub(crate) fn nav_row_target(s: &State, row: &crate::nav_grid::Row) -> String {
+    if let Some(n) = s.nav_x.and_then(|x| row.nearest(x)) { return row.stops[n].clone(); }
+    if row.carousel.is_none() && !row.own_sideways {
+        let left = s.row_focus.get(&row.line).filter(|k| row.stops.contains(k));
+        return left.or(row.first.as_ref()).unwrap_or(&row.stops[0]).clone();
+    }
     row_entry_target(s, &row.stops, row.carousel.as_deref(), Some(&row.line))
 }
 

@@ -244,6 +244,10 @@ pub fn variants<'a>(given: impl IntoIterator<Item = &'a str>) -> Vec<String> {
 pub struct Wanted {
     groups: Vec<Vec<String>>,
     places: Vec<String>,
+    /// What a guide shortens the sides to: "Sixers v Heat".
+    nicknames: Vec<String>,
+    /// And their league: "BBL".
+    league: Option<String>,
     two_sided: bool,
 }
 
@@ -264,7 +268,18 @@ impl Wanted {
         if places.len() != event.sides.len() {
             places.clear(); // one city's derby, or a side without one
         }
-        Wanted { groups, places, two_sided }
+        let mut nicknames: Vec<String> = event.sides.iter().filter_map(nickname).collect();
+        if nicknames.len() != event.sides.len() {
+            nicknames.clear(); // one side is a country, or has no other name
+        }
+        let initials: String = event.league.split_whitespace().filter_map(|w| w.chars().next()).filter(|c| c.is_alphabetic()).collect();
+        let league = (initials.chars().count() >= 3).then(|| names::words(&initials));
+        Wanted { groups, places, nicknames, league, two_sided }
+    }
+
+    /// Whether a guide's title is only the league's initials ("BBL"), whichever game it is.
+    pub fn is_league(&self, words: &str) -> bool {
+        self.league.as_deref().is_some_and(|l| words.trim().trim_start_matches("live ").trim() == l.trim())
     }
 
     /// Whether the text ([`names::words`]) names every side, or every word group.
@@ -277,10 +292,21 @@ impl Wanted {
     pub fn in_title(&self, words: &str, of_sport: bool) -> bool {
         let side = |(i, g): (usize, &Vec<String>)| {
             g.iter().any(|w| words.contains(w.as_str()))
-                || (of_sport && self.places.get(i).is_some_and(|p| p.len() >= 5 && words.contains(p.as_str())))
+                || (of_sport && [&self.places, &self.nicknames].iter().any(|all| all.get(i).is_some_and(|p| p.len() >= 5 && words.contains(p.as_str()))))
         };
         self.two_sided && self.groups.iter().enumerate().all(side)
     }
+}
+
+/// The last word of a club's name, where it isn't a country's: "Sydney Sixers" is "Sixers" to a guide.
+fn nickname(side: &Side) -> Option<String> {
+    let name = side.names.iter().map(String::as_str).min_by_key(|n| n.len())?;
+    if side.names.iter().any(|n| Some(n.as_str()) == side.place.as_deref()) || side.place.is_none() {
+        return None;
+    }
+    let last = name.split_whitespace().skip(1).last()?;
+    let common = ["united", "city", "women", "men", "town", "club", "eleven"].contains(&last.to_lowercase().as_str());
+    (!common).then(|| names::words(last)).filter(|w| w.len() >= 5)
 }
 
 /// A guide title's words, with national teams' nicknames as their countries: "BLACKCAPS v India".

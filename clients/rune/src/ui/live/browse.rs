@@ -62,7 +62,7 @@ impl State {
     /// The panel opens on the first channel until one is chosen.
     fn show_first(&mut self) {
         let g = &self.live;
-        if g.view != View::Channels || g.detail.is_some() || !self.live_width().wide() { return; }
+        if g.view != View::Channels || g.detail.is_some() || !self.live_width().beside() { return; }
         if let Some(key) = g.browse.first(g.channel_kind).map(|c| c.mark.key.clone()) { self.load_channel(key, |_, _| {}); }
     }
 
@@ -93,7 +93,8 @@ fn region_chips(s: &State, first: usize) -> Vec<El> {
     let all = &g.browse.countries;
     let now = g.region.as_deref().unwrap_or(&g.browse.region);
     let most = if g.more.contains("regions") { all.len() } else { first.max(g.browse.homes) };
-    let mut list: Vec<El> = all.iter().enumerate().filter(|(i, r)| *i < most || r.code == now).map(|(_, r)| {
+    let shown: Vec<_> = all.iter().enumerate().filter(|(i, r)| *i < most || r.code == now).map(|(_, r)| r).collect();
+    let mut list: Vec<El> = shown.into_iter().map(|r| {
         let k = r.code.clone();
         // Core names every group; the page's own short names ("UK") where it has one.
         let name = match country(&r.code) { short if short != r.code || r.code == "US" => short, _ => &r.name };
@@ -101,6 +102,13 @@ fn region_chips(s: &State, first: usize) -> Vec<El> {
     }).collect();
     if all.len() > most { list.push(pick("region-more".into(), "More countries", false).stop().on_press(|s: &mut State, tx: &mut Tx| { s.live.more.insert("regions".into()); tx.instant(); })); }
     list
+}
+
+/// The keys of `region_chips`, for a remote's rows.
+fn region_stops(g: &Guide, first: usize) -> Vec<String> {
+    let (all, now) = (&g.browse.countries, g.region.as_deref().unwrap_or(&g.browse.region));
+    let most = if g.more.contains("regions") { all.len() } else { first.max(g.browse.homes) };
+    all.iter().enumerate().filter(|(i, r)| *i < most || r.code == now).map(|(_, r)| format!("region-{}", r.code)).chain((all.len() > most).then(|| "region-more".to_string())).collect()
 }
 
 /// Tiles in rows. A long list builds only the rows near the screen.
@@ -133,10 +141,12 @@ pub(super) fn channels_page(s: &State, w: f32) -> El {
     // On a TV too the kinds have a line of their own: beside the countries both wrapped.
     page = if !p.wide() { page.child(row().child(switch(s, p))).child(chips(p, "channel-regions", region_chips(s, 3))).child(chips(p, "channel-kinds", kinds())) }
         else { page.child(row().w(p.width).gap(24.0).items_center().child(switch(s, p)).child(chips(p, "channel-regions", region_chips(s, 3)).grow(1.0)).child(row().gap(10.0).children(kinds()))) };
+    let tops = (0..3).map(|i| format!("live-tab-{i}")).chain(region_stops(g, 3)).chain(["all", "News", "Movies", "Kids", "Documentary"].map(|k| format!("kind-{k}"))).collect();
+    sport::remote_row(s, "live-tabs-all".into(), tops, Some("live-tab-1".into()), None);
     if let Some(words) = waiting(g) { return page.child(blank(p, words)); }
     let main = p.main();
     let (cols, each) = p.columns(main, if p.phone() { 160.0 } else { 178.0 }, 10.0);
-    let focus = g.detail.as_ref().filter(|_| p.wide()).map(|d| d.card.key.clone());
+    let focus = g.detail.as_ref().filter(|_| p.beside()).map(|d| d.card.key.clone());
     let mut left = col().w(main).gap(10.0);
     let mut any = false;
     for (title, _) in KINDS {
@@ -148,6 +158,7 @@ pub(super) fn channels_page(s: &State, w: f32) -> El {
         let most = if g.more.contains(&key) || g.channel_kind.is_some() { list.len() } else { cols.min(list.len()) };
         let mut head = heading(title, None).h(34.0);
         if list.len() > most {
+            sport::remote_row(s, format!("head-{key}"), vec![format!("{key}-all")], None, None);
             let k = key.clone();
             head = head.child(see_all(key.clone(), list.len()).stop().on_press(move |s: &mut State, tx: &mut Tx| { s.live.more.insert(k.clone()); tx.instant(); }));
         }
@@ -155,12 +166,19 @@ pub(super) fn channels_page(s: &State, w: f32) -> El {
         let on_now = list[..most].iter().any(|&i| b.cards[i].now.is_some());
         let logos = list[..most].iter().any(|&i| b.cards[i].mark.logo.is_some());
         let h = match (on_now, logos) { (true, true) => 123.0, (true, _) => 90.0, (false, true) => 88.0, _ => 60.0 };
+        // Rows far down aren't built yet: a remote's step brings the row in by its own key (`tile_rows`).
+        for (n, line) in list[..most].chunks(cols).enumerate().filter(|_| p.tv()) {
+            let row = format!("{}-{key}-{most}-{cols}-{n}", b.region);
+            let stops = line.iter().enumerate().filter_map(|(x, &i)| Some((format!("chan-{}", b.cards.get(i)?.mark.key), (x as f32 + 0.5) * (each + 10.0)))).collect();
+            sport::remote_line(s, row.clone(), stops, None);
+            if let Some(r) = s.nav_rows.borrow_mut().last_mut().filter(|r| r.line == row) { r.reveal = Some(row); }
+        }
         let on = focus.clone();
         left = left.child(head).child(tile_rows(format!("{}-{key}", b.region), &list[..most], cols, 10.0, h, move |s, i| channel_card(s, p, i, each, h, on.as_deref())));
     }
     if !any { left = left.child(label("No channels of this kind here.", 15.0, 400.0, c(DIM)).pt(20.0)); }
     let mut body = row().w(p.width).items_start().gap(28.0).child(left);
-    if let Some(d) = g.detail.as_ref().filter(|_| p.wide()) { body = body.child(copies_panel(s, p, d)); }
+    if let Some(d) = g.detail.as_ref().filter(|_| p.beside()) { body = body.child(copies_panel(s, p, d)); }
     page.child(body)
 }
 
@@ -174,7 +192,7 @@ fn channel_card(s: &State, p: Page, i: usize, w: f32, h: f32, focus: Option<&str
     if let Some(x) = cd.now.as_ref().filter(|x| x.1 > g.now) {
         b = b.child(label(x.2.clone(), 13.0, 400.0, c(DIM)).truncate()).child(el().grow(1.0)).child(bar(done_bar(g.now, x), 3.0));
     }
-    let (wide, key) = (p.wide(), m.key.clone());
+    let (wide, key) = (p.beside(), m.key.clone());
     grow(b).stop().on_press(move |s: &mut State, _: &mut Tx| {
         if wide { s.load_channel(key.clone(), |_, _| {}); } else { s.load_channel(key.clone(), |s, tx| s.open_channel(tx)); }
     })

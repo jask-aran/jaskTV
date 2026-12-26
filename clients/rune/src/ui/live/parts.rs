@@ -35,8 +35,11 @@ impl Page {
     pub fn tv(self) -> bool { self.tv }
     pub fn phone(self) -> bool { self.fit == Fit::Phone }
     pub fn wide(self) -> bool { self.fit == Fit::Wide }
+    /// Lists have a panel beside them for the one chosen. Not on a TV: a remote would have to cross to it, so there OK opens
+    /// a page of its own.
+    pub fn beside(self) -> bool { self.wide() && !self.tv }
     /// The width beside the panel, where there is one.
-    pub fn main(self) -> f32 { if self.wide() { self.width - self.panel - 28.0 } else { self.width } }
+    pub fn main(self) -> f32 { if self.beside() { self.width - self.panel - 28.0 } else { self.width } }
     /// How many tiles at least `least` wide fit across `w`, and their width.
     pub fn columns(self, w: f32, least: f32, gap: f32) -> (usize, f32) {
         let n = ((w + gap) / (least + gap)).floor().max(1.0);
@@ -47,7 +50,7 @@ impl Page {
 /// A Live TV page: one column that scrolls, clear of the bars.
 pub(super) fn scroll_page(p: Page, gap: f32) -> El {
     // On a TV, whatever the remote reaches stops short of the bar and the bottom edge, with its heading in view.
-    col().key("page").w_full().h_full().scroll(ScrollSpec { stick_bottom: false }).scroll_margin(if p.tv() { 40.0 } else { live_page_top() + 8.0 })
+    col().key("page").w_full().h_full().scroll(ScrollSpec { stick_bottom: false }).scroll_margin(if p.tv() { 16.0 } else { live_page_top() + 8.0 })
         .on_scroll_offset_state(|s: &mut State, pos, tx| { tx.live_only(); s.live.page_y = pos.offset[1]; report_desktop_header_scroll(s, pos.offset[1]); })
         .pl(p.inset).pt(live_page_top() + 8.0).pb(48.0 + foot()).gap(gap)
 }
@@ -56,8 +59,22 @@ pub(super) fn scroll_page(p: Page, gap: f32) -> El {
 /// chosen, and `tv`'s wash would take that away from under their black words.
 pub(super) trait Stop { fn stop(self) -> Self; }
 impl Stop for El {
-    fn stop(self) -> El { self.focusable(true).press_on_return() }
+    fn stop(self) -> El {
+        let e = self.focusable(true).press_on_return();
+        if on_tv() { e.focus_ring(3.0, 1.5, Color::WHITE) } else { e }
+    }
 }
+
+/// A button on a TV: white under the remote, its words black (`lit_ink`), and grey when it's the one chosen, as the tabs in
+/// the bar are. So white is only ever where the remote is.
+pub(super) fn lit(e: El, on: bool) -> El {
+    if !on_tv() { return e; }
+    let e = if on { e.fill(white(0.3)) } else { e };
+    e.hover_group().focus_fill(c(0xF4F4F4))
+}
+pub(super) fn lit_ink(e: El) -> El { if on_tv() { e.group_color(c(0x141312)) } else { e } }
+/// What stands on a chosen button: black on white, or on a TV's grey, white.
+fn on_ink(on: bool) -> Color { if on && !on_tv() { Color::BLACK } else { c(INK) } }
 
 /// On a TV, a row the remote stays in at both ends: without this, Right on its last stop leaves the page for the bar.
 pub(super) fn ends(e: El, first: String, last: String) -> El {
@@ -84,7 +101,8 @@ pub(super) fn switch(s: &State, p: Page) -> El {
     for (i, (name, v)) in tabs.into_iter().enumerate() {
         let sel = on(&v);
         let mut tab = el().key(format!("live-tab-{i}")).h_full().px(15.0).radius(20.0).center().fill(if sel { c(PAPER) } else { white(0.0) }).hover_fill(if sel { c(PAPER) } else { white(0.08) }).press_fill(if sel { c(PAPER) } else { white(0.16) })
-            .cursor(Cursor::Pointer).child(label(name, 14.0, 600.0, if sel { Color::BLACK } else { white(0.72) }));
+            .cursor(Cursor::Pointer).child(lit_ink(label(name, 14.0, 600.0, if sel { on_ink(true) } else { white(0.72) })));
+        tab = lit(tab, sel);
         if phone { tab = tab.grow(1.0); }
         bar = bar.child(tab.stop().on_press(move |s: &mut State, tx: &mut Tx| s.live_view(v.clone(), tx)));
     }
@@ -93,19 +111,19 @@ pub(super) fn switch(s: &State, p: Page) -> El {
 
 /// A filter chip: white when it's the one chosen.
 pub(super) fn pick(key: String, name: &str, on: bool) -> El {
-    el().key(key).h(38.0).px(15.0).radius(19.0).center().cursor(Cursor::Pointer)
+    lit(el().key(key).h(38.0).px(15.0).radius(19.0).center().cursor(Cursor::Pointer)
         .fill(if on { Color::WHITE } else { white(0.1) }).hover_fill(if on { Color::WHITE } else { white(0.18) }).press_fill(if on { white(0.82) } else { white(0.26) })
-        .child(label(name, 14.0, 600.0, if on { Color::BLACK } else { c(INK) }))
+        .child(lit_ink(label(name, 14.0, 600.0, on_ink(on)))), on)
 }
 
 /// [`pick`] with a sport's own mark before its name.
 pub(super) fn pick_sport(s: &State, key: String, info: &SportInfo, on: bool) -> El {
     let (h, mark) = (38.0, 21.0);
-    row().key(key).h(h).pl(11.0).pr(15.0).gap(8.0).radius(19.0).items_center().cursor(Cursor::Pointer)
+    lit(row().key(key).h(h).pl(11.0).pr(15.0).gap(8.0).radius(19.0).items_center().cursor(Cursor::Pointer)
         .fill(if on { Color::WHITE } else { white(0.1) }).hover_fill(if on { Color::WHITE } else { white(0.18) }).press_fill(if on { white(0.82) } else { white(0.26) })
         // Its mark is drawn for a dark page, so it keeps one when the chip is white.
-        .children(info.logo.is_some().then(|| el().h(mark + 5.0).px(4.0).radius(8.0).center().fill(if on { c(0x1A1A1A) } else { white(0.0) }).child(image(s, info.logo.as_deref(), mark * 1.25, mark))))
-        .child(label(info.label.clone(), 14.0, 600.0, if on { Color::BLACK } else { c(INK) }))
+        .children(info.logo.is_some().then(|| el().h(mark + 5.0).px(4.0).radius(8.0).center().fill(if on || on_tv() { c(0x1A1A1A) } else { white(0.0) }).child(image(s, info.logo.as_deref(), mark * 1.25, mark))))
+        .child(lit_ink(label(info.label.clone(), 14.0, 600.0, on_ink(on)))), on)
 }
 
 /// A row of chips: one line that swipes on a phone, wrapping where there's room.
@@ -131,8 +149,8 @@ pub(super) fn subheading(title: &str) -> El { label(title, 13.0, 500.0, white(0.
 
 /// What opens the rest of a list, beside its heading.
 pub(super) fn see_all(key: String, n: usize) -> El {
-    el().key(format!("{key}-all")).h(30.0).px(8.0).radius(15.0).center().hover_fill(white(0.1)).press_fill(white(0.2)).cursor(Cursor::Pointer)
-        .child(label(format!("See all {n}"), 14.0, 400.0, c(DIM)))
+    lit(el().key(format!("{key}-all")).h(30.0).px(8.0).radius(15.0).center().hover_fill(white(0.1)).press_fill(white(0.2)).cursor(Cursor::Pointer)
+        .child(lit_ink(label(format!("See all {n}"), 14.0, 400.0, c(DIM)))), false)
 }
 
 /// A picture from core or a playlist, whole inside its box; empty until it arrives.
