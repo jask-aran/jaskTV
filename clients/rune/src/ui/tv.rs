@@ -480,6 +480,10 @@ pub(super) fn tv_context_menu(s: &State, w: f32, _h: f32) -> El {
                     "Sources".to_string()
                 },
             ),
+            crate::TvContextAction::LiveStreams(_) => (&icons::LAYERS, "Choose a stream".to_string()),
+            crate::TvContextAction::LiveChannel(_) => (&icons::PLAY, "Watch live".to_string()),
+            crate::TvContextAction::LivePast { .. } => (&icons::PLAY, "Start from the beginning".to_string()),
+            crate::TvContextAction::LiveRemind(r) => (&icons::BELL, if s.reminded(&r.id) { format!("Cancel reminder: {}", r.title) } else { format!("Remind me: {}", r.title) }),
             crate::TvContextAction::TitleEpisodeSources { .. } => {
                 (&icons::LAYERS, "Choose sources".to_string())
             }

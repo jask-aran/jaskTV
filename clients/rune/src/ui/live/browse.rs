@@ -81,10 +81,8 @@ impl State {
     fn open_channel(&mut self, tx: &mut Tx) {
         let Some(d) = self.live.detail.clone() else { return };
         let (name, keys) = (d.card.name.clone(), d.card.keys.clone());
-        if d.streams.len() <= 1 { self.watch_keys(&name, "", &keys); return; }
-        let mut rows = vec![(format!("Watch {name}"), "Starts with the best stream that works".to_string(), keys)];
-        rows.extend(d.streams.iter().map(stream_row));
-        self.open_sheet(name, rows, tx);
+        let offer = Offer::channel(&d.card.key, &name, &keys);
+        if d.streams.len() <= 1 { self.watch_offer(&offer); } else { self.choose_stream(offer, tx); }
     }
 }
 
@@ -199,29 +197,28 @@ fn channel_card(s: &State, p: Page, i: usize, w: f32, h: f32, focus: Option<&str
     })
 }
 
-/// "4K", "US, AT&T": a stream's sharpness, and where it's from.
-fn stream_row(x: &Stream) -> (String, String, Vec<String>) {
-    let q = super::super::quality(x.quality).unwrap_or("Standard").to_string();
-    let from = [x.version.clone().or(Some(country(&x.region).to_string()).filter(|r| !r.is_empty())), x.service.clone()].into_iter().flatten().collect::<Vec<_>>().join(", ");
-    (q, from, vec![x.key.clone()])
-}
-
 fn copies_panel(s: &State, p: Page, d: &Detail) -> El {
     let g = &s.live;
     let cd = &d.card;
     let mut b = panel(p).child(label(cd.name.clone(), 24.0, 700.0, c(INK)).wrap());
     if d.countries > 1 { b = b.child(label(format!("In {} countries on your playlist", d.countries), 14.0, 400.0, c(DIM))); }
     if let Some(x) = cd.on.iter().find(|x| x.0 <= g.now && x.1 > g.now) { b = b.child(label(format!("{}, {} left", x.2, length(x.1 - g.now)), 14.0, 400.0, c(DIM)).truncate()); }
-    let (name, keys) = (cd.name.clone(), cd.keys.clone());
-    let best = d.streams.first().and_then(|x| super::super::quality(x.quality)).map(str::to_string);
-    b = b.child(line(Line { key: "copy-watch".into(), title: format!("Watch {name}"), sub: "Starts with the best stream that works".into(), note: best, first: true, play: true }).stop().on_press(move |s: &mut State| s.watch_keys(&name, "", &keys)));
+    let offer = Offer::channel(&cd.key, &cd.name, &cd.keys);
+    let best = d.streams.first().map(streams::sharp).filter(|q| !q.is_empty());
+    b = b.child(line(Line { key: "copy-watch".into(), title: format!("Watch {}", cd.name), sub: "Starts with the best stream that works".into(), note: best, first: true, play: true }).stop().on_press({ let offer = offer.clone(); move |s: &mut State| s.watch_offer(&offer) }));
     if d.streams.len() > 1 {
         b = b.child(subheading("Streams of this channel"));
         let (most, n) = (if g.more.contains("copies") { 60 } else { 5 }, d.streams.len().min(60));
         for (i, x) in d.streams.iter().take(most).enumerate() {
-            let (q, from, keys) = stream_row(x);
-            let t = cd.name.clone();
-            b = b.child(line(Line { key: format!("copy-{i}"), title: q, sub: from, note: None, first: false, play: true }).stop().on_press(move |s: &mut State| s.watch_keys(&t, "", &keys)));
+            let (offer, key, sharp) = (offer.clone(), x.key.clone(), streams::sharp(x));
+            let mut words = streams::about_stream(x);
+            let title = if words.is_empty() { format!("Stream {}", i + 1) } else { words.remove(0) };
+            let trouble = streams::trouble(x);
+            if !trouble.is_empty() { words.push(trouble.into()); }
+            b = b.child(line(Line { key: format!("copy-{i}"), title, sub: words.join(", "), note: Some(sharp).filter(|q| !q.is_empty()), first: false, play: true }).stop().on_press(move |s: &mut State| {
+                s.watch_keys(&offer.title, "", std::slice::from_ref(&key));
+                s.keep_offer(offer.clone());
+            }));
         }
         if n > most { b = b.child(row().child(pick("copies-more".into(), &format!("{} more", n - most), false).stop().on_press(|s: &mut State, tx: &mut Tx| show_more(s, tx, "copies", "copy-5")))); }
     }

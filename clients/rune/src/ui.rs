@@ -1455,7 +1455,7 @@ fn view_inner(s: &State, cx: &mut Cx<State>) -> El {
         let (safe, touch) = (cx.safe_area(), cx.touch_controls());
         #[cfg(not(target_os = "android"))]
         let (safe, touch) = ([0.0; 4], forced_phone());
-        let root = player(s, p, w, h, safe, touch).children(live::banner(s, w));
+        let root = player(s, p, w, h, safe, touch).children(if p.streams_open { live::sheet(s, w, h) } else { None }).children(live::banner(s, w));
         #[cfg(engine)]
         if s.devices.open {
             return root.child(crate::devices::sheet(s, h, w));
@@ -8358,7 +8358,8 @@ fn desktop_dense_plan(
         tracks: has_video,
         tracks_label: has_video && labels,
         speed: has_video && row_secondary,
-        sources: has_tmdb && !live && row_secondary,
+        // Of a film or an episode its sources, of a live game or channel its streams.
+        sources: has_tmdb && row_secondary,
         episodes: has_tmdb && is_show && !live && row_secondary,
         sleep: row_secondary,
         aspect: true,
@@ -8401,7 +8402,7 @@ fn desktop_dense_plan(
     }
     enable!(speed = has_video && row_secondary);
     enable!(devices = embedded && row_secondary);
-    enable!(sources = has_tmdb && !live && row_secondary);
+    enable!(sources = has_tmdb && row_secondary);
     enable!(episodes = has_tmdb && is_show && !live && row_secondary);
     enable!(sleep = row_secondary);
     enable!(pip = pip);
@@ -8582,7 +8583,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
         let desktop_time_w = player_time_width(&player_time_text(dur, dur, live), 14.0);
         desktop_dense_plan(
             bar_w_early, btn, bar_gap, desktop_time_w, compact, row_secondary, live,
-            !p.queue.is_empty(), direct_video, p.item.tmdb.is_some(), p.item.show,
+            !p.queue.is_empty(), direct_video, if live { s.can_choose_stream() } else { p.item.tmdb.is_some() }, p.item.show,
             direct_cast, cfg!(not(target_os = "android")), s.sleep.is_some(), centre, direct_pip, tv,
         )
     };
@@ -8790,6 +8791,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
         || s.player_episodes
         || p.stats_open_active()
         || p.player_menu.is_some()
+        || p.streams_open
         || p.player_more;
     #[cfg(engine)]
     if let Some(cue) = p
@@ -9341,6 +9343,10 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
             }));
         }
     }
+    if p.is_live() && dense_plan.sources {
+        buttons = buttons.child(player_circle(&icons::LAYERS, "Streams", btn).key("player-streams").tv()
+            .on_press(|s: &mut State, tx: &mut Tx| s.open_player_streams("player-streams", tx)));
+    }
     // Sources and Episodes popovers (VOD with a known title; episodes only for shows).
     if p.item.tmdb.is_some() && !p.is_live() && row_secondary {
         if dense_plan.sources {
@@ -9691,6 +9697,10 @@ fn player_more_sheet(s: &State, p: &Play, w: f32, h: f32, pad_t: f32, pad_b: f32
                     s.channel(1);
                 }),
         );
+        if s.can_choose_stream() {
+            body = body.child(row_btn("more-streams", &icons::LAYERS, "Streams", None, "Streams")
+                .on_press(|s: &mut State, tx: &mut Tx| s.open_player_streams("player-more", tx)));
+        }
     }
     #[cfg(engine)]
     if let Some(v) = &p.video {

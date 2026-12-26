@@ -430,7 +430,12 @@ fn where_to(s: &State, e: Ev, w: f32, slim: bool) -> El {
     let missing = (!e.done && !e.elsewhere.is_empty()).then(|| label(format!("Not in your playlist: {}", e.elsewhere.join(", ")), 12.0, 400.0, c(DIM)));
     let mut out = col().w(w).gap(7.0);
     out = if list.is_empty() || best.is_none() && !e.done { out.child(label(nowhere(e), 13.0, 400.0, c(DIM)).wrap()).children(missing.map(|m| m.wrap().max_lines(2))) } else {
-        out.child(row().w(w).gap(14.0).items_center().child(label(if e.done { "Replays" } else { "Where to watch" }, 13.0, 700.0, c(INK))).children(missing.map(|m| m.truncate().shrink())))
+        let all = choices(e).map(|n| {
+            let id = e.id.clone();
+            lit(el().key("ways-streams").h(22.0).px(10.0).radius(11.0).center().cursor(Cursor::Pointer).fill(white(0.1)).hover_fill(white(0.18)).press_fill(white(0.26)), false)
+                .child(lit_ink(label(format!("All {n} streams"), 11.5, 600.0, c(INK)))).stop().on_press(move |s: &mut State, tx: &mut Tx| choose_from(s, &id, tx))
+        });
+        out.child(row().w(w).gap(14.0).items_center().child(label(if e.done { "Replays" } else { "Where to watch" }, 13.0, 700.0, c(INK))).children(all).children(missing.map(|m| m.truncate().shrink())))
     };
     let mut tiles: Vec<El> = list[..most].iter().enumerate().map(|(n, x)| way_tile(s, e, x, n == 0 && best.is_some(), n, WAY_W)).collect();
     if most < list.len() {
@@ -442,7 +447,7 @@ fn where_to(s: &State, e: Ev, w: f32, slim: bool) -> El {
     out
 }
 
-const WAY_W: f32 = 154.0;
+const WAY_W: f32 = 166.0;
 /// How many ways to watch fit side by side, and how many are shown: two lines of them in a slim card.
 fn ways_across(s: &State, e: Ev, w: f32, slim: bool) -> (usize, usize) {
     let across = ((w + 7.0) / (WAY_W + 7.0)).floor().max(1.0) as usize;
@@ -468,6 +473,7 @@ fn remote_panel(s: &State, e: Ev, inside: f32, full: bool) {
     let (across, most) = ways_across(s, e, if full { inside } else { slim_room(inside) }, !full);
     let mut ways: Vec<String> = if shown { (0..most).map(|n| format!("way-{n}")).collect() } else { vec![] };
     if shown && most < e.ways.len() { ways.push("ways-more".into()); }
+    if shown && (e.done || e.best().is_some()) && choices(e).is_some() { remote_row(s, line("streams"), vec!["ways-streams".into()], None, card); }
     let mut lines: Vec<Vec<String>> = ways.chunks(across).map(<[String]>::to_vec).collect();
     if full { remote_row(s, line("remind"), left, None, card); }
     else if lines.is_empty() { lines.push(left); } else { lines[0].splice(0..0, left); }
@@ -497,20 +503,22 @@ fn table_sides(s: &State, e: Ev) -> Option<(usize, usize)> {
 /// A way to watch, small: its logo and name, over how many streams it has. A green dot for having it, or while the game
 /// is being played, a red one and "Live". Which countries it's from shows on hover.
 fn way_tile(s: &State, e: Ev, w: &Way, first: bool, n: usize, each: f32) -> El {
-    let (title, way) = (e.title.clone(), w.clone());
+    let (offer, key) = (offer_way(e, w), format!("way-{n}"));
     // On a TV white is where the remote is, so the best one is first, not white.
     let first = first && !on_tv();
     let (ink, dim) = if first { (Color::BLACK, black(0.6)) } else { (c(INK), c(DIM)) };
     let on_now = e.live && !w.replay;
     let (mark, red) = if first { (0x1E8E5A, 0xC9323A) } else { (GREEN, 0xFF5A62) };
     let count = if w.stations.is_empty() { plural(w.count.max(1), "stream") } else { "Choose city".into() };
-    let more: Vec<String> = [Some(way_name(w)), Some(way_sub(w)).filter(|x| !x.is_empty()), super::super::quality(w.quality).map(str::to_string)].into_iter().flatten().collect();
-    lit(row().key(format!("way-{n}")).w(each).h(36.0).pl(5.0).pr(9.0).gap(8.0).radius(8.0).items_center().cursor(Cursor::Pointer).help(more.join(", "))
+    let sharpest = super::super::quality(w.quality);
+    let more: Vec<String> = [Some(way_name(w)), Some(way_sub(w)).filter(|x| !x.is_empty())].into_iter().flatten().collect();
+    let tile = lit(row().key(format!("way-{n}")).w(each).h(36.0).pl(5.0).pr(9.0).gap(8.0).radius(8.0).items_center().cursor(Cursor::Pointer).help(more.join(", "))
         .fill(if first { c(PAPER) } else { c(ROW_FILL) }).hover_fill(if first { Color::WHITE } else { c(0x303030) }).press_fill(if first { c(0xD9D6D1) } else { c(0x3A3A3A) })
         .child(way_plate(s, e, w, 38.0, 26.0))
-        .child(col().grow(1.0).shrink().gap(1.0).child(lit_ink(label(way_name(w), 12.5, 600.0, ink).truncate()))
+        .child(col().grow(1.0).shrink().gap(1.0).child(row().w_full().gap(5.0).items_center().child(lit_ink(label(way_name(w), 12.5, 600.0, ink).truncate().grow(1.0).shrink())).children(sharpest.map(|q| lit_ink(label(q, 10.5, 700.0, dim)))))
             .child(row().gap(5.0).items_center().child(dot(if on_now { red } else { mark }, 6.0)).children(on_now.then(|| label("Live", 10.5, 700.0, c(red)))).child(lit_ink(label(count, 10.5, 500.0, dim).truncate())))), false)
-        .stop().on_press(move |s: &mut State, tx: &mut Tx| play_way(s, &title, &way, tx))
+        .stop();
+    holds(presses(tile, offer.clone(), !w.stations.is_empty()), &key, offer)
 }
 
 /// Before a game, each side in short: its record and place, its last games (latest first), and who is out.
@@ -826,10 +834,10 @@ fn now_tile(s: &State, e: Ev, w: f32) -> El {
         .child(row().gap(6.0).items_center().child(dot(0xFF5A62, 7.0)).child(label("Live", 11.5, 700.0, c(RED_TEXT))).child(label(stage, 12.0, 600.0, white(0.8)).truncate().shrink()));
     let mut out = row().key(format!("now-{}", e.id)).w(w).h(58.0).px(12.0).gap(11.0).radius(12.0).items_center().fill(c(ROW_FILL)).hover_fill(c(0x303030)).press_fill(c(0x3A3A3A)).cursor(Cursor::Pointer).child(faces).child(words);
     if let Some(b) = e.best() {
-        let (title, way) = (e.title.clone(), b.clone());
+        let (offer, ask, key) = (offer_way(e, b), !b.stations.is_empty(), format!("now-play-{}", e.id));
         let tv = on_tv();
-        out = out.child(lit(el().key(format!("now-play-{}", e.id)).size(34.0, 34.0).radius(17.0).center().fill(if tv { white(0.16) } else { c(PAPER) }).hover_fill(Color::WHITE).press_fill(c(0xD9D6D1)).cursor(Cursor::Pointer).help(format!("Watch on {}", way_name(b)))
-            .child(lit_ink(icon(&icons::PLAY, 13.0).color(if tv { Color::WHITE } else { Color::BLACK }))), false).stop().on_press(move |s: &mut State, tx: &mut Tx| play_way(s, &title, &way, tx)));
+        out = out.child(holds(presses(lit(el().key(format!("now-play-{}", e.id)).size(34.0, 34.0).radius(17.0).center().fill(if tv { white(0.16) } else { c(PAPER) }).hover_fill(Color::WHITE).press_fill(c(0xD9D6D1)).cursor(Cursor::Pointer).help(format!("Watch on {}", way_name(b)))
+            .child(lit_ink(icon(&icons::PLAY, 13.0).color(if tv { Color::WHITE } else { Color::BLACK }))), false).stop(), offer.clone(), ask), &key, offer));
     }
     out.stop().on_press(move |s: &mut State, tx: &mut Tx| if in_week { open_in_week(s, &id, p, tx) } else { choose(s, &id, p, tx) })
 }
@@ -929,9 +937,9 @@ fn now_card(s: &State, e: Ev, w: f32) -> El {
     if e.close { words = words.child(row().child(close_tag())); }
     let mut foot = row().w_full().px(16.0).pb(14.0).gap(12.0).items_end().grow(1.0).child(words);
     if let Some(b) = e.best() {
-        let (title, way) = (e.title.clone(), b.clone());
-        foot = foot.child(row().key(format!("watch-{}", e.id)).h(42.0).px(17.0).gap(8.0).radius(21.0).items_center().fill(Color::WHITE).press_fill(white(0.8)).cursor(Cursor::Pointer)
-            .child(icon(&icons::PLAY, 15.0).color(Color::BLACK)).child(label("Watch", 15.0, 700.0, Color::BLACK)).stop().on_press(move |s: &mut State, tx: &mut Tx| play_way(s, &title, &way, tx)));
+        let (offer, ask, key) = (offer_way(e, b), !b.stations.is_empty(), format!("watch-{}", e.id));
+        foot = foot.child(holds(presses(row().key(format!("watch-{}", e.id)).h(42.0).px(17.0).gap(8.0).radius(21.0).items_center().fill(Color::WHITE).press_fill(white(0.8)).cursor(Cursor::Pointer)
+            .child(icon(&icons::PLAY, 15.0).color(Color::BLACK)).child(label("Watch", 15.0, 700.0, Color::BLACK)).stop(), offer.clone(), ask), &key, offer));
     }
     backing(s, col().key(format!("now-{}", e.id)).w(w).h(202.0).radius(18.0).clip_rounded(18.0), e).cursor(Cursor::Pointer).press_scale(0.98)
         .child(el().pin(Some(0.0), None, Some(0.0), Some(0.0)).h(100.0).gradient(black(0.0), black(0.5)).inert()).child(faces).child(foot)
@@ -1065,10 +1073,35 @@ fn weekend_card(s: &State, e: Ev, w: f32) -> El {
 
 // ---- ways to watch ---------------------------------------------------------------------------------------------------------
 
+/// "4K, 3 streams": the sharpest of them, and how many.
 fn way_note(w: &Way) -> Option<String> {
     if !w.stations.is_empty() { return Some("Choose city".into()); }
-    if w.count > 1 { return Some(plural(w.count, "stream")); }
-    super::super::quality(w.quality).map(str::to_string)
+    let all = [super::super::quality(w.quality).map(str::to_string), (w.count > 1).then(|| plural(w.count, "stream"))];
+    Some(all.into_iter().flatten().collect::<Vec<_>>().join(", ")).filter(|n| !n.is_empty())
+}
+
+/// One way's streams to choose from; a network's local stations are each a way of their own.
+fn offer_way(e: Ev, w: &Way) -> Offer {
+    let ways = if w.stations.is_empty() { vec![(w.title.clone(), w.keys.clone())] } else { w.stations.iter().map(|(name, key)| (name.clone(), vec![key.clone()])).collect() };
+    Offer { title: e.title.clone(), ways, game: Some(e.id.clone()), channel: None }
+}
+
+/// The ways a game's streams are chosen from, the best first. Replays only where there's nothing else.
+fn to_choose<'a>(e: Ev<'a>) -> impl Iterator<Item = &'a Way> {
+    let best = e.best();
+    best.into_iter().chain(e.ways.iter().filter(move |w| best.is_none_or(|b| !std::ptr::eq(b, *w) && !w.replay)))
+}
+
+/// Every stream of a game.
+pub(super) fn offer(e: Ev) -> Offer {
+    Offer { ways: to_choose(e).flat_map(|w| offer_way(e, w).ways).collect(), title: e.title.clone(), game: Some(e.id.clone()), channel: None }
+}
+
+/// How many streams there are to choose from, when there's a choice.
+fn choices(e: Ev) -> Option<usize> { Some(to_choose(e).map(|w| if w.stations.is_empty() { w.keys.len() } else { w.stations.len() }).sum::<usize>()).filter(|n| *n > 1) }
+
+fn choose_from(s: &mut State, id: &str, tx: &mut Tx) {
+    if let Some(offer) = s.live.event(id).map(offer) { s.choose_stream(offer, tx); }
 }
 
 fn way_name(w: &Way) -> String { if w.title == "Event stream" { "Other streams".into() } else { w.title.clone() } }
@@ -1081,14 +1114,15 @@ fn way_sub(w: &Way) -> String {
 
 /// Pressing a way plays it, trying its copies in turn; a network's local stations are chosen from a list first.
 fn way_line(s: &State, e: Ev, w: &Way, first: bool, n: usize) -> El {
-    let (title, way) = (e.title.clone(), w.clone());
+    let (offer, key) = (offer_way(e, w), format!("way-{n}"));
     let (pw, ph) = (54.0, 34.0);
-    line_with(Line { key: format!("way-{n}"), title: way_name(w), sub: way_sub(w), note: way_note(w), first, play: true }, Some(way_plate(s, e, w, pw, ph))).stop().on_press(move |s: &mut State, tx: &mut Tx| play_way(s, &title, &way, tx))
+    let row = line_with(Line { key: format!("way-{n}"), title: way_name(w), sub: way_sub(w), note: way_note(w), first, play: true }, Some(way_plate(s, e, w, pw, ph))).stop();
+    holds(presses(row, offer.clone(), !w.stations.is_empty()), &key, offer)
 }
 
-fn play_way(s: &mut State, title: &str, w: &Way, tx: &mut Tx) {
-    if w.stations.is_empty() { s.watch_keys(title, &w.title, &w.keys); }
-    else { s.open_sheet(w.title.clone(), w.stations.iter().map(|(n, k)| (n.clone(), String::new(), vec![k.clone()])).collect(), tx); }
+/// Pressed, it plays the best of `offer`, or for local stations asks which.
+fn presses(e: El, offer: Offer, ask: bool) -> El {
+    e.on_press(move |s: &mut State, tx: &mut Tx| if ask { s.choose_stream(offer.clone(), tx) } else { s.watch_offer(&offer) })
 }
 
 /// The best way first, then streams, channels and replays, each list short until opened. Without a lead they run on
@@ -1097,6 +1131,11 @@ fn ways(s: &State, e: Ev, lead: bool) -> Vec<El> {
     let mut out = Vec::new();
     let best = e.best().filter(|_| lead);
     if let Some(b) = best { out.push(way_line(s, e, b, true, 0)); }
+    let all = || choices(e).map(|n| {
+        let id = e.id.clone();
+        line(Line { key: "ways-all".into(), title: format!("All {n} streams"), sub: String::new(), note: None, first: false, play: false }).stop().on_press(move |s: &mut State, tx: &mut Tx| choose_from(s, &id, tx))
+    });
+    if best.is_some() { out.extend(all()); }
     let rest: Vec<(usize, &Way)> = e.ways.iter().enumerate().filter(|(_, w)| best.is_none_or(|b| !std::ptr::eq(b, *w))).collect();
     let groups = [(if best.is_some() { "More channels" } else { "Channels" }, false), ("Replays", true)];
     for (title, replay) in groups {
@@ -1114,6 +1153,7 @@ fn ways(s: &State, e: Ev, lead: bool) -> Vec<El> {
                 .stop().on_press(move |s: &mut State, tx: &mut Tx| show_more(s, tx, &key, &next)));
         }
     }
+    if best.is_none() { out.extend(all()); }
     out.extend(elsewhere(e));
     out
 }
@@ -1226,12 +1266,10 @@ pub(super) fn game_page(s: &State, id: &str, w: f32, _h: f32) -> El {
     body = body.child(label(e.title.clone(), 24.0, 700.0, c(INK)).wrap()).child(row().gap(10.0).items_center().child(label(when, 14.0, 400.0, c(DIM)).wrap().shrink()).children(e.close.then(close_tag)));
     if e.live && !two {
         if let Some(b) = e.best() {
-            let (title, keys, stations, name) = (e.title.clone(), b.keys.clone(), b.stations.clone(), b.title.clone());
+            let (offer, ask) = (offer_way(e, b), !b.stations.is_empty());
             let button = row().key("game-watch").w_full().h(52.0).radius(26.0).center().gap(12.0).fill(c(PAPER)).hover_fill(Color::WHITE).press_fill(c(0xD9D6D1)).px(20.0).cursor(Cursor::Pointer)
                 .child(icon(&icons::PLAY, 16.0).color(Color::BLACK)).child(label(format!("Watch on {}", b.title), 16.0, 600.0, Color::BLACK).truncate().shrink());
-            body = body.child(button.stop().on_press(move |s: &mut State, tx: &mut Tx| {
-                if stations.is_empty() { s.watch_keys(&title, &name, &keys); } else { s.open_sheet(name.clone(), stations.iter().map(|(n, k)| (n.clone(), String::new(), vec![k.clone()])).collect(), tx); }
-            }));
+            body = body.child(holds(presses(button.stop(), offer.clone(), ask), "game-watch", offer));
         }
     }
     let lines = e.sides.iter().any(|x| !x.lines.is_empty());

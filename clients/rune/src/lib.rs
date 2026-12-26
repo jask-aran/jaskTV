@@ -210,6 +210,10 @@ pub struct Play {
     pub stats_open: bool,
     /// Phone player: the bottom "More" sheet (secondary controls) is open.
     pub player_more: bool,
+    /// Live TV's list of streams is open over it (`ui::live::streams`).
+    pub streams_open: bool,
+    /// Core has been told what this live stream is, or that it wouldn't open.
+    pub stream_noted: bool,
     /// Once-a-second stream samples: the latest, the stream's own bitrate over the last minute (Mb/s), download rate.
     pub stream: StreamStats,
     /// Whether the controls showed at the last poll, so hiding them fades (a poll's commit otherwise snaps).
@@ -325,7 +329,7 @@ fn player_focus_keeps_controls(key: Option<&str>) -> bool {
     matches!(key, Some(
         "pause" | "rewind" | "forward" | "seek" | "volume-slider" | "speed" | "sleep"
         | "player-next" | "player-mute" | "channel-prev" | "channel-next"
-        | "player-back" | "player-devices" | "player-sources" | "player-episodes"
+        | "player-back" | "player-devices" | "player-sources" | "player-streams" | "player-episodes"
         | "player-tracks" | "player-pip" | "quality" | "retry-playback" | "stream-info" | "player-more" | "player-aspect"
     ))
 }
@@ -351,13 +355,14 @@ impl Play {
     }
 
     fn panels_open(&self) -> bool {
-        self.player_menu.is_some() || self.stats_open_active() || self.player_more
+        self.player_menu.is_some() || self.stats_open_active() || self.player_more || self.streams_open
     }
 
     fn close_panels(&mut self) {
         self.player_menu = None;
         self.stats_open = false;
         self.player_more = false;
+        self.streams_open = false;
     }
 
     #[cfg(engine)]
@@ -839,6 +844,14 @@ pub enum TvContextAction {
     QuickDownloadEpisode { season: i64, episode: i64 },
     /// Fetch the show overview silently and queue the default copy for an episode.
     QuickDownloadTitleEpisode { card: std::rc::Rc<Card>, season: i64, episode: i64 },
+    /// Live TV: list these streams. Alone, it's done at once rather than offered in a menu.
+    LiveStreams(std::rc::Rc<ui::live::Offer>),
+    /// Live TV: watch one of the TV page's channels (its key).
+    LiveChannel(String),
+    /// Live TV: a programme from its start, from the channel's catch-up. `key`: the stream that has it.
+    LivePast { title: String, channel: String, key: String, start: i64, end: i64 },
+    /// Live TV: set or take back a programme's reminder.
+    LiveRemind(std::rc::Rc<prefs::Reminder>),
 }
 
 /// The context attached to a focused control. Long-pressing OK or pressing Menu opens it as
@@ -4983,6 +4996,22 @@ impl State {
                 }
             }
             TvContextAction::TitleEpisodeSources { season, episode } => self.show_sources(Some((season, episode))),
+            TvContextAction::LiveStreams(offer) => {
+                let from = self.tv_context_restore.take();
+                self.choose_stream_from((*offer).clone(), from, tx);
+            }
+            // The remote goes back to the programme after it, not to this menu.
+            TvContextAction::LiveChannel(key) => {
+                let from = self.tv_context_restore.take();
+                self.watch_tv(&key);
+                self.live.played_from = from;
+            }
+            TvContextAction::LivePast { title, channel, key, start, end } => {
+                let from = self.tv_context_restore.take();
+                self.watch_past(&title, &channel, &key, start, end);
+                self.live.played_from = from;
+            }
+            TvContextAction::LiveRemind(r) => self.toggle_reminder((*r).clone()),
             TvContextAction::QuickDownloadEpisode { season, episode } => self.quick_download_episode(season, episode),
             TvContextAction::QuickDownloadTitleEpisode { card, season, episode } => self.quick_download_title_episode(&*card, season, episode),
         }
@@ -6176,7 +6205,7 @@ impl State {
             #[cfg(engine)]
             pause_after_recovery: false,
             shown_until: self.clock + 3.0, controls_pinned: false, tv_controls_hidden: false, scrub: None, hover_at: None, error: None, retry_requested: false, retry_at: 0.0,
-            volume: self.prefs.volume, muted: false, fill: self.prefs.fill, player_menu: None, stats_open: false, player_more: false, stream: StreamStats::default(), was_shown: true, drawn: None, skip_shown: false,
+            volume: self.prefs.volume, muted: false, fill: self.prefs.fill, player_menu: None, stats_open: false, player_more: false, streams_open: false, stream_noted: false, stream: StreamStats::default(), was_shown: true, drawn: None, skip_shown: false,
             #[cfg(engine)]
             drawn_subtitle: None,
             #[cfg(engine)]
@@ -7023,8 +7052,16 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             if net::embedded() && p.video.is_some() { jasktv_core::note_playback(); }
             if let Some(r) = p.video.as_ref().and_then(|v| v.reading()) { sample(&mut p.stream, r, now); }
             if p.stats_open_active() { changed_stats = true; }
+            // Ten seconds in, its size and rate are known: kept, for the list of streams.
+            if p.opened && !p.stream_noted && p.stream.drops.len() >= 10 {
+                if let (Some(key), Some(badge)) = (p.item.media_key.strip_prefix("live|"), p.video.as_ref().and_then(|v| v.badge())) {
+                    p.stream_noted = true;
+                    net::post("/api/live/seen", serde_json::json!({ "key": key, "ok": true, "badge": badge, "kbps": (p.stream.bitrate / 1000.0) as i64 }).to_string());
+                }
+            }
         }
     }
+    s.drop_stray_streams();
     if let Some((at, _)) = s.sleep {
         if now >= at {
             s.sleep = None;
@@ -7177,7 +7214,7 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             let due = started + 0.55;
             if now >= due {
                 if tx.focused() == Some(key.as_str()) && !s.tv_keyboard_system && !s.tv_keys {
-                    if s.open_tv_context_menu() { play_tv_sound(s, sound::NAV); }
+                    if s.open_held(tx) { play_tv_sound(s, sound::NAV); changed = true; }
                 }
                 s.tv_long_fired = true;
                 s.tv_hold_ring = None;
@@ -7908,7 +7945,7 @@ fn on_key_up_inner(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             if fired || s.clock - started >= 0.55 || s.tv_context.is_some() {
                 // Long release: the press is consumed. Poll normally already opened the menu
                 // and ticked; if this key-up beat it, open (and tick) here instead.
-                if s.tv_context.is_none() && s.open_tv_context_menu() { play_tv_sound(s, sound::NAV); }
+                if s.tv_context.is_none() && s.open_held(tx) { play_tv_sound(s, sound::NAV); }
                 return true;
             }
             if s.tv_context.is_none() {
@@ -8311,7 +8348,7 @@ fn on_key_inner(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         if !blocked {
             let plain = ev.mods == rune::Mods::default();
             if matches!(ev.key, Key::ContextMenu) || (matches!(ev.key, Key::Function(10)) && ev.mods.shift && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.cmd) {
-                if s.tv_focus_ctx.as_ref().is_some_and(|ctx| tx.focused() == Some(ctx.key.as_str())) && s.open_tv_context_menu() {
+                if s.tv_focus_ctx.as_ref().is_some_and(|ctx| tx.focused() == Some(ctx.key.as_str())) && s.open_held(tx) {
                     return true;
                 }
             }
@@ -10536,7 +10573,7 @@ mod tests {
 
     #[test]
     fn player_focus_keeps_controls_only_for_transport_stops() {
-        for key in ["pause", "rewind", "forward", "seek", "volume-slider", "speed", "sleep", "player-back", "player-devices", "player-sources", "player-episodes", "player-tracks", "player-pip", "quality", "retry-playback", "stream-info", "player-more", "player-aspect"] {
+        for key in ["pause", "rewind", "forward", "seek", "volume-slider", "speed", "sleep", "player-back", "player-devices", "player-sources", "player-streams", "player-episodes", "player-tracks", "player-pip", "quality", "retry-playback", "stream-info", "player-more", "player-aspect"] {
             assert!(player_focus_keeps_controls(Some(key)), "{key}");
         }
         // The skip pill works over hidden controls by design; nav/page keys are not

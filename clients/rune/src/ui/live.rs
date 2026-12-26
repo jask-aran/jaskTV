@@ -11,10 +11,14 @@ mod month;
 mod parts;
 mod preview;
 mod sport;
+mod streams;
 mod whatson;
 
 use feed::*;
 use parts::*;
+pub(crate) use streams::Offer;
+pub(super) use streams::sheet;
+use streams::{holds, menu, open_menu, Sheet};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const MIN: i64 = 60_000;
@@ -121,9 +125,6 @@ pub(crate) enum View {
 #[derive(Clone, Default)]
 struct Draft { sports: Vec<String>, teams: Vec<String>, regions: Vec<String> }
 
-/// A list over the page: a channel's copies, a network's local stations. Label, note, stream keys.
-struct Sheet { title: String, rows: Vec<(String, String, Vec<String>)> }
-
 /// How much of the calendar the Sport tab shows.
 #[derive(Clone, Copy, Default, PartialEq)]
 enum Span { #[default] Week, Day, Month }
@@ -176,6 +177,8 @@ pub(crate) struct Guide {
     draft: Option<Draft>,
     order: Option<Vec<Mark>>,
     sheet: Option<Sheet>,
+    /// What's playing, with its other streams, for the player's list.
+    offer: Option<Offer>,
     /// Where the remote was as each page and list over the tab opened, to put it back.
     came: Vec<(String, f32)>,
     /// How far down the page is.
@@ -597,6 +600,7 @@ impl State {
         if !self.prefs.hidden_unlocked && self.prefs.hidden.contains(&c.category) { return; }
         self.live.spare.clear();
         self.live.zap.clear();
+        self.live.offer = Some(Offer::stream(&c.key, &c.name));
         let item = Playing {
             title: c.name.clone(),
             subtitle: Some(c.category.clone()),
@@ -734,6 +738,7 @@ fn station_row(s: &State, i: usize, width: f32, side: f32) -> El {
         .help(details)
         // Inside its edge: it and the star touch.
         .stop().focus_ring(2.0, -2.0, Color::WHITE).on_press(move |s: &mut State| s.tune(i));
+    station = holds(station, &format!("station-{}", ch.key), Offer::stream(&ch.key, &ch.name));
     if let Some(img) = ch.logo.as_ref().and_then(|url| s.images.get(&s.handle, &fitted(url.clone(), 48.0))) {
         let logo = if small { 28.0 } else { 38.0 };
         station = station.child(el().size(logo, logo).pixels_fit(img.pixels(), SurfaceFit::Fit));
@@ -814,6 +819,7 @@ fn station_row(s: &State, i: usize, width: f32, side: f32) -> El {
                     // Inside its edge: the row it's in is cut off at the channel's name.
                     .focus_ring(2.0, -2.0, Color::WHITE)
                     .on_press(move |s: &mut State| s.tune(i));
+                block = holds(block, &format!("now-{}", ch.key), Offer::stream(&ch.key, &ch.name));
             }
             line = line.child(block);
         }
@@ -824,7 +830,7 @@ fn station_row(s: &State, i: usize, width: f32, side: f32) -> El {
         } else {
             "No guide for this channel"
         };
-        line = line.child(
+        line = line.child(holds(
             row()
                 .key(format!("now-{}", ch.key))
                 .w_full()
@@ -839,7 +845,8 @@ fn station_row(s: &State, i: usize, width: f32, side: f32) -> El {
                 .help("Watch live")
                 .stop().focus_ring(2.0, -2.0, Color::WHITE).on_press(move |s: &mut State| s.tune(i))
                 .child(label(status, 13.0, 400.0, c(DIM)).truncate().shrink()),
-        );
+            &format!("now-{}", ch.key), Offer::stream(&ch.key, &ch.name),
+        ));
     }
     row().h(ROW).pl(g.x.max(0.0)).gap(6.0).child(tile).child(line)
 }
@@ -1126,14 +1133,6 @@ impl State {
         true
     }
 
-    /// A list of copies or stations over the page.
-    pub(super) fn open_sheet(&mut self, title: String, rows: Vec<(String, String, Vec<String>)>, tx: &mut Tx) {
-        self.live.leave(tx);
-        self.live.sheet = Some(Sheet { title, rows });
-        land(tx, "sheet-row-0".into());
-        tx.instant();
-    }
-
     /// The sport and TV pages' own data, while they show.
     fn poll_feeds(&mut self, tx: &mut Tx) {
         let clock = self.clock;
@@ -1193,6 +1192,7 @@ impl State {
         let Some((first, rest)) = keys.split_first() else { return };
         self.live.spare = rest.iter().take(5).cloned().collect();
         self.live.zap.clear();
+        self.live.offer = Some(Offer { title: title.to_string(), ways: vec![(if sub.is_empty() { title } else { sub }.to_string(), keys.to_vec())], ..Default::default() });
         let opener = self.live.sheet.take().and_then(|_| self.live.came.pop()).map(|c| c.0);
         self.open_stream(title, Some(sub.to_string()).filter(|x| !x.is_empty() && x != title), first);
         // From a list over the page, which is gone now: what opened it.
@@ -1200,7 +1200,7 @@ impl State {
     }
 
     /// Plays one of the TV page's channels. Channel up and down then go along the list it's in.
-    pub(super) fn watch_tv(&mut self, key: &str) {
+    pub(crate) fn watch_tv(&mut self, key: &str) {
         let g = &self.live;
         let Some(at) = g.tv.cards.iter().position(|c| c.key == key) else { return };
         let card = &g.tv.cards[at];
@@ -1210,6 +1210,7 @@ impl State {
         let zap = list.map(|l| l.iter().map(|&i| g.tv.cards[i].key.clone()).collect()).unwrap_or_default();
         self.watch_keys(&title, &name, &keys);
         (self.live.zap, self.live.zap_at) = (zap, key.to_string());
+        self.keep_offer(Offer::channel(key, &name, &keys));
     }
 
     fn open_stream(&mut self, title: &str, subtitle: Option<String>, key: &str) {
@@ -1218,6 +1219,11 @@ impl State {
 
     /// The next copy of what's playing, after one wouldn't open. False when there are no more.
     pub(crate) fn next_copy(&mut self) -> bool {
+        // Remembered, so the list of streams can say so.
+        if let Some(p) = self.play.as_mut().filter(|p| !p.stream_noted) {
+            p.stream_noted = true;
+            if let Some(key) = p.item.media_key.strip_prefix("live|") { net::post("/api/live/seen", serde_json::json!({ "key": key, "ok": false }).to_string()); }
+        }
         if self.live.spare.is_empty() { return false; }
         let key = self.live.spare.remove(0);
         let Some((title, sub)) = self.play.as_ref().map(|p| (p.item.title.clone(), p.item.subtitle.clone())) else { return false };
@@ -1226,11 +1232,12 @@ impl State {
     }
 
     /// Plays a programme that has been on, from its channel's catch-up.
-    pub(super) fn watch_past(&mut self, title: &str, channel: &str, key: &str, start: i64, end: i64) {
+    pub(crate) fn watch_past(&mut self, title: &str, channel: &str, key: &str, start: i64, end: i64) {
         // Broadcasts run late, so a few minutes over.
         let minutes = (end.min(now()) - start) / MIN + 5;
         self.live.spare.clear();
         self.live.zap.clear();
+        self.live.offer = None;
         self.play(Playing { title: title.to_string(), subtitle: Some(channel.to_string()), media_key: format!("past|{key}|{start}|{minutes}"), ..Default::default() }, vec![]);
     }
 
@@ -1238,7 +1245,7 @@ impl State {
 
     pub(super) fn reminded(&self, id: &str) -> bool { self.prefs.reminders.iter().any(|r| r.id == id) }
 
-    pub(super) fn toggle_reminder(&mut self, r: crate::prefs::Reminder) {
+    pub(crate) fn toggle_reminder(&mut self, r: crate::prefs::Reminder) {
         if self.reminded(&r.id) { self.prefs.reminders.retain(|x| x.id != r.id); } else { self.prefs.reminders.push(r); }
         self.prefs.save();
     }
@@ -1293,28 +1300,6 @@ pub(super) fn banner(s: &State, w: f32) -> Option<El> {
     r = r.child(el().key("banner-close").size(36.0, 36.0).radius(18.0).center().hover_fill(white(0.14)).cursor(Cursor::Pointer).help("Dismiss")
         .child(icon(&icons::CLOSE, 16.0).color(white(0.8))).press_fill(white(0.24)).stop().on_press(|s: &mut State| s.live.banner = None));
     Some(el().key("live-banner-at").pin(Some(((w - wide) / 2.0).max(16.0)), Some(status_bar() + 18.0), None, None).child(r))
-}
-
-/// The open list of copies or stations.
-pub(super) fn sheet(s: &State, w: f32, h: f32) -> Option<El> {
-    let sheet = s.live.sheet.as_ref()?;
-    let wide = (w - 32.0).min(460.0);
-    let count = sheet.rows.len();
-    let list = col().key("sheet-rows").w_full().growth(GrowthSpec::default()).virtual_rows(count, 62.0,
-        |_: &State, i| Cow::Owned(format!("sheet-{i}")),
-        |s: &State, i| {
-            let Some((name, note, keys)) = s.live.sheet.as_ref().and_then(|x| x.rows.get(i)) else { return el().h(62.0) };
-            let (title, sub, keys) = (s.live.sheet.as_ref().map(|x| x.title.clone()).unwrap_or_default(), name.clone(), keys.clone());
-            let row = line(Line { key: format!("sheet-row-{i}"), title: name.clone(), sub: note.clone(), note: None, first: false, play: true }).h(56.0);
-            el().w_full().h(62.0).px(5.0).pt(5.0).child(row.stop().on_press(move |s: &mut State| s.watch_keys(&title, &sub, &keys)))
-        });
-    let body = col().key("live-sheet").w(wide).padding(15.0).gap(9.0).radius(20.0).fill(c(0x1B1B1B)).border(1.0, white(0.14))
-        .child(row().px(5.0).pt(3.0).items_center().gap(12.0).child(label(sheet.title.clone(), 18.0, 700.0, c(INK)).truncate().grow(1.0).shrink())
-            .child(pick("sheet-close".into(), "Close", false).stop().on_press(|s: &mut State, tx: &mut Tx| { s.live_back(tx); })))
-        .child(col().key("sheet-list").w_full().h((count as f32 * 62.0 + 5.0).min(h - 190.0)).scroll(ScrollSpec::default()).child(list));
-    Some(el().key("live-sheet-shade").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(black(0.6)).center()
-        .on_press(|s: &mut State, tx: &mut Tx| { s.live_back(tx); }).child(body.on_press(|_: &mut State| {})
-            .modal(true, |s: &mut State| { s.live.sheet = None; s.live.came.pop(); }).tv_scope()))
 }
 
 #[cfg(test)]
@@ -1560,6 +1545,40 @@ mod tests {
         g.order = Some(g.browse.mine.clone());
         // Nothing is fetched over them.
         (g.sport_at, g.tv_at, g.browse_at) = (f64::MAX, f64::MAX, f64::MAX);
+    }
+
+    /// `JASKTV_TV=1 cargo test a_tv_chooses_a_games_stream -- --ignored`: a remote gets to a game's list of streams, down
+    /// it, and with Back to the button it came from.
+    #[test]
+    #[ignore = "a run of its own, with JASKTV_TV=1"]
+    fn a_tv_chooses_a_games_stream() {
+        assert!(on_tv(), "set JASKTV_TV=1");
+        let mut rt = runtime(View::Sport, (960.0, 540.0), |g| {
+            let side = |n: &str| Club { name: n.into(), short: n.into(), ..Default::default() };
+            let way = |n: i64| Way { title: format!("Channel {n}"), keys: vec![format!("p|{n}0"), format!("p|{n}1")], count: 2, quality: 400, ..Default::default() };
+            g.sport = SportFeed { loaded: true, followed: vec!["nba".into()], sports: vec![SportInfo { key: "nba".into(), label: "NBA".into(), teams: true, ..Default::default() }], ..Default::default() };
+            g.sport.events = vec![Event { id: "a".into(), sport: "nba".into(), title: "One at Two".into(), start: g.now + DAY, days: 1, sides: vec![side("One"), side("Two")], ways: vec![way(1), way(2)], ..Default::default() }];
+            g.sport_at = f64::MAX;
+        });
+        rt.hooks.on_key_capture = Some(crate::on_key);
+        rt.hooks.on_key_up_capture = Some(crate::on_key_up);
+        let mut press = |rt: &mut rune::Runtime<State>, key: rune::Key| {
+            rt.key(rune::KeyEvent { key: key.clone(), mods: Default::default() });
+            rt.key_up(rune::KeyEvent { key, mods: Default::default() });
+            std::thread::sleep(Duration::from_millis(90)); // `tv_arrow_gate` goes by the wall clock
+            for _ in 0..40 { rt.frame(1.0 / 60.0); }
+            rt.core().focused_key().unwrap_or_default().to_string()
+        };
+        rt.update(|_, tx| tx.focus_when_shown("cell-a", true));
+        for _ in 0..10 { rt.frame(1.0 / 60.0); }
+        assert_eq!(press(&mut rt, rune::Key::Enter), "way-0", "into the card at the best way");
+        assert_eq!(press(&mut rt, rune::Key::Up), "ways-streams");
+        assert_eq!(press(&mut rt, rune::Key::Enter), "sheet-row-0");
+        // The best that works, then the four streams.
+        let down: Vec<_> = (0..4).map(|_| press(&mut rt, rune::Key::Down)).collect();
+        assert_eq!(down, ["sheet-row-1", "sheet-row-2", "sheet-row-3", "sheet-row-4"]);
+        assert_eq!(press(&mut rt, rune::Key::Escape), "ways-streams", "Back to what opened it");
+        assert!(rt.state.live.sheet.is_none());
     }
 
     /// `JASKTV_TV=1 cargo test a_tv_has_the_desktops_week -- --ignored`: the bar over Live TV is the size it is on Home,

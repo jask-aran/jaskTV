@@ -1,0 +1,316 @@
+//! A game's or channel's streams to choose from, over the page or the player: how sharp each is, whose it is, and what
+//! it was the last time it played here. Opened with "All 12 streams", by holding a way to watch (OK, a finger or a right
+//! click), and by the player's Streams button. The menu a held programme opens is here too.
+use super::*;
+use crate::{TvContextAction, TvFocusContext};
+use std::rc::Rc;
+
+/// What there is to choose from: a game's ways to watch, or one channel. Each has a name and its streams, best first.
+#[derive(Clone, Default)]
+pub struct Offer {
+    pub title: String,
+    pub ways: Vec<(String, Vec<String>)>,
+    /// The game, whose other ways the player offers too.
+    pub game: Option<String>,
+    /// How core finds the channel ("key=GB:bbc one"), which has more streams than a card carries.
+    pub channel: Option<String>,
+}
+
+/// One row of the list.
+#[derive(Clone, Default)]
+pub(super) struct Choice {
+    /// "4K", or empty when nothing says.
+    pub sharp: String,
+    pub title: String,
+    pub sub: String,
+    pub note: &'static str,
+    pub keys: Vec<String>,
+    /// What the player says it's on.
+    pub on: String,
+}
+
+/// `over`: it's the player's, and goes when the player does.
+pub(super) struct Sheet { offer: Offer, rows: Vec<Choice>, over: bool }
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Known { streams: Vec<Stream> }
+
+/// How sharp a stream is: as it last played here, else what its name says.
+pub(super) fn sharp(x: &Stream) -> String {
+    x.seen.as_ref().map(|s| s.badge.clone()).filter(|b| !b.is_empty()).or_else(|| super::super::quality(x.quality).map(str::to_string)).unwrap_or_default()
+}
+
+/// Whose stream it is, then what else is known of it: "Australia, Foxtel, 8 Mb/s".
+pub(super) fn about_stream(x: &Stream) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    out.extend(x.version.clone().or(Some(country(&x.region).to_string())).filter(|r| !r.is_empty()));
+    out.extend(x.service.clone());
+    if let Some(s) = &x.seen {
+        if s.kbps >= 100 { out.push(format!("{:.1} Mb/s", s.kbps as f32 / 1000.0)); }
+        // Its name promised more than it was.
+        if let Some(q) = super::super::quality(x.quality).filter(|q| matches!(*q, "4K" | "8K") && !s.badge.is_empty() && !s.badge.starts_with(*q)) { out.push(format!("named {q}")); }
+    }
+    out
+}
+
+pub(super) fn trouble(x: &Stream) -> &'static str { if x.seen.as_ref().is_some_and(|s| !s.ok) { "Didn’t open last time" } else { "" } }
+
+impl Offer {
+    /// One channel, by its own key.
+    pub(super) fn channel(key: &str, name: &str, keys: &[String]) -> Offer {
+        Offer { title: name.to_string(), ways: vec![(name.to_string(), keys.to_vec())], game: None, channel: Some(format!("key={}", crate::enc(key))) }
+    }
+
+    /// The channel one of the guide's streams is of.
+    pub(super) fn stream(key: &str, name: &str) -> Offer {
+        Offer { title: name.to_string(), ways: vec![(name.to_string(), vec![key.to_string()])], game: None, channel: Some(format!("stream={}", crate::enc(key))) }
+    }
+
+    pub(super) fn count(&self) -> usize { self.ways.iter().map(|w| w.1.len()).sum() }
+    /// Whether there may be anything to choose between.
+    pub(crate) fn many(&self) -> bool { self.channel.is_some() || self.count() > 1 }
+
+    fn path(&self) -> String {
+        match &self.channel {
+            Some(c) => format!("/api/live/channel?{c}"),
+            None => {
+                let keys: Vec<&str> = self.ways.iter().flat_map(|w| &w.1).map(String::as_str).take(120).collect();
+                format!("/api/live/streams?k={}", crate::enc(&keys.join(",")))
+            }
+        }
+    }
+
+    /// The list, with what is known of its streams so far. `playing`: the stream the player has.
+    fn rows(&self, known: &[Stream], playing: Option<&str>) -> Vec<Choice> {
+        let mut out = Vec::new();
+        if let Some((name, keys)) = self.ways.first().filter(|w| w.1.len() > 1) {
+            out.push(Choice { title: "Best stream that works".into(), sub: name.clone(), keys: keys.clone(), on: name.clone(), ..Default::default() });
+        }
+        let row = |way: &str, key: &str, x: Option<&Stream>, n: usize| {
+            let mut words = x.map(about_stream).unwrap_or_default();
+            // A channel's own streams are told apart by where they're from; a game's by the channel, or by what the
+            // provider named the stream for it.
+            let named = x.and_then(|x| x.name.clone()).filter(|n| !n.is_empty());
+            let title = if self.channel.is_none() { named.unwrap_or_else(|| way.to_string()) } else if words.is_empty() { format!("Stream {n}") } else { words.remove(0) };
+            let note = if playing == Some(key) { "Playing" } else { x.map_or("", trouble) };
+            Choice { sharp: x.map(sharp).unwrap_or_default(), title, sub: words.join(", "), note, keys: vec![key.to_string()], on: way.to_string() }
+        };
+        if self.channel.is_some() && !known.is_empty() {
+            let name = self.ways.first().map_or("", |w| w.0.as_str());
+            out.extend(known.iter().enumerate().map(|(n, x)| row(name, &x.key, Some(x), n + 1)));
+            return out;
+        }
+        let mut told = std::collections::HashSet::new();
+        for (name, keys) in &self.ways {
+            for (n, key) in keys.iter().enumerate() {
+                if told.insert(key.as_str()) { out.push(row(name, key, known.iter().find(|x| x.key == *key), n + 1)); }
+            }
+        }
+        out
+    }
+}
+
+impl State {
+    /// The stream the player has.
+    fn live_key(&self) -> Option<&str> { self.play.as_ref().and_then(|p| p.item.media_key.strip_prefix("live|")) }
+
+    /// [`State::choose_stream`], with the remote going back to `from` afterwards.
+    pub(crate) fn choose_stream_from(&mut self, offer: Offer, from: Option<String>, tx: &mut Tx) {
+        self.choose_stream(offer, tx);
+        if let (Some(came), Some(from)) = (self.live.came.last_mut(), from) { came.0 = from; }
+    }
+
+    /// Lists an offer's streams over the page or the player: their names at once, and what is known of them as it comes.
+    pub(crate) fn choose_stream(&mut self, offer: Offer, tx: &mut Tx) {
+        let (path, title) = (offer.path(), offer.title.clone());
+        let rows = offer.rows(&[], self.live_key());
+        self.live.leave(tx);
+        self.live.sheet = Some(Sheet { offer, rows, over: self.play.is_some() });
+        land(tx, "sheet-row-0".into());
+        tx.instant();
+        net::get(&self.handle, &path, move |s, r: Result<Known, String>, tx| {
+            let Ok(known) = r else { return };
+            // Closed since, or another list is open.
+            let Some(sheet) = s.live.sheet.as_ref().filter(|x| x.offer.title == title && x.offer.path() == path) else { return };
+            let rows = sheet.offer.rows(&known.streams, s.live_key());
+            if let Some(sheet) = &mut s.live.sheet { sheet.rows = rows; }
+            tx.instant();
+        });
+    }
+
+    /// Plays an offer's best stream.
+    pub(super) fn watch_offer(&mut self, offer: &Offer) {
+        let Some((name, keys)) = offer.ways.first() else { return };
+        self.watch_keys(&offer.title, name, keys);
+        self.keep_offer(offer.clone());
+    }
+
+    /// What the player's Streams button lists: the whole game, whichever way was pressed.
+    pub(super) fn keep_offer(&mut self, offer: Offer) {
+        let whole = offer.game.as_ref().and_then(|id| self.live.event(id)).map(sport::offer);
+        self.live.offer = Some(whole.unwrap_or(offer));
+    }
+
+    /// Whether the player has other streams of this to offer.
+    pub(crate) fn can_choose_stream(&self) -> bool { self.live_key().is_some() && self.live.offer.as_ref().is_some_and(Offer::many) }
+
+    /// The player's list of streams. `from`: the button, for the remote to go back to.
+    pub(crate) fn open_player_streams(&mut self, from: &str, tx: &mut Tx) {
+        let Some(offer) = self.live.offer.clone() else { return };
+        let clock = self.clock;
+        let Some(p) = &mut self.play else { return };
+        p.close_panels();
+        p.streams_open = true;
+        p.shown_until = clock + 3.0;
+        self.choose_stream_from(offer, Some(from.to_string()), tx);
+    }
+
+    /// Plays a row of the open list. In the player the sound, the picture's fit and where channel up and down go stay.
+    fn pick_stream(&mut self, i: usize, tx: &mut Tx) {
+        let Some((offer, row)) = self.live.sheet.as_ref().and_then(|x| Some((x.offer.clone(), x.rows.get(i)?.clone()))) else { return };
+        let Some(was) = self.play.as_ref().map(|p| (p.item.title.clone(), p.volume, p.muted, p.fill)) else {
+            self.watch_keys(&offer.title, &row.on, &row.keys);
+            self.keep_offer(offer);
+            return;
+        };
+        // The one that's on: nothing to change.
+        if row.keys.len() == 1 && self.live_key() == row.keys.first().map(String::as_str) && self.play.as_ref().is_some_and(|p| p.error.is_none()) { self.close_streams(tx); return; }
+        let (zap, zap_at, from) = (std::mem::take(&mut self.live.zap), std::mem::take(&mut self.live.zap_at), self.live.played_from.clone());
+        self.watch_keys(&was.0, &row.on, &row.keys);
+        (self.live.zap, self.live.zap_at, self.live.played_from) = (zap, zap_at, from);
+        self.live.offer = Some(offer);
+        if let Some(p) = &mut self.play {
+            (p.volume, p.muted, p.fill) = (was.1, was.2, was.3);
+            p.apply_volume();
+        }
+    }
+
+    fn close_streams(&mut self, tx: &mut Tx) {
+        if self.live.sheet.is_none() { return; }
+        let clock = self.clock;
+        if let Some(p) = &mut self.play { p.close_panels(); p.shown_until = clock + 3.0; }
+        self.live_back(tx);
+    }
+
+    /// The player's list, once another of its panels or leaving it has closed it.
+    pub(crate) fn drop_stray_streams(&mut self) {
+        if self.live.sheet.as_ref().is_some_and(|x| x.over) && !self.play.as_ref().is_some_and(|p| p.streams_open) { self.live.sheet = None; self.live.came.pop(); }
+    }
+
+    /// Holding OK, or Menu: a way to watch lists its streams, anything else has the app's own menu.
+    pub(crate) fn open_held(&mut self, tx: &mut Tx) -> bool {
+        let offer = self.tv_focus_ctx.as_ref().and_then(|c| match c.actions.as_slice() { [TvContextAction::LiveStreams(o)] => Some((**o).clone()), _ => None });
+        match offer {
+            Some(o) => { self.choose_stream(o, tx); true }
+            None => self.open_tv_context_menu(),
+        }
+    }
+}
+
+/// Holding `e` (OK, a finger) or a right click lists its streams, when it has several. A plain press stays its own.
+pub(super) fn holds(e: El, key: &str, offer: Offer) -> El {
+    // Under the same key a moment ago may have been another game's way: what was held there goes.
+    if !offer.many() { return menu(e, |_| None); }
+    let (key, offer) = (key.to_string(), Rc::new(offer));
+    menu(e, move |_| Some(TvFocusContext { key: key.clone(), title: offer.title.clone(), subtitle: String::new(), actions: vec![TvContextAction::LiveStreams(offer.clone())] }))
+}
+
+/// Holding `e` or a right click opens what `make` says there is to do with it.
+pub(super) fn menu(e: El, make: impl Fn(&State) -> Option<TvFocusContext> + 'static) -> El {
+    let make = Rc::new(make);
+    let (finger, mouse) = (make.clone(), make.clone());
+    e.chain_on_focus_change(move |s: &mut State, on, tx: &mut Tx| {
+            if on { let ctx = make(&*s); s.tv_focus_ctx = ctx; }
+            // Only read when it's held, so the page needn't be built again for it.
+            if on_tv() { tx.live_only(); }
+        })
+        .long_press_delay(Duration::from_millis(550))
+        .on_long_press(move |s: &mut State, _: rune::PointerEvent, tx: &mut Tx| { let ctx = finger(&*s); open_menu(s, ctx, tx); })
+        .on_secondary_press(move |s: &mut State, _: rune::PointerPress, tx: &mut Tx| { let ctx = mouse(&*s); open_menu(s, ctx, tx); })
+}
+
+pub(super) fn open_menu(s: &mut State, ctx: Option<TvFocusContext>, tx: &mut Tx) {
+    let Some(ctx) = ctx else { return };
+    // What it closes back to.
+    tx.focus_when_shown(ctx.key.clone(), false);
+    s.tv_focus_ctx = Some(ctx);
+    s.open_held(tx);
+    tx.instant();
+}
+
+/// The open list, over the page or the player.
+pub(crate) fn sheet(s: &State, w: f32, h: f32) -> Option<El> {
+    let sheet = s.live.sheet.as_ref()?;
+    // The player on a TV is drawn larger than Live TV's pages are.
+    let k = if s.play.is_some() && on_tv() { tv_metrics::LIVE_ZOOM } else { 1.0 };
+    let wide = (w - 32.0).min(540.0 * k);
+    let (count, tall) = (sheet.rows.len(), 62.0 * k);
+    let list = col().key("sheet-rows").w_full().growth(GrowthSpec::default()).virtual_rows(count, tall,
+        |_: &State, i| Cow::Owned(format!("sheet-{i}")),
+        move |s: &State, i| match s.live.sheet.as_ref().and_then(|x| x.rows.get(i)) {
+            Some(x) => el().w_full().h(tall).px(5.0).pt(5.0).child(choice(x, i, k)),
+            None => el().h(tall),
+        });
+    let body = col().key("live-sheet").w(wide).padding(15.0 * k).gap(9.0).radius(20.0).fill(c(0x1B1B1B)).border(1.0, white(0.14))
+        .child(row().px(5.0).pt(3.0).items_center().gap(12.0).child(label(sheet.offer.title.clone(), 18.0 * k, 700.0, c(INK)).truncate().grow(1.0).shrink())
+            .child(pick("sheet-close".into(), "Close", false).stop().on_press(|s: &mut State, tx: &mut Tx| s.close_streams(tx))))
+        .child(col().key("sheet-list").w_full().h((count as f32 * tall + 5.0).min(h - 150.0).max(tall)).scroll(ScrollSpec::default()).child(list));
+    Some(el().key("live-sheet-shade").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(black(0.6)).center()
+        .on_press(|s: &mut State, tx: &mut Tx| s.close_streams(tx)).child(body.on_press(|_: &mut State| {})
+            .modal(true, |s: &mut State| {
+                s.live.sheet = None;
+                s.live.came.pop();
+                let clock = s.clock;
+                if let Some(p) = &mut s.play { p.close_panels(); p.shown_until = clock + 3.0; }
+            }).tv_scope()))
+}
+
+/// A stream: how sharp it is, whose it is, and what there is to say about it.
+fn choice(x: &Choice, i: usize, k: f32) -> El {
+    let mut words = col().grow(1.0).shrink().gap(2.0).child(lit_ink(label(x.title.clone(), 15.0 * k, 600.0, c(INK)).truncate()));
+    if !x.sub.is_empty() { words = words.child(lit_ink(label(x.sub.clone(), 13.0 * k, 400.0, c(DIM)).truncate())); }
+    let lead = el().w(62.0 * k);
+    let lead = if x.sharp.is_empty() { lead.child(lit_ink(icon(&icons::PLAY, 15.0 * k).color(c(INK)))) } else { lead.child(lit_ink(label(x.sharp.clone(), 14.0 * k, 700.0, c(INK)).truncate())) };
+    let mut r = lit(row().key(format!("sheet-row-{i}")).w_full().h(56.0 * k).px(14.0 * k).gap(12.0 * k).radius(11.0).items_center().cursor(Cursor::Pointer)
+        .fill(c(ROW_FILL)).hover_fill(c(0x303030)).press_fill(c(0x3A3A3A)), false).child(lead).child(words);
+    if !x.note.is_empty() { r = r.child(lit_ink(label(x.note, 12.5 * k, 600.0, c(if x.note == "Playing" { GREEN } else { DIM })))); }
+    r.stop().on_press(move |s: &mut State, tx: &mut Tx| s.pick_stream(i, tx))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn known(v: serde_json::Value) -> Vec<Stream> { serde_json::from_value(v).unwrap() }
+
+    /// A game's list is there at once, then says what each stream is: as it last played, else as it's named.
+    #[test]
+    fn a_games_streams_say_what_they_are() {
+        let offer = Offer { title: "Scorchers v Stars".into(), ways: vec![("Fox Cricket".into(), vec!["p|1".into(), "p|2".into()]), ("Event stream".into(), vec!["p|3".into(), "p|1".into()])], ..Default::default() };
+        assert!(offer.many());
+        let at_once = offer.rows(&[], None);
+        // The best way's streams in turn, then each once.
+        assert_eq!(at_once.iter().map(|x| x.keys.len()).collect::<Vec<_>>(), [2, 1, 1, 1]);
+        let rows = offer.rows(&known(serde_json::json!([
+            { "key": "p|1", "quality": 400, "region": "AU", "service": "Foxtel", "seen": { "ok": true, "badge": "FHD", "kbps": 8200 } },
+            { "key": "p|2", "quality": 300, "region": "AU", "service": null, "seen": { "ok": false, "badge": "" } },
+            { "key": "p|3", "quality": 0, "region": "", "name": "ESPN+ 12: Scorchers v Stars" },
+        ])), Some("p|1"));
+        let of = |n: usize| (rows[n].sharp.as_str(), rows[n].title.as_str(), rows[n].note);
+        assert_eq!(of(1), ("FHD", "Fox Cricket", "Playing"));
+        assert!(rows[1].sub.ends_with("Foxtel, 8.2 Mb/s, named 4K"), "{}", rows[1].sub);
+        assert_eq!(of(2), ("FHD", "Fox Cricket", "Didn’t open last time"));
+        assert_eq!(of(3), ("", "ESPN+ 12: Scorchers v Stars", ""));
+    }
+
+    /// A channel's list is every stream core has for it, not only those its card carries.
+    #[test]
+    fn a_channels_streams_are_all_there() {
+        let offer = Offer::channel("GB:bbc one", "BBC One", &["p|1".into()]);
+        assert!(offer.many() && offer.path().starts_with("/api/live/channel?key="));
+        assert_eq!(offer.rows(&[], None).len(), 1);
+        let rows = offer.rows(&known(serde_json::json!([{ "key": "p|1", "quality": 300, "region": "GB" }, { "key": "p|2", "quality": 200, "region": "GB", "version": "BBC One Wales" }])), None);
+        assert_eq!((rows.len(), rows[1].title.as_str(), rows[1].on.as_str()), (2, "BBC One Wales", "BBC One"));
+    }
+}

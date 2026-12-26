@@ -269,7 +269,17 @@ pub(crate) struct Detail { #[serde(flatten)] pub card: Card, pub streams: Vec<St
 /// One stream: a regional version ("BBC One Wales") says which.
 #[derive(Clone, Default, Deserialize)]
 #[serde(default)]
-pub(crate) struct Stream { pub key: String, pub quality: i64, pub region: String, pub service: Option<String>, pub version: Option<String> }
+pub(crate) struct Stream {
+    pub key: String, pub quality: i64, pub region: String, pub service: Option<String>, pub version: Option<String>,
+    /// What the provider calls it, for one it renames for each event.
+    pub name: Option<String>,
+    pub seen: Option<Seen>,
+}
+
+/// What a stream was the last time it was played on this device: its picture ("FHD HDR") and kilobits a second.
+#[derive(Clone, Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct Seen { pub ok: bool, pub badge: String, pub kbps: i64 }
 
 #[derive(Clone, Default, Deserialize)]
 #[serde(default)]

@@ -3,7 +3,10 @@
 //!  - `GET /api/live/tv`: the viewer's channels (or their country's main ones), films, news and the like, with what is
 //!    on each; pictures for those programmes; last night's to catch up on; the 24/7 channels;
 //!  - `GET /api/live/channels?region=`: a country's channels, one row each, as its line-up orders them;
-//!  - `GET /api/live/channel?key=`: one channel's streams, regional versions and sisters;
+//!  - `GET /api/live/channel?key=` (or `?stream=`, one of its streams): one channel's streams, regional versions and
+//!    sisters;
+//!  - `GET /api/live/streams?k=a,b`: what is known of those streams, for a list to choose from;
+//!  - `POST /api/live/seen`: what a stream turned out to be when it was played, or that it wouldn't open;
 //!  - `GET /api/live/categories`: the provider's categories, for the parental controls;
 //!  - `POST /api/live/mytv`: the viewer's own channels, in their order;
 //!  - `past|playlist|stream|start ms|minutes`: where a past programme plays from.
@@ -38,6 +41,76 @@ const FRESH: Duration = Duration::from_secs(5 * 60);
 #[derive(Default)]
 pub(super) struct Pages {
     tv: Mutex<Option<(TvFrom, Instant, Arc<Value>)>>,
+    /// By stream. Read from its file the first time it's wanted.
+    seen: Mutex<Option<HashMap<String, Seen>>>,
+}
+
+/// What a stream was the last time this device played it: a provider's names often promise more.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct Seen {
+    /// It opened, the last time.
+    ok: bool,
+    /// The picture as the player names it, "FHD HDR". Empty until it has once played.
+    badge: String,
+    /// Kilobits a second, 0 when not measured.
+    kbps: u32,
+    at: i64,
+}
+
+/// How many streams are remembered; the ones played longest ago go first.
+const SEEN: usize = 600;
+
+/// Adds what one play found. One that didn't open keeps what it was when it did.
+fn note(all: &mut HashMap<String, Seen>, key: &str, new: Seen) {
+    let old = all.remove(key).unwrap_or_default();
+    let kept = Seen {
+        badge: if new.badge.is_empty() { old.badge } else { new.badge },
+        kbps: if new.kbps == 0 { old.kbps } else { new.kbps },
+        ..new
+    };
+    while all.len() >= SEEN {
+        let Some(oldest) = all.iter().min_by_key(|(_, s)| s.at).map(|(k, _)| k.clone()) else { break };
+        all.remove(&oldest);
+    }
+    all.insert(key.to_string(), kept);
+}
+
+impl Pages {
+    fn with_seen<T>(&self, core: &Core, f: impl FnOnce(&mut HashMap<String, Seen>) -> T) -> T {
+        let mut held = self.seen.lock().unwrap();
+        f(held.get_or_insert_with(|| {
+            let saved = std::fs::read(seen_file(core)).ok();
+            saved.and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+        }))
+    }
+}
+
+fn seen_file(core: &Core) -> PathBuf {
+    core.api.dir.join("live").join("seen.json")
+}
+
+/// `{key, ok, badge, kbps}`, from the player.
+pub(super) fn saw(core: &Core, body: Option<&[u8]>) -> (u16, Value) {
+    let asked = body.and_then(|b| serde_json::from_slice::<Value>(b).ok()).unwrap_or(Value::Null);
+    let Some(key) = asked["key"].as_str().filter(|k| k.contains('|') && k.len() < 200) else {
+        return (400, json!({ "error": "expected {key, ok, badge, kbps}" }));
+    };
+    let new = Seen {
+        ok: asked["ok"] == true,
+        badge: asked["badge"].as_str().unwrap_or("").chars().take(16).collect(),
+        kbps: asked["kbps"].as_u64().unwrap_or(0).min(1_000_000) as u32,
+        at: now_ms(),
+    };
+    core.api.live_pages.with_seen(core, |all| {
+        note(all, key, new);
+        let path = seen_file(core);
+        let _ = std::fs::create_dir_all(core.api.dir.join("live"));
+        if let Ok(bytes) = serde_json::to_vec(all) {
+            let _ = crate::cache::atomic_write(&path, &bytes);
+        }
+    });
+    (200, json!({ "ok": true }))
 }
 
 #[derive(PartialEq)]
@@ -240,11 +313,12 @@ pub(super) fn channels(core: &Core, region: Option<&String>) -> Value {
 
 /// Everything of one channel: its streams, its regional versions', the same channel's in other countries, and its
 /// sisters ("CNN International" beside "CNN").
-pub(super) fn channel(core: &Core, key: Option<&String>) -> Option<Value> {
+/// By its own key, or by one of its streams.
+pub(super) fn channel(core: &Core, key: Option<&String>, stream: Option<&String>) -> Option<Value> {
     let (stations, _) = core.api.live.stations(core);
     let all = core.api.whats_on.channels()?;
     let shown = Shown { all: &all, stations: &stations, now: now_ms() };
-    let at = all.channels.iter().position(|c| Some(&c.key) == key)?;
+    let at = all.channels.iter().position(|c| Some(&c.key) == key || stream.is_some_and(|s| c.copies.contains(s)))?;
     let name = shown.name(at);
     let homes = homes(core, &all);
     let versions = all.lineup.place(at).filter(|p| p.2).map_or(&[][..], |p| &p.1.channels[1..]);
@@ -266,6 +340,7 @@ pub(super) fn channel(core: &Core, key: Option<&String>) -> Option<Value> {
             json!({"key": stream, "quality": quality, "region": c.region, "service": c.service, "version": version})
         })
         .collect();
+    let streams = with_seen(core, streams);
     let word = |n: &str| names::words(n).split_whitespace().next().unwrap_or("").to_string();
     let first = word(name);
     let mut told = HashSet::from([name.to_lowercase()]);
@@ -281,6 +356,44 @@ pub(super) fn channel(core: &Core, key: Option<&String>) -> Option<Value> {
     card["countries"] = json!(places.len());
     card["sisters"] = json!(sisters);
     Some(card)
+}
+
+/// Each stream with what it was when it was last played here.
+fn with_seen(core: &Core, mut streams: Vec<Value>) -> Vec<Value> {
+    core.api.live_pages.with_seen(core, |all| {
+        for x in &mut streams {
+            let seen = x["key"].as_str().and_then(|k| all.get(k)).map(|s| json!(s));
+            if let Some(seen) = seen {
+                x["seen"] = seen;
+            }
+        }
+    });
+    streams
+}
+
+/// What is known of some streams (`a,b`), in the order asked: a channel's, or an event's own, whose name says what is on
+/// it. One that isn't in the playlist any more has only its key.
+pub(super) fn streams(core: &Core, keys: Option<&String>) -> Value {
+    let asked: Vec<&str> = keys.map_or("", String::as_str).split(',').filter(|k| !k.is_empty()).take(200).collect();
+    let mut known: HashMap<&str, Value> = HashMap::new();
+    if let Some(all) = core.api.whats_on.channels() {
+        let wanted: HashSet<&str> = asked.iter().copied().collect();
+        for c in &all.channels {
+            for (key, quality) in c.copies.iter().zip(&c.qualities) {
+                if let Some(&key) = wanted.get(key.as_str()) {
+                    known.insert(key, json!({"key": key, "quality": quality, "region": c.region, "service": c.service}));
+                }
+            }
+        }
+        for s in &all.slots {
+            if let Some(&key) = wanted.get(s.id.as_str()) {
+                let name = fold_superscripts(&s.name);
+                known.insert(key, json!({"key": key, "quality": s.quality, "region": s.region, "name": name.trim()}));
+            }
+        }
+    }
+    let list = asked.iter().map(|k| known.remove(k).unwrap_or_else(|| json!({ "key": k }))).collect();
+    json!({ "streams": with_seen(core, list) })
 }
 
 // ---- The TV page: pictures, last night and the 24/7 channels -----------------------------------------------------
@@ -690,6 +803,20 @@ pub(super) fn set_mytv(core: &Core, body: Option<&[u8]>) -> (u16, Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stream_that_wont_open_keeps_what_it_was() {
+        let mut all = HashMap::new();
+        note(&mut all, "p|1", Seen { ok: true, badge: "FHD".into(), kbps: 8000, at: 1 });
+        note(&mut all, "p|1", Seen { ok: false, at: 2, ..Default::default() });
+        assert_eq!(all["p|1"], Seen { ok: false, badge: "FHD".into(), kbps: 8000, at: 2 });
+        // Full, the one played longest ago makes room.
+        for n in 0..SEEN {
+            note(&mut all, &format!("q|{n}"), Seen { ok: true, at: 10 + n as i64, ..Default::default() });
+        }
+        assert_eq!(all.len(), SEEN);
+        assert!(!all.contains_key("p|1") && all.contains_key("q|0"));
+    }
 
     #[test]
     fn a_saved_page_stands_in_only_for_the_same_channels() {

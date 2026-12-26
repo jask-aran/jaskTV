@@ -1,7 +1,8 @@
 //! Live TV's TV tab: your channels on one short timeline, good films elsewhere, last night's programmes to catch up on
 //! and the channels that run one show all day. Pictures are the user's own catalogue's, matched by title.
 use super::*;
-use crate::prefs::Reminder;
+use crate::{prefs::Reminder, TvContextAction, TvFocusContext};
+use std::rc::Rc;
 
 const KINDS: [&str; 6] = ["Everything", "Films", "Shows", "News", "Documentary", "Kids"];
 
@@ -67,6 +68,34 @@ fn catch_up(g: &Guide, card: usize, start: i64) -> Option<String> {
 fn film_reminder(g: &Guide, card: usize, x: &Prog) -> Reminder {
     let cd = &g.tv.cards[card];
     Reminder { id: format!("{}|{}", cd.key, x.0), title: format!("{} on {}", x.2, cd.name), at: x.0, keys: cd.keys.clone() }
+}
+
+/// A programme the viewer has as a film or a show of their own.
+fn own_title(about: &About) -> Option<crate::model::Card> {
+    let a = about.art.as_ref().filter(|a| a.have)?;
+    Some(crate::model::Card { key: format!("{}:{}", if about.film { "movie" } else { "show" }, a.id), tmdb: Some(a.id), show: !about.film, title: a.title.clone(), year: a.year, poster: a.poster.clone(), backdrop: a.backdrop.clone(), ..Default::default() })
+}
+
+/// What there is to do with a programme, for a hold: what a wide page's panel has. `start`: which of the channel's it is;
+/// without one, its streams.
+fn programme_menu(s: &State, channel: &str, start: Option<i64>, me: &str) -> Option<TvFocusContext> {
+    let g = &s.live;
+    let card = g.tv.cards.iter().position(|c| c.key == channel)?;
+    let cd = &g.tv.cards[card];
+    let x = start.and_then(|at| g.programmes(card).iter().find(|x| x.0 == at));
+    let live = x.is_none_or(|x| x.0 <= g.now);
+    let mut actions = Vec::new();
+    if live && x.is_some() { actions.push(TvContextAction::LiveChannel(cd.key.clone())); }
+    if let Some((x, key)) = x.filter(|_| live).and_then(|x| Some((x, catch_up(g, card, x.0)?))) {
+        actions.push(TvContextAction::LivePast { title: x.2.clone(), channel: cd.name.clone(), key, start: x.0, end: x.1 });
+    }
+    if live && (x.is_none() || cd.keys.len() > 1) { actions.push(TvContextAction::LiveStreams(Rc::new(Offer::channel(&cd.key, &cd.name, &cd.keys)))); }
+    if let Some(x) = x {
+        if !live { actions.push(TvContextAction::LiveRemind(Rc::new(film_reminder(g, card, x)))); }
+        if let Some(own) = own_title(&g.about(x)) { actions.push(TvContextAction::OpenTitle(Rc::new(own))); }
+        if let Some(n) = g.programmes(card).iter().find(|n| n.0 >= x.1 - MIN) { actions.push(TvContextAction::LiveRemind(Rc::new(film_reminder(g, card, n)))); }
+    }
+    Some(TvFocusContext { key: me.to_string(), title: x.map_or_else(|| cd.name.clone(), |x| x.2.clone()), subtitle: if x.is_some() { cd.name.clone() } else { String::new() }, actions })
 }
 
 pub(super) fn page(s: &State, w: f32) -> El {
@@ -209,7 +238,7 @@ fn channel_row(s: &State, p: Page, card: usize, from: i64, scale: f32, focus: Op
         // On a TV the panel is further down than the screen shows: a press plays it, or sets its reminder.
         let (wide, key) = (p.beside(), cd.key.clone());
         if stop > g.now {
-            stops.push((me, (a + b) / 2.0));
+            stops.push((me.clone(), (a + b) / 2.0));
             // The row clips a ring to its own edges, so the whole tile is white under the remote.
             tile = lit(tile, false);
             tile = tile.stop().on_press(move |s: &mut State, tx: &mut Tx| {
@@ -218,14 +247,16 @@ fn channel_row(s: &State, p: Page, card: usize, from: i64, scale: f32, focus: Op
                 else if live { watch_card(s, card); }
                 else if let Some(x) = s.live.programmes(card).iter().find(|x| x.0 == start) { let r = film_reminder(&s.live, card, x); s.toggle_reminder(r); }
             });
+            let key = cd.key.clone();
+            tile = menu(tile, move |s| programme_menu(s, &key, Some(start), &me));
         }
         line = line.child(tile);
     }
     if !any {
         let me = format!("prog-none-{}", cd.key);
         stops.push((me.clone(), 0.0));
-        line = line.child(row().key(me).w(width).h(H).px(16.0).radius(10.0).items_center().fill(c(0x181818)).hover_fill(c(0x222222)).press_fill(c(0x2C2C2C)).cursor(Cursor::Pointer)
-            .child(label(if g.tv.guide_loading { "Loading guide…".to_string() } else { format!("Watch {}", cd.name) }, 14.0, 500.0, c(DIM))).stop().on_press(move |s: &mut State| watch_card(s, card)));
+        line = line.child(holds(row().key(me.clone()).w(width).h(H).px(16.0).radius(10.0).items_center().fill(c(0x181818)).hover_fill(c(0x222222)).press_fill(c(0x2C2C2C)).cursor(Cursor::Pointer)
+            .child(label(if g.tv.guide_loading { "Loading guide…".to_string() } else { format!("Watch {}", cd.name) }, 14.0, 500.0, c(DIM))).stop().on_press(move |s: &mut State| watch_card(s, card)), &me, Offer::channel(&cd.key, &cd.name, &cd.keys)));
     }
     sport::remote_line(s, format!("tvrow-{}", cd.key), stops, None);
     let name = |e: El| if p.tv() { e } else { e.stop() };
@@ -260,13 +291,16 @@ fn programme(s: &State, p: Page, card: usize, x: &Prog, shown: &[usize]) -> El {
             b = add(b, "prog-start", "Start from the beginning".into(), format!("{} catch-up", cd.name), Box::new(move |s, _| s.watch_past(&t, &ch, &key, start, end)));
         }
         b = add(b, "prog-live", "Watch live".into(), format!("{} left", length(x.1 - g.now)), Box::new(move |s, _| watch_card(s, card)));
+        if cd.keys.len() > 1 {
+            let offer = Offer::channel(&cd.key, &cd.name, &cd.keys);
+            b = add(b, "prog-streams", "Choose a stream".into(), String::new(), Box::new(move |s, tx| s.choose_stream(offer.clone(), tx)));
+        }
     } else {
         let r = film_reminder(g, card, x);
         let set = s.reminded(&r.id);
         b = add(b, "prog-remind", if set { "Reminder set".into() } else { "Remind me".into() }, format!("At {}, if jaskTV is open", clock(x.0)), Box::new(move |s, tx| { s.toggle_reminder(r.clone()); tx.instant(); }));
     }
-    if let Some(a) = about.art.as_ref().filter(|a| a.have) {
-        let open = crate::model::Card { key: format!("{}:{}", if about.film { "movie" } else { "show" }, a.id), tmdb: Some(a.id), show: !about.film, title: a.title.clone(), year: a.year, poster: a.poster.clone(), backdrop: a.backdrop.clone(), ..Default::default() };
+    if let Some(open) = own_title(&about) {
         let (title, sub) = if about.film { ("Play from Movies", "You have this film") } else { ("Open in Shows", "You have this show") };
         b = add(b, "prog-have", title.into(), sub.into(), Box::new(move |s, tx| s.open_card(open.clone(), tx)));
     }
@@ -405,7 +439,13 @@ fn phone_page(s: &State, p: Page) -> El {
             let mut words = col().grow(1.0).shrink().gap(4.0).child(label(now.map(|x| x.2.clone()).unwrap_or_else(|| cd.name.clone()), 16.0, 600.0, c(INK)).truncate());
             words = words.child(label(now.map(|x| format!("{}, {} left", cd.name, length(x.1 - g.now))).unwrap_or_else(|| "Watch live".into()), 13.0, 400.0, c(DIM)).truncate());
             if let Some(x) = now { words = words.child(el().w_full().pt(3.0).child(bar(done_bar(g.now, x), 4.0))); }
-            page = page.child(row().key(format!("phone-{}", cd.key)).w(p.width).gap(12.0).items_center().cursor(Cursor::Pointer).press_scale(0.98).child(face).child(words).stop().on_press(move |s: &mut State| watch_card(s, card)));
+            let (me, start) = (format!("phone-{}", cd.key), now.map(|x| x.0));
+            let options = { let (key, me) = (cd.key.clone(), me.clone()); move |s: &State| programme_menu(s, &key, start, &me) };
+            let held = options.clone();
+            // The same menu for a tap: nothing else says a hold has one.
+            let more = el().key(format!("phone-more-{}", cd.key)).size(40.0, 44.0).center().radius(12.0).cursor(Cursor::Pointer).press_fill(white(0.14)).help("Options").child(icon(&icons::MENU, 17.0).color(c(DIM)))
+                .stop().on_press(move |s: &mut State, tx: &mut Tx| { let ctx = options(&*s); open_menu(s, ctx, tx); });
+            page = page.child(menu(row().key(me.clone()).w(p.width).gap(12.0).items_center().cursor(Cursor::Pointer).press_scale(0.98).child(face).child(words).child(more).stop().on_press(move |s: &mut State| watch_card(s, card)), held));
         }
         if list.len() > most { page = page.child(row().child(pick(format!("{key}-all"), &format!("See all {}", list.len()), false).stop().on_press(move |s: &mut State, tx: &mut Tx| { s.live.more.insert(key.clone()); tx.instant(); }))); }
     }

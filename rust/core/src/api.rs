@@ -1369,9 +1369,11 @@ impl Api {
             ["live", "tv"] => return Some((200, live_pages::tv(core))),
             ["live", "channels"] => return Some((200, live_pages::channels(core, query.get("region")))),
             ["live", "channel"] => {
-                let found = live_pages::channel(core, query.get("key"));
+                let found = live_pages::channel(core, query.get("key"), query.get("stream"));
                 return Some(found.map_or_else(|| (404, json!({ "error": "no such channel" })), |v| (200, v)));
             }
+            ["live", "streams"] => return Some((200, live_pages::streams(core, query.get("k")))),
+            ["live", "seen"] => return Some(live_pages::saw(core, body)),
             ["live", "categories"] => return Some((200, live_pages::categories(core))),
             ["live", "mytv"] => return Some(live_pages::set_mytv(core, body)),
             // Playlists and the API keys: entered in a client's settings, signed in or not (local records
