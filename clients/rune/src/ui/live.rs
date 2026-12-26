@@ -1421,20 +1421,23 @@ mod tests {
         for (width, over) in [(1440.0, false), (1440.0, true), (1120.0, false)] {
             let mut rt = runtime(View::Sport, (width, 1100.0), |g| {
                 let club = |n: i64| Club { id: format!("nba:{n}"), short: format!("Team {n}"), ..Default::default() };
-                let ways = if over { vec![] } else { (0..7).map(|n| Way { title: format!("Channel {n}"), keys: vec![format!("k{n}")], count: 1, ..Default::default() }).collect() };
+                let ways = if over { vec![] } else { (0..12).map(|n| Way { title: format!("Channel {n}"), keys: vec![format!("k{n}")], count: 1, ..Default::default() }).collect() };
                 g.sport = SportFeed { loaded: true, followed: vec!["nba".into()], sports: vec![SportInfo { key: "nba".into(), label: "NBA".into(), teams: true, ..Default::default() }], ..Default::default() };
                 g.sport.events = vec![Event { id: "a".into(), sport: "nba".into(), title: "One at Two".into(), start: g.now + if over { -MIN } else { DAY }, done: over, days: 1, sides: vec![club(1), club(2)], ways, ..Default::default() }];
                 g.sport_at = f64::MAX;
                 g.chosen = Some("a".into());
                 g.tables.insert("nba".into(), (f64::MAX, Some(vec![Table { name: "Eastern Conference".into(), columns: vec!["W".into()], teams: (1..16).map(|n| (club(n), vec!["9".into()])).collect(), ..Default::default() }])));
-                let side = |n: i64| GameSide { id: format!("nba:{n}"), players: vec![BoxPart { columns: vec!["PTS".into(), "REB".into()], rows: (0..10).map(|p| (format!("Player {p}"), vec!["20".into(), "5".into()])).collect(), ..Default::default() }], ..Default::default() };
+                let form = || (0..5).map(|_| PastGame { result: "W".into(), score: "108-100".into(), opponent: "BOS".into(), ..Default::default() }).collect();
+                let out = || vec![["A. Player".into(), "Out".into()], ["B. Player".into(), "Day-To-Day".into()]];
+                let side = |n: i64| if !over { GameSide { id: format!("nba:{n}"), form: form(), out: out(), ..Default::default() } } else { GameSide { id: format!("nba:{n}"), players: vec![BoxPart { columns: vec!["PTS".into(), "REB".into()], rows: (0..10).map(|p| (format!("Player {p}"), vec!["20".into(), "5".into()])).collect(), ..Default::default() }], ..Default::default() } };
                 g.details.insert("a".into(), (f64::MAX, Some(GameDetail { sides: vec![side(1), side(2)] })));
             });
             for _ in 0..5 { rt.frame(1.0 / 60.0); }
             // Slim until asked, and then for good.
             let slim = rt.presented("week-panel").unwrap().0;
-            assert!(slim[3] < 290.0 && rt.presented("game-standings").is_none(), "{slim:?}");
-            assert_eq!((rt.presented("way-2").is_some(), rt.presented("ways-more").is_some(), rt.presented("way-6").is_some()), (!over, !over, false));
+            assert_eq!(rt.presented("outlook").is_some(), !over, "one to come says how its sides are going");
+            assert!(slim[3] < 345.0 && rt.presented("game-standings").is_none(), "{slim:?}");
+            assert_eq!((rt.presented("way-2").is_some(), rt.presented("ways-more").is_some(), rt.presented("way-11").is_some()), (!over, !over, false));
             assert!(rt.presented("week-panel-more").is_some());
             // Not by a press: that writes this computer's settings.
             rt.update(|s, _| s.prefs.game_detail = true);
@@ -1445,7 +1448,7 @@ mod tests {
             assert_eq!(at("way-0").is_some(), !over);
             if let Some(way) = at("way-0") {
                 assert!(way[1] >= table[1] + table[3] - 1.0, "{way:?} under {table:?}");
-                let last = at("way-6").expect("every stream shows");
+                let last = at("way-11").expect("every stream shows");
                 assert!(last[1] + last[3] <= panel[1] + panel[3], "the card grew to hold {last:?}");
             }
         }

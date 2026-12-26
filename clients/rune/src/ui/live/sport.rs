@@ -292,7 +292,8 @@ fn week_panel(s: &State, e: Ev, w: f32, flush: (bool, bool)) -> El {
         if table { card = card.cursor(Cursor::Pointer).stop().on_press(flip_detail); }
         let lines = e.sides.iter().any(|x| !x.lines.is_empty());
         let mut side = col().w(room).gap(10.0);
-        // One that's over has how it went; the rest, where to watch.
+        // One that's over has how it went; one to come, how each side is going; then where to watch.
+        if !e.done && !e.live { side = side.children(outlook(s, e, room)); }
         if e.done && (lines || !e.leaders.is_empty()) {
             let both = lines && !e.leaders.is_empty();
             let gap = if room < 640.0 { 20.0 } else { 32.0 };
@@ -301,7 +302,6 @@ fn week_panel(s: &State, e: Ev, w: f32, flush: (bool, bool)) -> El {
             side = side.child(row().w(room).gap(gap).pt(6.0).items_start().children(lines.then(|| col().w(each).child(periods_view(e, each)))).children((!e.leaders.is_empty()).then(|| col().w(rest).pt(4.0).child(leaders_view(e, rest)))));
         }
         if !e.done || !e.ways.is_empty() || !lines && e.leaders.is_empty() { side = side.child(where_to(s, e, room, true)); }
-        if !reminders(s, e).is_empty() { side = side.child(remind_pills(s, e, table, true)); }
         return whole(shell().child(head).child(row().w(inside).gap(20.0).items_stretch().child(card).child(side)));
     }
     let room = inside - left_w - 24.0 - table_w - 24.0;
@@ -352,7 +352,7 @@ fn score_card(s: &State, e: Ev, w: f32, full: bool) -> El {
     if lines && (full || e.live) { parts.push(periods_view(e, inside)); }
     if full && !e.leaders.is_empty() { parts.push(leaders_view(e, inside)); }
     parts.extend(super::preview::button(s, e).map(|b| row().child(b)));
-    if full { parts.extend(reminders(s, e)); }
+    parts.extend(reminders(s, e));
     // Alone in a card beside a taller list, the badges sit in its middle.
     let alone = parts.len() == 1;
     backing(s, el().w(w).radius(10.0).clip_rounded(10.0), e).child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(black(0.25)).inert())
@@ -367,31 +367,84 @@ const OPEN_WAYS: &str = "week-panel-ways";
 fn where_to(s: &State, e: Ev, w: f32, slim: bool) -> El {
     let best = e.best();
     let list: Vec<&Way> = best.into_iter().chain(e.ways.iter().filter(|w| best.is_none_or(|b| !std::ptr::eq(b, *w)))).collect();
-    let across = ((w + 8.0) / if slim { 215.0 } else { 250.0 }).floor().clamp(1.0, 6.0) as usize;
-    let each = ((w - 8.0 * (across - 1) as f32) / across as f32).floor();
-    let mut out = col().w(w).gap(8.0);
-    out = out.child(if list.is_empty() || best.is_none() && !e.done { label(nowhere(e), 13.0, 400.0, c(DIM)).wrap() } else { label(if e.done { "Replays" } else { "Where to watch" }, 13.0, 700.0, c(INK)) });
+    const EACH: f32 = 154.0;
+    let across = ((w + 7.0) / (EACH + 7.0)).floor().max(1.0) as usize;
     let most = if slim && list.len() > 2 * across && !s.live.more.contains(OPEN_WAYS) { 2 * across - 1 } else { list.len() };
-    let mut tiles: Vec<El> = list[..most].iter().enumerate().map(|(n, x)| way_tile(s, e, x, n == 0 && best.is_some(), n, each)).collect();
+    let missing = (!e.done && !e.elsewhere.is_empty()).then(|| label(format!("Not in your playlist: {}", e.elsewhere.join(", ")), 12.0, 400.0, c(DIM)));
+    let mut out = col().w(w).gap(7.0);
+    out = if list.is_empty() || best.is_none() && !e.done { out.child(label(nowhere(e), 13.0, 400.0, c(DIM)).wrap()).children(missing.map(|m| m.wrap().max_lines(2))) } else {
+        out.child(row().w(w).gap(14.0).items_center().child(label(if e.done { "Replays" } else { "Where to watch" }, 13.0, 700.0, c(INK))).children(missing.map(|m| m.truncate().shrink())))
+    };
+    let mut tiles: Vec<El> = list[..most].iter().enumerate().map(|(n, x)| way_tile(s, e, x, n == 0 && best.is_some(), n, EACH)).collect();
     if most < list.len() {
-        tiles.push(row().key("ways-more").w(each).h(42.0).radius(9.0).center().cursor(Cursor::Pointer).fill(c(ROW_FILL)).hover_fill(c(0x303030)).press_fill(c(0x3A3A3A)).child(label(format!("{} more", list.len() - most), 13.0, 600.0, c(INK)))
+        tiles.push(row().key("ways-more").w(EACH).h(36.0).radius(8.0).center().cursor(Cursor::Pointer).fill(c(ROW_FILL)).hover_fill(c(0x303030)).press_fill(c(0x3A3A3A)).child(label(format!("{} more", list.len() - most), 12.5, 600.0, c(INK)))
             .stop().on_press(|s: &mut State| { s.live.more.insert(OPEN_WAYS.into()); }));
     }
     let mut tiles = tiles.into_iter().peekable();
-    while tiles.peek().is_some() { out = out.child(row().gap(8.0).children(tiles.by_ref().take(across))); }
-    out.children(elsewhere(e))
+    while tiles.peek().is_some() { out = out.child(row().gap(7.0).children(tiles.by_ref().take(across))); }
+    out
 }
 
-/// A way to watch in one short line: its logo, name and country, and the green dot for having it.
+/// A way to watch, small: its logo and name, over how many streams it has. A green dot for having it, or while the game
+/// is being played, a red one and "Live". Which countries it's from shows on hover.
 fn way_tile(s: &State, e: Ev, w: &Way, first: bool, n: usize, each: f32) -> El {
     let (title, way) = (e.title.clone(), w.clone());
     let (ink, dim) = if first { (Color::BLACK, black(0.6)) } else { (c(INK), c(DIM)) };
-    row().key(format!("way-{n}")).w(each).h(42.0).pl(6.0).pr(11.0).gap(9.0).radius(9.0).items_center().cursor(Cursor::Pointer)
+    let on_now = e.live && !w.replay;
+    let (mark, red) = if first { (0x1E8E5A, 0xC9323A) } else { (GREEN, 0xFF5A62) };
+    let count = if w.stations.is_empty() { plural(w.count.max(1), "stream") } else { "Choose city".into() };
+    let more: Vec<String> = [Some(way_name(w)), Some(way_sub(w)).filter(|x| !x.is_empty()), super::super::quality(w.quality).map(str::to_string)].into_iter().flatten().collect();
+    row().key(format!("way-{n}")).w(each).h(36.0).pl(5.0).pr(9.0).gap(8.0).radius(8.0).items_center().cursor(Cursor::Pointer).help(more.join(", "))
         .fill(if first { c(PAPER) } else { c(ROW_FILL) }).hover_fill(if first { Color::WHITE } else { c(0x303030) }).press_fill(if first { c(0xD9D6D1) } else { c(0x3A3A3A) })
-        .child(way_plate(s, e, w, 46.0, 30.0))
-        .child(col().grow(1.0).shrink().gap(1.0).child(label(way_name(w), 13.0, 600.0, ink).truncate()).child(label(way_sub(w), 11.0, 400.0, dim).truncate()))
-        .child(dot(if first { 0x1E8E5A } else { GREEN }, 6.0)).children(way_note(w).map(|n| label(n, 11.0, 600.0, dim)))
+        .child(way_plate(s, e, w, 38.0, 26.0))
+        .child(col().grow(1.0).shrink().gap(1.0).child(label(way_name(w), 12.5, 600.0, ink).truncate())
+            .child(row().gap(5.0).items_center().child(dot(if on_now { red } else { mark }, 6.0)).children(on_now.then(|| label("Live", 10.5, 700.0, c(red)))).child(label(count, 10.5, 500.0, dim).truncate())))
         .stop().on_press(move |s: &mut State, tx: &mut Tx| play_way(s, &title, &way, tx))
+}
+
+/// Before a game, each side in short: its record and place, its last games (latest first), and who is out.
+fn outlook(s: &State, e: Ev, w: f32) -> Option<El> {
+    if e.sides.len() != 2 || !s.live.sport_info(&e.sport).is_some_and(|i| i.teams) { return None; }
+    let d = match s.live.details.get(&e.id) {
+        Some((_, Some(d))) => Some(d),
+        Some((at, None)) if *at > 0.0 => None,
+        // The room it will need, so the card doesn't move when it comes.
+        _ => return Some(col().key("outlook").w(w).h(84.0).child(label("Loading the game…", 13.0, 400.0, c(DIM)))),
+    };
+    let each = ((w - 24.0) / 2.0).floor();
+    let sides: Vec<El> = e.sides.iter().map(|club| {
+        let mut out = col().w(each).gap(7.0).child(row().w_full().h(20.0).gap(7.0).items_center().child(crest(s, club, 20.0, 18.0)).child(label(club.short.clone(), 13.0, 700.0, c(INK)).truncate())
+            .children(placing(s, e, club).map(|p| label(p, 12.0, 400.0, c(DIM)).truncate().shrink())));
+        let Some(d) = d.and_then(|d| d.sides.iter().find(|x| x.id == club.id)) else { return out };
+        if !d.form.is_empty() {
+            let cell = (each / 5.0).floor();
+            out = out.child(row().w_full().children(d.form.iter().take(5).map(|g| {
+                let fill = match g.result.as_str() { "W" => 0x1F6B45, "L" => 0x6B2529, _ => 0x4A4A4A };
+                col().w(cell).gap(3.0).help(format!("{} {} {}", g.score, if g.away { "at" } else { "v" }, g.opponent))
+                    .child(row().gap(5.0).items_center().child(el().size(18.0, 18.0).radius(5.0).center().fill(c(fill)).child(label(g.result.clone(), 10.5, 700.0, Color::WHITE))).child(image(s, g.logo.as_deref(), 18.0, 18.0)))
+                    .children((cell >= 56.0).then(|| label(g.score.split(' ').next().unwrap_or("").to_string(), 11.0, 500.0, white(0.7))))
+            })));
+        }
+        for (what, ink, list) in [("Out", c(RED_TEXT), d.out.iter().filter(|x| x[1] == "Out").collect::<Vec<_>>()), ("Doubtful", c(DIM), d.out.iter().filter(|x| x[1] != "Out").collect())] {
+            if list.is_empty() { continue; }
+            let names = list.iter().map(|x| x[0].as_str()).collect::<Vec<_>>().join(", ");
+            out = out.child(row().w_full().gap(6.0).items_center().child(label(what, 11.5, 600.0, ink)).child(label(names, 12.0, 400.0, white(0.8)).truncate().grow(1.0).shrink()));
+        }
+        out
+    }).collect();
+    Some(row().key("outlook").w(w).gap(24.0).items_start().pb(4.0).children(sides))
+}
+
+/// A side's record and where it stands: "17-13, 8th in West".
+fn placing(s: &State, e: Ev, club: &Club) -> Option<String> {
+    let tables = s.live.tables.get(&e.sport)?.1.as_ref()?;
+    let (t, n) = tables.iter().find_map(|t| Some((t, t.teams.iter().position(|r| r.0.id == club.id)?)))?;
+    let n = n + 1;
+    let end = match (n % 10, n % 100) { (_, 11..=13) => "th", (1, _) => "st", (2, _) => "nd", (3, _) => "rd", _ => "th" };
+    let values = &t.teams[n - 1].1;
+    let record = (t.columns.len() > 1 && t.columns[0] == "W" && t.columns[1] == "L" && values.len() > 1).then(|| format!("{}-{}, ", values[0], values[1])).unwrap_or_default();
+    let group = if tables.len() > 1 { let name = t.name.strip_suffix(" Conference").unwrap_or(&t.name); format!(" in {}", name.strip_suffix("ern").unwrap_or(name)) } else { String::new() };
+    Some(format!("{record}{n}{end}{group}"))
 }
 
 /// The numbers behind a game, a side to each half: the players' box score, or before it starts how each has been going
@@ -925,7 +978,7 @@ fn reminder(e: Ev) -> Reminder { Reminder { id: e.id.clone(), title: e.title.clo
 fn reminders(s: &State, e: Ev) -> Vec<El> {
     if e.live || e.done || e.untimed || e.all_day { return vec![]; }
     let teams = s.live.sport_info(&e.sport).is_some_and(|i| i.teams);
-    if !on_tv() { return vec![remind_pills(s, e, teams, false)]; }
+    if !on_tv() { return vec![remind_pills(s, e, teams)]; }
     let r = reminder(e);
     let mut out = vec![toggle_line("remind", "Remind me".into(), "When it starts, if jaskTV is open", s.reminded(&e.id)).stop().on_press(move |s: &mut State| s.toggle_reminder(r.clone()))];
     for side in e.sides.iter().filter(|x| teams && !x.id.is_empty()) {
@@ -935,20 +988,19 @@ fn reminders(s: &State, e: Ev) -> Vec<El> {
     out
 }
 
-/// The same as small pills: this game, and every game of either side; on one line with its words, or under them.
-fn remind_pills(s: &State, e: Ev, teams: bool, line: bool) -> El {
+/// The same as small pills: this game, and every game of either side.
+fn remind_pills(s: &State, e: Ev, teams: bool) -> El {
     let pill = |key: String, face: El, name: String, on: bool| row().key(key).h(32.0).pl(9.0).pr(13.0).gap(7.0).radius(16.0).items_center().cursor(Cursor::Pointer)
         .fill(if on { c(PAPER) } else { white(0.1) }).hover_fill(if on { Color::WHITE } else { white(0.18) }).press_fill(if on { white(0.8) } else { white(0.26) })
         .child(if on { icon(&icons::CHECK, 15.0).color(Color::BLACK) } else { face }).child(label(name, 13.0, 600.0, if on { Color::BLACK } else { c(INK) }));
     let r = reminder(e);
-    let words = || label(if line { "Remind me" } else { "Remind me, while jaskTV is open" }, if line { 13.0 } else { 12.0 }, 400.0, c(DIM));
-    let mut pills = row().w_full().gap(6.0).items_center().flex_wrap().children(line.then(|| words().help("While jaskTV is open")))
+    let mut pills = row().w_full().gap(6.0).flex_wrap()
         .child(pill("remind".into(), icon(&icons::BELL, 15.0).color(Color::WHITE), "This game".into(), s.reminded(&e.id)).stop().on_press(move |s: &mut State| s.toggle_reminder(r.clone())));
     for side in e.sides.iter().filter(|x| teams && !x.id.is_empty()) {
         let id = side.id.clone();
         pills = pills.child(pill(format!("remind-{id}"), crest(s, side, 18.0, 18.0), format!("All {} games", side.short), s.prefs.remind_teams.contains(&side.id)).stop().on_press(move |s: &mut State| s.toggle_team_reminder(id.clone())));
     }
-    if line { pills } else { col().w_full().gap(8.0).child(words()).child(pills) }
+    col().w_full().gap(8.0).child(label("Remind me, while jaskTV is open", 12.0, 400.0, c(DIM))).child(pills)
 }
 
 /// The two badges on their teams' colours, with the score between them.
@@ -1174,8 +1226,13 @@ impl State {
     pub(super) fn load_open_game(&mut self) {
         let clock = self.clock;
         let g = &self.live;
-        let id = match &g.view { View::Game(id) => Some(id), View::Sport if self.prefs.game_detail || g.span == Span::Day => g.chosen.as_ref(), _ => None };
+        let id = match &g.view { View::Game(id) => Some(id), View::Sport => g.chosen.as_ref(), _ => None };
         let Some(e) = id.and_then(|id| g.event(id)).filter(|e| e.sides.len() == 2) else { return };
+        // Where the sides stand, for the slim card; one that's there is refreshed by the table itself.
+        let sport = e.sport.clone();
+        if !g.tables.contains_key(&sport) && g.sport_info(&sport).is_some_and(|i| i.teams) { self.load_table(&sport); }
+        let g = &self.live;
+        let Some(e) = (match &g.view { View::Game(id) => Some(id), _ => g.chosen.as_ref() }).and_then(|id| g.event(id)) else { return };
         let stands = if e.live { 60.0 } else { 900.0 };
         // 0: asked for, and not here yet.
         if g.details.get(&e.id).is_some_and(|(at, d)| *at == 0.0 || *at == f64::MAX || clock - at < if d.is_some() { stands } else { 60.0 }) { return; }
