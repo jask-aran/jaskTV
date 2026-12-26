@@ -463,6 +463,7 @@ impl Provider {
                 }
                 if self.copy_slots(&p).is_none() && p.kind == "XTREAM" && !crate::skips::playback_wanted() {
                     self.read_slots(&p, &mut checked);
+                    self.note_slots_read();
                 }
             }
             self.slots_done.store(now_ms(), std::sync::atomic::Ordering::SeqCst);
@@ -539,12 +540,13 @@ impl Provider {
             Some((at, of)) if *of == list => *at,
             _ => now_ms() - 86_400_000,
         };
-        let (body, now) = self.link.servers().into_iter().find_map(|(base, secret)| changes_at(&base, &secret, &p.key, action, since))?;
+        let got = crate::home::get(&format!("/xtream/{}/{action}?since={since}", p.key), Duration::from_secs(10)).filter(|g| g.delta)?;
+        let (body, now) = (got.body, got.now?);
         let n = deltas.apply_partial(&p.key, action, &body).ok()?;
         self.slots_from.lock().unwrap().insert(p.key.clone(), (now, list));
         if n > 0 {
             self.slots_version.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            eprintln!("provider ({}): slots: {n} renamed, from the jaskTV server", p.name);
+            eprintln!("provider ({}): slots: {n} renamed, from the home server or the device that follows them", p.name);
         }
         Some(n)
     }
@@ -1434,18 +1436,6 @@ fn slot_rank(name: &str, sports: &[String], regions: &[String]) -> u8 {
     }
 }
 
-/// What changed in a list since `since` at a jaskTV server, and the time to ask from next. None: it isn't there, or it
-/// has only the whole list to give (which isn't read).
-fn changes_at(base: &str, secret: &str, source: &str, action: &str, since: i64) -> Option<(Vec<u8>, i64)> {
-    let agent = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(2)).timeout(Duration::from_secs(30)).build();
-    let r = agent.get(&format!("{base}/xtream/{source}/{action}?since={since}")).set("Authorization", &format!("Bearer {secret}")).call().ok()?;
-    r.header("X-Core-Delta")?;
-    let now = r.header("X-Core-Now")?.parse().ok()?;
-    let mut body = Vec::new();
-    r.into_reader().take(32 << 20).read_to_end(&mut body).ok()?;
-    Some((body, now))
-}
-
 /// How many elements a JSON array file holds, read as a stream (lists run to tens of MB). Not an array: an error.
 fn count_array(path: &std::path::Path) -> Result<usize, String> {
     struct Counter(usize);
@@ -1710,27 +1700,6 @@ mod tests {
         assert_eq!(["US| NBA PASS PPV ⁸ᴷ", "ES| F1 PPV", "UK| FORMULA 1 PPV", "NBA EVENTS"].map(rank), [0; 4]);
         assert_eq!(["UK| UEFA PPV", "AU| STAN PPV"].map(rank), [1; 2]);
         assert_eq!(["US| WNBA PPV", "DE| SOCCER PPV", "PPV"].map(rank), [2; 3]);
-    }
-
-    #[test]
-    fn a_servers_changes_are_taken_but_not_its_whole_list() {
-        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
-        let base = format!("http://{}", server.server_addr());
-        let answers = std::thread::spawn(move || {
-            for whole in [false, true] {
-                let r = server.recv().unwrap();
-                assert_eq!(r.url(), "/xtream/key/get_live_streams?since=5");
-                assert!(r.headers().iter().any(|h| h.field.equiv("Authorization") && h.value == "Bearer secret"));
-                let mut reply = tiny_http::Response::from_string("[]").with_header("X-Core-Now: 9".parse::<tiny_http::Header>().unwrap());
-                if !whole { reply = reply.with_header("X-Core-Delta: 1".parse::<tiny_http::Header>().unwrap()); }
-                r.respond(reply).unwrap();
-            }
-        });
-        let ask = || changes_at(&base, "secret", "key", "get_live_streams", 5);
-        assert_eq!(ask(), Some((b"[]".to_vec(), 9)));
-        assert_eq!(ask(), None);
-        answers.join().unwrap();
-        assert_eq!(ask(), None, "no server");
     }
 
     #[test]
