@@ -697,7 +697,7 @@ fn now_strip(s: &State, p: Page) -> Option<El> {
     let live: Vec<String> = g.on(g.today(), g.only.as_deref()).iter().filter(|e| e.live).map(|e| e.id.clone()).collect();
     if live.is_empty() { return None; }
     let keys = live.iter().map(|id| format!("now-{id}")).collect();
-    const W: f32 = 320.0;
+    const W: f32 = 352.0;
     Some(col().key("now-strip").w(p.width).pb(12.0).gap(8.0).child(label("On now", 14.0, 700.0, c(INK)))
         .child(super::whatson::cards_row(s, "sport-now", 0.0, keys, W, 0.0, move |s, n| s.live.event(&live[n]).map_or(el().w(W), |e| now_tile(s, e, W))).w(p.width)))
 }
