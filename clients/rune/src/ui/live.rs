@@ -1454,6 +1454,22 @@ mod tests {
         }
     }
 
+    /// A wide window's week starts with what's on now, when something is.
+    #[test]
+    fn a_wide_week_says_whats_on_now() {
+        for live in [true, false] {
+            let mut rt = runtime(View::Sport, (1440.0, 900.0), |g| {
+                let club = |n: i64| Club { id: format!("nba:{n}"), short: format!("Team {n}"), ..Default::default() };
+                g.sport = SportFeed { loaded: true, followed: vec!["nba".into()], sports: vec![SportInfo { key: "nba".into(), label: "NBA".into(), teams: true, ..Default::default() }], ..Default::default() };
+                g.sport.events = vec![Event { id: "a".into(), sport: "nba".into(), title: "One at Two".into(), start: g.now, live, days: 1, sides: vec![club(1), club(2)],
+                    ways: vec![Way { title: "Channel".into(), keys: vec!["p|1".into()], count: 1, ..Default::default() }], ..Default::default() }];
+                g.sport_at = f64::MAX;
+            });
+            for _ in 0..5 { rt.frame(1.0 / 60.0); }
+            assert_eq!((rt.presented("now-strip").is_some(), rt.presented("now-play-a").is_some()), (live, live));
+        }
+    }
+
     /// The month lays out all its days, a day pressed opens under its week, and a game of a later month has its page.
     #[test]
     fn a_month_opens_its_days() {

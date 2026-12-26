@@ -83,7 +83,7 @@ pub(super) fn page(s: &State, w: f32, h: f32) -> El {
     if g.span == Span::Day { bar = bar.child(el().w(18.0)).child(day_chips(s)); }
     page = page.child(bar.child(el().grow(1.0)).child(row().gap(7.0).items_center().child(dot(GREEN, 8.0)).child(label("You have a stream", 13.0, 400.0, c(DIM)))));
     let mut week = col().w(p.width);
-    if g.span == Span::Week { week = week.child(week_grid(s, p)); }
+    if g.span == Span::Week { week = week.children(now_strip(s, p)).child(week_grid(s, p)); }
     if let Some(later) = after_that(s, p) { week = week.child(later); }
     page = page.child(week);
     // The week says it all; a day has its list, and a panel beside it.
@@ -690,6 +690,36 @@ fn game_row(s: &State, e: Ev, p: Page, on: bool) -> El {
 }
 
 // ---- a phone ----------------------------------------------------------------------------------------------------------------
+
+/// What's on now, on one line over a wide window's week. Nothing while nothing is.
+fn now_strip(s: &State, p: Page) -> Option<El> {
+    let g = &s.live;
+    let live: Vec<String> = g.on(g.today(), g.only.as_deref()).iter().filter(|e| e.live).map(|e| e.id.clone()).collect();
+    if live.is_empty() { return None; }
+    let keys = live.iter().map(|id| format!("now-{id}")).collect();
+    const W: f32 = 320.0;
+    Some(col().key("now-strip").w(p.width).pb(12.0).gap(8.0).child(label("On now", 14.0, 700.0, c(INK)))
+        .child(super::whatson::cards_row(s, "sport-now", 0.0, keys, W, 0.0, move |s, n| s.live.event(&live[n]).map_or(el().w(W), |e| now_tile(s, e, W))).w(p.width)))
+}
+
+/// One game on now, small: a press opens it in the week, its button plays it.
+fn now_tile(s: &State, e: Ev, w: f32) -> El {
+    let (id, p) = (e.id.clone(), s.live_width());
+    let in_week = !e.untimed && !s.live.is_meeting(&e.sport);
+    let faces = if let [a, b] = e.sides.as_slice() { row().gap(5.0).child(crest(s, a, 30.0, 30.0)).child(crest(s, b, 30.0, 30.0)) }
+        else { row().children(s.live.sport_info(&e.sport).and_then(|i| i.logo.as_deref()).map(|l| image(s, Some(l), 44.0, 28.0))) };
+    let title = if let [a, b] = e.sides.as_slice() { format!("{} v {}", a.short, b.short) } else { e.title.clone() };
+    let stage = [e.score(), e.detail.clone().or_else(|| e.session.clone())].into_iter().flatten().collect::<Vec<_>>().join("  ");
+    let words = col().grow(1.0).shrink().gap(3.0).child(label(title, 13.5, 700.0, c(INK)).truncate())
+        .child(row().gap(6.0).items_center().child(dot(0xFF5A62, 7.0)).child(label("Live", 11.5, 700.0, c(RED_TEXT))).child(label(stage, 12.0, 600.0, white(0.8)).truncate().shrink()));
+    let mut out = row().key(format!("now-{}", e.id)).w(w).h(58.0).px(12.0).gap(11.0).radius(12.0).items_center().fill(c(ROW_FILL)).hover_fill(c(0x303030)).press_fill(c(0x3A3A3A)).cursor(Cursor::Pointer).child(faces).child(words);
+    if let Some(b) = e.best() {
+        let (title, way) = (e.title.clone(), b.clone());
+        out = out.child(el().key(format!("now-play-{}", e.id)).size(34.0, 34.0).radius(17.0).center().fill(c(PAPER)).hover_fill(Color::WHITE).press_fill(c(0xD9D6D1)).cursor(Cursor::Pointer).help(format!("Watch on {}", way_name(b)))
+            .child(icon(&icons::PLAY, 13.0).color(Color::BLACK)).stop().on_press(move |s: &mut State, tx: &mut Tx| play_way(s, &title, &way, tx)));
+    }
+    out.stop().on_press(move |s: &mut State, tx: &mut Tx| if in_week { open_in_week(s, &id, p, tx) } else { choose(s, &id, p, tx) })
+}
 
 /// A phone's Sport tab: what's on now as large cards, then the whole week down one timeline.
 fn phone_page(s: &State, p: Page, h: f32) -> El {
