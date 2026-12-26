@@ -432,6 +432,7 @@ pub(super) struct Stations {
 impl Guide {
     /// Every playlist's guide and what it was read from, and whether a guide is still being read.
     pub(super) fn stations(&self, core: &Core) -> (Vec<Stations>, bool) {
+        core.guides.want();
         let mut cache = self.listings.lock().unwrap();
         let mut loading = false;
         let out = sources(core)

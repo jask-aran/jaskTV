@@ -91,8 +91,10 @@ pub(super) fn page(s: &State, w: f32, h: f32) -> El {
     if !up || g.span == Span::Day { page = page.child(bar); }
     let mut week = col().w(p.width);
     if g.span == Span::Week { week = week.children(now_strip(s, p)).child(week_grid(s, p)); }
-    if let Some(later) = after_that(s, p) { week = week.child(later); }
-    page = page.child(week);
+    // Under a day's games on a TV, where it would push them down the screen.
+    let below = g.span == Span::Day && p.tv();
+    let mut later = after_that(s, p);
+    if !below { week = week.children(later.take()); page = page.child(week); }
     // The week says it all; a day has its list, and a panel beside it.
     if g.span == Span::Week { return page; }
     let day = g.shown_day();
@@ -109,7 +111,7 @@ pub(super) fn page(s: &State, w: f32, h: f32) -> El {
     if list.len() > most { rows = rows.child(more_button("today", list.len() - most)); }
     let mut body = row().w(p.width).items_start().gap(28.0).child(rows);
     if let Some(e) = focus.filter(|_| p.beside()) { body = body.child(game_panel(s, p, e)); }
-    page.child(body)
+    page.child(body).children(later)
 }
 
 /// A TV has the width but not the height: Week, Day and Month are on the first line there, beside the tabs.
@@ -792,7 +794,7 @@ fn game_row(s: &State, e: Ev, p: Page, on: bool) -> El {
         r = r.child(col().items_end().gap(3.0).child(label(score, size, 700.0, c(INK))).children(e.detail.clone().map(|d| label(d, 12.0, 500.0, c(if live { RED_TEXT } else { DIM })).truncate().max_w(if tight { 96.0 } else { 150.0 }))));
     }
     let have = if e.done { None } else if tight && e.streams() > 0 { Some(plural(e.streams(), "stream")) } else { e.having() };
-    if have.is_some() || !tight { r = r.child(row().w(if tight { 104.0 } else { 150.0 }).gap(8.0).items_center().justify_end().children(have.map(|x| row().gap(8.0).items_center().shrink().child(dot(GREEN, 7.0)).child(label(x, 14.0, 600.0, c(GREEN)).truncate().shrink())))); }
+    if have.is_some() || !tight { r = r.child(row().w(if tight { 104.0 } else if p.tv() { 210.0 } else { 150.0 }).gap(8.0).items_center().justify_end().children(have.map(|x| row().gap(8.0).items_center().shrink().child(dot(GREEN, 7.0)).child(label(x, 14.0, 600.0, c(GREEN)).truncate().shrink())))); }
     let id = e.id.clone();
     r.stop().on_press(move |s: &mut State, tx: &mut Tx| choose(s, &id, p, tx))
 }

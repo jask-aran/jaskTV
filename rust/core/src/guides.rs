@@ -21,7 +21,7 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufReader, Read, Write};
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -44,6 +44,8 @@ pub struct Guides {
     matcher: Arc<Matcher>,
     provider: Arc<Provider>,
     dir: PathBuf,
+    /// Live TV is open: see `want`.
+    wanted: AtomicBool,
 }
 
 fn now_ms() -> i64 {
@@ -112,6 +114,7 @@ impl Guides {
             matcher,
             provider,
             dir,
+            wanted: AtomicBool::new(false),
         })
     }
 
@@ -169,6 +172,12 @@ impl Guides {
         std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
     }
 
+    /// Live TV asks: a newer guide the account's builder has made is copied now, not when the app has been open for
+    /// `DeferredJob::Guides`. An app used for less than that at a time kept its old one until every programme was over.
+    pub fn want(&self) {
+        self.wanted.store(true, Ordering::Release);
+    }
+
     pub fn run(self: Arc<Self>) {
         // After the lists and the builder claim settle; on embedded Android, well after
         // the first frames (this core shares the UI's CPU there) — the last of the
@@ -185,6 +194,7 @@ impl Guides {
         };
         let epoch = self.link.sign_in_epoch();
         let started = std::time::Instant::now();
+        let mut failed = false; // the pass after the wait tries again
         while !crate::link::deferral_over(
             epoch,
             self.link.sign_in_epoch(),
@@ -192,6 +202,15 @@ impl Guides {
             span,
         ) {
             std::thread::sleep(Duration::from_secs(2));
+            // Building one is heavy and waits its turn; a copy is one download, and none at all when it's no newer.
+            if self.wanted.swap(false, Ordering::AcqRel) && !failed && !self.matcher.may_match.load(Ordering::SeqCst) {
+                for source in self.provider.sources() {
+                    if let Err(e) = self.follow(&source) {
+                        eprintln!("guides: {e}");
+                        failed = true;
+                    }
+                }
+            }
         }
         let mut built: HashMap<String, i64> = HashMap::new();
         loop {
