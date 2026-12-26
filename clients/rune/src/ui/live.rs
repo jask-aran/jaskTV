@@ -185,6 +185,8 @@ pub(crate) struct Guide {
     sheet: Option<Sheet>,
     /// Where the remote was as each page and list over the tab opened, to put it back.
     came: Vec<String>,
+    /// What was pressed to start what's playing, to go back to after it.
+    pub(crate) played_from: Option<String>,
     banner: Option<Banner>,
     reminded: std::collections::HashSet<String>,
     /// Other copies of what's playing, tried when one won't open.
@@ -644,6 +646,7 @@ impl State {
         let g = &self.live;
         if let Some(i) = g.rows.iter().position(|&i| g.data.channels[i].key == key) {
             let (volume, muted, fill) = (p.volume, p.muted, p.fill);
+            self.live.played_from = None;
             self.tune((i as isize + delta).rem_euclid(g.rows.len() as isize) as usize);
             if let Some(next) = &mut self.play {
                 next.volume = volume;
@@ -749,6 +752,7 @@ fn station_row(s: &State, i: usize, width: f32, side: f32) -> El {
         }
     }
     let mut station = row()
+        .key(format!("station-{}", ch.key))
         .w(side - if small { 34.0 } else { 40.0 })
         .h(ROW - 6.0)
         .items_center()
@@ -770,6 +774,7 @@ fn station_row(s: &State, i: usize, width: f32, side: f32) -> El {
             .shrink(),
     );
     let star = el()
+        .key(format!("star-{}", ch.key))
         .size(if small { 28.0 } else { 34.0 }, ROW - 6.0)
         .center()
         .cursor(Cursor::Pointer)
@@ -814,6 +819,7 @@ fn station_row(s: &State, i: usize, width: f32, side: f32) -> El {
                 between(*start, *stop)
             };
             let mut block = col()
+                .key(format!("{}-{}", if current { "now" } else { "later" }, if current { ch.key.clone() } else { start.to_string() }))
                 .absolute(x, 0.0)
                 .size((w - 5.0).max(1.0), ROW - 6.0)
                 .radius(10.0)
@@ -848,6 +854,7 @@ fn station_row(s: &State, i: usize, width: f32, side: f32) -> El {
         };
         line = line.child(
             row()
+                .key(format!("now-{}", ch.key))
                 .w_full()
                 .h(ROW - 6.0)
                 .radius(10.0)
@@ -955,8 +962,11 @@ fn guide_page(s: &State, w: f32, h: f32) -> El {
                 move |s: &State, i| station_row(s, i, width, side),
             )
             .virtual_rows_version(g.version);
-        // On a TV, Up and Down go along the channels, and Left and Right stay on a channel's row.
-        let grid = |e: El| if p.tv() { e.directional_focus() } else { e };
+        // On a TV, Up and Down go along the channels, and Left and Right stay on a channel's row: what's on now is the
+        // last stop, with nothing past it but the buttons over the guide.
+        let grid = |e: El| if !p.tv() { e } else {
+            e.directional_focus().on_key(|_: &mut State, ev: &rune::KeyEvent, tx: &mut Tx| matches!(ev.key, rune::Key::Right) && tx.focused().is_some_and(|f| f.starts_with("now-")))
+        };
         root = root.child(grid(
             col()
                 .key(GRID)
@@ -1216,8 +1226,10 @@ impl State {
         let known: Vec<String> = if self.live.data.channels.is_empty() { keys.to_vec() } else { keys.iter().filter(|k| self.live.find(k).is_some()).cloned().collect() };
         let Some((first, rest)) = known.split_first() else { return };
         self.live.spare = rest.iter().take(5).cloned().collect();
-        if self.live.sheet.take().is_some() { self.live.came.pop(); }
+        let opener = self.live.sheet.take().and_then(|_| self.live.came.pop());
         self.open_stream(title, &first.clone());
+        // From a list over the page, which is gone now: what opened it.
+        if opener.is_some() { self.live.played_from = opener; }
     }
 
     fn open_stream(&mut self, title: &str, key: &str) {

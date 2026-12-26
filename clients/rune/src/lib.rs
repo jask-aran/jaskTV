@@ -4603,6 +4603,8 @@ impl State {
                 _ => "known-0".to_string(),
             },
             Some(_) => "play".to_string(),
+            // Live TV has no title page: back on what was pressed to play.
+            None if self.dest.is_live_page() && self.live.played_from.is_some() => self.live.played_from.clone().unwrap_or_default(),
             None => Self::dest_nav_key(self.dest),
         }
     }
@@ -6103,6 +6105,7 @@ impl State {
         self.flush_volume();
         #[cfg(engine)]
         devices::playback_changed(self);
+        if self.play.is_none() { self.live.played_from = self.last_focus_key.clone(); }
         if let Some(mut old) = self.play.take() {
             save_position(&self.handle, &mut old, true);
             #[cfg(engine)]
