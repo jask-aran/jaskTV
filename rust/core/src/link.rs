@@ -963,7 +963,7 @@ impl Link {
         Ok(name)
     }
 
-    /// The account's address and the devices signed in to it, this one marked.
+    /// The account's address, its plan, and the devices signed in to it, this one marked.
     pub fn account_devices(&self) -> Result<serde_json::Value, String> {
         let (token, client) = self.approve_auth()?;
         let me = client.me(&token).map_err(|e| e.message)?;
@@ -975,7 +975,8 @@ impl Link {
             .map(|d| serde_json::json!({ "id": d["id"], "name": d["name"], "kind": d["kind"], "lastSeen": d["lastSeen"],
                 "this": own.is_some() && d["id"].as_str() == own.as_deref() }))
             .collect();
-        Ok(serde_json::json!({ "email": me["user"]["email"], "devices": devices }))
+        // plan: what the account pays for ({ name, active, until, how }); a server from before plans doesn't say.
+        Ok(serde_json::json!({ "email": me["user"]["email"], "devices": devices, "plan": me["plan"] }))
     }
 
     /// Signs another device out of the account. This one leaves with [Self::logout], which also clears what it holds.

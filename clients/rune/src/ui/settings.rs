@@ -167,6 +167,9 @@ fn opener(form: &'static str, s: &State, name: &str) -> El {
 
 fn email(s: &State) -> Option<&str> { s.account_devices.as_ref()?["email"].as_str() }
 
+/// The account's plan and whether it has it, where the account server says.
+fn plan(s: &State) -> Option<(&str, bool)> { let p = &s.account_devices.as_ref()?["plan"]; Some((p["name"].as_str()?, p["active"] == true)) }
+
 fn account(s: &State, w: f32) -> Vec<El> {
     if s.account.is_none() { return vec![card(vec![inset(small("Checking your account…"))])]; }
     if !s.in_account() { return vec![signed_out(), be_let_in(s, w)]; }
@@ -175,7 +178,11 @@ fn account(s: &State, w: f32) -> Vec<El> {
             .child(button("sign-out-no", "Cancel", |s, _| s.settings_form = None))
             .child(main_button("sign-out", "Sign out", |s, _| { s.settings_form = None; s.sign_out(); })))
     } else {
-        setting(email(s).unwrap_or("Signed in"), Some("Playlists, settings and watch history are the same on all your devices"),
+        setting(email(s).unwrap_or("Signed in"), Some(&match plan(s) {
+                Some((name, true)) => format!("jaskTV {name} · playlists, settings and watch history are the same on all your devices"),
+                Some((name, false)) => format!("jaskTV {name} has ended. New changes stay on this device"),
+                None => "Playlists, settings and watch history are the same on all your devices".to_string(),
+            }),
             button("open-sign-out", "Sign out", |s, _| s.settings_form = Some("sign-out")))
     }])];
     out.push(let_in(s, w));
@@ -195,7 +202,7 @@ fn account(s: &State, w: f32) -> Vec<El> {
 }
 
 fn signed_out() -> El {
-    card(vec![setting("Not signed in", Some("Sign in to have your playlists, settings and watch history on every device. Everything here works without it."),
+    card(vec![setting("Not signed in", Some("With jaskTV Premium your playlists, settings and watch history are on every device. Everything here works without it."),
         main_button("open-sign-in", "Sign in", |s, tx| { s.open_sign_in(); if on_tv() { tx.focus_when_shown("signin-back", true); } }))])
 }
 
