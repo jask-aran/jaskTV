@@ -28,6 +28,7 @@
 
 use super::*;
 use jasktv_engine::release::Release;
+use std::collections::BTreeMap;
 
 /// A torrent the last search found, by its key ("tor:<hash or n>"): its link and name for TorrServer.
 #[derive(Clone)]
@@ -264,21 +265,7 @@ impl Api {
                 .filter(|k| !self.sizes.lock().unwrap().contains_key(k))
                 .take(32)
                 .collect();
-            // Four at a time: providers cap how many connections an account may hold.
-            for batch in missing.chunks(4) {
-                std::thread::scope(|scope| {
-                    for key in batch {
-                        scope.spawn(move || {
-                            if let Some(n) = self
-                                .source(core, ix, key)
-                                .and_then(|(u, a)| self.size_of(&u, a.as_deref()))
-                            {
-                                self.sizes.lock().unwrap().insert(key.clone(), n);
-                            }
-                        });
-                    }
-                });
-            }
+            self.measure(core, ix, missing);
         }
         let sizes = self.sizes.lock().unwrap().clone();
         for r in out.iter_mut().filter(|r| r["size"].is_null()) {
@@ -784,20 +771,7 @@ impl Api {
                     .filter(|k| !self.sizes.lock().unwrap().contains_key(k))
                     .take(32)
                     .collect();
-                for batch in missing.chunks(4) {
-                    std::thread::scope(|scope| {
-                        for key in batch {
-                            scope.spawn(move || {
-                                if let Some(n) = self
-                                    .source(core, ix, key)
-                                    .and_then(|(u, a)| self.size_of(&u, a.as_deref()))
-                                {
-                                    self.sizes.lock().unwrap().insert(key.clone(), n);
-                                }
-                            });
-                        }
-                    });
-                }
+                self.measure(core, ix, missing);
             }
         }
         let cached = self.sizes.lock().unwrap().clone();
@@ -844,6 +818,36 @@ impl Api {
             })
             .collect();
         json!({ "season": season, "episodes": episodes, "sources": summaries })
+    }
+
+    /// Asks the playlists how large these files are, and remembers it. Not while a login is in use (gate.rs).
+    fn measure(&self, core: &Core, ix: &Index, keys: Vec<String>) {
+        let mut logins: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for key in keys {
+            if let Some(login) = login_of(core, &key) {
+                logins.entry(login).or_default().push(key);
+            }
+        }
+        for (login, keys) in logins {
+            let Some(lease) = background(core, &login, gate::Kind::Look, Duration::from_secs(4)) else {
+                continue;
+            };
+            // Four at a time: providers cap how many connections an account may hold.
+            for batch in keys.chunks(4).take_while(|_| lease.ok()) {
+                std::thread::scope(|scope| {
+                    for key in batch {
+                        scope.spawn(move || {
+                            if let Some(n) = self
+                                .source(core, ix, key)
+                                .and_then(|(u, a)| self.size_of(&u, a.as_deref()))
+                            {
+                                self.sizes.lock().unwrap().insert(key.clone(), n);
+                            }
+                        });
+                    }
+                });
+            }
+        }
     }
 
     /// A file's size from a one-byte range request ("Content-Range: bytes 0-0/123456"), within 5 seconds.

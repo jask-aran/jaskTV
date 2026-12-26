@@ -30,6 +30,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+pub(crate) mod gate;
 mod jellyfin;
 mod live;
 mod live_pages;
@@ -37,11 +38,14 @@ mod remote_media;
 mod servers;
 mod source_policy;
 mod sources;
+use gate::{Kind, Lease, GATE};
 use source_policy::SourcePolicy;
 mod warm;
 mod whats_on;
 
 pub struct Api {
+    /// The core this belongs to, for answers given from a thread of their own (set by `run`).
+    core: std::sync::OnceLock<std::sync::Weak<Core>>,
     live: live::Guide,
     whats_on: whats_on::WhatsOn,
     live_pages: live_pages::Pages,
@@ -466,10 +470,8 @@ fn range_refs(range: Option<[f64; 2]>, from: f64, prints: &[u32], max_frames: us
     let Some(r) = range else { return Vec::new() };
     let a = (((r[0] - from) / crate::skips::STEP).floor()).max(0.0) as usize;
     let b = (((r[1] - from) / crate::skips::STEP).ceil()).max(0.0) as usize;
-    if a >= prints.len() {
-        return Vec::new();
-    }
-    prints[a..b.min(prints.len()).min(a + max_frames)].to_vec()
+    // A range from another device's record may be backwards.
+    prints.get(a..b.min(prints.len()).min(a.saturating_add(max_frames))).map(<[u32]>::to_vec).unwrap_or_default()
 }
 
 /// Seconds of head (from 0) the idle pass fingerprints for an episode of `duration` seconds:
@@ -943,6 +945,7 @@ impl Api {
         let _ = std::fs::create_dir_all(dir.join("fingerprints-provider"));
         let views = crate::cache::ViewCache::new(dir.join("views"));
         Arc::new(Api {
+            core: std::sync::OnceLock::new(),
             live: Default::default(),
             whats_on: whats_on::WhatsOn::new(dir.join("live")),
             live_pages: Default::default(),
@@ -984,6 +987,7 @@ impl Api {
 
     /// Keeps the join fresh: at start, then every ten minutes (the lists change a few times a day).
     pub fn run(self: Arc<Self>, core: Arc<Core>) {
+        let _ = self.core.set(Arc::downgrade(&core));
         self.warm.start(core.clone());
         {
             let core = core.clone();
@@ -1512,7 +1516,7 @@ impl Api {
             },
             ["season", id, n] => (200, season(core, id, n)),
             ["scores", imdb] => (200, scores(core, imdb)),
-            ["probe"] => match query.get("k").and_then(|k| self.probe(core, &ix, k)) {
+            ["probe"] => match query.get("k").and_then(|k| self.probe(core, &ix, k, Ask::of(query, Duration::from_secs(4)))) {
                 Some(v) => (200, v),
                 None => (404, json!({ "error": "can't open that" })),
             },
@@ -2067,8 +2071,8 @@ impl Api {
         let Some((input, agent)) = self.source(core, ix, key) else {
             return Some(false);
         };
-        let Some(probe) = self.probe(core, ix, key) else {
-            return Some(false);
+        let Some(probe) = self.probe(core, ix, key, Ask::Idle) else {
+            return if crate::skips::playback_wanted() { None } else { Some(false) };
         };
         let duration = probe["duration"].as_f64().unwrap_or(0.0);
         if duration <= 0.0 {
@@ -2127,7 +2131,7 @@ impl Api {
     /// come from a single decode (`segment_ua`, falling back to the separate decodes); when only
     /// one is missing, only that rate is fetched — no needless redownloads of a range whose
     /// prints (or classification) already landed. Prints are merged into stored coverage, never
-    /// blindly overwritten. None: provider busy.
+    /// blindly overwritten. None: the login is in use, or something plays.
     fn idle_segment(
         self: &Arc<Self>,
         core: &Core,
@@ -2143,9 +2147,8 @@ impl Api {
         need_model: bool,
         existing: Option<&crate::skips::Prints>,
     ) -> Option<bool> {
-        if crate::skips::playback_wanted() || !core.provider.idle_ok(source) {
-            return None;
-        }
+        // Held for the whole segment. Playing kills what it runs; what is unfinished is fetched on a later pass.
+        let lease = background(core, source, Kind::Idle, Duration::ZERO)?;
         let need_model = need_model && self.pcm_queue.lock().unwrap().len() < 4;
         let path = std::path::Path::new(input);
         let cache = self.dir.join("fingerprints-provider");
@@ -2172,12 +2175,12 @@ impl Api {
         };
         let mut worked = false;
         if need_prints && need_model {
-            match crate::skips::segment_ua(path, from, len, ua) {
+            match crate::skips::segment_ua(path, from, len, ua, &lease.stop) {
                 Some((prints, samples)) => {
                     worked = true;
                     save(prints);
                     eprintln!("api: idle fingerprints {key}");
-                    if core.provider.idle_ok(source) {
+                    if lease.ok() {
                         self.enqueue_pcm(PcmJob {
                             link: core.link.clone(),
                             key: key.to_string(),
@@ -2189,13 +2192,13 @@ impl Api {
                         });
                     }
                 }
-                None if core.provider.idle_ok(source) => {
-                    if let Some(prints) = crate::skips::fingerprint_ua(path, from, len, ua) {
+                None if lease.ok() && core.provider.idle_ok(source) => {
+                    if let Some(prints) = crate::skips::fingerprint_ua(path, from, len, ua, &lease.stop) {
                         worked = true;
                         save(prints);
                     }
-                    if core.provider.idle_ok(source) {
-                        if let Some(samples) = crate::skips::pcm_ua(path, from, len, ua) {
+                    if lease.ok() && core.provider.idle_ok(source) {
+                        if let Some(samples) = crate::skips::pcm_ua(path, from, len, ua, &lease.stop) {
                             self.enqueue_pcm(PcmJob {
                                 link: core.link.clone(),
                                 key: key.to_string(),
@@ -2211,13 +2214,13 @@ impl Api {
                 None => {}
             }
         } else if need_prints {
-            if let Some(prints) = crate::skips::fingerprint_ua(path, from, len, ua) {
+            if let Some(prints) = crate::skips::fingerprint_ua(path, from, len, ua, &lease.stop) {
                 worked = true;
                 save(prints);
                 eprintln!("api: idle fingerprints {key}");
             }
         } else if need_model {
-            if let Some(samples) = crate::skips::pcm_ua(path, from, len, ua) {
+            if let Some(samples) = crate::skips::pcm_ua(path, from, len, ua, &lease.stop) {
                 self.enqueue_pcm(PcmJob {
                     link: core.link.clone(),
                     key: key.to_string(),
@@ -2229,10 +2232,7 @@ impl Api {
                 });
             }
         }
-        if !core.provider.idle_ok(source) {
-            return None;
-        }
-        Some(worked)
+        lease.ok().then_some(worked)
     }
 
     fn raw_ranges(&self, link: &crate::link::Link, key: &str) -> Option<Value> {
@@ -2895,11 +2895,35 @@ impl Api {
         }
     }
 
-    /// A media key's length and codecs, from ffprobe (once per key).
-    fn probe(&self, core: &Core, ix: &Index, key: &str) -> Option<Value> {
-        if let Some(v) = self.probes.lock().unwrap().get(key) {
-            let mut v = v.clone();
+    /// GET /api/probe?k=[&play=1], answered from a thread of its own: a page asks for a dozen files at once, and a
+    /// playlist's are read one at a time.
+    pub fn probe_reply(&self, request: tiny_http::Request, query: &HashMap<String, String>) {
+        let key = query.get("k").cloned().unwrap_or_default();
+        let ask = Ask::of(query, Duration::from_secs(60));
+        let core = self.core.get().and_then(std::sync::Weak::upgrade);
+        crate::library::on_its_own(request, move |request| {
+            let found = core.and_then(|core| {
+                let ix = core.api.index()?;
+                core.api.probe(&core, &ix, &key, ask)
+            });
+            let (code, body) = found.map_or_else(|| (404, json!({ "error": "can't open that" })), |v| (200, v));
+            let mut reply = tiny_http::Response::from_string(body.to_string()).with_status_code(code);
+            for (name, value) in [("Content-Type", "application/json; charset=utf-8"), ("Access-Control-Allow-Origin", "*")] {
+                reply = reply.with_header(tiny_http::Header::from_bytes(name, value).unwrap());
+            }
+            let _ = request.respond(reply);
+        });
+    }
+
+    /// A media key's length and codecs, from ffprobe (once per key). A playlist's file is only opened when `ask` may
+    /// have the login (gate.rs): None while it is in use, unless it was read before.
+    fn probe(&self, core: &Core, ix: &Index, key: &str, ask: Ask) -> Option<Value> {
+        let known = || {
+            let mut v = self.probes.lock().unwrap().get(key)?.clone();
             self.overlay_skips(core, key, &mut v);
+            Some(v)
+        };
+        if let Some(v) = known() {
             return Some(v);
         }
         let (input, agent) = self.source(core, ix, key)?;
@@ -2909,11 +2933,30 @@ impl Api {
         if let Some(a) = &agent {
             c.args(["-user_agent", a]);
         }
-        c.arg(&input)
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
+        c.arg(&input);
         no_window(&mut c);
-        let out: Value = serde_json::from_slice(&c.output().ok()?.stdout).ok()?;
+        let run = |stop: &gate::Stop, c: &mut std::process::Command| stop.output(c, Duration::from_secs(30));
+        let login = login_of(core, key);
+        let printed = match (login.as_deref(), ask) {
+            (None, _) => run(&gate::Stop::default(), &mut c)?,
+            (Some(login), Ask::Play) => {
+                let playing = GATE.stream(Some(login), None)?;
+                run(&playing.stop, &mut c)?
+            }
+            (Some(login), Ask::Look(wait)) => {
+                let lease = background(core, login, Kind::Look, wait)?;
+                // Another request may have read it while this one waited.
+                if let Some(v) = known() {
+                    return Some(v);
+                }
+                run(&lease.stop, &mut c)?
+            }
+            (Some(login), Ask::Idle) => {
+                let lease = background(core, login, Kind::Idle, Duration::ZERO)?;
+                run(&lease.stop, &mut c)?
+            }
+        };
+        let out: Value = serde_json::from_slice(&printed).ok()?;
         let streams = out["streams"].as_array().cloned().unwrap_or_default();
         let first = |kind: &str| {
             streams
@@ -2971,12 +3014,22 @@ impl Api {
         Some(out)
     }
 
-    /// The URL a provider URL redirects to (followed once, kept 5 minutes), or the URL itself.
+    /// [`Self::redirected`] as far as it is known without asking the provider, for a login that may be streaming: its
+    /// own URL otherwise, which the player follows itself.
+    fn known_redirect(&self, input: &str) -> Option<String> {
+        self.redirects
+            .lock()
+            .unwrap()
+            .get(input)
+            .filter(|(at, _)| at.elapsed() < Duration::from_secs(300))
+            .map(|(_, to)| to.clone())
+    }
+
+    /// The URL a provider URL redirects to (followed once, kept 5 minutes), or the URL itself. Asking is a connection
+    /// to the provider: it is closed again when this returns, and the login must be the caller's (gate.rs).
     fn redirected(&self, input: &str, agent: Option<&str>) -> String {
-        if let Some((at, to)) = self.redirects.lock().unwrap().get(input) {
-            if at.elapsed() < Duration::from_secs(300) {
-                return to.clone();
-            }
+        if let Some(to) = self.known_redirect(input) {
+            return to;
         }
         let mut b = ureq::AgentBuilder::new()
             .redirects(0)
@@ -2985,13 +3038,18 @@ impl Api {
         if let Some(a) = agent {
             b = b.user_agent(a);
         }
-        let to = match b.build().get(input).set("Range", "bytes=0-0").call() {
+        let agent = b.build();
+        let reply = agent.get(input).set("Range", "bytes=0-0").call();
+        let to = match &reply {
             Ok(r) if (300..400).contains(&r.status()) => r
                 .header("Location")
                 .filter(|l| l.starts_with("http"))
                 .map(str::to_string),
             _ => None,
         };
+        // Both hold the connection open; the player's own comes next.
+        drop(reply);
+        drop(agent);
         let Some(to) = to else {
             return input.to_string();
         };
@@ -3005,6 +3063,9 @@ impl Api {
     /// Sends a player straight to a media key's file (a redirect to where the provider keeps it, or this PC's
     /// /media URL), so a player that reads MKV and seeks by byte range (Media Foundation, mpv) plays it as it is.
     pub fn direct(&self, core: &Core, request: tiny_http::Request, key: &str, resolve_only: bool) {
+        let by = request.remote_addr().map(|a| a.ip());
+        // What core itself runs on this login ends here, before the player is told where to go.
+        let free = login_of(core, key).is_none_or(|login| GATE.play(&login, key, by));
         crate::skips::note_playback();
         if let Some(id) = key.strip_prefix("own:") {
             if id.starts_with("jf-") {
@@ -3060,14 +3121,18 @@ impl Api {
         } else {
             self.index()
                 .and_then(|ix| self.source(core, &ix, key))
-                .map(|(input, agent)| self.redirected(&input, agent.as_deref()))
+                .map(|(input, agent)| {
+                    if free {
+                        self.redirected(&input, agent.as_deref())
+                    } else {
+                        self.known_redirect(&input).unwrap_or(input)
+                    }
+                })
         };
-        let reply = match to {
+        let reply = match to.as_deref().and_then(location) {
             Some(to) => tiny_http::Response::from_string("")
                 .with_status_code(302)
-                .with_header(
-                    tiny_http::Header::from_bytes(&b"Location"[..], to.as_bytes()).unwrap(),
-                )
+                .with_header(to)
                 .with_header(
                     tiny_http::Header::from_bytes(&b"Cache-Control"[..], &b"no-store"[..]).unwrap(),
                 ),
@@ -3079,12 +3144,19 @@ impl Api {
     /// Plays a media key as fragmented MP4 from `start` seconds: the video as it is, the sound as stereo AAC, so a
     /// browser or Media Foundation can play what the provider sends as MKV, TS, AC3 or DTS. ffmpeg runs for as long
     /// as the client reads; the answer goes from its own thread, so long plays don't hold the server's workers.
+    /// A playlist's login has one at a time: a new play or a seek ends the one before it (gate.rs).
     pub fn stream(&self, core: &Core, request: tiny_http::Request, key: &str, start: f64) {
-        crate::skips::note_playback();
         let source = self.index().and_then(|ix| self.source(core, &ix, key));
         let (Some((input, agent)), Some((ffmpeg, _))) = (source, crate::skips::tools()) else {
             let _ = request
                 .respond(tiny_http::Response::from_string("can't open that").with_status_code(404));
+            return;
+        };
+        let by = request.remote_addr().map(|a| a.ip());
+        let playing = GATE.stream(login_of(core, key).as_deref(), by);
+        crate::skips::note_playback();
+        let Some(playing) = playing else {
+            let _ = request.respond(tiny_http::Response::from_string("too many streams").with_status_code(503));
             return;
         };
         let mut c = std::process::Command::new(ffmpeg);
@@ -3102,12 +3174,14 @@ impl Api {
                 c.args(["-user_agent", a]);
             }
         }
-        let input = if input.starts_with("http") {
+        let input = if !input.starts_with("http") {
+            input
+        } else if playing.look {
             self.redirected(&input, agent.as_deref())
         } else {
-            input
+            self.known_redirect(&input).unwrap_or(input)
         };
-        if start > 0.5 {
+        if start.is_finite() && start > 0.5 {
             c.args(["-ss", &format!("{start:.3}")]);
         }
         c.args(["-i", &input]);
@@ -3146,14 +3220,17 @@ impl Api {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null());
         no_window(&mut c);
-        let Ok(mut child) = c.spawn() else {
+        let Some(Some(out)) = playing.stop.spawn(&mut c) else {
             let _ = request.respond(
                 tiny_http::Response::from_string("ffmpeg didn't start").with_status_code(500),
             );
             return;
         };
-        let out = child.stdout.take().unwrap();
-        std::thread::spawn(move || {
+        crate::library::on_its_own(request, move |request| {
+            // Killed when this ends: the client went away, or the film did. A client that left while the provider was
+            // sending nothing is only noticed at the next byte, so an ffmpeg that stays silent ends too.
+            let out = gate::Fed::new(out, playing.stop.clone(), Duration::from_secs(90));
+            let _playing = playing;
             let headers = vec![
                 tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"video/mp4"[..]).unwrap(),
                 tiny_http::Header::from_bytes(&b"Cache-Control"[..], &b"no-store"[..]).unwrap(),
@@ -3167,8 +3244,6 @@ impl Api {
                 None,
                 None,
             ));
-            let _ = child.kill();
-            let _ = child.wait();
         });
     }
 
@@ -4249,6 +4324,61 @@ impl Api {
         info.map(|v| Self::episodes_from_info(ix, login, series, positions, &v))
             .unwrap_or_default()
     }
+}
+
+/// Who asks what a file is (`Api::probe`).
+#[derive(Clone, Copy)]
+enum Ask {
+    /// The player about to open it: it has the login, like any play.
+    Play,
+    /// A page showing it, which can wait this long for the login.
+    Look(Duration),
+    /// Fingerprinting while nothing plays.
+    Idle,
+}
+
+impl Ask {
+    /// `play=1`: the client opens this file next. Otherwise a page is showing it, and waits up to `wait` for the login.
+    fn of(query: &HashMap<String, String>, wait: Duration) -> Ask {
+        if query.get("play").map(String::as_str) == Some("1") { Ask::Play } else { Ask::Look(wait) }
+    }
+}
+
+/// The playlist login a media key plays from (`provider::source_key`). None: your own files, a server of yours or a
+/// torrent, which have no limit on streams.
+fn login_of(core: &Core, key: &str) -> Option<String> {
+    let mut parts = key.split('|');
+    let (kind, uid) = (parts.next()?, parts.next()?);
+    if !matches!(kind, "movie" | "ep" | "live" | "past") {
+        return None;
+    }
+    core.link.synced(|s| {
+        let p = s.playlists.get(uid)?;
+        let t = |k: &str| p.get(k).and_then(Value::as_str).unwrap_or("");
+        Some(crate::provider::source_key(t("kind"), t("url"), t("username")))
+    })
+}
+
+/// A playlist login for background work, once the account reports no stream open (gate.rs).
+fn background(core: &Core, login: &str, kind: Kind, wait: Duration) -> Option<Lease<'static>> {
+    GATE.background(login, kind, wait, || core.provider.idle_ok(login))
+}
+
+/// A Location header for an address from a playlist or a provider. What a header can't carry (spaces, line breaks,
+/// letters outside ASCII) is percent-encoded, as browsers do.
+fn location(to: &str) -> Option<tiny_http::Header> {
+    let mut out = String::with_capacity(to.len());
+    for b in to.trim().bytes() {
+        if b.is_ascii_graphic() {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    if out.is_empty() {
+        return None;
+    }
+    tiny_http::Header::from_bytes(&b"Location"[..], out.as_bytes()).ok()
 }
 
 /// "Play it from this address": the file is on the user's own server at `base`, at home or somewhere else.
@@ -6500,6 +6630,65 @@ mod home_no_wait_tests {
             assert!(Arc::ptr_eq(&got, &ix), "{parts:?}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod playback_tests {
+    use super::*;
+
+    #[test]
+    fn any_address_makes_a_location_that_can_be_sent() {
+        for (to, want) in [
+            ("http://tv.example/movie/u/p/1.mkv?a=1&b=%20", "http://tv.example/movie/u/p/1.mkv?a=1&b=%20"),
+            ("/media/7/file.mkv", "/media/7/file.mkv"),
+            ("/torrent/Film%20(2025).mkv?index=1&play", "/torrent/Film%20(2025).mkv?index=1&play"),
+            ("http://tv.example/séries/1.mkv", "http://tv.example/s%C3%A9ries/1.mkv"),
+            ("http://tv.example/a b.mkv\r\nSet-Cookie: x=1", "http://tv.example/a%20b.mkv%0D%0ASet-Cookie:%20x=1"),
+            (" http://tv.example/1.ts\n", "http://tv.example/1.ts"),
+        ] {
+            assert_eq!(location(to).expect(to).value.as_str(), want);
+        }
+        assert!(location("").is_none() && location(" \n").is_none());
+    }
+
+    #[test]
+    fn a_backwards_range_has_no_frames() {
+        assert!(range_refs(Some([20.0, 10.0]), 0.0, &[1; 1000], 100).is_empty());
+        assert_eq!(range_refs(Some([10.0, 20.0]), 0.0, &[1; 1000], 10).len(), 10);
+    }
+
+    #[test]
+    fn finding_a_redirect_leaves_no_connection_open() {
+        let provider = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}/movie/u/p/1.mkv", provider.local_addr().unwrap());
+        let api = Api::new(std::env::temp_dir().join(format!("jasktv-redirect-{}", std::process::id())));
+        for (reply, leads) in [
+            // A body still on its way, so nothing but closing ends it.
+            ("HTTP/1.1 302 Found\r\nLocation: http://cdn.example/1.mkv\r\nContent-Length: 5000000\r\n\r\n<html>", true),
+            ("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/9\r\nContent-Length: 1\r\n\r\n", false),
+        ] {
+            let api = api.clone();
+            let asked = format!("{address}?{leads}");
+            let asking = {
+                let asked = asked.clone();
+                std::thread::spawn(move || api.redirected(&asked, None))
+            };
+            let (mut c, _) = provider.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            assert!(c.read(&mut buf).unwrap() > 0);
+            c.write_all(reply.as_bytes()).unwrap();
+            let to = asking.join().unwrap();
+            assert_eq!(to, if leads { "http://cdn.example/1.mkv".to_string() } else { asked });
+            c.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            // Closed (or reset, with bytes unread): never still open.
+            match c.read(&mut buf) {
+                Ok(n) => assert_eq!(n, 0),
+                Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::ConnectionReset, "{e}"),
+            }
+        }
+        assert_eq!(api.known_redirect(&format!("{address}?true")).as_deref(), Some("http://cdn.example/1.mkv"));
+        assert!(api.known_redirect(&format!("{address}?false")).is_none());
     }
 }
 
