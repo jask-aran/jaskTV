@@ -1,13 +1,324 @@
-//! What the Android build needs from Android itself, beyond what Rune gives: the JavaVM (FFmpeg's MediaCodec decoder
-//! and mpv's AudioTrack output call into Java through it), a Wi-Fi multicast lock (so core's mDNS sees the other
-//! jaskTV devices on the network; Android drops multicast without one) and the local time of day.
+//! What the Android build needs from Android itself, beyond what Rune gives: the JavaVM (Media3's
+//! MediaCodec/AudioTrack output reaches Java through it), a Wi-Fi multicast lock (so core's mDNS sees
+//! the other jaskTV devices on the network; Android drops multicast without one) and the local time of day.
 
-use std::ffi::{CStr, c_char, c_int, c_long, c_void};
+use std::cell::RefCell;
+use std::ffi::{CStr, CString, c_char, c_int, c_long, c_void};
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicPtr, Ordering};
 
 static JAVA_VM: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 
 pub(crate) fn java_vm() -> *mut c_void { JAVA_VM.load(Ordering::Acquire) }
+
+// ---------------------------------------------------------------------------------------------------------------
+// Astra P0 sequence trace (JASKTV_TRACE): off unless exactly "1", read once. The env var reaches
+// the app only from a wrapped/debug launch, so `adb shell setprop debug.jasktv.trace 1`
+// (then restart the app) is the device gate; `forward_diag_env` also forwards the property
+// to the env var (logged `jasktv-diag`).
+
+static TRACE: OnceLock<bool> = OnceLock::new();
+
+pub(crate) fn trace_enabled() -> bool {
+    *TRACE.get_or_init(|| {
+        std::env::var("JASKTV_TRACE").is_ok_and(|v| v == "1")
+            || system_property("debug.jasktv.trace").is_some_and(|v| v.trim() == "1")
+    })
+}
+
+unsafe extern "C" {
+    fn __system_property_get(name: *const c_char, value: *mut c_char) -> c_int;
+}
+
+/// A `debug.*` system property's value, for device-side diagnostic knobs that shell env vars cannot
+/// reach on Android (the Phase-2 stage selector reads `debug.jasktv.stage` this way; values are
+/// capped at PROP_VALUE_MAX, 91 chars). None when unset or empty.
+pub(crate) fn system_property(name: &str) -> Option<String> {
+    let name = CString::new(name).ok()?;
+    let mut buf = [0u8; 92];
+    let n = unsafe { __system_property_get(name.as_ptr(), buf.as_mut_ptr().cast()) };
+    if n <= 0 { return None; }
+    let value = String::from_utf8_lossy(&buf[..n as usize]).trim().to_string();
+    (!value.is_empty()).then_some(value)
+}
+
+/// Whether `ro.build.characteristics` carries the `tv` token (e.g. `"tv"`, `"default,tv"`),
+/// read once. Lets the TV layout be known before the first view sets the chrome on an arm64
+/// TV build; unset/`default`/unrecognised reads false, and Android arm32 needs no help here.
+pub(crate) fn characteristics_tv() -> bool {
+    static TV: OnceLock<bool> = OnceLock::new();
+    *TV.get_or_init(|| system_property("ro.build.characteristics").is_some_and(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case("tv"))))
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Fire TV diagnostic knobs (`adb shell setprop debug.jasktv.* <value>`, then restart the app): Rune reads
+// its GPU knobs from the process env, which Android shell launches cannot set, so selected properties
+// are forwarded to fixed env names before `App::new` (see `start()` in lib.rs). Inert when unset
+// (except `wholeframes`, which defaults on below): no env is touched and nothing is logged.
+// Env names/values verified against the pinned Rune source:
+// `RUNE_GPU_BACKEND` (`gl`/`gles` select wgpu's GL backend on Android), `WGPU_BACKEND`, `WGPU_ADAPTER_NAME`,
+// `RUNE_GPU_LOG` (any value != "0"), `RUNE_PERF_WARN`, `RUNE_WINDOW_LOG`, `JASKTV_WAVES`, `RUNE_WHOLE_FRAMES`
+// (forces whole-frame draws/presents; Rune honours exactly "1"), and `RUNE_FRAME_LOG` (only
+// honoured by a `frame-profile` build, where it is a file path). Fixed mapping only: an arbitrary
+// property value never reaches an arbitrary env name, and backend values are allow-listed.
+
+fn prop_truthy(name: &str) -> bool {
+    system_property(name).is_some_and(|v| {
+        let v = v.trim();
+        v.eq_ignore_ascii_case("1") || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes") || v.eq_ignore_ascii_case("on")
+    })
+}
+
+/// `debug.jasktv.diag=1`: the detailed Rust startup/platform evidence line (JaskActivity's `RuneDiag`
+/// lifecycle lines are always-on low-volume logcat, with no property lookup).
+pub(crate) fn diag_enabled() -> bool { prop_truthy("debug.jasktv.diag") }
+
+/// Allow-list for the 0/1 atlas knobs (`debug.jasktv.preserve`, `debug.jasktv.uploadpad`):
+/// only an explicit "0" or "1" forwards, so an explicit "0" can also turn a Rune-side
+/// Android-on default back off. Anything else is ignored (no env touched).
+fn allow01(raw: &str) -> Option<&'static str> {
+    match raw.trim() {
+        "0" => Some("0"),
+        "1" => Some("1"),
+        _ => None,
+    }
+}
+
+/// Allow-list for the numeric pacing knobs (`debug.jasktv.uppf`, `debug.jasktv.upbytes`,
+/// `debug.jasktv.artapply`): an unsigned decimal within `0..=max` forwards (re-rendered
+/// canonically, so no whitespace/sign reaches the env); anything else is ignored.
+fn allow_count(raw: &str, max: u64) -> Option<String> {
+    let v = raw.trim().parse::<u64>().ok()?;
+    (v <= max).then(|| v.to_string())
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Player engine: Media3 ExoPlayer is the sole Android decoder (ExoHost.kt + exo.rs). This helper stays
+// for the untouched ui.rs Settings engine description; there is no longer a property/env switch.
+
+pub(crate) fn player_engine_exo() -> bool { true }
+
+/// Forwards the `debug.jasktv.*` GPU/log properties above to Rune/wgpu env vars. Call once, first in
+/// `start()`: Rune's Android host invokes that entry before `App::new` and before any jaskTV worker
+/// threads exist (RuneView binding has already run, and Android framework threads are beyond our
+/// control). Edition 2024 makes `set_var` unsafe; the unsafety is the concurrent-`getenv` caveat,
+/// accepted here at this earliest app-controlled point, before GPU init reads these vars.
+pub(crate) fn forward_diag_env() {
+    let apply = |prop: &str, raw: &str, env_name: &str, value: &str| {
+        // SAFETY: see the doc comment; runs on the Android entry thread before `App::new`.
+        unsafe { std::env::set_var(env_name, value) };
+        eprintln!("jasktv-diag: {prop}={raw} -> {env_name}={value}");
+    };
+    if let Some(raw) = system_property("debug.jasktv.gpu") {
+        let v = raw.trim().to_ascii_lowercase();
+        if matches!(v.as_str(), "gl" | "gles" | "vulkan" | "wgpu" | "metal") {
+            apply("debug.jasktv.gpu", &raw, "RUNE_GPU_BACKEND", &v);
+        } else {
+            eprintln!("jasktv-diag: debug.jasktv.gpu={raw:?} ignored (expected gl/gles/vulkan/wgpu/metal)");
+        }
+    }
+    if let Some(raw) = system_property("debug.jasktv.gpudev") {
+        let v = raw.trim().to_ascii_lowercase();
+        if matches!(v.as_str(), "gl" | "gles" | "opengl" | "vulkan") {
+            apply("debug.jasktv.gpudev", &raw, "WGPU_BACKEND", &v);
+        } else {
+            eprintln!("jasktv-diag: debug.jasktv.gpudev={raw:?} ignored (expected gl/gles/opengl/vulkan)");
+        }
+    }
+    if let Some(raw) = system_property("debug.jasktv.gpuadapter") {
+        apply("debug.jasktv.gpuadapter", &raw, "WGPU_ADAPTER_NAME", raw.trim());
+    }
+    // Waves opt-in benchmark override: `debug.jasktv.waves=off|still|clock|live` forwards to
+    // `JASKTV_WAVES` (the same allow-list `ui::waves_env` reads). Inert when unset — the
+    // effective background (TV/arm32 default off) is untouched — so a clean-profile TV can
+    // be measured with the explicit opt-in path forced on before launch.
+    if let Some(raw) = system_property("debug.jasktv.waves") {
+        let v = raw.trim().to_ascii_lowercase();
+        if matches!(v.as_str(), "off" | "still" | "clock" | "live") {
+            apply("debug.jasktv.waves", &raw, "JASKTV_WAVES", &v);
+        } else {
+            eprintln!("jasktv-diag: debug.jasktv.waves={raw:?} ignored (expected off/still/clock/live)");
+        }
+    }
+    // Experimental TV zoom A/B only: `debug.jasktv.tvzoom=<0.75..=1.0>` forwards to
+    // `JASKTV_TV_ZOOM`, which `ui::view` multiplies into the TV zoom. Unset (the normal
+    // case) TV renders at native scale with the explicit `tv_metrics` tokens and no env
+    // is touched; anything outside the allow-listed numeric range is ignored.
+    if let Some(raw) = system_property("debug.jasktv.tvzoom") {
+        match crate::ui::tv_metrics::debug_zoom_value(&raw) {
+            Some(v) => apply("debug.jasktv.tvzoom", &raw, "JASKTV_TV_ZOOM", &v.to_string()),
+            None => eprintln!("jasktv-diag: debug.jasktv.tvzoom={raw:?} ignored (expected numeric 0.75..=1.0)"),
+        }
+    }
+    for (prop, env_name) in [
+        ("debug.jasktv.gpulog", "RUNE_GPU_LOG"),
+        ("debug.jasktv.perfwarn", "RUNE_PERF_WARN"),
+        ("debug.jasktv.windowlog", "RUNE_WINDOW_LOG"),
+    ] {
+        if prop_truthy(prop) { apply(prop, "1", env_name, "1"); }
+    }
+    // Whole frames default ON on Android: Rune's damage tracking showed blank/white-block
+    // partial frames on Fire TV, and Android has no incremental-present benefit to weigh
+    // against it (damage only saves the instance draw), so correctness wins by default.
+    // `debug.jasktv.wholeframes=0/false/off` disables it (Rune honours exactly "1"); any
+    // other value, or unset, sets RUNE_WHOLE_FRAMES=1.
+    let wholeframes = system_property("debug.jasktv.wholeframes");
+    let wholeframes_off = wholeframes.as_deref().is_some_and(|v| {
+        let v = v.trim().to_ascii_lowercase();
+        matches!(v.as_str(), "0" | "false" | "off")
+    });
+    if wholeframes_off {
+        apply("debug.jasktv.wholeframes", wholeframes.as_deref().map(str::trim).unwrap_or("0"), "RUNE_WHOLE_FRAMES", "0");
+    } else if let Some(raw) = wholeframes.as_deref() {
+        apply("debug.jasktv.wholeframes", raw.trim(), "RUNE_WHOLE_FRAMES", "1");
+    } else {
+        apply("debug.jasktv.wholeframes", "default", "RUNE_WHOLE_FRAMES", "1");
+    }
+    // A TV card that has just grown is on whole pixels at once (at most half a pixel's step) instead of easing there for
+    // 0.1 s: while it eased, every frame of the shelf or page sliding under it painted the whole page again.
+    if cfg!(target_arch = "arm") || characteristics_tv() {
+        apply("tv", "default", "RUNE_SCALE_LANDS_AT_ONCE", "1");
+    }
+    // Atlas/upload pacing knobs (Rune reads these env vars; inert when unset except
+    // Rune's own Android defaults for preserve/padding): diagnostics opt-in, the two
+    // 0/1 placement knobs allow-listed to "0"/"1" (an explicit "0" must reach Rune to
+    // defeat its Android default), and the numeric pacing caps range-checked.
+    if prop_truthy("debug.jasktv.atlasdiag") {
+        apply("debug.jasktv.atlasdiag", "1", "RUNE_ATLAS_DIAG", "1");
+    }
+    for (prop, env_name) in [
+        ("debug.jasktv.preserve", "RUNE_PRESERVE_PLACEMENT"),
+        ("debug.jasktv.uploadpad", "RUNE_UPLOAD_PAD"),
+    ] {
+        if let Some(raw) = system_property(prop) {
+            match allow01(&raw) {
+                Some(v) => apply(prop, raw.trim(), env_name, v),
+                None => eprintln!("jasktv-diag: {prop}={raw:?} ignored (expected 0 or 1)"),
+            }
+        }
+    }
+    for (prop, env_name, max) in [
+        ("debug.jasktv.uppf", "RUNE_UPLOAD_PER_FRAME", 1024u64),
+        ("debug.jasktv.upbytes", "RUNE_UPLOAD_BYTES_PER_FRAME", 64 * 1024 * 1024u64),
+        ("debug.jasktv.artapply", "JASKTV_ART_APPLY_PER_FRAME", 4096u64),
+    ] {
+        if let Some(raw) = system_property(prop) {
+            match allow_count(&raw, max) {
+                Some(v) => apply(prop, raw.trim(), env_name, &v),
+                None => eprintln!("jasktv-diag: {prop}={raw:?} ignored (expected unsigned 0..={max})"),
+            }
+        }
+    }
+    // Astra P0 experiment switches: allow-listed values only, inert when unset (defaults
+    // unchanged in the consumers: Rune present/CPU-first envs, `net` worker/ahead/quota
+    // envs, `lib` GPU-only and prune-pin envs). The trace property forwards as exactly "1".
+    let forward_allow = |prop: &str, env_name: &str, allowed: &[&str]| {
+        if let Some(raw) = system_property(prop) {
+            let v = raw.trim().to_ascii_lowercase();
+            if allowed.contains(&v.as_str()) {
+                apply(prop, &raw, env_name, &v);
+            } else {
+                eprintln!("jasktv-diag: {prop}={raw:?} ignored (expected {})", allowed.join("/"));
+            }
+        }
+    };
+    forward_allow("debug.jasktv.present", "RUNE_PRESENT_MODE", &["fifo", "mailbox", "fifo_relaxed", "auto_vsync"]);
+    forward_allow("debug.jasktv.cpufirst", "RUNE_CPU_FIRST", &["off", "only", "auto", "gpu"]);
+    if prop_truthy("debug.jasktv.trace") { apply("debug.jasktv.trace", "1", "JASKTV_TRACE", "1"); }
+    forward_allow("debug.jasktv.artworkers", "JASKTV_ART_WORKERS", &["2", "4", "8"]);
+    forward_allow("debug.jasktv.artahead", "JASKTV_ART_AHEAD", &["0", "1", "2"]);
+    // Precedence, deliberately unchanged: when both are set, `JASKTV_APPLY_PER_FRAME`
+    // (this prop) silently replaces both arrival quotas in `net::batcher_loop`, so
+    // `debug.jasktv.artapply` -> `JASKTV_ART_APPLY_PER_FRAME` only takes effect when
+    // `applyperframe` is unset or invalid. Both still forward (and log) independently.
+    forward_allow("debug.jasktv.applyperframe", "JASKTV_APPLY_PER_FRAME", &["2", "4", "unlimited"]);
+    for (prop, env_name) in [
+        ("debug.jasktv.gpuonly", "JASKTV_GPU_ONLY"),
+        ("debug.jasktv.prunevis", "JASKTV_PRUNE_VISIBLE_PIN"),
+        // AHB import copy A/B on TV: Rune's ahb-color patch reads
+        // `RUNE_AHB_FORCE_COPY` (1 = force copy everywhere, 0 = never, unset =
+        // PowerVR auto-detect); allow-listed to 0/1 here so an explicit 0 reaches
+        // it and defeats the auto-detection, like the atlas knobs above.
+        ("debug.jasktv.ahbcopy", "RUNE_AHB_FORCE_COPY"),
+    ] {
+        if let Some(raw) = system_property(prop) {
+            match allow01(&raw) {
+                Some(v) => apply(prop, raw.trim(), env_name, v),
+                None => eprintln!("jasktv-diag: {prop}={raw:?} ignored (expected 0 or 1)"),
+            }
+        }
+    }
+    // Rune pacing knobs (`rune-android-trace-knobs` patch reads `RUNE_ACQUIRE_TIMEOUT_MS`;
+    // `RUNE_PRESENT_WAIT_MS` is read by the present-pacing patch): numeric, range-checked
+    // here and re-clamped Rune-side.
+    for (prop, env_name, lo, hi) in [
+        ("debug.jasktv.presentwait", "RUNE_PRESENT_WAIT_MS", 1u64, 500u64),
+        ("debug.jasktv.acquirems", "RUNE_ACQUIRE_TIMEOUT_MS", 1u64, 16u64),
+    ] {
+        if let Some(raw) = system_property(prop) {
+            match raw.trim().parse::<u64>().ok().filter(|v| (lo..=hi).contains(v)) {
+                Some(v) => apply(prop, raw.trim(), env_name, &v.to_string()),
+                None => eprintln!("jasktv-diag: {prop}={raw:?} ignored (expected unsigned {lo}..={hi})"),
+            }
+        }
+    }
+    if prop_truthy("debug.jasktv.framelog") {
+        match rune::android::cache_dir().or_else(rune::android::files_dir) {
+            Some(dir) => {
+                let path = dir.join("jasktv-frame.log");
+                apply("debug.jasktv.framelog", "1", "RUNE_FRAME_LOG", &path.to_string_lossy());
+            }
+            None => eprintln!("jasktv-diag: debug.jasktv.framelog ignored (no app cache/files dir yet)"),
+        }
+    }
+    if diag_enabled() {
+        eprintln!(
+            "jasktv-diag: pid={} version={} stage={} sdk={:?} model={:?} manufacturer={:?} device={:?} abi={:?} display_id={:?}",
+            std::process::id(),
+            env!("CARGO_PKG_VERSION"),
+            crate::stage(),
+            system_property("ro.build.version.sdk"),
+            system_property("ro.product.model"),
+            system_property("ro.product.manufacturer"),
+            system_property("ro.product.device"),
+            system_property("ro.product.cpu.abi"),
+            system_property("ro.build.display.id"),
+        );
+    }
+}
+
+type AndroidLogWrite = unsafe extern "C" fn(c_int, *const c_char, *const c_char) -> c_int;
+static ANDROID_LOG_WRITE: OnceLock<Option<AndroidLogWrite>> = OnceLock::new();
+
+unsafe extern "C" {
+    fn dlopen(name: *const c_char, flags: c_int) -> *mut c_void;
+    fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;
+}
+
+/// One logcat line (Android LOG_INFO = 4) under `tag`; liblog is loaded with dlopen so no
+/// new link dependency is introduced, and stderr (prefixed with the tag) is the fallback.
+fn android_log(tag: &str, line: &str) {
+    let f = ANDROID_LOG_WRITE.get_or_init(|| unsafe {
+        let h = dlopen(c"liblog.so".as_ptr(), 2 /* RTLD_NOW */);
+        if h.is_null() { return None; }
+        let p = dlsym(h, c"__android_log_write".as_ptr());
+        (!p.is_null()).then(|| std::mem::transmute::<*mut c_void, AndroidLogWrite>(p))
+    });
+    match f {
+        Some(f) => {
+            if let (Ok(text), Ok(tag)) = (CString::new(line), CString::new(tag)) {
+                unsafe { f(4, tag.as_ptr(), text.as_ptr()) };
+            }
+        }
+        None => eprintln!("{tag}: {line}"),
+    }
+}
+
+/// One `jasktv-trace` logcat line (Astra P0 sequence trace), or nothing when the trace is off.
+pub(crate) fn trace_log(line: &str) {
+    if !trace_enabled() { return; }
+    android_log("jasktv-trace", line);
+}
 
 /// Called by Android when it loads libjasktv_rune.so (RuneView's System.loadLibrary): keeps the JavaVM, takes the
 /// multicast lock, then starts the app the way `rune::android_main!` would.
@@ -23,6 +334,7 @@ pub unsafe extern "system" fn JNI_OnLoad(vm: *mut c_void, _reserved: *mut c_void
 const FIND_CLASS: usize = 6;
 const EXCEPTION_CLEAR: usize = 17;
 const NEW_GLOBAL_REF: usize = 21;
+const DELETE_GLOBAL_REF: usize = 22;
 const DELETE_LOCAL_REF: usize = 23;
 const GET_OBJECT_CLASS: usize = 31;
 const GET_METHOD_ID: usize = 33;
@@ -33,7 +345,11 @@ const CALL_STATIC_OBJECT_METHOD_A: usize = 116;
 const CALL_STATIC_BOOLEAN_METHOD_A: usize = 119;
 const CALL_STATIC_VOID_METHOD_A: usize = 143;
 const NEW_STRING_UTF: usize = 167;
+const GET_STRING_UTF_CHARS: usize = 169;
+const RELEASE_STRING_UTF_CHARS: usize = 170;
 const EXCEPTION_CHECK: usize = 228;
+const GET_DIRECT_BUFFER_ADDRESS: usize = 230;
+const GET_DIRECT_BUFFER_CAPACITY: usize = 231;
 const VM_ATTACH: usize = 4;
 const VM_DETACH: usize = 5;
 const VM_GET_ENV: usize = 6;
@@ -41,10 +357,13 @@ const JNI_VERSION_1_6: c_int = 0x0001_0006;
 
 type Env = *mut *const *const c_void;
 type Obj = *mut c_void;
+type Vm = *mut *const *const c_void;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-union JValue { l: Obj, z: u8, f: f32, _j: i64 }
+// `j` keeps jvalue at its JNI size of 8 bytes on 32-bit ABIs too (where `l` alone would be 4),
+// even though nothing here passes a jlong/jdouble argument.
+union JValue { l: Obj, z: u8, i: c_int, f: f32, #[allow(dead_code)] j: i64 }
 
 struct Jni(Env);
 
@@ -103,22 +422,53 @@ impl Jni {
             Ok(id)
         }
     }
-    unsafe fn call_static_void(&self, class: Obj, name: &CStr, sig: &CStr, args: &[JValue]) -> Result<(), String> {
+    unsafe fn call_static_void_id(&self, class: Obj, id: *mut c_void, name: &CStr, args: &[JValue]) -> Result<(), String> {
         unsafe {
-            let id = self.static_method(class, name, sig)?;
             let call: unsafe extern "C" fn(Env, Obj, *mut c_void, *const JValue) = self.slot(CALL_STATIC_VOID_METHOD_A);
             call(self.0, class, id, args.as_ptr());
             self.check(&name.to_string_lossy())
         }
     }
-    unsafe fn call_static_bool(&self, class: Obj, name: &CStr, sig: &CStr, args: &[JValue]) -> Result<bool, String> {
+    unsafe fn call_static_bool_id(&self, class: Obj, id: *mut c_void, name: &CStr, args: &[JValue]) -> Result<bool, String> {
         unsafe {
-            let id = self.static_method(class, name, sig)?;
             let call: unsafe extern "C" fn(Env, Obj, *mut c_void, *const JValue) -> u8 = self.slot(CALL_STATIC_BOOLEAN_METHOD_A);
             let out = call(self.0, class, id, args.as_ptr());
             self.check(&name.to_string_lossy())?;
             Ok(out != 0)
         }
+    }
+    unsafe fn call_static_object_id(&self, class: Obj, id: *mut c_void, name: &CStr, args: &[JValue]) -> Result<Obj, String> {
+        unsafe {
+            let call: unsafe extern "C" fn(Env, Obj, *mut c_void, *const JValue) -> Obj = self.slot(CALL_STATIC_OBJECT_METHOD_A);
+            let out = call(self.0, class, id, args.as_ptr());
+            self.check(&name.to_string_lossy())?;
+            if out.is_null() { return Err(format!("{} gave nothing", name.to_string_lossy())); }
+            Ok(out)
+        }
+    }
+    /// The Rust String in a returned Java String (modified UTF-8, as `GetStringUTFChars` gives).
+    /// The local ref is dropped here; an empty string is a valid result (callers read "" as none).
+    unsafe fn string_value(&self, obj: Obj) -> Result<String, String> {
+        unsafe {
+            if obj.is_null() { return Ok(String::new()); }
+            let get: unsafe extern "C" fn(Env, Obj, *mut u8) -> *const c_char = self.slot(GET_STRING_UTF_CHARS);
+            let release: unsafe extern "C" fn(Env, Obj, *const c_char) = self.slot(RELEASE_STRING_UTF_CHARS);
+            let p = get(self.0, obj, std::ptr::null_mut());
+            let checked = self.check("GetStringUTFChars");
+            if p.is_null() {
+                self.drop_local(obj);
+                return checked.map(|_| String::new());
+            }
+            let s = CStr::from_ptr(p).to_string_lossy().into_owned();
+            release(self.0, obj, p);
+            self.drop_local(obj);
+            checked?;
+            Ok(s)
+        }
+    }
+    unsafe fn drop_global(&self, obj: Obj) {
+        if obj.is_null() { return; }
+        unsafe { let f: unsafe extern "C" fn(Env, Obj) = self.slot(DELETE_GLOBAL_REF); f(self.0, obj) }
     }
     unsafe fn drop_local(&self, obj: Obj) {
         if obj.is_null() { return; }
@@ -170,7 +520,9 @@ pub(crate) fn set_playing(on: bool) {
     static LAST: AtomicU8 = AtomicU8::new(2);
     if LAST.swap(on as u8, Ordering::AcqRel) == on as u8 { return; }
     std::thread::spawn(move || {
-        let r = with_activity(|j, class| unsafe { j.call_static_void(class, c"setPlaying", c"(Z)V", &[JValue { z: on as u8 }]) });
+        let r = with_activity_env(|j, m| unsafe {
+            j.call_static_void_id(m.class as Obj, m.set_playing as *mut c_void, c"setPlaying", &[JValue { z: on as u8 }])
+        });
         if let Err(e) = r { eprintln!("jasktv: rotation not changed ({e})"); }
     });
 }
@@ -178,46 +530,502 @@ pub(crate) fn set_playing(on: bool) {
 /// Asks a TV for a refresh rate that is a whole multiple of `fps` (0 gives the choice back). True when the display
 /// is switching, so the caller can hold the picture while the TV re-syncs. Blocks briefly; call off the UI thread.
 pub(crate) fn match_frame_rate(fps: f32) -> bool {
-    with_activity(|j, class| unsafe { j.call_static_bool(class, c"matchFrameRate", c"(F)Z", &[JValue { f: fps }]) })
-        .unwrap_or_else(|e| { eprintln!("jasktv: frame rate not matched ({e})"); false })
+    with_activity_env(|j, m| unsafe {
+        j.call_static_bool_id(m.class as Obj, m.match_frame_rate as *mut c_void, c"matchFrameRate", &[JValue { f: fps }])
+    })
+    .unwrap_or_else(|e| { eprintln!("jasktv: frame rate not matched ({e})"); false })
 }
+
+/// Explicitly enters picture in picture through JaskActivity. Asynchronous: JaskActivity posts
+/// the request to Android's main thread with no wait or result. Callable from any thread.
+/// Does nothing on a TV, while not playing, when the activity is gone or already in PiP, or if
+/// the Kotlin entry point is missing from the app build.
+#[allow(dead_code)] // wired into the player action by ui.rs/lib.rs
+pub(crate) fn enter_pip() {
+    let r = with_activity_env(|j, m| unsafe {
+        if m.enter_pip == 0 { return Err("enterPip missing".to_string()); }
+        j.call_static_void_id(m.class as Obj, m.enter_pip as *mut c_void, c"enterPip", &[])
+    });
+    if let Err(e) = r { eprintln!("jasktv: picture in picture not requested ({e})"); }
+}
+
+/// Whether the CAMERA permission is granted, through JaskActivity (the check itself is thread-safe;
+/// it asks the activity rather than RuneView's context so the answer and the request share one owner).
+#[allow(dead_code)] // wired into the scanner page by lib.rs (start_qr_scan/poll)
+pub(crate) fn has_camera_permission() -> bool {
+    with_activity_env(|j, m| unsafe {
+        j.call_static_bool_id(m.class as Obj, m.has_camera_permission as *mut c_void, c"hasCameraPermission", &[])
+    })
+    .unwrap_or_else(|e| { eprintln!("jasktv: camera permission not checked ({e})"); false })
+}
+
+/// Asks for the CAMERA permission through JaskActivity, which posts the system dialog request to the
+/// Android main thread (Activity.requestPermissions is a main-thread API; RuneView's own
+/// requestCameraPermission calls it on the caller's thread). Safe from any thread.
+#[allow(dead_code)] // wired into the scanner page by lib.rs (start_qr_scan/poll)
+pub(crate) fn request_camera_permission() {
+    let r = with_activity_env(|j, m| unsafe {
+        j.call_static_void_id(m.class as Obj, m.request_camera_permission as *mut c_void, c"requestCameraPermission", &[])
+    });
+    if let Err(e) = r { eprintln!("jasktv: camera permission not requested ({e})"); }
+}
+
+/// Plays a TV navigation sound through JaskActivity's SoundPool (res/raw jask_nav / jask_select). The Java
+/// side posts it to the main thread, so this only hands the kind over; SoundPool itself is never touched here.
+pub(crate) fn nav_sound(kind: u8) {
+    let _ = with_activity_env(|j, m| unsafe {
+        j.call_static_void_id(m.class as Obj, m.play_nav_sound as *mut c_void, c"playNavSound", &[JValue { i: kind as c_int }])
+    });
+}
+
+/// The lines of the screen's current mode; 0 until JaskActivity says.
+static DISPLAY_LINES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// How many lines the screen really has, for "Match display": a 4K TV draws the app at 1080p, so the window's size
+/// won't do, and Rune lists no displays on Android.
+pub(crate) fn display_lines() -> Option<u32> {
+    Some(DISPLAY_LINES.load(std::sync::atomic::Ordering::Relaxed)).filter(|n| *n > 0)
+}
+
+/// Called by JaskActivity as it starts, with the shorter side of the display mode in use.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_jasktv_rune_JaskActivityKt_nativeDisplayLines(_env: *mut c_void, _class: *mut c_void, lines: i32) {
+    DISPLAY_LINES.store(lines.max(0) as u32, std::sync::atomic::Ordering::Relaxed);
+}
+
+// The film in memory (film.rs) for ExoPlayer: Provider.kt reads it through these.
+
+/// The films being played, by the number Provider.kt knows them by: normally one.
+struct Played { id: i64, url: String, film: std::sync::Weak<crate::film::Film>, memory: (u32, u32), mobile: bool }
+
+static FILMS: Mutex<Vec<Played>> = Mutex::new(Vec::new());
+
+/// Has ExoPlayer read `url` through `film`, with `memory` MB of it on Wi-Fi and on mobile data.
+pub(crate) fn play_film(url: &str, film: &std::sync::Arc<crate::film::Film>, memory: (u32, u32)) {
+    static NEXT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(1);
+    let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut films = FILMS.lock().unwrap_or_else(|e| e.into_inner());
+    films.push(Played { id, url: url.to_string(), film: std::sync::Arc::downgrade(film), memory, mobile: false });
+}
+
+/// Forgets those no longer played.
+pub(crate) fn drop_films() { FILMS.lock().unwrap_or_else(|e| e.into_inner()).retain(|f| f.film.strong_count() > 0); }
+
+fn film(id: i64) -> Option<std::sync::Arc<crate::film::Film>> {
+    FILMS.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|f| f.id == id).and_then(|f| f.film.upgrade())
+}
+
+/// What `Provider.kt` gets below 0: the end, an address that must be played some other way, a lost connection, and
+/// from -100 down the server's status.
+fn failure(why: crate::remote::Fail) -> i64 {
+    match why {
+        crate::remote::Fail::Unsupported => -2,
+        crate::remote::Fail::Network => -3,
+        crate::remote::Fail::Status(code) => -i64::from(code),
+    }
+}
+
+/// The number of the film at an address, or 0 when it is to be read some other way.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_jasktv_rune_ProviderKt_providerOpen(env: Env, _class: *mut c_void, url: Obj) -> i64 {
+    // SAFETY: Java calls this with its own environment and a live string.
+    let url = unsafe {
+        let j = Jni(env);
+        let chars: unsafe extern "C" fn(Env, Obj, *mut u8) -> *const c_char = j.slot(GET_STRING_UTF_CHARS);
+        let release: unsafe extern "C" fn(Env, Obj, *const c_char) = j.slot(RELEASE_STRING_UTF_CHARS);
+        let p = chars(env, url, std::ptr::null_mut());
+        if p.is_null() { return 0; }
+        let s = CStr::from_ptr(p).to_str().ok().map(str::to_owned);
+        release(env, url, p);
+        s
+    };
+    let films = FILMS.lock().unwrap_or_else(|e| e.into_inner());
+    url.and_then(|url| films.iter().rev().find(|f| f.url == url)).map_or(0, |f| f.id)
+}
+
+/// The film's size; 0 while it isn't known, below 0 a `failure`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_jasktv_rune_ProviderKt_providerHead(_env: Env, _class: *mut c_void, id: i64) -> i64 {
+    let Some(film) = film(id) else { return -3 };
+    match film.head() {
+        Ok(_) => film.size().map_or(0, |size| size as i64),
+        Err(why) => failure(why),
+    }
+}
+
+/// Bytes read into the direct buffer; 0 for none yet, -1 at the end, below that a `failure`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_jasktv_rune_ProviderKt_providerRead(env: Env, _class: *mut c_void, id: i64, at: i64, buffer: Obj, len: i32) -> i32 {
+    let Some(film) = film(id) else { return -3 };
+    // SAFETY: Java holds the buffer for the call, and the slice stays within its capacity.
+    let into = unsafe {
+        let j = Jni(env);
+        let address: unsafe extern "C" fn(Env, Obj) -> *mut u8 = j.slot(GET_DIRECT_BUFFER_ADDRESS);
+        let capacity: unsafe extern "C" fn(Env, Obj) -> i64 = j.slot(GET_DIRECT_BUFFER_CAPACITY);
+        let (p, room) = (address(env, buffer), capacity(env, buffer));
+        if p.is_null() || room <= 0 { return -3; }
+        std::slice::from_raw_parts_mut(p, (len.max(0) as usize).min(room as usize))
+    };
+    static SAID: Mutex<(u32, u32, bool)> = Mutex::new((0, 0, false));
+    let got = match film.read(at.max(0) as u64, into) {
+        Ok(crate::remote::Got::Bytes(n)) => n as i32,
+        Ok(crate::remote::Got::Waiting) => 0,
+        Ok(crate::remote::Got::End) => -1,
+        Err(why) => failure(why) as i32,
+    };
+    let now = film.history();
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if *said != now || got < -1 {
+        eprintln!("jasktv: provider connections={} jumps kept={} from disk={} at={at} got={got}", now.0, now.1, now.2);
+        *said = now;
+    }
+    got
+}
+
+/// Where playback is, up to where ExoPlayer has read, and how long the film is (ms), and whether this is mobile data.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_jasktv_rune_ProviderKt_providerMark(_env: Env, _class: *mut c_void, position: i64, read_to: i64, duration: i64, mobile: u8) {
+    let mut films = FILMS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(played) = films.last_mut() else { return };
+    let Some(film) = played.film.upgrade() else { return };
+    let seconds = |ms: i64| ms.max(0) as f64 / 1000.0;
+    if duration > 0 { film.mark(seconds(position), seconds(read_to), seconds(duration)); }
+    if (mobile != 0) != played.mobile {
+        played.mobile = mobile != 0;
+        let mb = if played.mobile { played.memory.1 } else { played.memory.0 };
+        film.set_limit((u64::from(mb) << 20).saturating_sub(crate::backend::QUEUES));
+        eprintln!("jasktv: film memory {mb} MB, mobile data {}", played.mobile);
+    }
+}
+
+/// Android is short of memory.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_jasktv_rune_ProviderKt_providerTrim(_env: Env, _class: *mut c_void) { crate::film::stop_growing(); }
 
 /// Called by JaskActivity when it stops (home, screen off, picture in picture closed): pauses the player.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_app_jasktv_rune_JaskActivityKt_nativeStopped(_env: *mut c_void, _class: *mut c_void) {
-    crate::mpv::pause_now();
+    crate::exo::pause_now();
 }
 
-/// Runs `f` with JaskActivity's class on this thread, attaching it to the JavaVM for the call when it isn't already.
-fn with_activity<T>(f: impl FnOnce(&Jni, Obj) -> Result<T, String>) -> Result<T, String> {
-    let vm = java_vm() as *mut *const *const c_void;
-    if vm.is_null() { return Err("no JavaVM".into()); }
-    unsafe {
-        let get_env: unsafe extern "C" fn(*mut *const *const c_void, *mut Env, c_int) -> c_int =
-            std::mem::transmute_copy::<*const c_void, _>(&*(*vm).add(VM_GET_ENV));
-        let attach: unsafe extern "C" fn(*mut *const *const c_void, *mut Env, *mut c_void) -> c_int =
-            std::mem::transmute_copy::<*const c_void, _>(&*(*vm).add(VM_ATTACH));
-        let detach: unsafe extern "C" fn(*mut *const *const c_void) -> c_int =
-            std::mem::transmute_copy::<*const c_void, _>(&*(*vm).add(VM_DETACH));
-        let mut env: Env = std::ptr::null_mut();
-        let attached = get_env(vm, &mut env, JNI_VERSION_1_6) == 0 && !env.is_null();
-        if !attached && (attach(vm, &mut env, std::ptr::null_mut()) != 0 || env.is_null()) { return Err("could not attach".into()); }
-        let out = (|| {
-            let j = Jni(env);
-            let app = current_application(&j)?;
-            // An attached native thread sees only the system classes, so the app's own class comes from its loader.
-            let loader = j.call_object(app, c"getClassLoader", c"()Ljava/lang/ClassLoader;", &[])?;
-            let name = j.string(c"app.jasktv.rune.JaskActivity");
-            let class = j.call_object(loader, c"loadClass", c"(Ljava/lang/String;)Ljava/lang/Class;", &[JValue { l: name }]);
-            j.drop_local(name);
-            let class = class?;
-            let r = f(&j, class);
-            for o in [class, loader, app] { j.drop_local(o); }
-            r
-        })();
-        if !attached { detach(vm); }
-        out
+unsafe fn vm_slot<T>(vm: Vm, slot: usize) -> T {
+    // SAFETY: `vm` is a JavaVM* and `slot` is the index of the function whose signature `T` is (jni.h).
+    unsafe { std::mem::transmute_copy::<*const c_void, T>(&*(*vm).add(slot)) }
+}
+
+/// This thread's JNIEnv, kept for the thread's life so a focus tick does not attach/detach again. When
+/// `thread_env` did the attaching, Drop detaches it at thread exit; a thread Java already attached
+/// (the main thread) is left attached, as it was found.
+struct ThreadEnv { env: Env, vm: Vm, attached_here: bool }
+
+impl Drop for ThreadEnv {
+    fn drop(&mut self) {
+        if !self.attached_here { return; }
+        // SAFETY: `self.vm` is the JavaVM this thread attached to; DetachCurrentThread undoes that attach.
+        unsafe {
+            let detach: unsafe extern "C" fn(Vm) -> c_int = vm_slot(self.vm, VM_DETACH);
+            detach(self.vm);
+        }
     }
+}
+
+thread_local! {
+    static THREAD_ENV: RefCell<Option<ThreadEnv>> = const { RefCell::new(None) };
+}
+
+/// This thread's JNIEnv, attaching it on first use.
+fn thread_env() -> Result<Env, String> {
+    let out = THREAD_ENV.try_with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if let Some(t) = slot.as_ref() { return Ok(t.env); }
+        let vm = java_vm() as Vm;
+        if vm.is_null() { return Err("no JavaVM".into()); }
+        // SAFETY: `vm` is the process JavaVM; on success either call writes this thread's valid `Env`.
+        unsafe {
+            let get_env: unsafe extern "C" fn(Vm, *mut Env, c_int) -> c_int = vm_slot(vm, VM_GET_ENV);
+            let mut env: Env = std::ptr::null_mut();
+            let attached_here = if get_env(vm, &mut env, JNI_VERSION_1_6) == 0 && !env.is_null() {
+                false
+            } else {
+                let attach: unsafe extern "C" fn(Vm, *mut Env, *mut c_void) -> c_int = vm_slot(vm, VM_ATTACH);
+                if attach(vm, &mut env, std::ptr::null_mut()) != 0 || env.is_null() { return Err("could not attach".into()); }
+                true
+            };
+            *slot = Some(ThreadEnv { env, vm, attached_here });
+            Ok(env)
+        }
+    });
+    match out {
+        Ok(r) => r,
+        Err(_) => Err("JNIEnv cache unavailable".into()),
+    }
+}
+
+// JaskActivity's class (held as a global ref) and its static method IDs, resolved once per process:
+// global refs and jmethodIDs stay valid for the ART process lifetime and are usable from any attached
+// thread, so a focus tick is one static call instead of a FindClass/class-loader/method-ID lookup chain.
+#[derive(Clone, Copy)]
+struct ActivityMethods { class: usize, play_nav_sound: usize, set_playing: usize, enter_pip: usize,
+    match_frame_rate: usize, has_camera_permission: usize, request_camera_permission: usize }
+
+static ACTIVITY_METHODS: Mutex<Option<ActivityMethods>> = Mutex::new(None);
+
+fn cached_activity() -> Option<ActivityMethods> {
+    let guard = ACTIVITY_METHODS.lock().unwrap_or_else(|e| e.into_inner());
+    *guard
+}
+
+/// The cached `ActivityMethods`, resolving them through the app class loader on first use; a failed
+/// resolution is not cached, so the next call retries.
+unsafe fn activity_methods(j: &Jni) -> Result<ActivityMethods, String> {
+    if let Some(m) = cached_activity() { return Ok(m); }
+    // SAFETY: callers pass a `Jni` wrapping this thread's attached `Env` (from `thread_env`).
+    unsafe {
+        let class = load_activity_class(j)?;
+        let ids: Result<[usize; 5], String> = (|| {
+            Ok([
+                j.static_method(class, c"playNavSound", c"(I)V")? as usize,
+                j.static_method(class, c"setPlaying", c"(Z)V")? as usize,
+                j.static_method(class, c"matchFrameRate", c"(F)Z")? as usize,
+                j.static_method(class, c"hasCameraPermission", c"()Z")? as usize,
+                j.static_method(class, c"requestCameraPermission", c"()V")? as usize,
+            ])
+        })();
+        // Optional on its own: a missing enterPip (old Kotlin side) must not stop the methods above
+        // from resolving. 0 means absent; static_method clears any pending JNI exception on failure.
+        let enter_pip = j.static_method(class, c"enterPip", c"()V").map(|p| p as usize).unwrap_or(0);
+        let ids = match ids {
+            Ok(v) => v,
+            Err(e) => { j.drop_local(class); return Err(e); }
+        };
+        let new_global: unsafe extern "C" fn(Env, Obj) -> Obj = j.slot(NEW_GLOBAL_REF);
+        let global = new_global(j.0, class);
+        let checked = j.check("NewGlobalRef");
+        j.drop_local(class);
+        checked?;
+        if global.is_null() { return Err("NewGlobalRef gave nothing".into()); }
+        let m = ActivityMethods { class: global as usize, play_nav_sound: ids[0], set_playing: ids[1], enter_pip,
+            match_frame_rate: ids[2], has_camera_permission: ids[3], request_camera_permission: ids[4] };
+        let mut guard = ACTIVITY_METHODS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = *guard {
+            // Another thread resolved first; this thread's extra global ref goes away again.
+            drop(guard);
+            j.drop_global(global);
+            return Ok(existing);
+        }
+        *guard = Some(m);
+        Ok(m)
+    }
+}
+
+/// Loads `app.jasktv.rune.JaskActivity` as a local ref through the application's class loader (an attached
+/// native thread sees only the system classes, so its own class comes from that loader).
+unsafe fn load_activity_class(j: &Jni) -> Result<Obj, String> {
+    // SAFETY: `j` wraps an attached `Env`; every local ref made here is dropped before returning.
+    unsafe {
+        let app = current_application(j)?;
+        let loader = match j.call_object(app, c"getClassLoader", c"()Ljava/lang/ClassLoader;", &[]) {
+            Ok(v) => v,
+            Err(e) => { j.drop_local(app); return Err(e); }
+        };
+        let name = j.string(c"app.jasktv.rune.JaskActivity");
+        if name.is_null() {
+            let e = j.check("JaskActivity name").err().unwrap_or_else(|| "JaskActivity name gave nothing".into());
+            j.drop_local(loader);
+            j.drop_local(app);
+            return Err(e);
+        }
+        let class = j.call_object(loader, c"loadClass", c"(Ljava/lang/String;)Ljava/lang/Class;", &[JValue { l: name }]);
+        j.drop_local(name);
+        j.drop_local(loader);
+        j.drop_local(app);
+        class
+    }
+}
+
+/// Runs `f` with this thread's `JNIEnv` and JaskActivity's cached class/method IDs.
+fn with_activity_env<R>(f: impl FnOnce(&Jni, ActivityMethods) -> Result<R, String>) -> Result<R, String> {
+    let env = thread_env()?;
+    let j = Jni(env);
+    // SAFETY: `env` is this thread's attached JNIEnv, kept alive by `THREAD_ENV` for the thread's life.
+    let m = unsafe { activity_methods(&j) }?;
+    f(&j, m)
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// ExoPlayer (src/exo.rs + android/src/ExoHost.kt): JaskActivity's companion statics, resolved
+// lazily into their own cache (separate from ActivityMethods above so a host problem can never
+// break setPlaying/matchFrameRate; resolution failure is not cached and surfaces as an Exo open
+// error, never a fallback engine). Control calls are fire-and-forget posts to the Android main
+// thread inside Kotlin (ExoPlayer is main-thread only); snapshot/tracks reads return @Volatile
+// cached strings the host republishes, so they are safe and cheap from the UI thread. Every
+// mutating call carries the opener's generation: close with a stale generation is ignored in
+// Kotlin, which makes `p.video = Some(backend::open(..))` (new open evaluated before the old
+// backend drops) safe.
+
+#[derive(Clone, Copy)]
+struct ExoMethods { class: usize, exo_open: usize, exo_close: usize, exo_set_playing: usize,
+    exo_seek: usize, exo_set_speed: usize, exo_set_volume: usize, exo_set_fill: usize,
+    exo_select_track: usize, exo_snapshot: usize, exo_tracks: usize }
+
+static EXO_METHODS: Mutex<Option<ExoMethods>> = Mutex::new(None);
+
+/// The cached `ExoMethods`, resolving them through the app class loader on first use; a failed
+/// resolution is not cached, so a missing host is reported as an open failure.
+unsafe fn exo_methods(j: &Jni) -> Result<ExoMethods, String> {
+    if let Some(m) = *EXO_METHODS.lock().unwrap_or_else(|e| e.into_inner()) { return Ok(m); }
+    // SAFETY: callers pass a `Jni` wrapping this thread's attached `Env` (from `thread_env`).
+    unsafe {
+        let class = load_activity_class(j)?;
+        let ids: Result<[usize; 10], String> = (|| {
+            Ok([
+                j.static_method(class, c"exoOpen", c"(ILjava/lang/String;Ljava/lang/String;JZLjava/lang/String;ILjava/lang/String;Z)V")? as usize,
+                j.static_method(class, c"exoClose", c"(I)V")? as usize,
+                j.static_method(class, c"exoSetPlaying", c"(IZ)V")? as usize,
+                j.static_method(class, c"exoSeek", c"(IJ)V")? as usize,
+                j.static_method(class, c"exoSetSpeed", c"(IF)V")? as usize,
+                j.static_method(class, c"exoSetVolume", c"(IF)V")? as usize,
+                j.static_method(class, c"exoSetFill", c"(IZ)V")? as usize,
+                j.static_method(class, c"exoSelectTrack", c"(IIII)V")? as usize,
+                j.static_method(class, c"exoSnapshot", c"()Ljava/lang/String;")? as usize,
+                j.static_method(class, c"exoTracks", c"()Ljava/lang/String;")? as usize,
+            ])
+        })();
+        let ids = match ids {
+            Ok(v) => v,
+            Err(e) => { j.drop_local(class); return Err(e); }
+        };
+        let new_global: unsafe extern "C" fn(Env, Obj) -> Obj = j.slot(NEW_GLOBAL_REF);
+        let global = new_global(j.0, class);
+        let checked = j.check("NewGlobalRef");
+        j.drop_local(class);
+        checked?;
+        if global.is_null() { return Err("NewGlobalRef gave nothing".into()); }
+        let m = ExoMethods { class: global as usize, exo_open: ids[0], exo_close: ids[1], exo_set_playing: ids[2],
+            exo_seek: ids[3], exo_set_speed: ids[4], exo_set_volume: ids[5], exo_set_fill: ids[6],
+            exo_select_track: ids[7], exo_snapshot: ids[8], exo_tracks: ids[9] };
+        let mut guard = EXO_METHODS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = *guard {
+            drop(guard);
+            j.drop_global(global);
+            return Ok(existing);
+        }
+        *guard = Some(m);
+        Ok(m)
+    }
+}
+
+/// Runs `f` with this thread's `JNIEnv` and the cached Exo method IDs (see `with_activity_env`).
+fn with_exo_env<R>(f: impl FnOnce(&Jni, ExoMethods) -> Result<R, String>) -> Result<R, String> {
+    let env = thread_env()?;
+    let j = Jni(env);
+    // SAFETY: `env` is this thread's attached JNIEnv, kept alive by `THREAD_ENV` for the thread's life.
+    let m = unsafe { exo_methods(&j) }?;
+    f(&j, m)
+}
+
+/// Opens `url` in the Exo host under generation `generation` (see the section note). `audio_lang` is a
+/// BCP-47-ish language ("en") or "" for the file default; `subs_mode` is the Settings subtitles
+/// choice (0 off, 1 English, 2 English when the audio is not English); `headers` is `k=v` lines
+/// ("" for none — no caller sets custom headers today); `fill` is the
+/// Settings fill preference (true = crop-to-fill ZOOM, false = FIT letterbox).
+pub(crate) fn exo_open(generation: i32, url: &str, user_agent: &str, start_ms: i64, is_live: bool,
+    audio_lang: &str, subs_mode: i32, headers: &str, fill: bool) -> Result<(), String> {
+    with_exo_env(|j, m| unsafe {
+        let (u, ua, al, hd) = (CString::new(url).map_err(|_| "bad url")?, CString::new(user_agent).map_err(|_| "bad ua")?,
+            CString::new(audio_lang).map_err(|_| "bad lang")?, CString::new(headers).map_err(|_| "bad headers")?);
+        let (su, sua, sal, shd) = (j.string(&u), j.string(&ua), j.string(&al), j.string(&hd));
+        let r = j.call_static_void_id(m.class as Obj, m.exo_open as *mut c_void, c"exoOpen", &[
+            JValue { i: generation }, JValue { l: su }, JValue { l: sua }, JValue { j: start_ms },
+            JValue { z: is_live as u8 }, JValue { l: sal }, JValue { i: subs_mode }, JValue { l: shd },
+            JValue { z: fill as u8 }]);
+        for o in [su, sua, sal, shd] { j.drop_local(o); }
+        r
+    })
+}
+
+/// Closes the Exo host's current item, but only when `generation` is still the current generation
+/// (a newer open has already replaced it otherwise, and this close is stale).
+pub(crate) fn exo_close(generation: i32) {
+    let r = with_exo_env(|j, m| unsafe {
+        j.call_static_void_id(m.class as Obj, m.exo_close as *mut c_void, c"exoClose", &[JValue { i: generation }])
+    });
+    if let Err(e) = r { eprintln!("jasktv: exo close not delivered ({e})"); }
+}
+
+/// All mutating commands carry the caller's generation first: the Kotlin host ignores any whose
+/// generation is not the currently open one, so a stale opener (recovery/reopen overlap) can
+/// never play/seek/reconfigure the item a newer opener replaced.
+pub(crate) fn exo_set_playing(generation: i32, on: bool) {
+    let r = with_exo_env(|j, m| unsafe {
+        j.call_static_void_id(m.class as Obj, m.exo_set_playing as *mut c_void, c"exoSetPlaying",
+            &[JValue { i: generation }, JValue { z: on as u8 }])
+    });
+    if let Err(e) = r { eprintln!("jasktv: exo play/pause not delivered ({e})"); }
+}
+
+pub(crate) fn exo_seek_ms(generation: i32, ms: i64) {
+    let r = with_exo_env(|j, m| unsafe {
+        j.call_static_void_id(m.class as Obj, m.exo_seek as *mut c_void, c"exoSeek",
+            &[JValue { i: generation }, JValue { j: ms }])
+    });
+    if let Err(e) = r { eprintln!("jasktv: exo seek not delivered ({e})"); }
+}
+
+pub(crate) fn exo_set_speed(generation: i32, speed: f32) {
+    let r = with_exo_env(|j, m| unsafe {
+        j.call_static_void_id(m.class as Obj, m.exo_set_speed as *mut c_void, c"exoSetSpeed",
+            &[JValue { i: generation }, JValue { f: speed }])
+    });
+    if let Err(e) = r { eprintln!("jasktv: exo speed not delivered ({e})"); }
+}
+
+pub(crate) fn exo_set_volume(generation: i32, volume: f32) {
+    let r = with_exo_env(|j, m| unsafe {
+        j.call_static_void_id(m.class as Obj, m.exo_set_volume as *mut c_void, c"exoSetVolume",
+            &[JValue { i: generation }, JValue { f: volume }])
+    });
+    if let Err(e) = r { eprintln!("jasktv: exo volume not delivered ({e})"); }
+}
+
+/// The Settings fill preference: true crops to fill (ZOOM), false letterboxes (FIT).
+pub(crate) fn exo_set_fill(generation: i32, fill: bool) {
+    let r = with_exo_env(|j, m| unsafe {
+        j.call_static_void_id(m.class as Obj, m.exo_set_fill as *mut c_void, c"exoSetFill",
+            &[JValue { i: generation }, JValue { z: fill as u8 }])
+    });
+    if let Err(e) = r { eprintln!("jasktv: exo fill not delivered ({e})"); }
+}
+
+/// Selects a track: `kind` 1 audio / 2 text (the Rust track rows' kinds), `group`/`index` the
+/// Media3 group and in-group indices; `group < 0` disables that kind (subtitles off).
+pub(crate) fn exo_select_track(generation: i32, kind: i32, group: i32, index: i32) {
+    let r = with_exo_env(|j, m| unsafe {
+        j.call_static_void_id(m.class as Obj, m.exo_select_track as *mut c_void, c"exoSelectTrack",
+            &[JValue { i: generation }, JValue { i: kind }, JValue { i: group }, JValue { i: index }])
+    });
+    if let Err(e) = r { eprintln!("jasktv: exo track select not delivered ({e})"); }
+}
+
+/// The host's cached snapshot line ("" when unavailable). Format (pipe-separated, see
+/// src/exo.rs `Snapshot::parse`): generation|posMs|durMs|bufMs|state|isPlaying|playWhenReady|firstFrame|
+/// videoW|videoH|hdr|rendered|dropped|fpsMilli|declaredFpsMilli|speedMilli|bytesLoaded|vBitrate|aBitrate|
+/// errorCode|errorText|videoCodec|audioCodec
+pub(crate) fn exo_snapshot() -> String {
+    with_exo_env(|j, m| unsafe {
+        let o = j.call_static_object_id(m.class as Obj, m.exo_snapshot as *mut c_void, c"exoSnapshot", &[])?;
+        j.string_value(o)
+    }).unwrap_or_default()
+}
+
+/// The host's cached track list ("" for none): one line per track,
+/// `kind|group|index|selected|supported|lang|label|selectionFlags` (label has `|`/`\n`
+/// sanitised by Kotlin; selectionFlags is Media3 `Format.selectionFlags`, field 8).
+pub(crate) fn exo_tracks() -> String {
+    with_exo_env(|j, m| unsafe {
+        let o = j.call_static_object_id(m.class as Obj, m.exo_tracks as *mut c_void, c"exoTracks", &[])?;
+        j.string_value(o)
+    }).unwrap_or_default()
 }
 
 /// `ActivityThread.currentApplication()`.
@@ -260,4 +1068,31 @@ pub fn wall_time(seconds: f64) -> String {
     let minutes = local_minutes(seconds.max(0.0) as i64);
     let hour = minutes / 60;
     format!("{}:{:02} {}", (hour + 11) % 12 + 1, minutes % 60, if hour < 12 { "AM" } else { "PM" })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{allow01, allow_count};
+
+    #[test]
+    fn allow01_accepts_only_explicit_0_or_1() {
+        assert_eq!(allow01("0"), Some("0"));
+        assert_eq!(allow01("1"), Some("1"));
+        assert_eq!(allow01(" 1 "), Some("1"));
+        assert_eq!(allow01("true"), None);
+        assert_eq!(allow01("2"), None);
+        assert_eq!(allow01(""), None);
+        assert_eq!(allow01("1;evil"), None);
+    }
+
+    #[test]
+    fn allow_count_range_checks_and_canonicalizes() {
+        assert_eq!(allow_count("0", 1024).as_deref(), Some("0"));
+        assert_eq!(allow_count(" 12 ", 1024).as_deref(), Some("12"));
+        assert_eq!(allow_count("1024", 1024).as_deref(), Some("1024"));
+        assert_eq!(allow_count("1025", 1024), None);
+        assert_eq!(allow_count("-1", 1024), None);
+        assert_eq!(allow_count("1.5", 1024), None);
+        assert_eq!(allow_count("99999999999999999999", 1024), None); // overflow: ignored
+    }
 }

@@ -12,7 +12,7 @@ use jasktv_engine::records::{self, StampClock};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// How often one position goes to the account while it keeps changing (a title playing). Each account write is
@@ -46,6 +46,96 @@ struct Saved {
     pair_epoch: u64,
 }
 
+/// A saved sign-in counts only when every piece publish/sync needs is present and usable: a token
+/// alone (or an email with no valid account key) is stale partial state, not signed in.
+fn account_complete(s: &Saved) -> bool {
+    s.token.is_some()
+        && s.device_id.is_some()
+        && s.email.is_some()
+        && s.account_key
+            .as_deref()
+            .and_then(crypto::key_from_text)
+            .is_some()
+}
+
+/// Some account fields saved but not a complete sign-in (see [account_complete]): clearing these
+/// locally and pairing again repairs state a crash or old build left half-written.
+fn account_partial(s: &Saved) -> bool {
+    !account_complete(s)
+        && (s.token.is_some()
+            || s.device_id.is_some()
+            || s.email.is_some()
+            || s.account_key.is_some()
+            || s.record_rev != 0)
+}
+
+/// The run loop's sign-in gate for a saved state: (complete, partial) — see [account_complete] and
+/// [account_partial]. Complete publishes/syncs; partial is cleared and re-paired at once; neither
+/// (nothing saved) pairs straight away.
+fn account_gate(s: &Saved) -> (bool, bool) {
+    (account_complete(s), account_partial(s))
+}
+
+/// Whether a sign-in transition lands on the same account [previous] held (previously
+/// complete, same device and email): then the incremental catch-up point stays.
+/// Anything else — a different account, or no complete sign-in before — re-reads
+/// the account from zero, because the saved sequence/stamps belong to the previous
+/// sign-in and would skip this account's records forever.
+fn same_account_sign_in(previous: &Saved, device_id: Option<&str>, email: Option<&str>) -> bool {
+    account_complete(previous)
+        && previous.device_id.as_deref() == device_id
+        && previous.email.as_deref() == email
+}
+
+/// Whether a startup deferral that began at sign-in epoch [epoch] is over at
+/// `epoch_now`: its span elapsed, or a sign-in transition landed since (see
+/// [Link::sign_in_epoch]). Pure, so the deferral rule is unit-testable.
+pub(crate) fn deferral_over(epoch: u64, epoch_now: u64, elapsed: Duration, span: Duration) -> bool {
+    epoch_now != epoch || elapsed >= span
+}
+
+/// The heavyweight embedded-Android background passes whose startup deferrals
+/// used to all expire together ten minutes in — playlist refresh, matching,
+/// guide building and event-slot renames bursting at once on the CPU the UI
+/// is using. Their embedded spans are staggered instead (provider first: its
+/// lists feed the catalogue and the matcher). Staggering applies to these
+/// startup spans only: a sign-in ending a deferral early still starts the
+/// pass at once (see [deferral_over]), so sign-in freshness keeps its prior
+/// semantics exactly — the remaining overlap is that at a sign-in transition
+/// the passes still bunch together, as before.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DeferredJob {
+    ProviderLists,
+    Matcher,
+    Slots,
+    Guides,
+}
+
+/// The embedded-Android startup deferral for [job]. Non-embedded cores keep
+/// their own (much shorter) spans at the call sites; nothing here applies
+/// off embedded Android.
+pub(crate) fn embedded_deferral(job: DeferredJob) -> Duration {
+    Duration::from_secs(match job {
+        DeferredJob::ProviderLists => 600,
+        DeferredJob::Matcher => 720,
+        DeferredJob::Slots => 780,
+        DeferredJob::Guides => 900,
+    })
+}
+
+/// The status a fresh [Link::load] starts from for a saved state: standalone with no account
+/// configured, signed in only on a complete saved sign-in, otherwise waiting for the run loop
+/// to mint a sign-in code.
+fn load_status(has_client: bool, s: &Saved) -> Status {
+    match (has_client, &s.email) {
+        (false, _) => Status::Standalone,
+        (true, Some(email)) if account_complete(s) => Status::SignedIn {
+            email: email.clone(),
+        },
+        _ => Status::Waiting("Starting sign-in…".into()),
+    }
+}
+
 /// One locally paired client (accountless first-connect; see Link::pair_exchange).
 #[derive(Serialize, Deserialize, Default, Clone)]
 struct PairedClient {
@@ -59,26 +149,48 @@ struct PairedClient {
 /// A live pairing code: only its hash, its expiry, and how many wrong tries it has survived.
 struct PairingCode {
     hash: String,
+    /// The code itself, in memory only, so the server's own panel can show what a device is asking to redeem.
+    code: String,
     expires_at: i64,
     attempts: u32,
 }
 
 /// One-way hash for pairing codes and client tokens (only hashes are ever stored).
 fn hash_text(text: &str) -> String {
-    crypto::pbkdf2(text, b"jasktv-pair-hash", 1000).iter().map(|b| format!("{b:02x}")).collect()
+    crypto::pbkdf2(text, b"jasktv-pair-hash", 1000)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 /// The LAN mesh key for a pairing epoch, derived from the server's access secret: every device
 /// paired to that server receives this same key at pairing, so paired devices mesh with the
 /// server and each other without an account. Revoking a client bumps the epoch, rotating it.
 fn mesh_key_for(secret: &str, epoch: u64) -> AccountKey {
-    crypto::pbkdf2(secret, format!("jasktv-lan-mesh-v1:{epoch}").as_bytes(), 1000)
+    crypto::pbkdf2(
+        secret,
+        format!("jasktv-lan-mesh-v1:{epoch}").as_bytes(),
+        1000,
+    )
+}
+
+/// A code as typed or scanned, in the form the account server routes on (8 upper-case characters):
+/// separators and letter case from typing never reach the server (its pair routes match `[0-9A-Z]{8}`).
+fn normalize_pair_code(code: &str) -> String {
+    code.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .flat_map(|c| c.to_uppercase())
+        .collect()
 }
 
 /// An 8-character pairing code without look-alikes (no 0/O, 1/I/L): short to read aloud or type.
 fn pair_code() -> String {
     const ALPHABET: &[u8] = b"23456789ABCDEFGHJKMNPQRSTUVWXYZ";
-    crypto::random_secret(16).bytes().take(8).map(|b| ALPHABET[(b % 31) as usize] as char).collect()
+    crypto::random_secret(16)
+        .bytes()
+        .take(8)
+        .map(|b| ALPHABET[(b % 31) as usize] as char)
+        .collect()
 }
 
 /// What core holds of the account's synced data (read-only copies of the app's collections).
@@ -111,9 +223,30 @@ pub struct Synced {
 pub enum Status {
     /// No account server configured: core works by its address and secret alone.
     Standalone,
-    Pairing { code: String, link: String, fingerprint: String },
+    Pairing {
+        code: String,
+        link: String,
+        fingerprint: String,
+    },
     Waiting(String),
-    SignedIn { email: String },
+    SignedIn {
+        email: String,
+    },
+}
+
+impl Status {
+    /// A safe, human-readable line for `/health`'s `account_message` when there is no sign-in
+    /// code to show yet: the waiting reason, or why sign-in can't happen (standalone). By
+    /// construction it never carries a token, key or secret (the waiting strings are literals,
+    /// plus the account server's own refusal text when a code can't start). None while pairing
+    /// (the code itself is the message) and while signed in.
+    pub fn message(&self) -> Option<String> {
+        match self {
+            Status::Waiting(m) => Some(m.clone()),
+            Status::Standalone => Some("No account server is configured on this core, so it can't sign in. Local content still works.".into()),
+            Status::Pairing { .. } | Status::SignedIn { .. } => None,
+        }
+    }
 }
 
 /// One account record, with all routes to the same server. Never serialise its credentials.
@@ -145,66 +278,195 @@ pub struct Link {
     positions_sent: Mutex<std::collections::HashMap<String, Instant>>,
     /// The live pairing code, if one is showing (in memory only: a restart forgets it, by design).
     pairing: Mutex<Option<PairingCode>>,
+    account_pair: Mutex<Option<(String, String, i64)>>,
     /// Sends positions held back by [POSITION_EVERY] once they're due (started on the first one held back).
     position_flusher: std::sync::Once,
+    /// Wakes [Link::run]'s wait promptly on logout/login (see [Link::wait_run]) instead of after 300 s.
+    run_wake: Mutex<()>,
+    run_wake_cv: Condvar,
+    run_epoch: std::sync::atomic::AtomicU64,
+    /// Bumped on every transition into a signed-in account (login, pair approval):
+    /// background passes that deferred at startup (provider, matcher, shared and
+    /// guides on embedded Android) end their deferral at once instead of waiting
+    /// it out, so a fresh sign-in catches up immediately. A core launched already
+    /// signed in never bumps it, keeping the startup deferrals for a plain relaunch.
+    sign_in_epoch: std::sync::atomic::AtomicU64,
 }
 
 impl Link {
-    pub fn set_in_app(&self) { self.in_app.store(true, std::sync::atomic::Ordering::SeqCst); }
-    pub fn in_app(&self) -> bool { self.in_app.load(std::sync::atomic::Ordering::SeqCst) }
+    pub fn set_in_app(&self) {
+        self.in_app.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    pub fn in_app(&self) -> bool {
+        self.in_app.load(std::sync::atomic::Ordering::SeqCst)
+    }
     pub fn name(&self) -> String {
-        if self.in_app() { device_name().replacen("jaskTV server", "jaskTV", 1) } else { device_name() }
+        if self.in_app() {
+            device_name().replacen("jaskTV server", "jaskTV", 1)
+        } else {
+            device_name()
+        }
     }
 
-    fn device_kind(&self) -> &'static str { if self.in_app() { "desktop" } else { "core" } }
+    fn device_kind(&self) -> &'static str {
+        if self.in_app() {
+            "desktop"
+        } else {
+            "core"
+        }
+    }
 
-    pub fn load(path: PathBuf, account_server: &str, port: u16, role: &str, advertise: Vec<String>) -> Arc<Link> {
-        let mut saved: Saved = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    pub fn load(
+        path: PathBuf,
+        account_server: &str,
+        port: u16,
+        role: &str,
+        advertise: Vec<String>,
+    ) -> Arc<Link> {
+        let mut saved: Saved = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default();
         let fresh = saved.access_secret.is_empty();
-        if fresh { saved.access_secret = crypto::random_secret(24); }
+        if fresh {
+            saved.access_secret = crypto::random_secret(24);
+        }
         let client = (!account_server.is_empty()).then(|| AccountClient::new(account_server));
         // A different server than the one core signed in to: start over there.
         if let (Some(c), Some(s)) = (&client, &saved.server) {
-            if c.base() != s { saved = Saved { access_secret: saved.access_secret, ..Default::default() }; }
+            if c.base() != s {
+                saved = Saved {
+                    access_secret: saved.access_secret,
+                    ..Default::default()
+                };
+            }
         }
-        let status = match (&client, &saved.email) {
-            (None, _) => Status::Standalone,
-            (Some(_), Some(email)) if saved.token.is_some() => Status::SignedIn { email: email.clone() },
-            _ => Status::Waiting("Starting sign-in…".into()),
-        };
+        let status = load_status(client.is_some(), &saved);
         let fresh = fresh || saved.tag.is_empty();
-        if saved.tag.is_empty() { saved.tag = crypto::random_secret(6); } // 6 bytes → 8 base64url characters
+        if saved.tag.is_empty() {
+            saved.tag = crypto::random_secret(6);
+        } // 6 bytes → 8 base64url characters
         let clock = StampClock::new(&saved.tag);
-        let link = Arc::new(Link { path, saved: Mutex::new(saved), status: Mutex::new(status), client, port,
-            synced: Mutex::new(Synced::default()), cache_write: Mutex::new(()), clock: Mutex::new(Some(clock)), role: role.to_string(), advertise, public_url: Mutex::new(String::new()), in_app: Default::default(),
-            positions_sent: Mutex::new(Default::default()), position_flusher: std::sync::Once::new(), pairing: Mutex::new(None) });
-        if fresh { link.save(); }
-        link.load_synced();
+        let link = Arc::new(Link {
+            path,
+            saved: Mutex::new(saved),
+            status: Mutex::new(status.clone()),
+            client,
+            port,
+            synced: Mutex::new(Synced::default()),
+            cache_write: Mutex::new(()),
+            clock: Mutex::new(Some(clock)),
+            role: role.to_string(),
+            advertise,
+            public_url: Mutex::new(String::new()),
+            in_app: Default::default(),
+            positions_sent: Mutex::new(Default::default()),
+            position_flusher: std::sync::Once::new(),
+            pairing: Mutex::new(None),
+            account_pair: Mutex::new(None),
+            run_wake: Mutex::new(()),
+            run_wake_cv: Condvar::new(),
+            run_epoch: std::sync::atomic::AtomicU64::new(0),
+            sign_in_epoch: std::sync::atomic::AtomicU64::new(0),
+        });
+        if fresh {
+            link.save();
+        }
+        link.load_synced(matches!(status, Status::SignedIn { .. }));
         link
     }
 
     /// The account's playlists, settings and account-wide records as last read, kept beside the state file (with
     /// the same owner-only access: playlists hold credentials), so a start has them at once instead of after the
     /// account catches up.
-    fn synced_path(&self) -> PathBuf { self.path.with_file_name("synced.json") }
+    fn synced_path(&self) -> PathBuf {
+        self.path.with_file_name("synced.json")
+    }
 
-    fn load_synced(&self) {
-        let Ok(text) = std::fs::read_to_string(self.synced_path()) else { return };
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { return };
+    fn load_synced(&self, signed_in: bool) {
+        let Ok(text) = std::fs::read_to_string(self.synced_path()) else {
+            return;
+        };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+            return;
+        };
         let mut s = self.synced.lock().unwrap();
-        let map = |k: &str| v[k].as_object().map(|o| o.iter().map(|(a, b)| (a.clone(), b.clone())).collect()).unwrap_or_default();
-        s.playlists = map("pl");
-        s.settings = map("st");
-        s.positions = map("wp");
-        s.pending_positions = map("pendingWp");
-        for r in v["shared"].as_array().into_iter().flatten() {
-            if let (Some(c), Some(k)) = (r[0].as_str(), r[1].as_str()) { s.shared.insert((c.to_string(), k.to_string()), r[2].clone()); }
+        // The catch-up sequence, so a restart pulls only what changed while core was off
+        // instead of re-reading and re-decrypting every account record from zero. Trusted
+        // only for the sign-in this state file still holds: a wiped or signed-out load
+        // keeps 0 (a full pull), so another account's sequence can never skip its records.
+        if signed_in {
+            s.seq = v["seq"].as_i64().unwrap_or(0);
         }
+        let map = |k: &str| {
+            v[k].as_object()
+                .map(|o| {
+                    o.iter()
+                        .map(|(a, b)| (a.clone(), b.clone()))
+                        .collect::<std::collections::BTreeMap<_, _>>()
+                })
+                .unwrap_or_default()
+        };
+        // Pending is parsed first: while signed out it is what marks an account-shaped record as a
+        // local change (written signed out), so the stale account copies in an old synced.json are
+        // not restored as if they were this device's. Account-synced records that are not queued
+        // in pending never load while signed out, for any collection.
         for r in v["pending"].as_array().into_iter().flatten() {
             if let (Some(c), Some(k)) = (r[0].as_str(), r[1].as_str()) {
-                let val = if r[2].is_null() { None } else { Some(r[2].clone()) };
+                let val = if r[2].is_null() {
+                    None
+                } else {
+                    Some(r[2].clone())
+                };
                 s.pending.insert((c.to_string(), k.to_string()), val);
             }
+        }
+        let live_pending: std::collections::HashSet<(String, String)> = s
+            .pending
+            .iter()
+            .filter(|(_, v)| v.is_some())
+            .map(|(k, _)| k.clone())
+            .collect();
+        let pending_live =
+            |coll: &str, key: &str| live_pending.contains(&(coll.to_string(), key.to_string()));
+        s.playlists = map("pl")
+            .into_iter()
+            .filter(|(k, _)| signed_in || pending_live("pl", k))
+            .collect();
+        s.settings = map("st")
+            .into_iter()
+            .filter(|(k, _)| signed_in || pending_live("st", k))
+            .collect();
+        s.pending_positions = map("pendingWp");
+        let positions = map("wp");
+        let local_positions: std::collections::HashSet<String> = s
+            .pending
+            .iter()
+            .filter(|((c, _), v)| c.as_str() == "wp" && v.is_some())
+            .map(|((_, k), _)| k.clone())
+            .chain(s.pending_positions.keys().cloned())
+            .collect();
+        s.positions = positions
+            .into_iter()
+            .filter(|(k, _)| signed_in || local_positions.contains(k))
+            .collect();
+        for r in v["shared"].as_array().into_iter().flatten() {
+            let (Some(c), Some(k)) = (r[0].as_str(), r[1].as_str()) else {
+                continue;
+            };
+            if !signed_in {
+                // Only local watch state whose signed-out write is queued in pending survives.
+                // Account-shared server records (and every other account-only collection) must not
+                // leak into a signed-out core from a stale synced.json.
+                if !matches!(c, "fv" | "cw" | "cm" | "tv") {
+                    continue;
+                }
+                if !pending_live(c, k) {
+                    continue;
+                }
+            }
+            s.shared
+                .insert((c.to_string(), k.to_string()), r[2].clone());
         }
     }
 
@@ -212,17 +474,24 @@ impl Link {
         let _write = self.cache_write.lock().unwrap();
         let v = {
             let s = self.synced.lock().unwrap();
-            json!({ "pl": s.playlists, "st": s.settings, "wp": s.positions, "pendingWp": s.pending_positions,
+            json!({ "seq": s.seq, "pl": s.playlists, "st": s.settings, "wp": s.positions, "pendingWp": s.pending_positions,
                 "pending": s.pending.iter().map(|((c, k), v)| json!([c, k, v])).collect::<Vec<_>>(),
                 "shared": s.shared.iter().map(|((c, k), v)| json!([c, k, v])).collect::<Vec<_>>() })
         };
         let text = v.to_string();
-        if std::fs::read_to_string(self.synced_path()).is_ok_and(|old| old == text) { return; }
+        if std::fs::read_to_string(self.synced_path()).is_ok_and(|old| old == text) {
+            return;
+        }
         let tmp = self.synced_path().with_extension("tmp");
-        if std::fs::write(&tmp, text).is_ok() { restrict(&tmp); let _ = std::fs::rename(&tmp, self.synced_path()); }
+        if std::fs::write(&tmp, text).is_ok() {
+            restrict(&tmp);
+            let _ = std::fs::rename(&tmp, self.synced_path());
+        }
     }
 
-    pub fn access_secret(&self) -> String { self.saved.lock().unwrap().access_secret.clone() }
+    pub fn access_secret(&self) -> String {
+        self.saved.lock().unwrap().access_secret.clone()
+    }
 
     /// A new access secret: every device picks it up from core's record; old links stop working.
     pub fn new_secret(&self) {
@@ -231,12 +500,87 @@ impl Link {
     }
 
     /// The account's playlists and settings as core last read them.
-    pub fn synced<R>(&self, f: impl FnOnce(&Synced) -> R) -> R { f(&self.synced.lock().unwrap()) }
-    pub fn status(&self) -> Status { self.status.lock().unwrap().clone() }
-    fn set_status(&self, s: Status) { *self.status.lock().unwrap() = s; }
+    pub fn synced<R>(&self, f: impl FnOnce(&Synced) -> R) -> R {
+        f(&self.synced.lock().unwrap())
+    }
+    pub fn status(&self) -> Status {
+        self.status.lock().unwrap().clone()
+    }
+    fn set_status(&self, s: Status) {
+        *self.status.lock().unwrap() = s;
+    }
+
+    /// Wakes [Link::run] out of [Link::wait_run] now (login/logout changed the sign-in state).
+    /// The epoch is bumped before taking the lock and the notify happens under it, so a wake
+    /// racing the waiter's epoch check is either seen by that check or delivered to the wait.
+    fn wake_run(&self) {
+        self.run_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let _guard = self.run_wake.lock().unwrap();
+        self.run_wake_cv.notify_all();
+    }
+
+    /// Whether a [Link::wake_run] landed since `epoch` was read (a sign-in state change:
+    /// login or logout). The pairing poll checks this to abandon its code at once instead of
+    /// polling it to expiry after a logout.
+    fn woke_since(&self, epoch: u64) -> bool {
+        self.run_epoch.load(std::sync::atomic::Ordering::SeqCst) != epoch
+    }
+
+    /// Waits up to `timeout` for a [Link::wake_run] after `epoch` (captured before the work
+    /// that precedes the wait, so a wake landing during that work is not lost by reading the
+    /// epoch only here). The epoch is rechecked under the lock, closing the window between
+    /// that check and the wait itself: a wake in between changes it, so this returns at once.
+    fn wait_run_since(&self, epoch: u64, timeout: Duration) {
+        let guard = self.run_wake.lock().unwrap();
+        if self.woke_since(epoch) {
+            return;
+        }
+        let _ = self.run_wake_cv.wait_timeout(guard, timeout).unwrap();
+    }
+
+    /// Waits up to `timeout` for a [Link::wake_run] from now.
+    fn wait_run(&self, timeout: Duration) {
+        self.wait_run_since(
+            self.run_epoch.load(std::sync::atomic::Ordering::SeqCst),
+            timeout,
+        );
+    }
+
+    /// The current sign-in epoch (see the `sign_in_epoch` field): background
+    /// deferrals snapshot it at start and end early when it moves.
+    pub fn sign_in_epoch(&self) -> u64 {
+        self.sign_in_epoch.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// A transition into a signed-in account just landed (email login or phone
+    /// pair approval): bump the sign-in epoch so deferred background passes
+    /// start now, reset the catch-up point unless this is the same account
+    /// signing in again (see [same_account_sign_in]), and wake the run loop.
+    /// [previous] is the saved state from before the new sign-in was stored;
+    /// the caller stores the new sign-in (and saves) first, then calls this.
+    fn begin_sign_in_catchup(&self, previous: &Saved) {
+        self.sign_in_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let (device_id, email) = {
+            let s = self.saved.lock().unwrap();
+            (s.device_id.clone(), s.email.clone())
+        };
+        if !same_account_sign_in(previous, device_id.as_deref(), email.as_deref()) {
+            // A fresh account (or no complete sign-in before): the saved sequence,
+            // stamps and account copies belong to whatever came before and would
+            // skip this account's records. Drop them — pending local writes stay,
+            // re-applied as local records by the demotion — so the next catch-up
+            // reads the account from zero.
+            self.demote_to_local();
+        }
+        eprintln!("jasktv-core: signed in — catching up with the account now");
+        self.wake_run();
+    }
 
     fn save(&self) {
-        let text = serde_json::to_string_pretty(&*self.saved.lock().unwrap()).expect("state serialises");
+        let text =
+            serde_json::to_string_pretty(&*self.saved.lock().unwrap()).expect("state serialises");
         let tmp = self.path.with_extension("tmp");
         if std::fs::write(&tmp, text).is_ok() {
             restrict(&tmp);
@@ -246,20 +590,44 @@ impl Link {
         }
     }
 
+    /// Forgets the saved sign-in locally (fresh access secret, stamp tag kept) and drops the
+    /// account-synced copies, keeping only records already queued in `pending`: the reset logout
+    /// and the run loop's repairs share this. (The account's own copies are untouched remotely.)
+    fn clear_saved_account(&self) {
+        {
+            let mut s = self.saved.lock().unwrap();
+            *s = Saved {
+                access_secret: crypto::random_secret(24),
+                tag: s.tag.clone(),
+                ..Default::default()
+            };
+        }
+        self.save();
+        self.demote_to_local();
+    }
+
     /// Signs in with email and password (no phone needed): core gets its own session as a "core" device and the
     /// account key from the vault's password copy. The password itself is never stored.
     pub fn login(&self, email: &str, password: &str) -> Result<String, String> {
-        let client = self.client.as_ref().ok_or("account_server isn't set in core's config")?;
+        let client = self
+            .client
+            .as_ref()
+            .ok_or("account_server isn't set in core's config")?;
         let keys = crypto::password_keys(email, password);
-        let signed = client.login(email, &keys.login_key, &self.name(), self.device_kind()).map_err(|e| e.to_string())?;
+        let signed = client
+            .login(email, &keys.login_key, &self.name(), self.device_kind())
+            .map_err(|e| e.to_string())?;
         let me = client.me(&signed.token).map_err(|e| e.to_string())?;
-        let unlocked = me["vault"].as_str().and_then(crypto::vault_password_part)
+        let unlocked = me["vault"]
+            .as_str()
+            .and_then(crypto::vault_password_part)
             .and_then(|part| crypto::unwrap_with_key(part, &keys.wrap_key));
         let Some(account_key) = unlocked else {
             let _ = client.sign_out(&signed.token);
             return Err("signed in, but the password doesn't unlock the account's synced data (the vault has no password copy); \
                 sign core in from your phone instead".into());
         };
+        let previous = self.saved.lock().unwrap().clone();
         {
             let mut s = self.saved.lock().unwrap();
             s.server = Some(client.base().to_string());
@@ -270,48 +638,200 @@ impl Link {
             s.record_rev = 0;
         }
         self.save();
-        self.set_status(Status::SignedIn { email: signed.user.email.clone() });
-        self.publish(client).map_err(|e| format!("signed in, but couldn't write core's record: {e}"))?;
+        self.begin_sign_in_catchup(&previous);
+        self.set_status(Status::SignedIn {
+            email: signed.user.email.clone(),
+        });
+        self.publish(client)
+            .map_err(|e| format!("signed in, but couldn't write core's record: {e}"))?;
         // What was entered and watched while signed out seeds the account now (publish caught up first).
         self.flush_pending();
+        self.wake_run();
         Ok(signed.user.email)
     }
 
     /// Removes core's record and ends its session (it leaves the device list), and forgets the account key.
+    /// Local clearing always happens and is what decides the result: a failed remote sign-out is logged,
+    /// never left blocking, and logging out when not signed in just clears any stale fields.
     pub fn logout(&self) -> Result<(), String> {
-        let (token, id, rev) = {
+        let (token, id, rev, account_key) = {
             let s = self.saved.lock().unwrap();
-            (s.token.clone().ok_or("core isn't signed in")?, s.device_id.clone(), s.record_rev)
+            (
+                s.token.clone(),
+                s.device_id.clone(),
+                s.record_rev,
+                s.account_key.as_deref().and_then(crypto::key_from_text),
+            )
         };
-        let client = self.client.as_ref().ok_or("account_server isn't set in core's config")?;
-        if let Some(id) = id {
-            let key = self.saved.lock().unwrap().account_key.as_deref().and_then(crypto::key_from_text);
-            if let (Some(key), Some(clock)) = (key, self.clock.lock().unwrap().as_ref()) {
-                let _ = client.records_pull(&token, i64::MAX - 1, 1).map(|p| clock.observe_server(p.now));
-                if let Err(e) = client.records_put(&token, &[records::seal(&key, "core", &id, &clock.next(), None)]) {
-                    eprintln!("jasktv-core: couldn't remove its record: {e}");
+        if let (Some(client), Some(token)) = (self.client.as_ref(), token.as_ref()) {
+            if let Some(id) = id.as_ref() {
+                let clock_guard = self.clock.lock().unwrap();
+                if let (Some(key), Some(clock)) = (account_key.as_ref(), clock_guard.as_ref()) {
+                    let _ = client
+                        .records_pull(token, i64::MAX - 1, 1)
+                        .map(|p| clock.observe_server(p.now));
+                    if let Err(e) = client.records_put(
+                        token,
+                        &[records::seal(key, "core", id, &clock.next(), None)],
+                    ) {
+                        eprintln!("jasktv-core: couldn't remove its record: {e}");
+                    }
+                }
+                drop(clock_guard);
+                if rev > 0 {
+                    let gone = PushItem {
+                        kind: "core".into(),
+                        id: id.clone(),
+                        base_rev: rev,
+                        updated_at: now_ms(),
+                        deleted: true,
+                        data: None,
+                    };
+                    let _ = client.push(token, vec![gone]);
                 }
             }
-            if rev > 0 {
-                let gone = PushItem { kind: "core".into(), id, base_rev: rev, updated_at: now_ms(), deleted: true, data: None };
-                let _ = client.push(&token, vec![gone]);
+            if let Err(e) = client.sign_out(token) {
+                eprintln!("jasktv-core: couldn't sign out of the account server ({e}); the local sign-in is cleared anyway");
             }
         }
-        let result = client.sign_out(&token).map(|_| ()).map_err(|e| e.to_string());
-        { let mut s = self.saved.lock().unwrap(); *s = Saved { access_secret: crypto::random_secret(24), tag: s.tag.clone(), ..Default::default() }; }
-        self.save();
-        // Signing in is optional: playlists, settings and watch state stay as local records (and seed the
-        // account again if this core signs in later). The account's own copies are untouched.
-        self.demote_to_local();
-        result
+        self.clear_saved_account();
+        // Signing in is optional: only records written while signed out (queued in pending) stay as
+        // local records and seed the account again if this core signs in later. The account's own
+        // copies are untouched, but they are not kept as local records here.
+        self.set_status(if self.client.is_some() {
+            Status::Waiting("Starting sign-in…".into())
+        } else {
+            Status::Standalone
+        });
+        self.wake_run();
+        Ok(())
     }
 
-    pub fn set_public_url(&self, url: &str) { *self.public_url.lock().unwrap() = url.to_string(); }
+    pub fn invite_start(&self) -> Result<serde_json::Value, String> {
+        let (token, client) = self.approve_auth()?;
+        let mut invite = client.invite_start(&token).map_err(|e| e.message)?;
+        let code = invite["code"]
+            .as_str()
+            .ok_or("No invitation code returned")?;
+        invite["link"] = serde_json::json!(format!("{}/pair#invite={code}", client.base()));
+        Ok(invite)
+    }
+
+    pub fn invite_info(&self, code: &str) -> Result<serde_json::Value, String> {
+        let (token, client) = self.approve_auth()?;
+        let mut info = client.invite_info(&token, code).map_err(|e| e.message)?;
+        if let Some(pair) = info["code"].as_str() {
+            info["device"] = self.pair_approve_info(pair)?;
+        }
+        Ok(info)
+    }
+
+    pub fn invite_cancel(&self, code: &str) -> Result<serde_json::Value, String> {
+        let (token, client) = self.approve_auth()?;
+        client.invite_cancel(&token, code).map_err(|e| e.message)
+    }
+
+    pub fn invite_claim(&self, code: &str) -> Result<serde_json::Value, String> {
+        if self.has_account() {
+            return Err("This device is already signed in.".into());
+        }
+        let client = self
+            .client
+            .as_ref()
+            .ok_or("Account service is not configured")?;
+        let (pair, secret, expires) = self
+            .account_pair
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or("Wait for this device's sign-in code.")?;
+        if expires <= now_ms() {
+            return Err("Your sign-in code expired. Try again shortly.".into());
+        }
+        client
+            .invite_claim(code, &pair, &secret)
+            .map_err(|e| e.message)
+    }
+
+    /// What an entered sign-in code would approve (device name + the fingerprint the TV shows to check).
+    pub fn pair_approve_info(&self, code: &str) -> Result<serde_json::Value, String> {
+        let (token, client) = self.approve_auth()?;
+        let code = normalize_pair_code(code);
+        let info = client.pair_info(&token, &code).map_err(|e| e.message)?;
+        let tv_key = info["tvKey"].as_str().unwrap_or("");
+        Ok(serde_json::json!({
+            "code": code,
+            "name": info["device"]["name"].as_str().unwrap_or("a device"),
+            "kind": info["device"]["kind"].as_str().unwrap_or("device"),
+            "fingerprint": crypto::pair_fingerprint(tv_key),
+            "expiresAt": info["expiresAt"],
+        }))
+    }
+
+    /// Approves a sign-in code shown on a TV/server: seals this account's key to its key, as a signed-in phone does.
+    pub fn pair_approve(&self, code: &str, fingerprint: &str) -> Result<String, String> {
+        let (token, account_key, client) = self.approve_auth_key()?;
+        let code = normalize_pair_code(code);
+        let info = client.pair_info(&token, &code).map_err(|e| e.message)?;
+        let tv_key = info["tvKey"]
+            .as_str()
+            .ok_or("that code has expired or doesn't exist; show a new one on the TV")?;
+        if crypto::pair_fingerprint(tv_key) != fingerprint {
+            return Err("The device fingerprint changed. Check the code again.".into());
+        }
+        let name = info["device"]["name"]
+            .as_str()
+            .unwrap_or("a device")
+            .to_string();
+        let (phone_key, sealed) =
+            crypto::seal_for_device(&account_key, tv_key, &code).map_err(|e| e.to_string())?;
+        client
+            .pair_approve(&token, &code, &phone_key, &sealed)
+            .map_err(|e| e.message)?;
+        Ok(name)
+    }
+
+    fn approve_auth(&self) -> Result<(String, AccountClient), String> {
+        let token = self
+            .saved
+            .lock()
+            .unwrap()
+            .token
+            .clone()
+            .ok_or("sign in first, then approve the other device")?;
+        let client = AccountClient::new(
+            self.client
+                .as_ref()
+                .ok_or("account_server isn't set in core's config")?
+                .base(),
+        );
+        Ok((token, client))
+    }
+
+    fn approve_auth_key(&self) -> Result<(String, crypto::AccountKey, AccountClient), String> {
+        let (token, client) = self.approve_auth()?;
+        let key = self
+            .saved
+            .lock()
+            .unwrap()
+            .account_key
+            .as_deref()
+            .and_then(crypto::key_from_text)
+            .ok_or("core has no account key; sign in again")?;
+        Ok((token, key, client))
+    }
+
+    pub fn set_public_url(&self, url: &str) {
+        *self.public_url.lock().unwrap() = url.to_string();
+    }
 
     /// Core's device id and the account key, once signed in.
     pub fn identity(&self) -> Option<(String, AccountKey)> {
         let s = self.saved.lock().unwrap();
-        Some((s.device_id.clone()?, s.account_key.as_deref().and_then(crypto::key_from_text)?))
+        Some((
+            s.device_id.clone()?,
+            s.account_key.as_deref().and_then(crypto::key_from_text)?,
+        ))
     }
 
     /// The current pairing-epoch mesh key as text (what pairing hands to a client).
@@ -324,7 +844,9 @@ impl Link {
     /// this device received at pairing; otherwise (a server with paired clients) the key derived
     /// from its own access secret. None: no mesh (see lanpeer).
     pub fn mesh_identity(&self) -> Option<(String, AccountKey)> {
-        if let Some(id) = self.identity() { return Some(id); }
+        if let Some(id) = self.identity() {
+            return Some(id);
+        }
         let s = self.saved.lock().unwrap();
         let me = s.device_id.clone()?;
         if let Some(t) = &s.paired_mesh_key {
@@ -338,7 +860,9 @@ impl Link {
 
     /// Stores the mesh key received at pairing (embedded-client side).
     pub fn set_paired_mesh(&self, key_text: &str) {
-        if crypto::key_from_text(key_text).is_none() { return; }
+        if crypto::key_from_text(key_text).is_none() {
+            return;
+        }
         self.saved.lock().unwrap().paired_mesh_key = Some(key_text.to_string());
         self.save();
     }
@@ -346,7 +870,12 @@ impl Link {
     /// Whether a presented secret is a paired client's token (hashes only are kept).
     pub fn paired_client_ok(&self, presented: &str) -> bool {
         let hash = hash_text(presented);
-        self.saved.lock().unwrap().paired_clients.iter().any(|c| c.token_hash == hash)
+        self.saved
+            .lock()
+            .unwrap()
+            .paired_clients
+            .iter()
+            .any(|c| c.token_hash == hash)
     }
 
     /// Starts a pairing: a fresh 8-character code (only its hash is kept), good for 5 minutes.
@@ -354,8 +883,23 @@ impl Link {
     pub fn pair_begin(&self) -> (String, i64) {
         let code = pair_code();
         let expires_at = now_ms() + 5 * 60_000;
-        *self.pairing.lock().unwrap() = Some(PairingCode { hash: hash_text(&code), expires_at, attempts: 0 });
+        *self.pairing.lock().unwrap() = Some(PairingCode {
+            hash: hash_text(&code),
+            code: code.clone(),
+            expires_at,
+            attempts: 0,
+        });
         (code, expires_at)
+    }
+
+    /// The live pairing code (and its expiry), for the server's panel to show its operator.
+    pub fn pairing_current(&self) -> Option<(String, i64)> {
+        let p = self.pairing.lock().unwrap();
+        let p = p.as_ref()?;
+        if p.expires_at <= now_ms() {
+            return None;
+        }
+        Some((p.code.clone(), p.expires_at))
     }
 
     /// Exchanges a pairing code for a per-client token + the current mesh key. The code is
@@ -364,10 +908,15 @@ impl Link {
         {
             let mut p = self.pairing.lock().unwrap();
             let pc = p.as_mut()?;
-            if pc.expires_at <= now_ms() { *p = None; return None; }
+            if pc.expires_at <= now_ms() {
+                *p = None;
+                return None;
+            }
             if pc.hash != hash_text(code) {
                 pc.attempts += 1;
-                if pc.attempts >= 5 { *p = None; }
+                if pc.attempts >= 5 {
+                    *p = None;
+                }
                 return None;
             }
             *p = None;
@@ -387,8 +936,13 @@ impl Link {
 
     /// Paired clients as (id, name, kind, created_ms), for the panel's device list.
     pub fn paired_clients(&self) -> Vec<(String, String, String, i64)> {
-        self.saved.lock().unwrap().paired_clients.iter()
-            .map(|c| (c.id.clone(), c.name.clone(), c.kind.clone(), c.created_at)).collect()
+        self.saved
+            .lock()
+            .unwrap()
+            .paired_clients
+            .iter()
+            .map(|c| (c.id.clone(), c.name.clone(), c.kind.clone(), c.created_at))
+            .collect()
     }
 
     /// Revokes a paired client and rotates the mesh-key epoch: every paired device must re-pair.
@@ -398,33 +952,58 @@ impl Link {
             let before = s.paired_clients.len();
             s.paired_clients.retain(|c| c.id != id);
             let removed = s.paired_clients.len() != before;
-            if removed { s.pair_epoch += 1; }
+            if removed {
+                s.pair_epoch += 1;
+            }
             removed
         };
-        if removed { self.save(); }
+        if removed {
+            self.save();
+        }
         removed
     }
 
     /// Reads the account's records now (for commands that run without the server loop).
     pub fn catch_up_now(&self) {
         let Some(client) = &self.client else { return };
-        let (token, key) = { let s = self.saved.lock().unwrap(); (s.token.clone(), s.account_key.as_deref().and_then(crypto::key_from_text)) };
+        let (token, key) = {
+            let s = self.saved.lock().unwrap();
+            (
+                s.token.clone(),
+                s.account_key.as_deref().and_then(crypto::key_from_text),
+            )
+        };
         if let (Some(token), Some(key)) = (token, key) {
             let clock = self.clock.lock().unwrap();
-            if let Err(e) = self.catch_up(client, &token, &key, clock.as_ref().expect("clock")) { eprintln!("jasktv-core: can't read the account: {e}"); }
+            if let Err(e) = self.catch_up(client, &token, &key, clock.as_ref().expect("clock")) {
+                eprintln!("jasktv-core: can't read the account: {e}");
+            }
         }
     }
 
     /// Copies TMDB matches of [source] from a device on the home network into [take] (rows: how many were new).
     /// (whether the device had them, rows added).
-    pub fn copy_from(&self, device: Option<&str>, addr: std::net::SocketAddr, source: &str, mut take: impl FnMut(&serde_json::Value) -> usize)
-        -> Result<(bool, usize), String> {
+    pub fn copy_from(
+        &self,
+        device: Option<&str>,
+        addr: std::net::SocketAddr,
+        source: &str,
+        mut take: impl FnMut(&serde_json::Value) -> usize,
+    ) -> Result<(bool, usize), String> {
         let (me, key) = {
             let s = self.saved.lock().unwrap();
-            (s.device_id.clone().ok_or("core isn't signed in")?, s.account_key.as_deref().and_then(crypto::key_from_text).ok_or("core has no account key")?)
+            (
+                s.device_id.clone().ok_or("core isn't signed in")?,
+                s.account_key
+                    .as_deref()
+                    .and_then(crypto::key_from_text)
+                    .ok_or("core has no account key")?,
+            )
         };
         let mut added = 0;
-        let found = jasktv_engine::lan::fetch(&key, &me, device, addr, source, "tmdb", |chunk| added += take(chunk))?;
+        let found = jasktv_engine::lan::fetch(&key, &me, device, addr, source, "tmdb", |chunk| {
+            added += take(chunk)
+        })?;
         Ok((found, added))
     }
 
@@ -432,64 +1011,148 @@ impl Link {
     pub fn run(self: Arc<Self>) {
         let Some(client) = &self.client else { return };
         loop {
-            let signed_in = self.saved.lock().unwrap().token.is_some();
+            let (signed_in, partial) = {
+                let s = self.saved.lock().unwrap();
+                account_gate(&s)
+            };
             if !signed_in {
+                if partial {
+                    // Stale half-saved sign-in (a crash or old build mid-write): it can never
+                    // publish, so clear it locally like a logout and show a fresh sign-in code.
+                    eprintln!("jasktv-core: saved sign-in is incomplete; clearing it and showing a new sign-in code");
+                    self.clear_saved_account();
+                    self.set_status(Status::Waiting("Starting sign-in…".into()));
+                }
                 self.pair(client);
+                *self.account_pair.lock().unwrap() = None;
                 continue;
             }
+            // Captured before publish: a logout/login waking the loop during publish must not
+            // be slept through below (the wake would predate wait_run_since's epoch read).
+            let epoch = self.run_epoch.load(std::sync::atomic::Ordering::SeqCst);
             match self.publish(client) {
                 Ok(()) => self.flush_pending(),
-                Err(e) if e.status == 401 => {
-                    // Signed out from a phone (removed from the device list): sign in again. Local records stay.
-                    eprintln!("jasktv-core: signed out of the account; showing a new sign-in code");
-                    let mut s = self.saved.lock().unwrap();
-                    *s = Saved { access_secret: crypto::random_secret(24), tag: s.tag.clone(), ..Default::default() };
-                    drop(s);
-                    self.save();
-                    self.demote_to_local();
+                Err(e) if e.status == 401 || e.code == "state" => {
+                    // Signed out from a phone (removed from the device list), or the saved
+                    // sign-in is missing pieces publish needs ("state"): sign in again at
+                    // once instead of waiting out the interval. Pending local writes stay; synced
+                    // account copies are dropped (clear_saved_account).
+                    eprintln!("jasktv-core: saved sign-in no longer works ({e}); showing a new sign-in code");
+                    self.clear_saved_account();
+                    self.set_status(Status::Waiting("Starting sign-in…".into()));
                     continue;
                 }
                 Err(e) => eprintln!("jasktv-core: couldn't update its record in your account: {e}"),
             }
-            std::thread::sleep(Duration::from_secs(300));
+            self.wait_run_since(epoch, Duration::from_secs(300));
         }
     }
 
     /// One sign-in code, shown until the phone approves it or it expires.
     fn pair(&self, client: &AccountClient) {
+        // A login/logout during this attempt abandons the code: run() then mints a fresh one
+        // at once instead of this poll running to expiry (10 minutes on the account server)
+        // with a code nobody is showing any more.
+        let epoch = self.run_epoch.load(std::sync::atomic::Ordering::SeqCst);
         let key = PairKey::new();
         let public = key.public_text();
         let start = match client.pair_start(&public, &self.name(), self.device_kind()) {
             Ok(s) => s,
             Err(e) => {
-                self.set_status(Status::Waiting(format!("Can't start sign-in: {e}. Trying again shortly.")));
-                std::thread::sleep(Duration::from_secs(30));
+                if self.woke_since(epoch) {
+                    return;
+                }
+                self.set_status(Status::Waiting(format!(
+                    "Can't start sign-in: {e}. Trying again shortly."
+                )));
+                self.wait_run(Duration::from_secs(8));
                 return;
             }
         };
+        // Signed in (or out) while the code was starting: don't show a code that is already done with.
+        if self.woke_since(epoch) || {
+            let s = self.saved.lock().unwrap();
+            account_complete(&s)
+        } {
+            return;
+        }
         let link = client.pair_link(&start.code, &public);
         let fingerprint = crypto::pair_fingerprint(&public);
         eprintln!("\njasktv-core isn't signed in. On your phone: jaskTV → Settings → Account → Sign in a TV,");
-        eprintln!("then scan this code (or enter {} {}), and check it shows {fingerprint}.\n", &start.code[..4], &start.code[4..]);
+        eprintln!("scan this code (or enter {} {}), check the same code appears on both screens, and approve.\n", &start.code[..4], &start.code[4..]);
         if let Ok(qr) = qrcode::QrCode::new(link.as_bytes()) {
-            eprintln!("{}", qr.render::<qrcode::render::unicode::Dense1x2>().dark_color(qrcode::render::unicode::Dense1x2::Light)
-                .light_color(qrcode::render::unicode::Dense1x2::Dark).quiet_zone(true).build());
+            eprintln!(
+                "{}",
+                qr.render::<qrcode::render::unicode::Dense1x2>()
+                    .dark_color(qrcode::render::unicode::Dense1x2::Light)
+                    .light_color(qrcode::render::unicode::Dense1x2::Dark)
+                    .quiet_zone(true)
+                    .build()
+            );
         }
-        self.set_status(Status::Pairing { code: start.code.clone(), link, fingerprint });
+        *self.account_pair.lock().unwrap() =
+            Some((start.code.clone(), start.secret.clone(), start.expires_at));
+        self.set_status(Status::Pairing {
+            code: start.code.clone(),
+            link,
+            fingerprint,
+        });
         loop {
-            std::thread::sleep(Duration::from_secs(3));
+            // Wakes at once on login/logout (see wake_run), so the checks below run before the
+            // next poll instead of after it: an approval landing after a logout is not taken.
+            self.wait_run(Duration::from_secs(3));
             // Signed in another way meanwhile (email and password): this code is done with.
-            if self.saved.lock().unwrap().token.is_some() { return; }
-            if now_ms() > start.expires_at { return; }
-            let take = match client.pair_take(&start.code, &start.secret) { Ok(t) => t, Err(_) => continue };
+            if {
+                let s = self.saved.lock().unwrap();
+                account_complete(&s)
+            } {
+                return;
+            }
+            // Signed out meanwhile: abandon this code; run() mints the next one straight away.
+            if self.woke_since(epoch) {
+                return;
+            }
+            if now_ms() > start.expires_at {
+                // Stop showing the dead code at once: run() mints the next one straight away, and a
+                // code still on screen here would only send the phone to an expired pairing.
+                self.set_status(Status::Waiting(
+                    "That sign-in code expired — showing a new one…".into(),
+                ));
+                return;
+            }
+            let take = match client.pair_take(&start.code, &start.secret) {
+                Ok(t) => t,
+                Err(_) => continue,
+            };
             match take.state.as_str() {
-                "expired" => return,
+                "expired" => {
+                    self.set_status(Status::Waiting(
+                        "That sign-in code expired — showing a new one…".into(),
+                    ));
+                    return;
+                }
                 "approved" => {
-                    let Some(r) = take.result else { return };
-                    let account_key = match key.open_from_phone(&r.phone_key, &start.code, &r.sealed_key) {
-                        Ok(k) => k,
-                        Err(e) => { eprintln!("jasktv-core: the phone's approval couldn't be opened ({e}); try again"); return; }
+                    let Some(r) = take.result else {
+                        self.set_status(Status::Waiting(
+                            "That sign-in was approved oddly — showing a new code…".into(),
+                        ));
+                        return;
                     };
+                    let account_key = match key.open_from_phone(
+                        &r.phone_key,
+                        &start.code,
+                        &r.sealed_key,
+                    ) {
+                        Ok(k) => k,
+                        Err(e) => {
+                            eprintln!("jasktv-core: the phone's approval couldn't be opened ({e}); try again");
+                            self.set_status(Status::Waiting(
+                                "That approval couldn't be read — showing a new code…".into(),
+                            ));
+                            return;
+                        }
+                    };
+                    let previous = self.saved.lock().unwrap().clone();
                     {
                         let mut s = self.saved.lock().unwrap();
                         s.server = Some(client.base().to_string());
@@ -500,8 +1163,17 @@ impl Link {
                         s.record_rev = 0;
                     }
                     self.save();
+                    self.begin_sign_in_catchup(&previous);
+                    // Read the account's records before showing SignedIn: a client
+                    // loading playlists/library/settings at the transition must see
+                    // this account's copies, not the empty pre-sign-in ones (its
+                    // retry window covers a failed or slow read regardless). The
+                    // run loop publishes (and retries) right after either way.
+                    self.catch_up_now();
                     eprintln!("jasktv-core: signed in as {}", r.user.email);
-                    self.set_status(Status::SignedIn { email: r.user.email });
+                    self.set_status(Status::SignedIn {
+                        email: r.user.email,
+                    });
                     return;
                 }
                 _ => {}
@@ -514,29 +1186,70 @@ impl Link {
         let mut near = Vec::new();
         let mut far = Vec::new();
         for server in self.server_records() {
-            for base in server.near { near.push((base, server.secret.clone())); }
-            for base in server.far { far.push((base, server.secret.clone())); }
+            for base in server.near {
+                near.push((base, server.secret.clone()));
+            }
+            for base in server.far {
+                far.push((base, server.secret.clone()));
+            }
         }
         near.extend(far);
         near
     }
 
     pub(crate) fn server_records(&self) -> Vec<ServerRecord> {
-        let me = self.saved.lock().unwrap().device_id.clone().unwrap_or_default();
+        // Core records carry a core's access secret and LAN/public addresses, and only exist in
+        // the account's shared data. A signed-out core must not trust a stale one from an old
+        // synced.json (or keep copying a LAN core's provider lists with its retired secret).
+        if !self.has_account() {
+            return Vec::new();
+        }
+        let me = self
+            .saved
+            .lock()
+            .unwrap()
+            .device_id
+            .clone()
+            .unwrap_or_default();
         let synced = self.synced.lock().unwrap();
         let mut records = Vec::new();
         for ((coll, id), rec) in &synced.shared {
-            if coll != "core" || *id == me { continue; }
+            if coll != "core" || *id == me {
+                continue;
+            }
             let secret = rec["secret"].as_str().unwrap_or("").to_string();
             let (mut near, mut far) = (Vec::new(), Vec::new());
             let port = rec["port"].as_i64().unwrap_or(7000);
-            for a in rec["addresses"].as_array().into_iter().flatten().filter_map(serde_json::Value::as_str) {
-                near.push(if a.contains(':') { format!("http://[{a}]:{port}") } else { format!("http://{a}:{port}") });
+            for a in rec["addresses"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(serde_json::Value::as_str)
+            {
+                near.push(if a.contains(':') {
+                    format!("http://[{a}]:{port}")
+                } else {
+                    format!("http://{a}:{port}")
+                });
             }
-            for u in rec["urls"].as_array().into_iter().flatten().filter_map(serde_json::Value::as_str) { far.push(u.trim_end_matches('/').to_string()); }
+            for u in rec["urls"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(serde_json::Value::as_str)
+            {
+                far.push(u.trim_end_matches('/').to_string());
+            }
             records.push(ServerRecord {
-                name: rec["name"].as_str().filter(|n| !n.is_empty()).unwrap_or("jaskTV server").into(),
-                helper: rec["role"] == "helper", secret, near, far,
+                name: rec["name"]
+                    .as_str()
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or("jaskTV server")
+                    .into(),
+                helper: rec["role"] == "helper",
+                secret,
+                near,
+                far,
             });
         }
         records
@@ -544,22 +1257,42 @@ impl Link {
 
     /// An account-wide record (see [Synced::shared]), as last read.
     pub fn shared(&self, coll: &str, key: &str) -> Option<serde_json::Value> {
-        self.synced.lock().unwrap().shared.get(&(coll.to_string(), key.to_string())).cloned()
+        self.synced
+            .lock()
+            .unwrap()
+            .shared
+            .get(&(coll.to_string(), key.to_string()))
+            .cloned()
     }
 
     /// This core's device id and the account key, with its token: for the account's files.
     pub fn file_access(&self) -> Option<(AccountClient, String, String, AccountKey)> {
         let s = self.saved.lock().unwrap();
         let key = s.account_key.as_deref().and_then(crypto::key_from_text)?;
-        Some((AccountClient::new(self.client.as_ref()?.base()), s.token.clone()?, s.device_id.clone()?, key))
+        Some((
+            AccountClient::new(self.client.as_ref()?.base()),
+            s.token.clone()?,
+            s.device_id.clone()?,
+            key,
+        ))
     }
 
-    pub fn role(&self) -> &str { &self.role }
+    pub fn role(&self) -> &str {
+        &self.role
+    }
 
-    pub(crate) fn local_url(&self) -> String { format!("http://127.0.0.1:{}", self.port) }
+    pub(crate) fn installation_tag(&self) -> String {
+        self.saved.lock().unwrap().tag.clone()
+    }
+
+    pub(crate) fn local_url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
 
     /// Commands for this core taken from the account since the last call (key, value).
-    pub fn take_commands(&self) -> Vec<(String, serde_json::Value)> { std::mem::take(&mut self.synced.lock().unwrap().commands) }
+    pub fn take_commands(&self) -> Vec<(String, serde_json::Value)> {
+        std::mem::take(&mut self.synced.lock().unwrap().commands)
+    }
 
     /// The account server's address and this core's token, for the live connection.
     pub fn live_target(&self) -> Option<(String, String)> {
@@ -580,32 +1313,66 @@ impl Link {
     /// A position a client just saved ([remember_position] has kept it locally): to the account now when [urgent]
     /// (paused, stopped, moved on) or when this title's last account copy is [POSITION_EVERY] old; otherwise only to
     /// nearby devices now, and to the account when it's due (the latest value then; superseded ones never go).
-    pub fn sync_position(self: &Arc<Self>, key: &str, value: serde_json::Value, urgent: bool, share: impl FnOnce(&records::WireRecord)) -> Result<(), String> {
-        let due = urgent || !self.has_account() || self.positions_sent.lock().unwrap().get(key).is_none_or(|at| at.elapsed() >= POSITION_EVERY);
+    pub fn sync_position(
+        self: &Arc<Self>,
+        key: &str,
+        value: serde_json::Value,
+        urgent: bool,
+        share: impl FnOnce(&records::WireRecord),
+    ) -> Result<(), String> {
+        let due = urgent
+            || !self.has_account()
+            || self
+                .positions_sent
+                .lock()
+                .unwrap()
+                .get(key)
+                .is_none_or(|at| at.elapsed() >= POSITION_EVERY);
         if due {
-            self.positions_sent.lock().unwrap().insert(key.to_string(), Instant::now());
+            self.positions_sent
+                .lock()
+                .unwrap()
+                .insert(key.to_string(), Instant::now());
             return self.put_and_share("wp", key, value, share);
         }
         self.share_position_nearby(key, &value, share);
         let me = self.clone();
         self.position_flusher.call_once(move || {
-            std::thread::spawn(move || loop { std::thread::sleep(Duration::from_secs(10)); me.send_due_positions(); });
+            std::thread::spawn(move || loop {
+                std::thread::sleep(Duration::from_secs(10));
+                me.send_due_positions();
+            });
         });
         Ok(())
     }
 
     /// The desktop app's core shares a position with nearby devices before the account has it (as [write_and_share]
     /// does when it writes): sealed with a fresh stamp, so the account copy that follows (stamped later) agrees.
-    fn share_position_nearby(&self, key: &str, value: &serde_json::Value, share: impl FnOnce(&records::WireRecord)) {
-        if !self.in_app() { return; }
-        let Some((_, k)) = self.identity() else { return };
+    fn share_position_nearby(
+        &self,
+        key: &str,
+        value: &serde_json::Value,
+        share: impl FnOnce(&records::WireRecord),
+    ) {
+        if !self.in_app() {
+            return;
+        }
+        let Some((_, k)) = self.identity() else {
+            return;
+        };
         let clock_guard = self.clock.lock().unwrap();
-        let Some(clock) = clock_guard.as_ref() else { return };
+        let Some(clock) = clock_guard.as_ref() else {
+            return;
+        };
         let mut synced = self.synced.lock().unwrap();
-        if synced.positions.get(key) != Some(value) { return; } // superseded by a newer save
+        if synced.positions.get(key) != Some(value) {
+            return;
+        } // superseded by a newer save
         let at = ("wp".to_string(), key.to_string());
         let mut stamp = clock.next();
-        while synced.stamps.get(&at).is_some_and(|h| h >= &stamp) { stamp = clock.next(); }
+        while synced.stamps.get(&at).is_some_and(|h| h >= &stamp) {
+            stamp = clock.next();
+        }
         synced.stamps.insert(at, stamp.clone());
         drop(synced);
         share(&records::seal(&k, "wp", key, &stamp, Some(value.clone())));
@@ -613,13 +1380,28 @@ impl Link {
 
     /// Positions held back by [POSITION_EVERY] whose time has come: the latest of each goes to the account.
     fn send_due_positions(&self) {
-        if !self.has_account() { return; }
+        if !self.has_account() {
+            return;
+        }
         let pending = self.synced(|s| s.pending_positions.clone());
         for (key, value) in pending {
-            let due = self.positions_sent.lock().unwrap().get(&key).is_none_or(|at| at.elapsed() >= POSITION_EVERY);
-            if !due { continue; }
-            self.positions_sent.lock().unwrap().insert(key.clone(), Instant::now());
-            if let Err(e) = self.put_record("wp", &key, value) { eprintln!("jasktv-core: position still waiting to sync: {e}"); break; }
+            let due = self
+                .positions_sent
+                .lock()
+                .unwrap()
+                .get(&key)
+                .is_none_or(|at| at.elapsed() >= POSITION_EVERY);
+            if !due {
+                continue;
+            }
+            self.positions_sent
+                .lock()
+                .unwrap()
+                .insert(key.clone(), Instant::now());
+            if let Err(e) = self.put_record("wp", &key, value) {
+                eprintln!("jasktv-core: position still waiting to sync: {e}");
+                break;
+            }
         }
     }
 
@@ -633,44 +1415,82 @@ impl Link {
         }
     }
 
-    fn has_account(&self) -> bool {
+    pub fn has_account(&self) -> bool {
         let s = self.saved.lock().unwrap();
-        s.token.is_some() && s.account_key.as_deref().is_some_and(|k| crypto::key_from_text(k).is_some())
+        account_complete(&s)
     }
 
     /// Applies a record written while signed out, so it takes effect locally at once (the value itself is
     /// queued in [Synced::pending] by the caller).
     fn apply_local(synced: &mut Synced, coll: &str, key: &str, value: &Option<serde_json::Value>) {
         match coll {
-            "pl" => match value { Some(v) => { synced.playlists.insert(key.into(), v.clone()); } None => { synced.playlists.remove(key); } },
-            "st" => match value { Some(v) => { synced.settings.insert(key.into(), v.clone()); } None => { synced.settings.remove(key); } },
+            "pl" => match value {
+                Some(v) => {
+                    synced.playlists.insert(key.into(), v.clone());
+                }
+                None => {
+                    synced.playlists.remove(key);
+                }
+            },
+            "st" => match value {
+                Some(v) => {
+                    synced.settings.insert(key.into(), v.clone());
+                }
+                None => {
+                    synced.settings.remove(key);
+                }
+            },
             "wp" => match value {
-                Some(v) => { synced.positions.insert(key.into(), v.clone()); synced.pending_positions.insert(key.into(), v.clone()); }
-                None => { synced.positions.remove(key); synced.pending_positions.remove(key); }
+                Some(v) => {
+                    synced.positions.insert(key.into(), v.clone());
+                    synced.pending_positions.insert(key.into(), v.clone());
+                }
+                None => {
+                    synced.positions.remove(key);
+                    synced.pending_positions.remove(key);
+                }
             },
             "fv" | "cw" | "cm" | "tv" => match value {
-                Some(v) => { synced.shared.insert((coll.into(), key.into()), v.clone()); }
-                None => { synced.shared.remove(&(coll.into(), key.into())); }
+                Some(v) => {
+                    synced.shared.insert((coll.into(), key.into()), v.clone());
+                }
+                None => {
+                    synced.shared.remove(&(coll.into(), key.into()));
+                }
             },
             _ => {}
         }
     }
 
-    /// Forgets the account sign-in but keeps everything as local records: playlists, settings and watch
-    /// state stay usable signed out, and seed the account again if this core signs in later.
+    /// Forgets the account sign-in and drops every account-synced copy locally: playlists, settings
+    /// and watch state read from the account do not survive a reset as "local" records, so a
+    /// signed-out core shows no previous account's data. Only records already written while signed
+    /// out and still queued in `pending` (with their `pending_positions`) are kept, re-applied as
+    /// local records; they seed the account again if this core signs in later.
     fn demote_to_local(&self) {
         let mut synced = self.synced.lock().unwrap();
-        for (k, v) in synced.playlists.clone() { synced.pending.insert(("pl".into(), k), Some(v)); }
-        for (k, v) in synced.settings.clone() { synced.pending.insert(("st".into(), k), Some(v)); }
-        for (k, v) in synced.positions.clone() { synced.pending.insert(("wp".into(), k), Some(v)); }
-        for (k, v) in synced.pending_positions.clone() { synced.pending.entry(("wp".into(), k)).or_insert(Some(v)); }
-        for ((c, k), v) in synced.shared.clone() {
-            if matches!(c.as_str(), "fv" | "cw" | "cm" | "tv") { synced.pending.insert((c, k), Some(v)); }
-        }
+        let pending = std::mem::take(&mut synced.pending);
+        let old_pending_positions = std::mem::take(&mut synced.pending_positions);
+        synced.playlists.clear();
+        synced.settings.clear();
+        synced.positions.clear();
+        synced.shared.clear();
         synced.stamps.clear();
         synced.seq = 0;
         synced.commands.clear();
         synced.core_record = None;
+        for ((coll, key), value) in &pending {
+            Self::apply_local(&mut synced, coll, key, value);
+        }
+        // Pending positions survive only for a wp record still queued in pending; the latest
+        // locally saved position (pending_positions) wins for that record.
+        for (key, value) in old_pending_positions {
+            if matches!(pending.get(&("wp".to_string(), key.clone())), Some(Some(_))) {
+                synced.positions.insert(key.clone(), value.clone());
+                synced.pending_positions.insert(key, value);
+            }
+        }
+        synced.pending = pending;
         drop(synced);
         self.save_synced();
     }
@@ -680,10 +1500,16 @@ impl Link {
     /// Continue Watching cutoffs, which carry their own time — where the local one is newer. Losers are
     /// dropped; the account copy has already been applied over them.
     pub fn flush_pending(&self) {
-        if !self.has_account() { return; }
+        if !self.has_account() {
+            return;
+        }
         self.adopt_local_playlists();
-        let pending: Vec<((String, String), Option<serde_json::Value>)> =
-            self.synced(|s| s.pending.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
+        let pending: Vec<((String, String), Option<serde_json::Value>)> = self.synced(|s| {
+            s.pending
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect()
+        });
         for ((coll, key), value) in pending {
             let held = self.synced(|s| match coll.as_str() {
                 "pl" => s.playlists.get(&key).cloned(),
@@ -700,13 +1526,20 @@ impl Link {
                 (None, Some(_)) => false,
                 (None, None) => true,
             };
-            let result = if loses { Ok(()) } else { self.write_and_share(&coll, &key, value.clone(), |_| {}, true) };
+            let result = if loses {
+                Ok(())
+            } else {
+                self.write_and_share(&coll, &key, value.clone(), |_| {}, true)
+            };
             match result {
                 Ok(()) => {
                     self.synced.lock().unwrap().pending.remove(&(coll, key));
                     self.save_synced();
                 }
-                Err(e) => { eprintln!("jasktv-core: local {coll} record still waiting to sync: {e}"); break; }
+                Err(e) => {
+                    eprintln!("jasktv-core: local {coll} record still waiting to sync: {e}");
+                    break;
+                }
             }
         }
         self.retry_positions();
@@ -719,52 +1552,104 @@ impl Link {
         let mut changed = false;
         {
             let mut synced = self.synced.lock().unwrap();
-            let text = |v: &serde_json::Value, k: &str| v.get(k).and_then(serde_json::Value::as_str).unwrap_or("").to_string();
-            let identity = |v: &serde_json::Value| (text(v, "kind"), text(v, "url").trim_end_matches('/').to_string(), text(v, "username"), text(v, "macAddress"));
-            let locals: Vec<String> = synced.pending.iter()
-                .filter(|((c, _), v)| c == "pl" && v.is_some()).map(|((_, k), _)| k.clone()).collect();
-            if locals.is_empty() { return; }
-            let accounts: Vec<(String, serde_json::Value)> = synced.playlists.iter()
-                .filter(|(uid, _)| !locals.contains(*uid)).map(|(k, v)| (k.clone(), v.clone())).collect();
+            let text = |v: &serde_json::Value, k: &str| {
+                v.get(k)
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .to_string()
+            };
+            let identity = |v: &serde_json::Value| {
+                (
+                    text(v, "kind"),
+                    text(v, "url").trim_end_matches('/').to_string(),
+                    text(v, "username"),
+                    text(v, "macAddress"),
+                )
+            };
+            let locals: Vec<String> = synced
+                .pending
+                .iter()
+                .filter(|((c, _), v)| c == "pl" && v.is_some())
+                .map(|((_, k), _)| k.clone())
+                .collect();
+            if locals.is_empty() {
+                return;
+            }
+            let accounts: Vec<(String, serde_json::Value)> = synced
+                .playlists
+                .iter()
+                .filter(|(uid, _)| !locals.contains(*uid))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
             for luid in &locals {
-                let Some(lval) = synced.playlists.get(luid).cloned() else { continue };
-                let Some((auid, _)) = accounts.iter().find(|(_, av)| identity(av) == identity(&lval)) else { continue };
+                let Some(lval) = synced.playlists.get(luid).cloned() else {
+                    continue;
+                };
+                let Some((auid, _)) = accounts
+                    .iter()
+                    .find(|(_, av)| identity(av) == identity(&lval))
+                else {
+                    continue;
+                };
                 // Pending records naming the local uid move to the account's.
-                let pend: Vec<((String, String), Option<serde_json::Value>)> =
-                    synced.pending.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                let pend: Vec<((String, String), Option<serde_json::Value>)> = synced
+                    .pending
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
                 for ((coll, key), val) in pend {
-                    let Some(nk) = rekey_uid(&coll, &key, luid, auid) else { continue };
+                    let Some(nk) = rekey_uid(&coll, &key, luid, auid) else {
+                        continue;
+                    };
                     synced.pending.remove(&(coll.clone(), key.clone()));
                     let at = (coll.clone(), nk);
                     let clash = synced.pending.get(&at);
                     let take = match (coll.as_str(), clash, &val) {
-                        ("wp", Some(Some(old)), Some(v)) => v["t"].as_i64().unwrap_or(0) > old["t"].as_i64().unwrap_or(0),
+                        ("wp", Some(Some(old)), Some(v)) => {
+                            v["t"].as_i64().unwrap_or(0) > old["t"].as_i64().unwrap_or(0)
+                        }
                         (_, None, _) => true,
                         _ => false,
                     };
-                    if take { synced.pending.insert(at, val); }
+                    if take {
+                        synced.pending.insert(at, val);
+                    }
                 }
                 // Local copies in the maps move too (positions keep a newer value for the title).
-                let moves: Vec<(String, serde_json::Value)> = synced.positions.iter()
-                    .filter(|(k, _)| rekey_uid("wp", k, luid, auid).is_some()).map(|(k, v)| (k.clone(), v.clone())).collect();
+                let moves: Vec<(String, serde_json::Value)> = synced
+                    .positions
+                    .iter()
+                    .filter(|(k, _)| rekey_uid("wp", k, luid, auid).is_some())
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
                 for (k, v) in moves {
                     let nk = rekey_uid("wp", &k, luid, auid).unwrap();
                     synced.positions.remove(&k);
                     match synced.positions.get(&nk) {
-                        Some(old) if old["t"].as_i64().unwrap_or(0) >= v["t"].as_i64().unwrap_or(0) => {}
-                        _ => { synced.positions.insert(nk, v); }
+                        Some(old)
+                            if old["t"].as_i64().unwrap_or(0) >= v["t"].as_i64().unwrap_or(0) => {}
+                        _ => {
+                            synced.positions.insert(nk, v);
+                        }
                     }
                 }
-                let shared_moves: Vec<((String, String), serde_json::Value)> = synced.shared.iter()
+                let shared_moves: Vec<((String, String), serde_json::Value)> = synced
+                    .shared
+                    .iter()
                     .filter(|((c, k), _)| rekey_uid(c, k, luid, auid).is_some())
-                    .map(|(k, v)| (k.clone(), v.clone())).collect();
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
                 for ((coll, k), v) in shared_moves {
                     let nk = rekey_uid(&coll, &k, luid, auid).unwrap();
                     synced.shared.remove(&(coll.clone(), k));
                     synced.shared.entry((coll, nk)).or_insert(v);
                 }
-                let pending_moves: Vec<(String, serde_json::Value)> = synced.pending_positions.iter()
-                    .filter(|(k, _)| rekey_uid("wp", k, luid, auid).is_some()).map(|(k, v)| (k.clone(), v.clone())).collect();
+                let pending_moves: Vec<(String, serde_json::Value)> = synced
+                    .pending_positions
+                    .iter()
+                    .filter(|(k, _)| rekey_uid("wp", k, luid, auid).is_some())
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
                 for (k, v) in pending_moves {
                     let nk = rekey_uid("wp", &k, luid, auid).unwrap();
                     synced.pending_positions.remove(&k);
@@ -774,23 +1659,48 @@ impl Link {
                 changed = true;
             }
         }
-        if changed { self.save_synced(); }
+        if changed {
+            self.save_synced();
+        }
     }
 
     /// Writes one record [coll]/[key] (a command's result). Err: not signed in or refused.
-    pub fn put_record(&self, coll: &str, key: &str, value: serde_json::Value) -> Result<(), String> {
+    pub fn put_record(
+        &self,
+        coll: &str,
+        key: &str,
+        value: serde_json::Value,
+    ) -> Result<(), String> {
         self.put_and_share(coll, key, value, |_| {})
     }
 
-    pub fn put_and_share(&self, coll: &str, key: &str, value: serde_json::Value, share: impl FnOnce(&records::WireRecord)) -> Result<(), String> {
+    pub fn put_and_share(
+        &self,
+        coll: &str,
+        key: &str,
+        value: serde_json::Value,
+        share: impl FnOnce(&records::WireRecord),
+    ) -> Result<(), String> {
         self.write_and_share(coll, key, Some(value), share, false)
     }
 
-    pub fn remove_and_share(&self, coll: &str, key: &str, share: impl FnOnce(&records::WireRecord)) -> Result<(), String> {
+    pub fn remove_and_share(
+        &self,
+        coll: &str,
+        key: &str,
+        share: impl FnOnce(&records::WireRecord),
+    ) -> Result<(), String> {
         self.write_and_share(coll, key, None, share, false)
     }
 
-    fn write_and_share(&self, coll: &str, key: &str, value: Option<serde_json::Value>, share: impl FnOnce(&records::WireRecord), seed: bool) -> Result<(), String> {
+    fn write_and_share(
+        &self,
+        coll: &str,
+        key: &str,
+        value: Option<serde_json::Value>,
+        share: impl FnOnce(&records::WireRecord),
+        seed: bool,
+    ) -> Result<(), String> {
         let mut share = Some(share);
         if !self.has_account() {
             // Signed out: the record is local — applied at once and queued to seed the account on sign-in
@@ -808,7 +1718,11 @@ impl Link {
         let client = self.client.as_ref().ok_or("no account server")?;
         let (token, k) = {
             let s = self.saved.lock().unwrap();
-            let k: AccountKey = s.account_key.as_deref().and_then(crypto::key_from_text).ok_or("not signed in")?;
+            let k: AccountKey = s
+                .account_key
+                .as_deref()
+                .and_then(crypto::key_from_text)
+                .ok_or("not signed in")?;
             (s.token.clone().ok_or("not signed in")?, k)
         };
         let clock_guard = self.clock.lock().unwrap();
@@ -816,29 +1730,44 @@ impl Link {
         let held = {
             let synced = self.synced.lock().unwrap();
             // Another local save may have superseded this worker before it acquired the account lock.
-            if coll == "wp" && synced.positions.get(key) != value.as_ref() { return Ok(()); }
-            synced.stamps.get(&(coll.to_string(), key.to_string())).cloned()
+            if coll == "wp" && synced.positions.get(key) != value.as_ref() {
+                return Ok(());
+            }
+            synced
+                .stamps
+                .get(&(coll.to_string(), key.to_string()))
+                .cloned()
         };
         // Seeded writes (a joining device's local records) carry a stamp that loses to any real edit: the
         // server answers with the winning record instead, which the stale handling below applies.
         let mut stamp = if seed { clock.seed() } else { clock.next() };
         // A nearby device's clock can be ahead. Never spin waiting for its wall time.
         while !seed && held.as_deref().is_some_and(|h| h >= stamp.as_str()) {
-            if self.in_app() && coll == "wp" { return Err("newer position already held".into()); }
+            if self.in_app() && coll == "wp" {
+                return Err("newer position already held".into());
+            }
             stamp = clock.next();
         }
         let sealed = records::seal(&k, coll, key, &stamp, value.clone());
         if self.in_app() && coll == "wp" {
             let mut synced = self.synced.lock().unwrap();
             let at = (coll.to_string(), key.to_string());
-            if synced.stamps.get(&at).is_some_and(|h| h >= &stamp) { return Ok(()); }
+            if synced.stamps.get(&at).is_some_and(|h| h >= &stamp) {
+                return Ok(());
+            }
             synced.stamps.insert(at, stamp.clone());
             drop(synced);
-            if let Some(share) = share.take() { share(&sealed); }
+            if let Some(share) = share.take() {
+                share(&sealed);
+            }
         }
-        let result = client.records_put(&token, &[sealed.clone()]).map_err(|e| e.message)?;
+        let result = client
+            .records_put(&token, &[sealed.clone()])
+            .map_err(|e| e.message)?;
         clock.observe_server(result.now);
-        if let Some(r) = result.rejected.first() { return Err(r.reason.clone()); }
+        if let Some(r) = result.rejected.first() {
+            return Err(r.reason.clone());
+        }
         let mut synced = self.synced.lock().unwrap();
         Self::advance_own(&mut synced, &result);
         if result.accepted.iter().any(|a| a.id == sealed.id) {
@@ -847,39 +1776,71 @@ impl Link {
             }
             // Taken: this is now the account's copy (catch-up skips what core wrote itself, by its stamp).
             // Nearby updates may already have advanced a position while the request was in flight.
-            if matches!(coll, "fv" | "cw" | "sk") {
-                if let Some(r) = records::open(&k, &sealed) { Self::apply_client_record(&mut synced, r); }
+            // Playlists and settings must take their value here too: their stamp alone would make every later
+            // catch-up skip the record, and this device would go on serving the value it held before.
+            if matches!(coll, "fv" | "cw" | "sk" | "pl" | "st") {
+                if let Some(r) = records::open(&k, &sealed) {
+                    Self::apply_client_record(&mut synced, r);
+                }
             } else {
-                if !self.in_app() || coll != "wp" { synced.stamps.insert((coll.to_string(), key.to_string()), stamp); }
+                if !self.in_app() || coll != "wp" {
+                    synced
+                        .stamps
+                        .insert((coll.to_string(), key.to_string()), stamp);
+                }
                 if matches!(coll, "lease" | "snap" | "core" | "cm" | "tv") {
-                    match value { Some(value) => { synced.shared.insert((coll.to_string(), key.to_string()), value); } None => { synced.shared.remove(&(coll.to_string(), key.to_string())); } }
+                    match value {
+                        Some(value) => synced.shared.insert((coll.to_string(), key.to_string()), value),
+                        None => synced.shared.remove(&(coll.to_string(), key.to_string())),
+                    };
                 }
             }
         }
         // A newer copy at the server (another core wrote it at the same moment): that one is the account's.
         drop(synced);
         if matches!(coll, "fv" | "cw") && result.accepted.iter().any(|a| a.id == sealed.id) {
-            if let Some(share) = share.take() { share(&sealed); }
+            if let Some(share) = share.take() {
+                share(&sealed);
+            }
         }
         for w in &result.stale {
             if let Some(r) = records::open(&k, w) {
                 let mut synced = self.synced.lock().unwrap();
                 // Playlists and settings take the winning copy too: only inserting its stamp would make
                 // every later catch-up skip it (held == incoming) and strand the loser's value locally.
-                if matches!(r.coll.as_str(), "wp" | "fv" | "cw" | "pl" | "st" | "sk") { Self::apply_client_record(&mut synced, r); continue; }
-                synced.stamps.insert((r.coll.clone(), r.key.clone()), r.stamp.clone());
+                if matches!(r.coll.as_str(), "wp" | "fv" | "cw" | "pl" | "st" | "sk") {
+                    Self::apply_client_record(&mut synced, r);
+                    continue;
+                }
+                synced
+                    .stamps
+                    .insert((r.coll.clone(), r.key.clone()), r.stamp.clone());
                 if matches!(r.coll.as_str(), "lease" | "snap" | "core" | "cm" | "tv") {
-                    match r.value { Some(v) => { synced.shared.insert((r.coll, r.key), v); } None => { synced.shared.remove(&(r.coll.clone(), r.key.clone())); } }
+                    match r.value {
+                        Some(v) => {
+                            synced.shared.insert((r.coll, r.key), v);
+                        }
+                        None => {
+                            synced.shared.remove(&(r.coll.clone(), r.key.clone()));
+                        }
+                    }
                 }
             }
         }
-        if matches!(coll, "wp" | "fv" | "cw" | "pl" | "st" | "sk" | "cm" | "tv") { self.save_synced(); }
+        if matches!(coll, "wp" | "fv" | "cw" | "pl" | "st" | "sk" | "cm" | "tv") {
+            self.save_synced();
+        }
         Ok(())
     }
 
     /// The server's clock, as core last saw it (ms), for judging how old a command is.
     pub fn server_now(&self) -> i64 {
-        self.clock.lock().unwrap().as_ref().map(|c| c.next()[..13].parse().unwrap_or_else(|_| now_ms())).unwrap_or_else(now_ms)
+        self.clock
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|c| c.next()[..13].parse().unwrap_or_else(|_| now_ms()))
+            .unwrap_or_else(now_ms)
     }
 
     /// Writes one record of [coll] under core's own id (its status, a command's result). Err: not signed in or refused.
@@ -887,31 +1848,61 @@ impl Link {
         let client = self.client.as_ref().ok_or("no account server")?;
         let (token, id, key) = {
             let s = self.saved.lock().unwrap();
-            let key: AccountKey = s.account_key.as_deref().and_then(crypto::key_from_text).ok_or("not signed in")?;
-            (s.token.clone().ok_or("not signed in")?, s.device_id.clone().ok_or("not signed in")?, key)
+            let key: AccountKey = s
+                .account_key
+                .as_deref()
+                .and_then(crypto::key_from_text)
+                .ok_or("not signed in")?;
+            (
+                s.token.clone().ok_or("not signed in")?,
+                s.device_id.clone().ok_or("not signed in")?,
+                key,
+            )
         };
         let clock_guard = self.clock.lock().unwrap();
         let clock = clock_guard.as_ref().ok_or("not signed in")?;
         let stamp = clock.next();
-        let result = client.records_put(&token, &[records::seal(&key, coll, &id, &stamp, Some(value))]).map_err(|e| e.message)?;
+        let result = client
+            .records_put(
+                &token,
+                &[records::seal(&key, coll, &id, &stamp, Some(value))],
+            )
+            .map_err(|e| e.message)?;
         clock.observe_server(result.now);
         Self::advance_own(&mut self.synced.lock().unwrap(), &result);
-        match result.rejected.first() { Some(r) => Err(r.reason.clone()), None => Ok(()) }
+        match result.rejected.first() {
+            Some(r) => Err(r.reason.clone()),
+            None => Ok(()),
+        }
     }
 
     fn publish(&self, client: &AccountClient) -> Result<(), jasktv_engine::account::AccountError> {
         let (token, id, key, secret, legacy_rev) = {
             let s = self.saved.lock().unwrap();
-            let key: AccountKey = s.account_key.as_deref().and_then(crypto::key_from_text).ok_or_else(|| missing("account key"))?;
-            (s.token.clone().ok_or_else(|| missing("token"))?, s.device_id.clone().ok_or_else(|| missing("device id"))?, key,
-             s.access_secret.clone(), s.record_rev)
+            let key: AccountKey = s
+                .account_key
+                .as_deref()
+                .and_then(crypto::key_from_text)
+                .ok_or_else(|| missing("account key"))?;
+            (
+                s.token.clone().ok_or_else(|| missing("token"))?,
+                s.device_id.clone().ok_or_else(|| missing("device id"))?,
+                key,
+                s.access_secret.clone(),
+                s.record_rev,
+            )
         };
         let clock_guard = self.clock.lock().unwrap();
         let clock = clock_guard.as_ref().expect("clock");
         self.catch_up(client, &token, &key, clock)?;
         self.save_synced();
-        if self.in_app() { return Ok(()); }
-        let mut urls: Vec<String> = Some(self.public_url.lock().unwrap().clone()).filter(|u| !u.is_empty()).into_iter().collect();
+        if self.in_app() {
+            return Ok(());
+        }
+        let mut urls: Vec<String> = Some(self.public_url.lock().unwrap().clone())
+            .filter(|u| !u.is_empty())
+            .into_iter()
+            .collect();
         // Our Tailscale address, if we're on a tailnet: devices of the account probe it after the
         // LAN addresses, so the server stays reachable over the internet through the tailnet
         // without any port forwarding (and without the account service carrying media).
@@ -929,7 +1920,13 @@ impl Link {
             "secret": secret,
             "capabilities": capabilities(&self.role),
         });
-        let held = self.synced.lock().unwrap().stamps.get(&("core".to_string(), id.clone())).cloned();
+        let held = self
+            .synced
+            .lock()
+            .unwrap()
+            .stamps
+            .get(&("core".to_string(), id.clone()))
+            .cloned();
         // Every write reaches every connected device: write only when something in it changed (or it's missing).
         let same = self.synced.lock().unwrap().core_record.as_ref() == Some(&record);
         if same && held.is_some() {
@@ -938,20 +1935,50 @@ impl Link {
             return Ok(());
         }
         let mut stamp = clock.next();
-        if held.as_deref().is_some_and(|h| h >= stamp.as_str()) { stamp = clock.next(); }
-        let result = client.records_put(&token, &[records::seal(&key, "core", &id, &stamp, Some(record.clone()))])?;
+        if held.as_deref().is_some_and(|h| h >= stamp.as_str()) {
+            stamp = clock.next();
+        }
+        let result = client.records_put(
+            &token,
+            &[records::seal(
+                &key,
+                "core",
+                &id,
+                &stamp,
+                Some(record.clone()),
+            )],
+        )?;
         clock.observe_server(result.now);
         Self::advance_own(&mut self.synced.lock().unwrap(), &result);
-        if result.accepted.iter().any(|a| a.id == records::id_of(&key, "core", &id)) {
+        if result
+            .accepted
+            .iter()
+            .any(|a| a.id == records::id_of(&key, "core", &id))
+        {
             let mut synced = self.synced.lock().unwrap();
             synced.core_record = Some(record);
             synced.stamps.insert(("core".into(), id.clone()), stamp);
         }
-        if let Some(r) = result.rejected.first() { eprintln!("jasktv-core: the account server refused core's record: {}", r.reason); }
+        if let Some(r) = result.rejected.first() {
+            eprintln!(
+                "jasktv-core: the account server refused core's record: {}",
+                r.reason
+            );
+        }
         // The first version wrote a sync v1 item, which no device reads: remove it once.
         if legacy_rev > 0 {
-            let gone = PushItem { kind: "core".into(), id: id.clone(), base_rev: legacy_rev, updated_at: now_ms(), deleted: true, data: None };
-            if client.push(&token, vec![gone]).is_ok() { self.saved.lock().unwrap().record_rev = 0; self.save(); }
+            let gone = PushItem {
+                kind: "core".into(),
+                id: id.clone(),
+                base_rev: legacy_rev,
+                updated_at: now_ms(),
+                deleted: true,
+                data: None,
+            };
+            if client.push(&token, vec![gone]).is_ok() {
+                self.saved.lock().unwrap().record_rev = 0;
+                self.save();
+            }
         }
         let email = self.saved.lock().unwrap().email.clone().unwrap_or_default();
         self.set_status(Status::SignedIn { email });
@@ -961,10 +1988,16 @@ impl Link {
     /// LAN records have their own seals. They never advance the account pull cursor or run admin commands.
     pub fn receive_records(&self, key: &AccountKey, batch: &[serde_json::Value]) {
         for v in batch {
-            let Ok(wire) = serde_json::from_value::<records::WireRecord>(v.clone()) else { continue };
-            let Some(record) = records::open(key, &wire) else { continue };
+            let Ok(wire) = serde_json::from_value::<records::WireRecord>(v.clone()) else {
+                continue;
+            };
+            let Some(record) = records::open(key, &wire) else {
+                continue;
+            };
             let mut synced = self.synced.lock().unwrap();
-            if !self.identity().is_some_and(|(_, k)| k == *key) { return; }
+            if !self.identity().is_some_and(|(_, k)| k == *key) {
+                return;
+            }
             Self::apply_client_record(&mut synced, record);
         }
     }
@@ -978,7 +2011,9 @@ impl Link {
             let stamp_held = synced.stamps.get(&at).is_some_and(|h| h >= &r.stamp);
             match r.value {
                 None => {
-                    if stamp_held { return; }
+                    if stamp_held {
+                        return;
+                    }
                     synced.stamps.insert(at.clone(), r.stamp);
                     synced.shared.remove(&at);
                 }
@@ -986,7 +2021,9 @@ impl Link {
                     let held = synced.shared.get(&at);
                     let held_stamp = synced.stamps.get(&at).map(String::as_str);
                     let merged = merge_skips_values(held, held_stamp, &v, &r.stamp);
-                    if !stamp_held { synced.stamps.insert(at.clone(), r.stamp); }
+                    if !stamp_held {
+                        synced.stamps.insert(at.clone(), r.stamp);
+                    }
                     synced.shared.insert(at, merged);
                 }
             }
@@ -994,37 +2031,93 @@ impl Link {
         }
         if matches!(r.coll.as_str(), "fv" | "cw") {
             let at = (r.coll, r.key);
-            if synced.stamps.get(&at).is_some_and(|held| held >= &r.stamp) { return; }
+            if synced.stamps.get(&at).is_some_and(|held| held >= &r.stamp) {
+                return;
+            }
             synced.stamps.insert(at.clone(), r.stamp);
-            match r.value { Some(v) => { synced.shared.insert(at, v); } None => { synced.shared.remove(&at); } }
+            match r.value {
+                Some(v) => {
+                    synced.shared.insert(at, v);
+                }
+                None => {
+                    synced.shared.remove(&at);
+                }
+            }
             return;
         }
         if r.coll == "wp" {
             let at = (r.coll, r.key.clone());
-            if synced.stamps.get(&at).is_some_and(|held| held >= &r.stamp) { return; }
-            let incoming_time = r.value.as_ref().and_then(|v| v["t"].as_i64())
-                .or_else(|| r.stamp.get(..13).and_then(|s| s.parse::<i64>().ok())).unwrap_or(0);
-            let pending_is_newer = synced.pending_positions.get(&r.key)
-                .and_then(|v| v["t"].as_i64()).is_some_and(|t| t > incoming_time);
+            if synced.stamps.get(&at).is_some_and(|held| held >= &r.stamp) {
+                return;
+            }
+            let incoming_time = r
+                .value
+                .as_ref()
+                .and_then(|v| v["t"].as_i64())
+                .or_else(|| r.stamp.get(..13).and_then(|s| s.parse::<i64>().ok()))
+                .unwrap_or(0);
+            let pending_is_newer = synced
+                .pending_positions
+                .get(&r.key)
+                .and_then(|v| v["t"].as_i64())
+                .is_some_and(|t| t > incoming_time);
             synced.stamps.insert(at, r.stamp);
-            if pending_is_newer { return; }
+            if pending_is_newer {
+                return;
+            }
             synced.pending_positions.remove(&r.key);
-            match r.value { Some(v) => { synced.positions.insert(r.key, v); } None => { synced.positions.remove(&r.key); } }
+            match r.value {
+                Some(v) => {
+                    synced.positions.insert(r.key, v);
+                }
+                None => {
+                    synced.positions.remove(&r.key);
+                }
+            }
             return;
         }
-        let map = match r.coll.as_str() { "pl" => &mut synced.playlists, "st" => &mut synced.settings, _ => return };
+        let map = match r.coll.as_str() {
+            "pl" => &mut synced.playlists,
+            "st" => &mut synced.settings,
+            _ => return,
+        };
         let at = (r.coll, r.key.clone());
-        if synced.stamps.get(&at).is_some_and(|held| held >= &r.stamp) { return; }
+        if synced.stamps.get(&at).is_some_and(|held| held >= &r.stamp) {
+            return;
+        }
         synced.stamps.insert(at, r.stamp);
-        match r.value { Some(v) => { map.insert(r.key, v); } None => { map.remove(&r.key); } }
+        match r.value {
+            Some(v) => {
+                map.insert(r.key, v);
+            }
+            None => {
+                map.remove(&r.key);
+            }
+        }
     }
 
-    fn catch_up(&self, client: &AccountClient, token: &str, key: &AccountKey, clock: &StampClock) -> Result<(), jasktv_engine::account::AccountError> {
+    fn catch_up(
+        &self,
+        client: &AccountClient,
+        token: &str,
+        key: &AccountKey,
+        clock: &StampClock,
+    ) -> Result<(), jasktv_engine::account::AccountError> {
         let since = self.synced.lock().unwrap().seq;
         let (got, seq) = client.records_all(token, key, clock, since)?;
-        let mut synced = self.synced.lock().unwrap();
-        self.apply_account(&mut synced, got);
-        synced.seq = synced.seq.max(seq);
+        let applied = got.len();
+        {
+            let mut synced = self.synced.lock().unwrap();
+            self.apply_account(&mut synced, got);
+            synced.seq = synced.seq.max(seq);
+        }
+        // Persist at once, whichever caller caught up (publish, a claim, the
+        // sign-in read): a crash before the next save must not re-read the
+        // account from an old point, and synced.json is what a relaunch loads.
+        self.save_synced();
+        if applied > 0 {
+            eprintln!("jasktv-core: account records: applied {applied} (catch-up point {seq})");
+        }
         Ok(())
     }
 
@@ -1034,24 +2127,51 @@ impl Link {
     fn advance_own(synced: &mut Synced, result: &records::PutResult) {
         let mut seqs: Vec<i64> = result.accepted.iter().map(|a| a.seq).collect();
         seqs.sort_unstable();
-        for q in seqs { if q == synced.seq + 1 { synced.seq = q } else if q > synced.seq { break } }
+        for q in seqs {
+            if q == synced.seq + 1 {
+                synced.seq = q
+            } else if q > synced.seq {
+                break;
+            }
+        }
     }
 
     /// Records the server pushed over the live connection (`{"t":"records","seq","records":[…]}`), taken in as a
     /// catch-up would take them, without reading the account again. False: they don't continue core's catch-up
     /// point (it missed something, or is behind), so nothing was taken and the caller catches up instead.
     pub fn take_pushed(&self, text: &str) -> bool {
-        let Ok(msg) = serde_json::from_str::<serde_json::Value>(text) else { return false };
-        let Some(list) = msg["records"].as_array() else { return false };
-        let Some((_, key)) = self.identity() else { return false };
-        let mut wires: Vec<records::WireRecord> = list.iter().filter_map(|v| serde_json::from_value(v.clone()).ok()).collect();
-        if wires.len() != list.len() || wires.iter().any(|w| w.seq <= 0) { return false; }
+        let Ok(msg) = serde_json::from_str::<serde_json::Value>(text) else {
+            return false;
+        };
+        let Some(list) = msg["records"].as_array() else {
+            return false;
+        };
+        let Some((_, key)) = self.identity() else {
+            return false;
+        };
+        let mut wires: Vec<records::WireRecord> = list
+            .iter()
+            .filter_map(|v| serde_json::from_value(v.clone()).ok())
+            .collect();
+        if wires.len() != list.len() || wires.iter().any(|w| w.seq <= 0) {
+            return false;
+        }
         wires.sort_by_key(|w| w.seq);
         let mut synced = self.synced.lock().unwrap();
         let mut cur = synced.seq;
-        for w in &wires { if w.seq == cur + 1 { cur = w.seq } else if w.seq > cur { return false } }
+        for w in &wires {
+            if w.seq == cur + 1 {
+                cur = w.seq
+            } else if w.seq > cur {
+                return false;
+            }
+        }
         let from = synced.seq;
-        let got: Vec<records::Record> = wires.iter().filter(|w| w.seq > from).filter_map(|w| records::open(&key, w)).collect();
+        let got: Vec<records::Record> = wires
+            .iter()
+            .filter(|w| w.seq > from)
+            .filter_map(|w| records::open(&key, w))
+            .collect();
         self.apply_account(&mut synced, got);
         synced.seq = cur;
         true
@@ -1060,18 +2180,43 @@ impl Link {
     /// Takes in records read from the account (a catch-up, or a push over the live connection).
     fn apply_account(&self, synced: &mut Synced, got: Vec<records::Record>) {
         for r in got {
-            if matches!(r.coll.as_str(), "pl" | "st" | "wp" | "fv" | "cw" | "sk") { Self::apply_client_record(synced, r); continue; }
+            if matches!(r.coll.as_str(), "pl" | "st" | "wp" | "fv" | "cw" | "sk") {
+                Self::apply_client_record(synced, r);
+                continue;
+            }
             let at = (r.coll.clone(), r.key.clone());
-            if synced.stamps.get(&at).is_some_and(|held| held >= &r.stamp) { continue; }
+            if synced.stamps.get(&at).is_some_and(|held| held >= &r.stamp) {
+                continue;
+            }
             synced.stamps.insert(at, r.stamp.clone());
-            if r.coll == "core" && Some(&r.key) == self.saved.lock().unwrap().device_id.as_ref() { synced.core_record = r.value.clone(); continue; }
+            if r.coll == "core" && Some(&r.key) == self.saved.lock().unwrap().device_id.as_ref() {
+                synced.core_record = r.value.clone();
+                continue;
+            }
             if matches!(r.coll.as_str(), "lease" | "snap" | "core" | "cm" | "tv") {
-                match r.value { Some(v) => { synced.shared.insert((r.coll, r.key), v); } None => { synced.shared.remove(&(r.coll, r.key)); } }
+                match r.value {
+                    Some(v) => {
+                        synced.shared.insert((r.coll, r.key), v);
+                    }
+                    None => {
+                        synced.shared.remove(&(r.coll, r.key));
+                    }
+                }
                 continue;
             }
             if r.coll == "cmd" {
-                let mine = self.saved.lock().unwrap().device_id.as_ref().is_some_and(|me| r.key.starts_with(&format!("{me}/")));
-                if let (true, Some(v)) = (mine, r.value) { if v.get("done").is_none_or(|d| d.is_null()) { synced.commands.push((r.key, v)); } }
+                let mine = self
+                    .saved
+                    .lock()
+                    .unwrap()
+                    .device_id
+                    .as_ref()
+                    .is_some_and(|me| r.key.starts_with(&format!("{me}/")));
+                if let (true, Some(v)) = (mine, r.value) {
+                    if v.get("done").is_none_or(|d| d.is_null()) {
+                        synced.commands.push((r.key, v));
+                    }
+                }
                 continue;
             }
         }
@@ -1079,32 +2224,57 @@ impl Link {
 }
 
 fn field_rank(v: &serde_json::Value, field: &str, src_field: &str) -> u8 {
-    if v.get(field).is_none_or(serde_json::Value::is_null) { return 0; }
-    match v.get(src_field).or_else(|| v.get("src")).and_then(serde_json::Value::as_str) {
+    if v.get(field).is_none_or(serde_json::Value::is_null) {
+        return 0;
+    }
+    match v
+        .get(src_field)
+        .or_else(|| v.get("src"))
+        .and_then(serde_json::Value::as_str)
+    {
         Some("model") => 1,
         _ => 2,
     }
 }
 
 fn field_src(v: &serde_json::Value, field: &str, src_field: &str) -> Option<&'static str> {
-    if v.get(field).is_none_or(serde_json::Value::is_null) { return None; }
-    Some(match v.get(src_field).or_else(|| v.get("src")).and_then(serde_json::Value::as_str) {
-        Some("model") => "model",
-        _ => "fp",
-    })
+    if v.get(field).is_none_or(serde_json::Value::is_null) {
+        return None;
+    }
+    Some(
+        match v
+            .get(src_field)
+            .or_else(|| v.get("src"))
+            .and_then(serde_json::Value::as_str)
+        {
+            Some("model") => "model",
+            _ => "fp",
+        },
+    )
 }
 
 /// Merges two "sk" skip records per field (`intro` and `credits` independently): fingerprint
 /// detections ("fp", or legacy unmarked) always outrank classifier proposals ("model"), and equal
 /// provenance resolves newest-stamp-wins.
-pub(crate) fn merge_skips_values(held: Option<&serde_json::Value>, held_stamp: Option<&str>, incoming: &serde_json::Value, in_stamp: &str) -> serde_json::Value {
+pub(crate) fn merge_skips_values(
+    held: Option<&serde_json::Value>,
+    held_stamp: Option<&str>,
+    incoming: &serde_json::Value,
+    in_stamp: &str,
+) -> serde_json::Value {
     let pick = |field: &str, prints: &str, src_field: &str| {
         let hr = held.map_or(0, |v| field_rank(v, field, src_field));
         let ir = field_rank(incoming, field, src_field);
         let take_in = ir > hr || (ir == hr && ir > 0 && held_stamp.is_none_or(|h| in_stamp > h));
         let src_val = if take_in { Some(incoming) } else { held };
-        let range = src_val.and_then(|v| v.get(field)).cloned().unwrap_or(serde_json::Value::Null);
-        let refs = src_val.and_then(|v| v.get(prints)).cloned().unwrap_or_else(|| json!([]));
+        let range = src_val
+            .and_then(|v| v.get(field))
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+        let refs = src_val
+            .and_then(|v| v.get(prints))
+            .cloned()
+            .unwrap_or_else(|| json!([]));
         let tag = src_val.and_then(|v| field_src(v, field, src_field));
         (range, refs, tag)
     };
@@ -1129,7 +2299,8 @@ fn rekey_uid(coll: &str, key: &str, from: &str, to: &str) -> Option<String> {
     match coll {
         "wp" => {
             let p: Vec<&str> = key.split('|').collect();
-            (p.len() >= 4 && p[2] == from).then(|| format!("{}|{}|{}|{}", p[0], p[1], to, p[3..].join("|")))
+            (p.len() >= 4 && p[2] == from)
+                .then(|| format!("{}|{}|{}|{}", p[0], p[1], to, p[3..].join("|")))
         }
         "fv" => {
             let p: Vec<&str> = key.split('|').collect();
@@ -1143,26 +2314,60 @@ fn rekey_uid(coll: &str, key: &str, from: &str, to: &str) -> Option<String> {
     }
 }
 
-fn missing(what: &str) -> jasktv_engine::account::AccountError {
-    jasktv_engine::account::AccountError { status: 0, code: "state".into(), message: format!("core's saved sign-in has no {what}") }
+/// Whether a core state file on disk is a complete account sign-in. Used before a Link is built
+/// (e.g. to decide whether a cached account-shaped API view may be served or preloaded).
+pub(crate) fn saved_signed_in(path: &std::path::Path) -> bool {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|t| serde_json::from_str::<Saved>(&t).ok())
+        .is_some_and(|s| account_complete(&s))
 }
 
-fn now_ms() -> i64 { SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0) }
+fn missing(what: &str) -> jasktv_engine::account::AccountError {
+    jasktv_engine::account::AccountError {
+        status: 0,
+        code: "state".into(),
+        message: format!("core's saved sign-in has no {what}"),
+    }
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
 
 /// "jasktv-core on <machine>".
 pub fn device_name() -> String {
-    let host = std::env::var("COMPUTERNAME").ok()
-        .or_else(|| std::fs::read_to_string("/etc/hostname").ok().map(|h| h.trim().to_string()))
+    let host = std::env::var("COMPUTERNAME")
+        .ok()
+        .or_else(|| {
+            std::fs::read_to_string("/etc/hostname")
+                .ok()
+                .map(|h| h.trim().to_string())
+        })
         .or_else(|| std::env::var("HOSTNAME").ok())
-        .filter(|h| !h.is_empty()).unwrap_or_else(|| "this machine".into());
+        .filter(|h| !h.is_empty())
+        .unwrap_or_else(|| "this machine".into());
     format!("jaskTV server on {host}")
 }
 
 /// The machine's address on its main network: the one used to reach the outside. A UDP "connect" sends nothing.
 /// What a core of [role] offers devices. A helper doesn't stream (no torrents, no Stremio add-on).
 pub fn capabilities(role: &str) -> Vec<&'static str> {
-    let mut c = vec!["xtream-cache", "guide", "guide-extra", "tmdb", "images", "deltas", "meta"];
-    if role != "helper" { c.extend(["live-cache", "releases", "play", "stremio", "library"]); }
+    let mut c = vec![
+        "xtream-cache",
+        "guide",
+        "guide-extra",
+        "tmdb",
+        "images",
+        "deltas",
+        "meta",
+    ];
+    if role != "helper" {
+        c.extend(["live-cache", "releases", "play", "stremio", "library"]);
+    }
     c
 }
 
@@ -1171,18 +2376,33 @@ pub fn capabilities(role: &str) -> Vec<&'static str> {
 fn tailnet_ip() -> Option<String> {
     static IP: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     IP.get_or_init(|| {
-        let out = std::process::Command::new("tailscale").args(["ip", "-4"]).output().ok()?;
-        if !out.status.success() { return None; }
+        let mut ts_cmd = std::process::Command::new("tailscale");
+        ts_cmd.args(["ip", "-4"]);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            ts_cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW: no console flash from this GUI app
+        }
+        let out = ts_cmd.output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
         let text = String::from_utf8_lossy(&out.stdout);
-        text.lines().next().map(|l| l.trim().to_string()).filter(|s| s.parse::<std::net::Ipv4Addr>().is_ok())
-    }).clone()
+        text.lines()
+            .next()
+            .map(|l| l.trim().to_string())
+            .filter(|s| s.parse::<std::net::Ipv4Addr>().is_ok())
+    })
+    .clone()
 }
 
 pub fn lan_addresses() -> Vec<String> {
     let mut out = Vec::new();
     if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
         if sock.connect("192.0.2.1:9").is_ok() {
-            if let Ok(addr) = sock.local_addr() { out.push(addr.ip().to_string()); }
+            if let Ok(addr) = sock.local_addr() {
+                out.push(addr.ip().to_string());
+            }
         }
     }
     out
@@ -1197,4 +2417,808 @@ fn restrict(path: &std::path::Path) {
     }
     #[cfg(not(unix))]
     let _ = path;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    fn valid_key() -> String {
+        crypto::key_to_text(&[7u8; 32])
+    }
+
+    fn complete_saved() -> Saved {
+        Saved {
+            access_secret: "access-secret-for-tests".into(),
+            server: Some("https://example.invalid".into()),
+            token: Some("jt1.test.token".into()),
+            device_id: Some("device-1".into()),
+            email: Some("tv@example.invalid".into()),
+            account_key: Some(valid_key()),
+            tag: "tagtag12".into(),
+            ..Default::default()
+        }
+    }
+
+    fn test_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "jasktv-link-test-{name}-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A Link loaded from a written state file in a fresh temp dir. No network is touched:
+    /// load only reads files (the account client is just an address until run/login).
+    fn load_saved(name: &str, saved: Saved, server: &str) -> (PathBuf, Arc<Link>) {
+        let dir = test_dir(name);
+        let path = dir.join("jasktv-core-state.json");
+        std::fs::write(&path, serde_json::to_string(&saved).unwrap()).unwrap();
+        (dir.clone(), Link::load(path, server, 7000, "full", vec![]))
+    }
+
+    /// An account server that accepts every record written to it, for `count` requests.
+    fn accepting_server(count: usize) -> String {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for seq in 1..=count {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = v.trim().parse().unwrap();
+                    }
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                let sent: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                let accepted: Vec<_> = sent["records"].as_array().unwrap().iter()
+                    .map(|r| serde_json::json!({ "id": r["id"], "seq": seq }))
+                    .collect();
+                let reply = serde_json::json!({ "seq": seq, "accepted": accepted, "stale": [], "now": now_ms() }).to_string();
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len()).unwrap();
+            }
+        });
+        url
+    }
+
+    /// A setting changed while signed in must read back changed, here and after a restart: keeping only
+    /// its stamp left the old value in place for good, as catch-up then skips the record.
+    #[test]
+    fn accepted_settings_and_playlists_replace_the_local_value() {
+        let url = accepting_server(4);
+        let (dir, link) = load_saved("accepted", Saved { server: Some(url.clone()), ..complete_saved() }, &url);
+        for value in [1, 2] {
+            link.put_record("st", "desktop.subtitles", serde_json::json!(value)).unwrap();
+            assert_eq!(link.synced(|s| s.settings.get("desktop.subtitles").cloned()), Some(serde_json::json!(value)));
+        }
+        link.put_record("pl", "p1", serde_json::json!({ "name": "One" })).unwrap();
+        assert!(link.synced(|s| s.playlists.contains_key("p1")));
+        link.remove_and_share("st", "desktop.subtitles", |_| {}).unwrap();
+        assert!(link.synced(|s| !s.settings.contains_key("desktop.subtitles")));
+        drop(link);
+        let link = Link::load(dir.join("jasktv-core-state.json"), &url, 7000, "full", vec![]);
+        assert!(link.synced(|s| s.playlists.contains_key("p1")), "kept across a restart");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn gate_and_load_status() {
+        let complete = complete_saved();
+        assert_eq!(account_gate(&complete), (true, false));
+        assert!(
+            matches!(load_status(true, &complete), Status::SignedIn { email } if email == "tv@example.invalid")
+        );
+        assert!(
+            matches!(load_status(false, &complete), Status::Standalone),
+            "no account configured: standalone whatever is saved"
+        );
+        // Every missing or unusable piece makes the saved sign-in partial, never signed in.
+        for broken in [
+            Saved {
+                token: None,
+                ..complete.clone()
+            },
+            Saved {
+                device_id: None,
+                ..complete.clone()
+            },
+            Saved {
+                email: None,
+                ..complete.clone()
+            },
+            Saved {
+                account_key: None,
+                ..complete.clone()
+            },
+            Saved {
+                account_key: Some("not-a-key".into()),
+                ..complete.clone()
+            },
+        ] {
+            assert_eq!(account_gate(&broken), (false, true));
+            assert!(matches!(load_status(true, &broken), Status::Waiting(_)));
+        }
+        // Nothing saved at all is neither complete nor partial: pair straight away.
+        assert_eq!(account_gate(&Saved::default()), (false, false));
+        assert!(matches!(
+            load_status(true, &Saved::default()),
+            Status::Waiting(_)
+        ));
+        // A leftover legacy revision alone still counts as partial state to clear.
+        assert_eq!(
+            account_gate(&Saved {
+                record_rev: 3,
+                ..Default::default()
+            }),
+            (false, true)
+        );
+    }
+
+    #[test]
+    fn load_from_disk_signed_in_only_when_complete() {
+        let (dir, link) = load_saved("complete", complete_saved(), "https://example.invalid");
+        assert!(
+            matches!(link.status(), Status::SignedIn { email } if email == "tv@example.invalid")
+        );
+        {
+            let s = link.saved.lock().unwrap();
+            assert_eq!(account_gate(&s), (true, false));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let mut partial = complete_saved();
+        partial.account_key = Some("junk".into());
+        let (dir, link) = load_saved("partial", partial, "https://example.invalid");
+        assert!(
+            matches!(link.status(), Status::Waiting(_)),
+            "an unusable account key is not signed in"
+        );
+        {
+            let s = link.saved.lock().unwrap();
+            assert_eq!(account_gate(&s), (false, true));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Saved for a different account server: start over there (state wiped, tag remade).
+        let (dir, link) = load_saved(
+            "other-server",
+            complete_saved(),
+            "https://other.example.invalid",
+        );
+        assert!(matches!(link.status(), Status::Waiting(_)));
+        {
+            let s = link.saved.lock().unwrap();
+            assert!(
+                s.token.is_none()
+                    && s.device_id.is_none()
+                    && s.email.is_none()
+                    && s.account_key.is_none()
+            );
+            assert!(!s.tag.is_empty());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let (dir, link) = load_saved("standalone", complete_saved(), "");
+        assert!(matches!(link.status(), Status::Standalone));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn logout_clears_account_preserves_tag_and_local_records() {
+        let (dir, link) = load_saved("logout", complete_saved(), "");
+        {
+            let mut sy = link.synced.lock().unwrap();
+            // Account-synced copies (not queued in pending): dropped on logout, not demoted.
+            sy.playlists.insert(
+                "account-pl".into(),
+                serde_json::json!({ "url": "http://account-provider.example" }),
+            );
+            sy.settings
+                .insert("tmdbKey".into(), serde_json::json!("account-tmdb-key"));
+            sy.settings
+                .insert("omdbKey".into(), serde_json::json!("account-omdb-key"));
+            sy.positions.insert(
+                "p|movie|account-pl|1".into(),
+                serde_json::json!({ "p": 5, "t": 1 }),
+            );
+            sy.shared.insert(
+                ("fv".into(), "show|tmdb|93740".into()),
+                serde_json::json!(true),
+            );
+            // Records written while signed out: queued in pending before the reset, so they stay.
+            sy.playlists.insert(
+                "pl1".into(),
+                serde_json::json!({ "url": "http://provider.example" }),
+            );
+            sy.pending.insert(
+                ("pl".into(), "pl1".into()),
+                Some(serde_json::json!({ "url": "http://provider.example" })),
+            );
+            sy.settings
+                .insert("localSetting".into(), serde_json::json!("local-value"));
+            sy.pending.insert(
+                ("st".into(), "localSetting".into()),
+                Some(serde_json::json!("local-value")),
+            );
+            sy.positions.insert(
+                "p|movie|pl1|42".into(),
+                serde_json::json!({ "p": 10, "t": 123 }),
+            );
+            sy.pending.insert(
+                ("wp".into(), "p|movie|pl1|42".into()),
+                Some(serde_json::json!({ "p": 10, "t": 123 })),
+            );
+            sy.pending_positions.insert(
+                "p|movie|pl1|42".into(),
+                serde_json::json!({ "p": 11, "t": 124 }),
+            );
+            sy.shared.insert(
+                ("fv".into(), "show|tmdb|123".into()),
+                serde_json::json!(true),
+            );
+            sy.pending.insert(
+                ("fv".into(), "show|tmdb|123".into()),
+                Some(serde_json::json!(true)),
+            );
+            // A pending_positions entry with no pending record is not a pending local write: dropped.
+            sy.positions.insert(
+                "p|movie|pl1|99".into(),
+                serde_json::json!({ "p": 1, "t": 9 }),
+            );
+            sy.pending_positions.insert(
+                "p|movie|pl1|99".into(),
+                serde_json::json!({ "p": 1, "t": 9 }),
+            );
+        }
+        link.save_synced();
+        let old_secret = link.saved.lock().unwrap().access_secret.clone();
+        let epoch = link.run_epoch.load(Ordering::SeqCst);
+        link.logout().unwrap(); // no account client configured: no network
+        {
+            let s = link.saved.lock().unwrap();
+            assert!(
+                s.token.is_none()
+                    && s.device_id.is_none()
+                    && s.email.is_none()
+                    && s.account_key.is_none()
+                    && s.server.is_none()
+                    && s.record_rev == 0
+            );
+            assert_eq!(s.tag, "tagtag12", "the stamp tag survives logout");
+            assert!(!s.access_secret.is_empty() && s.access_secret != old_secret);
+        }
+        assert!(matches!(link.status(), Status::Standalone));
+        assert!(
+            link.woke_since(epoch),
+            "logout wakes the run loop so a fresh code is minted at once"
+        );
+        // Only the pre-existing pending local writes stay, queued to seed the account on the
+        // next sign-in; every account-synced copy is dropped, not turned into a local record.
+        link.synced(|sy| {
+            assert!(
+                sy.playlists.contains_key("pl1") && !sy.playlists.contains_key("account-pl"),
+                "account playlist dropped, pending local playlist kept"
+            );
+            assert_eq!(
+                sy.pending.get(&("pl".into(), "pl1".into())),
+                Some(&Some(
+                    serde_json::json!({ "url": "http://provider.example" })
+                ))
+            );
+            assert!(!sy.pending.contains_key(&("pl".into(), "account-pl".into())));
+            assert!(
+                sy.settings.contains_key("localSetting")
+                    && !sy.settings.contains_key("tmdbKey")
+                    && !sy.settings.contains_key("omdbKey"),
+                "account TMDB/OMDb keys dropped, pending local setting kept"
+            );
+            assert_eq!(
+                sy.pending.get(&("st".into(), "localSetting".into())),
+                Some(&Some(serde_json::json!("local-value")))
+            );
+            assert!(!sy.pending.contains_key(&("st".into(), "tmdbKey".into())));
+            assert!(
+                sy.positions.contains_key("p|movie|pl1|42")
+                    && !sy.positions.contains_key("p|movie|account-pl|1")
+                    && !sy.positions.contains_key("p|movie|pl1|99"),
+                "account progress and pending_positions-only progress dropped"
+            );
+            assert_eq!(
+                sy.positions.get("p|movie|pl1|42"),
+                Some(&serde_json::json!({ "p": 11, "t": 124 })),
+                "the latest pending position wins for a pending wp record"
+            );
+            assert_eq!(
+                sy.pending_positions.get("p|movie|pl1|42"),
+                Some(&serde_json::json!({ "p": 11, "t": 124 }))
+            );
+            assert!(!sy.pending_positions.contains_key("p|movie|pl1|99"));
+            assert!(sy
+                .pending
+                .contains_key(&("wp".into(), "p|movie|pl1|42".into())));
+            assert!(
+                sy.shared
+                    .contains_key(&("fv".into(), "show|tmdb|123".into()))
+                    && !sy
+                        .shared
+                        .contains_key(&("fv".into(), "show|tmdb|93740".into())),
+                "pending local watchlist stays, account watchlist dropped"
+            );
+        });
+        let saved_synced = std::fs::read_to_string(dir.join("synced.json")).unwrap();
+        assert!(saved_synced.contains("pl1"));
+        assert!(
+            !saved_synced.contains("account-provider.example")
+                && !saved_synced.contains("account-tmdb-key")
+                && !saved_synced.contains("account-omdb-key"),
+            "dropped account copies are not persisted either"
+        );
+        let on_disk: Saved = serde_json::from_str(
+            &std::fs::read_to_string(dir.join("jasktv-core-state.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            on_disk.token.is_none() && on_disk.account_key.is_none() && on_disk.tag == "tagtag12"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_account_shared_data_is_gated_when_signed_out() {
+        let dir = test_dir("stale-shared");
+        let path = dir.join("jasktv-core-state.json");
+        std::fs::write(&path, serde_json::to_string(&Saved::default()).unwrap()).unwrap();
+        let synced = serde_json::json!({
+            "pl": {
+                "account-pl": { "url": "http://account-provider.example" },
+                "local-pl": { "url": "http://local-provider.example" }
+            },
+            "st": { "tmdbKey": "account-tmdb-key", "omdbKey": "account-omdb-key", "localSetting": "local-value" },
+            "wp": { "p|movie|pl1|1": { "p": 5, "t": 1 }, "p|movie|pl1|2": { "p": 9, "t": 2 } },
+            "pendingWp": {},
+            "pending": [
+                ["pl", "local-pl", { "url": "http://local-provider.example" }],
+                ["st", "localSetting", "local-value"],
+                ["fv", "show|tmdb|123", true],
+                ["wp", "p|movie|pl1|2", { "p": 9, "t": 2 }]
+            ],
+            "shared": [
+                ["fv", "show|tmdb|93740", true],
+                ["fv", "show|tmdb|123", true],
+                ["core", "pc-1", { "name": "PC", "addresses": ["192.168.20.28"], "port": 7000, "secret": "old-secret" }],
+                ["lease", "x", {}]
+            ]
+        });
+        std::fs::write(dir.join("synced.json"), synced.to_string()).unwrap();
+        let link = Link::load(path, "https://example.invalid", 7000, "full", vec![]);
+        assert!(matches!(link.status(), Status::Waiting(_)));
+        link.synced(|sy| {
+            assert!(
+                !sy.playlists.contains_key("account-pl") && sy.playlists.contains_key("local-pl"),
+                "stale account playlist is not restored; pending local playlist survives"
+            );
+            assert!(
+                !sy.settings.contains_key("tmdbKey")
+                    && !sy.settings.contains_key("omdbKey")
+                    && sy.settings.contains_key("localSetting"),
+                "stale account TMDB/OMDb keys are not restored; pending local setting survives"
+            );
+            assert!(
+                !sy.shared
+                    .contains_key(&("fv".into(), "show|tmdb|93740".into())),
+                "stale account watchlist is not restored while signed out"
+            );
+            assert!(
+                sy.shared
+                    .contains_key(&("fv".into(), "show|tmdb|123".into())),
+                "a local watchlist record queued in pending survives"
+            );
+            assert!(!sy.shared.keys().any(|(c, _)| c == "core" || c == "lease"));
+            assert!(
+                !sy.positions.contains_key("p|movie|pl1|1"),
+                "stale account progress is not restored"
+            );
+            assert!(
+                sy.positions.contains_key("p|movie|pl1|2"),
+                "local pending progress survives"
+            );
+        });
+        assert!(
+            link.servers().is_empty(),
+            "no LAN core secret is exposed while signed out"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn signed_in_core_keeps_account_shared_records_and_servers() {
+        let dir = test_dir("signed-shared");
+        let path = dir.join("jasktv-core-state.json");
+        std::fs::write(&path, serde_json::to_string(&complete_saved()).unwrap()).unwrap();
+        let synced = serde_json::json!({
+            "pl": { "account-pl": { "url": "http://account-provider.example" } },
+            "st": { "tmdbKey": "account-tmdb-key", "omdbKey": "account-omdb-key" },
+            "wp": { "p|movie|pl1|1": { "p": 5, "t": 1 } }, "pendingWp": {},
+            "pending": [],
+            "shared": [
+                ["fv", "show|tmdb|93740", true],
+                ["core", "pc-1", { "name": "PC", "addresses": ["192.168.20.28"], "port": 7000, "secret": "lan-secret" }]
+            ]
+        });
+        std::fs::write(dir.join("synced.json"), synced.to_string()).unwrap();
+        let link = Link::load(path, "https://example.invalid", 7000, "full", vec![]);
+        assert!(matches!(link.status(), Status::SignedIn { .. }));
+        link.synced(|sy| {
+            assert!(
+                sy.playlists.contains_key("account-pl"),
+                "signed in: account playlist loads"
+            );
+            assert!(
+                sy.settings.contains_key("tmdbKey") && sy.settings.contains_key("omdbKey"),
+                "signed in: account TMDB/OMDb keys load"
+            );
+            assert!(sy
+                .shared
+                .contains_key(&("fv".into(), "show|tmdb|93740".into())));
+            assert!(sy.shared.contains_key(&("core".into(), "pc-1".into())));
+            assert!(sy.positions.contains_key("p|movie|pl1|1"));
+        });
+        assert_eq!(
+            link.servers(),
+            vec![(
+                "http://192.168.20.28:7000".to_string(),
+                "lan-secret".to_string()
+            )]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn synced_seq_persists_for_the_saved_sign_in_only() {
+        // Signed in on load: the saved catch-up point is restored (and re-saved), so a
+        // restart does not re-read every account record from zero.
+        let dir = test_dir("synced-seq");
+        let path = dir.join("jasktv-core-state.json");
+        std::fs::write(&path, serde_json::to_string(&complete_saved()).unwrap()).unwrap();
+        std::fs::write(dir.join("synced.json"), serde_json::json!({ "seq": 42, "pl": {}, "st": {}, "wp": {}, "pendingWp": {}, "pending": [], "shared": [] }).to_string()).unwrap();
+        let link = Link::load(
+            path.clone(),
+            "https://example.invalid",
+            7000,
+            "full",
+            vec![],
+        );
+        assert_eq!(
+            link.synced(|s| s.seq),
+            42,
+            "the saved sequence is the catch-up point"
+        );
+        link.synced.lock().unwrap().seq = 43;
+        link.save_synced();
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("synced.json")).unwrap())
+                .unwrap();
+        assert_eq!(saved["seq"], 43, "catch-up advances the persisted sequence");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Signed out on load: a stale sequence in the file is never trusted (it belongs to
+        // the previous sign-in; trusting it could skip the new account's records forever).
+        let dir = test_dir("synced-seq-signed-out");
+        let path = dir.join("jasktv-core-state.json");
+        std::fs::write(&path, serde_json::to_string(&Saved::default()).unwrap()).unwrap();
+        std::fs::write(dir.join("synced.json"), serde_json::json!({ "seq": 42, "pl": {}, "st": {}, "wp": {}, "pendingWp": {}, "pending": [], "shared": [] }).to_string()).unwrap();
+        let link = Link::load(path, "https://example.invalid", 7000, "full", vec![]);
+        assert_eq!(link.synced(|s| s.seq), 0, "signed out: catch up from zero");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deferral_ends_on_sign_in_epoch_move() {
+        let span = Duration::from_secs(600);
+        // Ordinary relaunch: the epoch never moves, the full span waits.
+        assert!(!deferral_over(0, 0, Duration::from_secs(599), span));
+        assert!(deferral_over(0, 0, Duration::from_secs(600), span));
+        // A sign-in during the wait ends it at once, however little elapsed.
+        assert!(deferral_over(0, 1, Duration::ZERO, span));
+        assert!(deferral_over(7, 8, Duration::from_secs(3), span));
+    }
+
+    #[test]
+    fn embedded_deferrals_are_staggered_provider_first() {
+        let spans = [
+            embedded_deferral(DeferredJob::ProviderLists),
+            embedded_deferral(DeferredJob::Matcher),
+            embedded_deferral(DeferredJob::Slots),
+            embedded_deferral(DeferredJob::Guides),
+        ];
+        assert_eq!(spans[0], Duration::from_secs(600));
+        assert!(
+            spans.windows(2).all(|w| w[0] < w[1]),
+            "no two heavy passes share a start: {spans:?}"
+        );
+    }
+
+    #[test]
+    fn same_account_sign_in_keeps_the_catch_up_point_new_account_resets_it() {
+        let previous = complete_saved();
+        assert!(same_account_sign_in(
+            &previous,
+            Some("device-1"),
+            Some("tv@example.invalid")
+        ));
+        assert!(!same_account_sign_in(
+            &previous,
+            Some("device-2"),
+            Some("tv@example.invalid")
+        ));
+        assert!(!same_account_sign_in(
+            &previous,
+            Some("device-1"),
+            Some("other@example.invalid")
+        ));
+        assert!(!same_account_sign_in(
+            &Saved::default(),
+            Some("device-1"),
+            Some("tv@example.invalid")
+        ));
+    }
+
+    #[test]
+    fn begin_sign_in_catchup_bumps_epoch_and_resets_a_new_account() {
+        // New account: the epoch moves (deferred passes wake and catch up at
+        // once), the old catch-up point and account copies are dropped so the
+        // account is re-read from zero, and pending local writes stay.
+        let (dir, link) = load_saved("catchup-new", complete_saved(), "https://example.invalid");
+        {
+            let mut sy = link.synced.lock().unwrap();
+            sy.seq = 42;
+            sy.playlists
+                .insert("old-pl".into(), serde_json::json!({ "url": "http://old.example" }));
+            sy.pending.insert(
+                ("pl".into(), "local-pl".into()),
+                Some(serde_json::json!({ "url": "http://local.example" })),
+            );
+        }
+        let previous = link.saved.lock().unwrap().clone();
+        {
+            let mut s = link.saved.lock().unwrap();
+            s.device_id = Some("device-2".into());
+            s.email = Some("other@example.invalid".into());
+        }
+        let epoch = link.sign_in_epoch();
+        link.begin_sign_in_catchup(&previous);
+        assert_eq!(link.sign_in_epoch(), epoch + 1, "deferred passes wake");
+        link.synced(|sy| {
+            assert_eq!(sy.seq, 0, "a new account re-reads from zero");
+            assert!(
+                !sy.playlists.contains_key("old-pl"),
+                "old account copies are dropped"
+            );
+            assert!(
+                sy.playlists.contains_key("local-pl"),
+                "pending local playlist kept"
+            );
+            assert!(sy.pending.contains_key(&("pl".into(), "local-pl".into())));
+        });
+
+        // Same account signing in again: the epoch still moves, but the
+        // incremental catch-up point is kept.
+        let (dir2, link2) =
+            load_saved("catchup-same", complete_saved(), "https://example.invalid");
+        link2.synced.lock().unwrap().seq = 42;
+        let previous = link2.saved.lock().unwrap().clone();
+        let epoch = link2.sign_in_epoch();
+        link2.begin_sign_in_catchup(&previous);
+        assert_eq!(link2.sign_in_epoch(), epoch + 1);
+        assert_eq!(
+            link2.synced(|sy| sy.seq),
+            42,
+            "same account: incremental point kept"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn logout_removes_account_only_shared_records() {
+        let (dir, link) = load_saved("logout-shared", complete_saved(), "");
+        {
+            let mut sy = link.synced.lock().unwrap();
+            // Account-synced watch state and server records (not in pending): dropped on logout.
+            sy.shared.insert(
+                ("fv".into(), "show|tmdb|93740".into()),
+                serde_json::json!(true),
+            );
+            sy.shared.insert(
+                ("core".into(), "pc-1".into()),
+                serde_json::json!({ "secret": "old" }),
+            );
+            // Local watch state queued in pending while signed out: kept.
+            sy.shared.insert(
+                ("fv".into(), "show|tmdb|123".into()),
+                serde_json::json!(true),
+            );
+            sy.pending.insert(
+                ("fv".into(), "show|tmdb|123".into()),
+                Some(serde_json::json!(true)),
+            );
+        }
+        link.logout().unwrap();
+        link.synced(|sy| {
+            assert!(
+                sy.shared
+                    .contains_key(&("fv".into(), "show|tmdb|123".into())),
+                "pending local watch state stays"
+            );
+            assert!(
+                !sy.shared
+                    .contains_key(&("fv".into(), "show|tmdb|93740".into())),
+                "account watchlist is dropped, not demoted"
+            );
+            assert!(
+                !sy.shared.contains_key(&("core".into(), "pc-1".into())),
+                "stale server record is dropped"
+            );
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn account_reset_drops_synced_records_keeps_only_pending() {
+        // The 401/stale-sign-in repair path (run loop) goes through clear_saved_account, like logout.
+        let (dir, link) = load_saved("reset", complete_saved(), "");
+        {
+            let mut sy = link.synced.lock().unwrap();
+            sy.playlists.insert(
+                "account-pl".into(),
+                serde_json::json!({ "url": "http://account-provider.example" }),
+            );
+            sy.settings
+                .insert("tmdbKey".into(), serde_json::json!("account-tmdb-key"));
+            sy.positions.insert(
+                "p|movie|account-pl|1".into(),
+                serde_json::json!({ "p": 5, "t": 1 }),
+            );
+            sy.shared.insert(
+                ("cw".into(), "main|show|tmdb|93740".into()),
+                serde_json::json!({ "t": 7 }),
+            );
+            sy.settings
+                .insert("localSetting".into(), serde_json::json!("local-value"));
+            sy.pending.insert(
+                ("st".into(), "localSetting".into()),
+                Some(serde_json::json!("local-value")),
+            );
+        }
+        link.clear_saved_account();
+        link.synced(|sy| {
+            assert!(
+                sy.playlists.is_empty()
+                    && !sy.settings.contains_key("tmdbKey")
+                    && sy.positions.is_empty()
+                    && sy.shared.is_empty(),
+                "reset drops account-synced settings/playlists/watch state"
+            );
+            assert_eq!(
+                sy.settings.get("localSetting"),
+                Some(&serde_json::json!("local-value")),
+                "a pre-existing pending local write survives the reset"
+            );
+            assert_eq!(sy.pending.len(), 1);
+            assert!(
+                sy.stamps.is_empty()
+                    && sy.seq == 0
+                    && sy.commands.is_empty()
+                    && sy.core_record.is_none()
+            );
+        });
+        let s = link.saved.lock().unwrap();
+        assert!(
+            s.token.is_none()
+                && s.email.is_none()
+                && s.account_key.is_none()
+                && s.tag == "tagtag12"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn logout_with_account_server_waits_and_wakes() {
+        // No token saved: logout touches no network (nothing to sign out remotely).
+        let mut saved = complete_saved();
+        saved.token = None;
+        let (dir, link) = load_saved("logout-waiting", saved, "https://example.invalid");
+        assert!(matches!(link.status(), Status::Waiting(_)));
+        let epoch = link.run_epoch.load(Ordering::SeqCst);
+        link.logout().unwrap();
+        assert!(matches!(link.status(), Status::Waiting(m) if m == "Starting sign-in…"));
+        assert!(link.woke_since(epoch));
+        assert_eq!(link.saved.lock().unwrap().tag, "tagtag12");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wait_run_since_returns_on_wake() {
+        let (dir, link) = load_saved("wake", Saved::default(), "");
+        // A wake that already landed since the epoch was read: return at once, not at timeout.
+        let epoch = link.run_epoch.load(Ordering::SeqCst);
+        link.wake_run();
+        let at = Instant::now();
+        link.wait_run_since(epoch, Duration::from_secs(30));
+        assert!(at.elapsed() < Duration::from_secs(5));
+        // A wake during the wait (the logout-during-publish case): return then.
+        let epoch = link.run_epoch.load(Ordering::SeqCst);
+        let other = link.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            other.wake_run();
+        });
+        let at = Instant::now();
+        link.wait_run_since(epoch, Duration::from_secs(30));
+        assert!(
+            at.elapsed() < Duration::from_secs(5),
+            "waited {:?}",
+            at.elapsed()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn normalize_pair_code_canonicalises_typed_codes() {
+        assert_eq!(normalize_pair_code("ab12-cd34"), "AB12CD34");
+        assert_eq!(normalize_pair_code(" AB12 CD34 "), "AB12CD34");
+        assert_eq!(normalize_pair_code("ab12/cd34"), "AB12CD34");
+        assert_eq!(normalize_pair_code(""), "");
+    }
+
+    #[test]
+    fn pair_codes_are_eight_unambiguous_characters() {
+        const ALPHABET: &[u8] = b"23456789ABCDEFGHJKMNPQRSTUVWXYZ";
+        for _ in 0..100 {
+            let code = pair_code();
+            assert_eq!(code.len(), 8);
+            assert!(code.bytes().all(|b| ALPHABET.contains(&b)));
+        }
+    }
+
+    #[test]
+    fn status_message_only_for_waiting_and_standalone() {
+        assert_eq!(
+            Status::Waiting("Starting sign-in…".into())
+                .message()
+                .as_deref(),
+            Some("Starting sign-in…")
+        );
+        let standalone = Status::Standalone.message().unwrap();
+        assert!(standalone.contains("No account server"));
+        // No message while a code is showing, and the signed-in address is never it.
+        assert_eq!(
+            Status::Pairing {
+                code: "AB12CD34".into(),
+                link: "https://example.invalid/pair".into(),
+                fingerprint: "123456".into()
+            }
+            .message(),
+            None
+        );
+        assert_eq!(
+            Status::SignedIn {
+                email: "tv@example.invalid".into()
+            }
+            .message(),
+            None
+        );
+    }
 }

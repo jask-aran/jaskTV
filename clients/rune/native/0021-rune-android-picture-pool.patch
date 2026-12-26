@@ -1,0 +1,303 @@
+rune-android-picture-pool, and what the port needed to compile for Android
+
+---
+ crates/rune-gpu/src/vulkan/allocator.rs       | 64 ++++++++++++++++---
+ crates/rune-gpu/src/vulkan/allocator_tests.rs | 47 +++++++++++++-
+ crates/rune-gpu/src/vulkan/device.rs          |  5 +-
+ crates/rune-gpu/src/vulkan/sync/trim.rs       |  1 +
+ .../rune-runtime/src/runtime/scroll/reveal.rs |  2 +-
+ crates/rune/src/platform/android/surface.rs   | 32 +++++-----
+ 6 files changed, 123 insertions(+), 28 deletions(-)
+
+diff --git a/crates/rune-gpu/src/vulkan/allocator.rs b/crates/rune-gpu/src/vulkan/allocator.rs
+index 0defee663b..0d8f1f518a 100644
+--- a/crates/rune-gpu/src/vulkan/allocator.rs
++++ b/crates/rune-gpu/src/vulkan/allocator.rs
+@@ -5,6 +5,10 @@
+ //!   outside the allocator mutex.
+ //! - **Tier 2 (`>= 256 KiB`):** Dedicated `VkMemoryDedicatedAllocateInfo` allocations capped at
+ //!   `min(maxMemAlloc / 8, 512)` host buffers and `min(maxMemAlloc / 4, 1024)` device images.
++//! - **Pictures (Android, up to `PICTURE_POOL_MAX`):** sampled-only images share `PICTURE_SLAB_SIZE`
++//!   slabs, and `PICTURE_SLABS_KEPT` empty ones stay warm until the app rests. A dedicated
++//!   `vkAllocateMemory` per picture made the kernel find, wipe and map fresh pages for every poster a
++//!   scroll brings in, and unmap them again as it left.
+ //! - **Global `maxMemoryAllocationCount` budget & RAII rollback (P1-7):** Every raw
+ //!   `vkAllocateMemory` call (all sizes) reserves a global slot and uses an RAII guard so any
+ //!   post-allocation error frees the `VkDeviceMemory` cleanly.
+@@ -27,6 +31,12 @@ pub const MAX_DEDICATED_DEVICE_IMAGES: u32 = 1024;
+ 
+ const GPU_ONLY_SLAB_SIZE: u64 = 4 * 1024 * 1024;
+ const HOST_SLAB_SIZE: u64 = 4 * 1024 * 1024;
++/// Slab size for sampled-only pictures (see [`AllocationKind::Picture`]).
++pub const PICTURE_SLAB_SIZE: u64 = 8 * 1024 * 1024;
++/// Largest picture that shares a slab: a `w780` backdrop with its mips fits, a full-width hero does not.
++pub const PICTURE_POOL_MAX: u64 = 2 * 1024 * 1024;
++/// Empty picture slabs kept for the next pictures instead of going back to the driver.
++pub const PICTURE_SLABS_KEPT: usize = 2;
+ const TLSF_MIN_BLOCK: u64 = 256;
+ const TLSF_SL_BITS: u32 = 4;
+ const TLSF_SL_COUNT: usize = 1 << TLSF_SL_BITS;
+@@ -75,7 +85,12 @@ pub fn compute_non_coherent_range(
+ pub enum MemoryClass { GpuOnly, Transient, HostUpload, HostReadback }
+ 
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+-pub enum AllocationKind { Buffer(vk::Buffer), Image(vk::Image) }
++pub enum AllocationKind {
++    Buffer(vk::Buffer),
++    Image(vk::Image),
++    /// An image that is only copied into and sampled (no attachment or storage use), so it can share memory.
++    Picture(vk::Image),
++}
+ 
+ impl AllocationKind {
+     #[inline]
+@@ -364,6 +379,12 @@ struct SlabPoolKey {
+     memory_type_index: u32,
+     linear: bool,
+     host_mapped: bool,
++    picture: bool,
++}
++
++impl SlabPoolKey {
++    /// Empty slabs this pool holds on to.
++    const fn kept(self) -> usize { if self.picture { PICTURE_SLABS_KEPT } else { 0 } }
+ }
+ 
+ struct Slab {
+@@ -378,6 +399,13 @@ struct Slab {
+ // synchronized via `VulkanAllocator`'s mutex and resource ownership.
+ unsafe impl Send for Slab {}
+ 
++/// Removes slab `pos` once it is empty and `kept` other empty slabs already stand by.
++fn take_spare(slabs: &mut Vec<Slab>, pos: usize, kept: usize) -> Option<FreedMemory> {
++    if !slabs[pos].pool.is_empty() || slabs.iter().filter(|s| s.pool.is_empty()).count() <= kept { return None; }
++    let removed = slabs.remove(pos);
++    Some(FreedMemory { memory: removed.memory, was_mapped: removed.mapped_ptr.is_some() })
++}
++
+ /// RAII rollback guard for a freshly allocated raw `VkDeviceMemory` + global slot.
+ struct RawMemoryGuard<'a> {
+     raw: &'a vk::Device,
+@@ -538,10 +566,11 @@ impl VulkanAllocator {
+         let wants_map = matches!(class, MemoryClass::HostUpload | MemoryClass::HostReadback);
+         let size = reqs.size.max(1);
+         let align = reqs.alignment.max(1);
+-        let slab_cap = if wants_map { HOST_SLAB_SIZE } else { GPU_ONLY_SLAB_SIZE };
++        let picture = !wants_map && matches!(kind, AllocationKind::Picture(_)) && size <= PICTURE_POOL_MAX;
++        let slab_cap = if picture { PICTURE_SLAB_SIZE } else if wants_map { HOST_SLAB_SIZE } else { GPU_ONLY_SLAB_SIZE };
+ 
+         let large_host_buf = wants_map && matches!(kind, AllocationKind::Buffer(_)) && size >= DEDICATED_THRESHOLD;
+-        let large_dev_img = !wants_map && matches!(kind, AllocationKind::Image(_)) && size >= DEDICATED_THRESHOLD;
++        let large_dev_img = !wants_map && !picture && !kind.is_linear() && size >= DEDICATED_THRESHOLD;
+ 
+         if self.supports_dedicated && (large_host_buf || large_dev_img) {
+             let (counter, cap) = if large_host_buf {
+@@ -568,7 +597,7 @@ impl VulkanAllocator {
+         }
+ 
+         // Tier 1: scan existing slabs lowest-address-first (ascending creation order).
+-        let key = SlabPoolKey { memory_type_index, linear: kind.is_linear(), host_mapped: wants_map };
++        let key = SlabPoolKey { memory_type_index, linear: kind.is_linear(), host_mapped: wants_map, picture };
+         {
+             let mut state = lock_unpoison(&self.state);
+             if let Some(slabs) = state.pools.get_mut(&key) {
+@@ -645,7 +674,7 @@ impl VulkanAllocator {
+         }
+         let mut dedicated_info = dedicated_kind.map(|k| match k {
+             AllocationKind::Buffer(buf) => vk::MemoryDedicatedAllocateInfo { buffer: buf, ..Default::default() },
+-            AllocationKind::Image(img) => vk::MemoryDedicatedAllocateInfo { image: img, ..Default::default() },
++            AllocationKind::Image(img) | AllocationKind::Picture(img) => vk::MemoryDedicatedAllocateInfo { image: img, ..Default::default() },
+         });
+         let mut alloc_info = vk::MemoryAllocateInfo {
+             allocation_size: size,
+@@ -693,10 +722,7 @@ impl VulkanAllocator {
+                 state.pools.get_mut(&key).and_then(|slabs| {
+                     let pos = slabs.iter().position(|s| s.id == slab_id)?;
+                     slabs[pos].pool.free(tlsf);
+-                    slabs[pos].pool.is_empty().then(|| {
+-                        let removed = slabs.remove(pos);
+-                        FreedMemory { memory: removed.memory, was_mapped: removed.mapped_ptr.is_some() }
+-                    })
++                    take_spare(slabs, pos, key.kept())
+                 })
+             }
+         };
+@@ -749,6 +775,26 @@ impl VulkanAllocator {
+         }
+     }
+ 
++    /// Hands every empty slab that was kept warm back to the driver (the app is at rest or going away).
++    pub(crate) fn release_empty(&self, raw: &vk::Device) {
++        for mem in self.take_empty() {
++            mem.destroy(raw, &self.live_vk_allocations);
++        }
++    }
++
++    fn take_empty(&self) -> Vec<FreedMemory> {
++        let mut state = lock_unpoison(&self.state);
++        let mut out = Vec::new();
++        for slabs in state.pools.values_mut() {
++            slabs.retain(|s| {
++                let empty = s.pool.is_empty();
++                if empty { out.push(FreedMemory { memory: s.memory, was_mapped: s.mapped_ptr.is_some() }); }
++                !empty
++            });
++        }
++        out
++    }
++
+     pub(crate) fn destroy_all(&self, raw: &vk::Device) {
+         let to_free: Vec<FreedMemory> = {
+             let mut state = lock_unpoison(&self.state);
+diff --git a/crates/rune-gpu/src/vulkan/allocator_tests.rs b/crates/rune-gpu/src/vulkan/allocator_tests.rs
+index 4b1d342def..0965757984 100644
+--- a/crates/rune-gpu/src/vulkan/allocator_tests.rs
++++ b/crates/rune-gpu/src/vulkan/allocator_tests.rs
+@@ -1,6 +1,6 @@
+ use super::{
+-    MemoryClass, TLSF_FL_COUNT, TLSF_SL_COUNT, TlsfAlloc, TlsfPool, VulkanAllocator, align_up,
+-    compute_non_coherent_range, vk,
++    MemoryClass, PICTURE_SLAB_SIZE, PICTURE_SLABS_KEPT, Slab, SlabPoolKey, TLSF_FL_COUNT, TLSF_SL_COUNT, TlsfAlloc, TlsfPool, VulkanAllocator, align_up,
++    compute_non_coherent_range, lock_unpoison, take_spare, vk,
+ };
+ 
+ const GIB: u64 = 1 << 30;
+@@ -292,3 +292,46 @@ fn find_memory_type_prefers_lazily_allocated_for_transient_and_falls_back() {
+     assert_eq!(minimal_alloc.find_memory_type(0b1, MemoryClass::Transient), Some((0, true)));
+     assert_eq!(minimal_alloc.find_memory_type(0, MemoryClass::Transient), None);
+ }
++
++fn picture_slab(id: u64) -> Slab {
++    Slab { id, memory: vk::DeviceMemory::null(), mapped_ptr: None, is_coherent: false, pool: TlsfPool::new(PICTURE_SLAB_SIZE) }
++}
++
++#[test]
++fn picture_slab_holds_a_screen_of_posters() {
++    // A `w342` poster and its mips, as RGBA, at Adreno's 64 KiB image alignment.
++    let mut pool = TlsfPool::new(PICTURE_SLAB_SIZE);
++    let poster = 342 * 513 * 4 * 4 / 3;
++    let mut live = Vec::new();
++    while let Some(a) = pool.allocate(poster, 64 * 1024) { assert_eq!(a.offset % (64 * 1024), 0); live.push(a); }
++    assert!(live.len() >= 7, "{} posters", live.len());
++    // The one that scrolls off makes room for the one that scrolls on.
++    pool.free(live.swap_remove(2));
++    assert!(pool.allocate(poster, 64 * 1024).is_some());
++}
++
++#[test]
++fn empty_picture_slabs_stay_warm_up_to_the_limit() {
++    let mut slabs: Vec<Slab> = (0..4).map(picture_slab).collect();
++    let held = slabs[3].pool.allocate(1024 * 1024, 4096).unwrap();
++    assert!(take_spare(&mut slabs, 3, PICTURE_SLABS_KEPT).is_none(), "a slab in use is never given back");
++    assert!(take_spare(&mut slabs, 0, PICTURE_SLABS_KEPT).is_some(), "a third empty slab is spare");
++    assert!(take_spare(&mut slabs, 0, PICTURE_SLABS_KEPT).is_none(), "two empty slabs stay");
++    assert_eq!(slabs.len(), 3);
++    slabs[2].pool.free(held);
++    assert!(take_spare(&mut slabs, 2, PICTURE_SLABS_KEPT).is_some());
++    // Every other pool still gives an empty slab straight back.
++    assert!(take_spare(&mut slabs, 0, 0).is_some());
++}
++
++#[test]
++fn rest_gives_back_empty_slabs_and_keeps_the_ones_in_use() {
++    let allocator = VulkanAllocator::new(vk::PhysicalDeviceMemoryProperties::default(), 64, 4096, false);
++    let key = SlabPoolKey { memory_type_index: 0, linear: false, host_mapped: false, picture: true };
++    let mut used = picture_slab(9);
++    used.pool.allocate(4096, 4096).unwrap();
++    lock_unpoison(&allocator.state).pools.insert(key, vec![picture_slab(1), used, picture_slab(2)]);
++    assert_eq!(allocator.take_empty().len(), 2);
++    let state = lock_unpoison(&allocator.state);
++    assert_eq!(state.pools[&key].iter().map(|s| s.id).collect::<Vec<_>>(), [9]);
++}
+diff --git a/crates/rune-gpu/src/vulkan/device.rs b/crates/rune-gpu/src/vulkan/device.rs
+index 9eade3c702..7080601fd5 100644
+--- a/crates/rune-gpu/src/vulkan/device.rs
++++ b/crates/rune-gpu/src/vulkan/device.rs
+@@ -492,8 +492,11 @@ impl VulkanDevice {
+         let reqs = unsafe { self.shared.raw.get_image_memory_requirements(raw) };
+         let is_transient = desc.usage.contains(TextureUsages::TRANSIENT_ATTACHMENT);
+         let mem_class = if is_transient { MemoryClass::Transient } else { MemoryClass::GpuOnly };
++        let only_sampled = desc.usage.contains(TextureUsages::TEXTURE_BINDING)
++            && (TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST | TextureUsages::COPY_SRC).contains(desc.usage);
++        let kind = if cfg!(target_os = "android") && only_sampled { AllocationKind::Picture(raw) } else { AllocationKind::Image(raw) };
+         // SAFETY: `self.shared.raw` owns `self.shared.allocator` and `raw`.
+-        let alloc = match unsafe { self.shared.allocator.allocate(&self.shared.raw, reqs, mem_class, AllocationKind::Image(raw)) } {
++        let alloc = match unsafe { self.shared.allocator.allocate(&self.shared.raw, reqs, mem_class, kind) } {
+             Ok(a) => a,
+             Err(err) => {
+                 // SAFETY: destroy unbound image on allocation failure.
+diff --git a/crates/rune-gpu/src/vulkan/sync/trim.rs b/crates/rune-gpu/src/vulkan/sync/trim.rs
+index ca04fac226..6b5354bd6f 100644
+--- a/crates/rune-gpu/src/vulkan/sync/trim.rs
++++ b/crates/rune-gpu/src/vulkan/sync/trim.rs
+@@ -162,6 +162,7 @@ fn trim_idle_pools(shared: &VulkanDeviceShared, rest: bool) -> bool {
+     let scratch_ok = shared.encoder_scratch.try_clear();
+     shared.command_pools.trim_to(&shared.raw, retain);
+     shared.descriptor_arena.trim_idle(&shared.raw, rest);
++    if rest { shared.allocator.release_empty(&shared.raw); }
+     ring.contended || ring.has_pinned || !scratch_ok
+ }
+ 
+diff --git a/crates/rune-runtime/src/runtime/scroll/reveal.rs b/crates/rune-runtime/src/runtime/scroll/reveal.rs
+index 75d52b5a52..e539d69f92 100644
+--- a/crates/rune-runtime/src/runtime/scroll/reveal.rs
++++ b/crates/rune-runtime/src/runtime/scroll/reveal.rs
+@@ -242,7 +242,7 @@ impl RuntimeCore {
+                         self.scroll.scrolls.get(&id).map_or(f64::NAN, |st| st.max)
+                     });
+                     let visible_at_aim = aim_y.is_finite()
+-                        && self.resolve_reveal_geometry(r).is_some_and(|g| {
++                        && self.resolve_reveal_geometry(r, exact_virtual).is_some_and(|g| {
+                             !g.estimated && {
+                                 let y = aim_y.clamp(0.0, g.max);
+                                 (scroll_edge::reveal(y, g.top, g.height, g.vis_viewport, g.margin) - y).abs() <= 0.5
+diff --git a/crates/rune/src/platform/android/surface.rs b/crates/rune/src/platform/android/surface.rs
+index 839a5450ce..9500a6bcfe 100644
+--- a/crates/rune/src/platform/android/surface.rs
++++ b/crates/rune/src/platform/android/surface.rs
+@@ -5,6 +5,8 @@
+ #![allow(unsafe_code)]
+ 
+ #[cfg(target_os = "android")]
++#[cfg(target_os = "android")]
++use std::time::{Duration, Instant};
+ use std::ffi::c_void;
+ #[cfg(target_os = "android")]
+ use std::sync::Arc;
+@@ -403,21 +405,21 @@ pub(crate) fn present_wait_budget(refresh_hz: Option<f64>) -> Duration {
+     }
+ }
+ 
+-/// Finite swapchain-acquire timeout (one-shot, re-armed per attempt in `draw.rs`):
+-/// without it a stalled SurfaceFlinger blocks `vkAcquireNextImageKHR` indefinitely on
+-/// the Choreographer/UI thread. `RUNE_ACQUIRE_TIMEOUT_MS` (1-16 ms, forwarded from
+-/// `debug.jasktv.acquirems` by the client) overrides for A/B runs; the 4 ms default
+-/// is stock.
+-#[cfg(target_os = "android")]
+-pub(crate) fn acquire_timeout() -> Duration {
+-    static TIMEOUT: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+-    *TIMEOUT.get_or_init(|| {
+-        rune_core::env::var("RUNE_ACQUIRE_TIMEOUT_MS")
+-            .and_then(|v| v.trim().parse::<u64>().ok())
+-            .map_or(Duration::from_millis(4), |ms| Duration::from_millis(ms.clamp(1, 16)))
+-    })
+-}
+-
++/// Finite swapchain-acquire timeout (one-shot, re-armed per attempt in `draw.rs`):
++/// without it a stalled SurfaceFlinger blocks `vkAcquireNextImageKHR` indefinitely on
++/// the Choreographer/UI thread. `RUNE_ACQUIRE_TIMEOUT_MS` (1-16 ms, forwarded from
++/// `debug.jasktv.acquirems` by the client) overrides for A/B runs; the 4 ms default
++/// is stock.
++#[cfg(target_os = "android")]
++pub(crate) fn acquire_timeout() -> Duration {
++    static TIMEOUT: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
++    *TIMEOUT.get_or_init(|| {
++        rune_core::env::var("RUNE_ACQUIRE_TIMEOUT_MS")
++            .and_then(|v| v.trim().parse::<u64>().ok())
++            .map_or(Duration::from_millis(4), |ms| Duration::from_millis(ms.clamp(1, 16)))
++    })
++}
++
+ /// Diagnostic counters for the bounded present-worker wait and swapchain acquisition.
+ /// Updated unconditionally (a few integer ops per frame); printed only while
+ /// [`present_diag_enabled`], as timeout lines and a 5 s rollup (`android present-diag`).

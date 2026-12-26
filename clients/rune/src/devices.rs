@@ -1,9 +1,9 @@
 //! The Devices sheet, Play on and Watch here use Android's LanLink commands.
 use crate::icons;
-use crate::ui::{black, c, clock_text, label, white};
+use crate::ui::{black, c, clock_text, label, tv_metrics, white, Tv};
 use crate::{net, Playing, State};
 use jasktv_core::CastItem;
-use rune::{col, el, icon, row, Color, Cursor, El, Key, KeyEvent, ScrollSpec, Tx, WakeKey};
+use rune::{col, el, icon, row, text_input, Color, Cursor, El, Icon, Key, KeyEvent, ScrollSpec, TextStyle, Tx, WakeKey};
 use serde_json::{json, Value};
 
 #[derive(Default)]
@@ -23,6 +23,23 @@ pub(crate) struct Devices {
     presence_at: f64,
     playing: Option<bool>,
     reported_focus: Option<bool>,
+    /// Text typed in the remote sheet's text-entry box before Send (phone controlling TV).
+    pub(crate) text_draft: rune::TextEdit,
+    /// Last text-entry presence signature sent to LAN peers (so opening/closing the TV keyboard
+    /// updates presence immediately even when nothing is playing).
+    reported_text: Option<String>,
+    /// Next time to scan /api/devices for a nearby remote-capable client while a TV keyboard is open.
+    candidates_at: f64,
+    /// (device id, display name) of the nearby client offered as the TV text-entry remote.
+    text_remote: Option<(String, String)>,
+    /// Bumped on every keyboard/sheet scanning transition, so a late candidate scan launched
+    /// for a prior keyboard session is recognised as stale and ignored.
+    candidates_gen: u64,
+    /// Whether the previous poll found the keyboard open with the Devices sheet closed.
+    scan_active: bool,
+    /// A remote-text Send is in flight; further Send presses are ignored until it answers
+    /// (or the sheet closes, which resets this in `close`).
+    text_sending: bool,
 }
 
 fn now() -> i64 {
@@ -52,18 +69,67 @@ pub fn poll(s: &mut State, tx: &mut Tx) {
                 s.devices.refresh = s.clock + 2.0;
                 if !s.devices.open { return; }
                 match result {
-                    Ok(rows) => s.devices.rows = Some(rows),
+                    Ok(rows) => {
+                        s.devices.rows = Some(rows);
+                        // Clear only the sticky fetch error: other notes (Text sent, Connection
+                        // lost) describe the LAN command path, which a successful list poll
+                        // says nothing about, and must survive it.
+                        if s.devices.note.as_deref() == Some("Couldn’t read devices. Trying again…") {
+                            s.devices.note = None;
+                        }
+                    }
                     Err(_) => s.devices.note = Some("Couldn’t read devices. Trying again…".into()),
                 }
             });
         }
         if !d.fetching { tx.wake_at_key(WakeKey::new(71), d.refresh); }
     }
+    // While a TV keyboard is open, look for a nearby trusted client that can type for this
+    // device, so the keyboard can offer to open the remote there. Any transition of the
+    // scanning condition (keyboard opens/closes, sheet opens/closes) bumps candidates_gen,
+    // drops the offered client and resets the timer, so a reopen never shows a stale offer
+    // and a late scan result from a prior session is ignored by generation, not just by the
+    // still-open check. WakeKey 72 keeps the rescan coming while the keyboard sits idle
+    // (key 71 is the sheet refresh).
+    let scanning = s.tv_keys && !s.devices.open;
+    if scanning != s.devices.scan_active {
+        s.devices.scan_active = scanning;
+        s.devices.candidates_gen += 1;
+        s.devices.text_remote = None;
+        s.devices.candidates_at = 0.0;
+    }
+    if scanning {
+        if s.clock >= s.devices.candidates_at {
+            s.devices.candidates_at = s.clock + 3.0;
+            let generation = s.devices.candidates_gen;
+            net::get(&s.handle, "/api/devices", move |s, result: Result<Vec<Value>, String>, _| {
+                let pick = result.ok().and_then(|rows| rows.into_iter().find_map(|d| {
+                    let near = d["near"] == true;
+                    let capable = d["presence"]["textRemote"] == true;
+                    if !near || !capable { return None; }
+                    let id = d["id"].as_str()?.to_string();
+                    let name = d["name"].as_str().filter(|n| !n.is_empty()).unwrap_or("device").to_string();
+                    Some((id, name))
+                }));
+                if generation == s.devices.candidates_gen && s.tv_keys && !s.devices.open {
+                    s.devices.text_remote = pick;
+                }
+            });
+        }
+        tx.wake_at_key(WakeKey::new(72), s.devices.candidates_at);
+    }
     let playing = s.play.as_ref().map(|p| p.playing());
-    if s.devices.reported_focus != Some(s.devices.focused) || s.devices.playing != playing || (playing.is_some() && s.clock >= s.devices.presence_at) {
+    let text_entry = crate::ui::tv_text_entry_presence(s);
+    // The field key rides along so a phone only sends text for the field still open here;
+    // including it in the signature also re-broadcasts promptly on a field switch.
+    let text_field = if text_entry.is_some() { s.tv_field_key } else { "" };
+    let text_sig = text_entry.as_ref().map(|(title, label, secure, text)| format!("{title}\u{1f}{label}\u{1f}{secure}\u{1f}{text_field}\u{1f}{text}"));
+    let text_changed = s.devices.reported_text != text_sig;
+    if s.devices.reported_focus != Some(s.devices.focused) || s.devices.playing != playing || text_changed || (playing.is_some() && s.clock >= s.devices.presence_at) {
         s.devices.reported_focus = Some(s.devices.focused);
         s.devices.playing = playing;
         s.devices.presence_at = s.clock + 1.0;
+        s.devices.reported_text = text_sig;
         let mut presence = s.play.as_ref().map(|p| {
             let item = current(s);
             json!({"title":p.item.title, "detail":p.item.subtitle, "kind":item.as_ref().map(|i| &i.kind),
@@ -71,6 +137,17 @@ pub fn poll(s: &mut State, tx: &mut Tx) {
                 "playing":playing, "at":now()})
         }).unwrap_or_else(|| json!({}));
         presence["remote"] = json!(s.devices.focused);
+        // Advertise this client as able to receive typed text from another device's remote.
+        presence["textRemote"] = json!(true);
+        if let Some((title, label, secure, text)) = &text_entry {
+            // "field" is only the field's key name (no content), so it is safe for secure
+            // fields too; the text itself is still never sent for those.
+            presence["textEntry"] = if *secure {
+                json!({"title": title, "label": label, "secure": true, "field": text_field})
+            } else {
+                json!({"title": title, "label": label, "secure": false, "field": text_field, "text": text})
+            };
+        }
         jasktv_core::set_presence(presence);
     }
 }
@@ -89,7 +166,18 @@ pub fn close(s: &mut State) {
     d.rows = None;
     d.pending = false;
     d.note = None;
+    d.text_draft = rune::TextEdit::new("");
+    d.text_sending = false;
     d.generation += 1;
+}
+
+/// The nearby remote-capable client offered by the TV keyboard, if one is connected.
+pub(crate) fn text_remote_target(s: &State) -> Option<(String, String)> { s.devices.text_remote.clone() }
+
+/// Asks a nearby client to open its remote pointed at this device (best effort; it needs the app open).
+pub(crate) fn open_text_remote(s: &State, id: &str) {
+    let path = format!("/api/devices/{}/command", crate::enc(id));
+    net::post_then(&s.handle, &path, json!({"type":"openRemote"}).to_string(), |_, _, _| {});
 }
 
 pub fn show(s: &mut State, choice: Option<CastItem>) {
@@ -182,19 +270,73 @@ fn receive(s: &mut State, tx: &mut Tx, cmd: Value) {
             close(s);
             take_over(s, item, None);
         },
-        "stop" | "release" => {
+        "stop" => {
+            // Stop only ends playback here (and stopping closes this sheet via
+            // playback_changed); with nothing playing it leaves an unrelated sheet open.
+            if s.play.is_some() { s.stop(tx); }
+        }
+        "release" => {
             close(s);
             if s.play.is_some() { s.stop(tx); }
         }
+        "text" if s.devices.focused && s.tv_keys => {
+            // Reject text meant for a field that is no longer the one open here (the TV user
+            // switched fields while the phone was typing). An older sender that omits "field"
+            // keeps working, gated only by the keyboard still being open.
+            let field_ok = cmd["field"].as_str().filter(|f| !f.is_empty()).map_or(true, |f| f == s.tv_field_key);
+            if field_ok {
+                let text = cmd["text"].as_str().unwrap_or("").to_string();
+                s.tv_set_field_text(text);
+                // Force the next poll to re-broadcast presence even when nothing is playing
+                // (presence_at alone only takes effect while playing): peers see the new field
+                // text for a non-secure field, or the unchanged secure metadata, at once.
+                s.devices.reported_text = None;
+                s.devices.presence_at = 0.0;
+            }
+        }
+        "openRemote" => {
+            // Another device offered its TV text entry here: open our Remote pointed at it.
+            // lanpeer injects the sender's device id as "from" on every routed command.
+            let from = cmd["from"].as_str().filter(|id| !id.is_empty()).map(str::to_owned);
+            show(s, None);
+            if let Some(id) = from { s.devices.remote = Some(id); }
+        }
         "key" if s.devices.focused => {
-            let key = match cmd["key"].as_i64() {
-                Some(19) => Key::Up, Some(20) => Key::Down, Some(21) => Key::Left, Some(22) => Key::Right,
-                Some(23) if s.play.is_none() => Key::Enter, Some(4) => Key::Escape,
-                Some(23 | 85) => { if let Some(p) = &mut s.play { p.toggle(); } return; }
-                Some(82) => { show(s, None); return; }
-                Some(165) => { if let Some(p) = &mut s.play { p.stats_open = !p.stats_open; } return; }
-                Some(172) => { if s.play.is_none() { s.select(crate::Dest::Live, tx); } return; }
-                Some(166) => Key::PageUp, Some(167) => Key::PageDown,
+            // OK (23, and the hardware Enter 66) is a real Enter everywhere, so the TV's own
+            // focused controls and player panels can be navigated and pressed; media keys
+            // 85/126/127 toggle play here instead. Menu (82) becomes ContextMenu for the
+            // focused card/episode, not the Devices sheet. Info (165) toggles the player's
+            // stream-stats panel and is harmless while browsing. Channel up/down (166/167)
+            // zap directly on a live player; `channel` is a no-op without one and there is
+            // no public browse-side zap (`tune` is private to ui::live), so browsing keeps
+            // the PageUp/PageDown scroll fallthrough — live never scrolls. Media stop (86)
+            // and ±10s rewind/fast-forward (89/90) act on the player only.
+            let code = cmd["key"].as_i64().unwrap_or(0);
+            let key = match code {
+                19 => Key::Up, 20 => Key::Down, 21 => Key::Left, 22 => Key::Right,
+                23 | 66 => Key::Enter, 4 => Key::Escape,
+                85 => { if let Some(p) = &mut s.play { p.toggle(); } return; }
+                126 => { if let Some(p) = &mut s.play { if !p.playing() { p.toggle(); } } return; }
+                127 => { if let Some(p) = &mut s.play { if p.playing() { p.toggle(); } } return; }
+                86 => { if s.play.is_some() { s.stop(tx); } return; }
+                89 | 90 => {
+                    let at = s.play.as_ref().map(|p| p.time() + if code == 90 { 10.0 } else { -10.0 });
+                    if let Some(at) = at { s.seek_to(at); }
+                    return;
+                }
+                82 => Key::ContextMenu,
+                165 => { if let Some(p) = &mut s.play { p.stats_open = !p.stats_open; } return; }
+                172 => {
+                    // Guide matches the physical Guide/F9 key: stops any playing media,
+                    // opens the Live guide, and resets its scroll — browsing or playing.
+                    s.open_live_guide(tx);
+                    tx.instant();
+                    tx.scroll_to_y("live-grid", 0.0);
+                    return;
+                }
+                166 if s.play.as_ref().is_some_and(|p| p.is_live()) => { s.channel(1); return; }
+                167 if s.play.as_ref().is_some_and(|p| p.is_live()) => { s.channel(-1); return; }
+                166 => Key::PageUp, 167 => Key::PageDown,
                 _ => return,
             };
             tx.send_key(KeyEvent { key, mods: Default::default() });
@@ -215,13 +357,33 @@ fn receive(s: &mut State, tx: &mut Tx, cmd: Value) {
 }
 
 fn chip(text: &str, press: impl Fn(&mut State) + 'static) -> El {
-    el().h(34.0).px(14.0).radius(17.0).center().fill(white(0.10)).hover_fill(white(0.22))
-        .cursor(Cursor::Pointer).focusable(true).press_on_return().focus_ring(2.0, 1.0, Color::WHITE)
-        .on_press(move |s: &mut State| press(s)).child(label(text, 13.0, 600.0, Color::WHITE))
+    // TV: 41pt targets (the native chip token; was 48pt at the preview scale). Phone
+    // (compact touch layout): 44pt targets, so every chip here — Back/Close,
+    // Remote/Play on/Watch here, Send and the TV/desktop pad keys — is thumb-sized.
+    // Desktop keeps the exact 34pt/13pt chip.
+    let tv = crate::ui::on_tv();
+    let touch = !tv && crate::ui::compact();
+    el().h(if tv { tv_metrics::CHIP_H } else if touch { 44.0 } else { 34.0 })
+        .px(if tv { tv_metrics::CHIP_PX } else if touch { 16.0 } else { 14.0 })
+        .radius(if tv { 20.0 } else if touch { 22.0 } else { 17.0 })
+        .center().fill(c(0x8FB0D9).alpha(0.13)).gradient(white(0.12), black(0.18)).hover_fill(c(0x8FB0D9).alpha(0.26))
+        .border_gradient(1.0, white(0.34), c(0x9DBFEF).alpha(0.15))
+        // Inner ring on TV, wash-only elsewhere (was no ring at all): the sheet's
+        // chips sit in tight rows on the device cards and pad, where an outside
+        // ring would touch the neighbouring controls.
+        .cursor(Cursor::Pointer).focusable(true).press_on_return().focus_fill(c(0xB9D2F5).alpha(0.24)).tv_inner_ring()
+        .on_press(move |s: &mut State| press(s))
+        .child(label(text, if tv { tv_metrics::CONTROL_LABEL } else if touch { 14.0 } else { 13.0 }, 600.0, Color::WHITE))
 }
 
 fn remote_key(id: &str, text: &str, command: Value) -> El {
     let id = id.to_string();
+    // Stable key per pad button (the pad renders for one remote device at a time), so focus
+    // paths stay put across redraws instead of depending on sibling order alone.
+    let key = match command["key"].as_i64() {
+        Some(k) => format!("remote-key-{k}"),
+        None => format!("remote-{}-{}", command["type"].as_str().unwrap_or("action"), command["ms"].as_i64().unwrap_or(0)),
+    };
     chip(text, move |s| {
         let generation = s.devices.generation;
         send(s, &id, command.clone(), move |s, _, sent| {
@@ -229,22 +391,107 @@ fn remote_key(id: &str, text: &str, command: Value) -> El {
                 if sent { s.devices.note = None; } else { lost(s); }
             }
         });
-    })
+    }).key(key)
 }
 
-fn pad(id: &str) -> El {
-    let key = |t: &str, k: i32| remote_key(id, t, json!({"type":"key","key":k}));
-    let action = |t: &str, kind: &str, ms: i64| remote_key(id, t, json!({"type":kind,"ms":ms}));
-    let line = || row().gap(8.0).items_center();
-    col().w_full().items_center().gap(8.0)
-        .child(key("↑",19))
-        .child(line().child(key("←",21)).child(key("OK",23)).child(key("→",22)))
-        .child(key("↓",20))
-        .child(line().child(key("Back",4)).child(key("Menu",82)).child(key("Info",165)).child(key("Guide",172)))
-        .child(line().child(action("−10 s","seek",-10000)).child(action("Play / pause","playPause",0))
-            .child(action("+10 s","seek",10000)).child(action("Stop","stop",0)))
-        .child(line().child(action("Vol −","volume",-1)).child(action("Vol +","volume",1))
-            .child(key("Ch −",167)).child(key("Ch +",166)))
+/// One phone remote-pad button: a glyph over its visible label (either may be empty — the
+/// D-pad arrows are glyph-only, OK is label-only), at least 44pt both ways, named for
+/// assistive tech through its label only (no hover help: this pad is phone-only, and a
+/// tapped key's tooltip ghosted over the pad). Sends exactly like `remote_key`, stable key included.
+fn pad_button(id: &str, visible: &str, name: &str, glyph: Option<&'static Icon>, command: Value, w: f32, h: f32, radius: f32, big: bool) -> El {
+    let id = id.to_string();
+    let key = match command["key"].as_i64() {
+        Some(k) => format!("remote-key-{k}"),
+        None => format!("remote-{}-{}", command["type"].as_str().unwrap_or("action"), command["ms"].as_i64().unwrap_or(0)),
+    };
+    let mut content = col().items_center().justify_center().gap(if glyph.is_some() && !visible.is_empty() { 2.0 } else { 0.0 });
+    if let Some(g) = glyph {
+        content = content.child(icon(g, if big { 26.0 } else { 22.0 }).color(Color::WHITE));
+    }
+    if !visible.is_empty() {
+        content = content.child(label(visible, if big { 13.0 } else { 11.0 }, 600.0, Color::WHITE));
+    }
+    el().size(w, h).radius(radius).center()
+        .fill(if big { c(0x8FB0D9).alpha(0.2) } else { c(0x8FB0D9).alpha(0.12) })
+        .gradient(white(if big { 0.17 } else { 0.12 }), black(if big { 0.26 } else { 0.18 }))
+        .hover_fill(if big { c(0x8FB0D9).alpha(0.34) } else { c(0x8FB0D9).alpha(0.26) })
+        .border_gradient(1.0, white(if big { 0.42 } else { 0.3 }), c(0x9DBFEF).alpha(if big { 0.18 } else { 0.13 }))
+        .cursor(Cursor::Pointer).focusable(true).press_on_return().focus_fill(c(0xB9D2F5).alpha(0.26)).tv_inner_ring()
+        .label(name).key(key)
+        .on_press(move |s: &mut State| {
+            let generation = s.devices.generation;
+            send(s, &id, command.clone(), move |s, _, sent| {
+                if generation == s.devices.generation {
+                    if sent { s.devices.note = None; } else { lost(s); }
+                }
+            });
+        })
+        .child(content)
+}
+
+fn pad(id: &str, avail_w: f32, playing: bool, phone: bool) -> El {
+    if !phone {
+        let key = |t: &str, k: i32| remote_key(id, t, json!({"type":"key","key":k}));
+        let action = |t: &str, kind: &str, ms: i64| remote_key(id, t, json!({"type":kind,"ms":ms}));
+        // Full-width wrapping lines (unchanged TV/desktop pad): on a narrow panel the 4-chip
+        // rows wrap to a second line instead of clipping; centered, so wide panels look as before.
+        let line = || row().w_full().gap(8.0).items_center().justify_center().flex_wrap();
+        return col().w_full().items_center().gap(8.0)
+            .child(key("↑",19))
+            .child(line().child(key("←",21)).child(key("OK",23)).child(key("→",22)))
+            .child(key("↓",20))
+            .child(line().child(key("Back",4)).child(key("Menu",82)).child(key("Info",165)).child(key("Guide",172)))
+            .child(line().child(action("−10 s","seek",-10000)).child(action("Play / pause","playPause",0))
+                .child(action("+10 s","seek",10000)).child(action("Stop","stop",0)))
+            .child(line().child(action("Vol −","volume",-1)).child(action("Vol +","volume",1))
+                .child(key("Ch −",167)).child(key("Ch +",166)));
+    }
+    // Phone pad: a circular D-pad (arrow glyphs around a big OK) over labelled 54pt rows.
+    // Widths derive from the card's inner width so 360dp and 412dp phones fit with no wrap:
+    // four across at (avail-24)/4 (≥47pt even at 320dp), and the seek row's sides shrink
+    // around the larger centred play/pause circle. Every control keeps its stable key.
+    let avail = avail_w.max(180.0);
+    let arrow = if avail >= 260.0 { 56.0 } else { 48.0 };
+    let ok = if avail >= 260.0 { 72.0 } else { 60.0 };
+    let play_d = if avail >= 260.0 { 64.0 } else { 56.0 };
+    let key_w = ((avail - 24.0) / 4.0).max(44.0);
+    let side_w = ((avail - play_d - 24.0) / 3.0).max(44.0);
+    let kbtn = |visible: &str, name: &str, glyph: Option<&'static Icon>, code: i32, w: f32, h: f32, radius: f32| {
+        pad_button(id, visible, name, glyph, json!({"type":"key","key":code}), w, h, radius, false)
+    };
+    let abtn = |visible: &str, name: &str, glyph: Option<&'static Icon>, kind: &str, ms: i64, w: f32, h: f32, radius: f32| {
+        pad_button(id, visible, name, glyph, json!({"type":kind,"ms":ms}), w, h, radius, false)
+    };
+    // The D-pad well: a recessed navy glass inset (darker than the card, sheen + rim), so the
+    // frosted round keys read as raised controls sitting in it rather than flat marks on the card.
+    let dpad = el().radius(120.0).px(8.0).py(8.0).center().fill(c(0x0C1524).alpha(0.38)).gradient(white(0.08), black(0.2)).border_gradient(1.0, white(0.26), c(0x9DBFEF).alpha(0.12))
+        .child(col().items_center().gap(8.0)
+            .child(kbtn("", "Up", Some(&icons::CHEVRON_UP), 19, arrow, arrow, arrow / 2.0))
+            .child(row().gap(12.0).items_center()
+                .child(kbtn("", "Left", Some(&icons::CHEVRON_LEFT), 21, arrow, arrow, arrow / 2.0))
+                .child(pad_button(id, "OK", "OK", None, json!({"type":"key","key":23}), ok, ok, ok / 2.0, true))
+                .child(kbtn("", "Right", Some(&icons::CHEVRON_RIGHT), 22, arrow, arrow, arrow / 2.0)))
+            .child(kbtn("", "Down", Some(&icons::CHEVRON_DOWN), 20, arrow, arrow, arrow / 2.0)));
+    let quad = |a: El, b: El, c: El, d: El| row().w_full().gap(8.0).items_center().justify_center().child(a).child(b).child(c).child(d);
+    col().w_full().items_center().gap(10.0)
+        .child(dpad)
+        .child(quad(
+            kbtn("Back", "Back", Some(&icons::BACK), 4, key_w, 54.0, 16.0),
+            kbtn("Menu", "Menu", Some(&icons::MENU), 82, key_w, 54.0, 16.0),
+            kbtn("Info", "Info", Some(&icons::INFO), 165, key_w, 54.0, 16.0),
+            kbtn("Guide", "Guide", Some(&icons::LIVE), 172, key_w, 54.0, 16.0),
+        ))
+        .child(row().w_full().gap(8.0).items_center().justify_center()
+            .child(abtn("−10 s", "Back 10 seconds", Some(&icons::REWIND), "seek", -10000, side_w, 54.0, 16.0))
+            .child(pad_button(id, "", "Play / pause", Some(if playing { &icons::PAUSE } else { &icons::PLAY }), json!({"type":"playPause","ms":0}), play_d, play_d, play_d / 2.0, true))
+            .child(abtn("+10 s", "Forward 10 seconds", Some(&icons::FORWARD), "seek", 10000, side_w, 54.0, 16.0))
+            .child(abtn("Stop", "Stop", Some(&icons::STOP), "stop", 0, side_w, 54.0, 16.0)))
+        .child(quad(
+            abtn("Vol −", "Volume down", Some(&icons::VOLUME_DOWN), "volume", -1, key_w, 54.0, 16.0),
+            abtn("Vol +", "Volume up", Some(&icons::VOLUME_UP), "volume", 1, key_w, 54.0, 16.0),
+            kbtn("Ch −", "Channel down", Some(&icons::CHEVRON_DOWN), 167, key_w, 54.0, 16.0),
+            kbtn("Ch +", "Channel up", Some(&icons::CHEVRON_UP), 166, key_w, 54.0, 16.0),
+        ))
 }
 
 fn known_kind(kind: &str) -> bool {
@@ -302,8 +549,16 @@ fn dedup_rows(rows: Vec<Value>) -> Vec<Value> {
 
 pub fn sheet(s: &State, h: f32, w: f32) -> El {
     let d = &s.devices;
-    let panel_w = (w - 32.0).clamp(280.0, 500.0);
-    let bar_w = (panel_w - 76.0).max(120.0);
+    // TV: a wider panel (476pt native, was 560pt at the preview scale) so the 41pt
+    // remote-pad rows fit without wrapping. Phone: a centred sheet up to 520pt with
+    // 16pt margins each side (380pt at 412dp, 328pt at 360dp); at 320dp the 280pt floor
+    // still leaves the pad's 44pt minimums intact. The list keeps its max-height scroll,
+    // so long lists and the remote pad scroll instead of clipping.
+    let tv = crate::ui::on_tv();
+    let phone = !tv && (crate::ui::compact() || w < 620.0);
+    let panel_w = if tv { (w - 61.0).clamp(238.0, tv_metrics::DEVICES_PANEL_MAX_W) } else { (w - 32.0).clamp(280.0, 520.0) };
+    // The card's inner width: panel padding (20px phone / 22px else, ×2) + card padding (16px, ×2).
+    let bar_w = (panel_w - if phone { 72.0 } else { 76.0 }).max(120.0);
     let can_cast = d.choice.is_some() || current(s).is_some();
     let title = if d.remote.is_some() {
         "Remote"
@@ -313,12 +568,14 @@ pub fn sheet(s: &State, h: f32, w: f32) -> El {
         "Devices"
     };
     let mut head = row().w_full().items_center().gap(12.0);
-    if d.remote.is_some() {
-        head = head.child(chip("Back", |s| s.devices.remote = None));
+    // The modal's entry stop: Back when driving a remote, otherwise Close (arrows move into the list).
+    let remote = d.remote.is_some();
+    if remote {
+        head = head.child(chip("Back", |s| s.devices.remote = None).key("devices-back").autofocus());
     }
     head = head
-        .child(label(title, 21.0, 600.0, Color::WHITE).grow(1.0))
-        .child(chip("Close", close));
+        .child(label(title, if tv { 18.0 } else { 21.0 }, 600.0, Color::WHITE).grow(1.0).shrink().truncate())
+        .child(if remote { chip("Close", close).key("devices-close") } else { chip("Close", close).key("devices-close").autofocus() });
     let mut list = col().w_full().gap(12.0);
     let mut count = 0;
     let rows = dedup_rows(d.rows.clone().unwrap_or_default());
@@ -361,14 +618,16 @@ pub fn sheet(s: &State, h: f32, w: f32) -> El {
         } else {
             "Away".to_string()
         };
-        if let Some(ms) = device["rtt"].as_i64() {
-            status.push_str(&format!(" · {ms} ms"));
+        if near {
+            if let Some(ms) = device["rtt"].as_i64().filter(|m| *m > 0) {
+                status.push_str(&format!(" · {ms} ms"));
+            }
         }
         let seen = match device["lastSeen"].as_i64() {
             Some(t) if t > 0 => {
                 let ago = now().saturating_sub(t);
                 if ago < 60_000 {
-                    " just now".to_string()
+                    " · just now".to_string()
                 } else if ago < 3_600_000 {
                     format!(" · {}m ago", ago / 60_000)
                 } else if ago < 86_400_000 {
@@ -380,47 +639,66 @@ pub fn sheet(s: &State, h: f32, w: f32) -> El {
             _ => String::new(),
         };
         let dot = if near { c(0x66BB6A) } else { white(0.35) };
+        // Phone: the status line ("On this Wi-Fi · 193 ms · 7m ago" / "Away · 2h ago") sits
+        // under the name/kind so it wraps in full instead of truncating beside it at 360dp.
+        // TV/desktop keep it as the right-hand dot+label column, as before.
+        let status_text = format!("{status}{seen}");
+        let mut text_col = col()
+            .grow(1.0)
+            .shrink()
+            .gap(2.0)
+            .min_w(0.0)
+            .child(label(name, if tv { tv_metrics::CONTROL_LABEL } else { 15.0 }, 600.0, Color::WHITE).truncate())
+            .child(label(subtitle, if tv { tv_metrics::CAPTION } else { 12.0 }, 500.0, white(0.6)).truncate());
+        if phone {
+            text_col = text_col.child(
+                row()
+                    .gap(6.0)
+                    .items_center()
+                    .child(el().size(8.0, 8.0).radius(4.0).fill(dot).shrink())
+                    .child(label(status_text.clone(), 12.0, 500.0, white(0.65)).wrap()),
+            );
+        }
+        let mut head_row = row()
+            .w_full()
+            .gap(12.0)
+            .items_center()
+            .child(
+                el().size(if phone { 46.0 } else if tv { 36.0 } else { 42.0 }, if phone { 46.0 } else if tv { 36.0 } else { 42.0 })
+                    .radius(if phone { 14.0 } else if tv { 10.0 } else { 12.0 })
+                    .center()
+                    .fill(c(0x8FB0D9).alpha(0.17))
+                    .gradient(white(0.12), black(0.16))
+                    .border_gradient(1.0, white(0.34), c(0x9DBFEF).alpha(0.15))
+                    .child(icon(glyph, if phone { 24.0 } else if tv { 19.0 } else { 22.0 }).color(Color::WHITE)),
+            )
+            .child(text_col);
+        if !phone {
+            head_row = head_row.child(
+                row()
+                    .gap(6.0)
+                    .items_center()
+                    .shrink()
+                    .child(el().size(8.0, 8.0).radius(4.0).fill(dot))
+                    .child(
+                        label(status_text, 12.0, 500.0, white(0.65))
+                            .truncate().shrink(),
+                    ),
+            );
+        }
+        // A lifted blue-glass card on the sheet's navy glass: translucent light-blue fill under
+        // the sheen, specular rim. No blur of its own — the sheet panel already frosts the page
+        // behind, and a second backdrop blur per card would only muddy the text over it.
         let mut card = col()
             .w_full()
             .px(16.0)
             .py(14.0)
             .gap(9.0)
-            .radius(16.0)
-            .fill(white(0.06))
-            .child(
-                row()
-                    .w_full()
-                    .gap(12.0)
-                    .items_center()
-                    .child(
-                        el().size(42.0, 42.0)
-                            .radius(12.0)
-                            .center()
-                            .fill(white(0.09))
-                            .border(1.0, white(0.12))
-                            .child(icon(glyph, 22.0).color(Color::WHITE)),
-                    )
-                    .child(
-                        col()
-                            .grow(1.0)
-                            .shrink()
-                            .gap(2.0)
-                            .min_w(0.0)
-                            .child(label(name, 15.0, 600.0, Color::WHITE).truncate())
-                            .child(label(subtitle, 12.0, 500.0, white(0.6)).truncate()),
-                    )
-                    .child(
-                        row()
-                            .gap(6.0)
-                            .items_center()
-                            .shrink()
-                            .child(el().size(8.0, 8.0).radius(4.0).fill(dot))
-                            .child(
-                                label(format!("{status}{seen}"), 12.0, 500.0, white(0.65))
-                                    .truncate(),
-                            ),
-                    ),
-            );
+            .radius(if phone { 20.0 } else { 16.0 })
+            .fill(c(0x7FA3CF).alpha(0.13))
+            .gradient(white(0.1), black(0.16))
+            .border_gradient(1.0, white(0.28), c(0x9DBFEF).alpha(0.12))
+            .child(head_row);
         if let Some(t) = p["title"].as_str() {
             let state = if p["playing"] == true {
                 "Playing"
@@ -448,19 +726,89 @@ pub fn sheet(s: &State, h: f32, w: f32) -> El {
             } else {
                 String::new()
             };
+            let detail = p["detail"].as_str().filter(|x| !x.trim().is_empty()).map(|x| format!(" · {x}")).unwrap_or_default();
             card = card
-                .child(label(format!("{state} · {t}{time}"), 13.0, 400.0, white(0.8)).truncate());
+                .child(label(format!("{state} · {t}{detail}{time}"), 13.0, 400.0, white(0.8)).wrap());
         }
-        if near && d.remote.is_some() {
-            if p["remote"] != true {
+        if d.remote.is_some() {
+            // Away devices show the pad too, with why it cannot reach them; presses that
+            // fail answer with the "Connection lost" note below, so nothing looks dead.
+            if !near {
                 card = card.child(label(
-                    "Bring jaskTV to the front to use the arrows.",
+                    "Away from this Wi-Fi. The remote works when both devices are on the same Wi-Fi.",
                     12.0,
                     400.0,
                     white(0.65),
-                ));
+                ).wrap());
             }
-            if let Some(dur) = p["durationMs"].as_i64().filter(|n| *n > 0) {
+            if p["remote"] != true {
+                card = card.child(label(
+                    format!("Open jaskTV on {name} to use the arrows."),
+                    12.0,
+                    400.0,
+                    white(0.65),
+                ).wrap());
+            }
+            if p["title"].as_str().is_none() {
+                card = card.child(label("Nothing playing", 13.0, 400.0, white(0.65)));
+            }
+            if let Some(te) = p.get("textEntry").filter(|v| v.is_object()).filter(|_| near) {
+                let field_label = te["label"].as_str().unwrap_or("Text");
+                let secure = te["secure"].as_bool().unwrap_or(false);
+                let placeholder = if secure { format!("Type {field_label} (hidden)") } else { field_label.to_string() };
+                // A textbox is its own focus stop (caret/selection shows focus, and text fields
+                // draw no ring), so no `.tv()`: that also sets press_on_return, which is for
+                // buttons and must not claim Return inside an edit field. The sheet panel is
+                // directional_focus, so arrows/Tab still move between this box, Send and the pad;
+                // on a phone/desktop a tap or click focuses it and the IME/hardware keys type.
+                let input = text_input(&s.devices.text_draft, TextStyle::new(16.0, 400.0))
+                    .key("remote-text-input")
+                    .label("Text for the other device")
+                    .placeholder(placeholder, white(0.42))
+                    .color(Color::WHITE)
+                    .grow(1.0).shrink().min_w(0.0)
+                    .no_focus_ring()
+                    .on_edit(|s: &mut State| &mut s.devices.text_draft);
+                let target = id.to_string();
+                // The field this text is for, as last broadcast by the TV; omitted from the
+                // command entirely when an older TV presence has no field identity.
+                let field = te["field"].as_str().filter(|f| !f.is_empty()).map(str::to_owned);
+                let send_btn = chip("Send", move |s| {
+                    if s.devices.text_sending { return; }
+                    let text = s.devices.text_draft.text.clone();
+                    if text.is_empty() { return; }
+                    let generation = s.devices.generation;
+                    let target = target.clone();
+                    s.devices.text_sending = true;
+                    let mut command = json!({"type":"text","text":text});
+                    if let Some(f) = &field { command["field"] = json!(f); }
+                    let sent_text = command["text"].as_str().unwrap_or("").to_string();
+                    send(s, &target, command, move |s, _, sent| {
+                        // As in remote_key/cast: a late answer must not clear a draft typed
+                        // after the sheet was closed and reopened, or resurrect a note there.
+                        // (close() already reset text_sending for the new session, and a new
+                        // session's own send may own the flag now, so leave it when stale.)
+                        if generation != s.devices.generation { return; }
+                        s.devices.text_sending = false;
+                        if sent {
+                            // Clear only if the draft is still exactly what was sent; text
+                            // typed while the send was in flight belongs to the next Send.
+                            if s.devices.text_draft.text == sent_text {
+                                s.devices.text_draft = rune::TextEdit::new("");
+                            }
+                            s.devices.note = Some("Text sent to the other device.".into());
+                        } else { lost(s); }
+                    });
+                }).key("remote-text-send");
+                card = card.child(
+                    col().key("remote-text-entry").w_full().gap(6.0)
+                        .child(label(if secure { format!("Typing on the other device · {field_label}") } else { format!("Type for the other device · {field_label}") }, 13.0, 600.0, white(0.82)).wrap())
+                        .child(row().w_full().gap(8.0).items_center()
+                            .child(row().grow(1.0).shrink().min_w(0.0).h(46.0).radius(12.0).px(14.0).items_center().fill(c(0x0C1524).alpha(0.45)).gradient(white(0.07), black(0.14)).border_gradient(1.0, white(0.28), c(0x9DBFEF).alpha(0.14)).child(input))
+                            .child(send_btn)),
+                );
+            }
+            if let Some(dur) = p["durationMs"].as_i64().filter(|n| *n > 0).filter(|_| near) {
                 let target = id.to_string();
                 let fraction =
                     (p["positionMs"].as_i64().unwrap_or(0) as f32 / dur as f32).clamp(0.0, 1.0);
@@ -469,7 +817,7 @@ pub fn sheet(s: &State, h: f32, w: f32) -> El {
                         .h(20.0)
                         .center()
                         .cursor(Cursor::Pointer)
-                        .help("Seek")
+                        .help(if phone { "" } else { "Seek" }).label("Seek")
                         .on_drag(move |s: &mut State, drag: &mut rune::Drag, _: &mut Tx| {
                             if drag.phase == rune::Phase::Up && !drag.cancelled && drag.w > 0.0 {
                                 let ms =
@@ -487,36 +835,52 @@ pub fn sheet(s: &State, h: f32, w: f32) -> El {
                             }
                         })
                         .child(
-                            el().w_full().h(4.0).radius(2.0).fill(white(0.2)).child(
+                            el().w_full().h(4.0).radius(2.0).fill(c(0x9DBFEF).alpha(0.25)).child(
                                 el().h_full()
                                     .w(bar_w * fraction)
                                     .radius(2.0)
-                                    .fill(Color::WHITE),
+                                    .fill(c(0xC7DFFA)),
                             ),
                         ),
                 );
             }
-            card = card.child(pad(id));
-        } else if near && !d.pending {
-            let target = id.to_string();
-            let mut actions = row().gap(8.0).child(chip("Remote", move |s| {
-                s.devices.remote = Some(target.clone())
-            }));
-            if can_cast {
+            card = card.child(label("Use the arrows to control this device.", 12.0, 500.0, white(0.6)).wrap());
+            card = card.child(pad(id, bar_w, p["playing"] == true, phone));
+            if near && can_cast {
                 let target = id.to_string();
-                actions = actions.child(chip("Play on", move |s| cast(s, &target)));
+                card = card.child(row().w_full().justify_center().child(chip("Cast", move |s| cast(s, &target))));
             }
-            if let Ok(mut item) = serde_json::from_value::<CastItem>(p["item"].clone()) {
+        } else if !d.pending {
+            let target = id.to_string();
+            // Wrap instead of clipping on narrow phones: Remote + Play on + Watch here exceed
+            // the card content width there; wide panels keep the single row.
+            // Stable per-device chip keys for testing/focus restoration (labels repeat across
+            // cards). `enc` leaves safe ids untouched and percent-encodes any `/` etc., so a
+            // key never gains a focus-path separator and ids stay injective.
+            let key_id = crate::enc(id);
+            let mut actions = row().w_full().gap(8.0).flex_wrap().child(chip("Remote", move |s| {
+                s.devices.remote = Some(target.clone());
+                s.devices.text_draft = rune::TextEdit::new("");
+            }).key(format!("remote-{key_id}")));
+            // Remote opens for every device (away shows its warning detail); the LAN-only
+            // transfers stay near-only, so Play on / Watch here never offer a dead path.
+            if near && can_cast {
                 let target = id.to_string();
-                let at = if p["playing"] == true {
-                    p["at"].as_i64().unwrap_or(0)
-                } else {
-                    0
-                };
-                item.position_ms = p["positionMs"].as_i64().unwrap_or(item.position_ms);
-                actions = actions.child(chip("Watch here", move |s| {
-                    take_over(s, item.clone(), Some((target.clone(), at)))
-                }));
+                actions = actions.child(chip("Play on", move |s| cast(s, &target)).key(format!("play-on-{key_id}")));
+            }
+            if near {
+                if let Ok(mut item) = serde_json::from_value::<CastItem>(p["item"].clone()) {
+                    let target = id.to_string();
+                    let at = if p["playing"] == true {
+                        p["at"].as_i64().unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    item.position_ms = p["positionMs"].as_i64().unwrap_or(item.position_ms);
+                    actions = actions.child(chip("Watch here", move |s| {
+                        take_over(s, item.clone(), Some((target.clone(), at)))
+                    }).key(format!("watch-here-{key_id}")));
+                }
             }
             card = card.child(actions);
         }
@@ -530,20 +894,31 @@ pub fn sheet(s: &State, h: f32, w: f32) -> El {
         };
         list = list.child(label(msg, 14.0, 400.0, white(0.7)));
     }
-    let mut panel = col()
-        .key("devices")
-        .w(panel_w)
-        .gap(14.0)
-        .px(22.0)
-        .py(20.0)
-        .radius(22.0)
-        .fill(c(0x242426).alpha(0.97))
-        .border(1.0, white(0.18))
-        .role("dialog")
-        .label(title)
-        .modal(true, close)
-        .directional_focus()
-        .child(head);
+    // Shared live glass on desktop and phone (Compose sheet recipe: 16.7pt on phones, dark
+    // .70 inner fill); TV and reduced transparency keep the cheap flat fallback. Phone gets
+    // the rounder 28pt sheet corner and 20pt padding, TV/desktop keep 22pt. The cool-blue rim
+    // overrides the shared rim as this sheet's deliberate navy accent.
+    let mut panel = crate::ui::sheet_glass(
+        s,
+        col()
+            .key("devices")
+            .w(panel_w)
+            .gap(14.0)
+            .px(if phone { 20.0 } else { 22.0 })
+            .py(20.0)
+            .radius(if phone { 28.0 } else { 22.0 }),
+        32.0,
+        if tv { 0.72 } else { 0.50 }
+    )
+    .border_gradient(1.0, white(0.38), c(0x9DBFEF).alpha(0.16))
+    .role("dialog")
+    .label(title)
+    .modal(true, close)
+    .directional_focus()
+    .child(head);
+    if phone && !remote {
+        panel = panel.child(label("The remote works when both are on the same Wi-Fi.", 13.0, 400.0, white(0.65)).wrap());
+    }
     if d.pending {
         panel = panel.child(label("Connecting…", 13.0, 500.0, white(0.7)));
     }
@@ -552,14 +927,15 @@ pub fn sheet(s: &State, h: f32, w: f32) -> El {
     }
     col()
         .key("devices-scrim")
+        .instant_entrances()
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .center()
-        .fill(black(0.52))
+        .fill(black(0.35))
         .child(
             panel.child(
                 col()
                     .w_full()
-                    .max_h((h - 210.0).max(150.0))
+                    .max_h((h - if phone { 232.0 } else { 210.0 }).max(150.0))
                     .scroll(ScrollSpec::default())
                     .child(list),
             ),

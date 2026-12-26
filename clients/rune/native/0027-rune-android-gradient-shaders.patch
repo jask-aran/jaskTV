@@ -1,0 +1,270 @@
+rune-android-gradient-shaders: gradients draw with small shaders and only over their own stops
+
+---
+ crates/rune-render-core/src/draw/chunks.rs    |  2 +
+ crates/rune-render-core/src/draw/culled.rs    |  2 +
+ crates/rune-render-core/src/draw/runs.rs      | 18 ++++-
+ .../rune-render-core/src/draw/runs/hoist.rs   |  8 +-
+ crates/rune-render-core/src/variant.rs        |  6 +-
+ .../src/variant/lcd/warp_spatial.rs           |  3 +
+ crates/rune-render-core/src/variant/pinned.rs |  2 +
+ .../runtime/paint/build/primitives/cold.rs    | 75 ++++++++++++++++++-
+ 8 files changed, 110 insertions(+), 6 deletions(-)
+
+diff --git a/crates/rune-render-core/src/draw/chunks.rs b/crates/rune-render-core/src/draw/chunks.rs
+index 7ee225f481..2bef9bd36f 100644
+--- a/crates/rune-render-core/src/draw/chunks.rs
++++ b/crates/rune-render-core/src/draw/chunks.rs
+@@ -469,6 +469,8 @@ fn resolve_wide_pipeline<'a>(
+         (Some(p), RunPipeline::PinnedImage) => pick(p, variant::PINNED_SLOT_IMAGE),
+         (Some(p), RunPipeline::PinnedImageFast) => pick(p, variant::PINNED_SLOT_IMAGE_FAST),
+         (Some(p), RunPipeline::PinnedTriangle) => pick(p, variant::PINNED_SLOT_TRIANGLE),
++        (Some(p), RunPipeline::PinnedGradient) => pick(p, variant::PINNED_SLOT_GRADIENT),
++        (Some(p), RunPipeline::PinnedRadial) => pick(p, variant::PINNED_SLOT_RADIAL),
+         (Some(_), RunPipeline::General) => base,
+     }
+ }
+diff --git a/crates/rune-render-core/src/draw/culled.rs b/crates/rune-render-core/src/draw/culled.rs
+index 3775c722a9..820e554920 100644
+--- a/crates/rune-render-core/src/draw/culled.rs
++++ b/crates/rune-render-core/src/draw/culled.rs
+@@ -102,6 +102,8 @@ pub(super) fn resolve_flat_wide_pipeline<'a>(
+         (Some(p), RunPipeline::PinnedImage) => pick(p, variant::PINNED_SLOT_IMAGE),
+         (Some(p), RunPipeline::PinnedImageFast) => pick(p, variant::PINNED_SLOT_IMAGE_FAST),
+         (Some(p), RunPipeline::PinnedTriangle) => pick(p, variant::PINNED_SLOT_TRIANGLE),
++        (Some(p), RunPipeline::PinnedGradient) => pick(p, variant::PINNED_SLOT_GRADIENT),
++        (Some(p), RunPipeline::PinnedRadial) => pick(p, variant::PINNED_SLOT_RADIAL),
+         (Some(_), RunPipeline::General) => base_pipeline,
+     }
+ }
+diff --git a/crates/rune-render-core/src/draw/runs.rs b/crates/rune-render-core/src/draw/runs.rs
+index 3a6d8be616..38ad584771 100644
+--- a/crates/rune-render-core/src/draw/runs.rs
++++ b/crates/rune-render-core/src/draw/runs.rs
+@@ -112,6 +112,14 @@ pub enum RunKind {
+     /// `Kind::Triangle` (`variant::PINNED_SLOT_TRIANGLE`): routes to `PinnedTriangle` when built
+     /// and the contiguous triangle run reaches [`MIN_TRIANGLE_PINNED_RUN`].
+     Triangle,
++    /// Small two-stop vertical `Kind::Gradient` (`variant::PINNED_SLOT_GRADIENT`).
++    Gradient,
++    /// Large (`>= LARGE_IMAGE_MIN_AREA`) `Kind::Gradient`.
++    GradientLarge,
++    /// Small multi-stop / angled / radial / conic `Kind::Radial` segment (`variant::PINNED_SLOT_RADIAL`).
++    Radial,
++    /// Large (`>= LARGE_IMAGE_MIN_AREA`) `Kind::Radial`.
++    RadialLarge,
+     /// Any other known non-glyph `Kind` (never writes `lcd_cov`): uses single-source `self.pipeline`.
+     Other,
+     /// Unrecognised / non-integer `params[1]`: conservatively routes to the pass's fallback pipeline.
+@@ -131,6 +139,8 @@ pub enum RunPipeline {
+     PinnedImage,
+     PinnedImageFast,
+     PinnedTriangle,
++    PinnedGradient,
++    PinnedRadial,
+     General,
+     Lcd,
+ }
+@@ -367,14 +377,14 @@ impl RunKind {
+                 (false, false) => Self::Image,
+             },
+             Some(Kind::Triangle) => Self::Triangle,
++            Some(Kind::Gradient) => if is_large_tile(instance) { Self::GradientLarge } else { Self::Gradient },
++            Some(Kind::Radial) => if is_large_tile(instance) { Self::RadialLarge } else { Self::Radial },
+             Some(
+                 Kind::Inset
+-                | Kind::Gradient
+                 | Kind::Segment
+                 | Kind::Layer
+                 | Kind::LayerEnd
+                 | Kind::Dashed
+-                | Kind::Radial
+                 | Kind::Effect
+                 | Kind::BackdropBlur,
+             ) => Self::Other,
+@@ -428,6 +438,8 @@ impl RunKind {
+             },
+             Self::Image | Self::ImageLarge => if pinned[variant::PINNED_SLOT_IMAGE] { RunPipeline::PinnedImage } else { RunPipeline::General },
+             Self::Triangle => if pinned[variant::PINNED_SLOT_TRIANGLE] { RunPipeline::PinnedTriangle } else { RunPipeline::General },
++            Self::Gradient | Self::GradientLarge => if pinned[variant::PINNED_SLOT_GRADIENT] { RunPipeline::PinnedGradient } else { RunPipeline::General },
++            Self::Radial | Self::RadialLarge => if pinned[variant::PINNED_SLOT_RADIAL] { RunPipeline::PinnedRadial } else { RunPipeline::General },
+             Self::Other => RunPipeline::General,
+             Self::Unknown => fallback_pipeline(lcd_pass),
+         }
+@@ -441,6 +453,8 @@ impl RunKind {
+         match self {
+             Self::FastImageLarge => pinned[variant::PINNED_SLOT_IMAGE_FAST] || pinned[variant::PINNED_SLOT_IMAGE],
+             Self::ImageLarge => pinned[variant::PINNED_SLOT_IMAGE],
++            Self::GradientLarge => pinned[variant::PINNED_SLOT_GRADIENT],
++            Self::RadialLarge => pinned[variant::PINNED_SLOT_RADIAL],
+             Self::RectLarge => count_rects && pinned[variant::PINNED_SLOT_RECT],
+             Self::RectFastLarge => count_rects && (pinned[variant::PINNED_SLOT_RECT_FAST] || pinned[variant::PINNED_SLOT_RECT]),
+             Self::RectOpaqueFlatLarge => count_rects && (
+diff --git a/crates/rune-render-core/src/draw/runs/hoist.rs b/crates/rune-render-core/src/draw/runs/hoist.rs
+index 76f5dca855..3a950b7a5a 100644
+--- a/crates/rune-render-core/src/draw/runs/hoist.rs
++++ b/crates/rune-render-core/src/draw/runs/hoist.rs
+@@ -83,7 +83,9 @@ impl HoistKey {
+             RunPipeline::PinnedShadow
+             | RunPipeline::PinnedImage
+             | RunPipeline::PinnedImageFast
+-            | RunPipeline::PinnedTriangle => None,
++            | RunPipeline::PinnedTriangle
++            | RunPipeline::PinnedGradient
++            | RunPipeline::PinnedRadial => None,
+         }
+     }
+ 
+@@ -193,6 +195,10 @@ const fn hoist_group(kind: RunKind) -> Option<u8> {
+         | RunKind::Image
+         | RunKind::ImageLarge
+         | RunKind::Triangle
++        | RunKind::Gradient
++        | RunKind::GradientLarge
++        | RunKind::Radial
++        | RunKind::RadialLarge
+         | RunKind::Other
+         | RunKind::Unknown => None,
+     }
+diff --git a/crates/rune-render-core/src/variant.rs b/crates/rune-render-core/src/variant.rs
+index 8c2be35b2e..7504319159 100644
+--- a/crates/rune-render-core/src/variant.rs
++++ b/crates/rune-render-core/src/variant.rs
+@@ -81,8 +81,8 @@ pub const PINNED: [u32; 3] = [Kind::Rect.as_u32(), Kind::Shadow.as_u32(), Kind::
+ /// Runtime pinned pipeline slots: 0=Rect, 1=Shadow, 2=Glyph (Windfoil), 3=Image,
+ /// 4=ImageFast, 5=GlyphAtlas (outline-free Classic), 6=Layer (outline-free Classic composite),
+ /// 7=Triangle (Windfoil DX12), 8=RectOpaque (write-only `blend: None`), 9=RectFast (blended
+-/// plain/circular-rounded rect).
+-pub const PINNED_SLOTS: usize = 10;
++/// plain/circular-rounded rect), 10=Gradient, 11=Radial (outline-free Classic; Vulkan only).
++pub const PINNED_SLOTS: usize = 12;
+ pub const PINNED_SLOT_RECT: usize = 0;
+ pub const PINNED_SLOT_SHADOW: usize = 1;
+ pub const PINNED_SLOT_GLYPH: usize = 2;
+@@ -93,6 +93,8 @@ pub const PINNED_SLOT_LAYER: usize = 6;
+ pub const PINNED_SLOT_TRIANGLE: usize = 7;
+ pub const PINNED_SLOT_RECT_OPAQUE: usize = 8;
+ pub const PINNED_SLOT_RECT_FAST: usize = 9;
++pub const PINNED_SLOT_GRADIENT: usize = 10;
++pub const PINNED_SLOT_RADIAL: usize = 11;
+ 
+ /// DX12 precompiled pinned fragment entry pairing its runtime pipeline slot with its shader
+ /// `Kind` discriminant, whether it compiles from outline-free Classic WGSL, and its `.dxbc`
+diff --git a/crates/rune-render-core/src/variant/lcd/warp_spatial.rs b/crates/rune-render-core/src/variant/lcd/warp_spatial.rs
+index c0ee7bf71f..7bea28ed1c 100644
+--- a/crates/rune-render-core/src/variant/lcd/warp_spatial.rs
++++ b/crates/rune-render-core/src/variant/lcd/warp_spatial.rs
+@@ -185,6 +185,9 @@ pub(crate) const fn conservative_ready_mask(
+         return [false; PINNED_SLOTS];
+     }
+     ready[PINNED_SLOT_RECT_OPAQUE] = false;
++    // DX12 has no precompiled gradient fragments, so these slots are never built there.
++    ready[crate::variant::PINNED_SLOT_GRADIENT] = false;
++    ready[crate::variant::PINNED_SLOT_RADIAL] = false;
+     if sp_blocks.1 {
+         ready[PINNED_SLOT_RECT_FAST] = false;
+     }
+diff --git a/crates/rune-render-core/src/variant/pinned.rs b/crates/rune-render-core/src/variant/pinned.rs
+index 20d65f4509..dc08a6fa78 100644
+--- a/crates/rune-render-core/src/variant/pinned.rs
++++ b/crates/rune-render-core/src/variant/pinned.rs
+@@ -726,6 +726,8 @@ fn make_pinned_vulkan(
+         PINNED_SLOT_IMAGE_FAST => slot(image_fast_wgsl(), "uber pinned image fast"),
+         PINNED_SLOT_GLYPH_ATLAS => pinned_classic_wgsl(Kind::Glyph.as_u32()).and_then(|w| slot(&w, "uber pinned glyph atlas")),
+         PINNED_SLOT_LAYER => pinned_classic_wgsl(Kind::Layer.as_u32()).and_then(|w| slot(&w, "uber pinned layer")),
++        super::PINNED_SLOT_GRADIENT => pinned_classic_wgsl(Kind::Gradient.as_u32()).and_then(|w| slot(&w, "uber pinned gradient")),
++        super::PINNED_SLOT_RADIAL => pinned_classic_wgsl(Kind::Radial.as_u32()).and_then(|w| slot(&w, "uber pinned radial")),
+         PINNED_SLOT_RECT_OPAQUE => compile(device, rect_opaque_wgsl(), |s| {
+             Renderer::pipeline_with_aux_blend(device, layout, s, format, "vs", "uber pinned rect opaque", None)
+         })
+diff --git a/crates/rune-runtime-paint/src/runtime/paint/build/primitives/cold.rs b/crates/rune-runtime-paint/src/runtime/paint/build/primitives/cold.rs
+index 762f5c438d..17bf001ab1 100644
+--- a/crates/rune-runtime-paint/src/runtime/paint/build/primitives/cold.rs
++++ b/crates/rune-runtime-paint/src/runtime/paint/build/primitives/cold.rs
+@@ -425,6 +425,15 @@ impl PaintBuildPrimitivesColdCoreExt for RuntimeCore {
+                         ([r[0], r[1], w, h], radii, [cx, cy, -1.0, from])
+                     }
+                 };
++                let (seg_rect, t0_val, t1_val) = match rg.geometry {
++                    crate::el::GradientGeometry::Linear { .. } if slant == 0.0 && blur == 0.0 && radii == [0.0; 4] => {
++                        crop_linear_segment(seg_rect, [uv[0], uv[1]], t0_val, t1_val, seg == 0, seg + 1 == segs)
++                    }
++                    _ => (seg_rect, t0_val, t1_val),
++                };
++                if seg_rect[2] <= 0.0 || seg_rect[3] <= 0.0 {
++                    continue;
++                }
+                 let t0 = t0_val + if seg > 0 { 2.0 } else { 0.0 };
+                 let t1 = t1_val + if seg + 1 < segs { 2.0 } else { 0.0 };
+                 self.instances.push(Instance {
+@@ -766,4 +775,68 @@ impl PaintBuildPrimitivesColdCoreExt for RuntimeCore {
+     fn maybe_record_opacity_cycle_rect_cold(&mut self, a: OpacityCycleRectArgs) -> bool;
+     fn paint_focus_ring_or_outline_cold(&mut self, i: usize, is_focus_ring: bool, ol: crate::el::Outline, r: [f32; 4], w: f32, h: f32, radii: [f32; 4], s: f32, sc: f32, target_s: f32, stroke_user_sc: f32, o: f32, srgb: bool, slant: f32, clip: [f32; 4], fade: [f32; 4]);
+     fn resolve_moving_to_one_grid_cold(&self, i: usize, s: f32, sc: f32, r: [f32; 4], r_exact: [f32; 4], raw_edges: [f32; 4], pinh: &Inh, pcold_buf: Option<&InhCold>, snaps: bool, snap_disabled: bool, unscaled: bool, un_snapped_offset: bool, cover_is_none: bool, snap_rest: Option<&pixel_snap::Parent>, rigid: [f32; 2], eff_shift: [f32; 2], steady: [f32; 2], contain_shift: [f32; 2], rigid_shift: [f32; 2]) -> ([f32; 2], Option<[f32; 4]>, Option<[f32; 4]>);
+-}
+\ No newline at end of file
++}
++
++/// The part of `rect` that segment `t0..t1` of a square-cornered linear gradient running straight across or straight
++/// down can colour, and its stops measured from that part's own centre. Without it every segment shades the whole
++/// rect and drops the pixels outside its stops. The cut edges sit 2 px outside the segment, so its pixels stay clear
++/// of their anti-aliasing; `first` and `last` segments keep the rect's own edge, where the end colours run on.
++/// `dir` is `t`'s step per pixel. Any other angle returns `rect` whole.
++fn crop_linear_segment(rect: [f32; 4], dir: [f32; 2], t0: f32, t1: f32, first: bool, last: bool) -> ([f32; 4], f32, f32) {
++    let axis = usize::from(dir[1].abs() > dir[0].abs());
++    let (along, across) = (dir[axis], dir[1 - axis]);
++    let len = rect[2 + axis];
++    if !(len > 0.0) || !(along.abs() > 0.0) || (across * rect[3 - axis]).abs() > 1e-4 {
++        return (rect, t0, t1);
++    }
++    // `t = 0.5 + (x - len / 2) * along`, solved for `x`.
++    let at = |t: f32| len * 0.5 + (t - 0.5) / along;
++    let (a, b) = (at(t0), at(t1));
++    let (low_open, high_open) = if along > 0.0 { (!first, !last) } else { (!last, !first) };
++    let lo = if low_open { (a.min(b) - 2.0).floor().clamp(0.0, len) } else { 0.0 };
++    let hi = if high_open { (a.max(b) + 2.0).ceil().clamp(0.0, len) } else { len };
++    let mut cut = rect;
++    cut[axis] += lo;
++    cut[2 + axis] = (hi - lo).max(0.0);
++    let shift = ((lo + hi) * 0.5 - len * 0.5) * along;
++    (cut, t0 - shift, t1 - shift)
++}
++
++#[cfg(test)]
++mod crop_linear_segment_tests {
++    use super::crop_linear_segment;
++
++    /// Every pixel centre a segment colours is well inside its cut rect and gets the same `t` as in the whole one.
++    #[test]
++    fn a_cut_segment_keeps_every_pixel_and_its_place_in_the_gradient() {
++        let rect = [3.0, 7.0, 400.0, 233.0];
++        for angle in [0.0f32, std::f32::consts::PI, std::f32::consts::FRAC_PI_2, -std::f32::consts::FRAC_PI_2] {
++            let (sin, cos) = angle.sin_cos();
++            let (dx, dy) = (sin, -cos);
++            let span = dx.abs() * rect[2] + dy.abs() * rect[3];
++            let dir = [dx / span, dy / span];
++            let axis = usize::from(dir[1].abs() > dir[0].abs());
++            let stops = [0.0f32, 0.3, 0.8, 1.0];
++            for seg in 0..3 {
++                let (cut, t0, t1) = crop_linear_segment(rect, dir, stops[seg], stops[seg + 1], seg == 0, seg == 2);
++                assert!(cut[2 + axis] < rect[2 + axis]);
++                assert_eq!(cut[1 - axis], rect[1 - axis]);
++                assert!(t0 > -0.5 && t1 < 1.5, "the stops must stay clear of the shader's +2 marker: {t0} {t1}");
++                let t_in = |r: [f32; 4], x: f32| 0.5 + (x - r[axis] - r[2 + axis] * 0.5) * dir[axis];
++                for px in 0..rect[2 + axis] as usize {
++                    let x = rect[axis] + px as f32 + 0.5;
++                    let whole = t_in(rect, x);
++                    if whole < stops[seg] || whole >= stops[seg + 1] { continue; }
++                    assert!(x >= cut[axis] + 0.5 && x <= cut[axis] + cut[2 + axis] - 0.5, "pixel {px} lost");
++                    assert!(((t_in(cut, x) - t0) - (whole - stops[seg])).abs() < 1e-4);
++                }
++            }
++        }
++    }
++
++    #[test]
++    fn a_slanting_gradient_is_not_cut() {
++        let rect = [0.0, 0.0, 100.0, 100.0];
++        assert_eq!(crop_linear_segment(rect, [0.005, 0.005], 0.2, 0.4, false, false), (rect, 0.2, 0.4));
++    }
++}

@@ -1,0 +1,25 @@
+rune-still-live-shader: a shader whose Live values have not moved does not block scroll-only frames
+
+---
+ .../rune-runtime-paint/src/runtime/paint/cycle/quiet.rs   | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/crates/rune-runtime-paint/src/runtime/paint/cycle/quiet.rs b/crates/rune-runtime-paint/src/runtime/paint/cycle/quiet.rs
+index 03cb86f469..f48add5828 100644
+--- a/crates/rune-runtime-paint/src/runtime/paint/cycle/quiet.rs
++++ b/crates/rune-runtime-paint/src/runtime/paint/cycle/quiet.rs
+@@ -470,7 +470,13 @@ impl PaintCycleQuietCoreExt for RuntimeCore {
+             let Some(node) = self.tree.get_node(owner) else { return true; };
+             if recs[owner].id != node.id || node.hidden() { return true; }
+             let Some(shader) = node.vis.cold.get().and_then(|vc| vc.shader.as_ref()) else { return true; };
+-            if shader.has_live() || shader.has_textures() || shader.uses_clock()
++            // A shader fed by `Live` values is still until one of them moves: compare what they read now with what
++            // was drawn, so an animated backdrop that is holding does not repaint every scroll frame over it.
++            let moved = shader.has_live() && {
++                let (params, count) = shader.uniform_data().resolve();
++                count != draw.param_count || params != draw.params
++            };
++            if moved || shader.has_textures() || shader.uses_clock()
+                 || draw.time != 0.0 || shader.spec().content_hash() != draw.spec.content_hash()
+             { return true; }
+         }

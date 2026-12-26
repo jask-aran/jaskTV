@@ -1,0 +1,20 @@
+rune-motion-32bit-rest
+
+---
+ crates/rune-motion/src/scene.rs | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/crates/rune-motion/src/scene.rs b/crates/rune-motion/src/scene.rs
+index 340c555cff..29788f47bd 100644
+--- a/crates/rune-motion/src/scene.rs
++++ b/crates/rune-motion/src/scene.rs
+@@ -315,7 +315,9 @@ struct Rest {
+     moving: bool,
+ }
+ 
++#[cfg(target_pointer_width = "64")]
+ const _: () = assert!(core::mem::size_of::<Rest>() == 48);
++const _: () = assert!(core::mem::size_of::<Rest>() <= 48);
+ 
+ impl Rest {
+     #[inline]

@@ -1,25 +1,14 @@
 # Operator rules
 
-Inspect the current source and diff before continuing; the working tree contains substantial uncommitted work.
-
 The user ships a lot of code but is not a professional software engineer. They read prose closely and diffs shallowly. Put risk in words: what behaviour changed, what you verified and how, and what is still unproven.
 
 Keep “ran it, output below” and “not run, expected X” apart. Quote failures exactly. If you have not read an API, flag or config key in this repository or its documentation, say you are guessing.
 
-Before anything that cannot be undone (deleting data or branches, force push, history rewrite, migrations, writing outside the project, sending data to a network endpoint), name the exact command and what it destroys, and wait. Standing authorizations: querying the user's provider, reading public references and library repos, and installing, launching and testing the debug app (`app.jasktv.debug`) on the paired phone. Installing on the Fire TV needs the user to say so (see below).
-
 Use the real code and design names. When the user describes a component, state its real name and code name once, then use those names. When a name does not exist or code and design disagree, say so and suggest one. Use plain words elsewhere.
 
 ## Working practice
-
-- Continue in the existing Kotlin/Compose stack and WSL workspace. Preserve playback, sources, downloads, Library and sync.
-- **Short loops.** Change → one build → install → look. The repo has no tests by the user's choice (2026-11-18); don't add test suites, multi-round A/Bs or long measurement runs. Anything over about 2 minutes: say how long it will take and ask first.
-- **UI loop.** `tools/shots.sh [filter]` draws Android fixture screens (TV, phone, tablet) to `app/build/shots/` with Robolectric, about 30 s, no device; `tools/shots.sh desktop` draws the desktop app with its real data to `desktop/build/shots/`. Look at the PNGs before installing. Add screens to `app/src/test/.../shots/ShotList.kt` as fixture composables (no ViewModel or network). These are renders, not tests (user OK'd 2026-12-14). `tools/ui.sh [phone|tv-emu|phone-emu] [destination]` builds the perf app, installs, opens on that destination (`--es jaskStart`) and screenshots.
-- Preserve other work in the shared working tree. Stage focused, understood changes; do not reset or indiscriminately commit the whole tree. Commit or push only when asked.
 - Keep credentials, stream URLs and private provider data in ignored `.local/` (mode 700, secrets 600). Never put secrets in documentation, source, logs or commits, and never print them to the session.
 - Project Markdown is only README.md and AGENTS.md. Don't create others; keep this file short.
-- Do not spawn subagents unless the user or applicable instructions explicitly ask for delegation.
-- UI: neutral glass, grey/white highlights. Don't reintroduce purple selection fills.
 
 ## Builds
 
@@ -56,14 +45,3 @@ Use the real code and design names. When the user describes a component, state i
 - Private provider samples and DB snapshots.
 - `release/`: the release key and its passwords.
 
-## Open items (2026-11-18)
-
-- Chromecast/DLNA casting is blocked on the user. Questions asked: do they have a Cast device; default or custom receiver; OK to download the Cast SDK.
-- Not yet run on the real stick:
-  - frame-rate matching (`JaskFrameRateMatch`, `FrameClock`);
-  - Play on between two real devices;
-  - the Compose 1.11 / AGP 8.13.2 / Gradle 8.14.7 upgrade.
-- Kotlin 2.0.21 warns that it is untested with AGP 8.13.2; the fix is upgrading Kotlin.
-- Not checked since the Compose 1.11 upgrade: the player, Live and Settings.
-- Main-thread cost on TV scroll: composition about 43%, bring-into-view scroll about 21%, draw about 20%.
-- Many uncommitted changes; commit in focused pieces when the user asks.

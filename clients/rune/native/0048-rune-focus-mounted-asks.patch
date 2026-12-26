@@ -1,0 +1,167 @@
+rune-focus-mounted-asks
+
+---
+ .../rune-runtime/src/runtime/frame/drain.rs   |  1 +
+ .../src/runtime/input/focus/keys.rs           | 36 +++++++++++++++++++
+ .../src/runtime/input/focus/sync.rs           |  2 +-
+ .../rune-runtime/src/runtime/scroll/reveal.rs | 26 ++++++++------
+ .../src/runtime/scroll/x/overflow.rs          |  2 +-
+ 5 files changed, 54 insertions(+), 13 deletions(-)
+
+diff --git a/crates/rune-runtime/src/runtime/frame/drain.rs b/crates/rune-runtime/src/runtime/frame/drain.rs
+index 21d41e2d3a..4ed2414141 100644
+--- a/crates/rune-runtime/src/runtime/frame/drain.rs
++++ b/crates/rune-runtime/src/runtime/frame/drain.rs
+@@ -347,6 +347,7 @@ impl RuntimeCore {
+                     ),
+                 };
+                 self.record_action_result(res, input, true, ctx, #[cfg(debug_assertions)] checks);
++                if !*ctx.ran && ctx.tx.cold().is_some_and(|c| c.focus_to.is_some()) { self.focus_mounted_ask(app, ctx.tx); }
+                 ctx.deferred_text_edit = if text_kind == TextActionKind::None {
+                     None
+                 } else {
+diff --git a/crates/rune-runtime/src/runtime/input/focus/keys.rs b/crates/rune-runtime/src/runtime/input/focus/keys.rs
+index 705d76acb2..eddacce9ef 100644
+--- a/crates/rune-runtime/src/runtime/input/focus/keys.rs
++++ b/crates/rune-runtime/src/runtime/input/focus/keys.rs
+@@ -355,11 +355,26 @@ impl RuntimeCore {
+     }
+ 
+     #[doc(hidden)] pub fn focus_and_reveal_inner(&mut self, app: &mut dyn AppDriver, target: usize, ring: bool, link_entry: link_focus::LinkFocusEntry, tx: &mut Tx) -> (bool, bool) {
++        self.focus_and_reveal_hop(app, target, ring, link_entry, tx, true)
++    }
++
++    /// `may_redirect`: its callbacks may hand focus on to an element that is already here, once.
++    fn focus_and_reveal_hop(&mut self, app: &mut dyn AppDriver, target: usize, ring: bool, link_entry: link_focus::LinkFocusEntry, tx: &mut Tx, may_redirect: bool) -> (bool, bool) {
+         let path = self.tree.node(target).path.clone();
+         let key = self.tree.node(target).key.clone();
+         let reveal_caret = self.tree.node(target).input.as_ref().is_some_and(|i| i.reveal_caret_on_focus);
+         let (changed, cb_changed, cb_tx) = self.set_focus_collecting_with_links(app, Some(path.to_string()), ring, true, link_entry);
+         if let Some(mut cb_tx) = cb_tx {
++            // The callback hands focus on to an element that is already here (a row's remembered card): it goes there now.
++            // Asked for the usual way it would go on the next commit, one whole rebuild only to move focus.
++            if may_redirect && let Some(to) = self.mounted_redirect(target, &cb_tx) {
++                let asked_ring = cb_tx.take_cold(|cold| &mut cold.focus_to).is_none_or(|(_, _, ring, _)| ring);
++                self.latch_requests(app, &mut cb_tx);
++                self.schedule_tx_wakes(&mut cb_tx);
++                merge(tx, cb_tx);
++                let (_, again) = self.focus_and_reveal_hop(app, to, asked_ring, link_focus::LinkFocusEntry::None, tx, false);
++                return (true, cb_changed || again);
++            }
+             let cb_asked_focus = cb_tx.blur
+                 || cb_tx.cold().is_some_and(|c| {
+                     c.focus_to.is_some()
+@@ -409,6 +424,27 @@ impl RuntimeCore {
+         (changed, cb_changed)
+     }
+ 
++    /// A `Tx::live_only` handler asked for focus on an element that is already here: it goes there now, not on a commit
++    /// run for that alone. Left as asked when the element isn't mounted yet, or anything else waits for a commit.
++    #[cold] #[inline(never)] #[doc(hidden)] pub fn focus_mounted_ask(&mut self, app: &mut dyn AppDriver, tx: &mut Tx) {
++        let Some(to) = self.mounted_redirect(self.focused_index().unwrap_or(usize::MAX), tx) else { return };
++        let Some((_, _, ring, _)) = tx.take_cold(|cold| &mut cold.focus_to) else { return };
++        self.focus_and_reveal_hop(app, to, ring, link_focus::LinkFocusEntry::None, tx, true);
++    }
++
++    /// Where a focus callback on `target` that called `Tx::focus_when_shown` (or its `_in`) sends focus, when that is on
++    /// screen in the tree as it is and nothing else is pending that a commit would have to settle first.
++    fn mounted_redirect(&self, target: usize, cb_tx: &Tx) -> Option<usize> {
++        let cold = cb_tx.cold()?;
++        let (scope, key, ring, ask) = cold.focus_to.as_ref()?;
++        if *ask != crate::el::FocusAsk::WhenShown || cb_tx.blur || cold.menu_return_focus.is_some()
++            || self.kbd.focus_request.is_some() || self.kbd.focus_owed.is_some() || self.commit.dirty || self.commit.relayout { return None; }
++        let mut suppressed = false;
++        let (path, link, ..) = self.resolve_asked_focus(self.tree.geom(&self.commit.layout), (scope.clone(), key.clone(), *ring, *ask), &mut suppressed)?;
++        let to = self.tree.id_of_path(&path).and_then(|id| self.tree.index_of_id(id))?;
++        (link.is_none() && to != target && self.tree.node(to).input.is_none()).then_some(to)
++    }
++
+     /// Preferred initial focus target inside landmark `mark` when F6 enters it with no live
+     /// remembered control: the first Tab stop owned by `mark` marked with
+     /// [`crate::El::landmark_entry`] (or belonging to a [`crate::El::focus_group`] marked with it),
+diff --git a/crates/rune-runtime/src/runtime/input/focus/sync.rs b/crates/rune-runtime/src/runtime/input/focus/sync.rs
+index 81c2b0b52f..80e4cf17fe 100644
+--- a/crates/rune-runtime/src/runtime/input/focus/sync.rs
++++ b/crates/rune-runtime/src/runtime/input/focus/sync.rs
+@@ -455,7 +455,7 @@ impl RuntimeCore {
+     /// Resolves programmatic `Tx::focus`: first shown element with `key`, or its first focusable
+     /// child, else a shown text's `Link` with that id.
+     #[cold] #[inline(never)]
+-    fn resolve_asked_focus(
++    pub(super) fn resolve_asked_focus(
+         &self, new_geom: types::NodeGeom<'_>,
+         req: (Option<String>, String, bool, crate::el::FocusAsk), return_suppressed: &mut bool,
+     ) -> Option<(String, Option<usize>, bool, crate::el::FocusAsk)> {
+diff --git a/crates/rune-runtime/src/runtime/scroll/reveal.rs b/crates/rune-runtime/src/runtime/scroll/reveal.rs
+index 4ce9ebf93d..aa42b11165 100644
+--- a/crates/rune-runtime/src/runtime/scroll/reveal.rs
++++ b/crates/rune-runtime/src/runtime/scroll/reveal.rs
+@@ -113,16 +113,20 @@ fn row_index(list: &VirtualList, candidate: &str) -> Option<usize> {
+     }
+ }
+ 
+-/// The spring a reveal glide runs on: the shared `GLIDE`, quicker the more a glide already in flight still had to go
+-/// (`left`, of the `to_go` there is now). Held, a key sends the target one row on before the last glide lands, and at
+-/// `GLIDE` the view trails about two rows behind it; quicker, it stays under a row. A press that comes as the last glide
+-/// dies away has next to nothing left, so it moves like a fresh one: at one speed for any glide in flight, taps in a row
+-/// went slow, fast, slow, fast. Callers only glide when reduced motion allows, so this never runs under reduced motion.
+-pub(super) fn reveal_glide_spring(left: f64, to_go: f64) -> Spring { reveal_glide_spring_from(0.32, left, to_go) }
++/// The spring a reveal glide runs on: the shared `GLIDE`, quicker the more the view is still under way (`v`, points a
++/// second) to a glide's end `left` short of the `to_go` there is now. Held, a key sends the target one row on before the
++/// last glide lands, and at `GLIDE` the view trails about two rows behind it; quicker, it stays under a row. A press that
++/// comes as the last glide dies away has next to nothing left, so it moves like a fresh one, and so does a second ask in
++/// the frame that began a glide: that one is far from its end but not moving yet. At one speed for any glide in flight,
++/// taps in a row went slow, fast, slow, fast. Callers only glide when reduced motion allows.
++pub(super) fn reveal_glide_spring(left: f64, to_go: f64, v: f64) -> Spring { reveal_glide_spring_from(0.32, left, to_go, v) }
+ 
+ /// [`reveal_glide_spring`] with a fresh glide over in `fresh` seconds.
+-pub(super) fn reveal_glide_spring_from(fresh: f32, left: f64, to_go: f64) -> Spring {
+-    let share = if to_go != 0.0 { (left / to_go).clamp(0.0, 1.0) as f32 } else { 1.0 };
++pub(super) fn reveal_glide_spring_from(fresh: f32, left: f64, to_go: f64, v: f64) -> Spring {
++    // A spring settling at `GLIDE` closes its gap at up to this share of it a second.
++    const PACE: f64 = std::f64::consts::TAU / 0.32;
++    let way = left.signum() * left.abs().min((v * left.signum()).max(0.0) / PACE);
++    let share = if to_go != 0.0 { (way / to_go).clamp(0.0, 1.0) as f32 } else { 0.0 };
+     crate::tok::motion::GLIDE.with_duration(fresh - (fresh - 0.16) * if share.is_finite() { share } else { 1.0 })
+ }
+ 
+@@ -217,7 +221,7 @@ impl RuntimeCore {
+                     st.offset = if !start.is_finite() { end } else if reach.is_finite() && reach > 0.0 { start.clamp(end - reach, end + reach) } else { start };
+                     let aim = if released.contains(&id) { GlideTo::OffsetDetached(end) } else { GlideTo::Offset(end) };
+                     let left = v.and(prev_aim).map_or(0.0, |aim| aim.offset().unwrap_or(st.max) - start);
+-                    let spring = reveal_glide_spring(left, end - start);
++                    let spring = reveal_glide_spring(left, end - start, f64::from(v.unwrap_or(0.0)));
+                     st.mode = st.mode.to_glide(scroll_offset::retarget_v(spring, st.offset, v.unwrap_or(0.0), end), aim);
+                     st.spring = v.is_some().then_some(spring);
+                     st.moved();
+@@ -264,7 +268,7 @@ impl RuntimeCore {
+                                 GlideTo::ShrunkEnd(_) => GlideTo::ShrunkEnd(end),
+                                 GlideTo::Snap(_) => GlideTo::Snap(end),
+                             };
+-                            let spring = reveal_glide_spring(1.0, 1.0);
++                            let spring = reveal_glide_spring(end - st.offset, end - st.offset, f64::from(v));
+                             st.mode = st.mode.to_glide(scroll_offset::retarget_v(spring, st.offset, v, end), aim);
+                             st.spring = Some(spring);
+                             st.moved();
+@@ -438,7 +442,7 @@ impl RuntimeCore {
+             // the reach-clamped launch above.
+             st.offset = if retain_presented { start } else { launch };
+             let aim = if detached { GlideTo::OffsetDetached(estimated_end) } else { GlideTo::Offset(estimated_end) };
+-            let spring = reveal_glide_spring(if retain_presented { prev_aim_y - start } else { 0.0 }, est_end - start);
++            let spring = reveal_glide_spring(if retain_presented { prev_aim_y - start } else { 0.0 }, est_end - start, f64::from(v0.unwrap_or(0.0)));
+             st.mode = st.mode.to_glide(
+                 scroll_offset::retarget_v(spring, st.offset, v0.unwrap_or(0.0), estimated_end),
+                 aim,
+diff --git a/crates/rune-runtime/src/runtime/scroll/x/overflow.rs b/crates/rune-runtime/src/runtime/scroll/x/overflow.rs
+index 8ee304ac45..0f9302ea1f 100644
+--- a/crates/rune-runtime/src/runtime/scroll/x/overflow.rs
++++ b/crates/rune-runtime/src/runtime/scroll/x/overflow.rs
+@@ -415,7 +415,7 @@ impl RuntimeCore {
+                     && (end - presented).abs() <= (prev_aim_y - presented).abs() + viewport;
+                 let retargeting = retain_presented || (end - presented).abs() <= viewport;
+                 let left = if prev_v.is_some() && prev_aim_y.is_finite() { prev_aim_y - presented } else { 0.0 };
+-                let spring = super::super::reveal::reveal_glide_spring_from(if retargeting { 0.24 } else { 0.32 }, left, end - presented);
++                let spring = super::super::reveal::reveal_glide_spring_from(if retargeting { 0.24 } else { 0.32 }, left, end - presented, f64::from(prev_v.unwrap_or(0.0)));
+                 let reach = scroll_bottom::GLIDE_REACH * viewport;
+                 let launch = if retain_presented {
+                     scroll_offset::clamp_axis_offset(presented, st.x.max)

@@ -1,0 +1,47 @@
+rune-keep-paint-when-the-window-moves: what lies whole inside both the old and new painted area keeps its paint
+
+---
+ .../src/runtime/paint/keep/copy/cold.rs        |  3 ++-
+ .../runtime/paint/keep/copy/spatial_empty.rs   | 18 ++++++++++++++++++
+ 2 files changed, 20 insertions(+), 1 deletion(-)
+
+diff --git a/crates/rune-runtime-paint/src/runtime/paint/keep/copy/cold.rs b/crates/rune-runtime-paint/src/runtime/paint/keep/copy/cold.rs
+index c54f23736c..009c7b96f1 100644
+--- a/crates/rune-runtime-paint/src/runtime/paint/keep/copy/cold.rs
++++ b/crates/rune-runtime-paint/src/runtime/paint/keep/copy/cold.rs
+@@ -135,7 +135,8 @@ pub(super) fn check_cull_shift_empty(rt: &RuntimeCore, (i, o, end): (usize, usiz
+         r.inh == inh && rounded_none && rt.paint.spatial.active_rigid_sid().is_none()
+             && k.subtrees_dense_preorder(i, o, end.saturating_sub(i))
+             && !k.has_prev_dot_cycle_in_subtree(o)
+-            && spatial_empty::offscreen_empty_across_cull_shift(&rt.tree, i, end, r, k.prev_shift[o], pc, cc)
++            && (spatial_empty::whole_across_cull_shift(r, k.prev_shift[o], pc, cc)
++                || spatial_empty::offscreen_empty_across_cull_shift(&rt.tree, i, end, r, k.prev_shift[o], pc, cc))
+     });
+     if ok { None } else if cull_miss { Some(PaintKeepMissReason::ClipChanged) } else { Some(PaintKeepMissReason::KeepDisabled) }
+ }
+diff --git a/crates/rune-runtime-paint/src/runtime/paint/keep/copy/spatial_empty.rs b/crates/rune-runtime-paint/src/runtime/paint/keep/copy/spatial_empty.rs
+index 7ef4bb0423..745e6417e2 100644
+--- a/crates/rune-runtime-paint/src/runtime/paint/keep/copy/spatial_empty.rs
++++ b/crates/rune-runtime-paint/src/runtime/paint/keep/copy/spatial_empty.rs
+@@ -55,3 +55,21 @@ pub(super) fn offscreen_empty_across_cull_shift(
+         b[3] < cur_cull[1] - CULL_SHIFT_PAD_PX || b[1] > cur_cull[3] + CULL_SHIFT_PAD_PX;
+     y_out_cur || !shift::has_x_expanding_text(tree, i..end)
+ }
++
++/// Returns `true` when everything clean, keepable `r` (`sr`) draws or answers to lies more than `3.0 px` inside both
++/// `prev_cull` and `cur_cull`: nothing of it was cut or left out before, nothing would be now, so it paints the same.
++#[inline(always)]
++pub(super) fn whole_across_cull_shift(r: PaintRec, sr: shift::ShiftRec, prev_cull: [f32; 4], cur_cull: [f32; 4]) -> bool {
++    let b = sr.bounds;
++    let inside = |c: [f32; 4]| {
++        b[0] >= c[0] + CULL_SHIFT_PAD_PX && b[1] >= c[1] + CULL_SHIFT_PAD_PX
++            && b[2] <= c[2] - CULL_SHIFT_PAD_PX && b[3] <= c[3] - CULL_SHIFT_PAD_PX
++    };
++    r.capture_slot() == 0
++        && (sr.flags & shift::SHIFT_VIS) != 0
++        && (sr.flags & (shift::HAS_LAYER | shift::HAS_UNBOXED_SHAPE | shift::HAS_NON_UNIFORM_SCROLL_CHILD)) == 0
++        && (sr.extra_flags & BLOCKED_EXTRA) == 0
++        && sr.contain == 0
++        && b[2] >= b[0] && b[3] >= b[1]
++        && inside(prev_cull) && inside(cur_cull)
++}

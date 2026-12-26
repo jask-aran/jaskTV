@@ -1,0 +1,106 @@
+rune-even-reveal-glides
+
+---
+ crates/rune-el/src/el/tx/scroll.rs            |  5 ++++
+ .../rune-runtime/src/runtime/scroll/reveal.rs | 27 ++++++++++---------
+ .../src/runtime/scroll/x/overflow.rs          |  5 ++--
+ 3 files changed, 23 insertions(+), 14 deletions(-)
+
+diff --git a/crates/rune-el/src/el/tx/scroll.rs b/crates/rune-el/src/el/tx/scroll.rs
+index 56d4d11652..68c207d9ab 100644
+--- a/crates/rune-el/src/el/tx/scroll.rs
++++ b/crates/rune-el/src/el/tx/scroll.rs
+@@ -268,6 +268,11 @@ impl Tx {
+     #[inline] pub fn scroll_into_view_in(&mut self, scope: impl Into<String>, key: impl Into<String>) {
+         self.push_scroll_into_view(Some(scope.into()), key.into());
+     }
++    /// [`Tx::scroll_into_view_in`] that glides there, as a focus move by key or remote does (a jump under
++    /// [`Tx::instant`], reduced motion or a settled frame).
++    #[inline] pub fn glide_into_view_in(&mut self, scope: impl Into<String>, key: impl Into<String>) {
++        self.cold_mut().scroll_to.push(crate::runtime::ScrollReveal::into_view_animated(Some(scope.into()), key.into()));
++    }
+     /// Reveal and vertically centre a keyed element, virtual row or [`crate::TextHighlight`],
+     /// gliding on the spring [`Tx::scroll_to`] uses (a jump under [`Tx::instant`], reduced
+     /// motion or a settled frame). `"row/mark"` mounts virtual row `row` first and centres
+diff --git a/crates/rune-runtime/src/runtime/scroll/reveal.rs b/crates/rune-runtime/src/runtime/scroll/reveal.rs
+index e539d69f92..4ce9ebf93d 100644
+--- a/crates/rune-runtime/src/runtime/scroll/reveal.rs
++++ b/crates/rune-runtime/src/runtime/scroll/reveal.rs
+@@ -113,15 +113,17 @@ fn row_index(list: &VirtualList, candidate: &str) -> Option<usize> {
+     }
+ }
+ 
+-/// The spring a reveal glide runs on: the shared `GLIDE` for a fresh glide, and half its
+-/// duration when retargeting a glide already in flight (key repeat sending it one row on at a
+-/// time). At repeat cadence the 0.32 s spring trails ~2 rows behind the logical target and
+-/// settles ~0.5 s after release; the retarget spring keeps the lag under a row and settles in
+-/// ~0.27 s, while a single tap keeps the unhurried fresh glide. Callers only glide when reduced
+-/// motion allows, so this never runs under reduced motion.
+-pub(super) fn reveal_glide_spring(retargeting: bool) -> Spring {
+-    let glide = crate::tok::motion::GLIDE;
+-    if retargeting { glide.with_duration(0.16) } else { glide }
++/// The spring a reveal glide runs on: the shared `GLIDE`, quicker the more a glide already in flight still had to go
++/// (`left`, of the `to_go` there is now). Held, a key sends the target one row on before the last glide lands, and at
++/// `GLIDE` the view trails about two rows behind it; quicker, it stays under a row. A press that comes as the last glide
++/// dies away has next to nothing left, so it moves like a fresh one: at one speed for any glide in flight, taps in a row
++/// went slow, fast, slow, fast. Callers only glide when reduced motion allows, so this never runs under reduced motion.
++pub(super) fn reveal_glide_spring(left: f64, to_go: f64) -> Spring { reveal_glide_spring_from(0.32, left, to_go) }
++
++/// [`reveal_glide_spring`] with a fresh glide over in `fresh` seconds.
++pub(super) fn reveal_glide_spring_from(fresh: f32, left: f64, to_go: f64) -> Spring {
++    let share = if to_go != 0.0 { (left / to_go).clamp(0.0, 1.0) as f32 } else { 1.0 };
++    crate::tok::motion::GLIDE.with_duration(fresh - (fresh - 0.16) * if share.is_finite() { share } else { 1.0 })
+ }
+ 
+ /// The aim of the glide `mode` is running, if any.
+@@ -214,7 +216,8 @@ impl RuntimeCore {
+                     let before = st.offset;
+                     st.offset = if !start.is_finite() { end } else if reach.is_finite() && reach > 0.0 { start.clamp(end - reach, end + reach) } else { start };
+                     let aim = if released.contains(&id) { GlideTo::OffsetDetached(end) } else { GlideTo::Offset(end) };
+-                    let spring = reveal_glide_spring(v.is_some());
++                    let left = v.and(prev_aim).map_or(0.0, |aim| aim.offset().unwrap_or(st.max) - start);
++                    let spring = reveal_glide_spring(left, end - start);
+                     st.mode = st.mode.to_glide(scroll_offset::retarget_v(spring, st.offset, v.unwrap_or(0.0), end), aim);
+                     st.spring = v.is_some().then_some(spring);
+                     st.moved();
+@@ -261,7 +264,7 @@ impl RuntimeCore {
+                                 GlideTo::ShrunkEnd(_) => GlideTo::ShrunkEnd(end),
+                                 GlideTo::Snap(_) => GlideTo::Snap(end),
+                             };
+-                            let spring = reveal_glide_spring(true);
++                            let spring = reveal_glide_spring(1.0, 1.0);
+                             st.mode = st.mode.to_glide(scroll_offset::retarget_v(spring, st.offset, v, end), aim);
+                             st.spring = Some(spring);
+                             st.moved();
+@@ -435,7 +438,7 @@ impl RuntimeCore {
+             // the reach-clamped launch above.
+             st.offset = if retain_presented { start } else { launch };
+             let aim = if detached { GlideTo::OffsetDetached(estimated_end) } else { GlideTo::Offset(estimated_end) };
+-            let spring = reveal_glide_spring(retain_presented);
++            let spring = reveal_glide_spring(if retain_presented { prev_aim_y - start } else { 0.0 }, est_end - start);
+             st.mode = st.mode.to_glide(
+                 scroll_offset::retarget_v(spring, st.offset, v0.unwrap_or(0.0), estimated_end),
+                 aim,
+diff --git a/crates/rune-runtime/src/runtime/scroll/x/overflow.rs b/crates/rune-runtime/src/runtime/scroll/x/overflow.rs
+index f9decee41e..8ee304ac45 100644
+--- a/crates/rune-runtime/src/runtime/scroll/x/overflow.rs
++++ b/crates/rune-runtime/src/runtime/scroll/x/overflow.rs
+@@ -405,7 +405,7 @@ impl RuntimeCore {
+                 // glide must already head the same way and this target must land within a
+                 // viewport beyond its aim. Anything else takes the reach-clamped launch, so a
+                 // distant or opposite target never bypasses the reach bound. A single-screen
+-                // move runs on the quicker repeat spring: at repeat cadence the focused card
++                // move runs quicker than a long one: at repeat cadence the focused card
+                 // would otherwise stay off-edge past its margin for ~180ms. The spring field
+                 // is always assigned here (None = the shared GLIDE), so no stale fast spring
+                 // from an earlier retarget can leak into a later fresh glide.
+@@ -414,7 +414,8 @@ impl RuntimeCore {
+                     && (end - presented).signum() == (prev_aim_y - presented).signum()
+                     && (end - presented).abs() <= (prev_aim_y - presented).abs() + viewport;
+                 let retargeting = retain_presented || (end - presented).abs() <= viewport;
+-                let spring = super::super::reveal::reveal_glide_spring(retargeting);
++                let left = if prev_v.is_some() && prev_aim_y.is_finite() { prev_aim_y - presented } else { 0.0 };
++                let spring = super::super::reveal::reveal_glide_spring_from(if retargeting { 0.24 } else { 0.32 }, left, end - presented);
+                 let reach = scroll_bottom::GLIDE_REACH * viewport;
+                 let launch = if retain_presented {
+                     scroll_offset::clamp_axis_offset(presented, st.x.max)

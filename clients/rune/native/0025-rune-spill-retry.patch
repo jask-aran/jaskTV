@@ -1,0 +1,41 @@
+rune-spill-retry: a page kept off scroll-only frames for a moment gets them back after a few repaints
+
+---
+ crates/rune-runtime/src/runtime/paint/spatial.rs | 15 +++++++++------
+ 1 file changed, 9 insertions(+), 6 deletions(-)
+
+diff --git a/crates/rune-runtime/src/runtime/paint/spatial.rs b/crates/rune-runtime/src/runtime/paint/spatial.rs
+index 120e7492a5..aa674a016d 100644
+--- a/crates/rune-runtime/src/runtime/paint/spatial.rs
++++ b/crates/rune-runtime/src/runtime/paint/spatial.rs
+@@ -28,7 +28,10 @@ use crate::runtime::scroll::sticky;
+ 
+ pub(super) const OPEN_EDGE: f32 = 1e6 - 1.0;
+ pub(super) const MAX_FADE_CHAIN_DEPTH: u8 = 4;
+-const SPILL_INITIAL_TTL: u16 = 60;
++/// Full repaints a spilled scrollport sits out before it is tried again, doubling up to `SPILL_MAX_TTL`. What spills one
++/// is as often a moment as a fixture (a pressed card growing, a picture fading in), so it is counted in repaints rather
++/// than tree changes: a scroll changes no tree, and one such moment kept it repainting every frame for good.
++const SPILL_INITIAL_TTL: u16 = 8;
+ const SPILL_MAX_TTL: u16 = 240;
+ const PROMOTE_INITIAL_TTL: u16 = 60;
+ /// Maximum number of concurrently promoted lazy `SpatialKind::LiveRect` scopes (leaving headroom
+@@ -452,13 +455,13 @@ impl SpatialTree {
+                 swap(&mut self.prev_node_sid, &mut self.cur_node_sid); swap(&mut self.prev_fade_iso_rects, &mut self.fade_iso_rects);
+             } else { self.prev_node_sid.clear(); self.prev_fade_iso_rects.clear(); self.prev_draw_chunks.clear(); self.prev_draw_chunks_scratch.clear(); self.prev_vp_size = None; self.last_damage_gen = 0; }
+             self.rigid.begin_frame_swap(self.prev_had_spatial, self.has_layer_effects_in_chunks);
++            self.spilled_nodes.retain_mut(|s| {
++                if s.ttl == 0 { return false; }
++                s.ttl -= 1;
++                true
++            });
+             if self.spilled_gen != nodes_gen {
+                 self.spilled_gen = nodes_gen;
+-                self.spilled_nodes.retain_mut(|s| {
+-                    if s.ttl == 0 { return false; }
+-                    s.ttl -= 1;
+-                    true
+-                });
+                 self.promoted_live_rects.retain_mut(|p| {
+                     if p.ttl == 0 { return false; }
+                     p.ttl -= 1;

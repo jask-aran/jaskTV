@@ -1,0 +1,22 @@
+rune-media-surface-32bit-ahb
+
+---
+ crates/rune-media-surface/src/native_surface/android/abi.rs | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/crates/rune-media-surface/src/native_surface/android/abi.rs b/crates/rune-media-surface/src/native_surface/android/abi.rs
+index b1ef395609..01524c6e31 100644
+--- a/crates/rune-media-surface/src/native_surface/android/abi.rs
++++ b/crates/rune-media-surface/src/native_surface/android/abi.rs
+@@ -73,7 +73,10 @@ pub struct AHardwareBufferDesc {
+ 
+ const _: () = {
+     assert!(std::mem::size_of::<AHardwareBufferDesc>() == 40);
+-    assert!(std::mem::align_of::<AHardwareBufferDesc>() == 8);
++    // 32-bit ABIs differ on u64 alignment: ARM EABI keeps 8, x86 uses 4. Both give the
++    // same 40-byte layout and field offsets asserted below.
++    assert!(std::mem::align_of::<AHardwareBufferDesc>() == 8
++        || (cfg!(target_pointer_width = "32") && std::mem::align_of::<AHardwareBufferDesc>() == 4));
+     assert!(std::mem::offset_of!(AHardwareBufferDesc, width) == 0);
+     assert!(std::mem::offset_of!(AHardwareBufferDesc, height) == 4);
+     assert!(std::mem::offset_of!(AHardwareBufferDesc, layers) == 8);

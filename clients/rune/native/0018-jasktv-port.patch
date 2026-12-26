@@ -1,0 +1,144 @@
+jasktv port: tests read nodes through the new tree accessors
+
+---
+ .../rune/src/runtime/scroll/requests_tests.rs | 56 +++++++++----------
+ 1 file changed, 28 insertions(+), 28 deletions(-)
+
+diff --git a/crates/rune/src/runtime/scroll/requests_tests.rs b/crates/rune/src/runtime/scroll/requests_tests.rs
+index 7f5e66cfb4..c35a03ff2a 100644
+--- a/crates/rune/src/runtime/scroll/requests_tests.rs
++++ b/crates/rune/src/runtime/scroll/requests_tests.rs
+@@ -896,8 +896,8 @@ fn distant_retarget_during_long_glide_keeps_reach_clamp_and_lands_exact() {
+         rt.scroll.scrolls[&rt.tree.node(i).id].spring.map(|s| s.duration)
+     };
+     let glide_aim = |rt: &Runtime<()>| -> Option<f64> {
+-        let i = rt.tree.nodes.iter().position(|n| n.named("vp")).expect("vp");
+-        match rt.scroll.scrolls[&rt.tree.nodes[i].id].mode {
++        let i = rt.tree.find_slot(|n| n.named("vp")).expect("vp");
++        match rt.scroll.scrolls[&rt.tree.node(i).id].mode {
+             crate::runtime::scroll::mode::ScrollMode::Glide { to, .. } => to.offset(),
+             _ => None,
+         }
+@@ -1059,8 +1059,8 @@ fn animated_reveal_to_reverse_visible_row_freezes_in_flight_glide() {
+         (settled - after).abs() <= 1.0,
+         "reverse no-move reveal must freeze the in-flight glide at the presented offset ({carrying} -> {after} -> {settled})"
+     );
+-    let vp = rt.tree.nodes.iter().position(|n| n.named("vp")).expect("vp");
+-    let vp_id = rt.tree.nodes[vp].id;
++    let vp = rt.tree.find_slot(|n| n.named("vp")).expect("vp");
++    let vp_id = rt.tree.node(vp).id;
+     assert!(
+         matches!(rt.scroll.scrolls[&vp_id].mode, crate::runtime::scroll::mode::ScrollMode::Rest(_)),
+         "frozen glide must rest at the presented offset, got {:?}",
+@@ -1095,16 +1095,16 @@ fn animated_horizontal_reveal_glides_retargets_and_lands_exact() {
+     }
+ 
+     let off_x = |rt: &Runtime<()>| -> f64 {
+-        let i = rt.tree.nodes.iter().position(|n| n.named("vp")).expect("vp");
+-        rt.scroll.scrolls[&rt.tree.nodes[i].id].x.offset
++        let i = rt.tree.find_slot(|n| n.named("vp")).expect("vp");
++        rt.scroll.scrolls[&rt.tree.node(i).id].x.offset
+     };
+     let motion = |rt: &Runtime<()>| {
+-        let i = rt.tree.nodes.iter().position(|n| n.named("vp")).expect("vp");
+-        rt.scroll.scrolls[&rt.tree.nodes[i].id].x.motion
++        let i = rt.tree.find_slot(|n| n.named("vp")).expect("vp");
++        rt.scroll.scrolls[&rt.tree.node(i).id].x.motion
+     };
+     let spring_duration = |rt: &Runtime<()>| -> Option<f32> {
+-        let i = rt.tree.nodes.iter().position(|n| n.named("vp")).expect("vp");
+-        rt.scroll.scrolls[&rt.tree.nodes[i].id].spring.map(|s| s.duration)
++        let i = rt.tree.find_slot(|n| n.named("vp")).expect("vp");
++        rt.scroll.scrolls[&rt.tree.node(i).id].spring.map(|s| s.duration)
+     };
+     let reveal_x = |tx: &mut crate::Tx, key: &str| {
+         tx.cold_mut()
+@@ -1195,12 +1195,12 @@ fn instant_and_reduced_motion_horizontal_reveal_and_wheel_interrupt() {
+     }
+ 
+     let off_x = |rt: &Runtime<()>| -> f64 {
+-        let i = rt.tree.nodes.iter().position(|n| n.named("vp")).expect("vp");
+-        rt.scroll.scrolls[&rt.tree.nodes[i].id].x.offset
++        let i = rt.tree.find_slot(|n| n.named("vp")).expect("vp");
++        rt.scroll.scrolls[&rt.tree.node(i).id].x.offset
+     };
+     let motion = |rt: &Runtime<()>| {
+-        let i = rt.tree.nodes.iter().position(|n| n.named("vp")).expect("vp");
+-        rt.scroll.scrolls[&rt.tree.nodes[i].id].x.motion
++        let i = rt.tree.find_slot(|n| n.named("vp")).expect("vp");
++        rt.scroll.scrolls[&rt.tree.node(i).id].x.motion
+     };
+ 
+     let mut rt = Runtime::new((), strip_view, (300.0, 120.0), Env::new(true, 1.0));
+@@ -1308,8 +1308,8 @@ fn animated_horizontal_reveal_virtual_cols_and_rtl_land_exact() {
+     }
+ 
+     let off_x = |rt: &Runtime<()>, key: &str| -> f64 {
+-        let i = rt.tree.nodes.iter().position(|n| n.named(key)).expect("viewport");
+-        rt.scroll.scrolls[&rt.tree.nodes[i].id].x.offset
++        let i = rt.tree.find_slot(|n| n.named(key)).expect("viewport");
++        rt.scroll.scrolls[&rt.tree.node(i).id].x.offset
+     };
+ 
+     let mut rt = Runtime::new((), vcol_view, (800.0, 120.0), Env::new(true, 1.0));
+@@ -1367,8 +1367,8 @@ fn animated_horizontal_reveal_virtual_cols_and_rtl_land_exact() {
+         col().key("vp").size(300.0, 200.0).dir(s.dir).scroll_x().child(strip)
+     }
+     let off_rtl = |rt: &Runtime<RtlState>| -> f64 {
+-        let i = rt.tree.nodes.iter().position(|n| n.named("vp")).expect("vp");
+-        rt.scroll.scrolls[&rt.tree.nodes[i].id].x.offset
++        let i = rt.tree.find_slot(|n| n.named("vp")).expect("vp");
++        rt.scroll.scrolls[&rt.tree.node(i).id].x.offset
+     };
+ 
+     let mut rt = Runtime::new(RtlState { dir: Direction::Rtl }, rtl_view, (300.0, 200.0), Env::new(true, 1.0));
+@@ -1422,8 +1422,8 @@ fn no_move_reverse_reveal_does_not_relaunch_previous_aim() {
+     }
+ 
+     let off_y = |rt: &Runtime<()>| -> f64 {
+-        let i = rt.tree.nodes.iter().position(|n| n.named("vp")).expect("vp");
+-        rt.scroll.scrolls[&rt.tree.nodes[i].id].offset
++        let i = rt.tree.find_slot(|n| n.named("vp")).expect("vp");
++        rt.scroll.scrolls[&rt.tree.node(i).id].offset
+     };
+ 
+     let mut rt = Runtime::new((), rows_view, (300.0, 200.0), Env::new(true, 1.0));
+@@ -1493,8 +1493,8 @@ fn far_opposite_long_jump_retarget_keeps_reach_clamp() {
+     }
+ 
+     let off_y = |rt: &Runtime<()>| -> f64 {
+-        let i = rt.tree.nodes.iter().position(|n| n.named("vp")).expect("vp");
+-        rt.scroll.scrolls[&rt.tree.nodes[i].id].offset
++        let i = rt.tree.find_slot(|n| n.named("vp")).expect("vp");
++        rt.scroll.scrolls[&rt.tree.node(i).id].offset
+     };
+ 
+     let mut rt = Runtime::new((), list_view, (300.0, 200.0), Env::new(true, 1.0));
+@@ -1579,8 +1579,8 @@ fn horizontal_far_opposite_retarget_keeps_reach_clamp() {
+     }
+ 
+     let off_x = |rt: &Runtime<()>| -> f64 {
+-        let i = rt.tree.nodes.iter().position(|n| n.named("vp")).expect("vp");
+-        rt.scroll.scrolls[&rt.tree.nodes[i].id].x.offset
++        let i = rt.tree.find_slot(|n| n.named("vp")).expect("vp");
++        rt.scroll.scrolls[&rt.tree.node(i).id].x.offset
+     };
+     let reveal_x = |tx: &mut crate::Tx, key: &str| {
+         tx.cold_mut()
+@@ -1650,12 +1650,12 @@ fn horizontal_no_move_reverse_reveal_freezes_glide() {
+     }
+ 
+     let off_x = |rt: &Runtime<()>| -> f64 {
+-        let i = rt.tree.nodes.iter().position(|n| n.named("vp")).expect("vp");
+-        rt.scroll.scrolls[&rt.tree.nodes[i].id].x.offset
++        let i = rt.tree.find_slot(|n| n.named("vp")).expect("vp");
++        rt.scroll.scrolls[&rt.tree.node(i).id].x.offset
+     };
+     let motion = |rt: &Runtime<()>| {
+-        let i = rt.tree.nodes.iter().position(|n| n.named("vp")).expect("vp");
+-        rt.scroll.scrolls[&rt.tree.nodes[i].id].x.motion
++        let i = rt.tree.find_slot(|n| n.named("vp")).expect("vp");
++        rt.scroll.scrolls[&rt.tree.node(i).id].x.motion
+     };
+ 
+     let mut rt = Runtime::new((), strip_view, (300.0, 120.0), Env::new(true, 1.0));

@@ -2,11 +2,13 @@
 //! so fetching into the cache and reading from it use the same provider connection.
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::c_void;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
 pub const BLOCK: usize = 512 * 1024;
@@ -23,7 +25,89 @@ const TOTAL_LIMIT: u64 = 8 << 30;
 const FREE_RESERVE: u64 = 4 << 30;
 const EMPTY: u64 = u64::MAX;
 
-#[derive(Clone, Default, Serialize, Deserialize)]
+/// Where the time in a `persist_index` goes, so a slow barrier can be attributed
+/// (data flush vs index write/flush vs rename) instead of guessed at.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+struct PersistTimings {
+    sync_data: Duration,
+    index: Duration,
+    rename: Duration,
+}
+
+impl PersistTimings {
+    fn total(self) -> Duration {
+        self.sync_data + self.index + self.rename
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+struct BarrierStat {
+    calls: u64,
+    total_us: u64,
+    max_us: u64,
+}
+
+impl BarrierStat {
+    fn record(&mut self, elapsed: Duration) {
+        let us = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
+        self.calls = self.calls.saturating_add(1);
+        self.total_us = self.total_us.saturating_add(us);
+        self.max_us = self.max_us.max(us);
+    }
+}
+
+/// The synchronous durability barriers (`commit`), plus the background routine
+/// commits joined through them. Labels are for the timing stats/log lines.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Barrier {
+    Configure,
+    Compact,
+    Lookup,
+    Evict,
+    Routine,
+    Close,
+}
+
+const BARRIERS: [Barrier; 6] = [Barrier::Configure, Barrier::Compact, Barrier::Lookup, Barrier::Evict, Barrier::Routine, Barrier::Close];
+
+impl Barrier {
+    fn index(self) -> usize {
+        match self {
+            Barrier::Configure => 0,
+            Barrier::Compact => 1,
+            Barrier::Lookup => 2,
+            Barrier::Evict => 3,
+            Barrier::Routine => 4,
+            Barrier::Close => 5,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Barrier::Configure => "configure",
+            Barrier::Compact => "compact",
+            Barrier::Lookup => "lookup-invalidate",
+            Barrier::Evict => "store-evict",
+            Barrier::Routine => "routine-async",
+            Barrier::Close => "close",
+        }
+    }
+}
+
+/// Individual barriers under this are only counted, not printed (per-open/per-close
+/// totals still print at drop); at or over it, the phase breakdown prints live.
+const BARRIER_LOG_MIN: Duration = Duration::from_millis(4);
+
+fn barrier_is_slow(elapsed: Duration) -> bool {
+    elapsed >= BARRIER_LOG_MIN
+}
+
+fn cache_log_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("JASKTV_PLAYLOG").is_some())
+}
+
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct Index {
     size: u64,
     fingerprint: String,
@@ -42,12 +126,24 @@ pub struct DiskCache {
     file: File,
     index: Index,
     lookup: HashMap<u64, usize>,
+    free_slots: BTreeSet<usize>,
     /// Byte cap for this entry this session (see ENTRY_LIMIT/TOTAL_LIMIT in configure).
     limit_bytes: u64,
     cached_bytes: u64,
     dirty: usize,
     saved: Instant,
+    pending_commit: Option<JoinHandle<std::io::Result<PersistTimings>>>,
+    /// Barrier timings (see `Barrier`); updated only on the demux/opening thread
+    /// (background commits hand their timings back through the join handle).
+    barriers: [BarrierStat; BARRIERS.len()],
+    /// Stores dropped without a barrier: no evictable block, cap reached with no
+    /// fitting slot, or low disk. Counted for the drop summary, never printed per store.
+    skipped_stores: u64,
+    /// The low-disk subset of `skipped_stores` (free space under the reserve).
+    low_disk_skips: u64,
     enabled: bool,
+    /// The film's connection, let go of with the cache.
+    remote: Option<crate::remote::Remote>,
 }
 
 #[repr(C)]
@@ -59,6 +155,12 @@ pub struct CacheHooks {
     pub has: extern "C" fn(*mut c_void, i64) -> i32,
     pub can_prefetch: extern "C" fn(*mut c_void, i64, i64, i64) -> i32,
     pub bytes: extern "C" fn(*mut c_void) -> i64,
+    /// The file itself, over one connection (remote.rs). `remote_open` 1 when it can be read that way; `remote_head`
+    /// its size, 0 while that isn't known, below 0 if it can't be; `remote_read` bytes read, 0 for none yet, -1 at the
+    /// end, -2 on failure. None of them waits long.
+    pub remote_open: extern "C" fn(*mut c_void, *const std::ffi::c_char) -> i32,
+    pub remote_head: extern "C" fn(*mut c_void) -> i64,
+    pub remote_read: extern "C" fn(*mut c_void, i64, *mut u8, i32) -> i32,
 }
 
 impl DiskCache {
@@ -70,13 +172,14 @@ impl DiskCache {
         lock.try_lock().ok()?;
         let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(dir.join("data")).ok()?;
         Some(Box::new(Self {
-            root, dir, _lock: lock, file, index: Index::default(), lookup: HashMap::new(),
-            limit_bytes: 0, cached_bytes: 0, dirty: 0, saved: Instant::now(), enabled: false,
+            root, dir, _lock: lock, file, index: Index::default(), lookup: HashMap::new(), free_slots: BTreeSet::new(),
+            limit_bytes: 0, cached_bytes: 0, dirty: 0, saved: Instant::now(), pending_commit: None,
+            barriers: Default::default(), skipped_stores: 0, low_disk_skips: 0, enabled: false, remote: None,
         }))
     }
 
     pub fn hooks(&mut self) -> CacheHooks {
-        CacheHooks { context: (self as *mut Self).cast(), configure, lookup, store, has, can_prefetch, bytes }
+        CacheHooks { context: (self as *mut Self).cast(), configure, lookup, store, has, can_prefetch, bytes, remote_open, remote_head, remote_read }
     }
 
     fn configure(&mut self, size: u64, first: &[u8]) -> bool {
@@ -94,6 +197,7 @@ impl DiskCache {
         // Within the same file, drop only the slots that are invalid or duplicated (a torn write,
         // a truncated tail) and keep everything else.
         let same = existing.size == size && existing.fingerprint == fingerprint;
+        let original = same.then(|| existing.clone());
         if same {
             let mut seen: HashSet<u64> = HashSet::new();
             for (i, slot) in existing.slots.iter_mut().enumerate() {
@@ -133,6 +237,7 @@ impl DiskCache {
             return false;
         }
         self.limit_bytes = limit;
+        let mut needs_commit = original.as_ref() != Some(&existing);
         self.index = existing;
         // Oversized entry (cached whole under a larger cap, or holes from dropped slots pushing
         // the physical file past the cap): keep the head (lowest blocks: instant open and intros)
@@ -151,6 +256,7 @@ impl DiskCache {
                 self.enabled = false;
                 return false;
             }
+            needs_commit = true;
         }
         self.lookup = self
             .index
@@ -160,20 +266,27 @@ impl DiskCache {
             .filter(|(_, b)| **b != EMPTY)
             .map(|(i, &b)| (b, i))
             .collect();
+        self.free_slots = self.index.slots.iter().enumerate()
+            .filter_map(|(slot, &block)| (block == EMPTY).then_some(slot)).collect();
         self.cached_bytes = self
             .lookup
             .keys()
             .map(|&block| block_len(size, block) as u64)
             .sum();
         self.enabled = true;
-        self.dirty = 1;
-        if self.commit().is_err() {
+        self.dirty = needs_commit as usize;
+        // An unchanged, validated warm entry is already durable. Avoid re-syncing
+        // a potentially multi-gigabyte file just to open the same media.
+        if self.commit(Barrier::Configure, self.index.slots.len() as u64).is_err() {
             self.enabled = false;
             return false;
         }
         self.store(0, first, None);
         // Persist identity before any remaining data can be used by another session.
-        if self.commit().is_err() {
+        // (Not mergeable with the commit above: until the repaired/empty index above is
+        // durable, a crash after `store(0)` writes into a hole could let that hole's old
+        // mapping validate again against the new file length, serving block 0 as another block.)
+        if self.commit(Barrier::Configure, self.index.slots.len() as u64).is_err() {
             self.enabled = false;
         }
         if self.enabled {
@@ -193,8 +306,11 @@ impl DiskCache {
     /// Rewrite the kept blocks to the front of the same data file, in slot order, then truncate
     /// away the dropped tail and holes. Copying forward is safe in place: a kept block's target
     /// slot is never ahead of its source slot, and each block is buffered before its target is
-    /// written. The on-disk index is only replaced (by `commit`, after this syncs) once the file
-    /// matches it; the entry lock means no other session can read the file meanwhile.
+    /// written. The on-disk index is only replaced once the file matches it and has been synced:
+    /// the partial index persisted below empties every destination slot, and configure's following
+    /// `commit` syncs the copies and truncation before writing the final index; mappings past a
+    /// truncated end are dropped by the length check on the next open. The entry lock means no
+    /// other session can read the file meanwhile.
     fn compact(&mut self, keep: &[bool]) -> bool {
         let size = self.index.size;
         let original = self.index.slots.clone();
@@ -209,7 +325,7 @@ impl DiskCache {
             target += 1;
         }
         self.dirty = 1;
-        if self.commit().is_err() { return false; }
+        if self.commit(Barrier::Compact, self.index.slots.len() as u64).is_err() { return false; }
         for (slot, &b) in original.iter().enumerate() {
             if b == EMPTY || !keep[slot] {
                 continue;
@@ -239,7 +355,9 @@ impl DiskCache {
         let end = slots.last().map_or(0, |&b| {
             (slots.len() as u64 - 1) * BLOCK as u64 + block_len(size, b) as u64
         });
-        if self.file.set_len(end).is_err() || self.file.sync_data().is_err() {
+        // That final commit's persist_index syncs these copies/truncation before replacing
+        // index.json; syncing here too would flush the same file twice back to back.
+        if self.file.set_len(end).is_err() {
             return false;
         }
         self.index.slots = slots;
@@ -259,8 +377,9 @@ impl DiskCache {
             self.index.recent.retain(|&b| b != block);
             self.cached_bytes = self.cached_bytes.saturating_sub(len as u64);
             self.index.slots[slot] = EMPTY;
+            self.free_slots.insert(slot);
             self.dirty += 1;
-            if self.commit().is_err() { self.enabled = false; }
+            if self.commit(Barrier::Lookup, block).is_err() { self.enabled = false; }
             return 0;
         }
         len
@@ -280,7 +399,7 @@ impl DiskCache {
         let len = block_len(self.index.size, block) as u64;
         if len == 0 { return false; }
         let slot_fits = |i: usize| i as u64 * BLOCK as u64 + len <= self.limit_bytes;
-        self.index.slots.iter().enumerate().any(|(i, &b)| b == EMPTY && slot_fits(i))
+        self.free_slots.first().is_some_and(|&i| slot_fits(i))
             || (slot_fits(self.index.slots.len()) && free_bytes(&self.root) >= FREE_RESERVE + BLOCK as u64)
             || self.index.recent.iter().any(|&b| self.evictable(b, Some((position, end))))
     }
@@ -300,7 +419,7 @@ impl DiskCache {
         // redownloads it (and evicts in turn); reads always still come from the provider as usual.
         let limit = self.limit_bytes;
         let slot_fits = |i: usize| i as u64 * BLOCK as u64 + buf.len() as u64 <= limit;
-        let has_slot = self.index.slots.iter().enumerate().any(|(i, &b)| b == EMPTY && slot_fits(i));
+        let has_slot = self.free_slots.first().is_some_and(|&i| slot_fits(i));
         let can_append = self.index.slots.len() as u64 * BLOCK as u64 + buf.len() as u64 <= self.limit_bytes;
         if self.cached_bytes + buf.len() as u64 > self.limit_bytes || (!has_slot && (!can_append || free_bytes(&self.root) < FREE_RESERVE + BLOCK as u64)) {
             // Invalidate a small batch durably before reusing their physical slots. A crash
@@ -308,25 +427,30 @@ impl DiskCache {
             let evictions: Vec<u64> = self.index.recent.iter().copied()
                 .filter(|&b| self.evictable(b, runway))
                 .take(32).collect();
-            if evictions.is_empty() { return; }
+            if evictions.is_empty() { self.skipped_stores = self.skipped_stores.saturating_add(1); return; }
             for b in &evictions {
                 if let Some(slot) = self.lookup.remove(b) {
                     self.index.slots[slot] = EMPTY;
+                    self.free_slots.insert(slot);
                     self.cached_bytes = self.cached_bytes.saturating_sub(block_len(self.index.size, *b) as u64);
                 }
             }
             self.index.recent.retain(|b| !evictions.contains(b));
             self.dirty += 1;
-            if self.commit().is_err() { self.enabled = false; return; }
+            if self.commit(Barrier::Evict, evictions.len() as u64).is_err() { self.enabled = false; return; }
         }
-        let slot = if let Some(i) = self.index.slots.iter().enumerate().position(|(i, &s)| s == EMPTY && slot_fits(i)) {
+        let slot = if let Some(i) = self.free_slots.first().copied().filter(|&i| slot_fits(i)) {
+            self.free_slots.remove(&i);
             i
         } else {
             // Appending extends the physical file; keep that end within the cap too.
             if self.index.slots.len() as u64 * BLOCK as u64 + buf.len() as u64 > self.limit_bytes {
+                self.skipped_stores = self.skipped_stores.saturating_add(1);
                 return;
             }
             if free_bytes(&self.root) < FREE_RESERVE + BLOCK as u64 {
+                self.skipped_stores = self.skipped_stores.saturating_add(1);
+                self.low_disk_skips = self.low_disk_skips.saturating_add(1);
                 return;
             }
             self.index.slots.push(EMPTY);
@@ -347,30 +471,132 @@ impl DiskCache {
         self.cached_bytes += buf.len() as u64;
         self.dirty += 1;
         if (self.dirty >= 64 || self.saved.elapsed() >= Duration::from_secs(15))
-            && self.commit().is_err()
+            && self.commit_later().is_err()
         {
             self.enabled = false;
         }
     }
 
-    fn commit(&mut self) -> std::io::Result<()> {
-        if self.dirty == 0 { return Ok(()); }
-        self.file.sync_data()?;
-        let tmp = self.dir.join("index.tmp");
-        let mut file = File::create(&tmp)?;
-        serde_json::to_writer(&mut file, &self.index)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(tmp, self.dir.join("index.json"))?;
+    /// Wait for (or check) the one outstanding snapshot. A slot cannot be reused
+    /// until that snapshot has finished and its invalidation is durable.
+    fn finish_commit(&mut self, wait: bool) -> std::io::Result<bool> {
+        if !wait && self.pending_commit.as_ref().is_some_and(|job| !job.is_finished()) {
+            return Ok(false);
+        }
+        if let Some(job) = self.pending_commit.take() {
+            let started = Instant::now();
+            let joined = job.join().map_err(|_| std::io::Error::other("video cache commit worker panicked"));
+            let waited = started.elapsed();
+            let timings = joined??;
+            // Attribute the background commit its own persist time (which can be much
+            // larger than the join wait when it already finished); a slow background
+            // fsync must not be hidden by a fast join. The join wait is logged separately.
+            let elapsed = timings.total().max(waited);
+            self.record_barrier(Barrier::Routine, elapsed, 0, Some(waited), Some(timings));
+        }
+        Ok(true)
+    }
+
+    fn record_barrier(&mut self, kind: Barrier, elapsed: Duration, context: u64, wait: Option<Duration>,
+                      timings: Option<PersistTimings>) {
+        let stat = &mut self.barriers[kind.index()];
+        stat.record(elapsed);
+        if barrier_is_slow(elapsed) && cache_log_enabled() {
+            let phases = barrier_phases(wait, timings);
+            eprintln!("jasktv cache barrier {} {:.1} ms ctx={} calls={} avg={:.1} ms max={:.1} ms{}",
+                kind.label(), elapsed.as_secs_f64() * 1000.0, context, stat.calls,
+                stat.total_us as f64 / stat.calls.max(1) as f64 / 1000.0, stat.max_us as f64 / 1000.0, phases);
+        }
+    }
+
+    /// Routine durability runs off the demux thread. More stores can append or fill
+    /// already invalidated slots while this snapshot is being persisted.
+    fn commit_later(&mut self) -> std::io::Result<()> {
+        if !self.finish_commit(false)? || self.dirty == 0 { return Ok(()); }
+        let data = self.file.try_clone()?;
+        let dir = self.dir.clone();
+        let index = self.index.clone();
+        self.pending_commit = Some(std::thread::Builder::new().name("video-cache-commit".into())
+            .spawn(move || persist_index(&data, &dir, &index))?);
+        self.saved = Instant::now();
+        self.dirty = 0;
+        Ok(())
+    }
+
+    /// Synchronous barrier for identity changes, invalidation before reuse, and close.
+    /// `context` is per-kind detail for the timing log (slots, evictions, block).
+    fn commit(&mut self, kind: Barrier, context: u64) -> std::io::Result<()> {
+        let started = Instant::now();
+        self.finish_commit(true)?;
+        let waited = started.elapsed();
+        if self.dirty == 0 {
+            if cache_log_enabled() {
+                eprintln!("jasktv cache barrier {} clean ctx={} wait={:.1} ms", kind.label(), context, waited.as_secs_f64() * 1000.0);
+            }
+            return Ok(());
+        }
+        let result = persist_index(&self.file, &self.dir, &self.index);
+        let elapsed = started.elapsed();
+        match result {
+            Ok(timings) => self.record_barrier(kind, elapsed, context, Some(waited), Some(timings)),
+            Err(e) => { self.record_barrier(kind, elapsed, context, Some(waited), None); return Err(e); }
+        }
         self.saved = Instant::now();
         self.dirty = 0;
         Ok(())
     }
 }
 
+/// Phase breakdown for a slow barrier's log line: the persist phases and the time
+/// spent waiting for a previous background commit to be joined.
+fn barrier_phases(wait: Option<Duration>, timings: Option<PersistTimings>) -> String {
+    let mut out = String::new();
+    if let Some(t) = timings {
+        out.push_str(&format!(" sync_data={:.1}ms index={:.1}ms rename={:.1}ms",
+            t.sync_data.as_secs_f64() * 1000.0, t.index.as_secs_f64() * 1000.0, t.rename.as_secs_f64() * 1000.0));
+    }
+    if let Some(w) = wait {
+        out.push_str(&format!(" wait={:.1}ms", w.as_secs_f64() * 1000.0));
+    }
+    out
+}
+
+fn persist_index(data: &File, dir: &Path, index: &Index) -> std::io::Result<PersistTimings> {
+    let started = Instant::now();
+    data.sync_data()?;
+    let sync_data = started.elapsed();
+    let started = Instant::now();
+    let tmp = dir.join("index.tmp");
+    let mut file = File::create(&tmp)?;
+    // Serialize in memory first: serde_json::to_writer directly to a File issues
+    // thousands of tiny writes, which measured ~110 ms on Windows (Defender/filter
+    // path) for a full-size index vs ~2 ms for one write_all of the same bytes.
+    // Same bytes, same order (sync_all before rename): durability is unchanged.
+    let bytes = serde_json::to_vec(index)?;
+    file.write_all(&bytes)?;
+    file.sync_all()?;
+    drop(file);
+    let index_phase = started.elapsed();
+    let started = Instant::now();
+    fs::rename(tmp, dir.join("index.json"))?;
+    Ok(PersistTimings { sync_data, index: index_phase, rename: started.elapsed() })
+}
+
 impl Drop for DiskCache {
     fn drop(&mut self) {
-        if self.enabled { self.pin(); let _ = self.commit(); }
+        if self.enabled { self.pin(); let _ = self.commit(Barrier::Close, self.index.slots.len() as u64); }
+        // Even after a cache error, finish the worker before releasing the entry lock.
+        let _ = self.finish_commit(true);
+        if cache_log_enabled() {
+            for kind in BARRIERS {
+                let s = self.barriers[kind.index()];
+                if s.calls > 0 {
+                    eprintln!("jasktv cache barriers {} calls={} avg={:.1} ms max={:.1} ms skipped_stores={} low_disk_skips={}",
+                        kind.label(), s.calls, s.total_us as f64 / s.calls as f64 / 1000.0,
+                        s.max_us as f64 / 1000.0, self.skipped_stores, self.low_disk_skips);
+                }
+            }
+        }
     }
 }
 
@@ -537,4 +763,105 @@ extern "C" fn bytes(ctx: *mut c_void) -> i64 {
     let cache = unsafe { &*ctx.cast::<DiskCache>() };
     if !cache.enabled { return 0; }
     cache.cached_bytes as i64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn barrier_stat_accumulates() {
+        let mut stat = BarrierStat::default();
+        stat.record(Duration::from_millis(2));
+        stat.record(Duration::from_millis(5));
+        assert_eq!(stat.calls, 2);
+        assert_eq!(stat.total_us, 7_000);
+        assert_eq!(stat.max_us, 5_000);
+        stat.record(Duration::from_millis(1));
+        assert_eq!(stat.max_us, 5_000);
+    }
+
+    #[test]
+    fn barrier_labels_cover_every_kind() {
+        for (i, kind) in BARRIERS.iter().enumerate() {
+            assert_eq!(kind.index(), i);
+            assert!(!kind.label().is_empty());
+        }
+    }
+
+    #[test]
+    fn slow_barrier_threshold_boundary() {
+        assert!(!barrier_is_slow(Duration::ZERO));
+        assert!(!barrier_is_slow(Duration::from_millis(3)));
+        assert!(barrier_is_slow(Duration::from_millis(4)));
+        assert!(barrier_is_slow(Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn persist_timings_total_is_phase_sum() {
+        let t = PersistTimings {
+            sync_data: Duration::from_millis(1),
+            index: Duration::from_millis(2),
+            rename: Duration::from_millis(3),
+        };
+        assert_eq!(t.total(), Duration::from_millis(6));
+    }
+
+    #[test]
+    fn barrier_phases_report_persist_and_wait() {
+        let t = PersistTimings {
+            sync_data: Duration::from_millis(1),
+            index: Duration::from_millis(2),
+            rename: Duration::from_millis(3),
+        };
+        let phases = barrier_phases(Some(Duration::from_millis(4)), Some(t));
+        assert!(phases.contains("sync_data=1.0ms"), "{phases}");
+        assert!(phases.contains("index=2.0ms"), "{phases}");
+        assert!(phases.contains("rename=3.0ms"), "{phases}");
+        assert!(phases.contains("wait=4.0ms"), "{phases}");
+        assert_eq!(barrier_phases(None, None), "");
+    }
+
+    #[test]
+    fn persist_index_writes_index_atomically() {
+        let nanos = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("jasktv-cache-test-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let data = File::create(dir.join("data")).unwrap();
+        let index = Index { size: 42, fingerprint: "abc".into(), slots: vec![0], recent: vec![0] };
+        let timings = persist_index(&data, &dir, &index).unwrap();
+        assert!(dir.join("index.json").is_file());
+        assert!(!dir.join("index.tmp").exists());
+        let _ = timings.total();
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+extern "C" fn remote_open(context: *mut c_void, url: *const std::ffi::c_char) -> i32 {
+    // SAFETY: jp.c passes back the DiskCache of `hooks`, on the one thread that uses it, and a C string.
+    let (cache, url) = unsafe { (&mut *context.cast::<DiskCache>(), std::ffi::CStr::from_ptr(url)) };
+    cache.remote = url.to_str().ok().and_then(|url| crate::remote::Remote::new(url, crate::remote::USER_AGENT));
+    i32::from(cache.remote.is_some())
+}
+
+extern "C" fn remote_head(context: *mut c_void) -> i64 {
+    // SAFETY: as in `remote_open`.
+    let cache = unsafe { &mut *context.cast::<DiskCache>() };
+    let Some(remote) = &mut cache.remote else { return -1 };
+    match remote.head(0) {
+        Ok(_) => remote.size().map_or(0, |size| size as i64),
+        // Let go of the connection too: the other way of playing needs it.
+        Err(_) => { cache.remote = None; -1 }
+    }
+}
+
+extern "C" fn remote_read(context: *mut c_void, at: i64, buf: *mut u8, len: i32) -> i32 {
+    // SAFETY: as in `remote_open`; `buf` has room for `len` bytes.
+    let (cache, buf) = unsafe { (&mut *context.cast::<DiskCache>(), std::slice::from_raw_parts_mut(buf, len.max(0) as usize)) };
+    match cache.remote.as_mut().map(|r| r.read(at.max(0) as u64, buf)) {
+        Some(Ok(crate::remote::Got::Bytes(n))) => n as i32,
+        Some(Ok(crate::remote::Got::Waiting)) => 0,
+        Some(Ok(crate::remote::Got::End)) => -1,
+        _ => -2,
+    }
 }

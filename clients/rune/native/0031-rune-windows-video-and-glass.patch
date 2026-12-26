@@ -1,0 +1,65 @@
+rune-windows-video-and-glass: 16-bit textures on DX12, recycled HDR frames with a peak, and side-by-side glass in one batch on Windows
+
+---
+ crates/rune-gpu/src/dx12/device/adapter.rs          |  2 ++
+ crates/rune-media-surface/src/native_surface/mod.rs | 13 +++++++++++++
+ .../src/backdrop_blur/plan/batches.rs               |  2 +-
+ 3 files changed, 16 insertions(+), 1 deletion(-)
+
+diff --git a/crates/rune-gpu/src/dx12/device/adapter.rs b/crates/rune-gpu/src/dx12/device/adapter.rs
+index 218620a42a..c6c1ecc520 100644
+--- a/crates/rune-gpu/src/dx12/device/adapter.rs
++++ b/crates/rune-gpu/src/dx12/device/adapter.rs
+@@ -363,6 +363,7 @@ impl Dx12Adapter {
+     #[must_use]
+     pub fn features(&self) -> types::Features {
+         let mut features = types::Features::DUAL_SOURCE_BLENDING
++            | types::Features::TEXTURE_FORMAT_16BIT_NORM
+             | types::Features::TEXTURE_COMPRESSION_BC
+             | types::Features::TIMESTAMP_QUERY
+             | types::Features::IMMEDIATES;
+@@ -480,6 +481,7 @@ impl Dx12Adapter {
+             && raw.cast::<ID3D12Device1>().is_ok();
+ 
+         let mut features = types::Features::DUAL_SOURCE_BLENDING
++            | types::Features::TEXTURE_FORMAT_16BIT_NORM
+             | types::Features::TEXTURE_COMPRESSION_BC
+             | types::Features::TIMESTAMP_QUERY
+             | types::Features::IMMEDIATES
+diff --git a/crates/rune-media-surface/src/native_surface/mod.rs b/crates/rune-media-surface/src/native_surface/mod.rs
+index 6348772a29..fdd16bd22d 100644
+--- a/crates/rune-media-surface/src/native_surface/mod.rs
++++ b/crates/rune-media-surface/src/native_surface/mod.rs
+@@ -345,6 +345,19 @@ impl NativeSurface {
+         self.push_bytes_inner(frame, None, None, frame_id, Orient::UP, None, Some(recycler))
+     }
+ 
++    /// [`Self::push_bytes_with_recycler`] with an explicit HDR content peak luminance in `cd/m²`, as
++    /// [`Self::push_bytes_with_peak_nits`] takes it.
++    pub fn push_bytes_with_recycler_and_peak_nits(
++        &self,
++        frame: ByteFrame,
++        frame_id: u64,
++        recycler: Arc<dyn PlaneRecycler>,
++        peak_nits: f32,
++    ) -> Result<(), String> {
++        let peak = Some(hdr::sanitize_peak_nits(peak_nits));
++        self.push_bytes_inner(frame, None, None, frame_id, Orient::UP, peak, Some(recycler))
++    }
++
+     /// Pushes a [`DirtyByteFrame`] carrying owned incremental sub-rectangle upload metadata.
+     pub fn push_dirty_bytes(&self, frame: DirtyByteFrame, frame_id: u64) -> Result<(), String> {
+         let (frame, delta) = frame.into_parts();
+diff --git a/crates/rune-render-fx/src/backdrop_blur/plan/batches.rs b/crates/rune-render-fx/src/backdrop_blur/plan/batches.rs
+index 4384710591..956ee879ca 100644
+--- a/crates/rune-render-fx/src/backdrop_blur/plan/batches.rs
++++ b/crates/rune-render-fx/src/backdrop_blur/plan/batches.rs
+@@ -279,7 +279,7 @@ pub fn plan_batches(
+     max_area: u64,
+     layer_at: impl Fn(u32) -> Option<LayerStep>,
+ ) -> Vec<BatchGroup> {
+-    plan_batches_within(inputs, instances, surfaces, allow_batching, max_dim, max_area, layer_at, cfg!(target_os = "android"))
++    plan_batches_within(inputs, instances, surfaces, allow_batching, max_dim, max_area, layer_at, cfg!(any(target_os = "android", target_os = "windows")))
+ }
+ 
+ /// The part of `region` directly under the blurring element `at`, without the blur's reach around it.

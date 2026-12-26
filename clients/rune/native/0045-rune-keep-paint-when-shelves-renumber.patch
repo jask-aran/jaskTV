@@ -1,0 +1,162 @@
+rune-keep-paint-when-shelves-renumber
+
+---
+ .../src/runtime/paint/build/spatial_scope.rs  |  4 +--
+ .../src/runtime/paint/keep/copy.rs            |  9 ++++---
+ .../src/runtime/paint/keep/copy/cold.rs       | 25 +++++++++++++++++
+ .../rune-runtime/src/runtime/paint/spatial.rs | 27 +++++++++++++++++++
+ 4 files changed, 60 insertions(+), 5 deletions(-)
+
+diff --git a/crates/rune-runtime-paint/src/runtime/paint/build/spatial_scope.rs b/crates/rune-runtime-paint/src/runtime/paint/build/spatial_scope.rs
+index f3df2d112c..d38e1e5017 100644
+--- a/crates/rune-runtime-paint/src/runtime/paint/build/spatial_scope.rs
++++ b/crates/rune-runtime-paint/src/runtime/paint/build/spatial_scope.rs
+@@ -371,7 +371,7 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
+         { self.paint.spatial.full_builds = self.paint.spatial.full_builds.saturating_add(1); }
+         let stamp_ok = self.paint.spatial.has_scroll_entry() && !build_changed && !self.paint.is_snapshot() && !self.paint.is_masked_snapshot_pass()
+             && self.paint.paint_rank.is_none() && self.frame.queue.is_empty()
+-            && self.scroll.requests.is_empty() && self.edit.input_scroll.is_empty()
++            && !self.scroll.requests.has_keeps() && self.edit.input_scroll.is_empty()
+             && !self.motion.growth_active() && self.motion.flights().is_empty()
+             && self.motion.flying.is_empty() && !self.motion.loops_active()
+             && self.scene.exiting().is_empty() && !self.paint.videos_active()
+@@ -400,7 +400,7 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
+             || self.paint.has_lifted_anchors() || self.hit.has_spatial_overlay_hit || !self.frame.queue.is_empty()
+             || stamp.scale.to_bits() != s.to_bits() || stamp.vp.map(f32::to_bits) != vp.map(f32::to_bits)
+             || stamp.scroll_count != self.scroll.scrolls.len() || stamp.virtual_count != self.commit.virtuals.len()
+-            || !self.edit.input_scroll.is_empty() || !self.scroll.requests.is_empty()
++            || !self.edit.input_scroll.is_empty() || self.scroll.requests.has_keeps()
+             || self.motion.growth_active() || self.scene.store().has_pending_sets()
+             || !self.images.all_shown_current() || self.virtual_viewport_uncovered()
+             || self.text.has_pending_smoothing_change() || self.has_dirty_shape_for_mode() || self.help_changes() || self.has_visible_help()
+diff --git a/crates/rune-runtime-paint/src/runtime/paint/keep/copy.rs b/crates/rune-runtime-paint/src/runtime/paint/keep/copy.rs
+index ec38872d29..7f0486b103 100644
+--- a/crates/rune-runtime-paint/src/runtime/paint/keep/copy.rs
++++ b/crates/rune-runtime-paint/src/runtime/paint/keep/copy.rs
+@@ -171,7 +171,8 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
+         // Inside a scaled layer: in-place copy requires a settled, steady, still layer; shifted
+         // horizontal integer-pixel reuse is validated strictly inside `shift::plan`.
+         let pcold = pcold_buf.unwrap_or_else(|| self.paint.inh_cold_of(pinh));
+-        if !self.paint.spatial.can_reuse_keep_node(i, o) && let Some(reason) = cold::check_cull_shift_empty(self, (i, o, end), r, inh, pcold.rounded.is_none()) {
++        let renumbered = if self.paint.spatial.can_reuse_keep_node(i, o) { None } else { cold::check_renumbered(self, (i, o, end), r, inh, pcold.rounded.is_none()) };
++        if renumbered.is_none() && !self.paint.spatial.can_reuse_keep_node(i, o) && let Some(reason) = cold::check_cull_shift_empty(self, (i, o, end), r, inh, pcold.rounded.is_none()) {
+             if k.track_reasons { self.paint.keep.or_insert().bump_pass_miss_reason(reason); }
+             return None;
+         }
+@@ -205,10 +206,11 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
+         };
+         let r_imgs = r.images(&k.prev_rec_extras);
+         if (r.capture_slot() != 0 || (r_imgs[1] > r_imgs[0] && plan.is_none_or(|p| p.mode == shift::ShiftMode::Visible))) && !cold::check_slot_and_images(self, (i, o, end), r, r_imgs, plan) { return None; }
+-        #[cfg(debug_assertions)] if !self.paint.keep.or_init().force_copy { if dense { cold::arm_debug_verify(self.paint.keep.or_insert(), i, o, end, plan); } return None; }
++        let first_instance = self.instances.len();
++        #[cfg(debug_assertions)] if renumbered.is_none() && !self.paint.keep.or_init().force_copy { if dense { cold::arm_debug_verify(self.paint.keep.or_insert(), i, o, end, plan); } return None; }
+         let copied_end = match plan {
+             None => {
+-                if dense && self.can_coalesce_keep_siblings(i, o, r, inh, layer, vp_changed, tree_order) {
++                if dense && renumbered.is_none() && self.can_coalesce_keep_siblings(i, o, r, inh, layer, vp_changed, tree_order) {
+                     self.keep_copy_siblings(i, end, inh, glyph_count)
+                 } else {
+                     self.keep_copy(i, o, end, glyph_count);
+@@ -219,6 +221,7 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
+                 shift::copy_shifted_or_siblings(self, i, o, end, plan, pinh, pcold_buf, glyph_count, tree_order)
+             }
+         };
++        if let Some(from) = renumbered { cold::renumber_kept(self, i, copied_end, first_instance, from); }
+         if dense && plan.is_none() { let k = self.paint.keep.or_insert(); k.hi = k.hi.max(copied_end); }
+         Some(copied_end - i)
+     }
+diff --git a/crates/rune-runtime-paint/src/runtime/paint/keep/copy/cold.rs b/crates/rune-runtime-paint/src/runtime/paint/keep/copy/cold.rs
+index 009c7b96f1..b7a5737563 100644
+--- a/crates/rune-runtime-paint/src/runtime/paint/keep/copy/cold.rs
++++ b/crates/rune-runtime-paint/src/runtime/paint/keep/copy/cold.rs
+@@ -141,6 +141,31 @@ pub(super) fn check_cull_shift_empty(rt: &RuntimeCore, (i, o, end): (usize, usiz
+     if ok { None } else if cull_miss { Some(PaintKeepMissReason::ClipChanged) } else { Some(PaintKeepMissReason::KeepDisabled) }
+ }
+ 
++/// The scroll scope `i` is in was last painted under another number (a scope before it opened or closed): that number,
++/// when nothing else about it stops a plain copy.
++#[cold] #[inline(never)]
++pub(super) fn check_renumbered(rt: &RuntimeCore, (i, o, end): (usize, usize, usize), r: PaintRec, inh: u64, rounded_none: bool) -> Option<u16> {
++    let k = rt.paint.keep.or_init();
++    let (from, pc, cc) = rt.paint.spatial.renumbered_scope(i, o)?;
++    (r.inh == inh && r.capture_slot() == 0 && rounded_none && rt.paint.spatial.active_rigid_sid().is_none()
++        && k.subtrees_dense_preorder(i, o, end.saturating_sub(i)) && !k.has_prev_dot_cycle_in_subtree(o)
++        && (pc.map(f32::to_bits) == cc.map(f32::to_bits)
++            || spatial_empty::whole_across_cull_shift(r, k.prev_shift[o], pc, cc)
++            || spatial_empty::offscreen_empty_across_cull_shift(&rt.tree, i, end, r, k.prev_shift[o], pc, cc)))
++    .then_some(from)
++}
++
++/// Nodes `i..end` were copied from scope `from`: they and what they draw take the number their scope has now.
++#[cold] #[inline(never)]
++pub(super) fn renumber_kept(rt: &mut RuntimeCore, i: usize, end: usize, first_instance: usize, from: u16) {
++    let to = rt.paint.spatial.cur_sid();
++    rt.paint.spatial.renumber_kept_sids(i, end - i, from);
++    for inst in &mut rt.instances[first_instance..] {
++        if inst.spatial_id() == from { *inst = inst.with_spatial_id(to); }
++    }
++    rt.paint.keep.or_insert().invalidate_clean_inst_spans_from(first_instance);
++}
++
+ #[cold] #[inline(never)] pub(super) fn outline_glyph_unshifted_ok(rt: &RuntimeCore, pinh: &Inh, pcold: &InhCold) -> bool {
+     let s = rt.env.scale;
+     let rx = pixel_snap::quantize_px(pinh.rigid[0] * s);
+diff --git a/crates/rune-runtime/src/runtime/paint/spatial.rs b/crates/rune-runtime/src/runtime/paint/spatial.rs
+index 8b89088277..463c790649 100644
+--- a/crates/rune-runtime/src/runtime/paint/spatial.rs
++++ b/crates/rune-runtime/src/runtime/paint/spatial.rs
+@@ -262,6 +262,9 @@ const STRIP: f32 = 1.0 / 3.0;
+     #[doc(hidden)] pub nodes: Vec<SpatialNode>, offsets_pt: Vec<[f32; 2]>, #[doc(hidden)] pub entries: Vec<SpatialEntry>,
+     #[doc(hidden)] pub active_stack: Vec<(usize, u16)>, #[doc(hidden)] pub prev_scopes: Vec<PrevSpatialScope>,
+     #[doc(hidden)] pub prev_node_sid: Vec<u16>, #[doc(hidden)] pub cur_node_sid: Vec<u16>,
++    /// The number each scope of this pass had in the last one (`u16::MAX`: it had none). Scopes are numbered in tree
++    /// order, so one that opens or closes renumbers every one after it.
++    #[doc(hidden)] pub came_from: Vec<u16>,
+     #[doc(hidden)] pub spilled_nodes: Vec<SpilledScope>, #[doc(hidden)] pub spilled_gen: u64,
+     #[doc(hidden)] pub promoted_live_rects: Vec<PromotedLiveRect>,
+     #[doc(hidden)] pub rigid: SpatialRigidState,
+@@ -425,6 +428,22 @@ impl SpatialTree {
+             _ => false,
+         }
+     }
++    /// The scope `node_idx` is in was last painted under another number, and is otherwise the one old node `o` was in:
++    /// `(that number, its cull rect then, its cull rect now)`. What is copied then has to take the new number
++    /// ([`Self::renumber_kept_sids`], and its instances' `spatial_id`).
++    #[cold] #[inline(never)] #[doc(hidden)] pub fn renumbered_scope(&self, node_idx: usize, o: usize) -> Option<(u16, [f32; 4], [f32; 4])> {
++        let cur_sid = self.cur_sid();
++        let from = self.came_from.get(usize::from(cur_sid)).copied()?;
++        if cur_sid == 0 || from == 0 || from == u16::MAX || from == cur_sid || self.prev_sid_of(o) != from || self.needs_retry || self.is_owner_of_top(node_idx)
++            || !self.prev_fade_iso_rects.is_empty() || self.pass_iso_dropped || self.has_chained_fade(cur_sid) { return None; }
++        let (e, ps) = (self.entries.get(usize::from(cur_sid))?, self.prev_scopes.get(usize::from(from))?);
++        e.is_scroll().then_some((from, ps.cull_local_rect, e.cull_local_rect))
++    }
++    /// Nodes `i..i + len`, just copied from scope `from` of the last paint, are in the open one now.
++    #[doc(hidden)] pub fn renumber_kept_sids(&mut self, i: usize, len: usize, from: u16) {
++        let cur_sid = self.cur_sid();
++        for s in self.cur_node_sid.iter_mut().skip(i).take(len).filter(|s| **s == from) { *s = cur_sid; }
++    }
+     /// Returns `(prev_cull, cur_cull)` when a matching `Scroll` scope changed only its bounded cull rect.
+     #[cold] #[inline(never)] #[doc(hidden)] pub fn keep_cull_shifted_rects(&self, node_idx: usize, o: usize) -> Option<([f32; 4], [f32; 4])> {
+         let cur_sid = self.cur_sid();
+@@ -538,6 +557,8 @@ impl SpatialTree {
+     #[doc(hidden)] pub fn push_entry(&mut self, mut entry: SpatialEntry, scale: f32) -> Option<u16> {
+         if self.entries.is_empty() {
+             self.entries.push(SpatialEntry::IDENTITY);
++            self.came_from.clear();
++            self.came_from.push(0);
+             self.nodes.push(SpatialNode::IDENTITY);
+             self.offsets_pt.push([0.0; 2]);
+             self.scratch.push(FlattenSlot { vis_win: self.frame_vp, snap_int_y: true, ..FlattenSlot::default() });
+@@ -565,6 +586,12 @@ impl SpatialTree {
+                 else { parent.max_chain_depth };
+             if entry.max_chain_depth > MAX_FADE_CHAIN_DEPTH { return None; }
+         }
++        let from = self.came_from.get(p_idx).copied().filter(|&p| p != u16::MAX).and_then(|p| {
++            let same = |ps: &PrevSpatialScope| ps.node_id == entry.node_id && ps.parent == p && ps.kind == entry.kind && ps.outline_glide == entry.outline_glide;
++            if self.prev_scopes.get(sid).is_some_and(same) { Some(sid as u16) } else { self.prev_scopes.iter().skip(1).position(same).map(|n| n as u16 + 1) }
++        });
++        self.came_from.resize(sid, u16::MAX);
++        self.came_from.push(from.unwrap_or(u16::MAX));
+         self.entries.push(entry); self.nodes.push(SpatialNode::IDENTITY); self.offsets_pt.push([0.0; 2]); self.scratch.push(FlattenSlot::default());
+         self.flatten_one(sid, scale);
+         if p_idx != 0 && self.has_chained_fade(p_idx as u16) {

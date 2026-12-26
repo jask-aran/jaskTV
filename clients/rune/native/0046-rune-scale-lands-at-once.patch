@@ -1,0 +1,34 @@
+rune-scale-lands-at-once
+
+---
+ .../rune-runtime-paint/src/runtime/paint/pixel_snap.rs | 10 +++++++++-
+ 1 file changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/crates/rune-runtime-paint/src/runtime/paint/pixel_snap.rs b/crates/rune-runtime-paint/src/runtime/paint/pixel_snap.rs
+index 359e996202..5e2ca489e4 100644
+--- a/crates/rune-runtime-paint/src/runtime/paint/pixel_snap.rs
++++ b/crates/rune-runtime-paint/src/runtime/paint/pixel_snap.rs
+@@ -261,6 +261,14 @@ impl RigidSnap {
+ /// Seconds a still scaled layer's correction to the grid takes to ease in.
+ #[doc(hidden)] pub const SETTLE: f64 = 0.1;
+ 
++/// `RUNE_SCALE_LANDS_AT_ONCE=1`: a scaled layer that comes to rest is on the grid in that frame, not over [`SETTLE`].
++/// It is at most half a pixel, and for as long as it eases every frame paints the page again: a list sliding under a
++/// card that has just grown costs several times what it does alone.
++fn lands_at_once() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| rune_core::env::var("RUNE_SCALE_LANDS_AT_ONCE").is_some_and(|v| v == "1"))
++}
++
+ impl Glides {
+     /// Called once before each paint pass, at animation time `t`, in a window `size` across
+     /// (device px).
+@@ -456,7 +464,7 @@ impl Glides {
+         let (t, frame, size) = (self.t, self.frame, self.size);
+         let l = self.layers.entry(id).or_insert(Layer { pose: cur, seen: frame, phase: LayerPhase::Rest { since: f64::NEG_INFINITY }, outs: [(cur, 0.0); 2] });
+         let eased = |since: f64| {
+-            let x = if cached { 1.0 } else { ((t - since) / SETTLE).clamp(0.0, 1.0) as f32 };
++            let x = if cached || lands_at_once() { 1.0 } else { ((t - since) / SETTLE).clamp(0.0, 1.0) as f32 };
+             x * x * (3.0 - 2.0 * x)
+         };
+         let to;

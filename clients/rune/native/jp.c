@@ -55,6 +55,8 @@ typedef struct JpVideo {
     // 0: `texture`/`slice` is a D3D11 picture. 1: a picture in memory or on NVDEC; jp_copy_planes writes it out as
     // NV12 (`wide` 0) or as P010's layout (`wide` 1: 16-bit samples, high bits; 10- and 12-bit alike).
     int kind, wide;
+    // Width of one pixel over its height: not 1 on DVDs and some broadcasts, whose pictures are stored squeezed.
+    float pixel_ratio;
 } JpVideo;
 
 typedef struct JpTrack {
@@ -67,6 +69,9 @@ typedef struct Node { AVPacket *pkt; struct Node *next; } Node;
 typedef struct Queue { Node *head, *tail; int count; int64_t bytes; int eof; } Queue;
 
 #define MAX_CUES 512
+// How much is kept unless jp_set_memory says otherwise.
+#define AHEAD_BYTES (192LL << 20)
+#define AHEAD_SECONDS 60.0
 #define BACK_BYTES (256LL << 20)
 #define BACK_SECONDS 180.0
 #define SUBTITLE_BYTES (8LL << 20)
@@ -86,6 +91,10 @@ typedef struct CacheHooks {
     int (*has)(void *, int64_t);
     int (*can_prefetch)(void *, int64_t, int64_t, int64_t);
     int64_t (*bytes)(void *);
+    // The file over one connection (remote.rs): see CacheHooks in disk_cache.rs.
+    int (*remote_open)(void *, const char *);
+    int64_t (*remote_head)(void *);
+    int (*remote_read)(void *, int64_t, uint8_t *, int);
 } CacheHooks;
 typedef struct CacheIO CacheIO;
 
@@ -108,6 +117,7 @@ typedef struct Jp {
     // Fingerprint tap: every decoded audio frame (pre-tempo) also lands here downmixed to 8 kHz mono
     // s16 in a ring, so Rust can fingerprint the intro/credits from audio already decoded for playback
     // (no second stream). tap_gen bumps on seek/track change; segments restart there.
+    int tap_enabled; // configured before jp_start; live channels do not use fingerprints
     SwrContext *tap_swr;
     short *tap_out;
     int tap_out_cap;
@@ -151,6 +161,9 @@ typedef struct Jp {
     HANDLE thread;
     volatile LONG quit;
     int serial, seek_req, selected_audio, forward;
+    // The read packets held, ahead and behind (jp_set_memory). Little of either when the film itself is in memory.
+    int64_t ahead_bytes, back_bytes;
+    double ahead_seconds;
     double seek_to;
     int vserial, aserial, failed;
     double start;
@@ -179,6 +192,13 @@ struct CacheIO {
     Jp *j;
     CacheHooks hooks;
     AVIOContext *source, *io;
+    char *source_url;
+    AVDictionary *source_options;
+    AVIOInterruptCB original_interrupt;
+    int speculative, interrupted;
+    // `source` reads through hooks.remote_read: jumping keeps the connection, and closing `source` does too.
+    int remote;
+    int64_t remote_at, remote_size;
     int64_t position, size, block, prefetch_block;
     int length, enabled;
     // Fetch budget (see fetch_gate): tokens refill at FETCH_RATE_BYTES/s up to the burst cap.
@@ -207,10 +227,20 @@ static void tap_reset(Jp *j) {
 }
 
 static void tap_append(Jp *j, const short *src, int n, double t) {
-    AcquireSRWLockExclusive(&j->tap_lock);
+    // Allocate outside the lock: only this thread (the audio worker) ever writes
+    // `tap`, and readers dereference it under tap_lock, so publishing under the
+    // lock below is enough. The 16 MB malloc must not stall a tap read.
     if (!j->tap) {
-        j->tap = av_malloc((size_t)TAP_CAP * sizeof(short));
-        if (!j->tap) { ReleaseSRWLockExclusive(&j->tap_lock); return; }
+        short *buf = av_malloc((size_t)TAP_CAP * sizeof(short));
+        if (!buf) return;
+        AcquireSRWLockExclusive(&j->tap_lock);
+        if (j->tap) av_free(buf);
+        else {
+            j->tap = buf;
+            if (getenv("JASKTV_PLAYLOG")) fprintf(stderr, "jasktv tap ring allocated %llu bytes (8 kHz)\n", (unsigned long long)TAP_CAP * sizeof(short));
+        }
+    } else {
+        AcquireSRWLockExclusive(&j->tap_lock);
     }
     if (j->tap_pts < 0.0 && t >= 0.0) j->tap_pts = t;
     int pos = (int)(j->tap_total % TAP_CAP);
@@ -247,10 +277,18 @@ static void tap_frame(Jp *j, double t) {
 #define TAP32_CAP 8000000
 
 static void tap32_append(Jp *j, const short *src, int n, double t) {
-    AcquireSRWLockExclusive(&j->tap_lock);
+    // Allocate outside the lock, as in tap_append.
     if (!j->tap32) {
-        j->tap32 = av_malloc((size_t)TAP32_CAP * sizeof(short));
-        if (!j->tap32) { ReleaseSRWLockExclusive(&j->tap_lock); return; }
+        short *buf = av_malloc((size_t)TAP32_CAP * sizeof(short));
+        if (!buf) return;
+        AcquireSRWLockExclusive(&j->tap_lock);
+        if (j->tap32) av_free(buf);
+        else {
+            j->tap32 = buf;
+            if (getenv("JASKTV_PLAYLOG")) fprintf(stderr, "jasktv tap32 ring allocated %llu bytes (32 kHz)\n", (unsigned long long)TAP32_CAP * sizeof(short));
+        }
+    } else {
+        AcquireSRWLockExclusive(&j->tap_lock);
     }
     if (j->tap_pts < 0.0 && t >= 0.0) j->tap_pts = t;
     int pos = (int)(j->tap32_total % TAP32_CAP);
@@ -336,6 +374,80 @@ static int fetch_gate(CacheIO *c, int64_t bytes) {
     return 1;
 }
 
+// FFmpeg can block inside an HTTP read or range seek. Interrupt only speculative
+// I/O when a demand seek arrives; reopen the source lazily if a later cache miss needs it.
+static int cache_interrupt(void *opaque) {
+    CacheIO *c = opaque;
+    if (c->original_interrupt.callback && c->original_interrupt.callback(c->original_interrupt.opaque)) return 1;
+    if (!c->speculative) return 0;
+    AcquireSRWLockShared(&c->j->lock);
+    int cancelled = c->j->seek_req || c->j->quit;
+    ReleaseSRWLockShared(&c->j->lock);
+    if (cancelled) c->interrupted = 1;
+    return cancelled;
+}
+
+static int remote_read(void *opaque, uint8_t *buf, int size) {
+    CacheIO *c = opaque;
+    for (;;) {
+        if (cache_interrupt(c)) return AVERROR_EXIT;
+        int n = c->hooks.remote_read(c->hooks.context, c->remote_at, buf, size);
+        if (n > 0) { c->remote_at += n; return n; }
+        if (n == -1) return AVERROR_EOF;
+        if (n < 0) return AVERROR(EIO);
+    }
+}
+
+static int64_t remote_seek(void *opaque, int64_t offset, int whence) {
+    CacheIO *c = opaque;
+    whence &= ~AVSEEK_FORCE;
+    if (whence == AVSEEK_SIZE) return c->remote_size;
+    if (whence == SEEK_CUR) offset += c->remote_at;
+    else if (whence == SEEK_END) offset += c->remote_size;
+    else if (whence != SEEK_SET) return AVERROR(EINVAL);
+    if (offset < 0) return AVERROR(EINVAL);
+    return c->remote_at = offset;
+}
+
+static void source_close(CacheIO *c) {
+    if (c->remote && c->source) { av_freep(&c->source->buffer); avio_context_free(&c->source); }
+    else avio_closep(&c->source);
+}
+
+static int source_remote(CacheIO *c) {
+    uint8_t *buffer = av_malloc(64 * 1024);
+    if (!buffer) return AVERROR(ENOMEM);
+    c->remote_at = 0;
+    c->source = avio_alloc_context(buffer, 64 * 1024, 0, c, remote_read, NULL, remote_seek);
+    if (!c->source) { av_free(buffer); return AVERROR(ENOMEM); }
+    c->source->seekable = AVIO_SEEKABLE_NORMAL;
+    return 0;
+}
+
+// Finds the file over the one connection; 1 if it can be read so, 0 to go the ordinary way.
+static int remote_find(CacheIO *c, const char *url) {
+    if (!c->hooks.remote_open || getenv("JASKTV_NO_REMOTE") || !c->hooks.remote_open(c->hooks.context, url)) return 0;
+    while (!cache_interrupt(c)) {
+        int64_t size = c->hooks.remote_head(c->hooks.context);
+        if (size < 0) return 0;
+        if (size > 0) { c->remote_size = size; c->remote = 1; return 1; }
+    }
+    return AVERROR_EXIT;
+}
+
+static int cache_reopen(CacheIO *c) {
+    if (c->source && !c->interrupted) return 0;
+    source_close(c);
+    c->interrupted = 0;
+    if (c->remote) return source_remote(c);
+    AVDictionary *options = NULL;
+    av_dict_copy(&options, c->source_options, 0);
+    AVIOInterruptCB interrupt = { cache_interrupt, c };
+    int error = avio_open2(&c->source, c->source_url, AVIO_FLAG_READ, &interrupt, &options);
+    av_dict_free(&options);
+    return error;
+}
+
 // Read one source block, using the existing HTTP connection whenever its position already matches.
 static int cache_fetch(CacheIO *c, int64_t block, int64_t prefetch_end) {
     int64_t offset = block * (int64_t)CACHE_BLOCK;
@@ -344,11 +456,40 @@ static int cache_fetch(CacheIO *c, int64_t block, int64_t prefetch_end) {
     // Disk prefetch is budgeted; demand fills (playback, seeks, probing) are not: the RAM queues
     // fill ahead as fast as the source gives, the disk runway beyond them builds up slowly.
     if (prefetch_end >= 0 && !fetch_gate(c, want)) return AVERROR(EAGAIN);
+    if (cache_reopen(c) < 0) return AVERROR(EIO);
     if (avio_tell(c->source) != offset && avio_seek(c->source, offset, SEEK_SET) != offset)
         return AVERROR(EIO);
-    int n = avio_read(c->source, c->scratch, want);
-    if (n <= 0) return n ? n : AVERROR_EOF;
-    InterlockedAdd64(&c->j->network_bytes, n);
+    // Any read overwrites the scratch block. A failed or cancelled read must not
+    // leave its old block number pointing at the partially replaced bytes.
+    c->block = -1;
+    c->length = 0;
+    int n = 0;
+    if (prefetch_end >= 0) {
+        // Demand seeks take precedence between speculative reads. Keep the same
+        // HTTP connection and never publish a partially cancelled cache block.
+        while (n < want) {
+            AcquireSRWLockShared(&c->j->lock);
+            int cancelled = c->j->seek_req || c->j->quit;
+            ReleaseSRWLockShared(&c->j->lock);
+            if (cancelled) return AVERROR(EAGAIN);
+            int chunk = want - n < 64 * 1024 ? want - n : 64 * 1024;
+            int got = avio_read(c->source, c->scratch + n, chunk);
+            if (got <= 0) {
+                if (n == 0) return got ? got : AVERROR_EOF;
+                break;
+            }
+            n += got;
+            InterlockedAdd64(&c->j->network_bytes, got);
+        }
+        AcquireSRWLockShared(&c->j->lock);
+        int cancelled = c->j->seek_req || c->j->quit;
+        ReleaseSRWLockShared(&c->j->lock);
+        if (cancelled) return AVERROR(EAGAIN);
+    } else {
+        n = avio_read(c->source, c->scratch, want);
+        if (n <= 0) return n ? n : AVERROR_EOF;
+        InterlockedAdd64(&c->j->network_bytes, n);
+    }
     c->block = block;
     c->length = n;
     if (n == want) {
@@ -426,7 +567,9 @@ static int64_t cache_seek(void *opaque, int64_t offset, int whence) {
 static void cache_close(CacheIO *c) {
     if (!c) return;
     if (c->io) { av_freep(&c->io->buffer); avio_context_free(&c->io); }
-    avio_closep(&c->source);
+    source_close(c);
+    av_free(c->source_url);
+    av_dict_free(&c->source_options);
     av_free(c->scratch);
     free(c);
 }
@@ -440,7 +583,15 @@ static int cache_open(Jp *j, const char *url, AVDictionary **options, const Cach
     c->size = -1;
     c->fetch_tokens = FETCH_BURST_BYTES;
     c->fetch_last_ms = GetTickCount64();
-    int error = avio_open2(&c->source, url, AVIO_FLAG_READ, &j->ic->interrupt_callback, options);
+    c->source_url = av_strdup(url);
+    if (!c->source_url || av_dict_copy(&c->source_options, *options, 0) < 0) {
+        cache_close(c); return AVERROR(ENOMEM);
+    }
+    c->original_interrupt = j->ic->interrupt_callback;
+    AVIOInterruptCB interrupt = { cache_interrupt, c };
+    int error = remote_find(c, url);
+    if (error > 0) error = source_remote(c);
+    else if (error == 0) error = avio_open2(&c->source, url, AVIO_FLAG_READ, &interrupt, options);
     if (error < 0) { cache_close(c); return error; }
     if (c->source->seekable & AVIO_SEEKABLE_NORMAL) {
         c->size = avio_size(c->source);
@@ -481,6 +632,10 @@ static int cache_open(Jp *j, const char *url, AVDictionary **options, const Cach
 #define PREFETCH_AHEAD_BYTES (2LL << 30)
 static void cache_prefetch(CacheIO *c, int paused) {
     if (!c || !c->enabled) return;
+    AcquireSRWLockShared(&c->j->lock);
+    int cancelled = c->j->seek_req || c->j->quit;
+    ReleaseSRWLockShared(&c->j->lock);
+    if (cancelled) return;
     int64_t pos_block = c->position / CACHE_BLOCK;
     int64_t block = c->ahead_block;
     if (block < pos_block) block = pos_block;
@@ -492,7 +647,17 @@ static void cache_prefetch(CacheIO *c, int paused) {
     if (!c->hooks.can_prefetch(c->hooks.context, block, pos_block, limit)) return;
     // The fetch itself is budgeted (fetch_gate in cache_fetch): when the bucket is dry this
     // returns EAGAIN without touching the network, and the next call retries.
-    if (cache_fetch(c, block, limit) > 0) c->prefetch_block = block + 1;
+    c->speculative = 1;
+    ULONGLONG start = GetTickCount64();
+    int result = cache_fetch(c, block, limit);
+    c->speculative = 0;
+    if (c->interrupted) {
+        // Keep cached bytes usable immediately. A new connection is needed only on a miss, and not then when
+        // it is the one remote.rs holds.
+        source_close(c);
+        if (getenv("JASKTV_PLAYLOG")) fprintf(stderr, "jasktv cache prefetch interrupted after %llu ms\n", GetTickCount64() - start);
+    }
+    if (result > 0) c->prefetch_block = block + 1;
 }
 
 static void q_put(Jp *j, Queue *q, const AVPacket *p) {
@@ -550,7 +715,7 @@ static void trim_history(Jp *j) {
         while (q->head && latest >= 0 && packet_time(j, q->head->pkt) < latest - BACK_SECONDS)
             discard_head(q);
     }
-    while (v->bytes + a->bytes > BACK_BYTES || v->count + a->count > 18000) {
+    while (v->bytes + a->bytes > j->back_bytes || v->count + a->count > 18000) {
         Queue *oldest = !a->head || (v->head && packet_time(j, v->head->pkt) <= packet_time(j, a->head->pkt)) ? v : a;
         discard_head(oldest);
     }
@@ -924,10 +1089,13 @@ static void timing(ULONGLONG start, const char *step) {
 
 static int seek_keyframe(Jp *j, double at, int forward) {
     ULONGLONG start = GetTickCount64();
+    int64_t network_before = j->network_bytes;
     int64_t ts = (int64_t)((at + j->start) * AV_TIME_BASE);
     int r = avformat_seek_file(j->ic, -1, forward ? ts : INT64_MIN, ts, forward ? INT64_MAX : ts, 0);
     if (r < 0) r = avformat_seek_file(j->ic, -1, INT64_MIN, ts, INT64_MAX, 0);
     timing(start, "keyframe seek");
+    if (getenv("JASKTV_PLAYLOG"))
+        fprintf(stderr, "jasktv seek target %.3f result %d network bytes %lld\n", at, r, (long long)(j->network_bytes - network_before));
     return r;
 }
 
@@ -1100,8 +1268,8 @@ static DWORD WINAPI demux(void *arg) {
         }
         // Bound by both compressed memory and time. The packet cap protects streams without timestamps.
         double first = j->vq.head ? packet_time(j, j->vq.head->pkt) : -1.0;
-        int full = j->vq.bytes + j->aq.bytes >= (192LL << 20) || j->vq.count >= 3600 ||
-            (first >= 0.0 && j->read_to - first >= 60.0) || (j->vq.eof && j->aq.eof);
+        int full = j->vq.bytes + j->aq.bytes >= j->ahead_bytes || j->vq.count >= 3600 ||
+            (first >= 0.0 && j->read_to - first >= j->ahead_seconds) || (j->vq.eof && j->aq.eof);
         if (full) {
             int paused = j->paused;
             SleepConditionVariableSRW(&j->moved, &j->lock, 20, 0);
@@ -1149,7 +1317,7 @@ static DWORD WINAPI demux(void *arg) {
             q_put(j, &j->subtitle_packets, pkt);
             Queue *q = &j->subtitle_packets;
             while (q->head && (q->bytes > SUBTITLE_BYTES || q->count > SUBTITLE_PACKETS ||
-                   packet_time(j, q->head->pkt) < j->read_to - (BACK_SECONDS + 60.0))) discard_head(q);
+                   packet_time(j, q->head->pkt) < j->read_to - (BACK_SECONDS + AHEAD_SECONDS))) discard_head(q);
         }
         ReleaseSRWLockExclusive(&j->lock);
         if (subs && pkt->stream_index == subtitle) decode_subtitle(j, subs, pkt, generation);
@@ -1205,7 +1373,9 @@ static void *jp_open_impl(const char *url, double at, void *d3d11_device, int (*
     Jp *j = (Jp *)calloc(1, sizeof(Jp));
     if (!j) { err_text(err, errlen, "no player memory", 0); return NULL; }
     j->vi = j->ai = j->selected_subtitle = -1;
+    j->ahead_bytes = AHEAD_BYTES; j->back_bytes = BACK_BYTES; j->ahead_seconds = AHEAD_SECONDS;
     j->tap_pts = -1.0;
+    j->tap_enabled = 1;
     av_log_set_level(AV_LOG_QUIET);
     j->ic = avformat_alloc_context();
     if (!j->ic) { err_text(err, errlen, "no demuxer memory", 0); free(j); return NULL; }
@@ -1338,6 +1508,15 @@ __declspec(dllexport) void *jp_open_cached(const char *url, double at, void *dev
 }
 
 // Rust has picked a track from the metadata snapshot. Open only that decoder.
+__declspec(dllexport) void jp_set_tap_enabled(Jp *j, int enabled) {
+    j->tap_enabled = enabled;
+}
+
+// Before jp_start.
+__declspec(dllexport) void jp_set_memory(Jp *j, long long ahead, long long back, double seconds) {
+    j->ahead_bytes = ahead; j->back_bytes = back; j->ahead_seconds = seconds;
+}
+
 __declspec(dllexport) int jp_start(Jp *j, int audio) {
     char err[128];
     if (open_audio(j, audio, err, sizeof err) < 0) return -1;
@@ -1432,6 +1611,10 @@ __declspec(dllexport) int jp_next_video(Jp *j, JpVideo *out, int ms) {
             } else { av_frame_unref(j->vframe); return -2; }
             out->width = j->vframe->width; out->height = j->vframe->height;
             out->pts = pts;
+            {
+                AVRational sar = av_guess_sample_aspect_ratio(j->ic, j->ic->streams[j->vi], j->vframe);
+                out->pixel_ratio = sar.num > 0 && sar.den > 0 ? (float)av_q2d(sar) : 1.0f;
+            }
             {
                 AVFrame *f = j->vframe; AVCodecContext *d = j->vdec;
                 out->transfer = f->color_trc != AVCOL_TRC_UNSPECIFIED ? f->color_trc : d->color_trc;
@@ -1799,6 +1982,19 @@ __declspec(dllexport) long long jp_tap_total(Jp *j) {
     return t;
 }
 
+// Copies n held samples starting at segment offset `from` out of a ring: at most two
+// memcpy runs (to the ring end, then from its start), identical bytes to indexing
+// sample-by-sample with a modulo. Callers hold tap_lock and have clamped `from` to
+// the held range, so `ring` is allocated whenever n > 0 (append allocates before
+// publishing any sample). The copy stays under the lock: the writer must not
+// overwrite a sample half-read.
+static void tap_copy(const short *ring, unsigned long long cap, unsigned long long from, short *out, long long n) {
+    unsigned long long pos = from % cap;
+    unsigned long long first = cap - pos < (unsigned long long)n ? cap - pos : (unsigned long long)n;
+    memcpy(out, ring + pos, (size_t)first * sizeof(short));
+    if ((unsigned long long)n > first) memcpy(out + first, ring, (size_t)((unsigned long long)n - first) * sizeof(short));
+}
+
 // Copies up to `max` samples from segment offset `from`. Samples overwritten by the ring are skipped:
 // the caller resyncs from jp_tap_total when `from` falls behind what the ring still holds.
 __declspec(dllexport) long long jp_tap_read(Jp *j, long long from, short *out, long long max) {
@@ -1810,7 +2006,7 @@ __declspec(dllexport) long long jp_tap_read(Jp *j, long long from, short *out, l
     if ((unsigned long long)from > total) from = (long long)total;
     long long avail = (long long)(total - (unsigned long long)from);
     long long n = avail < max ? avail : max;
-    for (long long i = 0; i < n; i++) out[i] = j->tap[((unsigned long long)from + (unsigned long long)i) % TAP_CAP];
+    if (n > 0) tap_copy(j->tap, TAP_CAP, (unsigned long long)from, out, n);
     ReleaseSRWLockShared(&j->tap_lock);
     return n;
 }
@@ -1842,7 +2038,7 @@ __declspec(dllexport) long long jp_tap32_read(Jp *j, long long from, short *out,
     if ((unsigned long long)from > total) from = (long long)total;
     long long avail = (long long)(total - (unsigned long long)from);
     long long n = avail < max ? avail : max;
-    for (long long i = 0; i < n; i++) out[i] = j->tap32[((unsigned long long)from + (unsigned long long)i) % TAP32_CAP];
+    if (n > 0) tap_copy(j->tap32, TAP32_CAP, (unsigned long long)from, out, n);
     ReleaseSRWLockShared(&j->tap_lock);
     return n;
 }
@@ -1896,8 +2092,10 @@ __declspec(dllexport) int jp_next_audio(Jp *j, const float **data, double *pts, 
             }
             uint8_t *outp[1] = { (uint8_t *)j->abuf };
             int n = swr_convert(j->swr, outp, cap, (const uint8_t **)j->aframe->extended_data, j->aframe->nb_samples);
-            tap_frame(j, t);
-            tap32_frame(j, t);
+            if (j->tap_enabled) {
+                tap_frame(j, t);
+                tap32_frame(j, t);
+            }
             av_frame_unref(j->aframe);
             if (n < 0) return -2;
             if (!n) continue;

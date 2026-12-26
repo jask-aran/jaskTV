@@ -16,7 +16,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=FFMPEG_DIR");
     println!("cargo:rerun-if-env-changed=DECKARD_FFMPEG_DIR");
     // `engine`: this platform has a player engine of its own behind backend::Backend (Windows: FFmpeg, video.rs;
-    // Android: libmpv, mpv.rs). Elsewhere the player plays the server's stream with rune::Player.
+    // Android: Media3 ExoPlayer, exo.rs + ExoHost.kt). Elsewhere the player plays the server's stream with rune::Player.
     let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     println!("cargo::rustc-check-cfg=cfg(engine)");
     if os == "windows" || os == "android" { println!("cargo:rustc-cfg=engine"); }

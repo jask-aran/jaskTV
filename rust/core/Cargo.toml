@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 jasktv-engine = { path = "../engine" }
 serde.workspace = true
+time = { version = "0.3", features = ["parsing"] }
 serde_json = { workspace = true, features = ["raw_value"] }
 ureq.workspace = true
 regex-lite.workspace = true

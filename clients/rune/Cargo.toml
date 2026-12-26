@@ -34,13 +34,22 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 # HTTPS channel logos use the same TLS provider as core.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+# The certificates remote.rs trusts, the same list ureq uses.
+webpki-roots = "1"
 # jaskTV's core, run inside the app so it works with no server (net::start). tools/rune.sh points this path at its
 # synced copy of rust/ when it builds inside the Rune checkout.
 jasktv-core = { path = "../../rust/core" }
 
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+libc = "0.2"
+
 # The player's engine on Windows: FFmpeg (native/jp.c, built by build.rs) decoding into a D3D11 device of our own.
+# QR decoding in Rust for the native (NDK) camera scanner (src/platform qrscan in the Rune patch).
+[target.'cfg(target_os = "android")'.dependencies]
+rqrr = "0.7"
+
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62", features = ["Foundation", "Media_Control", "Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_System_LibraryLoader", "Win32_System_WinRT", "Win32_Storage_FileSystem", "Win32_UI_WindowsAndMessaging"] }
+windows = { version = "0.62", features = ["Foundation", "Media_Control", "Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_System_LibraryLoader", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_WinRT", "Win32_Storage_FileSystem", "Win32_UI_WindowsAndMessaging"] }
 
 [build-dependencies]
 cc = "1"

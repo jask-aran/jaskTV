@@ -1,0 +1,703 @@
+rune-android-present-bounded
+
+---
+ crates/rune-gpu/src/vulkan/exports/surface.rs |  49 +++++-
+ .../rune-gpu/src/vulkan/swapchain_policy.rs   |   8 +-
+ crates/rune-gpu/src/vulkan/swapchain_tests.rs |   7 +-
+ crates/rune-host/src/frame/present_worker.rs  |   7 +
+ crates/rune-present/src/timing/worker.rs      |  27 +++
+ .../rune-present/src/timing/worker_tests.rs   |  16 ++
+ crates/rune/src/platform/android/surface.rs   | 160 +++++++++++++++++-
+ .../rune/src/platform/android/surface/draw.rs | 141 ++++++++++-----
+ 8 files changed, 348 insertions(+), 67 deletions(-)
+
+diff --git a/crates/rune-gpu/src/vulkan/exports/surface.rs b/crates/rune-gpu/src/vulkan/exports/surface.rs
+index 9e23fa38d2..f846315eea 100644
+--- a/crates/rune-gpu/src/vulkan/exports/surface.rs
++++ b/crates/rune-gpu/src/vulkan/exports/surface.rs
+@@ -2,7 +2,7 @@
+ //! helpers for `vulkan::exports`.
+ 
+ use core::fmt;
+-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
++use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+ use core::time::Duration;
+ use std::sync::{Arc, Mutex};
+ 
+@@ -200,6 +200,9 @@ pub(crate) struct SurfaceInner {
+     pub(crate) live_frame: Mutex<Option<LiveFrame>>,
+     pub(crate) acquiring: AtomicBool,
+     pub(crate) present_uncommitted: AtomicBool,
++    /// Outcome of the last present, drained via `Surface::take_present_outcome`:
++    /// 0 = none/good, 1 = suboptimal, 2 = outdated, 3 = lost, 4 = failed/other.
++    pub(crate) present_outcome: AtomicU8,
+     pub(crate) bound_device: Mutex<Option<(VulkanDevice, TextureUsages, Arc<[TextureFormat]>)>>,
+ }
+ 
+@@ -373,6 +376,7 @@ impl SurfaceTexture {
+         let taken = self.release_frame();
+         if self.inner.swapchain_gen.load(Ordering::Acquire) != self.swapchain_gen {
+             self.inner.present_uncommitted.store(true, Ordering::Release);
++            self.inner.present_outcome.store(2, Ordering::Release);
+             if let Some(st) = taken {
+                 if let Some(surf) = self.inner.clone_raw() {
+                     surf.discard(st);
+@@ -384,6 +388,7 @@ impl SurfaceTexture {
+         }
+         let Some(mut st) = taken else {
+             self.inner.present_uncommitted.store(true, Ordering::Release);
++            self.inner.present_outcome.store(4, Ordering::Release);
+             return;
+         };
+         let queue = VulkanQueue::new(Arc::clone(&self.device.shared));
+@@ -401,6 +406,7 @@ impl SurfaceTexture {
+                 Ok(cb) => cb,
+                 Err(err) => {
+                     self.inner.present_uncommitted.store(true, Ordering::Release);
++                    self.inner.present_outcome.store(4, Ordering::Release);
+                     resources::report_vk_error(&self.hub, &err);
+                     if let Some(surf) = self.inner.clone_raw() {
+                         surf.discard(st);
+@@ -410,6 +416,7 @@ impl SurfaceTexture {
+             };
+             if let Err(err) = queue.submit_for_surface(vec![cb], &mut st) {
+                 self.inner.present_uncommitted.store(true, Ordering::Release);
++                self.inner.present_outcome.store(4, Ordering::Release);
+                 resources::report_vk_error(&self.hub, &err);
+                 if let Some(surf) = self.inner.clone_raw() {
+                     surf.discard(st);
+@@ -419,19 +426,38 @@ impl SurfaceTexture {
+         }
+         let Some(surf) = self.inner.clone_raw() else {
+             self.inner.present_uncommitted.store(true, Ordering::Release);
++            self.inner.present_outcome.store(4, Ordering::Release);
+             return;
+         };
+-        // Only `Good` clears the flag: `Suboptimal` still presented the frame, but the
+-        // swapchain no longer optimally matches the surface, so it falls into the `Ok(_)` arm
+-        // below and leaves `present_uncommitted` set for `take_present_uncommitted` callers
+-        // (desktop redraw, Android reconfigure-on-next-acquire) to recreate the swapchain.
++        // `present_uncommitted` (desktop redraw callers) keeps its meaning: only `Good`
++        // clears it, every other outcome sets it. `present_outcome` additionally records
++        // WHICH outcome (1 suboptimal / 2 outdated / 3 lost / 4 failed) so Android can
++        // recreate the swapchain only on hard outcomes and never for `Suboptimal` alone;
++        // a driver that stays suboptimal indefinitely must not churn swapchains.
+         match surf.present(&queue, st) {
+             Ok(SurfaceStatus::Good) => {
+                 self.inner.present_uncommitted.store(false, Ordering::Release);
++                self.inner.present_outcome.store(0, Ordering::Release);
++            }
++            Ok(SurfaceStatus::Suboptimal) => {
++                self.inner.present_uncommitted.store(true, Ordering::Release);
++                self.inner.present_outcome.store(1, Ordering::Release);
++            }
++            Ok(SurfaceStatus::Outdated) => {
++                self.inner.present_uncommitted.store(true, Ordering::Release);
++                self.inner.present_outcome.store(2, Ordering::Release);
++            }
++            Ok(SurfaceStatus::Lost) => {
++                self.inner.present_uncommitted.store(true, Ordering::Release);
++                self.inner.present_outcome.store(3, Ordering::Release);
++            }
++            Ok(_) => {
++                self.inner.present_uncommitted.store(true, Ordering::Release);
++                self.inner.present_outcome.store(4, Ordering::Release);
+             }
+-            Ok(_) => self.inner.present_uncommitted.store(true, Ordering::Release),
+             Err(err) => {
+                 self.inner.present_uncommitted.store(true, Ordering::Release);
++                self.inner.present_outcome.store(4, Ordering::Release);
+                 resources::report_vk_error(&self.hub, &err);
+             }
+         }
+@@ -509,6 +535,7 @@ impl<'window> Surface<'window> {
+                 live_frame: Mutex::new(None),
+                 acquiring: AtomicBool::new(false),
+                 present_uncommitted: AtomicBool::new(false),
++                present_outcome: AtomicU8::new(0),
+                 bound_device: Mutex::new(None),
+             }),
+             config_lock: Mutex::new(()),
+@@ -572,6 +599,7 @@ impl<'window> Surface<'window> {
+         };
+         self.inner.invalidate_live_frame();
+         self.inner.present_uncommitted.store(false, Ordering::Release);
++        self.inner.present_outcome.store(0, Ordering::Release);
+         let Some(surf) = surf else {
+             return;
+         };
+@@ -625,6 +653,15 @@ impl<'window> Surface<'window> {
+         self.inner.present_uncommitted.swap(false, Ordering::AcqRel)
+     }
+ 
++    /// Drains the outcome of the last present: 0 = none/good, 1 = suboptimal,
++    /// 2 = outdated, 3 = lost, 4 = failed/other. Unlike [`Self::take_present_uncommitted`]
++    /// this separates `Suboptimal` (frame presented; swapchain recreation optional) from
++    /// the hard outcomes that require recreation before the next acquire.
++    #[must_use]
++    pub fn take_present_outcome(&self) -> u8 {
++        self.inner.present_outcome.swap(0, Ordering::AcqRel)
++    }
++
+     pub fn set_next_acquire_timeout(&self, timeout: Option<Duration>) -> bool {
+         self.with_raw(|s| s.set_next_acquire_timeout(timeout))
+             .unwrap_or(false)
+diff --git a/crates/rune-gpu/src/vulkan/swapchain_policy.rs b/crates/rune-gpu/src/vulkan/swapchain_policy.rs
+index 03844416b9..223842a818 100644
+--- a/crates/rune-gpu/src/vulkan/swapchain_policy.rs
++++ b/crates/rune-gpu/src/vulkan/swapchain_policy.rs
+@@ -372,9 +372,10 @@ pub(super) fn plan_swapchain_create(
+     let mut min_image_count =
+         if caps.max_image_count > 0 { desired.min(caps.max_image_count) } else { desired };
+     let mut present_mode = select_present_mode(config.present_mode, modes);
+-    // `VK_PRESENT_MODE_MAILBOX_KHR` is invalid on WSI implementations with fewer than three
+-    // swapchain images (PowerVR on Fire TV caps `max_image_count` at 2): request a third image
+-    // when the surface allows it, otherwise fall back to `FIFO` (always advertised).
++    // `VK_PRESENT_MODE_MAILBOX_KHR` needs at least three swapchain images: request a third
++    // image when the surface allows it, otherwise fall back to `FIFO` (always advertised).
++    // (Observed Fire TV/PowerVR caps are min=2/max=64 with the requested 3 images granted, so
++    // MAILBOX stays valid there; this floor only bites surfaces capping `max_image_count` < 3.)
+     if present_mode == vk::PresentModeKHR::MAILBOX && min_image_count < 3 {
+         if caps.max_image_count == 0 || caps.max_image_count >= 3 {
+             min_image_count = min_image_count.max(3);
+@@ -390,7 +391,6 @@ pub(super) fn plan_swapchain_create(
+     } else {
+         vk::SwapchainCreateFlagsKHR::empty()
+     };
+-    let present_mode = select_present_mode(config.present_mode, modes);
+     // `clipped = VK_TRUE` lets drivers discard obscured swapchain pixels, which would corrupt
+     // preserving sub-rect copies when those regions are later uncovered. `MAILBOX` is safe here
+     // alongside `FIFO` because Wayland paces commits via `wl_surface.frame`, `clipped = VK_FALSE`
+diff --git a/crates/rune-gpu/src/vulkan/swapchain_tests.rs b/crates/rune-gpu/src/vulkan/swapchain_tests.rs
+index 5c5b8e721b..6b78e16257 100644
+--- a/crates/rune-gpu/src/vulkan/swapchain_tests.rs
++++ b/crates/rune-gpu/src/vulkan/swapchain_tests.rs
+@@ -927,8 +927,9 @@ fn select_composite_alpha_and_surface_format_and_usage_policy_matrix() {
+ fn mailbox_present_mode_falls_back_to_fifo_below_three_images() {
+     use crate::vulkan::vk_ffi::{ColorSpaceKHR as CS, CompositeAlphaFlagsKHR as CA, Format as F, ImageUsageFlags as U};
+ 
+-    // `MAILBOX` with fewer than three images is invalid on WSI (PowerVR/Fire TV caps
+-    // `max_image_count` at 2): bump the count when the surface allows it, else use `FIFO`.
++    // `MAILBOX` needs at least three images: bump the count when the surface allows it, else
++    // use `FIFO`. (Fire TV observably caps `max_image_count` at 64, not 2; the 2-cap case below
++    // is a hypothetical tight surface, kept to pin the fallback.)
+     let mut cfg = make_test_surface_config();
+     cfg.present_mode = PresentMode::Mailbox;
+     cfg.desired_maximum_frame_latency = 2;
+@@ -954,7 +955,7 @@ fn mailbox_present_mode_falls_back_to_fifo_below_three_images() {
+             .create_info
+     };
+ 
+-    // Fire TV shape: latency wants 3 images, the surface caps at 2 -> FIFO with 2 images.
++    // Tight-surface shape: latency wants 3 images, the surface caps at 2 -> FIFO with 2 images.
+     let ci = plan_for(&cfg, &mk_caps(2, 2));
+     assert_eq!(ci.present_mode, vk::PresentModeKHR::FIFO);
+     assert_eq!(ci.min_image_count, 2);
+diff --git a/crates/rune-host/src/frame/present_worker.rs b/crates/rune-host/src/frame/present_worker.rs
+index 450c972e98..a0114d272d 100644
+--- a/crates/rune-host/src/frame/present_worker.rs
++++ b/crates/rune-host/src/frame/present_worker.rs
+@@ -100,6 +100,13 @@ impl PresentWorker {
+     #[doc(hidden)] pub fn wait(&mut self) {
+         self.inner.wait();
+     }
++
++    /// Blocks until the job in flight finishes or `timeout` elapses; `false` while it is
++    /// still running (still busy, nothing consumed), so callers can skip and retry next tick.
++    #[inline]
++    #[doc(hidden)] pub fn wait_timeout(&mut self, timeout: std::time::Duration) -> bool {
++        self.inner.wait_timeout(timeout)
++    }
+ }
+ 
+ /// Environment variable (`RUNE_SYNC_PRESENT=1|true|on|yes`) forcing synchronous UI-thread
+diff --git a/crates/rune-present/src/timing/worker.rs b/crates/rune-present/src/timing/worker.rs
+index 5309960b7f..2bfb652552 100644
+--- a/crates/rune-present/src/timing/worker.rs
++++ b/crates/rune-present/src/timing/worker.rs
+@@ -7,6 +7,7 @@
+ 
+ use std::sync::mpsc;
+ use std::thread::JoinHandle;
++use std::time::Duration;
+ 
+ use rune_core::machine::Effects;
+ 
+@@ -128,6 +129,32 @@ impl PresentWorker {
+             }
+         }
+     }
++
++    /// Blocks until the job in flight finishes or `timeout` elapses. Returns `true` when no
++    /// job remains in flight; returns `false` on timeout with the job still in flight and
++    /// `self` still `Busy`, so the owner can skip its frame and retry on a later tick instead
++    /// of freezing. A job that panicked panics here, as in [`Self::wait`]; a disconnected
++    /// worker counts as finished, mirroring `wait`.
++    pub fn wait_timeout(&mut self, timeout: Duration) -> bool {
++        if !matches!(self.state, State::Busy(_)) {
++            return true;
++        }
++        match self.done.recv_timeout(timeout) {
++            Ok(Ok(())) => {
++                step(&mut self.state, Event::Wait);
++                true
++            }
++            Ok(Err(panic)) => {
++                step(&mut self.state, Event::Panicked);
++                std::panic::resume_unwind(panic);
++            }
++            Err(mpsc::RecvTimeoutError::Timeout) => false,
++            Err(mpsc::RecvTimeoutError::Disconnected) => {
++                step(&mut self.state, Event::Wait);
++                true
++            }
++        }
++    }
+ }
+ 
+ impl Drop for PresentWorker {
+diff --git a/crates/rune-present/src/timing/worker_tests.rs b/crates/rune-present/src/timing/worker_tests.rs
+index 1cb2e57563..41b387af4e 100644
+--- a/crates/rune-present/src/timing/worker_tests.rs
++++ b/crates/rune-present/src/timing/worker_tests.rs
+@@ -320,3 +320,19 @@ fn is_busy_and_is_inline_track_offloaded_and_panicked_states() {
+     assert!(!worker.is_busy());
+     assert!(worker.is_inline());
+ }
++
++#[test]
++fn wait_timeout_reports_busy_until_the_job_finishes() {
++    let mut worker = PresentWorker::spawn().expect("a thread");
++    let (release, gate) = std::sync::mpsc::channel::<()>();
++    worker.run(move || {
++        gate.recv().unwrap();
++    });
++    assert!(worker.is_busy());
++    assert!(!worker.wait_timeout(Duration::from_millis(20)));
++    assert!(worker.is_busy(), "a timed-out wait must not consume the in-flight job");
++    release.send(()).unwrap();
++    assert!(worker.wait_timeout(Duration::from_secs(2)));
++    assert!(!worker.is_busy());
++    assert!(worker.wait_timeout(Duration::ZERO), "idle worker succeeds immediately");
++}
+diff --git a/crates/rune/src/platform/android/surface.rs b/crates/rune/src/platform/android/surface.rs
+index 5e490d9300..1635c70062 100644
+--- a/crates/rune/src/platform/android/surface.rs
++++ b/crates/rune/src/platform/android/surface.rs
+@@ -359,6 +359,72 @@ pub(super) fn apply_alpha_config(
+     Ok(())
+ }
+ 
++/// Whether `RUNE_GPU_LOG` (forwarded from the `debug.jasktv.gpulog` system property by
++/// the client) enables the present/acquisition/text-atlas diagnostics in `surface/draw.rs`.
++/// Cached once at first use: the property is forwarded before GPU init at launch.
++#[cfg(target_os = "android")]
++pub(crate) fn present_diag_enabled() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| rune_core::env::var_os("RUNE_GPU_LOG").is_some_and(|v| v != "0"))
++}
++
++/// Upper bound on the per-frame wait for the previous off-thread present
++/// (`wait_present_bounded`). The previous present normally finishes during the runtime
++/// step that precedes acquisition; a wait past this budget means a genuinely stuck or
++/// very slow `vkQueuePresentKHR`, so the frame is skipped (`Missed::Timeout`, retried on
++/// the next vsync) instead of freezing the Choreographer/UI thread.
++#[cfg(target_os = "android")]
++pub(crate) const PRESENT_WAIT_BUDGET: Duration = Duration::from_millis(8);
++
++/// Diagnostic counters for the bounded present-worker wait and swapchain acquisition.
++/// Updated unconditionally (a few integer ops per frame); printed only while
++/// [`present_diag_enabled`], as timeout lines and a 5 s rollup (`android present-diag`).
++#[cfg(target_os = "android")]
++#[derive(Default)]
++struct PresentDiag {
++    waits: u64,
++    wait_timeouts: u64,
++    wait_slow: u64,
++    wait_max_ns: u64,
++    acquire_calls: u64,
++    acquire_missed: u64,
++    acquire_max_ns: u64,
++    suboptimal_acquire: u64,
++    suboptimal_present: u64,
++    hard_present_reconfigures: u64,
++    last_summary: Option<Instant>,
++    last_timeout_log: Option<Instant>,
++}
++
++/// Outcome of [`AndroidSurface::wait_present_bounded`].
++#[cfg(target_os = "android")]
++pub(crate) enum PresentWait {
++    /// Previous off-thread present finished (or none was in flight).
++    Done(Option<telemetry::PresentWaitRecord>),
++    /// Previous present still running after the budget: the caller must not touch the
++    /// surface (acquire/configure/drop) until a later tick waits it out.
++    Busy,
++}
++
++/// `RUNE_PRESENT_MODE` override for Android A/B runs (`fifo`/`mailbox`/`fifo_relaxed`/
++/// `auto_vsync`; forwarded from `debug.jasktv.present` by the client, inert when unset
++/// or unrecognised). Default (`None`) keeps Rune's Choreographer-paced Mailbox choice.
++#[cfg(target_os = "android")]
++fn android_present_mode_env() -> Option<rune_gpu::PresentMode> {
++    let raw = rune_core::env::var("RUNE_PRESENT_MODE")?;
++    let mode = match raw.trim().to_ascii_lowercase().as_str() {
++        "fifo" => rune_gpu::PresentMode::Fifo,
++        "mailbox" => rune_gpu::PresentMode::Mailbox,
++        "fifo_relaxed" | "adaptive" => rune_gpu::PresentMode::FifoRelaxed,
++        "auto_vsync" | "autovsync" => rune_gpu::PresentMode::AutoVsync,
++        _ => return None,
++    };
++    if present_diag_enabled() {
++        eprintln!("rune: android present mode override RUNE_PRESENT_MODE={:?} -> {}", raw.trim(), telemetry::present_mode_str(mode));
++    }
++    Some(mode)
++}
++
+ /// Per-frame timing snapshot drained from [`AndroidSurface`] for ADPF reporting.
+ #[cfg(target_os = "android")]
+ pub(crate) struct AndroidFrameTiming {
+@@ -381,13 +447,9 @@ impl AndroidFrameTiming {
+ struct AttachedSurface {
+     surface: rune_gpu::Surface<'static>,
+     config: rune_gpu::SurfaceConfiguration,
+-    /// A `Suboptimal` acquire or present was seen since the last acquire; the next `acquire`
+-    /// reconfigures the swapchain once (throttled, see `surface/draw.rs`).
+-    suboptimal_pending: bool,
+-    /// When the last suboptimal-triggered reconfigure ran, for the 2 s throttle window.
+-    suboptimal_last_reconfigure: Option<Instant>,
+-    /// Whether the one-line throttled-suboptimal diagnostic already fired for this attach.
+-    suboptimal_throttle_logged: bool,
++    /// Whether the one-line `still suboptimal` diagnostic already fired for this attach.
++    /// `VK_SUBOPTIMAL_KHR` alone never recreates the swapchain (see `surface/draw.rs`).
++    suboptimal_logged: bool,
+ }
+ 
+ /// One shared Android `ANativeWindow` swapchain and `Gpu` device reused across every page in the
+@@ -422,6 +484,11 @@ pub(crate) struct AndroidSurface {
+     last_wait_present_nanos: u64,
+     in_flight_present: Option<telemetry::PresentWorkerOrigin>,
+     display_timing: Option<telemetry::SharedDisplayTimingHandle>,
++    /// Diagnostic counters for the bounded present wait / acquisition (logged only
++    /// while `RUNE_GPU_LOG` is set; see `surface/draw.rs`).
++    present_diag: PresentDiag,
++    /// Last sampled `(text atlas missed, resets, rasterized)` for delta logging.
++    last_text_atlas: (u64, u64, u64),
+ }
+ 
+ #[cfg(target_os = "android")]
+@@ -456,7 +523,7 @@ impl AndroidSurface {
+             present: None,
+             gpu: acquired.gpu,
+             is_vulkan,
+-            surface: Some(AttachedSurface { surface: acquired.surface, config, suboptimal_pending: false, suboptimal_last_reconfigure: None, suboptimal_throttle_logged: false }),
++            surface: Some(AttachedSurface { surface: acquired.surface, config, suboptimal_logged: false }),
+             alpha,
+             surface_srgb_blend: srgb_blend,
+             requested_transparent: transparent,
+@@ -479,6 +546,8 @@ impl AndroidSurface {
+             last_wait_present_nanos: 0,
+             in_flight_present: None,
+             display_timing: None,
++            present_diag: PresentDiag::default(),
++            last_text_atlas: (0, 0, 0),
+         };
+         Ok((surface, size, scale))
+     }
+@@ -496,6 +565,7 @@ impl AndroidSurface {
+         let max_dim = gpu.device.limits().max_texture_dimension_2d.max(1);
+         let px_w = ((viewport.0.max(1.0) * scale).round() as u32).clamp(1, max_dim);
+         let px_h = ((viewport.1.max(1.0) * scale).round() as u32).clamp(1, max_dim);
++        let present_mode = present_mode.or_else(android_present_mode_env);
+         let (mut config, translucent) = crate::window::surface_config_with_present_mode(
+             surface, &gpu.adapter, (px_w, px_h), srgb_blend, ANDROID_FRAME_CALLBACK_PACED,
+             false, crate::WideColorBlend::Linear, true, present_mode, crate::window::FRAME_LATENCY,
+@@ -530,6 +600,78 @@ impl AndroidSurface {
+         })
+     }
+ 
++    /// Bounded variant of [`Self::wait_present`] for the per-frame acquire/reblend paths:
++    /// waits at most `budget` for the previous off-thread present. On timeout the job
++    /// still owns its acquired texture and `in_flight_present` origin, and nothing about
++    /// the surface may be touched yet — the caller skips this frame and retries on the
++    /// next vsync. Lifecycle paths (detach/attach/resize) keep the unbounded wait, since
++    /// they drop or reconfigure the surface the in-flight job is presenting to.
++    fn wait_present_bounded(&mut self, budget: Duration) -> PresentWait {
++        let origin = self.in_flight_present;
++        let Some(worker) = self.present.as_mut().filter(|w| w.is_busy()) else {
++            self.in_flight_present = None;
++            return PresentWait::Done(None);
++        };
++        let t0 = crate::time::now();
++        if !worker.wait_timeout(budget) {
++            self.present_diag.wait_timeouts += 1;
++            self.log_present_timeout();
++            return PresentWait::Busy;
++        }
++        let t1 = crate::time::now();
++        self.in_flight_present = None;
++        let elapsed = t1.saturating_duration_since(t0).as_nanos().min(u64::MAX as u128) as u64;
++        self.last_wait_present_nanos = self.last_wait_present_nanos.saturating_add(elapsed);
++        let d = &mut self.present_diag;
++        d.waits += 1;
++        if elapsed > d.wait_max_ns {
++            d.wait_max_ns = elapsed;
++        }
++        if elapsed > 8_000_000 {
++            d.wait_slow += 1;
++        }
++        PresentWait::Done(Some(telemetry::PresentWaitRecord {
++            span: telemetry::span_between(t0, t1),
++            origin,
++        }))
++    }
++
++    fn log_present_timeout(&mut self) {
++        if !present_diag_enabled() {
++            return;
++        }
++        let now = crate::time::now();
++        if self.present_diag.last_timeout_log.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(1)) {
++            return;
++        }
++        self.present_diag.last_timeout_log = Some(now);
++        eprintln!("rune: android present-worker still busy after budget (timeouts={}): skipping frame, retry next vsync", self.present_diag.wait_timeouts);
++    }
++
++    /// One-line 5 s rollup of `present_diag` while `RUNE_GPU_LOG` is set, so a TV run
++    /// shows whether stalls live in the worker wait, the acquire, or neither.
++    pub(crate) fn maybe_log_present_diag(&mut self) {
++        if !present_diag_enabled() {
++            return;
++        }
++        let now = crate::time::now();
++        let due = self.present_diag.last_summary.map_or(true, |t| now.saturating_duration_since(t) >= Duration::from_secs(5));
++        if !due {
++            return;
++        }
++        self.present_diag.last_summary = Some(now);
++        let d = &self.present_diag;
++        if d.waits + d.acquire_calls + d.wait_timeouts == 0 {
++            return;
++        }
++        eprintln!(
++            "rune: android present-diag waits={} timeouts={} slow={} wait_max_ms={:.3} acquires={} acquire_missed={} acquire_max_ms={:.3} suboptimal_acquire={} suboptimal_present={} hard_reconfigs={}",
++            d.waits, d.wait_timeouts, d.wait_slow, d.wait_max_ns as f64 / 1e6,
++            d.acquire_calls, d.acquire_missed, d.acquire_max_ns as f64 / 1e6,
++            d.suboptimal_acquire, d.suboptimal_present, d.hard_present_reconfigures,
++        );
++    }
++
+     /// Returns the Vulkan `PresentWorker` thread's Linux TID once spawned, for ADPF session registration.
+     pub(crate) fn present_worker_tid(&self) -> Option<i32> {
+         self.present.as_ref().and_then(|w| w.android_tid())
+@@ -621,7 +763,7 @@ impl AndroidSurface {
+             self.has_presented = false;
+             self.gpu_generation = self.gpu_generation.wrapping_add(1).max(1);
+         }
+-        self.surface = Some(AttachedSurface { surface: acquired.surface, config, suboptimal_pending: false, suboptimal_last_reconfigure: None, suboptimal_throttle_logged: false });
++        self.surface = Some(AttachedSurface { surface: acquired.surface, config, suboptimal_logged: false });
+         self.alpha = alpha;
+         self.surface_srgb_blend = srgb_blend;
+         self.requested_transparent = transparent;
+diff --git a/crates/rune/src/platform/android/surface/draw.rs b/crates/rune/src/platform/android/surface/draw.rs
+index c68b1e1d40..12a1d630df 100644
+--- a/crates/rune/src/platform/android/surface/draw.rs
++++ b/crates/rune/src/platform/android/surface/draw.rs
+@@ -114,19 +114,28 @@ impl AndroidSurface {
+     }
+ 
+     fn acquire(&mut self, measure_image: bool) -> AcquireSample {
+-        let worker_wait = self.wait_present();
++        // Bounded wait for the previous off-thread present. The 4 ms acquire timeout below
++        // does NOT cover this wait, and the previous unbounded `worker.wait()` froze the
++        // Choreographer/UI thread behind a stuck `vkQueuePresentKHR`. On timeout the
++        // previous job still owns its acquired texture, so touch nothing (no acquire, no
++        // configure, no outcome drain) and retry as a plain `Missed::Timeout` next vsync.
++        let worker_wait = match self.wait_present_bounded(super::PRESENT_WAIT_BUDGET) {
++            super::PresentWait::Done(rec) => rec,
++            super::PresentWait::Busy => {
++                self.maybe_log_present_diag();
++                return (Acquire::Missed(Missed::Timeout), None, None);
++            }
++        };
+         if self.gpu.is_lost() {
+             return (Acquire::Missed(Missed::Unconfigured), worker_wait, None);
+         }
+-        // Scope for the mutable suboptimal-reconfigure check: `VK_SUBOPTIMAL_KHR` recovery.
+-        // A suboptimal acquire on the previous frame sets `suboptimal_pending` below, and a
+-        // suboptimal (or otherwise uncommitted) present leaves `take_present_uncommitted`
+-        // set (the offloaded present has been waited out by `wait_present` above). Recreate
+-        // the swapchain once before acquiring so stale extent/format/transform parameters do
+-        // not persist. Throttled to one reconfigure per 2 s: a driver that stays suboptimal
+-        // permanently then keeps drawing on the current swapchain (one diagnostic line)
+-        // instead of recreating it every frame, while a transient mismatch
+-        // (rotation/resize) heals on the first retry.
++        // Present-outcome handling before acquiring. Only hard outcomes (Outdated/Lost/
++        // Failed, codes 2/3/4 from `Surface::take_present_outcome`) recreate the swapchain
++        // here; `Suboptimal` (1) never does on its own: Fire TV/PowerVR can report
++        // suboptimal indefinitely, and recreating every ~2 s (the previous behaviour)
++        // stalls frames for no visible gain. Acquire-side Outdated/Lost still
++        // reconfigures inside `acquire_guarded` below. (The off-thread present has been
++        // waited out above, so `take_present_outcome` cannot race the worker.)
+         {
+             let Some(attached) = &mut self.surface else {
+                 return (Acquire::Missed(Missed::Unconfigured), worker_wait, None);
+@@ -134,40 +143,35 @@ impl AndroidSurface {
+             if attached.config.width == 0 || attached.config.height == 0 {
+                 return (Acquire::Missed(Missed::Occluded), worker_wait, None);
+             }
+-            let present_uncommitted = attached.surface.take_present_uncommitted();
+-            if present_uncommitted || attached.suboptimal_pending {
+-                let now = crate::time::now();
+-                let throttled = attached
+-                    .suboptimal_last_reconfigure
+-                    .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(2));
+-                if throttled {
+-                    attached.suboptimal_pending = false;
+-                    if !attached.suboptimal_throttle_logged {
+-                        attached.suboptimal_throttle_logged = true;
+-                        eprintln!("rune: android surface still suboptimal: deferring swapchain reconfigure (throttled)");
+-                    }
+-                } else {
+-                    match crate::window::configure(&attached.surface, &self.gpu, &attached.config) {
+-                        Ok(()) => {
+-                            eprintln!("rune: android surface suboptimal/uncommitted present: reconfiguring swapchain");
+-                            attached.suboptimal_pending = false;
+-                            attached.suboptimal_last_reconfigure = Some(now);
+-                            attached.suboptimal_throttle_logged = false;
+-                        }
+-                        Err(error) => {
+-                            let msg = format!("android surface refused suboptimal reconfiguration: {error}");
+-                            eprintln!("rune: {msg}");
+-                            rune_core::diagnostic::emit(
+-                                rune_core::diagnostic::DiagnosticSubsystem::Surface,
+-                                rune_core::diagnostic::DiagnosticSeverity::Error,
+-                                rune_core::diagnostic::DiagnosticCode::SurfaceConfigureFailed,
+-                                None,
+-                                &msg,
+-                            );
+-                            attached.suboptimal_pending = false;
++            match attached.surface.take_present_outcome() {
++                0 => {}
++                1 => {
++                    self.present_diag.suboptimal_present += 1;
++                    if !attached.suboptimal_logged {
++                        attached.suboptimal_logged = true;
++                        if super::present_diag_enabled() {
++                            eprintln!("rune: android surface present suboptimal: keeping swapchain (no reconfigure for suboptimal alone)");
+                         }
+                     }
+                 }
++                code => {
++                    self.present_diag.hard_present_reconfigures += 1;
++                    if super::present_diag_enabled() {
++                        eprintln!("rune: android surface present outcome={code} (2=outdated, 3=lost, 4=failed): reconfiguring swapchain");
++                    }
++                    if let Err(error) = crate::window::configure(&attached.surface, &self.gpu, &attached.config) {
++                        let msg = format!("android surface refused present-outcome reconfiguration: {error}");
++                        eprintln!("rune: {msg}");
++                        rune_core::diagnostic::emit(
++                            rune_core::diagnostic::DiagnosticSubsystem::Surface,
++                            rune_core::diagnostic::DiagnosticSeverity::Error,
++                            rune_core::diagnostic::DiagnosticCode::SurfaceConfigureFailed,
++                            None,
++                            &msg,
++                        );
++                        return (Acquire::Missed(Missed::Unconfigured), worker_wait, None);
++                    }
++                }
+             }
+         }
+         let Some(attached) = &self.surface else {
+@@ -176,6 +180,7 @@ impl AndroidSurface {
+         let mut image_timer = ImageAcquireTimer::new(measure_image, worker_wait);
+         let gpu = &self.gpu;
+         let mut saw_suboptimal = false;
++        let acquire_t0 = crate::time::now();
+         let got = acquire_guarded(
+             || gpu.is_lost(),
+             true,
+@@ -199,18 +204,40 @@ impl AndroidSurface {
+             },
+             || crate::window::configure(&attached.surface, gpu, &attached.config),
+         );
+-        if saw_suboptimal && let Some(a) = &mut self.surface {
+-            a.suboptimal_pending = true;
++        let acquire_ns = acquire_t0.elapsed().as_nanos().min(u64::MAX as u128) as u64;
++        {
++            let d = &mut self.present_diag;
++            d.acquire_calls += 1;
++            if acquire_ns > d.acquire_max_ns {
++                d.acquire_max_ns = acquire_ns;
++            }
++            if matches!(got, Acquire::Missed(Missed::Timeout)) {
++                d.acquire_missed += 1;
++            }
++            if saw_suboptimal {
++                d.suboptimal_acquire += 1;
++            }
+         }
++        if saw_suboptimal && let Some(a) = &mut self.surface && !a.suboptimal_logged {
++            a.suboptimal_logged = true;
++            if super::present_diag_enabled() {
++                eprintln!("rune: android surface acquire suboptimal: keeping swapchain");
++            }
++        }
++        self.maybe_log_present_diag();
+         (got, worker_wait, image_timer.finish())
+     }
+-
+     fn reblend(
+         &mut self,
+         renderer: &mut Renderer,
+         rt: &mut RuntimeCore,
+     ) -> (bool, Option<PresentWaitRecord>) {
+-        let worker_wait = self.wait_present();
++        // Same bounded wait as `acquire`: no reblend while the previous present still
++        // owns its texture; it retries next frame (`needs_reblend` stays true).
++        let worker_wait = match self.wait_present_bounded(super::PRESENT_WAIT_BUDGET) {
++            super::PresentWait::Done(rec) => rec,
++            super::PresentWait::Busy => return (false, None),
++        };
+         let Some(attached) = &mut self.surface else {
+             return (false, worker_wait);
+         };
+@@ -483,6 +510,29 @@ impl PageDraw<'_> {
+         animating || comp || rt.tooltip_fading() || rt.stale() || rt.has_pending_input()
+             || rt.has_pending_frame_captures() || rt.live_pending() || rt.text.async_fallbacks_ready()
+     }
++
++    /// While `RUNE_GPU_LOG` is set, logs deltas of the glyph/icon atlas counters
++    /// (`missed` = silently dropped placements, `resets` = page evictions) whenever
++    /// either moved. Header labels/wordmark draw from this atlas (text glyphs) and the
++    /// same atlas's icon map; `missed > 0` on frames where they vanish points at
++    /// overflow drops, `resets` churn with `missed == 0` at stale retained placements.
++    fn log_text_atlas_diag(&mut self) {
++        if !super::present_diag_enabled() {
++            return;
++        }
++        let atlas = &self.page.core().text.atlas;
++        let (missed, resets, rasterized, pages, missed_frame) = (
++            atlas.missed(), atlas.resets(), atlas.rasterized(), atlas.page_count(), atlas.missed_this_frame(),
++        );
++        let last = &mut self.surface.last_text_atlas;
++        let dm = missed.wrapping_sub(last.0);
++        let dr = resets.wrapping_sub(last.1);
++        let dra = rasterized.wrapping_sub(last.2);
++        *last = (missed, resets, rasterized);
++        if dm > 0 || dr > 0 {
++            eprintln!("rune: android text-atlas missed=+{dm} resets=+{dr} rasterized=+{dra} pages={pages} missed_this_frame={missed_frame}");
++        }
++    }
+ }
+ 
+ impl FrameHost for PageDraw<'_> {
+@@ -809,6 +859,7 @@ impl FrameHost for PageDraw<'_> {
+ 
+     fn settle(&mut self, submitted: Instant, info: &StepInfo) {
+         let t0 = self.t0.unwrap_or(submitted);
++        self.log_text_atlas_diag();
+         self.surface.surface_health.step(EmbedSurfaceEvent::Presented);
+ 
+         if let Some((gate_epoch, _current_seq)) = self.frame_reports.obs_fast_path_target() {

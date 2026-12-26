@@ -1,0 +1,547 @@
+//! TV chrome: the top navigation bar, the generic in-app on-screen keyboard and the long-press
+//! context menu. `browse` mounts these over the page root on TV destinations (see `ui.rs`).
+
+use super::*;
+use crate::components::{GlassKind, glass_material};
+
+// ---- top navigation bar ------------------------------------------------------------------------------------------
+
+/// Live download status beside the `nav-downloads` trigger: running speed/percent with a thin
+/// progress bar, else failed/queued counts. Idle (nothing pending and the popover closed) is the
+/// plain `glass_circle`, exactly as in `bars`.
+fn downloads_pill(s: &State) -> El {
+    // One pass over the saves list (this pill rebuilds with the top bar on every view):
+    // pending/running/queued/failed together instead of four separate scans.
+    let (mut pending, mut queued, mut failed) = (false, 0usize, 0usize);
+    let mut running: Vec<&DownloadItem> = Vec::new();
+    for d in &s.downloads {
+        match d.state.as_str() {
+            "running" => { pending = true; running.push(d); }
+            "queued" => { pending = true; queued += 1; }
+            "failed" => { pending = true; failed += 1; }
+            "done" => {}
+            _ => { pending = true; }
+        }
+    }
+    if !pending && !s.downloads_open {
+        return glass_circle(&icons::DOWNLOAD, "Downloads", tv_metrics::TOPBAR_CIRCLE).key("nav-downloads").tv()
+            .on_press(|s: &mut State| s.toggle_downloads());
+    }
+    let speed: u64 = running.iter().map(|d| d.speed).fold(0u64, u64::saturating_add);
+    let (mut got, mut size) = (0.0f64, 0.0f64);
+    for d in &running {
+        if d.size > 0.0 { got += d.got; size += d.size; }
+    }
+    let frac = if size > 0.0 { (got / size).clamp(0.0, 1.0) as f32 } else { 0.0 };
+    let status = if !running.is_empty() {
+        let mut parts: Vec<String> = Vec::new();
+        if speed > 0 { parts.push(speed_text(speed)); }
+        if size > 0.0 { parts.push(format!("{:.0}%", frac * 100.0)); }
+        if parts.is_empty() { parts.push("Downloading".to_string()); }
+        parts.join(" · ")
+    } else {
+        let mut parts: Vec<String> = Vec::new();
+        if failed > 0 { parts.push(format!("{failed} failed")); }
+        if queued > 0 { parts.push(format!("{queued} queued")); }
+        if parts.is_empty() { parts.push("Downloads".to_string()); }
+        parts.join(" · ")
+    };
+    let icon_color = if !running.is_empty() {
+        Color::WHITE
+    } else if failed > 0 {
+        c(0xFF9A8A)
+    } else {
+        white(0.7)
+    };
+    let mut text_col = col().gap(tv_metrics::TOPBAR_DL_GAP).shrink()
+        .child(label(status, tv_metrics::TOPBAR_DL_LABEL, 600.0, Color::WHITE).truncate());
+    if !running.is_empty() {
+        text_col = text_col.child(download_bar(frac, tv_metrics::TOPBAR_DL_BAR_W, Color::WHITE));
+    }
+    // No backdrop blur here (nor anywhere on TV now — see components::glass): the pill uses the
+    // shared glass material (same neutral tint, sheen and rim as the `glass_circle` it swaps
+    // with when idle), with the tint lifted so its white status text stays legible over bright
+    // hero art. `.shrink()` (the status label already truncates) lets the pill give up width
+    // under bar pressure so the fixed-size Settings gear beside it is never pushed off the bar.
+    glass_material(
+        row().key("nav-downloads").h(tv_metrics::TOPBAR_CIRCLE).px(tv_metrics::TOPBAR_DL_PX).gap(tv_metrics::TOPBAR_DL_PILL_GAP).radius(tv_metrics::TOPBAR_DL_RADIUS).items_center().shrink(),
+        GlassKind::Transparent,
+        16.0,
+        if s.downloads_open { 0.58 } else { 0.48 },
+    )
+        .hover_fill(white(0.2))
+        .cursor(Cursor::Pointer)
+        .help("Downloads")
+        .tv()
+        .on_press(|s: &mut State| s.toggle_downloads())
+        .child(icon(&icons::DOWNLOAD, tv_metrics::TOPBAR_DL_ICON).color(icon_color))
+        .child(text_col)
+}
+
+/// The approved TV navigation: a compact wordmark on the left, the destination tabs (icon + label)
+/// across the centre, and Search / Downloads / Settings on the right — no sidebar, no Devices
+/// button, no inline search field (Search opens the on-screen keyboard modal). The whole bar is one
+/// horizontal `directional_focus` scope: Left/Right stay in it, and Down enters the page at its
+/// first shelf card (see the `on_key` below), never at a shelf heading's "View all" pill. No
+/// autofocus anywhere here: a nav press keeps its own focus (`select` preserves it).
+pub(super) fn tv_bars(s: &State, _w: f32, root: El) -> El {
+    let on = |d: Dest| d == s.dest && s.searched.is_empty() && s.open.is_empty();
+    // Sized for the 904pt bar (960dp logical width less 2×28pt top-bar inset at native
+    // scale): the cuts here and in the tabs below bring the bar's intrinsic width to
+    // ~879pt, leaving ~25pt of slack for the two growing spacers instead of
+    // shrinking/clipping the wordmark. Every size is a `tv_metrics` top-bar token at its
+    // original authored value, so the bar draws pixel-identically to the counter-scaled
+    // preview now that TV rendering is native (no zoom to counter-scale against).
+    let wm_w = tv_metrics::TOPBAR_WORDMARK_W;
+    let wm_h = wm_w * 23.3 / 136.3;
+    let wordmark = el().w(wm_w).h(wm_h).shrink().clip_corners([0.0; 4])
+        .child(icon(&icons::WORDMARK, wm_w).color(c(0xF4F4F4))
+            .pin(Some(0.0), Some((wm_h - wm_w) / 2.0), None, None));
+    let mut tabs = glass(row().key("tabs").h(tv_metrics::TOPBAR_TABS_H).radius(tv_metrics::TOPBAR_TABS_RADIUS).padding(tv_metrics::TOPBAR_TABS_PAD).gap(tv_metrics::TOPBAR_TABS_GAP).items_center(), 36.0, 0.42);
+    for (i, d) in Dest::ALL.iter().copied().enumerate() {
+        let sel = on(d);
+        // Compose tab states (geometry unchanged): selected is a flat white .30 pill (no
+        // sheen, no rim — the 1pt transparent border only preserves the old layout box);
+        // focused/hovered is a solid #F4F4F4 pill whose icon+label turn dark via
+        // `group_color` (the hover group lights on keyboard focus as well as pointer, so
+        // the dark-on-light swap needs no rebuild); unselected reads neutral grey. The tab
+        // therefore opts out of `tv()`'s TV ring (`no_focus_ring` below): the solid pill is
+        // itself the focus treatment, and a ring would only crowd the 4pt tabs padding.
+        let tab = row().key(format!("nav-{i}")).h(tv_metrics::TOPBAR_TAB_H).px(tv_metrics::TOPBAR_TAB_PX).gap(tv_metrics::TOPBAR_TAB_GAP).center().radius(tv_metrics::TOPBAR_TAB_RADIUS).hover_group()
+            .fill(if sel { white(0.30) } else { white(0.0) })
+            .hover_fill(c(0xF4F4F4))
+            .border(1.0, Color::TRANSPARENT)
+            .cursor(Cursor::Pointer)
+            .help(d.label())
+            .tv()
+            .focus_fill(c(0xF4F4F4)).no_focus_ring()
+            .on_press(move |s: &mut State, tx: &mut Tx| s.select(d, tx))
+            .child(icon(dest_icon(d), tv_metrics::TOPBAR_TAB_ICON).color(if sel { Color::WHITE } else { c(0xA6A29E) }).group_color(c(0x141312)))
+            .child(label(d.label(), tv_metrics::TOPBAR_TAB_LABEL, if sel { 650.0 } else { 500.0 }, if sel { Color::WHITE } else { c(0xD8D5D0) }).group_color(c(0x141312)).truncate().shrink());
+        tabs = tabs.child(tab);
+    }
+    // A submitted search (or the search keyboard open) marks the button with a rim, as the
+    // selected Settings gear and the active downloads pill are marked; focus itself stays the
+    // glass wash, so the two never read as one state.
+    let mut search = glass_circle(&icons::SEARCH, "Search", tv_metrics::TOPBAR_CIRCLE).key("nav-search").tv()
+        .on_press(|s: &mut State| s.open_tv_keyboard("search"));
+    if !s.searched.is_empty() || (s.tv_keys && s.tv_field_key == "search") {
+        search = search.border(1.5, white(0.5));
+    }
+    let downloads = downloads_pill(s);
+    let mut settings = glass_circle(&icons::GEAR, "Settings", tv_metrics::TOPBAR_CIRCLE).key("nav-settings").tv()
+        .on_press(|s: &mut State, tx: &mut Tx| s.select(Dest::Settings, tx));
+    if on(Dest::Settings) {
+        settings = settings.border(2.0, white(0.7));
+    }
+    let buttons = row().gap(tv_metrics::TOPBAR_BUTTON_GAP).items_center().child(search).child(downloads).child(settings);
+    // Left at the first tab / Right at the Settings gear must not fall through the bar's
+    // directional scope into the page: consume the key at the ends. Down must not fall
+    // through either — the nearest focusable stop below the bar is the first shelf
+    // heading's "View all" pill, so spatial focus would take two Down presses to reach a
+    // card (and lose the shelf's remembered card): redirect Down to that shelf's
+    // remembered/current card instead (`tv_topbar_down_target`, the `row_entry` target),
+    // as `row_entry` already does for Down from the heading itself. The pills stay
+    // focusable, so Up from the cards still reaches them deliberately; with no shelf
+    // target (Library/Settings/search/…) Down declines and stays spatial. The bar's
+    // on_key receives keys from its focused descendants (as the hero stops' handler does);
+    // middle Left/Right stays spatial in the bar. The wordmark is not focusable, so the
+    // stops are exactly the tabs then Search/Downloads/Settings.
+    // Static stop list (tabs are Dest::ALL in order): rebuilt into owned Strings on every
+    // view build before, for a lookup that only compares &str.
+    const STOPS: [&str; 8] = ["nav-0", "nav-1", "nav-2", "nav-3", "nav-4", "nav-search", "nav-downloads", "nav-settings"];
+    let stops = STOPS;
+    root
+        // No backing strip/shade behind the bar: the row itself carries no fill. On TV
+        // browse pages the content viewport is pinned below the bar (see `browse` in
+        // ui.rs), so only the root's flat canvas is ever behind the bar and scrolled
+        // content clips at the bar's bottom edge — the wordmark/tabs/buttons always
+        // sit on uniform canvas. The whole row dims on scroll instead (see
+        // `live_opacity` below and `sync_tv_bar_opacity` in lib.rs — full opacity at
+        // scroll 0, while search or a menu is engaged, and while focus is in the bar).
+        .child(row().key("tv-topbar").pin(Some(tv_metrics::TOPBAR_INSET), Some(tv_metrics::TOPBAR_TOP_PAD), Some(tv_metrics::TOPBAR_INSET), None).h(tv_metrics::TOPBAR_ROW_H)
+            .gap(tv_metrics::TOPBAR_BAR_GAP).items_center().directional_focus().live_opacity(&s.tv_bar_opacity)
+            .on_key(move |s: &mut State, ev: &rune::KeyEvent, tx: &mut Tx| {
+                if ev.mods.ctrl || ev.mods.cmd || ev.mods.alt || ev.mods.shift || ev.mods.logo { return false; }
+                let Some(focused) = tx.focused().map(str::to_owned) else { return false };
+                let Some(pos) = stops.iter().position(|k| *k == focused.as_str()) else { return false };
+                match ev.key {
+                    rune::Key::Left if pos == 0 => true,
+                    rune::Key::Right if pos + 1 == stops.len() => true,
+                    rune::Key::Down => match tv_topbar_down_target(s) {
+                        Some((target, shelf)) => {
+                            if shelf { s.skip_row_memory_once = Some(target.clone()); }
+                            // The target shelf/card may be outside a virtualized
+                            // shelf's mounted window (or a whole Discovery shelf row
+                            // not yet mounted): reveal it in the page scope first so
+                            // the window mounts it. A remembered episode stop reveals
+                            // by its poster item key (`episode_poster_reveal_key` —
+                            // lib.rs `back()`'s pattern), since the episode stop
+                            // lives inside that virtual item; a virtual Discovery
+                            // row then reveals by row path (`discovery_reveal_key`
+                            // on the poster key) to mount the row, and the bare
+                            // poster key mounts its horizontal column (reveals run
+                            // in queue order, each committing its virtual window
+                            // before the next). Non-episode targets map to
+                            // themselves, so hero/eager/Library landings keep the
+                            // single reveal. Focus always names the bare target.
+                            let poster = episode_poster_reveal_key(&target);
+                            let reveal = discovery_reveal_key(s, &poster);
+                            tx.scroll_into_view_in("page", reveal.clone());
+                            if reveal != poster { tx.scroll_into_view_in("page", poster.clone()); }
+                            tx.focus_when_shown(target, true);
+                            true
+                        }
+                        None => false,
+                    },
+                    _ => false,
+                }
+            })
+            .child(wordmark)
+            .child(el().grow(1.0))
+            .child(tabs)
+            .child(el().grow(1.0))
+            .child(buttons))
+}
+
+// ---- on-screen keyboard --------------------------------------------------------------------------------------------
+
+/// The hint shown for a field the TV keyboard edits (the same hints the page fields carry).
+pub(super) fn field_hint(s: &State, key: &str) -> &'static str {
+    match key {
+        "search" => search_placeholder(s.dest),
+        "sign-email" => "Email",
+        "sign-password" => "Password",
+        "jellyfin-address" => "http://server:8096",
+        "jellyfin-user" => "Jellyfin username",
+        "jellyfin-password" => "Jellyfin password",
+        "tmdb-key" => "Paste your TMDB key",
+        "omdb-key" => "Paste your OMDB key",
+        "pair-code" => "Pairing code",
+        "approve-code" => "Sign-in code from the other device",
+        "server-addr" => "https://192.168.1.20:7000",
+        "server-secret" => "Access secret (manual only)",
+        "pl-name" => "Name (optional)",
+        "pl-url" => match s.pl_kind {
+            1 => "https://example.com/list.m3u",
+            2 => "http://portal.example:8080",
+            _ => "http://provider.example:8000",
+        },
+        "pl-user" => "Xtream username",
+        "pl-pass" => "Xtream password",
+        "pl-mac" => "MAC address (AA:BB:CC:DD:EE:FF)",
+        _ => "Text",
+    }
+}
+
+/// Fields whose preview is masked with bullets (the same set `text_field` treats as secure).
+pub(super) fn secure_field(key: &str) -> bool {
+    matches!(key, "sign-password" | "jellyfin-password" | "tmdb-key" | "omdb-key" | "server-secret" | "pl-pass" | "pair-code" | "approve-code")
+}
+
+/// A keyboard key's element key. Punctuation gets a named segment so no key ever contains `/`
+/// (a focus-path separator): `kb-dot`, `kb-slash`, …; letters/digits are `kb-a`, `kb-0`, …
+fn kb_id(ch: char) -> String {
+    match ch {
+        '.' => "kb-dot".to_string(),
+        ',' => "kb-comma".to_string(),
+        ':' => "kb-colon".to_string(),
+        '/' => "kb-slash".to_string(),
+        '-' => "kb-dash".to_string(),
+        '_' => "kb-underscore".to_string(),
+        '@' => "kb-at".to_string(),
+        '?' => "kb-question".to_string(),
+        '=' => "kb-equals".to_string(),
+        '&' => "kb-amp".to_string(),
+        '%' => "kb-percent".to_string(),
+        '+' => "kb-plus".to_string(),
+        '#' => "kb-hash".to_string(),
+        '!' => "kb-bang".to_string(),
+        ' ' => "kb-space".to_string(),
+        _ => format!("kb-{ch}"),
+    }
+}
+
+/// One keyboard key (not yet focusable: the caller adds `.tv()`/`.tv_first()` and the press).
+fn key_button(id: String, caption: &str, wide: f32, size: f32, prominent: bool) -> El {
+    // Frosted glass keys on the keyboard panel: a cool translucent fill under Compose's sheen,
+    // with the specular rim (brighter on the prominent Done/Shift keys). Focus is the caller's
+    // `.tv()` treatment (the TV white ring plus wash), readable over the panel.
+    el().key(id).w(wide).h(tv_metrics::KB_H).radius(10.0).center()
+        .fill(if prominent { white(0.24) } else { white(0.13) })
+        .gradient(if prominent { white(0.18) } else { white(0.12) }, black(if prominent { 0.26 } else { 0.2 }))
+        .hover_fill(if prominent { white(0.34) } else { white(0.28) })
+        .border_gradient(1.0, white(if prominent { 0.45 } else { 0.3 }), white(if prominent { 0.2 } else { 0.13 }))
+        .cursor(Cursor::Pointer)
+        .child(label(caption, size, 600.0, Color::WHITE))
+}
+
+/// The inline/system field shown in the keyboard's "System keyboard" mode, bound to whichever
+/// field (`s.tv_field_key`) the keyboard is editing. Autofocused, so hardware typing works at once
+/// on a desktop `JASKTV_TV=1` build and the OS IME opens on Android TV.
+fn system_field(s: &State, hint: &str) -> El {
+    let (edit, pick): (&rune::TextEdit, fn(&mut State) -> &mut rune::TextEdit) = match s.tv_field_key {
+        "sign-email" => (&s.email, |s: &mut State| &mut s.email),
+        "sign-password" => (&s.password, |s: &mut State| &mut s.password),
+        "jellyfin-address" => (&s.jellyfin_address, |s: &mut State| &mut s.jellyfin_address),
+        "jellyfin-user" => (&s.jellyfin_user, |s: &mut State| &mut s.jellyfin_user),
+        "jellyfin-password" => (&s.jellyfin_password, |s: &mut State| &mut s.jellyfin_password),
+        "tmdb-key" => (&s.tmdb_key_edit, |s: &mut State| &mut s.tmdb_key_edit),
+        "omdb-key" => (&s.omdb_key_edit, |s: &mut State| &mut s.omdb_key_edit),
+        "pair-code" => (&s.pair_code_edit, |s: &mut State| &mut s.pair_code_edit),
+        "approve-code" => (&s.approve_code_edit, |s: &mut State| &mut s.approve_code_edit),
+        "server-addr" => (&s.server_addr_edit, |s: &mut State| &mut s.server_addr_edit),
+        "server-secret" => (&s.server_secret_edit, |s: &mut State| &mut s.server_secret_edit),
+        "pl-name" => (&s.pl_name, |s: &mut State| &mut s.pl_name),
+        "pl-url" => (&s.pl_url, |s: &mut State| &mut s.pl_url),
+        "pl-user" => (&s.pl_user, |s: &mut State| &mut s.pl_user),
+        "pl-pass" => (&s.pl_pass, |s: &mut State| &mut s.pl_pass),
+        "pl-mac" => (&s.pl_mac, |s: &mut State| &mut s.pl_mac),
+        _ => (&s.query, |s: &mut State| &mut s.query),
+    };
+    text_input(edit, TextStyle::new(14.5, 400.0))
+        .key("tv-kb-input")
+        .label(hint)
+        .placeholder(hint, c(0x8A8A8A))
+        .color(Color::WHITE)
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .autofocus()
+        .on_edit(pick)
+}
+
+/// The generic in-app TV keyboard for every TV text field: a character grid the arrows move over,
+/// plus a "System keyboard" mode with a real inline field (hardware/OS IME). Modal: Escape/Back
+/// dismisses through Rune and restores focus to the field button that opened it (handled in
+/// `lib.rs` for the system→grid step). `kb-a` takes entry focus in grid mode; the two modes are
+/// mutually exclusive, so there is never more than one autofocus in the panel.
+pub(super) fn tv_keyboard(s: &State, w: f32) -> El {
+    let field_key = s.tv_field_key;
+    let hint = field_hint(s, field_key);
+    let title = if field_key == "search" { "Search" } else { "Edit field" };
+    let shift = s.tv_keyboard_shift;
+    let panel_w = (w - 54.0).clamp(tv_metrics::KB_PANEL_MIN_W, tv_metrics::KB_PANEL_MAX_W);
+    let key_w = ((panel_w - 37.0 - 11.0 * 7.0) / 12.0).clamp(tv_metrics::KB_KEY_MIN_W, tv_metrics::KB_KEY_MAX_W);
+    let toggle = if s.tv_keyboard_system {
+        row().key("tv-kb-grid").h(tv_metrics::KB_TOGGLE_H).px(14.0).radius(20.0).items_center()
+            .fill(white(0.16)).gradient(white(0.12), black(0.18)).hover_fill(white(0.26)).border_gradient(1.0, white(0.34), white(0.15)).cursor(Cursor::Pointer)
+            .help("Use the on-screen keys")
+            .tv()
+            .on_press(|s: &mut State, tx: &mut Tx| {
+                s.tv_keyboard_system = false;
+                tx.focus("kb-a", true);
+            })
+            .child(label("Use on-screen keys", tv_metrics::BODY, 600.0, Color::WHITE))
+    } else {
+        row().key("tv-kb-system").h(tv_metrics::KB_TOGGLE_H).px(14.0).radius(20.0).items_center()
+            .fill(white(0.16)).gradient(white(0.12), black(0.18)).hover_fill(white(0.26)).border_gradient(1.0, white(0.34), white(0.15)).cursor(Cursor::Pointer)
+            .help("Type with the system keyboard")
+            .tv()
+            .on_press(|s: &mut State, tx: &mut Tx| {
+                s.tv_keyboard_system = true;
+                tx.focus("tv-kb-input", true);
+            })
+            .child(label("System keyboard", tv_metrics::BODY, 600.0, Color::WHITE))
+    };
+    // Cap the panel at 92% of the window height and scroll past that: on a normal window the
+    // cap never binds and the layout is unchanged, but on a short viewport the grid (plus the
+    // remote-offer row) scrolls (focus reveal brings the focused key in) instead of clipping.
+    let mut panel_col = col().key("tv-keyboard").w(panel_w).padding(19.0).gap(12.0).radius(20.0)
+        .max_h_frac(0.92).min_h(0.0).shrink().scroll(ScrollSpec::default())
+        .child(row().w_full().items_center().gap(12.0)
+            .child(col().grow(1.0).shrink().gap(2.0)
+                .child(label(title, tv_metrics::DIALOG_TITLE, 700.0, c(INK)))
+                .child(label(hint, tv_metrics::CAPTION, 400.0, c(DIM)).truncate()))
+            .child(toggle));
+    // When a nearby trusted client is connected and can act as a remote, offer to open its
+    // text-entry box pointed at this TV instead of typing with the D-pad.
+    #[cfg(engine)]
+    if let Some((id, name)) = crate::devices::text_remote_target(s) {
+        panel_col = panel_col.child(
+            row().key("tv-kb-remote").w_full().h(tv_metrics::KB_TOGGLE_H).px(14.0).gap(9.0).radius(12.0).items_center()
+                .fill(white(0.16)).gradient(white(0.12), black(0.18)).hover_fill(white(0.26)).border_gradient(1.0, white(0.36), white(0.16))
+                .cursor(Cursor::Pointer)
+                .help(format!("Open the remote on {name} to type here"))
+                .tv()
+                .on_press(move |s: &mut State, _tx: &mut Tx| crate::devices::open_text_remote(s, &id))
+                .child(icon(&icons::PHONE, 17.0).color(Color::WHITE))
+                .child(label(format!("Type on {name}"), tv_metrics::CONTROL_LABEL, 600.0, Color::WHITE).truncate().grow(1.0).shrink()),
+        );
+    }
+    if s.tv_keyboard_system {
+        panel_col = panel_col
+            .child(row().w_full().h(tv_metrics::KB_FIELD_H).px(14.0).radius(12.0).items_center()
+                .fill(c(0x141312).alpha(0.45)).gradient(white(0.07), black(0.14)).border_gradient(1.0, white(0.28), white(0.14))
+                .child(system_field(s, hint)))
+            .child(row().w_full().items_center()
+                .child(el().grow(1.0))
+                .child(key_button("kb-done".to_string(), "Done", key_w * 2.4, tv_metrics::KB_DONE_LABEL, true).tv()
+                    .on_press(|s: &mut State| s.close_tv_keyboard())));
+    } else {
+        let raw = s.tv_field_text(field_key);
+        let shown = if raw.is_empty() {
+            hint.to_string()
+        } else if secure_field(field_key) {
+            "•".repeat(raw.chars().count())
+        } else {
+            raw.to_string()
+        };
+        panel_col = panel_col.child(row().w_full().h(tv_metrics::KB_FIELD_H).px(14.0).gap(9.0).radius(12.0).items_center()
+            .fill(c(0x141312).alpha(0.45)).gradient(white(0.07), black(0.14)).border_gradient(1.0, white(0.28), white(0.14))
+            .child(icon(if field_key == "search" { &icons::SEARCH } else { &icons::GEAR }, 17.0).color(white(0.6)))
+            .child(label(shown, tv_metrics::KB_KEY_LABEL, 500.0, if raw.is_empty() { white(0.5) } else { Color::WHITE }).truncate().grow(1.0).shrink()));
+        let mut grid = col().gap(7.0);
+        for line in ["abcdefghijkl", "mnopqrstuvwx", "yz1234567890", ".,:/-_@?=&%+"] {
+            let mut r = row().w_full().gap(7.0).justify_center();
+            for ch in line.chars() {
+                let upper = shift && ch.is_ascii_lowercase();
+                let out = if upper { ch.to_ascii_uppercase() } else { ch };
+                let caption = out.to_string();
+                let b = key_button(kb_id(ch), &caption, key_w, tv_metrics::KB_KEY_LABEL, false).tv()
+                    .on_press(move |s: &mut State| s.tv_keyboard_char(out));
+                r = r.child(if ch == 'a' { b.tv_first() } else { b });
+            }
+            grid = grid.child(r);
+        }
+        let actions = row().w_full().gap(7.0).justify_center()
+            .child(key_button(kb_id('#'), "#", key_w, tv_metrics::KB_KEY_LABEL, false).tv()
+                .on_press(|s: &mut State| s.tv_keyboard_char('#')))
+            .child(key_button(kb_id('!'), "!", key_w, tv_metrics::KB_KEY_LABEL, false).tv()
+                .on_press(|s: &mut State| s.tv_keyboard_char('!')))
+            .child(key_button("kb-shift".to_string(), "Shift", key_w * 1.7, tv_metrics::KB_ACTION_LABEL, shift).tv()
+                .on_press(|s: &mut State| s.tv_keyboard_shift = !s.tv_keyboard_shift))
+            .child(key_button("kb-space".to_string(), "Space", key_w * 3.0, tv_metrics::KB_ACTION_LABEL, false).tv()
+                .on_press(|s: &mut State| s.tv_keyboard_char(' ')))
+            .child(key_button("kb-back".to_string(), "⌫", key_w * 1.6, 14.5, false).tv()
+                .help("Backspace")
+                .on_press(|s: &mut State| s.tv_keyboard_backspace()))
+            .child(key_button("kb-clear".to_string(), "Clear", key_w * 1.8, tv_metrics::KB_ACTION_LABEL, false).tv()
+                .on_press(|s: &mut State| s.tv_keyboard_clear()))
+            .child(key_button("kb-done".to_string(), "Done", key_w * 2.1, tv_metrics::KB_DONE_LABEL, true).tv()
+                .on_press(|s: &mut State| s.close_tv_keyboard()));
+        panel_col = panel_col.child(grid).child(actions);
+    }
+    let panel = glass(panel_col, 32.0, 0.72)
+        .role("dialog")
+        .label("TV keyboard")
+        .modal(true, |s: &mut State| s.close_tv_keyboard())
+        .directional_focus()
+        .on_background_press(|_: &mut State| {});
+    el().key("tv-keyboard-shade").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(black(0.5)).instant_entrances()
+        .child(col().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center().child(panel))
+}
+
+// ---- context menu --------------------------------------------------------------------------------------------------
+
+/// The long-press/Menu context menu for the focused card or episode (`s.tv_context`). A modal
+/// frosted panel over a dim scrim: the first action takes entry focus, the rest are reached with
+/// Up/Down, and Escape/Back dismisses through Rune (focus returns to the card that opened it).
+pub(super) fn tv_context_menu(s: &State, w: f32, _h: f32) -> El {
+    let Some(ctx) = &s.tv_context else { return el(); };
+    if ctx.actions.is_empty() { return el(); }
+    let panel_w = (w - 27.0).clamp(tv_metrics::CTX_PANEL_MIN_W, tv_metrics::CTX_PANEL_MAX_W);
+    let mut head = col().gap(4.0)
+        .child(label(ctx.title.clone(), tv_metrics::DIALOG_TITLE, 700.0, c(INK)).truncate());
+    if !ctx.subtitle.is_empty() {
+        head = head.child(label(ctx.subtitle.clone(), tv_metrics::DIALOG_SUB, 400.0, c(DIM)).truncate());
+    }
+    // Cap the panel at 85% of the window height and scroll past that (the centred parent is
+    // pinned full-window, so the fraction is of the window): with a short landscape window and
+    // many actions the list scrolls under focus reveal instead of clipping; on a normal window
+    // the cap never binds. The title scrolls with the list only in that capped case.
+    let mut panel_col = col().key("tv-context-menu").w(panel_w).padding(17.0).gap(7.0).radius(19.0)
+        .max_h_frac(0.85).min_h(0.0).shrink().scroll(ScrollSpec::default())
+        .child(head);
+    for (i, action) in ctx.actions.iter().enumerate() {
+        let (ic, caption) = match action {
+            crate::TvContextAction::OpenTitle(_) => (&icons::INFO, "Open details".to_string()),
+            crate::TvContextAction::ResumeWatching(_) => (&icons::PLAY, "Resume".to_string()),
+            crate::TvContextAction::ToggleWatchlist(card) => {
+                if s.watchlisted(&**card) {
+                    (&icons::STAR_FILLED, "Remove from Watchlist".to_string())
+                } else {
+                    (&icons::STAR, "Add to Watchlist".to_string())
+                }
+            }
+            crate::TvContextAction::RemoveWatching(_) => {
+                (&icons::CLOSE, "Remove from Continue watching".to_string())
+            }
+            crate::TvContextAction::OpenSources { card, episode } => (
+                &icons::LAYERS,
+                if episode.is_some() {
+                    "Episode sources".to_string()
+                } else if card.show {
+                    "Show sources".to_string()
+                } else {
+                    "Sources".to_string()
+                },
+            ),
+            crate::TvContextAction::TitleEpisodeSources { .. } => {
+                (&icons::LAYERS, "Choose sources".to_string())
+            }
+            crate::TvContextAction::QuickDownloadEpisode { .. }
+            | crate::TvContextAction::QuickDownloadTitleEpisode { .. } => {
+                (&icons::DOWNLOAD, "Quick download".to_string())
+            }
+        };
+        let act = action.clone();
+        let mut btn = row().key(format!("ctx-{i}")).w_full().h(tv_metrics::CTX_ROW_H).px(14.0).gap(12.0).radius(12.0).items_center()
+            .fill(white(0.1)).gradient(white(0.09), black(0.13)).hover_fill(white(0.2)).cursor(Cursor::Pointer)
+            .help(caption.clone())
+            .tv()
+            .on_press(move |s: &mut State, tx: &mut Tx| s.activate_tv_context(act.clone(), tx))
+            .child(icon(ic, 20.0).color(Color::WHITE))
+            .child(label(caption, tv_metrics::CTX_LABEL, 550.0, Color::WHITE).truncate().shrink());
+        if i == 0 {
+            btn = btn.autofocus();
+        }
+        panel_col = panel_col.child(btn);
+    }
+    panel_col = panel_col.child(label("Back closes", tv_metrics::CAPTION, 400.0, white(0.45)));
+    let panel = glass(panel_col, 32.0, 0.62)
+        .role("dialog")
+        .label("Options")
+        .modal(true, |s: &mut State| s.dismiss_tv_context())
+        .directional_focus()
+        .on_background_press(|_: &mut State| {});
+    el().key("tv-context-shade").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(black(0.5)).instant_entrances()
+        .on_press(|_: &mut State| {})
+        .child(col().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center().child(panel))
+}
+
+// ---- hold-to-open progress -------------------------------------------------------------------------------------------
+
+/// Visual progress while a hold is in flight: holding OK/Return on the focused card (TV keyboard)
+/// or holding a pointer/touch target (mouse/touch long-press) toward the ~0.55s hold that opens the
+/// context menu. `browse` mounts this at the root while `State.tv_hold_ring` carries the held
+/// element's key; the head rotation rides `State.tv_hold_progress` (a `Live` angle in
+/// radians, published by poll) bound via `live_rotation`, so progress ticks repaint only the
+/// ring with no page rebuild. The pill anchors just below that element
+/// (`Side::Bottom`/`Align::Center`, flipping above it near the window's bottom edge, kept inside the
+/// window by the anchored margin), so it reads as attached to the held card or control.
+///
+/// The pill is a dark frosted row: a track ring with the player's bright-head spinner ring turning
+/// over it (`progress` round turns, as progress goes 0 to 1), and the "Hold for options" label.
+/// It is `inert` — pointer, keyboard and tooltip pass through to the held target — so it never
+/// steals focus or the press that raised it and carries no focus ring. With no anchor key it falls
+/// back to the same pill centred near the bottom of the window. An anchored pill whose key is not
+/// mounted is suppressed by Rune for that frame.
+pub(super) fn hold_progress_overlay(anchor: &str, progress: &rune::Live<f32>) -> El {
+    let ring = el().size(tv_metrics::HOLD_RING, tv_metrics::HOLD_RING).shrink()
+        .child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).radius(tv_metrics::HOLD_RING / 2.0).border(2.5, white(0.18)))
+        .child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).radius(tv_metrics::HOLD_RING / 2.0)
+            .border_gradient(2.5, c(0xD9E9FF).alpha(0.95), white(0.05)).live_rotation(progress));
+    let pill = glass(row().h(tv_metrics::HOLD_PILL_H).px(10.0).gap(8.0).radius(19.0).items_center(), 24.0, 0.62)
+        .key("tv-hold-progress")
+        .help("Hold for options")
+        .role("status")
+        .label("Hold for options")
+        .inert()
+        .child(ring)
+        .child(label("Hold for options", tv_metrics::HOLD_LABEL, 600.0, white(0.8)).shrink());
+    if anchor.trim().is_empty() {
+        return row().pin(Some(0.0), None, Some(0.0), Some(31.0)).justify_center().child(pill);
+    }
+    pill.anchored(anchor, rune::Side::Bottom, rune::Align::Center, 9.0).anchored_margin(10.0)
+}

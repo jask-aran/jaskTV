@@ -1,8 +1,8 @@
 //! The player engine behind one interface, so each platform plays with whatever is fastest there. The screens and the
 //! app state only ever hold a `dyn Backend`; `open` picks the engine. On Windows that is FFmpeg playing the file itself
-//! (video.rs: D3D11VA, else NVDEC, else threaded software decoding). Another engine (libmpv in a Rune Android build)
-//! drops in by implementing `Backend` and being chosen in `open`; nothing in the screens changes. The browser has no
-//! engine here and plays the server's stream with rune::Player.
+//! (video.rs: D3D11VA, else NVDEC, else threaded software decoding); on Android it is Media3 ExoPlayer
+//! (exo.rs), the sole Android decoder. Nothing in the screens changes. The browser has no engine here
+//! and plays the server's stream with rune::Player.
 //!
 //! An engine shows its pictures through the Rune `NativeSurface` it returns from `surface` (shared textures, hardware
 //! buffers or CPU planes, whatever the platform's surface takes), and reports everything the player screen reads.
@@ -29,7 +29,89 @@ pub struct Reading {
     pub disk_ahead: f64,
     /// Compressed audio and video packet bytes currently queued in RAM.
     pub ram_bytes: Option<i64>,
+    /// The most of them there will be.
+    pub ram_limit: i64,
+    /// Seconds of the film in memory past `read_to` (film.rs).
+    pub ahead: f64,
+    pub place: Place,
 }
+
+/// Where the file being played is.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub enum Place {
+    #[default]
+    Internet,
+    /// On this device: always there, all of it.
+    Here,
+    /// The user's own server, on the home network, or reached over the internet from elsewhere.
+    Home,
+    Away,
+}
+
+impl Place {
+    pub fn own(self) -> bool { self != Place::Internet }
+    pub fn label(self) -> &'static str {
+        match self {
+            Place::Internet => "Internet",
+            Place::Here => "On this device",
+            Place::Home => "Your media server · home network",
+            Place::Away => "Your media server · over the internet",
+        }
+    }
+}
+
+/// The media key of a server address ("…/api/direct?k=movie%7C…"), as it is written there.
+pub fn media_key(url: &str) -> Option<&str> { url.split_once("k=").map(|(_, key)| key.split('&').next().unwrap_or("")) }
+
+/// The address to play: where core's `/api/direct` leads, kept as it is when that says to play from it, and where the
+/// file is. The real address matters: its ending says whether it is a playlist of pieces. Asking takes no connection
+/// to the provider for longer than core needs to follow its redirect.
+pub fn resolve(url: &str) -> (String, Place) {
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    let agent = AGENT.get_or_init(|| ureq::Agent::config_builder().max_redirects(0).http_status_as_error(false)
+        .timeout_global(Some(Duration::from_secs(if cfg!(target_os = "android") { 5 } else { 10 }))).build().into());
+    // Anything else is the file already, and asking for it would take the provider's one connection.
+    if !url.contains("/api/direct?") { return (url.to_string(), Place::Internet); }
+    let Ok(r) = agent.get(&format!("{url}&resolve=1")).call() else { return (url.to_string(), Place::Internet) };
+    let header = |name: &str| r.headers().get(name).and_then(|v| v.to_str().ok()).map(str::trim);
+    if r.status().is_redirection() {
+        let to = normalize_redirect(url, header("location"));
+        let here = to.strip_prefix(crate::net::base().as_str()).is_some_and(|rest| rest.starts_with("/media/"));
+        return (to, if here { Place::Here } else { Place::Internet });
+    }
+    (url.to_string(), match header("x-place") { Some("home") => Place::Home, Some("away") => Place::Away, _ => Place::Internet })
+}
+
+/// `Location` acceptance for `resolve`: absolute http/https/rtsp kept (what the engines speak), root-relative resolved
+/// against the server base, anything else (empty, other schemes) rejected in favour of the original address.
+fn normalize_redirect(original: &str, location: Option<&str>) -> String {
+    let Some(loc) = location.filter(|l| !l.is_empty()) else { return original.to_string() };
+    if loc.starts_with("http://") || loc.starts_with("https://") || loc.starts_with("rtsp://") {
+        loc.to_string()
+    } else if loc.starts_with('/') {
+        format!("{}{loc}", crate::net::base())
+    } else {
+        original.to_string()
+    }
+}
+
+/// Of the memory the user gives a film, what the player's own queues of read packets take: the rest is film.rs's.
+pub const QUEUES: u64 = 48 << 20;
+
+/// The film to read `url` through, when it is one: not live, not a playlist of pieces, not a file on this device.
+/// `prefs` says how much memory it gets.
+pub fn film(url: &str, resolved: &str, place: Place, memory_mb: u32, delay: Duration) -> Option<crate::film::Film> {
+    let key = media_key(url).filter(|k| !k.starts_with("live%7C"))?;
+    let path = resolved.split(['?', '#']).next().unwrap_or("").to_ascii_lowercase();
+    if place == Place::Here || !resolved.starts_with("http") || path.ends_with(".m3u8") || path.ends_with(".mpd") { return None; }
+    let film = crate::film::Film::open(key, resolved, (u64::from(memory_mb) << 20).saturating_sub(QUEUES), delay);
+    // Your own server is there whenever it is asked, so a minute of it is plenty.
+    if place.own() { film.set_ahead(60.0); }
+    Some(film)
+}
+
+/// Whether `url` can begin from what was kept of it, so where it is needn't be found out first.
+pub fn kept(url: &str) -> bool { media_key(url).is_some_and(|k| !k.starts_with("own%3A") && crate::film::kept(k)) }
 
 /// A track in the file, for the track pickers. `kind` is 0 video, 1 audio, 2 subtitles; `index` is what
 /// `select_audio` and `select_subtitle` take.
@@ -49,6 +131,26 @@ pub trait Backend {
     /// Where the engine puts its pictures; the player screen shows it.
     fn surface(&self) -> &NativeSurface;
 
+    /// Width over height to show the picture at when that isn't the shape of its own size: a file whose pixels aren't
+    /// square, as on DVDs. `None` for the rest, and for an engine that shapes its picture itself (ExoPlayer).
+    fn shown_aspect(&self) -> Option<f32> { None }
+
+    /// True when the engine presents its picture outside Rune's GPU (Android ExoPlayer: a
+    /// `SurfaceView` under a translucent RuneView). The player screen then paints no
+    /// `native_surface` quad and keeps its root transparent, so the hardware surface shows
+    /// through and Rune draws only the controls over it. Default false (FFmpeg draws into
+    /// `surface()`).
+    fn overlay(&self) -> bool { false }
+
+    /// True when the engine failed the stream with an unrecoverable unsupported-class error
+    /// (Android ExoPlayer: container/manifest/decoder). Poll shows the error directly rather
+    /// than retrying or trying another engine.
+    fn engine_unsupported(&self) -> bool { false }
+
+    /// The Settings fill preference: true crops to fill, false letterboxes. Default no-op for
+    /// engines without a fill mode; exo maps it to its layout resize mode (ZOOM/FIT).
+    fn set_fill(&self, _fill: bool) {}
+
     /// Why it can't play, once it can't.
     fn failed(&self) -> Option<String>;
     /// Until the first picture after opening.
@@ -56,6 +158,8 @@ pub trait Backend {
     /// Still opening (no first picture) long after the open started: the open thread is stalled
     /// rather than failed, so `failed()` alone would spin forever. Default: never.
     fn open_timed_out(&self) -> bool { false }
+    /// Stopped mid-film for more to arrive, for long enough to say so.
+    fn stalled(&self) -> bool { false }
     fn ended(&self) -> bool;
     fn playing(&self) -> bool;
     /// Seconds into the file, as shown (the picture on screen, not the read-ahead).
@@ -77,7 +181,12 @@ pub trait Backend {
     fn set_playing(&self, play: bool);
     fn seek(&self, to: f64);
     fn set_speed(&self, speed: f64);
-    /// 0 to 1, 0 for muted.
+    /// The ceiling `set_volume` meaningfully accepts: 2.0 where the engine applies
+    /// software gain above unity (Windows FFmpeg), 1.0 where it cannot (Android ExoPlayer
+    /// clamps at 1.0). The player clamps persisted volume and the slider to
+    /// this, so neither promises boost the engine will not deliver. Default 2.0.
+    fn volume_max(&self) -> f32 { 2.0 }
+    /// 0 to `volume_max`, 0 for muted.
     fn set_volume(&self, volume: f32);
 
     fn tracks(&self) -> Arc<[Track]>;
@@ -104,5 +213,33 @@ pub fn open(url: String, start: f64, waker: Option<Waker>, prefs: crate::prefs::
     #[cfg(windows)]
     return Box::new(crate::video::Video::open_after(url, start, waker, prefs, delay));
     #[cfg(target_os = "android")]
-    return Box::new(crate::mpv::Mpv::open_after(url, start, waker, prefs, delay));
+    {
+        // Media3 ExoPlayer is the sole Android decoder. The Kotlin host is always packaged;
+        // host-build failures are reported through the Exo snapshot and fail the item there.
+        return Box::new(crate::exo::Exo::open_after(url, start, waker, prefs, delay));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redirect_location_normalization() {
+        let orig = "http://127.0.0.1:7000/api/direct?k=live%7C1";
+        // Absolute provider URLs keep their extension (the whole point for HLS/DASH).
+        assert_eq!(normalize_redirect(orig, Some("https://cdn.example/x.m3u8")),
+            "https://cdn.example/x.m3u8");
+        assert_eq!(normalize_redirect(orig, Some("http://cdn.example/x.mpd")),
+            "http://cdn.example/x.mpd");
+        assert_eq!(normalize_redirect(orig, Some("rtsp://cam/live")), "rtsp://cam/live");
+        // Root-relative goes against the server base (own: files).
+        let rel = normalize_redirect(orig, Some("/media/7/file.mkv"));
+        assert!(rel.ends_with("/media/7/file.mkv") && rel != orig);
+        // Missing/empty/other-scheme Locations keep the original URL.
+        assert_eq!(normalize_redirect(orig, None), orig);
+        assert_eq!(normalize_redirect(orig, Some("")), orig);
+        assert_eq!(normalize_redirect(orig, Some("ftp://x/y")), orig);
+        assert_eq!(normalize_redirect(orig, Some("relative/path")), orig);
+    }
 }

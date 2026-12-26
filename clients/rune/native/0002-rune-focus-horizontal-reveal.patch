@@ -1,0 +1,987 @@
+rune-focus-horizontal-reveal
+
+---
+ .../rune-runtime/src/runtime/scroll/reveal.rs |  54 +-
+ .../src/runtime/scroll/x/overflow.rs          |  86 ++-
+ .../rune/src/runtime/scroll/requests_tests.rs | 680 +++++++++++++++++-
+ 3 files changed, 786 insertions(+), 34 deletions(-)
+
+diff --git a/crates/rune-runtime/src/runtime/scroll/reveal.rs b/crates/rune-runtime/src/runtime/scroll/reveal.rs
+index ad8fc61475..75d52b5a52 100644
+--- a/crates/rune-runtime/src/runtime/scroll/reveal.rs
++++ b/crates/rune-runtime/src/runtime/scroll/reveal.rs
+@@ -119,7 +119,7 @@ fn row_index(list: &VirtualList, candidate: &str) -> Option<usize> {
+ /// settles ~0.5 s after release; the retarget spring keeps the lag under a row and settles in
+ /// ~0.27 s, while a single tap keeps the unhurried fresh glide. Callers only glide when reduced
+ /// motion allows, so this never runs under reduced motion.
+-fn reveal_glide_spring(retargeting: bool) -> Spring {
++pub(super) fn reveal_glide_spring(retargeting: bool) -> Spring {
+     let glide = crate::tok::motion::GLIDE;
+     if retargeting { glide.with_duration(0.16) } else { glide }
+ }
+@@ -232,8 +232,24 @@ impl RuntimeCore {
+                     // presented offset), but it halted the glide that was still carrying the
+                     // viewport there. Relaunch that glide toward its previous aim from the
+                     // current offset and speed, so a repeat that needs no scrolling does not
+-                    // freeze the viewport mid-glide for the next repeat to restart from rest.
+-                    if let Some(st) = self.scroll.scrolls.get_mut(&id)
++                    // freeze the viewport mid-glide for the next repeat to restart from rest --
++                    // but only when the newly focused target will still be visible at that aim:
++                    // a reverse-direction move can be visible here yet scroll off-screen by
++                    // the aim. Estimated geometry cannot prove visibility, so those keep the
++                    // freeze (the placement already halted at the presented offset, where the
++                    // target is visible) instead of relaunching.
++                    let aim_y = prev_aim.offset().unwrap_or_else(|| {
++                        self.scroll.scrolls.get(&id).map_or(f64::NAN, |st| st.max)
++                    });
++                    let visible_at_aim = aim_y.is_finite()
++                        && self.resolve_reveal_geometry(r).is_some_and(|g| {
++                            !g.estimated && {
++                                let y = aim_y.clamp(0.0, g.max);
++                                (scroll_edge::reveal(y, g.top, g.height, g.vis_viewport, g.margin) - y).abs() <= 0.5
++                            }
++                        });
++                    if visible_at_aim
++                        && let Some(st) = self.scroll.scrolls.get_mut(&id)
+                         && st.mode.glide().is_none()
+                     {
+                         let end = scroll_offset::clamp_axis_offset(prev_aim.offset().map_or(st.max, |y| y), st.max);
+@@ -277,7 +293,7 @@ impl RuntimeCore {
+             }
+         }
+         if !r.vertical_only {
+-            self.reveal_row_x(app, scope, key, highlight, instant || glide, exact_virtual);
++            self.reveal_row_x(app, scope, key, highlight, instant || glide, exact_virtual, glide);
+         }
+     }
+ 
+@@ -356,7 +372,14 @@ impl RuntimeCore {
+         if self.scroll.requests.glide_reveal_viewport().is_some_and(|active| active != g.id) {
+             return false;
+         }
+-        let Some((start, v0, pinned)) = self.scroll.scrolls.get(&g.id).map(|st| (st.offset, st.glide(), st.pinned())) else {
++        let Some((start, v0, pinned, prev_aim_y)) = self.scroll.scrolls.get(&g.id).map(|st| {
++            (
++                st.offset,
++                st.glide(),
++                st.pinned(),
++                active_glide_aim(st.mode).map_or(st.max, |aim| aim.offset().unwrap_or(st.max)),
++            )
++        }) else {
+             return false;
+         };
+         let reach = scroll_bottom::GLIDE_REACH * g.viewport;
+@@ -364,6 +387,14 @@ impl RuntimeCore {
+         if !start.is_finite() || !est_end.is_finite() || (est_end - start).abs() <= reach || (est_end - start).abs() <= 0.5 {
+             return false;
+         }
++        // Keeping the presented offset (rather than re-clamping to the reach boundary) is only
++        // a repeat continuation: the in-flight glide must already head the same way and this
++        // target must land within a viewport beyond its aim. A distant or opposite target
++        // keeps the reach clamp, so an unrelated long jump never crawls the whole list.
++        let retain_presented = v0.is_some()
++            && prev_aim_y.is_finite()
++            && (est_end - start).signum() == (prev_aim_y - start).signum()
++            && (est_end - start).abs() <= (prev_aim_y - start).abs() + g.viewport;
+         let detach = g.stick && released.contains(&g.id);
+         let detached = released.contains(&g.id);
+         let laid_max = super::snap::clamp_max(g.laid_end - g.viewport);
+@@ -399,16 +430,17 @@ impl RuntimeCore {
+             st.snap.clear_axis(false);
+             let before = st.offset;
+             st.drop_slack_away_from_end(estimated_end.min(launch));
+-            // Retargeting a glide already under way keeps the presented offset: re-clamping to
+-            // the new reach boundary would teleport it by up to a row on every repeat.
+-            st.offset = if v0.is_some() { start } else { launch };
++            // A repeat continuation keeps the presented offset (re-clamping to the new reach
++            // boundary would teleport it by up to a row on every repeat); anything else takes
++            // the reach-clamped launch above.
++            st.offset = if retain_presented { start } else { launch };
+             let aim = if detached { GlideTo::OffsetDetached(estimated_end) } else { GlideTo::Offset(estimated_end) };
+-            let spring = reveal_glide_spring(v0.is_some());
++            let spring = reveal_glide_spring(retain_presented);
+             st.mode = st.mode.to_glide(
+                 scroll_offset::retarget_v(spring, st.offset, v0.unwrap_or(0.0), estimated_end),
+                 aim,
+             );
+-            st.spring = v0.is_some().then_some(spring);
++            st.spring = retain_presented.then_some(spring);
+             st.moved();
+             if (st.offset - before).abs() > 1e-6 { st.note_source(crate::ScrollSource::Programmatic); }
+         }
+@@ -527,7 +559,7 @@ impl RuntimeCore {
+             }
+             if self.scroll.requests.glide_reveal_is_idle() {
+                 if !g.estimated && !reveal.vertical_only {
+-                    self.reveal_row_x(app, reveal.scope.as_deref(), &reveal.key, reveal.highlight.as_deref(), true, None);
++                    self.reveal_row_x(app, reveal.scope.as_deref(), &reveal.key, reveal.highlight.as_deref(), true, None, false);
+                 }
+                 if g.stick && !self.viewport_growing(g.s_idx) {
+                     let mut pinned_now = false;
+diff --git a/crates/rune-runtime/src/runtime/scroll/x/overflow.rs b/crates/rune-runtime/src/runtime/scroll/x/overflow.rs
+index db714261be..f9decee41e 100644
+--- a/crates/rune-runtime/src/runtime/scroll/x/overflow.rs
++++ b/crates/rune-runtime/src/runtime/scroll/x/overflow.rs
+@@ -227,7 +227,13 @@ impl RuntimeCore {
+         highlight: Option<&str>,
+         instant: bool,
+         exact_virtual: Option<(&str, &str)>,
++        glide: bool,
+     ) {
++        // The presented offset and motion this reveal found on pass 0, and the destination the
++        // passes below sync-place: after the loop the glide relaunches from the former toward
++        // the latter (see the end of this fn), so the sync placement only mounts the window.
++        let mut presented_at_start: Option<(f64, Option<f32>, f64, bool)> = None;
++        let mut destination: Option<(f64, f64, NodeId, f64, f64, f64, bool)> = None;
+         for pass in 0..4 {
+             let mut estimated = false;
+             let geometry = exact_virtual
+@@ -304,6 +310,16 @@ impl RuntimeCore {
+                     return;
+                 };
+                 st.x.max = max;
++                if pass == 0 {
++                    // A glide already running keeps its speed on retarget; a wheel ease,
++                    // momentum coast or anything else keeps today's instant placement instead
++                    // of being taken over by a reveal glide.
++                    presented_at_start = Some(match st.x.motion {
++                        XMotion::Glide { v, aim, .. } => (st.x.offset, Some(v), aim, true),
++                        XMotion::Rest => (st.x.offset, None, st.x.offset, true),
++                        _ => (st.x.offset, None, f64::NAN, false),
++                    });
++                }
+                 st.x.offset
+             };
+             let raw_offset =
+@@ -321,8 +337,9 @@ impl RuntimeCore {
+             } else {
+                 cur
+             };
++            destination = Some((offset, viewport, id, left, width, margin, estimated));
+             if (offset - cur).abs() < 1e-6 && pass > 0 {
+-                return;
++                break;
+             }
+             if offset.is_finite() && (!cur.is_finite() || (offset - cur).abs() > 1e-6) {
+                 self.interrupt_scroll_coast(Some((id, true)));
+@@ -341,7 +358,7 @@ impl RuntimeCore {
+                 self.virtual_viewport_uncovered()
+             };
+             if !window {
+-                return;
++                break;
+             }
+             self.commit_virtual_scroll(
+                 app,
+@@ -355,5 +372,70 @@ impl RuntimeCore {
+                 },
+             );
+         }
++        if glide
++            && let Some((presented, prev_v, prev_aim_y, prev_ok)) = presented_at_start
++            && let Some((end, viewport, id, left, width, margin, estimated)) = destination
++            && prev_ok
++            && end.is_finite()
++        {
++            if (end - presented).abs() <= 0.5 {
++                // No-move reveal: sync placement never touched an in-flight glide, so it would
++                // simply continue -- but only keep it when the target stays visible at its aim.
++                // A reverse-direction target visible here can scroll off-screen by the aim, and
++                // estimated geometry cannot prove either way, so those freeze at the presented
++                // offset instead.
++                if prev_v.is_some() && prev_aim_y.is_finite() {
++                    let max_now = self.scroll.scrolls.get(&id).map_or(f64::NAN, |st| st.x.max);
++                    let aim_y = prev_aim_y.clamp(0.0, max_now);
++                    let visible_at_aim = aim_y.is_finite()
++                        && !estimated
++                        && (scroll_edge::reveal(aim_y, left, width, viewport, margin) - aim_y).abs() <= 0.5;
++                    if !visible_at_aim
++                        && let Some(st) = self.scroll.scrolls.get_mut(&id)
++                        && matches!(st.x.motion, XMotion::Glide { aim, .. } if (aim - prev_aim_y).abs() <= 0.5)
++                    {
++                        st.x.motion = XMotion::Rest;
++                    }
++                }
++            } else if !self.pointer.touch_scroll().is_some_and(|t| t.id() == id && t.horizontal())
++                && let Some(st) = self.scroll.scrolls.get_mut(&id)
++                && st.x.offset == end
++            {
++                // Keeping the presented offset is only a repeat continuation: the in-flight
++                // glide must already head the same way and this target must land within a
++                // viewport beyond its aim. Anything else takes the reach-clamped launch, so a
++                // distant or opposite target never bypasses the reach bound. A single-screen
++                // move runs on the quicker repeat spring: at repeat cadence the focused card
++                // would otherwise stay off-edge past its margin for ~180ms. The spring field
++                // is always assigned here (None = the shared GLIDE), so no stale fast spring
++                // from an earlier retarget can leak into a later fresh glide.
++                let retain_presented = prev_v.is_some()
++                    && prev_aim_y.is_finite()
++                    && (end - presented).signum() == (prev_aim_y - presented).signum()
++                    && (end - presented).abs() <= (prev_aim_y - presented).abs() + viewport;
++                let retargeting = retain_presented || (end - presented).abs() <= viewport;
++                let spring = super::super::reveal::reveal_glide_spring(retargeting);
++                let reach = scroll_bottom::GLIDE_REACH * viewport;
++                let launch = if retain_presented {
++                    scroll_offset::clamp_axis_offset(presented, st.x.max)
++                } else if reach.is_finite() && reach > 0.0 {
++                    scroll_offset::clamp_axis_offset(presented.clamp(end - reach, end + reach), st.x.max)
++                } else {
++                    scroll_offset::clamp_axis_offset(presented, st.x.max)
++                };
++                if launch.is_finite() {
++                    st.x.offset = launch;
++                    st.x.motion = XMotion::Glide {
++                        v: scroll_offset::retarget_v(spring, launch, prev_v.unwrap_or(0.0), end),
++                        aim: end,
++                        direct: false,
++                        snap: false,
++                    };
++                    st.spring = retargeting.then_some(spring);
++                    st.moved();
++                    if (launch - end).abs() > 1e-6 { st.note_source(crate::ScrollSource::Programmatic); }
++                }
++            }
++        }
+     }
+ }
+diff --git a/crates/rune/src/runtime/scroll/requests_tests.rs b/crates/rune/src/runtime/scroll/requests_tests.rs
+index 3c437c3582..7f5e66cfb4 100644
+--- a/crates/rune/src/runtime/scroll/requests_tests.rs
++++ b/crates/rune/src/runtime/scroll/requests_tests.rs
+@@ -862,7 +862,7 @@ fn cancel_viewport_already_visible_reveal_and_caret_follow_preserve_sibling_hold
+ mod anchor_scope_tests;
+ 
+ #[test]
+-fn repeat_retarget_during_long_glide_keeps_offset_continuous_and_lands_exact() {
++fn distant_retarget_during_long_glide_keeps_reach_clamp_and_lands_exact() {
+     use std::borrow::Cow;
+     use crate::el::{col, el, text};
+     use crate::{Cx, El, Env, GrowthSpec, Runtime, ScrollSpec};
+@@ -895,6 +895,13 @@ fn repeat_retarget_during_long_glide_keeps_offset_continuous_and_lands_exact() {
+         let i = rt.tree.find_slot(|n| n.named("vp")).expect("vp");
+         rt.scroll.scrolls[&rt.tree.node(i).id].spring.map(|s| s.duration)
+     };
++    let glide_aim = |rt: &Runtime<()>| -> Option<f64> {
++        let i = rt.tree.nodes.iter().position(|n| n.named("vp")).expect("vp");
++        match rt.scroll.scrolls[&rt.tree.nodes[i].id].mode {
++            crate::runtime::scroll::mode::ScrollMode::Glide { to, .. } => to.offset(),
++            _ => None,
++        }
++    };
+ 
+     let mut rt = Runtime::new((), list_view, (300.0, 200.0), Env::new(true, 1.0));
+     rt.frame(0.0);
+@@ -904,8 +911,10 @@ fn repeat_retarget_during_long_glide_keeps_offset_continuous_and_lands_exact() {
+         }
+     }
+ 
+-    // Long-jump animated reveal to unmounted r90, then a repeat-style retarget to r100 a few
+-    // frames later, while the glide is still approaching.
++    // Long-jump animated reveal to unmounted r90, then a retarget to r100 a few frames later
++    // while the glide is still approaching. r100 is ~10 rows beyond r90, farther than a
++    // viewport past the in-flight aim, so this is not a repeat continuation: the safety guard
++    // must treat it as a fresh long jump.
+     rt.update_if(|_, tx| {
+         tx.scroll_center_in("vp", "r90");
+         false
+@@ -938,17 +947,24 @@ fn repeat_retarget_during_long_glide_keeps_offset_continuous_and_lands_exact() {
+     );
+     let retargeted = scroll_offset(&rt);
+     assert!(
+-        retargeted >= mid - 1.0,
+-        "retarget must not jump backward ({mid} -> {retargeted})"
++        retargeted > mid + 200.0,
++        "distant retarget must re-clamp to the new reach boundary ({mid} -> {retargeted})"
+     );
++    let aim = glide_aim(&rt).expect("retargeted glide must carry an offset aim");
++    let reach = crate::runtime::scroll::bottom::GLIDE_REACH * 200.0;
+     assert!(
+-        retargeted < mid + 200.0,
+-        "retarget must not teleport to the new reach boundary ({mid} -> {retargeted})"
++        retargeted >= aim - reach - 1.0 && retargeted < aim - reach + 150.0,
++        "distant retarget must launch from its reach boundary {:.1} and advance toward {:.1}, got {:.1} (was {:.1})",
++        aim - reach,
++        aim,
++        retargeted,
++        mid
+     );
+     let spring = spring_duration(&rt).unwrap_or(0.0);
++    let fresh = crate::tok::motion::GLIDE.duration;
+     assert!(
+-        (spring - 0.16).abs() < 1e-6,
+-        "retargeting an in-flight glide must run on the quicker repeat spring, got duration {spring}"
++        (spring - fresh).abs() < 1e-6,
++        "distant retarget must run on the fresh glide spring ({fresh}), got duration {spring}"
+     );
+ 
+     for _ in 0..360 {
+@@ -975,7 +991,7 @@ fn repeat_retarget_during_long_glide_keeps_offset_continuous_and_lands_exact() {
+ }
+ 
+ #[test]
+-fn animated_reveal_to_visible_row_preserves_in_flight_glide() {
++fn animated_reveal_to_reverse_visible_row_freezes_in_flight_glide() {
+     use std::borrow::Cow;
+     use super::super::reveal::ScrollReveal;
+     use crate::el::{col, el, text};
+@@ -1038,27 +1054,649 @@ fn animated_reveal_to_visible_row_preserves_in_flight_glide() {
+     for _ in 0..3 {
+         rt.frame(DT);
+     }
++    let settled = scroll_offset(&rt);
++    assert!(
++        (settled - after).abs() <= 1.0,
++        "reverse no-move reveal must freeze the in-flight glide at the presented offset ({carrying} -> {after} -> {settled})"
++    );
++    let vp = rt.tree.nodes.iter().position(|n| n.named("vp")).expect("vp");
++    let vp_id = rt.tree.nodes[vp].id;
++    assert!(
++        matches!(rt.scroll.scrolls[&vp_id].mode, crate::runtime::scroll::mode::ScrollMode::Rest(_)),
++        "frozen glide must rest at the presented offset, got {:?}",
++        rt.scroll.scrolls[&vp_id].mode
++    );
++    let r1 = rt
++        .elements()
++        .into_iter()
++        .find(|e| e.key.as_deref() == Some("r1") && !e.exiting)
++        .expect("r1 must remain mounted after the frozen reveal");
++    assert!(
++        r1.visible[2] > 0.0 && r1.visible[3] > 0.0,
++        "frozen viewport must keep r1 visible: {r1:?}"
++    );
++}
++
++#[test]
++fn animated_horizontal_reveal_glides_retargets_and_lands_exact() {
++    use super::super::reveal::ScrollReveal;
++    use crate::el::{col, el, row};
++    use crate::runtime::XMotion;
++    use crate::{Cx, El, Env, Runtime};
++
++    const DT: f64 = 1.0 / 60.0;
++
++    fn strip_view(_: &(), _: &mut Cx<()>) -> El {
++        let mut strip = row().key("vp").size(300.0, 120.0).scroll_x();
++        for i in 0..6 {
++            strip = strip.child(el().key(format!("h{i}")).size(150.0, 100.0));
++        }
++        col().size(300.0, 120.0).child(strip)
++    }
++
++    let off_x = |rt: &Runtime<()>| -> f64 {
++        let i = rt.tree.nodes.iter().position(|n| n.named("vp")).expect("vp");
++        rt.scroll.scrolls[&rt.tree.nodes[i].id].x.offset
++    };
++    let motion = |rt: &Runtime<()>| {
++        let i = rt.tree.nodes.iter().position(|n| n.named("vp")).expect("vp");
++        rt.scroll.scrolls[&rt.tree.nodes[i].id].x.motion
++    };
++    let spring_duration = |rt: &Runtime<()>| -> Option<f32> {
++        let i = rt.tree.nodes.iter().position(|n| n.named("vp")).expect("vp");
++        rt.scroll.scrolls[&rt.tree.nodes[i].id].spring.map(|s| s.duration)
++    };
++    let reveal_x = |tx: &mut crate::Tx, key: &str| {
++        tx.cold_mut()
++            .scroll_to
++            .push(ScrollReveal::into_view_animated(None, key.into()));
++    };
++
++    let mut rt = Runtime::new((), strip_view, (300.0, 120.0), Env::new(true, 1.0));
++    rt.frame(0.0);
++    for _ in 0..8 {
++        if !rt.frame(DT) {
++            break;
++        }
++    }
++    assert_eq!(off_x(&rt), 0.0);
++
++    // Animated reveal of h3 (instant destination 300): frame 0 must glide, not jump.
++    rt.update_if(|_, tx| {
++        reveal_x(tx, "h3");
++        false
++    });
++    rt.frame(DT);
++    let first = off_x(&rt);
++    assert!(
++        first < 150.0,
++        "animated horizontal reveal must glide from the presented offset, got {first} (instant would be 300)"
++    );
++    assert!(
++        matches!(motion(&rt), XMotion::Glide { aim, snap: false, .. } if (aim - 300.0).abs() < 1e-6),
++        "horizontal reveal must run as a non-snap glide to 300, got {:?}",
++        motion(&rt)
++    );
++
++    // A repeat-style retarget to h4 while the glide is in flight: offset and speed carry on,
++    // no teleport to the new destination, and the quicker repeat spring engages.
++    for _ in 0..3 {
++        rt.frame(DT);
++    }
++    let mid = off_x(&rt);
++    rt.update_if(|_, tx| {
++        reveal_x(tx, "h4");
++        false
++    });
++    rt.frame(DT);
++    let retargeted = off_x(&rt);
++    assert!(
++        retargeted >= mid - 1.0 && retargeted < mid + 200.0,
++        "horizontal retarget must be continuous ({mid} -> {retargeted})"
++    );
++    let spring = spring_duration(&rt).unwrap_or(0.0);
++    assert!(
++        (spring - 0.16).abs() < 1e-6,
++        "retargeting an in-flight horizontal glide must use the repeat spring, got {spring}"
++    );
++    assert!(
++        matches!(motion(&rt), XMotion::Glide { aim, .. } if (aim - 450.0).abs() < 1e-6),
++        "retargeted glide must head for 450, got {:?}",
++        motion(&rt)
++    );
++
++    for _ in 0..360 {
++        if !rt.frame(DT) {
++            break;
++        }
++    }
++    let landed = off_x(&rt);
++    assert!(
++        (landed - 450.0).abs() < 1e-3,
++        "horizontal glide must land exactly on the instant-reveal offset 450, got {landed}"
++    );
++}
++
++#[test]
++fn instant_and_reduced_motion_horizontal_reveal_and_wheel_interrupt() {
++    use super::super::reveal::ScrollReveal;
++    use crate::el::{col, el, row};
++    use crate::runtime::XMotion;
++    use crate::{Cx, El, Env, Runtime};
++
++    const DT: f64 = 1.0 / 60.0;
++
++    fn strip_view(_: &(), _: &mut Cx<()>) -> El {
++        let mut strip = row().key("vp").size(300.0, 120.0).scroll_x();
++        for i in 0..6 {
++            strip = strip.child(el().key(format!("h{i}")).size(150.0, 100.0));
++        }
++        col().size(300.0, 120.0).child(strip)
++    }
++
++    let off_x = |rt: &Runtime<()>| -> f64 {
++        let i = rt.tree.nodes.iter().position(|n| n.named("vp")).expect("vp");
++        rt.scroll.scrolls[&rt.tree.nodes[i].id].x.offset
++    };
++    let motion = |rt: &Runtime<()>| {
++        let i = rt.tree.nodes.iter().position(|n| n.named("vp")).expect("vp");
++        rt.scroll.scrolls[&rt.tree.nodes[i].id].x.motion
++    };
++
++    let mut rt = Runtime::new((), strip_view, (300.0, 120.0), Env::new(true, 1.0));
++    rt.frame(0.0);
++    for _ in 0..8 {
++        if !rt.frame(DT) {
++            break;
++        }
++    }
++
++    // Non-animated reveal stays an exact one-frame jump (today's behaviour).
++    rt.update_if(|_, tx| {
++        tx.scroll_into_view("h4");
++        false
++    });
++    rt.frame(DT);
++    assert!(
++        (off_x(&rt) - 450.0).abs() < 1e-3,
++        "instant horizontal reveal must land on 450 in one frame, got {}",
++        off_x(&rt)
++    );
++    assert!(
++        matches!(motion(&rt), XMotion::Rest),
++        "instant horizontal reveal must not leave a glide running, got {:?}",
++        motion(&rt)
++    );
++
++    // Reduced motion: an animated reveal lands instantly, no glide launched.
++    rt.set_system_reduced_motion(true);
++    rt.update_if(|_, tx| {
++        tx.cold_mut()
++            .scroll_to
++            .push(ScrollReveal::into_view_animated(None, "h0".into()));
++        false
++    });
++    rt.frame(DT);
++    assert!(
++        off_x(&rt).abs() < 1e-3,
++        "reduced-motion horizontal reveal must land instantly at 0, got {}",
++        off_x(&rt)
++    );
++    assert!(
++        matches!(motion(&rt), XMotion::Rest),
++        "reduced-motion horizontal reveal must not glide, got {:?}",
++        motion(&rt)
++    );
++    rt.set_system_reduced_motion(false);
++
++    // Wheel input during an animated horizontal glide wins: it must not snap back to the aim.
++    rt.update_if(|_, tx| {
++        tx.cold_mut()
++            .scroll_to
++            .push(ScrollReveal::into_view_animated(None, "h5".into()));
++        false
++    });
++    rt.frame(DT);
++    for _ in 0..2 {
++        rt.frame(DT);
++    }
++    let mid = off_x(&rt);
++    assert!(
++        matches!(motion(&rt), XMotion::Glide { .. }),
++        "expected an in-flight horizontal glide before wheel, got {:?}",
++        motion(&rt)
++    );
++    rt.wheel_xy(150.0, 60.0, -240.0, 0.0);
++    rt.frame(DT);
++    for _ in 0..360 {
++        if !rt.frame(DT) {
++            break;
++        }
++    }
++    let after_wheel = off_x(&rt);
++    assert!(
++        after_wheel > mid && (after_wheel - 600.0).abs() > 50.0,
++        "wheel must take over from the reveal glide ({mid} -> {after_wheel}), not settle on its aim 600"
++    );
++}
++
++#[test]
++fn animated_horizontal_reveal_virtual_cols_and_rtl_land_exact() {
++    use std::borrow::Cow;
++    use super::super::reveal::ScrollReveal;
++    use crate::el::{col, el, row, text};
++    use crate::{Cx, Direction, El, Env, Runtime};
++
++    const DT: f64 = 1.0 / 60.0;
++
++    // Virtual columns: a far animated reveal mounts through the sync passes, glides from the
++    // reach-clamped launch, and lands with the destination column mounted and visible.
++    fn vcol_view(_: &(), _: &mut Cx<()>) -> El {
++        row().key("strip").size(800.0, 120.0).scroll_x().child(
++            row()
++                .key("cols")
++                .h_full()
++                .gap(8.0)
++                .virtual_overscan(1.0, 0.5)
++                .virtual_cols(
++                    200,
++                    100.0,
++                    |_: &(), i| Cow::Owned(format!("c{i}")),
++                    |_: &(), i| el().size(100.0, 80.0).child(text(format!("Col {i}"))),
++                ),
++        )
++    }
++
++    let off_x = |rt: &Runtime<()>, key: &str| -> f64 {
++        let i = rt.tree.nodes.iter().position(|n| n.named(key)).expect("viewport");
++        rt.scroll.scrolls[&rt.tree.nodes[i].id].x.offset
++    };
++
++    let mut rt = Runtime::new((), vcol_view, (800.0, 120.0), Env::new(true, 1.0));
++    rt.frame(0.0);
++    for _ in 0..32 {
++        if !rt.frame(DT) {
++            break;
++        }
++    }
++    rt.update_if(|_, tx| {
++        tx.cold_mut()
++            .scroll_to
++            .push(ScrollReveal::into_view_animated(None, "c60".into()));
++        false
++    });
++    rt.frame(DT);
++    let launched = off_x(&rt, "strip");
++    assert!(
++        launched > 4000.0 && launched < 5000.0,
++        "far virtual reveal must launch from the reach-clamped point (~4180), got {launched}"
++    );
++    let mut prev = launched;
++    for _ in 0..360 {
++        if !rt.frame(DT) {
++            break;
++        }
++        let now = off_x(&rt, "strip");
++        assert!(now >= prev - 0.5, "virtual glide must not jump backward ({prev} -> {now})");
++        prev = now;
++    }
++    let landed = off_x(&rt, "strip");
++    assert!(
++        (5700.0..=5860.0).contains(&landed),
++        "virtual glide must land at the c60 reveal offset (~5780), got {landed}"
++    );
++    let c60 = rt
++        .elements()
++        .into_iter()
++        .find(|e| e.key.as_deref() == Some("c60"))
++        .expect("c60 must be mounted after virtual glide lands");
++    assert!(
++        c60.visible[2] > 0.0 && c60.visible[3] > 0.0,
++        "c60 must be visible after animated reveal: {c60:?}"
++    );
++
++    // RTL: the animated reveal lands on exactly the offset the instant reveal produces.
++    struct RtlState {
++        dir: Direction,
++    }
++    fn rtl_view(s: &RtlState, _: &mut Cx<RtlState>) -> El {
++        let mut strip = row().h_full();
++        for i in 0..4 {
++            strip = strip.child(el().key(format!("h{i}")).size(300.0, 200.0));
++        }
++        col().key("vp").size(300.0, 200.0).dir(s.dir).scroll_x().child(strip)
++    }
++    let off_rtl = |rt: &Runtime<RtlState>| -> f64 {
++        let i = rt.tree.nodes.iter().position(|n| n.named("vp")).expect("vp");
++        rt.scroll.scrolls[&rt.tree.nodes[i].id].x.offset
++    };
++
++    let mut rt = Runtime::new(RtlState { dir: Direction::Rtl }, rtl_view, (300.0, 200.0), Env::new(true, 1.0));
++    rt.frame(0.0);
++    for _ in 0..8 {
++        if !rt.frame(DT) {
++            break;
++        }
++    }
++    rt.update_if(|_, tx| {
++        tx.cold_mut()
++            .scroll_to
++            .push(ScrollReveal::into_view_animated(None, "h2".into()));
++        false
++    });
++    rt.frame(DT);
++    let first = off_rtl(&rt);
++    assert!(
++        first < 600.0,
++        "RTL animated reveal must glide rather than jump to 600, got {first}"
++    );
++    for _ in 0..360 {
++        if !rt.frame(DT) {
++            break;
++        }
++    }
++    let landed = off_rtl(&rt);
++    assert!(
++        (landed - 600.0).abs() < 1e-3,
++        "RTL animated reveal must land exactly on 600, got {landed}"
++    );
++}
++
++#[test]
++fn no_move_reverse_reveal_does_not_relaunch_previous_aim() {
++    use std::borrow::Cow;
++    use super::super::reveal::ScrollReveal;
++    use crate::el::{col, el, text};
++    use crate::{Cx, El, Env, Runtime, ScrollSpec};
++
++    const DT: f64 = 1.0 / 60.0;
++
++    fn rows_view(_: &(), _: &mut Cx<()>) -> El {
++        let mut rows = col().key("list").w_full();
++        for i in 0..40 {
++            rows = rows.child(el().key(format!("r{i}")).w_full().h(50.0).child(text(format!("row {i}"))));
++        }
++        col().size(300.0, 200.0).child(
++            col().key("vp").size(300.0, 200.0).scroll(ScrollSpec::default()).child(rows),
++        )
++    }
++
++    let off_y = |rt: &Runtime<()>| -> f64 {
++        let i = rt.tree.nodes.iter().position(|n| n.named("vp")).expect("vp");
++        rt.scroll.scrolls[&rt.tree.nodes[i].id].offset
++    };
++
++    let mut rt = Runtime::new((), rows_view, (300.0, 200.0), Env::new(true, 1.0));
++    rt.frame(0.0);
++    for _ in 0..8 {
++        if !rt.frame(DT) {
++            break;
++        }
++    }
++
++    // Animated glide down to r20 (centred end 925), still in flight after two more frames.
++    rt.update_if(|_, tx| {
++        tx.scroll_center_in("vp", "r20");
++        false
++    });
++    rt.frame(DT);
++    for _ in 0..2 {
++        rt.frame(DT);
++    }
++    let carrying = off_y(&rt);
++
++    // r13 is fully visible at the presented offset, so this reveal moves nothing -- but at
++    // the previous aim (925) r13 would be above the viewport. The halted glide must freeze
++    // here rather than relaunching toward 925 and scrolling r13 off-screen.
++    rt.update_if(|_, tx| {
++        tx.cold_mut()
++            .scroll_to
++            .push(ScrollReveal::into_view_animated(Some("vp".into()), "r13".into()));
++        false
++    });
++    rt.frame(DT);
++    let after = off_y(&rt);
++    for _ in 0..3 {
++        rt.frame(DT);
++    }
++    let settled = off_y(&rt);
++    assert!(
++        settled <= after + 1.0,
++        "reverse no-move reveal must freeze the glide ({carrying} -> {after} -> {settled}), not relaunch it"
++    );
++}
++
++#[test]
++fn far_opposite_long_jump_retarget_keeps_reach_clamp() {
++    use std::borrow::Cow;
++    use crate::el::{col, el, text};
++    use crate::{Cx, El, Env, GrowthSpec, Runtime, ScrollSpec};
++
++    const DT: f64 = 1.0 / 60.0;
++
++    fn list_view(_: &(), _: &mut Cx<()>) -> El {
++        col().size(300.0, 200.0).child(
++            col()
++                .key("vp")
++                .size(300.0, 200.0)
++                .scroll(ScrollSpec::default())
++                .child(col().key("list").w_full().growth(GrowthSpec::default()).virtual_overscan(0.5, 0.25).virtual_rows(
++                    120,
++                    30.0,
++                    |_: &(), i| Cow::Owned(format!("r{i}")),
++                    |_: &(), i| {
++                        let h = if i.is_multiple_of(2) { 44.0 } else { 52.0 };
++                        el().w_full().h(h).child(text(format!("row {i}")))
++                    },
++                )),
++        )
++    }
++
++    let off_y = |rt: &Runtime<()>| -> f64 {
++        let i = rt.tree.nodes.iter().position(|n| n.named("vp")).expect("vp");
++        rt.scroll.scrolls[&rt.tree.nodes[i].id].offset
++    };
++
++    let mut rt = Runtime::new((), list_view, (300.0, 200.0), Env::new(true, 1.0));
++    rt.frame(0.0);
++    for _ in 0..8 {
++        if !rt.frame(DT) {
++            break;
++        }
++    }
++
++    rt.update_if(|_, tx| {
++        tx.scroll_center_in("vp", "r90");
++        false
++    });
++    rt.frame(DT);
++    assert!(
++        matches!(rt.scroll.requests.glide_reveal(), GlideRevealState::Approaching { .. }),
++        "expected Approaching, got {:?}",
++        rt.scroll.requests.glide_reveal()
++    );
++    for _ in 0..2 {
++        rt.frame(DT);
++    }
++    let mid = off_y(&rt);
++
++    // Far opposite target while the r90 glide is in flight: the reach clamp must apply
++    // (launch near 805), not the presented offset (~3900) retained as a "retarget".
++    rt.update_if(|_, tx| {
++        tx.scroll_center_in("vp", "r10");
++        false
++    });
++    rt.frame(DT);
++    assert!(
++        matches!(rt.scroll.requests.glide_reveal(), GlideRevealState::Approaching { .. }),
++        "retargeted reveal must still be Approaching, got {:?}",
++        rt.scroll.requests.glide_reveal()
++    );
++    assert_eq!(
++        rt.scroll.requests.glide_reveal().reveal().map(|r| r.key.as_str()),
++        Some("r10"),
++        "Approaching must carry the new target"
++    );
++    let launched = off_y(&rt);
+     assert!(
+-        scroll_offset(&rt) > after + 1.0,
+-        "no-move animated reveal must not freeze the in-flight glide ({carrying} -> {after} -> {})",
+-        scroll_offset(&rt)
++        launched < 1500.0,
++        "far opposite retarget must take the reach-clamped launch, got {launched} (was {mid})"
+     );
+ 
+-    // And the preserved glide still lands on its centred aim for r5.
+     for _ in 0..360 {
+         if !rt.frame(DT) {
+             break;
+         }
+     }
+-    let r5 = rt
++    assert!(rt.scroll.requests.glide_reveal().is_idle(), "glide must return to Idle on landing");
++    let r10 = rt
+         .elements()
+         .into_iter()
+-        .find(|e| e.key.as_deref() == Some("r5") && !e.exiting)
+-        .expect("r5 must be mounted after glide lands");
+-    let r5_mid = r5.rect[1] + r5.rect[3] * 0.5;
++        .find(|e| e.key.as_deref() == Some("r10") && !e.exiting)
++        .expect("r10 must be mounted after glide lands");
++    let r10_mid = r10.rect[1] + r10.rect[3] * 0.5;
++    assert!(
++        (r10_mid - 100.0).abs() < 1.5,
++        "r10 must land centred at 100.0, got {r10_mid} (rect={:?})",
++        r10.rect
++    );
++}
++
++#[test]
++fn horizontal_far_opposite_retarget_keeps_reach_clamp() {
++    use super::super::reveal::ScrollReveal;
++    use crate::el::{col, el, row};
++    use crate::{Cx, El, Env, Runtime};
++
++    const DT: f64 = 1.0 / 60.0;
++
++    fn strip_view(_: &(), _: &mut Cx<()>) -> El {
++        let mut strip = row().key("vp").size(300.0, 120.0).scroll_x();
++        for i in 0..20 {
++            strip = strip.child(el().key(format!("h{i}")).size(150.0, 100.0));
++        }
++        col().size(300.0, 120.0).child(strip)
++    }
++
++    let off_x = |rt: &Runtime<()>| -> f64 {
++        let i = rt.tree.nodes.iter().position(|n| n.named("vp")).expect("vp");
++        rt.scroll.scrolls[&rt.tree.nodes[i].id].x.offset
++    };
++    let reveal_x = |tx: &mut crate::Tx, key: &str| {
++        tx.cold_mut()
++            .scroll_to
++            .push(ScrollReveal::into_view_animated(None, key.into()));
++    };
++
++    let mut rt = Runtime::new((), strip_view, (300.0, 120.0), Env::new(true, 1.0));
++    rt.frame(0.0);
++    for _ in 0..8 {
++        if !rt.frame(DT) {
++            break;
++        }
++    }
++
++    // Glide toward the far end (aim 2700, reach-clamped launch ~2100), then retarget to h0:
++    // opposite direction and far beyond the previous aim, so the reach clamp (launch ~600)
++    // must apply instead of retaining the presented offset (~2100).
++    rt.update_if(|_, tx| {
++        reveal_x(tx, "h19");
++        false
++    });
++    rt.frame(DT);
++    let launched = off_x(&rt);
++    assert!(
++        launched > 1800.0 && launched < 2400.0,
++        "far reveal must launch from the reach clamp (~2100), got {launched}"
++    );
++    rt.update_if(|_, tx| {
++        reveal_x(tx, "h0");
++        false
++    });
++    rt.frame(DT);
++    let retargeted = off_x(&rt);
++    assert!(
++        retargeted < 1000.0,
++        "far opposite horizontal retarget must take the reach clamp, got {retargeted} (was {launched})"
++    );
++
++    for _ in 0..360 {
++        if !rt.frame(DT) {
++            break;
++        }
++    }
++    let landed = off_x(&rt);
++    assert!(
++        landed.abs() < 1e-3,
++        "horizontal glide must land exactly at 0, got {landed}"
++    );
++}
++
++#[test]
++fn horizontal_no_move_reverse_reveal_freezes_glide() {
++    use super::super::reveal::ScrollReveal;
++    use crate::el::{col, el, row};
++    use crate::runtime::XMotion;
++    use crate::{Cx, El, Env, Runtime};
++
++    const DT: f64 = 1.0 / 60.0;
++
++    fn strip_view(_: &(), _: &mut Cx<()>) -> El {
++        let mut strip = row().key("vp").size(300.0, 120.0).scroll_x();
++        for i in 0..6 {
++            strip = strip.child(el().key(format!("h{i}")).size(150.0, 100.0));
++        }
++        col().size(300.0, 120.0).child(strip)
++    }
++
++    let off_x = |rt: &Runtime<()>| -> f64 {
++        let i = rt.tree.nodes.iter().position(|n| n.named("vp")).expect("vp");
++        rt.scroll.scrolls[&rt.tree.nodes[i].id].x.offset
++    };
++    let motion = |rt: &Runtime<()>| {
++        let i = rt.tree.nodes.iter().position(|n| n.named("vp")).expect("vp");
++        rt.scroll.scrolls[&rt.tree.nodes[i].id].x.motion
++    };
++
++    let mut rt = Runtime::new((), strip_view, (300.0, 120.0), Env::new(true, 1.0));
++    rt.frame(0.0);
++    for _ in 0..8 {
++        if !rt.frame(DT) {
++            break;
++        }
++    }
++
++    // Glide toward h5 (aim 600); after one frame the presented viewport shows h1 fully.
++    rt.update_if(|_, tx| {
++        tx.cold_mut()
++            .scroll_to
++            .push(ScrollReveal::into_view_animated(None, "h5".into()));
++        false
++    });
++    rt.frame(DT);
++    let carrying = off_x(&rt);
++
++    // h1 is visible at the presented offset but not at the previous aim (600): the in-flight
++    // glide must freeze here rather than carry h1 off-screen to the left.
++    rt.update_if(|_, tx| {
++        tx.cold_mut()
++            .scroll_to
++            .push(ScrollReveal::into_view_animated(None, "h1".into()));
++        false
++    });
++    rt.frame(DT);
++    let after = off_x(&rt);
++    for _ in 0..3 {
++        rt.frame(DT);
++    }
++    let settled = off_x(&rt);
++    assert!(
++        settled <= after + 1.0,
++        "reverse no-move horizontal reveal must freeze the glide ({carrying} -> {after} -> {settled})"
++    );
+     assert!(
+-        (r5_mid - 100.0).abs() < 6.0,
+-        "r5 must land near the viewport midpoint 100.0, got {r5_mid} (rect={:?})",
+-        r5.rect
++        matches!(motion(&rt), XMotion::Rest),
++        "frozen horizontal glide must rest, got {:?}",
++        motion(&rt)
+     );
+ }

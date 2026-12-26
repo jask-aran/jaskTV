@@ -1,0 +1,143 @@
+//! The TV browse page as a grid of rows, for the D-pad.
+//!
+//! Rune's own arrow keys pick the nearest thing on screen by where it is drawn right now. On a page of
+//! lazily mounted shelves that goes wrong in two ways: mid-glide everything is drawn somewhere other than
+//! where it is going, and a card that is not mounted yet cannot be picked, so the search leaves the shelf
+//! and lands on another row or the top bar. Here the page lists every row and every stop as it is built,
+//! mounted or not, and an arrow is a step in that list:
+//!
+//! - Left/Right stay in the row and stop at its ends.
+//! - Up/Down go one row, to the stop last used there.
+//! - Up from a shelf stops at its heading button first, when it has one.
+//! - Only Up from the first row reaches the top bar.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dir { Up, Down, Left, Right }
+
+/// One row of stops, top to bottom in page order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Row {
+    /// The shelf's row key: `State::row_focus` remembers its last stop under it.
+    pub line: String,
+    /// Every stop, left to right.
+    pub stops: Vec<String>,
+    /// The heading's button ("View all").
+    pub head: Option<String>,
+    /// The carousel key, for a rotating rail's active card.
+    pub carousel: Option<String>,
+    /// The row handles Left/Right itself (the hero, a rotating rail).
+    pub own_sideways: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Step {
+    /// Focus this stop.
+    To(String),
+    /// Into a row, at its remembered stop (an index into the rows).
+    Enter(usize),
+    /// Up out of the first row.
+    TopBar,
+    /// The edge of the grid: nothing moves.
+    Stay,
+}
+
+/// Where `dir` leads from the stop `at`, or `None` when the grid does not decide it (`at` is not on the
+/// grid, or the row handles Left/Right itself).
+pub fn step(rows: &[Row], at: &str, dir: Dir) -> Option<Step> {
+    let above = |r: usize| if r == 0 { Step::TopBar } else { Step::Enter(r - 1) };
+    if let Some(r) = rows.iter().position(|row| row.head.as_deref() == Some(at)) {
+        return Some(match dir {
+            Dir::Up => above(r),
+            Dir::Down => Step::Enter(r),
+            Dir::Left | Dir::Right => Step::Stay,
+        });
+    }
+    let (r, n) = rows.iter().enumerate().find_map(|(r, row)| row.stops.iter().position(|k| k == at).map(|n| (r, n)))?;
+    let row = &rows[r];
+    Some(match dir {
+        Dir::Up => row.head.clone().map_or_else(|| above(r), Step::To),
+        Dir::Down => if r + 1 < rows.len() { Step::Enter(r + 1) } else { Step::Stay },
+        Dir::Left | Dir::Right if row.own_sideways => return None,
+        Dir::Left => n.checked_sub(1).map_or(Step::Stay, |n| Step::To(row.stops[n].clone())),
+        Dir::Right => row.stops.get(n + 1).map_or(Step::Stay, |k| Step::To(k.clone())),
+    })
+}
+
+/// A stop asked for that may not have focus yet: its row is still mounting. The next arrow continues from it,
+/// not from the stop focus is leaving, so quick presses each count.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Pending {
+    pub to: String,
+    /// What had focus when it was asked for: focus being anywhere else means it arrived, or moved on.
+    pub from: Option<String>,
+    pub at: f64,
+}
+
+/// How long an ask that never lands is believed.
+const PENDING_FOR: f64 = 1.0;
+
+/// The stop an arrow starts from.
+pub fn cursor<'a>(pending: Option<&'a Pending>, focused: Option<&'a str>, now: f64) -> Option<&'a str> {
+    match pending {
+        Some(p) if p.from.as_deref() == focused && now - p.at < PENDING_FOR => Some(&p.to),
+        _ => focused,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(line: &str, n: usize, head: Option<&str>) -> Row {
+        Row { line: line.into(), stops: (0..n).map(|i| format!("{line}-{i}")).collect(), head: head.map(Into::into), ..Default::default() }
+    }
+    fn page() -> Vec<Row> {
+        let hero = Row { line: "hero".into(), stops: vec!["hero-0".into(), "hero-next".into()], own_sideways: true, ..Default::default() };
+        vec![row("watching", 3, Some("view-all")), hero, row("a", 20, None), row("b", 2, None)]
+    }
+    fn to(key: &str) -> Option<Step> { Some(Step::To(key.into())) }
+
+    #[test]
+    fn sideways_never_leaves_the_row() {
+        assert_eq!(step(&page(), "a-4", Dir::Right), to("a-5"));
+        assert_eq!(step(&page(), "a-4", Dir::Left), to("a-3"));
+        assert_eq!(step(&page(), "a-19", Dir::Right), Some(Step::Stay));
+        assert_eq!(step(&page(), "a-0", Dir::Left), Some(Step::Stay));
+        assert_eq!(step(&page(), "view-all", Dir::Right), Some(Step::Stay));
+        assert_eq!(step(&page(), "hero-0", Dir::Right), None, "the hero turns its own pages");
+    }
+
+    #[test]
+    fn up_and_down_move_one_row() {
+        assert_eq!(step(&page(), "a-9", Dir::Down), Some(Step::Enter(3)));
+        assert_eq!(step(&page(), "b-1", Dir::Up), Some(Step::Enter(2)));
+        assert_eq!(step(&page(), "b-1", Dir::Down), Some(Step::Stay));
+        assert_eq!(step(&page(), "hero-next", Dir::Up), Some(Step::Enter(0)));
+    }
+
+    #[test]
+    fn only_the_first_row_reaches_the_top_bar() {
+        assert_eq!(step(&page(), "watching-1", Dir::Up), to("view-all"));
+        assert_eq!(step(&page(), "view-all", Dir::Up), Some(Step::TopBar));
+        assert_eq!(step(&page(), "view-all", Dir::Down), Some(Step::Enter(0)));
+        for r in 1..4 {
+            for stop in &page()[r].stops { assert_ne!(step(&page(), stop, Dir::Up), Some(Step::TopBar), "{stop}"); }
+        }
+    }
+
+    #[test]
+    fn off_the_grid_is_left_alone() {
+        assert_eq!(step(&page(), "nav-1", Dir::Down), None);
+        assert_eq!(step(&[], "a-1", Dir::Down), None);
+    }
+
+    #[test]
+    fn quick_presses_continue_from_the_stop_asked_for() {
+        let p = Pending { to: "a-5".into(), from: Some("a-4".into()), at: 10.0 };
+        assert_eq!(cursor(Some(&p), Some("a-4"), 10.1), Some("a-5"), "not landed yet");
+        assert_eq!(cursor(Some(&p), Some("a-5"), 10.1), Some("a-5"), "landed");
+        assert_eq!(cursor(Some(&p), Some("b-0"), 10.1), Some("b-0"), "focus went elsewhere");
+        assert_eq!(cursor(Some(&p), Some("a-4"), 11.5), Some("a-4"), "never landed");
+        assert_eq!(cursor(None, None, 0.0), None);
+    }
+}

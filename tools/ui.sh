@@ -1,7 +1,7 @@
 #!/bin/bash
 # One step from an edit to looking at it on a device: builds the perf debug app (app.jasktv.debug,
 # -PjaskPerf), installs it, opens it on a destination and saves a screenshot.
-#   tools/ui.sh [phone|tv-emu|phone-emu|<serial>] [movies|shows|live|sports|library]
+#   tools/ui.sh [phone|tv-emu|phone-emu|<serial>] [movies|shows|live|library]
 # Screenshot: .local/shots/ui-<device>-<destination>.png. Never targets the Fire TV unless its serial
 # is passed explicitly (it is in daily use; install only when the user says it's free).
 set -e

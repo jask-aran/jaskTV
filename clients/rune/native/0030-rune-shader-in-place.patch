@@ -1,0 +1,275 @@
+rune-shader-in-place: on a phone a full-window shader that reads nothing under it draws straight into the frame
+
+---
+ crates/rune-paint/src/shader_spec.rs          |  7 +++
+ .../src/element_shader/abi.rs                 |  4 +-
+ .../src/element_shader/hooks.rs               |  2 +
+ .../src/element_shader/scratch.rs             | 16 +++++++
+ crates/rune-render-fx/src/layers/encode.rs    | 45 +++++++++++++++++-
+ crates/rune-render-fx/src/layers/prepare.rs   |  6 +++
+ crates/rune/src/render/draw_tests.rs          |  4 +-
+ .../src/render/draw_triangle_pinned_tests.rs  |  6 +--
+ .../rune/src/render/element_shader/tests.rs   | 47 +++++++++++++++++++
+ 9 files changed, 130 insertions(+), 7 deletions(-)
+
+diff --git a/crates/rune-paint/src/shader_spec.rs b/crates/rune-paint/src/shader_spec.rs
+index f082d488b8..19cf907590 100644
+--- a/crates/rune-paint/src/shader_spec.rs
++++ b/crates/rune-paint/src/shader_spec.rs
+@@ -64,6 +64,13 @@ impl ShaderSpec {
+         &self.source
+     }
+ 
++    /// Whether the shader's picture depends on nothing but its uniforms, textures and place in the element: it never
++    /// names the element's own contents (`t_src`, `rune_sample*`, `rune_src_uv`) or its pixel's position. A mention in
++    /// a comment counts as use, which only costs the shortcut.
++    pub fn stands_alone(&self) -> bool {
++        !["t_src", "rune_sample", "rune_src_uv", ".pos", "@builtin"].iter().any(|used| self.source.contains(used))
++    }
++
+     /// Fragment entry point function name (defaults to `"fs_main"`).
+     #[inline]
+     pub fn entry_point(&self) -> &str {
+diff --git a/crates/rune-render-core/src/element_shader/abi.rs b/crates/rune-render-core/src/element_shader/abi.rs
+index f40614065e..d3a8547af6 100644
+--- a/crates/rune-render-core/src/element_shader/abi.rs
++++ b/crates/rune-render-core/src/element_shader/abi.rs
+@@ -250,7 +250,9 @@ pub fn build_pipeline(
+                     compilation_options: Default::default(),
+                     targets: &[Some(rune_gpu::ColorTargetState {
+                         format,
+-                        blend: None,
++                        // Over the cleared layer target this writes the shader's colour as it is; straight on the
++                        // page (`Cache::draw_in_place`) it is the blend the layer's composite would have used.
++                        blend: Some(crate::blend_state(crate::Blend::SourceOver)),
+                         write_mask: rune_gpu::ColorWrites::ALL,
+                     })],
+                 }),
+diff --git a/crates/rune-render-core/src/element_shader/hooks.rs b/crates/rune-render-core/src/element_shader/hooks.rs
+index 738d300b92..24645168ef 100644
+--- a/crates/rune-render-core/src/element_shader/hooks.rs
++++ b/crates/rune-render-core/src/element_shader/hooks.rs
+@@ -19,6 +19,7 @@ pub struct ElementShaderRenderHooks {
+         fn(&mut Renderer, &rune_gpu::Device, &rune_staging::Staging, usize, usize, [f32; 4]),
+     pub encode_layer_shader:
+         fn(&Cache, &mut rune_gpu::CommandEncoder, &Scratch, &rune_gpu::TextureView),
++    pub draw_layer_shader_in_place: fn(&Cache, &mut rune_gpu::RenderPass<'_>, &Scratch),
+     pub cancel_worker_pending: fn(&mut CompileWorker),
+     pub detach_shared_watchers: fn(&mut CompileWorker),
+ }
+@@ -43,6 +44,7 @@ fn register_element_shader_render_cold() {
+             check_layer_shaders: Renderer::check_layer_shaders_impl,
+             prepare_layer_shader: Renderer::prepare_layer_shader_impl,
+             encode_layer_shader: Cache::encode,
++            draw_layer_shader_in_place: Cache::draw_in_place,
+             cancel_worker_pending: CompileWorker::cancel_pending_impl,
+             detach_shared_watchers: CompileWorker::detach_shared_watchers_impl,
+         })
+diff --git a/crates/rune-render-core/src/element_shader/scratch.rs b/crates/rune-render-core/src/element_shader/scratch.rs
+index 91ec1accca..8b883a086d 100644
+--- a/crates/rune-render-core/src/element_shader/scratch.rs
++++ b/crates/rune-render-core/src/element_shader/scratch.rs
+@@ -148,6 +148,22 @@ impl Cache {
+     }
+ }
+ 
++impl Cache {
++    /// Draws the shader over the whole viewport of an open pass, without the layer's own textures. Only for a shader
++    /// that `ShaderSpec::stands_alone` and a layer that covers the pass.
++    pub fn draw_in_place(&self, pass: &mut rune_gpu::RenderPass<'_>, scratch: &Scratch) {
++        let Some(hash) = scratch.pipeline_hash else { return };
++        let Some(CompileState::Working(pipeline)) =
++            self.entries.iter().find(|e| e.hash == hash).map(|e| &e.state)
++        else {
++            return;
++        };
++        pass.set_pipeline(pipeline);
++        pass.set_bind_group(0, scratch.tex_bind_group.as_ref().unwrap_or(&scratch.base_bind_group), &[]);
++        pass.draw(0..3, 0..1);
++    }
++}
++
+ /// Per-target input texture, uniform buffer, and auxiliary image bindings for an active element
+ /// shader pass.
+ pub struct Scratch {
+diff --git a/crates/rune-render-fx/src/layers/encode.rs b/crates/rune-render-fx/src/layers/encode.rs
+index dfccfb07e6..969fc58e40 100644
+--- a/crates/rune-render-fx/src/layers/encode.rs
++++ b/crates/rune-render-fx/src/layers/encode.rs
+@@ -192,6 +192,40 @@ impl LayersEncodeFxExt for crate::Renderer {
+         })
+     }
+ 
++    /// Whether layer `index` is a shader that can draw straight into the frame: it covers the whole window, reads
++    /// nothing under it, and its composite would only have copied it there. That saves filling a layer, shading a
++    /// second one and copying it back, three passes over every pixel. Phones only, where those passes are what costs.
++    fn shader_draws_in_place(&self, index: usize) -> bool {
++        if !cfg!(any(target_os = "android", feature = "test-hooks")) || self.layer_format() != self.format {
++            return false;
++        }
++        let Some(fx) = self.layers.fx.layers_ref() else { return false };
++        let (Some(l), Some(Disposition::Render { rect, cache: None })) = (fx.plan.get(index), fx.planner.dispositions.get(index)) else { return false };
++        let (w, h) = (self.layers.viewport.0 as f32, self.layers.viewport.1 as f32);
++        l.shader.and_then(|s| self.layers.pending_shaders.get(s)).is_some_and(|draw| draw.spec.stands_alone())
++            && fx.targets.get(index).and_then(Option::as_ref).is_some_and(|t| t.shader.as_ref().is_some_and(|s| s.active()))
++            && *rect == [0.0, 0.0, w, h]
++            && l.parent.is_none()
++            && fx.plan.get(index + 1).is_none_or(|n| n.begin > l.end)
++            && l.opacity == 1.0
++            && l.blend == Blend::SourceOver
++            && l.blend_mode.is_normal()
++            && self.layer_blend(None) == Blend::SourceOver
++            && l.fade == [0; 4]
++            && l.fade_stops.is_none()
++            && l.clip[0] <= -0.5 && l.clip[1] <= -0.5 && l.clip[2] >= w + 0.5 && l.clip[3] >= h + 0.5
++            && l.hole == [0.0; 4]
++            && l.blur == 0.0
++            && l.turn.is_none()
++            && !l.free
++            && !l.uses_filtered_composite()
++            && l.mask.is_none()
++            && l.motion_blur.is_none()
++            && l.scroll_fade_blur.is_none()
++            && l.drop_shadow.is_none()
++            && l.cache.is_none()
++    }
++
+     /// Origin and size of a pass's target: a layer's bounds, or the frame viewport.
+     fn target_frame(&self, target: Option<usize>) -> ([f32; 2], [u32; 2]) {
+         match target {
+@@ -323,6 +357,7 @@ impl LayersEncodeFxExt for crate::Renderer {
+                 if mip_degraded.is_degraded(index) && al.tiles.iter().any(|t| t.needs_render) { mip_degraded.mark_enclosing(&fx.plan, &fx.planner.dispositions, index); }
+                 continue;
+             }
++            if self.shader_draws_in_place(index) { continue; }
+             let Some(target) = mip_guard::render_target_or_note_reused(fx, index, disposition, encode_mask.as_deref(), &mut mip_degraded) else { continue };
+             let rect = disposition.rect();
+             let draw_view = target.shader.as_ref().filter(|s| s.active()).map_or(&target.view, |s| &s.view);
+@@ -452,7 +487,14 @@ impl LayersEncodeFxExt for crate::Renderer {
+                 } else {
+                     BlendMode::from(self.layer_blend(target))
+                 };
+-                if l.drop_shadow.is_some() {
++                if target.is_none() && self.shader_draws_in_place(index) {
++                    if format == self.format
++                        && let (Some(cache), Some(sh)) = (self.layers.element_shaders.as_ref(), element_shader::hooks::get())
++                    {
++                        self.frame_draw_counters.add_draws(1);
++                        (sh.draw_layer_shader_in_place)(cache, pass, t.shader.as_ref().unwrap());
++                    }
++                } else if l.drop_shadow.is_some() {
+                     self.draw_drop_shadow_layer(pass, format, blend_mode, t, index);
+                 } else if let Some(mb_idx) = l.motion_blur {
+                     self.draw_motion_blur_layer(pass, format, blend_mode, t, mb_idx);
+@@ -703,6 +745,7 @@ pub(crate) trait LayersEncodeFxExt {
+     fn encode_layers_with_backdrop(&self, p0: &mut rune_gpu::CommandEncoder, p1: &mut EffectBackdropHook<'_>);
+     fn effect_target(&self, p0: u32) -> Option<(Option<usize>, Option<[f32; 4]>)>;
+     fn layer_has_shader(&self, p0: Option<usize>) -> bool;
++    fn shader_draws_in_place(&self, p0: usize) -> bool;
+     fn target_frame(&self, p0: Option<usize>) -> ([f32; 2], [u32; 2]);
+     fn encode_layers_timed(&self, p0: &mut rune_gpu::CommandEncoder, p1: Option<&rune_gpu::RenderPassTimestampWrites<'_>>, p2: &mut EffectBackdropHook<'_>);
+     fn encode_layers_timed_inner(&self, p0: &mut rune_gpu::CommandEncoder, p1: Option<&rune_gpu::RenderPassTimestampWrites<'_>>, p2: &mut EffectBackdropHook<'_>) -> bool;
+diff --git a/crates/rune-render-fx/src/layers/prepare.rs b/crates/rune-render-fx/src/layers/prepare.rs
+index 4d219a3113..df611a5938 100644
+--- a/crates/rune-render-fx/src/layers/prepare.rs
++++ b/crates/rune-render-fx/src/layers/prepare.rs
+@@ -659,6 +659,12 @@ impl LayersPreparePrivFxExt for crate::Renderer {
+                         fx.slabs.write_projection_cached(slot, rect, ctx, &mut self.layers.descriptor_commit);
+                     }
+                     self.write_layer_quad(index, rect, false, ctx);
++                    // Its own texture stays undrawn, so no later frame may take it for this one's picture.
++                    if self.shader_draws_in_place(index)
++                        && let Some(t) = self.layers.fx.layers_mut().unwrap().targets[index].as_mut()
++                    {
++                        t.invalidate_render_reuse();
++                    }
+                 }
+             }
+             #[cfg(any(test, feature = "test-hooks"))]
+diff --git a/crates/rune/src/render/draw_tests.rs b/crates/rune/src/render/draw_tests.rs
+index 9931199064..2fba7c7e71 100644
+--- a/crates/rune/src/render/draw_tests.rs
++++ b/crates/rune/src/render/draw_tests.rs
+@@ -271,8 +271,8 @@ fn single_run_other_unknown_and_empty_spans_route_correctly() {
+ 
+     // All non-pinned known kinds coalesce into a single `General` draw on both passes.
+     let other_kinds: Vec<RunKind> = [
+-        KIND_INSET, KIND_GRADIENT, KIND_SEGMENT, KIND_LAYER,
+-        KIND_LAYER_END, KIND_DASHED, KIND_RADIAL, KIND_EFFECT, KIND_BACKDROP_BLUR,
++        KIND_INSET, KIND_SEGMENT, KIND_LAYER,
++        KIND_LAYER_END, KIND_DASHED, KIND_EFFECT, KIND_BACKDROP_BLUR,
+     ]
+     .into_iter()
+     .map(|k| RunKind::of(&inst(k)))
+diff --git a/crates/rune/src/render/draw_triangle_pinned_tests.rs b/crates/rune/src/render/draw_triangle_pinned_tests.rs
+index 58ff357871..68c200e783 100644
+--- a/crates/rune/src/render/draw_triangle_pinned_tests.rs
++++ b/crates/rune/src/render/draw_triangle_pinned_tests.rs
+@@ -7,9 +7,9 @@ use super::draw::{
+ use super::{Instance, KIND_SEGMENT, KIND_TRIANGLE, NO_CLIP};
+ 
+ const MASK_NONE: [bool; super::variant::PINNED_SLOTS] = [false; super::variant::PINNED_SLOTS];
+-const MASK_DX12: [bool; super::variant::PINNED_SLOTS] = [true, true, true, false, false, false, false, false, false, false];
+-const MASK_DX12_TRI: [bool; super::variant::PINNED_SLOTS] = [true, true, true, false, false, false, false, true, false, false];
+-const MASK_VULKAN: [bool; super::variant::PINNED_SLOTS] = [true, true, true, true, true, true, true, false, false, false];
++const MASK_DX12: [bool; super::variant::PINNED_SLOTS] = [true, true, true, false, false, false, false, false, false, false, false, false];
++const MASK_DX12_TRI: [bool; super::variant::PINNED_SLOTS] = [true, true, true, false, false, false, false, true, false, false, false, false];
++const MASK_VULKAN: [bool; super::variant::PINNED_SLOTS] = [true, true, true, true, true, true, true, false, false, false, false, false];
+ 
+ fn inst(kind: f32) -> Instance {
+     Instance {
+diff --git a/crates/rune/src/render/element_shader/tests.rs b/crates/rune/src/render/element_shader/tests.rs
+index 6081df021e..d04f412ea9 100644
+--- a/crates/rune/src/render/element_shader/tests.rs
++++ b/crates/rune/src/render/element_shader/tests.rs
+@@ -794,3 +794,50 @@ fn gpu_shared_element_shader_cache_lru_bound_without_cache_and_eviction() {
+     drop(gpu2);
+     assert!(weak.upgrade().is_none(), "dropping Gpu must release its DevicePipelineCache");
+ }
++
++/// A shader over the whole window that reads nothing under it draws straight into the frame. The same shader with
++/// `t_src` named in a comment takes the layer route; both must give the same picture, frame after frame.
++#[test]
++fn gpu_whole_window_shader_draws_in_place_and_matches_its_layer() {
++    let Some(gpu) = Gpu::test_headless() else { return };
++    const BODY: &str = r#"
++@fragment
++fn fs_main(in: RuneShaderIn) -> @location(0) vec4<f32> {
++    let cell = floor(in.uv * u_rune.size / 2.0);
++    let on = fract((cell.x + cell.y) * 0.5) * 2.0;
++    return rune_from_srgb(vec4<f32>(in.uv.x, on, rune_param(0u), 0.25 + 0.75 * in.uv.y));
++}
++"#;
++    struct State {
++        source: &'static str,
++        blue: Live<f32>,
++    }
++    fn view(s: &State, _: &mut Cx<State>) -> El {
++        el().size(48.0, 48.0).fill(srgb_color(0.2, 0.4, 0.6))
++            .child(el().absolute(0.0, 0.0).size(48.0, 48.0).fill(Color::WHITE)
++                .shader(ElementShader::new(s.source).live_f32(&s.blue)))
++            .child(el().absolute(8.0, 8.0).size(12.0, 12.0).radius(4.0).fill(srgb_color(1.0, 0.0, 0.0)))
++    }
++    let layered: &'static str = Box::leak(format!("// t_src{BODY}").into_boxed_str());
++    let shots = [BODY, layered].map(|source| {
++        let mut rt = Runtime::new(State { source, blue: Live::new(0.1) }, view, (48.0, 48.0), Env::new(true, 1.0));
++        let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
++        let target = Offscreen::new(&gpu.device, 48, 48);
++        let mut frames = Vec::new();
++        for (n, blue) in [0.1, 0.9, 0.9].into_iter().enumerate() {
++            rt.state.blue.set(blue);
++            rt.frame(n as f64 / 60.0);
++            renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
++            frames.push(target.read(&gpu.device));
++        }
++        (frames, renderer.layer_encode_passes())
++    });
++    assert_eq!(shots[0].1, 0, "the plain shader needs no layer pass");
++    assert!(shots[1].1 > 0, "naming the contents keeps the layer");
++    for (n, (direct, layer)) in shots[0].0.iter().zip(&shots[1].0).enumerate() {
++        let worst = direct.iter().zip(layer).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
++        assert!(worst <= 1, "frame {n}: off by {worst}");
++    }
++    assert_ne!(shots[0].0[0], shots[0].0[1], "the uniform change shows");
++    eprintln!("compared on {:?}", gpu.adapter.get_info().name);
++}

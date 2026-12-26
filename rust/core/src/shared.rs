@@ -31,51 +31,163 @@ use std::time::{Duration, Instant};
 const LEASE_MS: i64 = 5 * 60_000;
 const BASE_EVERY_MS: i64 = 24 * 3600_000;
 
-pub struct Shared { link: Arc<Link>, matcher: Arc<Matcher>, provider: Arc<Provider>, file: PathBuf, state: Mutex<Value> }
+pub struct Shared {
+    link: Arc<Link>,
+    matcher: Arc<Matcher>,
+    provider: Arc<Provider>,
+    file: PathBuf,
+    state: Mutex<Value>,
+}
 
-fn rank(role: &str) -> i64 { if role == "helper" { 1 } else { 2 } }
+fn rank(role: &str) -> i64 {
+    if role == "helper" {
+        1
+    } else {
+        2
+    }
+}
 
 impl Shared {
-    pub fn new(link: Arc<Link>, matcher: Arc<Matcher>, provider: Arc<Provider>, dir: PathBuf) -> Arc<Self> {
+    pub fn new(
+        link: Arc<Link>,
+        matcher: Arc<Matcher>,
+        provider: Arc<Provider>,
+        dir: PathBuf,
+    ) -> Arc<Self> {
         let file = dir.join("shared.json");
-        let state = std::fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| json!({}));
-        Arc::new(Shared { link, matcher, provider, file, state: Mutex::new(state) })
+        let state = std::fs::read_to_string(&file)
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_else(|| json!({}));
+        Arc::new(Shared {
+            link,
+            matcher,
+            provider,
+            file,
+            state: Mutex::new(state),
+        })
     }
 
-    fn save(&self) { let _ = std::fs::write(&self.file, self.state.lock().unwrap().to_string()); }
-    fn cursor(&self, k: &str) -> i64 { self.state.lock().unwrap()["cursors"][k].as_i64().unwrap_or(0) }
-    fn set_cursor(&self, k: &str, v: i64) { self.state.lock().unwrap()["cursors"][k] = json!(v); self.save(); }
+    fn save(&self) {
+        let _ = std::fs::write(&self.file, self.state.lock().unwrap().to_string());
+    }
+    fn cursor(&self, k: &str) -> i64 {
+        self.state.lock().unwrap()["cursors"][k]
+            .as_i64()
+            .unwrap_or(0)
+    }
+    fn set_cursor(&self, k: &str, v: i64) {
+        self.state.lock().unwrap()["cursors"][k] = json!(v);
+        self.save();
+    }
 
     /// Who builds, as last read: (holder id, holder name).
     pub fn builder(&self) -> Option<(String, String)> {
         let l = self.link.shared("lease", "tmdb")?;
-        Some((l["holder"].as_str()?.to_string(), l["name"].as_str().unwrap_or("").to_string()))
+        Some((
+            l["holder"].as_str()?.to_string(),
+            l["name"].as_str().unwrap_or("").to_string(),
+        ))
+    }
+
+    /// Embedded Android (Fire TV/phone): this core shares the UI's CPU, so claiming
+    /// still happens promptly but the heavy passes wait for the first minutes to settle.
+    fn embedded_android(&self) -> bool {
+        self.link.in_app() && cfg!(target_os = "android")
     }
 
     pub fn run(self: Arc<Self>) {
         std::thread::sleep(Duration::from_secs(5));
-        let mut followed = Instant::now() - Duration::from_secs(3600);
-        let mut published = Instant::now() - Duration::from_secs(3600);
+        // Publish/follow are due every 10 minutes; seeding them 3600 s back made the
+        // first pass run 5 s after launch (a full-table export, gzip and upload when
+        // this core builds, or a full match-table import when it follows) — exactly
+        // the first paint and first navigation on an embedded TV. On embedded Android
+        // seed them 360 s back instead, so the first pass lands ~4 minutes in —
+        // staggered after the media scan's first pass and the paced idle-skips start
+        // rather than on top of the media scan; the claim itself (catch-up + lease)
+        // is unaffected. A sign-in transition mid-session resets both to due-now
+        // (see the epoch check in the loop), with no stagger: copying the builder's
+        // table is part of what a fresh sign-in needs.
+        let seeded = if self.embedded_android() { 360 } else { 3600 };
+        let mut followed = Instant::now() - Duration::from_secs(seeded);
+        let mut published = Instant::now() - Duration::from_secs(seeded);
         let mut following_done = false;
+        let mut seen_epoch = self.link.sign_in_epoch();
+        let mut catchup_until = Instant::now();
         loop {
-            let building = self.claim();
-            if building != self.matcher.may_match.swap(building, Ordering::SeqCst) {
-                eprintln!("shared: {}", if building { "this core builds the account's match table" } else { "another core builds the match table; copying it" });
+            // A sign-in transition since the last pass: this account's table copy
+            // (or snapshot publish) is due now, not at the seeded first-due time,
+            // and the loop ticks fast until the first follow lands. An ordinary
+            // relaunch never bumps the epoch, so the seeded deferral stands there.
+            let epoch = self.link.sign_in_epoch();
+            if epoch != seen_epoch {
+                seen_epoch = epoch;
+                followed = Instant::now() - Duration::from_secs(600);
+                published = Instant::now() - Duration::from_secs(600);
+                following_done = false;
+                catchup_until = Instant::now() + Duration::from_secs(300);
+                eprintln!("shared: signed in — publishing/following the match table now");
             }
-            if building && self.link.file_access().is_some() && published.elapsed() >= Duration::from_secs(10 * 60) {
+            let building = self.claim();
+            if building {
+                self.matcher.followed.store(false, Ordering::Relaxed);
+            }
+            if building != self.matcher.may_match.swap(building, Ordering::SeqCst) {
+                eprintln!(
+                    "shared: {}",
+                    if building {
+                        "this core builds the account's match table"
+                    } else {
+                        "another core builds the match table; copying it"
+                    }
+                );
+            }
+            if building
+                && self.link.file_access().is_some()
+                && published.elapsed() >= Duration::from_secs(10 * 60)
+            {
                 published = Instant::now();
-                for source in self.provider.vod_sources() { if let Err(e) = self.publish(&source) { eprintln!("shared: snapshot: {e}"); } }
+                for source in self.provider.vod_sources() {
+                    if let Err(e) = self.publish(&source) {
+                        eprintln!("shared: snapshot: {e}");
+                    }
+                }
             }
             // Not counted as done until there are lists to follow (a client that just signed in had none).
-            if !building && self.link.file_access().is_some() && followed.elapsed() >= Duration::from_secs(10 * 60) && !self.provider.vod_sources().is_empty() {
+            if !building
+                && self.link.file_access().is_some()
+                && followed.elapsed() >= Duration::from_secs(10 * 60)
+                && !self.provider.vod_sources().is_empty()
+            {
                 followed = Instant::now();
                 following_done = true;
-                for source in self.provider.vod_sources() { if let Err(e) = self.follow(&source) { eprintln!("shared: copying: {e}"); } }
+                let mut all = true;
+                for source in self.provider.vod_sources() {
+                    all &= self.follow(&source).unwrap_or_else(|e| {
+                        eprintln!("shared: copying: {e}");
+                        false
+                    });
+                }
+                self.matcher.followed.store(all, Ordering::Relaxed);
             }
             // Every minute; every 5 s only until the first follow pass (a fresh sign-in copies the
             // matches at once). While building, `followed` never updates, so keying off its elapsed
             // would spin claim()+catch_up_now() every 5 s forever — one account pull per iteration.
-            std::thread::sleep(Duration::from_secs(if following_done || building { 60 } else { 5 }));
+            // Embedded Android keeps the minute cadence even before the first follow: an account
+            // pull every 5 s through the whole launch defer would itself be startup churn. The
+            // exception is a sign-in catch-up window (see the epoch check above): bounded at
+            // five minutes, and it ends as soon as the first follow lands or this core builds.
+            let fast_catchup =
+                Instant::now() < catchup_until && !following_done && !building;
+            std::thread::sleep(Duration::from_secs(
+                if fast_catchup {
+                    5
+                } else if following_done || building || self.embedded_android() {
+                    60
+                } else {
+                    5
+                },
+            ));
         }
     }
 
@@ -83,104 +195,235 @@ impl Shared {
     /// Signed out there is no account table to guard: this core just builds locally (no lease, no snapshots).
     fn claim(&self) -> bool {
         self.link.catch_up_now();
-        let Some((_, _, me, _)) = self.link.file_access() else { return true };
+        let Some((_, _, me, _)) = self.link.file_access() else {
+            return true;
+        };
         let now = self.link.server_now();
         let mine = rank(self.link.role());
         let lease = self.link.shared("lease", "tmdb");
-        let holder = lease.as_ref().and_then(|l| l["holder"].as_str().map(str::to_string));
-        let until = lease.as_ref().and_then(|l| l["until"].as_i64()).unwrap_or(0);
+        let holder = lease
+            .as_ref()
+            .and_then(|l| l["holder"].as_str().map(str::to_string));
+        let until = lease
+            .as_ref()
+            .and_then(|l| l["until"].as_i64())
+            .unwrap_or(0);
         let their = lease.as_ref().and_then(|l| l["rank"].as_i64()).unwrap_or(0);
         let held_by_me = holder.as_deref() == Some(me.as_str());
-        let take = holder.is_none() || until < now || (!held_by_me && (mine > their || (mine == their && me < *holder.as_ref().unwrap() && until < now + LEASE_MS / 2)));
+        let take = holder.is_none()
+            || until < now
+            || (!held_by_me
+                && (mine > their
+                    || (mine == their
+                        && me < *holder.as_ref().unwrap()
+                        && until < now + LEASE_MS / 2)));
         let renew = held_by_me && until - now < LEASE_MS - 90_000;
-        if !(take || renew) { return held_by_me && until >= now; }
-        let name = format!("{}", self.link.shared("core", &me).and_then(|c| c["name"].as_str().map(str::to_string)).unwrap_or_else(|| "jasktv-core".into()));
+        if !(take || renew) {
+            return held_by_me && until >= now;
+        }
+        let name = format!(
+            "{}",
+            self.link
+                .shared("core", &me)
+                .and_then(|c| c["name"].as_str().map(str::to_string))
+                .unwrap_or_else(|| "jasktv-core".into())
+        );
         let value = json!({ "holder": me, "rank": mine, "name": name, "until": now + LEASE_MS, "role": self.link.role() });
-        if let Err(e) = self.link.put_record("lease", "tmdb", value) { eprintln!("shared: claim: {e}"); return false; }
+        if let Err(e) = self.link.put_record("lease", "tmdb", value) {
+            eprintln!("shared: claim: {e}");
+            return false;
+        }
         // Two cores can claim at once: the newer write wins at the server. Read back who holds it.
         self.link.catch_up_now();
-        self.link.shared("lease", "tmdb").and_then(|l| l["holder"].as_str().map(|h| h == me)).unwrap_or(false)
+        self.link
+            .shared("lease", "tmdb")
+            .and_then(|l| l["holder"].as_str().map(|h| h == me))
+            .unwrap_or(false)
     }
 
     /// The builder's side: the snapshot of [source]'s table in the account's files, when the table changed.
     fn publish(&self, source: &str) -> Result<(), String> {
         let (client, token, me, key) = self.link.file_access().ok_or("not signed in")?;
         let snap = self.link.shared("snap", source);
-        let base_now = snap.as_ref().filter(|s| s["by"].as_str() == Some(me.as_str())).and_then(|s| s["base_now"].as_i64()).unwrap_or(0);
-        let delta_now = snap.as_ref().and_then(|s| s["delta_now"].as_i64()).unwrap_or(base_now);
-        let base_at = snap.as_ref().and_then(|s| s["base_at"].as_i64()).unwrap_or(0);
+        let base_now = snap
+            .as_ref()
+            .filter(|s| s["by"].as_str() == Some(me.as_str()))
+            .and_then(|s| s["base_now"].as_i64())
+            .unwrap_or(0);
+        let delta_now = snap
+            .as_ref()
+            .and_then(|s| s["delta_now"].as_i64())
+            .unwrap_or(base_now);
+        let base_at = snap
+            .as_ref()
+            .and_then(|s| s["base_at"].as_i64())
+            .unwrap_or(0);
         let fresh_base = base_now == 0 || self.link.server_now() - base_at > BASE_EVERY_MS;
         let since = if fresh_base { 0 } else { base_now };
         // Anything new since the last file? (A delta with nothing in it isn't worth writing.)
         if !fresh_base {
             let mut any = false;
-            self.matcher.export(source, delta_now, |c| { if c.get("rows").and_then(Value::as_array).is_some_and(|r| !r.is_empty()) { any = true; } !any });
-            if !any { return Ok(()); }
+            self.matcher.export(source, delta_now, |c| {
+                if c.get("rows")
+                    .and_then(Value::as_array)
+                    .is_some_and(|r| !r.is_empty())
+                {
+                    any = true;
+                }
+                !any
+            });
+            if !any {
+                return Ok(());
+            }
         }
         let started = Instant::now();
-        let mut gz = GzEncoder::new(Vec::new(), Compression::new(6));
+        // Level 6 on a full-table base is seconds of CPU on an embedded TV; fast
+        // compression there (as the guide build does), default elsewhere.
+        let level = if self.embedded_android() {
+            Compression::fast()
+        } else {
+            Compression::new(6)
+        };
+        let mut gz = GzEncoder::new(Vec::new(), level);
         let mut now = 0i64;
         let mut rows = 0usize;
         self.matcher.export(source, since, |c| {
-            if let Some(n) = c.get("now").and_then(Value::as_i64) { now = n; }
-            rows += c.get("rows").and_then(Value::as_array).map(|r| r.len()).unwrap_or(0);
-            gz.write_all(c.to_string().as_bytes()).and_then(|_| gz.write_all(b"\n")).is_ok()
+            if let Some(n) = c.get("now").and_then(Value::as_i64) {
+                now = n;
+            }
+            rows += c
+                .get("rows")
+                .and_then(Value::as_array)
+                .map(|r| r.len())
+                .unwrap_or(0);
+            gz.write_all(c.to_string().as_bytes())
+                .and_then(|_| gz.write_all(b"\n"))
+                .is_ok()
         });
         let plain = gz.finish().map_err(|e| e.to_string())?;
-        let name = format!("tmdb-{}-{}", &source[..16.min(source.len())], if fresh_base { "base" } else { "delta" });
+        let name = format!(
+            "tmdb-{}-{}",
+            &source[..16.min(source.len())],
+            if fresh_base { "base" } else { "delta" }
+        );
         let sealed = crypto::seal_bytes(&key, "blob", &name, &plain);
-        client.put_blob(&token, &name, &sealed).map_err(|e| e.message)?;
+        client
+            .put_blob(&token, &name, &sealed)
+            .map_err(|e| e.message)?;
         let record = if fresh_base {
             json!({ "by": me, "base": name, "base_now": now, "base_at": self.link.server_now(), "delta": null, "delta_now": now })
         } else {
             let mut r = snap.unwrap_or_else(|| json!({}));
-            r["delta"] = json!(name); r["delta_now"] = json!(now);
+            r["delta"] = json!(name);
+            r["delta_now"] = json!(now);
             r
         };
         self.link.put_record("snap", source, record)?;
-        eprintln!("shared: wrote the {} ({} rows, {:.1} MB) in {:.0} s", if fresh_base { "base snapshot" } else { "changes" }, rows,
-            sealed.len() as f64 / 1e6, started.elapsed().as_secs_f64());
+        eprintln!(
+            "shared: wrote the {} ({} rows, {:.1} MB) in {:.0} s",
+            if fresh_base {
+                "base snapshot"
+            } else {
+                "changes"
+            },
+            rows,
+            sealed.len() as f64 / 1e6,
+            started.elapsed().as_secs_f64()
+        );
         Ok(())
     }
 
     /// A core that isn't the builder: copies the builder's table, directly when it answers, else from the snapshot.
-    fn follow(&self, source: &str) -> Result<(), String> {
-        let Some((holder, name)) = self.builder() else { return Ok(()) };
+    /// True: this core now has the builder's table.
+    fn follow(&self, source: &str) -> Result<bool, String> {
+        let Some((holder, name)) = self.builder() else {
+            return Ok(false);
+        };
         if let Some(core) = self.link.shared("core", &holder) {
             let secret = core["secret"].as_str().unwrap_or("");
             let port = core["port"].as_i64().unwrap_or(7000);
-            let mut bases: Vec<String> = core["addresses"].as_array().into_iter().flatten().filter_map(Value::as_str)
-                .map(|a| if a.contains(':') { format!("http://[{a}]:{port}") } else { format!("http://{a}:{port}") }).collect();
-            bases.extend(core["urls"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|u| u.trim_end_matches('/').to_string()));
+            let mut bases: Vec<String> = core["addresses"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(|a| {
+                    if a.contains(':') {
+                        format!("http://[{a}]:{port}")
+                    } else {
+                        format!("http://{a}:{port}")
+                    }
+                })
+                .collect();
+            bases.extend(
+                core["urls"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(|u| u.trim_end_matches('/').to_string()),
+            );
             let k = format!("peer:{holder}:{source}");
             for base in bases {
-                let agent = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(3)).timeout(Duration::from_secs(900)).build();
-                let Ok(resp) = agent.get(&format!("{base}/catalogue/{source}/tmdb?since={}", self.cursor(&k)))
-                    .set("Authorization", &format!("Bearer {secret}")).call() else { continue };
+                let agent = ureq::AgentBuilder::new()
+                    .timeout_connect(Duration::from_secs(3))
+                    .timeout(Duration::from_secs(900))
+                    .build();
+                let Ok(resp) = agent
+                    .get(&format!(
+                        "{base}/catalogue/{source}/tmdb?since={}",
+                        self.cursor(&k)
+                    ))
+                    .set("Authorization", &format!("Bearer {secret}"))
+                    .call()
+                else {
+                    continue;
+                };
                 let (rows, now) = self.import(resp.into_reader(), source)?;
-                if let Some(n) = now { self.set_cursor(&k, n); }
-                if rows > 0 { eprintln!("shared: copied {rows} rows from {name}"); }
-                return Ok(());
+                if let Some(n) = now {
+                    self.set_cursor(&k, n);
+                }
+                if rows > 0 {
+                    eprintln!("shared: copied {rows} rows from {name}");
+                }
+                return Ok(true);
             }
         }
         // The builder is out of reach: its snapshot in the account's files.
-        let Some(snap) = self.link.shared("snap", source) else { return Ok(()) };
+        let Some(snap) = self.link.shared("snap", source) else {
+            return Ok(false);
+        };
         let (client, token, _, key) = self.link.file_access().ok_or("not signed in")?;
         let by = snap["by"].as_str().unwrap_or("");
         let k = format!("snap:{by}:{source}");
         let mut at = self.cursor(&k);
-        for (file, upto) in [(snap["base"].as_str(), snap["base_now"].as_i64().unwrap_or(0)), (snap["delta"].as_str(), snap["delta_now"].as_i64().unwrap_or(0))] {
+        for (file, upto) in [
+            (
+                snap["base"].as_str(),
+                snap["base_now"].as_i64().unwrap_or(0),
+            ),
+            (
+                snap["delta"].as_str(),
+                snap["delta_now"].as_i64().unwrap_or(0),
+            ),
+        ] {
             let Some(file) = file else { continue };
             // The base: only when this core has nothing from it yet. The changes: when there's something newer.
-            if upto <= at || (file.ends_with("-base") && at > 0) { continue; }
-            let sealed = client.get_blob(&token, file).map_err(|e| e.message)?.ok_or("the snapshot is missing")?;
-            let plain = crypto::open_bytes(&key, "blob", file, &sealed).map_err(|e| e.0.to_string())?;
+            if upto <= at || (file.ends_with("-base") && at > 0) {
+                continue;
+            }
+            let sealed = client
+                .get_blob(&token, file)
+                .map_err(|e| e.message)?
+                .ok_or("the snapshot is missing")?;
+            let plain =
+                crypto::open_bytes(&key, "blob", file, &sealed).map_err(|e| e.0.to_string())?;
             let (rows, _) = self.import(GzDecoder::new(&plain[..]), source)?;
             at = upto;
             self.set_cursor(&k, at);
             eprintln!("shared: copied {rows} rows from the account's snapshot ({file})");
         }
-        Ok(())
+        Ok(at > 0)
     }
 
     /// Reads bulk chunk lines into the matcher (replacing rows: they're the builder's). (rows, the copy's "now").
@@ -188,9 +431,13 @@ impl Shared {
         let mut rows = 0;
         for line in std::io::BufReader::with_capacity(1 << 16, reader).lines() {
             let line = line.map_err(|e| e.to_string())?;
-            if line.trim().is_empty() { continue; }
+            if line.trim().is_empty() {
+                continue;
+            }
             let chunk: Value = serde_json::from_str(&line).map_err(|e| e.to_string())?;
-            if chunk.get("done").is_some_and(|d| d.as_bool() == Some(true)) { return Ok((rows, chunk["now"].as_i64())); }
+            if chunk.get("done").is_some_and(|d| d.as_bool() == Some(true)) {
+                return Ok((rows, chunk["now"].as_i64()));
+            }
             rows += self.matcher.import_chunk(source, &chunk, true);
         }
         Ok((rows, None))
@@ -198,8 +445,19 @@ impl Shared {
 
     /// For status: who builds and how fresh the account's copy is.
     pub fn status(&self) -> Value {
-        let snaps: HashMap<String, Value> = self.provider.vod_sources().into_iter()
-            .filter_map(|s| self.link.shared("snap", &s).map(|v| (s, json!({ "base_at": v["base_at"], "delta_now": v["delta_now"] })))).collect();
+        let snaps: HashMap<String, Value> = self
+            .provider
+            .vod_sources()
+            .into_iter()
+            .filter_map(|s| {
+                self.link.shared("snap", &s).map(|v| {
+                    (
+                        s,
+                        json!({ "base_at": v["base_at"], "delta_now": v["delta_now"] }),
+                    )
+                })
+            })
+            .collect();
         json!({ "builder": self.builder().map(|(id, name)| json!({ "id": id, "name": name })), "building": self.matcher.may_match.load(Ordering::SeqCst), "snapshots": snaps })
     }
 }

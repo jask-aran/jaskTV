@@ -85,7 +85,7 @@ fn watch_card(s: &mut State, card: usize) {
 
 /// The copy whose catch-up reaches back to `start`.
 fn catch_up(g: &Guide, card: usize, start: i64) -> Option<String> {
-    g.data.cards.get(card)?.copies.iter().map(|&i| &g.data.channels[i]).find(|ch| ch.days > 0 && g.now - start < ch.days * DAY).map(|ch| ch.key.clone())
+    g.data.cards.get(card)?.archive.as_ref().filter(|(_, days)| g.now - start < days * DAY).map(|(key, _)| key.clone())
 }
 
 fn film_reminder(g: &Guide, card: usize, x: &Prog) -> Reminder {
@@ -104,7 +104,7 @@ pub(super) fn page(s: &State, w: f32, h: f32) -> El {
 }
 
 fn kinds(s: &State) -> Vec<El> {
-    KINDS.iter().enumerate().map(|(i, name)| pick(format!("tv-kind-{i}"), name, s.live.kind as usize == i).tv().on_press(move |s: &mut State, tx: &mut Tx| { s.live.kind = i as u8; tx.instant(); })).collect()
+    KINDS.iter().enumerate().map(|(i, name)| pick(format!("tv-kind-{i}"), name, s.live.kind as usize == i).stop().on_press(move |s: &mut State, tx: &mut Tx| { s.live.kind = i as u8; tx.instant(); })).collect()
 }
 
 /// The rows the chosen kind asks for: (title, note, channels).
@@ -139,8 +139,8 @@ const LEAD: f32 = 74.0;
 fn wide_page(s: &State, p: Page) -> El {
     let g = &s.live;
     let homes = g.home_regions();
-    let end = row().gap(10.0).child(pick("tv-regions".into(), &homes.iter().map(|r| country(r)).collect::<Vec<_>>().join(", "), false).tv().on_press(|s: &mut State, tx: &mut Tx| sport::open_choose(s, tx)))
-        .child(pick("tv-all".into(), "All channels", false).tv().on_press(|s: &mut State, tx: &mut Tx| s.live_view(View::Channels, tx)));
+    let end = row().gap(10.0).child(pick("tv-regions".into(), &homes.iter().map(|r| country(r)).collect::<Vec<_>>().join(", "), false).stop().on_press(|s: &mut State, tx: &mut Tx| sport::open_choose(s, tx)))
+        .child(pick("tv-all".into(), "All channels", false).stop().on_press(|s: &mut State, tx: &mut Tx| s.live_view(View::Channels, tx)));
     let top = if p.wide() { row().w(p.width).gap(24.0).items_center().child(switch(s, p)).child(chips(p, "tv-kinds", kinds(s)).grow(1.0)).child(end) }
         else { col().gap(14.0).child(row().w(p.width).items_center().child(switch(s, p)).child(el().grow(1.0)).child(end)).child(chips(p, "tv-kinds", kinds(s))) };
     let mut page = scroll_page(p, 16.0).child(top);
@@ -164,10 +164,10 @@ fn wide_page(s: &State, p: Page) -> El {
         let key = format!("tv-rows-{title}");
         let most = if g.more.contains(&key) { usize::MAX } else if g.kind == 0 { 5 } else { 8 };
         let mut head = heading(&title, sub).h(38.0);
-        if g.kind == 0 && n == 0 { head = head.child(pick("tv-edit".into(), if mine { "Edit" } else { "Choose yours" }, false).h(30.0).fill(c(0x1D1D1D)).tv().on_press(|s: &mut State, tx: &mut Tx| open_picker(s, tx))); }
+        if g.kind == 0 && n == 0 { head = head.child(pick("tv-edit".into(), if mine { "Edit" } else { "Choose yours" }, false).h(30.0).fill(c(0x1D1D1D)).stop().on_press(|s: &mut State, tx: &mut Tx| open_picker(s, tx))); }
         if list.len() > most {
             let k = key.clone();
-            head = head.child(see_all(key.clone(), list.len()).tv().on_press(move |s: &mut State, tx: &mut Tx| { s.live.more.insert(k.clone()); tx.instant(); }));
+            head = head.child(see_all(key.clone(), list.len()).stop().on_press(move |s: &mut State, tx: &mut Tx| { s.live.more.insert(k.clone()); tx.instant(); }));
         }
         board = board.child(head);
         if list.is_empty() { board = board.child(label("Nothing on your channels right now.", 14.0, 400.0, c(DIM))); }
@@ -217,7 +217,7 @@ fn channel_row(s: &State, p: Page, card: usize, from: i64, scale: f32, focus: Op
         if on { tile = tile.border(2.0, c(PAPER)); }
         let wide = p.wide();
         if stop > g.now {
-            tile = tile.tv().on_press(move |s: &mut State, tx: &mut Tx| {
+            tile = tile.stop().on_press(move |s: &mut State, tx: &mut Tx| {
                 // A press chooses it for the panel; where there's no panel, it plays what's on.
                 if wide { s.live.programme = Some((card, start)); tx.instant(); }
                 else if live { watch_card(s, card); }
@@ -228,9 +228,9 @@ fn channel_row(s: &State, p: Page, card: usize, from: i64, scale: f32, focus: Op
     }
     if !any {
         line = line.child(row().key("prog-none").w(width).h(H).px(16.0).radius(10.0).items_center().fill(c(0x181818)).hover_fill(c(0x222222)).press_fill(c(0x2C2C2C)).cursor(Cursor::Pointer)
-            .child(label(if g.data.guide_loading { "Loading guide…".to_string() } else { format!("Watch {}", cd.name) }, 14.0, 500.0, c(DIM))).tv().on_press(move |s: &mut State| watch_card(s, card)));
+            .child(label(if g.data.guide_loading { "Loading guide…".to_string() } else { format!("Watch {}", cd.name) }, 14.0, 500.0, c(DIM))).stop().on_press(move |s: &mut State| watch_card(s, card)));
     }
-    let name = col().key("chan").w(LEAD).h(H).justify_center().cursor(Cursor::Pointer).help(format!("Watch {}", cd.name)).child(mark(s, cd, if cd.logo.is_some() { 58.0 } else { 66.0 }, 40.0, 12.5)).tv().on_press(move |s: &mut State| watch_card(s, card));
+    let name = col().key("chan").w(LEAD).h(H).justify_center().cursor(Cursor::Pointer).help(format!("Watch {}", cd.name)).child(mark(s, cd, if cd.logo.is_some() { 58.0 } else { 66.0 }, 40.0, 12.5)).stop().on_press(move |s: &mut State| watch_card(s, card));
     row().key(format!("tvrow-{}", cd.key)).w(p.width).child(name).child(line)
 }
 
@@ -253,7 +253,7 @@ fn programme(s: &State, p: Page, card: usize, x: &Prog, shown: &[usize]) -> El {
     let mut add = |b: El, key: &str, title: String, sub: String, f: Box<dyn Fn(&mut State, &mut Tx)>| {
         let l = line(Line { key: key.to_string(), title, sub, note: None, first, play: true });
         first = false;
-        b.child(l.tv().on_press(move |s: &mut State, tx: &mut Tx| f(s, tx)))
+        b.child(l.stop().on_press(move |s: &mut State, tx: &mut Tx| f(s, tx)))
     };
     if live {
         if let Some(key) = catch_up(g, card, x.0) {
@@ -275,7 +275,7 @@ fn programme(s: &State, p: Page, card: usize, x: &Prog, shown: &[usize]) -> El {
         let r = film_reminder(g, card, n);
         let set = s.reminded(&r.id);
         b = b.child(subheading(&format!("Next on {}", cd.name))).child(line(Line { key: "prog-next".into(), title: n.2.clone(), sub: clock(n.0), note: Some(if set { "Reminder set".into() } else { "Remind me".into() }), first: false, play: false })
-            .tv().on_press(move |s: &mut State, tx: &mut Tx| { s.toggle_reminder(r.clone()); tx.instant(); }));
+            .stop().on_press(move |s: &mut State, tx: &mut Tx| { s.toggle_reminder(r.clone()); tx.instant(); }));
     }
     let also: Vec<(usize, &Prog)> = shown.iter().filter(|&&i| i != card).filter_map(|&i| g.showing(i).map(|x| (i, x))).filter(|(_, y)| g.about(y).film == about.film && y.2 != x.2).take(2).collect();
     if !also.is_empty() {
@@ -283,7 +283,7 @@ fn programme(s: &State, p: Page, card: usize, x: &Prog, shown: &[usize]) -> El {
         for (i, y) in also {
             let start = y.0;
             b = b.child(line(Line { key: format!("also-{i}"), title: y.2.clone(), sub: format!("{}, {} left", g.data.cards[i].name, length(y.1 - g.now)), note: None, first: false, play: true })
-                .tv().on_press(move |s: &mut State, tx: &mut Tx| { s.live.programme = Some((i, start)); tx.instant(); }));
+                .stop().on_press(move |s: &mut State, tx: &mut Tx| { s.live.programme = Some((i, start)); tx.instant(); }));
         }
     }
     b
@@ -340,10 +340,10 @@ fn shelf_grid(s: &State, p: Page, x: Shelf, w: f32) -> Vec<El> {
     let mut head = heading(&x.title, x.sub);
     if x.cards.len() > most {
         let k = x.key;
-        head = head.child(see_all(format!("shelf-{k}"), x.cards.len()).tv().on_press(move |s: &mut State, tx: &mut Tx| { s.live.more.insert(k.to_string()); tx.instant(); }));
+        head = head.child(see_all(format!("shelf-{k}"), x.cards.len()).stop().on_press(move |s: &mut State, tx: &mut Tx| { s.live.more.insert(k.to_string()); tx.instant(); }));
     }
     let mut out = vec![head.w(w).h(38.0)];
-    let cards: Vec<El> = x.cards.into_iter().take(most).enumerate().map(|(n, x1)| poster_card(s, format!("{}-{n}", x.key), each, (each * 0.5625).floor(), &x1, false).tv().on_press(move |s: &mut State| (x1.open)(s))).collect();
+    let cards: Vec<El> = x.cards.into_iter().take(most).enumerate().map(|(n, x1)| poster_card(s, format!("{}-{n}", x.key), each, (each * 0.5625).floor(), &x1, false).stop().on_press(move |s: &mut State| (x1.open)(s))).collect();
     let mut cards = cards.into_iter().peekable();
     while cards.peek().is_some() { out.push(row().gap(12.0).children(cards.by_ref().take(cols).collect::<Vec<_>>())); }
     out
@@ -359,7 +359,7 @@ fn news(s: &State, p: Page, w: f32) -> Vec<El> {
     vec![heading("News", None).h(38.0), row().gap(12.0).children(list.into_iter().take(cols).map(|i| {
         grow(el().key(format!("news-{i}")).w(each).h(84.0).radius(12.0).center().fill(c(TILE_FILL)).hover_fill(c(0x222222)).press_fill(c(0x2B2B2B)).cursor(Cursor::Pointer).help(s.live.data.cards[i].name.clone()))
             .child({ let cd = &s.live.data.cards[i]; mark(s, cd, if cd.logo.is_some() { each * 0.5 } else { each - 28.0 }, 44.0, 15.0).align(Align::Center) })
-            .tv().on_press(move |s: &mut State| watch_card(s, i))
+            .stop().on_press(move |s: &mut State| watch_card(s, i))
     }))]
 }
 
@@ -373,7 +373,7 @@ fn phone_page(s: &State, p: Page) -> El {
         let key = format!("tv-rows-{title}");
         let most = if g.more.contains(&key) { usize::MAX } else if n == 0 { 6 } else { 4 };
         let mut head = heading(if mine { "On your channels" } else { &title }, sub).w(p.width).child(el().grow(1.0));
-        if n == 0 && g.kind == 0 { head = head.child(pick("tv-edit".into(), if mine { "Edit" } else { "Choose yours" }, false).h(30.0).tv().on_press(|s: &mut State, tx: &mut Tx| open_picker(s, tx))); }
+        if n == 0 && g.kind == 0 { head = head.child(pick("tv-edit".into(), if mine { "Edit" } else { "Choose yours" }, false).h(30.0).stop().on_press(|s: &mut State, tx: &mut Tx| open_picker(s, tx))); }
         page = page.child(head);
         for &card in list.iter().take(most) {
             let cd = &g.data.cards[card];
@@ -385,16 +385,16 @@ fn phone_page(s: &State, p: Page) -> El {
             let mut words = col().grow(1.0).shrink().gap(4.0).child(label(now.map(|x| x.2.clone()).unwrap_or_else(|| cd.name.clone()), 16.0, 600.0, c(INK)).truncate());
             words = words.child(label(now.map(|x| format!("{}, {} left", cd.name, length(x.1 - g.now))).unwrap_or_else(|| "Watch live".into()), 13.0, 400.0, c(DIM)).truncate());
             if let Some(x) = now { words = words.child(el().w_full().pt(3.0).child(bar(done_bar(g.now, x), 4.0))); }
-            page = page.child(row().key(format!("phone-{}", cd.key)).w(p.width).gap(12.0).items_center().cursor(Cursor::Pointer).press_scale(0.98).child(face).child(words).tv().on_press(move |s: &mut State| watch_card(s, card)));
+            page = page.child(row().key(format!("phone-{}", cd.key)).w(p.width).gap(12.0).items_center().cursor(Cursor::Pointer).press_scale(0.98).child(face).child(words).stop().on_press(move |s: &mut State| watch_card(s, card)));
         }
-        if list.len() > most { page = page.child(row().child(pick(format!("{key}-all"), &format!("See all {}", list.len()), false).tv().on_press(move |s: &mut State, tx: &mut Tx| { s.live.more.insert(key.clone()); tx.instant(); }))); }
+        if list.len() > most { page = page.child(row().child(pick(format!("{key}-all"), &format!("See all {}", list.len()), false).stop().on_press(move |s: &mut State, tx: &mut Tx| { s.live.more.insert(key.clone()); tx.instant(); }))); }
     }
     let shelves = [past_shelf(g).filter(|_| g.kind <= 2), loop_shelf(g).filter(|_| matches!(g.kind, 0 | 2 | 5))];
     for x in shelves.into_iter().flatten() {
-        let cards: Vec<El> = x.cards.into_iter().take(24).enumerate().map(|(n, x1)| poster_card(s, format!("{}-{n}", x.key), 168.0, 95.0, &x1, false).tv().on_press(move |s: &mut State| (x1.open)(s))).collect();
+        let cards: Vec<El> = x.cards.into_iter().take(24).enumerate().map(|(n, x1)| poster_card(s, format!("{}-{n}", x.key), 168.0, 95.0, &x1, false).stop().on_press(move |s: &mut State| (x1.open)(s))).collect();
         page = page.child(heading(&x.title, None).pt(6.0)).child(row().key(format!("shelf-{}", x.key)).w(p.width + 16.0).scroll_x().gap(10.0).pr(16.0).children(cards));
     }
-    page.child(row().pt(6.0).child(pick("tv-all".into(), "All channels", false).tv().on_press(|s: &mut State, tx: &mut Tx| s.live_view(View::Channels, tx))))
+    page.child(row().pt(6.0).child(pick("tv-all".into(), "All channels", false).stop().on_press(|s: &mut State, tx: &mut Tx| s.live_view(View::Channels, tx))))
 }
 
 // ---- a TV ---------------------------------------------------------------------------------------------------------------------------
@@ -404,12 +404,12 @@ fn tv_page(s: &State, p: Page, h: f32) -> El {
     let (lead, mine) = g.lead();
     let focus = g.chosen_programme(&lead);
     let tabs = row().w(p.width).items_center().gap(8.0).child(switch(s, p)).child(el().grow(1.0))
-        .child(pick("tv-edit".into(), if mine { "Edit your channels" } else { "Choose your channels" }, false).tv().on_press(|s: &mut State, tx: &mut Tx| open_picker(s, tx)))
-        .child(pick("tv-all".into(), "All channels", false).tv().on_press(|s: &mut State, tx: &mut Tx| s.live_view(View::Channels, tx)));
+        .child(pick("tv-edit".into(), if mine { "Edit your channels" } else { "Choose your channels" }, false).stop().on_press(|s: &mut State, tx: &mut Tx| open_picker(s, tx)))
+        .child(pick("tv-all".into(), "All channels", false).stop().on_press(|s: &mut State, tx: &mut Tx| s.live_view(View::Channels, tx)));
     let hero_h = 160.0;
     let above = if focus.is_some() { hero_h + 9.0 } else { 0.0 };
-    let mut rows = col().key("live-rows").w_full().h((h - super::super::header() - 24.0 - 9.0 - above - 3.0).max(120.0)).scroll(ScrollSpec { stick_bottom: false }).gap(4.0).pb(20.0);
-    let shelf = |title: String, line: String, cards: Vec<El>| col().key(line.clone()).w_full().child(label(title, 14.0, 700.0, c(INK)).pl(p.inset)).child(row().key(format!("{line}-cards")).w_full().scroll_x().scroll_margin(p.inset).gap(11.0).pt(9.0).pb(4.0).pl(p.inset).pr(48.0).children(cards));
+    let mut rows = col().key("live-rows").w_full().h((h - 8.0 - 24.0 - 9.0 - above - 3.0).max(120.0)).scroll(ScrollSpec { stick_bottom: false }).scroll_margin(32.0).gap(4.0).pb(20.0);
+    let shelf = |title: String, line: String, (first, last): (String, String), cards: Vec<El>| col().key(line.clone()).w_full().child(label(title, 14.0, 700.0, c(INK)).pl(p.inset)).child(ends(row().key(format!("{line}-cards")).w_full().scroll_x().scroll_margin(p.inset).gap(11.0).pt(9.0).pb(4.0).pl(p.inset).pr(48.0).children(cards), first, last));
     let cards: Vec<El> = lead.iter().take(40).map(|&i| {
         let cd = &g.data.cards[i];
         let now = g.showing(i);
@@ -421,18 +421,21 @@ fn tv_page(s: &State, p: Page, h: f32) -> El {
         let b = grows(col().key(me.clone()).w(165.0).gap(2.0).cursor(Cursor::Pointer)).child(grow_face(face, 9.0)).child(label(now.map(|x| x.2.clone()).unwrap_or_else(|| cd.name.clone()), 12.0, 600.0, c(INK)).truncate().pt(8.0))
             .child(label(if now.is_some() { cd.name.clone() } else { "Watch live".into() }, 11.0, 400.0, c(DIM)).truncate());
         let start = now.map_or(0, |x| x.0);
-        follow(b, "line-tv-mine", &me, move |s| s.live.programme = Some((i, start))).tv().on_press(move |s: &mut State| watch_card(s, i))
+        follow(b, "line-tv-mine", &me, move |s| s.live.programme = Some((i, start))).stop().on_press(move |s: &mut State| watch_card(s, i))
     }).collect();
-    if !cards.is_empty() { rows = rows.child(shelf(if mine { "On your channels".into() } else { format!("Main {} channels", g.home_regions().first().map(|r| country(r).to_string()).unwrap_or_default()) }, "line-tv-mine".into(), cards)); }
+    let at = |i: Option<&usize>| i.map(|&i| format!("mine-{}", g.data.cards[i].key)).unwrap_or_default();
+    if !cards.is_empty() { rows = rows.child(shelf(if mine { "On your channels".into() } else { format!("Main {} channels", g.home_regions().first().map(|r| country(r).to_string()).unwrap_or_default()) }, "line-tv-mine".into(), (at(lead.first()), at(lead.iter().take(40).last())), cards)); }
     for x in [past_shelf(g), loop_shelf(g)].into_iter().flatten() {
         let line = format!("line-tv-{}", x.key);
+        let last = x.cards.len().min(40).saturating_sub(1);
+        let stops = (format!("{}-0", x.key), format!("{}-{last}", x.key));
         let cards = x.cards.into_iter().take(40).enumerate().map(|(n, x1)| {
             let me = format!("{}-{n}", x.key);
-            follow(poster_card(s, me.clone(), 165.0, 93.0, &x1, true), &line, &me, |_| {}).tv().on_press(move |s: &mut State| (x1.open)(s))
+            follow(poster_card(s, me.clone(), 165.0, 93.0, &x1, true), &line, &me, |_| {}).stop().on_press(move |s: &mut State| (x1.open)(s))
         }).collect();
-        rows = rows.child(shelf(x.title, line, cards));
+        rows = rows.child(shelf(x.title, line, stops, cards));
     }
-    col().key("page").w_full().h_full().pt(super::super::header()).gap(9.0).child(tabs.ml(p.inset)).children(focus.map(|(card, x)| tv_hero(s, p, card, x, hero_h).ml(p.inset))).child(rows)
+    col().key("page").w_full().h_full().pt(8.0).gap(9.0).child(ends(tabs, "live-tab-0".into(), "tv-all".into()).ml(p.inset)).children(focus.map(|(card, x)| tv_hero(s, p, card, x, hero_h).ml(p.inset))).child(rows)
 }
 
 fn tv_hero(s: &State, p: Page, card: usize, x: &Prog, h: f32) -> El {
@@ -444,7 +447,7 @@ fn tv_hero(s: &State, p: Page, card: usize, x: &Prog, h: f32) -> El {
     let mut words = match (about.film, year) { (true, Some(y)) => format!("Film, {y}. "), (true, None) => "Film. ".into(), _ => String::new() };
     words.push_str(&format!("{} left", length(x.1 - g.now)));
     if let Some(n) = next { words.push_str(&format!(", then {} at {}", n.2, clock(n.0))); }
-    let button = |key: &str, t: String| el().key(key.to_string()).h(28.0).px(14.0).radius(14.0).center().fill(white(0.13)).press_fill(white(0.26)).cursor(Cursor::Pointer).child(label(t, 12.0, 600.0, c(INK)).truncate()).tv();
+    let button = |key: &str, t: String| el().key(key.to_string()).h(28.0).px(14.0).radius(14.0).center().fill(white(0.13)).press_fill(white(0.26)).cursor(Cursor::Pointer).child(label(t, 12.0, 600.0, c(INK)).truncate()).stop();
     let mut actions = row().gap(8.0);
     if let Some(key) = catch_up(g, card, x.0) {
         let (t, ch, start, end) = (x.2.clone(), cd.name.clone(), x.0, x.1);

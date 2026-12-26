@@ -66,6 +66,18 @@ async function route(request: Request, env: Env): Promise<Response> {
   if (method === "POST" && path === "/v1/pair/start") return pairStart(request, env);
   const take = /^\/v1\/pair\/([0-9A-Z]{8})\/take$/.exec(path);
   if (method === "POST" && take) return pairTake(request, env, take[1]);
+  const claimInvite = /^\/v1\/invite\/([0-9A-Z]{8})\/claim$/.exec(path);
+  if (method === "POST" && claimInvite) {
+    const body = await readJson<{ code?: unknown; secret?: unknown }>(request, 1024);
+    if (typeof body.code !== "string" || !/^[0-9A-Z]{8}$/.test(body.code) || typeof body.secret !== "string")
+      throw new HttpError(400, "bad_request", "A pairing code and secret are required");
+    const pairing = env.ACCOUNT.getByName("pair:" + body.code);
+    if (!await pairing.pairPending(await sha256(body.secret)))
+      throw new HttpError(404, "no_pairing", "Your sign-in request expired. Try again.");
+    if (!await env.ACCOUNT.getByName("invite:" + claimInvite[1]).inviteClaim(body.code))
+      throw new HttpError(409, "no_invite", "That invitation expired or is already in use.");
+    return json({ ok: true });
+  }
   if (path === "/admin") return adminPage();
   if (path.startsWith("/v1/admin/")) return adminApi(request, env, path);
 
@@ -125,6 +137,22 @@ async function route(request: Request, env: Env): Promise<Response> {
     if (body.records.length > RECORD_LIMITS.perPut) throw new HttpError(400, "rejected", "Too many records in one put");
     const records = body.records.map((r: any) => ({ id: String(r?.id ?? ""), stamp: String(r?.stamp ?? ""), data: typeof r?.data === "string" ? r.data : "" } as SyncRecord));
     return json(await account.putRecords(deviceId, records));
+  }
+  if (method === "POST" && path === "/v1/invite/start") {
+    const code = pairCode();
+    const { expiresAt } = await env.ACCOUNT.getByName("invite:" + code).inviteStart(userId + ":" + deviceId);
+    return json({ code, expiresAt });
+  }
+  const invite = /^\/v1\/invite\/([0-9A-Z]{8})$/.exec(path);
+  if (invite) {
+    const object = env.ACCOUNT.getByName("invite:" + invite[1]);
+    const owner = userId + ":" + deviceId;
+    if (method === "DELETE") return json({ ok: await object.inviteCancel(owner) });
+    if (method === "GET") {
+      const info = await object.inviteInfo(owner);
+      if (!info) throw new HttpError(404, "no_invite", "That invitation expired.");
+      return json(info);
+    }
   }
   const pair = /^\/v1\/pair\/([0-9A-Z]{8})$/.exec(path);
   if (method === "GET" && pair) {
@@ -448,10 +476,10 @@ async function pairTake(request: Request, env: Env, code: string): Promise<Respo
   return json(await env.ACCOUNT.getByName("pair:" + code).pairTake(await sha256(body.secret)));
 }
 
-/** Lets Android open /pair links straight in the app (the debug build, signed with the local debug key). */
+/** Lets Android open /pair links straight in the app (the legacy app and the Rune client, app.jasktv.rune). */
 function assetLinks(env: Env): Response {
   const fingerprints = (env.ANDROID_CERTS ?? "").split(",").map((s) => s.trim()).filter(Boolean);
-  return json(["app.jasktv", "app.jasktv.debug"].map((pkg) => ({
+  return json(["app.jasktv", "app.jasktv.debug", "app.jasktv.rune"].map((pkg) => ({
     relation: ["delegate_permission/common.handle_all_urls"],
     target: { namespace: "android_app", package_name: pkg, sha256_cert_fingerprints: fingerprints },
   })));

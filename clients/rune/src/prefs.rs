@@ -1,7 +1,15 @@
-//! The app's settings (the Settings page), kept in `%APPDATA%\jaskTV\rune.json` natively. The browser keeps them for
-//! the visit only.
+//! The app's settings (the Settings page), kept in `%APPDATA%\jaskTV\rune.json` natively and in
+//! `<Context.getFilesDir()>/rune.json` on Android. The browser keeps them for the visit only.
+//!
+//! Writes are atomic (a temporary file in the settings folder, fsynced, then renamed over the old
+//! file), so a crash or full disk leaves the previous settings readable. A file that cannot be
+//! parsed is kept beside it as `rune.json.invalid` before the first replacement, and write errors
+//! are returned to callers instead of being swallowed.
 
 use serde::{Deserialize, Serialize};
+use serde_json::{Map as JsonMap, Value as JsonValue};
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -12,7 +20,25 @@ pub struct Prefs {
     pub glass: u8,
     /// The coloured background: 0 moving, 1 still, 2 off.
     pub background: u8,
+    /// The user explicitly chose a background in Settings. Files saved before this field
+    /// existed read false (no choice was ever recorded), so TV / Android-arm32 builds can
+    /// default the background Off until the user picks Moving or Still (see
+    /// `effective_background`); desktop and arm64 Android keep the Moving default.
+    pub background_chosen: bool,
     pub reduce_motion: bool,
+    /// Poster titles under card artwork: None = the platform default (shown off TV, hidden
+    /// on TV; see `show_card_titles`), Some(v) = the user's explicit choice.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub show_card_titles: Option<bool>,
+    /// How much a hovered/focused card grows, as a percentage (8 = 1.08x), or None until chosen:
+    /// the selector offers 8/10/12/15% and the default is 8% on every platform
+    /// (see `card_grow_percent`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub card_grow: Option<u8>,
+    /// TV navigation sounds (focus ticks / select). Off silences the app's own ticks (device volume still applies).
+    pub nav_sounds: bool,
+    /// TV rotating carousels: keep focus at the start of a shelf and rotate the shelf underneath. Grids unchanged.
+    pub rotate_carousels: bool,
     pub autoplay: bool,
     /// File default, English, original.
     pub audio_language: u8,
@@ -24,12 +50,26 @@ pub struct Prefs {
     pub match_frame_rate: bool,
     /// Player aspect: false = fit content (the whole picture, letterboxed), true = fill (cropped to the screen).
     pub fill: bool,
+    /// Memory for the film being played, in MB; 0 is this device's usual (`film_memory`). On a phone, `memory_mobile`
+    /// is for mobile data.
+    pub memory: u32,
+    pub memory_mobile: u32,
+    /// Desktop: also copy what is streamed to disk, up to 4 GB a film.
+    pub disk_cache: bool,
     /// Player volume as a gain (1.0 = 100%; the slider/boost range is 0..2).
     pub volume: f32,
     /// Last API keys entered on this device, kept so they can be transferred to a connected
     /// server that has none yet (the accountless hand-off; signed-in cores sync them as records).
     pub tmdb_key: String,
     pub omdb_key: String,
+    /// Library genre filter: false = match any selected genre (OR), true = require every selected genre (AND).
+    pub genre_match_all: bool,
+    /// Library filters start with anime included.
+    pub anime_default: bool,
+    /// Library filters start with NSFW titles shown (false hides them).
+    pub nsfw_default: bool,
+    /// Continue Watching uses the older separate poster and episode cards instead of the combined card.
+    pub continue_pair: bool,
     /// The family PIN, kept as a hash (`pin_hash`), or empty when none is set.
     pub pin: String,
     /// Live TV categories hidden behind the PIN.
@@ -52,6 +92,15 @@ pub struct Prefs {
 #[serde(default)]
 pub struct Reminder { pub id: String, pub title: String, pub at: i64, pub keys: Vec<String> }
 
+/// The sizes Settings offers for a film's memory (MB), and the usual one. Less on mobile data, so stopping early
+/// hasn't paid for minutes never watched.
+pub fn memory_options(mobile: bool) -> (&'static [u32], u32) {
+    if !cfg!(target_os = "android") { (&[128, 256, 448, 768, 1024, 2048], 448) }
+    else if crate::ui::tv_layout() { (&[100, 150, 200, 300], 150) }
+    else if mobile { (&[64, 96, 128, 256], 96) }
+    else { (&[128, 256, 384, 512, 768], 256) }
+}
+
 /// A hash of a PIN, so the settings file doesn't hold it as written. The same hash the Compose app
 /// syncs (SHA-256 of "opentv-pin::<pin>"), so a PIN set here unlocks there and the other way round.
 pub fn pin_hash(pin: &str) -> String {
@@ -59,32 +108,638 @@ pub fn pin_hash(pin: &str) -> String {
     Sha256::digest(format!("opentv-pin::{pin}").as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
 }
 
-impl Default for Prefs {
-    fn default() -> Self { Prefs { size: 0, glass: 1, background: 0, reduce_motion: false, autoplay: true, audio_language: 0, source_height: 0, subtitles: 0, match_frame_rate: true, fill: false, volume: 1.0, tmdb_key: String::new(), omdb_key: String::new(), pin: String::new(), hidden: Vec::new(), hidden_unlocked: false, reminders: Vec::new(), remind_teams: Vec::new(), welcomed: false, server_base: String::new(), server_secret: String::new() } }
+/// The preference keys shared through core's `/api/settings` (`st` records). Glass is not one: how
+/// much a screen can blur is that device's own business, so it lives in this device's file only.
+pub const ENROLLED_KEYS: [&str; 6] = [
+    "desktop.uiScale",
+    "desktop.subtitles",
+    "desktop.sourceHeight",
+    "desktop.audioLanguage",
+    "pinHash",
+    "hiddenCategories",
+];
+
+/// Shared `desktop.uiScale` strings (`auto`, `1.0`, `1.15`, ...). Compared numerically when
+/// reading, so `1` from an older Rune build equals `1.0` and is not rewritten unnecessarily.
+pub fn enrolled_scale_value(size: u32) -> String {
+    match size {
+        0 => "auto".into(),
+        100 => "1.0".into(),
+        115 => "1.15".into(),
+        130 => "1.3".into(),
+        150 => "1.5".into(),
+        other => {
+            let value = other as f64 / 100.0;
+            format!("{value}")
+        }
+    }
 }
 
-#[cfg(target_os = "android")]
-fn path() -> Option<std::path::PathBuf> { Some(rune::android::files_dir()?.join("rune.json")) }
+pub fn enrolled_scale_pref(raw: &str) -> Option<u32> {
+    let raw = raw.trim();
+    if raw.eq_ignore_ascii_case("auto") { return Some(0); }
+    let value = raw.parse::<f64>().ok()?;
+    if !value.is_finite() || value <= 0.0 { return None; }
+    let percent = (value * 100.0).round();
+    if !(1.0..=1000.0).contains(&percent) { return None; }
+    Some(percent as u32)
+}
 
-#[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
-fn path() -> Option<std::path::PathBuf> {
-    let base = std::env::var_os("APPDATA").or_else(|| std::env::var_os("XDG_CONFIG_HOME")).map(std::path::PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config")))?;
-    Some(base.join("jaskTV").join("rune.json"))
+/// This device's enrolled settings, in the canonical shared vocabulary.
+pub fn enrolled_map(p: &Prefs) -> JsonMap<String, JsonValue> {
+    let mut m = JsonMap::new();
+    m.insert("desktop.uiScale".into(), JsonValue::String(enrolled_scale_value(p.size)));
+    m.insert("desktop.subtitles".into(), serde_json::json!(p.subtitles));
+    m.insert("desktop.sourceHeight".into(), serde_json::json!(p.source_height));
+    m.insert("desktop.audioLanguage".into(), serde_json::json!(p.audio_language));
+    m.insert("pinHash".into(), if p.pin.is_empty() { JsonValue::Null } else { JsonValue::String(p.pin.clone()) });
+    m.insert("hiddenCategories".into(), serde_json::json!(p.hidden));
+    m
+}
+
+/// Whether a shared value already means the same thing as `p`'s local setting. Used to avoid
+/// unnecessary writes and to recognize when core has caught up with a local change.
+pub fn enrolled_value_matches(key: &str, p: &Prefs, remote: &JsonValue) -> bool {
+    match key {
+        "desktop.uiScale" => remote.as_str().and_then(enrolled_scale_pref) == Some(p.size),
+        "desktop.subtitles" => remote.as_u64() == Some(p.subtitles as u64),
+        "desktop.sourceHeight" => remote.as_u64() == Some(p.source_height as u64),
+        "desktop.audioLanguage" => remote.as_u64() == Some(p.audio_language as u64),
+        "pinHash" => match remote {
+            JsonValue::Null => p.pin.is_empty(),
+            JsonValue::String(s) => *s == p.pin,
+            _ => false,
+        },
+        "hiddenCategories" => remote.as_array().is_some_and(|a| {
+            let remote: BTreeSet<&str> = a.iter().filter_map(JsonValue::as_str).collect();
+            let local: BTreeSet<&str> = p.hidden.iter().map(String::as_str).collect();
+            remote == local
+        }),
+        _ => false,
+    }
+}
+
+/// Whether the local setting has its default/unset value (the meaning of an omitted shared key).
+pub fn enrolled_matches_default(key: &str, p: &Prefs) -> bool {
+    let defaults = enrolled_map(&Prefs::default());
+    defaults.get(key).is_some_and(|v| enrolled_value_matches(key, p, v))
+}
+
+fn apply_enrolled_value(p: &mut Prefs, key: &str, remote: &JsonValue) -> bool {
+    match key {
+        "desktop.uiScale" => {
+            let Some(size) = remote.as_str().and_then(enrolled_scale_pref) else { return false };
+            if size != p.size { p.size = size; true } else { false }
+        }
+        "desktop.subtitles" => {
+            let Some(n) = remote.as_u64() else { return false };
+            let n = n.min(2) as u8;
+            if n != p.subtitles { p.subtitles = n; true } else { false }
+        }
+        "desktop.sourceHeight" => {
+            let Some(n) = remote.as_u64().and_then(|n| u32::try_from(n).ok()) else { return false };
+            if n != p.source_height { p.source_height = n; true } else { false }
+        }
+        "desktop.audioLanguage" => {
+            let Some(n) = remote.as_u64() else { return false };
+            let n = n.min(2) as u8;
+            if n != p.audio_language { p.audio_language = n; true } else { false }
+        }
+        "pinHash" => {
+            let Some(s) = remote.as_str() else { return false };
+            if s != p.pin { p.pin = s.to_string(); true } else { false }
+        }
+        "hiddenCategories" => {
+            let Some(a) = remote.as_array() else { return false };
+            let remote_set: BTreeSet<&str> = a.iter().filter_map(JsonValue::as_str).collect();
+            let local_set: BTreeSet<&str> = p.hidden.iter().map(String::as_str).collect();
+            if remote_set != local_set {
+                p.hidden = a.iter().filter_map(JsonValue::as_str).map(str::to_string).collect();
+                true
+            } else { false }
+        }
+        _ => false,
+    }
+}
+
+/// Applies a core deletion/removal (an omitted or null shared key) to its default/unset value.
+fn apply_enrolled_default(p: &mut Prefs, key: &str) -> bool {
+    match key {
+        "desktop.uiScale" => if p.size != 0 { p.size = 0; true } else { false },
+        "desktop.subtitles" => if p.subtitles != 0 { p.subtitles = 0; true } else { false },
+        "desktop.sourceHeight" => if p.source_height != 0 { p.source_height = 0; true } else { false },
+        "desktop.audioLanguage" => if p.audio_language != 0 { p.audio_language = 0; true } else { false },
+        "pinHash" => if !p.pin.is_empty() { p.pin.clear(); true } else { false },
+        "hiddenCategories" => if !p.hidden.is_empty() { p.hidden.clear(); true } else { false },
+        _ => false,
+    }
+}
+
+/// Applies one `/api/settings` `values` reply. `cache` is the last raw reply (None before the
+/// first one); it is never filled optimistically from a local POST, so `dirty` clears only when
+/// core actually echoes the local value (including an omitted/null key echoing a deletion).
+/// A key core previously held but now omits/nulls is treated as deleted and reset to default.
+/// Returns whether any preference changed and should be applied/saved.
+pub fn apply_enrolled_response(
+    p: &mut Prefs,
+    dirty: &mut BTreeSet<String>,
+    cache: &mut Option<JsonMap<String, JsonValue>>,
+    values: &JsonMap<String, JsonValue>,
+) -> bool {
+    let first_reply = cache.is_none();
+    let previous = cache.clone().unwrap_or_default();
+    let mut next_cache = JsonMap::new();
+    let mut changed = false;
+    for key in ENROLLED_KEYS {
+        let remote = values.get(key).filter(|v| !v.is_null());
+        if let Some(remote) = remote {
+            next_cache.insert(key.to_string(), remote.clone());
+            if dirty.contains(key) {
+                if enrolled_value_matches(key, p, remote) { dirty.remove(key); }
+            } else if apply_enrolled_value(p, key, remote) {
+                changed = true;
+            }
+        } else if dirty.contains(key) {
+            // Omitted/null is core's echo of clearing a value when the local side is unset.
+            if enrolled_matches_default(key, p) { dirty.remove(key); }
+        } else if !first_reply && previous.contains_key(key) {
+            // Core held this key before and now removed it: apply the deletion locally.
+            if apply_enrolled_default(p, key) { changed = true; }
+        }
+        // Absent key: leave it out of next_cache (no value held by core), preserving local
+        // non-default values on a first reply so they can be enrolled if seeding is allowed.
+    }
+    *cache = Some(next_cache);
+    changed
+}
+
+/// Which shared keys a reply should upload: keys whose local value differs from core's last
+/// actual reply, plus (while `allow_seed` is on, or when locally changed) non-default values
+/// core does not hold yet. Missing keys with default local values mean deletion/default and are
+/// not sent again. Never mutates dirty/cache, so a failed POST retries on the next reply.
+pub fn enrolled_diff(
+    p: &Prefs,
+    cache: &JsonMap<String, JsonValue>,
+    dirty: &BTreeSet<String>,
+    allow_seed: bool,
+) -> JsonMap<String, JsonValue> {
+    let now = enrolled_map(p);
+    let defaults = enrolled_map(&Prefs::default());
+    let mut diff = JsonMap::new();
+    for key in ENROLLED_KEYS {
+        let Some(value) = now.get(key) else { continue };
+        match cache.get(key) {
+            Some(remote) => {
+                if !enrolled_value_matches(key, p, remote) {
+                    diff.insert(key.to_string(), value.clone());
+                }
+            }
+            None => {
+                let is_default = defaults.get(key) == Some(value);
+                if !is_default && (dirty.contains(key) || allow_seed) {
+                    diff.insert(key.to_string(), value.clone());
+                }
+            }
+        }
+    }
+    diff
 }
 
 impl Prefs {
-    pub fn load() -> Prefs {
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(p) = path().and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice(&b).ok()) { return p; }
-        Prefs::default()
+    /// Keeps stored enum values inside the ranges the UI offers. Only invalid/out-of-range
+    /// values change (e.g. a bad `glass: 7` becomes Solid instead of highlighting no segment);
+    /// every valid value and all other fields are preserved verbatim.
+    pub fn normalize(&mut self) {
+        self.glass = self.glass.min(2);
+        self.background = self.background.min(2);
+        self.audio_language = self.audio_language.min(2);
+        self.subtitles = self.subtitles.min(2);
+        self.volume = if self.volume.is_finite() { self.volume.clamp(0.0, 2.0) } else { 1.0 };
     }
 
-    pub fn save(&self) {
+    /// The memory a film may take here, in MB: the choice made, or what suits the device.
+    pub fn film_memory(&self, mobile: bool) -> u32 {
+        let (options, usual) = memory_options(mobile);
+        let chosen = if mobile { self.memory_mobile } else { self.memory };
+        if options.contains(&chosen) { chosen } else { usual }
+    }
+
+    /// Card focus growth percentage. An explicit choice wins on every platform; until then
+    /// every platform defaults to 8% (same selector, same default). The selector steps are
+    /// 8/10/12/15: values saved by older builds below the new minimum (3/4/6) snap up to 8,
+    /// values above the maximum snap down to 15, and any value between steps snaps to the
+    /// nearest step, so the percentage actually applied always matches the step Settings
+    /// highlights.
+    pub fn card_grow_percent(&self, _tv: bool) -> u8 {
+        let v = self.card_grow.unwrap_or(8).clamp(8, 15);
+        let mut best = 8u8;
+        let mut best_dist = u8::MAX;
+        for step in [8u8, 10, 12, 15] {
+            let d = step.abs_diff(v);
+            if d < best_dist { best_dist = d; best = step; }
+        }
+        best
+    }
+
+    /// Whether poster titles show under card artwork: an explicit choice wins, otherwise
+    /// they show off TV (desktop/phone) and stay hidden on TV, as before.
+    pub fn show_card_titles(&self, tv: bool) -> bool { self.show_card_titles.unwrap_or(!tv) }
+
+    /// The Animated background that actually applies. An explicit Settings choice wins
+    /// always; until then TV layouts and Android arm32 builds (Fire TV) default Off (2),
+    /// so the waves shader is never loaded or animated there, while desktop and arm64
+    /// Android (phone) keep the Moving default (0) exactly as before.
+    pub fn effective_background(&self, tv: bool) -> u8 {
+        #[cfg(target_os = "android")]
+        let tv = tv || crate::android::characteristics_tv();
+        // Old settings files predate background_chosen: their saved background=0 was the old
+        // default and takes the new TV/arm32 Off default, but an explicit saved Still (1) or Off
+        // (2) must be preserved rather than silently reset on upgrade.
+        if !self.background_chosen && (tv || cfg!(all(target_os = "android", target_arch = "arm"))) && self.background == 0 { 2 } else { self.background.min(2) }
+    }
+
+    /// The settings file path on this device, or None when the platform has no persistent
+    /// location (the browser build keeps settings for the visit only, and Android can only
+    /// miss its files directory if `ViewBridge::bind` did not capture it before startup).
+    pub fn path() -> Option<PathBuf> {
+        #[cfg(target_os = "android")]
+        { return Some(rune::android::files_dir()?.join("rune.json")); }
+        #[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
+        {
+            let base = std::env::var_os("APPDATA").or_else(|| std::env::var_os("XDG_CONFIG_HOME")).map(PathBuf::from)
+                .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
+            return Some(base.join("jaskTV").join("rune.json"));
+        }
+        #[cfg(target_arch = "wasm32")]
+        { None }
+    }
+
+    /// Reads the settings and reports why defaults were used when reading/parsing failed.
+    /// Missing first-run file is normal and has no note. A corrupt file is left untouched
+    /// until the next save, which first moves it to `rune.json.invalid`.
+    pub fn load_checked() -> (Prefs, Option<String>) {
+        #[cfg(target_arch = "wasm32")]
+        { return (Prefs::default(), None); }
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(p) = path() {
-            if let Some(dir) = p.parent() { let _ = std::fs::create_dir_all(dir); }
-            if let Ok(b) = serde_json::to_vec_pretty(self) { let _ = std::fs::write(p, b); }
+        {
+            let Some(p) = Self::path() else {
+                return (Prefs::default(), Some("No settings folder is available on this device; changes this session can't be saved.".into()));
+            };
+            tighten_existing_permissions(&p);
+            match std::fs::read(&p) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Prefs::default(), None),
+                Err(e) => (Prefs::default(), Some(format!("Couldn't read settings ({}); using defaults: {e}", p.display()))),
+                Ok(bytes) => match serde_json::from_slice::<Prefs>(&bytes) {
+                    Ok(mut prefs) => { prefs.normalize(); (prefs, None) }
+                    Err(e) => (Prefs::default(), Some(format!("Settings file couldn't be parsed; using defaults: {e}. The existing file is kept as a backup on the next save."))),
+                },
+            }
         }
     }
+
+    pub fn load() -> Prefs { Self::load_checked().0 }
+
+    /// Saves atomically: create the folder, write+sync a sibling temporary file, then rename it
+    /// over the settings file. Returns a printable error instead of swallowing it. An existing
+    /// unreadable file is moved to `rune.json.invalid` (or `.invalid.N`) before replacement.
+    pub fn try_save(&self) -> Result<(), String> {
+        #[cfg(target_arch = "wasm32")]
+        { return Ok(()); }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let Some(p) = Self::path() else {
+                return Err("No settings folder is available on this device".into());
+            };
+            self.write_atomic(&p)
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn write_atomic(&self, path: &Path) -> Result<(), String> {
+        let Some(dir) = path.parent() else {
+            return Err(format!("Settings path {} has no folder", path.display()));
+        };
+        ensure_private_dir(dir)?;
+        let mut normalized = self.clone();
+        normalized.normalize();
+        let bytes = serde_json::to_vec_pretty(&normalized).map_err(|e| format!("Couldn't encode settings: {e}"))?;
+        // Read and preserve an unreadable existing file as a copy before replacing it. A failed
+        // save below leaves the original in place; nothing is moved away destructively.
+        if path.exists() {
+            let existing = std::fs::read(path).map_err(|e| format!("Couldn't read existing settings before saving: {e}"))?;
+            if serde_json::from_slice::<Prefs>(&existing).is_err() {
+                let backup = backup_invalid(path, &existing)?;
+                eprintln!("jasktv: kept unreadable settings as {}", backup.display());
+            }
+        }
+        let tmp = temp_path(dir);
+        if let Err(e) = write_private_new(&tmp, &bytes) {
+            return Err(format!("Couldn't save settings to {}: {e}", path.display()));
+        }
+        if let Err(e) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("Couldn't save settings to {}: {e}", path.display()));
+        }
+        Ok(())
+    }
+
+    /// Saves and logs any error (the original API for callers outside the Settings page).
+    /// Settings changes use `try_save` so the error is shown on the Settings page too.
+    pub fn save(&self) {
+        if let Err(e) = self.try_save() { eprintln!("jasktv: couldn't save settings: {e}"); }
+    }
+}
+
+/// Best-effort tightening of old on-disk settings created before the private-mode writes:
+/// the settings folder becomes 0700 and an existing regular settings file 0600. Symlinks are
+/// left alone (a later save replaces them with a private regular file).
+#[cfg(not(target_arch = "wasm32"))]
+fn tighten_existing_permissions(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Some(dir) = path.parent() {
+            if let Ok(meta) = std::fs::symlink_metadata(dir) {
+                if meta.file_type().is_dir() && meta.permissions().mode() & 0o777 != 0o700 {
+                    let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+                }
+            }
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(path) {
+            if meta.file_type().is_file() && meta.permissions().mode() & 0o777 != 0o600 {
+                let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn ensure_private_dir(dir: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("Couldn't create settings folder {}: {e}", dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let metadata = std::fs::metadata(dir).map_err(|e| format!("Couldn't inspect settings folder {}: {e}", dir.display()))?;
+        if metadata.permissions().mode() & 0o777 != 0o700 {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+                .map_err(|e| format!("Couldn't protect settings folder {}: {e}", dir.display()))?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn write_private_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    let result = (|| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        file.write_all(bytes)?;
+        file.sync_all()
+    })();
+    drop(file);
+    if result.is_err() {
+        // `create_new` succeeded, so this file belongs to this invocation.
+        let _ = std::fs::remove_file(path);
+    }
+    result
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn backup_invalid(path: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    for n in 0..1000 {
+        let name = if n == 0 { "rune.json.invalid".to_string() } else { format!("rune.json.invalid.{n}") };
+        let candidate = dir.join(name);
+        match write_private_new(&candidate, bytes) {
+            Ok(()) => return Ok(candidate),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("Couldn't preserve unreadable settings as {}: {e}", candidate.display())),
+        }
+    }
+    Err(format!("Couldn't choose a backup name for unreadable settings in {}", dir.display()))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn temp_path(dir: &Path) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos()).unwrap_or(0);
+    dir.join(format!(".rune.json.tmp-{}-{seq}-{nanos}", std::process::id()))
+}
+
+impl Default for Prefs {
+    fn default() -> Self { Prefs { size: 0, glass: 1, background: 0, background_chosen: false, reduce_motion: false, show_card_titles: None, card_grow: None, nav_sounds: true, rotate_carousels: false, autoplay: true, audio_language: 0, source_height: 0, subtitles: 0, match_frame_rate: true, fill: false, memory: 0, memory_mobile: 0, disk_cache: false, volume: 1.0, tmdb_key: String::new(), omdb_key: String::new(), genre_match_all: false, anime_default: true, nsfw_default: false, continue_pair: false, pin: String::new(), hidden: Vec::new(), hidden_unlocked: false, reminders: Vec::new(), remind_teams: Vec::new(), welcomed: false, server_base: String::new(), server_secret: String::new() } }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("jasktv-prefs-test-{}-{tag}-{}", std::process::id(), {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static N: AtomicU64 = AtomicU64::new(0);
+            N.fetch_add(1, Ordering::Relaxed)
+        }));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn normalize_clamps_only_invalid_values() {
+        let mut p = Prefs { glass: 9, background: 7, size: 125, audio_language: 4, subtitles: 9, volume: 3.5, ..Default::default() };
+        p.normalize();
+        assert_eq!((p.glass, p.background, p.size), (2, 2, 125));
+        assert_eq!((p.audio_language, p.subtitles, p.volume), (2, 2, 2.0));
+        let mut ok = Prefs { size: 150, glass: 0, background: 1, audio_language: 1, subtitles: 2, volume: 0.5, ..Default::default() };
+        let before = ok.clone();
+        ok.normalize();
+        assert_eq!(ok, before);
+    }
+
+    #[test]
+    fn load_legacy_json_fills_defaults_and_roundtrips() {
+        let raw = br#"{"size":130,"glass":0,"background":2,"show_card_titles":false,"card_grow":10,"hidden":["News"],"pin":"abc"}"#;
+        let mut p: Prefs = serde_json::from_slice(raw).unwrap();
+        p.normalize();
+        assert_eq!(p.size, 130);
+        assert_eq!(p.glass, 0);
+        assert_eq!(p.background, 2);
+        assert!(!p.background_chosen);
+        assert_eq!(p.show_card_titles, Some(false));
+        assert_eq!(p.card_grow, Some(10));
+        assert!(p.nav_sounds);
+        assert_eq!(p.hidden, vec!["News".to_string()]);
+        let bytes = serde_json::to_vec_pretty(&p).unwrap();
+        let back: Prefs = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(back, p);
+    }
+
+    #[test]
+    fn effective_background_and_card_grow_stay_in_range() {
+        let p = Prefs { background: 9, background_chosen: true, ..Default::default() };
+        assert_eq!(p.effective_background(false), 2);
+        let p = Prefs { card_grow: Some(99), ..Default::default() };
+        assert_eq!(p.card_grow_percent(false), 15);
+    }
+
+    #[test]
+    fn enrolled_scale_uses_shared_vocabulary() {
+        assert_eq!(enrolled_scale_value(100), "1.0");
+        assert_eq!(enrolled_scale_value(130), "1.3");
+        assert_eq!(enrolled_scale_value(0), "auto");
+        assert_eq!(enrolled_scale_pref("1"), Some(100));
+        assert_eq!(enrolled_scale_pref("1.15"), Some(115));
+        assert_eq!(enrolled_scale_pref("auto"), Some(0));
+        let default = Prefs::default();
+        assert!(enrolled_value_matches("desktop.uiScale", &default, &serde_json::json!("auto")));
+    }
+
+    #[test]
+    fn dirty_change_clears_only_on_actual_echo_and_diff_retries_until_then() {
+        let mut p = Prefs { subtitles: 0, ..Default::default() };
+        let mut dirty = BTreeSet::new();
+        dirty.insert("desktop.subtitles".to_string());
+        let mut cache = None;
+        assert!(enrolled_diff(&p, &JsonMap::new(), &dirty, false).is_empty(), "wait for first reply");
+
+        let mut stale = JsonMap::new();
+        stale.insert("desktop.subtitles".into(), serde_json::json!(2));
+        assert!(!apply_enrolled_response(&mut p, &mut dirty, &mut cache, &stale));
+        assert_eq!(p.subtitles, 0, "a late reply must not revert the value just chosen");
+        assert!(dirty.contains("desktop.subtitles"));
+        let diff = enrolled_diff(&p, cache.as_ref().unwrap(), &dirty, true);
+        assert_eq!(diff.get("desktop.subtitles"), Some(&serde_json::json!(0)));
+        // A failed POST is retried because diff/cache/dirty were not optimistically updated.
+        let retry = enrolled_diff(&p, cache.as_ref().unwrap(), &dirty, true);
+        assert_eq!(retry, diff);
+        // Another stale GET still changes nothing and still does not clear dirty.
+        assert!(!apply_enrolled_response(&mut p, &mut dirty, &mut cache, &stale));
+        assert!(dirty.contains("desktop.subtitles"));
+        // Only core actually echoing the local value clears dirty and stops sending it.
+        let mut echo = JsonMap::new();
+        echo.insert("desktop.subtitles".into(), serde_json::json!(0));
+        assert!(!apply_enrolled_response(&mut p, &mut dirty, &mut cache, &echo));
+        assert!(!dirty.contains("desktop.subtitles"));
+        assert!(enrolled_diff(&p, cache.as_ref().unwrap(), &dirty, true).is_empty());
+    }
+
+    #[test]
+    fn glass_stays_on_this_device() {
+        let mut p = Prefs { glass: 1, ..Default::default() };
+        assert!(!enrolled_map(&p).contains_key("desktop.glass"));
+        let mut values = JsonMap::new();
+        values.insert("desktop.glass".into(), serde_json::json!("solid"));
+        assert!(!apply_enrolled_response(&mut p, &mut BTreeSet::new(), &mut None, &values));
+        assert_eq!(p.glass, 1, "an account still holding the old synced value must not change it");
+    }
+
+    #[test]
+    fn omitted_and_null_keys_count_as_deletion_echo() {
+        let mut p = Prefs { pin: "hash".into(), hidden: vec!["News".into()], ..Default::default() };
+        let mut dirty = BTreeSet::new();
+        let mut cache = None;
+        let mut first = JsonMap::new();
+        first.insert("pinHash".into(), serde_json::json!("hash"));
+        first.insert("hiddenCategories".into(), serde_json::json!(["News"]));
+        assert!(!apply_enrolled_response(&mut p, &mut dirty, &mut cache, &first));
+        // User clears both locally: cache still holds the old values, so diff sends deletion.
+        p.pin.clear();
+        p.hidden.clear();
+        dirty.insert("pinHash".into());
+        dirty.insert("hiddenCategories".into());
+        let diff = enrolled_diff(&p, cache.as_ref().unwrap(), &dirty, true);
+        assert_eq!(diff.get("pinHash"), Some(&serde_json::Value::Null));
+        assert_eq!(diff.get("hiddenCategories"), Some(&serde_json::json!([])));
+        // Core removes the cleared keys (omits them from values) and echoes the deletion.
+        assert!(!apply_enrolled_response(&mut p, &mut dirty, &mut cache, &JsonMap::new()));
+        assert!(dirty.is_empty());
+        assert!(enrolled_diff(&p, cache.as_ref().unwrap(), &dirty, true).is_empty(), "do not resend deletion");
+
+        // A key core held before and now omits/null is applied as a remote deletion.
+        let mut q = Prefs { pin: "hash".into(), hidden: vec!["News".into()], ..Default::default() };
+        let mut q_dirty = BTreeSet::new();
+        let mut q_cache = None;
+        assert!(!apply_enrolled_response(&mut q, &mut q_dirty, &mut q_cache, &first));
+        let mut removed = JsonMap::new();
+        removed.insert("pinHash".into(), serde_json::Value::Null);
+        assert!(apply_enrolled_response(&mut q, &mut q_dirty, &mut q_cache, &removed));
+        assert!(q.pin.is_empty());
+        assert!(q.hidden.is_empty());
+    }
+
+    #[test]
+    fn atomic_write_replaces_file_and_preserves_corrupt_one() {
+        let dir = temp_dir("atomic");
+        let path = dir.join("rune.json");
+        let p = Prefs { glass: 0, background_chosen: true, ..Default::default() };
+        p.write_atomic(&path).unwrap();
+        let read: Prefs = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(read, p);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no temp file left behind");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+
+        std::fs::write(&path, b"{not json").unwrap();
+        let next = Prefs { glass: 2, background: 1, background_chosen: true, ..Default::default() };
+        next.write_atomic(&path).unwrap();
+        let backup = dir.join("rune.json.invalid");
+        assert_eq!(std::fs::read(&backup).unwrap(), b"{not json");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&backup).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        let read: Prefs = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(read, next);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hidden_categories_compare_as_sets() {
+        let p = Prefs { hidden: vec!["News".into(), "Sports".into()], ..Default::default() };
+        assert!(enrolled_value_matches("hiddenCategories", &p, &serde_json::json!(["Sports", "News"])));
+        let mut q = p.clone();
+        let mut dirty = BTreeSet::new();
+        let mut cache = Some(JsonMap::new());
+        let mut values = JsonMap::new();
+        values.insert("hiddenCategories".into(), serde_json::json!(["Sports", "News"]));
+        assert!(!apply_enrolled_response(&mut q, &mut dirty, &mut cache, &values));
+        assert_eq!(q.hidden, p.hidden, "order-only remote difference must not rewrite local prefs");
+    }
+
+    #[test]
+    fn write_normalizes_before_serializing() {
+        let dir = temp_dir("serialize-normalize");
+        let path = dir.join("rune.json");
+        let p = Prefs { volume: f32::NAN, glass: 9, ..Default::default() };
+        p.write_atomic(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let read: Prefs = serde_json::from_str(&text).unwrap();
+        assert_eq!(read.volume, 1.0);
+        assert_eq!(read.glass, 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }

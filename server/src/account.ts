@@ -335,6 +335,39 @@ export class Account extends DurableObject<Env> {
     return { state: "approved", result: p.result };
   }
 
+  // An invitation lets a signed-in device discover a new device's ordinary pairing request.
+  // Only the issuing session can inspect or cancel it. Claiming never grants an account session.
+  async pairPending(secretHash: string): Promise<boolean> {
+    const p = this.pairing();
+    return !!p && p.state === "pending" && p.secretHash === secretHash;
+  }
+
+  async inviteStart(owner: string): Promise<{ expiresAt: number }> {
+    this.sql.exec("CREATE TABLE IF NOT EXISTS pairing (k TEXT PRIMARY KEY, v TEXT NOT NULL)");
+    const expiresAt = Date.now() + PAIR_MS;
+    this.sql.exec("INSERT OR REPLACE INTO pairing (k, v) VALUES ('p', ?)", JSON.stringify({ owner, expiresAt, state: "inviting" }));
+    await this.ctx.storage.setAlarm(expiresAt + 60_000);
+    return { expiresAt };
+  }
+
+  async inviteClaim(code: string): Promise<boolean> {
+    const p = this.pairing();
+    if (!p || p.state !== "inviting" || (p.code && p.code !== code)) return false;
+    this.sql.exec("UPDATE pairing SET v = ? WHERE k = 'p'", JSON.stringify({ ...p, code }));
+    return true;
+  }
+
+  async inviteInfo(owner: string): Promise<{ code?: string; expiresAt: number } | null> {
+    const p = this.pairing();
+    return p && p.state === "inviting" && p.owner === owner ? { code: p.code, expiresAt: p.expiresAt } : null;
+  }
+
+  async inviteCancel(owner: string): Promise<boolean> {
+    if (!await this.inviteInfo(owner)) return false;
+    this.sql.exec("DELETE FROM pairing WHERE k = 'p'");
+    return true;
+  }
+
   // ---- Password reset: a one-time token (only its hash is held), emailed as a link ----
 
   /** Holds a fresh reset token's hash for an hour, replacing any earlier one. False inside the re-request cooldown. */

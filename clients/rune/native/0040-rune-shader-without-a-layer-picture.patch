@@ -1,0 +1,163 @@
+rune-shader-without-a-layer-picture: a full-window shader drawn straight into the frame no longer makes two window-sized pictures nothing uses
+
+---
+ .../src/element_shader/scratch.rs               |  3 ++-
+ crates/rune-render-fx/src/layers/encode.rs      |  9 ++++++++-
+ crates/rune-render-fx/src/layers/prepare.rs     | 17 ++++++++++++++++-
+ .../rune-render-fx/src/layers/prepare/cold.rs   | 10 +++++++++-
+ crates/rune-render-fx/src/layers/target.rs      |  6 ++++--
+ crates/rune/src/render/element_shader/tests.rs  |  5 +++++
+ 6 files changed, 44 insertions(+), 6 deletions(-)
+
+diff --git a/crates/rune-render-core/src/element_shader/scratch.rs b/crates/rune-render-core/src/element_shader/scratch.rs
+index b7c98f2af3..250f5aed37 100644
+--- a/crates/rune-render-core/src/element_shader/scratch.rs
++++ b/crates/rune-render-core/src/element_shader/scratch.rs
+@@ -185,7 +185,8 @@ impl Cache {
+     pub fn encode_cells(&self, encoder: &mut rune_gpu::CommandEncoder, scratch: &Scratch, rows: [u32; 2]) -> bool {
+         let (Some((cell, copy)), Some(hash), Some(bind_group)) = (scratch.cells, scratch.pipeline_hash, &scratch.cell_bind_group) else { return false };
+         let (Some(pipeline), Some(_)) = (self.pipeline(hash), self.pipeline(copy)) else { return false };
+-        let Some([w, h]) = clamp_viewport(scratch.size, scratch.texture.width(), scratch.texture.height()) else { return false };
++        // The texture holds the cells, not the pixels (`Target::stands_for`).
++        let Some([w, h]) = clamp_viewport(scratch.size, scratch.texture.width().saturating_mul(cell), scratch.texture.height().saturating_mul(cell)) else { return false };
+         if rows[0] >= rows[1] { return false; }
+         if !scratch.cells_stale.swap(false, std::sync::atomic::Ordering::Relaxed) && scratch.holds_cells(rows) { return false; }
+         *scratch.cell_rows.lock().unwrap_or_else(|e| e.into_inner()) = rows;
+diff --git a/crates/rune-render-fx/src/layers/encode.rs b/crates/rune-render-fx/src/layers/encode.rs
+index 0e54f396a7..83174e0791 100644
+--- a/crates/rune-render-fx/src/layers/encode.rs
++++ b/crates/rune-render-fx/src/layers/encode.rs
+@@ -196,6 +196,13 @@ impl LayersEncodeFxExt for crate::Renderer {
+     /// nothing under it, and its composite would only have copied it there. That saves filling a layer, shading a
+     /// second one and copying it back, three passes over every pixel. Phones only, where those passes are what costs.
+     fn shader_draws_in_place(&self, index: usize) -> bool {
++        self.shader_needs_no_target(index)
++            && self.layers.fx.layers_ref().and_then(|fx| fx.targets.get(index)?.as_ref()?.shader.as_ref()).is_some_and(|s| s.active())
++    }
++
++    /// `shader_draws_in_place` as far as the plan tells, before the layer has a target: its own texture then stays
++    /// undrawn, so a tiny one stands in for it (`Target::stands_for`).
++    fn shader_needs_no_target(&self, index: usize) -> bool {
+         if !cfg!(any(target_os = "android", feature = "test-hooks")) || self.layer_format() != self.format {
+             return false;
+         }
+@@ -203,7 +210,6 @@ impl LayersEncodeFxExt for crate::Renderer {
+         let (Some(l), Some(Disposition::Render { rect, cache: None })) = (fx.plan.get(index), fx.planner.dispositions.get(index)) else { return false };
+         let (w, h) = (self.layers.viewport.0 as f32, self.layers.viewport.1 as f32);
+         l.shader.and_then(|s| self.layers.pending_shaders.get(s)).is_some_and(|draw| draw.spec.stands_alone())
+-            && fx.targets.get(index).and_then(Option::as_ref).is_some_and(|t| t.shader.as_ref().is_some_and(|s| s.active()))
+             && *rect == [0.0, 0.0, w, h]
+             && l.parent.is_none()
+             && fx.plan.get(index + 1).is_none_or(|n| n.begin > l.end)
+@@ -765,6 +771,7 @@ pub(crate) trait LayersEncodeFxExt {
+     fn effect_target(&self, p0: u32) -> Option<(Option<usize>, Option<[f32; 4]>)>;
+     fn layer_has_shader(&self, p0: Option<usize>) -> bool;
+     fn shader_draws_in_place(&self, p0: usize) -> bool;
++    fn shader_needs_no_target(&self, p0: usize) -> bool;
+     fn target_frame(&self, p0: Option<usize>) -> ([f32; 2], [u32; 2]);
+     fn encode_layers_timed(&self, p0: &mut rune_gpu::CommandEncoder, p1: Option<&rune_gpu::RenderPassTimestampWrites<'_>>, p2: &mut EffectBackdropHook<'_>);
+     fn encode_layers_timed_inner(&self, p0: &mut rune_gpu::CommandEncoder, p1: Option<&rune_gpu::RenderPassTimestampWrites<'_>>, p2: &mut EffectBackdropHook<'_>) -> bool;
+diff --git a/crates/rune-render-fx/src/layers/prepare.rs b/crates/rune-render-fx/src/layers/prepare.rs
+index df611a5938..810426915a 100644
+--- a/crates/rune-render-fx/src/layers/prepare.rs
++++ b/crates/rune-render-fx/src/layers/prepare.rs
+@@ -501,7 +501,13 @@ impl LayersPreparePrivFxExt for crate::Renderer {
+                 }
+                 Move::Create { slot, size } => {
+                     let mips = self.layers.fx.layers_ref().unwrap().plan[slot].mips;
+-                    let t = self.make_target_with_mips(device, size, mips);
++                    let t = if self.shader_needs_no_target(slot) {
++                        let mut t = self.make_target(device, [1, 1]);
++                        t.stands_for = Some(size);
++                        t
++                    } else {
++                        self.make_target_with_mips(device, size, mips)
++                    };
+                     self.layers.fx.layers_mut().unwrap().targets[slot] = Some(t);
+                 }
+                 Move::Unblur(slot) => {
+@@ -520,6 +526,15 @@ impl LayersPreparePrivFxExt for crate::Renderer {
+             #[cfg(any(test, feature = "test-hooks"))]
+             self.layers.fx.layers_mut().unwrap().watch_peak();
+         }
++        // A stand-in whose layer is drawn into after all (it fades, say, or another layer took it) becomes a real one.
++        for slot in 0..self.layers.fx.layers_ref().map_or(0, |fx| fx.targets.len()) {
++            let fx = self.layers.fx.layers_ref().unwrap();
++            let Some(size) = fx.targets[slot].as_ref().and_then(|t| t.stands_for) else { continue };
++            let mips = fx.plan[slot].mips;
++            if self.shader_needs_no_target(slot) { continue; }
++            let t = self.make_target_with_mips(device, size, mips);
++            self.layers.fx.layers_mut().unwrap().targets[slot] = Some(t);
++        }
+     }
+ 
+     /// Draws what each layer's disposition says: its target's descriptor, its blur, and the quad
+diff --git a/crates/rune-render-fx/src/layers/prepare/cold.rs b/crates/rune-render-fx/src/layers/prepare/cold.rs
+index 6bdc709d7f..3761542ad0 100644
+--- a/crates/rune-render-fx/src/layers/prepare/cold.rs
++++ b/crates/rune-render-fx/src/layers/prepare/cold.rs
+@@ -176,8 +176,16 @@ pub(super) fn prepare_layer_shader(
+     let fx = renderer.layers.fx.layers_mut().expect("active layers FX state");
+     let t = fx.targets[index].as_mut().expect("a rendering layer has its target");
+     let cache = renderer.layers.element_shaders.as_ref().expect("prepared element shader cache");
++    let tex_size = if t.stands_for.is_some() {
++        // Only the picture of cells is ever drawn, one texel a cell.
++        let spec = &renderer.layers.pending_shaders[shader_idx].spec;
++        let texels = |px: f32| if spec.cell_px() > 1 { (px / spec.cell_px() as f32).ceil().max(1.0) as u32 } else { 1 };
++        rune_gpu::Extent3d { width: texels(rect[2]), height: texels(rect[3]), depth_or_array_layers: 1 }
++    } else {
++        t.texture.size()
++    };
++    if t.shader.as_ref().is_some_and(|s| s.texture.width() < tex_size.width || s.texture.height() < tex_size.height) { t.shader = None; }
+     if t.shader.is_none() {
+-        let tex_size = t.texture.size();
+         t.shader = Some(cache.scratch(device, tex_size));
+         fx.allocations += 1;
+         crate::build_obs::emit_layer_target_allocated([tex_size.width, tex_size.height], t.texture.format(), false);
+diff --git a/crates/rune-render-fx/src/layers/target.rs b/crates/rune-render-fx/src/layers/target.rs
+index c7b6ea6002..ff87f7751a 100644
+--- a/crates/rune-render-fx/src/layers/target.rs
++++ b/crates/rune-render-fx/src/layers/target.rs
+@@ -15,6 +15,8 @@ pub enum CompositeGlobalsState {
+ }
+ 
+ pub struct Target {
++    /// Set on a target nothing is drawn into (`shader_needs_no_target`): the size it stands in for, `texture` being tiny.
++    pub stands_for: Option<[u32; 2]>,
+     pub identity: u64,
+     pub composite_parent: Option<(u64, u32)>,
+     pub composite_slab_gen: u64,
+@@ -81,7 +83,7 @@ impl Describe for Target {
+     /// What the plan reads about it: its size, what it keeps and what it costs, with no handle.
+     fn held(&self) -> Held {
+         Held {
+-            size: [self.texture.width(), self.texture.height()],
++            size: self.stands_for.unwrap_or([self.texture.width(), self.texture.height()]),
+             bytes: <Renderer as LayersFxExt>::target_bytes(self),
+             cache: self.cache.filter(|_| filter::target_cache_ready(self)),
+             last_used: self.last_used,
+@@ -257,7 +259,7 @@ impl LayersPrivFxExt for crate::Renderer {
+         fx.allocations += 1;
+         let identity = fx.allocations;
+         crate::build_obs::emit_layer_target_allocated(size, texture.format(), false);
+-        Target { texture, view, slab_slot, slab_gen,
++        Target { stands_for: None, texture, view, slab_slot, slab_gen,
+             identity, composite_parent: None, composite_slab_gen: slab_gen,
+             composite_globals: None, composite_globals_state: CompositeGlobalsState::Main,
+             base, composite, images: Vec::new(), glyphs: Vec::new(),
+diff --git a/crates/rune/src/render/element_shader/tests.rs b/crates/rune/src/render/element_shader/tests.rs
+index 38661de775..75d57327ff 100644
+--- a/crates/rune/src/render/element_shader/tests.rs
++++ b/crates/rune/src/render/element_shader/tests.rs
+@@ -878,6 +878,11 @@ fn fs_main(in: RuneShaderIn) -> @location(0) vec4<f32> {
+             rt.state.shown.set(shown);
+             rt.frame(n as f64 / 60.0);
+             renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
++            // Once a fade has made the real one, that is kept and taken again.
++            if n < 3 {
++                let held: Vec<_> = renderer.layers_fx().targets.iter().flatten().map(|t| [t.texture.width(), t.texture.height()]).collect();
++                assert_eq!(held, [[1, 1]], "frame {n}: drawn straight into the frame, it needs no picture of its own");
++            }
+             target.read(&gpu.device)
+         }).collect();
+         frames

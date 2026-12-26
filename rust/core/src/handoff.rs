@@ -28,16 +28,29 @@ impl CastItem {
             }
             _ => return None,
         };
-        let item = Self { kind: kind.into(), playlist: playlist.into(), id: id.into(), series,
-            title: title.into(), position_ms, duration_ms };
+        let item = Self {
+            kind: kind.into(),
+            playlist: playlist.into(),
+            id: id.into(),
+            series,
+            title: title.into(),
+            position_ms,
+            duration_ms,
+        };
         item.media_key()?;
         Some(item)
     }
 
     pub fn media_key(&self) -> Option<String> {
-        let valid = |s: &str| !s.is_empty() && s.len() <= 128 &&
-            s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
-        if !valid(&self.playlist) || !valid(&self.id) { return None; }
+        let valid = |s: &str| {
+            !s.is_empty()
+                && s.len() <= 128
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        };
+        if !valid(&self.playlist) || !valid(&self.id) {
+            return None;
+        }
         match self.kind.as_str() {
             "movie" | "live" => Some(format!("{}|{}|{}", self.kind, self.playlist, self.id)),
             "episode" => {

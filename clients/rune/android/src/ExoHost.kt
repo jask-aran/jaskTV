@@ -1,0 +1,1205 @@
+package app.jasktv.rune
+
+import android.content.Context
+import android.graphics.Color
+import android.os.Handler
+import android.os.Looper
+import android.util.Log
+import android.view.Gravity
+import android.view.SurfaceHolder
+import android.view.SurfaceView
+import android.view.View
+import android.view.ViewGroup
+import android.widget.FrameLayout
+import androidx.annotation.OptIn
+import androidx.media3.common.C
+import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.common.TrackSelectionOverride
+import androidx.media3.common.Tracks
+import androidx.media3.common.VideoSize
+import androidx.media3.common.text.Cue
+import androidx.media3.common.text.CueGroup
+import androidx.media3.common.util.MediaFormatUtil
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.datasource.HttpDataSource
+import androidx.media3.datasource.okhttp.OkHttpDataSource
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.source.MediaPeriod
+import androidx.media3.exoplayer.source.MediaSource
+import androidx.media3.exoplayer.source.WrappingMediaSource
+import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
+import androidx.media3.exoplayer.upstream.Allocator
+import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
+import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
+import androidx.media3.extractor.DefaultExtractorsFactory
+import androidx.media3.extractor.Extractor
+import androidx.media3.extractor.ExtractorOutput
+import androidx.media3.extractor.ExtractorsFactory
+import androidx.media3.extractor.TrackOutput
+import androidx.media3.extractor.text.SubtitleParser
+import androidx.media3.ui.AspectRatioFrameLayout
+import androidx.media3.ui.SubtitleView
+import okhttp3.OkHttpClient
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
+import java.util.Locale
+import kotlin.math.abs
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
+
+/**
+ * The ExoPlayer fast-path host: a [SurfaceView] (MediaCodec writes straight to the hardware
+ * plane) under RuneView. RuneView is translucent app-wide on Android
+ * (`App::transparent(true)`, lib.rs) and z-ordered on top (JaskActivity), and this host is
+ * shown only while an exo item is open ([showOverlay]/[hideOverlay] still notify
+ * [onOverlay], currently a no-op in JaskActivity). Rune then presents only the controls over
+ * the video; no picture crosses into Rune's GPU and no frame redraws Rune.
+ *
+ * Built from code-only views ([AspectRatioFrameLayout] + [SurfaceView] + [SubtitleView], the
+ * same pieces PlayerView assembles) instead of PlayerView itself: this app is packaged with
+ * aapt2 by hand (tools/rune-android*.ps1/.sh), and PlayerView inflates media3-ui layouts that
+ * would need AAR resource merging. Subtitle cues reach the [SubtitleView] through
+ * [Player.Listener.onCues] (Media3 1.5 has no `setTextOutput`; PlayerView does the same).
+ *
+ * Threading: the player and every mutating method are main-thread only (the JaskActivity
+ * statics post here). [snapshotText]/[tracksText] are @Volatile strings republished by the
+ * player listener and a 5 Hz publisher, so Rust reads them from any thread. All mutating
+ * calls are generation-fenced ([currentGen]): a close from an opener a newer open replaced
+ * is ignored, which is what makes Rust's reopen-before-drop recovery safe.
+ *
+ * Playback policy mirrors the Compose app's PlayerController (app/src/main/java/app/opentv/
+ * player/PlayerController.kt): OkHttp data source with a per-load User-Agent (plus any custom
+ * headers Rust passes), IPTV load-error backoff (403/429/5xx retry 500 ms-8 s, max 5; 401/404
+ * never), deep buffers (15 s/60 s, 2.5 s/5 s), live target offset 10 s, and up to 3 silent
+ * restarts on player error before the error is published to Rust (whose poll then runs its
+ * own recovery; there is no fallback engine). Buffers/player are kept across items (stop,
+ * never release, between tunes) so channel changes reuse the codec.
+ */
+@OptIn(UnstableApi::class)
+class ExoHost(
+    context: Context,
+    private val onOverlay: (Boolean) -> Unit,
+) : FrameLayout(context) {
+
+    private val handler = Handler(Looper.getMainLooper())
+
+    private val videoLayout = AspectRatioFrameLayout(context).apply {
+        setResizeMode(AspectRatioFrameLayout.RESIZE_MODE_FIT)
+    }
+    private val surfaceView = SurfaceView(context).apply {
+        isFocusable = false
+        isFocusableInTouchMode = false
+    }
+    private val subtitleView = SubtitleView(context).apply {
+        setUserDefaultStyle()
+        setUserDefaultTextSize()
+        isFocusable = false
+    }
+
+    init {
+        visibility = View.GONE
+        // Keep this host, videoLayout and the SurfaceView fully transparent: any background
+        // fill on them composites in the window layer OVER the SurfaceView's BufferQueue
+        // layer and blacks out the video. Black letterbox comes from JaskActivity's frame/
+        // window background behind everything, showing through wherever this subtree paints
+        // nothing. Subtitles stay transparent so cues render over the video surface only.
+        subtitleView.setBackgroundColor(Color.TRANSPARENT)
+        videoLayout.addView(
+            surfaceView,
+            ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT),
+        )
+        // Gravity.CENTER: AspectRatioFrameLayout measures itself to the fitted aspect (e.g.
+        // 1920x799 in a 1080p window), and a match-parent child defaults to top-start gravity —
+        // without this the picture sits at the top with all letterbox at the bottom. In ZOOM
+        // (fill) mode it measures oversized instead, and centering crops symmetrically.
+        addView(videoLayout, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.CENTER))
+        addView(subtitleView, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        // Keep the subtitle bounds on the visible picture rect (see updateSubtitleBounds),
+        // refreshed whenever this host's layout changes (rotation, PiP, aspect/fill changes).
+        // Deferred via post{}: layout listeners fire mid-layout-pass, where a margin change
+        // (plus requestLayout) is swallowed and the already-measured subtitle height then
+        // lands offset past the window bottom (v21: 0,140-1920,1220 vs picture ..939).
+        // Posting runs after the pass, so the margins get a fresh measure at the right height.
+        // Idempotent: unchanged margins are a no-op, so the relayout cannot loop.
+        addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> post { updateSubtitleBounds() } }
+        videoLayout.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> post { updateSubtitleBounds() } }
+        // First-frame/overlay correlation for device logs (tag jasktv-exo): created/changed/
+        // destroyed should be rare (open/close/rotation); per-frame churn here would mean
+        // surface reallocs (e.g. codec reconfiguration storms), as opposed to OEM codec logging.
+        surfaceView.holder.addCallback(object : SurfaceHolder.Callback {
+            override fun surfaceCreated(holder: SurfaceHolder) {
+                runCatching { Log.i("jasktv-exo", "surface created ${holder.surfaceFrame.width()}x${holder.surfaceFrame.height()}") }
+            }
+
+            override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+                runCatching { Log.i("jasktv-exo", "surface changed ${width}x$height fmt=$format") }
+            }
+
+            override fun surfaceDestroyed(holder: SurfaceHolder) {
+                runCatching { Log.i("jasktv-exo", "surface destroyed") }
+            }
+        })
+    }
+
+    private data class Request(
+        val gen: Int,
+        val url: String,
+        val userAgent: String,
+        val startMs: Long,
+        val isLive: Boolean,
+        val audioLang: String,
+        val subsMode: Int,
+        val headers: String,
+        val fill: Boolean,
+    )
+
+    private val bytesLoaded = AtomicLong()
+    private val held = HeldFilm()
+    private val memory = PlayerMemory(context)
+    @Volatile private var film = false // whether Rust holds the current item
+    private val frameClock = FrameClock()
+
+    // The current item's; each item gets a new one, so what is still loading of the last one can't answer for it.
+    @Volatile private var loadRate = LoadRate(live = false, { 0L }) {}
+
+    private val httpClient: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(30, TimeUnit.SECONDS)
+        .build()
+
+    private val httpFactory = OkHttpDataSource.Factory(httpClient).apply {
+        setDefaultRequestProperties(mapOf("User-Agent" to DEFAULT_USER_AGENT))
+        setTransferListener(object : androidx.media3.datasource.TransferListener {
+            override fun onTransferInitializing(source: androidx.media3.datasource.DataSource, dataSpec: androidx.media3.datasource.DataSpec, isNetwork: Boolean) = Unit
+            override fun onTransferStart(source: androidx.media3.datasource.DataSource, dataSpec: androidx.media3.datasource.DataSpec, isNetwork: Boolean) = Unit
+            override fun onBytesTransferred(source: androidx.media3.datasource.DataSource, dataSpec: androidx.media3.datasource.DataSpec, isNetwork: Boolean, bytesTransferred: Int) {
+                bytesLoaded.addAndGet(bytesTransferred.toLong())
+            }
+            override fun onTransferEnd(source: androidx.media3.datasource.DataSource, dataSpec: androidx.media3.datasource.DataSpec, isNetwork: Boolean) = Unit
+        })
+    }
+
+    private val dataSourceFactory: androidx.media3.datasource.DataSource.Factory =
+        DefaultDataSource.Factory(context, httpFactory).let { other ->
+            androidx.media3.datasource.DataSource.Factory {
+                ProviderSource(held, other.createDataSource()) { bytesLoaded.addAndGet(it.toLong()) }
+            }
+        }
+
+    // Same policy as PlayerController: providers under load answer 403/429/5xx for a few
+    // seconds and then serve fine; 401/404 will not fix themselves, so never retry those.
+    private val loadErrorPolicy = object : DefaultLoadErrorHandlingPolicy() {
+        override fun getRetryDelayMsFor(info: LoadErrorHandlingPolicy.LoadErrorInfo): Long {
+            // remote.rs has already waited out a busy provider and made lost connections again.
+            if (held.number(info.loadEventInfo.dataSpec.uri.toString()) != 0L) return C.TIME_UNSET
+            val statusCode =
+                (info.exception as? HttpDataSource.InvalidResponseCodeException)?.responseCode
+            return when (statusCode) {
+                401, 404, 410 -> C.TIME_UNSET
+                // Its one connection is still taken, often by the one a skip has just closed, which it can take it 20
+                // seconds to notice: ask again soon and often, so the picture is back as soon as it does.
+                429, 503, 509 -> if (info.errorCount > MAX_BUSY_RETRIES) C.TIME_UNSET else minOf(500L * info.errorCount, 2_000L)
+                403, 405, 500, 502, 504 -> backoffFor(info.errorCount)
+                null -> backoffFor(info.errorCount) // network blips
+                else -> if (info.errorCount > MAX_LOAD_RETRIES) C.TIME_UNSET else super.getRetryDelayMsFor(info)
+            }
+        }
+
+        // The longest any of them waits; the rest stop sooner, by TIME_UNSET above.
+        override fun getMinimumLoadableRetryCount(dataType: Int): Int = MAX_BUSY_RETRIES
+
+        private fun backoffFor(errorCount: Int): Long =
+            if (errorCount > MAX_LOAD_RETRIES) C.TIME_UNSET
+            else minOf(INITIAL_BACKOFF_MILLIS * (1L shl (errorCount.coerceAtLeast(1) - 1)), MAX_BACKOFF_MILLIS)
+    }
+
+    private val trackSelector = DefaultTrackSelector(context).apply {
+        parameters = buildUponParameters()
+            .setPreferredTextLanguage(Locale.getDefault().language)
+            .setSelectUndeterminedTextLanguage(true)
+            .build()
+    }
+
+    private var player: ExoPlayer? = null
+
+    // Main-thread confined below; the two strings are the cross-thread hand-off to Rust.
+    private var currentGen = 0
+
+    // Generations closed before (or without) their open landing: a late open(gen) for one of
+    // these is rejected, so a close racing ahead of a delayed open (recovery sleep, instant
+    // back-out) can never resurrect audio/overlay after the user already left.
+    private val closedGens = mutableSetOf<Int>()
+
+    // Monotonic watermark of the highest generation ever opened: generations below it are
+    // outdated even if their tombstone was pruned (a slow opener must not resurrect).
+    private var highestGen = 0
+    @Volatile private var currentRequest: Request? = null
+    private var failures = 0
+    private var waitingSince = 0L
+    private var firstFrame = false
+
+    // The user's current play intent, so a tune (playRequest) applies it instead of always
+    // forcing play: a pause issued before/during open (or before an error restart) survives.
+    // Reset to true per fresh open; Rust replays its stored intent after open to cover the
+    // resolve-probe window before this host even existed.
+    private var wantPlaying = true
+
+    // HDR kind from the decoder's output MediaFormat (frame-metadata listener below): the
+    // container Format.colorInfo is often null (MKV/MP4/TS without colr), while the codec
+    // output carries the real transfer. 0 none, 1 PQ (incl. DV/HDR10+ static-info fallback),
+    // 2 HLG. Written on the playback thread, read in publishSnapshot on the main thread.
+    @Volatile private var outputHdr = 0
+
+    private var manualText = false
+
+    // Last cue count seen, for the transition-only cue log (0<->N), reset per tune.
+    private var lastCueCount = -1
+    private var mediaTracks: Tracks = Tracks.EMPTY
+
+    @Volatile private var snapshot = ""
+    @Volatile private var tracksText = ""
+
+    @Volatile private var errorText = ""
+    @Volatile private var errorCode = 0
+
+    // The video format's ColorInfo as published for the snap log: some containers (MPEG-TS
+    // HEVC) leave it null even when the decoder outputs HDR, which the log line will show.
+    @Volatile private var diagColor = "null"
+
+    /** The snapshot line Rust parses (src/exo.rs `Snapshot`); "" until the first publish. */
+    val snapshotText: String get() = snapshot
+
+    /** The track list Rust parses (android.rs `exo_tracks`); "" for none. */
+    val tracksString: String get() = tracksText
+
+    // ~5 s verification-line counter (every 25th 200 ms publish while a request is active).
+    private var diagTicks = 0
+
+    private val publishRunnable = object : Runnable {
+        override fun run() {
+            publishSnapshot()
+            if (currentRequest != null) {
+                if (++diagTicks % 25 == 0) {
+                    // No URL/headers here: the snapshot line carries position/buffer/sizes/
+                    // counters/codecs only, for correlating with device logcat (tag jasktv-exo).
+                    runCatching { Log.i("jasktv-exo", "snap $snapshot colorInfo=$diagColor") }
+                }
+                handler.postDelayed(this, PUBLISH_MILLIS)
+            }
+        }
+    }
+
+    private val restartRunnable = Runnable {
+        val req = currentRequest ?: return@Runnable
+        val p = player ?: return@Runnable
+        if (req.gen != currentGen) return@Runnable
+        playRequest(p, req)
+    }
+
+    // ---------------------------------------------------------------------------------------------------
+    // Commands (main thread only; the JaskActivity statics post here).
+
+    fun open(gen: Int, url: String, userAgent: String, startMs: Long, isLive: Boolean, audioLang: String, subsMode: Int, headers: String, fill: Boolean) {
+        if (gen in closedGens || gen < highestGen) {
+            Log.i("jasktv-exo", "open rejected gen=$gen (closed/outdated)")
+            return
+        }
+        highestGen = gen
+        closedGens.removeAll { it < highestGen }
+        handler.removeCallbacks(restartRunnable)
+        // Generation/request/error state first, so even a player-build failure publishes a
+        // gen-tagged error snapshot below instead of leaving Rust waiting out its timeout.
+        currentGen = gen
+        failures = 0
+        manualText = false
+        wantPlaying = true
+        firstFrame = false
+        errorText = ""
+        errorCode = 0
+        bytesLoaded.set(0)
+        val req = Request(gen, url, userAgent, startMs, isLive, audioLang, subsMode, headers, fill)
+        currentRequest = req
+        Log.i("jasktv-exo", "open gen=$gen live=$isLive startMs=$startMs subs=$subsMode")
+
+        val props = mutableMapOf("User-Agent" to userAgent.ifBlank { DEFAULT_USER_AGENT })
+        headers.lineSequence().forEach { line ->
+            val i = line.indexOf('=')
+            if (i > 0) props[line.substring(0, i).trim()] = line.substring(i + 1).trim()
+        }
+        httpFactory.setDefaultRequestProperties(props)
+        trackSelector.parameters = trackSelector.buildUponParameters()
+            .setPreferredAudioLanguage(audioLang.takeIf { it.isNotBlank() })
+            .setPreferredTextLanguage(if (subsMode == 1 || subsMode == 2) "en" else Locale.getDefault().language)
+            .setSelectUndeterminedTextLanguage(true)
+            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, subsMode == 0)
+            .build()
+
+        val p = ensurePlayer()
+        if (p == null) {
+            publishSnapshot()
+            startPublisher()
+            return
+        }
+        // Per-open preferences/state: push the freshly built selector parameters to the player
+        // (this also drops any stale track overrides from the previous item) and reset speed.
+        // Speed is reset here only, so error restarts in playRequest keep the user's speed.
+        p.trackSelectionParameters = trackSelector.parameters
+        p.setPlaybackSpeed(1f)
+        showOverlay()
+        playRequest(p, req)
+        startPublisher()
+    }
+
+    fun close(gen: Int) {
+        // Tombstone first, even when stale: a late open(gen) must never resurrect this item.
+        // Pruned against the watermark: below-highest generations are rejected regardless.
+        closedGens += gen
+        closedGens.removeAll { it < highestGen }
+        if (gen != currentGen) return // a newer open already replaced this opener
+        currentGen = 0
+        currentRequest = null
+        failures = 0
+        manualText = false
+        firstFrame = false
+        errorText = ""
+        errorCode = 0
+        // Drop any cue the player had up: nothing clears SubtitleView on stop(), so
+        // the last line would otherwise freeze over the next item/title screen.
+        subtitleView.setCues(emptyList<Cue>())
+        handler.removeCallbacks(restartRunnable)
+        player?.stop()
+        player?.clearMediaItems()
+        mediaTracks = Tracks.EMPTY
+        tracksText = ""
+        hideOverlay()
+        publishSnapshot()
+    }
+
+    // Mutating commands carry the caller's generation: a stale opener's play/seek/track/volume
+    // must not land on the current item (recovery/reopen overlap). Rust threads its generation
+    // through every call; pause_now uses the currently open generation.
+    fun setPlaying(gen: Int, on: Boolean) {
+        if (gen != currentGen) return
+        wantPlaying = on
+        player?.playWhenReady = on
+        publishSnapshot()
+    }
+
+    /** Pauses while the display changes mode, leaving the user's own play or pause as it was. */
+    fun holdForSwitch() {
+        player?.playWhenReady = false
+        publishSnapshot()
+    }
+
+    fun seek(gen: Int, ms: Long) {
+        val p = player ?: return
+        if (gen != currentGen) return
+        // Don't gate on isCurrentMediaItemSeekable: ExoPlayer queues seeks while
+        // preparing/buffering pre-ready, so a seek issued right after open still lands.
+        // With no media item there is nothing to seek in.
+        if (p.currentMediaItem == null) return
+        // One press goes at once. More right behind it are gathered into the last: each skip outside what is in memory
+        // is a new connection, and a provider that allows one refuses a string of them.
+        val now = android.os.SystemClock.uptimeMillis()
+        val soon = now - lastSeek < SEEK_SETTLE_MILLIS
+        lastSeek = now
+        handler.removeCallbacks(seekRunnable)
+        seekTarget = ms.coerceAtLeast(0L)
+        seekGen = gen
+        if (soon) handler.postDelayed(seekRunnable, SEEK_SETTLE_MILLIS) else seekRunnable.run()
+    }
+
+    private var lastSeek = 0L
+    private var seekTarget = 0L
+    private var seekGen = 0
+    private val seekRunnable = Runnable {
+        val p = player ?: return@Runnable
+        if (seekGen != currentGen || p.currentMediaItem == null) return@Runnable
+        p.seekTo(seekTarget)
+        publishSnapshot()
+    }
+
+    fun setSpeed(gen: Int, speed: Float) {
+        val p = player ?: return
+        if (gen != currentGen) return
+        if (speed > 0f) p.setPlaybackSpeed(speed)
+        publishSnapshot()
+    }
+
+    fun setVolume(gen: Int, volume: Float) {
+        if (gen != currentGen) return
+        player?.volume = volume.coerceIn(0f, 1f)
+    }
+
+    fun setFill(gen: Int, fill: Boolean) {
+        if (gen != currentGen) return
+        // Remember it on the request so an error restart reapplies the toggled value.
+        currentRequest = currentRequest?.copy(fill = fill)
+        applyFill(fill)
+    }
+
+    private fun applyFill(fill: Boolean) {
+        // ZOOM crops to fill preserving aspect (the Settings "fill"); FIT letterboxes.
+        videoLayout.resizeMode =
+            if (fill) AspectRatioFrameLayout.RESIZE_MODE_ZOOM else AspectRatioFrameLayout.RESIZE_MODE_FIT
+    }
+
+    fun selectTrack(gen: Int, kind: Int, groupIndex: Int, index: Int) {
+        val p = player ?: return
+        if (gen != currentGen) return
+        val type = when (kind) {
+            1 -> C.TRACK_TYPE_AUDIO
+            2 -> C.TRACK_TYPE_TEXT
+            else -> return
+        }
+        if (groupIndex < 0) {
+            // Off (the UI offers Off only for subtitles).
+            if (type == C.TRACK_TYPE_TEXT) {
+                manualText = true
+                p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
+                    .clearOverridesOfType(type)
+                    .setTrackTypeDisabled(type, true)
+                    .build()
+            }
+            publishSnapshot()
+            return
+        }
+        val group = mediaTracks.groups.filter { it.type == type }.getOrNull(groupIndex) ?: return
+        if (type == C.TRACK_TYPE_TEXT) manualText = true
+        p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
+            .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, index))
+            .setTrackTypeDisabled(type, false)
+            .build()
+        publishSnapshot()
+    }
+
+    /** Activity destroy (main thread): release the player; the views go with the activity. */
+    fun release() {
+        handler.removeCallbacksAndMessages(null)
+        currentGen = 0
+        currentRequest = null
+        player?.release()
+        player = null
+    }
+
+    // ---------------------------------------------------------------------------------------------------
+    // Player setup and lifecycle.
+
+    private fun ensurePlayer(): ExoPlayer? {
+        player?.let { return it }
+        val created = try {
+            buildPlayer()
+        } catch (t: Throwable) {
+            Log.e("jasktv-exo", "ExoPlayer build failed", t)
+            errorText = "ExoPlayer unavailable on this device"
+            // Decoder-init code: Rust reports this unsupported error directly, without retries.
+            errorCode = PlaybackException.ERROR_CODE_DECODER_INIT_FAILED
+            null
+        }
+        player = created
+        return created
+    }
+
+    private fun buildPlayer(): ExoPlayer {
+        val p = ExoPlayer.Builder(context)
+            .setSeekBackIncrementMs(SEEK_INCREMENT_MILLIS)
+            .setSeekForwardIncrementMs(SEEK_INCREMENT_MILLIS)
+            .setMediaSourceFactory(
+                KeepingSources(
+                    DefaultMediaSourceFactory(dataSourceFactory, RateWatchingExtractors { loadRate })
+                        .setLoadErrorHandlingPolicy(loadErrorPolicy),
+                ) { loadRate },
+            )
+            .setTrackSelector(trackSelector)
+            .setLoadControl(
+                memory.loadControl(
+                    MIN_BUFFER_MILLIS,
+                    MAX_BUFFER_MILLIS,
+                    BUFFER_FOR_PLAYBACK_MILLIS,
+                    BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MILLIS,
+                    live = { currentRequest?.isLive == true },
+                    film = { film },
+                ),
+            )
+            .build()
+        // Audio focus: duck/pause with other apps instead of talking over them.
+        p.setAudioAttributes(
+            androidx.media3.common.AudioAttributes.Builder()
+                .setUsage(C.USAGE_MEDIA)
+                .setContentType(C.CONTENT_TYPE_MOVIE)
+                .build(),
+            true,
+        )
+        p.setVideoSurfaceView(surfaceView)
+        p.setVideoFrameMetadataListener { presentationTimeUs, _, _, outputFormat ->
+            frameClock.frame(presentationTimeUs)
+            if (outputFormat != null) {
+                val ci = MediaFormatUtil.getColorInfo(outputFormat)
+                // Static-info PQ fallback only for a genuinely unspecified transfer (null/0,
+                // Media3 has no UNSPECIFIED constant): an SDR transfer (e.g. 3=SMPTE170M) with
+                // a static-info buffer present is still SDR, never HDR.
+                val newHdr = hdrKind(ci?.colorTransfer, ci?.hdrStaticInfo != null)
+                if (newHdr != outputHdr) {
+                    outputHdr = newHdr
+                    Log.i("jasktv-exo", "output hdr=$newHdr transfer=${ci?.colorTransfer} space=${ci?.colorSpace} static=${ci?.hdrStaticInfo != null}")
+                }
+            }
+        }
+        p.addListener(object : Player.Listener {
+            override fun onTracksChanged(tracks: Tracks) {
+                mediaTracks = tracks
+                tracksText = buildTracks(tracks)
+                applySubsMode(tracks)
+                publishSnapshot()
+                Log.i(
+                    "jasktv-exo",
+                    "tracks text=${tracks.groups.count { it.type == C.TRACK_TYPE_TEXT }} sel=${selectedTextLanguage(tracks)}",
+                )
+            }
+
+            override fun onEvents(player: Player, events: Player.Events) {
+                publishSnapshot()
+            }
+
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                if (playbackState == Player.STATE_BUFFERING && waitingSince == 0L) waitingSince = android.os.SystemClock.elapsedRealtime()
+                if (playbackState == Player.STATE_READY) {
+                    failures = 0
+                    if (waitingSince != 0L) Log.i("jasktv-exo", "waited ${android.os.SystemClock.elapsedRealtime() - waitingSince} ms for the film")
+                    waitingSince = 0L
+                }
+                publishSnapshot()
+            }
+
+            override fun onVideoSizeChanged(videoSize: VideoSize) {
+                // AspectRatioFrameLayout only letterboxes once a ratio is set (0 = fill the
+                // window): without this a 2.4:1 picture fills a 16:9 screen edge to edge.
+                videoLayout.setAspectRatio(
+                    aspectRatio(videoSize.width, videoSize.height, videoSize.pixelWidthHeightRatio)
+                )
+                publishSnapshot()
+            }
+
+            override fun onRenderedFirstFrame() {
+                firstFrame = true
+                publishSnapshot()
+            }
+
+            override fun onCues(cueGroup: CueGroup) {
+                subtitleView.setCues(cueGroup.cues)
+                // Delivery diagnostic: log only on count transitions (0<->N), never per cue
+                // text, so a silent subtitle track is distinguishable from a layout problem.
+                val n = cueGroup.cues.size
+                if (n != lastCueCount) {
+                    lastCueCount = n
+                    Log.i("jasktv-exo", "cues n=$n")
+                }
+            }
+
+            override fun onPlayerError(error: PlaybackException) {
+                this@ExoHost.onPlayerError(error)
+            }
+        })
+        return p
+    }
+
+    private fun playRequest(p: ExoPlayer, req: Request) {
+        // stop() rather than release(): keeps the codec and the surface alive across items.
+        // A tune (initial or error restart) is a fresh first frame: Rust's loading() keys off it,
+        // so without this reset a restart would look already-loaded while it rebuffers.
+        firstFrame = false
+        film = held.number(req.url) != 0L
+        frameClock.reset() // or the last film's rate would be matched for this one
+        loadRate = LoadRate(req.isLive, { if (film) 0L else PlayerMemory.ALONE / 3L }) { handler.post { publishSnapshot() } }
+        outputHdr = 0
+        lastCueCount = -1
+        // Same stale-cue guard as close(): a tune must not inherit the previous
+        // item's last line while the new one buffers.
+        subtitleView.setCues(emptyList<Cue>())
+        // Until the new video's size arrives on prepare (onVideoSizeChanged) assume 16:9, not the
+        // previous item's shape and not "no ratio", which stretches the first picture to the screen; and apply this request's fill preference (restarts keep it).
+        videoLayout.setAspectRatio(16f / 9f)
+        applyFill(req.fill)
+        p.stop()
+        p.clearMediaItems()
+        mediaTracks = Tracks.EMPTY
+        tracksText = ""
+        val item = MediaItem.Builder()
+            .setUri(req.url)
+            .apply {
+                if (req.isLive) {
+                    setLiveConfiguration(
+                        MediaItem.LiveConfiguration.Builder()
+                            .setTargetOffsetMs(LIVE_TARGET_OFFSET_MILLIS)
+                            .build(),
+                    )
+                }
+            }
+            .build()
+        p.setMediaItem(item)
+        if (!req.isLive && req.startMs > 0) p.seekTo(req.startMs)
+        // Apply the stored intent (fresh opens reset it to true; error restarts keep a pause).
+        p.playWhenReady = wantPlaying
+        p.prepare()
+        publishSnapshot()
+    }
+
+    private fun onPlayerError(error: PlaybackException) {
+        failures++
+        // The restart below opens at the request's position: where it was, not where the film was first opened.
+        val at = player?.currentPosition ?: 0L
+        if (at > 0) currentRequest = currentRequest?.let { if (it.isLive) it else it.copy(startMs = at) }
+        // Silent restarts cover the common provider drop (another device started streaming).
+        // Unlike PlayerController this count is NOT reset by the restart itself (bounded at
+        // MAX_AUTO_RESTARTS), so a permanently broken stream still surfaces an error to Rust,
+        // whose poll then runs recovery instead of spinning here forever.
+        // Unsupported-class errors (container/manifest/decoder) skip the restarts entirely:
+        // re-preparing the same item cannot fix them, so Rust fails the item directly on the
+        // published error code (see isUnsupported).
+        if (currentRequest != null && failures < MAX_AUTO_RESTARTS && !isUnsupported(error)) {
+            handler.postDelayed(restartRunnable, AUTO_RESTART_DELAY_MILLIS)
+        } else {
+            // HTTP status when the cause carries one (Rust's busy detection reads the 5XX:
+            // text); otherwise the PlaybackException code itself (see isUnsupported for the
+            // code set Rust fails directly).
+            errorCode = httpCode(error).let { if (it != 0) it else error.errorCode }
+            errorText = describe(error)
+        }
+        publishSnapshot()
+    }
+
+    /** Settings subtitles mode 2 ("English when the audio isn't English"), re-evaluated once
+     *  the selected audio track's language is known. A manual pick in the player sticks. */
+    private fun applySubsMode(tracks: Tracks) {
+        val req = currentRequest ?: return
+        if (req.subsMode != 2 || manualText) return
+        val p = player ?: return
+        val lang = selectedAudioLanguage(tracks)?.lowercase(Locale.ROOT)
+        val englishAudio = lang == "en" || lang == "eng"
+        p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
+            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, englishAudio)
+            .build()
+    }
+
+    private fun selectedLanguage(tracks: Tracks, type: Int): String? {
+        for (group in tracks.groups) {
+            if (group.type != type) continue
+            for (i in 0 until group.length) {
+                if (group.isTrackSelected(i)) return group.getTrackFormat(i).language
+            }
+        }
+        return null
+    }
+
+    private fun selectedAudioLanguage(tracks: Tracks): String? = selectedLanguage(tracks, C.TRACK_TYPE_AUDIO)
+
+    private fun selectedTextLanguage(tracks: Tracks): String? = selectedLanguage(tracks, C.TRACK_TYPE_TEXT)
+
+    // Keep the subtitle view's bounds on the visible picture rect: in FIT that is the centered
+    // letterboxed rect (cues at the picture's bottom, above the black bar, not buried under
+    // Rune's bottom controls); in ZOOM it is the center-cropped window area (cues stay
+    // on-screen for tall-aspect fills too). Plain FrameLayout margins on this host — standard
+    // semantics, unlike AspectRatioFrameLayout's custom child layout.
+    private fun updateSubtitleBounds() {
+        val windowH = height
+        if (windowH <= 0 || videoLayout.height <= 0) return
+        val visTop = maxOf(0, videoLayout.top)
+        val visBottom = minOf(windowH, videoLayout.top + videoLayout.height)
+        if (visBottom <= visTop) return
+        val lp = subtitleView.layoutParams as? FrameLayout.LayoutParams ?: return
+        val bottom = windowH - visBottom
+        if (lp.topMargin != visTop || lp.bottomMargin != bottom) {
+            lp.topMargin = visTop
+            lp.bottomMargin = bottom
+            subtitleView.layoutParams = lp
+            subtitleView.requestLayout()
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------------------
+    // Snapshot / track publication (format parsed in clients/rune/src/exo.rs).
+
+    private fun publishSnapshot() {
+        val p = player
+        if (p == null) {
+            // No player (build failed): still carry this generation + the error, so Rust sees a
+            // live snapshot with failed() text instead of waiting for its open timeout.
+            snapshot = "$currentGen|0|-1|0|1|0|0|0|0|0|0|0|0|0|0|1000|0|0|0|$errorCode|${sanitize(errorText)}||"
+            return
+        }
+        val v = p.videoFormat
+        val a = p.audioFormat
+        val counters = p.videoDecoderCounters
+        val dur = p.duration
+        // Container color info wins when present; otherwise the decoder-output HDR kind
+        // (outputHdr), since MKV/MP4/TS often carry no container ColorInfo at all.
+        // Container transfer wins when known: PQ/HLG as-is, any other known transfer is SDR
+        // (0) even if the output fallback disagrees. Null/0 (unset) defers to outputHdr.
+        val hdr = when (val ct = v?.colorInfo?.colorTransfer) {
+            C.COLOR_TRANSFER_ST2084 -> 1
+            C.COLOR_TRANSFER_HLG -> 2
+            null, 0 -> outputHdr
+            else -> 0
+        }
+        diagColor = v?.colorInfo?.toString() ?: "null"
+        if (film && p.bufferedPosition != C.TIME_UNSET) held.mark(p.currentPosition, p.bufferedPosition, dur, memory.mobile())
+        snapshot = listOf(
+            currentGen.toString(),
+            p.currentPosition.toString(),
+            if (dur == C.TIME_UNSET) "-1" else dur.toString(),
+            if (p.bufferedPosition == C.TIME_UNSET) "0" else p.bufferedPosition.toString(),
+            p.playbackState.toString(),
+            if (p.isPlaying) "1" else "0",
+            if (p.playWhenReady) "1" else "0",
+            if (firstFrame) "1" else "0",
+            (v?.width ?: 0).toString(),
+            (v?.height ?: 0).toString(),
+            hdr.toString(),
+            (counters?.renderedOutputBufferCount ?: 0).toString(),
+            (counters?.droppedBufferCount ?: 0).toString(),
+            (frameClock.rate() * 1000).toInt().toString(),
+            ((v?.frameRate?.takeIf { it > 0f } ?: loadRate.rate) * 1000).toInt().toString(),
+            (p.playbackParameters.speed * 1000).toInt().toString(),
+            bytesLoaded.get().toString(),
+            (v?.bitrate ?: 0).toString(),
+            (a?.bitrate ?: 0).toString(),
+            errorCode.toString(),
+            sanitize(errorText),
+            sanitize(v?.codecs ?: v?.sampleMimeType ?: ""),
+            sanitize(a?.codecs ?: a?.sampleMimeType ?: ""),
+            memory.allocator.totalBytesAllocated.toString(),
+            PlayerMemory.ALONE.toString(),
+        ).joinToString("|")
+    }
+
+    private fun startPublisher() {
+        handler.removeCallbacks(publishRunnable)
+        handler.post(publishRunnable)
+    }
+
+    /** groupIndex counts groups of the same type (the pickers address tracks that way);
+     *  kinds are Rust's: 0 video, 1 audio, 2 text. Image/metadata groups are skipped, as in
+     *  PlayerController's track conversion. */
+    private fun buildTracks(tracks: Tracks): String {
+        val seenPerType = mutableMapOf<Int, Int>()
+        val lines = mutableListOf<String>()
+        for (group in tracks.groups) {
+            val kind = when (group.type) {
+                C.TRACK_TYPE_VIDEO -> 0
+                C.TRACK_TYPE_AUDIO -> 1
+                C.TRACK_TYPE_TEXT -> 2
+                else -> continue
+            }
+            val groupIndex = seenPerType[group.type] ?: 0
+            seenPerType[group.type] = groupIndex + 1
+            for (index in 0 until group.length) {
+                val format = group.getTrackFormat(index)
+                val lang = format.language ?: ""
+                var label = format.label?.takeIf { it.isNotBlank() }
+                    ?: languageName(lang).takeIf { it.isNotEmpty() }
+                    ?: "Track $index"
+                if (kind == 1) {
+                    val ch = when (format.channelCount) {
+                        1 -> "Mono"
+                        2 -> "Stereo"
+                        6 -> "5.1"
+                        8 -> "7.1"
+                        else -> format.channelCount.let { n -> if (n > 0) "$n ch" else "" }
+                    }
+                    if (ch.isNotEmpty() && !label.contains(ch)) label = "$label · $ch"
+                }
+                lines += listOf(
+                    kind.toString(),
+                    groupIndex.toString(),
+                    index.toString(),
+                    if (group.isTrackSelected(index)) "1" else "0",
+                    if (group.isTrackSupported(index)) "1" else "0",
+                    sanitize(lang),
+                    sanitize(label),
+                    // Format.selectionFlags (C.SELECTION_FLAG_*): Rust reads FORCED
+                    // for the "· Forced" label suffix; DEFAULT is carried along.
+                    format.selectionFlags.toString(),
+                ).joinToString("|")
+            }
+        }
+        return lines.joinToString("\n")
+    }
+
+    private fun showOverlay() {
+        if (visibility != View.VISIBLE) Log.i("jasktv-exo", "overlay show gen=$currentGen")
+        visibility = View.VISIBLE
+        onOverlay(true)
+    }
+
+    private fun hideOverlay() {
+        if (visibility == View.VISIBLE) Log.i("jasktv-exo", "overlay hide gen=$currentGen")
+        visibility = View.GONE
+        onOverlay(false)
+    }
+
+    // ---------------------------------------------------------------------------------------------------
+    // Error text. Mirrors the Compose app's PlaybackErrors wording, hard-coded English: the
+    // Rune APK has no string resources for these yet (TODO: localise with the app strings).
+    // 5xx keeps a leading "5XX: <code>" so Rust poll's busy-provider retry recognises it.
+
+    private fun httpCode(error: PlaybackException): Int =
+        (error.cause as? HttpDataSource.InvalidResponseCodeException)?.responseCode ?: 0
+
+    /** Errors no amount of re-preparing fixes: the container/manifest format or the device
+     *  decoder cannot handle this stream. Published immediately (no silent restarts) with the
+     *  PlaybackException code in the snapshot, and Rust fails the item directly. */
+    private fun isUnsupported(error: PlaybackException): Boolean = when (error.errorCode) {
+        // Unsupported container/manifest/decoder classes fail playback directly.
+        PlaybackException.ERROR_CODE_IO_INVALID_HTTP_CONTENT_TYPE,
+        PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED,
+        PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED,
+        PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED,
+        PlaybackException.ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED,
+        PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
+        PlaybackException.ERROR_CODE_DECODER_QUERY_FAILED,
+        PlaybackException.ERROR_CODE_DECODING_FAILED,
+        PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES,
+        PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED -> true
+        else -> false
+    }
+
+    private fun describe(error: PlaybackException): String {
+        (error.cause as? HttpDataSource.InvalidResponseCodeException)?.let {
+            return when (val code = it.responseCode) {
+                401 -> "Sign-in required (401)"
+                403 -> "The provider refused this stream (403)"
+                404 -> "This stream was not found (404)"
+                405 -> "The provider refused this stream (405)"
+                // 5XX-tagged on purpose: Rust poll treats any "5XX" error as provider-busy and
+                // retries with backoff instead of failing the play outright.
+                429 -> "5XX: 429"
+                in 500..599 -> "5XX: $code"
+                else -> "Playback failed (HTTP $code)"
+            }
+        }
+        if (error.cause is UnknownHostException) return "Couldn't reach the stream"
+        if (error.cause is SocketTimeoutException) return "The stream timed out"
+        return when (error.errorCode) {
+            PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
+            PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT -> "Couldn't reach the stream"
+
+            PlaybackException.ERROR_CODE_IO_INVALID_HTTP_CONTENT_TYPE ->
+                "The server didn't send a video stream"
+
+            PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED,
+            PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED ->
+                "This stream is malformed"
+
+            PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
+            PlaybackException.ERROR_CODE_DECODER_QUERY_FAILED ->
+                "No decoder for this stream on this device"
+
+            PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED,
+            PlaybackException.ERROR_CODE_DECODING_FAILED,
+            PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES ->
+                "This stream format isn't supported on this device"
+
+            PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW ->
+                "Behind the live window"
+
+            else -> "Playback failed (${error.errorCodeName})"
+        }
+    }
+
+    private fun sanitize(s: String): String =
+        s.replace('|', ' ').replace('\n', ' ').replace('\r', ' ').trim()
+
+    private fun languageName(code: String): String = when (code.lowercase(Locale.ROOT)) {
+        "en", "eng" -> "English"
+        "es", "spa" -> "Spanish"
+        "fr", "fra" -> "French"
+        "de", "deu" -> "German"
+        "it", "ita" -> "Italian"
+        "pt", "por" -> "Portuguese"
+        "ja", "jpn" -> "Japanese"
+        "ko", "kor" -> "Korean"
+        "zh", "chi", "zho" -> "Chinese"
+        "ru", "rus" -> "Russian"
+        "hi" -> "Hindi"
+        "ar", "ara" -> "Arabic"
+        "nl", "nld" -> "Dutch"
+        "pl", "pol" -> "Polish"
+        "sv", "swe" -> "Swedish"
+        "und" -> "Unknown"
+        else -> code.lowercase(Locale.ROOT)
+    }
+
+    private companion object {
+        /** Display aspect ratio for `AspectRatioFrameLayout.setAspectRatio`: width over height
+         *  corrected by the pixel-width/height ratio; 0 (fill) when any input is unknown. */
+        fun aspectRatio(width: Int, height: Int, pixelWidthHeightRatio: Float): Float =
+            if (width > 0 && height > 0 && pixelWidthHeightRatio > 0f) {
+                // The layout truncates the side it works out. A 3840x1600 film is 2.4, which as a Float is a hair over,
+                // so 1920 / 2.4 came out as 799, not 800, and the whole picture was rescaled by a line. Lean the way
+                // that rounds up on a 16:9 screen: wider films need their height, narrower ones their width.
+                val ratio = width * pixelWidthHeightRatio / height
+                if (ratio > 16f / 9f) ratio * (1f - 1e-6f) else ratio * (1f + 1e-6f)
+            } else {
+                0f
+            }
+
+        /** HDR kind from a transfer characteristic: 1 PQ, 2 HLG, 0 SDR/unknown. Static HDR
+         *  metadata only counts when the transfer is genuinely unspecified (null/0 — Media3
+         *  1.5 has no UNSPECIFIED constant); a known SDR transfer stays 0 even with static
+         *  info present. Pure: unit-testable without a device. */
+        fun hdrKind(transfer: Int?, hasStaticInfo: Boolean): Int = when {
+            transfer == C.COLOR_TRANSFER_ST2084 -> 1
+            transfer == C.COLOR_TRANSFER_HLG -> 2
+            hasStaticInfo && (transfer == null || transfer == 0) -> 1
+            else -> 0
+        }
+
+        const val DEFAULT_USER_AGENT = "jaskTV/0.1 (Android)"
+
+        const val SEEK_INCREMENT_MILLIS = 15_000L
+        const val INITIAL_BACKOFF_MILLIS = 500L
+        const val MAX_BACKOFF_MILLIS = 8_000L
+        const val MAX_LOAD_RETRIES = 5
+        const val MAX_BUSY_RETRIES = 16 // about 28 s
+        const val SEEK_SETTLE_MILLIS = 300L
+        const val MAX_AUTO_RESTARTS = 3
+        const val AUTO_RESTART_DELAY_MILLIS = 1_500L
+        const val LIVE_TARGET_OFFSET_MILLIS = 10_000L
+        const val PUBLISH_MILLIS = 200L
+
+        const val MIN_BUFFER_MILLIS = 15_000
+        const val MAX_BUFFER_MILLIS = 60_000
+        const val BUFFER_FOR_PLAYBACK_MILLIS = 2_500
+        const val BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MILLIS = 5_000
+    }
+}
+
+/**
+ * The video's frame rate from its frames' own timestamps (called on the playback thread as each
+ * frame is about to show), ported from PlayerController's FrameClock: 48 frames of 24 fps span
+ * 2000 ms, of 23.976 fps 2002 ms, so the window tells them apart in ~2 s. Each gap is counted in
+ * frame steps (a dropped frame is two steps); a jump (seek, channel change, timestamp wrap)
+ * starts the window again.
+ */
+private class FrameClock(private val window: Int = 48) {
+    private val stamps = LongArray(window + 1)
+    // Reused by compute() (monitor-guarded with stamps/count, like them): allocating the ordered
+    // stamps, the gaps and a boxed sorted list per frame once the window fills is needless churn
+    // on the playback thread. Fully refilled before every use, so a sorted leftover is never read.
+    private val gapsScratch = LongArray(window)
+    private var count = 0
+    @Volatile private var lastRate = 0f
+
+    @Synchronized fun frame(presentationUs: Long) {
+        if (count > 0) {
+            val gap = presentationUs - stamps[(count - 1) % stamps.size]
+            if (gap <= 0 || gap > 250_000) { count = 0; lastRate = 0f }
+        }
+        stamps[count % stamps.size] = presentationUs
+        count++
+        if (count >= stamps.size) lastRate = compute()
+    }
+
+    @Synchronized private fun compute(): Float {
+        // Same gaps in the same chronological order as before, written straight into the scratch
+        // array (walking the ring, no ordered copy). Sorting it in place keeps the median element
+        // identical, and the only later gap use is their sum, which is permutation-invariant;
+        // the span comes from the ring endpoints (first / prev after the walk), not the scratch.
+        val size = stamps.size
+        val first = stamps[(count - size) % size]
+        var prev = first
+        for (i in 0 until gapsScratch.size) {
+            val cur = stamps[(count - size + i + 1) % size]
+            gapsScratch[i] = cur - prev
+            prev = cur
+        }
+        gapsScratch.sort()
+        val step = gapsScratch[gapsScratch.size / 2].toDouble()
+        if (step <= 0) return 0f
+        var frames = 0L; for (g in gapsScratch) frames += kotlin.math.max(1L, Math.round(g / step))
+        val span = prev - first
+        return if (span > 0) (frames * 1_000_000.0 / span).toFloat() else 0f
+    }
+
+    fun rate(): Float = lastRate
+
+    @Synchronized fun reset() { count = 0; lastRate = 0f }
+}
+
+/**
+ * The video's frame rate from the file as it loads: what it declares, else its frames' timestamps, which arrive
+ * seconds before they show. Frames load in decoding order, so the last few in time may have gaps still to be filled
+ * and are left out; Matroska rounds to a millisecond, so it waits for more frames while two standard rates both fit.
+ * [found] is called once, on the loading thread.
+ */
+internal class LoadRate(private val live: Boolean, private val behind: () -> Long, private val found: () -> Unit) {
+    private val stamps = LongArray(240)
+    private var count = 0
+    @Volatile var rate = 0f
+        private set
+
+    @Synchronized fun declared(fps: Float) { if (rate == 0f && fps > 0f) settle(fps) }
+
+    /** Loading moved to another place in the file. */
+    @Synchronized fun moved() { count = 0; last = Long.MIN_VALUE }
+
+    private var bytes = 0L
+    private var timeUs = 0L
+    private var last = Long.MIN_VALUE
+
+    /**
+     * How much of what was just watched stays in memory, so skipping back plays at once instead of asking the
+     * provider again: up to [KEEP_MILLIS], less when that would weigh more than [behind] allows at this file's own
+     * size. Nothing of live TV, which can't be skipped through.
+     */
+    val keepUs: Long get() {
+        if (live) return 0
+        val heavy = perSecond
+        return if (heavy <= 0) UNKNOWN_KEEP_US else minOf(KEEP_MILLIS * 1_000, maxOf(behind() * 1_000_000 / heavy, minOf(KEEP_LEAST_US, behind() * 1_500_000 / heavy)))
+    }
+    @Volatile private var perSecond = 0L
+
+    private fun weigh(at: Long, size: Int) {
+        if (live) return
+        bytes += size
+        if (last == Long.MIN_VALUE || abs(at - last) > 1_000_000) last = at
+        else if (at > last) { timeUs += at - last; last = at }
+        if (timeUs > 2_000_000) perSecond = maxOf(1L, (bytes * 1_000_000.0 / timeUs).toLong())
+    }
+
+    @Synchronized fun sample(timeUs: Long, size: Int) {
+        weigh(timeUs, size)
+        if (rate != 0f || count == stamps.size) return
+        if (count > 0 && abs(timeUs - stamps[count - 1]) > 1_000_000) count = 0
+        stamps[count++] = timeUs
+        if (count >= FIRST && (count - FIRST) % 6 == 0) measure(stamps.copyOf(count))?.let { settle(it) }
+    }
+
+    private fun settle(fps: Float) { rate = fps; found() }
+
+    companion object {
+        const val KEEP_MILLIS = 180_000L
+        /** Two ten-second skips back, for which a heavy film may use half the memory. */
+        private const val KEEP_LEAST_US = 22_000_000L
+        private const val UNKNOWN_KEEP_US = 10_000_000L
+        const val REORDERED = 8
+        const val FIRST = 49 + REORDERED
+        private val STANDARD = doubleArrayOf(23.976, 24.0, 25.0, 29.97, 30.0, 47.952, 48.0, 50.0, 59.94, 60.0)
+
+        /** The one standard rate that fits [stamps] (microseconds, in any order), or null while none or several do. */
+        fun measure(stamps: LongArray): Float? {
+            stamps.sort()
+            val n = stamps.size - REORDERED
+            if (n < 2) return null
+            val gaps = LongArray(n - 1) { stamps[it + 1] - stamps[it] }
+            val span = stamps[n - 1] - stamps[0]
+            val step = gaps.sortedArray()[gaps.size / 2].toDouble()
+            if (step <= 0 || span <= 0) return null
+            var frames = 0L
+            for (g in gaps) frames += Math.round(g / step)
+            val fps = frames * 1_000_000.0 / span
+            val slack = 1_000.0 / span + 0.0001
+            return STANDARD.filter { abs(fps - it) / it <= slack }.singleOrNull()?.toFloat()
+        }
+    }
+}
+
+/** Media3's own extractors, telling [current]'s [LoadRate] of the first video track's format and frames. */
+@OptIn(UnstableApi::class)
+private class RateWatchingExtractors(private val current: () -> LoadRate) : ExtractorsFactory {
+    private var inner: ExtractorsFactory = DefaultExtractorsFactory()
+
+    override fun setSubtitleParserFactory(factory: SubtitleParser.Factory): ExtractorsFactory {
+        inner = inner.setSubtitleParserFactory(factory)
+        return this
+    }
+
+    @Suppress("DEPRECATION")
+    override fun experimentalSetTextTrackTranscodingEnabled(enabled: Boolean): ExtractorsFactory {
+        inner = inner.experimentalSetTextTrackTranscodingEnabled(enabled)
+        return this
+    }
+
+    override fun createExtractors(): Array<Extractor> = watch(inner.createExtractors())
+
+    override fun createExtractors(uri: android.net.Uri, headers: Map<String, List<String>>): Array<Extractor> =
+        watch(inner.createExtractors(uri, headers))
+
+    private fun watch(all: Array<Extractor>): Array<Extractor> {
+        val rate = current()
+        return Array(all.size) { Watched(all[it], rate) }
+    }
+
+    private class Watched(private val inner: Extractor, private val rate: LoadRate) : Extractor by inner {
+        override fun getSniffFailureDetails() = inner.sniffFailureDetails
+        override fun getUnderlyingImplementation(): Extractor = inner.underlyingImplementation
+        override fun init(output: ExtractorOutput) = inner.init(WatchedOutput(output, rate))
+        override fun seek(position: Long, timeUs: Long) { rate.moved(); inner.seek(position, timeUs) }
+    }
+
+    private class WatchedOutput(private val inner: ExtractorOutput, private val rate: LoadRate) : ExtractorOutput by inner {
+        private var video: Pair<Int, TrackOutput>? = null
+        override fun track(id: Int, type: Int): TrackOutput {
+            val track = inner.track(id, type)
+            if (type != C.TRACK_TYPE_VIDEO) return track
+            val seen = video ?: Pair(id, WatchedTrack(track, rate) as TrackOutput).also { video = it }
+            return if (seen.first == id) seen.second else track
+        }
+    }
+
+    private class WatchedTrack(private val inner: TrackOutput, private val rate: LoadRate) : TrackOutput by inner {
+        override fun format(format: androidx.media3.common.Format) { rate.declared(format.frameRate); inner.format(format) }
+        override fun sampleData(input: androidx.media3.common.DataReader, length: Int, allowEndOfInput: Boolean) =
+            inner.sampleData(input, length, allowEndOfInput)
+        override fun sampleData(data: androidx.media3.common.util.ParsableByteArray, length: Int) = inner.sampleData(data, length)
+        override fun sampleMetadata(timeUs: Long, flags: Int, size: Int, offset: Int, cryptoData: TrackOutput.CryptoData?) {
+            rate.sample(timeUs, size)
+            inner.sampleMetadata(timeUs, flags, size, offset, cryptoData)
+        }
+    }
+}
+
+/**
+ * Media3 fixes how much it keeps behind the picture when the player is built; this lets each file keep as much as
+ * [LoadRate.keepUs] says, by moving on where the period may be emptied up to.
+ */
+@OptIn(UnstableApi::class)
+private class KeepingSources(private val inner: MediaSource.Factory, private val current: () -> LoadRate) : MediaSource.Factory by inner {
+    override fun setLoadErrorHandlingPolicy(policy: LoadErrorHandlingPolicy): MediaSource.Factory {
+        inner.setLoadErrorHandlingPolicy(policy)
+        return this
+    }
+
+    override fun setDrmSessionManagerProvider(provider: androidx.media3.exoplayer.drm.DrmSessionManagerProvider): MediaSource.Factory {
+        inner.setDrmSessionManagerProvider(provider)
+        return this
+    }
+
+    override fun createMediaSource(item: MediaItem): MediaSource = Keeping(inner.createMediaSource(item), current())
+
+    private class Keeping(source: MediaSource, private val rate: LoadRate) : WrappingMediaSource(source) {
+        override fun createPeriod(id: MediaSource.MediaPeriodId, allocator: Allocator, startUs: Long): MediaPeriod =
+            Period(super.createPeriod(id, allocator, startUs), rate)
+
+        override fun releasePeriod(period: MediaPeriod) = super.releasePeriod((period as Period).inner)
+    }
+
+    private class Period(val inner: MediaPeriod, private val rate: LoadRate) : MediaPeriod by inner {
+        override fun prepare(callback: MediaPeriod.Callback, positionUs: Long) = inner.prepare(
+            object : MediaPeriod.Callback {
+                // The player knows this period, not the one inside.
+                override fun onPrepared(period: MediaPeriod) = callback.onPrepared(this@Period)
+                override fun onContinueLoadingRequested(period: MediaPeriod) = callback.onContinueLoadingRequested(this@Period)
+            },
+            positionUs,
+        )
+
+        /** [positionUs] is already [LoadRate.KEEP_MILLIS] behind the picture. */
+        override fun discardBuffer(positionUs: Long, toKeyframe: Boolean) =
+            inner.discardBuffer(positionUs + LoadRate.KEEP_MILLIS * 1_000 - rate.keepUs, toKeyframe)
+    }
+}

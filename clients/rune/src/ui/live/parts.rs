@@ -24,8 +24,8 @@ pub(super) struct Page { pub fit: Fit, pub inset: f32, pub width: f32, pub panel
 impl Page {
     pub fn of(w: f32) -> Page {
         let tv = on_tv();
-        let inset = page_start() + if tv || cfg!(target_os = "android") { 16.0 } else { 28.0 };
-        let right = if tv { 48.0 } else if cfg!(target_os = "android") { inset } else { 28.0 };
+        let inset = page_start() + if desktop_layout() { 28.0 } else { content_inset() };
+        let right = if tv { right_pad() } else if desktop_layout() { 28.0 } else { inset };
         let width = (w - inset - right).max(240.0);
         let fit = if tv { Fit::Tv } else if width < 640.0 { Fit::Phone } else if width < 960.0 { Fit::Medium } else { Fit::Wide };
         Page { fit, inset, width, panel: (width * 0.37).clamp(340.0, 500.0) }
@@ -45,9 +45,26 @@ impl Page {
 /// A Live TV page: one column that scrolls, clear of the bars.
 pub(super) fn scroll_page(p: Page, gap: f32) -> El {
     // On a TV, whatever the remote reaches stops short of the bar and the bottom edge, with its heading in view.
-    let page = col().key("page").w_full().h_full().scroll(ScrollSpec { stick_bottom: false });
-    let page = if p.tv() { page.scroll_margin(super::super::header() + 40.0) } else { page };
-    page.pl(p.inset).pt(super::super::header() + if p.tv() { 0.0 } else { 8.0 }).pb(48.0 + foot()).gap(gap)
+    col().key("page").w_full().h_full().scroll(ScrollSpec { stick_bottom: false }).scroll_margin(if p.tv() { 40.0 } else { live_page_top() + 8.0 })
+        .on_scroll_offset_state(|s: &mut State, pos, tx| { tx.live_only(); report_desktop_header_scroll(s, pos.offset[1]); })
+        .pl(p.inset).pt(live_page_top() + 8.0).pb(48.0 + foot()).gap(gap)
+}
+
+/// A focus stop for the keyboard or the remote, as `Tv::tv`, with only the app's white ring: many here are white when
+/// chosen, and `tv`'s wash would take that away from under their black words.
+pub(super) trait Stop { fn stop(self) -> Self; }
+impl Stop for El {
+    fn stop(self) -> El { self.focusable(true).press_on_return() }
+}
+
+/// On a TV, a row the remote stays in at both ends: without this, Right on its last stop leaves the page for the bar.
+pub(super) fn ends(e: El, first: String, last: String) -> El {
+    if !on_tv() { return e; }
+    e.directional_focus().on_key(move |_: &mut State, ev: &rune::KeyEvent, tx: &mut Tx| {
+        if ev.mods.ctrl || ev.mods.cmd || ev.mods.alt || ev.mods.shift || ev.mods.logo { return false; }
+        let Some(f) = tx.focused() else { return false; };
+        (matches!(ev.key, rune::Key::Left) && f == first) || (matches!(ev.key, rune::Key::Right) && f == last)
+    })
 }
 
 /// Sport, TV and Guide, as one switch (separate pills on a TV, where focus moves between them).
@@ -59,7 +76,7 @@ pub(super) fn switch(s: &State, p: Page) -> El {
             let sel = on(&v);
             el().key(format!("live-tab-{i}")).h(24.0).px(13.0).radius(12.0).center().fill(if sel { c(PAPER) } else { white(0.06) }).border(1.0, white(if sel { 0.0 } else { 0.2 }))
                 .press_fill(if sel { Color::WHITE } else { white(0.24) }).cursor(Cursor::Pointer).child(label(name, 11.5, 600.0, if sel { Color::BLACK } else { c(INK) }))
-                .tv().on_press(move |s: &mut State, tx: &mut Tx| s.live_view(v.clone(), tx))
+                .stop().on_press(move |s: &mut State, tx: &mut Tx| s.live_view(v.clone(), tx))
         }));
     }
     let phone = p.phone();
@@ -70,7 +87,7 @@ pub(super) fn switch(s: &State, p: Page) -> El {
         let mut tab = el().key(format!("live-tab-{i}")).h_full().px(15.0).radius(20.0).center().fill(if sel { c(PAPER) } else { white(0.0) }).hover_fill(if sel { c(PAPER) } else { white(0.08) }).press_fill(if sel { c(PAPER) } else { white(0.16) })
             .cursor(Cursor::Pointer).child(label(name, 14.0, 600.0, if sel { Color::BLACK } else { white(0.72) }));
         if phone { tab = tab.grow(1.0); }
-        bar = bar.child(tab.tv().on_press(move |s: &mut State, tx: &mut Tx| s.live_view(v.clone(), tx)));
+        bar = bar.child(tab.stop().on_press(move |s: &mut State, tx: &mut Tx| s.live_view(v.clone(), tx)));
     }
     bar
 }
@@ -188,10 +205,7 @@ fn growth() -> f32 { if on_tv() { 1.06 } else { 1.03 } }
 
 /// On a TV, puts the remote on `key` once its page is up: a page that opens over the card it came from takes the card,
 /// and the remote's place with it.
-#[cfg(target_os = "android")]
 pub(super) fn land(tx: &mut Tx, key: String) { if on_tv() { tx.focus_when_shown(key, true); } }
-#[cfg(not(target_os = "android"))]
-pub(super) fn land(_: &mut Tx, _: String) {}
 
 fn lifted(e: El) -> El { if on_tv() { e.focus_ring(2.0, 3.0, Color::WHITE) } else { e } }
 
@@ -203,25 +217,32 @@ pub(super) fn grow(e: El) -> El { lifted(e.hover_scale(growth()).press_scale(0.9
 pub(super) fn grow_face(e: El, radius: f32) -> El { lifted(el().radius(radius).group_scale(growth()).child(e)) }
 pub(super) fn grows(e: El) -> El { e.press_scale(0.98).hover_group().hover_motion(Spring::new(0.28, 0.0), Spring::new(0.22, 0.0)) }
 
-/// On a TV, what the big picture shows follows the remote's focus, and the focused row comes to the top of the list.
-#[cfg(target_os = "android")]
+/// On a TV, what the big picture shows follows the remote's focus (`f`), and each row of cards remembers the one last
+/// used on it, as the app's other shelves do (`Tv::tv_follow`).
 pub(super) fn follow(e: El, line: &str, me: &str, f: impl Fn(&mut State) + 'static) -> El {
     let (line, me) = (line.to_string(), me.to_string());
     e.on_focus_change(move |s: &mut State, on: bool, tx: &mut Tx| {
-        if on { f(s); }
-        super::super::line_focus(s, on, tx, &line, &me, 0.0);
-        // Placing the row takes over from the scroll that focus does by itself, so the card is brought in along it too.
-        if on { tx.scroll_into_view_in(line.clone(), me.clone()); }
+        if !on { tx.live_only(); return; }
+        let skip = consume_skip_memory(&mut s.skip_row_memory_once, &me);
+        let entry = row_entry_redirect(skip, s.last_card_row.as_deref(), &line, tx.focus_visible());
+        s.last_card_row = Some(line.clone());
+        if entry {
+            if let Some(remembered) = s.row_focus.get(&line).filter(|k| **k != me).cloned() {
+                tx.focus_when_shown_in(line.clone(), remembered, true);
+                tx.live_only();
+                return;
+            }
+        }
+        s.row_focus.insert(line.clone(), me.clone());
+        f(s);
     })
 }
-#[cfg(not(target_os = "android"))]
-pub(super) fn follow(e: El, _line: &str, _me: &str, _f: impl Fn(&mut State) + 'static) -> El { e }
 
 /// A round button, dark over a picture and lighter on the page.
 pub(super) fn back_button(over: bool) -> El {
     let (fill, hover, press) = if over { (black(0.5), black(0.7), black(0.8)) } else { (white(0.1), white(0.18), white(0.26)) };
     el().key("live-back").size(44.0, 44.0).radius(22.0).center().fill(fill).hover_fill(hover).press_fill(press).cursor(Cursor::Pointer).help("Back")
-        .child(icon(&icons::BACK, 20.0).color(Color::WHITE)).tv().on_press(|s: &mut State, tx: &mut Tx| { s.live_back(tx); })
+        .child(icon(&icons::BACK, 20.0).color(Color::WHITE)).stop().on_press(|s: &mut State, tx: &mut Tx| { s.live_back(tx); })
 }
 
 pub(super) fn colour(hex: Option<&str>) -> Option<Color> { hex.and_then(|h| u32::from_str_radix(h, 16).ok()).map(c) }
