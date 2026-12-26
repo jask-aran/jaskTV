@@ -249,6 +249,44 @@ pub struct Wanted {
     /// And their league: "BBL".
     league: Option<String>,
     two_sided: bool,
+    /// Which of a club's or country's sides it is, for the sports where they share a name. None: the sport has no such.
+    squad: Option<Squad>,
+}
+
+/// England and England Women can play India on the same day.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Squad {
+    women: bool,
+    /// "Under 21".
+    under: Option<u32>,
+}
+
+impl Squad {
+    /// By the words ([`names::words`]) of a name.
+    fn of(words: &str) -> Squad {
+        let any = |all: &[&str]| all.iter().any(|w| words.contains(w));
+        let mut last = "";
+        let mut under = None;
+        for w in words.split_whitespace() {
+            // "U21", "U-21" and "Under 21".
+            let years = w.strip_prefix('u').filter(|y| !y.is_empty()).or((last == "u" || last == "under").then_some(w));
+            under = under.or(years.and_then(|y| y.trim_end_matches('s').parse().ok()).filter(|y| (15..=23).contains(y)));
+            last = w;
+        }
+        Squad { women: any(&[" women ", " womens ", " ladies ", " w v ", " w vs "]), under }
+    }
+
+    fn playing(event: &SportEvent) -> Option<Squad> {
+        let alone = ["tennis", "ufc", "boxing", "wwe", "golf"].contains(&event.sport.as_str());
+        if event.sides.len() < 2 || alone {
+            return None;
+        }
+        let names = event.sides.iter().flat_map(|s| s.names.iter().map(String::as_str)).chain([event.title.as_str(), event.league.as_str()]);
+        let mut squad = Squad::of(&names.map(names::words).collect::<String>());
+        let league = names::words(&event.league);
+        squad.women |= event.sport == "wsl" || [" wnba ", " nwsl ", " wsl ", " wpl ", " wbbl ", " wncl ", " liga f "].iter().any(|l| league.contains(l));
+        Some(squad)
+    }
 }
 
 impl Wanted {
@@ -274,7 +312,18 @@ impl Wanted {
         }
         let initials: String = event.league.split_whitespace().filter_map(|w| w.chars().next()).filter(|c| c.is_alphabetic()).collect();
         let league = (initials.chars().count() >= 3).then(|| names::words(&initials));
-        Wanted { groups, places, nicknames, league, two_sided }
+        Wanted { groups, places, nicknames, league, two_sided, squad: Squad::playing(event) }
+    }
+
+    /// Whether the text says it is another of the sides that share these names: the women's, or an age group's.
+    fn other_squad(&self, words: &str) -> bool {
+        let said = Squad::of(words);
+        self.squad.is_some_and(|s| (said.women && !s.women) || (said.under.is_some() && said.under != s.under))
+    }
+
+    /// Whether the text says it is this very side, where the event's isn't the first one its names mean.
+    pub fn same_squad(&self, words: &str) -> bool {
+        self.squad.is_some_and(|s| (s.women || s.under.is_some()) && Squad::of(words) == s)
     }
 
     /// Whether a guide's title is only the league's initials ("BBL"), whichever game it is.
@@ -294,7 +343,7 @@ impl Wanted {
             g.iter().any(|w| words.contains(w.as_str()))
                 || (of_sport && [&self.places, &self.nicknames].iter().any(|all| all.get(i).is_some_and(|p| p.len() >= 5 && words.contains(p.as_str()))))
         };
-        self.two_sided && self.groups.iter().enumerate().all(side)
+        self.two_sided && !self.other_squad(words) && self.groups.iter().enumerate().all(side)
     }
 }
 
@@ -313,8 +362,8 @@ fn nickname(side: &Side) -> Option<String> {
 pub fn title_words(title: &str) -> String {
     let mut text = names::words(title);
     for (nick, country) in [
-        (" black caps ", " new zealand "), (" blackcaps ", " new zealand "), (" white ferns ", " new zealand "),
-        (" proteas ", " south africa "), (" windies ", " west indies "), (" southern stars ", " australia "),
+        (" black caps ", " new zealand "), (" blackcaps ", " new zealand "), (" white ferns ", " new zealand women "),
+        (" proteas ", " south africa "), (" windies ", " west indies "), (" southern stars ", " australia women "),
     ] {
         if text.contains(nick) {
             text = text.replace(nick, country);
@@ -427,6 +476,9 @@ rx!(repeated, r"\s*\([^()]*(\([^()]*\))?\)\s*$");
 /// unknown, so one day is allowed). `text` is the name's [`names::words`]. `of_sport`: whether it names the sport, asked
 /// only when that would settle it: "NBA: Oklahoma City vs Minnesota" gives the sides by their cities.
 pub fn slot_names(slot: &str, text: &str, event: &SportEvent, wanted: &Wanted, now: i64, of_sport: impl Fn() -> bool) -> Option<i64> {
+    if wanted.other_squad(text) {
+        return None;
+    }
     let named = wanted.named_in(text) || (wanted.in_title(text, true) && of_sport());
     if !named || ended().is_match(slot) {
         return None;
@@ -504,6 +556,28 @@ mod tests {
         assert!(!carries("End | Owls vs. Foxes | all | 17-11-2026 | 00:00 (GMT)", &e, now));
         // Another sport's game between the same cities.
         assert!(!carries("US (SVC+ 241) | Hockey: Alpha vs. Beta (2026-11-17 18:30:40)", &e, now));
+    }
+
+    #[test]
+    fn the_womens_game_is_not_the_mens() {
+        let side = |name: &str| Side { names: variants([name]), ..Default::default() };
+        let of = |a: &str, b: &str| SportEvent { sport: "cricket".into(), sides: vec![side(a), side(b)], start: utc("2026-11-18T10:00:00Z").unwrap(), ..Default::default() };
+        let (men, women, young) = (of("England", "India"), of("England Women", "India Women"), of("England U21", "India U21"));
+        let on = |slot: &str, e: &SportEvent| carries(slot, e, men.start);
+        for slot in ["England Women vs India Women", "CRICKET: India W vs England W (2nd T20)", "England Women's v India Women's"] {
+            assert!(!on(slot, &men) && on(slot, &women), "{slot}");
+        }
+        for slot in ["England U21 vs India U21", "England Under 21 v India Under 21"] {
+            assert!(!on(slot, &men) && !on(slot, &women), "{slot}");
+        }
+        assert!(on("England U21 vs India U21", &young));
+        // One that doesn't say may be either; what does say comes first (`ways`).
+        assert!(on("England vs India", &men) && on("England vs India", &women));
+        assert!(Wanted::new(&women).same_squad(&names::words("England Women vs India Women")));
+        assert!(!Wanted::new(&women).same_squad(&names::words("England vs India")));
+        // Players have no such sides.
+        let tennis = SportEvent { sport: "tennis".into(), ..of("Alpha", "Beta") };
+        assert!(on("Women's Singles: Alpha vs Beta", &tennis));
     }
 
     #[test]

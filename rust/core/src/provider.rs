@@ -95,6 +95,8 @@ pub struct Provider {
     link: Arc<Link>,
     state: Mutex<std::collections::BTreeMap<String, ListState>>,
     stalker: Mutex<std::collections::HashMap<String, (String, String, i64)>>,
+    /// The live list that came with the other one, by (source key, action), until it's asked for (see `fetch_synthetic`).
+    made: Mutex<std::collections::HashMap<(String, String), (Instant, Made)>>,
     /// What each account last said of its streams, by source key.
     accounts: Mutex<std::collections::HashMap<String, Account>>,
     counting: std::sync::atomic::AtomicBool,
@@ -172,6 +174,7 @@ impl Provider {
             link,
             state: Mutex::new(state),
             stalker: Mutex::new(std::collections::HashMap::new()),
+            made: Default::default(),
             accounts: Default::default(),
             counting: Default::default(),
             live_fetch: Default::default(),
@@ -403,6 +406,7 @@ impl Provider {
                     }
                 }
             }
+            self.forget_removed();
             // Sleeps until the next list is due, waking early for "refresh now", a sign-in
             // transition, or when the account's lists change (a core that just signed in
             // had none when it last looked).
@@ -417,6 +421,30 @@ impl Provider {
                     .eq(keys.iter().map(String::as_str))
             {
                 std::thread::sleep(Duration::from_secs(2));
+            }
+        }
+    }
+
+    /// Deletes the lists of playlists that are gone: a hundred megabytes on a TV, and an M3U playlist's hold its login.
+    /// Not at once, and not while there is no playlist at all: the account may not have been read yet.
+    fn forget_removed(&self) {
+        let keep: std::collections::HashSet<String> = self.link.synced(|s| {
+            let text = |p: &Value, k: &str| p.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+            s.playlists.values().map(|p| source_key(&text(p, "kind"), &text(p, "url"), &text(p, "username"))).collect()
+        });
+        if keep.is_empty() {
+            return;
+        }
+        for e in std::fs::read_dir(&self.dir).into_iter().flatten().flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            let a_source = name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit());
+            let old = || {
+                let at = e.metadata().and_then(|m| m.modified()).ok();
+                at.and_then(|t| t.elapsed().ok()).is_some_and(|age| age > Duration::from_secs(7 * 86_400))
+            };
+            if a_source && !keep.contains(&name) && old() {
+                let _ = std::fs::remove_dir_all(e.path());
+                eprintln!("provider: deleted the lists of a playlist that was removed");
             }
         }
     }
@@ -815,27 +843,43 @@ impl Provider {
         p: &Playlist,
         dir: &std::path::Path,
         action: &str,
-        previous: usize,
     ) -> Result<(u64, usize, bool), String> {
+        // The two are asked for one after the other, and come from the same download.
+        let held = self.made.lock().unwrap().remove(&(p.key.clone(), action.to_string()));
+        if let Some((_, made)) = held.filter(|(at, _)| at.elapsed() < Duration::from_secs(60)) {
+            return made;
+        }
+        let (streams, cats) = match self.make_lists(p, dir) {
+            Ok(both) => both,
+            Err(e) => (Err(e.clone()), Err(e)),
+        };
+        let (mine, other, others) = if action == "get_live_categories" {
+            (cats, "get_live_streams", streams)
+        } else {
+            (streams, "get_live_categories", cats)
+        };
+        self.made.lock().unwrap().insert((p.key.clone(), other.to_string()), (Instant::now(), others));
+        mine
+    }
+
+    /// Both lists, written only when both look right: (streams, categories).
+    #[allow(clippy::type_complexity)]
+    fn make_lists(&self, p: &Playlist, dir: &std::path::Path) -> Result<(Made, Made), String> {
         let _ = std::fs::create_dir_all(dir);
         let (streams, cats) = if p.kind == "M3U" {
             self.fetch_m3u(p, dir)?
         } else {
             self.fetch_stalker_lists(p)?
         };
-        if action == "get_live_streams" && previous > 100 && streams.len() < previous / 2 {
-            return Err(format!(
-                "only {} channels (was {previous}): looks like a bad reply",
-                streams.len()
-            ));
-        }
-        let streams_done = Self::write_list(dir, "get_live_streams", &streams);
-        let cats_done = Self::write_list(dir, "get_live_categories", &cats);
-        if action == "get_live_categories" {
-            cats_done
-        } else {
-            streams_done
-        }
+        let count = |action: &str| -> usize {
+            std::fs::read_to_string(dir.join(format!("{action}.count"))).ok().and_then(|t| t.trim().parse().ok()).unwrap_or(0)
+        };
+        believable(dir, "get_live_streams", streams.len(), count("get_live_streams"))?;
+        believable(dir, "get_live_categories", cats.len(), count("get_live_categories"))?;
+        Ok((
+            Self::write_list(dir, "get_live_streams", &streams),
+            Self::write_list(dir, "get_live_categories", &cats),
+        ))
     }
 
     /// Writes a synthesised list unless the copy already held is byte-identical (same stamp):
@@ -889,9 +933,11 @@ impl Provider {
         let mut groups = std::collections::BTreeSet::new();
         let mut declared_epg: Option<String> = None;
         let mut pending: Option<(std::collections::HashMap<String, String>, String)> = None;
-        for raw in reader.lines() {
-            let line = raw.map_err(|e| format!("download cut off: {}", e.kind()))?;
-            let line = line.trim();
+        // By bytes: older playlists aren't UTF-8, and one such letter lost the whole list.
+        for raw in reader.split(b'\n') {
+            let raw = raw.map_err(|e| format!("download cut off: {}", e.kind()))?;
+            let line = String::from_utf8_lossy(&raw);
+            let line = line.trim_start_matches('\u{feff}').trim();
             if line.is_empty() {
                 continue;
             }
@@ -1012,6 +1058,9 @@ impl Provider {
                 "epg_channel_id": text(o, "xmltv_id"), "cmd": text(o, "cmd"),
             }))
         }).collect();
+        if streams.is_empty() {
+            return Err("the portal's channels couldn't be read".into());
+        }
         Ok((streams, cats))
     }
 
@@ -1124,10 +1173,8 @@ impl Provider {
         if let Some(t) = token {
             req = req.set("Authorization", &format!("Bearer {t}"));
         }
-        let text: String = req.call().ok()?.into_string().ok()?;
-        (!text.trim().is_empty())
-            .then(|| serde_json::from_str(&text).ok())
-            .flatten()
+        // Not `into_string`, which stops at 10 MB: a large portal's channels are more.
+        serde_json::from_reader(BufReader::new(req.call().ok()?.into_reader().take(1 << 28))).ok()
     }
 
     /// The playable URL behind a Stalker's channel cmd, minted now (it is short-lived).
@@ -1335,7 +1382,7 @@ impl Provider {
             None
         };
         if synthetic && from_server.is_none() {
-            return self.fetch_synthetic(p, dir, action, previous);
+            return self.fetch_synthetic(p, dir, action);
         }
         // The server's list is the one already here: nothing travels and nothing is written.
         if let (Some(r), Some((bytes, _))) = (&from_server, &held) {
@@ -1391,27 +1438,28 @@ impl Provider {
             let looks_right = first.starts_with(b"<")
                 || first.starts_with(&[0x1f, 0x8b])
                 || first.starts_with(&[0xef, 0xbb, 0xbf]);
-            if !looks_right || (previous_bytes > 1_000_000 && bytes < previous_bytes / 3) {
+            if !looks_right {
                 let _ = std::fs::remove_file(&tmp);
-                return Err(if looks_right {
-                    format!(
-                        "only {:.1} MB (was {:.1}): looks like a bad reply",
-                        bytes as f64 / 1e6,
-                        previous_bytes as f64 / 1e6
-                    )
-                } else {
-                    "the provider didn't send a guide".into()
-                });
+                return Err("the provider didn't send a guide".into());
             }
+            // From another address than the copy here (only its hash is kept: it can hold a login), sizes say nothing.
+            let (from, here) = (dir.join("xmltv.from"), sha256_hex(url.as_bytes()));
+            let moved = std::fs::read_to_string(&from).is_ok_and(|was| was != here);
+            // In KB, and as a list's length is judged: a third of what it was, or less.
+            if !moved && previous_bytes > 1_000_000 && bytes < previous_bytes / 3 {
+                if let Err(e) = lasting(dir, action, (bytes / 1000) as usize, (previous_bytes / 1000) as usize, "KB") {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(e);
+                }
+            }
+            let _ = std::fs::write(&from, here);
             let changed = install_tmp(dir, action, &tmp, bytes, &hex).map_err(|e| e.to_string())?;
             return Ok((bytes, 0, changed));
         }
         let items = count_array(&tmp)?;
-        if previous > 100 && items < previous / 2 {
+        if let Err(e) = believable(dir, action, items, previous) {
             let _ = std::fs::remove_file(&tmp);
-            return Err(format!(
-                "only {items} items (was {previous}): looks like a bad reply"
-            ));
+            return Err(e);
         }
         let changed = install_tmp(dir, action, &tmp, bytes, &hex).map_err(|e| e.to_string())?;
         if changed {
@@ -1419,6 +1467,42 @@ impl Provider {
         }
         Ok((bytes, items, changed))
     }
+}
+
+/// A list just made: (bytes, items, whether it changed).
+type Made = Result<(u64, usize, bool), String>;
+
+/// Whether a list of `items` can take the place of one of `previous`: not when it is suddenly empty, or half of what it
+/// was or less, unless it goes on being so (see [lasting]).
+fn believable(dir: &Path, action: &str, items: usize, previous: usize) -> Result<(), String> {
+    if (items == 0 && previous > 0) || (previous > 100 && items < previous / 2) {
+        return lasting(dir, action, items, previous, "items");
+    }
+    let _ = std::fs::remove_file(dir.join(format!("{action}.less")));
+    Ok(())
+}
+
+/// A much smaller copy is a bad reply, until it has come back about the same for three hours: then the provider really
+/// has that little. (It was refused for good, and downloaded again every twenty minutes.)
+fn lasting(dir: &Path, action: &str, now: usize, was: usize, unit: &str) -> Result<(), String> {
+    const HOURS: i64 = 3 * 3_600_000;
+    let path = dir.join(format!("{action}.less"));
+    let held = std::fs::read_to_string(&path).ok().and_then(|t| {
+        let (n, since) = t.trim().split_once(' ')?;
+        Some((n.parse::<usize>().ok()?, since.parse::<i64>().ok()?))
+    });
+    match held {
+        Some((n, since)) if n.abs_diff(now) <= n / 10 => {
+            if now_ms() - since >= HOURS {
+                let _ = std::fs::remove_file(&path);
+                return Ok(());
+            }
+        }
+        _ => {
+            let _ = std::fs::write(&path, format!("{now} {}", now_ms()));
+        }
+    }
+    Err(format!("only {now} {unit} (was {was}): looks like a bad reply"))
 }
 
 fn good_for(state: &ListState, action: &str, bare: bool, now: i64) -> Duration {
@@ -1590,8 +1674,13 @@ pub fn source_key(kind: &str, url: &str, username: &str) -> String {
     h.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// A portal may write an id as text or as a number.
 fn text(v: &Value, k: &str) -> String {
-    v.get(k).and_then(Value::as_str).unwrap_or("").to_string()
+    match v.get(k) {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Number(n)) => n.to_string(),
+        _ => String::new(),
+    }
 }
 
 /// FNV-1a, as the app's M3uParser stableHash (stable across processes, unlike a hash of the String).

@@ -47,10 +47,11 @@ pub fn feeds(sport: &Sport, now: i64) -> Vec<Feed> {
         }
         (key, Some(paths)) if paths.contains(',') => paths
             .split(',')
-            .flat_map(|p| (0..=DAYS).map(move |d| (p, d)))
+            // From yesterday, as below: ESPN's days are American, and a Saturday afternoon in New Zealand is their Friday.
+            .flat_map(|p| (-1..=DAYS).map(move |d| (p, d)))
             .map(|(p, d)| {
                 let day = compact(today + d);
-                feed(format!("{key}-{}-{day}", p.rsplit('/').next().unwrap_or(p)), format!("{}?dates={day}", espn(p)), if d == 0 { 20 } else { 360 })
+                feed(format!("{key}-{}-{day}", p.rsplit('/').next().unwrap_or(p)), format!("{}?dates={day}", espn(p)), if d <= 0 { 20 } else { 360 })
             })
             .collect(),
         // ESPN refuses date ranges: one request a day.
@@ -978,7 +979,7 @@ mod tests {
         assert_eq!(names("f1"), ["f1-2026", "f1-2027"]);
         assert_eq!(names("indycar"), ["indycar"]);
         assert_eq!(names("tennis"), ["tennis-atp", "tennis-wta"]);
-        assert_eq!((names("rugby").len(), names("rugby")[1].as_str()), (40, "rugby-267979-20270101"));
+        assert_eq!((names("rugby").len(), names("rugby")[2].as_str()), (45, "rugby-267979-20270101"));
         assert!(names("boxing").is_empty());
         let month = |key| month_feeds(sport_by_key(key).unwrap(), utc("2027-01-01T00:00Z").unwrap() / DAY).into_iter().map(|f| f.name).collect::<Vec<_>>();
         assert_eq!(month("nba"), ["nba-m202701", "nba-20261231"]);

@@ -608,7 +608,12 @@ fn streams(live: &std::path::Path, cats: &std::path::Path) -> Result<Vec<Stream>
 fn fold(s: &str) -> String {
     const FROM: &str = "ᴬᴮᴰᴱᴳᴴᴵᴶᴷᴸᴹᴺᴼᴾᴿᵀᵁⱽᵂᵃᵇᶜᵈᵉᶠᵍʰⁱʲᵏˡᵐⁿᵒᵖʳˢᵗᵘᵛʷˣʸᶻ⁰¹²³⁴⁵⁶⁷⁸⁹";
     const TO: &str = "ABDEGHIJKLMNOPRTUVWabcdefghijklmnoprstuvwxyz0123456789";
-    let map: HashMap<char, char> = FROM.chars().zip(TO.chars()).collect();
+    // Once: the Guide asks for every channel no guide names, tens of thousands of them.
+    static MAP: std::sync::OnceLock<HashMap<char, char>> = std::sync::OnceLock::new();
+    if s.is_ascii() {
+        return s.to_string();
+    }
+    let map = MAP.get_or_init(|| FROM.chars().zip(TO.chars()).collect());
     s.chars().map(|c| *map.get(&c).unwrap_or(&c)).collect()
 }
 

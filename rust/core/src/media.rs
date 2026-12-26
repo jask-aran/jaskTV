@@ -308,10 +308,7 @@ pub struct Folder {
 impl Media {
     pub fn new(dir: &Path) -> Self {
         let path = dir.join("media.json");
-        let state = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_default();
+        let state = crate::link::read_kept(&path).unwrap_or_default();
         Media {
             path,
             state: Mutex::new(state),
@@ -334,10 +331,9 @@ impl Media {
     }
 
     fn save(&self, s: &State) {
-        let tmp = self.path.with_extension("json.tmp");
         if let Ok(t) = serde_json::to_string(s) {
-            if std::fs::write(&tmp, t).is_ok() {
-                let _ = std::fs::rename(&tmp, &self.path);
+            if let Err(e) = crate::link::write_kept(&self.path, &t) {
+                eprintln!("media: can't write {}: {e}", self.path.display());
             }
         }
     }
@@ -373,7 +369,9 @@ impl Media {
     pub fn remove_folder(&self, folder: &str) {
         let mut s = self.state.lock().unwrap();
         s.folders.retain(|f| f.path != folder);
-        s.files.retain(|f| !f.path.starts_with(folder));
+        // By folder, not by letters: "D:\Films" isn't "D:\Films 4K".
+        let s_ = &mut *s;
+        s_.files.retain(|f| !Path::new(&f.path).starts_with(folder) || watched(&s_.folders, &f.path));
         self.save(&s);
         self.bump();
     }
@@ -475,9 +473,16 @@ impl Media {
         *self.progress.lock().unwrap() = "Looking through folders…".into();
         let folders = self.folders();
         let mut found: Vec<(PathBuf, u64, PathBuf, bool)> = Vec::new();
+        // Folders that couldn't be read: a drive that is unplugged or asleep, a share that isn't there yet. What is known
+        // of the files in them stays as it is, with the matches set by hand.
+        let mut away: Vec<PathBuf> = Vec::new();
         for f in &folders {
             let mut here = Vec::new();
-            walk(Path::new(&f.path), &mut here, 0);
+            walk(Path::new(&f.path), &mut here, 0, &mut away);
+            // A share that isn't mounted can be an empty folder.
+            if here.is_empty() && std::fs::read_dir(&f.path).is_ok_and(|mut d| d.next().is_none()) {
+                away.push(PathBuf::from(&f.path));
+            }
             found.extend(
                 here.into_iter()
                     .map(|(p, n)| (p, n, PathBuf::from(&f.path), f.kind == "shows")),
@@ -492,6 +497,9 @@ impl Media {
             .map(|f| (f.path.clone(), f.clone()))
             .collect();
         let mut files: Vec<MediaFile> = Vec::with_capacity(found.len());
+        let seen: std::collections::HashSet<_> = found.iter().map(|(p, ..)| p.to_string_lossy().to_string()).collect();
+        let gone = |f: &&MediaFile| !seen.contains(&f.path) && away.iter().any(|d| Path::new(&f.path).starts_with(d));
+        files.extend(known.values().filter(gone).cloned());
         for (p, size, root, shows) in found {
             let key = p.to_string_lossy().to_string();
             // A hand match always stands.
@@ -594,6 +602,16 @@ impl Media {
         }
         details(&mut files, tmdb, &self.progress);
         let mut s = self.state.lock().unwrap();
+        // What was set by hand while this looked (it can take minutes), and the folders taken out, stand.
+        let held: HashMap<&str, &MediaFile> = s.files.iter().map(|f| (f.path.as_str(), f)).collect();
+        for f in &mut files {
+            let was = known.get(&f.path).map(|k| (k.manual, k.tmdb));
+            if let Some(now) = held.get(f.path.as_str()).filter(|n| Some((n.manual, n.tmdb)) != was) {
+                *f = (*now).clone();
+            }
+        }
+        drop(held);
+        files.retain(|f| watched(&s.folders, &f.path));
         s.files = files;
         s.scanned = now_ms();
         self.save(&s);
@@ -769,7 +787,8 @@ impl Media {
         };
         let hit = tmdb(&path, "")
             .ok_or("TMDB doesn't know that id (or the server has no TMDB key yet)")?;
-        let mut s = self.state.lock().unwrap();
+        // Worked out on copies: TMDB is asked once for every season, and everything that plays waits for this lock.
+        let s = self.state.lock().unwrap();
         let show = s
             .files
             .iter()
@@ -777,17 +796,25 @@ impl Media {
             .map(|f| (f.kind.clone(), f.guess_title.clone()))
             .ok_or("no such file")?;
         let mut changed = 0;
-        for f in s.files.iter_mut().filter(|f| {
+        let of_it = |f: &&MediaFile| {
             f.id == id || (show.0 == "episode" && f.kind == "episode" && f.guess_title == show.1)
-        }) {
+        };
+        let mut files: Vec<MediaFile> = s.files.iter().filter(of_it).cloned().collect();
+        drop(s);
+        for f in &mut files {
             apply(f, &hit);
             f.clear_details();
             f.manual = true;
             changed += 1;
         }
-        let mut files = std::mem::take(&mut s.files);
         details(&mut files, tmdb, &self.progress);
-        s.files = files;
+        let mut s = self.state.lock().unwrap();
+        for mut f in files {
+            if let Some(held) = s.files.iter_mut().find(|h| h.id == f.id) {
+                f.take_skips(held);
+                *held = f;
+            }
+        }
         self.save(&s);
         self.bump();
         Ok(format!(
@@ -1003,14 +1030,26 @@ fn search_one(
     }
 }
 
-fn walk(dir: &Path, out: &mut Vec<(PathBuf, u64)>, depth: u32) {
+/// Whether a file is in one of the folders.
+fn watched(folders: &[Folder], file: &str) -> bool {
+    folders.iter().any(|d| Path::new(file).starts_with(&d.path))
+}
+
+/// `away`: the folders that couldn't be read.
+fn walk(dir: &Path, out: &mut Vec<(PathBuf, u64)>, depth: u32, away: &mut Vec<PathBuf>) {
     if depth > 8 {
         return;
     }
     let Ok(entries) = std::fs::read_dir(dir) else {
+        away.push(dir.to_path_buf());
         return;
     };
-    for e in entries.flatten() {
+    for e in entries {
+        // Cut off half way: the rest of it wasn't seen.
+        let Ok(e) = e else {
+            away.push(dir.to_path_buf());
+            break;
+        };
         let p = e.path();
         let Ok(meta) = e.metadata() else { continue };
         let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
@@ -1034,7 +1073,7 @@ fn walk(dir: &Path, out: &mut Vec<(PathBuf, u64)>, depth: u32) {
             continue;
         }
         if meta.is_dir() {
-            walk(&p, out, depth + 1);
+            walk(&p, out, depth + 1, away);
             continue;
         }
         let ext = p
@@ -1056,5 +1095,5 @@ fn walk(dir: &Path, out: &mut Vec<(PathBuf, u64)>, depth: u32) {
 }
 
 pub fn walk_pub(dir: &Path, out: &mut Vec<(PathBuf, u64)>) {
-    walk(dir, out, 0)
+    walk(dir, out, 0, &mut Vec::new())
 }

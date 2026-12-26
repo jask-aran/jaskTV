@@ -269,7 +269,7 @@ impl<'a> Finder<'a> {
 
         // The provider's event slots. One naming another session of the weekend is that session's.
         let session = session_of(event.session.as_deref().unwrap_or(&event.title));
-        let named: Vec<_> = self
+        let mut named: Vec<_> = self
             .slots
             .iter()
             .filter_map(|slot| {
@@ -292,6 +292,9 @@ impl<'a> Finder<'a> {
             .collect();
         // A listing repeated daily ("Sri Lanka vs Pakistan") mustn't stand in for the right day's slot.
         let nearest = named.iter().map(|n| n.1).min().unwrap_or(0);
+        // With one that says it's the women's, one that doesn't is the men's.
+        let said = named.iter().any(|(slot, off, _)| *off == nearest && wanted.same_squad(&slot.words));
+        named.retain(|(slot, ..)| !said || wanted.same_squad(&slot.words));
         for (slot, off, when) in named {
             if off == nearest {
                 add(&mut ways, Way {

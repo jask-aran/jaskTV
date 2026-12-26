@@ -61,7 +61,7 @@ struct NewAccount {
 
 /// Reads a file this device can't do without. Only a missing one counts as nothing there: one that is busy is tried
 /// again, and one that is damaged is put aside (".bad"), so what's written next doesn't take the place of all it held.
-fn read_kept<T: serde::de::DeserializeOwned>(path: &std::path::Path) -> Option<T> {
+pub(crate) fn read_kept<T: serde::de::DeserializeOwned>(path: &std::path::Path) -> Option<T> {
     for wait in [0, 50, 200, 500, 1000] {
         std::thread::sleep(Duration::from_millis(wait));
         match std::fs::read(path) {
@@ -84,7 +84,7 @@ fn read_kept<T: serde::de::DeserializeOwned>(path: &std::path::Path) -> Option<T
 
 /// Replaces [path] with [text], which is on the disk before it takes the old one's place: a power cut leaves one or the
 /// other, never an empty file.
-fn write_kept(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+pub(crate) fn write_kept(path: &std::path::Path, text: &str) -> std::io::Result<()> {
     use std::io::Write;
     let tmp = path.with_extension("tmp");
     let mut f = std::fs::File::create(&tmp)?;

@@ -170,10 +170,7 @@ fn extension(url: &str, content_type: Option<&str>) -> String {
 impl Library {
     pub fn new(dir: PathBuf) -> Self {
         let _ = std::fs::create_dir_all(&dir);
-        let mut items: Vec<Item> = std::fs::read_to_string(dir.join("library.json"))
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_default();
+        let mut items: Vec<Item> = crate::link::read_kept(&dir.join("library.json")).unwrap_or_default();
         // A download that was running when core stopped carries on from where it got to.
         for i in items.iter_mut().filter(|i| i.state == "running") {
             i.state = "queued".into();
@@ -201,19 +198,10 @@ impl Library {
     }
 
     fn save(&self, items: &[Item]) {
-        let tmp = self.dir.join("library.json.tmp");
         if let Ok(text) = serde_json::to_string_pretty(items) {
-            if std::fs::write(&tmp, text).is_ok() {
-                let _ = std::fs::rename(&tmp, self.dir.join("library.json"));
+            if let Err(e) = crate::link::write_kept(&self.dir.join("library.json"), &text) {
+                eprintln!("library: can't write its list: {e}");
             }
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(
-                self.dir.join("library.json"),
-                std::fs::Permissions::from_mode(0o600),
-            );
         }
     }
 
@@ -487,7 +475,24 @@ impl Library {
                 return if permit.is_some() { Ok(End::Refused(e)) } else { Err(e) };
             }
         };
+        let refused = |e: String| if permit.is_some() { Ok(End::Refused(e)) } else { Err(e) };
+        // An error page sent as if it were the film.
+        let kind = response.header("Content-Type").unwrap_or("").to_ascii_lowercase();
+        if ["text/html", "application/json", "text/xml", "application/xml"].iter().any(|t| kind.starts_with(t)) {
+            return refused("The source answered with a page, not the film.".into());
+        }
+        let length: u64 = response.header("Content-Length").and_then(|l| l.parse().ok()).unwrap_or(0);
+        // The rest has to be of the same file, from where this one ends.
         let resumed = have > 0 && response.status() == 206;
+        if resumed && !continues(response.header("Content-Range"), have, item.size, length) {
+            let _ = std::fs::remove_file(part(&name));
+            return Ok(End::Refused("The source has a different file now.".into()));
+        }
+        // The whole of it again, from a source that doesn't send parts: what is here already is read past, not thrown away.
+        let mut skip = if have > 0 && !resumed && length > have && length == item.size { have } else { 0 };
+        if have > 0 && !resumed && skip == 0 && length <= have && response.header("Content-Length").is_some() {
+            return refused("The source didn't send the rest of the film.".into());
+        }
         if name.is_empty() {
             name = file_name(
                 item,
@@ -496,20 +501,17 @@ impl Library {
             let n = name.clone();
             self.set(&item.id, |i| i.file = n);
         }
-        let length: u64 = response
-            .header("Content-Length")
-            .and_then(|l| l.parse().ok())
-            .unwrap_or(0);
-        let start = if resumed { have } else { 0 };
-        let total = if length > 0 { start + length } else { 0 };
+        let append = resumed || skip > 0;
+        let start = if append { have } else { 0 };
+        let total = if length > 0 && resumed { start + length } else { length };
         if total > 0 && free_bytes(&self.dir).is_some_and(|f| f + start < total) {
             return Err("Not enough free space in the server's storage for this download.".into());
         }
         let mut out = std::fs::OpenOptions::new()
             .create(true)
             .write(true)
-            .append(resumed)
-            .truncate(!resumed)
+            .append(append)
+            .truncate(!append)
             .open(part(&name))
             .map_err(|e| format!("Couldn't write the download to the server's storage: {e}"))?;
         let mut reader = response.into_reader();
@@ -521,6 +523,8 @@ impl Library {
             i.speed = 0;
             i.updated_at = now_ms();
         });
+        // Its name and size on the disk now: they are how a core that is stopped meanwhile goes on from here.
+        self.save(&self.items.lock().unwrap());
         loop {
             if permit.is_some_and(|p| (p.stopped)()) {
                 self.set(&item.id, |i| i.got = got);
@@ -541,7 +545,13 @@ impl Library {
             if n == 0 {
                 break;
             }
-            out.write_all(&buf[..n])
+            let past = skip.min(n as u64) as usize;
+            skip -= past as u64;
+            if past == n {
+                continue;
+            }
+            let (buf, n) = (&buf[past..n], n - past);
+            out.write_all(buf)
                 .map_err(|e| format!("Couldn't write the download to the server's storage: {e}"))?;
             got += n as u64;
             if shown.elapsed() > Duration::from_millis(500) {
@@ -566,7 +576,13 @@ impl Library {
                 }
             }
         }
+        // On the disk before it counts as saved.
+        let _ = out.sync_all();
         drop(out);
+        if got == 0 {
+            let _ = std::fs::remove_file(part(&name));
+            return refused("The source sent an empty file.".into());
+        }
         if total > 0 && got < total {
             let e = format!("The source stopped after {got} of {total} bytes.");
             self.set(&item.id, |i| i.got = got);
@@ -588,6 +604,17 @@ impl Library {
         });
         Ok(End::Done)
     }
+}
+
+/// Whether a part answered with `range` ("bytes 100-199/200") goes on from `have` in a file of `size` (0: not known).
+/// `length`: how much is coming.
+fn continues(range: Option<&str>, have: u64, size: u64, length: u64) -> bool {
+    let Some(range) = range.and_then(|r| r.trim().strip_prefix("bytes")) else {
+        return size == 0 || length == 0 || have + length == size;
+    };
+    let (part, total) = range.trim().split_once('/').unwrap_or((range.trim(), "*"));
+    let from = part.split('-').next().and_then(|n| n.trim().parse::<u64>().ok());
+    from == Some(have) && (size == 0 || total.trim().parse::<u64>().map_or(true, |t| t == size))
 }
 
 /// Free space on the disk holding [dir]; None where it can't be read.
@@ -644,6 +671,22 @@ fn free_bytes(dir: &PathBuf) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_rest_of_a_film_has_to_be_of_the_same_one() {
+        for (range, size, length, want) in [
+            (Some("bytes 100-199/200"), 200, 100, true),
+            (Some("bytes 100-199/*"), 200, 100, true),
+            (Some("bytes 100-199/200"), 0, 100, true),
+            (Some("bytes 0-199/200"), 200, 200, false),
+            (Some("bytes 100-299/300"), 200, 200, false),
+            (None, 200, 100, true),
+            (None, 200, 200, false),
+            (None, 0, 200, true),
+        ] {
+            assert_eq!(continues(range, 100, size, length), want, "{range:?} {size} {length}");
+        }
+    }
 
     #[test]
     fn a_range_header_never_asks_for_more_than_there_is() {

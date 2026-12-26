@@ -707,7 +707,8 @@ fn loop_name(name: &str) -> String {
 rx!(server_time, r"^(\d{4})-(\d\d)-(\d\d) (\d\d):(\d\d)");
 
 /// Each playlist's server clock against UTC, in minutes: catch-up addresses use the server's own time.
-static CLOCKS: Mutex<Option<HashMap<String, i64>>> = Mutex::new(None);
+/// Asked again after an hour: a home server runs through the day the clocks change.
+static CLOCKS: Mutex<Option<HashMap<String, (i64, Instant)>>> = Mutex::new(None);
 
 /// A past programme's address and the user agent to ask with, from "past|playlist|stream|start ms|minutes".
 pub(super) fn past(core: &Core, key: &str) -> Option<(String, Option<String>)> {
@@ -724,7 +725,8 @@ pub(super) fn past(core: &Core, key: &str) -> Option<(String, Option<String>)> {
         Some((url, enc("username")?, enc("password")?, text(&p["userAgent"])))
     })?;
     let held = CLOCKS.lock().unwrap().as_ref().and_then(|c| c.get(uid).copied());
-    let offset = held.unwrap_or_else(|| {
+    let fresh = held.filter(|(_, at)| at.elapsed() < Duration::from_secs(3600)).map(|(o, _)| o);
+    let offset = fresh.unwrap_or_else(|| {
         let ask = || -> Option<i64> {
             let http = ureq::AgentBuilder::new()
                 .timeout_connect(Duration::from_secs(5))
@@ -742,9 +744,9 @@ pub(super) fn past(core: &Core, key: &str) -> Option<(String, Option<String>)> {
         };
         let offset = ask();
         if let Some(o) = offset {
-            CLOCKS.lock().unwrap().get_or_insert_with(HashMap::new).insert(uid.to_string(), o);
+            CLOCKS.lock().unwrap().get_or_insert_with(HashMap::new).insert(uid.to_string(), (o, Instant::now()));
         }
-        offset.unwrap_or(0)
+        offset.or(held.map(|(o, _)| o)).unwrap_or(0)
     });
     let there = start / MINUTE + offset;
     let ((y, m, d), at) = (date(there.div_euclid(1440)), there.rem_euclid(1440));

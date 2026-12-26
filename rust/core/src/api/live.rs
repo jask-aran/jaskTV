@@ -43,6 +43,12 @@ fn versions(paths: &[Option<PathBuf>]) -> Vec<(PathBuf, SystemTime)> {
         .collect()
 }
 
+/// Whether a stream of a playlist can be asked for by its id. An Xtream login's are numbers; an M3U playlist's are made by
+/// core ("tvg:…", "url:…") and a portal's are its own.
+fn playable(id: &str, xtream: bool) -> bool {
+    if xtream { id.parse::<u64>().is_ok() } else { !id.is_empty() }
+}
+
 impl Listing {
     fn refresh_lists(&mut self, core: &Core, source: &str) {
         let paths = [
@@ -61,7 +67,7 @@ impl Listing {
     }
 
     /// The list's streams, without those the viewer hid and adult ones.
-    fn rows(&self, uid: &str, marks: &HashMap<String, Value>, hidden: &[String], out: &mut Vec<Row>) {
+    fn rows(&self, uid: &str, xtream: bool, marks: &HashMap<String, Value>, hidden: &[String], out: &mut Vec<Row>) {
         let unseen: HashSet<&String> = self
             .categories
             .iter()
@@ -74,7 +80,7 @@ impl Listing {
             let mark = marks.get(&key).unwrap_or(&Value::Null);
             let category = text(&v["category_id"]);
             let adult = text(&v["is_adult"]) == "1";
-            if id.parse::<u64>().is_err() || mark["h"] == true || adult || unseen.contains(&category) {
+            if !playable(&id, xtream) || mark["h"] == true || adult || unseen.contains(&category) {
                 continue;
             }
             let category = self.categories.get(&category).cloned().unwrap_or_default();
@@ -323,7 +329,7 @@ impl Guide {
             let mut ids = HashMap::new();
             for station in &listing.stations {
                 let id = text(&station["stream_id"]);
-                if id.parse::<u64>().is_err() {
+                if !playable(&id, p["kind"] == "XTREAM") {
                     continue;
                 }
                 let v = slots.get(&id).copied().unwrap_or(station);
@@ -460,7 +466,8 @@ impl Guide {
         let mut out = Vec::new();
         for (uid, source) in sources(core) {
             if let Some(listing) = cache.get(&source) {
-                listing.rows(&uid, marks, hidden, &mut out);
+                let xtream = core.link.synced(|s| s.playlists.get(&uid).is_some_and(|p| p["kind"] == "XTREAM"));
+                listing.rows(&uid, xtream, marks, hidden, &mut out);
             }
         }
         out
@@ -603,7 +610,7 @@ mod tests {
         let t = std::time::Instant::now();
         let known = Identities::new(serde_json::from_slice(&std::fs::read(known).unwrap()).unwrap());
         let mut list = Vec::new();
-        l.rows("p", &HashMap::new(), &[], &mut list);
+        l.rows("p", true, &HashMap::new(), &[], &mut list);
         println!("rows and catalogue in {:?}", t.elapsed());
         let t = std::time::Instant::now();
         let all = channels::build(&list, &known);
