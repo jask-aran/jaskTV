@@ -581,6 +581,16 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_full_room_leaves_the_others_alone() {
+        static ROOM: Room = Room::new(2);
+        let held = (ROOM.enter().unwrap(), ROOM.enter().unwrap());
+        assert!(ROOM.enter().is_none() && ROOM.enter().is_none(), "being refused takes no place");
+        assert!(SENDING.enter().is_some());
+        drop(held.0);
+        assert!(ROOM.enter().is_some());
+    }
+
     /// One request over a real connection: the head and the body.
     fn ask(port: u16, range: &str) -> (String, Vec<u8>) {
         let mut c = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
@@ -845,28 +855,49 @@ fn part(range: &str, len: u64) -> Part {
     Part::Bytes { start, count: end.min(len - 1) - start + 1 }
 }
 
+/// How many requests of one sort have a thread of their own.
+pub(crate) struct Room {
+    most: usize,
+    taken: AtomicUsize,
+}
+
+impl Room {
+    pub(crate) const fn new(most: usize) -> Room {
+        Room { most, taken: AtomicUsize::new(0) }
+    }
+
+    fn enter(&'static self) -> Option<Place> {
+        let place = Place(self);
+        (self.taken.fetch_add(1, Ordering::SeqCst) < self.most).then_some(place)
+    }
+}
+
+struct Place(&'static Room);
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        self.0.taken.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Files and streams going out at once. A paused player keeps its own.
-const SENDING: usize = 48;
-static SENDS: AtomicUsize = AtomicUsize::new(0);
+static SENDING: Room = Room::new(48);
 
 /// Answers a request from a thread of its own: a film takes as long as it is watched, and core has only a few
 /// workers. Too many already: 503.
 pub(crate) fn on_its_own(request: tiny_http::Request, answer: impl FnOnce(tiny_http::Request) + Send + 'static) {
-    struct Sending;
-    impl Drop for Sending {
-        fn drop(&mut self) {
-            SENDS.fetch_sub(1, Ordering::SeqCst);
-        }
-    }
-    let taken = SENDS.fetch_add(1, Ordering::SeqCst);
-    let sending = Sending;
-    if taken >= SENDING {
+    in_room(&SENDING, request, answer);
+}
+
+/// [`on_its_own`] for requests that mustn't take a player's place.
+pub(crate) fn in_room(room: &'static Room, request: tiny_http::Request, answer: impl FnOnce(tiny_http::Request) + Send + 'static) {
+    let Some(place) = room.enter() else {
         let _ = request.respond(tiny_http::Response::empty(503));
         return;
-    }
+    };
     // No thread to be had: the closure is dropped, and tiny_http answers 500 for the request inside it.
     let _ = std::thread::Builder::new().name("core-send".into()).spawn(move || {
-        let _sending = sending;
+        let _place = place;
         answer(request);
     });
 }

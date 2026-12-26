@@ -101,6 +101,14 @@ export class Account extends DurableObject<Env> {
     return sql;
   }
 
+  /**
+   * Whether anything was ever stored here. Anyone can name an object with a made-up account id or code, before any
+   * sign-in: asking must not make its tables, which would stay (and be paid for) for good.
+   */
+  private get blank(): boolean {
+    return !this.ready && this.ctx.storage.sql.exec("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sessions'").toArray().length === 0;
+  }
+
   /** Deletes everything the object stores, its tables included. */
   private async clear(): Promise<void> {
     this.ready = false;
@@ -155,6 +163,7 @@ export class Account extends DurableObject<Env> {
 
   /** The device a session secret belongs to, or null. Also notes when the device was last seen (at most once a minute). */
   async authenticate(secret: string): Promise<string | null> {
+    if (this.blank) return null;
     const row = this.sql.exec<{ device_id: string }>("SELECT device_id FROM sessions WHERE token_hash = ?", await sha256(secret)).toArray()[0];
     if (!row) return null;
     this.sql.exec("UPDATE devices SET last_seen = ? WHERE id = ? AND last_seen < ?", Date.now(), row.device_id, Date.now() - 60_000);
@@ -338,6 +347,7 @@ export class Account extends DurableObject<Env> {
   }
 
   private pairing(): any | null {
+    if (this.blank) return null;
     const row = this.sql.exec<{ v: string }>("SELECT v FROM pairing WHERE k = 'p'").toArray()[0];
     const p = row ? JSON.parse(row.v) : null;
     return p && p.expiresAt > Date.now() ? p : null;
@@ -412,6 +422,7 @@ export class Account extends DurableObject<Env> {
 
   /** Spends a reset token (once, unexpired only). Every device is signed out and removed, so the old password dies everywhere. */
   async consumeReset(tokenHash: string): Promise<boolean> {
+    if (this.blank) return false;
     const row = this.sql.exec<{ expires_at: number }>("SELECT expires_at FROM reset_tokens WHERE token_hash = ?", tokenHash).toArray()[0];
     if (!row || row.expires_at <= Date.now()) return false;
     this.sql.exec("DELETE FROM reset_tokens");

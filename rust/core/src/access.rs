@@ -53,7 +53,9 @@ pub fn known_host(host: &str, configured: &[String]) -> bool {
     if bare.is_empty() || bare.parse::<std::net::IpAddr>().is_ok() || !bare.contains('.') {
         return true;
     }
-    [".local", ".lan", ".home", ".internal", ".home.arpa", ".ts.net", ".localhost"]
+    // Names no website can have (reserved, or a router's own), and Tailscale's, which only it hands out.
+    [".local", ".lan", ".home", ".internal", ".home.arpa", ".ts.net", ".localhost", ".localdomain", ".intranet", ".private",
+        ".corp", ".fritz.box"]
         .iter()
         .any(|end| bare.ends_with(end))
         || configured.iter().any(|c| {
@@ -161,10 +163,10 @@ mod tests {
     fn a_website_name_is_not_this_server() {
         let own = ["https://tv.example.com/".to_string()];
         for ok in ["127.0.0.1:7000", "localhost:7000", "[::1]:7000", "192.168.1.20:7000", "desk:7000", "desk.local:7000",
-            "desk.tail1.ts.net", "tv.example.com", "TV.example.com:443"] {
+            "desk.tail1.ts.net", "desk.fritz.box:7000", "desk.localdomain", "tv.example.com", "TV.example.com:443"] {
             assert!(known_host(ok, &own), "{ok}");
         }
-        for bad in ["evil.example:7000", "tv.example.com.evil.net", "127.0.0.1.nip.io:7000"] {
+        for bad in ["evil.example:7000", "evilfritz.box", "evil.box", "tv.example.com.evil.net", "127.0.0.1.nip.io:7000"] {
             assert!(!known_host(bad, &own), "{bad}");
         }
     }

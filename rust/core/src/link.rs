@@ -656,6 +656,11 @@ impl Link {
             s.email = Some(signed.user.email.clone());
             s.account_key = Some(crypto::key_to_text(&account_key));
             s.record_rev = 0;
+            // Signing in over an earlier sign-in, which may have been taken off the account with others (a password
+            // reset): those knew the secret, and this device's new id hides that they left.
+            if previous.device_id.is_some() {
+                s.access_secret = crypto::random_secret(24);
+            }
         }
         self.save();
         self.begin_sign_in_catchup(&previous);

@@ -367,9 +367,10 @@ impl Search {
         } else if self.torrserver_is_here() {
             // Core itself opens it where it is; anyone else reads it through core.
             if host != "127.0.0.1" {
+                // The name is only for the player to show. Core splits addresses at a slash, written "%2F" too.
                 return Ok(format!(
                     "/torrent/{}?link={}&index={index}",
-                    enc(&name),
+                    enc(&name.replace(['/', '\\'], "-")),
                     enc(link)
                 ));
             }

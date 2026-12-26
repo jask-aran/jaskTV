@@ -169,3 +169,19 @@ test("a collected or expired pairing can still be asked about", async () => {
   await a.alarm();
   assert.equal(await a.pairInfo(), null);
 });
+
+test("asking an object nobody made stores nothing", async () => {
+  const { ctx, db } = fakeCtx();
+  const a = new Account(ctx, {});
+  assert.equal(await a.authenticate("made-up"), null);
+  assert.equal(await a.consumeReset("made-up"), false);
+  assert.equal(await a.pairInfo(), null);
+  assert.deepEqual(await a.pairTake("made-up"), { state: "expired" });
+  assert.equal(await a.pairPending("made-up"), false);
+  assert.equal(await a.inviteClaim("ABCDEFGH"), false);
+  assert.equal(await a.inviteCancel("made-up"), false);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM sqlite_master").get().n, 0);
+  // Real ones still work, on an object woken again too.
+  await a.pairStart({ tvKey: "k", device: { name: "TV", kind: "tv" }, secretHash: "h" });
+  assert.equal(await new Account(ctx, {}).pairPending("h"), true);
+});

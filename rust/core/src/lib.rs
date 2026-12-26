@@ -1115,7 +1115,7 @@ impl Core {
         let base = format!("http://{host}{prefix}");
         if !authorised && !access::known_host(&host, &self.hosts) {
             let _ = request.respond(
-                Response::from_string("jasktv-core: not an address of this server")
+                Response::from_string("jasktv-core: this server isn't known by that name. Use its IP address, or add the name to \"advertise\" in core's config.")
                     .with_status_code(403),
             );
             return;

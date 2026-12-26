@@ -15,7 +15,8 @@ import java.util.concurrent.TimeUnit
 /** The account server's API (server/src/index.ts). Every call but sign-in carries the device's session token. */
 interface AccountServer {
     suspend fun signInWithGoogle(idToken: String, deviceName: String, deviceKind: String): SignInResult
-    suspend fun register(email: String, loginKey: String, deviceName: String, deviceKind: String): SignInResult
+    /** Emails a link that creates the account in a browser. The answer never says whether there is one already. */
+    suspend fun requestAccount(email: String)
     suspend fun login(email: String, loginKey: String, deviceName: String, deviceKind: String): SignInResult
     suspend fun me(token: String): Me
     suspend fun putVault(token: String, wrapped: String, replace: Boolean): VaultResult
@@ -64,14 +65,16 @@ class HttpAccountServer(private val base: String, private val http: OkHttpClient
     @Serializable private data class SignInBody(val idToken: String, val device: DeviceBody)
     @Serializable data class DeviceBody(val name: String, val kind: String)
     @Serializable private data class PasswordBody(val email: String, val loginKey: String, val device: DeviceBody)
+    @Serializable private data class EmailBody(val email: String)
     @Serializable private data class VaultBody(val wrapped: String, val replace: Boolean)
     @Serializable private data class PushBody(val items: List<PushItem>)
     @Serializable private data class Ok(val ok: Boolean = true)
 
     override suspend fun signInWithGoogle(idToken: String, deviceName: String, deviceKind: String): SignInResult =
         call("POST", "/v1/auth/google", null, json.encodeToString(SignInBody.serializer(), SignInBody(idToken, DeviceBody(deviceName, deviceKind))))
-    override suspend fun register(email: String, loginKey: String, deviceName: String, deviceKind: String): SignInResult =
-        call("POST", "/v1/auth/register", null, json.encodeToString(PasswordBody.serializer(), PasswordBody(email, loginKey, DeviceBody(deviceName, deviceKind))))
+    override suspend fun requestAccount(email: String) {
+        call<Ok>("POST", "/v1/auth/signup-request", null, json.encodeToString(EmailBody.serializer(), EmailBody(email)))
+    }
     override suspend fun login(email: String, loginKey: String, deviceName: String, deviceKind: String): SignInResult =
         call("POST", "/v1/auth/login", null, json.encodeToString(PasswordBody.serializer(), PasswordBody(email, loginKey, DeviceBody(deviceName, deviceKind))))
     override suspend fun me(token: String): Me = call("GET", "/v1/me", token)

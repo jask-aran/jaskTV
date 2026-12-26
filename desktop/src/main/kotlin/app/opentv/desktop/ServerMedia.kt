@@ -3,6 +3,7 @@ package app.opentv.desktop
 import kotlinx.serialization.json.*
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 
@@ -45,6 +46,16 @@ object ServerMedia {
         return if (a.size == 2 && a[1] > a[0]) Skip(a[0], a[1]) else null
     }
     private val http = OkHttpClient.Builder().connectTimeout(2, TimeUnit.SECONDS).readTimeout(10, TimeUnit.SECONDS).build()
+
+    /** Opens the server's dashboard in the browser, through a link that works once: [BASE]'s secret would stay in its history. */
+    fun openDashboard() {
+        val path = runCatching {
+            http.newCall(Request.Builder().url("$BASE/admin/open-link").post(ByteArray(0).toRequestBody()).build()).execute().use { r ->
+                if (r.isSuccessful) Json.parseToJsonElement(r.body!!.string()).jsonObject.str("path") else null
+            }
+        }.getOrNull() ?: "/"
+        runCatching { java.awt.Desktop.getDesktop().browse(java.net.URI("http://localhost:7000$path")) }
+    }
 
     /** Matching status from core, when the server exposes it. */
     fun matchingSummary(): String? = runCatching {

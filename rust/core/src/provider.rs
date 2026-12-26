@@ -88,6 +88,8 @@ pub struct Provider {
     link: Arc<Link>,
     state: Mutex<std::collections::BTreeMap<String, ListState>>,
     stalker: Mutex<std::collections::HashMap<String, (String, String, i64)>>,
+    /// How many streams each account allows at once, by source key, as it last said.
+    allowed: Mutex<std::collections::HashMap<String, usize>>,
 }
 
 impl Provider {
@@ -150,6 +152,7 @@ impl Provider {
             link,
             state: Mutex::new(state),
             stalker: Mutex::new(std::collections::HashMap::new()),
+            allowed: Default::default(),
         })
     }
 
@@ -595,7 +598,13 @@ impl Provider {
             let text = |k: &str| p.get(k).and_then(Value::as_str).unwrap_or("");
             Some(source_key(text("kind"), text("url"), text("username")))
         });
-        key.is_some_and(|k| !crate::api::gate::GATE.in_use(&k) && self.idle_ok(&k))
+        // Inside an app the app itself is the only player.
+        key.is_some_and(|k| !crate::api::gate::GATE.in_use(&k, self.link.in_app()) && self.idle_ok(&k))
+    }
+
+    /// How many streams this account allows at once: one, until it has said otherwise (it is asked before every list).
+    pub fn streams_allowed(&self, key: &str) -> usize {
+        self.allowed.lock().unwrap().get(key).copied().unwrap_or(1)
     }
 
     /// Whether the account has a stream open (its one connection in use).
@@ -614,6 +623,7 @@ impl Provider {
                 .or_else(|| v["user_info"][k].as_i64())
                 .unwrap_or(0)
         };
+        self.allowed.lock().unwrap().insert(p.key.clone(), num("max_connections").max(1) as usize);
         Ok(num("active_cons") > 0)
     }
 

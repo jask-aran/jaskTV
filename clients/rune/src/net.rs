@@ -678,6 +678,11 @@ mod pool {
             // Visible card ratings must not queue ahead of navigation and playback requests.
             static RATINGS: OnceLock<Mutex<Sender<Job>>> = OnceLock::new();
             let _ = RATINGS.get_or_init(|| start(2)).lock().unwrap().send(job);
+        } else if path.starts_with("/api/probe?") && !path.ends_with("&play=1") {
+            // Core reads a playlist's files one after another, so a sheet's dozen can take half a minute: pages and
+            // playback mustn't wait behind them. The player's own (play=1) goes with the rest.
+            static PROBES: OnceLock<Mutex<Sender<Job>>> = OnceLock::new();
+            let _ = PROBES.get_or_init(|| start(2)).lock().unwrap().send(job);
         } else if path == "/health" || path == "/api/devices" || path.starts_with("/api/skips?") {
             static CONTROL: OnceLock<Mutex<Sender<Job>>> = OnceLock::new();
             let _ = CONTROL.get_or_init(|| start(2)).lock().unwrap().send(job);
@@ -1004,6 +1009,15 @@ pub fn post_then(handle: &AppHandle<State>, path: &str, body: String,
     wasm_bindgen_futures::spawn_local(async move {
         let result = web::fetch_bytes(&target, Some(body)).await.and_then(|b| { note_api_response(b.len()); serde_json::from_slice(&b).map_err(|e| e.to_string()) });
         handle.update(move |s, tx| apply(s, result, tx));
+    });
+}
+
+/// Opens the server's dashboard in the browser, through a link that works once: the token or secret in [`base`] would
+/// stay in the browser's history.
+pub fn open_dashboard(handle: &AppHandle<State>) {
+    post_then(handle, "/admin/open-link", String::new(), |_, r, tx| {
+        let path = r.ok().and_then(|v| v["path"].as_str().map(str::to_string)).unwrap_or_else(|| "/".into());
+        let _ = tx.open_url(&format!("{}{path}", shown_base()));
     });
 }
 
@@ -1501,6 +1515,24 @@ pub use pool::{promote, promote_priority};
 mod tests {
     use super::*;
     use std::collections::VecDeque;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_sheets_file_details_dont_hold_up_a_page() {
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let held = std::sync::Arc::new(std::sync::Mutex::new(held));
+        for i in 0..12 {
+            let held = held.clone();
+            pool::get(&format!("/api/probe?k=movie%7C{i}"), Box::new(move || { let _ = held.lock().unwrap().recv(); }));
+        }
+        let (done, page) = std::sync::mpsc::channel();
+        for path in ["/api/title/movie/1", "/api/probe?k=movie%7C1&play=1"] {
+            let done = done.clone();
+            pool::get(path, Box::new(move || { let _ = done.send(()); }));
+            assert!(page.recv_timeout(std::time::Duration::from_secs(5)).is_ok(), "{path}");
+        }
+        drop(release);
+    }
 
     #[cfg(not(target_arch = "wasm32"))]
     fn pick_all(mut entries: Vec<(ImagePriority, u64, u64)>, generation: u64, ahead_running: usize, max_ahead: usize) -> Vec<u64> {

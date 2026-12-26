@@ -1,7 +1,8 @@
 //! Who may hold a connection to a playlist's provider. Most accounts allow one stream at a time, so everything in
 //! core that opens one asks here first:
 //!
-//!  - Playing ([Gate::play], [Gate::stream]) always gets it, at once: whatever else holds the login is killed.
+//!  - Playing ([Gate::play], [Gate::stream]) always gets it, at once: background work on the login is killed, the
+//!    same player's earlier stream too, and other players' streams only when the account allows no more.
 //!  - Background work ([Gate::background]) gets it only while nothing plays here and the account reports no stream
 //!    open, one at a time per login, and loses it the moment something plays. Reading a file's details for a page
 //!    someone is looking at ([Kind::Look]) goes before idle fingerprinting ([Kind::Idle]).
@@ -12,7 +13,7 @@
 
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::process::{Child, ChildStdout, Command, Stdio};
+use std::process::{ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -25,6 +26,10 @@ const FREE_FOR: Duration = Duration::from_secs(10);
 const LAG: Duration = Duration::from_secs(5);
 /// How long a player sent to the provider may take to show in the account's count of open streams.
 const HANDED: Duration = Duration::from_secs(5);
+/// How long a player waits for a short request of ours to the same login to end: it can't be cut off.
+const CLOSING: Duration = Duration::from_secs(1);
+/// How long a player last heard from may still be on its login (as `skips::playback_wanted`).
+const HEARD: Duration = Duration::from_secs(120);
 
 pub(crate) static GATE: LazyLock<Gate> = LazyLock::new(|| Gate::new(crate::skips::playback_wanted));
 
@@ -39,7 +44,9 @@ pub(crate) enum Kind {
 #[derive(Default)]
 pub(crate) struct Stop {
     stopped: AtomicBool,
-    child: Mutex<Option<Child>>,
+    /// Whether it ran a program: ending that closes its connection there and then.
+    ran: AtomicBool,
+    child: Mutex<Option<program::Program>>,
 }
 
 impl Stop {
@@ -47,11 +54,15 @@ impl Stop {
         self.stopped.load(Ordering::SeqCst)
     }
 
+    fn ran(&self) -> bool {
+        self.ran.load(Ordering::SeqCst)
+    }
+
     /// Never waits (the UI thread may call it); the work's own thread collects the program.
     fn stop(&self) {
         self.stopped.store(true, Ordering::SeqCst);
         if let Some(c) = self.child.lock().unwrap().as_mut() {
-            let _ = c.kill();
+            c.kill();
         }
     }
 
@@ -59,8 +70,7 @@ impl Stop {
     pub fn end(&self) {
         self.stopped.store(true, Ordering::SeqCst);
         if let Some(mut c) = self.child.lock().unwrap().take() {
-            let _ = c.kill();
-            let _ = c.wait();
+            c.end();
         }
     }
 
@@ -70,9 +80,10 @@ impl Stop {
         if self.stopped() {
             return None;
         }
-        let mut child = cmd.spawn().ok()?;
-        let out = child.stdout.take();
+        let mut child = program::Program::start(cmd)?;
+        let out = child.output();
         *held = Some(child);
+        self.ran.store(true, Ordering::SeqCst);
         Some(out)
     }
 
@@ -84,15 +95,14 @@ impl Stop {
                 let mut held = self.child.lock().unwrap();
                 let Some(c) = held.as_mut() else { return false };
                 let late = started.elapsed() > limit;
-                match c.try_wait() {
-                    Ok(Some(s)) => {
+                match c.finished() {
+                    Ok(Some(good)) => {
                         *held = None;
-                        return s.success() && !self.stopped();
+                        return good && !self.stopped();
                     }
                     Ok(None) if !late => {}
                     _ => {
-                        let _ = c.kill();
-                        let _ = c.wait();
+                        c.end();
                         *held = None;
                         return false;
                     }
@@ -104,6 +114,17 @@ impl Stop {
 
     /// Runs `cmd` to its end and returns what it printed. None: it failed, was stopped, or took longer than `limit`.
     pub fn output(&self, cmd: &mut Command, limit: Duration) -> Option<Vec<u8>> {
+        self.run(cmd, limit).and_then(|(bytes, good)| good.then_some(bytes))
+    }
+
+    /// As [`Self::output`], but what a program printed before it failed counts too.
+    pub fn printed(&self, cmd: &mut Command, limit: Duration) -> Option<Vec<u8>> {
+        let started = Instant::now();
+        let (bytes, good) = self.run(cmd, limit)?;
+        (good || (!self.stopped() && started.elapsed() < limit)).then_some(bytes)
+    }
+
+    fn run(&self, cmd: &mut Command, limit: Duration) -> Option<(Vec<u8>, bool)> {
         cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
         let mut out = self.spawn(cmd)??;
         std::thread::scope(|scope| {
@@ -112,7 +133,7 @@ impl Stop {
                 std::io::Read::read_to_end(&mut out, &mut bytes).ok().map(|_| bytes)
             });
             let good = self.wait(limit);
-            read.join().ok().flatten().filter(|_| good)
+            read.join().ok().flatten().map(|bytes| (bytes, good))
         })
     }
 }
@@ -127,6 +148,8 @@ struct Holder {
     id: u64,
     kind: Kind,
     stop: Arc<Stop>,
+    /// It has the account's leave: it may have a connection open.
+    open: bool,
 }
 
 /// What a player was last sent to. Core doesn't see that stream; `playback_wanted` says whether it may still run.
@@ -134,6 +157,8 @@ struct Play {
     key: String,
     by: Option<IpAddr>,
     at: Instant,
+    /// When it last said where it is.
+    heard: Instant,
 }
 
 #[derive(Default)]
@@ -149,6 +174,7 @@ struct Login {
 struct Running {
     id: u64,
     login: Option<String>,
+    by: Option<IpAddr>,
     stop: Arc<Stop>,
 }
 
@@ -165,26 +191,37 @@ impl State {
 
     /// Whether a player here has this login's stream, as far as core knows.
     fn playing(&self, login: &str, wanted: bool) -> bool {
-        self.streaming(login) || (wanted && self.logins.get(login).is_some_and(|l| l.play.is_some()))
+        self.streaming(login) || (wanted && self.at_play(login).is_some())
     }
 
-    /// Ends everything core itself runs on a login.
-    fn clear(&mut self, login: &str) {
+    /// The player last sent to this login, while it may still be there.
+    fn at_play(&self, login: &str) -> Option<&Play> {
+        self.logins.get(login)?.play.as_ref().filter(|p| p.heard.elapsed() < HEARD)
+    }
+
+    /// Makes room on a login for the player at `by`: ends the background work core runs there and that player's own
+    /// earlier stream, then the oldest others while there would be more than `allowed`.
+    fn clear(&mut self, login: &str, by: Option<IpAddr>, allowed: usize, wanted: bool) {
         if let Some(h) = self.logins.get(login).and_then(|l| l.holder.as_ref()) {
             h.stop.end();
         }
+        let theirs = usize::from(self.elsewhere(login, by, wanted));
+        let here = |s: &Running| s.login.as_deref() == Some(login);
+        let others = self.streams.iter().filter(|s| here(s) && s.by != by).count();
+        let mut over = (others + theirs + 1).saturating_sub(allowed.max(1));
         self.streams.retain(|s| {
-            let same = s.login.as_deref() == Some(login);
-            if same {
+            let ends = here(s) && (s.by == by || over > 0);
+            if ends {
+                over -= usize::from(s.by != by);
                 s.stop.end();
             }
-            !same
+            !ends
         });
     }
 
     /// Whether a player at another address may still be on this login: its stream isn't ours to look past.
     fn elsewhere(&self, login: &str, by: Option<IpAddr>, wanted: bool) -> bool {
-        wanted && self.logins.get(login).and_then(|l| l.play.as_ref()).is_some_and(|p| p.by != by)
+        wanted && self.at_play(login).is_some_and(|p| p.by != by)
     }
 }
 
@@ -215,40 +252,72 @@ impl Gate {
         }
     }
 
+    /// The player of `key` on `login` said where it is; `done`: it has closed.
+    pub fn heard(&self, login: &str, key: &str, done: bool) {
+        if let Some(l) = self.state.lock().unwrap().logins.get_mut(login) {
+            // Not the next one's: a player says it closed one title as it opens another.
+            if let Some(p) = l.play.as_mut().filter(|p| p.key == key) {
+                p.heard = Instant::now();
+                if done {
+                    l.play = None;
+                }
+            }
+        }
+    }
+
+    /// Lets background work whose program was just ended, or whose last short request is still open, close it: a
+    /// moment, no more.
+    fn closed<'a>(&'a self, login: &str, mut state: std::sync::MutexGuard<'a, State>) -> std::sync::MutexGuard<'a, State> {
+        let until = Instant::now() + CLOSING;
+        loop {
+            let open = state.logins.get(login).and_then(|l| l.holder.as_ref()).is_some_and(|h| h.open && !h.stop.ran());
+            let left = until.saturating_duration_since(Instant::now());
+            if !open || left.is_zero() {
+                return state;
+            }
+            state = self.changed.wait_timeout(state, left).unwrap().0;
+        }
+    }
+
     /// Whether core holds the login itself, or sent a player to it so lately that the account's own count of open
-    /// streams may not show it yet. After that the account is the one to ask.
-    pub fn in_use(&self, login: &str) -> bool {
+    /// streams may not show it yet. After that the account is the one to ask. `alone`: whoever asks is the only player
+    /// this core has, so what it was last sent to is over.
+    pub fn in_use(&self, login: &str, alone: bool) -> bool {
         let state = self.state.lock().unwrap();
         state.streaming(login)
             || state.logins.get(login).is_some_and(|l| {
-                l.holder.is_some() || l.play.as_ref().is_some_and(|p| p.at.elapsed() < HANDED)
+                l.holder.is_some() || (!alone && l.play.as_ref().is_some_and(|p| p.at.elapsed() < HANDED))
             })
     }
 
-    /// A player at `by` is being sent to `key` on `login`: what core runs there is gone when this returns. False: the
+    /// A player at `by` is being sent to `key` on `login`, whose account allows `allowed` streams: what core ran there
+    /// for others is gone when this returns, as [`State::clear`] has it. False: the
     /// login may be streaming already (this title, or a player somewhere else), so core mustn't connect to it to see
     /// where the address leads. Ask before `note_playback`, which makes everything look like it is playing.
-    pub fn play(&self, login: &str, key: &str, by: Option<IpAddr>) -> bool {
+    pub fn play(&self, login: &str, key: &str, by: Option<IpAddr>, allowed: usize) -> bool {
         let wanted = (self.wanted)();
         let mut state = self.state.lock().unwrap();
-        state.clear(login);
-        let elsewhere = state.elsewhere(login, by, wanted);
+        state.clear(login, by, allowed, wanted);
+        let mut state = self.closed(login, state);
+        let elsewhere = state.elsewhere(login, by, wanted) || state.streaming(login);
+        let before = wanted && state.at_play(login).is_some_and(|p| p.key == key);
         let l = state.logins.entry(login.to_string()).or_default();
-        let same = wanted && l.play.as_ref().is_some_and(|p| p.key == key);
-        l.play = Some(Play { key: key.to_string(), by, at: Instant::now() });
+        let now = Instant::now();
+        l.play = Some(Play { key: key.to_string(), by, at: now, heard: now });
         l.free = None;
-        !same && !elsewhere
+        !before && !elsewhere
     }
 
-    /// A place for an ffmpeg that feeds a player at `by`. A login's earlier one is gone when this returns: a new play
-    /// or a seek replaces it. None: too many run already. `login` None: a source without a limit.
-    pub fn stream(&'static self, login: Option<&str>, by: Option<IpAddr>) -> Option<Streaming> {
+    /// A place for an ffmpeg that feeds a player at `by`. Its own earlier one on the login is gone when this returns (a
+    /// new play or a seek replaces it), and others' when the account allows no more than `allowed`. None: too many run already. `login` None: a source without a limit.
+    pub fn stream(&'static self, login: Option<&str>, by: Option<IpAddr>, allowed: usize) -> Option<Streaming> {
         let wanted = (self.wanted)();
         let mut state = self.state.lock().unwrap();
         let mut look = true;
         if let Some(login) = login {
-            state.clear(login);
-            look = !state.elsewhere(login, by, wanted);
+            state.clear(login, by, allowed, wanted);
+            state = self.closed(login, state);
+            look = !state.elsewhere(login, by, wanted) && !state.streaming(login);
             let l = state.logins.entry(login.to_string()).or_default();
             l.free = None;
             // The same player asking for a stream gave up on the address it was sent to.
@@ -260,7 +329,7 @@ impl Gate {
             return None;
         }
         let (id, stop) = (self.ids.fetch_add(1, Ordering::SeqCst), Arc::new(Stop::default()));
-        state.streams.push(Running { id, login: login.map(str::to_string), stop: stop.clone() });
+        state.streams.push(Running { id, login: login.map(str::to_string), by, stop: stop.clone() });
         Some(Streaming { gate: self, id, stop, look })
     }
 
@@ -276,7 +345,7 @@ impl Gate {
             let l = state.logins.entry(login.to_string()).or_default();
             let Some(h) = &l.holder else {
                 let (id, stop) = (self.ids.fetch_add(1, Ordering::SeqCst), Arc::new(Stop::default()));
-                l.holder = Some(Holder { id, kind, stop: stop.clone() });
+                l.holder = Some(Holder { id, kind, stop: stop.clone(), open: false });
                 if kind == Kind::Idle {
                     self.idle.fetch_add(1, Ordering::SeqCst);
                 }
@@ -312,9 +381,12 @@ impl Gate {
         if !lease.ok() {
             return None;
         }
-        if !free {
-            if let Some(l) = self.state.lock().unwrap().logins.get_mut(login) {
+        if let Some(l) = self.state.lock().unwrap().logins.get_mut(login) {
+            if !free {
                 l.free = Some(Instant::now());
+            }
+            if let Some(h) = l.holder.as_mut().filter(|h| h.id == lease.id) {
+                h.open = true;
             }
         }
         lease.used = true;
@@ -415,6 +487,180 @@ impl Drop for Streaming {
     }
 }
 
+/// A program that ends with everything it started. On Windows `ffmpeg` is often a package manager's launcher
+/// (Chocolatey's), which starts the real one as a second process: killing the launcher alone leaves that one
+/// running, its connection to the provider with it. There both are kept in one job, and the job is ended.
+mod program {
+    use std::process::{Child, ChildStdout, Command};
+
+    pub struct Program {
+        child: Child,
+        #[cfg(windows)]
+        job: Option<job::Job>,
+    }
+
+    impl Program {
+        pub fn start(cmd: &mut Command) -> Option<Program> {
+            let child = cmd.spawn().ok()?;
+            Some(Program {
+                // At once: a launcher takes far longer than this to start its own program.
+                #[cfg(windows)]
+                job: job::Job::of(&child),
+                child,
+            })
+        }
+
+        pub fn output(&mut self) -> Option<ChildStdout> {
+            self.child.stdout.take()
+        }
+
+        /// Never waits.
+        pub fn kill(&mut self) {
+            #[cfg(windows)]
+            if let Some(job) = &self.job {
+                job.kill();
+            }
+            let _ = self.child.kill();
+        }
+
+        /// Kills it and waits until all of it is gone.
+        pub fn end(&mut self) {
+            self.kill();
+            let _ = self.child.wait();
+            #[cfg(windows)]
+            if let Some(job) = &self.job {
+                job.wait();
+            }
+        }
+
+        /// Whether it has ended by itself, and well.
+        pub fn finished(&mut self) -> std::io::Result<Option<bool>> {
+            Ok(self.child.try_wait()?.map(|s| s.success()))
+        }
+    }
+
+    #[cfg(windows)]
+    mod job {
+        use std::ffi::c_void;
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn CreateJobObjectW(security: *const c_void, name: *const u16) -> *mut c_void;
+            fn SetInformationJobObject(job: *mut c_void, class: i32, info: *const c_void, len: u32) -> i32;
+            fn QueryInformationJobObject(job: *mut c_void, class: i32, info: *mut c_void, len: u32, used: *mut u32) -> i32;
+            fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
+            fn TerminateJobObject(job: *mut c_void, code: u32) -> i32;
+        }
+
+        /// JOBOBJECT_BASIC_ACCOUNTING_INFORMATION (class 1).
+        #[repr(C)]
+        #[derive(Default)]
+        struct Accounting {
+            times: [i64; 4],
+            page_faults: u32,
+            total: u32,
+            active: u32,
+            terminated: u32,
+        }
+
+        /// JOBOBJECT_EXTENDED_LIMIT_INFORMATION (class 9).
+        #[repr(C)]
+        #[derive(Default)]
+        struct Limits {
+            times: [i64; 2],
+            flags: u32,
+            working_set: [usize; 2],
+            active: u32,
+            affinity: usize,
+            priority: u32,
+            scheduling: u32,
+            io: [u64; 6],
+            memory: [usize; 4],
+        }
+        /// JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: also when core itself goes away.
+        const KILL_ON_CLOSE: u32 = 0x2000;
+
+        pub struct Job(OwnedHandle);
+
+        impl Job {
+            /// None: Windows refused, and killing the program itself is all there is.
+            pub fn of(child: &std::process::Child) -> Option<Job> {
+                let limits = Limits { flags: KILL_ON_CLOSE, ..Default::default() };
+                unsafe {
+                    let raw = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+                    if raw.is_null() {
+                        return None;
+                    }
+                    let job = Job(OwnedHandle::from_raw_handle(raw as _));
+                    let set = SetInformationJobObject(raw, 9, &limits as *const Limits as _, size_of::<Limits>() as u32);
+                    (set != 0 && AssignProcessToJobObject(raw, child.as_raw_handle() as _) != 0).then_some(job)
+                }
+            }
+
+            pub fn kill(&self) {
+                unsafe { TerminateJobObject(self.0.as_raw_handle() as _, 1) };
+            }
+
+            /// Ended programs take a moment to go; not for ever, whatever Windows says.
+            pub fn wait(&self) {
+                for _ in 0..200 {
+                    let mut now = Accounting::default();
+                    let asked = unsafe {
+                        QueryInformationJobObject(self.0.as_raw_handle() as _, 1, &mut now as *mut Accounting as _,
+                            size_of::<Accounting>() as u32, std::ptr::null_mut())
+                    };
+                    if asked == 0 || now.active == 0 {
+                        return;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    /// `cmd` starts `ping` as a second process, as a launcher does; both print to the same pipe.
+    fn launcher() -> Command {
+        let mut c = Command::new("cmd");
+        c.args(["/c", "ping -n 30 127.0.0.1"]);
+        c
+    }
+
+    #[test]
+    fn what_a_launcher_started_ends_too() {
+        let stop = Stop::default();
+        let mut c = launcher();
+        c.stdout(Stdio::piped());
+        let mut out = stop.spawn(&mut c).unwrap().unwrap();
+        std::thread::sleep(Duration::from_secs(1));
+        let started = Instant::now();
+        stop.end();
+        assert!(started.elapsed() < Duration::from_secs(1), "took {:?}", started.elapsed());
+        // The pipe closes only once every program holding it is gone.
+        std::io::Read::read_to_end(&mut out, &mut Vec::new()).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(2), "took {:?}", started.elapsed());
+    }
+
+    #[test]
+    fn a_launched_program_that_hangs_is_given_up() {
+        let started = Instant::now();
+        assert!(Stop::default().output(&mut launcher(), Duration::from_secs(1)).is_none());
+        assert!(started.elapsed() < Duration::from_secs(5), "took {:?}", started.elapsed());
+    }
+
+    #[test]
+    fn a_program_that_ends_by_itself_is_read_whole() {
+        let mut c = Command::new("cmd");
+        c.args(["/c", "echo hi"]);
+        assert_eq!(Stop::default().output(&mut c, Duration::from_secs(10)).as_deref(), Some(&b"hi\r\n"[..]));
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -450,7 +696,7 @@ mod tests {
     #[test]
     fn nothing_in_the_background_while_a_player_has_the_login() {
         let g = playing();
-        assert!(g.play("a", "movie|1", HERE));
+        assert!(g.play("a", "movie|1", HERE, 1));
         assert!(g.background("a", Kind::Look, NOW, || panic!("no need to ask")).is_none());
         assert!(g.background("b", Kind::Look, NOW, || true).is_some(), "another login's details can be read");
         assert!(g.background("b", Kind::Idle, NOW, || true).is_none(), "idle work rests whatever plays");
@@ -462,7 +708,7 @@ mod tests {
         let lease = g.background("a", Kind::Idle, NOW, || true).unwrap();
         lease.stop.spawn(&mut sleeper()).expect("started");
         let started = Instant::now();
-        assert!(g.play("a", "movie|1", HERE));
+        assert!(g.play("a", "movie|1", HERE, 1));
         assert!(started.elapsed() < Duration::from_millis(500), "took {:?}", started.elapsed());
         assert!(lease.stop.child.lock().unwrap().is_none(), "gone before the player is answered");
         assert!(!lease.ok() && lease.stop.spawn(&mut sleeper()).is_none(), "and it can't start another");
@@ -473,7 +719,7 @@ mod tests {
         let g = quiet();
         assert!(g
             .background("a", Kind::Look, NOW, || {
-                g.play("a", "movie|1", HERE);
+                g.play("a", "movie|1", HERE, 1);
                 true
             })
             .is_none());
@@ -518,24 +764,76 @@ mod tests {
     #[test]
     fn one_ffmpeg_a_login_and_a_few_in_all() {
         let g = quiet();
-        let first = g.stream(Some("a"), HERE).unwrap();
+        let first = g.stream(Some("a"), HERE, 1).unwrap();
         first.stop.spawn(&mut sleeper()).unwrap();
-        let second = g.stream(Some("a"), HERE).unwrap();
+        let second = g.stream(Some("a"), HERE, 1).unwrap();
         assert!(first.stop.stopped() && first.stop.child.lock().unwrap().is_none(), "a seek ends the old one first");
         assert!(!second.stop.stopped());
         drop(first); // The old answer's thread ends later; the new one keeps its place.
         assert!(g.background("a", Kind::Look, NOW, || true).is_none(), "a stream here holds the login");
-        let more: Vec<_> = (0..STREAMS - 1).map(|_| g.stream(None, HERE).expect("room")).collect();
-        assert!(g.stream(None, HERE).is_none(), "full");
-        assert!(g.stream(Some("a"), HERE).is_some(), "but a login's own next one takes its place");
+        let more: Vec<_> = (0..STREAMS - 1).map(|_| g.stream(None, HERE, 1).expect("room")).collect();
+        assert!(g.stream(None, HERE, 1).is_none(), "full");
+        assert!(g.stream(Some("a"), HERE, 1).is_some(), "but a login's own next one takes its place");
         drop(more);
-        assert!(g.stream(None, HERE).is_some());
+        assert!(g.stream(None, HERE, 1).is_some());
+    }
+
+    #[test]
+    fn an_account_that_allows_two_streams_keeps_both() {
+        let g = quiet();
+        let film = g.stream(Some("a"), HERE, 2).unwrap();
+        let other = g.stream(Some("a"), THERE, 2).unwrap();
+        assert!(!film.stop.stopped() && !other.look, "someone else's film goes on, and isn't risked for a look");
+        let sought = g.stream(Some("a"), THERE, 2).unwrap();
+        assert!(!film.stop.stopped() && other.stop.stopped(), "a seek replaces only one's own");
+        let third = g.stream(Some("a"), None, 2).unwrap();
+        assert!(film.stop.stopped() && !sought.stop.stopped() && !third.stop.stopped(), "past the limit the oldest ends");
+        assert!(!g.play("a", "movie|1", HERE, 3) && !sought.stop.stopped());
+        g.play("a", "movie|1", HERE, 1);
+        assert!(sought.stop.stopped() && third.stop.stopped());
+    }
+
+    #[test]
+    fn a_player_that_closed_or_went_quiet_frees_its_login() {
+        let g = playing();
+        let look = || g.background("a", Kind::Look, NOW, || true).is_some();
+        g.play("a", "movie|1", HERE, 1);
+        assert!(!look());
+        g.heard("a", "movie|0", true);
+        assert!(!look(), "that was the title before");
+        g.heard("a", "movie|1", true);
+        assert!(look(), "closed");
+        // Something plays, on another login: this one was last heard from long ago.
+        g.play("a", "movie|1", HERE, 1);
+        g.state.lock().unwrap().logins.get_mut("a").unwrap().play.as_mut().unwrap().heard -= HEARD;
+        assert!(look() && g.play("a", "movie|2", THERE, 1));
+    }
+
+    #[test]
+    fn a_player_waits_a_moment_for_a_short_request_to_end() {
+        let g = quiet();
+        let lease = g.background("a", Kind::Look, NOW, || true).unwrap();
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                std::thread::sleep(Duration::from_millis(200));
+                drop(lease);
+            });
+            let started = Instant::now();
+            g.play("a", "movie|1", HERE, 1);
+            let took = started.elapsed();
+            assert!(took >= Duration::from_millis(150) && took < Duration::from_millis(900), "{took:?}");
+        });
+        let q = quiet();
+        let _stuck = q.background("a", Kind::Look, NOW, || true).unwrap();
+        let started = Instant::now();
+        q.play("a", "movie|1", HERE, 1);
+        assert!(started.elapsed() < CLOSING * 2, "but not for ever");
     }
 
     #[test]
     fn a_stream_ends_with_its_answer() {
         let g = quiet();
-        let s = g.stream(None, HERE).unwrap();
+        let s = g.stream(None, HERE, 1).unwrap();
         s.stop.spawn(&mut sleeper()).unwrap();
         let stop = s.stop.clone();
         drop(s);
@@ -545,37 +843,38 @@ mod tests {
     #[test]
     fn core_looks_up_an_address_only_when_the_login_is_free() {
         let g = playing();
-        assert!(g.play("a", "ep|1", HERE), "first play");
-        assert!(!g.play("a", "ep|1", HERE), "the same title again: it may be streaming");
-        assert!(g.play("a", "ep|2", HERE), "the same player moved on to the next episode");
-        assert!(!g.play("a", "ep|3", THERE), "another device: the first may be streaming");
-        assert!(!g.stream(Some("a"), HERE).unwrap().look);
+        assert!(g.play("a", "ep|1", HERE, 1), "first play");
+        assert!(!g.play("a", "ep|1", HERE, 1), "the same title again: it may be streaming");
+        assert!(g.play("a", "ep|2", HERE, 1), "the same player moved on to the next episode");
+        assert!(!g.play("a", "ep|3", THERE, 1), "another device: the first may be streaming");
+        assert!(!g.stream(Some("a"), HERE, 1).unwrap().look);
         let q = quiet();
-        assert!(q.play("a", "ep|1", HERE) && q.play("a", "ep|1", HERE), "nothing played lately");
+        assert!(q.play("a", "ep|1", HERE, 1) && q.play("a", "ep|1", HERE, 1), "nothing played lately");
     }
 
     #[test]
     fn a_login_core_holds_or_just_handed_out_is_in_use() {
         let g = quiet();
-        assert!(!g.in_use("a"));
+        assert!(!g.in_use("a", false));
         let lease = g.background("a", Kind::Look, NOW, || true);
-        assert!(g.in_use("a") && !g.in_use("b"));
+        assert!(g.in_use("a", false) && !g.in_use("b", false));
         drop(lease);
-        assert!(!g.in_use("a"));
-        drop(g.stream(Some("a"), HERE).map(|s| {
-            assert!(g.in_use("a"));
+        assert!(!g.in_use("a", false));
+        drop(g.stream(Some("a"), HERE, 1).map(|s| {
+            assert!(g.in_use("a", false));
             s
         }));
-        g.play("a", "live|1", HERE);
-        assert!(g.in_use("a"), "sent there a moment ago");
+        g.play("a", "live|1", HERE, 1);
+        assert!(g.in_use("a", false), "sent there a moment ago");
+        assert!(!g.in_use("a", true), "unless the only player there is asks");
         g.state.lock().unwrap().logins.get_mut("a").unwrap().play.as_mut().unwrap().at -= HANDED;
-        assert!(!g.in_use("a"), "the account's own count shows it by now");
+        assert!(!g.in_use("a", false), "the account's own count shows it by now");
     }
 
     #[test]
     fn an_ffmpeg_that_falls_silent_ends() {
         let g = quiet();
-        let s = g.stream(None, HERE).unwrap();
+        let s = g.stream(None, HERE, 1).unwrap();
         let mut c = Command::new("sh");
         c.args(["-c", "echo hi; exec sleep 30"]).stdout(Stdio::piped());
         let out = s.stop.spawn(&mut c).unwrap().unwrap();
@@ -595,5 +894,14 @@ mod tests {
         let mut echo = Command::new("echo");
         echo.arg("hi");
         assert_eq!(stop.output(&mut echo, Duration::from_secs(5)).as_deref(), Some(&b"hi\n"[..]));
+        // What came before a failure counts for some; what came before it was given up never does.
+        let sh = |script: &str| {
+            let mut c = Command::new("sh");
+            c.args(["-c", script]);
+            c
+        };
+        assert!(stop.output(&mut sh("echo hi; exit 1"), Duration::from_secs(5)).is_none());
+        assert_eq!(stop.printed(&mut sh("echo hi; exit 1"), Duration::from_secs(5)).as_deref(), Some(&b"hi\n"[..]));
+        assert!(stop.printed(&mut sh("echo hi; exec sleep 30"), Duration::from_millis(200)).is_none());
     }
 }

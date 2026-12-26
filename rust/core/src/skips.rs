@@ -11,7 +11,6 @@
 //! Films only get chapters: there's no second film to compare with.
 
 use crate::api::gate::Stop;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -351,18 +350,9 @@ fn decode_pcm(path: &Path, from: f64, len: f64, ua: &str, rate: u32, stop: &Stop
             "-f",
             "s16le",
             "-",
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .stdin(Stdio::null());
+        ]);
     hide_window(&mut c);
-    let mut out = stop.spawn(&mut c)??;
-    let mut bytes = Vec::with_capacity((len as usize + 1) * rate as usize * 2);
-    let read = out.read_to_end(&mut bytes);
-    stop.wait(std::time::Duration::from_secs(5));
-    if read.is_err() || stop.stopped() {
-        return None;
-    }
+    let bytes = stop.printed(&mut c, SEGMENT_LIMIT)?;
     let pcm: Vec<f32> = bytes
         .chunks_exact(2)
         .map(|b| i16::from_le_bytes([b[0], b[1]]) as f32)

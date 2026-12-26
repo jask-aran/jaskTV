@@ -124,23 +124,15 @@ private fun SignedOutCard(account: AccountManager, s: Status.SignedOut) = Group(
     var forgot by rememberSaveable { mutableStateOf(false) }
     var email by rememberSaveable { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
-    var confirm by remember { mutableStateOf("") }
     Field(email, { email = it.trim() }, "Email", KeyboardType.Email)
-    Field(password, { password = it }, "Password", KeyboardType.Password, secret = true)
-    if (create) {
-        Field(confirm, { confirm = it }, "Password again", KeyboardType.Password, secret = true)
-        Hint("At least 10 characters.")
-    }
-    val problem = when {
-        !create -> null
-        password.isNotEmpty() && password.length < 10 -> "Use at least 10 characters."
-        confirm.isNotEmpty() && confirm != password -> "The passwords don't match."
-        else -> null
-    }
-    (problem ?: s.error)?.let { Error(it) }
-    val ready = email.contains('@') && password.isNotEmpty() && (!create || (password.length >= 10 && confirm == password))
+    if (!create) Field(password, { password = it }, "Password", KeyboardType.Password, secret = true)
+    s.note?.let { Hint(it) }
+    s.error?.let { Error(it) }
+    val ready = email.contains('@') && (create || password.isNotEmpty())
     Actions {
-        JaskPill(if (create) "Create account" else "Sign in", primary = true, enabled = ready) { account.signInWithPassword(email, password, create) }
+        JaskPill(if (create) "Email me a link" else "Sign in", primary = true, enabled = ready) {
+            if (create) { account.createAccount(email); create = false } else account.signInWithPassword(email, password)
+        }
         if (s.google) JaskPill("Google") { context.findActivity()?.let(account::signInWithGoogle) }
     }
     Row(Modifier.padding(start = 8.dp, bottom = 10.dp)) {
