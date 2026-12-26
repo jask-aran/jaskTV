@@ -44,6 +44,12 @@ pub fn on_remote_command(receive: impl Fn(Value) + Send + Sync + 'static) {
 pub fn set_presence(playing: Value) {
     *LOCAL.lock().unwrap() = playing;
     CHANGED.notify_all();
+    crate::logins::news();
+}
+
+/// What the app around this core last said it is doing.
+pub(crate) fn local_presence() -> Value {
+    LOCAL.lock().unwrap().clone()
 }
 
 pub struct LanPeer {
@@ -60,6 +66,8 @@ pub struct LanPeer {
     writers: Mutex<HashMap<String, (Arc<Mutex<TcpStream>>, String)>>,
     /// The latest presence each device sent over its link (what it's playing), with when it arrived.
     presence: Mutex<HashMap<String, Value>>,
+    /// Told of each presence as it comes, with the device's id.
+    heard: OnceLock<Box<dyn Fn(&str, &Value) + Send + Sync>>,
     /// The account's devices (GET /v1/me), refreshed at most once a minute.
     devices: Mutex<(Option<Instant>, Vec<Value>)>,
     /// Their ids as last read, kept on disk.
@@ -159,6 +167,7 @@ impl LanPeer {
             rtt: Mutex::default(),
             writers: Mutex::new(HashMap::new()),
             presence: Mutex::new(HashMap::new()),
+            heard: OnceLock::new(),
             devices: Mutex::new((None, Vec::new())),
             roster: Mutex::new(Roster::load(
                 crate::base_dir().join("cache").join("devices.json"),
@@ -222,6 +231,10 @@ impl LanPeer {
     }
 
     /// Devices linked to core right now.
+    pub(crate) fn on_presence(&self, heard: impl Fn(&str, &Value) + Send + Sync + 'static) {
+        let _ = self.heard.set(Box::new(heard));
+    }
+
     pub fn linked(&self) -> Vec<String> {
         self.writers.lock().unwrap().keys().cloned().collect()
     }
@@ -765,6 +778,9 @@ impl LanPeer {
                     crate::skips::note_device();
                 }
                 p["received"] = json!(now());
+                if let Some(heard) = self.heard.get() {
+                    heard(&device, &p);
+                }
                 self.presence.lock().unwrap().insert(device.clone(), p);
             }
             if self.link.in_app() && f["to"] == me && f["command"]["type"].is_string() {

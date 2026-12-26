@@ -7,10 +7,11 @@
 //!    open, one at a time per login, and loses it the moment something plays. Reading a file's details for a page
 //!    someone is looking at ([Kind::Look]) goes before idle fingerprinting ([Kind::Idle]).
 //!
-//! A login is its `provider::source_key`: two playlists with the same address and user name are one account. What
-//! this can't see is a device that plays without asking this core. The account's own count of open streams covers
-//! that, but only as it was when asked: a stream another device opens a moment later still meets ours.
+//! A login is its `provider::source_key`: two playlists with the same address and user name are one account. Another
+//! device's streams are known from the home server's table ([Gate::away], logins.rs), and, for anyone else's, from the
+//! account's own count of open streams, but only as it was when asked.
 
+use crate::logins::Use;
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::process::{ChildStdout, Command, Stdio};
@@ -31,6 +32,8 @@ const HANDED: Duration = Duration::from_secs(5);
 const CLOSING: Duration = Duration::from_secs(1);
 /// How long a player last heard from may still be on its login (as `skips::playback_wanted`).
 const HEARD: Duration = Duration::from_secs(120);
+/// How long another device's word that it is watching holds. It is heard every 5 s (nearby) or 15 s (elsewhere).
+const AWAY: Duration = Duration::from_secs(25);
 
 pub(crate) static GATE: LazyLock<Gate> = LazyLock::new(|| Gate::new(crate::skips::playback_wanted, crate::skips::idle_rests));
 
@@ -158,10 +161,22 @@ struct Holder {
     stop: Arc<Stop>,
     /// It has the account's leave: it may have a connection open.
     open: bool,
+    since: Instant,
+}
+
+/// Something open on a login, for the table of who uses it (logins.rs).
+pub(crate) struct Held {
+    pub id: u64,
+    pub login: String,
+    pub kind: Use,
+    /// A live channel, as far as is known.
+    pub live: bool,
+    pub since: Instant,
 }
 
 /// What a player was last sent to. Core doesn't see that stream; `playback_wanted` says whether it may still run.
 struct Play {
+    id: u64,
     key: String,
     by: Option<IpAddr>,
     at: Instant,
@@ -184,12 +199,17 @@ struct Running {
     login: Option<String>,
     by: Option<IpAddr>,
     stop: Arc<Stop>,
+    since: Instant,
 }
 
 #[derive(Default)]
 struct State {
     logins: HashMap<String, Login>,
     streams: Vec<Running>,
+    /// Logins someone watches on from another device of the account, and when that was last heard.
+    away: HashMap<String, Instant>,
+    /// Connections of core's own that closed since [`Gate::closed_since`] was last asked: login, when, open for how long.
+    closed: Vec<(String, Instant, Duration)>,
 }
 
 impl State {
@@ -227,6 +247,18 @@ impl State {
         });
     }
 
+    /// Whether another device of the account is watching on this login (any login, with None).
+    fn away(&self, login: Option<&str>) -> bool {
+        let fresh = |at: &Instant| at.elapsed() < AWAY;
+        login.map_or_else(|| self.away.values().any(fresh), |l| self.away.get(l).is_some_and(fresh))
+    }
+
+    fn note_closed(&mut self, login: &str, since: Instant) {
+        if self.closed.len() < 32 {
+            self.closed.push((login.to_string(), Instant::now(), since.elapsed()));
+        }
+    }
+
     /// Whether a player at another address may still be on this login: its stream isn't ours to look past.
     fn elsewhere(&self, login: &str, by: Option<IpAddr>, wanted: bool) -> bool {
         wanted && self.at_play(login).is_some_and(|p| p.by != by)
@@ -262,6 +294,46 @@ impl Gate {
         }
     }
 
+    /// Another device of the account is watching on `login`: work in the background leaves it, and fingerprinting rests
+    /// on every login, as for a player here. Never waits.
+    pub fn away(&self, login: &str) {
+        let mut state = self.state.lock().unwrap();
+        state.away.insert(login.to_string(), Instant::now());
+        for (l, held) in &state.logins {
+            if let Some(h) = held.holder.as_ref().filter(|h| l == login || h.kind == Kind::Idle) {
+                h.stop.stop();
+            }
+        }
+    }
+
+    /// Everything open here now, as far as core knows.
+    pub fn held(&self) -> Vec<Held> {
+        let wanted = (self.wanted)();
+        let state = self.state.lock().unwrap();
+        let mut out = Vec::new();
+        for (login, l) in &state.logins {
+            if let Some(h) = l.holder.as_ref().filter(|h| h.open) {
+                let kind = if h.kind == Kind::Look { Use::Details } else { Use::Idle };
+                out.push(Held { id: h.id, login: login.clone(), kind, live: false, since: h.since });
+            }
+            if let Some(p) = state.at_play(login).filter(|_| wanted) {
+                out.push(Held { id: p.id, login: login.clone(), kind: Use::Play, live: p.key.starts_with("live|"), since: p.at });
+            }
+        }
+        for s in &state.streams {
+            if let Some(login) = &s.login {
+                out.push(Held { id: s.id, login: login.clone(), kind: Use::Play, live: false, since: s.since });
+            }
+        }
+        out.sort_by_key(|h| h.id);
+        out
+    }
+
+    /// Connections of core's own that closed since this was last asked.
+    pub fn closed_since(&self) -> Vec<(String, Instant, Duration)> {
+        std::mem::take(&mut self.state.lock().unwrap().closed)
+    }
+
     /// The player of `key` on `login` said where it is; `done`: it has closed.
     pub fn heard(&self, login: &str, key: &str, done: bool) {
         if let Some(l) = self.state.lock().unwrap().logins.get_mut(login) {
@@ -270,6 +342,7 @@ impl Gate {
                 p.heard = Instant::now();
                 if done {
                     l.play = None;
+                    crate::logins::news();
                 }
             }
         }
@@ -295,6 +368,7 @@ impl Gate {
     pub fn in_use(&self, login: &str, alone: bool) -> bool {
         let state = self.state.lock().unwrap();
         state.streaming(login)
+            || state.away(Some(login))
             || state.logins.get(login).is_some_and(|l| {
                 l.holder.is_some() || (!alone && l.play.as_ref().is_some_and(|p| p.at.elapsed() < HANDED))
             })
@@ -309,12 +383,13 @@ impl Gate {
         let mut state = self.state.lock().unwrap();
         state.clear(login, by, allowed, wanted);
         let mut state = self.closed(login, state);
-        let elsewhere = state.elsewhere(login, by, wanted) || state.streaming(login);
+        let elsewhere = state.elsewhere(login, by, wanted) || state.streaming(login) || state.away(Some(login));
         let before = wanted && state.at_play(login).is_some_and(|p| p.key == key);
         let l = state.logins.entry(login.to_string()).or_default();
         let now = Instant::now();
-        l.play = Some(Play { key: key.to_string(), by, at: now, heard: now });
+        l.play = Some(Play { id: self.ids.fetch_add(1, Ordering::SeqCst), key: key.to_string(), by, at: now, heard: now });
         l.free = None;
+        crate::logins::news();
         !before && !elsewhere
     }
 
@@ -327,7 +402,7 @@ impl Gate {
         if let Some(login) = login {
             state.clear(login, by, allowed, wanted);
             state = self.closed(login, state);
-            look = !state.elsewhere(login, by, wanted) && !state.streaming(login);
+            look = !state.elsewhere(login, by, wanted) && !state.streaming(login) && !state.away(Some(login));
             let l = state.logins.entry(login.to_string()).or_default();
             l.free = None;
             // The same player asking for a stream gave up on the address it was sent to.
@@ -339,7 +414,8 @@ impl Gate {
             return None;
         }
         let (id, stop) = (self.ids.fetch_add(1, Ordering::SeqCst), Arc::new(Stop::default()));
-        state.streams.push(Running { id, login: login.map(str::to_string), by, stop: stop.clone() });
+        state.streams.push(Running { id, login: login.map(str::to_string), by, stop: stop.clone(), since: Instant::now() });
+        crate::logins::news();
         Some(Streaming { gate: self, id, stop, look })
     }
 
@@ -355,7 +431,7 @@ impl Gate {
             let l = state.logins.entry(login.to_string()).or_default();
             let Some(h) = &l.holder else {
                 let (id, stop) = (self.ids.fetch_add(1, Ordering::SeqCst), Arc::new(Stop::default()));
-                l.holder = Some(Holder { id, kind, stop: stop.clone(), open: false });
+                l.holder = Some(Holder { id, kind, stop: stop.clone(), open: false, since: Instant::now() });
                 if kind == Kind::Idle {
                     self.idle.fetch_add(1, Ordering::SeqCst);
                 }
@@ -392,15 +468,19 @@ impl Gate {
             }
             if let Some(h) = l.holder.as_mut().filter(|h| h.id == lease.id) {
                 h.open = true;
+                h.since = Instant::now();
             }
         }
+        crate::logins::news();
         lease.used = true;
         Some(lease)
     }
 
     /// Idle work rests while anything plays, on any login, or a device is in use: it costs the machine too.
     fn taken(&self, state: &State, login: &str, kind: Kind) -> bool {
-        state.playing(login, (self.wanted)()) || (kind == Kind::Idle && (self.rests)())
+        state.playing(login, (self.wanted)())
+            || state.away(Some(login))
+            || (kind == Kind::Idle && ((self.rests)() || state.away(None)))
     }
 }
 
@@ -424,12 +504,20 @@ impl Lease<'_> {
 impl Drop for Lease<'_> {
     fn drop(&mut self) {
         self.stop.end();
-        if let Some(l) = self.gate.state.lock().unwrap().logins.get_mut(&self.login) {
-            if l.holder.as_ref().is_some_and(|h| h.id == self.id) {
-                l.holder = None;
+        {
+            let mut state = self.gate.state.lock().unwrap();
+            let mut since = None;
+            if let Some(l) = state.logins.get_mut(&self.login) {
+                if l.holder.as_ref().is_some_and(|h| h.id == self.id) {
+                    since = l.holder.take().map(|h| h.since);
+                }
+                if self.used {
+                    l.released = Some(Instant::now());
+                }
             }
-            if self.used {
-                l.released = Some(Instant::now());
+            if let Some(since) = since.filter(|_| self.used) {
+                state.note_closed(&self.login, since);
+                crate::logins::news();
             }
         }
         if self.kind == Kind::Idle {
@@ -486,7 +574,17 @@ pub(crate) struct Streaming {
 impl Drop for Streaming {
     fn drop(&mut self) {
         self.stop.end();
-        self.gate.state.lock().unwrap().streams.retain(|s| s.id != self.id);
+        {
+            let mut state = self.gate.state.lock().unwrap();
+            // Not there: a newer play took its place, and holds the login now.
+            if let Some(at) = state.streams.iter().position(|s| s.id == self.id) {
+                let s = state.streams.remove(at);
+                if let Some(login) = s.login.filter(|_| self.stop.ran()) {
+                    state.note_closed(&login, s.since);
+                }
+            }
+        }
+        crate::logins::news();
         self.gate.changed.notify_all();
     }
 }
@@ -841,6 +939,38 @@ mod tests {
         let started = Instant::now();
         q.play("a", "movie|1", HERE, 1);
         assert!(started.elapsed() < CLOSING * 2, "but not for ever");
+    }
+
+    #[test]
+    fn another_devices_play_ends_background_work() {
+        let g = quiet();
+        let idle = g.background("a", Kind::Idle, NOW, || true).unwrap();
+        let look = g.background("b", Kind::Look, NOW, || true).unwrap();
+        idle.stop.spawn(&mut sleeper()).unwrap();
+        assert_eq!(g.held().len(), 2);
+        g.away("b");
+        assert!(!idle.ok() && !look.ok(), "fingerprinting rests whatever is watched");
+        assert!(!idle.stop.wait(Duration::from_secs(5)));
+        drop((idle, look));
+        assert!(g.background("b", Kind::Look, NOW, || panic!("no need to ask")).is_none() && g.in_use("b", true));
+        assert!(g.background("a", Kind::Look, NOW, || true).is_some(), "another login's details can be read");
+        assert!(!g.play("b", "movie|1", HERE, 1), "a play goes ahead, without a look at the address first");
+        g.state.lock().unwrap().away.insert("a".into(), Instant::now() - AWAY);
+        g.state.lock().unwrap().away.insert("b".into(), Instant::now() - AWAY);
+        assert!(g.background("a", Kind::Idle, NOW, || true).is_some());
+    }
+
+    #[test]
+    fn what_closed_is_told_once() {
+        let g = quiet();
+        drop(g.background("a", Kind::Look, NOW, || false));
+        assert!(g.closed_since().is_empty(), "it never opened anything");
+        drop(g.background("a", Kind::Look, NOW, || true));
+        let s = g.stream(Some("b"), HERE, 1).unwrap();
+        s.stop.spawn(&mut sleeper()).unwrap();
+        drop(s);
+        assert_eq!(g.closed_since().into_iter().map(|c| c.0).collect::<Vec<_>>(), ["a", "b"]);
+        assert!(g.closed_since().is_empty() && g.held().is_empty());
     }
 
     #[test]

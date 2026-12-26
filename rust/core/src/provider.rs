@@ -80,6 +80,13 @@ struct Playlist {
     epg_url: String,
 }
 
+/// An account's streams, as it said when asked.
+struct Account {
+    streams: usize,
+    allowed: usize,
+    at: std::time::Instant,
+}
+
 pub struct Provider {
     pub deltas: Option<crate::deltas::Deltas>,
     force: std::sync::atomic::AtomicBool,
@@ -88,8 +95,9 @@ pub struct Provider {
     link: Arc<Link>,
     state: Mutex<std::collections::BTreeMap<String, ListState>>,
     stalker: Mutex<std::collections::HashMap<String, (String, String, i64)>>,
-    /// How many streams each account allows at once, by source key, as it last said.
-    allowed: Mutex<std::collections::HashMap<String, usize>>,
+    /// What each account last said of its streams, by source key.
+    accounts: Mutex<std::collections::HashMap<String, Account>>,
+    counting: std::sync::atomic::AtomicBool,
     /// When Live TV last asked for the event slots, and when they were last brought up to date (see `follow_slots`).
     slots_asked: std::sync::atomic::AtomicI64,
     slots_done: std::sync::atomic::AtomicI64,
@@ -158,7 +166,8 @@ impl Provider {
             link,
             state: Mutex::new(state),
             stalker: Mutex::new(std::collections::HashMap::new()),
-            allowed: Default::default(),
+            accounts: Default::default(),
+            counting: Default::default(),
             slots_asked: Default::default(),
             slots_done: Default::default(),
             slots_version: Default::default(),
@@ -659,7 +668,61 @@ impl Provider {
 
     /// How many streams this account allows at once: one, until it has said otherwise (it is asked before every list).
     pub fn streams_allowed(&self, key: &str) -> usize {
-        self.allowed.lock().unwrap().get(key).copied().unwrap_or(1)
+        self.accounts.lock().unwrap().get(key).map_or(1, |a| a.allowed)
+    }
+
+    /// How many streams the account counts, asked when what is known is older than `age`. None: it can't say.
+    pub fn count(&self, key: &str, age: Duration) -> Option<usize> {
+        let known = || self.accounts.lock().unwrap().get(key).filter(|a| a.at.elapsed() <= age).map(|a| a.streams);
+        known().or_else(|| {
+            let p = self.playlists().into_iter().find(|p| p.key == key && p.kind == "XTREAM")?;
+            self.busy(&p).ok()?;
+            self.accounts.lock().unwrap().get(key).map(|a| a.streams)
+        })
+    }
+
+    /// The same as last heard, whenever that was: (streams, how many it allows, seconds ago).
+    pub fn last_count(&self, key: &str) -> (Option<usize>, usize, Option<u64>) {
+        self.accounts.lock().unwrap().get(key).map_or((None, 1, None), |a| (Some(a.streams), a.allowed, Some(a.at.elapsed().as_secs())))
+    }
+
+    /// Has the accounts asked again, in a moment and not here, where what is known is older than `age`.
+    pub fn count_soon(self: &Arc<Self>, age: Duration) {
+        use std::sync::atomic::Ordering::SeqCst;
+        if self.counting.swap(true, SeqCst) {
+            return;
+        }
+        let this = self.clone();
+        std::thread::spawn(move || {
+            for (key, ..) in this.logins() {
+                this.count(&key, age);
+            }
+            this.counting.store(false, SeqCst);
+        });
+    }
+
+    /// The account's playlists by login: (source key, name, the ids of the playlists on it).
+    pub fn logins(&self) -> Vec<(String, String, Vec<String>)> {
+        let mut out: Vec<(String, String, Vec<String>)> = Vec::new();
+        self.link.synced(|s| {
+            for (uid, p) in &s.playlists {
+                let text = |k: &str| p.get(k).and_then(Value::as_str).unwrap_or("");
+                if !matches!(text("kind"), "XTREAM" | "M3U" | "STALKER") || p.get("enabled").and_then(Value::as_bool) == Some(false) {
+                    continue;
+                }
+                let key = source_key(text("kind"), text("url"), text("username"));
+                match out.iter_mut().find(|(k, ..)| *k == key) {
+                    Some((_, _, uids)) => uids.push(uid.clone()),
+                    None => out.push((key, text("name").to_string(), vec![uid.clone()])),
+                }
+            }
+        });
+        out.sort_by(|a, b| a.1.cmp(&b.1));
+        out
+    }
+
+    pub fn name_of(&self, key: &str) -> String {
+        self.logins().into_iter().find(|(k, ..)| k == key).map(|(_, name, _)| name).unwrap_or_default()
     }
 
     /// Whether the account has a stream open (its one connection in use).
@@ -678,8 +741,12 @@ impl Provider {
                 .or_else(|| v["user_info"][k].as_i64())
                 .unwrap_or(0)
         };
-        self.allowed.lock().unwrap().insert(p.key.clone(), num("max_connections").max(1) as usize);
-        Ok(num("active_cons") > 0)
+        let streams = num("active_cons").max(0) as usize;
+        self.accounts.lock().unwrap().insert(
+            p.key.clone(),
+            Account { streams, allowed: num("max_connections").max(1) as usize, at: std::time::Instant::now() },
+        );
+        Ok(streams > 0)
     }
 
     /// One M3U/Stalker fetch writes both live lists (in the Xtream shapes, so serving, deltas and the

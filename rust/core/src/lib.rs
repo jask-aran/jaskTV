@@ -23,6 +23,7 @@ pub use handoff::CastItem;
 mod lanpeer;
 pub use lanpeer::{on_remote_command, set_presence};
 mod link;
+mod logins;
 mod matcher;
 mod peers;
 mod provider;
@@ -922,6 +923,7 @@ fn serve(cfg: Config, server: Arc<Server>, port: u16, launch_token: Option<Strin
         let core = core.clone();
         std::thread::spawn(move || core.api.clone().run(core));
     }
+    logins::start(&core);
     if let Some(l) = core.library.clone() {
         let link = core.link.clone();
         *l.own_token.lock().unwrap() = Some(Box::new(move |url| link.token_for(url)));
@@ -1065,7 +1067,7 @@ fn request_class(url: &str) -> usize {
         ["img", ..] => 2,
         ["api", "direct" | "stream"] | ["media", _, _] | ["torrent", _] => 3,
         ["library", _, name] if *name != "remove" => 3,
-        ["api", "position" | "devices" | "watchlist", ..] | ["api", "skips"] | ["health"] => 0,
+        ["api", "position" | "devices" | "logins" | "watchlist", ..] | ["api", "skips"] | ["health"] => 0,
         _ => 1,
     }
 }

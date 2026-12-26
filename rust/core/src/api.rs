@@ -1447,6 +1447,9 @@ impl Api {
                 return Some((200, json!({"ready":ready,"category":category})));
             }
             ["devices"] => return Some((200, core.lan.devices())),
+            // Who is using each playlist, over every device of the account (logins.rs).
+            ["logins"] => return Some((200, crate::logins::view(core))),
+            ["logins", "use"] => return Some(crate::logins::used(core, body)),
             ["devices", id, "command"] => {
                 return Some(
                     match body.and_then(|b| serde_json::from_slice::<Value>(b).ok()) {
@@ -1752,7 +1755,12 @@ impl Api {
         let (api, core) = (self.clone(), core.clone());
         std::thread::spawn(move || {
             let mut rest = Some(Duration::from_secs(600));
-            for show_id in api.idle_targets(&core) {
+            // The home server reads for every device: an app only where there is none.
+            let served = core.link.in_app() && crate::logins::served(&core);
+            if served {
+                rest = Some(Duration::from_secs(60));
+            }
+            for show_id in if served { Vec::new() } else { api.idle_targets(&core) } {
                 match api.idle_show(&core, show_id) {
                     IdleShow::Nothing => continue,
                     IdleShow::Worked => rest = None,
@@ -2846,6 +2854,16 @@ impl Api {
                 }
             });
         }
+    }
+
+    /// The login a playlist of the account plays from.
+    pub(crate) fn login_of_playlist(&self, core: &Core, uid: &str) -> Option<String> {
+        login_of(core, &format!("live|{uid}|"))
+    }
+
+    /// One of the account's playlists on a login.
+    pub(crate) fn playlist_of_login(&self, core: &Core, login: &str) -> Option<String> {
+        core.provider.logins().into_iter().find(|(k, ..)| k == login).and_then(|(_, _, uids)| uids.into_iter().next())
     }
 
     /// GET /api/probe?k=[&play=1], answered from a thread of its own: a page asks for a dozen files at once, and a
