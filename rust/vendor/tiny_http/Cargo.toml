@@ -1,0 +1,22 @@
+# tiny_http 0.12.0 (https://github.com/tiny-http/tiny-http, MIT or Apache-2.0), with its TLS support taken out and four
+# faults put right, each marked "jaskTV" in the source. 0.12.0 is its last release. Under panic = "abort" each of the first
+# three ended the whole server, and anyone on the network could cause them:
+#  - an unread body was thrown away through a buffer as large as the request claimed it was;
+#  - one failed accept ended the server's listening for good;
+#  - a connection that broke while being accepted (or with no handles left) was unwrapped;
+#  - a request line or header could be endless.
+[package]
+name = "tiny_http"
+version = "0.12.0"
+edition = "2018"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[lib]
+doctest = false
+
+[dependencies]
+ascii = "1.0"
+chunked_transfer = "1"
+httpdate = "1.0.2"
+log = "0.4.4"
