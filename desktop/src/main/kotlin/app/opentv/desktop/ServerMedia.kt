@@ -16,11 +16,15 @@ data class OwnedFile(val label: String, val season: Int?, val episode: Int?, val
 }
 
 /**
- * Your own media from the jaskTV server on this PC (localhost: the server lets this machine read its library
- * without the access secret). The phone's ServerMediaLibrary does the same over the network.
+ * Your own media from the jaskTV server on this PC, with its access secret (JASKTV_CORE_SECRET, else read from the
+ * server's own folder: JASKTV_SERVER_DIR, or jaskTV-build\core). The phone's ServerMediaLibrary does the same over the network.
  */
 object ServerMedia {
-    const val BASE = "http://127.0.0.1:7000"
+    val BASE: String get() = "http://127.0.0.1:7000" + secret()?.let { "/s/$it" }.orEmpty()
+    private fun secret(): String? = System.getenv("JASKTV_CORE_SECRET")?.ifBlank { null } ?: runCatching {
+        val dir = System.getenv("JASKTV_SERVER_DIR")?.ifBlank { null } ?: (System.getProperty("user.home") + "/jaskTV-build/core")
+        (Json.parseToJsonElement(java.io.File(dir, "jasktv-core-state.json").readText()).jsonObject["access_secret"] as? JsonPrimitive)?.contentOrNull
+    }.getOrNull()
     private data class File(
         val id: String, val kind: String = "movie", val tmdb: Long? = null, val title: String? = null, val year: Int? = null,
         val season: Int? = null, val episode: Int? = null, val poster: String? = null, val backdrop: String? = null,

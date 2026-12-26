@@ -10637,7 +10637,7 @@ fn settings_page(s: &State, w: f32) -> El {
     let health_name = health.and_then(|h| h["name"].as_str()).unwrap_or("jaskTV Server");
     let health_detail = match health {
         None => "Not checked yet — Refresh asks the server.".to_string(),
-        Some(h) if h["unreachable"].as_bool() == Some(true) => format!("Unreachable at {}. Check the address in Your server below.", net::base()),
+        Some(h) if h["unreachable"].as_bool() == Some(true) => format!("Unreachable at {}. Check the address in Your server below.", net::shown_base()),
         Some(h) => {
             let version = h["version"].as_str().unwrap_or("?");
             let account = match h["account"].as_str() {
@@ -10748,7 +10748,7 @@ fn settings_page(s: &State, w: f32) -> El {
             setting(health_name, Some(&health_detail), button("refresh-health", "Refresh", |s, _| s.load_server_health())),
             setting(server_name, Some(&server_detail), button("refresh-server", "Refresh", |s, _| { if s.server_due.is_finite() { s.check_servers(); } })),
             setting("TMDB matching", matching.as_deref(), button("refresh-matching", "Refresh", |s, _| s.load_matching())),
-            setting("Core", Some(&net::base()), button("open-dashboard", "Open dashboard", |_, tx| { let _ = tx.open_url(&net::url("/")); })),
+            setting("Core", Some(&net::shown_base()), button("open-dashboard", "Open dashboard", |_, tx| { let _ = tx.open_url(&net::url("/")); })),
         ]))
         .child(section("Playback", {
             #[allow(unused_mut)]

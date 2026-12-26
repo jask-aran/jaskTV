@@ -5,9 +5,11 @@
 //! Prowlarr and streams them through TorrServer; matching and caching for every device come next.
 //!
 //! Everything except the setup page (`/`) and `/health` needs core's access secret: as a path prefix
-//! (`/s/<secret>/…`, which Stremio and players can use) or an `Authorization: Bearer <secret>` header.
+//! (`/s/<secret>/…`, which Stremio and players can use) or an `Authorization: Bearer <secret>` header. That includes
+//! requests from this machine (see access.rs).
 //! A small threaded server, no async runtime. Builds for Linux and Windows (build.sh).
 
+mod access;
 mod api;
 mod cache;
 mod deltas;
@@ -28,6 +30,7 @@ mod search;
 mod services;
 mod shared;
 mod skips;
+mod torrent;
 
 /// Recognise named intro and end-credit chapters from a player's already-open media.
 pub fn chapter_skips(
@@ -280,7 +283,9 @@ pub fn base_dir() -> std::path::PathBuf {
 
 /// Runs core inside the calling app (the desktop client), so it works with no server anywhere: its data in `dir`,
 /// listening on this machine only (127.0.0.1, a free port), without services (Prowlarr, TorrServer).
-/// Only the sealed device link is announced on the home network. Returns its address, e.g. `http://127.0.0.1:52144`.
+/// Only the sealed device link is announced on the home network. Returns its address with this launch's token in it,
+/// e.g. `http://127.0.0.1:52144/s/<token>`: other programs and websites on this machine can reach the port, not use it.
+/// Keep it out of logs.
 pub fn embedded(dir: std::path::PathBuf) -> Result<String, String> {
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     BASE.set(dir)
@@ -297,6 +302,8 @@ pub fn embedded(dir: std::path::PathBuf) -> Result<String, String> {
         .ok_or("no local port")?;
     cfg.listen = format!("127.0.0.1:{port}");
     let server = Arc::new(server);
+    let token = jasktv_engine::crypto::random_secret(24);
+    let address = format!("http://127.0.0.1:{port}/s/{token}");
     if stage() != 'h' {
         eprintln!(
             "jasktv-core: stage {} diagnostic embedded core (warm {}, catalogue {})",
@@ -311,9 +318,9 @@ pub fn embedded(dir: std::path::PathBuf) -> Result<String, String> {
     }
     std::thread::Builder::new()
         .name("jasktv-core".into())
-        .spawn(move || serve(cfg, server, port, true))
+        .spawn(move || serve(cfg, server, port, Some(token)))
         .map_err(|e| e.to_string())?;
-    Ok(format!("http://127.0.0.1:{port}"))
+    Ok(address)
 }
 
 /// This machine's LAN address (the source address a UDP socket would use to leave the network).
@@ -484,6 +491,9 @@ fn account_server_for_log(url: &str) -> String {
 struct Core {
     account_panel: String,
     listen: String,
+    tickets: access::Tickets,
+    /// The names this server is configured under (public_url, advertise), for access::known_host.
+    hosts: Vec<String>,
     shared: Arc<shared::Shared>,
     guides: Arc<guides::Guides>,
     status_now: std::sync::atomic::AtomicBool,
@@ -554,7 +564,7 @@ pub fn cli() {
     let mut args = std::env::args().skip(1).peekable();
     let command = match args.peek().map(String::as_str) {
         Some(
-            "login" | "logout" | "new-secret" | "secret" | "pair-code" | "compare-matches"
+            "login" | "logout" | "new-secret" | "secret" | "pair-code" | "dashboard" | "compare-matches"
             | "copy-from" | "peers" | "setup" | "update-services" | "install-service"
             | "start-service" | "stop-service" | "restart-service" | "uninstall-service",
         ) => args.next(),
@@ -676,10 +686,11 @@ pub fn cli() {
             return;
         }
         if command == "pair-code" {
-            // Ask the running server (loopback needs no secret) so the code it holds is the code printed.
+            // Ask the running server, so the code it holds is the code printed.
             match ureq::Agent::new()
                 .post(&format!("http://127.0.0.1:{port}/admin/pair-code"))
                 .set("Accept", "application/json")
+                .set("Authorization", &format!("Bearer {}", link.access_secret()))
                 .send_string("")
             {
                 Ok(r) => {
@@ -687,6 +698,25 @@ pub fn cli() {
                     println!(
                         "Pairing code: {} (enter it on the client within 5 minutes)",
                         v["code"].as_str().unwrap_or("?")
+                    );
+                }
+                Err(e) => fail(&format!(
+                    "couldn't reach core on this machine ({e}); is it running?"
+                )),
+            }
+            return;
+        }
+        if command == "dashboard" {
+            match ureq::Agent::new()
+                .post(&format!("http://127.0.0.1:{port}/admin/open-link"))
+                .set("Authorization", &format!("Bearer {}", link.access_secret()))
+                .send_string("")
+            {
+                Ok(r) => {
+                    let v: Value = serde_json::from_reader(r.into_reader()).unwrap_or(Value::Null);
+                    println!(
+                        "http://localhost:{port}{} (opens the dashboard once, within a minute; the browser stays signed in)",
+                        v["path"].as_str().unwrap_or("/")
                     );
                 }
                 Err(e) => fail(&format!(
@@ -727,12 +757,13 @@ pub fn cli() {
         Server::http(&cfg.listen)
             .unwrap_or_else(|e| fail(&format!("listen on {}: {e}", cfg.listen))),
     );
-    serve(cfg, server, port, false);
+    serve(cfg, server, port, None);
 }
 
 /// Starts core's work and answers requests on `server`. The home server waits here for ever; an embedded core
-/// (`embedded`) returns once its workers are running.
-fn serve(cfg: Config, server: Arc<Server>, port: u16, embedded: bool) {
+/// (`launch_token`: the token its app uses) returns once its workers are running.
+fn serve(cfg: Config, server: Arc<Server>, port: u16, launch_token: Option<String>) {
+    let embedded = launch_token.is_some();
     let link = Link::load(
         base_dir().join("jasktv-core-state.json"),
         &cfg.account_server,
@@ -741,8 +772,8 @@ fn serve(cfg: Config, server: Arc<Server>, port: u16, embedded: bool) {
         cfg.advertise.clone(),
     );
     link.set_public_url(cfg.public_url.trim_end_matches('/'));
-    if embedded {
-        link.set_in_app();
+    if let Some(token) = launch_token {
+        link.set_in_app(token);
     }
     eprintln!(
         "jasktv-core {} listening on {}",
@@ -867,6 +898,14 @@ fn serve(cfg: Config, server: Arc<Server>, port: u16, embedded: bool) {
         guides,
         status_now: std::sync::atomic::AtomicBool::new(false),
         listen: cfg.listen.clone(),
+        tickets: Default::default(),
+        hosts: cfg
+            .advertise
+            .iter()
+            .chain([&cfg.public_url])
+            .filter(|h| !h.is_empty())
+            .cloned()
+            .collect(),
         search: Search::new(cfg, services.clone()),
         link,
         provider,
@@ -884,6 +923,8 @@ fn serve(cfg: Config, server: Arc<Server>, port: u16, embedded: bool) {
         std::thread::spawn(move || core.api.clone().run(core));
     }
     if let Some(l) = core.library.clone() {
+        let link = core.link.clone();
+        *l.own_token.lock().unwrap() = Some(Box::new(move |url| link.token_for(url)));
         // A finished download is scanned in at once, so it's one of your files on every device.
         let weak = Arc::downgrade(&core);
         *l.on_done.lock().unwrap() = Some(Box::new(move || {
@@ -1022,7 +1063,7 @@ fn request_class(url: &str) -> usize {
     let parts: Vec<_> = path.split('/').collect();
     match parts.as_slice() {
         ["img", ..] => 2,
-        ["api", "direct" | "stream"] | ["media", _, _] => 3,
+        ["api", "direct" | "stream"] | ["media", _, _] | ["torrent", _] => 3,
         ["library", _, name] if *name != "remove" => 3,
         ["api", "position" | "devices" | "watchlist", ..] | ["api", "skips"] | ["health"] => 0,
         _ => 1,
@@ -1043,46 +1084,71 @@ impl Core {
             .find(|h| h.field.equiv("Host"))
             .map(|h| h.value.as_str().to_string())
             .unwrap_or_else(|| "localhost:7000".into());
-        let secret = self.link.access_secret();
         // The secret as a path prefix (for players and Stremio) or a Bearer header (for jaskTV).
         // Paired clients (see Link::pair_exchange) authenticate the same two ways with their own token.
-        let prefix = format!("/s/{secret}");
+        let field = |name: &'static str| {
+            request
+                .headers()
+                .iter()
+                .find(|h| h.field.equiv(name))
+                .map(|h| h.value.as_str())
+        };
         let framed = raw_path
             .strip_prefix("/s/")
             .and_then(|r| r.split('/').next());
-        let bearer = request
-            .headers()
-            .iter()
-            .find(|h| h.field.equiv("Authorization"))
-            .and_then(|h| h.value.as_str().strip_prefix("Bearer "));
-        let presented = framed.or(bearer);
-        let authorised = presented.is_some_and(|p| p == secret || self.link.paired_client_ok(p));
+        let bearer = field("Authorization").and_then(|v| v.strip_prefix("Bearer "));
+        let presented = framed.or(bearer).filter(|p| self.link.token_ok(p));
+        let from = access::From {
+            host: &host,
+            cookie: field("Cookie"),
+            origin: field("Origin"),
+            fetch_site: field("Sec-Fetch-Site"),
+        };
+        let authorised = presented.is_some()
+            || (from.cookie.is_some() && access::browser(&from, &self.link.browser_cookie()));
         let path = match framed {
-            Some(seg) if authorised => raw_path[2 + seg.len()..].to_string(),
+            Some(seg) if presented.is_some() => raw_path[3 + seg.len()..].to_string(),
             _ => raw_path.clone(),
         };
+        // What an address given back to this asker starts with, so it can use it: its own token, never another's.
+        let prefix = presented.map(|p| format!("/s/{p}")).unwrap_or_default();
         let base = format!("http://{host}{prefix}");
-        // The server's own page also opens without the secret from this machine (the tray's "Open").
-        let local = request.remote_addr().is_some_and(|a| a.ip().is_loopback());
+        if !authorised && !access::known_host(&host, &self.hosts) {
+            let _ = request.respond(
+                Response::from_string("jasktv-core: not an address of this server")
+                    .with_status_code(403),
+            );
+            return;
+        }
+        let in_app = self.link.in_app();
         let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
         let response = match (parts.as_slice(), authorised) {
-            // The server's address is its dashboard (on this machine, or with the secret); elsewhere, sign-in and status.
-            ([""], _) if authorised || local => html(self.shell(
+            // The server's address is its dashboard (with the secret, or a browser that opened it from the tray or
+            // `jasktv-core dashboard`); otherwise, sign-in and status.
+            ([""], true) => html(self.shell(
                 "overview",
                 query.get("note").map(String::as_str).unwrap_or(""),
                 &self.overview_page(),
             )),
-            ([""], _) => html(self.setup_page()),
+            ([""], _) if !in_app => html(self.setup_page()),
+            (["open"], _) if query.get("t").is_some_and(|t| self.tickets.take(t)) => {
+                Response::from_string("")
+                    .with_status_code(303)
+                    .with_header(header("Location", "/"))
+                    .with_header(header("Set-Cookie", &access::set_cookie(&self.link.browser_cookie())))
+                    .with_header(header("Cache-Control", "no-store"))
+            }
             (["health"], _) => {
-                let mut h = self.health(authorised);
-                if authorised {
+                // An app's own core has no services to report, and its app asks often.
+                let mut h = self.health(authorised && !in_app);
+                if authorised && !in_app {
                     if let Some(media) = &self.media {
                         h["library"] = media.library_counts();
                     }
                 }
-                // An app on this machine (the desktop client running core inside it) shows the phone sign-in itself:
+                // An app running core inside it shows the phone sign-in itself:
                 // the code to type, what the phone should show, and the QR code as rows of modules ('1' dark).
-                if local {
+                if authorised {
                     if let Status::Pairing {
                         code,
                         link,
@@ -1117,7 +1183,7 @@ impl Core {
             // Local pairing (no account): a client that can read the code this server is showing
             // exchanges it for its own token + the mesh key. Unauthenticated by design — the code
             // is the proof, and it only ever exists where the operator can see it.
-            (["pair"], _) if *request.method() == tiny_http::Method::Post => {
+            (["pair"], _) if !in_app && *request.method() == tiny_http::Method::Post => {
                 let mut body = String::new();
                 let _ = std::io::Read::read_to_string(
                     &mut std::io::Read::take(request.as_reader(), 64 * 1024),
@@ -1136,15 +1202,22 @@ impl Core {
             }
             // A discovered client asks this server to show a pairing code: the code is minted here
             // and only ever shown where the operator can see it (panel/log below), never returned.
-            (["pair-begin"], _) if *request.method() == tiny_http::Method::Post => {
-                let (code, expires_at) = self.link.pair_begin();
-                eprintln!("jasktv-core: pairing code {code} requested by a device on the network (expires in 5 minutes)");
+            (["pair-begin"], _) if !in_app && *request.method() == tiny_http::Method::Post => {
+                // Anyone on the network can ask, so a code already showing stays: a neighbour can't replace it.
+                let expires_at = match self.link.pairing_current() {
+                    Some((_, expires_at)) => expires_at,
+                    None => {
+                        let (code, expires_at) = self.link.pair_begin();
+                        eprintln!("jasktv-core: pairing code {code} requested by a device on the network (expires in 5 minutes)");
+                        expires_at
+                    }
+                };
                 json_response(json!({ "expiresAt": expires_at }))
             }
-            (["api", "matching"], _) if authorised || local => json_response(self.matcher.status()),
+            (["api", "matching"], true) => json_response(self.matcher.status()),
             // Signing core in to the account from an app (the desktop client's sign-in screen): {email, password}.
             (["account", "login"], _)
-                if (authorised || local) && *request.method() == tiny_http::Method::Post =>
+                if authorised && *request.method() == tiny_http::Method::Post =>
             {
                 let mut body = String::new();
                 let _ = std::io::Read::read_to_string(
@@ -1171,7 +1244,7 @@ impl Core {
             }
             // Signing core out from an app: local records stay (see Link::logout), only the account goes.
             (["account", "logout"], _)
-                if (authorised || local) && *request.method() == tiny_http::Method::Post =>
+                if authorised && *request.method() == tiny_http::Method::Post =>
             {
                 match self.link.logout() {
                     Ok(()) => {
@@ -1185,7 +1258,7 @@ impl Core {
             (
                 ["account", action @ ("invite-start" | "invite-info" | "invite-cancel" | "invite-claim")],
                 _,
-            ) if (authorised || local) && *request.method() == tiny_http::Method::Post => {
+            ) if authorised && *request.method() == tiny_http::Method::Post => {
                 let mut body = String::new();
                 let _ = std::io::Read::read_to_string(
                     &mut std::io::Read::take(request.as_reader(), 16 * 1024),
@@ -1239,7 +1312,7 @@ impl Core {
             }
             // Approving another device's sign-in code from a signed-in app (the phone approver): {code}.
             (["account", "pair-info"], _)
-                if (authorised || local) && *request.method() == tiny_http::Method::Post =>
+                if authorised && *request.method() == tiny_http::Method::Post =>
             {
                 let mut body = String::new();
                 let _ = std::io::Read::read_to_string(
@@ -1254,7 +1327,7 @@ impl Core {
                 }
             }
             (["account", "pair-approve"], _)
-                if (authorised || local) && *request.method() == tiny_http::Method::Post =>
+                if authorised && *request.method() == tiny_http::Method::Post =>
             {
                 let mut body = String::new();
                 let _ = std::io::Read::read_to_string(
@@ -1271,7 +1344,7 @@ impl Core {
                     Err(e) => json_response(json!({ "error": e })),
                 }
             }
-            (["admin", rest @ ..], _) if authorised || local => {
+            (["admin", rest @ ..], true) => {
                 let rest: Vec<&str> = rest.to_vec();
                 if *request.method() == tiny_http::Method::Post {
                     let mut body = String::new();
@@ -1287,6 +1360,9 @@ impl Core {
                     {
                         let (code, expires_at) = self.link.pair_begin();
                         json_response(json!({ "code": code, "expiresAt": expires_at }))
+                    } else if rest.as_slice() == ["open-link"] {
+                        // A one-time address that opens this dashboard in a browser on any device that can reach it.
+                        json_response(json!({ "path": format!("/open?t={}", self.tickets.issue()) }))
                     } else {
                         let note = if rest.as_slice() == ["update"] {
                             // Answer first, then restart: the page reloads itself once the new build is up.
@@ -1315,7 +1391,7 @@ impl Core {
                             .unwrap_or_default();
                         let back = format!(
                             "{}admin{page}?note={}",
-                            if path == raw_path {
+                            if framed.is_none() {
                                 "/".to_string()
                             } else {
                                 format!("{prefix}/")
@@ -1367,8 +1443,8 @@ impl Core {
                     })
                 }
             }
-            // The client API (api.rs): this PC's clients without the secret, like the media list below.
-            (["api", "stream"], _) if authorised || local => {
+            // The client API (api.rs).
+            (["api", "stream"], true) => {
                 let start: f64 = query.get("t").and_then(|t| t.parse().ok()).unwrap_or(0.0);
                 self.api.stream(
                     self,
@@ -1378,7 +1454,7 @@ impl Core {
                 );
                 return;
             }
-            (["api", "direct"], _) if authorised || local => {
+            (["api", "direct"], true) => {
                 self.api.direct(
                     self,
                     request,
@@ -1388,7 +1464,7 @@ impl Core {
                 return;
             }
             // A tap segment's 32 kHz PCM (gzipped s16le): too large for the generic API body's limit.
-            (["api", "skips", "pcm"], _) if authorised || local => {
+            (["api", "skips", "pcm"], true) => {
                 let mut body = Vec::new();
                 let mut limited = std::io::Read::take(request.as_reader(), 64 << 20);
                 let _ = std::io::Read::read_to_end(&mut limited, &mut body);
@@ -1396,12 +1472,12 @@ impl Core {
                 let _ = request.respond(json_response(v).with_status_code(code));
                 return;
             }
-            (["api", rest @ ..], _) if authorised || local => {
+            (["api", rest @ ..], true) => {
                 // Embedded device controls are for the native client only. A website must not
                 // be able to read presence or send commands through the loopback API.
-                if self.link.in_app()
+                if in_app
                     && rest.first() == Some(&"devices")
-                    && (!local
+                    && (!request.remote_addr().is_some_and(|a| a.ip().is_loopback())
                         || !host.starts_with("127.0.0.1:")
                         || request
                             .headers()
@@ -1438,19 +1514,9 @@ impl Core {
                 }
             }
             // The web client: static files from web/ beside the server (index.html, the app's wasm and scripts).
-            (["web", rest @ ..], _) if authorised || local => {
-                let rel: Vec<&str> = rest
-                    .iter()
-                    .copied()
-                    .filter(|p| !p.is_empty() && *p != "." && *p != "..")
-                    .collect();
-                let mut file = base_dir().join("web");
-                for p in &rel {
-                    file.push(p);
-                }
-                if rel.is_empty() || file.is_dir() {
-                    file.push("index.html");
-                }
+            (["web", rest @ ..], true) => {
+                let root = base_dir().join("web");
+                let file = access::file_under(&root, rest).unwrap_or_default();
                 match std::fs::File::open(&file) {
                     Ok(f) => {
                         let kind = match file.extension().and_then(|e| e.to_str()).unwrap_or("") {
@@ -1467,7 +1533,7 @@ impl Core {
                         };
                         // The loader names app.js and app_bg.wasm with ?v=<content hash>, and snippets/ folders are named by
                         // their content: those never change under one URL, so the browser keeps them (and the compiled wasm).
-                        let fixed = query.contains_key("v") || rel.first() == Some(&"snippets");
+                        let fixed = query.contains_key("v") || rest.first() == Some(&"snippets");
                         let cache = if fixed {
                             "public, max-age=31536000, immutable"
                         } else {
@@ -1483,7 +1549,7 @@ impl Core {
                     Err(_) => Response::from_string("not found").with_status_code(404),
                 }
             }
-            (["media"], _) if authorised || local => match &self.media {
+            (["media"], true) => match &self.media {
                 Some(m) => {
                     use sha2::Digest;
                     let list = m.list().to_string().into_bytes();
@@ -1494,7 +1560,7 @@ impl Core {
                 }
                 None => Response::from_string("no media").with_status_code(404),
             },
-            (["media", id, _name], _) if authorised || local => {
+            (["media", id, _name], true) => {
                 match self.media.as_ref().and_then(|m| m.file(id)) {
                     Some(file) => {
                         library::serve(request, &file);
@@ -1503,8 +1569,8 @@ impl Core {
                     None => Response::from_string("not found").with_status_code(404),
                 }
             }
-            // Artwork and title details are open to this PC (the desktop app), like the media list above.
-            (_, false) if !(local && matches!(parts.first(), Some(&"img") | Some(&"meta"))) => {
+            // Everything below needs the secret too.
+            (_, false) => {
                 Response::from_string(
                     "jasktv-core: this needs core's access secret (see the setup page)",
                 )
@@ -1657,7 +1723,7 @@ impl Core {
                 return;
             }
             // Title details (TMDB) and review scores (OMDb), fetched once with the account's keys and kept for every device.
-            (["meta", "tmdb", ..], _) if authorised || local => {
+            (["meta", "tmdb", ..], true) => {
                 let raw = request
                     .url()
                     .split_once('?')
@@ -1682,7 +1748,7 @@ impl Core {
                     None => Response::from_string("not available").with_status_code(404),
                 }
             }
-            (["meta", "omdb"], _) if authorised || local => {
+            (["meta", "omdb"], true) => {
                 let key = self.link.synced(|s| {
                     s.settings
                         .get("omdbKey")
@@ -1697,12 +1763,12 @@ impl Core {
                     None => Response::from_string("not available").with_status_code(404),
                 }
             }
-            // A TMDB poster or backdrop, from core's cache (this PC's desktop app asks without the secret).
-            (["img", "jellyfin", id, kind], _) if authorised || local => {
+            // A TMDB poster or backdrop, from core's cache (for every device).
+            (["img", "jellyfin", id, kind], true) => {
                 self.api.jellyfin_image(self, request, id, kind);
                 return;
             }
-            (["img", ..], _) if authorised || local => {
+            (["img", ..], true) => {
                 // Ahead-of-scroll lookahead marks itself speculative (?prio=speculative, or the
                 // legacy ?ahead=1) so disk retention keeps on-screen artwork ahead of it; an
                 // unmarked request keeps the historical foreground meaning.
@@ -1735,6 +1801,16 @@ impl Core {
                     },
                     None => Response::from_string("not found").with_status_code(404),
                 }
+            }
+            // A torrent's file, from the TorrServer that listens on this machine only.
+            (["torrent", name], true) => {
+                match self.search.torrent_file(name, &query) {
+                    Some(url) => torrent::relay(request, url),
+                    None => {
+                        let _ = request.respond(Response::empty(404));
+                    }
+                }
+                return;
             }
             // A helper doesn't stream: no torrent search, play or Stremio add-on.
             // The tray's actions on this machine (its menu): the same as the control panel's commands.
@@ -1790,7 +1866,7 @@ impl Core {
             (["play", _], true) => match self.search.play(&query, &host) {
                 Ok(target) => Response::from_string("")
                     .with_status_code(302)
-                    .with_header(header("Location", &target)),
+                    .with_header(header("Location", &located(&prefix, &target))),
                 Err((code, message)) => {
                     eprintln!("play: {message}");
                     Response::from_string(message).with_status_code(code)
@@ -1798,7 +1874,12 @@ impl Core {
             },
             _ => Response::from_string("not found").with_status_code(404),
         };
-        let _ = request.respond(response.with_header(header("Access-Control-Allow-Origin", "*")));
+        // Any page may read an answer it had the secret for (Stremio's web player); the open ones are for people.
+        let _ = request.respond(if authorised {
+            response.with_header(header("Access-Control-Allow-Origin", "*"))
+        } else {
+            response
+        });
     }
 
     /// Whether core is up, signed in, and can reach Prowlarr and TorrServer. Details only with the secret.
@@ -2325,7 +2406,7 @@ impl Core {
             }
             out += &format!("<div class=big>{code}</div><div class=sub>A device asked for this code — scan it with the other device's app, or read it to them / type it there.</div>");
         }
-        out += "<form method=post action=pair-code class=actions><input type=hidden name=back value=devices><button>Show a pairing code</button></form></div>";
+        out += "<form method=post action=admin/pair-code class=actions><input type=hidden name=back value=devices><button>Show a pairing code</button></form></div>";
         let ago = |at: i64| {
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -2342,7 +2423,7 @@ impl Core {
         let clients = self.link.paired_clients();
         let mut rows = String::new();
         for (id, name, kind, created) in &clients {
-            rows += &format!("<tr><td>{}</td><td>{}</td><td>{}</td><td class=n><form method=post action=devices/revoke/{}><input type=hidden name=back value=devices><button class=\"ghost danger\">Revoke</button></form></td></tr>", escape(name), escape(kind), ago(*created), id);
+            rows += &format!("<tr><td>{}</td><td>{}</td><td>{}</td><td class=n><form method=post action=admin/devices/revoke/{}><input type=hidden name=back value=devices><button class=\"ghost danger\">Revoke</button></form></td></tr>", escape(name), escape(kind), ago(*created), id);
         }
         out += &format!(
             "<h2>Paired devices</h2><div class=card>{}</div>",
@@ -2445,7 +2526,8 @@ impl Core {
                     &code[..4], &code[4..], escape(&fingerprint))
             }
             Status::SignedIn { email } => format!("<h2>Signed in</h2><p>This server is on the jaskTV account <b>{}</b>. \
-                Your signed-in devices find it on their own.</p>", escape(&email)),
+                Your signed-in devices find it on their own.</p>\
+                <p class=dim>To open its dashboard: the jaskTV icon by the clock on that computer, or <code>jasktv-core dashboard</code>.</p>", escape(&email)),
         };
         format!("<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>\
             <title>jaskTV server</title><style>body{{font:16px/1.5 system-ui,sans-serif;max-width:560px;margin:40px auto;padding:0 16px;\
@@ -2810,6 +2892,15 @@ fn rand_suffix() -> u64 {
 
 fn header(name: &str, value: &str) -> Header {
     Header::from_bytes(name.as_bytes(), value.as_bytes()).expect("header")
+}
+
+/// An address core hands out, as the asker can use it: one of core's own ("/media/…") starts with the asker's token.
+pub(crate) fn located(prefix: &str, target: &str) -> String {
+    if target.starts_with('/') {
+        format!("{prefix}{target}")
+    } else {
+        target.to_string()
+    }
 }
 
 fn json_response(v: Value) -> Reply {

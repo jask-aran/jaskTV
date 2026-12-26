@@ -85,6 +85,8 @@ pub struct Library {
     free: Mutex<FreeCache>,
     /// Called after each finished download (core rescans its media, so the new file plays everywhere).
     pub on_done: Mutex<Option<Box<dyn Fn() + Send>>>,
+    /// The token to send when a copy is fetched from this core itself (saved addresses don't hold it).
+    pub own_token: Mutex<Option<Box<dyn Fn(&str) -> Option<String> + Send>>>,
 }
 
 fn now_ms() -> i64 {
@@ -149,6 +151,7 @@ impl Library {
             http,
             free: Mutex::new(FreeCache::default()),
             on_done: Mutex::new(None),
+            own_token: Mutex::new(None),
         }
     }
 
@@ -380,6 +383,10 @@ impl Library {
             std::fs::metadata(part(&name)).map(|m| m.len()).unwrap_or(0)
         };
         let mut request = self.http.get(&item.source);
+        let token = self.own_token.lock().unwrap().as_ref().and_then(|t| t(&item.source));
+        if let Some(token) = token {
+            request = request.set("Authorization", &format!("Bearer {token}"));
+        }
         if have > 0 {
             request = request.set("Range", &format!("bytes={have}-"));
         }

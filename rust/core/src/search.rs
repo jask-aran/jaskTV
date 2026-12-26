@@ -364,6 +364,16 @@ impl Search {
         };
         let public = if !self.cfg.torrserver_public_url.is_empty() {
             self.cfg.torrserver_public_url.clone()
+        } else if self.torrserver_is_here() {
+            // Core itself opens it where it is; anyone else reads it through core.
+            if host != "127.0.0.1" {
+                return Ok(format!(
+                    "/torrent/{}?link={}&index={index}",
+                    enc(&name),
+                    enc(link)
+                ));
+            }
+            self.cfg.torrserver_url.clone()
         } else {
             // The machine the device reached core on, on TorrServer's port.
             let port = self
@@ -380,6 +390,26 @@ impl Search {
             enc(&name),
             enc(link)
         ))
+    }
+
+    /// TorrServer on this machine, which only this machine reaches.
+    fn torrserver_is_here(&self) -> bool {
+        let at = self.cfg.torrserver_url.split_once("://").map_or("", |(_, r)| r);
+        matches!(host_only(at), "127.0.0.1" | "localhost" | "[::1]")
+    }
+
+    /// Where TorrServer streams the file a `/torrent/<name>?link=…&index=…` address stands for.
+    pub fn torrent_file(&self, name: &str, q: &HashMap<String, String>) -> Option<String> {
+        let link = q.get("link").filter(|l| !l.is_empty())?;
+        let index: u64 = q.get("index")?.parse().ok()?;
+        self.torrserver_is_here().then(|| {
+            format!(
+                "{}/stream/{}?link={}&index={index}&play",
+                self.cfg.torrserver_url,
+                enc(name),
+                enc(link)
+            )
+        })
     }
 
     fn pick_file(&self, link: &str, season: u32, episode: u32) -> Result<u64, String> {

@@ -66,7 +66,7 @@ Put `jasktv-core.json` beside the binary (or set `JASKTV_*` environment variable
   "prowlarr_key": "…", "torrserver_url": "http://127.0.0.1:8090" }
 ```
 
-Core keeps its sign-in, the account key and its access secret in `jasktv-core-state.json`, and its lists and matches under `cache/`, beside the binary; treat that machine like a signed-in phone. Everything but the setup page and `/health` needs the access secret. On Windows, allow `jasktv-core.exe`, `TorrServer.exe` and `Prowlarr.exe` through Windows Firewall on private networks.
+Core keeps its sign-in, the account key and its access secret in `jasktv-core-state.json`, and its lists and matches under `cache/`, beside the binary; treat that machine like a signed-in phone. Everything but the setup page and `/health` needs the access secret, from that machine too: a website open there could otherwise use core. The dashboard opens from the tray icon or with the link `jasktv-core dashboard` prints (once; the browser stays signed in). TorrServer listens on that machine only, and core passes its streams on. When a device leaves your account core replaces its access secret, so a Stremio add-on address has to be added again. On Windows, allow `jasktv-core.exe` and `TorrServer.exe` (for its peers) through Windows Firewall on private networks.
 
 To start core with the machine: `jasktv-core install-service` (Linux: a systemd user service, then `sudo loginctl enable-linger $USER` so it runs without a login; Windows: a hidden launcher in the Startup folder).
 

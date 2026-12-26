@@ -897,7 +897,7 @@ impl Api {
             if key.starts_with("own:") && !u.starts_with("http://") && !u.starts_with("https://") {
                 format!(
                     "{}/api/direct?k={}",
-                    core.link.local_url(),
+                    core.link.local_address(),
                     crate::search::enc(key)
                 )
             } else {
