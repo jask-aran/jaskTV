@@ -617,12 +617,15 @@ mod tests {
                 println!("   {} is {}, and {} more: {}", e.name, of(&e.channels[0]), e.channels.len() - 1, e.channels[1..].iter().take(5).map(of).collect::<Vec<_>>().join("; "));
             }
         }
+        // The first reads the titles, the rest know them, as a refresh does.
+        let mut titles = jasktv_engine::live::find::Titles::default();
         for region in ["AU", "GB", "US", "JP"] {
             let here: Vec<_> = all.channels.iter().filter(|c| c.region == region).collect();
             let listed = here.iter().filter(|c| c.guides.iter().any(|g| l.schedules.contains_key(g))).count();
             let regions = [region.to_string()];
             let t = std::time::Instant::now();
-            let find = Finder::new(&all, |g| l.schedules.get(g).map(Vec::as_slice), &regions, now_ms());
+            let find = Finder::new(&all, |g| l.schedules.get(g).map(Vec::as_slice), &regions, now_ms(), &mut titles);
+            println!("   finder made in {:?}", t.elapsed());
             let on = find.listings(&[], &[]);
             println!("{region}: {} channels, {listed} in a guide; {} listings in {:?}, {} on several channels, {} later games", here.len(), on.len(),
                 t.elapsed(), on.iter().filter(|x| x.ways.len() > 1).count(), on.iter().filter(|x| !x.on).count());

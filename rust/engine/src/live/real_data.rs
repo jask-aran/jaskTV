@@ -56,7 +56,7 @@ fn finds_what_is_on() {
     let regions: Vec<String> = ["AU", "US", "GB", "IN"].map(String::from).into();
     let follow: Vec<String> = ["nba", "nhl", "cricket", "f1", "motogp"].map(String::from).into();
     let t = Instant::now();
-    let finder = find::Finder::new(&all, |_| None, &regions, now);
+    let finder = find::Finder::new(&all, |_| None, &regions, now, &mut find::Titles::default());
     let found = finder.listings(&fixtures, &follow);
     println!("{} events, {} listings in {:?}", fixtures.len(), found.len(), t.elapsed());
     for l in &found {

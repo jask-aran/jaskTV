@@ -108,6 +108,23 @@ struct Title {
     filler: bool,
 }
 
+/// What guides' titles say, kept from one search to the next: a guide repeats tens of thousands of them, and reading
+/// one takes a dozen patterns.
+#[derive(Default)]
+pub struct Titles(HashMap<u64, Title>);
+
+impl Titles {
+    /// Past this many, most are of days gone by.
+    const MOST: usize = 150_000;
+
+    fn read(&mut self, title: &str) -> Title {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut h = DefaultHasher::new();
+        title.hash(&mut h);
+        *self.0.entry(h.finish()).or_insert_with(|| read_title(title))
+    }
+}
+
 /// A programme in a guide: start, end, title.
 pub type Programme = (i64, i64, String);
 
@@ -122,13 +139,17 @@ pub struct Finder<'a> {
 }
 
 impl<'a> Finder<'a> {
-    /// `guide` gives a guide id's programmes, in time order. `regions`: the ones the viewer picked, or none for all.
+    /// `titles` is best kept between searches. `guide` gives a guide id's programmes, in time order. `regions`: the ones the viewer picked, or none for all.
     pub fn new(
         channels: &'a Channels,
         guide: impl Fn(&str) -> Option<&'a [Programme]>,
         regions: &'a [String],
         now: i64,
+        titles: &mut Titles,
     ) -> Self {
+        if titles.0.len() > Titles::MOST {
+            titles.0.clear();
+        }
         let slots = channels.slots.iter().filter(|s| !s.words.is_empty()).collect();
         let mut by_key: HashMap<String, Vec<&LiveChannel>> = HashMap::new();
         for c in &channels.channels {
@@ -137,7 +158,6 @@ impl<'a> Finder<'a> {
                 by_key.entry(c.key.clone()).or_default().push(c);
             }
         }
-        let mut titles: HashMap<&str, Title> = HashMap::new();
         let mut airings = Vec::new();
         for channel in &channels.channels {
             // Several guides can list one channel: the first with anything on in the next day.
@@ -149,7 +169,7 @@ impl<'a> Finder<'a> {
                 continue;
             };
             for (start, end, title) in list.iter().filter(|p| p.1 > now) {
-                let t = *titles.entry(title).or_insert_with(|| read_title(title));
+                let t = titles.read(title);
                 let sporting = t.sport.is_some() || (t.matchup && channel.genre == Genre::Sports);
                 // Later programmes are only of interest here when they may be a game; the guide page has the rest.
                 if t.filler || (*start > now && !sporting && !t.matchup) {
@@ -751,7 +771,7 @@ mod tests {
         let regions: Vec<String> = regions.iter().map(|r| r.to_string()).collect();
         let follow: Vec<String> = follow.iter().map(|r| r.to_string()).collect();
         let by_id = |id: &str| guide.iter().find(|(g, _)| *g == id).map(|(_, l)| l.as_slice());
-        Finder::new(&channels, by_id, &regions, utc(NOW).unwrap()).listings(events, &follow)
+        Finder::new(&channels, by_id, &regions, utc(NOW).unwrap(), &mut Titles::default()).listings(events, &follow)
     }
     fn at(start: &str, end: &str, title: &str) -> Programme {
         (utc(start).unwrap(), utc(end).unwrap(), title.into())

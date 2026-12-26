@@ -11,7 +11,7 @@ use jasktv_engine::live::{
     channels::{self, Channels},
     classify::region_label,
     events::{sport_by_key, SportEvent, DAY, LOGOS as LEAGUE_LOGOS, SPORTS},
-    find::{Finder, Listing},
+    find::{Finder, Listing, Titles},
     identity::{self, Identities},
     schedule::{self, Feed},
 };
@@ -58,7 +58,23 @@ struct Work {
     /// The schedules with something being played: their scores are read every minute.
     playing: HashSet<String>,
     failed: HashMap<String, Instant>,
+    /// Each schedule as last read, by name: a week of a league is nine files, and a pass a minute reads them all.
+    read: HashMap<String, ReadFeed>,
+    titles: Titles,
 }
+
+struct ReadFeed {
+    /// When the copy it was read from was made, and when it was read.
+    copy: SystemTime,
+    at: Instant,
+    events: Vec<SportEvent>,
+    /// What the feed lists first after this week.
+    next: Option<(Option<String>, i64)>,
+}
+
+/// How long a read schedule stands while its copy is the same. Some are read by the time of day (cricket's day of a
+/// Test), so not for good.
+const READ: Duration = Duration::from_secs(4 * 60);
 
 impl WhatsOn {
     pub(super) fn new(dir: PathBuf) -> Self {
@@ -195,7 +211,7 @@ impl WhatsOn {
 
         let now = now_ms();
         let guide = |id: &str| stations.iter().find_map(|s| s.schedules.get(id)).map(Vec::as_slice);
-        let finder = Finder::new(&channels, guide, &choices.regions, now);
+        let finder = Finder::new(&channels, guide, &choices.regions, now, &mut work.titles);
         let mut listings = finder.sport(&work.events, &choices.sports);
         let feeds = choices.sports.iter().map(|s| (s, finder.side_feeds(s))).filter(|(_, f)| !f.is_empty());
         let side_feeds: serde_json::Map<String, Value> = feeds.map(|(s, f)| (s.clone(), json!(f))).collect();
@@ -236,20 +252,25 @@ impl WhatsOn {
             let from = out.len();
             let mut read = false;
             for feed in schedule::feeds(sport, now) {
-                let Some(text) = self.copy(&feed) else { continue };
-                match schedule::parse(sport, &text, now) {
-                    Some(events) => {
-                        // Being played, or due to be: a score is only as good as its age.
-                        if events.iter().any(|e| !e.finished && (e.live || (now - DAY / 4..now).contains(&e.start))) {
-                            playing.insert(feed.name.clone());
-                        }
-                        read = true;
-                        out.extend(events);
-                        let after = schedule::next(sport, &text, now + schedule::DAYS * DAY);
-                        next = [next, after].into_iter().flatten().min_by_key(|(_, at)| *at);
-                    }
-                    None => eprintln!("live: the {} schedule can't be read", feed.name),
+                let Some(copy) = modified(&self.path(&feed)) else { continue };
+                if !work.read.get(&feed.name).is_some_and(|r| r.copy == copy && r.at.elapsed() < READ) {
+                    let Some(text) = self.copy(&feed) else { continue };
+                    let Some(events) = schedule::parse(sport, &text, now) else {
+                        eprintln!("live: the {} schedule can't be read", feed.name);
+                        work.read.remove(&feed.name);
+                        continue;
+                    };
+                    let next = schedule::next(sport, &text, now + schedule::DAYS * DAY);
+                    work.read.insert(feed.name.clone(), ReadFeed { copy, at: Instant::now(), events, next });
                 }
+                let Some(ReadFeed { events, next: after, .. }) = work.read.get(&feed.name) else { continue };
+                // Being played, or due to be: a score is only as good as its age.
+                if events.iter().any(|e| !e.finished && (e.live || (now - DAY / 4..now).contains(&e.start))) {
+                    playing.insert(feed.name.clone());
+                }
+                read = true;
+                out.extend(events.iter().cloned());
+                next = [next, after.clone()].into_iter().flatten().min_by_key(|(_, at)| *at);
             }
             let coming = |e: &SportEvent| !e.finished && !e.minor && (e.live || e.start >= now - DAY) && e.start <= now + schedule::DAYS * DAY;
             if read && !out[from..].iter().any(coming) {
@@ -258,6 +279,8 @@ impl WhatsOn {
             }
         }
         work.playing = playing;
+        // Days gone by, and sports no longer followed.
+        work.read.retain(|_, r| r.at.elapsed() < 2 * READ);
         // A match can be in several of its sport's feeds: the first is the one that is read again soonest.
         let mut seen = HashSet::new();
         out.retain(|e| seen.insert(e.id.clone()));
