@@ -159,6 +159,8 @@ pub(crate) struct Guide {
     more: std::collections::HashSet<String>,
     teams: HashMap<String, Option<Vec<Club>>>,
     tables: HashMap<String, (f64, Option<Vec<Table>>)>,
+    /// Games opened, in full: when each was asked for, and the answer.
+    details: HashMap<String, (f64, Option<GameDetail>)>,
     /// What a TV's big picture turns to, and when.
     turning: Option<(f64, Shown)>,
     /// The TV tab: which kind of programme, and the one chosen (its channel's key and start).
@@ -1150,6 +1152,7 @@ impl State {
         let g = &mut self.live;
         if matches!(g.tab(), View::Sport) && !g.sport_pending && clock >= g.sport_at { self.load_sport(); }
         if matches!(self.live.tab(), View::Sport) && self.live.span == Span::Month && self.live.sport.loaded { self.load_month(month_first(day_of(self.live.now), self.live.month)); }
+        self.load_open_game();
         let g = &mut self.live;
         if matches!(g.tab(), View::Tv) && !g.tv_pending && clock >= g.tv_at {
             g.tv_pending = true;
@@ -1410,6 +1413,34 @@ mod tests {
         assert_eq!(of(&[(black, 400), (white, 100), (clear, 500)]), Some(false));
         assert_eq!(of(&[(red, 500), (clear, 500)]), None);
         assert_eq!(of(&[(black, 900), (white, 100)]), None, "it has its own background");
+    }
+
+    /// The open game's card: its numbers and the whole table beside the score, and every stream under them.
+    #[test]
+    fn a_games_card_has_its_streams_under_its_numbers() {
+        for (width, over) in [(1440.0, false), (1440.0, true), (1120.0, false)] {
+            let mut rt = runtime(View::Sport, (width, 1100.0), |g| {
+                let club = |n: i64| Club { id: format!("nba:{n}"), short: format!("Team {n}"), ..Default::default() };
+                let ways = if over { vec![] } else { (0..7).map(|n| Way { title: format!("Channel {n}"), keys: vec![format!("k{n}")], count: 1, ..Default::default() }).collect() };
+                g.sport = SportFeed { loaded: true, followed: vec!["nba".into()], sports: vec![SportInfo { key: "nba".into(), label: "NBA".into(), teams: true, ..Default::default() }], ..Default::default() };
+                g.sport.events = vec![Event { id: "a".into(), sport: "nba".into(), title: "One at Two".into(), start: g.now + if over { -MIN } else { DAY }, done: over, days: 1, sides: vec![club(1), club(2)], ways, ..Default::default() }];
+                g.sport_at = f64::MAX;
+                g.chosen = Some("a".into());
+                g.tables.insert("nba".into(), (f64::MAX, Some(vec![Table { name: "Eastern Conference".into(), columns: vec!["W".into()], teams: (1..16).map(|n| (club(n), vec!["9".into()])).collect(), ..Default::default() }])));
+                let side = |n: i64| GameSide { id: format!("nba:{n}"), players: vec![BoxPart { columns: vec!["PTS".into(), "REB".into()], rows: (0..10).map(|p| (format!("Player {p}"), vec!["20".into(), "5".into()])).collect(), ..Default::default() }], ..Default::default() };
+                g.details.insert("a".into(), (f64::MAX, Some(GameDetail { sides: vec![side(1), side(2)] })));
+            });
+            for _ in 0..5 { rt.frame(1.0 / 60.0); }
+            let at = |key: &str| rt.presented(key).map(|r| r.0);
+            let (panel, table) = (at("week-panel").unwrap(), at("game-standings").expect("the table"));
+            assert!(table[3] > 330.0, "every team is there: {table:?}");
+            assert_eq!(at("way-0").is_some(), !over);
+            if let Some(way) = at("way-0") {
+                assert!(way[1] >= table[1] + table[3] - 1.0, "{way:?} under {table:?}");
+                let last = at("way-6").expect("every stream shows");
+                assert!(last[1] + last[3] <= panel[1] + panel[3], "the card grew to hold {last:?}");
+            }
+        }
     }
 
     /// The month lays out all its days, a day pressed opens under its week, and a game of a later month has its page.

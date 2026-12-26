@@ -32,8 +32,6 @@ pub(crate) struct Event {
     pub all_day: bool,
     /// Networks showing it that the account has nothing for.
     pub elsewhere: Vec<String>,
-    /// How the sides compare (what, then each side's), and a finished game's report: a headline and a few words.
-    pub stats: Vec<[String; 3]>, pub recap: Option<[String; 2]>,
     /// Where it's played.
     pub photo: Option<String>, pub leaders: Vec<[String; 3]>, pub sides: Vec<Club>, pub ways: Vec<Way>,
 }
@@ -74,7 +72,7 @@ struct Listing { id: String, title: String, sport: Option<String>, start: Option
 #[serde(default)]
 struct Fixture {
     league: String, sides: Vec<Team>, stage: Option<String>, close: bool, meeting: Option<String>, session: Option<String>, first_day: Option<i64>, days: i64,
-    leaders: Vec<[String; 3]>, stats: Vec<[String; 3]>, recap: Option<[String; 2]>, all_day: bool, photo: Option<String>,
+    leaders: Vec<[String; 3]>, all_day: bool, photo: Option<String>,
 }
 
 /// A side as core writes it, in a game, a list of teams or a table.
@@ -120,7 +118,38 @@ impl Listing {
         // "4th, 2:41" has room to be "4th quarter, 2:41" where it stands alone.
         let long = f.stage.as_deref().and_then(|d| d.split_once(", ")).filter(|(n, clock)| ["1st", "2nd", "3rd", "4th"].contains(n) && clock.contains(':') && matches!(sport.key.as_str(), "nba" | "nfl" | "ncaaf" | "afl"));
         let detail_long = long.map(|(n, clock)| format!("{n} quarter, {clock}")).or_else(|| f.stage.clone());
-        Event { title, league: series(&f.league), sides, session, close: f.close && self.on, detail: f.stage, detail_long, meeting: f.meeting, first_day: f.first_day, days: f.days.max(1), leaders: f.leaders, stats: f.stats, recap: f.recap, all_day: f.all_day, photo: f.photo, ..base }
+        Event { title, league: series(&f.league), sides, session, close: f.close && self.on, detail: f.stage, detail_long, meeting: f.meeting, first_day: f.first_day, days: f.days.max(1), leaders: f.leaders, all_day: f.all_day, photo: f.photo, ..base }
+    }
+}
+
+/// One game in full (`/api/live/game`), by side.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct GameDetail { pub sides: Vec<GameSide> }
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct GameSide {
+    pub id: String,
+    /// Its last games, latest first, and who is out (name, how).
+    pub form: Vec<PastGame>, pub out: Vec<[String; 2]>,
+    /// The box score in the sport's own parts, and the side's counts (label, count).
+    pub players: Vec<BoxPart>, pub stats: Vec<[String; 2]>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct PastGame { pub result: String, pub score: String, pub away: bool, pub opponent: String, pub logo: Option<String> }
+
+/// `columns`: the most telling first.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct BoxPart { pub name: String, pub columns: Vec<String>, pub rows: Vec<(String, Vec<String>)> }
+
+impl GameDetail {
+    pub(crate) fn read(mut self) -> Self {
+        for g in self.sides.iter_mut().flat_map(|s| &mut s.form) { g.logo = logo_path(g.logo.take()); }
+        self
     }
 }
 
@@ -242,7 +271,7 @@ pub(crate) struct Stream { pub key: String, pub quality: i64, pub region: String
 
 #[derive(Clone, Default, Deserialize)]
 #[serde(default)]
-pub(crate) struct Table { pub name: String, pub columns: Vec<String>, rows: Vec<(Team, Vec<String>)>, #[serde(skip)] pub teams: Vec<(Club, Vec<String>)> }
+pub(crate) struct Table { pub name: String, pub columns: Vec<String>, pub rows: Vec<(Team, Vec<String>)>, #[serde(skip)] pub teams: Vec<(Club, Vec<String>)> }
 
 impl Table {
     pub(crate) fn read(mut self) -> Self { self.teams = std::mem::take(&mut self.rows).into_iter().map(|(s, v)| (s.club(), v)).collect(); self }
