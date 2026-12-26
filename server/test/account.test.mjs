@@ -3,39 +3,8 @@
 // COUNT(*) on records/items is flagged, since Durable Objects bill each row a statement reads.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { DatabaseSync } from "node:sqlite";
-import { Account } from "../src/account.ts";
-
-function fakeCtx() {
-  const db = new DatabaseSync(":memory:");
-  const log = [];
-  const sockets = [];
-  const sql = {
-    exec(query, ...args) {
-      log.push(query.trim());
-      const st = query.trim();
-      if (!/^\s*(SELECT|INSERT[\s\S]*RETURNING)/i.test(st)) {
-        if (args.length === 0) { db.exec(st); return { toArray: () => [], one: () => undefined }; }
-        db.prepare(st).run(...args);
-        return { toArray: () => [], one: () => undefined };
-      }
-      const rows = db.prepare(st).all(...args);
-      return { toArray: () => rows, one: () => rows[0] };
-    },
-  };
-  const ctx = {
-    storage: {
-      sql,
-      transactionSync(fn) { db.exec("SAVEPOINT t"); try { const r = fn(); db.exec("RELEASE t"); return r; } catch (e) { db.exec("ROLLBACK TO t"); db.exec("RELEASE t"); throw e; } },
-      async setAlarm() {}, async deleteAll() {},
-    },
-    blockConcurrencyWhile(fn) { return fn(); },
-    setWebSocketAutoResponse() {},
-    getWebSockets() { return sockets; },
-    acceptWebSocket() {},
-  };
-  return { ctx, log, sockets, db };
-}
+import { Account, LIMITS } from "../src/account.ts";
+import { fakeCtx } from "./fakes.mjs";
 
 const stamp = (ms, n = 0, tag = "devAAAAA") => `${String(ms).padStart(13, "0")}-${n.toString(16).padStart(4, "0")}-${tag}`;
 const rec = (i, ms) => ({ id: `record-id-${String(i).padStart(8, "0")}`, stamp: stamp(ms), data: "sealed" });
@@ -139,7 +108,7 @@ test("password reset: issued once, cooldown keeps the sent token, single use sig
   assert.equal(await a.consumeReset("hash3"), false, "expired tokens don't spend");
 });
 
-test("revokeSessions signs every device out but keeps the device list", async () => {
+test("revokeSessions signs every device out and takes it off the account", async () => {
   const { ctx } = fakeCtx();
   const a = new Account(ctx, {});
   const { token, deviceId } = await a.createSession({ id: "u2", email: "c@d.co" }, { name: "TV", kind: "tv" });
@@ -147,5 +116,56 @@ test("revokeSessions signs every device out but keeps the device list", async ()
   assert.equal(await a.authenticate(secret), deviceId);
   await a.revokeSessions();
   assert.equal(await a.authenticate(secret), null);
-  assert.equal((await a.me()).devices.length, 1);
+  assert.equal((await a.me()).devices.length, 0);
+});
+
+const full = async (a) => {
+  const user = { id: "u3", email: "e@f.co" };
+  const made = [];
+  for (let i = 0; i < LIMITS.devices; i++) made.push(await a.createSession(user, { name: `D${i}`, kind: "tv" }));
+  return { user, made };
+};
+
+test("a password reset on an account full of devices leaves room to sign in", async () => {
+  const a = new Account(fakeCtx().ctx, {});
+  const { user } = await full(a);
+  await a.requestReset("h");
+  assert.equal(await a.consumeReset("h"), true);
+  await a.createSession(user, { name: "New", kind: "phone" });
+  assert.deepEqual((await a.me()).devices.map((d) => d.name), ["New"]);
+});
+
+test("at the device limit, only devices without a session make room, oldest first", async () => {
+  const a = new Account(fakeCtx().ctx, {});
+  const { user, made } = await full(a);
+  await assert.rejects(a.createSession(user, { name: "New", kind: "phone" }), /Too many devices/);
+  // As accounts reset before the fix are: the sessions gone, the devices left.
+  for (const [i, seen] of [[4, 200], [9, 100]]) {
+    a.sql.exec("DELETE FROM sessions WHERE device_id = ?", made[i].deviceId);
+    a.sql.exec("UPDATE devices SET last_seen = ? WHERE id = ?", seen, made[i].deviceId);
+  }
+  await a.createSession(user, { name: "New", kind: "phone" });
+  const names = (await a.me()).devices.map((d) => d.name);
+  assert.equal(names.length, LIMITS.devices);
+  assert.ok(!names.includes("D9") && names.includes("D4") && names.includes("New"));
+});
+
+test("a deleted account's devices are signed out, not met with an error", async () => {
+  const a = new Account(fakeCtx().ctx, {});
+  const { token } = await a.createSession({ id: "u4", email: "g@h.co" }, { name: "TV", kind: "tv" });
+  await a.wipe();
+  assert.equal(await a.authenticate(token.split(".")[2]), null);
+  assert.equal((await a.me()).devices.length, 0);
+});
+
+test("a collected or expired pairing can still be asked about", async () => {
+  const a = new Account(fakeCtx().ctx, {});
+  await a.pairStart({ tvKey: "k", device: { name: "TV", kind: "tv" }, secretHash: "s" });
+  await a.pairApprove({ ok: 1 });
+  assert.equal((await a.pairTake("s")).state, "approved");
+  assert.equal((await a.pairTake("s")).state, "expired");
+  assert.equal(await a.pairInfo(), null);
+  await a.alarm();
+  await a.alarm();
+  assert.equal(await a.pairInfo(), null);
 });
