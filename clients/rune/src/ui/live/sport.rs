@@ -271,7 +271,7 @@ fn week_panel(s: &State, e: Ev, w: f32, flush: (bool, bool)) -> El {
         format!("{}, {} {}", about(s, e), match day - g.today() { 0 => "today".to_string(), 1 => "tomorrow".into(), _ => weekday(day).to_string() }, at_time(e))
     };
     let head = row().w_full().h(36.0).gap(12.0).items_center().child(label(e.title.clone(), 17.0, 700.0, c(INK)).truncate().shrink())
-        .children(if e.live { Some(tag("Live", 0xC9323A, Color::WHITE)) } else if e.done { Some(tag("Final", 0xEFECE6, Color::BLACK)) } else { None }).child(label(note, 13.0, 400.0, c(DIM)).truncate().shrink()).child(el().grow(1.0))
+        .children(if e.live { Some(tag("Live", 0xC9323A, Color::WHITE)) } else if e.done { Some(tag("Ended", 0xEFECE6, Color::BLACK)) } else { None }).child(label(note, 13.0, 400.0, c(DIM)).truncate().shrink()).child(el().grow(1.0))
         .child(el().key("week-panel-close").size(36.0, 36.0).radius(18.0).center().hover_fill(white(0.14)).press_fill(white(0.24)).cursor(Cursor::Pointer).help("Close").child(icon(&icons::CLOSE, 16.0).color(white(0.8)))
             .stop().on_press(|s: &mut State| s.live.chosen = None));
     let inside = w - 32.0;
@@ -305,7 +305,7 @@ fn score_card(s: &State, e: Ev, w: f32) -> El {
             match e.score().filter(|_| e.live || e.done) {
                 Some(x) => {
                     let size = match x.chars().count() { 0..=7 => 32.0, 8..=10 => 24.0, _ => 18.0 };
-                    mid = mid.child(label(x, size, 800.0, Color::WHITE)).children(e.detail_long.clone().or(e.detail.clone()).filter(|d| d != "Final").map(|d| label(d, 12.5, 600.0, white(0.9)).wrap().max_lines(2).align(Align::Center).max_w(inside - 150.0)));
+                    mid = mid.child(label(x, size, 800.0, Color::WHITE)).children(e.detail_long.clone().or(e.detail.clone()).map(|d| label(d, 12.5, 600.0, white(0.9)).wrap().max_lines(2).align(Align::Center).max_w(inside - 150.0)));
                 }
                 None => mid = mid.child(label(when(e, e.live).0, 20.0, 700.0, Color::WHITE)),
             }
@@ -484,7 +484,7 @@ fn way_plate(s: &State, e: Ev, w: &Way, pw: f32, ph: f32) -> El {
 fn game_cell(s: &State, e: Ev, w: f32, open: bool) -> El {
     let have = e.best().is_some() && !e.done;
     let (a, b) = clock_parts(e.start);
-    let words = if e.done { "Final".to_string() } else if e.live { e.score().unwrap_or_else(|| "Live".into()) } else { format!("{a}{b}") };
+    let words = if e.done { "Ended".to_string() } else if e.live { e.score().unwrap_or_else(|| "Live".into()) } else { format!("{a}{b}") };
     let ink = if e.live { c(RED_TEXT) } else if have { c(INK) } else { c(DIM) };
     let size = 26.0f32.min((w - 14.0) / 2.0);
     let mut badges = row().gap(7.0).justify_center();
