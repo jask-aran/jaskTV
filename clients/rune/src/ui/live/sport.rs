@@ -300,7 +300,7 @@ fn week_panel(s: &State, e: Ev, w: f32, flush: (bool, bool)) -> El {
         let left_w = if inside < 900.0 { 236.0 } else { left_w };
         let room = inside - left_w - 20.0;
         let mut card = score_card(s, e, left_w, false);
-        if table { card = card.key("week-panel-score").cursor(Cursor::Pointer).stop().on_press(flip_detail); }
+        if table && !on_tv() { card = card.key("week-panel-score").cursor(Cursor::Pointer).stop().on_press(flip_detail); }
         let lines = e.sides.iter().any(|x| !x.lines.is_empty());
         let mut side = col().w(room).gap(10.0);
         // One that's over has how it went; one to come, how each side is going; then where to watch.
@@ -606,10 +606,21 @@ fn game_cell(s: &State, e: Ev, w: f32, open: bool) -> El {
         .child(badges)
         .child(row().h(15.0).gap(5.0).justify_center().items_center().children((have && !e.live).then(|| dot(GREEN, 6.0))).child(label(words, 12.0, if have || e.live { 600.0 } else { 500.0 }, ink).truncate().max_w(w - 10.0)));
     cell = if open { cell.corners([9.0, 9.0, 0.0, 0.0]).fill(c(OPEN_FILL)).hover_fill(c(0x303030)).press_fill(c(0x3A3A3A)) } else if e.live { cell.fill(c(RED_FILL)).hover_fill(c(0x381B1D)).press_fill(c(0x452124)).border(2.0, c(RED)) } else if have { cell.fill(c(0x202020)).hover_fill(c(0x2C2C2C)).press_fill(c(0x363636)) } else { cell.hover_fill(white(0.08)).press_fill(white(0.15)) };
-    cell.stop().on_press(move |s: &mut State, tx: &mut Tx| {
+    into_panel(cell, e, open).stop().on_press(move |s: &mut State, tx: &mut Tx| {
         s.live.day = Some(day);
         let p = s.live_width();
         open_in_week(s, &id, p, tx);
+    })
+}
+
+/// Down from the week's open game goes to the best way to watch it, else to its reminder, wherever they are in its card.
+fn into_panel(cell: El, e: Ev, open: bool) -> El {
+    if !open || !on_tv() { return cell; }
+    let to = match landing(e) { "way-1" => "way-0", "live-back" => "week-panel-close", x => x };
+    cell.on_key(move |_: &mut State, ev: &rune::KeyEvent, tx: &mut Tx| {
+        if !matches!(ev.key, rune::Key::Down) { return false; }
+        tx.focus_when_shown(to, true);
+        true
     })
 }
 
@@ -633,7 +644,7 @@ fn span_bar(s: &State, e: Ev, info: &SportInfo, w: f32, open: bool) -> El {
     if !info.meeting && !e.all_day && w > 520.0 { let (a, b) = clock_parts(e.first_day.unwrap_or(e.start)); r = r.child(label(format!("{a}{b} each day"), 13.0, 400.0, c(DIM))); }
     let (id, sport) = (e.id.clone(), e.sport.clone());
     let meeting = info.meeting;
-    r.stop().on_press(move |s: &mut State, tx: &mut Tx| {
+    into_panel(r, e, open).stop().on_press(move |s: &mut State, tx: &mut Tx| {
         if meeting { s.live.only = Some(sport.clone()); s.live.chosen = Some(id.clone()); tx.instant(); return; }
         s.live.day = None;
         let p = s.live_width();
@@ -709,8 +720,10 @@ fn now_strip(s: &State, p: Page) -> Option<El> {
     if live.is_empty() { return None; }
     let keys = live.iter().map(|id| format!("now-{id}")).collect();
     const W: f32 = 352.0;
+    // Room for the remote's ring, which the row would cut off.
+    let ring = if p.tv() { 5.0 } else { 0.0 };
     Some(col().key("now-strip").w(p.width).pb(12.0).gap(8.0).child(label("On now", 14.0, 700.0, c(INK)))
-        .child(super::whatson::cards_row(s, "sport-now", 0.0, keys, W, 0.0, move |s, n| s.live.event(&live[n]).map_or(el().w(W), |e| now_tile(s, e, W))).w(p.width)))
+        .child(super::whatson::cards_row(s, "sport-now", ring, keys, W, ring, move |s, n| s.live.event(&live[n]).map_or(el().w(W), |e| now_tile(s, e, W))).ml(-ring).w(p.width + 2.0 * ring)))
 }
 
 /// One game on now, small: a press opens it in the week, its button plays it.

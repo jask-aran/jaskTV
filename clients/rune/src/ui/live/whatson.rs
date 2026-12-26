@@ -120,7 +120,7 @@ fn wide_page(s: &State, p: Page) -> El {
     let g = &s.live;
     let end = row().gap(10.0).child(pick("tv-regions".into(), &g.tv.regions.iter().map(|r| country(r)).collect::<Vec<_>>().join(", "), false).stop().on_press(|s: &mut State, tx: &mut Tx| sport::open_choose(s, tx)))
         .child(pick("tv-all".into(), "All channels", false).stop().on_press(|s: &mut State, tx: &mut Tx| s.live_view(View::Channels, tx)));
-    let top = if p.wide() { row().w(p.width).gap(24.0).items_center().child(switch(s, p)).child(chips(p, "tv-kinds", kinds(s)).grow(1.0)).child(end) }
+    let top = if p.wide() { ends(row().w(p.width).gap(24.0).items_center().child(switch(s, p)).child(chips(p, "tv-kinds", kinds(s)).grow(1.0)).child(end), "live-tab-0".into(), "tv-all".into()) }
         else { col().gap(14.0).child(row().w(p.width).items_center().child(switch(s, p)).child(el().grow(1.0)).child(end)).child(chips(p, "tv-kinds", kinds(s))) };
     let mut page = scroll_page(p, 16.0).child(top);
     // Four and three quarter hours, from the half hour before last.

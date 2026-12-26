@@ -65,6 +65,11 @@ pub(super) fn ends(e: El, first: String, last: String) -> El {
     e.directional_focus().on_key(move |_: &mut State, ev: &rune::KeyEvent, tx: &mut Tx| {
         if ev.mods.ctrl || ev.mods.cmd || ev.mods.alt || ev.mods.shift || ev.mods.logo { return false; }
         let Some(f) = tx.focused() else { return false; };
+        // Up from the tabs' line is to this page's own place in the bar, not to whatever is above.
+        if matches!(ev.key, rune::Key::Up) && first == "live-tab-0" {
+            tx.focus_when_shown(format!("nav-{}", Dest::ALL.iter().position(|d| d.is_live_page()).unwrap_or(0)), true);
+            return true;
+        }
         (matches!(ev.key, rune::Key::Left) && f == first) || (matches!(ev.key, rune::Key::Right) && f == last)
     })
 }
