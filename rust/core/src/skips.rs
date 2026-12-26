@@ -49,14 +49,28 @@ pub fn playback_wanted() -> bool {
     now.saturating_sub(last) < 120_000
 }
 
+/// How long the account's devices have been quiet before anything is read in the background again.
+const QUIET: std::time::Duration = std::time::Duration::from_secs(300);
+static DEVICE_AT: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+/// Another device of the account has its app in front, or plays (its presence, lanpeer.rs): the playlist's one stream
+/// is kept free for it. Said again every few seconds while that lasts.
+pub fn note_device() {
+    *DEVICE_AT.lock().unwrap() = Some(std::time::Instant::now());
+    crate::api::gate::GATE.played();
+}
+
+/// Whether reading in the background waits: something plays here, or a device is in use or was minutes ago.
+pub fn idle_rests() -> bool {
+    playback_wanted() || DEVICE_AT.lock().unwrap().is_some_and(|at| at.elapsed() < QUIET)
+}
+
 /// Bumped when detection improves, so every file is looked at again.
 pub const VERSION: u32 = 4;
 /// Bumped only when the fingerprints themselves change (cached ones are thrown away: hours of decoding).
 const PRINTS_VERSION: u32 = 1;
 
 const RATE: u32 = 8000;
-/// The embedding classifier's sample rate (its training frontend is defined at 32 kHz).
-const PCM_RATE: u32 = 32000;
 const FRAME: usize = 2048;
 const HOP: usize = 1024;
 /// Seconds per fingerprint.
@@ -218,141 +232,141 @@ pub fn from_chapters(p: &Probe) -> (Option<[f64; 2]>, Option<[f64; 2]>) {
 
 /// Fingerprints of `len` seconds from `from`; 0 marks a silent frame (it never agrees with anything).
 pub fn fingerprint(path: &Path, from: f64, len: f64) -> Option<Vec<u32>> {
-    fingerprint_ua(path, from, len, "", &Stop::default())
+    decode_pcm(path, from, len, RATE).map(|pcm| prints(&pcm))
 }
 
-/// As `fingerprint`, with a User-Agent for provider URLs that require one, and `stop` to end it from elsewhere.
-pub fn fingerprint_ua(path: &Path, from: f64, len: f64, ua: &str, stop: &Stop) -> Option<Vec<u32>> {
-    decode_pcm(path, from, len, ua, RATE, stop).map(|pcm| prints(&pcm))
+/// How long one background read may hold a playlist's connection. ffmpeg fetches the whole film for its sound, so ten
+/// minutes of it can take many minutes; the rest is read another time, from where this one ended.
+const HOLD: std::time::Duration = std::time::Duration::from_secs(90);
+
+/// Sound of one part of a provider's file, read in turns and kept on disk between them: at 8 kHz for fingerprints and
+/// 32 kHz for the classifier, from one ffmpeg, so what is fetched is fetched once. (Neither is made from the other:
+/// taking every fourth sample would alias into the fingerprint bands.)
+pub struct Part {
+    from: f64,
+    len: f64,
+    p8: PathBuf,
+    p32: PathBuf,
 }
 
-/// 32 kHz mono PCM of `len` seconds from `from` (the embedding classifier's input), fetched the
-/// same way as fingerprints — for the idle pass, so model ranges exist before an episode is played.
-/// Normalised to [-1, 1], as `efficientat_mel` (and client taps, which divide by 32768 in
-/// `ingest_pcm`) expect; `decode_pcm`'s raw i16 scale is kept only for `prints`, whose silence
-/// gate is calibrated in those units. (The public `prints_of` scale is unchanged for older clients.)
-pub fn pcm_ua(path: &Path, from: f64, len: f64, ua: &str, stop: &Stop) -> Option<Vec<f32>> {
-    decode_pcm(path, from, len, ua, PCM_RATE, stop).map(|mut pcm| {
-        for s in &mut pcm {
-            *s /= 32768.0;
+/// How a turn of reading ended.
+#[derive(Debug, PartialEq)]
+pub enum Turn {
+    Whole,
+    /// Some of it: the rest another time.
+    More,
+    Nothing,
+}
+
+impl Part {
+    /// Bytes of a second at 8 and at 32 kHz, 16 bits each.
+    const SECOND: [u64; 2] = [16_000, 64_000];
+
+    pub fn new(dir: &Path, id: &str, from: f64, len: f64) -> Part {
+        let _ = std::fs::create_dir_all(dir);
+        // Parts of what nobody watches any more.
+        for f in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let old = f.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|e| e.as_secs() > 3 * 86_400));
+            if old {
+                let _ = std::fs::remove_file(f.path());
+            }
         }
-        pcm
-    })
+        let name = |rate: &str| dir.join(format!("{id}-{}-{}.{rate}", from.round(), len.round()));
+        Part { from, len, p8: name("8k"), p32: name("32k") }
+    }
+
+    /// Seconds read so far. Both files are cut to the same length first: a program that is ended leaves them uneven.
+    pub fn done(&self) -> f64 {
+        let size = |p: &Path| std::fs::metadata(p).map_or(0, |m| m.len());
+        // Whole samples of the slower rate.
+        let samples = (size(&self.p8) / 2).min(size(&self.p32) / 8);
+        for (p, bytes) in [(&self.p8, samples * 2), (&self.p32, samples * 8)] {
+            if let Ok(f) = std::fs::OpenOptions::new().write(true).open(p) {
+                let _ = f.set_len(bytes);
+            }
+        }
+        samples as f64 * 2.0 / Self::SECOND[0] as f64
+    }
+
+    pub fn whole(&self) -> bool {
+        self.done() >= self.len - 1.0
+    }
+
+    /// Reads on for as long as one turn may take.
+    pub fn read(&self, path: &Path, ua: &str, stop: &Stop) -> Turn {
+        self.read_for(path, ua, stop, HOLD)
+    }
+
+    fn read_for(&self, path: &Path, ua: &str, stop: &Stop, hold: std::time::Duration) -> Turn {
+        let done = self.done();
+        if done >= self.len - 1.0 {
+            return Turn::Whole;
+        }
+        let Some((ffmpeg, _)) = tools() else { return Turn::Nothing };
+        let more = [self.p8.with_extension("8k.more"), self.p32.with_extension("32k.more")];
+        let mut c = Command::new(ffmpeg);
+        c.args(["-v", "error", "-nostdin", "-y", "-ss", &format!("{:.4}", self.from + done), "-t", &format!("{:.4}", self.len - done)]);
+        if !ua.is_empty() {
+            c.args(["-user_agent", ua]);
+        }
+        c.arg("-i")
+            .arg(path)
+            .args(["-filter_complex", "[0:a:0]asplit=2[eb8][eb32]", "-map", "[eb8]", "-ac", "1", "-ar", "8000"])
+            // Written as it comes: what waits in a program that is ended is lost.
+            .args(["-flush_packets", "1", "-f", "s16le"])
+            .arg(&more[0])
+            .args(["-map", "[eb32]", "-ac", "1", "-ar", "32000", "-flush_packets", "1", "-f", "s16le"])
+            .arg(&more[1])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .stdin(Stdio::null());
+        hide_window(&mut c);
+        let ended = stop.spawn(&mut c).is_some() && stop.wait(hold);
+        stop.end_program();
+        for (more, kept) in more.iter().zip([&self.p8, &self.p32]) {
+            let out = std::fs::OpenOptions::new().create(true).append(true).open(kept);
+            if let (Ok(mut from), Ok(mut to)) = (std::fs::File::open(more), out) {
+                let _ = std::io::copy(&mut from, &mut to);
+            }
+            let _ = std::fs::remove_file(more);
+        }
+        let now = self.done();
+        // It ended by itself: that was all the file had.
+        if now >= self.len - 1.0 || (ended && now > 0.0) {
+            Turn::Whole
+        } else if now > done {
+            Turn::More
+        } else {
+            Turn::Nothing
+        }
+    }
+
+    /// (Fingerprints, 32 kHz samples in [-1, 1]), once whole; the files go.
+    pub fn take(self) -> Option<(Vec<u32>, Vec<f32>)> {
+        self.done();
+        let read = |p: &Path, scale: f32| -> Vec<f32> {
+            let bytes = std::fs::read(p).unwrap_or_default();
+            let _ = std::fs::remove_file(p);
+            bytes.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / scale).collect()
+        };
+        // Fingerprints' silence gate is calibrated in raw 16-bit units; the classifier wants [-1, 1].
+        let (pcm8, pcm32) = (read(&self.p8, 1.0), read(&self.p32, 32768.0));
+        (pcm8.len() >= FRAME * 4).then(|| (prints(&pcm8), pcm32))
+    }
 }
 
-/// One decode of `len` seconds from `from` yielding both rates: (8 kHz fingerprints, normalised
-/// 32 kHz PCM). A single ffmpeg process splits the decoded audio and resamples each branch with
-/// the same output-rate conversion a separate decode would use, so the provider range is fetched
-/// once instead of twice and neither result is a re-derived approximation of the other (naive
-/// every-4th-sample decimation would alias into the fingerprint bands). Falls back callerside to
-/// the separate decodes if this fails; `stop` ends it (None) the moment something plays.
-pub fn segment_ua(path: &Path, from: f64, len: f64, ua: &str, stop: &Stop) -> Option<(Vec<u32>, Vec<f32>)> {
-    let (ffmpeg, _) = tools()?;
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let n = SEQ.fetch_add(1, Ordering::SeqCst);
-    let dir = std::env::temp_dir();
-    let p8 = dir.join(format!("jasktv-seg8-{}-{}.raw", std::process::id(), n));
-    let p32 = dir.join(format!("jasktv-seg32-{}-{}.raw", std::process::id(), n));
-    let cleanup = |a: &Path, b: &Path| {
-        let _ = std::fs::remove_file(a);
-        let _ = std::fs::remove_file(b);
-    };
-    cleanup(&p8, &p32);
-    let mut c = Command::new(ffmpeg);
-    c.args([
-        "-v",
-        "error",
-        "-nostdin",
-        "-ss",
-        &format!("{from:.3}"),
-        "-t",
-        &format!("{len:.3}"),
-    ]);
-    if !ua.is_empty() {
-        c.args(["-user_agent", ua]);
-    }
-    c.arg("-i")
-        .arg(path)
-        .args([
-            "-filter_complex",
-            "[0:a:0]asplit=2[eb8][eb32]",
-            "-map",
-            "[eb8]",
-            "-ac",
-            "1",
-            "-ar",
-            "8000",
-            "-f",
-            "s16le",
-        ])
-        .arg(&p8)
-        .args(["-map", "[eb32]", "-ac", "1", "-ar", "32000", "-f", "s16le"])
-        .arg(&p32)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .stdin(Stdio::null());
-    hide_window(&mut c);
-    if stop.spawn(&mut c).is_none() || !stop.wait(SEGMENT_LIMIT) {
-        cleanup(&p8, &p32);
-        return None;
-    }
-    let b8 = std::fs::read(&p8).ok();
-    let b32 = std::fs::read(&p32).ok();
-    cleanup(&p8, &p32);
-    let (b8, b32) = (b8?, b32?);
-    let pcm8: Vec<f32> = b8
-        .chunks_exact(2)
-        .map(|b| i16::from_le_bytes([b[0], b[1]]) as f32)
-        .collect();
-    if pcm8.len() < FRAME * 4 {
-        return None;
-    }
-    let prints = prints(&pcm8);
-    let pcm32: Vec<f32> = b32
-        .chunks_exact(2)
-        .map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0)
-        .collect();
-    Some((prints, pcm32))
-}
-
-/// The longest a provider may take over one segment, before it is given up.
+/// The longest reading one part of a file of your own may take.
 const SEGMENT_LIMIT: std::time::Duration = std::time::Duration::from_secs(1800);
 
-/// Decodes `len` seconds from `from` at `rate`. None once `stop` ends it, so an idle fetch never competes with a
-/// stream someone just started.
-fn decode_pcm(path: &Path, from: f64, len: f64, ua: &str, rate: u32, stop: &Stop) -> Option<Vec<f32>> {
+/// Decodes `len` seconds from `from` at `rate`.
+fn decode_pcm(path: &Path, from: f64, len: f64, rate: u32) -> Option<Vec<f32>> {
     let (ffmpeg, _) = tools()?;
     let mut c = Command::new(ffmpeg);
-    c.args([
-        "-v",
-        "error",
-        "-nostdin",
-        "-ss",
-        &format!("{from:.3}"),
-        "-t",
-        &format!("{len:.3}"),
-    ]);
-    if !ua.is_empty() {
-        c.args(["-user_agent", ua]);
-    }
-    c.arg("-i")
+    c.args(["-v", "error", "-nostdin", "-ss", &format!("{from:.3}"), "-t", &format!("{len:.3}"), "-i"])
         .arg(path)
-        .args([
-            "-map",
-            "0:a:0",
-            "-vn",
-            "-sn",
-            "-dn",
-            "-ac",
-            "1",
-            "-ar",
-            &rate.to_string(),
-            "-f",
-            "s16le",
-            "-",
-        ]);
+        .args(["-map", "0:a:0", "-vn", "-sn", "-dn", "-ac", "1", "-ar", &rate.to_string(), "-f", "s16le", "-"]);
     hide_window(&mut c);
-    let bytes = stop.printed(&mut c, SEGMENT_LIMIT)?;
+    let bytes = Stop::default().printed(&mut c, SEGMENT_LIMIT)?;
     let pcm: Vec<f32> = bytes
         .chunks_exact(2)
         .map(|b| i16::from_le_bytes([b[0], b[1]]) as f32)
@@ -1211,4 +1225,102 @@ fn fmt(r: Option<[f64; 2]>) -> String {
     let t = |x: f64| format!("{}:{:04.1}", (x / 60.0) as u32, x % 60.0);
     r.map(|[a, b]| format!("{}–{}", t(a), t(b)))
         .unwrap_or("—".into())
+}
+
+#[cfg(test)]
+mod part_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::time::Duration;
+
+    /// 60 s of a rising tone, 8 kHz mono.
+    fn tone() -> Vec<u8> {
+        let n = 60 * 8000u32;
+        let mut w = Vec::new();
+        w.extend(b"RIFF");
+        w.extend((36 + n * 2).to_le_bytes());
+        w.extend(b"WAVEfmt ");
+        w.extend(16u32.to_le_bytes());
+        w.extend([1u8, 0, 1, 0]);
+        w.extend(8000u32.to_le_bytes());
+        w.extend(16000u32.to_le_bytes());
+        w.extend([2u8, 0, 16, 0]);
+        w.extend(b"data");
+        w.extend((n * 2).to_le_bytes());
+        for i in 0..n {
+            let t = i as f64 / 8000.0;
+            let v = (t * (300.0 + 15.0 * t) * std::f64::consts::TAU).sin() + 0.5 * (t * 1100.0 * std::f64::consts::TAU).sin() * (t * 0.7).sin();
+            w.extend(((v * 9000.0) as i16).to_le_bytes());
+        }
+        w
+    }
+
+    /// A provider that sends about 20 s of the tone each second.
+    fn slow(file: Vec<u8>) -> String {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = format!("http://{}/a.wav", l.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for c in l.incoming().flatten() {
+                let file = file.clone();
+                std::thread::spawn(move || {
+                    let mut c = c;
+                    let mut head = Vec::new();
+                    let mut b = [0u8; 1];
+                    while !head.ends_with(b"\r\n\r\n") && c.read(&mut b).unwrap_or(0) == 1 {
+                        head.push(b[0]);
+                    }
+                    let head = String::from_utf8_lossy(&head).to_lowercase();
+                    let from: usize = head.split("range: bytes=").nth(1).and_then(|r| r.split('-').next()?.parse().ok()).unwrap_or(0);
+                    let n = file.len();
+                    let _ = write!(c, "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nContent-Range: bytes {from}-{}/{n}\r\nConnection: close\r\n\r\n", n - from, n - 1);
+                    for part in file[from..].chunks(16_000) {
+                        if c.write_all(part).is_err() {
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                });
+            }
+        });
+        at
+    }
+
+    #[test]
+    fn a_long_read_is_made_in_turns_that_join_up() {
+        if tools().is_none() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("jasktv-part-{}", std::process::id()));
+        let at = slow(tone());
+        let url = Path::new(&at);
+        let one = Part::new(&dir, "one", 0.0, 60.0);
+        assert_eq!(one.read_for(url, "", &Stop::default(), Duration::from_secs(60)), Turn::Whole);
+        let (whole, sound) = one.take().unwrap();
+        assert!((sound.len() as i64 - 60 * 32000).abs() < 3200, "{}", sound.len());
+
+        let (mut turns, mut last) = (0, 0.0);
+        loop {
+            turns += 1;
+            assert!(turns < 20, "it gets on");
+            // As a new core would find it.
+            let part = Part::new(&dir, "many", 0.0, 60.0);
+            let started = std::time::Instant::now();
+            let turn = part.read_for(url, "", &Stop::default(), Duration::from_millis(1500));
+            assert!(started.elapsed() < Duration::from_secs(4), "a turn ends in time");
+            assert!(part.done() >= last);
+            last = part.done();
+            if turn == Turn::Whole {
+                let (prints, joined) = part.take().unwrap();
+                assert!((joined.len() as i64 - sound.len() as i64).abs() < 3200, "{} {}", joined.len(), sound.len());
+                let same = prints.iter().zip(&whole).filter(|(a, b)| (**a ^ **b).count_ones() < 6).count();
+                assert!(same * 10 >= whole.len() * 9, "{same} of {}", whole.len());
+                break;
+            }
+        }
+        assert!(turns > 1, "it took several");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "nothing left behind");
+        let missing = Part::new(&dir, "missing", 0.0, 60.0);
+        assert_eq!(missing.read_for(Path::new("http://127.0.0.1:9/a.wav"), "", &Stop::default(), Duration::from_secs(20)), Turn::Nothing);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

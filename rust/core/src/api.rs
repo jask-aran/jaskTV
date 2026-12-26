@@ -1736,7 +1736,7 @@ impl Api {
     /// One episode at a time, only when the provider reports no stream open (its one connection is
     /// never contended), and prints are cached so each episode costs this once.
     fn idle_skips(self: &Arc<Self>, core: &Arc<Core>) {
-        if crate::skips::playback_wanted() {
+        if crate::skips::idle_rests() {
             return;
         }
         // Looking costs too: it reads the saved prints of every episode of six shows and asks the provider whether
@@ -2080,7 +2080,7 @@ impl Api {
             return Some(false);
         };
         let Some(probe) = self.probe(core, ix, key, Ask::Idle, None) else {
-            return if crate::skips::playback_wanted() { None } else { Some(false) };
+            return if crate::skips::idle_rests() { None } else { Some(false) };
         };
         let duration = probe["duration"].as_f64().unwrap_or(0.0);
         if duration <= 0.0 {
@@ -2135,11 +2135,10 @@ impl Api {
         Some(worked)
     }
 
-    /// One head/tail segment of the idle pass. When both prints and model PCM are missing they
-    /// come from a single decode (`segment_ua`, falling back to the separate decodes); when only
-    /// one is missing, only that rate is fetched — no needless redownloads of a range whose
-    /// prints (or classification) already landed. Prints are merged into stored coverage, never
-    /// blindly overwritten. None: the login is in use, or something plays.
+    /// One turn of reading a head or tail segment of the idle pass: a login is held for a minute and a half at most
+    /// (skips::Part), so a long segment takes several, minutes apart. Once it is all here, its prints are merged into
+    /// stored coverage, never blindly overwritten, and its sound goes to the classifier. None: the login is in use,
+    /// something plays, or there is more to read another time.
     fn idle_segment(
         self: &Arc<Self>,
         core: &Core,
@@ -2155,92 +2154,38 @@ impl Api {
         need_model: bool,
         existing: Option<&crate::skips::Prints>,
     ) -> Option<bool> {
-        // Held for the whole segment. Playing kills what it runs; what is unfinished is fetched on a later pass.
-        let lease = background(core, source, Kind::Idle, Duration::ZERO)?;
-        let need_model = need_model && self.pcm_queue.lock().unwrap().len() < 4;
-        let path = std::path::Path::new(input);
-        let cache = self.dir.join("fingerprints-provider");
         let pid = print_id(key);
-        let tail_from_existing =
-            existing.map_or(duration - expected_tail_len(duration), |p| p.tail_from);
-        let save = |prints: Vec<u32>| {
-            let inc = if head {
-                crate::skips::Prints {
-                    duration,
-                    head: prints,
-                    tail_from: tail_from_existing,
-                    tail: Vec::new(),
-                }
-            } else {
-                crate::skips::Prints {
-                    duration,
-                    head: Vec::new(),
-                    tail_from: from,
-                    tail: prints,
-                }
-            };
-            crate::skips::merge_and_save_prints(&cache, &pid, &inc);
-        };
-        let mut worked = false;
-        if need_prints && need_model {
-            match crate::skips::segment_ua(path, from, len, ua, &lease.stop) {
-                Some((prints, samples)) => {
-                    worked = true;
-                    save(prints);
-                    eprintln!("api: idle fingerprints {key}");
-                    if lease.ok() {
-                        self.enqueue_pcm(PcmJob {
-                            link: core.link.clone(),
-                            key: key.to_string(),
-                            duration,
-                            head,
-                            from,
-                            samples,
-                            idle: true,
-                        });
-                    }
-                }
-                None if lease.ok() && core.provider.idle_ok(source) => {
-                    if let Some(prints) = crate::skips::fingerprint_ua(path, from, len, ua, &lease.stop) {
-                        worked = true;
-                        save(prints);
-                    }
-                    if lease.ok() && core.provider.idle_ok(source) {
-                        if let Some(samples) = crate::skips::pcm_ua(path, from, len, ua, &lease.stop) {
-                            self.enqueue_pcm(PcmJob {
-                                link: core.link.clone(),
-                                key: key.to_string(),
-                                duration,
-                                head,
-                                from,
-                                samples,
-                                idle: true,
-                            });
-                        }
-                    }
-                }
-                None => {}
-            }
-        } else if need_prints {
-            if let Some(prints) = crate::skips::fingerprint_ua(path, from, len, ua, &lease.stop) {
-                worked = true;
-                save(prints);
-                eprintln!("api: idle fingerprints {key}");
-            }
-        } else if need_model {
-            if let Some(samples) = crate::skips::pcm_ua(path, from, len, ua, &lease.stop) {
-                self.enqueue_pcm(PcmJob {
-                    link: core.link.clone(),
-                    key: key.to_string(),
-                    duration,
-                    head,
-                    from,
-                    samples,
-                    idle: true,
-                });
+        let part = crate::skips::Part::new(&self.dir.join("reading"), &pid, from, len);
+        if !part.whole() {
+            // Playing kills what it runs, here or on another device.
+            let lease = background(core, source, Kind::Idle, Duration::ZERO)?;
+            let started = Instant::now();
+            let turn = part.read(std::path::Path::new(input), ua, &lease.stop);
+            eprintln!("api: background read of {key}: {} s, {} of {} s of sound{}", started.elapsed().as_secs(), part.done().round(), len.round(),
+                if lease.ok() { "" } else { "; left for a device in use" });
+            match turn {
+                crate::skips::Turn::Whole => {}
+                // It doesn't open or has no sound: on to the next one.
+                crate::skips::Turn::Nothing if lease.ok() => return Some(false),
+                _ => return None,
             }
         }
-        lease.ok().then_some(worked)
+        let Some((prints, samples)) = part.take() else { return Some(false) };
+        if need_prints {
+            let (head_prints, tail_from, tail) = if head {
+                let tail_from = existing.map_or(duration - expected_tail_len(duration), |p| p.tail_from);
+                (prints, tail_from, Vec::new())
+            } else {
+                (Vec::new(), from, prints)
+            };
+            let inc = crate::skips::Prints { duration, head: head_prints, tail_from, tail };
+            crate::skips::merge_and_save_prints(&self.dir.join("fingerprints-provider"), &pid, &inc);
+            eprintln!("api: idle fingerprints {key}");
+        }
+        if need_model {
+            self.enqueue_pcm(PcmJob { link: core.link.clone(), key: key.to_string(), duration, head, from, samples, idle: true });
+        }
+        Some(need_prints)
     }
 
     fn raw_ranges(&self, link: &crate::link::Link, key: &str) -> Option<Value> {

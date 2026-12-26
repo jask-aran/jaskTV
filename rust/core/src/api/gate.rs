@@ -22,8 +22,9 @@ use std::time::{Duration, Instant};
 const STREAMS: usize = 6;
 /// How long "the account has no stream open" is believed. Asking takes a request, and a page asks for a dozen files.
 const FREE_FOR: Duration = Duration::from_secs(10);
-/// How long the account may still count our own last connection after it closed.
-const LAG: Duration = Duration::from_secs(5);
+/// How long the account may still count our own last connection after it closed. Seen on 2026-12-26: counted 61 s
+/// after a channel closed, and no more at 71 s.
+const LAG: Duration = Duration::from_secs(75);
 /// How long a player sent to the provider may take to show in the account's count of open streams.
 const HANDED: Duration = Duration::from_secs(5);
 /// How long a player waits for a short request of ours to the same login to end: it can't be cut off.
@@ -31,7 +32,7 @@ const CLOSING: Duration = Duration::from_secs(1);
 /// How long a player last heard from may still be on its login (as `skips::playback_wanted`).
 const HEARD: Duration = Duration::from_secs(120);
 
-pub(crate) static GATE: LazyLock<Gate> = LazyLock::new(|| Gate::new(crate::skips::playback_wanted));
+pub(crate) static GATE: LazyLock<Gate> = LazyLock::new(|| Gate::new(crate::skips::playback_wanted, crate::skips::idle_rests));
 
 /// Background work, least important first.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -69,6 +70,13 @@ impl Stop {
     /// Kills the program and waits until it is gone, its connection with it. It can't start another.
     pub fn end(&self) {
         self.stopped.store(true, Ordering::SeqCst);
+        if let Some(mut c) = self.child.lock().unwrap().take() {
+            c.end();
+        }
+    }
+
+    /// Ends the program that is running, if one still is, but not the work: it may start another.
+    pub fn end_program(&self) {
         if let Some(mut c) = self.child.lock().unwrap().take() {
             c.end();
         }
@@ -233,11 +241,13 @@ pub(crate) struct Gate {
     idle: AtomicUsize,
     /// Whether something was played here a moment ago (`skips::playback_wanted`).
     wanted: fn() -> bool,
+    /// Whether idle work waits, for a player here or a device in use elsewhere (`skips::idle_rests`).
+    rests: fn() -> bool,
 }
 
 impl Gate {
-    pub fn new(wanted: fn() -> bool) -> Gate {
-        Gate { state: Mutex::default(), changed: Condvar::new(), ids: AtomicU64::new(1), idle: AtomicUsize::new(0), wanted }
+    pub fn new(wanted: fn() -> bool, rests: fn() -> bool) -> Gate {
+        Gate { state: Mutex::default(), changed: Condvar::new(), ids: AtomicU64::new(1), idle: AtomicUsize::new(0), wanted, rests }
     }
 
     /// Something plays, on whichever login: idle work stops everywhere. Called for as long as it plays.
@@ -367,15 +377,10 @@ impl Gate {
         };
         drop(state);
         if !free {
-            // Held first, asked second: nothing else here can open one in between. The account may still be counting
-            // the connection we closed last.
-            let mut tries = if lagging { 3 } else { 1 };
-            while !idle() {
-                tries -= 1;
-                if tries == 0 || !lease.ok() {
-                    return None;
-                }
-                std::thread::sleep(Duration::from_secs(1));
+            // Held first, asked second: nothing else here can open one in between. The account goes on counting the
+            // connection we closed last: a page's next file doesn't wait for that, fingerprinting has the time to.
+            if !idle() && !(lagging && kind == Kind::Look) {
+                return None;
             }
         }
         if !lease.ok() {
@@ -393,10 +398,9 @@ impl Gate {
         Some(lease)
     }
 
-    /// Idle work rests while anything plays, on any login: it costs the machine too.
+    /// Idle work rests while anything plays, on any login, or a device is in use: it costs the machine too.
     fn taken(&self, state: &State, login: &str, kind: Kind) -> bool {
-        let wanted = (self.wanted)();
-        state.playing(login, wanted) || (kind == Kind::Idle && wanted)
+        state.playing(login, (self.wanted)()) || (kind == Kind::Idle && (self.rests)())
     }
 }
 
@@ -670,10 +674,10 @@ mod tests {
     const NOW: Duration = Duration::ZERO;
 
     fn quiet() -> &'static Gate {
-        Box::leak(Box::new(Gate::new(|| false)))
+        Box::leak(Box::new(Gate::new(|| false, || false)))
     }
     fn playing() -> &'static Gate {
-        Box::leak(Box::new(Gate::new(|| true)))
+        Box::leak(Box::new(Gate::new(|| true, || true)))
     }
     fn sleeper() -> Command {
         let mut c = Command::new("sleep");
@@ -756,9 +760,18 @@ mod tests {
         let g = quiet();
         drop(g.background("a", Kind::Look, NOW, || true));
         g.state.lock().unwrap().logins.get_mut("a").unwrap().free = None;
-        let asked = AtomicUsize::new(0);
-        assert!(g.background("a", Kind::Look, NOW, || asked.fetch_add(1, Ordering::SeqCst) == 1).is_some());
-        assert_eq!(asked.into_inner(), 2);
+        assert!(g.background("a", Kind::Look, NOW, || false).is_some(), "a page's next file");
+        g.state.lock().unwrap().logins.get_mut("a").unwrap().free = None;
+        assert!(g.background("a", Kind::Idle, NOW, || false).is_none(), "fingerprinting waits until it is counted out");
+        g.state.lock().unwrap().logins.get_mut("a").unwrap().released = Some(Instant::now() - LAG);
+        assert!(g.background("a", Kind::Look, NOW, || false).is_none(), "by now it is someone else's");
+    }
+
+    #[test]
+    fn idle_work_rests_while_a_device_is_in_use() {
+        let g = Box::leak(Box::new(Gate::new(|| false, || true)));
+        assert!(g.background("a", Kind::Idle, NOW, || panic!("no need to ask")).is_none());
+        assert!(g.background("a", Kind::Look, NOW, || true).is_some());
     }
 
     #[test]

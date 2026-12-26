@@ -760,6 +760,10 @@ impl LanPeer {
             }
             if f["presence"]["device"] == device {
                 let mut p = f["presence"].clone();
+                // Its app is in front ("remote": it takes a remote's keys), or a player is open there.
+                if p["remote"] == true || p["item"].is_object() || p["title"].is_string() {
+                    crate::skips::note_device();
+                }
                 p["received"] = json!(now());
                 self.presence.lock().unwrap().insert(device.clone(), p);
             }
