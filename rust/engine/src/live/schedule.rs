@@ -527,9 +527,13 @@ fn cricket(sport: &Sport, v: &Value, now: i64) -> Vec<SportEvent> {
             let stage = match status {
                 "in" if stumps => Some(format!("{}, stumps", today.unwrap_or_else(|| "Play over".into()))),
                 "in" => {
-                    // "Match delayed by rain": else a score that stands still looks like a broken one.
-                    let summary = text(&event["fullStatus"]["summary"]).or_else(|| text(&event["summary"])).unwrap_or("").to_lowercase();
-                    let held = summary.contains("delay").then(|| if summary.contains("rain") { "rain delay" } else { "play delayed" }.to_string());
+                    // Why the score stands still. `fullStatus.summary` is only who won the toss.
+                    let summary = text(&event["summary"]).unwrap_or("").trim().to_lowercase();
+                    let held = match summary.as_str() {
+                        s if s.contains("delay") => Some(if s.contains("rain") { "rain delay" } else { "play delayed" }.to_string()),
+                        "tea" | "lunch" | "dinner" | "drinks" | "innings break" => Some(summary.clone()),
+                        _ => None,
+                    };
                     [today, held.or(so_far)].into_iter().flatten().reduce(|a, b| format!("{a}, {b}"))
                 }
                 "post" => owned(&event["fullStatus"]["summary"]).or_else(|| owned(&event["summary"])),
@@ -587,6 +591,7 @@ mod tests {
         let test = |status: &str, summary: &str, now: &str| {
             let event = json!({"id": 7, "date": "2026-11-14T08:00Z", "endDate": "2026-11-19T23:59Z", "name": "A v B",
                 "description": "1st Test, B tour of A", "status": status, "summary": summary,
+                "fullStatus": {"summary": "Beta won toss & fielded"},
                 "competitors": [{"displayName": "Alpha"}, {"displayName": "Beta"}]});
             read("cricket", json!({"sports": [{"leagues": [{"name": "Tour", "events": [event]}]}]}), now).remove(0)
         };
@@ -600,6 +605,7 @@ mod tests {
         assert!(test("in", "Stumps", "2026-11-18T18:00Z").finished);
         let rain = test("in", "Match delayed by rain", "2026-11-16T12:00Z");
         assert!(rain.live && rain.stage.as_deref().is_some_and(|s| s.ends_with("rain delay")), "{:?}", rain.stage);
+        assert_eq!(test("in", "Tea", "2026-11-16T12:00Z").stage.as_deref(), Some("Day 3, tea"));
     }
 
     #[test]
