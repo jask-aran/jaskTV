@@ -17,6 +17,9 @@ fn backdrop(a: &About) -> Option<String> { a.art.as_ref().and_then(|a| a.backdro
 
 fn frame(s: &State, src: Option<&str>, w: f32, h: f32, r: f32) -> El { art(s, src, if w > 260.0 { "w780" } else { "w500" }, el().size(w, h).radius(r).clip_rounded(r).fill(c(0x242424))) }
 
+/// Whether the channel's logo is here to draw: some never load.
+pub(super) fn has_mark(s: &State, card: &Card) -> bool { card.logo.as_ref().is_some_and(|u| s.images.get(&s.handle, u).is_some()) }
+
 /// A channel's logo at its own shape within `w` by `h`, so what holds it can stand it at an edge or in the middle; its
 /// name where it has none.
 pub(super) fn mark(s: &State, card: &Card, w: f32, h: f32, size: f32) -> El {
@@ -158,7 +161,7 @@ fn wide_page(s: &State, p: Page) -> El {
     let sections = sections(g);
     let shown: Vec<usize> = sections.iter().flat_map(|x| x.2.iter().copied()).collect();
     let focus = g.chosen_programme(&shown);
-    let mut board = col().w(p.width).gap(8.0).child(el().w(1.5).pin(Some(LEAD + at - 0.75), Some(22.0), None, Some(0.0)).fill(c(0xD0393F))).child(ruler);
+    let mut board = col().w(p.width).gap(8.0).child(ruler);
     for (n, (title, sub, list, mine)) in sections.into_iter().enumerate() {
         if list.is_empty() && n > 0 { continue; }
         let key = format!("tv-rows-{title}");
@@ -171,7 +174,9 @@ fn wide_page(s: &State, p: Page) -> El {
         }
         board = board.child(head);
         if list.is_empty() { board = board.child(label("Nothing on your channels right now.", 14.0, 400.0, c(DIM))); }
-        for &card in list.iter().take(most) { board = board.child(channel_row(s, p, card, from, scale, focus.map(|(c, x)| (c, x.0)))); }
+        // Now runs behind the rows, and stops short of the headings' words.
+        let now = el().w(1.5).pin(Some(LEAD + at - 0.75), Some(0.0), None, Some(0.0)).fill(c(0xD0393F));
+        board = board.child(col().w_full().gap(8.0).child(now).children(list.iter().take(most).map(|&card| channel_row(s, p, card, from, scale, focus.map(|(c, x)| (c, x.0))))));
     }
     page = page.child(board);
     let mut left = col().w(p.main()).gap(12.0);

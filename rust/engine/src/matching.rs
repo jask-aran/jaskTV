@@ -65,7 +65,7 @@ fn re(cell: &'static OnceLock<Regex>, pattern: &str) -> &'static Regex {
 pub(crate) fn quality_rank_of_token(token: &str) -> Option<u32> {
     Some(match token.to_uppercase().as_str() {
         "8K" => 500,
-        "4K" | "UHD" | "FUHD" | "2160P" => 400,
+        "4K" | "UHD" | "FUHD" | "2160P" | "3840P" => 400,
         "FHD" | "1080" | "1080P" | "FULLHD" => 300,
         "HD" | "720P" | "720" => 200,
         "SD" | "LQ" | "480P" | "576P" => 100,

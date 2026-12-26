@@ -989,6 +989,14 @@ pub(super) fn page(s: &State, w: f32, h: f32) -> El {
     if s.live.search.is_empty() { view_page(s, w, h) } else { search_page(s, w) }
 }
 
+/// What scrolls under a phone's header fades out just above the page's own top, whose white controls the app's
+/// deeper shade would grey.
+pub(super) fn top_shade() -> El {
+    col().key("top-shade").pin(Some(0.0), Some(0.0), Some(0.0), None).inert()
+        .child(el().w_full().h(header() - 8.0).fill(black(0.92)))
+        .child(el().w_full().h(14.0).gradient(black(0.92), black(0.0)))
+}
+
 fn view_page(s: &State, w: f32, h: f32) -> El {
     match &s.live.view {
         View::Sport => sport::page(s, w, h),

@@ -1,6 +1,6 @@
 //! All of the account's channels by kind, with every copy of the one chosen, and picking which make up My TV and in
 //! what order.
-use super::whatson::mark;
+use super::whatson::{has_mark, mark};
 use super::*;
 
 /// The kinds a page groups channels into: title, and the genres core sorts names into.
@@ -92,7 +92,7 @@ fn channel_card(s: &State, p: Page, i: usize, w: f32, h: f32, on: bool) -> El {
     let now = g.showing(i);
     let tv = p.tv();
     let mut b = ring(col().key(format!("chan-{}", cd.key)).w(w).h(h).px(if tv { 10.0 } else { 14.0 }).py(if tv { 8.0 } else { 12.0 }).gap(5.0).radius(12.0).cursor(Cursor::Pointer), on);
-    if cd.logo.is_some() { b = b.child(row().h(if tv { 24.0 } else { 34.0 }).items_center().child(mark(s, cd, 64.0, if tv { 24.0 } else { 34.0 }, 14.0))).child(label(cd.name.clone(), if tv { 12.0 } else { 14.0 }, 600.0, c(INK)).truncate()); }
+    if has_mark(s, cd) { b = b.child(row().h(if tv { 24.0 } else { 34.0 }).items_center().child(mark(s, cd, 64.0, if tv { 24.0 } else { 34.0 }, 14.0))).child(label(cd.name.clone(), if tv { 12.0 } else { 14.0 }, 600.0, c(INK)).truncate()); }
     else { b = b.child(label(cd.name.clone(), if tv { 14.0 } else { 17.0 }, 600.0, c(INK)).truncate()); }
     if let Some(x) = now {
         b = b.child(label(x.2.clone(), if tv { 10.5 } else { 13.0 }, 400.0, c(DIM)).truncate()).child(el().grow(1.0)).child(bar(done_bar(g.now, x), if tv { 2.0 } else { 3.0 }));
@@ -217,7 +217,7 @@ pub(super) fn picker_page(s: &State, w: f32) -> El {
             let on = order.contains(&cd.key);
             let key = cd.key.clone();
             let mut t = ring(col().key(format!("mine-{}", cd.key)).w(each).h(h).px(if tv { 8.0 } else { 12.0 }).py(if tv { 7.0 } else { 11.0 }).gap(4.0).radius(12.0).justify_end().cursor(Cursor::Pointer), on);
-            if cd.logo.is_some() { t = t.child(row().h(if tv { 24.0 } else { 38.0 }).items_center().child(mark(s, cd, (each - 24.0).min(74.0), if tv { 24.0 } else { 38.0 }, 13.0))).child(label(cd.name.clone(), if tv { 11.5 } else { 14.0 }, 600.0, c(INK)).truncate()); }
+            if has_mark(s, cd) { t = t.child(row().h(if tv { 24.0 } else { 38.0 }).items_center().child(mark(s, cd, (each - 24.0).min(74.0), if tv { 24.0 } else { 38.0 }, 13.0))).child(label(cd.name.clone(), if tv { 11.5 } else { 14.0 }, 600.0, c(INK)).truncate()); }
             else { t = t.child(label(cd.name.clone(), if tv { 13.0 } else if p.phone() { 14.0 } else { 16.0 }, 600.0, c(INK)).wrap().max_lines(3)); }
             t = t.child(label(plural(cd.copies.len(), "stream"), if tv { 10.0 } else { 12.0 }, 400.0, c(DIM)));
             if on { t = t.child(el().pin(None, Some(9.0), Some(9.0), None).child(tick())); }
@@ -244,7 +244,7 @@ fn order_panel(s: &State, p: Page, order: &[String], w: f32) -> El {
         let (up, down, off, drag) = (key.clone(), key.clone(), key.clone(), key.clone());
         let mut r = row().key(format!("order-{key}")).w_full().h(if tv { 38.0 } else { 50.0 }).pl(12.0).pr(6.0).gap(8.0).radius(10.0).items_center().fill(c(ROW_FILL)).hover_fill(c(0x2B2B2B)).cursor(Cursor::Grab)
             .child(label((n + 1).to_string(), 13.0, 400.0, c(DIM)).w(20.0));
-        if let Some(cd) = cd.filter(|cd| cd.logo.is_some()) { r = r.child(row().w(46.0).child(mark(s, cd, 46.0, 30.0, 12.0))); }
+        if let Some(cd) = cd.filter(|cd| has_mark(s, cd)) { r = r.child(row().w(46.0).child(mark(s, cd, 46.0, 30.0, 12.0))); }
         r = r.child(label(name, if tv { 12.0 } else { 15.0 }, 600.0, c(INK)).truncate().grow(1.0).shrink());
         if n > 0 { r = r.child(round(format!("up-{key}"), &icons::CHEVRON_LEFT, "Move up").icon_turn().on_press(move |s: &mut State| move_to(s, &up, n - 1))); }
         if n + 1 < order.len() { r = r.child(round(format!("down-{key}"), &icons::CHEVRON_RIGHT, "Move down").icon_turn().on_press(move |s: &mut State| move_to(s, &down, n + 1))); }

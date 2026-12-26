@@ -1653,7 +1653,7 @@ fn browse(s: &State, w: f32, h: f32) -> El {
     let mut root = root.child(content);
     if phone_layout() && !on_tv() {
         let header = s.open.is_empty();
-        if header || status_bar() > 0.0 { root = root.child(top_shade(header)); }
+        if header || status_bar() > 0.0 { root = root.child(if header && s.dest.is_live_page() { live::top_shade() } else { top_shade(header) }); }
     }
     if nav_bar() > 0.0 {
         root = root.child(el().key("nav-shade").pin(Some(0.0), None, Some(0.0), Some(0.0)).h(nav_bar() + 20.0)
