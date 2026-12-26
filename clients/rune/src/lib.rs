@@ -6112,6 +6112,9 @@ impl State {
             flush_tap(&mut old);
             if let Some(player) = old.player { player.pause(); }
         }
+        // What a game's card was previewing carries on as this, or stops before this asks for its connection.
+        #[cfg(engine)]
+        let previewed = self.live.take_preview(&item.media_key);
         self.reset_player_popovers();
         // Playback replaces the browsing UI: no downloads popover or show overview left open over it.
         self.downloads_open = false;
@@ -6136,7 +6139,9 @@ impl State {
         self.stamp_play_identity(&mut item, &mut queue);
         let start = item.start.filter(|ms| *ms > 5_000).map(|ms| ms as f64 / 1000.0).unwrap_or(0.0);
         #[cfg(engine)]
-        let video = backend::open(net::url(&format!("/api/direct?k={}", enc(&item.media_key))), start, self.waker.clone(), self.prefs.clone(), std::time::Duration::ZERO);
+        let carried = previewed.is_some();
+        #[cfg(engine)]
+        let video = previewed.unwrap_or_else(|| backend::open(net::url(&format!("/api/direct?k={}", enc(&item.media_key))), start, self.waker.clone(), self.prefs.clone(), std::time::Duration::ZERO));
         self.play = Some(Play {
             player: None, previous: None, opened: false, item, queue, offset: start, duration: 0.0,
             saved_at: self.clock, checkpoint: start, last_saved: None, was_playing: false,
@@ -6169,6 +6174,7 @@ impl State {
         if let Some(p) = &mut self.play {
             let max = p.volume_max();
             p.volume = p.volume.clamp(0.0, max);
+            if carried { p.apply_volume(); }
         }
         #[cfg(not(engine))]
         if self.play.as_ref().is_some_and(Play::is_live) {
@@ -7024,6 +7030,7 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let live_page_changed = s.dest.is_live_page() && s.play.is_none() && s.poll_live(tx);
     let mut changed = controls_changed || live_page_changed || art_ready_changed;
     changed |= s.poll_reminders(tx);
+    changed |= s.poll_preview(tx);
     // TV focus ticks: a D-pad move that actually changes the focused key plays the nav tick.
     let now_focus = tx.focused().map(str::to_owned);
     crate::trace::note_focus(now_focus.as_deref());

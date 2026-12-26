@@ -761,7 +761,7 @@ fn poster(s: &State, e: Ev, h: f32, scale: f32, radius: f32) -> El {
     let mut r = row().w_full().h_full().px(16.0 * scale).items_center().justify_between();
     if e.sides.len() == 2 { r = r.child(crest(s, &e.sides[0], size, size)).child(mid.shrink()).child(crest(s, &e.sides[1], size, size)); }
     else { r = r.justify_center().child(label(e.title.clone(), 22.0 * scale, 700.0, Color::WHITE).wrap().max_lines(3).align(Align::Center).shrink()); }
-    b.child(r)
+    super::preview::over(s, e, b.child(r), radius)
 }
 
 fn game_panel(s: &State, p: Page, e: Ev) -> El {

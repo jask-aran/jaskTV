@@ -9,6 +9,7 @@ mod browse;
 mod feed;
 mod month;
 mod parts;
+mod preview;
 mod sport;
 mod whatson;
 
@@ -182,6 +183,7 @@ pub(crate) struct Guide {
     /// What was pressed to start what's playing, to go back to after it.
     pub(crate) played_from: Option<String>,
     banner: Option<Banner>,
+    preview: Option<preview::Preview>,
     reminded: std::collections::HashSet<String>,
     /// Other copies of what's playing, tried when one won't open.
     spare: Vec<String>,

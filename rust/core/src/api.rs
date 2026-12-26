@@ -1342,6 +1342,11 @@ impl Api {
                 let found = self.whats_on.page(what, query.get("sport"));
                 return Some(found.map_or_else(|| (404, json!({ "error": "none for that sport" })), |v| (200, v)));
             }
+            // Whether a stream's account has nothing else open: a preview mustn't cut off someone watching.
+            ["live", "idle"] => {
+                let idle = query.get("k").and_then(|k| k.split('|').next()).is_some_and(|uid| core.provider.idle_uid(uid));
+                return Some((200, json!({ "idle": idle })));
+            }
             ["live", "month"] => {
                 let found = self.whats_on.month(core, query.get("month"));
                 return Some(found.map_or_else(|| (400, json!({ "error": "month: 2027-01" })), |v| (200, v)));
