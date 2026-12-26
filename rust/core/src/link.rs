@@ -6,7 +6,7 @@
 //! What core keeps (its sign-in, the account key, its access secret) is in a state file beside the binary, readable
 //! only by the account running core.
 
-use jasktv_engine::account::{AccountClient, PushItem};
+use jasktv_engine::account::{AccountClient, PushItem, SignIn};
 use jasktv_engine::crypto::{self, AccountKey, PairKey};
 use jasktv_engine::records::{self, StampClock};
 use serde::{Deserialize, Serialize};
@@ -44,6 +44,9 @@ struct Saved {
     /// Bumped whenever a paired client is revoked: the derived mesh key rotates with it.
     #[serde(default)]
     pair_epoch: u64,
+    /// A new recovery code, until someone says they've saved it: closing the app mustn't lose the only sight of it.
+    #[serde(default)]
+    recovery_to_save: Option<String>,
 }
 
 /// A saved sign-in counts only when every piece publish/sync needs is present and usable: a token
@@ -281,6 +284,9 @@ pub struct Link {
     /// The live pairing code, if one is showing (in memory only: a restart forgets it, by design).
     pairing: Mutex<Option<PairingCode>>,
     account_pair: Mutex<Option<(String, String, i64)>>,
+    /// Signed in by an emailed code, without the key to the account's data yet, and the vault that has it (see
+    /// [Link::code_sign_in]).
+    locked: Mutex<Option<(SignIn, String)>>,
     /// Sends positions held back by [POSITION_EVERY] once they're due (started on the first one held back).
     position_flusher: std::sync::Once,
     /// Wakes [Link::run]'s wait promptly on logout/login (see [Link::wait_run]) instead of after 300 s.
@@ -368,6 +374,7 @@ impl Link {
             position_flusher: std::sync::Once::new(),
             pairing: Mutex::new(None),
             account_pair: Mutex::new(None),
+            locked: Mutex::new(None),
             run_wake: Mutex::new(()),
             run_wake_cv: Condvar::new(),
             run_epoch: std::sync::atomic::AtomicU64::new(0),
@@ -647,6 +654,12 @@ impl Link {
             return Err("signed in, but the password doesn't unlock the account's synced data (the vault has no password copy); \
                 sign core in from your phone instead".into());
         };
+        self.finish_sign_in(client, signed, &account_key, None)
+    }
+
+    /// Keeps a sign-in that has the account's key, and catches up with the account. [recovery]: a new account's
+    /// recovery code, kept until someone says they've saved it.
+    fn finish_sign_in(&self, client: &AccountClient, signed: SignIn, account_key: &AccountKey, recovery: Option<String>) -> Result<String, String> {
         let previous = self.saved.lock().unwrap().clone();
         {
             let mut s = self.saved.lock().unwrap();
@@ -654,7 +667,8 @@ impl Link {
             s.token = Some(signed.token);
             s.device_id = Some(signed.device_id);
             s.email = Some(signed.user.email.clone());
-            s.account_key = Some(crypto::key_to_text(&account_key));
+            s.account_key = Some(crypto::key_to_text(account_key));
+            s.recovery_to_save = recovery;
             s.record_rev = 0;
             // Signing in over an earlier sign-in, which may have been taken off the account with others (a password
             // reset): those knew the secret, and this device's new id hides that they left.
@@ -673,6 +687,139 @@ impl Link {
         self.flush_pending();
         self.wake_run();
         Ok(signed.user.email)
+    }
+
+    fn account_client(&self) -> Result<&AccountClient, String> {
+        self.client.as_ref().ok_or_else(|| "account_server isn't set in core's config".into())
+    }
+
+    /// Whether signing in is by an emailed code here, or by password.
+    pub fn sign_in_methods(&self) -> Result<serde_json::Value, String> {
+        let codes = self.account_client()?.emails_codes().map_err(|e| e.message)?;
+        Ok(serde_json::json!({ "codes": codes }))
+    }
+
+    pub fn request_code(&self, email: &str) -> Result<serde_json::Value, String> {
+        self.account_client()?.request_code(email).map_err(|e| e.message)?;
+        Ok(serde_json::json!({ "ok": true }))
+    }
+
+    /// Signs in with an emailed code. A new account's key is made here, with the recovery code to show once. An account
+    /// that has one is "locked" until its recovery code or password opens it here, or another device lets this one in
+    /// with the sign-in code it's showing; nothing is saved until then.
+    pub fn code_sign_in(&self, email: &str, code: &str) -> Result<serde_json::Value, String> {
+        if self.has_account() {
+            return Err("This device is already signed in.".into());
+        }
+        let client = self.account_client()?;
+        self.leave_locked();
+        let signed = client
+            .sign_in_by_code(email, code, &self.name(), self.device_kind())
+            .map_err(|e| e.message)?;
+        let me = match client.me(&signed.token) {
+            Ok(me) => me,
+            Err(e) => {
+                let _ = client.sign_out(&signed.token);
+                return Err(e.message);
+            }
+        };
+        let vault = me["vault"].as_str().unwrap_or("").to_string();
+        // No key kept, and no other device that could have one: a new account.
+        if vault.is_empty() && me["devices"].as_array().is_some_and(|d| d.len() <= 1) {
+            let (key, recovery) = (crypto::new_account_key(), crypto::new_recovery_code());
+            let wrapped = crypto::wrap_recovery(&key, &recovery).ok_or("Couldn't make the account's key")?;
+            match client.put_vault(&signed.token, &format!("|{wrapped}|{}", crypto::key_mark(&key)), false) {
+                Ok(true) => {
+                    // Signed in from here on, whether or not the first catch-up gets through.
+                    if let Err(e) = self.finish_sign_in(client, signed, &key, Some(recovery)) {
+                        eprintln!("jasktv-core: {e}");
+                    }
+                    return Ok(serde_json::json!({ "state": "in" }));
+                }
+                Ok(false) => {} // Another device made it a moment ago.
+                Err(e) => {
+                    let _ = client.sign_out(&signed.token);
+                    return Err(e.message);
+                }
+            }
+        }
+        let vault = if vault.is_empty() {
+            client.me(&signed.token).ok().and_then(|me| me["vault"].as_str().map(str::to_string)).unwrap_or_default()
+        } else {
+            vault
+        };
+        let password = crypto::vault_password_part(&vault).is_some();
+        *self.locked.lock().unwrap() = Some((signed, vault));
+        Ok(serde_json::json!({ "state": "locked", "password": password }))
+    }
+
+    /// Opens a locked sign-in with the account's recovery code or its password.
+    pub fn unlock(&self, typed: &str, password: bool) -> Result<serde_json::Value, String> {
+        let Some((signed, vault)) = self.locked.lock().unwrap().clone() else {
+            return Err("That took too long. Sign in again.".into());
+        };
+        let key = if password {
+            let keys = crypto::password_keys(&signed.user.email, typed);
+            crypto::vault_password_part(&vault).and_then(|part| crypto::unwrap_with_key(part, &keys.wrap_key))
+        } else {
+            crypto::vault_recovery_part(&vault).and_then(|part| crypto::unwrap_recovery(part, typed))
+        };
+        let Some(key) = key else {
+            return Err(if password { "That isn't the password." } else { "That code doesn't open this account." }.into());
+        };
+        // Let in by another device while this was being worked out: that sign-in stands.
+        if self.has_account() {
+            self.leave_locked();
+            return Ok(serde_json::json!({ "state": "in" }));
+        }
+        *self.locked.lock().unwrap() = None;
+        if let Err(e) = self.finish_sign_in(self.account_client()?, signed, &key, None) {
+            eprintln!("jasktv-core: {e}");
+        }
+        Ok(serde_json::json!({ "state": "in" }))
+    }
+
+    /// Gives up a locked sign-in, so it doesn't stay on the account as a device that never got in.
+    pub fn leave_locked(&self) {
+        let Some((signed, _)) = self.locked.lock().unwrap().take() else { return };
+        if let Some(client) = &self.client {
+            if let Err(e) = client.sign_out(&signed.token) {
+                eprintln!("jasktv-core: couldn't take the unfinished sign-in off the account: {e}");
+            }
+        }
+    }
+
+    /// A recovery code nobody has said they've saved yet.
+    pub fn recovery_to_save(&self) -> Option<String> { self.saved.lock().unwrap().recovery_to_save.clone() }
+
+    /// The recovery code has been written down.
+    pub fn recovery_saved(&self) {
+        self.saved.lock().unwrap().recovery_to_save = None;
+        self.save();
+    }
+
+    /// A new recovery code in place of the old one, which stops working. A password goes on opening the account.
+    pub fn new_recovery(&self) -> Result<serde_json::Value, String> {
+        let (token, key, client) = self.approve_auth_key()?;
+        let me = client.me(&token).map_err(|e| e.message)?;
+        let vault = me["vault"].as_str().unwrap_or("");
+        let code = crypto::new_recovery_code();
+        let wrapped = crypto::wrap_recovery(&key, &code).ok_or("Couldn't make a new code")?;
+        let mark = crypto::key_mark(&key);
+        // An account from before keys were marked keeps its shape, which the older app reads.
+        let marked = vault.split('|').nth(2).is_some_and(|m| !m.is_empty());
+        let password = crypto::vault_password_part(vault).unwrap_or("");
+        let next = if marked || password.is_empty() { format!("{password}|{wrapped}|{mark}") } else { format!("{password}|{wrapped}") };
+        // Kept here before it takes the old one's place, so it can't be in use without having been shown.
+        self.saved.lock().unwrap().recovery_to_save = Some(code);
+        self.save();
+        match client.put_vault(&token, &next, true) {
+            Ok(true) => Ok(serde_json::json!({ "ok": true })),
+            // Refused: the old code still works, so this one mustn't be written down.
+            Ok(false) => { self.recovery_saved(); Err("Couldn't make a new code. Sign out and in again.".into()) }
+            // It may or may not have arrived. Keeping it shown is the safe side; making another settles it.
+            Err(e) => Err(format!("{} If a code is showing, make another one before you write it down.", e.message)),
+        }
     }
 
     /// Removes core's record and ends its session (it leaves the device list), and forgets the account key.
@@ -1231,6 +1378,8 @@ impl Link {
                     self.set_status(Status::SignedIn {
                         email: r.user.email,
                     });
+                    // An emailed code had got it half way: that sign-in isn't needed now.
+                    self.leave_locked();
                     return;
                 }
                 _ => {}

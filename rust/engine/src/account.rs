@@ -153,6 +153,28 @@ impl AccountClient {
 
     pub fn me(&self, token: &str) -> Result<serde_json::Value, AccountError> { self.call("GET", "/v1/me", Some(token), None) }
 
+    /// Whether the server signs people in with a code it emails them. One from before that doesn't know the address.
+    pub fn emails_codes(&self) -> Result<bool, AccountError> {
+        match self.call::<serde_json::Value>("GET", "/v1/auth/methods", None, None) {
+            Ok(v) => Ok(v["email"] == "code"),
+            Err(e) if e.status != 0 => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn request_code(&self, email: &str) -> Result<serde_json::Value, AccountError> { self.call("POST", "/v1/auth/code-request", None, Some(json!({ "email": email.trim() }))) }
+
+    /// Signs in with the emailed code, making the account when the address has none.
+    pub fn sign_in_by_code(&self, email: &str, code: &str, name: &str, kind: &str) -> Result<SignIn, AccountError> {
+        self.call("POST", "/v1/auth/code", None, Some(json!({ "email": email.trim(), "code": code, "device": { "name": name, "kind": kind } })))
+    }
+
+    /// Keeps the locked account key. False when there's one already and [replace] isn't set.
+    pub fn put_vault(&self, token: &str, wrapped: &str, replace: bool) -> Result<bool, AccountError> {
+        let v: serde_json::Value = self.call("PUT", "/v1/vault", Some(token), Some(json!({ "wrapped": wrapped, "replace": replace })))?;
+        Ok(v["stored"] == true)
+    }
+
     /// Signs another device out and takes it off the account.
     pub fn remove_device(&self, token: &str, id: &str) -> Result<serde_json::Value, AccountError> { self.call("DELETE", &format!("/v1/devices/{id}"), Some(token), None) }
 

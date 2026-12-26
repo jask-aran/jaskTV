@@ -526,7 +526,7 @@ function assetLinks(env: Env): Response {
 function pairPage(): Response {
   const html = `<!doctype html><meta name=viewport content="width=device-width"><title>jaskTV</title>
 <body style="font:18px system-ui;background:#111;color:#eee;padding:24px">
-<h2>Sign in your TV</h2><p>Open jaskTV on your phone, go to Settings → Account → <b>Sign in a TV</b>, and enter:</p>
+<h2>Sign in your TV</h2><p>Open jaskTV on your phone, go to Settings → <b>Account &amp; devices</b>, and enter:</p>
 <p id=c style="font:700 32px monospace;letter-spacing:4px"></p>
 <script>document.getElementById("c").textContent=(new URLSearchParams(location.hash.slice(1)).get("c")||"the code on the TV")</script>`;
   return new Response(html, { headers: { "content-type": "text/html; charset=utf-8" } });

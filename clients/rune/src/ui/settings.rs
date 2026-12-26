@@ -179,6 +179,13 @@ fn account(s: &State, w: f32) -> Vec<El> {
             button("open-sign-out", "Sign out", |s, _| s.settings_form = Some("sign-out")))
     }])];
     out.push(let_in(s, w));
+    let asking = s.settings_form == Some("recovery");
+    out.push(card(vec![if asking {
+        setting("Make a new recovery code?", Some("The one you have stops working"), row().gap(8.0).child(button("open-recovery", "Cancel", |s, _| s.settings_form = None))
+            .child(main_button("recovery-new", "Make one", |s, _| s.new_recovery())))
+    } else {
+        setting("Recovery code", Some("Opens your account if you lose all your devices"), button("open-recovery", "New code", |s, _| s.settings_form = Some("recovery")))
+    }]));
     if let Some(d) = devices(s) { out.push(d); }
     #[cfg(engine)]
     if on_tv() {
@@ -188,8 +195,8 @@ fn account(s: &State, w: f32) -> Vec<El> {
 }
 
 fn signed_out() -> El {
-    let go = if on_tv() { el() } else { main_button("open-sign-in", "Sign in", |s, _| s.open_sign_in()) };
-    card(vec![setting("Not signed in", Some("Sign in to have your playlists, settings and watch history on every device. Everything here works without it."), go)])
+    card(vec![setting("Not signed in", Some("Sign in to have your playlists, settings and watch history on every device. Everything here works without it."),
+        main_button("open-sign-in", "Use email", |s, tx| { s.open_sign_in(); s.sign_in_step(crate::SignStep::Email, tx); }))])
 }
 
 /// A code to scan and to type, with what to do beside it, or under it where it's narrow.

@@ -62,14 +62,19 @@
                 <category android:name="android.intent.category.LAUNCHER" />
                 <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
             </intent-filter>
-            <!-- A /pair link scanned with the phone's camera opens this app: signed-in phone
-                 checks the TV's code and approves it in Settings -> Account. The account server's
+            <!-- A /pair link scanned with the phone's camera opens this app, on Settings, Account &amp;
+                 devices, with the code checked. An email's /open/123456 link fills its sign-in code in. The account server's
                  /.well-known/assetlinks.json lists this package and the debug signing key. -->
             <intent-filter android:autoVerify="true">
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
-                <data android:scheme="https" android:host="jasktv-account-staging.jaskarann-singhh.workers.dev" android:path="/pair" />
+                <data android:scheme="https" />
+                <data android:host="jasktv-account-staging.jaskarann-singhh.workers.dev" />
+                <data android:host="jasktv.jask-aran.com" />
+                <data android:path="/pair" />
+                <data android:path="/open" />
+                <data android:pathPrefix="/open/" />
             </intent-filter>
         </activity>
         <provider

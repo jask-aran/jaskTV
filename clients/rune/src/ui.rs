@@ -3,6 +3,7 @@
 
 pub(crate) mod live;
 pub(crate) mod settings;
+mod sign_in;
 pub(crate) mod tv_metrics;
 mod tv;
 
@@ -1542,14 +1543,17 @@ fn browse(s: &State, w: f32, h: f32) -> El {
     // welcome only until something is configured (see State::welcome_shown).
     // The height left between the system's bars, which is what a sheet or dialog may fill.
     let clear_h = (h - status_bar() - nav_bar()).max(0.0);
+    if let Some(code) = s.recovery.as_deref().filter(|_| s.in_account()) { return sign_in::recovery(s, code, w, h).tv_scope(); }
     if s.show_sign_in {
-        return sign_in_page(s, w, h).tv_scope().child(
+        let page = sign_in::page(s, w, h).tv_scope().child(
             glass_circle(&icons::BACK, "Back", if on_tv() { 39.0 } else { 46.0 })
                 .key("signin-back")
                 .absolute(if on_tv() { TV_INSET } else { 20.0 }, if on_tv() { TV_TOP_PAD } else { status_bar() + 20.0 })
                 .tv()
-                .on_press(|s: &mut State, _tx: &mut Tx| s.show_sign_in = false),
+                .on_press(|s: &mut State, tx: &mut Tx| s.sign_in_back(tx)),
         );
+        // Its fields are typed with the same keyboard as a page's.
+        return if s.tv_keys && on_tv() { page.child(tv::tv_keyboard(s, w)) } else { page };
     }
     if s.welcome_shown() {
         return welcome_page(s, w, h).tv_scope();
@@ -10807,7 +10811,7 @@ fn welcome_page(s: &State, w: f32, h: f32) -> El {
                 .child(wordmark)
                 .child(label("Welcome to jaskTV", if on_tv() { 22.0 } else { 26.0 }, 700.0, white(1.0)).wrap().max_w(if on_tv() { 306.0 } else { 360.0 }))
                 .child(label("Watch from your own playlists and files. Signing in is optional — it only turns syncing on, so your playlists, settings and watch state follow you to your other devices.", if on_tv() { 11.5 } else { 13.5 }, 400.0, c(DIM)).wrap().max_w(if on_tv() { 306.0 } else { 360.0 }))
-                .child(choice("welcome-signin", "Sign in", "Sync everything to your other devices", |s, tx| { s.open_sign_in(); tx.focus_when_shown(if on_tv() { "signin-back" } else { "sign-email" }, true); }).tv_first())
+                .child(choice("welcome-signin", "Sign in", "Your playlists and history on every device", |s, tx| { s.open_sign_in(); tx.focus_when_shown(if on_tv() { "signin-back" } else { "sign-email" }, true); }).tv_first())
                 .child(choice("welcome-playlist", "Add a playlist", "Xtream, M3U or Stalker — nothing to sign up for", |s, tx| { s.mark_welcomed(); s.adding_playlist = true; s.open_settings(settings::Page::Sources, tx); }))
                 .child(choice("welcome-server", "Use a server near you", "A jaskTV server on this network, by address", |s, tx| { s.mark_welcomed(); s.open_settings(settings::Page::Server, tx); }))
                 .child(choice("welcome-skip", "Not now", "Browse whatever is here; set up later in Settings", |s, tx| { s.mark_welcomed(); s.stir(tx); let key = format!("nav-{}", Dest::ALL.iter().position(|&x| x == s.dest).unwrap_or(0)); tx.focus_when_shown(key, true); }))
@@ -10851,8 +10855,6 @@ fn scan_overlay(s: &State, w: f32, h: f32) -> El {
 }
 
 /// A QR code from module rows ('1' dark), on white with a quiet margin.
-fn qr_block(lines: &[String]) -> El { qr_block_sized(lines, 232.0) }
-
 fn qr_block_sized(lines: &[String], max_px: f32) -> El {
     let n = lines.len().max(1) as f32;
     let m = (max_px / n).floor().max(2.0);
@@ -10875,90 +10877,4 @@ fn qr_block_sized(lines: &[String], max_px: f32) -> El {
 fn pair_code_text(code: &str) -> String {
     let c: String = code.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_uppercase();
     if c.len() == 8 { format!("{} {}", &c[..4], &c[4..]) } else { c }
-}
-
-fn sign_in_page(s: &State, w: f32, h: f32) -> El {
-    let a = s.account.clone().unwrap_or_default();
-    // TV (no camera/keyboard): one simple flow — show the QR and 8-digit code for the phone to
-    // scan/enter. The phone shows the same code to confirm before approving. No email/password.
-    if on_tv() {
-        // At the designed 540dp height the 200pt QR (its quiet-zone padding makes the block
-        // ~240pt tall) plus title, instructions and code overflows the page and clips its top
-        // and bottom: shrink the QR and spacing on short viewports so everything fits at 100%
-        // (the scroll below still covers larger explicit sizes). Taller previews keep 200pt.
-        let short = h < tv_metrics::SHORT_PAGE_H;
-        let qr_px = if h < 408.0 { tv_metrics::SIGNIN_QR_SMALL } else if short { tv_metrics::SIGNIN_QR } else { tv_metrics::SIGNIN_QR_LARGE };
-        let mut body = col().w_full().items_center().gap(if short { 9.0 } else { 12.0 }).py(if short { 10.0 } else { 17.0 }).px(41.0)
-            .child(label("Sign in to jaskTV", if short { 20.5 } else { 24.0 }, 800.0, Color::WHITE))
-            .child(label("On your phone, open jaskTV → Settings → Account & devices, then Sign in another device", if short { 12.0 } else { 13.0 }, 500.0, c(0xE2E2E2)).wrap().max_w(tv_metrics::SIGNIN_TEXT_MAX_W).align(Align::Center));
-        match a.pairing.as_ref() {
-            Some(p) => {
-                body = body
-                    .child(qr_block_sized(&p.qr, qr_px))
-                    .child(label("Scan this code or type the 8-digit code on your phone:", 11.5, 400.0, c(DIM)).wrap().max_w(tv_metrics::SIGNIN_TEXT_MAX_W).align(Align::Center))
-                    .child(label(pair_code_text(&p.code), if short { 25.5 } else { 29.0 }, 750.0, Color::WHITE));
-                if !p.fingerprint.trim().is_empty() {
-                    // Small on purpose: the whole page must fit the 540dp TV viewport
-                    // (see the QR shrink above); the scroll covers larger sizes.
-                    body = body.child(label(format!("Check fingerprint {}", p.fingerprint.trim()), 10.5, 400.0, c(DIM)).wrap().max_w(tv_metrics::SIGNIN_TEXT_MAX_W).align(Align::Center));
-                }
-                body = body
-                    .child(label("Confirm the same code appears on your phone, then tap Approve there. A new code appears here automatically if this one expires.", 11.0, 400.0, c(DIM)).wrap().max_w(tv_metrics::SIGNIN_TEXT_MAX_W).align(Align::Center));
-            }
-            None => {
-                let msg = if a.account_message.trim().is_empty() { "Getting a sign-in code…".to_string() } else { a.account_message.clone() };
-                body = body.child(label(msg, 13.0, 500.0, c(DIM)).wrap().max_w(tv_metrics::SIGNIN_TEXT_MAX_W).align(Align::Center));
-            }
-        }
-        return el().w_full().h_full().fill(c(CANVAS))
-            .child(col().key("sign-scroll").w_full().h_full().scroll(ScrollSpec { stick_bottom: false })
-                .child(col().w_full().min_h(h).items_center().justify_center().child(body)));
-    }
-    let fw = 300.0f32.min(w - 48.0).max(200.0);
-    let field = |edit: &rune::TextEdit, key: &'static str, hint: &str, pick: fn(&mut State) -> &mut rune::TextEdit| {
-        if on_tv() {
-            let secure = key == "sign-password";
-            let shown = if edit.text.is_empty() { hint.to_string() } else if secure { "•".repeat(edit.text.chars().count()) } else { edit.text.clone() };
-            return row().key(key).w(fw).h(52.0).radius(26.0).px(20.0).items_center().fill(white(0.07)).border(1.0, white(0.12))
-                .cursor(Cursor::Pointer).help("Edit with the on-screen keyboard").tv()
-                .on_press(move |s: &mut State| s.open_tv_keyboard(key))
-                .child(label(shown, 15.0, if edit.text.is_empty() { 400.0 } else { 500.0 }, if edit.text.is_empty() { c(0x8A8A8A) } else { c(0xF5F5F5) }).truncate().grow(1.0).shrink());
-        }
-        row().w(fw).h(44.0).radius(22.0).px(18.0).items_center().fill(white(0.07)).border(1.0, white(0.12)).cursor(Cursor::Text)
-            .child(text_input(edit, TextStyle::new(14.0, 400.0)).key(key).label(hint).placeholder(hint, c(0x8A8A8A))
-                .color(c(0xF5F5F5)).grow(1.0).shrink().on_edit(pick))
-    };
-    let mut form = col().gap(12.0).items_center()
-        .child(label("With email and password", 18.0, 700.0, Color::WHITE))
-        .child(field(&s.email, "sign-email", "Email", |s| &mut s.email))
-        .child(field(&s.password, "sign-password", "Password", |s| &mut s.password))
-        .child(el().key("sign-in").w(fw).h(44.0).radius(22.0).center().cursor(Cursor::Pointer)
-            .fill(white(0.22)).hover_fill(white(0.32)).border(1.0, white(0.18))
-            .tv().on_press(|s: &mut State| if !s.signing_in { s.sign_in() })
-            .child(label(if s.signing_in { "Signing in…" } else { "Sign in" }, 14.0, 600.0, Color::WHITE)));
-    if let Some(n) = &s.sign_in_note { form = form.child(label(n.clone(), 13.0, 400.0, c(0xFF9A8A)).wrap().max_w(fw)); }
-    if !on_tv() && (cfg!(target_os = "android") || forced_phone()) {
-        // Phone/tablet: one simple email-and-password form. Sign in here first; approving a TV
-        // then lives in Settings → Account & devices.
-        let body = col().w(w).min_h(h).items_center().justify_center().gap(16.0).py(32.0).px(24.0)
-            .child(label("Sign in to jaskTV", 26.0, 800.0, Color::WHITE))
-            .child(label("Use your email and password. To sign in a TV, sign in here first, then open Settings → Account & devices.", 13.0, 400.0, c(DIM)).wrap().max_w(fw).align(Align::Center))
-            .child(form);
-        return el().w_full().h_full().fill(c(CANVAS))
-            .child(col().key("sign-scroll").w_full().h_full().scroll(ScrollSpec { stick_bottom: false }).child(body));
-    }
-    // Desktop width: show the pairing code beside the email form.
-    let pairing_panel = match &a.pairing {
-        Some(p) => col().gap(12.0).items_center()
-            .child(label("Sign in with another device", 18.0, 700.0, Color::WHITE))
-            .child(label("On a device that’s signed in: Settings → Account & devices → Sign in another device. Scan or type this code there.", 13.0, 400.0, c(DIM)).wrap().max_w(300.0).align(Align::Center))
-            .child(qr_block_sized(&p.qr, 200.0))
-            .child(label(pair_code_text(&p.code), 22.0, 700.0, Color::WHITE)),
-        None => col().child(label(if a.account_message.trim().is_empty() { "Getting a code for your phone…".to_string() } else { a.account_message.clone() }, 14.0, 400.0, c(DIM)).wrap().max_w(300.0).align(Align::Center)),
-    };
-    el().w_full().h_full().fill(c(CANVAS))
-        .child(el().key("drag").pin(Some(0.0), Some(0.0), Some(140.0), None).h(header()).window_drag())
-        .child(col().w(w).h(h).center().gap(36.0)
-            .child(label("Sign in to jaskTV", 28.0, 800.0, Color::WHITE))
-            .child(row().gap(64.0).items_center().child(pairing_panel).child(el().w(1.0).h(280.0).fill(white(0.12))).child(form)))
 }
