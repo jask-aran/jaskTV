@@ -223,7 +223,7 @@ fn be_let_in(s: &State, w: f32) -> El {
     if cfg!(target_os = "android") && !on_tv() {
         rows.push(setting("Or scan the other device’s code", None, button("claim-scan", "Scan", |s, _| s.start_qr_scan(false))));
     }
-    rows.push(entry(text_field(&s.approve_code_edit, "approve-code", "Or type the other device’s code", |s| &mut s.approve_code_edit), button("claim-code", "Continue", |s, _| s.claim_typed())));
+    rows.push(entry(text_field(&s.approve_code_edit, "approve-code", "Or type its code", |s| &mut s.approve_code_edit), button("claim-code", "Continue", |s, _| s.claim_typed())));
     section("Use a device that’s signed in", rows)
 }
 
@@ -247,7 +247,7 @@ fn let_in(s: &State, w: f32) -> El {
         if cfg!(target_os = "android") && !on_tv() {
             rows.push(setting("Scan the code it’s showing", None, main_button("approve-scan", "Scan", |s, _| s.start_qr_scan(false))));
         }
-        rows.push(entry(text_field(&s.approve_code_edit, "approve-code", "Type the code it’s showing", |s| &mut s.approve_code_edit), button("approve-check", "Continue", |s, _| s.approve_pair_check())));
+        rows.push(entry(text_field(&s.approve_code_edit, "approve-code", "Type its code", |s| &mut s.approve_code_edit), button("approve-check", "Continue", |s, _| s.approve_pair_check())));
         rows.push(setting("Or show a code here", Some("For the other device to scan or type"), button("join-show", "Show code", |s, _| s.show_join_qr())));
         rows
     };
