@@ -1063,6 +1063,8 @@ impl Guide {
     /// Opens on a page by its name, for looking at one without clicking to it (`JASKTV_START`).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn start_on(&mut self, page: &str) {
+        // "game:<id>": the week with that game open.
+        self.chosen = page.strip_prefix("game:").map(str::to_string);
         self.view = match page { "tv" => View::Tv, "guide" => View::Guide, "channels" => View::Channels, "choose" => View::Choose, "picker" => View::Picker, _ => View::Sport };
         self.under = if matches!(self.view, View::Channels | View::Picker) { View::Tv } else { View::Sport };
     }
@@ -1333,6 +1335,43 @@ mod tests {
         let (few, many) = (nodes(200), nodes(4000));
         assert!(few > 50, "the channels are drawn: {few}");
         assert!(many < few * 2, "4,000 channels draw {many} shapes, 200 draw {few}");
+    }
+
+    /// A game pressed in the week opens under its line, pressed again or with Escape it closes, and the rest of the
+    /// week stays.
+    #[test]
+    fn a_game_opens_inside_the_week() {
+        let mut rt = runtime(View::Sport, (1440.0, 900.0), |g| {
+            let day = |n: i64| g.now + n * DAY;
+            let game = |id: &str, n: i64| Event { id: id.into(), sport: "nba".into(), title: format!("Game {id}"), start: day(n), days: 1, ..Default::default() };
+            g.sport = SportFeed { loaded: true, followed: vec!["nba".into()], sports: vec![SportInfo { key: "nba".into(), label: "NBA".into(), ..Default::default() }], events: vec![game("a", 1), game("b", 1), game("c", 1), game("d", 2)], ..Default::default() };
+            g.sport_at = f64::MAX;
+        });
+        fn at(rt: &rune::Runtime<State>, key: &str) -> Option<[f32; 4]> { rt.presented(key).map(|r| r.0) }
+        fn press(rt: &mut rune::Runtime<State>, id: &str) -> bool {
+            let r = at(rt, &format!("cell-{id}")).unwrap_or_else(|| panic!("no cell {id}"));
+            rt.pointer_move(r[0] + 20.0, r[1] + 20.0);
+            rt.pointer_down(r[0] + 20.0, r[1] + 20.0);
+            rt.pointer_up(r[0] + 20.0, r[1] + 20.0);
+            for _ in 0..90 { rt.frame(1.0 / 60.0); }
+            at(rt, "week-panel").is_some()
+        }
+        let below = at(&rt, "cell-c").unwrap()[1];
+        assert!(press(&mut rt, "a"));
+        let (cell, panel, third) = (at(&rt, "cell-a").unwrap(), at(&rt, "week-panel").unwrap(), at(&rt, "cell-c").unwrap());
+        assert!((cell[1] + cell[3] - panel[1]).abs() < 1.0, "the panel hangs from its cell: {cell:?} {panel:?}");
+        assert!(third[1] > below + 150.0 && third[1] >= panel[1] + panel[3] - 1.0, "the next line moved down: {third:?}");
+        assert!(press(&mut rt, "d") && rt.state.live.chosen.as_deref() == Some("d"));
+        assert!(!press(&mut rt, "d"));
+        assert!(press(&mut rt, "b"));
+        assert!(rt.state.close_week_game() && !rt.state.close_week_game());
+        // One low in the week brings its whole panel into view.
+        rt.state.live.sport.events = (0..11).map(|n| Event { id: format!("g{n}"), sport: "nba".into(), title: format!("Game {n}"), start: rt.state.live.now + DAY, days: 1, ..Default::default() }).collect();
+        rt.set_viewport((1240.0, 560.0), 1.0);
+        for _ in 0..5 { rt.frame(1.0 / 60.0); }
+        assert!(press(&mut rt, "g3"));
+        let panel = at(&rt, "week-panel").unwrap();
+        assert!(panel[1] > 0.0 && panel[1] + panel[3] <= 561.0, "in view: {panel:?}");
     }
 
     /// What core said, in place of asking it.

@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
-use std::io::{BufWriter, Write};
+use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -109,6 +109,18 @@ fn view_path(dir: &Path, key: &str) -> PathBuf {
     dir.join(format!("{}.json", key_hash(name)))
 }
 
+/// Live's windows were once a file each, up to 14 MB of them: removes any that aren't the one file they share now.
+fn drop_old_windows(dir: &Path) {
+    let live = view_path(dir, "live?");
+    for path in std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| *p != live) {
+        let mut start = Vec::new();
+        let read = std::fs::File::open(&path).and_then(|f| f.take(64).read_to_end(&mut start));
+        if read.is_ok() && String::from_utf8_lossy(&start).starts_with(&format!("{{\"version\":{VERSION},\"key\":\"live?")) {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
 fn read_view(dir: &Path, key: &str) -> Option<Value> {
     let bytes = std::fs::read(view_path(dir, key)).ok()?;
     let envelope: ViewEnvelope = serde_json::from_slice(&bytes).ok()?;
@@ -140,6 +152,7 @@ impl ViewCache {
             let _ = std::thread::Builder::new()
                 .name("jasktv-view-cache".into())
                 .spawn(move || {
+                    drop_old_windows(&dir);
                     let (lock, ready) = &*pending;
                     // What each file was last written with, as a hash: the pages themselves can be large.
                     let mut written: HashMap<PathBuf, u64> = HashMap::new();
@@ -229,6 +242,26 @@ mod tests {
         }
         assert!(cache.get("live?from=1000").is_none(), "the old window is gone, not shown for the new one");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_lives_old_windows_are_dropped() {
+        let dir = std::env::temp_dir().join(format!("jasktv-old-windows-{}-{}", std::process::id(), now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let save = |path: PathBuf, key: &str| {
+            let v = ViewEnvelope { version: VERSION, key: key.into(), saved_at: 1, body: Value::Null };
+            std::fs::write(path, serde_json::to_vec(&v).unwrap()).unwrap();
+        };
+        save(dir.join("old.json"), "live?from=1000");
+        save(view_path(&dir, "live?from=2000"), "live?from=2000");
+        save(view_path(&dir, "live/on"), "live/on");
+        save(view_path(&dir, "home/movies"), "home/movies");
+        drop_old_windows(&dir);
+        assert!(!dir.join("old.json").exists());
+        for key in ["live?from=2000", "live/on", "home/movies"] {
+            assert!(read_view(&dir, key).is_some(), "{key}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

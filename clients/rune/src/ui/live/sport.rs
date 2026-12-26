@@ -28,6 +28,9 @@ impl Guide {
             .or_else(|| list.iter().find(|e| !e.done).copied()).or_else(|| list.first().copied())
     }
 
+    /// Whether a game is the one open in the week.
+    fn is_open(&self, p: Page, e: Ev) -> bool { opens_in_place(p) && !self.day_mode && self.chosen.as_ref() == Some(&e.id) && !self.is_meeting(&e.sport) }
+
     /// The race weekend on now or next, and its sessions.
     fn weekend(&self, sport: &str) -> Vec<Ev<'_>> {
         let Some(next) = self.sport.events.iter().filter(|e| e.sport == sport && !e.done).min_by_key(|e| e.start) else { return vec![] };
@@ -46,6 +49,16 @@ fn about(s: &State, e: Ev) -> String {
     } else if let Some(x) = e.session.as_ref().filter(|_| g.is_meeting(&e.sport) || e.sport == "ufc") { parts.push(x.clone()); }
     if e.live && e.days <= 1 && e.sides.len() == 2 && !e.untimed { parts.push(format!("started {}", clock(e.start))); }
     parts.join(", ")
+}
+
+/// Whether the week has room for a game's panel; without, a game opens on its own page.
+fn opens_in_place(p: Page) -> bool { !p.tv() && p.width >= 820.0 }
+
+/// A game pressed in the week: opened in place where there's room, or closed again.
+fn open_in_week(s: &mut State, id: &str, p: Page, tx: &mut Tx) {
+    if !opens_in_place(p) { return choose(s, id, p, tx); }
+    s.live.more.remove(OPEN_WAYS);
+    if s.live.chosen.take().is_none_or(|was| was != id) { s.live.chosen = Some(id.to_string()); tx.scroll_into_view("week-panel"); }
 }
 
 fn choose(s: &mut State, id: &str, p: Page, tx: &mut Tx) {
@@ -73,6 +86,8 @@ pub(super) fn page(s: &State, w: f32, h: f32) -> El {
     if !g.day_mode { week = week.child(week_grid(s, p)); }
     if let Some(later) = after_that(s, p) { week = week.child(later); }
     page = page.child(week);
+    // The week says it all; a day has its list, and a panel beside it.
+    if !g.day_mode { return page; }
     let day = g.shown_day();
     let list = g.on(day, only);
     let mut rows = col().w(p.main()).gap(8.0)
@@ -159,14 +174,14 @@ fn week_grid(s: &State, p: Page) -> El {
     let line = || el().w_full().h(1.0).fill(white(0.12));
     let mut head = row().w_full().h(40.0).child(el().w(lead));
     for d in today..today + 7 {
-        let on = d == g.shown_day();
+        let on = d == today;
         let ink = if on { Color::BLACK } else { c(INK) };
         // "Sun 27" where a day has no room for "Tomorrow 27 Dec".
         let slim = day_w < 110.0;
         let name = if (day_w < 140.0 && d - today > 1) || (slim && d > today) { &weekday(d)[..3] } else { day_name(d, today) };
         let date = if slim { date_number(d).to_string() } else { date_short(d) };
         head = head.child(row().key(format!("week-day-{d}")).w(day_w).h_full().px(10.0).gap(6.0).items_center().corners([9.0, 9.0, 0.0, 0.0]).fill(if on { c(PAPER) } else { white(0.0) }).hover_fill(if on { c(PAPER) } else { white(0.07) }).press_fill(if on { c(PAPER) } else { white(0.14) })
-            .cursor(Cursor::Pointer).stop().on_press(move |s: &mut State, tx: &mut Tx| { s.live.day = Some(d); s.live.chosen = None; tx.instant(); })
+            .cursor(Cursor::Pointer).stop().on_press(move |s: &mut State, tx: &mut Tx| { s.live.day = Some(d); s.live.day_mode = true; s.live.chosen = None; tx.instant(); })
             .child(label(name, 14.0, 700.0, ink)).child(label(date, 12.0, 400.0, if on { black(0.6) } else { c(DIM) }).truncate().shrink()));
     }
     let mut grid = col().w_full().child(head).child(line());
@@ -182,47 +197,104 @@ fn week_grid(s: &State, p: Page) -> El {
             let (first, last) = (all.iter().map(|x| x.day()).min().unwrap_or(0), all.iter().map(|x| x.last_day()).max().unwrap_or(0));
             if last < today || first >= today + 7 || all.iter().all(|x| x.done) { continue; }
             let (from, to) = (first.max(today) - today, last.min(today + 6) - today);
-            bars.push(row().h(50.0).pl(from as f32 * day_w + 4.0).child(span_bar(s, &all, info, (to - from + 1) as f32 * day_w - 8.0)));
+            let e = all.iter().find(|e| e.live).or_else(|| all.iter().filter(|e| !e.done).min_by_key(|e| e.start)).copied().unwrap_or(all[0]);
+            let open = !info.meeting && g.is_open(p, e);
+            bars.push(row().key(format!("bar-{}", e.meeting.as_deref().unwrap_or(&e.id))).h(50.0).items_start().pl(from as f32 * day_w + 4.0).child(span_bar(s, e, info, (to - from + 1) as f32 * day_w - 8.0, open)));
+            if open { bars.push(week_panel(s, e, day_w * 7.0 - 8.0)); }
         }
         let games: Vec<Vec<Ev>> = (0..7).map(|n| g.on(today + n, Some(key)).into_iter().filter(|e| e.days <= 1 && !info.meeting && !(e.untimed && !e.live)).collect()).collect();
         if bars.is_empty() && games.iter().all(|d| d.is_empty()) { continue; }
-        let name = col().w(lead).justify_center().gap(6.0).py(8.0)
+        let name = col().w(lead).gap(6.0).py(10.0)
             .children(info.logo.is_some().then(|| row().child(image(s, info.logo.as_deref(), 44.0, 40.0)))).child(label(info.label.clone(), 14.0, 600.0, c(INK)).wrap().max_lines(2));
-        // Only bars: they stand beside the name, with no empty days under them.
-        if games.iter().all(|d| d.is_empty()) {
-            grid = grid.child(row().w_full().min_h(62.0).items_center().child(name).child(col().py(6.0).children(bars))).child(line());
-            continue;
-        }
-        let mut days = row().w_full().items_stretch().child(name);
-        for (n, list) in games.iter().enumerate() {
-            days = days.child(day_cell(s, list, today + n as i64, day_w, key, n == 0 && g.shown_day() == today));
-        }
-        let mut band = col().w_full();
-        if !bars.is_empty() { band = band.child(col().pl(lead).pt(6.0).children(bars)); }
-        grid = grid.child(band.child(days)).child(line());
+        let mut band = col().w(p.width - lead);
+        if !bars.is_empty() { band = band.child(col().w_full().pt(6.0).pb(if games.iter().all(|d| d.is_empty()) { 6.0 } else { 0.0 }).children(bars)); }
+        grid = grid.child(row().w_full().min_h(62.0).items_start().child(name).child(band.children(game_lines(s, p, &games, day_w, key)))).child(line());
     }
     grid
 }
 
-fn day_cell(s: &State, list: &[Ev], day: i64, w: f32, sport: &str, shade: bool) -> El {
+/// A sport's games as lines across the week, so that the open one's panel fits between two of them.
+fn game_lines(s: &State, p: Page, games: &[Vec<Ev>], day_w: f32, sport: &str) -> Vec<El> {
     const MOST: usize = 12;
-    let g = &s.live;
-    let two = w >= 128.0;
-    let cell_w = if two { (w - 13.0) / 2.0 } else { w - 8.0 };
-    let mut b = col().w(w).px(4.0).py(8.0).gap(5.0).fill(white(if shade { 0.045 } else { 0.0 }));
-    for pair in list[..list.len().min(MOST)].chunks(if two { 2 } else { 1 }) {
-        b = b.child(row().gap(5.0).children(pair.iter().map(|e| game_cell(s, e, cell_w))));
+    let today = s.live.today();
+    let across = if day_w >= 128.0 { 2 } else { 1 };
+    let cell_w = if across == 2 { (day_w - 13.0) / 2.0 } else { day_w - 8.0 };
+    let shade = |n: usize| white(if n == 0 { 0.045 } else { 0.0 });
+    let lines = games.iter().map(|d| d.len().min(MOST).div_ceil(across)).max().unwrap_or(0);
+    let mut out = Vec::new();
+    for l in 0..lines {
+        let here = |d: &'_ Vec<Ev<'_>>| -> std::ops::Range<usize> { let n = d.len().min(MOST); (l * across).min(n)..((l + 1) * across).min(n) };
+        let open = games.iter().flat_map(|d| &d[here(d)]).copied().find(|e| s.live.is_open(p, e));
+        let (above, below) = (if l == 0 { 8.0 } else { 2.5 }, if l + 1 == lines { 8.0 } else { 2.5 });
+        out.push(row().key(format!("line-{sport}-{l}")).w_full().items_stretch().children(games.iter().enumerate().map(|(n, d)| {
+            // The open game's cell reaches down to its panel.
+            el().w(day_w).px(4.0).pt(above).pb(if open.is_some() { 0.0 } else { below }).fill(shade(n)).child(row().items_start().gap(5.0).children(d[here(d)].iter().map(|e| {
+                let on = open.is_some_and(|o| o.id == e.id);
+                game_cell(s, e, cell_w, on).h(if on { 54.0 + below } else { 54.0 })
+            })))
+        })));
+        if let Some(e) = open { out.push(week_panel(s, e, day_w * 7.0 - 8.0)); }
     }
-    if list.len() > MOST {
-        let k = sport.to_string();
-        b = b.child(el().key(format!("cell-more-{sport}-{day}")).h(28.0).px(10.0).radius(8.0).center().hover_fill(white(0.1)).cursor(Cursor::Pointer).child(label(format!("{} more", list.len() - MOST), 12.0, 600.0, c(DIM)))
-            .stop().on_press(move |s: &mut State, tx: &mut Tx| { s.live.day = Some(day); s.live.only = Some(k.clone()); s.live.day_mode = true; tx.instant(); }));
+    if games.iter().any(|d| d.len() > MOST) {
+        out.push(row().w_full().pb(8.0).children(games.iter().enumerate().map(|(n, d)| {
+            let (k, day) = (sport.to_string(), today + n as i64);
+            el().w(day_w).px(4.0).children((d.len() > MOST).then(|| el().key(format!("cell-more-{sport}-{day}")).w_full().h(28.0).radius(8.0).center().hover_fill(white(0.1)).cursor(Cursor::Pointer).child(label(format!("{} more", d.len() - MOST), 12.0, 600.0, c(DIM)))
+                .stop().on_press(move |s: &mut State, tx: &mut Tx| { s.live.day = Some(day); s.live.only = Some(k.clone()); s.live.day_mode = true; tx.instant(); })))
+        })));
     }
-    let _ = g;
-    b
+    out
 }
 
-fn game_cell(s: &State, e: Ev, w: f32) -> El {
+/// The fill of the open game's cell and its panel, one shape.
+const OPEN_FILL: u32 = 0x2E2E2E;
+
+/// The week's open game: its score, and its ways to watch beside it, under the line it's in.
+fn week_panel(s: &State, e: Ev, w: f32) -> El {
+    let g = &s.live;
+    let when = if e.live || e.untimed { about(s, e) } else if e.done { format!("{}, ended", about(s, e)) } else {
+        let day = day_of(e.start);
+        format!("{}, {} {}", about(s, e), match day - g.today() { 0 => "today".to_string(), 1 => "tomorrow".into(), _ => weekday(day).to_string() }, clock(e.start))
+    };
+    let mut head = row().w_full().h(38.0).gap(12.0).items_center().child(label(e.title.clone(), 17.0, 700.0, c(INK)).truncate().shrink()).child(label(when, 13.0, 400.0, c(DIM)).truncate().shrink()).child(el().grow(1.0));
+    if e.sides.iter().any(|x| !x.lines.is_empty()) || g.sport_info(&e.sport).is_some_and(|i| i.teams) {
+        let id = e.id.clone();
+        head = head.child(pick("panel-more".into(), "Score and table", false).stop().on_press(move |s: &mut State, tx: &mut Tx| { s.live.game_tab = 0; s.live_view(View::Game(id.clone()), tx); }));
+    }
+    head = head.child(el().key("week-panel-close").size(36.0, 36.0).radius(18.0).center().hover_fill(white(0.14)).press_fill(white(0.24)).cursor(Cursor::Pointer).help("Close").child(icon(&icons::CLOSE, 16.0).color(white(0.8)))
+        .stop().on_press(|s: &mut State| s.live.chosen = None));
+    // The best way first, then the rest and the reminders, in columns.
+    let picture = if w > 950.0 { 290.0 } else { 230.0 };
+    let room = w - 32.0 - picture - 16.0;
+    let across = if room > 900.0 { 3 } else { 2 };
+    let each = ((room - 8.0 * (across - 1) as f32) / across as f32).floor();
+    let remind = reminders(s, e);
+    let best = e.best();
+    let list: Vec<&Way> = best.into_iter().chain(e.ways.iter().filter(|w| best.is_none_or(|b| !std::ptr::eq(b, *w)))).collect();
+    let fits = 3 * across - remind.len();
+    let most = if list.len() <= fits || g.more.contains(OPEN_WAYS) { list.len() } else { fits - 1 };
+    let mut lines: Vec<El> = list[..most].iter().enumerate().map(|(n, w)| way_line(e, w, n == 0 && best.is_some(), n)).collect();
+    if list.len() > most {
+        lines.push(line(Line { key: "week-panel-more".into(), title: format!("{} more", list.len() - most), sub: String::new(), note: None, first: false, play: false })
+            .stop().on_press(|s: &mut State| { s.live.more.insert(OPEN_WAYS.into()); }));
+    }
+    lines.extend(remind);
+    let mut side = col().w(room).gap(8.0);
+    if best.is_none() {
+        let words = if e.done { if list.is_empty() { Some("This has finished.") } else { None } } else { Some("None of your streams or channels has it yet. They’re often named on the day.") };
+        side = side.children(words.map(|t| label(t, 14.0, 400.0, c(DIM)).wrap().py(6.0)));
+    }
+    let mut lines = lines.into_iter().peekable();
+    while lines.peek().is_some() {
+        side = side.child(row().w_full().gap(8.0).items_stretch().children(lines.by_ref().take(across).map(|l| el().w(each).child(l))));
+    }
+    el().key("week-panel").w_full().px(4.0).pb(8.0).child(col().w(w).px(16.0).pt(10.0).pb(16.0).gap(10.0).radius(12.0).fill(c(OPEN_FILL)).child(head)
+        .child(row().w_full().gap(16.0).items_start().child(el().w(picture).child(poster(s, e, picture * 0.52, picture / 400.0, 12.0))).child(side)))
+}
+
+/// In `Guide::more` when the open game shows all its ways.
+const OPEN_WAYS: &str = "week-panel-ways";
+
+fn game_cell(s: &State, e: Ev, w: f32, open: bool) -> El {
     let have = e.best().is_some() && !e.done;
     let (a, b) = clock_parts(e.start);
     let words = if e.done { "Result".to_string() } else if e.live { e.score().unwrap_or_else(|| "Live".into()) } else { format!("{a}{b}") };
@@ -233,23 +305,22 @@ fn game_cell(s: &State, e: Ev, w: f32) -> El {
     else { badges = badges.h(26.0).items_center().child(label(e.title.clone(), 12.0, 600.0, c(INK)).truncate().max_w(w - 10.0)); }
     if e.done { badges = badges.opacity(0.45); }
     let (id, day) = (e.id.clone(), e.day());
-    let mut cell = col().key(format!("cell-{}", e.id)).w(w).h(54.0).radius(9.0).gap(4.0).justify_center().cursor(Cursor::Pointer).help(e.title.clone())
+    let mut cell = col().key(format!("cell-{}", e.id)).w(w).radius(9.0).gap(4.0).justify_center().cursor(Cursor::Pointer).help(e.title.clone())
         .child(badges)
         .child(row().h(15.0).gap(5.0).justify_center().items_center().children((have && !e.live).then(|| dot(GREEN, 6.0))).child(label(words, 12.0, if have || e.live { 600.0 } else { 500.0 }, ink).truncate().max_w(w - 10.0)));
-    cell = if e.live { cell.fill(c(RED_FILL)).hover_fill(c(0x381B1D)).press_fill(c(0x452124)).border(2.0, c(RED)) } else if have { cell.fill(c(0x202020)).hover_fill(c(0x2C2C2C)).press_fill(c(0x363636)) } else { cell.hover_fill(white(0.08)).press_fill(white(0.15)) };
+    cell = if open { cell.corners([9.0, 9.0, 0.0, 0.0]).fill(c(OPEN_FILL)).hover_fill(c(0x303030)).press_fill(c(0x3A3A3A)) } else if e.live { cell.fill(c(RED_FILL)).hover_fill(c(0x381B1D)).press_fill(c(0x452124)).border(2.0, c(RED)) } else if have { cell.fill(c(0x202020)).hover_fill(c(0x2C2C2C)).press_fill(c(0x363636)) } else { cell.hover_fill(white(0.08)).press_fill(white(0.15)) };
     cell.stop().on_press(move |s: &mut State, tx: &mut Tx| {
         s.live.day = Some(day);
         let p = s.live_width();
-        choose(s, &id, p, tx);
+        open_in_week(s, &id, p, tx);
     })
 }
 
 /// A Test or a race weekend across its days.
-fn span_bar(s: &State, all: &[Ev], info: &SportInfo, w: f32) -> El {
-    let e = all.iter().find(|e| e.live).or_else(|| all.iter().filter(|e| !e.done).min_by_key(|e| e.start)).copied().unwrap_or(all[0]);
+fn span_bar(s: &State, e: Ev, info: &SportInfo, w: f32, open: bool) -> El {
     let have = e.best().is_some();
-    let mut r = row().key(format!("span-{}", e.meeting.as_deref().unwrap_or(&e.id))).w(w).h(46.0).px(14.0).gap(12.0).radius(10.0).items_center().cursor(Cursor::Pointer);
-    r = if e.live { r.fill(c(RED_FILL)).hover_fill(c(0x381B1D)).press_fill(c(0x452124)).border(2.0, c(RED)) } else { r.fill(c(0x202020)).hover_fill(c(0x2C2C2C)).press_fill(c(0x363636)) };
+    let mut r = row().key(format!("span-{}", e.meeting.as_deref().unwrap_or(&e.id))).w(w).h(if open { 50.0 } else { 46.0 }).px(14.0).gap(12.0).radius(10.0).items_center().cursor(Cursor::Pointer);
+    r = if open { r.corners([10.0, 10.0, 0.0, 0.0]).fill(c(OPEN_FILL)).hover_fill(c(0x303030)).press_fill(c(0x3A3A3A)) } else if e.live { r.fill(c(RED_FILL)).hover_fill(c(0x381B1D)).press_fill(c(0x452124)).border(2.0, c(RED)) } else { r.fill(c(0x202020)).hover_fill(c(0x2C2C2C)).press_fill(c(0x363636)) };
     for x in e.sides.iter().filter(|x| x.logo.is_some()) { r = r.child(crest(s, x, 30.0, 30.0)); }
     // A narrow bar keeps the names and the score, and leaves out which Test and which day.
     let slim = w < 520.0;
@@ -269,7 +340,7 @@ fn span_bar(s: &State, all: &[Ev], info: &SportInfo, w: f32) -> El {
         if meeting { s.live.only = Some(sport.clone()); s.live.chosen = Some(id.clone()); tx.instant(); return; }
         s.live.day = None;
         let p = s.live_width();
-        choose(s, &id, p, tx);
+        open_in_week(s, &id, p, tx);
     })
 }
 
@@ -624,6 +695,14 @@ fn table_view(s: &State, e: Ev, w: f32) -> El {
 
 impl State {
     /// How Live TV is laid out right now, for a press that opens a page on a narrow window and a panel on a wide one.
+    /// Closes the week's open game; false when none is.
+    pub(crate) fn close_week_game(&mut self) -> bool {
+        let (p, g) = (self.live_width(), &self.live);
+        let open = g.view == View::Sport && g.sheet.is_none() && g.chosen.as_ref().and_then(|id| g.event(id)).is_some_and(|e| g.is_open(p, e));
+        if open { self.live.chosen = None; }
+        open
+    }
+
     pub(super) fn live_width(&self) -> Page { Page::of(PAGE_W.with(|w| w.get())) }
 
     fn load_table(&mut self, sport: &str) {

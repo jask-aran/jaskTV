@@ -135,10 +135,11 @@ impl WhatsOn {
             self.ask();
         }
         let held = self.answer.lock().unwrap().clone();
-        // Other regions' or sports' answer isn't one; the last launch's is, until this launch has its own.
+        // The last launch's answer is one, until this launch has its own.
         let mut v = match held {
             Some((_, c, v)) if c == choices => (*v).clone(),
-            Some(_) => json!({"listings": []}),
+            // Other sports or countries were chosen since: what it has of them, until there's an answer for these.
+            Some((_, _, v)) => still_wanted((*v).clone(), &choices.sports),
             None => core.api.views.get(VIEW).unwrap_or_else(|| json!({"listings": []})),
         };
         v["loading"] = json!(!current);
@@ -432,6 +433,32 @@ fn codes(v: Option<&Value>) -> Vec<String> {
         Some(Value::String(t)) => serde_json::from_str(t).unwrap_or_default(),
         Some(v) => serde_json::from_value(v.clone()).unwrap_or_default(),
         None => Vec::new(),
+    }
+}
+
+/// An answer made for other choices, with only the sports now followed.
+fn still_wanted(mut v: Value, sports: &[String]) -> Value {
+    let wanted = |x: &Value| x["sport"].as_str().is_some_and(|s| sports.iter().any(|w| w == s));
+    for list in ["listings", "later"] {
+        if let Some(l) = v[list].as_array_mut() {
+            l.retain(wanted);
+        }
+    }
+    if let Some(feeds) = v["side_feeds"].as_object_mut() {
+        feeds.retain(|s, _| sports.contains(s));
+    }
+    v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_dropped_sport_goes_at_once_and_the_rest_stays() {
+        let v = json!({"listings": [{"sport": "nba"}, {"sport": "ufc"}], "later": [{"sport": "ufc"}], "side_feeds": {"nba": [], "ufc": []}});
+        let v = still_wanted(v, &["nba".to_string(), "f1".to_string()]);
+        assert_eq!(v, json!({"listings": [{"sport": "nba"}], "later": [], "side_feeds": {"nba": []}}));
     }
 }
 
