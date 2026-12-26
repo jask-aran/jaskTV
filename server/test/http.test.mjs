@@ -94,3 +94,24 @@ test("a body is read no further than its limit", async () => {
   assert.ok(sent < 10, `${sent} pieces read`);
   assert.equal((await post(fakeEnv(), "/v1/auth/login", "é".repeat(5000))).status, 413, "counted in bytes");
 });
+
+test("the admin page's cookie: made from the token, own origin only, ends with its time or the token", async () => {
+  const env = fakeEnv({ ADMIN_TOKEN: "admin-token-for-tests" });
+  const origin = { origin: HOST };
+  assert.equal((await send(env, "GET", "/v1/admin/users")).status, 401);
+  assert.equal((await post(env, "/v1/admin/session", { token: "nope" }, origin)).status, 401);
+  assert.equal((await post(env, "/v1/admin/session", { token: env.ADMIN_TOKEN }, { origin: "https://evil.example" })).status, 403);
+  const set = (await post(env, "/v1/admin/session", { token: env.ADMIN_TOKEN }, origin)).headers.get("set-cookie");
+  assert.match(set, /^__Host-jasktv-admin=.*; Path=\/; Max-Age=43200; HttpOnly; Secure; SameSite=Strict$/);
+  assert.ok(!set.includes(env.ADMIN_TOKEN));
+  const cookie = set.split(";")[0];
+  assert.equal((await send(env, "GET", "/v1/admin/users", undefined, { cookie })).status, 200);
+  const user = "/v1/admin/users/00000000-0000-0000-0000-000000000000";
+  assert.equal((await send(env, "DELETE", user, undefined, { cookie })).status, 403, "a write with no origin");
+  assert.equal((await send(env, "DELETE", user, undefined, { cookie, ...origin })).status, 404);
+  assert.equal((await send(env, "DELETE", user, undefined, { authorization: `Bearer ${env.ADMIN_TOKEN}` })).status, 404, "scripts keep the token");
+  const [name, value] = cookie.split("=");
+  const later = `${name}=${Number(value.split(".")[0]) + 1000}.${value.split(".")[1]}`;
+  assert.equal((await send(env, "GET", "/v1/admin/users", undefined, { cookie: later })).status, 401, "a changed end time");
+  assert.equal((await send({ ...env, ADMIN_TOKEN: "another" }, "GET", "/v1/admin/users", undefined, { cookie })).status, 401);
+});

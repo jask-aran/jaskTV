@@ -1,0 +1,7 @@
+# The control panel holds the account key while it's open: only its own scripts may run, and no page may frame it.
+# connect-src stays open because "Add an add-on" reads the add-on's manifest from wherever it is.
+/*
+  Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self' https: http: wss: ws:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'
+  X-Content-Type-Options: nosniff
+  X-Frame-Options: DENY
+  Referrer-Policy: no-referrer
