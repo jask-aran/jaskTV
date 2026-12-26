@@ -256,6 +256,11 @@ pub fn key_mark(key: &AccountKey) -> String {
     hmac_sha256(key, b"file\0which key")[..20].iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Whether [key] is the one [vault] says is the account's. A vault from before keys were marked says nothing against it.
+pub fn is_vault_key(vault: &str, key: &AccountKey) -> bool {
+    vault.split('|').nth(2).is_none_or(|mark| mark.is_empty() || mark == key_mark(key))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -269,6 +274,17 @@ mod tests {
         assert_eq!(unwrap_recovery(sealed, "7K3M-Q9TB-0000-1111-ZZZ0"), None);
         assert_eq!(unwrap_recovery(sealed, "7K3M"), None);
         assert_eq!(key_mark(&key), "c78cc4324d06e8311e056dd31ea3bda25ae65d43");
+    }
+
+    #[test]
+    fn a_vault_knows_its_key() {
+        let (key, other) = (new_account_key(), new_account_key());
+        let vault = format!("|jv1:r|{}", key_mark(&key));
+        assert!(is_vault_key(&vault, &key));
+        assert!(!is_vault_key(&vault, &other));
+        for unmarked in ["", "jk1:p|jv1:r", "|jv1:r|"] {
+            assert!(is_vault_key(unmarked, &other));
+        }
     }
 
     /// What the account's pairing page sealed for a TV opens on it, with the key pair here being a made-up TV's.

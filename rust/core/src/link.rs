@@ -331,6 +331,8 @@ pub struct Link {
     /// The live pairing code, if one is showing (in memory only: a restart forgets it, by design).
     pairing: Mutex<Option<PairingCode>>,
     account_pair: Mutex<Option<(String, String, i64)>>,
+    /// Sent when asking for an emailed code and with the code, which only counts with it. Made at each start.
+    code_asker: String,
     /// When someone last looked at a page that shows the sign-in code (see [Link::want_code]).
     code_wanted: Mutex<Option<Instant>>,
     /// Signed in by an emailed code, without the key to the account's data yet, and the vault that has it (see
@@ -420,6 +422,7 @@ impl Link {
             position_flusher: std::sync::Once::new(),
             pairing: Mutex::new(None),
             account_pair: Mutex::new(None),
+            code_asker: crypto::random_secret(24),
             code_wanted: Mutex::new(None),
             locked: Mutex::new(None),
             run_wake: Mutex::new(()),
@@ -746,7 +749,7 @@ impl Link {
     }
 
     pub fn request_code(&self, email: &str) -> Result<serde_json::Value, String> {
-        self.account_client()?.request_code(email).map_err(|e| e.message)?;
+        self.account_client()?.request_code(email, &self.code_asker).map_err(|e| e.message)?;
         Ok(serde_json::json!({ "ok": true }))
     }
 
@@ -760,7 +763,7 @@ impl Link {
         let client = self.account_client()?;
         self.leave_locked();
         let signed = client
-            .sign_in_by_code(email, code, &self.name(), self.device_kind())
+            .sign_in_by_code(email, code, &self.code_asker, &self.name(), self.device_kind())
             .map_err(|e| e.message)?;
         let me = match client.me(&signed.token) {
             Ok(me) => me,
@@ -1466,6 +1469,18 @@ impl Link {
                             return;
                         }
                     };
+                    // A device with an old key (the account was started again since) would have this one write what no
+                    // other device can open.
+                    let right = client.me(&r.token).map(|me| crypto::is_vault_key(me["vault"].as_str().unwrap_or(""), &account_key));
+                    if !matches!(right, Ok(true)) {
+                        let _ = client.sign_out(&r.token);
+                        self.set_status(Status::Waiting(match right {
+                            Ok(_) => "The device that approved this has an old key. Sign out and in again there first.".into(),
+                            Err(e) => format!("Can't finish signing in: {e}. Showing a new code…"),
+                        }));
+                        self.wait_run(Duration::from_secs(8));
+                        return;
+                    }
                     let previous = self.saved.lock().unwrap().clone();
                     {
                         let mut s = self.saved.lock().unwrap();

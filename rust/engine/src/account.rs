@@ -162,11 +162,15 @@ impl AccountClient {
         }
     }
 
-    pub fn request_code(&self, email: &str) -> Result<serde_json::Value, AccountError> { self.call("POST", "/v1/auth/code-request", None, Some(json!({ "email": email.trim() }))) }
+    /// Emails a code to sign in with. [asker] is a secret of this device's, sent again with the code: nobody else can use
+    /// the code up or put another in its place.
+    pub fn request_code(&self, email: &str, asker: &str) -> Result<serde_json::Value, AccountError> {
+        self.call("POST", "/v1/auth/code-request", None, Some(json!({ "email": email.trim(), "asker": asker })))
+    }
 
     /// Signs in with the emailed code, making the account when the address has none.
-    pub fn sign_in_by_code(&self, email: &str, code: &str, name: &str, kind: &str) -> Result<SignIn, AccountError> {
-        self.call("POST", "/v1/auth/code", None, Some(json!({ "email": email.trim(), "code": code, "device": { "name": name, "kind": kind } })))
+    pub fn sign_in_by_code(&self, email: &str, code: &str, asker: &str, name: &str, kind: &str) -> Result<SignIn, AccountError> {
+        self.call("POST", "/v1/auth/code", None, Some(json!({ "email": email.trim(), "code": code, "asker": asker, "device": { "name": name, "kind": kind } })))
     }
 
     /// Keeps the locked account key. False when there's one already and [replace] isn't set.
