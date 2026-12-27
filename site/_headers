@@ -1,0 +1,9 @@
+/*
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: strict-origin-when-cross-origin
+/site/fonts/*
+  Cache-Control: public, max-age=31536000, immutable
+/site/demo/art/*
+  Cache-Control: public, max-age=604800
+/site/demo/clips/*
+  Cache-Control: public, max-age=604800

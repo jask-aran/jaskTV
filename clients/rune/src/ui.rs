@@ -851,7 +851,7 @@ fn header() -> f32 { CHROME_STATE.with(|s| { let c = &s.chrome;  c.get().header 
 /// without an APK/emulator round-trip. Inert on Android (already phone/TV by width and touch).
 pub(crate) fn forced_phone() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("JASKTV_PHONE").is_ok_and(|v| v != "0"))
+    *ON.get_or_init(|| crate::launch_option("PHONE").is_some_and(|v| v != "0"))
 }
 /// Pure core of [`phone_layout`]: on Android, before the first view has installed
 /// CHROME, the default `tv: false` is not evidence of a phone, so early warm/preload
@@ -872,7 +872,7 @@ pub(crate) fn desktop_layout() -> bool {
 /// sidebar, TV keyboard/context model) in the normal window so it can be checked live.
 fn forced_tv() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("JASKTV_TV").is_ok_and(|v| v != "0" && !v.is_empty()))
+    *ON.get_or_init(|| crate::launch_option("TV").is_some_and(|v| v != "0" && !v.is_empty()))
 }
 /// Top padding a page adds inside its scroll content to clear the header over it
 /// (see `Chrome.page_top`): `browse` pins the content viewport at
@@ -5823,7 +5823,7 @@ fn version_label(cp: &MovieCopy) -> String {
 
 /// "3 days ago", "5 months ago", from a unix time in seconds.
 fn ago(t: i64) -> Option<String> {
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() as i64;
+    let now = crate::net::wall_ms() / 1000;
     let days = (now - t) / 86_400;
     if t <= 0 || days < 0 { return None; }
     Some(match days { 0 => "today".into(), 1 => "yesterday".into(), d if d < 31 => format!("{d} days ago"), d if d < 365 => format!("{} months ago", (d / 30).max(1)),

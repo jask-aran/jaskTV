@@ -1,0 +1,78 @@
+/* A room with one screen in it: daylight round a computer, lights down for the TV, a lamp on for the phone. The type is
+   as wide as the screen it talks about. */
+@font-face { font-family: Archivo; src: url(fonts/archivo.woff2) format("woff2"); font-weight: 100 900; font-stretch: 62% 125%; font-display: swap; }
+:root {
+  --day: #c9d3d9; --lamp: #6d5a78; --night: #000; --ink: #0c1722; --light: #fff;
+  --wall: var(--day); --text: var(--ink); --soft: #3a4a57; --stretch: 100%;
+}
+[data-scene=tv], [data-scene=remote] { --wall: var(--night); --text: var(--light); --soft: #b9c1c9; --stretch: 125%; }
+[data-scene=phone] { --wall: var(--lamp); --text: var(--light); --soft: #ebe2f0; --stretch: 70%; }
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; }
+body { margin: 0; font: 400 18px/1.5 Archivo, "Helvetica Neue", Arial, sans-serif; color: var(--text); background: var(--wall); transition: background-color .9s ease, color .5s ease; }
+h1, h2, p, dl, dd { margin: 0; }
+a { color: inherit; }
+:focus-visible { outline: 3px solid currentColor; outline-offset: 3px; }
+header, .hero, .works, .get, footer { width: min(1240px, 100% - 48px); margin-inline: auto; }
+
+header { display: flex; justify-content: space-between; align-items: center; padding: 22px 0; }
+header nav { display: flex; align-items: center; gap: 24px; }
+header nav a:not(.button) { text-decoration: none; font-weight: 600; }
+.mark { font-weight: 900; font-stretch: 125%; font-size: 21px; text-decoration: none; letter-spacing: -.01em; }
+.button { display: inline-block; background: var(--text); color: var(--wall); font-weight: 650; text-decoration: none; padding: 10px 20px; border-radius: 99px; transition: background-color .5s, color .5s; }
+.button.big { padding: 17px 30px; font-size: 19px; }
+.button.quiet { background: none; color: var(--text); box-shadow: inset 0 0 0 2px currentColor; }
+
+.hero { padding: 7vh 0 5vh; display: grid; grid-template-columns: 1.55fr 1fr; gap: 24px 64px; align-items: end; }
+h1 { font-size: clamp(42px, 6.3vw, 92px); line-height: .96; letter-spacing: -.035em; font-weight: 780; font-stretch: 112%; text-wrap: balance; }
+.hero p { font-size: 20px; color: var(--soft); max-width: 34ch; padding-bottom: 8px; }
+
+/* The show: the stage stays put while the steps go by behind it. */
+.show { position: relative; }
+.stage { position: sticky; top: 0; height: 100vh; height: 100svh; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 26px; padding: 20px 24px; overflow: clip; overflow-clip-margin: 120px; }
+.step { height: 100vh; }
+.step:first-of-type { margin-top: -100vh; }
+.captions { display: grid; width: min(1240px, 100%); }
+.captions > div { grid-area: 1 / 1; display: grid; grid-template-columns: 1.55fr 1fr; gap: 6px 64px; align-items: end; opacity: 0; visibility: hidden; transition: opacity .35s, visibility .35s; }
+.captions .on { opacity: 1; visibility: visible; transition-delay: .25s; }
+.captions h2 { font-size: clamp(27px, 3.3vw, 46px); line-height: 1.02; letter-spacing: -.025em; font-weight: 740; font-stretch: var(--stretch); transition: font-stretch .8s cubic-bezier(.2, .8, .2, 1); text-wrap: balance; }
+.captions p { color: var(--soft); max-width: 44ch; }
+
+.device { position: relative; flex: none; width: var(--w, 1120px); height: var(--h, 700px); border-radius: var(--r, 14px); transition: width .8s cubic-bezier(.3, .9, .25, 1), height .8s cubic-bezier(.3, .9, .25, 1), border-radius .8s; background: #000; box-shadow: 0 0 0 1px rgb(255 255 255 / .14), 0 40px 90px -30px rgb(6 16 26 / .65); }
+/* A TV lights the wall behind it. */
+.device::before { content: ""; position: absolute; inset: -9%; z-index: -1; background: radial-gradient(closest-side, #35618c, transparent); opacity: 0; transition: opacity 1.2s .2s; }
+[data-scene=tv] .device::before, [data-scene=remote] .device::before { opacity: .75; }
+[data-scene=remote] .device::before { background: radial-gradient(closest-side, #8c5a35, transparent); }
+[data-scene=phone] .device { box-shadow: 0 0 0 9px #17131a, 0 40px 90px -20px rgb(20 8 30 / .7); }
+.stage { isolation: isolate; }
+.screen { position: absolute; inset: 0; overflow: hidden; border-radius: inherit; }
+.app { position: absolute; left: 50%; top: 50%; width: var(--aw); height: var(--ah); transform: translate(-50%, -50%) scale(var(--scale, 1)); opacity: 0; visibility: hidden; transition: opacity .5s, visibility .5s; }
+.app.on { opacity: 1; visibility: visible; }
+.app > * { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; display: block; }
+.app iframe { opacity: 0; transition: opacity .6s; pointer-events: none; }
+.device:not(.in-use) { cursor: pointer; } .in-use iframe { pointer-events: auto; }
+.app iframe.ready { opacity: 1; }
+[data-app=desktop] { --aw: 1440px; --ah: 900px; } [data-app=tv] { --aw: 1067px; --ah: 600px; } [data-app=phone] { --aw: 412px; --ah: 860px; }
+
+.works { padding: 16vh 0 0; }
+.works h2, .get h2 { font-size: clamp(34px, 4.6vw, 64px); line-height: 1; letter-spacing: -.03em; font-weight: 760; font-stretch: 112%; }
+.works dl { margin-top: 40px; }
+.works dl div { display: grid; grid-template-columns: 1.55fr 1fr; gap: 6px 64px; padding: 20px 0; border-top: 2px solid currentColor; align-items: baseline; }
+.works dt { font-size: clamp(25px, 3vw, 40px); font-weight: 640; letter-spacing: -.02em; line-height: 1.1; }
+.works dd { color: var(--soft); }
+.fine { color: var(--soft); max-width: 62ch; margin-top: 20px; font-size: 16px; }
+.get { padding: 16vh 0 12vh; }
+.ways { display: flex; flex-wrap: wrap; gap: 14px; margin: 32px 0 20px; }
+.get p { color: var(--soft); max-width: 56ch; }
+footer { padding: 24px 0 48px; font-size: 14px; color: var(--soft); display: flex; gap: 20px 64px; justify-content: space-between; }
+footer p:first-child { max-width: 88ch; }
+
+@media (max-width: 800px) {
+  body { font-size: 17px; }
+  header, .hero, .works, .get, footer { width: calc(100% - 40px); }
+  .hero, .captions > div, .works dl div { grid-template-columns: 1fr; }
+  .hero { padding: 5vh 0 2vh; } .hero p { font-size: 18px; }
+  .captions > div { align-content: end; } .stage { gap: 22px; padding: 16px 20px; justify-content: center; }
+  footer { flex-direction: column; }
+}
+@media (prefers-reduced-motion: reduce) { *, *::before { transition-duration: .01s !important; transition-delay: 0s !important; } html { scroll-behavior: auto; } }
