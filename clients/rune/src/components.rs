@@ -39,6 +39,9 @@ pub static GLASS_REDUCED_TRANSPARENCY: std::sync::atomic::AtomicBool = std::sync
 
 fn reduced_transparency() -> bool { GLASS_REDUCED_TRANSPARENCY.load(std::sync::atomic::Ordering::Relaxed) }
 
+/// The website's TV is drawn by the visitor's own computer, which has the power for glass a TV hasn't.
+const TV_ON_WEBSITE: bool = cfg!(all(target_arch = "wasm32", feature = "demo"));
+
 /// Whether glass must skip the live backdrop blur: the TV layout (Android TV / Fire TV and the
 /// JASKTV_TV preview) keeps the low-cost no-blur fallback. Android before its first chrome setup
 /// is also treated as unblurred so an Android TV can never take a blur on a pre-init frame.
@@ -46,7 +49,7 @@ fn reduced_transparency() -> bool { GLASS_REDUCED_TRANSPARENCY.load(std::sync::a
 /// constant 16.7pt sigma via `blur_sigma_for`; `glass_material`/`glass` stay flat on phones,
 /// while `glass_live`, `glass_circle` and the panel helpers draw the live recipe.
 fn unblurred_glass() -> bool {
-    crate::ui::on_tv() || (cfg!(target_os = "android") && !crate::ui::chrome_initialized())
+    (crate::ui::on_tv() && !TV_ON_WEBSITE) || (cfg!(target_os = "android") && !crate::ui::chrome_initialized())
 }
 
 /// Whether the compact phone/tablet material applies: Android non-TV or the desktop
@@ -328,7 +331,7 @@ pub fn held_strip(e: El) -> El {
 pub fn frost(e: El) -> El {
     let reduced = reduced_transparency();
     let solid = GLASS.load(std::sync::atomic::Ordering::Relaxed) == 2;
-    let unblurred_badge = reduced || solid || cfg!(target_os = "android") || crate::ui::on_tv() || crate::ui::phone_layout();
+    let unblurred_badge = reduced || solid || cfg!(target_os = "android") || (crate::ui::on_tv() && !TV_ON_WEBSITE) || crate::ui::phone_layout();
     let alpha = if reduced { 0.68 } else if unblurred_badge { 0.58 } else { 0.45 };
     let e = if unblurred_badge {
         e.fill(black(alpha))

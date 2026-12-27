@@ -741,8 +741,9 @@ pub(crate) fn tv_topbar_down_target(s: &State) -> Option<(String, bool)> {
     Some((row_entry_target(s, &keys, Some("recently-added"), Some("home-recent")), true))
 }
 
-/// Whether the experimental TV rotating-carousel mode is active (Settings switch + TV layout).
-pub(crate) fn rotation_carousels_on(s: &State) -> bool { on_tv() && s.prefs.rotate_carousels }
+/// Whether the experimental TV rotating-carousel mode is active (Settings switch + TV layout). Always on the website: its
+/// TV is cut off at the side, where the highlight would otherwise go.
+pub(crate) fn rotation_carousels_on(s: &State) -> bool { on_tv() && (s.prefs.rotate_carousels || cfg!(all(target_arch = "wasm32", feature = "demo"))) }
 
 /// The page ground every surface sits on: pure black (user call on TV home: black,
 /// not the former warm grey #141312). Applied globally — browse root, topbar area,

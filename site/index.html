@@ -19,11 +19,15 @@
       <a class="login" href="/panel/">Log in</a>
       <img src="/site/icon.png" width="64" height="64" alt="">
       <h1><b>jaskTV,</b> the one personal media app to rule them all</h1>
-      <div class="ways"><a class="button" href="/join">Sign up</a><a class="button quiet" href="#try">Try it</a></div>
+      <div class="ways"><a class="button" href="#download"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2v11M3.5 8.5 8 13l4.5-4.5"/></svg>Download</a><a class="button quiet" href="/join">Sign up</a></div>
+      <ul class="runs" aria-label="Runs on">
+        <li title="Android phones"><svg viewBox="0 0 24 24" role="img" aria-label="Android phones"><path d="M2.5 18a9.5 9.5 0 0 1 19 0zM6.3 10 4.5 6.800M17.7 10l1.800-3.200" /><circle cx="8" cy="14" r=".9"/><circle cx="16" cy="14" r=".9"/></svg></li>
+        <li title="Google TV and Fire TV"><svg viewBox="0 0 24 24" role="img" aria-label="Google TV and Fire TV"><rect x="2" y="4.5" width="20" height="13" rx="2"/><path d="M8 21h8"/></svg></li>
+      </ul>
     </div>
-    <div class="tile lit computer"><div class="screen window"><canvas id="hero-desktop" data-layout="desktop" data-w="1240"></canvas></div><p id="doing"></p></div>
-    <div class="tile lit telly"><div class="screen tv"><canvas id="hero-tv" data-layout="tv" data-w="960"></canvas></div></div>
-    <div class="tile lit handset"><div class="screen phone"><canvas id="hero-phone" data-layout="phone" data-w="412"></canvas></div><button id="pause" aria-label="Pause"></button></div>
+    <div class="tile lit computer"><div class="screen window"><canvas id="hero-desktop" data-layout="desktop" data-w="1240"></canvas></div><p id="doing"></p><div class="who"><span>Computer</span><button>Take over</button></div></div>
+    <div class="tile lit telly"><div class="screen tv"><canvas id="hero-tv" data-layout="tv" data-w="960"></canvas></div><div class="who"><span>TV</span><button>Take over</button><small>Your arrow keys, Enter and Esc are the remote</small></div></div>
+    <div class="tile lit handset"><div class="screen phone"><canvas id="hero-phone" data-layout="phone" data-w="412"></canvas></div><div class="who"><span>Phone</span><button>Take over</button></div><button id="pause" aria-label="Pause"></button></div>
   </section>
 
   <section class="tile films" data-play="films">

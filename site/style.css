@@ -48,19 +48,36 @@ main { container-type: inline-size; }
 /* The first row takes the whole window. The rest stops growing, and stands in the middle. */
 main > :not(.hero), footer { width: 100%; max-width: calc(var(--max) - 2 * var(--gap)); margin-inline: auto; }
 .hero { --d: calc(var(--tall) * .58); --words: clamp(300px, 17cqw, 410px); --phone: calc(var(--d) * .48 + clamp(40px, 3.4cqw, 90px)); --big: calc((100cqw - 18px - var(--words) - var(--phone)) / 2);
-  display: grid; gap: var(--gap); grid-template-columns: var(--words) var(--big) var(--big) var(--phone); height: var(--tall); min-height: 576px; }
+  --room: var(--tall); display: grid; gap: var(--gap); grid-template-columns: var(--words) var(--big) var(--big) var(--phone); height: var(--tall); min-height: 576px; }
 /* One picture behind all three, seen through the gaps. */
 .hero > .lit { background: #10202a url(walls/hero.webp) 0 50% / calc(var(--big) * 2 + var(--phone) + 12px) 100%; }
 .hero > .lit.telly { background-position-x: calc(var(--big) * -1 - 6px); } .hero > .lit.handset { background-position-x: calc(var(--big) * -2 - 12px); }
 .hero .screen { --h: calc(var(--d) - 2 * var(--rim)); top: calc(48% - var(--h) / 2); left: clamp(28px, 7%, 70px); height: var(--h); width: calc(var(--h) * var(--shape)); }
 .hero .window { --rim: 16px; --shape: calc(1240 / 780); } .hero .tv { --rim: 9px; --shape: calc(16 / 9); }
 .hero .phone { --rim: 11px; --shape: calc(412 / 860); left: calc(50% - var(--h) * 412 / 860 / 2); }
+/* On its side for a film: its top to the left, its buttons on top. */
+.hero .phone.turned { aspect-ratio: 860 / 412; width: var(--h); height: calc(var(--h) * 412 / 860); top: calc(48% - var(--h) * 412 / 860 / 2); left: clamp(28px, 7%, 70px); border-radius: 6.5% / 13.5%; }
+.turned::after { left: 1.5%; top: 50%; width: auto; height: 5%; margin: 0; translate: 0 -50%; }
+.turned::before { right: 19%; top: -14px; width: 20%; height: 4px; border-radius: 3px 3px 0 0; background: linear-gradient(270deg, #9a9fa4 0 62%, transparent 62% 74%, #9a9fa4 74%); }
 .words { container-type: inline-size; display: flex; flex-direction: column; padding: 40px 24px 64px var(--inset); }
 .words img { margin-top: auto; } .words img, .get img { border-radius: 15px; box-shadow: 0 0 0 1px rgb(255 255 255 / .14); }
 h1 { margin-top: 38px; font-size: clamp(34px, 13.6cqw, 48px); line-height: 1.06; letter-spacing: -.035em; color: var(--soft); } h1 b { display: block; font-weight: inherit; color: var(--ink); }
 .login { align-self: flex-start; color: var(--soft); text-decoration: none; } .login:hover { color: var(--ink); }
-.words .ways { margin-top: 28px; }
-#doing { position: absolute; left: clamp(28px, 7%, 70px); bottom: var(--inset); }
+.words .ways { margin-top: 28px; } .words .button svg { width: 16px; height: 16px; margin: 0 9px -1px -4px; fill: none; stroke: currentColor; stroke-width: 2.4; stroke-linecap: round; stroke-linejoin: round; }
+.runs { display: flex; gap: 16px; margin-top: 24px; color: var(--soft); } .runs svg { display: block; width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; } .runs circle { fill: currentColor; stroke: none; }
+#doing { position: absolute; left: clamp(28px, 7%, 70px); top: var(--inset); }
+/* Which device it is, and the way in to it. */
+.who { position: absolute; z-index: 2; left: clamp(20px, 7%, 70px); bottom: calc(var(--inset) * .7); display: flex; align-items: center; gap: 14px; }
+.who button { padding: 7px 16px 8px; border-radius: 99px; font-size: 16px; line-height: 1.25; white-space: nowrap; background: rgb(255 255 255 / .15); transition: background .15s; } .who button:hover { background: rgb(255 255 255 / .26); }
+.who small { display: none; font-size: 15px; color: rgb(255 255 255 / .72); }
+/* One taken over has the room of all three, and the others wait behind it, no smaller, so nothing in them changes. */
+.hero.using .lit { grid-column: 2 / -1; grid-row: 1; visibility: hidden; }
+.hero.using .lit.taken { visibility: visible; z-index: 1; background-position-x: 0; }
+.hero .taken .screen { --d: min(var(--room) * .84, (var(--big) * 2 + var(--phone) - 84px) / var(--shape)); left: calc(50% - var(--h) * var(--shape) / 2); }
+.hero .taken .turned { --d: min(var(--room) * 1.6, var(--big) * 2 + var(--phone) - 84px); left: calc(50% - var(--h) / 2); }
+.taken .screen canvas { pointer-events: auto; touch-action: none; outline: none; }
+.taken .cursor, .taken .finger, .using #doing, .using #pause { display: none; }
+.taken .who { bottom: 20px; } .taken .who button { background: var(--ink); color: #101112; } .taken .who small { display: block; }
 #pause { position: absolute; right: 18px; bottom: 18px; width: 28px; height: 28px; border-radius: 50%; background: rgb(30 30 32 / .5); box-shadow: inset 0 0 0 .5px rgb(255 255 255 / .2); display: grid; place-content: center; }
 #pause::before { content: ""; width: 8px; height: 10px; border: solid #fff; border-width: 0 2.5px; } #pause.paused::before { width: 0; height: 0; border: solid transparent; border-width: 5px 0 5px 8px; border-left-color: #fff; margin-left: 2px; }
 
@@ -99,13 +116,15 @@ footer { padding: 28px var(--inset) 40px; font-size: 13px; line-height: 19px; co
 
 /* Too narrow for four: the words go over the three screens, which stay side by side. */
 @media (max-width: 1250px) {
-  .hero { --d: 36cqw; --big: calc((100cqw - 12px - var(--phone)) / 2); height: auto; grid-template: auto calc(var(--d) * 1.45) / var(--big) var(--big) var(--phone); }
+  .hero { --d: 36cqw; --room: calc(var(--d) * 1.45); --big: calc((100cqw - 12px - var(--phone)) / 2); height: auto; grid-template: auto calc(var(--d) * 1.45) / var(--big) var(--big) var(--phone); }
   .words { grid-column: 1 / -1; padding: 28px var(--inset) 44px; } .words img { margin-top: 40px; } h1 { font-size: clamp(34px, 5cqw, 48px); max-width: 13em; }
+  .hero.using .lit { grid-column: 1 / -1; grid-row: 2; } .lit:not(.taken) .who { flex-direction: column; align-items: start; gap: 6px; bottom: 16px; } .lit:not(.taken) .who button { font-size: 14px; padding: 5px 12px 6px; } #doing { top: 24px; }
 }
 /* On a phone, the phone, and everything in one column with the picture first. */
 @media (max-width: 800px) {
   .hero, .half { display: flex; flex-direction: column; min-height: 0; } .computer, .telly { display: none; }
   .hero { --d: min(158cqw, 660px); } .hero > .lit.handset { height: calc(var(--d) * 1.16); background-size: cover; background-position: 50%; }
+  .hero .taken .screen { --d: inherit; } .hero .phone.turned { --d: calc(100cqw - 28px); left: calc(50% - var(--h) / 2); } .hero .lit .who { flex-direction: row; align-items: center; gap: 12px; bottom: 14px; }
   .show { order: -1; height: 72vw; min-height: 0; } .beside { padding-block: 40px; } .parts { gap: 20px; margin-top: 28px; }
   .films { min-height: 0; } .slab { min-height: 74vw; } .slab .screen { width: 170%; }
   .features li { flex-basis: calc((100% - 40px) / 2); }

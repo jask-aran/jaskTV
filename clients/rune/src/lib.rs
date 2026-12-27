@@ -4856,7 +4856,7 @@ impl State {
     pub fn waves_mode(&self) -> &'static str {
         // Moving waves would redraw every scene of the website's all the time.
         #[cfg(all(target_arch = "wasm32", feature = "demo"))]
-        if demo::quiet() { return "off"; }
+        if demo::still() { return "off"; }
         match ui::waves_env() { Some(m) => m, None => match self.prefs.effective_background(ui::tv_layout()) { 2 => "off", 1 => "still", _ => "live" } }
     }
 
@@ -7537,7 +7537,10 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     s.enter();
     // Astra P0 trace wrap (inert unless enabled): brackets every poll return path.
     #[cfg(all(target_arch = "wasm32", feature = "demo"))]
-    if demo::quiet() { return poll_scene(s, now, tx); }
+    {
+        demo::playing(s.play.is_some());
+        if demo::quiet() { return poll_scene(s, now, tx); }
+    }
     crate::trace::poll_begin();
     let changed = poll_inner(s, now, tx);
     crate::trace::poll_end(changed);

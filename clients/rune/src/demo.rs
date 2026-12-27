@@ -1,7 +1,7 @@
 //! The website (`site/`): this same app, built by `tools/rune.sh demo`, with the page answering its requests from
 //! site/demo/data.js. The page shows it as scenes: canvases that each hold a small app of their own, as a computer, TV or
 //! phone has it, all run by this one program. The page plays them (`scene_do`); nobody presses anything in them, but for the
-//! last, which is there to be used. A page with no scenes (`data-scenes`) gets the whole app, as `?layout=tv` asks.
+//! last, which is there to be used, and one that's been taken over (`scene_take`). A page with no scenes (`data-scenes`) gets the whole app, as `?layout=tv` asks.
 
 use std::cell::{Cell, RefCell};
 
@@ -23,6 +23,10 @@ struct Scene {
     zoom: f32,
     /// To be used, not watched: it can have the keyboard.
     live: bool,
+    /// Watched until now, and someone's using it for a while.
+    taken: bool,
+    /// A film is on in it, as its canvas says (`data-playing`).
+    playing: bool,
     app: Option<AppHandle<State>>,
 }
 
@@ -40,8 +44,9 @@ pub fn layout() -> Option<Layout> { of(|s| s.layout) }
 pub fn zoom() -> Option<f32> { of(|s| s.zoom) }
 pub fn part() -> Option<String> { of(|s| s.part.clone()).filter(|p| !p.is_empty()) }
 /// Whether it is only watched. Its film has no sound: a browser plays one nobody pressed only without.
-pub fn quiet() -> bool { of(|s| !s.live).unwrap_or(false) }
-
+pub fn quiet() -> bool { of(|s| !s.live && !s.taken).unwrap_or(false) }
+/// Whether it stands among others on the page, taken over or not: its background keeps still.
+pub fn still() -> bool { of(|s| !s.live).unwrap_or(false) }
 
 /// Whether the page opens scenes, so that the app doesn't open by itself.
 pub fn waits() -> bool {
@@ -75,7 +80,7 @@ pub fn scene_open(id: String, layout: String, part: String, zoom: f32, live: boo
         let mut s = s.borrow_mut();
         if s.iter().any(|x| x.id == id) { return None; }
         let layout = match layout.as_str() { "tv" => Layout::Tv, "phone" => Layout::Phone, _ => Layout::Desktop };
-        s.push(Scene { id, layout, part, zoom, live, app: None });
+        s.push(Scene { id, layout, part, zoom, live, taken: false, playing: false, app: None });
         Some(s.len() - 1)
     });
     if n.is_none() { return; }
@@ -93,6 +98,24 @@ fn with(id: &str, f: impl FnOnce(&mut State, &mut Tx) + Send + 'static) {
 pub fn scene_zoom(id: String, zoom: f32) {
     SCENES.with(|s| if let Some(x) = s.borrow_mut().iter_mut().find(|x| x.id == id) { x.zoom = zoom; });
     with(&id, |s, _| s.apply_size());
+}
+
+/// Marks this scene's canvas while a film is on, for the page: its phone turns on its side.
+pub fn playing(on: bool) {
+    let Some(n) = scene() else { return };
+    let id = SCENES.with(|s| s.borrow_mut().get_mut(n).filter(|x| x.playing != on).map(|x| { x.playing = on; x.id.clone() }));
+    let canvas = id.and_then(|id| web_sys::window()?.document()?.get_element_by_id(&id));
+    if let Some(canvas) = canvas { canvas.toggle_attribute_with_force("data-playing", on).ok(); }
+}
+
+/// Someone takes over a scene that was only watched, just as it is, or gives it back. Its film can be heard meanwhile.
+#[wasm_bindgen]
+pub fn scene_take(id: String, taken: bool) {
+    SCENES.with(|s| if let Some(x) = s.borrow_mut().iter_mut().find(|x| x.id == id) { x.taken = taken; });
+    with(&id, move |s, _| if let Some(p) = &mut s.play {
+        p.muted = !taken;
+        if let Some(player) = &p.player { player.set_muted(p.muted); }
+    });
 }
 
 /// Does one thing in a scene: goes to a page (`go`), or
