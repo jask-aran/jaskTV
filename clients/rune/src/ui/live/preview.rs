@@ -124,7 +124,7 @@ impl State {
         let g = &self.live;
         let Some(p) = &g.preview else { return false };
         let shown = self.dest.is_live_page() && self.play.is_none() && self.handle.is_minimized() != Some(true)
-            && match &g.view { View::Game(id) => *id == p.event, View::Sport => g.span == Span::Day || g.chosen.as_ref() == Some(&p.event), _ => false };
+            && match &g.view { View::Game(id) => *id == p.event, View::Sport => g.chosen.as_ref() == Some(&p.event), _ => false };
         if !shown || self.clock > p.until { self.live.preview = None; tx.animated(); return true; }
         tx.wake_after(Duration::from_millis(500));
         #[cfg(engine)]

@@ -132,7 +132,7 @@ struct Draft { sports: Vec<String>, teams: Vec<String>, regions: Vec<String> }
 
 /// How much of the calendar the Sport tab shows.
 #[derive(Clone, Copy, Default, PartialEq)]
-enum Span { #[default] Week, Day, Month }
+enum Span { #[default] Week, Month }
 
 /// A game or programme that has just started and was asked about.
 struct Banner { title: String, note: String, offer: Offer, until: f64 }
@@ -1917,8 +1917,8 @@ mod tests {
         // The line over the week: the tabs, the sports, the way to choose them, and the spans.
         rt.update(|_, tx| tx.focus_when_shown("live-tab-2", true));
         for _ in 0..10 { rt.frame(1.0 / 60.0); }
-        let along: Vec<_> = (0..7).map(|_| press(&mut rt, rune::Key::Right)).collect();
-        assert_eq!(along, ["sport-all", "sport-nba", "sport-choose", "sport-span-Week", "sport-span-Day", "sport-span-Month", "sport-span-Month"]);
+        let along: Vec<_> = (0..6).map(|_| press(&mut rt, rune::Key::Right)).collect();
+        assert_eq!(along, ["sport-all", "sport-nba", "sport-choose", "sport-span-Week", "sport-span-Month", "sport-span-Month"]);
         rt.update(|_, tx| tx.focus_when_shown("cell-g2", true));
         for _ in 0..10 { rt.frame(1.0 / 60.0); }
         assert_eq!(press(&mut rt, rune::Key::Right), "cell-g3");
@@ -1950,16 +1950,6 @@ mod tests {
         }
         for _ in 0..2 { press(&mut rt, rune::Key::Left); }
         assert_eq!(press(&mut rt, rune::Key::Enter), "live-tab-0");
-        // A day: its games one under another over the whole width, and OK opens one's own page.
-        let day = day_of(rt.state.live.sport.events[0].start);
-        rt.update(|s, tx| { s.live.span = Span::Day; s.live.day = Some(day); tx.instant(); });
-        let down: Vec<_> = (0..4).map(|_| press(&mut rt, rune::Key::Down)).collect();
-        assert_eq!(down, [format!("day-{day}"), "game-g0".into(), "game-g1".into(), "game-g2".into()]);
-        press(&mut rt, rune::Key::Up);
-        press(&mut rt, rune::Key::Enter);
-        assert!(rt.state.live.view == View::Game("g1".into()));
-        assert_eq!(press(&mut rt, rune::Key::Escape), "game-g1", "Back returns to it");
-        for _ in 0..4 { press(&mut rt, rune::Key::Up); }
         // A month: into it at today, and down it in the same column.
         rt.update(|s, tx| { s.live.span = Span::Month; tx.focus_when_shown("month-on", true); tx.instant(); });
         for _ in 0..10 { rt.frame(1.0 / 60.0); }
