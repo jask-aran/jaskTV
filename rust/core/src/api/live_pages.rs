@@ -58,6 +58,52 @@ struct Seen {
     /// Kilobits a second, 0 when not measured.
     kbps: u32,
     at: i64,
+    /// Why there was nothing to see: "clip", "still", "black", "nothing", or empty.
+    why: String,
+    /// How often it had a picture and how often not, each worth less as it ages ([`HALF`]).
+    good: f32,
+    bad: f32,
+    /// Minutes watched, and how often it stopped for more to arrive meanwhile. They fade the same way.
+    mins: f32,
+    stalls: f32,
+}
+
+/// In this long what a stream did counts half: one that was dead last month gets another chance.
+const HALF: f32 = (10 * 24 * HOUR) as f32;
+
+impl Seen {
+    fn faded(&self, now: i64) -> Seen {
+        let f = 0.5f32.powf((now - self.at).max(0) as f32 / HALF);
+        Seen { good: self.good * f, bad: self.bad * f, mins: self.mins * f, stalls: self.stalls * f, ..self.clone() }
+    }
+}
+
+/// How well a stream, or a provider's group of them, has done.
+#[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
+enum Record {
+    Good,
+    Unknown,
+    Poor,
+}
+
+/// Twice is a record; once is chance.
+fn record(good: f32, bad: f32) -> Record {
+    let (all, score) = (good + bad, (good + 1.0) / (good + bad + 2.0));
+    if all >= 2.4 && score >= 0.7 { Record::Good } else if all >= 1.5 && score <= 0.35 { Record::Poor } else { Record::Unknown }
+}
+
+impl Seen {
+    /// A stream that keeps stopping is a poor one, though it has a picture.
+    fn record(&self, now: i64) -> Record {
+        let s = self.faded(now);
+        if s.mins >= 4.0 && s.stalls / s.mins > 0.3 { Record::Poor } else { record(s.good, s.bad) }
+    }
+
+    /// How sharp it was, by what the player said of it.
+    fn sharp(&self) -> Option<u32> {
+        let first = self.badge.split(' ').next()?;
+        [("8K", 500), ("4K", 400), ("FHD", 200), ("HD", 100), ("SD", 50)].into_iter().find(|b| b.0 == first).map(|b| b.1)
+    }
 }
 
 /// How long a stream that wouldn't open is tried after the others. Providers mend them, so not for long.
@@ -68,10 +114,15 @@ const SEEN: usize = 600;
 
 /// Adds what one play found. One that didn't open keeps what it was when it did.
 fn note(all: &mut HashMap<String, Seen>, key: &str, new: Seen) {
-    let old = all.remove(key).unwrap_or_default();
+    let old = all.remove(key).unwrap_or_default().faded(new.at);
     let kept = Seen {
         badge: if new.badge.is_empty() { old.badge } else { new.badge },
-        kbps: if new.kbps == 0 { old.kbps } else { new.kbps },
+        // Halfway to the new one each time, so one bad evening isn't all that's known.
+        kbps: if new.kbps == 0 { old.kbps } else if old.kbps == 0 { new.kbps } else { (old.kbps + new.kbps) / 2 },
+        good: old.good + new.good,
+        bad: old.bad + new.bad,
+        mins: old.mins + new.mins,
+        stalls: old.stalls + new.stalls,
         ..new
     };
     while all.len() >= SEEN {
@@ -92,33 +143,226 @@ impl Pages {
 }
 
 /// The streams that wouldn't open here a short while ago.
-pub(super) fn trouble(core: &Core) -> HashSet<String> {
+fn trouble(core: &Core) -> HashSet<String> {
     let from = now_ms() - TROUBLE;
     core.api.live_pages.with_seen(core, |all| all.iter().filter(|(_, s)| !s.ok && s.at > from).map(|(k, _)| k.clone()).collect())
 }
 
-/// Puts the streams that wouldn't open after the rest of a way's, as they were otherwise.
-pub(super) fn troubled_last(way: &mut Value, trouble: &HashSet<String>) {
-    if let Some(copies) = way.get_mut("copies").and_then(Value::as_array_mut) {
-        copies.sort_by_key(|k| k.as_str().is_some_and(|k| trouble.contains(k)));
+/// How long what a stream turned out to be says something of the others in its group.
+const LEARNT: i64 = 14 * 24 * HOUR;
+
+/// What looking at them and playing them has taught of the provider's streams. It names a stream for a game whether or not
+/// anything is on it: one group's ("NBA PASS") may be a clip of nothing night after night where another's has every game.
+#[derive(Default)]
+pub(super) struct Learnt {
+    now: i64,
+    trouble: HashSet<String>,
+    seen: HashMap<String, Seen>,
+    /// What a group's streams did, together.
+    groups: HashMap<String, (f32, f32)>,
+    /// The group of each event stream, when there's anything to say of one.
+    of: HashMap<String, String>,
+}
+
+/// What is known of single streams, for a channel's.
+fn known(core: &Core) -> Learnt {
+    let now = now_ms();
+    let seen = core.api.live_pages.with_seen(core, |all| all.iter().filter(|(_, s)| s.at > now - LEARNT).map(|(k, s)| (k.clone(), s.clone())).collect());
+    Learnt { now, trouble: trouble(core), seen, ..Default::default() }
+}
+
+pub(super) fn learnt(core: &Core) -> Learnt {
+    let mut l = known(core);
+    if l.seen.is_empty() {
+        return l;
     }
+    if let Some(all) = core.api.whats_on.channels() {
+        l.learn(all.slots.iter().map(|s| (s.id.as_str(), s.category.as_str())));
+    }
+    l
+}
+
+impl Learnt {
+    fn learn<'a>(&mut self, slots: impl Iterator<Item = (&'a str, &'a str)>) {
+        for (id, group) in slots {
+            if let Some(s) = self.seen.get(id).map(|s| s.faded(self.now)) {
+                let n = self.groups.entry(group.to_string()).or_default();
+                *n = (n.0 + s.good, n.1 + s.bad);
+            }
+            self.of.insert(id.to_string(), group.to_string());
+        }
+        if self.groups.is_empty() {
+            self.of.clear();
+        }
+    }
+
+    fn fresh(&self, key: &str) -> Option<&Seen> {
+        self.seen.get(key).filter(|s| s.at > self.now - super::live_look::LOOKED)
+    }
+
+    /// Where a stream comes among a way's: one with nothing on just now last, then a poor one.
+    fn stream(&self, key: &str) -> u8 {
+        if self.trouble.contains(key) { 3 } else if self.seen.get(key).is_some_and(|s| s.record(self.now) == Record::Poor) { 2 } else { 0 }
+    }
+
+    /// 0 for a way that has something on or whose group keeps doing well, 2 for one whose group doesn't, 3 when none of
+    /// its own streams has anything on.
+    fn rank(&self, copies: &[&str]) -> u8 {
+        if copies.is_empty() {
+            return 1;
+        }
+        if copies.iter().any(|k| self.fresh(k).is_some_and(|s| s.ok)) {
+            return 0;
+        }
+        if copies.iter().all(|k| self.trouble.contains(*k)) {
+            return 3;
+        }
+        let groups: HashSet<&String> = copies.iter().filter_map(|k| self.of.get(*k)).collect();
+        let (good, bad) = if groups.is_empty() {
+            copies.iter().filter_map(|k| self.seen.get(*k)).map(|s| s.faded(self.now)).fold((0.0, 0.0), |a, s| (a.0 + s.good, a.1 + s.bad))
+        } else {
+            groups.iter().filter_map(|g| self.groups.get(*g)).fold((0.0, 0.0), |a, n| (a.0 + n.0, a.1 + n.1))
+        };
+        match record(good, bad) { Record::Good => 0, Record::Unknown => 1, Record::Poor => 2 }
+    }
+
+    /// Puts a game's ways in the order to try them, and each way's streams: as they were, but for what's been learnt. A way
+    /// says whether it was found to have something on (`checked`).
+    pub(super) fn order(&self, listing: &mut Value) {
+        let Some(ways) = listing.get_mut("ways").and_then(Value::as_array_mut) else { return };
+        if self.seen.is_empty() {
+            return;
+        }
+        for way in ways.iter_mut() {
+            let Some(copies) = way.get_mut("copies").and_then(Value::as_array_mut) else { continue };
+            copies.sort_by_key(|k| k.as_str().map_or(0, |k| self.stream(k)));
+            let keys: Vec<&str> = copies.iter().filter_map(Value::as_str).collect();
+            let on = keys.iter().any(|k| self.fresh(k).is_some_and(|s| s.ok));
+            let off = !keys.is_empty() && keys.iter().all(|k| self.fresh(k).is_some_and(|s| !s.ok));
+            if on || off {
+                way["checked"] = json!(on);
+            }
+        }
+        ways.sort_by_key(|w| (w["when"] == "replay", self.rank(&copies(w))));
+    }
+}
+
+fn copies(way: &Value) -> Vec<&str> {
+    way["copies"].as_array().into_iter().flatten().filter_map(Value::as_str).collect()
+}
+
+/// The streams of the games on now, the best first, for [`super::live_look::tour`]: a few of each way.
+pub(super) fn on_now(listings: &Value) -> Vec<Vec<String>> {
+    let games = listings.as_array().into_iter().flatten().filter(|l| l["on"] == true && l["finished"] != true);
+    games
+        .map(|l| {
+            let ways = l["ways"].as_array().into_iter().flatten().filter(|w| w["when"] == "now" && w["stations"].as_array().is_none_or(Vec::is_empty));
+            ways.flat_map(|w| copies(w).into_iter().take(2)).take(8).map(str::to_string).collect()
+        })
+        .collect()
+}
+
+/// What a look at a stream, or a play of it, said a short while ago.
+pub(super) fn looked(core: &Core, key: &str) -> Option<bool> {
+    let from = now_ms() - super::live_look::LOOKED;
+    core.api.live_pages.with_seen(core, |all| all.get(key).filter(|s| s.at > from).map(|s| s.ok))
+}
+
+/// Whether nothing says yet which of a game's streams has it on.
+pub(super) fn unknown(core: &Core, game: &[String]) -> bool {
+    let mut any = false;
+    for key in game {
+        match looked(core, key) {
+            Some(true) => return false,
+            Some(false) => {}
+            None => any = true,
+        }
+    }
+    any
+}
+
+/// Whether a stream may be opened without a look: it had a picture today, or nearly always has.
+pub(super) fn proven(core: &Core, key: &str) -> bool {
+    let now = now_ms();
+    core.api.live_pages.with_seen(core, |all| all.get(key).is_some_and(|s| s.ok && (s.at > now - 3 * HOUR || s.record(now) == Record::Good)))
+}
+
+/// Keeps what a look found.
+pub(super) fn found(core: &Core, key: &str, found: super::live_look::Found) {
+    let Some(why) = found.why() else { return };
+    let kbps = if let super::live_look::Found::On(k) = found { k } else { 0 };
+    keep(core, key, json!({ "key": key, "ok": why.is_empty(), "why": why, "kbps": kbps, "looked": true }));
 }
 
 fn seen_file(core: &Core) -> PathBuf {
     core.api.dir.join("live").join("seen.json")
 }
 
-/// `{key, ok, badge, kbps}`, from the player.
+/// What the account's other devices found, once a minute while someone looks at what's on, from the home server.
+pub(super) fn follow(core: &Core) {
+    static ASKED: Mutex<Option<Instant>> = Mutex::new(None);
+    if !core.link.in_app() {
+        return;
+    }
+    {
+        let mut at = ASKED.lock().unwrap();
+        if at.is_some_and(|t| t.elapsed() < Duration::from_secs(60)) {
+            return;
+        }
+        *at = Some(Instant::now());
+    }
+    let Some(core) = core.api.core() else { return };
+    std::thread::spawn(move || {
+        let Some(got) = crate::logins::fetch(&core, "/api/live/seen", Duration::from_secs(5)) else { return };
+        let Ok(theirs) = serde_json::from_slice::<HashMap<String, Seen>>(&got.body) else { return };
+        core.api.live_pages.with_seen(&core, |all| {
+            for (key, new) in theirs {
+                // It has counted what this device told it, so its record takes this one's place.
+                if all.get(&key).is_none_or(|had| had.at < new.at) {
+                    let (badge, kbps) = all.remove(&key).map(|had| (had.badge, had.kbps)).unwrap_or_default();
+                    let new = Seen { badge: if new.badge.is_empty() { badge } else { new.badge }, kbps: if new.kbps == 0 { kbps } else { new.kbps }, ..new };
+                    note(all, &key, new);
+                }
+            }
+        });
+    });
+}
+
+/// `{key, ok, badge, kbps}`, from the player. Without one it's asked what's known (`GET`): each stream's, by its key.
 pub(super) fn saw(core: &Core, body: Option<&[u8]>) -> (u16, Value) {
+    if body.is_none_or(<[u8]>::is_empty) {
+        let from = now_ms() - LEARNT;
+        return (200, core.api.live_pages.with_seen(core, |all| all.iter().filter(|(_, s)| s.at > from).map(|(k, s)| (k.clone(), json!(s))).collect::<serde_json::Map<_, _>>().into()));
+    }
     let asked = body.and_then(|b| serde_json::from_slice::<Value>(b).ok()).unwrap_or(Value::Null);
     let Some(key) = asked["key"].as_str().filter(|k| k.contains('|') && k.len() < 200) else {
         return (400, json!({ "error": "expected {key, ok, badge, kbps}" }));
     };
+    let key = key.to_string();
+    keep(core, &key, asked);
+    (200, json!({ "ok": true }))
+}
+
+/// `mins` and `stalls`: of a stream that goes on playing, since it was last said.
+fn keep(core: &Core, key: &str, asked: Value) {
+    let ok = asked["ok"] == true;
+    let count = |k: &str| asked[k].as_f64().unwrap_or(0.0).clamp(0.0, 600.0) as f32;
+    let why: String = asked["why"].as_str().unwrap_or("").chars().take(12).collect();
+    // Watched on for minutes says the most; that something is sent says less than a picture does, and that it wouldn't
+    // open less than that there was none: a busy connection looks the same.
+    let looked = asked["looked"] == true;
+    let good = if !ok { 0.0 } else if count("mins") >= 2.0 { 1.5 } else if count("mins") > 0.0 { 0.0 } else if looked { 0.4 } else { 1.0 };
+    let bad = if ok { 0.0 } else if why.is_empty() { 0.4 } else { 1.0 };
     let new = Seen {
-        ok: asked["ok"] == true,
+        ok,
         badge: asked["badge"].as_str().unwrap_or("").chars().take(16).collect(),
         kbps: asked["kbps"].as_u64().unwrap_or(0).min(1_000_000) as u32,
         at: now_ms(),
+        why,
+        good,
+        bad,
+        mins: count("mins"),
+        stalls: count("stalls"),
     };
     core.api.live_pages.with_seen(core, |all| {
         note(all, key, new);
@@ -128,7 +372,10 @@ pub(super) fn saw(core: &Core, body: Option<&[u8]>) -> (u16, Value) {
             let _ = crate::cache::atomic_write(&path, &bytes);
         }
     });
-    (200, json!({ "ok": true }))
+    // The home server tells the other devices.
+    if let Some(core) = core.api.core().filter(|c| c.link.in_app()) {
+        std::thread::spawn(move || crate::logins::tell_seen(&core, &asked));
+    }
 }
 
 #[derive(PartialEq)]
@@ -147,8 +394,8 @@ struct Shown<'a> {
     all: &'a Channels,
     stations: &'a [live::Stations],
     now: i64,
-    /// Streams to try last ([`trouble`]).
-    trouble: HashSet<String>,
+    /// What is known of the streams: which to try last, and how sharp they were.
+    learnt: Learnt,
 }
 
 impl<'a> Shown<'a> {
@@ -185,8 +432,10 @@ impl<'a> Shown<'a> {
     /// Its streams in the order to try them, the viewer's own choice first. 8K last: few screens show it.
     fn streams(&self, i: usize, first: Option<&str>) -> Vec<(&'a str, u32)> {
         let c = &self.all.channels[i];
-        let mut out: Vec<(&str, u32)> = c.copies.iter().map(String::as_str).zip(c.qualities.iter().copied()).collect();
-        out.sort_by_key(|(k, q)| (self.trouble.contains(*k), Some(*k) != first, *q > 400, std::cmp::Reverse(*q)));
+        // As sharp as it was when it played: its name often says more.
+        let sharp = |k: &str, q: u32| self.learnt.seen.get(k).and_then(Seen::sharp).unwrap_or(q);
+        let mut out: Vec<(&str, u32)> = c.copies.iter().map(String::as_str).zip(c.qualities.iter().copied()).map(|(k, q)| (k, sharp(k, q))).collect();
+        out.sort_by_key(|(k, q)| (self.learnt.stream(k), Some(*k) != first, *q > 400, std::cmp::Reverse(*q)));
         out
     }
 
@@ -296,7 +545,7 @@ fn genre_word(g: Genre) -> &'static str {
 pub(super) fn channels(core: &Core, region: Option<&String>) -> Value {
     let (stations, guide_loading) = core.api.live.stations(core);
     let Some(all) = core.api.whats_on.channels() else { return json!({"loading": true}) };
-    let shown = Shown { all: &all, stations: &stations, now: now_ms(), trouble: trouble(core) };
+    let shown = Shown { all: &all, stations: &stations, now: now_ms(), learnt: known(core) };
     let homes = homes(core, &all);
     let region = region.cloned().or_else(|| homes.first().cloned()).unwrap_or_default();
     let mut list: Vec<_> = (0..all.channels.len())
@@ -337,7 +586,7 @@ pub(super) fn channels(core: &Core, region: Option<&String>) -> Value {
 pub(super) fn channel(core: &Core, key: Option<&String>, stream: Option<&String>) -> Option<Value> {
     let (stations, _) = core.api.live.stations(core);
     let all = core.api.whats_on.channels()?;
-    let shown = Shown { all: &all, stations: &stations, now: now_ms(), trouble: trouble(core) };
+    let shown = Shown { all: &all, stations: &stations, now: now_ms(), learnt: known(core) };
     let at = all.channels.iter().position(|c| Some(&c.key) == key || stream.is_some_and(|s| c.copies.contains(s)))?;
     let name = shown.name(at);
     let homes = homes(core, &all);
@@ -522,7 +771,7 @@ pub(super) fn tv(core: &Core) -> Value {
             return (**v).clone();
         }
     }
-    let shown = Shown { all: &all, stations: &stations, now: now_ms(), trouble: trouble(core) };
+    let shown = Shown { all: &all, stations: &stations, now: now_ms(), learnt: known(core) };
     let mut v = tv_page(&shown, &from.regions, &mine, index.as_deref());
     // After a start the guide takes longer to read than the channels: the last answer's programmes until it has.
     if guide_loading && stations.iter().all(|s| s.schedules.is_empty()) {
@@ -794,7 +1043,7 @@ pub(super) fn now_page(core: &Core) -> Value {
     let mut cards: Vec<Value> = Vec::new();
     let mut saved = false;
     if let Some(all) = core.api.whats_on.channels() {
-        let shown = Shown { all: &all, stations: &stations, now: now_ms(), trouble: trouble(core) };
+        let shown = Shown { all: &all, stations: &stations, now: now_ms(), learnt: known(core) };
         let mut list: Vec<(usize, Option<String>)> = mine(core, &all).into_iter().map(|(i, k)| (i, Some(k))).collect();
         saved = !list.is_empty();
         for i in watched(core, &all) {
@@ -881,23 +1130,56 @@ pub(super) fn set_mytv(core: &Core, body: Option<&[u8]>) -> (u16, Value) {
 mod tests {
     use super::*;
 
+    fn went(good: f32, bad: f32) -> Seen {
+        Seen { ok: good > 0.0, good, bad, at: 1000, ..Default::default() }
+    }
+
+    /// An evening's NBA: PASS had a clip of nothing on two streams, and the other group the game.
     #[test]
-    fn a_stream_that_wouldnt_open_is_tried_last() {
-        let mut way = json!({"copies": ["a", "b", "c"]});
-        troubled_last(&mut way, &HashSet::from(["a".to_string()]));
-        assert_eq!(way["copies"], json!(["b", "c", "a"]));
-        // One without copies is left alone.
-        let mut none = json!({"title": "Replay"});
-        troubled_last(&mut none, &HashSet::from(["a".to_string()]));
-        assert_eq!(none["title"], "Replay");
+    fn a_group_with_nothing_on_it_comes_after_one_that_plays() {
+        let slots = [("p1", "PASS"), ("p2", "PASS"), ("p3", "PASS"), ("n1", "NBA"), ("n2", "NBA"), ("e1", "OTHER")];
+        let way = |title: &str, when: &str, keys: &[&str]| json!({"title": title, "when": when, "copies": keys});
+        // An hour on, so none of it is a look at this moment's streams.
+        let order = |seen: &[(&str, Seen)], trouble: &[&str], now: i64, ways: Vec<Value>| {
+            let mut l = Learnt { now, trouble: trouble.iter().map(|k| k.to_string()).collect(), seen: seen.iter().map(|(k, s)| (k.to_string(), s.clone())).collect(), ..Default::default() };
+            l.learn(slots.into_iter());
+            let mut game = json!({ "ways": ways });
+            l.order(&mut game);
+            game["ways"].as_array().unwrap().iter().map(|w| w["title"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+        };
+        let next_game = || vec![way("Pass", "now", &["p3"]), way("NBA", "now", &["n2"]), way("Channel", "now", &["c1"]), way("Again", "replay", &["e1"])];
+        assert_eq!(order(&[("p1", went(0.0, 1.0)), ("p2", went(0.0, 1.0)), ("n1", went(2.5, 0.0))], &["p1", "p2"], HOUR, next_game()), ["NBA", "Channel", "Pass", "Again"]);
+        // Once is chance, and nothing seen changes nothing.
+        assert_eq!(order(&[("p1", went(0.0, 1.0))], &["p1"], HOUR, next_game()), ["Pass", "NBA", "Channel", "Again"]);
+        assert_eq!(order(&[], &[], HOUR, next_game()), ["Pass", "NBA", "Channel", "Again"]);
+        // Two months on it gets another chance.
+        assert_eq!(order(&[("p1", went(0.0, 1.0)), ("p2", went(0.0, 1.0))], &[], 60 * 24 * HOUR, next_game()), ["Pass", "NBA", "Channel", "Again"]);
+        // This game's own, looked at just now: the one that has something on, whatever its group does.
+        assert_eq!(order(&[("p3", went(0.4, 0.0)), ("p1", went(0.0, 1.0)), ("p2", went(0.0, 1.0))], &["p1", "p2"], 2000, next_game()), ["Pass", "NBA", "Channel", "Again"]);
+        assert_eq!(order(&[("p3", went(0.0, 1.0))], &["p3"], 2000, next_game()), ["NBA", "Channel", "Pass", "Again"]);
+    }
+
+    #[test]
+    fn a_ways_streams_go_by_what_they_did() {
+        let mut stops = went(3.0, 0.0);
+        (stops.mins, stops.stalls) = (10.0, 6.0);
+        let seen = HashMap::from([("stops".to_string(), stops), ("good".to_string(), went(3.0, 0.0)), ("dead".to_string(), went(0.0, 1.0))]);
+        let l = Learnt { now: 2000, trouble: HashSet::from(["dead".to_string()]), seen, ..Default::default() };
+        let mut game = json!({ "ways": [{"when": "now", "copies": ["dead", "stops", "new", "good"]}, {"when": "now", "copies": ["dead"]}, {"when": "now", "title": "None"}] });
+        l.order(&mut game);
+        assert_eq!(game["ways"][0]["copies"], json!(["new", "good", "stops", "dead"]));
+        assert_eq!((&game["ways"][0]["checked"], &game["ways"][2]["checked"]), (&json!(true), &json!(false)));
+        assert_eq!(on_now(&json!([{ "on": true, "ways": game["ways"] }, { "on": false, "ways": game["ways"] }])), [["new", "good", "dead"]]);
     }
 
     #[test]
     fn a_stream_that_wont_open_keeps_what_it_was() {
         let mut all = HashMap::new();
-        note(&mut all, "p|1", Seen { ok: true, badge: "FHD".into(), kbps: 8000, at: 1 });
-        note(&mut all, "p|1", Seen { ok: false, at: 2, ..Default::default() });
-        assert_eq!(all["p|1"], Seen { ok: false, badge: "FHD".into(), kbps: 8000, at: 2 });
+        note(&mut all, "p|1", Seen { ok: true, badge: "FHD".into(), kbps: 8000, at: 1, ..Default::default() });
+        note(&mut all, "p|1", Seen { ok: false, bad: 1.0, at: 2, ..Default::default() });
+        assert_eq!(all["p|1"], Seen { ok: false, badge: "FHD".into(), kbps: 8000, at: 2, bad: 1.0, ..Default::default() });
+        note(&mut all, "p|1", Seen { ok: true, good: 1.0, kbps: 4000, at: 3, ..Default::default() });
+        assert_eq!((all["p|1"].kbps, all["p|1"].good, all["p|1"].bad.round()), (6000, 1.0, 1.0));
         // Full, the one played longest ago makes room.
         for n in 0..SEEN {
             note(&mut all, &format!("q|{n}"), Seen { ok: true, at: 10 + n as i64, ..Default::default() });

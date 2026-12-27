@@ -163,10 +163,9 @@ impl WhatsOn {
         let held = held.or_else(|| core.api.views.get(VIEW).map(Arc::new));
         let teams = followed_teams(core);
         let mut games: Vec<Value> = held.as_ref().and_then(|v| v["listings"].as_array()).map_or_else(Vec::new, |all| playing(all, &choices.sports, &teams));
-        let trouble = super::live_pages::trouble(core);
-        for way in games.iter_mut().filter_map(|l| l.get_mut("ways").and_then(Value::as_array_mut)).flatten() {
-            super::live_pages::troubled_last(way, &trouble);
-        }
+        super::live_pages::follow(core);
+        let learnt = super::live_pages::learnt(core);
+        games.iter_mut().for_each(|g| learnt.order(g));
         let mut infos = sports();
         if let Some(all) = infos.as_array_mut() {
             all.retain(|s| games.iter().any(|g| g["sport"] == s["key"]));
@@ -185,15 +184,13 @@ impl WhatsOn {
             Some((_, _, v)) => still_wanted((*v).clone(), &choices.sports),
             None => core.api.views.get(VIEW).unwrap_or_else(|| json!({"listings": []})),
         };
-        let trouble = super::live_pages::trouble(core);
-        if !trouble.is_empty() {
-            let listings = v["listings"].as_array_mut().into_iter().flatten();
-            for way in listings.filter_map(|l| l.get_mut("ways").and_then(Value::as_array_mut)).flatten() {
-                super::live_pages::troubled_last(way, &trouble);
-            }
-        }
+        super::live_pages::follow(core);
+        let learnt = super::live_pages::learnt(core);
+        v["listings"].as_array_mut().into_iter().flatten().for_each(|g| learnt.order(g));
+        // Which of them has anything on is found out while the page is looked at.
+        super::live_look::tour(core, super::live_pages::on_now(&v["listings"]));
         // Its slots are being brought up to date too: the page asks again shortly.
-        v["loading"] = json!(!current || core.provider.slots_due());
+        v["loading"] = json!(!current || core.provider.slots_due() || super::live_look::LOOKING.load(Ordering::SeqCst));
         v["streams_loading"] = json!(core.provider.live_lists_due());
         // What the viewer chose, and what there is to choose from.
         v["chosen"] = json!({"regions": choices.regions, "sports": choices.sports, "teams": followed_teams(core)});

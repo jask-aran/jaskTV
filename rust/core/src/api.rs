@@ -33,6 +33,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub(crate) mod gate;
 mod jellyfin;
 mod live;
+mod live_look;
 mod live_pages;
 mod remote_media;
 mod servers;
@@ -3153,9 +3154,10 @@ impl Api {
             .find(|h| h.field.equiv("Host"))
             .map(|h| h.value.as_str().to_string())
             .unwrap_or_else(|| "127.0.0.1".into());
-        // Do not probe a live channel first. A second connection can exhaust the playlist's limit.
         let to = if key.starts_with("live|") {
-            live::direct(core, key)
+            // Its list of parts says at once when there's nothing on it. That is what the player asks for first anyway, so it
+            // takes no second connection; a stream that has none isn't looked at here.
+            live::direct(core, key).filter(|url| !live_look::empty(core, &key["live|".len()..], url))
         } else if key.starts_with("past|") {
             live_pages::past(core, key).map(|p| p.0)
         } else if key.starts_with("tor:") {

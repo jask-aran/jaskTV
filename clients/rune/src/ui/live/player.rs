@@ -319,10 +319,10 @@ pub(crate) fn ways_out(s: &State) -> Vec<El> {
     out
 }
 
-/// Over the player's buttons, where a film has its seek bar: a game's score, or how far through the programme is and
-/// what's next. `k`: how large, 1 on a desktop.
+/// Over the player's buttons, where a film has its seek bar: how far through the programme is and what's next. `k`: how large, 1 on a desktop.
 pub(crate) fn player_strip(s: &State, w: f32, k: f32) -> Option<El> {
-    if let Some(e) = s.playing_game() { return score_strip(s, e, w, k); }
+    // Not a game's score: the broadcast has its own, and ours is behind it or, worse, ahead of the picture.
+    if s.playing_game().is_some() { return None; }
     let card = s.playing_channel()?;
     let (on, next) = around(&card.on, now());
     let x = on?;
@@ -330,19 +330,6 @@ pub(crate) fn player_strip(s: &State, w: f32, k: f32) -> Option<El> {
     let mut out = col().key("player-programme").w(w).gap(6.0 * k)
         .child(row().w_full().gap(12.0 * k).items_center().child(time(x.0)).child(el().grow(1.0).child(bar(done_bar(now(), x), 4.0))).child(time(x.1)));
     if let Some(n) = next { out = out.child(label(format!("Next: {}, {}", n.2, clock(n.0)), 13.0 * k, 400.0, white(0.75)).truncate()); }
-    Some(out)
-}
-
-fn score_strip(s: &State, e: &Event, w: f32, k: f32) -> Option<El> {
-    let stage = e.detail.clone().or_else(|| e.session.clone()).filter(|d| !d.is_empty());
-    let mut out = col().key("player-score").w(w).gap(5.0 * k);
-    if e.sides.len() == 2 {
-        out = out.child(row().w_full().gap(22.0 * k).items_center().children(e.sides.iter().map(|side| {
-            row().gap(8.0 * k).items_center().shrink().child(crest(s, side, 28.0 * k, 28.0 * k)).child(label(side.short.clone(), 14.0 * k, 600.0, white(0.85)).truncate())
-                .children(side.score.clone().filter(|x| !x.is_empty()).map(|x| label(x, 20.0 * k, 700.0, Color::WHITE)))
-        })));
-    } else if stage.is_none() { return None; }
-    if let Some(stage) = stage { out = out.child(label(stage, 13.0 * k, 500.0, white(0.75)).truncate()); }
     Some(out)
 }
 

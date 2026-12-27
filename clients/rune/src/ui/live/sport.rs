@@ -1095,6 +1095,8 @@ fn weekend_card(s: &State, e: Ev, w: f32) -> El {
 /// "4K, 3 streams": the sharpest of them, and how many.
 fn way_note(w: &Way) -> Option<String> {
     if !w.stations.is_empty() { return Some("Choose city".into()); }
+    // Looked at a moment ago: worth more than what its name promises.
+    match w.checked { Some(false) => return Some("Nothing on right now".into()), Some(true) => return Some([Some("Working".to_string()), super::super::quality(w.quality).map(str::to_string)].into_iter().flatten().collect::<Vec<_>>().join(", ")), None => {} }
     let all = [super::super::quality(w.quality).map(str::to_string), (w.count > 1).then(|| plural(w.count, "stream"))];
     Some(all.into_iter().flatten().collect::<Vec<_>>().join(", ")).filter(|n| !n.is_empty())
 }
@@ -1112,6 +1114,13 @@ pub(super) fn best_offer(e: Ev) -> Option<Offer> { e.best().map(|w| offer_way(e,
 fn to_choose<'a>(e: Ev<'a>) -> impl Iterator<Item = &'a Way> {
     let best = e.best();
     best.into_iter().chain(e.ways.iter().filter(move |w| best.is_none_or(|b| !std::ptr::eq(b, *w) && !w.replay)))
+}
+
+/// A game's streams besides `tried`, each with the name of its way, the best first and a few of each. Not a network's
+/// local stations: which of those is the viewer's to say.
+pub(super) fn others(e: Ev, tried: &[String]) -> Vec<(String, String)> {
+    to_choose(e).filter(|w| w.stations.is_empty() && !w.replay)
+        .flat_map(|w| w.keys.iter().filter(|k| !tried.contains(k)).take(3).map(|k| (way_name(w), k.clone()))).collect()
 }
 
 /// Every stream of a game.

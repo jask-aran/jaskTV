@@ -6,7 +6,7 @@ use super::*;
 /// How long one runs, in seconds.
 const LASTS: f64 = 45.0;
 /// Copies tried before saying none has a picture.
-const TRIES: usize = 3;
+const TRIES: usize = 4;
 
 pub(super) struct Preview {
     /// The game it's for, and its streams still to try after the one opening.
@@ -59,7 +59,9 @@ impl Guide {
 
 impl State {
     fn start_preview(&mut self, event: &str) {
-        let Some(keys) = self.live.event(event).and_then(|e| e.best()).map(|w| w.keys.clone()) else { return };
+        let Some(e) = self.live.event(event) else { return };
+        let Some(mut keys) = e.best().map(|w| w.keys.iter().take(2).cloned().collect::<Vec<_>>()) else { return };
+        keys.extend(sport::others(e, &keys).into_iter().map(|x| x.1));
         if keys.is_empty() { return; }
         self.live.preview = Some(Preview {
             event: event.to_string(), rest: keys.into_iter().take(TRIES).collect(), free: String::new(), asking: false, in_use: false, tried: false, media_key: String::new(), until: f64::MAX, note: None,
@@ -98,7 +100,7 @@ impl State {
             Next::Ask(key) => return self.ask_preview(key),
             Next::Open(key) => key,
             Next::GiveUp => {
-                (p.note, p.until) = (Some(if p.in_use { "Something else is using your streams" } else { "No picture from this channel right now" }), clock + 6.0);
+                (p.note, p.until) = (Some(if p.in_use { "Your stream is in use, or one has only just closed" } else { "No picture from this channel right now" }), clock + 6.0);
                 return;
             }
         };
@@ -126,7 +128,13 @@ impl State {
         if !shown || self.clock > p.until { self.live.preview = None; tx.animated(); return true; }
         tx.wake_after(Duration::from_millis(500));
         #[cfg(engine)]
-        if p.video.as_ref().is_some_and(|v| v.failed().is_some() || v.ended() || v.open_timed_out()) { self.next_preview(); return true; }
+        if let Some(v) = &p.video {
+            // A clip the provider plays where nothing is on: remembered, for this game's streams and the next one's.
+            let why = if v.loading() { "" } else if crate::stand_in_clip(v.duration()) { "clip" } else if v.black() { "black" } else { "" };
+            let nothing = !why.is_empty();
+            if nothing { if let Some(key) = p.media_key.strip_prefix("live|") { net::post("/api/live/seen", serde_json::json!({ "key": key, "ok": false, "why": why }).to_string()); } }
+            if nothing || v.failed().is_some() || v.ended() || v.open_timed_out() { self.next_preview(); return true; }
+        }
         false
     }
 }

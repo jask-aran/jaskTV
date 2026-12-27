@@ -16,6 +16,9 @@ pub struct Offer {
     pub channel: Option<String>,
 }
 
+/// How many more of a game's streams are tried by themselves when the first has nothing on it.
+const MOST_TRIED: usize = 9;
+
 /// One row of the list.
 #[derive(Clone, Default)]
 pub(super) struct Choice {
@@ -159,7 +162,11 @@ impl State {
     /// Plays an offer's best stream.
     pub(super) fn watch_offer(&mut self, offer: &Offer) {
         let Some((name, keys)) = offer.ways.first() else { return };
+        // A stream named for a game may have nothing on it: the game's other ways are next, without asking.
+        let others = offer.game.as_ref().and_then(|id| self.live.event(id)).map(|e| sport::others(e, keys)).unwrap_or_default();
         self.watch_keys(&offer.title, name, keys);
+        self.live.spare.extend(others);
+        self.live.spare.truncate(MOST_TRIED);
         self.keep_offer(offer.clone());
     }
 

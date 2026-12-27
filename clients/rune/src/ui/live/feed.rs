@@ -18,7 +18,7 @@ pub(crate) enum Evidence { #[default] Slot, Guide, Broadcaster, Dedicated }
 
 /// One way to watch a game. `regions` and `quality` are its streams'.
 #[derive(Clone, Default)]
-pub(crate) struct Way { pub title: String, pub logo: Option<String>, pub from: Evidence, pub regions: Vec<String>, pub replay: bool, pub quality: i64, pub count: usize, pub keys: Vec<String>, pub stations: Vec<(String, String)> }
+pub(crate) struct Way { pub title: String, pub logo: Option<String>, pub from: Evidence, pub regions: Vec<String>, pub replay: bool, pub quality: i64, pub count: usize, pub keys: Vec<String>, pub stations: Vec<(String, String)>, pub checked: Option<bool> }
 
 /// A game, a race session, or one that only a stream is named for.
 #[derive(Clone, Default)]
@@ -88,7 +88,7 @@ pub(crate) struct Team { id: Option<String>, names: Vec<String>, short: Option<S
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
-struct ListedWay { title: String, logo: Option<String>, regions: Vec<String>, quality: i64, evidence: Evidence, when: String, copies: Vec<String>, stations: Vec<(String, String)> }
+struct ListedWay { title: String, logo: Option<String>, regions: Vec<String>, quality: i64, evidence: Evidence, when: String, copies: Vec<String>, stations: Vec<(String, String)>, checked: Option<bool> }
 
 /// A logo through core's image cache, so a browser asks nothing of another site; drawn for a dark page where there's one.
 fn logo_path(url: Option<String>) -> Option<String> {
@@ -110,7 +110,7 @@ fn series(league: &str) -> String {
 
 impl Listing {
     fn event(self, sport: &SportInfo, now: i64) -> Event {
-        let ways = self.ways.into_iter().map(|w| Way { title: w.title, logo: w.logo, from: w.evidence, regions: w.regions, replay: w.when == "replay", quality: w.quality, count: w.copies.len(), keys: w.copies, stations: w.stations }).collect();
+        let ways = self.ways.into_iter().map(|w| Way { title: w.title, logo: w.logo, from: w.evidence, regions: w.regions, replay: w.when == "replay", quality: w.quality, count: w.copies.len(), keys: w.copies, stations: w.stations, checked: w.checked }).collect();
         let untimed = self.start.is_none();
         let start = self.start.unwrap_or_else(|| now + (1439 - local(now)) * MIN);
         let base = Event { id: self.id, sport: sport.key.clone(), start, untimed, live: self.on, done: self.finished, ways, elsewhere: self.elsewhere, days: 1, ..Default::default() };

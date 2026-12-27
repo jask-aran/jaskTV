@@ -166,6 +166,7 @@ typedef struct Jp {
     double ahead_seconds;
     double seek_to;
     int vserial, aserial, failed;
+    int black_watch, black_seen, black_missed; ULONGLONG black_at; volatile LONG black;
     double start;
     // The picture decoder. vpar/vtb rebuild it in software. Until it gives its first picture (`decided`), the
     // packets sent to it are kept in `replay`, so a switch to software (want_sw, set by pick_format) starts the
@@ -1407,7 +1408,8 @@ static void *jp_open_impl(const char *url, double at, void *d3d11_device, int (*
     if (r < 0) { err_text(err, errlen, "FFmpeg couldn't read the file", r); goto fail; }
     // TS can announce its tracks only after the first packets. HLS also needs the
     // timestamp origin before the playback clock starts.
-    if (!strcmp(j->ic->iformat->name, "mpegts") || !strcmp(j->ic->iformat->name, "hls")) {
+    int looked = !strcmp(j->ic->iformat->name, "mpegts") || !strcmp(j->ic->iformat->name, "hls");
+    if (looked) {
         j->ic->probesize = 2 << 20;
         j->ic->max_analyze_duration = AV_TIME_BASE;
         avformat_find_stream_info(j->ic, NULL);
@@ -1431,7 +1433,11 @@ static void *jp_open_impl(const char *url, double at, void *d3d11_device, int (*
     j->ic->probesize = 2 << 20;
     j->ic->max_analyze_duration = AV_TIME_BASE / 2;
     AVStream *vs = j->ic->streams[j->vi];
-    if (vs->codecpar->width == 0 || (ai >= 0 && j->ic->streams[ai]->codecpar->sample_rate == 0)) { avformat_find_stream_info(j->ic, NULL); timing(t0, "find_stream_info"); }
+    // Once for a stream: FFmpeg drops what it looks with at the end, and a second look at one it learnt nothing of reads
+    // that and takes the whole app down.
+    if (!looked && (vs->codecpar->width == 0 || (ai >= 0 && j->ic->streams[ai]->codecpar->sample_rate == 0))) { avformat_find_stream_info(j->ic, NULL); timing(t0, "find_stream_info"); }
+    if (cancel && cancel(token)) { err_text(err, errlen, "closed", 0); goto fail; }
+    if (vs->codecpar->width == 0) { err_text(err, errlen, "no picture in the stream", 0); goto fail; }
     j->start = j->ic->start_time != AV_NOPTS_VALUE ? (double)j->ic->start_time / AV_TIME_BASE : 0.0;
 
     j->vpar = avcodec_parameters_alloc();
@@ -1577,6 +1583,46 @@ static AVFrame *retain_texture(ID3D11Texture2D *texture) {
     return frame;
 }
 
+// Whether a picture is one flat colour. A channel can be "on" and send black, picture after picture, which nothing about
+// its bytes tells for sure; a real one, however dark, varies across the screen. -1: it couldn't be looked at.
+static int one_colour(const AVFrame *f) {
+    AVFrame *copy = NULL;
+    if (f->hw_frames_ctx) {
+        copy = av_frame_alloc();
+        if (!copy || av_hwframe_transfer_data(copy, f, 0) < 0) { av_frame_free(&copy); return -1; }
+        f = copy;
+    }
+    const AVPixFmtDescriptor *d = av_pix_fmt_desc_get(f->format);
+    int flat = -1;
+    if (d && f->data[0] && !(d->flags & AV_PIX_FMT_FLAG_HWACCEL) && d->comp[0].plane == 0 && f->width >= 64 && f->height >= 36) {
+        int bits = d->comp[0].depth + d->comp[0].shift - 8;
+        double sum = 0, squares = 0;
+        for (int y = 0; y < 36; y++) for (int x = 0; x < 64; x++) {
+            const uint8_t *row = f->data[0] + (ptrdiff_t)((2 * y + 1) * f->height / 72) * f->linesize[0];
+            int at = (2 * x + 1) * f->width / 128;
+            double v = d->comp[0].depth > 8 ? ((const uint16_t *)row)[at] >> bits : row[at * d->comp[0].step];
+            sum += v; squares += v * v;
+        }
+        double n = 64.0 * 36.0, mean = sum / n;
+        flat = squares / n - mean * mean < 4.0;
+    }
+    av_frame_free(&copy);
+    return flat;
+}
+
+// A live stream's first pictures are looked at, one a second: a picture settles it, five of one colour are black.
+static void look_for_black(Jp *j) {
+    ULONGLONG now = GetTickCount64();
+    if (j->black || now < j->black_at) return;
+    j->black_at = now + 1000;
+    int flat = one_colour(j->vframe);
+    if (flat == 0) InterlockedExchange(&j->black, 1);
+    else if (flat < 0 ? ++j->black_missed >= 5 : ++j->black_seen >= 5) InterlockedExchange(&j->black, flat < 0 ? 1 : 2);
+}
+__declspec(dllexport) void jp_watch_black(Jp *j) { j->black_watch = 1; }
+// 0: not settled, 1: there's a picture (or no telling), 2: black.
+__declspec(dllexport) int jp_black(Jp *j) { return (int)j->black; }
+
 // The next picture: 1 (fills *out), 0 (none yet), -1 (the end), -2 (decoder error).
 __declspec(dllexport) int jp_next_video(Jp *j, JpVideo *out, int ms) {
     for (int spins = 0; spins < 64; spins++) {
@@ -1593,6 +1639,7 @@ __declspec(dllexport) int jp_next_video(Jp *j, JpVideo *out, int ms) {
         int r = avcodec_receive_frame(j->vdec, j->vframe);
         if (r == 0) {
             if (!j->decided) { j->decided = 1; q_clear(&j->replay); }
+            if (j->black_watch) look_for_black(j);
             int64_t ts = j->vframe->best_effort_timestamp != AV_NOPTS_VALUE ? j->vframe->best_effort_timestamp : j->vframe->pts;
             double pts = ts == AV_NOPTS_VALUE ? 0.0 : ts * av_q2d(j->time_bases[j->vi]) - j->start;
             int wide = 0;

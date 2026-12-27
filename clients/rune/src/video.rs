@@ -121,6 +121,8 @@ engine! {
     jp_set_memory(j: *mut c_void, ahead: i64, back: i64, seconds: f64);
     jp_set_paused(j: *mut c_void, paused: c_int);
     jp_set_tap_enabled(j: *mut c_void, enabled: c_int);
+    jp_watch_black(j: *mut c_void);
+    jp_black(j: *mut c_void) -> c_int;
     jp_cache_stats(j: *mut c_void, network: *mut i64, cached: *mut i64, size: *mut i64);
     jp_next_video(j: *mut c_void, out: *mut JpVideo, ms: c_int) -> c_int;
     jp_release_video(frame: *mut c_void);
@@ -649,7 +651,7 @@ fn start_playing(url: &str, start: f64, surface: NativeSurface, waker: Option<Wa
         if film.is_some() { jp_set_memory(j, backend::QUEUES as i64 * 2 / 3, backend::QUEUES as i64 / 3, 12.0) } else { jp_set_memory(j, mib / 7 * 3, mib / 7 * 4, 60.0) }
     }
     log(t0, "FFmpeg opened it");
-    if live { unsafe { jp_set_tap_enabled(j, 0) }; }
+    if live { unsafe { jp_set_tap_enabled(j, 0); jp_watch_black(j) }; }
     // Choose before starting the demuxer so the first packets already match, without another seek.
     let tracks = read_tracks(j);
     let mut chapters = Vec::new();
@@ -1132,6 +1134,8 @@ impl Backend for Video {
     fn loading(&self) -> bool { Video::loading(self) }
     fn open_timed_out(&self) -> bool { Video::open_timed_out(self) }
     fn ended(&self) -> bool { Video::ended(self) }
+    // SAFETY: a plain read of a live player's flag.
+    fn black(&self) -> bool { self.get().is_some_and(|s| unsafe { jp_black(s.j) } == 2) }
     fn playing(&self) -> bool { Video::playing(self) }
     fn time(&self) -> f64 { Video::time(self) }
     fn checkpoint(&self) -> f64 { Video::checkpoint(self) }

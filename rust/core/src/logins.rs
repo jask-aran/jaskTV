@@ -699,6 +699,11 @@ fn ask_as<T>(core: &Core, request: impl Fn(&str) -> ureq::Request, body: Option<
     None
 }
 
+/// Tells the home server what a stream turned out to be here.
+pub(crate) fn tell_seen(core: &Core, seen: &Value) {
+    let _ = ask(core, |base| AGENT.post(&format!("{base}/api/live/seen")), Some(seen), Duration::from_secs(5));
+}
+
 fn post(core: &Core, what: &str, body: &Value, within: Duration) -> Option<Value> {
     ask(core, |base| AGENT.post(&format!("{base}/api/logins/{what}")), Some(body), within)
 }

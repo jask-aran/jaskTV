@@ -161,6 +161,8 @@ struct Snapshot {
     /// What the film holds in memory, ahead and behind, and the most it may.
     ram: i64,
     ram_limit: i64,
+    /// Nothing but one colour since a live stream opened.
+    black: bool,
 }
 
 impl Default for Snapshot {
@@ -171,7 +173,7 @@ impl Default for Snapshot {
             video_w: 0, video_h: 0, hdr: 0, rendered: 0, dropped: 0,
             fps_milli: 0, declared_fps_milli: 0, speed_milli: 1000,
             bytes_loaded: 0, video_bitrate: 0, audio_bitrate: 0,
-            error_code: 0, error_text: String::new(), video_codec: String::new(), audio_codec: String::new(), ram: 0, ram_limit: 0,
+            error_code: 0, error_text: String::new(), video_codec: String::new(), audio_codec: String::new(), ram: 0, ram_limit: 0, black: false,
         }
     }
 }
@@ -209,6 +211,7 @@ impl Snapshot {
             audio_codec: get(22).trim().to_string(),
             ram: num(23),
             ram_limit: num(24),
+            black: flag(25),
             ..Default::default()
         };
         if !s.live {
@@ -568,6 +571,8 @@ impl Backend for Exo {
     fn loading(&self) -> bool {
         (self.matching.load(Ordering::Acquire) && self.failed().is_none()) || self.awaiting_picture()
     }
+
+    fn black(&self) -> bool { self.snap().black }
 
     fn open_timed_out(&self) -> bool {
         self.awaiting_picture() && self.opened_at.elapsed() > Duration::from_secs(20)

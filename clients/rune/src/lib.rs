@@ -214,6 +214,12 @@ pub struct Play {
     pub streams_open: bool,
     /// Core has been told what this live stream is, or that it wouldn't open.
     pub stream_noted: bool,
+    /// Why there's nothing to see on a live stream, for its record ("clip", "black").
+    pub nothing: &'static str,
+    /// Of a live stream: when its record was last added to, and how often it stopped for more to arrive since.
+    kept_at: f64,
+    stops: u32,
+    was_stalled: bool,
     /// Once-a-second stream samples: the latest, the stream's own bitrate over the last minute (Mb/s), download rate.
     pub stream: StreamStats,
     /// Whether the controls showed at the last poll, so hiding them fades (a poll's commit otherwise snaps).
@@ -6559,7 +6565,7 @@ impl State {
             #[cfg(engine)]
             pause_after_recovery: false,
             shown_until: self.clock + 3.0, controls_pinned: false, tv_controls_hidden: false, scrub: None, hover_at: None, error: None, retry_requested: false, retry_at: 0.0,
-            volume: self.prefs.volume, muted: false, fill: self.prefs.fill, player_menu: None, stats_open: false, player_more: false, streams_open: false, stream_noted: false, stream: StreamStats::default(), was_shown: true, drawn: None, skip_shown: false,
+            volume: self.prefs.volume, muted: false, fill: self.prefs.fill, player_menu: None, stats_open: false, player_more: false, streams_open: false, stream_noted: false, nothing: "", kept_at: 0.0, stops: 0, was_stalled: false, stream: StreamStats::default(), was_shown: true, drawn: None, skip_shown: false,
             #[cfg(engine)]
             drawn_subtitle: None,
             #[cfg(engine)]
@@ -6802,6 +6808,9 @@ fn sample(st: &mut StreamStats, r: backend::Reading, now: f64) {
     st.disk_hist.push_back(r.disk_ahead as f32); while st.disk_hist.len() > 60 { st.disk_hist.pop_front(); }
     st.recent_drops = st.drops.back().unwrap_or(&0) - st.drops.front().unwrap_or(&0);
 }
+
+/// What the player says of a stream that is a [`stand_in_clip`].
+const NOTHING_ON: &str = "Nothing is on this stream right now";
 
 /// Whether a live stream this long (seconds; 0: no length, as a broadcast has none) is a clip the provider plays while a
 /// channel has nothing on: on 2026-12-26 a cricket match's was 15 s of black.
@@ -7413,6 +7422,19 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 if let (Some(key), Some(badge)) = (p.item.media_key.strip_prefix("live|"), p.video.as_ref().and_then(|v| v.badge())) {
                     p.stream_noted = true;
                     net::post("/api/live/seen", serde_json::json!({ "key": key, "ok": true, "badge": badge, "kbps": (p.stream.bitrate / 1000.0) as i64 }).to_string());
+                    p.kept_at = now;
+                }
+            }
+            // How it goes on: minutes of it, and how often it stopped. What keeps stopping is tried after what doesn't.
+            if p.is_live() && p.opened {
+                let stalled = p.stalled();
+                if stalled && !p.was_stalled { p.stops += 1; }
+                p.was_stalled = stalled;
+                if p.stream_noted && p.nothing.is_empty() && p.error.is_none() && p.kept_at > 0.0 && now - p.kept_at >= 150.0 {
+                    if let Some(key) = p.item.media_key.strip_prefix("live|") {
+                        net::post("/api/live/seen", serde_json::json!({ "key": key, "ok": true, "kbps": (p.stream.bitrate / 1000.0) as i64, "mins": (now - p.kept_at) / 60.0, "stalls": p.stops }).to_string());
+                    }
+                    (p.kept_at, p.stops) = (now, 0);
                 }
             }
         }
@@ -8045,9 +8067,16 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 p.pause_after_recovery = false;
             }
             // The provider's stand-in for a channel with nothing on it: the next copy, as after one that never opened.
-            if p.is_live() && p.error.is_none() && !v.loading() && stand_in_clip(v.duration()) {
-                eprintln!("jasktv: a live stream {:.0} s long: the provider's placeholder", v.duration());
-                p.error = Some("Nothing is on this stream right now. Try another one.".into());
+            // Or one that is only black, or core's word that there's nothing on it (404).
+            let nothing = if !p.is_live() || p.error.is_some() { "" }
+                else if !p.opened && !p.asking() && v.failed().is_some_and(|why| why.contains("404")) { "nothing" }
+                else if v.loading() { "" } else if stand_in_clip(v.duration()) { "clip" } else if v.black() { "black" } else { "" };
+            if !nothing.is_empty() {
+                eprintln!("jasktv: nothing on this live stream: {nothing}, {:.0} s long", v.duration());
+                p.error = Some(if nothing == "black" { "This stream is only a black picture. Try another one.".into() } else { format!("{NOTHING_ON}. Try another one.") });
+                p.nothing = nothing;
+                // It had a picture's record already if it was black for longer than that takes; core has counted its own.
+                p.stream_noted = nothing == "nothing";
                 p.opened = false;
                 flush_tap(p);
                 reset_tap(p);

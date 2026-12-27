@@ -207,7 +207,7 @@ pub(crate) struct Guide {
     preview: Option<preview::Preview>,
     reminded: std::collections::HashSet<String>,
     /// Other copies of what's playing, tried when one won't open.
-    spare: Vec<String>,
+    spare: Vec<(String, String)>,
     data: Window,
     group: Group,
     groups: Vec<Group>,
@@ -1238,7 +1238,7 @@ impl State {
     /// Plays the first of a channel's or game's streams that opens. `sub`: the channel it's on, or what the stream is.
     pub(super) fn watch_keys(&mut self, title: &str, sub: &str, keys: &[String]) {
         let Some((first, rest)) = keys.split_first() else { return };
-        self.live.spare = rest.iter().take(5).cloned().collect();
+        self.live.spare = rest.iter().take(5).map(|k| (sub.to_string(), k.clone())).collect();
         self.live.tried = 0;
         self.live.offer = Some(Offer { title: title.to_string(), ways: vec![(if sub.is_empty() { title } else { sub }.to_string(), keys.to_vec())], ..Default::default() });
         let opener = self.live.sheet.take().and_then(|_| self.live.came.pop()).map(|c| c.0);
@@ -1267,12 +1267,18 @@ impl State {
         // Remembered, so the list of streams can say so.
         if let Some(p) = self.play.as_mut().filter(|p| !p.stream_noted) {
             p.stream_noted = true;
-            if let Some(key) = p.item.media_key.strip_prefix("live|") { net::post("/api/live/seen", serde_json::json!({ "key": key, "ok": false }).to_string()); }
+            if let Some(key) = p.item.media_key.strip_prefix("live|") { net::post("/api/live/seen", serde_json::json!({ "key": key, "ok": false, "why": p.nothing }).to_string()); }
         }
-        if self.live.spare.is_empty() { return false; }
-        let key = self.live.spare.remove(0);
+        if self.live.spare.is_empty() {
+            // The words name one stream, and several were tried.
+            let (n, nothing) = (self.live.tried + 1, self.play.as_ref().is_some_and(|p| !p.nothing.is_empty()));
+            if let Some(e) = self.play.as_mut().and_then(|p| p.error.as_mut()).filter(|_| n > 1).filter(|_| nothing) { *e = format!("None of the {n} streams tried has anything on right now."); }
+            return false;
+        }
+        let (from, key) = self.live.spare.remove(0);
         self.live.tried += 1;
-        let Some((title, sub)) = self.play.as_ref().map(|p| (p.item.title.clone(), p.item.subtitle.clone())) else { return false };
+        let Some(title) = self.play.as_ref().map(|p| p.item.title.clone()) else { return false };
+        let sub = Some(from).filter(|x| !x.is_empty() && *x != title);
         self.open_stream(&title, sub, &key);
         true
     }

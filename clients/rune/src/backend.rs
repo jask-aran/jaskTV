@@ -161,6 +161,8 @@ pub trait Backend {
     /// Stopped mid-film for more to arrive, for long enough to say so.
     fn stalled(&self) -> bool { false }
     fn ended(&self) -> bool;
+    /// A live stream whose pictures have all been one colour since it opened, for long enough to say so.
+    fn black(&self) -> bool { false }
     fn playing(&self) -> bool;
     /// Seconds into the file, as shown (the picture on screen, not the read-ahead).
     fn time(&self) -> f64;

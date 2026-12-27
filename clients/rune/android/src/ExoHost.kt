@@ -1,11 +1,13 @@
 package app.jasktv.rune
 
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import android.view.Gravity
+import android.view.PixelCopy
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
@@ -241,6 +243,49 @@ class ExoHost(
     private var failures = 0
     private var waitingSince = 0L
     private var firstFrame = false
+
+    // A live channel can be "on" and send black, picture after picture. Its first ones are looked at, small, once a
+    // second: one with something in it settles it, five of one colour are black.
+    private var black = false
+    private var blackSeen = 0
+    private val lookForBlack = object : Runnable {
+        override fun run() {
+            val tune = currentGen
+            val holder = surfaceView.holder
+            if (!firstFrame || black || currentRequest?.isLive != true || !holder.surface.isValid || surfaceView.width == 0) return
+            val small = Bitmap.createBitmap(64, 36, Bitmap.Config.ARGB_8888)
+            val asked = runCatching {
+                PixelCopy.request(surfaceView, small, { result ->
+                    val flat = result == PixelCopy.SUCCESS && oneColour(small)
+                    small.recycle()
+                    if (tune == currentGen && flat) {
+                        blackSeen++
+                        if (blackSeen >= 5) { black = true; publishSnapshot() } else handler.postDelayed(this, 1000)
+                    }
+                }, handler)
+            }
+            if (asked.isFailure) small.recycle()
+        }
+    }
+
+    private fun oneColour(b: Bitmap): Boolean {
+        val px = IntArray(b.width * b.height).also { b.getPixels(it, 0, b.width, 0, 0, b.width, b.height) }
+        var sum = 0.0
+        var squares = 0.0
+        for (c in px) {
+            val v = 0.299 * (c shr 16 and 255) + 0.587 * (c shr 8 and 255) + 0.114 * (c and 255)
+            sum += v
+            squares += v * v
+        }
+        val mean = sum / px.size
+        return squares / px.size - mean * mean < 4.0
+    }
+
+    private fun watchForBlack() {
+        handler.removeCallbacks(lookForBlack)
+        black = false
+        blackSeen = 0
+    }
 
     // The user's current play intent, so a tune (playRequest) applies it instead of always
     // forcing play: a pause issued before/during open (or before an error restart) survives.
@@ -587,6 +632,7 @@ class ExoHost(
             override fun onRenderedFirstFrame() {
                 firstFrame = true
                 publishSnapshot()
+                if (currentRequest?.isLive == true) { handler.removeCallbacks(lookForBlack); handler.postDelayed(lookForBlack, 1000) }
             }
 
             override fun onCues(cueGroup: CueGroup) {
@@ -612,6 +658,7 @@ class ExoHost(
         // A tune (initial or error restart) is a fresh first frame: Rust's loading() keys off it,
         // so without this reset a restart would look already-loaded while it rebuffers.
         firstFrame = false
+        watchForBlack()
         film = held.number(req.url) != 0L
         frameClock.reset() // or the last film's rate would be matched for this one
         loadRate = LoadRate(req.isLive, { if (film) 0L else PlayerMemory.ALONE / 3L }) { handler.post { publishSnapshot() } }
@@ -774,6 +821,7 @@ class ExoHost(
             sanitize(a?.codecs ?: a?.sampleMimeType ?: ""),
             memory.allocator.totalBytesAllocated.toString(),
             PlayerMemory.ALONE.toString(),
+            if (black) "1" else "0",
         ).joinToString("|")
     }
 
