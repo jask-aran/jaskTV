@@ -20,13 +20,35 @@ impl Guide {
         out
     }
     pub(super) fn today(&self) -> i64 { day_of(self.now) }
+    /// The first of the seven days the week shows: today, or as many weeks before or after it as were turned to.
+    fn week_first(&self) -> i64 { self.today() + 7 * self.week }
+    /// The months those days are in, by their first days.
+    pub(super) fn week_months(&self) -> Vec<i64> {
+        let mut out = vec![month_first(self.week_first(), 0), month_first(self.week_first() + 6, 0)];
+        out.dedup();
+        out
+    }
+    /// A day outside the week ahead, from its month's schedule. One the main answer still has comes from there: that
+    /// knows the ways to watch it.
+    fn held_on(&self, day: i64) -> Vec<Ev<'_>> {
+        let held = self.months.get(&month_first(day, 0)).and_then(|m| m.1.as_deref()).unwrap_or(&[]);
+        held.iter().filter(|e| e.on_day(day) && self.sport.followed.contains(&e.sport)).map(|e| self.sport.events.iter().find(|x| x.id == e.id).unwrap_or(e)).collect()
+    }
+    /// What the week's days have, each once.
+    fn week_events(&self) -> Vec<Ev<'_>> {
+        if self.week == 0 { return self.sport.events.iter().collect(); }
+        let mut seen = std::collections::HashSet::new();
+        (self.week_first()..self.week_first() + 7).flat_map(|d| self.held_on(d)).filter(|e| seen.insert(&e.id)).collect()
+    }
     fn shown_day(&self) -> i64 { self.day.filter(|d| (self.today()..self.today() + 7).contains(d)).unwrap_or(self.today()) }
     pub(super) fn is_meeting(&self, sport: &str) -> bool { self.sport_info(sport).is_some_and(|s| s.meeting) }
 
     /// A day's events for a sport (or all): a race weekend and a Test count on each of their days, a game still going
     /// past midnight on today; followed teams first.
     pub(super) fn on(&self, day: i64, only: Option<&str>) -> Vec<Ev<'_>> {
-        let mut out: Vec<Ev> = self.sport.events.iter().filter(|e| (e.on_day(day) || self.live_on(e, day)) && only.is_none_or(|k| e.sport == k) && !(day > self.today() && e.done)).collect();
+        let today = self.today();
+        let all: Vec<Ev> = if (today..today + 7).contains(&day) { self.sport.events.iter().filter(|e| e.on_day(day) || self.live_on(e, day)).collect() } else { self.held_on(day) };
+        let mut out: Vec<Ev> = all.into_iter().filter(|e| only.is_none_or(|k| e.sport == k) && !(day > today && e.done)).collect();
         out.sort_by_key(|e| (e.done, !self.live_on(e, day), !self.mine(e), if self.live_on(e, day) && e.best().is_none() { i64::MAX } else { e.start }));
         out
     }
@@ -44,8 +66,13 @@ impl Guide {
     /// Whether a game is the one open in the week.
     fn is_open(&self, p: Page, e: Ev) -> bool { opens_in_place(p) && self.span == Span::Week && self.chosen.as_ref() == Some(&e.id) && !self.is_meeting(&e.sport) }
 
-    /// The race weekend on now or next, and its sessions.
-    fn weekend(&self, sport: &str) -> Vec<Ev<'_>> {
+    /// The race weekend on now or next, and its sessions; of a week turned to, the one in it.
+    fn weekend(&self, sport: &str, week: i64) -> Vec<Ev<'_>> {
+        if week != 0 {
+            let all: Vec<Ev> = self.week_events().into_iter().filter(|e| e.sport == sport).collect();
+            let Some(last) = all.iter().max_by_key(|e| e.start).map(|e| e.meeting.clone()) else { return vec![] };
+            return all.into_iter().filter(|e| e.meeting == last).collect();
+        }
         let Some(next) = self.sport.events.iter().filter(|e| e.sport == sport && !e.done).min_by_key(|e| e.start) else { return vec![] };
         self.sport.events.iter().filter(|e| e.sport == sport && e.meeting == next.meeting).collect()
     }
@@ -92,8 +119,10 @@ pub(super) fn page(s: &State, w: f32, h: f32) -> El {
     let mut page = scroll_page(p, if p.phone() { 14.0 } else { 18.0 }).child(top(s, p));
     if let Some(words) = waiting(g) { return page.child(blank(p, words)); }
     let only = g.only.as_deref();
-    let weekend = only.filter(|k| g.is_meeting(k)).map(|k| g.weekend(k)).unwrap_or_default();
-    remote_top(s, g.span == Span::Week && weekend.is_empty());
+    // A phone goes back by the month: its week is always this one.
+    let week = if p.phone() { 0 } else { g.week };
+    let weekend = only.filter(|k| g.is_meeting(k)).map(|k| g.weekend(k, week)).unwrap_or_default();
+    remote_top(s, g.span == Span::Week && weekend.is_empty() && week == 0);
     if g.span == Span::Month { return page.child(super::month::month_page(s, p)); }
     if !weekend.is_empty() {
         // A phone's way to the month is on its strip of days, which a race weekend has none of.
@@ -102,6 +131,13 @@ pub(super) fn page(s: &State, w: f32, h: f32) -> El {
     if p.phone() { return phone_page(s, p, h); }
     // What a remote or a key reaches stops under the days, which stay put.
     page = page.scroll_margin(if p.tv() { 16.0 } else { live_page_top() + 8.0 } + DAY_HEADS);
+    if week != 0 {
+        let first = g.week_first();
+        let note = g.week_months().iter().find_map(|m| super::month::load_note(g.months.get(m)));
+        let empty = (first..first + 7).all(|d| g.on(d, only).is_empty());
+        let words = note.map(str::to_string).or_else(|| empty.then(|| format!("Nothing on from {} to {}.", date_short(first), date_short(first + 6))));
+        return match words { Some(w) if empty => page.child(blank(p, &w).h(150.0)), _ => page.child(col().w(p.width).child(week_grid(s, p))) };
+    }
     if let Some(words) = idle(g) { return page.child(blank(p, &words).h(150.0)).children(after_that(s, p)); }
     let now = now_strip(s, p);
     let dots = now.is_none().then(|| row().w(p.width).pt(12.0).child(el().grow(1.0)).child(key_to_dots()));
@@ -117,13 +153,31 @@ fn idle(g: &Guide) -> Option<String> {
     Some(format!("{} has nothing on this week.", g.sport_info(key)?.label))
 }
 
-/// Week and Month, as one small switch. A phone has [`calendar`] instead.
+/// Week and Month, as one small switch; Week, from another one, is this week again. A phone has [`calendar`] instead.
 fn spans(s: &State) -> El {
     row().h(36.0).padding(3.0).radius(11.0).items_center().fill(white(0.08)).children([("Week", Span::Week), ("Month", Span::Month)].map(|(name, to)| {
         let on = s.live.span == to;
         lit(el().key(format!("sport-span-{name}")).h_full().px(13.0).radius(8.0).center().cursor(Cursor::Pointer).fill(white(if on { 0.2 } else { 0.0 })).hover_fill(white(if on { 0.24 } else { 0.08 })).press_fill(white(0.28))
             .child(lit_ink(label(name, 13.5, 600.0, if on { Color::WHITE } else { c(0xB9B5B0) }))), on).stop()
-            .on_press(move |s: &mut State, tx: &mut Tx| { s.live.span = to; s.live.month_day = None; tx.instant(); })
+            .on_press(move |s: &mut State, tx: &mut Tx| { s.live.span = to; (s.live.week, s.live.month_day) = (0, None); tx.instant(); })
+    }))
+}
+
+/// Weeks before and after this one the schedule is worth showing for.
+const WEEKS: std::ops::RangeInclusive<i64> = -52..=51;
+
+/// The week before and the week after.
+fn turns(s: &State) -> El {
+    row().gap(6.0).children([("week-back", -1, &icons::CHEVRON_LEFT, "The week before"), ("week-on", 1, &icons::CHEVRON_RIGHT, "The week after")].map(|(key, by, face, name)| {
+        let can = WEEKS.contains(&(s.live.week + by));
+        el().key(key).size(36.0, 36.0).radius(18.0).center().fill(white(0.08)).hover_fill(white(0.16)).press_fill(white(0.24)).opacity(if can { 1.0 } else { 0.35 }).cursor(Cursor::Pointer).label(name).help(if on_tv() { "" } else { name })
+            .child(icon(face, 16.0).color(Color::WHITE)).stop().on_press(move |s: &mut State, tx: &mut Tx| {
+                if !can { return; }
+                s.live.week += by;
+                (s.live.chosen, s.live.day) = (None, None);
+                tx.scroll_to_y("page", 0.0);
+                tx.instant();
+            })
     }))
 }
 
@@ -159,7 +213,8 @@ fn remote_top(s: &State, on_now: bool) {
     let g = &s.live;
     // As `top` has them: a stop that isn't there would hold the remote up.
     let sports = g.sports_shown().into_iter().map(|(info, _)| format!("sport-{}", info.key));
-    let line = (0..3).map(|i| format!("live-tab-{i}")).chain(["sport-all".to_string()]).chain(sports).chain(["sport-choose".to_string()]).chain(["Week", "Month"].map(|n| format!("sport-span-{n}"))).collect();
+    let line = (0..3).map(|i| format!("live-tab-{i}")).chain(["sport-all".to_string()]).chain(sports).chain(["sport-choose".to_string()])
+        .chain((g.span == Span::Week).then_some(["week-back".to_string(), "week-on".to_string()]).into_iter().flatten()).chain(["Week", "Month"].map(|n| format!("sport-span-{n}"))).collect();
     remote_row(s, "live-tabs".into(), line, None, None);
     if !on_now { return; }
     let now = g.on(g.today(), g.only.as_deref()).into_iter().filter(|e| e.live).flat_map(|e| [Some(format!("now-{}", e.id)), e.best().map(|_| format!("now-play-{}", e.id))]).flatten().collect();
@@ -191,7 +246,7 @@ fn top(s: &State, p: Page) -> El {
     // More sports than fit go sideways; room for a stop's ring, which the row would cut off.
     let sports = row().key("sport-chips").grow(1.0).shrink().min_w(0.0).scroll_x().gap(2.0).padding(5.0).my(-5.0).ml(-5.0).items_center().children(list);
     let tabs = switch(s).map(|t| row().gap(8.0).items_center().child(t).child(el().size(1.0, 22.0).fill(white(0.2))));
-    ends(row().w(p.width).gap(12.0).items_center().children(tabs).child(sports).child(spans(s)), "live-tab-0".into(), "sport-span-Month".into())
+    ends(row().w(p.width).gap(12.0).items_center().children(tabs).child(sports).children((g.span == Span::Week).then(|| turns(s))).child(spans(s)), "live-tab-0".into(), "sport-span-Month".into())
 }
 
 fn nothing_followed(s: &State, p: Page) -> El {
@@ -214,13 +269,13 @@ fn lead(p: Page) -> f32 { if p.wide() { 100.0 } else { 78.0 } }
 /// The days over a week's games. They stay at the top while the games under them scroll. Today is white with a line under
 /// it, as the tab that's open is, and its column a shade lighter.
 fn day_heads(s: &State, p: Page) -> El {
-    let today = s.live.today();
+    let (today, first) = (s.live.today(), s.live.week_first());
     let day_w = ((p.width - lead(p)) / 7.0).floor();
     // "Sun 27" where a day has no room for "Tomorrow 27 Dec".
     let slim = day_w < 110.0;
-    let head = row().w_full().h(DAY_HEADS - 1.0).child(el().w(lead(p))).children((today..today + 7).map(|d| {
+    let head = row().w_full().h(DAY_HEADS - 1.0).child(el().w(lead(p))).children((first..first + 7).map(|d| {
         let on = d == today;
-        let name = if (day_w < 140.0 && d - today > 1) || (slim && d > today) { &weekday(d)[..3] } else { day_name(d, today) };
+        let name = if (day_w < 140.0 && (d - today).abs() > 1) || (slim && !on) { &weekday(d)[..3] } else { day_name(d, today) };
         let date = if slim { date_number(d).to_string() } else { date_short(d) };
         row().w(day_w).h_full().px(10.0).gap(6.0).items_center().fill(white(if on { TODAY_SHADE } else { 0.0 }))
             .child(label(name, 14.0, 700.0, c(if on { INK } else { 0xB0ACA7 }))).child(label(date, 12.0, 400.0, c(DIM)).truncate().shrink())
@@ -236,7 +291,9 @@ const TODAY_SHADE: f32 = 0.045;
 /// bar over its days. The games you have a stream for sit on a tile with a green dot.
 fn week_grid(s: &State, p: Page) -> El {
     let g = &s.live;
-    let today = g.today();
+    // The first of the days shown.
+    let today = g.week_first();
+    let events = g.week_events();
     let lead = lead(p);
     let day_w = ((p.width - lead) / 7.0).floor();
     let line = || el().w_full().h(1.0).fill(white(0.12));
@@ -247,13 +304,13 @@ fn week_grid(s: &State, p: Page) -> El {
         // What runs over days: a Test, a race weekend (its sessions as one bar).
         let mut bars: Vec<El> = Vec::new();
         let mut seen = std::collections::HashSet::new();
-        for e in g.sport.events.iter().filter(|e| e.sport == *key && (e.days > 1 || info.meeting) && !(e.untimed && !e.live)) {
+        for e in events.iter().copied().filter(|e| e.sport == *key && (e.days > 1 || info.meeting) && !(e.untimed && !e.live)) {
             if !seen.insert(e.meeting.clone().unwrap_or_else(|| e.id.clone())) { continue; }
-            let all: Vec<Ev> = if info.meeting { g.sport.events.iter().filter(|x| x.meeting == e.meeting && x.sport == *key).collect() } else { vec![e] };
+            let all: Vec<Ev> = if info.meeting { events.iter().copied().filter(|x| x.meeting == e.meeting && x.sport == *key).collect() } else { vec![e] };
             let (first, last) = (all.iter().map(|x| x.day()).min().unwrap_or(0), all.iter().map(|x| x.last_day()).max().unwrap_or(0));
-            if last < today || first >= today + 7 || all.iter().all(|x| x.done) { continue; }
+            if last < today || first >= today + 7 || g.week == 0 && all.iter().all(|x| x.done) { continue; }
             let (from, to) = (first.max(today) - today, last.min(today + 6) - today);
-            let e = all.iter().find(|e| e.live).or_else(|| all.iter().filter(|e| !e.done).min_by_key(|e| e.start)).copied().unwrap_or(all[0]);
+            let e = all.iter().find(|e| e.live).or_else(|| all.iter().filter(|e| !e.done).min_by_key(|e| e.start)).or_else(|| all.iter().max_by_key(|e| e.start)).copied().unwrap_or(e);
             let open = !info.meeting && g.is_open(p, e);
             let key = format!("span-{}", e.meeting.as_deref().unwrap_or(&e.id));
             remote_days(s, key.clone(), (lead, day_w), vec![(key, lead + (from + to + 1) as f32 / 2.0 * day_w, (from, to))], None);
@@ -277,10 +334,11 @@ fn game_lines(s: &State, p: Page, games: &[Vec<Ev>], day_w: f32, sport: &str) ->
     // The rest of a day with many show in place when asked for.
     let more = format!("week-{sport}");
     let most = if s.live.more.contains(&more) { usize::MAX } else { 12 };
-    let today = s.live.today();
+    let today = s.live.week_first();
+    let now = s.live.week == 0;
     let across = if day_w >= 128.0 { 2 } else { 1 };
     let cell_w = if across == 2 { (day_w - 13.0) / 2.0 } else { day_w - 8.0 };
-    let shade = |n: usize| white(if n == 0 { TODAY_SHADE } else { 0.0 });
+    let shade = |n: usize| white(if n == 0 && now { TODAY_SHADE } else { 0.0 });
     let lines = games.iter().map(|d| d.len().min(most).div_ceil(across)).max().unwrap_or(0);
     let mut out = Vec::new();
     for l in 0..lines {
@@ -738,18 +796,22 @@ fn way_plate(s: &State, e: Ev, w: &Way, pw: f32, ph: f32) -> El {
 fn game_cell(s: &State, e: Ev, w: f32, open: bool) -> El {
     let have = e.best().is_some() && !e.done;
     let (a, b) = clock_parts(e.start);
-    let words = if e.done { "Ended".to_string() } else if e.live { e.score().unwrap_or_else(|| "Live".into()) } else { format!("{a}{b}") };
-    let ink = if e.live { c(RED_TEXT) } else if have { c(INK) } else { c(DIM) };
+    // In a week gone back to, how each went is what there is to see.
+    let (back, again) = (e.done && s.live.week != 0, e.again());
+    let words = if e.done { e.score().unwrap_or_else(|| "Ended".into()) } else if e.live { e.score().unwrap_or_else(|| "Live".into()) } else { format!("{a}{b}") };
+    let ink = if e.live { c(RED_TEXT) } else if have || back { c(INK) } else { c(DIM) };
     let size = 26.0f32.min((w - 14.0) / 2.0);
     let mut badges = row().gap(7.0).justify_center();
-    if e.sides.len() == 2 { for x in &e.sides { badges = badges.child(crest(s, x, size, 26.0)); } }
+    if e.sides.len() == 2 { for (i, x) in e.sides.iter().enumerate() { badges = badges.child(crest(s, x, size, 26.0).opacity(if back && lost(e, i) { 0.4 } else { 1.0 })); } }
     else { badges = badges.h(26.0).items_center().child(label(e.title.clone(), 12.0, 600.0, c(INK)).truncate().max_w(w - 10.0)); }
-    if e.done { badges = badges.opacity(0.45); }
+    if e.done && !back { badges = badges.opacity(0.45); }
     let (id, day) = (e.id.clone(), e.day());
+    // "128–121" in a narrow one.
+    let small = if words.chars().count() > 6 && w < 70.0 { 11.0 } else { 12.0 };
     let mut cell = col().key(format!("cell-{}", e.id)).w(w).radius(9.0).gap(4.0).justify_center().cursor(Cursor::Pointer).help(e.title.clone())
         .child(badges)
-        .child(row().h(15.0).gap(5.0).justify_center().items_center().children((have && !e.live).then(|| dot(GREEN, 6.0))).child(label(words, 12.0, if have || e.live { 600.0 } else { 500.0 }, ink).truncate().max_w(w - 10.0)));
-    cell = if open { cell.corners([9.0, 9.0, 0.0, 0.0]).fill(c(OPEN_FILL)).hover_fill(c(0x303030)).press_fill(c(0x3A3A3A)) } else if e.live { cell.fill(c(RED_FILL)).hover_fill(c(0x381B1D)).press_fill(c(0x452124)).border(2.0, c(RED)) } else if have { cell.fill(c(0x202020)).hover_fill(c(0x2C2C2C)).press_fill(c(0x363636)) } else { cell.hover_fill(white(0.08)).press_fill(white(0.15)) };
+        .child(row().h(15.0).gap(5.0).justify_center().items_center().children((have && !e.live).then(|| dot(GREEN, 6.0))).children((again && w >= 70.0).then(|| icon(&icons::PLAY, 10.0).color(c(GREEN)))).child(label(words, small, if have || back || e.live { 600.0 } else { 500.0 }, ink).truncate().max_w(w - 10.0)));
+    cell = if open { cell.corners([9.0, 9.0, 0.0, 0.0]).fill(c(OPEN_FILL)).hover_fill(c(0x303030)).press_fill(c(0x3A3A3A)) } else if e.live { cell.fill(c(RED_FILL)).hover_fill(c(0x381B1D)).press_fill(c(0x452124)).border(2.0, c(RED)) } else if have || again { cell.fill(c(0x202020)).hover_fill(c(0x2C2C2C)).press_fill(c(0x363636)) } else { cell.hover_fill(white(0.08)).press_fill(white(0.15)) };
     cell.stop().on_press(move |s: &mut State, tx: &mut Tx| {
         s.live.day = Some(day);
         let p = s.live_width();

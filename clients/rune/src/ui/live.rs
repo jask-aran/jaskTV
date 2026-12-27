@@ -152,7 +152,9 @@ pub(crate) struct Guide {
     only: Option<String>,
     day: Option<i64>,
     span: Span,
-    /// The Month view: how many months ahead it is, the day opened in it, and each month read (when, by its first day).
+    /// The Week view: how many weeks after this one it is, or before it.
+    week: i64,
+    /// The Month view: how many months ahead it is or back, the day opened in it, and each month read (when, by its first day).
     month: i64,
     month_day: Option<i64>,
     months: HashMap<i64, (f64, Option<Vec<Event>>)>,
@@ -1122,6 +1124,8 @@ impl Guide {
     pub(crate) fn start_on(&mut self, page: &str) {
         // "game:<id>": the week with that game open.
         self.chosen = page.strip_prefix("game:").map(str::to_string);
+        // "week:<weeks ahead>", -1 for the last.
+        self.week = page.strip_prefix("week:").and_then(|n| n.parse().ok()).unwrap_or(0);
         // "month:<months ahead>:<day of it>": the Month view, with that day open.
         if let Some(rest) = page.strip_prefix("month") {
             let mut n = rest.split(':').skip(1).filter_map(|x| x.parse::<i64>().ok());
@@ -1178,6 +1182,7 @@ impl State {
         if g.view_is_sport() && g.sport_at > clock + 300.0 && g.sport_at < f64::MAX { g.sport_at = clock; }
         if matches!(g.tab(), View::Sport) && !g.sport_pending && clock >= g.sport_at { self.load_sport(); }
         if matches!(self.live.tab(), View::Sport) && self.live.span == Span::Month && self.live.sport.loaded { self.load_month(month_first(day_of(self.live.now), self.live.month)); }
+        if matches!(self.live.tab(), View::Sport) && self.live.span == Span::Week && self.live.week != 0 && self.live.sport.loaded { for m in self.live.week_months() { self.load_month(m); } }
         self.load_open_game();
         let g = &mut self.live;
         if matches!(g.tab(), View::Tv) && !g.tv_pending && clock >= g.tv_at { self.load_tv(); }
@@ -1771,6 +1776,35 @@ mod tests {
             assert!(rt.state.live.event("m20").is_some());
         }
         assert_eq!((month_name(month_first(20_818, 0)).1, month_name(month_first(20_818, 2)).1), ("2026-12".into(), "2027-02".into()));
+        assert_eq!([-1, -12].map(|n| month_name(month_first(20_818, n)).1), ["2026-11", "2025-12"]);
+    }
+
+    /// The week before is what happened in it, out of its month's schedule; Week is this one again.
+    #[test]
+    fn a_week_back_has_its_results() {
+        let mut rt = runtime(View::Sport, (1440.0, 900.0), |g| {
+            let club = |n: i64, score: &str| Club { id: format!("nba:{n}"), short: format!("Team {n}"), score: Some(score.into()), ..Default::default() };
+            let game = |id: &str, start: i64, done: bool| Event { id: id.into(), sport: "nba".into(), title: "One at Two".into(), start, done, days: 1, sides: vec![club(1, "128"), club(2, "121")], ..Default::default() };
+            g.sport = SportFeed { loaded: true, followed: vec!["nba".into()], sports: vec![SportInfo { key: "nba".into(), label: "NBA".into(), ..Default::default() }], events: vec![game("next", g.now + DAY, false)], ..Default::default() };
+            g.sport_at = f64::MAX;
+            let today = day_of(g.now);
+            for d in [today - 7, today - 1] { g.months.insert(month_first(d, 0), (f64::MAX, Some(vec![game("was", g.now - 3 * DAY, true)]))); }
+        });
+        let shown = |rt: &rune::Runtime<State>| ["cell-was", "cell-next"].map(|k| rt.presented(k).is_some());
+        let press = |rt: &mut rune::Runtime<State>, key: &str| {
+            let r = rt.presented(key).expect("a button").0;
+            let (x, y) = (r[0] + r[2] / 2.0, r[1] + r[3] / 2.0);
+            rt.pointer_move(x, y);
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            for _ in 0..10 { rt.frame(1.0 / 60.0); }
+        };
+        for _ in 0..5 { rt.frame(1.0 / 60.0); }
+        assert_eq!(shown(&rt), [false, true]);
+        press(&mut rt, "week-back");
+        assert_eq!((rt.state.live.week, shown(&rt)), (-1, [true, false]));
+        press(&mut rt, "sport-span-Week");
+        assert_eq!((rt.state.live.week, shown(&rt)), (0, [false, true]));
     }
 
     /// A phone's week is one page: the day strip marks the day scrolled to, a day pressed comes up under it, and games
@@ -1917,8 +1951,8 @@ mod tests {
         // The line over the week: the tabs, the sports, the way to choose them, and the spans.
         rt.update(|_, tx| tx.focus_when_shown("live-tab-2", true));
         for _ in 0..10 { rt.frame(1.0 / 60.0); }
-        let along: Vec<_> = (0..6).map(|_| press(&mut rt, rune::Key::Right)).collect();
-        assert_eq!(along, ["sport-all", "sport-nba", "sport-choose", "sport-span-Week", "sport-span-Month", "sport-span-Month"]);
+        let along: Vec<_> = (0..8).map(|_| press(&mut rt, rune::Key::Right)).collect();
+        assert_eq!(along, ["sport-all", "sport-nba", "sport-choose", "week-back", "week-on", "sport-span-Week", "sport-span-Month", "sport-span-Month"]);
         rt.update(|_, tx| tx.focus_when_shown("cell-g2", true));
         for _ in 0..10 { rt.frame(1.0 / 60.0); }
         assert_eq!(press(&mut rt, rune::Key::Right), "cell-g3");

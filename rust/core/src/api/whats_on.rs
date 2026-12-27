@@ -24,6 +24,8 @@ const VIEW: &str = "live/on";
 const FRESH: Duration = Duration::from_secs(30);
 const REREAD: Duration = Duration::from_secs(5 * 60);
 const REST: Duration = Duration::from_secs(10 * 60);
+/// How many of a month's schedules are downloaded for one answer.
+const AT_ONCE: usize = 16;
 const CATALOGUE_DAYS: u64 = 7;
 
 pub(super) struct WhatsOn {
@@ -40,6 +42,8 @@ pub(super) struct WhatsOn {
     slots: AtomicU64,
     /// Games told in full, as last asked for.
     details: Mutex<HashMap<String, (Instant, bool, Arc<Value>)>>,
+    /// A month's schedules that wouldn't download, and when.
+    refused: Mutex<HashMap<String, Instant>>,
 }
 
 /// The settings an answer was made for.
@@ -99,6 +103,7 @@ impl WhatsOn {
             made: AtomicU64::new(0),
             slots: AtomicU64::new(0),
             details: Mutex::default(),
+            refused: Mutex::default(),
         }
     }
 
@@ -363,13 +368,15 @@ impl WhatsOn {
         std::fs::read(self.path(feed)).ok()
     }
 
+    /// Its copy is as new as it need be.
+    fn fresh(&self, f: &Feed) -> bool {
+        let age = modified(&self.path(f)).and_then(|t| t.elapsed().ok());
+        age.is_some_and(|a| a < Duration::from_secs(f.fresh_minutes as u64 * 60))
+    }
+
     /// Downloads the schedules whose copies are out of date, a few at a time: a week of a league is nine of them.
     fn fetch(&self, feeds: &[Feed], failed: &mut HashMap<String, Instant>) {
-        let fresh = |f: &Feed| {
-            let age = modified(&self.path(f)).and_then(|t| t.elapsed().ok());
-            age.is_some_and(|a| a < Duration::from_secs(f.fresh_minutes as u64 * 60))
-        };
-        let due: Vec<&Feed> = feeds.iter().filter(|f| !fresh(f) && !resting(failed, &f.name)).collect();
+        let due: Vec<&Feed> = feeds.iter().filter(|f| !self.fresh(f) && !resting(failed, &f.name)).collect();
         let next = std::sync::atomic::AtomicUsize::new(0);
         let refused = Mutex::new(Vec::new());
         std::thread::scope(|scope| {
@@ -470,7 +477,16 @@ impl WhatsOn {
         let (now, sports) = (now_ms(), choices(core).sports);
         let sports: Vec<_> = sports.iter().filter_map(|s| sport_by_key(s)).collect();
         let feeds: Vec<Vec<Feed>> = sports.iter().map(|s| schedule::month_feeds(s, first)).collect();
-        self.fetch(&feeds.concat(), &mut HashMap::new());
+        // A sport asked for by the day is a month of small downloads: some of them each time, after the other sports', so
+        // that what there is shows, and the page asks again for the rest.
+        let mut refused = self.refused.lock().unwrap().clone();
+        let mut due: Vec<Feed> = feeds.concat().into_iter().filter(|f| !self.fresh(f) && !resting(&refused, &f.name)).collect();
+        due.sort_by_key(|f| f.name.starts_with("cricket-"));
+        due.truncate(AT_ONCE);
+        self.fetch(&due, &mut refused);
+        // What won't download isn't waited for until it's tried again.
+        let missing = feeds.iter().flatten().any(|f| modified(&self.path(f)).is_none() && !resting(&refused, &f.name));
+        self.refused.lock().unwrap().extend(refused);
         let photos: HashMap<String, Photo> = std::fs::read(self.photos_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         let mut seen = HashSet::new();
         let mut out = Vec::new();
@@ -488,7 +504,6 @@ impl WhatsOn {
                 out.push(json!({"id": e.id, "title": e.title, "sport": e.sport, "start": e.start, "on": e.on(now), "finished": e.finished, "ways": [], "event": e}));
             }
         }
-        let missing = feeds.iter().flatten().any(|f| modified(&self.path(f)).is_none());
         Some(json!({"listings": out, "partial": missing}))
     }
 

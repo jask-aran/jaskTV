@@ -3,8 +3,13 @@
 use super::sport::{game_tile, remote_line, remote_row};
 use super::*;
 
-/// Months ahead the schedule is worth showing for.
-const AHEAD: i64 = 11;
+/// Months before and after this one the schedule is worth showing for.
+const MONTHS: std::ops::RangeInclusive<i64> = -12..=11;
+
+/// What a month not here yet says for itself.
+pub(super) fn load_note(held: Option<&(f64, Option<Vec<Event>>)>) -> Option<&'static str> {
+    match held { Some((_, Some(_))) => None, Some((at, None)) if *at > 0.0 => Some("Couldn’t load the schedule. Retrying…"), _ => Some("Loading the schedule…") }
+}
 
 impl Guide {
     fn month_events(&self, first: i64) -> &[Event] { self.months.get(&first).and_then(|m| m.1.as_deref()).unwrap_or(&[]) }
@@ -24,14 +29,13 @@ pub(super) fn month_page(s: &State, p: Page) -> El {
     let (today, first) = (g.today(), month_first(g.today(), g.month));
     let (next, name) = (month_first(today, g.month + 1), month_name(first).0);
     let turn = |key: &'static str, by: i64, face: &'static rune::Icon| {
-        let can = (0..=AHEAD).contains(&(g.month + by));
+        let can = MONTHS.contains(&(g.month + by));
         el().key(key).size(38.0, 38.0).radius(19.0).center().fill(white(0.1)).hover_fill(white(0.18)).press_fill(white(0.26)).opacity(if can { 1.0 } else { 0.35 }).cursor(Cursor::Pointer).child(icon(face, 17.0).color(Color::WHITE))
             .stop().on_press(move |s: &mut State, tx: &mut Tx| if can { s.live.month += by; s.live.month_day = None; tx.instant(); })
     };
     let head = row().w(p.width).gap(8.0).items_center().child(label(name, if p.phone() { 20.0 } else { 24.0 }, 700.0, c(INK))).child(el().grow(1.0))
         .child(turn("month-back", -1, &icons::CHEVRON_LEFT)).child(turn("month-on", 1, &icons::CHEVRON_RIGHT)).children(p.phone().then(|| super::sport::calendar(s)));
-    let held = g.months.get(&first);
-    let note = match held { Some((_, Some(_))) => None, Some((at, None)) if *at > 0.0 => Some("Couldn’t load the month. Retrying…"), _ => Some("Loading the month…") };
+    let note = load_note(g.months.get(&first));
     let mut page = col().key(format!("month-page-{first}")).w(p.width).gap(12.0).child(head);
     let day_w = (p.width / 7.0).floor();
     let names = row().w(p.width).children((0..7).map(|n| { let d = weekday(n - 3); el().w(day_w).px(if p.phone() { 0.0 } else { 10.0 }).child(label(if p.phone() { &d[..1] } else { &d[..3] }, 13.0, 600.0, c(DIM)).w_full().align(if p.phone() { Align::Center } else { Align::Start })) }));
@@ -62,7 +66,8 @@ fn cell(s: &State, p: Page, first: i64, day: i64, w: f32, open: bool) -> El {
     let number = el().size(26.0, 26.0).radius(13.0).center().fill(if day == today { c(PAPER) } else { white(0.0) }).child(label(date_number(day).to_string(), 14.0, 600.0, if day == today { Color::BLACK } else if all.is_empty() { c(DIM) } else { c(INK) }));
     let mut b = col().key(format!("month-{day}")).w(w).radius(10.0).cursor(Cursor::Pointer);
     b = if open { b.fill(c(0x2E2E2E)) } else { b.hover_fill(white(0.07)).press_fill(white(0.14)) };
-    if day < today { b = b.opacity(0.5); }
+    // This month's days that are over; one gone back to is all over.
+    if day < today && g.month == 0 { b = b.opacity(0.5); }
     let by_sport: Vec<(&SportInfo, Vec<&Event>)> = g.sport.followed.iter().filter_map(|k| {
         let games: Vec<&Event> = all.iter().copied().filter(|e| e.sport == *k).collect();
         (!games.is_empty()).then_some((g.sport_info(k)?, games))
@@ -143,8 +148,8 @@ impl State {
         net::get(&self.handle, &format!("/api/live/month?month={}", month_name(first).1), move |s, r: Result<MonthFeed, String>, tx| {
             let at = s.clock.max(0.001);
             let made = r.ok().map(|m| (m.partial, m.events(&s.live.sport.sports, now())));
-            // Part of a month is asked for again soon.
-            let at = if made.as_ref().is_some_and(|m| m.0) { at - 870.0 } else { at };
+            // The rest of one that came in part is asked for soon.
+            let at = if made.as_ref().is_some_and(|m| m.0) { at - 895.0 } else { at };
             s.live.months.insert(first, (at, made.map(|m| m.1)));
             s.conceal_scores();
             tx.instant();

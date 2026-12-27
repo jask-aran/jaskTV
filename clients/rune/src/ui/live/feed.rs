@@ -180,10 +180,11 @@ impl MonthFeed {
     }
 }
 
-/// The day number of the first of the month `ahead` months after `today`'s.
+/// The day number of the first of the month `ahead` months after `today`'s, or before it.
 pub(super) fn month_first(today: i64, ahead: i64) -> i64 {
     let mut first = today - civil(today).2 + 1;
     for _ in 0..ahead { first += 32; first -= civil(first).2 - 1; }
+    for _ in ahead..0 { first -= 1; first -= civil(first).2 - 1; }
     first
 }
 /// "January 2027", and "2027-01" as core takes it.
@@ -361,6 +362,8 @@ impl Event {
         let on: Vec<&Way> = self.ways.iter().filter(|w| w.checked != Some(false)).collect();
         if on.iter().any(|w| !w.replay) { on } else { self.ways.iter().collect() }
     }
+    /// It's over, and one of the account's streams has it again.
+    pub fn again(&self) -> bool { self.done && self.ways.iter().any(|w| w.replay && !w.keys.is_empty()) }
     pub fn best(&self) -> Option<&Way> { self.ways.iter().find(|w| !w.replay && !w.keys.is_empty()) }
 }
 
@@ -396,8 +399,8 @@ pub(super) fn date_number(day: i64) -> i64 { civil(day).2 }
 pub(super) fn date_short(day: i64) -> String { let (_, m, d) = civil(day); format!("{d} {}", &MONTHS[m - 1][..3]) }
 /// "17 January"
 pub(super) fn date_long(day: i64) -> String { let (_, m, d) = civil(day); format!("{d} {}", MONTHS[m - 1]) }
-/// "Today", "Tomorrow", else the weekday.
-pub(super) fn day_name(day: i64, today: i64) -> &'static str { match day - today { 0 => "Today", 1 => "Tomorrow", _ => weekday(day) } }
+/// "Yesterday", "Today", "Tomorrow", else the weekday.
+pub(super) fn day_name(day: i64, today: i64) -> &'static str { match day - today { -1 => "Yesterday", 0 => "Today", 1 => "Tomorrow", _ => weekday(day) } }
 /// The year at `t`, for a season whose dates aren't out.
 pub(super) fn year_after(t: i64) -> i64 { civil(day_of(t) + 7).0 }
 

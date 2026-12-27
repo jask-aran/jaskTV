@@ -1,7 +1,7 @@
 //! The sports schedules, read into [`SportEvent`]s: ESPN's site feeds, Jolpica for Formula 1 and MotoGP's own.
 //! ESPN's and MotoGP's are undocumented and can change without notice: anything missing is skipped, never guessed.
 
-use super::events::{date, utc, variants, Shape, Side, Sport, SportEvent, DAY, HOUR, MINUTE};
+use super::events::{date, days, utc, variants, Shape, Side, Sport, SportEvent, DAY, HOUR, MINUTE};
 use super::names::title_word;
 use super::rx;
 use serde::Serialize;
@@ -76,7 +76,9 @@ pub fn month_feeds(sport: &Sport, first: i64) -> Vec<Feed> {
         ("f1" | "motogp", _) => feeds(sport, first * DAY),
         ("cricket", _) => {
             let url = "https://site.web.api.espn.com/apis/v2/scoreboard/header?sport=cricket&dates=";
-            vec![feed(format!("cricket-m{month}"), format!("{url}{month}")), feed(format!("cricket-{before}"), format!("{url}{before}"))]
+            // By the day: asked for a month ESPN stops at 300 matches, and for one some way off it fails.
+            let next = if m == 12 { days(y + 1, 1, 1) } else { days(y, m + 1, 1) };
+            (first - 1..next).map(|d| feed(format!("cricket-{}", compact(d)), format!("{url}{}", compact(d)))).collect()
         }
         (key, Some(paths)) => paths
             .split(',')
@@ -1036,5 +1038,7 @@ mod tests {
         assert_eq!(month("nba"), ["nba-m202701", "nba-20261231"]);
         assert_eq!(month("tennis"), ["tennis-atp-m202701", "tennis-wta-m202701"]);
         assert_eq!(month("f1"), ["f1-2027"]);
+        let cricket = month("cricket");
+        assert_eq!((cricket.len(), cricket[0].as_str(), cricket[31].as_str()), (32, "cricket-20261231", "cricket-20270131"));
     }
 }
