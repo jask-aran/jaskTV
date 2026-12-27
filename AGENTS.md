@@ -9,6 +9,7 @@ Use the real code and design names. When the user describes a component, state i
 ## Working practice
 - Keep credentials, stream URLs and private provider data in ignored `.local/` (mode 700, secrets 600). Never put secrets in documentation, source, logs or commits, and never print them to the session.
 - Project Markdown is only README.md and AGENTS.md. Don't create others; keep this file short.
+- Open pages and mock-ups in Windows Chrome, never a WSLg window: `cd /mnt/c && "/mnt/c/Program Files/Google/Chrome/Application/chrome.exe" "<url>" &`. Checks out of sight use Windows Chrome too, with `--headless`.
 
 ## Builds
 
