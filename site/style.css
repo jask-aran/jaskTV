@@ -14,7 +14,7 @@ main { display: grid; gap: var(--gap); }
 .row { display: grid; gap: var(--gap); }
 .tile { position: relative; overflow: hidden; border-radius: var(--r); background: var(--tile); }
 
-/* One row: the words, the computer, the TV, the phone. The window and the TV run off their tiles, so they can be big. */
+/* One row: the words, the computer, the TV, the phone. The monitor and the TV run off their tiles, so they can be big. */
 .hero { grid-template-columns: minmax(290px, 1fr) 1.72fr 1.62fr 1.02fr; height: clamp(560px, 84svh, 1120px); }
 .hero > .tile:not(.words) { container-type: size; background: #10202a url(walls/hero.webp) 0 50% / 430% 112%; }
 .hero > .tile.telly { background-position: 52% 50%; } .hero > .tile.handset { background-position: 100% 50%; background-size: 640% 112%; }
@@ -30,14 +30,24 @@ h1 { margin-top: 26px; font-size: clamp(32px, 14.2cqw, 60px); color: var(--soft)
 .screen { position: absolute; background: #000; }
 .screen canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; border-radius: inherit; pointer-events: none; }
 .screen canvas[data-live] { pointer-events: auto; }
-.screen.failed::after { content: "The app couldn’t start in this browser."; position: absolute; inset: 0; display: grid; place-content: center; padding: 20px; text-align: center; color: var(--soft); }
-.window { aspect-ratio: 1240 / 780; border-radius: 12px; box-shadow: 0 0 0 1px rgb(255 255 255 / .16), 0 34px 80px -20px rgb(0 0 0 / .75); }
-.tv { aspect-ratio: 16 / 9; border-radius: 4px; box-shadow: 0 0 0 9px #08090a, 0 0 0 10px rgb(255 255 255 / .2), 0 44px 90px -20px rgb(0 0 0 / .8); }
-.phone { aspect-ratio: 412 / 860; border-radius: 13.5% / 6.5%; box-shadow: 0 0 0 7px #050506, 0 0 0 10px #a5a9ae, 0 0 0 11px #45494d, 0 34px 70px -16px rgb(0 0 0 / .75); }
-.computer .screen { left: 9cqw; top: 14cqh; height: 70cqh; width: calc(70cqh * 1240 / 780); }
-.telly .screen { left: 11cqw; top: 23cqh; height: 52cqh; width: calc(52cqh * 16 / 9); }
+/* The devices themselves. Each edge, from the glass out: the black border, a dark seam, the metal, and the light on it. */
+.window { aspect-ratio: 1240 / 780; border-radius: 5px; box-shadow: 0 0 0 11px #060708, 0 0 0 12px #2c2f33, 0 0 0 15px #b9bdc2, 0 0 0 16px #6f7479, 0 40px 80px -10px rgb(0 0 0 / .7); }
+.tv { aspect-ratio: 16 / 9; border-radius: 2px; box-shadow: 0 0 0 5px #030404, 0 0 0 6px #23262a, 0 0 0 8px #4c5157, 0 0 0 9px #101214, 0 0 110px 10px rgb(120 150 255 / .22), 0 44px 80px -14px rgb(0 0 0 / .8); }
+.phone { aspect-ratio: 412 / 860; border-radius: 13.5% / 6.5%; box-shadow: 0 0 0 6px #050506, 0 0 0 7px #2a2d30, 0 0 0 10px #c3c7cb, 0 0 0 11px #7c8186, 0 34px 70px -16px rgb(0 0 0 / .75); }
+/* Its camera, over the glass, and its buttons, behind the frame's right side. */
+.phone::after { content: ""; position: absolute; z-index: 1; left: 50%; top: 1.5%; width: 5%; aspect-ratio: 1; margin-left: -2.5%; border-radius: 50%; background: radial-gradient(circle at 42% 40%, #27364d 0 14%, #0a0c10 34% 100%); box-shadow: 0 0 0 1px rgb(255 255 255 / .06); }
+.phone::before { content: ""; position: absolute; right: -14px; top: 19%; width: 4px; height: 20%; border-radius: 0 3px 3px 0; background: linear-gradient(#9a9fa4 0 62%, transparent 62% 74%, #9a9fa4 74%); }
+.screen.failed::after, .phone.failed::after { content: "The app couldn’t start in this browser."; position: absolute; inset: 0; display: grid; place-content: center; padding: 20px; text-align: center; color: var(--soft); width: auto; margin: 0; aspect-ratio: auto; border-radius: 0; background: none; box-shadow: none; }
+/* What they stand on, and the shelf under it: the same height for both. */
+.shelf { position: absolute; inset: 88cqh 0 0; background: linear-gradient(rgb(0 0 0 / .5), rgb(0 0 0 / .32)); box-shadow: 0 -1px 0 rgb(255 255 255 / .13); }
+.stand { position: absolute; left: 50%; top: calc(100% + 15px); height: calc(13cqh - 15px); width: 15cqh; margin-left: -7.5cqh; background: linear-gradient(rgb(0 0 0 / .55), transparent 45%), linear-gradient(90deg, #7b8086, #c6cacd 22%, #aeb2b7 70%, #74797f); }
+.stand::after { content: ""; position: absolute; left: -11cqh; right: -11cqh; bottom: 0; height: 1.3cqh; border-radius: 5px 5px 2px 2px; background: linear-gradient(#d5d8db, #8d9298); box-shadow: 0 6px 16px 2px rgb(0 0 0 / .55); }
+.foot { position: absolute; left: 13%; top: calc(100% + 8px); height: calc(6cqh - 8px); width: 9cqh; background: linear-gradient(#0c0d0f, #3b3f44); clip-path: polygon(44% 0, 56% 0, 100% 88%, 100% 100%, 86% 100%, 50% 26%, 14% 100%, 0 100%, 0 88%); }
+.foot.right { left: auto; right: 13%; }
+.computer .screen { left: 11cqw; top: 9cqh; height: 66cqh; width: calc(66cqh * 1240 / 780); }
+.telly .screen { left: 11cqw; top: 22cqh; height: 60cqh; width: calc(60cqh * 16 / 9); }
 .handset .screen { --w: min(80cqw, 33.5cqh); inset: 0; top: -2cqh; margin: auto; width: var(--w); height: calc(var(--w) * 860 / 412); }
-#doing { position: absolute; left: 9cqw; bottom: 6cqh; font-size: 19px; font-weight: 500; }
+#doing { position: absolute; left: 11cqw; bottom: 4cqh; font-size: 19px; font-weight: 500; }
 #pause { position: absolute; right: 16px; bottom: 16px; width: 34px; height: 34px; border-radius: 50%; background: rgb(0 0 0 / .38); display: grid; place-content: center; }
 #pause::before { content: ""; width: 10px; height: 12px; border: solid #fff; border-width: 0 3px; } #pause.paused::before { width: 0; height: 0; border: solid transparent; border-width: 6px 0 6px 10px; border-left-color: #fff; margin-left: 3px; }
 
