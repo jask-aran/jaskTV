@@ -192,9 +192,9 @@ fn card_foot(s: &State, r: &Round, size: f32, art_h: f32, won: Option<String>) -
         None => r.note.clone().or_else(|| r.venue.clone()).map(|t| row().child(label(t, 12.0, 400.0, white(0.72)).truncate().shrink())),
     };
     let words = col().grow(1.0).shrink().gap(3.0).child(label(r.title.clone(), size, 700.0, c(INK)).truncate()).children(sub);
-    if r.faces.is_empty() { return row().w_full().grow(1.0).gap(10.0).items_end().child(words).children(circuit(s, r, art_h)); }
-    // Two fighters over their names, which need the width.
-    col().w_full().grow(1.0).child(el().grow(1.0)).child(row().w_full().justify_end().children(r.faces.iter().map(|f| face(s, f, art_h)))).child(words)
+    // The picture is over the names, which need the width.
+    let art = r.faces.iter().map(|f| face(s, f, art_h)).chain(circuit(s, r, art_h));
+    col().w_full().grow(1.0).child(el().grow(1.0)).child(row().w_full().justify_end().children(art)).child(words.grow(0.0).w_full())
 }
 
 /// A circuit's shape in white, drawn or as its series' own picture.
@@ -362,7 +362,7 @@ fn year_page(s: &State, p: Page, page: El) -> El {
                     .child(row().gap(8.0).items_center().child(image(s, g.sport_info(e.sport).and_then(|i| i.logo.as_deref()), 26.0, 16.0)).child(label(range(e.from, e.to), 12.5, 500.0, white(0.8)).truncate())).child(card_foot(s, r, 15.0, 46.0, None));
                 return goes(s, b, e.sport, e.to);
             }
-            let b = col().key(format!("soon-{}", e.sport)).w(each).min_h(if some_pictured { 124.0 } else { 0.0 }).px(14.0).py(12.0).gap(5.0).radius(12.0).fill(c(0x1C1C1C)).hover_fill(c(0x282828)).press_fill(c(0x303030))
+            let b = col().key(format!("soon-{}", e.sport)).w(each).min_h(if some_pictured { 124.0 } else { 0.0 }).justify_between().px(14.0).py(12.0).gap(5.0).radius(12.0).fill(c(0x1C1C1C)).hover_fill(c(0x282828)).press_fill(c(0x303030))
                 .child(row().gap(8.0).items_center().child(image(s, g.sport_info(e.sport).and_then(|i| i.logo.as_deref()), 26.0, 16.0)).child(label(range(e.from, e.to), 12.5, 400.0, c(DIM)).truncate())).child(label(e.title.clone(), 14.5, 650.0, c(INK)).truncate());
             goes(s, b, e.sport, e.to)
         }))
@@ -391,11 +391,13 @@ fn year_page(s: &State, p: Page, page: El) -> El {
                 lane = lane.child(row().absolute(from, 17.0).w((to - from - 2.0).max(3.0)).h(22.0).px(if to - from > 60.0 { 8.0 } else { 0.0 }).radius(6.0).clip_rounded(6.0).items_center().fill(fill).children((to - from > 60.0).then(|| label(a.name.clone(), 11.5, 600.0, ink).truncate())));
             }
             let here: Vec<(usize, &Round, f32)> = x.rounds.iter().enumerate().filter(|(_, r)| (first..last).contains(&day_of(r.end))).map(|(n, r)| (n, r, x_of(day_of(r.end)))).collect();
+            let near = |i: usize| [i.checked_sub(1), Some(i + 1)].into_iter().flatten().filter_map(|j| here.get(j)).map(|o| (o.2 - here[i].2).abs()).fold(f32::MAX, f32::min);
+            // One size along a line: what fits a week apart. Two closer than that are dots.
+            let size = (0..here.len()).map(near).filter(|d| *d >= CLOSE).fold(24.0, f32::min);
             for (i, (n, r, at)) in here.iter().enumerate() {
-                let near = [i.checked_sub(1), Some(i + 1)].into_iter().flatten().filter_map(|j| here.get(j)).map(|o| (o.2 - at).abs()).fold(f32::MAX, f32::min);
                 let me = (key.clone(), back, *n);
                 if g.over.as_ref() == Some(&me) { over = Some((*r, info, lead + at, high, lane_h)); }
-                lane = lane.child(marker(s, &key, r, me, near, x.rounds[..*n].iter().all(|r| r.over)).absolute(at - 15.0, 5.0));
+                lane = lane.child(marker(s, &key, r, me, (near(i) >= CLOSE).then_some(size), x.rounds[..*n].iter().all(|r| r.over)).absolute((at - 15.0).min(w - 28.0), 5.0));
             }
             // Under the rounds, or beside the playoffs: who won.
             let won = x.champions.first().filter(|_| !hidden(s)).map(|w| w.name.clone());
@@ -418,13 +420,17 @@ fn year_page(s: &State, p: Page, page: El) -> El {
     page.child(lanes.children(over.map(|(r, info, x, y, h)| peek(s, r, info, p.width, x, y, h))))
 }
 
-/// A round on its sport's line: its circuit or its card's number, or a dot where it has neither or no room, over its day.
-fn marker(s: &State, sport: &str, r: &Round, me: (String, i64, usize), near: f32, next: bool) -> El {
+/// Rounds nearer each other than this on their line have no room for more than a dot.
+const CLOSE: f32 = 16.0;
+
+/// A round on its sport's line: its circuit or its card's number, or a dot where it has neither or no room (`size`), over
+/// its day.
+fn marker(s: &State, sport: &str, r: &Round, me: (String, i64, usize), size: Option<f32>, next: bool) -> El {
     let number = r.title.rsplit(' ').next().filter(|n| r.pictured() && n.len() > 1 && n.chars().all(|c| c.is_ascii_digit()));
     let next = next && !r.over;
-    let face = if near < 24.0 { None } else if let Some(n) = number { Some(label(n.to_string(), 12.5, 700.0, c(INK))) } else { circuit(s, r, 24.0) };
+    let face = size.and_then(|size| if let Some(n) = number { Some(label(n.to_string(), if size < 22.0 { 10.0 } else { 12.5 }, 700.0, c(INK))) } else { circuit(s, r, size) });
     let face = el().size(24.0, 26.0).center().child(face.unwrap_or_else(|| dot(INK, 8.0))).opacity(if r.over { 0.5 } else { 1.0 });
-    let day = (near >= 17.0).then(|| label(date_number(day_of(r.end)).to_string(), 11.0, if next { 700.0 } else { 500.0 }, c(if next { INK } else { DIM })));
+    let day = size.is_some().then(|| label(date_number(day_of(r.end)).to_string(), 11.0, if next { 700.0 } else { 500.0 }, c(if next { INK } else { DIM })));
     let mut b = col().key(format!("round-at-{}-{}-{}", me.0, me.1, me.2)).w(30.0).h(48.0).pt(3.0).gap(2.0).items_center().radius(8.0).child(face).children(day);
     if on_tv() { return b; }
     b = b.hover_fill(white(0.14)).press_fill(white(0.22)).on_hover_change(move |s: &mut State, on: bool, _: &mut Tx| {

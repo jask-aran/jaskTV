@@ -822,10 +822,12 @@ fn game_cell(s: &State, e: Ev, w: f32, open: bool) -> El {
     let ink = if e.live { c(RED_TEXT) } else if have || back { c(INK) } else { c(DIM) };
     let size = 26.0f32.min((w - 14.0) / 2.0);
     let mut badges = row().gap(7.0).justify_center();
-    // A fight card's two are "TBA" until its main event is made: it goes by its own name ("UFC Fight Night: London").
-    let named = e.sides.len() != 2 || e.sides.iter().any(|x| x.short == "TBA");
+    // A fight card's two are "TBA" until its main event is made: it goes by its own name ("UFC Fight Night"), less its sport's.
+    let unknown = e.sides.iter().any(|x| x.short == "TBA");
+    let named = e.sides.len() != 2 || unknown;
+    let name = e.session.as_deref().filter(|_| unknown).map_or(e.title.as_str(), |n| n.split_once(' ').map_or(n, |x| x.1));
     if !named { for (i, x) in e.sides.iter().enumerate() { badges = badges.child(crest(s, x, size, 26.0).opacity(if back && lost(e, i) { 0.4 } else { 1.0 })); } }
-    else { badges = badges.h(26.0).items_center().child(label(e.title.rsplit(": ").next().unwrap_or(&e.title).to_string(), 12.0, 600.0, c(INK)).truncate().max_w(w - 10.0)); }
+    else { badges = badges.h(26.0).items_center().child(label(name.to_string(), if unknown { 11.0 } else { 12.0 }, 600.0, c(INK)).truncate().max_w(w - 4.0)); }
     if e.done && !back { badges = badges.opacity(0.45); }
     let (id, day) = (e.id.clone(), e.day());
     // "128–121" in a narrow one.
