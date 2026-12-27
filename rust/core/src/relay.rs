@@ -307,7 +307,8 @@ mod tests {
         let mut say = |p: &Value| s.next(p, ("tv", "TV"), &KEY, 1000);
         assert_eq!(say(&json!({})), None);
         let first = say(&film("1", true)).unwrap();
-        assert!(!first.contains("A film") && !first.contains("tv"), "sealed");
+        // Whole words: sealed text is random, and has "tv" in it now and then.
+        assert!(!first.contains("A film") && !first.contains("\"tv\""), "sealed");
         let first = read(&first);
         assert_eq!((&first["now"]["title"], &first["now"]["item"]["positionMs"], &first["now"]["at"]), (&"A film".into(), &0.into(), &1000.into()));
         assert_eq!(say(&film("1", true)), None);

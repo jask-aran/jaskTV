@@ -3257,7 +3257,7 @@ fn service_ctl(action: &str) {
             }
         );
     }
-    #[cfg(not(any(windows, linux)))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = action;
         eprintln!("jasktv-core: service control isn't available on this platform; see install-service's output for the manual commands");

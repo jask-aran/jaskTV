@@ -984,15 +984,15 @@ impl Link {
             .as_ref()
             .ok_or("Account service is not configured")?;
         self.want_code();
-        let mut code = None;
+        let mut own = None;
         for _ in 0..50 {
-            code = self.account_pair.lock().unwrap().clone();
-            if code.is_some() {
+            own = self.account_pair.lock().unwrap().clone();
+            if own.is_some() {
                 break;
             }
             std::thread::sleep(Duration::from_millis(100));
         }
-        let (pair, secret, expires) = code.ok_or("Wait for this device's sign-in code.")?;
+        let (pair, secret, expires) = own.ok_or("Wait for this device's sign-in code.")?;
         if expires <= now_ms() {
             return Err("Your sign-in code expired. Try again shortly.".into());
         }
