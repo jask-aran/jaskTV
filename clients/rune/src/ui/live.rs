@@ -16,6 +16,8 @@ mod streams;
 mod whatson;
 
 use feed::*;
+// By name: the library has a Card too, and two globs with one name are neither.
+use feed::Card;
 use parts::*;
 pub(crate) use player::{on_now_open, opening, player_strip, player_title, ways_out};
 pub(crate) use streams::Offer;
