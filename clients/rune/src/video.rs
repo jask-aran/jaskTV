@@ -122,6 +122,8 @@ engine! {
     jp_set_paused(j: *mut c_void, paused: c_int);
     jp_set_tap_enabled(j: *mut c_void, enabled: c_int);
     jp_watch_black(j: *mut c_void);
+    jp_set_live(j: *mut c_void);
+    jp_held(j: *mut c_void, from: *mut f64, to: *mut f64) -> c_int;
     jp_black(j: *mut c_void) -> c_int;
     jp_cache_stats(j: *mut c_void, network: *mut i64, cached: *mut i64, size: *mut i64);
     jp_next_video(j: *mut c_void, out: *mut JpVideo, ms: c_int) -> c_int;
@@ -684,7 +686,7 @@ fn start_playing(url: &str, start: f64, surface: NativeSurface, waker: Option<Wa
         if film.is_some() { jp_set_memory(j, backend::QUEUES as i64 * 2 / 3, backend::QUEUES as i64 / 3, 12.0) } else { jp_set_memory(j, mib / 7 * 3, mib / 7 * 4, 60.0) }
     }
     log(t0, "FFmpeg opened it");
-    if live { unsafe { jp_set_tap_enabled(j, 0); jp_watch_black(j) }; }
+    if live { unsafe { jp_set_tap_enabled(j, 0); jp_watch_black(j); jp_set_live(j) }; }
     // Choose before starting the demuxer so the first packets already match, without another seek.
     let tracks = read_tracks(j);
     let mut chapters = Vec::new();
@@ -1071,6 +1073,8 @@ fn present(s: &Shared, ahead: &Ahead, planes: &Arc<Planes>, mut bridge: D3d11Fra
 
 fn audio_loop(s: &Shared) {
     let Some(out) = &s.audio else { return };
+    // Where the next sound should be, of a live stream: it can jump, over what was missed or as its source starts anew.
+    let mut next: Option<(i32, f64)> = None;
     while !s.quit.load(Ordering::Acquire) {
         let (mut data, mut pts, mut serial) = (std::ptr::null::<f32>(), 0.0, 0);
         // SAFETY: the player outlives this thread. Only this worker touches the sample buffer.
@@ -1098,6 +1102,23 @@ fn audio_loop(s: &Shared) {
             continue;
         }
         if n <= 0 { continue; }
+        if s.live {
+            if next.is_some_and(|(of, at)| of == serial && (pts - at).abs() > 1.0) {
+                // The clock goes by the sound heard: what's left of it plays out, then the clock goes along.
+                while !s.quit.load(Ordering::Acquire) {
+                    let mut c = s.clock.lock().unwrap();
+                    if c.serial != serial { break; }
+                    if out.position().queued_frames() == 0 && out.accepted_frames() == out.heard_frames() {
+                        (c.audio_base, c.hold) = (None, pts);
+                        break;
+                    }
+                    s.refill(&mut c, out);
+                    drop(c);
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            next = Some((serial, pts + n as f64 * s.clock.lock().unwrap().speed / 48_000.0));
+        }
         let samples = unsafe { std::slice::from_raw_parts_mut(data.cast_mut(), n as usize * 2) };
         // Boost above 100% can't go through the endpoint volume (clamped 0..1 in Rune), so scale
         // the samples themselves once per buffer; the endpoint then sits at min(gain, 1) below.
@@ -1171,6 +1192,12 @@ impl Backend for Video {
     fn failed(&self) -> Option<String> { Video::failed(self) }
     fn loading(&self) -> bool { Video::loading(self) }
     fn open_timed_out(&self) -> bool { Video::open_timed_out(self) }
+    fn held(&self) -> Option<(f64, f64)> {
+        let s = self.get().filter(|s| s.live)?;
+        let (mut from, mut to) = (0.0, 0.0);
+        // SAFETY: the player outlives the call, which fills in two numbers.
+        (unsafe { jp_held(s.j, &mut from, &mut to) } != 0).then_some((from, to))
+    }
     fn stalled(&self) -> bool {
         self.get().is_some_and(|s| s.clock.lock().unwrap().waiting.is_some_and(|at| at.elapsed() > Duration::from_millis(400)))
     }
@@ -1324,6 +1351,63 @@ mod tests {
         eprintln!("stops (at s, ms): {stops:.1?}; played to {at:.1} s");
         assert!(at > 12.0, "it played on");
         assert_eq!(stops.len(), 1, "{stops:?}");
+    }
+
+    /// Back in a live stream and to live again, while it goes on arriving. Silent, with JASKTV_LIVE_SAMPLE as above.
+    #[test]
+    fn a_live_stream_is_gone_back_in_and_caught_up_with() {
+        use std::io::{Read, Write};
+        let Ok(path) = std::env::var("JASKTV_LIVE_SAMPLE") else { return };
+        let ts = std::fs::read(path).unwrap();
+        let seconds: f64 = std::env::var("JASKTV_LIVE_SECONDS").unwrap().parse().unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/live.ts?k=live%7Cx", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let mut stream = listener.accept().unwrap().0;
+            let _ = stream.read(&mut [0u8; 4096]);
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nConnection: close\r\n\r\n");
+            let piece = (ts.len() as f64 * 0.5 / seconds) as usize / 188 * 188;
+            let began = Instant::now();
+            for (i, bytes) in ts.chunks(piece).enumerate() {
+                std::thread::sleep(Duration::from_secs_f64((i as f64 * 0.5 - 6.0 - began.elapsed().as_secs_f64()).max(0.0)));
+                if stream.write_all(bytes).is_err() { return; }
+            }
+            std::thread::sleep(Duration::from_secs(20));
+        });
+        let v = Video::open_after(url, 0.0, None, crate::prefs::Prefs::default(), Duration::ZERO);
+        v.set_volume(0.0);
+        let wait = |s: f64| std::thread::sleep(Duration::from_secs_f64(s));
+        let began = Instant::now();
+        while v.loading() && v.failed().is_none() && began.elapsed() < Duration::from_secs(15) { wait(0.005); }
+        assert_eq!(v.failed(), None);
+        wait(10.0);
+        let held = || Backend::held(&v).unwrap();
+        let (t, (from, to)) = (v.time(), held());
+        eprintln!("after 10 s: at {t:.1}, held {from:.1} to {to:.1}");
+        assert!(t > 8.0 && from < 1.5 && to > t + 2.0);
+        v.seek(t - 7.0);
+        wait(1.5);
+        let (back, (_, newer)) = (v.time(), held());
+        eprintln!("back 7 s, 1.5 s later: at {back:.1}, held to {newer:.1}");
+        assert!((back - (t - 5.5)).abs() < 2.0, "{back}");
+        assert!(newer > to + 0.5, "it goes on arriving");
+        // Paused, it goes on arriving too.
+        v.set_playing(false);
+        wait(2.5);
+        assert!((v.time() - back).abs() < 0.3 && held().1 > newer + 1.5, "{} {:?}", v.time(), held());
+        v.set_playing(true);
+        v.seek(held().1 - 3.0);
+        wait(1.0);
+        let (now, (_, end)) = (v.time(), held());
+        eprintln!("to live, 1 s later: at {now:.1}, held to {end:.1}");
+        assert!(end - now < 5.0 && now > back + 5.0);
+        // Before all there is, and after it: as far as it goes.
+        v.seek(-50.0);
+        wait(0.7);
+        assert!(v.time() < 3.5, "{}", v.time());
+        v.seek(9999.0);
+        wait(0.7);
+        assert!(v.time() > now - 1.5 && v.failed().is_none(), "{}", v.time());
     }
 
     #[test]

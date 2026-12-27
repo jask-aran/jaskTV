@@ -164,6 +164,9 @@ typedef struct Jp {
     // The read packets held, ahead and behind (jp_set_memory). Little of either when the film itself is in memory.
     int64_t ahead_bytes, back_bytes;
     double ahead_seconds;
+    // A live stream goes on arriving while its viewer has gone back in it, and what has passed can't be asked for again:
+    // both share one amount of memory, and it is moved about in only by what is held.
+    int live;
     double seek_to;
     int vserial, aserial, failed;
     int black_watch, black_seen, black_missed; ULONGLONG black_at; volatile LONG black;
@@ -710,6 +713,12 @@ static void discard_head(Queue *q) {
 
 static void trim_history(Jp *j) {
     Queue *v = &j->video_history, *a = &j->audio_history;
+    if (j->live) {
+        int64_t room = j->ahead_bytes + j->back_bytes - j->vq.bytes - j->aq.bytes;
+        while ((v->head || a->head) && (v->bytes + a->bytes > room || v->count + a->count > 600000))
+            discard_head(!a->head || (v->head && packet_time(j, v->head->pkt) <= packet_time(j, a->head->pkt)) ? v : a);
+        return;
+    }
     double latest = packet_time(j, v->tail ? v->tail->pkt : NULL);
     double audio_latest = packet_time(j, a->tail ? a->tail->pkt : NULL);
     if (audio_latest > latest) latest = audio_latest;
@@ -1274,6 +1283,8 @@ static DWORD WINAPI demux(void *arg) {
         double first = j->vq.head ? packet_time(j, j->vq.head->pkt) : -1.0;
         int full = j->vq.bytes + j->aq.bytes >= j->ahead_bytes || j->vq.count >= 3600 ||
             (first >= 0.0 && j->read_to - first >= j->ahead_seconds) || (j->vq.eof && j->aq.eof);
+        // Paused for longer than there is memory for: what comes after is missed, and playing goes on from there.
+        if (j->live) full = j->vq.bytes + j->aq.bytes >= j->ahead_bytes + j->back_bytes || (j->vq.eof && j->aq.eof);
         if (full) {
             int paused = j->paused;
             SleepConditionVariableSRW(&j->moved, &j->lock, 20, 0);
@@ -1314,6 +1325,7 @@ static DWORD WINAPI demux(void *arg) {
             int64_t ts = pkt->pts != AV_NOPTS_VALUE ? pkt->pts : pkt->dts;
             if (ts != AV_NOPTS_VALUE) { double t = ts * av_q2d(j->time_bases[j->vi]) - j->start; if (t > j->read_to) j->read_to = t; }
             q_put(j, &j->vq, pkt); WakeAllConditionVariable(&j->moved);
+            if (j->live) trim_history(j);
         }
         else if (pkt->stream_index == j->selected_audio) { q_put(j, &j->aq, pkt); WakeAllConditionVariable(&j->moved); }
         else if (j->ic->streams[pkt->stream_index]->codecpar->codec_type == AVMEDIA_TYPE_SUBTITLE
@@ -1524,6 +1536,21 @@ __declspec(dllexport) void jp_set_tap_enabled(Jp *j, int enabled) {
 // Before jp_start.
 __declspec(dllexport) void jp_set_memory(Jp *j, long long ahead, long long back, double seconds) {
     j->ahead_bytes = ahead; j->back_bytes = back; j->ahead_seconds = seconds;
+}
+
+__declspec(dllexport) void jp_set_live(Jp *j) { j->live = 1; }
+
+// From when to when a live stream is held. 0 when there's nothing to go back to.
+__declspec(dllexport) int jp_held(Jp *j, double *from, double *to) {
+    double first = -1.0;
+    AcquireSRWLockShared(&j->lock);
+    Queue *video[] = {&j->video_history, &j->vq};
+    for (int i = 0; i < 2 && first < 0; i++)
+        for (Node *n = video[i]->head; n && n->pkt; n = n->next)
+            if ((n->pkt->flags & AV_PKT_FLAG_KEY) && (first = packet_time(j, n->pkt)) >= 0) break;
+    *from = first; *to = j->read_to;
+    ReleaseSRWLockShared(&j->lock);
+    return first >= 0 && *to > first;
 }
 
 __declspec(dllexport) int jp_start(Jp *j, int audio) {
@@ -2176,6 +2203,14 @@ __declspec(dllexport) int jp_next_audio(Jp *j, const float **data, double *pts, 
 __declspec(dllexport) int jp_seek(Jp *j, double seconds, int forward, int audio) {
     AcquireSRWLockExclusive(&j->lock);
     int serial = ++j->serial;
+    if (j->live) {
+        if (seconds > j->read_to) seconds = j->read_to;
+        // The picture before it, or after it at the very start of what is held. Nothing else is there to go to.
+        if (!seek_buffered(j, seconds, 0, audio)) seek_buffered(j, seconds, 1, audio);
+        WakeAllConditionVariable(&j->moved);
+        ReleaseSRWLockExclusive(&j->lock);
+        return serial;
+    }
     if (seek_buffered(j, seconds, forward, audio)) {
         // The demuxer continues from its existing position. Future subtitle cues were
         // decoded while reading ahead and remain valid.

@@ -18,6 +18,7 @@ import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.Timeline
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
@@ -464,7 +465,7 @@ class ExoHost(
     private val seekRunnable = Runnable {
         val p = player ?: return@Runnable
         if (seekGen != currentGen || p.currentMediaItem == null) return@Runnable
-        p.seekTo(seekTarget)
+        p.seekTo((seekTarget - liveStart(p)).coerceAtLeast(0L))
         publishSnapshot()
     }
 
@@ -682,6 +683,9 @@ class ExoHost(
                     setLiveConfiguration(
                         MediaItem.LiveConfiguration.Builder()
                             .setTargetOffsetMs(LIVE_TARGET_OFFSET_MILLIS)
+                            // Never faster or slower to get back to it: someone who went back in it means to be there.
+                            .setMinPlaybackSpeed(1f)
+                            .setMaxPlaybackSpeed(1f)
                             .build(),
                     )
                 }
@@ -770,6 +774,19 @@ class ExoHost(
     // ---------------------------------------------------------------------------------------------------
     // Snapshot / track publication (format parsed in clients/rune/src/exo.rs).
 
+    private val livePeriod = Timeline.Period()
+
+    /**
+     * When the window of a live stream begins, on a clock that doesn't move: ExoPlayer counts from the window's start, which
+     * moves along as its oldest pieces are let go. 0 for anything else.
+     */
+    private fun liveStart(p: ExoPlayer): Long {
+        if (currentRequest?.isLive != true) return 0
+        val all = p.currentTimeline
+        val at = p.currentPeriodIndex
+        return if (all.isEmpty || at >= all.periodCount) 0 else -all.getPeriod(at, livePeriod).positionInWindowMs
+    }
+
     private fun publishSnapshot() {
         val p = player
         if (p == null) {
@@ -782,6 +799,8 @@ class ExoHost(
         val a = p.audioFormat
         val counters = p.videoDecoderCounters
         val dur = p.duration
+        val liveFrom = liveStart(p)
+        val kept = film && currentRequest?.isLive == true && dur != C.TIME_UNSET && p.isCurrentMediaItemDynamic
         // Container color info wins when present; otherwise the decoder-output HDR kind
         // (outputHdr), since MKV/MP4/TS often carry no container ColorInfo at all.
         // Container transfer wins when known: PQ/HLG as-is, any other known transfer is SDR
@@ -796,10 +815,10 @@ class ExoHost(
         if (film && p.bufferedPosition != C.TIME_UNSET) held.mark(p.currentPosition, p.bufferedPosition, dur, memory.mobile())
         snapshot = listOf(
             currentGen.toString(),
-            p.currentPosition.toString(),
+            (p.currentPosition + liveFrom).toString(),
             // A live playlist's window has a length, but the broadcast has none.
             if (dur == C.TIME_UNSET || p.isCurrentMediaItemDynamic) "-1" else dur.toString(),
-            if (p.bufferedPosition == C.TIME_UNSET) "0" else p.bufferedPosition.toString(),
+            if (p.bufferedPosition == C.TIME_UNSET) "0" else (p.bufferedPosition + liveFrom).toString(),
             p.playbackState.toString(),
             if (p.isPlaying) "1" else "0",
             if (p.playWhenReady) "1" else "0",
@@ -822,6 +841,8 @@ class ExoHost(
             memory.allocator.totalBytesAllocated.toString(),
             PlayerMemory.ALONE.toString(),
             if (black) "1" else "0",
+            (if (kept) liveFrom else 0L).toString(),
+            (if (kept) liveFrom + dur else 0L).toString(),
         ).joinToString("|")
     }
 

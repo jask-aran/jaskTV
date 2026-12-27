@@ -615,8 +615,50 @@ pub(crate) fn play_film(url: &str, film: &std::sync::Arc<crate::film::Film>, mem
     films.push(Played { id, url: url.to_string(), film: std::sync::Arc::downgrade(film), memory, mobile: false });
 }
 
+/// The live stream being played, as ExoPlayer reads it: a list and its pieces, at addresses of our own.
+struct Living { id: u64, store: std::sync::Weak<crate::live_store::LiveStore>, memory: (u32, u32), mobile: bool }
+static LIVE: Mutex<Option<Living>> = Mutex::new(None);
+const LIVE_HOST: &str = "http://live.jasktv.invalid/";
+
+/// What ExoPlayer has open of it, by number: a list as it was then, or a piece.
+enum Part { List(Vec<u8>), Piece(std::sync::Weak<crate::live_store::LiveStore>, u64) }
+static PARTS: Mutex<std::collections::VecDeque<(i64, std::sync::Arc<Part>)>> = Mutex::new(std::collections::VecDeque::new());
+/// Films count from 1.
+const FIRST_PART: i64 = 1 << 40;
+
+/// Has ExoPlayer read a live stream through `store`: the address to open.
+pub(crate) fn play_live(store: &std::sync::Arc<crate::live_store::LiveStore>, memory: (u32, u32)) -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    *LIVE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Living { id, store: std::sync::Arc::downgrade(store), memory, mobile: false });
+    format!("{LIVE_HOST}{id}/live.m3u8")
+}
+
+fn open_part(rest: &str) -> i64 {
+    static NEXT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(FIRST_PART);
+    let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((id, name)) = rest.split_once('/') else { return 0 };
+    let Some(store) = live.as_ref().filter(|l| l.id.to_string() == id).and_then(|l| l.store.upgrade()) else { return 0 };
+    let part = match name.strip_suffix(".ts").and_then(|n| n.parse().ok()) {
+        Some(n) => Part::Piece(std::sync::Arc::downgrade(&store), n),
+        None => Part::List(store.list().into_bytes()),
+    };
+    let number = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut parts = PARTS.lock().unwrap_or_else(|e| e.into_inner());
+    // It has a list and a piece or two open at once; nothing says when it's done with one.
+    if parts.len() >= 16 { parts.pop_front(); }
+    parts.push_back((number, std::sync::Arc::new(part)));
+    number
+}
+
+fn part(id: i64) -> Option<std::sync::Arc<Part>> { PARTS.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|p| p.0 == id).map(|p| p.1.clone()) }
+
 /// Forgets those no longer played.
-pub(crate) fn drop_films() { FILMS.lock().unwrap_or_else(|e| e.into_inner()).retain(|f| f.film.strong_count() > 0); }
+pub(crate) fn drop_films() {
+    let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    if live.as_ref().is_some_and(|l| l.store.strong_count() == 0) { *live = None; }
+    drop(live);
+ FILMS.lock().unwrap_or_else(|e| e.into_inner()).retain(|f| f.film.strong_count() > 0); }
 
 fn film(id: i64) -> Option<std::sync::Arc<crate::film::Film>> {
     FILMS.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|f| f.id == id).and_then(|f| f.film.upgrade())
@@ -646,6 +688,7 @@ pub extern "system" fn Java_app_jasktv_rune_ProviderKt_providerOpen(env: Env, _c
         release(env, url, p);
         s
     };
+    if let Some(rest) = url.as_deref().and_then(|u| u.strip_prefix(LIVE_HOST)) { return open_part(rest); }
     let films = FILMS.lock().unwrap_or_else(|e| e.into_inner());
     url.and_then(|url| films.iter().rev().find(|f| f.url == url)).map_or(0, |f| f.id)
 }
@@ -653,6 +696,13 @@ pub extern "system" fn Java_app_jasktv_rune_ProviderKt_providerOpen(env: Env, _c
 /// The film's size; 0 while it isn't known, below 0 a `failure`.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_app_jasktv_rune_ProviderKt_providerHead(_env: Env, _class: *mut c_void, id: i64) -> i64 {
+    if id >= FIRST_PART {
+        return match part(id).as_deref() {
+            Some(Part::List(text)) => text.len() as i64,
+            Some(Part::Piece(store, n)) => match store.upgrade().ok_or(crate::remote::Fail::Network).and_then(|s| s.size(*n)) { Ok(size) => size.unwrap_or(0) as i64, Err(why) => failure(why) },
+            None => -3,
+        };
+    }
     let Some(film) = film(id) else { return -3 };
     match film.head() {
         Ok(_) => film.size().map_or(0, |size| size as i64),
@@ -663,7 +713,8 @@ pub extern "system" fn Java_app_jasktv_rune_ProviderKt_providerHead(_env: Env, _
 /// Bytes read into the direct buffer; 0 for none yet, -1 at the end, below that a `failure`.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_app_jasktv_rune_ProviderKt_providerRead(env: Env, _class: *mut c_void, id: i64, at: i64, buffer: Obj, len: i32) -> i32 {
-    let Some(film) = film(id) else { return -3 };
+    let (film, part) = (film(id), part(id));
+    if film.is_none() && part.is_none() { return -3; }
     // SAFETY: Java holds the buffer for the call, and the slice stays within its capacity.
     let into = unsafe {
         let j = Jni(env);
@@ -673,6 +724,23 @@ pub extern "system" fn Java_app_jasktv_rune_ProviderKt_providerRead(env: Env, _c
         if p.is_null() || room <= 0 { return -3; }
         std::slice::from_raw_parts_mut(p, (len.max(0) as usize).min(room as usize))
     };
+    if let Some(part) = part {
+        let at = at.max(0) as usize;
+        return match &*part {
+            Part::List(text) => {
+                let n = text.len().saturating_sub(at).min(into.len());
+                into[..n].copy_from_slice(&text[at.min(text.len())..][..n]);
+                if n == 0 { -1 } else { n as i32 }
+            }
+            Part::Piece(store, n) => match store.upgrade().ok_or(crate::remote::Fail::Network).and_then(|s| s.read(*n, at, into)) {
+                Ok(crate::remote::Got::Bytes(n)) => n as i32,
+                Ok(crate::remote::Got::Waiting) => 0,
+                Ok(crate::remote::Got::End) => -1,
+                Err(why) => failure(why) as i32,
+            },
+        };
+    }
+    let Some(film) = film else { return -3 };
     static SAID: Mutex<(u32, u32, bool)> = Mutex::new((0, 0, false));
     let got = match film.read(at.max(0) as u64, into) {
         Ok(crate::remote::Got::Bytes(n)) => n as i32,
@@ -692,6 +760,12 @@ pub extern "system" fn Java_app_jasktv_rune_ProviderKt_providerRead(env: Env, _c
 /// Where playback is, up to where ExoPlayer has read, and how long the film is (ms), and whether this is mobile data.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_app_jasktv_rune_ProviderKt_providerMark(_env: Env, _class: *mut c_void, position: i64, read_to: i64, duration: i64, mobile: u8) {
+    if let Some(l) = LIVE.lock().unwrap_or_else(|e| e.into_inner()).as_mut().filter(|l| (mobile != 0) != l.mobile) {
+        if let Some(store) = l.store.upgrade() {
+            l.mobile = mobile != 0;
+            store.set_limit((u64::from(if l.mobile { l.memory.1 } else { l.memory.0 }) << 20).saturating_sub(crate::backend::QUEUES));
+        }
+    }
     let mut films = FILMS.lock().unwrap_or_else(|e| e.into_inner());
     let Some(played) = films.last_mut() else { return };
     let Some(film) = played.film.upgrade() else { return };
@@ -707,7 +781,10 @@ pub extern "system" fn Java_app_jasktv_rune_ProviderKt_providerMark(_env: Env, _
 
 /// Android is short of memory.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_app_jasktv_rune_ProviderKt_providerTrim(_env: Env, _class: *mut c_void) { crate::film::stop_growing(); }
+pub extern "system" fn Java_app_jasktv_rune_ProviderKt_providerTrim(_env: Env, _class: *mut c_void) {
+    crate::film::stop_growing();
+    if let Some(s) = LIVE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|l| l.store.upgrade()) { s.stop_growing(); }
+}
 
 /// Called by JaskActivity when it stops (home, screen off, picture in picture closed): pauses the player.
 #[unsafe(no_mangle)]

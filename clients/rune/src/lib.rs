@@ -17,6 +17,8 @@ mod disk_cache;
 mod remote;
 #[cfg(not(target_arch = "wasm32"))]
 mod film;
+#[cfg(not(target_arch = "wasm32"))]
+mod live_store;
 #[cfg(engine)]
 mod backend;
 #[cfg(target_os = "android")]
@@ -220,6 +222,8 @@ pub struct Play {
     kept_at: f64,
     stops: u32,
     was_stalled: bool,
+    /// Of a live stream: how far ahead of the clock it plays when nobody has gone back in it ([`Play::live_span`]).
+    lead: f64,
     /// Once-a-second stream samples: the latest, the stream's own bitrate over the last minute (Mb/s), download rate.
     pub stream: StreamStats,
     /// Whether the controls showed at the last poll, so hiding them fades (a poll's commit otherwise snaps).
@@ -337,7 +341,7 @@ pub struct Play {
 fn player_focus_keeps_controls(key: Option<&str>) -> bool {
     matches!(key, Some(
         "pause" | "rewind" | "forward" | "seek" | "volume-slider" | "speed" | "sleep"
-        | "player-next" | "player-mute"
+        | "player-next" | "player-mute" | "player-live"
         | "player-back" | "player-devices" | "player-sources" | "player-streams" | "player-on-now" | "player-episodes"
         | "player-tracks" | "player-pip" | "quality" | "retry-playback" | "stream-info" | "player-more" | "player-aspect"
     ))
@@ -384,6 +388,22 @@ impl Play {
         if self.error.is_some() { return self.checkpoint; }
         self.offset + self.player.as_ref().map(|p| p.time()).unwrap_or(0.0)
     }
+    /// A live stream that can be gone back in: from when it's held, and when it is live (seconds, as [`Play::time`]). None
+    /// for one with nothing behind it yet.
+    pub fn live_span(&self, clock: f64) -> Option<(f64, f64)> {
+        #[cfg(engine)]
+        if let Some(v) = self.video.as_ref().filter(|_| self.is_live() && self.opened && self.error.is_none()) {
+            let (from, to) = v.held()?;
+            // Where it would be now if it had only been watched: right at the newest it would stop at every piece.
+            let edge = (self.lead + clock).min(to - 0.5).max(self.time());
+            return (edge - from >= 5.0).then_some((from, edge));
+        }
+        let _ = clock;
+        None
+    }
+    /// How many seconds behind live it is, when that's worth saying.
+    pub fn behind(&self, clock: f64) -> Option<f64> { self.live_span(clock).map(|(_, edge)| edge - self.time()).filter(|b| *b >= 4.0) }
+
     /// The controls show while paused, for 3 s after the pointer moves, and while scrubbing or a menu is open.
     pub fn controls_shown(&self, clock: f64, playing: bool) -> bool {
         // An open panel (or a scrub) must never sit over hidden controls: its focus would be
@@ -6564,7 +6584,7 @@ impl State {
             #[cfg(engine)]
             pause_after_recovery: false,
             shown_until: self.clock + 3.0, controls_pinned: false, tv_controls_hidden: false, scrub: None, hover_at: None, error: None, retry_requested: false, retry_at: 0.0,
-            volume: self.prefs.volume, muted: false, fill: self.prefs.fill, player_menu: None, stats_open: false, player_more: false, streams_open: false, stream_noted: false, nothing: "", kept_at: 0.0, stops: 0, was_stalled: false, stream: StreamStats::default(), was_shown: true, drawn: None, skip_shown: false,
+            volume: self.prefs.volume, muted: false, fill: self.prefs.fill, player_menu: None, stats_open: false, player_more: false, streams_open: false, stream_noted: false, nothing: "", kept_at: 0.0, stops: 0, was_stalled: false, lead: f64::NEG_INFINITY, stream: StreamStats::default(), was_shown: true, drawn: None, skip_shown: false,
             #[cfg(engine)]
             drawn_subtitle: None,
             #[cfg(engine)]
@@ -6641,7 +6661,14 @@ impl State {
     pub fn seek_to(&mut self, at: f64) {
         let waker = self.waker.clone();
         let Some(p) = &mut self.play else { return };
-        if p.is_live() { return; }
+        if p.is_live() {
+            let Some((from, edge)) = p.live_span(self.clock) else { return };
+            #[cfg(engine)]
+            if let Some(v) = &p.video { v.seek(if at > edge - 3.0 { edge } else { at.max(from) }); }
+            let _ = (from, edge);
+            p.shown_until = self.clock + 3.0;
+            return;
+        }
         let at = if p.duration > 0.0 { at.clamp(0.0, (p.duration - 2.0).max(0.0)) } else { at.max(0.0) };
         // Flush the segment being left now, not only when poll notices the new tap generation:
         // a stop/switch before that poll must not lose (or mix) the pre-seek audio. Enqueue
@@ -6665,6 +6692,12 @@ impl State {
         p.player = Some(player);
         p.offset = at;
         p.error = None;
+    }
+
+    /// To what is being sent now, and playing.
+    pub fn go_live(&mut self) {
+        self.seek_to(f64::MAX);
+        if let Some(p) = self.play.as_mut().filter(|p| !p.playing()) { p.toggle(); }
     }
 
     /// Writes a volume change poll has not persisted yet (the coalescing window), if any.
@@ -8048,7 +8081,13 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         }
         #[cfg(engine)]
         if let Some(v) = &p.video {
-            if p.is_live() { p.duration = 0.0; }
+            if p.is_live() {
+                p.duration = 0.0;
+                let t = v.time();
+                // It caught up with what there is: live is that much later from here on.
+                let dry = v.stalled() && v.held().is_none_or(|(_, to)| t > to - 5.0);
+                if !p.opened { p.lead = f64::NEG_INFINITY; } else if dry { p.lead = t - now; } else if v.playing() { p.lead = p.lead.max(t - now); }
+            }
             // Drawn again then, even with the controls hidden: the ring and the black behind it have to go.
             if !p.opened && !v.loading() { p.opened = true; changed = true; }
             // Source attempts are preserved until this source is actually playing — a
@@ -8646,7 +8685,7 @@ fn on_key_inner(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
                             if let Some(p) = &mut s.play { p.adjust_volume(Some(if matches!(ev.key, Key::Left) { -0.05 } else { 0.05 })); }
                             return true;
                         }
-                        None if live => {
+                        None if live && s.play.as_ref().is_none_or(|p| p.live_span(s.clock).is_none()) => {
                             if let Some(p) = &mut s.play { p.shown_until = s.clock + 3.0; }
                             tx.focus_when_shown("pause", true);
                             return true;
@@ -8758,7 +8797,7 @@ fn on_key_inner(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             Key::Text(k) if !ctrl && !tx.key_repeat() && (k == " " || k.eq_ignore_ascii_case("k")) => { p.toggle(); return true; }
             Key::Text(k) if !ctrl && k.eq_ignore_ascii_case("f") => { tx.instant(); s.fullscreen = !s.fullscreen; tx.set_full_screen(s.fullscreen); return true; }
             Key::Text(k) if !ctrl && !tx.key_repeat() && k.eq_ignore_ascii_case("c") && p.is_live() => { s.open_on_now("player-on-now", tx); return true; }
-            Key::Left | Key::Right if p.is_live() => return true,
+            Key::End if p.is_live() => { s.go_live(); return true; }
             Key::PageUp | Key::PageDown if p.is_live() => { s.open_on_now("pause", tx); return true; }
             // Channel keys off live fall through (no seek/scroll claim here, as before).
             #[cfg(target_os = "android")]

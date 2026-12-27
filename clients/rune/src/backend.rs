@@ -161,6 +161,8 @@ pub trait Backend {
     /// Stopped mid-film for more to arrive, for long enough to say so.
     fn stalled(&self) -> bool { false }
     fn ended(&self) -> bool;
+    /// From when to when a live stream can be gone about in, in the time [`Backend::time`] tells. None: it can't be.
+    fn held(&self) -> Option<(f64, f64)> { None }
     /// A live stream whose pictures have all been one colour since it opened, for long enough to say so.
     fn black(&self) -> bool { false }
     fn playing(&self) -> bool;

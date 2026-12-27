@@ -7878,7 +7878,7 @@ const PHONE_ROW_GAP: f32 = 8.0;
 /// reads as `0:00` from `clock_text`, as before) and the live badge for a live stream.
 fn player_time_text(at: f64, dur: f64, live: bool) -> String {
     if live {
-        "● LIVE".to_string()
+        "● Live −00:00".to_string()
     } else {
         format!("{} / {}", clock_text(at), clock_text(dur))
     }
@@ -8071,10 +8071,10 @@ mod player_row_tests {
     #[test]
     fn live_and_unknown_duration_time_texts_reserve_their_own_width() {
         let bar_w = 960.0 - 2.0 * tv_metrics::PLAYER_PAD_X;
-        // Live: the badge replaces the times and reserves only its own width.
-        assert_eq!(player_time_text(890.0, 0.0, true), "● LIVE");
-        let time_w = player_time_width("● LIVE", tv_metrics::PLAYER_TIME);
-        assert_eq!(time_w, 52.0);
+        // Live: the badge replaces the times, with room for how far behind it is.
+        assert_eq!(player_time_text(890.0, 0.0, true), "● Live −00:00");
+        let time_w = player_time_width("● Live −00:00", tv_metrics::PLAYER_TIME);
+        assert_eq!(time_w, 100.0);
         assert_eq!(player_row_density(bar_w, true, false, time_w), (tv_metrics::PLAYER_BTN, tv_metrics::PLAYER_GAP, true));
         // Unknown VOD duration: clock_text(0) as before, reserved like any MM:SS pair
         // (7 digits here, one fewer than a two-digit minute count on the right).
@@ -8354,9 +8354,11 @@ fn desktop_dense_plan(
     tv: bool,
     // Muted, or turned down in the app.
     quiet: bool,
+    // A live stream that can be gone back in.
+    rewinds: bool,
 ) -> DesktopDensePlan {
     let labels = row_secondary && !compact;
-    let skips = !live && !centre;
+    let skips = (!live || rewinds) && !centre;
     let all = DesktopDensePlan {
         pause: !centre,
         skips,
@@ -8427,7 +8429,7 @@ mod desktop_player_tests {
 
     #[test]
     fn wide_desktop_keeps_full_dense_controls_without_more() {
-        let full = desktop_dense_plan(1544.0, 44.0, 10.0, 110.5, false, true, false, true, true, true, false, true, true, false, false, false, false, false);
+        let full = desktop_dense_plan(1544.0, 44.0, 10.0, 110.5, false, true, false, true, true, true, false, true, true, false, false, false, false, false, false);
         assert!(!full.more);
         assert!(full.skips && full.next && full.mute && full.volume && full.time);
         assert!(full.devices && full.tracks && full.tracks_label && full.speed);
@@ -8439,7 +8441,7 @@ mod desktop_player_tests {
     fn narrow_desktop_collapses_over_right_side_controls_into_more() {
         // 800pt usable bar: make room for More and keep transport/time/seek chrome; right side
         // controls overflow on the same controls row rather than wrapping to a third line.
-        let p = desktop_dense_plan(800.0, 44.0, 10.0, 110.5, true, true, false, true, true, true, true, true, true, false, false, false, false, false);
+        let p = desktop_dense_plan(800.0, 44.0, 10.0, 110.5, true, true, false, true, true, true, true, true, true, false, false, false, false, false, false);
         assert!(p.more);
         assert!(p.time && p.skips && p.mute && p.next);
         assert!(p.aspect && p.fullscreen);
@@ -8449,22 +8451,22 @@ mod desktop_player_tests {
 
     #[test]
     fn very_narrow_desktop_still_fits_pause_time_and_more() {
-        let p = desktop_dense_plan(560.0, 44.0, 10.0, 110.5, true, true, false, true, true, true, true, true, true, false, false, false, false, false);
+        let p = desktop_dense_plan(560.0, 44.0, 10.0, 110.5, true, true, false, true, true, true, true, true, true, false, false, false, false, false, false);
         assert!(p.more);
         assert!(p.time);
         assert!(desktop_dense_plan_width(&p, 44.0, 10.0, 110.5, false) <= 560.0);
         // At an absurd width only the mandatory Pause pill, spacer and More pill remain.
-        let tiny = desktop_dense_plan(240.0, 44.0, 10.0, 110.5, true, true, false, true, true, true, true, true, true, false, false, false, false, false);
+        let tiny = desktop_dense_plan(240.0, 44.0, 10.0, 110.5, true, true, false, true, true, true, true, true, true, false, false, false, false, false, false);
         let expected = DesktopDensePlan { pause: true, more: true, more_label: false, ..Default::default() };
         assert_eq!(tiny, expected);
     }
 
     #[test]
     fn active_sleep_pill_is_budgeted() {
-        let wide = desktop_dense_plan(1544.0, 44.0, 10.0, 110.5, false, true, false, true, true, true, true, true, true, true, false, false, false, false);
+        let wide = desktop_dense_plan(1544.0, 44.0, 10.0, 110.5, false, true, false, true, true, true, true, true, true, true, false, false, false, false, false);
         assert!(wide.sleep && !wide.more);
         let bar_w = desktop_dense_plan_width(&wide, 44.0, 10.0, 110.5, true) - 1.0;
-        let tight = desktop_dense_plan(bar_w, 44.0, 10.0, 110.5, false, true, false, true, true, true, true, true, true, true, false, false, false, false);
+        let tight = desktop_dense_plan(bar_w, 44.0, 10.0, 110.5, false, true, false, true, true, true, true, true, true, true, false, false, false, false, false);
         assert!(tight.more);
         assert!(desktop_dense_plan_width(&tight, 44.0, 10.0, 110.5, true) <= bar_w);
     }
@@ -8473,12 +8475,12 @@ mod desktop_player_tests {
     fn a_phone_on_its_side_shows_every_control_without_more() {
         // 732pt: a Galaxy S25 on its side, clear of the camera on both sides. An episode with one to follow and a
         // sleep timer running is the widest row there is.
-        let p = desktop_dense_plan(732.0, 44.0, 8.0, 110.5, true, true, false, true, true, true, true, true, false, true, true, true, false, false);
+        let p = desktop_dense_plan(732.0, 44.0, 8.0, 110.5, true, true, false, true, true, true, true, true, false, true, true, true, false, false, false);
         assert!(!p.more, "{p:?}");
         assert!(!p.pause && !p.skips, "those are in the middle of the picture");
         assert!(p.tracks && p.speed && p.sources && p.episodes && p.sleep && p.aspect && p.pip && p.devices && p.next && p.mute);
         // Upright, the rest waits behind More and the row still fits.
-        let up = desktop_dense_plan(328.0, 44.0, 8.0, 110.5, true, true, false, true, true, true, true, true, false, false, true, true, false, false);
+        let up = desktop_dense_plan(328.0, 44.0, 8.0, 110.5, true, true, false, true, true, true, true, true, false, false, true, true, false, false, false);
         assert!(up.more && !up.mute);
         assert!(desktop_dense_plan_width(&up, 44.0, 8.0, 110.5, false) <= 328.0);
     }
@@ -8506,16 +8508,56 @@ mod tv_player_row_tests {
             for (show, sleeping) in [(false, false), (true, false), (true, true)] {
                 let time_w = player_time_width(time, tv_metrics::PLAYER_TIME);
                 let (btn, gap, secondary) = player_row_density(bar_w, true, false, time_w);
-                let p = desktop_dense_plan(bar_w, btn, gap, time_w, false, secondary, false, show, true, true, show, true, false, sleeping, false, false, true, false);
+                let p = desktop_dense_plan(bar_w, btn, gap, time_w, false, secondary, false, show, true, true, show, true, false, sleeping, false, false, true, false, false);
                 assert!(!p.more && !p.volume, "{time} show {show}: {p:?}");
                 assert!(!p.mute, "the remote has it");
-                assert!(desktop_dense_plan(bar_w, btn, gap, time_w, false, secondary, false, show, true, true, show, true, false, sleeping, false, false, true, true).mute, "muted, it can be put back");
+                assert!(desktop_dense_plan(bar_w, btn, gap, time_w, false, secondary, false, show, true, true, show, true, false, sleeping, false, false, true, true, false).mute, "muted, it can be put back");
                 assert!(p.pause && p.skips && p.time && p.devices && p.tracks && p.speed && p.sources && p.sleep && p.aspect);
                 assert_eq!((p.next, p.episodes), (show, show));
                 assert!(desktop_dense_plan_width(&p, btn, gap, time_w, sleeping) <= bar_w);
             }
         }
     }
+}
+
+/// Where a live stream is in what's held of it, its right end being live: as a film's seek bar, over the last minutes. At
+/// least a minute wide, so it doesn't race along as a stream opens.
+fn live_bar(p: &crate::Play, (from, edge): (f64, f64), w: f32, h: f32, tv: bool) -> El {
+    let wide = (edge - from).max(60.0);
+    let left = edge - wide;
+    let place = move |at: f64| ((at - left) / wide).clamp(0.0, 1.0) as f32;
+    let (start, at) = (place(from), place(p.scrub.unwrap_or(p.time())));
+    let knob = if tv { tv_metrics::PLAYER_KNOB } else { 12.0 };
+    let part = |x: f32, to: f32, ink: Color| el().pin(Some(w * x), Some((h - 4.0) / 2.0), None, None).size((w * (to - x)).max(0.0), 4.0).radius(2.0).fill(ink);
+    // How far behind live the pointer is, or where it's being dragged.
+    let tip = p.scrub.or(p.hover_at.map(|x| (left + wide * x as f64).max(from))).map(|to| {
+        let text = if edge - to < 3.0 { "Live".to_string() } else { format!("−{}", clock_text(edge - to)) };
+        el().pin(Some((w * place(to) - 32.0).clamp(0.0, (w - 64.0).max(0.0))), Some(-22.0), None, None).size(64.0, 22.0).center().child(label(text, 12.5, 600.0, Color::WHITE))
+    });
+    el().key("seek").w(w).h(h).cursor(Cursor::Pointer).focusable(tv).press_on_return().tv_inner_ring()
+        .hover_group().hover_motion(rune::Curve::tween(0.14, rune::Easing::EASE_OUT), rune::Curve::tween(0.16, rune::Easing::EASE_OUT))
+        .help(if tv { "Left/Right 10 seconds (hold to accelerate) · Down for controls" } else { "Go back in what has been on" })
+        .on_pointer_move_local(|s: &mut State, e: rune::PointerEvent, tx: &mut Tx| {
+            tx.instant();
+            if let Some(p) = s.play.as_mut().filter(|_| e.w > 0.0) { p.hover_at = Some((e.x / e.w).clamp(0.0, 1.0)); }
+        })
+        .on_hover_change(|s: &mut State, on: bool, _: &mut Tx| if let Some(p) = s.play.as_mut().filter(|_| !on) { p.hover_at = None; })
+        .on_drag(move |s: &mut State, d: &mut rune::Drag, _: &mut Tx| {
+            if d.w <= 0.0 { return; }
+            let to = (left + wide * f64::from((d.x / d.w).clamp(0.0, 1.0))).max(from);
+            let up = d.phase == Phase::Up;
+            if let Some(p) = &mut s.play {
+                p.shown_until = s.clock + 3.0;
+                p.scrub = (!up).then_some(to);
+            }
+            if up { s.seek_to(to); }
+        })
+        .child(part(0.0, 1.0, white(0.14)))
+        .child(part(start, 1.0, white(0.3)))
+        .child(part(start, at.max(start), Color::WHITE))
+        .child(el().pin(Some((w * at - knob / 2.0).clamp(0.0, (w - knob).max(0.0))), Some((h - knob) / 2.0), None, None).size(knob, knob).radius(knob / 2.0)
+            .fill(Color::WHITE).shadow(2.0, 6.0, black(0.65)).group_scale(if tv { 1.5 } else { 1.2 }))
+        .children(tip)
 }
 
 /// The volume over its button, where the row has no room for a slider: up is louder, and the icon under it mutes.
@@ -8611,6 +8653,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
     let seek_h = if tv { tv_metrics::PLAYER_SEEK_H } else { 30.0 };
     let row_h = if phone || tv { btn } else { 48.0 };
     let live = p.is_live();
+    let span = p.live_span(s.clock);
 
     let playing = p.playing();
     // Controls with a button of their own on a phone and a TV. Video-only controls follow
@@ -8634,7 +8677,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
         desktop_dense_plan(
             bar_w_early, btn, bar_gap, desktop_time_w, compact, row_secondary, live,
             !p.queue.is_empty(), direct_video, if live { s.can_choose_stream() } else { p.item.tmdb.is_some() }, live || p.item.show,
-            direct_cast, cfg!(not(target_os = "android")), s.sleep.is_some(), centre, direct_pip, tv, quiet,
+            direct_cast, cfg!(not(target_os = "android")), s.sleep.is_some(), centre, direct_pip, tv, quiet, span.is_some(),
         )
     };
     let seek_w = bar_w_early;
@@ -9150,7 +9193,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
     // The simplified tier (phone + TV) uses the centre transport + bottom row, not the old
     // desktop dense row, so every control is one coherent touch/D-pad scope.
     if centre && !panels_any {
-        root = root.child(centre_transport(p, playing, phone));
+        root = root.child(centre_transport(p, playing, phone, span.is_some()));
     }
     let mut buttons = if centre { buttons } else { buttons.child(
         row()
@@ -9297,10 +9340,17 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
     // refuses to shrink, so flex gives up spacer and gaps — never duration digits.
     if row_secondary && dense_plan.time {
         let size = if tv { tv_metrics::PLAYER_TIME } else { 14.0 };
-        // Red while it's live, grey once paused: it's behind then.
         let mut time_label = if live {
-            row().gap(6.0).items_center().child(el().size(8.0, 8.0).radius(4.0).fill(if playing { c(0xFF5A62) } else { white(0.5) }))
-                .child(label("Live", size, 700.0, white(if playing { 0.95 } else { 0.6 })))
+            // Red while it's live. Behind, it's grey and says how far, and pressing it goes back to live.
+            let behind = p.behind(s.clock);
+            let now = playing && behind.is_none();
+            let mut e = row().key("player-live").h(btn).gap(6.0).items_center().child(el().size(8.0, 8.0).radius(4.0).fill(if now { c(0xFF5A62) } else { white(0.5) }))
+                .child(label("Live", size, 700.0, white(if now { 0.95 } else { 0.7 })))
+                .children(behind.map(|b| label(format!("−{}", clock_text(b)), size, 500.0, white(0.9))));
+            if span.is_some() {
+                e = e.pr(8.0).radius(btn / 2.0).cursor(Cursor::Pointer).help(if behind.is_some() { "Back to live" } else { "Live" }).tv().on_press(|s: &mut State| s.go_live());
+            }
+            e
         } else { label(player_time_text(at, dur, false), size, 500.0, white(0.9)) };
         if tv { time_label = time_label.w(time_w).min_w(time_w).shrink_by(0.0); }
         buttons = buttons.child(time_label.pl(6.0));
@@ -9539,6 +9589,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
             .gradient(black(0.0), black(0.75));
         let bottom = if p.is_live() {
             bottom.children(live::player_strip(s, bar_w, if tv { 0.85 } else if phone { 0.88 } else { 1.0 }))
+                .children(span.map(|span| live_bar(p, span, seek_w, seek_h, tv)))
         } else {
             bottom.child(seek)
         };
@@ -10046,7 +10097,7 @@ fn player_more_sheet(s: &State, p: &Play, w: f32, h: f32, pad_t: f32, pad_b: f32
 fn centre_play_size(phone: bool) -> f32 { if phone { 64.0 } else { 88.0 } }
 
 /// Back ten seconds, play or pause, forward ten seconds: large, in the middle of the picture (play alone on live TV).
-fn centre_transport(p: &Play, playing: bool, phone: bool) -> El {
+fn centre_transport(p: &Play, playing: bool, phone: bool, rewinds: bool) -> El {
     // A sideways phone is only ~360 pt tall, so there the transport is the Compose touch player's:
     // a 64 pt play button between 48 pt skips, 28 pt apart, instead of the desktop 88/64 at 48.
     let play_d = centre_play_size(phone);
@@ -10070,7 +10121,7 @@ fn centre_transport(p: &Play, playing: bool, phone: bool) -> El {
         .tv().on_press(|s: &mut State| if let Some(p) = &mut s.play { p.toggle(); p.controls_pinned = false; p.tv_controls_hidden = false; p.shown_until = s.clock + 3.0; })
         .child(icon(if playing { &icons::PAUSE } else { &icons::PLAY }, icon_d).color(Color::WHITE));
     let mut r = row().gap(gap).items_center();
-    if p.is_live() { r = r.child(play); } else {
+    if p.is_live() && !rewinds { r = r.child(play); } else {
         r = r.child(skip(&icons::REWIND, "Back 10 s", "rewind", -10.0)).child(play).child(skip(&icons::FORWARD, "Forward 10 s", "forward", 10.0));
     }
     col().key("transport").transition(rune::Transition::opacity()).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center().child(r)

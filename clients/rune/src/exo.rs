@@ -163,6 +163,9 @@ struct Snapshot {
     ram_limit: i64,
     /// Nothing but one colour since a live stream opened.
     black: bool,
+    /// Of a live stream in memory, from when to when it is held (ms, as `pos_ms`).
+    held_from: i64,
+    held_to: i64,
 }
 
 impl Default for Snapshot {
@@ -173,7 +176,7 @@ impl Default for Snapshot {
             video_w: 0, video_h: 0, hdr: 0, rendered: 0, dropped: 0,
             fps_milli: 0, declared_fps_milli: 0, speed_milli: 1000,
             bytes_loaded: 0, video_bitrate: 0, audio_bitrate: 0,
-            error_code: 0, error_text: String::new(), video_codec: String::new(), audio_codec: String::new(), ram: 0, ram_limit: 0, black: false,
+            error_code: 0, error_text: String::new(), video_codec: String::new(), audio_codec: String::new(), ram: 0, ram_limit: 0, black: false, held_from: 0, held_to: 0,
         }
     }
 }
@@ -212,6 +215,8 @@ impl Snapshot {
             ram: num(23),
             ram_limit: num(24),
             black: flag(25),
+            held_from: num(26),
+            held_to: num(27),
             ..Default::default()
         };
         if !s.live {
@@ -308,6 +313,8 @@ pub struct Exo {
     /// The film in memory, and where it is from, once the open thread knows.
     film: Arc<Mutex<(Option<Arc<crate::film::Film>>, Place)>>,
     memory: (u32, u32),
+    /// The live stream in memory.
+    live: Arc<Mutex<Option<Arc<crate::live_store::LiveStore>>>>,
 }
 
 impl Exo {
@@ -332,9 +339,10 @@ impl Exo {
             pending_seek: Mutex::new(None),
             waiting_since: Mutex::new(None),
             film: Arc::default(),
+            live: Arc::default(),
             memory: (prefs.film_memory(false), prefs.film_memory(true)),
         };
-        let (film, memory) = (me.film.clone(), me.memory);
+        let (film, memory, live) = (me.film.clone(), me.memory, me.live.clone());
         let (early, closed, want) = (me.early.clone(), me.closed.clone(), me.want_playing.clone());
         let (volume, matching, begin_at) = (me.volume.clone(), me.matching.clone(), me.begin_at.clone());
         let audio_lang: &'static str = if prefs.audio_language == 1 { "en" } else { "" };
@@ -354,8 +362,17 @@ impl Exo {
             if let Some(opening) = &opening { crate::android::play_film(&resolved, opening, memory); }
             *film.lock().unwrap() = (opening, place);
             if closed.load(Ordering::Acquire) { film.lock().unwrap().0 = None; crate::android::drop_films(); return; }
+            // A live stream in pieces is kept as it comes, to go back in. Its list is asked for once either way; one that
+            // can't be kept is ExoPlayer's to read, and to say what's wrong with.
+            let mut address = resolved.clone();
+            if url_is_live(&url) && resolved.split('?').next().is_some_and(|p| p.ends_with(".m3u8")) {
+                let store = Arc::new(crate::live_store::LiveStore::open(&resolved, USER_AGENT, (u64::from(memory.0) << 20).saturating_sub(backend::QUEUES)));
+                *live.lock().unwrap() = Some(store.clone());
+                if store.ready(Duration::from_secs(12)) { address = crate::android::play_live(&store, memory); } else { *live.lock().unwrap() = None; }
+                if closed.load(Ordering::Acquire) { *live.lock().unwrap() = None; crate::android::drop_films(); return; }
+            }
             let opened = crate::android::exo_open(
-                generation, &resolved, USER_AGENT, (start.max(0.0) * 1000.0) as i64,
+                generation, &address, USER_AGENT, (start.max(0.0) * 1000.0) as i64,
                 url_is_live(&url), audio_lang, subs_mode, "", fill,
             );
             match opened {
@@ -463,6 +480,7 @@ impl Drop for Exo {
         // Generation-fenced in the host: a newer open that already landed wins over this close.
         crate::android::exo_close(self.generation);
         self.film.lock().unwrap().0 = None;
+        *self.live.lock().unwrap() = None;
         crate::android::drop_films();
     }
 }
@@ -573,6 +591,11 @@ impl Backend for Exo {
     }
 
     fn black(&self) -> bool { self.snap().black }
+
+    fn held(&self) -> Option<(f64, f64)> {
+        let s = self.snap();
+        (s.live && s.held_to > s.held_from).then(|| (s.held_from as f64 / 1000.0, s.held_to as f64 / 1000.0))
+    }
 
     fn open_timed_out(&self) -> bool {
         self.awaiting_picture() && self.opened_at.elapsed() > Duration::from_secs(20)
