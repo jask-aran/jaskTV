@@ -30,6 +30,8 @@ pub struct Row {
     /// Where each stop is across the page, for rows that share columns (a week's days): Up and Down between them keep
     /// the column. Empty: the row has none, and is entered where it was left.
     pub at: Vec<f32>,
+    /// How far across each of those reaches: a week's day, or the days a Test is over. Empty: only the nearest counts.
+    pub reach: Vec<(f32, f32)>,
     /// Where the row is entered the first time; none: at its first stop.
     pub first: Option<String>,
     /// What is brought into view with any of its stops: the card they are in.
@@ -40,6 +42,15 @@ impl Row {
     /// The stop nearest to the column at `x`.
     pub fn nearest(&self, x: f32) -> Option<usize> {
         (0..self.at.len().min(self.stops.len())).min_by(|&a, &b| (self.at[a] - x).abs().total_cmp(&(self.at[b] - x).abs()))
+    }
+
+    /// The column a remote at stop `n` is in, having been in `x`. It keeps the one it came down while it's still in it, and
+    /// takes the stop's own when it got here another way, or when its column had nothing here and it's in another day now:
+    /// kept then, it would jump back to the first day further on that has something there.
+    pub fn column(&self, x: Option<f32>, n: usize) -> Option<f32> {
+        let Some(&own) = self.at.get(n) else { return x };
+        let kept = x.filter(|&x| self.nearest(x) == Some(n) && self.reach.get(n).is_none_or(|r| x >= r.0 && x <= r.1));
+        kept.or(Some(own))
     }
 }
 
@@ -144,6 +155,27 @@ mod tests {
         let week = Row { stops: vec!["sat".into(), "mon".into(), "fri".into()], at: vec![100.0, 300.0, 700.0], ..Default::default() };
         assert_eq!([90.0, 210.0, 480.0, 900.0].map(|x| week.nearest(x)), [Some(0), Some(1), Some(1), Some(2)]);
         assert_eq!(Row::default().nearest(5.0), None);
+    }
+
+    /// Up from a day whose own column had nothing on the way stays in the day it's in now.
+    #[test]
+    fn a_remote_stays_in_the_day_it_is_in() {
+        // Two days of 100, two games across each. Today (0-100) has games on the upper line only; a Test is over both.
+        let line = |stops: &[(&str, f32, usize)]| Row { stops: stops.iter().map(|s| s.0.into()).collect(), at: stops.iter().map(|s| s.1).collect(), reach: stops.iter().map(|s| (s.2 as f32 * 100.0, (s.2 + 1) as f32 * 100.0)).collect(), ..Default::default() };
+        let upper = line(&[("today-0", 25.0, 0), ("today-1", 75.0, 0), ("mon-0", 125.0, 1), ("mon-1", 175.0, 1)]);
+        let lower = line(&[("mon-2", 125.0, 1)]);
+        let test = Row { stops: vec!["test".into()], at: vec![100.0], reach: vec![(0.0, 200.0)], ..Default::default() };
+        // From today, up over the Test, to Monday's: the only game there.
+        let x = test.column(Some(25.0), 0);
+        assert_eq!(x, Some(25.0), "a Test over the column keeps it");
+        assert_eq!(lower.nearest(x.unwrap()), Some(0));
+        let x = lower.column(x, 0);
+        assert_eq!(x, Some(125.0), "in Monday now");
+        assert_eq!(upper.nearest(x.unwrap()), Some(2), "and still in Monday");
+        // Within a day the side it was on is kept over a line with one game.
+        assert_eq!(upper.nearest(lower.column(Some(175.0), 0).unwrap()), Some(3));
+        // Sideways, the column is the stop's own.
+        assert_eq!(upper.column(Some(125.0), 3), Some(175.0));
     }
 
     #[test]

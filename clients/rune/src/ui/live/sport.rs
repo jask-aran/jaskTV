@@ -178,6 +178,13 @@ pub(super) fn remote_line(s: &State, line: String, stops: Vec<(String, f32)>, fi
     let (stops, at) = stops.into_iter().unzip();
     s.nav_rows.borrow_mut().push(crate::nav_grid::Row { line, stops, at, first, ..Default::default() });
 }
+/// [`remote_line`] for a line of the week's days. Each stop has the days it's over, from 0, too: `lead` and `day_w` are where
+/// the days start and how wide each is.
+fn remote_days(s: &State, line: String, (lead, day_w): (f32, f32), stops: Vec<(String, f32, (i64, i64))>, first: Option<String>) {
+    let reach = stops.iter().map(|x| (lead + x.2.0 as f32 * day_w, lead + (x.2.1 + 1) as f32 * day_w)).collect();
+    remote_line(s, line.clone(), stops.into_iter().map(|x| (x.0, x.1)).collect(), first);
+    if let Some(row) = s.nav_rows.borrow_mut().last_mut().filter(|r| r.line == line) { row.reach = reach; }
+}
 
 /// The line over the games, and over a week what's on now.
 fn remote_top(s: &State, on_now: bool) {
@@ -302,7 +309,7 @@ fn week_grid(s: &State, p: Page) -> El {
             let e = all.iter().find(|e| e.live).or_else(|| all.iter().filter(|e| !e.done).min_by_key(|e| e.start)).copied().unwrap_or(all[0]);
             let open = !info.meeting && g.is_open(p, e);
             let key = format!("span-{}", e.meeting.as_deref().unwrap_or(&e.id));
-            remote_line(s, key.clone(), vec![(key, lead + (from + to + 1) as f32 / 2.0 * day_w)], None);
+            remote_days(s, key.clone(), (lead, day_w), vec![(key, lead + (from + to + 1) as f32 / 2.0 * day_w, (from, to))], None);
             bars.push(row().key(format!("bar-{}", e.meeting.as_deref().unwrap_or(&e.id))).h(50.0).items_start().pl(from as f32 * day_w + 4.0).child(span_bar(s, e, info, (to - from + 1) as f32 * day_w - 8.0, open)));
             if open { bars.push(week_panel(s, e, day_w * 7.0 - 8.0, (from == 0, to == 6))); }
         }
@@ -330,9 +337,10 @@ fn game_lines(s: &State, p: Page, games: &[Vec<Ev>], day_w: f32, sport: &str) ->
     for l in 0..lines {
         let here = |d: &'_ Vec<Ev<'_>>| -> std::ops::Range<usize> { let n = d.len().min(MOST); (l * across).min(n)..((l + 1) * across).min(n) };
         let open = games.iter().flat_map(|d| &d[here(d)]).copied().find(|e| s.live.is_open(p, e));
-        let cells: Vec<(Ev, f32)> = games.iter().enumerate().flat_map(|(n, d)| d[here(d)].iter().enumerate().map(move |(i, e)| (*e, n as f32 * day_w + 4.0 + i as f32 * (cell_w + 5.0) + cell_w / 2.0))).collect();
-        let first = cells.iter().find(|(e, _)| !e.done).map(|(e, _)| format!("cell-{}", e.id));
-        remote_line(s, format!("line-{sport}-{l}"), cells.into_iter().map(|(e, x)| (format!("cell-{}", e.id), p.width - 7.0 * day_w + x)).collect(), first);
+        let cells: Vec<(Ev, f32, i64)> = games.iter().enumerate().flat_map(|(n, d)| d[here(d)].iter().enumerate().map(move |(i, e)| (*e, n as f32 * day_w + 4.0 + i as f32 * (cell_w + 5.0) + cell_w / 2.0, n as i64))).collect();
+        let first = cells.iter().find(|x| !x.0.done).map(|x| format!("cell-{}", x.0.id));
+        let lead = p.width - 7.0 * day_w;
+        remote_days(s, format!("line-{sport}-{l}"), (lead, day_w), cells.into_iter().map(|(e, x, n)| (format!("cell-{}", e.id), lead + x, (n, n))).collect(), first);
         let (above, below) = (if l == 0 { 8.0 } else { 2.5 }, if l + 1 == lines { 8.0 } else { 2.5 });
         out.push(row().key(format!("line-{sport}-{l}")).w_full().items_stretch().children(games.iter().enumerate().map(|(n, d)| {
             // The open game's cell reaches down to its panel.

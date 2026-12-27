@@ -5250,8 +5250,7 @@ impl State {
         let step = nav_grid::step(&self.nav_rows.borrow(), &at, dir);
         if let Some((row, n)) = self.nav_rows.borrow().iter().find_map(|r| r.stops.iter().position(|k| *k == at).map(|n| (r, n))) {
             if row.carousel.is_none() { self.row_focus.insert(row.line.clone(), at.clone()); }
-            // It got here another way than down this column.
-            if !row.at.is_empty() && self.nav_x.and_then(|x| row.nearest(x)) != Some(n) { self.nav_x = row.at.get(n).copied(); }
+            self.nav_x = row.column(self.nav_x, n);
         }
         let to = match step {
             None => return false,
