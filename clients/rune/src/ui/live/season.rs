@@ -16,6 +16,8 @@ const WIDEST: f32 = 1560.0;
 struct Entry<'a> { sport: &'a str, title: String, from: i64, to: i64, over: bool, round: Option<&'a Round> }
 
 impl Guide {
+    /// Whether what a sport's season has next is still being asked for.
+    pub(super) fn season_unread(&self, sport: &str) -> bool { self.sport_info(sport).is_some_and(|i| i.season) && self.season(sport, 0).is_none() }
     /// The next of a sport's rounds, where its season is one of rounds and has been read.
     pub(super) fn next_round(&self, sport: &str) -> Option<&Round> { self.season(sport, 0)?.rounds.iter().find(|r| !r.over) }
     fn season(&self, sport: &str, back: i64) -> Option<&Season> { self.seasons.get(&(sport.to_string(), back))?.1.as_ref() }
@@ -797,9 +799,18 @@ fn year_list(s: &State, p: Page, all: &[Entry]) -> El {
 
 impl State {
     /// Asks for the seasons the page shows that aren't held, or not lately.
-    pub(super) fn load_seasons(&mut self) {
+    pub(super) fn load_seasons(&mut self) { let all = self.live.seasons_shown(); self.load_these(all); }
+
+    /// The seasons of sports with nothing on this week, for what each has next.
+    pub(super) fn load_next_rounds(&mut self) {
+        let g = &self.live;
+        let all = g.season_sports().filter(|i| !g.busy(&i.key) && g.only.as_ref().is_none_or(|k| *k == i.key)).map(|i| (i.key.clone(), 0)).collect();
+        self.load_these(all);
+    }
+
+    fn load_these(&mut self, all: Vec<(String, i64)>) {
         let clock = self.clock;
-        for key in self.live.seasons_shown() {
+        for key in all {
             // 0: asked for, and not here yet.
             if self.live.seasons.get(&key).is_some_and(|(at, x)| *at == 0.0 || *at == f64::MAX || clock - at < if x.is_some() { 1800.0 } else { 20.0 }) { continue; }
             self.live.seasons.entry(key.clone()).or_default().0 = 0.0;

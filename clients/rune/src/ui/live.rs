@@ -1201,6 +1201,7 @@ impl State {
         if matches!(self.live.tab(), View::Sport) && self.live.span == Span::Month && self.live.sport.loaded { self.load_month(month_first(day_of(self.live.now), self.live.month)); }
         if matches!(self.live.tab(), View::Sport) && self.live.span == Span::Week && self.live.week != 0 && self.live.sport.loaded { for m in self.live.week_months() { self.load_month(m); } }
         if matches!(self.live.tab(), View::Sport) && self.live.span == Span::Season && self.live.sport.loaded { self.load_seasons(); }
+        if matches!(self.live.tab(), View::Sport) && self.live.span == Span::Week && self.live.sport.loaded { self.load_next_rounds(); }
         if desktop_layout() && matches!(self.live.tab(), View::Sport) && self.live.sport.loaded { self.load_ahead(); }
         self.load_open_game();
         let g = &mut self.live;

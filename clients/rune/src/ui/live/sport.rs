@@ -7,7 +7,7 @@ type Ev<'a> = &'a Event;
 
 impl Guide {
     /// Something of this sport is on in the days the page shows.
-    fn busy(&self, sport: &str) -> bool {
+    pub(super) fn busy(&self, sport: &str) -> bool {
         let today = self.today();
         self.sport.events.iter().any(|e| e.sport == sport && e.last_day() >= today && e.day() < today + 7)
     }
@@ -974,6 +974,8 @@ fn after_that(s: &State, p: Page) -> Option<El> {
     later.sort_by_key(|l| l.1.unwrap_or(i64::MAX));
     for (l, start, title) in later {
         let Some(info) = g.sport_info(&l.sport) else { continue };
+        // Its dates may be on their way.
+        if start.is_none() && g.season_unread(&l.sport) { continue; }
         let Some(start) = start else { undated.push(info.label.clone()); continue };
         let lead = match &info.logo { Some(_) => Some(image(s, info.logo.as_deref(), 52.0, 26.0)), None => title.is_some().then(|| label(info.label.clone(), 14.0, 400.0, c(DIM))) };
         let lead = if phone { lead.map(|x| row().w(60.0).h(26.0).items_center().child(x)) } else { lead };
