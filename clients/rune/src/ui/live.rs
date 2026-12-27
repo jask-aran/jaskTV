@@ -2025,6 +2025,33 @@ mod tests {
         assert!(rt.state.live.sheet.is_none());
     }
 
+    /// `JASKTV_TV=1 cargo test a_tv_goes_down_a_season -- --ignored`: who won it, the awards, who led it, then the table.
+    #[test]
+    #[ignore = "a run of its own, with JASKTV_TV=1"]
+    fn a_tv_goes_down_a_season() {
+        assert!(on_tv(), "set JASKTV_TV=1");
+        let mut rt = runtime(View::Sport, (960.0, 540.0), |g| {
+            g.sport = SportFeed { loaded: true, followed: vec!["nba".into()], sports: vec![SportInfo { key: "nba".into(), label: "NBA".into(), season: true, ..Default::default() }], ..Default::default() };
+            (g.sport_at, g.span, g.only) = (f64::MAX, Span::Season, Some("nba".into()));
+            let feed = serde_json::json!({"label": "2025–26", "champions": [{"name": "A Team"}], "parts": [{"name": "Playoffs", "start": g.now - 60 * DAY, "end": g.now - 20 * DAY}],
+                "boards": [{"name": "Awards", "rows": [{"what": "MVP", "name": "One"}, {"what": "Rookie", "name": "Two"}]}, {"name": "Points", "rows": [{"name": "One", "value": "30"}]}],
+                "tables": [{"name": "East", "columns": ["W"], "rows": [[{"names": ["A Team"]}, ["60"]]]}]});
+            for back in [0, 1] { g.seasons.insert(("nba".into(), back), (f64::MAX, Some(serde_json::from_value::<SeasonFeed>(feed.clone()).unwrap().read()))); }
+        });
+        rt.hooks.on_key_capture = Some(crate::on_key);
+        rt.hooks.on_key_up_capture = Some(crate::on_key_up);
+        rt.update(|_, tx| tx.focus_when_shown("season-champion", true));
+        for _ in 0..10 { rt.frame(1.0 / 60.0); }
+        let down = [(); 3].map(|_| {
+            rt.key(rune::KeyEvent { key: rune::Key::Down, mods: Default::default() });
+            rt.key_up(rune::KeyEvent { key: rune::Key::Down, mods: Default::default() });
+            std::thread::sleep(Duration::from_millis(90)); // `tv_arrow_gate` goes by the wall clock
+            for _ in 0..40 { rt.frame(1.0 / 60.0); }
+            rt.core().focused_key().unwrap_or_default().to_string()
+        });
+        assert_eq!(down, ["award-0-0", "leader-0", "stand-0-0"]);
+    }
+
     /// `JASKTV_TV=1 cargo test a_tv_has_the_desktops_week -- --ignored`: the bar over Live TV is the size it is on Home,
     /// and the remote goes down into the week, opens a game, goes into its card, and Back returns it to the game.
     #[test]

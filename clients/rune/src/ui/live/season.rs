@@ -97,6 +97,8 @@ pub(super) fn season_page(s: &State, p: Page) -> El {
         (Some(a), Some(b)) => Some(format!("{}, {}", plural(x.rounds.len(), if info.meeting { "race" } else { "event" }), range(day_of(a.start), day_of(b.end)))),
         _ => None,
     };
+    // Beside "Today" there's no room for its days.
+    let sub = if p.phone() && g.season_back != 0 { sub.and_then(|t| t.split_once(',').map(|t| t.0.to_string())) } else { sub };
     let mut page = page.child(if p.phone() { head(s, p, &info.label, Some([Some(x.label.clone()), sub].into_iter().flatten().collect::<Vec<_>>().join(", "))) } else { head(s, p, &format!("{} {}", info.label, x.label), sub) });
     if hidden(s) && (!x.champions.is_empty() || !x.bracket.is_empty() || x.rounds.iter().any(|r| r.winner.is_some())) {
         remote_row(s, SHOWN.into(), vec![SHOWN.into()], None, None);
@@ -119,14 +121,20 @@ pub(super) fn season_page(s: &State, p: Page) -> El {
     }
     page = page.children(track.or_else(|| (x.parts.len() > 1).then(|| parts_bar(s, p, x))));
     if !hidden(s) {
-        page = page.children((!x.champions.is_empty()).then(|| champion(s, p.width.min(620.0), x)));
+        page = page.children((!x.champions.is_empty()).then(|| champion(s, if p.wide() { p.width } else { p.width.min(620.0) }, x)));
         if !x.bracket.is_empty() { page = page.child(bracket(s, p, key, x)); } else if !x.series.is_empty() { page = page.child(series_list(s, p, key, &x.series)); }
     }
     // A season that's over gives itself away in its table.
     if hidden(s) && !x.champions.is_empty() { return page; }
-    let (tables, boards) = ((!x.tables.is_empty()).then(|| tables(s, p, &x.tables)), x.boards.iter().any(|b| !b.rows.is_empty()).then(|| boards(s, p, &x.boards)));
-    // One that's over is told by who stood out; one being played, by its table.
-    if x.champions.is_empty() { page.children(tables).children(boards) } else { page.children(boards).children(tables) }
+    // One that's over is told by who stood out; one being played, by its table. A remote goes in the order they're made.
+    let shown = |of: El, p: Page| of.children((!x.tables.is_empty()).then(|| tables(s, p, &x.tables)));
+    let told = |of: El, p: Page| of.children(x.boards.iter().any(|b| !b.rows.is_empty()).then(|| boards(s, p, &x.boards)));
+    // One table alone needs no more than half a big screen: its leaders go beside it.
+    if x.tables.len() == 1 && p.beside() && p.width >= 1000.0 && !x.boards.is_empty() {
+        let (left, right) = (p.within((p.width * 0.58).floor()), p.within((p.width * 0.42).floor() - 36.0));
+        return page.child(row().w(p.width).gap(36.0).items_start().child(shown(col().w(left.width), left)).child(told(col().w(right.width), right)));
+    }
+    if x.champions.is_empty() { told(shown(page, p), p) } else { shown(told(page, p), p) }
 }
 
 /// What's shown, and the way to the season before and after.
@@ -167,7 +175,7 @@ fn rounds_view(s: &State, p: Page, info: &SportInfo, x: &Season) -> El {
             let won = r.winner.clone().filter(|_| !hidden(s));
             let soon = is_next.then_some(if on { "On now" } else { "Next" });
             if pictured {
-                let mut b = photo_card(s, r, col().key(key(n)).w(each).h(if small { 122.0 } else { 140.0 }).px(if small { 11.0 } else { 13.0 }).py(if small { 9.0 } else { 11.0 }).radius(12.0))
+                let mut b = photo_card(s, r, 12.0, col().key(key(n)).w(each).h(if small { 122.0 } else { 140.0 }).px(if small { 11.0 } else { 13.0 }).py(if small { 9.0 } else { 11.0 }).radius(12.0))
                     .child(row().w_full().gap(8.0).child(label(range(first, last), 12.0, 500.0, white(0.8))).children(soon.map(|t| label(t, 12.0, 700.0, Color::WHITE))).child(el().grow(1.0)).children(info.meeting.then(|| label((at + 1).to_string(), 12.0, 500.0, white(0.8)))))
                     .child(card_foot(s, r, if small { 14.5 } else { 15.0 }, if small { 42.0 } else { 54.0 }, won, each >= 200.0));
                 b = if is_next { b.border(1.5, c(PAPER)) } else if can_go(s, first) { b.border(1.5, white(0.0)).hover_border(white(0.45)) } else { b };
@@ -185,17 +193,29 @@ fn rounds_view(s: &State, p: Page, info: &SportInfo, x: &Season) -> El {
     grid
 }
 
-/// A round's card: its photograph across it, where there is one.
-fn photo_card(s: &State, r: &Round, b: El) -> El {
-    let b = b.clip_rounded(12.0);
-    if r.photo.is_some() { return photo_behind(s, b, r.photo.as_deref()); }
+/// A round's card: its photograph across it, where there is one. Only what's behind the words is cut to its corners: cut
+/// itself, it would lose the ring a remote puts round it.
+fn photo_card(s: &State, r: &Round, radius: f32, b: El) -> El {
     let ground = if r.over { 0x141414 } else { 0x1C1C1C };
-    let b = b.fill(c(ground));
+    let b = b.radius(radius).fill(c(ground));
+    if r.photo.is_some() { return b.child(photo_behind(s, behind(radius), r.photo.as_deref()).inert()); }
     // Whoever won it, or won it last, at its right; the words come over what's left of them.
     let Some(who) = r.portrait.as_deref() else { return b };
     let at = || el().pin(None, Some(0.0), Some(0.0), Some(0.0)).w(150.0);
-    let b = b.child(art(s, Some(who), "w500", at()).inert()).child(at().linear_gradient(std::f32::consts::FRAC_PI_2, [(0.0, c(ground)), (1.0, c(ground).alpha(0.0))]).inert()).child(el().pin(Some(0.0), None, Some(0.0), Some(0.0)).h(70.0).gradient(black(0.0), black(0.6)).inert());
+    let b = b.child(behind(radius).child(art(s, Some(who), "w500", at())).child(at().linear_gradient(std::f32::consts::FRAC_PI_2, [(0.0, c(ground)), (1.0, c(ground).alpha(0.12))]))
+        .child(el().pin(Some(0.0), None, Some(0.0), Some(0.0)).h(70.0).gradient(black(0.0), black(0.6))).child(el().pin(Some(0.0), Some(0.0), Some(0.0), None).h(44.0).gradient(black(0.5), black(0.0))).inert());
     match &r.credit { Some(t) => b.help(t.clone()), None => b }
+}
+
+/// What goes behind a card's words, cut to its corners.
+fn behind(radius: f32) -> El { el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).clip_rounded(radius) }
+
+/// "Antonelli" of "Andrea Kimi Antonelli", "Di Giannantonio" of "Fabio Di Giannantonio".
+fn family(name: &str) -> String {
+    let words: Vec<&str> = name.split_whitespace().collect();
+    let mut from = words.len().saturating_sub(1);
+    while from > 1 && words[from - 1].chars().count() <= 3 { from -= 1; }
+    words[from..].join(" ")
 }
 
 /// The rest of a card, at its foot: who fights or the circuit's shape, its name, and who won or where it is.
@@ -203,12 +223,11 @@ fn card_foot(s: &State, r: &Round, size: f32, art_h: f32, won: Option<String>, w
     let sub = match won {
         Some(t) => {
             // By family name, with the two who came after.
-            let family = |n: &str| n.split_once(' ').map_or(n, |n| n.1).to_string();
             let rest: Vec<String> = r.podium.iter().skip(1).filter(|_| wide).map(|n| family(n)).collect();
             let first = if rest.is_empty() && wide { t } else { family(&t) };
             Some(row().gap(5.0).items_center().child(icon(&icons::CUP, 13.0).color(c(GOLD))).child(if rest.is_empty() { label(first, 12.5, 600.0, c(INK)).truncate().shrink() } else { label(first, 12.5, 600.0, c(INK)) }).children((!rest.is_empty()).then(|| label(rest.join(", "), 12.0, 400.0, white(0.72)).truncate().shrink())))
         }
-        None => r.note.clone().or_else(|| r.last_winner.as_ref().filter(|_| !hidden(s)).map(|n| format!("Last won by {}", n.split_once(' ').map_or(n.as_str(), |n| n.1)))).or_else(|| r.venue.clone()).map(|t| row().child(label(t, 12.0, 400.0, white(0.72)).truncate().shrink())),
+        None => r.note.clone().or_else(|| r.last_winner.as_ref().filter(|_| !hidden(s)).map(|n| format!("Last won by {}", family(n)))).or_else(|| r.venue.clone()).map(|t| row().child(label(t, 12.0, 400.0, white(0.72)).truncate().shrink())),
     };
     let words = col().grow(1.0).shrink().gap(3.0).child(label(r.title.clone(), size, 700.0, c(INK)).truncate()).children(sub);
     // The picture is over the names, which need the width.
@@ -248,9 +267,11 @@ fn championship(s: &State, p: Page, x: &Season, name: &str) -> El {
     let table_w = if beside { (p.width * 0.46).floor().min(600.0) } else { p.width };
     let w = w_of(p, beside);
     let mut told = col().w(w).gap(16.0);
-    let chart = run.map(|r| run_chart(s, r, w, if p.phone() { 230.0 } else if hero.is_some() { 280.0 } else { 340.0 }));
+    // With a champion to show, how they got there goes across the page under it all.
+    let under = beside && hero.is_some();
+    let chart = |s: &State| run.map(|r| if under || p.phone() { run_chart(s, r, p.width, if p.phone() { 230.0 } else { 300.0 }) } else { run_chart(s, r, w, 340.0) });
     if beside { told = told.children(hero.take()); }
-    told = told.children(chart);
+    if !under { told = told.children(chart(s)); }
     if !x.facts.is_empty() {
         let across = ((w + 12.0) / 210.0).floor().clamp(2.0, 4.0) as usize;
         let each = ((w - 12.0 * (across - 1) as f32) / across as f32).floor();
@@ -261,7 +282,10 @@ fn championship(s: &State, p: Page, x: &Season, name: &str) -> El {
     }
     let table = points(s, x, on, table_w, if p.phone() { 6 } else if p.tv() { 8 } else { TOP });
     let title = label(name, 17.0, 700.0, c(INK));
-    if beside { return col().w(p.width).gap(12.0).child(title).child(row().w(p.width).gap(36.0).items_start().child(told).child(table)); }
+    if beside {
+        let top = col().w(p.width).gap(12.0).child(title).child(row().w(p.width).gap(36.0).items_start().child(told).child(table));
+        return if under { top.children(chart(s).map(|b| col().pt(14.0).gap(12.0).child(label("Points after each race", 17.0, 700.0, c(INK))).child(b))) } else { top };
+    }
     col().w(p.width).gap(if p.phone() { 14.0 } else { 12.0 }).children(hero).child(title).child(table).child(told)
 }
 
@@ -314,7 +338,10 @@ fn run_chart(s: &State, r: &Run, w: f32, h: f32) -> El {
         col().absolute(x, top).w(W).px(12.0).py(10.0).gap(5.0).radius(10.0).fill(c(0x242424)).border(1.0, white(0.16)).inert().child(label(format!("After round {} · {}", n + 1, r.rounds[n]), 12.0, 600.0, c(DIM)).truncate())
             .children(then.into_iter().map(|(l, hue)| row().w_full().gap(8.0).items_center().child(dot(*hue, 8.0)).child(label(l.name.clone(), 13.0, 500.0, c(INK)).truncate().grow(1.0).shrink()).child(label(format!("{}", l.points[n]), 13.0, 700.0, c(INK)))))
     }));
-    if on_tv() { return b; }
+    if on_tv() {
+        remote_row(s, "season-run".into(), vec!["season-run".into()], None, None);
+        return b.radius(10.0).stop();
+    }
     b.on_pointer_move_local(move |s: &mut State, e, _| {
         let n = ((e.x - left) / pw * (last + 1) as f32 - 1.0).round().clamp(0.0, last as f32) as usize;
         if s.live.run_at != Some(n) { s.live.run_at = Some(n); }
@@ -335,15 +362,19 @@ fn points(s: &State, x: &Season, on: usize, w: f32, top: usize) -> El {
     let faces = t.about.iter().take(TOP).any(|a| a.photo.is_some());
     let hue = |name: &str| x.runs.get(on).and_then(|r| r.lines.iter().zip(HUES).find(|l| l.0.name == name)).map(|l| l.1);
     let lined = x.runs.get(on).is_some_and(|r| r.rounds.len() > 1 && !r.lines.is_empty());
+    // A phone has room for a name and two or three numbers.
+    let narrow = w < 420.0;
+    let shown: Vec<usize> = (0..t.columns.len()).filter(|n| !narrow || t.columns[*n] != "Poles" && (t.columns[*n] != "Podiums" || !faces)).collect();
+    let lined = lined && !(narrow && faces);
     let head = row().w(w).h(34.0).items_center().child(row().gap(4.0).children(if x.tables.len() > 1 { names.collect() } else { Vec::new() })).child(el().grow(1.0))
-        .children(t.columns.iter().map(|k| row().w(col_w(k)).justify_end().child(label(if k == "PTS" { "Points".into() } else { k.clone() }, 12.0, 500.0, c(DIM)))));
+        .children(shown.iter().map(|n| &t.columns[*n]).map(|k| row().w(col_w(k)).justify_end().child(label(if k == "PTS" { "Points".into() } else { k.clone() }, 12.0, 500.0, c(DIM)))));
     let rows = t.teams.iter().take(most).enumerate().map(|(n, (who, values))| {
         let about = t.about.get(n);
         let words = col().grow(1.0).shrink().gap(1.0).child(label(who.name.clone(), 14.0, 600.0, c(INK)).truncate()).children(about.and_then(|a| a.note.clone()).map(|t| label(t, 12.0, 400.0, c(DIM)).truncate()));
         row().w(w).h(42.0).gap(10.0).items_center().child(el().pin(Some(0.0), Some(0.0), Some(0.0), None).h(1.0).fill(white(0.1)))
             .child(label((n + 1).to_string(), 13.0, 400.0, c(DIM)).w(20.0)).children(lined.then(|| hue(&who.name).map_or_else(|| el().size(8.0, 8.0), |h| dot(h, 8.0))))
             .children(faces.then(|| match about.and_then(|a| a.photo.as_deref()) { Some(f) => face(s, f, 32.0), None => el().size(44.0, 32.0) })).child(words)
-            .child(row().children(values.iter().zip(&t.columns).map(|(v, k)| row().w(col_w(k)).justify_end().child(label(v.clone(), 14.0, if k == "PTS" { 700.0 } else { 500.0 }, if k == "PTS" { c(INK) } else { white(0.8) })))))
+            .child(row().children(shown.iter().filter_map(|n| values.get(*n).zip(t.columns.get(*n))).map(|(v, k)| row().w(col_w(k)).justify_end().child(label(v.clone(), 14.0, if k == "PTS" { 700.0 } else { 500.0 }, if k == "PTS" { c(INK) } else { white(0.8) })))))
     });
     let mut b = col().w(w).child(head).children(rows);
     if t.teams.len() > top {
@@ -374,9 +405,8 @@ fn boards(s: &State, p: Page, all: &[Board]) -> El {
             let key = |i: usize| format!("award-{n}-{i}");
             remote_row(s, format!("awards-{n}"), (0..b.rows.len()).map(key).collect(), None, None);
             out = out.child(col().gap(10.0).child(title).child(shelf(p, format!("awards-{n}"), b.rows.iter().enumerate().map(|(i, h)| {
-                let b = col().key(key(i)).w(152.0).h(188.0).px(13.0).pt(12.0).gap(3.0).radius(14.0).clip_rounded(14.0).fill(c(0x1C1C1C))
-                    .child(label(h.what.clone().unwrap_or_default(), 12.0, 500.0, c(DIM)).wrap().max_lines(2)).child(label(h.name.clone(), 15.0, 700.0, c(INK)).wrap().max_lines(2)).children(h.note.clone().map(|t| label(t, 12.0, 400.0, c(DIM)).truncate()))
-                    .child(el().absolute(12.0, 94.0).child(picture(h, 94.0)));
+                let b = col().key(key(i)).w(152.0).h(188.0).px(13.0).pt(12.0).gap(3.0).radius(14.0).fill(c(0x1C1C1C)).child(behind(14.0).child(el().absolute(12.0, 94.0).child(picture(h, 94.0))).inert())
+                    .child(label(h.what.clone().unwrap_or_default(), 12.0, 500.0, c(DIM)).wrap().max_lines(2)).child(label(h.name.clone(), 15.0, 700.0, c(INK)).wrap().max_lines(2)).children(h.note.clone().map(|t| label(t, 12.0, 400.0, c(DIM)).truncate()));
                 if on_tv() { b.stop() } else { b }
             }).collect())));
             continue;
@@ -415,24 +445,24 @@ fn champion(s: &State, w: f32, x: &Season) -> El {
     remote_row(s, "season-champion".into(), vec!["season-champion".into()], None, None);
     let ground = c(0x1B1A18);
     let h = 164.0;
-    let mut b = row().key("season-champion").w(w).h(h).px(20.0).radius(16.0).clip_rounded(16.0).items_center().fill(ground).label(format!("{}, champion of {}", who.name, x.label));
+    let mut b = row().key("season-champion").w(w).h(h).px(20.0).radius(16.0).items_center().fill(ground).label(format!("{}, champion of {}", who.name, x.label));
     // Gold behind them, going out towards the words.
-    let side = (w * 0.5).min(300.0);
+    let side = (w * 0.5).min(420.0);
     let glow = el().pin(None, Some(0.0), Some(0.0), Some(0.0)).w(side).linear_gradient(std::f32::consts::FRAC_PI_2, [(0.0, c(GOLD).alpha(0.0)), (1.0, c(GOLD).alpha(0.24))]).inert();
     let mut words_w = w - 40.0;
     if let Some(photo) = who.photo.as_deref() {
         if who.cut {
             let face_h = h - 12.0;
             let face_w = (face_h * 1.36).round();
-            b = b.child(glow).child(el().absolute(w - face_w + 6.0, h - face_h).child(face(s, photo, face_h)).inert());
+            b = b.child(behind(16.0).child(glow).child(el().absolute(w - face_w + 6.0, h - face_h).child(face(s, photo, face_h))).inert());
             words_w = w - face_w * 0.86 - 24.0;
         } else {
             let at = || el().pin(None, Some(0.0), Some(0.0), Some(0.0)).w(150.0);
-            b = b.child(art(s, Some(photo), "w500", at()).inert()).child(at().linear_gradient(std::f32::consts::FRAC_PI_2, [(0.0, ground), (0.7, ground.alpha(0.0))]).inert());
+            b = b.child(behind(16.0).child(art(s, Some(photo), "w500", at())).child(at().linear_gradient(std::f32::consts::FRAC_PI_2, [(0.0, ground), (0.7, ground.alpha(0.0))])).inert());
             words_w = w - 166.0;
         }
     } else if who.logo.is_some() {
-        b = b.child(glow).child(el().absolute(w - 138.0, (h - 112.0) / 2.0).child(image(s, who.logo.as_deref(), 112.0, 112.0)).inert());
+        b = b.child(behind(16.0).child(glow).child(el().absolute(w - 144.0, (h - 112.0) / 2.0).child(image(s, who.logo.as_deref(), 112.0, 112.0))).inert());
         words_w = w - 160.0;
     }
     if let Some(t) = &who.credit { b = b.help(t.clone()); }
@@ -449,7 +479,7 @@ fn next_round(s: &State, p: Page, info: &SportInfo, r: &Round) -> El {
     let g = &s.live;
     let (first, last) = (day_of(r.start), day_of(r.end));
     let when = match first - g.today() { n if n <= 0 => "On now".to_string(), 1 => "Tomorrow".into(), n => format!("In {n} days") };
-    let b = photo_card(s, r, col().key("season-next").w(p.width).h(196.0).px(16.0).py(14.0).radius(16.0)).cursor(Cursor::Pointer)
+    let b = photo_card(s, r, 16.0, col().key("season-next").w(p.width).h(196.0).px(16.0).py(14.0).radius(16.0)).cursor(Cursor::Pointer)
         .child(row().w_full().gap(8.0).items_center().child(tag(&when, 0xEFECE6, Color::BLACK)).child(label(range(first, last), 13.0, 600.0, white(0.9))))
         .child(card_foot(s, r, 24.0, 76.0, None, true));
     goes(s, b, &info.key, last)
@@ -554,14 +584,14 @@ fn places(t: &Table) -> Option<El> {
 fn tables(s: &State, p: Page, all: &[Table]) -> El {
     let across = if p.width >= 760.0 && all.len() > 1 { 2 } else { 1 };
     let w = ((p.width - 36.0 * (across - 1) as f32) / across as f32).floor();
-    let col_w = if w < 400.0 { 38.0 } else { 52.0 };
+    let col_w = if w < 400.0 { 38.0 } else if w < 620.0 { 50.0 } else { 60.0 };
     // The ones to go first where a name would have no room.
     let kept = |t: &Table| {
         // Football goes by its points, and the rest by what's won and lost.
         let football = t.columns.iter().any(|k| k == "P") && t.columns.iter().any(|k| k == "D");
         let spare: &[&str] = if football { &["FOR", "AGST", "L", "D", "W"] } else { &["FOR", "AGST", "L10", "AWAY", "HOME", "STRK", "P", "PCT"] };
         let mut left: Vec<usize> = (0..t.columns.len()).collect();
-        for k in spare { if w - 78.0 - left.len() as f32 * col_w < if w < 400.0 { 112.0 } else { 160.0 } { left.retain(|n| t.columns[*n] != *k); } }
+        for k in spare { if w - 86.0 - left.len() as f32 * col_w < if w < 400.0 { 100.0 } else { 150.0 } { left.retain(|n| t.columns[*n] != *k); } }
         left
     };
     col().w(p.width).gap(24.0).children(all.chunks(across).enumerate().map(|(l, pair)| {
@@ -573,7 +603,7 @@ fn tables(s: &State, p: Page, all: &[Table]) -> El {
             let shown = kept(t);
             // "2026-27 English Premier League" says again what the page is called.
             let name = if t.name.starts_with(|c: char| c.is_ascii_digit()) || all.len() == 1 && t.name.len() > 16 { "Table" } else { &t.name };
-            let columns = |b: El, values: &[String], size: f32, ink: Color| b.children(shown.iter().filter_map(|n| values.get(*n)).map(|v| row().w(col_w).justify_end().child(label(v.clone(), size, 500.0, ink))));
+            let columns = |b: El, values: &[String], size: f32, ink: Color| b.child(row().children(shown.iter().filter_map(|n| values.get(*n)).map(|v| row().w(col_w).justify_end().child(label(v.clone(), size, 500.0, ink)))));
             col().w(w).child(columns(row().w(w).h(30.0).px(8.0).gap(10.0).items_center().child(label(name, 15.0, 700.0, c(INK)).truncate().grow(1.0).shrink()), &t.columns, 12.0, c(DIM)))
                 .children(t.teams.iter().enumerate().map(|(n, (who, values))| {
                     let mine = s.live.sport.teams.contains(&who.id);
@@ -614,10 +644,10 @@ fn year_page(s: &State, p: Page, page: El) -> El {
             let b = col().key(format!("soon-{}", e.sport)).w(each).h(124.0).px(14.0).py(12.0).radius(14.0);
             let when = |ink: Color| row().gap(8.0).items_center().child(image(s, logo, 26.0, 16.0)).child(label(range(e.from, e.to), 12.5, 500.0, ink).truncate());
             if let Some(r) = e.round.filter(|r| r.pictured()) {
-                return goes(s, photo_card(s, r, b).border(1.5, white(0.0)).hover_border(white(0.45)).child(when(white(0.85))).child(card_foot(s, r, 15.0, 46.0, None, true)), e.sport, e.to);
+                return goes(s, photo_card(s, r, 14.0, b).border(1.5, white(0.0)).hover_border(white(0.45)).child(when(white(0.85))).child(card_foot(s, r, 15.0, 46.0, None, true)), e.sport, e.to);
             }
             // With no picture, its sport's mark, large.
-            let b = b.clip_rounded(14.0).justify_between().fill(c(0x1C1C1C)).hover_fill(c(0x282828)).press_fill(c(0x303030)).child(el().absolute(each - 84.0, 20.0).opacity(0.5).child(image(s, logo, 70.0, 62.0)).inert())
+            let b = b.justify_between().fill(c(0x1C1C1C)).hover_fill(c(0x282828)).press_fill(c(0x303030)).child(el().absolute(each - 84.0, 20.0).opacity(0.5).child(image(s, logo, 70.0, 62.0)).inert())
                 .child(label(range(e.from, e.to), 12.5, 500.0, c(DIM)).truncate()).child(label(e.title.clone(), 14.5, 650.0, c(INK)).wrap().max_lines(2));
             goes(s, b, e.sport, e.to)
         }).collect::<Vec<_>>();
@@ -741,7 +771,7 @@ fn peek(s: &State, r: &Round, info: &SportInfo, width: f32, x: f32, y: f32, lane
     // Over its line, or under one with no room above it.
     let top = if y > h + 4.0 { y - h - 4.0 } else { y + lane_h + 4.0 };
     let won = r.winner.clone().filter(|_| !hidden(s));
-    photo_card(s, r, col().absolute((x - W / 2.0).clamp(0.0, (width - W).max(0.0)), top).w(W).h(h).px(14.0).py(12.0).radius(12.0)).border(1.0, white(0.22)).inert()
+    photo_card(s, r, 12.0, col().absolute((x - W / 2.0).clamp(0.0, (width - W).max(0.0)), top).w(W).h(h).px(14.0).py(12.0).radius(12.0)).border(1.0, white(0.22)).inert()
         .child(row().gap(8.0).items_center().child(image(s, info.logo.as_deref(), 26.0, 16.0)).child(label(range(day_of(r.start), day_of(r.end)), 12.5, 500.0, white(0.85)))).child(card_foot(s, r, 17.0, 72.0, won, true))
 }
 

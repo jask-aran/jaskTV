@@ -303,7 +303,7 @@ fn dress(rounds: &mut [Round], circuits: Option<&[u8]>) {
 /// MotoGP's meetings by their days: the sessions' times come only weeks ahead.
 fn grands_prix(v: &Value, now: i64) -> Vec<Round> {
     let of = |gp: &Value| {
-        let title = text(&gp["additional_name"]).map(title_word).or_else(|| owned(&gp["name"]))?;
+        let title = text(&gp["additional_name"]).map(|n| if n.len() <= 3 { n.to_string() } else { title_word(n) }).or_else(|| owned(&gp["name"]))?;
         // Noon: a day with no hour is that day everywhere from America to Japan.
         let day = |k: &str| utc(&format!("{}T12:00Z", text(&gp[k])?.get(..10)?));
         let (start, end) = (day("date_start")?, day("date_end")?);
