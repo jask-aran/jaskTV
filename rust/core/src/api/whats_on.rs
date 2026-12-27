@@ -533,7 +533,7 @@ impl WhatsOn {
         let file = self.dir.with_file_name("race-photos.json");
         let known: HashMap<String, Photo> = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         let now = now_ms();
-        let due: Vec<Vec<String>> = rounds.iter().map(|r| r.photos.clone()).filter(|p| p.first().is_some_and(|k| known.get(k).is_none_or(|p| p.url.is_none() && now - p.at > 30 * DAY))).collect();
+        let due: Vec<Vec<String>> = rounds.iter().map(|r| r.photos.clone()).filter(|p| p.last().is_some_and(|k| known.get(k).is_none_or(|p| p.url.is_none() && now - p.at > 30 * DAY))).collect();
         const PICTURES: &str = "race-photos";
         let looking = !due.is_empty() || self.going.lock().unwrap().contains(PICTURES);
         if !due.is_empty() && self.going.lock().unwrap().insert(PICTURES.into()) {
@@ -544,12 +544,44 @@ impl WhatsOn {
             });
         }
         for r in rounds {
-            let photo = r.photo.take().or_else(|| known.get(r.photos.first()?)?.url.clone());
+            let photo = r.photo.take().or_else(|| known.get(r.photos.last()?)?.url.clone());
             r.photo = photo.map(|u| crate::images::web(&u));
             r.map = r.map.take().map(|u| crate::images::web(&u));
             r.faces = r.faces.iter().map(|u| crate::images::web(u)).collect();
         }
         looking
+    }
+
+    /// Downloads the rest of what a season is told with (more.rs), behind the answer: each turn may ask for more. Whether
+    /// any of it is on its way.
+    fn deepen(&self, sport: &'static jasktv_engine::live::events::Sport, year: i64, found: &season::Season) -> bool {
+        let mark = format!("more-{}-{year}", sport.key);
+        let (dir, now, refused) = (self.dir.clone(), now_ms(), self.refused.clone());
+        let due = move |found: &season::Season| -> Vec<Feed> {
+            let copy = |name: &str| std::fs::read(dir.join(format!("{name}.json"))).ok();
+            let old = |f: &Feed| modified(&kept(&dir, f)).and_then(|t| t.elapsed().ok()).is_none_or(|a| a >= Duration::from_secs(f.fresh_minutes as u64 * 60));
+            let refused = refused.lock().unwrap().clone();
+            jasktv_engine::live::more::feeds(sport, year, found, &copy, now).into_iter().filter(|f| old(f) && !resting(&refused, &f.name)).collect()
+        };
+        let first = due(found);
+        if first.is_empty() || !self.going.lock().unwrap().insert(mark.clone()) {
+            return self.going.lock().unwrap().contains(&mark);
+        }
+        let (dir, refused, going, found) = (self.dir.clone(), self.refused.clone(), self.going.clone(), found.clone());
+        std::thread::spawn(move || {
+            let mut next = first;
+            // Far more turns than any sport needs.
+            for _ in 0..8 {
+                if next.is_empty() {
+                    break;
+                }
+                let failed = download_all(&dir, &next.iter().collect::<Vec<_>>());
+                refused.lock().unwrap().extend(failed.into_iter().map(|name| (name, Instant::now())));
+                next = due(&found);
+            }
+            going.lock().unwrap().remove(&mark);
+        });
+        true
     }
 
     /// A sport's season on now or next, or one `back` before it: asked for by the page that shows it.
@@ -576,12 +608,14 @@ impl WhatsOn {
             season::league_year(&self.copy(&today)?)? - back
         };
         // Few leagues have every part: one that isn't there is no reason to ask again.
-        let (parts, rest): (Vec<Feed>, Vec<Feed>) = season::feeds(sport, year).into_iter().partition(|f| f.name.starts_with("part-"));
-        self.bring(&parts);
-        missing |= self.bring(&rest);
+        missing |= self.bring(&season::feeds(sport, year));
+        self.bring(&season::part_feeds(sport, year, &copy));
         missing |= self.bring(&season::playoff_feeds(sport, &season::parts(sport, year, &copy), now));
         let mut found = season::season(sport, year, &copy, now);
+        missing |= self.deepen(sport, year, &found);
         missing |= self.dress(&mut found.rounds);
+        let photos = found.boards.iter_mut().flat_map(|b| &mut b.rows).map(|h| &mut h.photo).chain(found.tables.iter_mut().flat_map(|t| &mut t.about).map(|a| &mut a.photo));
+        photos.for_each(|p| *p = p.take().map(|u| crate::images::web(&u)));
         let mut v = json!(found);
         v["partial"] = json!(missing);
         Some(v)
@@ -777,7 +811,7 @@ fn find_race_photos(file: &std::path::Path, due: &[Vec<String>]) {
             scope.spawn(|| {
                 while let Some(tries) = due.get(next.fetch_add(1, Ordering::Relaxed)) {
                     match first_there(tries) {
-                        Ok(url) => found.lock().unwrap().push((tries[0].clone(), Photo { url, at: now_ms() })),
+                        Ok(url) => found.lock().unwrap().push((tries[tries.len() - 1].clone(), Photo { url, at: now_ms() })),
                         Err(e) => eprintln!("live: a race's picture: {e}"),
                     }
                 }
