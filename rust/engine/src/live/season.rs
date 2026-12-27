@@ -101,11 +101,15 @@ fn year_rounds(sport: &Sport, year: i64, copy: &dyn Fn(&str) -> Option<Vec<u8>>,
     out
 }
 
+/// Formula 1's places of two words, whether or not the last season went there.
+const TWO_WORDS: [&str; 6] = ["Saudi Arabian", "São Paulo", "Las Vegas", "Mexico City", "United States", "Abu Dhabi"];
+
 /// "Gulf Air Bahrain" is Bahrain: ESPN has a race's sponsor before its place. `known`: the places as the last season had
-/// them, for those of two words; any other is its last.
+/// them, for those of more words; any other is its last.
 fn unsponsored(title: &str, known: &[String]) -> String {
-    let place = known.iter().filter(|k| title == k.as_str() || title.ends_with(&format!(" {k}"))).max_by_key(|k| k.len());
-    place.map(String::as_str).or_else(|| title.rsplit(' ').next()).unwrap_or(title).to_string()
+    let names = known.iter().map(String::as_str).chain(TWO_WORDS);
+    let place = names.filter(|k| title == *k || title.ends_with(&format!(" {k}"))).max_by_key(|k| k.len());
+    place.or_else(|| title.rsplit(' ').next()).unwrap_or(title).to_string()
 }
 
 /// The rest of what a season is made from, but for a league's playoffs ([`playoff_feeds`]), whose days are among it.
@@ -465,13 +469,13 @@ mod tests {
         let jolpica = |races: Value| serde_json::to_vec(&json!({"MRData": {"RaceTable": {"Races": races}}})).unwrap();
         let last = jolpica(json!([{"season": "2026", "round": "1", "raceName": "Las Vegas Grand Prix", "date": "2026-11-21", "time": "04:00:00Z"}]));
         let race = |n: u32, name: &str, day: &str| json!({"id": n.to_string(), "name": name, "competitions": [{"id": "1", "type": {"abbreviation": "FP1"}, "date": format!("{day}T10:00Z"), "status": {"type": {"state": "pre"}}}, {"id": "2", "type": {"abbreviation": "Race"}, "date": format!("{day}T15:00Z"), "status": {"type": {"state": "pre"}}}]});
-        let espn = serde_json::to_vec(&json!({"leagues": [{"name": "Formula 1"}], "events": [race(1, "Gulf Air Bahrain Grand Prix", "2027-03-14"), race(2, "Heineken Las Vegas Grand Prix", "2027-11-20")]})).unwrap();
+        let espn = serde_json::to_vec(&json!({"leagues": [{"name": "Formula 1"}], "events": [race(1, "Gulf Air Bahrain Grand Prix", "2027-03-14"), race(2, "Heineken Las Vegas Grand Prix", "2027-11-20"), race(3, "STC Saudi Arabian Grand Prix", "2027-03-21")]})).unwrap();
         let gp = serde_json::to_vec(&json!([{"kind": "TEST", "additional_name": "QATAR"}, {"kind": "GP", "additional_name": "SPAIN", "name": "GRAND PRIX OF SPAIN", "broadcasts": [], "date_start": "2027-05-07T08:00:00+02:00", "date_end": "2027-05-09T18:00:00+02:00"}])).unwrap();
         let copy = |name: &str| match name { "f1-2026" => Some(last.clone()), "f1-2027" => Some(jolpica(json!([]))), "f1-y2027" => Some(espn.clone()), "motogp-2027" => Some(gp.clone()), _ => None };
         let now = at("2026-12-27");
         assert_eq!(round_year(f1, 2026, &copy, now), 2027);
         let titles = |s: Season| s.rounds.iter().map(|r| r.title.clone()).collect::<Vec<_>>();
-        assert_eq!((titles(season(f1, 2027, &copy, now)), titles(season(f1, 2026, &copy, now))), (vec!["Bahrain".into(), "Las Vegas".into()], vec!["Las Vegas".into()]));
+        assert_eq!((titles(season(f1, 2027, &copy, now)), titles(season(f1, 2026, &copy, now))), (vec!["Bahrain".into(), "Saudi Arabian".into(), "Las Vegas".into()], vec!["Las Vegas".into()]));
         let spain = season(motogp, 2027, &copy, now).rounds;
         assert_eq!((spain.len(), spain[0].title.as_str(), spain[0].over, spain[0].end), (1, "Spain", false, at("2027-05-09") + DAY / 2));
     }

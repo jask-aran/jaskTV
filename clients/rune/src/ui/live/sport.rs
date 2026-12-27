@@ -779,7 +779,15 @@ fn standings(s: &State, e: Ev, w: f32) -> El {
 /// Whether a side has lost: only where scores are plain numbers, higher being better.
 fn lost(e: Ev, side: usize) -> bool {
     let n = |i: usize| e.sides.get(i)?.score.as_ref()?.parse::<i64>().ok();
-    e.done && matches!((n(side), n(1 - side)), (Some(us), Some(them)) if us < them)
+    // Cricket's result names its winner.
+    let won = |i: usize| e.sides.get(i).zip(e.detail.as_ref()).is_some_and(|(s, d)| [&s.short, &s.name].iter().any(|n| !n.is_empty() && d.starts_with(&format!("{n} won"))));
+    e.done && if e.sport == "cricket" { won(1 - side) } else { matches!((n(side), n(1 - side)), (Some(us), Some(them)) if us < them) }
+}
+
+/// How a game went, in a week's cell. Two innings' totals don't fit one, so cricket's is who won: "Sixers won by 1 wkt".
+fn went(e: Ev) -> Option<String> {
+    if e.sport != "cricket" { return e.score(); }
+    e.detail.as_ref().map(|d| d.split(" by ").next().unwrap_or(d).to_string())
 }
 
 fn nowhere(e: Ev) -> &'static str {
@@ -810,7 +818,7 @@ fn game_cell(s: &State, e: Ev, w: f32, open: bool) -> El {
     let (a, b) = clock_parts(e.start);
     // In a week gone back to, how each went is what there is to see.
     let (back, again) = (e.done && s.live.week != 0, e.again());
-    let words = if e.done { e.score().unwrap_or_else(|| "Ended".into()) } else if e.live { e.score().unwrap_or_else(|| "Live".into()) } else { format!("{a}{b}") };
+    let words = if e.done { went(e).unwrap_or_else(|| "Ended".into()) } else if e.live { e.score().unwrap_or_else(|| "Live".into()) } else { format!("{a}{b}") };
     let ink = if e.live { c(RED_TEXT) } else if have || back { c(INK) } else { c(DIM) };
     let size = 26.0f32.min((w - 14.0) / 2.0);
     let mut badges = row().gap(7.0).justify_center();

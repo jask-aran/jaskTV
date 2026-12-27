@@ -152,7 +152,7 @@ fn rounds_view(s: &State, p: Page, info: &SportInfo, x: &Season) -> El {
             let is_next = next == Some(at);
             let on = is_next && first <= g.today();
             let sub = r.winner.clone().filter(|_| !hidden(s)).or_else(|| r.note.clone()).or_else(|| is_next.then(|| if on { "On now".into() } else { "Next".into() }));
-            let mut b = col().key(key(n)).w(each).min_h(74.0).px(13.0).py(11.0).gap(4.0).radius(12.0).fill(c(if r.over { 0x141414 } else { 0x1C1C1C }))
+            let mut b = col().key(key(n)).w(each).min_h(58.0).px(13.0).py(11.0).gap(4.0).radius(12.0).fill(c(if r.over { 0x141414 } else { 0x1C1C1C }))
                 .child(row().w_full().child(label(range(first, last), 12.0, 400.0, c(DIM)).grow(1.0)).children(info.meeting.then(|| label((at + 1).to_string(), 12.0, 400.0, c(DIM)))))
                 .child(label(r.title.clone(), 14.5, 650.0, c(INK)).truncate()).children(sub.map(|t| label(t, 12.5, 500.0, c(if r.over { 0xD9D5D0 } else { INK })).truncate()));
             if can_go(s, first) { b = b.hover_fill(c(0x282828)).press_fill(c(0x303030)); }
@@ -231,7 +231,7 @@ fn bracket(s: &State, p: Page, sport: &str, x: &Season) -> El {
     let (rounds, most) = (x.bracket.len(), x.bracket[0].len());
     let fit = |n: usize| ((p.width - GAP * (n - 1) as f32) / n as f32).floor().min(280.0);
     // With room for it, half the draw comes in from each side to the final in the middle; else it all runs to the right.
-    let both = rounds > 1 && fit(2 * rounds - 1) >= 150.0;
+    let both = rounds > 1 && fit(2 * rounds - 1) >= 130.0;
     // Each column: its round, and which of the round's places it has.
     let columns: Vec<(usize, std::ops::Range<usize>)> = if both {
         let half = |r: usize| x.bracket[r].len() / 2;
