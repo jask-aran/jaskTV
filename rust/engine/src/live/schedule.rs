@@ -595,7 +595,7 @@ fn motogp(v: &Value) -> Vec<SportEvent> {
 }
 
 /// ESPN's racing: each competition of the meeting is a session.
-fn racing(sport: &Sport, v: &Value) -> Vec<SportEvent> {
+pub(super) fn racing(sport: &Sport, v: &Value) -> Vec<SportEvent> {
     let league = &v["leagues"][0];
     let league_name = text(&league["name"]).unwrap_or(sport.label);
     let mut out = Vec::new();

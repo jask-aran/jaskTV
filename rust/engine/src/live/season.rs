@@ -2,7 +2,8 @@
 //! playoffs, and the champions once it's over. Nothing here is one league's own way: every one ESPN has is read alike.
 
 use super::events::{date, days, utc, Shape, Side, Sport, DAY};
-use super::schedule::{id, list, month_feeds, owned, parse, side, tables, text, Feed, Table};
+use super::names::title_word;
+use super::schedule::{id, list, month_feeds, owned, parse, racing, side, tables, text, Feed, Table};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -73,15 +74,38 @@ fn feed(name: String, url: String) -> Feed {
     Feed { name, url, fresh_minutes: 360 }
 }
 
-/// A year's rounds.
-pub fn calendar_feed(sport: &Sport, year: i64) -> Option<Feed> {
+/// A year's rounds. Formula 1's are ESPN's too where its own source has none of the times yet, which is until weeks
+/// before the year starts.
+pub fn calendar_feeds(sport: &Sport, year: i64) -> Vec<Feed> {
     let key = sport.key;
-    Some(match (key, sport.espn) {
-        ("f1", _) => feed(format!("f1-{year}"), format!("https://api.jolpi.ca/ergast/f1/{year}/races/?limit=100")),
-        ("motogp", _) => feed(format!("motogp-{year}"), format!("https://api.pulselive.motogp.com/motogp/v1/events?seasonYear={year}")),
-        (_, Some(path)) => feed(format!("{key}-y{year}"), format!("https://site.api.espn.com/apis/site/v2/sports/{path}/scoreboard?limit=200&dates={year}")),
-        _ => return None,
-    })
+    let espn = |path: &str| feed(format!("{key}-y{year}"), format!("https://site.api.espn.com/apis/site/v2/sports/{path}/scoreboard?limit=200&dates={year}"));
+    match (key, sport.espn) {
+        ("f1", _) => vec![feed(format!("f1-{year}"), format!("https://api.jolpi.ca/ergast/f1/{year}/races/?limit=100")), espn("racing/f1")],
+        ("motogp", _) => vec![feed(format!("motogp-{year}"), format!("https://api.pulselive.motogp.com/motogp/v1/events?seasonYear={year}"))],
+        (_, Some(path)) => vec![espn(path)],
+        _ => Vec::new(),
+    }
+}
+
+/// A year's rounds from the first of its calendars that has any.
+fn year_rounds(sport: &Sport, year: i64, copy: &dyn Fn(&str) -> Option<Vec<u8>>, now: i64) -> Vec<Round> {
+    let won = copy(&format!("f1-won-{year}")).filter(|_| sport.key == "f1");
+    let read = |f: &Feed| rounds(sport, &copy(&f.name)?, won.as_deref(), now).filter(|r| !r.is_empty());
+    let Some((from, mut out)) = calendar_feeds(sport, year).iter().enumerate().find_map(|(n, f)| Some((n, read(f)?))) else { return Vec::new() };
+    if sport.key == "f1" && from > 0 {
+        let known: Vec<String> = copy(&format!("f1-{}", year - 1)).and_then(|c| rounds(sport, &c, None, now)).unwrap_or_default().into_iter().map(|r| r.title).collect();
+        for r in &mut out {
+            r.title = unsponsored(&r.title, &known);
+        }
+    }
+    out
+}
+
+/// "Gulf Air Bahrain" is Bahrain: ESPN has a race's sponsor before its place. `known`: the places as the last season had
+/// them, for those of two words; any other is its last.
+fn unsponsored(title: &str, known: &[String]) -> String {
+    let place = known.iter().filter(|k| title == k.as_str() || title.ends_with(&format!(" {k}"))).max_by_key(|k| k.len());
+    place.map(String::as_str).or_else(|| title.rsplit(' ').next()).unwrap_or(title).to_string()
 }
 
 /// The rest of what a season is made from, but for a league's playoffs ([`playoff_feeds`]), whose days are among it.
@@ -119,9 +143,8 @@ pub fn playoff_feeds(sport: &Sport, parts: &[Part], now: i64) -> Vec<Feed> {
 
 /// The year of the season on now or next, for a sport of rounds: next year's once this one's are over and it has some.
 pub fn round_year(sport: &Sport, year: i64, copy: &dyn Fn(&str) -> Option<Vec<u8>>, now: i64) -> i64 {
-    let read = |y| calendar_feed(sport, y).and_then(|f| rounds(sport, &copy(&f.name)?, None, now)).unwrap_or_default();
-    let over = read(year).iter().all(|r| r.over);
-    year + i64::from(over && !read(year + 1).is_empty())
+    let over = year_rounds(sport, year, copy, now).iter().all(|r| r.over);
+    year + i64::from(over && !year_rounds(sport, year + 1, copy, now).is_empty())
 }
 
 /// The year of a league's season, as its scoreboard has it.
@@ -145,6 +168,10 @@ pub fn parts(sport: &Sport, year: i64, copy: &dyn Fn(&str) -> Option<Vec<u8>>) -
         })
         .collect();
     out.sort_by_key(|p| p.start);
+    // Beside a regular season, the first is what's played before it (baseball's spring).
+    if out.iter().any(|p| p.name == "Regular season") {
+        out.retain(|p| p.name != "Season");
+    }
     out
 }
 
@@ -155,9 +182,15 @@ fn place(name: &str) -> String {
 }
 
 fn rounds(sport: &Sport, calendar: &[u8], results: Option<&[u8]>, now: i64) -> Option<Vec<Round>> {
+    let v: Value = serde_json::from_slice(calendar).ok()?;
+    if sport.key == "motogp" {
+        return Some(grands_prix(&v, now));
+    }
     let winners = winners(sport, results.unwrap_or(calendar));
+    // ESPN's Formula 1, read as its other racing.
+    let events = if sport.key == "f1" && v["events"].is_array() { racing(sport, &v) } else { parse(sport, calendar, now)? };
     let mut out: Vec<(String, Round)> = Vec::new();
-    for mut e in parse(sport, calendar, now)? {
+    for mut e in events {
         e.settle(now);
         let key = e.meeting.clone().unwrap_or_else(|| e.id.clone());
         if let Some((_, r)) = out.iter_mut().find(|r| r.0 == key) {
@@ -180,6 +213,20 @@ fn rounds(sport: &Sport, calendar: &[u8], results: Option<&[u8]>, now: i64) -> O
     }
     out.sort_by_key(|r| r.start);
     Some(out)
+}
+
+/// MotoGP's meetings by their days: the sessions' times come only weeks ahead.
+fn grands_prix(v: &Value, now: i64) -> Vec<Round> {
+    let of = |gp: &Value| {
+        let title = text(&gp["additional_name"]).map(title_word).or_else(|| owned(&gp["name"]))?;
+        // Noon: a day with no hour is that day everywhere from America to Japan.
+        let day = |k: &str| utc(&format!("{}T12:00Z", text(&gp[k])?.get(..10)?));
+        let (start, end) = (day("date_start")?, day("date_end")?);
+        Some(Round { title, start, end, over: now > end + DAY / 2, ..Default::default() })
+    };
+    let mut out: Vec<Round> = list(v).iter().filter(|g| g["kind"] == "GP").filter_map(of).collect();
+    out.sort_by_key(|r| r.start);
+    out
 }
 
 /// Who won each meeting's race, or a card's main event, by the meeting or the card.
@@ -312,9 +359,7 @@ pub fn season(sport: &Sport, year: i64, copy: &dyn Fn(&str) -> Option<Vec<u8>>, 
     let key = sport.key;
     let table = copy(&format!("table-{key}-{year}")).and_then(|t| tables(sport, &t)).unwrap_or_default();
     if by_rounds(sport) {
-        let won = copy(&format!("f1-won-{year}")).filter(|_| key == "f1");
-        let calendar = calendar_feed(sport, year).and_then(|f| copy(&f.name));
-        let rounds = calendar.and_then(|c| rounds(sport, &c, won.as_deref(), now)).unwrap_or_default();
+        let rounds = year_rounds(sport, year, copy, now);
         let tables: Vec<Table> = if key == "f1" {
             [("Drivers", "drivers"), ("Teams", "teams")].iter().filter_map(|(name, file)| points(name, &copy(&format!("f1-{file}-{year}"))?)).collect()
         } else {
@@ -411,6 +456,35 @@ mod tests {
         let s = season(indy, 2026, &copy, now);
         assert_eq!(s.rounds.iter().map(|r| (r.title.as_str(), r.winner.as_deref(), r.over)).collect::<Vec<_>>(), [("Phoenix", Some("A Driver"), true), ("Indianapolis 500", Some("A Driver"), true)]);
         assert_eq!(season(indy, 2027, &copy, now).rounds[0].winner, None);
+    }
+
+    /// Next year's races are out before their times are: Formula 1's then come from ESPN, and MotoGP's have only days.
+    #[test]
+    fn next_year_shows_before_its_times_are_out() {
+        let (f1, motogp) = (sport_by_key("f1").unwrap(), sport_by_key("motogp").unwrap());
+        let jolpica = |races: Value| serde_json::to_vec(&json!({"MRData": {"RaceTable": {"Races": races}}})).unwrap();
+        let last = jolpica(json!([{"season": "2026", "round": "1", "raceName": "Las Vegas Grand Prix", "date": "2026-11-21", "time": "04:00:00Z"}]));
+        let race = |n: u32, name: &str, day: &str| json!({"id": n.to_string(), "name": name, "competitions": [{"id": "1", "type": {"abbreviation": "FP1"}, "date": format!("{day}T10:00Z"), "status": {"type": {"state": "pre"}}}, {"id": "2", "type": {"abbreviation": "Race"}, "date": format!("{day}T15:00Z"), "status": {"type": {"state": "pre"}}}]});
+        let espn = serde_json::to_vec(&json!({"leagues": [{"name": "Formula 1"}], "events": [race(1, "Gulf Air Bahrain Grand Prix", "2027-03-14"), race(2, "Heineken Las Vegas Grand Prix", "2027-11-20")]})).unwrap();
+        let gp = serde_json::to_vec(&json!([{"kind": "TEST", "additional_name": "QATAR"}, {"kind": "GP", "additional_name": "SPAIN", "name": "GRAND PRIX OF SPAIN", "broadcasts": [], "date_start": "2027-05-07T08:00:00+02:00", "date_end": "2027-05-09T18:00:00+02:00"}])).unwrap();
+        let copy = |name: &str| match name { "f1-2026" => Some(last.clone()), "f1-2027" => Some(jolpica(json!([]))), "f1-y2027" => Some(espn.clone()), "motogp-2027" => Some(gp.clone()), _ => None };
+        let now = at("2026-12-27");
+        assert_eq!(round_year(f1, 2026, &copy, now), 2027);
+        let titles = |s: Season| s.rounds.iter().map(|r| r.title.clone()).collect::<Vec<_>>();
+        assert_eq!((titles(season(f1, 2027, &copy, now)), titles(season(f1, 2026, &copy, now))), (vec!["Bahrain".into(), "Las Vegas".into()], vec!["Las Vegas".into()]));
+        let spain = season(motogp, 2027, &copy, now).rounds;
+        assert_eq!((spain.len(), spain[0].title.as_str(), spain[0].over, spain[0].end), (1, "Spain", false, at("2027-05-09") + DAY / 2));
+    }
+
+    /// Baseball's spring isn't its season; a football league's only part is.
+    #[test]
+    fn a_season_leaves_out_whats_before_it() {
+        let part = |name: &str| serde_json::to_vec(&json!({"name": name, "startDate": "2026-02-19T08:00Z", "endDate": "2026-03-25T06:59Z"})).unwrap();
+        let mlb = |name: &str| match name { "part-mlb-2026-1" => Some(part("Spring Training")), "part-mlb-2026-2" => Some(part("Regular Season")), _ => None };
+        let names = |parts: Vec<Part>| parts.into_iter().map(|p| p.name).collect::<Vec<_>>();
+        assert_eq!(names(parts(sport_by_key("mlb").unwrap(), 2026, &mlb)), ["Regular season"]);
+        let epl = |name: &str| (name == "part-epl-2026-1").then(|| part("2026-27 English Premier League"));
+        assert_eq!(names(parts(sport_by_key("epl").unwrap(), 2026, &epl)), ["Season"]);
     }
 
     #[test]

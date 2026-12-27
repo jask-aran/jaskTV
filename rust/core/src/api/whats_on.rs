@@ -523,7 +523,7 @@ impl WhatsOn {
         let back = back.and_then(|b| b.parse::<i64>().ok()).unwrap_or(0).clamp(0, 10);
         let now = now_ms();
         let copy = |name: &str| self.copy(&Feed { name: name.into(), url: String::new(), fresh_minutes: 0 });
-        let calendars = |years: &[i64]| -> Vec<Feed> { years.iter().filter_map(|y| season::calendar_feed(sport, *y)).collect() };
+        let calendars = |years: &[i64]| -> Vec<Feed> { years.iter().flat_map(|y| season::calendar_feeds(sport, *y)).collect() };
         let mut missing = false;
         let year = if season::by_rounds(sport) {
             let (y, m, _) = events::date(now / DAY);
