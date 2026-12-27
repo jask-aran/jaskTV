@@ -498,6 +498,8 @@ pub struct Syncing {
     pub jobs: Vec<SyncJob>,
     /// This device signed in moments ago and is still getting its library.
     pub settling: bool,
+    /// It had one, from a day ago or more.
+    pub late: bool,
 }
 
 #[derive(Clone, Default, serde::Deserialize, PartialEq)]
@@ -7770,7 +7772,7 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let pairing_wait = s.shows_code();
     let waiting = syncing || stale || s.account.is_none() || pairing_wait || (s.dest.home().is_some_and(|i| s.scope[i] == 1 && s.server_media_pending(i)))
         || (!no_playlists_no_account && s.dest.home().is_some_and(|i| s.homes[i].as_ref().is_none_or(|h| !h.catalogue_ready && h.all.is_empty() && h.shelves.is_empty())));
-    let every = if waiting { if now < 10.0 || s.syncing.settling { 0.5 } else { 3.0 } } else { 30.0 };
+    let every = if waiting { if now < 10.0 || (s.syncing.settling && !s.syncing.late) { 0.5 } else { 3.0 } } else { 30.0 };
     // A wake of its own: nothing else may redraw an empty Home.
     if waiting { tx.wake_after(std::time::Duration::from_secs_f64(every)); }
     if s.play.is_none() && s.account.is_some() {

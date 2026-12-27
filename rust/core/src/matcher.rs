@@ -86,6 +86,7 @@ impl Matcher {
         let db = Connection::open(&path).map_err(|e| e.to_string())?;
         db.execute_batch("
             PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
             PRAGMA journal_size_limit = 4194304;
             CREATE TABLE IF NOT EXISTS movie_identity_matches (source TEXT NOT NULL, streamId TEXT NOT NULL, evidence TEXT NOT NULL,
                 tmdbId INTEGER, confidence REAL NOT NULL, provenance TEXT NOT NULL, candidateIds TEXT NOT NULL, changed INTEGER NOT NULL,
@@ -932,6 +933,12 @@ impl Matcher {
     /// a device's own manual picks aren't taken. Returns how many rows were new.
     /// Takes one bulk chunk. [replace]: it comes from the account's builder (its table is the account's), so rows
     /// replace what's here; else (another device's copy) only missing rows are added.
+    /// What was copied is on the disk for good. Each write isn't waited for (synchronous = NORMAL), so before noting that
+    /// it needn't be copied again.
+    pub fn settle(&self) {
+        let _ = self.db.lock().unwrap().query_row("PRAGMA wal_checkpoint(FULL)", [], |_| Ok(()));
+    }
+
     pub fn import_chunk(&self, source: &str, chunk: &Value, replace: bool) -> usize {
         let insert = if replace {
             "INSERT OR REPLACE"

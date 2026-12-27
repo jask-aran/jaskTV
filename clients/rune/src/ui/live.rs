@@ -1215,7 +1215,7 @@ impl State {
             let first = month_first(day_of(self.live.now), self.live.month + n);
             if !self.live.months.contains_key(&first) { self.load_month(first); }
         }
-        if !self.live.seasons_ahead { self.live.seasons_ahead = true; self.load_seasons(); }
+        if !self.live.seasons_ahead && !self.live.sport.followed.is_empty() { self.live.seasons_ahead = true; self.load_seasons(); }
     }
 
     /// The playlist's live categories, for the parental controls.

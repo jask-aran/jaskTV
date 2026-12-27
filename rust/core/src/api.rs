@@ -55,6 +55,8 @@ pub struct Api {
     warm: warm::Warmer,
     /// Whether the index was built with everything it's made from: false while a device that just signed in gets it.
     whole: AtomicBool,
+    /// What isn't here yet is only the newest: the device was off for a day or more.
+    late: AtomicBool,
     /// The sign-in that is getting it, and since when.
     begun: Mutex<(u64, Instant)>,
     series_loads: crate::flight::Flights<Arc<Value>>,
@@ -966,6 +968,7 @@ impl Api {
             remote_media: remote_media::RemoteMedia::new(dir.join("remote-media.cache")),
             warm: warm::Warmer::default(),
             whole: AtomicBool::new(false),
+            late: AtomicBool::new(false),
             begun: Mutex::new((u64::MAX, Instant::now())),
             series_loads: crate::flight::Flights::new(),
             probe_loads: crate::flight::Flights::new(),
@@ -1041,8 +1044,7 @@ impl Api {
         self.build_whole(&core);
         loop {
             // Nothing to build from yet, and each part that comes would be a build of its own.
-            let ready = core.shared.matched() && core.provider.vod_lists_in();
-            if self.settling(&core) && !ready {
+            if self.settling(&core) && !self.all_here(&core) {
                 std::thread::sleep(Duration::from_millis(500));
                 continue;
             }
@@ -1202,16 +1204,34 @@ impl Api {
         if begun.0 != epoch {
             *begun = (epoch, Instant::now());
             // An app that has it all already, as at any start but the first, answers for itself.
-            self.whole.store(core.shared.matched() && core.provider.vod_lists_in(), Ordering::SeqCst);
+            let had = core.shared.matched() && core.provider.vod_lists_in(None);
+            self.late.store(had, Ordering::SeqCst);
+            self.whole.store(had && self.all_here(core), Ordering::SeqCst);
         }
         // Not for ever: what there is then is better than nothing.
         !self.whole.load(Ordering::SeqCst) && begun.1.elapsed() < Duration::from_secs(600)
     }
 
+    /// Whether everything the library is made from is here, and for a device that was off, new enough.
+    fn all_here(&self, core: &Core) -> bool {
+        let within = self.late.load(Ordering::SeqCst).then_some(Duration::from_secs(86_400));
+        core.shared.matched() && core.provider.vod_lists_in(within)
+    }
+
+    /// This device's own Home or library, for one of the account's others that has none yet. None while it has none itself.
+    pub(crate) fn page_here(&self, core: &Core, page: &str) -> Option<Value> {
+        if self.settling(core) || self.index().is_none() {
+            return None;
+        }
+        let parts: Vec<&str> = page.split('/').collect();
+        let query = HashMap::from([("compact".to_string(), "1".to_string())]);
+        self.handle(core, &parts, &query, None).filter(|(code, _)| *code == 200).map(|(_, v)| lent(v))
+    }
+
     /// Rebuilds, and notes whether everything was here to build with.
     fn build_whole(&self, core: &Core) {
         let epoch = core.link.sign_in_epoch();
-        let ready = core.shared.matched() && core.provider.vod_lists_in();
+        let ready = self.all_here(core);
         self.rebuild(core);
         if ready && core.link.sign_in_epoch() == epoch {
             self.settling(core);
@@ -1219,13 +1239,19 @@ impl Api {
         }
     }
 
-    /// The home server's own answer, while this device is settling: it has the same account, worked out already.
+    /// The home server's own answer while this device is settling, or with no server another device's: they have the same
+    /// account, worked out already.
     fn from_server(core: &Core, parts: &[&str], query: &HashMap<String, String>) -> Option<Value> {
         if !matches!(parts, ["home", "movies" | "shows"] | ["library"] | ["watching"] | ["title", ..] | ["season", ..]) {
             return None;
         }
         let asked: Vec<String> = query.iter().map(|(k, v)| format!("{}={}", crate::search::enc(k), crate::search::enc(v))).collect();
         let got = crate::logins::fetch(core, &format!("/api/{}?{}", parts.join("/"), asked.join("&")), Duration::from_secs(6))?;
+        serde_json::from_slice(&got.body).ok().map(lent)
+    }
+
+    fn from_device(core: &Core, parts: &[&str]) -> Option<Value> {
+        let got = crate::home::page_of_another(core, &parts.join("/"), Duration::from_secs(4))?;
         serde_json::from_slice(&got.body).ok().map(lent)
     }
 
@@ -1409,7 +1435,19 @@ impl Api {
                 return Some((200, v));
             }
             // The followed sports' events and where they are on (whats_on.rs).
-            ["live", "on"] => return Some((200, self.whats_on.get(core))),
+            ["live", "on"] => {
+                let own = self.whats_on.get(core);
+                let none = own["loading"] == true && own["listings"].as_array().is_none_or(Vec::is_empty);
+                // An app that has never made one shows the home server's until it has: this week's games, and the same
+                // account's ways to watch them.
+                if let Some(mut v) = none.then(|| at_the_server(core, "on")).flatten().filter(|v| v["listings"].as_array().is_some_and(|l| !l.is_empty())) {
+                    v["loading"] = json!(true);
+                    v["chosen"] = own["chosen"].clone();
+                    v["sports"] = own["sports"].clone();
+                    return Some((200, v));
+                }
+                return Some((200, own));
+            }
             ["live", "favourite"] => return Some(live::favourite(core, body)),
             // What Live TV's other pages show (live_pages.rs).
             ["live", what @ ("teams" | "table")] => {
@@ -1529,7 +1567,7 @@ impl Api {
                 return Some((200, json!({"ready":ready,"category":category})));
             }
             // What is going on in the background, and whether this device is still getting its library (jobs.rs).
-            ["syncing"] => return Some((200, json!({"jobs": crate::jobs::list(Duration::from_millis(1200)), "settling": self.settling(core)}))),
+            ["syncing"] => return Some((200, json!({"jobs": crate::jobs::list(Duration::from_millis(1200)), "settling": self.settling(core), "late": self.late.load(Ordering::SeqCst)}))),
             ["devices"] => return Some((200, core.lan.devices())),
             // Who is using each playlist, over every device of the account (logins.rs).
             ["logins"] => return Some((200, crate::logins::view(core))),
@@ -1564,7 +1602,7 @@ impl Api {
             }
         }
         if body.is_none() && self.settling(core) {
-            if let Some(v) = Self::from_server(core, parts, query) {
+            if let Some(v) = Self::from_server(core, parts, query).or_else(|| Self::from_device(core, parts)) {
                 return Some((200, v));
             }
         }
@@ -1733,7 +1771,7 @@ impl Api {
             _ => return None,
         };
         if let Some(key) = view_key {
-            if response.0 == 200 && self.settling(core) {
+            if response.0 == 200 && self.settling(core) && !self.late.load(Ordering::SeqCst) {
                 // Not much of an answer yet, and neither the app nor the next start should take it for one.
                 if matches!(parts, ["home", _] | ["library"]) {
                     response.1["cached"] = json!(true);

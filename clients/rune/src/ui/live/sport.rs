@@ -115,9 +115,13 @@ fn choose(s: &mut State, id: &str, p: Page, tx: &mut Tx) {
 pub(super) fn page(s: &State, w: f32, h: f32) -> El {
     let p = Page::of(w);
     let g = &s.live;
-    if g.sport.loaded && g.sport.followed.is_empty() { return nothing_followed(s, p); }
+    if g.sport.loaded && g.sport.followed.is_empty() {
+        // Not to be chosen again on a new device: they're in the account, which is on its way.
+        return if s.syncing.settling && !s.syncing.late { scroll_page(p, 18.0).child(blank(p, "Getting the sports you follow…")) } else { nothing_followed(s, p) };
+    }
     let mut page = scroll_page(p, if p.phone() { 14.0 } else { 18.0 }).child(top(s, p));
-    if let Some(words) = waiting(g) { return page.child(blank(p, words)); }
+    // A month and a season are asked for by themselves, and don't wait for this week's games.
+    if let Some(words) = waiting(g).filter(|_| g.span == Span::Week || !g.sport.loaded) { return page.child(blank(p, words)); }
     let only = g.only.as_deref();
     if g.span == Span::Season {
         remote_top(s, false);

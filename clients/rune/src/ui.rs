@@ -2929,6 +2929,8 @@ fn server_row(s: &State) -> El {
     // While something goes on, the row says what, and opens the list of it.
     let busy = s.syncing.busy();
     let sub = if busy { syncing::now(s) } else { sub };
+    // A device being set up may not have heard of it yet.
+    let name = if s.syncing.settling && matches!(s.server, ServerState::Offline) { "Your server".to_string() } else { name };
     let row = row().key("server").grow(1.0).min_w(0.0).h(SERVER_H).radius(14.0).px(6.0).gap(8.0).items_center().hover_fill(white(0.08))
         .help("Server status").focusable(true).press_on_return().no_focus_ring().focus_fill(white(0.16)).tv()
         .on_hover_change(|s: &mut State, over, _| s.server_hover = over)
