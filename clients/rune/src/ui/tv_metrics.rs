@@ -348,9 +348,6 @@ pub(crate) const LIVE_SCALE: f32 = 4.25;
 /// Viewport height below which the welcome/sign-in pages compact
 /// (was 620pt at the preview scale: 527pt physical).
 pub(crate) const SHORT_PAGE_H: f32 = 527.0;
-pub(crate) const WELCOME_CHOICE_H_SHORT: f32 = 48.0;
-pub(crate) const WELCOME_CHOICE_H: f32 = 54.0;
-pub(crate) const WELCOME_COL_MAX_W: f32 = 374.0;
 pub(crate) const SIGNIN_TEXT_MAX_W: f32 = 510.0;
 pub(crate) const SIGNIN_QR_LARGE: f32 = 170.0;
 pub(crate) const SIGNIN_QR: f32 = 136.0;

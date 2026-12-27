@@ -11024,40 +11024,53 @@ fn text_field(edit: &rune::TextEdit, key: &'static str, hint: &str, pick: fn(&mu
             .placeholder(hint, c(0x8A8A8A)).color(white(1.0)).grow(1.0).shrink().min_w(0.0).on_edit(pick))
 }
 
-/// The one-time first-open choice. Every path sets Prefs::welcomed, so this never comes back;
-/// the same choices stay reachable in Settings.
+/// The one-time first-open choice: log in (which signs up too), add one of the sources, or go in. Every way out sets
+/// Prefs::welcomed, so this never comes back.
 fn welcome_page(s: &State, w: f32, h: f32) -> El {
-    // At TV height (540dp at 100%) the centred column is ~540pt tall: slightly shorter choice
-    // rows keep all four choices on screen, and the scroll below covers larger explicit sizes
-    // (the choices are focus stops, so D-pad focus reveal scrolls them into view).
-    // At native scale the TV threshold is the preview-physical 527pt (was tested on the
-    // unscaled height at the 0.85 zoom so the zoom could not flip it).
-    let short = if on_tv() { h < tv_metrics::SHORT_PAGE_H } else { inner_h(h) < 620.0 };
-    let choice_h = if on_tv() { if short { tv_metrics::WELCOME_CHOICE_H_SHORT } else { tv_metrics::WELCOME_CHOICE_H } } else if short { 56.0 } else { 64.0 };
-    // Frosted choice rows over the waves, like the rest of the app's glass (not flat grey boxes).
-    let choice = |key: &'static str, title: &'static str, why: &'static str, press: fn(&mut State, &mut Tx)| {
-        glass(row().key(key).w_full().h(choice_h).px(if on_tv() { 15.0 } else { 18.0 }).radius(if on_tv() { 15.0 } else { 18.0 }).gap(if on_tv() { 10.0 } else { 12.0 }).items_center()
-            .cursor(Cursor::Pointer).tv().on_press(move |s: &mut State, tx: &mut Tx| press(s, tx))
-            .child(col().grow(1.0).shrink().gap(2.0)
-                .child(label(title, if on_tv() { 13.5 } else { 16.0 }, 600.0, white(1.0)))
-                .child(label(why, if on_tv() { 10.5 } else { 12.5 }, 400.0, c(DIM)).wrap()))
-            .child(icon(&icons::CHEVRON_RIGHT, if on_tv() { 15.0 } else { 18.0 }).color(white(0.5))), 24.0, 0.42)
+    let (tv, phone) = (on_tv(), !on_tv() && w < 560.0);
+    let k = if tv { 0.85 } else { 1.0 };
+    let short = h < 620.0;
+    let wide = if phone { (w - 48.0).max(240.0) } else { (620.0 * k).min(w - 48.0) };
+    // The drawing has empty room above and under the letters.
+    let mark_w = if phone { 216.0 } else { 280.0 * k };
+    let mark = el().w(mark_w).h(mark_w * 0.17).clip_corners([0.0; 4]).child(icon(&icons::WORDMARK, mark_w).color(c(0xF4F4F4)).pin(Some(0.0), Some(-mark_w * 0.414), None, None));
+    let enter = |s: &mut State, tx: &mut Tx| {
+        s.mark_welcomed();
+        s.stir(tx);
+        let key = format!("nav-{}", Dest::ALL.iter().position(|&x| x == s.dest).unwrap_or(0));
+        tx.focus_when_shown(key, true);
     };
-    let wordmark = el().w(if on_tv() { 150.0 } else { 176.0 }).h(if on_tv() { 26.0 } else { 30.0 }).clip_corners([0.0; 4])
-        .child(icon(&icons::WORDMARK, if on_tv() { 150.0 } else { 176.0 }).color(c(0xF4F4F4)).pin(Some(0.0), Some(if on_tv() { -62.0 } else { -73.0 }), None, None));
+    let log_in = row().key("welcome-signin").w(if phone { wide } else { 300.0 * k }).h(54.0 * k).radius(27.0 * k).center().cursor(Cursor::Pointer).fill(white(0.96)).hover_fill(Color::WHITE).press_fill(white(0.82)).tv()
+        .on_press(|s: &mut State, tx: &mut Tx| { s.open_sign_in(); tx.focus_when_shown(if on_tv() { "signin-back" } else { "sign-email" }, true); })
+        .child(label("Log in to jaskTV", 16.0 * k, 700.0, Color::BLACK));
+    // Logged in already, with nothing to watch from: only that is left to choose.
+    let logged_in = s.wants_source();
+    let source = |key: &'static str, name: &'static str, face: &'static rune::Icon, press: fn(&mut State, &mut Tx)| {
+        let gap = 12.0;
+        let each = ((wide - if phone { gap } else { 3.0 * gap }) / if phone { 2.0 } else { 4.0 }).floor();
+        glass(col().key(key).w(each).h(if short { 92.0 } else { 116.0 } * k).radius(20.0 * k).gap(12.0 * k).center().cursor(Cursor::Pointer).tv().on_press(move |s: &mut State, tx: &mut Tx| press(s, tx))
+            .child(icon(face, 26.0 * k).color(Color::WHITE)).child(label(name, 14.0 * k, 600.0, Color::WHITE)), 24.0, 0.42)
+    };
+    fn open(s: &mut State, tx: &mut Tx, page: settings::Page, form: Option<&'static str>) {
+        s.mark_welcomed();
+        s.open_settings(page, tx);
+        s.settings_form = form;
+    }
+    let sources = [
+        { let p = source("welcome-playlist", "IPTV", &icons::LIVE, |s, tx| { s.adding_playlist = true; open(s, tx, settings::Page::Sources, None); }); if logged_in { p.tv_first() } else { p } },
+        source("welcome-addon", "Stremio", &icons::PLUS, |s, tx| open(s, tx, settings::Page::Sources, Some("addon"))),
+        source("welcome-jellyfin", "Jellyfin", &icons::LIBRARY, |s, tx| open(s, tx, settings::Page::Sources, Some("jellyfin"))),
+        source("welcome-server", "jaskTV server", &icons::SERVER, |s, tx| open(s, tx, settings::Page::Server, None)),
+    ];
+    let skip = el().key("welcome-skip").h(44.0 * k).px(22.0).radius(22.0 * k).center().cursor(Cursor::Pointer).hover_fill(white(0.08)).press_fill(white(0.14)).tv().on_press(enter)
+        .child(label("Enter jaskTV", 15.0 * k, 600.0, white(0.8)));
+    let gap = if short { 16.0 } else { 26.0 } * k;
     el().key("welcome").w_full().h_full().fill(c(CANVAS))
         .child(col().key("welcome-scroll").w_full().h_full().scroll(ScrollSpec { stick_bottom: false })
-            .child(col().w_full().min_h(h).items_center().justify_center()
-            .child(col().w(if on_tv() { w.min(tv_metrics::WELCOME_COL_MAX_W) } else { w.min(440.0) }).px(if on_tv() { 20.0 } else { 24.0 }).gap(if short { if on_tv() { 9.0 } else { 10.0 } } else if on_tv() { 10.0 } else { 12.0 }).items_center()
-                .child(wordmark)
-                .child(label("Welcome to jaskTV", if on_tv() { 22.0 } else { 26.0 }, 700.0, white(1.0)).wrap().max_w(if on_tv() { 306.0 } else { 360.0 }))
-                .child(label("Watch from your own playlists and files. Signing in is optional — it only turns syncing on, so your playlists, settings and watch state follow you to your other devices.", if on_tv() { 11.5 } else { 13.5 }, 400.0, c(DIM)).wrap().max_w(if on_tv() { 306.0 } else { 360.0 }))
-                .child(choice("welcome-signin", "Sign in or sign up", "Your playlists and history on every device", |s, tx| { s.open_sign_in(); tx.focus_when_shown(if on_tv() { "signin-back" } else { "sign-email" }, true); }).tv_first())
-                .child(choice("welcome-playlist", "Add a playlist", "Xtream, M3U or Stalker — nothing to sign up for", |s, tx| { s.mark_welcomed(); s.adding_playlist = true; s.open_settings(settings::Page::Sources, tx); }))
-                .child(choice("welcome-addon", "Add a Stremio add-on", "Paste the address of one you use", |s, tx| { s.mark_welcomed(); s.open_settings(settings::Page::Sources, tx); s.settings_form = Some("addon"); }))
-                .child(choice("welcome-server", "Use a server near you", "A jaskTV server on this network, by address", |s, tx| { s.mark_welcomed(); s.open_settings(settings::Page::Server, tx); }))
-                .child(choice("welcome-skip", "Not now", "Browse whatever is here; set up later in Settings", |s, tx| { s.mark_welcomed(); s.stir(tx); let key = format!("nav-{}", Dest::ALL.iter().position(|&x| x == s.dest).unwrap_or(0)); tx.focus_when_shown(key, true); }))
-                .child(label("A free TMDB API key makes libraries readable — add it in Settings → Playlists & services any time.", if on_tv() { 10.0 } else { 12.0 }, 400.0, c(DIM)).wrap().max_w(if on_tv() { 289.0 } else { 340.0 })))))
+            .child(col().w_full().min_h(h).py(24.0).items_center().justify_center().gap(gap)
+                .child(mark.mb(gap * 0.6)).children((!logged_in).then(|| log_in.tv_first()))
+                .child(if logged_in { label("Where do you watch from?", 19.0 * k, 700.0, c(INK)) } else { label("or add a source", 13.5 * k, 500.0, c(DIM)) })
+                .child(row().w(wide).gap(12.0).flex_wrap().children(sources)).child(skip)))
 }
 
 // ---- Sign in ---------------------------------------------------------------------------------------------------

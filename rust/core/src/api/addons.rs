@@ -839,9 +839,7 @@ impl Addons {
 
     pub(super) fn status(&self, core: &Core) -> Value {
         json!({ "addons": list(core).iter().map(|a| json!({ "id": a.id, "name": a.name, "host": a.host() })).collect::<Vec<_>>(),
-            "largestGb": core.link.synced(|s| s.settings.get(LARGEST).and_then(Value::as_u64)).unwrap_or(0),
-            // They are asked by IMDb id, which comes from TMDB.
-            "tmdb": !core.tmdb_key().is_empty() })
+            "largestGb": core.link.synced(|s| s.settings.get(LARGEST).and_then(Value::as_u64)).unwrap_or(0) })
     }
 
     pub(super) fn action(&self, core: &Core, action: &str, body: Option<&[u8]>) -> (u16, Value) {

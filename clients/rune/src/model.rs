@@ -605,8 +605,6 @@ pub struct Addons {
     /// The largest film to pick by itself, in GB; 0 for any.
     #[serde(rename = "largestGb")]
     pub largest_gb: u64,
-    /// Whether there is a TMDB key, which finding a title's streams needs.
-    pub tmdb: bool,
 }
 
 /// The key that plays another episode as `key` plays its own, from the same add-on in the same version. None for a key

@@ -523,6 +523,8 @@ pub struct Syncing {
     pub settling: bool,
     /// It had one, from a day ago or more.
     pub late: bool,
+    /// The account has nothing to watch from. None until that's known.
+    pub bare: Option<bool>,
 }
 
 #[derive(Clone, Default, serde::Deserialize, PartialEq)]
@@ -1017,6 +1019,8 @@ pub struct State {
     pub syncing: Syncing,
     pub syncing_open: bool,
     syncing_at: f64,
+    /// Logged in since the app opened, and nothing chosen or found to watch from since.
+    pub(crate) just_joined: bool,
     syncing_asked: bool,
     pub email: TextEdit,
     pub password: TextEdit,
@@ -3176,13 +3180,18 @@ impl State {
     /// on local playlists and local records.
     pub fn in_account(&self) -> bool { self.account.as_ref().is_some_and(|a| a.account == "signed_in") }
 
-    /// The one-time welcome: nothing configured yet (no playlists, no account, no hand-entered server).
+    /// The one-time welcome: nothing configured yet (no playlists, no account, no hand-entered server), or just logged in
+    /// to an account with nothing to watch from.
     pub fn welcome_shown(&self) -> bool {
-        !self.prefs.welcomed && self.account.is_some() && !self.in_account()
+        self.wants_source() || !self.prefs.welcomed && self.account.is_some() && !self.in_account()
             && self.playlists.as_ref().is_some_and(|p| p.is_empty()) && self.prefs.server_base.is_empty()
     }
 
+    /// Logged in a moment ago, to an account that has no source yet. One that has goes straight in.
+    pub fn wants_source(&self) -> bool { self.just_joined && self.in_account() && self.recovery.is_none() && self.syncing.bare == Some(true) }
+
     fn mark_welcomed(&mut self) {
+        self.just_joined = false;
         if !self.prefs.welcomed { self.prefs.welcomed = true; self.save_prefs_checked(); }
     }
 
@@ -4142,6 +4151,8 @@ impl State {
                 if !joined && !transitioned { s.load_settings_keys(); }
             }
             if transitioned { s.account_sync_until = tx.clock() + ACCOUNT_SYNC_SECS; }
+            // Asked at once: whether it has a source decides what shows next.
+            if transitioned || joined && s.in_account() { (s.just_joined, s.syncing.bare, s.syncing_at) = (true, None, -30.0); }
             let replace_homes = homes_to_replace_after_account_change(identity_changed, joined, transitioned);
             if joined {
                 s.sign_in_note = None;
@@ -4471,6 +4482,8 @@ impl State {
             // The device has its library now: its own answers instead of the ones it was lent.
             let settled = s.syncing.settling && !new.settling;
             s.syncing = new;
+            if s.syncing.bare == Some(false) { s.just_joined = false; }
+            if s.wants_source() { tx.focus_when_shown("welcome-playlist", true); }
             if settled {
                 s.load_home(0, tx.clock());
                 s.load_home(1, tx.clock());
@@ -7902,7 +7915,7 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     // A wake of its own: nothing else may redraw an empty Home.
     if waiting { tx.wake_after(std::time::Duration::from_secs_f64(every)); }
     if s.play.is_none() && s.account.is_some() {
-        let soon = syncing || s.syncing.busy() || s.syncing_open;
+        let soon = syncing || s.syncing.busy() || s.syncing_open || s.just_joined && s.syncing.bare.is_none();
         let every = if soon { 1.0 } else { 15.0 };
         if !s.syncing_asked && now - s.syncing_at >= every { s.load_syncing(now); }
         if soon { tx.wake_after(std::time::Duration::from_secs_f64(every)); }
@@ -9494,7 +9507,7 @@ fn first_state(handle: AppHandle<State>, prefs: prefs::Prefs, prefs_note: Option
         live: Default::default(),
         dest: Dest::Home,
         query: TextEdit::new(""),
-        account: None, account_at: -10.0, account_sync_until: 0.0, syncing: Default::default(), syncing_open: false, syncing_at: -30.0, syncing_asked: false, email: TextEdit::new(""), password: TextEdit::new("").secure(),
+        account: None, account_at: -10.0, account_sync_until: 0.0, syncing: Default::default(), syncing_open: false, syncing_at: -30.0, just_joined: false, syncing_asked: false, email: TextEdit::new(""), password: TextEdit::new("").secure(),
         sign_in_note: None, signing_in: false, sign_step: SignStep::Email, sign_codes: None, sign_code: TextEdit::new(""), sign_recovery: TextEdit::new(""), sign_password: false, sign_has_password: false, sign_up_open: false, sign_asked: 0, recovery: None, recovery_copied: false, show_sign_in: false, pending_open_url: None,
         playlists: None, playlist_note: None, adding_playlist: false, pl_kind: 0,
         pl_name: TextEdit::new(""), pl_url: TextEdit::new(""), pl_user: TextEdit::new(""),

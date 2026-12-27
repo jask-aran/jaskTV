@@ -202,6 +202,25 @@ struct Index {
     show_order: Vec<i64>,
 }
 
+/// Shelves made from a playlist's own words, for a home nobody ranks: what came last, this year's, and what is rated
+/// well. No title is in two of them.
+fn own_shelves(ix: &Index, shows: bool, year: i64) -> Vec<(&'static str, String, Vec<i64>)> {
+    const EACH: usize = 18;
+    let (order, infos) = if shows { (&ix.show_order, &ix.tv) } else { (&ix.movie_order, &ix.movies) };
+    let added = |id: &i64| if shows { ix.shows.get(id).and_then(|c| c.iter().map(|c| c.added).max()) } else { ix.films.get(id).and_then(|c| c.iter().map(|c| c.added).max()) }.unwrap_or(0);
+    let shown: Vec<(i64, i64, &Info)> = order.iter().filter_map(|id| Some((*id, added(id), infos.get(id)?))).filter(|(_, _, i)| i.poster.is_some() && !i.nsfw).collect();
+    let mut used = HashSet::new();
+    let mut take = |mut all: Vec<(i64, i64)>| -> Vec<i64> {
+        all.sort_unstable_by_key(|(_, by)| -*by);
+        all.into_iter().map(|(id, _)| id).filter(|id| used.insert(*id)).take(EACH).collect()
+    };
+    let recent = take(shown.iter().map(|(id, at, _)| (*id, *at)).collect());
+    let new = take(shown.iter().filter(|(_, _, i)| i.year == Some(year)).map(|(id, at, _)| (*id, *at)).collect());
+    // A ten is one person's vote.
+    let good = take(shown.iter().filter(|(_, _, i)| i.year.is_some_and(|y| y >= year - 5)).filter_map(|(id, _, i)| Some((*id, (i.rating.filter(|r| (6.5..9.4).contains(r))? * 1000.0) as i64))).collect());
+    vec![("added", "Recently added".into(), recent), ("year", format!("New in {year}"), new), ("rated", "Highly rated".into(), good)]
+}
+
 #[derive(Deserialize)]
 struct VodRow {
     #[serde(default)]
@@ -213,6 +232,71 @@ struct VodRow {
     #[serde(default)]
     added: Value,
 }
+/// What a playlist itself says of a film or a show, read only where TMDB hasn't said it.
+#[derive(Deserialize)]
+#[serde(default)]
+#[derive(Default)]
+struct Words {
+    name: Value,
+    stream_id: Value,
+    series_id: Value,
+    container_extension: Value,
+    added: Value,
+    last_modified: Value,
+    tmdb: Value,
+    stream_icon: Value,
+    cover: Value,
+    backdrop_path: Value,
+    plot: Value,
+    genre: Value,
+    rating: Value,
+    is_adult: Value,
+}
+
+/// Titles whose playlist gives them no TMDB id go by one from here on up, made of their name. TMDB has none so high.
+const MADE_UP: i64 = 1 << 44;
+
+/// "EN - Get Smart (1965) (US)" as its title and its year.
+fn name_and_year(raw: &str) -> (String, Option<i64>) {
+    let whole = clean_title(raw);
+    let year = whole.match_indices('(').find_map(|(i, _)| {
+        let inside = whole[i + 1..].split(')').next()?.trim();
+        Some((i, inside.parse::<i64>().ok().filter(|y| inside.len() == 4 && (1880..=2100).contains(y))?))
+    });
+    match year {
+        Some((i, y)) if !whole[..i].trim().is_empty() => (whole[..i].trim().to_string(), Some(y)),
+        _ => (whole, None),
+    }
+}
+
+impl Words {
+    /// The title as the playlist has it. None without a name.
+    fn info(&self, show: bool) -> Option<Info> {
+        let (title, year) = name_and_year(&text(&self.name));
+        if title.is_empty() {
+            return None;
+        }
+        let tmdb = num(&self.tmdb);
+        let tmdb = if tmdb > 0 && tmdb < MADE_UP { tmdb } else {
+            use sha2::{Digest, Sha256};
+            let sum = Sha256::digest(format!("{show}|{}|{year:?}", title.to_lowercase()).as_bytes());
+            MADE_UP + (u64::from_be_bytes(sum[..8].try_into().unwrap()) % (1 << 40)) as i64
+        };
+        let picture = |v: &Value| Some(text(v.as_array().and_then(|a| a.first()).unwrap_or(v))).filter(|u| u.starts_with("http"));
+        let words = |v: &Value| Some(text(v).trim().to_string()).filter(|t| !t.is_empty());
+        Some(Info {
+            tmdb, title, year,
+            poster: picture(if show { &self.cover } else { &self.stream_icon }),
+            backdrop: picture(&self.backdrop_path),
+            overview: words(&self.plot),
+            genres: text(&self.genre).split([',', '/']).map(|g| g.trim().to_string()).filter(|g| !g.is_empty()).take(4).collect(),
+            rating: text(&self.rating).parse::<f64>().ok().filter(|r| *r > 0.0 && *r <= 10.0),
+            nsfw: num(&self.is_adult) == 1,
+            ..Default::default()
+        })
+    }
+}
+
 #[derive(Deserialize)]
 struct SeriesRow {
     #[serde(default)]
@@ -900,8 +984,9 @@ fn own_key(title: &str, year: Option<i64>) -> String {
 }
 
 fn img(path: Option<&str>, size: &str) -> Option<String> {
-    path.filter(|p| p.starts_with('/'))
-        .map(|p| format!("https://image.tmdb.org/t/p/{size}{p}"))
+    // Cinemeta's are whole addresses.
+    path.filter(|p| p.starts_with('/') || p.starts_with("https://"))
+        .map(|p| if p.starts_with('/') { format!("https://image.tmdb.org/t/p/{size}{p}") } else { p.to_string() })
 }
 
 /// §9.3: a no-body Home ask made before the first index publish gets the same
@@ -1590,7 +1675,7 @@ impl Api {
                 return Some((200, json!({"ready":ready,"category":category})));
             }
             // What is going on in the background, and whether this device is still getting its library (jobs.rs).
-            ["syncing"] => return Some((200, json!({"jobs": crate::jobs::list(Duration::from_millis(1200)), "settling": self.settling(core), "late": self.late.load(Ordering::SeqCst)}))),
+            ["syncing"] => return Some((200, json!({"jobs": crate::jobs::list(Duration::from_millis(1200)), "settling": self.settling(core), "late": self.late.load(Ordering::SeqCst), "bare": bare(core)}))),
             ["devices"] => return Some((200, core.lan.devices())),
             // Who is using each playlist, over every device of the account (logins.rs).
             ["logins"] => return Some((200, crate::logins::view(core))),
@@ -3482,7 +3567,6 @@ impl Api {
             }
         }
         let lists = ranking_lists(shows);
-        let key = core.tmdb_key();
         // Cold path only (≤6h cache): the three lists fetch concurrently, pages within a list stay in
         // order and stop at the first failed page, exactly as the sequential version did.
         let started = Instant::now();
@@ -3490,15 +3574,10 @@ impl Api {
             let handles: Vec<_> = lists
                 .iter()
                 .map(|(name, path)| {
-                    let key = &key;
                     scope.spawn(move || {
                         let mut ids = Vec::new();
                         for page in 1..=3 {
-                            let Some(body) = core.meta.tmdb(path, &format!("page={page}"), key)
-                            else {
-                                break;
-                            };
-                            let v: Value = serde_json::from_slice(&body).unwrap_or_default();
+                            let Some(v) = tmdb(core, path, &format!("page={page}")) else { break };
                             for r in v["results"].as_array().into_iter().flatten() {
                                 if let Some(id) = r["id"].as_i64() {
                                     if !ids.contains(&id) {
@@ -3627,6 +3706,18 @@ impl Api {
             json!({ "id": "popular", "title": "Popular", "style": "posters", "items": pick("popular", 14, false) }),
         ];
         shelves.retain(|s| s["items"].as_array().is_some_and(|a| !a.is_empty()));
+        if shelves.is_empty() {
+            // Nobody says what's popular: what the playlists themselves have to show.
+            let year = i64::from(jasktv_engine::live::events::date(crate::link::now_ms() / 86_400_000).0);
+            for (id, title, ids) in own_shelves(ix, shows, year) {
+                let items: Vec<Value> = ids.iter().filter_map(|id| card(*id)).collect();
+                featured.extend(items.iter().filter(|c| c["backdrop"].is_string() && c["overview"].is_string()).take(3).cloned());
+                if items.len() >= 4 {
+                    shelves.push(json!({ "id": id, "title": title, "style": "posters", "items": items }));
+                }
+            }
+            featured.truncate(6);
+        }
         if !owned.is_empty() {
             let recent: Vec<Value> = owned.iter().take(20).map(|o| o.card.clone()).collect();
             shelves.insert(shelves.len().min(1), json!({ "id": "server-recent", "title": "Recently added to your server", "style": "posters", "items": recent }));
@@ -5494,9 +5585,24 @@ fn search(core: &Core, ix: &Index, q: &str) -> Value {
     Value::Array(hits)
 }
 
+/// Whether the account has nothing to watch from: no playlist, add-on, Jellyfin or server of its own. None until what it
+/// has is known, and for an app in no account.
+fn bare(core: &Core) -> Option<bool> {
+    if !core.link.in_app() || !core.link.read_once() {
+        return None;
+    }
+    let settings = core.link.synced(|s| s.playlists.is_empty() && !s.settings.keys().any(|k| k.starts_with("jellyfinConnection")));
+    Some(settings && !core.api.addons.has(core) && core.link.server_records().is_empty())
+}
+
 fn tmdb(core: &Core, path: &str, query: &str) -> Option<Value> {
+    let key = core.tmdb_key();
+    // Stremio's own metadata, for someone who has its add-ons.
+    if key.is_empty() && core.api.addons.has(core) {
+        return core.meta.cinemeta(path, query);
+    }
     core.meta
-        .tmdb(path, query, &core.tmdb_key())
+        .tmdb(path, query, &key)
         .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
         .filter(|v| v["success"] != json!(false))
 }
@@ -5506,7 +5612,7 @@ const SHOW_QUERY: &str = "append_to_response=aggregate_credits,images,content_ra
 
 /// TMDB's details as the title page shows them (the app's `TitleMeta`, with the same requests so the cache is shared).
 fn details(core: &Core, show: bool, id: i64) -> Option<Value> {
-    if id <= 0 {
+    if id <= 0 || id >= MADE_UP {
         return None;
     }
     let o = if show {
@@ -5873,6 +5979,7 @@ fn index_fingerprint(core: &Core, logins: &[Login]) -> u64 {
         }
     }
     core.matcher.cache_stamp().hash(&mut h);
+    core.tmdb_key().is_empty().hash(&mut h);
     h.finish()
 }
 
@@ -6289,6 +6396,38 @@ fn compact_fresh_index(ix: &mut Index) {
     ix.show_order.shrink_to_fit();
 }
 
+/// Adds what a playlist has that nothing has identified, as the playlist describes it.
+fn in_its_own_words(core: &Core, source: &str, login: usize, ix: &mut Index) {
+    let rows = |action: &str| {
+        core.provider.file(source, action).and_then(|p| std::fs::File::open(p).ok())
+            .and_then(|f| serde_json::from_reader::<_, Vec<Words>>(std::io::BufReader::with_capacity(1 << 20, f)).ok()).unwrap_or_default()
+    };
+    for r in rows("get_vod_streams") {
+        let stream = text(&r.stream_id);
+        if stream.is_empty() || ix.by_stream.contains_key(&(login, stream.clone())) {
+            continue;
+        }
+        let Some(info) = r.info(false) else { continue };
+        let (id, name) = (info.tmdb, text(&r.name));
+        ix.movies.entry(id).or_insert(info);
+        ix.by_stream.insert((login, stream.clone()), id);
+        let ext = Some(text(&r.container_extension)).filter(|e| !e.is_empty()).unwrap_or_else(|| "mp4".into());
+        ix.films.entry(id).or_default().push(FilmCopy { login, stream, ext, quality: quality(&name), added: num(&r.added), name });
+    }
+    for r in rows("get_series") {
+        let series = text(&r.series_id);
+        let at = (login, series.clone());
+        if series.is_empty() || ix.by_series.get(&at).is_some_and(|s| s.0.is_some()) {
+            continue;
+        }
+        let Some(info) = r.info(true) else { continue };
+        let (id, name) = (info.tmdb, text(&r.name));
+        ix.by_series.insert(at, (Some(id), name.clone(), info.poster.clone()));
+        ix.tv.entry(id).or_insert(info);
+        ix.shows.entry(id).or_default().push(ShowCopy { login, series, quality: quality(&name), added: num(&r.last_modified) });
+    }
+}
+
 fn build(core: &Core, logins: Vec<Login>, fingerprint: u64) -> Index {
     let mut ix = Index {
         fingerprint,
@@ -6407,6 +6546,10 @@ fn build(core: &Core, logins: Vec<Login>, fingerprint: u64) -> Index {
                 }
             }
         }
+        // With no TMDB key, or until its first matches are in, a title is what the playlist says it is.
+        if core.tmdb_key().is_empty() || matches.is_empty() {
+            in_its_own_words(core, &source, n, &mut ix);
+        }
     }
     ix.logins = logins;
     let mut m: Vec<i64> = ix.films.keys().copied().collect();
@@ -6439,6 +6582,21 @@ fn build(core: &Core, logins: Vec<Login>, fingerprint: u64) -> Index {
 #[cfg(test)]
 mod browse_tests {
     use super::*;
+
+    #[test]
+    fn a_playlist_describes_its_own_titles() {
+        for (raw, title, year) in [("EN - Saipan  (2025)", "Saipan", Some(2025)), ("EN - Get Smart (1965) (US)", "Get Smart", Some(1965)), ("Plain", "Plain", None), ("(500) Days of Summer (2009)", "(500) Days of Summer", Some(2009))] {
+            assert_eq!(name_and_year(raw), (title.to_string(), year), "{raw}");
+        }
+        let words = |v: Value| serde_json::from_value::<Words>(v).unwrap();
+        let film = words(json!({ "name": "EN - Saipan (2025)", "stream_id": 5, "tmdb": "77", "stream_icon": "https://i.example/p.jpg", "rating": "7", "is_adult": 0 })).info(false).unwrap();
+        assert_eq!((film.tmdb, film.title.as_str(), film.poster.as_deref(), film.rating, film.nsfw), (77, "Saipan", Some("https://i.example/p.jpg"), Some(7.0), false));
+        let show = json!({ "name": "A Show (2020)", "series_id": 9, "cover": "https://i.example/c.jpg", "backdrop_path": ["https://i.example/b.jpg"], "plot": "Things happen.", "genre": "Drama, Crime", "tmdb": "" });
+        let (one, two) = (words(show.clone()).info(true).unwrap(), words(show).info(true).unwrap());
+        assert!(one.tmdb >= MADE_UP && one.tmdb == two.tmdb && one.tmdb < 1 << 53, "the same id each time, and one a browser can hold");
+        assert_eq!((one.backdrop.as_deref(), one.genres.len(), one.overview.as_deref()), (Some("https://i.example/b.jpg"), 2, Some("Things happen.")));
+        assert!(words(json!({ "name": null })).info(false).is_none());
+    }
 
     fn login(uid: &str) -> Login {
         Login {

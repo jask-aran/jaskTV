@@ -13,6 +13,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
+mod cinemeta;
+
 pub struct Meta {
     flights: crate::flight::Flights<Vec<u8>>,
     dir: PathBuf,

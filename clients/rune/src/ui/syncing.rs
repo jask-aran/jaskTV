@@ -84,7 +84,7 @@ mod tests {
     fn a_new_device_says_what_it_is_getting() {
         let films = SyncJob { title: "Films".into(), from: "DESKTOP".into(), detail: "41 MB".into(), progress: Some(0.52), seconds: 65 };
         assert_eq!(about(&films), "from DESKTOP · 41 MB · 52% · 1m 5s");
-        let mut rt = runtime(|s| s.syncing = Syncing { jobs: vec![films], settling: true, late: false });
+        let mut rt = runtime(|s| s.syncing = Syncing { jobs: vec![films], settling: true, ..Default::default() });
         assert!(rt.state.syncing.busy() && now(&rt.state) == "Films · 52%" && rt.presented("settling").is_some() && rt.presented("syncing-panel").is_none());
         let r = rt.presented(if desktop_layout() { "server" } else { "nav-syncing" }).unwrap().0;
         let (x, y) = (r[0] + r[2] / 2.0, r[1] + r[3] / 2.0);
@@ -96,6 +96,20 @@ mod tests {
         rt.update(|s, tx| { (s.syncing, s.syncing_open) = (Default::default(), false); tx.instant(); });
         for _ in 0..30 { rt.frame(1.0 / 60.0); }
         assert!(rt.presented("syncing-panel").is_none() && rt.presented("settling").is_none());
+    }
+
+    /// Logging in to an account with nothing to watch from leads to the sources; one that has any goes straight in.
+    #[test]
+    fn a_new_account_is_asked_for_a_source() {
+        let shows = |bare: Option<bool>, joined: bool| {
+            let rt = runtime(|s| {
+                s.account = Some(Account { account: "signed_in".into(), ..Default::default() });
+                (s.just_joined, s.syncing.bare) = (joined, bare);
+            });
+            ["welcome-playlist", "welcome-skip", "welcome-signin"].map(|k| rt.presented(k).is_some())
+        };
+        assert_eq!(shows(Some(true), true), [true, true, false]);
+        assert_eq!([shows(None, true), shows(Some(false), true), shows(Some(true), false)], [[false; 3]; 3]);
     }
 
     /// Every full-window page has the strip that moves the window.

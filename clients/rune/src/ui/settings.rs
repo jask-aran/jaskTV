@@ -356,9 +356,6 @@ fn addons(s: &State) -> Vec<El> {
         }
         setting(&a.name, Some(&a.host), button(format!("addon-remove-{}", a.id), "Remove", move |s, _| s.settings_remove = Some(ask.clone())))
     }).collect();
-    if !known.is_empty() && s.addons.as_ref().is_some_and(|a| !a.tmdb) {
-        rows.push(inset(small("Add-ons need a TMDB key, below, to know which film or episode to look for.")));
-    }
     if !known.is_empty() {
         const SIZES: [u64; 5] = [0, 5, 15, 30, 60];
         let largest = s.addons.as_ref().map_or(0, |a| a.largest_gb);
@@ -416,7 +413,7 @@ fn jellyfin(s: &State) -> Vec<El> {
 
 /// The keys for what's written about films and shows, and their scores.
 fn keys(s: &State) -> Vec<El> {
-    let mut rows = vec![setting("TMDB key", Some(&match &s.tmdb_hint { Some(h) => format!("Posters, casts and descriptions · {h}"), None => "Needed for posters, casts and descriptions. Free at themoviedb.org".to_string() }),
+    let mut rows = vec![setting("TMDB key", Some(&match &s.tmdb_hint { Some(h) => format!("Posters, casts and descriptions · {h}"), None => "Better posters, casts and descriptions. Free at themoviedb.org".to_string() }),
         opener("tmdb", s, if s.tmdb_hint.is_some() { "Change" } else { "Add" }))];
     if s.settings_form == Some("tmdb") {
         rows.push(entry(text_field(&s.tmdb_key_edit, "tmdb-key", "Paste your TMDB key", |s| &mut s.tmdb_key_edit), main_button("save-tmdb", if s.tmdb_key_edit.text.trim().is_empty() && s.tmdb_hint.is_some() { "Remove key" } else { "Save" }, |s, _| s.save_tmdb_key())));
