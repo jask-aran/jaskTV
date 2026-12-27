@@ -149,7 +149,7 @@ pub struct StreamStats {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum PlayerMenu { Tracks, Speed }
+pub enum PlayerMenu { Tracks, Speed, Volume }
 
 /// Chunked immutable mono s16 samples. Snapshots share the full chunks (only a partial tail
 /// chunk is copied), so incrementally growing tap/PCM buffers never clone their prefix on the
@@ -374,7 +374,6 @@ impl Play {
         self.streams_open = false;
     }
 
-    #[cfg(engine)]
     fn toggle_menu(&mut self, menu: PlayerMenu) {
         self.player_menu = (self.player_menu != Some(menu)).then_some(menu);
     }
@@ -8741,7 +8740,7 @@ fn on_key_inner(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         #[cfg(target_os = "android")]
         if !hidden && matches!(&ev.key, Key::Left | Key::Right | Key::Enter) { return false; }
         // The Tracks/Speed menu rows take arrow focus; don't let arrows seek/volume over it.
-        if p.player_menu.is_some() && matches!(&ev.key, Key::Left | Key::Right | Key::Up | Key::Down) { return false; }
+        if p.player_menu.is_some_and(|m| m != PlayerMenu::Volume) && matches!(&ev.key, Key::Left | Key::Right | Key::Up | Key::Down) { return false; }
         let ctrl = ev.mods.ctrl || ev.mods.cmd;
         match &ev.key {
             #[cfg(target_os = "android")]

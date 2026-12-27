@@ -79,7 +79,8 @@ impl State {
         net::get(&self.handle, "/api/live/now", |s, r: Result<NowFeed, String>, tx| {
             s.live.now_pending = false;
             let Ok(feed) = r else { s.live.now_at = s.clock + 60.0; return };
-            s.live.now_at = s.clock + 30.0;
+            // An old answer comes at once and has a new one made: that is asked for shortly, not at the next look.
+            s.live.now_at = s.clock + if feed.loading() { 3.0 } else { 30.0 };
             let (sport, cards, saved) = feed.split(now());
             let g = &mut s.live;
             g.now_feed = Some(Now { games: sport.events.iter().map(|e| e.id.clone()).collect(), cards, saved });

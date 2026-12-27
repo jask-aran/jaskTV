@@ -1405,6 +1405,45 @@ mod tests {
         b
     }
 
+    /// In a small window the player's row has no volume slider: its button opens one. In a wide one it mutes, as before.
+    #[test]
+    fn a_small_player_opens_its_volume() {
+        let open = |w: f32, h: f32| {
+            let mut rt = runtime(View::Sport, (w, h), |_| {});
+            rt.update(|s, _| { s.play(crate::Playing { media_key: "live|p|1".into(), title: "A game".into(), ..Default::default() }, vec![]); s.play.as_mut().unwrap().volume = 0.5; });
+            for _ in 0..30 { rt.frame(1.0 / 60.0); }
+            rt
+        };
+        let press = |rt: &mut rune::Runtime<State>, x: f32, y: f32, to: f32| {
+            rt.pointer_down(x, y);
+            rt.frame(1.0 / 60.0);
+            if to != y { rt.pointer_move(x, to); rt.frame(1.0 / 60.0); }
+            rt.pointer_up(x, to);
+            for _ in 0..30 { rt.frame(1.0 / 60.0); }
+        };
+        for (w, h) in [(420.0, 279.0), (640.0, 400.0), (820.0, 500.0)] {
+            let mut rt = open(w, h);
+            let button = rt.presented("player-mute").expect("the button is there").0;
+            press(&mut rt, button[0] + button[2] / 2.0, button[1] + button[3] / 2.0, button[1] + button[3] / 2.0);
+            assert!(!rt.state.play.as_ref().unwrap().muted, "{w}: it opens, and doesn't mute");
+            let slider = rt.presented("volume-menu-slider").expect("the slider opened").0;
+            let menu = rt.presented("volume-menu").unwrap().0;
+            assert!(menu[0] >= 0.0 && menu[1] >= 0.0 && menu[1] + menu[3] <= button[1] && menu[0] + menu[2] <= w, "{w}: {menu:?} over {button:?}");
+            let x = slider[0] + slider[2] / 2.0;
+            press(&mut rt, x, slider[1] + slider[3] / 2.0, slider[1] + slider[3] - 2.0);
+            assert_eq!(rt.state.play.as_ref().unwrap().volume, 0.0, "{w}: the foot is silent");
+            press(&mut rt, x, slider[1] + slider[3] - 10.0, slider[1] + 2.0);
+            let p = rt.state.play.as_ref().unwrap();
+            assert_eq!(p.volume, p.volume_max(), "{w}: the top is loudest");
+            press(&mut rt, w - 3.0, 3.0, 3.0);
+            assert!(rt.presented("volume-menu").is_none() && rt.state.play.is_some(), "{w}: a press elsewhere closes it");
+        }
+        let mut rt = open(1500.0, 850.0);
+        let button = rt.presented("player-mute").unwrap().0;
+        press(&mut rt, button[0] + 5.0 + button[2] / 3.0, button[1] + button[3] / 2.0, button[1] + button[3] / 2.0);
+        assert!(rt.state.play.as_ref().unwrap().muted && rt.presented("volume-menu").is_none());
+    }
+
     /// Hidden, a game says nothing of how it's going; asked for, it's all back.
     #[test]
     fn a_hidden_score_comes_back_whole() {

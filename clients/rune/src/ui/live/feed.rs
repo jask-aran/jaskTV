@@ -191,7 +191,10 @@ pub(crate) struct NowFeed { #[serde(flatten)] on: OnTv, pub cards: Vec<Card>, pu
 #[derive(Default)]
 pub(crate) struct Now { pub games: Vec<String>, pub cards: Vec<Card>, pub saved: bool }
 
-impl NowFeed { pub(crate) fn split(self, now: i64) -> (SportFeed, Vec<Card>, bool) { (self.on.feed(now), self.cards, self.saved) } }
+impl NowFeed {
+    pub(crate) fn loading(&self) -> bool { self.on.loading }
+    pub(crate) fn split(self, now: i64) -> (SportFeed, Vec<Card>, bool) { (self.on.feed(now), self.cards, self.saved) }
+}
 
 impl OnTv {
     pub(crate) fn feed(self, now: i64) -> SportFeed {

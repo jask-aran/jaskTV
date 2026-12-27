@@ -21,7 +21,7 @@ const CHANNELS: &str = "https://iptv-org.github.io/api/channels.json";
 const LOGOS: &str = "https://iptv-org.github.io/api/logos.json";
 const VIEW: &str = "live/on";
 /// How long an answer stands, a schedule is read from its copy, and a failed download rests.
-const FRESH: Duration = Duration::from_secs(60);
+const FRESH: Duration = Duration::from_secs(30);
 const REREAD: Duration = Duration::from_secs(5 * 60);
 const REST: Duration = Duration::from_secs(10 * 60);
 const CATALOGUE_DAYS: u64 = 7;
@@ -59,7 +59,7 @@ struct Work {
     /// For a followed sport with nothing on this week: what comes first after it.
     later: Vec<Value>,
     events_for: Option<(Instant, Vec<String>)>,
-    /// The schedules with something being played: their scores are read every minute.
+    /// The schedules with something being played: their scores are read every half minute while someone looks.
     playing: HashSet<String>,
     failed: HashMap<String, Instant>,
     /// Each schedule as last read, by name: a week of a league is nine files, and a pass a minute reads them all.
@@ -158,7 +158,7 @@ impl WhatsOn {
     /// the close ones. The answer has the shape of [`WhatsOn::get`]'s, and nothing is worked out for it.
     pub(super) fn playing(&self, core: &Core) -> Value {
         let choices = choices(core);
-        self.keep(core, &choices);
+        let current = self.keep(core, &choices);
         let held = self.answer.lock().unwrap().as_ref().map(|a| a.2.clone());
         let held = held.or_else(|| core.api.views.get(VIEW).map(Arc::new));
         let teams = followed_teams(core);
@@ -170,7 +170,8 @@ impl WhatsOn {
         if let Some(all) = infos.as_array_mut() {
             all.retain(|s| games.iter().any(|g| g["sport"] == s["key"]));
         }
-        json!({"listings": games, "sports": infos, "chosen": {"sports": choices.sports, "teams": teams, "regions": choices.regions}})
+        // `loading`: these are from when someone last looked, and newer scores are on their way.
+        json!({"loading": !current, "listings": games, "sports": infos, "chosen": {"sports": choices.sports, "teams": teams, "regions": choices.regions}})
     }
 
     pub(super) fn get(&self, core: &Core) -> Value {

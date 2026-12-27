@@ -287,6 +287,12 @@ pub(super) fn proven(core: &Core, key: &str) -> bool {
     core.api.live_pages.with_seen(core, |all| all.get(key).is_some_and(|s| s.ok && (s.at > now - 3 * HOUR || s.record(now) == Record::Good)))
 }
 
+/// Whether a stream was found to have nothing on it in the last few seconds.
+pub(super) fn just_dead(core: &Core, key: &str) -> bool {
+    let from = now_ms() - 5_000;
+    core.api.live_pages.with_seen(core, |all| all.get(key).is_some_and(|s| !s.ok && !s.why.is_empty() && s.at > from))
+}
+
 /// Keeps what a look found.
 pub(super) fn found(core: &Core, key: &str, found: super::live_look::Found) {
     let Some(why) = found.why() else { return };

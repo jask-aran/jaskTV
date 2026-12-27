@@ -23,7 +23,6 @@ use crate::icons;
 use crate::model::Copy as MovieCopy;
 use crate::model::*;
 use crate::net;
-#[cfg(engine)]
 use crate::PlayerMenu;
 use crate::{Dest, PersonalCollection, Play, State};
 
@@ -8353,6 +8352,8 @@ fn desktop_dense_plan(
     pip: bool,
     // A TV: no volume slider, and icons before anything goes behind More.
     tv: bool,
+    // Muted, or turned down in the app.
+    quiet: bool,
 ) -> DesktopDensePlan {
     let labels = row_secondary && !compact;
     let skips = !live && !centre;
@@ -8360,7 +8361,7 @@ fn desktop_dense_plan(
         pause: !centre,
         skips,
         next: has_next,
-        mute: true,
+        mute: !tv || quiet,
         time: row_secondary,
         volume: !compact && !tv,
         devices: embedded && row_secondary,
@@ -8396,7 +8397,7 @@ fn desktop_dense_plan(
     enable!(time = row_secondary);
     enable!(skips = skips);
     // A phone has volume keys, so there the sound button is the first to give way.
-    enable!(mute = !centre);
+    enable!(mute = !centre && (!tv || quiet));
     enable!(next = has_next);
     enable!(aspect = true);
     enable!(fullscreen = fullscreen);
@@ -8416,7 +8417,7 @@ fn desktop_dense_plan(
     enable!(episodes = (has_tmdb || live) && is_show && row_secondary);
     enable!(sleep = row_secondary);
     enable!(pip = pip);
-    enable!(mute = true);
+    enable!(mute = !tv || quiet);
     picked
 }
 
@@ -8426,7 +8427,7 @@ mod desktop_player_tests {
 
     #[test]
     fn wide_desktop_keeps_full_dense_controls_without_more() {
-        let full = desktop_dense_plan(1544.0, 44.0, 10.0, 110.5, false, true, false, true, true, true, false, true, true, false, false, false, false);
+        let full = desktop_dense_plan(1544.0, 44.0, 10.0, 110.5, false, true, false, true, true, true, false, true, true, false, false, false, false, false);
         assert!(!full.more);
         assert!(full.skips && full.next && full.mute && full.volume && full.time);
         assert!(full.devices && full.tracks && full.tracks_label && full.speed);
@@ -8438,7 +8439,7 @@ mod desktop_player_tests {
     fn narrow_desktop_collapses_over_right_side_controls_into_more() {
         // 800pt usable bar: make room for More and keep transport/time/seek chrome; right side
         // controls overflow on the same controls row rather than wrapping to a third line.
-        let p = desktop_dense_plan(800.0, 44.0, 10.0, 110.5, true, true, false, true, true, true, true, true, true, false, false, false, false);
+        let p = desktop_dense_plan(800.0, 44.0, 10.0, 110.5, true, true, false, true, true, true, true, true, true, false, false, false, false, false);
         assert!(p.more);
         assert!(p.time && p.skips && p.mute && p.next);
         assert!(p.aspect && p.fullscreen);
@@ -8448,22 +8449,22 @@ mod desktop_player_tests {
 
     #[test]
     fn very_narrow_desktop_still_fits_pause_time_and_more() {
-        let p = desktop_dense_plan(560.0, 44.0, 10.0, 110.5, true, true, false, true, true, true, true, true, true, false, false, false, false);
+        let p = desktop_dense_plan(560.0, 44.0, 10.0, 110.5, true, true, false, true, true, true, true, true, true, false, false, false, false, false);
         assert!(p.more);
         assert!(p.time);
         assert!(desktop_dense_plan_width(&p, 44.0, 10.0, 110.5, false) <= 560.0);
         // At an absurd width only the mandatory Pause pill, spacer and More pill remain.
-        let tiny = desktop_dense_plan(240.0, 44.0, 10.0, 110.5, true, true, false, true, true, true, true, true, true, false, false, false, false);
+        let tiny = desktop_dense_plan(240.0, 44.0, 10.0, 110.5, true, true, false, true, true, true, true, true, true, false, false, false, false, false);
         let expected = DesktopDensePlan { pause: true, more: true, more_label: false, ..Default::default() };
         assert_eq!(tiny, expected);
     }
 
     #[test]
     fn active_sleep_pill_is_budgeted() {
-        let wide = desktop_dense_plan(1544.0, 44.0, 10.0, 110.5, false, true, false, true, true, true, true, true, true, true, false, false, false);
+        let wide = desktop_dense_plan(1544.0, 44.0, 10.0, 110.5, false, true, false, true, true, true, true, true, true, true, false, false, false, false);
         assert!(wide.sleep && !wide.more);
         let bar_w = desktop_dense_plan_width(&wide, 44.0, 10.0, 110.5, true) - 1.0;
-        let tight = desktop_dense_plan(bar_w, 44.0, 10.0, 110.5, false, true, false, true, true, true, true, true, true, true, false, false, false);
+        let tight = desktop_dense_plan(bar_w, 44.0, 10.0, 110.5, false, true, false, true, true, true, true, true, true, true, false, false, false, false);
         assert!(tight.more);
         assert!(desktop_dense_plan_width(&tight, 44.0, 10.0, 110.5, true) <= bar_w);
     }
@@ -8472,12 +8473,12 @@ mod desktop_player_tests {
     fn a_phone_on_its_side_shows_every_control_without_more() {
         // 732pt: a Galaxy S25 on its side, clear of the camera on both sides. An episode with one to follow and a
         // sleep timer running is the widest row there is.
-        let p = desktop_dense_plan(732.0, 44.0, 8.0, 110.5, true, true, false, true, true, true, true, true, false, true, true, true, false);
+        let p = desktop_dense_plan(732.0, 44.0, 8.0, 110.5, true, true, false, true, true, true, true, true, false, true, true, true, false, false);
         assert!(!p.more, "{p:?}");
         assert!(!p.pause && !p.skips, "those are in the middle of the picture");
         assert!(p.tracks && p.speed && p.sources && p.episodes && p.sleep && p.aspect && p.pip && p.devices && p.next && p.mute);
         // Upright, the rest waits behind More and the row still fits.
-        let up = desktop_dense_plan(328.0, 44.0, 8.0, 110.5, true, true, false, true, true, true, true, true, false, false, true, true, false);
+        let up = desktop_dense_plan(328.0, 44.0, 8.0, 110.5, true, true, false, true, true, true, true, true, false, false, true, true, false, false);
         assert!(up.more && !up.mute);
         assert!(desktop_dense_plan_width(&up, 44.0, 8.0, 110.5, false) <= 328.0);
     }
@@ -8505,14 +8506,51 @@ mod tv_player_row_tests {
             for (show, sleeping) in [(false, false), (true, false), (true, true)] {
                 let time_w = player_time_width(time, tv_metrics::PLAYER_TIME);
                 let (btn, gap, secondary) = player_row_density(bar_w, true, false, time_w);
-                let p = desktop_dense_plan(bar_w, btn, gap, time_w, false, secondary, false, show, true, true, show, true, false, sleeping, false, false, true);
+                let p = desktop_dense_plan(bar_w, btn, gap, time_w, false, secondary, false, show, true, true, show, true, false, sleeping, false, false, true, false);
                 assert!(!p.more && !p.volume, "{time} show {show}: {p:?}");
-                assert!(p.pause && p.skips && p.mute && p.time && p.devices && p.tracks && p.speed && p.sources && p.sleep && p.aspect);
+                assert!(!p.mute, "the remote has it");
+                assert!(desktop_dense_plan(bar_w, btn, gap, time_w, false, secondary, false, show, true, true, show, true, false, sleeping, false, false, true, true).mute, "muted, it can be put back");
+                assert!(p.pause && p.skips && p.time && p.devices && p.tracks && p.speed && p.sources && p.sleep && p.aspect);
                 assert_eq!((p.next, p.episodes), (show, show));
                 assert!(desktop_dense_plan_width(&p, btn, gap, time_w, sleeping) <= bar_w);
             }
         }
     }
+}
+
+/// The volume over its button, where the row has no room for a slider: up is louder, and the icon under it mutes.
+fn volume_menu(p: &crate::Play, h: f32) -> El {
+    const INSET: f32 = 8.0;
+    // Shorter where the window is too low for all of it over the button.
+    let long = (h - 168.0).clamp(56.0, 132.0);
+    let max = p.volume_max();
+    let level = if p.muted { 0.0 } else { volume_fraction(p.volume, max) };
+    let travel = long - 2.0 * INSET;
+    let knob = INSET + travel * (1.0 - level);
+    let track = |y: f32, h: f32, ink: Color| el().pin(Some(20.0), Some(y), None, None).size(4.0, h).radius(2.0).fill(ink);
+    let slider = el().key("volume-menu-slider").size(44.0, long).cursor(Cursor::Pointer).label("Volume")
+        .on_drag(move |s: &mut State, d: &mut rune::Drag, _: &mut Tx| {
+            let target = volume_from_fraction(1.0 - (d.y - INSET) / travel, max);
+            if let Some(p) = &mut s.play {
+                p.shown_until = s.clock + 3.0;
+                p.adjust_volume(Some(target - p.volume));
+            }
+        })
+        .child(track(INSET, travel, white(0.25)))
+        .child(track(knob, INSET + travel - knob, Color::WHITE))
+        // 100%, where it goes on to twice that.
+        .child(if max > 1.5 { el().pin(Some(16.0), Some(long / 2.0 - 1.0), None, None).size(12.0, 2.0).fill(white(0.4)) } else { el() })
+        .child(el().pin(Some(15.0), Some(knob - 7.0), None, None).size(14.0, 14.0).radius(7.0).fill(Color::WHITE));
+    let mute = el().key("volume-menu-mute").size(44.0, 40.0).center().radius(20.0).hover_fill(white(0.12)).cursor(Cursor::Pointer)
+        .help(if p.muted { "Unmute (M)" } else { "Mute (M)" })
+        .on_press(|s: &mut State| if let Some(p) = &mut s.play { p.adjust_volume(None); p.shown_until = s.clock + 3.0; })
+        .child(icon(if p.muted || p.volume == 0.0 { &icons::MUTE } else { &icons::SOUND }, 20.0).color(c(0xF2F2F2)));
+    player_panel(col().key("volume-menu").anchored("player-mute", Side::Top, Align::Center, 8.0).w(56.0).py(8.0).gap(2.0).items_center().radius(28.0))
+        .role("dialog").label("Volume")
+        .modal(true, |s: &mut State| if let Some(p) = &mut s.play { p.player_menu = None; p.shown_until = s.clock + 3.0; })
+        .child(label(format!("{:.0}%", level * max * 100.0), 12.5, 600.0, white(0.85)))
+        .child(slider)
+        .child(mute)
 }
 
 /// The size a picture of shape `aspect` takes in `w` by `h`: all of it showing, or with `fill`, covering it.
@@ -8589,12 +8627,14 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
     let direct_cast = net::embedded();
     #[cfg(not(engine))]
     let direct_cast = false;
+    // Its remote has the volume: a TV has a button only while the app's own sound is down, to put it back.
+    let quiet = p.muted || p.volume < 0.99;
     let dense_plan = {
         let desktop_time_w = player_time_width(&player_time_text(dur, dur, live), 14.0);
         desktop_dense_plan(
             bar_w_early, btn, bar_gap, desktop_time_w, compact, row_secondary, live,
             !p.queue.is_empty(), direct_video, if live { s.can_choose_stream() } else { p.item.tmdb.is_some() }, live || p.item.show,
-            direct_cast, cfg!(not(target_os = "android")), s.sleep.is_some(), centre, direct_pip, tv,
+            direct_cast, cfg!(not(target_os = "android")), s.sleep.is_some(), centre, direct_pip, tv, quiet,
         )
     };
     let seek_w = bar_w_early;
@@ -9218,6 +9258,9 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
             .child(el().pin(Some(knob_x), Some(knob_y), None, None).size(10.0, 10.0).radius(5.0).fill(Color::WHITE)
                 .group_scale(if tv { 1.5 } else { 1.0 }))
     };
+    // With no room for the slider beside it, the button opens it.
+    let slider_in_row = dense_plan.volume;
+    let volume = if tv { "Turn the sound back up".to_string() } else if slider_in_row { volume } else { format!("Volume · {}%", if p.muted { 0.0 } else { (p.volume.min(volume_max) * 100.0).round() }) };
     if dense_plan.mute {
         buttons = buttons
             .child(
@@ -9231,9 +9274,15 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
                     btn,
                 )
                 .key("player-mute").tv()
-                .on_press(|s: &mut State| {
+                .on_press(move |s: &mut State, tx: &mut Tx| {
                     if let Some(p) = &mut s.play {
-                        p.adjust_volume(None);
+                        p.shown_until = s.clock + 3.0;
+                        if tv {
+                            // Back to full, and the button goes.
+                            (p.volume, p.muted) = (1.0, false);
+                            p.adjust_volume(Some(0.0));
+                            tx.focus("pause", true);
+                        } else if slider_in_row { p.adjust_volume(None); } else { p.toggle_menu(PlayerMenu::Volume); }
                     }
                 }),
             );
@@ -9543,6 +9592,9 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
                 .border(1.0, white(0.18))
                 .child(label(clock_text(f as f64 * dur), if tv { 11.0 } else { 13.0 }, 600.0, Color::WHITE)),
         );
+    }
+    if p.player_menu == Some(PlayerMenu::Volume) && dense_plan.mute && !dense_plan.volume && !tv {
+        root = root.child(volume_menu(p, h));
     }
     #[cfg(engine)]
     if p.stats_open_active() {

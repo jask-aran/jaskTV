@@ -219,6 +219,10 @@ pub(super) fn empty(core: &Core, key: &str, url: &str) -> bool {
     if !is_list(url) || live_pages::proven(core, key) {
         return false;
     }
+    // The player asks where it is, is told it's nowhere, and asks once more: one look answers both.
+    if live_pages::just_dead(core, key) {
+        return true;
+    }
     let found = glance(url, &agent_of(core, key)).0;
     if found.dead() {
         live_pages::found(core, key, found);
