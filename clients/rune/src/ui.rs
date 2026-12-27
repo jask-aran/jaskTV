@@ -8535,7 +8535,8 @@ fn live_mark(s: &State, p: &crate::Play, rewinds: bool, playing: bool, size: f32
 
 /// Where a live stream is in what's held of it, its right end being live: as a film's seek bar, over the last minutes. At
 /// least a minute wide, so it doesn't race along as a stream opens.
-fn live_bar(p: &crate::Play, (from, edge): (f64, f64), w: f32, h: f32, tv: bool) -> El {
+/// `changes`: how many seconds ago a programme began, which shows as a break. How far back it goes is before it.
+fn live_bar(p: &crate::Play, (from, edge): (f64, f64), changes: &[f64], w: f32, h: f32, tv: bool) -> El {
     let wide = (edge - from).max(60.0);
     let left = edge - wide;
     let place = move |at: f64| ((at - left) / wide).clamp(0.0, 1.0) as f32;
@@ -8547,7 +8548,7 @@ fn live_bar(p: &crate::Play, (from, edge): (f64, f64), w: f32, h: f32, tv: bool)
         let text = if edge - to < 3.0 { "Live".to_string() } else { format!("−{}", clock_text(edge - to)) };
         el().pin(Some((w * place(to) - 32.0).clamp(0.0, (w - 64.0).max(0.0))), Some(-22.0), None, None).size(64.0, 22.0).center().child(label(text, 12.5, 600.0, Color::WHITE))
     });
-    el().key("seek").w(w).h(h).cursor(Cursor::Pointer).focusable(tv).press_on_return().tv_inner_ring()
+    let bar = el().key("seek").w(w).h(h).cursor(Cursor::Pointer).focusable(tv).press_on_return().tv_inner_ring()
         .hover_group().hover_motion(rune::Curve::tween(0.14, rune::Easing::EASE_OUT), rune::Curve::tween(0.16, rune::Easing::EASE_OUT))
         .help(if tv { "Left/Right 10 seconds (hold to accelerate) · Down for controls" } else { "Go back in what has been on" })
         .on_pointer_move_local(|s: &mut State, e: rune::PointerEvent, tx: &mut Tx| {
@@ -8568,9 +8569,11 @@ fn live_bar(p: &crate::Play, (from, edge): (f64, f64), w: f32, h: f32, tv: bool)
         .child(part(0.0, 1.0, white(0.14)))
         .child(part(start, 1.0, white(0.3)))
         .child(part(start, at.max(start), Color::WHITE))
+        .children(changes.iter().map(|ago| el().pin(Some(w * place(edge - ago) - 1.5), Some((h - 10.0) / 2.0), None, None).size(3.0, 10.0).radius(1.5).fill(black(0.75))))
         .child(el().pin(Some((w * at - knob / 2.0).clamp(0.0, (w - knob).max(0.0))), Some((h - knob) / 2.0), None, None).size(knob, knob).radius(knob / 2.0)
             .fill(Color::WHITE).shadow(2.0, 6.0, black(0.65)).group_scale(if tv { 1.5 } else { 1.2 }))
-        .children(tip)
+        .children(tip);
+    row().gap(8.0).items_center().child(label(format!("−{}", clock_text(edge - from)), if tv { tv_metrics::PLAYER_TIME } else { 12.5 }, 500.0, white(0.6))).child(bar)
 }
 
 /// The volume over its button, where the row has no room for a slider: up is louder, and the icon under it mutes.
@@ -9599,7 +9602,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
             let strip = live::player_strip(s, bar_w, if tv { 0.85 } else if phone { 0.88 } else { 1.0 });
             // Only what's held, however little that is of a game, so it's short and ends at live. A channel that is recorded
             // has its programme to go about in instead.
-            let short = span.filter(|_| !live::recorded(s)).map(|span| live_bar(p, span, (seek_w - 150.0).clamp(60.0, 320.0), seek_h, tv));
+            let short = span.filter(|_| !live::recorded(s)).map(|span| live_bar(p, span, &live::changes(s, span.1 - span.0), (seek_w - 210.0).clamp(60.0, 320.0), seek_h, tv));
             bottom.children(strip).child(row().gap(12.0).items_center().children(short).child(live_mark(s, p, span.is_some(), playing, if tv { tv_metrics::PLAYER_TIME } else { 14.0 }, seek_h))
                 .children(live::from_start(s, if tv { tv_metrics::PLAYER_TIME } else { 13.0 }, seek_h)))
         } else {

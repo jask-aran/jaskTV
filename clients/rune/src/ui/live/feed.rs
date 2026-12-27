@@ -247,6 +247,8 @@ pub(crate) struct Card {
     pub key: String, pub name: String, pub logo: Option<String>,
     /// The stream its past programmes play from, and how many days back they go.
     pub archive: Option<(String, i64)>,
+    /// What was on in the last hours, of a recorded channel that's playing.
+    pub earlier: Vec<Prog>,
     /// Its streams, the first to try first.
     pub keys: Vec<String>,
     /// From an hour ago to some hours on.

@@ -19,7 +19,7 @@ use feed::*;
 // By name: the library has a Card too, and two globs with one name are neither.
 use feed::Card;
 use parts::*;
-pub(crate) use player::{on_now_open, opening, player_strip, recorded, from_start, player_title, ways_out};
+pub(crate) use player::{on_now_open, opening, player_strip, recorded, from_start, changes, player_title, ways_out};
 pub(crate) use streams::Offer;
 pub(super) use streams::sheet;
 use streams::{holds, menu, open_menu, Choice, Sheet};

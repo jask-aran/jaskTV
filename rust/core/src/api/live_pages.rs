@@ -420,9 +420,12 @@ impl<'a> Shown<'a> {
         self.all.lineup.place(i).is_some_and(|p| !p.2)
     }
 
-    /// Its programmes from an hour ago, from the first guide with anything still to come. The version shown for the
+    /// Its programmes from an hour ago.
+    fn programmes(&self, i: usize) -> &'a [Programme] { self.programmes_since(i, HOUR) }
+
+    /// From `back` ago, from the first guide with anything still to come. The version shown for the
     /// rest may have none where another does.
-    fn programmes(&self, i: usize) -> &'a [Programme] {
+    fn programmes_since(&self, i: usize, back: i64) -> &'a [Programme] {
         let others = self.all.lineup.place(i).filter(|p| p.2 && !self.all.channels[i].key.contains(":call:"));
         let others = others.map_or(&[][..], |p| &p.1.channels[1..]);
         std::iter::once(&i)
@@ -430,7 +433,7 @@ impl<'a> Shown<'a> {
             .flat_map(|&c| &self.all.channels[c].guides)
             .filter_map(|g| self.stations.iter().find_map(|s| s.schedules.get(g)))
             .find(|l| l.last().is_some_and(|p| p.1 > self.now))
-            .map_or(&[], |l| &l[l.partition_point(|p| p.1 <= self.now - HOUR)..])
+            .map_or(&[], |l| &l[l.partition_point(|p| p.1 <= self.now - back)..])
     }
 
     fn showing(&self, i: usize) -> Option<&'a Programme> {
@@ -629,6 +632,10 @@ pub(super) fn channel(core: &Core, key: Option<&String>, stream: Option<&String>
         .map(|i| json!({"key": all.channels[i].key, "name": shown.name(i)}))
         .collect();
     let mut card = shown.card(at, None);
+    // A recorded channel can be gone back in while it plays: what was on before.
+    if all.channels[at].archive.is_some() {
+        card["earlier"] = json!(shown.programmes_since(at, 5 * HOUR).iter().filter(|p| p.1 <= shown.now).collect::<Vec<_>>());
+    }
     card["streams"] = json!(streams);
     card["countries"] = json!(places.len());
     card["sisters"] = json!(sisters);

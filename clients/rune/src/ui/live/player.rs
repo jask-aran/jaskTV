@@ -326,52 +326,102 @@ pub(crate) fn player_strip(s: &State, w: f32, k: f32) -> Option<El> {
     if s.playing_game().is_some() { return None; }
     let card = s.playing_channel()?;
     let (on, next) = around(&card.on, now());
+    let after = |out: El| match next { Some(n) => out.child(label(format!("Next: {}, {}", n.2, clock(n.0)), 13.0 * k, 400.0, white(0.75)).truncate()), None => out };
+    if let Some(r) = recording(s) { return Some(after(col().key("player-programme").w(w).gap(4.0 * k).child(recorded_bar(s, &r, w, k)))); }
     let x = on?;
     let time = |t: i64| label(clock(t), 12.5 * k, 500.0, white(0.75));
-    let line = if recorded(s) { recorded_bar(s, x, w - 150.0 * k) } else { el().grow(1.0).child(bar(done_bar(now(), x), 4.0)) };
-    let mut out = col().key("player-programme").w(w).gap(6.0 * k)
-        .child(row().w_full().gap(12.0 * k).items_center().child(time(x.0)).child(line).child(time(x.1)));
-    if let Some(n) = next { out = out.child(label(format!("Next: {}, {}", n.2, clock(n.0)), 13.0 * k, 400.0, white(0.75)).truncate()); }
-    Some(out)
+    let out = col().key("player-programme").w(w).gap(6.0 * k)
+        .child(row().w_full().gap(12.0 * k).items_center().child(time(x.0)).child(el().grow(1.0).child(bar(done_bar(now(), x), 4.0))).child(time(x.1)));
+    Some(after(out))
 }
 
-/// The programme on a channel its provider records, and the recording's key: it can be gone about in from its start.
-fn recording(s: &State) -> Option<(&Card, &Prog, String)> {
+/// A channel its provider records, as far back as its bar goes.
+struct Recorded<'a> {
+    card: &'a Card,
+    key: &'a str,
+    /// What was and is on, in order; the guide may have gaps.
+    on: Vec<&'a Prog>,
+    from: i64,
+    to: i64,
+}
+
+/// How far back the bar goes, unless what's on began before that. What was on earlier is in the Guide.
+const BACK: i64 = 3 * HOUR;
+
+fn recording(s: &State) -> Option<Recorded<'_>> {
     let card = s.playing_channel()?;
-    let x = around(&card.on, now()).0?;
     let (key, days) = card.archive.as_ref()?;
-    (now() - x.0 < days * DAY).then(|| (card, x, key.clone()))
+    let (now, oldest) = (now(), now() - days * DAY);
+    let current = around(&card.on, now).0;
+    let mut on: Vec<&Prog> = card.earlier.iter().chain(&card.on).filter(|x| x.0 >= oldest && x.0 <= now && (x.0 >= now - BACK || x.1 > now)).collect();
+    on.sort_by_key(|x| x.0);
+    on.dedup_by_key(|x| x.0);
+    let from = on.first().map_or(now - BACK, |x| x.0);
+    Some(Recorded { card, key, on, from, to: current.map_or(now, |x| x.1) })
 }
 pub(crate) fn recorded(s: &State) -> bool { recording(s).is_some() }
 
-/// The programme's bar, where it's recorded: how far it is shown, up to now, and pressing goes there.
-fn recorded_bar(s: &State, x: &Prog, w: f32) -> El {
-    let (start, long) = (x.0, (x.1 - x.0).max(1));
+/// What was on a recorded channel, up to the end of what is: a piece for each programme, with the time each began. How far
+/// it is shown is white, and pressing goes there. The pointer says what was on, and when.
+fn recorded_bar(s: &State, r: &Recorded, w: f32, k: f32) -> El {
+    let (from, long, live) = (r.from, (r.to - r.from).max(1), now());
     let behind = s.play.as_ref().and_then(|p| p.behind(s.clock)).unwrap_or(0.0);
-    let part = |t: i64| ((t - start) as f32 / long as f32).clamp(0.0, 1.0);
-    let (live, at) = (part(now()), part(now() - (behind * 1000.0) as i64));
-    let tip = s.play.as_ref().and_then(|p| p.hover_at).filter(|f| *f <= live).map(|f| el().pin(Some((w * f - 40.0).clamp(0.0, (w - 80.0).max(0.0))), Some(-22.0), None, None).size(80.0, 22.0).center()
-        .child(label(clock(start + (f64::from(f) * long as f64) as i64), 12.5, 600.0, Color::WHITE)));
-    let part = |to: f32, ink: Color| el().pin(Some(0.0), Some(10.0), None, None).size(w * to, 4.0).radius(2.0).fill(ink);
-    el().key("programme-bar").w(w).h(24.0).cursor(Cursor::Pointer).help("Go back in this programme").hover_group()
-        .on_pointer_move_local(|s: &mut State, e: rune::PointerEvent, tx: &mut Tx| {
+    let shown = live - (behind * 1000.0) as i64;
+    let x = |t: i64| ((t - from) as f32 / long as f32).clamp(0.0, 1.0) * w;
+    // Pieces: the programmes, and what's between them.
+    let mut cuts: Vec<i64> = r.on.iter().flat_map(|p| [p.0, p.1]).filter(|t| *t > from && *t < r.to).collect();
+    cuts.push(from);
+    cuts.push(r.to);
+    cuts.sort_unstable();
+    // Two guides' times a minute apart are one change.
+    cuts.dedup_by(|b, a| *b - *a < 2 * MIN);
+    let mut bar = el().key("programme-bar").w(w).h(24.0).cursor(Cursor::Pointer).hover_group();
+    for c in cuts.windows(2) {
+        let (a, b) = (x(c[0]), (x(c[1]) - if c[1] < r.to { 3.0 } else { 0.0 }).max(x(c[0]) + 1.0));
+        let part = |to: i64, ink: Color| { let end = x(to).min(b); (end > a).then(|| el().pin(Some(a), Some(10.0), None, None).size(end - a, 4.0).radius(2.0).fill(ink)) };
+        bar = bar.children(part(r.to, white(0.16))).children(part(live, white(0.36))).children(part(shown, Color::WHITE));
+    }
+    let tip = s.play.as_ref().and_then(|p| p.hover_at).map(|f| from + (f64::from(f) * long as f64) as i64).filter(|t| *t <= live).map(|t| {
+        let what = r.on.iter().find(|p| p.0 <= t && p.1 > t).map(|p| format!("{}  ·  {}", clock(t), p.2)).unwrap_or_else(|| clock(t));
+        let wide = 260.0f32.min(w);
+        el().pin(Some((x(t) - wide / 2.0).clamp(0.0, w - wide)), Some(-22.0), None, None).size(wide, 22.0).center().child(label(what, 12.5, 600.0, Color::WHITE).truncate())
+    });
+    let bar = bar.on_pointer_move_local(|s: &mut State, e: rune::PointerEvent, tx: &mut Tx| {
             tx.instant();
             if let Some(p) = s.play.as_mut().filter(|_| e.w > 0.0) { p.hover_at = Some((e.x / e.w).clamp(0.0, 1.0)); }
         })
         .on_hover_change(|s: &mut State, on: bool, _: &mut Tx| if let Some(p) = s.play.as_mut().filter(|_| !on) { p.hover_at = None; })
         .on_drag(move |s: &mut State, d: &mut rune::Drag, _: &mut Tx| {
-            if d.w > 0.0 && d.phase == rune::Phase::Up { s.go_in_programme(start + (f64::from((d.x / d.w).clamp(0.0, 1.0)) * long as f64) as i64); }
+            if d.w > 0.0 && d.phase == rune::Phase::Up { s.go_in_programme(from + (f64::from((d.x / d.w).clamp(0.0, 1.0)) * long as f64) as i64); }
         })
-        .child(part(1.0, white(0.16))).child(part(live, white(0.36))).child(part(at, Color::WHITE))
-        .child(el().pin(Some((w * at - 6.0).clamp(0.0, (w - 12.0).max(0.0))), Some(6.0), None, None).size(12.0, 12.0).radius(6.0).fill(Color::WHITE).group_scale(1.2))
-        .children(tip)
+        .child(el().pin(Some((x(shown) - 6.0).clamp(0.0, (w - 12.0).max(0.0))), Some(6.0), None, None).size(12.0, 12.0).radius(6.0).fill(Color::WHITE).group_scale(1.2))
+        .children(tip);
+    // The times where there's room: both ends first, then each change.
+    let wide = 64.0 * k;
+    let mut taken: Vec<f32> = Vec::new();
+    let mut times = el().w(w).h(15.0 * k);
+    for t in [from, r.to].into_iter().chain(cuts.iter().copied().filter(|t| *t > from && *t < r.to)) {
+        let at = (x(t) - if t == from { 0.0 } else if t == r.to { wide } else { wide / 2.0 }).clamp(0.0, (w - wide).max(0.0));
+        if taken.iter().any(|o| (o - at).abs() < wide) { continue; }
+        taken.push(at);
+        let l = label(clock(t), 11.5 * k, 500.0, white(0.7));
+        times = times.child(row().pin(Some(at), Some(0.0), None, None).w(wide).child(if t == from { l } else if t == r.to { l.align(Align::End) } else { l.align(Align::Center) }.w(wide)));
+    }
+    col().w(w).child(bar).child(times)
 }
 
 /// "From the start", for a recorded channel: what a remote has instead of pressing along the bar.
 pub(crate) fn from_start(s: &State, size: f32, h: f32) -> Option<El> {
-    let start = recording(s)?.1.0;
+    let start = recording(s)?.on.last().filter(|x| x.1 > now())?.0;
     Some(row().key("player-start").h(h).px(12.0).radius(h / 2.0).items_center().fill(white(0.16)).hover_fill(white(0.28)).cursor(Cursor::Pointer).tv()
         .on_press(move |s: &mut State| s.go_in_programme(start)).child(label("From the start", size, 600.0, white(0.95))))
+}
+
+/// When, in the last `seconds`, a programme began on the channel that's playing: seconds ago.
+pub(crate) fn changes(s: &State, seconds: f64) -> Vec<f64> {
+    let Some(card) = s.playing_channel() else { return vec![] };
+    let now = now();
+    card.on.iter().map(|x| (now - x.0) as f64 / 1000.0).filter(|ago| *ago > 0.0 && *ago < seconds).collect()
 }
 
 /// The last minutes may not be in a recording yet.
@@ -384,7 +434,13 @@ impl State {
         let span = self.play.as_ref().and_then(|p| p.live_span(self.clock));
         if behind < 3.0 { return self.go_live(); }
         if let Some((from, edge)) = span.filter(|(from, edge)| edge - behind >= *from || now() - at < RECORDED_AFTER) { return self.seek_to((edge - behind).max(from)); }
-        let Some((title, channel, start, end, key)) = recording(self).map(|(card, x, key)| (x.2.clone(), card.name.clone(), x.0, x.1, key)) else { return };
+        let Some((title, channel, start, end, key)) = recording(self).map(|r| {
+            let x = r.on.iter().find(|x| x.0 <= at && x.1 > at);
+            // Where the guide says nothing: from the half hour, for two.
+            let from = at.div_euclid(30 * MIN) * 30 * MIN;
+            let (title, start, end) = x.map_or_else(|| (r.card.name.clone(), from, from + 2 * HOUR), |x| (x.2.clone(), x.0, x.1));
+            (title, r.card.name.clone(), start, end, r.key.to_string())
+        }) else { return };
         let back = self.live.offer.clone();
         self.play_past(&title, &channel, &key, start, end, at - start);
         self.live.return_to = back;
