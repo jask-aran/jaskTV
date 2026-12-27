@@ -11028,7 +11028,7 @@ fn text_field(edit: &rune::TextEdit, key: &'static str, hint: &str, pick: fn(&mu
 /// Prefs::welcomed, so this never comes back.
 fn welcome_page(s: &State, w: f32, h: f32) -> El {
     let (tv, phone) = (on_tv(), !on_tv() && w < 560.0);
-    let k = if tv { 0.85 } else { 1.0 };
+    let k: f32 = if tv { 0.85 } else { 1.0 };
     let short = h < 620.0;
     let wide = if phone { (w - 48.0).max(240.0) } else { (620.0 * k).min(w - 48.0) };
     // The drawing has empty room above and under the letters.

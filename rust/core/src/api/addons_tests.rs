@@ -109,7 +109,8 @@ fn films() -> String {
             let head = |n: &str, v: &str| tiny_http::Header::from_bytes(n, v).unwrap();
             let bytes = |total: u64| tiny_http::Response::from_string("x").with_status_code(206).with_header(head("Content-Type", "video/mp4")).with_header(head("Content-Range", &format!("bytes 0-0/{total}")));
             let to = |at: &str| tiny_http::Response::from_string("").with_status_code(302).with_header(head("Location", at));
-            let _ = r.respond(match r.url() {
+            let url = r.url().to_string();
+            let _ = r.respond(match url.as_str() {
                 "/film" => bytes(5_000_000_000),
                 "/moved" => to("/film"),
                 "/removed" => to("videos/failed_infringement_v3.mp4"),
