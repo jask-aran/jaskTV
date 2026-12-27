@@ -119,8 +119,12 @@ pub(super) fn page(s: &State, w: f32, h: f32) -> El {
     let mut page = scroll_page(p, if p.phone() { 14.0 } else { 18.0 }).child(top(s, p));
     if let Some(words) = waiting(g) { return page.child(blank(p, words)); }
     let only = g.only.as_deref();
-    // A phone goes back by the month: its week is always this one.
-    let week = if p.phone() { 0 } else { g.week };
+    if g.span == Span::Season {
+        remote_top(s, false);
+        return page.child(super::season::season_page(s, p));
+    }
+    // A phone goes back by the month, but for a race weekend, which has a page: its week is always this one.
+    let week = if p.phone() && !only.is_some_and(|k| g.is_meeting(k)) { 0 } else { g.week };
     let weekend = only.filter(|k| g.is_meeting(k)).map(|k| g.weekend(k, week)).unwrap_or_default();
     remote_top(s, g.span == Span::Week && weekend.is_empty() && week == 0);
     if g.span == Span::Month { return page.child(super::month::month_page(s, p)); }
@@ -153,9 +157,17 @@ fn idle(g: &Guide) -> Option<String> {
     Some(format!("{} has nothing on this week.", g.sport_info(key)?.label))
 }
 
-/// Week and Month, as one small switch; Week, from another one, is this week again. A phone has [`calendar`] instead.
-fn spans(s: &State) -> El {
-    row().h(36.0).padding(3.0).radius(11.0).items_center().fill(white(0.08)).children([("Week", Span::Week), ("Month", Span::Month)].map(|(name, to)| {
+/// Week, Month and Season, as one small switch; Week, from another one, is this week again. A phone has [`calendar`] and
+/// [`phone_spans`] instead.
+fn spans(s: &State) -> El { switch_spans(s, &[("Week", Span::Week), ("Month", Span::Month), ("Season", Span::Season)]) }
+
+/// Over a phone's month or season: which of them, and the way back to its week.
+pub(super) fn phone_spans(s: &State, p: Page) -> El {
+    row().w(p.width).items_center().child(switch_spans(s, &[("Month", Span::Month), ("Season", Span::Season)])).child(el().grow(1.0)).child(calendar(s))
+}
+
+fn switch_spans(s: &State, names: &[(&'static str, Span)]) -> El {
+    row().h(36.0).padding(3.0).radius(11.0).items_center().fill(white(0.08)).children(names.iter().copied().map(|(name, to)| {
         let on = s.live.span == to;
         lit(el().key(format!("sport-span-{name}")).h_full().px(13.0).radius(8.0).center().cursor(Cursor::Pointer).fill(white(if on { 0.2 } else { 0.0 })).hover_fill(white(if on { 0.24 } else { 0.08 })).press_fill(white(0.28))
             .child(lit_ink(label(name, 13.5, 600.0, if on { Color::WHITE } else { c(0xB9B5B0) }))), on).stop()
@@ -164,7 +176,7 @@ fn spans(s: &State) -> El {
 }
 
 /// Weeks before and after this one the schedule is worth showing for.
-const WEEKS: std::ops::RangeInclusive<i64> = -52..=51;
+pub(super) const WEEKS: std::ops::RangeInclusive<i64> = -52..=51;
 
 /// The week before and the week after.
 fn turns(s: &State) -> El {
@@ -181,12 +193,12 @@ fn turns(s: &State) -> El {
     }))
 }
 
-/// A phone's way between its week and the month.
-pub(super) fn calendar(s: &State) -> El {
-    let on = s.live.span == Span::Month;
-    el().key("sport-span-Month").size(44.0, 58.0).radius(13.0).center().cursor(Cursor::Pointer).label(if on { "Back to the week" } else { "Show the month" })
+/// A phone's way between its week and the month or season.
+fn calendar(s: &State) -> El {
+    let on = s.live.span != Span::Week;
+    el().key(if on { "sport-span-Week" } else { "sport-span-Month" }).size(44.0, 58.0).radius(13.0).center().cursor(Cursor::Pointer).label(if on { "Back to the week" } else { "Show the month" })
         .fill(if on { c(PAPER) } else { white(0.0) }).press_fill(if on { white(0.8) } else { white(0.16) }).child(icon(&icons::CALENDAR, 21.0).color(if on { Color::BLACK } else { c(0xC9C5C0) }))
-        .stop().on_press(move |s: &mut State, tx: &mut Tx| { s.live.span = if on { Span::Week } else { Span::Month }; s.live.month_day = None; tx.scroll_to_y("page", 0.0); tx.instant(); })
+        .stop().on_press(move |s: &mut State, tx: &mut Tx| { s.live.span = if on { Span::Week } else { Span::Month }; (s.live.week, s.live.month_day) = (0, None); tx.scroll_to_y("page", 0.0); tx.instant(); })
 }
 
 /// One of the week's rows for a remote (`nav_grid`), listed in the order the page shows them.
@@ -214,7 +226,7 @@ fn remote_top(s: &State, on_now: bool) {
     // As `top` has them: a stop that isn't there would hold the remote up.
     let sports = g.sports_shown().into_iter().map(|(info, _)| format!("sport-{}", info.key));
     let line = (0..3).map(|i| format!("live-tab-{i}")).chain(["sport-all".to_string()]).chain(sports).chain(["sport-choose".to_string()])
-        .chain((g.span == Span::Week).then_some(["week-back".to_string(), "week-on".to_string()]).into_iter().flatten()).chain(["Week", "Month"].map(|n| format!("sport-span-{n}"))).collect();
+        .chain((g.span == Span::Week).then_some(["week-back".to_string(), "week-on".to_string()]).into_iter().flatten()).chain(["Week", "Month", "Season"].map(|n| format!("sport-span-{n}"))).collect();
     remote_row(s, "live-tabs".into(), line, None, None);
     if !on_now { return; }
     let now = g.on(g.today(), g.only.as_deref()).into_iter().filter(|e| e.live).flat_map(|e| [Some(format!("now-{}", e.id)), e.best().map(|_| format!("now-play-{}", e.id))]).flatten().collect();
@@ -246,7 +258,7 @@ fn top(s: &State, p: Page) -> El {
     // More sports than fit go sideways; room for a stop's ring, which the row would cut off.
     let sports = row().key("sport-chips").grow(1.0).shrink().min_w(0.0).scroll_x().gap(2.0).padding(5.0).my(-5.0).ml(-5.0).items_center().children(list);
     let tabs = switch(s).map(|t| row().gap(8.0).items_center().child(t).child(el().size(1.0, 22.0).fill(white(0.2))));
-    ends(row().w(p.width).gap(12.0).items_center().children(tabs).child(sports).children((g.span == Span::Week).then(|| turns(s))).child(spans(s)), "live-tab-0".into(), "sport-span-Month".into())
+    ends(row().w(p.width).gap(12.0).items_center().children(tabs).child(sports).children((g.span == Span::Week).then(|| turns(s))).child(spans(s)), "live-tab-0".into(), "sport-span-Season".into())
 }
 
 fn nothing_followed(s: &State, p: Page) -> El {

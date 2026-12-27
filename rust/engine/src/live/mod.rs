@@ -8,6 +8,7 @@
 //!  - [`channels`]: one [`channels::LiveChannel`] per real channel, holding all its copies.
 //!  - [`lineup`]: the channels each country knows, in its order, and which of the provider's are they.
 //!  - [`schedule`]: the sports schedules, read into [`events::SportEvent`]s.
+//!  - [`season`]: a sport's whole season: rounds, winners, tables, playoffs.
 //!  - [`events`]: whether a slot name or programme title names an event, and when it is on.
 //!  - [`find`]: the join: [`find::Listing`]s, each with its ways to watch, strongest evidence first.
 //!
@@ -21,6 +22,7 @@ pub mod identity;
 pub mod lineup;
 pub mod names;
 pub mod schedule;
+pub mod season;
 
 #[cfg(test)]
 mod real_data;

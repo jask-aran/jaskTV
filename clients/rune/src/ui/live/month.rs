@@ -34,9 +34,9 @@ pub(super) fn month_page(s: &State, p: Page) -> El {
             .stop().on_press(move |s: &mut State, tx: &mut Tx| if can { s.live.month += by; s.live.month_day = None; tx.instant(); })
     };
     let head = row().w(p.width).gap(8.0).items_center().child(label(name, if p.phone() { 20.0 } else { 24.0 }, 700.0, c(INK))).child(el().grow(1.0))
-        .child(turn("month-back", -1, &icons::CHEVRON_LEFT)).child(turn("month-on", 1, &icons::CHEVRON_RIGHT)).children(p.phone().then(|| super::sport::calendar(s)));
+        .child(turn("month-back", -1, &icons::CHEVRON_LEFT)).child(turn("month-on", 1, &icons::CHEVRON_RIGHT));
     let note = load_note(g.months.get(&first));
-    let mut page = col().key(format!("month-page-{first}")).w(p.width).gap(12.0).child(head);
+    let mut page = col().key(format!("month-page-{first}")).w(p.width).gap(12.0).children(p.phone().then(|| super::sport::phone_spans(s, p))).child(head);
     let day_w = (p.width / 7.0).floor();
     let names = row().w(p.width).children((0..7).map(|n| { let d = weekday(n - 3); el().w(day_w).px(if p.phone() { 0.0 } else { 10.0 }).child(label(if p.phone() { &d[..1] } else { &d[..3] }, 13.0, 600.0, c(DIM)).w_full().align(if p.phone() { Align::Center } else { Align::Start })) }));
     let mut grid = col().w(p.width).child(names.pb(8.0));

@@ -11,6 +11,7 @@ mod month;
 mod parts;
 mod player;
 mod preview;
+mod season;
 mod sport;
 mod streams;
 mod whatson;
@@ -132,7 +133,7 @@ struct Draft { sports: Vec<String>, teams: Vec<String>, regions: Vec<String> }
 
 /// How much of the calendar the Sport tab shows.
 #[derive(Clone, Copy, Default, PartialEq)]
-enum Span { #[default] Week, Month }
+enum Span { #[default] Week, Month, Season }
 
 /// A game or programme that has just started and was asked about.
 struct Banner { title: String, note: String, offer: Offer, until: f64 }
@@ -158,6 +159,11 @@ pub(crate) struct Guide {
     month: i64,
     month_day: Option<i64>,
     months: HashMap<i64, (f64, Option<Vec<Event>>)>,
+    /// The Season view: how many seasons back it is, which of a race series' tables shows, and each season read (when), by
+    /// its sport and how far back it is.
+    season_back: i64,
+    season_table: usize,
+    seasons: HashMap<(String, i64), (f64, Option<Season>)>,
     /// When a phone's day strip was last pressed: the page then moves by itself, and which day it passes isn't news.
     day_pressed: f64,
     chosen: Option<String>,
@@ -1126,6 +1132,11 @@ impl Guide {
         self.chosen = page.strip_prefix("game:").map(str::to_string);
         // "week:<weeks ahead>", -1 for the last.
         self.week = page.strip_prefix("week:").and_then(|n| n.parse().ok()).unwrap_or(0);
+        // "season:<sport>:<seasons back>", either left out.
+        if let Some(rest) = page.strip_prefix("season") {
+            self.span = Span::Season;
+            for x in rest.split(':').filter(|x| !x.is_empty()) { match x.parse() { Ok(n) => self.season_back = n, Err(_) => self.only = Some(x.to_string()) } }
+        }
         // "month:<months ahead>:<day of it>": the Month view, with that day open.
         if let Some(rest) = page.strip_prefix("month") {
             let mut n = rest.split(':').skip(1).filter_map(|x| x.parse::<i64>().ok());
@@ -1183,6 +1194,7 @@ impl State {
         if matches!(g.tab(), View::Sport) && !g.sport_pending && clock >= g.sport_at { self.load_sport(); }
         if matches!(self.live.tab(), View::Sport) && self.live.span == Span::Month && self.live.sport.loaded { self.load_month(month_first(day_of(self.live.now), self.live.month)); }
         if matches!(self.live.tab(), View::Sport) && self.live.span == Span::Week && self.live.week != 0 && self.live.sport.loaded { for m in self.live.week_months() { self.load_month(m); } }
+        if matches!(self.live.tab(), View::Sport) && self.live.span == Span::Season && self.live.sport.loaded { self.load_seasons(); }
         self.load_open_game();
         let g = &mut self.live;
         if matches!(g.tab(), View::Tv) && !g.tv_pending && clock >= g.tv_at { self.load_tv(); }
@@ -1727,7 +1739,9 @@ mod tests {
             assert_eq!(at(&rt, "live-tab-0"), Some(first));
             rt.update(|s, tx| { s.live.span = Span::Month; tx.instant(); });
             for _ in 0..5 { rt.frame(1.0 / 60.0); }
-            assert!(at(&rt, "month-on").is_some_and(|r| r[0] + r[2] < at(&rt, "sport-span-Month").unwrap()[0]));
+            // The way back to the week stands where the way here did.
+            let back = at(&rt, "sport-span-Week").expect("the way back");
+            assert!(back[0] + back[2] <= w && at(&rt, "month-on").is_some_and(|r| r[0] + r[2] <= w) && at(&rt, "sport-span-Season").is_some_and(|r| r[0] + r[2] < back[0]));
             // Inside a game the wordmark is back.
             rt.update(|s, tx| s.live_view(View::Game("g0".into()), tx));
             for _ in 0..5 { rt.frame(1.0 / 60.0); }
@@ -1777,6 +1791,38 @@ mod tests {
         }
         assert_eq!((month_name(month_first(20_818, 0)).1, month_name(month_first(20_818, 2)).1), ("2026-12".into(), "2027-02".into()));
         assert_eq!([-1, -12].map(|n| month_name(month_first(20_818, n)).1), ["2026-11", "2025-12"]);
+    }
+
+    /// A season of races has every round and its winner, and a league's its playoffs; a round goes to its week. Winners wait
+    /// to be asked for while scores are hidden.
+    #[test]
+    fn a_season_has_its_rounds_and_playoffs() {
+        for size in [(1440.0, 1000.0), (412.0, 892.0)] {
+            let mut rt = runtime(View::Sport, size, |g| {
+                let sport = |key: &str, meeting: bool| SportInfo { key: key.into(), label: key.to_uppercase(), season: true, meeting, ..Default::default() };
+                g.sport = SportFeed { loaded: true, followed: vec!["f1".into(), "nba".into()], sports: vec![sport("f1", true), sport("nba", false)], ..Default::default() };
+                g.sport_at = f64::MAX;
+                g.span = Span::Season;
+                let round = |n: i64| Round { title: format!("Round {n}"), start: g.now + (n - 10) * 7 * DAY, end: g.now + (n - 10) * 7 * DAY, over: n < 10, winner: (n < 10).then(|| "A Driver".into()), ..Default::default() };
+                let side = |n: i64| Club { id: format!("nba:{n}"), short: format!("Team {n}"), score: Some(n.to_string()), ..Default::default() };
+                let series = |a: i64, b: i64| Some(Series { round: "A round".into(), sides: vec![side(a), side(b)], won: Some(0), end: g.now - 30 * DAY });
+                let f1 = Season { label: "2026".into(), rounds: (0..20).map(round).collect(), ..Default::default() };
+                let nba = Season { label: "2025–26".into(), parts: vec![Part { name: "Playoffs".into(), start: g.now - 60 * DAY, end: g.now - 20 * DAY }], bracket: vec![vec![series(1, 2), None], vec![series(1, 3)]], champions: vec![Champion { name: "Team 1".into(), ..Default::default() }], ..Default::default() };
+                for back in [0, 1] { g.seasons.insert(("f1".into(), back), (f64::MAX, Some(f1.clone()))); g.seasons.insert(("nba".into(), back), (f64::MAX, Some(nba.clone()))); }
+            });
+            let show = |rt: &mut rune::Runtime<State>, only: Option<&str>| { rt.update(|s, tx| { s.live.only = only.map(str::to_string); s.live.span = Span::Season; tx.instant(); }); for _ in 0..5 { rt.frame(1.0 / 60.0); } };
+            show(&mut rt, None);
+            assert_eq!(["lane-f1", "lane-nba", "soon-f1"].map(|k| rt.presented(k).is_some()), [size.0 > 1000.0; 3]);
+            show(&mut rt, Some("nba"));
+            assert!(rt.presented(if size.0 > 1000.0 { "series-1-0" } else { "series-0" }).is_some());
+            show(&mut rt, Some("f1"));
+            let r = rt.presented("round-1").expect("a round").0;
+            rt.pointer_move(r[0] + 12.0, r[1] + 12.0);
+            rt.pointer_down(r[0] + 12.0, r[1] + 12.0);
+            rt.pointer_up(r[0] + 12.0, r[1] + 12.0);
+            for _ in 0..10 { rt.frame(1.0 / 60.0); }
+            assert!(rt.state.live.span == Span::Week && rt.state.live.week == -9);
+        }
     }
 
     /// The week before is what happened in it, out of its month's schedule; Week is this one again.
@@ -1951,8 +1997,8 @@ mod tests {
         // The line over the week: the tabs, the sports, the way to choose them, and the spans.
         rt.update(|_, tx| tx.focus_when_shown("live-tab-2", true));
         for _ in 0..10 { rt.frame(1.0 / 60.0); }
-        let along: Vec<_> = (0..8).map(|_| press(&mut rt, rune::Key::Right)).collect();
-        assert_eq!(along, ["sport-all", "sport-nba", "sport-choose", "week-back", "week-on", "sport-span-Week", "sport-span-Month", "sport-span-Month"]);
+        let along: Vec<_> = (0..9).map(|_| press(&mut rt, rune::Key::Right)).collect();
+        assert_eq!(along, ["sport-all", "sport-nba", "sport-choose", "week-back", "week-on", "sport-span-Week", "sport-span-Month", "sport-span-Season", "sport-span-Season"]);
         rt.update(|_, tx| tx.focus_when_shown("cell-g2", true));
         for _ in 0..10 { rt.frame(1.0 / 60.0); }
         assert_eq!(press(&mut rt, rune::Key::Right), "cell-g3");

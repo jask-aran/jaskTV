@@ -12,6 +12,7 @@ use jasktv_engine::live::{
     classify::region_label,
     events::{self, sport_by_key, SportEvent, DAY, LOGOS as LEAGUE_LOGOS, SPORTS},
     find::{Finder, Listing, Titles},
+    season,
     identity::{self, Identities},
     schedule::{self, Feed},
 };
@@ -507,6 +508,48 @@ impl WhatsOn {
         Some(json!({"listings": out, "partial": missing}))
     }
 
+    /// Downloads what isn't here of `feeds`; whether any wouldn't come. What didn't isn't tried again for a while.
+    fn bring(&self, feeds: &[Feed]) -> bool {
+        let mut refused = self.refused.lock().unwrap().clone();
+        self.fetch(feeds, &mut refused);
+        let missing = feeds.iter().any(|f| modified(&self.path(f)).is_none());
+        self.refused.lock().unwrap().extend(refused);
+        missing
+    }
+
+    /// A sport's season on now or next, or one `back` before it: asked for by the page that shows it.
+    pub(super) fn season(&self, sport: Option<&String>, back: Option<&String>) -> Option<Value> {
+        let sport = sport_by_key(sport?).filter(|s| season::has_season(s))?;
+        let back = back.and_then(|b| b.parse::<i64>().ok()).unwrap_or(0).clamp(0, 10);
+        let now = now_ms();
+        let copy = |name: &str| self.copy(&Feed { name: name.into(), url: String::new(), fresh_minutes: 0 });
+        let calendars = |years: &[i64]| -> Vec<Feed> { years.iter().filter_map(|y| season::calendar_feed(sport, *y)).collect() };
+        let mut missing = false;
+        let year = if season::by_rounds(sport) {
+            let (y, m, _) = events::date(now / DAY);
+            let year = if m >= 9 {
+                missing |= self.bring(&calendars(&[y, y + 1]));
+                season::round_year(sport, y, &copy, now)
+            } else {
+                y
+            } - back;
+            missing |= self.bring(&calendars(&[year]));
+            year
+        } else {
+            let today = schedule::feeds(sport, now).into_iter().nth(1)?;
+            self.bring(std::slice::from_ref(&today));
+            season::league_year(&self.copy(&today)?)? - back
+        };
+        // Few leagues have every part: one that isn't there is no reason to ask again.
+        let (parts, rest): (Vec<Feed>, Vec<Feed>) = season::feeds(sport, year).into_iter().partition(|f| f.name.starts_with("part-"));
+        self.bring(&parts);
+        missing |= self.bring(&rest);
+        missing |= self.bring(&season::playoff_feeds(sport, &season::parts(sport, year, &copy), now));
+        let mut v = json!(season::season(sport, year, &copy, now));
+        v["partial"] = json!(missing);
+        Some(v)
+    }
+
     /// One game in full: its box score, the sides' last games and who is out. Half a megabyte at the source, so only for
     /// a game someone has opened, and only what's shown of it is kept.
     pub(super) fn game(&self, id: Option<&String>) -> Option<Value> {
@@ -774,7 +817,7 @@ mod tests {
 fn sports() -> Value {
     let one = |s: &jasktv_engine::live::events::Sport| {
         json!({
-            "key": s.key, "label": s.label, "colour": s.colour, "teams": s.has_teams(), "away_first": s.away_first(),
+            "key": s.key, "label": s.label, "colour": s.colour, "teams": s.has_teams(), "season": season::has_season(s), "away_first": s.away_first(),
             "meeting": s.shape == jasktv_engine::live::events::Shape::Meeting,
             "logo": s.logo.map(|l| if l.starts_with("https:") { crate::images::web(l) } else { format!("{LEAGUE_LOGOS}{l}") }),
             "group": s.group(),

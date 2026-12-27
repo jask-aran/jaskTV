@@ -356,9 +356,10 @@ pub struct Table {
 pub fn tables(sport: &Sport, text_of: &[u8]) -> Option<Vec<Table>> {
     const COLUMNS: &[(&str, &str)] = &[
         ("gamesPlayed", "P"), ("wins", "W"), ("ties", "D"), ("losses", "L"), ("otLosses", "OTL"), ("winPercent", "PCT"),
-        ("gamesBehind", "GB"), ("pointDifferential", "+/-"), ("points", "PTS"),
+        ("gamesBehind", "GB"), ("pointDifferential", "+/-"), ("points", "PTS"), ("championshipPts", "PTS"),
     ];
     let shown: &[&str] = match sport.key {
+        _ if sport.shape == Shape::Meeting => &["championshipPts"],
         "nba" | "mlb" => &["wins", "losses", "winPercent", "gamesBehind"],
         "nfl" => &["wins", "losses", "ties", "winPercent"],
         "nhl" => &["gamesPlayed", "wins", "losses", "otLosses", "points"],
@@ -399,16 +400,16 @@ pub fn tables(sport: &Sport, text_of: &[u8]) -> Option<Vec<Table>> {
     Some(found.into_iter().map(table).collect())
 }
 
-fn list(v: &Value) -> &[Value] {
+pub(super) fn list(v: &Value) -> &[Value] {
     v.as_array().map_or(&[], Vec::as_slice)
 }
-fn text(v: &Value) -> Option<&str> {
+pub(super) fn text(v: &Value) -> Option<&str> {
     v.as_str().map(str::trim).filter(|s| !s.is_empty() && *s != "null")
 }
-fn owned(v: &Value) -> Option<String> {
+pub(super) fn owned(v: &Value) -> Option<String> {
     text(v).map(str::to_string)
 }
-fn id(v: &Value) -> String {
+pub(super) fn id(v: &Value) -> String {
     v.as_str().map_or_else(|| v.to_string(), str::to_string)
 }
 fn colour(v: &Value) -> Option<String> {
@@ -416,7 +417,7 @@ fn colour(v: &Value) -> Option<String> {
     (hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit())).then(|| hex.to_lowercase())
 }
 /// A competitor (or a team in a list or a table), with its score.
-fn side(sport: &Sport, v: &Value) -> Side {
+pub(super) fn side(sport: &Sport, v: &Value) -> Side {
     let team = [&v["team"], &v["athlete"]].into_iter().find(|t| t.is_object()).unwrap_or(v);
     let number = [&team["id"], &v["id"]].into_iter().find(|i| i.is_string() || i.is_number());
     let score = &v["score"];
