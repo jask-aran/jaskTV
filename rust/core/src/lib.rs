@@ -2932,7 +2932,7 @@ fn settings_section(settings: &std::collections::BTreeMap<String, Value>) -> Str
             (
                 "stremioAddons",
                 "Stremio add-ons",
-                text("stremioAddons").or(Some("None".into())),
+                count("stremioAddons", "added").or(Some("None".into())),
             ),
         ],
     );

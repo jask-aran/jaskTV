@@ -1,0 +1,170 @@
+use super::*;
+
+fn key(text: &str) -> Key {
+    Key::parse(text).expect(text)
+}
+
+#[test]
+fn an_address_is_read_however_it_was_copied() {
+    let want = "https://a.example/keys=1|x/manifest.json";
+    for given in [want, " https://a.example/keys=1|x/manifest.json\n", "stremio://a.example/keys=1|x/manifest.json", "https://a.example/keys=1|x/configure",
+        "https://a.example/keys=1|x/", "https://web.stremio.com/#/addons?addon=https%3A%2F%2Fa.example%2Fkeys%3D1%7Cx%2Fmanifest.json"] {
+        assert_eq!(address(given).as_deref(), Ok(want), "{given}");
+    }
+    assert_eq!(address("https://a.example/manifest.json?token=1").as_deref(), Ok("https://a.example/manifest.json?token=1"));
+    for bad in ["", "a.example", "ftp://a.example/manifest.json", "https://", "https://a b/manifest.json"] {
+        assert!(address(bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn the_android_apps_list_is_read_and_shows_no_address() {
+    let addons = read_list(&json!([{ "manifestUrl": "https://user:pw@a.example/secret/manifest.json", "name": "One" }, { "manifestUrl": "nonsense", "name": "Two" }, { "name": "Three" }]));
+    assert_eq!(addons.len(), 1);
+    assert_eq!((addons[0].name.as_str(), addons[0].host()), ("One", "a.example"));
+    assert!(!addons[0].id.contains("secret") && addons[0].id.len() == 10);
+}
+
+#[test]
+fn only_an_addon_with_streams_is_taken() {
+    assert_eq!(named(&json!({ "id": "x", "name": " Good ", "resources": ["catalog", "stream"] })).as_deref(), Ok("Good"));
+    assert_eq!(named(&json!({ "id": "x", "name": "Good", "resources": [{ "name": "stream", "types": ["movie"] }] })).as_deref(), Ok("Good"));
+    assert!(named(&json!({ "id": "x", "name": "Lists", "resources": ["catalog", "meta"] })).unwrap_err().contains("Lists has no streams"));
+    assert!(named(&json!({ "hello": 1 })).is_err());
+    assert!(named(&Value::Null).is_err());
+}
+
+fn answer(link: &str) -> Value {
+    json!({ "streams": [
+        { "name": "[RD+] Some\n4k HDR", "title": "Film.2024.2160p.HDR.mkv\n👤 12 💾 14.5 GB ⚙️ X", "url": format!("https://d.example/{link}/1"), "behaviorHints": { "bingeGroup": "some|4k|hdr", "filename": "Film.2024.2160p.HDR.mkv" } },
+        { "name": "[RD download] Some\n4k", "title": "Film.2024.2160p.REMUX.mkv\n💾 60 GB", "url": format!("https://d.example/{link}/2"), "behaviorHints": { "bingeGroup": "some|4k", "filename": "Film.2024.2160p.REMUX.mkv" } },
+        { "name": "Some\n1080p", "description": "Film.2024.1080p.mkv", "url": format!("https://d.example/{link}/3"), "behaviorHints": { "bingeGroup": "some|1080p", "filename": "Film.2024.1080p.mkv", "videoSize": 5000 } },
+        { "name": "Some\n720p", "title": "Film 720p", "infoHash": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "fileIdx": 1, "sources": ["tracker:udp://t.example:1", "dht:x"] },
+        { "name": "Page", "externalUrl": "https://shop.example" }, { "name": "Tube", "ytId": "abc" }, { "name": "File", "url": "file:///etc/passwd" }
+    ] })
+}
+
+#[test]
+fn an_answer_becomes_sources() {
+    let s = read_streams(&answer("a"));
+    assert_eq!(s.len(), 4, "pages, videos and odd addresses are left out");
+    assert_eq!((s[0].version.as_str(), s[0].quality, s[0].seeders, s[0].size), ("4K HDR", 400, Some(12), Some(14_500_000_000)));
+    assert!(s[1].waiting && !s[0].waiting);
+    assert_eq!((s[2].version.as_str(), s[2].size), ("1080p", Some(5000)));
+    assert!(!s[3].plays());
+    let magnet = s[3].magnet.as_deref().unwrap();
+    assert!(magnet.starts_with("magnet:?xt=urn:btih:aaaa") && magnet.contains("&tr=udp%3A%2F%2Ft.example%3A1") && !magnet.contains("dht"));
+    // Two that say the same of themselves still have keys of their own.
+    let twins = read_streams(&json!({ "streams": [{ "name": "A", "url": "https://a.example/1" }, { "name": "A", "url": "https://a.example/2" }] }));
+    assert_ne!(twins[0].pick, twins[1].pick);
+    assert!(read_streams(&Value::Null).is_empty() && read_streams(&json!({ "streams": "no" })).is_empty());
+}
+
+#[test]
+fn headers_can_not_carry_anything_else() {
+    let s = read_streams(&json!({ "streams": [
+        { "name": "A", "url": "https://a.example/1.mp4", "behaviorHints": { "proxyHeaders": { "request": { "Referer": "https://a.example", "Host": "evil", "X-Bad": "a\r\nb: c", "Range": "bytes=0-1" } } } },
+        { "name": "B", "url": "https://a.example/1.m3u8", "behaviorHints": { "proxyHeaders": { "request": { "Referer": "x" } } } },
+        { "name": "C", "url": "https://a.example/1.m3u8?x=1" } ] }));
+    assert_eq!(s.iter().map(|s| s.pick.len()).count(), 2, "pieces that need headers can't be played");
+    assert_eq!(s[0].headers, [("Referer".to_string(), "https://a.example".to_string())]);
+    assert!(s[1].pieces);
+}
+
+#[test]
+fn a_key_finds_its_stream_or_the_nearest() {
+    let first = read_streams(&answer("a"));
+    let later = read_streams(&answer("b"));
+    let got = |pick: &str, from: &[Stream]| choose(from.iter(), pick).and_then(|s| s.url.clone());
+    assert_eq!(got(&first[2].pick, &later).as_deref(), Some("https://d.example/b/3"), "the same file, by its new link");
+    // The next episode has other files: the same version of it.
+    assert_eq!(got(&key("add|x|show:1:1:1|4.g.f").follow(1, 2).pick, &later).as_deref(), Some("https://d.example/b/1"), "no such group: the same resolution, ready ones first");
+    let group = first[2].pick.rsplit_once('.').unwrap().0;
+    assert_eq!(got(&format!("{group}."), &later).as_deref(), Some("https://d.example/b/3"));
+    assert_eq!(got("h0", &later).as_deref(), Some("https://d.example/b/1"), "the best there is, not one still to be fetched");
+    assert_eq!(got("h1080", &later).as_deref(), Some("https://d.example/b/3"), "the best this screen shows");
+    assert_eq!(got("h0", &later[3..]), None, "a bare torrent isn't a link");
+}
+
+#[test]
+fn keys_read_back_and_know_their_version() {
+    for text in ["add|ab12|movie:157336|4.aa.bb", "add|any|show:1396:1:3|h2160"] {
+        assert_eq!(key(text).text(), text);
+    }
+    for bad in ["movie|a|1", "add|a|movie:1", "add|a|movie:x|p", "add|a|show:1:2|p", "add|a|movie:1:2|p", "add||movie:1|p", "add|a|movie:0|p", "add|a|movie:1|p|q"] {
+        assert!(Key::parse(bad).is_none(), "{bad}");
+    }
+    let film = "add|a|movie:1|4.g.f";
+    assert!(pref_matches(film, film) && !pref_matches(film, "add|a|movie:1|4.g.other") && !pref_matches(film, "movie|a|1"));
+    let first = "add|a|show:1:1:1|4.g.f";
+    assert!(pref_matches(first, "add|a|show:1:1:2|4.g.other"), "a show's set source is its version");
+    assert!(!pref_matches(first, "add|a|show:1:1:1|4.g.other"), "but one file of the episode it was set on");
+    assert!(!pref_matches(first, "add|a|show:1:1:2|3.g.f") && !pref_matches(first, "add|b|show:1:1:2|4.g.f"));
+}
+
+#[test]
+fn episodes_that_were_on_can_be_played_and_go_on_where_they_were() {
+    let season = json!({ "episodes": [{ "episode_number": 1, "air_date": "2020-01-01", "name": "One" }, { "episode_number": 2, "air_date": "2020-01-08" },
+        { "episode_number": 3, "air_date": "2099-01-01" }, { "episode_number": 4, "air_date": null }] });
+    let mut positions = serde_json::Map::new();
+    positions.insert("add|a|show:7:1:1|4.g.f".into(), json!({ "p": 1000, "d": 2000, "t": 5 }));
+    positions.insert("add|a|show:7:1:1|3.g.f".into(), json!({ "p": 1, "d": 2000, "t": 4 }));
+    positions.insert("add|a|show:8:1:2|3.g.f".into(), json!({ "p": 1, "d": 2000, "t": 9 }));
+    let known = positions_of(&positions, true, 7);
+    let follow = known[&Some((1, 1))].0.clone();
+    let list = |follow: Option<&Key>| list_episodes(7, &[(1, &season)], &known, follow, SourcePolicy::default(), "2026-12-27");
+    let keys = |v: Vec<Value>| v.iter().map(|e| e["mediaKey"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    assert_eq!(keys(list(Some(&follow))), ["add|a|show:7:1:1|4.g.f", "add|a|show:7:1:2|4.g."]);
+    assert_eq!(keys(list(None))[1], "add|any|show:7:1:2|h0");
+    assert_eq!(list(None)[0]["position"]["p"], 1000);
+}
+
+/// A small add-on: its links are new at each request, and it counts them.
+fn fake(status: u16) -> (String, Arc<Mutex<Vec<String>>>) {
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", server.server_addr());
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let log = asked.clone();
+    std::thread::spawn(move || {
+        for r in server.incoming_requests() {
+            log.lock().unwrap().push(r.url().to_string());
+            let n = log.lock().unwrap().len();
+            let _ = r.respond(tiny_http::Response::from_string(answer(&format!("n{n}")).to_string()).with_status_code(status));
+        }
+    });
+    (base, asked)
+}
+
+#[test]
+fn addons_are_asked_once_and_a_broken_one_hides_nothing() {
+    let (good, asked) = fake(200);
+    let (broken, _) = fake(500);
+    let (none, _) = fake(404);
+    let all = || [(&good, "Good"), (&broken, "Broken"), (&none, "None")].iter().map(|(b, n)| Addon::new(&format!("{b}/k/manifest.json?t=1"), n).unwrap()).collect::<Vec<_>>();
+    let addons = Addons::default();
+    let find = |ask: bool| addons.find_in(all(), true, 7, Some((1, 2)), ask, || Some("tt77".into()));
+    let before = find(false);
+    assert!(!before.whole && before.streams.is_empty(), "nothing is asked unless wanted");
+    let found = find(true);
+    assert_eq!(found.streams.iter().map(|(a, s)| (a.name.as_str(), s.len())).collect::<Vec<_>>(), [("Good", 4), ("None", 0)]);
+    assert_eq!(found.silent, ["Broken"]);
+    assert_eq!(*asked.lock().unwrap(), ["/k/stream/series/tt77:1:2.json?t=1"]);
+    assert_eq!(find(true).streams[0].1[0].url.as_deref(), Some("https://d.example/n1/1"), "its answer is kept");
+    assert_eq!(asked.lock().unwrap().len(), 1);
+    assert!(addons.find_in(all(), false, 7, None, true, || None).streams.is_empty(), "without an IMDb id there is nothing to ask");
+}
+
+#[test]
+fn a_long_answer_is_cut_but_not_what_was_used() {
+    let many: Vec<Value> = (0..40).map(|i| json!({ "name": "A\n1080p", "title": format!("Film {i} 1080p"), "url": format!("https://a.example/{i}") }))
+        .chain([json!({ "name": "A\n720p", "title": "Film 720p", "url": "https://a.example/x" })]).collect();
+    let s = read_streams(&json!({ "streams": many }));
+    assert_eq!(shown(s.iter(), |_| false).len(), 13);
+    assert!(shown(s.iter(), |x| x.file == "Film 30 1080p").iter().any(|x| x.file == "Film 30 1080p"));
+}
+
+#[test]
+fn a_renamed_file_is_told_by_its_release() {
+    let s = read_streams(&json!({ "streams": [{ "name": "A", "title": "Film 1968 2160p HDR10\n👤 4", "url": "https://a.example/1", "behaviorHints": { "filename": "Film 1968.mkv" } }] }));
+    assert_eq!((s[0].file.as_str(), s[0].quality), ("Film 1968 2160p HDR10", 400));
+}

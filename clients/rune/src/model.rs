@@ -354,7 +354,7 @@ pub struct Copy {
 #[serde(default)]
 pub struct Source {
     pub key: String,
-    /// "server", "playlist" or "torrent".
+    /// "server", "jellyfin", "playlist", "addon" or "torrent".
     pub origin: String,
     /// "Your server", the playlist's name, or the torrent's indexer.
     pub from: String,
@@ -372,6 +372,8 @@ pub struct Source {
     pub container: Option<String>,
     /// A torrent of a whole season or show, from which the server takes this episode.
     pub pack: bool,
+    /// An add-on's, which its service still has to fetch: playing it starts that.
+    pub waiting: bool,
     pub position: Option<Position>,
     pub probe: Option<Probe>,
     pub stream: bool,
@@ -407,6 +409,13 @@ pub struct Sources {
     pub sources: Vec<Source>,
     /// "off" (no Prowlarr), "not asked", or "done".
     pub torrents: String,
+    /// The Stremio add-ons: "off" (none added), "not asked", or "done".
+    pub addons: String,
+    /// Add-ons that didn't answer, and those with nothing but torrents, which need a home server to play.
+    #[serde(rename = "silentAddons")]
+    pub silent_addons: Vec<String>,
+    #[serde(rename = "torrentAddons")]
+    pub torrent_addons: Vec<String>,
     /// Copies of this title (and episode) core is queuing, downloading or failed on, with progress and errors.
     pub saving: Vec<DownloadItem>,
 }
@@ -576,6 +585,31 @@ pub struct TitlePage {
     pub episodes: Vec<Episode>,
     pub continuation: Option<Watching>,
     pub recommended: Option<Watching>,
+    /// There are Stremio add-ons, so there can be more sources than the copies here.
+    pub addons: bool,
+}
+
+/// One of the user's Stremio add-ons (/api/addons). Its address stays in core: it often holds keys.
+#[derive(Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct Addon { pub id: String, pub name: String, pub host: String }
+
+#[derive(Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct Addons {
+    pub addons: Vec<Addon>,
+    /// Whether there is a TMDB key, which finding a title's streams needs.
+    pub tmdb: bool,
+}
+
+/// The key that plays another episode as `key` plays its own, from the same add-on in the same version. None for a key
+/// that isn't an add-on's episode.
+pub fn follow_addon(key: &str, season: i64, episode: i64) -> Option<String> {
+    let mut parts = key.strip_prefix("add|")?.split('|');
+    let (addon, title, pick) = (parts.next()?, parts.next()?, parts.next()?);
+    let tmdb = title.strip_prefix("show:")?.split(':').next()?;
+    let pick = pick.rsplit_once('.').map_or(pick.to_string(), |(version, _)| format!("{version}."));
+    Some(format!("add|{addon}|show:{tmdb}:{season}:{episode}|{pick}"))
 }
 
 #[derive(Deserialize, Clone, Debug, Default, PartialEq)]
@@ -607,6 +641,13 @@ impl TitlePage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_next_episode_stays_with_its_addon() {
+        assert_eq!(follow_addon("add|ab|show:7:1:1|4.g.f", 1, 2).as_deref(), Some("add|ab|show:7:1:2|4.g."));
+        assert_eq!(follow_addon("add|any|show:7:1:9|h1080", 2, 1).as_deref(), Some("add|any|show:7:2:1|h1080"));
+        assert!(follow_addon("ep|a|1/2", 1, 2).is_none() && follow_addon("add|ab|movie:7|4.g.f", 1, 2).is_none());
+    }
 
     #[test]
     fn shelf_wire_format_and_equality_unchanged() {

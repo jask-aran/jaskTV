@@ -17,6 +17,10 @@ impl Default for SourcePolicy {
 }
 
 impl SourcePolicy {
+    pub fn for_height(height: i64) -> Self {
+        Self { height, ..Default::default() }
+    }
+
     pub fn from_query(query: &HashMap<String, String>) -> Self {
         Self {
             height: query
@@ -75,6 +79,8 @@ impl SourcePolicy {
         } else {
             1
         };
+        // A set source comes before everything, one its service still has to fetch after.
+        let lang = if row["set"] == true { -1 } else if row["waiting"] == true { lang + 2 } else { lang };
         (
             lang,
             tier,

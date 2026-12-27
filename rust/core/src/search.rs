@@ -166,6 +166,11 @@ impl Search {
         !self.prowlarr_url().is_empty() && !self.prowlarr_key().is_empty()
     }
 
+    /// Whether a torrent can be played here: with a TorrServer that core runs, or one the user named.
+    pub fn can_play(&self) -> bool {
+        self.can_search() || self.services.manages(crate::services::Kind::TorrServer) || !self.torrserver_is_here()
+    }
+
     /// Prowlarr by IMDb id first (exact); by title too when that finds little.
     fn find(&self, kind: &str, imdb: &str, season: u32, episode: u32) -> Vec<Release> {
         if self.prowlarr_url().is_empty() || self.prowlarr_key().is_empty() {

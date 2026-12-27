@@ -294,7 +294,7 @@ fn devices(s: &State) -> Option<El> {
 // ---- Playlists & services ----------------------------------------------------------------------------------------
 
 fn sources(s: &State) -> Vec<El> {
-    vec![section("Playlists", playlists(s)), section("Jellyfin", jellyfin(s)), section("Film and show details", keys(s))]
+    vec![section("Playlists", playlists(s)), section("Jellyfin", jellyfin(s)), section("Stremio add-ons", addons(s)), section("Film and show details", keys(s))]
 }
 
 fn playlists(s: &State) -> Vec<El> {
@@ -343,6 +343,33 @@ fn add_playlist(s: &State) -> Vec<El> {
         inset(fields),
         inset(row().gap(10.0).child(main_button("add-playlist", "Add playlist", |s, _| s.add_playlist())).child(button("cancel-playlist", "Cancel", |s, _| s.adding_playlist = false))),
     ]
+}
+
+fn addons(s: &State) -> Vec<El> {
+    let known = s.addons.as_ref().map_or(&[][..], |a| &a.addons[..]);
+    let mut rows: Vec<El> = known.iter().map(|a| {
+        let (ask, gone) = (a.id.clone(), a.id.clone());
+        if s.settings_remove.as_deref() == Some(a.id.as_str()) {
+            return setting(&format!("Remove {}?", a.name), Some("From all your devices"), row().gap(8.0)
+                .child(button(format!("addon-remove-{}", a.id), "Cancel", |s, _| s.settings_remove = None))
+                .child(main_button(format!("addon-gone-{}", a.id), "Remove", move |s, _| { s.settings_remove = None; s.addon_action("remove", serde_json::json!({ "id": gone })); })));
+        }
+        setting(&a.name, Some(&a.host), button(format!("addon-remove-{}", a.id), "Remove", move |s, _| s.settings_remove = Some(ask.clone())))
+    }).collect();
+    if !known.is_empty() && s.addons.as_ref().is_some_and(|a| !a.tmdb) {
+        rows.push(inset(small("Add-ons need a TMDB key, below, to know which film or episode to look for.")));
+    }
+    rows.push(setting(if known.is_empty() { "No add-ons yet" } else { "Another add-on" }, Some("Its streams are offered on each film and episode"), opener("addon", s, "Add")));
+    if s.settings_form == Some("addon") {
+        rows.push(inset(col().w_full().gap(8.0)
+            .child(row().w_full().child(text_field(&s.addon_edit, "addon-address", "https://…/manifest.json", |s| &mut s.addon_edit)))
+            .child(row().pt(2.0).child(main_button("addon-add", if s.addon_busy { "Adding…" } else { "Add add-on" }, |s, _| {
+                let address = s.addon_edit.text.trim().to_string();
+                s.addon_action("add", serde_json::json!({ "address": address }));
+            })))));
+    }
+    if let Some(note) = &s.addon_note { rows.push(inset(small(note.clone()))); }
+    rows
 }
 
 fn jellyfin(s: &State) -> Vec<El> {

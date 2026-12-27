@@ -5306,7 +5306,14 @@ fn play_title(s: &mut State, item: &Playing, episode: Option<(i64, i64)>) {
     let next = if !item.next.is_empty() { item.next.clone() } else { match (episode, &o.page) {
         (Some(key), Some(page)) => page.merged().into_iter()
             .skip_while(|(e, _)| (e.season, e.episode) != key).skip(1)
-            .map(|(e, _)| playing(&o.card, &e)).collect(),
+            .map(|(e, _)| {
+                let mut next = playing(&o.card, &e);
+                // Chosen from an add-on: the episodes after it are played the same way, if it was chosen for that.
+                if next.media_key.starts_with("add|") {
+                    if let Some(key) = crate::model::follow_addon(&item.media_key, e.season, e.episode) { next.media_key = key; }
+                }
+                next
+            }).collect(),
         _ => vec![],
     }};
     s.play(item.clone(), next);
@@ -5491,7 +5498,10 @@ fn play_buttons(
     } else { 150.0 };
     // A show's top button opens the show-wide overview; a movie's opens its own sheet directly.
     let show_card = card.show;
-    let sources_label = if show_card { "Show sources".to_string() } else { format!("Sources · {count}") };
+    // Of a show only add-ons have, there is no whole to look over: they are asked about one episode.
+    let only_addons = page.addons && page.own.is_empty() && page.episodes.iter().all(|e| e.media_key.starts_with("add|"));
+    let show_card = show_card && !only_addons;
+    let sources_label = if show_card { "Show sources".to_string() } else if page.addons { "Sources".to_string() } else { format!("Sources · {count}") };
     let play_width = if card.tmdb.is_some() && phone { (width - source_width - 10.0).max(0.0) }
         else if phone { width } else if on_tv() { tv_metrics::TITLE_PLAY_W } else { 310.0 };
     // Strong white primary pill: the one action that starts playback.
@@ -5599,6 +5609,7 @@ fn up_next_index<T>(items: &[T], position: impl Fn(&T) -> &Option<Position>, wat
 /// As the Android app on wide screens: the seasons in a column (poster, name, watched), the chosen season's episodes
 /// beside it in two columns of tiles (still with progress, number and title, up next or watched, two lines of plot).
 fn episodes(s: &State, eps: &[(Episode, usize)], season: i64, downloaded_only: bool, card: &Card, details: Option<&Details>, w: f32) -> El {
+    let addons = s.open.last().and_then(|o| o.page.as_ref()).is_some_and(|p| p.addons);
     // Download state indexed once for this view (done=1, downloading=2), instead of each
     // `downloaded_episode`/`downloading_episode` call rescanning every download per episode.
     let mut dl_index: std::collections::HashMap<(i64, i64), u8> = std::collections::HashMap::new();
@@ -5754,14 +5765,16 @@ fn episodes(s: &State, eps: &[(Episode, usize)], season: i64, downloaded_only: b
                 s.play_nav_sound(0);
                 tx.instant();
             });
-        if *copies == 1 || card.tmdb.is_none() { return tile.child(play); }
+        if (*copies == 1 && !addons) || card.tmdb.is_none() { return tile.child(play); }
         let choose = row().key(format!("ep-sources-{}-{}", e.season, e.episode)).self_center()
             .h(if on_tv() { tv_metrics::EP_SOURCE_H } else if compact() { 40.0 } else { 36.0 }).px(if on_tv() { 10.0 } else { 9.0 }).gap(4.0).radius(if on_tv() { 19.0 } else { 18.0 }).items_center().fill(white(0.08)).hover_fill(white(0.18))
             .border_gradient(1.0, white(0.25), white(0.16)).no_focus_ring().focus_fill(white(0.16)).cursor(Cursor::Pointer)
-            .label(format!("{copies} sources for {}", e.label)).help(format!("Sources · {copies}")).focusable(true).press_on_return()
+            .label(if addons { format!("Sources for {}", e.label) } else { format!("{copies} sources for {}", e.label) })
+            .help(if addons { "Sources".to_string() } else { format!("Sources · {copies}") }).focusable(true).press_on_return()
             .tv().on_press(move |s: &mut State| s.show_sources(episode))
-            .child(icon(&icons::LAYERS, if on_tv() { 14.0 } else { 16.0 }).color(Color::WHITE))
-            .child(label(copies.to_string(), if on_tv() { tv_metrics::CAPTION } else { 12.0 }, 600.0, c(0xE8E8E8)));
+            .child(icon(&icons::LAYERS, if on_tv() { 14.0 } else { 16.0 }).color(Color::WHITE));
+        // How many there are isn't known before the add-ons are asked.
+        let choose = if addons { choose } else { choose.child(label(copies.to_string(), if on_tv() { tv_metrics::CAPTION } else { 12.0 }, 600.0, c(0xE8E8E8))) };
         tile.pr(10.0).child(play).child(choose)
     }));
     if phone {
@@ -6079,7 +6092,7 @@ fn source_details(
 
     let mut origin = match src.origin.as_str() {
         "server" => "Your server".to_string(), "jellyfin" => "Jellyfin".to_string(),
-        "playlist" => "From your playlists".to_string(), "torrent" => "Torrent".to_string(),
+        "playlist" => "From your playlists".to_string(), "addon" => "Stremio add-on".to_string(), "torrent" => "Torrent".to_string(),
         other => other.to_string(),
     };
     if !src.from.trim().is_empty() && !(src.origin == "server" && src.from == "Your server") {
@@ -6407,7 +6420,7 @@ fn sources_sheet(
     let searching = list.is_some_and(|l| l.torrents == "not asked");
     let sub = [
         card.show.then(|| card.title.clone()),
-        list.map(|_| format!("{} versions", all.len())),
+        list.filter(|l| !(all.is_empty() && l.addons == "not asked")).map(|_| format!("{} versions", all.len())),
     ]
     .into_iter()
     .flatten()
@@ -6419,19 +6432,22 @@ fn sources_sheet(
         ("Your server", count("server"), "server"),
         ("Jellyfin", count("jellyfin"), "jellyfin"),
         ("Playlists", count("playlist"), "playlist"),
+        ("Add-ons", count("addon"), "addon"),
         ("Torrents", count("torrent"), "torrent"),
     ];
+    let asking = list.is_some_and(|l| l.addons == "not asked");
+    const TORRENTS: usize = 5;
     // The filter row only earns its height when it offers a real choice: with a single origin
     // besides All there is nothing to filter between, so the sheet stays compact.
     let visible_filters: Vec<usize> = filters.iter().enumerate()
-        .filter(|(i, (_, n, _))| *i == 0 || *n > 0 || (*i == 4 && searching))
+        .filter(|(i, (_, n, _))| *i == 0 || *n > 0 || (*i == TORRENTS && searching))
         .map(|(i, _)| i).collect();
     // Scrollable: five origin chips with counts exceed a phone-width panel (~400pt+).
     let mut chips = row().gap(6.0).items_center().scroll_x().pl(if short { 16.0 } else { 20.0 }).pr(if short { 16.0 } else { 20.0 }).pt(if on_tv() { TV_RING_ROW_PY } else { 0.0 }).pb(6.0);
     for &i in &visible_filters {
         let (name, n, _) = filters[i];
         let on = s.source_filter as usize == i;
-        let show_counts = !(i == 4 && searching);
+        let show_counts = !(i == TORRENTS && searching);
         let mut chip = el().key(format!("src-filter-{i}")).h(if on_tv() { tv_metrics::SHEET_CHIP_H } else if compact() { 36.0 } else { 28.0 }).px(if on_tv() { 14.0 } else { 12.0 }).radius(if on_tv() { 19.0 } else { 14.0 }).center().cursor(Cursor::Pointer)
             .fill(if on { Color::WHITE } else { white(0.1) }).hover_fill(if on { Color::WHITE } else { white(0.18) })
             .tv().focus_fill(if on { black(0.10) } else { white(0.16) })
@@ -6516,7 +6532,7 @@ fn sources_sheet(
                     ordered = reordered;
                 }
             }
-            if shown.is_empty() {
+            if shown.is_empty() && !(asking && want == "all") {
                 body = body.child(
                     label(
                         if searching && want == "torrent" {
@@ -6547,6 +6563,7 @@ fn sources_sheet(
                         "server" => "On your server",
                         "jellyfin" => "On Jellyfin",
                         "playlist" => "From your playlists",
+                        "addon" => "From your add-ons",
                         _ => "Torrents · through your server",
                     };
                     body = body.child(
@@ -6559,6 +6576,16 @@ fn sources_sheet(
                 let download = source_download(s, &l.saving, src, card, sheet.episode);
                 let is_default = default_key.as_deref() == Some(src.key.as_str());
                 body = body.child(source_line(s, card, src, is_default, sheet.episode, short, download.as_ref(), show_from, panel_narrow));
+            }
+            if want == "all" {
+                let names = |l: &[String]| l.join(" and ");
+                let said = if asking { Some("Asking your add-ons…".to_string()) }
+                    else if !l.silent_addons.is_empty() { Some(format!("{} didn’t answer", names(&l.silent_addons))) }
+                    else if !l.torrent_addons.is_empty() { Some(format!("{} only has torrents for this. They play through a home server.", names(&l.torrent_addons))) }
+                    else { None };
+                if let Some(said) = said {
+                    body = body.child(label(said, 12.0, 500.0, c(0x9A9A9A)).wrap().px(12.0).pt(12.0));
+                }
             }
             if searching && want == "all" {
                 body = body.child(
@@ -7557,7 +7584,8 @@ fn source_line(s: &State, card: &Card, src: &Source, is_default: bool, episode: 
         }
     }
     if let Some(cn) = src.container.as_deref().filter(|x| !x.is_empty()) { bits.push(cn.to_string()); }
-    if (src.origin == "torrent" || show_from) && !src.from.trim().is_empty() { bits.push(src.from.clone()); }
+    if src.waiting { bits.push("not ready yet".into()); }
+    if (matches!(src.origin.as_str(), "torrent" | "addon") || show_from) && !src.from.trim().is_empty() { bits.push(src.from.clone()); }
     if let Some(n) = src.seeders { bits.push(health(n).into()); bits.push(format!("{n} seeders")); }
     if let Some(p) = src.position.as_ref().and_then(|p| if p.d > 0 && p.p as f64 / p.d as f64 > 0.95 { Some("Watched".into()) } else { time_left(p) }) { bits.push(p); }
     let mut words = col().grow(1.0).shrink().min_w(0.0).gap(3.0).child(name);
@@ -7620,7 +7648,7 @@ fn source_line(s: &State, card: &Card, src: &Source, is_default: bool, episode: 
         Some(_) => None,
         // Any copy core can save now downloads this way, including the server's own and Jellyfin
         // copies (/api/save takes their keys too): the button copies it into the library.
-        None if !src.key.is_empty() => {
+        None if !src.key.is_empty() && (src.server || src.origin != "addon") => {
             let save = src.clone();
             Some(row().key(format!("dl-new-{}", src.key)).h(btn_h).px(if on_tv() { 10.0 } else { 12.0 }).gap(if on_tv() { 5.0 } else { 6.0 }).radius(if on_tv() { 15.0 } else { 18.0 }).items_center().cursor(Cursor::Pointer)
                 .fill(white(0.08)).hover_fill(white(0.18)).help(match src.origin.as_str() {
@@ -10916,7 +10944,7 @@ fn text_field(edit: &rune::TextEdit, key: &'static str, hint: &str, pick: fn(&mu
     if on_tv() {
         // TV text entry: a focusable field button opens the in-app TV keyboard modal, which also
         // offers the inline/system text field. No raw inline field focus trap on the page.
-        let secure = matches!(key, "tmdb-key" | "omdb-key" | "pl-pass" | "server-secret" | "jellyfin-password" | "sign-password");
+        let secure = matches!(key, "tmdb-key" | "omdb-key" | "pl-pass" | "server-secret" | "jellyfin-password" | "addon-address" | "sign-password");
         let shown = if edit.text.is_empty() {
             hint.to_string()
         } else if secure {
@@ -10968,6 +10996,7 @@ fn welcome_page(s: &State, w: f32, h: f32) -> El {
                 .child(label("Watch from your own playlists and files. Signing in is optional — it only turns syncing on, so your playlists, settings and watch state follow you to your other devices.", if on_tv() { 11.5 } else { 13.5 }, 400.0, c(DIM)).wrap().max_w(if on_tv() { 306.0 } else { 360.0 }))
                 .child(choice("welcome-signin", "Sign in or sign up", "Your playlists and history on every device", |s, tx| { s.open_sign_in(); tx.focus_when_shown(if on_tv() { "signin-back" } else { "sign-email" }, true); }).tv_first())
                 .child(choice("welcome-playlist", "Add a playlist", "Xtream, M3U or Stalker — nothing to sign up for", |s, tx| { s.mark_welcomed(); s.adding_playlist = true; s.open_settings(settings::Page::Sources, tx); }))
+                .child(choice("welcome-addon", "Add a Stremio add-on", "Paste the address of one you use", |s, tx| { s.mark_welcomed(); s.open_settings(settings::Page::Sources, tx); s.settings_form = Some("addon"); }))
                 .child(choice("welcome-server", "Use a server near you", "A jaskTV server on this network, by address", |s, tx| { s.mark_welcomed(); s.open_settings(settings::Page::Server, tx); }))
                 .child(choice("welcome-skip", "Not now", "Browse whatever is here; set up later in Settings", |s, tx| { s.mark_welcomed(); s.stir(tx); let key = format!("nav-{}", Dest::ALL.iter().position(|&x| x == s.dest).unwrap_or(0)); tx.focus_when_shown(key, true); }))
                 .child(label("A free TMDB API key makes libraries readable — add it in Settings → Playlists & services any time.", if on_tv() { 10.0 } else { 12.0 }, 400.0, c(DIM)).wrap().max_w(if on_tv() { 289.0 } else { 340.0 })))))

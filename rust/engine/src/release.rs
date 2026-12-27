@@ -39,6 +39,19 @@ re!(season_mark, r"(?i)\bs(\d{1,2})\b|\bseason[ ._-]?(\d{1,2})\b");
 re!(complete, r"(?i)\bcomplete\b");
 re!(video_file, r"(?i)\.(mkv|mp4|avi|m4v|mov|ts|webm)$");
 re!(sample_file, r"(?i)\bsample\b");
+re!(a_size, r"(?i)(\d+(?:[.,]\d+)?)\s?(TB|GB|MB|TiB|GiB|MiB)\b");
+re!(a_crowd, r"👤\s*(\d+)");
+
+/// The size an add-on writes in a stream's description ("💾 12.3 GB"), in bytes.
+pub fn size_in(text: &str) -> Option<u64> {
+    let c = a_size().captures(text)?;
+    let n: f64 = c[1].replace(',', ".").parse().ok()?;
+    let unit = match c[2].to_ascii_uppercase().as_bytes()[0] { b'T' => 1e12, b'G' => 1e9, _ => 1e6 };
+    (n > 0.0).then_some((n * unit) as u64)
+}
+
+/// How many have a torrent, as add-ons write it ("👤 220").
+pub fn seeders_in(text: &str) -> Option<u64> { a_crowd().captures(text)?[1].parse().ok() }
 
 impl Release {
     /// 4 (2160p) … 1 (SD or unknown).

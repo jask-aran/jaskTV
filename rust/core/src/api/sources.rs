@@ -3,6 +3,7 @@
 //!
 //!  - "server": your own files on this PC (the library folders, and what the server has saved).
 //!  - "playlist": the provider copies in the account's playlists.
+//!  - "addon": the streams of the user's Stremio add-ons (addons.rs).
 //!  - "torrent": Prowlarr's releases, played and fetched through this PC's TorrServer.
 //!
 //! Each says what it is (version from the provider's tags, picture, HDR, size, seeders, and the probe when one has
@@ -11,7 +12,8 @@
 //! its library, and then it plays from there on every device). `home` marks a source only reachable through this
 //! PC (your files and torrents): a phone away from home can't use it unless it reaches the server some other way.
 //!
-//!  - GET  /api/sources/<movie|show>/<tmdb>[?s=&e=][&torrents=1]: the list; `torrents=1` also searches Prowlarr
+//!  - GET  /api/sources/<movie|show>/<tmdb>[?s=&e=][&addons=1][&torrents=1]: the list; `addons=1` also asks the add-ons
+//!    (kept 10 minutes) and `torrents=1` also searches Prowlarr
 //!    (seconds the first time, kept 15 minutes), so a client asks twice: at once without, then with.
 //!  - GET  /api/show-sources/<tmdb>: show-wide source summaries (own files per origin, one per playlist series
 //!    copy; each carries a stable `id` — "server", "jellyfin", "pl:<uid>:<series>") and per-episode availability
@@ -33,7 +35,8 @@ use std::collections::BTreeMap;
 /// Where the library fetches a copy from, as it is kept on disk. Your own copies come through core's /api/direct,
 /// whatever they are: named without core's token, which `Library::own_token` adds when it fetches.
 pub(super) fn saved_address(key: &str, source: String, core: &str) -> String {
-    if key.starts_with("own:") {
+    // An add-on's link stops working after a while, so core asks for a new one each time.
+    if key.starts_with("own:") || key.starts_with("add|") {
         format!("{core}/api/direct?k={}", crate::search::enc(key))
     } else {
         source
@@ -50,7 +53,7 @@ pub(super) struct Torrent {
 }
 
 /// "4K HDR" etc. from a release or file name, with its rank for sorting (4 = 4K … 1 = SD).
-fn picture(name: &str) -> (u8, String) {
+pub(super) fn picture(name: &str) -> (u8, String) {
     let r = Release {
         name: name.to_string(),
         indexer: String::new(),
@@ -62,7 +65,7 @@ fn picture(name: &str) -> (u8, String) {
     (r.resolution(), r.label())
 }
 
-fn rank_quality(q: i32) -> u8 {
+pub(super) fn rank_quality(q: i32) -> u8 {
     match q {
         q if q >= 400 => 4,
         q if q >= 300 => 3,
@@ -117,6 +120,7 @@ impl Api {
         tmdb: i64,
         at: Option<(i64, i64)>,
         torrents: bool,
+        addons: bool,
         policy: SourcePolicy,
     ) -> Value {
         let positions = self.positions(core);
@@ -284,6 +288,50 @@ impl Api {
             }
         }
 
+        // What the add-ons have, asked for separately: some take seconds to answer.
+        let pref = pref_value(core, show, tmdb, at);
+        let found = self.addons.find(core, show, tmdb, at, addons || torrents);
+        let asked = if !self.addons.has(core) { "off" } else if found.whole { "done" } else { "not asked" };
+        let mut only_torrents: Vec<&str> = Vec::new();
+        for (a, streams) in &found.streams {
+            let key_of = |s: &addons::Stream| addons::Key { addon: a.id.clone(), show, tmdb, at, pick: s.pick.clone() }.text();
+            let used = |s: &addons::Stream| { let key = key_of(s); positions.contains_key(&key) || pref.as_deref().is_some_and(|p| pref_matches(p, &key)) };
+            for s in addons::shown(streams.iter().filter(|s| s.plays()), used) {
+                let key = key_of(s);
+                let mut r = row(&key, "addon", a.name.clone(), s.version.clone(), rank_quality(s.quality), s.size);
+                r["file"] = json!(s.file);
+                r["quality"] = json!(s.quality);
+                r["seeders"] = json!(s.seeders);
+                r["waiting"] = json!(s.waiting);
+                r["container"] = json!(s.file.rsplit_once('.').map(|(_, e)| e.to_uppercase()).filter(|e| (2..=4).contains(&e.len()) && e.bytes().all(|b| b.is_ascii_alphanumeric())));
+                if s.pieces {
+                    r["server"] = json!(false);
+                    r["device"] = json!(false);
+                }
+                r["home"] = json!(false);
+                out.push(r);
+            }
+            // A bare torrent plays through this machine's TorrServer, as Prowlarr's do.
+            let bare = addons::shown(streams.iter().filter(|s| s.magnet.is_some()), |_| false);
+            if core.search.can_play() {
+                let mut known = self.torrents.lock().unwrap();
+                for s in bare {
+                    let key = at.map_or(format!("tor:{}", s.hash), |(se, ep)| format!("tor:{}:{se}:{ep}", s.hash));
+                    if out.iter().any(|r| r["key"] == key.as_str()) {
+                        continue;
+                    }
+                    let (se, ep) = at.map_or((0, 0), |(s, e)| (s.max(0) as u32, e.max(0) as u32));
+                    known.insert(key.clone(), Torrent { link: s.magnet.clone().unwrap_or_default(), name: s.file.clone(), season: se, episode: ep });
+                    let mut r = row(&key, "torrent", a.name.clone(), s.version.clone(), rank_quality(s.quality), s.size);
+                    r["file"] = json!(s.file);
+                    r["seeders"] = json!(s.seeders);
+                    out.push(r);
+                }
+            } else if !bare.is_empty() && streams.iter().all(|s| !s.plays()) {
+                only_torrents.push(&a.name);
+            }
+        }
+
         // Prowlarr's torrents, asked for separately: the search takes seconds.
         let mut searched = "off";
         if core.search.can_search() {
@@ -323,6 +371,10 @@ impl Api {
                                 episode: e,
                             },
                         );
+                        // An add-on had it too.
+                        if out.iter().any(|r| r["key"] == key.as_str()) {
+                            continue;
+                        }
                         let (res, label) = picture(&t.name);
                         let mut r = row(
                             &key,
@@ -374,7 +426,6 @@ impl Api {
         // was last played on is still the one its tile and Play use), else the policy's best. A
         // fresh rank-only pick here is how the badge ended up on a 1080p copy while the title
         // page's Play resumed the 4K one.
-        let pref = pref_value(core, show, tmdb, at);
         let preferred = pref.as_ref().and_then(|p| {
             out.iter()
                 .find(|r| {
@@ -394,8 +445,10 @@ impl Api {
             .and_then(|r| r["key"].as_str())
             .map(str::to_owned);
         let recommended = preferred.clone().or(resumed).or_else(|| {
+            // Play takes an add-on's only when nothing else has the title: its page doesn't ask them.
+            let others = out.iter().any(|r| r["origin"] != "torrent" && r["origin"] != "addon");
             out.iter()
-                .filter(|r| r["origin"] != "torrent")
+                .filter(|r| r["origin"] != "torrent" && !(others && r["origin"] == "addon"))
                 .min_by_key(|r| policy.rank_row(r))
                 .and_then(|r| r["key"].as_str())
                 .map(str::to_owned)
@@ -409,12 +462,14 @@ impl Api {
                 match r["origin"].as_str() {
                     Some("server" | "jellyfin") => 0,
                     Some("playlist") => 1,
-                    _ => 2,
+                    Some("addon") => 2,
+                    _ => 3,
                 },
                 policy.rank_row(r),
             )
         });
-        json!({ "sources": out, "torrents": searched, "saving": saving, "targetHeight": policy.height })
+        json!({ "sources": out, "torrents": searched, "saving": saving, "targetHeight": policy.height,
+            "addons": asked, "silentAddons": found.silent, "torrentAddons": only_torrents })
     }
 
     /// GET /api/show-sources/<tmdb>: show-wide source summaries plus per-episode availability across own files

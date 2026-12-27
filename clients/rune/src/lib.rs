@@ -1074,6 +1074,10 @@ pub struct State {
     pub discovered: Vec<(String, String)>,
     pub server_addr_edit: TextEdit,
     pub server_secret_edit: TextEdit,
+    pub addons: Option<model::Addons>,
+    pub addon_edit: TextEdit,
+    pub addon_note: Option<String>,
+    pub addon_busy: bool,
     pub jellyfin_address: TextEdit,
     pub jellyfin_user: TextEdit,
     pub jellyfin_password: TextEdit,
@@ -3479,6 +3483,34 @@ impl State {
         });
     }
 
+    pub fn load_addons(&mut self) {
+        net::get(&self.handle, "/api/addons", |s: &mut State, r: Result<model::Addons, String>, _| {
+            if let Ok(a) = r { s.addons = Some(a); }
+        });
+    }
+
+    /// Adds or removes a Stremio add-on, on every device of the account.
+    pub fn addon_action(&mut self, action: &'static str, body: serde_json::Value) {
+        if self.addon_busy { return; }
+        self.addon_busy = true;
+        self.addon_note = None;
+        net::post_then(&self.handle, &format!("/api/addons/{action}"), body.to_string(), move |s: &mut State, r, tx| {
+            s.addon_busy = false;
+            let done = r.map_err(|_| "Couldn’t reach the server. Try again.".to_string()).and_then(|v| match v["error"].as_str() {
+                Some(e) => Err(e.to_string()),
+                None => serde_json::from_value::<model::Addons>(v).map_err(|_| "Couldn’t do that. Try again.".to_string()),
+            });
+            match done {
+                Ok(a) => {
+                    s.addons = Some(a);
+                    if action == "add" { s.addon_edit = TextEdit::new("").secure(); s.settings_form = None; }
+                    s.load_home(0, tx.clock()); s.load_home(1, tx.clock());
+                }
+                Err(e) => s.addon_note = Some(e),
+            }
+        });
+    }
+
     pub fn load_jellyfin(&mut self) {
         net::get(&self.handle, "/api/jellyfin", |s: &mut State, r: Result<serde_json::Value, String>, _| {
             if let Ok(v) = r { s.jellyfin_status = Some(v); }
@@ -4906,7 +4938,7 @@ impl State {
                 self.settings_page = None; self.settings_form = None; self.settings_remove = None;
                 self.page_scroll[self.scroll_slot()] = 0.0;
                 if self.in_account() { self.load_account_devices(); }
-                self.load_playlists(); self.load_settings_keys(); self.load_server_health(); self.load_discovered(); self.load_jellyfin(); }
+                self.load_playlists(); self.load_settings_keys(); self.load_server_health(); self.load_discovered(); self.load_jellyfin(); self.load_addons(); }
         }
         // The selected top tab / sidebar row is the destination's stable focus. A nav press keeps
         // its own focus (the element stays mounted); a programmatic route change or leaving a text
@@ -5492,6 +5524,7 @@ impl State {
             "jellyfin-address" => &mut self.jellyfin_address,
             "jellyfin-user" => &mut self.jellyfin_user,
             "jellyfin-password" => &mut self.jellyfin_password,
+            "addon-address" => &mut self.addon_edit,
             "tmdb-key" => &mut self.tmdb_key_edit,
             "omdb-key" => &mut self.omdb_key_edit,
             "pair-code" => &mut self.pair_code_edit,
@@ -5517,6 +5550,7 @@ impl State {
             "jellyfin-address" => &self.jellyfin_address.text,
             "jellyfin-user" => &self.jellyfin_user.text,
             "jellyfin-password" => &self.jellyfin_password.text,
+            "addon-address" => &self.addon_edit.text,
             "tmdb-key" => &self.tmdb_key_edit.text,
             "omdb-key" => &self.omdb_key_edit.text,
             "pair-code" => &self.pair_code_edit.text,
@@ -6026,11 +6060,15 @@ impl State {
     }
 
     /// Asks for the open dialog's sources; `full` adds torrents and sizes. A late answer for another title is dropped.
-    pub fn fetch_sources(&mut self, path: &str, full: bool) {
+    pub fn fetch_sources(&mut self, path: &str, full: bool) { self.fetch_sources_with(path, full, false) }
+
+    /// `addons` also asks the Stremio add-ons, which `full` does anyway.
+    fn fetch_sources_with(&mut self, path: &str, full: bool, addons: bool) {
         self.sources_at = self.clock;
         let asked = path.to_string();
         let generation = self.sources_gen;
-        let target = if full { format!("{path}{}torrents=1", if path.contains('?') { "&" } else { "?" }) } else { path.to_string() };
+        let more = if full { "torrents=1" } else if addons { "addons=1" } else { "" };
+        let target = if more.is_empty() { path.to_string() } else { format!("{path}{}{more}", if path.contains('?') { "&" } else { "?" }) };
         net::get(&self.handle, &target, move |s: &mut State, r: Result<model::Sources, String>, tx| {
             // Stale: the popover was retargeted or closed, or a new play began, since this was asked.
             if generation != s.sources_gen || s.sources_target.as_deref() != Some(asked.as_str()) { return; }
@@ -6061,7 +6099,7 @@ impl State {
                 return;
             }
             // What each file is: the server probes them (a second or two each, kept), the first dozen not torrents.
-            let keys: Vec<String> = list.sources.iter().filter(|x| x.origin != "torrent" && x.probe.is_none())
+            let keys: Vec<String> = list.sources.iter().filter(|x| !matches!(x.origin.as_str(), "torrent" | "addon") && x.probe.is_none())
                 .map(|x| x.key.clone()).take(12).collect();
             for key in keys {
                 if s.probes.contains_key(&key) { continue; }
@@ -6077,7 +6115,7 @@ impl State {
             // First data for a still-open sheet: land focus on its emph row (playing, else
             // preferred, else first copy — the UI's autofocus row), or Close when empty.
             // Later (full) arrivals never steal focus the user has already moved.
-            let first_arrival = s.sources.is_none();
+            let first_arrival = s.sources.as_ref().is_none_or(|(_, l)| l.sources.is_empty() && !list.sources.is_empty());
             let focus_key = {
                 let srcs = &list.sources;
                 let playing = s.play.as_ref().map(|p| p.item.media_key.clone());
@@ -6087,11 +6125,15 @@ impl State {
                     .map(|x| format!("play-{}", x.key))
                     .unwrap_or_else(|| close_key.to_string())
             };
+            // The add-ons are asked apart from Prowlarr, which takes longer than they do.
+            let ask = !full && !addons && list.addons == "not asked";
+            let another = s.play.as_ref().is_none_or(|p| list.sources.iter().any(|x| x.key != p.item.media_key && x.origin != "torrent" && !p.tried_sources.contains(&x.key)));
+            if ask { s.fetch_sources_with(&asked, false, true); }
             s.sources = Some((asked, list));
             if first_arrival && sheet_open && (ui::tv_layout() || tx.focus_visible()) {
                 tx.focus_when_shown(focus_key, true);
             }
-            if s.fallback_pending { s.try_fallback_switch(); }
+            if s.fallback_pending && (another || !ask) { s.try_fallback_switch(); }
         });
     }
 
@@ -9360,6 +9402,7 @@ fn first_state(handle: AppHandle<State>, prefs: prefs::Prefs, prefs_note: Option
         tmdb_key_edit: TextEdit::new("").secure(), tmdb_hint: None, pair_code_edit: TextEdit::new(""), approve_code_edit: TextEdit::new(""), approve_pending: None, approve_scanned: None, page_retry: None, join_showing: None, join_poll_at: 0.0, scanning_qr: false, qr_for_server: false, qr_started_at: 0.0, qr_last_frame: 0.0, qr_camera_since: 0.0, qr_camera_try: 0.0, qr_preview: None, qr_preview_ver: 0,
         omdb_key_edit: TextEdit::new("").secure(), omdb_hint: None, server_health: None, discovered: Vec::new(),
         server_addr_edit: TextEdit::new(""), server_secret_edit: TextEdit::new("").secure(),
+        addons: None, addon_edit: TextEdit::new("").secure(), addon_note: None, addon_busy: false,
         jellyfin_address: TextEdit::new(""), jellyfin_user: TextEdit::new(""), jellyfin_password: TextEdit::new("").secure(),
         jellyfin_status: None, jellyfin_found: Vec::new(), jellyfin_note: None, jellyfin_busy: false, jellyfin_check_at: 0.0,
         account_note: None, settings_page: None, settings_form: None, settings_remove: None, settings_in_list: false, account_devices: None, account_devices_asked: 0, enrolled_cache: None, enrolled_dirty: BTreeSet::new(), enrolled_request: 0, enrolled_scope: 0, enrolled_inflight: false, enrolled_seed: true, prefs_note,

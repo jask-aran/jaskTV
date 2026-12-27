@@ -31,6 +31,7 @@ use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub(crate) mod gate;
+mod addons;
 mod jellyfin;
 mod live;
 mod live_look;
@@ -50,6 +51,7 @@ pub struct Api {
     live: live::Guide,
     whats_on: whats_on::WhatsOn,
     live_pages: live_pages::Pages,
+    addons: addons::Addons,
     jellyfin: jellyfin::Jellyfin,
     remote_media: remote_media::RemoteMedia,
     warm: warm::Warmer,
@@ -917,6 +919,15 @@ fn home_no_wait(parts: &[&str], has_body: bool) -> bool {
     !has_body && matches!(parts, ["home", "movies" | "shows"])
 }
 
+/// TMDB's lists that Home's shelves are made from.
+fn ranking_lists(shows: bool) -> [(&'static str, &'static str); 3] {
+    if shows {
+        [("trending", "trending/tv/week"), ("new", "tv/on_the_air"), ("popular", "tv/popular")]
+    } else {
+        [("trending", "trending/movie/week"), ("new", "movie/now_playing"), ("popular", "movie/popular")]
+    }
+}
+
 /// What looking at one show came to while idle.
 enum IdleShow {
     Nothing,
@@ -964,6 +975,7 @@ impl Api {
             live: Default::default(),
             whats_on: whats_on::WhatsOn::new(dir.join("live")),
             live_pages: Default::default(),
+            addons: Default::default(),
             jellyfin: jellyfin::Jellyfin::new(dir.clone()),
             remote_media: remote_media::RemoteMedia::new(dir.join("remote-media.cache")),
             warm: warm::Warmer::default(),
@@ -1359,6 +1371,8 @@ impl Api {
         match parts {
             ["jellyfin", "discover"] => return Some(jellyfin::discover()),
             ["jellyfin"] => return Some((200, self.jellyfin.status(core))),
+            ["addons"] => return Some((200, self.addons.status(core))),
+            ["addons", action] if body.is_some() => return Some(self.addons.action(core, action, body)),
             ["jellyfin", action] if body.is_some() => {
                 return Some(self.jellyfin.action(core, action, body))
             }
@@ -1674,6 +1688,7 @@ impl Api {
                             id,
                             at,
                             query.get("torrents").is_some_and(|t| t == "1"),
+                            query.get("addons").is_some_and(|t| t == "1"),
                             policy,
                         ),
                     )
@@ -1822,6 +1837,12 @@ impl Api {
         }
         if key.starts_with("past|") {
             return live_pages::past(core, key);
+        }
+        if key.starts_with("add|") {
+            let (url, headers) = self.addons.link(core, key)?;
+            // One that needs headers is read through core, which adds them.
+            let own = || format!("{}/api/direct?k={}", core.link.local_url(), crate::search::enc(key));
+            return Some((if headers.is_empty() { url } else { own() }, None));
         }
         let mut parts = key.splitn(3, '|');
         let (kind, uid, rest) = (parts.next()?, parts.next()?, parts.next()?);
@@ -3047,6 +3068,10 @@ impl Api {
             return Some(v);
         }
         let Ask::Look(wait) = ask else { return self.read_probe(core, ix, key, ask, by) };
+        // Opening an add-on's link can make a paid service fetch the file: not for a look.
+        if key.starts_with("add|") {
+            return None;
+        }
         self.probe_loads.get(key.into(), || {
             if let Some(v) = known() {
                 return Some(v);
@@ -3076,6 +3101,9 @@ impl Api {
 
     /// A file's details for a linked device (home.rs).
     pub(crate) fn details_here(&self, core: &Core, key: &str) -> Option<Value> {
+        if key.starts_with("add|") {
+            return self.probes.lock().unwrap().get(key).cloned();
+        }
         self.probe_here(core, &*self.index()?, key, Duration::from_secs(15))
     }
 
@@ -3266,13 +3294,28 @@ impl Api {
                 return;
             }
         }
+        let mut added = None;
+        if key.starts_with("add|") {
+            added = self.addons.link(core, key);
+            if let Some((url, headers)) = added.as_ref().filter(|(_, h)| !h.is_empty()) {
+                if resolve_only {
+                    // "Play it from this address": core asks with the headers it wants.
+                    let _ = request.respond(tiny_http::Response::empty(204));
+                } else {
+                    self.addons.serve(request, url, headers);
+                }
+                return;
+            }
+        }
         let host = request
             .headers()
             .iter()
             .find(|h| h.field.equiv("Host"))
             .map(|h| h.value.as_str().to_string())
             .unwrap_or_else(|| "127.0.0.1".into());
-        let to = if key.starts_with("live|") {
+        let to = if key.starts_with("add|") {
+            added.map(|(url, _)| url)
+        } else if key.starts_with("live|") {
             // Its list of parts says at once when there's nothing on it. That is what the player asks for first anyway, so it
             // takes no second connection; a stream that has none isn't looked at here.
             live::direct(core, key).filter(|url| !live_look::empty(core, &key["live|".len()..], url))
@@ -3429,19 +3472,7 @@ impl Api {
                 return r.clone();
             }
         }
-        let lists: [(&'static str, &str); 3] = if shows {
-            [
-                ("trending", "trending/tv/week"),
-                ("new", "tv/on_the_air"),
-                ("popular", "tv/popular"),
-            ]
-        } else {
-            [
-                ("trending", "trending/movie/week"),
-                ("new", "movie/now_playing"),
-                ("popular", "movie/popular"),
-            ]
-        };
+        let lists = ranking_lists(shows);
         let key = core.tmdb_key();
         // Cold path only (≤6h cache): the three lists fetch concurrently, pages within a list stay in
         // order and stop at the first failed page, exactly as the sequential version did.
@@ -3492,12 +3523,39 @@ impl Api {
         r
     }
 
+    /// The cards of the titles in `rankings`, from the same answers of TMDB's (kept, so this asks nothing new).
+    fn listed(&self, core: &Core, shows: bool) -> HashMap<i64, Value> {
+        let mut out = HashMap::new();
+        for (_, path) in ranking_lists(shows) {
+            for page in 1..=3 {
+                let Some(v) = tmdb(core, path, &format!("page={page}")) else { break };
+                for r in v["results"].as_array().into_iter().flatten() {
+                    if let Some(c) = listed_card(r, shows) {
+                        out.entry(c["tmdb"].as_i64().unwrap_or(0)).or_insert(c);
+                    }
+                }
+            }
+        }
+        out
+    }
+
     fn home(&self, core: &Core, ix: &Index, shows: bool, logos: bool, include_all: bool) -> Value {
         let lists = self.rankings(core, shows);
         let snapshot = owned_snapshot(core);
         let owned: Vec<&Owned> = snapshot.iter().filter(|o| o.show == shows).collect();
         let owned_keys: HashSet<&str> = owned.iter().map(|o| o.own_key.as_str()).collect();
+        // With add-ons and nothing from a playlist, what TMDB lists: an add-on is only asked when a title is opened.
+        let listed = if (if shows { &ix.show_order } else { &ix.movie_order }).is_empty() && self.addons.has(core) {
+            self.listed(core, shows)
+        } else {
+            HashMap::new()
+        };
         let card = |id: i64| -> Option<Value> {
+            if let Some(c) = listed.get(&id) {
+                let mut c = c.clone();
+                c["owned"] = json!(owned_keys.contains(own_key(c["title"].as_str().unwrap_or(""), c["year"].as_i64()).as_str()));
+                return Some(c);
+            }
             let (info, q) = if shows {
                 (
                     ix.tv.get(&id)?,
@@ -3591,7 +3649,9 @@ impl Api {
             &ix.movie_order
         };
         let all: Vec<Value> = if include_all {
-            order.iter().take(400).filter_map(|id| card(*id)).collect()
+            let from_lists = lists.iter().flat_map(|(_, ids)| ids.iter().copied()).filter(|id| listed.contains_key(id));
+            let mut seen = HashSet::new();
+            order.iter().take(400).copied().chain(from_lists).filter(|id| seen.insert(*id)).filter_map(card).collect()
         } else {
             Vec::new()
         };
@@ -3599,7 +3659,7 @@ impl Api {
         let mut home = json!({ "allTitle": if shows { "All shows" } else { "All movies" } });
         home["featured"] = Value::Array(featured);
         home["shelves"] = Value::Array(shelves);
-        home["catalogueReady"] = json!(!order.is_empty());
+        home["catalogueReady"] = json!(!order.is_empty() || !listed.is_empty());
         home["all"] = Value::Array(all);
         home["owned"] = Value::Array(owned.into_iter().map(|o| o.card.clone()).collect());
         home
@@ -3683,14 +3743,7 @@ impl Api {
         } else {
             ix.movies.get(&id).cloned()
         };
-        let mut card = match &info {
-            Some(i) => info_card(i, show, 0),
-            None => d.as_ref().map(|d| json!({ "key": format!("{}:{id}", if show { "show" } else { "movie" }), "title": d["title"], "poster": d["poster"],
-                "backdrop": d["backdrop"], "year": d["year"], "rating": d["tmdbScore"], "overview": d["overview"], "tmdb": id, "show": show,
-                "genres": d["genres"], "originalLanguage": d["originalLanguage"], "nsfw": d["nsfw"].as_bool().unwrap_or(false) }))
-                .unwrap_or(json!({ "key": format!("{}:{id}", if show { "show" } else { "movie" }), "tmdb": id, "show": show,
-                    "originalLanguage": Value::Null, "nsfw": false })),
-        };
+        let mut card = title_card(info.as_ref(), d.as_ref(), show, id);
         let positions = self.positions(core);
         let snapshot = owned_snapshot(core);
         let mine: Vec<&Owned> = snapshot
@@ -3727,9 +3780,10 @@ impl Api {
                 card = o.card.clone();
             }
         }
-        let mut out = json!({ "card": card, "details": d, "own": own_files });
+        let with_addons = self.addons.has(core);
+        let mut out = json!({ "card": card, "details": d, "own": own_files, "addons": with_addons });
         if !show {
-            let copies: Vec<Value> = ix.films.get(&id).map(|cs| {
+            let mut copies: Vec<Value> = ix.films.get(&id).map(|cs| {
                 let mut cs: Vec<&FilmCopy> = cs.iter().collect();
                 let probes = self.probes.lock().unwrap();
                 cs.sort_by_key(|c| {
@@ -3745,6 +3799,15 @@ impl Api {
                         "version": version_label(&c.name, quality_label(c.quality)).0, "probe": probes.get(&key) })
                 }).collect()
             }).unwrap_or_default();
+            if with_addons {
+                // An add-on isn't asked for a page, so its row stands for what it would play: when that is what was set or
+                // watched last, or there is nothing else.
+                let set = pref_value(core, false, id, None).and_then(|p| addons::Key::parse(&p));
+                let row = addons::film_copy(id, &positions, set.as_ref(), policy);
+                if set.is_some() || row["position"].is_object() || (own_files.is_empty() && copies.is_empty()) {
+                    copies.push(row);
+                }
+            }
             if let Some(f) = own_files
                 .iter()
                 .chain(copies.iter())
@@ -3812,6 +3875,10 @@ impl Api {
                         self.provider_episodes_cached(core, ix, c.login, &c.series, &positions),
                     );
                 }
+            }
+            if with_addons {
+                let set = pref.as_deref().and_then(addons::Key::parse);
+                episodes = self.with_addon_episodes(core, id, &own_files, episodes, &positions, set, policy);
             }
             let probes = self.probes.lock().unwrap();
             for e in &mut episodes {
@@ -4081,7 +4148,7 @@ impl Api {
         let (kind, uid) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
         let provider = matches!(kind, "movie" | "ep") && ix.logins.iter().any(|l| l.uid == uid);
         // Your own server's files too: every device sees the same library, so it should see how far you are.
-        if !provider && !key.starts_with("own:") {
+        if !provider && !key.starts_with("own:") && addons::Key::parse(key).is_none() {
             return Err("unknown key".into());
         }
         let full = format!("main|{key}");
@@ -4358,6 +4425,11 @@ impl Api {
                         );
                     }
                 }
+                // Watched from an add-on: what comes next can be there too.
+                if let Some(k) = addons::Key::parse(key) {
+                    let set = pref_value(core, true, k.tmdb, None).and_then(|p| addons::Key::parse(&p));
+                    episodes = self.with_addon_episodes(core, k.tmdb, &[], episodes, &positions, set, policy);
+                }
                 let probes = self.probes.lock().unwrap();
                 for e in &mut episodes {
                     if let Some(probe) = probes.get(e["mediaKey"].as_str().unwrap_or("")) {
@@ -4414,6 +4486,35 @@ impl Api {
         out
     }
 
+    /// A show's episodes with an add-on's among them: those nothing else has, those watched from one, and all of them
+    /// when an add-on's version is the show's set source (`set`), which then come first.
+    fn with_addon_episodes(
+        &self,
+        core: &Core,
+        id: i64,
+        own: &[Value],
+        episodes: Vec<Value>,
+        positions: &serde_json::Map<String, Value>,
+        set: Option<addons::Key>,
+        policy: SourcePolicy,
+    ) -> Vec<Value> {
+        let at = |e: &Value| (e["season"].as_i64(), e["episode"].as_i64());
+        let had: HashSet<_> = own.iter().chain(&episodes).map(at).collect();
+        // More of what was watched last, unless a version was set.
+        let last = || addons::positions_of(positions, true, id).into_values().max_by_key(|(_, p)| p["t"].as_i64()).map(|(k, _)| k);
+        let follow = set.clone().or_else(last);
+        let mut from = addons::episodes(core, id, positions, follow.as_ref(), policy);
+        if set.is_some() {
+            for e in &mut from {
+                e["set"] = json!(true);
+            }
+        } else {
+            from.retain(|e| e["position"].is_object() || !had.contains(&at(e)));
+        }
+        from.extend(episodes);
+        from
+    }
+
     fn provider_watching(
         &self,
         core: &Core,
@@ -4421,6 +4522,15 @@ impl Api {
         key: &str,
         positions: &serde_json::Map<String, Value>,
     ) -> Option<(Value, Vec<Value>, Value)> {
+        if let Some(k) = addons::Key::parse(key) {
+            let info = if k.show { ix.tv.get(&k.tmdb) } else { ix.movies.get(&k.tmdb) };
+            let d = if info.is_none() { details(core, k.show, k.tmdb) } else { None };
+            let card = title_card(info, d.as_ref(), k.show, k.tmdb);
+            let title = card["title"].as_str()?.to_string();
+            let play = json!({ "url": "", "title": title, "mediaKey": key, "next": [] });
+            // Its episodes are put in by `activity`.
+            return Some((json!({ "key": key, "card": card, "name": title, "detail": null, "art": card["backdrop"] }), vec![], play));
+        }
         let mut parts = key.splitn(3, '|');
         let (kind, uid, id) = (parts.next()?, parts.next()?, parts.next()?);
         let login = ix.logins.iter().position(|l| l.uid == uid)?;
@@ -4690,6 +4800,9 @@ fn pref_value(core: &Core, show: bool, id: i64, at: Option<(i64, i64)>) -> Optio
 /// Does this row's media key belong to the set source? Exact for films and server files; a show
 /// preference names one episode of a series copy, so every episode of that copy matches.
 fn pref_matches(pref: &str, key: &str) -> bool {
+    if let Some(set) = addons::Key::parse(pref) {
+        return addons::Key::parse(key).is_some_and(|k| set.same_copy(&k));
+    }
     pref == key
         || pref
             .split_once('/')
@@ -4942,6 +5055,29 @@ fn info_card(i: &Info, show: bool, quality: i32) -> Value {
     json!({ "key": format!("{}:{}", if show { "show" } else { "movie" }, i.tmdb), "title": i.title, "poster": i.poster, "backdrop": i.backdrop,
         "year": i.year, "rating": i.rating, "overview": i.overview, "tmdb": i.tmdb, "show": show, "network": i.network, "networkLogo": i.network_logo,
         "status": i.status, "quality": quality, "genres": i.genres, "originalLanguage": i.original_language, "nsfw": i.nsfw })
+}
+
+/// A title's card: the catalogue's, else made from TMDB's details of it.
+fn title_card(info: Option<&Info>, d: Option<&Value>, show: bool, id: i64) -> Value {
+    let key = format!("{}:{id}", if show { "show" } else { "movie" });
+    match (info, d) {
+        (Some(i), _) => info_card(i, show, 0),
+        (None, Some(d)) => json!({ "key": key, "title": d["title"], "poster": d["poster"],
+            "backdrop": d["backdrop"], "year": d["year"], "rating": d["tmdbScore"], "overview": d["overview"], "tmdb": id, "show": show,
+            "genres": d["genres"], "originalLanguage": d["originalLanguage"], "nsfw": d["nsfw"].as_bool().unwrap_or(false) }),
+        (None, None) => json!({ "key": key, "tmdb": id, "show": show, "originalLanguage": Value::Null, "nsfw": false }),
+    }
+}
+
+/// A title in one of TMDB's lists, as a card.
+fn listed_card(r: &Value, show: bool) -> Option<Value> {
+    let id = r["id"].as_i64()?;
+    let title = r[if show { "name" } else { "title" }].as_str().filter(|t| !t.is_empty())?;
+    let date = r[if show { "first_air_date" } else { "release_date" }].as_str();
+    Some(json!({ "key": format!("{}:{id}", if show { "show" } else { "movie" }), "title": title, "poster": img(Some(r["poster_path"].as_str()?), "w342"),
+        "backdrop": img(r["backdrop_path"].as_str(), "w1280"), "year": date.and_then(|d| d.get(..4)).and_then(|y| y.parse::<i64>().ok()),
+        "rating": r["vote_average"].as_f64().filter(|r| *r > 0.0), "overview": r["overview"], "tmdb": id, "show": show, "quality": 0,
+        "genres": [], "originalLanguage": r["original_language"], "nsfw": r["adult"].as_bool().unwrap_or(false), "owned": false }))
 }
 
 // ---- your own media --------------------------------------------------------------------------------------------
@@ -5332,6 +5468,20 @@ fn search(core: &Core, ix: &Index, q: &str) -> Value {
                 -(b["rating"].as_f64().unwrap_or(0.0) * 100.0) as i64,
             ))
     });
+    // An add-on may have what no playlist has: TMDB's own finds after those.
+    if core.api.addons.has(core) && q.chars().count() > 1 {
+        let ask = format!("query={}&include_adult=false", crate::search::enc(&q));
+        let (films, tv) = std::thread::scope(|scope| {
+            let tv = scope.spawn(|| tmdb(core, "search/tv", &ask));
+            (tmdb(core, "search/movie", &ask), tv.join().ok().flatten())
+        });
+        let mut seen: HashSet<String> = hits.iter().map(title_identity).collect();
+        let rows = |v: &Option<Value>| v.as_ref().and_then(|v| v["results"].as_array().cloned()).unwrap_or_default();
+        let mut more: Vec<(f64, Value)> = rows(&films).iter().map(|r| (r, false)).chain(rows(&tv).iter().map(|r| (r, true)))
+            .filter_map(|(r, show)| Some((r["popularity"].as_f64().unwrap_or(0.0), listed_card(r, show)?))).collect();
+        more.sort_by(|a, b| b.0.total_cmp(&a.0));
+        hits.extend(more.into_iter().map(|(_, c)| c).filter(|c| seen.insert(title_identity(c))).take(30));
+    }
     Value::Array(hits)
 }
 
@@ -5342,13 +5492,16 @@ fn tmdb(core: &Core, path: &str, query: &str) -> Option<Value> {
         .filter(|v| v["success"] != json!(false))
 }
 
+/// What is asked of TMDB about a show, the same everywhere so its answer is kept once.
+const SHOW_QUERY: &str = "append_to_response=aggregate_credits,images,content_ratings,recommendations,reviews,external_ids&include_image_language=en,null";
+
 /// TMDB's details as the title page shows them (the app's `TitleMeta`, with the same requests so the cache is shared).
 fn details(core: &Core, show: bool, id: i64) -> Option<Value> {
     if id <= 0 {
         return None;
     }
     let o = if show {
-        tmdb(core, &format!("tv/{id}"), "append_to_response=aggregate_credits,images,content_ratings,recommendations,reviews,external_ids&include_image_language=en,null")?
+        tmdb(core, &format!("tv/{id}"), SHOW_QUERY)?
     } else {
         tmdb(core, &format!("movie/{id}"), "append_to_response=credits,images,release_dates,recommendations,reviews&include_image_language=en,null")?
     };

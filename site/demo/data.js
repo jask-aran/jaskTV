@@ -81,13 +81,14 @@ const title = (t) => {
       tmdbScore: t.rating, votes: 1200, genres: t.genres, cast: [], crew: [], recommendations: mates.slice(0, 8).map(ref), status: t.show ? "Returning" : "Released",
       seasons: t.show ? 1 : null, networks: t.network ? [t.network] : [], collection: [], seasonPosters: { 1: posterOf(t) } } };
 };
-const sources = (t) => ({ torrents: "off", saving: [], sources: [
+const sources = (t) => ({ torrents: "off", addons: "done", saving: [], sources: [
   ["jellyfin", "Jellyfin", "4K HDR", 4, 14.2e9, "mkv", { video: "hevc", hdr: "HDR10", audio: "eac3", channels: 6, width: 3840, height: 2160 }, true],
   ["server", "Your server", "1080p", 3, 4.6e9, "mkv", { video: "h264", audio: "aac", channels: 2, width: 1920, height: 1080 }],
   ["playlist", "Living room", "4K", 4, 6.1e9, "mkv", { video: "hevc", audio: "eac3", channels: 6, width: 3840, height: 2160 }],
   ["playlist", "Living room", "1080p", 3, 2.2e9, "mp4", { video: "h264", audio: "aac", channels: 2, width: 1920, height: 1080 }],
+  ["addon", "Your add-on", "4K HDR", 4, 8.4e9, "mkv", { video: "hevc", hdr: "HDR10", audio: "eac3", channels: 6, width: 3840, height: 2160 }],
 ].map(([origin, from, version, res, size, ext, probe, best], i) => ({ key: `${origin}|${i}|${t.slug}`, origin, from, version, res, resolution: probe.height, verified: true, recommended: !!best, preferred: false, size, file: `${t.title} (${t.year}).${ext}`,
-  container: ext.toUpperCase(), stream: true, server: origin === "playlist", probe: { ...probe, duration: (t.runtime ?? 46) * 60, languages: ["en"], size } })) });
+  container: ext.toUpperCase(), stream: true, server: origin === "playlist" || origin === "addon", probe: { ...probe, duration: (t.runtime ?? 46) * 60, languages: ["en"], size } })) });
 
 // Live TV
 const CLUBS = { harbour: ["Harbour City", "HAR", "1d6fb8"], ironbridge: ["Ironbridge", "IRO", "b3261e"], northgate: ["Northgate", "NOR", "1f7a4d"], saltmarsh: ["Saltmarsh", "SAL", "e0a100"], kestrel: ["Kestrel Park", "KES", "5b3fa8"], redfern: ["Redfern", "RED", "c8461b"], oldport: ["Old Port", "OLD", "0f8b8d"], highfield: ["Highfield", "HIG", "27364b"] };
@@ -153,6 +154,7 @@ function answer(path, q) {
     case "playlists": return [{ uid: "home", name: "Living room", kind: "xtream", url: "http://example.com", username: "you", macAddress: "", enabled: true }];
     case "settings": return { tmdbKey: { set: true, last4: "demo" }, omdbKey: { set: false }, values: {} };
     case "servers": return [{ name: "Living room PC", reachable: true, public: false, library: [214, 38], lists: 1, failed: 0, matching: {} }];
+    case "addons": return { addons: [{ id: "a", name: "Your add-on", host: "addon.example" }], tmdb: true };
     case "jellyfin": return { connected: true, servers: [{ key: "jf", address: "http://jellyfin.home:8096", name: "you", count: 252 }], count: 252 };
     case "saves": return { items: [], free: 4.1e11 };
     case "syncing": return { jobs: [], settling: false };
