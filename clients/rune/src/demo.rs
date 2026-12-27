@@ -39,7 +39,7 @@ fn of<R>(f: impl FnOnce(&Scene) -> R) -> Option<R> { let n = scene()?; SCENES.wi
 pub fn layout() -> Option<Layout> { of(|s| s.layout) }
 pub fn zoom() -> Option<f32> { of(|s| s.zoom) }
 pub fn part() -> Option<String> { of(|s| s.part.clone()).filter(|p| !p.is_empty()) }
-/// Whether it is only watched.
+/// Whether it is only watched. Its film has no sound: a browser plays one nobody pressed only without.
 pub fn quiet() -> bool { of(|s| !s.live).unwrap_or(false) }
 
 
@@ -130,6 +130,10 @@ pub fn picture(path: &str) -> String {
         None => format!("/site/demo/art/{path}"),
     }
 }
+
+/// The one film here, which its makers let anyone show: Sintel, by the Blender Foundation. A piece of it lies beside the page.
+pub fn has(media_key: &str) -> bool { media_key.rsplit('|').next() == Some("sintel") }
+pub fn clip() -> String { "/site/demo/clips/sintel.mp4".into() }
 
 /// Goes to a page of the whole app, where there are no scenes (`go`).
 #[wasm_bindgen]

@@ -6789,8 +6789,9 @@ impl State {
 
     fn fall_back(&mut self, at: f64) {
         let Some(p) = &mut self.play else { return };
-        // The website's app shows the app, not films.
-        if cfg!(all(target_arch = "wasm32", feature = "demo")) { p.error = Some("Films and channels don’t play in this preview.".into()); return; }
+        // The website's app has the one film.
+        #[cfg(all(target_arch = "wasm32", feature = "demo"))]
+        if !demo::has(&p.item.media_key) { p.error = Some("Only Sintel plays in this preview.".into()); return; }
         #[cfg(engine)]
         { flush_tap(p); reset_tap(p); p.video = None; }
         p.close_panels();
@@ -6834,9 +6835,14 @@ impl State {
                 p.opened = true;
             }
         }
+        #[cfg(all(target_arch = "wasm32", feature = "demo"))]
+        let player = Player::url(demo::clip());
+        #[cfg(not(all(target_arch = "wasm32", feature = "demo")))]
         let player = Player::url(net::url(&format!("/api/stream?k={}&t={at:.1}", enc(&p.item.media_key))));
         if let Some(w) = waker { player.set_waker(w); }
         player.set_volume(p.volume);
+        #[cfg(all(target_arch = "wasm32", feature = "demo"))]
+        { p.muted |= demo::quiet(); }
         player.set_muted(p.muted);
         player.play();
         p.player = Some(player);
@@ -7538,7 +7544,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     changed
 }
 
-/// `poll_inner` for a scene of the website's that is only watched (demo.rs): its pictures, and what Live TV shows.
+/// `poll_inner` for a scene of the website's that is only watched (demo.rs): its pictures, what Live TV shows, and its film.
 /// There is no account, server, download, search or held button to look after, so when nothing moves nothing wakes it.
 #[cfg(all(target_arch = "wasm32", feature = "demo"))]
 fn poll_scene(s: &mut State, now: f64, tx: &mut Tx) -> bool {
@@ -7555,6 +7561,18 @@ fn poll_scene(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let focus = tx.focused().map(str::to_owned);
     if focus != s.last_focus_key { s.last_focus_key = focus; s.sync_tv_bar_opacity(); }
     if s.dest.is_live_page() && s.play.is_none() { changed |= s.poll_live(tx); }
+    let Some(p) = &mut s.play else { return changed };
+    match p.player.as_ref().map(|pl| pl.state()) {
+        Some(rune::PlayerState::Playing | rune::PlayerState::Ready) => { p.opened = true; p.previous = None; }
+        Some(rune::PlayerState::Failed(_)) if p.error.is_none() => p.error = Some("This didn't play.".into()),
+        _ => {}
+    }
+    let playing = p.playing();
+    let shown = p.controls_shown(now, playing);
+    if shown != p.was_shown { p.was_shown = shown; changed = true; tx.animated(); }
+    let drawn = p.opened.then(|| ((p.time() * 2.0) as i64, playing as i64));
+    if drawn != p.drawn { p.drawn = drawn; changed = true; }
+    if playing || (!p.opened && p.error.is_none()) { tx.wake_after(std::time::Duration::from_millis(if playing { 500 } else { 50 })); }
     changed
 }
 
