@@ -1,5 +1,5 @@
 // What the preview's app is told. It is the real app (clients/rune, built by `tools/rune.sh demo`): it asks a server for
-// everything, and here this file answers: well-known titles (titles.js), Blender's open films, which can really play, and
+// everything, and here this file answers: a few well-known titles (titles.js), Blender's open films, which can really play, and
 // made-up channels, programmes and clubs. Times are counted from now, so something is always on.
 const MIN = 60_000, HOUR = 60 * MIN, now = Date.now();
 const art = (slug, kind) => `/img/${slug}-${kind}.webp`;
@@ -35,7 +35,7 @@ const mine = TITLES.map((t) => ({ ...t, slug: `t${t.tmdb}` }));
 const LOGOS = new Set(["sprite", "sintel", "charge", "cosmos", "spring", "agent", "tears", "bunny", "coffee", "dweebs", "elephants"]);
 const ALL = [...mine, ...FILMS, ...SHOWS], by = Object.fromEntries(ALL.flatMap((t) => [[t.slug, t], [t.title, t]]));
 const kindOf = (t) => (t.show ? "show" : "movie");
-const posterOf = (t) => t.poster ?? art(t.slug, "p"), backdropOf = (t) => t.backdrop ?? art(t.slug, "b");
+const posterOf = (t) => t.poster ?? art(t.slug, "p"), backdropOf = (t) => (t.poster ? null : art(t.slug, "b")); // a well-known title is only ever its poster
 const nameOf = (t, e) => { const x = t.episodes[e - 1]; return Array.isArray(x) ? x[0] : x; };
 const card = (t, i = 0) => ({
   key: `${kindOf(t)}:${t.tmdb}`, title: t.title, poster: posterOf(t), backdrop: backdropOf(t), logo: t.logo ?? (LOGOS.has(t.slug) ? art(t.slug, "l") : null),
@@ -46,14 +46,14 @@ const cards = (slugs) => slugs.map((s, i) => card(by[s], i));
 const shelf = (id, title, slugs, style = "") => ({ id, title, style, items: cards(slugs) });
 const pick = (id, name, titles, style = "posters") => shelf(id, name, titles, style);
 
-const F = mine.filter((t) => !t.show).map((t) => t.title), S = mine.filter((t) => t.show).map((t) => t.title);
 const OPEN = ["Sprite Fright", "Sintel", "Charge", "Spring", "Cosmos Laundromat", "Agent 327: Operation Barbershop", "Big Buck Bunny", "Tears of Steel", "Coffee Run", "The Daily Dweebs", "Wing It!"];
-const only = (list, ...genres) => list.filter((t) => by[t].genres.some((g) => genres.includes(g)));
+const FILM_LIST = ["Interstellar", "Sprite Fright", "The Godfather", "Spring", "Oppenheimer", "Charge", "Big Buck Bunny", "Dune: Part Two", "Coffee Run", "Pulp Fiction", "Cosmos Laundromat", "Wing It!", "The Dark Knight", "Sintel", "Agent 327: Operation Barbershop", "Tears of Steel", "The Daily Dweebs", "Elephants Dream", "Glass Half"];
+const SHOW_LIST = ["Violet Evergarden", "The Cosmic Cliffs", "SPY x FAMILY", "Caminandes", "House", "Aurora Season", "Vinland Saga", "Ringfall", "Attack on Titan", "Bloom", "Mob Psycho 100", "Quiet Sun", "Last Steps", "Storm on the Pad"];
 const HOMES = {
-  movies: { featured: cards(["Dune: Part Two", "Interstellar", "Sprite Fright", "Oppenheimer", "The Dark Knight"]), catalogueReady: true, allTitle: "All movies", all: cards([...F, ...OPEN]), owned: cards(F.slice(6, 14)),
-    shelves: [pick("popular", "Popular", F.slice(0, 14)), pick("server-recent", "Recently added to your server", F.slice(6)), pick("new", "Short films", OPEN, "wide"), pick("drama", "Drama", only(F, "Drama"))] },
-  shows: { featured: cards(["Attack on Titan", "The Lord of the Rings: The Rings of Power", "Vinland Saga", "House", "Only Murders in the Building"]), catalogueReady: true, allTitle: "All shows", all: cards(S), owned: cards(S.slice(3, 9)),
-    shelves: [pick("popular", "Popular", S), pick("server-recent", "Recently added to your server", ["Violet Evergarden", "Vinland Saga", "The Promised Neverland", "Mob Psycho 100", "Psycho-Pass", "SPY x FAMILY", "Attack on Titan"]), pick("new", "Airing now", ["The Simpsons", "One Piece", "Only Murders in the Building", "Family Guy", "SPY x FAMILY"], "wide"), pick("crime", "Crime", only(S, "Crime"))] },
+  movies: { featured: cards(["Sprite Fright", "Sintel", "Charge", "Spring", "Agent 327: Operation Barbershop"]), catalogueReady: true, allTitle: "All movies", all: cards(FILM_LIST), owned: cards(["Sintel", "Pulp Fiction", "Tears of Steel"]),
+    shelves: [pick("popular", "Popular", FILM_LIST), pick("new", "Short films", OPEN, "wide"), pick("server-recent", "Recently added to your server", ["Sintel", "Pulp Fiction", "Coffee Run", "Tears of Steel", "The Dark Knight", "Elephants Dream", "Cosmos Laundromat"])] },
+  shows: { featured: cards(["The Cosmic Cliffs", "Aurora Season", "Caminandes", "Storm on the Pad"]), catalogueReady: true, allTitle: "All shows", all: cards(SHOW_LIST), owned: cards(["Vinland Saga", "Caminandes"]),
+    shelves: [pick("popular", "Popular", SHOW_LIST), pick("new", "New episodes", ["Aurora Season", "The Cosmic Cliffs", "Caminandes", "Quiet Sun", "Bloom"], "wide"), pick("anime", "Anime", ["Vinland Saga", "Mob Psycho 100", "Violet Evergarden", "Attack on Titan", "SPY x FAMILY"])] },
 };
 
 const episodeKey = (t, e) => `series|home|${t.slug}-${e}`;
@@ -62,11 +62,11 @@ const watching = (t, progress, left, e) => ({
   detail: e ? `S1 E${e}` : `${t.year}`, season: e ? 1 : null, episode: e ?? null, episode_name: e ? nameOf(t, e) : null, up_next: progress === 0, new_episode: progress === 0,
   play: { url: "", title: t.title, subtitle: e ? `S1 E${e} · ${nameOf(t, e)}` : null, mediaKey: e ? episodeKey(t, e) : `movie|home|${t.slug}`, tmdb: t.tmdb, show: t.show, season: e ? 1 : null, episode: e ?? null },
 });
-const stillOf = (t, e) => (t.slug === "caminandes" ? [art("cam1", "b"), art("caminandes", "b"), art("cam3", "b")][e - 1] : (Array.isArray(t.episodes[e - 1]) && t.episodes[e - 1][2]) || backdropOf(t));
+const stillOf = (t, e) => (t.slug === "caminandes" ? [art("cam1", "b"), art("caminandes", "b"), art("cam3", "b")][e - 1] : backdropOf(t));
 const LIBRARY = {
-  watching: [watching(by.House, 0.62, "17 min left", 4), watching(by["Dune: Part Two"], 0.38, "1h 43m left"), watching(by["Attack on Titan"], 0, null, 6), watching(by.Sintel, 0.42, "9 min left"), watching(by["Only Murders in the Building"], 0.8, "7 min left", 3), watching(by.Rush, 0.2, "1h 38m left"), watching(by["Vinland Saga"], 0, null, 8)],
-  watchlist: cards(["Interstellar", "Violet Evergarden", "The Godfather", "SPY x FAMILY", "Sprite Fright", "Oppenheimer", "Mob Psycho 100", "The Fabelmans", "Psycho-Pass", "Room", "Sorry to Bother You", "The Mentalist"]),
-  owned: cards(["Pulp Fiction", "The Shawshank Redemption", "Violet Evergarden", "The Dark Knight", "Star Wars", "Vinland Saga", "Superbad", "Requiem for a Dream", "Attack on Titan", "The Peanut Butter Falcon", "Psycho-Pass", "Rush", "The Promised Neverland", "Mob Psycho 100", "Room", "Sintel"]),
+  watching: [watching(by.Sintel, 0.42, "9 min left"), watching(by["The Cosmic Cliffs"], 0.62, "17 min left", 3), watching(by["Sprite Fright"], 0.3, "7 min left"), watching(by["Aurora Season"], 0, null, 4), watching(by.Charge, 0.7, "1 min left"), watching(by.Caminandes, 0, null, 2), watching(by["Cosmos Laundromat"], 0.2, "10 min left")],
+  watchlist: cards(["Interstellar", "Violet Evergarden", "Spring", "The Godfather", "Agent 327: Operation Barbershop", "SPY x FAMILY", "Wing It!", "Last Steps", "Oppenheimer", "Mob Psycho 100", "Big Buck Bunny", "Storm on the Pad"]),
+  owned: cards(["Coffee Run", "Vinland Saga", "Tears of Steel", "Pulp Fiction", "Ringfall", "Elephants Dream", "Attack on Titan", "Bloom", "The Dark Knight", "Cosmos Laundromat", "House", "The Daily Dweebs", "Quiet Sun", "Glass Half"]),
 };
 
 const ref = (t) => ({ tmdb: t.tmdb, movie: !t.show, title: t.title, year: t.year, poster: posterOf(t), rating: t.rating });
@@ -74,10 +74,11 @@ const title = (t) => {
   const episodes = (t.episodes ?? []).map((x, i) => ({ season: 1, episode: i + 1, label: `S1 E${i + 1}`, name: nameOf(t, i + 1), overview: Array.isArray(x) ? x[1] : null, still: stillOf(t, i + 1), url: "", mediaKey: episodeKey(t, i + 1),
     position: i < 2 ? { p: 45 * MIN, d: 46 * MIN, t: now - 48 * HOUR } : null }));
   const mates = ALL.filter((x) => x !== t && x.show === t.show);
-  return { card: card(t), own: [], episodes, continuation: LIBRARY.watching.find((w) => w.identity === t.slug) ?? null, recommended: null,
+  const wide = backdropOf(t) ?? posterOf(t);
+  return { card: { ...card(t), backdrop: wide }, own: [], episodes, continuation: LIBRARY.watching.find((w) => w.identity === t.slug) ?? null, recommended: null,
     copies: t.show ? [] : [{ label: "4K", url: "", mediaKey: `movie|home|${t.slug}`, quality: 400, position: null, name: `${t.title} (${t.year})`, provider: "Living room", ext: "mkv", added: now, version: "4K · HDR" }],
-    details: { tmdb: t.tmdb, movie: !t.show, title: t.title, logo: card(t).logo, backdrop: backdropOf(t), poster: posterOf(t), year: t.year, tagline: t.tagline ?? null, overview: t.overview, ageRating: "PG", runtime: t.runtime ?? 46,
-      tmdbScore: t.rating, votes: 1200, genres: t.genres, cast: (t.cast ?? []).map(([id, name, role, photo]) => ({ id, name, role, photo })), crew: [], recommendations: mates.slice(0, 8).map(ref), status: t.show ? "Returning" : "Released",
+    details: { tmdb: t.tmdb, movie: !t.show, title: t.title, logo: card(t).logo, backdrop: wide, poster: posterOf(t), year: t.year, tagline: t.tagline ?? null, overview: t.overview, ageRating: "PG", runtime: t.runtime ?? 46,
+      tmdbScore: t.rating, votes: 1200, genres: t.genres, cast: [], crew: [], recommendations: mates.slice(0, 8).map(ref), status: t.show ? "Returning" : "Released",
       seasons: t.show ? 1 : null, networks: t.network ? [t.network] : [], collection: [], seasonPosters: { 1: posterOf(t) } } };
 };
 const sources = (t) => ({ torrents: "off", saving: [], sources: [

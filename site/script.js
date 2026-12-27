@@ -5,7 +5,7 @@ const small = matchMedia("(max-width: 800px)"), still = matchMedia("(prefers-red
 // The app and its page in each scene. A phone runs the phone's app only: a computer's window is too small to use there, and
 // each app takes memory.
 const big = small.matches ? "phone" : "desktop";
-const SCENES = { desktop: [big, "home"], sources: [big, "sources:movie:693134"], tv: ["tv", "live"], remote: ["tv", "home"], phone: ["phone", "home"] };
+const SCENES = { desktop: [big, "home"], sources: [big, "sources:movie:45745"], tv: ["tv", "live"], remote: ["tv", "home"], phone: ["phone", "home"] };
 const REMOTE = ["ArrowDown", "ArrowRight", "ArrowRight", "ArrowDown", "ArrowRight", "ArrowRight", "ArrowRight", "ArrowUp", "ArrowLeft", "ArrowLeft", null, "ArrowLeft", "ArrowLeft"];
 const stage = $(".stage"), device = $(".device"), captions = $(".captions");
 const apps = {};
