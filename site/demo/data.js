@@ -155,7 +155,7 @@ function answer(path, q) {
     case "settings": return { tmdbKey: { set: true, last4: "demo" }, omdbKey: { set: false }, values: {} };
     case "servers": return [{ name: "Living room PC", reachable: true, public: false, library: [214, 38], lists: 1, failed: 0, matching: {} }];
     case "addons": return { addons: [{ id: "a", name: "Your add-on", host: "addon.example" }], tmdb: true };
-    case "jellyfin": return { connected: true, servers: [{ key: "jf", address: "http://jellyfin.home:8096", name: "you", count: 252 }], count: 252 };
+    case "jellyfin": return { connected: true, servers: [{ key: "jf", address: "http://jellyfin.home:8096", name: "you", count: 252, refreshed: now - 20 * MIN }], count: 252 };
     case "saves": return { items: [], free: 4.1e11 };
     case "syncing": return { jobs: [], settling: false };
     case "watchlist": case "discovered": case "devices": return [];

@@ -10,20 +10,16 @@
 <script type="module">
   import init, { demo_go } from "../app/app.js";
   const said = (what) => parent.postMessage({ jasktv: what }, location.origin);
-  // Presses keys one after another, as a remote does, until it's sent somewhere else.
-  let pressing;
-  const press = (keys) => { let i = 0; pressing = setInterval(() => { const key = keys[i++ % keys.length]; const canvas = document.querySelector("canvas[data-rune-canvas]");
-    if (key) for (const type of ["keydown", "keyup"]) canvas.dispatchEvent(new KeyboardEvent(type, { key, code: key, bubbles: true, cancelable: true })); }, 850); };
+  // Presses the app at a point, for a page demo_go has no name for.
+  const tap = ([x, y]) => { const canvas = document.querySelector("canvas[data-rune-canvas]");
+    for (const [type, buttons, at = [x, y]] of [["pointermove", 0], ["pointerdown", 1], ["pointerup", 0], ["pointermove", 0, [-9, -9]]]) canvas.dispatchEvent(new PointerEvent(type, { clientX: at[0], clientY: at[1], buttons, button: type === "pointermove" ? -1 : 0, pointerId: 1, pointerType: "mouse", isPrimary: true, bubbles: true, cancelable: true })); };
   addEventListener("message", ({ origin, data }) => {
-    if (origin !== location.origin) return;
-    clearInterval(pressing);
-    if (data?.go) demo_go(data.go);
-    if (data?.keys) press(data.keys);
+    if (origin !== location.origin || !data?.go) return;
+    demo_go(data.go);
+    if (data.tap) setTimeout(tap, 350, data.tap);
   });
   const program = parent.jasktvProgram;
   await init(program && { module_or_path: await program() });
-  const start = new URLSearchParams(location.search).get("start");
-  if (start && start !== "home") demo_go(start);
   said("ready");
 </script>
 </html>
