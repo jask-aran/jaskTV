@@ -4,7 +4,7 @@
 use super::circuits::{self, Circuits, Whereabouts};
 use super::events::{date, days, utc, Shape, Side, Sport, DAY};
 use super::names::title_word;
-use super::schedule::{id, list, month_feeds, owned, parse, racing, side, tables, text, Feed, Table};
+use super::schedule::{id, list, month_feeds, owned, parse, racing, read_tables, side, text, About, Feed, Table};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -24,6 +24,10 @@ pub struct Season {
     /// Playoffs being played, latest first.
     pub series: Vec<Series>,
     pub champions: Vec<Champion>,
+    /// Each table's championship as it went (more.rs), where that's known: as many as there are tables, or none.
+    pub runs: Vec<super::more::Run>,
+    pub facts: Vec<super::more::Fact>,
+    pub boards: Vec<super::more::Board>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
@@ -36,6 +40,13 @@ pub struct Round {
     pub end: i64,
     pub over: bool,
     pub winner: Option<String>,
+    /// The first three of its race, the winner among them.
+    pub podium: Vec<String>,
+    pub pole: Option<String>,
+    pub fastest: Option<String>,
+    /// What its series calls it.
+    #[serde(skip)]
+    pub key: String,
     /// Its circuit.
     pub venue: Option<String>,
     /// The circuit's shape, as an SVG path on a 200 by 200 grid, or a picture of it: white on nothing.
@@ -133,14 +144,36 @@ pub fn feeds(sport: &Sport, year: i64) -> Vec<Feed> {
     let Some(path) = sport.espn.filter(|_| !sport.is_card()) else { return Vec::new() };
     let mut out = vec![feed(format!("table-{key}-{year}"), format!("https://site.api.espn.com/apis/v2/sports/{path}/standings?season={year}"))];
     if let Some((kind, league)) = path.split_once('/').filter(|_| !by_rounds(sport)) {
-        out.extend(PARTS.iter().map(|n| feed(format!("part-{key}-{year}-{n}"), format!("https://sports.core.api.espn.com/v2/sports/{kind}/leagues/{league}/seasons/{year}/types/{n}"))));
+        out.push(feed(format!("types-{key}-{year}"), format!("https://sports.core.api.espn.com/v2/sports/{kind}/leagues/{league}/seasons/{year}/types?limit=40")));
     }
     out
 }
 
-/// ESPN's numbers for the parts of a season worth showing: the regular season, the play-in and the playoffs. Few leagues
-/// have them all; a football league's only one is 1, which elsewhere is the preseason.
-const PARTS: [u8; 4] = [1, 2, 5, 3];
+/// A league's stages, once its list of them is here.
+pub fn part_feeds(sport: &Sport, year: i64, copy: &dyn Fn(&str) -> Option<Vec<u8>>) -> Vec<Feed> {
+    let Some((kind, league)) = sport.espn.and_then(|p| p.split_once('/')).filter(|_| !by_rounds(sport)) else { return Vec::new() };
+    let of = |n: String| feed(format!("part-{}-{year}-{n}", sport.key), format!("https://sports.core.api.espn.com/v2/sports/{kind}/leagues/{league}/seasons/{year}/types/{n}"));
+    super::more::part_ids(sport, year, copy).into_iter().map(of).collect()
+}
+
+/// What a stage is called, or none for one that's no part of the season: "Regular season", "Round of 16".
+pub(super) fn stage(v: &Value) -> Option<String> {
+    let name = text(&v["name"])?;
+    // "Western Conference Playoffs - Wild Card": both conferences' are one stage.
+    let name = name.rsplit_once(" - ").map_or(name, |n| n.1);
+    Some(match name {
+        "Preseason" | "Off Season" | "Combined" => return None,
+        n if n.contains("All-Star") => return None,
+        "Regular Season" => "Regular season".into(),
+        "Postseason" => PLAYOFFS.into(),
+        "Play-In Season" => "Play-In".into(),
+        "Knockout Round Playoffs" => "Knockout play-offs".into(),
+        // "2026-27 English Premier League", "2026 REG NRL"
+        n if n.starts_with(|c: char| c.is_ascii_digit()) => if n.contains(" FINAL") { "Finals" } else if n.contains(" REG") { "Regular season" } else { "Season" }.into(),
+        n => n.into(),
+    })
+}
+
 const PLAYOFFS: &str = "Playoffs";
 
 /// The months a league's playoffs are in so far.
@@ -168,25 +201,19 @@ pub fn league_year(scoreboard: &[u8]) -> Option<i64> {
 }
 
 pub fn parts(sport: &Sport, year: i64, copy: &dyn Fn(&str) -> Option<Vec<u8>>) -> Vec<Part> {
-    let mut out: Vec<Part> = PARTS
-        .iter()
+    let mut out: Vec<Part> = super::more::part_ids(sport, year, copy)
+        .into_iter()
         .filter_map(|n| {
             let v: Value = serde_json::from_slice(&copy(&format!("part-{}-{year}-{n}", sport.key))?).ok()?;
-            let name = match text(&v["name"])? {
-                "Preseason" => return None,
-                "Regular Season" => "Regular season",
-                "Postseason" => PLAYOFFS,
-                "Play-In Season" => "Play-In",
-                _ => "Season",
-            };
-            Some(Part { name: name.into(), start: utc(text(&v["startDate"])?)?, end: utc(text(&v["endDate"])?)? })
+            Some(Part { name: stage(&v)?, start: utc(text(&v["startDate"])?)?, end: utc(text(&v["endDate"])?)? })
         })
         .collect();
     out.sort_by_key(|p| p.start);
-    // Beside a regular season, the first is what's played before it (baseball's spring).
-    if out.iter().any(|p| p.name == "Regular season") {
-        out.retain(|p| p.name != "Season");
+    // Whatever is played before a regular season is no part of it (baseball's spring).
+    if let Some(at) = out.iter().position(|p| p.name == "Regular season") {
+        out.drain(..at);
     }
+    out.dedup_by(|b, a| a.name == b.name && a.start == b.start);
     out
 }
 
@@ -223,7 +250,7 @@ fn rounds(sport: &Sport, calendar: &[u8], results: Option<&[u8]>, now: i64) -> O
         // Before a card's main event is made, its two sides are "TBA".
         let faces = if sport.is_card() { e.sides.iter().filter(|s| !s.names.iter().any(|n| n.contains("TBA"))).filter_map(|s| face(s.id.as_ref()?)).collect() } else { Vec::new() };
         let at = places.get(&key).cloned().unwrap_or_default();
-        out.push((key, Round { title, note, start: e.start, end: e.start, over: e.finished, winner, venue: e.venue.clone(), faces, at, ..Default::default() }));
+        out.push((key.clone(), Round { key, title, note, start: e.start, end: e.start, over: e.finished, winner, venue: e.venue.clone(), faces, at, ..Default::default() }));
     }
     let mut out: Vec<Round> = out.into_iter().map(|r| r.1).collect();
     for r in &mut out {
@@ -253,7 +280,10 @@ fn dress(rounds: &mut [Round], circuits: Option<&[u8]>) {
     let circuits = circuits.map(Circuits::read);
     for r in rounds {
         r.outline = circuits.as_ref().and_then(|c| c.outline(&r.at));
-        let names = [Some(&r.title), r.at.country.as_ref()].into_iter().flatten();
+        // Its own names for some: "Saudi_Arabia", and two countries by their other names.
+        let country = r.at.country.as_deref().unwrap_or("");
+        let other = match country { "UK" | "United Kingdom" => "Great Britain", "Türkiye" => "Turkey", c => c };
+        let names = [r.title.clone(), country.to_string(), other.to_string(), other.replace(' ', "_")].into_iter().filter(|n| !n.is_empty());
         r.photos = names.map(|n| format!("https://media.formula1.com/image/upload/c_fill,w_960/q_auto/content/dam/fom-website/2018-redesign-assets/Racehub%20header%20images%2016x9/{}.jpg", n.replace(' ', "%20"))).filter(|u| u.is_ascii()).collect();
     }
 }
@@ -299,10 +329,12 @@ fn points(name: &str, text_of: &[u8]) -> Option<Table> {
             Some(family) => format!("{} {family}", text(&r["Driver"]["givenName"]).unwrap_or("")).trim().to_string(),
             None => owned(&r["Constructor"]["name"])?,
         };
-        Some((Side { names: vec![name], ..Default::default() }, vec![owned(&r["points"])?]))
+        Some((Side { names: vec![name], short: owned(&r["Driver"]["code"]), ..Default::default() }, vec![owned(&r["points"])?]))
     };
+    let about = |r: &Value| About { note: list(&r["Constructors"]).last().and_then(|c| owned(&c["name"])), ..Default::default() };
+    let about = list(&lists["DriverStandings"]).iter().map(about).collect();
     let rows: Vec<_> = list(&lists["DriverStandings"]).iter().chain(list(&lists["ConstructorStandings"])).filter_map(of).collect();
-    (!rows.is_empty()).then(|| Table { name: name.into(), columns: vec!["PTS"], rows })
+    (!rows.is_empty()).then(|| Table { name: name.into(), columns: vec!["PTS"], rows, about })
 }
 
 /// The playoffs' series, latest first, from the months they're in.
@@ -402,7 +434,7 @@ fn label(year: i64, parts: &[Part]) -> String {
 /// The season from what's here of it: `copy` gives a downloaded feed by its name.
 pub fn season(sport: &Sport, year: i64, copy: &dyn Fn(&str) -> Option<Vec<u8>>, now: i64) -> Season {
     let key = sport.key;
-    let table = copy(&format!("table-{key}-{year}")).and_then(|t| tables(sport, &t)).unwrap_or_default();
+    let table = copy(&format!("table-{key}-{year}")).and_then(|t| read_tables(sport, &t, true)).unwrap_or_default();
     if by_rounds(sport) {
         let mut rounds = year_rounds(sport, year, copy, now);
         if key == "f1" {
@@ -422,7 +454,9 @@ pub fn season(sport: &Sport, year: i64, copy: &dyn Fn(&str) -> Option<Vec<u8>>, 
         let champions = if over { tables.iter().filter_map(first).collect() } else { Vec::new() };
         // Before its first round a season's table is everyone on nothing.
         let begun = rounds.iter().any(|r| r.over);
-        return Season { label: year.to_string(), rounds, tables: if begun { tables } else { Vec::new() }, champions, ..Default::default() };
+        let mut out = Season { label: year.to_string(), rounds, tables: if begun { tables } else { Vec::new() }, champions, ..Default::default() };
+        super::more::add(sport, year, &mut out, copy);
+        return out;
     }
     let parts = parts(sport, year, copy);
     let months: Vec<Vec<u8>> = playoff_feeds(sport, &parts, now).iter().filter_map(|f| copy(&f.name)).collect();
@@ -438,7 +472,7 @@ pub fn season(sport: &Sport, year: i64, copy: &dyn Fn(&str) -> Option<Vec<u8>>, 
             vec![Champion { name: name(us), logo: us.logo.clone(), note: Some(format!("{}: beat {} {}–{}", s.round, name(them), score(us), score(them))) }]
         }
         // A league without playoffs is won by its table.
-        None if over && table.len() == 1 && !parts.iter().any(|p| p.name == PLAYOFFS) => {
+        None if over && table.len() == 1 && parts.len() == 1 => {
             table[0].rows.first().map(|(s, _)| Champion { name: name(s), logo: s.logo.clone(), note: None }).into_iter().collect()
         }
         None => Vec::new(),
@@ -446,7 +480,9 @@ pub fn season(sport: &Sport, year: i64, copy: &dyn Fn(&str) -> Option<Vec<u8>>, 
     if !bracket.is_empty() {
         series.clear();
     }
-    Season { label: label(year, &parts), parts, tables: table, bracket, series, champions, ..Default::default() }
+    let mut out = Season { label: label(year, &parts), parts, tables: table, bracket, series, champions, ..Default::default() };
+    super::more::add(sport, year, &mut out, copy);
+    out
 }
 
 #[cfg(test)]

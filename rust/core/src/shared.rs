@@ -415,7 +415,8 @@ impl Shared {
                 else {
                     continue;
                 };
-                let (rows, now) = self.import(resp.into_reader(), source, &name, self.cursor(&k) == 0)?;
+                let from = self.link.server_name(&base).unwrap_or_else(|| name.clone());
+                let (rows, now) = self.import(resp.into_reader(), source, &from, self.cursor(&k) == 0)?;
                 if let Some(n) = now {
                     self.set_cursor(&k, n);
                 }
@@ -465,24 +466,43 @@ impl Shared {
 
     /// Reads bulk chunk lines into the matcher (replacing rows: they're the builder's). (rows, the copy's "now").
     /// `whole`: it's the table, not what changed in it, which takes long enough to be told of.
-    fn import(&self, reader: impl Read, source: &str, from: &str, whole: bool) -> Result<(usize, Option<i64>), String> {
+    fn import(&self, reader: impl Read + Send, source: &str, from: &str, whole: bool) -> Result<(usize, Option<i64>), String> {
         let mut rows = 0;
         let job = whole.then(|| crate::jobs::doing("Titles, posters and ratings", crate::jobs::known_as(from)));
-        for line in std::io::BufReader::with_capacity(1 << 16, reader).lines() {
-            let line = line.map_err(|e| e.to_string())?;
-            if line.trim().is_empty() {
-                continue;
+        // Read and taken apart beside the writing, which it would otherwise hold up as much as the disk does.
+        std::thread::scope(|scope| {
+            let (tx, chunks) = std::sync::mpsc::sync_channel::<Result<Value, String>>(8);
+            scope.spawn(move || {
+                for line in std::io::BufReader::with_capacity(1 << 16, reader).lines() {
+                    let chunk = match line {
+                        Ok(l) if l.trim().is_empty() => continue,
+                        Ok(l) => serde_json::from_str(&l).map_err(|e| e.to_string()),
+                        Err(e) => Err(e.to_string()),
+                    };
+                    let last = chunk.is_err();
+                    if tx.send(chunk).is_err() || last {
+                        return;
+                    }
+                }
+            });
+            for chunk in chunks {
+                let chunk = chunk?;
+                if chunk.get("done").is_some_and(|d| d.as_bool() == Some(true)) {
+                    if rows > 0 {
+                        self.matcher.settle();
+                    }
+                    return Ok((rows, chunk["now"].as_i64()));
+                }
+                rows += self.matcher.import_chunk(source, &chunk, true);
+                if let Some(j) = &job {
+                    j.say(format!("{} thousand", rows / 1000), None);
+                }
             }
-            let chunk: Value = serde_json::from_str(&line).map_err(|e| e.to_string())?;
-            if chunk.get("done").is_some_and(|d| d.as_bool() == Some(true)) {
-                return Ok((rows, chunk["now"].as_i64()));
+            if rows > 0 {
+                self.matcher.settle();
             }
-            rows += self.matcher.import_chunk(source, &chunk, true);
-            if let Some(j) = &job {
-                j.say(format!("{} thousand", rows / 1000), None);
-            }
-        }
-        Ok((rows, None))
+            Ok((rows, None))
+        })
     }
 
     /// For status: who builds and how fresh the account's copy is.

@@ -351,18 +351,39 @@ pub struct Table {
     pub name: String,
     pub columns: Vec<&'static str>,
     pub rows: Vec<(Side, Vec<String>)>,
+    /// More of each row, or nothing.
+    pub about: Vec<About>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct About {
+    /// A driver's team, or what a place in the table is worth ("Champions League").
+    pub note: Option<String>,
+    /// `rrggbb`: the team's, or that place's.
+    pub colour: Option<String>,
+    pub photo: Option<String>,
 }
 
 pub fn tables(sport: &Sport, text_of: &[u8]) -> Option<Vec<Table>> {
+    read_tables(sport, text_of, false)
+}
+
+/// `full`: every column there's a use for, where there's a page's width to show them.
+pub(super) fn read_tables(sport: &Sport, text_of: &[u8], full: bool) -> Option<Vec<Table>> {
     const COLUMNS: &[(&str, &str)] = &[
         ("gamesPlayed", "P"), ("wins", "W"), ("ties", "D"), ("losses", "L"), ("otLosses", "OTL"), ("winPercent", "PCT"),
-        ("gamesBehind", "GB"), ("pointDifferential", "+/-"), ("points", "PTS"), ("championshipPts", "PTS"),
+        ("gamesBehind", "GB"), ("Home", "HOME"), ("Road", "AWAY"), ("Last Ten Games", "L10"), ("streak", "STRK"),
+        ("pointsFor", "FOR"), ("pointsAgainst", "AGST"), ("pointDifferential", "+/-"), ("points", "PTS"), ("championshipPts", "PTS"),
     ];
     let shown: &[&str] = match sport.key {
         _ if sport.shape == Shape::Meeting => &["championshipPts"],
+        "nba" | "mlb" if full => &["wins", "losses", "winPercent", "gamesBehind", "Home", "Road", "Last Ten Games", "streak"],
+        "nfl" if full => &["wins", "losses", "ties", "winPercent", "Home", "Road", "streak", "pointsFor", "pointsAgainst", "pointDifferential"],
+        "nhl" if full => &["gamesPlayed", "wins", "losses", "otLosses", "Home", "Road", "Last Ten Games", "streak", "points"],
         "nba" | "mlb" => &["wins", "losses", "winPercent", "gamesBehind"],
         "nfl" => &["wins", "losses", "ties", "winPercent"],
         "nhl" => &["gamesPlayed", "wins", "losses", "otLosses", "points"],
+        _ if full => &["gamesPlayed", "wins", "ties", "losses", "pointsFor", "pointsAgainst", "pointDifferential", "points"],
         _ => &["gamesPlayed", "wins", "ties", "losses", "pointDifferential", "points"],
     };
     fn groups<'a>(v: &'a Value, name: &str, out: &mut Vec<(String, &'a [Value])>) {
@@ -395,7 +416,9 @@ pub fn tables(sport: &Sport, text_of: &[u8]) -> Option<Vec<Table>> {
             let values = columns.iter().map(|c| stat(e, c.0).map(|s| s.0).unwrap_or_default()).collect();
             (side(sport, e), values)
         };
-        Table { name, columns: columns.iter().map(|c| c.1).collect(), rows: rows.iter().map(row).collect() }
+        let about = |e: &&Value| About { note: owned(&e["note"]["description"]), colour: text(&e["note"]["color"]).map(|c| c.trim_start_matches('#').to_string()), photo: None };
+        let about = if full && rows.iter().any(|e| e["note"].is_object()) { rows.iter().map(about).collect() } else { Vec::new() };
+        Table { name, columns: columns.iter().map(|c| c.1).collect(), rows: rows.iter().map(row).collect(), about }
     };
     Some(found.into_iter().map(table).collect())
 }

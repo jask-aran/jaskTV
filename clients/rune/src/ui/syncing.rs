@@ -23,7 +23,7 @@ pub(super) fn button(s: &State, size: f32) -> Option<El> {
 
 /// What goes on, in a line of the sidebar's server row: "Films · 52%".
 pub(super) fn now(s: &State) -> String {
-    let Some(j) = s.syncing.jobs.last() else { return "Setting up this device".into() };
+    let Some(j) = s.syncing.jobs.last() else { return if s.syncing.late { "Catching up" } else { "Setting up this device" }.into() };
     let more = j.progress.map(|p| format!("{:.0}%", p * 100.0)).or_else(|| (!j.detail.is_empty()).then(|| j.detail.clone()));
     [Some(j.title.clone()), more].into_iter().flatten().collect::<Vec<_>>().join(" · ")
 }
@@ -42,7 +42,7 @@ pub(super) fn panel(s: &State) -> El {
         col().w_full().gap(5.0).child(label(j.title.clone(), 14.0, 600.0, c(INK)).truncate()).child(label(about(j), 12.0, 400.0, c(DIM)).truncate()).children(bar)
     });
     let rest = match (s.syncing.jobs.is_empty(), s.syncing.settling) {
-        (true, true) => Some("Putting your library together."),
+        (true, true) => Some(if s.syncing.late { "Getting what’s new since this device was last on." } else { "Putting your library together." }),
         (true, false) => Some("This device has everything in your account."),
         _ => None,
     };
@@ -56,7 +56,7 @@ pub(super) fn panel(s: &State) -> El {
 
 /// On Home while this device gets its library.
 pub(super) fn settling(s: &State) -> Option<El> {
-    if !s.syncing.settling { return None; }
+    if !s.syncing.settling || s.syncing.late { return None; }
     let now = s.syncing.jobs.last().map_or("Your watchlist and what you’re watching are on their way.".to_string(), |j| format!("{}, {}", j.title, about(j)));
     Some(row().key("settling").gap(14.0).px(18.0).py(14.0).radius(16.0).items_center().fill(white(0.06)).child(ring(22.0))
         .child(col().shrink().min_w(0.0).gap(3.0).child(label("Setting up this device", 14.5, 650.0, c(INK))).child(label(now, 12.5, 400.0, c(DIM)).wrap())))
@@ -84,7 +84,7 @@ mod tests {
     fn a_new_device_says_what_it_is_getting() {
         let films = SyncJob { title: "Films".into(), from: "DESKTOP".into(), detail: "41 MB".into(), progress: Some(0.52), seconds: 65 };
         assert_eq!(about(&films), "from DESKTOP · 41 MB · 52% · 1m 5s");
-        let mut rt = runtime(|s| s.syncing = Syncing { jobs: vec![films], settling: true });
+        let mut rt = runtime(|s| s.syncing = Syncing { jobs: vec![films], settling: true, late: false });
         assert!(rt.state.syncing.busy() && now(&rt.state) == "Films · 52%" && rt.presented("settling").is_some() && rt.presented("syncing-panel").is_none());
         let r = rt.presented(if desktop_layout() { "server" } else { "nav-syncing" }).unwrap().0;
         let (x, y) = (r[0] + r[2] / 2.0, r[1] + r[3] / 2.0);

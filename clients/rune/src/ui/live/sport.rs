@@ -115,9 +115,13 @@ fn choose(s: &mut State, id: &str, p: Page, tx: &mut Tx) {
 pub(super) fn page(s: &State, w: f32, h: f32) -> El {
     let p = Page::of(w);
     let g = &s.live;
-    if g.sport.loaded && g.sport.followed.is_empty() { return nothing_followed(s, p); }
+    if g.sport.loaded && g.sport.followed.is_empty() {
+        // Not to be chosen again on a new device: they're in the account, which is on its way.
+        return if s.syncing.settling && !s.syncing.late { scroll_page(p, 18.0).child(blank(p, "Getting the sports you follow…")) } else { nothing_followed(s, p) };
+    }
     let mut page = scroll_page(p, if p.phone() { 14.0 } else { 18.0 }).child(top(s, p));
-    if let Some(words) = waiting(g) { return page.child(blank(p, words)); }
+    // A month and a season are asked for by themselves, and don't wait for this week's games.
+    if let Some(words) = waiting(g).filter(|_| g.span == Span::Week || !g.sport.loaded) { return page.child(blank(p, words)); }
     let only = g.only.as_deref();
     if g.span == Span::Season {
         remote_top(s, false);
@@ -340,6 +344,31 @@ fn week_grid(s: &State, p: Page) -> El {
     grid
 }
 
+/// Some of a day's games on one line of the week, by their places in the day. Upcoming ones that start together go under
+/// one time (`Head`), on as many lines as they need (`More`); the rest have their own.
+struct Slot { at: std::ops::Range<usize>, kind: Together }
+#[derive(Clone, Copy, PartialEq)]
+enum Together { Own, Head, More }
+
+fn slots(day: &[Ev], across: usize) -> Vec<Slot> {
+    let same = |a: &Ev, b: &Ev| a.start == b.start && [a, b].iter().all(|e| !e.done && !e.live);
+    let mut out: Vec<Slot> = Vec::new();
+    let mut n = 0;
+    while n < day.len() {
+        let end = n + day[n..].iter().take_while(|e| same(e, &day[n])).count().max(1);
+        if end - n > 1 {
+            for (i, from) in (n..end).step_by(across).enumerate() { out.push(Slot { at: from..(from + across).min(end), kind: if i == 0 { Together::Head } else { Together::More } }); }
+        } else if let Some(last) = out.last_mut().filter(|x| x.kind == Together::Own && x.at.len() < across) { last.at.end = end; }
+        else { out.push(Slot { at: n..end, kind: Together::Own }); }
+        n = end;
+    }
+    out
+}
+
+/// How tall a line's games are with their time over them, and without.
+const TIMED: f32 = 54.0;
+const UNTIMED: f32 = 38.0;
+
 /// A sport's games as lines across the week, so that the open one's panel fits between two of them.
 fn game_lines(s: &State, p: Page, games: &[Vec<Ev>], day_w: f32, sport: &str) -> Vec<El> {
     // The rest of a day with many show in place when asked for.
@@ -350,25 +379,32 @@ fn game_lines(s: &State, p: Page, games: &[Vec<Ev>], day_w: f32, sport: &str) ->
     let across = if day_w >= 128.0 { 2 } else { 1 };
     let cell_w = if across == 2 { (day_w - 13.0) / 2.0 } else { day_w - 8.0 };
     let shade = |n: usize| white(if n == 0 && now { TODAY_SHADE } else { 0.0 });
-    let lines = games.iter().map(|d| d.len().min(most).div_ceil(across)).max().unwrap_or(0);
+    let slots: Vec<Vec<Slot>> = games.iter().map(|d| slots(&d[..d.len().min(most)], across)).collect();
+    let lines = slots.iter().map(Vec::len).max().unwrap_or(0);
     let mut out = Vec::new();
     for l in 0..lines {
-        let here = |d: &'_ Vec<Ev<'_>>| -> std::ops::Range<usize> { let n = d.len().min(most); (l * across).min(n)..((l + 1) * across).min(n) };
-        let open = games.iter().flat_map(|d| &d[here(d)]).copied().find(|e| s.live.is_open(p, e));
-        let cells: Vec<(Ev, f32, i64)> = games.iter().enumerate().flat_map(|(n, d)| d[here(d)].iter().enumerate().map(move |(i, e)| (*e, n as f32 * day_w + 4.0 + i as f32 * (cell_w + 5.0) + cell_w / 2.0, n as i64))).collect();
+        let here = |n: usize| slots[n].get(l).map_or(0..0, |x| x.at.clone());
+        let tall = if slots.iter().filter_map(|x| x.get(l)).all(|x| x.kind == Together::More) { UNTIMED } else { TIMED };
+        let open = games.iter().enumerate().flat_map(|(n, d)| &d[here(n)]).copied().find(|e| s.live.is_open(p, e));
+        let cells: Vec<(Ev, f32, i64)> = games.iter().enumerate().flat_map(|(n, d)| d[here(n)].iter().enumerate().map(move |(i, e)| (*e, n as f32 * day_w + 4.0 + i as f32 * (cell_w + 5.0) + cell_w / 2.0, n as i64))).collect();
         let first = cells.iter().find(|x| !x.0.done).map(|x| format!("cell-{}", x.0.id));
         let lead = p.width - 7.0 * day_w;
         remote_days(s, format!("line-{sport}-{l}"), (lead, day_w), cells.into_iter().map(|(e, x, n)| (format!("cell-{}", e.id), lead + x, (n, n))).collect(), first);
         let (above, below) = (if l == 0 { 8.0 } else { 2.5 }, if l + 1 == lines { 8.0 } else { 2.5 });
         out.push(row().key(format!("line-{sport}-{l}")).w_full().items_stretch().children(games.iter().enumerate().map(|(n, d)| {
             // The open game's cell reaches down to its panel.
-            el().w(day_w).px(4.0).pt(above).pb(if open.is_some() { 0.0 } else { below }).fill(shade(n)).child(row().items_start().gap(5.0).children(d[here(d)].iter().map(|e| {
-                let on = open.is_some_and(|o| o.id == e.id);
-                game_cell(s, e, cell_w, on).h(if on { 54.0 + below } else { 54.0 })
-            })))
+            el().w(day_w).px(4.0).pt(above).pb(if open.is_some() { 0.0 } else { below }).fill(shade(n)).children(slots[n].get(l).map(|x| {
+                let head = (x.kind == Together::Head).then(|| together(&d[x.at.clone()][0], &d[x.at.start..], x.at.len() as f32 * (cell_w + 5.0) - 5.0));
+                let h = match x.kind { Together::Own => TIMED, Together::Head => TIMED - 16.0, Together::More => UNTIMED };
+                col().children(head).child(row().items_start().gap(5.0).children(d[x.at.clone()].iter().map(|e| {
+                    let on = open.is_some_and(|o| o.id == e.id);
+                    let down = tall - h - if x.kind == Together::Head { 16.0 } else { 0.0 } + below;
+                    game_cell(s, e, cell_w, on, x.kind == Together::Own).h(if on { h + down } else { h })
+                })))
+            }))
         })));
         if let Some(e) = open {
-            let at = |n: usize, i: usize| games[n].get(here(&games[n])).and_then(|x| x.get(i)).is_some_and(|x| x.id == e.id);
+            let at = |n: usize, i: usize| games[n].get(here(n)).and_then(|x| x.get(i)).is_some_and(|x| x.id == e.id);
             out.push(week_panel(s, e, day_w * 7.0 - 8.0, (at(0, 0), across == 1 && at(6, 0) || at(6, 1))));
         }
     }
@@ -812,7 +848,15 @@ fn way_plate(s: &State, e: Ev, w: &Way, pw: f32, ph: f32) -> El {
         .child(super::whatson::mark(s, &logo, if w.title.len() > 9 { w.title.split(' ').next().unwrap_or("") } else { &w.title }, pw - 10.0, ph - 8.0, 9.0))
 }
 
-fn game_cell(s: &State, e: Ev, w: f32, open: bool) -> El {
+/// When the games under it start.
+fn together(first: Ev, day: &[Ev], w: f32) -> El {
+    let (a, b) = clock_parts(first.start);
+    let have = day.iter().take_while(|e| e.start == first.start).any(|e| e.best().is_some());
+    row().w(w).h(16.0).justify_center().child(label(format!("{a}{b}"), 12.0, if have { 600.0 } else { 500.0 }, c(if have { INK } else { DIM })))
+}
+
+/// `timed`: it says when it starts or how it's going; else that's over it, with the others that start then.
+fn game_cell(s: &State, e: Ev, w: f32, open: bool, timed: bool) -> El {
     let have = e.best().is_some() && !e.done;
     let (a, b) = clock_parts(e.start);
     // In a week gone back to, how each went is what there is to see.
@@ -832,8 +876,9 @@ fn game_cell(s: &State, e: Ev, w: f32, open: bool) -> El {
     // "128–121" in a narrow one.
     let small = if words.chars().count() > 6 && w < 70.0 { 11.0 } else { 12.0 };
     let mut cell = col().key(format!("cell-{}", e.id)).w(w).radius(9.0).gap(4.0).justify_center().cursor(Cursor::Pointer).help(e.title.clone())
+        .children((!timed && have).then(|| el().absolute(w - 11.0, 5.0).child(dot(GREEN, 6.0))))
         .child(badges)
-        .child(row().h(15.0).gap(5.0).justify_center().items_center().children((have && !e.live).then(|| dot(GREEN, 6.0))).children((again && w >= 70.0).then(|| icon(&icons::PLAY, 10.0).color(c(GREEN)))).child(label(words, small, if have || back || e.live { 600.0 } else { 500.0 }, ink).truncate().max_w(w - 10.0)));
+        .children(timed.then(|| row().h(15.0).gap(5.0).justify_center().items_center().children((have && !e.live).then(|| dot(GREEN, 6.0))).children((again && w >= 70.0).then(|| icon(&icons::PLAY, 10.0).color(c(GREEN)))).child(label(words, small, if have || back || e.live { 600.0 } else { 500.0 }, ink).truncate().max_w(w - 10.0))));
     cell = if open { cell.corners([9.0, 9.0, 0.0, 0.0]).fill(c(OPEN_FILL)).hover_fill(c(0x303030)).press_fill(c(0x3A3A3A)) } else if e.live { cell.fill(c(RED_FILL)).hover_fill(c(0x381B1D)).press_fill(c(0x452124)).border(2.0, c(RED)) } else if have || again { cell.fill(c(0x202020)).hover_fill(c(0x2C2C2C)).press_fill(c(0x363636)) } else { cell.hover_fill(white(0.08)).press_fill(white(0.15)) };
     cell.stop().on_press(move |s: &mut State, tx: &mut Tx| {
         s.live.day = Some(day);
@@ -1755,4 +1800,22 @@ pub(super) fn choose_page(s: &State, w: f32) -> El {
 /// What a game with no stream or channel says: nothing final while the channel lists are still on their way.
 fn not_there(s: &State) -> &'static str {
     if s.live.sport.streams_loading { "Checking your streams…" } else { "Not on your channels" }
+}
+
+#[cfg(test)]
+mod slot_tests {
+    use super::*;
+
+    /// Games that start together share a time, however many lines they take; one on its own, or over, keeps its own.
+    #[test]
+    fn games_at_one_time_go_together() {
+        let game = |start: i64, done: bool| Event { start, done, ..Default::default() };
+        let day = [game(1, true), game(2, false), game(5, false), game(5, false), game(5, false), game(7, false)];
+        let day: Vec<Ev> = day.iter().collect();
+        let of = |n: usize| slots(&day, n).into_iter().map(|x| (x.at, match x.kind { Together::Own => 'o', Together::Head => 'h', Together::More => 'm' })).collect::<Vec<_>>();
+        assert_eq!(of(2), [(0..2, 'o'), (2..4, 'h'), (4..5, 'm'), (5..6, 'o')]);
+        assert_eq!(of(1), [(0..1, 'o'), (1..2, 'o'), (2..3, 'h'), (3..4, 'm'), (4..5, 'm'), (5..6, 'o')]);
+        let over: Vec<Event> = (0..2).map(|_| game(1, true)).collect();
+        assert_eq!(slots(&over.iter().collect::<Vec<_>>(), 2).len(), 1);
+    }
 }

@@ -21,6 +21,7 @@ pub mod events;
 pub mod find;
 pub mod identity;
 pub mod lineup;
+pub mod more;
 pub mod names;
 pub mod schedule;
 pub mod season;

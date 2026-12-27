@@ -267,10 +267,12 @@ impl Provider {
     }
 
     /// Whether every playlist's film and show lists are here, or were tried for and wouldn't come.
-    pub fn vod_lists_in(&self) -> bool {
+    /// `within`: and no older than that.
+    pub fn vod_lists_in(&self, within: Option<Duration>) -> bool {
+        let since = within.map_or(0, |d| now_ms() - d.as_millis() as i64);
         let state = self.state.lock().unwrap().clone();
         let tried = |id: &str| state.get(id).is_some_and(|s| s.last_error.is_some());
-        self.vod_sources().iter().all(|s| ["get_vod_streams", "get_series"].iter().all(|a| self.cached_file(s, a).is_some() || tried(&format!("{s}/{a}"))))
+        self.vod_sources().iter().all(|s| ["get_vod_streams", "get_series"].iter().all(|a| (self.cached_file(s, a).is_some() && (since == 0 || state.get(&format!("{s}/{a}")).is_some_and(|l| l.fetched_at >= since))) || tried(&format!("{s}/{a}"))))
     }
 
     /// Each playlist's key and name, for showing its lists.
@@ -330,7 +332,11 @@ impl Provider {
             started.elapsed(),
             span,
         ) {
-            std::thread::sleep(Duration::from_secs(2));
+            // Lists that aren't here at all are what the person is waiting for.
+            if self.link.in_app() && !self.vod_lists_in(None) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(500));
         }
     }
 
@@ -427,7 +433,7 @@ impl Provider {
                     .map(|p| p.key.as_str())
                     .eq(keys.iter().map(String::as_str))
             {
-                std::thread::sleep(Duration::from_secs(2));
+                std::thread::sleep(Duration::from_millis(500));
             }
         }
     }

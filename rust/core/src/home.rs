@@ -178,8 +178,19 @@ pub fn from_keeper(core: &Core, path: &str, within: Duration) -> Option<Got> {
     let work = match asked(path)? {
         Asked::Details(_) => Work::Read,
         Asked::Slots(..) => Work::Slots,
+        Asked::Page(_) => return None,
     };
     core.lan.ask(&keeper(core, work)?, path, within)
+}
+
+/// Home or the library as another device of the account has it, for one that was just signed in: any that has it will do,
+/// so the ones that offer most are asked first.
+pub fn page_of_another(core: &Core, page: &str, within: Duration) -> Option<Got> {
+    let path = format!("/api/first?page={page}");
+    asked(&path)?;
+    let mut all = core.lan.offers();
+    all.sort_by(|(a, x), (b, y)| (y.slots, a).cmp(&(x.slots, b)));
+    all.into_iter().take(3).find_map(|(id, _)| core.lan.ask(&id, &path, within))
 }
 
 /// The only things a linked device may ask for.
@@ -187,6 +198,8 @@ pub fn from_keeper(core: &Core, path: &str, within: Duration) -> Option<Got> {
 enum Asked {
     Details(String),
     Slots(String, i64),
+    /// Home or the library.
+    Page(String),
 }
 
 fn asked(path: &str) -> Option<Asked> {
@@ -196,6 +209,9 @@ fn asked(path: &str) -> Option<Asked> {
         let key = crate::decode(value);
         // A playlist's own files only: never what is in this device's folders, or a torrent.
         return ["movie|", "ep|", "past|"].iter().any(|k| key.starts_with(k)).then_some(Asked::Details(key));
+    }
+    if path == "/api/first" && name == "page" {
+        return ["home/movies", "home/shows", "library"].contains(&value).then(|| Asked::Page(value.into()));
     }
     let source = path.strip_prefix("/xtream/")?.strip_suffix("/get_live_streams")?;
     let hash = !source.is_empty() && source.len() <= 64 && source.bytes().all(|b| b.is_ascii_hexdigit());
@@ -214,6 +230,8 @@ fn answer(core: &Core, path: &str) -> Option<Got> {
             let (rows, now) = core.provider.slots_since(&source, since)?;
             Got { body: plain_rows(&rows)?.into_bytes(), delta: true, now: Some(now) }
         }
+        // Whoever is asked: it's at hand, and no work.
+        Asked::Page(page) => Got { body: core.api.page_here(core, &page)?.to_string().into_bytes(), ..Got::default() },
         _ => return None,
     };
     let text = std::str::from_utf8(&got.body).ok()?;
@@ -269,8 +287,10 @@ mod tests {
     #[test]
     fn a_linked_device_can_ask_for_nothing_else() {
         assert_eq!(asked("/api/probe?k=movie%7Cp%7C21"), Some(Asked::Details("movie|p|21".into())));
+        assert_eq!(asked("/api/first?page=home/shows"), Some(Asked::Page("home/shows".into())));
         assert_eq!(asked("/xtream/0aF9/get_live_streams?since=5"), Some(Asked::Slots("0aF9".into(), 5)));
         for path in [
+            "/api/first?page=playlists", "/api/first?page=settings/keys", "/api/first?page=library/../logins", "/api/first?k=library", "/api/library?page=library",
             "/api/probe", "/api/probe?k=own:1", "/api/probe?k=tor%3Aabc", "/api/probe?k=movie|p|1&play=1", "/api/probe/?k=movie|p|1", "//api/probe?k=movie|p|1",
             "/api/probe?key=movie|p|1", "/api/playlists?k=movie|p|1", "/api/logins?k=1", "/api/direct?k=movie|p|1", "/api/../api/probe?k=movie|p|1",
             "/xtream/0a/get_live_streams", "/xtream/0a/get_live_streams?since=0", "/xtream/0a/get_live_streams?since=-1", "/xtream/0a/get_live_streams?since=x",
