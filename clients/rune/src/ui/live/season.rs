@@ -183,7 +183,14 @@ fn rounds_view(s: &State, p: Page, info: &SportInfo, x: &Season) -> El {
 /// A round's card: its photograph across it, where there is one.
 fn photo_card(s: &State, r: &Round, b: El) -> El {
     let b = b.clip_rounded(12.0);
-    if r.photo.is_some() { photo_behind(s, b, r.photo.as_deref()) } else { b.fill(c(if r.over { 0x141414 } else { 0x1C1C1C })) }
+    if r.photo.is_some() { return photo_behind(s, b, r.photo.as_deref()); }
+    let ground = if r.over { 0x141414 } else { 0x1C1C1C };
+    let b = b.fill(c(ground));
+    // Whoever won it, or won it last, at its right; the words come over what's left of them.
+    let Some(who) = r.portrait.as_deref() else { return b };
+    let at = || el().pin(None, Some(0.0), Some(0.0), Some(0.0)).w(150.0);
+    let b = b.child(art(s, Some(who), "w500", at()).inert()).child(at().linear_gradient(0.0, [(0.0, c(ground)), (1.0, c(ground).alpha(0.0))]).inert()).child(el().pin(Some(0.0), None, Some(0.0), Some(0.0)).h(70.0).gradient(black(0.0), black(0.6)).inert());
+    match &r.credit { Some(t) => b.help(t.clone()), None => b }
 }
 
 /// The rest of a card, at its foot: who fights or the circuit's shape, its name, and who won or where it is.
@@ -194,9 +201,9 @@ fn card_foot(s: &State, r: &Round, size: f32, art_h: f32, won: Option<String>) -
             let family = |n: &str| n.split_once(' ').map_or(n, |n| n.1).to_string();
             let rest: Vec<String> = r.podium.iter().skip(1).map(|n| family(n)).collect();
             let first = if rest.is_empty() { t } else { family(&t) };
-            Some(row().gap(5.0).items_center().child(icon(&icons::CUP, 13.0).color(c(GOLD))).child(label(first, 12.5, 600.0, c(INK)).truncate()).children((!rest.is_empty()).then(|| label(rest.join(", "), 12.0, 400.0, white(0.72)).truncate().shrink())))
+            Some(row().gap(5.0).items_center().child(icon(&icons::CUP, 13.0).color(c(GOLD))).child(if rest.is_empty() { label(first, 12.5, 600.0, c(INK)).truncate().shrink() } else { label(first, 12.5, 600.0, c(INK)) }).children((!rest.is_empty()).then(|| label(rest.join(", "), 12.0, 400.0, white(0.72)).truncate().shrink())))
         }
-        None => r.note.clone().or_else(|| r.venue.clone()).map(|t| row().child(label(t, 12.0, 400.0, white(0.72)).truncate().shrink())),
+        None => r.note.clone().or_else(|| r.last_winner.as_ref().filter(|_| !hidden(s)).map(|n| format!("Last won by {}", n.split_once(' ').map_or(n.as_str(), |n| n.1)))).or_else(|| r.venue.clone()).map(|t| row().child(label(t, 12.0, 400.0, white(0.72)).truncate().shrink())),
     };
     let words = col().grow(1.0).shrink().gap(3.0).child(label(r.title.clone(), size, 700.0, c(INK)).truncate()).children(sub);
     // The picture is over the names, which need the width.
@@ -232,7 +239,7 @@ fn championship(s: &State, p: Page, x: &Season, name: &str) -> El {
     let on = s.live.season_table.min(x.tables.len() - 1);
     let run = x.runs.get(on).filter(|r| r.rounds.len() > 1 && !r.lines.is_empty());
     let beside = p.width >= 1000.0 && (run.is_some() || !x.facts.is_empty());
-    let table_w = if beside { (p.width * 0.38).floor().min(560.0) } else { p.width };
+    let table_w = if beside { (p.width * 0.46).floor().min(600.0) } else { p.width };
     let w = if beside { p.width - table_w - 36.0 } else { p.width };
     let mut told = col().w(w).gap(16.0);
     // A phone has no room for the lines, and has the table first.
@@ -312,7 +319,7 @@ fn points(s: &State, x: &Season, on: usize, w: f32) -> El {
     remote_row(s, "season-tables".into(), (0..x.tables.len()).map(|n| format!("season-table-{n}")).collect(), None, None);
     let whole = s.live.more.contains(WHOLE);
     let most = if whole { usize::MAX } else { TOP };
-    let col_w = |name: &str| if name.len() > 4 { 62.0 } else { 46.0 };
+    let col_w = |name: &str| if name.len() > 5 { 64.0 } else { 46.0 };
     let faces = t.about.iter().take(TOP).any(|a| a.photo.is_some());
     let hue = |name: &str| x.runs.get(on).and_then(|r| r.lines.iter().zip(HUES).find(|l| l.0.name == name)).map(|l| l.1);
     let lined = x.runs.get(on).is_some_and(|r| r.rounds.len() > 1 && !r.lines.is_empty());
@@ -323,7 +330,7 @@ fn points(s: &State, x: &Season, on: usize, w: f32) -> El {
         let words = col().grow(1.0).shrink().gap(1.0).child(label(who.name.clone(), 14.0, 600.0, c(INK)).truncate()).children(about.and_then(|a| a.note.clone()).map(|t| label(t, 12.0, 400.0, c(DIM)).truncate()));
         row().w(w).h(42.0).gap(10.0).items_center().child(el().pin(Some(0.0), Some(0.0), Some(0.0), None).h(1.0).fill(white(0.1)))
             .child(label((n + 1).to_string(), 13.0, 400.0, c(DIM)).w(20.0)).children(lined.then(|| hue(&who.name).map_or_else(|| el().size(8.0, 8.0), |h| dot(h, 8.0))))
-            .children(faces.then(|| match about.and_then(|a| a.photo.as_deref()) { Some(f) => face(s, f, 36.0), None => el().size(49.0, 36.0) })).child(words)
+            .children(faces.then(|| match about.and_then(|a| a.photo.as_deref()) { Some(f) => face(s, f, 32.0), None => el().size(44.0, 32.0) })).child(words)
             .child(row().children(values.iter().zip(&t.columns).map(|(v, k)| row().w(col_w(k)).justify_end().child(label(v.clone(), 14.0, if k == "PTS" { 700.0 } else { 500.0 }, if k == "PTS" { c(INK) } else { white(0.8) })))))
     });
     let mut b = col().w(w).child(head).children(rows);
@@ -344,16 +351,17 @@ fn boards(s: &State, p: Page, all: &[Board]) -> El {
     let grid = |least: f32, most: f32| { let n = ((p.width + 10.0) / least).floor().clamp(1.0, most) as usize; (n, ((p.width - 10.0 * (n - 1) as f32) / n as f32).floor()) };
     let mut out = col().w(p.width).gap(24.0);
     for b in awards {
-        let (across, w) = grid(300.0, 4.0);
+        let (across, w) = grid(265.0, 4.0);
         out = out.child(col().gap(10.0).child(label(b.name.clone(), 17.0, 700.0, c(INK))).children(b.rows.chunks(across).map(|line| row().gap(10.0).children(line.iter().map(|h| {
             row().w(w).h(76.0).pl(10.0).pr(14.0).gap(12.0).radius(12.0).clip_rounded(12.0).items_center().fill(c(0x1C1C1C)).child(picture(h, 58.0))
                 .child(col().grow(1.0).shrink().gap(2.0).child(label(h.what.clone().unwrap_or_default(), 12.5, 400.0, c(DIM)).truncate()).child(label(h.name.clone(), 15.0, 700.0, c(INK)).truncate()).children(h.note.clone().map(|t| label(t, 12.5, 400.0, c(DIM)).truncate())))
         })))));
     }
     if !leaders.is_empty() {
-        let (across, w) = grid(230.0, 6.0);
-        // No line with one alone on it.
-        let (across, w) = if across > leaders.len() { (leaders.len(), ((p.width - 10.0 * (leaders.len() - 1) as f32) / leaders.len() as f32).floor().min(420.0)) } else { (across, w) };
+        // As many on one line as the next, where they come out so.
+        let most = grid(230.0, 6.0).0.min(leaders.len());
+        let across = (most.div_ceil(2)..=most).rev().find(|n| leaders.len() % n == 0).unwrap_or(most);
+        let w = ((p.width - 10.0 * (across - 1) as f32) / across as f32).floor().min(420.0);
         out = out.child(col().gap(10.0).child(label("Leaders", 17.0, 700.0, c(INK))).children(leaders.chunks(across).map(|line| row().gap(10.0).items_stretch().children(line.iter().map(|b| {
             let first = b.rows.first().map(|h| row().w_full().gap(10.0).items_center().child(picture(h, 54.0)).child(col().grow(1.0).shrink().gap(1.0).child(label(h.value.clone().unwrap_or_default(), 22.0, 700.0, c(INK))).child(label(h.name.clone(), 13.5, 600.0, c(INK)).truncate()).children(h.note.clone().map(|t| label(t, 12.0, 400.0, c(DIM)).truncate()))));
             col().w(w).px(14.0).py(12.0).gap(9.0).radius(12.0).fill(c(0x1C1C1C)).child(label(b.name.clone(), 13.0, 600.0, c(DIM)).truncate()).children(first)
@@ -464,7 +472,7 @@ fn tables(s: &State, p: Page, all: &[Table]) -> El {
     let spare = ["FOR", "AGST", "L10", "AWAY", "HOME", "STRK"];
     let kept = |t: &Table| {
         let mut left: Vec<usize> = (0..t.columns.len()).collect();
-        for k in spare { if w - 62.0 - left.len() as f32 * col_w < 150.0 { left.retain(|n| t.columns[*n] != k); } }
+        for k in spare { if w - 62.0 - left.len() as f32 * col_w < 170.0 { left.retain(|n| t.columns[*n] != k); } }
         left
     };
     col().w(p.width).gap(24.0).children(all.chunks(across).enumerate().map(|(l, pair)| {

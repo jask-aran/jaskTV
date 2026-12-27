@@ -368,8 +368,10 @@ fn slots(day: &[Ev], across: usize) -> Vec<Slot> {
 /// How tall a line's games are with their time over them, and without.
 const TIMED: f32 = 54.0;
 const UNTIMED: f32 = 38.0;
+/// Between a day's lines.
+const BETWEEN: f32 = 5.0;
 
-/// A sport's games as lines across the week, so that the open one's panel fits between two of them.
+/// A sport's games by day, with the open one's panel across the week under it.
 fn game_lines(s: &State, p: Page, games: &[Vec<Ev>], day_w: f32, sport: &str) -> Vec<El> {
     // The rest of a day with many show in place when asked for.
     let more = format!("week-{sport}");
@@ -381,32 +383,47 @@ fn game_lines(s: &State, p: Page, games: &[Vec<Ev>], day_w: f32, sport: &str) ->
     let shade = |n: usize| white(if n == 0 && now { TODAY_SHADE } else { 0.0 });
     let slots: Vec<Vec<Slot>> = games.iter().map(|d| slots(&d[..d.len().min(most)], across)).collect();
     let lines = slots.iter().map(Vec::len).max().unwrap_or(0);
-    let mut out = Vec::new();
-    for l in 0..lines {
-        let here = |n: usize| slots[n].get(l).map_or(0..0, |x| x.at.clone());
-        let tall = if slots.iter().filter_map(|x| x.get(l)).all(|x| x.kind == Together::More) { UNTIMED } else { TIMED };
-        let open = games.iter().enumerate().flat_map(|(n, d)| &d[here(n)]).copied().find(|e| s.live.is_open(p, e));
-        let cells: Vec<(Ev, f32, i64)> = games.iter().enumerate().flat_map(|(n, d)| d[here(n)].iter().enumerate().map(move |(i, e)| (*e, n as f32 * day_w + 4.0 + i as f32 * (cell_w + 5.0) + cell_w / 2.0, n as i64))).collect();
-        let first = cells.iter().find(|x| !x.0.done).map(|x| format!("cell-{}", x.0.id));
-        let lead = p.width - 7.0 * day_w;
-        remote_days(s, format!("line-{sport}-{l}"), (lead, day_w), cells.into_iter().map(|(e, x, n)| (format!("cell-{}", e.id), lead + x, (n, n))).collect(), first);
-        let (above, below) = (if l == 0 { 8.0 } else { 2.5 }, if l + 1 == lines { 8.0 } else { 2.5 });
-        out.push(row().key(format!("line-{sport}-{l}")).w_full().items_stretch().children(games.iter().enumerate().map(|(n, d)| {
-            // The open game's cell reaches down to its panel.
-            el().w(day_w).px(4.0).pt(above).pb(if open.is_some() { 0.0 } else { below }).fill(shade(n)).children(slots[n].get(l).map(|x| {
-                let head = (x.kind == Together::Head).then(|| together(&d[x.at.clone()][0], &d[x.at.start..], x.at.len() as f32 * (cell_w + 5.0) - 5.0));
-                let h = match x.kind { Together::Own => TIMED, Together::Head => TIMED - 16.0, Together::More => UNTIMED };
+    // Each day runs down at its own pace, so that games at one time stay together. Where one of its games is open they
+    // all stop, for its panel, and go on under it.
+    let high = |x: &Slot| if x.kind == Together::More { UNTIMED } else { TIMED };
+    let foot = |n: usize, k: usize| slots[n][..=k].iter().map(high).sum::<f32>() + BETWEEN * k as f32;
+    let open = games.iter().enumerate().find_map(|(n, d)| slots[n].iter().enumerate().find_map(|(k, x)| d[x.at.clone()].iter().position(|e| s.live.is_open(p, e)).map(|i| (n, k, i, d[x.at.start + i]))));
+    let cut = open.map(|(n, k, ..)| foot(n, k));
+    let stop: Vec<usize> = (0..games.len()).map(|n| match (open, cut) {
+        (Some((day, k, ..)), Some(_)) if day == n => k + 1,
+        // One that's as good as level with the open one stays beside it.
+        (_, Some(cut)) => (0..slots[n].len()).take_while(|k| foot(n, *k) <= cut + UNTIMED / 2.0).count(),
+        _ => slots[n].len(),
+    }).collect();
+    let end = (0..games.len()).filter(|n| stop[*n] > 0).map(|n| foot(n, stop[n] - 1)).fold(0.0, f32::max);
+    let part = |key: &str, from: &dyn Fn(usize) -> std::ops::Range<usize>, (above, below): (f32, f32)| {
+        // A remote goes across the days by how far down each its games are.
+        for l in 0..(0..games.len()).map(|n| from(n).len()).max().unwrap_or(0) {
+            let here = |n: usize| from(n).nth(l).map_or(0..0, |k| slots[n][k].at.clone());
+            let cells: Vec<(Ev, f32, i64)> = games.iter().enumerate().flat_map(|(n, d)| d[here(n)].iter().enumerate().map(move |(i, e)| (*e, n as f32 * day_w + 4.0 + i as f32 * (cell_w + 5.0) + cell_w / 2.0, n as i64))).collect();
+            let first = cells.iter().find(|x| !x.0.done).map(|x| format!("cell-{}", x.0.id));
+            let lead = p.width - 7.0 * day_w;
+            remote_days(s, format!("line-{sport}-{key}-{l}"), (lead, day_w), cells.into_iter().map(|(e, x, n)| (format!("cell-{}", e.id), lead + x, (n, n))).collect(), first);
+        }
+        row().key(format!("line-{sport}-{key}")).w_full().items_stretch().children(games.iter().enumerate().map(|(n, d)| {
+            col().w(day_w).px(4.0).pt(above).pb(below).gap(BETWEEN).fill(shade(n)).children(from(n).map(|k| {
+                let x = &slots[n][k];
+                let own = x.kind == Together::Own;
+                let head = (x.kind == Together::Head).then(|| together(d[x.at.start], &d[x.at.start..], x.at.len() as f32 * (cell_w + 5.0) - 5.0));
+                let h = if x.kind == Together::Head { TIMED - 16.0 } else { high(x) };
                 col().children(head).child(row().items_start().gap(5.0).children(d[x.at.clone()].iter().map(|e| {
-                    let on = open.is_some_and(|o| o.id == e.id);
-                    let down = tall - h - if x.kind == Together::Head { 16.0 } else { 0.0 } + below;
-                    game_cell(s, e, cell_w, on, x.kind == Together::Own).h(if on { h + down } else { h })
+                    let on = open.is_some_and(|o| o.3.id == e.id);
+                    // The open game's cell reaches down to its panel.
+                    game_cell(s, e, cell_w, on, own).h(if on { h + end - foot(n, k) } else { h })
                 })))
             }))
-        })));
-        if let Some(e) = open {
-            let at = |n: usize, i: usize| games[n].get(here(n)).and_then(|x| x.get(i)).is_some_and(|x| x.id == e.id);
-            out.push(week_panel(s, e, day_w * 7.0 - 8.0, (at(0, 0), across == 1 && at(6, 0) || at(6, 1))));
-        }
+        }))
+    };
+    let mut out = Vec::new();
+    if lines > 0 { out.push(part("top", &|n| 0..stop[n], (8.0, if open.is_some() { 0.0 } else { 8.0 }))); }
+    if let Some((n, _, i, e)) = open {
+        out.push(week_panel(s, e, day_w * 7.0 - 8.0, (n == 0 && i == 0, n == 6 && i + 1 == across)));
+        if (0..games.len()).any(|n| stop[n] < slots[n].len()) { out.push(part("rest", &|n| stop[n]..slots[n].len(), (0.0, 8.0))); }
     }
     if games.iter().any(|d| d.len() > most) {
         remote_line(s, format!("line-{sport}-more"), games.iter().enumerate().filter(|(_, d)| d.len() > most).map(|(n, _)| (format!("cell-more-{sport}-{}", today + n as i64), p.width - 7.0 * day_w + (n as f32 + 0.5) * day_w)).collect(), None);
@@ -876,8 +893,8 @@ fn game_cell(s: &State, e: Ev, w: f32, open: bool, timed: bool) -> El {
     // "128–121" in a narrow one.
     let small = if words.chars().count() > 6 && w < 70.0 { 11.0 } else { 12.0 };
     let mut cell = col().key(format!("cell-{}", e.id)).w(w).radius(9.0).gap(4.0).justify_center().cursor(Cursor::Pointer).help(e.title.clone())
-        .children((!timed && have).then(|| el().absolute(w - 11.0, 5.0).child(dot(GREEN, 6.0))))
         .child(badges)
+        .children((!timed && have).then(|| el().absolute(w - 13.0, 1.0).size(11.0, 11.0).radius(5.5).center().fill(c(if open { OPEN_FILL } else { 0x202020 })).child(dot(GREEN, 6.0))))
         .children(timed.then(|| row().h(15.0).gap(5.0).justify_center().items_center().children((have && !e.live).then(|| dot(GREEN, 6.0))).children((again && w >= 70.0).then(|| icon(&icons::PLAY, 10.0).color(c(GREEN)))).child(label(words, small, if have || back || e.live { 600.0 } else { 500.0 }, ink).truncate().max_w(w - 10.0))));
     cell = if open { cell.corners([9.0, 9.0, 0.0, 0.0]).fill(c(OPEN_FILL)).hover_fill(c(0x303030)).press_fill(c(0x3A3A3A)) } else if e.live { cell.fill(c(RED_FILL)).hover_fill(c(0x381B1D)).press_fill(c(0x452124)).border(2.0, c(RED)) } else if have || again { cell.fill(c(0x202020)).hover_fill(c(0x2C2C2C)).press_fill(c(0x363636)) } else { cell.hover_fill(white(0.08)).press_fill(white(0.15)) };
     cell.stop().on_press(move |s: &mut State, tx: &mut Tx| {

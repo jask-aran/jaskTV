@@ -78,6 +78,9 @@ struct Work {
 struct Photo {
     url: Option<String>,
     at: i64,
+    /// Who took it and on what terms, where that must be said.
+    #[serde(default)]
+    credit: Option<String>,
 }
 
 struct ReadFeed {
@@ -434,7 +437,7 @@ impl WhatsOn {
                 Err(e) => Err(e),
             };
             match url {
-                Ok(url) => found.push((venue.clone(), Photo { url, at: now })),
+                Ok(url) => found.push((venue.clone(), Photo { url, at: now, credit: None })),
                 Err(e) => {
                     eprintln!("live: a venue's picture: {e}");
                     refused = true;
@@ -552,6 +555,45 @@ impl WhatsOn {
         looking
     }
 
+    /// Gives rounds whose place has no photograph their winner's. Whether some are still being looked for.
+    fn portraits(&self, rounds: &mut [season::Round]) -> bool {
+        const PEOPLE: &str = "people-photos";
+        let file = self.dir.with_file_name("people-photos.json");
+        let known: HashMap<String, Photo> = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let now = now_ms();
+        let mut due = std::collections::BTreeSet::new();
+        for r in rounds.iter_mut().filter(|r| r.photo.is_none()) {
+            let Some(name) = &r.by else { continue };
+            match known.get(name) {
+                Some(p) if p.url.is_some() => (r.portrait, r.credit) = (p.url.as_deref().map(crate::images::web), p.credit.clone()),
+                Some(p) if now - p.at < 30 * DAY => {}
+                _ => { due.insert(name.clone()); }
+            }
+        }
+        let resting = resting(&self.refused.lock().unwrap(), PEOPLE);
+        if due.is_empty() || resting || !self.going.lock().unwrap().insert(PEOPLE.into()) {
+            return self.going.lock().unwrap().contains(PEOPLE);
+        }
+        let (going, refused) = (self.going.clone(), self.refused.clone());
+        std::thread::spawn(move || {
+            match people_photos(&due.into_iter().take(50).collect::<Vec<_>>()) {
+                Ok(found) => {
+                    let mut known = known;
+                    known.extend(found);
+                    if let Ok(text) = serde_json::to_vec(&known) {
+                        save(&file, &text);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("live: drivers' pictures: {e}");
+                    refused.lock().unwrap().insert(PEOPLE.into(), Instant::now());
+                }
+            }
+            going.lock().unwrap().remove(PEOPLE);
+        });
+        true
+    }
+
     /// Downloads the rest of what a season is told with (more.rs), behind the answer: each turn may ask for more. Whether
     /// any of it is on its way.
     fn deepen(&self, sport: &'static jasktv_engine::live::events::Sport, year: i64, found: &season::Season) -> bool {
@@ -614,6 +656,7 @@ impl WhatsOn {
         let mut found = season::season(sport, year, &copy, now);
         missing |= self.deepen(sport, year, &found);
         missing |= self.dress(&mut found.rounds);
+        missing |= self.portraits(&mut found.rounds);
         let photos = found.boards.iter_mut().flat_map(|b| &mut b.rows).map(|h| &mut h.photo).chain(found.tables.iter_mut().flat_map(|t| &mut t.about).map(|a| &mut a.photo));
         photos.for_each(|p| *p = p.take().map(|u| crate::images::web(&u)));
         let mut v = json!(found);
@@ -742,23 +785,64 @@ fn first_there(tries: &[String]) -> Result<Option<String>, String> {
     Ok(None)
 }
 
-/// A venue's picture from its article on Wikipedia.
-fn wiki_photo_of(venue: &str) -> Result<Option<String>, String> {
+/// What Wikipedia answers to one question.
+fn wikipedia(ask: &[(&str, &str)]) -> Result<Value, String> {
     let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(12)).user_agent("jasktv-core").build();
-    let reply = agent
-        .get("https://en.wikipedia.org/w/api.php")
-        .query_pairs([
-            ("action", "query"), ("format", "json"), ("generator", "search"), ("gsrlimit", "3"), ("gsrsearch", venue),
-            ("prop", "pageimages|description"), ("piprop", "thumbnail"), ("pithumbsize", "960"),
-        ])
-        .call()
-        .map_err(|e| match e { ureq::Error::Status(code, _) => format!("Wikipedia answered {code}"), e => e.kind().to_string() })?;
+    let all = [("action", "query"), ("format", "json")].into_iter().chain(ask.iter().copied());
+    let reply = agent.get("https://en.wikipedia.org/w/api.php").query_pairs(all).call();
+    let reply = reply.map_err(|e| match e { ureq::Error::Status(code, _) => format!("Wikipedia answered {code}"), e => e.kind().to_string() })?;
     let text = reply.into_string().map_err(|e| e.to_string())?;
     let v: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
     // Asked too often, it says so in an ordinary answer.
     if let Some(code) = v["error"]["code"].as_str() {
         return Err(format!("Wikipedia: {code}"));
     }
+    Ok(v)
+}
+
+/// Drivers' and riders' pictures from their articles, all in one question, and who took each in another. One without is
+/// there too, with none.
+fn people_photos(names: &[String]) -> Result<Vec<(String, Photo)>, String> {
+    let v = wikipedia(&[("redirects", "1"), ("prop", "pageimages|description"), ("piprop", "thumbnail|name"), ("pithumbsize", "500"), ("pilimit", "50"), ("titles", &names.join("|"))])?;
+    let found = people(&v, names);
+    let files: Vec<String> = found.iter().filter_map(|f| Some(format!("File:{}", f.2.as_ref()?))).collect();
+    let credits = if files.is_empty() { Value::Null } else {
+        wikipedia(&[("prop", "imageinfo"), ("iiprop", "extmetadata"), ("iiextmetadatafilter", "Artist|LicenseShortName"), ("titles", &files.join("|"))])?
+    };
+    Ok(found.into_iter().map(|(name, url, file)| (name, Photo { credit: file.and_then(|f| credit(&credits, &f)), url, at: now_ms() })).collect())
+}
+
+/// Each name's photograph and its file, from an answer about them all.
+fn people(v: &Value, names: &[String]) -> Vec<(String, Option<String>, Option<String>)> {
+    let q = &v["query"];
+    let moved = |list: &str, name: &str| q[list].as_array().into_iter().flatten().find(|r| r["from"] == name).and_then(|r| r["to"].as_str()).unwrap_or(name).to_string();
+    let of = |name: &String| {
+        let title = moved("redirects", &moved("normalized", name));
+        let page = q["pages"].as_object()?.values().find(|p| p["title"] == title.as_str())?;
+        // Someone else of the name isn't a racer.
+        let about = page["description"].as_str().unwrap_or("").to_lowercase();
+        let url = page["thumbnail"]["source"].as_str()?;
+        let photo = [".jpg", ".jpeg"].iter().any(|e| url.to_lowercase().split('?').next().unwrap_or("").ends_with(e));
+        (photo && ["racing", "racer", "driver", "rider"].iter().any(|w| about.contains(w))).then(|| (url.to_string(), page["pageimage"].as_str().map(str::to_string)))
+    };
+    names.iter().map(|n| { let found = of(n); (n.clone(), found.as_ref().map(|f| f.0.clone()), found.and_then(|f| f.1)) }).collect()
+}
+
+/// "Photo: A Name, CC BY-SA 4.0".
+fn credit(v: &Value, file: &str) -> Option<String> {
+    let title = format!("File:{}", file.replace('_', " "));
+    let about = &v["query"]["pages"].as_object()?.values().find(|p| p["title"] == title.as_str())?["imageinfo"][0]["extmetadata"];
+    // Its author is a link.
+    let mut inside = false;
+    let who: String = about["Artist"]["value"].as_str()?.chars().filter(|c| match c { '<' => { inside = true; false } '>' => { inside = false; false } _ => !inside }).collect();
+    let who = who.replace("&amp;", "&").split_whitespace().collect::<Vec<_>>().join(" ");
+    let terms = about["LicenseShortName"]["value"].as_str().unwrap_or("Wikimedia Commons");
+    (!who.is_empty()).then(|| format!("Photo: {who}, {terms}"))
+}
+
+/// A venue's picture from its article on Wikipedia.
+fn wiki_photo_of(venue: &str) -> Result<Option<String>, String> {
+    let v = wikipedia(&[("generator", "search"), ("gsrlimit", "3"), ("gsrsearch", venue), ("prop", "pageimages|description"), ("piprop", "thumbnail"), ("pithumbsize", "960")])?;
     Ok(wiki_photo(&v))
 }
 
@@ -811,7 +895,7 @@ fn find_race_photos(file: &std::path::Path, due: &[Vec<String>]) {
             scope.spawn(|| {
                 while let Some(tries) = due.get(next.fetch_add(1, Ordering::Relaxed)) {
                     match first_there(tries) {
-                        Ok(url) => found.lock().unwrap().push((tries[tries.len() - 1].clone(), Photo { url, at: now_ms() })),
+                        Ok(url) => found.lock().unwrap().push((tries[tries.len() - 1].clone(), Photo { url, at: now_ms(), credit: None })),
                         Err(e) => eprintln!("live: a race's picture: {e}"),
                     }
                 }
@@ -900,6 +984,18 @@ fn still_wanted(mut v: Value, sports: &[String]) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A winner's picture is theirs, whatever the article is now called, and says who took it.
+    #[test]
+    fn a_winners_picture_is_theirs() {
+        let v = json!({"query": {"redirects": [{"from": "Kimi A", "to": "Andrea Kimi A"}], "pages": {
+            "1": {"title": "Andrea Kimi A", "description": "Italian racing driver", "pageimage": "Kimi_A.jpg", "thumbnail": {"source": "https://x/Kimi_A.jpg"}},
+            "2": {"title": "Scott M", "description": "Botanist", "pageimage": "S.jpg", "thumbnail": {"source": "https://x/S.jpg"}}}}});
+        let found = people(&v, &["Kimi A".into(), "Scott M".into(), "Nobody".into()]);
+        assert_eq!(found.iter().map(|f| f.1.as_deref()).collect::<Vec<_>>(), [Some("https://x/Kimi_A.jpg"), None, None]);
+        let v = json!({"query": {"pages": {"9": {"title": "File:Kimi A.jpg", "imageinfo": [{"extmetadata": {"Artist": {"value": "<a href=\"x\">A &amp; B</a>"}, "LicenseShortName": {"value": "CC BY 2.0"}}}]}}}});
+        assert_eq!(credit(&v, "Kimi_A.jpg").as_deref(), Some("Photo: A & B, CC BY 2.0"));
+    }
 
     #[test]
     fn the_player_is_offered_the_viewers_own_games_first() {

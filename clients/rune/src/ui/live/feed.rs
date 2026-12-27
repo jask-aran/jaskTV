@@ -360,7 +360,7 @@ struct SeriesFeed { round: String, sides: Vec<Team>, won: Option<usize>, end: i6
 #[derive(Clone, Default, Deserialize)]
 #[serde(default)]
 pub(crate) struct Round {
-    pub title: String, pub note: Option<String>, pub start: i64, pub end: i64, pub over: bool, pub winner: Option<String>, pub podium: Vec<String>, pub venue: Option<String>, pub photo: Option<String>, pub faces: Vec<String>,
+    pub title: String, pub note: Option<String>, pub start: i64, pub end: i64, pub over: bool, pub winner: Option<String>, pub podium: Vec<String>, pub last_winner: Option<String>, pub portrait: Option<String>, pub credit: Option<String>, pub venue: Option<String>, pub photo: Option<String>, pub faces: Vec<String>,
     /// Its circuit, as a path to draw or a picture of it.
     pub outline: Option<String>, pub map: Option<String>,
     /// The outline ready to draw, large and, with a thicker line, small.
@@ -379,7 +379,7 @@ impl Round {
         self
     }
     /// Whether there's anything to show of it but words.
-    pub fn pictured(&self) -> bool { self.photo.is_some() || self.shape.is_some() || self.map.is_some() || !self.faces.is_empty() }
+    pub fn pictured(&self) -> bool { self.photo.is_some() || self.portrait.is_some() || self.shape.is_some() || self.map.is_some() || !self.faces.is_empty() }
 }
 
 #[derive(Clone, Default, Deserialize)]

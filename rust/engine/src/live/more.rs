@@ -229,7 +229,7 @@ fn ascii(t: &str) -> String {
 }
 
 /// Whether a table's "Kimi Antonelli" is a podium's "Antonelli".
-fn same(full: &str, name: &str) -> bool {
+pub(super) fn same(full: &str, name: &str) -> bool {
     let (full, name) = (ascii(full), ascii(name));
     full == name || full.ends_with(&format!(" {name}"))
 }

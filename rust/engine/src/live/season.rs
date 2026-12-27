@@ -44,6 +44,14 @@ pub struct Round {
     pub podium: Vec<String>,
     pub pole: Option<String>,
     pub fastest: Option<String>,
+    /// Who won it the season before, for one still to come.
+    pub last_winner: Option<String>,
+    /// The whole name of its winner, or of the last one: whose picture it can have.
+    #[serde(skip)]
+    pub by: Option<String>,
+    /// That picture, where the place has none, and who took it.
+    pub portrait: Option<String>,
+    pub credit: Option<String>,
     /// What its series calls it.
     #[serde(skip)]
     pub key: String,
@@ -456,6 +464,19 @@ pub fn season(sport: &Sport, year: i64, copy: &dyn Fn(&str) -> Option<Vec<u8>>, 
         let begun = rounds.iter().any(|r| r.over);
         let mut out = Season { label: year.to_string(), rounds, tables: if begun { tables } else { Vec::new() }, champions, ..Default::default() };
         super::more::add(sport, year, &mut out, copy);
+        if sport.shape == Shape::Meeting {
+            let full = |of: &Season, name: &String| of.tables.first().and_then(|t| t.rows.iter().filter_map(|r| r.0.names.first()).find(|n| super::more::same(n, name))).unwrap_or(name).clone();
+            let names: Vec<Option<String>> = out.rounds.iter().map(|r| r.winner.as_ref().map(|w| full(&out, w))).collect();
+            out.rounds.iter_mut().zip(names).for_each(|(r, n)| r.by = n);
+            // Next year's asks this year's, and this year's the last's: no further.
+            if out.rounds.iter().any(|r| !r.over) && year >= date(now / DAY).0 {
+                let last = season(sport, year - 1, copy, now);
+                for r in out.rounds.iter_mut().filter(|r| !r.over) {
+                    r.last_winner = last.rounds.iter().find(|x| x.title == r.title).and_then(|x| x.winner.as_ref()).map(|w| full(&last, w));
+                    r.by = r.by.take().or_else(|| r.last_winner.clone());
+                }
+            }
+        }
         return out;
     }
     let parts = parts(sport, year, copy);
@@ -540,6 +561,8 @@ mod tests {
         let s = season(indy, 2026, &copy, now);
         assert_eq!(s.rounds.iter().map(|r| (r.title.as_str(), r.winner.as_deref(), r.over)).collect::<Vec<_>>(), [("Phoenix", Some("A Driver"), true), ("Indianapolis 500", Some("A Driver"), true)]);
         assert_eq!(season(indy, 2027, &copy, now).rounds[0].winner, None);
+        // One to come has who won it last, and its picture is theirs.
+        assert_eq!((season(indy, 2027, &copy, now).rounds[0].last_winner.as_deref(), s.rounds[0].by.as_deref()), (Some("A Driver"), Some("A Driver")));
     }
 
     /// Next year's races are out before their times are: Formula 1's then come from ESPN, and MotoGP's have only days.
