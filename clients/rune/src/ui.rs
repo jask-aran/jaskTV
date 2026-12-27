@@ -6420,7 +6420,13 @@ fn sources_sheet(
     let searching = list.is_some_and(|l| l.torrents == "not asked");
     let sub = [
         card.show.then(|| card.title.clone()),
-        list.filter(|l| !(all.is_empty() && l.addons == "not asked")).map(|_| format!("{} versions", all.len())),
+        list.filter(|l| !(all.is_empty() && l.addons == "not asked")).map(|_| {
+            // An add-on's copies of one version are one.
+            let mut names: Vec<String> = all.iter().map(|x| Some(version_of(x)).filter(|v| !v.is_empty()).unwrap_or_else(|| x.key.clone())).collect();
+            names.sort_unstable();
+            names.dedup();
+            plural_versions(names.len())
+        }),
     ]
     .into_iter()
     .flatten()
@@ -6498,7 +6504,7 @@ fn sources_sheet(
             // source wins outright; otherwise the title page's continuation/recommended play, or
             // the merged episode's own key — the same copies playback itself would pick, never
             // core's older `recommended` flag except as the last fallback.
-            let playing_key: Option<String> = s.play.as_ref().map(|p| p.item.media_key.clone());
+            let playing_key: Option<String> = s.play.as_ref().map(|p| p.copy.clone().unwrap_or_else(|| p.item.media_key.clone()));
             let mut default_key: Option<String> = all.iter().find(|x| x.preferred).map(|x| x.key.clone());
             if default_key.is_none() {
                 if let Some((se, ep)) = sheet.episode {
@@ -6556,7 +6562,21 @@ fn sources_sheet(
             from_names.sort_unstable(); from_names.dedup();
             let show_from = from_names.len() > 1;
             let mut last = "";
-            for src in &ordered {
+            // An add-on has many files of one version. The first stands for them, with the others a press away.
+            let mut versions: Vec<(String, Vec<&Source>)> = Vec::new();
+            for src in ordered.iter().copied() {
+                let name = version_of(src);
+                match versions.iter_mut().find(|v| !name.is_empty() && v.0 == name) { Some(v) => v.1.push(src), None => versions.push((name, vec![src])) }
+            }
+            let rows: Vec<(&Source, Option<(String, usize, bool)>)> = versions.into_iter().flat_map(|(name, copies)| {
+                let (open, more) = (s.source_copies.as_deref() == Some(name.as_str()), copies.len() - 1);
+                // One being saved, set or watched is never out of sight.
+                let kept = |src: &Source| open || src.preferred || playing_key.as_deref() == Some(src.key.as_str()) || source_download(s, &l.saving, src, card, sheet.episode).is_some();
+                let shown: Vec<&Source> = copies.into_iter().enumerate().filter(|(n, src)| *n == 0 || kept(*src)).map(|x| x.1).collect();
+                let last = shown.len() - 1;
+                shown.into_iter().enumerate().map(move |(n, src)| (src, (more > 0 && n == last).then(|| (name.clone(), more, open)))).collect::<Vec<_>>()
+            }).collect();
+            for (src, more) in &rows {
                 if src.origin != last && want == "all" {
                     last = &src.origin;
                     let group = match last {
@@ -6576,6 +6596,14 @@ fn sources_sheet(
                 let download = source_download(s, &l.saving, src, card, sheet.episode);
                 let is_default = default_key.as_deref() == Some(src.key.as_str());
                 body = body.child(source_line(s, card, src, is_default, sheet.episode, short, download.as_ref(), show_from, panel_narrow));
+                if let Some((name, n, open)) = more {
+                    let to = name.clone();
+                    let words = if *open { "Show fewer".to_string() } else if *n == 1 { "1 more copy like this".into() } else { format!("{n} more copies like this") };
+                    body = body.child(row().pl(if short || panel_narrow { 10.0 } else { 84.0 }).child(row().key(format!("copies-{name}")).h(if on_tv() { tv_metrics::SHEET_CHIP_H } else if compact() { 40.0 } else { 30.0 }).px(12.0).radius(15.0).items_center()
+                        .cursor(Cursor::Pointer).fill(white(0.06)).hover_fill(white(0.14)).focusable(true).press_on_return().tv()
+                        .on_press(move |s: &mut State| s.source_copies = if s.source_copies.as_deref() == Some(to.as_str()) { None } else { Some(to.clone()) })
+                        .child(label(words, if on_tv() { tv_metrics::CAPTION } else { 12.0 }, 600.0, c(0xDADADA)))));
+                }
             }
             if want == "all" {
                 let names = |l: &[String]| l.join(" and ");
@@ -6652,6 +6680,13 @@ fn sources_sheet(
         );
     if visible_filters.len() > 2 {
         head = head.child(chips);
+    }
+    // The one on may be the wrong film, or have bad sound: nothing but the viewer can tell.
+    if s.player_sources && s.play.as_ref().is_some_and(|p| p.from_addon()) {
+        head = head.child(row().px(if short { 16.0 } else { 20.0 }).pb(8.0).child(row().key("another-copy").h(if on_tv() { tv_metrics::SHEET_CHIP_H } else if compact() { 40.0 } else { 34.0 }).px(14.0).gap(7.0).radius(17.0).items_center()
+            .cursor(Cursor::Pointer).fill(white(0.12)).hover_fill(white(0.2)).focusable(true).press_on_return().tv().help("Something wrong with this one? Plays the next best, from here")
+            .on_press(|s: &mut State| s.another_copy("user"))
+            .child(icon(&icons::RETRY, 15.0).color(Color::WHITE)).child(label("Try another copy", if on_tv() { tv_metrics::CAPTION } else { 13.0 }, 600.0, Color::WHITE))));
     }
     if let Some(note) = &s.source_note {
         head = head.child(
@@ -7499,6 +7534,16 @@ fn season_download_parts(s: &State, open: &crate::Open, h: f32) -> (El, El, Opti
     (body, footer, note_el)
 }
 
+fn plural_versions(n: usize) -> String { format!("{n} version{}", if n == 1 { "" } else { "s" }) }
+
+/// What an add-on's copies are listed under together: the add-on, how good they are, and whether they are ready. Empty for
+/// any other source, which has one copy.
+fn version_of(src: &Source) -> String {
+    if src.origin != "addon" { return String::new(); }
+    let bad = src.did.as_deref().is_some_and(|d| d != "played");
+    format!("{}|{}|{}|{}", src.from, src.version, src.waiting, bad)
+}
+
 /// One copy: its quality wordmark in a frosted badge; what it is (the version and its markers on one
 /// line, one compact technical line on the next, and a third status line with a progress bar only
 /// while a download is queued, running or failed); then Download, Set and Play — wrapped under the
@@ -7506,7 +7551,7 @@ fn season_download_parts(s: &State, open: &crate::Open, h: f32) -> (El, El, Opti
 fn source_line(s: &State, card: &Card, src: &Source, is_default: bool, episode: Option<(i64, i64)>, short: bool, download: Option<&DownloadItem>, show_from: bool, panel_narrow: bool) -> El {
     let narrow = short || compact() || panel_narrow;
     let probe = src.probe.clone().or_else(|| s.probes.get(&src.key).cloned().flatten());
-    let playing_now = s.play.as_ref().is_some_and(|p| p.item.media_key == src.key);
+    let playing_now = s.play.as_ref().is_some_and(|p| p.copy.as_deref().unwrap_or(&p.item.media_key) == src.key);
     let expanded = s.source_expanded.as_deref() == Some(src.key.as_str());
     let emph = is_default || src.preferred || playing_now;
     let measured = probe.as_ref().and_then(|p| p.width.map(|w| match w {
@@ -7585,6 +7630,13 @@ fn source_line(s: &State, card: &Card, src: &Source, is_default: bool, episode: 
     }
     if let Some(cn) = src.container.as_deref().filter(|x| !x.is_empty()) { bits.push(cn.to_string()); }
     if src.waiting { bits.push("not ready yet".into()); }
+    match src.did.as_deref() {
+        Some("played") => bits.push("has played".into()),
+        Some("refused") => bits.push("removed by its service".into()),
+        Some("fetching") => bits.push("being fetched".into()),
+        Some("broken") => bits.push("didn’t open".into()),
+        _ => {}
+    }
     if (matches!(src.origin.as_str(), "torrent" | "addon") || show_from) && !src.from.trim().is_empty() { bits.push(src.from.clone()); }
     if let Some(n) = src.seeders { bits.push(health(n).into()); bits.push(format!("{n} seeders")); }
     if let Some(p) = src.position.as_ref().and_then(|p| if p.d > 0 && p.p as f64 / p.d as f64 > 0.95 { Some("Watched".into()) } else { time_left(p) }) { bits.push(p); }
@@ -8884,9 +8936,10 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
                         .tv()
                         .on_press(|s: &mut State| s.retry_playback())
                         .child(label("Retry playback", 14.0, 600.0, Color::WHITE)),
-                ).children(live::ways_out(s))),
+                ).children(p.from_addon().then(|| el().key("error-sources").h(40.0).px(20.0).radius(20.0).center().fill(white(0.15)).hover_fill(white(0.25)).cursor(Cursor::Pointer).tv()
+                    .on_press(|s: &mut State| s.open_player_sources()).child(label("Sources", 14.0, 600.0, Color::WHITE)))).children(live::ways_out(s))),
         );
-    } else if p.loading() || p.stalled() {
+    } else if p.loading() || p.stalled() || p.finding {
         // A ring turning, bright at one end and fading round to nothing, as the Android player's spinner.
         let turn = (s.clock as f32 * 1.4).fract() * std::f32::consts::TAU;
         let ring = if centre { centre_play_size(phone) } else { 44.0 };
@@ -8905,6 +8958,11 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
                 ),
         );
         if p.loading() { root = root.children(live::opening(s, p, ring, if tv { 0.85 } else { 1.0 })); }
+    }
+    if let Some((note, _)) = &p.note {
+        // Under the title, which the controls have at the top.
+        root = root.child(col().pin(Some(0.0), Some(0.0), Some(0.0), None).pt(if phone { 76.0 } else { 92.0 }).px(20.0).items_center().inert()
+            .child(el().key("copy-note").px(16.0).py(9.0).radius(18.0).fill(black(0.72)).child(label(note.clone(), 14.0, 600.0, Color::WHITE).wrap())));
     }
     // The Sources and Episodes popovers, over the picture — mounted last (see mount_sheets
     // calls at the early return and after the controls) so they paint above the control grid

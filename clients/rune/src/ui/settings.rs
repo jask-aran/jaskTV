@@ -359,6 +359,12 @@ fn addons(s: &State) -> Vec<El> {
     if !known.is_empty() && s.addons.as_ref().is_some_and(|a| !a.tmdb) {
         rows.push(inset(small("Add-ons need a TMDB key, below, to know which film or episode to look for.")));
     }
+    if !known.is_empty() {
+        const SIZES: [u64; 5] = [0, 5, 15, 30, 60];
+        let largest = s.addons.as_ref().map_or(0, |a| a.largest_gb);
+        rows.push(setting_choice("Largest film", Some("What Play picks by itself. Episodes: half of it"), segmented("addon-largest", &["Any", "5 GB", "15 GB", "30 GB", "60 GB"],
+            SIZES.iter().rposition(|n| *n <= largest).unwrap_or(0), |s, i, _| s.addon_action("limit", serde_json::json!({ "gb": SIZES[i] })))));
+    }
     rows.push(setting(if known.is_empty() { "No add-ons yet" } else { "Another add-on" }, Some("Its streams are offered on each film and episode"), opener("addon", s, "Add")));
     if s.settings_form == Some("addon") {
         rows.push(inset(col().w_full().gap(8.0)

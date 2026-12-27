@@ -340,6 +340,16 @@ pub struct Play {
     pub tried_sources: Vec<String>,
     /// A busy exhaustion asked poll to fetch sources for auto-fallback.
     pub fallback_requested: bool,
+    /// An add-on's film: which of its copies is on, by its own key, where core said.
+    pub copy: Option<String>,
+    /// What to say of that copy, and until when (poll clock).
+    pub note: Option<(String, f64)>,
+    /// Core is finding the next copy.
+    pub finding: bool,
+    /// Copies given up on since one played well.
+    copy_tries: u32,
+    copy_asked: bool,
+    copy_played: bool,
 }
 
 /// Whether keyboard focus sitting on `key` must keep the TV player controls mounted:
@@ -473,6 +483,9 @@ impl Play {
     }
 
     /// Only before the file's first picture.
+    /// Whether it's a Stremio add-on's, which has more copies of it.
+    pub fn from_addon(&self) -> bool { self.item.media_key.starts_with("add|") }
+
     pub fn loading(&self) -> bool {
         #[cfg(engine)]
         if let Some(v) = &self.video { return !self.opened && v.loading(); }
@@ -1250,6 +1263,8 @@ pub struct State {
     pub source_filter: u8,
     /// The source whose full file details are open in the Sources sheet, if any.
     pub source_expanded: Option<String>,
+    /// The version whose copies are all listed in the Sources sheet (`ui::version_of`).
+    pub source_copies: Option<String>,
     /// What the last Download asked for, for a moment.
     pub source_note: Option<String>,
     /// The player's Sources popover is open (same list/fetch as the title page's sheet).
@@ -6050,6 +6065,7 @@ impl State {
             self.sources_target = Some(path.clone());
             self.source_filter = 0;
             self.source_expanded = None;
+        self.source_copies = None;
             self.source_note = None;
             // Done copies live only in /api/saves (the sheet's saving list drops them), so ask for them too.
             self.load_downloads();
@@ -6162,6 +6178,7 @@ impl State {
     fn dismiss_sources(&mut self) {
         if let Some(o) = self.open.last_mut() { o.sources = None; }
         self.source_expanded = None;
+        self.source_copies = None;
         self.reset_player_popovers();
         if let Some(p) = &mut self.play { p.shown_until = self.clock + 3.0; }
     }
@@ -6181,6 +6198,7 @@ impl State {
         self.show_sources = None;
         self.sources = None;
         self.source_expanded = None;
+        self.source_copies = None;
         self.show_sources_gen += 1;
         let path = format!("/api/show-sources/{tmdb}");
         self.show_sources_target = Some(path.clone());
@@ -6442,6 +6460,7 @@ impl State {
         self.episodes_gen += 1;
         self.source_filter = 0;
         self.source_expanded = None;
+        self.source_copies = None;
         self.source_note = None;
         self.fallback_pending = false;
         self.fallback_for = None;
@@ -6532,6 +6551,7 @@ impl State {
         self.sources_gen += 1;
         self.source_filter = 0;
         self.source_expanded = None;
+        self.source_copies = None;
         self.source_note = None;
         let path = self.sources_path(tmdb, show, ep);
         self.sources_target = Some(path.clone());
@@ -6584,7 +6604,9 @@ impl State {
         let Some((_, list)) = &self.sources else { return };
         let current = p.item.media_key.clone();
         let tried: Vec<String> = p.tried_sources.clone();
-        let Some(src) = list.sources.iter().find(|x| x.key != current && x.origin != "torrent" && !tried.contains(&x.key)) else { return };
+        let Some(src) = list.sources.iter().find(|x| x.key != current && x.origin != "torrent" && !tried.contains(&x.key)
+            // Core has been through the add-ons' copies already, and never has one fetched unasked.
+            && !(x.origin == "addon" && (current.starts_with("add|") || x.waiting || x.did.as_deref().is_some_and(|d| d != "played")))) else { return };
         let item = Playing { media_key: src.key.clone(), title: p.item.title.clone(), subtitle: p.item.subtitle.clone(),
             tmdb: p.item.tmdb, show: p.item.show, season: p.item.season, episode: p.item.episode, ..Default::default() };
         eprintln!("jasktv: provider busy on {current}; falling back to {}", src.key);
@@ -6711,6 +6733,7 @@ impl State {
             #[cfg(engine)]
             busy_tries: 0,
             tried_sources: vec![], fallback_requested: false,
+            copy: None, note: None, finding: false, copy_tries: 0, copy_asked: false, copy_played: false,
         });
         // A volume persisted by a boost-capable engine (or an older build) must not
         // sit above this backend's ceiling: Android ExoPlayer clamps at 1.0, so clamp
@@ -6731,6 +6754,44 @@ impl State {
             player.play();
             p.player = Some(player);
         } else { self.fall_back(start); }
+    }
+
+    /// This copy of an add-on's film won't do: core remembers that and has the next one opened, from where this one was.
+    pub fn another_copy(&mut self, why: &'static str) {
+        let Some(p) = self.play.as_mut().filter(|p| p.from_addon() && !p.finding) else { return };
+        let by_hand = why == "user";
+        p.copy_tries = if by_hand { 0 } else { p.copy_tries + 1 };
+        p.error = None;
+        p.retry_at = 0.0;
+        p.opened = false;
+        p.offset = p.checkpoint;
+        (p.copy, p.note, p.copy_asked, p.copy_played) = (None, None, false, false);
+        #[cfg(engine)]
+        { flush_tap(p); reset_tap(p); p.video = None; }
+        p.close_panels();
+        if p.copy_tries > MOST_COPIES {
+            p.copy_tries = 0;
+            p.error = Some("None of the copies tried would play.".into());
+            return;
+        }
+        p.finding = true;
+        let key = p.item.media_key.clone();
+        if by_hand { self.player_sources = false; }
+        let body = serde_json::json!({ "k": key, "why": why }).to_string();
+        net::post_then(&self.handle, "/api/addons/next", body, move |s, r, tx| {
+            let Some(p) = s.play.as_mut().filter(|p| p.item.media_key == key && p.finding) else { return };
+            p.finding = false;
+            if r.as_ref().is_ok_and(|v| v["again"] == true) {
+                s.retry_playback();
+            } else {
+                let words = r.ok().and_then(|v| v["error"].as_str().map(str::to_string));
+                p.error = Some(words.unwrap_or_else(|| "Couldn’t look for another copy.".into()));
+                // Another kind of source may have it.
+                p.fallback_requested = p.item.tmdb.is_some();
+                tx.focus_when_shown("retry-playback", true);
+            }
+            tx.wake_after(std::time::Duration::from_millis(16));
+        });
     }
 
     pub fn retry_playback(&mut self) {
@@ -6971,10 +7032,20 @@ const NOTHING_ON: &str = "Nothing is on this stream right now";
 /// channel has nothing on: on 2026-12-26 a cricket match's was 15 s of black.
 fn stand_in_clip(duration: f64) -> bool { duration > 0.5 && duration <= 120.0 }
 
+/// How many of an add-on's copies are tried by themselves before it's left to the viewer. Core tries several for each.
+const MOST_COPIES: u32 = 8;
+
+/// `/api/addons/opened`.
+#[derive(serde::Deserialize, Default)]
+#[serde(default)]
+struct OpenedCopy { copy: Option<String>, note: Option<String> }
+
 fn update_checkpoint(p: &mut Play) {
     if p.is_live() || p.error.is_some() { return; }
     #[cfg(engine)]
     if let Some(v) = &p.video {
+        // An add-on's clip about why there's no film says nothing of how far the film was watched.
+        if p.from_addon() && !v.loading() && stand_in_clip(v.duration()) { return; }
         if !v.loading() {
             let at = v.checkpoint();
             if at.is_finite() && at >= 0.0 { p.checkpoint = at; }
@@ -8139,6 +8210,7 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     }
     s.poll_in_use(now);
     s.poll_watching();
+    if let Some(p) = s.play.as_mut().filter(|p| p.note.as_ref().is_some_and(|n| now >= n.1)) { p.note = None; changed = true; }
     // A live stream that never opened: the channel's next copy, while there is one.
     if s.play.as_ref().is_some_and(|p| p.is_live() && !p.opened && p.error.is_some() && p.retry_at == 0.0 && p.in_use.holder.is_none()) && s.next_copy() { return true; }
     // Play pressed in the error state, or a busy-provider error whose retry time came: reopen at the checkpoint.
@@ -8253,6 +8325,34 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             }
             // Refused because another device has the stream? The answer to that says so in a moment.
             if !p.opened && p.asking() && v.failed().is_some() { tx.wake_after(std::time::Duration::from_millis(50)); return changed; }
+            // An add-on's film has more copies than this one. A drop in the middle of one is a dropped connection first.
+            if p.from_addon() {
+                let (clip, failed, slow) = (!v.loading() && stand_in_clip(v.duration()), v.failed().is_some(), v.open_timed_out());
+                let done = (!p.opened && p.recovery_tries == 0) || p.recovery_tries >= 2 || v.engine_unsupported();
+                let why = if clip { "clip" } else if !done { "" } else if failed && v.engine_unsupported() { "unsupported" } else if failed { "failed" } else if slow { "slow" } else { "" };
+                if !why.is_empty() {
+                    eprintln!("jasktv: this copy won't play: {why}");
+                    s.another_copy(why);
+                    tx.wake_after(std::time::Duration::from_millis(16));
+                    return true;
+                }
+                if p.opened && !v.loading() && p.error.is_none() {
+                    let key = p.item.media_key.clone();
+                    if !p.copy_asked {
+                        p.copy_asked = true;
+                        net::get(&s.handle, &format!("/api/addons/opened?k={}", enc(&key)), move |s: &mut State, r: Result<OpenedCopy, String>, tx| {
+                            let until = s.clock + 7.0;
+                            let (Some(p), Ok(o)) = (s.play.as_mut().filter(|p| p.item.media_key == key && p.copy_asked), r) else { return };
+                            p.copy = o.copy;
+                            p.note = o.note.map(|n| (n, until));
+                            tx.wake_after(std::time::Duration::from_millis(7100));
+                        });
+                    } else if !p.copy_played && v.playing() && p.checkpoint - p.offset > 60.0 {
+                        (p.copy_played, p.copy_tries) = (true, 0);
+                        net::post("/api/addons/played", serde_json::json!({ "k": key }).to_string());
+                    }
+                }
+            }
             let why = v.failed().or_else(|| v.open_timed_out().then(|| "5XX: open timed out".to_string()));
             if why.as_deref().is_some_and(|why| p.in_use.refused(why)) { p.opened = false; tx.wake_after(std::time::Duration::from_millis(16)); return true; }
             if let Some(why) = why {
@@ -9438,7 +9538,7 @@ fn first_state(handle: AppHandle<State>, prefs: prefs::Prefs, prefs_note: Option
         hero_visible: [false; 2],
         hover_row: None,
         probes: HashMap::new(),
-        sources: None, sources_at: 0.0, sources_gen: 0, sources_target: None, episodes_gen: 0, source_filter: 0, source_expanded: None, source_note: None, player_sources: false, fallback_pending: false, fallback_for: None,
+        sources: None, sources_at: 0.0, sources_gen: 0, sources_target: None, episodes_gen: 0, source_filter: 0, source_expanded: None, source_copies: None, source_note: None, player_sources: false, fallback_pending: false, fallback_for: None,
         show_sources: None, show_sources_open: false, show_sources_season: 0, show_sources_at: 0.0, show_sources_gen: 0, show_sources_target: None,
         show_season_sources: None, show_season_download_open: false, show_season_source: None, show_season_episodes: Vec::new(), show_season_sizes_loading: false, show_season_note: None, show_quick_note: None, show_season_gen: 0, show_season_target: None, show_season_sizes_gen: 0, show_season_sizes_target: None,
         player_episodes: false, player_title: None, player_episode_season: None,

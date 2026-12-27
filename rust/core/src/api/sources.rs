@@ -292,6 +292,7 @@ impl Api {
         let pref = pref_value(core, show, tmdb, at);
         let found = self.addons.find(core, show, tmdb, at, addons || torrents);
         let asked = if !self.addons.has(core) { "off" } else if found.whole { "done" } else { "not asked" };
+        let largest = addons::largest(core, show);
         let mut only_torrents: Vec<&str> = Vec::new();
         for (a, streams) in &found.streams {
             let key_of = |s: &addons::Stream| addons::Key { addon: a.id.clone(), show, tmdb, at, pick: s.pick.clone() }.text();
@@ -303,6 +304,8 @@ impl Api {
                 r["quality"] = json!(s.quality);
                 r["seeders"] = json!(s.seeders);
                 r["waiting"] = json!(s.waiting);
+                r["did"] = json!(self.addons.did(&key).map(|d| d.word()));
+                r["over"] = json!(addons::over(s, largest));
                 r["container"] = json!(s.file.rsplit_once('.').map(|(_, e)| e.to_uppercase()).filter(|e| (2..=4).contains(&e.len()) && e.bytes().all(|b| b.is_ascii_alphanumeric())));
                 if s.pieces {
                     r["server"] = json!(false);

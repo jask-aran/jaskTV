@@ -15,6 +15,16 @@
 //!
 //! Opening a link can make a paid service start fetching it, so one is only opened to play or save it: not probed,
 //! not measured.
+//!
+//! What a key names is a source; the files behind it are its copies, and often the first won't play. An add-on seldom
+//! says so with an error: it sends a clip of half a minute or two with the reason written on it. So a copy is looked at
+//! before a player is sent to it, and the next one is tried until one is a film ([`Addons::link`]). How each did is
+//! remembered on this machine.
+//!
+//!  - GET  /api/addons/opened?k=: which copy a key opened, and what to say when it isn't the one asked for.
+//!  - POST /api/addons/next {"k", "why"}: the copy it opened won't do; whether opening the key again gives another.
+//!  - POST /api/addons/played {"k"}: it plays well.
+//!  - POST /api/addons/limit {"gb"}: the largest film to pick by itself, 0 for any.
 
 use super::*;
 use sha2::{Digest, Sha256};
@@ -26,6 +36,61 @@ const KEPT_EMPTY: Duration = Duration::from_secs(60);
 /// How long one that didn't answer is left alone.
 const LEFT_ALONE: Duration = Duration::from_secs(20);
 pub(super) const ANY: &str = "any";
+/// The account's setting for the largest file picked without being asked for, in GB for a film; an episode's is half.
+const LARGEST: &str = "stremioLargestGb";
+/// How long finding a copy that plays may take, the add-ons' answers included, and one look at a copy.
+const FIND: Duration = Duration::from_secs(17);
+const LOOK: Duration = Duration::from_secs(8);
+/// A file under this is no film but an add-on's clip that says why there is none (those seen are under 1 MB).
+const CLIP: u64 = 16 << 20;
+/// How long a copy that was looked at is handed out again without another look: a player asks several times.
+const SAME: Duration = Duration::from_secs(30);
+/// How many copies' results are remembered.
+const REMEMBERED: usize = 3000;
+
+/// How a copy did when it was last opened.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Did {
+    Played,
+    /// Its service won't give it out any more.
+    Refused,
+    /// Its service is still fetching it.
+    Fetching,
+    Broken,
+    /// The user wanted another, or this device can't play it.
+    Passed,
+    /// Its service lets the account in no more, or has had enough of it: nothing to do with the copy.
+    Account,
+}
+
+impl Did {
+    const ALL: [Did; 6] = [Did::Played, Did::Refused, Did::Fetching, Did::Broken, Did::Passed, Did::Account];
+    pub fn word(self) -> &'static str {
+        match self {
+            Did::Played => "played",
+            Did::Refused => "refused",
+            Did::Fetching => "fetching",
+            Did::Broken => "broken",
+            Did::Passed => "passed",
+            Did::Account => "account",
+        }
+    }
+    /// How long it counts, in milliseconds.
+    fn lasts(self) -> i64 {
+        const MINUTE: i64 = 60_000;
+        match self {
+            Did::Played => 90 * 24 * 60 * MINUTE,
+            Did::Refused => 3 * 24 * 60 * MINUTE,
+            Did::Passed => 24 * 60 * MINUTE,
+            Did::Broken => 10 * MINUTE,
+            Did::Fetching => 2 * MINUTE,
+            Did::Account => 0,
+        }
+    }
+    fn bad(self) -> bool {
+        self != Did::Played
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Addon {
@@ -65,9 +130,6 @@ impl Stream {
     /// 4 = 4K … 0 = unknown.
     pub fn res(&self) -> u8 {
         super::sources::rank_quality(self.quality)
-    }
-    fn rank(&self, policy: SourcePolicy) -> (bool, (i64, i64, i64)) {
-        (self.waiting, policy.rank(&self.file, self.quality as i64, None))
     }
 }
 
@@ -124,6 +186,16 @@ impl Key {
     /// The best stream of any add-on.
     pub fn any(show: bool, tmdb: i64, at: Option<(i64, i64)>, policy: SourcePolicy) -> Key {
         Key { addon: ANY.into(), show, tmdb, at, pick: format!("h{}", policy.height) }
+    }
+
+    /// One add-on's stream of the same title.
+    fn copy(&self, addon: &Addon, s: &Stream) -> String {
+        Key { addon: addon.id.clone(), pick: s.pick.clone(), ..self.clone() }.text()
+    }
+
+    /// Whether it names one file, which someone chose.
+    fn exact(&self) -> bool {
+        self.pick.split('.').nth(2).is_some_and(|f| !f.is_empty())
     }
 
     /// Another episode, from the same add-on in the same version.
@@ -185,6 +257,12 @@ impl Addon {
 
 fn list(core: &Core) -> Vec<Addon> {
     core.link.synced(|s| s.settings.get(SETTING).map(read_list).unwrap_or_default())
+}
+
+/// The largest file to pick without being asked for it.
+pub(super) fn largest(core: &Core, show: bool) -> Option<u64> {
+    let gb = core.link.synced(|s| s.settings.get(LARGEST).and_then(Value::as_u64)).filter(|n| *n > 0)?;
+    Some(gb * 1_000_000_000 / if show { 2 } else { 1 })
 }
 
 fn read_list(setting: &Value) -> Vec<Addon> {
@@ -288,20 +366,174 @@ fn read_streams(answer: &Value) -> Vec<Stream> {
     out
 }
 
-/// The stream a key means among those there are now: the same file, else its version, else its resolution, else the best.
-fn choose<'a>(streams: impl Iterator<Item = &'a Stream> + Clone, pick: &str) -> Option<&'a Stream> {
-    let streams = streams.filter(|s| s.plays());
-    let policy = SourcePolicy::for_height(pick.strip_prefix('h').and_then(|h| h.parse().ok()).unwrap_or(0));
-    if let Some(s) = streams.clone().find(|s| s.pick == pick) {
-        return Some(s);
-    }
-    let mut parts = pick.split('.');
+/// One of the copies a key can open.
+struct Candidate<'a> {
+    addon: &'a Addon,
+    stream: &'a Stream,
+    /// Its own key.
+    key: String,
+}
+
+/// The copies a key can open, the first to try first: the very file, the same version of it, then what fits the screen
+/// and the size the user allows, the best first and one that has played before others like it. Not one that did badly
+/// lately, nor one its service hasn't got, unless it's the file asked for.
+fn copies<'a>(found: &'a [(Addon, Arc<Vec<Stream>>)], key: &Key, largest: Option<u64>, did: impl Fn(&str) -> Option<Did>) -> Vec<Candidate<'a>> {
+    let mut parts = key.pick.split('.');
     let (res, group) = (parts.next().unwrap_or(""), parts.next().filter(|g| *g != "-"));
-    let ready = |s: &&Stream| !s.waiting;
-    let of = |s: &Stream, n: usize| s.pick.split('.').nth(n).unwrap_or("").to_string();
-    group.and_then(|g| streams.clone().find(|s| of(s, 0) == res && of(s, 1) == g))
-        .or_else(|| streams.clone().filter(ready).find(|s| of(s, 0) == res))
-        .or_else(|| streams.min_by_key(|s| s.rank(policy)))
+    // A version's next best is as good or less, not more than its screen or its line was chosen for.
+    let height = match res.strip_prefix('h') {
+        Some(h) => h.parse().unwrap_or(0),
+        None => match res { "4" => 2160, "3" => 1080, "2" => 720, "1" => 480, _ => 0 },
+    };
+    let policy = SourcePolicy::for_height(height);
+    let mut out = Vec::new();
+    for (addon, streams) in found {
+        for stream in streams.iter().filter(|s| s.plays()) {
+            let own = key.copy(addon, stream);
+            let exact = addon.id == key.addon && stream.pick == key.pick;
+            let was = did(&own);
+            if was.is_some_and(Did::bad) || (stream.waiting && !exact) {
+                continue;
+            }
+            let of = |n: usize| stream.pick.split('.').nth(n);
+            let version = addon.id == key.addon && group.is_some() && of(0) == Some(res) && of(1) == group;
+            let (language, tier, distance) = policy.rank(&stream.file, stream.quality as i64, None);
+            let rank = (!exact, !version, language, over(stream, largest), tier, distance, was != Some(Did::Played));
+            out.push((rank, Candidate { addon, stream, key: own }));
+        }
+    }
+    out.sort_by_key(|(rank, _)| *rank);
+    out.into_iter().map(|(_, c)| c).collect()
+}
+
+/// Larger than the user wants picked for them. One that doesn't say isn't.
+pub(super) fn over(s: &Stream, largest: Option<u64>) -> bool {
+    largest.zip(s.size).is_some_and(|(most, size)| size > most)
+}
+
+/// What a link leads to.
+enum Look {
+    /// Where the film is, past any redirects.
+    Film(String),
+    Not(Did),
+}
+
+/// Where a redirect from `from` leads. None: nowhere a film could be.
+fn redirect(from: &str, to: &str) -> Option<String> {
+    if to.starts_with("http://") || to.starts_with("https://") {
+        return Some(to.to_string());
+    }
+    let (scheme, rest) = from.split_once("://")?;
+    let path = rest.split(['?', '#']).next()?;
+    if let Some(host) = to.strip_prefix("//") {
+        return Some(format!("{scheme}://{host}"));
+    }
+    let host = path.split('/').next()?;
+    if to.starts_with('/') {
+        return Some(format!("{scheme}://{host}{to}"));
+    }
+    if to.is_empty() || to.split(['/', '?']).next().is_some_and(|p| p.contains(':')) {
+        return None;
+    }
+    let folder = path.rsplit_once('/').map_or(host, |(folder, _)| folder);
+    Some(format!("{scheme}://{folder}/{to}"))
+}
+
+/// Why there is a clip and no film: the add-ons name it in the file's name ("failed_infringement_v3.mp4").
+fn clip(url: &str) -> Did {
+    let path = url.split(['?', '#']).next().unwrap_or("");
+    let name = path.rsplit('/').next().unwrap_or("").to_ascii_lowercase();
+    let says = |words: &[&str]| words.iter().any(|w| name.contains(w));
+    if says(&["downloading"]) {
+        Did::Fetching
+    } else if says(&["access", "limit", "payment", "401", "402", "403", "429"]) {
+        Did::Account
+    } else if says(&["infring", "legal", "unavailable", "rar", "too_big", "no_matching"]) {
+        Did::Refused
+    } else {
+        Did::Broken
+    }
+}
+
+/// Asks for the first byte of a link, and says from the answer alone whether it's a film. What a failure says is never
+/// passed on: it holds the address.
+fn look(url: &str, headers: &[(String, String)], pieces: bool, time: Duration) -> Look {
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    let agent = AGENT.get_or_init(|| ureq::AgentBuilder::new().redirects(0).timeout_connect(Duration::from_secs(5)).user_agent("jaskTV").build());
+    let until = Instant::now() + time;
+    let mut at = url.to_string();
+    for _ in 0..6 {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        let mut ask = agent.get(&at).timeout(left).set("Accept-Encoding", "identity").set("Range", "bytes=0-0");
+        for (name, value) in headers {
+            ask = ask.set(name, value);
+        }
+        let r = match ask.call() {
+            Ok(r) => r,
+            Err(ureq::Error::Status(code, _)) => return Look::Not(match code {
+                404 | 410 | 451 => Did::Refused,
+                401 | 402 | 429 => Did::Account,
+                _ => Did::Broken,
+            }),
+            Err(_) => return Look::Not(Did::Broken),
+        };
+        if (300..400).contains(&r.status()) {
+            match r.header("Location").and_then(|to| redirect(&at, to.trim())) {
+                Some(to) => at = to,
+                None => return Look::Not(Did::Broken),
+            }
+            continue;
+        }
+        let kind = r.header("Content-Type").unwrap_or("").to_ascii_lowercase();
+        if pieces || kind.contains("mpegurl") || kind.contains("dash+xml") {
+            return Look::Film(at);
+        }
+        if kind.starts_with("text/") || kind.starts_with("application/json") {
+            return Look::Not(Did::Broken);
+        }
+        let size = if r.status() == 206 { r.header("Content-Range").and_then(|c| c.rsplit_once('/')).map(|c| c.1) } else { r.header("Content-Length") };
+        // One that gives no size is taken at its word.
+        return match size.and_then(|n| n.trim().parse::<u64>().ok()) {
+            Some(n) if n < CLIP => Look::Not(clip(&at)),
+            _ => Look::Film(at),
+        };
+    }
+    Look::Not(Did::Broken)
+}
+
+fn resolution_name(res: u8) -> &'static str {
+    match res {
+        4 => "4K",
+        3 => "1080p",
+        2 => "720p",
+        1 => "SD",
+        _ => "",
+    }
+}
+
+/// What to tell someone who gets `got`. `asked`: the file they chose and how it did; else `top` is the best there was.
+fn say(asked: Option<(u8, Option<Did>)>, top: u8, got: u8) -> Option<String> {
+    let name = resolution_name(got);
+    if let Some((res, did)) = asked {
+        let why = match did {
+            Some(Did::Refused) => "That copy was removed by its service.",
+            Some(Did::Fetching) => "That copy is still being fetched by its service.",
+            Some(Did::Account) => "That add-on couldn’t get into its service.",
+            Some(Did::Passed) => "",
+            Some(_) => "That copy didn’t open.",
+            None => "That copy isn’t there any more.",
+        };
+        let now = match name {
+            "" => "This is another one.".to_string(),
+            n if res == got => format!("This is another {n} copy."),
+            n => format!("This one is {n}."),
+        };
+        return Some(format!("{why} {now}").trim().to_string());
+    }
+    (got < top && got > 0).then(|| format!("No {} copy would play, so this one is {name}.", resolution_name(top)))
 }
 
 /// How old an answer may be when a link from it is asked for again: it may have died, and that is why.
@@ -310,11 +542,33 @@ const AGAIN: Duration = Duration::from_secs(20);
 /// None: it didn't answer.
 type Kept = HashMap<String, (Instant, Option<Arc<Vec<Stream>>>)>;
 
+/// What a key opened.
+#[derive(Clone)]
+struct Open {
+    url: String,
+    headers: Vec<(String, String)>,
+    /// Its own key.
+    copy: String,
+    /// What to say of it.
+    note: Option<String>,
+}
+
+struct Given {
+    at: Instant,
+    /// Why there is nothing, when there isn't.
+    open: Result<Open, String>,
+}
+
+/// One key's, so that a second to ask waits for the first's answer.
+type Slot = Arc<Mutex<Option<Given>>>;
+
 #[derive(Default)]
 pub(super) struct Addons {
     kept: Mutex<Kept>,
-    /// The keys a link was given for, and when.
-    given: Mutex<HashMap<String, Instant>>,
+    given: Mutex<HashMap<String, Slot>>,
+    /// How copies did, by their own keys, and since when.
+    did: Mutex<HashMap<String, (i64, Did)>>,
+    file: Option<PathBuf>,
 }
 
 /// What the add-ons have of one film or episode.
@@ -328,6 +582,44 @@ pub(super) struct Found {
 }
 
 impl Addons {
+    /// With what is remembered in `dir`.
+    pub(super) fn at(dir: &std::path::Path) -> Self {
+        let file = dir.join("addon-copies.json");
+        let saved: HashMap<String, (i64, String)> = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let did = saved.into_iter().filter_map(|(k, (t, w))| Some((k, (t, *Did::ALL.iter().find(|d| d.word() == w)?)))).collect();
+        Addons { did: Mutex::new(did), file: Some(file), ..Default::default() }
+    }
+
+    /// How a copy did, while that still counts.
+    pub(super) fn did(&self, copy: &str) -> Option<Did> {
+        let (t, did) = *self.did.lock().unwrap().get(copy)?;
+        (crate::link::now_ms() - t < did.lasts()).then_some(did)
+    }
+
+    fn note(&self, copy: &str, did: Did) {
+        if did == Did::Account {
+            return;
+        }
+        let mut all = self.did.lock().unwrap();
+        let now = crate::link::now_ms();
+        all.insert(copy.to_string(), (now, did));
+        if all.len() > REMEMBERED {
+            all.retain(|_, (t, d)| now - *t < d.lasts());
+            let mut times: Vec<i64> = all.values().map(|(t, _)| *t).collect();
+            times.sort_unstable();
+            if times.len() > REMEMBERED {
+                let oldest = times[times.len() - REMEMBERED * 3 / 4];
+                all.retain(|_, (t, _)| *t >= oldest);
+            }
+        }
+        let Some(file) = &self.file else { return };
+        let saved: HashMap<&String, (i64, &str)> = all.iter().map(|(k, (t, d))| (k, (*t, d.word()))).collect();
+        let tmp = file.with_extension("json.tmp");
+        if serde_json::to_vec(&saved).is_ok_and(|b| std::fs::write(&tmp, b).is_ok()) {
+            let _ = std::fs::rename(&tmp, file);
+        }
+    }
+
     pub(super) fn has(&self, core: &Core) -> bool {
         !list(core).is_empty()
     }
@@ -397,36 +689,181 @@ impl Addons {
         found
     }
 
-    /// The link a key plays from now, and what to ask it with. The add-on is asked again when its answer is old.
+    /// The link a key plays from now, and what to ask it with: the first of its copies that is a film. The add-on is
+    /// asked again when its answer is old.
     pub(super) fn link(&self, core: &Core, key: &str) -> Option<(String, Vec<(String, String)>)> {
-        let before = {
-            let mut given = self.given.lock().unwrap();
-            given.retain(|_, at| at.elapsed() < KEPT);
-            given.insert(key.to_string(), Instant::now())
-        };
-        let key = Key::parse(key)?;
-        if before.is_some() {
-            let title = format!("|{}|{}|{:?}", key.show, key.tmdb, key.at);
-            self.kept.lock().unwrap().retain(|place, (since, _)| !place.ends_with(&title) || since.elapsed() < AGAIN);
+        let title = Key::parse(key)?;
+        // The address behind the add-on's own may be only for whoever asked, so another device gets the add-on's.
+        let here = core.link.in_app();
+        let imdb = || details(core, title.show, title.tmdb).and_then(|d| d["imdb"].as_str().map(String::from));
+        self.open(list(core), &title, largest(core, title.show), here, &imdb, &look)
+    }
+
+    /// `look`: how a link is looked at; a test has its own.
+    fn open(&self, addons: Vec<Addon>, key: &Key, largest: Option<u64>, here: bool, imdb: &dyn Fn() -> Option<String>,
+        look: &dyn Fn(&str, &[(String, String)], bool, Duration) -> Look) -> Option<(String, Vec<(String, String)>)> {
+        let slot = self.slot(&key.text());
+        let mut slot = slot.lock().unwrap();
+        if let Some(g) = &*slot {
+            let age = g.at.elapsed();
+            match &g.open {
+                // Each piece of one that needs headers is asked for through here.
+                Ok(o) if age < if o.headers.is_empty() { SAME } else { KEPT } => return Some((o.url.clone(), o.headers.clone())),
+                Err(_) if age < Duration::from_secs(5) => return None,
+                _ => {}
+            }
+            // The link may have died, and that is why it's asked for again.
+            if age < KEPT {
+                let title = format!("|{}|{}|{:?}", key.show, key.tmdb, key.at);
+                self.kept.lock().unwrap().retain(|place, (since, _)| !place.ends_with(&title) || since.elapsed() < AGAIN);
+            }
         }
-        let addons = list(core);
+        let open = self.first_film(addons, key, largest, here, imdb, look);
+        let out = open.as_ref().ok().map(|o| (o.url.clone(), o.headers.clone()));
+        *slot = Some(Given { at: Instant::now(), open });
+        out
+    }
+
+    fn slot(&self, key: &str) -> Slot {
+        let mut given = self.given.lock().unwrap();
+        if given.len() > 200 {
+            // One that is locked is being opened now.
+            given.retain(|_, s| s.try_lock().map_or(true, |g| g.as_ref().is_some_and(|g| g.at.elapsed() < KEPT)));
+        }
+        given.entry(key.to_string()).or_default().clone()
+    }
+
+    fn first_film(&self, addons: Vec<Addon>, key: &Key, largest: Option<u64>, here: bool, imdb: &dyn Fn() -> Option<String>,
+        look: &dyn Fn(&str, &[(String, String)], bool, Duration) -> Look) -> Result<Open, String> {
+        let until = Instant::now() + FIND;
+        // Its own add-on first. The others when that one is gone, or has nothing that plays.
         let (own, others): (Vec<Addon>, Vec<Addon>) = addons.into_iter().partition(|a| a.id == key.addon);
-        // Its own add-on first. The others when that one is gone, or has nothing any more.
-        [own, others].into_iter().find_map(|some| {
-            let found = self.find_in(some, key.show, key.tmdb, key.at, true, || details(core, key.show, key.tmdb).and_then(|d| d["imdb"].as_str().map(String::from)));
-            let s = choose(found.streams.iter().flat_map(|(_, s)| s.iter()), &key.pick)?;
-            Some((s.url.clone()?, s.headers.clone()))
+        let (mut tried, mut waiting, mut silent, mut shut) = (0, false, Vec::new(), None::<String>);
+        // The file someone chose, or the best there was: its resolution.
+        let (mut asked, mut top) = (None::<u8>, 0);
+        let mut chosen = self.did(&key.text());
+        for some in [own, others] {
+            if some.is_empty() {
+                continue;
+            }
+            let found = self.find_in(some, key.show, key.tmdb, key.at, true, imdb);
+            silent.extend(found.silent);
+            waiting |= found.streams.iter().flat_map(|(_, s)| s.iter()).any(|s| s.waiting);
+            if asked.is_none() && key.exact() {
+                asked = found.streams.iter().filter(|(a, _)| a.id == key.addon).flat_map(|(_, s)| s.iter()).find(|s| s.pick == key.pick).map(Stream::res)
+                    .or_else(|| key.pick.split('.').next()?.parse().ok());
+            }
+            if let Some(best) = copies(&found.streams, key, largest, |_| None).first() {
+                top = top.max(best.stream.res());
+            }
+            // An add-on whose service shuts the account out has no other copy that will do.
+            let mut out: Vec<&str> = Vec::new();
+            for c in copies(&found.streams, key, largest, |k| self.did(k)) {
+                if out.contains(&c.addon.id.as_str()) {
+                    continue;
+                }
+                let left = until.saturating_duration_since(Instant::now());
+                // Cut short, a look says nothing of the copy.
+                if left < Duration::from_secs(3) {
+                    return Err("The copies are slow to open. Try again in a moment.".into());
+                }
+                let Some(url) = &c.stream.url else { continue };
+                tried += 1;
+                let time = left.min(LOOK);
+                match look(url, &c.stream.headers, c.stream.pieces, time) {
+                    Look::Film(to) => {
+                        let exact = c.key == key.text();
+                        let of = asked.map(|res| (res, chosen));
+                        let note = if exact { None } else { say(of, top, c.stream.res()) };
+                        return Ok(Open { url: if here { to } else { url.clone() }, headers: c.stream.headers.clone(), copy: c.key, note });
+                    }
+                    Look::Not(did) => {
+                        eprintln!("api: add-on {}: a copy won't play: {}", c.addon.name, did.word());
+                        if did == Did::Account {
+                            out.push(&c.addon.id);
+                            shut = Some(c.addon.name.clone());
+                        }
+                        if c.key == key.text() {
+                            chosen = Some(did);
+                        }
+                        // One that was given less time than others isn't blamed for it.
+                        if did != Did::Broken || time == LOOK {
+                            self.note(&c.key, did);
+                        }
+                    }
+                }
+            }
+        }
+        Err(match shut {
+            Some(name) => format!("{name} couldn’t get into its service. Check your account there."),
+            None if tried > 0 => "None of the copies would play.".into(),
+            None if waiting => "No copy is ready. Choose one in Sources to have its service fetch it.".into(),
+            None if !silent.is_empty() => format!("{} didn’t answer.", silent.join(" and ")),
+            None => "Your add-ons have nothing for this that plays.".into(),
         })
+    }
+
+    /// Which copy a key opened, for the player that has it on.
+    pub(super) fn opened(&self, key: &str) -> Value {
+        let slot = self.slot(key);
+        let slot = slot.lock().unwrap();
+        match slot.as_ref().map(|g| &g.open) {
+            Some(Ok(o)) => json!({ "copy": o.copy, "note": o.note }),
+            _ => json!({}),
+        }
+    }
+
+    /// The copy a key opened won't do, for `why`. Whether opening it again may give another.
+    fn next(&self, key: &str, why: &str) -> Value {
+        let slot = self.slot(key);
+        let mut slot = slot.lock().unwrap();
+        let answer = match slot.as_ref() {
+            // Nothing was given, or by a core that has started again since.
+            None => json!({ "again": true }),
+            Some(Given { open: Err(words), .. }) => json!({ "again": false, "error": words }),
+            // The player's patience ran out while the copies were looked at: this one hasn't had its turn.
+            Some(Given { open: Ok(_), at }) if why == "slow" && at.elapsed() < Duration::from_secs(15) => return json!({ "again": true }),
+            Some(Given { open: Ok(o), .. }) => {
+                self.note(&o.copy, match why {
+                    "clip" => Did::Refused,
+                    "user" | "unsupported" => Did::Passed,
+                    _ => Did::Broken,
+                });
+                json!({ "again": true })
+            }
+        };
+        // The add-ons' answers stay: the next copy is in them.
+        *slot = None;
+        answer
     }
 
     pub(super) fn status(&self, core: &Core) -> Value {
         json!({ "addons": list(core).iter().map(|a| json!({ "id": a.id, "name": a.name, "host": a.host() })).collect::<Vec<_>>(),
+            "largestGb": core.link.synced(|s| s.settings.get(LARGEST).and_then(Value::as_u64)).unwrap_or(0),
             // They are asked by IMDb id, which comes from TMDB.
             "tmdb": !core.tmdb_key().is_empty() })
     }
 
     pub(super) fn action(&self, core: &Core, action: &str, body: Option<&[u8]>) -> (u16, Value) {
         let v = body.and_then(|b| serde_json::from_slice::<Value>(b).ok()).unwrap_or(Value::Null);
+        let key = v["k"].as_str().filter(|k| Key::parse(k).is_some());
+        match (action, key) {
+            ("next", Some(k)) => return (200, self.next(k, v["why"].as_str().unwrap_or(""))),
+            ("played", Some(k)) => {
+                if let Some(copy) = self.opened(k)["copy"].as_str() {
+                    self.note(copy, Did::Played);
+                }
+                return (200, json!({ "ok": true }));
+            }
+            _ => {}
+        }
+        if action == "limit" {
+            let gb = v["gb"].as_u64().unwrap_or(0).min(1000);
+            return match core.link.put_and_share("st", LARGEST, json!(gb), |r| core.lan.share(r)) {
+                Ok(()) => (200, self.status(core)),
+                Err(e) => (400, json!({ "error": e })),
+            };
+        }
         let done: Result<(), String> = (|| {
             let mut addons = list(core);
             match action {

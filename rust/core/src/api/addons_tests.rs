@@ -71,19 +71,129 @@ fn headers_can_not_carry_anything_else() {
     assert!(s[1].pieces);
 }
 
+/// The links a key would try, in order.
+fn tries(k: &str, streams: &[Stream], largest: Option<u64>, did: &dyn Fn(&str) -> Option<Did>) -> Vec<String> {
+    let found = [(Addon { id: "a".into(), name: "A".into(), base: String::new(), query: String::new(), manifest: String::new() }, Arc::new(streams.to_vec()))];
+    copies(&found, &key(&format!("add|{}", k)), largest, did).iter().map(|c| c.stream.url.clone().unwrap().rsplit('/').next().unwrap().to_string()).collect()
+}
+
 #[test]
-fn a_key_finds_its_stream_or_the_nearest() {
+fn a_key_finds_its_copies_the_nearest_first() {
     let first = read_streams(&answer("a"));
     let later = read_streams(&answer("b"));
-    let got = |pick: &str, from: &[Stream]| choose(from.iter(), pick).and_then(|s| s.url.clone());
-    assert_eq!(got(&first[2].pick, &later).as_deref(), Some("https://d.example/b/3"), "the same file, by its new link");
-    // The next episode has other files: the same version of it.
-    assert_eq!(got(&key("add|x|show:1:1:1|4.g.f").follow(1, 2).pick, &later).as_deref(), Some("https://d.example/b/1"), "no such group: the same resolution, ready ones first");
+    let film = |pick: &str| format!("a|movie:1|{pick}");
+    let none = |_: &str| None;
+    assert_eq!(tries(&film(&first[2].pick), &later, None, &none), ["3", "1"], "the same file by its new link, then others");
+    assert_eq!(tries(&film("4.g."), &later, None, &none), ["1", "3"], "no such version: the same resolution, then less");
     let group = first[2].pick.rsplit_once('.').unwrap().0;
-    assert_eq!(got(&format!("{group}."), &later).as_deref(), Some("https://d.example/b/3"));
-    assert_eq!(got("h0", &later).as_deref(), Some("https://d.example/b/1"), "the best there is, not one still to be fetched");
-    assert_eq!(got("h1080", &later).as_deref(), Some("https://d.example/b/3"), "the best this screen shows");
-    assert_eq!(got("h0", &later[3..]), None, "a bare torrent isn't a link");
+    assert_eq!(tries(&film(&format!("{group}.")), &later, None, &none)[0], "3");
+    assert_eq!(tries("any|movie:1|h0", &later, None, &none), ["1", "3"], "the best there is, and never one still to be fetched");
+    assert_eq!(tries("any|movie:1|h1080", &later, None, &none), ["3", "1"], "the best this screen shows");
+    assert_eq!(tries(&film(&first[1].pick), &later, None, &none)[0], "2", "unless that is the one asked for");
+    assert_eq!(tries("any|movie:1|h0", &later, Some(10_000_000_000), &none), ["3", "1"], "one too large comes after those that aren't");
+    assert!(tries("any|movie:1|h0", &later[3..], None, &none).is_empty(), "a bare torrent isn't a link");
+    let bad = format!("add|a|movie:1|{}", later[0].pick);
+    assert_eq!(tries("any|movie:1|h0", &later, None, &|k: &str| (k == bad).then_some(Did::Refused)), ["3"]);
+    // Two alike: the one that has played.
+    let twins = read_streams(&json!({ "streams": [{ "name": "A 1080p", "url": "https://a.example/1" }, { "name": "A 1080p", "url": "https://a.example/2" }] }));
+    let good = format!("add|a|movie:1|{}", twins[1].pick);
+    assert_eq!(tries("any|movie:1|h0", &twins, None, &|k: &str| (k == good).then_some(Did::Played)), ["2", "1"]);
+}
+
+/// A server of films: "/film" is one, "/moved" leads to it, and the rest are what add-ons send in place of one.
+fn films() -> String {
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", server.server_addr());
+    std::thread::spawn(move || {
+        for r in server.incoming_requests() {
+            let head = |n: &str, v: &str| tiny_http::Header::from_bytes(n, v).unwrap();
+            let bytes = |total: u64| tiny_http::Response::from_string("x").with_status_code(206).with_header(head("Content-Type", "video/mp4")).with_header(head("Content-Range", &format!("bytes 0-0/{total}")));
+            let to = |at: &str| tiny_http::Response::from_string("").with_status_code(302).with_header(head("Location", at));
+            let _ = r.respond(match r.url() {
+                "/film" => bytes(5_000_000_000),
+                "/moved" => to("/film"),
+                "/removed" => to("videos/failed_infringement_v3.mp4"),
+                "/later" => to("/videos/downloading_v3.mp4"),
+                "/locked" => to("/videos/failed_access_v3.mp4"),
+                "/page" => tiny_http::Response::from_string("<p>no").with_header(head("Content-Type", "text/html")),
+                "/gone" => tiny_http::Response::from_string("").with_status_code(404),
+                "/round" => to("/round"),
+                _ => bytes(150_000),
+            });
+        }
+    });
+    base
+}
+
+#[test]
+fn a_clip_in_place_of_a_film_is_told_from_one() {
+    let base = films();
+    let see = |path: &str| match look(&format!("{base}{path}"), &[], false, Duration::from_secs(5)) {
+        Look::Film(at) => at.replace(&base, ""),
+        Look::Not(did) => did.word().to_string(),
+    };
+    let want = [("/film", "/film"), ("/moved", "/film"), ("/removed", "refused"), ("/later", "fetching"), ("/locked", "account"), ("/page", "broken"), ("/gone", "refused"), ("/round", "broken"), ("/what.mp4", "broken")];
+    for (path, what) in want {
+        assert_eq!(see(path), what, "{path}");
+    }
+    assert!(matches!(look(&format!("{base}/list.m3u8"), &[], true, Duration::from_secs(5)), Look::Film(_)), "a list of pieces is small");
+    assert_eq!(redirect("https://a.example/x/y?z", "//b.example/f").as_deref(), Some("https://b.example/f"));
+    assert_eq!(redirect("https://a.example/x/y?z", "f.mp4").as_deref(), Some("https://a.example/x/f.mp4"));
+    assert!(redirect("https://a.example/x", "file:///etc/passwd").is_none());
+}
+
+#[test]
+fn a_copy_that_will_not_play_gives_way_to_the_next() {
+    let addon = |n: &str| Addon::new(&format!("https://{n}.example/manifest.json"), n).unwrap();
+    let one = addon("one");
+    let title = key("add|any|movie:7|h0");
+    let streams = read_streams(&json!({ "streams": [
+        { "name": "A 4k", "title": "F.2160p.a.mkv", "url": "https://x/1" }, { "name": "A 4k", "title": "F.2160p.b.mkv", "url": "https://x/2" },
+        { "name": "A 1080p", "title": "F.1080p.mkv", "url": "https://x/3" }, { "name": "[RD download] A 4k", "title": "F.2160p.c.mkv", "url": "https://x/4" }] }));
+    let addons = Addons::default();
+    let hold = |a: &Addons| { a.kept.lock().unwrap().insert(format!("{}|false|7|None", one.id), (Instant::now(), Some(Arc::new(streams.clone())))); };
+    hold(&addons);
+    let seen = Mutex::new(Vec::new());
+    // The first is refused, the second a clip only the player can tell, the third fine.
+    let look = |url: &str, _: &[(String, String)], _: bool, _: Duration| {
+        seen.lock().unwrap().push(url.to_string());
+        if url.ends_with('1') { Look::Not(Did::Refused) } else { Look::Film(format!("{url}/film")) }
+    };
+    let open = |k: &Key| addons.open(vec![one.clone()], k, None, true, &|| None, &look).map(|x| x.0);
+    assert_eq!(open(&title).as_deref(), Some("https://x/2/film"));
+    assert_eq!(open(&title).as_deref(), Some("https://x/2/film"), "asked again at once, it isn't looked at again");
+    assert_eq!(*seen.lock().unwrap(), ["https://x/1", "https://x/2"]);
+    assert!(addons.opened(&title.text())["note"].is_null(), "another 4K copy needs no words when none was chosen");
+    assert_eq!(addons.next(&title.text(), "slow")["again"], true);
+    assert_eq!(open(&title).as_deref(), Some("https://x/2/film"), "the player's patience says nothing of it");
+    assert_eq!(addons.next(&title.text(), "clip")["again"], true);
+    assert_eq!(open(&title).as_deref(), Some("https://x/3/film"));
+    assert_eq!(addons.opened(&title.text())["note"], "No 4K copy would play, so this one is 1080p.");
+    assert_eq!(addons.next(&title.text(), "failed")["again"], true);
+    assert_eq!(open(&title), None, "and what its service hasn't got is never fetched unasked");
+    let end = addons.next(&title.text(), "failed");
+    assert_eq!((end["again"].as_bool(), end["error"].as_str().unwrap().contains("Choose one in Sources")), (Some(false), true));
+    // One chosen by hand says what became of it.
+    let chosen = Key { addon: one.id.clone(), pick: streams[0].pick.clone(), ..title.clone() };
+    let fresh = Addons::default();
+    hold(&fresh);
+    assert_eq!(fresh.open(vec![one.clone()], &chosen, None, false, &|| None, &look).map(|x| x.0).as_deref(), Some("https://x/2"), "another device gets the add-on's own address");
+    let told = fresh.opened(&chosen.text());
+    assert_eq!(told["note"], "That copy was removed by its service. This is another 4K copy.");
+    assert_eq!(Key::parse(told["copy"].as_str().unwrap()).unwrap().pick, streams[1].pick);
+}
+
+#[test]
+fn how_copies_did_is_remembered() {
+    let dir = std::env::temp_dir().join(format!("jasktv-copies-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let addons = Addons::at(&dir);
+    addons.note("add|a|movie:1|4.g.f", Did::Refused);
+    addons.note("add|a|movie:1|4.g.p", Did::Played);
+    addons.note("add|a|movie:1|4.g.x", Did::Account);
+    let again = Addons::at(&dir);
+    assert_eq!(["f", "p", "x"].map(|f| again.did(&format!("add|a|movie:1|4.g.{f}"))), [Some(Did::Refused), Some(Did::Played), None]);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

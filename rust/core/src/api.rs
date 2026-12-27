@@ -975,7 +975,7 @@ impl Api {
             live: Default::default(),
             whats_on: whats_on::WhatsOn::new(dir.join("live")),
             live_pages: Default::default(),
-            addons: Default::default(),
+            addons: addons::Addons::at(&dir),
             jellyfin: jellyfin::Jellyfin::new(dir.clone()),
             remote_media: remote_media::RemoteMedia::new(dir.join("remote-media.cache")),
             warm: warm::Warmer::default(),
@@ -1372,6 +1372,7 @@ impl Api {
             ["jellyfin", "discover"] => return Some(jellyfin::discover()),
             ["jellyfin"] => return Some((200, self.jellyfin.status(core))),
             ["addons"] => return Some((200, self.addons.status(core))),
+            ["addons", "opened"] => return Some((200, self.addons.opened(query.get("k").map_or("", String::as_str)))),
             ["addons", action] if body.is_some() => return Some(self.addons.action(core, action, body)),
             ["jellyfin", action] if body.is_some() => {
                 return Some(self.jellyfin.action(core, action, body))

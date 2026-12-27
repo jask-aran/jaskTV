@@ -79,8 +79,10 @@ impl SourcePolicy {
         } else {
             1
         };
-        // A set source comes before everything, one its service still has to fetch after.
-        let lang = if row["set"] == true { -1 } else if row["waiting"] == true { lang + 2 } else { lang };
+        // A set source comes before everything. After the rest: one larger than the user wants, one its service still has
+        // to fetch, and one that wouldn't play lately.
+        let bad = row["did"].as_str().is_some_and(|d| d != "played");
+        let lang = if row["set"] == true { -1 } else if bad { lang + 6 } else if row["waiting"] == true { lang + 4 } else if row["over"] == true { lang + 2 } else { lang };
         (
             lang,
             tier,

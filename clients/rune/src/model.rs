@@ -374,6 +374,10 @@ pub struct Source {
     pub pack: bool,
     /// An add-on's, which its service still has to fetch: playing it starts that.
     pub waiting: bool,
+    /// An add-on's: how it did when it was last opened ("played", "refused", "fetching", "broken", "passed").
+    pub did: Option<String>,
+    /// Larger than the user wants picked by itself.
+    pub over: bool,
     pub position: Option<Position>,
     pub probe: Option<Probe>,
     pub stream: bool,
@@ -598,6 +602,9 @@ pub struct Addon { pub id: String, pub name: String, pub host: String }
 #[serde(default)]
 pub struct Addons {
     pub addons: Vec<Addon>,
+    /// The largest film to pick by itself, in GB; 0 for any.
+    #[serde(rename = "largestGb")]
+    pub largest_gb: u64,
     /// Whether there is a TMDB key, which finding a title's streams needs.
     pub tmdb: bool,
 }
