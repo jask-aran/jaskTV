@@ -8,7 +8,7 @@ use std::cell::{Cell, RefCell};
 use rune::{App, AppHandle, Tx};
 use wasm_bindgen::prelude::wasm_bindgen;
 
-use crate::{Card, Dest, Playing, State};
+use crate::{Card, Dest, State};
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Layout { Desktop, Tv, Phone }
@@ -21,10 +21,8 @@ struct Scene {
     part: String,
     /// How much bigger it is drawn than on its device.
     zoom: f32,
-    /// To be used, not watched: it can have the keyboard, and sound.
+    /// To be used, not watched: it can have the keyboard.
     live: bool,
-    /// Whether it plays a film, or stops on a picture of it: one screen at a time plays.
-    film: bool,
     app: Option<AppHandle<State>>,
 }
 
@@ -41,10 +39,9 @@ fn of<R>(f: impl FnOnce(&Scene) -> R) -> Option<R> { let n = scene()?; SCENES.wi
 pub fn layout() -> Option<Layout> { of(|s| s.layout) }
 pub fn zoom() -> Option<f32> { of(|s| s.zoom) }
 pub fn part() -> Option<String> { of(|s| s.part.clone()).filter(|p| !p.is_empty()) }
-/// A scene nobody pressed plays its film without sound: a browser would refuse it otherwise.
+/// Whether it is only watched.
 pub fn quiet() -> bool { of(|s| !s.live).unwrap_or(false) }
 
-pub fn film() -> bool { of(|s| s.film).unwrap_or(true) }
 
 /// Whether the page opens scenes, so that the app doesn't open by itself.
 pub fn waits() -> bool {
@@ -73,12 +70,12 @@ pub fn open(app: App<State>, scene: Option<usize>) {
 
 /// Opens a scene in the canvas `id`. `layout`: "desktop", "tv" or "phone".
 #[wasm_bindgen]
-pub fn scene_open(id: String, layout: String, part: String, zoom: f32, live: bool, film: bool) {
+pub fn scene_open(id: String, layout: String, part: String, zoom: f32, live: bool) {
     let n = SCENES.with(|s| {
         let mut s = s.borrow_mut();
         if s.iter().any(|x| x.id == id) { return None; }
         let layout = match layout.as_str() { "tv" => Layout::Tv, "phone" => Layout::Phone, _ => Layout::Desktop };
-        s.push(Scene { id, layout, part, zoom, live, film, app: None });
+        s.push(Scene { id, layout, part, zoom, live, app: None });
         Some(s.len() - 1)
     });
     if n.is_none() { return; }
@@ -100,7 +97,7 @@ pub fn scene_zoom(id: String, zoom: f32) {
 
 /// Does one thing in a scene: goes to a page (`go`), or
 /// "next:<key>" / "previous:<key>", the highlight one along inside that; "focus:<key>", the highlight there;
-/// "pause" and "resume", its film; "scroll:<points>", the page down to there; "across:<key>:<points>", a shelf along to there; "back".
+/// "scroll:<points>", the page down to there; "across:<key>:<points>", a shelf along to there; "back".
 #[wasm_bindgen]
 pub fn scene_do(id: String, what: String) {
     with(&id, move |s, tx| {
@@ -114,8 +111,6 @@ pub fn scene_do(id: String, what: String) {
                 tx.scroll_to_glide(key, x, 0.0, rune::ScrollGlide::new().pre_jump(false))
             },
             "back" => s.back(tx),
-            "pause" => if let Some(p) = s.play.as_mut().filter(|p| p.playing()) { p.toggle(); },
-            "resume" => if film() && let Some(p) = s.play.as_mut().filter(|p| !p.playing()) { p.toggle(); tx.wake_after(std::time::Duration::from_millis(100)); },
             _ => go(s, tx, &what),
         }
     });
@@ -136,9 +131,6 @@ pub fn picture(path: &str) -> String {
     }
 }
 
-/// The film's own clip beside the page: a preview has no server to send one.
-pub fn clip(media_key: &str) -> String { format!("/site/demo/clips/{}.mp4", media_key.rsplit('|').next().unwrap_or_default()) }
-
 /// Goes to a page of the whole app, where there are no scenes (`go`).
 #[wasm_bindgen]
 pub fn demo_go(page: String) {
@@ -146,7 +138,7 @@ pub fn demo_go(page: String) {
 }
 
 /// Goes to `page`: "home", "movies", "shows", "library", "settings", "live[:<page>]", "title:<movie|show>:<id>",
-/// "sources:movie:<id>" (with its copies open), "play:<seconds>:<media key>:<title>".
+/// "sources:movie:<id>" (with its copies open).
 fn go(s: &mut State, tx: &mut Tx, page: &str) {
     s.stop(tx);
     let (what, rest) = page.split_once(':').unwrap_or((page, ""));
@@ -162,11 +154,6 @@ fn go(s: &mut State, tx: &mut Tx, page: &str) {
             s.open.clear();
             s.open.push(entry);
             if what == "sources" { s.show_sources(None); }
-        }
-        "play" => {
-            let mut p = rest.splitn(3, ':');
-            let (at, key, title) = (p.next().and_then(|a| a.parse::<f64>().ok()), p.next().unwrap_or_default(), p.next().unwrap_or_default());
-            s.play(Playing { media_key: key.into(), title: title.into(), start: at.map(|a| (a * 1000.0) as i64), ..Default::default() }, vec![]);
         }
         _ => s.select(Dest::Home, tx),
     }

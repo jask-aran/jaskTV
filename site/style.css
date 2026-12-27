@@ -5,7 +5,7 @@
   --max: 1920px; --gap: 6px; --r: 14px; --inset: clamp(24px, 3.4vw, 65px); --text: calc(16px + min(100vw, var(--max)) * .0036); --tall: min(calc(100svh - 2 * var(--gap)), 1188px); }
 * { box-sizing: border-box; }
 html { scroll-behavior: smooth; background: var(--page); color-scheme: dark; }
-body { margin: 0 auto; max-width: var(--max); padding: var(--gap); font: 400 var(--text)/1.3 Archivo, "Helvetica Neue", Arial, sans-serif; letter-spacing: -.01em; color: var(--ink); }
+body { margin: 0; padding: var(--gap); font: 400 var(--text)/1.3 Archivo, "Helvetica Neue", Arial, sans-serif; letter-spacing: -.01em; color: var(--ink); }
 h1, h2, h3, p, ul { margin: 0; padding: 0; font-size: inherit; font-weight: inherit; } ul { list-style: none; }
 a { color: inherit; }
 button { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; }
@@ -32,26 +32,30 @@ main, .half { display: grid; gap: var(--gap); }
 .phone::after { content: ""; position: absolute; z-index: 1; left: 50%; top: 1.5%; width: 5%; aspect-ratio: 1; margin-left: -2.5%; border-radius: 50%; background: radial-gradient(circle at 42% 40%, #27364d 0 14%, #0a0c10 34% 100%); box-shadow: 0 0 0 1px rgb(255 255 255 / .06); }
 .phone::before { content: ""; position: absolute; right: -14px; top: 19%; width: 4px; height: 20%; border-radius: 0 3px 3px 0; background: linear-gradient(#9a9fa4 0 62%, transparent 62% 74%, #9a9fa4 74%); }
 .screen.failed::after, .phone.failed::after { content: "The app couldn’t start in this browser."; position: absolute; inset: 0; display: grid; place-content: center; padding: 20px; text-align: center; color: var(--soft); width: auto; margin: 0; aspect-ratio: auto; border-radius: 0; background: none; box-shadow: none; }
-/* What they stand on, and the shelf under it: the same height for both. */
-.shelf { position: absolute; inset: 88cqh 0 0; background: linear-gradient(rgb(0 0 0 / .5), rgb(0 0 0 / .32)); box-shadow: 0 -1px 0 rgb(255 255 255 / .13); }
-.stand { position: absolute; left: 50%; top: calc(100% + 15px); height: calc(13cqh - 15px); width: 15cqh; margin-left: -7.5cqh; background: linear-gradient(rgb(0 0 0 / .55), transparent 45%), linear-gradient(90deg, #7b8086, #c6cacd 22%, #aeb2b7 70%, #74797f); }
-.stand::after { content: ""; position: absolute; left: -11cqh; right: -11cqh; bottom: 0; height: 1.3cqh; border-radius: 5px 5px 2px 2px; background: linear-gradient(#d5d8db, #8d9298); box-shadow: 0 6px 16px 2px rgb(0 0 0 / .55); }
-.foot { position: absolute; left: 13%; top: calc(100% + 8px); height: calc(6cqh - 8px); width: 9cqh; background: linear-gradient(#0c0d0f, #3b3f44); clip-path: polygon(44% 0, 56% 0, 100% 88%, 100% 100%, 86% 100%, 50% 26%, 14% 100%, 0 100%, 0 88%); }
-.foot.right { left: auto; right: 13%; }
 
-/* One row: the words, the computer, the TV, the phone. The monitor and the TV run off their tiles, so they can be big. */
-.hero { display: grid; gap: var(--gap); grid-template-columns: minmax(330px, 1.16fr) 1.75fr 1.65fr 1.05fr; height: var(--tall); min-height: 576px; max-height: max(672px, 62.5vw); }
-.hero > .lit { container-type: size; background: #10202a url(walls/hero.webp) 0 50% / 430% 112%; }
-.hero > .lit.telly { background-position: 52% 50%; } .hero > .lit.handset { background-position: 100% 50%; background-size: 640% 112%; }
+/* One row: the words, the computer, the TV, the phone. The three are as tall as each other and level, edge to edge.
+   --d: how tall a device is, with its frame. --phone: its tile, no wider than it needs. --big: the other two's, sharing the rest. */
+@property --words { syntax: "<length>"; inherits: true; initial-value: 0px; }
+@property --phone { syntax: "<length>"; inherits: true; initial-value: 0px; }
+@property --big { syntax: "<length>"; inherits: true; initial-value: 0px; }
+@property --d { syntax: "<length>"; inherits: true; initial-value: 0px; }
+main { container-type: inline-size; }
+/* The first row takes the whole window. The rest stops growing, and stands in the middle. */
+main > :not(.hero), footer { width: 100%; max-width: calc(var(--max) - 2 * var(--gap)); margin-inline: auto; }
+.hero { --d: calc(var(--tall) * .58); --words: clamp(300px, 17cqw, 410px); --phone: calc(var(--d) * .48 + clamp(40px, 3.4cqw, 90px)); --big: calc((100cqw - 18px - var(--words) - var(--phone)) / 2);
+  display: grid; gap: var(--gap); grid-template-columns: var(--words) var(--big) var(--big) var(--phone); height: var(--tall); min-height: 576px; }
+/* One picture behind all three, seen through the gaps. */
+.hero > .lit { background: #10202a url(walls/hero.webp) 0 50% / calc(var(--big) * 2 + var(--phone) + 12px) 100%; }
+.hero > .lit.telly { background-position-x: calc(var(--big) * -1 - 6px); } .hero > .lit.handset { background-position-x: calc(var(--big) * -2 - 12px); }
+.hero .screen { --h: calc(var(--d) - 2 * var(--rim)); top: calc(48% - var(--h) / 2); left: clamp(28px, 7%, 70px); height: var(--h); width: calc(var(--h) * var(--shape)); }
+.hero .window { --rim: 16px; --shape: calc(1240 / 780); } .hero .tv { --rim: 9px; --shape: calc(16 / 9); }
+.hero .phone { --rim: 11px; --shape: calc(412 / 860); left: calc(50% - var(--h) * 412 / 860 / 2); }
 .words { container-type: inline-size; display: flex; flex-direction: column; padding: 40px 24px 64px var(--inset); }
 .words img { margin-top: auto; } .words img, .get img { border-radius: 15px; box-shadow: 0 0 0 1px rgb(255 255 255 / .14); }
 h1 { margin-top: 38px; font-size: clamp(34px, 13.6cqw, 48px); line-height: 1.06; letter-spacing: -.035em; color: var(--soft); } h1 b { display: block; font-weight: inherit; color: var(--ink); }
 .login { align-self: flex-start; color: var(--soft); text-decoration: none; } .login:hover { color: var(--ink); }
 .words .ways { margin-top: 28px; }
-.computer .screen { left: 11cqw; top: 9cqh; height: 66cqh; width: calc(66cqh * 1240 / 780); }
-.telly .screen { left: 11cqw; top: 22cqh; height: 60cqh; width: calc(60cqh * 16 / 9); }
-.handset .screen { --w: min(80cqw, 35cqh); inset: 0; margin: auto; width: var(--w); height: calc(var(--w) * 860 / 412); }
-#doing { position: absolute; left: 11cqw; bottom: 4cqh; }
+#doing { position: absolute; left: clamp(28px, 7%, 70px); bottom: var(--inset); }
 #pause { position: absolute; right: 18px; bottom: 18px; width: 28px; height: 28px; border-radius: 50%; background: rgb(30 30 32 / .5); box-shadow: inset 0 0 0 .5px rgb(255 255 255 / .2); display: grid; place-content: center; }
 #pause::before { content: ""; width: 8px; height: 10px; border: solid #fff; border-width: 0 2.5px; } #pause.paused::before { width: 0; height: 0; border: solid transparent; border-width: 5px 0 5px 8px; border-left-color: #fff; margin-left: 2px; }
 
@@ -90,13 +94,13 @@ footer { padding: 28px var(--inset) 40px; font-size: 13px; line-height: 19px; co
 
 /* Too narrow for four: the words go over the three screens, which stay side by side. */
 @media (max-width: 1250px) {
-  .hero { height: auto; max-height: none; grid-template: auto clamp(420px, 62vw, 700px) / 1.6fr 1.5fr 1fr; }
+  .hero { --d: 36cqw; --big: calc((100cqw - 12px - var(--phone)) / 2); height: auto; grid-template: auto calc(var(--d) * 1.45) / var(--big) var(--big) var(--phone); }
   .words { grid-column: 1 / -1; padding: 28px var(--inset) 44px; } .words img { margin-top: 40px; } h1 { font-size: clamp(34px, 5cqw, 48px); max-width: 13em; }
 }
 /* On a phone, the phone, and everything in one column with the picture first. */
 @media (max-width: 800px) {
   .hero, .half { display: flex; flex-direction: column; min-height: 0; } .computer, .telly { display: none; }
-  .handset { height: 185vw; max-height: 760px; } .handset .screen { --w: min(76cqw, 41cqh); }
+  .hero { --d: min(158cqw, 660px); } .hero > .lit.handset { height: calc(var(--d) * 1.16); background-size: cover; background-position: 50%; }
   .show { order: -1; height: 72vw; min-height: 0; } .beside { padding-block: 40px; } .parts { gap: 20px; margin-top: 28px; }
   .films { min-height: 0; } .slab { min-height: 74vw; } .slab .screen { width: 170%; }
   .features li { flex-basis: calc((100% - 40px) / 2); }

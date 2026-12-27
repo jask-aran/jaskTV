@@ -17,9 +17,9 @@ const PLAYS = {
     [1800, { tv: `next:${SHELF}`, desktop: "scroll:0", phone: "scroll:0" }],
     [3200, { all: `title:${FILM}` }, "Pick a film"],
     [3400, { all: `sources:${FILM}` }, "See every copy of it"],
-    [6500, { all: "play:4:movie|home|sintel:Sintel" }, "Watch"],
     [4200, { all: "live" }, "Follow your teams"],
     [4200, { all: "live:guide" }, "See what’s on"],
+    [3400, { all: "library" }, "Keep what you love"],
   ],
   films: [[2600, { all: "movies" }], [3000, { all: "scroll:320" }], [3000, { all: "scroll:680" }], [2600, { all: "shows" }], [3000, { all: "scroll:320" }]],
   sources: [[1800, { all: `sources:${FILM}` }], [1100, { all: "next:sources-sheet" }], [1100, { all: "next:sources-sheet" }], [1100, { all: "next:sources-sheet" }], [2200, { all: "next:sources-sheet" }]],
@@ -44,13 +44,11 @@ const app = () => (program ??= (async () => {
   await init({ module_or_path: await get("default").catch(() => get("no-store")) });
 })());
 
-function open(canvas, screens = [canvas]) {
+function open(canvas) {
   if (opened.has(canvas) || !shown(canvas)) return;
   opened.add(canvas);
   const { layout, part = "" } = canvas.dataset;
-  // One screen of a section plays the film, its TV where it has one: the others stop on a picture of it.
-  const live = "live" in canvas.dataset, film = live || canvas === (screens.find((c) => c.dataset.layout === "tv") ?? screens[0]);
-  scene_open(canvas.id, layout, part, zoomOf(canvas), live, film);
+  scene_open(canvas.id, layout, part, zoomOf(canvas), "live" in canvas.dataset);
   resized.observe(canvas);
   canvas.parentElement.classList.add("open");
 }
@@ -62,18 +60,15 @@ async function play(section) {
   try {
     await app();
     const screens = $$(`#${section.id} canvas`).filter(shown), steps = PLAYS[section.dataset.play];
-    for (const c of screens) open(c, screens);
-    const tell = (what) => { for (const c of screens) scene_do(c.id, what); };
+    for (const c of screens) open(c);
     const on = () => section.dataset.seen === "yes" && !document.hidden;
     for (let i = 0; on(); i = (i + 1) % steps.length) {
       const [ms, what, words] = steps[i];
       for (const c of screens) { const w = what[c.dataset.layout] ?? what.all; if (w) scene_do(c.id, w); }
       if (words && section.id === "hero") $("#doing").textContent = words;
       await wait(ms);
-      if (paused && on()) { tell("pause"); while (paused && on()) await wait(200); tell("resume"); }
+      while (paused && on()) await wait(200);
     }
-    // Nobody sees it now: its film stops too.
-    tell("pause");
   } catch (e) {
     console.error(e);
     for (const s of $$(".screen")) s.classList.add("failed");

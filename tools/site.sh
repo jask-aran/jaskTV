@@ -8,7 +8,7 @@ cd "$(dirname "$0")/.."
 grep -q scene_open site/app/app.js || { echo "the preview is older than the page: tools/rune.sh demo" >&2; exit 1; }
 # The front page is at /, everything else under /site/: the account server has the rest of the name.
 out=build/site; rm -rf "$out"; mkdir -p "$out/site"
-cp site/index.html "$out/"; cp site/old/index.html "$out/old.html"
+cp site/index.html "$out/"
 if [ "${1:-}" != deploy ]; then
   rm -r "$out/site" "$out/index.html"; ln -s "$PWD/site" "$out/site"; ln -s "$PWD/site/index.html" "$out/index.html"
   exec python3 -m http.server "${1:-8791}" --bind 127.0.0.1 -d "$out"

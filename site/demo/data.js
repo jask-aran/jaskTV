@@ -1,5 +1,5 @@
 // What the preview's app is told. It is the real app (clients/rune, built by `tools/rune.sh demo`): it asks a server for
-// everything, and here this file answers: a few well-known titles (titles.js), Blender's open films, which can really play, and
+// everything, and here this file answers: a few well-known titles (titles.js), Blender's open films, and
 // made-up channels, programmes and clubs. Times are counted from now, so something is always on.
 const MIN = 60_000, HOUR = 60 * MIN, now = Date.now();
 const art = (slug, kind) => `/img/${slug}-${kind}.webp`;
