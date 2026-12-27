@@ -29,7 +29,7 @@ h1 { font-size: clamp(42px, 6.3vw, 92px); line-height: .96; letter-spacing: -.03
 
 /* The show: the stage stays put while the steps go by behind it. */
 .show { position: relative; }
-.stage { position: sticky; top: 0; height: 100vh; height: 100svh; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 26px; padding: 20px 24px; overflow: hidden; }
+.stage { position: sticky; top: 0; height: 100vh; height: 100svh; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 26px; padding: 20px 24px; overflow: clip; overflow-clip-margin: 120px; }
 .step { height: 100vh; }
 .step:first-of-type { margin-top: -100vh; }
 .captions { display: grid; width: min(1240px, 100%); }
