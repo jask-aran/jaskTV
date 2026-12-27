@@ -370,6 +370,8 @@ impl Prefs {
         { return Some(rune::android::files_dir()?.join("rune.json")); }
         #[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
         {
+            // A scratch profile keeps its own settings too, and leaves the real ones alone.
+            if let Some(dir) = std::env::var_os("JASKTV_CORE_DIR").filter(|d| !d.is_empty()) { return Some(PathBuf::from(dir).join("rune.json")); }
             let base = std::env::var_os("APPDATA").or_else(|| std::env::var_os("XDG_CONFIG_HOME")).map(PathBuf::from)
                 .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
             return Some(base.join("jaskTV").join("rune.json"));

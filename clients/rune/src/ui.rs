@@ -4879,8 +4879,14 @@ fn home_dest_page(s: &State, w: f32, _h: f32) -> El {
         };
         page = page.child(col().key(line).w_full().gap(8.0).child(heading).child(carousel_el));
     } else if !s.syncing.settling && s.watching.is_empty() && s.library.as_ref().is_none_or(|lib| lib.watchlist.is_empty()) {
-        let note = if s.library.is_none() { "Loading your viewing activity…" } else { "Nothing to watch yet. Browse Movies or Shows to get started." };
+        // With no source there is nothing to browse either.
+        let bare = s.playlists.as_ref().is_some_and(|p| p.is_empty()) && s.homes.iter().all(|h| h.as_ref().is_some_and(|h| h.shelves.is_empty() && h.all.is_empty()));
+        let note = if s.library.is_none() { "Loading your viewing activity…" } else if bare { "Nothing to watch yet." } else { "Nothing to watch yet. Browse Movies or Shows to get started." };
         page = page.child(label(note, 15.0, 400.0, c(DIM)).wrap().max_w((w - page_start() - content_inset() - right_pad()).max(120.0)).pl(page_start() + content_inset()));
+        if bare && s.library.is_some() {
+            page = page.child(row().pl(page_start() + content_inset()).child(pill("Add a source", &icons::PLUS, true).key("home-add-source").tv()
+                .on_press(|s: &mut State, tx: &mut Tx| s.open_settings(settings::Page::Sources, tx))));
+        }
     }
     page
 }
@@ -5261,9 +5267,10 @@ fn title_badges(s: &State, card: &Card, page: Option<&TitlePage>, d: Option<&Det
             .child(label(score, 13.5, 600.0, Color::WHITE))
     };
     if let Some(score) = d.and_then(|d| d.tmdb_score).or(card.rating).or(info.rating).filter(|r| *r > 0.0) {
-        line = line.child(rating_pill("TMDB", c(0x01B4E4), format!("{score:.1}")));
+        let imdb = d.is_some_and(|d| d.rated_by.as_deref() == Some("IMDb"));
+        line = line.child(if imdb { rating_pill("IMDb", c(0xF5C518), format!("{score:.1}")) } else { rating_pill("TMDB", c(0x01B4E4), format!("{score:.1}")) });
     }
-    if let Some(imdb) = d.and_then(|d| d.imdb.as_ref()).and_then(|id| s.imdb_scores.get(id)).and_then(|score| score.as_ref()) {
+    if let Some(imdb) = d.filter(|d| d.rated_by.is_none()).and_then(|d| d.imdb.as_ref()).and_then(|id| s.imdb_scores.get(id)).and_then(|score| score.as_ref()) {
         line = line.child(rating_pill("IMDb", c(0xF5C518), imdb.clone()));
     }
     line

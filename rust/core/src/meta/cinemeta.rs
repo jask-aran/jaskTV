@@ -60,6 +60,7 @@ fn title(m: &Value, show: bool, id: i64, query: &str, now: &str) -> Value {
     out["genres"] = json!(genres);
     out["images"] = images(m);
     out["imdb_id"] = m["imdb_id"].clone();
+    out["rated_by"] = json!("IMDb");
     out["external_ids"] = json!({ "imdb_id": m["imdb_id"] });
     if !show {
         out["runtime"] = json!(minutes);
@@ -200,6 +201,7 @@ mod tests {
         assert!(l["poster_path"].as_str().unwrap().contains("/poster/medium/"));
         let t = title(&m, true, 1399, "append_to_response=external_ids,season/1&x=1", "2026-12-27");
         assert_eq!((t["number_of_seasons"].as_i64(), t["episode_run_time"][0].as_i64(), t["external_ids"]["imdb_id"].as_str(), t["status"].as_str()), (Some(1), Some(57), Some("tt1"), Some("Returning Series")));
+        assert_eq!(t["rated_by"], "IMDb");
         assert_eq!(t["season/1"]["episodes"].as_array().unwrap().iter().map(|e| e["name"].as_str().unwrap()).collect::<Vec<_>>(), ["One", "Two"]);
         assert_eq!(t["next_episode_to_air"]["episode_number"], 2);
         assert!(listed(&json!({ "imdb_id": "tt2", "name": "No id of TMDB's" }), false).is_none());

@@ -295,6 +295,8 @@ pub struct Details {
     pub age_rating: Option<String>,
     pub runtime: Option<i64>,
     pub tmdb_score: Option<f64>,
+    /// Whose [tmdb_score] is, when it isn't TMDB's: "IMDb" with no TMDB key.
+    pub rated_by: Option<String>,
     pub votes: Option<i64>,
     pub genres: Vec<String>,
     pub cast: Vec<Person>,

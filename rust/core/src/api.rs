@@ -256,9 +256,16 @@ struct Words {
 /// Titles whose playlist gives them no TMDB id go by one from here on up, made of their name. TMDB has none so high.
 const MADE_UP: i64 = 1 << 44;
 
+/// The tag a provider puts before a name: "4K-SC" of "4K-SC - A Film". Capitals and digits, and no space.
+fn tag(raw: &str) -> Option<(&str, &str)> {
+    let (tag, rest) = raw.trim_start().split_once(" - ")?;
+    let short = tag.len() <= 10 && tag.bytes().any(|b| b.is_ascii_uppercase()) && tag.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b"-+=/|".contains(&b));
+    (short && !rest.trim().is_empty()).then_some((tag, rest))
+}
+
 /// "EN - Get Smart (1965) (US)" as its title and its year.
 fn name_and_year(raw: &str) -> (String, Option<i64>) {
-    let whole = clean_title(raw);
+    let whole = clean_title(tag(raw).map_or(raw, |(_, rest)| rest));
     let year = whole.match_indices('(').find_map(|(i, _)| {
         let inside = whole[i + 1..].split(')').next()?.trim();
         Some((i, inside.parse::<i64>().ok().filter(|y| inside.len() == 4 && (1880..=2100).contains(y))?))
@@ -291,7 +298,7 @@ impl Words {
             overview: words(&self.plot),
             genres: text(&self.genre).split([',', '/']).map(|g| g.trim().to_string()).filter(|g| !g.is_empty()).take(4).collect(),
             rating: text(&self.rating).parse::<f64>().ok().filter(|r| *r > 0.0 && *r <= 10.0),
-            nsfw: num(&self.is_adult) == 1,
+            nsfw: num(&self.is_adult) == 1 || tag(&text(&self.name)).is_some_and(|(t, _)| t.contains("XXX")),
             ..Default::default()
         })
     }
@@ -3559,6 +3566,10 @@ impl Api {
 
     fn rankings(&self, core: &Core, shows: bool) -> Arc<Vec<(&'static str, Vec<i64>)>> {
         let kind = if shows { "shows" } else { "movies" };
+        // Nobody to ask.
+        if core.tmdb_key().is_empty() && !self.addons.has(core) {
+            return Arc::new(ranking_lists(shows).iter().map(|(name, _)| (*name, Vec::new())).collect());
+        }
         if let Some((at, r)) = self.rankings.lock().unwrap().get(kind) {
             // One that came back without all its lists is asked for again soon.
             let keep = if r.iter().all(|(_, ids)| !ids.is_empty()) { 6 * 3600 } else { 300 };
@@ -5791,7 +5802,7 @@ fn details(core: &Core, show: bool, id: i64) -> Option<Value> {
         "year": o[if show { "first_air_date" } else { "release_date" }].as_str().and_then(|d| d.get(..4)).and_then(|y| y.parse::<i64>().ok()),
         "tagline": s(&o["tagline"]), "overview": s(&o["overview"]), "ageRating": certification,
         "runtime": if show { o["episode_run_time"][0].as_i64() } else { o["runtime"].as_i64().filter(|r| *r > 0) },
-        "tmdbScore": o["vote_average"].as_f64().filter(|v| *v > 0.0), "votes": o["vote_count"],
+        "tmdbScore": o["vote_average"].as_f64().filter(|v| *v > 0.0), "votes": o["vote_count"], "ratedBy": o["rated_by"],
         "genres": o["genres"].as_array().into_iter().flatten().filter_map(|g| s(&g["name"])).collect::<Vec<_>>(),
         "originalLanguage": o["original_language"].as_str().filter(|x| !x.trim().is_empty()), "nsfw": o["adult"].as_bool().unwrap_or(false),
         "cast": cast, "crew": crew,
@@ -6585,7 +6596,7 @@ mod browse_tests {
 
     #[test]
     fn a_playlist_describes_its_own_titles() {
-        for (raw, title, year) in [("EN - Saipan  (2025)", "Saipan", Some(2025)), ("EN - Get Smart (1965) (US)", "Get Smart", Some(1965)), ("Plain", "Plain", None), ("(500) Days of Summer (2009)", "(500) Days of Summer", Some(2009))] {
+        for (raw, title, year) in [("EN - Saipan  (2025)", "Saipan", Some(2025)), ("EN - Get Smart (1965) (US)", "Get Smart", Some(1965)), ("Plain", "Plain", None), ("4K-SC - A Film (2024)", "A Film", Some(2024)), ("DOC-S - Emily - A Life", "Emily - A Life", None), ("Alien - Romulus", "Alien - Romulus", None), ("(500) Days of Summer (2009)", "(500) Days of Summer", Some(2009))] {
             assert_eq!(name_and_year(raw), (title.to_string(), year), "{raw}");
         }
         let words = |v: Value| serde_json::from_value::<Words>(v).unwrap();
@@ -6596,6 +6607,7 @@ mod browse_tests {
         assert!(one.tmdb >= MADE_UP && one.tmdb == two.tmdb && one.tmdb < 1 << 53, "the same id each time, and one a browser can hold");
         assert_eq!((one.backdrop.as_deref(), one.genres.len(), one.overview.as_deref()), (Some("https://i.example/b.jpg"), 2, Some("Things happen.")));
         assert!(words(json!({ "name": null })).info(false).is_none());
+        assert!(words(json!({ "name": "XXX - Something" })).info(false).unwrap().nsfw);
     }
 
     fn login(uid: &str) -> Login {
