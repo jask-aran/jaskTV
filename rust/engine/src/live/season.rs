@@ -4,7 +4,7 @@
 use super::circuits::{self, Circuits, Whereabouts};
 use super::events::{date, days, utc, Shape, Side, Sport, DAY};
 use super::names::title_word;
-use super::schedule::{id, list, month_feeds, owned, parse, racing, read_tables, side, text, About, Feed, Table};
+use super::schedule::{id, list, month_feeds, owned, parse, read_tables, side, text, About, Feed, Table};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -146,6 +146,33 @@ fn unsponsored(r: &Round, known: &[String]) -> String {
     place.cloned().unwrap_or_else(|| r.at.place(title))
 }
 
+/// A Formula 1 year's sessions from the first of its calendars that has them, each race by its place and not its sponsor.
+pub fn race_days(sport: &Sport, year: i64, copy: &dyn Fn(&str) -> Option<Vec<u8>>, now: i64) -> Vec<super::events::SportEvent> {
+    let read = |f: &Feed| parse(sport, &copy(&f.name)?, now).filter(|e| !e.is_empty());
+    let mut all = calendar_feeds(sport, year).iter().find_map(read).unwrap_or_default();
+    let names: HashMap<String, String> = year_rounds(sport, year, copy, now).into_iter().map(|r| (r.key, r.title)).collect();
+    for e in &mut all {
+        if let (Some(place), Some(session)) = (e.meeting.as_ref().and_then(|m| names.get(m)), &e.session) {
+            e.title = format!("{place} Grand Prix · {session}");
+        }
+    }
+    all
+}
+
+/// When each of a round's sessions is, as its calendar has them.
+pub(super) fn sessions(sport: &Sport, year: i64, r: &Round, copy: &dyn Fn(&str) -> Option<Vec<u8>>, now: i64) -> Vec<super::round::Session> {
+    let read = |f: &Feed| {
+        // MotoGP's rounds go by their days alone.
+        let own = |e: &super::events::SportEvent| if r.key.is_empty() { (r.start - DAY..=r.end + DAY).contains(&e.start) } else { e.meeting.as_deref().unwrap_or(&e.id) == r.key };
+        let mine: Vec<_> = parse(sport, &copy(&f.name)?, now)?.into_iter().filter(own).collect();
+        (!mine.is_empty()).then_some(mine)
+    };
+    let mut out: Vec<super::round::Session> = calendar_feeds(sport, year).iter().find_map(read).unwrap_or_default().into_iter()
+        .map(|e| super::round::Session { name: e.session.clone().unwrap_or_else(|| "Race".into()), start: e.start }).collect();
+    out.sort_by_key(|s| s.start);
+    out
+}
+
 /// The rest of what a season is made from, but for a league's playoffs ([`playoff_feeds`]), whose days are among it.
 pub fn feeds(sport: &Sport, year: i64) -> Vec<Feed> {
     let key = sport.key;
@@ -230,7 +257,7 @@ pub fn parts(sport: &Sport, year: i64, copy: &dyn Fn(&str) -> Option<Vec<u8>>) -
 }
 
 /// "Monaco Grand Prix" and "NASCAR Cup Series at Miami" by their places.
-fn place(name: &str) -> String {
+pub(super) fn place(name: &str) -> String {
     let cut = name.strip_suffix(" Grand Prix").or_else(|| [" at ", "Grand Prix of "].iter().find_map(|w| name.split_once(w)).map(|(_, p)| p));
     cut.unwrap_or(name).trim().to_string()
 }
@@ -242,8 +269,7 @@ fn rounds(sport: &Sport, calendar: &[u8], results: Option<&[u8]>, now: i64) -> O
     }
     let winners = winners(sport, results.unwrap_or(calendar));
     let places = whereabouts(sport, &v);
-    // ESPN's Formula 1, read as its other racing.
-    let events = if sport.key == "f1" && v["events"].is_array() { racing(sport, &v) } else { parse(sport, calendar, now)? };
+    let events = parse(sport, calendar, now)?;
     let mut out: Vec<(String, Round)> = Vec::new();
     for mut e in events {
         e.settle(now);
@@ -274,7 +300,7 @@ fn rounds(sport: &Sport, calendar: &[u8], results: Option<&[u8]>, now: i64) -> O
 }
 
 /// ESPN's photograph of a fighter, by their side's id ("ufc:4236504").
-fn face(side: &str) -> Option<String> {
+pub(super) fn face(side: &str) -> Option<String> {
     let id = side.rsplit(':').next()?;
     Some(format!("https://a.espncdn.com/combiner/i?img=/i/headshots/mma/players/full/{id}.png&w=350&h=254"))
 }
@@ -292,6 +318,8 @@ fn dress(rounds: &mut [Round], circuits: Option<&[u8]>) {
     let circuits = circuits.map(Circuits::read);
     for r in rounds {
         r.outline = circuits.as_ref().and_then(|c| c.outline(&r.at));
+        // What it has for Miami is a picture of the track in Austin.
+        if r.title == "Miami" { continue; }
         // Its own names for some: "Saudi_Arabia", and two countries by their other names.
         let country = r.at.country.as_deref().unwrap_or("");
         let other = match country { "UK" | "United Kingdom" => "Great Britain", "Türkiye" => "Turkey", c => c };

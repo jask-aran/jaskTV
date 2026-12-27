@@ -23,6 +23,7 @@ pub mod identity;
 pub mod lineup;
 pub mod more;
 pub mod names;
+pub mod round;
 pub mod schedule;
 pub mod season;
 

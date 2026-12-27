@@ -119,6 +119,7 @@ pub(super) fn page(s: &State, w: f32, h: f32) -> El {
         // Not to be chosen again on a new device: they're in the account, which is on its way.
         return if s.syncing.settling && !s.syncing.late { scroll_page(p, 18.0).child(blank(p, "Getting the sports you follow…")) } else { nothing_followed(s, p) };
     }
+    if let Some(at) = g.round.as_ref() { return super::season::round_page(s, p, at); }
     let mut page = scroll_page(p, if p.phone() { 14.0 } else { 18.0 }).child(top(s, p));
     // A month and a season are asked for by themselves, and don't wait for this week's games.
     if let Some(words) = waiting(g).filter(|_| g.span == Span::Week || !g.sport.loaded) { return page.child(blank(p, words)); }
@@ -187,7 +188,7 @@ fn quiet_week(s: &State, p: Page, words: &str) -> El {
     let season = info.filter(|i| i.season).map(|i| row().child(pick("see-season".into(), &format!("See the {} season", i.label), false).stop().on_press(|s: &mut State, tx: &mut Tx| go_span(s, Span::Season, tx))));
     let page = col().w(p.width).pt(18.0).gap(14.0).child(label(words, 14.5, 400.0, c(DIM)).wrap());
     match next {
-        Some((info, r)) => page.child(super::season::next_round(s, p, info, r)).children(season),
+        Some((info, (n, r))) => page.child(super::season::next_round(s, p, info, r, (0, n))).children(season),
         None => page.children(season).children(after_that(s, p)),
     }
 }
@@ -968,7 +969,7 @@ fn after_that(s: &State, p: Page) -> Option<El> {
     let mut undated: Vec<String> = Vec::new();
     // A season's rounds are out before the days the schedule goes to.
     let mut later: Vec<(&Later, Option<i64>, Option<String>)> = later.into_iter().map(|l| match (l.start, g.next_round(&l.sport)) {
-        (None, Some(r)) => (l, Some(r.start), Some(r.title.clone())),
+        (None, Some((_, r))) => (l, Some(r.start), Some(r.title.clone())),
         _ => (l, l.start, l.title.clone()),
     }).collect();
     later.sort_by_key(|l| l.1.unwrap_or(i64::MAX));

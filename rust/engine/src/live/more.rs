@@ -115,7 +115,7 @@ const F1_ORDERS: [(&str, &str); 2] = [("results", "results"), ("sprints", "sprin
 const PAGE: usize = 100;
 
 /// Every line of those pages, by its round, or none while a page is missing.
-fn f1_orders(year: i64, name: &str, of: &str, copy: Copy) -> Option<Vec<(String, Value)>> {
+pub(super) fn f1_orders(year: i64, name: &str, of: &str, copy: Copy) -> Option<Vec<(String, Value)>> {
     let mut out = Vec::new();
     let mut pages = 1;
     let mut n = 0;
@@ -303,6 +303,19 @@ fn summed(each: &[f64]) -> Vec<f64> {
     each.iter().scan(0.0, |sum, p| { *sum += p; Some(*sum) }).collect()
 }
 
+/// The order MotoGP's race of a round finished in.
+pub(super) fn motogp_order(year: i64, r: &Round, copy: Copy) -> Option<Value> {
+    let e = motogp_events(year, copy).into_iter().find(|e| motogp_at(e, r))?;
+    let (_, n) = motogp_races(&id(&e["id"]), copy).into_iter().find(|x| x.0)?;
+    json(copy, &format!("motogp-order-{n}"))
+}
+
+/// Whether an event of its results is a round of its calendar: they start within a day of each other.
+fn motogp_at(e: &Value, r: &Round) -> bool {
+    let day = text(&e["date_start"]).and_then(|d| d.get(..10)).unwrap_or("");
+    super::events::utc(&format!("{day}T12:00Z")).is_some_and(|d| (r.start - d).abs() <= DAY)
+}
+
 /// MotoGP's championship, added up from its races and sprints.
 fn motogp(year: i64, s: &mut Season, copy: Copy) {
     #[derive(Default)]
@@ -310,7 +323,6 @@ fn motogp(year: i64, s: &mut Season, copy: Copy) {
     let mut riders: HashMap<String, Rider> = HashMap::new();
     let mut held = Vec::new();
     for e in motogp_events(year, copy) {
-        let day = text(&e["date_start"]).and_then(|d| d.get(..10)).unwrap_or("").to_string();
         let races = motogp_races(&id(&e["id"]), copy);
         let orders: Vec<(bool, Value)> = races.iter().filter_map(|(race, n)| Some((*race, json(copy, &format!("motogp-order-{n}"))?))).collect();
         // Half an event would put the table wrong.
@@ -335,7 +347,7 @@ fn motogp(year: i64, s: &mut Season, copy: Copy) {
             }
             podium.sort();
             if *race {
-                if let Some(r) = s.rounds.iter_mut().find(|r| super::events::utc(&format!("{day}T12:00Z")).is_some_and(|d| (r.start - d).abs() <= DAY)) {
+                if let Some(r) = s.rounds.iter_mut().find(|r| motogp_at(&e, r)) {
                     r.podium = podium.into_iter().map(|p| p.1).collect();
                     r.winner = r.podium.first().cloned();
                 }

@@ -13,13 +13,18 @@ const GOLD: u32 = 0xF0B429;
 const WIDEST: f32 = 1560.0;
 
 /// Something to do with one sport's calendar.
-struct Entry<'a> { sport: &'a str, title: String, from: i64, to: i64, over: bool, round: Option<&'a Round> }
+/// `at`: the season it's in, and which of its rounds it is, where it's one.
+struct Entry<'a> { sport: &'a str, title: String, from: i64, to: i64, over: bool, round: Option<&'a Round>, at: (i64, Option<usize>) }
+
+/// A round's page: which one (sport, seasons back, place in its season), and what it was opened from.
+#[derive(Clone, Default)]
+pub(super) struct Opened { pub at: (String, i64, usize), pub from: Span, pub only: Option<String>, pub key: String, pub y: f32 }
 
 impl Guide {
     /// Whether what a sport's season has next is still being asked for.
     pub(super) fn season_unread(&self, sport: &str) -> bool { self.sport_info(sport).is_some_and(|i| i.season) && self.season(sport, 0).is_none() }
     /// The next of a sport's rounds, where its season is one of rounds and has been read.
-    pub(super) fn next_round(&self, sport: &str) -> Option<&Round> { self.season(sport, 0)?.rounds.iter().find(|r| !r.over) }
+    pub(super) fn next_round(&self, sport: &str) -> Option<(usize, &Round)> { self.season(sport, 0)?.rounds.iter().enumerate().find(|r| !r.1.over) }
     fn season(&self, sport: &str, back: i64) -> Option<&Season> { self.seasons.get(&(sport.to_string(), back))?.1.as_ref() }
     fn season_sports(&self) -> impl Iterator<Item = &SportInfo> { self.sport.followed.iter().filter_map(move |k| self.sport_info(k)).filter(|i| i.season) }
     /// The seasons the page shows: a sport's and the one before, which the way back opens on; or for a year, the two in it.
@@ -36,9 +41,9 @@ impl Guide {
         for info in self.season_sports() {
             for back in [self.season_back, self.season_back - 1] {
                 let Some(x) = self.season(&info.key, back) else { continue };
-                out.extend(x.rounds.iter().map(|r| Entry { sport: &info.key, title: r.title.clone(), from: day_of(r.start), to: day_of(r.end), over: r.over, round: Some(r) }));
+                out.extend(x.rounds.iter().enumerate().map(|(n, r)| Entry { at: (back, Some(n)), sport: &info.key, title: r.title.clone(), from: day_of(r.start), to: day_of(r.end), over: r.over, round: Some(r) }));
                 // A league's first games are its season's start; the rest of its parts go by their names.
-                out.extend(x.parts.iter().enumerate().map(|(n, p)| Entry { sport: &info.key, title: match p.name.as_str() { "Playoffs" => format!("{} playoffs start", info.label), "Play-In" => format!("{} Play-In starts", info.label), _ if n == 0 => format!("{} season starts", info.label), stage => format!("{}: {stage}", info.label) }, from: day_of(p.start), to: day_of(p.start), over: p.start < self.now, round: None }));
+                out.extend(x.parts.iter().enumerate().map(|(n, p)| Entry { at: (back, None), sport: &info.key, title: match p.name.as_str() { "Playoffs" => format!("{} playoffs start", info.label), "Play-In" => format!("{} Play-In starts", info.label), _ if n == 0 => format!("{} season starts", info.label), stage => format!("{}: {stage}", info.label) }, from: day_of(p.start), to: day_of(p.start), over: p.start < self.now, round: None }));
             }
         }
         out.retain(|e| e.to >= from && e.from < to);
@@ -51,7 +56,7 @@ impl Guide {
 fn go_to(s: &mut State, sport: &str, day: i64, tx: &mut Tx) {
     let (today, p) = (s.live.today(), s.live_width());
     s.live.only = Some(sport.to_string());
-    (s.live.chosen, s.live.over) = (None, None);
+    (s.live.chosen, s.live.over, s.live.round) = (None, None, None);
     if p.phone() && !s.live.is_meeting(sport) {
         let mut ahead = 0;
         while month_first(today, ahead) > day { ahead -= 1; }
@@ -73,6 +78,40 @@ fn goes(s: &State, e: El, sport: &str, day: i64) -> El {
     if !can_go(s, day) { return if on_tv() { e.stop() } else { e }; }
     let sport = sport.to_string();
     e.cursor(Cursor::Pointer).stop().on_press(move |s: &mut State, tx: &mut Tx| go_to(s, &sport, day, tx))
+}
+
+/// A press that opens a round's page, or a league's season where it's one of its stages.
+fn opens(e: El, sport: &str, (back, n): (i64, Option<usize>), key: String) -> El {
+    let sport = sport.to_string();
+    e.cursor(Cursor::Pointer).stop().on_press(move |s: &mut State, tx: &mut Tx| match n {
+        Some(n) => open_round(s, (sport.clone(), back, n), key.clone(), tx),
+        None => {
+            (s.live.only, s.live.season_back, s.live.span) = (Some(sport.clone()), back.max(0), Span::Season);
+            land(tx, "season-back".into());
+            tx.scroll_to_y("page", 0.0);
+            tx.instant();
+        }
+    })
+}
+
+/// One of the year's: a round's page, the days a league's part starts on, or its season where those are too far off.
+fn entry(s: &State, b: El, e: &Entry, key: String) -> El {
+    if e.at.1.is_none() && can_go(s, e.to) { goes(s, b, e.sport, e.to) } else { opens(b, e.sport, e.at, key) }
+}
+
+fn open_round(s: &mut State, at: (String, i64, usize), key: String, tx: &mut Tx) {
+    // This week's is where the ways to watch it are.
+    let today = s.live.today();
+    let days = s.live.season(&at.0, at.1).and_then(|x| x.rounds.get(at.2)).map(|r| (day_of(r.start), day_of(r.end)));
+    if let Some((first, last)) = days.filter(|d| d.0 < today + 7 && d.1 >= today && s.live.busy(&at.0)) { return go_to(s, &at.0, first.max(today).min(last), tx); }
+    let g = &mut s.live;
+    let (from, only, key, y) = match &g.round { Some(o) => (o.from, o.only.clone(), o.key.clone(), o.y), None => (g.span, g.only.clone(), key, g.page_y) };
+    g.over = None;
+    g.round = Some(Opened { at, from, only, key, y });
+    s.load_round();
+    land(tx, "live-back".into());
+    tx.scroll_to_instant("page", 0.0, 0.0);
+    tx.instant();
 }
 
 /// Results are kept back while scores are hidden, until they're asked for.
@@ -116,7 +155,7 @@ pub(super) fn season_page(s: &State, p: Page) -> El {
         page = page.children(track);
         if !p.phone() { return page.children(table).child(rounds); }
         // A phone opens with the next one.
-        let next = x.rounds.iter().find(|r| !r.over).map(|r| next_round(s, p, info, r));
+        let next = x.rounds.iter().enumerate().find(|r| !r.1.over).map(|(n, r)| next_round(s, p, info, r, (g.season_back, n)));
         let rounds = col().gap(12.0).child(label(if info.meeting { "Races" } else { "Events" }, 18.0, 700.0, c(INK))).child(rounds);
         return page.children(next).children(table).child(rounds);
     }
@@ -155,6 +194,119 @@ fn head(s: &State, p: Page, title: &str, sub: Option<String>) -> El {
 
 // ---- races and cards -----------------------------------------------------------------------------------------------------
 
+/// One round, whenever it is: a race's sessions, or how it finished and who won it before; a card's fights.
+pub(super) fn round_page(s: &State, p: Page, o: &Opened) -> El {
+    let g = &s.live;
+    let (sport, back, n) = &o.at;
+    let page = scroll_page(p, if p.phone() { 14.0 } else { 18.0 });
+    let turn = |key: &'static str, to: Option<usize>, face, name: &'static str| {
+        let at = to.map(|to| (sport.clone(), *back, to));
+        el().key(key).size(44.0, 44.0).radius(22.0).center().fill(white(0.1)).hover_fill(white(0.18)).press_fill(white(0.26)).opacity(if at.is_some() { 1.0 } else { 0.35 }).cursor(Cursor::Pointer).label(name).child(icon(face, 17.0).color(Color::WHITE))
+            .stop().on_press(move |s: &mut State, tx: &mut Tx| if let Some(at) = at.clone() { open_round(s, at, String::new(), tx); land(tx, key.into()); })
+    };
+    let (Some(info), Some(x)) = (g.sport_info(sport), g.season(sport, *back)) else { return page.child(row().child(back_button(false))).child(blank(p, "Loading…")) };
+    let Some(r) = x.rounds.get(*n) else { return page.child(row().child(back_button(false))).child(blank(p, "It isn’t in the calendar any more.")) };
+    remote_row(s, "round-top".into(), vec!["live-back".into(), "round-before".into(), "round-after".into()], Some("live-back".into()), None);
+    let top = row().w(p.width).gap(12.0).items_center().child(back_button(false)).child(label(format!("{} {}", info.label, x.label), 16.0, 650.0, c(INK)).truncate().grow(1.0).shrink())
+        .children(info.meeting.then(|| label(format!("Round {} of {}", n + 1, x.rounds.len()), 13.5, 400.0, c(DIM))).filter(|_| !p.phone()))
+        .child(turn("round-before", n.checked_sub(1), &icons::CHEVRON_LEFT, "The one before")).child(turn("round-after", (n + 1 < x.rounds.len()).then_some(n + 1), &icons::CHEVRON_RIGHT, "The one after"));
+    let p = p.within(WIDEST);
+    let (first, last) = (day_of(r.start), day_of(r.end));
+    let ahead = first - g.today();
+    let soon = match ahead { _ if r.over => None, n if n <= 0 => Some("On now".to_string()), 1 => Some("Tomorrow".into()), n => Some(format!("In {n} days")) };
+    let kept = hidden(s);
+    let won = r.winner.clone().filter(|_| !kept);
+    // A card is one evening, and starts at an hour.
+    let when = if info.meeting || r.over { range(first, last) } else { format!("{} {}, {}", weekday(first), date_long(first), clock(r.start)) };
+    let (h, words, art) = if p.phone() { (220.0, 26.0, 84.0) } else { (270.0, 38.0, 120.0) };
+    // Who won it last is in the list under it; where it is isn't. A card's own are its main fight's.
+    let mut card = r.clone();
+    if info.meeting { card.last_winner = None; }
+    if let Some(b) = g.round_details.get(&o.at).and_then(|h| h.1.as_ref()?.bouts.first()).filter(|_| card.faces.is_empty()) { card.faces = b.sides.iter().filter_map(|f| f.photo.clone()).collect(); }
+    let h = if card.pictured() { h } else { 140.0 };
+    let hero = photo_card(s, &card, 18.0, col().key("round-hero").w(p.width).h(h).px(if p.phone() { 16.0 } else { 24.0 }).py(if p.phone() { 14.0 } else { 20.0 }).radius(18.0))
+        .child(row().w_full().gap(10.0).items_center().child(image(s, info.logo.as_deref(), 34.0, 20.0)).children(soon.map(|t| tag(&t, 0xEFECE6, Color::BLACK))).child(label(when, 14.0, 600.0, white(0.92)).truncate()))
+        .child(card_foot(s, &card, words, art, won, true));
+    let mut page = page.child(top).child(hero);
+    // Where last week's and last month's are, with whatever there is to watch of them.
+    let week = (r.over && can_go(s, last)).then(|| { let (sport, day) = (sport.clone(), last); pick("round-week".into(), "Show that week", false).stop().on_press(move |s: &mut State, tx: &mut Tx| go_to(s, &sport, day, tx)) });
+    let show = (kept && r.over).then(|| pick(SHOWN.into(), "Show results", false).stop().on_press(|s: &mut State, tx: &mut Tx| { s.live.more.insert(SHOWN.into()); land(tx, "live-back".into()); tx.instant(); }));
+    if week.is_some() || show.is_some() {
+        remote_row(s, "round-ways".into(), show.iter().map(|_| SHOWN.to_string()).chain(week.iter().map(|_| "round-week".to_string())).collect(), None, None);
+        page = page.child(row().gap(10.0).children(show).children(week));
+    }
+    let held = g.round_details.get(&o.at);
+    let Some(d) = held.and_then(|h| h.1.as_ref()) else {
+        return page.child(blank(p, if held.is_some_and(|h| h.0 > 0.0) { "Couldn’t load the rest. Retrying…" } else { "Loading…" }).h(120.0));
+    };
+    let split = p.width >= 900.0;
+    let (left, right) = if split { (((p.width - 40.0) * 0.6).floor(), ((p.width - 40.0) * 0.4).floor()) } else { (p.width, p.width) };
+    let title = |t: &str| label(t.to_string(), 18.0, 700.0, c(INK));
+    let list = |w: f32, name: &'static str, rows: Vec<El>| {
+        for n in 0..rows.len() { remote_row(s, format!("{name}-{n}"), vec![format!("{name}-{n}")], None, None); }
+        col().w(w).children(rows.into_iter().enumerate().map(|(n, b)| {
+            let b = b.key(format!("{name}-{n}")).w(w).px(6.0).gap(12.0).items_center().radius(8.0).child(el().pin(None, Some(0.0), Some(0.0), Some(0.0)).h(1.0).fill(white(0.1)));
+            if on_tv() { b.stop() } else { b }
+        }))
+    };
+    let mut main: Vec<El> = Vec::new();
+    if !d.bouts.is_empty() {
+        main.push(title("Fights"));
+        main.push(list(p.width.min(980.0), "bout", d.bouts.iter().map(|b| bout(s, b, p.width.min(980.0) - 12.0, kept)).collect()));
+        return page.child(col().w(p.width).gap(8.0).children(main));
+    }
+    if r.over && !kept && !d.order.is_empty() {
+        main.push(title("Result"));
+        main.push(list(left, "place", d.order.iter().enumerate().map(|(n, f)| {
+            row().h(48.0).child(label((n + 1).to_string(), 13.5, 500.0, c(DIM)).w(22.0))
+                .child(col().grow(1.0).shrink().gap(2.0).child(label(f.name.clone(), 14.5, 650.0, c(INK)).truncate()).children(f.team.clone().map(|t| label(t, 12.0, 400.0, c(DIM)).truncate())))
+                .children(f.note.clone().map(|t| label(t, 13.0, 400.0, c(0xD9D5D0)))).children(f.points.clone().filter(|t| t != "0").map(|t| label(format!("{t} pts"), 13.0, 650.0, c(INK))))
+        }).collect()));
+    }
+    if !r.over && !d.sessions.is_empty() {
+        main.push(title("Sessions"));
+        main.push(list(left, "session-at", d.sessions.iter().map(|x| {
+            let day = day_of(x.start);
+            row().h(50.0).child(label(format!("{} {}", &weekday(day)[..3], date_short(day)), 13.5, 400.0, c(DIM)).w(86.0)).child(label(x.name.clone(), 15.0, 650.0, c(INK)).truncate().grow(1.0).shrink())
+                .child(label(clock(x.start), 14.5, 600.0, c(INK)))
+        }).collect()));
+    } else if !r.over && !d.partial {
+        main.push(label(if info.meeting { "The race’s times aren’t out yet." } else { "The fights aren’t out yet." }, 14.5, 400.0, c(DIM)).wrap());
+    }
+    let mut side: Vec<El> = Vec::new();
+    let facts: Vec<(&str, &String)> = [("Pole position", &r.pole), ("Fastest lap", &r.fastest)].into_iter().filter_map(|(n, x)| Some((n, x.as_ref()?))).filter(|_| r.over && !kept).collect();
+    if !facts.is_empty() {
+        side.push(row().w(right).gap(24.0).children(facts.into_iter().map(|(n, who)| col().grow(1.0).flex_basis(0.0).gap(3.0).child(label(n, 12.5, 400.0, c(DIM))).child(label(who.clone(), 15.0, 650.0, c(INK)).wrap()))));
+    }
+    if !d.winners.is_empty() && !kept {
+        side.push(title("Won here before"));
+        side.push(list(right, "past", d.winners.iter().map(|w| {
+            row().h(44.0).child(label(w.year.clone(), 13.5, 400.0, c(DIM)).w(44.0)).child(label(w.name.clone(), 14.5, 650.0, c(INK)).truncate().grow(1.0).shrink()).children(w.team.clone().map(|t| label(t, 13.0, 400.0, c(DIM)).truncate()))
+        }).collect()));
+    }
+    let column = |w: f32, all: Vec<El>| col().w(w).gap(8.0).children(all);
+    if split { page.child(row().w(p.width).gap(40.0).items_start().child(column(left, main)).child(column(right, side))) } else { page.child(column(left, main)).child(column(right, side)) }
+}
+
+/// A fight: its two sides towards the middle, where its weight and how it ended are.
+fn bout(s: &State, b: &Bout, w: f32, kept: bool) -> El {
+    let small = w < 600.0;
+    let middle = if small { 100.0 } else { 220.0 };
+    let each = ((w - middle - 24.0) / 2.0).floor();
+    let side = |n: usize| {
+        let Some(f) = b.sides.get(n) else { return el().w(each) };
+        let lost = !kept && b.won.is_some_and(|x| x != n);
+        let words = col().grow(1.0).shrink().gap(2.0).child(label(f.name.clone(), if small { 13.0 } else { 15.0 }, if lost { 500.0 } else { 700.0 }, c(if lost { DIM } else { INK })).wrap().max_lines(2)).children(f.record.clone().map(|t| label(t, 12.0, 400.0, c(DIM))));
+        let words = if n == 1 { words.items_end() } else { words };
+        let photo = f.photo.as_deref().filter(|_| !small).map(|x| face(s, x, 46.0));
+        let e = row().w(each).gap(10.0).items_center();
+        if n == 0 { e.children(photo).child(words) } else { e.child(words).children(photo) }
+    };
+    let how = b.how.clone().filter(|_| !kept);
+    row().min_h(64.0).py(8.0).child(side(0)).child(col().w(middle).gap(2.0).items_center().children(b.weight.clone().map(|t| label(t, 12.0, 400.0, c(DIM)).wrap()))
+        .children(how.map(|t| label(t, 12.0, 600.0, c(0xD9D5D0)).wrap()))).child(side(1))
+}
+
 /// The rounds in order, the next one ringed.
 fn rounds_view(s: &State, p: Page, info: &SportInfo, x: &Season) -> El {
     let g = &s.live;
@@ -179,16 +331,16 @@ fn rounds_view(s: &State, p: Page, info: &SportInfo, x: &Season) -> El {
                 let mut b = photo_card(s, r, 12.0, col().key(key(n)).w(each).h(if small { 122.0 } else { 140.0 }).px(if small { 11.0 } else { 13.0 }).py(if small { 9.0 } else { 11.0 }).radius(12.0))
                     .child(row().w_full().gap(8.0).child(label(range(first, last), 12.0, 500.0, white(0.8))).children(soon.map(|t| label(t, 12.0, 700.0, Color::WHITE))).child(el().grow(1.0)).children(info.meeting.then(|| label((at + 1).to_string(), 12.0, 500.0, white(0.8)))))
                     .child(card_foot(s, r, if small { 14.5 } else { 15.0 }, if small { 42.0 } else { 54.0 }, won, each >= 200.0));
-                b = if is_next { b.border(1.5, c(PAPER)) } else if can_go(s, first) { b.border(1.5, white(0.0)).hover_border(white(0.45)) } else { b };
-                return goes(s, b, &info.key, last);
+                b = if is_next { b.border(1.5, c(PAPER)) } else { b.border(1.5, white(0.0)).hover_border(white(0.45)) };
+                return opens(b, &info.key, (g.season_back, Some(at)), key(n));
             }
             let sub = won.or_else(|| r.note.clone()).or_else(|| soon.map(str::to_string));
             let mut b = col().key(key(n)).w(each).min_h(58.0).px(13.0).py(11.0).gap(4.0).radius(12.0).fill(c(if r.over { 0x141414 } else { 0x1C1C1C }))
                 .child(row().w_full().child(label(range(first, last), 12.0, 400.0, c(DIM)).grow(1.0)).children(info.meeting.then(|| label((at + 1).to_string(), 12.0, 400.0, c(DIM)))))
                 .child(label(r.title.clone(), 14.5, 650.0, c(INK)).truncate()).children(sub.map(|t| label(t, 12.5, 500.0, c(if r.over { 0xD9D5D0 } else { INK })).truncate()));
-            if can_go(s, first) { b = b.hover_fill(c(0x282828)).press_fill(c(0x303030)); }
+            b = b.hover_fill(c(0x282828)).press_fill(c(0x303030));
             b = if is_next { b.border(1.5, c(PAPER)) } else { b };
-            goes(s, b, &info.key, last)
+            opens(b, &info.key, (g.season_back, Some(at)), key(n))
         })));
     }
     grid
@@ -476,14 +628,14 @@ fn champion(s: &State, w: f32, x: &Season) -> El {
 }
 
 /// The next of a sport's rounds, across a phone: when, where, and who won it last.
-pub(super) fn next_round(s: &State, p: Page, info: &SportInfo, r: &Round) -> El {
+pub(super) fn next_round(s: &State, p: Page, info: &SportInfo, r: &Round, (back, n): (i64, usize)) -> El {
     let g = &s.live;
     let (first, last) = (day_of(r.start), day_of(r.end));
     let when = match first - g.today() { n if n <= 0 => "On now".to_string(), 1 => "Tomorrow".into(), n => format!("In {n} days") };
     let b = photo_card(s, r, 16.0, col().key("season-next").w(p.width).h(196.0).px(16.0).py(14.0).radius(16.0)).cursor(Cursor::Pointer)
         .child(row().w_full().gap(8.0).items_center().child(tag(&when, 0xEFECE6, Color::BLACK)).child(label(range(first, last), 13.0, 600.0, white(0.9))))
         .child(card_foot(s, r, 24.0, 76.0, None, true));
-    goes(s, b, &info.key, last)
+    opens(b, &info.key, (back, Some(n)), "season-next".into())
 }
 
 // ---- leagues -------------------------------------------------------------------------------------------------------------
@@ -645,12 +797,12 @@ fn year_page(s: &State, p: Page, page: El) -> El {
             let b = col().key(format!("soon-{}", e.sport)).w(each).h(124.0).px(14.0).py(12.0).radius(14.0);
             let when = |ink: Color| row().gap(8.0).items_center().child(image(s, logo, 26.0, 16.0)).child(label(range(e.from, e.to), 12.5, 500.0, ink).truncate());
             if let Some(r) = e.round.filter(|r| r.pictured()) {
-                return goes(s, photo_card(s, r, 14.0, b).border(1.5, white(0.0)).hover_border(white(0.45)).child(when(white(0.85))).child(card_foot(s, r, 15.0, 46.0, None, true)), e.sport, e.to);
+                return entry(s, photo_card(s, r, 14.0, b).border(1.5, white(0.0)).hover_border(white(0.45)).child(when(white(0.85))).child(card_foot(s, r, 15.0, 46.0, None, true)), e, format!("soon-{}", e.sport));
             }
             // With no picture, its sport's mark, large.
             let b = b.justify_between().fill(c(0x1C1C1C)).hover_fill(c(0x282828)).press_fill(c(0x303030)).child(el().absolute(each - 84.0, 20.0).opacity(0.5).child(image(s, logo, 70.0, 62.0)).inert())
                 .child(label(range(e.from, e.to), 12.5, 500.0, c(DIM)).truncate()).child(label(e.title.clone(), 14.5, 650.0, c(INK)).wrap().max_lines(2));
-            goes(s, b, e.sport, e.to)
+            entry(s, b, e, format!("soon-{}", e.sport))
         }).collect::<Vec<_>>();
         if p.phone() { shelf(p, "season-soon".into(), cards) } else { row().gap(10.0).children(cards) }
     }));
@@ -760,11 +912,12 @@ fn marker(s: &State, sport: &str, r: &Round, me: (String, i64, usize), size: Opt
     let day = size.is_some().then(|| label(date_number(day_of(r.end)).to_string(), 11.0, if next { 700.0 } else { 500.0 }, c(if next { INK } else { DIM })));
     let mut b = col().key(format!("round-at-{}-{}-{}", me.0, me.1, me.2)).w(30.0).h(48.0).pt(3.0).gap(2.0).items_center().radius(8.0).child(face).children(day);
     if on_tv() { return b; }
+    let at = me.clone();
     b = b.hover_fill(white(0.14)).press_fill(white(0.22)).on_hover_change(move |s: &mut State, on: bool, _: &mut Tx| {
         // The next one's "on" may come before this one's "off".
         if on { s.live.over = Some(me.clone()); } else if s.live.over.as_ref() == Some(&me) { s.live.over = None; }
     });
-    goes(s, b, sport, day_of(r.end))
+    opens(b, sport, (at.1, Some(at.2)), format!("round-at-{}-{}-{}", at.0, at.1, at.2))
 }
 
 /// What a round is, by its place on the line while the pointer is over it.
@@ -791,12 +944,37 @@ fn year_list(s: &State, p: Page, all: &[Entry]) -> El {
         if m != month { month = m; out = out.child(label(month_name(m).0, 16.0, 700.0, c(INK)).pt(16.0).pb(6.0)); }
         let b = row().key(format!("year-{}-{}", e.sport, e.from)).w(p.width).h(46.0).gap(12.0).items_center().press_fill(white(0.1)).child(el().pin(Some(0.0), Some(0.0), Some(0.0), None).h(1.0).fill(white(0.1)))
             .child(label(date_short(e.to), 13.0, 400.0, c(DIM)).w(52.0)).child(image(s, g.sport_info(e.sport).and_then(|i| i.logo.as_deref()), 26.0, 20.0)).child(label(e.title.clone(), 14.5, 600.0, c(INK)).truncate().shrink());
-        out = out.child(goes(s, b, e.sport, e.to));
+        out = out.child(entry(s, b, e, format!("year-{}-{}", e.sport, e.from)));
     }
     out
 }
 
 impl State {
+    /// Asks for what the open round's page has, while it's open: its season, and the rest of it.
+    pub(super) fn load_round(&mut self) {
+        let Some(at) = self.live.round.as_ref().map(|o| o.at.clone()) else { return };
+        self.load_these(vec![(at.0.clone(), at.1)]);
+        let clock = self.clock;
+        if self.live.round_details.get(&at).is_some_and(|(t, x)| *t == 0.0 || *t == f64::MAX || clock - t < if x.is_some() { 1800.0 } else { 20.0 }) { return; }
+        self.live.round_details.entry(at.clone()).or_default().0 = 0.0;
+        net::get(&self.handle, &format!("/api/live/round?sport={}&back={}&n={}", at.0, at.1, at.2), move |s, r: Result<RoundDetail, String>, tx| {
+            let was = s.live.round_details.remove(&at).and_then(|x| x.1);
+            let t = s.clock.max(0.001) - if r.as_ref().is_ok_and(|x| x.partial) { 1790.0 } else { 0.0 };
+            s.live.round_details.insert(at, (t, r.ok().or(was)));
+            tx.instant();
+        });
+    }
+
+    /// Back from a round's page to what it was opened from; false with none open.
+    pub(super) fn close_round(&mut self, tx: &mut Tx) -> bool {
+        let Some(o) = self.live.round.take() else { return false };
+        (self.live.span, self.live.only) = (o.from, o.only);
+        land(tx, o.key);
+        if !on_tv() { tx.scroll_to_instant("page", 0.0, o.y); }
+        tx.instant();
+        true
+    }
+
     /// Asks for the seasons the page shows that aren't held, or not lately.
     pub(super) fn load_seasons(&mut self) { let all = self.live.seasons_shown(); self.load_these(all); }
 

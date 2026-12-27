@@ -480,8 +480,14 @@ impl WhatsOn {
         let mut seen = HashSet::new();
         let mut out = Vec::new();
         for (sport, feeds) in sports.iter().zip(&feeds) {
-            let read = feeds.iter().filter_map(|f| schedule::parse(sport, &self.copy(f)?, now)).flatten();
-            for mut e in read.filter(|e| !e.minor) {
+            // Formula 1's calendars are the same races twice.
+            let read: Vec<_> = if sport.key == "f1" {
+                let copy = |name: &str| self.copy(&Feed { name: name.into(), url: String::new(), fresh_minutes: 0 });
+                season::race_days(sport, events::date(first).0, &copy, now)
+            } else {
+                feeds.iter().filter_map(|f| schedule::parse(sport, &self.copy(f)?, now)).flatten().collect()
+            };
+            for mut e in read.into_iter().filter(|e| !e.minor) {
                 e.settle(now);
                 // A day either side: the viewer's month isn't the one in Greenwich.
                 let (from, to) = (e.first_day.unwrap_or(e.start) / DAY, e.start / DAY + i64::from(e.days));
@@ -640,6 +646,31 @@ impl WhatsOn {
 
     /// A sport's season on now or next, or one `back` before it: asked for by the page that shows it.
     pub(super) fn season(&self, sport: Option<&String>, back: Option<&String>) -> Option<Value> {
+        let (sport, _, mut found, mut missing) = self.read_season(sport, back)?;
+        missing |= self.dress(&mut found.rounds);
+        missing |= self.portraits(sport, &mut found);
+        let photos = found.boards.iter_mut().flat_map(|b| &mut b.rows).map(|h| &mut h.photo).chain(found.tables.iter_mut().flat_map(|t| &mut t.about).map(|a| &mut a.photo));
+        photos.for_each(|p| *p = p.take().map(|u| crate::images::web(&u)));
+        let mut v = json!(found);
+        v["partial"] = json!(missing);
+        Some(v)
+    }
+
+    /// One round of a season, by its place in it: its sessions, how it finished, its fights, and who has won it before.
+    pub(super) fn round(&self, sport: Option<&String>, back: Option<&String>, n: Option<&String>) -> Option<Value> {
+        let (sport, year, found, mut missing) = self.read_season(sport, back)?;
+        let r = found.rounds.get(n?.parse::<usize>().ok()?)?;
+        let copy = |name: &str| self.copy(&Feed { name: name.into(), url: String::new(), fresh_minutes: 0 });
+        missing |= self.bring(&jasktv_engine::live::round::feeds(sport, year, r, &copy));
+        let mut d = jasktv_engine::live::round::detail(sport, year, &found, r, &copy, now_ms());
+        d.bouts.iter_mut().flat_map(|b| &mut b.sides).for_each(|f| f.photo = f.photo.take().map(|u| crate::images::web(&u)));
+        let mut v = json!(d);
+        v["partial"] = json!(missing);
+        Some(v)
+    }
+
+    /// A season as its files have it, with its year, and whether something of it is still on its way.
+    fn read_season(&self, sport: Option<&String>, back: Option<&String>) -> Option<(&'static jasktv_engine::live::events::Sport, i64, season::Season, bool)> {
         let sport = sport_by_key(sport?).filter(|s| season::has_season(s))?;
         let back = back.and_then(|b| b.parse::<i64>().ok()).unwrap_or(0).clamp(0, 10);
         let now = now_ms();
@@ -665,15 +696,9 @@ impl WhatsOn {
         missing |= self.bring(&season::feeds(sport, year));
         self.bring(&season::part_feeds(sport, year, &copy));
         missing |= self.bring(&season::playoff_feeds(sport, &season::parts(sport, year, &copy), now));
-        let mut found = season::season(sport, year, &copy, now);
+        let found = season::season(sport, year, &copy, now);
         missing |= self.deepen(sport, year, &found);
-        missing |= self.dress(&mut found.rounds);
-        missing |= self.portraits(sport, &mut found);
-        let photos = found.boards.iter_mut().flat_map(|b| &mut b.rows).map(|h| &mut h.photo).chain(found.tables.iter_mut().flat_map(|t| &mut t.about).map(|a| &mut a.photo));
-        photos.for_each(|p| *p = p.take().map(|u| crate::images::web(&u)));
-        let mut v = json!(found);
-        v["partial"] = json!(missing);
-        Some(v)
+        Some((sport, year, found, missing))
     }
 
     /// One game in full: its box score, the sides' last games and who is out. Half a megabyte at the source, so only for
