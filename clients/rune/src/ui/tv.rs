@@ -215,8 +215,6 @@ pub(super) fn field_hint(s: &State, key: &str) -> &'static str {
         "search" => search_placeholder(s.dest),
         "sign-email" => "Email",
         "sign-password" => "Password",
-        "sign-code" => "Six-digit code",
-        "sign-recovery" => "Recovery code",
         "jellyfin-address" => "http://server:8096",
         "jellyfin-user" => "Jellyfin username",
         "jellyfin-password" => "Jellyfin password",
@@ -289,8 +287,6 @@ fn system_field(s: &State, hint: &str) -> El {
     let (edit, pick): (&rune::TextEdit, fn(&mut State) -> &mut rune::TextEdit) = match s.tv_field_key {
         "sign-email" => (&s.email, |s: &mut State| &mut s.email),
         "sign-password" => (&s.password, |s: &mut State| &mut s.password),
-        "sign-code" => (&s.sign_code, |s: &mut State| &mut s.sign_code),
-        "sign-recovery" => (&s.sign_recovery, |s: &mut State| &mut s.sign_recovery),
         "jellyfin-address" => (&s.jellyfin_address, |s: &mut State| &mut s.jellyfin_address),
         "jellyfin-user" => (&s.jellyfin_user, |s: &mut State| &mut s.jellyfin_user),
         "jellyfin-password" => (&s.jellyfin_password, |s: &mut State| &mut s.jellyfin_password),

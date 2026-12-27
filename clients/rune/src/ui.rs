@@ -11048,7 +11048,7 @@ fn welcome_page(s: &State, w: f32, h: f32) -> El {
         tx.focus_when_shown(key, true);
     };
     let log_in = row().key("welcome-signin").w(if phone { wide } else { 300.0 * k }).h(54.0 * k).radius(27.0 * k).center().cursor(Cursor::Pointer).fill(white(0.96)).hover_fill(Color::WHITE).press_fill(white(0.82)).tv()
-        .on_press(|s: &mut State, tx: &mut Tx| { s.open_sign_in(); tx.focus_when_shown(if on_tv() { "signin-back" } else { "sign-email" }, true); })
+        .on_press(|s: &mut State, tx: &mut Tx| { s.open_sign_in(); tx.focus_when_shown(if on_tv() { "signin-back" } else { "sign-in" }, true); })
         .child(label("Log in to jaskTV", 16.0 * k, 700.0, Color::BLACK));
     // Logged in already, with nothing to watch from: only that is left to choose.
     let logged_in = s.wants_source();

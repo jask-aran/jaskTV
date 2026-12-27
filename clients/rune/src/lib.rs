@@ -535,16 +535,12 @@ impl Syncing {
     pub fn busy(&self) -> bool { self.settling || !self.jobs.is_empty() }
 }
 
-/// Where signing in has got to.
+/// How this device signs in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SignStep {
-    /// A TV's first step: its code, for a device that's signed in.
-    Scan,
-    Email,
-    /// The emailed code.
-    Code,
-    /// Signed in, but without what opens the account's data.
-    Locked,
+    /// On the account server's page: in a browser here, or on a phone that scans this device's code.
+    Web,
+    /// Here, with a password: all an account server from before that page takes.
     Password,
 }
 
@@ -649,15 +645,10 @@ pub(crate) const ACCOUNT_SYNC_SECS: f64 = 300.0;
 /// app opens it here instead of in a browser.
 fn sign_up_page(pairing: Option<&str>) -> String {
     match pairing.and_then(|l| l.split_once("/pair#")) {
-        Some((server, device)) => format!("{server}/join#{device}"),
+        // "here": it's this device's own browser, so the page can lead back to the app.
+        Some((server, device)) => format!("{server}/join#{device}&here=1"),
         None => format!("https://{}", net::SIGN_UP_AT),
     }
-}
-
-/// The code in an email's link to this app ("https://<account server>/open/123456").
-fn emailed_code(url: &str) -> Option<&str> {
-    let code = url.split_once("/open/")?.1.split(['?', '#', '/']).next()?;
-    (code.len() == 6 && code.bytes().all(|c| c.is_ascii_digit())).then_some(code)
 }
 
 /// Why core didn't do what was asked, if it didn't.
@@ -1029,11 +1020,6 @@ pub struct State {
     pub(crate) sign_step: SignStep,
     /// Whether the account server emails codes; None until it has said.
     pub(crate) sign_codes: Option<bool>,
-    pub(crate) sign_code: TextEdit,
-    pub(crate) sign_recovery: TextEdit,
-    /// Unlocking with the password rather than the recovery code, and whether the account has one.
-    pub(crate) sign_password: bool,
-    pub(crate) sign_has_password: bool,
     /// The sign-up page was opened in a browser, and lets this device in when it's done.
     pub(crate) sign_up_open: bool,
     /// Sign-in answers from before the page was left or a step went back are ignored.
@@ -3201,12 +3187,6 @@ impl State {
     pub fn accept_open_url(&mut self, url: &str, tx: &mut Tx) {
         let trimmed = url.trim();
         if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) { return; }
-        // An email's "Open jaskTV": its code is filled in only while this app is waiting for one, and signing in is still
-        // pressed by hand. Otherwise a link anyone sent could sign it in to an account that isn't theirs.
-        if let Some(code) = emailed_code(trimmed) {
-            if self.show_sign_in && self.sign_step == SignStep::Code { self.sign_code = TextEdit::new(code); self.sign_in_note = None; }
-            return;
-        }
         // A code to approve, or one a signed-in device is showing for this one to use.
         if !trimmed.contains("/pair") || !(trimmed.contains("c=") || trimmed.contains("#invite=")) { return; }
         self.pending_open_url = Some(trimmed.to_string());
@@ -3321,7 +3301,7 @@ impl State {
         self.approve_pending = None;
         self.join_showing = None;
         self.sign_in_note = None;
-        self.sign_step = if ui::tv_layout() { SignStep::Scan } else { SignStep::Email };
+        self.sign_step = SignStep::Web;
         self.signing_in = false;
         self.sign_asked += 1;
         self.sign_codes = None;
@@ -3334,102 +3314,48 @@ impl State {
 
     fn load_sign_in_methods(&mut self) {
         net::get(&self.handle, "/account/methods", |s: &mut State, r: Result<serde_json::Value, String>, _| {
-            // One that doesn't answer this is from before codes: a password is all it takes.
+            // One that doesn't answer this is from before its sign-in page: a password is all it takes.
             if let Ok(v) = r.as_ref() { if let Some(e) = v["error"].as_str() { s.sign_in_note = Some(e.to_string()); return; } }
             s.sign_codes = Some(r.is_ok_and(|v| v["codes"] == true));
-            if s.sign_codes == Some(false) && s.sign_step == SignStep::Email { s.sign_step = SignStep::Password; }
+            if s.sign_codes == Some(false) && !ui::tv_layout() { s.sign_step = SignStep::Password; }
         });
     }
 
-    /// Accounts are made online: opens that page in a browser, with this device's code so it's let in at the end.
-    pub(crate) fn sign_up(&mut self, tx: &mut Tx) {
+    /// Opens the account server's page in a browser, where someone logs in or signs up, with this device's code so it's let
+    /// in at the end.
+    pub(crate) fn sign_in_online(&mut self, tx: &mut Tx) {
+        if self.sign_codes != Some(true) { return; }
         let page = sign_up_page(self.account.as_ref().and_then(|a| a.pairing.as_ref()).map(|p| p.link.as_str()));
         self.sign_up_open = tx.open_url(&page).is_ok();
         self.sign_in_note = (!self.sign_up_open).then(|| format!("Couldn’t open your browser. Go to {}", net::SIGN_UP_AT));
     }
 
-    /// Goes to a step of signing in.
+    /// Goes to the other way of signing in.
     pub(crate) fn sign_in_step(&mut self, step: SignStep, tx: &mut Tx) {
-        // An account opened half way is let go of, so it doesn't stay on the list of devices.
-        if self.sign_step == SignStep::Locked { net::post_then(&self.handle, "/account/unlock-cancel", "{}".into(), |_, _, _| {}); }
         self.sign_step = step;
         self.sign_asked += 1;
         self.signing_in = false;
         self.sign_in_note = None;
         self.password = TextEdit::new("").secure();
-        self.sign_code = TextEdit::new("");
-        self.sign_recovery = TextEdit::new("");
-        self.sign_password = false;
-        tx.focus_when_shown(match step { SignStep::Scan => "sign-by-email", SignStep::Email | SignStep::Password => "sign-email", SignStep::Code => "sign-code", SignStep::Locked => "sign-recovery" }, true);
+        tx.focus_when_shown(match step { SignStep::Web => "sign-by-email", SignStep::Password => "sign-email" }, true);
     }
 
-    /// Back: to the step before, or out of signing in.
+    /// Back: from a TV's password to its code, or out of signing in.
     pub(crate) fn sign_in_back(&mut self, tx: &mut Tx) {
-        let first = if ui::tv_layout() { SignStep::Scan } else if self.sign_codes == Some(false) { SignStep::Password } else { SignStep::Email };
-        if self.sign_step == first {
-            self.show_sign_in = false;
-            self.sign_asked += 1;
-            self.password = TextEdit::new("").secure();
-            if ui::tv_layout() || tx.focus_visible() { tx.focus_when_shown(Self::dest_nav_key(self.dest), true); }
-        } else if self.sign_step == SignStep::Code { self.sign_in_step(SignStep::Email, tx) } else { self.sign_in_step(first, tx) }
+        if ui::tv_layout() && self.sign_step == SignStep::Password { return self.sign_in_step(SignStep::Web, tx); }
+        self.show_sign_in = false;
+        self.sign_asked += 1;
+        self.password = TextEdit::new("").secure();
+        if ui::tv_layout() || tx.focus_visible() { tx.focus_when_shown(Self::dest_nav_key(self.dest), true); }
     }
 
-    /// The button of the step that's showing, and Return in its field.
+    /// The page's button, and Return in its fields.
     pub(crate) fn sign_in_next(&mut self, tx: &mut Tx) {
         if self.signing_in { return; }
         match self.sign_step {
-            SignStep::Scan => {}
-            SignStep::Email => self.ask_sign_in_code(tx),
+            SignStep::Web => self.sign_in_online(tx),
             SignStep::Password => self.sign_in(),
-            SignStep::Code => {
-                let code: String = self.sign_code.text.chars().filter(|c| c.is_ascii_digit()).collect();
-                if code.len() != 6 { self.sign_in_note = Some("The code is six digits".into()); return; }
-                self.sign_in_ask("code", serde_json::json!({ "email": self.email.text.trim(), "code": code }));
-            }
-            SignStep::Locked => {
-                let body = if self.sign_password { serde_json::json!({ "password": self.password.text }) } else { serde_json::json!({ "code": self.sign_recovery.text.trim() }) };
-                self.sign_in_ask("unlock", body);
-            }
         }
-    }
-
-    /// Emails a code to the address that's been typed.
-    pub(crate) fn ask_sign_in_code(&mut self, _tx: &mut Tx) {
-        let email = self.email.text.trim().to_string();
-        if !email.contains('@') { self.sign_in_note = Some("Enter your email".into()); return; }
-        self.sign_in_ask("code-request", serde_json::json!({ "email": email }));
-    }
-
-    /// One step's question to core, and where its answer leads.
-    fn sign_in_ask(&mut self, step: &'static str, body: serde_json::Value) {
-        self.signing_in = true;
-        self.sign_in_note = None;
-        self.sign_asked += 1;
-        let asked = self.sign_asked;
-        net::post_then(&self.handle, &format!("/account/{step}"), body.to_string(), move |s: &mut State, r, tx| {
-            let now = s.sign_asked == asked && s.show_sign_in;
-            if now { s.signing_in = false; }
-            let v = match r {
-                Ok(v) if v["error"].is_null() => v,
-                Ok(v) => { if now { s.sign_in_note = Some(v["error"].as_str().unwrap_or("Couldn’t sign in").to_string()); } return; }
-                Err(e) => { if now { s.sign_in_note = Some(format!("Couldn’t sign in ({e})")); } return; }
-            };
-            if v["state"] == "in" {
-                s.password = TextEdit::new("").secure();
-                s.sign_code = TextEdit::new("");
-                s.sign_recovery = TextEdit::new("");
-                // The page goes when the account is known to be in; asking at once brings that, and a new account's recovery code.
-                s.show_sign_in = false;
-                s.check_account();
-                if ui::tv_layout() || tx.focus_visible() { tx.focus_when_shown(Self::dest_nav_key(s.dest), true); }
-            } else if v["state"] == "locked" {
-                // Left in the meantime: the half-made sign-in goes too.
-                if !now { net::post_then(&s.handle, "/account/unlock-cancel", "{}".into(), |_, _, _| {}); return; }
-                s.sign_in_step(SignStep::Locked, tx);
-                s.sign_has_password = v["password"] == true;
-            } else if now && s.sign_step != SignStep::Code { s.sign_in_step(SignStep::Code, tx); }
-            else if now { s.sign_in_note = Some("Only the newest code works. It can take a minute to arrive.".into()); }
-        });
     }
 
     /// The recovery code core holds until it's been saved.
@@ -5547,8 +5473,6 @@ impl State {
             "search" => &mut self.query,
             "sign-email" => &mut self.email,
             "sign-password" => &mut self.password,
-            "sign-code" => &mut self.sign_code,
-            "sign-recovery" => &mut self.sign_recovery,
             "jellyfin-address" => &mut self.jellyfin_address,
             "jellyfin-user" => &mut self.jellyfin_user,
             "jellyfin-password" => &mut self.jellyfin_password,
@@ -5573,8 +5497,6 @@ impl State {
             "search" => &self.query.text,
             "sign-email" => &self.email.text,
             "sign-password" => &self.password.text,
-            "sign-code" => &self.sign_code.text,
-            "sign-recovery" => &self.sign_recovery.text,
             "jellyfin-address" => &self.jellyfin_address.text,
             "jellyfin-user" => &self.jellyfin_user.text,
             "jellyfin-password" => &self.jellyfin_password.text,
@@ -9508,7 +9430,7 @@ fn first_state(handle: AppHandle<State>, prefs: prefs::Prefs, prefs_note: Option
         dest: Dest::Home,
         query: TextEdit::new(""),
         account: None, account_at: -10.0, account_sync_until: 0.0, syncing: Default::default(), syncing_open: false, syncing_at: -30.0, just_joined: false, syncing_asked: false, email: TextEdit::new(""), password: TextEdit::new("").secure(),
-        sign_in_note: None, signing_in: false, sign_step: SignStep::Email, sign_codes: None, sign_code: TextEdit::new(""), sign_recovery: TextEdit::new(""), sign_password: false, sign_has_password: false, sign_up_open: false, sign_asked: 0, recovery: None, recovery_copied: false, show_sign_in: false, pending_open_url: None,
+        sign_in_note: None, signing_in: false, sign_step: SignStep::Web, sign_codes: None, sign_up_open: false, sign_asked: 0, recovery: None, recovery_copied: false, show_sign_in: false, pending_open_url: None,
         playlists: None, playlist_note: None, adding_playlist: false, pl_kind: 0,
         pl_name: TextEdit::new(""), pl_url: TextEdit::new(""), pl_user: TextEdit::new(""),
         pl_pass: TextEdit::new("").secure(), pl_mac: TextEdit::new(""),
@@ -10501,17 +10423,8 @@ mod tests {
 
     #[test]
     fn signing_up_takes_this_devices_code_to_the_web_page() {
-        assert_eq!(sign_up_page(Some("https://a.invalid/pair#c=ABCD2345&k=KEY")), "https://a.invalid/join#c=ABCD2345&k=KEY");
+        assert_eq!(sign_up_page(Some("https://a.invalid/pair#c=ABCD2345&k=KEY")), "https://a.invalid/join#c=ABCD2345&k=KEY&here=1");
         assert!(sign_up_page(None).ends_with("/join") && sign_up_page(Some("")).starts_with("https://"));
-    }
-
-    #[test]
-    fn an_emails_link_gives_only_a_six_digit_code() {
-        assert_eq!(emailed_code("https://example.invalid/open/482913"), Some("482913"));
-        assert_eq!(emailed_code("https://example.invalid/open/482913?x=1"), Some("482913"));
-        for url in ["https://example.invalid/open", "https://example.invalid/open/", "https://example.invalid/open/48291", "https://example.invalid/open/48291a", "https://example.invalid/pair#c=ABCD1234"] {
-            assert_eq!(emailed_code(url), None, "{url}");
-        }
     }
 
     #[test]
