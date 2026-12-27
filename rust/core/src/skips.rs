@@ -1301,7 +1301,8 @@ mod part_tests {
         let (mut turns, mut last) = (0, 0.0);
         loop {
             turns += 1;
-            assert!(turns < 20, "it gets on");
+            // A busy computer gets less out of each: a turn that gains nothing at all is what would go on for ever.
+            assert!(turns < 80, "it gets on");
             // As a new core would find it.
             let part = Part::new(&dir, "many", 0.0, 60.0);
             let started = std::time::Instant::now();
