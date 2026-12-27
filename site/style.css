@@ -1,60 +1,72 @@
-/* Screens standing in daylight, each as its device is: a window, a TV, a phone. */
+/* Dark tiles close together, screens standing in the colours of a film (walls/, from the open films' own art). */
 @font-face { font-family: Archivo; src: url(fonts/archivo.woff2) format("woff2"); font-weight: 100 900; font-stretch: 62% 125%; font-display: swap; }
-:root { --day: #c9d3d9; --lit: #d8e0e4; --ink: #0c1722; --soft: #3a4a57; --gap: 8px; }
+:root { --page: #0c0d0f; --tile: #17191b; --ink: #f2f3f4; --soft: #9ba0a6; --gap: 6px; --r: 12px; }
 * { box-sizing: border-box; }
-html { scroll-behavior: smooth; }
-body { margin: 0; font: 400 17px/1.45 Archivo, "Helvetica Neue", Arial, sans-serif; color: var(--ink); background: var(--day); }
+html { scroll-behavior: smooth; background: var(--page); color-scheme: dark; }
+body { margin: 0 auto; padding: var(--gap) clamp(6px, 1.7vw, 40px) 40px; max-width: 2300px; font: 400 18px/1.4 Archivo, "Helvetica Neue", Arial, sans-serif; color: var(--ink); }
 h1, h2, p { margin: 0; }
 a { color: inherit; }
 button { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; }
 :focus-visible { outline: 3px solid currentColor; outline-offset: 3px; }
-h1, h2 { line-height: 1.06; letter-spacing: -.02em; font-weight: 700; text-wrap: balance; }
-h1 { font-size: clamp(30px, 2.9vw, 58px); } h2 { font-size: clamp(27px, 2.5vw, 46px); }
-.words p { color: var(--soft); font-size: clamp(17px, 1.25vw, 22px); margin-top: 14px; max-width: 34ch; }
+h1, h2 { font-weight: 500; line-height: 1.02; letter-spacing: -.03em; }
 
-.ways { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 28px; }
-.button { display: inline-block; background: var(--ink); color: var(--day); font-weight: 650; line-height: 1.2; text-decoration: none; padding: 14px 26px; border-radius: 99px; box-shadow: inset 0 0 0 2px var(--ink); }
-.button.quiet { background: none; color: var(--ink); }
-.pause { justify-self: start; align-self: flex-start; margin-top: 22px; color: var(--soft); text-decoration: underline; text-underline-offset: 3px; }
+main { display: grid; gap: var(--gap); }
+.row { display: grid; gap: var(--gap); }
+.tile { position: relative; overflow: hidden; border-radius: var(--r); background: var(--tile); }
+
+/* One row: the words, the computer, the TV, the phone. The window and the TV run off their tiles, so they can be big. */
+.hero { grid-template-columns: minmax(290px, 1fr) 1.72fr 1.62fr 1.02fr; height: clamp(560px, 84svh, 1120px); }
+.hero > .tile:not(.words) { container-type: size; background: #10202a url(walls/hero.webp) 0 50% / 430% 112%; }
+.hero > .tile.telly { background-position: 52% 50%; } .hero > .tile.handset { background-position: 100% 50%; background-size: 640% 112%; }
+.words { display: flex; flex-direction: column; padding: clamp(24px, 2.7vw, 60px); container-type: inline-size; }
+.words img { margin-top: auto; border-radius: 15px; box-shadow: 0 0 0 1px rgb(255 255 255 / .14); }
+h1 { margin-top: 26px; font-size: clamp(32px, 14.2cqw, 60px); color: var(--soft); } h1 b { display: block; font-weight: inherit; color: var(--ink); }
+.login { align-self: flex-start; color: var(--soft); text-decoration: none; } .login:hover { color: var(--ink); }
+.ways { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 28px; }
+.button { display: inline-block; background: var(--ink); color: #101113; font-weight: 550; font-size: 19px; line-height: 1.2; text-decoration: none; padding: 12px 24px; border-radius: 99px; }
+.button.quiet { background: #292c2f; color: #c9cdd1; }
 
 /* A canvas is as big as it's shown, so the app draws every pixel. Nobody presses these but the last. */
-.screen { position: relative; background: #000; overflow: hidden; justify-self: center; align-self: center; }
-.screen canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; pointer-events: none; }
+.screen { position: absolute; background: #000; }
+.screen canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; border-radius: inherit; pointer-events: none; }
 .screen canvas[data-live] { pointer-events: auto; }
-.screen.failed::after { content: "The app couldn’t start in this browser."; position: absolute; inset: 0; display: grid; place-content: center; padding: 20px; text-align: center; color: #aab4bb; }
-.desktop { aspect-ratio: 1240 / 780; border-radius: 12px; box-shadow: 0 26px 60px -22px rgb(12 23 34 / .6); }
-.tv { aspect-ratio: 16 / 9; border-radius: 3px; box-shadow: 0 0 0 8px #0b0e11, 0 30px 60px -18px rgb(12 23 34 / .65); }
-.phone { aspect-ratio: 412 / 860; border-radius: 11% / 5.3%; box-shadow: 0 0 0 7px #0b0e11, 0 26px 50px -14px rgb(12 23 34 / .6); }
+.screen.failed::after { content: "The app couldn’t start in this browser."; position: absolute; inset: 0; display: grid; place-content: center; padding: 20px; text-align: center; color: var(--soft); }
+.window { aspect-ratio: 1240 / 780; border-radius: 12px; box-shadow: 0 0 0 1px rgb(255 255 255 / .16), 0 34px 80px -20px rgb(0 0 0 / .75); }
+.tv { aspect-ratio: 16 / 9; border-radius: 4px; box-shadow: 0 0 0 9px #08090a, 0 0 0 10px rgb(255 255 255 / .2), 0 44px 90px -20px rgb(0 0 0 / .8); }
+.phone { aspect-ratio: 412 / 860; border-radius: 13.5% / 6.5%; box-shadow: 0 0 0 7px #050506, 0 0 0 10px #a5a9ae, 0 0 0 11px #45494d, 0 34px 70px -16px rgb(0 0 0 / .75); }
+.computer .screen { left: 9cqw; top: 14cqh; height: 70cqh; width: calc(70cqh * 1240 / 780); }
+.telly .screen { left: 11cqw; top: 23cqh; height: 52cqh; width: calc(52cqh * 16 / 9); }
+.handset .screen { --w: min(80cqw, 33.5cqh); inset: 0; top: -2cqh; margin: auto; width: var(--w); height: calc(var(--w) * 860 / 412); }
+#doing { position: absolute; left: 9cqw; bottom: 6cqh; font-size: 19px; font-weight: 500; }
+#pause { position: absolute; right: 16px; bottom: 16px; width: 34px; height: 34px; border-radius: 50%; background: rgb(0 0 0 / .38); display: grid; place-content: center; }
+#pause::before { content: ""; width: 10px; height: 12px; border: solid #fff; border-width: 0 3px; } #pause.paused::before { width: 0; height: 0; border: solid transparent; border-width: 6px 0 6px 10px; border-left-color: #fff; margin-left: 3px; }
 
-/* The same thing at the same moment on all three: the window over the TV, the phone beside them. */
-.hero { --h: max(620px, 100svh); --pad: clamp(24px, 2.6vw, 56px); display: grid; min-height: var(--h); padding: 0 var(--pad) 0 0; gap: var(--pad);
-  grid-template: "words desktop phone" 1fr "words tv phone" 1fr / minmax(300px, 27vw) 1fr auto; }
-.hero .words { grid-area: words; display: flex; flex-direction: column; padding: 24px 0 44px var(--pad); }
-.hero h1 { margin-top: auto; }
-.hero #doing { min-height: 1.45em; }
-.hero .screen { height: calc((var(--h) - 3 * var(--pad)) / 2); max-width: 100%; }
-.hero .desktop { grid-area: desktop; align-self: end; } .hero .tv { grid-area: tv; align-self: start; }
-.hero .phone { grid-area: phone; height: min(calc(var(--h) - 2 * var(--pad)), 49vw); }
-header { display: flex; justify-content: space-between; align-items: baseline; }
-header a { font-weight: 600; text-decoration: none; }
-header .mark { font-weight: 900; font-stretch: 125%; font-size: 21px; letter-spacing: -.01em; }
+.two { grid-template-columns: 1fr 1fr; }
+.two .tile { height: clamp(500px, 41vw, 900px); container-type: size; background: #17191b var(--wall) center / cover; }
+.says { position: relative; padding: clamp(24px, 2.7vw, 60px) clamp(24px, 2.7vw, 60px) 0; }
+h2 { font-size: clamp(28px, 2.1vw, 46px); }
+.says p { margin-top: 10px; max-width: 38ch; color: rgb(255 255 255 / .72); }
+.two .screen { left: clamp(24px, 2.7vw, 60px); top: 32cqh; }
+.two .window, .two .tv { width: 112cqw; }
+.two .piece { right: clamp(24px, 2.7vw, 60px); bottom: 0; border-radius: 12px 12px 0 0; box-shadow: 0 0 0 1px rgb(255 255 255 / .16), 0 30px 80px rgb(0 0 0 / .6); overflow: hidden; }
 
-.light { display: grid; grid-template-columns: 1fr 1.9fr; align-items: center; gap: clamp(28px, 5vw, 110px); margin: var(--gap); padding: clamp(40px, 6vw, 120px) clamp(24px, 5vw, 110px); background: var(--lit); border-radius: 10px; }
-.turned { grid-template-columns: 1.9fr 1fr; } .turned .words { order: 1; }
-.light .screen { width: 100%; }
-.piece { aspect-ratio: 860 / 600; border-radius: 16px; } #play-watching .piece { aspect-ratio: 620 / 440; }
+.try { padding: clamp(24px, 2.7vw, 60px); display: grid; gap: 28px; justify-items: center; }
+.whole { position: relative; width: min(100%, calc(84svh * 1240 / 780)); aspect-ratio: 1240 / 780; border-radius: 12px; overflow: hidden; box-shadow: 0 0 0 1px rgb(255 255 255 / .16); }
+.whole.small { width: min(100%, 400px); aspect-ratio: 412 / 820; border-radius: 28px; }
+#open { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); }
 
-.try { padding: clamp(56px, 7vw, 130px) 24px; display: grid; gap: 32px; justify-items: center; }
-.try .desktop { width: min(100%, calc(84svh * 1240 / 780)); } .try .phone { width: min(100%, 400px); }
-.try .button { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); background: var(--day); color: var(--ink); box-shadow: none; }
+.get { margin-top: var(--gap); padding: clamp(24px, 2.7vw, 60px); }
+.get .ways { margin: 22px 0; } .get p { color: var(--soft); max-width: 66ch; } .get p + p { margin-top: 8px; }
+footer { padding: 28px clamp(18px, 2.7vw, 60px) 0; font-size: 13px; color: var(--soft); max-width: 120ch; }
 
-.get { padding: 40px 32px 56px; max-width: 760px; }
-.get .ways { margin: 24px 0; } .get p { color: var(--soft); max-width: 62ch; } .get p + p { margin-top: 10px; }
-footer { padding: 0 32px 40px; font-size: 13px; color: var(--soft); max-width: 110ch; }
-
+/* Too narrow for four: the words go over the three screens, which stay side by side. */
+@media (max-width: 1250px) {
+  .hero { height: auto; grid-template: auto clamp(420px, 62vw, 700px) / 1.6fr 1.5fr 1fr; }
+  .words { grid-column: 1 / -1; } .words img { margin-top: 30px; } h1 { font-size: clamp(34px, 5.4vw, 60px); max-width: 15ch; }
+}
+/* On a phone, the phone. */
 @media (max-width: 800px) {
-  .hero { display: flex; flex-direction: column; padding: 0 20px 48px; gap: 28px; }
-  .hero .words { padding: 16px 0 0; } .hero h1 { margin-top: 28px; }
-  .hero .desktop, .hero .tv { display: none; } .hero .phone { height: auto; width: min(76vw, 330px); }
-  .light, .turned { display: flex; flex-direction: column; align-items: stretch; padding: 36px 16px; } .turned .words { order: 0; }
+  .hero, .two { display: flex; flex-direction: column; height: auto; } .computer, .telly { display: none; }
+  .handset { height: 185vw; max-height: 760px; } .handset .screen { --w: min(76cqw, 41cqh); }
+  .two .tile { height: 118vw; } .two .screen { top: 40cqh; } .two .window, .two .tv { width: 170cqw; }
 }

@@ -81,17 +81,17 @@ async function play(section) {
 
 const seen = new IntersectionObserver((all) => {
   for (const { target, isIntersecting } of all) { target.dataset.seen = isIntersecting ? "yes" : "no"; if (isIntersecting) begin(target); }
-}, { threshold: 0.25 });
+}, { threshold: 0.2 });
 // Someone saving data starts it themselves: it's a big download.
 const begin = (section) => { if (!(paused && navigator.connection?.saveData)) play(section); };
 document.addEventListener("visibilitychange", () => { if (!document.hidden) for (const s of $$("[data-play]")) if (s.dataset.seen === "yes") begin(s); });
 
-const button = $("#pause"), say = () => { button.textContent = paused ? "Play" : "Pause"; };
+const button = $("#pause"), say = () => { button.ariaLabel = paused ? "Play" : "Pause"; button.classList.toggle("paused", paused); };
 button.onclick = () => { paused = !paused; say(); if (!paused) for (const s of $$("[data-play]")) if (s.dataset.seen === "yes") begin(s); };
 say();
 
 // The last is the app itself, to use.
-if (small) { $("#yours").className = "screen phone"; Object.assign($("#app").dataset, { layout: "phone", w: 412 }); }
+if (small) { $("#yours").className = "screen whole small"; Object.assign($("#app").dataset, { layout: "phone", w: 412 }); }
 $("#open").onclick = async ({ target }) => {
   target.disabled = true; target.textContent = "Starting…";
   try { await app(); open($("#app")); target.remove(); } catch (e) { console.error(e); target.disabled = false; target.textContent = "It didn’t start. Try again"; }
