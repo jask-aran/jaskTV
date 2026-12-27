@@ -22,7 +22,7 @@ impl Guide {
     pub(super) fn next_round(&self, sport: &str) -> Option<&Round> { self.season(sport, 0)?.rounds.iter().find(|r| !r.over) }
     fn season(&self, sport: &str, back: i64) -> Option<&Season> { self.seasons.get(&(sport.to_string(), back))?.1.as_ref() }
     fn season_sports(&self) -> impl Iterator<Item = &SportInfo> { self.sport.followed.iter().filter_map(move |k| self.sport_info(k)).filter(|i| i.season) }
-    /// The seasons the page shows: a sport's and, for its champions, the one before; or for a year, the two that are in it.
+    /// The seasons the page shows: a sport's and the one before, which the way back opens on; or for a year, the two in it.
     fn seasons_shown(&self) -> Vec<(String, i64)> {
         let back = self.season_back;
         match &self.only {
@@ -110,18 +110,15 @@ pub(super) fn season_page(s: &State, p: Page) -> El {
     }
     let track = if p.phone() { None } else { track(s, p, info, x) };
     if !x.rounds.is_empty() {
-        // Before a season's first round, the one before it as it ended.
-        let before = g.season(key, g.season_back + 1).filter(|b| x.tables.is_empty() && !b.tables.is_empty());
-        let shown = before.map(|b| (b, format!("{} final standings", b.label))).or_else(|| (!x.tables.is_empty()).then(|| (x, if x.champions.is_empty() { "Standings" } else { "Final standings" }.to_string())));
-        let shown = shown.filter(|(b, _)| !(hidden(s) && !b.champions.is_empty()));
-        let table = shown.map(|(b, name)| championship(s, p, b, &name));
+        // One yet to begin has no table: what's shown is only ever this season's.
+        let table = (!x.tables.is_empty() && !(hidden(s) && !x.champions.is_empty())).then(|| championship(s, p, x, if x.champions.is_empty() { "Standings" } else { "Final standings" }));
         let rounds = rounds_view(s, p, info, x);
         page = page.children(track);
         if !p.phone() { return page.children(table).child(rounds); }
-        // A phone opens with the next one, and before a season has begun its races are what there is to see.
+        // A phone opens with the next one.
         let next = x.rounds.iter().find(|r| !r.over).map(|r| next_round(s, p, info, r));
         let rounds = col().gap(12.0).child(label(if info.meeting { "Races" } else { "Events" }, 18.0, 700.0, c(INK))).child(rounds);
-        return if before.is_some() || table.is_none() { page.children(next).child(rounds).children(table) } else { page.children(next).children(table).child(rounds) };
+        return page.children(next).children(table).child(rounds);
     }
     page = page.children(track.or_else(|| (x.parts.len() > 1).then(|| parts_bar(s, p, x))));
     if !hidden(s) {
@@ -451,7 +448,7 @@ fn champion(s: &State, w: f32, x: &Season) -> El {
     let h = 164.0;
     let mut b = row().key("season-champion").w(w).h(h).px(20.0).radius(16.0).items_center().fill(ground).label(format!("{}, champion of {}", who.name, x.label));
     // Gold behind them, going out towards the words.
-    let side = (w * 0.5).min(420.0);
+    let side = (w * 0.5).min(300.0);
     let glow = el().pin(None, Some(0.0), Some(0.0), Some(0.0)).w(side).linear_gradient(std::f32::consts::FRAC_PI_2, [(0.0, c(GOLD).alpha(0.0)), (1.0, c(GOLD).alpha(0.24))]).inert();
     let mut words_w = w - 40.0;
     if let Some(photo) = who.photo.as_deref() {
@@ -745,6 +742,8 @@ fn track(s: &State, p: Page, info: &SportInfo, x: &Season) -> Option<El> {
         let at = lead + across_days(g.today(), first, last, w);
         b = b.child(el().absolute(at, 32.0).size(1.5, high).fill(c(0xD0393F)).inert()).child(row().h(26.0).items_center().pl((at - 26.0).clamp(0.0, p.width - 60.0)).child(el().h(22.0).px(9.0).radius(11.0).center().fill(c(0xD0393F)).child(label("Today", 11.5, 700.0, Color::WHITE))));
     }
+    // A round's card hangs over what's under the track.
+    let b = if over.is_some() { b.raise() } else { b };
     Some(b.children(over.map(|(r, at)| peek(s, r, info, p.width, lead + at, 32.0, high))))
 }
 

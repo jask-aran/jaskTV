@@ -1858,6 +1858,15 @@ mod tests {
             for (back, x) in [feed(0), feed(1)] { g.seasons.insert(("f1".into(), back), (f64::MAX, Some(x))); }
         });
         for _ in 0..5 { rt.frame(1.0 / 60.0); }
+        // The season after it hasn't begun, and shows nothing of this one.
+        let ahead = Season { label: "2027".into(), rounds: vec![Round { title: "Round 0".into(), start: rt.state.live.now + 60 * DAY, end: rt.state.live.now + 60 * DAY, ..Default::default() }], ..Default::default() };
+        let this = rt.state.live.seasons.insert(("f1".into(), 0), (f64::MAX, Some(ahead)));
+        rt.update(|_, tx| tx.instant());
+        for _ in 0..5 { rt.frame(1.0 / 60.0); }
+        assert!(rt.presented("round-0").is_some() && ["season-champion", "season-run", "season-table-0"].iter().all(|k| rt.presented(k).is_none()));
+        rt.state.live.seasons.insert(("f1".into(), 0), this.unwrap());
+        rt.update(|_, tx| tx.instant());
+        for _ in 0..5 { rt.frame(1.0 / 60.0); }
         let chart = rt.presented("season-run").expect("its chart").0;
         assert!(rt.presented("season-track").is_some());
         // The rounds are a third of the way each, between the points' names and the drivers'.
@@ -1896,7 +1905,7 @@ mod tests {
             show(&mut rt, Some("nba"));
             assert!(rt.presented(if size.0 > 1000.0 { "series-1-0" } else { "series-0" }).is_some());
             show(&mut rt, Some("f1"));
-            // Its months are over it, and last year's table: this one's isn't here.
+            // Its months are over it.
             assert_eq!(rt.presented("season-track").is_some(), size.0 > 1000.0);
             // A phone opens with the next one, across it.
             let (round, week) = if size.0 > 1000.0 { ("round-1", -9) } else { ("season-next", 0) };
