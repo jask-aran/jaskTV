@@ -14,51 +14,71 @@
 <!-- Every screen here is a canvas the app itself draws, not a picture of it. script.js opens them and plays them.
      data-w: how wide the device is, in the app's own points. data-part: one piece of the app by itself. -->
 <main>
-  <section class="row hero" data-play="hero">
+  <section class="hero" data-play="hero">
     <div class="tile words">
       <a class="login" href="/panel/">Log in</a>
       <img src="/site/icon.png" width="64" height="64" alt="">
       <h1><b>jaskTV,</b> the one personal media app to rule them all</h1>
       <div class="ways"><a class="button" href="/join">Sign up</a><a class="button quiet" href="#try">Try it</a></div>
     </div>
-    <div class="tile computer"><i class="shelf"></i><div class="screen window"><canvas id="hero-desktop" data-layout="desktop" data-w="1240"></canvas><i class="stand"></i></div><p id="doing"></p></div>
-    <div class="tile telly"><i class="shelf"></i><div class="screen tv"><canvas id="hero-tv" data-layout="tv" data-w="960"></canvas><i class="foot"></i><i class="foot right"></i></div></div>
-    <div class="tile handset"><div class="screen phone"><canvas id="hero-phone" data-layout="phone" data-w="412"></canvas></div><button id="pause" aria-label="Pause"></button></div>
+    <div class="tile lit computer"><i class="shelf"></i><div class="screen window"><canvas id="hero-desktop" data-layout="desktop" data-w="1240"></canvas><i class="stand"></i></div><p id="doing"></p></div>
+    <div class="tile lit telly"><i class="shelf"></i><div class="screen tv"><canvas id="hero-tv" data-layout="tv" data-w="960"></canvas><i class="foot"></i><i class="foot right"></i></div></div>
+    <div class="tile lit handset"><div class="screen phone"><canvas id="hero-phone" data-layout="phone" data-w="412"></canvas></div><button id="pause" aria-label="Pause"></button></div>
   </section>
 
-  <div class="row two">
-    <section class="tile " data-play="sources" style="--wall:url(/site/walls/sources.webp)">
-      <div class="says"><h2>Every copy, best first.</h2><p>Your playlists, Stremio add-ons and Jellyfin server, side by side.</p></div>
-      <div class="screen piece"><canvas id="sources" data-layout="desktop" data-part="sources" data-w="860"></canvas></div>
-    </section>
-    <section class="tile " data-play="sport" style="--wall:url(/site/walls/sport.webp)">
-      <div class="says"><h2>What’s on, and where.</h2><p>Follow your teams, and see the channels showing each game.</p></div>
-      <div class="screen tv"><canvas id="sport" data-layout="tv" data-w="960"></canvas></div>
-    </section>
-  </div>
-  <div class="row two">
-    <section class="tile " data-play="watching" style="--wall:url(/site/walls/watching.webp)">
-      <div class="says"><h2>Carry on from the same minute.</h2><p>Stop on the TV and pick it up on your phone.</p></div>
-      <div class="screen piece"><canvas id="watching" data-layout="desktop" data-part="watching" data-w="620"></canvas></div>
-    </section>
-    <section class="tile " data-play="guide" style="--wall:url(/site/walls/guide.webp)">
-      <div class="says"><h2>A guide to your channels.</h2><p>What’s on now, and what’s next.</p></div>
-      <div class="screen window"><canvas id="guide" data-layout="desktop" data-w="1240"></canvas></div>
+  <section class="tile films" data-play="films">
+    <div class="copy"><h2>All your films, shows and channels, in one library.</h2> <p>jaskTV brings together your playlists, your Stremio add-ons and your Jellyfin server. One search finds any film or show, wherever it’s kept.</p></div>
+    <div class="slab"><div class="screen"><canvas id="films" data-layout="desktop" data-w="1240"></canvas></div></div>
+  </section>
+
+  <div class="half">
+    <section class="tile lit show" data-play="sport" style="--wall:url(/site/walls/sport.webp)"><div class="screen tv"><canvas id="sport" data-layout="tv" data-w="960"></canvas></div></section>
+    <section class="tile beside">
+      <div class="copy"><h2>Know what’s on, and where to watch it.</h2> <p>Live sport and live TV, in the same app as everything else. Games come first, then the channels showing them.</p></div>
+      <ul class="parts"><li><h3>Your teams</h3><p>Follow the teams you care about, and their games come to the top.</p></li><li><h3>Reminders</h3><p>Set one for a game or a whole team. It tells you while jaskTV is open.</p></li></ul>
     </section>
   </div>
+
+  <div class="half">
+    <section class="tile pair" data-play="sources"><div class="visual"><div class="screen piece"><canvas id="sources" data-layout="desktop" data-part="sources" data-w="860"></canvas></div></div>
+      <div class="copy"><h2>Every copy, best first.</h2> <p>Watch now takes the best one it can find. Open Sources to pick your own.</p></div></section>
+    <section class="tile pair" data-play="watching"><div class="visual"><div class="screen piece"><canvas id="watching" data-layout="desktop" data-part="watching" data-w="620"></canvas></div></div>
+      <div class="copy"><h2>Carry on from the same minute.</h2> <p>Stop on the TV and pick it up on your phone.</p></div></section>
+  </div>
+
+  <div class="half">
+    <section class="tile beside">
+      <div class="copy"><h2>A guide to the channels you watch.</h2> <p>What’s on now and what’s next. Your own channels come first, and the rest are a search away.</p></div>
+    </section>
+    <section class="tile lit show" data-play="guide" style="--wall:url(/site/walls/guide.webp)"><div class="screen window"><canvas id="guide" data-layout="desktop" data-w="1240"></canvas></div></section>
+  </div>
+
+  <section class="tile features">
+    <ul>
+      <li><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="2.5" width="8" height="19" rx="4"/><circle cx="12" cy="8" r="2"/><path d="M11 14h2M11 17h2"/></svg><h3>Made for a remote</h3><p>Every page works with four arrows and OK.</p></li>
+      <li><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5.5v13l9-6.5zM13 5.5v13l7-6.5zM20.5 5v14"/></svg><h3>Skip intros</h3><p>Straight to the episode, and past the credits.</p></li>
+      <li><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-4.5-4.5L12 15l4.5-4.5M4 20h16"/></svg><h3>Downloads</h3><p>Save a film or a season to your library.</p></li>
+      <li><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2.5" y="5" width="19" height="14" rx="3"/><path d="M6 15h6m2.5 0H18M6 11.5h3m2.5 0H18"/></svg><h3>Subtitles</h3><p>Pick the track that suits you.</p></li>
+      <li><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 14.5A8.5 8.5 0 1 1 9.5 4 7 7 0 0 0 20 14.5z"/></svg><h3>Sleep timer</h3><p>Stops by itself when you have drifted off.</p></li>
+      <li><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2.5" y="4.5" width="19" height="15" rx="3"/><rect x="12" y="11.5" width="7" height="5.5" rx="1.2"/></svg><h3>Picture in picture</h3><p>Keep watching while you do something else.</p></li>
+      <li><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="10.5" width="14" height="10" rx="2.5"/><path d="M8 10.5V7.5a4 4 0 0 1 8 0v3M12 14.5v2"/></svg><h3>Family PIN</h3><p>Keep some channels out of sight.</p></li>
+      <li><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 11.5 12 4l9 7.5M5.5 9.5V20h13V9.5"/></svg><h3>No server needed</h3><p>The app does it all. Add a home server if you want one.</p></li>
+    </ul>
+  </section>
 
   <section class="tile try" id="try">
-    <h2>Now you.</h2>
+    <div class="copy"><h2>Now you.</h2> <p>This is the app itself, with a few films to play with.</p></div>
     <div class="screen whole" id="yours"><canvas id="app" data-layout="desktop" data-w="1240" data-live></canvas><button class="button" id="open">Try the app</button></div>
   </section>
-</main>
 
-<section class="tile get" id="download">
-  <h2>Get jaskTV</h2>
-  <div class="ways"><a class="button" href="/join">Sign up</a><a class="button quiet" href="https://github.com/jask-aran/jaskTV/releases/latest/download/jasktv.apk">Download for Android</a></div>
-  <p>For Android phones, Google TV and Fire TV. The download is version 1.2. The app above is the next one, so it looks different. New accounts work in 1.2 on TVs, and on phones from the next version.</p>
-  <p>jaskTV comes with no films or channels of its own.</p>
-</section>
+  <section class="tile get" id="download">
+    <img src="/site/icon.png" width="64" height="64" alt="">
+    <h2>Get jaskTV</h2>
+    <div class="ways"><a class="button" href="/join">Sign up</a><a class="button quiet" href="https://github.com/jask-aran/jaskTV/releases/latest/download/jasktv.apk">Download for Android</a></div>
+    <p>For Android phones, Google TV and Fire TV. The download is version 1.2. The app above is the next one, so it looks different. New accounts work in 1.2 on TVs, and on phones from the next version.</p>
+    <p>jaskTV comes with no films or channels of its own.</p>
+  </section>
+</main>
 
 <footer>Not affiliated with Jellyfin or Stremio. Uses the TMDB API but is not endorsed or certified by TMDB. Sintel and the other open films © Blender Foundation, CC BY. Teams and channels here are made up. <a href="https://github.com/jask-aran/jaskTV">Source code</a></footer>
 <script src="/site/demo/titles.js" defer></script>

@@ -21,6 +21,7 @@ const PLAYS = {
     [4200, { all: "live" }, "Follow your teams"],
     [4200, { all: "live:guide" }, "See what’s on"],
   ],
+  films: [[2600, { all: "movies" }], [3000, { all: "scroll:320" }], [3000, { all: "scroll:680" }], [2600, { all: "shows" }], [3000, { all: "scroll:320" }]],
   sources: [[1800, { all: `sources:${FILM}` }], [1100, { all: "next:sources-sheet" }], [1100, { all: "next:sources-sheet" }], [1100, { all: "next:sources-sheet" }], [2200, { all: "next:sources-sheet" }]],
   sport: [[4500, { all: "live" }], [4500, { all: "live:week:1" }]],
   watching: [[60000, { all: "home" }]],
