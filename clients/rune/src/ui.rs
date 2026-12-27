@@ -1367,7 +1367,7 @@ fn scene_part(s: &State, part: &str, w: f32, h: f32) -> El {
             Some((o, page, sheet)) => ground.child(sources_sheet(s, &o.card, page, sheet, w, h, 0.0, 0.0)),
             None => ground,
         },
-        _ => ground.child(col().w_full().p(20.0).gap(12.0).children(s.watching.iter().take(5).enumerate().map(|(i, item)| keep_watching_row(s, item, i)))),
+        _ => ground.child(col().w_full().px(20.0).py(20.0).gap(12.0).children(s.watching.iter().take(5).enumerate().map(|(i, item)| keep_watching_row(s, item, i)))),
     }
 }
 
