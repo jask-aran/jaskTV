@@ -149,7 +149,7 @@ impl State {
             let at = s.clock.max(0.001);
             let made = r.ok().map(|m| (m.partial, m.events(&s.live.sport.sports, now())));
             // The rest of one that came in part is asked for soon.
-            let at = if made.as_ref().is_some_and(|m| m.0) { at - 895.0 } else { at };
+            let at = if made.as_ref().is_some_and(|m| m.0) { at - 898.0 } else { at };
             s.live.months.insert(first, (at, made.map(|m| m.1)));
             s.conceal_scores();
             tx.instant();

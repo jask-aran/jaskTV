@@ -1006,6 +1006,11 @@ impl Api {
     /// Keeps the join fresh: at start, then every ten minutes (the lists change a few times a day).
     pub fn run(self: Arc<Self>, core: Arc<Core>) {
         let _ = self.core.set(Arc::downgrade(&core));
+        let weak = Arc::downgrade(&core);
+        core.images.ask_first(Box::new(move |path| {
+            let core = weak.upgrade().filter(|c| c.link.in_app())?;
+            Some(crate::logins::fetch(&core, &format!("/img/{path}"), Duration::from_secs(8))?.body)
+        }));
         self.warm.start(core.clone());
         {
             let core = core.clone();
@@ -1420,10 +1425,19 @@ impl Api {
                 return Some(found.map_or_else(|| (404, json!({ "error": "nothing more on that game" })), |v| (200, v)));
             }
             ["live", "month"] => {
-                let found = self.whats_on.month(core, query.get("month"));
+                // The home server has it at hand; without one it's made here.
+                let sports = query.get("sports").cloned().unwrap_or_else(|| self.whats_on.sports(core));
+                if let Some(v) = query.get("month").and_then(|m| at_the_server(core, &format!("month?month={}&sports={}", crate::search::enc(m), crate::search::enc(&sports)))) {
+                    return Some((200, v));
+                }
+                let found = self.whats_on.month(&sports, query.get("month"));
                 return Some(found.map_or_else(|| (400, json!({ "error": "month: 2027-01" })), |v| (200, v)));
             }
             ["live", "season"] => {
+                let of = |k: &str| crate::search::enc(query.get(k).map_or("", String::as_str));
+                if let Some(v) = at_the_server(core, &format!("season?sport={}&back={}", of("sport"), of("back"))) {
+                    return Some((200, v));
+                }
                 let found = self.whats_on.season(query.get("sport"), query.get("back"));
                 return Some(found.map_or_else(|| (404, json!({ "error": "no season for that sport" })), |v| (200, v)));
             }
@@ -4554,6 +4568,12 @@ fn at_home(base: &str) -> bool {
         // A bare name or .local is one only the home network knows.
         Err(_) => !host.is_empty() && (!host.contains('.') || host.ends_with(".local") || host.ends_with(".lan") || host.ends_with(".home")),
     }
+}
+
+/// The home server's answer to an app about a schedule: the same for every device, and there it's made once for them all.
+fn at_the_server(core: &Core, what: &str) -> Option<Value> {
+    let got = core.link.in_app().then(|| crate::logins::fetch(core, &format!("/api/live/{what}"), Duration::from_secs(8)))??;
+    serde_json::from_slice(&got.body).ok()
 }
 
 /// The home server's answer as this device's: without the files on the server itself, which come by another way

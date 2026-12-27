@@ -56,7 +56,7 @@ impl Sport {
         matches!(self.key, "ufc" | "pfl")
     }
 
-    /// `logo` is a path under [`LOGOS`], or a whole address.
+    /// `logo` is a path under [`LOGOS`], one of jaskTV's own ([`drawn`]), or a whole address.
     const fn look(self, logo: &'static str, colour: &'static str) -> Sport {
         Sport { logo: if logo.is_empty() { None } else { Some(logo) }, colour, ..self }
     }
@@ -83,6 +83,16 @@ pub const LOGOS: &str = "https://a.espncdn.com/i/";
 macro_rules! drawn {
     ($name:literal) => { concat!("https://a.espncdn.com/redesign/assets/img/icons/", $name, ".png") };
 }
+/// jaskTV's own marks, by the name after "drawn/": for the sports that are no league's, so have no logo.
+pub fn drawn(name: &str) -> Option<&'static [u8]> {
+    Some(match name {
+        "cricket.png" => include_bytes!("marks/cricket.png"),
+        "rugby.png" => include_bytes!("marks/rugby.png"),
+        "tennis.png" => include_bytes!("marks/tennis.png"),
+        "golf.png" => include_bytes!("marks/golf.png"),
+        _ => return None,
+    })
+}
 /// Wikimedia Commons, in the public domain.
 const MOTOGP: &str = "https://thumb.wikimedia.org/wikipedia/commons/thumb/f/f9/MotoGP_logo_%282024%29.svg/500px-MotoGP_logo_%282024%29.svg.png";
 
@@ -91,11 +101,11 @@ pub const SPORTS: &[Sport] = &[
     sport("nbl", "NBL", Some("basketball/nbl"), Shape::League).look("teamlogos/leagues/500-dark/nbl.png", "7a3410"),
     sport("wnba", "WNBA", Some("basketball/wnba"), Shape::League).look("teamlogos/leagues/500-dark/wnba.png", "7a2c08"),
     sport("ncaab", "College basketball", Some("basketball/mens-college-basketball"), Shape::League).look(drawn!("NCAASports_MensBasketball"), "0a2f5c"),
-    sport("cricket", "Cricket", None, Shape::Series).look(drawn!("ESPN-icon-cricket"), "1e6b3a"),
+    sport("cricket", "Cricket", None, Shape::Series).look("drawn/cricket.png", "1e6b3a"),
     sport("afl", "AFL", Some("australian-football/afl"), Shape::League).look("teamlogos/leagues/500-dark/afl.png", "0b2a4a"),
     sport("nrl", "NRL", Some("rugby-league/3"), Shape::League).look("teamlogos/leagues/500-dark/nrl.png", "0b5e2b"),
     // The English Premiership, Super Rugby, the URC, the Champions Cup and the Six Nations.
-    sport("rugby", "Rugby union", Some("rugby/267979,rugby/242041,rugby/270557,rugby/271937,rugby/180659"), Shape::League).look(drawn!("ESPN-icon-rugby"), "234a3a"),
+    sport("rugby", "Rugby union", Some("rugby/267979,rugby/242041,rugby/270557,rugby/271937,rugby/180659"), Shape::League).look("drawn/rugby.png", "234a3a"),
     sport("f1", "Formula 1", None, Shape::Meeting).look("teamlogos/leagues/500-dark/f1.png", "b0120a"),
     sport("motogp", "MotoGP", None, Shape::Meeting).look(MOTOGP, "8e1218"),
     sport("indycar", "IndyCar", Some("racing/irl"), Shape::Meeting).look("espn/teamlogos/500/indycar_series.png", "1b3f8b"),
@@ -118,8 +128,8 @@ pub const SPORTS: &[Sport] = &[
     sport("ncaaf", "College football", Some("football/college-football"), Shape::League).look(drawn!("NCAASports_Football"), "0a2f5c"),
     sport("nhl", "NHL", Some("hockey/nhl"), Shape::League).look("teamlogos/leagues/500-dark/nhl.png", "2b2b2b"),
     sport("mlb", "MLB", Some("baseball/mlb"), Shape::League).look("teamlogos/leagues/500-dark/mlb.png", "041e42"),
-    sport("tennis", "Tennis", Some("tennis/atp,tennis/wta"), Shape::Tournament).look(drawn!("ESPN-icon-tennis"), "3f5c12"),
-    sport("golf", "Golf", Some("golf/pga,golf/eur,golf/lpga,golf/liv"), Shape::Tournament).look(drawn!("ESPN-icon-golf"), "1d5c34"),
+    sport("tennis", "Tennis", Some("tennis/atp,tennis/wta"), Shape::Tournament).look("drawn/tennis.png", "3f5c12"),
+    sport("golf", "Golf", Some("golf/pga,golf/eur,golf/lpga,golf/liv"), Shape::Tournament).look("drawn/golf.png", "1d5c34"),
     sport("ufc", "UFC", Some("mma/ufc"), Shape::League).look("teamlogos/leagues/500-dark/ufc.png", "7a0a0a"),
     sport("pfl", "PFL", Some("mma/pfl"), Shape::League).look("teamlogos/leagues/500/pfl.png", "1a2550"),
     // Without a schedule: only what the provider names a slot for, on its day.

@@ -172,7 +172,7 @@ fn wide_page(s: &State, p: Page) -> El {
     let sections = sections(g);
     let shown: Vec<usize> = sections.iter().flat_map(|x| x.2.iter().copied()).collect();
     let focus = g.chosen_programme(&shown);
-    let mut board = col().w(p.width).gap(8.0).child(el().key("tv-times").w(p.width).h(TIMES).fill(c(CANVAS)).sticky_top(live_page_top()).child(ruler));
+    let mut board = col().w(p.width).gap(8.0).child(held_strip(el().key("tv-times").w(p.width).h(TIMES)).sticky_top(live_page_top()).child(ruler));
     for (n, (title, sub, list, mine)) in sections.into_iter().enumerate() {
         if list.is_empty() && n > 0 { continue; }
         let key = format!("tv-rows-{title}");

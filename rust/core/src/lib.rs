@@ -1891,6 +1891,10 @@ impl Core {
                 self.api.jellyfin_image(self, request, id, kind);
                 return;
             }
+            (["img", "drawn", name], true) => match jasktv_engine::live::events::drawn(name) {
+                Some(png) => Response::from_data(png).with_header(header("Content-Type", "image/png")).with_header(header("Cache-Control", "max-age=86400")),
+                None => Response::from_string("not found").with_status_code(404),
+            },
             (["img", ..], true) => {
                 // Ahead-of-scroll lookahead marks itself speculative (?prio=speculative, or the
                 // legacy ?ahead=1) so disk retention keeps on-screen artwork ahead of it; an

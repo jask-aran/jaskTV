@@ -479,8 +479,8 @@ impl State {
             self.live.seasons.entry(key.clone()).or_default().0 = 0.0;
             net::get(&self.handle, &format!("/api/live/season?sport={}&back={}", key.0, key.1), move |s, r: Result<SeasonFeed, String>, tx| {
                 let was = s.live.seasons.remove(&key).and_then(|x| x.1);
-                // One with something missing is asked for again in a minute.
-                let at = s.clock.max(0.001) - if r.as_ref().is_ok_and(|x| x.partial) { 1740.0 } else { 0.0 };
+                // One with something missing is asked for again in a while.
+                let at = s.clock.max(0.001) - if r.as_ref().is_ok_and(|x| x.partial) { 1790.0 } else { 0.0 };
                 s.live.seasons.insert(key, (at, r.ok().map(SeasonFeed::read).or(was)));
                 tx.instant();
             });

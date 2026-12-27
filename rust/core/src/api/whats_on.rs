@@ -25,8 +25,6 @@ const VIEW: &str = "live/on";
 const FRESH: Duration = Duration::from_secs(30);
 const REREAD: Duration = Duration::from_secs(5 * 60);
 const REST: Duration = Duration::from_secs(10 * 60);
-/// How many of a month's schedules are downloaded for one answer.
-const AT_ONCE: usize = 16;
 const CATALOGUE_DAYS: u64 = 7;
 
 pub(super) struct WhatsOn {
@@ -43,8 +41,10 @@ pub(super) struct WhatsOn {
     slots: AtomicU64,
     /// Games told in full, as last asked for.
     details: Mutex<HashMap<String, (Instant, bool, Arc<Value>)>>,
-    /// A month's schedules that wouldn't download, and when.
-    refused: Mutex<HashMap<String, Instant>>,
+    /// The schedules asked for by a page that wouldn't download, and when.
+    refused: Arc<Mutex<HashMap<String, Instant>>>,
+    /// What is being downloaded while a page shows what there was.
+    going: Arc<Mutex<HashSet<String>>>,
 }
 
 /// The settings an answer was made for.
@@ -104,7 +104,8 @@ impl WhatsOn {
             made: AtomicU64::new(0),
             slots: AtomicU64::new(0),
             details: Mutex::default(),
-            refused: Mutex::default(),
+            refused: Arc::default(),
+            going: Arc::default(),
         }
     }
 
@@ -361,7 +362,7 @@ impl WhatsOn {
     }
 
     fn path(&self, feed: &Feed) -> PathBuf {
-        self.dir.join(format!("{}.json", feed.name))
+        kept(&self.dir, feed)
     }
 
     /// The copy of a schedule, however old.
@@ -378,24 +379,7 @@ impl WhatsOn {
     /// Downloads the schedules whose copies are out of date, a few at a time: a week of a league is nine of them.
     fn fetch(&self, feeds: &[Feed], failed: &mut HashMap<String, Instant>) {
         let due: Vec<&Feed> = feeds.iter().filter(|f| !self.fresh(f) && !resting(failed, &f.name)).collect();
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        let refused = Mutex::new(Vec::new());
-        std::thread::scope(|scope| {
-            for _ in 0..due.len().min(4) {
-                scope.spawn(|| {
-                    while let Some(feed) = due.get(next.fetch_add(1, Ordering::Relaxed)) {
-                        match download(&feed.url, 8 << 20) {
-                            Ok(text) => save(&self.path(feed), &text),
-                            Err(e) => {
-                                eprintln!("live: {} schedule: {e}", feed.name);
-                                refused.lock().unwrap().push(feed.name.clone());
-                            }
-                        }
-                    }
-                });
-            }
-        });
-        failed.extend(refused.into_inner().unwrap().into_iter().map(|name| (name, Instant::now())));
+        failed.extend(download_all(&self.dir, &due).into_iter().map(|name| (name, Instant::now())));
     }
 
     // ---- Venues' pictures ----------------------------------------------------------------------------------------
@@ -473,21 +457,22 @@ impl WhatsOn {
 
     /// The followed sports' events in a month ("2027-01"), without ways to watch: streams are named for a game in its
     /// last days, and those are in the main answer. Asked for by the page that shows it, and answered when it's here.
-    pub(super) fn month(&self, core: &Core, month: Option<&String>) -> Option<Value> {
+    /// Followed sports as `month` takes them.
+    pub(super) fn sports(&self, core: &Core) -> String {
+        choices(core).sports.join(",")
+    }
+
+    pub(super) fn month(&self, sports: &str, month: Option<&String>) -> Option<Value> {
         let first = events::utc(&format!("{}-01T00:00Z", month?))? / DAY;
-        let (now, sports) = (now_ms(), choices(core).sports);
-        let sports: Vec<_> = sports.iter().filter_map(|s| sport_by_key(s)).collect();
+        let now = now_ms();
+        let sports: Vec<_> = sports.split(',').filter_map(sport_by_key).collect();
         let feeds: Vec<Vec<Feed>> = sports.iter().map(|s| schedule::month_feeds(s, first)).collect();
-        // A sport asked for by the day is a month of small downloads: some of them each time, after the other sports', so
-        // that what there is shows, and the page asks again for the rest.
-        let mut refused = self.refused.lock().unwrap().clone();
-        let mut due: Vec<Feed> = feeds.concat().into_iter().filter(|f| !self.fresh(f) && !resting(&refused, &f.name)).collect();
-        due.sort_by_key(|f| f.name.starts_with("cricket-"));
-        due.truncate(AT_ONCE);
-        self.fetch(&due, &mut refused);
-        // What won't download isn't waited for until it's tried again.
-        let missing = feeds.iter().flatten().any(|f| modified(&self.path(f)).is_none() && !resting(&refused, &f.name));
-        self.refused.lock().unwrap().extend(refused);
+        // A sport asked for by the day is a month of small downloads: what there is shows without them, and the page asks
+        // again for the rest.
+        let (by_day, whole): (Vec<Feed>, Vec<Feed>) = feeds.concat().into_iter().partition(|f| f.name.starts_with("cricket-"));
+        self.bring(&whole);
+        self.behind(&by_day);
+        let missing = self.coming(&whole) || self.coming(&by_day);
         let photos: HashMap<String, Photo> = std::fs::read(self.photos_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         let mut seen = HashSet::new();
         let mut out = Vec::new();
@@ -508,41 +493,55 @@ impl WhatsOn {
         Some(json!({"listings": out, "partial": missing}))
     }
 
-    /// Downloads what isn't here of `feeds`; whether any wouldn't come. What didn't isn't tried again for a while.
+    /// Downloads what isn't here of `feeds`, and what's out of date behind the answer; whether any wouldn't come or is
+    /// on its way. What didn't come isn't tried again for a while.
     fn bring(&self, feeds: &[Feed]) -> bool {
+        let (here, not): (Vec<Feed>, Vec<Feed>) = feeds.iter().cloned().partition(|f| modified(&self.path(f)).is_some());
+        self.behind(&here);
         let mut refused = self.refused.lock().unwrap().clone();
-        self.fetch(feeds, &mut refused);
-        let missing = feeds.iter().any(|f| modified(&self.path(f)).is_none());
+        self.fetch(&not, &mut refused);
         self.refused.lock().unwrap().extend(refused);
-        missing
+        self.coming(&here) || not.iter().any(|f| modified(&self.path(f)).is_none())
     }
 
-    /// Finds the rounds' photographs, once for each place, and has every picture come through core.
-    fn dress(&self, rounds: &mut [season::Round]) {
-        let file = self.dir.with_file_name("race-photos.json");
-        let mut known: HashMap<String, Photo> = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-        let now = now_ms();
-        let due: Vec<&season::Round> = rounds.iter().filter(|r| r.photos.first().is_some_and(|k| known.get(k).is_none_or(|p| p.url.is_none() && now - p.at > 30 * DAY))).collect();
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        let found = Mutex::new(Vec::new());
-        std::thread::scope(|scope| {
-            for _ in 0..due.len().min(6) {
-                scope.spawn(|| {
-                    while let Some(r) = due.get(next.fetch_add(1, Ordering::Relaxed)) {
-                        match first_there(&r.photos) {
-                            Ok(url) => found.lock().unwrap().push((r.photos[0].clone(), Photo { url, at: now })),
-                            Err(e) => eprintln!("live: a race's picture: {e}"),
-                        }
-                    }
-                });
-            }
+    /// Downloads what's out of date of `feeds` without anyone waiting for it.
+    fn behind(&self, feeds: &[Feed]) {
+        let refused = self.refused.lock().unwrap().clone();
+        let mut going = self.going.lock().unwrap();
+        let due: Vec<Feed> = feeds.iter().filter(|f| !self.fresh(f) && !resting(&refused, &f.name) && !going.contains(&f.name)).cloned().collect();
+        if due.is_empty() {
+            return;
+        }
+        going.extend(due.iter().map(|f| f.name.clone()));
+        let (dir, refused, going) = (self.dir.clone(), self.refused.clone(), self.going.clone());
+        std::thread::spawn(move || {
+            let failed = download_all(&dir, &due.iter().collect::<Vec<_>>());
+            refused.lock().unwrap().extend(failed.into_iter().map(|name| (name, Instant::now())));
+            going.lock().unwrap().retain(|name| !due.iter().any(|f| f.name == *name));
         });
-        let found = found.into_inner().unwrap();
-        if !found.is_empty() {
-            known.extend(found);
-            if let Ok(text) = serde_json::to_vec(&known) {
-                save(&file, &text);
-            }
+    }
+
+    /// Whether any of `feeds` is being downloaded behind an answer.
+    fn coming(&self, feeds: &[Feed]) -> bool {
+        let going = self.going.lock().unwrap();
+        feeds.iter().any(|f| going.contains(&f.name))
+    }
+
+    /// Finds the rounds' photographs, once for each place and behind the answer, and has every picture come through core.
+    /// Whether any is being looked for.
+    fn dress(&self, rounds: &mut [season::Round]) -> bool {
+        let file = self.dir.with_file_name("race-photos.json");
+        let known: HashMap<String, Photo> = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let now = now_ms();
+        let due: Vec<Vec<String>> = rounds.iter().map(|r| r.photos.clone()).filter(|p| p.first().is_some_and(|k| known.get(k).is_none_or(|p| p.url.is_none() && now - p.at > 30 * DAY))).collect();
+        const PICTURES: &str = "race-photos";
+        let looking = !due.is_empty() || self.going.lock().unwrap().contains(PICTURES);
+        if !due.is_empty() && self.going.lock().unwrap().insert(PICTURES.into()) {
+            let going = self.going.clone();
+            std::thread::spawn(move || {
+                find_race_photos(&file, &due);
+                going.lock().unwrap().remove(PICTURES);
+            });
         }
         for r in rounds {
             let photo = r.photo.take().or_else(|| known.get(r.photos.first()?)?.url.clone());
@@ -550,6 +549,7 @@ impl WhatsOn {
             r.map = r.map.take().map(|u| crate::images::web(&u));
             r.faces = r.faces.iter().map(|u| crate::images::web(u)).collect();
         }
+        looking
     }
 
     /// A sport's season on now or next, or one `back` before it: asked for by the page that shows it.
@@ -581,7 +581,7 @@ impl WhatsOn {
         missing |= self.bring(&rest);
         missing |= self.bring(&season::playoff_feeds(sport, &season::parts(sport, year, &copy), now));
         let mut found = season::season(sport, year, &copy, now);
-        self.dress(&mut found.rounds);
+        missing |= self.dress(&mut found.rounds);
         let mut v = json!(found);
         v["partial"] = json!(missing);
         Some(v)
@@ -741,6 +741,60 @@ fn wiki_photo(v: &Value) -> Option<String> {
     })
 }
 
+/// Where a schedule's copy is.
+fn kept(dir: &std::path::Path, feed: &Feed) -> PathBuf {
+    dir.join(format!("{}.json", feed.name))
+}
+
+/// Downloads schedules, four at a time; the names of those that wouldn't come.
+fn download_all(dir: &std::path::Path, feeds: &[&Feed]) -> Vec<String> {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let refused = Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for _ in 0..feeds.len().min(4) {
+            scope.spawn(|| {
+                while let Some(feed) = feeds.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    match download(&feed.url, 8 << 20) {
+                        Ok(text) => save(&kept(dir, feed), &text),
+                        Err(e) => {
+                            eprintln!("live: {} schedule: {e}", feed.name);
+                            refused.lock().unwrap().push(feed.name.clone());
+                        }
+                    }
+                }
+            });
+        }
+    });
+    refused.into_inner().unwrap()
+}
+
+/// Looks for each race's photograph among the addresses it may be at, and adds what it finds to `file`.
+fn find_race_photos(file: &std::path::Path, due: &[Vec<String>]) {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let found = Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for _ in 0..due.len().min(6) {
+            scope.spawn(|| {
+                while let Some(tries) = due.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    match first_there(tries) {
+                        Ok(url) => found.lock().unwrap().push((tries[0].clone(), Photo { url, at: now_ms() })),
+                        Err(e) => eprintln!("live: a race's picture: {e}"),
+                    }
+                }
+            });
+        }
+    });
+    let found = found.into_inner().unwrap();
+    if found.is_empty() {
+        return;
+    }
+    let mut known: HashMap<String, Photo> = std::fs::read(file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    known.extend(found);
+    if let Ok(text) = serde_json::to_vec(&known) {
+        save(file, &text);
+    }
+}
+
 fn resting(failed: &HashMap<String, Instant>, name: &str) -> bool {
     failed.get(name).is_some_and(|at| at.elapsed() < REST)
 }
@@ -842,6 +896,32 @@ mod tests {
         assert!(crate::images::web("https://x/a.jpg?w=1").starts_with("/img/web/"));
     }
 
+    /// A page shows an old copy at once: the new one comes behind it, and until it's in the page knows to ask again.
+    #[test]
+    fn an_old_copy_is_not_waited_for() {
+        let dir = std::env::temp_dir().join(format!("jasktv-behind-{}", std::process::id()));
+        // Takes the call and never answers.
+        let slow = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let feed = |name: &str, fresh_minutes| Feed { name: name.into(), url: format!("http://{}/", slow.local_addr().unwrap()), fresh_minutes };
+        let it = WhatsOn::new(dir.clone());
+        for name in ["old", "new"] {
+            save(&it.path(&feed(name, 0)), b"{}");
+        }
+        let began = Instant::now();
+        assert!(it.bring(&[feed("old", 0), feed("new", 60)]), "more is coming");
+        assert!(began.elapsed() < Duration::from_secs(2), "waited");
+        assert!(it.coming(&[feed("old", 0)]) && !it.coming(&[feed("new", 60)]));
+        assert!(!it.bring(&[feed("new", 60)]), "all here");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn every_drawn_mark_is_there() {
+        for l in SPORTS.iter().filter_map(|s| s.logo?.strip_prefix("drawn/")) {
+            assert!(jasktv_engine::live::events::drawn(l).is_some_and(|b| b.starts_with(b"\x89PNG")), "{l}");
+        }
+    }
+
     #[test]
     fn a_dropped_sport_goes_at_once_and_the_rest_stays() {
         let v = json!({"listings": [{"sport": "nba"}, {"sport": "ufc"}], "later": [{"sport": "ufc"}], "side_feeds": {"nba": [], "ufc": []}});
@@ -856,7 +936,7 @@ fn sports() -> Value {
         json!({
             "key": s.key, "label": s.label, "colour": s.colour, "teams": s.has_teams(), "season": season::has_season(s), "away_first": s.away_first(),
             "meeting": s.shape == jasktv_engine::live::events::Shape::Meeting,
-            "logo": s.logo.map(|l| if l.starts_with("https:") { crate::images::web(l) } else { format!("{LEAGUE_LOGOS}{l}") }),
+            "logo": s.logo.map(|l| if l.starts_with("https:") { crate::images::web(l) } else if l.starts_with("drawn/") { format!("/img/{l}") } else { format!("{LEAGUE_LOGOS}{l}") }),
             "group": s.group(),
         })
     };

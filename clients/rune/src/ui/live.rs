@@ -166,6 +166,8 @@ pub(crate) struct Guide {
     /// The round the pointer is over on the year's lines: its sport, how many seasons back, and which.
     over: Option<(String, i64, usize)>,
     seasons: HashMap<(String, i64), (f64, Option<Season>)>,
+    /// Those the Season view opens on were asked for before it was opened.
+    seasons_ahead: bool,
     /// When a phone's day strip was last pressed: the page then moves by itself, and which day it passes isn't news.
     day_pressed: f64,
     chosen: Option<String>,
@@ -1197,12 +1199,23 @@ impl State {
         if matches!(self.live.tab(), View::Sport) && self.live.span == Span::Month && self.live.sport.loaded { self.load_month(month_first(day_of(self.live.now), self.live.month)); }
         if matches!(self.live.tab(), View::Sport) && self.live.span == Span::Week && self.live.week != 0 && self.live.sport.loaded { for m in self.live.week_months() { self.load_month(m); } }
         if matches!(self.live.tab(), View::Sport) && self.live.span == Span::Season && self.live.sport.loaded { self.load_seasons(); }
+        if desktop_layout() && matches!(self.live.tab(), View::Sport) && self.live.sport.loaded { self.load_ahead(); }
         self.load_open_game();
         let g = &mut self.live;
         if matches!(g.tab(), View::Tv) && !g.tv_pending && clock >= g.tv_at { self.load_tv(); }
         let g = &mut self.live;
         if matches!(g.view, View::Channels | View::Picker) && !g.browse_pending && clock >= g.browse_at { self.load_browse(); }
         let _ = tx;
+    }
+
+    /// What the Month and Season views would open on, before they're opened: once, and never again until they are.
+    fn load_ahead(&mut self) {
+        let ahead: &[i64] = if self.live.span == Span::Month { &[-1, 1] } else { &[0] };
+        for n in ahead {
+            let first = month_first(day_of(self.live.now), self.live.month + n);
+            if !self.live.months.contains_key(&first) { self.load_month(first); }
+        }
+        if !self.live.seasons_ahead { self.live.seasons_ahead = true; self.load_seasons(); }
     }
 
     /// The playlist's live categories, for the parental controls.

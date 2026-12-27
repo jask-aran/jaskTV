@@ -15,7 +15,7 @@ use rune::{
 use std::borrow::Cow;
 
 use crate::components::{
-    carousel, carousel_at, carousel_at_keys, carousel_keys, carousel_keys_virtual, downloads_popover, frost, glass, glass_circle_holding,
+    carousel, carousel_at, carousel_at_keys, carousel_keys, carousel_keys_virtual, downloads_popover, frost, held_strip, glass, glass_circle_holding,
     glass_circle, glass_circle_in_page, glass_flat, glass_live, glass_live_art, glass_live_available,
     glass_menu, glass_sheet, grid, grid_columns, grid_row, hero_wash_with,
     shelf_virtual_eligible, GLASS, GLASS_REDUCED_TRANSPARENCY,
@@ -1690,9 +1690,6 @@ fn browse(s: &State, w: f32, h: f32) -> El {
     if phone_layout() && !on_tv() {
         let header = s.open.is_empty();
         if header || status_bar() > 0.0 { root = root.child(if header && s.dest.is_live_page() { live::top_shade() } else { top_shade(header) }); }
-    } else if desktop_layout() && live::header_tabs(s) {
-        // The days and times that stay under the header would have the games they cover come out again above them.
-        root = root.child(el().key("live-cover").pin(Some(page_start()), Some(0.0), Some(0.0), None).h(header()).fill(c(CANVAS)).inert());
     }
     if nav_bar() > 0.0 {
         root = root.child(el().key("nav-shade").pin(Some(0.0), None, Some(0.0), Some(0.0)).h(nav_bar() + 20.0)

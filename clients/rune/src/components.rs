@@ -314,6 +314,13 @@ fn glass_circle_around(face: El, help: &str, size: f32, live: bool) -> El {
         .child(face)
 }
 
+/// A strip that stays put under a desktop's header while the page goes on beneath both, blurred here: solid, what it
+/// covers would come out again above it, cut off. Elsewhere nothing shows above it, and it's solid.
+pub fn held_strip(e: El) -> El {
+    let clear = crate::ui::desktop_layout() && glass_live_available();
+    if clear { e.radius(12.0).backdrop_blur(BackdropBlur::new(18.0).saturate(1.4).brightness(0.9)).fill(black(0.55)) } else { e.fill(c(crate::ui::CANVAS)) }
+}
+
 /// A frosted badge over a poster (Android's PosterFrost, badge tone): on desktop Frosted/Clear
 /// the art behind is blurred and darkened under a neutral tint; on Android (phones/tablets and
 /// TV), the TV layout, phone layout, reduced transparency or Glass = Solid the badge never takes

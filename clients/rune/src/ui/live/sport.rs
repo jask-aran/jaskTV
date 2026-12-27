@@ -239,8 +239,7 @@ fn waiting(g: &Guide) -> Option<&'static str> {
     Some(if g.sport_at > 0.0 && !g.sport.loaded { "Couldn’t load the games. Retrying…" } else { "Loading this week’s games…" })
 }
 
-/// The line over the games: the sports, by their marks, the way to change them, and how much time to show. A desktop has
-/// room for the names of those with something on.
+/// The line over the games: the sports, by their marks, the way to change them, and how much time to show.
 fn top(s: &State, p: Page) -> El {
     let g = &s.live;
     let (h, mark) = if p.phone() { (44.0, 27.0) } else if p.tv() { (36.0, 24.0) } else { (38.0, 25.0) };
@@ -248,7 +247,7 @@ fn top(s: &State, p: Page) -> El {
     for (info, busy) in g.sports_shown() {
         let (k, on) = (info.key.clone(), g.only.as_ref() == Some(&info.key));
         // The one chosen, pressed again, is all of them again.
-        list.push(pick_sport(s, info, on, on || (busy && p.wide() && !p.tv()), busy, h, mark).stop()
+        list.push(pick_sport(s, info, on, busy, h, mark).stop()
             .on_press(move |s: &mut State, tx: &mut Tx| { s.live.only = (!on).then(|| k.clone()); s.live.chosen = None; tx.instant(); }));
     }
     list.push(quiet_pick("sport-choose".into(), false, h, 0.0, vec![lit_ink(icon(&icons::PLUS, 18.0).color(c(DIM)))]).label("Choose sports").help(if on_tv() || compact() { "" } else { "Choose sports" })
@@ -293,7 +292,7 @@ fn day_heads(s: &State, p: Page) -> El {
             .child(label(name, 14.0, 700.0, c(if on { INK } else { 0xB0ACA7 }))).child(label(date, 12.0, 400.0, c(DIM)).truncate().shrink())
             .children(on.then(|| el().pin(Some(10.0), None, Some(10.0), Some(0.0)).h(2.0).radius(1.0).fill(c(INK))))
     }));
-    col().key("day-heads").w_full().fill(c(CANVAS)).sticky_top(live_page_top()).child(head).child(el().w_full().h(1.0).fill(white(0.12)))
+    held_strip(col().key("day-heads").w_full()).sticky_top(live_page_top()).child(head).child(el().w_full().h(1.0).fill(white(0.12)))
 }
 
 /// How much lighter today's column is.

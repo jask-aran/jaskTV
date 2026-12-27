@@ -100,7 +100,11 @@ pub struct Images {
     writes: Arc<AtomicUsize>,
     prune_scheduled: Arc<AtomicBool>,
     http: ureq::Agent,
+    /// Asks the home server for a picture: it has most of those its answers name, and only it knows where the rest are.
+    server: OnceLock<Ask>,
 }
+
+type Ask = Box<dyn Fn(&str) -> Option<Vec<u8>> + Send + Sync>;
 
 impl Images {
     pub fn new(dir: PathBuf, cap_bytes: u64) -> Self {
@@ -115,6 +119,7 @@ impl Images {
                 .timeout_connect(Duration::from_secs(10))
                 .timeout(Duration::from_secs(30))
                 .build(),
+            server: OnceLock::new(),
         }
     }
 
@@ -124,6 +129,10 @@ impl Images {
     /// use `get_with_priority` with `Priority::Speculative` so lookahead never displaces on-screen artwork.
     pub fn get(&self, path: &str) -> Option<(PathBuf, &'static str)> {
         self.load(path, Priority::Foreground)
+    }
+
+    pub fn ask_first(&self, server: Ask) {
+        let _ = self.server.set(server);
     }
 
     /// Like `get`, but the caller states how strongly this access should be retained when
@@ -246,21 +255,24 @@ impl Images {
 
     fn fetch(&self, path: &str, file: &std::path::Path) -> Option<()> {
         if path.starts_with("web/") {
+            if let Some(bytes) = self.server.get().and_then(|ask| ask(path)) {
+                return self.keep(path, file, &bytes[..]);
+            }
             let url = WEB.get()?.lock().unwrap().get(path)?.clone();
-            return self.keep(path, file, self.http.get(&url).set("User-Agent", "jasktv-core").call().ok()?);
+            return self.keep(path, file, self.http.get(&url).set("User-Agent", "jasktv-core").call().ok()?.into_reader());
         }
         let host = if is_logo(path) { "a.espncdn.com" } else { "image.tmdb.org" };
         let get = |path: &str| self.http.get(&format!("https://{host}/{path}")).call().ok();
         // Not every logo has a version for dark pages.
         let plain = || get(&path.replace("/500-dark/", "/500/")).filter(|_| path.contains("/500-dark/"));
-        self.keep(path, file, get(path).or_else(plain)?)
+        self.keep(path, file, get(path).or_else(plain)?.into_reader())
     }
 
-    fn keep(&self, path: &str, file: &std::path::Path, resp: ureq::Response) -> Option<()> {
+    fn keep(&self, path: &str, file: &std::path::Path, body: impl std::io::Read) -> Option<()> {
         let tmp = self.dir.join(format!("{}.part", path.replace('/', "_")));
         let mut out = std::fs::File::create(&tmp).ok()?;
         std::io::copy(
-            &mut std::io::Read::take(resp.into_reader(), 20 << 20),
+            &mut std::io::Read::take(body, 20 << 20),
             &mut out,
         )
         .ok()?;
