@@ -2371,7 +2371,8 @@ fn sidebar(s: &State, h: f32) -> El {
         .fill(if on { white(0.17) } else { white(0.0) }).hover_fill(if on { white(0.17) } else { white(0.08) }).cursor(Cursor::Pointer)
         .help("Ctrl+,").on_press(|s: &mut State, tx: &mut Tx| s.select(Dest::Settings, tx))
         .child(icon(&icons::GEAR, 22.0).color(if on { Color::WHITE } else { c(0xB0B0B0) }))
-        .child(label("Settings", 14.0, if on { 600.0 } else { 500.0 }, if on { Color::WHITE } else { c(0xC8C8C8) }));
+        .child(label("Settings", 14.0, if on { 600.0 } else { 500.0 }, if on { Color::WHITE } else { c(0xC8C8C8) }))
+        .children(s.premium().then(|| row().grow(1.0).justify_end().child(premium_pill(10.5))));
     footer = footer
         .child(settings_row.tv())
         .child(row().w_full().h(SERVER_H).child(server_row(s)));
@@ -2580,6 +2581,7 @@ fn bars(s: &State, w: f32, root: El) -> El {
     let settings_icon = if small { &PERSON } else { &icons::GEAR };
     let settings = glass_circle(settings_icon, if small { "Account and settings" } else { "Settings" }, size).help(if small { "" } else { "Settings" }).label(if small { "Account and settings" } else { "Settings" }).key("nav-settings")
         .tv().on_press(|s: &mut State, tx: &mut Tx| s.select(Dest::Settings, tx));
+    let settings = settings.children(premium_mark(s, 16.0));
     buttons = buttons.child(if on(Dest::Settings) { settings.border(2.0, white(0.7)) } else { settings });
     // Search takes what's left across a narrow screen (a phone on its side), up to 260.
     let search_w = (w - 2.0 * inset - wordmark_w - tabs_w - buttons_w - 5.0 * 14.0).clamp(84.0, 260.0);
@@ -2626,6 +2628,20 @@ fn bars(s: &State, w: f32, root: El) -> El {
                 .child(tabs).child(el().w(search_w).shrink().child(search_field(s)))
                 .child(el().grow(1.0)).child(buttons))
     }
+}
+
+const PREMIUM: u32 = 0xF2C265;
+
+/// Premium's mark on the button that leads to the account: a gold star at its corner.
+fn premium_mark(s: &State, size: f32) -> Option<El> {
+    s.premium().then(|| el().key("premium-mark").pin(None, Some(0.0), Some(0.0), None).size(size, size).radius(size / 2.0).center().fill(c(PREMIUM)).border(1.5, c(CANVAS))
+        .child(icon(&icons::STAR_FILLED, size * 0.56).color(c(0x1A1406))))
+}
+
+/// The same in words, where there's room for them.
+fn premium_pill(text: f32) -> El {
+    row().key("premium-pill").h(text + 9.0).px(text * 0.75).gap(text * 0.35).radius((text + 9.0) / 2.0).items_center().fill(c(PREMIUM))
+        .child(icon(&icons::STAR_FILLED, text * 0.95).color(c(0x1A1406))).child(label("Premium", text, 700.0, c(0x1A1406)))
 }
 
 /// Open details when metadata exists, or resume the unmatched provider item directly.

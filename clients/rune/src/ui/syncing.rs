@@ -112,6 +112,17 @@ mod tests {
         assert_eq!([shows(None, true), shows(Some(false), true), shows(Some(true), false)], [[false; 3]; 3]);
     }
 
+    /// Premium's mark: from the start by what was last known, gone when signed out or ended.
+    #[test]
+    fn premium_shows_while_the_account_has_it() {
+        let shows = |premium: bool, account: Option<&str>| runtime(|s| {
+            s.prefs.premium = premium;
+            s.account = account.map(|a| Account { account: a.into(), ..Default::default() });
+        }).state.premium();
+        assert_eq!([shows(true, None), shows(true, Some("signed_in")), shows(true, Some("standalone")), shows(false, Some("signed_in"))], [true, true, false, false]);
+        assert!(runtime(|s| s.prefs.premium = true).presented("premium-pill").is_some() || !desktop_layout());
+    }
+
     /// Every full-window page has the strip that moves the window.
     #[test]
     fn a_page_without_the_sidebar_moves_the_window() {

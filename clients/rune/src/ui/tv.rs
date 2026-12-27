@@ -137,6 +137,7 @@ pub(super) fn tv_bars(s: &State, _w: f32, root: El) -> El {
     if on(Dest::Settings) {
         settings = settings.border(2.0, white(0.7));
     }
+    let settings = settings.children(premium_mark(s, 14.0 * u));
     let buttons = row().gap(tv_metrics::TOPBAR_BUTTON_GAP * u).items_center().child(search).children(syncing::button(s, tv_metrics::TOPBAR_CIRCLE * u)).child(downloads).child(settings);
     // Left at the first tab / Right at the Settings gear must not fall through the bar's
     // directional scope into the page: consume the key at the ends. Down must not fall

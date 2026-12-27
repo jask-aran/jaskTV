@@ -173,18 +173,17 @@ fn plan(s: &State) -> Option<(&str, bool)> { let p = &s.account_devices.as_ref()
 fn account(s: &State, w: f32) -> Vec<El> {
     if s.account.is_none() { return vec![card(vec![inset(small("Checking your account…"))])]; }
     if !s.in_account() { return vec![signed_out(), be_let_in(s, w)]; }
-    let mut out = vec![card(vec![if s.settings_form == Some("sign-out") {
+    const SAME: &str = "Playlists, settings and watch history are the same on all your devices";
+    let who = if s.settings_form == Some("sign-out") {
         setting("Sign out of this device?", Some("What came from your account leaves this device. It stays on your others."), row().gap(8.0)
             .child(button("sign-out-no", "Cancel", |s, _| s.settings_form = None))
             .child(main_button("sign-out", "Sign out", |s, _| { s.settings_form = None; s.sign_out(); })))
     } else {
-        setting(email(s).unwrap_or("Signed in"), Some(&match plan(s) {
-                Some((name, true)) => format!("jaskTV {name} · playlists, settings and watch history are the same on all your devices"),
-                Some((name, false)) => format!("jaskTV {name} has ended. New changes stay on this device"),
-                None => "Playlists, settings and watch history are the same on all your devices".to_string(),
-            }),
-            button("open-sign-out", "Sign out", |s, _| s.settings_form = Some("sign-out")))
-    }])];
+        setting(email(s).unwrap_or("Signed in"), plan(s).is_none().then_some(SAME), button("open-sign-out", "Sign out", |s, _| s.settings_form = Some("sign-out")))
+    };
+    let premium = plan(s).map(|(name, has)| if has { setting(&format!("jaskTV {name}"), Some(SAME), premium_pill(if on_tv() { 11.0 } else { 12.0 })) }
+        else { setting(&format!("jaskTV {name} has ended"), Some("Everything here still works. New changes stay on this device."), el()) });
+    let mut out = vec![card(std::iter::once(who).chain(premium).collect())];
     out.push(let_in(s, w));
     let asking = s.settings_form == Some("recovery");
     out.push(card(vec![if asking {
