@@ -1405,6 +1405,29 @@ mod tests {
         b
     }
 
+    /// While a game is played its card still says how each side has been going, and a way with nothing on it isn't offered
+    /// among the best: it's named, and stays in the list of all of them.
+    #[test]
+    fn a_live_game_keeps_its_history_and_hides_what_isnt_on() {
+        let open = |checked: Option<bool>| runtime(View::Sport, (1400.0, 900.0), |g| {
+            let side = |n: i64| Club { id: format!("nba:{n}"), name: format!("Side {n}"), short: format!("Side {n}"), score: Some("50".into()), lines: vec!["25".into(); 2], ..Default::default() };
+            let way = |t: &str, checked| Way { title: t.into(), keys: vec![format!("p|{t}")], count: 1, checked, ..Default::default() };
+            g.sport = SportFeed { loaded: true, followed: vec!["nba".into()], sports: vec![SportInfo { key: "nba".into(), label: "NBA".into(), teams: true, ..Default::default() }], ..Default::default() };
+            g.sport.events = vec![Event { id: "a".into(), sport: "nba".into(), title: "One at Two".into(), start: g.now - HOUR, days: 1, live: true, sides: vec![side(1), side(2)],
+                ways: vec![way("NBA", Some(true)), way("TSN", None), way("PASS", checked)], ..Default::default() }];
+            g.sport_at = f64::MAX;
+            g.chosen = Some("a".into());
+            let form = || (0..5).map(|_| PastGame { result: "W".into(), score: "108-100".into(), opponent: "BOS".into(), ..Default::default() }).collect();
+            let half = |n: i64| GameSide { id: format!("nba:{n}"), form: form(), ..Default::default() };
+            g.details.insert("a".into(), (f64::MAX, Some(GameDetail { sides: vec![half(1), half(2)], meetings: 4, met: vec![Met { at: g.now - 20 * DAY, scores: vec![("nba:2".into(), "115".into()), ("nba:1".into(), "97".into())] }] })));
+        });
+        let rt = open(Some(false));
+        assert!(rt.presented("outlook").is_some_and(|r| r.0[3] > 60.0), "its history shows");
+        assert!(rt.presented("way-1").is_some() && rt.presented("way-2").is_none(), "what isn't on is left out");
+        assert!(rt.presented("ways-streams").is_some());
+        assert!(open(None).presented("way-2").is_some(), "one nobody has looked at is still offered");
+    }
+
     /// In a small window the player's row has no volume slider: its button opens one. In a wide one it mutes, as before.
     #[test]
     fn a_small_player_opens_its_volume() {
@@ -1564,7 +1587,7 @@ mod tests {
                 let form = || (0..5).map(|_| PastGame { result: "W".into(), score: "108-100".into(), opponent: "BOS".into(), ..Default::default() }).collect();
                 let out = || vec![["A. Player".into(), "Out".into()], ["B. Player".into(), "Day-To-Day".into()]];
                 let side = |n: i64| if !over { GameSide { id: format!("nba:{n}"), form: form(), out: out(), ..Default::default() } } else { GameSide { id: format!("nba:{n}"), players: vec![BoxPart { columns: vec!["PTS".into(), "REB".into()], rows: (0..10).map(|p| (format!("Player {p}"), vec!["20".into(), "5".into()])).collect(), ..Default::default() }], ..Default::default() } };
-                g.details.insert("a".into(), (f64::MAX, Some(GameDetail { sides: vec![side(1), side(2)] })));
+                g.details.insert("a".into(), (f64::MAX, Some(GameDetail { sides: vec![side(1), side(2)], ..Default::default() })));
             });
             for _ in 0..5 { rt.frame(1.0 / 60.0); }
             // Slim until asked, and then for good.

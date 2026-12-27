@@ -133,7 +133,15 @@ impl Listing {
 /// One game in full (`/api/live/game`), by side.
 #[derive(Default, Deserialize)]
 #[serde(default)]
-pub(crate) struct GameDetail { pub sides: Vec<GameSide> }
+pub(crate) struct GameDetail {
+    pub sides: Vec<GameSide>,
+    /// How often they meet this season, and their meetings so far, latest first.
+    pub meetings: usize, pub met: Vec<Met>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct Met { pub at: i64, pub scores: Vec<(String, String)> }
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
@@ -345,6 +353,11 @@ impl Event {
         let streams = (n > 0).then(|| plural(n, "stream"));
         let on = channel.map(|w| if channels > 2 { plural(channels, "channel") } else { w.title.clone() });
         match (streams, on) { (Some(a), Some(b)) => Some(format!("{a}, {b}")), (a, b) => a.or(b) }
+    }
+    /// Its ways to show: not those found to have nothing on, while there's another. They stay among all its streams.
+    pub fn shown(&self) -> Vec<&Way> {
+        let on: Vec<&Way> = self.ways.iter().filter(|w| w.checked != Some(false)).collect();
+        if on.iter().any(|w| !w.replay) { on } else { self.ways.iter().collect() }
     }
     pub fn best(&self) -> Option<&Way> { self.ways.iter().find(|w| !w.replay && !w.keys.is_empty()) }
 }

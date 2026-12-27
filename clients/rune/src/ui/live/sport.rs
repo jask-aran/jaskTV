@@ -348,8 +348,8 @@ fn week_panel(s: &State, e: Ev, w: f32, flush: (bool, bool)) -> El {
         if table && !on_tv() { card = card.key("week-panel-score").cursor(Cursor::Pointer).stop().on_press(flip_detail); }
         let lines = e.sides.iter().any(|x| !x.lines.is_empty());
         let mut side = col().w(room).gap(10.0);
-        // One that's over has how it went; one to come, how each side is going; then where to watch.
-        if !e.done && !e.live { side = side.children(outlook(s, e, room)); }
+        // One that's over has how it went; any other, how each side has been going; then where to watch.
+        if !e.done { side = side.children(outlook(s, e, room)); }
         if e.done && (lines || !e.leaders.is_empty()) {
             let both = lines && !e.leaders.is_empty();
             let gap = if room < 640.0 { 20.0 } else { 32.0 };
@@ -442,9 +442,12 @@ const OPEN_WAYS: &str = "week-panel-ways";
 /// asked for the rest.
 fn where_to(s: &State, e: Ev, w: f32, slim: bool) -> El {
     let best = e.best();
-    let list: Vec<&Way> = best.into_iter().chain(e.ways.iter().filter(|w| best.is_none_or(|b| !std::ptr::eq(b, *w)))).collect();
+    let list: Vec<&Way> = best.into_iter().chain(e.shown().into_iter().filter(|w| best.is_none_or(|b| !std::ptr::eq(b, *w)))).collect();
     let (across, most) = ways_across(s, e, w, slim);
-    let missing = (!e.done && !e.elsewhere.is_empty()).then(|| label(format!("Not in your playlist: {}", e.elsewhere.join(", ")), 12.0, 400.0, c(DIM)));
+    let dead: Vec<String> = e.ways.iter().filter(|w| w.checked == Some(false) && !list.iter().any(|x| std::ptr::eq(*x, *w))).map(way_name).collect();
+    let notes = [("Nothing on", if e.done { vec![] } else { dead }), ("Not in your playlist", if e.done { vec![] } else { e.elsewhere.clone() })];
+    let notes: Vec<String> = notes.into_iter().filter(|x| !x.1.is_empty()).map(|(what, names)| format!("{what}: {}", names.join(", "))).collect();
+    let missing = (!notes.is_empty()).then(|| label(notes.join("  ·  "), 12.0, 400.0, c(DIM)));
     let mut out = col().w(w).gap(7.0);
     out = if list.is_empty() || best.is_none() && !e.done { out.child(label(nowhere(e), 13.0, 400.0, c(DIM)).wrap()).children(missing.map(|m| m.wrap().max_lines(2))) } else {
         let all = choices(e).map(|n| {
@@ -468,7 +471,8 @@ const WAY_W: f32 = 166.0;
 /// How many ways to watch fit side by side, and how many are shown: two lines of them in a slim card.
 fn ways_across(s: &State, e: Ev, w: f32, slim: bool) -> (usize, usize) {
     let across = ((w + 7.0) / (WAY_W + 7.0)).floor().max(1.0) as usize;
-    (across, if slim && e.ways.len() > 2 * across && !s.live.more.contains(OPEN_WAYS) { 2 * across - 1 } else { e.ways.len() })
+    let ways = e.shown().len();
+    (across, if slim && ways > 2 * across && !s.live.more.contains(OPEN_WAYS) { 2 * across - 1 } else { ways })
 }
 
 /// The open game's card for a remote, from its top: More detail, the table's two sides, then the reminders and the ways
@@ -490,7 +494,7 @@ fn remote_panel(s: &State, e: Ev, inside: f32, full: bool) {
     let shown = if full { !(e.done && e.ways.is_empty()) } else { !e.done || !e.ways.is_empty() };
     let (across, most) = ways_across(s, e, if full { inside } else { slim_room(inside) }, !full);
     let mut ways: Vec<String> = if shown { (0..most).map(|n| format!("way-{n}")).collect() } else { vec![] };
-    if shown && most < e.ways.len() { ways.push("ways-more".into()); }
+    if shown && most < e.shown().len() { ways.push("ways-more".into()); }
     if shown && (e.done || e.best().is_some()) && choices(e).is_some() { remote_row(s, line("streams"), vec!["ways-streams".into()], None, card); }
     let mut lines: Vec<Vec<String>> = ways.chunks(across).map(<[String]>::to_vec).collect();
     if full { remote_row(s, line("remind"), left, None, card); }
@@ -527,7 +531,10 @@ fn way_tile(s: &State, e: Ev, w: &Way, first: bool, n: usize, each: f32) -> El {
     let (ink, dim) = if first { (Color::BLACK, black(0.6)) } else { (c(INK), c(DIM)) };
     let on_now = e.live && !w.replay;
     let (mark, red) = if first { (0x1E8E5A, 0xC9323A) } else { (GREEN, 0xFF5A62) };
-    let count = if w.stations.is_empty() { plural(w.count.max(1), "stream") } else { "Choose city".into() };
+    let off = w.checked == Some(false) && w.stations.is_empty();
+    let on_now = on_now && !off;
+    let mark = if off { 0x8A8A8A } else { mark };
+    let count = if off { "Nothing on right now".into() } else if w.stations.is_empty() { plural(w.count.max(1), "stream") } else { "Choose city".into() };
     let sharpest = super::super::quality(w.quality);
     let more: Vec<String> = [Some(way_name(w)), Some(way_sub(w)).filter(|x| !x.is_empty())].into_iter().flatten().collect();
     let tile = lit(row().key(format!("way-{n}")).w(each).h(36.0).pl(5.0).pr(9.0).gap(8.0).radius(8.0).items_center().cursor(Cursor::Pointer).help(more.join(", "))
@@ -539,7 +546,8 @@ fn way_tile(s: &State, e: Ev, w: &Way, first: bool, n: usize, each: f32) -> El {
     holds(presses(tile, offer.clone(), !w.stations.is_empty()), &key, offer)
 }
 
-/// Before a game, each side in short: its record and place, its last games (latest first), and who is out.
+/// Each side in short: its record and place, its last games before this one (latest first), and who is out; then how the
+/// two have done against each other this season.
 fn outlook(s: &State, e: Ev, w: f32) -> Option<El> {
     if e.sides.len() != 2 || !s.live.sport_info(&e.sport).is_some_and(|i| i.teams) { return None; }
     let d = match s.live.details.get(&e.id) {
@@ -569,7 +577,17 @@ fn outlook(s: &State, e: Ev, w: f32) -> Option<El> {
         }
         out
     }).collect();
-    Some(row().key("outlook").w(w).gap(24.0).items_start().pb(4.0).children(sides))
+    let met = d.and_then(|d| met(e, d)).map(|t| label(t, 12.0, 400.0, c(DIM)).truncate());
+    Some(col().key("outlook").w(w).gap(7.0).pb(4.0).child(row().w(w).gap(24.0).items_start().children(sides)).children(met))
+}
+
+/// "Against each other this season: Grizzlies 115–97 on 26 Nov", or that they haven't met yet.
+fn met(e: Ev, d: &GameDetail) -> Option<String> {
+    if d.meetings < 2 { return None; }
+    if d.met.is_empty() { return Some(format!("Their first of {} games against each other this season", d.meetings)); }
+    let name = |id: &str| e.sides.iter().find(|x| x.id == id).map(|x| x.short.clone());
+    let all: Vec<String> = d.met.iter().take(3).filter_map(|m| { let [a, b] = &m.scores[..] else { return None }; Some(format!("{} {}–{} on {}", name(&a.0)?, a.1, b.1, date_short(day_of(m.at)))) }).collect();
+    (!all.is_empty()).then(|| format!("Against each other this season: {}", all.join(", ")))
 }
 
 /// A side's record and where it stands: "17-13, 8th in West".

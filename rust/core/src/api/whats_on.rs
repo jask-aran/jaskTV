@@ -504,13 +504,39 @@ impl WhatsOn {
         }
         let read = download(&url, 16 << 20).map_err(|e| eprintln!("live: a game: {e}")).ok().and_then(|text| schedule::detail(sport, &text));
         let Some(found) = read else { return held.map(|h| (*h.2).clone()) };
-        let v = json!(found);
+        let mut found = found;
+        let known = held.map(|h| h.2);
+        if found.sides.iter().any(|s| s.form.is_empty()) && !known.as_ref().is_some_and(|v| v["sides"][0]["form"].as_array().is_some_and(|f| !f.is_empty())) {
+            self.add_form(sport, id, &mut found);
+        }
+        let mut v = json!(found);
+        // Worked out once: a game being played is read again every half minute, and those don't change.
+        for (i, side) in v["sides"].as_array_mut().into_iter().flatten().enumerate() {
+            if let Some(old) = known.as_ref().map(|k| &k["sides"][i]).filter(|k| k["id"] == side["id"] && side["form"].as_array().is_some_and(Vec::is_empty)) {
+                side["form"] = old["form"].clone();
+            }
+        }
         let mut details = self.details.lock().unwrap();
         if details.len() >= 60 {
             details.clear();
         }
         details.insert(id.clone(), (Instant::now(), found.over, Arc::new(v.clone())));
         Some(v)
+    }
+
+    /// The sides' last games, from this month's and last month's results.
+    fn add_form(&self, sport: &events::Sport, id: &str, found: &mut schedule::Detail) {
+        let now = now_ms();
+        let (y, m, _) = events::date(now / DAY);
+        let first = events::days(y, m, 1);
+        let (y, m, _) = events::date(first - 1);
+        let feeds: Vec<Feed> = [first, events::days(y, m, 1)].iter().flat_map(|f| schedule::month_feeds(sport, *f)).collect();
+        self.fetch(&feeds, &mut HashMap::new());
+        let all: Vec<_> = feeds.iter().filter_map(|f| schedule::parse(sport, &self.copy(f)?, now)).flatten().collect();
+        let start = all.iter().find(|e| e.id == id).map_or(now, |e| e.start);
+        for side in found.sides.iter_mut().filter(|s| s.form.is_empty()) {
+            side.form = schedule::form(sport, &all, &side.id, start);
+        }
     }
 
     /// A league's teams, or its tables: asked for by the page that shows them, and answered when they are here.

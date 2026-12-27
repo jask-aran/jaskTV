@@ -559,6 +559,10 @@ pub fn details(key: &str) -> Option<Value> {
 /// How long after a film was opened the app's player has to say that it plays it.
 const BEGUN: Duration = Duration::from_secs(15);
 
+/// How long the address of a stream, asked of the home server by no app of ours, counts as someone watching it when
+/// nothing more is heard: a browser may be playing it, or it was only looked up.
+const ASKED: Duration = Duration::from_secs(30);
+
 /// Everything this core has open, as (login, what). In an app its player's own word comes first: the gate only knows
 /// that a player was sent somewhere, not that it closed.
 fn here(core: &Core) -> Vec<(String, Open)> {
@@ -576,6 +580,7 @@ fn here(core: &Core) -> Vec<(String, Open)> {
         if h.kind.watched() && (out.iter().any(shown) || (core.link.in_app() && h.since.elapsed() > unowned)) {
             continue;
         }
+        if !core.link.in_app() && h.kind == Use::Play && !h.said && h.since.elapsed() > ASKED { continue; }
         let Some(playlist) = core.api.playlist_of_login(core, &h.login) else { continue };
         // A live channel the player doesn't own up to is a preview.
         let kind = if core.link.in_app() && h.live && h.kind == Use::Play { Use::Preview } else { h.kind };

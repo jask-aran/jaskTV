@@ -134,6 +134,9 @@ pub fn next(sport: &Sport, text_of: &[u8], from: i64) -> Option<(Option<String>,
 #[derive(Debug, Default, PartialEq, Serialize)]
 pub struct Detail {
     pub sides: Vec<SideDetail>,
+    /// Where the sides meet more than once in a season: how often, and their meetings so far, latest first.
+    pub meetings: usize,
+    pub met: Vec<Met>,
     /// Over: it won't change any more.
     pub over: bool,
 }
@@ -150,6 +153,29 @@ pub struct SideDetail {
     pub players: Vec<Group>,
     /// What's counted of the whole side: a label and its count.
     pub stats: Vec<[String; 2]>,
+}
+
+#[derive(Debug, Default, PartialEq, Serialize)]
+pub struct Met {
+    pub at: i64,
+    /// Each side's score, by its id, the winner's first.
+    pub scores: Vec<(String, String)>,
+}
+
+/// A side's last games before `before`, latest first, out of `events`: the source leaves them out of a game that has begun.
+pub fn form(sport: &Sport, events: &[SportEvent], side: &str, before: i64) -> Vec<Past> {
+    let mut all: Vec<(i64, Past)> = events.iter().filter(|e| e.finished && e.start < before && e.sides.len() == 2).filter_map(|e| {
+        let own = e.sides.iter().position(|s| s.id.as_deref() == Some(side))?;
+        let (us, them) = (&e.sides[own], &e.sides[1 - own]);
+        let points = |s: &super::events::Side| s.score.as_ref()?.trim().parse::<u32>().ok();
+        let (a, b) = (points(us)?, points(them)?);
+        let result = match a.cmp(&b) { std::cmp::Ordering::Greater => "W", std::cmp::Ordering::Less => "L", _ => "D" };
+        let opponent = them.short.clone().or_else(|| them.names.first().cloned())?;
+        Some((e.start, Past { result: result.into(), score: format!("{}-{}", a.max(b), a.min(b)), away: (own == 0) == sport.away_first(), opponent, logo: them.logo.clone() }))
+    }).collect();
+    all.sort_by_key(|g| std::cmp::Reverse(g.0));
+    all.dedup_by_key(|g| g.0);
+    all.into_iter().map(|g| g.1).take(5).collect()
 }
 
 #[derive(Debug, Default, PartialEq, Serialize)]
@@ -246,7 +272,15 @@ pub fn detail(sport: &Sport, text_of: &[u8]) -> Option<Detail> {
             stats,
         });
     }
-    (!sides.is_empty()).then_some(Detail { sides, over: state == Some("post") })
+    let series = list(&v["seasonseries"]).iter().find(|s| s["type"] == "season").map_or(&[][..], |s| list(&s["events"]));
+    let mut met: Vec<Met> = series.iter().filter(|e| e["status"] == "post" && e["id"] != v["header"]["id"]).filter_map(|e| {
+        let side = |c: &Value| Some((format!("{}:{}", sport.key, id(&c["team"]["id"])), owned(&c["score"])?));
+        let mut scores: Vec<(String, String)> = list(&e["competitors"]).iter().filter_map(side).collect();
+        scores.sort_by_key(|s| std::cmp::Reverse(s.1.parse::<u32>().unwrap_or(0)));
+        Some(Met { at: text(&e["date"]).and_then(utc)?, scores }).filter(|m| m.scores.len() == 2)
+    }).collect();
+    met.sort_by_key(|m| std::cmp::Reverse(m.at));
+    (!sides.is_empty()).then_some(Detail { sides, meetings: series.len(), met, over: state == Some("post") })
 }
 
 fn box_score(sport: &Sport, side: &Value, events: &Value, own: &str) -> Vec<Group> {
@@ -885,6 +919,9 @@ mod tests {
             "lastFiveGames": [{"team": {"id": "2"}, "events": [
                 {"gameResult": "L", "score": "9-8", "atVs": "@", "gameDate": "2026-12-17T00:00Z", "opponent": {"abbreviation": "OLD"}},
                 {"gameResult": "W", "score": "7-6", "atVs": "vs", "gameDate": "2026-12-19T00:00Z", "opponent": {"abbreviation": "NEW"}}]}],
+            "seasonseries": [{"type": "season", "events": [
+                {"id": "9", "status": "post", "date": "2026-11-26T00:00Z", "competitors": [{"team": {"id": "2"}, "score": "97"}, {"team": {"id": "1"}, "score": "115"}]},
+                {"id": "42", "status": "in", "date": "2026-12-20T00:00Z", "competitors": []}, {"id": "43", "status": "pre", "date": "2027-01-20T00:00Z"}]}],
             "injuries": [{"team": {"id": "2"}, "injuries": [{"athlete": {"shortName": "D. Out"}, "status": "Out"}]}]});
         let read = |state| detail(nba, v(state).to_string().as_bytes()).unwrap();
         let d = read("post");
@@ -895,8 +932,22 @@ mod tests {
         assert_eq!(g.rows.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), ["B. High", "A. Low"], "by points; one who sat out isn't there");
         assert_eq!((g.columns[0].as_str(), g.rows[0].1[0].as_str(), g.rows[0].1[2].as_str()), ("PTS", "41", ""));
         assert_eq!(d.sides[1].stats, [["FG%".to_string(), "34".to_string()]]);
+        assert_eq!(d.met, [Met { at: utc("2026-11-26T00:00Z").unwrap(), scores: vec![("nba:1".into(), "115".into()), ("nba:2".into(), "97".into())] }]);
+        assert_eq!(d.meetings, 3, "with this one and one to come");
         // Before it starts those are the season's, not the game's.
         assert!(!read("pre").over && read("pre").sides[1].stats.is_empty() && read("pre").sides[1].players.is_empty());
+    }
+
+    #[test]
+    fn a_side_has_its_last_games_while_it_plays() {
+        let game = |id: &str, day: i64, state: &str, home: (&str, &str), away: (&str, &str)| json!({"id": id, "date": format!("2026-12-{day:02}T01:00Z"), "name": "x", "competitions": [{
+            "competitors": [{"homeAway": "home", "score": home.1, "team": {"id": home.0, "displayName": format!("Town {} Owls", home.0)}}, {"homeAway": "away", "score": away.1, "team": {"id": away.0, "displayName": format!("Town {} Owls", away.0)}}],
+            "status": {"type": {"state": state}}}]});
+        let v = json!({"leagues": [{"name": "NBA"}], "events": [game("1", 10, "post", ("1", "99"), ("2", "101")), game("2", 12, "post", ("3", "90"), ("1", "104")),
+            game("3", 14, "post", ("2", "80"), ("3", "81")), game("4", 16, "in", ("1", "50"), ("2", "48")), game("5", 18, "pre", ("1", "0"), ("3", "0"))]});
+        let all = read("nba", v, "2026-12-16T02:00Z");
+        let f = form(sport_by_key("nba").unwrap(), &all, "nba:1", utc("2026-12-16T01:00Z").unwrap());
+        assert_eq!(f.iter().map(|g| (g.result.as_str(), g.score.as_str(), g.away)).collect::<Vec<_>>(), [("W", "104-90", true), ("L", "101-99", false)]);
     }
 
     /// `JASKTV_FEEDS=<folder> cargo test real_games -- --ignored --nocapture`: reads `summary_<sport>_<any>.json` files.

@@ -192,6 +192,8 @@ pub(crate) struct Held {
     /// A live channel, as far as is known.
     pub live: bool,
     pub since: Instant,
+    /// A player that has said where it is since it was sent there.
+    pub said: bool,
 }
 
 /// What a player was last sent to. Core doesn't see that stream; `playback_wanted` says whether it may still run.
@@ -360,15 +362,15 @@ impl Gate {
                     Kind::Save => Use::Save,
                     Kind::Idle => Use::Idle,
                 };
-                out.push(Held { id: h.id, login: login.clone(), kind, live: false, since: h.since });
+                out.push(Held { id: h.id, login: login.clone(), kind, live: false, since: h.since, said: false });
             }
             if let Some(p) = state.at_play(login).filter(|_| wanted) {
-                out.push(Held { id: p.id, login: login.clone(), kind: Use::Play, live: p.key.starts_with("live|"), since: p.at });
+                out.push(Held { id: p.id, login: login.clone(), kind: Use::Play, live: p.key.starts_with("live|"), since: p.at, said: p.heard > p.at });
             }
         }
         for s in &state.streams {
             if let Some(login) = &s.login {
-                out.push(Held { id: s.id, login: login.clone(), kind: Use::Play, live: false, since: s.since });
+                out.push(Held { id: s.id, login: login.clone(), kind: Use::Play, live: false, since: s.since, said: true });
             }
         }
         out.sort_by_key(|h| h.id);

@@ -196,8 +196,10 @@ impl Learnt {
         }
     }
 
+    /// What's known of how it is now. One with nothing on it stays so for the length of a game, unless it's seen again:
+    /// once another of the game's is found to be on, it isn't looked at any more.
     fn fresh(&self, key: &str) -> Option<&Seen> {
-        self.seen.get(key).filter(|s| s.at > self.now - super::live_look::LOOKED)
+        self.seen.get(key).filter(|s| s.at > self.now - if s.ok || s.why.is_empty() { super::live_look::LOOKED } else { 3 * HOUR })
     }
 
     /// Where a stream comes among a way's: one with nothing on just now last, then a poor one.
