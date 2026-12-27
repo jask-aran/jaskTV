@@ -9,6 +9,8 @@ const BACK: std::ops::RangeInclusive<i64> = 0..=5;
 /// In `Guide::more` when results were asked for while scores are hidden.
 const SHOWN: &str = "season-results";
 const GOLD: u32 = 0xF0B429;
+/// The widest one sport's season is laid out.
+const WIDEST: f32 = 1560.0;
 
 /// Something to do with one sport's calendar.
 struct Entry<'a> { sport: &'a str, title: String, from: i64, to: i64, over: bool }
@@ -83,6 +85,8 @@ pub(super) fn season_page(s: &State, p: Page) -> El {
     let g = &s.live;
     let page = col().w(p.width).gap(if p.phone() { 14.0 } else { 18.0 }).children(p.phone().then(|| phone_spans(s, p)));
     let Some(key) = &g.only else { return year_page(s, p, page) };
+    // Across a big screen a table's names and numbers would be too far apart to read as one line.
+    let p = p.within(WIDEST);
     let Some(info) = g.sport_info(key) else { return page };
     if !info.season { return page.child(blank(p, &format!("{} has no season to lay out. Month has its games.", info.label))); }
     let Some(x) = g.season(key, g.season_back) else {
@@ -101,7 +105,7 @@ pub(super) fn season_page(s: &State, p: Page) -> El {
     if !x.rounds.is_empty() { return page.child(rounds_view(s, p, info, x)); }
     page = page.children((!x.parts.is_empty()).then(|| parts_bar(s, p, x)));
     if !hidden(s) {
-        page = page.children((!x.champions.is_empty()).then(|| champions(s, p.width, x)));
+        page = page.children((!x.champions.is_empty()).then(|| champions(s, p.width.min(560.0), x)));
         if !x.bracket.is_empty() { page = page.child(bracket(s, p, key, x)); } else if !x.series.is_empty() { page = page.child(series_list(s, p, key, &x.series)); }
     }
     // A season that's over gives itself away in its table.
@@ -223,17 +227,31 @@ fn bracket(s: &State, p: Page, sport: &str, x: &Season) -> El {
         return series_list(s, p, sport, &all);
     }
     const CARD: f32 = 84.0;
+    const GAP: f32 = 12.0;
     let (rounds, most) = (x.bracket.len(), x.bracket[0].len());
-    let w = ((p.width - 12.0 * (rounds - 1) as f32) / rounds as f32).floor().min(280.0);
+    let fit = |n: usize| ((p.width - GAP * (n - 1) as f32) / n as f32).floor().min(280.0);
+    // With room for it, half the draw comes in from each side to the final in the middle; else it all runs to the right.
+    let both = rounds > 1 && fit(2 * rounds - 1) >= 150.0;
+    // Each column: its round, and which of the round's places it has.
+    let columns: Vec<(usize, std::ops::Range<usize>)> = if both {
+        let half = |r: usize| x.bracket[r].len() / 2;
+        (0..rounds - 1).map(|r| (r, 0..half(r))).chain([(rounds - 1, 0..1)]).chain((0..rounds - 1).rev().map(|r| (r, half(r)..2 * half(r)))).collect()
+    } else { (0..rounds).map(|r| (r, 0..x.bracket[r].len())).collect() };
+    let lines = if both { most / 2 } else { most };
+    let w = fit(columns.len());
     let key = |r: usize, n: usize| format!("series-{r}-{n}");
-    for line in 0..most {
-        // Beside a first round's place: the later rounds' that start level with it.
-        let stops = (0..rounds).filter(|r| line % (1 << r) == 0).map(|r| (r, line >> r)).filter(|(r, n)| x.bracket[*r][*n].is_some()).map(|(r, n)| (key(r, n), (r as f32 + 0.5) * (w + 12.0))).collect();
+    for line in 0..lines {
+        // Beside a first round's place: those of the other columns that start level with it.
+        let stops = columns.iter().enumerate().filter_map(|(at, (r, places))| {
+            let each = lines / places.len();
+            let n = places.start + line / each;
+            (line % each == 0 && x.bracket[*r][n].is_some()).then(|| (key(*r, n), (at as f32 + 0.5) * (w + GAP)))
+        }).collect();
         remote_line(s, format!("series-line-{line}"), stops, None);
     }
-    row().w(p.width).gap(12.0).items_start().children(x.bracket.iter().enumerate().map(|(r, round)| {
-        let place = CARD * most as f32 / round.len() as f32;
-        col().w(w).children(round.iter().enumerate().map(|(n, x)| el().w(w).h(place).center().children(x.as_ref().map(|x| series_card(s, sport, x, key(r, n), w)))))
+    row().w(p.width).gap(GAP).items_start().children(columns.iter().map(|(r, places)| {
+        let place = CARD * (lines / places.len()) as f32;
+        col().w(w).children(places.clone().map(|n| el().w(w).h(place).center().children(x.bracket[*r][n].as_ref().map(|x| series_card(s, sport, x, key(*r, n), w)))))
     }))
 }
 
@@ -259,7 +277,7 @@ fn tables(s: &State, p: Page, all: &[Table]) -> El {
         }
         row().gap(36.0).items_start().children(pair.iter().enumerate().map(|(i, t)| {
             let columns = |b: El, values: &[String], size: f32, ink: Color| b.children(values.iter().map(|v| row().w(col_w).justify_end().child(label(v.clone(), size, 500.0, ink))));
-            col().w(w).child(columns(row().w(w).h(30.0).pr(8.0).items_center().child(label(t.name.clone(), 15.0, 700.0, c(INK)).truncate().grow(1.0).shrink()), &t.columns, 12.0, c(DIM)))
+            col().w(w).child(columns(row().w(w).h(30.0).px(8.0).gap(10.0).items_center().child(label(t.name.clone(), 15.0, 700.0, c(INK)).truncate().grow(1.0).shrink()), &t.columns, 12.0, c(DIM)))
                 .children(t.teams.iter().enumerate().map(|(n, (who, values))| {
                     let mine = s.live.sport.teams.contains(&who.id);
                     let r = row().key(format!("stand-{}-{n}", l * across + i)).w(w).h(32.0).px(8.0).gap(10.0).radius(6.0).items_center().fill(white(if mine { 0.12 } else { 0.0 }))
@@ -322,7 +340,7 @@ fn year_page(s: &State, p: Page, page: El) -> El {
             for r in here() { lane = lane.child(el().absolute((x_of(day_of(r.end)) - 4.0).max(0.0), 17.0).size(8.0, 8.0).radius(4.0).fill(if r.over { white(0.3) } else { c(INK) })); }
             // Under the dots: who won, or when it starts.
             let won = x.champions.first().filter(|_| !hidden(s)).map(|w| w.name.clone());
-            let at = if x.rounds.is_empty() { x.parts.last().map(|a| (x_of(day_of(a.end)) + 8.0, 20.0)).filter(|_| won.is_some()) } else { here().find(|r| x.champions.is_empty() == !r.over).map(|r| (x_of(day_of(r.start)), 32.0)) };
+            let at = if x.rounds.is_empty() { x.parts.last().filter(|a| won.is_some() && (first..=last).contains(&day_of(a.end))).map(|a| (x_of(day_of(a.end)) + 8.0, 20.0)) } else { here().find(|r| x.champions.is_empty() == !r.over).map(|r| (x_of(day_of(r.start)), 32.0)) };
             let words = won.clone().or_else(|| here().find(|r| !r.over).map(|r| format!("From {}, {}", date_short(day_of(r.start)), r.title)));
             if let (Some((x, y)), Some(t)) = (at, words) {
                 // The far end's words would run off it.

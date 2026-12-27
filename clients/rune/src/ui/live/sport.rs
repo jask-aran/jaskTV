@@ -839,14 +839,16 @@ fn span_bar(s: &State, e: Ev, info: &SportInfo, w: f32, open: bool) -> El {
     for x in e.sides.iter().filter(|x| x.logo.is_some()) { r = r.child(crest(s, x, 30.0, 30.0)); }
     // A narrow bar keeps the names and the score, and leaves out which Test and which day.
     let slim = w < 520.0;
+    // One day's width has room for the two sides' flags alone.
+    let tiny = w < 170.0 && e.sides.iter().filter(|x| x.logo.is_some()).count() == 2;
     let title = match (&e.session, info.meeting || slim) { (Some(x), false) => format!("{}, {x}", e.title), _ => e.title.clone() };
-    r = r.child(label(title, 14.0, 600.0, c(INK)).truncate().shrink());
+    r = if tiny { r.help(e.title.clone()) } else { r.child(label(title, 14.0, 600.0, c(INK)).truncate().shrink()) };
     if w < 340.0 { r = r.gap(9.0).px(12.0); }
     let (note, ink) = if info.meeting { (if e.live { format!("{} now", e.session.clone().unwrap_or_default()) } else { format!("{}, {} {}", e.session.clone().unwrap_or_default(), &weekday(day_of(e.start))[..3], at_time(e)) }, if e.live { RED_TEXT } else { DIM }) }
         else if e.live { ([e.detail.clone().filter(|_| !slim).map(|d| d.split(',').next().unwrap_or("").to_string()), e.sides.iter().find(|x| x.score.is_some()).and_then(|x| Some(format!("{} {}", x.short, x.score.clone()?)))].into_iter().flatten().collect::<Vec<_>>().join(", "), RED_TEXT) }
         else { (e.detail.clone().unwrap_or_default(), DIM) };
     let note = label(note, if w < 340.0 { 12.0 } else { 14.0 }, 600.0, c(ink));
-    r = r.child(if info.meeting { note } else { note.truncate() }).child(el().grow(1.0));
+    r = r.children((!tiny).then(|| if info.meeting { note } else { note.truncate() })).child(el().grow(1.0));
     if have { r = r.child(dot(GREEN, 7.0)); }
     if !info.meeting && !e.all_day && w > 520.0 { let (a, b) = clock_parts(e.first_day.unwrap_or(e.start)); r = r.child(label(format!("{a}{b} each day"), 13.0, 400.0, c(DIM))); }
     let (id, sport) = (e.id.clone(), e.sport.clone());

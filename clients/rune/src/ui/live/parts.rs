@@ -23,6 +23,8 @@ pub(super) enum Fit { Phone, Medium, Wide }
 pub(super) struct Page { pub fit: Fit, tv: bool, pub inset: f32, pub width: f32, pub panel: f32 }
 
 impl Page {
+    /// The same page, no wider than this.
+    pub fn within(self, w: f32) -> Page { Page { width: self.width.min(w), ..self } }
     pub fn of(w: f32) -> Page {
         let tv = on_tv();
         let inset = page_start() + if desktop_layout() { 28.0 } else { content_inset() };
