@@ -35,3 +35,6 @@ rust/target/
 # Codex chat attachments and Python caches
 .codex-attachments/
 __pycache__/
+
+# The website preview, built by tools/rune.sh demo
+site/app/

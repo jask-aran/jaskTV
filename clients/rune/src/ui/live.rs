@@ -25,7 +25,7 @@ pub(crate) use player::{on_now_open, opening, player_strip, recorded, from_start
 pub(crate) use streams::Offer;
 pub(super) use streams::sheet;
 use streams::{holds, menu, open_menu, Choice, Sheet};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 const MIN: i64 = 60_000;
 const DAY: i64 = 1440 * MIN;
@@ -248,7 +248,7 @@ pub(crate) struct Guide {
 }
 
 fn now() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as i64
+    crate::net::wall_ms()
 }
 
 /// The minute it is, for what only shows times to the minute.
@@ -560,9 +560,10 @@ impl State {
         if wanted && !g.pending && !g.saving && (self.clock >= g.refresh || (outside && g.error.is_none())) {
             g.pending = true;
             let from = left - 60 * MIN;
-            let from_text = from.to_string();
-            let key = jasktv_core::view_key(&["live"], &[("from", &from_text)]);
+            // What was saved of it last time; a browser keeps nothing.
+            #[cfg(not(target_arch = "wasm32"))]
             if !g.loaded {
+                let key = jasktv_core::view_key(&["live"], &[("from", &from.to_string())]);
                 if let Some(mut data) = crate::net::cached_view(&key).and_then(|t| serde_json::from_str::<Window>(&t).ok()) {
                     data.cached = true;
                     let clock = self.clock;
@@ -1130,7 +1131,6 @@ fn channel_tile(s: &State, ci: usize, w: f32) -> El {
 
 impl Guide {
     /// Opens on a page by its name, for looking at one without clicking to it (`JASKTV_START`).
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn start_on(&mut self, page: &str) {
         // "game:<id>": the week with that game open.
         self.chosen = page.strip_prefix("game:").map(str::to_string);

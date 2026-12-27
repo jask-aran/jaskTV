@@ -2,7 +2,7 @@
 # Builds the Rune client (clients/rune) on Windows, inside a Rune checkout so it shares Rune's patches, profile and
 # compiled crates: the client is copied in as examples/jasktv. `tools/rune.sh` builds the Windows app and copies it to
 # C:\Users\jaska\jaskTV-build\jasktv-rune.exe (and jasktv-rune.dll, the app itself); `tools/rune.sh web` builds the WebAssembly app into the server's web/
-# folder (served at http://localhost:7000/web/).
+# folder (served at http://localhost:7000/web/); `tools/rune.sh demo` builds the website's preview into site/app.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 # Every platform is on the same Rune with the same patches (clients/rune/native, in name order; Android's build
@@ -37,10 +37,12 @@ prepare_rune() { # $1 = checkout: at the pinned revision, with every patch on
   echo "$want" > "$dir/.git/jasktv-patches"
   echo "patches applied to $dir"
 }
-if [ "${1:-}" != web ]; then prepare_rune "$rune" || exit 1; fi
+# The browser builds: `web`, and `demo`, the website's preview (site/app/), which shows made-up films and channels.
+browser=; case "${1:-}" in web|demo) browser=$1 ;; esac
+if [ -z "$browser" ]; then prepare_rune "$rune" || exit 1; fi
 # rust/ mirror beside the checkout (the copied Cargo.toml reaches it as ../../../jasktv-rust/core).
 rust_dir="$(dirname "$rune")/jasktv-rust"
-if [ "${1:-}" != web ]; then
+if [ -z "$browser" ]; then
   mkdir -p "$rune/examples/jasktv"
   rsync -a --checksum --no-times --delete clients/rune/ "$rune/examples/jasktv/" --exclude target
   # The client runs core inside itself (rust/core): a copy of rust/ beside the Rune checkout, which the copied
@@ -49,15 +51,22 @@ if [ "${1:-}" != web ]; then
   sed -i 's|path = "../../rust/core"|path = "../../../jasktv-rust/core"|' "$rune/examples/jasktv/Cargo.toml"
   grep -q '"examples/jasktv"' "$rune/Cargo.toml" || sed -i 's|    "examples/hello",|    "examples/hello",\n    "examples/jasktv",|' "$rune/Cargo.toml"
 fi
-if [ "${1:-}" = web ]; then
+if [ -n "$browser" ]; then
   # The web build runs in WSL, in its own checkout of the same Rune, with Rune's own scripts/web-build.sh
   # (wasm-bindgen, its index.html), into the server's web/ folder.
-  local_rune=.local/rune-6e57ad7
+  local_rune=${RUNE_WEB_DIR:-.local/rune-6e57ad7}
   prepare_rune "$local_rune" || exit 1
   mkdir -p "$local_rune/examples/jasktv"
   rsync -a --delete clients/rune/ "$local_rune/examples/jasktv/" --exclude target
   sed -i "s|path = \"../../rust/core\"|path = \"$PWD/rust/core\"|" "$local_rune/examples/jasktv/Cargo.toml"
   grep -q '"examples/jasktv"' "$local_rune/Cargo.toml" || sed -i 's|    "examples/hello",|    "examples/hello",\n    "examples/jasktv",|' "$local_rune/Cargo.toml"
+  if [ "$browser" = demo ]; then
+    built="$PWD/$local_rune/target/jasktv-demo"
+    (cd "$local_rune" && CARGO_BUILD_JOBS=${JOBS:-6} scripts/web-build.sh jasktv --no-html --features demo --size --out "$built" "${@:2}") || exit 1
+    python3 tools/rune-web-fix.py "$built" || exit 1
+    mkdir -p site/app && rsync -a --delete --exclude '.*' --exclude '*.d.ts' "$built/" site/app/ && echo "preview in site/app: tools/site.sh shows it"
+    exit 0
+  fi
   out=/mnt/c/Users/jaska/jaskTV-build/core/web
   (cd "$local_rune" && CARGO_BUILD_JOBS=${JOBS:-6} scripts/web-build.sh jasktv --out "$PWD/target/jasktv-web" "${@:2}") || exit 1
   python3 tools/rune-web-fix.py "$local_rune/target/jasktv-web" || exit 1

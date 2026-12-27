@@ -1,0 +1,41 @@
+rune-web-atlas-clock: the atlas counters (0012) read a clock browsers have
+
+---
+--- a/crates/rune-image/src/atlas/diag.rs
++++ b/crates/rune-image/src/atlas/diag.rs
+@@ -93,7 +93,7 @@
+     /// Standalone placements that fell back to the synchronous upload path.
+     pub(crate) sync_fallbacks: u64,
+     /// Last rollup print (throttle state; not reset with the counters).
+-    pub(crate) last_rollup: std::time::Instant,
++    pub(crate) last_rollup: rune_core::time::Instant,
+     /// `ImageAtlas::copies` at the last rollup (gen-change copy delta).
+     pub(crate) last_copies: u64,
+ }
+@@ -108,7 +108,7 @@
+             deferred_writes: 0,
+             oob_drops: 0,
+             sync_fallbacks: 0,
+-            last_rollup: std::time::Instant::now(),
++            last_rollup: rune_core::time::now(),
+             last_copies: 0,
+         }
+     }
+@@ -117,7 +117,7 @@
+ impl AtlasDiag {
+     pub(crate) fn new() -> Self {
+         Self {
+-            last_rollup: std::time::Instant::now(),
++            last_rollup: rune_core::time::now(),
+             ..Self::default()
+         }
+     }
+@@ -165,7 +165,7 @@
+         }
+         let last_copies = self.diag.last_copies;
+         let taken = std::mem::replace(&mut self.diag, AtlasDiag {
+-            last_rollup: std::time::Instant::now(),
++            last_rollup: rune_core::time::now(),
+             last_copies,
+             ..Default::default()
+         });

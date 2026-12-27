@@ -85,6 +85,7 @@ Pushing a tag like `v1.2.3` builds a signed APK in GitHub Actions and publishes 
 | `player-core/` | The player contract (Media3 / ExoPlayer) |
 | `desktop/` | Desktop build of the shared layer |
 | `server/` | Account and sync server (Cloudflare) |
+| `site/` | The website, with the Rune app running in it on made-up data (`tools/rune.sh demo`, then `tools/site.sh`) |
 | `rust/` | `engine` (shared Rust logic) and `core` (the optional home server) |
 
 ## Licence

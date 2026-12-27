@@ -22,6 +22,7 @@ Use the real code and design names. When the user describes a component, state i
   - CI uses the GitHub secrets `KEYSTORE_BASE64`, `KEYSTORE_PASSWORD`, `KEY_ALIAS` and `KEY_PASSWORD`.
   - Releases are tags `vX.Y.Z` on `jask-aran/jaskTV`; the app's updater reads `update.json` from the latest release (release builds only).
 - **Desktop (Windows):** `tools/winbuild.sh :desktop:createDistributable`, then run `C:\Users\jaska\jaskTV-build\run-desktop.bat` (data in `jaskTV-build\desktop-home`). It uses libmpv; `desktop/libs/mpv/windows-x64/libmpv-2.dll` is gitignored.
+- **Website (`site/`, https://jasktv.jask-aran.com):** `tools/rune.sh demo` builds the app preview into `site/app/` (ignored), `tools/site.sh` shows the site at localhost:8791, `tools/site.sh deploy` publishes it as the Worker `jasktv-site`. It has only `/` and `/site/*` of that name; the account server has the rest.
 - `app/src/main/baseline-prof.txt`: an ART profile generated on 2026-11-18. It showed no measurable gain on the emulator; the generator module was removed.
 
 ## Devices

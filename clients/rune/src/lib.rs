@@ -29,6 +29,8 @@ mod ui;
 mod smtc;
 mod components;
 mod trace;
+#[cfg(all(target_arch = "wasm32", feature = "demo"))]
+mod demo;
 #[cfg(not(target_arch = "wasm32"))]
 mod startup;
 #[cfg(target_arch = "wasm32")]
@@ -59,6 +61,14 @@ impl Dest {
     pub fn is_live_page(self) -> bool { matches!(self, Dest::Live) }
     fn home(self) -> Option<usize> { self.home_index() }
     pub fn home_index(self) -> Option<usize> { match self { Dest::Movies => Some(0), Dest::Shows => Some(1), _ => None } }
+}
+
+/// How this launch was asked to open: `JASKTV_<name>` in the environment, or the website preview's address (demo.rs).
+pub(crate) fn launch_option(name: &str) -> Option<String> {
+    #[cfg(all(target_arch = "wasm32", feature = "demo"))]
+    return demo::option(name);
+    #[cfg(not(all(target_arch = "wasm32", feature = "demo")))]
+    std::env::var(format!("JASKTV_{name}")).ok()
 }
 
 /// Temporary Phase-2 footprint diagnostic: the staged launch stage, read once. `JASKTV_STAGE`
@@ -1544,7 +1554,7 @@ struct PendingWatch {
     /// Wall-independent age bound for the 100 ms re-check timer: a decoder that
     /// stays pending without becoming ready or erroring must not spin poll forever.
     #[cfg(not(target_arch = "wasm32"))]
-    armed_at: std::time::Instant,
+    armed_at: rune::time::Instant,
     #[cfg(target_arch = "wasm32")]
     checks: u32,
 }
@@ -1555,7 +1565,7 @@ impl PendingWatch {
             reported: false,
             generation,
             #[cfg(not(target_arch = "wasm32"))]
-            armed_at: std::time::Instant::now(),
+            armed_at: rune::time::Instant::now(),
             #[cfg(target_arch = "wasm32")]
             checks: 0,
         }
@@ -1564,13 +1574,13 @@ impl PendingWatch {
     fn rearm(&mut self, generation: u64) {
         self.generation = generation;
         #[cfg(not(target_arch = "wasm32"))]
-        { self.armed_at = std::time::Instant::now(); }
+        { self.armed_at = rune::time::Instant::now(); }
         #[cfg(target_arch = "wasm32")]
         { self.checks = 0; }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn expired(&self, now: std::time::Instant) -> bool {
+    fn expired(&self, now: rune::time::Instant) -> bool {
         now.saturating_duration_since(self.armed_at) >= PENDING_WATCH_MAX_AGE
     }
 
@@ -1610,7 +1620,7 @@ struct ImageSlot {
     /// `Images::route_epoch` when this slot was last asked for (see `Images::route_epoch`).
     epoch: u64,
     #[cfg(not(target_arch = "wasm32"))]
-    retry_at: Option<std::time::Instant>,
+    retry_at: Option<rune::time::Instant>,
     /// Retry attempts so far; drives the capped backoff (see `queue_retry_delay`).
     #[cfg(not(target_arch = "wasm32"))]
     retries: u8,
@@ -2189,7 +2199,7 @@ impl Images {
         if pending.is_empty() { return false; }
         let slots = self.slots.borrow();
         #[cfg(not(target_arch = "wasm32"))]
-        let now = std::time::Instant::now();
+        let now = rune::time::Instant::now();
         let mut changed = false;
         pending.retain(|key, watch| {
             let Some(slot) = slots.get(&key.url) else { return false; };
@@ -2225,7 +2235,7 @@ impl Images {
         let pending = self.pending_candidates.borrow();
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let now = std::time::Instant::now();
+            let now = rune::time::Instant::now();
             pending.values().any(|watch| !watch.reported && !watch.expired(now))
         }
         #[cfg(target_arch = "wasm32")]
@@ -2280,7 +2290,7 @@ impl Images {
                 slot.generation = self.generation.get();
                 slot.epoch = self.route_epoch.get();
                 #[cfg(not(target_arch = "wasm32"))]
-                if slot.retry_at.is_some_and(|at| std::time::Instant::now() >= at) {
+                if slot.retry_at.is_some_and(|at| rune::time::Instant::now() >= at) {
                     retry_attempts = slot.retries.saturating_add(1);
                     if priority > slot.priority { slot.priority = priority; }
                     effective_priority = slot.priority;
@@ -2307,7 +2317,7 @@ impl Images {
                 let mut slots = self.slots.borrow_mut();
                 if let Some(slot) = slots.get_mut(url) {
                     let decode_failure = self.decode_retry_slots.borrow().get(url) == Some(&slot.token);
-                    defer_refused_retry(slot, retry_attempts, decode_failure, std::time::Instant::now());
+                    defer_refused_retry(slot, retry_attempts, decode_failure, rune::time::Instant::now());
                     return self.slot_view(Some(handle), url, slot, owner);
                 }
             }
@@ -2334,7 +2344,7 @@ impl Images {
                     // longer decode backoff rather than shrinking to the queue backoff.
                     if let Some(slot) = self.slots.borrow_mut().get_mut(url) {
                         let decode_failure = self.decode_retry_slots.borrow().get(url) == Some(&slot.token);
-                        defer_refused_retry(slot, retry_attempts, decode_failure, std::time::Instant::now());
+                        defer_refused_retry(slot, retry_attempts, decode_failure, rune::time::Instant::now());
                         return self.slot_view(Some(handle), url, slot, owner);
                     }
                     return None;
@@ -2412,7 +2422,7 @@ impl Images {
                             slot.image = Some(image.clone());
                             loaded = Some(image);
                         } else {
-                            slot.retry_at = Some(std::time::Instant::now() + std::time::Duration::from_secs(30));
+                            slot.retry_at = Some(rune::time::Instant::now() + std::time::Duration::from_secs(30));
                             s.images.arrivals_need_redraw.set(true);
                         }
                     }
@@ -2440,7 +2450,7 @@ impl Images {
                         if effective_priority < net::ImagePriority::Visible && slot.image.is_none() && slot.prev.is_none() {
                             remove = true;
                         } else {
-                            slot.retry_at = Some(std::time::Instant::now() + queue_retry_delay(retry_attempts));
+                            slot.retry_at = Some(rune::time::Instant::now() + queue_retry_delay(retry_attempts));
                         }
                     }
                 }
@@ -2462,7 +2472,7 @@ impl Images {
     /// (`on_route_change`) and `prune` bounds how many can remain.
     #[cfg(not(target_arch = "wasm32"))]
     fn retry_due(&self, handle: &AppHandle<State>) -> Option<std::time::Duration> {
-        let now = std::time::Instant::now();
+        let now = rune::time::Instant::now();
         // Decode-failure sweep: a slot whose Rune decode failed keeps a poisoned
         // handle (it would otherwise sit as a permanent placeholder, since the
         // slot never looks empty again). Evict that cache entry by handle id so
@@ -2487,10 +2497,10 @@ impl Images {
         // not-yet-due deadline. Issuing a retry can set a fresh deadline on that slot
         // (queue full again), earlier than the scanned minimum, so each retried slot's
         // new deadline is folded in as it is issued — still no second full scan.
-        let (due, mut earliest): (Vec<(String, net::ImagePriority)>, Option<std::time::Instant>) = {
+        let (due, mut earliest): (Vec<(String, net::ImagePriority)>, Option<rune::time::Instant>) = {
             let slots = self.slots.borrow();
             let mut due = Vec::new();
-            let mut earliest: Option<std::time::Instant> = None;
+            let mut earliest: Option<rune::time::Instant> = None;
             for (url, slot) in slots.iter() {
                 let Some(at) = slot.retry_at.filter(|_| slot.image.is_none()) else { continue };
                 if now >= at { due.push((url.clone(), slot.priority)); }
@@ -2507,7 +2517,7 @@ impl Images {
                 }
             }
         }
-        let now = std::time::Instant::now();
+        let now = rune::time::Instant::now();
         earliest.map(|at| at.saturating_duration_since(now).max(std::time::Duration::from_millis(50)))
     }
 
@@ -2773,7 +2783,7 @@ fn retry_slot_in_place(slot: &mut ImageSlot, token: u64, retries: u8, priority: 
 /// keeping a decode-failure retry's longer decode backoff instead of shrinking it to
 /// `queue_retry_delay`, and advancing the attempt counter as the other refusal paths do.
 #[cfg(not(target_arch = "wasm32"))]
-fn defer_refused_retry(slot: &mut ImageSlot, retry_attempts: u8, decode_failure: bool, now: std::time::Instant) {
+fn defer_refused_retry(slot: &mut ImageSlot, retry_attempts: u8, decode_failure: bool, now: rune::time::Instant) {
     slot.retry_at = Some(now + refused_retry_delay(decode_failure, retry_attempts));
     slot.retries = retry_attempts;
 }
@@ -4335,7 +4345,7 @@ impl State {
                     match slot {
                         Some(i) => {
                             let key = if i == 1 { "home/shows?compact=1" } else { "home/movies?compact=1" };
-                            let t0 = std::time::Instant::now();
+                            let t0 = rune::time::Instant::now();
                             if let Some(mut h) = crate::net::cached_view(key).and_then(|t| serde_json::from_str::<Home>(&t).ok()) {
                                 h.cached = true;
                                 let cards = h.all.len();
@@ -4365,7 +4375,7 @@ impl State {
                             }
                         }
                         None => {
-                            let t0 = std::time::Instant::now();
+                            let t0 = rune::time::Instant::now();
                             if let Some(mut lib) = crate::net::cached_view(&library_key).and_then(|t| serde_json::from_str::<Library>(&t).ok()) {
                                 lib.cached = true;
                                 startup::mark("app.home.read");
@@ -6749,6 +6759,9 @@ impl State {
                 p.opened = true;
             }
         }
+        #[cfg(all(target_arch = "wasm32", feature = "demo"))]
+        let player = Player::url(demo::clip(&p.item.media_key));
+        #[cfg(not(all(target_arch = "wasm32", feature = "demo")))]
         let player = Player::url(net::url(&format!("/api/stream?k={}&t={at:.1}", enc(&p.item.media_key))));
         if let Some(w) = waker { player.set_waker(w); }
         player.set_volume(p.volume);
@@ -9187,7 +9200,7 @@ pub fn start() {
         }
         // For looking at a screen without clicking to it: JASKTV_START=title:movie:<tmdb> or sources:show:<tmdb>:<s>:<e>.
         #[cfg(not(target_arch = "wasm32"))]
-        if let Ok(start) = std::env::var("JASKTV_START") {
+        if let Some(start) = launch_option("START") {
             // play:<seconds>:<media key> opens the player straight on that file.
             if let Some(rest) = start.strip_prefix("play:") {
                 if let Some((at, key)) = rest.split_once(':') {
@@ -9285,6 +9298,8 @@ pub fn start() {
     rune::set_app_icon_resource(1);
     let handle = app.handle();
     let ready = handle.clone();
+    #[cfg(all(target_arch = "wasm32", feature = "demo"))]
+    demo::started(handle.clone());
     app.init(move || {
         let (prefs, prefs_note) = prefs::Prefs::load_checked();
         startup::mark("app.prefs");
@@ -9572,20 +9587,20 @@ mod tests {
             let v = &core.commit.virtuals[&v];
             core.tree.id_of_path(v.scroll_path.as_str()).expect("its scroller")
         };
-        let us = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1e6;
+        let us = |t: rune::time::Instant| t.elapsed().as_secs_f64() * 1e6;
         let median = |v: &mut Vec<f64>| { v.sort_by(f64::total_cmp); v[v.len() / 2] };
         let mut build = Vec::new();
         for i in 0..400 {
-            let t = std::time::Instant::now();
+            let t = rune::time::Instant::now();
             std::hint::black_box(ui::poster_card(&rt.state, &one, 112.0, format!("k{i}"), None, false));
             build.push(us(t));
         }
         let mut copy = Vec::new();
-        for _ in 0..400 { let t = std::time::Instant::now(); std::hint::black_box(one.clone()); copy.push(us(t)); }
+        for _ in 0..400 { let t = rune::time::Instant::now(); std::hint::black_box(one.clone()); copy.push(us(t)); }
         let (mut with_row, mut scroll) = (Vec::new(), Vec::new());
         for _ in 0..900 {
             rt.core_mut().scroll.scrolls.get_mut(&page).unwrap().offset += 24.0;
-            let (rows, t) = (rt.stats.commits, std::time::Instant::now());
+            let (rows, t) = (rt.stats.commits, rune::time::Instant::now());
             rt.frame(1.0 / 120.0);
             if rt.stats.commits > rows { with_row.push(us(t)) } else { scroll.push(us(t)) }
         }
@@ -9597,11 +9612,11 @@ mod tests {
         let (mut ahead, mut paints, mut all, mut built) = (Vec::new(), Vec::new(), Vec::new(), false);
         for _ in 0..900 {
             rt.core_mut().scroll.scrolls.get_mut(&page).unwrap().offset -= 24.0;
-            let t = std::time::Instant::now();
+            let t = rune::time::Instant::now();
             rt.frame(1.0 / 120.0);
             all.push(us(t));
             if std::mem::take(&mut built) { paints.push(us(t)); }
-            let t = std::time::Instant::now();
+            let t = rune::time::Instant::now();
             if rt.build_ahead() { ahead.push(us(t)); built = true; }
         }
         if !ahead.is_empty() { println!("frame split: building ahead {:.0} us ({}), painting it {:.0} us", median(&mut ahead), ahead.len(), median(&mut paints)); }
@@ -9728,7 +9743,7 @@ mod tests {
         let rounds = std::env::var("ROUNDS").ok().and_then(|r| r.parse().ok()).unwrap_or(600);
         for _ in 0..rounds {
             rt.update(|_, _| {});
-            let t = std::time::Instant::now();
+            let t = rune::time::Instant::now();
             rt.frame(1.0 / 60.0);
             whole.push(t.elapsed().as_secs_f64() * 1e6);
             n += 1;
@@ -9791,7 +9806,7 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(90)); // `tv_arrow_gate` goes by the wall clock
                 for after in &mut after {
                     let views = rt.core().commit.view_commits();
-                    let t = std::time::Instant::now();
+                    let t = rune::time::Instant::now();
                     rt.frame(1.0 / 60.0);
                     let us = t.elapsed().as_secs_f64() * 1e6;
                     let c = rt.core().cache_counts();
@@ -9856,7 +9871,7 @@ mod tests {
             image.wait().unwrap();
             assert_eq!(f.pixels.size(), (100, 150), "the card's own handle holds it");
             rt.state.images.slots.borrow_mut().get_mut(url).unwrap().image = Some(image);
-            let t = std::time::Instant::now();
+            let t = rune::time::Instant::now();
             rt.frame(1.0 / 60.0);
             fill.push(t.elapsed().as_secs_f64() * 1e6);
         }
@@ -9865,7 +9880,7 @@ mod tests {
         let mut rebuild = Vec::new();
         for _ in 0..20 {
             rt.update(|_, _| {});
-            let t = std::time::Instant::now();
+            let t = rune::time::Instant::now();
             rt.frame(1.0 / 60.0);
             rebuild.push(t.elapsed().as_secs_f64() * 1e6);
         }
@@ -10533,7 +10548,7 @@ mod tests {
         let images = Images::blank();
         images.slots.borrow_mut().insert(
             "https://example.test/poster.jpg".into(),
-            ImageSlot { image: None, prev: None, used: 1, generation: 0, epoch: 0, retry_at: Some(std::time::Instant::now()), retries: 3, priority: net::ImagePriority::Visible, token: 1 },
+            ImageSlot { image: None, prev: None, used: 1, generation: 0, epoch: 0, retry_at: Some(rune::time::Instant::now()), retries: 3, priority: net::ImagePriority::Visible, token: 1 },
         );
         assert_eq!(images.slots.borrow().len(), 1);
         images.on_route_change();
@@ -10684,7 +10699,7 @@ mod tests {
         // sweep) still displays its previous decoded image for the same URL.
         images.slots.borrow_mut().insert(
             "u-prev".into(),
-            ImageSlot { image: None, prev: Some(prev.clone()), used: 1, generation: 0, epoch: 0, retry_at: Some(std::time::Instant::now()), retries: 1, priority: net::ImagePriority::Visible, token: 1 },
+            ImageSlot { image: None, prev: Some(prev.clone()), used: 1, generation: 0, epoch: 0, retry_at: Some(rune::time::Instant::now()), retries: 1, priority: net::ImagePriority::Visible, token: 1 },
         );
         assert_eq!(images.loaded("u-prev").map(|i| i.id()), Some(prev.id()));
     }
@@ -10939,7 +10954,7 @@ mod tests {
         let mut images = Images::blank();
         let key = PendingWatchKey { owner: None, url: "u-stalled".into(), token: 1, id: [3; 32] };
         let mut watch = PendingWatch::new(0);
-        watch.armed_at = std::time::Instant::now() - PENDING_WATCH_MAX_AGE - std::time::Duration::from_millis(1);
+        watch.armed_at = rune::time::Instant::now() - PENDING_WATCH_MAX_AGE - std::time::Duration::from_millis(1);
         images.pending_candidates.borrow_mut().insert(key, watch);
         assert!(!images.needs_decode_wake());
         assert!(!images.take_decode_ready());
@@ -10953,7 +10968,7 @@ mod tests {
         let ready = cache.rgba(1, 1, vec![30u8; 4]);
         let key = PendingWatchKey { owner: None, url: "u-ready".into(), token: 1, id: ready.id() };
         let mut watch = PendingWatch::new(0);
-        watch.armed_at = std::time::Instant::now() - PENDING_WATCH_MAX_AGE - std::time::Duration::from_millis(1);
+        watch.armed_at = rune::time::Instant::now() - PENDING_WATCH_MAX_AGE - std::time::Duration::from_millis(1);
         images.pending_candidates.borrow_mut().insert(key, watch);
         images.slots.borrow_mut().insert(
             "u-ready".into(),
@@ -10969,7 +10984,7 @@ mod tests {
     fn refused_decode_retry_keeps_longer_backoff() {
         let cache = ImageCache::new(std::sync::Arc::new(|| {}));
         let good = cache.rgba(1, 1, vec![31u8; 4]);
-        let now = std::time::Instant::now();
+        let now = rune::time::Instant::now();
         let mut slot = ImageSlot {
             image: None, prev: Some(good.clone()), used: 1, generation: 0, epoch: 0,
             retry_at: Some(now), retries: 1,
@@ -10999,7 +11014,7 @@ mod tests {
         let pending = cache.load_keyed([8; 32], std::sync::Arc::<[u8]>::from(vec![255u8, 254, 253]));
         let mk = |image: Option<Image>| ImageSlot {
             image, prev: Some(good.clone()), used: 1, generation: 0, epoch: 0,
-            retry_at: Some(std::time::Instant::now()), retries: 1,
+            retry_at: Some(rune::time::Instant::now()), retries: 1,
             priority: net::ImagePriority::Visible, token: 1,
         };
         // A decoded current becomes `prev`; a weaker ask never downgrades priority.
@@ -11029,7 +11044,7 @@ mod tests {
     #[test]
     fn arrow_gate_uses_event_instants_not_poll_clock() {
         // `rune::time::Instant` is `std::time::Instant` off wasm, so plain instants do.
-        let t0 = std::time::Instant::now();
+        let t0 = rune::time::Instant::now();
         let at = |ms: u64| t0 + std::time::Duration::from_millis(ms);
         // Fresh taps: first always accepted; <80 ms after the last accepted move dropped;
         // >=80 ms accepted — even when both events are handled in one delayed frame, their

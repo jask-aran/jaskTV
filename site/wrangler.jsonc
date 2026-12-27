@@ -1,0 +1,13 @@
+// The website, on two routes in front of the account server's name (jasktv.jask-aran.com): the front page and /site/.
+// It has no code: requests for files are free on Cloudflare, with no limit on them.
+{
+  "name": "jasktv-site",
+  "account_id": "2158dea73d15111ed8386b254f69dbb2",
+  "compatibility_date": "2026-12-01",
+  "workers_dev": false,
+  "assets": { "directory": "../build/site" },
+  "routes": [
+    { "pattern": "jasktv.jask-aran.com/", "zone_name": "jask-aran.com" },
+    { "pattern": "jasktv.jask-aran.com/site/*", "zone_name": "jask-aran.com" }
+  ]
+}

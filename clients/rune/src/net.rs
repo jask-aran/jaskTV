@@ -53,9 +53,12 @@ static REFUSED: std::sync::Mutex<Option<Refused>> = std::sync::Mutex::new(None);
 /// it can't be reached, or there is none. Known from the requests the app makes anyway; an accepted one clears it.
 pub fn refused() -> Option<Refused> { REFUSED.lock().unwrap().clone() }
 
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-fn now_ms() -> i64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as i64
+/// Unix time in ms. A browser has no system clock but its own.
+pub fn wall_ms() -> i64 {
+    #[cfg(not(target_arch = "wasm32"))]
+    { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as i64 }
+    #[cfg(target_arch = "wasm32")]
+    { js_sys::Date::now() as i64 }
 }
 
 /// Takes note of how a request to `target` was answered: `status` 401, or None when it went well. A server's only
@@ -71,7 +74,7 @@ fn note_answer(target: &str, status: Option<u16>) {
     let open = target[base.len()..].split('?').next().is_some_and(|p| p == "/health");
     let mut refused = REFUSED.lock().unwrap();
     match status {
-        Some(_) if refused.is_none() => *refused = Some(Refused { server: without_token(&base).to_string(), since: now_ms() }),
+        Some(_) if refused.is_none() => *refused = Some(Refused { server: without_token(&base).to_string(), since: wall_ms() }),
         None if !open => *refused = None,
         _ => {}
     }
@@ -318,6 +321,8 @@ pub fn located(path: &str) -> String {
 
 /// A server path or an absolute URL, as a full URL.
 pub fn url(path: &str) -> String {
+    #[cfg(all(target_arch = "wasm32", feature = "demo"))]
+    if let Some(p) = path.strip_prefix("/img/") { return crate::demo::picture(p); }
     if path.starts_with("http://") || path.starts_with("https://") { path.to_string() } else { format!("{}{}", base(), path) }
 }
 
