@@ -182,6 +182,9 @@ struct Clock {
     hold: f64,
     wall: Option<Instant>,
     paused: bool,
+    /// A live stream ran dry: since when it's held for more to arrive ([`Shared::refill`]), and how often it has been.
+    waiting: Option<Instant>,
+    waits: u32,
     ended: bool,
     /// The pictures are PQ or HLG (their own tags, not the container's), their tags and HDR peak, for the stats.
     hdr: bool,
@@ -233,6 +236,7 @@ struct Shared {
     /// Width over height to show the picture at, when its pixels aren't square (`f32` bits; 0: they are).
     shown_aspect: AtomicU32,
     opened: Instant,
+    live: bool,
     // Callback storage outlives the demux thread, which jp_close joins in Shared::drop.
     _cache: Option<Box<crate::disk_cache::DiskCache>>,
     film: Option<Box<crate::film::Film>>,
@@ -272,6 +276,31 @@ impl Shared {
 
     fn time(&self) -> f64 { self.position(&self.clock.lock().unwrap()) }
 
+    /// A live stream comes no faster than it plays, so once what was read ahead is used up it stays used up: played as it
+    /// comes, every late piece is a gap in the sound. It's held instead, once, till there's some in hand again.
+    fn ran_dry(&self, c: &mut Clock, out: &AudioOutput) {
+        if !self.live || c.waiting.is_some() || c.paused || c.shown != Some(c.serial) || c.audio_base.is_none() { return; }
+        if out.position().queued_frames() > 0 { return; }
+        out.pause();
+        c.waiting = Some(Instant::now());
+        c.waits += 1;
+        log(self.opened, &format!("live: ran dry, held for more ({})", c.waits));
+        self.wake();
+    }
+
+    /// Plays on once there's enough in hand, or it has waited long enough for it.
+    fn refill(&self, c: &mut Clock, out: &AudioOutput) {
+        let Some(since) = c.waiting else { return };
+        if c.paused { return; }
+        let (mut bytes, mut read_to, mut fps, mut disk, mut ram) = (0i64, 0.0, 0.0, 0.0, 0i64);
+        // SAFETY: the player outlives this call; the out-parameters are plain numbers.
+        unsafe { jp_stats(self.j, &mut bytes, &mut read_to, &mut fps, &mut disk, &mut ram) };
+        if read_to - self.position(c) < in_hand(c.waits) && since.elapsed() < Duration::from_secs(12) { return; }
+        c.waiting = None;
+        out.play();
+        self.wake();
+    }
+
     fn fail(&self, why: &str) {
         *self.error.lock().unwrap() = Some(why.into());
         self.wake();
@@ -281,6 +310,9 @@ impl Shared {
         if let Some(w) = &self.waker { w(); }
     }
 }
+
+/// Seconds of a live stream to have before playing on, the `n`th time it ran dry: more each time it wasn't enough.
+fn in_hand(n: u32) -> f64 { (n as f64 * 2.0).clamp(2.0, 6.0) }
 
 /// One UI owner. Dropping it also cancels an open that hasn't published its handle yet.
 pub struct Video {
@@ -392,7 +424,7 @@ impl Video {
         c.paused = !play;
         unsafe { jp_set_paused(s.j, (!play) as c_int) };
         if let Some(a) = &s.audio {
-            if play && c.shown == Some(c.serial) { a.play(); } else { a.pause(); }
+            if play && c.shown == Some(c.serial) && c.waiting.is_none() { a.play(); } else { a.pause(); }
         }
         if c.wall.is_some() || (s.audio.is_none() && c.shown == Some(c.serial)) {
             c.hold = s.position(&c);
@@ -473,6 +505,7 @@ impl Video {
         let to = target.unwrap_or(now).max(0.0);
         if let Some(a) = &s.audio { a.pause(); a.flush(); }
         c.audio_base = None;
+        c.waiting = None;
         c.wall = None;
         c.hold = to;
         c.ended = false;
@@ -677,10 +710,10 @@ fn start_playing(url: &str, start: f64, surface: NativeSurface, waker: Option<Wa
         .buffer_duration(Duration::from_millis(400)).app_name("jaskTV"))).and_then(Result::ok);
     if let Some(a) = &audio { a.pause(); }
     let shared = Arc::new(Shared {
-        _stream: stream, _cache: cache, film, place, memory: mib, j, surface, audio, quit, gain, opened: t0, tracks: tracks.into(), skips, shown_frames: Default::default(), last_picture: std::sync::atomic::AtomicU64::new(start.to_bits()), dropped_frames: Default::default(), shown_aspect: AtomicU32::new(0),
+        live, _stream: stream, _cache: cache, film, place, memory: mib, j, surface, audio, quit, gain, opened: t0, tracks: tracks.into(), skips, shown_frames: Default::default(), last_picture: std::sync::atomic::AtomicU64::new(start.to_bits()), dropped_frames: Default::default(), shown_aspect: AtomicU32::new(0),
         error: Mutex::new(None), waker,
         clock: Mutex::new(Clock { serial: 0, shown: None, audio_track: info.audio_stream, subtitle_track,
-            audio_base: None, base_heard: 0, speed: 1.0, hold: start, wall: None, paused: false, ended: false, hdr: false, tags: (2, 2, 2, 0.0) }), info,
+            audio_base: None, base_heard: 0, speed: 1.0, hold: start, wall: None, paused: false, waiting: None, waits: 0, ended: false, hdr: false, tags: (2, 2, 2, 0.0) }), info,
     });
     if shared.quit.load(Ordering::Acquire) { return Err("closed".into()); }
     if shared.info.audio_stream >= 0 && shared.audio.is_none() { return Err("audio output unavailable".into()); }
@@ -1047,6 +1080,10 @@ fn audio_loop(s: &Shared) {
             s.fail("couldn't decode audio");
             return;
         }
+        if s.live && n <= 0 {
+            let mut c = s.clock.lock().unwrap();
+            if n == 0 { s.ran_dry(&mut c, out); s.refill(&mut c, out); } else if c.waiting.take().is_some() && !c.paused { out.play(); }
+        }
         if n == -1 {
             // Continue on the wall clock when the sound ends before the picture.
             let mut c = s.clock.lock().unwrap();
@@ -1072,6 +1109,7 @@ fn audio_loop(s: &Shared) {
         while done < n as usize && !s.quit.load(Ordering::Acquire) {
             let mut c = s.clock.lock().unwrap();
             if c.serial != serial || s.quit.load(Ordering::Acquire) { break; }
+            s.refill(&mut c, out);
             if c.shown == Some(serial) {
                 // Discard only sound preceding the actual landing picture, never the requested time.
                 if c.audio_base.is_none() {
@@ -1084,7 +1122,7 @@ fn audio_loop(s: &Shared) {
                 match out.push_f32(&samples[done * 2..]) {
                     Ok(k) if k > 0 => {
                         done += k;
-                        if !c.paused && !out.is_playing() { out.play(); }
+                        if !c.paused && c.waiting.is_none() && !out.is_playing() { out.play(); }
                         continue;
                     }
                     Ok(_) | Err(rune::AudioPushError::Full) => {}
@@ -1133,6 +1171,9 @@ impl Backend for Video {
     fn failed(&self) -> Option<String> { Video::failed(self) }
     fn loading(&self) -> bool { Video::loading(self) }
     fn open_timed_out(&self) -> bool { Video::open_timed_out(self) }
+    fn stalled(&self) -> bool {
+        self.get().is_some_and(|s| s.clock.lock().unwrap().waiting.is_some_and(|at| at.elapsed() > Duration::from_millis(400)))
+    }
     fn ended(&self) -> bool { Video::ended(self) }
     // SAFETY: a plain read of a live player's flag.
     fn black(&self) -> bool { self.get().is_some_and(|s| unsafe { jp_black(s.j) } == 2) }
@@ -1238,6 +1279,51 @@ mod tests {
         println!("FILM eight seconds on: at {:.1} (began at {at:.1}), refused {}", v.time(), busy.refused.load(Ordering::SeqCst));
         drop(v);
         std::thread::sleep(Duration::from_secs(1));
+    }
+
+    /// A live stream that falls behind once and from then on comes only just in time. Silent, on the PC's sound output.
+    #[test]
+    fn a_live_stream_that_falls_behind_stops_once_and_not_at_every_piece() {
+        use std::io::{Read, Write};
+        let Ok(path) = std::env::var("JASKTV_LIVE_SAMPLE") else { return };
+        let ts = std::fs::read(path).unwrap();
+        let seconds: f64 = std::env::var("JASKTV_LIVE_SECONDS").unwrap().parse().unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/live.ts?k=live%7Cx", listener.local_addr().unwrap());
+        std::thread::spawn(move || for stream in listener.incoming().flatten() {
+            let ts = ts.clone();
+            std::thread::spawn(move || {
+                let mut stream = stream;
+                let _ = stream.read(&mut [0u8; 4096]);
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nConnection: close\r\n\r\n");
+                // Pieces of 0.8 s, each when it's due: three at once, then one three seconds late, and the rest as late, give or take.
+                let piece = (ts.len() as f64 * 0.8 / seconds) as usize / 188 * 188;
+                let began = Instant::now();
+                for (i, bytes) in ts.chunks(piece).enumerate() {
+                    let due = if i < 3 { 0.0 } else { (i - 2) as f64 * 0.8 + if i >= 6 { 3.0 + [0.0, 0.5, 0.1, 0.7, 0.3][i % 5] } else { 0.0 } };
+                    std::thread::sleep(Duration::from_secs_f64((due - began.elapsed().as_secs_f64()).max(0.0)));
+                    if stream.write_all(bytes).is_err() { return; }
+                }
+                std::thread::sleep(Duration::from_secs(5));
+            });
+        });
+        let v = Video::open_after(url, 0.0, None, crate::prefs::Prefs::default(), Duration::ZERO);
+        v.set_volume(0.0);
+        let began = Instant::now();
+        while v.loading() && v.failed().is_none() && began.elapsed() < Duration::from_secs(15) { std::thread::sleep(Duration::from_millis(5)); }
+        assert_eq!(v.failed(), None);
+        let (mut at, mut moved, mut stops, began) = (v.time(), Instant::now(), Vec::new(), Instant::now());
+        while began.elapsed() < Duration::from_secs(24) {
+            std::thread::sleep(Duration::from_millis(4));
+            let now = v.time();
+            if now > at {
+                if moved.elapsed() > Duration::from_millis(60) { stops.push((began.elapsed().as_secs_f64(), moved.elapsed().as_millis())); }
+                (at, moved) = (now, Instant::now());
+            }
+        }
+        eprintln!("stops (at s, ms): {stops:.1?}; played to {at:.1} s");
+        assert!(at > 12.0, "it played on");
+        assert_eq!(stops.len(), 1, "{stops:?}");
     }
 
     #[test]
