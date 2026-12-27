@@ -1226,7 +1226,7 @@ impl Api {
         }
         let asked: Vec<String> = query.iter().map(|(k, v)| format!("{}={}", crate::search::enc(k), crate::search::enc(v))).collect();
         let got = crate::logins::fetch(core, &format!("/api/{}?{}", parts.join("/"), asked.join("&")), Duration::from_secs(6))?;
-        serde_json::from_slice(&got.body).ok().map(|v| lent(parts, v))
+        serde_json::from_slice(&got.body).ok().map(lent)
     }
 
     fn index(&self) -> Option<Arc<Index>> {
@@ -1576,7 +1576,7 @@ impl Api {
             ));
         };
         let policy = SourcePolicy::from_query(query);
-        let response = match parts {
+        let mut response = match parts {
             ["home", kind @ ("movies" | "shows")] => (
                 200,
                 self.home(
@@ -1733,7 +1733,12 @@ impl Api {
             _ => return None,
         };
         if let Some(key) = view_key {
-            if response.0 == 200 && !self.settling(core) {
+            if response.0 == 200 && self.settling(core) {
+                // Not much of an answer yet, and neither the app nor the next start should take it for one.
+                if matches!(parts, ["home", _] | ["library"]) {
+                    response.1["cached"] = json!(true);
+                }
+            } else if response.0 == 200 {
                 self.remember_view(&key, &response.1);
             }
         }
@@ -4578,8 +4583,8 @@ fn at_the_server(core: &Core, what: &str) -> Option<Value> {
 }
 
 /// The home server's answer as this device's: without the files on the server itself, which come by another way
-/// (remote_media.rs), and marked as one to ask for again.
-fn lent(parts: &[&str], mut v: Value) -> Value {
+/// (remote_media.rs).
+fn lent(mut v: Value) -> Value {
     let own = |key: &Value| key.as_str().is_some_and(|k| k.starts_with("own:"));
     let theirs = |row: &Value| own(&row["key"]) || own(&row["mediaKey"]) || own(&row["play"]["mediaKey"]);
     if let Some(rows) = v.as_array_mut() {
@@ -4598,9 +4603,6 @@ fn lent(parts: &[&str], mut v: Value) -> Value {
         }
         if v.get("continuation").is_some_and(theirs) {
             v["continuation"] = Value::Null;
-        }
-        if matches!(parts, ["home", _] | ["library"]) {
-            v["cached"] = json!(true);
         }
     }
     v
@@ -6342,11 +6344,11 @@ mod browse_tests {
     #[test]
     fn a_lent_answer_leaves_out_the_servers_own_files() {
         let row = |key: &str, plays: &str| json!({"key": key, "play": {"mediaKey": plays}});
-        let library = super::lent(&["library"], json!({"watching": [row("ep|a|1/2", "ep|a|1/2"), row("own:1", "own:1"), row("ep|a|1/3", "own:2")], "owned": [1, 2], "watchlist": [3]}));
-        assert_eq!(library, json!({"watching": [row("ep|a|1/2", "ep|a|1/2")], "owned": [], "watchlist": [3], "cached": true}));
-        let title = super::lent(&["title", "show", "1"], json!({"episodes": [{"mediaKey": "own:1"}, {"mediaKey": "ep|a|1/2"}], "own": [1], "continuation": row("x", "own:1")}));
+        let library = super::lent(json!({"watching": [row("ep|a|1/2", "ep|a|1/2"), row("own:1", "own:1"), row("ep|a|1/3", "own:2")], "owned": [1, 2], "watchlist": [3]}));
+        assert_eq!(library, json!({"watching": [row("ep|a|1/2", "ep|a|1/2")], "owned": [], "watchlist": [3]}));
+        let title = super::lent(json!({"episodes": [{"mediaKey": "own:1"}, {"mediaKey": "ep|a|1/2"}], "own": [1], "continuation": row("x", "own:1")}));
         assert_eq!(title, json!({"episodes": [{"mediaKey": "ep|a|1/2"}], "own": [], "continuation": null}));
-        assert_eq!(super::lent(&["watching"], json!([row("own:1", "own:1")])), json!([]));
+        assert_eq!(super::lent(json!([row("own:1", "own:1")])), json!([]));
     }
 
     #[test]

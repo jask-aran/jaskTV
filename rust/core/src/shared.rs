@@ -122,7 +122,10 @@ impl Shared {
     }
 
     pub fn run(self: Arc<Self>) {
-        std::thread::sleep(Duration::from_secs(5));
+        // An account that hasn't been read here at all is what the person is waiting for.
+        if !self.link.has_account() || self.link.read_once() {
+            std::thread::sleep(Duration::from_secs(5));
+        }
         // Publish/follow are due every 10 minutes; seeding them 3600 s back made the
         // first pass run 5 s after launch (a full-table export, gzip and upload when
         // this core builds, or a full match-table import when it follows) — exactly

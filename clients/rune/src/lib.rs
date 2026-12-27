@@ -1325,6 +1325,8 @@ pub struct State {
     pub desktop_header_title_opacity: rune::Live<f32>,
     /// Live TV's tabs in the desktop header: as dim as search beside them, and how far they are into the title's place.
     pub live_tabs_opacity: rune::Live<f32>,
+    /// The glass behind them, there once the page is under them.
+    pub live_tabs_glass: rune::Live<f32>,
     pub live_tabs_offset: rune::Live<[f32; 2]>,
     /// Latest page scroll offset (pt) reported by `set_tv_scroll`; drives the TV bar dim
     /// and desktop title fade (phone/touch headers never dim).
@@ -4161,7 +4163,8 @@ impl State {
                 s.load_owned();
                 s.load_library();
             }
-            s.server_due = tx.clock() + 30.0;
+            // A device being set up hears of its server at any moment.
+            s.server_due = tx.clock() + if s.syncing.settling && !matches!(&s.server, ServerState::Connected(_)) { 2.0 } else { 30.0 };
             tx.wake_at_key(rune::WakeKey::new(0x53525652), s.server_due);
         });
     }
@@ -5192,6 +5195,8 @@ impl State {
         if tabs {
             let (bright, x) = (if self.live.tabs_over { 1.0 } else { header }, if scroll_y >= LIVE_TITLE_GONE { -ui::LIVE_TABS_SLIDE } else { 0.0 });
             if (self.live_tabs_opacity.get() - bright).abs() > 1e-3 { self.live_tabs_opacity.set(bright); }
+            let glass = (scroll_y / LIVE_TITLE_GONE).clamp(0.0, 1.0);
+            if (self.live_tabs_glass.get() - glass).abs() > 1e-3 { self.live_tabs_glass.set(glass); }
             if (self.live_tabs_offset.get()[0] - x).abs() > 1e-2 { self.live_tabs_offset.set([x, 0.0]); }
         }
         if (self.desktop_header_opacity.get() - header).abs() > 1e-3 { self.desktop_header_opacity.set(header); }
@@ -7765,7 +7770,7 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let pairing_wait = s.shows_code();
     let waiting = syncing || stale || s.account.is_none() || pairing_wait || (s.dest.home().is_some_and(|i| s.scope[i] == 1 && s.server_media_pending(i)))
         || (!no_playlists_no_account && s.dest.home().is_some_and(|i| s.homes[i].as_ref().is_none_or(|h| !h.catalogue_ready && h.all.is_empty() && h.shelves.is_empty())));
-    let every = if waiting { if now < 10.0 { 0.5 } else { 3.0 } } else { 30.0 };
+    let every = if waiting { if now < 10.0 || s.syncing.settling { 0.5 } else { 3.0 } } else { 30.0 };
     // A wake of its own: nothing else may redraw an empty Home.
     if waiting { tx.wake_after(std::time::Duration::from_secs_f64(every)); }
     if s.play.is_none() && s.account.is_some() {
@@ -9405,7 +9410,7 @@ fn first_state(handle: AppHandle<State>, prefs: prefs::Prefs, prefs_note: Option
         last_focus_key: None, tv_dpad_at: None,
         tv_bar_opacity: rune::Live::new(1.0),
         desktop_header_opacity: rune::Live::new(1.0), desktop_header_title_opacity: rune::Live::new(1.0),
-        live_tabs_opacity: rune::Live::new(1.0), live_tabs_offset: rune::Live::new([0.0; 2]),
+        live_tabs_opacity: rune::Live::new(1.0), live_tabs_glass: rune::Live::new(0.0), live_tabs_offset: rune::Live::new([0.0; 2]),
         page_scroll_y: 0.0, search_focus: false,
         tv_keys: false, tv_field_key: "search", tv_keyboard_shift: false, tv_keyboard_system: false,
         tv_focus_ctx: None, tv_context: None, tv_context_restore: None, play_focus_pending: false, tv_ok_down: None, tv_long_fired: false,

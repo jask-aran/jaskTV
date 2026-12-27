@@ -2271,6 +2271,9 @@ fn desktop_header(s: &State, w: f32) -> El {
     let tabs = tabs.then(|| {
         let t = live::tabs(s, 17.0, 12.0, SEARCH_H).live_opacity(&s.live_tabs_opacity)
             .on_hover_change(|s: &mut State, on: bool, tx: &mut Tx| { s.live.tabs_over = on; s.sync_desktop_header(); tx.live_only(); });
+        // Words alone can't be read over a photo. Beside them, not round them: their opacity would be a layer with no page to blur.
+        let glass = glass_live(el().pin(Some(-5.0), Some(0.0), Some(-5.0), Some(0.0)).radius(SEARCH_H / 2.0), 16.0, 0.55).live_opacity(&s.live_tabs_glass).inert();
+        let t = el().h(SEARCH_H).child(glass).child(t);
         if titled { t.live_offset(s.live_tabs_offset.smooth(rune::Spring::new(0.28, 0.0))) } else { t }
     });
     let spare = tabs.is_some().then(|| el().grow(1.0));
