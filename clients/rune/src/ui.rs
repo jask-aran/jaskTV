@@ -15,7 +15,7 @@ use rune::{
 use std::borrow::Cow;
 
 use crate::components::{
-    carousel, carousel_at, carousel_at_keys, carousel_keys, carousel_keys_virtual, downloads_popover, frost, held_strip, glass, glass_circle_holding,
+    carousel, carousel_at, carousel_at_keys, carousel_keys, carousel_keys_virtual, downloads_popover, frost, held_strip, glass,
     glass_circle, glass_circle_in_page, glass_flat, glass_live, glass_live_art, glass_live_available,
     glass_menu, glass_sheet, grid, grid_columns, grid_row, hero_wash_with,
     shelf_virtual_eligible, GLASS, GLASS_REDUCED_TRANSPARENCY,
@@ -649,7 +649,7 @@ fn live_home_entry_focus(tab: Option<usize>, live_search_empty: bool) -> Option<
 /// hook in `browse` — keep the two lists in step (the desktop sidebar uses the same
 /// `nav-{i}` keys but is excluded by that hook's `on_tv()` gate).
 pub(crate) fn is_tv_nav_focus(key: Option<&str>) -> bool {
-    matches!(key, Some("nav-0" | "nav-1" | "nav-2" | "nav-3" | "nav-4" | "nav-search" | "nav-downloads" | "nav-settings"))
+    matches!(key, Some("nav-0" | "nav-1" | "nav-2" | "nav-3" | "nav-4" | "nav-search" | "nav-syncing" | "nav-downloads" | "nav-settings"))
 }
 
 /// Whether focus leaving the page route for a TV nav stop should return the page
@@ -1713,7 +1713,7 @@ fn browse(s: &State, w: f32, h: f32) -> El {
     } else {
         root
     };
-    if s.server_hover {
+    if s.server_hover && !s.syncing_open {
         if let ServerState::Connected(server) = &s.server {
             root = root.child(server_panel(server, w));
         }
@@ -1774,7 +1774,8 @@ fn browse(s: &State, w: f32, h: f32) -> El {
                 .child(downloads_popover(s, anchor, side, align, width));
         }
     }
-    if s.syncing_open && desktop_layout() {
+    // Its anchor on a phone or TV is in a header a title's page doesn't have.
+    if s.syncing_open && (desktop_layout() || s.open.is_empty()) {
         root = root.child(el().key("syncing-catch").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).on_press(|s: &mut State| s.syncing_open = false))
             .child(syncing::panel(s));
     }
@@ -2251,8 +2252,7 @@ fn desktop_header(s: &State, w: f32) -> El {
     });
     let available = (w - page_start() - 32.0).max(0.0);
     let search_width = (available * 0.43).clamp(110.0, 400.0);
-    let mut tools = row().gap(10.0).items_center().child(el().w(search_width).shrink().child(search_field(s)))
-        .children(syncing::button(s, SEARCH_H).map(|b| b.live_opacity(&s.desktop_header_opacity)));
+    let mut tools = row().gap(10.0).items_center().child(el().w(search_width).shrink().child(search_field(s)));
     #[cfg(engine)]
     if net::embedded() && crate::stage() == 'h' {
         tools = tools.child(glass_circle(&icons::TV, "Devices", SEARCH_H).key("nav-devices")
@@ -2542,7 +2542,8 @@ fn bars(s: &State, w: f32, root: El) -> El {
         else { 0.0 };
     let wordmark = el().w(wordmark_w).h(22.0).shrink().clip_corners([0.0; 4])
         .child(icon(&icons::WORDMARK, wordmark_w.max(1.0)).color(c(0xF4F4F4)).pin(Some(0.0), Some((22.0 - wordmark_w) / 2.0), None, None));
-    let mut buttons = row().gap(if small { 8.0 } else { 10.0 }).items_center();
+    // A phone's Live TV has its tabs there, and no room for another.
+    let mut buttons = row().gap(if small { 8.0 } else { 10.0 }).items_center().children(syncing::button(s, size).filter(|_| !(small && live::header_tabs(s))));
     #[cfg(engine)]
     if net::embedded() {
         // On a phone this is the cast/devices action (its own glyph, not the Shows tab's TV);
@@ -2922,16 +2923,20 @@ fn server_row(s: &State) -> El {
     // The full device name ("jaskTV server on DESKTOP") truncates in the footer; the host is the useful part.
     let name = name.strip_prefix("jaskTV server on ").or_else(|| name.strip_prefix("jaskTV on ")).unwrap_or(&name).to_string();
     let dot = if matches!(s.server, ServerState::Connected(_)) { c(0x7BD88F) } else { c(0x8A8A8A) };
-    row().key("server").grow(1.0).min_w(0.0).h(SERVER_H).radius(14.0).px(6.0).gap(8.0).items_center().hover_fill(white(0.08))
+    // While something goes on, the row says what, and opens the list of it.
+    let busy = s.syncing.busy();
+    let sub = if busy { syncing::now(s) } else { sub };
+    let row = row().key("server").grow(1.0).min_w(0.0).h(SERVER_H).radius(14.0).px(6.0).gap(8.0).items_center().hover_fill(white(0.08))
         .help("Server status").focusable(true).press_on_return().no_focus_ring().focus_fill(white(0.16)).tv()
         .on_hover_change(|s: &mut State, over, _| s.server_hover = over)
         .on_focus_change(|s: &mut State, on, _| s.server_hover = on)
         .child(el().size(28.0, 28.0)
-            .child(el().size(28.0, 28.0).radius(9.0).center().fill(white(0.08)).child(icon(&icons::SERVER, 15.0).color(c(0xD0D0D0))))
+            .child(el().size(28.0, 28.0).radius(9.0).center().fill(white(0.08)).child(if busy { syncing::ring(17.0) } else { icon(&icons::SERVER, 15.0).color(c(0xD0D0D0)) }))
             .child(el().absolute(20.0, 20.0).size(11.0, 11.0).radius(5.5).fill(c(0x151517)).center().child(el().size(7.0, 7.0).radius(3.5).fill(dot))))
         .child(col().grow(1.0).shrink().gap(2.0)
             .child(label(name, 13.0, 500.0, c(0xF0F0F0)).truncate())
-            .child(label(sub, 11.0, 400.0, white(0.55)).truncate()))
+            .child(label(sub, 11.0, 400.0, white(0.55)).truncate()));
+    if busy || s.syncing_open { row.cursor(Cursor::Pointer).on_press(|s: &mut State, tx: &mut Tx| { s.syncing_open = !s.syncing_open; tx.instant(); }) } else { row }
 }
 
 // ---- cards ----------------------------------------------------------------------------------------------------

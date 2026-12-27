@@ -966,7 +966,7 @@ impl Api {
             remote_media: remote_media::RemoteMedia::new(dir.join("remote-media.cache")),
             warm: warm::Warmer::default(),
             whole: AtomicBool::new(false),
-            begun: Mutex::new((0, Instant::now())),
+            begun: Mutex::new((u64::MAX, Instant::now())),
             series_loads: crate::flight::Flights::new(),
             probe_loads: crate::flight::Flights::new(),
             index: RwLock::new(None),
@@ -1201,7 +1201,8 @@ impl Api {
         let mut begun = self.begun.lock().unwrap();
         if begun.0 != epoch {
             *begun = (epoch, Instant::now());
-            self.whole.store(false, Ordering::SeqCst);
+            // An app that has it all already, as at any start but the first, answers for itself.
+            self.whole.store(core.shared.matched() && core.provider.vod_lists_in(), Ordering::SeqCst);
         }
         // Not for ever: what there is then is better than nothing.
         !self.whole.load(Ordering::SeqCst) && begun.1.elapsed() < Duration::from_secs(600)

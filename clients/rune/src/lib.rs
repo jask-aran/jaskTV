@@ -838,7 +838,7 @@ fn up_at_top_stop(key: Option<&str>) -> bool {
     // plus the title page's Back stop. A `nav-` prefix match is wrong: `nav-sounds`
     // is a Settings toggle, and `nav-devices`/`nav-search-close` are desktop/phone
     // header buttons that are never mounted in the TV bar.
-    matches!(key, Some("nav-0" | "nav-1" | "nav-2" | "nav-3" | "nav-4" | "nav-search" | "nav-downloads" | "nav-settings" | "title-back"))
+    matches!(key, Some("nav-0" | "nav-1" | "nav-2" | "nav-3" | "nav-4" | "nav-search" | "nav-syncing" | "nav-downloads" | "nav-settings" | "title-back"))
 }
 
 /// How long a pending top-crossing intent stays attributable to the tap that created
@@ -5109,7 +5109,7 @@ impl State {
     fn up_hold_blocked(&self) -> bool {
         let blocked = self.play.is_some() || self.tv_keys || self.tv_keyboard_system
             || self.show_sign_in || self.recovery.is_some() || self.welcome_shown() || self.scanning_qr
-            || self.pin_entry.is_some() || self.menu.is_some() || self.downloads_open || self.tv_context.is_some()
+            || self.pin_entry.is_some() || self.menu.is_some() || self.downloads_open || self.syncing_open || self.tv_context.is_some()
             || self.open.last().is_some_and(|o| o.sources.is_some())
             || self.show_sources_open || self.show_season_download_open;
         #[cfg(engine)]
@@ -5163,6 +5163,7 @@ impl State {
                 || !self.searched.is_empty()
                 || self.results.is_some()
                 || self.downloads_open
+                || self.syncing_open
                 || self.menu.is_some()
                 || self.tv_context.is_some()
                 || ui::is_tv_nav_focus(self.last_focus_key.as_deref());
@@ -7719,7 +7720,7 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if s.tv_context.is_none() && s.play.is_none() {
         if let Some(key) = s.tv_context_restore.take() {
             let still_trigger = s.tv_focus_ctx.as_ref().is_some_and(|c| c.key == key);
-            let modal_open = s.menu.is_some() || s.downloads_open || s.pin_entry.is_some() || s.tv_keys
+            let modal_open = s.menu.is_some() || s.downloads_open || s.syncing_open || s.pin_entry.is_some() || s.tv_keys
                 || s.open.last().is_some_and(|o| o.sources.is_some()) || s.show_sources_open || s.show_season_download_open;
             #[cfg(engine)]
             let modal_open = modal_open || s.devices.open;
@@ -8945,7 +8946,7 @@ fn on_key_inner(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     // menu and TV keyboard are all modals now, so Escape/Back dismisses (and restores focus)
     // there instead of exiting the page or, on Android, the app.
     if s.open.last().is_some_and(|o| o.sources.is_some()) || s.show_sources_open || s.show_season_download_open
-        || s.downloads_open || s.menu.is_some() || s.tv_context.is_some() || s.tv_keys || s.pin_entry.is_some() { return false; }
+        || s.downloads_open || s.syncing_open || s.menu.is_some() || s.tv_context.is_some() || s.tv_keys || s.pin_entry.is_some() { return false; }
     // Desktop inline search: Escape clears the query and drops focus in one press so arrows
     // leave the field instead of staying trapped in the text editor.
     if matches!(&ev.key, Key::Escape) && (tx.focused() == Some("search") || tx.focused_path().is_some_and(|p| p.split('/').any(|k| k == "search"))) {

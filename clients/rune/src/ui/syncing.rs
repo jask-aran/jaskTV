@@ -1,22 +1,31 @@
-//! What the app is doing in the background: a turning ring in the header while anything is, which opens a list of what,
-//! where it comes from and how far along it is; and Home's word for it while a device that just signed in gets its library.
+//! What the app is doing in the background: a turning ring while anything is, in the sidebar's server row or a phone's or
+//! TV's header, which opens a
+//! list of what, where it comes from and how far along it is; and Home's word for it while a device that just signed in gets its library.
 use super::*;
 use crate::{SyncJob, State};
 
 /// A ring with a third of it bright, turning by itself.
-fn ring(size: f32) -> El {
+pub(super) fn ring(size: f32) -> El {
     el().size(size, size)
         .child(icon(&icons::RING, size).absolute(0.0, 0.0).color(white(0.2)))
         .child(icon(&icons::RING_PART, size).absolute(0.0, 0.0).color(c(0xF4F1ED)).looping(rune::LoopSpec::rotation(0.9)))
 }
 
-/// Shown while something goes on, and while its list is open: that would lose what it hangs from.
+/// The header's button on a phone or TV, which have no sidebar: there while something goes on, while its list is open,
+/// and while a remote is on it, which would lose its place.
 pub(super) fn button(s: &State, size: f32) -> Option<El> {
     let busy = s.syncing.busy();
-    if !busy && !s.syncing_open { return None; }
+    if !busy && !s.syncing_open && !(on_tv() && s.last_focus_key.as_deref() == Some("nav-syncing")) { return None; }
     let face = if busy { ring(size * 0.46) } else { icon(&icons::CHECK, size * 0.42).color(c(0xF4F1ED)) };
-    Some(glass_circle_holding(face, if busy { "Syncing" } else { "Up to date" }, size).key("nav-syncing")
-        .focusable(true).press_on_return().on_press(|s: &mut State, tx: &mut Tx| { s.syncing_open = !s.syncing_open; tx.instant(); }))
+    Some(crate::components::glass_circle_around(face, "", size, true).label(if busy { "Syncing" } else { "Up to date" }).key("nav-syncing")
+        .on_press(|s: &mut State, tx: &mut Tx| { s.syncing_open = !s.syncing_open; tx.instant(); }))
+}
+
+/// What goes on, in a line of the sidebar's server row: "Films · 52%".
+pub(super) fn now(s: &State) -> String {
+    let Some(j) = s.syncing.jobs.last() else { return "Setting up this device".into() };
+    let more = j.progress.map(|p| format!("{:.0}%", p * 100.0)).or_else(|| (!j.detail.is_empty()).then(|| j.detail.clone()));
+    [Some(j.title.clone()), more].into_iter().flatten().collect::<Vec<_>>().join(" · ")
 }
 
 /// "from DESKTOP · 41 MB · 52% · 8s"
@@ -37,9 +46,12 @@ pub(super) fn panel(s: &State) -> El {
         (true, false) => Some("This device has everything in your account."),
         _ => None,
     };
-    glass_menu(col().key("syncing-panel").anchored_fit("nav-syncing", Side::Bottom, Align::End, 10.0).anchored_margin(12.0).w(320.0).padding(20.0).gap(16.0).radius(18.0), 32.0, 0.55)
+    let (from, side, off) = if desktop_layout() { ("server", Side::Right, 18.0) } else { ("nav-syncing", Side::Bottom, 10.0) };
+    // A remote needs something in it to be on.
+    let done = on_tv().then(|| el().key("syncing-close").h(36.0).radius(18.0).center().fill(white(0.12)).tv().autofocus().on_press(|s: &mut State, tx: &mut Tx| { s.syncing_open = false; tx.instant(); }).child(label("Close", 13.0, 600.0, c(INK))));
+    glass_menu(col().key("syncing-panel").anchored_fit(from, side, Align::End, off).anchored_margin(12.0).w(320.0).padding(20.0).gap(16.0).radius(18.0), 32.0, 0.55)
         .role("dialog").label("Syncing").modal(true, |s: &mut State| s.syncing_open = false).on_background_press(|_: &mut State| {})
-        .child(label(title, 16.0, 700.0, Color::WHITE)).children(rows).children(rest.map(|t| label(t, 13.0, 400.0, c(DIM)).wrap()))
+        .child(label(title, 16.0, 700.0, Color::WHITE)).children(rows).children(rest.map(|t| label(t, 13.0, 400.0, c(DIM)).wrap())).children(done)
 }
 
 /// On Home while this device gets its library.
@@ -73,8 +85,8 @@ mod tests {
         let films = SyncJob { title: "Films".into(), from: "DESKTOP".into(), detail: "41 MB".into(), progress: Some(0.52), seconds: 65 };
         assert_eq!(about(&films), "from DESKTOP · 41 MB · 52% · 1m 5s");
         let mut rt = runtime(|s| s.syncing = Syncing { jobs: vec![films], settling: true });
-        assert!(rt.presented("nav-syncing").is_some() && rt.presented("settling").is_some() && rt.presented("syncing-panel").is_none());
-        let r = rt.presented("nav-syncing").unwrap().0;
+        assert!(rt.state.syncing.busy() && now(&rt.state) == "Films · 52%" && rt.presented("settling").is_some() && rt.presented("syncing-panel").is_none());
+        let r = rt.presented(if desktop_layout() { "server" } else { "nav-syncing" }).unwrap().0;
         let (x, y) = (r[0] + r[2] / 2.0, r[1] + r[3] / 2.0);
         rt.pointer_move(x, y);
         rt.pointer_down(x, y);
@@ -83,7 +95,7 @@ mod tests {
         assert!(rt.presented("syncing-panel").is_some());
         rt.update(|s, tx| { (s.syncing, s.syncing_open) = (Default::default(), false); tx.instant(); });
         for _ in 0..30 { rt.frame(1.0 / 60.0); }
-        assert!(rt.presented("nav-syncing").is_none() && rt.presented("settling").is_none());
+        assert!(rt.presented("syncing-panel").is_none() && rt.presented("settling").is_none());
     }
 
     /// Every full-window page has the strip that moves the window.

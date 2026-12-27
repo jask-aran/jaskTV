@@ -137,7 +137,7 @@ pub(super) fn tv_bars(s: &State, _w: f32, root: El) -> El {
     if on(Dest::Settings) {
         settings = settings.border(2.0, white(0.7));
     }
-    let buttons = row().gap(tv_metrics::TOPBAR_BUTTON_GAP * u).items_center().child(search).child(downloads).child(settings);
+    let buttons = row().gap(tv_metrics::TOPBAR_BUTTON_GAP * u).items_center().child(search).children(syncing::button(s, tv_metrics::TOPBAR_CIRCLE * u)).child(downloads).child(settings);
     // Left at the first tab / Right at the Settings gear must not fall through the bar's
     // directional scope into the page: consume the key at the ends. Down must not fall
     // through either — the nearest focusable stop below the bar is the first shelf
@@ -152,7 +152,7 @@ pub(super) fn tv_bars(s: &State, _w: f32, root: El) -> El {
     // stops are exactly the tabs then Search/Downloads/Settings.
     // Static stop list (tabs are Dest::ALL in order): rebuilt into owned Strings on every
     // view build before, for a lookup that only compares &str.
-    const STOPS: [&str; 8] = ["nav-0", "nav-1", "nav-2", "nav-3", "nav-4", "nav-search", "nav-downloads", "nav-settings"];
+    const STOPS: [&str; 9] = ["nav-0", "nav-1", "nav-2", "nav-3", "nav-4", "nav-search", "nav-syncing", "nav-downloads", "nav-settings"];
     let stops = STOPS;
     root
         // No backing strip/shade behind the bar: the row itself carries no fill. On TV
