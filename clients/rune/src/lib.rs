@@ -3503,7 +3503,7 @@ impl State {
             match done {
                 Ok(a) => {
                     s.addons = Some(a);
-                    if action == "add" { s.addon_edit = TextEdit::new("").secure(); s.settings_form = None; }
+                    if action == "add" { s.addon_edit = TextEdit::new(""); s.settings_form = None; }
                     s.load_home(0, tx.clock()); s.load_home(1, tx.clock());
                 }
                 Err(e) => s.addon_note = Some(e),
@@ -9402,7 +9402,7 @@ fn first_state(handle: AppHandle<State>, prefs: prefs::Prefs, prefs_note: Option
         tmdb_key_edit: TextEdit::new("").secure(), tmdb_hint: None, pair_code_edit: TextEdit::new(""), approve_code_edit: TextEdit::new(""), approve_pending: None, approve_scanned: None, page_retry: None, join_showing: None, join_poll_at: 0.0, scanning_qr: false, qr_for_server: false, qr_started_at: 0.0, qr_last_frame: 0.0, qr_camera_since: 0.0, qr_camera_try: 0.0, qr_preview: None, qr_preview_ver: 0,
         omdb_key_edit: TextEdit::new("").secure(), omdb_hint: None, server_health: None, discovered: Vec::new(),
         server_addr_edit: TextEdit::new(""), server_secret_edit: TextEdit::new("").secure(),
-        addons: None, addon_edit: TextEdit::new("").secure(), addon_note: None, addon_busy: false,
+        addons: None, addon_edit: TextEdit::new(""), addon_note: None, addon_busy: false,
         jellyfin_address: TextEdit::new(""), jellyfin_user: TextEdit::new(""), jellyfin_password: TextEdit::new("").secure(),
         jellyfin_status: None, jellyfin_found: Vec::new(), jellyfin_note: None, jellyfin_busy: false, jellyfin_check_at: 0.0,
         account_note: None, settings_page: None, settings_form: None, settings_remove: None, settings_in_list: false, account_devices: None, account_devices_asked: 0, enrolled_cache: None, enrolled_dirty: BTreeSet::new(), enrolled_request: 0, enrolled_scope: 0, enrolled_inflight: false, enrolled_seed: true, prefs_note,
