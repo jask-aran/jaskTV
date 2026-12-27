@@ -311,6 +311,22 @@ fn growth() -> f32 { 1.03 }
 
 /// On a TV, puts the remote on `key` once its page is up: a page that opens over the card it came from takes the card,
 /// and the remote's place with it.
+/// Back to the week, month or season that's on now, from one gone to; nothing while that's the one shown.
+pub(super) fn to_today(s: &State, h: f32) -> Option<El> {
+    let g = &s.live;
+    if match g.span { Span::Week => g.week, Span::Month => g.month, Span::Season => g.season_back } == 0 { return None; }
+    Some(el().key("to-today").h(h).px(14.0).radius(h / 2.0).center().fill(white(0.08)).hover_fill(white(0.16)).press_fill(white(0.24)).cursor(Cursor::Pointer).child(label("Today", 13.5, 600.0, Color::WHITE)).stop()
+        .on_press(|s: &mut State, tx: &mut Tx| {
+            let g = &mut s.live;
+            (g.week, g.month, g.season_back) = (0, 0, 0);
+            (g.chosen, g.day, g.month_day, g.over) = (None, None, None, None);
+            // The button goes with the press.
+            land(tx, match g.span { Span::Week => "week-back", Span::Month => "month-back", Span::Season => "season-back" }.into());
+            tx.scroll_to_y("page", 0.0);
+            tx.instant();
+        }))
+}
+
 pub(super) fn land(tx: &mut Tx, key: String) { if on_tv() { tx.focus_when_shown(key, true); } }
 
 /// The rest of a list, asked for with a button that goes with the press: a remote goes on to `next`, the first of them.
@@ -343,7 +359,12 @@ pub(super) fn colour(hex: Option<&str>) -> Option<Color> { hex.and_then(|h| u32:
 /// For an element that clips to its corners, before its other children.
 pub(super) fn backing(s: &State, e: El, ev: &Event) -> El {
     if ev.photo.is_none() { return e.fill(c(0x212121)); }
+    photo_behind(s, e, ev.photo.as_deref())
+}
+
+/// A photograph across a card, dark enough for words over it.
+pub(super) fn photo_behind(s: &State, e: El, photo: Option<&str>) -> El {
     let whole = || el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0));
-    e.fill(c(0x1A1A1A)).child(art(s, ev.photo.as_deref(), "w780", whole()))
+    e.fill(c(0x1A1A1A)).child(art(s, photo, "w780", whole()))
         .child(whole().linear_gradient(std::f32::consts::FRAC_PI_2, [(0.0, black(0.74)), (1.0, black(0.46))]).inert())
 }

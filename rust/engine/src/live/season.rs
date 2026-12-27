@@ -1,6 +1,7 @@
 //! A sport's whole season, out of the same public schedules: its rounds and who won each, or a league's parts, tables and
 //! playoffs, and the champions once it's over. Nothing here is one league's own way: every one ESPN has is read alike.
 
+use super::circuits::{self, Circuits, Whereabouts};
 use super::events::{date, days, utc, Shape, Side, Sport, DAY};
 use super::names::title_word;
 use super::schedule::{id, list, month_feeds, owned, parse, racing, side, tables, text, Feed, Table};
@@ -35,6 +36,19 @@ pub struct Round {
     pub end: i64,
     pub over: bool,
     pub winner: Option<String>,
+    /// Its circuit.
+    pub venue: Option<String>,
+    /// The circuit's shape, as an SVG path on a 200 by 200 grid, or a picture of it: white on nothing.
+    pub outline: Option<String>,
+    pub map: Option<String>,
+    pub photo: Option<String>,
+    /// A main event's two fighters.
+    pub faces: Vec<String>,
+    /// Where its photograph may be, best first, when that isn't known.
+    #[serde(skip)]
+    pub photos: Vec<String>,
+    #[serde(skip)]
+    pub at: Whereabouts,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
@@ -95,21 +109,18 @@ fn year_rounds(sport: &Sport, year: i64, copy: &dyn Fn(&str) -> Option<Vec<u8>>,
     if sport.key == "f1" && from > 0 {
         let known: Vec<String> = copy(&format!("f1-{}", year - 1)).and_then(|c| rounds(sport, &c, None, now)).unwrap_or_default().into_iter().map(|r| r.title).collect();
         for r in &mut out {
-            r.title = unsponsored(&r.title, &known);
+            r.title = unsponsored(r, &known);
         }
     }
     out
 }
 
-/// Formula 1's places of two words, whether or not the last season went there.
-const TWO_WORDS: [&str; 6] = ["Saudi Arabian", "São Paulo", "Las Vegas", "Mexico City", "United States", "Abu Dhabi"];
-
 /// "Gulf Air Bahrain" is Bahrain: ESPN has a race's sponsor before its place. `known`: the places as the last season had
-/// them, for those of more words; any other is its last.
-fn unsponsored(title: &str, known: &[String]) -> String {
-    let names = known.iter().map(String::as_str).chain(TWO_WORDS);
-    let place = names.filter(|k| title == *k || title.ends_with(&format!(" {k}"))).max_by_key(|k| k.len());
-    place.or_else(|| title.rsplit(' ').next()).unwrap_or(title).to_string()
+/// them, which come first; any other goes by its address.
+fn unsponsored(r: &Round, known: &[String]) -> String {
+    let title = r.title.as_str();
+    let place = known.iter().filter(|k| title == k.as_str() || title.ends_with(&format!(" {k}"))).max_by_key(|k| k.len());
+    place.cloned().unwrap_or_else(|| r.at.place(title))
 }
 
 /// The rest of what a season is made from, but for a league's playoffs ([`playoff_feeds`]), whose days are among it.
@@ -117,7 +128,7 @@ pub fn feeds(sport: &Sport, year: i64) -> Vec<Feed> {
     let key = sport.key;
     if key == "f1" {
         let of = |name: &str, path: &str| feed(format!("f1-{name}-{year}"), format!("https://api.jolpi.ca/ergast/f1/{year}/{path}/?limit=100"));
-        return vec![of("won", "results/1"), of("drivers", "driverstandings"), of("teams", "constructorstandings")];
+        return vec![of("won", "results/1"), of("drivers", "driverstandings"), of("teams", "constructorstandings"), circuits::feed()];
     }
     let Some(path) = sport.espn.filter(|_| !sport.is_card()) else { return Vec::new() };
     let mut out = vec![feed(format!("table-{key}-{year}"), format!("https://site.api.espn.com/apis/v2/sports/{path}/standings?season={year}"))];
@@ -191,6 +202,7 @@ fn rounds(sport: &Sport, calendar: &[u8], results: Option<&[u8]>, now: i64) -> O
         return Some(grands_prix(&v, now));
     }
     let winners = winners(sport, results.unwrap_or(calendar));
+    let places = whereabouts(sport, &v);
     // ESPN's Formula 1, read as its other racing.
     let events = if sport.key == "f1" && v["events"].is_array() { racing(sport, &v) } else { parse(sport, calendar, now)? };
     let mut out: Vec<(String, Round)> = Vec::new();
@@ -208,7 +220,10 @@ fn rounds(sport: &Sport, calendar: &[u8], results: Option<&[u8]>, now: i64) -> O
             None => (place(name), None),
         };
         let winner = winners.get(&key).cloned();
-        out.push((key, Round { title, note, start: e.start, end: e.start, over: e.finished, winner }));
+        // Before a card's main event is made, its two sides are "TBA".
+        let faces = if sport.is_card() { e.sides.iter().filter(|s| !s.names.iter().any(|n| n.contains("TBA"))).filter_map(|s| face(s.id.as_ref()?)).collect() } else { Vec::new() };
+        let at = places.get(&key).cloned().unwrap_or_default();
+        out.push((key, Round { title, note, start: e.start, end: e.start, over: e.finished, winner, venue: e.venue.clone(), faces, at, ..Default::default() }));
     }
     let mut out: Vec<Round> = out.into_iter().map(|r| r.1).collect();
     for r in &mut out {
@@ -219,6 +234,30 @@ fn rounds(sport: &Sport, calendar: &[u8], results: Option<&[u8]>, now: i64) -> O
     Some(out)
 }
 
+/// ESPN's photograph of a fighter, by their side's id ("ufc:4236504").
+fn face(side: &str) -> Option<String> {
+    let id = side.rsplit(':').next()?;
+    Some(format!("https://a.espncdn.com/combiner/i?img=/i/headshots/mma/players/full/{id}.png&w=350&h=254"))
+}
+
+/// Where each of a year's Formula 1 races is, by its meeting.
+fn whereabouts(sport: &Sport, v: &Value) -> HashMap<String, Whereabouts> {
+    if sport.key != "f1" { return HashMap::new(); }
+    let jolpica = list(&v["MRData"]["RaceTable"]["Races"]).iter().map(|r| (format!("f1:{}:{}", id(&r["season"]), id(&r["round"])), Whereabouts::read(&r["Circuit"])));
+    jolpica.chain(list(&v["events"]).iter().map(|e| (format!("f1:{}", id(&e["id"])), Whereabouts::read(&e["circuit"])))).collect()
+}
+
+/// Gives Formula 1's races their circuits' shapes, and where its own site may have a photograph of each: it files them by
+/// the race's place or its country.
+fn dress(rounds: &mut [Round], circuits: Option<&[u8]>) {
+    let circuits = circuits.map(Circuits::read);
+    for r in rounds {
+        r.outline = circuits.as_ref().and_then(|c| c.outline(&r.at));
+        let names = [Some(&r.title), r.at.country.as_ref()].into_iter().flatten();
+        r.photos = names.map(|n| format!("https://media.formula1.com/image/upload/c_fill,w_960/q_auto/content/dam/fom-website/2018-redesign-assets/Racehub%20header%20images%2016x9/{}.jpg", n.replace(' ', "%20"))).filter(|u| u.is_ascii()).collect();
+    }
+}
+
 /// MotoGP's meetings by their days: the sessions' times come only weeks ahead.
 fn grands_prix(v: &Value, now: i64) -> Vec<Round> {
     let of = |gp: &Value| {
@@ -226,7 +265,9 @@ fn grands_prix(v: &Value, now: i64) -> Vec<Round> {
         // Noon: a day with no hour is that day everywhere from America to Japan.
         let day = |k: &str| utc(&format!("{}T12:00Z", text(&gp[k])?.get(..10)?));
         let (start, end) = (day("date_start")?, day("date_end")?);
-        Some(Round { title, start, end, over: now > end + DAY / 2, ..Default::default() })
+        let photo = list(&gp["assets"]).iter().filter(|a| a["type"] == "BACKGROUND").find_map(|a| owned(&a["path"]));
+        let map = owned(&gp["circuit"]["track"]["assets"]["simple"]["path"]);
+        Some(Round { title, start, end, over: now > end + DAY / 2, venue: owned(&gp["circuit"]["name"]), map, photo, ..Default::default() })
     };
     let mut out: Vec<Round> = list(v).iter().filter(|g| g["kind"] == "GP").filter_map(of).collect();
     out.sort_by_key(|r| r.start);
@@ -363,7 +404,10 @@ pub fn season(sport: &Sport, year: i64, copy: &dyn Fn(&str) -> Option<Vec<u8>>, 
     let key = sport.key;
     let table = copy(&format!("table-{key}-{year}")).and_then(|t| tables(sport, &t)).unwrap_or_default();
     if by_rounds(sport) {
-        let rounds = year_rounds(sport, year, copy, now);
+        let mut rounds = year_rounds(sport, year, copy, now);
+        if key == "f1" {
+            dress(&mut rounds, copy(&circuits::feed().name).as_deref());
+        }
         let tables: Vec<Table> = if key == "f1" {
             [("Drivers", "drivers"), ("Teams", "teams")].iter().filter_map(|(name, file)| points(name, &copy(&format!("f1-{file}-{year}"))?)).collect()
         } else {
@@ -468,7 +512,7 @@ mod tests {
         let (f1, motogp) = (sport_by_key("f1").unwrap(), sport_by_key("motogp").unwrap());
         let jolpica = |races: Value| serde_json::to_vec(&json!({"MRData": {"RaceTable": {"Races": races}}})).unwrap();
         let last = jolpica(json!([{"season": "2026", "round": "1", "raceName": "Las Vegas Grand Prix", "date": "2026-11-21", "time": "04:00:00Z"}]));
-        let race = |n: u32, name: &str, day: &str| json!({"id": n.to_string(), "name": name, "competitions": [{"id": "1", "type": {"abbreviation": "FP1"}, "date": format!("{day}T10:00Z"), "status": {"type": {"state": "pre"}}}, {"id": "2", "type": {"abbreviation": "Race"}, "date": format!("{day}T15:00Z"), "status": {"type": {"state": "pre"}}}]});
+        let race = |n: u32, name: &str, day: &str| json!({"id": n.to_string(), "name": name, "circuit": {"fullName": "A Circuit", "address": {"city": "Jeddah", "country": "Saudi Arabia"}}, "competitions": [{"id": "1", "type": {"abbreviation": "FP1"}, "date": format!("{day}T10:00Z"), "status": {"type": {"state": "pre"}}}, {"id": "2", "type": {"abbreviation": "Race"}, "date": format!("{day}T15:00Z"), "status": {"type": {"state": "pre"}}}]});
         let espn = serde_json::to_vec(&json!({"leagues": [{"name": "Formula 1"}], "events": [race(1, "Gulf Air Bahrain Grand Prix", "2027-03-14"), race(2, "Heineken Las Vegas Grand Prix", "2027-11-20"), race(3, "STC Saudi Arabian Grand Prix", "2027-03-21")]})).unwrap();
         let gp = serde_json::to_vec(&json!([{"kind": "TEST", "additional_name": "QATAR"}, {"kind": "GP", "additional_name": "SPAIN", "name": "GRAND PRIX OF SPAIN", "broadcasts": [], "date_start": "2027-05-07T08:00:00+02:00", "date_end": "2027-05-09T18:00:00+02:00"}])).unwrap();
         let copy = |name: &str| match name { "f1-2026" => Some(last.clone()), "f1-2027" => Some(jolpica(json!([]))), "f1-y2027" => Some(espn.clone()), "motogp-2027" => Some(gp.clone()), _ => None };

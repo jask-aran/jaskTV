@@ -15,6 +15,7 @@
 //! Pure: no network, no files, no clock (callers pass the time).
 
 pub mod channels;
+pub mod circuits;
 pub mod classify;
 pub mod events;
 pub mod find;

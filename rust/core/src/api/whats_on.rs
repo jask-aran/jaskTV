@@ -439,7 +439,7 @@ impl WhatsOn {
         // A few a pass, so scores aren't kept waiting; the rest next time.
         let (mut wiki, mut refused) = (8, false);
         for (venue, tries) in &todo {
-            let url = match espn_photo(tries) {
+            let url = match first_there(tries) {
                 Ok(None) if wiki > 0 => {
                     wiki -= 1;
                     std::thread::sleep(Duration::from_millis(700));
@@ -517,6 +517,41 @@ impl WhatsOn {
         missing
     }
 
+    /// Finds the rounds' photographs, once for each place, and has every picture come through core.
+    fn dress(&self, rounds: &mut [season::Round]) {
+        let file = self.dir.with_file_name("race-photos.json");
+        let mut known: HashMap<String, Photo> = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let now = now_ms();
+        let due: Vec<&season::Round> = rounds.iter().filter(|r| r.photos.first().is_some_and(|k| known.get(k).is_none_or(|p| p.url.is_none() && now - p.at > 30 * DAY))).collect();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let found = Mutex::new(Vec::new());
+        std::thread::scope(|scope| {
+            for _ in 0..due.len().min(6) {
+                scope.spawn(|| {
+                    while let Some(r) = due.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        match first_there(&r.photos) {
+                            Ok(url) => found.lock().unwrap().push((r.photos[0].clone(), Photo { url, at: now })),
+                            Err(e) => eprintln!("live: a race's picture: {e}"),
+                        }
+                    }
+                });
+            }
+        });
+        let found = found.into_inner().unwrap();
+        if !found.is_empty() {
+            known.extend(found);
+            if let Ok(text) = serde_json::to_vec(&known) {
+                save(&file, &text);
+            }
+        }
+        for r in rounds {
+            let photo = r.photo.take().or_else(|| known.get(r.photos.first()?)?.url.clone());
+            r.photo = photo.map(|u| crate::images::web(&u));
+            r.map = r.map.take().map(|u| crate::images::web(&u));
+            r.faces = r.faces.iter().map(|u| crate::images::web(u)).collect();
+        }
+    }
+
     /// A sport's season on now or next, or one `back` before it: asked for by the page that shows it.
     pub(super) fn season(&self, sport: Option<&String>, back: Option<&String>) -> Option<Value> {
         let sport = sport_by_key(sport?).filter(|s| season::has_season(s))?;
@@ -545,7 +580,9 @@ impl WhatsOn {
         self.bring(&parts);
         missing |= self.bring(&rest);
         missing |= self.bring(&season::playoff_feeds(sport, &season::parts(sport, year, &copy), now));
-        let mut v = json!(season::season(sport, year, &copy, now));
+        let mut found = season::season(sport, year, &copy, now);
+        self.dress(&mut found.rounds);
+        let mut v = json!(found);
         v["partial"] = json!(missing);
         Some(v)
     }
@@ -658,13 +695,13 @@ fn sized(url: &str) -> String {
 }
 
 /// The first of `tries` that is there.
-fn espn_photo(tries: &[String]) -> Result<Option<String>, String> {
+fn first_there(tries: &[String]) -> Result<Option<String>, String> {
     let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(12)).user_agent("jasktv-core").build();
     for url in tries {
         match agent.head(url).call() {
             Ok(_) => return Ok(Some(url.clone())),
             Err(ureq::Error::Status(404, _)) => {}
-            Err(ureq::Error::Status(code, _)) => return Err(format!("ESPN answered {code}")),
+            Err(ureq::Error::Status(code, _)) => return Err(format!("answered {code}")),
             Err(e) => return Err(e.kind().to_string()),
         }
     }

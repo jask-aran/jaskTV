@@ -180,7 +180,7 @@ pub(super) const WEEKS: std::ops::RangeInclusive<i64> = -52..=51;
 
 /// The week before and the week after.
 fn turns(s: &State) -> El {
-    row().gap(6.0).children([("week-back", -1, &icons::CHEVRON_LEFT, "The week before"), ("week-on", 1, &icons::CHEVRON_RIGHT, "The week after")].map(|(key, by, face, name)| {
+    row().gap(6.0).children(to_today(s, 36.0)).children([("week-back", -1, &icons::CHEVRON_LEFT, "The week before"), ("week-on", 1, &icons::CHEVRON_RIGHT, "The week after")].map(|(key, by, face, name)| {
         let can = WEEKS.contains(&(s.live.week + by));
         el().key(key).size(36.0, 36.0).radius(18.0).center().fill(white(0.08)).hover_fill(white(0.16)).press_fill(white(0.24)).opacity(if can { 1.0 } else { 0.35 }).cursor(Cursor::Pointer).label(name).help(if on_tv() { "" } else { name })
             .child(icon(face, 16.0).color(Color::WHITE)).stop().on_press(move |s: &mut State, tx: &mut Tx| {
@@ -226,7 +226,7 @@ fn remote_top(s: &State, on_now: bool) {
     // As `top` has them: a stop that isn't there would hold the remote up.
     let sports = g.sports_shown().into_iter().map(|(info, _)| format!("sport-{}", info.key));
     let line = (0..3).map(|i| format!("live-tab-{i}")).chain(["sport-all".to_string()]).chain(sports).chain(["sport-choose".to_string()])
-        .chain((g.span == Span::Week).then_some(["week-back".to_string(), "week-on".to_string()]).into_iter().flatten()).chain(["Week", "Month", "Season"].map(|n| format!("sport-span-{n}"))).collect();
+        .chain((g.span == Span::Week && g.week != 0).then(|| "to-today".to_string())).chain((g.span == Span::Week).then_some(["week-back".to_string(), "week-on".to_string()]).into_iter().flatten()).chain(["Week", "Month", "Season"].map(|n| format!("sport-span-{n}"))).collect();
     remote_row(s, "live-tabs".into(), line, None, None);
     if !on_now { return; }
     let now = g.on(g.today(), g.only.as_deref()).into_iter().filter(|e| e.live).flat_map(|e| [Some(format!("now-{}", e.id)), e.best().map(|_| format!("now-play-{}", e.id))]).flatten().collect();
@@ -287,7 +287,7 @@ fn day_heads(s: &State, p: Page) -> El {
     let slim = day_w < 110.0;
     let head = row().w_full().h(DAY_HEADS - 1.0).child(el().w(lead(p))).children((first..first + 7).map(|d| {
         let on = d == today;
-        let name = if (day_w < 140.0 && (d - today).abs() > 1) || (slim && !on) { &weekday(d)[..3] } else { day_name(d, today) };
+        let name = if (day_w < 150.0 && (d - today).abs() > 1) || (slim && !on) { &weekday(d)[..3] } else { day_name(d, today) };
         let date = if slim { date_number(d).to_string() } else { date_short(d) };
         row().w(day_w).h_full().px(10.0).gap(6.0).items_center().fill(white(if on { TODAY_SHADE } else { 0.0 }))
             .child(label(name, 14.0, 700.0, c(if on { INK } else { 0xB0ACA7 }))).child(label(date, 12.0, 400.0, c(DIM)).truncate().shrink())
@@ -822,8 +822,10 @@ fn game_cell(s: &State, e: Ev, w: f32, open: bool) -> El {
     let ink = if e.live { c(RED_TEXT) } else if have || back { c(INK) } else { c(DIM) };
     let size = 26.0f32.min((w - 14.0) / 2.0);
     let mut badges = row().gap(7.0).justify_center();
-    if e.sides.len() == 2 { for (i, x) in e.sides.iter().enumerate() { badges = badges.child(crest(s, x, size, 26.0).opacity(if back && lost(e, i) { 0.4 } else { 1.0 })); } }
-    else { badges = badges.h(26.0).items_center().child(label(e.title.clone(), 12.0, 600.0, c(INK)).truncate().max_w(w - 10.0)); }
+    // A fight card's two are "TBA" until its main event is made: it goes by its own name ("UFC Fight Night: London").
+    let named = e.sides.len() != 2 || e.sides.iter().any(|x| x.short == "TBA");
+    if !named { for (i, x) in e.sides.iter().enumerate() { badges = badges.child(crest(s, x, size, 26.0).opacity(if back && lost(e, i) { 0.4 } else { 1.0 })); } }
+    else { badges = badges.h(26.0).items_center().child(label(e.title.rsplit(": ").next().unwrap_or(&e.title).to_string(), 12.0, 600.0, c(INK)).truncate().max_w(w - 10.0)); }
     if e.done && !back { badges = badges.opacity(0.45); }
     let (id, day) = (e.id.clone(), e.day());
     // "128–121" in a narrow one.
@@ -839,6 +841,11 @@ fn game_cell(s: &State, e: Ev, w: f32, open: bool) -> El {
     })
 }
 
+/// A race's place: "Thailand Grand Prix", "Grand Prix of St. Petersburg" and "NASCAR Cup Series at Miami" by theirs.
+fn place(title: &str) -> &str {
+    title.strip_suffix(" Grand Prix").or_else(|| [" at ", "Grand Prix of "].iter().find_map(|w| title.split_once(w)).map(|x| x.1)).unwrap_or(title)
+}
+
 /// A Test or a race weekend across its days.
 fn span_bar(s: &State, e: Ev, info: &SportInfo, w: f32, open: bool) -> El {
     let have = e.best().is_some();
@@ -850,13 +857,16 @@ fn span_bar(s: &State, e: Ev, info: &SportInfo, w: f32, open: bool) -> El {
     // One day's width has room for the two sides' flags alone.
     let tiny = w < 170.0 && e.sides.iter().filter(|x| x.logo.is_some()).count() == 2;
     let title = match (&e.session, info.meeting || slim) { (Some(x), false) => format!("{}, {x}", e.title), _ => e.title.clone() };
-    r = if tiny { r.help(e.title.clone()) } else { r.child(label(title, 14.0, 600.0, c(INK)).truncate().shrink()) };
-    if w < 340.0 { r = r.gap(9.0).px(12.0); }
+    // With no room for both on one line, the note goes under the name, which is the place's or the two sides'.
+    let stacked = !tiny && w < 420.0;
+    let title = if !stacked { title } else if info.meeting { place(&e.title).to_string() } else if let [a, b] = e.sides.as_slice() { format!("{} v {}", a.short, b.short) } else { title };
+    if stacked { r = r.gap(10.0).px(12.0); }
     let (note, ink) = if info.meeting { (if e.live { format!("{} now", e.session.clone().unwrap_or_default()) } else { format!("{}, {} {}", e.session.clone().unwrap_or_default(), &weekday(day_of(e.start))[..3], at_time(e)) }, if e.live { RED_TEXT } else { DIM }) }
         else if e.live { ([e.detail.clone().filter(|_| !slim).map(|d| d.split(',').next().unwrap_or("").to_string()), e.sides.iter().find(|x| x.score.is_some()).and_then(|x| Some(format!("{} {}", x.short, x.score.clone()?)))].into_iter().flatten().collect::<Vec<_>>().join(", "), RED_TEXT) }
         else { (e.detail.clone().unwrap_or_default(), DIM) };
-    let note = label(note, if w < 340.0 { 12.0 } else { 14.0 }, 600.0, c(ink));
-    r = r.children((!tiny).then(|| if info.meeting { note } else { note.truncate() })).child(el().grow(1.0));
+    r = if tiny { r.help(e.title.clone()).child(el().grow(1.0)) }
+        else if stacked { r.child(col().grow(1.0).shrink().gap(1.0).child(label(title, 13.5, 600.0, c(INK)).truncate()).children((!note.is_empty()).then(|| label(note, 11.5, 500.0, c(ink)).truncate()))) }
+        else { r.child(label(title, 14.0, 600.0, c(INK)).truncate().shrink()).child({ let note = label(note, 14.0, 600.0, c(ink)); if info.meeting { note } else { note.truncate() } }).child(el().grow(1.0)) };
     if have { r = r.child(dot(GREEN, 7.0)); }
     if !info.meeting && !e.all_day && w > 520.0 { let (a, b) = clock_parts(e.first_day.unwrap_or(e.start)); r = r.child(label(format!("{a}{b} each day"), 13.0, 400.0, c(DIM))); }
     let (id, sport) = (e.id.clone(), e.sport.clone());

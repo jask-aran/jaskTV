@@ -33,7 +33,7 @@ pub(super) fn month_page(s: &State, p: Page) -> El {
         el().key(key).size(38.0, 38.0).radius(19.0).center().fill(white(0.1)).hover_fill(white(0.18)).press_fill(white(0.26)).opacity(if can { 1.0 } else { 0.35 }).cursor(Cursor::Pointer).child(icon(face, 17.0).color(Color::WHITE))
             .stop().on_press(move |s: &mut State, tx: &mut Tx| if can { s.live.month += by; s.live.month_day = None; tx.instant(); })
     };
-    let head = row().w(p.width).gap(8.0).items_center().child(label(name, if p.phone() { 20.0 } else { 24.0 }, 700.0, c(INK))).child(el().grow(1.0))
+    let head = row().w(p.width).gap(8.0).items_center().child(label(name, if p.phone() { 20.0 } else { 24.0 }, 700.0, c(INK))).child(el().grow(1.0)).children(to_today(s, 38.0))
         .child(turn("month-back", -1, &icons::CHEVRON_LEFT)).child(turn("month-on", 1, &icons::CHEVRON_RIGHT));
     let note = load_note(g.months.get(&first));
     let mut page = col().key(format!("month-page-{first}")).w(p.width).gap(12.0).children(p.phone().then(|| super::sport::phone_spans(s, p))).child(head);
@@ -44,7 +44,7 @@ pub(super) fn month_page(s: &State, p: Page) -> El {
     let open = g.month_day.filter(|d| (first..next).contains(d));
     // A TV shows two weeks at a time: this month starts there at this week.
     let mut week = if p.tv() && first <= today && today < next { today - (today + 3).rem_euclid(7) } else { start };
-    remote_row(s, "month-turn".into(), vec!["month-back".into(), "month-on".into()], Some("month-on".into()), None);
+    remote_row(s, "month-turn".into(), (g.month != 0).then(|| "to-today".into()).into_iter().chain(["month-back".into(), "month-on".into()]).collect(), Some("month-on".into()), None);
     while week < next {
         let days = (week..week + 7).enumerate().filter(|(_, d)| (first..next).contains(d)).map(|(n, d)| (format!("month-{d}"), (n as f32 + 0.5) * day_w)).collect();
         remote_line(s, format!("month-week-{week}"), days, (week..week + 7).contains(&today).then(|| format!("month-{today}")));

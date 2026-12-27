@@ -332,7 +332,28 @@ struct SeriesFeed { round: String, sides: Vec<Team>, won: Option<usize>, end: i6
 
 #[derive(Clone, Default, Deserialize)]
 #[serde(default)]
-pub(crate) struct Round { pub title: String, pub note: Option<String>, pub start: i64, pub end: i64, pub over: bool, pub winner: Option<String> }
+pub(crate) struct Round {
+    pub title: String, pub note: Option<String>, pub start: i64, pub end: i64, pub over: bool, pub winner: Option<String>, pub venue: Option<String>, pub photo: Option<String>, pub faces: Vec<String>,
+    /// Its circuit, as a path to draw or a picture of it.
+    pub outline: Option<String>, pub map: Option<String>,
+    /// The outline ready to draw, large and, with a thicker line, small.
+    #[serde(skip)]
+    pub shape: Option<[rune::OwnedIcon; 2]>,
+}
+
+impl Round {
+    fn drawn(mut self) -> Round {
+        let icon = |line: f32| {
+            let d = self.outline.as_ref()?;
+            let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 200"><path d="{d}" stroke="currentColor" stroke-width="{line}" fill="none" stroke-linejoin="round" stroke-linecap="round"/></svg>"#);
+            rune::OwnedIcon::from_restricted_svg(format!("circuit-{line}-{}", self.title), &svg).ok()
+        };
+        self.shape = icon(7.0).zip(icon(13.0)).map(|(a, b)| [a, b]);
+        self
+    }
+    /// Whether there's anything to show of it but words.
+    pub fn pictured(&self) -> bool { self.photo.is_some() || self.shape.is_some() || self.map.is_some() || !self.faces.is_empty() }
+}
 
 #[derive(Clone, Default, Deserialize)]
 #[serde(default)]
@@ -352,7 +373,7 @@ impl SeasonFeed {
     pub(crate) fn read(self) -> Season {
         let series = |x: SeriesFeed| Series { round: x.round, sides: x.sides.into_iter().map(Team::club).collect(), won: x.won, end: x.end };
         let champions = self.champions.into_iter().map(|x| Champion { logo: logo_path(x.logo), ..x }).collect();
-        Season { label: self.label, rounds: self.rounds, parts: self.parts, tables: self.tables.into_iter().map(Table::read).collect(), bracket: self.bracket.into_iter().map(|r| r.into_iter().map(|x| x.map(series)).collect()).collect(), series: self.series.into_iter().map(series).collect(), champions }
+        Season { label: self.label, rounds: self.rounds.into_iter().map(Round::drawn).collect(), parts: self.parts, tables: self.tables.into_iter().map(Table::read).collect(), bracket: self.bracket.into_iter().map(|r| r.into_iter().map(|x| x.map(series)).collect()).collect(), series: self.series.into_iter().map(series).collect(), champions }
     }
 }
 

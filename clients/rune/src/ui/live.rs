@@ -163,6 +163,8 @@ pub(crate) struct Guide {
     /// its sport and how far back it is.
     season_back: i64,
     season_table: usize,
+    /// The round the pointer is over on the year's lines: its sport, how many seasons back, and which.
+    over: Option<(String, i64, usize)>,
     seasons: HashMap<(String, i64), (f64, Option<Season>)>,
     /// When a phone's day strip was last pressed: the page then moves by itself, and which day it passes isn't news.
     day_pressed: f64,
@@ -1795,6 +1797,15 @@ mod tests {
 
     /// A season of races has every round and its winner, and a league's its playoffs; a round goes to its week. Winners wait
     /// to be asked for while scores are hidden.
+    /// A circuit comes as a path: the drawing library takes it, and refuses one with anything else in it.
+    #[test]
+    fn a_circuit_sent_as_a_path_can_be_drawn() {
+        let read = |d: &str| serde_json::from_value::<SeasonFeed>(serde_json::json!({"label": "2027", "rounds": [{"title": "Bahrain", "outline": d}]})).unwrap().read().rounds.remove(0);
+        let good = read("M10.0 20.5L190.0 30.0L100.0 180.0Z");
+        assert!(good.pictured() && good.shape.is_some());
+        assert!(read(r#"M0 0"/><script>x</script><path d=""#).shape.is_none());
+    }
+
     #[test]
     fn a_season_has_its_rounds_and_playoffs() {
         for size in [(1440.0, 1000.0), (412.0, 892.0)] {

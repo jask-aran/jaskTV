@@ -13,7 +13,7 @@ const GOLD: u32 = 0xF0B429;
 const WIDEST: f32 = 1560.0;
 
 /// Something to do with one sport's calendar.
-struct Entry<'a> { sport: &'a str, title: String, from: i64, to: i64, over: bool }
+struct Entry<'a> { sport: &'a str, title: String, from: i64, to: i64, over: bool, round: Option<&'a Round> }
 
 impl Guide {
     fn season(&self, sport: &str, back: i64) -> Option<&Season> { self.seasons.get(&(sport.to_string(), back))?.1.as_ref() }
@@ -32,9 +32,9 @@ impl Guide {
         for info in self.season_sports() {
             for back in [self.season_back, self.season_back - 1] {
                 let Some(x) = self.season(&info.key, back) else { continue };
-                out.extend(x.rounds.iter().map(|r| Entry { sport: &info.key, title: r.title.clone(), from: day_of(r.start), to: day_of(r.end), over: r.over }));
+                out.extend(x.rounds.iter().map(|r| Entry { sport: &info.key, title: r.title.clone(), from: day_of(r.start), to: day_of(r.end), over: r.over, round: Some(r) }));
                 // A league's first games are its season's start; the rest of its parts go by their names.
-                out.extend(x.parts.iter().map(|p| Entry { sport: &info.key, title: format!("{} {}", info.label, if p.name == "Playoffs" { "playoffs start" } else if p.name == "Play-In" { "Play-In starts" } else { "season starts" }), from: day_of(p.start), to: day_of(p.start), over: p.start < self.now }));
+                out.extend(x.parts.iter().map(|p| Entry { sport: &info.key, title: format!("{} {}", info.label, if p.name == "Playoffs" { "playoffs start" } else if p.name == "Play-In" { "Play-In starts" } else { "season starts" }), from: day_of(p.start), to: day_of(p.start), over: p.start < self.now, round: None }));
             }
         }
         out.retain(|e| e.to >= from && e.from < to);
@@ -47,7 +47,7 @@ impl Guide {
 fn go_to(s: &mut State, sport: &str, day: i64, tx: &mut Tx) {
     let (today, p) = (s.live.today(), s.live_width());
     s.live.only = Some(sport.to_string());
-    s.live.chosen = None;
+    (s.live.chosen, s.live.over) = (None, None);
     if p.phone() && !s.live.is_meeting(sport) {
         let mut ahead = 0;
         while month_first(today, ahead) > day { ahead -= 1; }
@@ -121,11 +121,11 @@ fn head(s: &State, p: Page, title: &str, sub: Option<String>) -> El {
         el().key(key).size(size, size).radius(size / 2.0).center().fill(white(0.1)).hover_fill(white(0.18)).press_fill(white(0.26)).opacity(if can { 1.0 } else { 0.35 }).cursor(Cursor::Pointer).label(name).child(icon(face, 17.0).color(Color::WHITE))
             .stop().on_press(move |s: &mut State, tx: &mut Tx| if can { s.live.season_back += by; tx.instant(); })
     };
-    remote_row(s, "season-turn".into(), vec!["season-back".into(), "season-on".into()], Some("season-back".into()), None);
+    remote_row(s, "season-turn".into(), (s.live.season_back != 0).then(|| "to-today".into()).into_iter().chain(["season-back".into(), "season-on".into()]).collect(), Some("season-back".into()), None);
     let words = label(title, if p.phone() { 20.0 } else { 24.0 }, 700.0, c(INK)).truncate();
     let sub = sub.map(|t| label(t, 13.5, 400.0, c(DIM)).truncate());
     let words = if p.phone() { col().grow(1.0).shrink().gap(3.0).child(words).children(sub) } else { row().grow(1.0).shrink().gap(12.0).items_end().child(words.shrink()).children(sub.map(|t| t.pb(3.0).shrink())) };
-    row().w(p.width).gap(8.0).items_center().child(words).child(turn("season-back", 1, &icons::CHEVRON_LEFT, "The season before")).child(turn("season-on", -1, &icons::CHEVRON_RIGHT, "The season after"))
+    row().w(p.width).gap(8.0).items_center().child(words).children(to_today(s, size)).child(turn("season-back", 1, &icons::CHEVRON_LEFT, "The season before")).child(turn("season-on", -1, &icons::CHEVRON_RIGHT, "The season after"))
 }
 
 // ---- races and cards -----------------------------------------------------------------------------------------------------
@@ -142,6 +142,7 @@ fn rounds_view(s: &State, p: Page, info: &SportInfo, x: &Season) -> El {
     let across = ((w + 8.0) / 190.0).floor().clamp(2.0, 6.0) as usize;
     let each = ((w - 8.0 * (across - 1) as f32) / across as f32).floor();
     let next = x.rounds.iter().position(|r| !r.over);
+    let pictured = !p.phone() && x.rounds.iter().any(|r| r.pictured());
     let mut grid = col().w(w).gap(8.0);
     for (l, line) in x.rounds.chunks(across).enumerate() {
         let key = |n: usize| format!("round-{}", l * across + n);
@@ -151,7 +152,16 @@ fn rounds_view(s: &State, p: Page, info: &SportInfo, x: &Season) -> El {
             let (first, last) = (day_of(r.start), day_of(r.end));
             let is_next = next == Some(at);
             let on = is_next && first <= g.today();
-            let sub = r.winner.clone().filter(|_| !hidden(s)).or_else(|| r.note.clone()).or_else(|| is_next.then(|| if on { "On now".into() } else { "Next".into() }));
+            let won = r.winner.clone().filter(|_| !hidden(s));
+            let soon = is_next.then_some(if on { "On now" } else { "Next" });
+            if pictured {
+                let mut b = photo_card(s, r, col().key(key(n)).w(each).h(140.0).px(13.0).py(11.0).radius(12.0))
+                    .child(row().w_full().gap(8.0).child(label(range(first, last), 12.0, 500.0, white(0.8))).children(soon.map(|t| label(t, 12.0, 700.0, Color::WHITE))).child(el().grow(1.0)).children(info.meeting.then(|| label((at + 1).to_string(), 12.0, 500.0, white(0.8)))))
+                    .child(card_foot(s, r, 15.0, 54.0, won));
+                b = if is_next { b.border(1.5, c(PAPER)) } else if can_go(s, first) { b.border(1.5, white(0.0)).hover_border(white(0.45)) } else { b };
+                return goes(s, b, &info.key, last);
+            }
+            let sub = won.or_else(|| r.note.clone()).or_else(|| soon.map(str::to_string));
             let mut b = col().key(key(n)).w(each).min_h(58.0).px(13.0).py(11.0).gap(4.0).radius(12.0).fill(c(if r.over { 0x141414 } else { 0x1C1C1C }))
                 .child(row().w_full().child(label(range(first, last), 12.0, 400.0, c(DIM)).grow(1.0)).children(info.meeting.then(|| label((at + 1).to_string(), 12.0, 400.0, c(DIM)))))
                 .child(label(r.title.clone(), 14.5, 650.0, c(INK)).truncate()).children(sub.map(|t| label(t, 12.5, 500.0, c(if r.over { 0xD9D5D0 } else { INK })).truncate()));
@@ -167,6 +177,40 @@ fn rounds_view(s: &State, p: Page, info: &SportInfo, x: &Season) -> El {
     if beside { row().w(p.width).gap(28.0).items_start().child(grid).child(side) }
     // Under one another, last season's champions come before this one's races, and a table after them.
     else if table { col().gap(20.0).child(grid).child(side) } else { col().gap(20.0).child(side).child(grid) }
+}
+
+/// A round's card: its photograph across it, where there is one.
+fn photo_card(s: &State, r: &Round, b: El) -> El {
+    let b = b.clip_rounded(12.0);
+    if r.photo.is_some() { photo_behind(s, b, r.photo.as_deref()) } else { b.fill(c(if r.over { 0x141414 } else { 0x1C1C1C })) }
+}
+
+/// The rest of a card, at its foot: who fights or the circuit's shape, its name, and who won or where it is.
+fn card_foot(s: &State, r: &Round, size: f32, art_h: f32, won: Option<String>) -> El {
+    let sub = match won {
+        Some(t) => Some(row().gap(5.0).items_center().child(icon(&icons::CUP, 13.0).color(c(GOLD))).child(label(t, 12.5, 600.0, c(INK)).truncate().shrink())),
+        None => r.note.clone().or_else(|| r.venue.clone()).map(|t| row().child(label(t, 12.0, 400.0, white(0.72)).truncate().shrink())),
+    };
+    let words = col().grow(1.0).shrink().gap(3.0).child(label(r.title.clone(), size, 700.0, c(INK)).truncate()).children(sub);
+    if r.faces.is_empty() { return row().w_full().grow(1.0).gap(10.0).items_end().child(words).children(circuit(s, r, art_h)); }
+    // Two fighters over their names, which need the width.
+    col().w_full().grow(1.0).child(el().grow(1.0)).child(row().w_full().justify_end().children(r.faces.iter().map(|f| face(s, f, art_h)))).child(words)
+}
+
+/// A circuit's shape in white, drawn or as its series' own picture.
+fn circuit(s: &State, r: &Round, size: f32) -> Option<El> {
+    if let Some([large, small]) = &r.shape { return Some(icon(if size < 36.0 { small } else { large }, size).color(Color::WHITE)); }
+    // The picture has a wide margin round the shape.
+    let whole = (size * 1.5).round();
+    let url = fitted(net::image(r.map.as_deref()?, "w300"), whole);
+    let out = (whole - size) / 2.0;
+    let b = el().size(size, size).clip_rounded(0.0);
+    Some(match s.images.get(&s.handle, &url) { Some(img) => b.child(el().absolute(-out, -out).size(whole, whole).pixels_fit(img.pixels(), SurfaceFit::Fit)), None => b })
+}
+
+fn face(s: &State, src: &str, h: f32) -> El {
+    let b = el().size((h * 1.36).round(), h);
+    match s.images.get(&s.handle, &net::image(src, "w300")) { Some(img) => b.pixels_fit(img.pixels(), SurfaceFit::Fit), None => b }
 }
 
 /// The drivers' table or the teams', the first ten.
@@ -310,9 +354,15 @@ fn year_page(s: &State, p: Page, page: El) -> El {
         let each = ((p.width - 10.0 * 4.0) / 5.0).floor();
         let mut soon = soon;
         soon.sort_by_key(|e| e.from);
+        let some_pictured = soon.iter().any(|e| e.round.is_some_and(|r| r.pictured()));
         remote_line(s, "season-soon".into(), soon.iter().enumerate().map(|(n, e)| (format!("soon-{}", e.sport), (n as f32 + 0.5) * (each + 10.0))).collect(), None);
         row().gap(10.0).children(soon.into_iter().map(|e| {
-            let b = col().key(format!("soon-{}", e.sport)).w(each).px(14.0).py(12.0).gap(5.0).radius(12.0).fill(c(0x1C1C1C)).hover_fill(c(0x282828)).press_fill(c(0x303030))
+            if let Some(r) = e.round.filter(|r| r.pictured()) {
+                let b = photo_card(s, r, col().key(format!("soon-{}", e.sport)).w(each).h(124.0).px(14.0).py(12.0).radius(12.0)).border(1.5, white(0.0)).hover_border(white(0.45))
+                    .child(row().gap(8.0).items_center().child(image(s, g.sport_info(e.sport).and_then(|i| i.logo.as_deref()), 26.0, 16.0)).child(label(range(e.from, e.to), 12.5, 500.0, white(0.8)).truncate())).child(card_foot(s, r, 15.0, 46.0, None));
+                return goes(s, b, e.sport, e.to);
+            }
+            let b = col().key(format!("soon-{}", e.sport)).w(each).min_h(if some_pictured { 124.0 } else { 0.0 }).px(14.0).py(12.0).gap(5.0).radius(12.0).fill(c(0x1C1C1C)).hover_fill(c(0x282828)).press_fill(c(0x303030))
                 .child(row().gap(8.0).items_center().child(image(s, g.sport_info(e.sport).and_then(|i| i.logo.as_deref()), 26.0, 16.0)).child(label(range(e.from, e.to), 12.5, 400.0, c(DIM)).truncate())).child(label(e.title.clone(), 14.5, 650.0, c(INK)).truncate());
             goes(s, b, e.sport, e.to)
         }))
@@ -324,10 +374,14 @@ fn year_page(s: &State, p: Page, page: El) -> El {
     let months = (0..12).map(|n| month_first(first, n)).map(|m| el().absolute(lead + x_of(m), 7.0).child(label(&month_name(m).0[..3], 13.0, 600.0, c(if m == month_first(g.today(), 0) { INK } else { DIM }))));
     let mut lanes = col().w(p.width).child(el().w(p.width).h(31.0).children(months)).child(rule());
     let mut high = 32.0;
+    let mut over = None;
     for info in g.season_sports() {
         let key = info.key.clone();
         remote_row(s, format!("lane-{key}"), vec![format!("lane-{key}")], None, None);
-        let mut lane = el().w(w).h(56.0);
+        // A season of rounds that's over has its champion on a line of its own, under them.
+        let crowned = !hidden(s) && [g.season_back, g.season_back - 1].iter().any(|b| g.season(&key, *b).is_some_and(|x| !x.rounds.is_empty() && !x.champions.is_empty() && x.rounds.iter().any(|r| (first..last).contains(&day_of(r.end)))));
+        let lane_h = if crowned { 78.0 } else { 58.0 };
+        let mut lane = el().w(w).h(lane_h);
         for back in [g.season_back, g.season_back - 1] {
             let Some(x) = g.season(&info.key, back) else { continue };
             for a in x.parts.iter().filter(|a| day_of(a.end) > first && day_of(a.start) < last) {
@@ -336,28 +390,59 @@ fn year_page(s: &State, p: Page, page: El) -> El {
                 let (fill, ink) = if over { (white(0.09), c(DIM)) } else if big { (c(PAPER), Color::BLACK) } else { (white(0.2), c(INK)) };
                 lane = lane.child(row().absolute(from, 17.0).w((to - from - 2.0).max(3.0)).h(22.0).px(if to - from > 60.0 { 8.0 } else { 0.0 }).radius(6.0).clip_rounded(6.0).items_center().fill(fill).children((to - from > 60.0).then(|| label(a.name.clone(), 11.5, 600.0, ink).truncate())));
             }
-            let here = || x.rounds.iter().filter(move |r| day_of(r.end) >= first && day_of(r.end) < last);
-            for r in here() { lane = lane.child(el().absolute((x_of(day_of(r.end)) - 4.0).max(0.0), 17.0).size(8.0, 8.0).radius(4.0).fill(if r.over { white(0.3) } else { c(INK) })); }
-            // Under the dots: who won, or when it starts.
+            let here: Vec<(usize, &Round, f32)> = x.rounds.iter().enumerate().filter(|(_, r)| (first..last).contains(&day_of(r.end))).map(|(n, r)| (n, r, x_of(day_of(r.end)))).collect();
+            for (i, (n, r, at)) in here.iter().enumerate() {
+                let near = [i.checked_sub(1), Some(i + 1)].into_iter().flatten().filter_map(|j| here.get(j)).map(|o| (o.2 - at).abs()).fold(f32::MAX, f32::min);
+                let me = (key.clone(), back, *n);
+                if g.over.as_ref() == Some(&me) { over = Some((*r, info, lead + at, high, lane_h)); }
+                lane = lane.child(marker(s, &key, r, me, near, x.rounds[..*n].iter().all(|r| r.over)).absolute(at - 15.0, 5.0));
+            }
+            // Under the rounds, or beside the playoffs: who won.
             let won = x.champions.first().filter(|_| !hidden(s)).map(|w| w.name.clone());
-            let at = if x.rounds.is_empty() { x.parts.last().filter(|a| won.is_some() && (first..=last).contains(&day_of(a.end))).map(|a| (x_of(day_of(a.end)) + 8.0, 20.0)) } else { here().find(|r| x.champions.is_empty() == !r.over).map(|r| (x_of(day_of(r.start)), 32.0)) };
-            let words = won.clone().or_else(|| here().find(|r| !r.over).map(|r| format!("From {}, {}", date_short(day_of(r.start)), r.title)));
-            if let (Some((x, y)), Some(t)) = (at, words) {
+            let at = if x.rounds.is_empty() { x.parts.last().filter(|a| won.is_some() && (first..=last).contains(&day_of(a.end))).map(|a| (x_of(day_of(a.end)) + 8.0, 20.0)) } else { here.first().map(|r| (r.2 - 4.0, 54.0)) };
+            if let (Some((x, y)), Some(t)) = (at, won) {
                 // The far end's words would run off it.
-                lane = lane.child(row().absolute(x.min(w - 160.0), y).gap(5.0).items_center().children(won.is_some().then(|| icon(&icons::CUP, 14.0).color(c(GOLD)))).child(label(t, 12.0, 600.0, c(0xD9D5D0))));
+                lane = lane.child(row().absolute(x.min(w - 160.0), y).gap(5.0).items_center().child(icon(&icons::CUP, 14.0).color(c(GOLD))).child(label(t, 12.0, 600.0, c(0xD9D5D0))));
             }
         }
         let b = row().key(format!("lane-{key}")).w(p.width).items_center().radius(8.0).cursor(Cursor::Pointer).hover_fill(white(0.05)).press_fill(white(0.1)).label(format!("{}, its season", info.label))
-            .child(el().w(lead).h(56.0).center().child(if info.logo.is_some() { image(s, info.logo.as_deref(), 40.0, 30.0) } else { label(info.label.clone(), 12.5, 600.0, c(INK)).truncate() })).child(lane);
+            .child(el().w(lead).h(58.0).center().child(if info.logo.is_some() { image(s, info.logo.as_deref(), 40.0, 30.0) } else { label(info.label.clone(), 12.5, 600.0, c(INK)).truncate() })).child(lane);
         let b = if on_tv() { b.focus_ring(2.0, 0.0, Color::WHITE) } else { b };
         lanes = lanes.child(b.stop().on_press(move |s: &mut State, tx: &mut Tx| { s.live.only = Some(key.clone()); land(tx, "season-back".into()); tx.scroll_to_y("page", 0.0); tx.instant(); })).child(rule());
-        high += 57.0;
+        high += lane_h + 1.0;
     }
     if g.season_back == 0 {
         let x = lead + x_of(g.today());
         lanes = lanes.child(el().absolute(x, 32.0).size(1.5, high - 32.0).fill(c(0xD0393F)).inert()).child(row().h(30.0).items_center().pl((x - 26.0).max(0.0)).child(el().h(22.0).px(9.0).radius(11.0).center().fill(c(0xD0393F)).child(label("Today", 11.5, 700.0, Color::WHITE))));
     }
-    page.child(lanes)
+    page.child(lanes.children(over.map(|(r, info, x, y, h)| peek(s, r, info, p.width, x, y, h))))
+}
+
+/// A round on its sport's line: its circuit or its card's number, or a dot where it has neither or no room, over its day.
+fn marker(s: &State, sport: &str, r: &Round, me: (String, i64, usize), near: f32, next: bool) -> El {
+    let number = r.title.rsplit(' ').next().filter(|n| r.pictured() && n.len() > 1 && n.chars().all(|c| c.is_ascii_digit()));
+    let next = next && !r.over;
+    let face = if near < 24.0 { None } else if let Some(n) = number { Some(label(n.to_string(), 12.5, 700.0, c(INK))) } else { circuit(s, r, 24.0) };
+    let face = el().size(24.0, 26.0).center().child(face.unwrap_or_else(|| dot(INK, 8.0))).opacity(if r.over { 0.5 } else { 1.0 });
+    let day = (near >= 17.0).then(|| label(date_number(day_of(r.end)).to_string(), 11.0, if next { 700.0 } else { 500.0 }, c(if next { INK } else { DIM })));
+    let mut b = col().key(format!("round-at-{}-{}-{}", me.0, me.1, me.2)).w(30.0).h(48.0).pt(3.0).gap(2.0).items_center().radius(8.0).child(face).children(day);
+    if on_tv() { return b; }
+    b = b.hover_fill(white(0.14)).press_fill(white(0.22)).on_hover_change(move |s: &mut State, on: bool, _: &mut Tx| {
+        // The next one's "on" may come before this one's "off".
+        if on { s.live.over = Some(me.clone()); } else if s.live.over.as_ref() == Some(&me) { s.live.over = None; }
+    });
+    goes(s, b, sport, day_of(r.end))
+}
+
+/// What a round is, by its place on the line while the pointer is over it.
+fn peek(s: &State, r: &Round, info: &SportInfo, width: f32, x: f32, y: f32, lane_h: f32) -> El {
+    const W: f32 = 270.0;
+    let h = if r.pictured() { 168.0 } else { 84.0 };
+    // Over its line, or under one with no room above it.
+    let top = if y > h + 4.0 { y - h - 4.0 } else { y + lane_h + 4.0 };
+    let won = r.winner.clone().filter(|_| !hidden(s));
+    photo_card(s, r, col().absolute((x - W / 2.0).clamp(0.0, (width - W).max(0.0)), top).w(W).h(h).px(14.0).py(12.0).radius(12.0)).border(1.0, white(0.22)).inert()
+        .child(row().gap(8.0).items_center().child(image(s, info.logo.as_deref(), 26.0, 16.0)).child(label(range(day_of(r.start), day_of(r.end)), 12.5, 500.0, white(0.85)))).child(card_foot(s, r, 17.0, 72.0, won))
 }
 
 /// The year as a phone has it: what's on, by month. A year gone by is read from its end.
