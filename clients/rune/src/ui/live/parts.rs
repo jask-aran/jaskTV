@@ -138,7 +138,7 @@ pub(super) fn quiet_pick(key: String, on: bool, h: f32, px: f32, inside: Vec<El>
 
 /// A sport by its mark, and its name when `named`. One with nothing on this week is dim.
 pub(super) fn pick_sport(s: &State, info: &SportInfo, on: bool, named: bool, busy: bool, h: f32, mark: f32) -> El {
-    let picture = info.logo.is_some().then(|| el().h(mark + 4.0).px(3.0).radius(7.0).center().child(image(s, info.logo.as_deref(), mark * 1.25, mark)).opacity(if busy || on { 1.0 } else { 0.6 }));
+    let picture = info.logo.is_some().then(|| el().h(mark + 4.0).px(3.0).radius(7.0).center().child(image(s, info.logo.as_deref(), mark * 1.25, mark)).opacity(if busy || on { 1.0 } else { 0.85 }));
     // A sport without a mark is its name.
     let named = named || picture.is_none();
     let words = named.then(|| lit_ink(label(info.label.clone(), 14.0, 600.0, c(if busy || on { INK } else { DIM }))));
