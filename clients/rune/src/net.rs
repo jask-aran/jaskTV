@@ -1017,12 +1017,12 @@ pub fn get<T: DeserializeOwned + Send + 'static>(handle: &AppHandle<State>, path
             .and_then(|mut r| r.body_mut().with_config().limit(64 << 20).read_to_vec().map_err(|e| e.to_string()));
         if let Ok(bytes) = &body { crate::startup::mark("app.core.ready"); note_api_response(bytes.len()); }
         let result = body.and_then(|b| serde_json::from_slice::<T>(&b).map_err(|e| e.to_string()));
-        handle.update(move |s, tx| apply(s, result, tx));
+        handle.update(move |s, tx| { s.enter(); apply(s, result, tx) });
     }));
     #[cfg(target_arch = "wasm32")]
     wasm_bindgen_futures::spawn_local(async move {
         let result = web::fetch_bytes(&target, None).await.and_then(|b| { note_api_response(b.len()); serde_json::from_slice::<T>(&b).map_err(|e| e.to_string()) });
-        handle.update(move |s, tx| apply(s, result, tx));
+        handle.update(move |s, tx| { s.enter(); apply(s, result, tx) });
     });
 }
 
@@ -1074,12 +1074,12 @@ pub fn post_then(handle: &AppHandle<State>, path: &str, body: String,
             .and_then(|mut r| r.body_mut().read_to_vec().map_err(|e| e.to_string()));
         if let Ok(bytes) = &body { note_api_response(bytes.len()); }
         let result = body.and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string()));
-        handle.update(move |s, tx| apply(s, result, tx));
+        handle.update(move |s, tx| { s.enter(); apply(s, result, tx) });
     }));
     #[cfg(target_arch = "wasm32")]
     wasm_bindgen_futures::spawn_local(async move {
         let result = web::fetch_bytes(&target, Some(body)).await.and_then(|b| { note_api_response(b.len()); serde_json::from_slice(&b).map_err(|e| e.to_string()) });
-        handle.update(move |s, tx| apply(s, result, tx));
+        handle.update(move |s, tx| { s.enter(); apply(s, result, tx) });
     });
 }
 
@@ -1101,7 +1101,7 @@ pub fn bytes(handle: &AppHandle<State>, target: String, apply: impl FnOnce(&mut 
         let handle = handle.clone();
         wasm_bindgen_futures::spawn_local(async move {
             let bytes = web::fetch_bytes(&target, None).await.ok();
-            handle.update(move |s, _| apply(s, bytes));
+            handle.update(move |s, _| { s.enter(); apply(s, bytes) });
         });
     }
 }
@@ -1119,7 +1119,7 @@ pub fn mapped<T: Send + 'static>(handle: &AppHandle<State>, target: String,
             let bytes = pool::agent().get(&target).call().ok()
                 .and_then(|mut r| r.body_mut().with_config().limit(16 << 20).read_to_vec().ok());
             let out = f(bytes);
-            handle.update(move |s, _| apply(s, out));
+            handle.update(move |s, _| { s.enter(); apply(s, out) });
         }));
     }
     #[cfg(target_arch = "wasm32")]
@@ -1128,7 +1128,7 @@ pub fn mapped<T: Send + 'static>(handle: &AppHandle<State>, target: String,
         wasm_bindgen_futures::spawn_local(async move {
             let bytes = web::fetch_bytes(&target, None).await.ok();
             let out = f(bytes);
-            handle.update(move |s, _| apply(s, out));
+            handle.update(move |s, _| { s.enter(); apply(s, out) });
         });
     }
 }
@@ -1193,7 +1193,7 @@ pub fn image_bytes(handle: &AppHandle<State>, target: String, _ahead: bool, appl
     let handle = handle.clone();
     wasm_bindgen_futures::spawn_local(async move {
         let bytes = web::fetch_bytes(&target, None).await.ok().filter(|b| plausible_image(b));
-        handle.update(move |s, _| apply(s, bytes));
+        handle.update(move |s, _| { s.enter(); apply(s, bytes) });
     });
     true
 }
@@ -1219,7 +1219,7 @@ pub fn image_prepared(handle: &AppHandle<State>, target: String, priority: Image
             let prepared = web::fetch_bytes(&target, None).await.ok().filter(|b| plausible_image(b))
                 .map(|b| PreparedImage { key: image_key(&b), bytes: std::sync::Arc::from(b), edge });
             if let Some(p) = &prepared { note_image_loaded(p.bytes.len()); }
-            handle.update(move |s, _| apply(s, prepared));
+            handle.update(move |s, _| { s.enter(); apply(s, prepared) });
         });
         true
     }

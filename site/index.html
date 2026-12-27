@@ -1,35 +1,55 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-scenes>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>jaskTV: your films, shows and live TV in one app</title>
-<meta name="description" content="One app for your films, shows and live TV, on your phone, TV and computer. Try it here.">
+<title>jaskTV, the one personal media app to rule them all</title>
+<meta name="description" content="One app for your films, shows and live TV, on your computer, TV and phone.">
 <meta name="theme-color" content="#c9d3d9">
 <link rel="icon" href="/site/icon.png">
 <link rel="preload" href="/site/fonts/archivo.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="/site/style.css">
 </head>
 <body>
-<main class="tour">
-  <!-- Someone showing you round, beside the app itself. script.js runs both. -->
-  <section class="guide">
-    <header><a class="mark" href="/">jaskTV</a><a href="/panel/">Log in</a></header>
-    <h1>Your films, shows and live TV, in one app.</h1>
-    <ol id="steps">
-      <li data-n="1"><button data-step="browse">Browse</button><p>Everything you have, in one library. Press Sintel.</p></li>
-      <li data-n="2"><button data-step="choose">Choose</button><p>Press Watch now for the best copy. Sources has the rest.</p></li>
-      <li data-n="3"><button data-step="watch">Watch</button><p>Stop whenever you like. It keeps your place.</p></li>
-      <li data-n="4"><button data-step="live">Live TV</button><p>What’s on now, and the channels showing it.</p></li>
-      <li data-n="5"><button data-step="anywhere">Anywhere</button><p>Carry on from the same minute on any screen.</p></li>
-      <li data-n="6"><button data-step="connect">Make it yours</button><p>Add a playlist, Stremio add-ons or your Jellyfin server.</p></li>
-    </ol>
-    <div class="ways"><button class="button" id="next">Next</button><a class="button" id="signup" href="/join">Sign up</a></div>
+<!-- Every screen here is a canvas the app itself draws, not a picture of it. script.js opens them and plays them.
+     data-w: how wide the device is, in the app's own points. data-part: one piece of the app by itself. -->
+<main>
+  <section class="hero" data-play="hero">
+    <div class="words">
+      <header><a class="mark" href="/">jaskTV</a><a href="/panel/">Log in</a></header>
+      <h1>jaskTV, the one personal media app to rule them all</h1>
+      <p id="doing">On your computer, TV and phone.</p>
+      <div class="ways"><a class="button" href="/join">Sign up</a><a class="button quiet" href="#try">Try it here</a></div>
+      <button class="pause" id="pause">Pause</button>
+    </div>
+    <div class="screen desktop"><canvas id="hero-desktop" data-layout="desktop" data-w="1240"></canvas></div>
+    <div class="screen tv"><canvas id="hero-tv" data-layout="tv" data-w="960"></canvas></div>
+    <div class="screen phone"><canvas id="hero-phone" data-layout="phone" data-w="412"></canvas></div>
   </section>
-  <section class="stage" aria-label="The app, running here">
-    <div class="app" data-app="desktop"></div>
-    <div class="app" data-app="tv"></div>
-    <div class="app" data-app="phone"></div>
+
+  <section class="light" data-play="sources">
+    <div class="words"><h2>Every copy, best first.</h2><p>Your playlists, Stremio add-ons and Jellyfin server, side by side. Watch now takes the best one, or pick your own.</p></div>
+    <div class="screen piece"><canvas id="sources" data-layout="desktop" data-part="sources" data-w="860"></canvas></div>
+  </section>
+
+  <section class="light turned" data-play="sport">
+    <div class="words"><h2>What’s on, and where.</h2><p>Follow your teams, and see the channels showing each game.</p></div>
+    <div class="screen tv"><canvas id="sport" data-layout="tv" data-w="960"></canvas></div>
+  </section>
+
+  <section class="light" data-play="watching">
+    <div class="words"><h2>Carry on from the same minute.</h2><p>Stop on the TV and pick it up on your phone.</p></div>
+    <div class="screen piece"><canvas id="watching" data-layout="desktop" data-part="watching" data-w="620"></canvas></div>
+  </section>
+
+  <section class="light turned" data-play="guide">
+    <div class="words"><h2>A guide to your channels.</h2><p>What’s on now, and what’s next.</p></div>
+    <div class="screen desktop"><canvas id="guide" data-layout="desktop" data-w="1240"></canvas></div>
+  </section>
+
+  <section class="try" id="try">
+    <h2>Now you.</h2>
+    <div class="screen desktop" id="yours"><canvas id="app" data-layout="desktop" data-w="1240" data-live></canvas><button class="button" id="open">Try the app</button></div>
   </section>
 </main>
 
@@ -41,6 +61,8 @@
 </section>
 
 <footer>Not affiliated with Jellyfin or Stremio. Uses the TMDB API but is not endorsed or certified by TMDB. Sintel and the other open films © Blender Foundation, CC BY. Teams and channels here are made up. <a href="https://github.com/jask-aran/jaskTV">Source code</a></footer>
+<script src="/site/demo/titles.js" defer></script>
+<script src="/site/demo/data.js" defer></script>
 <script type="module" src="/site/script.js"></script>
 </body>
 </html>

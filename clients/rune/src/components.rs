@@ -377,25 +377,40 @@ struct CarouselState {
     strip_w: Cell<f32>,
 }
 
-thread_local! {
-    static CAROUSEL: CarouselState = CarouselState {
-        at: RefCell::new(HashMap::new()),
-        rail_widths: RefCell::new(HashMap::new()),
-        rail_target: RefCell::new(HashMap::new()),
-        rail_spacer: RefCell::new(HashMap::new()),
-        windows: RefCell::new(HashMap::new()),
-        strip_w: Cell::new(0.0),
-    };
+impl CarouselState {
+    fn new() -> Self {
+        CarouselState {
+            at: RefCell::new(HashMap::new()),
+            rail_widths: RefCell::new(HashMap::new()),
+            rail_target: RefCell::new(HashMap::new()),
+            rail_spacer: RefCell::new(HashMap::new()),
+            windows: RefCell::new(HashMap::new()),
+            strip_w: Cell::new(0.0),
+        }
+    }
 }
 
-fn at(key: &str) -> [f32; 3] { CAROUSEL.with(|s| { let a = &s.at;  a.borrow().get(key).copied().unwrap_or([0.0, f32::MAX, 0.0]) }) }
+#[cfg(not(all(target_arch = "wasm32", feature = "demo")))]
+thread_local! { static CAROUSEL: CarouselState = CarouselState::new(); }
+#[cfg(not(all(target_arch = "wasm32", feature = "demo")))]
+fn carousels<R>(f: impl FnOnce(&CarouselState) -> R) -> R { CAROUSEL.with(f) }
+
+/// One for each of the website's scenes (demo.rs): they have the same shelves, at different places and widths.
+#[cfg(all(target_arch = "wasm32", feature = "demo"))]
+fn carousels<R>(f: impl FnOnce(&CarouselState) -> R) -> R {
+    thread_local! { static EACH: RefCell<HashMap<Option<usize>, &'static CarouselState>> = RefCell::new(HashMap::new()); }
+    let one = EACH.with(|e| *e.borrow_mut().entry(crate::demo::scene()).or_insert_with(|| Box::leak(Box::new(CarouselState::new()))));
+    f(one)
+}
+
+fn at(key: &str) -> [f32; 3] { carousels(|s| { let a = &s.at;  a.borrow().get(key).copied().unwrap_or([0.0, f32::MAX, 0.0]) }) }
 
 /// Record a strip's scroll report ([offset, max, viewport]) by borrowed key. Scroll
 /// reports fire per frame while a reveal/rail glide runs — under a held D-pad repeat
 /// that is every frame of the retargeted glide — so the steady-state lookup must not
 /// clone the key String per report; the clone happens only on a shelf's first report.
 fn note_scroll_offset(key: &str, pos: [f32; 3]) {
-    CAROUSEL.with(|s| {
+    carousels(|s| {
         let mut a = s.at.borrow_mut();
         match a.get_mut(key) {
             Some(slot) => *slot = pos,
@@ -500,7 +515,7 @@ fn shelf_window(offset: f32, viewport: f32, step: f32) -> (usize, usize) {
 
 /// Whether card `n` of the long shelf `carousel` is drawn. True for a shelf that draws every card.
 pub(crate) fn shelf_draws(carousel: &str, n: usize) -> bool {
-    CAROUSEL.with(|s| s.windows.borrow().get(carousel).is_none_or(|&(lo, hi)| (lo..hi).contains(&n)))
+    carousels(|s| s.windows.borrow().get(carousel).is_none_or(|&(lo, hi)| (lo..hi).contains(&n)))
 }
 
 /// Gap between cards in a rotating rail (the strip builder uses the same value).
@@ -531,7 +546,7 @@ fn rail_spacer_width(viewport: f32) -> Option<f32> {
 /// viewport in `AT` (0 on a truly first mount, corrected by the strip's first layout/
 /// scroll report in that same first frame — the fail-safe direction, no dead tail).
 fn rail_spacer_live(key: &str) -> Live<f32> {
-    CAROUSEL.with(|s| { let m = &s.rail_spacer;
+    carousels(|s| { let m = &s.rail_spacer;
         m.borrow_mut()
             .entry(key.to_string())
             .or_insert_with(|| Live::new(rail_spacer_width(at(key)[2]).unwrap_or(0.0)))
@@ -606,7 +621,7 @@ fn shelf_scroll_margin(s: &State) -> f32 {
 /// is exact. `None` until every preceding width has been measured.
 fn rail_target(key: &str, idx: usize) -> Option<f32> {
     if idx == 0 { return Some(0.0); }
-    CAROUSEL.with(|s| { let w = &s.rail_widths;
+    carousels(|s| { let w = &s.rail_widths;
         let widths = w.borrow();
         let Some(widths) = widths.get(key) else { return None; };
         if widths.len() < idx { return None; }
@@ -628,17 +643,17 @@ fn rail_target(key: &str, idx: usize) -> Option<f32> {
 /// rail re-issues instead of trusting a stale target. Returns true when a glide was issued.
 fn glide_to_slot(tx: &mut Tx, key: &str, idx: usize, spring: Spring) -> bool {
     let Some(target) = rail_target(key, idx) else { return false; };
-    let issued = CAROUSEL.with(|s| { let t = &s.rail_target;  t.borrow().get(key).copied() });
+    let issued = carousels(|s| { let t = &s.rail_target;  t.borrow().get(key).copied() });
     match issued {
         Some((issued_idx, issued_target)) if issued_idx == idx && (issued_target - target).abs() <= 0.5 => return false,
         None if (at(key)[0] - target).abs() <= 0.5 => {
-            CAROUSEL.with(|s| { let t = &s.rail_target; t.borrow_mut().insert(key.to_string(), (idx, target)); });
+            carousels(|s| { let t = &s.rail_target; t.borrow_mut().insert(key.to_string(), (idx, target)); });
             return false;
         }
         _ => {}
     }
     tx.scroll_to_glide(key.to_string(), target, 0.0, ScrollGlide::new().spring(spring));
-    CAROUSEL.with(|s| { let t = &s.rail_target; t.borrow_mut().insert(key.to_string(), (idx, target)); });
+    carousels(|s| { let t = &s.rail_target; t.borrow_mut().insert(key.to_string(), (idx, target)); });
     true
 }
 
@@ -653,8 +668,8 @@ fn rotating_carousel(s: &State, key: String, inset: f32, keys: Vec<String>, chil
     // prefix widths stay so the first layout pass can target immediately. A dedupe entry for
     // an index that no longer exists is stale and goes too. (Entries for live indices are
     // kept across rebuilds: user scroll invalidates them, target mismatch re-issues.)
-    CAROUSEL.with(|s| { let w = &s.rail_widths; if let Some(widths) = w.borrow_mut().get_mut(&key) { widths.truncate(n); } });
-    CAROUSEL.with(|s| { let t = &s.rail_target;
+    carousels(|s| { let w = &s.rail_widths; if let Some(widths) = w.borrow_mut().get_mut(&key) { widths.truncate(n); } });
+    carousels(|s| { let t = &s.rail_target;
         let mut t = t.borrow_mut();
         if t.get(&key).is_some_and(|(idx, _)| *idx >= n) { t.remove(&key); }
     });
@@ -698,7 +713,7 @@ fn rotating_carousel(s: &State, key: String, inset: f32, keys: Vec<String>, chil
                 // constant padded widths (ui.rs reserves `width * card_grow` for every card,
                 // focus or not), so the measured rect is the slot width to store and sum in
                 // `rail_target` exactly as-is — no un-padding for the grow-active card.
-                CAROUSEL.with(|s| { let w = &s.rail_widths;
+                carousels(|s| { let w = &s.rail_widths;
                     let mut map = w.borrow_mut();
                     // Layout reports fire per card per glide frame: look up by borrowed
                     // key first so the steady state allocates no key String per report
@@ -763,13 +778,13 @@ fn rotating_carousel(s: &State, key: String, inset: f32, keys: Vec<String>, chil
             // it too; mid-glide this at worst re-issues the same target once.
             match p.source {
                 ScrollSource::Direct | ScrollSource::Momentum => {
-                    CAROUSEL.with(|s| { let t = &s.rail_target; t.borrow_mut().remove(&watch_key); });
+                    carousels(|s| { let t = &s.rail_target; t.borrow_mut().remove(&watch_key); });
                 }
                 ScrollSource::None => {
-                    let stale = CAROUSEL.with(|s| { let t = &s.rail_target;
+                    let stale = carousels(|s| { let t = &s.rail_target;
                         t.borrow().get(&watch_key).is_some_and(|(_, target)| (p.offset[0] - *target).abs() > 0.5)
                     });
-                    if stale { CAROUSEL.with(|s| { let t = &s.rail_target; t.borrow_mut().remove(&watch_key); }); }
+                    if stale { carousels(|s| { let t = &s.rail_target; t.borrow_mut().remove(&watch_key); }); }
                 }
                 _ => {}
             }
@@ -869,12 +884,12 @@ fn carousel_at_impl(s: &State, key: String, inset: f32, children: Vec<El>, edges
 /// so Rune rebuilds the whole page for each shelf that comes up.
 pub fn carousel_keys_virtual(s: &State, key: String, inset: f32, keys: Vec<String>, est_w: f32, build: impl Fn(&State, usize) -> El + 'static) -> El {
     if !shelf_virtual_eligible(s, keys.len()) {
-        CAROUSEL.with(|s| s.windows.borrow_mut().remove(&key));
+        carousels(|s| s.windows.borrow_mut().remove(&key));
         let children: Vec<El> = (0..keys.len()).map(|n| build(s, n)).collect();
         return carousel_at_keys(s, key, inset, keys, children);
     }
     let step = est_w.max(1.0) + rail_gap();
-    let (lo, hi) = CAROUSEL.with(|s| {
+    let (lo, hi) = carousels(|s| {
         let width = match s.strip_w.get() { w if w > 0.0 => w, _ if crate::ui::on_tv() => 960.0, _ => 411.0 };
         *s.windows.borrow_mut().entry(key.clone()).or_insert_with(|| shelf_window(0.0, width, step))
     });
@@ -884,7 +899,7 @@ pub fn carousel_keys_virtual(s: &State, key: String, inset: f32, keys: Vec<Strin
     let watch = key.clone();
     carousel_at_impl(s, key, inset, children, Some(carousel_edges(&keys)), move |strip| strip.on_scroll_offset_state(move |s: &mut State, p: ScrollPos, tx: &mut Tx| {
         let window = shelf_window(p.offset[0], p.viewport[0], step);
-        let moved = p.viewport[0] > 0.0 && CAROUSEL.with(|s| {
+        let moved = p.viewport[0] > 0.0 && carousels(|s| {
             s.strip_w.set(p.viewport[0]);
             s.windows.borrow_mut().insert(watch.clone(), window) != Some(window)
         });

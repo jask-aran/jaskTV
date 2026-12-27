@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # The website (site/). `tools/site.sh` shows it at http://localhost:8791; `tools/site.sh deploy` puts it on
 # jasktv.jask-aran.com, as the Worker jasktv-site: only files, which Cloudflare serves free however many visit. Build the
-# app preview it embeds first, with `tools/rune.sh demo`.
+# app that draws its screens first, with `tools/rune.sh demo`.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 [ -f site/app/app.js ] || { echo "no preview built yet: tools/rune.sh demo" >&2; exit 1; }
+grep -q scene_open site/app/app.js || { echo "the preview is older than the page: tools/rune.sh demo" >&2; exit 1; }
 # The front page is at /, everything else under /site/: the account server has the rest of the name.
 out=build/site; rm -rf "$out"; mkdir -p "$out/site"
 cp site/index.html "$out/"; cp site/old/index.html "$out/old.html"
@@ -12,7 +13,7 @@ if [ "${1:-}" != deploy ]; then
   rm -r "$out/site" "$out/index.html"; ln -s "$PWD/site" "$out/site"; ln -s "$PWD/site/index.html" "$out/index.html"
   exec python3 -m http.server "${1:-8791}" --bind 127.0.0.1 -d "$out"
 fi
-rsync -a --exclude index.html --exclude _headers --exclude wrangler.jsonc site/ "$out/site/" && cp site/demo/index.html "$out/site/demo/"
+rsync -a --exclude index.html --exclude _headers --exclude wrangler.jsonc site/ "$out/site/"
 cp site/_headers "$out/"
 big=$(find "$out" -size +25M); [ -z "$big" ] || { echo "over Cloudflare's 25 MiB a file: $big" >&2; exit 1; }
 cd site && exec npx --yes wrangler@4 deploy --config wrangler.jsonc

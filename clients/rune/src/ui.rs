@@ -850,6 +850,8 @@ fn header() -> f32 { CHROME_STATE.with(|s| { let c = &s.chrome;  c.get().header 
 /// (top header row, bottom tab pill, no sidebar) so phone layout can be checked by resizing the window,
 /// without an APK/emulator round-trip. Inert on Android (already phone/TV by width and touch).
 pub(crate) fn forced_phone() -> bool {
+    #[cfg(all(target_arch = "wasm32", feature = "demo"))]
+    if let Some(layout) = crate::demo::layout() { return layout == crate::demo::Layout::Phone; }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| crate::launch_option("PHONE").is_some_and(|v| v != "0"))
 }
@@ -864,6 +866,13 @@ fn phone_layout_for(forced: bool, android: bool, initialized: bool, tv: bool) ->
 pub(crate) fn phone_layout() -> bool {
     phone_layout_for(forced_phone(), cfg!(target_os = "android"), chrome_initialized(), on_tv())
 }
+/// How much bigger one of the website's scenes is drawn than its device would (demo.rs); nothing anywhere else.
+pub(crate) fn scene_zoom() -> Option<f32> {
+    #[cfg(all(target_arch = "wasm32", feature = "demo"))]
+    { crate::demo::zoom() }
+    #[cfg(not(all(target_arch = "wasm32", feature = "demo")))]
+    { None }
+}
 /// The desktop layout: the sidebar, not TV and not the phone/tablet layout.
 pub(crate) fn desktop_layout() -> bool {
     chrome_initialized() && !on_tv() && !phone_layout()
@@ -871,6 +880,8 @@ pub(crate) fn desktop_layout() -> bool {
 /// Desktop/tooling layout override: JASKTV_TV=1 renders the TV layout (top navigation bar, no
 /// sidebar, TV keyboard/context model) in the normal window so it can be checked live.
 fn forced_tv() -> bool {
+    #[cfg(all(target_arch = "wasm32", feature = "demo"))]
+    if let Some(layout) = crate::demo::layout() { return layout == crate::demo::Layout::Tv; }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| crate::launch_option("TV").is_some_and(|v| v != "0" && !v.is_empty()))
 }
@@ -1346,7 +1357,22 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     view_inner(s, cx)
 }
 
+/// One piece of the app by itself, for a scene of the website's (demo.rs): "sources", the copies of the film it is on, or
+/// "watching", what to carry on with.
+#[cfg(all(target_arch = "wasm32", feature = "demo"))]
+fn scene_part(s: &State, part: &str, w: f32, h: f32) -> El {
+    let ground = el().w_full().h_full().fill(c(CANVAS));
+    match part {
+        "sources" => match s.open.last().and_then(|o| Some((o, o.page.as_ref()?, o.sources?))) {
+            Some((o, page, sheet)) => ground.child(sources_sheet(s, &o.card, page, sheet, w, h, 0.0, 0.0)),
+            None => ground,
+        },
+        _ => ground.child(col().w_full().p(20.0).gap(12.0).children(s.watching.iter().take(5).enumerate().map(|(i, item)| keep_watching_row(s, item, i)))),
+    }
+}
+
 fn view_inner(s: &State, cx: &mut Cx<State>) -> El {
+    s.enter();
     // One generation per build: the image cache stamps slots/visible owners with it, so
     // prune can tell this build's artwork from earlier ones and stale visible owners
     // (elements unmounted without an `on_visible(false)`) are released (see
@@ -1362,7 +1388,9 @@ fn view_inner(s: &State, cx: &mut Cx<State>) -> El {
     // upscale (screen width / 1500 can be ~1.28 there, and the old forced TV 1.25x) shrinks
     // that viewport and clips the top bar, Settings rows and the sign-in page. An explicit
     // Interface size pref (100/115/130/150) still wins; plain desktop keeps its fit zoom.
-    let zoom = if s.prefs.size != 0 {
+    let zoom = if let Some(zoom) = scene_zoom() {
+        zoom
+    } else if s.prefs.size != 0 {
         s.prefs.size as f32 / 100.0
     } else if forced_phone() || cfg!(target_os = "android") || on_tv() {
         1.0
@@ -1418,6 +1446,8 @@ fn view_inner(s: &State, cx: &mut Cx<State>) -> El {
             set_chrome(Chrome { start: GAP + sw, header: DESKTOP_HEADER, page_top: 0.0, foot: 0.0, compact: false, tv: false, unit: 1.0, bars: [0.0; 2] });
         }
     }
+    #[cfg(all(target_arch = "wasm32", feature = "demo"))]
+    if let Some(part) = crate::demo::part() { return scene_part(s, &part, w, h); }
     // Diagnostic stages A/B (temporary): A is the empty CANVAS window only; B a static
     // theme/fonts/icons/labels/wordmark page. No core, network or data in either (see
     // `crate::stage`); C-H fall through to the normal pages below.

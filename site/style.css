@@ -1,61 +1,60 @@
-/* Someone beside you, showing you round the app. */
+/* Screens standing in daylight, each as its device is: a window, a TV, a phone. */
 @font-face { font-family: Archivo; src: url(fonts/archivo.woff2) format("woff2"); font-weight: 100 900; font-stretch: 62% 125%; font-display: swap; }
-:root { --day: #c9d3d9; --ink: #0c1722; --soft: #3a4a57; --faint: rgb(12 23 34 / .2); }
+:root { --day: #c9d3d9; --lit: #d8e0e4; --ink: #0c1722; --soft: #3a4a57; --gap: 8px; }
 * { box-sizing: border-box; }
+html { scroll-behavior: smooth; }
 body { margin: 0; font: 400 17px/1.45 Archivo, "Helvetica Neue", Arial, sans-serif; color: var(--ink); background: var(--day); }
-h1, h2, p, ol { margin: 0; padding: 0; }
+h1, h2, p { margin: 0; }
 a { color: inherit; }
 button { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; }
 :focus-visible { outline: 3px solid currentColor; outline-offset: 3px; }
+h1, h2 { line-height: 1.06; letter-spacing: -.02em; font-weight: 700; text-wrap: balance; }
+h1 { font-size: clamp(30px, 2.9vw, 58px); } h2 { font-size: clamp(27px, 2.5vw, 46px); }
+.words p { color: var(--soft); font-size: clamp(17px, 1.25vw, 22px); margin-top: 14px; max-width: 34ch; }
 
-.tour { display: grid; grid-template-columns: clamp(320px, 27vw, 440px) 1fr; height: 100vh; height: 100svh; min-height: 640px; }
-.guide { display: flex; flex-direction: column; padding: 24px 32px 32px; }
+.ways { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 28px; }
+.button { display: inline-block; background: var(--ink); color: var(--day); font-weight: 650; line-height: 1.2; text-decoration: none; padding: 14px 26px; border-radius: 99px; box-shadow: inset 0 0 0 2px var(--ink); }
+.button.quiet { background: none; color: var(--ink); }
+.pause { justify-self: start; align-self: flex-start; margin-top: 22px; color: var(--soft); text-decoration: underline; text-underline-offset: 3px; }
+
+/* A canvas is as big as it's shown, so the app draws every pixel. Nobody presses these but the last. */
+.screen { position: relative; background: #000; overflow: hidden; justify-self: center; align-self: center; }
+.screen canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; pointer-events: none; }
+.screen canvas[data-live] { pointer-events: auto; }
+.screen.failed::after { content: "The app couldn’t start in this browser."; position: absolute; inset: 0; display: grid; place-content: center; padding: 20px; text-align: center; color: #aab4bb; }
+.desktop { aspect-ratio: 1240 / 780; border-radius: 12px; box-shadow: 0 26px 60px -22px rgb(12 23 34 / .6); }
+.tv { aspect-ratio: 16 / 9; border-radius: 3px; box-shadow: 0 0 0 8px #0b0e11, 0 30px 60px -18px rgb(12 23 34 / .65); }
+.phone { aspect-ratio: 412 / 860; border-radius: 11% / 5.3%; box-shadow: 0 0 0 7px #0b0e11, 0 26px 50px -14px rgb(12 23 34 / .6); }
+
+/* The same thing at the same moment on all three: the window over the TV, the phone beside them. */
+.hero { --h: max(620px, 100svh); --pad: clamp(24px, 2.6vw, 56px); display: grid; min-height: var(--h); padding: 0 var(--pad) 0 0; gap: var(--pad);
+  grid-template: "words desktop phone" 1fr "words tv phone" 1fr / minmax(300px, 27vw) 1fr auto; }
+.hero .words { grid-area: words; display: flex; flex-direction: column; padding: 24px 0 44px var(--pad); }
+.hero h1 { margin-top: auto; }
+.hero #doing { min-height: 1.45em; }
+.hero .screen { height: calc((var(--h) - 3 * var(--pad)) / 2); max-width: 100%; }
+.hero .desktop { grid-area: desktop; align-self: end; } .hero .tv { grid-area: tv; align-self: start; }
+.hero .phone { grid-area: phone; height: min(calc(var(--h) - 2 * var(--pad)), 49vw); }
 header { display: flex; justify-content: space-between; align-items: baseline; }
 header a { font-weight: 600; text-decoration: none; }
 header .mark { font-weight: 900; font-stretch: 125%; font-size: 21px; letter-spacing: -.01em; }
-h1 { font-size: clamp(27px, 2.35vw, 38px); line-height: 1.08; letter-spacing: -.02em; font-weight: 700; text-wrap: balance; margin-top: clamp(28px, 7vh, 72px); }
 
-/* A step is one line until it's the one you're on. */
-ol { list-style: none; margin: clamp(20px, 4.5vh, 44px) 0 auto; }
-li { display: grid; grid-template-columns: 30px 1fr; padding: 7px 0; color: var(--soft); }
-li::before { content: attr(data-n); font-variant-numeric: tabular-nums; }
-li button { justify-self: start; font-weight: 600; }
-li button:hover { color: var(--ink); }
-li p { grid-column: 2; display: none; }
-li.on { color: var(--ink); padding-block: 10px; } li.on button, li.on::before { font-size: 23px; line-height: 1.2; font-weight: 700; letter-spacing: -.01em; } li.on p { display: block; margin-top: 3px; }
+.light { display: grid; grid-template-columns: 1fr 1.9fr; align-items: center; gap: clamp(28px, 5vw, 110px); margin: var(--gap); padding: clamp(40px, 6vw, 120px) clamp(24px, 5vw, 110px); background: var(--lit); border-radius: 10px; }
+.turned { grid-template-columns: 1.9fr 1fr; } .turned .words { order: 1; }
+.light .screen { width: 100%; }
+.piece { aspect-ratio: 860 / 600; border-radius: 16px; } #play-watching .piece { aspect-ratio: 620 / 440; }
 
-.ways { display: flex; flex-wrap: wrap; gap: 12px; }
-.button { display: inline-block; background: var(--ink); color: var(--day); font-weight: 650; line-height: 1.2; text-decoration: none; padding: 14px 26px; border-radius: 99px; box-shadow: inset 0 0 0 2px var(--ink); }
-.button.quiet, .tour .button + .button { background: none; color: var(--ink); }
-.tour.end #next { display: none; } .tour.end .button + .button { background: var(--ink); color: var(--day); }
+.try { padding: clamp(56px, 7vw, 130px) 24px; display: grid; gap: 32px; justify-items: center; }
+.try .desktop { width: min(100%, calc(84svh * 1240 / 780)); } .try .phone { width: min(100%, 400px); }
+.try .button { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); background: var(--day); color: var(--ink); box-shadow: none; }
 
-/* The screens stand in the same daylight as the guide: a window, a TV, a phone. */
-.stage { position: relative; overflow: hidden; }
-.app { position: absolute; left: 50%; top: 50%; width: var(--aw); height: var(--ah); transform: translate(-50%, -50%) scale(var(--scale, 1)); background: #000; border-radius: var(--r); opacity: 0; visibility: hidden; transition: opacity .35s, visibility .35s; }
-.app.on { opacity: 1; visibility: visible; }
-.app iframe { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; display: block; border-radius: inherit; }
-.app::before { content: "Starting the app…"; position: absolute; inset: 0; display: grid; place-content: center; color: #8b949b; } .app.asks::before { content: "Press Next to start the app"; }
-[data-app=desktop] { --r: 14px; box-shadow: 0 30px 70px -24px rgb(12 23 34 / .6); }
-[data-app=tv] { --r: 3px; box-shadow: 0 0 0 10px #0b0e11, 0 40px 80px -20px rgb(12 23 34 / .65); }
-[data-app=phone] { --r: 46px; box-shadow: 0 0 0 9px #0b0e11, 0 30px 60px -16px rgb(12 23 34 / .6); }
-
-/* What to press next. The press goes to the app under it. */
-.ring { position: absolute; pointer-events: none; border-radius: 14px; box-shadow: 0 0 0 3px #fff, 0 0 0 7px rgb(0 0 0 / .55); animation: ring 1.8s ease-in-out infinite; }
-@keyframes ring { 50% { box-shadow: 0 0 0 3px #fff, 0 0 0 14px rgb(255 255 255 / .22); } }
-
-.get { padding: 88px 32px 56px; max-width: 760px; }
-h2 { font-size: clamp(27px, 2.35vw, 38px); line-height: 1.08; letter-spacing: -.02em; font-weight: 700; }
+.get { padding: 40px 32px 56px; max-width: 760px; }
 .get .ways { margin: 24px 0; } .get p { color: var(--soft); max-width: 62ch; } .get p + p { margin-top: 10px; }
 footer { padding: 0 32px 40px; font-size: 13px; color: var(--soft); max-width: 110ch; }
 
-/* On a phone the app is in the middle, with the step you're on under it. */
 @media (max-width: 800px) {
-  .tour { display: flex; flex-direction: column; min-height: 600px; }
-  .guide { display: contents; }
-  header { padding: 14px 20px 0; order: 0; } h1 { font-size: 21px; margin: 8px 20px 14px; order: 1; }
-  .stage { order: 2; flex: 1; min-height: 0; }
-  ol { order: 3; margin: 0; padding: 14px 20px 0; } li { display: none; } li.on { display: grid; padding: 0; min-height: 78px; align-content: start; }
-  .tour > .guide > .ways { order: 4; padding: 10px 20px 18px; } .tour .button { flex: 1; text-align: center; }
-  .get { padding: 56px 20px 40px; } footer { padding: 0 20px 32px; }
+  .hero { display: flex; flex-direction: column; padding: 0 20px 48px; gap: 28px; }
+  .hero .words { padding: 16px 0 0; } .hero h1 { margin-top: 28px; }
+  .hero .desktop, .hero .tv { display: none; } .hero .phone { height: auto; width: min(76vw, 330px); }
+  .light, .turned { display: flex; flex-direction: column; align-items: stretch; padding: 36px 16px; } .turned .words { order: 0; }
 }
-@media (prefers-reduced-motion: reduce) { *, *::before { transition-duration: .01s !important; animation: none !important; } }

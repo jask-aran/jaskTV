@@ -1466,6 +1466,9 @@ pub struct State {
     /// the previews, so Automatic reads — and applies — 100% there.
     pub fit_zoom: f32,
     pub prefs: prefs::Prefs,
+    /// Which of the website's scenes this is (demo.rs).
+    #[cfg(all(target_arch = "wasm32", feature = "demo"))]
+    pub scene: Option<usize>,
 }
 
 /// A picture on its way to cards that already show its handle, empty: it fills in place and fades in, with no rebuild.
@@ -3158,6 +3161,14 @@ fn compute_watching(items: &[Watching], kind: u8, sort: u8) -> Vec<u32> {
 }
 
 impl State {
+    /// Says whose turn it is, where the app is on a page several times over (the website's scenes, demo.rs), each with a
+    /// device's layout of its own. Called wherever something reaches the app: drawing, polling, keys and answers.
+    #[inline]
+    pub(crate) fn enter(&self) {
+        #[cfg(all(target_arch = "wasm32", feature = "demo"))]
+        demo::enter(self.scene);
+    }
+
     pub fn signed_in(&self) -> bool { self.account.as_ref().is_none_or(|a| a.account != "signing_in") }
 
     /// Core is actually in the account (sync engaged): strictly `signed_in` — `standalone`,
@@ -4828,7 +4839,9 @@ impl State {
         // previews: a fit-to-width upscale (Fire TV's display width gave ~1.28) shrinks the
         // designed 960x540dp TV viewport and clips chrome. Explicit sizes still win here,
         // and plain desktop keeps the fit-to-width scale from on_ready.
-        self.zoom = if self.prefs.size != 0 {
+        self.zoom = if let Some(zoom) = ui::scene_zoom() {
+            zoom
+        } else if self.prefs.size != 0 {
             self.prefs.size as f32 / 100.0
         } else if cfg!(target_os = "android") || ui::tv_layout() || ui::forced_phone() {
             1.0
@@ -6822,6 +6835,8 @@ impl State {
         let player = Player::url(net::url(&format!("/api/stream?k={}&t={at:.1}", enc(&p.item.media_key))));
         if let Some(w) = waker { player.set_waker(w); }
         player.set_volume(p.volume);
+        #[cfg(all(target_arch = "wasm32", feature = "demo"))]
+        { p.muted |= demo::quiet(); }
         player.set_muted(p.muted);
         player.play();
         p.player = Some(player);
@@ -7513,6 +7528,7 @@ fn up_hold_tick(s: &mut State, now: f64, tx: &mut Tx) -> bool {
 }
 
 fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
+    s.enter();
     // Astra P0 trace wrap (inert unless enabled): brackets every poll return path.
     crate::trace::poll_begin();
     let changed = poll_inner(s, now, tx);
@@ -8549,6 +8565,7 @@ fn media_key_action(s: &mut State, m: &rune::MediaKey, tx: &mut Tx) -> bool {
 }
 
 fn on_key_up(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    s.enter();
     // Astra P0 trace wrap (inert unless enabled): handler duration on guard drop.
     let _trace_guard = crate::trace::Guard::key(tx.input_time(), true);
     on_key_up_inner(s, ev, tx)
@@ -8607,6 +8624,7 @@ fn on_key_up_inner(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    s.enter();
     // Astra P0 trace wrap (inert unless enabled): handler duration + input stamp on guard drop.
     let _trace_guard = crate::trace::Guard::key(tx.input_time(), false);
     on_key_inner(s, ev, tx)
@@ -9222,6 +9240,13 @@ pub extern "C" fn jasktv_start() { start(); }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen(start))]
 pub fn start() {
+    // The website opens its scenes itself (demo.rs).
+    #[cfg(all(target_arch = "wasm32", feature = "demo"))]
+    if demo::waits() { return; }
+    launch();
+}
+
+pub(crate) fn launch() {
     startup::begin();
     // Android diagnostics first, before `App::new`/any GPU init: forward `debug.jasktv.*` system
     // properties to the env vars Rune/wgpu read (`setprop` before launch; inert when unset).
@@ -9256,6 +9281,7 @@ pub fn start() {
     };
     spec.min_size = Some(if phone_test { (320.0, 480.0) } else if tv_test { (960.0, 540.0) } else { (960.0, 600.0) });
     spec.setup = Some(|s: &mut State, waker: Waker| {
+        s.enter();
         // Rendering-relevant prefs for a Fire TV diagnostic launch (`debug.jasktv.diag=1`), no secrets
         // (no server address/secret or API keys). The applied UI scale follows in `on_ready`.
         #[cfg(target_os = "android")]
@@ -9395,8 +9421,10 @@ pub fn start() {
     let handle = app.handle();
     let ready = handle.clone();
     #[cfg(all(target_arch = "wasm32", feature = "demo"))]
-    demo::started(handle.clone());
-    app.init(move || {
+    let scene = demo::started(handle.clone());
+    let app = app.init(move || {
+        #[cfg(all(target_arch = "wasm32", feature = "demo"))]
+        demo::enter(scene);
         let (prefs, prefs_note) = prefs::Prefs::load_checked();
         startup::mark("app.prefs");
         let anime_default = prefs.anime_default;
@@ -9421,6 +9449,7 @@ pub fn start() {
             width.map(|w| (w / 1500.0).clamp(1.0, 1.4) as f32).unwrap_or(1.0)
         };
         ready.update(move |s, tx| {
+            s.enter();
             tx.instant();
             s.fit_zoom = zoom;
             s.apply_size();
@@ -9433,8 +9462,11 @@ pub fn start() {
             };
             if !s.welcome_shown() && !s.show_sign_in { tx.focus_when_shown(key, true); }
         })
-    })
-    .run();
+    });
+    #[cfg(all(target_arch = "wasm32", feature = "demo"))]
+    demo::open(app, scene);
+    #[cfg(not(all(target_arch = "wasm32", feature = "demo")))]
+    app.run();
 }
 
 /// The app as it opens: nothing loaded, on Home.
@@ -9545,6 +9577,8 @@ fn first_state(handle: AppHandle<State>, prefs: prefs::Prefs, prefs_note: Option
         zoom: 1.0,
         fit_zoom: 1.0,
         prefs,
+        #[cfg(all(target_arch = "wasm32", feature = "demo"))]
+        scene: demo::scene(),
     }
 }
 
