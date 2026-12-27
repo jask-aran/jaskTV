@@ -21,14 +21,7 @@ const FILMS = [
 ].map(([slug, tmdb, title, year, runtime, rating, genres, overview]) => ({ slug, tmdb, title, year, runtime, rating, genres, overview, show: false }));
 
 const SHOWS = [
-  ["cliffs", 900001, "The Cosmic Cliffs", 2024, 8.4, ["Documentary"], "Six hours at the edge of a star nursery, and the people who pointed a telescope at it.", ["First Light", "Seven Mirrors", "The Long Exposure", "Dust", "Newborn", "What the Red Hides"]],
-  ["aurora", 900002, "Aurora Season", 2025, 8.1, ["Documentary", "Nature"], "One winter under the northern lights, seen from the ground and from four hundred kilometres up.", ["September", "Solar Wind", "The Quiet Week", "Overhead", "Last Dark"]],
   ["caminandes", 900003, "Caminandes", 2013, 7.4, ["Comedy", "Family"], "Koro the llama wants what is on the other side. The other side has opinions.", ["Llama Drama", "Gran Dillama", "Llamigos"]],
-  ["rings", 900004, "Ringfall", 2023, 7.9, ["Documentary", "Science"], "The last orbits of a small spacecraft at Saturn.", ["Approach", "The Gap", "Twenty-Two Dives", "Signal Lost"]],
-  ["pad", 900005, "Storm on the Pad", 2022, 7.7, ["Documentary"], "Everything that has to go right before anyone counts backwards.", ["Rollout", "Weather Hold", "Wet Dress", "T Minus"]],
-  ["sun", 900006, "Quiet Sun", 2024, 7.5, ["Documentary", "Science"], "A star at its calmest is still a star.", ["Minimum", "Spot", "Flare"]],
-  ["moon", 900007, "Last Steps", 2022, 8.0, ["History", "Documentary"], "Three days in a valley on the Moon, and nobody back since.", ["Descent", "Orange Soil", "The Walk Home"]],
-  ["bloom", 900008, "Bloom", 2021, 7.2, ["Nature"], "The smallest things in the sea, visible from space.", ["Ross Sea", "Marmara", "Bothnia"]],
 ].map(([slug, tmdb, title, year, rating, genres, overview, episodes]) => ({ slug, tmdb, title, year, rating, genres, overview, episodes, show: true }));
 
 const mine = TITLES.map((t) => ({ ...t, slug: `t${t.tmdb}` }));
@@ -48,12 +41,12 @@ const pick = (id, name, titles, style = "posters") => shelf(id, name, titles, st
 
 const OPEN = ["Sprite Fright", "Sintel", "Charge", "Spring", "Cosmos Laundromat", "Agent 327: Operation Barbershop", "Big Buck Bunny", "Tears of Steel", "Coffee Run", "The Daily Dweebs", "Wing It!"];
 const FILM_LIST = ["Interstellar", "Sprite Fright", "The Godfather", "Spring", "Oppenheimer", "Charge", "Big Buck Bunny", "Dune: Part Two", "Coffee Run", "Pulp Fiction", "Cosmos Laundromat", "Wing It!", "The Dark Knight", "Sintel", "Agent 327: Operation Barbershop", "Tears of Steel", "The Daily Dweebs", "Elephants Dream", "Glass Half"];
-const SHOW_LIST = ["Violet Evergarden", "The Cosmic Cliffs", "SPY x FAMILY", "Caminandes", "House", "Aurora Season", "Vinland Saga", "Ringfall", "Attack on Titan", "Bloom", "Mob Psycho 100", "Quiet Sun", "Last Steps", "Storm on the Pad"];
+const SHOW_LIST = ["Violet Evergarden", "SPY x FAMILY", "Caminandes", "House", "Vinland Saga", "Attack on Titan", "Mob Psycho 100"];
 const HOMES = {
   movies: { featured: cards(["Sprite Fright", "Sintel", "Charge", "Spring", "Agent 327: Operation Barbershop"]), catalogueReady: true, allTitle: "All movies", all: cards(FILM_LIST), owned: cards(["Sintel", "Pulp Fiction", "Tears of Steel"]),
     shelves: [pick("popular", "Popular", FILM_LIST), pick("new", "Short films", OPEN, "wide"), pick("server-recent", "Recently added to your server", ["Sintel", "Pulp Fiction", "Coffee Run", "Tears of Steel", "The Dark Knight", "Elephants Dream", "Cosmos Laundromat"])] },
-  shows: { featured: cards(["The Cosmic Cliffs", "Aurora Season", "Caminandes", "Storm on the Pad"]), catalogueReady: true, allTitle: "All shows", all: cards(SHOW_LIST), owned: cards(["Vinland Saga", "Caminandes"]),
-    shelves: [pick("popular", "Popular", SHOW_LIST), pick("new", "New episodes", ["Aurora Season", "The Cosmic Cliffs", "Caminandes", "Quiet Sun", "Bloom"], "wide"), pick("anime", "Anime", ["Vinland Saga", "Mob Psycho 100", "Violet Evergarden", "Attack on Titan", "SPY x FAMILY"])] },
+  shows: { featured: cards(["Caminandes"]), catalogueReady: true, allTitle: "All shows", all: cards(SHOW_LIST), owned: cards(["Vinland Saga", "Caminandes"]),
+    shelves: [pick("popular", "Popular", SHOW_LIST), pick("anime", "Anime", ["Vinland Saga", "Mob Psycho 100", "Violet Evergarden", "Attack on Titan", "SPY x FAMILY"])] },
 };
 
 const episodeKey = (t, e) => `series|home|${t.slug}-${e}`;
@@ -64,9 +57,9 @@ const watching = (t, progress, left, e) => ({
 });
 const stillOf = (t, e) => (t.slug === "caminandes" ? [art("cam1", "b"), art("caminandes", "b"), art("cam3", "b")][e - 1] : backdropOf(t));
 const LIBRARY = {
-  watching: [watching(by.Sintel, 0.42, "9 min left"), watching(by["The Cosmic Cliffs"], 0.62, "17 min left", 3), watching(by["Sprite Fright"], 0.3, "7 min left"), watching(by["Aurora Season"], 0, null, 4), watching(by.Charge, 0.7, "1 min left"), watching(by.Caminandes, 0, null, 2), watching(by["Cosmos Laundromat"], 0.2, "10 min left")],
-  watchlist: cards(["Interstellar", "Violet Evergarden", "Spring", "The Godfather", "Agent 327: Operation Barbershop", "SPY x FAMILY", "Wing It!", "Last Steps", "Oppenheimer", "Mob Psycho 100", "Big Buck Bunny", "Storm on the Pad"]),
-  owned: cards(["Coffee Run", "Vinland Saga", "Tears of Steel", "Pulp Fiction", "Ringfall", "Elephants Dream", "Attack on Titan", "Bloom", "The Dark Knight", "Cosmos Laundromat", "House", "The Daily Dweebs", "Quiet Sun", "Glass Half"]),
+  watching: [watching(by.Sintel, 0.42, "9 min left"), watching(by["Sprite Fright"], 0.3, "7 min left"), watching(by.Charge, 0.7, "1 min left"), watching(by.Caminandes, 0, null, 2), watching(by["Cosmos Laundromat"], 0.2, "10 min left")],
+  watchlist: cards(["Interstellar", "Violet Evergarden", "Spring", "The Godfather", "Agent 327: Operation Barbershop", "SPY x FAMILY", "Wing It!", "Oppenheimer", "Mob Psycho 100", "Big Buck Bunny", "Vinland Saga"]),
+  owned: cards(["Coffee Run", "Vinland Saga", "Tears of Steel", "Pulp Fiction", "Elephants Dream", "Attack on Titan", "The Dark Knight", "Cosmos Laundromat", "House", "The Daily Dweebs", "Glass Half"]),
 };
 
 const ref = (t) => ({ tmdb: t.tmdb, movie: !t.show, title: t.title, year: t.year, poster: posterOf(t), rating: t.rating });
@@ -121,7 +114,7 @@ for (let i = 0; i < 24; i++) {
 const ON = { loading: false, streams_loading: false, listings: LISTINGS, later: [], side_feeds: {}, chosen: { regions: ["GB"], sports: SPORTS.map((s) => s.key), teams: ["harbour"] }, sports: SPORTS, regions: [{ code: "GB", name: "United Kingdom" }] };
 const PROGRAMMES = {
   sport: [["Harbour City v Ironbridge", 130], ["Full Time", 45], ["Saltmarsh v Highfield", 120]], sport2: [["Northgate v Old Port", 120], ["The Touchline", 60], ["Classic Matches", 90]], one: [["The Long Weekend", 60], ["Meridian at Ten", 30], ["Quayside", 60], ["Late Ferry", 90]],
-  film: [["Tears of Steel", 100], ["Sintel", 95], ["Cosmos Laundromat", 110]], news: [["Meridian Now", 60], ["World Report", 30], ["Business Hour", 60], ["Meridian Now", 60]], nature: [["Aurora Season", 60], ["Bloom", 60], ["Tide Tables", 45], ["Ringfall", 60]],
+  film: [["Tears of Steel", 100], ["Sintel", 95], ["Cosmos Laundromat", 110]], news: [["Meridian Now", 60], ["World Report", 30], ["Business Hour", 60], ["Meridian Now", 60]], nature: [["Spring", 30], ["Tide Tables", 45], ["Big Buck Bunny", 30], ["Tide Tables", 60]],
   arena: [["Kestrel Park v Redfern", 150], ["Courtside", 45], ["Old Port v Harbour City", 150]], kids: [["Caminandes", 25], ["The Daily Dweebs", 20], ["Big Buck Bunny", 40], ["Pip and the Moon", 45], ["Caminandes", 30]], music: [["Night Bus Sessions", 90], ["B-Sides", 60], ["Slow Hour", 90]], food: [["One Pot", 30], ["The Fish Man", 45], ["Market Day", 60], ["One Pot", 45]],
 };
 const schedule = (k) => { let t = Math.floor(now / (30 * MIN)) * 30 * MIN - HOUR; const out = []; for (let i = 0; i < 9; i++) { const [name, mins] = PROGRAMMES[k][i % PROGRAMMES[k].length]; out.push([t, t + mins * MIN, name]); t += mins * MIN; } return out; };

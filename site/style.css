@@ -33,16 +33,14 @@ li.on { color: var(--ink); padding-block: 10px; } li.on button, li.on::before { 
 .stage { position: relative; overflow: hidden; }
 .app { position: absolute; left: 50%; top: 50%; width: var(--aw); height: var(--ah); transform: translate(-50%, -50%) scale(var(--scale, 1)); background: #000; border-radius: var(--r); opacity: 0; visibility: hidden; transition: opacity .35s, visibility .35s; }
 .app.on { opacity: 1; visibility: visible; }
-.app > img, .app > iframe { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; display: block; border-radius: inherit; }
-.app > img { object-fit: cover; object-position: 0 0; }
-.app iframe { opacity: 0; transition: opacity .5s; } .app iframe.ready { opacity: 1; }
+.app iframe { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; display: block; border-radius: inherit; }
+.app::before { content: "Starting the app…"; position: absolute; inset: 0; display: grid; place-content: center; color: #8b949b; } .app.asks::before { content: "Press Next to start the app"; }
 [data-app=desktop] { --r: 14px; box-shadow: 0 30px 70px -24px rgb(12 23 34 / .6); }
 [data-app=tv] { --r: 3px; box-shadow: 0 0 0 10px #0b0e11, 0 40px 80px -20px rgb(12 23 34 / .65); }
 [data-app=phone] { --r: 46px; box-shadow: 0 0 0 9px #0b0e11, 0 30px 60px -16px rgb(12 23 34 / .6); }
 
-/* What to press next. */
-.ring { position: absolute; border-radius: 16px; box-shadow: 0 0 0 3px #fff, 0 0 0 7px rgb(0 0 0 / .55); animation: ring 1.8s ease-in-out infinite; }
-.ring:focus-visible { outline: 3px solid #fff; outline-offset: 9px; }
+/* What to press next. The press goes to the app under it. */
+.ring { position: absolute; pointer-events: none; border-radius: 14px; box-shadow: 0 0 0 3px #fff, 0 0 0 7px rgb(0 0 0 / .55); animation: ring 1.8s ease-in-out infinite; }
 @keyframes ring { 50% { box-shadow: 0 0 0 3px #fff, 0 0 0 14px rgb(255 255 255 / .22); } }
 
 .get { padding: 88px 32px 56px; max-width: 760px; }

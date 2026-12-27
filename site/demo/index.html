@@ -20,13 +20,9 @@
 <script type="module">
   import init, { demo_go } from "../app/app.js";
   const said = (what) => parent.postMessage({ jasktv: what }, location.origin);
-  // Presses the app at a point, for a page demo_go has no name for.
-  const tap = ([x, y]) => { const canvas = document.querySelector("canvas[data-rune-canvas]");
-    for (const [type, buttons, at = [x, y]] of [["pointermove", 0], ["pointerdown", 1], ["pointerup", 0], ["pointermove", 0, [-9, -9]]]) canvas.dispatchEvent(new PointerEvent(type, { clientX: at[0], clientY: at[1], buttons, button: type === "pointermove" ? -1 : 0, pointerId: 1, pointerType: "mouse", isPrimary: true, bubbles: true, cancelable: true })); };
   addEventListener("message", ({ origin, data }) => {
     if (origin !== location.origin) return;
     if (data?.go) demo_go(data.go);
-    if (data?.tap) tap(data.tap);
   });
   const program = parent.jasktvProgram;
   await init(program && { module_or_path: await program() });
