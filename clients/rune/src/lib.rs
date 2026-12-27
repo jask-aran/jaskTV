@@ -558,6 +558,10 @@ fn desktop_header_title_opacity_target(scroll_y: f32) -> f32 {
     if alpha <= 0.001 { 0.0 } else { alpha }
 }
 
+/// How far down a Live TV page its title is gone from the desktop header and its tabs go to its place. They go all the way:
+/// a page that scrolls only a little would leave them between the two.
+const LIVE_TITLE_GONE: f32 = 28.0;
+
 /// Per-layout `desktop_header_opacity` / `desktop_header_title_opacity` targets: TV and phone/touch keep both at 1.0
 /// (phone/touch headers never dim or isolate). On desktop the title/back block fades right out as the page scrolls, and
 /// search and the circle beside it dim as TV's bar does, unless the search box is in use (`engaged`).
@@ -1298,6 +1302,9 @@ pub struct State {
     /// circle bind `desktop_header_opacity` instead, so they stay visible. Desktop
     /// only; TV and phone/touch keep it at 1.0.
     pub desktop_header_title_opacity: rune::Live<f32>,
+    /// Live TV's tabs in the desktop header: as dim as search beside them, and how far they are into the title's place.
+    pub live_tabs_opacity: rune::Live<f32>,
+    pub live_tabs_offset: rune::Live<[f32; 2]>,
     /// Latest page scroll offset (pt) reported by `set_tv_scroll`; drives the TV bar dim
     /// and desktop title fade (phone/touch headers never dim).
     pub page_scroll_y: f32,
@@ -5138,6 +5145,13 @@ impl State {
         let scroll_y = if self.live_guide_shown() { 0.0 } else { self.page_scroll_y };
         let engaged = self.search_focus || !self.searched.is_empty() || self.results.is_some();
         let (header, target) = desktop_header_targets(false, false, scroll_y, engaged);
+        let tabs = ui::live_header_tabs(self);
+        let target = if tabs { desktop_header_title_opacity_target(scroll_y * 96.0 / LIVE_TITLE_GONE) } else { target };
+        if tabs {
+            let (bright, x) = (if self.live.tabs_over { 1.0 } else { header }, if scroll_y >= LIVE_TITLE_GONE { -ui::LIVE_TABS_SLIDE } else { 0.0 });
+            if (self.live_tabs_opacity.get() - bright).abs() > 1e-3 { self.live_tabs_opacity.set(bright); }
+            if (self.live_tabs_offset.get()[0] - x).abs() > 1e-2 { self.live_tabs_offset.set([x, 0.0]); }
+        }
         if (self.desktop_header_opacity.get() - header).abs() > 1e-3 { self.desktop_header_opacity.set(header); }
         let current = self.desktop_header_title_opacity.get();
         // Always land on exact 0/1 endpoints rather than leaving a sub-1e-3 ghost: Rune's
@@ -9344,6 +9358,7 @@ fn first_state(handle: AppHandle<State>, prefs: prefs::Prefs, prefs_note: Option
         last_focus_key: None, tv_dpad_at: None,
         tv_bar_opacity: rune::Live::new(1.0),
         desktop_header_opacity: rune::Live::new(1.0), desktop_header_title_opacity: rune::Live::new(1.0),
+        live_tabs_opacity: rune::Live::new(1.0), live_tabs_offset: rune::Live::new([0.0; 2]),
         page_scroll_y: 0.0, search_focus: false,
         tv_keys: false, tv_field_key: "search", tv_keyboard_shift: false, tv_keyboard_system: false,
         tv_focus_ctx: None, tv_context: None, tv_context_restore: None, play_focus_pending: false, tv_ok_down: None, tv_long_fired: false,

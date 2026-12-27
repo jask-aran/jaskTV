@@ -138,8 +138,8 @@ pub(super) fn channels_page(s: &State, w: f32) -> El {
     }).collect::<Vec<_>>();
     let mut page = scroll_page(p, 16.0);
     // On a TV too the kinds have a line of their own: beside the countries both wrapped.
-    page = if !p.wide() { page.child(row().child(switch(s, p))).child(chips(p, "channel-regions", region_chips(s, 3))).child(chips(p, "channel-kinds", kinds())) }
-        else { page.child(row().w(p.width).gap(24.0).items_center().child(switch(s, p)).child(chips(p, "channel-regions", region_chips(s, 3)).grow(1.0)).child(row().gap(10.0).children(kinds()))) };
+    page = if !p.wide() { page.children(switch(s).map(|t| row().child(t))).child(chips(p, "channel-regions", region_chips(s, 3))).child(chips(p, "channel-kinds", kinds())) }
+        else { page.child(row().w(p.width).gap(24.0).items_center().children(switch(s)).child(chips(p, "channel-regions", region_chips(s, 3)).grow(1.0)).child(row().gap(10.0).children(kinds()))) };
     let tops = (0..3).map(|i| format!("live-tab-{i}")).chain(region_stops(g, 3)).chain(["all", "News", "Movies", "Kids", "Documentary"].map(|k| format!("kind-{k}"))).collect();
     sport::remote_row(s, "live-tabs-all".into(), tops, Some("live-tab-1".into()), None);
     if let Some(words) = waiting(g) { return page.child(blank(p, words)); }

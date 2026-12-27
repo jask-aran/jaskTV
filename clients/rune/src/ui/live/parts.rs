@@ -91,23 +91,29 @@ pub(super) fn ends(e: El, first: String, last: String) -> El {
     })
 }
 
-/// Sport, TV and Guide, as one switch.
-pub(super) fn switch(s: &State, p: Page) -> El {
-    let tabs = [("Sport", View::Sport), ("TV", View::Tv), ("Guide", View::Guide)];
-    let on = |v: &View| s.live.tab() == *v;
-    let phone = p.phone();
-    let mut bar = row().h(if phone { 46.0 } else { 40.0 }).radius(23.0).padding(4.0).items_center().fill(white(0.08)).border(1.0, white(0.1));
-    if phone { bar = bar.w(p.width); }
-    for (i, (name, v)) in tabs.into_iter().enumerate() {
-        let sel = on(&v);
-        let mut tab = el().key(format!("live-tab-{i}")).h_full().px(15.0).radius(20.0).center().fill(if sel { c(PAPER) } else { white(0.0) }).hover_fill(if sel { c(PAPER) } else { white(0.08) }).press_fill(if sel { c(PAPER) } else { white(0.16) })
-            .cursor(Cursor::Pointer).child(lit_ink(label(name, 14.0, 600.0, if sel { on_ink(true) } else { white(0.72) })));
-        tab = lit(tab, sel);
-        if phone { tab = tab.grow(1.0); }
-        bar = bar.child(tab.stop().on_press(move |s: &mut State, tx: &mut Tx| s.live_view(v.clone(), tx)));
-    }
-    bar
+/// The tabs are in the app's own header there: beside the title on a desktop, in place of the wordmark on a phone.
+pub(super) fn tabs_above() -> bool { desktop_layout() || compact() }
+/// Whether that header has them now: on the three tabs and the list of every channel, not inside a game or a search.
+pub(crate) fn header_tabs(s: &State) -> bool {
+    tabs_above() && s.dest.is_live_page() && s.open.is_empty() && s.live.search_is_empty() && matches!(s.live.view, View::Sport | View::Tv | View::Guide | View::Channels)
 }
+
+/// Sport, TV and Guide, as words. The one that's open is white with a line under it (a phone's has no line), and pressing
+/// it goes back to the top. `px`: each one's padding.
+pub(crate) fn tabs(s: &State, size: f32, px: f32, h: f32) -> El {
+    row().key("live-tabs").items_center().children([("Sport", View::Sport), ("TV", View::Tv), ("Guide", View::Guide)].into_iter().enumerate().map(|(i, (name, v))| {
+        let on = s.live.tab() == v;
+        let words = label(name, size, 650.0, c(if on { INK } else { 0xB0ACA7 }));
+        let e = el().key(format!("live-tab-{i}")).h(h).px(px).center().cursor(Cursor::Pointer).hover_group().child(if on_tv() { lit_ink(words) } else { words.group_color(c(INK)) })
+            .children((on && !compact()).then(|| el().pin(Some(px), None, Some(px), Some(0.0)).h(2.0).radius(1.0).fill(c(INK)).inert()));
+        let e = if on_tv() { lit(e.radius(h / 2.0), false) } else { e.radius(10.0) };
+        e.stop().on_press(move |s: &mut State, tx: &mut Tx| s.live_view(v.clone(), tx))
+    }))
+}
+
+/// The tabs in a page's own first line, where the header has no room for them: on a TV, whose bar has the app's pages, and
+/// a tablet.
+pub(super) fn switch(s: &State) -> Option<El> { (!tabs_above()).then(|| tabs(s, 16.0, 13.0, 36.0).ml(-13.0)) }
 
 /// A filter chip: white when it's the one chosen.
 pub(super) fn pick(key: String, name: &str, on: bool) -> El {
@@ -124,14 +130,20 @@ pub(super) fn pick_with(key: String, name: &str, arrow: &'static rune::Icon) -> 
         .child(lit_ink(icon(arrow, 15.0).color(c(INK)))), false)
 }
 
-/// [`pick`] with a sport's own mark before its name.
-pub(super) fn pick_sport(s: &State, key: String, info: &SportInfo, on: bool) -> El {
-    let (h, mark) = (38.0, 21.0);
-    lit(row().key(key).h(h).pl(11.0).pr(15.0).gap(8.0).radius(19.0).items_center().cursor(Cursor::Pointer)
-        .fill(if on { Color::WHITE } else { white(0.1) }).hover_fill(if on { Color::WHITE } else { white(0.18) }).press_fill(if on { white(0.82) } else { white(0.26) })
-        // Its mark is drawn for a dark page, so it keeps one when the chip is white.
-        .children(info.logo.is_some().then(|| el().h(mark + 5.0).px(4.0).radius(8.0).center().fill(if on || on_tv() { c(0x1A1A1A) } else { white(0.0) }).child(image(s, info.logo.as_deref(), mark * 1.25, mark))))
-        .child(lit_ink(label(info.label.clone(), 14.0, 600.0, on_ink(on)))), on)
+/// A quiet filter: nothing round it until it's the one chosen.
+pub(super) fn quiet_pick(key: String, on: bool, h: f32, px: f32, inside: Vec<El>) -> El {
+    lit(row().key(key).h(h).min_w(h).px(px).gap(8.0).radius(h / 2.0).items_center().justify_center().cursor(Cursor::Pointer)
+        .fill(if on { white(0.18) } else { white(0.0) }).hover_fill(if on { white(0.22) } else { white(0.12) }).press_fill(white(0.26)).children(inside), on)
+}
+
+/// A sport by its mark, and its name when `named`. One with nothing on this week is dim.
+pub(super) fn pick_sport(s: &State, info: &SportInfo, on: bool, named: bool, busy: bool, h: f32, mark: f32) -> El {
+    let picture = info.logo.is_some().then(|| el().h(mark + 4.0).px(3.0).radius(7.0).center().child(image(s, info.logo.as_deref(), mark * 1.25, mark)).opacity(if busy || on { 1.0 } else { 0.6 }));
+    // A sport without a mark is its name.
+    let named = named || picture.is_none();
+    let words = named.then(|| lit_ink(label(info.label.clone(), 14.0, 600.0, c(if busy || on { INK } else { DIM }))));
+    quiet_pick(format!("sport-{}", info.key), on, h, if named { 11.0 } else { 3.0 }, picture.into_iter().chain(words).collect()).label(info.label.clone())
+        .help(if on_tv() || compact() { String::new() } else if busy { info.label.clone() } else { format!("{}: nothing this week", info.label) })
 }
 
 /// A row of chips: one line that swipes on a phone, wrapping where there's room.

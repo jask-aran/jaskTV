@@ -29,7 +29,7 @@ pub(super) fn month_page(s: &State, p: Page) -> El {
             .stop().on_press(move |s: &mut State, tx: &mut Tx| if can { s.live.month += by; s.live.month_day = None; tx.instant(); })
     };
     let head = row().w(p.width).gap(8.0).items_center().child(label(name, if p.phone() { 20.0 } else { 24.0 }, 700.0, c(INK))).child(el().grow(1.0))
-        .child(turn("month-back", -1, &icons::CHEVRON_LEFT)).child(turn("month-on", 1, &icons::CHEVRON_RIGHT));
+        .child(turn("month-back", -1, &icons::CHEVRON_LEFT)).child(turn("month-on", 1, &icons::CHEVRON_RIGHT)).children(p.phone().then(|| super::sport::calendar(s)));
     let held = g.months.get(&first);
     let note = match held { Some((_, Some(_))) => None, Some((at, None)) if *at > 0.0 => Some("Couldn’t load the month. Retrying…"), _ => Some("Loading the month…") };
     let mut page = col().key(format!("month-page-{first}")).w(p.width).gap(12.0).child(head);

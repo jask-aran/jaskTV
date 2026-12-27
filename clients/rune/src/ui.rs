@@ -1684,6 +1684,9 @@ fn browse(s: &State, w: f32, h: f32) -> El {
     if phone_layout() && !on_tv() {
         let header = s.open.is_empty();
         if header || status_bar() > 0.0 { root = root.child(if header && s.dest.is_live_page() { live::top_shade() } else { top_shade(header) }); }
+    } else if desktop_layout() && live::header_tabs(s) {
+        // The days and times that stay under the header would have the games they cover come out again above them.
+        root = root.child(el().key("live-cover").pin(Some(page_start()), Some(0.0), Some(0.0), None).h(header()).fill(c(CANVAS)).inert());
     }
     if nav_bar() > 0.0 {
         root = root.child(el().key("nav-shade").pin(Some(0.0), None, Some(0.0), Some(0.0)).h(nav_bar() + 20.0)
@@ -2208,6 +2211,12 @@ fn message(m: &str) -> El {
 // ---- sidebar --------------------------------------------------------------------------------------------------
 
 const SEARCH_H: f32 = 42.0;
+/// The room Live TV's title takes in the desktop header, before its tabs.
+const LIVE_TITLE: f32 = 150.0;
+/// How far left those tabs go to be where the title was: over it and the gap after it.
+pub(crate) const LIVE_TABS_SLIDE: f32 = LIVE_TITLE + 16.0;
+/// Whether the header has Live TV's tabs now.
+pub(crate) fn live_header_tabs(s: &State) -> bool { live::header_tabs(s) }
 const WATCH_H: f32 = 58.0;
 const SERVER_H: f32 = 52.0;
 /// The sidebar downloads indicator's height (see `sidebar_download_indicator`).
@@ -2217,7 +2226,9 @@ const DOWNLOAD_H: f32 = 58.0;
 #[cfg(not(target_os = "android"))]
 fn desktop_header(s: &State, w: f32) -> El {
     // No wordmark here: it lives at the top of the glass sidebar (see `sidebar`).
-    let mut title = row().grow(1.0).shrink().min_w(0.0).items_center().gap(12.0);
+    let tabs = live::header_tabs(s);
+    let title = row().shrink().min_w(0.0).items_center().gap(12.0);
+    let mut title = if tabs { title.w(LIVE_TITLE) } else { title.grow(1.0) };
     let searching = !s.dest.is_live_page() && (s.results.is_some() || !s.searched.is_empty());
     if !s.open.is_empty() || searching || s.personal_collection.is_some() {
         title = title.child(glass_circle(&icons::BACK, "Back (Esc)", 36.0).key("header-back")
@@ -2252,9 +2263,19 @@ fn desktop_header(s: &State, w: f32) -> El {
     // At exact 0 Rune's own hit/focus gates ignore the faded subtree, so the invisible
     // back circle cannot intercept clicks and focus skips it; no rebuild/inert needed.
     // The sidebar stays opaque glass, and `window_drag` on the row still moves the window.
+    // Live TV's tabs are beside the title, and take its place as it goes (`sync_header_opacity`), or where a small window
+    // has no room for both. They dim with search, except under the pointer.
+    let titled = !tabs || available - search_width - 52.0 >= LIVE_TITLE + 16.0 + 210.0 + 16.0;
+    let tabs = tabs.then(|| {
+        let t = live::tabs(s, 17.0, 12.0, SEARCH_H).live_opacity(&s.live_tabs_opacity)
+            .on_hover_change(|s: &mut State, on: bool, tx: &mut Tx| { s.live.tabs_over = on; s.sync_desktop_header(); tx.live_only(); });
+        if titled { t.live_offset(s.live_tabs_offset.smooth(rune::Spring::new(0.28, 0.0))) } else { t }
+    });
+    let spare = tabs.is_some().then(|| el().grow(1.0));
     let bar = row().key("desktop-header").pin(Some(page_start() + content_inset()), Some(38.0), Some(16.0), None).h(SEARCH_H)
         .items_center().gap(16.0).window_drag().directional_focus()
-        .child(title.h(SEARCH_H).live_opacity(&s.desktop_header_title_opacity))
+        .children(titled.then(|| title.h(SEARCH_H).live_opacity(&s.desktop_header_title_opacity)))
+        .children(tabs).children(spare)
         .child(tools.h(SEARCH_H));
     el().key("desktop-header-layer").pin(Some(0.0), Some(0.0), Some(0.0), None).h(header() + 18.0)
         .child(bar)
@@ -2585,8 +2606,11 @@ fn bars(s: &State, w: f32, root: El) -> El {
         } else {
             row().w_full().gap(10.0).items_center().child(tabs.grow(1.0).shrink()).child(search_circle)
         };
-        root.child(row().key("header").pin(Some(inset), Some(status_bar()), Some(inset), None).h(header() - status_bar()).gap(12.0).items_center()
-                .child(wordmark).child(el().grow(1.0)).child(buttons))
+        // Live TV has its tabs where the other pages have the wordmark: this header stays put, so they're always in reach.
+        let tabs = live::header_tabs(s).then(|| live::tabs(s, if w < 380.0 { 18.0 } else { 20.0 }, 8.0, 44.0).ml(-8.0));
+        let wordmark = tabs.is_none().then_some(wordmark);
+        root.child(row().key("header").pin(Some(inset), Some(status_bar()), Some(inset), None).h(header() - status_bar()).items_center()
+                .children(tabs).children(wordmark).child(el().grow(1.0)).child(buttons))
             // 12pt side insets on a phone: every point counts for the five icon tabs
             // (about 51pt each at 360pt wide once the search circle and gaps are paid for).
             .child(el().pin(Some(12.0), None, Some(12.0), Some(12.0 + nav_bar())).child(bottom))

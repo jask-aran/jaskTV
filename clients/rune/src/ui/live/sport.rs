@@ -6,6 +6,19 @@ use crate::prefs::Reminder;
 type Ev<'a> = &'a Event;
 
 impl Guide {
+    /// Something of this sport is on in the days the page shows.
+    fn busy(&self, sport: &str) -> bool {
+        let today = self.today();
+        self.sport.events.iter().any(|e| e.sport == sport && e.last_day() >= today && e.day() < today + 7)
+    }
+    /// The followed sports as the page's line has them, those with nothing on after the rest, and whether each has something.
+    /// Before there's anything at all they're as they were chosen.
+    pub(super) fn sports_shown(&self) -> Vec<(&SportInfo, bool)> {
+        let any = !self.sport.events.is_empty();
+        let mut out: Vec<_> = self.sport.followed.iter().filter_map(|k| self.sport_info(k)).map(|i| (i, !any || self.busy(&i.key))).collect();
+        out.sort_by_key(|x| !x.1);
+        out
+    }
     pub(super) fn today(&self) -> i64 { day_of(self.now) }
     fn shown_day(&self) -> i64 { self.day.filter(|d| (self.today()..self.today() + 7).contains(d)).unwrap_or(self.today()) }
     pub(super) fn is_meeting(&self, sport: &str) -> bool { self.sport_info(sport).is_some_and(|s| s.meeting) }
@@ -81,16 +94,21 @@ pub(super) fn page(s: &State, w: f32, h: f32) -> El {
     let only = g.only.as_deref();
     let weekend = only.filter(|k| g.is_meeting(k)).map(|k| g.weekend(k)).unwrap_or_default();
     remote_top(s, g.span == Span::Week && weekend.is_empty());
-    if g.span == Span::Month { return page.children((!spans_up(g, p)).then(|| spans(s, p))).child(super::month::month_page(s, p)); }
-    if !weekend.is_empty() { return page.children((!spans_up(g, p)).then(|| spans(s, p))).child(weekend_page(s, p, &weekend)); }
+    if g.span == Span::Month { return page.child(super::month::month_page(s, p)); }
+    if !weekend.is_empty() {
+        // A phone's way to the month is on its strip of days, which a race weekend has none of.
+        return page.children(p.phone().then(|| row().w(p.width).child(el().grow(1.0)).child(calendar(s)))).child(weekend_page(s, p, &weekend));
+    }
     if p.phone() { return phone_page(s, p, h); }
-    let up = spans_up(g, p);
-    let mut bar = if up { row().w(p.width) } else { spans(s, p) };
-    if g.span == Span::Day { bar = bar.children((!up).then(|| el().w(18.0))).child(day_chips(s)); }
-    if !up { bar = bar.child(el().grow(1.0)).child(key_to_dots()); }
-    if !up || g.span == Span::Day { page = page.child(bar); }
+    // What a remote or a key reaches stops under the days, which stay put.
+    page = page.scroll_margin(if p.tv() { 16.0 } else { live_page_top() + 8.0 } + DAY_HEADS);
+    if let Some(words) = idle(g) { return page.child(blank(p, &words).h(150.0)).children(after_that(s, p)); }
     let mut week = col().w(p.width);
-    if g.span == Span::Week { week = week.children(now_strip(s, p)).child(week_grid(s, p)); }
+    if g.span == Span::Week {
+        let now = now_strip(s, p);
+        let dots = now.is_none().then(|| row().w(p.width).pt(12.0).child(el().grow(1.0)).child(key_to_dots()));
+        week = week.children(now).child(week_grid(s, p)).children(dots);
+    }
     // Under a day's games on a TV, where it would push them down the screen.
     let below = g.span == Span::Day && p.tv();
     let mut later = after_that(s, p);
@@ -99,8 +117,7 @@ pub(super) fn page(s: &State, w: f32, h: f32) -> El {
     if g.span == Span::Week { return page; }
     let day = g.shown_day();
     let list = g.on(day, only);
-    let mut rows = col().w(p.main()).gap(8.0)
-        .child(heading(day_name(day, g.today()), Some(format!("{} {}", weekday(day), date_long(day)))).pb(4.0));
+    let mut rows = col().w(p.main()).gap(8.0);
     if list.is_empty() { rows = rows.child(label(quiet(g, day), 15.0, 400.0, c(DIM)).wrap().pt(6.0)); }
     let focus = g.focus(&list);
     let most = if g.more.contains("today") { usize::MAX } else { 14 };
@@ -111,24 +128,43 @@ pub(super) fn page(s: &State, w: f32, h: f32) -> El {
     if list.len() > most { rows = rows.child(more_button("today", list.len() - most, format!("game-{}", list[most].id))); }
     let mut body = row().w(p.width).items_start().gap(28.0).child(rows);
     if let Some(e) = focus.filter(|_| p.beside()) { body = body.child(game_panel(s, p, e)); }
-    page.child(body).children(later)
+    page.child(col().w(p.width).gap(14.0).child(day_heads(s, p)).child(body)).children(later)
 }
-
-/// A TV has the width but not the height: Week, Day and Month are on the first line there, beside the tabs.
-fn spans_up(g: &Guide, p: Page) -> bool { p.tv() && !g.sport.followed.is_empty() }
 
 /// What the week's green dots say.
 fn key_to_dots() -> El { row().gap(7.0).items_center().child(dot(GREEN, 8.0)).child(label("You have a stream", 13.0, 400.0, c(DIM))) }
 
-/// Week, Day and Month. A phone's week is its days one after another, so it has no Day; nor has a race weekend.
-fn spans(s: &State, p: Page) -> El {
+/// A sport chosen that has nothing on in the days shown: said once, in place of the empty days.
+fn idle(g: &Guide) -> Option<String> {
+    let key = g.only.as_deref().filter(|k| !g.busy(k))?;
+    Some(format!("{} has nothing on this week.", g.sport_info(key)?.label))
+}
+
+/// Which spans there are: a race weekend has no Day.
+fn span_names(g: &Guide) -> Vec<(&'static str, Span)> {
+    let day = !g.only.as_deref().is_some_and(|k| g.is_meeting(k));
+    [("Week", Span::Week), ("Day", Span::Day), ("Month", Span::Month)].into_iter().filter(|x| day || x.1 != Span::Day).collect()
+}
+
+/// Week, Day and Month, as one small switch. A phone has [`calendar`] instead: its week is its days one after another.
+fn spans(s: &State) -> El {
     let g = &s.live;
-    let day = !p.phone() && !g.only.as_deref().is_some_and(|k| g.is_meeting(k));
-    let bar = if p.phone() || p.tv() { row() } else { row().w(p.width) };
-    bar.items_center().gap(6.0).children([("Week", Span::Week), ("Day", Span::Day), ("Month", Span::Month)].into_iter().filter(|x| day || x.1 != Span::Day).map(|(name, to)| {
-        pick(format!("sport-span-{name}"), name, g.span == to || (!day && to == Span::Week && g.span == Span::Day)).stop()
+    let names = span_names(g);
+    let day = names.len() == 3;
+    row().h(36.0).padding(3.0).radius(11.0).items_center().fill(white(0.08)).children(names.into_iter().map(|(name, to)| {
+        let on = g.span == to || (!day && to == Span::Week && g.span == Span::Day);
+        lit(el().key(format!("sport-span-{name}")).h_full().px(13.0).radius(8.0).center().cursor(Cursor::Pointer).fill(white(if on { 0.2 } else { 0.0 })).hover_fill(white(if on { 0.24 } else { 0.08 })).press_fill(white(0.28))
+            .child(lit_ink(label(name, 13.5, 600.0, if on { Color::WHITE } else { c(0xB9B5B0) }))), on).stop()
             .on_press(move |s: &mut State, tx: &mut Tx| { s.live.span = to; s.live.month_day = None; tx.instant(); })
     }))
+}
+
+/// A phone's way between its week and the month.
+pub(super) fn calendar(s: &State) -> El {
+    let on = s.live.span == Span::Month;
+    el().key("sport-span-Month").size(44.0, 58.0).radius(13.0).center().cursor(Cursor::Pointer).label(if on { "Back to the week" } else { "Show the month" })
+        .fill(if on { c(PAPER) } else { white(0.0) }).press_fill(if on { white(0.8) } else { white(0.16) }).child(icon(&icons::CALENDAR, 21.0).color(if on { Color::BLACK } else { c(0xC9C5C0) }))
+        .stop().on_press(move |s: &mut State, tx: &mut Tx| { s.live.span = if on { Span::Week } else { Span::Month }; s.live.month_day = None; tx.scroll_to_y("page", 0.0); tx.instant(); })
 }
 
 /// One of the week's rows for a remote (`nav_grid`), listed in the order the page shows them.
@@ -143,15 +179,13 @@ pub(super) fn remote_line(s: &State, line: String, stops: Vec<(String, f32)>, fi
     s.nav_rows.borrow_mut().push(crate::nav_grid::Row { line, stops, at, first, ..Default::default() });
 }
 
-/// The rows over the games: the tabs, the sports, and over a week what's on now.
+/// The line over the games, and over a week what's on now.
 fn remote_top(s: &State, on_now: bool) {
     let g = &s.live;
-    // As `spans` has them: a stop that isn't there would hold the remote up.
-    let day = !g.only.as_deref().is_some_and(|k| g.is_meeting(k));
-    let tabs = (0..3).map(|i| format!("live-tab-{i}")).chain(["Week", "Day", "Month"].into_iter().filter(|n| day || *n != "Day").map(|n| format!("sport-span-{n}"))).chain(["sport-choose".to_string()]).collect();
-    remote_row(s, "live-tabs".into(), tabs, None, None);
-    let sports = ["sport-all".to_string()].into_iter().chain(g.sport.followed.iter().filter(|k| g.sport_info(k).is_some()).map(|k| format!("sport-{k}"))).collect();
-    remote_row(s, "live-sports".into(), sports, g.only.as_ref().map(|k| format!("sport-{k}")), Some("live-tab-0"));
+    // As `top` has them: a stop that isn't there would hold the remote up.
+    let sports = g.sports_shown().into_iter().map(|(info, _)| format!("sport-{}", info.key));
+    let line = (0..3).map(|i| format!("live-tab-{i}")).chain(["sport-all".to_string()]).chain(sports).chain(["sport-choose".to_string()]).chain(span_names(g).into_iter().map(|x| format!("sport-span-{}", x.0))).collect();
+    remote_row(s, "live-tabs".into(), line, None, None);
     if !on_now { return; }
     let now = g.on(g.today(), g.only.as_deref()).into_iter().filter(|e| e.live).flat_map(|e| [Some(format!("now-{}", e.id)), e.best().map(|_| format!("now-play-{}", e.id))]).flatten().collect();
     remote_row(s, "live-now".into(), now, None, Some("live-tab-0"));
@@ -178,33 +212,32 @@ fn more_button(key: &'static str, n: usize, next: String) -> El {
     row().child(pick(format!("more-{key}"), &format!("{n} more"), false).stop().on_press(move |s: &mut State, tx: &mut Tx| show_more(s, tx, key, &next)))
 }
 
-/// The tabs, the followed sports and the way to change them.
+/// The line over the games: the sports, by their marks, the way to change them, and how much time to show. A desktop has
+/// room for the names of those with something on.
 fn top(s: &State, p: Page) -> El {
     let g = &s.live;
-    let choose = || pick("sport-choose".into(), "Choose", false).stop().on_press(|s: &mut State, tx: &mut Tx| open_choose(s, tx));
-    let mut list = vec![pick("sport-all".into(), if p.phone() { "All" } else { "All your sports" }, g.only.is_none()).stop().on_press(|s: &mut State, tx: &mut Tx| { s.live.only = None; tx.instant(); })];
-    for key in &g.sport.followed {
-        let Some(info) = g.sport_info(key) else { continue };
-        let k = key.clone();
-        list.push(pick_sport(s, format!("sport-{key}"), info, g.only.as_ref() == Some(key)).stop().on_press(move |s: &mut State, tx: &mut Tx| { s.live.only = Some(k.clone()); s.live.chosen = None; tx.instant(); }));
+    let (h, mark) = if p.phone() { (44.0, 27.0) } else if p.tv() { (36.0, 24.0) } else { (38.0, 25.0) };
+    let mut list = vec![quiet_pick("sport-all".into(), g.only.is_none(), h, 12.0, vec![lit_ink(label("All", 14.0, 600.0, c(INK)))]).stop().on_press(|s: &mut State, tx: &mut Tx| { s.live.only = None; tx.instant(); })];
+    for (info, busy) in g.sports_shown() {
+        let (k, on) = (info.key.clone(), g.only.as_ref() == Some(&info.key));
+        // The one chosen, pressed again, is all of them again.
+        list.push(pick_sport(s, info, on, on || (busy && p.wide() && !p.tv()), busy, h, mark).stop()
+            .on_press(move |s: &mut State, tx: &mut Tx| { s.live.only = (!on).then(|| k.clone()); s.live.chosen = None; tx.instant(); }));
     }
-    if p.phone() {
-        list.push(choose());
-        return col().gap(14.0).child(switch(s, p)).child(chips(p, "sport-chips", list));
-    }
-    // A tablet on its end has no room for the sports beside the tabs, nor has any window for many.
-    if p.fit == Fit::Medium || p.tv() || g.sport.followed.len() > 5 {
-        let last = g.sport.followed.last().map_or("sport-all".to_string(), |k| format!("sport-{k}"));
-        let beside = p.tv().then(|| el().w(18.0));
-        return col().gap(14.0).child(ends(row().w(p.width).items_center().child(switch(s, p)).children(beside).children(p.tv().then(|| spans(s, p))).child(el().grow(1.0)).children(p.tv().then(|| key_to_dots().pr(18.0))).child(choose()), "live-tab-0".into(), "sport-choose".into())).child(ends(chips(p, "sport-chips", list), "sport-all".into(), last));
-    }
-    ends(row().w(p.width).gap(24.0).items_center().child(switch(s, p)).child(chips(p, "sport-chips", list).grow(1.0)).child(choose()), "live-tab-0".into(), "sport-choose".into())
+    list.push(quiet_pick("sport-choose".into(), false, h, 0.0, vec![lit_ink(icon(&icons::PLUS, 18.0).color(c(DIM)))]).label("Choose sports").help(if on_tv() || compact() { "" } else { "Choose sports" })
+        .stop().on_press(|s: &mut State, tx: &mut Tx| open_choose(s, tx)));
+    // Edge to edge: marks swiped away leave at the screen's edge.
+    if p.phone() { return row().key("sport-chips").w(p.width + 2.0 * p.inset).ml(-p.inset).scroll_x().gap(2.0).px(p.inset - 2.0).children(list); }
+    // More sports than fit go sideways; room for a stop's ring, which the row would cut off.
+    let sports = row().key("sport-chips").grow(1.0).shrink().min_w(0.0).scroll_x().gap(2.0).padding(5.0).my(-5.0).ml(-5.0).items_center().children(list);
+    let tabs = switch(s).map(|t| row().gap(8.0).items_center().child(t).child(el().size(1.0, 22.0).fill(white(0.2))));
+    ends(row().w(p.width).gap(12.0).items_center().children(tabs).child(sports).child(spans(s)), "live-tab-0".into(), "sport-span-Month".into())
 }
 
 fn nothing_followed(s: &State, p: Page) -> El {
     let first = pick("sport-choose".into(), "Choose sports", true);
     let first = if p.tv() { first.stop().autofocus() } else { first.stop() };
-    scroll_page(p, 14.0).child(row().child(switch(s, p))).child(col().w(p.width).pt(70.0).gap(12.0).items_center()
+    scroll_page(p, 14.0).children(switch(s).map(|t| row().child(t))).child(col().w(p.width).pt(70.0).gap(12.0).items_center()
         .child(label("Pick the sports you follow", 24.0, 700.0, c(INK)))
         .child(label("Their games show here through the week, with your streams for each.", 15.0, 400.0, c(DIM)).wrap().align(Align::Center).max_w(420.0))
         .child(first.on_press(|s: &mut State, tx: &mut Tx| open_choose(s, tx))))
@@ -212,26 +245,21 @@ fn nothing_followed(s: &State, p: Page) -> El {
 
 // ---- the week ------------------------------------------------------------------------------------------------------------
 
-fn day_chips(s: &State) -> El {
-    let g = &s.live;
-    let today = g.today();
-    row().gap(6.0).children((today..today + 7).map(|d| {
-        pick(format!("day-{d}"), &if d - today < 2 { day_name(d, today).to_string() } else { format!("{} {}", &weekday(d)[..3], date_number(d)) }, g.shown_day() == d)
-            .stop().on_press(move |s: &mut State, tx: &mut Tx| { s.live.day = Some(d); s.live.chosen = None; tx.instant(); })
-    }))
-}
+/// How tall [`day_heads`] is.
+const DAY_HEADS: f32 = 41.0;
 
-/// Seven days across, a band for each sport: every game as its two badges and its time, a race weekend or a Test as a
-/// bar over its days. The games you have a stream for sit on a tile with a green dot.
-fn week_grid(s: &State, p: Page) -> El {
+/// The width of the sports' names, before the days.
+fn lead(p: Page) -> f32 { if p.wide() { 100.0 } else { 78.0 } }
+
+/// The days, over a week's games and over one day's. They stay at the top while what's under them scrolls: today is marked
+/// over a week, and the day that's open otherwise; a press opens that day.
+fn day_heads(s: &State, p: Page) -> El {
     let g = &s.live;
-    let today = g.today();
-    let lead = if p.wide() { 100.0 } else { 78.0 };
-    let day_w = ((p.width - lead) / 7.0).floor();
-    let line = || el().w_full().h(1.0).fill(white(0.12));
-    let mut head = row().w_full().h(40.0).child(el().w(lead));
+    let (today, one) = (g.today(), g.span == Span::Day);
+    let day_w = ((p.width - lead(p)) / 7.0).floor();
+    let mut head = row().w_full().h(DAY_HEADS - 1.0).child(el().w(lead(p)));
     for d in today..today + 7 {
-        let on = d == today;
+        let on = d == if one { g.shown_day() } else { today };
         // On a TV white is where the remote is.
         let ink = if on && !on_tv() { Color::BLACK } else { c(INK) };
         let paper = if on_tv() { white(0.3) } else { c(PAPER) };
@@ -239,13 +267,26 @@ fn week_grid(s: &State, p: Page) -> El {
         let slim = day_w < 110.0;
         let name = if (day_w < 140.0 && d - today > 1) || (slim && d > today) { &weekday(d)[..3] } else { day_name(d, today) };
         let date = if slim { date_number(d).to_string() } else { date_short(d) };
-        // A remote goes straight down to the games: the Day button does the same.
-        let stop = |e: El| if p.tv() { e } else { e.stop() };
-        head = head.child(stop(row().key(format!("week-day-{d}")).w(day_w).h_full().px(10.0).gap(6.0).items_center().corners([9.0, 9.0, 0.0, 0.0]).fill(if on { paper } else { white(0.0) }).hover_fill(if on { paper } else { white(0.07) }).press_fill(if on { paper } else { white(0.14) })
-            .cursor(Cursor::Pointer)).on_press(move |s: &mut State, tx: &mut Tx| { s.live.day = Some(d); s.live.span = Span::Day; s.live.chosen = None; tx.instant(); })
-            .child(label(name, 14.0, 700.0, ink)).child(label(date, 12.0, 400.0, if on && !on_tv() { black(0.6) } else { c(DIM) }).truncate().shrink()));
+        let mut e = row().key(if one { format!("day-{d}") } else { format!("week-day-{d}") }).w(day_w).h_full().px(10.0).gap(6.0).items_center().corners([9.0, 9.0, 0.0, 0.0]).cursor(Cursor::Pointer)
+            .fill(if on { paper } else { white(0.0) }).hover_fill(if on { paper } else { white(0.07) }).press_fill(if on { paper } else { white(0.14) })
+            .child(lit_ink(label(name, 14.0, 700.0, ink))).child(lit_ink(label(date, 12.0, 400.0, if on && !on_tv() { black(0.6) } else { c(DIM) }).truncate().shrink()));
+        // Over a week a remote goes straight down to the games: the Day button does the same.
+        if one { e = lit(e, on); }
+        if one || !p.tv() { e = e.stop(); }
+        head = head.child(e.on_press(move |s: &mut State, tx: &mut Tx| { s.live.day = Some(d); s.live.span = Span::Day; s.live.chosen = None; tx.instant(); }));
     }
-    let mut grid = col().w_full().child(head).child(line());
+    col().key("day-heads").w_full().fill(c(CANVAS)).sticky_top(live_page_top()).child(head).child(el().w_full().h(1.0).fill(white(0.12)))
+}
+
+/// Seven days across, a band for each sport: every game as its two badges and its time, a race weekend or a Test as a
+/// bar over its days. The games you have a stream for sit on a tile with a green dot.
+fn week_grid(s: &State, p: Page) -> El {
+    let g = &s.live;
+    let today = g.today();
+    let lead = lead(p);
+    let day_w = ((p.width - lead) / 7.0).floor();
+    let line = || el().w_full().h(1.0).fill(white(0.12));
+    let mut grid = col().w_full().child(day_heads(s, p));
     for key in &g.sport.followed {
         if g.only.as_ref().is_some_and(|k| k != key) { continue; }
         let Some(info) = g.sport_info(key) else { continue };
@@ -267,7 +308,8 @@ fn week_grid(s: &State, p: Page) -> El {
         }
         let games: Vec<Vec<Ev>> = (0..7).map(|n| g.on(today + n, Some(key)).into_iter().filter(|e| e.days <= 1 && !info.meeting && !(e.untimed && !e.live)).collect()).collect();
         if bars.is_empty() && games.iter().all(|d| d.is_empty()) { continue; }
-        let name = col().w(lead).pr(14.0).gap(6.0).py(10.0).items_center()
+        // It stays under the days for as long as its games show.
+        let name = col().w(lead).pr(14.0).gap(6.0).py(10.0).items_center().sticky_top(live_page_top() + DAY_HEADS)
             .children(info.logo.is_some().then(|| row().child(image(s, info.logo.as_deref(), 44.0, 40.0)))).child(label(info.label.clone(), 14.0, 600.0, c(INK)).wrap().max_lines(2).align(Align::Center));
         let mut band = col().w(p.width - lead);
         if !bars.is_empty() { band = band.child(col().w_full().pt(6.0).pb(if games.iter().all(|d| d.is_empty()) { 6.0 } else { 0.0 }).children(bars)); }
@@ -855,7 +897,7 @@ fn now_strip(s: &State, p: Page) -> Option<El> {
     const W: f32 = 352.0;
     // Room for the remote's ring, which the row would cut off.
     let ring = if p.tv() { 5.0 } else { 0.0 };
-    Some(col().key("now-strip").w(p.width).pb(12.0).gap(8.0).child(label("On now", 14.0, 700.0, c(INK)))
+    Some(col().key("now-strip").w(p.width).pb(12.0).gap(8.0).child(row().w_full().items_center().child(label("On now", 14.0, 700.0, c(INK))).child(el().grow(1.0)).child(key_to_dots()))
         .child(super::whatson::cards_row(s, "sport-now", ring, keys, W, ring, move |s, n| s.live.event(&live[n]).map_or(el().w(W), |e| now_tile(s, e, W))).ml(-ring).w(p.width + 2.0 * ring)))
 }
 
@@ -886,7 +928,9 @@ fn phone_page(s: &State, p: Page, h: f32) -> El {
     // Nothing shows between the header and the strip held under it.
     let above = live_page_top();
     let cover = el().w(p.width).h(0.0).sticky_top(above).child(el().absolute(-p.inset, -above).size(p.width + 2.0 * p.inset, above).fill(Color::BLACK));
-    let mut page = scroll_page(p, 0.0).child(cover).child(top(s, p)).child(el().pt(12.0).child(spans(s, p))).child(day_strip(s, p)).children(week_bars(s, p));
+    let mut page = scroll_page(p, 0.0).child(cover).child(top(s, p)).child(day_strip(s, p));
+    if let Some(words) = idle(g) { return page.child(blank(p, &words).h(170.0)).children(after_that(s, p)); }
+    page = page.children(week_bars(s, p));
     let list = g.on(today, only);
     let live: Vec<String> = list.iter().filter(|e| g.live_on(e, today)).map(|e| e.id.clone()).collect();
     if !live.is_empty() {
@@ -916,7 +960,8 @@ const STRIP: f32 = 66.0;
 fn day_strip(s: &State, p: Page) -> El {
     let g = &s.live;
     let today = g.today();
-    let each = p.width / 7.0;
+    // The days, and the calendar after them.
+    let each = p.width / 8.0;
     let days = (today..today + 7).map(|d| {
         let on = d == g.shown_day();
         let (ink, dim) = if on { (Color::BLACK, black(0.6)) } else { (c(INK), c(DIM)) };
@@ -930,13 +975,13 @@ fn day_strip(s: &State, p: Page) -> El {
             })
     });
     // Solid to a finger too: a press between two days isn't one on the game behind.
-    el().on_press(|_: &mut State, tx: &mut Tx| tx.live_only()).w(p.width + 2.0 * p.inset).ml(-p.inset).pt(8.0).sticky_top(live_page_top() - 8.0).child(row().w_full().h(STRIP).px(p.inset).fill(Color::BLACK).children(days))
+    el().on_press(|_: &mut State, tx: &mut Tx| tx.live_only()).w(p.width + 2.0 * p.inset).ml(-p.inset).pt(8.0).sticky_top(live_page_top() - 8.0).child(row().w_full().h(STRIP).px(p.inset).items_center().fill(Color::BLACK).children(days).child(el().w(each).center().child(calendar(s))))
 }
 
 /// What runs over days, as bars under the days it covers: a Test, a race weekend.
 fn week_bars(s: &State, p: Page) -> Option<El> {
     let g = &s.live;
-    let (today, each) = (g.today(), p.width / 7.0);
+    let (today, each) = (g.today(), p.width / 8.0);
     let mut seen = std::collections::HashSet::new();
     let mut bars = Vec::new();
     for e in g.sport.events.iter().filter(|e| g.sport.followed.contains(&e.sport) && g.only.as_ref().is_none_or(|k| *k == e.sport) && !e.untimed) {

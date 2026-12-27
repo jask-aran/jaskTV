@@ -19,6 +19,7 @@ use feed::*;
 // By name: the library has a Card too, and two globs with one name are neither.
 use feed::Card;
 use parts::*;
+pub(crate) use parts::{header_tabs, tabs};
 pub(crate) use player::{on_now_open, opening, player_strip, recorded, from_start, changes, player_title, ways_out};
 pub(crate) use streams::Offer;
 pub(super) use streams::sheet;
@@ -210,6 +211,8 @@ pub(crate) struct Guide {
     spare: Vec<(String, String)>,
     /// The live channel a recording of it was gone to from, to go back to.
     pub(crate) return_to: Option<Offer>,
+    /// The pointer is over the header's tabs, which are bright then however far down the page is.
+    pub(crate) tabs_over: bool,
     data: Window,
     group: Group,
     groups: Vec<Group>,
@@ -894,8 +897,8 @@ fn guide_page(s: &State, w: f32, h: f32) -> El {
     let g = &s.live;
     let p = Page::of(w);
     let (width, side) = (p.width, tile(p));
-    // A phone's switch takes a line of its own, above the guide's own controls.
-    let above = if p.phone() { 56.0 } else { 0.0 };
+    // On a narrow tablet the tabs take a line of their own, above the guide's own controls.
+    let above = if p.phone() && !tabs_above() { 56.0 } else { 0.0 };
     // Clear of a phone's bottom bar too (`foot` is 0 elsewhere).
     let height = (h - page_header() - foot() - 26.0 - above).max(160.0);
     let span = millis(width - side);
@@ -905,7 +908,7 @@ fn guide_page(s: &State, w: f32, h: f32) -> El {
         .h(42.0)
         .gap(if p.phone() { 8.0 } else { 14.0 })
         .items_center()
-        .children((!p.phone()).then(|| switch(s, p)))
+        .children(switch(s).filter(|_| !p.phone()))
         .child(
             pick_with("guide-group".into(), &g.group.title(), &icons::CHEVRON_DOWN)
                 .max_w(218.0)
@@ -1010,10 +1013,7 @@ fn guide_page(s: &State, w: f32, h: f32) -> El {
     if g.picker.is_some() {
         root = root.child(picker(g, p, height));
     }
-    if p.phone() {
-        let tabs = switch(s, p);
-        return el().w_full().h_full().child(tabs.absolute(p.inset, page_header() + 8.0)).child(root);
-    }
+    if let Some(tabs) = switch(s).filter(|_| p.phone()) { return el().w_full().h_full().child(tabs.absolute(p.inset - 13.0, page_header() + 8.0)).child(root); }
     root
 }
 
@@ -1663,6 +1663,73 @@ mod tests {
         }
     }
 
+    /// A window's tabs are beside the title, clear of search however small it is, and come into its place as the page
+    /// scrolls; the days and the sport stay over the games, and what has nothing on is last.
+    #[test]
+    fn a_weeks_days_stay_as_it_scrolls() {
+        for (w, titled) in [(1440.0, true), (1100.0, true), (900.0, false), (700.0, false)] {
+            let mut rt = runtime(View::Sport, (w, 420.0), |g| {
+                let info = |key: &str| SportInfo { key: key.into(), label: key.into(), teams: true, ..Default::default() };
+                let game = |n: i64| Event { id: format!("g{n}"), sport: "nba".into(), title: format!("Game {n}"), start: g.now + DAY, days: 1, ..Default::default() };
+                g.sport = SportFeed { loaded: true, followed: vec!["f1".into(), "nba".into()], sports: vec![info("f1"), info("nba")], events: (0..12).map(game).collect(), ..Default::default() };
+                g.sport_at = f64::MAX;
+            });
+            for _ in 0..5 { rt.frame(1.0 / 60.0); }
+            let at = |rt: &rune::Runtime<State>, key: &str| rt.presented(key).map(|r| r.0);
+            assert_eq!(rt.state.live.sports_shown().iter().map(|x| (x.0.key.as_str(), x.1)).collect::<Vec<_>>(), [("nba", true), ("f1", false)]);
+            let (first, last, search) = (at(&rt, "live-tab-0").unwrap(), at(&rt, "live-tab-2").unwrap(), at(&rt, "search").expect("search"));
+            assert!(last[0] + last[2] <= search[0] && first[1] < 86.0, "{w}: {last:?} {search:?}");
+            assert_eq!(first[0] - crate::ui::page_start() > 100.0, titled, "{w}: {first:?}");
+            if w < 960.0 { continue; } // a phone's days, in a small window
+            // However little it scrolls, they go the whole way.
+            rt.wheel(w - 200.0, 300.0, -40.0);
+            for _ in 0..90 { rt.frame(1.0 / 60.0); }
+            assert!((first[0] - at(&rt, "live-tab-0").unwrap()[0] - crate::ui::LIVE_TABS_SLIDE).abs() < 1.0);
+            rt.wheel(w - 200.0, 300.0, -1000.0);
+            for _ in 0..90 { rt.frame(1.0 / 60.0); }
+            let (moved, days) = (at(&rt, "live-tab-0").unwrap(), at(&rt, "day-heads").unwrap());
+            assert!((first[0] - moved[0] - crate::ui::LIVE_TABS_SLIDE).abs() < 1.0, "{w}: {first:?} to {moved:?}");
+            assert_eq!(rt.state.desktop_header_title_opacity.get(), 0.0);
+            assert!((days[1] - 86.0).abs() < 1.0, "{w}: {days:?}");
+            assert!(at(&rt, "cell-g0").is_none_or(|c| c[1] < days[1] + days[3]), "the games went under them");
+            rt.update(|s, tx| { s.live.only = Some("f1".into()); tx.instant(); });
+            for _ in 0..5 { rt.frame(1.0 / 60.0); }
+            assert!(at(&rt, "day-heads").is_none(), "nothing on: no empty week");
+        }
+    }
+
+    /// `JASKTV_PHONE=1 cargo test a_phones_tabs_are_in_its_header -- --ignored`: in place of the wordmark, clear of the
+    /// buttons on a narrow phone too, there however far down the page is, and the month is a press from the days.
+    #[test]
+    #[ignore = "a run of its own, with JASKTV_PHONE=1"]
+    fn a_phones_tabs_are_in_its_header() {
+        for w in [360.0, 384.0, 412.0] {
+            let mut rt = runtime(View::Sport, (w, 832.0), |g| {
+                let game = |n: i64| Event { id: format!("g{n}"), sport: "nba".into(), title: format!("Game {n}"), start: g.now + (n / 3 + 1) * DAY, days: 1, ways: vec![Way { title: "NBA".into(), keys: vec![format!("k{n}")], count: 1, ..Default::default() }], ..Default::default() };
+                g.sport = SportFeed { loaded: true, followed: vec!["nba".into()], sports: vec![SportInfo { key: "nba".into(), label: "NBA".into(), ..Default::default() }], events: (0..18).map(game).collect(), ..Default::default() };
+                g.sport_at = f64::MAX;
+            });
+            for _ in 0..5 { rt.frame(1.0 / 60.0); }
+            let at = |rt: &rune::Runtime<State>, key: &str| rt.presented(key).map(|r| r.0);
+            let (first, last) = (at(&rt, "live-tab-0").unwrap(), at(&rt, "live-tab-2").unwrap());
+            // Three buttons in the app; Devices needs its core, so not here.
+            let buttons = w - 16.0 - 3.0 * 44.0 - 2.0 * 8.0;
+            assert!(first[0] >= 7.0 && last[0] + last[2] <= buttons && last[3] >= 44.0, "{w}: {first:?} {last:?} before {buttons}");
+            let calendar = at(&rt, "sport-span-Month").expect("the way to the month");
+            assert!(calendar[0] + calendar[2] <= w, "{calendar:?}");
+            rt.wheel(200.0, 600.0, -900.0);
+            for _ in 0..60 { rt.frame(1.0 / 60.0); }
+            assert_eq!(at(&rt, "live-tab-0"), Some(first));
+            rt.update(|s, tx| { s.live.span = Span::Month; tx.instant(); });
+            for _ in 0..5 { rt.frame(1.0 / 60.0); }
+            assert!(at(&rt, "month-on").is_some_and(|r| r[0] + r[2] < at(&rt, "sport-span-Month").unwrap()[0]));
+            // Inside a game the wordmark is back.
+            rt.update(|s, tx| s.live_view(View::Game("g0".into()), tx));
+            for _ in 0..5 { rt.frame(1.0 / 60.0); }
+            assert!(at(&rt, "live-tab-0").is_none());
+        }
+    }
+
     /// A wide window's week starts with what's on now, when something is.
     #[test]
     fn a_wide_week_says_whats_on_now() {
@@ -1845,7 +1912,15 @@ mod tests {
         for _ in 0..10 { rt.frame(1.0 / 60.0); }
         // Row by row, and in the same column among the games.
         let down: Vec<_> = (0..4).map(|_| press(&mut rt, rune::Key::Down)).collect();
-        assert_eq!(down, ["live-tab-0", "sport-all", "cell-g0", "cell-g2"]);
+        assert_eq!(down, ["live-tab-0", "cell-g0", "cell-g2", "cell-g4"]);
+        press(&mut rt, rune::Key::Up);
+        // The line over the week: the tabs, the sports, the way to choose them, and the spans.
+        rt.update(|_, tx| tx.focus_when_shown("live-tab-2", true));
+        for _ in 0..10 { rt.frame(1.0 / 60.0); }
+        let along: Vec<_> = (0..7).map(|_| press(&mut rt, rune::Key::Right)).collect();
+        assert_eq!(along, ["sport-all", "sport-nba", "sport-choose", "sport-span-Week", "sport-span-Day", "sport-span-Month", "sport-span-Month"]);
+        rt.update(|_, tx| tx.focus_when_shown("cell-g2", true));
+        for _ in 0..10 { rt.frame(1.0 / 60.0); }
         assert_eq!(press(&mut rt, rune::Key::Right), "cell-g3");
         assert_eq!(press(&mut rt, rune::Key::Down), "cell-g5");
         assert_eq!(press(&mut rt, rune::Key::Up), "cell-g3");
@@ -1864,7 +1939,8 @@ mod tests {
         press(&mut rt, rune::Key::Down);
         assert_eq!(press(&mut rt, rune::Key::Escape), "cell-g3", "Back closes it");
         assert!(at(&rt, "week-panel").is_none());
-        assert_eq!([(); 4].map(|_| press(&mut rt, rune::Key::Up)), ["cell-g1", "sport-all", "live-tab-0", "nav-3"]);
+        let up = [(); 3].map(|_| press(&mut rt, rune::Key::Up));
+        assert!(up[0] == "cell-g1" && up[1].starts_with("sport-") && up[2] == "nav-3", "{up:?}");
         rt.update(|_, tx| tx.focus_when_shown("live-tab-0", true));
         for _ in 0..10 { rt.frame(1.0 / 60.0); }
         for (tab, view) in [("live-tab-1", View::Tv), ("live-tab-2", View::Guide)] {
@@ -1878,7 +1954,8 @@ mod tests {
         let day = day_of(rt.state.live.sport.events[0].start);
         rt.update(|s, tx| { s.live.span = Span::Day; s.live.day = Some(day); tx.instant(); });
         let down: Vec<_> = (0..4).map(|_| press(&mut rt, rune::Key::Down)).collect();
-        assert_eq!(down, ["sport-all".to_string(), format!("day-{day}"), "game-g0".into(), "game-g1".into()]);
+        assert_eq!(down, [format!("day-{day}"), "game-g0".into(), "game-g1".into(), "game-g2".into()]);
+        press(&mut rt, rune::Key::Up);
         press(&mut rt, rune::Key::Enter);
         assert!(rt.state.live.view == View::Game("g1".into()));
         assert_eq!(press(&mut rt, rune::Key::Escape), "game-g1", "Back returns to it");

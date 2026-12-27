@@ -103,7 +103,7 @@ pub(super) fn page(s: &State, w: f32) -> El {
     let g = &s.live;
     if g.tv.cards.is_empty() {
         let words = if g.tv.failed { "Couldn’t load channels. Retrying…" } else if g.tv.loaded && !g.tv.loading { "No channels yet. Check your playlists in Settings." } else { "Loading channels…" };
-        return scroll_page(p, 14.0).child(row().child(switch(s, p))).child(blank(p, words));
+        return scroll_page(p, 14.0).children(switch(s).map(|t| row().child(t))).child(blank(p, words));
     }
     match p.fit { Fit::Phone => phone_page(s, p), _ => wide_page(s, p) }
 }
@@ -151,9 +151,11 @@ fn wide_page(s: &State, p: Page) -> El {
     let g = &s.live;
     let end = row().gap(10.0).child(pick("tv-regions".into(), &g.tv.regions.iter().map(|r| country(r)).collect::<Vec<_>>().join(", "), false).stop().on_press(|s: &mut State, tx: &mut Tx| sport::open_choose(s, tx)))
         .child(pick("tv-all".into(), "All channels", false).stop().on_press(|s: &mut State, tx: &mut Tx| s.live_view(View::Channels, tx)));
-    let top = if p.wide() { ends(row().w(p.width).gap(24.0).items_center().child(switch(s, p)).child(chips(p, "tv-kinds", kinds(s)).grow(1.0)).child(end), "live-tab-0".into(), "tv-all".into()) }
-        else { col().gap(14.0).child(row().w(p.width).items_center().child(switch(s, p)).child(el().grow(1.0)).child(end)).child(chips(p, "tv-kinds", kinds(s))) };
-    let mut page = scroll_page(p, 16.0).child(top);
+    let top = if p.wide() || tabs_above() { ends(row().w(p.width).gap(24.0).items_center().children(switch(s)).child(chips(p, "tv-kinds", kinds(s)).grow(1.0)).child(end), "live-tab-0".into(), "tv-all".into()) }
+        else { col().gap(14.0).child(row().w(p.width).items_center().children(switch(s)).child(el().grow(1.0)).child(end)).child(chips(p, "tv-kinds", kinds(s))) };
+    // The times stay at the top while the channels under them scroll.
+    const TIMES: f32 = 32.0;
+    let mut page = scroll_page(p, 16.0).scroll_margin(if p.tv() { 16.0 } else { live_page_top() + 8.0 } + TIMES).child(top);
     let tops = (0..3).map(|i| format!("live-tab-{i}")).chain((0..KINDS.len()).map(|i| format!("tv-kind-{i}"))).chain(["tv-regions".to_string(), "tv-all".into()]).collect();
     sport::remote_row(s, "live-tabs-tv".into(), tops, Some("live-tab-1".into()), None);
     // Four and three quarter hours, from the half hour before last.
@@ -170,7 +172,7 @@ fn wide_page(s: &State, p: Page) -> El {
     let sections = sections(g);
     let shown: Vec<usize> = sections.iter().flat_map(|x| x.2.iter().copied()).collect();
     let focus = g.chosen_programme(&shown);
-    let mut board = col().w(p.width).gap(8.0).child(ruler);
+    let mut board = col().w(p.width).gap(8.0).child(el().key("tv-times").w(p.width).h(TIMES).fill(c(CANVAS)).sticky_top(live_page_top()).child(ruler));
     for (n, (title, sub, list, mine)) in sections.into_iter().enumerate() {
         if list.is_empty() && n > 0 { continue; }
         let key = format!("tv-rows-{title}");
@@ -421,7 +423,7 @@ fn news(s: &State, p: Page, w: f32) -> Vec<El> {
 
 fn phone_page(s: &State, p: Page) -> El {
     let g = &s.live;
-    let mut page = scroll_page(p, 14.0).child(switch(s, p)).child(chips(p, "tv-kinds", kinds(s)));
+    let mut page = scroll_page(p, 14.0).children(switch(s)).child(chips(p, "tv-kinds", kinds(s)));
     for (n, (title, sub, list, mine)) in sections(g).into_iter().enumerate() {
         if list.is_empty() { continue; }
         let key = format!("tv-rows-{title}");
