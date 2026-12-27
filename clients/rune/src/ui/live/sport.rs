@@ -133,8 +133,7 @@ pub(super) fn page(s: &State, w: f32, h: f32) -> El {
     remote_top(s, g.span == Span::Week && weekend.is_empty() && week == 0);
     if g.span == Span::Month { return page.child(super::month::month_page(s, p)); }
     if !weekend.is_empty() {
-        // A phone's way to the month is on its strip of days, which a race weekend has none of.
-        return page.children(p.phone().then(|| row().w(p.width).child(el().grow(1.0)).child(calendar(s)))).child(weekend_page(s, p, &weekend));
+        return page.children(p.phone().then(|| phone_spans(s, p))).child(weekend_page(s, p, &weekend));
     }
     if p.phone() { return phone_page(s, p, h); }
     // What a remote or a key reaches stops under the days, which stay put.
@@ -161,13 +160,36 @@ fn idle(g: &Guide) -> Option<String> {
     Some(format!("{} has nothing on this week.", g.sport_info(key)?.label))
 }
 
-/// Week, Month and Season, as one small switch; Week, from another one, is this week again. A phone has [`calendar`] and
-/// [`phone_spans`] instead.
+/// Week, Month and Season, as one small switch; Week, from another one, is this week again.
 fn spans(s: &State) -> El { switch_spans(s, &[("Week", Span::Week), ("Month", Span::Month), ("Season", Span::Season)]) }
 
-/// Over a phone's month or season: which of them, and the way back to its week.
+/// The same across a phone, under its sports.
 pub(super) fn phone_spans(s: &State, p: Page) -> El {
-    row().w(p.width).items_center().child(switch_spans(s, &[("Month", Span::Month), ("Season", Span::Season)])).child(el().grow(1.0)).child(calendar(s))
+    row().w(p.width).h(40.0).padding(3.0).radius(12.0).items_center().fill(white(0.08)).children([("Week", Span::Week), ("Month", Span::Month), ("Season", Span::Season)].map(|(name, to)| {
+        let on = s.live.span == to;
+        el().key(format!("sport-span-{name}")).h_full().grow(1.0).flex_basis(0.0).radius(9.0).center().cursor(Cursor::Pointer).fill(white(if on { 0.2 } else { 0.0 })).press_fill(white(0.28)).child(label(name, 14.0, 600.0, if on { Color::WHITE } else { c(0xB9B5B0) }))
+            .stop().on_press(move |s: &mut State, tx: &mut Tx| go_span(s, to, tx))
+    }))
+}
+
+fn go_span(s: &mut State, to: Span, tx: &mut Tx) {
+    s.live.span = to;
+    (s.live.week, s.live.month_day) = (0, None);
+    tx.scroll_to_y("page", 0.0);
+    tx.instant();
+}
+
+/// A phone's page for a sport with nothing on this week: what it has next, and the way to its season.
+fn quiet_week(s: &State, p: Page, words: &str) -> El {
+    let g = &s.live;
+    let info = g.only.as_deref().and_then(|k| g.sport_info(k));
+    let next = info.and_then(|i| Some((i, g.next_round(&i.key)?)));
+    let season = info.filter(|i| i.season).map(|i| row().child(pick("see-season".into(), &format!("See the {} season", i.label), false).stop().on_press(|s: &mut State, tx: &mut Tx| go_span(s, Span::Season, tx))));
+    let page = col().w(p.width).pt(18.0).gap(14.0).child(label(words, 14.5, 400.0, c(DIM)).wrap());
+    match next {
+        Some((info, r)) => page.child(super::season::next_round(s, p, info, r)).children(season),
+        None => page.children(season).children(after_that(s, p)),
+    }
 }
 
 fn switch_spans(s: &State, names: &[(&'static str, Span)]) -> El {
@@ -195,14 +217,6 @@ fn turns(s: &State) -> El {
                 tx.instant();
             })
     }))
-}
-
-/// A phone's way between its week and the month or season.
-fn calendar(s: &State) -> El {
-    let on = s.live.span != Span::Week;
-    el().key(if on { "sport-span-Week" } else { "sport-span-Month" }).size(44.0, if on { 40.0 } else { 58.0 }).radius(13.0).center().cursor(Cursor::Pointer).label(if on { "Back to the week" } else { "Show the month" })
-        .fill(if on { c(PAPER) } else { white(0.0) }).press_fill(if on { white(0.8) } else { white(0.16) }).child(icon(&icons::CALENDAR, 21.0).color(if on { Color::BLACK } else { c(0xC9C5C0) }))
-        .stop().on_press(move |s: &mut State, tx: &mut Tx| { s.live.span = if on { Span::Week } else { Span::Month }; (s.live.week, s.live.month_day) = (0, None); tx.scroll_to_y("page", 0.0); tx.instant(); })
 }
 
 /// One of the week's rows for a remote (`nav_grid`), listed in the order the page shows them.
@@ -945,21 +959,26 @@ fn span_bar(s: &State, e: Ev, info: &SportInfo, w: f32, open: bool) -> El {
 /// What each followed sport without a game this week has next.
 fn after_that(s: &State, p: Page) -> Option<El> {
     let g = &s.live;
-    let mut later: Vec<&Later> = g.sport.later.iter().filter(|l| g.only.as_ref().is_none_or(|k| *k == l.sport)).collect();
+    let later: Vec<&Later> = g.sport.later.iter().filter(|l| g.only.as_ref().is_none_or(|k| *k == l.sport)).collect();
     if later.is_empty() { return None; }
     // One under another on a phone, the names in line.
     let phone = p.phone();
     let mut r = if phone { col().w(p.width).pt(8.0).gap(12.0).child(label("After that", 17.0, 700.0, c(INK))) }
         else { row().w(p.width).min_h(56.0).py(8.0).gap(34.0).items_center().flex_wrap().child(label("After that", 14.0, 600.0, c(INK)).w(72.0)) };
     let mut undated: Vec<String> = Vec::new();
-    later.sort_by_key(|l| l.start.unwrap_or(i64::MAX));
-    for l in later {
+    // A season's rounds are out before the days the schedule goes to.
+    let mut later: Vec<(&Later, Option<i64>, Option<String>)> = later.into_iter().map(|l| match (l.start, g.next_round(&l.sport)) {
+        (None, Some(r)) => (l, Some(r.start), Some(r.title.clone())),
+        _ => (l, l.start, l.title.clone()),
+    }).collect();
+    later.sort_by_key(|l| l.1.unwrap_or(i64::MAX));
+    for (l, start, title) in later {
         let Some(info) = g.sport_info(&l.sport) else { continue };
-        let Some(start) = l.start else { undated.push(info.label.clone()); continue };
-        let lead = match &info.logo { Some(_) => Some(image(s, info.logo.as_deref(), 52.0, 26.0)), None => l.title.is_some().then(|| label(info.label.clone(), 14.0, 400.0, c(DIM))) };
+        let Some(start) = start else { undated.push(info.label.clone()); continue };
+        let lead = match &info.logo { Some(_) => Some(image(s, info.logo.as_deref(), 52.0, 26.0)), None => title.is_some().then(|| label(info.label.clone(), 14.0, 400.0, c(DIM))) };
         let lead = if phone { lead.map(|x| row().w(60.0).h(26.0).items_center().child(x)) } else { lead };
         r = r.child(row().gap(12.0).items_center().children(lead)
-            .child(label(l.title.clone().unwrap_or_else(|| info.label.clone()), 14.0, 600.0, c(INK))).child(label(date_long(day_of(start)), 14.0, 400.0, c(DIM))));
+            .child(label(title.unwrap_or_else(|| info.label.clone()), 14.0, 600.0, c(INK))).child(label(date_long(day_of(start)), 14.0, 400.0, c(DIM))));
     }
     if !undated.is_empty() {
         let names = match undated.as_slice() { [a] => a.clone(), [rest @ .., last] => format!("{} and {last}", rest.join(", ")), [] => String::new() };
@@ -1019,8 +1038,10 @@ fn phone_page(s: &State, p: Page, h: f32) -> El {
     // Nothing shows between the header and the strip held under it.
     let above = live_page_top();
     let cover = el().w(p.width).h(0.0).sticky_top(above).child(el().absolute(-p.inset, -above).size(p.width + 2.0 * p.inset, above).fill(Color::BLACK));
-    let mut page = scroll_page(p, 0.0).child(cover).child(top(s, p)).child(day_strip(s, p));
-    if let Some(words) = idle(g) { return page.child(blank(p, &words).h(170.0)).children(after_that(s, p)); }
+    let mut page = scroll_page(p, 0.0).child(cover).child(top(s, p)).child(el().pt(12.0).child(phone_spans(s, p)));
+    // Seven empty days say nothing.
+    if let Some(words) = idle(g) { return page.child(quiet_week(s, p, &words)); }
+    page = page.child(day_strip(s, p));
     page = page.children(week_bars(s, p));
     let list = g.on(today, only);
     let live: Vec<String> = list.iter().filter(|e| g.live_on(e, today)).map(|e| e.id.clone()).collect();
@@ -1051,8 +1072,7 @@ const STRIP: f32 = 66.0;
 fn day_strip(s: &State, p: Page) -> El {
     let g = &s.live;
     let today = g.today();
-    // The days, and the calendar after them.
-    let each = p.width / 8.0;
+    let each = p.width / 7.0;
     let days = (today..today + 7).map(|d| {
         let on = d == g.shown_day();
         let (ink, dim) = if on { (Color::BLACK, black(0.6)) } else { (c(INK), c(DIM)) };
@@ -1066,13 +1086,13 @@ fn day_strip(s: &State, p: Page) -> El {
             })
     });
     // Solid to a finger too: a press between two days isn't one on the game behind.
-    el().on_press(|_: &mut State, tx: &mut Tx| tx.live_only()).w(p.width + 2.0 * p.inset).ml(-p.inset).pt(8.0).sticky_top(live_page_top() - 8.0).child(row().w_full().h(STRIP).px(p.inset).items_center().fill(Color::BLACK).children(days).child(el().w(each).center().child(calendar(s))))
+    el().on_press(|_: &mut State, tx: &mut Tx| tx.live_only()).w(p.width + 2.0 * p.inset).ml(-p.inset).pt(8.0).sticky_top(live_page_top() - 8.0).child(row().w_full().h(STRIP).px(p.inset).items_center().fill(Color::BLACK).children(days))
 }
 
 /// What runs over days, as bars under the days it covers: a Test, a race weekend.
 fn week_bars(s: &State, p: Page) -> Option<El> {
     let g = &s.live;
-    let (today, each) = (g.today(), p.width / 8.0);
+    let (today, each) = (g.today(), p.width / 7.0);
     let mut seen = std::collections::HashSet::new();
     let mut bars = Vec::new();
     for e in g.sport.events.iter().filter(|e| g.sport.followed.contains(&e.sport) && g.only.as_ref().is_none_or(|k| *k == e.sport) && !e.untimed) {

@@ -16,6 +16,8 @@ const WIDEST: f32 = 1560.0;
 struct Entry<'a> { sport: &'a str, title: String, from: i64, to: i64, over: bool, round: Option<&'a Round> }
 
 impl Guide {
+    /// The next of a sport's rounds, where its season is one of rounds and has been read.
+    pub(super) fn next_round(&self, sport: &str) -> Option<&Round> { self.season(sport, 0)?.rounds.iter().find(|r| !r.over) }
     fn season(&self, sport: &str, back: i64) -> Option<&Season> { self.seasons.get(&(sport.to_string(), back))?.1.as_ref() }
     fn season_sports(&self) -> impl Iterator<Item = &SportInfo> { self.sport.followed.iter().filter_map(move |k| self.sport_info(k)).filter(|i| i.season) }
     /// The seasons the page shows: a sport's and, for its champions, the one before; or for a year, the two that are in it.
@@ -475,7 +477,7 @@ fn champion(s: &State, w: f32, x: &Season) -> El {
 }
 
 /// The next of a sport's rounds, across a phone: when, where, and who won it last.
-fn next_round(s: &State, p: Page, info: &SportInfo, r: &Round) -> El {
+pub(super) fn next_round(s: &State, p: Page, info: &SportInfo, r: &Round) -> El {
     let g = &s.live;
     let (first, last) = (day_of(r.start), day_of(r.end));
     let when = match first - g.today() { n if n <= 0 => "On now".to_string(), 1 => "Tomorrow".into(), n => format!("In {n} days") };

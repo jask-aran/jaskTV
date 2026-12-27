@@ -1756,9 +1756,9 @@ mod tests {
             assert_eq!(at(&rt, "live-tab-0"), Some(first));
             rt.update(|s, tx| { s.live.span = Span::Month; tx.instant(); });
             for _ in 0..5 { rt.frame(1.0 / 60.0); }
-            // The way back to the week stands where the way here did.
+            // Week, Month and Season are on one line, whichever shows.
             let back = at(&rt, "sport-span-Week").expect("the way back");
-            assert!(back[0] + back[2] <= w && at(&rt, "month-on").is_some_and(|r| r[0] + r[2] <= w) && at(&rt, "sport-span-Season").is_some_and(|r| r[0] + r[2] < back[0]));
+            assert!(back[0] + back[2] <= w && at(&rt, "month-on").is_some_and(|r| r[0] + r[2] <= w) && at(&rt, "sport-span-Season").is_some_and(|r| r[0] > back[0] && r[0] + r[2] <= w));
             // Inside a game the wordmark is back.
             rt.update(|s, tx| s.live_view(View::Game("g0".into()), tx));
             for _ in 0..5 { rt.frame(1.0 / 60.0); }
@@ -1819,6 +1819,25 @@ mod tests {
         let good = read("M10.0 20.5L190.0 30.0L100.0 180.0Z");
         assert!(good.pictured() && good.shape.is_some());
         assert!(read(r#"M0 0"/><script>x</script><path d=""#).shape.is_none());
+    }
+
+    /// A sport with nothing on this week: a phone shows what's next in its season, and goes there.
+    #[test]
+    fn a_quiet_week_leads_to_its_season() {
+        let mut rt = runtime(View::Sport, (412.0, 892.0), |g| {
+            g.sport = SportFeed { loaded: true, followed: vec!["f1".into()], sports: vec![SportInfo { key: "f1".into(), label: "F1".into(), season: true, meeting: true, ..Default::default() }], later: vec![Later { sport: "f1".into(), ..Default::default() }], ..Default::default() };
+            (g.sport_at, g.only) = (f64::MAX, Some("f1".into()));
+            let round = |n: i64| Round { title: format!("Round {n}"), start: g.now + n * 30 * DAY, end: g.now + n * 30 * DAY, over: n < 1, ..Default::default() };
+            for back in [0, 1] { g.seasons.insert(("f1".into(), back), (f64::MAX, Some(Season { label: "2027".into(), rounds: (0..4).map(round).collect(), ..Default::default() }))); }
+        });
+        for _ in 0..5 { rt.frame(1.0 / 60.0); }
+        assert!(rt.presented("season-next").is_some() && rt.presented("sport-span-Season").is_some());
+        let r = rt.presented("see-season").expect("the way to its season").0;
+        rt.pointer_move(r[0] + 9.0, r[1] + 9.0);
+        rt.pointer_down(r[0] + 9.0, r[1] + 9.0);
+        rt.pointer_up(r[0] + 9.0, r[1] + 9.0);
+        for _ in 0..5 { rt.frame(1.0 / 60.0); }
+        assert!(rt.state.live.span == Span::Season && rt.presented("round-1").is_some());
     }
 
     /// A championship: its table, the first ten until the rest are asked for, and how it went; the pointer over a round
