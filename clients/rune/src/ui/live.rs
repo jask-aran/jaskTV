@@ -19,7 +19,7 @@ use feed::*;
 // By name: the library has a Card too, and two globs with one name are neither.
 use feed::Card;
 use parts::*;
-pub(crate) use player::{on_now_open, opening, player_strip, player_title, ways_out};
+pub(crate) use player::{on_now_open, opening, player_strip, recorded, from_start, player_title, ways_out};
 pub(crate) use streams::Offer;
 pub(super) use streams::sheet;
 use streams::{holds, menu, open_menu, Choice, Sheet};
@@ -208,6 +208,8 @@ pub(crate) struct Guide {
     reminded: std::collections::HashSet<String>,
     /// Other copies of what's playing, tried when one won't open.
     spare: Vec<(String, String)>,
+    /// The live channel a recording of it was gone to from, to go back to.
+    pub(crate) return_to: Option<Offer>,
     data: Window,
     group: Group,
     groups: Vec<Group>,
@@ -1285,12 +1287,18 @@ impl State {
 
     /// Plays a programme that has been on, from its channel's catch-up.
     pub(crate) fn watch_past(&mut self, title: &str, channel: &str, key: &str, start: i64, end: i64) {
+        self.live.return_to = None;
+        self.play_past(title, channel, key, start, end, 0);
+    }
+
+    /// From `into` it (ms).
+    fn play_past(&mut self, title: &str, channel: &str, key: &str, start: i64, end: i64, into: i64) {
         // Broadcasts run late, so a few minutes over.
         let minutes = (end.min(now()) - start) / MIN + 5;
         self.live.spare.clear();
         self.live.tried = 0;
         self.live.offer = None;
-        self.play(Playing { title: title.to_string(), subtitle: Some(channel.to_string()), media_key: format!("past|{key}|{start}|{minutes}"), ..Default::default() }, vec![]);
+        self.play(Playing { title: title.to_string(), subtitle: Some(channel.to_string()), media_key: format!("past|{key}|{start}|{minutes}"), start: Some(into).filter(|ms| *ms > 0), ..Default::default() }, vec![]);
     }
 
     // ---- reminders ---------------------------------------------------------------------------------------------------
@@ -1403,6 +1411,50 @@ mod tests {
         b.sort();
         b.loaded = true;
         b
+    }
+
+    /// A live stream that can be gone back in has a short bar that ends at Live; a recorded channel has its programme
+    /// instead, from its start, and Live to come back by.
+    #[test]
+    fn a_live_player_goes_back_in_what_there_is() {
+        for (w, h) in [(420.0, 279.0), (820.0, 500.0), (1500.0, 850.0)] {
+            crate::HELD.set(Some((0.0, 200.0)));
+            let open = |archive: bool| {
+                let mut rt = runtime(View::Sport, (w, h), |_| {});
+                rt.update(move |s, _| {
+                    let offer = Offer { title: "One".into(), ways: vec![("One".into(), vec!["p|1".into()])], game: None, channel: Some("one".into()) };
+                    s.watch_offer(&offer);
+                    let t = now();
+                    s.live.watching = Some(Card { key: "one".into(), name: "One".into(), keys: vec!["p|1".into()], on: vec![(t - 40 * MIN, t + 20 * MIN, "News".into())], archive: archive.then(|| ("p|9".into(), 3)), ..Default::default() });
+                    s.live.watching_for = "p|1".into();
+                    let p = s.play.as_mut().unwrap();
+                    (p.opened, p.offset, p.shown_until) = (true, 140.0, f64::MAX);
+                });
+                for _ in 0..30 { rt.frame(1.0 / 60.0); }
+                rt
+            };
+            let at = |rt: &rune::Runtime<State>, key: &str| rt.presented(key).map(|r| r.0);
+            let rt = open(false);
+            let (bar, live) = (at(&rt, "seek").expect("its bar"), at(&rt, "player-live").expect("Live"));
+            assert!(bar[2] <= 320.0 && bar[0] + bar[2] <= live[0] && live[0] + live[2] <= w, "{w}: {bar:?} {live:?}");
+            assert!(at(&rt, "rewind").is_some() || w < 500.0);
+            assert_eq!(rt.state.play.as_ref().unwrap().behind(0.0).map(f64::round), Some(60.0));
+            let mut rt = open(true);
+            assert!(at(&rt, "seek").is_none(), "{w}: one bar, not two");
+            let (bar, start) = (at(&rt, "programme-bar").expect("its programme"), at(&rt, "player-start").expect("From the start"));
+            assert!(bar[0] >= 0.0 && bar[0] + bar[2] <= w && start[0] + start[2] <= w, "{w}: {bar:?} {start:?}");
+            let press = |rt: &mut rune::Runtime<State>, x: f32, y: f32| { rt.pointer_move(x, y); rt.pointer_down(x, y); rt.pointer_up(x, y); for _ in 0..20 { rt.frame(1.0 / 60.0); } };
+            press(&mut rt, start[0] + 10.0, start[1] + start[3] / 2.0);
+            let key = rt.state.play.as_ref().unwrap().item.media_key.clone();
+            assert!(key.starts_with("past|p|9|"), "{key}");
+            crate::HELD.set(None);
+            rt.update(|s, _| s.go_live());
+            assert_eq!(rt.state.play.as_ref().unwrap().item.media_key, "live|p|1");
+            // Half way along: twenty minutes less than an hour in.
+            rt.update(|s, _| { s.live.watching_for = "p|1".into(); s.go_in_programme(now() - 10 * MIN); });
+            let p = rt.state.play.as_ref().unwrap();
+            assert!(p.is_past() && p.item.start.is_some_and(|ms| (ms - 30 * MIN).abs() < 2000), "{:?}", p.item.start);
+        }
     }
 
     /// While a game is played its card still says how each side has been going, and a way with nothing on it isn't offered

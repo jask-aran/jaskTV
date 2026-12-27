@@ -341,16 +341,19 @@ pub struct Play {
 fn player_focus_keeps_controls(key: Option<&str>) -> bool {
     matches!(key, Some(
         "pause" | "rewind" | "forward" | "seek" | "volume-slider" | "speed" | "sleep"
-        | "player-next" | "player-mute" | "player-live"
+        | "player-next" | "player-mute" | "player-live" | "player-start"
         | "player-back" | "player-devices" | "player-sources" | "player-streams" | "player-on-now" | "player-episodes"
         | "player-tracks" | "player-pip" | "quality" | "retry-playback" | "stream-info" | "player-more" | "player-aspect"
     ))
 }
 
+#[cfg(all(test, not(engine)))]
+thread_local! { pub(crate) static HELD: std::cell::Cell<Option<(f64, f64)>> = const { std::cell::Cell::new(None) }; }
+
 impl Play {
     fn is_live(&self) -> bool { self.item.media_key.starts_with("live|") }
     /// A past programme from a channel's catch-up: it seeks like a film, but there's nothing to resume or save.
-    fn is_past(&self) -> bool { self.item.media_key.starts_with("past|") }
+    pub fn is_past(&self) -> bool { self.item.media_key.starts_with("past|") }
 
     /// Inside a detected credits range. Marker only, no heuristics: no marker means not in credits,
     /// however near the end we are — this is what decides an episode is finished.
@@ -398,6 +401,8 @@ impl Play {
             let edge = (self.lead + clock).min(to - 0.5).max(self.time());
             return (edge - from >= 5.0).then_some((from, edge));
         }
+        #[cfg(all(test, not(engine)))]
+        if let Some(span) = HELD.get().filter(|_| self.is_live() && self.opened) { return Some(span); }
         let _ = clock;
         None
     }
@@ -6696,6 +6701,7 @@ impl State {
 
     /// To what is being sent now, and playing.
     pub fn go_live(&mut self) {
+        if self.play.as_ref().is_some_and(Play::is_past) { return self.back_to_live(); }
         self.seek_to(f64::MAX);
         if let Some(p) = self.play.as_mut().filter(|p| !p.playing()) { p.toggle(); }
     }
@@ -8212,7 +8218,7 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 } else if p.is_live() {
                     p.error = Some("The live broadcast ended.".into());
                     p.video = None;
-                } else if s.prefs.autoplay { s.next(tx); } else { v.set_playing(false); }
+                } else if p.is_past() && s.live.return_to.is_some() { s.back_to_live(); } else if s.prefs.autoplay { s.next(tx); } else { v.set_playing(false); }
                 tx.wake_after(std::time::Duration::from_millis(250));
                 return true;
             }

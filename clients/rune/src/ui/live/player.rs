@@ -328,10 +328,72 @@ pub(crate) fn player_strip(s: &State, w: f32, k: f32) -> Option<El> {
     let (on, next) = around(&card.on, now());
     let x = on?;
     let time = |t: i64| label(clock(t), 12.5 * k, 500.0, white(0.75));
+    let line = if recorded(s) { recorded_bar(s, x, w - 150.0 * k) } else { el().grow(1.0).child(bar(done_bar(now(), x), 4.0)) };
     let mut out = col().key("player-programme").w(w).gap(6.0 * k)
-        .child(row().w_full().gap(12.0 * k).items_center().child(time(x.0)).child(el().grow(1.0).child(bar(done_bar(now(), x), 4.0))).child(time(x.1)));
+        .child(row().w_full().gap(12.0 * k).items_center().child(time(x.0)).child(line).child(time(x.1)));
     if let Some(n) = next { out = out.child(label(format!("Next: {}, {}", n.2, clock(n.0)), 13.0 * k, 400.0, white(0.75)).truncate()); }
     Some(out)
+}
+
+/// The programme on a channel its provider records, and the recording's key: it can be gone about in from its start.
+fn recording(s: &State) -> Option<(&Card, &Prog, String)> {
+    let card = s.playing_channel()?;
+    let x = around(&card.on, now()).0?;
+    let (key, days) = card.archive.as_ref()?;
+    (now() - x.0 < days * DAY).then(|| (card, x, key.clone()))
+}
+pub(crate) fn recorded(s: &State) -> bool { recording(s).is_some() }
+
+/// The programme's bar, where it's recorded: how far it is shown, up to now, and pressing goes there.
+fn recorded_bar(s: &State, x: &Prog, w: f32) -> El {
+    let (start, long) = (x.0, (x.1 - x.0).max(1));
+    let behind = s.play.as_ref().and_then(|p| p.behind(s.clock)).unwrap_or(0.0);
+    let part = |t: i64| ((t - start) as f32 / long as f32).clamp(0.0, 1.0);
+    let (live, at) = (part(now()), part(now() - (behind * 1000.0) as i64));
+    let tip = s.play.as_ref().and_then(|p| p.hover_at).filter(|f| *f <= live).map(|f| el().pin(Some((w * f - 40.0).clamp(0.0, (w - 80.0).max(0.0))), Some(-22.0), None, None).size(80.0, 22.0).center()
+        .child(label(clock(start + (f64::from(f) * long as f64) as i64), 12.5, 600.0, Color::WHITE)));
+    let part = |to: f32, ink: Color| el().pin(Some(0.0), Some(10.0), None, None).size(w * to, 4.0).radius(2.0).fill(ink);
+    el().key("programme-bar").w(w).h(24.0).cursor(Cursor::Pointer).help("Go back in this programme").hover_group()
+        .on_pointer_move_local(|s: &mut State, e: rune::PointerEvent, tx: &mut Tx| {
+            tx.instant();
+            if let Some(p) = s.play.as_mut().filter(|_| e.w > 0.0) { p.hover_at = Some((e.x / e.w).clamp(0.0, 1.0)); }
+        })
+        .on_hover_change(|s: &mut State, on: bool, _: &mut Tx| if let Some(p) = s.play.as_mut().filter(|_| !on) { p.hover_at = None; })
+        .on_drag(move |s: &mut State, d: &mut rune::Drag, _: &mut Tx| {
+            if d.w > 0.0 && d.phase == rune::Phase::Up { s.go_in_programme(start + (f64::from((d.x / d.w).clamp(0.0, 1.0)) * long as f64) as i64); }
+        })
+        .child(part(1.0, white(0.16))).child(part(live, white(0.36))).child(part(at, Color::WHITE))
+        .child(el().pin(Some((w * at - 6.0).clamp(0.0, (w - 12.0).max(0.0))), Some(6.0), None, None).size(12.0, 12.0).radius(6.0).fill(Color::WHITE).group_scale(1.2))
+        .children(tip)
+}
+
+/// "From the start", for a recorded channel: what a remote has instead of pressing along the bar.
+pub(crate) fn from_start(s: &State, size: f32, h: f32) -> Option<El> {
+    let start = recording(s)?.1.0;
+    Some(row().key("player-start").h(h).px(12.0).radius(h / 2.0).items_center().fill(white(0.16)).hover_fill(white(0.28)).cursor(Cursor::Pointer).tv()
+        .on_press(move |s: &mut State| s.go_in_programme(start)).child(label("From the start", size, 600.0, white(0.95))))
+}
+
+/// The last minutes may not be in a recording yet.
+const RECORDED_AFTER: i64 = 3 * MIN;
+
+impl State {
+    /// To when the channel's programme was at `at`: in what's held of it, or in its recording.
+    pub(super) fn go_in_programme(&mut self, at: i64) {
+        let behind = (now() - at) as f64 / 1000.0;
+        let span = self.play.as_ref().and_then(|p| p.live_span(self.clock));
+        if behind < 3.0 { return self.go_live(); }
+        if let Some((from, edge)) = span.filter(|(from, edge)| edge - behind >= *from || now() - at < RECORDED_AFTER) { return self.seek_to((edge - behind).max(from)); }
+        let Some((title, channel, start, end, key)) = recording(self).map(|(card, x, key)| (x.2.clone(), card.name.clone(), x.0, x.1, key)) else { return };
+        let back = self.live.offer.clone();
+        self.play_past(&title, &channel, &key, start, end, at - start);
+        self.live.return_to = back;
+    }
+
+    /// From a recording to the channel it was gone to from.
+    pub(crate) fn back_to_live(&mut self) {
+        if let Some(offer) = self.live.return_to.take() { self.watch_offer(&offer); }
+    }
 }
 
 #[cfg(test)]

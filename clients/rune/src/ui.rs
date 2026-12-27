@@ -8520,6 +8520,19 @@ mod tv_player_row_tests {
     }
 }
 
+/// "Live", red while it is. Behind, it's grey and says how far, and pressing it goes back to live.
+fn live_mark(s: &State, p: &crate::Play, rewinds: bool, playing: bool, size: f32, h: f32) -> El {
+    let behind = p.behind(s.clock);
+    let now = playing && behind.is_none();
+    let mut e = row().key("player-live").h(h).gap(6.0).items_center().child(el().size(8.0, 8.0).radius(4.0).fill(if now { c(0xFF5A62) } else { white(0.5) }))
+        .child(label("Live", size, 700.0, white(if now { 0.95 } else { 0.7 })))
+        .children(behind.map(|b| label(format!("−{}", clock_text(b)), size, 500.0, white(0.9))));
+    if rewinds {
+        e = e.px(8.0).radius(h / 2.0).cursor(Cursor::Pointer).help(if behind.is_some() { "Back to live" } else { "Live" }).tv().on_press(|s: &mut State| s.go_live());
+    }
+    e
+}
+
 /// Where a live stream is in what's held of it, its right end being live: as a film's seek bar, over the last minutes. At
 /// least a minute wide, so it doesn't race along as a stream opens.
 fn live_bar(p: &crate::Play, (from, edge): (f64, f64), w: f32, h: f32, tv: bool) -> El {
@@ -9338,22 +9351,17 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
     // to nothing rather than forcing an overflow. On TV it instead reserves its full
     // formatted width (time_w, sized into the row by player_row_density above) and
     // refuses to shrink, so flex gives up spacer and gaps — never duration digits.
-    if row_secondary && dense_plan.time {
+    // A live stream's is over the buttons, at the end of its bar.
+    if row_secondary && dense_plan.time && !live {
         let size = if tv { tv_metrics::PLAYER_TIME } else { 14.0 };
-        let mut time_label = if live {
-            // Red while it's live. Behind, it's grey and says how far, and pressing it goes back to live.
-            let behind = p.behind(s.clock);
-            let now = playing && behind.is_none();
-            let mut e = row().key("player-live").h(btn).gap(6.0).items_center().child(el().size(8.0, 8.0).radius(4.0).fill(if now { c(0xFF5A62) } else { white(0.5) }))
-                .child(label("Live", size, 700.0, white(if now { 0.95 } else { 0.7 })))
-                .children(behind.map(|b| label(format!("−{}", clock_text(b)), size, 500.0, white(0.9))));
-            if span.is_some() {
-                e = e.pr(8.0).radius(btn / 2.0).cursor(Cursor::Pointer).help(if behind.is_some() { "Back to live" } else { "Live" }).tv().on_press(|s: &mut State| s.go_live());
-            }
-            e
-        } else { label(player_time_text(at, dur, false), size, 500.0, white(0.9)) };
+        let mut time_label = label(player_time_text(at, dur, false), size, 500.0, white(0.9));
         if tv { time_label = time_label.w(time_w).min_w(time_w).shrink_by(0.0); }
         buttons = buttons.child(time_label.pl(6.0));
+    }
+    // A recording gone to from its channel.
+    if p.is_past() && s.live.return_to.is_some() {
+        buttons = buttons.child(row().key("player-live").h(btn).px(14.0).gap(6.0).radius(btn / 2.0).items_center().fill(white(0.2)).hover_fill(white(0.32)).cursor(Cursor::Pointer).help("Back to live").tv()
+            .on_press(|s: &mut State| s.go_live()).child(el().size(8.0, 8.0).radius(4.0).fill(c(0xFF5A62))).child(label("Live", 14.0, 700.0, Color::WHITE)));
     }
     buttons = buttons.child(el().grow(1.0).min_w(0.0));
     // First of the right-hand group: it is only there while playing, so pausing moves none of the others.
@@ -9588,8 +9596,12 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
             .justify_end()
             .gradient(black(0.0), black(0.75));
         let bottom = if p.is_live() {
-            bottom.children(live::player_strip(s, bar_w, if tv { 0.85 } else if phone { 0.88 } else { 1.0 }))
-                .children(span.map(|span| live_bar(p, span, seek_w, seek_h, tv)))
+            let strip = live::player_strip(s, bar_w, if tv { 0.85 } else if phone { 0.88 } else { 1.0 });
+            // Only what's held, however little that is of a game, so it's short and ends at live. A channel that is recorded
+            // has its programme to go about in instead.
+            let short = span.filter(|_| !live::recorded(s)).map(|span| live_bar(p, span, (seek_w - 150.0).clamp(60.0, 320.0), seek_h, tv));
+            bottom.children(strip).child(row().gap(12.0).items_center().children(short).child(live_mark(s, p, span.is_some(), playing, if tv { tv_metrics::PLAYER_TIME } else { 14.0 }, seek_h))
+                .children(live::from_start(s, if tv { tv_metrics::PLAYER_TIME } else { 13.0 }, seek_h)))
         } else {
             bottom.child(seek)
         };
