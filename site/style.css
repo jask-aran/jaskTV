@@ -1,4 +1,4 @@
-/* Someone beside you, showing you round the app: they stand in daylight, the app is as dark as it really is. */
+/* Someone beside you, showing you round the app. */
 @font-face { font-family: Archivo; src: url(fonts/archivo.woff2) format("woff2"); font-weight: 100 900; font-stretch: 62% 125%; font-display: swap; }
 :root { --day: #c9d3d9; --ink: #0c1722; --soft: #3a4a57; --faint: rgb(12 23 34 / .2); }
 * { box-sizing: border-box; }
@@ -29,13 +29,16 @@ li.on { color: var(--ink); padding-block: 10px; } li.on button, li.on::before { 
 .button.quiet, .tour .button + .button { background: none; color: var(--ink); }
 .tour.end #next { display: none; } .tour.end .button + .button { background: var(--ink); color: var(--day); }
 
-.stage { position: relative; background: #000; overflow: hidden; }
-.app { position: absolute; left: 50%; top: 50%; width: var(--aw); height: var(--ah); transform: translate(-50%, -50%) scale(var(--scale, .6)); overflow: hidden; opacity: 0; visibility: hidden; transition: opacity .35s, visibility .35s; }
+/* The screens stand in the same daylight as the guide: a window, a TV, a phone. */
+.stage { position: relative; overflow: hidden; }
+.app { position: absolute; left: 50%; top: 50%; width: var(--aw); height: var(--ah); transform: translate(-50%, -50%) scale(var(--scale, 1)); background: #000; border-radius: var(--r); opacity: 0; visibility: hidden; transition: opacity .35s, visibility .35s; }
 .app.on { opacity: 1; visibility: visible; }
-.app > img, .app > iframe { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; display: block; }
+.app > img, .app > iframe { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; display: block; border-radius: inherit; }
+.app > img { object-fit: cover; object-position: 0 0; }
 .app iframe { opacity: 0; transition: opacity .5s; } .app iframe.ready { opacity: 1; }
-[data-app=desktop] { --aw: 1200px; --ah: 800px; } [data-app=tv] { --aw: 1067px; --ah: 600px; }
-[data-app=phone] { --aw: 412px; --ah: 860px; border-radius: 44px; box-shadow: 0 0 0 2px #3b3f44; }
+[data-app=desktop] { --r: 14px; box-shadow: 0 30px 70px -24px rgb(12 23 34 / .6); }
+[data-app=tv] { --r: 3px; box-shadow: 0 0 0 10px #0b0e11, 0 40px 80px -20px rgb(12 23 34 / .65); }
+[data-app=phone] { --r: 46px; box-shadow: 0 0 0 9px #0b0e11, 0 30px 60px -16px rgb(12 23 34 / .6); }
 
 /* What to press next. */
 .ring { position: absolute; border-radius: 16px; box-shadow: 0 0 0 3px #fff, 0 0 0 7px rgb(0 0 0 / .55); animation: ring 1.8s ease-in-out infinite; }

@@ -8,6 +8,8 @@
   "assets": { "directory": "../build/site" },
   "routes": [
     { "pattern": "jasktv.jask-aran.com/", "zone_name": "jask-aran.com" },
+    // The page before this one, to compare. Goes, with site/old and site/demo/old.html, once one is chosen.
+    { "pattern": "jasktv.jask-aran.com/old", "zone_name": "jask-aran.com" },
     { "pattern": "jasktv.jask-aran.com/site/*", "zone_name": "jask-aran.com" }
   ]
 }
