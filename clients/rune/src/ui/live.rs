@@ -165,6 +165,8 @@ pub(crate) struct Guide {
     season_table: usize,
     /// The round the pointer is over on the year's lines: its sport, how many seasons back, and which.
     over: Option<(String, i64, usize)>,
+    /// The round the pointer is over on a championship's chart.
+    run_at: Option<usize>,
     seasons: HashMap<(String, i64), (f64, Option<Season>)>,
     /// Those the Season view opens on were asked for before it was opened.
     seasons_ahead: bool,
@@ -1702,7 +1704,7 @@ mod tests {
         for (w, titled) in [(1440.0, true), (1100.0, true), (900.0, false), (700.0, false)] {
             let mut rt = runtime(View::Sport, (w, 420.0), |g| {
                 let info = |key: &str| SportInfo { key: key.into(), label: key.into(), teams: true, ..Default::default() };
-                let game = |n: i64| Event { id: format!("g{n}"), sport: "nba".into(), title: format!("Game {n}"), start: g.now + DAY, days: 1, ..Default::default() };
+                let game = |n: i64| Event { id: format!("g{n}"), sport: "nba".into(), title: format!("Game {n}"), start: g.now + DAY + n, days: 1, ..Default::default() };
                 g.sport = SportFeed { loaded: true, followed: vec!["f1".into(), "nba".into()], sports: vec![info("f1"), info("nba")], events: (0..12).map(game).collect(), ..Default::default() };
                 g.sport_at = f64::MAX;
             });
@@ -1819,6 +1821,40 @@ mod tests {
         assert!(read(r#"M0 0"/><script>x</script><path d=""#).shape.is_none());
     }
 
+    /// A championship: its table, the first ten until the rest are asked for, and how it went; the pointer over a round
+    /// has that round's points.
+    #[test]
+    fn a_championship_shows_how_it_went() {
+        let mut rt = runtime(View::Sport, (1440.0, 1000.0), |g| {
+            let info = SportInfo { key: "f1".into(), label: "F1".into(), season: true, meeting: true, ..Default::default() };
+            g.sport = SportFeed { loaded: true, followed: vec!["f1".into()], sports: vec![info], ..Default::default() };
+            (g.sport_at, g.span, g.only) = (f64::MAX, Span::Season, Some("f1".into()));
+            let who = |n: usize| format!("Driver {n}");
+            let feed = serde_json::json!({"label": "2026", "champions": [{"name": who(0)}], "facts": [{"what": "Most wins", "who": who(0), "note": "9"}],
+                "rounds": (0..3i64).map(|n| serde_json::json!({"title": format!("Round {n}"), "start": g.now - (30 - n) * DAY, "end": g.now - (30 - n) * DAY, "over": true, "winner": "A Driver", "podium": ["A Driver", "B Other"]})).collect::<Vec<_>>(),
+                "tables": [{"name": "Drivers", "columns": ["Wins", "PTS"], "rows": (0..14).map(|n| serde_json::json!([{"names": [who(n)]}, ["1", (40 - n).to_string()]])).collect::<Vec<_>>(), "about": [{"note": "A Team"}]}],
+                "runs": [{"rounds": ["AUS", "CHN", "JPN"], "lines": (0..9).map(|n| serde_json::json!({"name": who(n), "short": "DRV", "points": [1.0, 2.0, 40.0 - n as f64]})).collect::<Vec<_>>()}]});
+            let feed = |back: i64| (back, serde_json::from_value::<SeasonFeed>(feed.clone()).unwrap().read());
+            for (back, x) in [feed(0), feed(1)] { g.seasons.insert(("f1".into(), back), (f64::MAX, Some(x))); }
+        });
+        for _ in 0..5 { rt.frame(1.0 / 60.0); }
+        let chart = rt.presented("season-run").expect("its chart").0;
+        assert!(rt.presented("season-track").is_some());
+        // The rounds are a third of the way each, between the points' names and the drivers'.
+        rt.pointer_move(chart[0] + 38.0 + (chart[2] - 130.0) * 2.0 / 3.0, chart[1] + 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.live.run_at, Some(1));
+        rt.pointer_move(chart[0] - 20.0, chart[1] - 5.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.live.run_at, None);
+        let all = rt.presented("season-table").expect("the rest of the table").0;
+        rt.pointer_move(all[0] + 5.0, all[1] + 5.0);
+        rt.pointer_down(all[0] + 5.0, all[1] + 5.0);
+        rt.pointer_up(all[0] + 5.0, all[1] + 5.0);
+        for _ in 0..5 { rt.frame(1.0 / 60.0); }
+        assert!(rt.state.live.more.contains("season-table"));
+    }
+
     #[test]
     fn a_season_has_its_rounds_and_playoffs() {
         for size in [(1440.0, 1000.0), (412.0, 892.0)] {
@@ -1840,6 +1876,8 @@ mod tests {
             show(&mut rt, Some("nba"));
             assert!(rt.presented(if size.0 > 1000.0 { "series-1-0" } else { "series-0" }).is_some());
             show(&mut rt, Some("f1"));
+            // Its months are over it, and last year's table: this one's isn't here.
+            assert_eq!(rt.presented("season-track").is_some(), size.0 > 1000.0);
             let r = rt.presented("round-1").expect("a round").0;
             rt.pointer_move(r[0] + 12.0, r[1] + 12.0);
             rt.pointer_down(r[0] + 12.0, r[1] + 12.0);

@@ -1,8 +1,8 @@
 //! What a season is told with beyond its calendar and its tables: how a championship went from race to race, who stood on
-//! each podium, the league's leaders and awards, a card sport's champions. Some of it is asked for by what came before
+//! each podium, the league's leaders and awards. Some of it is asked for by what came before
 //! (a league's leaders are numbers whose names are elsewhere), so it comes in turns, and a season shows without it.
 
-use super::events::{date, Side, Sport, DAY};
+use super::events::{Side, Sport, DAY};
 use super::schedule::{id, list, owned, text, About, Feed, Table};
 use super::season::{Round, Season};
 use serde::Serialize;
@@ -22,7 +22,6 @@ pub struct Run {
 pub struct Line {
     pub name: String,
     pub short: Option<String>,
-    pub colour: Option<String>,
     pub points: Vec<f64>,
 }
 
@@ -34,7 +33,7 @@ pub struct Fact {
     pub note: Option<String>,
 }
 
-/// People under one heading: a league's top scorers, its awards, a sport's champions.
+/// People under one heading: a league's top scorers, or its awards.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Board {
     pub name: String,
@@ -43,7 +42,7 @@ pub struct Board {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Honour {
-    /// The award or the title, on a board of different ones.
+    /// The award, on the board of them.
     pub what: Option<String>,
     pub name: String,
     pub value: Option<String>,
@@ -90,23 +89,46 @@ pub fn feeds(sport: &Sport, year: i64, s: &Season, copy: Copy, now: i64) -> Vec<
     let feed = |name: String, url: String, fresh_minutes: i64| Feed { name, url, fresh_minutes };
     let (begun, over) = if s.rounds.is_empty() { (s.parts.first().is_some_and(|p| p.start < now), s.parts.last().is_some_and(|p| p.end < now)) } else { (s.rounds[0].over, s.rounds.iter().all(|r| r.over)) };
     let fresh = if over { KEPT } else { 3 * HOUR };
-    if sport.is_card() {
-        let current = year >= date(now / DAY).0;
-        return sport.espn.filter(|_| current).map(|path| feed(format!("ranks-{key}"), format!("https://site.api.espn.com/apis/site/v2/sports/{path}/rankings"), 24 * HOUR)).into_iter().collect();
-    }
-    if !begun {
+    // ESPN's list of a card sport's champions is years old, so there's nothing more to ask of those.
+    if !begun || sport.is_card() {
         return Vec::new();
     }
     match key {
         "f1" => {
-            let of = |name: &str, path: &str| feed(format!("f1-{name}-{year}"), format!("https://api.jolpi.ca/ergast/f1/{year}/{path}/?limit=100"), fresh);
-            vec![of("second", "results/2"), of("third", "results/3"), of("pole", "qualifying/1"), of("fastest", "fastest/1/results"),
-                feed(format!("f1-run-{year}"), format!("https://site.api.espn.com/apis/v2/sports/racing/f1/standings?season={year}"), fresh)]
+            let of = |name: &str, path: &str, from: usize| feed(format!("f1-{name}-{year}"), format!("https://api.jolpi.ca/ergast/f1/{year}/{path}/?limit={PAGE}&offset={from}"), fresh);
+            let mut out = vec![of("pole", "qualifying/1", 0), feed(format!("f1-run-{year}"), format!("https://site.api.espn.com/apis/v2/sports/racing/f1/standings?season={year}"), fresh)];
+            for (name, path) in F1_ORDERS {
+                // The first page says how many there are.
+                let all = json(copy, &format!("f1-{name}0-{year}")).and_then(|v| id(&v["MRData"]["total"]).parse::<usize>().ok()).unwrap_or(1);
+                out.extend((0..all.max(1).div_ceil(PAGE)).map(|n| of(&format!("{name}{n}"), path, n * PAGE)));
+            }
+            out
         }
         "motogp" => motogp_feeds(year, copy, over),
         _ if super::season::by_rounds(sport) => Vec::new(),
         _ => league_feeds(sport, year, s, copy, over, fresh),
     }
+}
+
+/// Formula 1's finishing orders, a page at a time: the races' and the sprints'.
+const F1_ORDERS: [(&str, &str); 2] = [("results", "results"), ("sprints", "sprint")];
+const PAGE: usize = 100;
+
+/// Every line of those pages, by its round, or none while a page is missing.
+fn f1_orders(year: i64, name: &str, of: &str, copy: Copy) -> Option<Vec<(String, Value)>> {
+    let mut out = Vec::new();
+    let mut pages = 1;
+    let mut n = 0;
+    while n < pages {
+        let v = json(copy, &format!("f1-{name}{n}-{year}"))?;
+        pages = id(&v["MRData"]["total"]).parse::<usize>().unwrap_or(0).div_ceil(PAGE);
+        for race in list(&v["MRData"]["RaceTable"]["Races"]) {
+            let key = format!("f1:{}:{}", id(&race["season"]), id(&race["round"]));
+            out.extend(list(&race[of]).iter().map(|r| (key.clone(), r.clone())));
+        }
+        n += 1;
+    }
+    Some(out)
 }
 
 const MOTOGP: &str = "https://api.pulselive.motogp.com/motogp/v1/results";
@@ -161,7 +183,9 @@ fn league_feeds(sport: &Sport, year: i64, s: &Season, copy: Copy, over: bool, fr
 /// The leaders' headings and who is under each.
 fn boards(key: &str, year: i64, copy: Copy) -> Vec<(String, Vec<Value>)> {
     let v = json(copy, &format!("leaders-{key}-{year}")).unwrap_or_default();
-    list(&v["categories"]).iter().filter(|c| !list(&c["leaders"]).is_empty()).take(BOARDS).filter_map(|c| Some((owned(&c["displayName"])?, list(&c["leaders"]).iter().take(LEADERS).cloned().collect()))).collect()
+    // Football's come twice, by total and by match.
+    let mut seen = HashSet::new();
+    list(&v["categories"]).iter().filter(|c| !list(&c["leaders"]).is_empty() && seen.insert(text(&c["displayName"]))).take(BOARDS).filter_map(|c| Some((owned(&c["displayName"])?, list(&c["leaders"]).iter().take(LEADERS).cloned().collect()))).collect()
 }
 
 /// An award's winner; an all-star team has five.
@@ -174,8 +198,19 @@ pub fn add(sport: &Sport, year: i64, s: &mut Season, copy: Copy) {
     match sport.key {
         "f1" => f1(year, s, copy),
         "motogp" => motogp(year, s, copy),
-        key if sport.is_card() => champions(key, s, copy),
+        _ if sport.is_card() => {}
         _ if super::season::by_rounds(sport) => {
+            let v = json(copy, &format!("{}-y{year}", sport.key)).unwrap_or_default();
+            for e in list(&v["events"]) {
+                let Some(r) = s.rounds.iter_mut().find(|r| r.key == format!("{}:{}", sport.key, id(&e["id"])) && r.over) else { continue };
+                let mut first: Vec<(i64, String)> = list(&e["competitions"]).last().map_or(&[][..], |c| list(&c["competitors"])).iter().filter_map(|c| Some((c["order"].as_i64().filter(|n| (1..=3).contains(n))?, owned(&c["athlete"]["displayName"])?))).collect();
+                first.sort();
+                // An order that isn't the finish has another in front.
+                r.podium = first.into_iter().map(|f| f.1).collect();
+                if r.podium.first() != r.winner.as_ref() {
+                    r.podium.clear();
+                }
+            }
             for t in &mut s.tables {
                 count(t, &s.rounds, false);
             }
@@ -219,60 +254,53 @@ fn count(t: &mut Table, rounds: &[Round], poles: bool) {
 }
 
 fn f1(year: i64, s: &mut Season, copy: Copy) {
-    let names = |file: &str, of: &str| -> HashMap<String, String> {
-        let v = json(copy, &format!("f1-{file}-{year}")).unwrap_or_default();
-        list(&v["MRData"]["RaceTable"]["Races"]).iter().filter_map(|r| Some((format!("f1:{}:{}", id(&r["season"]), id(&r["round"])), owned(&r[of][0]["Driver"]["familyName"])?))).collect()
-    };
-    let (second, third, pole, fastest) = (names("second", "Results"), names("third", "Results"), names("pole", "QualifyingResults"), names("fastest", "Results"));
+    let results = f1_orders(year, "results", "Results", copy);
+    let sprints = f1_orders(year, "sprints", "SprintResults", copy);
+    let poles = json(copy, &format!("f1-pole-{year}")).unwrap_or_default();
+    let poles: HashMap<String, String> = list(&poles["MRData"]["RaceTable"]["Races"]).iter().filter_map(|r| Some((format!("f1:{}:{}", id(&r["season"]), id(&r["round"])), owned(&r["QualifyingResults"][0]["Driver"]["familyName"])?))).collect();
     for r in &mut s.rounds {
-        r.podium = [r.winner.as_ref(), second.get(&r.key), third.get(&r.key)].into_iter().map_while(|n| n.cloned()).collect();
-        (r.pole, r.fastest) = (pole.get(&r.key).cloned(), fastest.get(&r.key).cloned());
+        let mine = |keep: &dyn Fn(&Value) -> bool| results.iter().flatten().filter(|x| x.0 == r.key && keep(&x.1)).filter_map(|x| owned(&x.1["Driver"]["familyName"])).collect::<Vec<_>>();
+        // They come in their order.
+        r.podium = mine(&|x| ["1", "2", "3"].contains(&text(&x["position"]).unwrap_or("")));
+        r.fastest = mine(&|x| x["FastestLap"]["rank"] == "1").pop();
+        r.pole = poles.get(&r.key).cloned();
     }
-    let v = json(copy, &format!("f1-run-{year}")).unwrap_or_default();
-    let teams: Vec<(String, String)> = list(&v["children"][1]["standings"]["entries"]).iter().filter_map(|e| Some((owned(&e["team"]["displayName"])?, owned(&e["team"]["color"])?))).collect();
-    // "Red Bull" there is "Red Bull Racing" here, and "Haas" "Haas F1 Team".
-    let colour = |team: &str| {
-        let words = |t: &str| ascii(t).split_whitespace().next().map(str::to_string);
-        teams.iter().find(|t| ascii(&t.0) == ascii(team)).or_else(|| teams.iter().find(|t| words(&t.0) == words(team))).map(|t| t.1.clone())
-    };
+    if let Some(t) = s.tables.first_mut() {
+        count(t, &s.rounds, true);
+    }
+    let went = json(copy, &format!("f1-run-{year}")).unwrap_or_default();
+    let went = &went["children"][0]["standings"]["entries"];
+    let held: Vec<&Round> = s.rounds.iter().filter(|r| results.iter().flatten().any(|x| x.0 == r.key)).collect();
+    // ESPN's short names for them, in the same order: "AUS", "CHN".
+    let short: Vec<String> = list(&went[0]["stats"]).iter().filter(|s| s["played"] == true).filter_map(|s| owned(&s["abbreviation"])).collect();
+    let rounds: Vec<String> = if short.len() == held.len() { short } else { (1..=held.len()).map(|n| n.to_string()).collect() };
+    let mut runs = Vec::new();
     for (n, t) in s.tables.iter_mut().enumerate() {
-        if n == 0 {
-            count(t, &s.rounds, true);
-        }
-        let entries = list(&v["children"][n]["standings"]["entries"]);
-        let mut run = Run::default();
         t.about.resize(t.rows.len(), About::default());
+        let mut run = Run { rounds: rounds.clone(), lines: Vec::new() };
         for ((who, values), about) in t.rows.iter().zip(&mut t.about) {
             let name = who.names.first().cloned().unwrap_or_default();
-            about.colour = colour(if n == 0 { about.note.as_deref().unwrap_or("") } else { &name });
-            let total: Option<f64> = values.last().and_then(|p| p.parse().ok());
-            let points = |e: &Value| list(&e["stats"]).iter().filter(|s| s["played"] == true).filter_map(|s| s["value"].as_f64()).collect::<Vec<f64>>();
-            // A driver goes by their three letters, a team by its name or, with nobody else on as many, its points.
-            let mine: Vec<&Value> = entries.iter().filter(|e| if n == 0 { who.short.is_some() && who.short.as_deref() == text(&e["athlete"]["abbreviation"]) } else { Some(points(e).iter().sum::<f64>()) == total }).collect();
-            let [e] = mine[..] else { continue };
             if n == 0 {
-                about.photo = text(&e["athlete"]["id"]).map(|id| headshot("rpm", id));
+                let e = list(went).iter().find(|e| who.short.is_some() && who.short.as_deref() == text(&e["athlete"]["abbreviation"]));
+                about.photo = e.and_then(|e| text(&e["athlete"]["id"])).map(|id| format!("https://a.espncdn.com/combiner/i?img=/i/headshots/rpm/players/full/{id}.png&w=350&h=254"));
             }
-            let each = points(e);
-            // Points taken away since, or a race left out: a line that ends elsewhere than the table is no help.
+            let mine = |x: &Value| if n == 0 { who.short.is_some() && who.short.as_deref() == text(&x["Driver"]["code"]) } else { text(&x["Constructor"]["name"]) == Some(&name) };
+            let each: Vec<f64> = held.iter().map(|r| results.iter().chain(&sprints).flatten().filter(|x| x.0 == r.key && mine(&x.1)).filter_map(|x| text(&x.1["points"])?.parse::<f64>().ok()).sum()).collect();
+            // Points taken away since: a line that ends elsewhere than the table is no help.
+            let total: Option<f64> = values.last().and_then(|p| p.parse().ok());
             if run.lines.len() < LINES && Some(each.iter().sum::<f64>()) == total {
-                if run.rounds.is_empty() {
-                    run.rounds = list(&e["stats"]).iter().filter(|s| s["played"] == true).filter_map(|s| owned(&s["abbreviation"])).collect();
-                }
-                run.lines.push(Line { name, short: who.short.clone(), colour: about.colour.clone(), points: summed(&each) });
+                run.lines.push(Line { name, short: who.short.clone(), points: summed(&each) });
             }
         }
-        run.lines.retain(|l| l.points.len() == run.rounds.len());
-        s.runs.push(run);
+        runs.push(run);
+    }
+    if sprints.is_some() && !held.is_empty() {
+        s.runs = runs;
     }
 }
 
 fn summed(each: &[f64]) -> Vec<f64> {
     each.iter().scan(0.0, |sum, p| { *sum += p; Some(*sum) }).collect()
-}
-
-fn headshot(of: &str, id: &str) -> String {
-    format!("https://a.espncdn.com/combiner/i?img=/i/headshots/{of}/players/full/{id}.png&w=350&h=254")
 }
 
 /// MotoGP's championship, added up from its races and sprints.
@@ -298,7 +326,6 @@ fn motogp(year: i64, s: &mut Season, copy: Copy) {
                 let place = r["position"].as_i64().unwrap_or(0);
                 let rider = riders.entry(name.clone()).or_default();
                 rider.team = owned(&r["team"]["name"]).unwrap_or_default();
-                rider.short = name.split_whitespace().last().unwrap_or("").chars().take(3).collect::<String>().to_uppercase();
                 *rider.each.entry(at).or_default() += r["points"].as_f64().unwrap_or(0.0);
                 if *race && (1..=3).contains(&place) {
                     rider.podiums += 1;
@@ -321,6 +348,13 @@ fn motogp(year: i64, s: &mut Season, copy: Copy) {
     let whole = |r: &Rider| summed(&(0..held.len()).map(|n| r.each.get(&n).copied().unwrap_or(0.0)).collect::<Vec<_>>());
     let show = |p: f64| if p.fract() == 0.0 { format!("{p:.0}") } else { p.to_string() };
     let mut all: Vec<(String, Rider, Vec<f64>)> = riders.into_iter().map(|(n, r)| { let w = whole(&r); (n, r, w) }).collect();
+    // By family name, with an initial where two share it.
+    let family = |n: &str| n.split_once(' ').map_or(n, |n| n.1).to_string();
+    let names: Vec<String> = all.iter().map(|a| family(&a.0)).collect();
+    for (name, r, _) in &mut all {
+        let mine = family(name);
+        r.short = if names.iter().filter(|n| **n == mine).count() > 1 { format!("{}. {mine}", name.chars().next().unwrap_or(' ')) } else { mine };
+    }
     let total = |w: &[f64]| w.last().copied().unwrap_or(0.0);
     all.sort_by(|a, b| total(&b.2).total_cmp(&total(&a.2)).then(b.1.wins.cmp(&a.1.wins)).then(a.0.cmp(&b.0)));
     let mut teams: HashMap<String, Vec<f64>> = HashMap::new();
@@ -331,7 +365,7 @@ fn motogp(year: i64, s: &mut Season, copy: Copy) {
     let mut teams: Vec<_> = teams.into_iter().collect();
     teams.sort_by(|a, b| total(&b.1).total_cmp(&total(&a.1)).then(a.0.cmp(&b.0)));
     let side = |name: &str, short: Option<&str>| Side { names: vec![name.into()], short: short.map(str::to_string), ..Default::default() };
-    let line = |name: &str, short: Option<&str>, w: &[f64]| Line { name: name.into(), short: short.map(str::to_string), colour: None, points: w.to_vec() };
+    let line = |name: &str, short: Option<&str>, w: &[f64]| Line { name: name.into(), short: short.map(str::to_string), points: w.to_vec() };
     s.runs = vec![
         Run { rounds: held.clone(), lines: all.iter().take(LINES).map(|(n, r, w)| line(n, Some(&r.short), w)).collect() },
         Run { rounds: held, lines: teams.iter().take(LINES).map(|(n, w)| line(n, None, w)).collect() },
@@ -406,31 +440,6 @@ fn people(key: &str, year: i64, s: &mut Season, copy: Copy) {
     }
 }
 
-/// A card sport's champions by weight, and its best of any weight.
-fn champions(key: &str, s: &mut Season, copy: Copy) {
-    let v = json(copy, &format!("ranks-{key}")).unwrap_or_default();
-    let of = |r: &Value, what: Option<String>| {
-        let a = &r["athlete"];
-        Some(Honour { what, name: owned(&a["displayName"])?, value: owned(&r["recordSummary"]), note: None, photo: text(&a["id"]).map(|id| headshot("mma", id)), logo: None })
-    };
-    let mut titles = Vec::new();
-    for r in list(&v["rankings"]) {
-        let name = text(&r["name"]).unwrap_or("");
-        if let Some((weight, _)) = name.split_once(" Division Champion") {
-            titles.extend(list(&r["ranks"]).first().and_then(|x| of(x, Some(weight.into()))));
-        } else if let Some((who, _)) = name.split_once(" Pound for Pound") {
-            let rows: Vec<Honour> = list(&r["ranks"]).iter().filter_map(|x| of(x, None)).take(5).collect();
-            if !rows.is_empty() {
-                s.boards.push(Board { name: format!("{who} pound for pound"), rows });
-            }
-        }
-    }
-    if !titles.is_empty() {
-        s.boards.insert(0, Board { name: "Champions now".into(), rows: titles });
-    }
-}
-
-
 #[cfg(test)]
 mod tests {
     use super::super::events::{sport_by_key, utc};
@@ -446,20 +455,21 @@ mod tests {
     #[test]
     fn a_championship_is_told_race_by_race() {
         let races = |of: &str, who: [&str; 2]| json!({"MRData": {"RaceTable": {"Races": (1..3).map(|n| json!({"season": "2026", "round": n.to_string(), "raceName": format!("Place {n} Grand Prix"), "date": format!("2026-03-0{n}"), "time": "04:00:00Z", of: [{"Driver": {"familyName": who[n - 1]}}]})).collect::<Vec<_>>()}}});
+        let order = |of: &str, each: [[(&str, &str, u32); 3]; 2]| json!({"MRData": {"total": "6", "RaceTable": {"Races": each.iter().enumerate().map(|(n, o)| json!({"season": "2026", "round": (n + 1).to_string(), of: o.iter().enumerate().map(|(p, x)| json!({"position": (p + 1).to_string(), "points": x.2.to_string(), "Driver": {"code": x.0, "familyName": x.1}, "Constructor": {"name": "Red Bull"}, "FastestLap": {"rank": (p + 1).to_string()}})).collect::<Vec<_>>()})).collect::<Vec<_>>()}}});
         let driver = |given: &str, family: &str, code: &str, points: &str| json!({"points": points, "Driver": {"givenName": given, "familyName": family, "code": code}, "Constructors": [{"name": "Red Bull"}]});
-        let went = |code: &str, id: &str, each: [f64; 2]| json!({"athlete": {"id": id, "abbreviation": code}, "stats": [{"name": "rank"}, {"abbreviation": "AUS", "played": true, "value": each[0]}, {"abbreviation": "BRN", "played": false, "value": 0}, {"abbreviation": "CHN", "played": true, "value": each[1]}]});
+        let went = |code: &str, id: &str, each: [u32; 2]| json!({"athlete": {"id": id, "abbreviation": code}, "stats": [{"name": "rank"}, {"abbreviation": "AUS", "played": true, "value": each[0]}, {"abbreviation": "BRN", "played": false, "value": 0}, {"abbreviation": "CHN", "played": true, "value": each[1]}]});
         let copy = files(vec![
-            ("f1-2026", races("none", ["", ""])), ("f1-won-2026", races("Results", ["Pérez", "Norris"])), ("f1-second-2026", races("Results", ["Norris", "Pérez"])), ("f1-third-2026", races("Results", ["Albon", "Albon"])),
+            ("f1-2026", races("none", ["", ""])), ("f1-won-2026", races("Results", ["Pérez", "Norris"])), ("f1-results0-2026", order("Results", [[("PER", "Pérez", 25), ("NOR", "Norris", 18), ("ALB", "Albon", 15)], [("NOR", "Norris", 20), ("PER", "Pérez", 18), ("ALB", "Albon", 15)]])), ("f1-sprints0-2026", json!({"MRData": {"total": "0", "RaceTable": {"Races": []}}})),
             ("f1-pole-2026", races("QualifyingResults", ["Norris", "Norris"])),
             ("f1-drivers-2026", json!({"MRData": {"StandingsTable": {"StandingsLists": [{"DriverStandings": [driver("Sergio", "Pérez", "PER", "43"), driver("Lando", "Norris", "NOR", "40")]}]}}})),
-            ("f1-run-2026", json!({"children": [{"standings": {"entries": [went("NOR", "7", [18.0, 25.0]), went("PER", "8", [25.0, 18.0])]}}, {"standings": {"entries": [{"team": {"displayName": "Red Bull Racing", "color": "0000ff"}, "stats": []}]}}]})),
+            ("f1-run-2026", json!({"children": [{"standings": {"entries": [went("NOR", "7", [18, 20]), went("PER", "8", [25, 18])]}}]})),
         ]);
         let s = season(sport_by_key("f1").unwrap(), 2026, &copy, utc("2026-12-27T00:00Z").unwrap());
         assert_eq!((s.rounds[0].podium.clone(), s.rounds[1].pole.as_deref()), (vec!["Pérez".into(), "Norris".into(), "Albon".into()], Some("Norris")));
         let t = &s.tables[0];
         assert_eq!((t.columns.clone(), t.rows[0].1.clone(), t.rows[1].1.clone()), (vec!["Wins", "Podiums", "Poles", "PTS"], vec!["1".into(), "2".into(), "0".into(), "43".to_string()], vec!["1".into(), "2".into(), "2".into(), "40".to_string()]));
-        assert_eq!((t.about[0].note.as_deref(), t.about[0].colour.as_deref()), (Some("Red Bull"), Some("0000ff")));
-        // Norris's 43 there isn't his 40 here: no line for him.
+        assert_eq!((t.about[0].note.as_deref(), t.about[0].photo.as_ref().is_some_and(|p| p.contains("/8.png"))), (Some("Red Bull"), true));
+        // Norris's 38 in the races isn't his 40 in the table: no line for him.
         assert_eq!((s.runs[0].rounds.clone(), s.runs[0].lines.iter().map(|l| (l.name.as_str(), l.points.clone())).collect::<Vec<_>>()), (vec!["AUS".to_string(), "CHN".into()], vec![("Sergio Pérez", vec![25.0, 43.0])]));
         let fact = |what: &str| s.facts.iter().find(|f| f.what == what).map(|f| (f.who.clone(), f.note.clone().unwrap()));
         assert_eq!((fact("Won by"), fact("Most wins"), fact("Most poles")), (Some(("Sergio Pérez".into(), "3 points".into())), Some(("Sergio Pérez and Lando Norris".into(), "1".into())), Some(("Lando Norris".into(), "2".into()))));

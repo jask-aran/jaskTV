@@ -315,7 +315,34 @@ pub(crate) struct Seen { pub ok: bool, pub badge: String, pub kbps: i64 }
 
 #[derive(Clone, Default, Deserialize)]
 #[serde(default)]
-pub(crate) struct Table { pub name: String, pub columns: Vec<String>, pub rows: Vec<(Team, Vec<String>)>, #[serde(skip)] pub teams: Vec<(Club, Vec<String>)> }
+pub(crate) struct Table { pub name: String, pub columns: Vec<String>, pub rows: Vec<(Team, Vec<String>)>, pub about: Vec<RowNote>, #[serde(skip)] pub teams: Vec<(Club, Vec<String>)> }
+
+/// More of a table's row: a driver's team, or what a place in it is worth and that place's colour.
+#[derive(Clone, Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct RowNote { pub note: Option<String>, pub colour: Option<String>, pub photo: Option<String> }
+
+/// A championship's points after each round, for its table's first few.
+#[derive(Clone, Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct Run { pub rounds: Vec<String>, pub lines: Vec<RunLine> }
+
+#[derive(Clone, Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct RunLine { pub name: String, pub short: Option<String>, pub points: Vec<f64> }
+
+#[derive(Clone, Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct Fact { pub what: String, pub who: String, pub note: Option<String> }
+
+/// A league's top scorers, or its awards.
+#[derive(Clone, Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct Board { pub name: String, pub rows: Vec<Honour> }
+
+#[derive(Clone, Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct Honour { pub what: Option<String>, pub name: String, pub value: Option<String>, pub note: Option<String>, pub photo: Option<String>, pub logo: Option<String> }
 
 impl Table {
     pub(crate) fn read(mut self) -> Self { self.teams = std::mem::take(&mut self.rows).into_iter().map(|(s, v)| (s.club(), v)).collect(); self }
@@ -324,7 +351,7 @@ impl Table {
 /// A sport's season (`/api/live/season`), as core's `Season` has it.
 #[derive(Default, Deserialize)]
 #[serde(default)]
-pub(crate) struct SeasonFeed { label: String, rounds: Vec<Round>, parts: Vec<Part>, tables: Vec<Table>, bracket: Vec<Vec<Option<SeriesFeed>>>, series: Vec<SeriesFeed>, champions: Vec<Champion>, pub partial: bool }
+pub(crate) struct SeasonFeed { label: String, rounds: Vec<Round>, parts: Vec<Part>, tables: Vec<Table>, bracket: Vec<Vec<Option<SeriesFeed>>>, series: Vec<SeriesFeed>, champions: Vec<Champion>, runs: Vec<Run>, facts: Vec<Fact>, boards: Vec<Board>, pub partial: bool }
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
@@ -333,7 +360,7 @@ struct SeriesFeed { round: String, sides: Vec<Team>, won: Option<usize>, end: i6
 #[derive(Clone, Default, Deserialize)]
 #[serde(default)]
 pub(crate) struct Round {
-    pub title: String, pub note: Option<String>, pub start: i64, pub end: i64, pub over: bool, pub winner: Option<String>, pub venue: Option<String>, pub photo: Option<String>, pub faces: Vec<String>,
+    pub title: String, pub note: Option<String>, pub start: i64, pub end: i64, pub over: bool, pub winner: Option<String>, pub podium: Vec<String>, pub venue: Option<String>, pub photo: Option<String>, pub faces: Vec<String>,
     /// Its circuit, as a path to draw or a picture of it.
     pub outline: Option<String>, pub map: Option<String>,
     /// The outline ready to draw, large and, with a thicker line, small.
@@ -367,13 +394,14 @@ pub(crate) struct Champion { pub name: String, pub logo: Option<String>, pub not
 pub(crate) struct Series { pub round: String, pub sides: Vec<Club>, pub won: Option<usize>, pub end: i64 }
 
 #[derive(Clone, Default)]
-pub(crate) struct Season { pub label: String, pub rounds: Vec<Round>, pub parts: Vec<Part>, pub tables: Vec<Table>, pub bracket: Vec<Vec<Option<Series>>>, pub series: Vec<Series>, pub champions: Vec<Champion> }
+pub(crate) struct Season { pub label: String, pub rounds: Vec<Round>, pub parts: Vec<Part>, pub tables: Vec<Table>, pub bracket: Vec<Vec<Option<Series>>>, pub series: Vec<Series>, pub champions: Vec<Champion>, pub runs: Vec<Run>, pub facts: Vec<Fact>, pub boards: Vec<Board> }
 
 impl SeasonFeed {
     pub(crate) fn read(self) -> Season {
         let series = |x: SeriesFeed| Series { round: x.round, sides: x.sides.into_iter().map(Team::club).collect(), won: x.won, end: x.end };
         let champions = self.champions.into_iter().map(|x| Champion { logo: logo_path(x.logo), ..x }).collect();
-        Season { label: self.label, rounds: self.rounds.into_iter().map(Round::drawn).collect(), parts: self.parts, tables: self.tables.into_iter().map(Table::read).collect(), bracket: self.bracket.into_iter().map(|r| r.into_iter().map(|x| x.map(series)).collect()).collect(), series: self.series.into_iter().map(series).collect(), champions }
+        let boards = self.boards.into_iter().map(|b| Board { rows: b.rows.into_iter().map(|h| Honour { logo: logo_path(h.logo), ..h }).collect(), ..b }).collect();
+        Season { runs: self.runs, facts: self.facts, boards, label: self.label, rounds: self.rounds.into_iter().map(Round::drawn).collect(), parts: self.parts, tables: self.tables.into_iter().map(Table::read).collect(), bracket: self.bracket.into_iter().map(|r| r.into_iter().map(|x| x.map(series)).collect()).collect(), series: self.series.into_iter().map(series).collect(), champions }
     }
 }
 
