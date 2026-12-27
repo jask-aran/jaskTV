@@ -335,6 +335,31 @@ pub(crate) struct RunLine { pub name: String, pub short: Option<String>, pub poi
 #[serde(default)]
 pub(crate) struct Fact { pub what: String, pub who: String, pub note: Option<String> }
 
+/// One round on its own page (`/api/live/round`), as the engine's `round::Detail` has it.
+#[derive(Clone, Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct RoundDetail { pub sessions: Vec<RoundSession>, pub order: Vec<Finisher>, pub winners: Vec<PastWinner>, pub bouts: Vec<Bout>, pub partial: bool }
+
+#[derive(Clone, Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct RoundSession { pub name: String, pub start: i64 }
+
+#[derive(Clone, Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct Finisher { pub name: String, pub team: Option<String>, pub note: Option<String>, pub points: Option<String> }
+
+#[derive(Clone, Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct PastWinner { pub year: String, pub name: String, pub team: Option<String> }
+
+#[derive(Clone, Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct Bout { pub weight: Option<String>, pub sides: Vec<Fighter>, pub won: Option<usize>, pub how: Option<String> }
+
+#[derive(Clone, Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct Fighter { pub name: String, pub record: Option<String>, pub photo: Option<String> }
+
 /// A league's top scorers, or its awards.
 #[derive(Clone, Default, Deserialize)]
 #[serde(default)]
@@ -360,7 +385,7 @@ struct SeriesFeed { round: String, sides: Vec<Team>, won: Option<usize>, end: i6
 #[derive(Clone, Default, Deserialize)]
 #[serde(default)]
 pub(crate) struct Round {
-    pub title: String, pub note: Option<String>, pub start: i64, pub end: i64, pub over: bool, pub winner: Option<String>, pub podium: Vec<String>, pub last_winner: Option<String>, pub portrait: Option<String>, pub credit: Option<String>, pub venue: Option<String>, pub photo: Option<String>, pub faces: Vec<String>,
+    pub title: String, pub note: Option<String>, pub start: i64, pub end: i64, pub over: bool, pub winner: Option<String>, pub podium: Vec<String>, pub pole: Option<String>, pub fastest: Option<String>, pub last_winner: Option<String>, pub portrait: Option<String>, pub credit: Option<String>, pub venue: Option<String>, pub photo: Option<String>, pub faces: Vec<String>,
     /// Its circuit, as a path to draw or a picture of it.
     pub outline: Option<String>, pub map: Option<String>,
     /// The outline ready to draw, large and, with a thicker line, small.

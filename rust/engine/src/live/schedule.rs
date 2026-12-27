@@ -73,7 +73,7 @@ pub fn month_feeds(sport: &Sport, first: i64) -> Vec<Feed> {
     let before = compact(first - 1);
     let feed = |name: String, url: String| Feed { name, url, fresh_minutes: 360 };
     match (sport.key, sport.espn) {
-        ("f1" | "motogp", _) => feeds(sport, first * DAY),
+        ("f1" | "motogp", _) => super::season::calendar_feeds(sport, y),
         ("cricket", _) => {
             let url = "https://site.web.api.espn.com/apis/v2/scoreboard/header?sport=cricket&dates=";
             // By the day: asked for a month ESPN stops at 300 matches, and for one some way off it fails.
@@ -107,6 +107,8 @@ fn compact(day: i64) -> String {
 pub fn parse(sport: &Sport, text: &[u8], now: i64) -> Option<Vec<SportEvent>> {
     let v: Value = serde_json::from_slice(text).ok()?;
     Some(match (sport.key, sport.shape) {
+        // ESPN has a year's times months before Jolpica does.
+        ("f1", _) if v["events"].is_array() => racing(sport, &v),
         ("f1", _) => formula1(&v, now),
         ("motogp", _) => motogp(&v),
         ("cricket", _) => cricket(sport, &v, now),
@@ -629,7 +631,15 @@ pub(super) fn racing(sport: &Sport, v: &Value) -> Vec<SportEvent> {
         let sessions = list(&event["competitions"]);
         for c in sessions {
             let Some(start) = text(&c["date"]).and_then(utc) else { continue };
-            let session = text(&c["type"]["abbreviation"]).unwrap_or("Race");
+            let session = match (sport.key, text(&c["type"]["abbreviation"]).unwrap_or("Race")) {
+                ("f1", "FP1") => "Practice 1",
+                ("f1", "FP2") => "Practice 2",
+                ("f1", "FP3") => "Practice 3",
+                ("f1", "SS") => "Sprint qualifying",
+                ("f1", "SR") => "Sprint",
+                ("f1", "Qual") => "Qualifying",
+                (_, s) => s,
+            };
             let mut word_groups = vec![
                 vec![sport.label.to_string(), league_name.to_string()],
                 vec![place.to_string(), name.to_string()],
@@ -1061,7 +1071,8 @@ mod tests {
         let month = |key| month_feeds(sport_by_key(key).unwrap(), utc("2027-01-01T00:00Z").unwrap() / DAY).into_iter().map(|f| f.name).collect::<Vec<_>>();
         assert_eq!(month("nba"), ["nba-m202701", "nba-20261231"]);
         assert_eq!(month("tennis"), ["tennis-atp-m202701", "tennis-wta-m202701"]);
-        assert_eq!(month("f1"), ["f1-2027"]);
+        // Its second is read only where the first has none of the times.
+        assert_eq!(month("f1"), ["f1-2027", "f1-y2027"]);
         let cricket = month("cricket");
         assert_eq!((cricket.len(), cricket[0].as_str(), cricket[31].as_str()), (32, "cricket-20261231", "cricket-20270131"));
     }

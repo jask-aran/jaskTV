@@ -165,6 +165,9 @@ pub(crate) struct Guide {
     season_table: usize,
     /// The round the pointer is over on the year's lines: its sport, how many seasons back, and which.
     over: Option<(String, i64, usize)>,
+    /// The round whose page shows, over the season or whatever it was opened from; and what each has beyond its season.
+    round: Option<season::Opened>,
+    round_details: HashMap<(String, i64, usize), (f64, Option<RoundDetail>)>,
     /// The round the pointer is over on a championship's chart.
     run_at: Option<usize>,
     seasons: HashMap<(String, i64), (f64, Option<Season>)>,
@@ -395,6 +398,7 @@ impl Guide {
     /// Back to the tab, with nothing open over it.
     pub(crate) fn close(&mut self) {
         self.close_picker();
+        self.round = None;
         while self.back() {}
     }
 
@@ -1143,6 +1147,11 @@ impl Guide {
             self.span = Span::Season;
             for x in rest.split(':').filter(|x| !x.is_empty()) { match x.parse() { Ok(n) => self.season_back = n, Err(_) => self.only = Some(x.to_string()) } }
         }
+        // "round:<sport>:<seasons back>:<which>".
+        if let Some(rest) = page.strip_prefix("round:") {
+            let x: Vec<&str> = rest.split(':').collect();
+            if let [sport, back, n] = x[..] { self.round = Some(season::Opened { at: (sport.into(), back.parse().unwrap_or(0), n.parse().unwrap_or(0)), ..Default::default() }); (self.span, self.only) = (Span::Season, Some(sport.into())); }
+        }
         // "month:<months ahead>:<day of it>": the Month view, with that day open.
         if let Some(rest) = page.strip_prefix("month") {
             let mut n = rest.split(':').skip(1).filter_map(|x| x.parse::<i64>().ok());
@@ -1165,7 +1174,7 @@ impl State {
         let g = &mut self.live;
         g.sheet = None;
         g.close_picker();
-        if matches!(v, View::Sport | View::Tv | View::Guide) { g.came.clear(); g.view = v; } else { g.leave(tx); g.open(v); }
+        if matches!(v, View::Sport | View::Tv | View::Guide) { g.came.clear(); g.round = None; g.view = v; } else { g.leave(tx); g.open(v); }
         land(tx, match &g.view {
             View::Sport => "live-tab-0".into(), View::Tv => "live-tab-1".into(), View::Guide => "live-tab-2".into(),
             View::Game(id) => g.event(id).map_or("live-back", sport::landing).into(),
@@ -1181,6 +1190,7 @@ impl State {
 
     /// One step back inside Live TV, with a remote back where it was; false on a tab.
     pub(crate) fn live_back(&mut self, tx: &mut Tx) -> bool {
+        if self.live.view == View::Sport && self.close_round(tx) { return true; }
         if !self.live.back() { return false; }
         if let Some((key, y)) = self.live.came.pop() {
             land(tx, key);
@@ -1203,6 +1213,7 @@ impl State {
         if matches!(self.live.tab(), View::Sport) && self.live.span == Span::Season && self.live.sport.loaded { self.load_seasons(); }
         if matches!(self.live.tab(), View::Sport) && self.live.span == Span::Week && self.live.sport.loaded { self.load_next_rounds(); }
         if desktop_layout() && matches!(self.live.tab(), View::Sport) && self.live.sport.loaded { self.load_ahead(); }
+        self.load_round();
         self.load_open_game();
         let g = &mut self.live;
         if matches!(g.tab(), View::Tv) && !g.tv_pending && clock >= g.tv_at { self.load_tv(); }
@@ -1839,6 +1850,18 @@ mod tests {
         rt.pointer_up(r[0] + 9.0, r[1] + 9.0);
         for _ in 0..5 { rt.frame(1.0 / 60.0); }
         assert!(rt.state.live.span == Span::Season && rt.presented("round-1").is_some());
+        // A race a month off opens on a page of its own, with its sessions, and Back is the season again.
+        let start = rt.state.live.now + 30 * DAY;
+        rt.state.live.round_details.insert(("f1".into(), 0, 1), (f64::MAX, Some(RoundDetail { sessions: vec![RoundSession { name: "Qualifying".into(), start }, RoundSession { name: "Race".into(), start: start + DAY }], ..Default::default() })));
+        let r = rt.presented("round-1").unwrap().0;
+        rt.pointer_move(r[0] + 9.0, r[1] + 9.0);
+        rt.pointer_down(r[0] + 9.0, r[1] + 9.0);
+        rt.pointer_up(r[0] + 9.0, r[1] + 9.0);
+        for _ in 0..5 { rt.frame(1.0 / 60.0); }
+        assert!(rt.presented("round-hero").is_some() && rt.presented("session-at-1").is_some() && rt.presented("round-2").is_none());
+        rt.update(|s, tx| { assert!(s.live_back(tx)); });
+        for _ in 0..5 { rt.frame(1.0 / 60.0); }
+        assert!(rt.presented("round-hero").is_none() && rt.presented("round-1").is_some());
     }
 
     /// A championship: its table, the first ten until the rest are asked for, and how it went; the pointer over a round
@@ -1908,13 +1931,20 @@ mod tests {
             // Its months are over it.
             assert_eq!(rt.presented("season-track").is_some(), size.0 > 1000.0);
             // A phone opens with the next one, across it.
-            let (round, week) = if size.0 > 1000.0 { ("round-1", -9) } else { ("season-next", 0) };
-            let r = rt.presented(round).expect("a round").0;
-            rt.pointer_move(r[0] + 12.0, r[1] + 12.0);
-            rt.pointer_down(r[0] + 12.0, r[1] + 12.0);
-            rt.pointer_up(r[0] + 12.0, r[1] + 12.0);
-            for _ in 0..10 { rt.frame(1.0 / 60.0); }
-            assert!(rt.state.live.span == Span::Week && rt.state.live.week == week);
+            let press = |rt: &mut rune::Runtime<State>, key: &str| {
+                let r = rt.presented(key).unwrap_or_else(|| panic!("no {key}")).0;
+                rt.pointer_move(r[0] + 12.0, r[1] + 12.0);
+                rt.pointer_down(r[0] + 12.0, r[1] + 12.0);
+                rt.pointer_up(r[0] + 12.0, r[1] + 12.0);
+                for _ in 0..10 { rt.frame(1.0 / 60.0); }
+            };
+            press(&mut rt, if size.0 > 1000.0 { "round-1" } else { "season-next" });
+            assert!(rt.presented("round-hero").is_some() && rt.state.live.span == Span::Season);
+            // One that's over has its week, for whatever there is to watch of it.
+            if size.0 > 1000.0 {
+                press(&mut rt, "round-week");
+                assert!(rt.presented("round-hero").is_none() && rt.state.live.span == Span::Week && rt.state.live.week == -9);
+            }
         }
     }
 
