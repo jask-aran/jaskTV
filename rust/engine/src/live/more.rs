@@ -375,7 +375,7 @@ fn motogp(year: i64, s: &mut Season, copy: Copy) {
         Table { name: "Teams".into(), columns: vec!["PTS"], rows: teams.iter().map(|(n, w)| (side(n, None), vec![show(total(w))])).collect(), about: Vec::new() },
     ];
     if s.rounds.iter().all(|r| r.over) {
-        s.champions = s.tables.iter().filter_map(|t| t.rows.first()).map(|(who, v)| super::season::Champion { name: who.names[0].clone(), logo: None, note: v.last().map(|p| format!("{p} points")) }).collect();
+        s.champions = s.tables.iter().filter_map(|t| t.rows.first()).map(|(who, v)| super::season::Champion { name: who.names[0].clone(), note: v.last().map(|p| format!("{p} points")), ..Default::default() }).collect();
     }
 }
 

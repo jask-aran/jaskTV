@@ -388,7 +388,7 @@ pub(crate) struct Part { pub name: String, pub start: i64, pub end: i64 }
 
 #[derive(Clone, Default, Deserialize)]
 #[serde(default)]
-pub(crate) struct Champion { pub name: String, pub logo: Option<String>, pub note: Option<String> }
+pub(crate) struct Champion { pub name: String, pub logo: Option<String>, pub note: Option<String>, pub photo: Option<String>, pub cut: bool, pub credit: Option<String> }
 
 #[derive(Clone, Default)]
 pub(crate) struct Series { pub round: String, pub sides: Vec<Club>, pub won: Option<usize>, pub end: i64 }

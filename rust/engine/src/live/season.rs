@@ -92,6 +92,10 @@ pub struct Champion {
     pub name: String,
     pub logo: Option<String>,
     pub note: Option<String>,
+    /// Their picture, cut out of its background or not, and who took it.
+    pub photo: Option<String>,
+    pub cut: bool,
+    pub credit: Option<String>,
 }
 
 /// Its season is rounds one after another, not a table of teams.
@@ -457,13 +461,16 @@ pub fn season(sport: &Sport, year: i64, copy: &dyn Fn(&str) -> Option<Vec<u8>>, 
         let first = |t: &Table| {
             let (side, values) = t.rows.first()?;
             let points = t.columns.iter().position(|c| *c == "PTS").and_then(|n| values.get(n)).map(|n| format!("{n} points"));
-            Some(Champion { name: side.names.first()?.clone(), logo: side.logo.clone(), note: points })
+            Some(Champion { name: side.names.first()?.clone(), logo: side.logo.clone(), note: points, ..Default::default() })
         };
         let champions = if over { tables.iter().filter_map(first).collect() } else { Vec::new() };
         // Before its first round a season's table is everyone on nothing.
         let begun = rounds.iter().any(|r| r.over);
         let mut out = Season { label: year.to_string(), rounds, tables: if begun { tables } else { Vec::new() }, champions, ..Default::default() };
         super::more::add(sport, year, &mut out, copy);
+        if let (Some(c), Some(photo)) = (out.champions.first_mut(), out.tables.first().and_then(|t| t.about.first()?.photo.clone())) {
+            (c.photo, c.cut) = (Some(photo), true);
+        }
         if sport.shape == Shape::Meeting {
             let full = |of: &Season, name: &String| of.tables.first().and_then(|t| t.rows.iter().filter_map(|r| r.0.names.first()).find(|n| super::more::same(n, name))).unwrap_or(name).clone();
             let names: Vec<Option<String>> = out.rounds.iter().map(|r| r.winner.as_ref().map(|w| full(&out, w))).collect();
@@ -490,11 +497,11 @@ pub fn season(sport: &Sport, year: i64, copy: &dyn Fn(&str) -> Option<Vec<u8>>, 
         Some((s, w)) => {
             let (us, them) = (&s.sides[w], &s.sides[1 - w]);
             let score = |s: &Side| s.score.clone().unwrap_or_default();
-            vec![Champion { name: name(us), logo: us.logo.clone(), note: Some(format!("{}: beat {} {}–{}", s.round, name(them), score(us), score(them))) }]
+            vec![Champion { name: name(us), logo: us.logo.clone(), note: Some(format!("{}: beat {} {}–{}", s.round, name(them), score(us), score(them))), ..Default::default() }]
         }
         // A league without playoffs is won by its table.
         None if over && table.len() == 1 && parts.len() == 1 => {
-            table[0].rows.first().map(|(s, _)| Champion { name: name(s), logo: s.logo.clone(), note: None }).into_iter().collect()
+            table[0].rows.first().map(|(s, _)| Champion { name: name(s), logo: s.logo.clone(), ..Default::default() }).into_iter().collect()
         }
         None => Vec::new(),
     };

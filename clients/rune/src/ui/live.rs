@@ -1872,18 +1872,20 @@ mod tests {
             });
             let show = |rt: &mut rune::Runtime<State>, only: Option<&str>| { rt.update(|s, tx| { s.live.only = only.map(str::to_string); s.live.span = Span::Season; tx.instant(); }); for _ in 0..5 { rt.frame(1.0 / 60.0); } };
             show(&mut rt, None);
-            assert_eq!(["lane-f1", "lane-nba", "soon-f1"].map(|k| rt.presented(k).is_some()), [size.0 > 1000.0; 3]);
+            assert_eq!(["lane-f1", "lane-nba", "soon-f1"].map(|k| rt.presented(k).is_some()), [size.0 > 1000.0, size.0 > 1000.0, true]);
             show(&mut rt, Some("nba"));
             assert!(rt.presented(if size.0 > 1000.0 { "series-1-0" } else { "series-0" }).is_some());
             show(&mut rt, Some("f1"));
             // Its months are over it, and last year's table: this one's isn't here.
             assert_eq!(rt.presented("season-track").is_some(), size.0 > 1000.0);
-            let r = rt.presented("round-1").expect("a round").0;
+            // A phone opens with the next one, across it.
+            let (round, week) = if size.0 > 1000.0 { ("round-1", -9) } else { ("season-next", 0) };
+            let r = rt.presented(round).expect("a round").0;
             rt.pointer_move(r[0] + 12.0, r[1] + 12.0);
             rt.pointer_down(r[0] + 12.0, r[1] + 12.0);
             rt.pointer_up(r[0] + 12.0, r[1] + 12.0);
             for _ in 0..10 { rt.frame(1.0 / 60.0); }
-            assert!(rt.state.live.span == Span::Week && rt.state.live.week == -9);
+            assert!(rt.state.live.span == Span::Week && rt.state.live.week == week);
         }
     }
 

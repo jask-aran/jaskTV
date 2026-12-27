@@ -200,7 +200,7 @@ fn turns(s: &State) -> El {
 /// A phone's way between its week and the month or season.
 fn calendar(s: &State) -> El {
     let on = s.live.span != Span::Week;
-    el().key(if on { "sport-span-Week" } else { "sport-span-Month" }).size(44.0, 58.0).radius(13.0).center().cursor(Cursor::Pointer).label(if on { "Back to the week" } else { "Show the month" })
+    el().key(if on { "sport-span-Week" } else { "sport-span-Month" }).size(44.0, if on { 40.0 } else { 58.0 }).radius(13.0).center().cursor(Cursor::Pointer).label(if on { "Back to the week" } else { "Show the month" })
         .fill(if on { c(PAPER) } else { white(0.0) }).press_fill(if on { white(0.8) } else { white(0.16) }).child(icon(&icons::CALENDAR, 21.0).color(if on { Color::BLACK } else { c(0xC9C5C0) }))
         .stop().on_press(move |s: &mut State, tx: &mut Tx| { s.live.span = if on { Span::Week } else { Span::Month }; (s.live.week, s.live.month_day) = (0, None); tx.scroll_to_y("page", 0.0); tx.instant(); })
 }
@@ -1099,11 +1099,14 @@ fn week_bars(s: &State, p: Page) -> Option<El> {
 fn now_card(s: &State, e: Ev, w: f32) -> El {
     let (id, p) = (e.id.clone(), s.live_width());
     let score = e.score();
-    let size = match score.as_ref().map_or(0, |x| x.chars().count()) { 0..=7 => 34.0, 8..=10 => 26.0, _ => 19.0 };
+    // A long score needs the room beside it.
+    let long = score.as_ref().map_or(0, |x| x.chars().count());
+    let size = match long { 0..=7 => 34.0, 8..=10 => 25.0, _ => 19.0 };
+    let badge = if long > 7 { 62.0 } else { 76.0 };
     let mid = col().center().gap(5.0).shrink().child(label(score.unwrap_or_else(|| "Live".into()), size, 800.0, Color::WHITE))
         .children(e.detail_long.clone().or_else(|| e.detail.clone()).or_else(|| e.session.clone()).map(|d| label(d, 13.0, 600.0, white(0.92)).wrap().max_lines(2).align(Align::Center).max_w(130.0)));
     let mut faces = row().w_full().h(128.0).px(22.0).items_center().justify_between();
-    faces = if let [a, b] = e.sides.as_slice() { faces.child(crest(s, a, 76.0, 76.0)).child(mid).child(crest(s, b, 76.0, 76.0)) }
+    faces = if let [a, b] = e.sides.as_slice() { faces.gap(8.0).child(crest(s, a, badge, badge)).child(mid).child(crest(s, b, badge, badge)) }
         else { faces.justify_center().gap(18.0).children(s.live.sport_info(&e.sport).and_then(|i| i.logo.as_deref()).map(|l| image(s, Some(l), 80.0, 50.0))).child(mid) };
     let mut words = col().grow(1.0).shrink().gap(3.0).child(label(e.title.clone(), 16.0, 700.0, Color::WHITE).wrap().max_lines(2))
         .child(label(e.having().unwrap_or_else(|| not_there(s).into()), 13.0, 500.0, white(0.75)).truncate());

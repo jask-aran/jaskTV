@@ -382,7 +382,7 @@ impl WhatsOn {
     /// Downloads the schedules whose copies are out of date, a few at a time: a week of a league is nine of them.
     fn fetch(&self, feeds: &[Feed], failed: &mut HashMap<String, Instant>) {
         let due: Vec<&Feed> = feeds.iter().filter(|f| !self.fresh(f) && !resting(failed, &f.name)).collect();
-        failed.extend(download_all(&self.dir, &due).into_iter().map(|name| (name, Instant::now())));
+        failed.extend(download_all(&self.dir, &due, &[2]).into_iter().map(|name| (name, Instant::now())));
     }
 
     // ---- Venues' pictures ----------------------------------------------------------------------------------------
@@ -518,7 +518,7 @@ impl WhatsOn {
         going.extend(due.iter().map(|f| f.name.clone()));
         let (dir, refused, going) = (self.dir.clone(), self.refused.clone(), self.going.clone());
         std::thread::spawn(move || {
-            let failed = download_all(&dir, &due.iter().collect::<Vec<_>>());
+            let failed = download_all(&dir, &due.iter().collect::<Vec<_>>(), PATIENCE);
             refused.lock().unwrap().extend(failed.into_iter().map(|name| (name, Instant::now())));
             going.lock().unwrap().retain(|name| !due.iter().any(|f| f.name == *name));
         });
@@ -555,20 +555,31 @@ impl WhatsOn {
         looking
     }
 
-    /// Gives rounds whose place has no photograph their winner's. Whether some are still being looked for.
-    fn portraits(&self, rounds: &mut [season::Round]) -> bool {
+    /// Gives rounds whose place has no photograph their winner's, and a champion theirs. Whether some are still being
+    /// looked for.
+    fn portraits(&self, sport: &jasktv_engine::live::events::Sport, found: &mut season::Season) -> bool {
         const PEOPLE: &str = "people-photos";
         let file = self.dir.with_file_name("people-photos.json");
         let known: HashMap<String, Photo> = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         let now = now_ms();
         let mut due = std::collections::BTreeSet::new();
-        for r in rounds.iter_mut().filter(|r| r.photo.is_none()) {
-            let Some(name) = &r.by else { continue };
-            match known.get(name) {
-                Some(p) if p.url.is_some() => (r.portrait, r.credit) = (p.url.as_deref().map(crate::images::web), p.credit.clone()),
-                Some(p) if now - p.at < 30 * DAY => {}
-                _ => { due.insert(name.clone()); }
+        let mut of = |name: &String| match known.get(name) {
+            Some(p) if p.url.is_some() => (p.url.as_deref().map(crate::images::web), p.credit.clone()),
+            Some(p) if now - p.at < 30 * DAY => (None, None),
+            _ => {
+                due.insert(name.clone());
+                (None, None)
             }
+        };
+        for r in found.rounds.iter_mut().filter(|r| r.photo.is_none()) {
+            if let Some(name) = r.by.clone() {
+                (r.portrait, r.credit) = of(&name);
+            }
+        }
+        match found.champions.first_mut().filter(|_| sport.shape == events::Shape::Meeting) {
+            Some(c) if c.photo.is_none() => (c.photo, c.credit) = of(&c.name.clone()),
+            Some(c) => c.photo = c.photo.take().map(|u| crate::images::web(&u)),
+            None => {}
         }
         let resting = resting(&self.refused.lock().unwrap(), PEOPLE);
         if due.is_empty() || resting || !self.going.lock().unwrap().insert(PEOPLE.into()) {
@@ -576,7 +587,8 @@ impl WhatsOn {
         }
         let (going, refused) = (self.going.clone(), self.refused.clone());
         std::thread::spawn(move || {
-            match people_photos(&due.into_iter().take(50).collect::<Vec<_>>()) {
+            let due: Vec<String> = due.into_iter().take(50).collect();
+            match patiently(&[15, 60, 180], || people_photos(&due)) {
                 Ok(found) => {
                     let mut known = known;
                     known.extend(found);
@@ -617,7 +629,7 @@ impl WhatsOn {
                 if next.is_empty() {
                     break;
                 }
-                let failed = download_all(&dir, &next.iter().collect::<Vec<_>>());
+                let failed = download_all(&dir, &next.iter().collect::<Vec<_>>(), PATIENCE);
                 refused.lock().unwrap().extend(failed.into_iter().map(|name| (name, Instant::now())));
                 next = due(&found);
             }
@@ -656,7 +668,7 @@ impl WhatsOn {
         let mut found = season::season(sport, year, &copy, now);
         missing |= self.deepen(sport, year, &found);
         missing |= self.dress(&mut found.rounds);
-        missing |= self.portraits(&mut found.rounds);
+        missing |= self.portraits(sport, &mut found);
         let photos = found.boards.iter_mut().flat_map(|b| &mut b.rows).map(|h| &mut h.photo).chain(found.tables.iter_mut().flat_map(|t| &mut t.about).map(|a| &mut a.photo));
         photos.for_each(|p| *p = p.take().map(|u| crate::images::web(&u)));
         let mut v = json!(found);
@@ -864,15 +876,40 @@ fn kept(dir: &std::path::Path, feed: &Feed) -> PathBuf {
     dir.join(format!("{}.json", feed.name))
 }
 
+/// Held by whoever is asking a site that takes few requests at a time.
+static SLOWLY: Mutex<()> = Mutex::new(());
+
+/// The seconds between tries where nobody is waiting for the answer.
+const PATIENCE: &[u64] = &[3, 10, 30];
+
+/// Asks again, after so many seconds each time, where the answer is that we've asked too often.
+fn patiently<T>(waits: &[u64], ask: impl Fn() -> Result<T, String>) -> Result<T, String> {
+    for wait in waits {
+        match ask() {
+            Err(e) if e.ends_with("answered 429") || e.contains("ratelimited") || e.contains("too-busy") => std::thread::sleep(Duration::from_secs(*wait)),
+            done => return done,
+        }
+    }
+    ask()
+}
+
 /// Downloads schedules, four at a time; the names of those that wouldn't come.
-fn download_all(dir: &std::path::Path, feeds: &[&Feed]) -> Vec<String> {
+fn download_all(dir: &std::path::Path, feeds: &[&Feed], waits: &[u64]) -> Vec<String> {
     let next = std::sync::atomic::AtomicUsize::new(0);
     let refused = Mutex::new(Vec::new());
     std::thread::scope(|scope| {
         for _ in 0..feeds.len().min(4) {
             scope.spawn(|| {
                 while let Some(feed) = feeds.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    match download(&feed.url, 8 << 20) {
+                    match patiently(waits, || {
+                        // It takes four requests a second and no more, whoever asks.
+                        let _turn = feed.url.contains("//api.jolpi.ca/").then(|| {
+                            let turn = SLOWLY.lock().unwrap_or_else(|e| e.into_inner());
+                            std::thread::sleep(Duration::from_millis(300));
+                            turn
+                        });
+                        download(&feed.url, 8 << 20)
+                    }) {
                         Ok(text) => save(&kept(dir, feed), &text),
                         Err(e) => {
                             eprintln!("live: {} schedule: {e}", feed.name);
