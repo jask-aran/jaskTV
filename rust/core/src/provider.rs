@@ -266,6 +266,13 @@ impl Provider {
             .collect()
     }
 
+    /// Whether every playlist's film and show lists are here, or were tried for and wouldn't come.
+    pub fn vod_lists_in(&self) -> bool {
+        let state = self.state.lock().unwrap().clone();
+        let tried = |id: &str| state.get(id).is_some_and(|s| s.last_error.is_some());
+        self.vod_sources().iter().all(|s| ["get_vod_streams", "get_series"].iter().all(|a| self.cached_file(s, a).is_some() || tried(&format!("{s}/{a}"))))
+    }
+
     /// Each playlist's key and name, for showing its lists.
     pub fn names(&self) -> std::collections::HashMap<String, String> {
         self.playlists()
@@ -1357,8 +1364,9 @@ impl Provider {
         // Inside a client: the list as a jaskTV server in the account already has it (seconds over the home
         // network), else the provider.
         let held = if self.link.in_app() { self.content_stamp(&p.key, action) } else { None };
+        let mut server = None;
         let from_server = if self.link.in_app() {
-            self.link.servers().into_iter().find_map(|(base, secret)| {
+            self.link.servers().into_iter().filter(|(base, _)| !out_of_reach(base)).find_map(|(base, secret)| {
                 let a = ureq::AgentBuilder::new()
                     .timeout_connect(Duration::from_secs(2))
                     .timeout(Duration::from_secs(600))
@@ -1370,7 +1378,15 @@ impl Provider {
                 if let Some((_, hex)) = &held {
                     ask = ask.set("If-None-Match", &format!("\"{hex}\""));
                 }
-                let r = ask.call().ok()?;
+                let r = match ask.call() {
+                    Ok(r) => r,
+                    Err(ureq::Error::Transport(_)) => {
+                        AWAY.lock().unwrap().insert(base, Instant::now());
+                        return None;
+                    }
+                    Err(_) => return None,
+                };
+                server = self.link.server_name(&base);
                 eprintln!(
                     "provider ({}): {action}: {} at {base}",
                     p.name,
@@ -1419,7 +1435,8 @@ impl Provider {
         let mut out =
             std::io::BufWriter::new(std::fs::File::create(&tmp).map_err(|e| e.to_string())?);
         // Hash while copying: the stamp costs no extra read of a tens-of-MB list.
-        let mut reader = crate::list_body(resp).take(1 << 30);
+        let job = shown_as(action).map(|t| crate::jobs::doing(t, server.as_deref().unwrap_or(&p.name)));
+        let mut reader = crate::jobs::Counted { inner: crate::list_body(resp).take(1 << 30), job: job.as_ref(), of: previous_bytes, read: 0 };
         let (bytes, hex) = copy_hashing(&mut reader, &mut out)
             .map_err(|e| format!("download cut off: {}", e.kind()))?;
         out.flush().map_err(|e| e.to_string())?;
@@ -1467,6 +1484,25 @@ impl Provider {
         }
         Ok((bytes, items, changed))
     }
+}
+
+/// Servers that couldn't be reached, and when: not tried again for a minute, so a device away from home doesn't wait for
+/// each of them before every list.
+static AWAY: std::sync::LazyLock<Mutex<std::collections::HashMap<String, Instant>>> = std::sync::LazyLock::new(Default::default);
+
+fn out_of_reach(base: &str) -> bool {
+    AWAY.lock().unwrap().get(base).is_some_and(|at| at.elapsed() < Duration::from_secs(60))
+}
+
+/// A list as someone waiting for it knows it. The short ones aren't waited for.
+fn shown_as(action: &str) -> Option<&'static str> {
+    Some(match action {
+        "get_live_streams" => "Live channels",
+        "get_vod_streams" => "Films",
+        "get_series" => "Shows",
+        GUIDE => "TV guide",
+        _ => return None,
+    })
 }
 
 /// A list just made: (bytes, items, whether it changed).

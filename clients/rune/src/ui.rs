@@ -4,6 +4,7 @@
 pub(crate) mod live;
 pub(crate) mod settings;
 mod sign_in;
+mod syncing;
 pub(crate) mod tv_metrics;
 mod tv;
 
@@ -14,7 +15,7 @@ use rune::{
 use std::borrow::Cow;
 
 use crate::components::{
-    carousel, carousel_at, carousel_at_keys, carousel_keys, carousel_keys_virtual, downloads_popover, frost, glass,
+    carousel, carousel_at, carousel_at_keys, carousel_keys, carousel_keys_virtual, downloads_popover, frost, glass, glass_circle_holding,
     glass_circle, glass_circle_in_page, glass_flat, glass_live, glass_live_art, glass_live_available,
     glass_menu, glass_sheet, grid, grid_columns, grid_row, hero_wash_with,
     shelf_virtual_eligible, GLASS, GLASS_REDUCED_TRANSPARENCY,
@@ -1537,6 +1538,11 @@ fn top_shade(header: bool) -> El {
         .child(el().w_full().h(h / 2.0).gradient(ink.alpha(0.55), ink.alpha(0.0)))
 }
 
+/// The top of a page, which moves the window. Over the page, which would otherwise take the press.
+fn drag_strip(left: f32) -> El {
+    el().key("drag").pin(Some(left), Some(0.0), Some(140.0), None).h(header()).window_drag()
+}
+
 fn browse(s: &State, w: f32, h: f32) -> El {
     // Signing in is optional: the sign-in page only opens on purpose (welcome / Settings), and the
     // welcome only until something is configured (see State::welcome_shown).
@@ -1555,7 +1561,7 @@ fn browse(s: &State, w: f32, h: f32) -> El {
         return if s.tv_keys && on_tv() { page.child(tv::tv_keyboard(s, w)) } else { page };
     }
     if s.welcome_shown() {
-        return welcome_page(s, w, h).tv_scope();
+        return welcome_page(s, w, h).children(desktop_layout().then(|| drag_strip(0.0))).tv_scope();
     }
     // Desktop pages scroll behind the header, all but the Live guide, whose controls and time ruler stay put below it.
     settings::lay_out(w);
@@ -1693,13 +1699,7 @@ fn browse(s: &State, w: f32, h: f32) -> El {
             .gradient(black(0.0), black(0.6)).inert());
     }
     // The top strip moves the window (Windows' caption buttons sit over its right end).
-    let mut root = root
-        .child(
-            el().key("drag")
-                .pin(Some(page_start()), Some(0.0), Some(140.0), None)
-                .h(header())
-                .window_drag(),
-        );
+    let mut root = root.child(drag_strip(page_start()));
     #[cfg(not(target_os = "android"))]
     let mut root = if forced_phone() {
         // Phone-layout test override (JASKTV_PHONE=1): same bars() chrome as Android, no sidebar.
@@ -1776,6 +1776,10 @@ fn browse(s: &State, w: f32, h: f32) -> El {
                     .on_press(|s: &mut State| s.downloads_open = false))
                 .child(downloads_popover(s, anchor, side, align, width));
         }
+    }
+    if s.syncing_open && desktop_layout() {
+        root = root.child(el().key("syncing-catch").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).on_press(|s: &mut State| s.syncing_open = false))
+            .child(syncing::panel(s));
     }
     // The show-wide Sources overview sits under the per-episode sheet: shown only while that sheet
     // is closed, so picking an episode (or dismissing its sheet) moves between the two. The season
@@ -2250,7 +2254,8 @@ fn desktop_header(s: &State, w: f32) -> El {
     });
     let available = (w - page_start() - 32.0).max(0.0);
     let search_width = (available * 0.43).clamp(110.0, 400.0);
-    let mut tools = row().gap(10.0).items_center().child(el().w(search_width).shrink().child(search_field(s)));
+    let mut tools = row().gap(10.0).items_center().child(el().w(search_width).shrink().child(search_field(s)))
+        .children(syncing::button(s, SEARCH_H).map(|b| b.live_opacity(&s.desktop_header_opacity)));
     #[cfg(engine)]
     if net::embedded() && crate::stage() == 'h' {
         tools = tools.child(glass_circle(&icons::TV, "Devices", SEARCH_H).key("nav-devices")
@@ -4821,6 +4826,7 @@ fn search_page(s: &State, w: f32) -> El {
 fn home_dest_page(s: &State, w: f32, _h: f32) -> El {
     let mut page = col().w_full().pt(page_header() + 8.0).pb(48.0).gap(12.0);
     if (cfg!(target_os = "android") || forced_phone()) && !on_tv() { page = page.child(el().pl(page_start() + content_inset()).pr(right_pad()).child(dest_heading(&icons::HOME, "Home"))); }
+    page = page.children(syncing::settling(s).map(|b| row().w_full().pl(page_start() + content_inset()).pr(right_pad()).child(b)));
     page = personal_sections(s, None, page, w, None);
     // Newest 24 without cloning or sorting the whole combined catalogue: keep a bounded,
     // descending-by-added list of references (stable for equal timestamps, as the old full
@@ -4865,7 +4871,7 @@ fn home_dest_page(s: &State, w: f32, _h: f32) -> El {
             carousel_keys(s, "recently-added".into(), keys.clone(), cards)
         };
         page = page.child(col().key(line).w_full().gap(8.0).child(heading).child(carousel_el));
-    } else if s.watching.is_empty() && s.library.as_ref().is_none_or(|lib| lib.watchlist.is_empty()) {
+    } else if !s.syncing.settling && s.watching.is_empty() && s.library.as_ref().is_none_or(|lib| lib.watchlist.is_empty()) {
         let note = if s.library.is_none() { "Loading your viewing activity…" } else { "Nothing to watch yet. Browse Movies or Shows to get started." };
         page = page.child(label(note, 15.0, 400.0, c(DIM)).wrap().max_w((w - page_start() - content_inset() - right_pad()).max(120.0)).pl(page_start() + content_inset()));
     }

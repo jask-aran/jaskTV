@@ -24,7 +24,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{BufRead, Read, Write};
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -37,6 +37,10 @@ pub struct Shared {
     provider: Arc<Provider>,
     file: PathBuf,
     state: Mutex<Value>,
+    /// Copying the account's matches was tried since the last sign-in, whether or not there were any.
+    tried: AtomicBool,
+    /// The sign-in the two above and who builds were last worked out for.
+    seen: AtomicU64,
 }
 
 fn rank(role: &str) -> i64 {
@@ -65,6 +69,8 @@ impl Shared {
             provider,
             file,
             state: Mutex::new(state),
+            tried: AtomicBool::new(false),
+            seen: AtomicU64::new(0),
         })
     }
 
@@ -79,6 +85,25 @@ impl Shared {
     fn set_cursor(&self, k: &str, v: i64) {
         self.state.lock().unwrap()["cursors"][k] = json!(v);
         self.save();
+    }
+
+    /// Whether what turns the playlists' names into titles is here: this core makes it, or has the account's, or there
+    /// was none to be had.
+    pub fn matched(&self) -> bool {
+        // Signed out, a device builds for itself; whether it does for the account it just joined isn't known yet.
+        if self.seen.load(Ordering::SeqCst) != self.link.sign_in_epoch() {
+            return false;
+        }
+        if self.matcher.may_match.load(Ordering::SeqCst) || self.tried.load(Ordering::SeqCst) {
+            return true;
+        }
+        let sources = self.provider.vod_sources();
+        if sources.is_empty() {
+            return self.link.read_once();
+        }
+        let state = self.state.lock().unwrap();
+        let copied = |s: &String| state["cursors"].as_object().is_some_and(|c| c.keys().any(|k| k.ends_with(&format!(":{s}"))));
+        sources.iter().all(copied)
     }
 
     /// Who builds, as last read: (holder id, holder name).
@@ -125,6 +150,7 @@ impl Shared {
                 followed = Instant::now() - Duration::from_secs(600);
                 published = Instant::now() - Duration::from_secs(600);
                 following_done = false;
+                self.tried.store(false, Ordering::SeqCst);
                 catchup_until = Instant::now() + Duration::from_secs(300);
                 eprintln!("shared: signed in — publishing/following the match table now");
             }
@@ -142,6 +168,7 @@ impl Shared {
                     }
                 );
             }
+            self.seen.store(epoch, Ordering::SeqCst);
             if building
                 && self.link.file_access().is_some()
                 && published.elapsed() >= Duration::from_secs(10 * 60)
@@ -169,6 +196,7 @@ impl Shared {
                     });
                 }
                 self.matcher.followed.store(all, Ordering::Relaxed);
+                self.tried.store(true, Ordering::SeqCst);
             }
             // Every minute; every 5 s only until the first follow pass (a fresh sign-in copies the
             // matches at once). While building, `followed` never updates, so keying off its elapsed
@@ -179,7 +207,8 @@ impl Shared {
             // five minutes, and it ends as soon as the first follow lands or this core builds.
             let fast_catchup =
                 Instant::now() < catchup_until && !following_done && !building;
-            std::thread::sleep(Duration::from_secs(
+            // A sign-in ends the wait: signed out this device builds, so it was a minute.
+            let wait = Duration::from_secs(
                 if fast_catchup {
                     5
                 } else if following_done || building || self.embedded_android() {
@@ -187,7 +216,11 @@ impl Shared {
                 } else {
                     5
                 },
-            ));
+            );
+            let slept = Instant::now();
+            while slept.elapsed() < wait && self.link.sign_in_epoch() == epoch {
+                std::thread::sleep(Duration::from_millis(500));
+            }
         }
     }
 
@@ -379,7 +412,7 @@ impl Shared {
                 else {
                     continue;
                 };
-                let (rows, now) = self.import(resp.into_reader(), source)?;
+                let (rows, now) = self.import(resp.into_reader(), source, &name, self.cursor(&k) == 0)?;
                 if let Some(n) = now {
                     self.set_cursor(&k, n);
                 }
@@ -419,7 +452,7 @@ impl Shared {
                 .ok_or("the snapshot is missing")?;
             let plain =
                 crypto::open_bytes(&key, "blob", file, &sealed).map_err(|e| e.0.to_string())?;
-            let (rows, _) = self.import(GzDecoder::new(&plain[..]), source)?;
+            let (rows, _) = self.import(GzDecoder::new(&plain[..]), source, "your account", at == 0)?;
             at = upto;
             self.set_cursor(&k, at);
             eprintln!("shared: copied {rows} rows from the account's snapshot ({file})");
@@ -428,8 +461,10 @@ impl Shared {
     }
 
     /// Reads bulk chunk lines into the matcher (replacing rows: they're the builder's). (rows, the copy's "now").
-    fn import(&self, reader: impl Read, source: &str) -> Result<(usize, Option<i64>), String> {
+    /// `whole`: it's the table, not what changed in it, which takes long enough to be told of.
+    fn import(&self, reader: impl Read, source: &str, from: &str, whole: bool) -> Result<(usize, Option<i64>), String> {
         let mut rows = 0;
+        let job = whole.then(|| crate::jobs::doing("Titles, posters and ratings", crate::jobs::known_as(from)));
         for line in std::io::BufReader::with_capacity(1 << 16, reader).lines() {
             let line = line.map_err(|e| e.to_string())?;
             if line.trim().is_empty() {
@@ -440,6 +475,9 @@ impl Shared {
                 return Ok((rows, chunk["now"].as_i64()));
             }
             rows += self.matcher.import_chunk(source, &chunk, true);
+            if let Some(j) = &job {
+                j.say(format!("{} thousand", rows / 1000), None);
+            }
         }
         Ok((rows, None))
     }

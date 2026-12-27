@@ -145,7 +145,7 @@ pub(super) fn recovery(s: &State, code: &str, w: f32, h: f32) -> El {
 
 fn screen(body: El, h: f32) -> El {
     el().w_full().h_full().fill(c(CANVAS))
-        .child(el().key("drag").pin(Some(0.0), Some(0.0), Some(140.0), None).h(header()).window_drag())
         .child(col().key("sign-scroll").w_full().h_full().scroll(ScrollSpec { stick_bottom: false })
             .child(col().w_full().min_h(h).items_center().justify_center().py(if on_tv() { 14.0 } else { 40.0 }).px(24.0).child(body)))
+        .children(desktop_layout().then(|| drag_strip(0.0)))
 }

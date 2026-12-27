@@ -299,10 +299,19 @@ fn glass_circle_with(i: &'static rune::Icon, help: &str, size: f32) -> El {
 }
 
 fn glass_circle_of(i: &'static rune::Icon, help: &str, size: f32, live: bool) -> El {
+    glass_circle_around(icon(i, size * 0.46).color(c(0xF4F1ED)), help, size, live)
+}
+
+/// [`glass_circle`] with something other than an icon in it.
+pub fn glass_circle_holding(face: El, help: &str, size: f32) -> El {
+    glass_circle_around(face, help, size, true)
+}
+
+fn glass_circle_around(face: El, help: &str, size: f32, live: bool) -> El {
     glass_material_with(el().size(size, size).radius(size / 2.0).center(), GlassKind::Transparent, 16.0, 0.55, live)
         .hover_fill(white(0.2)).cursor(Cursor::Pointer).help(help)
         .tv().focus_fill(white(0.24))
-        .child(icon(i, size * 0.46).color(c(0xF4F1ED)))
+        .child(face)
 }
 
 /// A frosted badge over a poster (Android's PosterFrost, badge tone): on desktop Frosted/Clear

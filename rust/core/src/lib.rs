@@ -17,6 +17,7 @@ mod flight;
 mod handoff;
 mod home;
 mod images;
+mod jobs;
 mod library;
 mod media;
 mod update;

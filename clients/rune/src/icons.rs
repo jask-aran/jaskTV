@@ -69,3 +69,7 @@ pub static QUALITY_4K: Icon = Icon::svg("jasktv-quality-4k", r#"<svg viewBox="34
 pub static QUALITY_FHD: Icon = Icon::svg("jasktv-quality-fhd", r#"<svg viewBox="0 0 176 54"><path fill="currentColor" fill-rule="evenodd" d="M0 0H49V11H17V23H45V34H17V54H0ZM56 0H73V21H99V0H116V54H99V33H73V54H56ZM124 0H146C164 0 176 11 176 27C176 43 164 54 146 54H124ZM141 11V43H146C156 43 159 37 159 27C159 17 156 11 146 11Z"/></svg>"#);
 pub static QUALITY_HD: Icon = Icon::svg("jasktv-quality-hd", r#"<svg viewBox="56 0 120 54"><path fill="currentColor" fill-rule="evenodd" d="M56 0H73V21H99V0H116V54H99V33H73V54H56ZM124 0H146C164 0 176 11 176 27C176 43 164 54 146 54H124ZM141 11V43H146C156 43 159 37 159 27C159 17 156 11 146 11Z"/></svg>"#);
 icon!(GEAR, r#"<circle cx="12" cy="12" r="3" stroke="currentColor" stroke-width="1.7" fill="none"/><path d="M12 3.5l1.6 2.2 2.7-.6.6 2.7 2.2 1.6-1.2 2.6 1.2 2.6-2.2 1.6-.6 2.7-2.7-.6L12 20.5l-1.6-2.2-2.7.6-.6-2.7-2.2-1.6 1.2-2.6-1.2-2.6 2.2-1.6.6-2.7 2.7.6z" stroke="currentColor" stroke-width="1.7" fill="none" stroke-linejoin="round"/>"#);
+
+// A ring, and a third of it from the top.
+icon!(RING, r#"<circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="3" fill="none"/>"#);
+icon!(RING_PART, r#"<path d="M12 3A9 9 0 0 1 19.79 16.5" stroke="currentColor" stroke-width="3" stroke-linecap="round" fill="none"/>"#);

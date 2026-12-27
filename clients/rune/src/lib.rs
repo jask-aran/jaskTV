@@ -491,6 +491,23 @@ pub struct Account {
     pub save_recovery: bool,
 }
 
+/// What the core is doing in the background (`/api/syncing`).
+#[derive(Clone, Default, serde::Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Syncing {
+    pub jobs: Vec<SyncJob>,
+    /// This device signed in moments ago and is still getting its library.
+    pub settling: bool,
+}
+
+#[derive(Clone, Default, serde::Deserialize, PartialEq)]
+#[serde(default)]
+pub struct SyncJob { pub title: String, pub from: String, pub detail: String, pub progress: Option<f64>, pub seconds: u64 }
+
+impl Syncing {
+    pub fn busy(&self) -> bool { self.settling || !self.jobs.is_empty() }
+}
+
 /// Where signing in has got to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SignStep {
@@ -972,6 +989,10 @@ pub struct State {
     /// the poll re-asks playlists/settings/library at the waiting cadence (see
     /// [ACCOUNT_SYNC_SECS]). 0: no window open.
     account_sync_until: f64,
+    pub syncing: Syncing,
+    pub syncing_open: bool,
+    syncing_at: f64,
+    syncing_asked: bool,
     pub email: TextEdit,
     pub password: TextEdit,
     pub sign_in_note: Option<String>,
@@ -4377,6 +4398,26 @@ impl State {
         }
     }
 
+    /// What's going on in the background. Asked often only while something is.
+    fn load_syncing(&mut self, now: f64) {
+        self.syncing_at = now;
+        self.syncing_asked = true;
+        net::get(&self.handle, "/api/syncing", |s: &mut State, r: Result<Syncing, String>, tx| {
+            s.syncing_asked = false;
+            let Ok(new) = r else { return };
+            if s.syncing == new { return; }
+            // The device has its library now: its own answers instead of the ones it was lent.
+            let settled = s.syncing.settling && !new.settling;
+            s.syncing = new;
+            if settled {
+                s.load_home(0, tx.clock());
+                s.load_home(1, tx.clock());
+                s.load_library();
+                s.load_owned();
+            }
+        });
+    }
+
     pub fn load_library(&mut self) {
         self.library_request += 1;
         let request = self.library_request;
@@ -7726,6 +7767,12 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let every = if waiting { if now < 10.0 { 0.5 } else { 3.0 } } else { 30.0 };
     // A wake of its own: nothing else may redraw an empty Home.
     if waiting { tx.wake_after(std::time::Duration::from_secs_f64(every)); }
+    if s.play.is_none() && s.account.is_some() {
+        let soon = syncing || s.syncing.busy() || s.syncing_open;
+        let every = if soon { 1.0 } else { 15.0 };
+        if !s.syncing_asked && now - s.syncing_at >= every { s.load_syncing(now); }
+        if soon { tx.wake_after(std::time::Duration::from_secs_f64(every)); }
+    }
     if now - s.account_at > every {
         s.account_at = now;
         // The account server didn't say how it signs people in: asked again.
@@ -9282,7 +9329,7 @@ fn first_state(handle: AppHandle<State>, prefs: prefs::Prefs, prefs_note: Option
         live: Default::default(),
         dest: Dest::Home,
         query: TextEdit::new(""),
-        account: None, account_at: -10.0, account_sync_until: 0.0, email: TextEdit::new(""), password: TextEdit::new("").secure(),
+        account: None, account_at: -10.0, account_sync_until: 0.0, syncing: Default::default(), syncing_open: false, syncing_at: -30.0, syncing_asked: false, email: TextEdit::new(""), password: TextEdit::new("").secure(),
         sign_in_note: None, signing_in: false, sign_step: SignStep::Email, sign_codes: None, sign_code: TextEdit::new(""), sign_recovery: TextEdit::new(""), sign_password: false, sign_has_password: false, sign_up_open: false, sign_asked: 0, recovery: None, recovery_copied: false, show_sign_in: false, pending_open_url: None,
         playlists: None, playlist_note: None, adding_playlist: false, pl_kind: 0,
         pl_name: TextEdit::new(""), pl_url: TextEdit::new(""), pl_user: TextEdit::new(""),

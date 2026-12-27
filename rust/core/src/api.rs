@@ -53,6 +53,10 @@ pub struct Api {
     jellyfin: jellyfin::Jellyfin,
     remote_media: remote_media::RemoteMedia,
     warm: warm::Warmer,
+    /// Whether the index was built with everything it's made from: false while a device that just signed in gets it.
+    whole: AtomicBool,
+    /// The sign-in that is getting it, and since when.
+    begun: Mutex<(u64, Instant)>,
     series_loads: crate::flight::Flights<Arc<Value>>,
     /// Files whose details are being read for a page: whoever else asks meanwhile shares the answer.
     probe_loads: crate::flight::Flights<Value>,
@@ -961,6 +965,8 @@ impl Api {
             jellyfin: jellyfin::Jellyfin::new(dir.clone()),
             remote_media: remote_media::RemoteMedia::new(dir.join("remote-media.cache")),
             warm: warm::Warmer::default(),
+            whole: AtomicBool::new(false),
+            begun: Mutex::new((0, Instant::now())),
             series_loads: crate::flight::Flights::new(),
             probe_loads: crate::flight::Flights::new(),
             index: RwLock::new(None),
@@ -1027,8 +1033,14 @@ impl Api {
         // The saved catalogue first: a title tapped right after opening waits for it. Working out what to watch for
         // changes (below) reads the whole match table once, which took longer than the loading itself. The loop's
         // first turn then finds the same fingerprint and rebuilds nothing.
-        self.rebuild(&core);
+        self.build_whole(&core);
         loop {
+            // Nothing to build from yet, and each part that comes would be a build of its own.
+            let ready = core.shared.matched() && core.provider.vod_lists_in();
+            if self.settling(&core) && !ready {
+                std::thread::sleep(Duration::from_millis(500));
+                continue;
+            }
             // Rebuild on VOD inputs, not live guide refreshes, provider error messages or
             // matcher progress text. The periodic rebuild still picks up metadata edits
             // that leave the matched-title counts unchanged. `fetched_at` is excluded too:
@@ -1068,7 +1080,7 @@ impl Api {
                 matches["shows_matched"],
                 playlist_revision
             ]);
-            let due = now != seen || built.elapsed() >= Duration::from_secs(600);
+            let due = now != seen || built.elapsed() >= Duration::from_secs(600) || self.settling(&core);
             // Embedded Android runs this core in the client's process: a catalogue rebuild
             // (seconds of CPU) must not burst-starve the UI while video plays through core.
             // Defer it by leaving `seen`/`built` untouched — the next loop retries — and keep
@@ -1082,7 +1094,7 @@ impl Api {
             if due && !playing {
                 seen = now;
                 built = Instant::now();
-                self.rebuild(&core);
+                self.build_whole(&core);
             }
             // Idle skip fingerprinting (provider episode fetches + audio work) is
             // launch-adjacent background load: on embedded Android it waits until
@@ -1172,6 +1184,43 @@ impl Api {
 
     pub fn warm_library(&self) {
         self.warm.request();
+    }
+
+    /// Whether this is an app that signed in moments ago and hasn't got everything its library is made from yet. What it
+    /// would answer by itself is wrong until then: films and shows under their playlists' names, one for each copy.
+    pub(crate) fn settling(&self, core: &Core) -> bool {
+        if !core.link.in_app() || !core.link.has_account() {
+            return false;
+        }
+        let epoch = core.link.sign_in_epoch();
+        let mut begun = self.begun.lock().unwrap();
+        if begun.0 != epoch {
+            *begun = (epoch, Instant::now());
+            self.whole.store(false, Ordering::SeqCst);
+        }
+        // Not for ever: what there is then is better than nothing.
+        !self.whole.load(Ordering::SeqCst) && begun.1.elapsed() < Duration::from_secs(600)
+    }
+
+    /// Rebuilds, and notes whether everything was here to build with.
+    fn build_whole(&self, core: &Core) {
+        let epoch = core.link.sign_in_epoch();
+        let ready = core.shared.matched() && core.provider.vod_lists_in();
+        self.rebuild(core);
+        if ready && core.link.sign_in_epoch() == epoch {
+            self.settling(core);
+            self.whole.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// The home server's own answer, while this device is settling: it has the same account, worked out already.
+    fn from_server(core: &Core, parts: &[&str], query: &HashMap<String, String>) -> Option<Value> {
+        if !matches!(parts, ["home", "movies" | "shows"] | ["library"] | ["watching"] | ["title", ..] | ["season", ..]) {
+            return None;
+        }
+        let asked: Vec<String> = query.iter().map(|(k, v)| format!("{}={}", crate::search::enc(k), crate::search::enc(v))).collect();
+        let got = crate::logins::fetch(core, &format!("/api/{}?{}", parts.join("/"), asked.join("&")), Duration::from_secs(6))?;
+        serde_json::from_slice(&got.body).ok().map(|v| lent(parts, v))
     }
 
     fn index(&self) -> Option<Arc<Index>> {
@@ -1464,6 +1513,8 @@ impl Api {
                 };
                 return Some((200, json!({"ready":ready,"category":category})));
             }
+            // What is going on in the background, and whether this device is still getting its library (jobs.rs).
+            ["syncing"] => return Some((200, json!({"jobs": crate::jobs::list(Duration::from_millis(1200)), "settling": self.settling(core)}))),
             ["devices"] => return Some((200, core.lan.devices())),
             // Who is using each playlist, over every device of the account (logins.rs).
             ["logins"] => return Some((200, crate::logins::view(core))),
@@ -1495,6 +1546,11 @@ impl Api {
                 if let Some(v) = self.cached_view(key, core.link.has_account()) {
                     return Some((200, v));
                 }
+            }
+        }
+        if body.is_none() && self.settling(core) {
+            if let Some(v) = Self::from_server(core, parts, query) {
+                return Some((200, v));
             }
         }
         // A no-body Home ask does not wait for the first publish — see `home_no_wait`.
@@ -1662,7 +1718,7 @@ impl Api {
             _ => return None,
         };
         if let Some(key) = view_key {
-            if response.0 == 200 {
+            if response.0 == 200 && !self.settling(core) {
                 self.remember_view(&key, &response.1);
             }
         }
@@ -4330,6 +4386,10 @@ impl Api {
         let (series, _episode) = id.split_once('/')?;
         let (tmdb, name, cover) = ix.by_series.get(&(login, series.to_string()))?.clone();
         let info = tmdb.and_then(|t| ix.tv.get(&t)).cloned();
+        // Its title is on its way: not under the playlist's name until then.
+        if info.is_none() && self.settling(core) {
+            return None;
+        }
         let title = info
             .as_ref()
             .map(|i| i.title.clone())
@@ -4494,6 +4554,35 @@ fn at_home(base: &str) -> bool {
         // A bare name or .local is one only the home network knows.
         Err(_) => !host.is_empty() && (!host.contains('.') || host.ends_with(".local") || host.ends_with(".lan") || host.ends_with(".home")),
     }
+}
+
+/// The home server's answer as this device's: without the files on the server itself, which come by another way
+/// (remote_media.rs), and marked as one to ask for again.
+fn lent(parts: &[&str], mut v: Value) -> Value {
+    let own = |key: &Value| key.as_str().is_some_and(|k| k.starts_with("own:"));
+    let theirs = |row: &Value| own(&row["key"]) || own(&row["mediaKey"]) || own(&row["play"]["mediaKey"]);
+    if let Some(rows) = v.as_array_mut() {
+        rows.retain(|r| !theirs(r));
+    }
+    if v.is_object() {
+        for list in ["watching", "episodes"] {
+            if let Some(rows) = v.get_mut(list).and_then(Value::as_array_mut) {
+                rows.retain(|r| !theirs(r));
+            }
+        }
+        for list in ["owned", "own"] {
+            if v[list].is_array() {
+                v[list] = json!([]);
+            }
+        }
+        if v.get("continuation").is_some_and(theirs) {
+            v["continuation"] = Value::Null;
+        }
+        if matches!(parts, ["home", _] | ["library"]) {
+            v["cached"] = json!(true);
+        }
+    }
+    v
 }
 
 fn title_identity(card: &Value) -> String {
@@ -6226,6 +6315,17 @@ mod browse_tests {
             owned_item("Delta", 2004, None, 777),    // server-only
         ];
         (ix, owned_list)
+    }
+
+    /// The home server's answer is shown on a device that just signed in, but not what only the server can play.
+    #[test]
+    fn a_lent_answer_leaves_out_the_servers_own_files() {
+        let row = |key: &str, plays: &str| json!({"key": key, "play": {"mediaKey": plays}});
+        let library = super::lent(&["library"], json!({"watching": [row("ep|a|1/2", "ep|a|1/2"), row("own:1", "own:1"), row("ep|a|1/3", "own:2")], "owned": [1, 2], "watchlist": [3]}));
+        assert_eq!(library, json!({"watching": [row("ep|a|1/2", "ep|a|1/2")], "owned": [], "watchlist": [3], "cached": true}));
+        let title = super::lent(&["title", "show", "1"], json!({"episodes": [{"mediaKey": "own:1"}, {"mediaKey": "ep|a|1/2"}], "own": [1], "continuation": row("x", "own:1")}));
+        assert_eq!(title, json!({"episodes": [{"mediaKey": "ep|a|1/2"}], "own": [], "continuation": null}));
+        assert_eq!(super::lent(&["watching"], json!([row("own:1", "own:1")])), json!([]));
     }
 
     #[test]

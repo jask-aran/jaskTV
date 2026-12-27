@@ -1070,11 +1070,16 @@ impl Link {
         }
         let (token, client) = self.approve_auth()?;
         match client.remove_device(&token, id) {
+            Ok(_) => {}
             // Already gone is what was asked for.
-            Ok(_) => Ok(serde_json::json!({ "ok": true })),
-            Err(e) if e.status == 404 => Ok(serde_json::json!({ "ok": true })),
-            Err(e) => Err(e.message),
+            Err(e) if e.status == 404 => {}
+            Err(e) => return Err(e.message),
         }
+        // A server's addresses go with it, or every device would go on trying them.
+        if self.shared("core", id).is_some() {
+            self.remove_and_share("core", id, |_| {})?;
+        }
+        Ok(serde_json::json!({ "ok": true }))
     }
 
     fn approve_auth(&self) -> Result<(String, AccountClient), String> {
@@ -1531,19 +1536,25 @@ impl Link {
     }
 
     /// Playlist copies try every home-network address before any public URL.
+    /// The home server's first, at home and then away from it, and a helper's only after: a helper may be across the world.
     pub fn servers(&self) -> Vec<(String, String)> {
-        let mut near = Vec::new();
-        let mut far = Vec::new();
-        for server in self.server_records() {
-            for base in server.near {
-                near.push((base, server.secret.clone()));
-            }
-            for base in server.far {
-                far.push((base, server.secret.clone()));
+        let mut records = self.server_records();
+        records.sort_by(|a, b| (a.helper, &a.name, &a.secret).cmp(&(b.helper, &b.name, &b.secret)));
+        let mut out = Vec::new();
+        for helper in [false, true] {
+            for near in [true, false] {
+                for r in records.iter().filter(|r| r.helper == helper) {
+                    out.extend((if near { &r.near } else { &r.far }).iter().map(|base| (base.clone(), r.secret.clone())));
+                }
             }
         }
-        near.extend(far);
-        near
+        out
+    }
+
+    /// What people call the server at `base`.
+    pub fn server_name(&self, base: &str) -> Option<String> {
+        let at = |r: &ServerRecord| r.near.iter().chain(&r.far).any(|b| b == base);
+        self.server_records().into_iter().find(at).map(|r| crate::jobs::known_as(&r.name).to_string())
     }
 
     pub(crate) fn server_records(&self) -> Vec<ServerRecord> {
@@ -1784,6 +1795,11 @@ impl Link {
                 break;
             }
         }
+    }
+
+    /// Whether the account has been read at all.
+    pub fn read_once(&self) -> bool {
+        self.synced.lock().unwrap().seq > 0
     }
 
     pub fn has_account(&self) -> bool {
@@ -2490,6 +2506,8 @@ impl Link {
         clock: &StampClock,
     ) -> Result<(), jasktv_engine::account::AccountError> {
         let since = self.synced.lock().unwrap().seq;
+        // The first time is the whole account; after that, moments.
+        let _job = (since == 0).then(|| crate::jobs::doing("Your watchlist, history and settings", "your account"));
         let (got, seq) = client.records_all(token, key, clock, since)?;
         let applied = got.len();
         {
@@ -3280,6 +3298,22 @@ mod tests {
                 "lan-secret".to_string()
             )]
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A helper across the world isn't asked before the server at home, whichever was read first.
+    #[test]
+    fn the_home_server_is_asked_before_a_helper() {
+        let dir = test_dir("server-order");
+        let path = dir.join("jasktv-core-state.json");
+        std::fs::write(&path, serde_json::to_string(&complete_saved()).unwrap()).unwrap();
+        let core = |id: &str, name: &str, role: &str, near: &str, far: &str| serde_json::json!(["core", id, { "name": name, "role": role, "addresses": [near], "urls": [far], "port": 7000, "secret": id }]);
+        std::fs::write(dir.join("synced.json"), serde_json::json!({ "pl": {}, "st": {}, "wp": {}, "pendingWp": {}, "pending": [],
+            "shared": [core("a", "jasktv-core on a VPS", "helper", "100.64.0.1", "https://far.example"), core("b", "jasktv-core on DESKTOP", "full", "192.168.1.2", "https://home.example")] }).to_string()).unwrap();
+        let link = Link::load(path, "https://example.invalid", 7000, "full", vec![]);
+        let order: Vec<String> = link.servers().into_iter().map(|s| s.0).collect();
+        assert_eq!(order, ["http://192.168.1.2:7000", "https://home.example", "http://100.64.0.1:7000", "https://far.example"]);
+        assert_eq!(link.server_name("https://home.example").as_deref(), Some("DESKTOP"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
