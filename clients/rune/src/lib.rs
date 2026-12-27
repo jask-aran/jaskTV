@@ -4854,6 +4854,9 @@ impl State {
     /// picks it — through `effective_background`, so an unchosen TV/Android-arm32 default is off and the waves
     /// shader/timers never start; `JASKTV_WAVES` overrides it, for measuring.
     pub fn waves_mode(&self) -> &'static str {
+        // Moving waves would redraw every scene of the website's all the time.
+        #[cfg(all(target_arch = "wasm32", feature = "demo"))]
+        if demo::quiet() { return "off"; }
         match ui::waves_env() { Some(m) => m, None => match self.prefs.effective_background(ui::tv_layout()) { 2 => "off", 1 => "still", _ => "live" } }
     }
 
@@ -7530,9 +7533,46 @@ fn up_hold_tick(s: &mut State, now: f64, tx: &mut Tx) -> bool {
 fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     s.enter();
     // Astra P0 trace wrap (inert unless enabled): brackets every poll return path.
+    #[cfg(all(target_arch = "wasm32", feature = "demo"))]
+    if demo::quiet() { return poll_scene(s, now, tx); }
     crate::trace::poll_begin();
     let changed = poll_inner(s, now, tx);
     crate::trace::poll_end(changed);
+    changed
+}
+
+/// `poll_inner` for a scene of the website's that is only watched (demo.rs): its pictures, what Live TV shows and its film.
+/// There is no account, server, download, search or held button to look after, so when nothing moves nothing wakes it.
+#[cfg(all(target_arch = "wasm32", feature = "demo"))]
+fn poll_scene(s: &mut State, now: f64, tx: &mut Tx) -> bool {
+    s.clock = now;
+    // Asked once: the page always gives the same answer.
+    if s.account_at < 0.0 { s.account_at = now; s.check_account(); }
+    s.images.prune(now);
+    s.images.reconcile_visible(&s.handle);
+    if let Some(d) = s.images.retry_due(&s.handle) { tx.wake_after(d); }
+    let mut changed = s.images.take_decode_ready();
+    if s.images.redraw_due(now, None, tx) { changed = true; tx.animated(); }
+    if let Some(d) = pending_decode_wake(s.images.needs_decode_wake()) { tx.wake_after(d); }
+    s.prev_open_len = s.open.len();
+    let focus = tx.focused().map(str::to_owned);
+    if focus != s.last_focus_key { s.last_focus_key = focus; s.sync_tv_bar_opacity(); }
+    if s.dest.is_live_page() && s.play.is_none() { changed |= s.poll_live(tx); }
+    let Some(p) = &mut s.play else { return changed };
+    let state = p.player.as_ref().map(|pl| pl.state());
+    match state {
+        Some(rune::PlayerState::Playing | rune::PlayerState::Ready) => { p.opened = true; p.previous = None; }
+        Some(rune::PlayerState::Failed(_)) if p.error.is_none() => p.error = Some("This didn't play.".into()),
+        _ => {}
+    }
+    // Only one screen plays the film. The others stop on their first picture of it.
+    if matches!(state, Some(rune::PlayerState::Playing)) && !demo::film() { if let Some(pl) = &p.player { pl.pause(); } }
+    let playing = p.playing();
+    let shown = p.controls_shown(now, playing);
+    if shown != p.was_shown { p.was_shown = shown; changed = true; tx.animated(); }
+    let drawn = p.opened.then(|| ((p.time() * 2.0) as i64, playing as i64));
+    if drawn != p.drawn { p.drawn = drawn; changed = true; }
+    if playing || (!p.opened && p.error.is_none()) { tx.wake_after(std::time::Duration::from_millis(if playing { 500 } else { 100 })); }
     changed
 }
 
@@ -9378,6 +9418,7 @@ pub(crate) fn launch() {
         .on_open_url(|s: &mut State, url: &str, tx: &mut Tx| s.accept_open_url(url, tx))
         .on_key_capture(on_key).on_key_up_capture(on_key_up);
     // Hardware mediatransport keys (keyboard ⏯/⏭/⏮ and TV remotes) arrive as Key::Media in on_key.
+    #[cfg(not(all(target_arch = "wasm32", feature = "demo")))]
     let app = app.media_keys();
     let app = app
         .on_focus(|s: &mut State, focused: bool, tx: &mut Tx| {

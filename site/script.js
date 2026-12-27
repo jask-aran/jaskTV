@@ -43,11 +43,13 @@ const app = () => (program ??= (async () => {
   await init({ module_or_path: await get("default").catch(() => get("no-store")) });
 })());
 
-async function open(canvas) {
+function open(canvas, screens = [canvas]) {
   if (opened.has(canvas) || !shown(canvas)) return;
   opened.add(canvas);
   const { layout, part = "" } = canvas.dataset;
-  scene_open(canvas.id, layout, part, zoomOf(canvas), "live" in canvas.dataset);
+  // One screen of a section plays the film, its TV where it has one: the others stop on a picture of it.
+  const live = "live" in canvas.dataset, film = live || canvas === (screens.find((c) => c.dataset.layout === "tv") ?? screens[0]);
+  scene_open(canvas.id, layout, part, zoomOf(canvas), live, film);
   resized.observe(canvas);
   canvas.parentElement.classList.add("open");
 }
@@ -59,15 +61,18 @@ async function play(section) {
   try {
     await app();
     const screens = $$(`#${section.id} canvas`).filter(shown), steps = PLAYS[section.dataset.play];
-    screens.forEach(open);
+    for (const c of screens) open(c, screens);
+    const tell = (what) => { for (const c of screens) scene_do(c.id, what); };
     const on = () => section.dataset.seen === "yes" && !document.hidden;
     for (let i = 0; on(); i = (i + 1) % steps.length) {
       const [ms, what, words] = steps[i];
       for (const c of screens) { const w = what[c.dataset.layout] ?? what.all; if (w) scene_do(c.id, w); }
       if (words && section.id === "hero") $("#doing").textContent = words;
       await wait(ms);
-      while (paused && on()) await wait(200);
+      if (paused && on()) { tell("pause"); while (paused && on()) await wait(200); tell("resume"); }
     }
+    // Nobody sees it now: its film stops too.
+    tell("pause");
   } catch (e) {
     console.error(e);
     for (const s of $$(".screen")) s.classList.add("failed");
@@ -89,7 +94,7 @@ say();
 if (small) { $("#yours").className = "screen phone"; Object.assign($("#app").dataset, { layout: "phone", w: 412 }); }
 $("#open").onclick = async ({ target }) => {
   target.disabled = true; target.textContent = "Starting…";
-  try { await app(); await open($("#app")); target.remove(); } catch (e) { console.error(e); target.disabled = false; target.textContent = "It didn’t start. Try again"; }
+  try { await app(); open($("#app")); target.remove(); } catch (e) { console.error(e); target.disabled = false; target.textContent = "It didn’t start. Try again"; }
 };
 
 // The page first, then the app.
