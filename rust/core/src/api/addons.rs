@@ -457,18 +457,18 @@ fn clip(url: &str) -> Did {
 
 /// Asks for the first byte of a link, and says from the answer alone whether it's a film. What a failure says is never
 /// passed on: it holds the address.
-fn look(url: &str, headers: &[(String, String)], pieces: bool, time: Duration) -> Look {
+fn look(s: &Stream, time: Duration) -> Look {
     static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
     let agent = AGENT.get_or_init(|| ureq::AgentBuilder::new().redirects(0).timeout_connect(Duration::from_secs(5)).user_agent("jaskTV").build());
     let until = Instant::now() + time;
-    let mut at = url.to_string();
+    let Some(mut at) = s.url.clone() else { return Look::Not(Did::Broken) };
     for _ in 0..6 {
         let left = until.saturating_duration_since(Instant::now());
         if left.is_zero() {
             break;
         }
         let mut ask = agent.get(&at).timeout(left).set("Accept-Encoding", "identity").set("Range", "bytes=0-0");
-        for (name, value) in headers {
+        for (name, value) in &s.headers {
             ask = ask.set(name, value);
         }
         let r = match ask.call() {
@@ -488,7 +488,7 @@ fn look(url: &str, headers: &[(String, String)], pieces: bool, time: Duration) -
             continue;
         }
         let kind = r.header("Content-Type").unwrap_or("").to_ascii_lowercase();
-        if pieces || kind.contains("mpegurl") || kind.contains("dash+xml") {
+        if s.pieces || kind.contains("mpegurl") || kind.contains("dash+xml") {
             return Look::Film(at);
         }
         if kind.starts_with("text/") || kind.starts_with("application/json") {
@@ -497,7 +497,8 @@ fn look(url: &str, headers: &[(String, String)], pieces: bool, time: Duration) -
         let size = if r.status() == 206 { r.header("Content-Range").and_then(|c| c.rsplit_once('/')).map(|c| c.1) } else { r.header("Content-Length") };
         // One that gives no size is taken at its word.
         return match size.and_then(|n| n.trim().parse::<u64>().ok()) {
-            Some(n) if n < CLIP => Look::Not(clip(&at)),
+            // A short film is small too, and then the add-on says about as much.
+            Some(n) if n < CLIP && !s.size.is_some_and(|said| said / 2 <= n && n / 2 <= said) => Look::Not(clip(&at)),
             _ => Look::Film(at),
         };
     }
@@ -701,7 +702,7 @@ impl Addons {
 
     /// `look`: how a link is looked at; a test has its own.
     fn open(&self, addons: Vec<Addon>, key: &Key, largest: Option<u64>, here: bool, imdb: &dyn Fn() -> Option<String>,
-        look: &dyn Fn(&str, &[(String, String)], bool, Duration) -> Look) -> Option<(String, Vec<(String, String)>)> {
+        look: &dyn Fn(&Stream, Duration) -> Look) -> Option<(String, Vec<(String, String)>)> {
         let slot = self.slot(&key.text());
         let mut slot = slot.lock().unwrap();
         if let Some(g) = &*slot {
@@ -734,7 +735,7 @@ impl Addons {
     }
 
     fn first_film(&self, addons: Vec<Addon>, key: &Key, largest: Option<u64>, here: bool, imdb: &dyn Fn() -> Option<String>,
-        look: &dyn Fn(&str, &[(String, String)], bool, Duration) -> Look) -> Result<Open, String> {
+        look: &dyn Fn(&Stream, Duration) -> Look) -> Result<Open, String> {
         let until = Instant::now() + FIND;
         // Its own add-on first. The others when that one is gone, or has nothing that plays.
         let (own, others): (Vec<Addon>, Vec<Addon>) = addons.into_iter().partition(|a| a.id == key.addon);
@@ -770,7 +771,7 @@ impl Addons {
                 let Some(url) = &c.stream.url else { continue };
                 tried += 1;
                 let time = left.min(LOOK);
-                match look(url, &c.stream.headers, c.stream.pieces, time) {
+                match look(c.stream, time) {
                     Look::Film(to) => {
                         let exact = c.key == key.text();
                         let of = asked.map(|res| (res, chosen));

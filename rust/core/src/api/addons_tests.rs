@@ -128,7 +128,8 @@ fn films() -> String {
 #[test]
 fn a_clip_in_place_of_a_film_is_told_from_one() {
     let base = films();
-    let see = |path: &str| match look(&format!("{base}{path}"), &[], false, Duration::from_secs(5)) {
+    let at = |path: &str| Stream { url: Some(format!("{base}{path}")), ..Default::default() };
+    let see = |path: &str| match look(&at(path), Duration::from_secs(5)) {
         Look::Film(at) => at.replace(&base, ""),
         Look::Not(did) => did.word().to_string(),
     };
@@ -136,7 +137,9 @@ fn a_clip_in_place_of_a_film_is_told_from_one() {
     for (path, what) in want {
         assert_eq!(see(path), what, "{path}");
     }
-    assert!(matches!(look(&format!("{base}/list.m3u8"), &[], true, Duration::from_secs(5)), Look::Film(_)), "a list of pieces is small");
+    assert!(matches!(look(&Stream { pieces: true, ..at("/list.m3u8") }, Duration::from_secs(5)), Look::Film(_)), "a list of pieces is small");
+    let sized = |size: u64| matches!(look(&Stream { size: Some(size), ..at("/short") }, Duration::from_secs(5)), Look::Film(_));
+    assert!(sized(200_000) && !sized(4_000_000_000), "a short is as small as its add-on says, and a clip isn't");
     assert_eq!(redirect("https://a.example/x/y?z", "//b.example/f").as_deref(), Some("https://b.example/f"));
     assert_eq!(redirect("https://a.example/x/y?z", "f.mp4").as_deref(), Some("https://a.example/x/f.mp4"));
     assert!(redirect("https://a.example/x", "file:///etc/passwd").is_none());
@@ -155,7 +158,8 @@ fn a_copy_that_will_not_play_gives_way_to_the_next() {
     hold(&addons);
     let seen = Mutex::new(Vec::new());
     // The first is refused, the second a clip only the player can tell, the third fine.
-    let look = |url: &str, _: &[(String, String)], _: bool, _: Duration| {
+    let look = |s: &Stream, _: Duration| {
+        let url = s.url.as_deref().unwrap();
         seen.lock().unwrap().push(url.to_string());
         if url.ends_with('1') { Look::Not(Did::Refused) } else { Look::Film(format!("{url}/film")) }
     };
