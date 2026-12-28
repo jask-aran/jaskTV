@@ -931,10 +931,12 @@ impl Api {
             q.insert("s".into(), t.season.to_string());
             q.insert("e".into(), t.episode.to_string());
         }
-        core.search
+        let to = core.search
             .play(&q, host)
             .map_err(|(_, e)| eprintln!("torrent {key}: {e}"))
-            .ok()
+            .ok()?;
+        // Core's own use of it needs the whole address.
+        Some(if host == "127.0.0.1" && to.starts_with('/') { format!("{}{to}", core.link.local_url()) } else { to })
     }
 
     /// POST /api/save: the server fetches a source into its library. Returns the library item's id.
@@ -942,8 +944,12 @@ impl Api {
         let library = core.library.as_ref().ok_or("this server has no library")?;
         let key = v["key"].as_str().ok_or("no key")?;
         let url = if key.starts_with("tor:") {
-            self.torrent_url(core, key, "127.0.0.1")
-                .ok_or("TorrServer couldn't open that torrent")?
+            let to = self.torrent_url(core, key, "127.0.0.1").ok_or("That torrent couldn't be opened")?;
+            // Kept on disk, so without core's token, as a copy of your own is (saved_address).
+            match to.strip_prefix(&core.link.local_url()) {
+                Some(own) => format!("{}{own}", core.link.local_address()),
+                None => to,
+            }
         } else {
             let (u, _) = self.source(core, ix, key).ok_or("can't find that copy")?;
             saved_address(key, u, &core.link.local_address())

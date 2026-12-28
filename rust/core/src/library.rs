@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -618,7 +618,7 @@ fn continues(range: Option<&str>, have: u64, size: u64, length: u64) -> bool {
 }
 
 /// Free space on the disk holding [dir]; None where it can't be read.
-fn free_bytes(dir: &PathBuf) -> Option<u64> {
+pub(crate) fn free_bytes(dir: &PathBuf) -> Option<u64> {
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
@@ -1016,14 +1016,22 @@ mod tests {
 
 /// Serves [path] with byte ranges (players seek by asking for a range).
 pub fn serve(request: tiny_http::Request, path: &PathBuf) {
-    let header =
-        |n: &str, v: &str| tiny_http::Header::from_bytes(n.as_bytes(), v.as_bytes()).unwrap();
-    let Ok(mut file) = std::fs::File::open(path) else {
+    let Ok(file) = std::fs::File::open(path) else {
         let _ =
             request.respond(tiny_http::Response::from_string("not found").with_status_code(404));
         return;
     };
     let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    serve_from(request, path, len, |start| {
+        let mut file = file;
+        file.seek(SeekFrom::Start(start)).ok().map(|_| file)
+    });
+}
+
+/// Serves what is `len` bytes long, from wherever `open` finds it: asked once, for where to start.
+pub fn serve_from<R: Read + Send + 'static>(request: tiny_http::Request, path: &Path, len: u64, open: impl FnOnce(u64) -> Option<R>) {
+    let header =
+        |n: &str, v: &str| tiny_http::Header::from_bytes(n.as_bytes(), v.as_bytes()).unwrap();
     let kind = match path.extension().and_then(|e| e.to_str()).unwrap_or("") {
         "mkv" => "video/x-matroska",
         "ts" => "video/mp2t",
@@ -1047,10 +1055,10 @@ pub fn serve(request: tiny_http::Request, path: &PathBuf) {
             return;
         }
     };
-    if file.seek(SeekFrom::Start(start)).is_err() {
+    let Some(file) = open(start) else {
         let _ = request.respond(tiny_http::Response::empty(500));
         return;
-    }
+    };
     let mut headers = vec![
         header("Content-Type", kind),
         header("Accept-Ranges", "bytes"),

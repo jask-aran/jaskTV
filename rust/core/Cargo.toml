@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 jasktv-engine = { path = "../engine" }
+jasktv-torrent = { path = "../torrent" }
 serde.workspace = true
 time = { version = "0.3", features = ["parsing"] }
 serde_json = { workspace = true, features = ["raw_value"] }

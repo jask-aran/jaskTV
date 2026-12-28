@@ -1,0 +1,14 @@
+[package]
+name = "jasktv-torrent"
+version = "0.1.0"
+description = "Plays a torrent while it comes in: jaskTV's own engine, made for watching rather than collecting"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+mio = { version = "1", features = ["os-poll", "net"] }
+sha1 = "0.10"
+ureq.workspace = true
+
+[dev-dependencies]
+sha1 = "0.10"

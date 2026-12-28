@@ -40,6 +40,7 @@ mod services;
 mod shared;
 mod skips;
 mod torrent;
+mod torrents;
 mod tv;
 pub use tv::{offer_screens, on_feeding, screen_page, set_sound_maker, stop_feeding, toggle_feeding, Feeding, Maker as SoundMaker};
 
@@ -445,6 +446,9 @@ fn list_body(response: ureq::Response) -> Box<dyn std::io::Read + Send> {
     }
 }
 
+/// Where TorrServer is when nobody said so.
+const TORRSERVER_HERE: &str = "http://127.0.0.1:8090";
+
 fn load_config(arg: Option<String>, embedded: bool) -> Config {
     let path = arg
         .map(std::path::PathBuf::from)
@@ -504,7 +508,7 @@ fn load_config(arg: Option<String>, embedded: bool) -> Config {
         }
     }
     if c.torrserver_url.is_empty() {
-        c.torrserver_url = "http://127.0.0.1:8090".into();
+        c.torrserver_url = TORRSERVER_HERE.into();
     }
     if c.max_results == 0 {
         c.max_results = 30;
@@ -1958,8 +1962,9 @@ impl Core {
                     None => Response::from_string("not found").with_status_code(404),
                 }
             }
-            // A torrent's file, from the TorrServer that listens on this machine only.
+            // A torrent's file, from core's own engine or the TorrServer that listens on this machine only.
             (["torrent", name], true) => {
+                let Some(request) = self.search.respond_torrent(request, &query) else { return };
                 match self.search.torrent_file(name, &query) {
                     Some(url) => torrent::relay(request, url),
                     None => {

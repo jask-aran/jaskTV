@@ -46,6 +46,8 @@ pub struct Search {
     http: ureq::Agent,
     cache: Cache,
     services: std::sync::Arc<crate::services::Services>,
+    /// Core's own torrent engine, where there's no TorrServer to do it.
+    engine: Option<crate::torrents::Engine>,
 }
 
 impl Search {
@@ -56,7 +58,11 @@ impl Search {
             .timeout(Duration::from_secs(60))
             .redirects(0)
             .build();
+        // Not on the phone and TV: they play torrents through a PC or a home server.
+        let engine = (!cfg!(target_os = "android") && cfg.torrserver_url == crate::TORRSERVER_HERE && !services.manages(crate::services::Kind::TorrServer))
+            .then(|| crate::torrents::Engine::new(crate::base_dir().join("cache").join("torrents"), (cfg.torrent_cache_gb * 1e9) as u64));
         Search {
+            engine,
             cfg,
             http,
             cache: Cache::default(),
@@ -108,7 +114,7 @@ impl Search {
                     self.prowlarr_url(),
                     enc(&key)
                 )),
-            ok(format!("{}/echo", self.cfg.torrserver_url)),
+            self.has_engine() || ok(format!("{}/echo", self.cfg.torrserver_url)),
         )
     }
 
@@ -166,9 +172,22 @@ impl Search {
         !self.prowlarr_url().is_empty() && !self.prowlarr_key().is_empty()
     }
 
-    /// Whether a torrent can be played here: with a TorrServer that core runs, or one the user named.
+    fn has_engine(&self) -> bool {
+        self.engine.is_some()
+    }
+
+    /// Answers with a torrent's file from core's own engine, or gives the request back.
+    pub fn respond_torrent(&self, request: tiny_http::Request, q: &HashMap<String, String>) -> Option<tiny_http::Request> {
+        let (Some(engine), Some(link), Some(index)) = (&self.engine, q.get("link"), q.get("index").and_then(|i| i.parse().ok())) else {
+            return Some(request);
+        };
+        engine.respond(request, link, index);
+        None
+    }
+
+    /// Whether a torrent can be played here: by core itself, with a TorrServer that core runs, or one the user named.
     pub fn can_play(&self) -> bool {
-        self.can_search() || self.services.manages(crate::services::Kind::TorrServer) || !self.torrserver_is_here()
+        self.has_engine() || self.can_search() || self.services.manages(crate::services::Kind::TorrServer) || !self.torrserver_is_here()
     }
 
     /// Prowlarr by IMDb id first (exact); by title too when that finds little.
@@ -361,7 +380,7 @@ impl Search {
             _ => {
                 let i = self
                     .pick_file(link, season, episode)
-                    .map_err(|e| (502, format!("TorrServer couldn't open that torrent: {e}")))?;
+                    .map_err(|e| (502, format!("That torrent couldn't be opened: {e}")))?;
                 self.cache
                     .set(key, Cached::File(i), Duration::from_secs(6 * 3600));
                 i
@@ -371,7 +390,7 @@ impl Search {
             self.cfg.torrserver_public_url.clone()
         } else if self.torrserver_is_here() {
             // Core itself opens it where it is; anyone else reads it through core.
-            if host != "127.0.0.1" {
+            if host != "127.0.0.1" || self.has_engine() {
                 // The name is only for the player to show. Core splits addresses at a slash, written "%2F" too.
                 return Ok(format!(
                     "/torrent/{}?link={}&index={index}",
@@ -432,18 +451,27 @@ impl Search {
             #[serde(default)]
             length: u64,
         }
+        let own = match &self.engine {
+            Some(engine) => Some(Stat {
+                file_stats: engine.files(link)?.into_iter().map(|f| File { id: f.index as u64, path: f.path, length: f.len }).collect(),
+            }),
+            None => None,
+        };
         let url = format!(
             "{}/stream/stat?link={}&stat",
             self.cfg.torrserver_url,
             enc(link)
         );
-        let stat: Stat = self
-            .http
-            .get(&url)
-            .call()
-            .map_err(|e| e.to_string())?
-            .into_json()
-            .map_err(|e| e.to_string())?;
+        let stat: Stat = match own {
+            Some(stat) => stat,
+            None => self
+                .http
+                .get(&url)
+                .call()
+                .map_err(|e| e.to_string())?
+                .into_json()
+                .map_err(|e| e.to_string())?,
+        };
         let best = stat
             .file_stats
             .iter()

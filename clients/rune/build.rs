@@ -30,8 +30,8 @@ fn main() {
     winresource::WindowsResource::new().set_icon("assets/jasktv.ico")
         .compile_for("jasktv").expect("embed the jaskTV icon");
     let dir = std::env::var("FFMPEG_DIR").unwrap_or_else(|_| r"C:\Users\jaska\jaskTV-build\ffmpeg\ffmpeg-n8.1-latest-win64-gpl-shared-8.1".into());
-    cc::Build::new().file("native/jp.c").file("native/sound.c").include(format!(r"{dir}\include")).opt_level(2).warnings(false).compile("jp");
-    println!(r"cargo:rustc-link-search=native={dir}\lib");
+    cc::Build::new().file("native/jp.c").file("native/sound.c").include(format!("{dir}/include")).opt_level(2).warnings(false).compile("jp");
+    println!("cargo:rustc-link-search=native={dir}/lib");
     for lib in FFMPEG_LIBS.iter().chain(&["d3d11"]) { println!("cargo:rustc-link-lib={lib}"); }
 
     if let Ok(deckard) = std::env::var("DECKARD_FFMPEG_DIR") {

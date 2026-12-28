@@ -1,0 +1,4 @@
+How this engine asks for a film's parts follows ideas from two projects, both under the MIT licence. No code of theirs is in it.
+
+- BloodTorrent, by Ilias Ism: https://github.com/Illyism/bloodtorrent
+- Bloodstream, by erik-kroon, and its change "don't let one slow peer hold up a seek": https://github.com/erik-kroon/bloodstream

@@ -1,6 +1,6 @@
-# jaskTV's Rust side: the engine (shared low-level pieces), core (the backend logic: provider, matching, catalogue; the server and the clients both run it), the server, and its tray.
+# jaskTV's Rust side: the engine (shared low-level pieces), torrent (its own torrent engine), core (the backend logic: provider, matching, catalogue; the server and the clients both run it), the server, and its tray.
 [workspace]
-members = ["engine", "core", "server", "tray"]
+members = ["engine", "torrent", "core", "server", "tray"]
 resolver = "2"
 
 [workspace.package]
