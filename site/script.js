@@ -219,23 +219,23 @@ const middle = (h) => h.to(h.canvas.clientWidth * 0.5, h.canvas.clientHeight * 0
     computer's is too small to read. `at`: the page to come in on, where someone chooses it; or `after`, the part it can't do without.
     `s`: about how long it takes. `room`, `lit`: as `lead` has them. `game`: only where there's a game to open. */
 const PARTS = [
-  { id: "home", at: "home", s: 5.5, by: ["desktop", "desktop"], says: "Everything you have and everything you’re watching, on one page" },
-  { id: "films", at: "home", s: 6, by: ["tv", "tv"], says: "Your films, wherever they come from" },
-  { id: "discover", at: "movies", s: 11, by: ["tv", "phone"], says: "Discover new films and shows" },
-  { id: "week", at: "movies", s: 3.5, by: ["tv", "tv"], says: "This week’s games, with the scores as they happen", game: true },
-  { id: "game", at: "live", s: 8.5, by: ["desktop", "phone"], says: "Open one for the score, the stats and the table", room: "desktop", game: true },
-  { id: "stream", at: "live", s: 7.5, by: ["desktop", "phone"], says: "Go straight from a game to its stream", room: "desktop", next: true },
-  { id: "season", at: "live", s: 10, by: ["tv", "tv"], says: "Every league’s season, side by side", room: "tv", game: true },
-  { id: "races", at: "live:season", s: 9, by: ["tv", "tv"], says: "Open one for every race", room: "tv", game: true },
-  { id: "now", at: "live", s: 9.5, by: ["desktop", "phone"], says: "What’s on now, on all your channels", room: "desktop" },
-  { id: "search", at: "live:tv", s: 11, by: ["phone", "phone"], says: "One search finds it all" },
-  { id: "library", at: "live:tv", s: 4, by: ["desktop", "desktop"], says: "The films and shows on your own media server", room: "desktop" },
-  { id: "sources", at: "library", s: 14, by: ["desktop", "phone"], says: "Every copy you have: your server, Jellyfin, playlists and add-ons", room: "desktop" },
+  { id: "home", at: "home", s: 5.5, by: ["desktop", "desktop"], says: "Everything you have,\nwhere you left off" },
+  { id: "films", at: "home", s: 6, by: ["tv", "tv"], says: "Your films, wherever\nthey come from" },
+  { id: "discover", at: "movies", s: 11, by: ["tv", "phone"], says: "Discover new\nfilms and shows" },
+  { id: "week", at: "movies", s: 3.5, by: ["tv", "tv"], says: "This week’s games,\nwith live scores", game: true },
+  { id: "game", at: "live", s: 8.5, by: ["desktop", "phone"], says: "Open any game for player\nstats and the standings", room: "desktop", game: true },
+  { id: "stream", at: "live", s: 7.5, by: ["desktop", "phone"], says: "Go straight from\na game to its stream", room: "desktop", next: true },
+  { id: "season", at: "live", s: 10, by: ["tv", "tv"], says: "Every league’s season,\nside by side", room: "tv", game: true },
+  { id: "races", at: "live:season", s: 9, by: ["tv", "tv"], says: "Open one to see\nevery race", room: "tv", game: true },
+  { id: "now", at: "live", s: 9.5, by: ["desktop", "phone"], says: "What’s on now,\non all your channels", room: "desktop" },
+  { id: "search", at: "live:tv", s: 11, by: ["phone", "phone"], says: "One search\nfinds it all" },
+  { id: "library", at: "live:tv", s: 4, by: ["desktop", "desktop"], says: "The films and shows on\nyour own media server", room: "desktop" },
+  { id: "sources", at: "library", s: 14, by: ["desktop", "phone"], says: "Every copy you have: your server,\nJellyfin, playlists and add-ons", room: "desktop" },
   // Then apart: one film, started on the computer, moved to the TV, run from the phone, and taken along.
-  { id: "computer", at: `title:${FILM}`, s: 9.5, by: ["desktop", "desktop"], says: "Start watching on your computer…", room: "desktop", lit: ["desktop"] },
-  { id: "tv", after: "computer", s: 3, by: ["tv", "tv"], says: "…keep going on your TV…", room: "tv", lit: ["tv"] },
-  { id: "phone", after: "computer", s: 9.5, by: ["phone", "phone"], says: "…controlled from your phone…", room: "tv", lit: ["tv", "phone"] },
-  { id: "along", after: "computer", s: 8.5, by: ["phone", "phone"], says: "…and take it with you", room: "phone", lit: ["phone"] },
+  { id: "computer", at: `title:${FILM}`, s: 9.5, by: ["desktop", "desktop"], says: "Start watching\non your computer…", room: "desktop", lit: ["desktop"] },
+  { id: "tv", after: "computer", s: 3, by: ["tv", "tv"], says: "…keep going\non your TV…", room: "tv", lit: ["tv"] },
+  { id: "phone", after: "computer", s: 9.5, by: ["phone", "phone"], says: "…controlled from\nyour phone…", room: "tv", lit: ["tv", "phone"] },
+  { id: "along", after: "computer", s: 8.5, by: ["phone", "phone"], says: "…and take it\nwith you", room: "phone", lit: ["phone"] },
 ];
 /** Each section's screens, over and over. */
 const STORIES = {
@@ -369,7 +369,16 @@ const STORIES = {
       try { await does[p.id](); i++; } catch (e) { if (!(e instanceof Skip)) throw e; await wait(550); }
     }
   } },
-  films: { from: "movies", async tell({ desktop: h }) { h.x = h.canvas.clientWidth * 0.6; h.y = h.canvas.clientHeight * 0.6; h.mark.hidden = true; await h.rest(900); await h.scroll(1100, 11000); await h.rest(800); await h.scroll(-1100, 7000); await h.rest(500); } },
+  // Through the app's pages, down each and a little way back. Its pointer isn't shown: it would lie back with the screen.
+  films: { from: "movies", async tell({ desktop: h }) {
+    h.mark.hidden = true;
+    for (const [page, down, tab] of [["movies", 460], ["shows", 270], ["live", 460, "live-tab-1"], ["library", 260], ["home", 460]]) {
+      await h.press(PAGE[page]); if (tab) { await h.rest(900); await h.press(tab); }
+      // A wheel turns what it's over, which mustn't be the menu.
+      await h.to(h.canvas.clientWidth * 0.6, h.canvas.clientHeight * 0.6, 300);
+      const z = zoomOf(h.canvas); await h.rest(1100); await h.scroll(down * z, 4200); await h.rest(700); await h.scroll(-200 * z, 1900); await h.rest(500);
+    }
+  } },
   sources: { from: `sources:${FILM}`, async tell({ desktop: h }) {
     await h.rest(1500);
     // Jellyfin, playlists, add-ons, and all of them again.
@@ -390,6 +399,8 @@ const STORIES = {
 const words = Object.fromEntries($$(".hero .lit").map((t) => [t.querySelector("canvas").dataset.layout, t.querySelector(".say")]));
 let spoken = 0;
 async function say(over, what) {
+  // Two lines, broken where it reads well; a line too long for a phone breaks where it has to.
+  if (small && /.{30}/.test(what)) what = what.replace("\n", " ");
   if (what && words[over].classList.contains("on") && words[over].querySelector("span").textContent === what) return;
   const turn = ++spoken; for (const p of Object.values(words)) p.classList.remove("on");
   if (!what) return;
@@ -450,7 +461,7 @@ const button = $("#pause"), told = () => { button.ariaLabel = paused ? "Play" : 
 /** How far along the story is: a piece for each part, as wide as it's long, which goes there when it's pressed. */
 const bar = (() => {
   const element = $("#along"), of = new Map(PARTS.map((p) => {
-    const b = document.createElement("button"); b.type = "button"; b.ariaLabel = b.title = p.says; b.style.setProperty("--s", p.s); b.append(document.createElement("i")); element.append(b);
+    const b = document.createElement("button"); b.type = "button"; b.ariaLabel = b.title = p.says.replace("\n", " "); b.style.setProperty("--s", p.s); b.append(document.createElement("i")); element.append(b);
     b.onclick = () => { chosen = PARTS.find((x) => x.id === (p.after ?? p.id)); paused = false; told(); bar.at(chosen); begin(hero); };
     return [p, b];
   }));
