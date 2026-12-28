@@ -640,7 +640,7 @@ pub(super) fn pc_line(s: &State) -> String {
         ([_, ..], _) => format!("{} devices are watching", playing.len()),
         _ if p["account"] != true => "Not signed in".into(),
         _ if p["shared"] != true => "Only for this PC".into(),
-        (_, 0) => "Ready for your TV and phone".into(),
+        (_, 0) => "No devices connected".into(),
         (_, 1) => "1 device connected".into(),
         (_, n) => format!("{n} devices connected"),
     }

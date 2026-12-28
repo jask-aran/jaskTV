@@ -31,13 +31,21 @@ fn main() {
         .compile_for("jasktv").expect("embed the jaskTV icon");
     let dir = std::env::var("FFMPEG_DIR").unwrap_or_else(|_| r"C:\Users\jaska\jaskTV-build\ffmpeg\ffmpeg-n8.1-latest-win64-gpl-shared-8.1".into());
     cc::Build::new().file("native/jp.c").file("native/sound.c").include(format!("{dir}/include")).opt_level(2).warnings(false).compile("jp");
+    // Loaded by the first film, not by the app that sits by the clock (tray.rs). The import libraries FFmpeg comes with are
+    // of a kind that can't be put off, so they're made again from its lists of what's exported.
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        let out = std::env::var("OUT_DIR").unwrap();
+        for (lib, version) in FFMPEG_LIBS.iter().zip(["62", "62", "60", "6", "11"]) {
+            let mut make = cc::windows_registry::find(&std::env::var("TARGET").unwrap(), "lib.exe").expect("the MSVC librarian");
+            let done = make.args(["/nologo", "/machine:x64"]).arg(format!("/def:{dir}/lib/{lib}-{version}.def")).arg(format!("/name:{lib}-{version}.dll")).arg(format!("/out:{out}/{lib}.lib")).status();
+            assert!(done.is_ok_and(|s| s.success()), "making {lib}.lib");
+            println!("cargo:rustc-link-arg=/DELAYLOAD:{lib}-{version}.dll");
+        }
+        println!("cargo:rustc-link-arg=delayimp.lib");
+        println!("cargo:rustc-link-search=native={out}");
+    }
     println!("cargo:rustc-link-search=native={dir}/lib");
     for lib in FFMPEG_LIBS.iter().chain(&["d3d11"]) { println!("cargo:rustc-link-lib={lib}"); }
-    // Loaded by the first film, not by the app that sits by the clock (tray.rs).
-    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
-        for lib in ["avformat-62", "avcodec-62", "avutil-60", "swresample-6", "avfilter-11"] { println!("cargo:rustc-link-arg=/DELAYLOAD:{lib}.dll"); }
-        println!("cargo:rustc-link-arg=delayimp.lib");
-    }
 
     if let Ok(deckard) = std::env::var("DECKARD_FFMPEG_DIR") {
         // OUT_DIR is target\<profile>\build\jasktv-<hash>\out; the exe goes in target\<profile>.
