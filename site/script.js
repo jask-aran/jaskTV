@@ -11,7 +11,7 @@ const FILM = "movie:1062079", CLIP = `/site/demo/clips/charge${innerWidth <= 800
 const opened = new Set(), playing = new Set();
 let paused = matchMedia("(prefers-reduced-motion: reduce)").matches || !!navigator.connection?.saveData;
 
-/** A phone shows one screen at the top: three at once is a lot to ask of it. */
+/** Whether there is room for it on this page. */
 const shown = (canvas) => canvas.offsetParent !== null;
 const zoomOf = (canvas) => canvas.clientWidth / canvas.dataset.w;
 const resized = new ResizeObserver((all) => { for (const { target } of all) if (opened.has(target) && target.clientWidth) scene_zoom(target.id, zoomOf(target)); });
@@ -42,6 +42,8 @@ const KEYS = { Up: "ArrowUp", Down: "ArrowDown", Left: "ArrowLeft", Right: "Arro
 const sendKey = (canvas, type, name, repeat = false) => canvas.dispatchEvent(new KeyboardEvent(type, { key: KEYS[name], code: KEYS[name], repeat, bubbles: true, cancelable: true }));
 /** A TV's remote, beside it. It shows what's being pressed, and is there to press once the TV has been taken over. */
 const pads = new Map();
+// On a phone a piece of the app is laid out for as narrow a place as it has there, so it can be read.
+if (small) { $("#sources").dataset.w = 430; $("#watching").dataset.w = 400; }
 class Pad {
   constructor(canvas) {
     this.keys = {};
@@ -99,6 +101,8 @@ class Hand {
   }
   /** Where the app has something of that name on show: the `nth`, waiting for it to come. */
   async find(name, nth = 0, tries = 40) {
+    // On a phone the others are out of sight, where the app stops saying what's on them: not worth waiting for.
+    if (small && hero.contains(this.canvas) && hero.dataset.turn !== this.canvas.dataset.layout) tries = 6;
     for (let i = 0; i < tries; i++) {
       const o = this.canvas.getBoundingClientRect(), fits = typeof name === "string" ? (x) => x === name : name instanceof RegExp ? (x) => name.test(x) : name;
       const shown = (what) => $$(`#${this.id} ~ [data-rune-a11y] :is(${what})`).filter((e) => fits((e.getAttribute("aria-label") ?? e.textContent).trim())).map((e) => e.getBoundingClientRect())
@@ -261,10 +265,10 @@ let spoken = 0;
 async function say(over, what) {
   const turn = ++spoken; for (const p of Object.values(words)) p.classList.remove("on");
   if (!what) return;
+  // A phone has room for one of them, which is whose turn it is.
+  hero.dataset.turn = over;
   await wait(260); if (turn !== spoken) return;
-  // Where there's one screen, over that.
-  const p = words[over].offsetParent ? words[over] : Object.values(words).find((p) => p.offsetParent);
-  if (!p) return;
+  const p = words[over];
   // The button to stop it goes with the words.
   if (button.parentElement !== p) { const had = document.activeElement === button; p.prepend(button); if (had) button.focus({ preventScroll: true }); }
   p.lastElementChild.textContent = what; p.classList.add("on");
@@ -316,8 +320,6 @@ document.addEventListener("visibilitychange", () => { if (!document.hidden) for 
 const button = $("#pause"), told = () => { button.ariaLabel = paused ? "Play" : "Pause"; button.classList.toggle("paused", paused); };
 button.onclick = () => { paused = !paused; told(); if (!paused) for (const s of $$("[data-play]")) if (s.dataset.seen === "yes") begin(s); };
 told();
-// Where there's one screen, by that.
-if (small) $(".hero .handset .say").prepend(button);
 
 /** Lets a device go from how it stood to how it stands. The app measures its canvas as it appears on the page, turned and
     half grown, so until it's there the canvas gives the size it will have. */
