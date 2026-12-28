@@ -56,6 +56,57 @@ pub fn note_playback() {
     skips::note_playback();
 }
 
+/// Whether the app this core runs in has a window. Without one nobody looks at the catalogue, so it isn't held in memory.
+static WINDOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+pub fn set_window(open: bool) {
+    WINDOW.store(open, std::sync::atomic::Ordering::SeqCst);
+}
+pub(crate) fn has_window() -> bool {
+    WINDOW.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// For work that is only for whoever looks at a page: waits until there is one.
+pub(crate) fn wait_for_window() {
+    while !has_window() {
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// A server is idle nearly all its life. Its many threads would each keep a heap of their own, and large buffers would
+/// stay on it once freed.
+fn keep_memory_small() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        extern "C" { fn mallopt(what: i32, value: i32) -> i32; }
+        const ARENA_MAX: i32 = -8;
+        const MMAP_THRESHOLD: i32 = -3;
+        // SAFETY: two numbers, before any other thread runs.
+        unsafe {
+            mallopt(ARENA_MAX, 2);
+            mallopt(MMAP_THRESHOLD, 256 * 1024);
+        }
+    }
+}
+
+/// Gives the system back what was freed: an allocator keeps it for later otherwise, and core is mostly idle.
+pub(crate) fn give_back_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        extern "C" { fn malloc_trim(pad: usize) -> i32; }
+        // SAFETY: takes no pointer, and may be called at any time.
+        unsafe { malloc_trim(0) };
+    }
+    #[cfg(windows)]
+    {
+        extern "system" {
+            fn GetProcessHeap() -> *mut std::ffi::c_void;
+            fn HeapCompact(heap: *mut std::ffi::c_void, flags: u32) -> usize;
+        }
+        // SAFETY: the process's own heap, which is there for as long as it is.
+        unsafe { HeapCompact(GetProcessHeap(), 0) };
+    }
+}
+
 /// A page first-view key, matching the API's own cache key.
 pub fn view_key(parts: &[&str], query: &[(&str, &str)]) -> String {
     cache::key(parts, query)
@@ -541,6 +592,7 @@ fn keep_output_to_core() {
 
 /// The `jasktv-core` command: the home server, or one of its subcommands.
 pub fn cli() {
+    keep_memory_small();
     if std::env::args().nth(1).as_deref() == Some("--version") {
         println!("{}", env!("CARGO_PKG_VERSION"));
         return;
@@ -966,6 +1018,7 @@ fn serve(cfg: Config, server: Arc<Server>, port: u16, launch_token: Option<Strin
                 std::thread::sleep(Duration::from_secs(120));
             }
             loop {
+                while skips::gaming() { std::thread::sleep(Duration::from_secs(30)); }
                 core.scan_media();
                 std::thread::sleep(Duration::from_secs(1800));
             }
@@ -1158,7 +1211,8 @@ impl Core {
         }
         // A device let in by a code shown on this server may use it, but isn't the account's: with its token it could
         // otherwise put itself on the account.
-        if matches!(path.trim_start_matches('/').split('/').next(), Some("account" | "admin"))
+        let mut first = path.trim_start_matches('/').split('/');
+        if matches!((first.next(), first.next()), (Some("account" | "admin"), _) | (Some("api"), Some("manage")))
             && presented.is_some_and(|p| self.link.paired_client_ok(p))
         {
             let _ = request.respond(
@@ -1472,7 +1526,7 @@ impl Core {
                                 None => "No working update is staged".into(),
                             }
                         } else {
-                            self.admin_action(&rest, &form)
+                            self.admin_action(&rest, &form).unwrap_or_else(|e| e)
                         };
                         let page = form
                             .get("back")
@@ -1574,7 +1628,7 @@ impl Core {
                 // Embedded device controls are for the native client only. A website must not
                 // be able to read presence or send commands through the loopback API.
                 if in_app
-                    && matches!(rest.first(), Some(&"devices" | &"logins"))
+                    && matches!(rest.first(), Some(&"devices" | &"logins" | &"manage"))
                     && (!request.remote_addr().is_some_and(|a| a.ip().is_loopback())
                         || !host.starts_with("127.0.0.1:")
                         || request
@@ -2045,41 +2099,41 @@ impl Core {
     }
 
     /// A form on the server's page: add or remove a folder, scan, set or clear a match. Returns what to tell you.
-    fn admin_action(&self, what: &[&str], form: &HashMap<String, String>) -> String {
+    /// Does what its own page, or an app (api/manage.rs), asks. What came of it, or why it couldn't be done.
+    fn admin_action(&self, what: &[&str], form: &HashMap<String, String>) -> Result<String, String> {
         let get = |k: &str| form.get(k).map(String::as_str).unwrap_or("");
         match what {
             ["pair-code"] => {
                 let (code, _) = self.link.pair_begin();
-                return format!("Pairing code {code} — enter it on the client within 5 minutes");
+                return Ok(format!("Pairing code {code} — enter it on the client within 5 minutes"));
             }
             ["devices", "revoke", id] => {
                 return if self.link.revoke_paired(id) {
-                    "Device revoked. Other paired devices must re-pair (the mesh key rotated)."
-                        .into()
+                    Ok("Device revoked. Other paired devices must re-pair (the mesh key rotated).".into())
                 } else {
-                    "No such paired device".into()
+                    Err("No such paired device".into())
                 }
             }
             _ => {}
         }
         let Some(m) = &self.media else {
-            return "This server has no library".into();
+            return Err("This server has no library".into());
         };
         match what {
             ["folder"] => match m.add_folder(get("path"), get("kind")) {
                 Ok(()) => {
                     self.spawn_scan();
-                    format!("Added {}; scanning", get("path"))
+                    Ok(format!("Added {}; scanning", get("path")))
                 }
-                Err(e) => e,
+                Err(e) => Err(e),
             },
             ["folder", "remove"] => {
                 m.remove_folder(get("path"));
-                format!("Removed {} (its files are untouched)", get("path"))
+                Ok(format!("Removed {} (its files are untouched)", get("path")))
             }
             ["scan"] => {
                 self.spawn_scan();
-                "Scanning".into()
+                Ok("Scanning".into())
             }
             ["match"] => match get("tmdb")
                 .trim()
@@ -2102,8 +2156,7 @@ impl Core {
                                 .tmdb(p, q, &self.tmdb_key())
                                 .and_then(|b| serde_json::from_slice(&b).ok())
                         })
-                    })
-                    .unwrap_or_else(|e| e),
+                    }),
                 [id] => id
                     .parse()
                     .map_err(|_| "That isn't a TMDB id".to_string())
@@ -2122,30 +2175,34 @@ impl Core {
                                     .and_then(|b| serde_json::from_slice(&b).ok())
                             },
                         )
-                    })
-                    .unwrap_or_else(|e| e),
-                _ => "Paste a TMDB id or its address".into(),
+                    }),
+                _ => Err("Paste a TMDB id or its address".into()),
             },
-            ["restart", name] => match services::Kind::from_name(name)
+            ["restart", name] => services::Kind::from_name(name)
                 .ok_or_else(|| "unknown service".to_string())
-                .and_then(|k| self.services.restart(k))
-            {
-                Ok(m) | Err(m) => m,
-            },
-            ["trackers"] => self.services.add_starter_trackers().unwrap_or_else(|e| e),
+                .and_then(|k| self.services.restart(k)),
+            ["trackers"] => self.services.add_starter_trackers(),
             ["refresh-lists"] => {
                 self.provider.refresh_now();
-                "Refreshing every playlist now".into()
+                Ok("Refreshing every playlist now".into())
             }
             ["download", "remove"] => match &self.library {
-                Some(l) if l.remove(get("id")) => "Removed".into(),
-                _ => "Not found".into(),
+                Some(l) if l.remove(get("id")) => {
+                    // It was one of your files too.
+                    self.spawn_scan();
+                    Ok("Removed".into())
+                }
+                _ => Err("Not found".into()),
+            },
+            ["download", "retry"] => match &self.library {
+                Some(l) if l.retry(get("id")) => Ok("Trying again".into()),
+                _ => Err("Not found".into()),
             },
             ["unmatch"] => {
                 m.unmatch(get("id"));
-                "Cleared; the next scan matches it again".into()
+                Ok("Cleared; the next scan matches it again".into())
             }
-            _ => "Unknown action".into(),
+            _ => Err("Unknown action".into()),
         }
     }
 

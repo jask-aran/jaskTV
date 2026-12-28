@@ -36,6 +36,7 @@ mod jellyfin;
 mod live;
 mod live_look;
 mod live_pages;
+mod manage;
 mod remote_media;
 mod servers;
 mod source_policy;
@@ -65,6 +66,13 @@ pub struct Api {
     /// Files whose details are being read for a page: whoever else asks meanwhile shares the answer.
     probe_loads: crate::flight::Flights<Value>,
     index: RwLock<Option<Arc<Index>>>,
+    /// When the catalogue was last asked for (ms); whether it was put away since; what it was made from; and what wakes
+    /// the loop that keeps it.
+    asked: std::sync::atomic::AtomicI64,
+    away: AtomicBool,
+    filed: Mutex<Option<u64>>,
+    turning: Mutex<()>,
+    turn: std::sync::Condvar,
     building: AtomicBool,
     index_wait: Mutex<()>,
     index_cv: Condvar,
@@ -1077,6 +1085,11 @@ impl Api {
             series_loads: crate::flight::Flights::new(),
             probe_loads: crate::flight::Flights::new(),
             index: RwLock::new(None),
+            asked: std::sync::atomic::AtomicI64::new(0),
+            away: AtomicBool::new(false),
+            filed: Mutex::new(None),
+            turning: Mutex::new(()),
+            turn: std::sync::Condvar::new(),
             building: AtomicBool::new(false),
             index_wait: Mutex::new(()),
             index_cv: Condvar::new(),
@@ -1128,6 +1141,7 @@ impl Api {
             std::thread::spawn(move || {
                 let mut read = None;
                 loop {
+                    crate::wait_for_window();
                     core.api.jellyfin.keep(&core, &mut read);
                     std::thread::sleep(Duration::from_secs(30));
                 }
@@ -1136,17 +1150,34 @@ impl Api {
         if core.link.in_app() {
             let core = core.clone();
             std::thread::spawn(move || loop {
+                crate::wait_for_window();
                 core.api.remote_media.refresh(&core);
                 std::thread::sleep(Duration::from_secs(3));
             });
         }
-        let (mut seen, mut built) = (Value::Null, Instant::now());
+        let (mut seen, mut built, mut tidied) = (Value::Null, Instant::now(), Instant::now());
+        let mut latest = (Value::Null, Instant::now());
         let started_at = Instant::now();
         // The saved catalogue first: a title tapped right after opening waits for it. Working out what to watch for
         // changes (below) reads the whole match table once, which took longer than the loading itself. The loop's
         // first turn then finds the same fingerprint and rebuilds nothing.
-        self.build_whole(&core);
+        if !core.link.in_app() || crate::has_window() {
+            self.build_whole(&core);
+        } else {
+            self.away.store(true, Ordering::SeqCst);
+        }
         loop {
+            if !self.needed(&core) {
+                self.put_away();
+                // What came and went meanwhile: lists read, matches made.
+                if tidied.elapsed() >= Duration::from_secs(60) {
+                    tidied = Instant::now();
+                    crate::give_back_memory();
+                }
+            } else if self.away.swap(false, Ordering::SeqCst) {
+                // Asked for again.
+                self.build_whole(&core);
+            }
             // Nothing to build from yet, and each part that comes would be a build of its own.
             if self.settling(&core) && !self.all_here(&core) {
                 std::thread::sleep(Duration::from_millis(500));
@@ -1192,6 +1223,12 @@ impl Api {
                 playlist_revision
             ]);
             let due = now != seen || built.elapsed() >= Duration::from_secs(600) || self.settling(&core);
+            // Put away, only its file has to be up to date for whoever asks next: once nothing has changed for a minute, not
+            // at every few titles matched.
+            if now != latest.0 {
+                latest = (now.clone(), Instant::now());
+            }
+            let due = if self.away.load(Ordering::SeqCst) { now != seen && latest.1.elapsed() >= Duration::from_secs(60) } else { due };
             // Embedded Android runs this core in the client's process: a catalogue rebuild
             // (seconds of CPU) must not burst-starve the UI while video plays through core.
             // Defer it by leaving `seen`/`built` untouched — the next loop retries — and keep
@@ -1200,7 +1237,7 @@ impl Api {
             // because position saves keep noting it; it lapses ~2 minutes after playback ends.
             let playing = due
                 && core.link.in_app()
-                && self.index().is_some()
+                && (self.index_held().is_some() || self.away.load(Ordering::SeqCst))
                 && crate::skips::playback_wanted();
             if due && !playing {
                 seen = now;
@@ -1214,7 +1251,12 @@ impl Api {
             if !embedded_android || started_at.elapsed() >= Duration::from_secs(180) {
                 self.idle_skips(&core);
             }
-            std::thread::sleep(Duration::from_secs(10));
+            // Until the next look, or someone asks for a catalogue that was put away, or a window opens.
+            let until = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < until && !(self.away.load(Ordering::SeqCst) && self.needed(&core)) {
+                let guard = self.turning.lock().unwrap();
+                let _ = self.turn.wait_timeout(guard, Duration::from_millis(500));
+            }
         }
     }
 
@@ -1242,7 +1284,9 @@ impl Api {
         // of a fresh Arc, and the warm burst it used to trigger. This absorbs trigger inputs
         // that cannot alter the index (a playlist record edit outside the logins, the
         // periodic refresh, …); genuinely changed inputs move the fingerprint and rebuild.
-        if self.index().is_some_and(|ix| ix.fingerprint == fingerprint) {
+        // Put away, its file is what has to be up to date.
+        let filed = self.away.load(Ordering::SeqCst) && *self.filed.lock().unwrap() == Some(fingerprint);
+        if filed || self.index_held().is_some_and(|ix| ix.fingerprint == fingerprint) {
             self.building.store(false, Ordering::SeqCst);
             eprintln!("api: catalogue unchanged, rebuild skipped");
             return;
@@ -1269,6 +1313,7 @@ impl Api {
         {
             let _guard = self.index_wait.lock().unwrap();
             *self.index.write().unwrap() = Some(index.clone());
+            *self.filed.lock().unwrap() = Some(fingerprint);
         }
         self.index_cv.notify_all();
         if populated {
@@ -1324,7 +1369,7 @@ impl Api {
 
     /// This device's own Home or library, for one of the account's others that has none yet. None while it has none itself.
     pub(crate) fn page_here(&self, core: &Core, page: &str) -> Option<Value> {
-        if self.settling(core) || self.index().is_none() {
+        if self.settling(core) || (self.index_held().is_none() && !self.away.load(Ordering::SeqCst)) {
             return None;
         }
         let parts: Vec<&str> = page.split('/').collect();
@@ -1359,8 +1404,45 @@ impl Api {
         serde_json::from_slice(&got.body).ok().map(lent)
     }
 
+    /// The catalogue for whoever asks for it. One put away because nobody did (see [`Api::needed`]) is read again from its
+    /// file first; one that was never there yet isn't waited for.
     fn index(&self) -> Option<Arc<Index>> {
+        self.asked.store(crate::link::now_ms(), Ordering::SeqCst);
+        self.index_back()
+    }
+
+    /// [`Api::index`], for work that needs it only while it runs (`needed` knows when that is).
+    fn index_back(&self) -> Option<Arc<Index>> {
+        if let Some(index) = self.index_held() {
+            return Some(index);
+        }
+        if !self.away.load(Ordering::SeqCst) {
+            return None;
+        }
+        self.turn.notify_all();
+        let guard = self.index_wait.lock().ok()?;
+        let (_guard, _) = self.index_cv.wait_timeout_while(guard, Duration::from_secs(8), |_| self.index_held().is_none()).ok()?;
+        self.index_held()
+    }
+
+    /// The catalogue if it's in memory, for work nobody waits for.
+    fn index_held(&self) -> Option<Arc<Index>> {
         self.index.read().unwrap().clone()
+    }
+
+    /// Whether the catalogue should be in memory: a window shows it, or someone asked for it in the last minutes. It's the
+    /// most of what core holds, and a server waits for days between questions.
+    fn needed(&self, core: &Core) -> bool {
+        core.link.in_app() && crate::has_window() || self.skips_busy.load(Ordering::SeqCst) || crate::link::now_ms() - self.asked.load(Ordering::SeqCst) < 300_000
+    }
+
+    /// Takes the catalogue out of memory. Its file stays.
+    fn put_away(&self) {
+        // Said first: whoever finds it gone then knows to have it read again.
+        self.away.store(true, Ordering::SeqCst);
+        if self.index.write().unwrap().take().is_some() {
+            crate::give_back_memory();
+        }
     }
 
     /// Waits briefly for the background catalogue-index restore (a few hundred ms on a phone),
@@ -1372,7 +1454,7 @@ impl Api {
         let mut guard = self.index_wait.lock().unwrap();
         let deadline = Instant::now() + Duration::from_millis(750);
         loop {
-            if let Some(index) = self.index() {
+            if let Some(index) = self.index_held() {
                 return Some(index);
             }
             let now = Instant::now();
@@ -1481,6 +1563,8 @@ impl Api {
                     _ => (400, json!({ "error": "bad id" })),
                 })
             }
+            // The library's folders, matches and downloads, here or on the home server (manage.rs).
+            ["manage", rest @ ..] => return Some((200, manage::answer(core, rest, query, body))),
             ["servers"] => {
                 let status = servers::status(core);
                 return Some((200, status));
@@ -2020,7 +2104,9 @@ impl Api {
         }
         let (api, core) = (self.clone(), core.clone());
         std::thread::spawn(move || {
-            let mut rest = Some(Duration::from_secs(600));
+            // Every pass needs the catalogue: seldom, where it's put away between questions.
+            let shown = core.link.in_app() && crate::has_window();
+            let mut rest = Some(Duration::from_secs(if shown { 600 } else { 3600 }));
             // The home server reads for every device, or with none the keeper (home.rs): an app only where it is that.
             let served = core.link.in_app() && (crate::logins::served(&core) || crate::home::another_reads(&core));
             if served {
@@ -2047,7 +2133,7 @@ impl Api {
     }
 
     fn idle_targets(&self, core: &Core) -> Vec<i64> {
-        let Some(ix) = self.index() else {
+        let Some(ix) = self.index_back() else {
             return Vec::new();
         };
         // Most-recently-watched shows first: they are the ones whose next episodes are about to play.
@@ -2087,7 +2173,7 @@ impl Api {
     /// against its own length, are not refetched forever under absolute thresholds.
     /// Busy: the provider has a stream open — the pass stops and retries on a later trigger.
     fn idle_show(self: &Arc<Self>, core: &Core, tmdb_id: i64) -> IdleShow {
-        let Some(ix) = self.index() else { return IdleShow::Nothing };
+        let Some(ix) = self.index_back() else { return IdleShow::Nothing };
         let Some(c) = Self::preferred_show(&ix, tmdb_id, SourcePolicy::default()) else {
             return IdleShow::Nothing;
         };

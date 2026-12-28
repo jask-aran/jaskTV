@@ -90,7 +90,11 @@ impl Warmer {
                 if core.link.in_app() && !crate::warm_allowed() {
                     continue;
                 }
-                if let Some(ix) = core.api.index() {
+                // Nobody has asked for anything lately: no page to have ready, and its catalogue can go.
+                if !core.api.needed(&core) {
+                    continue;
+                }
+                if let Some(ix) = core.api.index_held() {
                     let key = core.api.warm.warmed_key(&core, &ix);
                     if core.api.warm.already_warmed(&key) {
                         continue;

@@ -710,6 +710,13 @@ fn ask_as<T>(core: &Core, request: impl Fn(&str) -> ureq::Request, body: Option<
     None
 }
 
+/// The home server's library, for an app that manages it (api/manage.rs).
+pub(crate) fn manage(core: &Core, path: &str, body: Option<&Value>, within: Duration) -> Option<Value> {
+    // Someone is waiting for this one: that it was away a moment ago doesn't answer him.
+    *AWAY.lock().unwrap() = None;
+    ask(core, |base| if body.is_some() { AGENT.post(&format!("{base}{path}")) } else { AGENT.get(&format!("{base}{path}")) }, body, within)
+}
+
 /// Tells the home server what a stream turned out to be here.
 pub(crate) fn tell_seen(core: &Core, seen: &Value) {
     let _ = ask(core, |base| AGENT.post(&format!("{base}/api/live/seen")), Some(seen), Duration::from_secs(5));

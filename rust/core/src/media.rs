@@ -435,6 +435,34 @@ impl Media {
         json!({ "files": files })
     }
 
+    /// The films and shows whose name or file name has [`q`] in it, or, without one, those that weren't identified. A show
+    /// is one row, whose match is set through its first file. At most [`most`] of them, and how many there are.
+    pub fn titles(&self, q: Option<&str>, most: usize) -> (Vec<Value>, usize) {
+        let s = self.state.lock().unwrap();
+        let q = q.map(str::to_lowercase);
+        let mut rows: Vec<(&MediaFile, usize)> = Vec::new();
+        let mut shows: HashMap<&str, usize> = HashMap::new();
+        for f in &s.files {
+            let name = f.path.rsplit(['\\', '/']).next().unwrap_or("");
+            let wanted = match &q {
+                Some(q) => [f.title.as_deref().unwrap_or(""), &f.guess_title, name].iter().any(|t| t.to_lowercase().contains(q.as_str())),
+                None => f.tmdb.is_none(),
+            };
+            if !wanted { continue; }
+            if f.kind == "episode" {
+                if let Some(at) = shows.get(f.guess_title.as_str()) { rows[*at].1 += 1; continue; }
+                shows.insert(&f.guess_title, rows.len());
+            }
+            rows.push((f, 1));
+        }
+        rows.sort_by_key(|(f, _)| f.title.as_deref().unwrap_or(&f.guess_title).to_lowercase());
+        let all = rows.len();
+        let rows = rows.into_iter().take(most).map(|(f, n)| json!({
+            "id": f.id, "show": f.kind == "episode", "title": f.title.as_deref().unwrap_or(&f.guess_title), "guess": f.guess_title,
+            "year": f.year.or(f.guess_year), "poster": f.poster, "known": f.tmdb.is_some(), "manual": f.manual, "files": n, "path": f.path }));
+        (rows.collect(), all)
+    }
+
     /// Every file with its path, for the server's own page.
     pub fn list_full(&self) -> Vec<MediaFile> {
         self.state.lock().unwrap().files.clone()
@@ -831,10 +859,11 @@ impl Media {
         ))
     }
 
-    /// Forgets a hand-set match so the next scan matches it again.
+    /// Forgets a hand-set match so the next scan matches it again: of a show, every episode's, as [`Media::set_match`] set it.
     pub fn unmatch(&self, id: &str) {
         let mut s = self.state.lock().unwrap();
-        if let Some(f) = s.files.iter_mut().find(|f| f.id == id) {
+        let show = s.files.iter().find(|f| f.id == id && f.kind == "episode").map(|f| f.guess_title.clone());
+        for f in s.files.iter_mut().filter(|f| f.id == id || (f.kind == "episode" && show.as_ref() == Some(&f.guess_title))) {
             f.tmdb = None;
             f.title = None;
             f.year = None;
@@ -1092,6 +1121,11 @@ fn walk(dir: &Path, out: &mut Vec<(PathBuf, u64)>, depth: u32, away: &mut Vec<Pa
             out.push((p, meta.len()));
         }
     }
+}
+
+/// Whether its name is a video's.
+pub(crate) fn is_video(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| VIDEO.contains(&e.to_ascii_lowercase().as_str()))
 }
 
 pub fn walk_pub(dir: &Path, out: &mut Vec<(PathBuf, u64)>) {

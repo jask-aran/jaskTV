@@ -37,7 +37,38 @@ pub fn last_play_ms() -> u64 {
     LAST_PLAY_MS.load(Ordering::SeqCst)
 }
 
+/// Whether another program fills the screen on this PC, a game most likely: it gets the machine to itself.
+pub fn gaming() -> bool {
+    #[cfg(windows)]
+    {
+        #[link(name = "shell32")]
+        extern "system" { fn SHQueryUserNotificationState(state: *mut i32) -> i32; }
+        #[link(name = "user32")]
+        extern "system" {
+            fn GetForegroundWindow() -> *mut std::ffi::c_void;
+            fn GetWindowThreadProcessId(window: *mut std::ffi::c_void, process: *mut u32) -> u32;
+        }
+        static SEEN: std::sync::Mutex<Option<(std::time::Instant, bool)>> = std::sync::Mutex::new(None);
+        let mut seen = SEEN.lock().unwrap();
+        if let Some((at, is)) = *seen { if at.elapsed().as_secs() < 5 { return is; } }
+        let (mut state, mut process) = (0, 0);
+        // SAFETY: each writes one number where it's told to.
+        let is = unsafe {
+            let window = GetForegroundWindow();
+            // 2: something fills the screen; 3: with the screen to itself.
+            SHQueryUserNotificationState(&mut state) == 0 && matches!(state, 2 | 3) && !window.is_null()
+                && GetWindowThreadProcessId(window, &mut process) != 0 && process != std::process::id()
+        };
+        *seen = Some((std::time::Instant::now(), is));
+        is
+    }
+    #[cfg(not(windows))]
+    false
+}
+
+/// Whether what can wait should: something plays, or a game has the screen.
 pub fn playback_wanted() -> bool {
+    if gaming() { return true; }
     let last = last_play_ms();
     if last == 0 {
         return false;

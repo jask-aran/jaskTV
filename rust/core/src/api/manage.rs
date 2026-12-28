@@ -1,0 +1,177 @@
+//! /api/manage: the library's folders, its wrong and missing matches, and what a server keeps and runs. The server's own
+//! page does the same (`Core::admin_action`); this is for an app, which manages its own core or, with `server=1`, the
+//! account's home server. A device paired with a code can't come here (lib.rs).
+use crate::Core;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::path::Path;
+use std::time::Duration;
+
+/// What an app may ask for. The rest of the server's own page (pairing, updates) isn't the library's.
+const ACTIONS: &[&[&str]] = &[
+    &["folder"], &["folder", "remove"], &["scan"], &["match"], &["unmatch"], &["download", "remove"], &["download", "retry"],
+    &["restart", "prowlarr"], &["restart", "torrserver"],
+];
+
+/// The answer always says so itself when something couldn't be done: `error`, in words.
+pub(super) fn answer(core: &Core, parts: &[&str], query: &HashMap<String, String>, body: Option<&[u8]>) -> Value {
+    let body: Option<Value> = body.map(|b| serde_json::from_slice(b).unwrap_or_default());
+    if core.link.in_app() && query.contains_key("server") {
+        return at_the_server(core, parts, query, body.as_ref());
+    }
+    match (parts, &body) {
+        ([], None) => state(core),
+        (["folders"], None) => folders(query.get("path").map_or("", String::as_str)),
+        (["titles"], None) => {
+            let q = query.get("q").map(|q| q.trim()).filter(|q| !q.is_empty());
+            let (titles, all) = core.media.as_ref().map(|m| m.titles(q, 40)).unwrap_or_default();
+            json!({ "titles": titles, "all": all })
+        }
+        (["find"], None) => find(core, query),
+        // Each is tried from here before it's kept: longer than anyone's request waits.
+        (["trackers"], Some(_)) => {
+            let services = core.services.clone();
+            std::thread::spawn(move || eprintln!("services: starter sites: {}", services.add_starter_trackers().unwrap_or_else(|e| e)));
+            json!({ "note": "Trying the starter sites. The ones that work appear in a minute or two." })
+        }
+        (_, Some(form)) if ACTIONS.contains(&parts) => {
+            let form: HashMap<String, String> = form.as_object().into_iter().flatten()
+                .map(|(k, v)| (k.clone(), v.as_str().map_or_else(|| v.to_string(), str::to_string))).collect();
+            let done = core.admin_action(parts, &form);
+            if done.is_ok() && parts == ["unmatch"] { core.spawn_scan(); }
+            match done { Ok(note) => json!({ "note": note }), Err(e) => json!({ "error": e }) }
+        }
+        _ => json!({ "error": "This version can't do that." }),
+    }
+}
+
+fn state(core: &Core) -> Value {
+    let app = core.link.in_app();
+    let mut out = core.media.as_ref().map(|m| m.status()).unwrap_or_default();
+    out["name"] = json!(crate::jobs::known_as(&core.link.name()));
+    out["app"] = json!(app);
+    // An app on Android sees only its own folder.
+    out["folders_here"] = json!(core.media.is_some() && !(app && cfg!(target_os = "android")));
+    out["tmdb"] = json!(!core.tmdb_key().is_empty());
+    if app {
+        let server = core.link.server_records().into_iter().find(|r| !r.helper && !r.secret.is_empty());
+        out["server"] = json!(server.map(|r| crate::jobs::known_as(&r.name).to_string()));
+        return out;
+    }
+    if let Some(l) = &core.library {
+        out["downloads"] = l.list();
+        out["downloads"]["dir"] = json!(l.dir().display().to_string());
+    }
+    out["services"] = core.services.status();
+    if core.services.manages(crate::services::Kind::Prowlarr) {
+        out["sites"] = json!(core.services.prowlarr_indexers().len());
+    }
+    out
+}
+
+/// The same question, asked of the home server.
+fn at_the_server(core: &Core, parts: &[&str], query: &HashMap<String, String>, body: Option<&Value>) -> Value {
+    let mut path = String::from("/api/manage");
+    for p in parts { path += "/"; path += p; }
+    let asked: Vec<String> = query.iter().filter(|(k, _)| *k != "server").map(|(k, v)| format!("{k}={}", crate::search::enc(v))).collect();
+    if !asked.is_empty() { path += "?"; path += &asked.join("&"); }
+    // A match fetches every season of its show. The app itself waits half a minute.
+    let within = Duration::from_secs(if body.is_some() { 27 } else { 12 });
+    crate::logins::manage(core, &path, body, within)
+        .unwrap_or_else(|| json!({ "error": "The home server didn't answer. It may be off, or need updating.", "away": true }))
+}
+
+/// TMDB's films or shows by name, to identify a file by hand.
+fn find(core: &Core, query: &HashMap<String, String>) -> Value {
+    let show = query.get("show").is_some_and(|s| s == "1");
+    let key = core.tmdb_key();
+    if key.is_empty() { return json!({ "error": "Add a TMDB key under Playlists & services first." }); }
+    let q = format!("query={}", crate::search::enc(query.get("q").map_or("", String::as_str)));
+    let found: Option<Value> = core.meta.tmdb(if show { "search/tv" } else { "search/movie" }, &q, &key).and_then(|b| serde_json::from_slice(&b).ok());
+    let Some(found) = found else { return json!({ "error": "TMDB didn't answer. Try again in a moment." }) };
+    let list: Vec<Value> = found["results"].as_array().into_iter().flatten().take(12).map(|v| json!({
+        "tmdb": format!("{}/{}", if show { "tv" } else { "movie" }, v["id"]), "title": v["title"].as_str().or(v["name"].as_str()),
+        "year": v["release_date"].as_str().or(v["first_air_date"].as_str()).and_then(|d| d.get(..4)),
+        "poster": v["poster_path"].as_str().map(|p| format!("https://image.tmdb.org/t/p/w185{p}")) })).collect();
+    json!({ "found": list })
+}
+
+/// The folders in [`path`], to choose one from; without a path, where to begin.
+fn folders(path: &str) -> Value {
+    let row = |p: &Path| json!({ "path": p.display().to_string(), "name": p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned()) });
+    let path = path.trim().trim_matches('"');
+    if path.is_empty() {
+        return json!({ "path": "", "up": null, "folders": places().iter().map(|p| row(p)).collect::<Vec<_>>() });
+    }
+    let at = Path::new(path);
+    if !at.is_absolute() { return json!({ "error": "Type the whole address, from the drive or the first / on." }); }
+    let read = match std::fs::read_dir(at) {
+        Ok(r) => r,
+        Err(e) => return json!({ "error": match e.kind() {
+            std::io::ErrorKind::NotFound => format!("There's no folder at {path}."),
+            std::io::ErrorKind::PermissionDenied => format!("{path} can't be opened from here: no permission."),
+            _ => format!("{path} can't be opened."),
+        } }),
+    };
+    let (mut inside, mut videos) = (Vec::new(), 0);
+    for e in read.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        // Followed where it's a link: a library is often one.
+        let Ok(m) = std::fs::metadata(e.path()) else { continue };
+        if !m.is_dir() {
+            videos += usize::from(crate::media::is_video(&e.path()));
+        } else if !hidden(&name, &m) {
+            inside.push(e.path());
+        }
+    }
+    inside.sort_by_key(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()));
+    let more = inside.len() > 400;
+    inside.truncate(400);
+    // Up from a drive is where one begins.
+    let up = at.parent().map_or(String::new(), |p| p.display().to_string());
+    json!({ "path": at.display().to_string(), "up": up, "videos": videos, "more": more, "folders": inside.iter().map(|p| row(p)).collect::<Vec<_>>() })
+}
+
+fn hidden(name: &str, _m: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    if std::os::windows::fs::MetadataExt::file_attributes(_m) & 0x2 != 0 { return true; }
+    name.starts_with(['.', '$']) || name == "System Volume Information" || name == "lost+found"
+}
+
+/// Where a library is likely to be.
+#[cfg(windows)]
+fn places() -> Vec<std::path::PathBuf> {
+    extern "system" { fn GetLogicalDrives() -> u32; }
+    // Not opened one by one: a network drive that is away takes half a minute to say so.
+    let drives = unsafe { GetLogicalDrives() };
+    let videos = std::env::var_os("USERPROFILE").map(|h| Path::new(&h).join("Videos")).filter(|p| p.is_dir());
+    videos.into_iter().chain((0..26u8).filter(|i| drives & (1 << i) != 0).map(|i| format!("{}:\\", (b'A' + i) as char).into())).collect()
+}
+
+#[cfg(not(windows))]
+fn places() -> Vec<std::path::PathBuf> {
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    home.into_iter().chain(["/mnt", "/media", "/srv", "/"].map(Into::into)).filter(|p| p.is_dir()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn folders_are_listed_without_hidden_ones_and_videos_are_counted() {
+        let at = std::env::temp_dir().join(format!("jasktv-folders-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&at);
+        for d in ["Shows", "films", ".cache", "$RECYCLE.BIN"] { std::fs::create_dir_all(at.join(d)).unwrap(); }
+        for f in ["one.mkv", "two.MP4", "notes.txt"] { std::fs::write(at.join(f), "x").unwrap(); }
+        let v = folders(&at.display().to_string());
+        let names: Vec<_> = v["folders"].as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["films", "Shows"]);
+        assert_eq!(v["videos"], 2);
+        assert_eq!(v["up"], json!(at.parent().unwrap().display().to_string()));
+        assert!(folders(&at.join("gone").display().to_string())["error"].as_str().unwrap().contains("no folder"));
+        assert!(folders("films")["error"].is_string(), "an address that isn't whole");
+        assert!(!folders("")["folders"].as_array().unwrap().is_empty());
+        std::fs::remove_dir_all(&at).unwrap();
+    }
+}
