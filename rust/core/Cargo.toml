@@ -24,6 +24,8 @@ tract-onnx = "0.21"
 mdns-sd = { version = "0.13", default-features = false }
 tungstenite = { version = "0.24", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"] }
 flate2 = "1"
+# A Chromecast is spoken to over TLS (tv/castv2.rs); the same one ureq brings.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 quick-xml = "0.37"
 rusqlite = { version = "0.32", features = ["bundled"] }
 # The sign-in QR code, drawn in the console and as SVG on the setup page.

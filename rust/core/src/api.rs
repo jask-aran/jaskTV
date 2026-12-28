@@ -558,7 +558,7 @@ fn set_settings(core: &Core, body: Option<&[u8]>) -> (u16, Value) {
     (200, settings_view(core))
 }
 
-fn no_window(cmd: &mut std::process::Command) {
+pub(crate) fn no_window(cmd: &mut std::process::Command) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -1683,7 +1683,14 @@ impl Api {
             }
             // What is going on in the background, and whether this device is still getting its library (jobs.rs).
             ["syncing"] => return Some((200, json!({"jobs": crate::jobs::list(Duration::from_millis(1200)), "settling": self.settling(core), "late": self.late.load(Ordering::SeqCst), "bare": bare(core)}))),
-            ["devices"] => return Some((200, core.lan.devices())),
+            ["devices"] => {
+                // This device's own TV receivers, then the account's devices.
+                let mut rows = core.lan.devices();
+                if let Some(all) = rows.as_array_mut() {
+                    all.extend(core.tv.rows());
+                }
+                return Some((200, rows));
+            }
             // Who is using each playlist, over every device of the account (logins.rs).
             ["logins"] => return Some((200, crate::logins::view(core))),
             ["logins", "use"] => return Some(crate::logins::used(core, body)),
@@ -1694,7 +1701,9 @@ impl Api {
                 return Some(
                     match body.and_then(|b| serde_json::from_slice::<Value>(b).ok()) {
                         Some(c) if c["type"].is_string() => {
-                            if core.lan.command(id, c) {
+                            if let Some(answer) = core.tv.command(id, &c) {
+                                answer
+                            } else if core.lan.command(id, c) {
                                 (200, json!({ "sent": true }))
                             } else {
                                 (
@@ -4227,6 +4236,27 @@ impl Api {
             value["own"] = json!(true);
         }
         out
+    }
+
+    /// Where the file of `key` is, for this device to hand on to a TV: the login's stream is this device's from now on.
+    pub(crate) fn for_tv(&self, core: &Core, key: &str) -> Option<(String, Option<String>)> {
+        let ix = self.index()?;
+        let free = login_of(core, key).is_none_or(|login| GATE.play(&login, key, None, core.provider.streams_allowed(&login)));
+        crate::skips::note_playback();
+        let (url, agent) = self.source(core, &ix, key)?;
+        let url = match url.starts_with("http") {
+            true if free => self.redirected(&url, agent.as_deref()),
+            true => self.known_redirect(&url).unwrap_or(url),
+            false => url,
+        };
+        Some((url, agent))
+    }
+
+    /// Keeps how far a film on a TV is, as the player here would.
+    pub(crate) fn keep_position(&self, core: &Core, v: &Value) {
+        if let Some(Err(e)) = self.index().map(|ix| self.save_position(core, &ix, v)) {
+            eprintln!("tv: position not kept: {e}");
+        }
     }
 
     fn save_position(&self, core: &Core, ix: &Index, v: &Value) -> Result<(), String> {

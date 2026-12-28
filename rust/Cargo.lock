@@ -1194,6 +1194,7 @@ dependencies = [
  "quick-xml",
  "regex-lite",
  "rusqlite",
+ "rustls",
  "serde",
  "serde_json",
  "sha1",

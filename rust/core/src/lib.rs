@@ -39,6 +39,8 @@ mod services;
 mod shared;
 mod skips;
 mod torrent;
+mod tv;
+pub use tv::{set_sound_maker, Maker as SoundMaker};
 
 /// Recognise named intro and end-credit chapters from a player's already-open media.
 pub fn chapter_skips(
@@ -511,6 +513,7 @@ struct Core {
     matcher: Arc<matcher::Matcher>,
     services: Arc<services::Services>,
     lan: Arc<lanpeer::LanPeer>,
+    tv: tv::Receivers,
     images: Arc<images::Images>,
     meta: Arc<meta::Meta>,
     library: Option<Arc<library::Library>>,
@@ -920,6 +923,7 @@ fn serve(cfg: Config, server: Arc<Server>, port: u16, launch_token: Option<Strin
         matcher,
         services,
         lan,
+        tv: Default::default(),
         images,
         meta: Arc::new(meta::Meta::new(base_dir().join("cache").join("meta"))),
         library,
@@ -931,6 +935,7 @@ fn serve(cfg: Config, server: Arc<Server>, port: u16, launch_token: Option<Strin
         std::thread::spawn(move || core.api.clone().run(core));
     }
     logins::start(&core);
+    tv::start(&core);
     home::start(&core);
     if let Some(l) = core.library.clone() {
         let link = core.link.clone();
