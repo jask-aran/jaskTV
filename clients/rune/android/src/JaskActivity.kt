@@ -215,6 +215,20 @@ class JaskActivity : RuneActivity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        // Rune starts core inside super.onCreate. Give it the same name and kind as the Kotlin client.
+        val kind = when {
+            isTv() || packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK) ||
+                packageManager.hasSystemFeature(PackageManager.FEATURE_TELEVISION) -> "tv"
+            resources.configuration.smallestScreenWidthDp >= 600 -> "tablet"
+            else -> "phone"
+        }
+        val name = runCatching { Settings.Global.getString(contentResolver, "device_name") }.getOrNull()
+            ?.trim()?.takeIf { it.isNotEmpty() } ?: when {
+                Build.MODEL == "AFTKRT" -> "Fire TV Stick 4K Max"
+                Build.MODEL.startsWith(Build.MANUFACTURER, ignoreCase = true) -> Build.MODEL
+                else -> "${Build.MANUFACTURER.replaceFirstChar { it.uppercase() }} ${Build.MODEL}"
+            }
+        clientIdentity = "$kind\n$name"
         super.onCreate(savedInstanceState)
         current = WeakReference(this)
         display()?.mode?.let { m -> runCatching { nativeDisplayLines(minOf(m.physicalWidth, m.physicalHeight)) } }
@@ -497,6 +511,9 @@ class JaskActivity : RuneActivity() {
     }
 
     companion object {
+        @Volatile private var clientIdentity = ""
+        @JvmStatic fun deviceIdentity(): String = clientIdentity
+
         @Volatile private var current = WeakReference<JaskActivity>(null)
         @Volatile private var playing = false
         private val main = Handler(Looper.getMainLooper())

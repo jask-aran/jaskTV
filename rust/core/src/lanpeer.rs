@@ -35,12 +35,15 @@ fn platform_name() -> &'static str {
 }
 
 // Private to the embedding process. No HTTP endpoint can impersonate an incoming command.
-static RECEIVE: OnceLock<Box<dyn Fn(Value) + Send + Sync>> = OnceLock::new();
+type Receiver = Arc<dyn Fn(Value) + Send + Sync>;
+static RECEIVE: Mutex<Option<Receiver>> = Mutex::new(None);
 static LOCAL: Mutex<Value> = Mutex::new(Value::Null);
 static CHANGED: std::sync::Condvar = std::sync::Condvar::new();
 
 pub fn on_remote_command(receive: impl Fn(Value) + Send + Sync + 'static) {
-    let _ = RECEIVE.set(Box::new(receive));
+    // Android can recreate the Activity while core survives. The previous Rune host
+    // silently drops updates after it closes, including requests to release a stream.
+    *RECEIVE.lock().unwrap() = Some(Arc::new(receive));
 }
 
 pub fn set_presence(playing: Value) {
@@ -55,9 +58,24 @@ pub fn set_presence(playing: Value) {
 
 /// Gives the app around this core a command from another device.
 pub(crate) fn receive(command: Value) {
-    if let Some(receive) = RECEIVE.get() {
+    let handler = RECEIVE.lock().unwrap().clone();
+    if let Some(receive) = handler {
         receive(command);
     }
+}
+
+#[test]
+fn release_reaches_the_recreated_app() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let old = tx.clone();
+    on_remote_command(move |_| old.send("old").unwrap());
+    on_remote_command(move |cmd| {
+        assert_eq!(cmd["type"], "release");
+        tx.send("current").unwrap();
+    });
+    receive(json!({"type": "release"}));
+    *RECEIVE.lock().unwrap() = None;
+    assert_eq!(rx.try_iter().collect::<Vec<_>>(), ["current"]);
 }
 
 /// The linked devices hear from this one now, not at the next heartbeat.
@@ -408,37 +426,26 @@ impl LanPeer {
                 "near": true, "presence": p.filter(|p| fresh(p)) }),
             );
         }
-        // One row per device: a reinstall leaves an old record with the same name; keep the linked or latest.
-        let mut seen: HashMap<(String, String), usize> = HashMap::new();
-        let mut rows: Vec<Value> = Vec::new();
+        drop(devices);
         let rtt = self.rtt.lock().unwrap();
-        for mut d in out {
+        for d in &mut out {
             if let Some(ms) = d["id"].as_str().and_then(|id| rtt.get(id)) {
                 d["rtt"] = json!(ms);
             }
-            if d["kind"] == "desktop" && d["presence"]["name"].is_string() {
-                d["name"] = d["presence"]["name"].clone();
-            }
-            let k = (
-                d["kind"].as_str().unwrap_or("").to_string(),
-                d["name"].as_str().unwrap_or("").to_string(),
-            );
-            let score = |d: &Value| {
-                (d["near"] == true) as i64 * (1 << 62) + d["lastSeen"].as_i64().unwrap_or(0)
-            };
-            match seen.get(&k) {
-                Some(&i) => {
-                    if score(&d) > score(&rows[i]) {
-                        rows[i] = d;
-                    }
-                }
-                None => {
-                    seen.insert(k, rows.len());
-                    rows.push(d);
-                }
-            }
         }
-        Value::Array(rows)
+        crate::device::describe(&mut out, &presence);
+        Value::Array(out)
+    }
+
+    pub(crate) fn describe_account(&self, mut account: Value) -> Value {
+        if let Some(rows) = account["devices"].as_array_mut() {
+            for d in rows.iter_mut().filter(|d| d["this"] == true) {
+                d["name"] = json!(self.link.name());
+                d["kind"] = json!(self.link.device_kind());
+            }
+            crate::device::describe(rows, &self.presence.lock().unwrap());
+        }
+        account
     }
 
     /// Whether a device that proved it holds the mesh key may link. Signed in: only while it is on the account.
@@ -828,7 +835,7 @@ impl LanPeer {
                             p = json!({"at":t});
                         }
                         p["device"] = json!(me);
-                        p["deviceKind"] = json!("desktop");
+                        p["deviceKind"] = json!(this.link.device_kind());
                         p["platform"] = json!(platform_name());
                         p["name"] = json!(name);
                         if p["at"].is_null() {

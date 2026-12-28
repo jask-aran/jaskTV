@@ -927,6 +927,22 @@ unsafe fn load_activity_class(j: &Jni) -> Result<Obj, String> {
     }
 }
 
+/// Read once before starting the embedded core, including on an already signed-in install.
+pub(crate) fn identify_client() {
+    let identity = with_activity_env(|j, m| unsafe {
+        let class = m.class as Obj;
+        let method = j.static_method(class, c"deviceIdentity", c"()Ljava/lang/String;")?;
+        let value = j.call_static_object_id(class, method, c"deviceIdentity", &[])?;
+        j.string_value(value)
+    });
+    if let Some((kind, name)) = identity.as_deref().ok().and_then(|s| s.split_once('\n')) {
+        jasktv_core::set_android_client(kind, name);
+    } else {
+        let kind = if characteristics_tv() { "tv" } else { "phone" };
+        jasktv_core::set_android_client(kind, &system_property("ro.product.model").unwrap_or_default());
+    }
+}
+
 /// Runs `f` with this thread's `JNIEnv` and JaskActivity's cached class/method IDs.
 fn with_activity_env<R>(f: impl FnOnce(&Jni, ActivityMethods) -> Result<R, String>) -> Result<R, String> {
     let env = thread_env()?;

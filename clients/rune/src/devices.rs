@@ -514,59 +514,6 @@ fn pad(id: &str, avail_w: f32, playing: bool, phone: bool) -> El {
             .child(kbtn("On now", "What else is on", Some(&icons::LIBRARY), 166, 2.0 * key_w + 8.0, 54.0, 16.0)))
 }
 
-fn known_kind(kind: &str) -> bool {
-    matches!(kind, "tv" | "tablet" | "desktop" | "phone" | "core" | "web")
-}
-
-/// One row per physical device, as core's /api/devices already dedups: a reinstall leaves an old
-/// record with the same name, and an account name frozen at sign-in goes stale. The freshest
-/// name is the one live presence carries now; the kind is the account record's when recognised,
-/// else presence's `deviceKind`, else an "unknown" bucket (never guessed as a phone). The linked
-/// or latest-seen record of each (kind, name) wins; unnamed records dedup by id, never together.
-fn dedup_rows(rows: Vec<Value>) -> Vec<Value> {
-    use std::collections::HashMap;
-    let mut seen: HashMap<(String, String), usize> = HashMap::new();
-    let mut out: Vec<Value> = Vec::new();
-    for mut device in rows {
-        let Some(id) = device["id"].as_str().map(str::to_string) else {
-            continue;
-        };
-        let p = device["presence"].clone();
-        let kind = device["kind"]
-            .as_str()
-            .filter(|k| known_kind(k))
-            .or_else(|| p["deviceKind"].as_str().filter(|k| known_kind(k)))
-            .unwrap_or("unknown")
-            .to_string();
-        let name = p["name"]
-            .as_str()
-            .filter(|n| !n.trim().is_empty())
-            .or_else(|| device["name"].as_str())
-            .map(|n| n.trim().to_string())
-            .unwrap_or_default();
-        device["kind"] = json!(kind);
-        if !name.is_empty() {
-            device["name"] = json!(name);
-        }
-        let key = (kind, if name.is_empty() { id.clone() } else { name });
-        let score = |d: &Value| {
-            (d["near"] == true) as i64 * (1 << 62) + d["lastSeen"].as_i64().unwrap_or(0)
-        };
-        match seen.get(&key) {
-            Some(&i) => {
-                if score(&device) > score(&out[i]) {
-                    out[i] = device;
-                }
-            }
-            None => {
-                seen.insert(key, out.len());
-                out.push(device);
-            }
-        }
-    }
-    out
-}
-
 pub fn sheet(s: &State, h: f32, w: f32) -> El {
     let d = &s.devices;
     // TV: a wider panel (476pt native, was 560pt at the preview scale) so the 41pt
@@ -598,8 +545,8 @@ pub fn sheet(s: &State, h: f32, w: f32) -> El {
         .child(if remote { chip("Close", close).key("devices-close") } else { chip("Close", close).key("devices-close").autofocus() });
     let mut list = col().w_full().gap(12.0);
     let mut count = 0;
-    let rows = dedup_rows(d.rows.clone().unwrap_or_default());
-    for device in &rows {
+    // Core resolves live names and distinguishes same-name devices. Keep its labels intact.
+    for device in d.rows.iter().flatten() {
         let Some(id) = device["id"].as_str() else {
             continue;
         };

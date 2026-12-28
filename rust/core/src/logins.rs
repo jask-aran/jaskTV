@@ -217,6 +217,12 @@ impl State {
         });
     }
 
+    /// The stop button asks about a play, just like in_the_way. The gate can still
+    /// report a live preview after the player has closed.
+    fn play_on(&self, login: &str, device: &str) -> Option<&Row> {
+        self.rows.get(login)?.iter().find(|r| r.device == device && r.open.kind == Use::Play)
+    }
+
     /// Whether a device other than `but` uses `login` in a way background work must leave alone.
     fn used_by_others(&self, login: &str, but: &str, now: Instant) -> bool {
         self.rows.get(login).into_iter().flatten().any(|r| r.device != but && (!r.open.kind.watched() || r.blocks(now)))
@@ -873,7 +879,10 @@ pub fn holder(core: &Core, key: &str) -> Option<Value> {
     let state = LOGINS.state.lock().unwrap();
     ours.retain(|o| !state.rows.values().flatten().any(|r| r.released && o["device"] == r.device));
     drop(state);
-    in_the_way(&login, &me)
+    let mut holder = in_the_way(&login, &me)?;
+    // A home server running an older version can still supply the old fallback.
+    holder["name"] = json!(crate::device::playback_name(holder["name"].as_str().unwrap_or_default(), holder["device"].as_str()?));
+    Some(holder)
 }
 
 /// Whoever of `login`'s watchers must be asked before `me` plays: none while the account has a stream to spare. A
@@ -916,8 +925,8 @@ pub fn stop(core: &Core, body: Option<&[u8]>) -> (u16, Value) {
     let state_of = || {
         let mut state = LOGINS.state.lock().unwrap();
         state.sweep(Instant::now());
-        let row = state.rows.get_mut(&login).and_then(|rows| rows.iter_mut().find(|r| r.device == device && r.open.kind.watched()))?;
-        Some((row.name.clone(), row.paused.is_some()))
+        let row = state.play_on(&login, device)?;
+        Some((crate::device::playback_name(&row.name, device), row.paused.is_some()))
     };
     let Some((name, was_paused)) = state_of() else { return (200, json!({ "ok": true })) };
     if !core.lan.command(device, json!({ "type": "release" })) && (linked || !crate::relay::stop(core, device)) {
@@ -986,7 +995,7 @@ fn table(core: &Core) -> Value {
         .map(|(login, name, playlists)| {
             let mut ours: Vec<Value> = Vec::new();
             for r in state.rows.get(&login).into_iter().flatten() {
-                ours.push(json!({ "device": r.device, "name": r.name, "kind": r.open.kind, "title": r.open.title, "detail": r.open.detail,
+                ours.push(json!({ "device": r.device, "name": crate::device::playback_name(&r.name, &r.device), "kind": r.open.kind, "title": r.open.title, "detail": r.open.detail,
                     "seconds": now.saturating_duration_since(r.since).as_secs(), "heard": now.saturating_duration_since(r.heard).as_secs(),
                     "paused": r.paused.is_some(), "pausedFor": r.paused.map(|at| now.saturating_duration_since(at).as_secs()),
                     "blocks": r.blocks(now), "far": r.far, "canStop": near.contains(&r.device) || (r.far && crate::relay::can_stop(&r.device)) }));
@@ -1048,6 +1057,16 @@ mod tests {
         assert_eq!(names(&s), ["tv Play Y", "tv Idle "]);
         s.set("tv", "TV", vec![], |id| id == PLAYER, t);
         assert_eq!(names(&s), ["tv Idle "]);
+    }
+
+    #[test]
+    fn a_preview_does_not_keep_a_stop_waiting() {
+        let (mut s, t) = (State::default(), Instant::now());
+        s.set("tv", "TV", vec![open("core-1", Use::Preview, ""), open(PLAYER, Use::Play, "X")], |_| true, t);
+        assert_eq!(s.play_on("a", "tv").unwrap().open.title, "X");
+        s.set("tv", "TV", vec![], |id| id == PLAYER, t);
+        assert!(s.play_on("a", "tv").is_none());
+        assert_eq!(names(&s), ["tv Preview "]);
     }
 
     #[test]

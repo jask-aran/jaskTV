@@ -232,6 +232,8 @@ pub fn start() {
         Some(s) => s.trim().trim_end_matches('/').to_string(),
         None if matches!(st, 'a' | 'b' | 'c' | 'd' | 'e') => "http://127.0.0.1:9".to_string(),
         None => {
+            #[cfg(target_os = "android")]
+            crate::android::identify_client();
             let dir = embedded_dir();
             let config = dir.join("jasktv-core.json");
             // Seed the account server when the config doesn't carry one: missing, empty (a

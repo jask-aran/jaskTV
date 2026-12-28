@@ -321,7 +321,7 @@ pub struct Link {
     role: String,
     advertise: Vec<String>,
     public_url: Mutex<String>,
-    /// Core inside an app (the desktop client): it joins the account as that device ("desktop") and only reads it,
+    /// Core inside an app: it joins the account as that device and only reads it,
     /// never writing a server record, so no other device takes it for a jaskTV server.
     in_app: std::sync::atomic::AtomicBool,
     /// In an app: the token its own requests carry, made at each start and never saved.
@@ -362,15 +362,15 @@ impl Link {
     }
     pub fn name(&self) -> String {
         if self.in_app() {
-            device_name().replacen("jaskTV server", "jaskTV", 1)
+            crate::device::client().1.clone()
         } else {
             device_name()
         }
     }
 
-    fn device_kind(&self) -> &'static str {
+    pub(crate) fn device_kind(&self) -> &'static str {
         if self.in_app() {
-            "desktop"
+            crate::device::client().0
         } else {
             "core"
         }
@@ -2742,9 +2742,12 @@ pub(crate) fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-/// "jasktv-core on <machine>".
 pub fn device_name() -> String {
-    let host = std::env::var("COMPUTERNAME")
+    format!("jaskTV server on {}", hostname().unwrap_or_else(|| "this machine".into()))
+}
+
+pub(crate) fn hostname() -> Option<String> {
+    std::env::var("COMPUTERNAME")
         .ok()
         .or_else(|| {
             std::fs::read_to_string("/etc/hostname")
@@ -2753,8 +2756,6 @@ pub fn device_name() -> String {
         })
         .or_else(|| std::env::var("HOSTNAME").ok())
         .filter(|h| !h.is_empty())
-        .unwrap_or_else(|| "this machine".into());
-    format!("jaskTV server on {host}")
 }
 
 /// The machine's address on its main network: the one used to reach the outside. A UDP "connect" sends nothing.

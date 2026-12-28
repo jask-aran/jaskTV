@@ -26,6 +26,9 @@ mod lanpeer;
 pub use home::set_device_state;
 pub use lanpeer::{on_remote_command, set_presence};
 mod link;
+mod device;
+#[cfg(target_os = "android")]
+pub use device::set_android_client;
 mod logins;
 mod matcher;
 mod peers;
@@ -1407,6 +1410,7 @@ impl Core {
                 json_response(
                     self.link
                         .account_devices()
+                        .map(|account| self.lan.describe_account(account))
                         .unwrap_or_else(|e| json!({ "error": e })),
                 )
             }
