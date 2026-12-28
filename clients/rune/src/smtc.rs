@@ -175,6 +175,13 @@ fn create(handle: AppHandle<State>) -> Option<Smtc> {
 /// Publish the player's current title/status/timeline to the OS session (creating it on first
 /// playback). Called every poll; sends only what changed, plus a timeline refresh every 2 s while
 /// playing so the session's extrapolated position can't drift far from the truth.
+/// The window its session belongs to closed: the next one gets a session of its own.
+#[cfg(windows)]
+pub fn window_gone() {
+    if let Some(m) = SMTC.lock().unwrap().take() { let _ = m.controls.SetPlaybackStatus(MediaPlaybackStatus::Closed); }
+    if let Ok(mut t) = LAST_CREATE.lock() { *t = None; }
+}
+
 #[cfg(windows)]
 pub fn sync(s: &State) {
     let snap = s.play.as_ref().map(|p| {

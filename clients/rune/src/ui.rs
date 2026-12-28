@@ -3,6 +3,7 @@
 
 pub(crate) mod live;
 pub(crate) mod settings;
+pub(crate) mod manage;
 mod sign_in;
 mod syncing;
 pub(crate) mod tv_metrics;

@@ -92,7 +92,18 @@ pub fn start(s: &State) {
         jasktv_core::on_remote_command(move |command| {
             handle.update(move |s, tx| {
                 // Who is signing in to the account, from the account server rather than another device.
-                if command.get("asks").is_some() { s.show_asks(serde_json::from_value(command["asks"].clone()).unwrap_or_default(), tx); return; }
+                if command.get("asks").is_some() { 
+                    s.show_asks(serde_json::from_value(command["asks"].clone()).unwrap_or_default(), tx);
+                    #[cfg(windows)]
+                    crate::tray::tell_of_asks(s);
+                    return;
+                }
+                #[cfg(windows)]
+                if crate::tray::asleep() {
+                    // Something sent here to be played opens the window; the rest is about one.
+                    if command["type"] != "cast" { return; }
+                    crate::tray::wake(s);
+                }
                 receive(s, tx, command)
             });
         });

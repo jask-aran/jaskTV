@@ -32,6 +32,8 @@ mod exo;
 pub mod android;
 mod ui;
 mod smtc;
+#[cfg(windows)]
+mod tray;
 mod components;
 mod trace;
 #[cfg(all(target_arch = "wasm32", feature = "demo"))]
@@ -1107,6 +1109,8 @@ pub struct State {
     pub account_note: Option<String>,
     /// The Settings page that's open: None is a phone's list, and the first page where the list is beside it.
     pub(crate) settings_page: Option<ui::settings::Page>,
+    /// Settings' Library page.
+    pub(crate) manage: ui::manage::Manage,
     /// The form or question open on a Settings page, one at a time.
     pub(crate) settings_form: Option<&'static str>,
     /// The device or playlist whose removal is being asked about.
@@ -3267,6 +3271,7 @@ impl State {
         self.settings_remove = None;
         // What was said about the page being left. A note that comes with the page being opened is set after this.
         self.account_note = None;
+        if page == Some(ui::settings::Page::Library) { self.manage.opened(); }
         if page == Some(ui::settings::Page::Account) { self.load_account_devices(); self.account_at = -10.0; }
         self.page_scroll[self.scroll_slot()] = 0.0;
         tx.scroll_to_y("page", 0.0);
@@ -3284,6 +3289,7 @@ impl State {
     fn settings_back(&mut self, tx: &mut Tx) -> bool {
         if self.settings_form.take().is_some() | self.settings_remove.take().is_some() { return true; }
         if std::mem::take(&mut self.adding_playlist) { return true; }
+        if self.settings_page == Some(ui::settings::Page::Library) && self.manage.back() { return true; }
         if !ui::settings::beside() {
             if self.settings_page.is_none() { return false; }
             self.show_settings_page(None, tx);
@@ -7960,6 +7966,7 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if let Some(left) = s.asks.first().map(|a| (a.until - net::wall_ms() as f64) / 1000.0) {
         if left <= 0.0 { s.asks.remove(0); } else { tx.wake_after(std::time::Duration::from_secs_f64(left.min(600.0) + 0.1)); }
     }
+    if s.dest == Dest::Settings && s.settings_page == Some(ui::settings::Page::Library) { s.follow_library(now, tx); }
     if now - s.account_at > every {
         s.account_at = now;
         s.check_account();
@@ -9279,6 +9286,8 @@ pub fn start() {
 
 pub(crate) fn launch() {
     startup::begin();
+    #[cfg(windows)]
+    if !tray::first() { return; }
     // Android diagnostics first, before `App::new`/any GPU init: forward `debug.jasktv.*` system
     // properties to the env vars Rune/wgpu read (`setprop` before launch; inert when unset).
     #[cfg(target_os = "android")]
@@ -9324,79 +9333,17 @@ pub(crate) fn launch() {
             );
         }
         if stage() != 'h' { setup_diagnostic(s, waker, stage()); return; }
-        // Posters keep only their small encoded bytes once they're on the GPU (decoded again if a texture is lost),
-        // so hundreds of them don't hold hundreds of MB of pixels in system memory.
-        let limits = rune::ImageLimits::new().with_gpu_only(gpu_only()).with_first_frame_only(true);
-        s.images.cache = Some(ImageCache::new(waker.clone()).with_default_limits(limits));
+        s.waker = Some(waker);
         startup::mark("app.setup");
         #[cfg(not(target_arch = "wasm32"))]
         net::start();
         startup::mark("app.core");
         #[cfg(linked)]
         if devices::linked() { devices::start(s); }
-        s.waker = Some(waker);
-        if !s.prefs.server_base.is_empty() {
-            net::set_manual(s.prefs.server_base.clone(), s.prefs.server_secret.clone());
-            s.server_addr_edit = TextEdit::new(s.prefs.server_base.clone());
-            s.server_secret_edit = TextEdit::new(s.prefs.server_secret.clone()).secure();
-        }
-        s.load_playlists();
-        s.load_settings_keys();
-        // Restore a captured playback session after the embedded core has loaded its catalogue.
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Ok(resume) = std::env::var("JASKTV_RESUME") {
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&resume) {
-                if let Ok(play) = serde_json::from_value::<Playing>(v["play"].clone()) {
-                    s.resume_on_start = Some((play, v["paused"].as_bool().unwrap_or(false)));
-                }
-            }
-        }
-        // For looking at a screen without clicking to it: JASKTV_START=title:movie:<tmdb> or sources:show:<tmdb>:<s>:<e>.
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(start) = launch_option("START") {
-            // play:<seconds>:<media key> opens the player straight on that file.
-            if let Some(rest) = start.strip_prefix("play:") {
-                if let Some((at, key)) = rest.split_once(':') {
-                    let ms = at.parse::<f64>().map(|a| (a * 1000.0) as i64).ok();
-                    s.play(Playing { media_key: key.to_string(), title: "Test".into(), start: ms, ..Default::default() }, vec![]);
-                }
-            }
-            // asking shows someone signing in elsewhere.
-            if start == "asking" { s.prefs.welcomed = true; s.asks = vec![Ask { code: "ABCD2345".into(), name: "Chrome on Windows".into(), choices: vec!["482913".into(), "105577".into(), "930264".into()], until: net::wall_ms() as f64 + 600_000.0 }]; }
-            // live:<page> opens Live TV on one of its pages ("sport", "tv", "guide", "channels", "choose", "picker", "month:<ahead>:<day>").
-            if let Some(page) = start.strip_prefix("live:") { s.dest = Dest::Live; s.live.start_on(page); }
-            let p: Vec<&str> = if start.starts_with("live:") { Vec::new() } else { start.split(':').collect() };
-            if let (Some(what), Some(kind), Some(Ok(tmdb))) = (p.first(), p.get(1), p.get(2).map(|t| t.parse::<i64>())) {
-                let show = *kind == "show";
-                let card = Card { key: format!("{kind}:{tmdb}"), tmdb: Some(tmdb), show, ..Default::default() };
-                let entry = s.title(card);
-                s.open.push(entry);
-                if *what == "sources" {
-                    let ep = p.get(3).zip(p.get(4)).and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?)));
-                    s.show_sources(ep);
-                }
-            }
-        }
-        s.preload_cached_views();
-        // The first screen is Home, which reads the library (watching/watchlist/owned) and
-        // downloads — not either catalogue home or the separate owned list. Those load
-        // lazily now: a home on `select()` to Movies/Shows (poll refreshes only the current
-        // destination's stale/missing home), owned via the library's own list, a server
-        // check that reports media pending, or the Library route. Firing all of them here
-        // saturated core/network before Home could paint on Fire TV. A preloaded saved
-        // home still paints instantly when its tab is visited, live refresh following.
-        // `load_library` asks for downloads itself; asking again here fired a duplicate
-        // /api/saves at startup (§9.1 — the async preload leaves the library absent at
-        // this point, so the old unconditional ask always doubled). Ask directly only
-        // when the library was already present, keeping exactly one ask on every path.
-        // `/api/library` already returns the watching rows (and the cached-view preload
-        // seeds `watching` from it too), so the old fallback `/api/watching` request was
-        // a duplicate when the library ask was in flight. Keeping only `load_library`
-        // means a failed library ask is retried by poll before watching appears; the
-        // tradeoff is that a working `/api/watching` no longer fills Continue Watching
-        // while `/api/library` itself is failing.
-        if s.library.is_none() { s.load_library(); } else { s.load_downloads(); }
-        startup::mark("app.setup.done");
+        // Started into the tray: nothing for a window until there is one.
+        #[cfg(windows)]
+        if tray::asleep() { s.check_account(); return; }
+        fill(s);
     });
     spec.poll = Some(poll);
     let app = App::new(spec)
@@ -9452,6 +9399,8 @@ pub(crate) fn launch() {
     // The exe's own icon (build.rs embeds assets/jasktv.ico as resource 1) on the window and the taskbar.
     #[cfg(windows)]
     rune::set_app_icon_resource(1);
+    #[cfg(windows)]
+    let app = tray::attach(app);
     let handle = app.handle();
     let ready = handle.clone();
     #[cfg(all(target_arch = "wasm32", feature = "demo"))]
@@ -9503,6 +9452,76 @@ pub(crate) fn launch() {
     app.run();
 }
 
+/// What a window needs before its first frame: at the start, and each time one opens again after the app was in the tray.
+fn fill(s: &mut State) {
+    // Posters keep only their small encoded bytes once they're on the GPU (decoded again if a texture is lost),
+    // so hundreds of them don't hold hundreds of MB of pixels in system memory.
+    let limits = rune::ImageLimits::new().with_gpu_only(gpu_only()).with_first_frame_only(true);
+    if let Some(waker) = s.waker.clone() { s.images.cache = Some(ImageCache::new(waker).with_default_limits(limits)); }
+    if !s.prefs.server_base.is_empty() {
+        net::set_manual(s.prefs.server_base.clone(), s.prefs.server_secret.clone());
+        s.server_addr_edit = TextEdit::new(s.prefs.server_base.clone());
+        s.server_secret_edit = TextEdit::new(s.prefs.server_secret.clone()).secure();
+    }
+    s.load_playlists();
+    s.load_settings_keys();
+    // Restore a captured playback session after the embedded core has loaded its catalogue.
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Ok(resume) = std::env::var("JASKTV_RESUME") {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&resume) {
+            if let Ok(play) = serde_json::from_value::<Playing>(v["play"].clone()) {
+                s.resume_on_start = Some((play, v["paused"].as_bool().unwrap_or(false)));
+            }
+        }
+    }
+    // For looking at a screen without clicking to it: JASKTV_START=title:movie:<tmdb> or sources:show:<tmdb>:<s>:<e>.
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(start) = launch_option("START") {
+        // play:<seconds>:<media key> opens the player straight on that file.
+        if let Some(rest) = start.strip_prefix("play:") {
+            if let Some((at, key)) = rest.split_once(':') {
+                let ms = at.parse::<f64>().map(|a| (a * 1000.0) as i64).ok();
+                s.play(Playing { media_key: key.to_string(), title: "Test".into(), start: ms, ..Default::default() }, vec![]);
+            }
+        }
+        // asking shows someone signing in elsewhere.
+        if start == "asking" { s.prefs.welcomed = true; s.asks = vec![Ask { code: "ABCD2345".into(), name: "Chrome on Windows".into(), choices: vec!["482913".into(), "105577".into(), "930264".into()], until: net::wall_ms() as f64 + 600_000.0 }]; }
+        // live:<page> opens Live TV on one of its pages ("sport", "tv", "guide", "channels", "choose", "picker", "month:<ahead>:<day>").
+        if let Some(page) = start.strip_prefix("live:") { s.dest = Dest::Live; s.live.start_on(page); }
+        let p: Vec<&str> = if start.starts_with("live:") { Vec::new() } else { start.split(':').collect() };
+        if let (Some(what), Some(kind), Some(Ok(tmdb))) = (p.first(), p.get(1), p.get(2).map(|t| t.parse::<i64>())) {
+            let show = *kind == "show";
+            let card = Card { key: format!("{kind}:{tmdb}"), tmdb: Some(tmdb), show, ..Default::default() };
+            let entry = s.title(card);
+            s.open.push(entry);
+            if *what == "sources" {
+                let ep = p.get(3).zip(p.get(4)).and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?)));
+                s.show_sources(ep);
+            }
+        }
+    }
+    s.preload_cached_views();
+    // The first screen is Home, which reads the library (watching/watchlist/owned) and
+    // downloads — not either catalogue home or the separate owned list. Those load
+    // lazily now: a home on `select()` to Movies/Shows (poll refreshes only the current
+    // destination's stale/missing home), owned via the library's own list, a server
+    // check that reports media pending, or the Library route. Firing all of them here
+    // saturated core/network before Home could paint on Fire TV. A preloaded saved
+    // home still paints instantly when its tab is visited, live refresh following.
+    // `load_library` asks for downloads itself; asking again here fired a duplicate
+    // /api/saves at startup (§9.1 — the async preload leaves the library absent at
+    // this point, so the old unconditional ask always doubled). Ask directly only
+    // when the library was already present, keeping exactly one ask on every path.
+    // `/api/library` already returns the watching rows (and the cached-view preload
+    // seeds `watching` from it too), so the old fallback `/api/watching` request was
+    // a duplicate when the library ask was in flight. Keeping only `load_library`
+    // means a failed library ask is retried by poll before watching appears; the
+    // tradeoff is that a working `/api/watching` no longer fills Continue Watching
+    // while `/api/library` itself is failing.
+    if s.library.is_none() { s.load_library(); } else { s.load_downloads(); }
+    startup::mark("app.setup.done");
+}
+
 /// The app as it opens: nothing loaded, on Home.
 fn first_state(handle: AppHandle<State>, prefs: prefs::Prefs, prefs_note: Option<String>, anime_default: bool, nsfw_default: bool) -> State {
         State {
@@ -9523,7 +9542,7 @@ fn first_state(handle: AppHandle<State>, prefs: prefs::Prefs, prefs_note: Option
         addons: None, addon_edit: TextEdit::new(""), addon_note: None, addon_busy: false,
         jellyfin_address: TextEdit::new(""), jellyfin_user: TextEdit::new(""), jellyfin_password: TextEdit::new("").secure(),
         jellyfin_status: None, jellyfin_found: Vec::new(), jellyfin_note: None, jellyfin_busy: false, jellyfin_check_at: 0.0,
-        account_note: None, settings_page: None, settings_form: None, settings_remove: None, settings_in_list: false, account_devices: None, account_devices_asked: 0, enrolled_cache: None, enrolled_dirty: BTreeSet::new(), enrolled_request: 0, enrolled_scope: 0, enrolled_inflight: false, enrolled_seed: true, prefs_note,
+        account_note: None, manage: Default::default(), settings_page: None, settings_form: None, settings_remove: None, settings_in_list: false, account_devices: None, account_devices_asked: 0, enrolled_cache: None, enrolled_dirty: BTreeSet::new(), enrolled_request: 0, enrolled_scope: 0, enrolled_inflight: false, enrolled_seed: true, prefs_note,
         searched: String::new(),
         search_due: None,
         search_generation: 0,

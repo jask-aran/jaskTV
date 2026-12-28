@@ -4,15 +4,19 @@ use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Page { Account, Sources, Playback, Look, Server, Parental, About }
+pub(crate) enum Page { Account, Sources, Library, Playback, Look, Server, Parental, About }
 
 impl Page {
-    pub(crate) const ALL: [Page; 7] = [Page::Account, Page::Sources, Page::Playback, Page::Look, Page::Server, Page::Parental, Page::About];
+    const EVERY: [Page; 8] = [Page::Account, Page::Sources, Page::Library, Page::Playback, Page::Look, Page::Server, Page::Parental, Page::About];
+
+    /// The ones this app has. Choosing folders isn't for a remote, and the website's preview has none.
+    fn all() -> impl Iterator<Item = Page> { Page::EVERY.into_iter().filter(|p| *p != Page::Library || !(on_tv() || cfg!(feature = "demo"))) }
 
     fn name(self) -> &'static str {
         match self {
             Page::Account => "Account & devices",
             Page::Sources => "Playlists & services",
+            Page::Library => "Library",
             Page::Playback => "Playback",
             Page::Look => "Appearance",
             Page::Server => "Home server",
@@ -25,6 +29,7 @@ impl Page {
         match self {
             Page::Account => &PERSON,
             Page::Sources => &icons::LAYERS,
+            Page::Library => &icons::FOLDER,
             Page::Playback => &icons::PLAY,
             Page::Look => &icons::CONTRAST,
             Page::Server => &icons::SERVER,
@@ -34,7 +39,7 @@ impl Page {
     }
 
     /// Its key in the list, where Back on a TV returns.
-    pub(crate) fn key(self) -> String { format!("settings-to-{}", Page::ALL.iter().position(|p| *p == self).unwrap_or(0)) }
+    pub(crate) fn key(self) -> String { format!("settings-to-{}", Page::EVERY.iter().position(|p| *p == self).unwrap_or(0)) }
 }
 
 static BESIDE: AtomicBool = AtomicBool::new(true);
@@ -56,7 +61,7 @@ pub(super) fn list(s: &State, header: f32, under_header: bool) -> El {
     let (open, tv) = (shown(s), on_tv());
     let mut list = col().key("settings-list").w(list_w()).gap(2.0).directional_focus()
         .chain_on_focus_within_change(|s: &mut State, within, tx: &mut Tx| { if !within { s.settings_in_list = false; } tx.live_only(); });
-    for p in Page::ALL {
+    for p in Page::all() {
         let on = p == open;
         let mut line = row().key(p.key()).w_full().h(if tv { 38.0 } else { 36.0 }).radius(11.0).px(if tv { 11.0 } else { 10.0 }).gap(10.0).items_center().cursor(Cursor::Pointer)
             .fill(white(if on { 0.16 } else { 0.0 })).hover_fill(white(if on { 0.16 } else { 0.08 }))
@@ -94,7 +99,7 @@ pub(super) fn page(s: &State, w: f32) -> El {
                 .child(label(p.name(), 22.0, 700.0, c(INK)).truncate().shrink()))
             .children(cards(s, p, width)),
         None => {
-            let rows = Page::ALL.into_iter().map(|p| {
+            let rows = Page::all().map(|p| {
                 let mut words = col().grow(1.0).shrink().min_w(0.0).gap(1.0).child(label(p.name(), 15.0, 600.0, c(INK)).truncate());
                 if let Some(now) = now_line(s, p) { words = words.child(label(now, 12.0, 400.0, white(0.55)).truncate()); }
                 row().key(p.key()).w_full().h(58.0).px(16.0).gap(14.0).items_center().cursor(Cursor::Pointer).hover_fill(white(0.06)).tv()
@@ -112,6 +117,7 @@ fn now_line(s: &State, p: Page) -> Option<String> {
     Some(match p {
         Page::Account => if s.in_account() { email(s).unwrap_or("Signed in").to_string() } else { "Not signed in".into() },
         Page::Sources => match s.playlists.as_ref()?.len() { 0 => "No playlists yet".into(), 1 => "1 playlist".into(), n => format!("{n} playlists") },
+        Page::Library => return manage::now_line(s),
         Page::Playback => format!("Subtitles {}", ["off", "in English", "when it isn’t in English"][s.prefs.subtitles.min(2) as usize]),
         Page::Look => return None,
         Page::Server => server_labels(&s.server).0.to_string(),
@@ -130,6 +136,7 @@ fn cards(s: &State, p: Page, w: f32) -> Vec<El> {
     out.extend(match p {
         Page::Account => account(s, w),
         Page::Sources => sources(s),
+        Page::Library => manage::page(s, w),
         Page::Playback => playback(s),
         Page::Look => look(s),
         Page::Server => server(s),
@@ -142,7 +149,7 @@ fn cards(s: &State, p: Page, w: f32) -> Vec<El> {
 // ---- parts -------------------------------------------------------------------------------------------------------
 
 /// A card without a name over it, for a page whose own name says it.
-fn card(rows: Vec<El>) -> El {
+pub(super) fn card(rows: Vec<El>) -> El {
     let n = rows.len();
     let mut card = glass_flat(col().w_full().radius(if on_tv() { 15.0 } else { 18.0 }), 0.55);
     for (i, r) in rows.into_iter().enumerate() {
@@ -152,10 +159,10 @@ fn card(rows: Vec<El>) -> El {
     card
 }
 
-fn inset(e: El) -> El { el().w_full().px(if on_tv() { 14.0 } else { 16.0 }).py(if on_tv() { 8.0 } else { 10.0 }).child(e) }
-fn small(t: impl Into<String>) -> El { label(t, if on_tv() { tv_metrics::SETTINGS_SUB } else { 12.5 }, 400.0, white(0.6)).wrap() }
+pub(super) fn inset(e: El) -> El { el().w_full().px(if on_tv() { 14.0 } else { 16.0 }).py(if on_tv() { 8.0 } else { 10.0 }).child(e) }
+pub(super) fn small(t: impl Into<String>) -> El { label(t, if on_tv() { tv_metrics::SETTINGS_SUB } else { 12.5 }, 400.0, white(0.6)).wrap() }
 /// A field with its button beside it.
-fn entry(field: El, go: El) -> El { inset(row().w_full().gap(10.0).items_center().child(field).child(go)) }
+pub(super) fn entry(field: El, go: El) -> El { inset(row().w_full().gap(10.0).items_center().child(field).child(go)) }
 
 /// Opens a form under its row, and closes it again. One is open at a time.
 fn opener(form: &'static str, s: &State, name: &str) -> El {
@@ -519,7 +526,16 @@ fn server(s: &State) -> Vec<El> {
             .child(row().w_full().gap(10.0).items_center().child(text_field(&s.server_secret_edit, "server-secret", "Access secret", |s| &mut s.server_secret_edit))
                 .child(button("set-server", "Use", |s, _| s.set_manual_server(s.server_addr_edit.text.clone(), s.server_secret_edit.text.clone()))))));
     }
-    vec![card(status), section("Pair with a server", pair)]
+    #[allow(unused_mut)]
+    let mut out = vec![card(status), section("Pair with a server", pair)];
+    #[cfg(windows)]
+    out.push(section("When jaskTV is closed", vec![
+        setting("Keep running by the clock", Some("Your TV and phone can still get their lists from this PC, and be let in by it"), toggle("stay", s.prefs.stay, |s, _| {
+            s.prefs.stay = !s.prefs.stay; s.save_prefs_checked(); crate::tray::show(&s.handle, s.prefs.stay); })),
+        setting("Start with Windows", Some("Without opening its window"), toggle("with-windows", s.prefs.with_windows, |s, _| {
+            s.prefs.with_windows = !s.prefs.with_windows; s.save_prefs_checked(); crate::tray::start_with_windows(s.prefs.with_windows, true); })),
+    ]));
+    out
 }
 
 // ---- About -------------------------------------------------------------------------------------------------------
