@@ -9451,7 +9451,7 @@ pub(crate) fn launch() {
                 }
             }
             // asking shows someone signing in elsewhere.
-            if start == "asking" { s.asks = vec![Ask { code: "ABCD2345".into(), name: "Chrome on Windows".into(), choices: vec!["482913".into(), "105577".into(), "930264".into()], until: net::wall_ms() as f64 + 600_000.0 }]; }
+            if start == "asking" { s.prefs.welcomed = true; s.asks = vec![Ask { code: "ABCD2345".into(), name: "Chrome on Windows".into(), choices: vec!["482913".into(), "105577".into(), "930264".into()], until: net::wall_ms() as f64 + 600_000.0 }]; }
             // live:<page> opens Live TV on one of its pages ("sport", "tv", "guide", "channels", "choose", "picker", "month:<ahead>:<day>").
             if let Some(page) = start.strip_prefix("live:") { s.dest = Dest::Live; s.live.start_on(page); }
             let p: Vec<&str> = if start.starts_with("live:") { Vec::new() } else { start.split(':').collect() };

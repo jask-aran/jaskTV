@@ -97,7 +97,7 @@ pub fn start(s: &State) {
             });
         });
         // Whoever was asking before this was here to be told.
-        net::get(&s.handle, "/account/asks", |s: &mut State, r: Result<Vec<crate::Ask>, String>, _| if let Ok(asks) = r { s.asks = asks; });
+        net::get(&s.handle, "/account/asks", |s: &mut State, r: Result<Vec<crate::Ask>, String>, _| if let Ok(asks) = r { if s.asks.is_empty() { s.asks = asks; } });
     }
 }
 
