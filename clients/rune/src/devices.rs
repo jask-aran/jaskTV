@@ -90,8 +90,14 @@ pub fn start(s: &State) {
     {
         let handle = s.handle.clone();
         jasktv_core::on_remote_command(move |command| {
-            handle.update(move |s, tx| receive(s, tx, command));
+            handle.update(move |s, tx| {
+                // Who is signing in to the account, from the account server rather than another device.
+                if command.get("asks").is_some() { s.asks = serde_json::from_value(command["asks"].clone()).unwrap_or_default(); return; }
+                receive(s, tx, command)
+            });
         });
+        // Whoever was asking before this was here to be told.
+        net::get(&s.handle, "/account/asks", |s: &mut State, r: Result<Vec<crate::Ask>, String>, _| if let Ok(asks) = r { s.asks = asks; });
     }
 }
 

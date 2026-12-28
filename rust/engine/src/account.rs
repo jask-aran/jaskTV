@@ -138,6 +138,10 @@ impl AccountClient {
         self.call("GET", &format!("/v1/pair/{code}"), Some(token), None)
     }
 
+    /// Who is signing in to this account now, and is waiting to be let in: [{ code, tvKey, device }].
+    pub fn asks(&self, token: &str) -> Result<serde_json::Value, AccountError> { self.call("GET", "/v1/asks", Some(token), None) }
+    pub fn refuse_ask(&self, token: &str, code: &str) -> Result<serde_json::Value, AccountError> { self.call("DELETE", &format!("/v1/asks/{code}"), Some(token), None) }
+
     /// Approves a sign-in code, sealing this account's key to the TV's key ([crate::crypto::seal_for_device]).
     pub fn pair_approve(&self, token: &str, code: &str, phone_key: &str, sealed_key: &str) -> Result<serde_json::Value, AccountError> {
         self.call("POST", &format!("/v1/pair/{code}/approve"), Some(token), Some(json!({ "phoneKey": phone_key, "sealedKey": sealed_key })))

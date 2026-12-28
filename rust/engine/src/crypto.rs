@@ -113,6 +113,18 @@ pub fn pair_fingerprint(public_text: &str) -> String {
     format!("{:06}", n % 1_000_000)
 }
 
+/// [check], a device's six digits, among two other numbers and in no order: someone who picks it has read the device's screen.
+pub fn number_choices(check: &str) -> Vec<String> {
+    let mut out = vec![check.to_string()];
+    while out.len() < 3 {
+        let n = format!("{:06}", OsRng.next_u32() % 1_000_000);
+        // Not one that's easily taken for another.
+        if out.iter().all(|o| o[..2] != n[..2] && o[4..] != n[4..]) { out.push(n); }
+    }
+    out.swap(0, (OsRng.next_u32() % 3) as usize);
+    out
+}
+
 /// A random secret, base64url (for core's access secret).
 pub fn random_secret(bytes: usize) -> String {
     let mut b = vec![0u8; bytes];
@@ -215,6 +227,17 @@ mod tests {
     fn a_key_is_marked_as_the_web_pages_do() {
         let key = key_from_text("AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=").unwrap();
         assert_eq!(key_mark(&key), "c78cc4324d06e8311e056dd31ea3bda25ae65d43");
+    }
+
+    #[test]
+    fn a_devices_number_is_among_three() {
+        let mut places = [0; 3];
+        for _ in 0..200 {
+            let all = number_choices("482913");
+            assert!(all.len() == 3 && all.iter().all(|n| n.len() == 6) && all.iter().filter(|n| *n == "482913").count() == 1);
+            places[all.iter().position(|n| n == "482913").unwrap()] += 1;
+        }
+        assert!(places.iter().all(|n| *n > 30), "it isn't always in one place: {places:?}");
     }
 
     #[test]

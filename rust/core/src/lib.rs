@@ -1426,6 +1426,14 @@ impl Core {
                     Err(e) => json_response(json!({ "error": e })),
                 }
             }
+            // Who is signing in to the account now; and the number someone here picked for one of them.
+            (["account", "asks"], _) if authorised && *request.method() == tiny_http::Method::Get => json_response(json!(self.link.asks())),
+            (["account", "asks"], _) if authorised && *request.method() == tiny_http::Method::Post => {
+                let mut body = String::new();
+                let _ = std::io::Read::read_to_string(&mut std::io::Read::take(request.as_reader(), 4096), &mut body);
+                let v: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                json_response(self.link.answer_ask(v["code"].as_str().unwrap_or(""), v["number"].as_str().unwrap_or("")).unwrap_or_else(|e| json!({ "error": e })))
+            }
             (["admin", rest @ ..], true) => {
                 let rest: Vec<&str> = rest.to_vec();
                 if *request.method() == tiny_http::Method::Post {
@@ -3523,6 +3531,9 @@ fn live(core: Arc<Core>) {
                             // (Re)connected: catch up on whatever was missed while away.
                             core.link.catch_up_now();
                             run_commands(&core);
+                            core.link.refresh_asks();
+                        } else if text.contains("\"t\":\"asks\"") {
+                            core.link.refresh_asks();
                         } else if text.contains("\"t\":\"presence\"") {
                             relay::received(&core, &text);
                         }

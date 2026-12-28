@@ -541,6 +541,11 @@ pub struct Account {
     pub pairing: Option<Pairing>,
 }
 
+/// Someone signing in to this account on another device: its name, and three numbers, one of which it's showing.
+#[derive(Clone, Default, serde::Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Ask { pub code: String, pub name: String, pub choices: Vec<String>, /** When the other device stops waiting, in ms. */ pub until: f64 }
+
 /// What the core is doing in the background (`/api/syncing`).
 #[derive(Clone, Default, serde::Deserialize, PartialEq)]
 #[serde(default)]
@@ -1353,6 +1358,10 @@ pub struct State {
     pub card_grow_hover: Option<String>,
     /// The PIN pad, while it's open.
     pub(crate) pin_entry: Option<ui::PinEntry>,
+    /// Who is signing in to this account elsewhere, waiting for someone here to pick the number they see.
+    pub(crate) asks: Vec<Ask>,
+    /// What came of the last one, until it's read.
+    pub(crate) ask_note: Option<String>,
     /// The parental controls were unlocked with the PIN this session.
     pub parental_ok: bool,
     /// Last focused key seen by poll (for D-pad focus ticks) and when an arrow key was pressed.
@@ -3835,6 +3844,24 @@ impl State {
         });
     }
 
+    /// Whether the question about a device that's signing in is on the screen. A film isn't stopped for it.
+    pub(crate) fn asking(&self) -> bool { (!self.asks.is_empty() || self.ask_note.is_some()) && self.play.is_none() }
+
+    /// Someone here answered for a device that's signing in: with the number it shows, or None when it isn't theirs.
+    pub(crate) fn answer_ask(&mut self, number: Option<String>) {
+        if self.asks.is_empty() { return; }
+        let ask = self.asks.remove(0);
+        let body = serde_json::json!({ "code": ask.code, "number": number.clone().unwrap_or_default() }).to_string();
+        net::post_then(&self.handle, "/account/asks", body, move |s: &mut State, r, _| {
+            s.ask_note = match r {
+                Ok(v) if v["in"] == true => { s.load_account_devices(); Some(format!("{} is signed in", ask.name)) }
+                Ok(v) if v["in"] == false => number.map(|_| "That wasn’t its number, so it wasn’t let in".to_string()),
+                Ok(v) => v["error"].as_str().map(str::to_string),
+                Err(_) => Some("Couldn’t reach your account. Try again on the other device.".into()),
+            };
+        });
+    }
+
     /// The device's own key from its QR code, where that is how the code got here: core lets in no other.
     fn scanned_key(&self, code: &str) -> String {
         self.approve_scanned.as_ref().filter(|(c, _)| c == code).map(|(_, k)| k.clone()).unwrap_or_default()
@@ -5148,7 +5175,7 @@ impl State {
     fn up_hold_blocked(&self) -> bool {
         let blocked = self.play.is_some() || self.tv_keys || self.tv_keyboard_system
             || self.show_sign_in || self.welcome_shown() || self.scanning_qr
-            || self.pin_entry.is_some() || self.menu.is_some() || self.downloads_open || self.syncing_open || self.tv_context.is_some()
+            || self.pin_entry.is_some() || self.asking() || self.menu.is_some() || self.downloads_open || self.syncing_open || self.tv_context.is_some()
             || self.open.last().is_some_and(|o| o.sources.is_some())
             || self.show_sources_open || self.show_season_download_open;
         #[cfg(linked)]
@@ -7905,7 +7932,7 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         let elapsed = (now - started).max(0.0);
         if elapsed >= 0.55 && !s.tv_long_fired {
             let matches = s.tv_focus_ctx.as_ref().is_some_and(|ctx| ctx.key == key);
-            if matches && s.tv_context.is_none() && !s.tv_keys && !s.tv_keyboard_system && s.pin_entry.is_none()
+            if matches && s.tv_context.is_none() && !s.tv_keys && !s.tv_keyboard_system && s.pin_entry.is_none() && !s.asking()
                 && s.menu.is_none() && !s.downloads_open && !s.open.last().is_some_and(|o| o.sources.is_some()) {
                 if s.open_tv_context_menu() { play_tv_sound(s, sound::NAV); }
             }
@@ -7962,7 +7989,7 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if s.tv_context.is_none() && s.play.is_none() {
         if let Some(key) = s.tv_context_restore.take() {
             let still_trigger = s.tv_focus_ctx.as_ref().is_some_and(|c| c.key == key);
-            let modal_open = s.menu.is_some() || s.downloads_open || s.syncing_open || s.pin_entry.is_some() || s.tv_keys
+            let modal_open = s.menu.is_some() || s.downloads_open || s.syncing_open || s.pin_entry.is_some() || s.asking() || s.tv_keys
                 || s.open.last().is_some_and(|o| o.sources.is_some()) || s.show_sources_open || s.show_season_download_open;
             #[cfg(linked)]
             let modal_open = modal_open || s.devices.open;
@@ -8015,6 +8042,10 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         let every = if soon { 1.0 } else { 15.0 };
         if !s.syncing_asked && now - s.syncing_at >= every { s.load_syncing(now); }
         if soon { tx.wake_after(std::time::Duration::from_secs_f64(every)); }
+    }
+    // A sign-in nobody answered goes when the other device has stopped waiting.
+    if let Some(left) = s.asks.first().map(|a| (a.until - net::wall_ms() as f64) / 1000.0) {
+        if left <= 0.0 { s.asks.remove(0); } else { tx.wake_after(std::time::Duration::from_secs_f64(left.min(600.0) + 0.1)); }
     }
     if now - s.account_at > every {
         s.account_at = now;
@@ -8813,7 +8844,7 @@ fn on_key_inner(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         if ev.key == Key::Escape && !tx.key_repeat() { play_tv_sound(s, sound::NAV); }
         if ev.key == Key::Enter && !tx.key_repeat() {
             let plain = !ev.mods.ctrl && !ev.mods.cmd && !ev.mods.alt && !ev.mods.shift;
-            let hold = plain && s.play.is_none() && s.tv_context.is_none() && !s.tv_keys && s.pin_entry.is_none()
+            let hold = plain && s.play.is_none() && s.tv_context.is_none() && !s.tv_keys && s.pin_entry.is_none() && !s.asking()
                 && s.menu.is_none() && !s.downloads_open && !s.open.last().is_some_and(|o| o.sources.is_some())
                 && s.tv_focus_ctx.as_ref().is_some_and(|ctx| tx.focused() == Some(ctx.key.as_str()));
             if !hold { play_tv_sound(s, sound::SELECT); }
@@ -9101,7 +9132,7 @@ fn on_key_inner(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     // that attached a context target; a short release sends one synthetic Return so the normal
     // primary press runs, while repeats during the hold are consumed.
     if ui::tv_layout() && s.play.is_none() {
-        let blocked = s.tv_keys || s.pin_entry.is_some() || s.tv_context.is_some() || s.menu.is_some()
+        let blocked = s.tv_keys || s.pin_entry.is_some() || s.asking() || s.tv_context.is_some() || s.menu.is_some()
             || s.downloads_open || s.open.last().is_some_and(|o| o.sources.is_some());
         if !blocked {
             let plain = ev.mods == rune::Mods::default();
@@ -9167,7 +9198,7 @@ fn on_key_inner(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     // menu and TV keyboard are all modals now, so Escape/Back dismisses (and restores focus)
     // there instead of exiting the page or, on Android, the app.
     if s.open.last().is_some_and(|o| o.sources.is_some()) || s.show_sources_open || s.show_season_download_open
-        || s.downloads_open || s.syncing_open || s.menu.is_some() || s.tv_context.is_some() || s.tv_keys || s.pin_entry.is_some() { return false; }
+        || s.downloads_open || s.syncing_open || s.menu.is_some() || s.tv_context.is_some() || s.tv_keys || s.pin_entry.is_some() || s.asking() { return false; }
     // Desktop inline search: Escape clears the query and drops focus in one press so arrows
     // leave the field instead of staying trapped in the text editor.
     if matches!(&ev.key, Key::Escape) && (tx.focused() == Some("search") || tx.focused_path().is_some_and(|p| p.split('/').any(|k| k == "search"))) {
@@ -9419,6 +9450,8 @@ pub(crate) fn launch() {
                     s.play(Playing { media_key: key.to_string(), title: "Test".into(), start: ms, ..Default::default() }, vec![]);
                 }
             }
+            // asking shows someone signing in elsewhere.
+            if start == "asking" { s.asks = vec![Ask { code: "ABCD2345".into(), name: "Chrome on Windows".into(), choices: vec!["482913".into(), "105577".into(), "930264".into()], until: net::wall_ms() as f64 + 600_000.0 }]; }
             // live:<page> opens Live TV on one of its pages ("sport", "tv", "guide", "channels", "choose", "picker", "month:<ahead>:<day>").
             if let Some(page) = start.strip_prefix("live:") { s.dest = Dest::Live; s.live.start_on(page); }
             let p: Vec<&str> = if start.starts_with("live:") { Vec::new() } else { start.split(':').collect() };
@@ -9641,7 +9674,7 @@ fn first_state(handle: AppHandle<State>, prefs: prefs::Prefs, prefs_note: Option
         card_grow_focus: None,
         hero_lit: rune::Live::new(0.0),
         card_grow_hover: None,
-        pin_entry: None,
+        pin_entry: None, asks: Vec::new(), ask_note: None,
         parental_ok: false,
         last_focus_key: None, tv_dpad_at: None,
         tv_bar_opacity: rune::Live::new(1.0),

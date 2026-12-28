@@ -317,6 +317,8 @@ pub struct Link {
     positions_sent: Mutex<std::collections::HashMap<String, Instant>>,
     /// The live pairing code, if one is showing (in memory only: a restart forgets it, by design).
     pairing: Mutex<Option<PairingCode>>,
+    /// Who is signing in to the account and could be let in from here: { code, name, choices }, for the app to show.
+    asks: Mutex<Vec<serde_json::Value>>,
     account_pair: Mutex<Option<(String, String, i64)>>,
     /// When someone last looked at a page that shows the sign-in code (see [Link::want_code]).
     code_wanted: Mutex<Option<Instant>>,
@@ -403,6 +405,7 @@ impl Link {
             positions_sent: Mutex::new(Default::default()),
             position_flusher: std::sync::Once::new(),
             pairing: Mutex::new(None),
+            asks: Mutex::new(Vec::new()),
             account_pair: Mutex::new(None),
             code_wanted: Mutex::new(None),
             run_wake: Mutex::new(()),
@@ -877,6 +880,39 @@ impl Link {
             .pair_approve(&token, &code, &phone_key, &sealed)
             .map_err(|e| e.message)?;
         Ok(name)
+    }
+
+    /// Asks who is signing in to the account now, and tells the app when that changed.
+    pub fn refresh_asks(&self) {
+        let Ok((token, client)) = self.approve_auth() else { return };
+        let Ok(got) = client.asks(&token) else { return }; // A server from before this has nobody asking.
+        let now: Vec<serde_json::Value> = {
+            let mut held = self.asks.lock().unwrap();
+            let next: Vec<_> = got["asks"].as_array().into_iter().flatten().filter_map(|a| {
+                let code = a["code"].as_str()?;
+                // One that's showing keeps its numbers as they are.
+                Some(held.iter().find(|h| h["code"] == code).cloned().unwrap_or_else(|| serde_json::json!({ "code": code,
+                    "until": a["expiresAt"], "name": a["device"]["name"].as_str().unwrap_or("A device"), "choices": crypto::number_choices(&crypto::pair_fingerprint(a["tvKey"].as_str().unwrap_or(""))) })))
+            }).collect();
+            if *held == next { return; }
+            *held = next.clone();
+            next
+        };
+        crate::lanpeer::receive(serde_json::json!({ "asks": now }));
+    }
+    pub fn asks(&self) -> Vec<serde_json::Value> { self.asks.lock().unwrap().clone() }
+
+    /// Someone here answered: with the number they see on the device, which lets it in, or with anything else, which turns it away.
+    pub fn answer_ask(&self, code: &str, number: &str) -> Result<serde_json::Value, String> {
+        let known = self.asks.lock().unwrap().iter().any(|a| a["code"] == code);
+        if !known { return Err("That sign-in has run out. Start again on the other device.".into()); }
+        let (token, client) = self.approve_auth()?;
+        let info = client.pair_info(&token, code).map_err(|e| e.message);
+        let right = info.as_ref().is_ok_and(|i| i["tvKey"].as_str().is_some_and(|k| crypto::pair_fingerprint(k) == number));
+        let done = if right { self.pair_approve(code, number, "").map(|name| serde_json::json!({ "in": true, "name": name })) }
+            else { client.refuse_ask(&token, code).map(|_| serde_json::json!({ "in": false })).map_err(|e| e.message) };
+        if done.is_ok() { self.asks.lock().unwrap().retain(|a| a["code"] != code); }
+        done
     }
 
     /// The account's address, its plan, and the devices signed in to it, this one marked.

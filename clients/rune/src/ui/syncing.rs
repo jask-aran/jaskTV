@@ -123,6 +123,22 @@ mod tests {
         assert!(runtime(|s| s.prefs.premium = true).presented("premium-pill").is_some() || !desktop_layout());
     }
 
+    /// Someone signs in elsewhere: whoever is here gets three numbers, and any answer closes it. Never over a film.
+    #[test]
+    fn someone_signing_in_elsewhere_is_asked_about_here() {
+        let ask = |until: f64| crate::Ask { code: "ABCD2345".into(), name: "Chrome on Windows".into(), choices: vec!["482913".into(), "105577".into(), "930264".into()], until };
+        let later = crate::net::wall_ms() as f64 + 60_000.0;
+        let mut rt = runtime(|s| s.asks = vec![ask(later)]);
+        let card = rt.presented("ask-card").expect("it's asked").0;
+        for n in 0..3 { let r = rt.presented(&format!("ask-{n}")).expect("a number").0; assert!(r[0] >= card[0] && r[0] + r[2] <= card[0] + card[2] && r[2] >= 80.0, "{r:?} in {card:?}"); }
+        let r = rt.presented("ask-1").unwrap().0;
+        rt.pointer_move(r[0] + r[2] / 2.0, r[1] + r[3] / 2.0); rt.pointer_down(r[0] + r[2] / 2.0, r[1] + r[3] / 2.0); rt.pointer_up(r[0] + r[2] / 2.0, r[1] + r[3] / 2.0);
+        for _ in 0..20 { rt.frame(1.0 / 60.0); }
+        assert!(rt.state.asks.is_empty(), "answered");
+        assert!(runtime(|s| s.ask_note = Some("Chrome on Windows is signed in".into())).presented("ask-done").is_some());
+        assert!(runtime(|_| {}).presented("ask-card").is_none());
+    }
+
     /// Every full-window page has the strip that moves the window.
     #[test]
     fn a_page_without_the_sidebar_moves_the_window() {

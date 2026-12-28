@@ -1836,6 +1836,7 @@ fn browse(s: &State, w: f32, h: f32) -> El {
     if let Some(e) = &s.pin_entry {
         root = root.child(pin_pad(e, w));
     }
+    if s.asking() { root = root.child(ask_card(s, w)); }
     if let Some(anchor) = &s.tv_hold_ring {
         root = root.child(tv::hold_progress_overlay(anchor, &s.tv_hold_progress));
     }
@@ -1885,6 +1886,35 @@ fn pin_key(s: &mut State, digit: Option<char>, tx: &mut Tx) {
         }
         PinStep::Confirm(_) => { if let Some(e) = &mut s.pin_entry { e.step = PinStep::New; e.wrong = true; } }
     }
+}
+
+/// Someone is signing in to this account on another device: whoever is here picks the number it shows, which lets it in.
+fn ask_card(s: &State, w: f32) -> El {
+    let tv = on_tv();
+    let inner = (w - if tv { 78.0 } else { 92.0 }).min(if tv { 300.0 } else { 340.0 });
+    let words = |t: &str| label(t, if tv { 12.0 } else { 14.0 }, 400.0, c(0xB4B4B4)).wrap().max_w(inner).align(Align::Center);
+    let title = |t: String| label(t, if tv { 15.5 } else { 18.0 }, 700.0, c(INK)).wrap().max_w(inner).align(Align::Center);
+    let body = col().key("ask-card").w(inner + if tv { 48.0 } else { 56.0 }).padding(if tv { 24.0 } else { 28.0 }).gap(if tv { 14.0 } else { 16.0 }).radius(if tv { 19.0 } else { 22.0 }).items_center();
+    let panel = glass_sheet(body, 32.0, if tv { 0.6 } else { 0.48 }).role("dialog");
+    let panel = match (&s.ask_note, s.asks.first()) {
+        (Some(note), _) => panel.label("Signing in").modal(true, |s: &mut State| s.ask_note = None).child(title(note.clone()))
+            .child(main_button("ask-done", "OK", |s, _| s.ask_note = None).tv_first()),
+        (None, Some(ask)) => {
+            let numbers = row().gap(if tv { 9.0 } else { 10.0 }).children(ask.choices.iter().enumerate().map(|(n, number)| {
+                let picked = number.clone();
+                el().key(format!("ask-{n}")).w((inner - 20.0) / 3.0).h(if tv { 48.0 } else { 56.0 }).radius(if tv { 12.0 } else { 14.0 }).center().fill(white(0.1)).hover_fill(white(0.22)).cursor(Cursor::Pointer).tv()
+                    .on_press(move |s: &mut State, _: &mut Tx| s.answer_ask(Some(picked.clone())))
+                    .child(label(format!("{} {}", &number[..3.min(number.len())], &number[3.min(number.len())..]), if tv { 15.0 } else { 17.0 }, 600.0, Color::WHITE))
+            }).collect::<Vec<_>>());
+            // Closing it answers nothing: it's asked again when the app is next opened, until it runs out.
+            panel.label("Signing in").modal(true, |s: &mut State| { s.asks.remove(0); })
+                .child(title(format!("{} is signing in to your account", ask.name))).child(words("If that’s you, pick the number it’s showing.")).child(numbers)
+                .child(button("ask-no", "It isn’t me", |s, _| s.answer_ask(None)).autofocus())
+        }
+        _ => return el(),
+    };
+    el().key("ask-shade").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(black(0.35)).instant_entrances().center()
+        .on_press(|_: &mut State| {}).child(panel.tv_scope())
 }
 
 /// A number pad for the PIN: works with a remote's arrows as well as touch, unlike a text field.

@@ -229,11 +229,11 @@ fn be_let_in(s: &State, w: f32) -> El {
 /// Signed in: letting another device in, with its code or by giving it one.
 fn let_in(s: &State, w: f32) -> El {
     let rows = if let Some((code, name, check)) = &s.approve_pending {
-        let mut words = col().w_full().gap(6.0)
+        let words = col().w_full().gap(6.0)
             .child(label(format!("Let {} into your account?", if name.is_empty() { "this device" } else { name }), if on_tv() { 15.0 } else { 17.0 }, 700.0, Color::WHITE).wrap())
-            .child(small("Only if it’s yours, and it’s showing this same code. It will get your playlists and everything else in your account."))
-            .child(label(pair_code_text(code), if on_tv() { 23.0 } else { 26.0 }, 700.0, Color::WHITE));
-        if !check.trim().is_empty() { words = words.child(small(format!("It should also show {}", check.trim()))); }
+            .child(small("Only if it’s yours, and it’s showing this same number. It will get your playlists and everything else in your account."))
+            // A browser shows only its number, and no code. An older account server doesn’t give one.
+            .child(label(if check.trim().is_empty() { pair_code_text(code) } else { check.trim().to_string() }, if on_tv() { 23.0 } else { 26.0 }, 700.0, Color::WHITE));
         vec![inset(words.child(row().gap(10.0).pt(4.0)
             // Focus rests on the answer that lets nobody in.
             .child(button("approve-cancel", "Don’t let it in", |s, _| { s.cancel_join(); s.approve_pending = None; s.approve_code_edit = rune::TextEdit::new(""); s.account_note = None; }).autofocus())
