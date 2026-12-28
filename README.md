@@ -33,12 +33,7 @@ Requires JDK 17. To enable accounts in a local build, add the account server to 
 jasktv.accountServer=https://your-worker.example.workers.dev
 ```
 
-The account server lives in `server/` (Cloudflare Workers, D1 and Durable Objects):
-
-```sh
-cd server && npm install
-npx wrangler dev                     # local server on :8787
-```
+The account server is a separate project and isn't in this repository.
 
 ## jasktv-core
 
@@ -85,7 +80,6 @@ Pushing a tag like `v1.2.3` builds a signed APK in GitHub Actions and publishes 
 | `shared/` | Data layer: Room database, models, settings |
 | `player-core/` | The player contract (Media3 / ExoPlayer) |
 | `desktop/` | Desktop build of the shared layer |
-| `server/` | Account and sync server (Cloudflare) |
 | `site/` | The website, with the Rune app running in it on made-up data (`tools/rune.sh demo`, then `tools/site.sh`) |
 | `rust/` | `engine` (shared Rust logic) and `core` (the optional home server) |
 

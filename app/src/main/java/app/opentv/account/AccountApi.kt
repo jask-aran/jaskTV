@@ -12,7 +12,7 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import java.util.concurrent.TimeUnit
 
-/** The account server's API (server/src/index.ts). Every call but sign-in carries the device's session token. */
+/** The account server's API (its code is in the jask-accounts repository). Every call but sign-in carries the device's session token. */
 interface AccountServer {
     suspend fun signInWithGoogle(idToken: String, deviceName: String, deviceKind: String): SignInResult
     /** Emails a link that creates the account in a browser. The answer never says whether there is one already. */

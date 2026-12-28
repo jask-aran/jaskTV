@@ -2647,7 +2647,7 @@ impl Core {
     }
 }
 
-/// The look shared with the account dashboard (server/panel): neutral glass cards on a dark gradient.
+/// The look shared with the account dashboard: neutral glass cards on a dark gradient.
 const STYLE: &str = ":root{--bg:#0b0c0e;--panel:rgba(255,255,255,.055);--panel-2:rgba(255,255,255,.09);--line:rgba(255,255,255,.09);--ink:#f2f3f5;--ink-2:#a9adb5;--ink-3:#6f747d;--ok:#d9dde3;--warn:#e8c37a;--bad:#ee8b84;--radius:18px;color-scheme:dark}\
 *{box-sizing:border-box}html,body{margin:0;color:var(--ink);font:15px/1.45 system-ui,-apple-system,'Segoe UI',Roboto,sans-serif}\
 body{background:radial-gradient(1200px 600px at 15% -10%,#22252b 0%,transparent 60%),radial-gradient(900px 500px at 100% 0%,#1a1c21 0%,transparent 55%),var(--bg);min-height:100vh}\

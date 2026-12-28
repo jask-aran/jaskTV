@@ -2,7 +2,7 @@
 # Builds the Android app with Gradle on Windows instead of inside WSL, so a build can never exhaust WSL's
 # memory (WSL + emulator + Gradle together crashed it). Usage, from anywhere in WSL:
 #   tools/winbuild.sh :app:assembleDebug -PjaskPerf
-# Syncs the source to C:\Users\jaska\jaskTV-build\tree (build outputs, .git, .local and server/ left out),
+# Syncs the source to C:\Users\jaska\jaskTV-build\tree (build outputs, .git and .local left out),
 # runs gradlew.bat there with the JDK 21 in jaskTV-build\toolchain (Android Studio's bundled JDK 25 breaks
 # Kotlin 2.0.21's build scripts with "25.0.3"), then copies app/build/outputs/apk back into this tree, so
 # the usual install commands keep working. Debug builds are signed with a copy of WSL's debug key (kept under
@@ -20,7 +20,7 @@ WINDOWS_DIR='C:\Users\jaska\jaskTV-build'
 mkdir -p "$WIN/tree" "$WIN/android-home/.android"
 
 rsync -a --delete \
-  --exclude '/.git/' --exclude '/.local/' --exclude '/server/' --exclude '/local.properties' \
+  --exclude '/.git/' --exclude '/.local/' --exclude '/local.properties' \
   --exclude 'build/' --exclude '.gradle/' --exclude '.kotlin/' \
   "$SRC/" "$WIN/tree/"
 
