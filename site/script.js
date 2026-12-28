@@ -221,10 +221,11 @@ const PARTS = [
   { id: "films", at: "home", s: 6, by: ["tv", "tv"], says: "Your films, wherever they come from" },
   { id: "shows", at: "movies", s: 6, by: ["phone", "phone"], says: "Shows you’ve saved, and new ones to discover" },
   { id: "week", at: "shows", s: 3.5, by: ["tv", "tv"], says: "This week’s games, with the scores as they happen", game: true },
-  { id: "game", at: "live", s: 12.5, by: ["desktop", "phone"], says: "Open one for the score, the stats and the table", room: "desktop", game: true },
+  { id: "game", at: "live", s: 8.5, by: ["desktop", "phone"], says: "Open one for the score, the stats and the table", room: "desktop", game: true },
   { id: "stream", at: "live", s: 7.5, by: ["desktop", "phone"], says: "Go straight from a game to its stream", room: "desktop", next: true },
   { id: "season", at: "live", s: 10, by: ["tv", "tv"], says: "Every league’s season, side by side", room: "tv", game: true },
-  { id: "now", at: "live", s: 5.5, by: ["tv", "tv"], says: "What’s on now, on all your channels", room: "tv" },
+  { id: "races", at: "live:season", s: 9, by: ["tv", "tv"], says: "Open one for every race", room: "tv", game: true },
+  { id: "now", at: "live", s: 9.5, by: ["desktop", "phone"], says: "What’s on now, on all your channels", room: "desktop" },
   { id: "search", at: "live:tv", s: 11, by: ["phone", "phone"], says: "One search finds it, wherever it’s kept" },
   { id: "library", at: "live:tv", s: 4, by: ["desktop", "desktop"], says: "The films and shows on your own media server", room: "desktop" },
   { id: "sources", at: "library", s: 14, by: ["desktop", "phone"], says: "Every copy you have: your server, Jellyfin, playlists and add-ons", room: "desktop" },
@@ -260,12 +261,15 @@ const STORIES = {
         // A phone keeps the finished ones folded away.
         const listed = [`now-${game.id}`, `game-${game.id}`];
         await step((h) => opens(h, `cell-${game.id}`, game), async (h) => { await h.aim(`cell-${game.id}`); await h.key("OK"); }, async (h) => { if (!(await h.where(listed))) await h.press("results"); await opens(h, listed, game); }, 1300);
-        // Everything about it, where it opened in the week. A phone has a page of it, and a TV's is a card that fits.
-        await step(null, (h) => h.keys("Right", 900), async (h) => { await h.rest(1500); await h.scroll(240, 1400); }, 3400);
-        // Away again; a phone's is on a page of its own. The computer goes on from it: what shuts it is at the right,
-        // which the tile cuts off, and nothing's pressed there.
-        await step(null, null, async (h) => { await h.scroll(-320, 800); await h.over("live-back"); }, 300);
-        await step(null, (h) => h.key("Back"), (h) => h.tap(), 700);
+        // Everything about it, where it opened in the week: a computer goes down over the scores, folds it to its card, and is
+        // back at the week, to see what's next. A phone has a page of it, and a TV's is a card that fits; both leave it.
+        await step(async (h) => {
+          // It was folded the last time round.
+          if (await h.where("week-panel-score")) await h.press("week-panel-more");
+          await h.rest(500); await h.scroll(380, 1500); await h.rest(700); await h.press("week-panel-more"); await h.rest(300); await h.scroll(-700, 900);
+        },
+          async (h) => { await h.rest(1200); await h.keys("Right", 2600); await h.key("Back"); },
+          async (h) => { await h.rest(900); await h.scroll(240, 1400); await h.rest(1200); await h.scroll(-320, 800); await h.press("live-back"); }, 300);
       },
       // One being played, or the next that will be, and where it can be watched. Nothing is pressed there: there's no game to
       // show here.
@@ -282,12 +286,20 @@ const STORIES = {
       },
       async season() {
         await press("sport-span-Season", { go: "live:season", after: 2200 });
-        await step((h) => h.scroll(260, 1600), (h) => h.keys("Down Down Down", 620), (h) => h.scroll(260, 1600), 1500);
+        await step((h) => h.scroll(160, 1400), (h) => h.keys("Down Down", 700), (h) => h.scroll(260, 1600), 1300);
+      },
+      // One of them, from its line among the others; a phone has no lines, and picks it at the top.
+      async races() {
+        await press({ desktop: "lane-f1", tv: "lane-f1", phone: "sport-f1" }, { go: "live:season:f1", button: "Down", after: 1900 });
+        await step((h) => h.scroll(360, 2400), (h) => h.keys("Down Down Right Right Down", 620), (h) => h.scroll(300, 1800), 1500);
       },
       async now() {
         // Without games, as where ESPN can't be reached, nobody has been to Live TV yet.
         if (!game) await press(PAGE.live, { go: "live", after: 300 });
-        await press("live-tab-1", { go: "live:tv" }); await down("tv-head-1");
+        await press("live-tab-1", { go: "live:tv", after: 1200 });
+        // Down through what's on, a screen at a time.
+        const twice = async (h) => { await h.scroll(320, 2400); await h.rest(900); await h.scroll(260, 2200); };
+        await step(async (h) => { await middle(h); await twice(h); }, (h) => h.keys("Down Down Down Down Down", 900), twice, 1000);
       },
       async search() {
         // Everyone looks for the same; only a phone is seen typing it.

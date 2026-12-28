@@ -12,6 +12,14 @@ const LEAGUES = [
   // Baseball's season, and none of the asking outside it.
   ...(new Date().getMonth() >= 2 && new Date().getMonth() <= 9 ? [{ key: "mlb", label: "MLB", path: "baseball/mlb", logo: "i/teamlogos/leagues/500-dark/mlb.png", colour: "041e42", by: "day", away: true }] : []),
 ];
+// Those shown by their season alone. MotoGP's mark is Wikimedia's, made white.
+const MEETINGS = [
+  { key: "f1", label: "Formula 1", logo: "i/teamlogos/leagues/500-dark/f1.png", colour: "b0120a", group: "Motorsport" },
+  { key: "motogp", label: "MotoGP", logo: "/img/motogp.webp", colour: "8e1218", group: "Motorsport" },
+  { key: "indycar", label: "IndyCar", logo: "i/espn/teamlogos/500/indycar_series.png", colour: "1b3f8b", group: "Motorsport" },
+  { key: "ufc", label: "UFC", logo: "i/teamlogos/leagues/500/ufc.png", colour: "7a0a0a", group: "Fighting" },
+];
+const SEASONS = ["nba", "f1", "motogp", "indycar", "epl", "ucl", "ufc", "nfl"];
 const league = (key) => LEAGUES.find((l) => l.key === key);
 
 const text = (v) => { const s = v == null ? "" : String(v).trim(); return s && s !== "null" ? s : null; };
@@ -60,10 +68,10 @@ export async function games(now = Date.now()) {
   const answers = await Promise.allSettled(asks.map(async ([l, dates]) => listings(l, await get(`${ESPN}/site/v2/sports/${l.path}/scoreboard?limit=1000${dates}`))));
   if (answers.every((a) => a.status === "rejected")) throw answers[0].reason;
   const all = [...new Map(answers.flatMap((a) => a.value ?? []).map((g) => [g.id, g])).values()].filter((g) => g.start >= from && g.start < to).sort((a, b) => a.start - b.start);
-  const played = LEAGUES.filter((l) => all.some((g) => g.sport === l.key));
   return { at: now, listings: all,
-    // `season`: whose seasons are here (seasons.json).
-    sports: played.map(({ key, label, logo, colour, away }) => ({ key, label, colour, season: ["epl", "nba", "nfl"].includes(key), logo: `https://a.espncdn.com/${logo}`, group: { nba: "Basketball", nfl: "American football", mlb: "Baseball" }[key] ?? "Football", teams: true, meeting: false, away_first: !!away })) };
+    // In the order they're followed in: those whose seasons are here (seasons.json), and whoever else plays this week.
+    sports: [...SEASONS.map((key) => MEETINGS.find((m) => m.key === key) ?? league(key)), ...LEAGUES.filter((l) => !SEASONS.includes(l.key) && all.some((g) => g.sport === l.key))].map(({ key, label, logo, colour, away, group }) => ({ key, label, colour,
+      season: SEASONS.includes(key), logo: logo.startsWith("/") ? logo : `https://a.espncdn.com/${logo}`, group: group ?? { nba: "Basketball", nfl: "American football", mlb: "Baseball" }[key] ?? "Football", teams: !group, meeting: group === "Motorsport", away_first: !!away })) };
 }
 
 const COUNTED = Object.entries({ fieldGoalPct: "FG%", threePointFieldGoalPct: "3PT%", freeThrowPct: "FT%", totalRebounds: "Rebounds", assists: "Assists", steals: "Steals", blocks: "Blocks", totalTurnovers: "Turnovers", pointsInPaint: "In the paint", fastBreakPoints: "Fast break",

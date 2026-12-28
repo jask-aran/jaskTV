@@ -14,7 +14,8 @@ async function season(sport, back) {
     await wait(4000);
   }
 }
-await Promise.all(["epl", "nba", "nfl"].flatMap((sport) => [0, 1].map(async (back) => { all[`${sport}:${back}`] = await season(sport, back); })));
+await Promise.all(["nba", "f1", "motogp", "indycar", "epl", "ucl", "ufc", "nfl"].flatMap((sport) => [0, 1].map(async (back) => { all[`${sport}:${back}`] = await season(sport, back); })));
 writeFileSync(new URL("../site/demo/seasons.json", import.meta.url), JSON.stringify(Object.fromEntries(Object.entries(all).sort()),
-  // Players' photos are kept by the server for its own people: the website doesn't put them out again.
+  // Photos of players and races are kept by the server for its own people: the website doesn't put them out again. A race
+  // still has its circuit's shape, which is free to use.
   (_, v) => (typeof v === "string" && v.startsWith("/img/web/") ? null : v)));
