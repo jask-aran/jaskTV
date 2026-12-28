@@ -177,7 +177,7 @@ fn wide_page(s: &State, p: Page) -> El {
         if list.is_empty() && n > 0 { continue; }
         let key = format!("tv-rows-{title}");
         let most = if g.more.contains(&key) { usize::MAX } else if g.kind == 0 { 5 } else { 8 };
-        let mut head = heading(&title, sub).h(38.0);
+        let mut head = heading(&title, sub).key(format!("tv-head-{n}")).h(38.0);
         if g.kind == 0 && n == 0 { head = head.child(pick("tv-edit".into(), if mine { "Edit" } else { "Choose yours" }, false).h(30.0).fill(c(0x1D1D1D)).stop().on_press(|s: &mut State, tx: &mut Tx| open_picker(s, tx))); }
         if list.len() > most {
             let (k, cd) = (key.clone(), &g.tv.cards[list[most]].key);
@@ -428,7 +428,7 @@ fn phone_page(s: &State, p: Page) -> El {
         if list.is_empty() { continue; }
         let key = format!("tv-rows-{title}");
         let most = if g.more.contains(&key) { usize::MAX } else if n == 0 { 6 } else { 4 };
-        let mut head = heading(if mine { "On your channels" } else { &title }, sub).w(p.width).child(el().grow(1.0));
+        let mut head = heading(if mine { "On your channels" } else { &title }, sub).key(format!("tv-head-{n}")).w(p.width).child(el().grow(1.0));
         if n == 0 && g.kind == 0 { head = head.child(pick("tv-edit".into(), if mine { "Edit" } else { "Choose yours" }, false).h(30.0).stop().on_press(|s: &mut State, tx: &mut Tx| open_picker(s, tx))); }
         page = page.child(head);
         for &card in list.iter().take(most) {

@@ -161,6 +161,29 @@ pub fn scene_do(id: String, what: String) {
     });
 }
 
+/// Where the component keyed `key` was last drawn in a scene: `[left, top, width, height]` in its canvas's own points, or
+/// nothing where it isn't on the page or can't be seen. The page aims at components by key, so it finds them wherever a layout
+/// puts them and whatever they say. "watching:<n>" is what resumes the nth thing to carry on with, whose own key says what it
+/// is. One the page has scrolled past still has a place, outside the canvas.
+#[wasm_bindgen]
+pub fn scene_find(id: String, key: String) -> js_sys::Promise {
+    // What answers can't cross to the app, which is only handed its number.
+    thread_local! { static ASKED: RefCell<(u32, std::collections::HashMap<u32, js_sys::Function>)> = RefCell::default(); }
+    js_sys::Promise::new(&mut |yes, _| {
+        let n = ASKED.with(|a| { let mut a = a.borrow_mut(); a.0 = a.0.wrapping_add(1); let n = a.0; a.1.insert(n, yes); n });
+        let key = key.clone();
+        with(&id, move |s, tx| {
+            let nth = key.strip_prefix("watching:").and_then(|n| n.parse::<usize>().ok());
+            let key = nth.and_then(|n| s.watching.get(n).map(|w| format!("{}-episode", crate::ui::watching_key(w, n)))).unwrap_or(key);
+            tx.read_presented::<State>(key, move |_, drawn, _| {
+            let Some(yes) = ASKED.with(|a| a.borrow_mut().1.remove(&n)) else { return };
+            let at = drawn.filter(|(_, seen)| *seen > 0.3).map_or(wasm_bindgen::JsValue::UNDEFINED, |(r, _)| js_sys::Array::from_iter(r.iter().map(|x| wasm_bindgen::JsValue::from_f64(f64::from(*x)))).into());
+            yes.call1(&wasm_bindgen::JsValue::UNDEFINED, &at).ok();
+            });
+        });
+    })
+}
+
 /// A launch option by the name its environment variable has on a computer: `?layout=tv` is `TV`.
 pub fn option(name: &str) -> Option<String> {
     let search = web_sys::window()?.location().search().ok()?;

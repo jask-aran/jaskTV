@@ -3756,7 +3756,7 @@ fn watchlist_width(w: f32) -> f32 {
     if on_tv() { tv_metrics::watchlist_width(available) } else { (available / 4.4).clamp(105.0, 136.0) }
 }
 
-fn watching_key(item: &Watching, index: usize) -> String {
+pub(crate) fn watching_key(item: &Watching, index: usize) -> String {
     use std::hash::{Hash, Hasher};
     let mut hash = std::collections::hash_map::DefaultHasher::new();
     item.identity.hash(&mut hash);
