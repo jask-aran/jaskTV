@@ -388,8 +388,9 @@ impl Prefs {
     /// Missing first-run file is normal and has no note. A corrupt file is left untouched
     /// until the next save, which first moves it to `rune.json.invalid`.
     pub fn load_checked() -> (Prefs, Option<String>) {
+        // The website's film comes on nearly silent for whoever takes over a screen.
         #[cfg(target_arch = "wasm32")]
-        { return (Prefs::default(), None); }
+        { return (Prefs { volume: if cfg!(feature = "demo") { 0.01 } else { 1.0 }, ..Default::default() }, None); }
         #[cfg(not(target_arch = "wasm32"))]
         {
             let Some(p) = Self::path() else {

@@ -179,13 +179,13 @@ const STORIES = {
     /** Down the page, each their own way. */
     const down = (pc, finger, keys = "Down Down Down") => step(async (h) => { await middle(h); await h.scroll(pc, 1500); }, (h) => h.keys(keys, 560), (h) => h.scroll(finger, 1500), 1100);
 
-    // First together: the whole app, a page at a time, the same on all three.
+    // First together: the whole app, a page at a time, the same on all three, which take turns to say what it is.
     say("desktop", "Everything you have and everything you’re watching, on one page");
     await down(420, 260);
-    say("desktop", "Your films, wherever they come from");
+    say("tv", "Your films, wherever they come from");
     await press("Movies", "Top Right");
     await down(420, 260);
-    say("desktop", "Shows that know which episode you’re up to");
+    say("phone", "Shows that know which episode you’re up to");
     await press("Shows", "Top Right");
     await down(420, 260);
     // Without games, as where ESPN can't be reached, there's the guide.
@@ -194,7 +194,7 @@ const STORIES = {
     if (!navigator.connection?.saveData) fetch(CLIP).then((r) => r.blob()).catch(() => {});
     if (game) {
       await press(named(game), "", { from: `focus:cell-${game.id}`, after: 1300 });
-      say("desktop", "Open one for the score, the stats and who’s showing it");
+      say("tv", "Open one for the score, the stats and who’s showing it");
       // Everything about it, where it opened in the week. A phone has a page of it, and a TV's is a card that fits.
       await step((h) => h.scroll(160, 1400), (h) => h.keys("Right", 900), (h) => h.scroll(240, 1400), 3200);
       // Away again; a phone's is on a page of its own. The computer goes on from it to the guide: what shuts it is at the right,
@@ -202,10 +202,10 @@ const STORIES = {
       await step((h) => h.scroll(-160, 700), null, async (h) => { await h.scroll(-320, 800); await h.over(/^Back/); }, 300);
       await step(null, (h) => h.key("Back"), (h) => h.tap(), 700);
     }
-    say("desktop", "A guide to all your channels");
+    say("phone", "A guide to all your channels");
     await press("Guide", "Right Right", { from: "focus:live-tab-0", button: "Up" });
     await down(200, 200);
-    say("desktop", "And your own collection, beside everything else");
+    say("tv", "And your own collection, beside everything else");
     await press("Library", "Top Right");
     await down(320, 220);
     say("desktop", "");
@@ -264,7 +264,10 @@ async function say(over, what) {
   await wait(260); if (turn !== spoken) return;
   // Where there's one screen, over that.
   const p = words[over].offsetParent ? words[over] : Object.values(words).find((p) => p.offsetParent);
-  if (p) { p.textContent = what; p.classList.add("on"); }
+  if (!p) return;
+  // The button to stop it goes with the words.
+  if (button.parentElement !== p) { const had = document.activeElement === button; p.prepend(button); if (had) button.focus({ preventScroll: true }); }
+  p.lastElementChild.textContent = what; p.classList.add("on");
 }
 /** Lights the screens it's about, and lowers the others; all of them, where none are named. The first named has the room for all of
     it, which the others give up. */
@@ -313,6 +316,8 @@ document.addEventListener("visibilitychange", () => { if (!document.hidden) for 
 const button = $("#pause"), told = () => { button.ariaLabel = paused ? "Play" : "Pause"; button.classList.toggle("paused", paused); };
 button.onclick = () => { paused = !paused; told(); if (!paused) for (const s of $$("[data-play]")) if (s.dataset.seen === "yes") begin(s); };
 told();
+// Where there's one screen, by that.
+if (small) $(".hero .handset .say").prepend(button);
 
 /** Lets a device go from how it stood to how it stands. The app measures its canvas as it appears on the page, turned and
     half grown, so until it's there the canvas gives the size it will have. */
