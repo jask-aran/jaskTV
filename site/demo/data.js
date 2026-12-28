@@ -85,8 +85,9 @@ const sources = (t) => ({ torrents: "off", addons: "done", saving: [], sources: 
   container: ext.toUpperCase(), stream: true, server: origin === "playlist" || origin === "addon", probe: { ...probe, duration: (t.runtime ?? 46) * 60, languages: ["en"], size } })) });
 
 // Live TV
-// The games are this week's real ones (site/server/live.js). Which channels show them is made up, as the channels are.
-const asked = window.fetch.bind(window), ask = (path) => asked(`/site/live/${path}`, { signal: AbortSignal.timeout(12000) }).then((r) => (r.ok ? r.json() : null)).catch(() => null);
+// The games are this week's real ones (games.js). Which channels show them is made up, as the channels are.
+let source; const games = () => (source ??= import("/site/demo/games.js"));
+const once = new Map(), kept = (key, ask) => { if (!once.has(key)) once.set(key, games().then(ask).catch((e) => { console.warn(e); once.delete(key); return null; })); return once.get(key); };
 const CHANNELS = [["sport", "KITE Sport", "sports"], ["sport2", "KITE Sport 2", "sports"], ["one", "Harbour One", "entertainment"], ["film", "Reel", "movies"], ["news", "Meridian News", "news"], ["nature", "Fieldnotes", "documentary"], ["arena", "Arena+", "sports"], ["kids", "Pip!", "kids"], ["music", "Lowband", "music"], ["food", "Table Four", "lifestyle"]];
 const logoOf = (k) => `/img/ch-${k}.webp`;
 const way = (k, quality = 400) => ({ title: CHANNELS.find((c) => c[0] === k)[1], logo: logoOf(k), regions: ["GB"], quality, evidence: "guide", when: "now", copies: [`home|${k}`, `home|${k}b`], stations: [], checked: true });
@@ -95,16 +96,18 @@ const shownOn = (g, i) => (g.finished ? [] : [way(FOR_GAMES[i % 3]), ...(i % 2 ?
 const midnight = new Date(now); midnight.setHours(0, 0, 0, 0);
 const today = (g) => g.start >= midnight.getTime() && g.start < midnight.getTime() + 24 * HOUR;
 /** What's on, and the games worth opening, the most telling first: being played, then today's, then what's next. */
-const GAMES = ask("games.json").then((got) => {
+let week; const GAMES = () => (week ??= kept("week", (g) => g.games()).then((got) => {
   const listings = (got?.listings ?? []).map((g, i) => ({ ...g, ways: shownOn(g, i) })), sports = got?.sports ?? [];
   const worth = (g) => (g.on ? 0 : today(g) ? (g.finished ? 2 : 1) : g.finished ? 4 : 3);
   const open = [...listings].filter((g) => g.event.sides.length === 2).sort((a, b) => worth(a) - worth(b) || a.start - b.start);
   // Two, of different sports where there are.
   const first = open[0], second = open.find((g) => g.sport !== first?.sport) ?? open[1];
+  // Asked again next time, where nothing came.
+  if (!listings.length) week = null;
   return { open: [first, second].filter(Boolean), on: { loading: false, streams_loading: false, listings, later: [], side_feeds: {}, chosen: { regions: ["GB"], sports: sports.map((s) => s.key), teams: [] }, sports, regions: [{ code: "GB", name: "United Kingdom" }] } };
-});
+}));
 // For the page's stories (script.js).
-window.jaskGames = GAMES.then((g) => g.open);
+window.jaskGames = () => GAMES().then((g) => g.open);
 const PROGRAMMES = {
   sport: [["Live football", 130], ["Full Time", 45], ["The evening game", 120]], sport2: [["Live football", 120], ["The Touchline", 60], ["Classic matches", 90]], one: [["The Long Weekend", 60], ["Meridian at Ten", 30], ["Quayside", 60], ["Late Ferry", 90]],
   film: [["Tears of Steel", 100], ["Sintel", 95], ["Cosmos Laundromat", 110]], news: [["Meridian Now", 60], ["World Report", 30], ["Business Hour", 60], ["Meridian Now", 60]], nature: [["Spring", 30], ["Tide Tables", 45], ["Big Buck Bunny", 30], ["Tide Tables", 60]],
@@ -149,14 +152,14 @@ async function answer(path, q) {
     case "live":
       switch (p[2]) {
         case undefined: return GUIDE();
-        case "on": return (await GAMES).on;
+        case "on": return (await GAMES()).on;
         case "tv": return TV;
-        case "now": { const { on } = await GAMES; return { ...on, listings: on.listings.filter((l) => l.on), cards: CARDS.slice(0, 6), saved: true }; }
+        case "now": { const { on } = await GAMES(); return { ...on, listings: on.listings.filter((l) => l.on), cards: CARDS.slice(0, 6), saved: true }; }
         case "channel": return channel(q.get("key") ?? q.get("stream"));
         case "channels": return LISTED;
-        case "month": return { listings: (await GAMES).on.listings, partial: false };
-        case "game": return (await ask(`game/${(q.get("id") ?? "").replace("espn:", "")}.json`)) ?? {};
-        case "table": return (await ask(`table/${q.get("sport")}.json`)) ?? [];
+        case "month": return { listings: (await GAMES()).on.listings, partial: false };
+        case "game": return (await kept(q.get("id"), (g) => g.game(q.get("id")))) ?? {};
+        case "table": return (await kept(`table ${q.get("sport")}`, (g) => g.table(q.get("sport")))) ?? [];
         case "teams": return [];
         case "mytv": case "categories": return [];
         default: return {};

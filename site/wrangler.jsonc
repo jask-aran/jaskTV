@@ -1,12 +1,12 @@
 // The website, on two routes in front of the account server's name (jasktv.jask-aran.com): the front page and /site/.
-// Requests for files are free on Cloudflare, with no limit on them. Its code (server/live.js) has this week's games,
+// Requests for files are free on Cloudflare, with no limit on them. Its code (server/index.js) has clubs' badges,
 // under /site/live/, and the film, which Safari only plays from a server that sends a piece of it when asked.
 {
   "name": "jasktv-site",
   "account_id": "2158dea73d15111ed8386b254f69dbb2",
   "compatibility_date": "2026-12-01",
   "workers_dev": false,
-  "main": "server/live.js",
+  "main": "server/index.js",
   "assets": { "directory": "../build/site", "binding": "ASSETS", "run_worker_first": ["/site/demo/clips/*"] },
   "routes": [
     { "pattern": "jasktv.jask-aran.com/", "zone_name": "jask-aran.com" },

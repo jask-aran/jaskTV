@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# The website (site/). `tools/site.sh` shows it at http://localhost:8791, without its games; `tools/site.sh deploy` puts it on
-# jasktv.jask-aran.com, as the Worker jasktv-site: files, which Cloudflare serves free however many visit, and this week's
-# games (site/server/live.js). Build the app that draws its screens first, with `tools/rune.sh demo`.
+# The website (site/). `tools/site.sh` shows it at http://localhost:8791, without clubs' badges; `tools/site.sh deploy` puts it on
+# jasktv.jask-aran.com, as the Worker jasktv-site: files, which Cloudflare serves free however many visit, and a little code
+# (site/server/index.js). Build the app that draws its screens first, with `tools/rune.sh demo`.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 [ -f site/app/app.js ] || { echo "no preview built yet: tools/rune.sh demo" >&2; exit 1; }

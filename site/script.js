@@ -164,7 +164,7 @@ const middle = (h) => h.to(h.canvas.clientWidth * 0.5, h.canvas.clientHeight * 0
 const STORIES = {
   // A look round the whole app, a page at a time, and home again to carry on with a film.
   hero: { from: "home", async tell(who) {
-    const { step, press } = together(who), { say, lead, desktop, tv, phone } = who, [game] = await window.jaskGames;
+    const { step, press } = together(who), { say, lead, desktop, tv, phone } = who, [game] = await window.jaskGames();
     /** Down the page, each their own way. */
     const down = (pc, finger, keys = "Down Down Down") => step(async (h) => { await middle(h); await h.scroll(pc, 1500); }, (h) => h.keys(keys, 560), (h) => h.scroll(finger, 1500), 1100);
 
@@ -177,10 +177,11 @@ const STORIES = {
     say("desktop", "Shows that know which episode you’re up to");
     await press("Shows", "Menu Right");
     await down(420, 260);
-    say("desktop", "This week’s games, with the scores as they happen");
-    await press("Live TV", "Menu Right");
+    // Without games, as where ESPN can't be reached, there's the guide.
+    if (game) say("desktop", "This week’s games, with the scores as they happen");
+    await press("Live TV", "Menu Right", game ? {} : { after: 300 });
     // It opens where it was left, which is the guide the second time.
-    if (![desktop, tv, phone].some((h) => h?.has(/^Season$/))) await press("Sport", "", { from: "focus:live-tab-0", button: "Up" });
+    if (game && ![desktop, tv, phone].some((h) => h?.has(/^Season$/))) await press("Sport", "", { from: "focus:live-tab-0", button: "Up" });
     if (!navigator.connection?.saveData) fetch(CLIP).then((r) => r.blob()).catch(() => {});
     if (game) {
       await press(named(game), "", { from: `focus:cell-${game.id}`, after: 1300 });
@@ -235,7 +236,7 @@ const STORIES = {
     for (const name of [/^Jellyfin/, /^Playlists/, /^Add-ons/, /^All/]) { await h.press(name); await h.rest(1300); }
   } },
   sport: { from: "live", async tell({ tv: h }) {
-    for (const game of await window.jaskGames) {
+    for (const game of await window.jaskGames()) {
       await h.rest(900); await h.aim(`focus:cell-${game.id}`); await h.rest(700); await h.key("OK"); await h.rest(1900);
       await h.keys("Down Down Down", 900); await h.rest(900); await h.key("Back"); await h.rest(900);
     }

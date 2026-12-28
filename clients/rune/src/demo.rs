@@ -163,7 +163,7 @@ pub fn option(name: &str) -> Option<String> {
 pub fn picture(path: &str) -> String {
     match path.strip_prefix("t/p/") {
         Some(p) => format!("https://image.tmdb.org/t/p/{}", p.replacen("original/", "w1280/", 1)),
-        // A club's badge, by the site's own server (site/server/live.js).
+        // A club's badge, by the site's own server (site/server/index.js).
         None if path.starts_with("i/") => format!("/site/live/badge/{path}"),
         None => format!("/site/demo/art/{path}"),
     }
