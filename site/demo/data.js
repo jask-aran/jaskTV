@@ -113,7 +113,7 @@ let week; const GAMES = () => (week ??= kept("week", (g) => g.games()).then((got
   return { over, next, open: [first, second].filter(Boolean), on: { loading: false, streams_loading: false, listings, later: [], side_feeds: {}, chosen: { regions: ["GB"], sports: sports.map((s) => s.key), teams: [] }, sports, regions: [{ code: "GB", name: "United Kingdom" }] } };
 }));
 // For the page's stories (script.js).
-let seasons;
+let seasons, races;
 window.jaskGames = () => GAMES().then((g) => g.open); window.jaskWeek = () => GAMES();
 const PROGRAMMES = {
   sport: [["Live football", 130], ["Full Time", 45], ["The evening game", 120]], sport2: [["Live football", 120], ["The Touchline", 60], ["Classic matches", 90]], one: [["The Long Weekend", 60], ["Meridian at Ten", 30], ["Quayside", 60], ["Late Ferry", 90]],
@@ -172,6 +172,8 @@ async function answer(path, q) {
         case "season": {
           const sport = q.get("sport"), back = q.get("back") ?? "0", all = await (seasons ??= fetch("/site/demo/seasons.json").then((r) => r.json())), it = all[`${sport}:${back}`];
           if (!it) return {};
+          // Each race has a photo that its photographer lets anyone use (races.json; photos.html names them).
+          if (sport === "f1") { const by = await (races ??= fetch("/site/demo/races.json").then((r) => r.json()).catch(() => ({}))); return { ...it, rounds: it.rounds.map((r) => (by[r.title] ? { ...r, photo: by[r.title].photo, credit: `Photo: ${by[r.title].by}, ${by[r.title].licence}` } : r)) }; }
           const now = back === "0" && (await kept(`table ${sport}`, (g) => g.table(sport)).catch(() => null));
           return now?.length ? { ...it, tables: now } : it;
         }

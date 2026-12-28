@@ -129,7 +129,8 @@ h1 { margin-top: 38px; font-size: clamp(34px, 13.6cqw, 48px); line-height: 1.06;
 .pad .back::before { content: ""; width: 9px; height: 7px; border: solid currentColor; border-width: 1.5px 1.5px 1.5px 0; border-radius: 0 6px 6px 0; } .pad .back::after { content: ""; position: absolute; left: calc(50% - 6px); top: calc(50% - 6px); width: 5px; height: 5px; border: solid currentColor; border-width: 1.5px 0 0 1.5px; rotate: -45deg; }
 .pad .menu::before { content: ""; width: 11px; height: 8px; border: solid currentColor; border-width: 1.5px 0; background: linear-gradient(currentColor 0 0) 50% / 100% 1.5px no-repeat; }
 .pad:not([inert]) { --line: rgb(255 255 255 / .62); color: #fff; } .pad:not([inert]) button:hover:not(.on) { background: rgb(255 255 255 / .16); }
-.show .pad { --p: clamp(56px, 4.200vw, 98px); }
+/* Under the right end of the TV, which has a tenth of the tile at each side. */
+.show .pad { --p: clamp(56px, 4.200vw, 98px); right: 10cqw; }
 /* It would lie over the TV's name, where another has the room. */
 @media (min-width: 801px) and (max-width: 2100px) { .hero:is([data-room=desktop], [data-room=phone]):not(.using) .pad { opacity: 0; } }
 .pad button.on { background: rgb(255 255 255 / .94); color: #101112; box-shadow: 0 0 22px rgb(255 255 255 / .35); transition: none; }
