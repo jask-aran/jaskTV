@@ -52,7 +52,7 @@ impl Page {
 /// A Live TV page: one column that scrolls, clear of the bars.
 pub(super) fn scroll_page(p: Page, gap: f32) -> El {
     // On a TV, whatever the remote reaches stops short of the bar and the bottom edge, with its heading in view.
-    col().key("page").w_full().h_full().scroll(ScrollSpec { stick_bottom: false }).scroll_margin(if p.tv() { 16.0 } else { live_page_top() + 8.0 })
+    col().key("page").w_full().h_full().scroll(ScrollSpec { stick_bottom: false }).scroll_margin(live_page_top() + if p.tv() { 16.0 } else { 8.0 })
         .on_scroll_offset_state(|s: &mut State, pos, tx| { tx.live_only(); s.live.page_y = pos.offset[1]; report_desktop_header_scroll(s, pos.offset[1]); })
         .pl(p.inset).pt(live_page_top() + 8.0).pb(48.0 + foot()).gap(gap)
 }

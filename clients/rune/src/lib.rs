@@ -1275,6 +1275,10 @@ pub struct State {
     volume_saved_at: f64,
     pub waker: Option<Waker>,
     pub fullscreen: bool,
+    /// Full screen came with the film, and goes with it.
+    film_full: bool,
+    /// Whether a film was on when that was last looked at.
+    film_on: bool,
     /// The sleep timer: when (on `clock`) playback pauses, and how many minutes it was set for.
     pub sleep: Option<(f64, u32)>,
     /// Library filters: 0 all, 1 films, 2 shows; a genre; 0 recently added, 1 A–Z, 2 newest, 3 top rated (the same
@@ -4944,7 +4948,12 @@ impl State {
         }
         // Whoever watches the website's screens sees each page opened for the first time, every time round.
         #[cfg(all(target_arch = "wasm32", feature = "demo"))]
-        if demo::quiet() { let slot = self.scroll_slot(); self.page_scroll[slot] = 0.0; }
+        if demo::quiet() {
+            // Every round begins alike: a page at its top, and Live TV on Sport.
+            if d == Dest::Live { self.live.start_on(""); }
+            let slot = self.scroll_slot();
+            self.page_scroll[slot] = 0.0;
+        }
         let y = self.page_scroll[self.scroll_slot()];
         tx.scroll_to_y("page", y);
     }
@@ -6869,6 +6878,31 @@ impl State {
         }
     }
 
+    pub fn set_full_screen(&mut self, on: bool, tx: &mut Tx) {
+        self.fullscreen = on;
+        self.film_full = false;
+        #[cfg(all(target_arch = "wasm32", feature = "demo"))]
+        if demo::full_screen(on) { return; }
+        tx.set_full_screen(on);
+    }
+
+    /// With the film over. A Mac's window that was in full screen before it stays there.
+    fn leave_full_screen(&mut self, tx: &mut Tx) {
+        if self.fullscreen && (self.film_full || !ui::mac()) { self.set_full_screen(false, tx); }
+    }
+
+    /// A Mac's film opens in full screen, as they do there.
+    fn mac_film(&mut self, tx: &mut Tx) -> bool {
+        let on = self.play.is_some();
+        if on == self.film_on { return false; }
+        self.film_on = on;
+        if !on || self.fullscreen { return false; }
+        tx.instant();
+        self.set_full_screen(true, tx);
+        self.film_full = true;
+        true
+    }
+
     /// Leaves the player, and full screen with it: the window's frame (caption buttons, resize edges, snap) only
     /// comes back when Rune leaves full screen.
     pub fn stop(&mut self, tx: &mut Tx) {
@@ -6880,7 +6914,7 @@ impl State {
         self.images.on_route_change();
         self.reset_player_popovers();
         self.account_at = self.clock - 30.0;
-        if self.fullscreen { self.fullscreen = false; tx.set_full_screen(false); }
+        self.leave_full_screen(tx);
         let position = self.play.take().and_then(|mut p| {
             #[cfg(engine)]
             flush_tap(&mut p);
@@ -6943,7 +6977,7 @@ impl State {
         self.images.on_route_change();
         self.reset_player_popovers();
         self.account_at = self.clock - 30.0;
-        if self.fullscreen { self.fullscreen = false; tx.set_full_screen(false); }
+        self.leave_full_screen(tx);
         #[cfg(linked)]
         devices::playback_changed(self);
         let card_key = self.open.last().filter(|o| o.person.is_none()).map(|o| o.card.key.clone());
@@ -7538,14 +7572,19 @@ fn up_hold_tick(s: &mut State, now: f64, tx: &mut Tx) -> bool {
 
 fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     s.enter();
+    #[cfg(all(target_arch = "wasm32", feature = "demo"))]
+    let own = demo::still();
+    #[cfg(not(all(target_arch = "wasm32", feature = "demo")))]
+    let own = true;
+    let full = own && ui::mac() && s.mac_film(tx);
     // Astra P0 trace wrap (inert unless enabled): brackets every poll return path.
     #[cfg(all(target_arch = "wasm32", feature = "demo"))]
     {
         demo::playing(s.play.is_some());
-        if demo::quiet() { return poll_scene(s, now, tx); }
+        if demo::quiet() { return poll_scene(s, now, tx) || full; }
     }
     crate::trace::poll_begin();
-    let changed = poll_inner(s, now, tx);
+    let changed = poll_inner(s, now, tx) || full;
     crate::trace::poll_end(changed);
     changed
 }
@@ -8898,8 +8937,7 @@ fn on_key_inner(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
                     }
                     Key::Text(k) if !ctrl && k.eq_ignore_ascii_case("f") => {
                         tx.instant();
-                        s.fullscreen = !s.fullscreen;
-                        tx.set_full_screen(s.fullscreen);
+                        s.set_full_screen(!s.fullscreen, tx);
                         return true;
                     }
                     _ => return false,
@@ -8991,8 +9029,7 @@ fn on_key_inner(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
                     }
                     Key::Text(k) if !ctrl && k.eq_ignore_ascii_case("f") => {
                         tx.instant();
-                        s.fullscreen = !s.fullscreen;
-                        tx.set_full_screen(s.fullscreen);
+                        s.set_full_screen(!s.fullscreen, tx);
                         return true;
                     }
                     // Under a live stream's controls is what else is on.
@@ -9044,9 +9081,9 @@ fn on_key_inner(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             Key::Text(k) if !ctrl && k.eq_ignore_ascii_case("m") => { p.adjust_volume(None); return true; }
             Key::Escape if s.player_sources || s.player_episodes => { s.dismiss_sources(); return true; }
             Key::Escape if p.panels_open() => { p.close_panels(); return true; }
-            Key::Escape => { if s.fullscreen { tx.instant(); s.fullscreen = false; tx.set_full_screen(false); } else { s.stop(tx); } return true; }
+            Key::Escape => { if s.fullscreen { tx.instant(); s.set_full_screen(false, tx); } else { s.stop(tx); } return true; }
             Key::Text(k) if !ctrl && !tx.key_repeat() && (k == " " || k.eq_ignore_ascii_case("k")) => { p.toggle(); return true; }
-            Key::Text(k) if !ctrl && k.eq_ignore_ascii_case("f") => { tx.instant(); s.fullscreen = !s.fullscreen; tx.set_full_screen(s.fullscreen); return true; }
+            Key::Text(k) if !ctrl && k.eq_ignore_ascii_case("f") => { tx.instant(); s.set_full_screen(!s.fullscreen, tx); return true; }
             Key::Text(k) if !ctrl && !tx.key_repeat() && k.eq_ignore_ascii_case("c") && p.is_live() => { s.open_on_now("player-on-now", tx); return true; }
             Key::End if p.is_live() => { s.go_live(); return true; }
             Key::PageUp | Key::PageDown if p.is_live() => { s.open_on_now("pause", tx); return true; }
@@ -9584,6 +9621,8 @@ fn first_state(handle: AppHandle<State>, prefs: prefs::Prefs, prefs_note: Option
         clock: 0.0, volume_saved_at: -1.0,
         waker: None,
         fullscreen: false,
+        film_full: false,
+        film_on: false,
         sleep: None,
         lib_type: 0,
         sorts: [0; 7], genres: std::array::from_fn(|_| Vec::new()), anime: [anime_default; 7], nsfw: [nsfw_default; 7], page_scroll: [0.0; 8], prev_open_len: 0,

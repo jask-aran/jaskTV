@@ -144,7 +144,7 @@ pub(super) fn page(s: &State, w: f32, h: f32) -> El {
     }
     if p.phone() { return phone_page(s, p, h); }
     // What a remote or a key reaches stops under the days, which stay put.
-    page = page.scroll_margin(if p.tv() { 16.0 } else { live_page_top() + 8.0 } + DAY_HEADS);
+    page = page.scroll_margin(live_page_top() + if p.tv() { 16.0 } else { 8.0 } + DAY_HEADS);
     if week != 0 {
         let first = g.week_first();
         let note = g.week_months().iter().find_map(|m| super::month::load_note(g.months.get(m)));

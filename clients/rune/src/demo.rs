@@ -119,6 +119,14 @@ pub fn playing(on: bool) {
     if let Some(canvas) = canvas { canvas.toggle_attribute_with_force("data-playing", on).ok(); }
 }
 
+/// Says on this scene's canvas that the app is in full screen (`data-full`), for the page: its Mac's window loses its buttons.
+/// Whether that's all there is to it, which it is on a device the page draws; the app that's there to use has the browser's own.
+pub fn full_screen(on: bool) -> bool {
+    let Some(id) = of(|s| s.id.clone()) else { return false };
+    if let Some(canvas) = web_sys::window().and_then(|w| w.document()?.get_element_by_id(&id)) { canvas.toggle_attribute_with_force("data-full", on).ok(); }
+    still()
+}
+
 /// Someone takes over a scene that was only watched, just as it is, or gives it back. Its film can be heard meanwhile.
 #[wasm_bindgen]
 pub fn scene_take(id: String, taken: bool) {
@@ -131,7 +139,7 @@ pub fn scene_take(id: String, taken: bool) {
 
 /// Does one thing in a scene: goes to a page (`go`), or
 /// "next:<key>" / "previous:<key>", the highlight one along inside that; "focus:<key>", the highlight there;
-/// "scroll:<points>", the page down to there; "across:<key>:<points>", a shelf along to there; "back".
+/// "scroll:<points>", the page down to there; "across:<key>:<points>", a shelf along to there; "back"; "full", in and out of full screen.
 #[wasm_bindgen]
 pub fn scene_do(id: String, what: String) {
     with(&id, move |s, tx| {
@@ -147,6 +155,7 @@ pub fn scene_do(id: String, what: String) {
                 tx.scroll_to_glide(key, x, 0.0, rune::ScrollGlide::new().pre_jump(false))
             },
             "back" => s.back(tx),
+            "full" => { tx.instant(); s.set_full_screen(!s.fullscreen, tx); }
             _ => go(s, tx, &what),
         }
     });
@@ -228,6 +237,7 @@ pub fn demo_go(page: String) {
 /// "sources:movie:<id>" (with its copies open).
 fn go(s: &mut State, tx: &mut Tx, page: &str) {
     s.stop(tx);
+    if s.fullscreen { s.set_full_screen(false, tx); }
     crate::devices::close(s);
     let (what, rest) = page.split_once(':').unwrap_or((page, ""));
     match what {

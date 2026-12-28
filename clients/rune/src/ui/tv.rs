@@ -85,6 +85,14 @@ fn downloads_pill(s: &State) -> El {
 /// horizontal `directional_focus` scope: Left/Right stay in it, and Down enters the page at its
 /// first shelf card (see the `on_key` below), never at a shelf heading's "View all" pill. No
 /// autofocus anywhere here: a nav press keeps its own focus (`select` preserves it).
+/// What a page fades into as it scrolls up behind the bar. It ends where a page at its top begins, so it covers none of that.
+fn shade() -> El {
+    let h = header() + 8.0;
+    col().key("tv-shade").pin(Some(0.0), Some(0.0), Some(0.0), None).inert()
+        .child(el().w_full().h(h * 0.7).gradient(black(0.97), black(0.88)))
+        .child(el().w_full().h(h * 0.3).gradient(black(0.88), black(0.0)))
+}
+
 pub(super) fn tv_bars(s: &State, _w: f32, root: El) -> El {
     // The bar is the same on every page, also on one drawn smaller.
     let u = unit();
@@ -156,13 +164,9 @@ pub(super) fn tv_bars(s: &State, _w: f32, root: El) -> El {
     const STOPS: [&str; 9] = ["nav-0", "nav-1", "nav-2", "nav-3", "nav-4", "nav-search", "nav-syncing", "nav-downloads", "nav-settings"];
     let stops = STOPS;
     root
-        // No backing strip/shade behind the bar: the row itself carries no fill. On TV
-        // browse pages the content viewport is pinned below the bar (see `browse` in
-        // ui.rs), so only the root's flat canvas is ever behind the bar and scrolled
-        // content clips at the bar's bottom edge — the wordmark/tabs/buttons always
-        // sit on uniform canvas. The whole row dims on scroll instead (see
-        // `live_opacity` below and `sync_tv_bar_opacity` in lib.rs — full opacity at
-        // scroll 0, while search or a menu is engaged, and while focus is in the bar).
+        .child(shade())
+        // The row itself carries no fill. It dims on scroll (see `live_opacity` below and `sync_tv_bar_opacity` in
+        // lib.rs — full opacity at scroll 0, while search or a menu is engaged, and while focus is in the bar).
         .child(row().key("tv-topbar").pin(Some(tv_metrics::TOPBAR_INSET * u), Some(tv_metrics::TOPBAR_TOP_PAD * u), Some(tv_metrics::TOPBAR_INSET * u), None).h(tv_metrics::TOPBAR_ROW_H * u)
             .gap(tv_metrics::TOPBAR_BAR_GAP * u).items_center().directional_focus().live_opacity(&s.tv_bar_opacity)
             .on_key(move |s: &mut State, ev: &rune::KeyEvent, tx: &mut Tx| {

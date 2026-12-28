@@ -50,15 +50,16 @@ const HOMES = {
 };
 
 const episodeKey = (t, e) => `series|home|${t.slug}-${e}`;
-const SINTEL = 888e3;
+// Where it was left is 9.7 seconds into the clip (demo.rs, `into_clip`), after its dark start.
+const SINTEL = 888e3, SINTEL_AT = 6 * MIN + 9700;
 const watching = (t, progress, left, e) => ({
   key: `${kindOf(t)}:${t.tmdb}`, card: card(t), name: t.title, identity: t.slug, art: (e && stillOf(t, e)) || backdropOf(t), progress, left, state: "watching", updated_at: now - HOUR,
   detail: e ? `S1 E${e}` : `${t.year}`, season: e ? 1 : null, episode: e ?? null, episode_name: e ? nameOf(t, e) : null, up_next: progress === 0, new_episode: progress === 0,
-  play: { url: "", title: t.title, subtitle: e ? `S1 E${e} · ${nameOf(t, e)}` : null, mediaKey: e ? episodeKey(t, e) : `movie|home|${t.slug}`, tmdb: t.tmdb, show: t.show, season: e ? 1 : null, episode: e ?? null, start: t.slug === "sintel" ? 6 * MIN : null },
+  play: { url: "", title: t.title, subtitle: e ? `S1 E${e} · ${nameOf(t, e)}` : null, mediaKey: e ? episodeKey(t, e) : `movie|home|${t.slug}`, tmdb: t.tmdb, show: t.show, season: e ? 1 : null, episode: e ?? null, start: t.slug === "sintel" ? SINTEL_AT : null },
 });
 const stillOf = (t, e) => (t.slug === "caminandes" ? [art("cam1", "b"), art("caminandes", "b"), art("cam3", "b")][e - 1] : backdropOf(t));
 const LIBRARY = {
-  watching: [watching(by.Sintel, 6 * MIN / SINTEL, "9 min left"), watching(by["Sprite Fright"], 0.3, "7 min left"), watching(by.Charge, 0.7, "1 min left"), watching(by.Caminandes, 0, null, 2), watching(by["Cosmos Laundromat"], 0.2, "10 min left")],
+  watching: [watching(by.Sintel, SINTEL_AT / SINTEL, "9 min left"), watching(by["Sprite Fright"], 0.3, "7 min left"), watching(by.Charge, 0.7, "1 min left"), watching(by.Caminandes, 0, null, 2), watching(by["Cosmos Laundromat"], 0.2, "10 min left")],
   watchlist: cards(["Interstellar", "Violet Evergarden", "Spring", "The Godfather", "Agent 327: Operation Barbershop", "SPY x FAMILY", "Wing It!", "Oppenheimer", "Mob Psycho 100", "Big Buck Bunny", "Vinland Saga"]),
   owned: cards(["Coffee Run", "Vinland Saga", "Tears of Steel", "Pulp Fiction", "Elephants Dream", "Attack on Titan", "The Dark Knight", "Cosmos Laundromat", "House", "The Daily Dweebs", "Glass Half"]),
 };

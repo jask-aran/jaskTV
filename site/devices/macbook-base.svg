@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1440 34">
+  <defs>
+    <linearGradient id="face" x2="0" y2="1"><stop stop-color="#f4f5f6"/><stop offset=".07" stop-color="#d9dbde"/><stop offset=".42" stop-color="#bfc2c6"/><stop offset=".7" stop-color="#96999e"/><stop offset=".9" stop-color="#5f6266"/><stop offset="1" stop-color="#3c3e41"/></linearGradient>
+    <linearGradient id="ends"><stop stop-color="#000" stop-opacity=".5"/><stop offset=".008" stop-color="#fff" stop-opacity=".35"/><stop offset=".03" stop-color="#000" stop-opacity=".16"/><stop offset=".09" stop-color="#000" stop-opacity="0"/><stop offset=".91" stop-color="#000" stop-opacity="0"/><stop offset=".97" stop-color="#000" stop-opacity=".16"/><stop offset=".992" stop-color="#fff" stop-opacity=".35"/><stop offset="1" stop-color="#000" stop-opacity=".5"/></linearGradient>
+    <linearGradient id="cut"><stop stop-color="#5d6064"/><stop offset=".05" stop-color="#8f9297"/><stop offset=".16" stop-color="#b3b6ba"/><stop offset=".5" stop-color="#c3c5c9"/><stop offset=".84" stop-color="#b3b6ba"/><stop offset=".95" stop-color="#8f9297"/><stop offset="1" stop-color="#5d6064"/></linearGradient>
+    <linearGradient id="deep" x2="0" y2="1"><stop stop-color="#000" stop-opacity=".42"/><stop offset=".5" stop-color="#000" stop-opacity=".12"/><stop offset="1" stop-color="#fff" stop-opacity=".12"/></linearGradient>
+    <clipPath id="base"><path d="M0 0h1440v11c0 9-10 15-30 18.500-13 2.300-30 3.500-54 3.500H84c-24 0-41-1.200-54-3.500C10 26 0 20 0 11z"/></clipPath>
+  </defs>
+  <g clip-path="url(#base)"><path fill="url(#face)" d="M0 0h1440v34H0z"/><path fill="url(#ends)" d="M0 0h1440v34H0z"/></g>
+  <path id="scoop" fill="url(#cut)" d="M614 0h212c0 9.500-6.500 16-17 16H631c-10.500 0-17-6.500-17-16z"/>
+  <path fill="url(#deep)" d="M614 0h212c0 9.500-6.500 16-17 16H631c-10.500 0-17-6.500-17-16z"/>
+  <path fill="none" stroke="#fff" stroke-opacity=".55" stroke-width="1" d="M614.500 1c.3 9.200 6.700 15.500 16.500 15.500h178c9.800 0 16.200-6.300 16.500-15.500"/>
+</svg>

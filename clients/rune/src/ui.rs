@@ -754,9 +754,12 @@ pub(crate) const CANVAS: u32 = 0x000000;
 const INK: u32 = 0xF4F1ED;
 const DIM: u32 = 0xA6A29E;
 const SIDEBAR_W: f32 = 218.0;
-/// On a Mac the window's own buttons stand in the top left corner of the page, so the sidebar begins under them, and is
-/// narrower with them.
-const MAC_BUTTONS: f32 = 44.0;
+/// On a Mac the window's own buttons stand in the top left corner of the page, level with the header, so the sidebar begins
+/// under them, and is narrower with them. In full screen they're gone, and it has the corner. Nothing of the window's is over
+/// the header there, which stands nearer the top than on Windows.
+const MAC_BUTTONS: f32 = 50.0;
+const MAC_HEADER: f32 = 60.0;
+const MAC_HEADER_TOP: f32 = 8.0;
 const MAC_SIDEBAR_W: f32 = 196.0;
 /// The insets of the phone this stands in for, where it isn't one: the website's has an Android's bars and camera.
 fn stood_in_insets(w: f32, h: f32) -> [f32; 4] {
@@ -904,11 +907,7 @@ fn forced_tv() -> bool {
     *ON.get_or_init(|| crate::launch_option("TV").is_some_and(|v| v != "0" && !v.is_empty()))
 }
 /// Top padding a page adds inside its scroll content to clear the header over it
-/// (see `Chrome.page_top`): `browse` pins the content viewport at
-/// `header() - page_header()`, so on TV browse pages (viewport below the top bar)
-/// this is 0 and the page's usual `page_header() + 8` etc. start right at the bar's
-/// bottom edge — the same visual start as before, but scrolled content now clips
-/// at that edge instead of drawing under the bar. Desktop/phone/title unchanged.
+/// (see `Chrome.page_top`): `browse` pins the content viewport at `header() - page_header()`.
 fn page_header() -> f32 { CHROME_STATE.with(|s| { let c = &s.chrome;  c.get().page_top }) }
 /// Y at which `browse` pins the content viewport: below the header by however much
 /// the pages do not already pad for (`header - page_top`), except a desktop page,
@@ -1450,19 +1449,17 @@ fn view_inner(s: &State, cx: &mut Cx<State>) -> El {
     // The desktop sidebar gets narrower as the viewport shrinks; page_start follows its width.
     #[cfg(not(target_os = "android"))]
     {
-        // TV browse pages pin their viewport below the top bar (page_top 0); a title/
-        // person page has no top bar over it, so it keeps the full-height viewport and
-        // clears the would-be bar inside its own content (page_top = TV_BAR_H). Captured
-        // here because the CHROME closures shadow `s` with the chrome state.
-        let tv_browse = forced_tv() && s.open.is_empty();
+        // A TV's pages scroll up behind the bar, into its shade (`tv::shade`), and keep clear of it at the top. The bar is
+        // drawn smaller where the page is; a title's page has none, and keeps the same room at its own size.
+        let tv_page_top = if s.open.is_empty() { TV_BAR_H * unit } else { TV_BAR_H };
         if forced_phone() {
             let [t, _, b, _] = stood_in_insets(w, h);
             set_chrome(Chrome { start: 0.0, header: PHONE_HEADER + t, page_top: PHONE_HEADER + t, foot: PHONE_FOOT + b, compact: true, tv: false, unit: 1.0, bars: [t, b] });
         } else if forced_tv() {
-            set_chrome(Chrome { start: TV_INSET * unit, header: TV_BAR_H * unit, page_top: if tv_browse { 0.0 } else { TV_BAR_H }, foot: 0.0, compact: false, tv: true, unit, bars: [0.0; 2] });
+            set_chrome(Chrome { start: TV_INSET * unit, header: TV_BAR_H * unit, page_top: tv_page_top, foot: 0.0, compact: false, tv: true, unit, bars: [0.0; 2] });
         } else {
             let sw = if w < 700.0 { 144.0 } else if w < 900.0 { 168.0 } else if w < 1150.0 || mac() { MAC_SIDEBAR_W } else { SIDEBAR_W };
-            set_chrome(Chrome { start: GAP + sw, header: DESKTOP_HEADER, page_top: 0.0, foot: 0.0, compact: false, tv: false, unit: 1.0, bars: [0.0; 2] });
+            set_chrome(Chrome { start: GAP + sw, header: if mac() { MAC_HEADER } else { DESKTOP_HEADER }, page_top: 0.0, foot: 0.0, compact: false, tv: false, unit: 1.0, bars: [0.0; 2] });
         }
     }
     #[cfg(all(target_arch = "wasm32", feature = "demo"))]
@@ -1532,9 +1529,8 @@ fn view_inner(s: &State, cx: &mut Cx<State>) -> El {
         // Upright on a phone, tabs go along the bottom; on a TV or a wide screen, across the top. A TV is the one
         // without a touch screen, and keeps a wider margin for overscan.
         let tv = !cx.touch_controls();
-        // As in the desktop-TV branch above: TV browse pages pin below the top bar
-        // (page_top 0); title/person pages keep the full-height viewport.
-        let tv_page_top = if tv && s.open.is_empty() { 0.0 } else if tv { TV_BAR_H } else { TOP_BAR };
+        // As in the desktop-TV branch above.
+        let tv_page_top = if !tv { TOP_BAR } else if s.open.is_empty() { TV_BAR_H * unit } else { TV_BAR_H };
         let mut chrome = if !tv && w - l - r < 600.0 {
             Chrome {
                 start: 0.0,
@@ -1618,10 +1614,7 @@ fn browse(s: &State, w: f32, h: f32) -> El {
     let header_height = header();
     // The content viewport starts below whatever header overlays it (`page_header()`
     // is the padding pages add inside their content for that same header, so the two
-    // sum to the header height): on TV browse pages that pins the scroll viewport at
-    // TV_BAR_H — the flat canvas root shows above it, content clips at the top bar's
-    // bottom edge, and nothing draws under the bar (no strip/shade/gradient exists).
-    // Title/person pages keep page_top = header, so their viewport stays full-height.
+    // sum to the header height). Only the Live guide on a computer starts below it.
     let viewport_top = browse_viewport_top(header_height, page_header(), under_header);
     let page_height = (h - viewport_top).max(0.0);
     let page = if let Some(open) = s.open.last() {
@@ -1662,11 +1655,8 @@ fn browse(s: &State, w: f32, h: f32) -> El {
             .scroll(ScrollSpec {
                 stick_bottom: false,
             })
-            // TV browse: the viewport already starts at the bar's bottom edge, so the
-            // reveal margin is just the old 8pt below that edge (element tops land at
-            // TV_BAR_H + 8 window pt, rings clear of the clip edge); elsewhere the
-            // margin still clears the overlaying header within a full-height viewport.
-            .scroll_margin(if on_tv() && s.open.is_empty() { 8.0 } else { header() + 8.0 })
+            // What's gone to stops clear of the header over the page.
+            .scroll_margin(header() + 8.0)
             .on_scroll_offset_state(move |s: &mut State, pos, tx| {
                 tx.live_only();
                 // Scrolling fades the desktop title block; TV bar dimming is computed in
@@ -2326,7 +2316,7 @@ fn desktop_header(s: &State, w: f32) -> El {
         if titled { t.live_offset(s.live_tabs_offset.smooth(rune::Spring::new(0.28, 0.0))) } else { t }
     });
     let spare = tabs.is_some().then(|| el().grow(1.0));
-    let bar = row().key("desktop-header").pin(Some(page_start() + content_inset()), Some(38.0), Some(16.0), None).h(SEARCH_H)
+    let bar = row().key("desktop-header").pin(Some(page_start() + content_inset()), Some(if mac() { MAC_HEADER_TOP } else { 38.0 }), Some(16.0), None).h(SEARCH_H)
         .items_center().gap(16.0).window_drag().directional_focus()
         .children(titled.then(|| title.h(SEARCH_H).live_opacity(&s.desktop_header_title_opacity)))
         .children(tabs).children(spare)
@@ -2342,7 +2332,7 @@ fn sidebar(s: &State, h: f32) -> El {
     // The brand block at the surface's top, centred on the header row's height (38 + SEARCH_H / 2
     // once the top padding is in); its height comes off the available space before anything else.
     let brand_h = if mac() { 52.0 } else { 64.0 };
-    let top = if mac() { MAC_BUTTONS } else { GAP };
+    let top = if mac() && !s.fullscreen { MAC_BUTTONS } else { GAP };
     let available = (h - top - GAP - brand_h - SPACE).max(0.0);
     // The downloads indicator sits in the footer above Settings; reserve its height (when shown) so the
     // nav rows and Keep watching still fit above it.
@@ -2867,7 +2857,7 @@ fn search_field(s: &State) -> El {
                 .child(icon(&icons::CLOSE, 14.0).color(c(0xD0D0D0))),
         );
     } else if !cfg!(target_os = "android") && !forced_phone() {
-        r = r.child(label("Ctrl+F", 11.0, 400.0, c(0x8A8A8A)));
+        r = r.child(label(if mac() { "⌘F" } else { "Ctrl+F" }, 11.0, 400.0, c(0x8A8A8A)));
     }
     r
 }
@@ -8345,12 +8335,8 @@ mod viewport_tests {
     use super::{browse_viewport_top, tv_metrics};
 
     #[test]
-    fn tv_browse_viewport_starts_below_the_top_bar_title_stays_full_height() {
-        // TV browse: pages add no top padding (page_top 0), so the viewport pins at
-        // the bar's bottom edge and content clips there instead of drawing under it.
-        assert_eq!(browse_viewport_top(tv_metrics::TOPBAR_BAR_H, 0.0, false), tv_metrics::TOPBAR_BAR_H);
-        // TV title/person: the page pads by the full header inside its content, so
-        // the viewport stays at the window top (hero flush, as before).
+    fn pages_scroll_behind_their_header_all_but_the_guide() {
+        // TV: the page pads by the bar inside its content, and scrolls up behind it.
         assert_eq!(browse_viewport_top(tv_metrics::TOPBAR_BAR_H, tv_metrics::TOPBAR_BAR_H, false), 0.0);
         // Phone: header pad inside the content, viewport at the window top.
         assert_eq!(browse_viewport_top(64.0, 64.0, false), 0.0);
@@ -8358,7 +8344,6 @@ mod viewport_tests {
         assert_eq!(browse_viewport_top(56.0, 0.0, false), 56.0);
         // Every other desktop page scrolls from the window top behind the header.
         assert_eq!(browse_viewport_top(56.0, 0.0, true), 0.0);
-        assert_eq!(browse_viewport_top(tv_metrics::TOPBAR_BAR_H, 0.0, true), 0.0);
     }
 }
 
@@ -9748,8 +9733,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
         .tv()
         .on_press(|s: &mut State, tx: &mut Tx| {
             tx.instant();
-            s.fullscreen = !s.fullscreen;
-            tx.set_full_screen(s.fullscreen);
+            s.set_full_screen(!s.fullscreen, tx);
         }),
     );
     }
@@ -10219,8 +10203,7 @@ fn player_more_sheet(s: &State, p: &Play, w: f32, h: f32, pad_t: f32, pad_b: f32
                     p.player_more = false;
                     p.shown_until = s.clock + 3.0;
                 }
-                s.fullscreen = !s.fullscreen;
-                tx.set_full_screen(s.fullscreen);
+                s.set_full_screen(!s.fullscreen, tx);
             }),
         );
     }
