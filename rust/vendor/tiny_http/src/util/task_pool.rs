@@ -69,7 +69,10 @@ impl TaskPool {
     pub fn spawn(&self, code: Box<dyn FnMut() + Send>) {
         let mut queue = self.sharing.todo.lock().unwrap();
 
-        if self.sharing.waiting_tasks.load(Ordering::Acquire) == 0 {
+        // jaskTV: a thread that was woken still counts as waiting until it runs, so the tasks already meant for the
+        // waiting ones are counted too. Two at once went to one thread, and the second waited for as long as the first
+        // connection stayed open.
+        if self.sharing.waiting_tasks.load(Ordering::Acquire) <= queue.len() {
             self.add_thread(Some(code));
         } else {
             queue.push_back(code);
@@ -133,5 +136,30 @@ impl Drop for TaskPool {
             .active_tasks
             .store(999_999_999, Ordering::Release);
         self.sharing.condvar.notify_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tasks_that_come_together_each_get_a_thread() {
+        for _ in 0..50 {
+            let (pool, (done, all)) = (TaskPool::new(), std::sync::mpsc::channel());
+            thread::sleep(Duration::from_millis(2));
+            // Each stays until every one of them runs, as connections that are kept open do.
+            let together = Arc::new(std::sync::Barrier::new(12));
+            for _ in 0..12 {
+                let (together, done) = (together.clone(), done.clone());
+                pool.spawn(Box::new(move || {
+                    together.wait();
+                    let _ = done.send(());
+                }));
+            }
+            for _ in 0..12 {
+                all.recv_timeout(Duration::from_secs(5)).expect("a task was left waiting");
+            }
+        }
     }
 }
