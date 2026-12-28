@@ -228,6 +228,7 @@ impl LanPeer {
         // Discovery browsing runs even unpaired (no mesh identity yet): collect every LAN server's
         // announced HTTP base so a fresh client can find a server to pair with, no typed address.
         if let Ok(daemon) = mdns_sd::ServiceDaemon::new() {
+            crate::nearby::watch(&daemon, lan.link.clone());
             if let Ok(rx) = daemon.browse("_jasktv._tcp.local.") {
                 let this = lan.clone();
                 std::thread::spawn(move || {

@@ -40,31 +40,33 @@ fn step(s: &State, w: f32) -> El {
             .child(field(&s.password, "sign-password", "Password", w, |s| &mut s.password)).child(go(s, "Log in", w)),
     };
     if s.sign_up_open {
-        let check = s.account.as_ref().and_then(|a| a.pairing.as_ref()).map(|p| p.fingerprint.trim()).filter(|f| !f.is_empty());
-        body = body.child(words(match check {
-            Some(f) => format!("Finish in your browser. When it asks to let this device in, check it says {f}."),
-            None => "Finish in your browser.".to_string(),
-        }, w));
+        body = body.child(words("Finish in your browser.", w));
     }
     if let Some(n) = &s.sign_in_note { body = body.child(label(n.clone(), if on_tv() { 12.0 } else { 13.5 }, 500.0, c(0xFFB4A6)).wrap().max_w(w).align(Align::Center)); }
     body
 }
 
-/// This device's own code, for a device that's signed in to scan or type.
+/// A jaskTV that's signed in and open on the same network is asking about this device: which number to pick there.
+fn pick(s: &State, w: f32) -> El {
+    let Some(p) = s.account.as_ref().and_then(|a| a.pairing.as_ref()).filter(|p| s.sign_codes != Some(false) && p.fingerprint.len() == 6) else { return el() };
+    col().key("sign-pick").w(w).items_center().gap(if on_tv() { 3.0 } else { 6.0 }).child(words("Or open jaskTV where you’re signed in, and pick", w))
+        .child(label(format!("{} {}", &p.fingerprint[..3], &p.fingerprint[3..]), if on_tv() { 18.0 } else { 20.0 }, 700.0, Color::WHITE))
+}
+
+/// This device's own code, for a phone to scan. A TV also says where to type it.
 fn own_code(s: &State, w: f32, qr: f32) -> El {
     let mut body = col().w(w).items_center().gap(if on_tv() { 9.0 } else { 12.0 });
     let Some(p) = s.account.as_ref().and_then(|a| a.pairing.as_ref()) else {
         let why = s.account.as_ref().map(|a| a.account_message.trim()).filter(|m| !m.is_empty()).unwrap_or("Getting a code…").to_string();
         return body.child(words(why, w));
     };
-    // The QR code opens the same page on a phone.
+    // The QR code opens the account server's page on a phone, or its jaskTV.
     let online = s.sign_codes != Some(false);
-    body = body.child(words(if online { "Scan this with your phone’s camera. You don’t need an app." }
-            else { "On a device that’s signed in, open Settings, then Account & devices. Scan this, or type the code." }, w))
-        .child(qr_block_sized(&p.qr, qr)).child(label(pair_code_text(&p.code), if on_tv() { 26.0 } else { 24.0 }, 700.0, Color::WHITE));
-    if online { body = body.child(words(format!("Or go to {} and type the code", net::SET_UP_AT), w)); }
-    if !p.fingerprint.trim().is_empty() { body = body.child(words(format!("Before you let it in there, check it says {}", p.fingerprint.trim()), w)); }
-    body
+    if online && !on_tv() { return body.child(qr_block_sized(&p.qr, qr)); }
+    body = body.child(words(if online { "Scan with your phone" } else { "On a device that’s signed in, open Settings, then Account & devices. Scan this, or type the code." }, w))
+        .child(qr_block_sized(&p.qr, qr));
+    if online { body = body.child(words(format!("Or go to {} and enter", net::SET_UP_AT), w)); }
+    body.child(label(pair_code_text(&p.code), if on_tv() { 20.0 } else { 24.0 }, 700.0, Color::WHITE)).child(pick(s, w))
 }
 
 pub(super) fn page(s: &State, w: f32, h: f32) -> El {
@@ -78,10 +80,11 @@ pub(super) fn page(s: &State, w: f32, h: f32) -> El {
     } else if on_tv() {
         step(s, tw)
     } else if phone {
-        col().items_center().gap(6.0).child(step(s, tw))
+        col().items_center().gap(18.0).child(step(s, tw)).child(pick(s, tw))
             .child(link("sign-by-device", "Use a device that’s signed in", |s, tx| { s.show_sign_in = false; s.open_settings(settings::Page::Account, tx); }))
     } else {
-        let scan = col().items_center().gap(14.0).child(label("Or use your phone", 17.0, 700.0, Color::WHITE)).child(own_code(s, 280.0, 180.0));
+        let scan = col().items_center().gap(14.0).child(label("Or use your phone", 17.0, 700.0, Color::WHITE)).child(own_code(s, 280.0, 200.0));
+        let step = |s, w| col().items_center().gap(30.0).child(step(s, w)).child(pick(s, w));
         if w >= 820.0 {
             row().gap(64.0).items_center().child(step(s, tw)).child(el().w(1.0).h(300.0).fill(white(0.12))).child(scan)
         } else {

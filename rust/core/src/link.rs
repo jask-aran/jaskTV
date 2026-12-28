@@ -319,6 +319,10 @@ pub struct Link {
     pairing: Mutex<Option<PairingCode>>,
     /// Who is signing in to the account and could be let in from here: { code, name, choices }, for the app to show.
     asks: Mutex<Vec<serde_json::Value>>,
+    /// jaskTVs on the home network showing a sign-in code of their own (see [crate::nearby]), asked about the same way.
+    nearby: Mutex<Vec<serde_json::Value>>,
+    /// Codes that aren't asked about: this device's own, and those someone here turned away.
+    not_asked: Mutex<Vec<String>>,
     account_pair: Mutex<Option<(String, String, i64)>>,
     /// When someone last looked at a page that shows the sign-in code (see [Link::want_code]).
     code_wanted: Mutex<Option<Instant>>,
@@ -406,6 +410,8 @@ impl Link {
             position_flusher: std::sync::Once::new(),
             pairing: Mutex::new(None),
             asks: Mutex::new(Vec::new()),
+            nearby: Mutex::new(Vec::new()),
+            not_asked: Mutex::new(Vec::new()),
             account_pair: Mutex::new(None),
             code_wanted: Mutex::new(None),
             run_wake: Mutex::new(()),
@@ -886,7 +892,7 @@ impl Link {
     pub fn refresh_asks(&self) {
         let Ok((token, client)) = self.approve_auth() else { return };
         let Ok(got) = client.asks(&token) else { return }; // A server from before this has nobody asking.
-        let now: Vec<serde_json::Value> = {
+        {
             let mut held = self.asks.lock().unwrap();
             let next: Vec<_> = got["asks"].as_array().into_iter().flatten().filter_map(|a| {
                 let code = a["code"].as_str()?;
@@ -895,17 +901,46 @@ impl Link {
                     "until": a["expiresAt"], "name": a["device"]["name"].as_str().unwrap_or("A device"), "choices": crypto::number_choices(&crypto::pair_fingerprint(a["tvKey"].as_str().unwrap_or(""))) })))
             }).collect();
             if *held == next { return; }
-            *held = next.clone();
-            next
-        };
-        crate::lanpeer::receive(serde_json::json!({ "asks": now }));
+            *held = next;
+        }
+        crate::lanpeer::receive(serde_json::json!({ "asks": self.asks() }));
     }
-    pub fn asks(&self) -> Vec<serde_json::Value> { self.asks.lock().unwrap().clone() }
+    /// Everyone this device can let in now: who gave the account's address, then who is signing in on the home network.
+    pub fn asks(&self) -> Vec<serde_json::Value> {
+        if !self.has_account() { return Vec::new(); }
+        let mut all = self.asks.lock().unwrap().clone();
+        let not = self.not_asked.lock().unwrap();
+        for n in self.nearby.lock().unwrap().iter() {
+            let code = n["code"].as_str().unwrap_or("");
+            if n["until"].as_i64().unwrap_or(0) > now_ms() && !not.iter().any(|c| c == code) && !all.iter().any(|a| a["code"] == code) { all.push(n.clone()); }
+        }
+        all
+    }
+
+    /// The home network changed who is signing in on it.
+    pub(crate) fn nearby(&self, change: impl FnOnce(&mut Vec<serde_json::Value>)) {
+        let before = self.asks();
+        change(&mut self.nearby.lock().unwrap());
+        let now = self.asks();
+        if now != before { crate::lanpeer::receive(serde_json::json!({ "asks": now })); }
+    }
+
+    fn never_ask(&self, code: &str) {
+        let mut not = self.not_asked.lock().unwrap();
+        if not.len() >= 64 { not.remove(0); }
+        not.push(code.to_string());
+    }
 
     /// Someone here answered: with the number they see on the device, which lets it in, or with anything else, which turns it away.
     pub fn answer_ask(&self, code: &str, number: &str) -> Result<serde_json::Value, String> {
-        let known = self.asks.lock().unwrap().iter().any(|a| a["code"] == code);
-        if !known { return Err("That sign-in has run out. Start again on the other device.".into()); }
+        let Some(asked) = self.asks().into_iter().find(|a| a["code"] == code) else { return Err("That sign-in has run out. Start again on the other device.".into()) };
+        // On the home network: its key came from the device itself, and has to be the one the account server names too.
+        if let Some(key) = asked["key"].as_str() {
+            let done = if crypto::pair_fingerprint(key) == number { self.pair_approve(code, number, key).map(|name| serde_json::json!({ "in": true, "name": name })) }
+                else { Ok(serde_json::json!({ "in": false })) };
+            if done.is_ok() { self.never_ask(code); }
+            return done;
+        }
         let (token, client) = self.approve_auth()?;
         let info = client.pair_info(&token, code).map_err(|e| e.message);
         let right = info.as_ref().is_ok_and(|i| i["tvKey"].as_str().is_some_and(|k| crypto::pair_fingerprint(k) == number));
@@ -1283,8 +1318,14 @@ impl Link {
             link,
             fingerprint,
         });
+        self.never_ask(&start.code);
+        let mut said = None;
         let started = Instant::now();
         loop {
+            // While its page is open, jaskTVs on the home network are told, and ask whoever is at them.
+            if said.is_none() && self.code_wanted() {
+                said = crate::nearby::Said::new(&start.code, &public, &self.name());
+            }
             // Wakes at once on login/logout (see wake_run), so the checks below run before the
             // next poll instead of after it: an approval landing after a logout is not taken.
             // A server nobody is signing in just now asks less often.

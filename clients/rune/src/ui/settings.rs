@@ -214,7 +214,7 @@ fn be_let_in(s: &State, w: f32) -> El {
     let a = s.account.as_ref();
     let mut rows = vec![match a.and_then(|a| a.pairing.as_ref()) {
         Some(p) => {
-            let check = (!p.fingerprint.trim().is_empty()).then(|| small(format!("It should also show {}", p.fingerprint.trim())));
+            let check = (!p.fingerprint.trim().is_empty()).then(|| small(format!("Or open jaskTV there, and pick {}", p.fingerprint.trim())));
             code_and_steps(&p.qr, &p.code, "Give this code to the other device", "There, open Settings, then Account & devices, and scan or type it.", check, w)
         }
         None => inset(small(a.map(|a| a.account_message.trim()).filter(|m| !m.is_empty()).unwrap_or("Getting a code…").to_string())),
@@ -229,11 +229,13 @@ fn be_let_in(s: &State, w: f32) -> El {
 /// Signed in: letting another device in, with its code or by giving it one.
 fn let_in(s: &State, w: f32) -> El {
     let rows = if let Some((code, name, check)) = &s.approve_pending {
+        let scanned = !s.scanned_key(code).is_empty();
         let words = col().w_full().gap(6.0)
             .child(label(format!("Let {} into your account?", if name.is_empty() { "this device" } else { name }), if on_tv() { 15.0 } else { 17.0 }, 700.0, Color::WHITE).wrap())
-            .child(small("Only if it’s yours, and it’s showing this same number. It will get your playlists and everything else in your account."))
-            // A browser shows only its number, and no code. An older account server doesn’t give one.
-            .child(label(if check.trim().is_empty() { pair_code_text(code) } else { check.trim().to_string() }, if on_tv() { 23.0 } else { 26.0 }, 700.0, Color::WHITE));
+            .child(small(if scanned { "Only if it’s yours. It will get your playlists and everything else in your account." }
+                else { "Only if it’s yours, and it’s showing this same number. It will get your playlists and everything else in your account." }))
+            // One that was scanned gave its own key, which says more than a number. An older account server doesn’t give one.
+            .children((!scanned).then(|| label(if check.trim().is_empty() { pair_code_text(code) } else { check.trim().to_string() }, if on_tv() { 23.0 } else { 26.0 }, 700.0, Color::WHITE)));
         vec![inset(words.child(row().gap(10.0).pt(4.0)
             // Focus rests on the answer that lets nobody in.
             .child(button("approve-cancel", "Don’t let it in", |s, _| { s.cancel_join(); s.approve_pending = None; s.approve_code_edit = rune::TextEdit::new(""); s.account_note = None; }).autofocus())

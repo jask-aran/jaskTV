@@ -23,6 +23,7 @@ mod media;
 mod update;
 pub use handoff::CastItem;
 mod lanpeer;
+mod nearby;
 pub use home::set_device_state;
 pub use lanpeer::{on_remote_command, set_presence};
 mod link;
