@@ -92,12 +92,12 @@ pub fn start(s: &State) {
         jasktv_core::on_remote_command(move |command| {
             handle.update(move |s, tx| {
                 // Who is signing in to the account, from the account server rather than another device.
-                if command.get("asks").is_some() { s.asks = serde_json::from_value(command["asks"].clone()).unwrap_or_default(); return; }
+                if command.get("asks").is_some() { s.show_asks(serde_json::from_value(command["asks"].clone()).unwrap_or_default(), tx); return; }
                 receive(s, tx, command)
             });
         });
         // Whoever was asking before this was here to be told.
-        net::get(&s.handle, "/account/asks", |s: &mut State, r: Result<Vec<crate::Ask>, String>, _| if let Ok(asks) = r { if s.asks.is_empty() { s.asks = asks; } });
+        net::get(&s.handle, "/account/asks", |s: &mut State, r: Result<Vec<crate::Ask>, String>, tx| if let Ok(asks) = r { if s.asks.is_empty() { s.show_asks(asks, tx); } });
     }
 }
 

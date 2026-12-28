@@ -1909,7 +1909,8 @@ fn ask_card(s: &State, w: f32) -> El {
             // Closing it answers nothing: it's asked again when the app is next opened, until it runs out.
             panel.label("Signing in").modal(true, |s: &mut State| { s.asks.remove(0); })
                 .child(title(format!("{} is signing in to your account", ask.name))).child(words("If that’s you, pick the number it’s showing.")).child(numbers)
-                .child(button("ask-no", "It isn’t me", |s, _| s.answer_ask(None)).autofocus())
+                // A stray OK on a remote lets nobody in.
+                .child(button("ask-no", "It isn’t me", |s, _| s.answer_ask(None)).tv_first())
         }
         _ => return el(),
     };

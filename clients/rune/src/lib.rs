@@ -3847,6 +3847,13 @@ impl State {
     /// Whether the question about a device that's signing in is on the screen. A film isn't stopped for it.
     pub(crate) fn asking(&self) -> bool { (!self.asks.is_empty() || self.ask_note.is_some()) && self.play.is_none() }
 
+    /// Who is signing in elsewhere, from the account server. A remote starts on the answer that lets nobody in.
+    pub(crate) fn show_asks(&mut self, asks: Vec<Ask>, tx: &mut Tx) {
+        let new = asks.first().is_some_and(|a| self.asks.first().is_none_or(|b| b.code != a.code));
+        self.asks = asks;
+        if new && self.asking() && (ui::tv_layout() || tx.focus_visible()) { tx.focus_when_shown("ask-no", true); }
+    }
+
     /// Someone here answered for a device that's signing in: with the number it shows, or None when it isn't theirs.
     pub(crate) fn answer_ask(&mut self, number: Option<String>) {
         if self.asks.is_empty() { return; }

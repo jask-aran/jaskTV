@@ -128,7 +128,13 @@ mod tests {
     fn someone_signing_in_elsewhere_is_asked_about_here() {
         let ask = |until: f64| crate::Ask { code: "ABCD2345".into(), name: "Chrome on Windows".into(), choices: vec!["482913".into(), "105577".into(), "930264".into()], until };
         let later = crate::net::wall_ms() as f64 + 60_000.0;
-        let mut rt = runtime(|s| s.asks = vec![ask(later)]);
+        let mut rt = runtime(|_| {});
+        rt.update(|s, tx| s.show_asks(vec![ask(later)], tx));
+        for _ in 0..20 { rt.frame(1.0 / 60.0); }
+        // A stray OK mustn't pick a number.
+        let mut on = None;
+        rt.update(|_, tx| on = tx.focused().map(str::to_string));
+        assert_eq!(on.as_deref(), Some("ask-no"));
         let card = rt.presented("ask-card").expect("it's asked").0;
         for n in 0..3 { let r = rt.presented(&format!("ask-{n}")).expect("a number").0; assert!(r[0] >= card[0] && r[0] + r[2] <= card[0] + card[2] && r[2] >= 80.0, "{r:?} in {card:?}"); }
         let r = rt.presented("ask-1").unwrap().0;
