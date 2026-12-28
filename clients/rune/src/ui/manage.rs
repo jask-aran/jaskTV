@@ -29,18 +29,23 @@ pub(crate) struct Manage {
     fix: Option<Value>,
     found: Option<Value>,
     name: TextEdit,
+    /// What `/api/manage/server` said of this PC, for Settings' Server page.
+    about: Option<Value>,
 }
 
 impl Default for Manage {
     fn default() -> Self {
         Manage { server: false, here: None, there: None, asked: 0, due: 0.0, note: None, busy: false, folder: None, path: TextEdit::new(""),
-            unknown: None, titles: None, look: TextEdit::new(""), fix: None, found: None, name: TextEdit::new("") }
+            unknown: None, titles: None, look: TextEdit::new(""), fix: None, found: None, name: TextEdit::new(""), about: None }
     }
 }
 
 impl Manage {
     /// The page is turned to: it's asked for anew.
-    pub(crate) fn opened(&mut self) { *self = Manage { server: self.server, here: self.here.take(), there: self.there.take(), asked: self.asked + 1, ..Default::default() }; }
+    pub(crate) fn opened(&mut self) { *self = Manage { server: self.server, here: self.here.take(), there: self.there.take(), about: self.about.take(), asked: self.asked + 1, ..Default::default() }; }
+
+    /// The Library tab is turned to: it shows this computer's.
+    pub(crate) fn turned_to(&mut self) { self.server = false; self.opened(); }
 
     /// Back closes what's open on the page first.
     pub(crate) fn back(&mut self) -> bool { self.fix.take().is_some() | self.folder.take().is_some() }
@@ -68,13 +73,44 @@ impl State {
         tx.wake_after(std::time::Duration::from_secs_f64((self.manage.due - now).clamp(0.2, every)));
     }
 
+    /// The same for Settings' Server page.
+    pub(crate) fn follow_server(&mut self, now: f64, tx: &mut Tx) {
+        const EVERY: f64 = 10.0;
+        if now >= self.manage.due {
+            self.manage.due = now + EVERY;
+            net::get(&self.handle, "/api/manage/server", |s: &mut State, r: Result<Value, String>, _| if let Ok(v) = r { if v["lists"].is_array() { s.manage.about = Some(v); } });
+        }
+        tx.wake_after(std::time::Duration::from_secs_f64((self.manage.due - now).clamp(0.2, EVERY)));
+    }
+
+    /// Films or shows from a folder: on this PC it's chosen in Windows' own window, on a server by looking through it.
+    fn choose_folder(&mut self, kind: &'static str, _tx: &mut Tx) {
+        #[cfg(windows)]
+        if !self.manage.server {
+            let mut o = rune::FileDialogOptions::new().add_to_recent(false).confirm_label("Use this folder");
+            o.title = if kind == "shows" { "Which folder are your TV shows in?" } else { "Which folder are your films in?" }.into();
+            return _tx.open_folder(o, move |s: &mut State, r, _| match r {
+                Ok(Some(p)) => s.manage("folder", json!({ "path": p.display().to_string(), "kind": kind })),
+                Ok(None) => {}
+                // There's another way to choose one.
+                Err(e) => { eprintln!("jasktv: choosing a folder: {e}"); s.open_folder(String::new()); }
+            });
+        }
+        let _ = kind;
+        self.open_folder(String::new());
+    }
+
     fn load_manage(&mut self) {
         // This device's own answer also says whether there's a server.
         net::get(&self.handle, "/api/manage", |s: &mut State, r: Result<Value, String>, _| {
             let v = r.unwrap_or_else(|_| json!({ "error": "This server needs updating before its library can be managed here." }));
             // Nothing to manage on this device: the server's is the one to show.
             if v["app"] == true && v["folders_here"] != true && v["server"].is_string() && !s.manage.server { s.manage.here = Some(v); s.show_library_of(true); return; }
+            // What's in it changed: the Library tab shows that at once.
+            let stands = |v: &Value| (v["scanning"] == true, v["files"].as_i64(), v["matched"].as_i64(), v["folders"].as_array().map(Vec::len));
+            let moved = s.manage.here.as_ref().is_some_and(|was| stands(was) != stands(&v));
             s.manage.here = Some(v);
+            if moved { s.load_owned(); s.load_library(); }
         });
         let asked = self.manage.asked;
         if self.manage.server {
@@ -98,11 +134,14 @@ impl State {
         self.manage.busy = true;
         self.manage.note = None;
         let (path, asked) = (self.manage.path(&format!("/{what}")), self.manage.asked);
+        let path_is_folder = matches!(what, "folder" | "scan");
         net::post_then(&self.handle, &path, body.to_string(), move |s: &mut State, r, tx| {
             s.manage.busy = false;
             if s.manage.asked != asked { return; }
             let v = r.unwrap_or_else(|_| json!({ "error": "That took too long to answer. It may still be done in a moment." }));
-            s.manage.note = v["error"].as_str().or(v["note"].as_str()).map(str::to_string);
+            // A folder that was added shows in the list, and that it's being looked through: nothing more to say.
+            s.manage.note = v["error"].as_str().or(v["note"].as_str().filter(|_| !path_is_folder)).map(str::to_string);
+            if v["error"].is_null() { s.load_owned(); s.load_library(); }
             s.manage.due = 0.0;
             tx.wake_after(std::time::Duration::from_millis(50));
             if !s.manage.look.text.trim().is_empty() { s.look_in_library(); }
@@ -186,14 +225,108 @@ pub(super) fn page(s: &State, w: f32) -> Vec<El> {
     if let Some(e) = v["error"].as_str() { out.push(card(vec![setting(e, None, button("library-again", "Try again", |s, _| s.manage.due = 0.0))])); return out; }
     if let Some(t) = &m.fix { out.push(fixing(s, t, w)); return out; }
     out.push(folders(s, v));
-    if v["tmdb"] == false {
-        out.push(card(vec![setting("Films and shows can’t be identified yet", Some("That needs a TMDB key, which is free"),
-            button("library-tmdb", "Add a key", |s, tx| s.show_settings_page(Some(settings::Page::Sources), tx)))]));
-    }
+    if v["tmdb"] == false { out.push(card(vec![needs_key()])); }
     if v["files"].as_i64().unwrap_or(0) > 0 { out.extend(matches(s)); }
     if let Some(d) = downloads(s, v) { out.push(d); }
     if let Some(d) = services(v) { out.push(d); }
     out
+}
+
+/// Over the Library tab's films while they can't be named.
+pub(super) fn nameless(s: &State) -> Option<El> { s.manage.here.as_ref().filter(|v| v["tmdb"] == false).map(|_| el().w_full().max_w(640.0).child(card(vec![needs_key()]))) }
+
+fn needs_key() -> El {
+    setting("Films and shows can’t be identified yet", Some("That needs a TMDB key, which is free"), button("library-tmdb", "Add a key", |s, tx| s.open_settings(settings::Page::Sources, tx)))
+}
+
+/// What the look through the folders is at, while it goes on.
+pub(super) fn looking(s: &State) -> Option<El> {
+    let v = s.manage.here.as_ref().filter(|v| v["scanning"] == true)?;
+    let says = match str_of(v, "progress") { "" => "Looking through the folders…", p => p };
+    // "…: 12 of 48"
+    let part = says.rsplit_once(": ").and_then(|(_, n)| { let (a, b) = n.split_once(" of ")?; Some(a.parse::<f32>().ok()? / b.parse::<f32>().ok()?.max(1.0)) });
+    Some(col().key("library-looking").w_full().max_w(560.0).gap(8.0).child(label(says, 13.0, 500.0, c(DIM)).truncate())
+        .child(row().w_full().h(4.0).radius(2.0).clip_rounded(2.0).fill(white(0.14))
+            .children(part.map(|f| el().h_full().grow(f.clamp(0.01, 1.0)).fill(white(0.9)))).children(part.filter(|f| *f < 1.0).map(|f| el().h_full().grow(1.0 - f)))))
+}
+
+/// The Library tab of a computer with nothing in it: where the films and shows are.
+pub(super) fn begin(s: &State) -> El {
+    let m = &s.manage;
+    let Some(v) = &m.here else { return small("Loading…") };
+    let list = v["folders"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let place = |kind: &'static str, face: &'static rune::Icon, name: &str, key: &'static str| {
+        let have: Vec<&str> = list.iter().filter(|f| (f["kind"] == "shows") == (kind == "shows")).map(|f| str_of(f, "path")).collect();
+        row().w_full().min_h(68.0).px(18.0).py(12.0).gap(16.0).items_center().child(icon(face, 24.0).color(c(0xD8D8D8)))
+            .child(col().grow(1.0).shrink().min_w(0.0).gap(2.0).child(label(name, 15.0, 600.0, c(INK)))
+                .child(label(if have.is_empty() { "No folder chosen".to_string() } else { have.join(", ") }, 12.5, 400.0, white(0.55)).truncate()))
+            .child(main_or_plain(have.is_empty(), key, if have.is_empty() { "Choose folder" } else { "Add another" }, move |s, tx| s.choose_folder(kind, tx)))
+    };
+    let mut out = col().key("library-begin").w_full().max_w(640.0).pt(28.0).gap(18.0)
+        .child(col().w_full().gap(6.0).child(label("Add your films and shows", 24.0, 700.0, c(INK)).wrap())
+            .child(label("Choose the folders they’re in, and jaskTV works out what each one is.", 14.0, 400.0, c(DIM)).wrap()));
+    if let Some(n) = &m.note { out = out.child(label(n.clone(), 13.0, 500.0, c(0xFF9A8A)).wrap()); }
+    let mut rows = vec![place("movies", &icons::MOVIE, "Films", "begin-films"), place("shows", &icons::TV, "TV shows", "begin-shows")];
+    if v["tmdb"] == false { rows.push(needs_key()); }
+    if let Some(at) = &m.folder { rows.push(choosing(s, at)); }
+    out = out.child(card(rows));
+    match looking(s) {
+        Some(e) => out.child(e),
+        None if !list.is_empty() && v["files"].as_i64() == Some(0) && v["scanned"].as_i64().unwrap_or(0) > 0 => out.child(small(if list.len() == 1 { "There are no videos in that folder." } else { "There are no videos in those folders." })),
+        None => out,
+    }
+}
+
+fn thousands(n: i64) -> String {
+    let s = n.to_string();
+    s.chars().enumerate().flat_map(|(i, c)| (i > 0 && (s.len() - i) % 3 == 0).then_some(',').into_iter().chain([c])).collect()
+}
+
+fn since(ms: i64) -> String {
+    match (net::wall_ms() - ms) / 60_000 { _ if ms <= 0 => "never".into(), ..=0 => "just now".into(), 1 => "a minute ago".into(), m @ 2..=59 => format!("{m} minutes ago"), 60..=119 => "an hour ago".into(), m @ 120..=2879 => format!("{} hours ago", m / 60), m => format!("{} days ago", m / 1440) }
+}
+
+/// Settings' Server page on a computer: what this one does for your devices.
+pub(super) fn this_pc(s: &State) -> Vec<El> {
+    let Some(v) = &s.manage.about else { return vec![section("This PC", vec![inset(small("Loading…"))])] };
+    let value = |t: String| label(t, 13.0, 600.0, c(INK)).truncate();
+    let mut out = Vec::new();
+    // Its playlists: one line each, with what came of it.
+    let lists = v["lists"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let mut rows: Vec<El> = Vec::new();
+    for of in lists.chunk_by(|a, b| a["playlist"] == b["playlist"]) {
+        let one = |what: &str| of.iter().find(|l| l["what"] == what);
+        let parts: Vec<String> = ["channels", "films", "shows"].iter().filter_map(|w| Some(format!("{} {w}", thousands(one(w)?["items"].as_i64().filter(|n| *n > 0)?)))).collect();
+        let last = of.iter().filter_map(|l| l["fetched"].as_i64()).max().unwrap_or(0);
+        let mut says = if parts.is_empty() { "Nothing from it yet".to_string() } else { format!("{}. Updated {}.", parts.join(", "), since(last)) };
+        if let Some(e) = of.iter().find_map(|l| l["error"].as_str()) { says = format!("{says} The last try didn’t work: {e}"); }
+        rows.push(setting(str_of(&of[0], "playlist"), Some(&says), el()));
+    }
+    if !rows.is_empty() {
+        rows.push(setting("Get them again now", s.manage.note.as_deref().or(Some("They’re kept up to date on their own")), button("lists-now", "Refresh", |s, _| s.manage("refresh-lists", json!({})))));
+        out.push(section("Playlists", rows));
+    }
+    let known: Vec<El> = [("films", "Films"), ("shows", "TV shows")].iter().filter_map(|(k, name)| {
+        let p = &v[*k];
+        let (all, matched) = (p["checked"].as_i64().filter(|n| *n > 0)?, p["matched"].as_i64()?);
+        Some(setting(name, Some(&if p["now"]["active"] == true { "Looking at new ones now".to_string() } else { format!("{} of {} are known to TMDB", thousands(matched), thousands(all)) }), value(format!("{}%", matched * 100 / all))))
+    }).collect();
+    if !known.is_empty() { out.push(section("Recognised", known)); }
+    let mut space: Vec<El> = v["space"].as_array().into_iter().flatten().filter_map(|x| {
+        let name = match str_of(x, "what") { "pictures" => "Posters and pictures", "details" => "Details of films and shows", "lists" => "Playlists and guides", "torrents" => "Torrents", _ => return None };
+        Some(setting(name, None, value(bytes_text(x["bytes"].as_f64()?))))
+    }).collect();
+    if let Some(free) = v["free"].as_f64() { space.push(setting("Free on this disk", None, value(bytes_text(free)))); }
+    if !space.is_empty() { out.push(section("Space it uses", space)); }
+    out
+}
+
+/// This PC's name and version, and who's connected to it.
+pub(super) fn this_pc_line(s: &State) -> El {
+    let v = s.manage.about.as_ref();
+    let devices: Vec<&str> = v.and_then(|v| v["devices"].as_array()).into_iter().flatten().filter_map(Value::as_str).collect();
+    let on = if devices.is_empty() { "No other device is connected right now".into() } else { format!("Connected now: {}", devices.join(", ")) };
+    setting(&v.map_or("This PC".into(), |v| str_of(v, "name").to_string()), Some(&on), el())
 }
 
 fn folders(s: &State, v: &Value) -> El {
@@ -211,6 +344,9 @@ fn folders(s: &State, v: &Value) -> El {
     }).collect();
     match &m.folder {
         Some(at) => rows.push(choosing(s, at)),
+        None if cfg!(windows) && !m.server => rows.push(setting(if list.is_empty() { "No folders yet" } else { "Another folder" }, list.is_empty().then_some("Films and shows in it join the rest of jaskTV"), row().gap(8.0)
+            .child(main_or_plain(list.is_empty(), "folder-add-films", "Add films", |s, tx| s.choose_folder("movies", tx)))
+            .child(main_or_plain(list.is_empty(), "folder-add-shows", "Add TV shows", |s, tx| s.choose_folder("shows", tx))))),
         None => rows.push(setting(if list.is_empty() { "No folders yet" } else { "Another folder" }, list.is_empty().then_some("Films and shows in it join the rest of jaskTV"),
             main_or_plain(list.is_empty(), "folder-add", "Add a folder", |s, _| s.open_folder(String::new())))),
     }
@@ -220,14 +356,20 @@ fn folders(s: &State, v: &Value) -> El {
         let sub = if scanning { Some(match str_of(v, "progress") { "" => "Looking through the folders…", p => p }.to_string()) }
             else { ago(scanned / 1000).map(|t| format!("Last looked {t}. It looks again every half hour.")) };
         rows.push(setting(&now, sub.as_deref(), if scanning { el() } else { button("library-scan", "Look now", |s, _| s.manage("scan", json!({}))) }));
+        let n = |k: &str| v[k].as_i64().unwrap_or(0);
+        if n("files") > 0 {
+            rows.push(setting("Skip intro and credits", Some(&if v["skips_tools"] != true { "Finding them needs ffmpeg on that computer".to_string() }
+                else if n("skips_checked") < n("files") { format!("Listening for them: {} of {} files", n("skips_checked"), n("files")) }
+                else { format!("Found {} intros and {} credits", n("intros"), n("credits")) }), el()));
+        }
     }
     let mut rows = section("Folders", rows);
     // Said once there's something it applies to.
-    if v["app"] == true && !list.is_empty() { rows = rows.child(small("These play in jaskTV on this PC. For your TV and phone, add them to your home server.").pl(4.0)); }
+    if v["app"] == true && !list.is_empty() { rows = rows.child(small("Only this PC plays these for now. Your TV and phone can’t yet.").pl(4.0)); }
     rows
 }
 
-fn main_or_plain(main: bool, key: &'static str, text: &str, press: fn(&mut State, &mut Tx)) -> El { if main { main_button(key, text, press) } else { button(key, text, press) } }
+fn main_or_plain(main: bool, key: &'static str, text: &str, press: impl Fn(&mut State, &mut Tx) + 'static) -> El { if main { main_button(key, text, press) } else { button(key, text, press) } }
 
 /// Looking for a folder on that machine: into one, back up, or straight to an address.
 fn choosing(s: &State, at: &Value) -> El {
@@ -271,7 +413,7 @@ fn title_row(t: &Value) -> El {
 fn matches(s: &State) -> Vec<El> {
     let m = &s.manage;
     let mut out = Vec::new();
-    if let Some(u) = m.unknown.as_ref().filter(|u| u["titles"].as_array().is_some_and(|l| !l.is_empty())) {
+    if let Some(u) = m.unknown.as_ref().filter(|_| m.state().is_none_or(|v| v["scanning"] != true)).filter(|u| u["titles"].as_array().is_some_and(|l| !l.is_empty())) {
         let list = u["titles"].as_array().unwrap();
         let all = u["all"].as_u64().unwrap_or(0) as usize;
         let mut rows: Vec<El> = list.iter().map(title_row).collect();

@@ -10,7 +10,7 @@ use std::time::Duration;
 /// What an app may ask for. The rest of the server's own page (pairing, updates) isn't the library's.
 const ACTIONS: &[&[&str]] = &[
     &["folder"], &["folder", "remove"], &["scan"], &["match"], &["unmatch"], &["download", "remove"], &["download", "retry"],
-    &["restart", "prowlarr"], &["restart", "torrserver"],
+    &["restart", "prowlarr"], &["restart", "torrserver"], &["refresh-lists"],
 ];
 
 /// The answer always says so itself when something couldn't be done: `error`, in words.
@@ -21,6 +21,7 @@ pub(super) fn answer(core: &Core, parts: &[&str], query: &HashMap<String, String
     }
     match (parts, &body) {
         ([], None) => state(core),
+        (["server"], None) => about(core),
         (["folders"], None) => folders(query.get("path").map_or("", String::as_str)),
         (["titles"], None) => {
             let q = query.get("q").map(|q| q.trim()).filter(|q| !q.is_empty());
@@ -67,6 +68,43 @@ fn state(core: &Core) -> Value {
         out["sites"] = json!(core.services.prowlarr_indexers().len());
     }
     out
+}
+
+/// What this server does for the account's devices: the lists it keeps, how much of them was recognised, who is
+/// connected, and the room it all takes.
+fn about(core: &Core) -> Value {
+    let names = core.provider.names();
+    let mut lists: Vec<Value> = core.provider.status().as_object().into_iter().flatten().filter_map(|(k, v)| {
+        let (source, action) = k.split_once('/')?;
+        let what = match action { "get_live_streams" => "channels", "get_vod_streams" => "films", "get_series" => "shows", "xmltv" => "guide", _ => return None };
+        Some(json!({ "playlist": names.get(source)?, "what": what, "items": v["items"], "bytes": v["bytes"], "fetched": v["fetched_at"], "error": v["last_error"] }))
+    }).collect();
+    lists.sort_by_key(|l| l["playlist"].as_str().unwrap_or("").to_lowercase());
+    let m = core.matcher.status();
+    let part = |part: &str, checked: &str, matched: &str| json!({ "checked": m[checked], "matched": m[matched], "now": m[part] });
+    json!({ "name": crate::jobs::known_as(&core.link.name()), "version": env!("CARGO_PKG_VERSION"), "lists": lists,
+        "films": part("films", "films_checked", "films_matched"), "shows": part("shows", "shows_checked", "shows_matched"),
+        "devices": core.lan.linked(), "space": space(), "free": crate::library::free_bytes(&crate::base_dir()) })
+}
+
+/// What each kind of kept thing takes. Tens of thousands of files, so not looked at more than once in a while.
+fn space() -> Value {
+    static LAST: std::sync::Mutex<Option<(std::time::Instant, Value)>> = std::sync::Mutex::new(None);
+    let mut last = LAST.lock().unwrap();
+    if let Some((at, v)) = last.as_ref() { if at.elapsed() < Duration::from_secs(120) { return v.clone(); } }
+    fn size(p: &Path, deep: u8) -> u64 {
+        let Ok(inside) = std::fs::read_dir(p) else { return 0 };
+        inside.flatten().map(|e| match e.metadata() { Ok(m) if m.is_dir() && deep < 6 => size(&e.path(), deep + 1), Ok(m) if m.is_file() => m.len(), _ => 0 }).sum()
+    }
+    let base = crate::base_dir();
+    let cache = base.join("cache");
+    let v = json!([
+        { "what": "pictures", "bytes": size(&cache.join("images"), 0) }, { "what": "details", "bytes": size(&cache.join("meta"), 0) },
+        { "what": "lists", "bytes": size(&cache.join("provider"), 0) + size(&cache.join("guides"), 0) },
+        { "what": "torrents", "bytes": size(&cache.join("torrents"), 0) + size(&base.join("services").join("torrserver"), 0) },
+    ]);
+    *last = Some((std::time::Instant::now(), v.clone()));
+    v
 }
 
 /// The same question, asked of the home server.

@@ -1,6 +1,6 @@
 //! Windows: jaskTV goes on running when its window is closed, with its icon by the clock, so the TV and phone can still get
 //! their lists from this PC and be let in by it. It can start with Windows too, without a window. Both are choices in
-//! Settings → Home server. While it's only in the tray there is no interface: no window, no graphics device, and nothing
+//! Settings → Server. While it's only in the tray there is no interface: no window, no graphics device, and nothing
 //! the pages had loaded. What runs is core, and the next window starts as the first one did.
 use crate::State;
 use rune::{App, AppHandle, LoginItemOptions, LoginItemStatus, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec, Tx};

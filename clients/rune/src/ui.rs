@@ -2392,8 +2392,8 @@ fn sidebar(s: &State, h: f32) -> El {
     bar = bar.child(row().key("sidebar-brand").w_full().h(brand_h).center().child(logo)).child(el().h(SPACE));
     for (i, d) in Dest::ALL.iter().copied().enumerate() {
         let selected = d == s.dest && s.searched.is_empty() && s.open.is_empty();
-        // Media server greyed out when no server catalogue is available.
-        let greyed = d == Dest::Library && !s.library_available();
+        // Greyed out where there's nothing in it and nothing can be added here. On a computer, this is where it's added.
+        let greyed = d == Dest::Library && !s.library_available() && !s.keeps_library();
         let ic = match d { Dest::Home => &icons::HOME, Dest::Movies => &icons::MOVIE, Dest::Shows => &icons::TV, Dest::Live => &icons::LIVE, Dest::Library => &icons::SERVER, Dest::Settings => &icons::GEAR };
         let mut nav = row().key(format!("nav-{i}")).w_full().h(nav).radius(11.0).px(10.0).gap(10.0).items_center()
             .fill(if selected { white(0.15) } else { white(0.0) })
@@ -2939,11 +2939,14 @@ fn keep_watching_row(s: &State, w: &Watching, i: usize, room: f32) -> El {
     row
 }
 
-fn server_labels(state: &ServerState) -> (&str, String) {
-    match state {
-        ServerState::Checking => ("Your server", "Looking…".into()),
+fn server_labels(s: &State) -> (&str, String) {
+    let own = s.keeps_library();
+    match &s.server {
         ServerState::Unavailable => ("Your server", "Status unavailable".into()),
-        ServerState::Offline => ("No server", "Everything runs on this PC".into()),
+        // Signed out, nobody is looked for.
+        ServerState::Offline | ServerState::Checking if own => ("This PC", "Runs everything itself".into()),
+        ServerState::Checking => ("Your server", "Looking…".into()),
+        ServerState::Offline => ("No server", "Everything runs on this device".into()),
         ServerState::Refused(name) => (name, "No longer accepts this device. Pair it again in Settings".into()),
         ServerState::Connected(server) => (&server.name, match server.library {
             Some((0, 0)) => "Empty library".into(),
@@ -3010,10 +3013,10 @@ fn server_panel(server: &ServerStatus, w: f32) -> El {
 }
 
 fn server_row(s: &State) -> El {
-    let (name, sub) = server_labels(&s.server);
+    let (name, sub) = server_labels(s);
     // The full device name ("jaskTV server on DESKTOP") truncates in the footer; the host is the useful part.
     let name = name.strip_prefix("jaskTV server on ").or_else(|| name.strip_prefix("jaskTV on ")).unwrap_or(&name).to_string();
-    let dot = if matches!(s.server, ServerState::Connected(_)) { c(0x7BD88F) } else { c(0x8A8A8A) };
+    let dot = if matches!(s.server, ServerState::Connected(_)) || s.keeps_library() && matches!(s.server, ServerState::Offline | ServerState::Checking) { c(0x7BD88F) } else { c(0x8A8A8A) };
     // While something goes on, the row says what, and opens the list of it.
     let busy = s.syncing.busy();
     let sub = if busy { syncing::now(s) } else { sub };
@@ -5119,6 +5122,10 @@ fn library_page(s: &State, w: f32) -> El {
     let mut page = col().w_full().pt(page_header() + 8.0).pb(48.0).gap(14.0);
     if cfg!(target_os = "android") || forced_phone() { page = page.child(el().pl(page_start() + content_inset()).pr(right_pad()).child(dest_heading(&icons::SERVER, Dest::Library.label()))); }
     page = page.child(library_downloads(s, w));
+    // A computer with nothing in it yet: here is where its folders are chosen.
+    if lib.owned.is_empty() && s.keeps_library() && !matches!(&s.server, ServerState::Connected(x) if x.library.is_some_and(|(films, shows)| films + shows > 0)) {
+        return page.child(el().w_full().pl(page_start() + content_inset()).pr(right_pad()).child(manage::begin(s)));
+    }
     if lib.owned.is_empty() {
         let message = match &s.server {
             ServerState::Connected(server) if server.library.is_some_and(|(films, shows)| films + shows > 0) =>
@@ -5130,10 +5137,12 @@ fn library_page(s: &State, w: f32) -> El {
         return page.child(el().pl(page_start() + content_inset()).pr(right_pad()).child(label(message, 14.0, 400.0, c(DIM)).wrap()));
     }
     // Whose films these are: the server they're on, by its name.
-    let server = match &s.server { ServerState::Connected(x) if !x.name.is_empty() => Some(x.name.as_str()), _ => None };
+    let server = match &s.server { ServerState::Connected(x) if !x.name.is_empty() => Some(x.name.as_str()), _ if s.keeps_library() => Some("this PC"), _ => None };
     let on = server.map(|name| row().gap(6.0).items_center().shrink()
         .child(icon(&icons::SERVER, if on_tv() { 16.0 } else { 15.0 }).color(c(0x7BD88F))).child(label(format!("On {name}"), if on_tv() { 14.0 } else { 13.0 }, 500.0, c(DIM)).truncate().shrink()));
-    page = page.child(row().gap(12.0).items_center().pl(page_start() + content_inset()).pr(right_pad()).child(section_title("Your library")).children(on))
+    page = page.child(row().gap(12.0).items_center().pl(page_start() + content_inset()).pr(right_pad()).child(section_title("Your library")).children(on).child(el().grow(1.0))
+            .children(s.keeps_library().then(|| button("library-folders", "Folders", |s, tx| s.open_settings(settings::Page::Library, tx)))))
+        .children(manage::nameless(s).or_else(|| manage::looking(s)).filter(|_| s.keeps_library()).map(|e| el().w_full().pl(page_start() + content_inset()).pr(right_pad()).child(e)))
         .child(row().w_full().scroll_x().gap(8.0).items_center().pl(page_start() + content_inset()).pr(right_pad()).py(if on_tv() { TV_RING_ROW_PY } else { 0.0 })
             .child(chip_count("type-0".into(), "All", all_visible, s.lib_type == 0).tv().on_press(|s: &mut State| { s.lib_type = 0; s.genres[6].clear(); }))
             .child(chip_count("type-1".into(), "Movies", movies_visible, s.lib_type == 1).tv().on_press(|s: &mut State| { s.lib_type = 1; s.genres[6].clear(); }))
@@ -11150,7 +11159,9 @@ fn welcome_page(s: &State, w: f32, h: f32) -> El {
         { let p = source("welcome-playlist", "IPTV", &icons::LIVE, |s, tx| { s.adding_playlist = true; open(s, tx, settings::Page::Sources, None); }); if logged_in { p.tv_first() } else { p } },
         source("welcome-addon", "Stremio", &icons::PLUS, |s, tx| open(s, tx, settings::Page::Sources, Some("addon"))),
         source("welcome-jellyfin", "Jellyfin", &icons::LIBRARY, |s, tx| open(s, tx, settings::Page::Sources, Some("jellyfin"))),
-        source("welcome-server", "jaskTV server", &icons::SERVER, |s, tx| open(s, tx, settings::Page::Server, None)),
+        // On a computer, its own films and shows. Elsewhere those are on a server.
+        if s.keeps_library() { source("welcome-files", "Your files", &icons::FOLDER, |s, tx| { s.mark_welcomed(); s.select(Dest::Library, tx); }) }
+        else { source("welcome-server", "jaskTV server", &icons::SERVER, |s, tx| open(s, tx, settings::Page::Server, None)) },
     ];
     let skip = el().key("welcome-skip").h(44.0 * k).px(22.0).radius(22.0 * k).center().cursor(Cursor::Pointer).hover_fill(white(0.08)).press_fill(white(0.14)).tv().on_press(enter)
         .child(label("Enter jaskTV", 15.0 * k, 600.0, white(0.8)));

@@ -19,7 +19,8 @@ impl Page {
             Page::Library => "Library",
             Page::Playback => "Playback",
             Page::Look => "Appearance",
-            Page::Server => "Home server",
+            // A computer is one itself.
+            Page::Server => if cfg!(windows) { "Server" } else { "Home server" },
             Page::Parental => "Parental controls",
             Page::About => "About",
         }
@@ -37,6 +38,8 @@ impl Page {
             Page::About => &icons::INFO,
         }
     }
+
+    pub(crate) fn nth(n: usize) -> Option<Page> { Page::EVERY.get(n).copied() }
 
     /// Its key in the list, where Back on a TV returns.
     pub(crate) fn key(self) -> String { format!("settings-to-{}", Page::EVERY.iter().position(|p| *p == self).unwrap_or(0)) }
@@ -120,7 +123,7 @@ fn now_line(s: &State, p: Page) -> Option<String> {
         Page::Library => return manage::now_line(s),
         Page::Playback => format!("Subtitles {}", ["off", "in English", "when it isn’t in English"][s.prefs.subtitles.min(2) as usize]),
         Page::Look => return None,
-        Page::Server => server_labels(&s.server).0.to_string(),
+        Page::Server => server_labels(s).0.to_string(),
         Page::Parental => (if s.prefs.pin.is_empty() { "No PIN" } else { "PIN set" }).to_string(),
         Page::About => concat!("Version ", env!("CARGO_PKG_VERSION")).into(),
     })
@@ -494,7 +497,7 @@ fn look(s: &State) -> Vec<El> {
 // ---- Home server -------------------------------------------------------------------------------------------------
 
 fn server(s: &State) -> Vec<El> {
-    let (name, detail) = server_labels(&s.server);
+    let (name, detail) = server_labels(s);
     let health = s.server_health.as_ref();
     let own = s.prefs.server_base.is_empty();
     // What this app talks to: the core inside it, unless a server was entered by address.
@@ -504,17 +507,20 @@ fn server(s: &State) -> Vec<El> {
         Some(h) if h["unreachable"] == true => format!("Can’t be reached at {}", net::shown_base()),
         Some(h) => format!("Version {}{}", h["version"].as_str().unwrap_or("?"), if own { String::new() } else { format!(" · {}", net::shown_base()) }),
     };
-    let mut status = vec![
-        setting(name, Some(&detail), button("refresh-server", "Check", |s, _| { if s.server_due.is_finite() { s.check_servers(); } s.load_server_health(); })),
-        setting(if own { "This app runs on its own" } else { "This app runs on that server" }, Some(&core), button("open-dashboard", "Dashboard", |s, _| net::open_dashboard(&s.handle))),
-    ];
+    let mut status = Vec::new();
+    // Nothing to say of one there isn't, where this is the server.
+    if !(s.keeps_library() && matches!(s.server, ServerState::Offline | ServerState::Checking)) { status.push(
+        setting(name, Some(&detail), button("refresh-server", "Check", |s, _| { if s.server_due.is_finite() { s.check_servers(); } s.load_server_health(); }))); }
+    // Another server has pages of its own.
+    if !own { status.push(setting("This app runs on that server", Some(&core), button("open-dashboard", "Dashboard", |s, _| net::open_dashboard(&s.handle)))); }
+    else if !s.keeps_library() { status.push(setting("This app runs on its own", Some(&core), el())); }
     if !own { status.push(setting("Go back to running on its own", None, button("clear-server", "Disconnect", |s, _| s.set_manual_server(String::new(), String::new())))); }
     let mut pair = Vec::new();
     for (name, url) in &s.discovered {
         let (to, called) = (url.clone(), name.clone());
         pair.push(setting(name, Some(url), button(format!("peer-{url}"), "Pair", move |s, _| { s.settings_form = Some("server"); s.select_peer_server(to.clone(), called.clone()); })));
     }
-    pair.push(setting(if s.discovered.is_empty() { "Connect to a server" } else { "Another server" }, Some("With its address and the code it shows under Devices"), opener("server", s, "Connect")));
+    pair.push(setting(if s.keeps_library() { "Use another computer as the server" } else if s.discovered.is_empty() { "Connect to a server" } else { "Another server" }, Some("With its address and the code it shows under Devices"), opener("server", s, "Connect")));
     if s.settings_form == Some("server") {
         let line = |f: El| row().w_full().child(f);
         let mut go = row().gap(10.0).pt(2.0).child(main_button("pair-server", "Pair", |s, _| s.pair_with_code()));
@@ -526,16 +532,31 @@ fn server(s: &State) -> Vec<El> {
             .child(row().w_full().gap(10.0).items_center().child(text_field(&s.server_secret_edit, "server-secret", "Access secret", |s| &mut s.server_secret_edit))
                 .child(button("set-server", "Use", |s, _| s.set_manual_server(s.server_addr_edit.text.clone(), s.server_secret_edit.text.clone()))))));
     }
-    #[allow(unused_mut)]
-    let mut out = vec![card(status), section("Pair with a server", pair)];
+    let mut out = Vec::new();
+    if s.keeps_library() {
+        out.push(card(vec![manage::this_pc_line(s)]));
+        #[cfg(windows)]
+        out.push(when_closed(s));
+        out.extend(manage::this_pc(s));
+        status.extend(pair);
+        out.push(section("Another server", status));
+        return out;
+    }
+    out.push(card(status));
+    out.push(section("Pair with a server", pair));
     #[cfg(windows)]
-    out.push(section("When jaskTV is closed", vec![
+    out.push(when_closed(s));
+    out
+}
+
+#[cfg(windows)]
+fn when_closed(s: &State) -> El {
+    section("When jaskTV is closed", vec![
         setting("Keep running by the clock", Some("Your TV and phone can still get their lists from this PC, and be let in by it"), toggle("stay", s.prefs.stay, |s, _| {
             s.prefs.stay = !s.prefs.stay; s.save_prefs_checked(); crate::tray::show(&s.handle, s.prefs.stay); })),
         setting("Start with Windows", Some("Without opening its window"), toggle("with-windows", s.prefs.with_windows, |s, _| {
             s.prefs.with_windows = !s.prefs.with_windows; s.save_prefs_checked(); crate::tray::start_with_windows(s.prefs.with_windows, true); })),
-    ]));
-    out
+    ])
 }
 
 // ---- About -------------------------------------------------------------------------------------------------------

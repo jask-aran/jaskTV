@@ -498,7 +498,7 @@ impl Media {
     }
 
     fn scan_once(&self, tmdb: &dyn Fn(&str, &str) -> Option<Value>) {
-        *self.progress.lock().unwrap() = "Looking through folders…".into();
+        *self.progress.lock().unwrap() = "Looking through the folders…".into();
         let folders = self.folders();
         let mut found: Vec<(PathBuf, u64, PathBuf, bool)> = Vec::new();
         // Folders that couldn't be read: a drive that is unplugged or asleep, a share that isn't there yet. What is known
@@ -593,7 +593,7 @@ impl Media {
             .collect();
         for (n, i) in todo.iter().enumerate() {
             *self.progress.lock().unwrap() =
-                format!("Matching to TMDB: {} of {}", n + 1, todo.len());
+                format!("Finding out what they are: {} of {}", n + 1, todo.len());
             let f = &files[*i];
             // Another file of the same show that's already matched (its specials, a new episode) follows it.
             let sibling = (f.kind == "episode")
@@ -895,7 +895,7 @@ fn details(
     let mut titles: HashMap<String, Option<Value>> = HashMap::new();
     let mut seasons: HashMap<(i64, i32), Option<Value>> = HashMap::new();
     for (n, i) in todo.iter().enumerate() {
-        *progress.lock().unwrap() = format!("Fetching details: {} of {}", n + 1, todo.len());
+        *progress.lock().unwrap() = format!("Getting their details: {} of {}", n + 1, todo.len());
         let f = &files[*i];
         let id = f.tmdb.unwrap();
         let path = if f.kind == "episode" {

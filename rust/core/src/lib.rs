@@ -1023,8 +1023,13 @@ fn serve(cfg: Config, server: Arc<Server>, port: u16, launch_token: Option<Strin
             }
             loop {
                 while skips::gaming() { std::thread::sleep(Duration::from_secs(30)); }
+                let key = core.tmdb_key();
                 core.scan_media();
-                std::thread::sleep(Duration::from_secs(1800));
+                // Every half hour, and at once when there's a key to know them by that there wasn't before.
+                for _ in 0..360 {
+                    std::thread::sleep(Duration::from_secs(5));
+                    if core.tmdb_key() != key { break; }
+                }
             }
         });
     }
@@ -1226,15 +1231,16 @@ impl Core {
         }
         let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
         let response = match (parts.as_slice(), authorised) {
-            // The server's address is its dashboard (with the secret, or a browser that opened it from the tray or
-            // `jasktv-core dashboard`); otherwise, sign-in and status.
-            ([""], true) => html(self.shell(
+            // A server's address is its dashboard (with the secret, or a browser that opened it from the tray or
+            // `jasktv-core dashboard`); otherwise, sign-in and status. An app has no pages: all of it is in its Settings
+            // (api/manage.rs).
+            ([""], true) if !in_app => html(self.shell(
                 "overview",
                 query.get("note").map(String::as_str).unwrap_or(""),
                 &self.overview_page(),
             )),
             ([""], _) if !in_app => html(self.setup_page(false)),
-            (["open"], _) if query.get("t").is_some_and(|t| self.tickets.take(t)) => {
+            (["open"], _) if !in_app && query.get("t").is_some_and(|t| self.tickets.take(t)) => {
                 Response::from_string("")
                     .with_status_code(303)
                     .with_header(header("Location", "/"))
@@ -1493,7 +1499,7 @@ impl Core {
                 let v: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
                 json_response(self.link.answer_ask(v["code"].as_str().unwrap_or(""), v["number"].as_str().unwrap_or("")).unwrap_or_else(|e| json!({ "error": e })))
             }
-            (["admin", rest @ ..], true) => {
+            (["admin", rest @ ..], true) if !in_app => {
                 let rest: Vec<&str> = rest.to_vec();
                 if *request.method() == tiny_http::Method::Post {
                     let mut body = String::new();

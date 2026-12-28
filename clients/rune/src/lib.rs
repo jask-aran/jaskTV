@@ -3271,7 +3271,7 @@ impl State {
         self.settings_remove = None;
         // What was said about the page being left. A note that comes with the page being opened is set after this.
         self.account_note = None;
-        if page == Some(ui::settings::Page::Library) { self.manage.opened(); }
+        if matches!(page, Some(ui::settings::Page::Library | ui::settings::Page::Server)) { self.manage.opened(); }
         if page == Some(ui::settings::Page::Account) { self.load_account_devices(); self.account_at = -10.0; }
         self.page_scroll[self.scroll_slot()] = 0.0;
         tx.scroll_to_y("page", 0.0);
@@ -4198,6 +4198,14 @@ impl State {
         !self.owned_cards(0).is_empty() || !self.owned_cards(1).is_empty()
     }
 
+    /// Whether this app has folders of its own to play from: on a computer, unless it was pointed at another server.
+    pub fn keeps_library(&self) -> bool {
+        #[cfg(engine)]
+        { !cfg!(target_os = "android") && net::embedded() && self.prefs.server_base.is_empty() }
+        #[cfg(not(engine))]
+        false
+    }
+
     pub fn owned_cards(&self, i: usize) -> &[Card] {
         if let Some(cards) = &self.server_owned { return cards; }
         if let Some(lib) = &self.library {
@@ -4865,7 +4873,7 @@ impl State {
         // loads at once saturated core/network on the route change itself.
         if !stage_static_client() {
             if let Some(i) = d.home() { self.load_home(i, tx.clock()); }
-            if d == Dest::Library { self.load_library(); self.load_owned(); }
+            if d == Dest::Library { self.manage.turned_to(); self.load_library(); self.load_owned(); }
             if d == Dest::Home { self.load_library(); }
             if d == Dest::Settings {
                 self.settings_page = None; self.settings_form = None; self.settings_remove = None;
@@ -7966,7 +7974,9 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if let Some(left) = s.asks.first().map(|a| (a.until - net::wall_ms() as f64) / 1000.0) {
         if left <= 0.0 { s.asks.remove(0); } else { tx.wake_after(std::time::Duration::from_secs_f64(left.min(600.0) + 0.1)); }
     }
-    if s.dest == Dest::Settings && s.settings_page == Some(ui::settings::Page::Library) { s.follow_library(now, tx); }
+    let on_page = |p| s.dest == Dest::Settings && s.settings_page == Some(p);
+    if on_page(ui::settings::Page::Library) || s.dest == Dest::Library && s.keeps_library() { s.follow_library(now, tx); }
+    else if on_page(ui::settings::Page::Server) && s.keeps_library() { s.follow_server(now, tx); }
     if now - s.account_at > every {
         s.account_at = now;
         s.check_account();
@@ -9487,8 +9497,11 @@ fn fill(s: &mut State) {
         // asking shows someone signing in elsewhere.
         if start == "asking" { s.prefs.welcomed = true; s.asks = vec![Ask { code: "ABCD2345".into(), name: "Chrome on Windows".into(), choices: vec!["482913".into(), "105577".into(), "930264".into()], until: net::wall_ms() as f64 + 600_000.0 }]; }
         // live:<page> opens Live TV on one of its pages ("sport", "tv", "guide", "channels", "choose", "picker", "month:<ahead>:<day>").
+        // library, or settings:<page's place in the list>.
+        if start == "library" { s.dest = Dest::Library; }
+        if let Some(n) = start.strip_prefix("settings:").and_then(|n| n.parse().ok()) { s.dest = Dest::Settings; s.settings_page = ui::settings::Page::nth(n); }
         if let Some(page) = start.strip_prefix("live:") { s.dest = Dest::Live; s.live.start_on(page); }
-        let p: Vec<&str> = if start.starts_with("live:") { Vec::new() } else { start.split(':').collect() };
+        let p: Vec<&str> = if start.starts_with("live:") || start.starts_with("settings:") { Vec::new() } else { start.split(':').collect() };
         if let (Some(what), Some(kind), Some(Ok(tmdb))) = (p.first(), p.get(1), p.get(2).map(|t| t.parse::<i64>())) {
             let show = *kind == "show";
             let card = Card { key: format!("{kind}:{tmdb}"), tmdb: Some(tmdb), show, ..Default::default() };
