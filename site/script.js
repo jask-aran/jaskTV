@@ -188,7 +188,7 @@ const STORIES = {
     say("phone", "Shows you’ve saved, and new ones to discover");
     await press("Shows", "Top Right");
     await down(420, 260);
-    // Without games, as where ESPN can't be reached, there's the guide.
+    // Without games, as where ESPN can't be reached, there's what's on.
     if (game) say("desktop", "This week’s games, with the scores as they happen");
     await press("Live TV", "Top Right", game ? {} : { after: 300 });
     if (!navigator.connection?.saveData) fetch(CLIP).then((r) => r.blob()).catch(() => {});
@@ -197,13 +197,13 @@ const STORIES = {
       say("tv", "Open one for the score, the stats and who’s showing it");
       // Everything about it, where it opened in the week. A phone has a page of it, and a TV's is a card that fits.
       await step((h) => h.scroll(160, 1400), (h) => h.keys("Right", 900), (h) => h.scroll(240, 1400), 3200);
-      // Away again; a phone's is on a page of its own. The computer goes on from it to the guide: what shuts it is at the right,
+      // Away again; a phone's is on a page of its own. The computer goes on from it: what shuts it is at the right,
       // which the tile cuts off, and nothing's pressed there.
       await step((h) => h.scroll(-160, 700), null, async (h) => { await h.scroll(-320, 800); await h.over(/^Back/); }, 300);
       await step(null, (h) => h.key("Back"), (h) => h.tap(), 700);
     }
-    say("phone", "A guide to all your channels");
-    await press("Guide", "Right Right", { from: "focus:live-tab-0", button: "Up" });
+    say("phone", "What’s on now, on all your channels");
+    await press("TV", "Right", { from: "focus:live-tab-0", button: "Up" });
     await down(200, 200);
     say("tv", "And your own collection, beside everything else");
     await press("Library", "Top Right");
@@ -252,7 +252,7 @@ const STORIES = {
     await h.keys("Down Right Down", 800);
   } },
   watching: { from: "home", async tell({ desktop: h }) { for (const name of [/^Charge/, /^Sprite Fright/, /^Sintel/, /^Caminandes/, /^Sprite Fright/]) { await h.over(name); await h.rest(1100); } } },
-  guide: { from: "live:guide", async tell({ desktop: h }) { await h.rest(600); await h.to(h.canvas.clientWidth * 0.6, h.canvas.clientHeight * 0.45); await h.scroll(260, 2200); await h.rest(1200); await h.scroll(-260, 1800); await h.rest(1200); } },
+  live: { from: "live:tv", async tell({ desktop: h }) { await h.rest(600); await h.to(h.canvas.clientWidth * 0.6, h.canvas.clientHeight * 0.45); await h.scroll(260, 2200); await h.rest(1200); await h.scroll(-260, 1800); await h.rest(1200); } },
 };
 
 /** Says something over one of the three at the top, and nothing over the others. */

@@ -52,7 +52,7 @@ main, .half { display: grid; gap: var(--gap); }
 
 /* Whoever is at the screen: their pointer, or where their finger is. */
 .cursor, .finger { position: absolute; z-index: 3; left: 0; top: 0; pointer-events: none; will-change: transform; }
-.cursor::before { content: ""; position: absolute; width: 20px; height: 28px; background: no-repeat url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 28'%3E%3Cpath d='M2 2v19l4.6-4.3 3.3 7.6 3.6-1.6-3.3-7.4H16.500z' fill='%23fff' stroke='%23000' stroke-width='1.500' stroke-linejoin='round'/%3E%3C/svg%3E"); margin: -2px; transition: scale .12s; transform-origin: 2px 2px; } .cursor.down::before { scale: .86; }
+.cursor::before { content: ""; position: absolute; width: 20px; height: 28px; background: no-repeat url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 28'%3E%3Cpath d='M3 2.200v18.600l4.300-4.100 2.700 6.300 3.500-1.500-2.700-6.200h6z' fill='%23000' stroke='%23fff' stroke-width='1.600' stroke-linejoin='round'/%3E%3C/svg%3E"); filter: drop-shadow(0 1px 1.5px rgb(0 0 0 / .45)); margin: -2px -3px; transition: scale .12s; transform-origin: 3px 2px; } .cursor.down::before { scale: .86; }
 .finger::before { content: ""; position: absolute; width: 38px; height: 38px; margin: -19px; border-radius: 50%; background: rgb(255 255 255 / .34); box-shadow: 0 0 0 1px rgb(255 255 255 / .5), 0 2px 10px rgb(0 0 0 / .35); opacity: 0; scale: 1.5; transition: opacity .22s, scale .22s; } .finger.down::before { opacity: 1; scale: 1; }
 
 /* One row: the words, the computer, the TV, the phone. The lid, the TV and the phone begin on one line and end on another, by the

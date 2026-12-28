@@ -19,7 +19,7 @@ fn frame(s: &State, src: Option<&str>, w: f32, h: f32, r: f32) -> El { art(s, sr
 /// Whether a channel's logo is here to draw: some never load.
 pub(super) fn has_mark(s: &State, logo: &Option<String>) -> bool { logo.as_ref().is_some_and(|u| s.images.get(&s.handle, &channel_logo(u)).is_some()) }
 /// The one size a channel's logo is kept in, whatever shows it.
-pub(super) fn channel_logo(url: &str) -> String { fitted(url.to_string(), 74.0) }
+pub(super) fn channel_logo(url: &str) -> String { fitted(crate::net::url(url), 74.0) }
 
 /// A channel's logo at its own shape within `w` by `h`, so what holds it can stand it at an edge or in the middle; its
 /// name where it has none.
