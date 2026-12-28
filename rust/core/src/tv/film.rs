@@ -53,7 +53,7 @@ impl Track {
     }
 
     /// AAC in stereo, of the plain kind, is what every TV plays.
-    fn goes_as_it_is(&self) -> bool {
+    pub fn goes_as_it_is(&self) -> bool {
         self.codec == Codec::Aac && self.channels <= 2 && self.setup.len() >= 2 && self.setup[0] >> 3 == 2 && self.rate <= 48000
     }
 }
@@ -129,7 +129,7 @@ impl Film {
         }
         let sounds: Vec<&Track> = tracks.iter().filter(|t| t.kind == Kind::Sound).collect();
         let speaks = |t: &&&Track| !choice.language.is_empty() && super::same_language(&t.language, &choice.language);
-        let sound = choice.sound.and_then(|i| sounds.get(i)).or_else(|| sounds.iter().find(speaks)).or_else(|| sounds.iter().find(|t| t.default)).or(sounds.first()).map(|t| (*t).clone());
+        let sound = choice.sound.and_then(|i| sounds.get(i)).or_else(|| sounds.iter().find(speaks)).or_else(|| sounds.iter().find(|t| t.default)).or(sounds.first()).map(|t| sound::readable(t, &sounds, &*maker).clone());
         let words = choice.words.and_then(|i| tracks.iter().filter(|t| t.kind == Kind::Words).nth(i)).filter(|t| matches!(t.codec, Codec::Srt | Codec::Ass)).cloned();
         let ends = match &file {
             File::Mkv(m) => m.length_ns,

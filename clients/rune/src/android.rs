@@ -527,6 +527,32 @@ pub(crate) fn set_playing(on: bool) {
     });
 }
 
+/// Tells the app (CastService.kt) that a film is on its way from here to a TV, so that it goes on with the screen off or
+/// another app in front; None when that is over.
+pub(crate) fn feeding(film: Option<jasktv_core::Feeding<'_>>) {
+    let r = with_activity_env(|j, m| unsafe {
+        let class = m.class as Obj;
+        let Some(f) = film else {
+            let id = j.static_method(class, c"castEnded", c"()V")?;
+            return j.call_static_void_id(class, id, c"castEnded", &[]);
+        };
+        let id = j.static_method(class, c"casting", c"(Ljava/lang/String;Ljava/lang/String;Z)V")?;
+        // Java takes a character outside the basic plane (an emoji in a TV's name) only in pairs, which this isn't.
+        let plain = |s: &str| CString::new(s.chars().filter(|c| *c != '\0' && (*c as u32) < 0x10000).collect::<String>()).unwrap_or_default();
+        let (title, tv) = (j.string(&plain(f.title)), j.string(&plain(f.tv)));
+        let r = j.call_static_void_id(class, id, c"casting", &[JValue { l: title }, JValue { l: tv }, JValue { z: f.playing as u8 }]);
+        for o in [title, tv] { j.drop_local(o); }
+        r
+    });
+    if let Err(e) = r { eprintln!("jasktv: casting only goes on while the app is open ({e})"); }
+}
+
+/// The buttons of the notification that is there meanwhile.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_jasktv_rune_CastServiceKt_castToggle(_env: *mut c_void, _class: *mut c_void) { jasktv_core::toggle_feeding(); }
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_jasktv_rune_CastServiceKt_castStop(_env: *mut c_void, _class: *mut c_void) { jasktv_core::stop_feeding(); }
+
 /// Asks a TV for a refresh rate that is a whole multiple of `fps` (0 gives the choice back). True when the display
 /// is switching, so the caller can hold the picture while the TV re-syncs. Blocks briefly; call off the UI thread.
 pub(crate) fn match_frame_rate(fps: f32) -> bool {

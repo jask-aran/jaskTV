@@ -13,6 +13,9 @@ pub mod prefs;
 mod video;
 #[cfg(windows)]
 mod tv_sound;
+#[cfg(target_os = "android")]
+#[path = "tv_sound_android.rs"]
+mod tv_sound;
 #[cfg(windows)]
 mod disk_cache;
 #[cfg(not(target_arch = "wasm32"))]

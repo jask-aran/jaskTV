@@ -284,6 +284,8 @@ pub fn start() {
             }
             #[cfg(windows)]
             { jasktv_core::set_sound_maker(crate::tv_sound::Library); jasktv_core::offer_screens(); }
+            #[cfg(target_os = "android")]
+            { jasktv_core::set_sound_maker(crate::tv_sound::Codecs); jasktv_core::on_feeding(crate::android::feeding); }
             match jasktv_core::embedded(dir.clone()) {
                 Ok(url) => {
                     #[cfg(engine)]

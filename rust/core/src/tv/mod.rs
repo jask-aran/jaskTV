@@ -244,12 +244,13 @@ impl Receivers {
             let _ = b.orders.send(if b.id == id { Order::Leave } else { Order::Stop });
         }
         let shown = state.clone();
+        *ORDERS.lock().unwrap() = Some(orders.clone());
         let thread = std::thread::spawn(move || {
             // It lets go of its source first: the playlist may allow one stream.
             if let Some(b) = before {
                 let _ = b.thread.join();
             }
-            let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| play(&core, line, &key, &choice, &state, &rx)));
+            let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| play(&core, line, &tv.name, &key, &choice, &state, &rx)));
             let ended = run.unwrap_or_else(|_| Err("Something went wrong here.".into()));
             let mut s = state.lock().unwrap();
             s.ms = s.ms_now();
@@ -260,14 +261,38 @@ impl Receivers {
     }
 }
 
+/// A film on its way to a TV receiver, as the app shows it outside its own window.
+pub struct Feeding<'a> { pub title: &'a str, pub tv: &'a str, pub playing: bool }
+
+type Tell = Box<dyn Fn(Option<Feeding<'_>>) + Send + Sync>;
+static TOLD: OnceLock<Tell> = OnceLock::new();
+/// The orders of the film that is on a TV receiver now.
+static ORDERS: Mutex<Option<Sender<Order>>> = Mutex::new(None);
+
+/// `tell` hears when a TV receiver begins to be fed from here, pauses, goes on, and (None) is done. An app on a phone or TV
+/// has to ask the system to be left running for as long.
+pub fn on_feeding(tell: impl Fn(Option<Feeding<'_>>) + Send + Sync + 'static) {
+    let _ = TOLD.set(Box::new(tell));
+}
+
+fn order(order: Order) {
+    if let Some(to) = ORDERS.lock().unwrap().as_ref() { let _ = to.send(order); }
+}
+
+/// Pauses what is on a TV receiver, or lets it go on.
+pub fn toggle_feeding() { order(Order::Toggle) }
+
+/// Ends what is on a TV receiver.
+pub fn stop_feeding() { order(Order::Stop) }
+
 /// So long a TV may take to open its player, and then to begin the film.
 const OPENS: Duration = Duration::from_secs(20);
 const BEGINS: Duration = Duration::from_secs(45);
 
 /// The film `key` on the TV, from beginning to end. How it ended, or why it didn't play.
-fn play(core: &Arc<Core>, mut line: Line, key: &str, choice: &Choice, state: &Mutex<State>, orders: &Receiver<Order>) -> Result<&'static str, String> {
+fn play(core: &Arc<Core>, mut line: Line, tv: &str, key: &str, choice: &Choice, state: &Mutex<State>, orders: &Receiver<Order>) -> Result<&'static str, String> {
     let gone = |_| "The TV doesn’t answer any more.".to_string();
-    let _awake = Awake::new();
+    let mut awake = Awake::new(state.lock().unwrap().title.clone(), tv);
     // The film is opened while the TV opens its player.
     let (tx, opened) = std::sync::mpsc::channel();
     {
@@ -343,6 +368,7 @@ fn play(core: &Arc<Core>, mut line: Line, key: &str, choice: &Choice, state: &Mu
         core.api.keep_position(core, &v);
     };
     loop {
+        awake.shows(state.lock().unwrap().how != "paused");
         for order in orders.try_iter() {
             request += 1;
             let at = state.lock().unwrap().clone();
@@ -486,8 +512,9 @@ fn open(core: &Core, key: &str, choice: &Choice, from: i64) -> Result<Film, Stri
     })
 }
 
-/// Keeps this computer from going to sleep while it feeds a TV. Its screen may go dark.
-struct Awake;
+/// Keeps this device from going to sleep while it feeds a TV. Its screen may go dark. Windows is asked here, and an app on
+/// Android asks for itself (`on_feeding`).
+struct Awake { title: String, tv: String, playing: Option<bool> }
 
 #[cfg(windows)]
 #[link(name = "kernel32")]
@@ -496,11 +523,19 @@ unsafe extern "system" {
 }
 
 impl Awake {
-    fn new() -> Awake {
+    fn new(title: String, tv: &str) -> Awake {
         // SAFETY: it takes flags and no pointers, and holds for this thread: ES_CONTINUOUS and ES_SYSTEM_REQUIRED.
         #[cfg(windows)]
         unsafe { SetThreadExecutionState(0x8000_0001) };
-        Awake
+        let mut awake = Awake { title, tv: tv.into(), playing: None };
+        awake.shows(true);
+        awake
+    }
+
+    fn shows(&mut self, playing: bool) {
+        if self.playing.replace(playing) != Some(playing) {
+            if let Some(tell) = TOLD.get() { tell(Some(Feeding { title: &self.title, tv: &self.tv, playing })); }
+        }
     }
 }
 
@@ -509,5 +544,6 @@ impl Drop for Awake {
         // SAFETY: as above; ES_CONTINUOUS alone ends it.
         #[cfg(windows)]
         unsafe { SetThreadExecutionState(0x8000_0000) };
+        if let Some(tell) = TOLD.get() { tell(None); }
     }
 }

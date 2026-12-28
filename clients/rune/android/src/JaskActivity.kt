@@ -476,6 +476,15 @@ class JaskActivity : RuneActivity() {
         super.onStop()
     }
 
+    /** The cast's notification needs a yes since Android 13. Without one the cast goes on as well, only with no buttons outside the app. */
+    private fun askToNotify() {
+        if (askedToNotify || Build.VERSION.SDK_INT < 33 || isTv() || isFinishing) return
+        askedToNotify = true
+        if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            runCatching { requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), NOTIFY_REQUEST) }
+        }
+    }
+
     /** The QR scanner's camera answer, logged so a denial is diagnosable from logcat (`jasktv-camera`). */
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
@@ -533,6 +542,23 @@ class JaskActivity : RuneActivity() {
             playing = on
             main.post { current.get()?.applyPlaying() }
         }
+
+        /** A film goes from this device to a TV (android.rs `feeding`); any thread. */
+        @JvmStatic
+        fun casting(title: String, tv: String, playing: Boolean) {
+            main.post {
+                val a = current.get()
+                a?.askToNotify()
+                CastService.casting(a?.applicationContext, title, tv, playing)
+            }
+        }
+
+        @JvmStatic
+        fun castEnded() { main.post { CastService.ended() } }
+
+        /** Whether this run of the app has asked to show notifications. */
+        private var askedToNotify = false
+        private const val NOTIFY_REQUEST = 4712
 
         /**
          * Explicit picture-in-picture request for a player action (android.rs `enter_pip`).

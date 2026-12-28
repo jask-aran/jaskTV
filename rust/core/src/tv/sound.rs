@@ -12,10 +12,34 @@ const RATE: i64 = 48_000;
 
 /// Turns sound into other sound: samples are 48 kHz stereo, left and right in turn.
 pub trait Maker: Send + Sync {
+    /// Whether it can read a sound at all. A phone or TV may have no decoder for some.
+    fn reads(&self, _codec: &str) -> bool { true }
     /// The samples of `packets`, one after another. `codec` is Matroska's name for it.
     fn decode(&self, codec: &str, setup: &[u8], rate: u32, channels: u32, packets: &[&[u8]]) -> Option<Vec<i16>>;
     /// AAC of `samples`. The first frame is the one before the first sample, as every encoder makes one.
     fn encode(&self, samples: &[i16]) -> Option<Vec<Vec<u8>>>;
+}
+
+/// Matroska's name for a sound, which a maker knows it by.
+fn name(codec: &Codec) -> Option<&str> {
+    Some(match codec {
+        Codec::Aac => "A_AAC",
+        Codec::Ac3 => "A_AC3",
+        Codec::Eac3 => "A_EAC3",
+        Codec::Other(c) => c,
+        _ => return None,
+    })
+}
+
+/// The sound to take when `wanted` is asked for: that one, or where this device can't read it, one in the same language
+/// that it can. Never one in another language, which would seem a mistake.
+pub(crate) fn readable<'a>(wanted: &'a Track, sounds: &[&'a Track], maker: &dyn Maker) -> &'a Track {
+    let can = |t: &Track| t.goes_as_it_is() || name(&t.codec).is_some_and(|n| maker.reads(n));
+    if can(wanted) {
+        return wanted;
+    }
+    // The one with the most channels: a commentary has few. Of equals, the first.
+    sounds.iter().rev().copied().filter(|t| can(t) && super::same_language(&t.language, &wanted.language)).max_by_key(|t| t.channels).unwrap_or(wanted)
 }
 
 /// When the sound of the part from `span.0` to `span.1` begins, in its own ticks, and its frames.
@@ -33,13 +57,7 @@ pub(crate) fn part(t: &Track, packets: &[&Frame], span: (i64, i64), as_it_is: bo
         let begins = mine.first().map_or(0, |f| place(f)).max(0) as u64;
         return Ok((begins, mine.into_iter().map(|f| f.data.clone()).collect()));
     }
-    let codec = match &t.codec {
-        Codec::Aac => "A_AAC",
-        Codec::Ac3 => "A_AC3",
-        Codec::Eac3 => "A_EAC3",
-        Codec::Other(c) => c,
-        _ => return Err(Trouble::Format("its sound can't be read")),
-    };
+    let codec = name(&t.codec).ok_or(Trouble::Format("its sound can't be read"))?;
     let n0 = up(at(span.0));
     // Three frames before the first, so that nothing is heard of where the encoder began.
     let from = (n0 - 3) * FRAME;
