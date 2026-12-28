@@ -282,6 +282,8 @@ pub fn start() {
             if st != 'h' || jasktv_core::stage() != 'h' {
                 eprintln!("jasktv: stage {st} diagnostic embedded launch (core stage {})", jasktv_core::stage());
             }
+            #[cfg(windows)]
+            jasktv_core::set_sound_maker(crate::tv_sound::Library);
             match jasktv_core::embedded(dir.clone()) {
                 Ok(url) => {
                     #[cfg(engine)]

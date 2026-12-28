@@ -9,6 +9,28 @@ pub(crate) use crate::demo::CastItem;
 use rune::{col, el, icon, row, text_input, Color, Cursor, El, Icon, Key, KeyEvent, ScrollSpec, TextStyle, Tx, WakeKey};
 use serde_json::{json, Value};
 
+/// What is to play somewhere else: a title by its key here, which a TV receiver gets from this device, and as another
+/// jaskTV device knows it, where it can find the same one itself.
+#[derive(Clone)]
+pub(crate) struct Choice {
+    key: String,
+    title: String,
+    at: i64,
+    length: i64,
+    /// The sound and subtitles that are on here, by their place among those of the file. None: core chooses.
+    sound: Option<usize>,
+    words: Option<usize>,
+}
+
+impl Choice {
+    pub fn new(key: &str, title: &str, at: i64, length: i64) -> Self {
+        Self { key: key.into(), title: title.into(), at, length, sound: None, words: None }
+    }
+    pub fn item(&self) -> Option<CastItem> { CastItem::from_key(&self.key, &self.title, self.at, self.length) }
+    /// Live TV and replays can't go to a TV receiver yet.
+    fn goes_to_a_tv(&self) -> bool { !self.key.starts_with("live|") && !self.key.starts_with("past|") }
+}
+
 #[derive(Default)]
 pub(crate) struct Devices {
     pub open: bool,
@@ -18,7 +40,7 @@ pub(crate) struct Devices {
     fetching: bool,
     remote: Option<String>,
     // A title-page choice, or None to take the current player's position at send time.
-    choice: Option<CastItem>,
+    choice: Option<Choice>,
     note: Option<String>,
     pending: bool,
     generation: u64,
@@ -73,14 +95,21 @@ pub fn start(s: &State) {
     }
 }
 
-fn current(s: &State) -> Option<CastItem> {
+fn current(s: &State) -> Option<Choice> {
     let p = s.play.as_ref()?;
-    CastItem::from_key(&p.item.media_key, &p.item.title, (p.time() * 1000.0) as i64, (p.duration * 1000.0) as i64)
+    #[cfg_attr(not(engine), allow(unused_mut))]
+    let mut c = Choice::new(&p.item.media_key, &p.item.title, (p.time() * 1000.0) as i64, (p.duration * 1000.0) as i64);
+    #[cfg(engine)]
+    if let Some(v) = &p.video {
+        let tracks = v.tracks();
+        let place = |kind: i32, index: i32| tracks.iter().filter(|t| t.kind == kind).position(|t| t.index == index);
+        (c.sound, c.words) = (place(1, v.audio_track()), place(2, v.subtitle_track()));
+    }
+    Some(c)
 }
 
 pub fn poll(s: &mut State, tx: &mut Tx) {
     if s.devices.open {
-        if !s.signed_in() { close(s); return; }
         let d = &mut s.devices;
         if !d.fetching && s.clock >= d.refresh {
             d.fetching = true;
@@ -151,7 +180,7 @@ pub fn poll(s: &mut State, tx: &mut Tx) {
         s.devices.presence_at = s.clock + 1.0;
         s.devices.reported_text = text_sig;
         let mut presence = s.play.as_ref().map(|p| {
-            let item = current(s);
+            let item = current(s).and_then(|c| c.item());
             json!({"title":p.item.title, "detail":p.item.subtitle, "kind":item.as_ref().map(|i| &i.kind),
                 "item":item, "positionMs":(p.time()*1000.0) as i64, "durationMs":(p.duration*1000.0) as i64,
                 "playing":playing, "at":now()})
@@ -203,7 +232,7 @@ pub(crate) fn open_text_remote(s: &State, id: &str) {
     net::post_then(&s.handle, &path, json!({"type":"openRemote"}).to_string(), |_, _, _| {});
 }
 
-pub fn show(s: &mut State, choice: Option<CastItem>) {
+pub fn show(s: &mut State, choice: Option<Choice>) {
     close(s);
     s.menu = None;
     s.devices.open = true;
@@ -224,9 +253,52 @@ fn lost(s: &mut State) {
     s.devices.note = Some("Connection lost. Check both devices are on the same Wi-Fi.".into());
 }
 
+/// Sends the title to a TV receiver, and leaves its controls open: the film is fetched from here for as long as it plays.
+fn cast_to_tv(s: &mut State, id: &str) {
+    if s.devices.pending { return; }
+    let Some(c) = s.devices.choice.clone().or_else(|| current(s)).filter(Choice::goes_to_a_tv) else { return };
+    let playing_here = s.devices.choice.is_none();
+    let attempt = s.devices.play_attempt;
+    let generation = s.devices.generation;
+    s.devices.pending = true;
+    s.devices.note = None;
+    let item = c.item().map_or_else(|| json!({ "title": c.title, "positionMs": c.at, "durationMs": c.length }), |i| json!(i));
+    let command = json!({ "type": "cast", "key": c.key, "cast": item, "sound": c.sound, "words": c.words });
+    let (path, id) = (format!("/api/devices/{}/command", crate::enc(id)), id.to_string());
+    net::post_then(&s.handle, &path, command.to_string(), move |s, result, tx| {
+        let sent = result.as_ref().is_ok_and(|v| v["sent"] == true);
+        // The playlist may allow one stream, and the TV's comes from here.
+        if sent && playing_here && s.devices.play_attempt == attempt { s.stop(tx); }
+        else if s.devices.generation != generation { return; }
+        s.devices.pending = false;
+        if sent {
+            show(s, None);
+            s.devices.remote = Some(id);
+        } else {
+            let why = result.ok().and_then(|v| v["error"].as_str().map(str::to_string));
+            s.devices.note = Some(why.unwrap_or_else(|| "The TV couldn’t be reached. Try again.".into()));
+        }
+    });
+}
+
+/// Takes the film back from a TV receiver, to go on here from where it is there.
+fn take_back(s: &mut State, id: &str, key: String, title: String, at: i64) {
+    if s.devices.pending { return; }
+    let generation = s.devices.generation;
+    s.devices.pending = true;
+    send(s, id, json!({"type":"release"}), move |s, tx, _| {
+        if generation != s.devices.generation { return; }
+        // It plays here also when the TV has let go of it already.
+        if s.play.is_some() { s.stop(tx); }
+        close(s);
+        s.dismiss_sources();
+        s.play(Playing { media_key: key, title, start: Some(at.max(0)), ..Default::default() }, vec![]);
+    });
+}
+
 fn cast(s: &mut State, id: &str) {
     if s.devices.pending { return; }
-    let Some(item) = s.devices.choice.clone().or_else(|| current(s)) else { return };
+    let Some(item) = s.devices.choice.clone().or_else(|| current(s)).and_then(|c| c.item()) else { return };
     let playing_here = s.devices.choice.is_none();
     let attempt = s.devices.play_attempt;
     let generation = s.devices.generation;
@@ -450,6 +522,31 @@ fn pad_button(id: &str, visible: &str, name: &str, glyph: Option<&'static Icon>,
         .child(content)
 }
 
+/// The controls of a TV receiver, which has a film and nothing to move about in.
+fn tv_pad(id: &str, avail_w: f32, playing: bool, phone: bool) -> El {
+    let action = |t: &str, kind: &str, ms: i64| remote_key(id, t, json!({"type":kind,"ms":ms}));
+    if !phone {
+        let line = || row().w_full().gap(8.0).items_center().justify_center().flex_wrap();
+        return col().w_full().items_center().gap(8.0)
+            .child(line().child(action("−10 s","seek",-10000)).child(action(if playing { "Pause" } else { "Play" },"playPause",0))
+                .child(action("+10 s","seek",10000)).child(action("Stop","stop",0)))
+            .child(line().child(action("Vol −","volume",-1)).child(action("Vol +","volume",1)));
+    }
+    let avail = avail_w.max(180.0);
+    let round = if avail >= 260.0 { 64.0 } else { 56.0 };
+    let side = ((avail - round - 24.0) / 3.0).max(44.0);
+    let button = |visible: &str, name: &str, glyph: &'static Icon, kind: &str, ms: i64| pad_button(id, visible, name, Some(glyph), json!({"type":kind,"ms":ms}), side, 54.0, 16.0, false);
+    col().w_full().items_center().gap(10.0)
+        .child(row().w_full().gap(8.0).items_center().justify_center()
+            .child(button("−10 s", "Back 10 seconds", &icons::REWIND, "seek", -10000))
+            .child(pad_button(id, "", if playing { "Pause" } else { "Play" }, Some(if playing { &icons::PAUSE } else { &icons::PLAY }), json!({"type":"playPause","ms":0}), round, round, round / 2.0, true))
+            .child(button("+10 s", "Forward 10 seconds", &icons::FORWARD, "seek", 10000))
+            .child(button("Stop", "Stop", &icons::STOP, "stop", 0)))
+        .child(row().w_full().gap(8.0).items_center().justify_center()
+            .child(button("Vol −", "Volume down", &icons::VOLUME_DOWN, "volume", -1))
+            .child(button("Vol +", "Volume up", &icons::VOLUME_UP, "volume", 1)))
+}
+
 fn pad(id: &str, avail_w: f32, playing: bool, phone: bool) -> El {
     if !phone {
         let key = |t: &str, k: i32| remote_key(id, t, json!({"type":"key","key":k}));
@@ -526,10 +623,12 @@ pub fn sheet(s: &State, h: f32, w: f32) -> El {
     let panel_w = if tv { (w - 61.0).clamp(238.0, tv_metrics::DEVICES_PANEL_MAX_W) } else { (w - 32.0).clamp(280.0, 520.0) };
     // The card's inner width: panel padding (20px phone / 22px else, ×2) + card padding (16px, ×2).
     let bar_w = (panel_w - if phone { 72.0 } else { 76.0 }).max(120.0);
-    let can_cast = d.choice.is_some() || current(s).is_some();
+    let choice = d.choice.clone().or_else(|| current(s));
+    let can_cast = choice.as_ref().is_some_and(|c| c.item().is_some());
+    let to_tv = choice.as_ref().is_some_and(Choice::goes_to_a_tv);
     let title = if d.remote.is_some() {
         "Remote"
-    } else if can_cast {
+    } else if can_cast || to_tv {
         "Play on"
     } else {
         "Devices"
@@ -556,6 +655,8 @@ pub fn sheet(s: &State, h: f32, w: f32) -> El {
         count += 1;
         let near = device["near"] == true;
         let p = &device["presence"];
+        // A TV that has no jaskTV: it plays what this device hands it, and nothing else can be asked of it.
+        let receiver = device["receiver"] == true;
         let name = device["name"].as_str().unwrap_or("Device");
         let kind = device["kind"].as_str().unwrap_or("");
         let (glyph, kind_label) = match kind {
@@ -667,7 +768,9 @@ pub fn sheet(s: &State, h: f32, w: f32) -> El {
             .border_gradient(1.0, white(0.28), c(0x9DBFEF).alpha(0.12))
             .child(head_row);
         if let Some(t) = p["title"].as_str() {
-            let state = if p["playing"] == true {
+            let state = if p["starting"] == true {
+                "Starting…"
+            } else if p["playing"] == true {
                 "Playing"
             } else {
                 "Paused"
@@ -697,6 +800,9 @@ pub fn sheet(s: &State, h: f32, w: f32) -> El {
             card = card
                 .child(label(format!("{state} · {t}{detail}{time}"), 13.0, 400.0, white(0.8)).wrap());
         }
+        if let Some(why) = device["problem"].as_str() {
+            card = card.child(label(why.to_string(), 13.0, 500.0, white(0.85)).wrap());
+        }
         if d.remote.is_some() {
             // Away devices show the pad too, with why it cannot reach them; presses that
             // fail answer with the "Connection lost" note below, so nothing looks dead.
@@ -708,7 +814,7 @@ pub fn sheet(s: &State, h: f32, w: f32) -> El {
                     white(0.65),
                 ).wrap());
             }
-            if p["remote"] != true {
+            if p["remote"] != true && !receiver {
                 card = card.child(label(
                     format!("Open jaskTV on {name} to use the arrows."),
                     12.0,
@@ -811,9 +917,13 @@ pub fn sheet(s: &State, h: f32, w: f32) -> El {
                         ),
                 );
             }
-            card = card.child(label("Use the arrows to control this device.", 12.0, 500.0, white(0.6)).wrap());
-            card = card.child(pad(id, bar_w, p["playing"] == true, phone));
-            if near && can_cast {
+            if receiver {
+                if p["title"].is_string() { card = card.child(tv_pad(id, bar_w, p["playing"] == true, phone)); }
+            } else {
+                card = card.child(label("Use the arrows to control this device.", 12.0, 500.0, white(0.6)).wrap());
+                card = card.child(pad(id, bar_w, p["playing"] == true, phone));
+            }
+            if near && can_cast && !receiver {
                 let target = id.to_string();
                 card = card.child(row().w_full().justify_center().child(chip("Cast", move |s| cast(s, &target))));
             }
@@ -825,17 +935,28 @@ pub fn sheet(s: &State, h: f32, w: f32) -> El {
             // cards). `enc` leaves safe ids untouched and percent-encodes any `/` etc., so a
             // key never gains a focus-path separator and ids stay injective.
             let key_id = crate::enc(id);
-            let mut actions = row().w_full().gap(8.0).flex_wrap().child(chip("Remote", move |s| {
-                s.devices.remote = Some(target.clone());
-                s.devices.text_draft = rune::TextEdit::new("");
-            }).key(format!("remote-{key_id}")));
+            let mut actions = row().w_full().gap(8.0).flex_wrap();
+            if !receiver || p["title"].is_string() {
+                actions = actions.child(chip("Remote", move |s| {
+                    s.devices.remote = Some(target.clone());
+                    s.devices.text_draft = rune::TextEdit::new("");
+                }).key(format!("remote-{key_id}")));
+            }
+            if receiver && to_tv {
+                let target = id.to_string();
+                actions = actions.child(chip("Play on", move |s| cast_to_tv(s, &target)).key(format!("play-on-{key_id}")));
+            }
+            if let Some(key) = p["key"].as_str().filter(|_| receiver) {
+                let (target, key, title, at) = (id.to_string(), key.to_string(), p["title"].as_str().unwrap_or("").to_string(), p["positionMs"].as_i64().unwrap_or(0));
+                actions = actions.child(chip("Watch here", move |s| take_back(s, &target, key.clone(), title.clone(), at)).key(format!("watch-here-{key_id}")));
+            }
             // Remote opens for every device (away shows its warning detail); the LAN-only
             // transfers stay near-only, so Play on / Watch here never offer a dead path.
-            if near && can_cast {
+            if near && can_cast && !receiver {
                 let target = id.to_string();
                 actions = actions.child(chip("Play on", move |s| cast(s, &target)).key(format!("play-on-{key_id}")));
             }
-            if near {
+            if near && !receiver {
                 if let Ok(mut item) = serde_json::from_value::<CastItem>(p["item"].clone()) {
                     let target = id.to_string();
                     let at = if p["playing"] == true {
@@ -853,9 +974,15 @@ pub fn sheet(s: &State, h: f32, w: f32) -> El {
         }
         list = list.child(card);
     }
+    // Not every title is one that other jaskTV devices can find by themselves.
+    if to_tv && !can_cast && !remote && d.rows.as_ref().is_some_and(|r| !r.iter().any(|r| r["receiver"] == true)) {
+        list = list.child(label("This copy can only play on a TV with Chromecast, and none is on this Wi-Fi.", 13.0, 400.0, white(0.7)).wrap());
+    }
     if count == 0 {
         let msg = if d.rows.is_none() {
             "Looking for devices…"
+        } else if !s.signed_in() {
+            "No TV with Chromecast is on this Wi-Fi. Log in to see your other jaskTV devices."
         } else {
             "Open jaskTV on another device on this Wi-Fi."
         };

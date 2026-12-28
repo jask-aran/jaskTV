@@ -13,6 +13,7 @@ const FFMPEG_LIBS: [&str; 5] = ["avformat", "avcodec", "avutil", "swresample", "
 fn main() {
     println!("cargo:rerun-if-changed=native/jp.c");
     println!("cargo:rerun-if-changed=native/jpbench.c");
+    println!("cargo:rerun-if-changed=native/sound.c");
     println!("cargo:rerun-if-env-changed=FFMPEG_DIR");
     println!("cargo:rerun-if-env-changed=DECKARD_FFMPEG_DIR");
     // `engine`: this platform has a player engine of its own behind backend::Backend (Windows: FFmpeg, video.rs;
@@ -29,7 +30,7 @@ fn main() {
     winresource::WindowsResource::new().set_icon("assets/jasktv.ico")
         .compile_for("jasktv").expect("embed the jaskTV icon");
     let dir = std::env::var("FFMPEG_DIR").unwrap_or_else(|_| r"C:\Users\jaska\jaskTV-build\ffmpeg\ffmpeg-n8.1-latest-win64-gpl-shared-8.1".into());
-    cc::Build::new().file("native/jp.c").include(format!(r"{dir}\include")).opt_level(2).warnings(false).compile("jp");
+    cc::Build::new().file("native/jp.c").file("native/sound.c").include(format!(r"{dir}\include")).opt_level(2).warnings(false).compile("jp");
     println!(r"cargo:rustc-link-search=native={dir}\lib");
     for lib in FFMPEG_LIBS.iter().chain(&["d3d11"]) { println!("cargo:rustc-link-lib={lib}"); }
 

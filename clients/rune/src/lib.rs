@@ -12,6 +12,8 @@ pub mod prefs;
 #[cfg(windows)]
 mod video;
 #[cfg(windows)]
+mod tv_sound;
+#[cfg(windows)]
 mod disk_cache;
 #[cfg(not(target_arch = "wasm32"))]
 mod remote;

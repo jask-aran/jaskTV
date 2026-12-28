@@ -5548,13 +5548,8 @@ fn play_buttons(
         },
     };
     #[cfg(linked)]
-    let cast = crate::devices::CastItem::from_key(
-        &item.media_key,
-        &item.title,
-        item.start.unwrap_or(0),
-        pos.map_or(0, |p| p.d),
-    )
-    .filter(|_| crate::devices::linked());
+    let cast = Some(crate::devices::Choice::new(&item.media_key, &item.title, item.start.unwrap_or(0), pos.map_or(0, |p| p.d)))
+        .filter(|c| crate::devices::linked() && !item.media_key.is_empty() && (cfg!(engine) || c.item().is_some()));
     let phone = compact();
     // On a phone Play and Sources share one row, so size them from `width` here (the row's 10pt gap
     // included) and apply `source_width` to the Sources pill below. A show's pill is wider (156pt)
