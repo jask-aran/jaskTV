@@ -197,7 +197,8 @@ const STORIES = {
     await press("Live TV", "Top Right", { after: game ? 2600 : 300 });
     if (!navigator.connection?.saveData) fetch(CLIP).then((r) => r.blob()).catch(() => {});
     if (game) {
-      say("desktop", "Open one for the score, the stats and the table");
+      // On a phone, by the phone: a computer's is too small there to read.
+      say(small ? "phone" : "desktop", "Open one for the score, the stats and the table");
       await press(named(game), "", { from: `focus:cell-${game.id}`, after: 1300 });
       // Everything about it, where it opened in the week. A phone has a page of it, and a TV's is a card that fits.
       await step((h) => h.scroll(160, 1400), (h) => h.keys("Right", 900), (h) => h.scroll(240, 1400), 3200);
@@ -206,7 +207,7 @@ const STORIES = {
       await step((h) => h.scroll(-160, 700), null, async (h) => { await h.scroll(-320, 800); await h.over(/^Back/); }, 300);
       await step(null, (h) => h.key("Back"), (h) => h.tap(), 700);
     }
-    say("phone", "What’s on now, on all your channels");
+    say(small && game ? "tv" : "phone", "What’s on now, on all your channels");
     await press("TV", "Right", { from: "focus:live-tab-0", button: "Up" });
     await down(200, 200);
     say("tv", "And your own collection, beside everything else");
