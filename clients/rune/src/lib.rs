@@ -9092,7 +9092,7 @@ fn on_key_inner(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if matches!(&ev.key, Key::Escape) && std::mem::take(&mut s.phone_search) { s.query = TextEdit::new(""); return true; }
     #[cfg(target_os = "android")]
-    if matches!(&ev.key, Key::Escape) && s.scanning_qr { s.stop_qr_scan(); s.qr_note("Scan cancelled.".into()); return true; }
+    if matches!(&ev.key, Key::Escape) && s.scanning_qr { s.stop_qr_scan(); s.account_note = None; s.sign_in_note = None; return true; }
     if s.dest.is_live_page() && matches!(&ev.key, Key::Escape) {
         if s.live.close_picker() { tx.instant(); return true; }
         if s.open.is_empty() && (s.close_week_game(tx) || s.live_back(tx)) { return true; }

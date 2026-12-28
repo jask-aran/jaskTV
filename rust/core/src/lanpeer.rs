@@ -99,6 +99,8 @@ pub struct LanPeer {
     http_base: Option<String>,
     /// Servers found announcing an "h" TXT: fullname -> (hostname, http base, last seen).
     discovered: Mutex<HashMap<String, (String, String, Instant)>>,
+    /// Where each of the account's devices was last found on this network.
+    found: Mutex<HashMap<String, std::net::SocketAddr>>,
     /// Each linked device's writer and its handshake number, so core can send it a remote command.
     writers: Mutex<HashMap<String, (Arc<Mutex<TcpStream>>, String)>>,
     /// The latest presence each device sent over its link (what it's playing), with when it arrived.
@@ -224,6 +226,7 @@ impl LanPeer {
             )),
             http_base,
             discovered: Mutex::new(HashMap::new()),
+            found: Mutex::default(),
         });
         // Discovery browsing runs even unpaired (no mesh identity yet): collect every LAN server's
         // announced HTTP base so a fresh client can find a server to pair with, no typed address.
@@ -357,6 +360,39 @@ impl LanPeer {
         self.writers.lock().unwrap().keys().cloned().collect()
     }
 
+    /// Whether the account has other devices, as far as is known: true until the list was read.
+    pub(crate) fn others(&self) -> bool {
+        let d = self.devices.lock().unwrap();
+        d.0.is_none() || d.1.is_empty() || d.1.len() > 1
+    }
+
+    /// Whether a linked device can be asked for a list: it has said what it offers, and where it is is known.
+    pub(crate) fn has_lender(&self) -> bool {
+        let found = self.found.lock().unwrap();
+        self.offers().iter().any(|(id, _)| found.contains_key(id))
+    }
+
+    /// A playlist's list as a linked device has it, packed (gzip), and that device's name. The ones that offer most come first.
+    pub(crate) fn list(&self, source: &str, action: &str) -> Option<(Vec<u8>, String)> {
+        use base64::Engine;
+        let mut all = self.offers();
+        all.sort_by(|(a, x), (b, y)| (y.slots, a).cmp(&(x.slots, b)));
+        all.into_iter().take(3).find_map(|(id, _)| {
+            let addr = *self.found.lock().unwrap().get(&id)?;
+            let mut packed = Vec::new();
+            let mut whole = true;
+            let got = self.link.copy_part(Some(&id), addr, source, &format!("list/{action}"), |chunk| {
+                match chunk["gz"].as_str().and_then(|t| base64::engine::general_purpose::STANDARD.decode(t).ok()) {
+                    Some(b) if packed.len() + b.len() <= MOST_PACKED => packed.extend(b),
+                    _ => whole = false,
+                }
+            });
+            if !whole || !matches!(got, Ok(true)) { eprintln!("lan: device {id:.8} didn't send {action} ({})", got.map_or_else(|e| e, |found| if found { "cut short" } else { "it has none" }.into())); return None; }
+            let name = self.devices.lock().unwrap().1.iter().find(|d| d["id"] == id.as_str()).and_then(|d| d["name"].as_str().map(str::to_string));
+            Some((packed, name.unwrap_or_else(|| "another device".into())))
+        })
+    }
+
     /// Sends a remote command (the app's RemoteCommand: key, playPause, seek, volume, cast …) to a linked device.
     pub fn command(&self, device: &str, command: Value) -> bool {
         self.send_to(device, json!({"to": device, "command": command}))
@@ -396,7 +432,7 @@ impl LanPeer {
             return json!([]);
         }
         if !self.link.in_app() {
-            self.refresh_devices();
+            self.refresh_devices(Duration::from_secs(60));
         }
         let linked = self.linked();
         let presence = self.presence.lock().unwrap().clone();
@@ -458,7 +494,8 @@ impl LanPeer {
         self.roster.lock().unwrap().has(&me, id)
     }
 
-    fn refresh_devices(&self) {
+    /// Reads who is in the account, unless that was done less than `within` ago.
+    fn refresh_devices(&self, within: Duration) {
         {
             let mut devices = self.devices.lock().unwrap();
             if self.link.identity().is_none() {
@@ -466,7 +503,7 @@ impl LanPeer {
             }
             if devices
                 .0
-                .is_some_and(|t| t.elapsed() < Duration::from_secs(60))
+                .is_some_and(|t| t.elapsed() < within)
             {
                 return;
             }
@@ -499,12 +536,12 @@ impl LanPeer {
             let this = self.clone();
             let every = Duration::from_secs(if self.link.in_app() { 10 } else { 300 });
             std::thread::spawn(move || loop {
-                this.refresh_devices();
+                this.refresh_devices(Duration::from_secs(60));
                 // Signed in since: read the list now, not at the next turn.
                 let mut slept = Duration::ZERO;
                 while slept < every {
-                    std::thread::sleep(Duration::from_secs(5));
-                    slept += Duration::from_secs(5);
+                    std::thread::sleep(Duration::from_secs(1));
+                    slept += Duration::from_secs(1);
                     let me = this.link.identity().map(|(me, _)| me).unwrap_or_default();
                     if !me.is_empty() && this.roster.lock().unwrap().me != me {
                         break;
@@ -522,7 +559,7 @@ impl LanPeer {
                 *self.devices.lock().unwrap() = Default::default();
                 set_presence(Value::Null);
             }
-            std::thread::sleep(Duration::from_secs(2));
+            std::thread::sleep(Duration::from_millis(500));
         }
     }
 
@@ -608,6 +645,7 @@ impl LanPeer {
         let mut copy_at = Instant::now();
         let mut known = HashMap::new();
         let mut retry = Instant::now();
+        let begun = Instant::now();
         while self.current(me, key) {
             if let Some(rx) = &browse {
                 while let Ok(event) = rx.try_recv() {
@@ -628,6 +666,7 @@ impl LanPeer {
                                     std::net::SocketAddr::new(*ip, info.get_port()),
                                 );
                                 if known.get(info.get_fullname()) != Some(&endpoint) {
+                                    self.found.lock().unwrap().insert(endpoint.0.clone(), endpoint.1);
                                     known.insert(info.get_fullname().to_string(), endpoint);
                                     retry = Instant::now();
                                 }
@@ -651,7 +690,8 @@ impl LanPeer {
                 }
             }
             if Instant::now() >= retry {
-                retry = Instant::now() + Duration::from_secs(10);
+                // One that has just joined is nothing without the others yet.
+                retry = Instant::now() + Duration::from_secs(if begun.elapsed() < Duration::from_secs(60) { 2 } else { 10 });
                 for (id, addr) in known.values() {
                     if self.allowed(id) && !self.writers.lock().unwrap().contains_key(id) {
                         self.connect(me, key, None, Some((id.clone(), *addr)));
@@ -743,8 +783,9 @@ impl LanPeer {
         let device = hello["from"].as_str()?.to_string();
         let theirs = hello["nonce"].as_str()?.to_string();
         if device != me && !device.is_empty() && !self.allowed(&device) {
-            // It holds the key but isn't on the list: perhaps it just joined, and it asks again in a few seconds.
-            self.refresh_devices();
+            // It holds the key but isn't on the list: it has just joined, and it's waiting for this to fill its Home. So the
+            // list is read now, however new the last one is.
+            self.refresh_devices(Duration::from_secs(3));
         }
         if device == me || device.is_empty() || theirs.is_empty() || !self.allowed(&device) {
             return None;
@@ -790,6 +831,11 @@ impl LanPeer {
                     };
                     send(&out, &theirs, json!({ "chunk": chunk }))
                 });
+            } else if let Some(file) = part.strip_prefix("list/").and_then(|action| crate::home::list_file(source, action)) {
+                eprintln!("lan: sending {} to device {:.8}", &part[5..], device);
+                let sent = send_packed(file, |piece| self.current(me, key) && send(&out, &theirs, json!({ "chunk": { "gz": piece } })));
+                // Cut short, it says nothing: the other device then knows it isn't whole.
+                if sent { send(&out, &theirs, json!({ "chunk": { "done": true, "found": true } })); }
             } else {
                 // Channels and the film and series rows are the app's own tables: devices copy those from each other.
                 send(
@@ -951,6 +997,51 @@ impl LanPeer {
             .get(device)
             .is_some_and(|(o, _)| Arc::ptr_eq(o, out))
     }
+}
+
+/// A list bigger than this, packed, isn't taken from another device.
+const MOST_PACKED: usize = 200 << 20;
+
+/// Sends a file packed (gzip), in pieces; false when one couldn't be sent or the file not read.
+fn send_packed(file: std::path::PathBuf, send: impl FnMut(String) -> bool) -> bool {
+    struct Pieces<F> { held: Vec<u8>, send: F }
+    impl<F: FnMut(String) -> bool> Pieces<F> {
+        fn give(&mut self) -> std::io::Result<()> {
+            use base64::Engine;
+            if self.held.is_empty() { return Ok(()); }
+            let text = base64::engine::general_purpose::STANDARD.encode(&self.held);
+            self.held.clear();
+            if (self.send)(text) { Ok(()) } else { Err(std::io::ErrorKind::BrokenPipe.into()) }
+        }
+    }
+    impl<F: FnMut(String) -> bool> Write for Pieces<F> {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.held.extend_from_slice(b);
+            if self.held.len() >= 1 << 20 { self.give()?; }
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+    }
+    let Ok(mut file) = std::fs::File::open(file) else { return false };
+    let mut packer = flate2::write::GzEncoder::new(Pieces { held: Vec::with_capacity(1 << 20), send }, flate2::Compression::fast());
+    std::io::copy(&mut file, &mut packer).is_ok() && packer.finish().is_ok_and(|mut p| p.give().is_ok())
+}
+
+#[test]
+fn a_packed_list_comes_out_as_it_went_in() {
+    use base64::Engine;
+    let path = std::env::temp_dir().join(format!("jasktv-packed-{}", random_hex(6)));
+    let text: String = (0..200_000).map(|i| format!("{{\"stream_id\":{},\"name\":\"Film {}\"}},", i, i * 7919 % 100_003)).collect();
+    std::fs::write(&path, &text).unwrap();
+    let mut packed = Vec::new();
+    assert!(send_packed(path.clone(), |t| { packed.extend(base64::engine::general_purpose::STANDARD.decode(t).unwrap()); true }));
+    let mut back = String::new();
+    flate2::read::GzDecoder::new(&packed[..]).read_to_string(&mut back).unwrap();
+    assert!(back == text && packed.len() < text.len() / 2);
+    let mut n = 0;
+    assert!(!send_packed(path.clone(), |_| { n += 1; false }), "a connection that broke isn't a whole list");
+    assert_eq!(n, 1);
+    let _ = std::fs::remove_file(path);
 }
 
 /// How much of an answer goes out at once.

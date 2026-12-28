@@ -23,6 +23,7 @@ tract-onnx = "0.21"
 # Finding jaskTV devices on the home network (they announce _jasktv._tcp, as the app's LanDiscovery does).
 mdns-sd = { version = "0.13", default-features = false }
 tungstenite = { version = "0.24", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"] }
+base64 = "0.22"
 flate2 = "1"
 # A Chromecast is spoken to over TLS (tv/castv2.rs); the same one ureq brings.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

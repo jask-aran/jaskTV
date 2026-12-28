@@ -1236,7 +1236,8 @@ impl Provider {
         for (n, &action) in due.iter().enumerate() {
             // Breath between lists on embedded Android: each fetch+index burst is
             // seconds of hashing/parsing on the UI's cores.
-            if n > 0 && self.embedded_android() {
+            // Not for lists that aren't here at all: someone is waiting for them.
+            if n > 0 && self.embedded_android() && self.cached_file(&p.key, action).is_some() {
                 std::thread::sleep(Duration::from_secs(3));
             }
             let id = format!("{}/{action}", p.key);
@@ -1403,7 +1404,10 @@ impl Provider {
         } else {
             None
         };
-        if synthetic && from_server.is_none() {
+        // With no server to be reached, a list that isn't here at all comes from another of the account's devices.
+        let from_device = (from_server.is_none() && self.link.in_app() && self.cached_file(&p.key, action).is_none())
+            .then(|| crate::home::list_of_another(&p.key, action)).flatten();
+        if synthetic && from_server.is_none() && from_device.is_none() {
             return self.fetch_synthetic(p, dir, action);
         }
         // The server's list is the one already here: nothing travels and nothing is written.
@@ -1413,9 +1417,14 @@ impl Provider {
                 return Ok((*bytes, previous, false));
             }
         }
-        let resp = match from_server {
-            Some(r) => r,
-            None => {
+        let body: Box<dyn Read> = match (from_server, from_device) {
+            (Some(r), _) => crate::list_body(r),
+            (None, Some((packed, name))) => {
+                eprintln!("provider ({}): {action}: from {name}, {:.1} MB packed", p.name, packed.len() as f64 / 1e6);
+                server = Some(name);
+                Box::new(flate2::read::GzDecoder::new(std::io::Cursor::new(packed)))
+            }
+            (None, None) => {
                 // Check the provider only if no account server can supply this list (Xtream's one-stream
                 // rule; M3U guides and the like have no such check).
                 let allowed = if p.kind != "XTREAM" {
@@ -1434,7 +1443,7 @@ impl Provider {
                     return Err("provider busy or unavailable; waiting to refresh".into());
                 }
                 let (agent, _) = self.agent(p, Duration::from_secs(15 * 60));
-                agent.get(&url).call().map_err(redact)?
+                crate::list_body(agent.get(&url).call().map_err(redact)?)
             }
         };
         let tmp = dir.join(format!("{action}.part"));
@@ -1442,7 +1451,7 @@ impl Provider {
             std::io::BufWriter::new(std::fs::File::create(&tmp).map_err(|e| e.to_string())?);
         // Hash while copying: the stamp costs no extra read of a tens-of-MB list.
         let job = shown_as(action).map(|t| crate::jobs::doing(t, server.as_deref().unwrap_or(&p.name)));
-        let mut reader = crate::jobs::Counted { inner: crate::list_body(resp).take(1 << 30), job: job.as_ref(), of: previous_bytes, read: 0 };
+        let mut reader = crate::jobs::Counted { inner: body.take(1 << 30), job: job.as_ref(), of: previous_bytes, read: 0 };
         let (bytes, hex) = copy_hashing(&mut reader, &mut out)
             .map_err(|e| format!("download cut off: {}", e.kind()))?;
         out.flush().map_err(|e| e.to_string())?;

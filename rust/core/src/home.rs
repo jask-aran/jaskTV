@@ -9,7 +9,7 @@ use crate::Core;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// A device not heard from for this long is no longer the keeper: two missed heartbeats.
 pub const GONE: Duration = Duration::from_secs(12);
@@ -191,6 +191,34 @@ pub fn page_of_another(core: &Core, page: &str, within: Duration) -> Option<Got>
     let mut all = core.lan.offers();
     all.sort_by(|(a, x), (b, y)| (y.slots, a).cmp(&(x.slots, b)));
     all.into_iter().take(3).find_map(|(id, _)| core.lan.ask(&id, &path, within))
+}
+
+/// Where a playlist's list is on this device, for another of the account's that has none: new enough to be of use.
+pub(crate) fn list_file(source: &str, action: &str) -> Option<std::path::PathBuf> {
+    if action == crate::provider::GUIDE { return None; }
+    CORE.get()?.upgrade()?.provider.file(source, action)
+}
+
+/// A playlist's list from another of the account's devices, packed, and whose it is, for a device that has none: over the
+/// home network that takes seconds, and the provider's one connection stays free. Just after signing in, the others get a
+/// moment to be found.
+pub(crate) fn list_of_another(source: &str, action: &str) -> Option<(Vec<u8>, String)> {
+    static SINCE: Mutex<Option<(u64, Instant)>> = Mutex::new(None);
+    if action == crate::provider::GUIDE { return None; }
+    // The first list is asked for while this core is still starting.
+    let asked = Instant::now();
+    while CORE.get().is_none() && asked.elapsed() < Duration::from_secs(5) { std::thread::sleep(Duration::from_millis(50)); }
+    let core = CORE.get()?.upgrade()?;
+    let epoch = core.link.sign_in_epoch();
+    let since = {
+        let mut s = SINCE.lock().unwrap();
+        match *s { Some((e, at)) if e == epoch => at, _ => { let now = Instant::now(); *s = Some((epoch, now)); now } }
+    };
+    while !core.lan.has_lender() {
+        if since.elapsed() > Duration::from_secs(8) || !core.lan.others() || core.link.sign_in_epoch() != epoch { return None; }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    core.lan.list(source, action)
 }
 
 /// The only things a linked device may ask for.

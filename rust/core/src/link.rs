@@ -1190,6 +1190,20 @@ impl Link {
         source: &str,
         mut take: impl FnMut(&serde_json::Value) -> usize,
     ) -> Result<(bool, usize), String> {
+        let mut added = 0;
+        let found = self.copy_part(device, addr, source, "tmdb", |chunk| added += take(chunk))?;
+        Ok((found, added))
+    }
+
+    /// Copies one part of [source] from a device on the home network, chunk by chunk. false: it doesn't have it.
+    pub(crate) fn copy_part(
+        &self,
+        device: Option<&str>,
+        addr: std::net::SocketAddr,
+        source: &str,
+        part: &str,
+        take: impl FnMut(&serde_json::Value),
+    ) -> Result<bool, String> {
         let (me, key) = {
             let s = self.saved.lock().unwrap();
             (
@@ -1200,11 +1214,7 @@ impl Link {
                     .ok_or("core has no account key")?,
             )
         };
-        let mut added = 0;
-        let found = jasktv_engine::lan::fetch(&key, &me, device, addr, source, "tmdb", |chunk| {
-            added += take(chunk)
-        })?;
-        Ok((found, added))
+        jasktv_engine::lan::fetch(&key, &me, device, addr, source, part, take)
     }
 
     /// Runs for the life of core: signs in when it isn't, then keeps its record current.
