@@ -1384,7 +1384,7 @@ fn scene_part(s: &State, part: &str, w: f32, h: f32) -> El {
             Some((o, page, sheet)) => ground.child(sources_sheet(s, &o.card, page, sheet, w, h, 0.0, 0.0)),
             None => ground,
         },
-        _ => ground.child(col().w_full().px(20.0).py(20.0).gap(12.0).children(s.watching.iter().take(5).enumerate().map(|(i, item)| keep_watching_row(s, item, i)))),
+        _ => ground.child(col().w_full().px(20.0).py(20.0).gap(12.0).children(s.watching.iter().take(5).enumerate().map(|(i, item)| keep_watching_row(s, item, i, w - 40.0)))),
     }
 }
 
@@ -2396,7 +2396,7 @@ fn sidebar(s: &State, h: f32) -> El {
         bar = bar.child(heading);
         for (i, w) in s.watching.iter().take(fits).enumerate() {
             if i > 0 { bar = bar.child(el().h(SPACE)); }
-            bar = bar.child(keep_watching_row(s, w, i));
+            bar = bar.child(keep_watching_row(s, w, i, page_start() - GAP - 20.0));
         }
     }
     let on = s.dest == Dest::Settings && s.searched.is_empty() && s.open.is_empty();
@@ -2862,11 +2862,12 @@ fn search_field(s: &State) -> El {
     r
 }
 
-fn keep_watching_row(s: &State, w: &Watching, i: usize) -> El {
+/// `room`: how wide it can be.
+fn keep_watching_row(s: &State, w: &Watching, i: usize, room: f32) -> El {
     // The sidebar narrows to 144-196pt: at those widths the 64pt thumb plus the 30pt play
     // button left the title ~2-50pt. Shed the play button first, then the thumb, so the
     // text keeps a readable share at every width (inner width = sidebar minus its px(10)).
-    let inner_w = (page_start() - GAP - 20.0).max(0.0);
+    let inner_w = room.max(0.0);
     let thumb_w = if inner_w >= 170.0 { Some(64.0) } else if inner_w >= 140.0 { Some(48.0) } else { None };
     let show_play = inner_w >= 140.0;
     let thumb = thumb_w.map(|tw| {

@@ -64,12 +64,14 @@ main, .half { display: grid; gap: var(--gap); }
 @property --tv-on { syntax: "<number>"; inherits: true; initial-value: 0; }
 @property --phone-on { syntax: "<number>"; inherits: true; initial-value: 0; }
 main { container-type: inline-size; }
-/* The first row takes the whole window. The rest stops growing, and stands in the middle. */
-main > :not(.hero), footer { width: 100%; max-width: calc(var(--max) - 2 * var(--gap)); margin-inline: auto; }
-.hero { --d: calc(var(--tall) * .58); --words: clamp(300px, 17cqw, 410px); --edge: clamp(24px, 2cqw, 56px); --all: calc(100cqw - var(--words) - var(--gap));
+/* The first row takes the whole window. The rest stands in from its sides, by as much of it on a small screen as on a large
+   one, until there's no room to spare; and it stops growing. */
+main > :not(.hero), footer { width: 100%; max-width: min(calc(var(--max) - 2 * var(--gap)), max(1180px, 76vw)); margin-inline: auto; }
+/* As tall as the tiles allow, or as leaves a laptop whole beside a phone and a piece of the TV: smaller on a small screen. */
+.hero { --d: min(var(--tall) * .58, (var(--all) - 15cqw - 4 * var(--edge)) / 2.052); --words: clamp(300px, 17cqw, 410px); --edge: clamp(24px, 2cqw, 56px); --all: calc(100cqw - var(--words) - var(--gap));
   --phone-own: calc((var(--d) - 20px) * 412 / 892 + 20px + 2 * var(--edge)); --phone: calc(var(--phone-own) + var(--phone-on) * (var(--d) + 2 * var(--edge) - var(--phone-own)));
-  --rest: calc(var(--all) - 2 * var(--gap) - var(--phone)); --pc-own: calc(var(--rest) * .43); --most: calc(var(--rest) - 150px);
-  --pc: calc(var(--pc-own) + var(--pc-on) * (min((var(--d) - 31px) * 1240 / 780 + 24px + 2 * var(--edge), var(--most)) - var(--pc-own)) + var(--tv-on) * (var(--rest) - min((var(--d) - 12px) * 16 / 9 + 12px + 2 * var(--edge), var(--most)) - var(--pc-own)));
+  --rest: calc(var(--all) - 2 * var(--gap) - var(--phone)); --pc-own: calc(var(--rest) * .43); --most: calc(var(--rest) - 15cqw); --most-tv: calc(var(--rest) - 13cqw);
+  --pc: calc(var(--pc-own) + var(--pc-on) * (min((var(--d) - 31px) * 1240 / 780 + 24px + 2 * var(--edge), var(--most)) - var(--pc-own)) + var(--tv-on) * (var(--rest) - min((var(--d) - 12px) * 16 / 9 + 12px + 2 * var(--edge), var(--most-tv)) - var(--pc-own)));
   --telly: calc(var(--rest) - var(--pc)); --room: var(--tall);
   display: grid; gap: var(--gap); grid-template-columns: var(--words) var(--pc) var(--telly) var(--phone); height: var(--tall); min-height: 576px; }
 .hero[data-room=desktop] { --pc-on: 1; } .hero[data-room=tv] { --tv-on: 1; } .hero[data-room=phone] { --phone-on: 1; }
@@ -106,7 +108,7 @@ h1 { margin-top: 38px; font-size: clamp(34px, 13.6cqw, 48px); line-height: 1.06;
 .hero .screen:not(.drawn) { background: #000 0 0 / 100% 100% no-repeat; } .hero .window:not(.drawn) { background-image: url(devices/first-desktop.webp); } .hero .tv:not(.drawn) { background-image: url(devices/first-tv.webp); } .hero .phone:not(.drawn) { background-image: url(devices/first-phone.webp); }
 .hero .screen canvas { transition: opacity .7s .15s; } .hero .aside canvas { opacity: .34; transition: opacity .6s; }
 /* Which device it is, and the way in to it. */
-.who { position: absolute; z-index: 2; left: var(--edge); bottom: 57px; display: flex; align-items: center; gap: 14px; }
+.who { position: absolute; z-index: 2; left: var(--edge); right: 10px; bottom: 57px; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; }
 .who button { padding: 7px 16px 8px; border-radius: 99px; font-size: 16px; line-height: 1.25; white-space: nowrap; background: rgb(255 255 255 / .15); transition: background .15s; } .who button:hover { background: rgb(255 255 255 / .26); }
 .who small { display: none; font-size: 15px; color: rgb(255 255 255 / .72); }
 /* One taken over has the room of all three, and the others wait behind it, no smaller, so nothing in them changes. */
@@ -127,6 +129,9 @@ h1 { margin-top: 38px; font-size: clamp(34px, 13.6cqw, 48px); line-height: 1.06;
 .pad .back::before { content: ""; width: 9px; height: 7px; border: solid currentColor; border-width: 1.5px 1.5px 1.5px 0; border-radius: 0 6px 6px 0; } .pad .back::after { content: ""; position: absolute; left: calc(50% - 6px); top: calc(50% - 6px); width: 5px; height: 5px; border: solid currentColor; border-width: 1.5px 0 0 1.5px; rotate: -45deg; }
 .pad .menu::before { content: ""; width: 11px; height: 8px; border: solid currentColor; border-width: 1.5px 0; background: linear-gradient(currentColor 0 0) 50% / 100% 1.5px no-repeat; }
 .pad:not([inert]) { --line: rgb(255 255 255 / .62); color: #fff; } .pad:not([inert]) button:hover:not(.on) { background: rgb(255 255 255 / .16); }
+.show .pad { --p: clamp(56px, 4.200vw, 98px); }
+/* It would lie over the TV's name, where another has the room. */
+@media (min-width: 801px) and (max-width: 2100px) { .hero:is([data-room=desktop], [data-room=phone]):not(.using) .pad { opacity: 0; } }
 .pad button.on { background: rgb(255 255 255 / .94); color: #101112; box-shadow: 0 0 22px rgb(255 255 255 / .35); transition: none; }
 /* Taken over, it keeps its place under the TV, which leaves it the room. */
 .hero .taken .screen.tv { --d: min(var(--room) * .72, (var(--all) - 96px) / var(--shape)); --mid: 42%; }
@@ -134,14 +139,15 @@ h1 { margin-top: 38px; font-size: clamp(34px, 13.6cqw, 48px); line-height: 1.06;
 .taken .who { bottom: 20px; } .taken .who button { background: var(--ink); color: #101112; } .taken .who small { display: block; }
 
 /* The library close up, lying back into the dark. */
-.films { min-height: var(--tall); background: #060607; display: grid; grid-template-rows: auto 1fr; }
+.films { min-height: min(var(--tall), max(640px, 47.500vw)); background: #060607; display: grid; grid-template-rows: auto 1fr; }
 .films .copy { position: relative; z-index: 2; padding: var(--inset) var(--inset) 0; box-sizing: content-box; }
 .slab { position: relative; min-height: 420px; perspective: 1500px; perspective-origin: 50% 0; }
 .slab .screen { left: 4%; top: 2%; width: 104%; aspect-ratio: 1240 / 780; border-radius: 14px; box-shadow: 0 0 0 1px rgb(255 255 255 / .2); transform-origin: 40% 0; transform: rotateX(40deg) rotateZ(-13deg) scale(1.08); }
 .slab::after { content: ""; position: absolute; z-index: 1; inset: -160px 0 0; pointer-events: none; background: linear-gradient(#060607 150px, transparent 330px 66%, #060607), linear-gradient(90deg, transparent 70%, rgb(6 6 7 / .85)); }
 
 /* Half and half: a device in its own light, and what it's for. */
-.half { min-height: min(var(--tall), 860px); }
+/* As tall for their width on a small screen as on a large one. */
+.half { min-height: min(var(--tall), 860px, max(540px, 35vw)); }
 .show { container-type: size; min-height: 420px; background: #14171c var(--wall) center / cover; }
 .show .screen { inset: 0; margin: auto; } .show .tv { width: 80cqw; height: 45cqw; } .show .window { width: 78cqw; height: calc(78cqw * 780 / 1240); }
 .beside { display: grid; align-content: center; padding: var(--inset); }

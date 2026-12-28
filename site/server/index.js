@@ -36,7 +36,7 @@ export default {
     if (url.pathname === "/site/app/app_bg.wasm") return packed(request, env);
     if (path === url.pathname) return piece(request, await env.ASSETS.fetch(request));
     if (request.method !== "GET") return new Response("", { status: 405 });
-    if (!/^i\/(teamlogos|leaguelogos)\/[\w./-]+\.png$/.test(path) || path.includes("..")) return new Response("", { status: 404 });
+    if (!/^i\/(espn\/)?(teamlogos|leaguelogos)\/[\w./-]+\.png$/.test(path) || path.includes("..")) return new Response("", { status: 404 });
     const key = new Request(url.origin + url.pathname), had = await caches.default.match(key);
     if (had) return had;
     const made = await badge(path).catch(() => new Response("", { status: 502 }));

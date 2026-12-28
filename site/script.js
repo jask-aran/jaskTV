@@ -92,7 +92,10 @@ class Hand {
   }
   place() { if (this.mark) this.mark.style.transform = `translate(${this.x}px, ${this.y}px)`; }
   /** Waits, for as long as it's paused too. */
-  async rest(ms) { for (let t = performance.now(), left = ms; left > 0 || paused; ) { if (!this.there()) throw new Left(); if (chosen && hero.contains(this.canvas)) throw new Skip(); await new Promise(requestAnimationFrame); const n = performance.now(); if (!paused) left -= Math.min(100, n - t); t = n; } }
+  async rest(ms) { for (let t = performance.now(), left = ms; left > 0 || paused; ) { if (paused) this.lift(); if (!this.there()) throw new Left(); if (chosen && hero.contains(this.canvas)) throw new Skip(); await new Promise(requestAnimationFrame); const n = performance.now(); if (!paused) left -= Math.min(100, n - t); t = n; } }
+  /** Down, and up again, once each: held down while the story is paused, a finger would open what holding does. */
+  put() { this.held = true; this.mark?.classList.add("down"); this.send("pointerdown", { button: 0, buttons: 1, pressure: 0.5 }); }
+  lift() { if (!this.held) return; this.held = false; this.send("pointerup", { button: 0 }); this.mark?.classList.remove("down"); }
   /** Calls `f` each frame with how far along it is, starting and ending gently. */
   async glide(ms, f) { let last = 0; for (let at = 0, t = performance.now(); last < 1; ) { await this.rest(1); const n = performance.now(); at += Math.min(50, n - t); t = n; const p = Math.min(1, at / ms), e = p * p * (3 - 2 * p); f(e, e - last); last = p < 1 ? e : 1; } }
   send(type, more = {}) {
@@ -153,18 +156,17 @@ class Hand {
     if (!this.on) return;
     let at;
     for (let i = 0; i < 4; i++) { at = await this.find(this.on); if (!at) return; if (Math.hypot(at.x - this.x, at.y - this.y) < 3) break; await this.to(at.x, at.y, 160); }
-    this.mark?.classList.add("down"); this.send("pointerdown", { button: 0, buttons: 1, pressure: 0.5 });
+    this.put();
     // Whoever takes over meanwhile doesn't find it held down.
-    try { await this.rest(90); } finally { this.send("pointerup", { button: 0 }); this.mark?.classList.remove("down"); }
+    try { await this.rest(90); } finally { this.lift(); }
   }
   /** Scrolls the page by so many points: a wheel under the pointer, or a finger. */
   async scroll(by, ms = 1100) {
     if (!this.touch) { this.send("pointermove"); return this.glide(ms, (_, step) => this.send("wheel", { deltaY: by * step, deltaMode: 0 })); }
     const { clientWidth: w, clientHeight: h } = this.canvas, from = by > 0 ? h * 0.74 : h * 0.36, far = Math.min(Math.abs(by), h * 0.42) * Math.sign(by);
-    this.x = w * 0.62; this.y = from; this.place(); this.mark.classList.add("down");
-    this.send("pointerdown", { button: 0, buttons: 1, pressure: 0.5 });
-    try { await this.glide(460, (e) => { this.y = from - far * e; this.place(); this.send("pointermove", { buttons: 1, pressure: 0.5 }); }); }
-    finally { this.send("pointerup", { button: 0 }); this.mark.classList.remove("down"); }
+    this.x = w * 0.62; this.y = from; this.place(); this.put();
+    try { await this.glide(460, (e) => { this.y = from - far * e; this.place(); if (this.held) this.send("pointermove", { buttons: 1, pressure: 0.5 }); }); }
+    finally { this.lift(); }
     await this.rest(ms - 460);
   }
   /** Puts a TV's highlight on a component, by its key, as if that button had got it there. */
@@ -219,20 +221,20 @@ const middle = (h) => h.to(h.canvas.clientWidth * 0.5, h.canvas.clientHeight * 0
 const PARTS = [
   { id: "home", at: "home", s: 5.5, by: ["desktop", "desktop"], says: "Everything you have and everything you’re watching, on one page" },
   { id: "films", at: "home", s: 6, by: ["tv", "tv"], says: "Your films, wherever they come from" },
-  { id: "shows", at: "movies", s: 6, by: ["phone", "phone"], says: "Shows you’ve saved, and new ones to discover" },
-  { id: "week", at: "shows", s: 3.5, by: ["tv", "tv"], says: "This week’s games, with the scores as they happen", game: true },
+  { id: "discover", at: "movies", s: 11, by: ["tv", "phone"], says: "Discover new films and shows" },
+  { id: "week", at: "movies", s: 3.5, by: ["tv", "tv"], says: "This week’s games, with the scores as they happen", game: true },
   { id: "game", at: "live", s: 8.5, by: ["desktop", "phone"], says: "Open one for the score, the stats and the table", room: "desktop", game: true },
   { id: "stream", at: "live", s: 7.5, by: ["desktop", "phone"], says: "Go straight from a game to its stream", room: "desktop", next: true },
   { id: "season", at: "live", s: 10, by: ["tv", "tv"], says: "Every league’s season, side by side", room: "tv", game: true },
   { id: "races", at: "live:season", s: 9, by: ["tv", "tv"], says: "Open one for every race", room: "tv", game: true },
   { id: "now", at: "live", s: 9.5, by: ["desktop", "phone"], says: "What’s on now, on all your channels", room: "desktop" },
-  { id: "search", at: "live:tv", s: 11, by: ["phone", "phone"], says: "One search finds it, wherever it’s kept" },
+  { id: "search", at: "live:tv", s: 11, by: ["phone", "phone"], says: "One search finds it all" },
   { id: "library", at: "live:tv", s: 4, by: ["desktop", "desktop"], says: "The films and shows on your own media server", room: "desktop" },
   { id: "sources", at: "library", s: 14, by: ["desktop", "phone"], says: "Every copy you have: your server, Jellyfin, playlists and add-ons", room: "desktop" },
   // Then apart: one film, started on the computer, moved to the TV, run from the phone, and taken along.
   { id: "computer", at: `title:${FILM}`, s: 9.5, by: ["desktop", "desktop"], says: "Start watching on your computer…", room: "desktop", lit: ["desktop"] },
   { id: "tv", after: "computer", s: 3, by: ["tv", "tv"], says: "…keep going on your TV…", room: "tv", lit: ["tv"] },
-  { id: "phone", after: "computer", s: 12, by: ["phone", "phone"], says: "…controlled from your phone…", room: "tv", lit: ["tv", "phone"] },
+  { id: "phone", after: "computer", s: 9.5, by: ["phone", "phone"], says: "…controlled from your phone…", room: "tv", lit: ["tv", "phone"] },
   { id: "along", after: "computer", s: 8.5, by: ["phone", "phone"], says: "…and take it with you", room: "phone", lit: ["phone"] },
 ];
 /** Each section's screens, over and over. */
@@ -254,7 +256,16 @@ const STORIES = {
         await down("home-recent");
       },
       async films() { await press(PAGE.movies, { go: "movies" }); await down("seeall-0-server-recent"); },
-      async shows() { await press(PAGE.shows, { go: "shows" }); await down("discovery"); },
+      // Each on its own: a computer down the films, a TV down the shows, and a phone into the one at the front.
+      async discover() {
+        await step(async (h) => { await h.bring("hero-0", 0.12, 2200); await h.rest(1500); await h.scroll(320, 2200); await h.rest(1000); await h.scroll(320, 2200); },
+          async (h) => { await h.aim(PAGE.shows, "Up"); await h.key("OK"); await h.rest(1100); await h.keys("Down Down Down Down Down Right Right Right", 900); },
+          async (h) => {
+            // A finger gets less far at a time, and what's far down isn't there yet.
+            for (let i = 0; i < 5; i++) { if (await h.where("hero-0")) await h.bring("hero-0", 0.2, 1000); else await h.scroll(360, 900); }
+            await h.rest(900); await h.press("hero-0"); await h.rest(1900); await h.scroll(260, 1500); await h.rest(700); await h.key("Back");
+          }, 900);
+      },
       week: () => press(PAGE.live, { go: "live", after: 2600 }),
       async game() {
         if (!navigator.connection?.saveData) fetch(CLIP).then((r) => r.blob()).catch(() => {});
@@ -336,9 +347,8 @@ const STORIES = {
       tv: () => tv.rest(3000),
       async phone() {
         await phone.rest(500); await phone.press("nav-devices"); await phone.rest(1000); await phone.press(`remote-${tv.id}`); await phone.over("remote-playPause-0");
-        // Stopped, gone on with, and taken back, each where the film has something to see.
-        await phone.rest(Math.max(600, 15_500 - (performance.now() - began))); await phone.tap(); await phone.rest(1700); await phone.tap(); await phone.rest(500);
-        await phone.over("remote-seek--10000"); await phone.rest(1900); await phone.tap(); await phone.rest(2200);
+        // Stopped and gone on with, where the film has something to see.
+        await phone.rest(Math.max(600, 15_500 - (performance.now() - began))); await phone.tap(); await phone.rest(1900); await phone.tap(); await phone.rest(2000);
         await phone.press("devices-back"); await phone.rest(700);
       },
       async along() {
