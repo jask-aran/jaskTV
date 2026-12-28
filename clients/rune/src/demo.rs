@@ -6,7 +6,7 @@
 use std::cell::{Cell, RefCell};
 
 use rune::{App, AppHandle, Tx};
-use wasm_bindgen::prelude::wasm_bindgen;
+use wasm_bindgen::{prelude::wasm_bindgen, JsValue};
 
 use crate::{Card, Dest, State};
 
@@ -139,7 +139,8 @@ pub fn scene_take(id: String, taken: bool) {
 
 /// Does one thing in a scene: goes to a page (`go`), or
 /// "next:<key>" / "previous:<key>", the highlight one along inside that; "focus:<key>", the highlight there;
-/// "scroll:<points>", the page down to there; "across:<key>:<points>", a shelf along to there; "back"; "full", in and out of full screen.
+/// "scroll:<points>", the page down to there; "across:<key>:<points>", a shelf along to there; "type:<text>", that in the
+/// search field, or nothing; "back"; "full", in and out of full screen.
 #[wasm_bindgen]
 pub fn scene_do(id: String, what: String) {
     with(&id, move |s, tx| {
@@ -154,6 +155,8 @@ pub fn scene_do(id: String, what: String) {
             "across" => if let Some((key, Ok(x))) = rest.rsplit_once(':').map(|(k, x)| (k, x.parse())) {
                 tx.scroll_to_glide(key, x, 0.0, rune::ScrollGlide::new().pre_jump(false))
             },
+            // The app looks for it when it next wakes, as a key pressed would have woken it.
+            "type" => { s.query = rune::TextEdit::new(rest); tx.wake_after(std::time::Duration::from_millis(10)); }
             "back" => s.back(tx),
             "full" => { tx.instant(); s.set_full_screen(!s.fullscreen, tx); }
             _ => go(s, tx, &what),
@@ -167,21 +170,41 @@ pub fn scene_do(id: String, what: String) {
 /// is. One the page has scrolled past still has a place, outside the canvas.
 #[wasm_bindgen]
 pub fn scene_find(id: String, key: String) -> js_sys::Promise {
-    // What answers can't cross to the app, which is only handed its number.
-    thread_local! { static ASKED: RefCell<(u32, std::collections::HashMap<u32, js_sys::Function>)> = RefCell::default(); }
-    js_sys::Promise::new(&mut |yes, _| {
-        let n = ASKED.with(|a| { let mut a = a.borrow_mut(); a.0 = a.0.wrapping_add(1); let n = a.0; a.1.insert(n, yes); n });
-        let key = key.clone();
-        with(&id, move |s, tx| {
-            let nth = key.strip_prefix("watching:").and_then(|n| n.parse::<usize>().ok());
-            let key = nth.and_then(|n| s.watching.get(n).map(|w| format!("{}-episode", crate::ui::watching_key(w, n)))).unwrap_or(key);
-            tx.read_presented::<State>(key, move |_, drawn, _| {
-            let Some(yes) = ASKED.with(|a| a.borrow_mut().1.remove(&n)) else { return };
-            let at = drawn.filter(|(_, seen)| *seen > 0.3).map_or(wasm_bindgen::JsValue::UNDEFINED, |(r, _)| js_sys::Array::from_iter(r.iter().map(|x| wasm_bindgen::JsValue::from_f64(f64::from(*x)))).into());
-            yes.call1(&wasm_bindgen::JsValue::UNDEFINED, &at).ok();
-            });
+    asked(&id, move |s, tx, n| tx.read_presented::<State>(named(s, key), move |_, drawn, _| {
+        let at = drawn.filter(|(_, seen)| *seen > 0.3).map_or(JsValue::UNDEFINED, |(r, _)| js_sys::Array::from_iter(r.iter().map(|x| JsValue::from_f64(f64::from(*x)))).into());
+        answered(n, &at);
+    }))
+}
+
+/// Whether a press at that point of a scene, in its canvas's own points, would be the component keyed `key`'s, or something's
+/// inside it: not a bar's or a sheet's that lies over it.
+#[wasm_bindgen]
+pub fn scene_hits(id: String, key: String, x: f32, y: f32) -> js_sys::Promise {
+    asked(&id, move |s, tx, n| {
+        let key = named(s, key);
+        tx.element_at_with::<State>(x, y, rune::Pick::new().interactive(true), move |_, hit, _| {
+            answered(n, &JsValue::from_bool(hit.is_some_and(|h| h.path().split('/').any(|part| part == key))));
         });
     })
+}
+
+fn named(s: &State, key: String) -> String {
+    let nth = key.strip_prefix("watching:").and_then(|n| n.parse::<usize>().ok());
+    nth.and_then(|n| s.watching.get(n).map(|w| format!("{}-episode", crate::ui::watching_key(w, n)))).unwrap_or(key)
+}
+
+// What answers the page can't cross to the app, which is only handed its number.
+thread_local! { static ASKED: RefCell<(u32, std::collections::HashMap<u32, js_sys::Function>)> = RefCell::default(); }
+/// Asks a scene's app something, which `answered` answers.
+fn asked(id: &str, ask: impl FnOnce(&mut State, &mut Tx, u32) + Send + 'static) -> js_sys::Promise {
+    let mut ask = Some(ask);
+    js_sys::Promise::new(&mut |yes, _| {
+        let n = ASKED.with(|a| { let mut a = a.borrow_mut(); a.0 = a.0.wrapping_add(1); let n = a.0; a.1.insert(n, yes); n });
+        if let Some(ask) = ask.take() { with(id, move |s, tx| ask(s, tx, n)); }
+    })
+}
+fn answered(n: u32, what: &JsValue) {
+    if let Some(yes) = ASKED.with(|a| a.borrow_mut().1.remove(&n)) { yes.call1(&JsValue::UNDEFINED, what).ok(); }
 }
 
 /// A launch option by the name its environment variable has on a computer: `?layout=tv` is `TV`.

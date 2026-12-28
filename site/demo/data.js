@@ -61,7 +61,7 @@ const stillOf = (t, e) => (t.slug === "caminandes" ? [art("cam1", "b"), art("cam
 const LIBRARY = {
   watching: [watching(by.Charge, CHARGE_AT / CHARGE, "3 min left"), watching(by["Sprite Fright"], 0.3, "7 min left"), watching(by.Sintel, 0.4, "9 min left"), watching(by.Caminandes, 0, null, 2), watching(by["Cosmos Laundromat"], 0.2, "10 min left")],
   watchlist: cards(["Interstellar", "Violet Evergarden", "Spring", "The Godfather", "Agent 327: Operation Barbershop", "SPY x FAMILY", "Wing It!", "Oppenheimer", "Mob Psycho 100", "Big Buck Bunny", "Vinland Saga"]),
-  owned: cards(["Coffee Run", "Vinland Saga", "Tears of Steel", "Pulp Fiction", "Elephants Dream", "Attack on Titan", "The Dark Knight", "Cosmos Laundromat", "House", "The Daily Dweebs", "Glass Half"]),
+  owned: cards(["Vinland Saga", "Charge", "Coffee Run", "Tears of Steel", "Pulp Fiction", "Elephants Dream", "Attack on Titan", "The Dark Knight", "Cosmos Laundromat", "House", "The Daily Dweebs", "Glass Half"]),
 };
 
 const ref = (t) => ({ tmdb: t.tmdb, movie: !t.show, title: t.title, year: t.year, poster: posterOf(t), rating: t.rating });
@@ -100,9 +100,10 @@ const today = (g) => g.start >= midnight.getTime() && g.start < midnight.getTime
 let week; const GAMES = () => (week ??= kept("week", (g) => g.games()).then((got) => {
   const listings = (got?.listings ?? []).map((g, i) => ({ ...g, ways: shownOn(g, i) })), sports = got?.sports ?? [];
   const worth = (g) => (g.on ? 0 : today(g) ? (g.finished ? 2 : 1) : g.finished ? 4 : 3);
-  // Of those that are over, the latest of a sport with every player's numbers.
+  // Of those that are over, the first of a sport with every player's numbers, which is near the top of the week.
+  const order = (g) => sports.findIndex((s) => s.key === g.sport);
   const told = (g) => (["nfl", "nba", "mlb"].includes(g.sport) ? 0 : 1);
-  const open = [...listings].filter((g) => g.event.sides.length === 2).sort((a, b) => worth(a) - worth(b) || (a.finished ? told(a) - told(b) || b.start - a.start : a.start - b.start));
+  const open = [...listings].filter((g) => g.event.sides.length === 2).sort((a, b) => worth(a) - worth(b) || (a.finished ? told(a) - told(b) : 0) || order(a) - order(b) || a.start - b.start);
   // Two, of different sports where there are.
   const first = open[0], second = open.find((g) => g.sport !== first?.sport) ?? open[1];
   // Asked again next time, where nothing came.

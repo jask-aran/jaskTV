@@ -7618,8 +7618,65 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     changed
 }
 
+/// Takes up what's typed in the search field at once, but waits for a pause in typing before asking core.
+fn poll_search(s: &mut State, now: f64, tx: &mut Tx) -> bool {
+    let q = s.query.text.trim().to_string();
+    let mut changed = false;
+    if q != s.searched {
+        // A fresh search (typed from an empty query) starts from this destination's filters;
+        // editing an existing query keeps any chip changes made on the results page.
+        let fresh_search = s.searched.is_empty() && !q.is_empty() && !s.dest.is_live_page();
+        s.searched = q.clone();
+        s.images.on_route_change();
+        if fresh_search {
+            match s.dest {
+                Dest::Movies => { s.search_scope = 0; s.search_type = 1; }
+                Dest::Shows => { s.search_scope = 0; s.search_type = 2; }
+                Dest::Library => { s.search_scope = 1; s.search_type = 0; }
+                _ => { s.search_scope = 0; s.search_type = 0; }
+            }
+        }
+        s.search_generation = s.search_generation.wrapping_add(1);
+        s.search_due = None;
+        net::cancel_search();
+        s.results = None;
+        s.bump_listing_rev();
+        // A new search leaves any open title page (and its show overview) behind.
+        s.dismiss_show_sources();
+        if s.dest.is_live_page() {
+            s.open.clear();
+            s.live.set_search(q);
+        } else if !q.is_empty() {
+            s.open.clear();
+            s.live.set_search(String::new());
+            s.search_due = Some(now + 0.2);
+        }
+        // Search state just changed: an engaged search holds the TV bar at full
+        // opacity, a cleared one lets its scroll dim apply again (desktop title fade
+        // is scroll-only; phone never dims).
+        s.sync_desktop_header();
+        changed = true;
+    }
+    if let Some(due) = s.search_due {
+        if now >= due {
+            s.search_due = None;
+            let generation = s.search_generation;
+            net::get(&s.handle, &format!("/api/search?q={}", enc(&s.searched)), move |s: &mut State, r: Result<Vec<Card>, String>, _| {
+                if s.search_generation != generation { return; }
+                // Not "nothing matches": it wasn't looked for. Again in a moment.
+                let Ok(found) = r else { s.search_due = Some(s.clock + 3.0); return };
+                s.results = Some(found);
+                s.bump_listing_rev();
+            });
+        } else {
+            tx.wake_after(std::time::Duration::from_secs_f64(due - now));
+        }
+    }
+    changed
+}
+
 /// `poll_inner` for a scene of the website's that is only watched (demo.rs): its pictures, what Live TV shows, and its film.
-/// There is no account, server, download, search or held button to look after, so when nothing moves nothing wakes it.
+/// There is no account, server, download or held button to look after, so when nothing moves nothing wakes it.
 #[cfg(all(target_arch = "wasm32", feature = "demo"))]
 fn poll_scene(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     s.clock = now;
@@ -7636,6 +7693,7 @@ fn poll_scene(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let focus = tx.focused().map(str::to_owned);
     if focus != s.last_focus_key { s.last_focus_key = focus; s.sync_tv_bar_opacity(); }
     if s.dest.is_live_page() && s.play.is_none() { changed |= s.poll_live(tx); }
+    changed |= poll_search(s, now, tx);
     // Another screen's remote works here, though the browser has its keyboard elsewhere.
     if devices::linked() { s.devices.focused = true; devices::poll(s, tx); }
     let Some(p) = &mut s.play else { return changed };
@@ -8150,8 +8208,6 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         tx.wake_after(std::time::Duration::from_secs(1));
         if now - s.downloads_at >= 1.0 { s.load_downloads(); }
     }
-    // Apply search text immediately, but wait for a pause in typing before asking core.
-    let q = s.query.text.trim().to_string();
     if let Some((jcode, _, deadline)) = s.join_showing.clone() {
         if now > deadline {
             s.join_showing = None;
@@ -8221,41 +8277,7 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             tx.wake_after(std::time::Duration::from_millis(120));
         }
     }
-    if q != s.searched {
-        // A fresh search (typed from an empty query) starts from this destination's filters;
-        // editing an existing query keeps any chip changes made on the results page.
-        let fresh_search = s.searched.is_empty() && !q.is_empty() && !s.dest.is_live_page();
-        s.searched = q.clone();
-        s.images.on_route_change();
-        if fresh_search {
-            match s.dest {
-                Dest::Movies => { s.search_scope = 0; s.search_type = 1; }
-                Dest::Shows => { s.search_scope = 0; s.search_type = 2; }
-                Dest::Library => { s.search_scope = 1; s.search_type = 0; }
-                _ => { s.search_scope = 0; s.search_type = 0; }
-            }
-        }
-        s.search_generation = s.search_generation.wrapping_add(1);
-        s.search_due = None;
-        net::cancel_search();
-        s.results = None;
-        s.bump_listing_rev();
-        // A new search leaves any open title page (and its show overview) behind.
-        s.dismiss_show_sources();
-        if s.dest.is_live_page() {
-            s.open.clear();
-            s.live.set_search(q);
-        } else if !q.is_empty() {
-            s.open.clear();
-            s.live.set_search(String::new());
-            s.search_due = Some(now + 0.2);
-        }
-        // Search state just changed: an engaged search holds the TV bar at full
-        // opacity, a cleared one lets its scroll dim apply again (desktop title fade
-        // is scroll-only; phone never dims).
-        s.sync_desktop_header();
-        changed = true;
-    }
+    changed |= poll_search(s, now, tx);
     // A page whose request failed (core still reading the playlists, say) said "Loading…" for good.
     if let Some(at) = s.page_retry {
         if now >= at {
@@ -8267,21 +8289,6 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             }
         } else {
             tx.wake_after(std::time::Duration::from_secs_f64(at - now));
-        }
-    }
-    if let Some(due) = s.search_due {
-        if now >= due {
-            s.search_due = None;
-            let generation = s.search_generation;
-            net::get(&s.handle, &format!("/api/search?q={}", enc(&s.searched)), move |s: &mut State, r: Result<Vec<Card>, String>, _| {
-                if s.search_generation != generation { return; }
-                // Not "nothing matches": it wasn't looked for. Again in a moment.
-                let Ok(found) = r else { s.search_due = Some(s.clock + 3.0); return };
-                s.results = Some(found);
-                s.bump_listing_rev();
-            });
-        } else {
-            tx.wake_after(std::time::Duration::from_secs_f64(due - now));
         }
     }
     // Rotate only while the discovery hero is on screen. Browsing shelves keeps its palette stable.
