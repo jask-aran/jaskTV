@@ -1507,10 +1507,12 @@ impl Link {
             .device_id
             .clone()
             .unwrap_or_default();
+        let taken = match self.share_port() { 0 => None, port => Some((lan_addresses(), port)) };
         let synced = self.synced.lock().unwrap();
+        let gone = taken.map(|(here, port)| replaced(&synced.shared, &here, port)).unwrap_or_default();
         let mut records = Vec::new();
         for ((coll, id), rec) in &synced.shared {
-            if coll != "core" || *id == me {
+            if coll != "core" || *id == me || gone.contains(id) {
                 continue;
             }
             let secret = rec["secret"].as_str().unwrap_or("").to_string();
@@ -2257,6 +2259,7 @@ impl Link {
             "secret": secret,
             "capabilities": capabilities(&self.role),
         });
+        self.clear_replaced(client, &token, &key, clock, port);
         let held = self
             .synced
             .lock()
@@ -2317,6 +2320,30 @@ impl Link {
         let email = self.saved.lock().unwrap().email.clone().unwrap_or_default();
         self.set_status(Status::SignedIn { email });
         Ok(())
+    }
+
+    /// The records of servers that were at this one's address before it: they aren't there any more, and whoever asks
+    /// them gets this one, which knows nothing of their secret. One that starts again writes its record anew.
+    fn clear_replaced(&self, client: &AccountClient, token: &str, key: &AccountKey, clock: &StampClock, port: u16) {
+        let here = if self.advertise.is_empty() { lan_addresses() } else { self.advertise.clone() };
+        let old: Vec<(String, String)> = {
+            let synced = self.synced.lock().unwrap();
+            replaced(&synced.shared, &here, port).into_iter()
+                .filter(|id| Some(id) != self.saved.lock().unwrap().device_id.as_ref())
+                .map(|id| { let held = synced.stamps.get(&("core".to_string(), id.clone())).cloned().unwrap_or_default(); (id, held) }).collect()
+        };
+        for (id, held) in old {
+            let stamp = clock.next_after(&held);
+            let Ok(result) = client.records_put(token, &[records::seal(key, "core", &id, &stamp, None)]) else { return };
+            clock.observe_server(result.now);
+            let mut synced = self.synced.lock().unwrap();
+            Self::advance_own(&mut synced, &result);
+            if !result.accepted.is_empty() {
+                eprintln!("jasktv-core: another server was at this address before; its record is gone from the account");
+                synced.shared.remove(&("core".to_string(), id.clone()));
+                synced.stamps.insert(("core".to_string(), id), stamp);
+            }
+        }
     }
 
     /// An app that was a server and isn't one now: the other devices no longer look for it.
@@ -2697,6 +2724,14 @@ pub(crate) fn now_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+/// The servers in the account whose records say they are at `here`, on `port`.
+fn replaced<'a>(shared: impl IntoIterator<Item = (&'a (String, String), &'a serde_json::Value)>, here: &[String], port: u16) -> Vec<String> {
+    shared.into_iter().filter(|((coll, _), rec)| {
+        let at: Vec<&str> = rec["addresses"].as_array().into_iter().flatten().filter_map(serde_json::Value::as_str).collect();
+        coll == "core" && rec["port"].as_i64().unwrap_or(7000) == i64::from(port) && !at.is_empty() && at.iter().any(|a| here.iter().any(|h| h == a))
+    }).map(|((_, id), _)| id.clone()).collect()
 }
 
 pub fn device_name() -> String {
