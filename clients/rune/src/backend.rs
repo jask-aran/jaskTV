@@ -147,6 +147,9 @@ pub trait Backend {
     /// than retrying or trying another engine.
     fn engine_unsupported(&self) -> bool { false }
 
+    /// Width over height of the picture as it comes, once known, for an engine that shapes it itself.
+    fn picture_aspect(&self) -> Option<f32> { None }
+
     /// The Settings fill preference: true crops to fill, false letterboxes. Default no-op for
     /// engines without a fill mode; exo maps it to its layout resize mode (ZOOM/FIT).
     fn set_fill(&self, _fill: bool) {}

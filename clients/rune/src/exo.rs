@@ -659,6 +659,11 @@ impl Backend for Exo {
         if speed > 0.0 { crate::android::exo_set_speed(self.generation, speed as f32); }
     }
 
+    fn picture_aspect(&self) -> Option<f32> {
+        let s = self.snap();
+        (s.live && s.video_w > 0 && s.video_h > 0).then(|| s.video_w as f32 / s.video_h as f32)
+    }
+
     fn set_fill(&self, fill: bool) {
         crate::android::exo_set_fill(self.generation, fill);
     }

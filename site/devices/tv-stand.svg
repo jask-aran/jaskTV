@@ -1,12 +1,14 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 60">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 74">
   <defs>
-    <linearGradient id="neck" x2="0" y2="1"><stop stop-color="#050506"/><stop offset=".55" stop-color="#17181a"/><stop offset="1" stop-color="#232427"/></linearGradient>
-    <linearGradient id="round"><stop stop-color="#000" stop-opacity=".6"/><stop offset=".12" stop-color="#000" stop-opacity=".1"/><stop offset=".5" stop-color="#fff" stop-opacity=".04"/><stop offset=".88" stop-color="#000" stop-opacity=".1"/><stop offset="1" stop-color="#000" stop-opacity=".6"/></linearGradient>
-    <linearGradient id="plate" x2="0" y2="1"><stop stop-color="#8e9196"/><stop offset=".12" stop-color="#5b5e63"/><stop offset=".55" stop-color="#3a3c40"/><stop offset="1" stop-color="#1b1c1e"/></linearGradient>
-    <linearGradient id="sides"><stop stop-color="#000" stop-opacity=".55"/><stop offset=".06" stop-color="#000" stop-opacity="0"/><stop offset=".5" stop-color="#fff" stop-opacity=".1"/><stop offset=".94" stop-color="#000" stop-opacity="0"/><stop offset="1" stop-color="#000" stop-opacity=".55"/></linearGradient>
-    <radialGradient id="floor"><stop stop-color="#000" stop-opacity=".6"/><stop offset="1" stop-color="#000" stop-opacity="0"/></radialGradient>
+    <linearGradient id="lean" x2="0" y2="1"><stop stop-color="#1b1a19"/><stop offset=".3" stop-color="#34312f"/><stop offset=".72" stop-color="#4b4744"/><stop offset="1" stop-color="#5a5551"/></linearGradient>
+    <linearGradient id="across"><stop stop-color="#000" stop-opacity=".34"/><stop offset=".1" stop-color="#000" stop-opacity=".06"/><stop offset=".34" stop-color="#fff" stop-opacity=".09"/><stop offset=".62" stop-color="#fff" stop-opacity=".03"/><stop offset=".9" stop-color="#000" stop-opacity=".1"/><stop offset="1" stop-color="#000" stop-opacity=".38"/></linearGradient>
+    <linearGradient id="under" x2="0" y2="1"><stop stop-color="#000" stop-opacity=".85"/><stop offset="1" stop-color="#000" stop-opacity="0"/></linearGradient>
+    <linearGradient id="lip"><stop stop-color="#5d5854"/><stop offset=".3" stop-color="#a39c95"/><stop offset=".6" stop-color="#8b857f"/><stop offset="1" stop-color="#4c4844"/></linearGradient>
+    <radialGradient id="floor"><stop stop-color="#000" stop-opacity=".62"/><stop offset="1" stop-color="#000" stop-opacity="0"/></radialGradient>
+    <filter id="brushed" x="0" y="0" width="1" height="1"><feTurbulence type="fractalNoise" baseFrequency=".012 1.3" numOctaves="2" seed="4"/><feColorMatrix values="0 0 0 0 1  0 0 0 0 1  0 0 0 0 1  .5 0 0 0 -.2"/><feComposite in2="SourceGraphic" operator="in"/></filter>
   </defs>
-  <ellipse cx="240" cy="53" rx="238" ry="6" fill="url(#floor)"/>
-  <path fill="url(#neck)" d="M112 0h256v40H112z"/><path fill="url(#round)" d="M112 0h256v40H112z"/>
-  <path fill="url(#plate)" d="M22 38h436c3 0 4.500 1.500 4.500 4v7.500c0 2-1.300 3.500-3.500 3.500H21c-2.200 0-3.500-1.500-3.500-3.500V42c0-2.500 1.500-4 4.500-4z"/><path fill="url(#sides)" d="M22 38h436c3 0 4.500 1.500 4.500 4v7.500c0 2-1.300 3.500-3.500 3.500H21c-2.200 0-3.500-1.500-3.500-3.500V42c0-2.500 1.500-4 4.500-4z"/>
+  <ellipse cx="240" cy="64" rx="240" ry="9" fill="url(#floor)"/>
+  <path id="plate" fill="url(#lean)" d="M17 0h446l10 60H7z"/><path fill="url(#across)" d="M17 0h446l10 60H7z"/><path fill="#fff" opacity=".22" filter="url(#brushed)" d="M17 0h446l10 60H7z"/>
+  <path fill="url(#under)" d="M17 0h446l3 19H14z"/>
+  <path fill="url(#lip)" d="M7 60h466l.3 2H6.700z"/><path fill="#1a1918" d="M6.700 62h466.600v2.200c0 .8-.6 1.300-1.300 1.300H8c-.7 0-1.300-.5-1.300-1.300z"/>
 </svg>

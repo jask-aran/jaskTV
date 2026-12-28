@@ -178,11 +178,16 @@ pub fn picture(path: &str) -> String {
     }
 }
 
-/// The one film here, which its makers let anyone show: Sintel, by the Blender Foundation. A piece of it lies beside the page.
-pub fn has(media_key: &str) -> bool { media_key.rsplit('|').next() == Some("sintel") }
-pub fn clip() -> String { "/site/demo/clips/sintel.mp4".into() }
+/// The one film here, which its makers let anyone show: Charge, by Blender Studio (CC BY 4.0). 40 seconds of it, from 1:02, lie
+/// beside the page.
+pub fn has(media_key: &str) -> bool { media_key.rsplit('|').next() == Some("charge") }
+pub fn clip() -> String {
+    // A smaller one for a visitor's phone.
+    let small = web_sys::window().and_then(|w| w.inner_width().ok()?.as_f64()).is_some_and(|w| w <= 800.0);
+    format!("/site/demo/clips/charge{}.mp4", if small { "-small" } else { "" })
+}
 /// How far into that piece `at` seconds of the film is, so a film moved to another screen carries on where it was.
-pub fn into_clip(at: f64) -> f64 { at.rem_euclid(36.0) }
+pub fn into_clip(at: f64) -> f64 { (at - 62.0).rem_euclid(40.0) }
 
 // ---- The page's screens as one person's devices (devices.rs) ------------------------------------------------------------
 //

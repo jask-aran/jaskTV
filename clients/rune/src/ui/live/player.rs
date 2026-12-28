@@ -105,13 +105,13 @@ impl State {
 
     /// Starts something else from the player: the sound, the picture's fit and what Back goes to stay.
     pub(super) fn switching(&mut self, start: impl FnOnce(&mut State)) {
-        let was = self.play.as_ref().map(|p| (p.volume, p.muted, p.fill));
+        let was = self.play.as_ref().map(|p| (p.volume, p.muted, p.fill, p.fill_auto));
         let from = self.live.played_from.clone();
         start(self);
-        let Some((volume, muted, fill)) = was else { return };
+        let Some((volume, muted, fill, auto)) = was else { return };
         self.live.played_from = from;
         if let Some(p) = &mut self.play {
-            (p.volume, p.muted, p.fill) = (volume, muted, fill);
+            (p.volume, p.muted, p.fill, p.fill_auto) = (volume, muted, fill, auto);
             p.apply_volume();
         }
     }

@@ -212,10 +212,19 @@ impl SampleBuf {
     }
 }
 
+/// Whether filling a screen of one shape with a picture of another takes off no more than an eighth of it: a film on a phone on
+/// its side, but not a broadcast, whose scores stand near its edges.
+fn only_edges_lost(screen: f32, picture: f32) -> bool { (screen / picture).min(picture / screen) >= 0.875 }
+
 pub struct Play {
     pub volume: f32,
     pub muted: bool,
     pub fill: bool,
+    /// Nobody has said, so it fills where that loses little (`filled`).
+    pub fill_auto: bool,
+    /// Whether the picture filled the screen when it was last drawn, and what the engine was last told of it.
+    pub drawn_filled: std::cell::Cell<bool>,
+    pub told_filled: Option<bool>,
     /// Opening a menu leaves Stream info visible if it was already open.
     pub player_menu: Option<PlayerMenu>,
     /// The stats panel (the quality badge opens it) is open.
@@ -411,6 +420,25 @@ impl Play {
         if self.error.is_some() { return self.checkpoint; }
         self.offset + self.player.as_ref().map(|p| p.time()).unwrap_or(0.0)
     }
+    /// Width over height of the picture, once known.
+    fn picture_aspect(&self) -> Option<f32> {
+        #[cfg(engine)]
+        if let Some(v) = &self.video { return v.shown_aspect().or_else(|| v.picture_aspect()); }
+        self.player.as_ref()?.natural_size().filter(|s| s.0 > 0 && s.1 > 0).map(|(w, h)| w as f32 / h as f32)
+    }
+
+    /// Whether the picture fills a screen of that size: as chosen, or on a phone where only its edges are lost.
+    pub fn filled(&self, w: f32, h: f32) -> bool {
+        self.fill || (self.fill_auto && ui::phone_layout() && !ui::on_tv() && self.picture_aspect().is_some_and(|a| only_edges_lost(w / h.max(1.0), a)))
+    }
+
+    /// Someone chooses between the whole picture and a full screen, for this and what's played next.
+    pub fn set_filled(&mut self, fill: bool, prefs: &mut prefs::Prefs) {
+        (self.fill, self.fill_auto) = (fill, false);
+        (prefs.fill, prefs.fill_chosen) = (fill, true);
+        prefs.save();
+    }
+
     /// A live stream that can be gone back in: from when it's held, and when it is live (seconds, as [`Play::time`]). None
     /// for one with nothing behind it yet.
     pub fn live_span(&self, clock: f64) -> Option<(f64, f64)> {
@@ -4950,7 +4978,8 @@ impl State {
         #[cfg(all(target_arch = "wasm32", feature = "demo"))]
         if demo::quiet() {
             // Every round begins alike: a page at its top, and Live TV on Sport.
-            if d == Dest::Live { self.live.start_on(""); }
+            // A game opens there with its numbers, whose button is out of sight at the right.
+            if d == Dest::Live { self.live.start_on(""); self.prefs.game_detail = ui::mac(); }
             let slot = self.scroll_slot();
             self.page_scroll[slot] = 0.0;
         }
@@ -6705,7 +6734,7 @@ impl State {
             #[cfg(engine)]
             pause_after_recovery: false,
             shown_until: self.clock + 3.0, controls_pinned: false, tv_controls_hidden: false, scrub: None, hover_at: None, error: None, retry_requested: false, retry_at: 0.0,
-            volume: self.prefs.volume, muted: false, fill: self.prefs.fill, player_menu: None, stats_open: false, player_more: false, streams_open: false, stream_noted: false, nothing: "", kept_at: 0.0, stops: 0, was_stalled: false, lead: f64::NEG_INFINITY, stream: StreamStats::default(), was_shown: true, drawn: None, skip_shown: false,
+            volume: self.prefs.volume, muted: false, fill: self.prefs.fill, fill_auto: !self.prefs.fill && !self.prefs.fill_chosen, drawn_filled: Default::default(), told_filled: None, player_menu: None, stats_open: false, player_more: false, streams_open: false, stream_noted: false, nothing: "", kept_at: 0.0, stops: 0, was_stalled: false, lead: f64::NEG_INFINITY, stream: StreamStats::default(), was_shown: true, drawn: None, skip_shown: false,
             #[cfg(engine)]
             drawn_subtitle: None,
             #[cfg(engine)]
@@ -6803,7 +6832,7 @@ impl State {
         let Some(p) = &mut self.play else { return };
         // The website's app has the one film.
         #[cfg(all(target_arch = "wasm32", feature = "demo"))]
-        if !demo::has(&p.item.media_key) { p.error = Some("Only Sintel plays in this preview.".into()); return; }
+        if !demo::has(&p.item.media_key) { p.error = Some("Only Charge plays in this preview.".into()); return; }
         #[cfg(engine)]
         { flush_tap(p); reset_tap(p); p.video = None; }
         p.close_panels();
@@ -7695,6 +7724,8 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let mut changed_stats = false;
     #[cfg(engine)]
     if let Some(p) = &mut s.play {
+        let filled = p.drawn_filled.get();
+        if p.told_filled.unwrap_or(p.fill) != filled { p.told_filled = Some(filled); if let Some(v) = &p.video { v.set_fill(filled); } }
         if now - p.stream.at >= 1.0 {
             if net::embedded() && p.video.is_some() { jasktv_core::note_playback(); }
             if let Some(r) = p.video.as_ref().and_then(|v| v.reading()) { sample(&mut p.stream, r, now); }

@@ -37,9 +37,9 @@ main, .half { display: grid; gap: var(--gap); }
 .lights svg { width: 62%; fill: none; stroke: rgb(0 0 0 / .6); stroke-width: 1.300; stroke-linecap: round; opacity: 0; } .lights div:hover svg { opacity: 1; }
 .taken .lights div, [data-live] ~ .lights div { pointer-events: auto; }
 .taken canvas[data-full] ~ .lights.peek { opacity: 1; transition-duration: .2s; background: linear-gradient(rgb(0 0 0 / .8), transparent); }
-/* A thin TV on one low foot. */
+/* A thin TV on one broad foot, close under it, that leans back. */
 .tv { aspect-ratio: 16 / 9; border-radius: 2px; box-shadow: 0 0 0 4px #030404, 0 0 0 5px #55595e, 0 0 0 6px #17191b, 0 0 110px 10px rgb(120 150 255 / .2), 0 60px 80px -30px rgb(0 0 0 / .8); }
-.tv::before { content: ""; position: absolute; left: 31%; width: 38%; top: calc(100% + 5px); aspect-ratio: 480 / 60; background: url(devices/tv-stand.svg) 50% 0 / 100% 100%; }
+.tv::before { content: ""; position: absolute; left: 32.5%; width: 35%; top: calc(100% + 4px); aspect-ratio: 480 / 74; background: url(devices/tv-stand.svg) 50% 0 / 100% 100%; }
 /* An Android: thin black round the glass, a flat metal edge, the volume and power buttons, and a small camera in the bar with the
    clock. That bar and the line to swipe from are the phone's own; the app keeps clear of them (demo.rs, `insets`). */
 .phone { container-type: size; aspect-ratio: 412 / 892; border-radius: 10.500% / 4.850%; box-shadow: 0 0 0 5px #050506, 0 0 0 6px #2a2d30, 0 0 0 9px #b5b9bd, 0 0 0 10px #6f7479, 0 34px 70px -16px rgb(0 0 0 / .75); }
@@ -55,24 +55,28 @@ main, .half { display: grid; gap: var(--gap); }
 .cursor::before { content: ""; position: absolute; width: 20px; height: 28px; background: no-repeat url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 28'%3E%3Cpath d='M2 2v19l4.6-4.3 3.3 7.6 3.6-1.6-3.3-7.4H16.500z' fill='%23fff' stroke='%23000' stroke-width='1.500' stroke-linejoin='round'/%3E%3C/svg%3E"); margin: -2px; transition: scale .12s; transform-origin: 2px 2px; } .cursor.down::before { scale: .86; }
 .finger::before { content: ""; position: absolute; width: 38px; height: 38px; margin: -19px; border-radius: 50%; background: rgb(255 255 255 / .34); box-shadow: 0 0 0 1px rgb(255 255 255 / .5), 0 2px 10px rgb(0 0 0 / .35); opacity: 0; scale: 1.5; transition: opacity .22s, scale .22s; } .finger.down::before { opacity: 1; scale: 1; }
 
-/* One row: the words, the computer, the TV, the phone. The lid, the TV and the phone begin on one line and end on
-   another, by the edges that are seen; the laptop's base and the TV's foot hang below. --d: from the one line to the other.
-   --edge: from a tile's side to its device, and to its words. --phone: its tile, no wider than it needs. --big: the other two's, sharing the rest. */
-@property --words { syntax: "<length>"; inherits: true; initial-value: 0px; }
-@property --phone { syntax: "<length>"; inherits: true; initial-value: 0px; }
-@property --big { syntax: "<length>"; inherits: true; initial-value: 0px; }
-@property --d { syntax: "<length>"; inherits: true; initial-value: 0px; }
+/* One row: the words, the computer, the TV, the phone. The lid, the TV and the phone begin on one line and end on another, by the
+   edges that are seen; the laptop's base and the TV's foot hang below. --d: from the one line to the other. --edge: from a
+   tile's side to its device, and to its words. --all: how wide the three tiles are. The phone's is no wider than it needs, and
+   the TV's, whose menu is across it, has more of the rest than the computer's, whose is at its left. While the story's about
+   one, that has the room for all of it (--pc-on and the others: how far along that is; script.js, `lead`). */
+@property --pc-on { syntax: "<number>"; inherits: true; initial-value: 0; }
+@property --tv-on { syntax: "<number>"; inherits: true; initial-value: 0; }
+@property --phone-on { syntax: "<number>"; inherits: true; initial-value: 0; }
 main { container-type: inline-size; }
 /* The first row takes the whole window. The rest stops growing, and stands in the middle. */
 main > :not(.hero), footer { width: 100%; max-width: calc(var(--max) - 2 * var(--gap)); margin-inline: auto; }
-.hero { --d: calc(var(--tall) * .58); --words: clamp(300px, 17cqw, 410px); --edge: clamp(24px, 2cqw, 56px); --phone: calc((var(--d) - 20px) * 412 / 892 + 20px + 2 * var(--edge)); --big: calc((100cqw - 18px - var(--words) - var(--phone)) / 2);
-  --room: var(--tall); display: grid; gap: var(--gap); grid-template-columns: var(--words) var(--big) var(--big) var(--phone); height: var(--tall); min-height: 576px; }
-.hero.easing { transition: --phone .9s cubic-bezier(.4, 0, .1, 1); }
-/* It's the phone's turn: room for all of it, on its side, from the other two. */
-.hero.roomy { --phone: calc(var(--d) + 2 * var(--edge)); }
+.hero { --d: calc(var(--tall) * .58); --words: clamp(300px, 17cqw, 410px); --edge: clamp(24px, 2cqw, 56px); --all: calc(100cqw - var(--words) - var(--gap));
+  --phone-own: calc((var(--d) - 20px) * 412 / 892 + 20px + 2 * var(--edge)); --phone: calc(var(--phone-own) + var(--phone-on) * (var(--d) + 2 * var(--edge) - var(--phone-own)));
+  --rest: calc(var(--all) - 2 * var(--gap) - var(--phone)); --pc-own: calc(var(--rest) * .43); --most: calc(var(--rest) - 150px);
+  --pc: calc(var(--pc-own) + var(--pc-on) * (min((var(--d) - 31px) * 1240 / 780 + 24px + 2 * var(--edge), var(--most)) - var(--pc-own)) + var(--tv-on) * (var(--rest) - min((var(--d) - 12px) * 16 / 9 + 12px + 2 * var(--edge), var(--most)) - var(--pc-own)));
+  --telly: calc(var(--rest) - var(--pc)); --room: var(--tall);
+  display: grid; gap: var(--gap); grid-template-columns: var(--words) var(--pc) var(--telly) var(--phone); height: var(--tall); min-height: 576px; }
+.hero[data-room=desktop] { --pc-on: 1; } .hero[data-room=tv] { --tv-on: 1; } .hero[data-room=phone] { --phone-on: 1; }
+.hero.easing { transition: --pc-on .9s cubic-bezier(.4, 0, .1, 1), --tv-on .9s cubic-bezier(.4, 0, .1, 1), --phone-on .9s cubic-bezier(.4, 0, .1, 1); }
 /* One picture behind all three, seen through the gaps. */
-.hero > .lit { background: #10202a url(walls/hero.webp) 0 50% / calc(var(--big) * 2 + var(--phone) + 12px) 100%; }
-.hero > .lit.telly { background-position-x: calc(var(--big) * -1 - 6px); } .hero > .lit.handset { background-position-x: calc(var(--big) * -2 - 12px); }
+.hero > .lit { background: #10202a url(walls/hero.webp) 0 50% / var(--all) 100%; }
+.hero > .lit.telly { background-position-x: calc(-1 * var(--pc) - var(--gap)); } .hero > .lit.handset { background-position-x: calc(var(--phone) - var(--all)); }
 .hero .screen { --mid: 48%; --h: calc(var(--d) - var(--above) - var(--below)); top: calc(var(--mid) - var(--d) / 2 + var(--above)); left: calc(var(--edge) + var(--side)); height: var(--h); width: calc(var(--h) * var(--shape)); }
 /* How far each frame goes past its glass. */
 .hero .window { --above: 19px; --below: 12px; --side: 12px; --shape: calc(1240 / 780); } .hero .tv { --above: 6px; --below: 6px; --side: 6px; --shape: calc(16 / 9); } .hero .phone { --above: 10px; --below: 10px; --side: 10px; --shape: calc(412 / 892); }
@@ -98,8 +102,8 @@ h1 { margin-top: 38px; font-size: clamp(34px, 13.6cqw, 48px); line-height: 1.06;
 /* One taken over has the room of all three, and the others wait behind it, no smaller, so nothing in them changes. */
 .hero.using .lit { grid-column: 2 / -1; grid-row: 1; visibility: hidden; }
 .hero.using .lit.taken { visibility: visible; z-index: 1; background-position-x: 0; }
-.hero .taken .screen { --d: min(var(--room) * .84, (var(--big) * 2 + var(--phone) - 84px) / var(--shape)); left: calc(50% - var(--h) * var(--shape) / 2); }
-.hero .taken .turned { --d: min(var(--room) * 1.6, var(--big) * 2 + var(--phone) - 84px); left: calc(50% - var(--h) / 2); }
+.hero .taken .screen { --d: min(var(--room) * .84, (var(--all) - 96px) / var(--shape)); left: calc(50% - var(--h) * var(--shape) / 2); }
+.hero .taken .turned { --d: min(var(--room) * 1.6, var(--all) - 96px); left: calc(50% - var(--h) / 2); }
 .taken .screen:not(.tv) canvas { pointer-events: auto; touch-action: none; outline: none; }
 /* A TV's remote, held up into the tile from below: only its outline. A ring of four round OK, then Back and Menu. Lit where it's
    being pressed. */
@@ -115,7 +119,7 @@ h1 { margin-top: 38px; font-size: clamp(34px, 13.6cqw, 48px); line-height: 1.06;
 .pad:not([inert]) { --line: rgb(255 255 255 / .62); color: #fff; } .pad:not([inert]) button:hover:not(.on) { background: rgb(255 255 255 / .16); }
 .pad button.on { background: rgb(255 255 255 / .94); color: #101112; box-shadow: 0 0 22px rgb(255 255 255 / .35); transition: none; }
 /* Taken over, it keeps its place under the TV, which leaves it the room. */
-.hero .taken .screen.tv { --d: min(var(--room) * .72, (var(--big) * 2 + var(--phone) - 84px) / var(--shape)); --mid: 42%; }
+.hero .taken .screen.tv { --d: min(var(--room) * .72, (var(--all) - 96px) / var(--shape)); --mid: 42%; }
 .taken .cursor, .taken .finger, .using .say, .using #pause { display: none; }
 .taken .who { bottom: 20px; } .taken .who button { background: var(--ink); color: #101112; } .taken .who small { display: block; }
 #pause { position: absolute; right: 18px; bottom: 18px; width: 28px; height: 28px; border-radius: 50%; background: rgb(30 30 32 / .5); box-shadow: inset 0 0 0 .5px rgb(255 255 255 / .2); display: grid; place-content: center; }
@@ -160,7 +164,7 @@ footer { padding: 28px var(--inset) 40px; font-size: 13px; line-height: 19px; co
 @media (max-width: 1250px) { .apps { grid-template-columns: repeat(3, 1fr); } }
 /* Too narrow for four: the words go over the three screens, which stay side by side. */
 @media (max-width: 1250px) {
-  .hero { --d: 36cqw; --room: calc(var(--d) * 1.3 + 110px); --big: calc((100cqw - 12px - var(--phone)) / 2); height: auto; grid-template: auto var(--room) / var(--big) var(--big) var(--phone); }
+  .hero { --d: 36cqw; --room: calc(var(--d) * 1.3 + 110px); --all: 100cqw; height: auto; grid-template: auto var(--room) / var(--pc) var(--telly) var(--phone); }
   .words { grid-column: 1 / -1; padding: 28px var(--edge) 44px; } .words img { margin-top: 40px; } h1 { font-size: clamp(34px, 5cqw, 48px); max-width: 13em; }
   .hero.using .lit { grid-column: 1 / -1; grid-row: 2; } .lit:not(.taken) .who { flex-direction: column; align-items: start; gap: 6px; bottom: 16px; } .lit:not(.taken) .who button { font-size: 14px; padding: 5px 12px 6px; } .pad { --p: 62px; right: 14px; } .say { top: 24px; } .hero .screen { --mid: calc(50% + 18px); }
 }

@@ -8662,6 +8662,15 @@ mod desktop_player_tests {
 
 #[cfg(test)]
 #[test]
+fn a_phone_fills_itself_with_films_not_broadcasts() {
+    let phone = 19.5 / 9.0;
+    assert!(crate::only_edges_lost(phone, 2.39) && crate::only_edges_lost(phone, 2.0));
+    assert!(!crate::only_edges_lost(phone, 16.0 / 9.0) && !crate::only_edges_lost(phone, 4.0 / 3.0));
+    assert!(!crate::only_edges_lost(1.0 / phone, 2.39), "upright");
+}
+
+#[cfg(test)]
+#[test]
 fn aspect_box_shows_all_or_covers() {
     let near = |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).abs() < 0.01 && (a.1 - b.1).abs() < 0.01;
     assert!(near(aspect_box(1600.0, 900.0, 4.0 / 3.0, false), (1200.0, 900.0)));
@@ -8874,7 +8883,9 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
     // From the bottom edge to the top of the bottom chrome: the controls and the seek bar over them.
     let seek_bottom = pad_b + bar_bottom_pad + row_h + bar_gap + seek_h;
     let shown = p.controls_shown(s.clock, playing);
-    let fit = if p.fill {
+    let filled = p.filled(w, h);
+    p.drawn_filled.set(filled);
+    let fit = if filled {
         SurfaceFit::Fill
     } else {
         SurfaceFit::Fit
@@ -8951,7 +8962,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
             match v.shown_aspect() {
                 None => root.child(picture().native_surface(v.surface(), fit)),
                 Some(aspect) => {
-                    let (pw, ph) = aspect_box(w, h, aspect, p.fill);
+                    let (pw, ph) = aspect_box(w, h, aspect, filled);
                     root.child(el().pin(Some((w - pw) / 2.0), Some((h - ph) / 2.0), None, None).size(pw, ph).inert()
                             .native_surface(v.surface(), SurfaceFit::Stretch))
                         .child(picture())
@@ -9159,8 +9170,8 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
     }
     // Windowed, the row sits below a band that moves the window (Windows' caption buttons sit over its right end),
     // so the clock reaches the corner as in the Compose app.
-    // Android has no window to move, so the player always lays out as fullscreen there.
-    let windowed = !s.fullscreen && !cfg!(target_os = "android");
+    // Only a computer has a window to move: a TV or a phone lays out to its edges, wherever it's drawn.
+    let windowed = !s.fullscreen && desktop_layout();
     let band = if windowed { 34.0 } else { 0.0 };
     let top = row()
         .key("player-top")
@@ -9698,24 +9709,14 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
     // (player_tv_worst_row's eleventh button, "aspect"), so showing it under Exo
     // again is exactly the row the density tests size for.
     if dense_plan.aspect {
-    let aspect = player_circle(&icons::ASPECT, if p.fill { "Fit" } else { "Fill" }, btn);
+    let aspect = player_circle(&icons::ASPECT, if filled { "Fit" } else { "Fill" }, btn);
     // Lit while the picture fills the screen, like the running sleep timer.
-    let aspect = if p.fill { aspect.fill(white(0.32)).border(1.0, white(0.3)) } else { aspect };
+    let aspect = if filled { aspect.fill(white(0.32)).border(1.0, white(0.3)) } else { aspect };
     buttons = buttons.child(
         aspect
             .key("player-aspect")
             .tv()
-            .on_press(|s: &mut State| {
-                if let Some(p) = &mut s.play {
-                    p.fill = !p.fill;
-                    s.prefs.fill = p.fill;
-                    s.prefs.save();
-                    // cfg-gated let, the file's idiom for engine-only fields:
-                    // p.video itself only exists under cfg(engine).
-                    #[cfg(engine)]
-                    let _ = p.video.as_ref().map(|v| v.set_fill(p.fill));
-                }
-            }),
+            .on_press(move |s: &mut State| if let Some(p) = &mut s.play { p.set_filled(!filled, &mut s.prefs); }),
     );
     }
     #[cfg(not(target_os = "android"))]
@@ -9939,6 +9940,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
 /// the bottom safe area, centred within the usable width, scrollable on short landscape phones;
 /// TV uses the TV row/sheet tokens and explicit selection focus when opening sub-panels.
 fn player_more_sheet(s: &State, p: &Play, w: f32, h: f32, pad_t: f32, pad_b: f32, pad_l: f32, pad_r: f32) -> El {
+    let filled = p.filled(w, h);
     let tv = on_tv();
     let avail = (w - pad_l - pad_r).max(240.0);
     let sheet_w = avail.min(if tv { tv_metrics::DEVICES_PANEL_MAX_W } else { 440.0 });
@@ -10171,17 +10173,13 @@ fn player_more_sheet(s: &State, p: &Play, w: f32, h: f32, pad_t: f32, pad_b: f32
         row_btn(
             "more-aspect",
             &icons::ASPECT,
-            if p.fill { "Fit picture" } else { "Fill picture" },
-            Some((if p.fill { "Fill" } else { "Fit" }).to_string()),
-            if p.fill { "Fit" } else { "Fill" },
+            if filled { "Fit picture" } else { "Fill picture" },
+            Some((if filled { "Fill" } else { "Fit" }).to_string()),
+            if filled { "Fit" } else { "Fill" },
         )
-        .on_press(|s: &mut State| {
+        .on_press(move |s: &mut State| {
             if let Some(p) = &mut s.play {
-                p.fill = !p.fill;
-                s.prefs.fill = p.fill;
-                s.prefs.save();
-                #[cfg(engine)]
-                let _ = p.video.as_ref().map(|v| v.set_fill(p.fill));
+                p.set_filled(!filled, &mut s.prefs);
                 p.player_more = false;
                 p.shown_until = s.clock + 3.0;
             }
