@@ -9,6 +9,9 @@ async function badge(path) {
   return new Response("", { status: 404, headers: { "Cache-Control": "public, max-age=3600" } });
 }
 
+/** A badge as it's answered: readable from anywhere, as the files are (_headers), for the phone beside the account pages. */
+const open = (r) => { const headers = new Headers(r.headers); headers.set("Access-Control-Allow-Origin", "*"); return new Response(r.body, { status: r.status, headers }); };
+
 /** The part of a file that was asked for, which Cloudflare's own file serving doesn't do. Safari plays no film without. */
 async function piece(request, whole) {
   const asked = /^bytes=(\d+)-(\d*)$/.exec(request.headers.get("Range") ?? "");
@@ -38,9 +41,9 @@ export default {
     if (request.method !== "GET") return new Response("", { status: 405 });
     if (!/^i\/(espn\/)?(teamlogos|leaguelogos)\/[\w./-]+\.png$/.test(path) || path.includes("..")) return new Response("", { status: 404 });
     const key = new Request(url.origin + url.pathname), had = await caches.default.match(key);
-    if (had) return had;
+    if (had) return open(had);
     const made = await badge(path).catch(() => new Response("", { status: 502 }));
     if (made.status !== 502) ctx.waitUntil(caches.default.put(key, made.clone()));
-    return made;
+    return open(made);
   },
 };
