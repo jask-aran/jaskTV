@@ -54,7 +54,7 @@ class Receiver(private val context: Context, private val name: String, private v
         nsd.registerService(NsdServiceInfo().apply {
             serviceName = "cast-target-" + id.take(8); serviceType = "_googlecast._tcp"; port = s.localPort
             // Bit 0 of `ca`: it has a picture.
-            for ((k, v) in listOf("id" to id, "fn" to name, "md" to "Cast target", "ve" to "05", "ca" to "5", "st" to "0")) setAttribute(k, v)
+            for ((k, v) in listOf("id" to id, "fn" to name, "md" to "jaskTV Cast", "ve" to "05", "ca" to "5", "st" to "0")) setAttribute(k, v)
         }, NsdManager.PROTOCOL_DNS_SD, announced)
         Thread { while (true) { val c = runCatching { s.accept() }.getOrNull() ?: break; Thread { Line(c).run() }.start() } }.start()
     }
@@ -62,8 +62,9 @@ class Receiver(private val context: Context, private val name: String, private v
     fun stop() {
         runCatching { nsd.unregisterService(announced) }
         runCatching { server?.close() }
-        lines.forEach { it.close() }
+        // The senders hear that it closed, rather than nothing.
         session = null
+        lines.forEach { it.say("receiver-0", "*", RECEIVER, status()); it.finish() }
     }
 
     fun tell(from: String, about: String, what: JSONObject) = lines.forEach { if (from in it.open) it.say(from, "*", about, what) }
@@ -92,6 +93,9 @@ class Receiver(private val context: Context, private val name: String, private v
         // The player speaks from the main thread, which may not wait for the network.
         private val writer = Executors.newSingleThreadExecutor()
         private var out: OutputStream? = null
+
+        /** Closes once all that was to be said is. */
+        fun finish() { runCatching { writer.execute(::close) } }
 
         fun close() { runCatching { socket.close() } }
 
@@ -142,7 +146,7 @@ class Receiver(private val context: Context, private val name: String, private v
                     "GET_STATUS" -> back(status(request))
                     "GET_APP_AVAILABILITY" -> back(JSONObject().put("requestId", request).put("responseType", "GET_APP_AVAILABILITY").put("availability", JSONObject().apply {
                         val ids = what.optJSONArray("appId") ?: JSONArray(); for (k in 0 until ids.length()) put(ids.getString(k), if (ids.getString(k) == PLAYER) "APP_AVAILABLE" else "APP_UNAVAILABLE") }))
-                    "LAUNCH" -> if (what.optString("appId") == PLAYER) { session = session ?: UUID.randomUUID().toString(); all(request) }
+                    "LAUNCH" -> if (what.optString("appId") == PLAYER) { if (session == null) { session = UUID.randomUUID().toString(); main.post { heard(null, JSONObject().put("type", "OPENED")) {} } }; all(request) }
                         else back(JSONObject().put("type", "LAUNCH_ERROR").put("requestId", request).put("reason", "NOT_FOUND"))
                     "STOP" -> { if (what.optString("sessionId") == session) { session = null; main.post { heard(null, JSONObject().put("type", "STOPPED")) {} } }; all(request) }
                     "SET_VOLUME" -> { what.optJSONObject("volume")?.optDouble("level")?.takeIf { !it.isNaN() }?.let { v -> volume = v.coerceIn(0.0, 1.0); main.post { heard(null, JSONObject().put("type", "VOLUME").put("level", volume)) {} } }; all(request) }

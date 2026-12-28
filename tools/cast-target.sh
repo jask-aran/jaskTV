@@ -11,5 +11,5 @@ printf '@echo off\r\nset "JAVA_HOME=%s\\toolchain\\jdk-21.0.13+9"\r\nset "ANDROI
 apk=$W/cast-target/build/outputs/apk/release/cast-target-release.apk; ls -la $apk
 if [ -n "${1:-}" ]; then
   $A -s "$1" install -r "$(wslpath -w $apk)" | tr -d '\r'
-  $A -s "$1" shell am start -n app.jasktv.casttarget/.Main | tr -d '\r'
+  $A -s "$1" shell am start -n app.jasktv.cast/app.jasktv.casttarget.Main | tr -d '\r'
 fi

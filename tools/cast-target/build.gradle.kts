@@ -4,7 +4,7 @@ android {
     namespace = "app.jasktv.casttarget"
     compileSdk = 37
     compileSdkMinor = 2
-    defaultConfig { applicationId = "app.jasktv.casttarget"; minSdk = 24; targetSdk = 35; versionCode = 1; versionName = "1" }
+    defaultConfig { applicationId = "app.jasktv.cast"; minSdk = 24; targetSdk = 35; versionCode = 1; versionName = "1" }
     // Installed by hand on our own devices: optimised, and signed with the debug key.
     buildTypes { release { isMinifyEnabled = true; proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt")); signingConfig = signingConfigs.getByName("debug") } }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }

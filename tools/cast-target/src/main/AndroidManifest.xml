@@ -5,7 +5,7 @@
     <uses-feature android:name="android.software.leanback" android:required="false" />
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
     <!-- A film comes from another device in the house, over plain HTTP. -->
-    <application android:label="Cast target" android:icon="@android:drawable/ic_media_play" android:banner="@android:drawable/ic_media_play"
+    <application android:label="jaskTV Cast" android:icon="@mipmap/ic_launcher" android:banner="@drawable/banner"
         android:usesCleartextTraffic="true" android:allowBackup="false" android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen">
         <activity android:name=".Main" android:exported="true" android:launchMode="singleTask"
             android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenSize|smallestScreenSize|screenLayout|uiMode|density">
