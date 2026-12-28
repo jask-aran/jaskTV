@@ -96,7 +96,7 @@ h1 { margin-top: 38px; font-size: clamp(34px, 13.6cqw, 48px); line-height: 1.06;
 #pause { flex: none; width: 28px; height: 28px; margin-top: calc(.6em - 14px); border-radius: 50%; background: rgb(255 255 255 / .15); display: grid; place-content: center; transition: background .15s; animation: come .5s; } #pause:hover { background: rgb(255 255 255 / .26); } @keyframes come { from { opacity: 0; } }
 #pause::before { content: ""; width: 8px; height: 10px; border: solid #fff; border-width: 0 2.5px; } #pause.paused::before { width: 0; height: 0; border: solid transparent; border-width: 5px 0 5px 8px; border-left-color: #fff; margin-left: 2px; }
 /* While it's about another, a screen waits in half light. */
-.hero .screen canvas { transition: opacity .7s .15s; } .hero .aside canvas { opacity: .34; transition: opacity .6s; }
+.hero .screen canvas { transition: opacity .7s .15s; }
 /* Which device it is, and the way in to it. */
 .who { position: absolute; z-index: 2; left: var(--edge); bottom: 57px; display: flex; align-items: center; gap: 14px; }
 .who button { padding: 7px 16px 8px; border-radius: 99px; font-size: 16px; line-height: 1.25; white-space: nowrap; background: rgb(255 255 255 / .15); transition: background .15s; } .who button:hover { background: rgb(255 255 255 / .26); }

@@ -200,6 +200,23 @@ const together = ({ desktop, tv, phone }) => {
 const PAGE = { home: "nav-0", movies: "nav-1", shows: "nav-2", live: "nav-3", library: "nav-4" };
 /** The first thing to carry on with (demo.rs, `scene_find`). */
 const RESUME = "watching:0";
+/** Someone looking round Home by themselves while another has the story, until they're called: gives what calls them, which
+    waits for them to finish what they're doing. */
+const roam = (h) => {
+  let called = false;
+  const top = { desktop: 0.154, phone: 0.23 }[h.layout];
+  const does = h.layout === "tv" ? ["Down", "Right", "Right", "Down", "Right", "Up", "Left", "Up"].map((k) => () => h.key(k))
+    : [...(h.touch ? [] : [() => h.over("kw-1")]), () => h.bring("home-recent", 0.35), () => h.bring("watching:0", top)];
+  const done = (async () => {
+    for (let i = 0; !called; i++) {
+      if (!h.away) await does[i % does.length]();
+      for (let n = 0; n < (h.layout === "tv" ? 4 : 7) && !called; n++) await h.rest(200);
+    }
+    // Back to the top, where the next thing starts.
+    if (top && !h.away) await h.bring("watching:0", top, 800);
+  })().catch((e) => { if (!(e instanceof Left)) console.error(e); });
+  return () => { called = true; return done; };
+};
 const middle = (h) => h.to(h.canvas.clientWidth * 0.5, h.canvas.clientHeight * 0.55);
 
 /** Each section's screens, over and over. */
@@ -225,16 +242,16 @@ const STORIES = {
     if (!navigator.connection?.saveData) fetch(CLIP).then((r) => r.blob()).catch(() => {});
     if (game) {
       // On a phone, by the phone: a computer's is too small there to read.
-      say(small ? "phone" : "desktop", "Open one for the score, the stats and the table");
+      lead("desktop"); say(small ? "phone" : "desktop", "Open one for the score, the stats and the table");
       await press({ desktop: `cell-${game.id}`, tv: `cell-${game.id}`, phone: [`now-${game.id}`, `game-${game.id}`] }, { button: "Down", after: 1300 });
       // Everything about it, where it opened in the week. A phone has a page of it, and a TV's is a card that fits.
-      await step((h) => h.scroll(160, 1400), (h) => h.keys("Right", 900), (h) => h.scroll(240, 1400), 3200);
+      await step(null, (h) => h.keys("Right", 900), async (h) => { await h.rest(1500); await h.scroll(240, 1400); }, 3400);
       // Away again; a phone's is on a page of its own. The computer goes on from it: what shuts it is at the right,
       // which the tile cuts off, and nothing's pressed there.
-      await step((h) => h.scroll(-160, 700), null, async (h) => { await h.scroll(-320, 800); await h.over("live-back"); }, 300);
+      await step(null, null, async (h) => { await h.scroll(-320, 800); await h.over("live-back"); }, 300);
       await step(null, (h) => h.key("Back"), (h) => h.tap(), 700);
     }
-    say(small && game ? "tv" : "phone", "What’s on now, on all your channels");
+    lead(); say(small && game ? "tv" : "phone", "What’s on now, on all your channels");
     await press("live-tab-1", { go: "live:tv" });
     await down("tv-head-1");
     say("tv", "And your own collection, beside everything else");
@@ -252,22 +269,24 @@ const STORIES = {
     // Then apart: one film, started on the computer, moved to the TV, run from the phone, and taken along. The screens are
     // each other's devices (demo.rs), so this is what the app does between any two.
     lead("desktop"); say("desktop", "Start watching on your computer…");
+    const tvComes = roam(tv), phoneComes = roam(phone);
     await desktop.rest(500); await desktop.press(RESUME); const began = performance.now(); await desktop.rest(700); await middle(desktop); await desktop.rest(2600);
     // The player's buttons go while nobody moves, and come back for whoever does.
-    await desktop.to(desktop.x - 60, desktop.y + 50); await desktop.press("player-devices"); await desktop.rest(1100); await desktop.over(`play-on-${tv.id}`); await desktop.rest(500); await desktop.tap();
-    await tv.rest(700); lead("tv"); say("tv", "…keep going on your TV…");
+    await desktop.to(desktop.x - 60, desktop.y + 50); await desktop.press("player-devices"); await desktop.rest(1100); await desktop.over(`play-on-${tv.id}`); await tvComes(); await desktop.rest(300); await desktop.tap();
+    await desktop.rest(900); const desktopComes = roam(desktop);
+    lead("tv"); say("tv", "…keep going on your TV…");
     await tv.rest(3000);
-    lead("tv", "phone"); say("phone", "…controlled from your phone…");
-    await phone.rest(500); await phone.press("nav-devices"); await phone.rest(1000); await phone.press(`remote-${tv.id}`); await phone.over("remote-playPause-0");
+    say("phone", "…controlled from your phone…");
+    await phoneComes(); await phone.press("nav-devices"); await phone.rest(1000); await phone.press(`remote-${tv.id}`); await phone.over("remote-playPause-0");
     // Stopped, gone on with, and taken back, each where the film has something to see.
     await phone.rest(Math.max(600, 15_500 - (performance.now() - began))); await phone.tap(); await phone.rest(1700); await phone.tap(); await phone.rest(500);
     await phone.over("remote-seek--10000"); await phone.rest(1900); await phone.tap(); await phone.rest(2200);
     await phone.press("devices-back"); await phone.rest(700);
     lead("phone"); say("phone", "…and take it with you");
-    await phone.press(`watch-here-${tv.id}`); await phone.rest(5500);
+    await phone.press(`watch-here-${tv.id}`); await phone.rest(1200); const tvEnds = roam(tv); await phone.rest(4300);
     // All home again, where the next time round begins.
     lead(); say("phone", "");
-    await Promise.all([phone.key("Back"), tv.keys("Top", 300), middle(desktop)]);
+    await Promise.all([phone.key("Back"), tvEnds().then(() => tv.keys("Top", 300)), desktopComes().then(() => middle(desktop))]);
     await phone.rest(1300);
   } },
   films: { from: "movies", async tell({ desktop: h }) { h.x = h.canvas.clientWidth * 0.6; h.y = h.canvas.clientHeight * 0.6; h.mark.hidden = true; await h.rest(900); await h.scroll(1100, 11000); await h.rest(800); await h.scroll(-1100, 7000); await h.rest(500); } },
@@ -301,11 +320,10 @@ async function say(over, what) {
   if (button.parentElement !== p) { const had = document.activeElement === button; p.prepend(button); if (had) button.focus({ preventScroll: true }); }
   p.lastElementChild.textContent = what; p.classList.add("on");
 }
-/** Lights the screens it's about, and lowers the others; all of them, where none are named. The first named has the room for all of
-    it, which the others give up. */
-let eased; const lead = (...names) => {
-  for (const c of $$(".hero canvas")) c.parentElement.classList.toggle("aside", names.length > 0 && !names.includes(c.dataset.layout));
-  const room = names[0] ?? ""; if ((hero.dataset.room ?? "") === room) return;
+/** Gives one of the three the room for all of it, which the others give up; evens them out again, where none is named. For when
+    it has something to show that needs it. */
+let eased; const lead = (room = "") => {
+  if ((hero.dataset.room ?? "") === room) return;
   // Only this goes gently, not a window being resized.
   clearTimeout(eased); hero.classList.add("easing"); hero.dataset.room = room; eased = setTimeout(() => hero.classList.remove("easing"), 1000);
 };

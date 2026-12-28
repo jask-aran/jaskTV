@@ -504,16 +504,20 @@ fn week_panel(s: &State, e: Ev, w: f32, flush: (bool, bool)) -> El {
         return whole(shell().child(head).child(row().w(inside).gap(20.0).items_stretch().child(card).child(side)));
     }
     let room = inside - left_w - 24.0 - table_w - 24.0;
-    let mut cols = row().w(inside).gap(24.0).items_stretch().child(score_card(s, e, left_w, true));
     // Where the middle would be too thin for names, the numbers have a line of their own.
     let below = room < 330.0;
+    let watch = !(e.done && e.ways.is_empty());
+    // Then nothing but the score stands beside the whole table, so where to watch goes under it. A remote's lines are as they were.
+    let beside = below && watch && !on_tv();
+    let score = score_card(s, e, left_w, true);
+    let mut cols = row().w(inside).gap(24.0).items_stretch().child(if beside { col().w(left_w).gap(16.0).child(score).child(where_to(s, e, left_w, true)) } else { score });
     let told = facts(s, e, if below { inside } else { room });
     let mut under = None;
     let table_w = if below { inside - left_w - 24.0 } else { table_w };
     if below { under = told; } else { cols = cols.child(col().w(room).children(told)); }
     cols = cols.child(col().w(table_w).child(standings(s, e, table_w)));
     let mut body = shell().child(head).child(cols).children(under.map(|x| el().pt(4.0).child(x)));
-    if !(e.done && e.ways.is_empty()) { body = body.child(el().w_full().h(1.0).fill(white(0.1))).child(where_to(s, e, inside, false)); }
+    if watch && !beside { body = body.child(el().w_full().h(1.0).fill(white(0.1))).child(where_to(s, e, inside, false)); }
     whole(body)
 }
 
