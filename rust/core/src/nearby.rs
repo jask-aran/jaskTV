@@ -55,7 +55,13 @@ pub(crate) fn watch(daemon: &mdns_sd::ServiceDaemon, link: Arc<Link>) {
                 let text = |k: &str| info.get_property_val_str(k).unwrap_or("").to_string();
                 let Some(new) = asked(info.get_fullname(), &text("c"), &text("k"), &text("n")) else { continue };
                 // It's told again and again: one that's showing keeps its numbers.
-                link.nearby(|all| if all.len() < 16 && !all.iter().any(|a| a["code"] == new["code"]) { all.push(new) });
+                // One that closed without saying so, and now has another code, is asked about once.
+                let from = json!(info.get_addresses().iter().map(|ip| ip.to_string()).min());
+                link.nearby(|all| {
+                    if all.iter().any(|a| a["code"] == new["code"]) { return; }
+                    all.retain(|a| a["from"] != from || a["name"] != new["name"]);
+                    if all.len() < 16 { let mut new = new; new["from"] = from; all.push(new); }
+                });
             }
             Ok(mdns_sd::ServiceEvent::ServiceRemoved(_, at)) => link.nearby(|all| all.retain(|a| a["at"] != at.as_str())),
             Ok(_) => {}

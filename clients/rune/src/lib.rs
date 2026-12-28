@@ -570,15 +570,6 @@ impl Syncing {
     pub fn busy(&self) -> bool { self.settling || !self.jobs.is_empty() }
 }
 
-/// How this device signs in.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SignStep {
-    /// On the account server's page: in a browser here, or on a phone that scans this device's code.
-    Web,
-    /// Here, with a password: all an account server from before that page takes.
-    Password,
-}
-
 /// Signing in from the phone, as a TV does: the code to enter (or the QR to scan) and what the phone should show.
 #[derive(Clone, Default, serde::Deserialize, PartialEq)]
 pub struct Pairing {
@@ -1048,17 +1039,9 @@ pub struct State {
     /// Logged in since the app opened, and nothing chosen or found to watch from since.
     pub(crate) just_joined: bool,
     syncing_asked: bool,
-    pub email: TextEdit,
-    pub password: TextEdit,
     pub sign_in_note: Option<String>,
-    pub signing_in: bool,
-    pub(crate) sign_step: SignStep,
-    /// Whether the account server emails codes; None until it has said.
-    pub(crate) sign_codes: Option<bool>,
     /// The sign-up page was opened in a browser, and lets this device in when it's done.
     pub(crate) sign_up_open: bool,
-    /// Sign-in answers from before the page was left or a step went back are ignored.
-    sign_asked: u64,
     /// The sign-in page was opened on purpose (welcome / Settings); signing in is optional, never a gate.
     pub show_sign_in: bool,
     /// A /pair link opened with the app (Android App Link / incoming URL) waiting for the account
@@ -3357,61 +3340,26 @@ impl State {
         self.approve_pending = None;
         self.join_showing = None;
         self.sign_in_note = None;
-        self.sign_step = SignStep::Web;
-        self.signing_in = false;
-        self.sign_asked += 1;
-        self.sign_codes = None;
         self.sign_up_open = false;
-        self.load_sign_in_methods();
         // Ask for the current pairing code at once; poll keeps it fresh while the page is open.
         self.account_at = -10.0;
         self.check_account();
     }
 
-    fn load_sign_in_methods(&mut self) {
-        net::get(&self.handle, "/account/methods", |s: &mut State, r: Result<serde_json::Value, String>, _| {
-            // One that doesn't answer this is from before its sign-in page: a password is all it takes.
-            if let Ok(v) = r.as_ref() { if let Some(e) = v["error"].as_str() { s.sign_in_note = Some(e.to_string()); return; } }
-            s.sign_codes = Some(r.is_ok_and(|v| v["codes"] == true));
-            if s.sign_codes == Some(false) && !ui::tv_layout() { s.sign_step = SignStep::Password; }
-        });
-    }
-
     /// Opens the account server's page in a browser, where someone logs in or signs up, with this device's code so it's let
     /// in at the end.
     pub(crate) fn sign_in_online(&mut self, tx: &mut Tx) {
-        if self.sign_codes != Some(true) { return; }
-        let page = sign_up_page(self.account.as_ref().and_then(|a| a.pairing.as_ref()).map(|p| p.link.as_str()));
+        // Without this device's code the page couldn't let it in.
+        let Some(link) = self.account.as_ref().and_then(|a| a.pairing.as_ref()).map(|p| p.link.clone()) else { return };
+        let page = sign_up_page(Some(&link));
         self.sign_up_open = tx.open_url(&page).is_ok();
         self.sign_in_note = (!self.sign_up_open).then(|| format!("Couldn’t open your browser. Go to {}", net::SIGN_UP_AT));
     }
 
-    /// Goes to the other way of signing in.
-    pub(crate) fn sign_in_step(&mut self, step: SignStep, tx: &mut Tx) {
-        self.sign_step = step;
-        self.sign_asked += 1;
-        self.signing_in = false;
-        self.sign_in_note = None;
-        self.password = TextEdit::new("").secure();
-        tx.focus_when_shown(match step { SignStep::Web => "sign-by-email", SignStep::Password => "sign-email" }, true);
-    }
-
-    /// Back: from a TV's password to its code, or out of signing in.
+    /// Back, out of signing in.
     pub(crate) fn sign_in_back(&mut self, tx: &mut Tx) {
-        if ui::tv_layout() && self.sign_step == SignStep::Password { return self.sign_in_step(SignStep::Web, tx); }
         self.show_sign_in = false;
-        self.sign_asked += 1;
-        self.password = TextEdit::new("").secure();
         if ui::tv_layout() || tx.focus_visible() { tx.focus_when_shown(Self::dest_nav_key(self.dest), true); }
-    }
-
-    /// The page's button, and Return in its fields.
-    pub(crate) fn sign_in_next(&mut self, tx: &mut Tx) {
-        if self.signing_in { return; }
-        match self.sign_step {
-            SignStep::Web => self.sign_in_online(tx),
-            SignStep::Password => self.sign_in(),
-        }
     }
 
     pub fn sign_out(&mut self) {
@@ -4158,34 +4106,6 @@ impl State {
             if s.in_account() && !was_in_account { s.load_account_devices(); }
             if s.signed_in() && (joined || s.server_due == 0.0) { s.check_servers(); }
             if s.pending_open_url.is_some() { s.consume_pending_open_url(tx); }
-        });
-    }
-
-    /// Signs core in with the account's email and password.
-    pub fn sign_in(&mut self) {
-        let (email, password) = (self.email.text.trim().to_string(), self.password.text.clone());
-        if email.is_empty() || password.is_empty() { self.sign_in_note = Some("Enter your email and password".into()); return; }
-        self.signing_in = true;
-        self.sign_in_note = None;
-        let asked = self.sign_asked;
-        net::post_then(&self.handle, "/account/login", serde_json::json!({ "email": email, "password": password }).to_string(), move |s: &mut State, r, tx| {
-            // Another step is showing by now, and this isn't about it.
-            if s.sign_asked != asked && !r.as_ref().is_ok_and(|v| v["ok"] == true) { return; }
-            s.signing_in = false;
-            match r {
-                Ok(v) if v["ok"] == true => {
-                    s.password = TextEdit::new("").secure();
-                    let was_showing = std::mem::replace(&mut s.show_sign_in, false);
-                    s.check_account();
-                    // The sign-in page unmounts: land on dest nav instead of dead text focus.
-                    if was_showing && (ui::tv_layout() || tx.focus_visible()) {
-                        let key = Self::dest_nav_key(s.dest);
-                        tx.focus_when_shown(key, true);
-                    }
-                }
-                Ok(v) => s.sign_in_note = Some(v["error"].as_str().unwrap_or("Couldn't sign in").to_string()),
-                Err(e) => s.sign_in_note = Some(format!("Couldn't sign in ({e})")),
-            }
         });
     }
 
@@ -5533,8 +5453,6 @@ impl State {
     fn tv_edit_for(&mut self, key: &str) -> Option<&mut TextEdit> {
         Some(match key {
             "search" => &mut self.query,
-            "sign-email" => &mut self.email,
-            "sign-password" => &mut self.password,
             "jellyfin-address" => &mut self.jellyfin_address,
             "jellyfin-user" => &mut self.jellyfin_user,
             "jellyfin-password" => &mut self.jellyfin_password,
@@ -5557,8 +5475,6 @@ impl State {
     pub fn tv_field_text(&self, key: &str) -> &str {
         match key {
             "search" => &self.query.text,
-            "sign-email" => &self.email.text,
-            "sign-password" => &self.password.text,
             "jellyfin-address" => &self.jellyfin_address.text,
             "jellyfin-user" => &self.jellyfin_user.text,
             "jellyfin-password" => &self.jellyfin_password.text,
@@ -8046,8 +7962,6 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     }
     if now - s.account_at > every {
         s.account_at = now;
-        // The account server didn't say how it signs people in: asked again.
-        if s.show_sign_in && s.sign_codes.is_none() { s.load_sign_in_methods(); }
         s.check_account();
         // Home again while it isn't there (core may still be fetching the account's playlists), or
         // while showing startup's cached copy so the live one replaces it once the catalogue is ready.
@@ -9598,8 +9512,8 @@ fn first_state(handle: AppHandle<State>, prefs: prefs::Prefs, prefs_note: Option
         live: Default::default(),
         dest: Dest::Home,
         query: TextEdit::new(""),
-        account: None, account_at: -10.0, account_sync_until: 0.0, syncing: Default::default(), syncing_open: false, syncing_at: -30.0, just_joined: false, syncing_asked: false, email: TextEdit::new(""), password: TextEdit::new("").secure(),
-        sign_in_note: None, signing_in: false, sign_step: SignStep::Web, sign_codes: None, sign_up_open: false, sign_asked: 0, show_sign_in: false, pending_open_url: None,
+        account: None, account_at: -10.0, account_sync_until: 0.0, syncing: Default::default(), syncing_open: false, syncing_at: -30.0, just_joined: false, syncing_asked: false,
+        sign_in_note: None, sign_up_open: false, show_sign_in: false, pending_open_url: None,
         playlists: None, playlist_note: None, adding_playlist: false, pl_kind: 0,
         pl_name: TextEdit::new(""), pl_url: TextEdit::new(""), pl_user: TextEdit::new(""),
         pl_pass: TextEdit::new("").secure(), pl_mac: TextEdit::new(""),

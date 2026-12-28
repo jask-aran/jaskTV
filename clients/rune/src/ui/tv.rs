@@ -218,8 +218,6 @@ pub(super) fn tv_bars(s: &State, _w: f32, root: El) -> El {
 pub(super) fn field_hint(s: &State, key: &str) -> &'static str {
     match key {
         "search" => search_placeholder(s.dest),
-        "sign-email" => "Email",
-        "sign-password" => "Password",
         "jellyfin-address" => "http://server:8096",
         "jellyfin-user" => "Jellyfin username",
         "jellyfin-password" => "Jellyfin password",
@@ -245,7 +243,7 @@ pub(super) fn field_hint(s: &State, key: &str) -> &'static str {
 
 /// Fields whose preview is masked with bullets (the same set `text_field` treats as secure).
 pub(super) fn secure_field(key: &str) -> bool {
-    matches!(key, "sign-password" | "jellyfin-password" | "tmdb-key" | "omdb-key" | "server-secret" | "pl-pass" | "pair-code" | "approve-code")
+    matches!(key, "jellyfin-password" | "tmdb-key" | "omdb-key" | "server-secret" | "pl-pass" | "pair-code" | "approve-code")
 }
 
 /// A keyboard key's element key. Punctuation gets a named segment so no key ever contains `/`
@@ -290,8 +288,6 @@ fn key_button(id: String, caption: &str, wide: f32, size: f32, prominent: bool) 
 /// on a desktop `JASKTV_TV=1` build and the OS IME opens on Android TV.
 fn system_field(s: &State, hint: &str) -> El {
     let (edit, pick): (&rune::TextEdit, fn(&mut State) -> &mut rune::TextEdit) = match s.tv_field_key {
-        "sign-email" => (&s.email, |s: &mut State| &mut s.email),
-        "sign-password" => (&s.password, |s: &mut State| &mut s.password),
         "jellyfin-address" => (&s.jellyfin_address, |s: &mut State| &mut s.jellyfin_address),
         "jellyfin-user" => (&s.jellyfin_user, |s: &mut State| &mut s.jellyfin_user),
         "jellyfin-password" => (&s.jellyfin_password, |s: &mut State| &mut s.jellyfin_password),

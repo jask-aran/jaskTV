@@ -57,6 +57,7 @@
 param(
   [string]$Abi = 'arm64-v8a',
   [switch]$Names,
+  [switch]$Quick,
   [switch]$Debug,
   [switch]$Tooling,
   [switch]$SkipCargo,
@@ -601,6 +602,8 @@ foreach ($a in $abis) {
     Set-Item -Path "env:$cargoLinkerVar" -Value $clang
     $cargoArgs = @('build', '--lib', '--target', $target, '-p', 'jasktv')
     if (-not $Debug) { $cargoArgs += '--release' }
+    # -Quick: the app and core are compiled in pieces side by side, for trying something out. A release goes without it.
+    if ($Quick) { $cargoArgs += '--config', 'profile.release.package.jasktv.codegen-units=16', '--config', 'profile.release.package.jasktv-core.codegen-units=16' }
     # Rune's release profile is built for size (opt-level s), which makes building and painting a page slow.
     $env:CARGO_PROFILE_RELEASE_OPT_LEVEL = '3'
     # -Names keeps function names in the library, for simpleperf.

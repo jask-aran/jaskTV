@@ -86,7 +86,9 @@ if [ -n "${DECKARD:-}" ]; then
   [ -f "$deckard/bin/avcodec-63.dll" ] || { echo "No Deckard FFmpeg in $deckard: run tools\\deckard-ffmpeg.ps1 on Windows first."; exit 1; }
   deckard_env="set DECKARD_FFMPEG_DIR=$deckard_win&& "
 fi
-(cd /mnt/c && cmd.exe /c "cd /d $win_rune && set CARGO_PROFILE_RELEASE_OPT_LEVEL=3&& $deckard_env%USERPROFILE%\.cargo\bin\cargo.exe build --release -p jasktv $features 2>&1") | tail -${TAIL:-60}
+# QUICK=1 compiles the app and core in pieces side by side, for trying something out. A release goes without it.
+quick=""; [ -n "${QUICK:-}" ] && quick="--config profile.release.package.jasktv.codegen-units=16 --config profile.release.package.jasktv-core.codegen-units=16"
+(cd /mnt/c && cmd.exe /c "cd /d $win_rune && set CARGO_PROFILE_RELEASE_OPT_LEVEL=3&& $deckard_env%USERPROFILE%\.cargo\bin\cargo.exe build --release -p jasktv $quick $features 2>&1") | tail -${TAIL:-60}
 # A successful build is put in place for the next time the app is opened. The running copy is left alone and no window opens:
 # this PC is in use. (Windows lets a file in use be renamed, not replaced.) RUNE_RELAUNCH=1 closes it and opens the new one,
 # only when the person at the PC asks for that. RUNE_NO_RELAUNCH=1 leaves the installed files as they are too.
