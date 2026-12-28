@@ -41,7 +41,7 @@ mod startup {
     pub fn opening(_: f64) -> bool { false }
     pub fn whole() {}
 }
-#[cfg(engine)]
+#[cfg(linked)]
 mod devices;
 
 use std::cell::{Cell, RefCell};
@@ -997,7 +997,7 @@ pub struct TvContext {
 
 pub struct State {
     live: ui::live::Guide,
-    #[cfg(engine)]
+    #[cfg(linked)]
     pub(crate) devices: devices::Devices,
     pub handle: AppHandle<State>,
     /// Core's sign-in: None until it answers.
@@ -4942,6 +4942,9 @@ impl State {
         } else if tx.focused().is_none() || was_text_focused {
             tx.focus_when_shown(key, true);
         }
+        // Whoever watches the website's screens sees each page opened for the first time, every time round.
+        #[cfg(all(target_arch = "wasm32", feature = "demo"))]
+        if demo::quiet() { let slot = self.scroll_slot(); self.page_scroll[slot] = 0.0; }
         let y = self.page_scroll[self.scroll_slot()];
         tx.scroll_to_y("page", y);
     }
@@ -5146,7 +5149,7 @@ impl State {
             || self.pin_entry.is_some() || self.menu.is_some() || self.downloads_open || self.syncing_open || self.tv_context.is_some()
             || self.open.last().is_some_and(|o| o.sources.is_some())
             || self.show_sources_open || self.show_season_download_open;
-        #[cfg(engine)]
+        #[cfg(linked)]
         let blocked = blocked || self.devices.open;
         blocked
     }
@@ -6637,7 +6640,7 @@ impl State {
     pub fn play(&mut self, mut item: Playing, mut queue: Vec<Playing>) {
         // The new Play starts from `prefs.volume`: persist a pending change first or it snaps back.
         self.flush_volume();
-        #[cfg(engine)]
+        #[cfg(linked)]
         devices::playback_changed(self);
         if self.play.is_none() { self.live.played_from = self.last_focus_key.clone(); }
         if let Some(mut old) = self.play.take() {
@@ -6836,7 +6839,7 @@ impl State {
             }
         }
         #[cfg(all(target_arch = "wasm32", feature = "demo"))]
-        let player = Player::url(demo::clip());
+        let (player, at) = { let player = Player::url(demo::clip()); let into = demo::into_clip(at); player.seek(into); (player, at - into) };
         #[cfg(not(all(target_arch = "wasm32", feature = "demo")))]
         let player = Player::url(net::url(&format!("/api/stream?k={}&t={at:.1}", enc(&p.item.media_key))));
         if let Some(w) = waker { player.set_waker(w); }
@@ -6872,7 +6875,7 @@ impl State {
         // The sleep timer is for the evening, not the episode: the next one starting keeps it, leaving the player ends it.
         self.sleep = None;
         self.flush_volume();
-        #[cfg(engine)]
+        #[cfg(linked)]
         devices::playback_changed(self);
         self.images.on_route_change();
         self.reset_player_popovers();
@@ -6941,7 +6944,7 @@ impl State {
         self.reset_player_popovers();
         self.account_at = self.clock - 30.0;
         if self.fullscreen { self.fullscreen = false; tx.set_full_screen(false); }
-        #[cfg(engine)]
+        #[cfg(linked)]
         devices::playback_changed(self);
         let card_key = self.open.last().filter(|o| o.person.is_none()).map(|o| o.card.key.clone());
         net::post_then(&self.handle, "/api/position", body, move |s, _, _| s.refresh_continuation_for(card_key));
@@ -7558,12 +7561,15 @@ fn poll_scene(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     s.images.reconcile_visible(&s.handle);
     if let Some(d) = s.images.retry_due(&s.handle) { tx.wake_after(d); }
     let mut changed = s.images.take_decode_ready();
+    changed |= up_hold_tick(s, now, tx);
     if s.images.redraw_due(now, None, tx) { changed = true; tx.animated(); }
     if let Some(d) = pending_decode_wake(s.images.needs_decode_wake()) { tx.wake_after(d); }
     s.prev_open_len = s.open.len();
     let focus = tx.focused().map(str::to_owned);
     if focus != s.last_focus_key { s.last_focus_key = focus; s.sync_tv_bar_opacity(); }
     if s.dest.is_live_page() && s.play.is_none() { changed |= s.poll_live(tx); }
+    // Another screen's remote works here, though the browser has its keyboard elsewhere.
+    if devices::linked() { s.devices.focused = true; devices::poll(s, tx); }
     let Some(p) = &mut s.play else { return changed };
     match p.player.as_ref().map(|pl| pl.state()) {
         Some(rune::PlayerState::Playing | rune::PlayerState::Ready) => { p.opened = true; p.previous = None; }
@@ -7645,8 +7651,8 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         if y > 0.0 { tx.scroll_to_y("page", y); }
     }
     s.prev_open_len = s.open.len();
-    #[cfg(engine)]
-    if net::embedded() { devices::poll(s, tx); }
+    #[cfg(linked)]
+    if devices::linked() { devices::poll(s, tx); }
     let mut changed_stats = false;
     #[cfg(engine)]
     if let Some(p) = &mut s.play {
@@ -7866,7 +7872,7 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             let still_trigger = s.tv_focus_ctx.as_ref().is_some_and(|c| c.key == key);
             let modal_open = s.menu.is_some() || s.downloads_open || s.syncing_open || s.pin_entry.is_some() || s.tv_keys
                 || s.open.last().is_some_and(|o| o.sources.is_some()) || s.show_sources_open || s.show_season_download_open;
-            #[cfg(engine)]
+            #[cfg(linked)]
             let modal_open = modal_open || s.devices.open;
             if still_trigger && !modal_open {
                 tx.focus_when_shown(key, true);
@@ -8667,6 +8673,9 @@ fn on_key_up_inner(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    // The website's own presses are no one's to Rune, which would show where they lead at once (demo.rs, `scene_do`).
+    #[cfg(all(target_arch = "wasm32", feature = "demo"))]
+    if matches!(ev.key, rune::Key::Up | rune::Key::Down | rune::Key::Left | rune::Key::Right) { tx.animated(); }
     s.enter();
     // Astra P0 trace wrap (inert unless enabled): handler duration + input stamp on guard drop.
     let _trace_guard = crate::trace::Guard::key(tx.input_time(), false);
@@ -8682,7 +8691,7 @@ fn on_key_inner(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     // Any real keydown after title/person entry counts as interaction: poll must
     // not later steal focus to the entry upgrade default.
     if s.title_entry_at.is_some() { s.title_entry_touched = true; }
-    #[cfg(engine)]
+    #[cfg(linked)]
     if s.devices.open { return false; }
     // TV does not stir on every raw key (repeats and edge no-ops armed ~8 s of 58 fps
     // waves after every press): there the stir happens in poll when the focused element
@@ -9344,8 +9353,8 @@ pub(crate) fn launch() {
         #[cfg(not(target_arch = "wasm32"))]
         net::start();
         startup::mark("app.core");
-        #[cfg(engine)]
-        if net::embedded() { devices::start(s); }
+        #[cfg(linked)]
+        if devices::linked() { devices::start(s); }
         s.waker = Some(waker);
         if !s.prefs.server_base.is_empty() {
             net::set_manual(s.prefs.server_base.clone(), s.prefs.server_secret.clone());
@@ -9425,7 +9434,7 @@ pub(crate) fn launch() {
     let app = app.media_keys();
     let app = app
         .on_focus(|s: &mut State, focused: bool, tx: &mut Tx| {
-            #[cfg(engine)]
+            #[cfg(linked)]
             { s.devices.focused = focused; }
             if focused && s.play.is_none() { s.stir(tx); }
         })
@@ -9516,7 +9525,7 @@ pub(crate) fn launch() {
 /// The app as it opens: nothing loaded, on Home.
 fn first_state(handle: AppHandle<State>, prefs: prefs::Prefs, prefs_note: Option<String>, anime_default: bool, nsfw_default: bool) -> State {
         State {
-        #[cfg(engine)]
+        #[cfg(linked)]
         devices: Default::default(),
         handle,
         live: Default::default(),

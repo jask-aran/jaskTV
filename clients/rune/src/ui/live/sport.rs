@@ -101,10 +101,16 @@ fn open_in_week(s: &mut State, id: &str, p: Page, tx: &mut Tx) {
     s.live.more.remove(OPEN_WAYS);
     if s.live.chosen.take().is_none_or(|was| was != id) {
         s.live.chosen = Some(id.to_string());
-        tx.scroll_into_view("week-panel");
+        show_panel(s, tx);
         // A remote goes into the card: OK opens a game, and OK again plays it.
         if let Some(e) = s.live.event(id) { land(tx, panel_start(e).into()); }
     }
+}
+
+/// Brings the open game's panel into view. With its numbers and table it can be taller than a window, where its top belongs
+/// under the days, not behind them; a remote goes to the end it's at.
+fn show_panel(s: &State, tx: &mut Tx) {
+    if s.prefs.game_detail && !on_tv() { tx.scroll_key_to("week-panel", live_page_top() + 8.0 + DAY_HEADS); } else { tx.scroll_into_view("week-panel"); }
 }
 
 fn choose(s: &mut State, id: &str, p: Page, tx: &mut Tx) {
@@ -515,7 +521,7 @@ fn week_panel(s: &State, e: Ev, w: f32, flush: (bool, bool)) -> El {
 fn flip_detail(s: &mut State, tx: &mut Tx) {
     s.prefs.game_detail = !s.prefs.game_detail;
     s.prefs.save();
-    tx.scroll_into_view("week-panel");
+    show_panel(s, tx);
     // Of a card taller than the screen, the end the remote is at.
     land(tx, "week-panel-more".into());
 }
@@ -907,7 +913,7 @@ fn game_cell(s: &State, e: Ev, w: f32, open: bool, timed: bool) -> El {
     let (id, day) = (e.id.clone(), e.day());
     // "128–121" in a narrow one.
     let small = if words.chars().count() > 6 && w < 70.0 { 11.0 } else { 12.0 };
-    let mut cell = col().key(format!("cell-{}", e.id)).w(w).radius(9.0).gap(4.0).justify_center().cursor(Cursor::Pointer).help(e.title.clone())
+    let mut cell = col().key(format!("cell-{}", e.id)).w(w).radius(9.0).gap(4.0).justify_center().cursor(Cursor::Pointer).help(e.title.clone()).label(format!("{}, {words}", e.title))
         .child(badges)
         .children((!timed && have).then(|| el().absolute(w - 13.0, 1.0).size(11.0, 11.0).radius(5.5).center().fill(c(if open { OPEN_FILL } else { 0x202020 })).child(dot(GREEN, 6.0))))
         .children(timed.then(|| row().h(15.0).gap(5.0).justify_center().items_center().children((have && !e.live).then(|| dot(GREEN, 6.0))).children((again && w >= 70.0).then(|| icon(&icons::PLAY, 10.0).color(c(GREEN)))).child(label(words, small, if have || back || e.live { 600.0 } else { 500.0 }, ink).truncate().max_w(w - 10.0))));

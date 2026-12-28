@@ -362,7 +362,7 @@ pub(super) fn tv_keyboard(s: &State, w: f32) -> El {
             .child(toggle));
     // When a nearby trusted client is connected and can act as a remote, offer to open its
     // text-entry box pointed at this TV instead of typing with the D-pad.
-    #[cfg(engine)]
+    #[cfg(linked)]
     if let Some((id, name)) = crate::devices::text_remote_target(s) {
         panel_col = panel_col.child(
             row().key("tv-kb-remote").w_full().h(tv_metrics::KB_TOGGLE_H).px(14.0).gap(9.0).radius(12.0).items_center()

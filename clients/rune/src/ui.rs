@@ -741,9 +741,8 @@ pub(crate) fn tv_topbar_down_target(s: &State) -> Option<(String, bool)> {
     Some((row_entry_target(s, &keys, Some("recently-added"), Some("home-recent")), true))
 }
 
-/// Whether the experimental TV rotating-carousel mode is active (Settings switch + TV layout). Always on the website: its
-/// TV is cut off at the side, where the highlight would otherwise go.
-pub(crate) fn rotation_carousels_on(s: &State) -> bool { on_tv() && (s.prefs.rotate_carousels || cfg!(all(target_arch = "wasm32", feature = "demo"))) }
+/// Whether the experimental TV rotating-carousel mode is active (Settings switch + TV layout).
+pub(crate) fn rotation_carousels_on(s: &State) -> bool { on_tv() && s.prefs.rotate_carousels }
 
 /// The page ground every surface sits on: pure black (user call on TV home: black,
 /// not the former warm grey #141312). Applied globally — browse root, topbar area,
@@ -755,6 +754,24 @@ pub(crate) const CANVAS: u32 = 0x000000;
 const INK: u32 = 0xF4F1ED;
 const DIM: u32 = 0xA6A29E;
 const SIDEBAR_W: f32 = 218.0;
+/// On a Mac the window's own buttons stand in the top left corner of the page, so the sidebar begins under them, and is
+/// narrower with them.
+const MAC_BUTTONS: f32 = 44.0;
+const MAC_SIDEBAR_W: f32 = 196.0;
+/// The insets of the phone this stands in for, where it isn't one: the website's has an Android's bars and camera.
+fn stood_in_insets(w: f32, h: f32) -> [f32; 4] {
+    #[cfg(all(target_arch = "wasm32", feature = "demo"))]
+    { crate::demo::insets(w, h) }
+    #[cfg(not(all(target_arch = "wasm32", feature = "demo")))]
+    { let _ = (w, h); [0.0; 4] }
+}
+/// Whether this is a Mac's window. The website's computer is one (demo.rs), and draws the buttons itself.
+pub(crate) fn mac() -> bool {
+    #[cfg(all(target_arch = "wasm32", feature = "demo"))]
+    { crate::demo::layout() == Some(crate::demo::Layout::Desktop) }
+    #[cfg(not(all(target_arch = "wasm32", feature = "demo")))]
+    { cfg!(target_os = "macos") }
+}
 const DESKTOP_HEADER: f32 = 86.0;
 const GAP: f32 = 12.0;
 /// Where pages start and how tall the bar over them is. The desktop keeps the sidebar on the left; on Android a TV
@@ -1439,11 +1456,12 @@ fn view_inner(s: &State, cx: &mut Cx<State>) -> El {
         // here because the CHROME closures shadow `s` with the chrome state.
         let tv_browse = forced_tv() && s.open.is_empty();
         if forced_phone() {
-            set_chrome(Chrome { start: 0.0, header: PHONE_HEADER, page_top: PHONE_HEADER, foot: PHONE_FOOT, compact: true, tv: false, unit: 1.0, bars: [0.0; 2] });
+            let [t, _, b, _] = stood_in_insets(w, h);
+            set_chrome(Chrome { start: 0.0, header: PHONE_HEADER + t, page_top: PHONE_HEADER + t, foot: PHONE_FOOT + b, compact: true, tv: false, unit: 1.0, bars: [t, b] });
         } else if forced_tv() {
             set_chrome(Chrome { start: TV_INSET * unit, header: TV_BAR_H * unit, page_top: if tv_browse { 0.0 } else { TV_BAR_H }, foot: 0.0, compact: false, tv: true, unit, bars: [0.0; 2] });
         } else {
-            let sw = if w < 700.0 { 144.0 } else if w < 900.0 { 168.0 } else if w < 1150.0 { 196.0 } else { SIDEBAR_W };
+            let sw = if w < 700.0 { 144.0 } else if w < 900.0 { 168.0 } else if w < 1150.0 || mac() { MAC_SIDEBAR_W } else { SIDEBAR_W };
             set_chrome(Chrome { start: GAP + sw, header: DESKTOP_HEADER, page_top: 0.0, foot: 0.0, compact: false, tv: false, unit: 1.0, bars: [0.0; 2] });
         }
     }
@@ -1487,9 +1505,9 @@ fn view_inner(s: &State, cx: &mut Cx<State>) -> El {
         #[cfg(target_os = "android")]
         let (safe, touch) = (cx.safe_area(), cx.touch_controls());
         #[cfg(not(target_os = "android"))]
-        let (safe, touch) = ([0.0; 4], forced_phone());
+        let (safe, touch) = (stood_in_insets(w, h), forced_phone());
         let root = player(s, p, w, h, safe, touch).children(if p.streams_open { live::sheet(s, w, h) } else { None }).children(live::banner(s, w));
-        #[cfg(engine)]
+        #[cfg(linked)]
         if s.devices.open {
             return root.child(crate::devices::sheet(s, h, w));
         }
@@ -1837,7 +1855,7 @@ fn browse(s: &State, w: f32, h: f32) -> El {
     }
     if s.dest.is_live_page() && s.open.is_empty() { root = root.children(live::sheet(s, w, clear_h)); }
     root = root.children(live::banner(s, w));
-    #[cfg(engine)]
+    #[cfg(linked)]
     if s.devices.open {
         return root.child(crate::devices::sheet(s, clear_h, w));
     }
@@ -2284,8 +2302,8 @@ fn desktop_header(s: &State, w: f32) -> El {
     let available = (w - page_start() - 32.0).max(0.0);
     let search_width = (available * 0.43).clamp(110.0, 400.0);
     let mut tools = row().gap(10.0).items_center().child(el().w(search_width).shrink().child(search_field(s)));
-    #[cfg(engine)]
-    if net::embedded() && crate::stage() == 'h' {
+    #[cfg(linked)]
+    if crate::devices::linked() && crate::stage() == 'h' {
         tools = tools.child(glass_circle(&icons::TV, "Devices", SEARCH_H).key("nav-devices")
             .live_opacity(&s.desktop_header_opacity)
             .focusable(true).press_on_return().on_press(|s: &mut State| crate::devices::show(s, None)));
@@ -2323,9 +2341,9 @@ fn sidebar(s: &State, h: f32) -> El {
     const HEADING: f32 = 34.0;
     // The brand block at the surface's top, centred on the header row's height (38 + SEARCH_H / 2
     // once the top padding is in); its height comes off the available space before anything else.
-    const BRAND_H: f32 = 64.0;
-    let top = GAP;
-    let available = (h - top - GAP - BRAND_H - SPACE).max(0.0);
+    let brand_h = if mac() { 52.0 } else { 64.0 };
+    let top = if mac() { MAC_BUTTONS } else { GAP };
+    let available = (h - top - GAP - brand_h - SPACE).max(0.0);
     // The downloads indicator sits in the footer above Settings; reserve its height (when shown) so the
     // nav rows and Keep watching still fit above it.
     let downloads_pending = s.downloads.iter().any(|d| d.state != "done");
@@ -2344,12 +2362,12 @@ fn sidebar(s: &State, h: f32) -> El {
     let room = available - fixed - 2.0 * pad;
     let mut bar = crate::components::glass_sidebar(col().key("sidebar").pin(Some(GAP), Some(top), None, Some(GAP)).w(page_start() - GAP).radius(20.0), 24.0)
         .px(10.0).py(pad).directional_focus();
-    let logo_width = (page_start() - GAP - 32.0).clamp(96.0, 144.0);
+    let logo_width = (page_start() - GAP - 32.0).clamp(96.0, if mac() { 120.0 } else { 144.0 });
     let logo_height = logo_width * 23.3 / 136.3;
     let logo = el().w(logo_width).h(logo_height).clip_corners([0.0; 4])
         .child(icon(&icons::WORDMARK, logo_width).color(c(0xF4F4F4))
             .pin(Some(0.0), Some((logo_height - logo_width) / 2.0), None, None));
-    bar = bar.child(row().key("sidebar-brand").w_full().h(BRAND_H).center().child(logo)).child(el().h(SPACE));
+    bar = bar.child(row().key("sidebar-brand").w_full().h(brand_h).center().child(logo)).child(el().h(SPACE));
     for (i, d) in Dest::ALL.iter().copied().enumerate() {
         let selected = d == s.dest && s.searched.is_empty() && s.open.is_empty();
         // Media server greyed out when no server catalogue is available.
@@ -2359,7 +2377,7 @@ fn sidebar(s: &State, h: f32) -> El {
             .fill(if selected { white(0.15) } else { white(0.0) })
             .hover_fill(if greyed { white(0.0) } else if selected { white(0.17) } else { white(0.08) })
             .cursor(if greyed { Cursor::Default } else { Cursor::Pointer })
-            .help(if greyed { "No media server available".to_string() } else { format!("Ctrl+{}", i + 1) })
+            .help(if greyed { "No media server available".to_string() } else if mac() { format!("⌘{}", i + 1) } else { format!("Ctrl+{}", i + 1) })
             .child(icon(ic, 20.0).color(if greyed { white(0.35) } else if selected { Color::WHITE } else { c(0xB0B0B0) }))
             .child(label(d.label(), 14.0, if selected { 650.0 } else { 500.0 }, if greyed { white(0.4) } else if selected { Color::WHITE } else { c(0xC8C8C8) }).truncate().shrink());
         if !greyed {
@@ -2400,7 +2418,7 @@ fn sidebar(s: &State, h: f32) -> El {
     }
     let settings_row = row().key("nav-settings").w_full().h(nav).radius(11.0).px(10.0).gap(10.0).items_center()
         .fill(if on { white(0.17) } else { white(0.0) }).hover_fill(if on { white(0.17) } else { white(0.08) }).cursor(Cursor::Pointer)
-        .help("Ctrl+,").on_press(|s: &mut State, tx: &mut Tx| s.select(Dest::Settings, tx))
+        .help(if mac() { "⌘," } else { "Ctrl+," }).on_press(|s: &mut State, tx: &mut Tx| s.select(Dest::Settings, tx))
         .child(icon(&icons::GEAR, 22.0).color(if on { Color::WHITE } else { c(0xB0B0B0) }))
         .child(label("Settings", 14.0, if on { 600.0 } else { 500.0 }, if on { Color::WHITE } else { c(0xC8C8C8) }))
         .children(s.premium().then(|| row().grow(1.0).justify_end().child(premium_pill(10.5))));
@@ -2579,8 +2597,8 @@ fn bars(s: &State, w: f32, root: El) -> El {
         .child(icon(&icons::WORDMARK, wordmark_w.max(1.0)).color(c(0xF4F4F4)).pin(Some(0.0), Some((22.0 - wordmark_w) / 2.0), None, None));
     // A phone's Live TV has its tabs there, and no room for another.
     let mut buttons = row().gap(if small { 8.0 } else { 10.0 }).items_center().children(syncing::button(s, size).filter(|_| !(small && live::header_tabs(s))));
-    #[cfg(engine)]
-    if net::embedded() {
+    #[cfg(linked)]
+    if crate::devices::linked() {
         // On a phone this is the cast/devices action (its own glyph, not the Shows tab's TV);
         // the wide header keeps the TV glyph it has always had.
         let devices_icon = if small { &icons::CAST } else { &icons::TV };
@@ -5534,14 +5552,14 @@ fn play_buttons(
             None => "Watch now".into(),
         },
     };
-    #[cfg(engine)]
-    let cast = jasktv_core::CastItem::from_key(
+    #[cfg(linked)]
+    let cast = crate::devices::CastItem::from_key(
         &item.media_key,
         &item.title,
         item.start.unwrap_or(0),
         pos.map_or(0, |p| p.d),
     )
-    .filter(|_| net::embedded());
+    .filter(|_| crate::devices::linked());
     let phone = compact();
     // On a phone Play and Sources share one row, so size them from `width` here (the row's 10pt gap
     // included) and apply `source_width` to the Sources pill below. A show's pill is wider (156pt)
@@ -5623,7 +5641,7 @@ fn play_buttons(
         actions = actions.child(title_growth_slot(s, "sources", sources_est, sources));
         actions = actions.child(watchlist_action(s, card));
     }
-    #[cfg(engine)]
+    #[cfg(linked)]
     if let Some(item) = cast {
         actions = actions.child(title_growth_slot(s, "play-on", 58.0 + "Play on".chars().count() as f32 * 9.0,
             title_action(s, "play-on", "Play on", &icons::CAST, false)
@@ -8853,9 +8871,9 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
     let direct_tracks = direct_video;
     let direct_speed = direct_video;
     let direct_pip = cfg!(target_os = "android") && !tv && playing;
-    #[cfg(engine)]
-    let direct_cast = net::embedded();
-    #[cfg(not(engine))]
+    #[cfg(linked)]
+    let direct_cast = crate::devices::linked();
+    #[cfg(not(linked))]
     let direct_cast = false;
     // Its remote has the volume: a TV has a button only while the app's own sound is down, to put it back.
     let quiet = p.muted || p.volume < 0.99;
@@ -8864,7 +8882,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
         desktop_dense_plan(
             bar_w_early, btn, bar_gap, desktop_time_w, compact, row_secondary, live,
             !p.queue.is_empty(), direct_video, if live { s.can_choose_stream() } else { p.item.tmdb.is_some() }, live || p.item.show,
-            direct_cast, cfg!(not(target_os = "android")), s.sleep.is_some(), centre, direct_pip, tv, quiet, span.is_some(),
+            direct_cast, cfg!(not(target_os = "android")) && safe == [0.0; 4], s.sleep.is_some(), centre, direct_pip, tv, quiet, span.is_some(),
         )
     };
     let seek_w = bar_w_early;
@@ -9561,8 +9579,8 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
         );
     }
     // Play on / Devices lives with the other session controls, not up by the clock.
-    #[cfg(engine)]
-    if net::embedded() && row_secondary && dense_plan.devices {
+    #[cfg(linked)]
+    if crate::devices::linked() && row_secondary && dense_plan.devices {
         buttons = buttons.child(
             player_circle(if phone { &icons::CAST } else { &icons::TV }, "Play on / Devices", btn)
                 .key("player-devices")
@@ -10155,8 +10173,8 @@ fn player_more_sheet(s: &State, p: &Play, w: f32, h: f32, pad_t: f32, pad_b: f32
                 ),
         );
     }
-    #[cfg(engine)]
-    if net::embedded() {
+    #[cfg(linked)]
+    if crate::devices::linked() {
         body = body.child(
             row_btn("more-devices", &icons::CAST, "Cast / Devices", None, "Play on / Devices")
                 .on_press(|s: &mut State| {

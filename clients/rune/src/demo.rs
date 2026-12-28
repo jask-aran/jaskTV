@@ -27,6 +27,10 @@ struct Scene {
     taken: bool,
     /// A film is on in it, as its canvas says (`data-playing`).
     playing: bool,
+    /// What it's called among the page's devices; empty for one that isn't.
+    name: String,
+    /// What it's playing, as it tells the others.
+    presence: serde_json::Value,
     app: Option<AppHandle<State>>,
 }
 
@@ -47,6 +51,13 @@ pub fn part() -> Option<String> { of(|s| s.part.clone()).filter(|p| !p.is_empty(
 pub fn quiet() -> bool { of(|s| !s.live && !s.taken).unwrap_or(false) }
 /// Whether it stands among others on the page, taken over or not: its background keeps still.
 pub fn still() -> bool { of(|s| !s.live).unwrap_or(false) }
+
+/// What an Android phone's screen keeps for itself, at the top, right, bottom and left: upright, the bar with the clock and
+/// the camera, and the one to swipe from; on its side for a film, only the camera. The page draws them.
+pub fn insets(w: f32, h: f32) -> [f32; 4] {
+    if layout() != Some(Layout::Phone) || part().is_some() { return [0.0; 4]; }
+    if w > h { [0.0, 0.0, 0.0, 34.0] } else { [34.0, 0.0, 18.0, 0.0] }
+}
 
 /// Whether the page opens scenes, so that the app doesn't open by itself.
 pub fn waits() -> bool {
@@ -73,14 +84,14 @@ pub fn open(app: App<State>, scene: Option<usize>) {
     }
 }
 
-/// Opens a scene in the canvas `id`. `layout`: "desktop", "tv" or "phone".
+/// Opens a scene in the canvas `id`. `layout`: "desktop", "tv" or "phone". `name`: what the others know it as, if they're to.
 #[wasm_bindgen]
-pub fn scene_open(id: String, layout: String, part: String, zoom: f32, live: bool) {
+pub fn scene_open(id: String, layout: String, part: String, zoom: f32, live: bool, name: String) {
     let n = SCENES.with(|s| {
         let mut s = s.borrow_mut();
         if s.iter().any(|x| x.id == id) { return None; }
         let layout = match layout.as_str() { "tv" => Layout::Tv, "phone" => Layout::Phone, _ => Layout::Desktop };
-        s.push(Scene { id, layout, part, zoom, live, taken: false, playing: false, app: None });
+        s.push(Scene { id, layout, part, zoom, live, taken: false, playing: false, name, presence: serde_json::Value::Null, app: None });
         Some(s.len() - 1)
     });
     if n.is_none() { return; }
@@ -125,6 +136,8 @@ pub fn scene_take(id: String, taken: bool) {
 pub fn scene_do(id: String, what: String) {
     with(&id, move |s, tx| {
         let (name, rest) = what.split_once(':').unwrap_or((&what, ""));
+        // Rune moves things only for someone at the app, and shows the end at once for what a program asks. This is for them.
+        if matches!(name, "next" | "previous" | "focus" | "scroll" | "across") { tx.animated(); }
         match name {
             "next" => tx.focus_next_in(rest, true),
             "previous" => tx.focus_previous_in(rest, true),
@@ -150,6 +163,8 @@ pub fn option(name: &str) -> Option<String> {
 pub fn picture(path: &str) -> String {
     match path.strip_prefix("t/p/") {
         Some(p) => format!("https://image.tmdb.org/t/p/{}", p.replacen("original/", "w1280/", 1)),
+        // A club's badge, by the site's own server (site/server/live.js).
+        None if path.starts_with("i/") => format!("/site/live/badge/{path}"),
         None => format!("/site/demo/art/{path}"),
     }
 }
@@ -157,6 +172,51 @@ pub fn picture(path: &str) -> String {
 /// The one film here, which its makers let anyone show: Sintel, by the Blender Foundation. A piece of it lies beside the page.
 pub fn has(media_key: &str) -> bool { media_key.rsplit('|').next() == Some("sintel") }
 pub fn clip() -> String { "/site/demo/clips/sintel.mp4".into() }
+/// How far into that piece `at` seconds of the film is, so a film moved to another screen carries on where it was.
+pub fn into_clip(at: f64) -> f64 { at.rem_euclid(36.0) }
+
+// ---- The page's screens as one person's devices (devices.rs) ------------------------------------------------------------
+//
+// What an app with a core finds over the Wi-Fi, these find here: the others at the top of the page, what each is playing,
+// and a way to send one a command. All that's on the screens is the app's own.
+
+/// What's sent to another device to be played there, as core's `CastItem` is.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CastItem { pub kind: String, #[serde(default)] pub title: String, #[serde(default)] pub position_ms: i64, #[serde(default)] pub duration_ms: i64, key: String }
+
+impl CastItem {
+    pub fn from_key(key: &str, title: &str, position_ms: i64, duration_ms: i64) -> Option<Self> {
+        has(key).then(|| Self { kind: "movie".into(), title: title.into(), position_ms, duration_ms, key: key.into() })
+    }
+    pub fn media_key(&self) -> Option<String> { Some(self.key.clone()) }
+}
+
+/// Whether the page has this screen among someone's devices (`data-name`).
+pub fn linked() -> bool { of(|s| !s.name.is_empty()).unwrap_or(false) }
+
+pub fn set_presence(presence: serde_json::Value) {
+    if let Some(n) = scene() { SCENES.with(|s| if let Some(x) = s.borrow_mut().get_mut(n) { x.presence = presence; }); }
+}
+
+/// What core would answer about the other devices; nothing for anything else.
+pub fn answer(path: &str, body: &str) -> Option<serde_json::Value> {
+    use serde_json::json;
+    let me = scene()?;
+    let rest = path.strip_prefix("/api/devices").filter(|_| linked())?;
+    if rest.is_empty() {
+        let now = js_sys::Date::now() as i64;
+        return Some(SCENES.with(|s| s.borrow().iter().enumerate().filter(|(n, x)| *n != me && !x.name.is_empty()).map(|(_, x)| {
+            let kind = match x.layout { Layout::Desktop => "desktop", Layout::Tv => "tv", Layout::Phone => "phone" };
+            json!({ "id": x.id, "name": x.name, "kind": kind, "near": true, "linked": true, "rtt": 4, "lastSeen": now, "presence": x.presence })
+        }).collect()));
+    }
+    if rest.starts_with("/resolve") { return Some(json!({ "ready": true })); }
+    let id = rest.strip_prefix('/')?.strip_suffix("/command")?;
+    let command = serde_json::from_str(body).ok()?;
+    with(id, move |s, tx| { tx.animated(); crate::devices::receive(s, tx, command) });
+    Some(json!({ "sent": true }))
+}
 
 /// Goes to a page of the whole app, where there are no scenes (`go`).
 #[wasm_bindgen]
@@ -168,6 +228,7 @@ pub fn demo_go(page: String) {
 /// "sources:movie:<id>" (with its copies open).
 fn go(s: &mut State, tx: &mut Tx, page: &str) {
     s.stop(tx);
+    crate::devices::close(s);
     let (what, rest) = page.split_once(':').unwrap_or((page, ""));
     match what {
         "movies" => s.select(Dest::Movies, tx),

@@ -1,6 +1,6 @@
 // What the preview's app is told. It is the real app (clients/rune, built by `tools/rune.sh demo`): it asks a server for
-// everything, and here this file answers: a few well-known titles (titles.js), Blender's open films, and
-// made-up channels, programmes and clubs. Times are counted from now, so something is always on.
+// everything, and here this file answers: a few well-known titles (titles.js), Blender's open films, this week's real
+// games, and made-up channels and programmes. Times are counted from now, so something is always on.
 const MIN = 60_000, HOUR = 60 * MIN, now = Date.now();
 const art = (slug, kind) => `/img/${slug}-${kind}.webp`;
 
@@ -50,14 +50,15 @@ const HOMES = {
 };
 
 const episodeKey = (t, e) => `series|home|${t.slug}-${e}`;
+const SINTEL = 888e3;
 const watching = (t, progress, left, e) => ({
   key: `${kindOf(t)}:${t.tmdb}`, card: card(t), name: t.title, identity: t.slug, art: (e && stillOf(t, e)) || backdropOf(t), progress, left, state: "watching", updated_at: now - HOUR,
   detail: e ? `S1 E${e}` : `${t.year}`, season: e ? 1 : null, episode: e ?? null, episode_name: e ? nameOf(t, e) : null, up_next: progress === 0, new_episode: progress === 0,
-  play: { url: "", title: t.title, subtitle: e ? `S1 E${e} · ${nameOf(t, e)}` : null, mediaKey: e ? episodeKey(t, e) : `movie|home|${t.slug}`, tmdb: t.tmdb, show: t.show, season: e ? 1 : null, episode: e ?? null },
+  play: { url: "", title: t.title, subtitle: e ? `S1 E${e} · ${nameOf(t, e)}` : null, mediaKey: e ? episodeKey(t, e) : `movie|home|${t.slug}`, tmdb: t.tmdb, show: t.show, season: e ? 1 : null, episode: e ?? null, start: t.slug === "sintel" ? 6 * MIN : null },
 });
 const stillOf = (t, e) => (t.slug === "caminandes" ? [art("cam1", "b"), art("caminandes", "b"), art("cam3", "b")][e - 1] : backdropOf(t));
 const LIBRARY = {
-  watching: [watching(by.Sintel, 0.42, "9 min left"), watching(by["Sprite Fright"], 0.3, "7 min left"), watching(by.Charge, 0.7, "1 min left"), watching(by.Caminandes, 0, null, 2), watching(by["Cosmos Laundromat"], 0.2, "10 min left")],
+  watching: [watching(by.Sintel, 6 * MIN / SINTEL, "9 min left"), watching(by["Sprite Fright"], 0.3, "7 min left"), watching(by.Charge, 0.7, "1 min left"), watching(by.Caminandes, 0, null, 2), watching(by["Cosmos Laundromat"], 0.2, "10 min left")],
   watchlist: cards(["Interstellar", "Violet Evergarden", "Spring", "The Godfather", "Agent 327: Operation Barbershop", "SPY x FAMILY", "Wing It!", "Oppenheimer", "Mob Psycho 100", "Big Buck Bunny", "Vinland Saga"]),
   owned: cards(["Coffee Run", "Vinland Saga", "Tears of Steel", "Pulp Fiction", "Elephants Dream", "Attack on Titan", "The Dark Knight", "Cosmos Laundromat", "House", "The Daily Dweebs", "Glass Half"]),
 };
@@ -84,38 +85,30 @@ const sources = (t) => ({ torrents: "off", addons: "done", saving: [], sources: 
   container: ext.toUpperCase(), stream: true, server: origin === "playlist" || origin === "addon", probe: { ...probe, duration: (t.runtime ?? 46) * 60, languages: ["en"], size } })) });
 
 // Live TV
-const CLUBS = { harbour: ["Harbour City", "HAR", "1d6fb8"], ironbridge: ["Ironbridge", "IRO", "b3261e"], northgate: ["Northgate", "NOR", "1f7a4d"], saltmarsh: ["Saltmarsh", "SAL", "e0a100"], kestrel: ["Kestrel Park", "KES", "5b3fa8"], redfern: ["Redfern", "RED", "c8461b"], oldport: ["Old Port", "OLD", "0f8b8d"], highfield: ["Highfield", "HIG", "27364b"] };
-const side = (k, score, periods = []) => ({ id: k, names: [CLUBS[k][0]], short: CLUBS[k][0], logo: `/img/club-${k}.webp`, colour: CLUBS[k][2], score: score == null ? null : String(score), periods });
+// The games are this week's real ones (site/server/live.js). Which channels show them is made up, as the channels are.
+const asked = window.fetch.bind(window), ask = (path) => asked(`/site/live/${path}`, { signal: AbortSignal.timeout(12000) }).then((r) => (r.ok ? r.json() : null)).catch(() => null);
 const CHANNELS = [["sport", "KITE Sport", "sports"], ["sport2", "KITE Sport 2", "sports"], ["one", "Harbour One", "entertainment"], ["film", "Reel", "movies"], ["news", "Meridian News", "news"], ["nature", "Fieldnotes", "documentary"], ["arena", "Arena+", "sports"], ["kids", "Pip!", "kids"], ["music", "Lowband", "music"], ["food", "Table Four", "lifestyle"]];
 const logoOf = (k) => `/img/ch-${k}.webp`;
 const way = (k, quality = 400) => ({ title: CHANNELS.find((c) => c[0] === k)[1], logo: logoOf(k), regions: ["GB"], quality, evidence: "guide", when: "now", copies: [`home|${k}`, `home|${k}b`], stations: [], checked: true });
-const SPORTS = [["football", "Football", "1e6b3a"], ["basketball", "Basketball", "b4551a"], ["cricket", "Cricket", "1d428a"]].map(([key, label, colour]) => ({ key, label, colour, logo: null, group: "Sports", teams: true, season: false, meeting: false, away_first: false }));
+const FOR_GAMES = ["sport", "arena", "sport2"];
+const shownOn = (g, i) => (g.finished ? [] : [way(FOR_GAMES[i % 3]), ...(i % 2 ? [way(FOR_GAMES[(i + 1) % 3], 300)] : [])]);
 const midnight = new Date(now); midnight.setHours(0, 0, 0, 0);
-const at = (day, hour) => midnight.getTime() + day * 24 * HOUR + hour * HOUR;
-const game = (id, sport, league, a, b, start, extra = {}, ways = [way("sport")]) => ({ id, sport, title: `${CLUBS[a.id][0]} v ${CLUBS[b.id][0]}`, start, on: false, finished: false, ways, elsewhere: [], ...extra, event: { league, sides: [a, b], stage: extra.stage ?? null, close: !!extra.close, leaders: extra.leaders ?? [], days: 1 } });
-const LISTINGS = [
-  game("g1", "football", "Coastal League", side("harbour", 2), side("ironbridge", 2), now - 82 * MIN, { on: true, stage: "82'", close: true }, [way("sport"), way("arena"), way("sport2", 300)]),
-  game("g2", "basketball", "National Hoops", side("kestrel", 88, ["24", "31", "33"]), side("redfern", 91, ["28", "26", "37"]), now - 95 * MIN, { on: true, stage: "4th, 6:12", close: true }, [way("arena"), way("sport2")]),
-  game("g3", "football", "Coastal League", side("northgate", 1), side("oldport", 0), now - 34 * MIN, { on: true, stage: "34'" }, [way("sport2")]),
-  game("g4", "football", "Coastal League", side("saltmarsh"), side("highfield"), now + 95 * MIN, {}, [way("sport"), way("sport2")]),
-  game("g5", "basketball", "National Hoops", side("oldport"), side("harbour"), now + 3.5 * HOUR, {}, [way("arena")]),
-  game("g6", "cricket", "Summer Series", side("northgate"), side("saltmarsh"), at(1, 14), {}, [way("sport")]),
-  game("g7", "football", "Coastal League", side("ironbridge"), side("kestrel"), at(1, 19.5), {}, [way("sport"), way("arena")]),
-  game("g8", "basketball", "National Hoops", side("redfern"), side("highfield"), at(2, 20), {}, [way("arena")]),
-  game("g9", "football", "Coastal League", side("oldport"), side("saltmarsh"), at(3, 17), {}, [way("sport2")]),
-  game("g10", "cricket", "Summer Series", side("harbour"), side("northgate"), at(4, 13), {}, [way("sport")]),
-  game("g11", "football", "Coastal League", side("highfield"), side("harbour"), at(5, 15), {}, [way("sport"), way("arena")]),
-];
-const names = Object.keys(CLUBS);
-for (let i = 0; i < 24; i++) {
-  const { key } = SPORTS[i % 3], a = names[(i * 3) % 8], b = names[(i * 3 + 1 + (i % 5)) % 8];
-  if (a !== b) LISTINGS.push(game(`m${i}`, key, ["Coastal League", "National Hoops", "Summer Series"][i % 3], side(a), side(b), at(1 + (i % 6), 12 + ((i * 7) % 10)), {}, [way(["sport", "arena", "sport2"][i % 3])]));
-}
-const ON = { loading: false, streams_loading: false, listings: LISTINGS, later: [], side_feeds: {}, chosen: { regions: ["GB"], sports: SPORTS.map((s) => s.key), teams: ["harbour"] }, sports: SPORTS, regions: [{ code: "GB", name: "United Kingdom" }] };
+const today = (g) => g.start >= midnight.getTime() && g.start < midnight.getTime() + 24 * HOUR;
+/** What's on, and the games worth opening, the most telling first: being played, then today's, then what's next. */
+const GAMES = ask("games.json").then((got) => {
+  const listings = (got?.listings ?? []).map((g, i) => ({ ...g, ways: shownOn(g, i) })), sports = got?.sports ?? [];
+  const worth = (g) => (g.on ? 0 : today(g) ? (g.finished ? 2 : 1) : g.finished ? 4 : 3);
+  const open = [...listings].filter((g) => g.event.sides.length === 2).sort((a, b) => worth(a) - worth(b) || a.start - b.start);
+  // Two, of different sports where there are.
+  const first = open[0], second = open.find((g) => g.sport !== first?.sport) ?? open[1];
+  return { open: [first, second].filter(Boolean), on: { loading: false, streams_loading: false, listings, later: [], side_feeds: {}, chosen: { regions: ["GB"], sports: sports.map((s) => s.key), teams: [] }, sports, regions: [{ code: "GB", name: "United Kingdom" }] } };
+});
+// For the page's stories (script.js).
+window.jaskGames = GAMES.then((g) => g.open);
 const PROGRAMMES = {
-  sport: [["Harbour City v Ironbridge", 130], ["Full Time", 45], ["Saltmarsh v Highfield", 120]], sport2: [["Northgate v Old Port", 120], ["The Touchline", 60], ["Classic Matches", 90]], one: [["The Long Weekend", 60], ["Meridian at Ten", 30], ["Quayside", 60], ["Late Ferry", 90]],
+  sport: [["Live football", 130], ["Full Time", 45], ["The evening game", 120]], sport2: [["Live football", 120], ["The Touchline", 60], ["Classic matches", 90]], one: [["The Long Weekend", 60], ["Meridian at Ten", 30], ["Quayside", 60], ["Late Ferry", 90]],
   film: [["Tears of Steel", 100], ["Sintel", 95], ["Cosmos Laundromat", 110]], news: [["Meridian Now", 60], ["World Report", 30], ["Business Hour", 60], ["Meridian Now", 60]], nature: [["Spring", 30], ["Tide Tables", 45], ["Big Buck Bunny", 30], ["Tide Tables", 60]],
-  arena: [["Kestrel Park v Redfern", 150], ["Courtside", 45], ["Old Port v Harbour City", 150]], kids: [["Caminandes", 25], ["The Daily Dweebs", 20], ["Big Buck Bunny", 40], ["Pip and the Moon", 45], ["Caminandes", 30]], music: [["Night Bus Sessions", 90], ["B-Sides", 60], ["Slow Hour", 90]], food: [["One Pot", 30], ["The Fish Man", 45], ["Market Day", 60], ["One Pot", 45]],
+  arena: [["Live basketball", 150], ["Courtside", 45], ["Live basketball", 150]], kids: [["Caminandes", 25], ["The Daily Dweebs", 20], ["Big Buck Bunny", 40], ["Pip and the Moon", 45], ["Caminandes", 30]], music: [["Night Bus Sessions", 90], ["B-Sides", 60], ["Slow Hour", 90]], food: [["One Pot", 30], ["The Fish Man", 45], ["Market Day", 60], ["One Pot", 45]],
 };
 const schedule = (k) => { let t = Math.floor(now / (30 * MIN)) * 30 * MIN - HOUR; const out = []; for (let i = 0; i < 9; i++) { const [name, mins] = PROGRAMMES[k][i % PROGRAMMES[k].length]; out.push([t, t + mins * MIN, name]); t += mins * MIN; } return out; };
 const CARDS = CHANNELS.map(([k, name]) => ({ key: `GB:${k}`, name, logo: logoOf(k), archive: null, keys: [`home|${k}`], on: schedule(k) }));
@@ -129,7 +122,7 @@ const LISTED = { loading: false, region: "GB", cards: CHANNELS.map(([k, name, ge
 const SERVER = { core: true, name: "Living room PC", account: "signed_in", version: "1.3" };
 const find = (kind, id) => ALL.find((t) => kindOf(t) === kind && t.tmdb === Number(id));
 
-function answer(path, q) {
+async function answer(path, q) {
   const p = path.split("/").filter(Boolean);
   if (p[0] === "health") return SERVER;
   if (p[0] === "account") return p[1] === "devices" ? { devices: [] } : { methods: ["code"] };
@@ -143,6 +136,7 @@ function answer(path, q) {
     case "season": { const t = find("show", p[2]); return t?.episodes.map((x, i) => ({ season: 1, episode: i + 1, name: nameOf(t, i + 1), overview: Array.isArray(x) ? x[1] : null, still: stillOf(t, i + 1), airDate: `${t.year}-03-0${i + 1}` })) ?? []; }
     case "sources": { const t = find(p[2], p[3]); return t && sources(t); }
     case "scores": return {};
+    case "probe": return { duration: SINTEL / 1000 };
     case "search": { const text = (q.get("q") ?? "").toLowerCase(); return ALL.filter((t) => t.title.toLowerCase().includes(text)).map(card); }
     case "playlists": return [{ uid: "home", name: "Living room", kind: "xtream", url: "http://example.com", username: "you", macAddress: "", enabled: true }];
     case "settings": return { tmdbKey: { set: true, last4: "demo" }, omdbKey: { set: false }, values: {} };
@@ -155,12 +149,15 @@ function answer(path, q) {
     case "live":
       switch (p[2]) {
         case undefined: return GUIDE();
-        case "on": return ON;
+        case "on": return (await GAMES).on;
         case "tv": return TV;
-        case "now": return { ...ON, listings: LISTINGS.filter((l) => l.on), cards: CARDS.slice(0, 6), saved: true };
+        case "now": { const { on } = await GAMES; return { ...on, listings: on.listings.filter((l) => l.on), cards: CARDS.slice(0, 6), saved: true }; }
         case "channel": return channel(q.get("key") ?? q.get("stream"));
         case "channels": return LISTED;
-        case "month": return { listings: LISTINGS, partial: false };
+        case "month": return { listings: (await GAMES).on.listings, partial: false };
+        case "game": return (await ask(`game/${(q.get("id") ?? "").replace("espn:", "")}.json`)) ?? {};
+        case "table": return (await ask(`table/${q.get("sport")}.json`)) ?? [];
+        case "teams": return [];
         case "mytv": case "categories": return [];
         default: return {};
       }
@@ -174,6 +171,5 @@ window.fetch = (input, init) => {
   const url = new URL(typeof input === "string" ? input : input.url, location.href);
   if (url.origin !== location.origin) return real(input, init);
   if (!/^\/(api|account|health|meta|admin)\b/.test(url.pathname)) return real(input, init);
-  const body = init?.method === "POST" ? { ok: true } : answer(url.pathname, url.searchParams);
-  return Promise.resolve(body === undefined ? new Response("{}", { status: 404 }) : Response.json(body));
+  return Promise.resolve(init?.method === "POST" ? { ok: true } : answer(url.pathname, url.searchParams)).then((body) => (body === undefined ? new Response("{}", { status: 404 }) : Response.json(body)));
 };

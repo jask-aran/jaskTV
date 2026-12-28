@@ -1019,8 +1019,12 @@ pub fn get<T: DeserializeOwned + Send + 'static>(handle: &AppHandle<State>, path
         let result = body.and_then(|b| serde_json::from_slice::<T>(&b).map_err(|e| e.to_string()));
         handle.update(move |s, tx| { s.enter(); apply(s, result, tx) });
     }));
+    #[cfg(all(target_arch = "wasm32", feature = "demo"))]
+    let near = crate::demo::answer(path, "");
     #[cfg(target_arch = "wasm32")]
     wasm_bindgen_futures::spawn_local(async move {
+        #[cfg(feature = "demo")]
+        if let Some(v) = near { let result = serde_json::from_value::<T>(v).map_err(|e| e.to_string()); handle.update(move |s, tx| { s.enter(); apply(s, result, tx) }); return; }
         let result = web::fetch_bytes(&target, None).await.and_then(|b| { note_api_response(b.len()); serde_json::from_slice::<T>(&b).map_err(|e| e.to_string()) });
         handle.update(move |s, tx| { s.enter(); apply(s, result, tx) });
     });
@@ -1076,8 +1080,12 @@ pub fn post_then(handle: &AppHandle<State>, path: &str, body: String,
         let result = body.and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string()));
         handle.update(move |s, tx| { s.enter(); apply(s, result, tx) });
     }));
+    #[cfg(all(target_arch = "wasm32", feature = "demo"))]
+    let near = crate::demo::answer(path, &body);
     #[cfg(target_arch = "wasm32")]
     wasm_bindgen_futures::spawn_local(async move {
+        #[cfg(feature = "demo")]
+        if let Some(v) = near { handle.update(move |s, tx| { s.enter(); apply(s, Ok(v), tx) }); return; }
         let result = web::fetch_bytes(&target, Some(body)).await.and_then(|b| { note_api_response(b.len()); serde_json::from_slice(&b).map_err(|e| e.to_string()) });
         handle.update(move |s, tx| { s.enter(); apply(s, result, tx) });
     });

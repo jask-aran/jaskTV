@@ -193,7 +193,7 @@ fn account(s: &State, w: f32) -> Vec<El> {
         setting("Recovery code", Some("Opens your account if you lose all your devices"), button("open-recovery", "New code", |s, _| s.settings_form = Some("recovery")))
     }]));
     if let Some(d) = devices(s) { out.push(d); }
-    #[cfg(engine)]
+    #[cfg(linked)]
     if on_tv() {
         out.push(card(vec![setting("Play on another device", Some("Or use this one as its remote"), button("open-devices", "Choose", |s, _| crate::devices::show(s, None)))]));
     }

@@ -20,6 +20,10 @@ fn main() {
     let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     println!("cargo::rustc-check-cfg=cfg(engine)");
     if os == "windows" || os == "android" { println!("cargo:rustc-cfg=engine"); }
+    // `linked`: it works with the account's other devices (devices.rs), as every app with a core of its own does. The
+    // website's screens do too, with each other (demo.rs).
+    println!("cargo::rustc-check-cfg=cfg(linked)");
+    if os == "windows" || os == "android" || std::env::var_os("CARGO_FEATURE_DEMO").is_some() { println!("cargo:rustc-cfg=linked"); }
     if os != "windows" { return; }
     println!("cargo:rerun-if-changed=assets/jasktv.ico");
     winresource::WindowsResource::new().set_icon("assets/jasktv.ico")

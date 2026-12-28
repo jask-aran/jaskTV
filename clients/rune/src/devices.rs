@@ -2,7 +2,10 @@
 use crate::icons;
 use crate::ui::{black, c, clock_text, label, tv_metrics, white, Tv};
 use crate::{net, Playing, State};
-use jasktv_core::CastItem;
+#[cfg(engine)]
+pub(crate) use jasktv_core::CastItem;
+#[cfg(not(engine))]
+pub(crate) use crate::demo::CastItem;
 use rune::{col, el, icon, row, text_input, Color, Cursor, El, Icon, Key, KeyEvent, ScrollSpec, TextStyle, Tx, WakeKey};
 use serde_json::{json, Value};
 
@@ -43,14 +46,31 @@ pub(crate) struct Devices {
 }
 
 fn now() -> i64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as i64
+    #[cfg(engine)]
+    { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as i64 }
+    #[cfg(not(engine))]
+    { js_sys::Date::now() as i64 }
+}
+
+/// Whether there are other devices to work with: with a core of its own, or on the website, where its screens have each other.
+pub(crate) fn linked() -> bool {
+    #[cfg(engine)]
+    { net::embedded() }
+    #[cfg(not(engine))]
+    { crate::demo::linked() }
 }
 
 pub fn start(s: &State) {
-    let handle = s.handle.clone();
-    jasktv_core::on_remote_command(move |command| {
-        handle.update(move |s, tx| receive(s, tx, command));
-    });
+    // On the website a command goes straight to the screen it's for (demo.rs).
+    #[cfg(not(engine))]
+    let _ = s;
+    #[cfg(engine)]
+    {
+        let handle = s.handle.clone();
+        jasktv_core::on_remote_command(move |command| {
+            handle.update(move |s, tx| receive(s, tx, command));
+        });
+    }
 }
 
 fn current(s: &State) -> Option<CastItem> {
@@ -148,7 +168,10 @@ pub fn poll(s: &mut State, tx: &mut Tx) {
                 json!({"title": title, "label": label, "secure": false, "field": text_field, "text": text})
             };
         }
+        #[cfg(engine)]
         jasktv_core::set_presence(presence);
+        #[cfg(not(engine))]
+        crate::demo::set_presence(presence);
     }
 }
 
@@ -261,7 +284,7 @@ fn take_over(s: &mut State, item: CastItem, from: Option<(String, i64)>) {
     });
 }
 
-fn receive(s: &mut State, tx: &mut Tx, cmd: Value) {
+pub(crate) fn receive(s: &mut State, tx: &mut Tx, cmd: Value) {
     if !s.signed_in() { return; }
     let ms = cmd["ms"].as_i64().unwrap_or(0);
     let kind = cmd["type"].as_str().unwrap_or("");

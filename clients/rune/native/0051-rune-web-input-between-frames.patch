@@ -1,0 +1,20 @@
+rune-web-input-between-frames: a glide a key starts on the web begins at its start
+
+The browser hands input over between frames. The clock took what it started for motion already running and charged it up
+to a quarter of a second of idle time, so a page moved most of the way in its first frame.
+
+---
+diff --git a/crates/rune/src/platform/web/input/window.rs b/crates/rune/src/platform/web/input/window.rs
+index 0cef6c70a2..c56db431a0 100644
+--- a/crates/rune/src/platform/web/input/window.rs
++++ b/crates/rune/src/platform/web/input/window.rs
+@@ -52,6 +52,9 @@ impl Running {
+             _ => None,
+         };
+         if let Some(redraw) = self.in_canvas_window_input(event, window, wheel_meta) { return self.frame_touch.mark_full_if(redraw); }
++        // This runs between frames. With nothing moving, what the input starts begins now: the clock would take it for
++        // motion that was already running, and charge it the time since the last frame.
++        if !self.app.rt().animating && !self.app.compositor_animating() { self.clock.hold(crate::time::Instant::now()); }
+         let scale = window.scale_factor() as f32;
+         let mut activate = crate::input::host_events::WebActivate::Never;
+         let (mut immediate, mut is_key_down, mut touch_scroll_only) = (false, false, false);

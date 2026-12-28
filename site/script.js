@@ -30,12 +30,36 @@ function open(canvas) {
   if (opened.has(canvas) || !shown(canvas)) return;
   opened.add(canvas);
   const { layout, part = "" } = canvas.dataset;
-  scene_open(canvas.id, layout, part, zoomOf(canvas), "live" in canvas.dataset);
+  scene_open(canvas.id, layout, part, zoomOf(canvas), "live" in canvas.dataset, canvas.dataset.name ?? "");
   resized.observe(canvas);
   canvas.parentElement.classList.add("open");
 }
 
 class Left extends Error {}
+
+const KEYS = { Up: "ArrowUp", Down: "ArrowDown", Left: "ArrowLeft", Right: "ArrowRight", OK: "Enter", Back: "Escape" };
+const sendKey = (canvas, type, name, repeat = false) => canvas.dispatchEvent(new KeyboardEvent(type, { key: KEYS[name], code: KEYS[name], repeat, bubbles: true, cancelable: true }));
+/** A TV's remote, beside it. It shows what's being pressed, and is there to press once the TV has been taken over. */
+const pads = new Map();
+class Pad {
+  constructor(canvas) {
+    this.keys = {};
+    const pad = document.createElement("div"); pad.className = "pad"; pad.role = "group"; pad.ariaLabel = "Remote"; pad.inert = true; this.element = pad;
+    for (const name of Object.keys(KEYS)) {
+      const b = this.keys[name] = document.createElement("button"); b.className = name.toLowerCase(); b.ariaLabel = name; b.type = "button"; if (name === "OK") b.textContent = "OK"; pad.append(b);
+      // Held, it goes on, as a remote's does.
+      let again; const up = () => { if (!b.held) return; b.held = false; clearTimeout(again); this.light(name, false); sendKey(canvas, "keyup", name); };
+      b.onpointerdown = (e) => { if (e.button) return; e.preventDefault(); b.setPointerCapture(e.pointerId); b.held = true; this.light(name, true); sendKey(canvas, "keydown", name); const on = () => { sendKey(canvas, "keydown", name, true); again = setTimeout(on, 90); }; if (!/OK|Back/.test(name)) again = setTimeout(on, 450); };
+      b.onpointerup = b.onpointercancel = up;
+      // By a keyboard or a screen reader.
+      b.onclick = (e) => { if (e.detail) return; sendKey(canvas, "keydown", name); sendKey(canvas, "keyup", name); };
+    }
+    canvas.closest(".tile").append(pad);
+  }
+  light(name, on) { this.keys[name]?.classList.toggle("on", on); }
+}
+for (const c of $$('canvas[data-layout="tv"]')) pads.set(c, new Pad(c));
+
 // The app takes the keyboard when it's pressed. In what's only watched that would be the visitor's, who may be reading or
 // scrolling with it: it may have it only for what came with the app that's there to use.
 const focus = HTMLElement.prototype.focus, fields = "canvas, textarea, input, [data-rune-a11y] *";
@@ -46,6 +70,7 @@ HTMLElement.prototype.focus = function (...how) { if (taken || !this.matches(fie
 class Hand {
   constructor(canvas, there) {
     Object.assign(this, { canvas, there, id: canvas.id, touch: canvas.dataset.layout === "phone", x: canvas.clientWidth * 0.8, y: canvas.clientHeight * 0.92 });
+    this.pad = pads.get(canvas);
     if (canvas.dataset.layout !== "tv") { this.mark = document.createElement("i"); this.mark.className = this.touch ? "finger" : "cursor"; canvas.parentElement.append(this.mark); this.place(); }
   }
   place() { if (this.mark) this.mark.style.transform = `translate(${this.x}px, ${this.y}px)`; }
@@ -64,9 +89,11 @@ class Hand {
   /** Where the app has something of that name on show: the `nth`, waiting for it to come. */
   async find(name, nth = 0) {
     for (let i = 0; i < 40; i++) {
-      const o = this.canvas.getBoundingClientRect(), fits = typeof name === "string" ? (x) => x === name : (x) => name.test(x);
-      const r = $$(`#${this.id} ~ [data-rune-a11y] :is(button, a, [role=button], [role=tab], [role=link])`).filter((e) => fits((e.getAttribute("aria-label") ?? e.textContent).trim())).map((e) => e.getBoundingClientRect())
+      const o = this.canvas.getBoundingClientRect(), fits = typeof name === "string" ? (x) => x === name : name instanceof RegExp ? (x) => name.test(x) : name;
+      const shown = (what) => $$(`#${this.id} ~ [data-rune-a11y] :is(${what})`).filter((e) => fits((e.getAttribute("aria-label") ?? e.textContent).trim())).map((e) => e.getBoundingClientRect())
         .filter((r) => r.width && r.x + r.width / 2 > o.x && r.x + r.width / 2 < o.right && r.y + r.height / 2 > o.y && r.y + r.height / 2 < o.bottom)[nth];
+      // What can be pressed, or the words on a card that can.
+      const r = shown("button, a, [role=button], [role=tab], [role=link]") ?? shown("p");
       if (r) return { x: r.x - o.x + r.width / 2, y: r.y - o.y + r.height / 2 };
       await this.rest(50);
     }
@@ -100,14 +127,18 @@ class Hand {
     finally { this.send("pointerup", { button: 0 }); this.mark.classList.remove("down"); }
     await this.rest(ms - 460);
   }
-  /** Puts a TV's highlight where the next press has to find it, wherever the arrows left it (demo.rs, `scene_do`). */
-  async aim(what) { scene_do(this.id, what); await this.rest(420); }
+  /** Puts a TV's highlight where the next press has to find it (demo.rs, `scene_do`), as if that button had got it there. */
+  async aim(what, button = "Down") { this.pad?.light(button, true); scene_do(this.id, what); try { await this.rest(140); } finally { this.pad?.light(button, false); } await this.rest(420); }
+  /** One of a remote's buttons, down and up again. */
+  async key(name, down = 90) {
+    this.pad?.light(name, true); sendKey(this.canvas, "keydown", name);
+    try { await this.rest(down); } finally { sendKey(this.canvas, "keyup", name); this.pad?.light(name, false); }
+  }
   /** A remote's buttons, one after another. */
   async keys(names, each = 600) {
-    for (const key of names.split(" ")) {
-      const k = { Up: "ArrowUp", Down: "ArrowDown", Left: "ArrowLeft", Right: "ArrowRight", OK: "Enter", Back: "Escape" }[key];
-      const what = { key: k, code: k, cancelable: true };
-      this.canvas.dispatchEvent(new KeyboardEvent("keydown", what)); try { await this.rest(60); } finally { this.canvas.dispatchEvent(new KeyboardEvent("keyup", what)); }
+    for (const name of names.split(" ")) {
+      // Up held goes to the menu at the top, wherever the highlight is.
+      await this.key(name === "Menu" ? "Up" : name, name === "Menu" ? 650 : 90);
       await this.rest(each);
     }
   }
@@ -118,68 +149,115 @@ const together = ({ desktop, tv, phone }) => {
   const each = (...does) => Promise.all([desktop, tv, phone].map((h, i) => h && does[i]?.(h)));
   const rest = (ms) => (desktop ?? tv ?? phone).rest(ms);
   const step = async (pc, remote, finger, after = 750) => { await each(pc, remote, finger); await rest(after); };
-  /** All find it first, in their own time, and then press at once. A TV's highlight starts at `from` and gets there by `keys`. */
-  const press = async (name, from, keys, after = 1500) => {
-    await step((h) => h.over(name), async (h) => { await h.aim(from); if (keys) await h.keys(keys, 450); }, (h) => h.over(name), 450);
-    await step((h) => h.tap(), (h) => h.keys("OK", 30), (h) => h.tap(), after);
+  /** All find it first, in their own time, and then press at once. A TV gets there by `keys`, from where it is or `from`. */
+  const press = async (name, keys, { from, button, after = 1500 } = {}) => {
+    await step((h) => h.over(name), async (h) => { if (from) await h.aim(from, button); if (keys) await h.keys(keys, 420); }, (h) => h.over(name), 450);
+    await step((h) => h.tap(), (h) => h.key("OK"), (h) => h.tap(), after);
   };
   return { step, press };
 };
+/** Tells a game by its sides: the week gives their full names, a phone's list the short ones. */
+const named = (game) => (x) => x === game.title || game.event.sides.every((s) => x.includes(s.short ?? s.names[0]));
 const middle = (h) => h.to(h.canvas.clientWidth * 0.5, h.canvas.clientHeight * 0.55);
 
 /** Each section's screens, over and over. */
 const STORIES = {
   // A look round the whole app, a page at a time, and home again to carry on with a film.
   hero: { from: "home", async tell(who) {
-    const { step, press } = together(who), { say } = who;
-    say("Everything you have, in one place");
-    await step(middle, (h) => h.keys("Down"));
-    await step((h) => h.scroll(420, 1400), (h) => h.keys("Down Down"), (h) => h.scroll(260, 1400), 1000);
-    await step((h) => h.scroll(-460, 1400), (h) => h.keys("Up Up"), (h) => h.scroll(-300, 1400));
-    say("Films");
-    await press("Movies", "focus:nav-0", "Right");
-    await step(middle, (h) => h.keys("Down"));
-    await step((h) => h.scroll(380, 1400), (h) => h.keys("Right Right"), (h) => h.scroll(250, 1400), 1000);
-    say("Shows");
-    await press("Shows", "focus:nav-1", "Right");
-    await step(middle, (h) => h.keys("Down"));
-    await step((h) => h.scroll(380, 1400), (h) => h.keys("Right Right"), (h) => h.scroll(250, 1400), 1000);
-    say("Your teams, live");
-    await press("Live TV", "focus:nav-2", "Right");
+    const { step, press } = together(who), { say, lead, desktop, tv, phone } = who, [game] = await window.jaskGames;
+    /** Down the page, each their own way. */
+    const down = (pc, finger, keys = "Down Down Down") => step(async (h) => { await middle(h); await h.scroll(pc, 1500); }, (h) => h.keys(keys, 560), (h) => h.scroll(finger, 1500), 1100);
+
+    // First together: the whole app, a page at a time, the same on all three.
+    say("desktop", "Everything you have and everything you’re watching, on one page");
+    await down(420, 260);
+    say("desktop", "Your films, wherever they come from");
+    await press("Movies", "Menu Right");
+    await down(420, 260);
+    say("desktop", "Shows that know which episode you’re up to");
+    await press("Shows", "Menu Right");
+    await down(420, 260);
+    say("desktop", "This week’s games, with the scores as they happen");
+    await press("Live TV", "Menu Right");
     // It opens where it was left, which is the guide the second time.
-    if (![who.desktop, who.tv, who.phone].some((h) => h?.has(/^Season$/))) await press("Sport", "focus:live-tab-0", "");
+    if (![desktop, tv, phone].some((h) => h?.has(/^Season$/))) await press("Sport", "", { from: "focus:live-tab-0", button: "Up" });
     if (!navigator.connection?.saveData) fetch(CLIP).then((r) => r.blob()).catch(() => {});
-    await step(middle, (h) => h.keys("Down"));
-    await step((h) => h.scroll(340, 1400), (h) => h.keys("Down Down"), (h) => h.scroll(260, 1400), 1000);
-    await step((h) => h.scroll(-380, 1400), (h) => h.keys("Up Up"), (h) => h.scroll(-300, 1400));
-    say("What’s on");
-    await press("Guide", "focus:live-tab-0", "Right Right");
-    await step(middle, (h) => h.keys("Down"));
-    await step((h) => h.scroll(200, 1400), (h) => h.keys("Down Down"), (h) => h.scroll(200, 1400), 1000);
-    say("What you keep");
-    await press("Library", "focus:nav-3", "Right");
-    await step(middle, (h) => h.keys("Down"));
-    await step((h) => h.scroll(300, 1400), (h) => h.keys("Down Down"), (h) => h.scroll(220, 1400), 1000);
-    say("Carry on where you left off");
-    await press("Home", "focus:nav-1", "Left");
-    const film = /^Resume 2010/, resumes = (h) => h.tap();
-    // In a TV's gliding shelf the highlight is on the whole card, and only a press on its picture carries on with it.
-    await step((h) => h.over(film), async (h) => { await h.aim("next:watching-shelf-all"); const p = await h.find(film); if (p) await h.to(p.x, p.y, 1); h.on = !!p; }, (h) => h.over(film), 700);
-    await step(resumes, resumes, resumes, 600);
-    await step(async (h) => { await middle(h); await h.rest(9000); }, (h) => h.rest(9500), (h) => h.rest(9500), 0);
-    // A TV's first Back only puts the player's buttons away, if they're still up.
-    const back = async (h) => { await h.keys("Back", 30); await h.rest(500); if ("playing" in h.canvas.dataset) await h.keys("Back", 30); };
-    await step(back, back, back, 1200);
+    if (game) {
+      await press(named(game), "", { from: `focus:cell-${game.id}`, after: 1300 });
+      say("desktop", "Open one for the score, the stats and who’s showing it");
+      // More of it, where it opened in the week. A phone has a page of it, and a TV's is a card that fits.
+      await step((h) => h.over("More detail"), null, null, 300);
+      await step((h) => h.tap(), (h) => h.keys("Right", 900), (h) => h.scroll(240, 1400), 3200);
+      // Away again: the computer's and the TV's opened in the week, a phone's on a page of its own.
+      await step((h) => h.over(/^Close/), null, async (h) => { await h.scroll(-320, 800); await h.over(/^Back/); }, 300);
+      await step((h) => h.tap(), (h) => h.key("Back"), (h) => h.tap(), 700);
+    }
+    say("desktop", "A guide to all your channels");
+    await press("Guide", "Right Right", { from: "focus:live-tab-0", button: "Up" });
+    await down(200, 200);
+    say("desktop", "And your own collection, beside everything else");
+    await press("Library", "Menu Right");
+    await down(320, 220);
+    say("desktop", "");
+    await press("Home", "Menu Left Left Left Left", { after: 900 });
+
+    const resume = /^Resume 2010/;
+    if (!desktop || !tv || !phone) {
+      const h = desktop ?? tv ?? phone, name = h.canvas.dataset.layout;
+      say(name, "Carry on where you left off");
+      await h.press(resume); await h.rest(9000); await h.key("Back"); await h.rest(1200);
+      return;
+    }
+    // Then apart: one film, started on the computer, moved to the TV, run from the phone, and taken along. The screens are
+    // each other's devices (demo.rs), so this is what the app does between any two.
+    lead("desktop"); say("desktop", "Start watching on your computer…");
+    await desktop.rest(500); await desktop.press(resume); const began = performance.now(); await desktop.rest(700); await middle(desktop); await desktop.rest(2600);
+    // The player's buttons go while nobody moves, and come back for whoever does.
+    await desktop.to(desktop.x - 60, desktop.y + 50); await desktop.press("Play on / Devices"); await desktop.rest(1100); await desktop.over("Play on"); await desktop.rest(500); await desktop.tap();
+    await tv.rest(700); lead("tv"); say("tv", "…keep going on your TV…");
+    await tv.rest(4600);
+    lead("phone", "tv"); say("phone", "…controlled from your phone…");
+    await phone.rest(500); await phone.press("Devices"); await phone.rest(1000); await phone.press("Remote", 1); await phone.over("Play / pause");
+    // Stopped, gone on with, and taken back, each where the film has something to see.
+    await phone.rest(Math.max(600, 18_000 - (performance.now() - began))); await phone.tap(); await phone.rest(1700); await phone.tap(); await phone.rest(500);
+    await phone.over("Back 10 seconds"); await phone.rest(1900); await phone.tap(); await phone.rest(2200);
+    await phone.press("Back"); await phone.rest(700);
+    lead("phone"); say("phone", "…and take it with you");
+    await phone.press("Watch here"); await phone.rest(6000);
+    // All home again, where the next time round begins.
+    lead(); say("phone", "");
+    await Promise.all([phone.key("Back"), tv.keys("Menu", 300), middle(desktop)]);
+    await phone.rest(1300);
   } },
   films: { from: "movies", async tell({ desktop: h }) { h.x = h.canvas.clientWidth * 0.6; h.y = h.canvas.clientHeight * 0.6; h.mark.hidden = true; await h.rest(900); await h.scroll(1100, 11000); await h.rest(800); await h.scroll(-1100, 7000); await h.rest(500); } },
   sources: { from: `sources:${FILM}`, async tell({ desktop: h }) {
     await h.rest(1500);
     for (const name of [/^Jellyfin/, /^Playlists/, /^Add-ons/, /^All/]) { await h.press(name); await h.rest(1300); }
   } },
-  sport: { from: "live", async tell({ tv: h }) { await h.rest(900); await h.keys("Down Down Right Right Down Left Up Up", 950); await h.rest(700); } },
+  sport: { from: "live", async tell({ tv: h }) {
+    for (const game of await window.jaskGames) {
+      await h.rest(900); await h.aim(`focus:cell-${game.id}`); await h.rest(700); await h.key("OK"); await h.rest(1900);
+      await h.keys("Down Down Down", 900); await h.rest(900); await h.key("Back"); await h.rest(900);
+    }
+    await h.keys("Down Right Down", 800);
+  } },
   watching: { from: "home", async tell({ desktop: h }) { for (const name of [/^Sintel/, /^Sprite Fright/, /^Charge/, /^Caminandes/, /^Sprite Fright/]) { await h.over(name); await h.rest(1100); } } },
   guide: { from: "live:guide", async tell({ desktop: h }) { await h.rest(600); await h.to(h.canvas.clientWidth * 0.6, h.canvas.clientHeight * 0.45); await h.scroll(260, 2200); await h.rest(1200); await h.scroll(-260, 1800); await h.rest(1200); } },
 };
+
+/** Says something over one of the three at the top, and nothing over the others. */
+const words = Object.fromEntries($$(".hero .lit").map((t) => [t.querySelector("canvas").dataset.layout, t.querySelector(".say")]));
+let spoken = 0;
+async function say(over, what) {
+  const turn = ++spoken; for (const p of Object.values(words)) p.classList.remove("on");
+  if (!what) return;
+  await wait(260); if (turn !== spoken) return;
+  // Where there's one screen, over that.
+  const p = words[over].offsetParent ? words[over] : Object.values(words).find((p) => p.offsetParent);
+  if (p) { p.textContent = what; p.classList.add("on"); }
+}
+/** Lights the screens it's about, and lowers the others; all of them, where none are named. */
+const lead = (...names) => { for (const c of $$(".hero canvas")) c.parentElement.classList.toggle("aside", names.length > 0 && !names.includes(c.dataset.layout)); };
 
 const hands = new Map();
 /** Plays a section for as long as it's on show. */
@@ -189,12 +267,13 @@ async function play(section) {
   const { from, tell } = STORIES[section.dataset.play], there = () => section.dataset.seen === "yes" && !document.hidden && !taken?.closest(`#${section.id}`);
   try {
     await app();
-    const screens = $$(`#${section.id} canvas`).filter(shown), who = { say: (words) => { $("#doing").textContent = words; } };
+    const screens = $$(`#${section.id} canvas`).filter(shown), who = { say, lead };
+    lead(); say("desktop", "");
     for (const c of screens) { open(c); if (!hands.has(c)) hands.set(c, new Hand(c, there)); who[c.dataset.layout] = hands.get(c); }
     while (there()) {
       // Only where someone comes in: from then on they find their own way back to the start.
       for (const c of screens) scene_do(c.id, from);
-      await wait(1200);
+      await wait(2600);
       for (;;) await tell(who);
     }
   } catch (e) {
@@ -215,9 +294,9 @@ const seen = new IntersectionObserver((all) => {
 const begin = (section) => { if (!(paused && navigator.connection?.saveData)) play(section); };
 document.addEventListener("visibilitychange", () => { if (!document.hidden) for (const s of $$("[data-play]")) if (s.dataset.seen === "yes") begin(s); });
 
-const button = $("#pause"), say = () => { button.ariaLabel = paused ? "Play" : "Pause"; button.classList.toggle("paused", paused); };
-button.onclick = () => { paused = !paused; say(); if (!paused) for (const s of $$("[data-play]")) if (s.dataset.seen === "yes") begin(s); };
-say();
+const button = $("#pause"), told = () => { button.ariaLabel = paused ? "Play" : "Pause"; button.classList.toggle("paused", paused); };
+button.onclick = () => { paused = !paused; told(); if (!paused) for (const s of $$("[data-play]")) if (s.dataset.seen === "yes") begin(s); };
+told();
 
 /** Lets a device go from how it stood to how it stands. The app measures its canvas as it appears on the page, turned and
     half grown, so until it's there the canvas gives the size it will have. */
@@ -229,13 +308,17 @@ function go(screen, transform, how, origin = "50% 50%") {
   move.finished.then(there, there);
 }
 
+// Its clock tells the time.
+const clock = $(".bar time"), tick = () => { clock.textContent = new Date().toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }).replace(/\s?[ap]\.?m\.?$/i, ""); setTimeout(tick, 60_100 - (Date.now() % 60_000)); };
+tick();
+
 // The phone is held on its side for as long as a film is on in it, whoever put it on (demo.rs, `playing`).
 const held = $("#hero-phone");
 new MutationObserver(() => {
   const screen = held.parentElement, on = "playing" in held.dataset, mid = () => { const r = screen.getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2]; };
   if (screen.classList.contains("turned") === on) return;
   const [x, y] = mid();
-  held.dataset.w = on ? 860 : 412; screen.classList.toggle("turned", on);
+  held.dataset.w = on ? 892 : 412; screen.classList.toggle("turned", on);
   if (matchMedia("(prefers-reduced-motion: reduce)").matches) return;
   const [u, v] = mid();
   go(screen, `translate(${x - u}px, ${y - v}px) rotate(${on ? 90 : -90}deg)`, { duration: 650, easing: "cubic-bezier(.4, 0, .1, 1)" });
@@ -257,13 +340,13 @@ for (const tile of $$(".hero .lit")) {
   const canvas = tile.querySelector("canvas"), button = tile.querySelector(".who button");
   button.onclick = async () => {
     if (taken) {
-      document.activeElement?.blur(); taken = null; scene_take(canvas.id, false);
+      document.activeElement?.blur(); taken = null; if (pads.has(canvas)) pads.get(canvas).element.inert = true; scene_take(canvas.id, false);
       moving(tile, () => { hero.classList.remove("using"); tile.classList.remove("taken"); }); button.textContent = "Take over";
       return begin(hero);
     }
     try { await app(); } catch (e) { console.error(e); return tile.querySelector(".screen").classList.add("failed"); }
     if (taken) return;
-    open(canvas); taken = canvas; scene_take(canvas.id, true);
+    lead(); open(canvas); taken = canvas; scene_take(canvas.id, true); if (pads.has(canvas)) pads.get(canvas).element.inert = false;
     // Nothing plays on behind it.
     for (const c of $$(".hero canvas")) if (c !== canvas && opened.has(c)) scene_do(c.id, "home");
     moving(tile, () => { hero.classList.add("using"); tile.classList.add("taken"); }); button.textContent = "Give it back";
@@ -277,6 +360,8 @@ for (const tile of $$(".hero .lit")) {
 // Pressing something in the app can leave the browser's focus beside its canvas, so whatever is typed goes to the canvas.
 // Not what's typed in a field, the browser's own shortcuts, or Tab, which is the way out.
 for (const type of ["keydown", "keyup"]) addEventListener(type, (e) => {
+  const name = taken && pads.has(taken) && Object.keys(KEYS).find((k) => KEYS[k] === e.key);
+  if (name) pads.get(taken).light(name, type === "keydown");
   if (!taken || !e.isTrusted || e.target === taken || e.key === "Tab" || e.ctrlKey || e.metaKey || e.altKey || e.target.closest?.("input, textarea") || (e.target.closest?.(".who") && (e.key === "Enter" || e.key === " "))) return;
   e.preventDefault(); e.stopImmediatePropagation();
   taken.dispatchEvent(new KeyboardEvent(type, { key: e.key, code: e.code, shiftKey: e.shiftKey, repeat: e.repeat, bubbles: true, cancelable: true }));
