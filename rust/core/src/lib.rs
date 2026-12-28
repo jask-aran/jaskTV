@@ -1156,7 +1156,7 @@ impl Core {
             return;
         }
         // A device let in by a code shown on this server may use it, but isn't the account's: with its token it could
-        // otherwise put itself on the account, or make a new recovery code and read it.
+        // otherwise put itself on the account.
         if matches!(path.trim_start_matches('/').split('/').next(), Some("account" | "admin"))
             && presented.is_some_and(|p| self.link.paired_client_ok(p))
         {
@@ -1193,10 +1193,6 @@ impl Core {
                     if let Some(media) = &self.media {
                         h["library"] = media.library_counts();
                     }
-                }
-                // A new recovery code is waiting to be shown (["account", "recovery"] has it).
-                if authorised && self.link.recovery_to_save().is_some() {
-                    h["saveRecovery"] = json!(true);
                 }
                 // An app running core inside it shows the phone sign-in itself:
                 // the code to type, what the phone should show, and the QR code as rows of modules ('1' dark).
@@ -1362,51 +1358,12 @@ impl Core {
                     Err(e) => json_response(json!({"error":e})),
                 }
             }
-            // Signing in with an emailed code: which way this account server does it, then each step ({email}, {email, code},
-            // {code} or {password}), and the recovery code.
+            // How this account server signs people in.
             (["account", "methods"], _)
                 if authorised && *request.method() == tiny_http::Method::Get =>
             {
                 self.link.want_code();
                 json_response(self.link.sign_in_methods().unwrap_or_else(|e| json!({ "error": e })))
-            }
-            (
-                ["account", step @ ("code-request" | "code" | "unlock" | "unlock-cancel" | "recovery-saved" | "recovery-new")],
-                _,
-            ) if authorised && *request.method() == tiny_http::Method::Post => {
-                let mut body = String::new();
-                let _ = std::io::Read::read_to_string(
-                    &mut std::io::Read::take(request.as_reader(), 16 * 1024),
-                    &mut body,
-                );
-                let v: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
-                let text = |k: &str| v[k].as_str().unwrap_or("").trim().to_string();
-                let result = match *step {
-                    "code-request" => self.link.request_code(&text("email")),
-                    "code" => self.link.code_sign_in(&text("email"), &text("code")),
-                    "unlock" => match v["password"].as_str() {
-                        Some(password) => self.link.unlock(password, true),
-                        None => self.link.unlock(&text("code"), false),
-                    },
-                    "unlock-cancel" => {
-                        self.link.leave_locked();
-                        Ok(json!({ "ok": true }))
-                    }
-                    "recovery-saved" => {
-                        self.link.recovery_saved();
-                        Ok(json!({ "ok": true }))
-                    }
-                    _ => self.link.new_recovery(),
-                };
-                if result.as_ref().is_ok_and(|v| v["state"] == "in") {
-                    self.status_now.store(true, std::sync::atomic::Ordering::SeqCst);
-                }
-                json_response(result.unwrap_or_else(|e| json!({ "error": e })))
-            }
-            (["account", "recovery"], _)
-                if authorised && *request.method() == tiny_http::Method::Get =>
-            {
-                json_response(json!({ "code": self.link.recovery_to_save() }))
             }
             // Who the account is and the devices signed in to it, for the app's Settings.
             (["account", "devices"], _)

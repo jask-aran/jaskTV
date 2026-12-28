@@ -129,6 +129,5 @@ mod tests {
         let page = |fill: fn(&mut State)| runtime(fill).presented("drag").is_some_and(|r| r.0[3] > 20.0);
         assert!(page(|s| { s.prefs.welcomed = false; s.account = Some(Account { account: "standalone".into(), ..Default::default() }); s.playlists = Some(vec![]); }), "welcome");
         assert!(page(|s| s.show_sign_in = true), "sign in");
-        assert!(page(|s| s.recovery = Some("AAAA-BBBB".into())), "recovery code");
     }
 }

@@ -13,7 +13,7 @@ An IPTV player for Android phones, tablets and TVs (Google TV, Fire TV). Bring y
 
 ## Privacy
 
-The account server stores only data encrypted on your devices with a key it never sees: playlists, credentials and history are unreadable to it. Remote control and live "now playing" travel directly between your devices on the local network, sealed with the same key. Signing in is optional; without it, everything stays on the device.
+Playlists, credentials and history are encrypted on your devices before the account server stores them. The server keeps each account's key too, locked with a secret of its own, so a forgotten password loses nothing; that means whoever runs the server could open an account, and a copied database alone could not. Remote control and live "now playing" travel directly between your devices on the local network, sealed with the same key. Signing in is optional; without it, everything stays on the device.
 
 ## Install
 

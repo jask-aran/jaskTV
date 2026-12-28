@@ -1705,7 +1705,10 @@ mod tests {
             assert!(table[3] > 330.0, "every team is there: {table:?}");
             assert_eq!(at("way-0").is_some(), !over);
             if let Some(way) = at("way-0") {
-                assert!(way[1] >= table[1] + table[3] - 1.0, "{way:?} under {table:?}");
+                // Under everything, or in a narrow window under the score, beside the table.
+                let beside = way[1] < table[1] + table[3] - 1.0;
+                assert!(!beside || width < 1200.0 && way[0] + way[2] <= table[0] && way[1] > table[1] + 100.0, "{way:?} under or beside {table:?}");
+                if beside { assert!(at("ways-more").is_some(), "the short list there says there are more"); continue; }
                 let last = at("way-11").expect("every stream shows");
                 assert!(last[1] + last[3] <= panel[1] + panel[3], "the card grew to hold {last:?}");
             }

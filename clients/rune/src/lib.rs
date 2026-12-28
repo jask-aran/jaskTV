@@ -539,9 +539,6 @@ pub struct Account {
     pub account_message: String,
     #[serde(default)]
     pub pairing: Option<Pairing>,
-    /// A new recovery code is waiting to be shown.
-    #[serde(default, rename = "saveRecovery")]
-    pub save_recovery: bool,
 }
 
 /// What the core is doing in the background (`/api/syncing`).
@@ -1054,9 +1051,6 @@ pub struct State {
     pub(crate) sign_up_open: bool,
     /// Sign-in answers from before the page was left or a step went back are ignored.
     sign_asked: u64,
-    /// A recovery code to show until it's been saved.
-    pub(crate) recovery: Option<String>,
-    pub(crate) recovery_copied: bool,
     /// The sign-in page was opened on purpose (welcome / Settings); signing in is optional, never a gate.
     pub show_sign_in: bool,
     /// A /pair link opened with the app (Android App Link / incoming URL) waiting for the account
@@ -3219,7 +3213,7 @@ impl State {
     }
 
     /// Logged in a moment ago, to an account that has no source yet. One that has goes straight in.
-    pub fn wants_source(&self) -> bool { self.just_joined && self.in_account() && self.recovery.is_none() && self.syncing.bare == Some(true) }
+    pub fn wants_source(&self) -> bool { self.just_joined && self.in_account() && self.syncing.bare == Some(true) }
 
     fn mark_welcomed(&mut self) {
         self.just_joined = false;
@@ -3417,36 +3411,6 @@ impl State {
         }
     }
 
-    /// The recovery code core holds until it's been saved.
-    fn load_recovery(&mut self) {
-        net::get(&self.handle, "/account/recovery", |s: &mut State, r: Result<serde_json::Value, String>, tx| {
-            let Some(code) = r.ok().and_then(|v| v["code"].as_str().map(str::to_string)) else { return };
-            if s.recovery.as_ref() == Some(&code) { return; }
-            s.recovery = Some(code);
-            s.recovery_copied = false;
-            if ui::tv_layout() || tx.focus_visible() { tx.focus_when_shown("recovery-saved", true); }
-        });
-    }
-
-    pub(crate) fn recovery_saved(&mut self) {
-        self.recovery = None;
-        net::post_then(&self.handle, "/account/recovery-saved", "{}".into(), |s, _, _| s.check_account());
-    }
-
-    /// A new recovery code in place of the old one.
-    pub(crate) fn new_recovery(&mut self) {
-        self.settings_form = None;
-        self.account_note = Some("Making a new code…".into());
-        net::post_then(&self.handle, "/account/recovery-new", "{}".into(), |s: &mut State, r, _| {
-            s.account_note = match r {
-                Ok(v) if v["ok"] == true => None,
-                Ok(v) => Some(v["error"].as_str().unwrap_or("Couldn’t make a new code").to_string()),
-                Err(e) => Some(format!("Couldn’t make a new code ({e})")),
-            };
-            s.load_recovery();
-        });
-    }
-
     pub fn sign_out(&mut self) {
         net::post_then(&self.handle, "/account/logout", "{}".to_string(), |s: &mut State, r, tx| {
             // Always clear the local account state, whatever core answered: a failed or
@@ -3460,7 +3424,6 @@ impl State {
             s.account_devices = None;
             s.account_devices_asked += 1;
             s.set_premium(false);
-            s.recovery = None;
             s.account_sync_until = 0.0;
             s.approve_pending = None;
             s.join_showing = None;
@@ -4125,7 +4088,6 @@ impl State {
                 s.server_hover = false;
             }
             if !s.signed_in() { s.live = Default::default(); }
-            if s.in_account() && s.recovery.is_none() && s.account.as_ref().is_some_and(|a| a.save_recovery) { s.load_recovery(); }
             // The transition into the account also covers states `joined` misses
             // (standalone/waiting -> signed_in never passed through `signing_in`,
             // and `signed_in()` is true for standalone): open the catch-up window
@@ -5185,7 +5147,7 @@ impl State {
     /// TV branch of `on_key`, and poll adds its own layout test.)
     fn up_hold_blocked(&self) -> bool {
         let blocked = self.play.is_some() || self.tv_keys || self.tv_keyboard_system
-            || self.show_sign_in || self.recovery.is_some() || self.welcome_shown() || self.scanning_qr
+            || self.show_sign_in || self.welcome_shown() || self.scanning_qr
             || self.pin_entry.is_some() || self.menu.is_some() || self.downloads_open || self.syncing_open || self.tv_context.is_some()
             || self.open.last().is_some_and(|o| o.sources.is_some())
             || self.show_sources_open || self.show_season_download_open;
@@ -9182,9 +9144,7 @@ fn on_key_inner(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         // Let the modal TV keyboard dismiss itself and restore focus to its trigger.
         return false;
     }
-    // The recovery code's page covers the one behind it, and is left by its own button.
-    if matches!(&ev.key, Key::Escape) && s.recovery.is_some() && s.in_account() && s.play.is_none() { return true; }
-    if matches!(&ev.key, Key::Escape) && s.show_sign_in && !s.scanning_qr && s.recovery.is_none() {
+    if matches!(&ev.key, Key::Escape) && s.show_sign_in && !s.scanning_qr {
         if !tx.key_repeat() { s.sign_in_back(tx); }
         return true;
     }
@@ -9609,7 +9569,7 @@ fn first_state(handle: AppHandle<State>, prefs: prefs::Prefs, prefs_note: Option
         dest: Dest::Home,
         query: TextEdit::new(""),
         account: None, account_at: -10.0, account_sync_until: 0.0, syncing: Default::default(), syncing_open: false, syncing_at: -30.0, just_joined: false, syncing_asked: false, email: TextEdit::new(""), password: TextEdit::new("").secure(),
-        sign_in_note: None, signing_in: false, sign_step: SignStep::Web, sign_codes: None, sign_up_open: false, sign_asked: 0, recovery: None, recovery_copied: false, show_sign_in: false, pending_open_url: None,
+        sign_in_note: None, signing_in: false, sign_step: SignStep::Web, sign_codes: None, sign_up_open: false, sign_asked: 0, show_sign_in: false, pending_open_url: None,
         playlists: None, playlist_note: None, adding_playlist: false, pl_kind: 0,
         pl_name: TextEdit::new(""), pl_url: TextEdit::new(""), pl_user: TextEdit::new(""),
         pl_pass: TextEdit::new("").secure(), pl_mac: TextEdit::new(""),
@@ -10616,13 +10576,11 @@ mod tests {
             account: "signing_in".into(),
             account_message: "waiting".into(),
             pairing: Some(Pairing { code: "AAAA".into(), fingerprint: "old".into(), link: String::new(), qr: vec!["1".into()] }),
-            save_recovery: false,
         };
         let refreshed = Account {
             account: "signing_in".into(),
             account_message: "new code".into(),
             pairing: Some(Pairing { code: "BBBB".into(), fingerprint: "new".into(), link: String::new(), qr: vec!["0".into()] }),
-            save_recovery: false,
         };
         assert!(signing != refreshed);
         assert_eq!(signing.account, refreshed.account);

@@ -185,13 +185,6 @@ fn account(s: &State, w: f32) -> Vec<El> {
         else { setting(&format!("jaskTV {name} has ended"), Some("Everything here still works. New changes stay on this device."), el()) });
     let mut out = vec![card(std::iter::once(who).chain(premium).collect())];
     out.push(let_in(s, w));
-    let asking = s.settings_form == Some("recovery");
-    out.push(card(vec![if asking {
-        setting("Make a new recovery code?", Some("The one you have stops working"), row().gap(8.0).child(button("open-recovery", "Cancel", |s, _| s.settings_form = None))
-            .child(main_button("recovery-new", "Make one", |s, _| s.new_recovery())))
-    } else {
-        setting("Recovery code", Some("Opens your account if you lose all your devices"), button("open-recovery", "New code", |s, _| s.settings_form = Some("recovery")))
-    }]));
     if let Some(d) = devices(s) { out.push(d); }
     #[cfg(linked)]
     if on_tv() {

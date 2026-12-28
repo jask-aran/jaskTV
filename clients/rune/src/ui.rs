@@ -1593,7 +1593,6 @@ fn browse(s: &State, w: f32, h: f32) -> El {
     // welcome only until something is configured (see State::welcome_shown).
     // The height left between the system's bars, which is what a sheet or dialog may fill.
     let clear_h = (h - status_bar() - nav_bar()).max(0.0);
-    if let Some(code) = s.recovery.as_deref().filter(|_| s.in_account()) { return sign_in::recovery(s, code, w, h).tv_scope(); }
     if s.show_sign_in {
         let page = sign_in::page(s, w, h).tv_scope().child(
             glass_circle(&icons::BACK, "Back", if on_tv() { 39.0 } else { 46.0 })

@@ -194,62 +194,7 @@ pub fn wrap_with_key(account_key: &AccountKey, wrap_key: &AccountKey) -> String 
     format!("jk1:{}", STANDARD.encode(out))
 }
 
-// ---- The recovery code (as the app's `newRecoveryCode`, `wrap` and `unwrap`) ----
-
-/// Crockford-style: no I, L, O or U, so a code reads back without confusion.
-const RECOVERY_LETTERS: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
-const RECOVERY_ITERATIONS: u32 = 210_000;
-
-/// A new account's key.
-pub fn new_account_key() -> AccountKey {
-    let mut key = [0u8; 32];
-    OsRng.fill_bytes(&mut key);
-    key
-}
-
-/// "7K3M-Q9TB-…": five groups of four, 100 bits.
-pub fn new_recovery_code() -> String {
-    let mut b = [0u8; 20];
-    OsRng.fill_bytes(&mut b);
-    let letters: Vec<char> = b.iter().map(|x| RECOVERY_LETTERS[(x % 32) as usize] as char).collect();
-    letters.chunks(4).map(|g| g.iter().collect::<String>()).collect::<Vec<_>>().join("-")
-}
-
-/// What was typed, as the code's 20 characters: case, spaces and dashes don't matter, O is 0, I and L are 1.
-fn normal_recovery(typed: &str) -> Option<String> {
-    let clean: String = typed.to_uppercase().chars().filter(|c| !c.is_whitespace() && *c != '-')
-        .map(|c| match c { 'O' => '0', 'I' | 'L' => '1', c => c }).collect();
-    (clean.len() == 20 && clean.bytes().all(|c| RECOVERY_LETTERS.contains(&c))).then_some(clean)
-}
-
-/// The vault's recovery copy: "jv1:<iterations>:<salt>:<nonce>:<sealed key>". None when it isn't a recovery code.
-pub fn wrap_recovery(account_key: &AccountKey, code: &str) -> Option<String> {
-    let code = normal_recovery(code)?;
-    let (mut salt, mut nonce) = ([0u8; 16], [0u8; 12]);
-    OsRng.fill_bytes(&mut salt);
-    OsRng.fill_bytes(&mut nonce);
-    let key = pbkdf2(&code, &salt, RECOVERY_ITERATIONS);
-    let sealed = Aes256Gcm::new((&key).into()).encrypt(&Nonce::from(nonce), Payload { msg: account_key, aad: b"jasktv-vault" }).ok()?;
-    Some(format!("jv1:{RECOVERY_ITERATIONS}:{}:{}:{}", STANDARD.encode(salt), STANDARD.encode(nonce), STANDARD.encode(sealed)))
-}
-
-/// The account key from the vault's recovery copy, or None when the code doesn't open it.
-pub fn unwrap_recovery(sealed: &str, code: &str) -> Option<AccountKey> {
-    let code = normal_recovery(code)?;
-    let parts: Vec<&str> = sealed.split(':').collect();
-    let ["jv1", iterations, salt, nonce, sealed] = parts[..] else { return None };
-    let iterations: u32 = iterations.parse().ok().filter(|n| (100_000..=5_000_000).contains(n))?;
-    let nonce: [u8; 12] = STANDARD.decode(nonce).ok()?.try_into().ok()?;
-    let sealed = STANDARD.decode(sealed).ok()?;
-    let key = pbkdf2(&code, &STANDARD.decode(salt).ok()?, iterations);
-    Aes256Gcm::new((&key).into()).decrypt(&Nonce::from(nonce), Payload { msg: &sealed, aad: b"jasktv-vault" }).ok()?.try_into().ok()
-}
-
-/// The vault's recovery copy: "<password copy>|<recovery copy>|<mark>", or a bare "jv1:…".
-pub fn vault_recovery_part(vault: &str) -> Option<&str> {
-    let part = if vault.contains('|') { vault.split('|').nth(1)? } else { vault };
-    (!part.is_empty()).then_some(part)
-}
+// ---- Which key an account has ----
 
 /// Says which key a vault holds without giving it, so the server can refuse another key in its place.
 pub fn key_mark(key: &AccountKey) -> String {
@@ -265,20 +210,16 @@ pub fn is_vault_key(vault: &str, key: &AccountKey) -> bool {
 mod tests {
     use super::*;
 
-    /// What the account's web pages wrote (client/crypto.js in jask-accounts) opens here, however the code is typed.
+    /// As the account's web pages mark it (client/crypto.js in jask-accounts).
     #[test]
-    fn a_recovery_copy_made_by_the_web_pages_opens() {
+    fn a_key_is_marked_as_the_web_pages_do() {
         let key = key_from_text("AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=").unwrap();
-        let sealed = "jv1:210000:MN+YzsjSsUknjMcluSknCw==:696hOIsIzj7uJd/u:qRSa5XNmtJY8XOtXU7df8HGJDFoPjs8DEEqhB06Q/kDbtIJO14XzjvY4PshUBAf1";
-        assert_eq!(unwrap_recovery(sealed, "7k3m q9tb oooo il1i zzzz"), Some(key));
-        assert_eq!(unwrap_recovery(sealed, "7K3M-Q9TB-0000-1111-ZZZ0"), None);
-        assert_eq!(unwrap_recovery(sealed, "7K3M"), None);
         assert_eq!(key_mark(&key), "c78cc4324d06e8311e056dd31ea3bda25ae65d43");
     }
 
     #[test]
     fn a_vault_knows_its_key() {
-        let (key, other) = (new_account_key(), new_account_key());
+        let (key, other) = ([1u8; 32], [2u8; 32]);
         let vault = format!("|jv1:r|{}", key_mark(&key));
         assert!(is_vault_key(&vault, &key));
         assert!(!is_vault_key(&vault, &other));
@@ -296,14 +237,5 @@ mod tests {
         assert_eq!(pair_fingerprint(&tv.public_text()), "573478");
         let key = tv.open_from_phone("MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE0NNoOfBrLrB-0FjmtRBquF9jsJNjYHhUsren-N1aJbVA8C5q_fR_-ZU3Nv7KTk2Kqp0yj0zBgm2NMqFi4DDpkw", "ABCD2345", "js1:lJis7OsR5pOVZPrfzsr3tpAVmDcYMkeCpJVNp84ZpbwCUzQyuB0UY24l9W/Q6V7HSQj8MuUfIyZ/5E/y5RL87PZB24slxYmW").unwrap();
         assert_eq!(key_to_text(&key), "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=");
-    }
-
-    #[test]
-    fn a_new_recovery_code_opens_what_it_locked() {
-        let (key, code) = (new_account_key(), new_recovery_code());
-        assert_eq!((code.len(), code.matches('-').count()), (24, 4));
-        let vault = format!("|{}|{}", wrap_recovery(&key, &code).unwrap(), key_mark(&key));
-        assert_eq!(vault_password_part(&vault), None);
-        assert_eq!(unwrap_recovery(vault_recovery_part(&vault).unwrap(), &code), Some(key));
     }
 }
