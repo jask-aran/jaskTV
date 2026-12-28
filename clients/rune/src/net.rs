@@ -182,6 +182,13 @@ pub const SIGN_UP_AT: &str = "jasktv.jask-aran.com/join";
 #[cfg(not(target_arch = "wasm32"))]
 const ACCOUNT_SERVER: &str = "https://jasktv-account-staging.jaskarann-singhh.workers.dev";
 
+/// Whether other devices may use this app as their server: as chosen, but never a copy started to look at something.
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+pub fn shares(chosen: bool) -> bool {
+    if std::env::var_os("JASKTV_SHARE").is_some() { return true; }
+    chosen && !std::env::vars_os().any(|(k, _)| k.to_string_lossy().starts_with("JASKTV_"))
+}
+
 /// The embedded core's data folder: `JASKTV_CORE_DIR` when non-empty (a scratch profile for the
 /// diagnostic stages; on Android also `debug.jasktv.coredir`), else %APPDATA%\jaskTV\core on
 /// desktop / the app's private files folder on Android. Minimal validation: trimmed, non-empty.
@@ -286,6 +293,8 @@ pub fn start() {
             { jasktv_core::set_sound_maker(crate::tv_sound::Library); jasktv_core::offer_screens(); }
             #[cfg(target_os = "android")]
             { jasktv_core::set_sound_maker(crate::tv_sound::Codecs); jasktv_core::on_feeding(crate::android::feeding); }
+            #[cfg(not(target_os = "android"))]
+            jasktv_core::share(shares(crate::prefs::Prefs::load().share));
             match jasktv_core::embedded(dir.clone()) {
                 Ok(url) => {
                     #[cfg(engine)]

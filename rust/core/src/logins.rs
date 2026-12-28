@@ -340,14 +340,18 @@ pub fn start(core: &Arc<Core>) {
             heard(&core, device, p);
         }
     });
-    let core = core.clone();
-    let _ = std::thread::Builder::new().name("core-logins".into()).spawn(move || {
-        if core.link.in_app() {
-            tell(&core)
-        } else {
+    // An app that is a server too does both: it follows its own player, and watches what it is told.
+    if core.link.in_app() {
+        let core = core.clone();
+        let _ = std::thread::Builder::new().name("core-logins".into()).spawn(move || tell(&core));
+    }
+    if !cfg!(target_os = "android") {
+        let core = core.clone();
+        let _ = std::thread::Builder::new().name("core-logins-kept".into()).spawn(move || {
+            while !core.link.serves() { std::thread::sleep(Duration::from_secs(5)); }
             watch(&core)
-        }
-    });
+        });
+    }
 }
 
 fn clip(s: &str, most: usize) -> String {
@@ -436,7 +440,7 @@ pub fn used(core: &Core, body: Option<&[u8]>) -> (u16, Value) {
     let Some(told) = body.and_then(|b| serde_json::from_slice::<Told>(b).ok()).filter(|t| !t.device.is_empty() && t.open.len() <= 32) else {
         return (400, json!({ "error": "expected {device, name, open}" }));
     };
-    if core.link.in_app() {
+    if !core.link.serves() {
         return (404, json!({ "error": "only a server keeps this" }));
     }
     let device = clip(&told.device, 80);
@@ -497,7 +501,7 @@ pub fn claimed(core: &Core, body: Option<&[u8]>) -> (u16, Value) {
     let Some(c) = body.and_then(|b| serde_json::from_slice::<Claim>(b).ok()).filter(|c| !c.device.is_empty() && !c.kind.watched()) else {
         return (400, json!({ "error": "expected {device, name, playlist, kind}" }));
     };
-    let Some(login) = core.api.login_of_playlist(core, &c.playlist).filter(|_| !core.link.in_app()) else {
+    let Some(login) = core.api.login_of_playlist(core, &c.playlist).filter(|_| core.link.serves()) else {
         return (404, json!({ "error": "no such playlist here" }));
     };
     let device = clip(&c.device, 80);
@@ -1024,7 +1028,7 @@ fn table(core: &Core) -> Value {
         .collect();
     drop(state);
     core.provider.count_soon(ASK);
-    json!({ "server": !core.link.in_app(), "logins": logins })
+    json!({ "server": core.link.serves(), "logins": logins })
 }
 
 #[cfg(test)]

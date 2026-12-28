@@ -4198,6 +4198,23 @@ impl State {
         !self.owned_cards(0).is_empty() || !self.owned_cards(1).is_empty()
     }
 
+    /// Lets the account's other devices use this computer as their server, or no longer.
+    #[cfg(windows)]
+    pub fn set_sharing(&mut self, on: bool) {
+        self.prefs.share = on;
+        self.save_prefs_checked();
+        jasktv_core::share(net::shares(on));
+        crate::tray::chose(&self.prefs);
+    }
+
+    #[cfg(windows)]
+    pub fn set_with_windows(&mut self, on: bool) {
+        self.prefs.with_windows = on;
+        self.save_prefs_checked();
+        crate::tray::start_with_windows(on, true);
+        crate::tray::chose(&self.prefs);
+    }
+
     /// Whether this app has folders of its own to play from: on a computer, unless it was pointed at another server.
     pub fn keeps_library(&self) -> bool {
         #[cfg(engine)]
@@ -9298,6 +9315,8 @@ pub(crate) fn launch() {
     startup::begin();
     #[cfg(windows)]
     if !tray::first() { return; }
+    #[cfg(windows)]
+    tray::keep_log();
     // Android diagnostics first, before `App::new`/any GPU init: forward `debug.jasktv.*` system
     // properties to the env vars Rune/wgpu read (`setprop` before launch; inert when unset).
     #[cfg(target_os = "android")]

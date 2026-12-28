@@ -98,6 +98,8 @@ impl Search {
     }
 
     pub fn health(&self) -> (bool, bool) {
+        // An app's Prowlarr starts with the search that needs it.
+        let resting = self.services.starts_when_needed() && self.services.manages(crate::services::Kind::Prowlarr) && self.cfg.prowlarr_url.is_empty();
         let ok = |url: String| {
             !url.is_empty()
                 && match self.http.get(&url).call() {
@@ -108,7 +110,7 @@ impl Search {
         };
         let key = self.prowlarr_key();
         (
-            !key.is_empty()
+            !key.is_empty() && resting || !key.is_empty()
                 && ok(format!(
                     "{}/api/v1/health?apikey={}",
                     self.prowlarr_url(),
@@ -271,6 +273,10 @@ impl Search {
             self.prowlarr_url(),
             enc(query)
         );
+        if self.cfg.prowlarr_url.is_empty() && !self.services.ready(Duration::from_secs(30)) {
+            eprintln!("prowlarr {query:?}: it didn't start");
+            return Vec::new();
+        }
         let items: Vec<Item> = match self
             .http
             .get(&url)

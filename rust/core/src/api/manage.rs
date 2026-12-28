@@ -10,7 +10,7 @@ use std::time::Duration;
 /// What an app may ask for. The rest of the server's own page (pairing, updates) isn't the library's.
 const ACTIONS: &[&[&str]] = &[
     &["folder"], &["folder", "remove"], &["scan"], &["match"], &["unmatch"], &["download", "remove"], &["download", "retry"],
-    &["restart", "prowlarr"], &["restart", "torrserver"], &["refresh-lists"],
+    &["restart", "prowlarr"], &["restart", "torrserver"], &["refresh-lists"], &["pair-code"],
 ];
 
 /// The answer always says so itself when something couldn't be done: `error`, in words.
@@ -34,6 +34,13 @@ pub(super) fn answer(core: &Core, parts: &[&str], query: &HashMap<String, String
             let services = core.services.clone();
             std::thread::spawn(move || eprintln!("services: starter sites: {}", services.add_starter_trackers().unwrap_or_else(|e| e)));
             json!({ "note": "Trying the starter sites. The ones that work appear in a minute or two." })
+        }
+        (["torrents", on @ ("on" | "off")], Some(_)) => match core.services.turn(crate::services::Kind::Prowlarr, *on == "on") {
+            Ok(note) => json!({ "note": note }),
+            Err(e) => json!({ "error": e }),
+        },
+        (["devices", "revoke", id], Some(_)) => {
+            if core.link.revoke_paired(id) { json!({ "note": "It’s off this PC. Others let in with a code need a new one." }) } else { json!({ "error": "That device is gone already." }) }
         }
         (_, Some(form)) if ACTIONS.contains(&parts) => {
             let form: HashMap<String, String> = form.as_object().into_iter().flatten()
@@ -84,7 +91,20 @@ fn about(core: &Core) -> Value {
     let part = |part: &str, checked: &str, matched: &str| json!({ "checked": m[checked], "matched": m[matched], "now": m[part] });
     json!({ "name": crate::jobs::known_as(&core.link.name()), "version": env!("CARGO_PKG_VERSION"), "lists": lists,
         "films": part("films", "films_checked", "films_matched"), "shows": part("shows", "shows_checked", "shows_matched"),
-        "devices": core.lan.linked(), "space": space(), "free": crate::library::free_bytes(&crate::base_dir()) })
+        "devices": near(core), "shared": core.link.serves(), "torrents": torrents(core),
+        "code": core.link.pairing_current().map(|(code, until)| json!({ "code": code, "until": until })),
+        "paired": core.link.paired_clients().into_iter().map(|(id, name, kind, since)| json!({ "id": id, "name": name, "kind": kind, "since": since })).collect::<Vec<_>>(),
+        "space": space(), "free": crate::library::free_bytes(&crate::base_dir()) })
+}
+
+/// The account's devices linked to this one now, by name.
+pub(crate) fn near(core: &Core) -> Vec<String> {
+    core.lan.devices().as_array().into_iter().flatten().filter(|d| d["near"] == true).filter_map(|d| d["name"].as_str().map(str::to_string)).collect()
+}
+
+fn torrents(core: &Core) -> Value {
+    let on = core.services.manages(crate::services::Kind::Prowlarr);
+    json!({ "on": on, "app": core.services.starts_when_needed(), "note": core.services.note(), "sites": if on { core.services.prowlarr_indexers().len() } else { 0 } })
 }
 
 /// What each kind of kept thing takes. Tens of thousands of files, so not looked at more than once in a while.

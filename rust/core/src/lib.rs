@@ -37,7 +37,9 @@ mod provider;
 mod relay;
 mod search;
 mod services;
+mod share;
 mod shared;
+pub use share::{act, glance, share};
 mod skips;
 mod torrent;
 mod torrents;
@@ -355,7 +357,8 @@ pub fn embedded(dir: std::path::PathBuf) -> Result<String, String> {
         .map_err(|_| "core is already running in this app".to_string())?;
     let mut cfg = load_config(None, true);
     cfg.listen = "127.0.0.1:0".into();
-    cfg.services.clear();
+    // On a computer it can search for torrents, with Prowlarr; it plays them itself.
+    cfg.services.retain(|s| s == "prowlarr" && !cfg!(target_os = "android"));
     cfg.advertise.clear();
     let server = Server::http(&cfg.listen).map_err(|e| format!("listen on this machine: {e}"))?;
     let port = server
@@ -913,6 +916,11 @@ fn serve(cfg: Config, server: Arc<Server>, port: u16, launch_token: Option<Strin
         let shared = shared.clone();
         std::thread::spawn(move || shared.run());
     }
+    // An app that is a server too: opened first, so its devices hear of it at once.
+    let on_network = if embedded && share::wanted() { share::open() } else { None };
+    if let Some((_, port)) = &on_network {
+        link.set_share_port(*port);
+    }
     let http_base = if cfg.listen.starts_with("0.0.0.0:") {
         cfg.listen
             .rsplit(':')
@@ -929,11 +937,12 @@ fn serve(cfg: Config, server: Arc<Server>, port: u16, launch_token: Option<Strin
         let lan = lan.clone();
         std::thread::spawn(move || lan.run());
     }
-    let services = Arc::new(services::Services::new(
+    let services = services::Services::new(
         base_dir().join("services"),
         &cfg.services,
         (cfg.torrent_cache_gb * 1e9) as u64,
-    ));
+    );
+    let services = Arc::new(if embedded { services.when_needed() } else { services });
     let images = Arc::new(images::Images::new(
         base_dir().join("cache").join("images"),
         (cfg.image_cache_gb * 1e9) as u64,
@@ -994,6 +1003,7 @@ fn serve(cfg: Config, server: Arc<Server>, port: u16, launch_token: Option<Strin
     logins::start(&core);
     tv::start(&core);
     home::start(&core);
+    share::known(&core);
     if let Some(l) = core.library.clone() {
         let link = core.link.clone();
         *l.own_token.lock().unwrap() = Some(Box::new(move |url| link.token_for(url)));
@@ -1036,7 +1046,7 @@ fn serve(cfg: Config, server: Arc<Server>, port: u16, launch_token: Option<Strin
     // Core's status as an account record ("cst", under core's id), for the control panel: it reads it even when core
     // is off or out of reach (showing when it was last seen). Written when something changed (at most every 2 minutes)
     // and at least every 15 minutes.
-    if !embedded {
+    if !cfg!(target_os = "android") {
         let core = core.clone();
         std::thread::spawn(move || {
             let (mut last, mut written) = (
@@ -1044,6 +1054,10 @@ fn serve(cfg: Config, server: Arc<Server>, port: u16, launch_token: Option<Strin
                 std::time::Instant::now() - Duration::from_secs(3600),
             );
             loop {
+                if !core.link.serves() {
+                    std::thread::sleep(Duration::from_secs(5));
+                    continue;
+                }
                 let mut status = core.health(true);
                 if let Some(o) = status.as_object_mut() {
                     o.remove("account");
@@ -1096,7 +1110,7 @@ fn serve(cfg: Config, server: Arc<Server>, port: u16, launch_token: Option<Strin
         (4, "media"),
     ]
     .map(|(count, name)| {
-        let (tx, rx) = std::sync::mpsc::channel::<(Request, std::time::Instant)>();
+        let (tx, rx) = std::sync::mpsc::channel::<(Request, std::time::Instant, bool)>();
         let rx = Arc::new(std::sync::Mutex::new(rx));
         let timing = std::env::var_os("JASKTV_REQUEST_LOG").is_some();
         for _ in 0..count {
@@ -1105,11 +1119,11 @@ fn serve(cfg: Config, server: Arc<Server>, port: u16, launch_token: Option<Strin
                 .name(format!("core-{name}"))
                 .spawn(move || loop {
                     let request = { rx.lock().unwrap().recv() };
-                    let Ok((request, queued)) = request else {
+                    let Ok((request, queued, shared)) = request else {
                         break;
                     };
                     let started = std::time::Instant::now();
-                    core.handle(request);
+                    core.handle(request, shared);
                     if timing {
                         eprintln!(
                             "core request {name}: queued {} ms, handled {} ms",
@@ -1122,12 +1136,19 @@ fn serve(cfg: Config, server: Arc<Server>, port: u16, launch_token: Option<Strin
         }
         tx
     });
+    let give = move |request: Request, shared: bool| {
+        let class = request_class(request.url());
+        if let Err(e) = workers[class].send((request, std::time::Instant::now(), shared)) {
+            let _ = e.0 .0.respond(Response::empty(503));
+        }
+    };
+    if embedded && !cfg!(target_os = "android") {
+        let (link, give) = (core.link.clone(), give.clone());
+        std::thread::spawn(move || share::run(link, on_network, move |request| give(request, true)));
+    }
     let listener = std::thread::spawn(move || {
         while let Ok(request) = server.recv() {
-            let class = request_class(request.url());
-            if let Err(e) = workers[class].send((request, std::time::Instant::now())) {
-                let _ = e.0 .0.respond(Response::empty(503));
-            }
+            give(request, false);
         }
     });
     if embedded {
@@ -1164,7 +1185,8 @@ fn unread_body(request: &Request) -> bool {
 }
 
 impl Core {
-    fn handle(&self, mut request: Request) {
+    /// `shared`: it came over the home network to an app that is a server too (share.rs).
+    fn handle(&self, mut request: Request, shared: bool) {
         let (raw_path, query) = match request.url().split_once('?') {
             Some((p, q)) => (decode(p), parse_query(q)),
             None => (decode(request.url()), HashMap::new()),
@@ -1211,7 +1233,15 @@ impl Core {
             );
             return;
         }
-        let in_app = self.link.in_app();
+        if shared && share::refused(&path) {
+            let _ = request.respond(Response::empty(404));
+            return;
+        }
+        // To the other devices, an app that serves them is a server.
+        let in_app = self.link.in_app() && !shared;
+        if shared && path.starts_with("/xtream/") && query.contains_key("since") {
+            self.provider.follow_for_others();
+        }
         // A request with a body still to come keeps whoever answers it until it has all arrived, and anyone can say one is
         // coming and send nothing. The small ones have been read already; without the secret there's no other kind.
         if !authorised && unread_body(&request) {

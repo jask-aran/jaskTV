@@ -134,7 +134,7 @@ impl State {
         self.manage.busy = true;
         self.manage.note = None;
         let (path, asked) = (self.manage.path(&format!("/{what}")), self.manage.asked);
-        let path_is_folder = matches!(what, "folder" | "scan");
+        let path_is_folder = matches!(what, "folder" | "scan" | "pair-code");
         net::post_then(&self.handle, &path, body.to_string(), move |s: &mut State, r, tx| {
             s.manage.busy = false;
             if s.manage.asked != asked { return; }
@@ -282,7 +282,7 @@ fn thousands(n: i64) -> String {
     s.chars().enumerate().flat_map(|(i, c)| (i > 0 && (s.len() - i) % 3 == 0).then_some(',').into_iter().chain([c])).collect()
 }
 
-fn since(ms: i64) -> String {
+pub(crate) fn since(ms: i64) -> String {
     match (net::wall_ms() - ms) / 60_000 { _ if ms <= 0 => "never".into(), ..=0 => "just now".into(), 1 => "a minute ago".into(), m @ 2..=59 => format!("{m} minutes ago"), 60..=119 => "an hour ago".into(), m @ 120..=2879 => format!("{} hours ago", m / 60), m => format!("{} days ago", m / 1440) }
 }
 
@@ -312,6 +312,8 @@ pub(super) fn this_pc(s: &State) -> Vec<El> {
         Some(setting(name, Some(&if p["now"]["active"] == true { "Looking at new ones now".to_string() } else { format!("{} of {} are known to TMDB", thousands(matched), thousands(all)) }), value(format!("{}%", matched * 100 / all))))
     }).collect();
     if !known.is_empty() { out.push(section("Recognised", known)); }
+    out.push(torrents(s, v));
+    out.push(codes(s, v));
     let mut space: Vec<El> = v["space"].as_array().into_iter().flatten().filter_map(|x| {
         let name = match str_of(x, "what") { "pictures" => "Posters and pictures", "details" => "Details of films and shows", "lists" => "Playlists and guides", "torrents" => "Torrents", _ => return None };
         Some(setting(name, None, value(bytes_text(x["bytes"].as_f64()?))))
@@ -319,6 +321,38 @@ pub(super) fn this_pc(s: &State) -> Vec<El> {
     if let Some(free) = v["free"].as_f64() { space.push(setting("Free on this disk", None, value(bytes_text(free)))); }
     if !space.is_empty() { out.push(section("Space it uses", space)); }
     out
+}
+
+/// Torrents are played by jaskTV itself. To find them it runs Prowlarr, around a search only.
+fn torrents(s: &State, v: &Value) -> El {
+    let t = &v["torrents"];
+    let (on, note, sites) = (t["on"] == true, str_of(t, "note"), t["sites"].as_u64().unwrap_or(0));
+    let says = if !note.is_empty() { note.to_string() } else if !on { "Searches public torrent sites for the title you open, using Prowlarr".into() }
+        else { format!("Searches {sites} site{}. Prowlarr only runs while you look for something.", if sites == 1 { "" } else { "s" }) };
+    let mut rows = vec![setting("Find torrents", Some(&says), toggle("torrents", on, |s, _| {
+        let on = s.manage.about.as_ref().is_some_and(|a| a["torrents"]["on"] == true);
+        s.manage(if on { "torrents/off" } else { "torrents/on" }, json!({}));
+    }))];
+    if on && note.is_empty() { rows.push(setting("Try the starter sites again", s.manage.note.as_deref().or(Some("The ones that work from here are kept")), button("starter-sites", "Try", |s, _| s.manage("trackers", json!({}))))); }
+    section("Torrents", rows)
+}
+
+/// Letting in a device that isn't on the account.
+fn codes(s: &State, v: &Value) -> El {
+    let mut rows = Vec::new();
+    match v["code"]["code"].as_str() {
+        Some(code) => rows.push(setting("Type this on the other device", Some("Settings, Home server, Connect. It works once, for five minutes."), label(code, 22.0, 700.0, c(INK)))),
+        None => rows.push(setting("Let a device in without your account", Some("It can play from this PC, and change nothing here"), button("pair-code", "Show a code", |s, _| s.manage("pair-code", json!({}))))),
+    }
+    for d in v["paired"].as_array().into_iter().flatten() {
+        let (id, name) = (str_of(d, "id").to_string(), str_of(d, "name").to_string());
+        let asked = format!("paired:{id}");
+        rows.push(if s.settings_remove.as_deref() == Some(asked.as_str()) {
+            setting(&format!("Remove {name}?"), Some("Others let in with a code need a new one too"), row().gap(8.0).child(button(format!("paired-keep-{id}"), "Cancel", |s, _| s.settings_remove = None))
+                .child(main_button(format!("paired-gone-{id}"), "Remove", move |s, _| { s.settings_remove = None; s.manage(&format!("devices/revoke/{id}"), json!({})); })))
+        } else { setting(&name, Some(&format!("Let in {}", since(d["since"].as_i64().unwrap_or(0)))), button(format!("paired-keep-{id}"), "Remove", move |s, _| s.settings_remove = Some(asked.clone()))) });
+    }
+    section("Without an account", rows)
 }
 
 /// This PC's name and version, and who's connected to it.
@@ -365,7 +399,7 @@ fn folders(s: &State, v: &Value) -> El {
     }
     let mut rows = section("Folders", rows);
     // Said once there's something it applies to.
-    if v["app"] == true && !list.is_empty() { rows = rows.child(small("Only this PC plays these for now. Your TV and phone can’t yet.").pl(4.0)); }
+    if v["app"] == true && !list.is_empty() && !s.prefs.share { rows = rows.child(small("Only this PC plays these. To play them on your TV and phone, turn on sharing under Server.").pl(4.0)); }
     rows
 }
 

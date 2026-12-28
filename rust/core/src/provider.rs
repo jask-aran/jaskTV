@@ -541,6 +541,11 @@ impl Provider {
         self.live && self.link.in_app() && at(&self.slots_asked) - at(&self.slots_done) > 55_000
     }
 
+    /// Another device follows the slots through this one: they're read here as if someone looked at them here.
+    pub fn follow_for_others(&self) {
+        self.slots_asked.store(now_ms(), std::sync::atomic::Ordering::SeqCst);
+    }
+
     /// The slots were just read from the provider here, so what [`Self::slots_since`] says is news.
     pub fn note_slots_read(&self) {
         self.slots_read.store(now_ms(), std::sync::atomic::Ordering::SeqCst);

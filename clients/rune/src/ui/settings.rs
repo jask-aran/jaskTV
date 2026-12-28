@@ -534,7 +534,11 @@ fn server(s: &State) -> Vec<El> {
     }
     let mut out = Vec::new();
     if s.keeps_library() {
-        out.push(card(vec![manage::this_pc_line(s)]));
+        #[allow(unused_mut)]
+        let mut first = vec![manage::this_pc_line(s)];
+        #[cfg(windows)]
+        first.push(setting("Share with your TV and phone", Some("They play this PC’s films and shows, and use it as their server"), toggle("share", s.prefs.share, |s, _| s.set_sharing(!s.prefs.share))));
+        out.push(card(first));
         #[cfg(windows)]
         out.push(when_closed(s));
         out.extend(manage::this_pc(s));
@@ -552,10 +556,9 @@ fn server(s: &State) -> Vec<El> {
 #[cfg(windows)]
 fn when_closed(s: &State) -> El {
     section("When jaskTV is closed", vec![
-        setting("Keep running by the clock", Some("Your TV and phone can still get their lists from this PC, and be let in by it"), toggle("stay", s.prefs.stay, |s, _| {
+        setting("Keep running by the clock", Some("Your TV and phone can go on using this PC"), toggle("stay", s.prefs.stay, |s, _| {
             s.prefs.stay = !s.prefs.stay; s.save_prefs_checked(); crate::tray::show(&s.handle, s.prefs.stay); })),
-        setting("Start with Windows", Some("Without opening its window"), toggle("with-windows", s.prefs.with_windows, |s, _| {
-            s.prefs.with_windows = !s.prefs.with_windows; s.save_prefs_checked(); crate::tray::start_with_windows(s.prefs.with_windows, true); })),
+        setting("Start with Windows", Some("Without opening its window"), toggle("with-windows", s.prefs.with_windows, |s, _| s.set_with_windows(!s.prefs.with_windows))),
     ])
 }
 

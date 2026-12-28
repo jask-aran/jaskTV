@@ -98,12 +98,19 @@ impl Kind {
 
 pub struct Services {
     dir: PathBuf,
-    kinds: Vec<Kind>,
+    kinds: Mutex<Vec<Kind>>,
     children: Mutex<Vec<(Kind, Child)>>,
     torrent_cache: u64,
     configured: Mutex<bool>,
     prowlarr_ready: Mutex<bool>,
+    /// In an app nothing runs until it's needed, and it ends once it hasn't been for a while: when it was last.
+    on_demand: Option<(Mutex<Option<std::time::Instant>>, std::sync::Condvar)>,
+    /// What is being fetched for the first time, or why it couldn't be.
+    note: Mutex<String>,
 }
+
+/// How long an app's Prowlarr stays after the last search.
+const STAYS: Duration = Duration::from_secs(600);
 
 impl Services {
     /// [torrent_cache]: bytes of torrent data TorrServer may keep on disk (see [configure_torrserver]).
@@ -111,12 +118,94 @@ impl Services {
         let kinds = names.iter().filter_map(|n| Kind::from_name(n)).collect();
         Services {
             dir,
-            kinds,
+            kinds: Mutex::new(kinds),
             children: Mutex::new(Vec::new()),
             torrent_cache,
             configured: Mutex::new(false),
             prowlarr_ready: Mutex::new(false),
+            on_demand: None,
+            note: Default::default(),
         }
+    }
+
+    /// For an app: each runs only around the searches that need it.
+    pub fn when_needed(mut self) -> Self {
+        self.on_demand = Some(Default::default());
+        self
+    }
+
+    fn kinds(&self) -> Vec<Kind> {
+        self.kinds.lock().unwrap().clone()
+    }
+
+    /// Whether Prowlarr answers, once an app's has had the time to start.
+    pub fn ready(&self, within: Duration) -> bool {
+        let up = || std::net::TcpStream::connect_timeout(&([127, 0, 0, 1], PROWLARR_PORT).into(), Duration::from_millis(300)).is_ok();
+        let Some((last, wake)) = &self.on_demand else { return true };
+        if !self.manages(Kind::Prowlarr) { return true; }
+        *last.lock().unwrap() = Some(std::time::Instant::now());
+        wake.notify_all();
+        let begun = std::time::Instant::now();
+        while !up() {
+            if begun.elapsed() > within { return false; }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        true
+    }
+
+    /// An app has nobody to run `jasktv-core setup`: turned on in its Settings, Prowlarr is fetched when it isn't here.
+    pub fn turn(self: &std::sync::Arc<Self>, k: Kind, on: bool) -> Result<String, String> {
+        if self.on_demand.is_none() { return Err("This server's config says what it runs.".into()); }
+        {
+            let mut kinds = self.kinds.lock().unwrap();
+            kinds.retain(|x| *x != k);
+            if on { kinds.push(k); }
+            keep_choice(&kinds)?;
+        }
+        *self.note.lock().unwrap() = String::new();
+        if !on {
+            self.stop_all();
+            return Ok(format!("{} is off", k.name()));
+        }
+        let me = self.clone();
+        std::thread::spawn(move || {
+            if !k.program(&me.home(k)).is_file() {
+                *me.note.lock().unwrap() = "Getting Prowlarr. That takes a minute or two.".into();
+                if let Err(e) = me.install(false) {
+                    eprintln!("services: {e}");
+                    *me.note.lock().unwrap() = "Prowlarr couldn’t be fetched. Turn it off and on to try again.".into();
+                    return;
+                }
+            }
+            // Its first start sets it up, and finds the sites that work from here.
+            *me.note.lock().unwrap() = "Finding the torrent sites that work from here…".into();
+            for _ in 0..90 {
+                me.ready(Duration::from_secs(30));
+                if *me.prowlarr_ready.lock().unwrap() { break; }
+                std::thread::sleep(Duration::from_secs(2));
+            }
+            me.keep_sites();
+            *me.note.lock().unwrap() = String::new();
+        });
+        Ok("Turning it on".into())
+    }
+
+    pub fn starts_when_needed(&self) -> bool {
+        self.on_demand.is_some()
+    }
+
+    pub fn note(&self) -> String {
+        self.note.lock().unwrap().clone()
+    }
+
+    fn sites_file(&self) -> PathBuf {
+        self.home(Kind::Prowlarr).join("sites.json")
+    }
+
+    /// The sites are told when Prowlarr isn't running too.
+    fn keep_sites(&self) {
+        let sites = self.sites_now();
+        if !sites.is_empty() { let _ = std::fs::write(self.sites_file(), Value::Array(sites).to_string()); }
     }
 
     /// TorrServer keeps what it downloads on disk (not 64 MB in memory, forgotten on drop), so a film started on one
@@ -205,8 +294,9 @@ impl Services {
         if !self.manages(Kind::Prowlarr) {
             return Err("Prowlarr isn't run by this core".into());
         }
+        self.ready(Duration::from_secs(40));
         self.seed(true)
-            .map(|n| format!("{n} trackers added"))
+            .map(|n| { self.keep_sites(); format!("{n} trackers added") })
             .ok_or_else(|| "Prowlarr didn't answer".into())
     }
 
@@ -291,7 +381,7 @@ impl Services {
     }
 
     pub fn manages(&self, k: Kind) -> bool {
-        self.kinds.contains(&k)
+        self.kinds.lock().unwrap().contains(&k)
     }
 
     fn home(&self, k: Kind) -> PathBuf {
@@ -300,7 +390,7 @@ impl Services {
 
     /// Downloads every managed service that isn't here yet (or all of them again with [update]).
     pub fn install(&self, update: bool) -> Result<(), String> {
-        for &k in &self.kinds {
+        for k in self.kinds() {
             let home = self.home(k);
             if !update && k.program(&home).is_file() {
                 eprintln!("{}: already installed", k.name());
@@ -394,6 +484,17 @@ impl Services {
     pub fn run(&self) {
         let mut tick = 0u64;
         loop {
+            if let Some((last, wake)) = &self.on_demand {
+                let mut at = last.lock().unwrap();
+                while at.is_none_or(|t| t.elapsed() > STAYS) || self.kinds().is_empty() {
+                    if !self.children.lock().unwrap().is_empty() {
+                        eprintln!("services: nobody has searched for a while: stopped");
+                        self.stop_all();
+                    }
+                    *self.prowlarr_ready.lock().unwrap() = false;
+                    at = wake.wait(at).unwrap();
+                }
+            }
             tick += 1;
             if self.manages(Kind::TorrServer) {
                 let up = std::net::TcpStream::connect_timeout(
@@ -435,9 +536,10 @@ impl Services {
                     std::thread::sleep(Duration::from_secs(3));
                 } else if up && self.seed_prowlarr().is_some() {
                     *self.prowlarr_ready.lock().unwrap() = true;
+                    self.keep_sites();
                 }
             }
-            for &k in &self.kinds {
+            for k in self.kinds() {
                 let mut children = self.children.lock().unwrap();
                 let running = children
                     .iter_mut()
@@ -499,12 +601,17 @@ impl Services {
                 match cmd.spawn() {
                     Ok(child) => {
                         eprintln!("services: started {}", k.name());
+                        // An app may be ended at any moment, and nothing of it stays behind.
+                        #[cfg(windows)]
+                        if self.on_demand.is_some() { ends_with_us(&child); }
                         children.push((k, child));
                     }
                     Err(e) => eprintln!("services: can't start {}: {e}", k.name()),
                 }
             }
-            std::thread::sleep(Duration::from_secs(15));
+            // An app's was started for someone who waits.
+            let waits = self.on_demand.is_some() && self.manages(Kind::Prowlarr) && !*self.prowlarr_ready.lock().unwrap();
+            std::thread::sleep(Duration::from_secs(if waits { 1 } else { 15 }));
         }
     }
 
@@ -523,6 +630,14 @@ impl Services {
 
     /// Prowlarr's indexers: [{name, enabled}] (empty when it isn't managed here or doesn't answer).
     pub fn prowlarr_indexers(&self) -> Vec<Value> {
+        if self.on_demand.is_some() && self.manages(Kind::Prowlarr) {
+            // Not started to be asked that.
+            return std::fs::read(self.sites_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        }
+        self.sites_now()
+    }
+
+    fn sites_now(&self) -> Vec<Value> {
         let Some(key) = self.prowlarr_key() else {
             return vec![];
         };
@@ -545,9 +660,9 @@ impl Services {
     pub fn status(&self) -> Value {
         let mut children = self.children.lock().unwrap();
         Value::Object(
-            self.kinds
-                .iter()
-                .map(|&k| {
+            self.kinds()
+                .into_iter()
+                .map(|k| {
                     let port = match k {
                         Kind::TorrServer => TORRSERVER_PORT,
                         Kind::Prowlarr => PROWLARR_PORT,
@@ -570,6 +685,20 @@ impl Services {
                 .collect(),
         )
     }
+}
+
+/// What an app runs is kept in its core's config.
+fn keep_choice(kinds: &[Kind]) -> Result<(), String> {
+    let path = crate::base_dir().join("jasktv-core.json");
+    let mut cfg: Value = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).filter(Value::is_object).unwrap_or_else(|| serde_json::json!({}));
+    cfg["services"] = kinds.iter().map(|k| k.name()).collect();
+    crate::cache::atomic_write(&path, serde_json::to_string_pretty(&cfg).unwrap_or_default().as_bytes()).map_err(|e| e.to_string())
+}
+
+#[cfg(windows)]
+fn ends_with_us(child: &Child) {
+    static JOBS: Mutex<Vec<crate::api::gate::Job>> = Mutex::new(Vec::new());
+    if let Some(job) = crate::api::gate::Job::of(child) { JOBS.lock().unwrap().push(job); }
 }
 
 /// Stops whatever Prowlarr is listening on [port] when it isn't core's own child (left by a core that stopped).

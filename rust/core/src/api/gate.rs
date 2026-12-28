@@ -641,6 +641,9 @@ impl Drop for Streaming {
 /// A program that ends with everything it started. On Windows `ffmpeg` is often a package manager's launcher
 /// (Chocolatey's), which starts the real one as a second process: killing the launcher alone leaves that one
 /// running, its connection to the provider with it. There both are kept in one job, and the job is ended.
+#[cfg(windows)]
+pub(crate) use program::job::Job;
+
 mod program {
     use std::process::{Child, ChildStdout, Command};
 
@@ -691,7 +694,7 @@ mod program {
     }
 
     #[cfg(windows)]
-    mod job {
+    pub(crate) mod job {
         use std::ffi::c_void;
         use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 

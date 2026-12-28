@@ -313,6 +313,8 @@ pub struct Link {
     in_app: std::sync::atomic::AtomicBool,
     /// In an app: the token its own requests carry, made at each start and never saved.
     launch_token: std::sync::OnceLock<String>,
+    /// The port an app listens on for the account's other devices, as their server (share.rs). 0: it doesn't.
+    share_port: std::sync::atomic::AtomicU16,
     /// When each position last went to the account (see [POSITION_EVERY]).
     positions_sent: Mutex<std::collections::HashMap<String, Instant>>,
     /// The live pairing code, if one is showing (in memory only: a restart forgets it, by design).
@@ -347,6 +349,19 @@ impl Link {
     }
     pub fn in_app(&self) -> bool {
         self.in_app.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    pub(crate) fn share_port(&self) -> u16 {
+        self.share_port.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    pub(crate) fn set_share_port(&self, port: u16) {
+        if self.share_port.swap(port, std::sync::atomic::Ordering::SeqCst) != port {
+            // Its record in the account says where it is.
+            self.wake_run();
+        }
+    }
+    /// Whether the account's other devices have this core for their server.
+    pub fn serves(&self) -> bool {
+        !self.in_app() || self.share_port() != 0
     }
     pub fn name(&self) -> String {
         if self.in_app() {
@@ -406,6 +421,7 @@ impl Link {
             public_url: Mutex::new(String::new()),
             in_app: Default::default(),
             launch_token: Default::default(),
+            share_port: Default::default(),
             positions_sent: Mutex::new(Default::default()),
             position_flusher: std::sync::Once::new(),
             pairing: Mutex::new(None),
@@ -2216,9 +2232,10 @@ impl Link {
         let clock = clock_guard.as_ref().expect("clock");
         self.catch_up(client, &token, &key, clock)?;
         self.save_synced();
-        if self.in_app() {
-            return Ok(());
+        if !self.serves() {
+            return self.withdraw(client, &token, &key, &id, clock);
         }
+        let port = if self.in_app() { self.share_port() } else { self.port };
         let mut urls: Vec<String> = Some(self.public_url.lock().unwrap().clone())
             .filter(|u| !u.is_empty())
             .into_iter()
@@ -2227,7 +2244,7 @@ impl Link {
         // LAN addresses, so the server stays reachable over the internet through the tailnet
         // without any port forwarding (and without the account service carrying media).
         if let Some(ip) = tailnet_ip() {
-            urls.push(format!("http://{ip}:{}", self.port));
+            urls.push(format!("http://{ip}:{port}"));
         }
         let record = json!({
             "name": device_name(),
@@ -2236,7 +2253,7 @@ impl Link {
             "role": self.role,
             // Reaches core from anywhere (tried after the home-network addresses).
             "urls": urls,
-            "port": self.port,
+            "port": port,
             "secret": secret,
             "capabilities": capabilities(&self.role),
         });
@@ -2299,6 +2316,26 @@ impl Link {
         }
         let email = self.saved.lock().unwrap().email.clone().unwrap_or_default();
         self.set_status(Status::SignedIn { email });
+        Ok(())
+    }
+
+    /// An app that was a server and isn't one now: the other devices no longer look for it.
+    fn withdraw(&self, client: &AccountClient, token: &str, key: &AccountKey, id: &str, clock: &StampClock) -> Result<(), jasktv_engine::account::AccountError> {
+        let at = ("core".to_string(), id.to_string());
+        let held = {
+            let synced = self.synced.lock().unwrap();
+            if synced.core_record.is_none() { return Ok(()); }
+            synced.stamps.get(&at).cloned().unwrap_or_default()
+        };
+        let stamp = clock.next_after(&held);
+        let result = client.records_put(token, &[records::seal(key, "core", id, &stamp, None)])?;
+        clock.observe_server(result.now);
+        let mut synced = self.synced.lock().unwrap();
+        Self::advance_own(&mut synced, &result);
+        if !result.accepted.is_empty() {
+            synced.core_record = None;
+            synced.stamps.insert(at, stamp);
+        }
         Ok(())
     }
 

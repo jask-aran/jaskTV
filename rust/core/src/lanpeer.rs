@@ -520,7 +520,7 @@ impl LanPeer {
                         .collect();
                     devices.1 = list;
                     drop(devices);
-                    if self.roster.lock().unwrap().update(&me, ids) && !self.link.in_app() {
+                    if self.roster.lock().unwrap().update(&me, ids) && self.link.serves() {
                         // It knew this server's secret from the account: the devices still on it read the new one there.
                         eprintln!("jasktv-core: a device left the account; new access secret");
                         self.link.new_secret();
@@ -585,7 +585,9 @@ impl LanPeer {
         let short: String = me.chars().take(8).collect();
         let host = format!("jasktv-{short}.local.");
         let mut props: Vec<(&str, &str)> = vec![("d", me)];
-        if let Some(h) = &self.http_base {
+        let shared = self.link.share_port();
+        let http_base = if shared != 0 { Some(format!("http://{}:{shared}", crate::lan_ip())) } else { self.http_base.clone() };
+        if let Some(h) = &http_base {
             props.push(("h", h.as_str()));
         }
         if let Ok(info) = mdns_sd::ServiceInfo::new(
@@ -646,7 +648,7 @@ impl LanPeer {
         let mut known = HashMap::new();
         let mut retry = Instant::now();
         let begun = Instant::now();
-        while self.current(me, key) {
+        while self.current(me, key) && self.link.share_port() == shared {
             if let Some(rx) = &browse {
                 while let Ok(event) = rx.try_recv() {
                     match event {
@@ -873,7 +875,7 @@ impl LanPeer {
                 {
                     let t = now();
                     let mut f = json!({"from": me, "at": t, "sid": theirs, "ping": t});
-                    if !this.link.in_app() {
+                    if this.link.serves() {
                         f["server"] = json!(true);
                     }
                     if this.link.in_app() {
