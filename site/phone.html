@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en" data-scenes>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>jaskTV</title>
+<link rel="stylesheet" href="/site/style.css">
+<!-- A phone by itself, going through what the one at the top of the website does. It's in the account pages
+     (~/jask-accounts/web), over their own light, and is only looked at. They open it with no address of its own, so everything
+     here has to be readable from anywhere (_headers). -->
+<style>
+  html, body { background: none; } body { padding: 0; } section { height: 100svh; border-radius: 0 !important; background: none !important; }
+  .screen { --h: min(84svh, 860px, (100vw - 56px) * 892 / 412); height: var(--h); left: 50%; top: 50%; translate: -50% -50%; } .screen canvas { pointer-events: none !important; }
+  .screen:not(.drawn) { background: #000 url(/site/devices/first-phone.webp) 0 0 / 100% 100% no-repeat; }
+</style>
+</head>
+<body>
+<section class="tile" data-play="phone"><div class="screen phone"><canvas id="hero-phone" data-layout="phone" data-w="412" data-name="Phone"></canvas><div class="bar" aria-hidden="true"><time></time><svg viewBox="0 0 52 14"><path d="M1 13 13 1v12z"/><path d="M24.500 13 17.200 5.600a10.400 10.400 0 0 1 14.600 0z"/><rect x="38" y="2.500" width="12.500" height="9" rx="2.600"/></svg></div></div></section>
+<script src="/site/demo/titles.js" defer crossorigin></script>
+<script src="/site/demo/data.js" defer crossorigin></script>
+<script type="module" src="/site/script.js"></script>
+</body>
+</html>
