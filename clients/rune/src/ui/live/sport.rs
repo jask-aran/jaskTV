@@ -1616,7 +1616,7 @@ impl State {
         true
     }
 
-    pub(super) fn live_width(&self) -> Page { Page::of(PAGE_W.with(|w| w.get())) }
+    pub(super) fn live_width(&self) -> Page { Page::of(Some(self.live.page_w.get()).filter(|w| *w > 0.0).unwrap_or(1200.0)) }
 
     fn load_table(&mut self, sport: &str) {
         let clock = self.clock;
@@ -1666,8 +1666,6 @@ impl State {
         });
     }
 }
-
-thread_local! { pub(super) static PAGE_W: std::cell::Cell<f32> = const { std::cell::Cell::new(1200.0) }; }
 
 // ---- a race weekend ------------------------------------------------------------------------------------------------------------
 

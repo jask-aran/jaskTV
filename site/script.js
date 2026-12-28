@@ -188,7 +188,8 @@ class Hand {
 
 /** Three people doing the same thing. Nobody starts the next before all have done this, and a moment has passed. */
 const together = ({ desktop, tv, phone }) => {
-  const each = (...does) => Promise.all([desktop, tv, phone].map((h, i) => h && !h.away && does[i]?.(h)));
+  // Over once all three are, also where one of them is told to stop: it would carry on over whatever comes next.
+  const each = async (...does) => { for (const r of await Promise.allSettled([desktop, tv, phone].map((h, i) => h && !h.away && does[i]?.(h)))) if (r.status === "rejected") throw r.reason; };
   const rest = (ms) => (desktop ?? tv ?? phone).rest(ms);
   const step = async (pc, remote, finger, after = 750) => { await each(pc, remote, finger); await rest(after); };
   /** Each finds the component and presses it, in their own time. `key`: its key, or one for each layout that has
@@ -221,6 +222,7 @@ const PARTS = [
   { id: "shows", at: "movies", s: 6, by: ["phone", "phone"], says: "Shows you’ve saved, and new ones to discover" },
   { id: "week", at: "shows", s: 3.5, by: ["tv", "tv"], says: "This week’s games, with the scores as they happen", game: true },
   { id: "game", at: "live", s: 12.5, by: ["desktop", "phone"], says: "Open one for the score, the stats and the table", room: "desktop", game: true },
+  { id: "stream", at: "live", s: 7.5, by: ["desktop", "phone"], says: "Go straight from a game to its stream", room: "desktop", next: true },
   { id: "season", at: "live", s: 10, by: ["tv", "tv"], says: "Every league’s season, side by side", room: "tv", game: true },
   { id: "now", at: "live", s: 5.5, by: ["tv", "tv"], says: "What’s on now, on all your channels", room: "tv" },
   { id: "search", at: "live:tv", s: 11, by: ["phone", "phone"], says: "One search finds it, wherever it’s kept" },
@@ -236,9 +238,11 @@ const PARTS = [
 const STORIES = {
   // A look round the whole app, a page at a time, and home again to carry on with a film.
   hero: { from: "home", ready: RESUME, async tell(who) {
-    const { step, press } = together(who), { desktop, tv, phone } = who, [game] = await window.jaskGames();
+    const { step, press } = together(who), { desktop, tv, phone } = who, { over: game, next } = await window.jaskWeek();
     /** Down the page to a component, each their own way; a remote goes a row at a time. */
     const down = (key, to) => step((h) => h.bring(key, to), (h) => h.keys("Down Down Down", 560), (h) => h.bring(key, to), 1100);
+    /** Opens a game as soon as it's found: they're in different places on each, and nobody waits for the others. */
+    const opens = async (h, key, g) => { await h.press(key); if (!h.on) scene_do(h.id, `live:game:${g.id}`); };
     let began;
     const does = {
       // First together: the whole app, a page at a time, the same on all three, which take turns to say what it is.
@@ -255,15 +259,26 @@ const STORIES = {
         if (!navigator.connection?.saveData) fetch(CLIP).then((r) => r.blob()).catch(() => {});
         // A phone keeps the finished ones folded away.
         const listed = [`now-${game.id}`, `game-${game.id}`];
-        // Each opens it as soon as it has found it: they're in different places, and nobody waits for the others.
-        const opens = async (h, key) => { await h.press(key); if (!h.on) scene_do(h.id, `live:game:${game.id}`); };
-        await step((h) => opens(h, `cell-${game.id}`), async (h) => { await h.aim(`cell-${game.id}`); await h.key("OK"); }, async (h) => { if (!(await h.where(listed))) await h.press("results"); await opens(h, listed); }, 1300);
+        await step((h) => opens(h, `cell-${game.id}`, game), async (h) => { await h.aim(`cell-${game.id}`); await h.key("OK"); }, async (h) => { if (!(await h.where(listed))) await h.press("results"); await opens(h, listed, game); }, 1300);
         // Everything about it, where it opened in the week. A phone has a page of it, and a TV's is a card that fits.
         await step(null, (h) => h.keys("Right", 900), async (h) => { await h.rest(1500); await h.scroll(240, 1400); }, 3400);
         // Away again; a phone's is on a page of its own. The computer goes on from it: what shuts it is at the right,
         // which the tile cuts off, and nothing's pressed there.
         await step(null, null, async (h) => { await h.scroll(-320, 800); await h.over("live-back"); }, 300);
         await step(null, (h) => h.key("Back"), (h) => h.tap(), 700);
+      },
+      // One being played, or the next that will be, and where it can be watched. Nothing is pressed there: there's no game to
+      // show here.
+      async stream() {
+        const listed = [`now-${next.id}`, `game-${next.id}`];
+        // The first of its channels, and the next. Where none stands above the rest, they count from one.
+        const points = async (h) => { await h.rest(900); const n = (await h.where("way-0")) ? 0 : 1, a = `way-${n}`, b = `way-${n + 1}`; await h.over(a); await h.rest(1100); if (await h.where(b)) { await h.over(b); await h.rest(900); await h.over(a); } };
+        await step(async (h) => { await opens(h, `cell-${next.id}`, next); await points(h); }, async (h) => { await h.aim(`cell-${next.id}`); await h.key("OK"); await h.rest(1200); await h.aim("way-0"); }, async (h) => {
+          // The results it opened before are over the days to come.
+          if (await h.where(`game-${game.id}`)) { await h.press("results"); await h.rest(300); }
+          await opens(h, listed, next); await points(h);
+        }, 1500);
+        await step(null, (h) => h.key("Back"), (h) => h.press("live-back"), 500);
       },
       async season() {
         await press("sport-span-Season", { go: "live:season", after: 2200 });
@@ -319,7 +334,7 @@ const STORIES = {
         await phone.key("Back"); await phone.rest(900);
       },
     };
-    const parts = PARTS.filter((p) => game || !p.game); bar.has(parts);
+    const parts = PARTS.filter((p) => (game || !p.game) && (next || !p.next)); bar.has(parts);
     for (let i = 0; i < parts.length; ) {
       if (chosen) {
         // Everyone has stopped by now, wherever they were.

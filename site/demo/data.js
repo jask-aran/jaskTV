@@ -108,11 +108,13 @@ let week; const GAMES = () => (week ??= kept("week", (g) => g.games()).then((got
   const first = open[0], second = open.find((g) => g.sport !== first?.sport) ?? open[1];
   // Asked again next time, where nothing came.
   if (!listings.length) week = null;
-  return { open: [first, second].filter(Boolean), on: { loading: false, streams_loading: false, listings, later: [], side_feeds: {}, chosen: { regions: ["GB"], sports: sports.map((s) => s.key), teams: [] }, sports, regions: [{ code: "GB", name: "United Kingdom" }] } };
+  // One that's over, for its numbers, and one to watch: being played, or the next to start that's on a channel.
+  const over = open.find((g) => g.finished) ?? first, next = open.filter((g) => g !== over && !g.finished && g.ways.length).sort((a, b) => b.on - a.on || a.start - b.start)[0];
+  return { over, next, open: [first, second].filter(Boolean), on: { loading: false, streams_loading: false, listings, later: [], side_feeds: {}, chosen: { regions: ["GB"], sports: sports.map((s) => s.key), teams: [] }, sports, regions: [{ code: "GB", name: "United Kingdom" }] } };
 }));
 // For the page's stories (script.js).
 let seasons;
-window.jaskGames = () => GAMES().then((g) => g.open);
+window.jaskGames = () => GAMES().then((g) => g.open); window.jaskWeek = () => GAMES();
 const PROGRAMMES = {
   sport: [["Live football", 130], ["Full Time", 45], ["The evening game", 120]], sport2: [["Live football", 120], ["The Touchline", 60], ["Classic matches", 90]], one: [["The Long Weekend", 60], ["Meridian at Ten", 30], ["Quayside", 60], ["Late Ferry", 90]],
   film: [["Tears of Steel", 100], ["Sintel", 95], ["Cosmos Laundromat", 110]], news: [["Meridian Now", 60], ["World Report", 30], ["Business Hour", 60], ["Meridian Now", 60]], nature: [["Spring", 30], ["Tide Tables", 45], ["Big Buck Bunny", 30], ["Tide Tables", 60]],

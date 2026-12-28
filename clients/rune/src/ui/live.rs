@@ -175,6 +175,8 @@ pub(crate) struct Guide {
     seasons_ahead: bool,
     /// When a phone's day strip was last pressed: the page then moves by itself, and which day it passes isn't news.
     day_pressed: f64,
+    /// How wide the page was last drawn, for whatever is pressed on it. Nothing until then.
+    page_w: std::cell::Cell<f32>,
     chosen: Option<String>,
     /// The game page's Score, Streams and Table.
     game_tab: u8,
@@ -1037,7 +1039,7 @@ fn guide_page(s: &State, w: f32, h: f32) -> El {
 }
 
 pub(super) fn page(s: &State, w: f32, h: f32) -> El {
-    sport::PAGE_W.with(|x| x.set(w));
+    s.live.page_w.set(w);
     if s.live.search.is_empty() { view_page(s, w, h) } else { search_page(s, w) }
 }
 
