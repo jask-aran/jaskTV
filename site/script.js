@@ -185,7 +185,7 @@ const STORIES = {
     say("tv", "Your films, wherever they come from");
     await press("Movies", "Top Right");
     await down(420, 260);
-    say("phone", "Shows that know which episode you’re up to");
+    say("phone", "Shows you’ve saved, and new ones to discover");
     await press("Shows", "Top Right");
     await down(420, 260);
     // Without games, as where ESPN can't be reached, there's the guide.
