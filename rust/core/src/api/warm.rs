@@ -90,11 +90,11 @@ impl Warmer {
                 if core.link.in_app() && !crate::warm_allowed() {
                     continue;
                 }
-                // Nobody has asked for anything lately: no page to have ready, and its catalogue can go.
-                if !core.api.needed(&core) {
+                // An app in the tray has no page to have ready.
+                if core.link.in_app() && !crate::has_window() {
                     continue;
                 }
-                if let Some(ix) = core.api.index_held() {
+                if let Some(ix) = core.api.index() {
                     let key = core.api.warm.warmed_key(&core, &ix);
                     if core.api.warm.already_warmed(&key) {
                         continue;
@@ -383,7 +383,7 @@ fn warm_series(
 /// inputs then, and a superseded pass must never be mistaken for a completed one.
 fn pass(core: &Core, ix: &Index, gen: u64) -> bool {
     // Library notifications can arrive before the first populated rebuild.
-    if ix.movie_order.is_empty() && ix.show_order.is_empty() {
+    if ix.count(false) + ix.count(true) == 0 {
         return false;
     }
     // Already superseded on entry (a rebuild landed while this signal queued): do not
@@ -394,8 +394,8 @@ fn pass(core: &Core, ix: &Index, gen: u64) -> bool {
     let start = Instant::now();
     eprintln!(
         "api: warm start, {} films, {} shows",
-        ix.movie_order.len(),
-        ix.show_order.len()
+        ix.count(false),
+        ix.count(true)
     );
     // Embedded Android runs this core inside the client process: see the module doc. There a
     // pass builds only the current home (the other waits until it is asked for); desktop

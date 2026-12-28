@@ -75,6 +75,29 @@ struct Link_ {
     candidates: String,
 }
 
+/// `touched`: what was written since the catalogue last looked (api/catalogue.rs), noted by the database itself, so nobody
+/// who writes to it can forget to say so.
+pub(crate) const TABLES: &str = "
+    CREATE TABLE IF NOT EXISTS movie_identity_matches (source TEXT NOT NULL, streamId TEXT NOT NULL, evidence TEXT NOT NULL,
+        tmdbId INTEGER, confidence REAL NOT NULL, provenance TEXT NOT NULL, candidateIds TEXT NOT NULL, changed INTEGER NOT NULL,
+        PRIMARY KEY (source, streamId));
+    CREATE INDEX IF NOT EXISTS matches_changed ON movie_identity_matches (source, changed);
+    CREATE INDEX IF NOT EXISTS matches_evidence ON movie_identity_matches (evidence);
+    CREATE TABLE IF NOT EXISTS canonical_movies (tmdbId INTEGER PRIMARY KEY, title TEXT NOT NULL, originalTitle TEXT NOT NULL,
+        year INTEGER, originalLanguage TEXT, posterUrl TEXT, backdropUrl TEXT, synopsis TEXT, genres TEXT, rating REAL,
+        runtimeMinutes INTEGER, updatedMillis INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS canonical_shows (tmdbId INTEGER PRIMARY KEY, validated INTEGER NOT NULL, title TEXT,
+        originalTitle TEXT, year INTEGER, originalLanguage TEXT, posterUrl TEXT, backdropUrl TEXT, synopsis TEXT, genres TEXT,
+        rating REAL, seasonCount INTEGER, checkedMillis INTEGER NOT NULL, network TEXT, status TEXT, networkLogo TEXT);
+    CREATE TABLE IF NOT EXISTS touched (n INTEGER PRIMARY KEY AUTOINCREMENT, what TEXT NOT NULL, id INTEGER, source TEXT, item TEXT);
+    CREATE TRIGGER IF NOT EXISTS movie_touched AFTER INSERT ON canonical_movies BEGIN INSERT INTO touched (what, id) VALUES ('movie', NEW.tmdbId); END;
+    CREATE TRIGGER IF NOT EXISTS movie_changed AFTER UPDATE ON canonical_movies BEGIN INSERT INTO touched (what, id) VALUES ('movie', NEW.tmdbId); END;
+    CREATE TRIGGER IF NOT EXISTS show_touched AFTER INSERT ON canonical_shows BEGIN INSERT INTO touched (what, id) VALUES ('show', NEW.tmdbId); END;
+    CREATE TRIGGER IF NOT EXISTS show_changed AFTER UPDATE ON canonical_shows BEGIN INSERT INTO touched (what, id) VALUES ('show', NEW.tmdbId); END;
+    CREATE TRIGGER IF NOT EXISTS match_touched AFTER INSERT ON movie_identity_matches BEGIN INSERT INTO touched (what, source, item) VALUES ('match', NEW.source, NEW.streamId); END;
+    CREATE TRIGGER IF NOT EXISTS match_changed AFTER UPDATE ON movie_identity_matches BEGIN INSERT INTO touched (what, source, item) VALUES ('match', NEW.source, NEW.streamId); END;
+";
+
 impl Matcher {
     /// [from_devices]: copy matches from devices on the home network first (a full core at home; not a helper).
     pub fn new(
@@ -88,18 +111,8 @@ impl Matcher {
             PRAGMA journal_mode = WAL;
             PRAGMA synchronous = NORMAL;
             PRAGMA journal_size_limit = 4194304;
-            CREATE TABLE IF NOT EXISTS movie_identity_matches (source TEXT NOT NULL, streamId TEXT NOT NULL, evidence TEXT NOT NULL,
-                tmdbId INTEGER, confidence REAL NOT NULL, provenance TEXT NOT NULL, candidateIds TEXT NOT NULL, changed INTEGER NOT NULL,
-                PRIMARY KEY (source, streamId));
-            CREATE INDEX IF NOT EXISTS matches_changed ON movie_identity_matches (source, changed);
-            CREATE INDEX IF NOT EXISTS matches_evidence ON movie_identity_matches (evidence);
-            CREATE TABLE IF NOT EXISTS canonical_movies (tmdbId INTEGER PRIMARY KEY, title TEXT NOT NULL, originalTitle TEXT NOT NULL,
-                year INTEGER, originalLanguage TEXT, posterUrl TEXT, backdropUrl TEXT, synopsis TEXT, genres TEXT, rating REAL,
-                runtimeMinutes INTEGER, updatedMillis INTEGER NOT NULL);
-            CREATE TABLE IF NOT EXISTS canonical_shows (tmdbId INTEGER PRIMARY KEY, validated INTEGER NOT NULL, title TEXT,
-                originalTitle TEXT, year INTEGER, originalLanguage TEXT, posterUrl TEXT, backdropUrl TEXT, synopsis TEXT, genres TEXT,
-                rating REAL, seasonCount INTEGER, checkedMillis INTEGER NOT NULL, network TEXT, status TEXT, networkLogo TEXT);
         ").map_err(|e| e.to_string())?;
+        db.execute_batch(TABLES).map_err(|e| e.to_string())?;
         let now = Instant::now();
         Ok(Arc::new(Matcher {
             may_match: std::sync::atomic::AtomicBool::new(false),
@@ -115,41 +128,26 @@ impl Matcher {
         }))
     }
 
-    /// A cheap stamp of the match database files, so the API can tell whether its persisted
-    /// catalogue index is still current (the db and its WAL change whenever a match is written).
-    pub fn cache_stamp(&self) -> Vec<u64> {
-        let mut out = Vec::with_capacity(4);
-        for suffix in ["", "-wal"] {
-            let mut name = self.path.clone().into_os_string();
-            if !suffix.is_empty() {
-                name.push(suffix);
-            }
-            match std::fs::metadata(&name) {
-                Ok(m) => {
-                    let at = m
-                        .modified()
-                        .ok()
-                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                        .map(|d| d.as_nanos() as u64)
-                        .unwrap_or(0);
-                    out.push(m.len());
-                    out.push(at);
-                }
-                Err(_) => {
-                    out.push(0);
-                    out.push(0);
-                }
-            }
-        }
-        out
-    }
-
     pub fn sources(&self) -> Vec<String> {
         self.provider.sources()
     }
 
     pub fn has_source(&self, source: &str) -> bool {
         self.provider.sources().iter().any(|s| s == source)
+    }
+
+    pub fn file(&self) -> &std::path::Path {
+        &self.path
+    }
+
+    /// Whether any of a playlist's films is matched.
+    pub fn has_matches(&self, source: &str) -> bool {
+        self.with_db(|db| db.query_row("SELECT EXISTS (SELECT 1 FROM movie_identity_matches WHERE source = ? AND tmdbId IS NOT NULL AND confidence >= 0.95)", [source], |r| r.get(0)).unwrap_or(false))
+    }
+
+    /// The catalogue has everything up to [n].
+    pub fn taken_over(&self, n: i64) {
+        self.with_db(|db| if let Err(e) = db.execute("DELETE FROM touched WHERE n <= ?", [n]) { eprintln!("matcher: {e}") });
     }
 
     /// Read access to the match tables (the client API joins them with the playlists' lists).

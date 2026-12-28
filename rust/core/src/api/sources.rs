@@ -175,8 +175,8 @@ impl Api {
 
         // The playlists' copies.
         if !show {
-            if let Some(copies) = ix.films.get(&tmdb) {
-                let mut cs: Vec<&FilmCopy> = copies.iter().collect();
+            {
+                let mut cs = ix.films(tmdb);
                 cs.sort_by_key(|c| {
                     let key = format!("movie|{}|{}", ix.logins[c.login].uid, c.stream);
                     (
@@ -204,25 +204,18 @@ impl Api {
             }
         } else if let Some((s, e)) = at {
             // Every playlist that has the show, best first (each a series of its own on the provider).
-            let mut copies: Vec<&ShowCopy> = ix
-                .shows
-                .get(&tmdb)
-                .map(|c| c.iter().collect())
-                .unwrap_or_default();
-            copies.sort_by_key(|c| {
-                let name = ix
-                    .by_series
-                    .get(&(c.login, c.series.clone()))
-                    .map(|(_, n, _)| n.as_str())
-                    .unwrap_or("");
-                (policy.rank(name, c.quality as i64, None), -c.added)
+            let mut copies = ix.shows(tmdb);
+            copies.sort_by_cached_key(|c| {
+                let name = ix.show_of(c.login, &c.series).map_or(String::new(), |s| s.1);
+                (policy.rank(&name, c.quality as i64, None), -c.added)
             });
             for (batch_index, batch) in copies.chunks(4).enumerate() {
                 let versions = std::thread::scope(|scope| {
                     let jobs: Vec<_> = batch
                         .iter()
                         .map(|c| {
-                            scope.spawn(|| {
+                            let positions = &positions;
+                            scope.spawn(move || {
                                 let episodes = if torrents || batch_index == 0 {
                                     self.provider_episodes(core, ix, c.login, &c.series, &positions)
                                 } else {
@@ -230,7 +223,7 @@ impl Api {
                                         core, ix, c.login, &c.series, &positions,
                                     )
                                 };
-                                (*c, episodes)
+                                (c, episodes)
                             })
                         })
                         .collect();
@@ -240,11 +233,7 @@ impl Api {
                 });
                 for (c, episodes) in versions {
                     let l = &ix.logins[c.login];
-                    let name = ix
-                        .by_series
-                        .get(&(c.login, c.series.clone()))
-                        .map(|(_, n, _)| n.clone())
-                        .unwrap_or_default();
+                    let name = ix.show_of(c.login, &c.series).map_or(String::new(), |s| s.1);
                     for ep in episodes {
                         if ep["season"].as_i64() != Some(s) || ep["episode"].as_i64() != Some(e) {
                             continue;
@@ -602,13 +591,9 @@ impl Api {
         }
 
         // The playlists' series copies, best first as in /api/sources.
-        let mut copies: Vec<(&ShowCopy, String, Vec<Value>)> = Vec::new();
-        for c in ix.shows.get(&tmdb).into_iter().flatten() {
-            let name = ix
-                .by_series
-                .get(&(c.login, c.series.clone()))
-                .map(|(_, n, _)| n.clone())
-                .unwrap_or_default();
+        let mut copies: Vec<(ShowCopy, String, Vec<Value>)> = Vec::new();
+        for c in ix.shows(tmdb) {
+            let name = ix.show_of(c.login, &c.series).map_or(String::new(), |s| s.1);
             let episodes = self.provider_episodes_cached(core, ix, c.login, &c.series, &positions);
             copies.push((c, name, episodes));
         }
@@ -803,13 +788,9 @@ impl Api {
         }
 
         // The playlists' series copies, best first as in show_sources, episodes filtered to this season.
-        let mut copies: Vec<(&ShowCopy, String, Vec<Value>)> = Vec::new();
-        for c in ix.shows.get(&tmdb).into_iter().flatten() {
-            let name = ix
-                .by_series
-                .get(&(c.login, c.series.clone()))
-                .map(|(_, n, _)| n.clone())
-                .unwrap_or_default();
+        let mut copies: Vec<(ShowCopy, String, Vec<Value>)> = Vec::new();
+        for c in ix.shows(tmdb) {
+            let name = ix.show_of(c.login, &c.series).map_or(String::new(), |s| s.1);
             let episodes: Vec<Value> = self
                 .provider_episodes_cached(core, ix, c.login, &c.series, &positions)
                 .into_iter()
@@ -969,13 +950,10 @@ impl Api {
         };
         let show = v["show"].as_bool().unwrap_or(false);
         let tmdb = v["tmdb"].as_i64().ok_or("no tmdb")?;
-        let info = if show {
-            ix.tv.get(&tmdb)
-        } else {
-            ix.movies.get(&tmdb)
-        };
+        let info = ix.info(show, tmdb);
         let d = details(core, show, tmdb);
         let title = info
+            .as_ref()
             .map(|i| i.title.clone())
             .or_else(|| {
                 d.as_ref()
@@ -985,7 +963,7 @@ impl Api {
         let (season, episode) = (v["season"].as_i64(), v["episode"].as_i64());
         let label = v["version"].as_str().unwrap_or("").to_string();
         library.add(&json!({ "kind": if show { "episode" } else { "movie" }, "tmdb": tmdb, "title": title, "key": key,
-            "year": info.and_then(|i| i.year), "season": season, "episode": episode, "episode_title": v["episodeTitle"],
+            "year": info.as_ref().and_then(|i| i.year), "season": season, "episode": episode, "episode_title": v["episodeTitle"],
             "label": label, "poster": info.and_then(|i| i.poster.clone()), "url": url }))
     }
 

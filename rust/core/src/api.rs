@@ -24,7 +24,6 @@ use crate::Core;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
@@ -32,6 +31,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub(crate) mod gate;
 mod addons;
+mod catalogue;
 mod jellyfin;
 mod live;
 mod live_look;
@@ -43,6 +43,7 @@ mod source_policy;
 mod sources;
 use gate::{Kind, Lease, Leave, GATE};
 use source_policy::SourcePolicy;
+use catalogue::{Entry, Index, Keeper, List, Wanted};
 mod warm;
 mod whats_on;
 
@@ -66,13 +67,8 @@ pub struct Api {
     /// Files whose details are being read for a page: whoever else asks meanwhile shares the answer.
     probe_loads: crate::flight::Flights<Value>,
     index: RwLock<Option<Arc<Index>>>,
-    /// When the catalogue was last asked for (ms); whether it was put away since; what it was made from; and what wakes
-    /// the loop that keeps it.
-    asked: std::sync::atomic::AtomicI64,
-    away: AtomicBool,
-    filed: Mutex<Option<u64>>,
-    turning: Mutex<()>,
-    turn: std::sync::Condvar,
+    /// Keeps the catalogue up to date, once it's open.
+    keeper: Mutex<Option<Keeper>>,
     building: AtomicBool,
     index_wait: Mutex<()>,
     index_cv: Condvar,
@@ -147,7 +143,7 @@ struct ModelSeg {
     complete: bool,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct Login {
     uid: String,
     url: String,
@@ -158,6 +154,7 @@ struct Login {
 }
 
 /// One playlist's copy of a film; `name` is the provider's own title for it ("4K | HDR | Title (2025) MULTI"), whose tags say which version it is.
+#[derive(Clone)]
 struct FilmCopy {
     login: usize,
     stream: String,
@@ -166,6 +163,7 @@ struct FilmCopy {
     added: i64,
     name: String,
 }
+#[derive(Clone)]
 struct ShowCopy {
     login: usize,
     series: String,
@@ -188,44 +186,19 @@ struct Info {
     status: Option<String>,
     original_language: Option<String>,
     nsfw: bool,
-    search_title: String,
-    owned_key: String,
-}
-
-struct Index {
-    /// `index_fingerprint` of the inputs this index was built or loaded from. A rebuild whose
-    /// fingerprint matches the published index's is skipped (see `rebuild`), and warm passes
-    /// memoise on it rather than on the `Arc` identity (see warm.rs): both stay stable across
-    /// rebuilds of unchanged inputs, which a fresh `Arc` per rebuild never is.
-    fingerprint: u64,
-    logins: Vec<Login>,
-    films: HashMap<i64, Vec<FilmCopy>>,
-    shows: HashMap<i64, Vec<ShowCopy>>,
-    movies: HashMap<i64, Info>,
-    tv: HashMap<i64, Info>,
-    by_stream: HashMap<(usize, String), i64>,
-    by_series: HashMap<(usize, String), (Option<i64>, String, Option<String>)>,
-    /// Films and shows that can be played, A–Z.
-    movie_order: Vec<i64>,
-    show_order: Vec<i64>,
 }
 
 /// Shelves made from a playlist's own words, for a home nobody ranks: what came last, this year's, and what is rated
 /// well. No title is in two of them.
 fn own_shelves(ix: &Index, shows: bool, year: i64) -> Vec<(&'static str, String, Vec<i64>)> {
     const EACH: usize = 18;
-    let (order, infos) = if shows { (&ix.show_order, &ix.tv) } else { (&ix.movie_order, &ix.movies) };
-    let added = |id: &i64| if shows { ix.shows.get(id).and_then(|c| c.iter().map(|c| c.added).max()) } else { ix.films.get(id).and_then(|c| c.iter().map(|c| c.added).max()) }.unwrap_or(0);
-    let shown: Vec<(i64, i64, &Info)> = order.iter().filter_map(|id| Some((*id, added(id), infos.get(id)?))).filter(|(_, _, i)| i.poster.is_some() && !i.nsfw).collect();
     let mut used = HashSet::new();
-    let mut take = |mut all: Vec<(i64, i64)>| -> Vec<i64> {
-        all.sort_unstable_by_key(|(_, by)| -*by);
-        all.into_iter().map(|(id, _)| id).filter(|id| used.insert(*id)).take(EACH).collect()
-    };
-    let recent = take(shown.iter().map(|(id, at, _)| (*id, *at)).collect());
-    let new = take(shown.iter().filter(|(_, _, i)| i.year == Some(year)).map(|(id, at, _)| (*id, *at)).collect());
+    // Enough of each that what the ones before it took can be left out.
+    let mut take = |all: Vec<i64>| -> Vec<i64> { all.into_iter().filter(|id| used.insert(*id)).take(EACH).collect() };
+    let recent = take(ix.leading(shows, "true", "added", EACH));
+    let new = take(ix.leading(shows, &format!("year = {year}"), "added", 2 * EACH));
     // A ten is one person's vote.
-    let good = take(shown.iter().filter(|(_, _, i)| i.year.is_some_and(|y| y >= year - 5)).filter_map(|(id, _, i)| Some((*id, (i.rating.filter(|r| (6.5..9.4).contains(r))? * 1000.0) as i64))).collect());
+    let good = take(ix.leading(shows, &format!("year >= {} AND rating >= 6.5 AND rating < 9.4", year - 5), "CAST(rating * 1000 AS INTEGER)", 3 * EACH));
     vec![("added", "Recently added".into(), recent), ("year", format!("New in {year}"), new), ("rated", "Highly rated".into(), good)]
 }
 
@@ -649,9 +622,7 @@ fn tmdb_of_ep_key(ix: &Index, key: &str) -> Option<i64> {
     let (uid, series_ep) = rest.split_once('|')?;
     let (series, _) = series_ep.split_once('/')?;
     let login = ix.logins.iter().position(|l| l.uid == uid)?;
-    ix.by_series
-        .get(&(login, series.to_string()))
-        .and_then(|v| v.0)
+    ix.show_of(login, series)?.0
 }
 
 /// A stable short id for a media key's stored prints (the key itself has separators unfit for filenames).
@@ -745,245 +716,27 @@ pub fn clean_title(raw: &str) -> String {
         .join(" ")
 }
 
-/// One canonical card per title for browse: provider titles keyed by TMDB id (quality/added from the
-/// best copies, optionally restricted to one playlist login), flagged `owned` when the media server
-/// has the same title (by TMDB id, falling back to the title+year key home() uses); server titles
-/// with no provider match appended with `playlists: false`. Pure over its inputs, so it is unit-tested.
-fn merged_catalogue(
-    ix: &Index,
-    shows: bool,
-    owned_list: &[Owned],
-    playlist: Option<&str>,
-) -> Vec<Value> {
-    merged_catalogue_matching(ix, shows, owned_list, playlist, "", usize::MAX)
-}
-
-/// One merged-catalogue title before its card JSON exists: everything browse filtering/sorting needs,
-/// with the sort/search keys normalized once instead of per comparison. `owned` indexes `owned_list`.
-#[derive(Clone)]
-struct CatEntry<'a> {
-    info: Option<&'a Info>,
-    owned: Option<usize>,
-    playlists: bool,
-    quality: i32,
-    added: i64,
-    title_lower: String,
-    genres_lower: Vec<String>,
-    year: i64,
-    rating: f64,
-}
-
-/// The merged catalogue as entries, in card order (provider titles in catalogue order, then server-only
-/// titles). Filter before constructing cards. Still consume owned matches for non-matching provider
-/// titles, so searching by an alternative filename cannot introduce a duplicate title.
-fn catalogue_entries<'a>(
-    ix: &'a Index,
-    shows: bool,
-    owned_list: &'a [Owned],
-    playlist: Option<&str>,
-    q: &str,
-    limit: usize,
-) -> Vec<CatEntry<'a>> {
-    let filtered: Vec<(usize, &Owned)> = owned_list
-        .iter()
-        .enumerate()
-        .filter(|(_, o)| o.show == shows)
-        .collect();
-    let mut by_id = HashMap::new();
-    let mut by_key = HashMap::new();
-    for (i, o) in &filtered {
-        if let Some(id) = o.tmdb {
-            by_id.entry(id).or_insert(*i);
-        }
-        by_key.entry(o.own_key.as_str()).or_insert(*i);
-    }
-    let mut consumed = HashSet::new();
-    let mut out = Vec::new();
-    let order = if shows {
-        &ix.show_order
-    } else {
-        &ix.movie_order
-    };
-    let infos = if shows { &ix.tv } else { &ix.movies };
-    for id in order {
-        let Some(info) = infos.get(id) else { continue };
-        let matches = q.is_empty() || info.search_title.contains(q);
-        if !matches && filtered.is_empty() {
-            continue;
-        }
-        let eligible = |login: usize| {
-            playlist.is_none_or(|uid| ix.logins.get(login).is_some_and(|l| l.uid == uid))
-        };
-        // The copies fold only feeds a card being built (or the playlist filter's eligibility check):
-        // a non-matching search title consumes its owned match below without paying for it.
-        let copies = if matches || playlist.is_some() {
-            if shows {
-                ix.shows
-                    .get(id)
-                    .into_iter()
-                    .flatten()
-                    .filter(|c| eligible(c.login))
-                    .fold(None, |best, c| Some(max_copy(best, c.quality, c.added)))
-            } else {
-                ix.films
-                    .get(id)
-                    .into_iter()
-                    .flatten()
-                    .filter(|c| eligible(c.login))
-                    .fold(None, |best, c| Some(max_copy(best, c.quality, c.added)))
-            }
-        } else {
-            None
-        };
-        if playlist.is_some() && copies.is_none() {
-            continue;
-        }
-        let slot = by_id
-            .get(id)
-            .copied()
-            .or_else(|| by_key.get(info.owned_key.as_str()).copied());
-        if let Some(slot) = slot {
-            consumed.insert(slot);
-        }
-        if !matches {
-            continue;
-        }
-        let (quality, added) = copies.unwrap_or((0, 0));
-        out.push(CatEntry {
-            info: Some(info),
-            owned: slot,
-            playlists: true,
-            quality,
-            added,
-            title_lower: info.title.to_lowercase(),
-            genres_lower: info.genres.iter().map(|g| g.to_lowercase()).collect(),
-            year: info.year.unwrap_or(0),
-            rating: info.rating.unwrap_or(0.0),
-        });
-        if out.len() >= limit {
-            return out;
-        }
-    }
-    for (i, o) in &filtered {
-        if consumed.contains(i) || (!q.is_empty() && !o.title_lower.contains(q)) {
-            continue;
-        }
-        out.push(CatEntry {
-            info: None,
-            owned: Some(*i),
-            playlists: o.card["playlists"] == true,
-            quality: 0,
-            added: o.card["added"].as_i64().unwrap_or(0),
-            title_lower: o.title_lower.clone(),
-            genres_lower: o.card["genres"]
-                .as_array()
-                .map(|g| {
-                    g.iter()
-                        .filter_map(|x| x.as_str().map(|s| s.to_lowercase()))
-                        .collect()
-                })
-                .unwrap_or_default(),
-            year: o.card["year"].as_i64().unwrap_or(0),
-            rating: o.card["rating"].as_f64().unwrap_or(0.0),
-        });
-        if out.len() >= limit {
-            break;
-        }
-    }
-    out
-}
-
-/// A catalogue entry as its card JSON (the shape browse/home/search have always returned).
-fn entry_card(e: &CatEntry, shows: bool, owned_list: &[Owned]) -> Value {
-    match e.info {
-        Some(info) => {
-            let mut card = info_card(info, shows, e.quality);
-            card["added"] = json!(e.added);
+/// A page of everything there is as cards, in the shape browse, home and search have always had, and how many there are.
+fn catalogue_page(ix: &Index, owned: &Arc<Vec<Owned>>, wanted: &Wanted) -> (Vec<Value>, usize) {
+    let (entries, total) = ix.page(owned, wanted);
+    let cards = entries.into_iter().filter_map(|e| Some(match e {
+        Entry::Listed { info, quality, added, owned } => {
+            let mut card = info_card(&info, wanted.shows, quality);
+            card["added"] = json!(added);
             card["playlists"] = json!(true);
-            card["owned"] = json!(e.owned.is_some());
+            card["owned"] = json!(owned);
             card
         }
-        None => {
-            let mut card = owned_list[e.owned.unwrap_or(0)].card.clone();
+        Entry::Owned(slot) => {
+            let mut card = owned.get(slot)?.card.clone();
             card["owned"] = json!(true);
             if card["playlists"].is_null() {
                 card["playlists"] = json!(false);
             }
             card
         }
-    }
-}
-
-fn merged_catalogue_matching(
-    ix: &Index,
-    shows: bool,
-    owned_list: &[Owned],
-    playlist: Option<&str>,
-    q: &str,
-    limit: usize,
-) -> Vec<Value> {
-    catalogue_entries(ix, shows, owned_list, playlist, q, limit)
-        .iter()
-        .map(|e| entry_card(e, shows, owned_list))
-        .collect()
-}
-
-fn max_copy(best: Option<(i32, i64)>, quality: i32, added: i64) -> (i32, i64) {
-    best.map_or((quality, added), |(q, a)| (q.max(quality), a.max(added)))
-}
-
-/// An f64 as a sortable u64 with total_cmp's ordering (NaN greatest, then positives, then negatives).
-fn rating_key(r: f64) -> u64 {
-    let b = r.to_bits();
-    if r.is_nan() {
-        u64::MAX
-    } else if r >= 0.0 {
-        b | (1u64 << 63)
-    } else {
-        !b
-    }
-}
-
-/// Scope/search/genre filtering, sorting and pagination over catalogue entries. Card JSON is built
-/// only for the requested page; `total` counts every entry that passed the filters, as before.
-fn browse_entries(
-    mut entries: Vec<CatEntry>,
-    scope: &str,
-    q: &str,
-    genre: &str,
-    sort: &str,
-    offset: usize,
-    limit: usize,
-    shows: bool,
-    owned_list: &[Owned],
-) -> Value {
-    match scope {
-        "server" => entries.retain(|e| e.owned.is_some()),
-        "playlists" => entries.retain(|e| e.playlists),
-        _ => {}
-    }
-    let q = q.trim().to_lowercase();
-    if !q.is_empty() {
-        entries.retain(|e| e.title_lower.contains(&q));
-    }
-    if !genre.is_empty() {
-        let genre = genre.to_lowercase();
-        entries.retain(|e| e.genres_lower.iter().any(|g| g == &genre));
-    }
-    match sort {
-        "recent" => entries.sort_by_cached_key(|e| -e.added),
-        "year" => entries.sort_by_cached_key(|e| -e.year),
-        "rating" => entries.sort_by_cached_key(|e| std::cmp::Reverse(rating_key(e.rating))),
-        _ => entries.sort_by_cached_key(|e| e.title_lower.clone()),
-    }
-    let total = entries.len();
-    let items: Vec<Value> = entries
-        .iter()
-        .skip(offset)
-        .take(limit)
-        .map(|e| entry_card(e, shows, owned_list))
-        .collect();
-    json!({ "items": items, "total": total })
+    }));
+    (cards.collect(), total)
 }
 
 fn own_key(title: &str, year: Option<i64>) -> String {
@@ -1085,11 +838,7 @@ impl Api {
             series_loads: crate::flight::Flights::new(),
             probe_loads: crate::flight::Flights::new(),
             index: RwLock::new(None),
-            asked: std::sync::atomic::AtomicI64::new(0),
-            away: AtomicBool::new(false),
-            filed: Mutex::new(None),
-            turning: Mutex::new(()),
-            turn: std::sync::Condvar::new(),
+            keeper: Mutex::new(None),
             building: AtomicBool::new(false),
             index_wait: Mutex::new(()),
             index_cv: Condvar::new(),
@@ -1155,93 +904,20 @@ impl Api {
                 std::thread::sleep(Duration::from_secs(3));
             });
         }
-        let (mut seen, mut built, mut tidied) = (Value::Null, Instant::now(), Instant::now());
-        let mut latest = (Value::Null, Instant::now());
         let started_at = Instant::now();
-        // The saved catalogue first: a title tapped right after opening waits for it. Working out what to watch for
-        // changes (below) reads the whole match table once, which took longer than the loading itself. The loop's
-        // first turn then finds the same fingerprint and rebuilds nothing.
-        if !core.link.in_app() || crate::has_window() {
-            self.build_whole(&core);
-        } else {
-            self.away.store(true, Ordering::SeqCst);
-        }
+        // The saved catalogue first: a title tapped right after opening waits for it.
+        self.build_whole(&core);
+        let mut tidied = Instant::now();
         loop {
-            if !self.needed(&core) {
-                self.put_away();
-                // What came and went meanwhile: lists read, matches made.
-                if tidied.elapsed() >= Duration::from_secs(60) {
-                    tidied = Instant::now();
-                    crate::give_back_memory();
-                }
-            } else if self.away.swap(false, Ordering::SeqCst) {
-                // Asked for again.
-                self.build_whole(&core);
-            }
             // Nothing to build from yet, and each part that comes would be a build of its own.
             if self.settling(&core) && !self.all_here(&core) {
                 std::thread::sleep(Duration::from_millis(500));
                 continue;
             }
-            // Rebuild on VOD inputs, not live guide refreshes, provider error messages or
-            // matcher progress text. The periodic rebuild still picks up metadata edits
-            // that leave the matched-title counts unchanged. `fetched_at` is excluded too:
-            // it is the time of the last fetch attempt, so it changes on failures that keep
-            // the previous copy (and on refetches byte-identical to it) without changing any
-            // input the index reads. A genuine replacement changes `bytes`/`items` here and
-            // the list's content stamp in the rebuild fingerprint (byte-identical refetches
-            // move neither, and a same-size content swap moves the stamp), while the
-            // periodic rebuild stays the safety net for changes no trigger above sees.
-            let mut lists = core.provider.status();
-            if let Some(lists) = lists.as_object_mut() {
-                lists.retain(|key, _| {
-                    key.ends_with("/get_vod_streams") || key.ends_with("/get_series")
-                });
-                for list in lists.values_mut() {
-                    if let Some(fields) = list.as_object_mut() {
-                        fields.remove("last_error");
-                        fields.remove("fetched_at");
-                    }
-                }
-            }
-            let matches = core.matcher.status();
-            let playlist_revision = core.link.synced(|s| {
-                use std::hash::{DefaultHasher, Hash, Hasher};
-                let mut rows: Vec<_> = s.playlists.iter().collect();
-                rows.sort_by(|a, b| a.0.cmp(b.0));
-                let mut hash = DefaultHasher::new();
-                for (uid, playlist) in rows {
-                    uid.hash(&mut hash);
-                    playlist.hash(&mut hash);
-                }
-                hash.finish()
-            });
-            let now = json!([
-                lists,
-                matches["films_matched"],
-                matches["shows_matched"],
-                playlist_revision
-            ]);
-            let due = now != seen || built.elapsed() >= Duration::from_secs(600) || self.settling(&core);
-            // Put away, only its file has to be up to date for whoever asks next: once nothing has changed for a minute, not
-            // at every few titles matched.
-            if now != latest.0 {
-                latest = (now.clone(), Instant::now());
-            }
-            let due = if self.away.load(Ordering::SeqCst) { now != seen && latest.1.elapsed() >= Duration::from_secs(60) } else { due };
-            // Embedded Android runs this core in the client's process: a catalogue rebuild
-            // (seconds of CPU) must not burst-starve the UI while video plays through core.
-            // Defer it by leaving `seen`/`built` untouched — the next loop retries — and keep
-            // serving the published index meanwhile. The first build is never deferred (there
-            // is no index to serve), and `playback_wanted()` stays true through a play
-            // because position saves keep noting it; it lapses ~2 minutes after playback ends.
-            let playing = due
-                && core.link.in_app()
-                && (self.index_held().is_some() || self.away.load(Ordering::SeqCst))
-                && crate::skips::playback_wanted();
-            if due && !playing {
-                seen = now;
-                built = Instant::now();
+            // Only what changed is taken over, so this is mostly a look. While video plays through this process the look
+            // waits: the catalogue there is does until it's over.
+            let playing = core.link.in_app() && self.index().is_some() && crate::skips::playback_wanted();
+            if !playing {
                 self.build_whole(&core);
             }
             // Idle skip fingerprinting (provider episode fetches + audio work) is
@@ -1251,12 +927,14 @@ impl Api {
             if !embedded_android || started_at.elapsed() >= Duration::from_secs(180) {
                 self.idle_skips(&core);
             }
-            // Until the next look, or someone asks for a catalogue that was put away, or a window opens.
-            let until = Instant::now() + Duration::from_secs(10);
-            while Instant::now() < until && !(self.away.load(Ordering::SeqCst) && self.needed(&core)) {
-                let guard = self.turning.lock().unwrap();
-                let _ = self.turn.wait_timeout(guard, Duration::from_millis(500));
+            if tidied.elapsed() >= Duration::from_secs(60) && !(core.link.in_app() && crate::has_window()) {
+                tidied = Instant::now();
+                if let Some(ix) = self.index() { ix.rest(); }
+                if let Some(k) = self.keeper.lock().unwrap().as_ref() { k.rest(); }
+                core.matcher.with_db(catalogue::shrink);
+                crate::give_back_memory();
             }
+            std::thread::sleep(Duration::from_secs(10));
         }
     }
 
@@ -1275,67 +953,67 @@ impl Api {
             return;
         }
         let started = Instant::now();
+        let done = self.refresh_catalogue(core);
+        self.building.store(false, Ordering::SeqCst);
+        match done {
+            Ok(Some(ix)) => eprintln!("api: {} films, {} shows ready in {:.2}s", ix.count(false), ix.count(true), started.elapsed().as_secs_f32()),
+            Ok(None) => {}
+            Err(e) => eprintln!("api: the catalogue couldn't be brought up to date: {e}"),
+        }
+    }
+
+    /// Takes over what changed in the playlists and their matches (catalogue.rs), and publishes the catalogue when that is
+    /// anything to see, or there was none yet.
+    fn refresh_catalogue(&self, core: &Core) -> Result<Option<Arc<Index>>, String> {
         let logins = logins(core);
-        let fingerprint = index_fingerprint(core, &logins);
-        // The fingerprint covers every input `build` reads (the logins, each playlist's
-        // vod/series files, the matcher database stamp — `index_fingerprint`), and it is the
-        // same stamp the on-disk cache's reuse already trusts. If it matches the published
-        // index, rebuilding would produce that same index: skip the load/build, the publish
-        // of a fresh Arc, and the warm burst it used to trigger. This absorbs trigger inputs
-        // that cannot alter the index (a playlist record edit outside the logins, the
-        // periodic refresh, …); genuinely changed inputs move the fingerprint and rebuild.
-        // Put away, its file is what has to be up to date.
-        let filed = self.away.load(Ordering::SeqCst) && *self.filed.lock().unwrap() == Some(fingerprint);
-        if filed || self.index_held().is_some_and(|ix| ix.fingerprint == fingerprint) {
-            self.building.store(false, Ordering::SeqCst);
-            eprintln!("api: catalogue unchanged, rebuild skipped");
-            return;
+        let nobody = core.tmdb_key().is_empty();
+        let mut lists = Vec::new();
+        for l in &logins {
+            let source = crate::provider::source_key("XTREAM", &l.url, &l.user);
+            let words = nobody || !core.matcher.has_matches(&source);
+            for (shows, action) in [(false, "get_vod_streams"), (true, "get_series")] {
+                // However old: a provider that's down for a week doesn't empty the library.
+                let file = core.provider.cached_file(&source, action);
+                let stamp = file.as_ref().and_then(|_| core.provider.content_stamp(&source, action)).map_or_else(String::new, |(len, hex)| format!("{len} {hex}"));
+                lists.push(List { src: l.uid.clone(), source: source.clone(), shows, stamp, file, words });
+            }
         }
-        let fingerprint_elapsed = started.elapsed();
-        let cache = self.dir.join(INDEX_CACHE);
-        let load_start = Instant::now();
-        let (mut index, cached) = match load_index_cache(&cache, fingerprint, &logins) {
-            Some(ix) => (ix, true),
-            None => (build(core, logins, fingerprint), false),
-        };
-        let load_elapsed = load_start.elapsed();
-        // A fresh build grows its collections from empty (capacities overshoot); compact to
-        // exact size before publishing. The cached-load path pre-reserves exactly and would
-        // only reallocate, so it is left alone.
-        let compact_start = Instant::now();
-        if !cached {
-            compact_fresh_index(&mut index);
+        let mut held = self.keeper.lock().unwrap();
+        if held.is_none() {
+            *held = Some(Keeper::open(&self.dir, Some(core.matcher.file()))?);
         }
-        let compact_elapsed = compact_start.elapsed();
-        let populated = !index.movie_order.is_empty() || !index.show_order.is_empty();
-        let publish_start = Instant::now();
-        let index = Arc::new(index);
+        let keeper = held.as_mut().unwrap();
+        let mut changed = false;
+        if keeper.stale(&lists) {
+            let (seen, noted) = match keeper.update(&lists) {
+                Ok(done) => done,
+                Err(e) => {
+                    if matches!(e.sqlite_error_code(), Some(rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase)) {
+                        // Everything in it can be had again: the next look makes it anew.
+                        *held = None;
+                        *self.index.write().unwrap() = None;
+                        Keeper::forget(&self.dir);
+                    }
+                    return Err(e.to_string());
+                }
+            };
+            changed = seen;
+            core.matcher.taken_over(noted);
+        }
+        drop(held);
+        if !changed && self.index().is_some_and(|ix| ix.logins == logins) {
+            return Ok(None);
+        }
+        let index = Arc::new(Index::open(&self.dir, logins)?);
         {
             let _guard = self.index_wait.lock().unwrap();
             *self.index.write().unwrap() = Some(index.clone());
-            *self.filed.lock().unwrap() = Some(fingerprint);
         }
         self.index_cv.notify_all();
-        if populated {
+        if index.count(false) + index.count(true) > 0 {
             self.warm.request();
         }
-        let publish_elapsed = publish_start.elapsed();
-        self.building.store(false, Ordering::SeqCst);
-        let save_start = Instant::now();
-        if !cached {
-            if let Err(e) = save_index_cache(&cache, fingerprint, &index) {
-                eprintln!("api: couldn't save its catalogue index cache: {e}");
-            }
-        }
-        let save_elapsed = save_start.elapsed();
-        // The readiness marker comes last: it is the rebuild's total, published index and
-        // cache save included, with the split so a slow stage is visible at a glance. The
-        // index itself was already published above, so UI waiters were never held to this.
-        eprintln!("api: {} films, {} shows ready in {:.1}s{} (fingerprint {:.2}s, {} {:.2}s, compact {:.2}s, publish {:.2}s, cache-save {:.2}s)",
-            index.movie_order.len(), index.show_order.len(), started.elapsed().as_secs_f32(),
-            if cached { " (cache)" } else { "" }, fingerprint_elapsed.as_secs_f32(),
-            if cached { "cache-load" } else { "build" }, load_elapsed.as_secs_f32(),
-            compact_elapsed.as_secs_f32(), publish_elapsed.as_secs_f32(), save_elapsed.as_secs_f32());
+        Ok(Some(index))
     }
 
     pub fn warm_library(&self) {
@@ -1369,7 +1047,7 @@ impl Api {
 
     /// This device's own Home or library, for one of the account's others that has none yet. None while it has none itself.
     pub(crate) fn page_here(&self, core: &Core, page: &str) -> Option<Value> {
-        if self.settling(core) || (self.index_held().is_none() && !self.away.load(Ordering::SeqCst)) {
+        if self.settling(core) || self.index().is_none() {
             return None;
         }
         let parts: Vec<&str> = page.split('/').collect();
@@ -1404,45 +1082,8 @@ impl Api {
         serde_json::from_slice(&got.body).ok().map(lent)
     }
 
-    /// The catalogue for whoever asks for it. One put away because nobody did (see [`Api::needed`]) is read again from its
-    /// file first; one that was never there yet isn't waited for.
     fn index(&self) -> Option<Arc<Index>> {
-        self.asked.store(crate::link::now_ms(), Ordering::SeqCst);
-        self.index_back()
-    }
-
-    /// [`Api::index`], for work that needs it only while it runs (`needed` knows when that is).
-    fn index_back(&self) -> Option<Arc<Index>> {
-        if let Some(index) = self.index_held() {
-            return Some(index);
-        }
-        if !self.away.load(Ordering::SeqCst) {
-            return None;
-        }
-        self.turn.notify_all();
-        let guard = self.index_wait.lock().ok()?;
-        let (_guard, _) = self.index_cv.wait_timeout_while(guard, Duration::from_secs(8), |_| self.index_held().is_none()).ok()?;
-        self.index_held()
-    }
-
-    /// The catalogue if it's in memory, for work nobody waits for.
-    fn index_held(&self) -> Option<Arc<Index>> {
         self.index.read().unwrap().clone()
-    }
-
-    /// Whether the catalogue should be in memory: a window shows it, or someone asked for it in the last minutes. It's the
-    /// most of what core holds, and a server waits for days between questions.
-    fn needed(&self, core: &Core) -> bool {
-        core.link.in_app() && crate::has_window() || self.skips_busy.load(Ordering::SeqCst) || crate::link::now_ms() - self.asked.load(Ordering::SeqCst) < 300_000
-    }
-
-    /// Takes the catalogue out of memory. Its file stays.
-    fn put_away(&self) {
-        // Said first: whoever finds it gone then knows to have it read again.
-        self.away.store(true, Ordering::SeqCst);
-        if self.index.write().unwrap().take().is_some() {
-            crate::give_back_memory();
-        }
     }
 
     /// Waits briefly for the background catalogue-index restore (a few hundred ms on a phone),
@@ -1454,7 +1095,7 @@ impl Api {
         let mut guard = self.index_wait.lock().unwrap();
         let deadline = Instant::now() + Duration::from_millis(750);
         loop {
-            if let Some(index) = self.index_held() {
+            if let Some(index) = self.index() {
                 return Some(index);
             }
             let now = Instant::now();
@@ -2045,12 +1686,7 @@ impl Api {
         let agent = (!l.agent.is_empty()).then(|| l.agent.clone());
         match kind {
             "movie" => {
-                let tmdb = ix.by_stream.get(&(li, rest.to_string()))?;
-                let copy = ix
-                    .films
-                    .get(tmdb)?
-                    .iter()
-                    .find(|c| c.login == li && c.stream == rest)?;
+                let copy = ix.films(ix.film_of(li, rest)?).into_iter().find(|c| c.login == li && c.stream == rest)?;
                 Some((
                     format!(
                         "{}/movie/{}/{}/{}.{}",
@@ -2104,9 +1740,7 @@ impl Api {
         }
         let (api, core) = (self.clone(), core.clone());
         std::thread::spawn(move || {
-            // Every pass needs the catalogue: seldom, where it's put away between questions.
-            let shown = core.link.in_app() && crate::has_window();
-            let mut rest = Some(Duration::from_secs(if shown { 600 } else { 3600 }));
+            let mut rest = Some(Duration::from_secs(600));
             // The home server reads for every device, or with none the keeper (home.rs): an app only where it is that.
             let served = core.link.in_app() && (crate::logins::served(&core) || crate::home::another_reads(&core));
             if served {
@@ -2133,7 +1767,7 @@ impl Api {
     }
 
     fn idle_targets(&self, core: &Core) -> Vec<i64> {
-        let Some(ix) = self.index_back() else {
+        let Some(ix) = self.index() else {
             return Vec::new();
         };
         // Most-recently-watched shows first: they are the ones whose next episodes are about to play.
@@ -2173,7 +1807,7 @@ impl Api {
     /// against its own length, are not refetched forever under absolute thresholds.
     /// Busy: the provider has a stream open — the pass stops and retries on a later trigger.
     fn idle_show(self: &Arc<Self>, core: &Core, tmdb_id: i64) -> IdleShow {
-        let Some(ix) = self.index_back() else { return IdleShow::Nothing };
+        let Some(ix) = self.index() else { return IdleShow::Nothing };
         let Some(c) = Self::preferred_show(&ix, tmdb_id, SourcePolicy::default()) else {
             return IdleShow::Nothing;
         };
@@ -3739,7 +3373,7 @@ impl Api {
         let owned: Vec<&Owned> = snapshot.iter().filter(|o| o.show == shows).collect();
         let owned_keys: HashSet<&str> = owned.iter().map(|o| o.own_key.as_str()).collect();
         // With add-ons and nothing from a playlist, what TMDB lists: an add-on is only asked when a title is opened.
-        let listed = if (if shows { &ix.show_order } else { &ix.movie_order }).is_empty() && self.addons.has(core) {
+        let listed = if ix.count(shows) == 0 && self.addons.has(core) {
             self.listed(core, shows)
         } else {
             HashMap::new()
@@ -3750,28 +3384,8 @@ impl Api {
                 c["owned"] = json!(owned_keys.contains(own_key(c["title"].as_str().unwrap_or(""), c["year"].as_i64()).as_str()));
                 return Some(c);
             }
-            let (info, q) = if shows {
-                (
-                    ix.tv.get(&id)?,
-                    ix.shows
-                        .get(&id)?
-                        .iter()
-                        .map(|c| c.quality)
-                        .max()
-                        .unwrap_or(0),
-                )
-            } else {
-                (
-                    ix.movies.get(&id)?,
-                    ix.films
-                        .get(&id)?
-                        .iter()
-                        .map(|c| c.quality)
-                        .max()
-                        .unwrap_or(0),
-                )
-            };
-            let mut c = info_card(info, shows, q);
+            let (info, q) = ix.listed(shows, id)?;
+            let mut c = info_card(&info, shows, q);
             c["owned"] = json!(owned_keys.contains(own_key(&info.title, info.year).as_str()));
             Some(c)
         };
@@ -3849,15 +3463,10 @@ impl Api {
                 }
             }
         }
-        let order = if shows {
-            &ix.show_order
-        } else {
-            &ix.movie_order
-        };
         let all: Vec<Value> = if include_all {
             let from_lists = lists.iter().flat_map(|(_, ids)| ids.iter().copied()).filter(|id| listed.contains_key(id));
             let mut seen = HashSet::new();
-            order.iter().take(400).copied().chain(from_lists).filter(|id| seen.insert(*id)).filter_map(card).collect()
+            ix.first(shows, 400).into_iter().chain(from_lists).filter(|id| seen.insert(*id)).filter_map(card).collect()
         } else {
             Vec::new()
         };
@@ -3865,7 +3474,7 @@ impl Api {
         let mut home = json!({ "allTitle": if shows { "All shows" } else { "All movies" } });
         home["featured"] = Value::Array(featured);
         home["shelves"] = Value::Array(shelves);
-        home["catalogueReady"] = json!(!order.is_empty() || !listed.is_empty());
+        home["catalogueReady"] = json!(ix.count(shows) > 0 || !listed.is_empty());
         home["all"] = Value::Array(all);
         home["owned"] = Value::Array(owned.into_iter().map(|o| o.card.clone()).collect());
         home
@@ -3879,76 +3488,51 @@ impl Api {
             query.get("kind").map(String::as_str),
             Some("shows") | Some("show")
         );
-        let owned_list = owned_snapshot(core);
-        let entries = catalogue_entries(
-            ix,
+        let text = |k: &str| query.get(k).map_or("", String::as_str);
+        let number = |k: &str| query.get(k).and_then(|v| v.parse::<usize>().ok());
+        let q = text("q").trim().to_lowercase();
+        let (items, total) = catalogue_page(ix, &owned_snapshot(core), &Wanted {
             shows,
-            &owned_list,
-            query.get("playlist").map(String::as_str),
-            "",
-            usize::MAX,
-        );
-        let limit = query
-            .get("limit")
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(200)
-            .clamp(1, 100_000);
-        let offset = query
-            .get("offset")
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(0);
-        browse_entries(
-            entries,
-            query.get("scope").map(String::as_str).unwrap_or("all"),
-            query.get("q").map(String::as_str).unwrap_or(""),
-            query.get("genre").map(String::as_str).unwrap_or(""),
-            query.get("sort").map(String::as_str).unwrap_or("title"),
-            offset,
-            limit,
-            shows,
-            &owned_list,
-        )
+            playlist: query.get("playlist").map(String::as_str),
+            scope: text("scope"),
+            q: &q,
+            genre: text("genre"),
+            sort: query.get("sort").map_or("title", |s| if matches!(s.as_str(), "recent" | "year" | "rating") { s } else { "title" }),
+            offset: number("offset").unwrap_or(0),
+            limit: number("limit").unwrap_or(200).clamp(1, 100_000),
+        });
+        json!({ "items": items, "total": total })
     }
 
     // ---- a title ------------------------------------------------------------------------------------------------
 
-    fn recent_show<'a>(
-        ix: &'a Index,
+    fn recent_show(
+        ix: &Index,
         id: i64,
         positions: &serde_json::Map<String, Value>,
-    ) -> Option<&'a ShowCopy> {
-        ix.shows.get(&id).and_then(|copies| {
-            copies.iter().max_by_key(|c| {
-                let prefix = format!("ep|{}|{}/", ix.logins[c.login].uid, c.series);
-                let at = positions
-                    .iter()
-                    .filter(|(k, p)| k.starts_with(&prefix) && meaningful(p))
-                    .filter_map(|(_, p)| p["t"].as_i64())
-                    .max()
-                    .unwrap_or(0);
-                (at, c.quality, c.added)
-            })
+    ) -> Option<ShowCopy> {
+        ix.shows(id).into_iter().max_by_key(|c| {
+            let prefix = format!("ep|{}|{}/", ix.logins[c.login].uid, c.series);
+            let at = positions
+                .iter()
+                .filter(|(k, p)| k.starts_with(&prefix) && meaningful(p))
+                .filter_map(|(_, p)| p["t"].as_i64())
+                .max()
+                .unwrap_or(0);
+            (at, c.quality, c.added)
         })
     }
 
-    fn preferred_show(ix: &Index, id: i64, policy: SourcePolicy) -> Option<&ShowCopy> {
-        ix.shows.get(&id)?.iter().min_by_key(|c| {
-            let name = ix
-                .by_series
-                .get(&(c.login, c.series.clone()))
-                .map(|(_, n, _)| n.as_str())
-                .unwrap_or("");
-            (policy.rank(name, c.quality as i64, None), -c.added)
+    fn preferred_show(ix: &Index, id: i64, policy: SourcePolicy) -> Option<ShowCopy> {
+        ix.shows(id).into_iter().min_by_key(|c| {
+            let name = ix.show_of(c.login, &c.series).map_or(String::new(), |s| s.1);
+            (policy.rank(&name, c.quality as i64, None), -c.added)
         })
     }
 
     fn title(&self, core: &Core, ix: &Index, show: bool, id: i64, policy: SourcePolicy) -> Value {
         let d = details(core, show, id);
-        let info = if show {
-            ix.tv.get(&id).cloned()
-        } else {
-            ix.movies.get(&id).cloned()
-        };
+        let info = ix.info(show, id);
         let mut card = title_card(info.as_ref(), d.as_ref(), show, id);
         let positions = self.positions(core);
         let snapshot = owned_snapshot(core);
@@ -3989,8 +3573,8 @@ impl Api {
         let with_addons = self.addons.has(core);
         let mut out = json!({ "card": card, "details": d, "own": own_files, "addons": with_addons });
         if !show {
-            let mut copies: Vec<Value> = ix.films.get(&id).map(|cs| {
-                let mut cs: Vec<&FilmCopy> = cs.iter().collect();
+            let mut copies: Vec<Value> = {
+                let mut cs = ix.films(id);
                 let probes = self.probes.lock().unwrap();
                 cs.sort_by_key(|c| {
                     let key = format!("movie|{}|{}", ix.logins[c.login].uid, c.stream);
@@ -4004,7 +3588,7 @@ impl Api {
                         "name": c.name, "provider": l.name, "ext": c.ext, "added": c.added,
                         "version": version_label(&c.name, quality_label(c.quality)).0, "probe": probes.get(&key) })
                 }).collect()
-            }).unwrap_or_default();
+            };
             if with_addons {
                 // An add-on isn't asked for a page, so its row stands for what it would play: when that is what was set or
                 // watched last, or there is nothing else.
@@ -4050,17 +3634,16 @@ impl Api {
                 .as_deref()
                 .and_then(pref_series)
                 .and_then(|(uid, series)| {
-                    ix.shows
-                        .get(&id)?
-                        .iter()
-                        .find(|c| ix.logins[c.login].uid == uid && c.series == series)
+                    ix.shows(id).into_iter().find(|c| ix.logins[c.login].uid == uid && c.series == series)
                 })
                 .or_else(|| Self::preferred_show(ix, id, policy));
             let mut episodes = preferred
+                .as_ref()
                 .map(|c| self.provider_episodes(core, ix, c.login, &c.series, &positions))
                 .unwrap_or_default();
             if let Some(c) = recent
-                .filter(|c| preferred.is_none_or(|p| p.login != c.login || p.series != c.series))
+                .as_ref()
+                .filter(|c| preferred.as_ref().is_none_or(|p| p.login != c.login || p.series != c.series))
             {
                 // Keep the exact version for a resume, but offer suitable versions of unwatched episodes.
                 let prefix = format!("ep|{}|{}/", ix.logins[c.login].uid, c.series);
@@ -4072,15 +3655,10 @@ impl Api {
                         .extend(self.provider_episodes(core, ix, c.login, &c.series, &positions));
                 }
             }
-            if let Some(copies) = ix.shows.get(&id) {
-                for c in copies.iter().filter(|c| {
-                    preferred.is_none_or(|p| p.login != c.login || p.series != c.series)
-                        && recent.is_none_or(|p| p.login != c.login || p.series != c.series)
-                }) {
-                    episodes.extend(
-                        self.provider_episodes_cached(core, ix, c.login, &c.series, &positions),
-                    );
-                }
+            for c in ix.shows(id).iter().filter(|c| {
+                [&preferred, &recent].iter().all(|p| p.as_ref().is_none_or(|p| p.login != c.login || p.series != c.series))
+            }) {
+                episodes.extend(self.provider_episodes_cached(core, ix, c.login, &c.series, &positions));
             }
             if with_addons {
                 let set = pref.as_deref().and_then(addons::Key::parse);
@@ -4231,11 +3809,8 @@ impl Api {
         info: &Value,
     ) -> Vec<Value> {
         let l = &ix.logins[login];
-        let source_name = ix
-            .by_series
-            .get(&(login, series.to_string()))
-            .map(|(_, n, _)| n.as_str())
-            .unwrap_or("");
+        let source_name = ix.show_of(login, series).map_or(String::new(), |s| s.1);
+        let source_name = source_name.as_str();
         let mut out = Vec::new();
         let seasons: Vec<(i64, &Value)> = match &info["episodes"] {
             Value::Object(m) => m.iter().map(|(k, v)| (k.parse().unwrap_or(0), v)).collect(),
@@ -4420,9 +3995,9 @@ impl Api {
                         .position(|l| l.uid == uid)
                         .and_then(|login| {
                             if show {
-                                ix.by_series.get(&(login, id.to_string())).and_then(|v| v.0)
+                                ix.show_of(login, id).and_then(|v| v.0)
                             } else {
-                                ix.by_stream.get(&(login, id.to_string())).copied()
+                                ix.film_of(login, id)
                             }
                         })
                 };
@@ -4430,26 +4005,10 @@ impl Api {
                 if !seen.insert((show, id)) {
                     continue;
                 }
-                let info = if show {
-                    ix.tv.get(&id)
-                } else {
-                    ix.movies.get(&id)
-                };
-                if let Some(info) = info {
+                if let Some(info) = ix.info(show, id) {
                     // Best copy quality and the owned mark, as the home shelves carry them: the
                     // watchlist poster's badges draw from the same fields everywhere else.
-                    let q = if show {
-                        ix.shows
-                            .get(&id)
-                            .map(|v| v.iter().map(|c| c.quality).max().unwrap_or(0))
-                            .unwrap_or(0)
-                    } else {
-                        ix.films
-                            .get(&id)
-                            .map(|v| v.iter().map(|c| c.quality).max().unwrap_or(0))
-                            .unwrap_or(0)
-                    };
-                    let mut c = info_card(info, show, q);
+                    let mut c = info_card(&info, show, ix.best(show, id));
                     c["owned"] = json!(mine.iter().any(|o| o.show == show && o.tmdb == Some(id)));
                     cards.push(c);
                 } else if let Some(o) = mine.iter().find(|o| o.show == show && o.tmdb == Some(id)) {
@@ -4491,19 +4050,9 @@ impl Api {
         let canonical = format!("{kind}|tmdb|{id}");
         let mut keys = vec![canonical];
         if show {
-            if let Some(copies) = ix.shows.get(&id) {
-                keys.extend(
-                    copies
-                        .iter()
-                        .map(|c| format!("{kind}|{}|{}", ix.logins[c.login].uid, c.series)),
-                );
-            }
-        } else if let Some(copies) = ix.films.get(&id) {
-            keys.extend(
-                copies
-                    .iter()
-                    .map(|c| format!("{kind}|{}|{}", ix.logins[c.login].uid, c.stream)),
-            );
+            keys.extend(ix.shows(id).iter().map(|c| format!("{kind}|{}|{}", ix.logins[c.login].uid, c.series)));
+        } else {
+            keys.extend(ix.films(id).iter().map(|c| format!("{kind}|{}|{}", ix.logins[c.login].uid, c.stream)));
         }
         if saved {
             // Use the existing provider favourite when available, including for Compose clients.
@@ -4750,9 +4299,9 @@ impl Api {
         positions: &serde_json::Map<String, Value>,
     ) -> Option<(Value, Vec<Value>, Value)> {
         if let Some(k) = addons::Key::parse(key) {
-            let info = if k.show { ix.tv.get(&k.tmdb) } else { ix.movies.get(&k.tmdb) };
+            let info = ix.info(k.show, k.tmdb);
             let d = if info.is_none() { details(core, k.show, k.tmdb) } else { None };
-            let card = title_card(info, d.as_ref(), k.show, k.tmdb);
+            let card = title_card(info.as_ref(), d.as_ref(), k.show, k.tmdb);
             let title = card["title"].as_str()?.to_string();
             let play = json!({ "url": "", "title": title, "mediaKey": key, "next": [] });
             // Its episodes are put in by `activity`.
@@ -4763,14 +4312,10 @@ impl Api {
         let login = ix.logins.iter().position(|l| l.uid == uid)?;
         let l = &ix.logins[login];
         if kind == "movie" {
-            let tmdb = *ix.by_stream.get(&(login, id.to_string()))?;
-            let info = ix.movies.get(&tmdb)?;
-            let copy = ix
-                .films
-                .get(&tmdb)?
-                .iter()
-                .find(|c| c.login == login && c.stream == id)?;
-            let card = info_card(info, false, copy.quality);
+            let tmdb = ix.film_of(login, id)?;
+            let info = ix.info(false, tmdb)?;
+            let copy = ix.films(tmdb).into_iter().find(|c| c.login == login && c.stream == id)?;
+            let card = info_card(&info, false, copy.quality);
             let play = json!({ "url": format!("{}/movie/{}/{}/{id}.{}", l.url, l.user, l.pass, copy.ext), "title": info.title, "mediaKey": key, "next": [] });
             return Some((
                 json!({ "key": key, "card": card, "name": info.title, "detail": null, "art": info.backdrop }),
@@ -4779,8 +4324,8 @@ impl Api {
             ));
         }
         let (series, _episode) = id.split_once('/')?;
-        let (tmdb, name, cover) = ix.by_series.get(&(login, series.to_string()))?.clone();
-        let info = tmdb.and_then(|t| ix.tv.get(&t)).cloned();
+        let (tmdb, name, cover) = ix.show_of(login, series)?;
+        let info = tmdb.and_then(|t| ix.info(true, t));
         // Its title is on its way: not under the playlist's name until then.
         if info.is_none() && self.settling(core) {
             return None;
@@ -4789,10 +4334,7 @@ impl Api {
             .as_ref()
             .map(|i| i.title.clone())
             .unwrap_or_else(|| clean_title(&name));
-        let q = tmdb
-            .and_then(|t| ix.shows.get(&t))
-            .map(|v| v.iter().map(|c| c.quality).max().unwrap_or(0))
-            .unwrap_or(0);
+        let q = tmdb.map_or(0, |t| ix.best(true, t));
         let card = info
             .as_ref()
             .map(|i| info_card(i, true, q))
@@ -5514,6 +5056,7 @@ fn owned_fingerprint(files: &[crate::media::MediaFile], probes: &HashMap<String,
         f.episode.hash(&mut h);
         f.title.hash(&mut h);
         f.year.hash(&mut h);
+        f.guess_year.hash(&mut h);
         f.poster.hash(&mut h);
         f.backdrop.hash(&mut h);
         f.rating.map(|r| r.to_bits()).hash(&mut h);
@@ -5556,7 +5099,8 @@ fn build_owned(files: &[crate::media::MediaFile], probes: &HashMap<String, Value
                 "intro": g.intro, "credits": g.credits, "quality": owned_file_quality(g, name, probes), "sourceName": name, "added": g.added })
         }).collect();
         let title = f.title.clone().unwrap_or_else(|| f.guess_title.clone());
-        let year = f.year.map(i64::from);
+        // Not identified: the year its own name gives, so it still joins a playlist's copy of the same film.
+        let year = f.year.or(f.guess_year).map(i64::from);
         let original_language = group.iter().find_map(|g| g.original_language.as_ref().filter(|s| !s.is_empty())).cloned();
         let nsfw = group.iter().any(|g| g.nsfw);
         let card = json!({ "key": format!("own-{key}"), "title": title, "poster": f.poster, "backdrop": f.backdrop, "year": year, "rating": f.rating,
@@ -5669,14 +5213,7 @@ fn search(core: &Core, ix: &Index, q: &str) -> Value {
     let owned_list = owned_snapshot(core);
     let mut hits: Vec<Value> = Vec::new();
     for shows in [false, true] {
-        hits.extend(merged_catalogue_matching(
-            ix,
-            shows,
-            &owned_list,
-            None,
-            &q,
-            60,
-        ));
+        hits.extend(catalogue_page(ix, &owned_list, &Wanted { shows, q: &q, limit: 60, ..Default::default() }).0);
     }
     hits.sort_by(|a, b| {
         let starts = |c: &Value| {
@@ -6027,8 +5564,6 @@ fn scores(core: &Core, imdb: &str) -> Value {
 
 // ---- the join ----------------------------------------------------------------------------------------------------
 
-const INDEX_CACHE: &str = "index.cache";
-
 /// The first-view endpoints: the main content page for each destination. Home/library depend on
 /// the catalogue index; live depends on provider/guide files. Their last good answer is served
 /// on the first ask in a launch while the live one is prepared for the client's refresh.
@@ -6069,643 +5604,6 @@ fn logins(core: &Core) -> Vec<Login> {
     })
 }
 
-fn finish_info(info: &mut Info) {
-    info.search_title = info.title.to_lowercase();
-    info.owned_key = own_key(&info.title, info.year);
-}
-
-/// Changes to any input the catalogue join reads: the playlists, the provider's cached film/series
-/// lists, or the match database. Positions, images and live guide files never invalidate it.
-///
-/// A list enters by its content stamp (length + sha256 of its bytes, hashed by the provider as
-/// it downloads), deliberately not by file mtime: the provider replaces the file on every fetch,
-/// so an mtime stamp moved on refetches byte-identical to the held copy — "0 changed, 0 gone"
-/// on the provider side, yet a full catalogue rebuild and image-warm burst here. The content
-/// stamp is stable across such refetches and moves on any real change, including a same-length
-/// swap. (This changes the fingerprint's values, so a saved index cache from the mtime scheme
-/// is missed once and rebuilt at upgrade; thereafter it is stable.)
-fn index_fingerprint(core: &Core, logins: &[Login]) -> u64 {
-    use std::hash::{DefaultHasher, Hash, Hasher};
-    let mut h = DefaultHasher::new();
-    crate::cache::VERSION.hash(&mut h);
-    for l in logins {
-        (&l.uid, &l.url, &l.user, &l.pass, &l.agent, &l.name).hash(&mut h);
-    }
-    for l in logins {
-        let source = crate::provider::source_key("XTREAM", &l.url, &l.user);
-        for action in ["get_vod_streams", "get_series"] {
-            action.hash(&mut h);
-            match core.provider.content_stamp(&source, action) {
-                Some((len, hex)) => {
-                    1u8.hash(&mut h);
-                    len.hash(&mut h);
-                    hex.hash(&mut h);
-                }
-                None => 0u8.hash(&mut h),
-            }
-        }
-    }
-    core.matcher.cache_stamp().hash(&mut h);
-    core.tmdb_key().is_empty().hash(&mut h);
-    h.finish()
-}
-
-fn put_u32(w: &mut impl Write, n: u32) -> std::io::Result<()> {
-    w.write_all(&n.to_le_bytes())
-}
-fn put_i64(w: &mut impl Write, n: i64) -> std::io::Result<()> {
-    w.write_all(&n.to_le_bytes())
-}
-fn put_f64(w: &mut impl Write, n: f64) -> std::io::Result<()> {
-    w.write_all(&n.to_le_bytes())
-}
-fn put_str(w: &mut impl Write, s: &str) -> std::io::Result<()> {
-    put_u32(w, s.len() as u32)?;
-    w.write_all(s.as_bytes())
-}
-fn put_opt_str(w: &mut impl Write, s: &Option<String>) -> std::io::Result<()> {
-    match s {
-        Some(s) => {
-            w.write_all(&[1])?;
-            put_str(w, s)
-        }
-        None => w.write_all(&[0]),
-    }
-}
-fn put_opt_i64(w: &mut impl Write, n: Option<i64>) -> std::io::Result<()> {
-    match n {
-        Some(n) => {
-            w.write_all(&[1])?;
-            put_i64(w, n)
-        }
-        None => w.write_all(&[0]),
-    }
-}
-fn put_opt_f64(w: &mut impl Write, n: Option<f64>) -> std::io::Result<()> {
-    match n {
-        Some(n) => {
-            w.write_all(&[1])?;
-            put_f64(w, n)
-        }
-        None => w.write_all(&[0]),
-    }
-}
-fn get_u32(r: &mut impl Read) -> std::io::Result<u32> {
-    let mut b = [0u8; 4];
-    r.read_exact(&mut b)?;
-    Ok(u32::from_le_bytes(b))
-}
-fn get_u8(r: &mut impl Read) -> std::io::Result<u8> {
-    let mut b = [0u8; 1];
-    r.read_exact(&mut b)?;
-    Ok(b[0])
-}
-fn get_i64(r: &mut impl Read) -> std::io::Result<i64> {
-    let mut b = [0u8; 8];
-    r.read_exact(&mut b)?;
-    Ok(i64::from_le_bytes(b))
-}
-fn get_f64(r: &mut impl Read) -> std::io::Result<f64> {
-    let mut b = [0u8; 8];
-    r.read_exact(&mut b)?;
-    Ok(f64::from_le_bytes(b))
-}
-fn get_len(r: &mut impl Read, max: u32) -> std::io::Result<usize> {
-    let n = get_u32(r)?;
-    if n > max {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "index cache value too large",
-        ));
-    }
-    Ok(n as usize)
-}
-/// Room to reserve for a collection whose count `n` came from the cache file: at most `n`, at
-/// most what a file of `file_bytes` could contain (every entry takes at least `min_entry` bytes
-/// on disk in a well-formed cache), and at most `max_reserve`. A cache this code wrote always
-/// satisfies the middle bound, so it loads with no growth copies; a truncated/corrupt count
-/// reserves at most the cap and then fails the read as before, instead of forcing a huge
-/// allocation up front. Past the cap a collection simply grows as it did before.
-fn cache_capacity(n: usize, file_bytes: usize, min_entry: usize, max_reserve: usize) -> usize {
-    n.min(file_bytes / min_entry.max(1)).min(max_reserve)
-}
-fn get_str(r: &mut impl Read) -> std::io::Result<String> {
-    let n = get_len(r, 64 << 20)?;
-    let mut b = vec![0u8; n];
-    r.read_exact(&mut b)?;
-    String::from_utf8(b).map_err(|_| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "index cache text is not UTF-8",
-        )
-    })
-}
-fn get_opt_str(r: &mut impl Read) -> std::io::Result<Option<String>> {
-    Ok(if get_u8(r)? != 0 {
-        Some(get_str(r)?)
-    } else {
-        None
-    })
-}
-fn get_opt_i64(r: &mut impl Read) -> std::io::Result<Option<i64>> {
-    Ok(if get_u8(r)? != 0 {
-        Some(get_i64(r)?)
-    } else {
-        None
-    })
-}
-fn get_opt_f64(r: &mut impl Read) -> std::io::Result<Option<f64>> {
-    Ok(if get_u8(r)? != 0 {
-        Some(get_f64(r)?)
-    } else {
-        None
-    })
-}
-fn get_i64_vec(r: &mut impl Read, file_bytes: usize) -> std::io::Result<Vec<i64>> {
-    let n = get_len(r, 10_000_000)?;
-    // Each entry is 8 bytes on disk and 8 in memory, so the file-bound reserve never
-    // exceeds the file size; shrink_to_fit re-exacts the vector if a cap ever bites.
-    let mut v = Vec::with_capacity(cache_capacity(n, file_bytes, 8, 1 << 20));
-    for _ in 0..n {
-        v.push(get_i64(r)?);
-    }
-    v.shrink_to_fit();
-    Ok(v)
-}
-
-fn put_info(w: &mut impl Write, i: &Info) -> std::io::Result<()> {
-    put_i64(w, i.tmdb)?;
-    put_str(w, &i.title)?;
-    put_opt_i64(w, i.year)?;
-    put_opt_str(w, &i.poster)?;
-    put_opt_str(w, &i.backdrop)?;
-    put_opt_str(w, &i.overview)?;
-    put_u32(w, i.genres.len() as u32)?;
-    for g in &i.genres {
-        put_str(w, g)?;
-    }
-    put_opt_f64(w, i.rating)?;
-    put_opt_str(w, &i.network)?;
-    put_opt_str(w, &i.network_logo)?;
-    put_opt_str(w, &i.status)?;
-    put_opt_str(w, &i.original_language)?;
-    w.write_all(&[u8::from(i.nsfw)])
-}
-fn get_info(r: &mut impl Read) -> std::io::Result<Info> {
-    let tmdb = get_i64(r)?;
-    let title = get_str(r)?;
-    let year = get_opt_i64(r)?;
-    let poster = get_opt_str(r)?;
-    let backdrop = get_opt_str(r)?;
-    let overview = get_opt_str(r)?;
-    let n = get_len(r, 1_000_000)?;
-    // Genre lists are a handful long; cap the reserve so a corrupt count cannot force a
-    // large allocation before the first missing string fails the read. A longer list
-    // grows, and shrink_to_fit below makes the result exact again.
-    let mut genres = Vec::with_capacity(n.min(64));
-    for _ in 0..n {
-        genres.push(get_str(r)?);
-    }
-    genres.shrink_to_fit();
-    let rating = get_opt_f64(r)?;
-    let network = get_opt_str(r)?;
-    let network_logo = get_opt_str(r)?;
-    let status = get_opt_str(r)?;
-    let original_language = get_opt_str(r)?;
-    let nsfw = get_u8(r)? != 0;
-    let mut info = Info {
-        tmdb,
-        title,
-        year,
-        poster,
-        backdrop,
-        overview,
-        genres,
-        rating,
-        network,
-        network_logo,
-        status,
-        original_language,
-        nsfw,
-        ..Default::default()
-    };
-    finish_info(&mut info);
-    Ok(info)
-}
-
-fn save_index_cache(path: &Path, fingerprint: u64, ix: &Index) -> std::io::Result<()> {
-    crate::cache::atomic_write_with(path, |w| {
-        w.write_all(b"JASKIX\x00\x01")?;
-        put_u32(w, crate::cache::VERSION)?;
-        put_i64(w, fingerprint as i64)?;
-        for map in [&ix.movies, &ix.tv] {
-            put_u32(w, map.len() as u32)?;
-            for (id, info) in map {
-                put_i64(w, *id)?;
-                put_info(w, info)?;
-            }
-        }
-        put_u32(w, ix.films.len() as u32)?;
-        for (id, copies) in &ix.films {
-            put_i64(w, *id)?;
-            put_u32(w, copies.len() as u32)?;
-            for c in copies {
-                put_u32(w, c.login as u32)?;
-                put_str(w, &c.stream)?;
-                put_str(w, &c.ext)?;
-                put_i64(w, c.quality as i64)?;
-                put_i64(w, c.added)?;
-                put_str(w, &c.name)?;
-            }
-        }
-        put_u32(w, ix.shows.len() as u32)?;
-        for (id, copies) in &ix.shows {
-            put_i64(w, *id)?;
-            put_u32(w, copies.len() as u32)?;
-            for c in copies {
-                put_u32(w, c.login as u32)?;
-                put_str(w, &c.series)?;
-                put_i64(w, c.quality as i64)?;
-                put_i64(w, c.added)?;
-            }
-        }
-        put_u32(w, ix.by_series.len() as u32)?;
-        for ((login, series), (tmdb, name, cover)) in &ix.by_series {
-            put_u32(w, *login as u32)?;
-            put_str(w, series)?;
-            put_opt_i64(w, *tmdb)?;
-            put_str(w, name)?;
-            put_opt_str(w, cover)?;
-        }
-        for order in [&ix.movie_order, &ix.show_order] {
-            put_u32(w, order.len() as u32)?;
-            for id in order {
-                put_i64(w, *id)?;
-            }
-        }
-        Ok(())
-    })
-}
-
-fn load_index_cache(path: &Path, fingerprint: u64, logins: &[Login]) -> Option<Index> {
-    let file = std::fs::File::open(path).ok()?;
-    // Bounds the reserves below (see cache_capacity); 0 if the metadata lookup fails,
-    // which just disables preallocation and loads by growing, as before.
-    let file_bytes = file.metadata().map(|m| m.len() as usize).unwrap_or(0);
-    // The cache is read in many small pieces (one per field); a 1 MiB buffer keeps
-    // that to a handful of reads instead of a syscall-sized copy per piece.
-    let mut r = BufReader::with_capacity(1 << 20, file);
-    let mut magic = [0u8; 8];
-    r.read_exact(&mut magic).ok()?;
-    if &magic != b"JASKIX\x00\x01"
-        || get_u32(&mut r).ok()? != crate::cache::VERSION
-        || get_i64(&mut r).ok()? != fingerprint as i64
-    {
-        return None;
-    }
-    let logins = logins.to_vec();
-    // Minimum on-disk entry sizes in this format: an Info entry 34 bytes, a films/shows
-    // entry header 12 (plus at least 32/24 bytes per copy), a by_series entry 14, an
-    // order entry 8. Reserves are capped by slot size (Info/by_series entries are large,
-    // the Vec-valued maps are small).
-    let movie_count = get_len(&mut r, 10_000_000).ok()?;
-    let mut movies = HashMap::with_capacity(cache_capacity(movie_count, file_bytes, 34, 1 << 16));
-    for _ in 0..movie_count {
-        let id = get_i64(&mut r).ok()?;
-        movies.insert(id, get_info(&mut r).ok()?);
-    }
-    let tv_count = get_len(&mut r, 10_000_000).ok()?;
-    let mut tv = HashMap::with_capacity(cache_capacity(tv_count, file_bytes, 34, 1 << 16));
-    for _ in 0..tv_count {
-        let id = get_i64(&mut r).ok()?;
-        tv.insert(id, get_info(&mut r).ok()?);
-    }
-    let film_count = get_len(&mut r, 10_000_000).ok()?;
-    let mut films: HashMap<i64, Vec<FilmCopy>> =
-        HashMap::with_capacity(cache_capacity(film_count, file_bytes, 12, 1 << 18));
-    for _ in 0..film_count {
-        let id = get_i64(&mut r).ok()?;
-        let copy_count = get_len(&mut r, 1_000_000).ok()?;
-        let mut copies = Vec::with_capacity(cache_capacity(copy_count, file_bytes, 32, 1 << 12));
-        for _ in 0..copy_count {
-            copies.push(FilmCopy {
-                login: get_len(&mut r, 1_000_000).ok()?,
-                stream: get_str(&mut r).ok()?,
-                ext: get_str(&mut r).ok()?,
-                quality: get_i64(&mut r).ok()? as i32,
-                added: get_i64(&mut r).ok()?,
-                name: get_str(&mut r).ok()?,
-            });
-        }
-        copies.shrink_to_fit();
-        films.insert(id, copies);
-    }
-    let show_count = get_len(&mut r, 10_000_000).ok()?;
-    let mut shows: HashMap<i64, Vec<ShowCopy>> =
-        HashMap::with_capacity(cache_capacity(show_count, file_bytes, 12, 1 << 18));
-    for _ in 0..show_count {
-        let id = get_i64(&mut r).ok()?;
-        let copy_count = get_len(&mut r, 1_000_000).ok()?;
-        let mut copies = Vec::with_capacity(cache_capacity(copy_count, file_bytes, 24, 1 << 12));
-        for _ in 0..copy_count {
-            copies.push(ShowCopy {
-                login: get_len(&mut r, 1_000_000).ok()?,
-                series: get_str(&mut r).ok()?,
-                quality: get_i64(&mut r).ok()? as i32,
-                added: get_i64(&mut r).ok()?,
-            });
-        }
-        copies.shrink_to_fit();
-        shows.insert(id, copies);
-    }
-    let by_series_count = get_len(&mut r, 10_000_000).ok()?;
-    let mut by_series =
-        HashMap::with_capacity(cache_capacity(by_series_count, file_bytes, 14, 1 << 16));
-    for _ in 0..by_series_count {
-        let login = get_len(&mut r, 1_000_000).ok()?;
-        let series = get_str(&mut r).ok()?;
-        let tmdb = get_opt_i64(&mut r).ok()?;
-        let name = get_str(&mut r).ok()?;
-        let cover = get_opt_str(&mut r).ok()?;
-        by_series.insert((login, series), (tmdb, name, cover));
-    }
-    let movie_order = get_i64_vec(&mut r, file_bytes).ok()?;
-    let show_order = get_i64_vec(&mut r, file_bytes).ok()?;
-    // One by_stream entry per film copy already loaded above, so this count is exact and
-    // needs no bound: it is derived from in-memory data, not from a header field.
-    let by_stream_count: usize = films.values().map(|copies| copies.len()).sum();
-    let mut by_stream = HashMap::with_capacity(by_stream_count);
-    for (&tmdb, copies) in &films {
-        for c in copies {
-            by_stream.insert((c.login, c.stream.clone()), tmdb);
-        }
-    }
-    Some(Index {
-        fingerprint,
-        logins,
-        films,
-        shows,
-        movies,
-        tv,
-        by_stream,
-        by_series,
-        movie_order,
-        show_order,
-    })
-}
-
-/// Exact-capacity compaction for a freshly built index, applied in `rebuild` before publish:
-/// `build` grows every map/vec from empty, so capacities can overshoot the lengths by up to
-/// twofold. Content and ordering are unchanged (`movie_order`/`show_order` hold the sorted
-/// catalogue); the cached-load path is already exact and is not compacted again.
-fn compact_fresh_index(ix: &mut Index) {
-    fn opt(s: &mut Option<String>) {
-        if let Some(s) = s {
-            s.shrink_to_fit();
-        }
-    }
-    fn info(i: &mut Info) {
-        i.title.shrink_to_fit();
-        opt(&mut i.poster);
-        opt(&mut i.backdrop);
-        opt(&mut i.overview);
-        for g in i.genres.iter_mut() {
-            g.shrink_to_fit();
-        }
-        i.genres.shrink_to_fit();
-        opt(&mut i.network);
-        opt(&mut i.network_logo);
-        opt(&mut i.status);
-        opt(&mut i.original_language);
-        i.search_title.shrink_to_fit();
-        i.owned_key.shrink_to_fit();
-    }
-    ix.logins.shrink_to_fit();
-    for l in &mut ix.logins {
-        l.uid.shrink_to_fit();
-        l.url.shrink_to_fit();
-        l.user.shrink_to_fit();
-        l.pass.shrink_to_fit();
-        l.agent.shrink_to_fit();
-        l.name.shrink_to_fit();
-    }
-    ix.films.shrink_to_fit();
-    for copies in ix.films.values_mut() {
-        for c in copies.iter_mut() {
-            c.stream.shrink_to_fit();
-            c.ext.shrink_to_fit();
-            c.name.shrink_to_fit();
-        }
-        copies.shrink_to_fit();
-    }
-    ix.shows.shrink_to_fit();
-    for copies in ix.shows.values_mut() {
-        for c in copies.iter_mut() {
-            c.series.shrink_to_fit();
-        }
-        copies.shrink_to_fit();
-    }
-    ix.movies.shrink_to_fit();
-    for i in ix.movies.values_mut() {
-        info(i);
-    }
-    ix.tv.shrink_to_fit();
-    for i in ix.tv.values_mut() {
-        info(i);
-    }
-    ix.by_stream.shrink_to_fit();
-    ix.by_series.shrink_to_fit();
-    for value in ix.by_series.values_mut() {
-        value.1.shrink_to_fit();
-        opt(&mut value.2);
-    }
-    ix.movie_order.shrink_to_fit();
-    ix.show_order.shrink_to_fit();
-}
-
-/// Adds what a playlist has that nothing has identified, as the playlist describes it.
-fn in_its_own_words(core: &Core, source: &str, login: usize, ix: &mut Index) {
-    let rows = |action: &str| {
-        core.provider.file(source, action).and_then(|p| std::fs::File::open(p).ok())
-            .and_then(|f| serde_json::from_reader::<_, Vec<Words>>(std::io::BufReader::with_capacity(1 << 20, f)).ok()).unwrap_or_default()
-    };
-    for r in rows("get_vod_streams") {
-        let stream = text(&r.stream_id);
-        if stream.is_empty() || ix.by_stream.contains_key(&(login, stream.clone())) {
-            continue;
-        }
-        let Some(info) = r.info(false) else { continue };
-        let (id, name) = (info.tmdb, text(&r.name));
-        ix.movies.entry(id).or_insert(info);
-        ix.by_stream.insert((login, stream.clone()), id);
-        let ext = Some(text(&r.container_extension)).filter(|e| !e.is_empty()).unwrap_or_else(|| "mp4".into());
-        ix.films.entry(id).or_default().push(FilmCopy { login, stream, ext, quality: quality(&name), added: num(&r.added), name });
-    }
-    for r in rows("get_series") {
-        let series = text(&r.series_id);
-        let at = (login, series.clone());
-        if series.is_empty() || ix.by_series.get(&at).is_some_and(|s| s.0.is_some()) {
-            continue;
-        }
-        let Some(info) = r.info(true) else { continue };
-        let (id, name) = (info.tmdb, text(&r.name));
-        ix.by_series.insert(at, (Some(id), name.clone(), info.poster.clone()));
-        ix.tv.entry(id).or_insert(info);
-        ix.shows.entry(id).or_default().push(ShowCopy { login, series, quality: quality(&name), added: num(&r.last_modified) });
-    }
-}
-
-fn build(core: &Core, logins: Vec<Login>, fingerprint: u64) -> Index {
-    let mut ix = Index {
-        fingerprint,
-        logins: vec![],
-        films: HashMap::new(),
-        shows: HashMap::new(),
-        movies: HashMap::new(),
-        tv: HashMap::new(),
-        by_stream: HashMap::new(),
-        by_series: HashMap::new(),
-        movie_order: vec![],
-        show_order: vec![],
-    };
-    let split = |g: Option<String>| {
-        g.map(|g| {
-            g.split(',')
-                .map(|x| x.trim().to_string())
-                .filter(|x| !x.is_empty())
-                .collect()
-        })
-        .unwrap_or_default()
-    };
-    core.matcher.with_db(|db| {
-        if let Ok(mut st) = db.prepare("SELECT tmdbId, title, year, posterUrl, backdropUrl, synopsis, genres, rating, originalLanguage FROM canonical_movies") {
-            let rows = st.query_map([], |r| Ok(Info { tmdb: r.get(0)?, title: r.get(1)?, year: r.get(2)?, poster: r.get(3)?, backdrop: r.get(4)?,
-                overview: r.get(5)?, genres: split(r.get(6)?), rating: r.get(7)?, original_language: r.get(8)?, ..Default::default() }));
-            if let Ok(rows) = rows { for i in rows.flatten() { ix.movies.insert(i.tmdb, i); } }
-        }
-        if let Ok(mut st) = db.prepare("SELECT tmdbId, title, year, posterUrl, backdropUrl, synopsis, genres, rating, network, networkLogo, status, originalLanguage FROM canonical_shows WHERE validated = 1 AND title IS NOT NULL") {
-            let rows = st.query_map([], |r| {
-                let status: Option<String> = r.get(10)?;
-                Ok(Info { tmdb: r.get(0)?, title: r.get(1)?, year: r.get(2)?, poster: r.get(3)?, backdrop: r.get(4)?, overview: r.get(5)?,
-                    genres: split(r.get(6)?), rating: r.get(7)?, network: r.get(8)?, network_logo: r.get(9)?,
-                    status: status.map(|s| match s.as_str() { "Ended" => "Ended", "Canceled" => "Cancelled", _ => "Running" }.to_string()),
-                    original_language: r.get(11)?, ..Default::default() })
-            });
-            if let Ok(rows) = rows { for i in rows.flatten() { ix.tv.insert(i.tmdb, i); } }
-        }
-    });
-    for (n, l) in logins.iter().enumerate() {
-        let source = crate::provider::source_key("XTREAM", &l.url, &l.user);
-        let matches: HashMap<String, i64> = core.matcher.with_db(|db| {
-            let mut out = HashMap::new();
-            if let Ok(mut st) = db.prepare("SELECT streamId, tmdbId FROM movie_identity_matches WHERE source = ? AND tmdbId IS NOT NULL AND confidence >= 0.95") {
-                if let Ok(rows) = st.query_map([&source], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))) { out.extend(rows.flatten()); }
-            }
-            out
-        });
-        if let Some(rows) = core
-            .provider
-            .file(&source, "get_vod_streams")
-            .and_then(|p| std::fs::File::open(p).ok())
-            .and_then(|f| {
-                serde_json::from_reader::<_, Vec<VodRow>>(std::io::BufReader::with_capacity(
-                    1 << 20,
-                    f,
-                ))
-                .ok()
-            })
-        {
-            for r in rows {
-                let stream = text(&r.stream_id);
-                let Some(&tmdb) = matches.get(&stream) else {
-                    continue;
-                };
-                if !ix.movies.contains_key(&tmdb) {
-                    continue;
-                }
-                let ext = Some(text(&r.container_extension))
-                    .filter(|e| !e.is_empty())
-                    .unwrap_or_else(|| "mp4".into());
-                ix.by_stream.insert((n, stream.clone()), tmdb);
-                let name = text(&r.name);
-                ix.films.entry(tmdb).or_default().push(FilmCopy {
-                    login: n,
-                    stream,
-                    ext,
-                    quality: quality(&name),
-                    added: num(&r.added),
-                    name,
-                });
-            }
-        }
-        if let Some(rows) = core
-            .provider
-            .file(&source, "get_series")
-            .and_then(|p| std::fs::File::open(p).ok())
-            .and_then(|f| {
-                serde_json::from_reader::<_, Vec<SeriesRow>>(std::io::BufReader::with_capacity(
-                    1 << 20,
-                    f,
-                ))
-                .ok()
-            })
-        {
-            for r in rows {
-                let series = text(&r.series_id);
-                let name = text(&r.name);
-                let tmdb = num(&r.tmdb);
-                let known = (tmdb > 0 && ix.tv.contains_key(&tmdb)).then_some(tmdb);
-                ix.by_series.insert(
-                    (n, series.clone()),
-                    (
-                        known,
-                        name.clone(),
-                        Some(text(&r.cover)).filter(|c| c.starts_with("http")),
-                    ),
-                );
-                if let Some(t) = known {
-                    ix.shows.entry(t).or_default().push(ShowCopy {
-                        login: n,
-                        series,
-                        quality: quality(&name),
-                        added: num(&r.last_modified),
-                    });
-                }
-            }
-        }
-        // With no TMDB key, or until its first matches are in, a title is what the playlist says it is.
-        if core.tmdb_key().is_empty() || matches.is_empty() {
-            in_its_own_words(core, &source, n, &mut ix);
-        }
-    }
-    ix.logins = logins;
-    let mut m: Vec<i64> = ix.films.keys().copied().collect();
-    for id in &m {
-        let info = ix.movies.get_mut(id).unwrap();
-        finish_info(info);
-    }
-    m.sort_by(|a, b| {
-        ix.movies[a]
-            .search_title
-            .cmp(&ix.movies[b].search_title)
-            .then(a.cmp(b))
-    });
-    let mut s: Vec<i64> = ix.shows.keys().copied().collect();
-    for id in &s {
-        let info = ix.tv.get_mut(id).unwrap();
-        finish_info(info);
-    }
-    s.sort_by(|a, b| {
-        ix.tv[a]
-            .search_title
-            .cmp(&ix.tv[b].search_title)
-            .then(a.cmp(b))
-    });
-    ix.movie_order = m;
-    ix.show_order = s;
-    ix
-}
-
 #[cfg(test)]
 mod browse_tests {
     use super::*;
@@ -6738,14 +5636,7 @@ mod browse_tests {
     }
 
     fn info(tmdb: i64, title: &str, year: i64) -> Info {
-        Info {
-            tmdb,
-            title: title.into(),
-            year: Some(year),
-            search_title: title.to_lowercase(),
-            owned_key: own_key(title, Some(year)),
-            ..Default::default()
-        }
+        Info { tmdb, title: title.into(), year: Some(year), ..Default::default() }
     }
 
     fn owned_item(title: &str, year: i64, tmdb: Option<i64>, added: i64) -> Owned {
@@ -6759,71 +5650,25 @@ mod browse_tests {
         }
     }
 
-    fn fixture() -> (Index, Vec<Owned>) {
-        let mut ix = Index {
-            fingerprint: 0,
-            logins: vec![login("pl-a"), login("pl-b")],
-            films: HashMap::new(),
-            shows: HashMap::new(),
-            movies: HashMap::new(),
-            tv: HashMap::new(),
-            by_stream: HashMap::new(),
-            by_series: HashMap::new(),
-            movie_order: vec![1, 2, 3],
-            show_order: vec![],
-        };
-        ix.movies.insert(1, info(1, "Alpha", 2001));
-        ix.movies.insert(2, info(2, "Beta", 2002));
-        ix.movies.insert(3, info(3, "Gamma", 2003));
-        ix.films.insert(
-            1,
-            vec![FilmCopy {
-                login: 0,
-                stream: "s1".into(),
-                ext: "mkv".into(),
-                quality: 300,
-                added: 100,
-                name: String::new(),
-            }],
-        );
-        ix.films.insert(
-            2,
-            vec![
-                FilmCopy {
-                    login: 0,
-                    stream: "s2".into(),
-                    ext: "mkv".into(),
-                    quality: 300,
-                    added: 200,
-                    name: String::new(),
-                },
-                FilmCopy {
-                    login: 1,
-                    stream: "s2b".into(),
-                    ext: "mkv".into(),
-                    quality: 400,
-                    added: 300,
-                    name: String::new(),
-                },
-            ],
-        );
-        ix.films.insert(
-            3,
-            vec![FilmCopy {
-                login: 1,
-                stream: "s3".into(),
-                ext: "mkv".into(),
-                quality: 300,
-                added: 50,
-                name: String::new(),
-            }],
-        );
+    fn fixture() -> (Index, Arc<Vec<Owned>>) {
+        let made = catalogue::Made::new(vec![login("pl-a"), login("pl-b")]);
+        for (id, title, year) in [(1, "Alpha", 2001), (2, "Beta", 2002), (3, "Gamma", 2003)] {
+            made.title(false, &info(id, title, year));
+        }
+        made.copy(false, 0, "s1", 1, 300, 100, "");
+        made.copy(false, 0, "s2", 2, 300, 200, "");
+        made.copy(false, 1, "s2b", 2, 400, 300, "");
+        made.copy(false, 1, "s3", 3, 300, 50, "");
         let owned_list = vec![
             owned_item("Alpha", 2001, Some(1), 999), // same TMDB as provider film 1
             owned_item("Beta", 2002, None, 888),     // matches film 2 by title+year only
             owned_item("Delta", 2004, None, 777),    // server-only
         ];
-        (ix, owned_list)
+        (made.index(), Arc::new(owned_list))
+    }
+
+    fn all(ix: &Index, owned: &Arc<Vec<Owned>>, playlist: Option<&str>) -> Vec<Value> {
+        catalogue_page(ix, owned, &Wanted { playlist, limit: usize::MAX, ..Default::default() }).0
     }
 
     /// The home server's answer is shown on a device that just signed in, but not what only the server can play.
@@ -6840,7 +5685,7 @@ mod browse_tests {
     #[test]
     fn merged_dedupes_by_tmdb_and_title_key() {
         let (ix, owned_list) = fixture();
-        let all = merged_catalogue(&ix, false, &owned_list, None);
+        let all = all(&ix, &owned_list, None);
         assert_eq!(
             all.len(),
             4,
@@ -6867,7 +5712,7 @@ mod browse_tests {
     #[test]
     fn playlist_filter_restricts_copies() {
         let (ix, owned_list) = fixture();
-        let only_b = merged_catalogue(&ix, false, &owned_list, Some("pl-b"));
+        let only_b = all(&ix, &owned_list, Some("pl-b"));
         let titles: Vec<&str> = only_b
             .iter()
             .map(|c| c["title"].as_str().unwrap())
@@ -6892,18 +5737,8 @@ mod browse_tests {
     fn page_scopes_searches_sorts_and_paginates() {
         let (ix, owned_list) = fixture();
         let page = |scope: &str, q: &str, genre: &str, sort: &str, offset: usize, limit: usize| {
-            let entries = catalogue_entries(&ix, false, &owned_list, None, "", usize::MAX);
-            browse_entries(
-                entries,
-                scope,
-                q,
-                genre,
-                sort,
-                offset,
-                limit,
-                false,
-                &owned_list,
-            )
+            let (items, total) = catalogue_page(&ix, &owned_list, &Wanted { scope, q, genre, sort, offset, limit, ..Default::default() });
+            json!({ "items": items, "total": total })
         };
         let server = page("server", "", "", "title", 0, 200);
         assert_eq!(server["total"], 3);
@@ -6919,6 +5754,16 @@ mod browse_tests {
         );
         let second = page("all", "", "", "title", 3, 200);
         assert_eq!(second["items"][0]["title"], "Gamma");
+        assert_eq!(second["total"], 4, "however far on the page is");
+        assert_eq!(page("playlists", "", "", "title", 0, 200)["total"], 3);
+        assert_eq!(page("all", "", "", "year", 0, 1)["items"][0]["title"], "Delta");
+        // Unsorted, your own come after the playlists', and a search by a file's own name doesn't bring a second Beta.
+        let names: Vec<String> = all(&ix, &owned_list, None).iter().map(|c| c["title"].as_str().unwrap().into()).collect();
+        assert_eq!(names, ["Alpha", "Beta", "Gamma", "Delta"]);
+        // Other files: the pairs are made anew.
+        let none = Arc::new(Vec::new());
+        assert_eq!(all(&ix, &none, None).len(), 3);
+        assert!(all(&ix, &none, None).iter().all(|c| c["owned"] == false));
     }
 
     fn media_file(
@@ -7023,6 +5868,13 @@ mod browse_tests {
             owned_fingerprint(&files, &probes2),
             "a probed resolution changes card quality"
         );
+    }
+
+    #[test]
+    fn a_file_nobody_identified_goes_by_its_own_names_year() {
+        let mut f = media_file("a", "movie", None, "Alpha", None, None);
+        (f.title, f.year, f.guess_title, f.guess_year) = (None, None, "alpha".into(), Some(2001));
+        assert_eq!(build_owned(&[f], &HashMap::new())[0].own_key, own_key("Alpha", Some(2001)));
     }
 
     #[test]
@@ -7147,112 +5999,11 @@ mod owned_index_tests {
 }
 
 #[cfg(test)]
-mod index_cache_tests {
-    use super::*;
-
-    #[test]
-    fn index_cache_round_trip_and_fingerprint_check() {
-        let mut ix = Index {
-            fingerprint: 42,
-            logins: vec![Login {
-                uid: "pl-a".into(),
-                url: "http://x".into(),
-                user: "u".into(),
-                pass: "p".into(),
-                agent: "a".into(),
-                name: "A".into(),
-            }],
-            films: HashMap::new(),
-            shows: HashMap::new(),
-            movies: HashMap::new(),
-            tv: HashMap::new(),
-            by_stream: HashMap::new(),
-            by_series: HashMap::new(),
-            movie_order: vec![1],
-            show_order: vec![2],
-        };
-        let mut movie = Info {
-            tmdb: 1,
-            title: "Alpha".into(),
-            year: Some(2001),
-            poster: Some("p".into()),
-            backdrop: Some("b".into()),
-            overview: Some("o".into()),
-            genres: vec!["Drama".into()],
-            rating: Some(7.5),
-            ..Default::default()
-        };
-        finish_info(&mut movie);
-        ix.movies.insert(1, movie);
-        let mut show = Info {
-            tmdb: 2,
-            title: "Show".into(),
-            network: Some("Net".into()),
-            network_logo: Some("l".into()),
-            status: Some("Running".into()),
-            ..Default::default()
-        };
-        finish_info(&mut show);
-        ix.tv.insert(2, show);
-        ix.films.insert(
-            1,
-            vec![FilmCopy {
-                login: 0,
-                stream: "s1".into(),
-                ext: "mkv".into(),
-                quality: 300,
-                added: 10,
-                name: "Alpha".into(),
-            }],
-        );
-        ix.by_stream.insert((0, "s1".into()), 1);
-        ix.shows.insert(
-            2,
-            vec![ShowCopy {
-                login: 0,
-                series: "9".into(),
-                quality: 400,
-                added: 20,
-            }],
-        );
-        ix.by_series
-            .insert((0, "9".into()), (Some(2), "Show".into(), Some("c".into())));
-        let path = std::env::temp_dir().join(format!(
-            "jasktv-index-cache-test-{}-{}",
-            std::process::id(),
-            now_ms()
-        ));
-        save_index_cache(&path, 42, &ix).unwrap();
-        let loaded = load_index_cache(&path, 42, &ix.logins).expect("matching fingerprint loads");
-        assert_eq!(loaded.movies[&1].title, "Alpha");
-        assert_eq!(loaded.movies[&1].search_title, "alpha");
-        assert_eq!(loaded.films[&1][0].stream, "s1");
-        assert_eq!(loaded.by_stream[&(0, "s1".into())], 1);
-        assert!(
-            load_index_cache(&path, 43, &ix.logins).is_none(),
-            "changed inputs invalidate the cache"
-        );
-        let _ = std::fs::remove_file(path);
-    }
-}
-
-#[cfg(test)]
 mod home_no_wait_tests {
     use super::*;
 
     fn bare_index() -> Arc<Index> {
-        Arc::new(Index {
-            fingerprint: 0,
-            logins: vec![],
-            films: HashMap::new(),
-            shows: HashMap::new(),
-            movies: HashMap::new(),
-            tv: HashMap::new(),
-            by_stream: HashMap::new(),
-            by_series: HashMap::new(),
-            movie_order: vec![1],
-            show_order: vec![],
-        })
+        Arc::new(catalogue::Made::new(vec![]).index())
     }
 
     fn api_no_index(tag: &str) -> (Arc<Api>, PathBuf) {
@@ -7342,6 +6093,7 @@ mod home_no_wait_tests {
 #[cfg(test)]
 mod playback_tests {
     use super::*;
+    use std::io::{Read, Write};
 
     #[test]
     fn any_address_makes_a_location_that_can_be_sent() {

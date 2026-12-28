@@ -712,48 +712,33 @@ fn bare_title(title: &str) -> (String, Option<i64>) {
 /// A programme's picture and rating, from the viewer's own catalogue.
 type Art = (Option<Value>, Option<Value>);
 
-/// What the catalogue knows of some titles, as films and as shows. One pass over the catalogue finds them all, so no
-/// second index of it is kept. A title two films share says nothing without its year.
+/// What the catalogue knows of some titles, as films and as shows. A title two films share says nothing without its year.
 fn look_up<'t>(index: Option<&Index>, titles: impl Iterator<Item = &'t str>) -> HashMap<&'t str, Art> {
     let Some(index) = index else { return HashMap::new() };
-    let wanted: HashMap<&str, (String, Option<i64>)> = titles
-        .map(|t| {
-            let (bare, year) = bare_title(t);
-            (t, (names::words(&bare), year))
-        })
-        .collect();
-    let words: HashSet<&str> = wanted.values().map(|w| w.0.as_str()).filter(|w| w.len() > 2).collect();
-    let by_title = |all: &HashMap<i64, Info>| {
-        let mut out: HashMap<String, Vec<i64>> = HashMap::new();
-        for (id, i) in all {
-            let title = names::words(&i.title);
-            if words.contains(title.as_str()) {
-                out.entry(title).or_default().push(*id);
-            }
-        }
-        out
-    };
-    let (films, shows) = (by_title(&index.movies), by_title(&index.tv));
-    let find = |all: &HashMap<i64, Info>, ids: Option<&Vec<i64>>, year: Option<i64>, have: &dyn Fn(i64) -> bool| {
-        let ids = ids?;
-        let id = match year {
-            Some(y) => *ids.iter().find(|id| all[id].year.is_some_and(|x| (x - y).abs() <= 1))?,
-            None if ids.len() == 1 => ids[0],
+    let titles: HashSet<&str> = titles.collect();
+    let find = |show: bool, words: &str, year: Option<i64>| {
+        let mut all = index.named(show, words);
+        let (i, have) = match year {
+            Some(y) => all.into_iter().find(|(i, _)| i.year.is_some_and(|x| (x - y).abs() <= 1))?,
+            None if all.len() == 1 => all.remove(0),
             None => return None,
         };
-        let i = &all[&id];
         Some(json!({
-            "id": id, "title": i.title, "year": i.year, "poster": i.poster, "backdrop": i.backdrop, "rating": i.rating,
-            "have": have(id),
+            "id": i.tmdb, "title": i.title, "year": i.year, "poster": i.poster, "backdrop": i.backdrop, "rating": i.rating,
+            "have": have,
         }))
     };
-    wanted
+    titles
         .into_iter()
-        .map(|(t, (words, year))| {
-            let film = find(&index.movies, films.get(&words), year, &|id| index.films.contains_key(&id));
-            (t, (film, find(&index.tv, shows.get(&words), year, &|id| index.shows.contains_key(&id))))
+        .filter_map(|t| {
+            let (bare, year) = bare_title(t);
+            let words = names::words(&bare);
+            if words.len() <= 2 {
+                return None;
+            }
+            let (film, show) = (find(false, &words, year), find(true, &words, year));
+            (film.is_some() || show.is_some()).then_some((t, (film, show)))
         })
-        .filter(|(_, (film, show))| film.is_some() || show.is_some())
         .collect()
 }
 
