@@ -139,7 +139,7 @@ fn cards(s: &State, p: Page, w: f32) -> Vec<El> {
     out.extend(match p {
         Page::Account => account(s, w),
         Page::Sources => sources(s),
-        Page::Library => manage::page(s, w),
+        Page::Library => manage::page(s),
         Page::Playback => playback(s),
         Page::Look => look(s),
         Page::Server => server(s),
@@ -154,7 +154,7 @@ fn cards(s: &State, p: Page, w: f32) -> Vec<El> {
 /// A card without a name over it, for a page whose own name says it.
 pub(super) fn card(rows: Vec<El>) -> El {
     let n = rows.len();
-    let mut card = glass_flat(col().w_full().radius(if on_tv() { 15.0 } else { 18.0 }), 0.55);
+    let mut card = glass_flat(col().w_full().radius(if on_tv() { 15.0 } else { 18.0 }).clip_rounded(if on_tv() { 15.0 } else { 18.0 }));
     for (i, r) in rows.into_iter().enumerate() {
         card = card.child(r);
         if i + 1 < n { card = card.child(el().mx(if on_tv() { 14.0 } else { 16.0 }).h(1.0).fill(white(0.07))); }

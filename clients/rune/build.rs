@@ -33,6 +33,11 @@ fn main() {
     cc::Build::new().file("native/jp.c").file("native/sound.c").include(format!("{dir}/include")).opt_level(2).warnings(false).compile("jp");
     println!("cargo:rustc-link-search=native={dir}/lib");
     for lib in FFMPEG_LIBS.iter().chain(&["d3d11"]) { println!("cargo:rustc-link-lib={lib}"); }
+    // Loaded by the first film, not by the app that sits by the clock (tray.rs).
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        for lib in ["avformat-62", "avcodec-62", "avutil-60", "swresample-6", "avfilter-11"] { println!("cargo:rustc-link-arg=/DELAYLOAD:{lib}.dll"); }
+        println!("cargo:rustc-link-arg=delayimp.lib");
+    }
 
     if let Ok(deckard) = std::env::var("DECKARD_FFMPEG_DIR") {
         // OUT_DIR is target\<profile>\build\jasktv-<hash>\out; the exe goes in target\<profile>.

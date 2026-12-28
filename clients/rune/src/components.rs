@@ -198,9 +198,13 @@ fn glass_material_with_fill(e: El, kind: GlassKind, sigma: f32, tint: f32, allow
     let setting = GLASS.load(std::sync::atomic::Ordering::Relaxed);
     let clear = setting == 0;
     let sheen = |e: El| e.gradient(white(0.14), black(0.28)).border_gradient(1.0, white(0.38), glass_rim_bottom());
+    // A panel stands on black as often as on artwork: there a strong sheen is only a grey smear with a bright edge. What
+    // lies straight on artwork (no fill of its own) keeps it.
+    let over_art = matches!(live_fill, Some((_, a)) if a == 0.0);
+    let panel = |e: El| e.gradient(white(0.045), white(0.02)).border_gradient(1.0, white(0.13), white(0.07));
     let flat_sheen = |e: El| e.gradient(white(0.16), black(0.34)).border_gradient(1.0, white(0.46), white(0.14));
     if kind == GlassKind::Solid || setting == 2 {
-        return sheen(e.fill(c(GLASS_TINT)));
+        return if unblurred_glass() || phone_glass() { sheen(e.fill(c(GLASS_TINT))) } else { panel(e.fill(c(0x1C1C1D))) };
     }
     let reduced = reduced_transparency();
     if sigma <= 0.0 {
@@ -238,18 +242,16 @@ fn glass_material_with_fill(e: El, kind: GlassKind, sigma: f32, tint: f32, allow
         return e.gradient(white(top), white(bottom)).border_gradient(1.0, white(rim_top), white(rim_bottom));
     }
     if clear {
-        let mut e = sheen(
-            e.backdrop_blur(BackdropBlur::new(sigma * 0.5).saturate(1.9).brightness(1.02)),
-        );
+        let e = e.backdrop_blur(BackdropBlur::new(sigma * 0.5).saturate(1.9).brightness(1.02));
+        let mut e = if over_art { sheen(e) } else { panel(e) };
         e = match live_fill {
             Some((rgb, alpha)) => e.fill(c(rgb).alpha(alpha)),
             None => e.fill(c(GLASS_TINT).alpha(live_tint_alpha_for(tint, true))),
         };
         e
     } else {
-        let mut e = sheen(
-            e.backdrop_blur(BackdropBlur::new(sigma).saturate(1.6).brightness(1.0)),
-        );
+        let e = e.backdrop_blur(BackdropBlur::new(sigma).saturate(1.6).brightness(1.0));
+        let mut e = if over_art { sheen(e) } else { panel(e) };
         e = match live_fill {
             Some((rgb, alpha)) => e.fill(c(rgb).alpha(alpha)),
             None => e.fill(c(GLASS_TINT).alpha(live_tint_alpha_for(tint, false))),
@@ -272,14 +274,12 @@ pub fn glass_solid(e: El) -> El {
     glass_material(e, GlassKind::Solid, 0.0, 1.0)
 }
 
-/// Like [`glass`] but without the live backdrop blur — on every platform, desktop included —
-/// for panels over a flat page canvas (Settings sections, where nothing but CANVAS is behind
-/// the cards). Keeps the same neutral tint, sheen and rim across Clear/Frosted/Solid while avoiding
-/// a full-width blur pass per card — expensive on Fire TV hardware for no visible gain over a
-/// flat background, so the tint alphas stay the blurred ones: over the dark flat canvas they are
-/// already legible, unlike `glass` over bright art.
-pub fn glass_flat(e: El, tint: f32) -> El {
-    glass_material(e, GlassKind::Transparent, 0.0, tint)
+/// A panel over a flat page canvas (Settings' cards, where nothing but CANVAS is behind them), on every platform.
+///
+/// With nothing behind it there's nothing for glass to do, so it isn't: one even grey, and an edge just seen.
+pub fn glass_flat(e: El) -> El {
+    let lift = match GLASS.load(std::sync::atomic::Ordering::Relaxed) { _ if reduced_transparency() => 0.12, 0 => 0.055, 1 => 0.08, _ => 0.11 };
+    e.instant_entrances().fill(white(lift)).border(1.0, white(0.06))
 }
 
 /// A round glass button with an icon (Back, the carousel's arrows, the bars' action circles).

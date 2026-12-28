@@ -986,6 +986,8 @@ pub enum TvContextAction {
     RemoveWatching(std::rc::Rc<Watching>),
     /// Open the title page if needed, then the show overview or per-episode source sheet.
     OpenSources { card: std::rc::Rc<Card>, episode: Option<(i64, i64)> },
+    /// A library title's files, and what they're taken for.
+    Files(std::rc::Rc<Card>),
     /// Open the per-episode source sheet on the already-open title.
     TitleEpisodeSources { season: i64, episode: i64 },
     /// Queue core's default copy for an episode from the show overview.
@@ -1221,6 +1223,9 @@ pub struct State {
     server_due: f64,
     server_request: u64,
     pub server_hover: bool,
+    /// How this PC stands (core's `glance`), as tray.rs last heard it, and its panel.
+    pub pc: Option<serde_json::Value>,
+    pub pc_open: bool,
     pub matching: Option<model::MatchingSummary>,
     pub open: Vec<Open>,
     hover: Option<(f64, std::rc::Rc<Card>)>,
@@ -3104,7 +3109,7 @@ fn compute_filterable(cards: &[Card], type_filter: u8, show_anime: bool, show_ns
             all_visible += 1;
             if c.show { shows_visible += 1; } else { movies_visible += 1; }
         }
-        let type_ok = match type_filter { 1 => !c.show, 2 => c.show, _ => true };
+        let type_ok = match type_filter { 1 => !c.show, 2 => c.show, 3 => c.tmdb.is_none(), 4 => c.spare > 0, _ => true };
         if type_ok {
             if (show_nsfw || !c.nsfw) && is_anime { anime_count += 1; }
             if (show_anime || !is_anime) && c.nsfw { nsfw_count += 1; }
@@ -4949,6 +4954,7 @@ impl State {
                 episode: watching.and_then(|w| w.season.zip(w.episode)),
             });
         }
+        if card.mine && watching.is_none() { actions.push(TvContextAction::Files(card_rc.clone())); }
         if let Some(w) = watching_rc.filter(|w| !w.identity.is_empty()) {
             actions.push(TvContextAction::RemoveWatching(w.clone()));
         }
@@ -5125,7 +5131,7 @@ impl State {
     fn up_hold_blocked(&self) -> bool {
         let blocked = self.play.is_some() || self.tv_keys || self.tv_keyboard_system
             || self.show_sign_in || self.welcome_shown() || self.scanning_qr
-            || self.pin_entry.is_some() || self.asking() || self.menu.is_some() || self.downloads_open || self.syncing_open || self.tv_context.is_some()
+            || self.pin_entry.is_some() || self.asking() || self.menu.is_some() || self.downloads_open || self.syncing_open || self.files_open() || self.tv_context.is_some()
             || self.open.last().is_some_and(|o| o.sources.is_some())
             || self.show_sources_open || self.show_season_download_open;
         #[cfg(linked)]
@@ -5443,6 +5449,7 @@ impl State {
                 }
             }
             TvContextAction::TitleEpisodeSources { season, episode } => self.show_sources(Some((season, episode))),
+            TvContextAction::Files(card) => self.open_files(&card, false),
             TvContextAction::LiveStreams(offer) => {
                 let from = self.tv_context_restore.take();
                 self.choose_stream_from((*offer).clone(), from, tx);
@@ -5490,6 +5497,7 @@ impl State {
             "jellyfin-user" => &mut self.jellyfin_user,
             "jellyfin-password" => &mut self.jellyfin_password,
             "addon-address" => &mut self.addon_edit,
+            "fix-name" => &mut self.manage.name,
             "tmdb-key" => &mut self.tmdb_key_edit,
             "omdb-key" => &mut self.omdb_key_edit,
             "pair-code" => &mut self.pair_code_edit,
@@ -5512,6 +5520,7 @@ impl State {
             "jellyfin-user" => &self.jellyfin_user.text,
             "jellyfin-password" => &self.jellyfin_password.text,
             "addon-address" => &self.addon_edit.text,
+            "fix-name" => &self.manage.name.text,
             "tmdb-key" => &self.tmdb_key_edit.text,
             "omdb-key" => &self.omdb_key_edit.text,
             "pair-code" => &self.pair_code_edit.text,
@@ -7935,7 +7944,7 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if s.tv_context.is_none() && s.play.is_none() {
         if let Some(key) = s.tv_context_restore.take() {
             let still_trigger = s.tv_focus_ctx.as_ref().is_some_and(|c| c.key == key);
-            let modal_open = s.menu.is_some() || s.downloads_open || s.syncing_open || s.pin_entry.is_some() || s.asking() || s.tv_keys
+            let modal_open = s.menu.is_some() || s.files_open() || s.downloads_open || s.syncing_open || s.pin_entry.is_some() || s.asking() || s.tv_keys
                 || s.open.last().is_some_and(|o| o.sources.is_some()) || s.show_sources_open || s.show_season_download_open;
             #[cfg(linked)]
             let modal_open = modal_open || s.devices.open;
@@ -7993,6 +8002,7 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if let Some(left) = s.asks.first().map(|a| (a.until - net::wall_ms() as f64) / 1000.0) {
         if left <= 0.0 { s.asks.remove(0); } else { tx.wake_after(std::time::Duration::from_secs_f64(left.min(600.0) + 0.1)); }
     }
+    if s.manage.note.is_some() { s.said(now, tx); }
     let on_page = |p| s.dest == Dest::Settings && s.settings_page == Some(p);
     if on_page(ui::settings::Page::Library) || s.dest == Dest::Library && s.keeps_library() { s.follow_library(now, tx); }
     else if on_page(ui::settings::Page::Server) && s.keeps_library() { s.follow_server(now, tx); }
@@ -9145,7 +9155,7 @@ fn on_key_inner(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     // menu and TV keyboard are all modals now, so Escape/Back dismisses (and restores focus)
     // there instead of exiting the page or, on Android, the app.
     if s.open.last().is_some_and(|o| o.sources.is_some()) || s.show_sources_open || s.show_season_download_open
-        || s.downloads_open || s.syncing_open || s.menu.is_some() || s.tv_context.is_some() || s.tv_keys || s.pin_entry.is_some() || s.asking() { return false; }
+        || s.downloads_open || s.syncing_open || s.files_open() || s.menu.is_some() || s.tv_context.is_some() || s.tv_keys || s.pin_entry.is_some() || s.asking() { return false; }
     // Desktop inline search: Escape clears the query and drops focus in one press so arrows
     // leave the field instead of staying trapped in the text editor.
     if matches!(&ev.key, Key::Escape) && (tx.focused() == Some("search") || tx.focused_path().is_some_and(|p| p.split('/').any(|k| k == "search"))) {
@@ -9599,7 +9609,7 @@ fn first_state(handle: AppHandle<State>, prefs: prefs::Prefs, prefs_note: Option
         card_artwork: HashMap::new(),
         removing_watching: false,
         watching: vec![],
-        server: ServerState::Checking, server_due: 0.0, server_request: 0, server_hover: false,
+        server: ServerState::Checking, server_due: 0.0, server_request: 0, server_hover: false, pc: None, pc_open: false,
         matching: None,
         open: vec![],
         hover: None,

@@ -62,6 +62,13 @@ pub(crate) fn run(link: Arc<Link>, mut first: Option<(Server, u16)>, give: impl 
     }
 }
 
+/// Answers on their way to other devices now: a film is one for as long as it plays.
+static SERVING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub(crate) struct Serving;
+impl Serving { pub(crate) fn new() -> Self { SERVING.fetch_add(1, std::sync::atomic::Ordering::Relaxed); Serving } }
+impl Drop for Serving { fn drop(&mut self) { SERVING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed); } }
+
 static CORE: OnceLock<Weak<Core>> = OnceLock::new();
 
 pub(crate) fn known(core: &Arc<Core>) {
@@ -79,7 +86,8 @@ pub fn glance() -> Option<Value> {
         .map(|d| json!({ "title": d["presence"]["title"], "on": d["name"] })).collect();
     Some(json!({
         "account": matches!(core.link.status(), crate::link::Status::SignedIn { .. }), "shared": core.link.in_app() && core.link.serves(),
-        "devices": crate::api::manage::near(&core), "playing": playing, "files": media["files"],
+        "devices": crate::api::manage::near(&core), "playing": playing, "files": media["files"], "titles": core.media.as_ref().map(|m| m.library_counts()),
+        "serving": SERVING.load(std::sync::atomic::Ordering::Relaxed),
         "looking": if media["scanning"] == true { media["progress"].clone() } else { Value::Null },
         "fetched": lists.and_then(|l| l.values().filter_map(|v| v["fetched_at"].as_i64()).max()),
         "failed": lists.is_some_and(|l| l.values().any(|v| v["last_error"].is_string())),

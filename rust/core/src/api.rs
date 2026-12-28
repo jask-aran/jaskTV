@@ -5098,13 +5098,14 @@ fn build_owned(files: &[crate::media::MediaFile], probes: &HashMap<String, Value
                 "url": if g.id.starts_with("jf-") { format!("/api/direct?k={}", crate::search::enc(&format!("own:{}", g.id))) } else { format!("/media/{}/{}", g.id, crate::search::enc(name).replace('+', "%20")) }, "mediaKey": format!("own:{}", g.id),
                 "intro": g.intro, "credits": g.credits, "quality": owned_file_quality(g, name, probes), "sourceName": name, "added": g.added })
         }).collect();
+        let spare = crate::media::spare(&group);
         let title = f.title.clone().unwrap_or_else(|| f.guess_title.clone());
         // Not identified: the year its own name gives, so it still joins a playlist's copy of the same film.
         let year = f.year.or(f.guess_year).map(i64::from);
         let original_language = group.iter().find_map(|g| g.original_language.as_ref().filter(|s| !s.is_empty())).cloned();
         let nsfw = group.iter().any(|g| g.nsfw);
         let card = json!({ "key": format!("own-{key}"), "title": title, "poster": f.poster, "backdrop": f.backdrop, "year": year, "rating": f.rating,
-            "overview": f.overview, "tmdb": f.tmdb, "show": show, "genres": f.genres, "originalLanguage": original_language, "nsfw": nsfw, "quality": files.iter().filter_map(|file| file["quality"].as_i64()).max().unwrap_or(0), "added": group.iter().map(|g| g.added).max().unwrap_or(0), "mine": true });
+            "overview": f.overview, "tmdb": f.tmdb, "show": show, "genres": f.genres, "originalLanguage": original_language, "nsfw": nsfw, "quality": files.iter().filter_map(|file| file["quality"].as_i64()).max().unwrap_or(0), "added": group.iter().map(|g| g.added).max().unwrap_or(0), "mine": true, "spare": spare });
         (Owned { card, show, tmdb: f.tmdb, own_key: own_key(&title, year), title_lower: title.to_lowercase(), files }, group.iter().map(|g| g.added).max().unwrap_or(0))
     }).collect();
     out.sort_by_key(|(_, added)| -*added);

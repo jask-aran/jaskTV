@@ -1191,6 +1191,8 @@ impl Core {
             Some((p, q)) => (decode(p), parse_query(q)),
             None => (decode(request.url()), HashMap::new()),
         };
+        // What plays elsewhere from here, and not the questions that wait for news.
+        let _serving = (shared && ["/media/", "/api/direct", "/api/torrent", "/torrent", "/stream/"].iter().any(|p| raw_path.starts_with(p))).then(share::Serving::new);
         let host = request
             .headers()
             .iter()

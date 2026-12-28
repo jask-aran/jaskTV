@@ -64,16 +64,18 @@ pub struct Card {
     pub original_language: Option<String>,
     /// TMDB's adult flag; hidden by the Library's NSFW toggle unless shown.
     pub nsfw: bool,
+    /// Files of it that are second copies, in the library it's in.
+    pub spare: i64,
 }
 
 /// By hand for `rating`. Every field is named, so a new one won't compile until it is here.
 impl std::hash::Hash for Card {
     fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
         let Card { key, title, poster, backdrop, year, rating, overview, rank, tmdb, show, network, network_logo, status, quality, genres, owned,
-            playlists, mine, logo, added, activity, original_language, nsfw } = self;
+            playlists, mine, logo, added, activity, original_language, nsfw, spare } = self;
         (key, title, poster, backdrop, year, rating.map(f64::to_bits), overview, rank).hash(h);
         (tmdb, show, network, network_logo, status, quality, genres, owned).hash(h);
-        (playlists, mine, logo, added, activity.as_ref().map(|a| format!("{a:?}")), original_language, nsfw).hash(h);
+        (playlists, mine, logo, added, activity.as_ref().map(|a| format!("{a:?}")), original_language, nsfw, spare).hash(h);
     }
 }
 

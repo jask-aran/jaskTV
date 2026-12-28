@@ -33,9 +33,51 @@ fn visiting() -> bool {
 }
 
 /// False when jaskTV is running already: that one shows its window, and this start is over.
-pub fn first() -> bool { visiting() || rune::single_instance(ID) }
+pub fn first() -> bool {
+    if visiting() { return true; }
+    after_the_last();
+    rune::single_instance(ID)
+}
+
+/// What a new start in the place of this one is given: this one's number, whose end it waits for.
+const AFTER: &str = "--after";
+/// There has been a window, so there's a graphics driver and all that came with it, which nothing gives back.
+static HAD_WINDOW: AtomicBool = AtomicBool::new(false);
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut core::ffi::c_void;
+    fn WaitForSingleObject(handle: *mut core::ffi::c_void, ms: u32) -> u32;
+    fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
+    fn GetCurrentProcess() -> *mut core::ffi::c_void;
+    fn SetProcessWorkingSetSize(process: *mut core::ffi::c_void, min: usize, max: usize) -> i32;
+}
+
+fn after_the_last() {
+    let mut args = std::env::args().skip_while(|a| a != AFTER).skip(1);
+    let Some(pid) = args.next().and_then(|p| p.parse().ok()) else { return };
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    unsafe {
+        let last = OpenProcess(SYNCHRONIZE, 0, pid);
+        if !last.is_null() { WaitForSingleObject(last, 15_000); CloseHandle(last); }
+    }
+}
+
+/// Only in the tray for a while, after a window: a new start without one takes over, at a third of the memory. Not while
+/// something plays from here or the folders are looked through.
+fn start_anew(handle: &AppHandle<State>, g: Option<&serde_json::Value>) -> bool {
+    let quiet = g.is_some_and(|g| g["serving"] == 0 && g["looking"].is_null() && g["playing"].as_array().is_none_or(Vec::is_empty));
+    if visiting() || !quiet || !HAD_WINDOW.load(Ordering::SeqCst) { return false; }
+    let Ok(exe) = std::env::current_exe() else { return false };
+    match std::process::Command::new(exe).args([QUIET, AFTER, &std::process::id().to_string()]).spawn() {
+        Ok(_) => { eprintln!("jasktv: starting anew without a window"); handle.quit(); true }
+        Err(e) => { eprintln!("jasktv: starting anew: {e}"); HAD_WINDOW.store(false, Ordering::SeqCst); false }
+    }
+}
 
 pub fn attach(app: App<State>) -> App<State> {
+    HAD_WINDOW.store(!std::env::args().any(|a| a == QUIET), Ordering::SeqCst);
+    follow(app.handle());
     if visiting() { return app; }
     let _ = rune_notify::register(&rune_notify::Identity::new(ID, "jaskTV"));
     let (opener, clicked) = (app.handle(), app.handle());
@@ -78,6 +120,8 @@ fn open(app: &AppHandle<State>) {
 pub fn wake(s: &mut State) {
     if !asleep() { return; }
     sleep(false);
+    HAD_WINDOW.store(true, Ordering::SeqCst);
+    NEWS.notify_all();
     crate::fill(s);
     s.handle.open();
 }
@@ -91,13 +135,13 @@ pub fn tell_of_asks(s: &State) {
 }
 
 /// The menu: how things stand, then what can be done. The same words come out until something changes.
-fn menu(handle: &AppHandle<State>) -> (Vec<TrayItem>, String) {
+fn menu(g: Option<&serde_json::Value>) -> (Vec<TrayItem>, String) {
     let line = |t: String| TrayItem::Action { id: String::new(), label: t, enabled: false };
     let tick = |id: &str, label: &str, checked: bool| TrayItem::Check { id: id.into(), label: label.into(), enabled: true, checked };
     let choices = *CHOICES.lock().unwrap();
     let mut items = Vec::new();
     let mut tip = String::from("jaskTV");
-    if let Some(g) = jasktv_core::glance() {
+    if let Some(g) = g {
         let names = |k: &str| g[k].as_array().into_iter().flatten().filter_map(|n| n.as_str()).collect::<Vec<_>>().join(", ");
         let devices = names("devices");
         let head = if g["account"] != true { "Not signed in".to_string() } else if g["shared"] != true { "Not shared with your other devices".into() }
@@ -119,7 +163,6 @@ fn menu(handle: &AppHandle<State>) -> (Vec<TrayItem>, String) {
         tick("share", "Share with your TV and phone", choices.0), tick("with-windows", "Start with Windows", choices.1),
         TrayItem::Submenu { label: "Files".into(), enabled: true, items: vec![TrayItem::action("log", "Open the log"), TrayItem::action("folder", "Open jaskTV’s folder")] },
         TrayItem::Separator, TrayItem::action("quit", "Quit")]);
-    let _ = handle;
     (items, tip)
 }
 
@@ -133,19 +176,34 @@ pub fn chose(prefs: &crate::prefs::Prefs) {
 }
 static NEWS: std::sync::Condvar = std::sync::Condvar::new();
 
-/// Keeps the menu to what is so.
+/// Keeps the menu, and the window's This PC, to what is so.
 fn follow(handle: AppHandle<State>) {
     static ON: AtomicBool = AtomicBool::new(false);
     if ON.swap(true, Ordering::SeqCst) { return; }
     std::thread::spawn(move || {
-        let mut last = String::new();
+        let (mut last, mut seen) = (String::new(), None);
+        let (mut alone, mut trimmed): (Option<std::time::Instant>, bool) = (None, false);
         loop {
-            let (items, tip) = menu(&handle);
+            let g = jasktv_core::glance();
+            if asleep() {
+                seen = None;
+                let long = alone.get_or_insert_with(std::time::Instant::now).elapsed().as_secs();
+                if long >= 20 && start_anew(&handle, g.as_ref()) { return; }
+                // What starting took and nothing reads any more goes back to Windows.
+                if long >= 30 && !trimmed { trimmed = true; unsafe { SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX); } }
+            } else {
+                (alone, trimmed) = (None, false);
+                if g.is_some() && seen != g { seen = g.clone(); let g = g.clone(); handle.update(move |s: &mut State, _| s.pc = g); }
+            }
+            let (items, tip) = menu(g.as_ref());
             let now = format!("{items:?}");
+            let shown: Vec<String> = items.iter().filter_map(|i| match i { TrayItem::Action { label, enabled: false, .. } => Some(label.clone()), _ => None }).collect();
             if now != last {
                 if let Some(t) = TRAY.lock().unwrap().as_ref() {
                     t.set_menu(items);
                     t.set_tooltip(&tip);
+                    let says: Vec<&str> = g.iter().flat_map(|_| &shown).map(String::as_str).collect();
+                    eprintln!("by the clock: {}", says.join(" | "));
                     last = now;
                 }
             }
@@ -211,13 +269,13 @@ pub fn show(handle: &AppHandle<State>, on: bool) {
     let picture = match TrayIcon::from_png(include_bytes!("../assets/tray.png")) { Ok(p) => p, Err(e) => { eprintln!("jasktv: tray picture: {e}"); return; } };
     let app = handle.clone();
     let spec = TraySpec::new(ID, "jaskTV", picture).tooltip("jaskTV")
-        .menu(menu(handle).0);
+        .menu(menu(jasktv_core::glance().as_ref()).0);
     match Tray::new(spec, move |event| match event {
         TrayEvent::Activate { .. } => open(&app),
         TrayEvent::Menu(id) => picked(&app, id.as_str()),
         _ => {}
     }) {
-        Ok(t) => { *tray = Some(t); follow(handle.clone()); }
+        Ok(t) => { *tray = Some(t); NEWS.notify_all(); }
         Err(e) => eprintln!("jasktv: no icon by the clock: {e}"),
     }
 }

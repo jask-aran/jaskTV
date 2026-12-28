@@ -16,27 +16,32 @@ pub(crate) struct Manage {
     /// Counts the questions about the one showing: an answer about the other, or an older one, is dropped.
     asked: u32,
     due: f64,
-    note: Option<String>,
+    pub(crate) note: Option<String>,
+    note_until: f64,
     busy: bool,
     /// The folder being looked in, while one is chosen.
     folder: Option<Value>,
     path: TextEdit,
-    /// What wasn't identified, and what was looked for.
-    unknown: Option<Value>,
-    titles: Option<Value>,
-    look: TextEdit,
-    /// The title whose match is being chosen, and what TMDB has by that name.
-    fix: Option<Value>,
+    /// To be told what it is as soon as its files are there.
+    wrong: bool,
+    /// The film or show whose files are open, by its key in the library, and those files.
+    open: Option<(String, crate::model::Card)>,
+    files: Option<Value>,
+    /// What's being told what it is, and what TMDB has by that name.
+    fix: Option<Fix>,
     found: Option<Value>,
-    name: TextEdit,
+    pub(crate) name: TextEdit,
     /// What `/api/manage/server` said of this PC, for Settings' Server page.
     about: Option<Value>,
 }
 
+/// Files being told what they are: every part of what's open, or one.
+struct Fix { ids: Vec<String>, show: bool, manual: bool }
+
 impl Default for Manage {
     fn default() -> Self {
-        Manage { server: false, here: None, there: None, asked: 0, due: 0.0, note: None, busy: false, folder: None, path: TextEdit::new(""),
-            unknown: None, titles: None, look: TextEdit::new(""), fix: None, found: None, name: TextEdit::new(""), about: None }
+        Manage { server: false, here: None, there: None, asked: 0, due: 0.0, note: None, note_until: 0.0, busy: false, folder: None, path: TextEdit::new(""), 
+            open: None, files: None, fix: None, found: None, name: TextEdit::new(""), about: None, wrong: false }
     }
 }
 
@@ -48,7 +53,7 @@ impl Manage {
     pub(crate) fn turned_to(&mut self) { self.server = false; self.opened(); }
 
     /// Back closes what's open on the page first.
-    pub(crate) fn back(&mut self) -> bool { self.fix.take().is_some() | self.folder.take().is_some() }
+    pub(crate) fn back(&mut self) -> bool { self.folder.take().is_some() }
 
     fn state(&self) -> Option<&Value> { if self.server { self.there.as_ref() } else { self.here.as_ref() } }
 
@@ -65,13 +70,44 @@ impl State {
     pub(crate) fn follow_library(&mut self, now: f64, tx: &mut Tx) {
         let moving = self.manage.state().is_some_and(|v| v["scanning"] == true
             || v["downloads"]["items"].as_array().is_some_and(|l| l.iter().any(|i| i["state"] == "running")));
-        let every = if moving { 2.0 } else { 20.0 };
+        let every = if moving { 1.0 } else { 20.0 };
         if now >= self.manage.due {
             self.manage.due = now + every;
             self.load_manage();
         }
         tx.wake_after(std::time::Duration::from_secs_f64((self.manage.due - now).clamp(0.2, every)));
     }
+
+    /// What was said goes after a while.
+    pub(crate) fn said(&mut self, now: f64, tx: &mut Tx) {
+        if self.manage.note.is_none() { self.manage.note_until = 0.0; return; }
+        if self.manage.note_until == 0.0 { self.manage.note_until = now + 6.0; }
+        if now >= self.manage.note_until { self.manage.note = None; } else { tx.wake_after(std::time::Duration::from_secs_f64(self.manage.note_until - now + 0.02)); }
+    }
+
+    fn load_files(&mut self) {
+        let Some((key, _)) = self.manage.open.clone() else { return };
+        let at = self.manage.path(&format!("/title?key={}", enc(&key)));
+        net::get(&self.handle, &at, move |s: &mut State, r: Result<Value, String>, _| {
+            if !s.manage.open.as_ref().is_some_and(|o| o.0 == key) { return; }
+            s.manage.files = Some(r.ok().filter(|v| v["parts"].is_array()).unwrap_or_else(|| json!({ "parts": [] })));
+            if std::mem::take(&mut s.manage.wrong) { s.fix_all(); }
+        });
+    }
+
+    /// A library title's files, over whatever page it's on. `wrong`: to be told what it is at once.
+    pub(crate) fn open_files(&mut self, card: &crate::model::Card, wrong: bool) {
+        let key = match card.key.strip_prefix("own-") { Some(k) => k.to_string(), None => match card.tmdb { Some(t) => format!("{}:{t}", if card.show { "show" } else { "own" }), None => return } };
+        self.manage.opened();
+        self.manage.server = !self.keeps_library();
+        self.manage.wrong = wrong;
+        self.manage.open = Some((key, card.clone()));
+        self.load_files();
+    }
+
+    pub(crate) fn close_files(&mut self) { let m = &mut self.manage; (m.open, m.files, m.fix, m.found) = (None, None, None, None); }
+
+    pub(crate) fn files_open(&self) -> bool { self.manage.open.is_some() }
 
     /// The same for Settings' Server page.
     pub(crate) fn follow_server(&mut self, now: f64, tx: &mut Tx) {
@@ -118,10 +154,6 @@ impl State {
                 if s.manage.asked == asked { s.manage.there = Some(r.unwrap_or_else(|_| json!({ "error": "The home server didn't answer." }))); }
             });
         }
-        let path = self.manage.path("/titles");
-        net::get(&self.handle, &path, move |s: &mut State, r: Result<Value, String>, _| {
-            if let (true, Ok(v)) = (s.manage.asked == asked, r) { if v["titles"].is_array() { s.manage.unknown = Some(v); } }
-        });
     }
 
     fn show_library_of(&mut self, server: bool) {
@@ -134,17 +166,25 @@ impl State {
         self.manage.busy = true;
         self.manage.note = None;
         let (path, asked) = (self.manage.path(&format!("/{what}")), self.manage.asked);
-        let path_is_folder = matches!(what, "folder" | "scan" | "pair-code");
+        let path_is_folder = matches!(what, "folder" | "folder/remove" | "scan" | "pair-code");
         net::post_then(&self.handle, &path, body.to_string(), move |s: &mut State, r, tx| {
             s.manage.busy = false;
             if s.manage.asked != asked { return; }
             let v = r.unwrap_or_else(|_| json!({ "error": "That took too long to answer. It may still be done in a moment." }));
             // A folder that was added shows in the list, and that it's being looked through: nothing more to say.
-            s.manage.note = v["error"].as_str().or(v["note"].as_str().filter(|_| !path_is_folder)).map(str::to_string);
+            s.manage.note = v["error"].as_str().or(v["note"].as_str().filter(|n| !path_is_folder && !n.is_empty())).map(str::to_string);
+            s.manage.note_until = 0.0;
+            // What was open is something else now: it stays open.
+            if let (Some(key), Some((_, card))) = (v["key"].as_str(), s.manage.open.take()) {
+                s.manage.open = Some((key.to_string(), card));
+                s.manage.files = None;
+                s.load_files();
+                // The page of what it was isn't its any more.
+                if !s.open.is_empty() { let open = s.manage.open.take(); s.select(Dest::Library, tx); s.manage.open = open; }
+            }
             if v["error"].is_null() { s.load_owned(); s.load_library(); }
             s.manage.due = 0.0;
             tx.wake_after(std::time::Duration::from_millis(50));
-            if !s.manage.look.text.trim().is_empty() { s.look_in_library(); }
         });
     }
 
@@ -161,33 +201,54 @@ impl State {
         });
     }
 
-    fn look_in_library(&mut self) {
-        let q = self.manage.look.text.trim().to_string();
-        if q.is_empty() { self.manage.titles = None; return; }
-        let (at, asked) = (self.manage.path(&format!("/titles?q={}", enc(&q))), self.manage.asked);
-        net::get(&self.handle, &at, move |s: &mut State, r: Result<Value, String>, _| {
-            if s.manage.asked == asked && s.manage.look.text.trim() == q { s.manage.titles = r.ok().filter(|v| v["titles"].is_array()); }
-        });
-    }
-
-    fn start_fix(&mut self, title: Value) {
-        self.manage.name = TextEdit::new(str_of(&title, "guess"));
-        self.manage.fix = Some(title);
+    /// Tells `parts` of what's open what they are: all of them, or one.
+    fn start_fix(&mut self, only: Option<&str>) {
+        let m = &mut self.manage;
+        let Some(parts) = m.files.as_ref().and_then(|f| f["parts"].as_array()) else { return };
+        let parts: Vec<&Value> = parts.iter().filter(|p| only.is_none_or(|id| p["id"] == id)).collect();
+        let Some(first) = parts.first() else { return };
+        let fix = Fix { ids: parts.iter().map(|p| str_of(p, "id").to_string()).collect(), show: m.open.as_ref().is_some_and(|(k, _)| k.starts_with("show:")), manual: parts.iter().any(|p| p["manual"] == true) };
+        m.name = TextEdit::new(str_of(first, "guess"));
+        m.fix = Some(fix);
         self.find_match();
     }
 
+    fn fix_all(&mut self) { self.start_fix(None); }
+
     fn find_match(&mut self) {
-        let Some(t) = &self.manage.fix else { return };
-        let (id, show, q) = (str_of(t, "id").to_string(), t["show"] == true, self.manage.name.text.trim().to_string());
+        let Some(f) = &self.manage.fix else { return };
+        let (ids, show, q) = (f.ids.clone(), f.show, self.manage.name.text.trim().to_string());
         if q.is_empty() { return; }
         self.manage.found = None;
         let at = self.manage.path(&format!("/find?show={}&q={}", u8::from(show), enc(&q)));
         net::get(&self.handle, &at, move |s: &mut State, r: Result<Value, String>, _| {
-            if s.manage.fix.as_ref().is_some_and(|t| str_of(t, "id") == id) && s.manage.name.text.trim() == q {
+            if s.manage.fix.as_ref().is_some_and(|f| f.ids == ids) && s.manage.name.text.trim() == q {
                 s.manage.found = Some(r.unwrap_or_else(|_| json!({ "error": "TMDB didn’t answer. Try again in a moment." })));
             }
         });
     }
+
+    /// The files are chosen in Windows' own window.
+    fn show_in_folder(&mut self, path: &str, open: bool) {
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let what = if open { format!("\"{path}\"") } else { format!("/select,\"{path}\"") };
+            if let Err(e) = std::process::Command::new("explorer.exe").raw_arg(what).spawn() { self.manage.note = Some(format!("Windows didn’t open it: {e}")); }
+        }
+        let _ = (path, open);
+    }
+}
+
+/// What's said about something just done, over the page: nothing on it moves for that.
+pub(super) fn notice(s: &State, w: f32) -> Option<El> {
+    let note = s.manage.note.as_ref()?;
+    let wide = (w - 48.0).min(440.0);
+    Some(row().key("library-notice").pin(Some(((w + page_start() - wide) * 0.5).max(24.0)), None, None, Some(28.0 + foot())).w(wide).justify_center()
+        .child(glass_menu(row().shrink().min_w(0.0).gap(12.0).items_center().radius(16.0).pl(16.0).pr(8.0).py(8.0), 24.0, 0.6)
+            .child(label(note.clone(), 13.5, 500.0, c(INK)).wrap().shrink())
+            .child(el().key("library-notice-close").size(32.0, 32.0).radius(16.0).center().cursor(Cursor::Pointer).hover_fill(white(0.12)).help("Dismiss").tv()
+                .on_press(|s: &mut State| s.manage.note = None).child(icon(&icons::CLOSE, 13.0).color(white(0.8))))))
 }
 
 /// How the library stands, under the page's name in a phone's list.
@@ -198,7 +259,7 @@ fn counted(v: &Value) -> String {
     match files { 0 => "No films or shows yet".into(), 1 => "1 file".into(), _ if matched == files => format!("{files} files, all identified"), _ => format!("{files} files, {matched} identified") }
 }
 
-pub(super) fn page(s: &State, w: f32) -> Vec<El> {
+pub(super) fn page(s: &State) -> Vec<El> {
     let m = &s.manage;
     let Some(here) = &m.here else { return vec![card(vec![inset(small("Loading…"))])] };
     let mut out = Vec::new();
@@ -217,23 +278,17 @@ pub(super) fn page(s: &State, w: f32) -> Vec<El> {
             button("library-to-server", "Home server", |s, tx| s.show_settings_page(Some(settings::Page::Server), tx)))]));
         return out;
     }
-    if let Some(n) = &m.note {
-        out.push(row().key("library-note").w_full().radius(12.0).px(14.0).py(10.0).gap(10.0).items_center().fill(white(0.08))
-            .child(icon(&icons::INFO, 17.0).color(white(0.7))).child(label(n.clone(), 13.0, 500.0, c(INK)).wrap().grow(1.0).shrink()));
-    }
     let Some(v) = m.state() else { out.push(card(vec![inset(small("Loading…"))])); return out };
     if let Some(e) = v["error"].as_str() { out.push(card(vec![setting(e, None, button("library-again", "Try again", |s, _| s.manage.due = 0.0))])); return out; }
-    if let Some(t) = &m.fix { out.push(fixing(s, t, w)); return out; }
     out.push(folders(s, v));
-    if v["tmdb"] == false { out.push(card(vec![needs_key()])); }
-    if v["files"].as_i64().unwrap_or(0) > 0 { out.extend(matches(s)); }
+    if v["tmdb"] == false && (v["files"] == 0 || v["matched"].as_i64() < v["files"].as_i64()) { out.push(card(vec![needs_key()])); }
     if let Some(d) = downloads(s, v) { out.push(d); }
     if let Some(d) = services(v) { out.push(d); }
     out
 }
 
 /// Over the Library tab's films while they can't be named.
-pub(super) fn nameless(s: &State) -> Option<El> { s.manage.here.as_ref().filter(|v| v["tmdb"] == false).map(|_| el().w_full().max_w(640.0).child(card(vec![needs_key()]))) }
+pub(super) fn nameless(s: &State) -> Option<El> { s.manage.here.as_ref().filter(|v| v["tmdb"] == false && v["matched"].as_i64() < v["files"].as_i64()).map(|_| el().w_full().max_w(640.0).child(card(vec![needs_key()]))) }
 
 fn needs_key() -> El {
     setting("Films and shows can’t be identified yet", Some("That needs a TMDB key, which is free"), button("library-tmdb", "Add a key", |s, tx| s.open_settings(settings::Page::Sources, tx)))
@@ -303,7 +358,7 @@ pub(super) fn this_pc(s: &State) -> Vec<El> {
         rows.push(setting(str_of(&of[0], "playlist"), Some(&says), el()));
     }
     if !rows.is_empty() {
-        rows.push(setting("Get them again now", s.manage.note.as_deref().or(Some("They’re kept up to date on their own")), button("lists-now", "Refresh", |s, _| s.manage("refresh-lists", json!({})))));
+        rows.push(setting("Get them again now", Some("They’re kept up to date on their own"), button("lists-now", "Refresh", |s, _| s.manage("refresh-lists", json!({})))));
         out.push(section("Playlists", rows));
     }
     let known: Vec<El> = [("films", "Films"), ("shows", "TV shows")].iter().filter_map(|(k, name)| {
@@ -333,7 +388,7 @@ fn torrents(s: &State, v: &Value) -> El {
         let on = s.manage.about.as_ref().is_some_and(|a| a["torrents"]["on"] == true);
         s.manage(if on { "torrents/off" } else { "torrents/on" }, json!({}));
     }))];
-    if on && note.is_empty() { rows.push(setting("Try the starter sites again", s.manage.note.as_deref().or(Some("The ones that work from here are kept")), button("starter-sites", "Try", |s, _| s.manage("trackers", json!({}))))); }
+    if on && note.is_empty() { rows.push(setting("Try the starter sites again", Some("The ones that work from here are kept"), button("starter-sites", "Try", |s, _| s.manage("trackers", json!({}))))); }
     section("Torrents", rows)
 }
 
@@ -374,7 +429,12 @@ fn folders(s: &State, v: &Value) -> El {
                 .child(button(format!("folder-keep-{path}"), "Cancel", |s, _| s.settings_remove = None))
                 .child(main_button(format!("folder-gone-{path}"), "Stop using", move |s, _| { s.settings_remove = None; s.manage("folder/remove", json!({ "path": path })); })));
         }
-        setting(&path, Some(kind), button(format!("folder-keep-{path}"), "Remove", move |s, _| s.settings_remove = Some(id.clone())))
+        let n = f["files"].as_i64().unwrap_or(0);
+        let sub = if f["away"] == true { format!("{kind}. This folder can’t be reached right now, so what was in it is kept as it was.") }
+            else if n == 0 { kind.to_string() } else { format!("{kind}, {} {}, {}", n, if n == 1 { "file" } else { "files" }, bytes_text(f["size"].as_f64().unwrap_or(0.0))) };
+        let mut end = row().gap(8.0);
+        if cfg!(windows) && !m.server { let path = path.clone(); end = end.child(button(format!("folder-open-{path}"), "Open", move |s, _| s.show_in_folder(&path, true))); }
+        setting(&path, Some(&sub), end.child(button(format!("folder-keep-{path}"), "Remove", move |s, _| s.settings_remove = Some(id.clone()))))
     }).collect();
     match &m.folder {
         Some(at) => rows.push(choosing(s, at)),
@@ -387,15 +447,14 @@ fn folders(s: &State, v: &Value) -> El {
     if !list.is_empty() {
         let scanned = v["scanned"].as_i64().unwrap_or(0);
         let (now, scanning) = (counted(v), v["scanning"] == true);
-        let sub = if scanning { Some(match str_of(v, "progress") { "" => "Looking through the folders…", p => p }.to_string()) }
-            else { ago(scanned / 1000).map(|t| format!("Last looked {t}. It looks again every half hour.")) };
-        rows.push(setting(&now, sub.as_deref(), if scanning { el() } else { button("library-scan", "Look now", |s, _| s.manage("scan", json!({}))) }));
         let n = |k: &str| v[k].as_i64().unwrap_or(0);
-        if n("files") > 0 {
-            rows.push(setting("Skip intro and credits", Some(&if v["skips_tools"] != true { "Finding them needs ffmpeg on that computer".to_string() }
-                else if n("skips_checked") < n("files") { format!("Listening for them: {} of {} files", n("skips_checked"), n("files")) }
-                else { format!("Found {} intros and {} credits", n("intros"), n("credits")) }), el()));
-        }
+        let sub = if scanning { match str_of(v, "progress") { "" => "Looking through the folders…", p => p }.to_string() } else {
+            let skips = if n("files") == 0 { String::new() } else if v["skips_tools"] != true { " Skipping intros needs ffmpeg on that computer.".into() }
+                else if n("skips_checked") < n("files") { format!(" Listening for intros and credits: {} of {} files.", n("skips_checked"), n("files")) }
+                else { format!(" {} intros and {} credits can be skipped.", n("intros"), n("credits")) };
+            format!("Looked {}.{skips}", since(scanned))
+        };
+        rows.push(setting(&if scanning { "Looking for new files".to_string() } else { now }, Some(&sub), if scanning { el() } else { button("library-scan", "Look for new files", |s, _| s.manage("scan", json!({}))) }));
     }
     let mut rows = section("Folders", rows);
     // Said once there's something it applies to.
@@ -432,68 +491,98 @@ fn choosing(s: &State, at: &Value) -> El {
     inset(out.child(end.child(button("folder-cancel", "Cancel", |s, _| { s.manage.folder = None; s.manage.note = None; }))))
 }
 
-/// A film or show of the library, with its match to change.
-fn title_row(t: &Value) -> El {
-    let (known, show, files) = (t["known"] == true, t["show"] == true, t["files"].as_i64().unwrap_or(1));
-    let path = str_of(t, "path");
-    let file = path.rsplit(['\\', '/']).next().unwrap_or(path);
-    let name = match t["year"].as_i64() { Some(y) => format!("{} ({y})", str_of(t, "title")), None => str_of(t, "title").to_string() };
-    let sub = if show { format!("{files} episode{}", if files == 1 { "" } else { "s" }) } else { file.to_string() };
-    let key = format!("fix-{}", str_of(t, "id"));
-    let t = t.clone();
-    setting(&name, Some(&sub), button(key, if known { "Change" } else { "Choose" }, move |s, _| s.start_fix(t.clone())))
+/// A film's or show's files, over the page it was opened from: what they are, and putting that right.
+pub(super) fn files_panel(s: &State, w: f32) -> Option<El> {
+    let (key, card) = s.manage.open.as_ref()?;
+    // As the library has it now: it may have been changed here.
+    let card = s.library.as_ref().and_then(|l| l.owned.iter().find(|c| c.key.strip_prefix("own-") == Some(key.as_str()))).unwrap_or(card);
+    let wide = (w - 32.0).min(660.0);
+    let files: Vec<&Value> = s.manage.files.as_ref().and_then(|f| f["parts"].as_array()).into_iter().flatten().flat_map(|p| p["files"].as_array().into_iter().flatten()).collect();
+    let size: f64 = files.iter().filter_map(|f| f["size"].as_f64()).sum();
+    let what = match (card.show, files.len()) { (_, 0) => String::new(), (true, 1) => "1 episode".into(), (true, n) => format!("{n} episodes"), (_, 1) => "1 file".into(), (_, n) => format!("{n} copies") };
+    let mut name = col().grow(1.0).shrink().min_w(0.0).gap(5.0).child(label(card.title.clone(), 20.0, 700.0, c(INK)).wrap().max_lines(2));
+    if !what.is_empty() { name = name.child(label(format!("{what}, {}", bytes_text(size)), 13.0, 400.0, white(0.6))); }
+    if card.tmdb.is_none() { name = name.child(label("Not identified yet", 13.0, 600.0, c(0xF2C265))); }
+    let head = row().w_full().gap(16.0).items_center().child(art(s, card.poster.as_deref(), "w185", el().w(56.0).h(84.0).clip_rounded(8.0).fill(white(0.08)))).child(name)
+        .child(el().key("files-close").size(36.0, 36.0).radius(18.0).center().cursor(Cursor::Pointer).fill(white(0.08)).hover_fill(white(0.16)).help("Close").tv().on_press(|s: &mut State| s.close_files())
+            .child(icon(&icons::CLOSE, 14.0).color(Color::WHITE)));
+    let body = col().key("files-panel").w(wide).padding(if compact() { 16.0 } else { 22.0 }).gap(18.0).radius(20.0).max_h_frac(0.86).min_h(0.0).shrink().scroll(ScrollSpec::default())
+        .child(head).child(opened(s, card.show, card.tmdb.is_some(), wide - if compact() { 32.0 } else { 44.0 }));
+    let panel = crate::components::glass_sheet(body, 32.0, 0.62).role("dialog").label("Files").modal(true, |s: &mut State| s.close_files()).directional_focus().on_background_press(|_: &mut State| {});
+    Some(el().key("files-shade").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(black(0.55)).instant_entrances().on_press(|s: &mut State| s.close_files())
+        .child(col().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center().child(panel)))
 }
 
-fn matches(s: &State) -> Vec<El> {
+/// The files, and what can be done about them.
+fn opened(s: &State, show: bool, known: bool, w: f32) -> El {
     let m = &s.manage;
-    let mut out = Vec::new();
-    if let Some(u) = m.unknown.as_ref().filter(|_| m.state().is_none_or(|v| v["scanning"] != true)).filter(|u| u["titles"].as_array().is_some_and(|l| !l.is_empty())) {
-        let list = u["titles"].as_array().unwrap();
-        let all = u["all"].as_u64().unwrap_or(0) as usize;
-        let mut rows: Vec<El> = list.iter().map(title_row).collect();
-        if all > list.len() { rows.push(inset(small(format!("And {} more, as these are done.", all - list.len())))); }
-        out.push(section("Not identified", rows));
+    let mut out = col().key("title-open").w_full().gap(14.0);
+    if let Some(f) = &m.fix { return out.child(fixing(s, f, w)); }
+    let Some(parts) = m.files.as_ref().and_then(|f| f["parts"].as_array()) else { return out.child(small("Loading…")) };
+    if parts.is_empty() { return out.child(small("None of its files are in jaskTV’s own folders.")); }
+    let here = cfg!(windows) && !m.server;
+    let first = parts.first().and_then(|p| p["files"][0]["path"].as_str()).unwrap_or("").to_string();
+    let mut acts = row().w_full().flex_wrap().gap(8.0).child(button("title-fix", if !known { "Choose what it is" } else if show { "Not this show?" } else { "Not this film?" }, |s, _| s.fix_all()));
+    if here { acts = acts.child(button("title-folder", "Show in folder", move |s, _| s.show_in_folder(&first, false))); }
+    // Each copy of a film has its own, beside it.
+    if show || parts.len() == 1 { out = out.child(acts); }
+    // A show in several parts (names that say different things), or a film's copies: each can be something else.
+    for p in parts {
+        let mut lines = col().w_full().gap(if show { 1.0 } else { 0.0 });
+        if show && parts.len() > 1 {
+            let id = str_of(p, "id").to_string();
+            lines = lines.child(row().w_full().gap(10.0).items_center().pb(4.0).child(label(format!("Named “{}”", str_of(p, "guess")), 12.5, 600.0, white(0.7)).truncate().grow(1.0).shrink())
+                .child(button(format!("part-fix-{id}"), "Not this show?", move |s, _| s.start_fix(Some(&id)))));
+        }
+        for f in p["files"].as_array().into_iter().flatten() {
+            let which = match (f["season"].as_i64(), f["episode"].as_i64()) { (Some(0), Some(e)) => format!("Special {e}"), (Some(a), Some(b)) => format!("S{a} E{b}"), (Some(0), None) => "Special".into(), _ => String::new() };
+            let name = f["title"].as_str().unwrap_or_else(|| str_of(f, "name"));
+            let mut line = row().w_full().min_h(26.0).gap(12.0).items_center();
+            if show { line = line.child(label(which, 12.0, 600.0, white(0.6)).w(68.0).truncate()); }
+            line = line.child(if show { label(name, 12.5, 400.0, c(0xD8D8D8)).truncate().grow(1.0).shrink() } else { label(name, 12.5, 400.0, c(0xD8D8D8)).wrap().grow(1.0).shrink() })
+                .child(label(bytes_text(f["size"].as_f64().unwrap_or(0.0)), 12.0, 400.0, white(0.5)));
+            if !show && parts.len() > 1 {
+                let (id, path) = (str_of(p, "id").to_string(), str_of(f, "path").to_string());
+                if here { line = line.child(button(format!("copy-folder-{id}"), "Show in folder", move |s, _| s.show_in_folder(&path, false))); }
+                line = line.py(4.0).child(button(format!("copy-fix-{id}"), "Not this film?", move |s, _| s.start_fix(Some(&id))));
+            }
+            lines = lines.child(line);
+        }
+        out = out.child(lines);
     }
-    let mut rows = vec![entry(text_field(&m.look, "library-look", "A title or file name", |s| &mut s.manage.look), button("library-find", "Find", |s, _| s.look_in_library()))];
-    if let Some(list) = m.titles.as_ref().and_then(|t| t["titles"].as_array()) {
-        if list.is_empty() { rows.push(inset(small("Nothing by that name in this library."))); }
-        rows.extend(list.iter().map(title_row));
-    }
-    out.push(section("Shown as the wrong film or show?", rows));
     out
 }
 
-/// Choosing what a film or show is, from TMDB's by that name.
-fn fixing(s: &State, t: &Value, w: f32) -> El {
-    let (show, id) = (t["show"] == true, str_of(t, "id").to_string());
-    let path = str_of(t, "path");
-    let mut rows = vec![setting(&format!("What is “{}”?", str_of(t, "guess")), Some(path), button("fix-cancel", "Cancel", |s, _| s.manage.fix = None)),
-        entry(text_field(&s.manage.name, "fix-name", if show { "Name of the show" } else { "Name of the film" }, |s| &mut s.manage.name), button("fix-search", "Search", |s, _| s.find_match()))];
-    if t["manual"] == true {
-        let id = id.clone();
-        rows.push(setting("You chose this one yourself", None, button("fix-undo", "Let jaskTV choose", move |s, _| { s.manage.fix = None; s.manage("unmatch", json!({ "id": id })); })));
+/// Choosing what something is, from TMDB's films or shows by that name.
+fn fixing(s: &State, fix: &Fix, w: f32) -> El {
+    let mut top = row().w_full().gap(10.0).items_center().child(text_field(&s.manage.name, "fix-name", if fix.show { "Name of the show" } else { "Name of the film" }, |s| &mut s.manage.name))
+        .child(button("fix-search", "Search", |s, _| s.find_match()));
+    if w > 420.0 { top = top.child(button("fix-cancel", "Cancel", |s, _| s.manage.fix = None)); }
+    let mut out = col().w_full().gap(14.0).child(label(if fix.show { "Which show is it?" } else { "Which film is it?" }, 14.0, 600.0, c(INK))).child(top);
+    if fix.manual {
+        let ids = fix.ids.clone();
+        out = out.child(row().w_full().gap(12.0).items_center().child(small("You chose what it is now.").shrink()).child(button("fix-undo", "Let jaskTV choose", move |s, _| { s.manage.fix = None; s.manage("unmatch", json!({ "ids": ids })); })));
     }
-    rows.push(inset(match &s.manage.found {
+    out.child(match &s.manage.found {
         None => small("Looking on TMDB…"),
         Some(f) if f["error"].is_string() => small(str_of(f, "error")),
         Some(f) => match f["found"].as_array().filter(|l| !l.is_empty()) {
             None => small("Nothing by that name on TMDB. Try fewer words."),
             Some(list) => {
-                let (gap, inner) = (12.0, w - 32.0);
-                let across = ((inner + gap) / (112.0 + gap)).floor().max(2.0);
-                let each = ((inner - gap * (across - 1.0)) / across).floor();
+                let gap = 12.0;
+                let across = ((w + gap) / (104.0 + gap)).floor().max(2.0);
+                let each = ((w - gap * (across - 1.0)) / across).floor();
                 row().w_full().flex_wrap().gap(gap).children(list.iter().map(|f| {
-                    let (id, tmdb, kind) = (id.clone(), str_of(f, "tmdb").to_string(), if show { "episode" } else { "movie" });
-                    col().key(format!("fix-to-{tmdb}")).w(each).gap(6.0).cursor(Cursor::Pointer).hover_brightness(1.15)
-                        .on_press(move |s: &mut State| { s.manage.fix = None; s.manage("match", json!({ "id": id, "kind": kind, "tmdb": tmdb })); })
+                    let (ids, tmdb, kind) = (fix.ids.clone(), str_of(f, "tmdb").to_string(), if fix.show { "episode" } else { "movie" });
+                    col().key(format!("fix-to-{tmdb}")).w(each).gap(6.0).radius(10.0).cursor(Cursor::Pointer).hover_brightness(1.15).tv()
+                        .on_press(move |s: &mut State| { s.manage.fix = None; s.manage("match", json!({ "ids": ids, "kind": kind, "tmdb": tmdb })); })
                         .child(art(s, f["poster"].as_str(), "w342", el().w(each).h(each * 1.5).clip_rounded(10.0).fill(white(0.08))))
                         .child(label(str_of(f, "title"), 12.5, 600.0, c(INK)).truncate())
                         .children(f["year"].as_str().map(|y| label(y, 12.0, 400.0, white(0.55))))
                 }))
             }
         },
-    }));
-    card(rows)
+    })
 }
 
 /// What the server saved for your devices. This device's own are on the Library tab.
@@ -538,4 +627,51 @@ fn services(v: &Value) -> Option<El> {
             button("starter-sites", "Add starter sites", |s, _| s.manage("trackers", json!({})))));
     }
     Some(section("Torrents", rows))
+}
+
+/// How this PC stands, in a line: under its name in the sidebar.
+pub(super) fn pc_line(s: &State) -> String {
+    let Some(p) = &s.pc else { return String::new() };
+    let playing = p["playing"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let devices = p["devices"].as_array().map_or(0, Vec::len);
+    if let Some(l) = p["looking"].as_str().filter(|l| !l.is_empty()) { return l.to_string(); }
+    match (playing, devices) {
+        ([one], _) => format!("{} is watching", str_of(one, "on")),
+        ([_, ..], _) => format!("{} devices are watching", playing.len()),
+        _ if p["account"] != true => "Not signed in".into(),
+        _ if p["shared"] != true => "Only for this PC".into(),
+        (_, 0) => "Ready for your TV and phone".into(),
+        (_, 1) => "1 device connected".into(),
+        (_, n) => format!("{n} devices connected"),
+    }
+}
+
+/// What the sidebar's This PC opens: who uses it, what's in it, and the few things done from here.
+pub(super) fn pc_panel(s: &State) -> El {
+    let none = Value::Null;
+    let p = s.pc.as_ref().unwrap_or(&none);
+    let playing = p["playing"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let mut who = col().w_full().gap(10.0);
+    let devices: Vec<&str> = p["devices"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    for d in &devices {
+        let what = playing.iter().find(|x| x["on"] == *d).map_or("Connected".to_string(), |x| format!("Watching {}", str_of(x, "title")));
+        who = who.child(row().w_full().gap(10.0).items_center().child(el().size(8.0, 8.0).radius(4.0).fill(c(0x7BD88F)))
+            .child(col().grow(1.0).shrink().min_w(0.0).gap(1.0).child(label(*d, 13.5, 600.0, c(INK)).truncate()).child(label(what, 12.0, 400.0, c(DIM)).truncate())));
+    }
+    if devices.is_empty() {
+        who = who.child(label(if p["account"] != true { "Sign in, and your TV and phone can play what’s on this PC." } else if p["shared"] != true { "Your TV and phone can’t use this PC: sharing is off." }
+            else { "Open jaskTV on your TV or phone, and it finds this PC." }, 13.0, 400.0, c(DIM)).wrap());
+    }
+    let (films, shows) = (p["titles"]["films"].as_i64().unwrap_or(0), p["titles"]["shows"].as_i64().unwrap_or(0));
+    let has = match (films, shows) { (0, 0) => "No films or shows of your own yet".into(), _ => format!("{films} film{} and {shows} show{}", if films == 1 { "" } else { "s" }, if shows == 1 { "" } else { "s" }) };
+    let act = |key: &'static str, face: &'static rune::Icon, name: &str, go: fn(&mut State, &mut Tx)| row().key(key).w_full().h(38.0).radius(10.0).px(10.0).gap(12.0).items_center().cursor(Cursor::Pointer).hover_fill(white(0.09)).focusable(true).press_on_return().focus_fill(white(0.12))
+        .on_press(move |s: &mut State, tx: &mut Tx| { s.pc_open = false; go(s, tx) }).child(icon(face, 17.0).color(c(0xC8C8C8))).child(label(name, 13.5, 500.0, c(INK)).truncate());
+    glass_menu(col().key("pc-panel").anchored_fit("server", Side::Right, Align::End, 18.0).anchored_margin(12.0).w(300.0).padding(10.0).gap(8.0).radius(18.0), 32.0, 0.55)
+        .role("dialog").label("This PC").modal(true, |s: &mut State| s.pc_open = false).on_background_press(|_: &mut State| {})
+        .child(col().w_full().px(10.0).pt(8.0).pb(6.0).gap(14.0).child(label("This PC", 16.0, 700.0, Color::WHITE)).child(who))
+        .child(el().mx(10.0).h(1.0).fill(white(0.09)))
+        .child(col().w_full().px(10.0).pt(4.0).gap(8.0).child(label(p["looking"].as_str().filter(|l| !l.is_empty()).map_or(has, str::to_string), 13.0, 400.0, c(DIM)).truncate()))
+        .child(col().w_full().child(act("pc-scan", &icons::SEARCH, "Look for new files", |s, _| s.manage("scan", json!({}))))
+            .child(act("pc-library", &icons::SERVER, "Your library", |s, tx| s.select(Dest::Library, tx)))
+            .child(act("pc-server", &icons::GEAR, "Server settings", |s, tx| s.open_settings(settings::Page::Server, tx))))
 }

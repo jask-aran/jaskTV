@@ -28,7 +28,19 @@ pub(super) fn answer(core: &Core, parts: &[&str], query: &HashMap<String, String
             let (titles, all) = core.media.as_ref().map(|m| m.titles(q, 40)).unwrap_or_default();
             json!({ "titles": titles, "all": all })
         }
+        (["title"], None) => core.media.as_ref().map(|m| m.holding(query.get("key").map_or("", String::as_str))).unwrap_or_default(),
         (["find"], None) => find(core, query),
+        // Several files at once: every copy of a film, every part of a show. The answer says what they are now.
+        ([what @ ("match" | "unmatch")], Some(form)) if form["ids"].is_array() => {
+            let get = |k: &str| form[k].as_str().unwrap_or("").to_string();
+            let ids: Vec<&str> = form["ids"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+            for id in &ids {
+                let one = HashMap::from([("id".to_string(), id.to_string()), ("kind".into(), get("kind")), ("tmdb".into(), get("tmdb"))]);
+                if let Err(e) = core.admin_action(&[*what], &one) { return json!({ "error": e }); }
+            }
+            if *what == "unmatch" { core.spawn_scan(); }
+            json!({ "note": "", "key": ids.first().and_then(|id| core.media.as_ref()?.key_of(id)) })
+        }
         // Each is tried from here before it's kept: longer than anyone's request waits.
         (["trackers"], Some(_)) => {
             let services = core.services.clone();

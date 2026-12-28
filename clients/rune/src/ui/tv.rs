@@ -222,6 +222,7 @@ pub(super) fn field_hint(s: &State, key: &str) -> &'static str {
         "jellyfin-user" => "Jellyfin username",
         "jellyfin-password" => "Jellyfin password",
         "addon-address" => "https://…/manifest.json",
+        "fix-name" => "Its name",
         "tmdb-key" => "Paste your TMDB key",
         "omdb-key" => "Paste your OMDB key",
         "pair-code" => "Pairing code",
@@ -292,6 +293,7 @@ fn system_field(s: &State, hint: &str) -> El {
         "jellyfin-user" => (&s.jellyfin_user, |s: &mut State| &mut s.jellyfin_user),
         "jellyfin-password" => (&s.jellyfin_password, |s: &mut State| &mut s.jellyfin_password),
         "addon-address" => (&s.addon_edit, |s: &mut State| &mut s.addon_edit),
+        "fix-name" => (&s.manage.name, |s: &mut State| &mut s.manage.name),
         "tmdb-key" => (&s.tmdb_key_edit, |s: &mut State| &mut s.tmdb_key_edit),
         "omdb-key" => (&s.omdb_key_edit, |s: &mut State| &mut s.omdb_key_edit),
         "pair-code" => (&s.pair_code_edit, |s: &mut State| &mut s.pair_code_edit),
@@ -487,6 +489,7 @@ pub(super) fn tv_context_menu(s: &State, w: f32, _h: f32) -> El {
             crate::TvContextAction::LiveChannel(_) => (&icons::PLAY, "Watch live".to_string()),
             crate::TvContextAction::LivePast { .. } => (&icons::PLAY, "Start from the beginning".to_string()),
             crate::TvContextAction::LiveRemind(r) => (&icons::BELL, if s.reminded(&r.id) { format!("Cancel reminder: {}", r.title) } else { format!("Remind me: {}", r.title) }),
+            crate::TvContextAction::Files(_) => (&icons::FOLDER, "Files, and what this is".to_string()),
             crate::TvContextAction::TitleEpisodeSources { .. } => {
                 (&icons::LAYERS, "Choose sources".to_string())
             }

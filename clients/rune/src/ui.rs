@@ -1818,6 +1818,11 @@ fn browse(s: &State, w: f32, h: f32) -> El {
         root = root.child(el().key("syncing-catch").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).on_press(|s: &mut State| s.syncing_open = false))
             .child(syncing::panel(s));
     }
+    if s.pc_open && desktop_layout() {
+        root = root.child(el().key("pc-catch").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).on_press(|s: &mut State| s.pc_open = false)).child(manage::pc_panel(s));
+    }
+    if let Some(p) = manage::files_panel(s, w) { root = root.child(p); }
+    if let Some(n) = manage::notice(s, w) { root = root.child(n); }
     // The show-wide Sources overview sits under the per-episode sheet: shown only while that sheet
     // is closed, so picking an episode (or dismissing its sheet) moves between the two. The season
     // download picker is a mode of this same dialog (`show_season_download_open`), not a second one.
@@ -2944,7 +2949,7 @@ fn server_labels(s: &State) -> (&str, String) {
     match &s.server {
         ServerState::Unavailable => ("Your server", "Status unavailable".into()),
         // Signed out, nobody is looked for.
-        ServerState::Offline | ServerState::Checking if own => ("This PC", "Runs everything itself".into()),
+        ServerState::Offline | ServerState::Checking if own => ("This PC", manage::pc_line(s)),
         ServerState::Checking => ("Your server", "Looking…".into()),
         ServerState::Offline => ("No server", "Everything runs on this device".into()),
         ServerState::Refused(name) => (name, "No longer accepts this device. Pair it again in Settings".into()),
@@ -3023,7 +3028,7 @@ fn server_row(s: &State) -> El {
     // A device being set up may not have heard of it yet.
     let name = if s.syncing.settling && matches!(s.server, ServerState::Offline) { "Your server".to_string() } else { name };
     let row = row().key("server").grow(1.0).min_w(0.0).h(SERVER_H).radius(14.0).px(6.0).gap(8.0).items_center().hover_fill(white(0.08))
-        .help("Server status").focusable(true).press_on_return().no_focus_ring().focus_fill(white(0.16)).tv()
+        .help(if s.keeps_library() { "This PC" } else { "Server" }).focusable(true).press_on_return().no_focus_ring().focus_fill(white(0.16)).tv()
         .on_hover_change(|s: &mut State, over, _| s.server_hover = over)
         .on_focus_change(|s: &mut State, on, _| s.server_hover = on)
         .child(el().size(28.0, 28.0)
@@ -3031,8 +3036,13 @@ fn server_row(s: &State) -> El {
             .child(el().absolute(20.0, 20.0).size(11.0, 11.0).radius(5.5).fill(c(0x151517)).center().child(el().size(7.0, 7.0).radius(3.5).fill(dot))))
         .child(col().grow(1.0).shrink().gap(2.0)
             .child(label(name, 13.0, 500.0, c(0xF0F0F0)).truncate())
-            .child(label(sub, 11.0, 400.0, white(0.55)).truncate()));
-    if busy || s.syncing_open { row.cursor(Cursor::Pointer).on_press(|s: &mut State, tx: &mut Tx| { s.syncing_open = !s.syncing_open; tx.instant(); }) } else { row }
+            .children((!sub.is_empty()).then(|| label(sub, 11.0, 400.0, white(0.55)).truncate())));
+    let own = s.keeps_library();
+    row.cursor(Cursor::Pointer).fill(white(if s.pc_open || s.syncing_open { 0.12 } else { 0.0 })).on_press(move |s: &mut State, tx: &mut Tx| {
+        if busy || s.syncing_open { s.syncing_open = !s.syncing_open; tx.instant(); }
+        else if own { s.pc_open = !s.pc_open; tx.instant(); }
+        else { s.server_hover = false; s.open_settings(settings::Page::Server, tx); }
+    })
 }
 
 // ---- cards ----------------------------------------------------------------------------------------------------
@@ -3367,6 +3377,8 @@ fn media_card(s: &State, card: &Card, width: f32, key: String, line: Option<&str
     // and floated over the poster): playback state reads in the caption line under the card,
     // with the progress bar along the foot of the art.
     let mut adorn = opts.adorn;
+    let files_here = card.mine && s.dest == Dest::Library && desktop_layout() && matches!(opts.kind, CardKind::Poster);
+    adorn.owned &= !files_here;
     if continue_item.is_none() && watching.is_none() && discover.is_none() {
         adorn.downloaded = s.downloaded_title(card.show, card.tmdb);
         adorn.downloading = s.downloading_title(card.show, card.tmdb);
@@ -3518,6 +3530,13 @@ fn media_card(s: &State, card: &Card, width: f32, key: String, line: Option<&str
     if can_save {
         surface = surface.child(card_watchlist_action(s, &target, &key)
             .pin(None, Some(top + height - if tv { 29.0 } else { 34.0 }), Some(if tv { 5.0 } else { 6.0 }), None));
+    }
+    // In the place of the tick, which says nothing in the library. Everywhere else they're in the card's menu.
+    if files_here {
+        let card = target.clone();
+        surface = surface.child(el().key(format!("{key}-files")).size(26.0, 26.0).radius(13.0).center().fill(black(0.58)).border(1.0, white(0.28)).hover_fill(white(0.24)).cursor(Cursor::Pointer)
+            .help("Files, and what this is").on_press(move |s: &mut State| s.open_files(&card, false)).child(icon(&icons::FOLDER, 14.0).color(c(INK)))
+            .pin(Some(6.0), Some(top + height - 34.0), None, None));
     }
     if let Some(item) = watching {
         if !item.identity.is_empty() {
@@ -4904,7 +4923,7 @@ fn search_page(s: &State, w: f32) -> El {
     let filtered = s.search_listing();
     let chips = row().gap(8.0).items_center().scroll_x().pl(page_start() + content_inset()).pr(right_pad()).py(if on_tv() { TV_RING_ROW_PY } else { 0.0 })
         .child(chip("search-scope-all".into(), "All sources", s.search_scope == 0).tv().on_press(|s: &mut State| s.search_scope = 0))
-        .child(chip("search-scope-server".into(), "On your server", s.search_scope == 1).tv().on_press(|s: &mut State| s.search_scope = 1))
+        .child(chip("search-scope-server".into(), if s.keeps_library() { "On this PC" } else { "On your server" }, s.search_scope == 1).tv().on_press(|s: &mut State| s.search_scope = 1))
         .child(chip("search-scope-playlists".into(), "Playlists", s.search_scope == 2).tv().on_press(|s: &mut State| s.search_scope = 2))
         .child(el().w(8.0))
         .child(chip("search-type-all".into(), "All", s.search_type == 0).tv().on_press(|s: &mut State| s.search_type = 0))
@@ -5147,6 +5166,7 @@ fn library_page(s: &State, w: f32) -> El {
             .child(chip_count("type-0".into(), "All", all_visible, s.lib_type == 0).tv().on_press(|s: &mut State| { s.lib_type = 0; s.genres[6].clear(); }))
             .child(chip_count("type-1".into(), "Movies", movies_visible, s.lib_type == 1).tv().on_press(|s: &mut State| { s.lib_type = 1; s.genres[6].clear(); }))
             .child(chip_count("type-2".into(), "TV shows", shows_visible, s.lib_type == 2).tv().on_press(|s: &mut State| { s.lib_type = 2; s.genres[6].clear(); }))
+            .children(apart(s))
             .child(filter_toggle("lib-anime".into(), "Anime", anime_count, show_anime, "Include anime in the library").tv().on_press(|s: &mut State| s.anime[6] = !s.anime[6]))
             .child(filter_toggle("lib-nsfw".into(), "NSFW", nsfw_count, show_nsfw, "Show NSFW titles").tv().on_press(|s: &mut State| s.nsfw[6] = !s.nsfw[6]))
             .child(dropdown(s, "genre", genre_button_label(s)))
@@ -5155,6 +5175,14 @@ fn library_page(s: &State, w: f32) -> El {
         page = page.child(el().pl(page_start() + content_inset()).pr(right_pad()).child(label("No titles match these filters.", 14.0, 400.0, c(DIM)).wrap()));
     }
     page.child(card_grid(s, mine, w, "mine"))
+}
+
+/// The library's titles that want looking at: chips of their own, where there are any.
+fn apart(s: &State) -> Vec<El> {
+    let owned = s.library.as_ref().map_or(&[][..], |l| l.owned.as_slice());
+    [(3u8, "Not identified", owned.iter().filter(|c| c.tmdb.is_none()).count()), (4, "More than one copy", owned.iter().filter(|c| c.spare > 0).count())].into_iter()
+        .filter(|(t, _, n)| *n > 0 || s.lib_type == *t)
+        .map(|(t, name, n)| chip_count(format!("type-{t}"), name, n, s.lib_type == t).tv().on_press(move |s: &mut State| { s.lib_type = if s.lib_type == t { 0 } else { t }; s.genres[6].clear(); })).collect()
 }
 
 fn chip(key: String, t: &str, on: bool) -> El {
@@ -5316,6 +5344,11 @@ fn title_page(s: &State, open: &crate::Open, w: f32, h: f32) -> El {
                 .child(carousel_at_keys(s, "recs".into(), page_start() + inset, (0..d.recommendations.len().min(20)).map(|n| format!("rec-{n}")).collect(), d.recommendations.iter().take(20).enumerate().map(|(n, r)| ref_card(s, r, format!("rec-{n}"), rotation_carousels_on(s) && d.recommendations.len().min(20) > 1)).collect()));
         }
         body = body.child(about(d));
+    }
+    // A film of this PC's that was taken for another is noticed here.
+    if page.is_some_and(|p| p.own.iter().any(|e| e.media_key.starts_with("own:") && !e.media_key.starts_with("own:jf-"))) {
+        let card = card.clone();
+        body = body.child(row().w_full().pl(page_start() + inset).pr(page_right(inset)).child(button("title-wrong", if card.tmdb.is_none() { "Choose what this is" } else if card.show { "Not the right show?" } else { "Not the right film?" }, move |s, _| s.open_files(&card, true))));
     }
     body
 }
@@ -10994,7 +11027,7 @@ fn section(title: &str, rows: Vec<El>) -> El {
     let n = rows.len();
     // Flat: the page behind is black, so there is nothing to blur.
     let card_el = col().w_full().radius(if on_tv() { 15.0 } else { 18.0 });
-    let mut card = glass_flat(card_el, 0.55);
+    let mut card = glass_flat(card_el);
     for (i, r) in rows.into_iter().enumerate() {
         card = card.child(r);
         if i + 1 < n { card = card.child(el().mx(if on_tv() { 14.0 } else { 16.0 }).h(1.0).fill(white(0.07))); }
