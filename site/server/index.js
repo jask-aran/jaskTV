@@ -1,5 +1,5 @@
 // What the website needs a server for: clubs' badges at the size they're drawn, and the film in pieces.
-//   /site/live/badge/<picture>   /site/demo/clips/<film>
+//   /site/live/badge/<picture>   /site/demo/clips/<film>   /site/app/app_bg.wasm
 /** A badge, no larger than it's drawn, for a dark page where there's one. */
 async function badge(path) {
   for (const p of new Set([path, path.replace("/500-dark/", "/500/")])) {
@@ -21,9 +21,19 @@ async function piece(request, whole) {
   return new Response(all.slice(from, to + 1), { status: 206, headers });
 }
 
+/** The app, packed tighter than Cloudflare does by itself, which takes a while and is done before it's put up (tools/site.sh). */
+async function packed(request, env) {
+  if (!/\bbr\b/.test(request.headers.get("Accept-Encoding") ?? "")) return env.ASSETS.fetch(request);
+  const file = await env.ASSETS.fetch(new Request(`${request.url.split("?")[0]}.br`, { method: request.method, headers: { "If-None-Match": request.headers.get("If-None-Match") ?? "" } }));
+  if (file.status !== 200 && file.status !== 304) return env.ASSETS.fetch(request);
+  const headers = new Headers(file.headers); headers.set("Content-Type", "application/wasm"); headers.set("Content-Encoding", "br"); headers.set("Vary", "Accept-Encoding");
+  return new Response(file.body, { status: file.status, headers, encodeBody: "manual" });
+}
+
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url), path = url.pathname.replace(/^\/site\/live\/badge\//, "");
+    if (url.pathname === "/site/app/app_bg.wasm") return packed(request, env);
     if (path === url.pathname) return piece(request, await env.ASSETS.fetch(request));
     if (request.method !== "GET") return new Response("", { status: 405 });
     if (!/^i\/(teamlogos|leaguelogos)\/[\w./-]+\.png$/.test(path) || path.includes("..")) return new Response("", { status: 404 });

@@ -13,6 +13,9 @@ if [ "${1:-}" != deploy ]; then
   rm -r "$out/site" "$out/index.html"; ln -s "$PWD/site" "$out/site"; ln -s "$PWD/site/index.html" "$out/index.html"
   exec python3 -m http.server "${1:-8791}" --bind 127.0.0.1 -d "$out"
 fi
+[ site/app/app_bg.wasm.br -nt site/app/app_bg.wasm ] || brotli -f -q 11 -w 24 -o site/app/app_bg.wasm.br site/app/app_bg.wasm && touch site/app/app_bg.wasm.br
+[ site/devices/first-desktop.webp -nt site/app/app_bg.wasm ] || node tools/site-stills.mjs
+node tools/site-seasons.mjs || echo "the seasons are as they were: this PC's server didn't answer" >&2
 rsync -a --exclude index.html --exclude _headers --exclude wrangler.jsonc --exclude server site/ "$out/site/"
 cp site/_headers "$out/"
 big=$(find "$out" -size +25M); [ -z "$big" ] || { echo "over Cloudflare's 25 MiB a file: $big" >&2; exit 1; }

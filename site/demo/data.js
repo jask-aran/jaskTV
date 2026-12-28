@@ -70,7 +70,7 @@ const title = (t) => {
     position: i < 2 ? { p: 45 * MIN, d: 46 * MIN, t: now - 48 * HOUR } : null }));
   const mates = ALL.filter((x) => x !== t && x.show === t.show);
   const wide = backdropOf(t) ?? posterOf(t);
-  return { card: { ...card(t), backdrop: wide }, own: [], episodes, continuation: LIBRARY.watching.find((w) => w.identity === t.slug) ?? null, recommended: null,
+  return { card: { ...card(t), backdrop: wide }, own: [], addons: true, episodes, continuation: LIBRARY.watching.find((w) => w.identity === t.slug) ?? null, recommended: null,
     copies: t.show ? [] : [{ label: "4K", url: "", mediaKey: `movie|home|${t.slug}`, quality: 400, position: null, name: `${t.title} (${t.year})`, provider: "Living room", ext: "mkv", added: now, version: "4K · HDR" }],
     details: { tmdb: t.tmdb, movie: !t.show, title: t.title, logo: card(t).logo, backdrop: wide, poster: posterOf(t), year: t.year, tagline: t.tagline ?? null, overview: t.overview, ageRating: "PG", runtime: t.runtime ?? 46,
       tmdbScore: t.rating, votes: 1200, genres: t.genres, cast: [], crew: [], recommendations: mates.slice(0, 8).map(ref), status: t.show ? "Returning" : "Released",
@@ -100,7 +100,9 @@ const today = (g) => g.start >= midnight.getTime() && g.start < midnight.getTime
 let week; const GAMES = () => (week ??= kept("week", (g) => g.games()).then((got) => {
   const listings = (got?.listings ?? []).map((g, i) => ({ ...g, ways: shownOn(g, i) })), sports = got?.sports ?? [];
   const worth = (g) => (g.on ? 0 : today(g) ? (g.finished ? 2 : 1) : g.finished ? 4 : 3);
-  const open = [...listings].filter((g) => g.event.sides.length === 2).sort((a, b) => worth(a) - worth(b) || a.start - b.start);
+  // Of those that are over, the latest of a sport with every player's numbers.
+  const told = (g) => (["nfl", "nba", "mlb"].includes(g.sport) ? 0 : 1);
+  const open = [...listings].filter((g) => g.event.sides.length === 2).sort((a, b) => worth(a) - worth(b) || (a.finished ? told(a) - told(b) || b.start - a.start : a.start - b.start));
   // Two, of different sports where there are.
   const first = open[0], second = open.find((g) => g.sport !== first?.sport) ?? open[1];
   // Asked again next time, where nothing came.
@@ -108,6 +110,7 @@ let week; const GAMES = () => (week ??= kept("week", (g) => g.games()).then((got
   return { open: [first, second].filter(Boolean), on: { loading: false, streams_loading: false, listings, later: [], side_feeds: {}, chosen: { regions: ["GB"], sports: sports.map((s) => s.key), teams: [] }, sports, regions: [{ code: "GB", name: "United Kingdom" }] } };
 }));
 // For the page's stories (script.js).
+let seasons;
 window.jaskGames = () => GAMES().then((g) => g.open);
 const PROGRAMMES = {
   sport: [["Live football", 130], ["Full Time", 45], ["The evening game", 120]], sport2: [["Live football", 120], ["The Touchline", 60], ["Classic matches", 90]], one: [["The Long Weekend", 60], ["Meridian at Ten", 30], ["Quayside", 60], ["Late Ferry", 90]],
@@ -162,6 +165,13 @@ async function answer(path, q) {
         case "game": return (await kept(q.get("id"), (g) => g.game(q.get("id")))) ?? {};
         case "table": return (await kept(`table ${q.get("sport")}`, (g) => g.table(q.get("sport")))) ?? [];
         case "teams": return [];
+        // As they were when the site was last put up (tools/site-seasons.mjs), with this season's tables as they are now.
+        case "season": {
+          const sport = q.get("sport"), back = q.get("back") ?? "0", all = await (seasons ??= fetch("/site/demo/seasons.json").then((r) => r.json())), it = all[`${sport}:${back}`];
+          if (!it) return {};
+          const now = back === "0" && (await kept(`table ${sport}`, (g) => g.table(sport)).catch(() => null));
+          return now?.length ? { ...it, tables: now } : it;
+        }
         case "mytv": case "categories": return [];
         default: return {};
       }

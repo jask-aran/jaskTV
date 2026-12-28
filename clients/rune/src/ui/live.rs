@@ -1138,6 +1138,7 @@ fn channel_tile(s: &State, ci: usize, w: f32) -> El {
 impl Guide {
     /// Opens on a page by its name, for looking at one without clicking to it (`JASKTV_START`).
     pub(crate) fn start_on(&mut self, page: &str) {
+        (self.only, self.span, self.season_back, self.round) = (None, Span::Week, 0, None);
         // "game:<id>": the week with that game open.
         self.chosen = page.strip_prefix("game:").map(str::to_string);
         // "week:<weeks ahead>", -1 for the last.

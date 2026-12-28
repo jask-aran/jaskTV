@@ -5091,7 +5091,11 @@ fn library_page(s: &State, w: f32) -> El {
         };
         return page.child(el().pl(page_start() + content_inset()).pr(right_pad()).child(label(message, 14.0, 400.0, c(DIM)).wrap()));
     }
-    page = page.child(el().pl(page_start() + content_inset()).pr(right_pad()).child(section_title("Your library")))
+    // Whose films these are: the server they're on, by its name.
+    let server = match &s.server { ServerState::Connected(x) if !x.name.is_empty() => Some(x.name.as_str()), _ => None };
+    let on = server.map(|name| row().gap(6.0).items_center().shrink()
+        .child(icon(&icons::SERVER, if on_tv() { 16.0 } else { 15.0 }).color(c(0x7BD88F))).child(label(format!("On {name}"), if on_tv() { 14.0 } else { 13.0 }, 500.0, c(DIM)).truncate().shrink()));
+    page = page.child(row().gap(12.0).items_center().pl(page_start() + content_inset()).pr(right_pad()).child(section_title("Your library")).children(on))
         .child(row().w_full().scroll_x().gap(8.0).items_center().pl(page_start() + content_inset()).pr(right_pad()).py(if on_tv() { TV_RING_ROW_PY } else { 0.0 })
             .child(chip_count("type-0".into(), "All", all_visible, s.lib_type == 0).tv().on_press(|s: &mut State| { s.lib_type = 0; s.genres[6].clear(); }))
             .child(chip_count("type-1".into(), "Movies", movies_visible, s.lib_type == 1).tv().on_press(|s: &mut State| { s.lib_type = 1; s.genres[6].clear(); }))

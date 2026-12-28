@@ -61,7 +61,9 @@ export async function games(now = Date.now()) {
   if (answers.every((a) => a.status === "rejected")) throw answers[0].reason;
   const all = [...new Map(answers.flatMap((a) => a.value ?? []).map((g) => [g.id, g])).values()].filter((g) => g.start >= from && g.start < to).sort((a, b) => a.start - b.start);
   const played = LEAGUES.filter((l) => all.some((g) => g.sport === l.key));
-  return { at: now, listings: all, sports: played.map(({ key, label, logo, colour, away }) => ({ key, label, colour, logo: `https://a.espncdn.com/${logo}`, group: { nba: "Basketball", nfl: "American football", mlb: "Baseball" }[key] ?? "Football", teams: true, season: false, meeting: false, away_first: !!away })) };
+  return { at: now, listings: all,
+    // `season`: whose seasons are here (seasons.json).
+    sports: played.map(({ key, label, logo, colour, away }) => ({ key, label, colour, season: ["epl", "nba", "nfl"].includes(key), logo: `https://a.espncdn.com/${logo}`, group: { nba: "Basketball", nfl: "American football", mlb: "Baseball" }[key] ?? "Football", teams: true, meeting: false, away_first: !!away })) };
 }
 
 const COUNTED = Object.entries({ fieldGoalPct: "FG%", threePointFieldGoalPct: "3PT%", freeThrowPct: "FT%", totalRebounds: "Rebounds", assists: "Assists", steals: "Steals", blocks: "Blocks", totalTurnovers: "Turnovers", pointsInPaint: "In the paint", fastBreakPoints: "Fast break",
