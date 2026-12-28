@@ -189,12 +189,12 @@ const STORIES = {
     await press("Shows", "Top Right");
     await down(420, 260);
     // Without games, as where ESPN can't be reached, there's what's on.
-    if (game) say("desktop", "This week’s games, with the scores as they happen");
-    await press("Live TV", "Top Right", game ? {} : { after: 300 });
+    if (game) say("tv", "This week’s games, with the scores as they happen");
+    await press("Live TV", "Top Right", { after: game ? 2600 : 300 });
     if (!navigator.connection?.saveData) fetch(CLIP).then((r) => r.blob()).catch(() => {});
     if (game) {
+      say("desktop", "Open one for the score, the stats and the table");
       await press(named(game), "", { from: `focus:cell-${game.id}`, after: 1300 });
-      say("tv", "Open one for the score, the stats and who’s showing it");
       // Everything about it, where it opened in the week. A phone has a page of it, and a TV's is a card that fits.
       await step((h) => h.scroll(160, 1400), (h) => h.keys("Right", 900), (h) => h.scroll(240, 1400), 3200);
       // Away again; a phone's is on a page of its own. The computer goes on from it: what shuts it is at the right,
