@@ -172,7 +172,7 @@ fn plan(s: &State) -> Option<(&str, bool)> { let p = &s.account_devices.as_ref()
 
 fn account(s: &State, w: f32) -> Vec<El> {
     if s.account.is_none() { return vec![card(vec![inset(small("Checking your account…"))])]; }
-    if !s.in_account() { return vec![signed_out(), be_let_in(s, w)]; }
+    if !s.in_account() { return vec![signed_out()]; }
     const SAME: &str = "Playlists, settings and watch history are the same on all your devices";
     let who = if s.settings_form == Some("sign-out") {
         setting("Sign out of this device?", Some("What came from your account leaves this device. It stays on your others."), row().gap(8.0)
@@ -198,32 +198,15 @@ fn signed_out() -> El {
         main_button("open-sign-in", "Log in or sign up", |s, tx| { s.open_sign_in(); if on_tv() { tx.focus_when_shown("signin-back", true); } }))])
 }
 
-/// A code to scan and to type, with what to do beside it, or under it where it's narrow.
-fn code_and_steps(qr: &[String], code: &str, title: &str, steps: &str, extra: Option<El>, w: f32) -> El {
+/// A code to scan, with what to do beside it, or over it where it's narrow.
+fn code_and_steps(qr: &[String], title: &str, steps: &str, extra: Option<El>, w: f32) -> El {
     let narrow = w < 430.0;
     let mut words = col().gap(8.0).child(label(title, if on_tv() { tv_metrics::SETTINGS_TITLE } else { 14.0 }, 600.0, c(INK)).wrap())
-        .child(small(steps)).child(label(pair_code_text(code), if on_tv() { 23.0 } else { 26.0 }, 700.0, Color::WHITE));
+        .child(small(steps));
     if let Some(e) = extra { words = words.child(e); }
     let block = if qr.is_empty() { el() } else { qr_block_sized(qr, if on_tv() { 120.0 } else { 140.0 }) };
     inset(if narrow { col().w_full().gap(14.0).child(words.w_full()).child(row().w_full().justify_center().child(block)) }
         else { row().w_full().gap(20.0).items_center().child(block).child(words.grow(1.0).shrink().min_w(0.0)) })
-}
-
-/// Signed out: this device's own code, for one that's signed in to scan or type; or that one's code, typed here.
-fn be_let_in(s: &State, w: f32) -> El {
-    let a = s.account.as_ref();
-    let mut rows = vec![match a.and_then(|a| a.pairing.as_ref()) {
-        Some(p) => {
-            let check = (!p.fingerprint.trim().is_empty()).then(|| small(format!("Or open jaskTV there, and pick {}", p.fingerprint.trim())));
-            code_and_steps(&p.qr, &p.code, "Give this code to the other device", "There, open Settings, then Account & devices, and scan or type it.", check, w)
-        }
-        None => inset(small(a.map(|a| a.account_message.trim()).filter(|m| !m.is_empty()).unwrap_or("Getting a code…").to_string())),
-    }];
-    if cfg!(target_os = "android") && !on_tv() {
-        rows.push(setting("Or scan the other device’s code", None, button("claim-scan", "Scan", |s, _| s.start_qr_scan(false))));
-    }
-    rows.push(entry(text_field(&s.approve_code_edit, "approve-code", "Or type its code", |s| &mut s.approve_code_edit), button("claim-code", "Continue", |s, _| s.claim_typed())));
-    section("Use a device that’s signed in", rows)
 }
 
 /// Signed in: letting another device in, with its code or by giving it one.
@@ -240,8 +223,8 @@ fn let_in(s: &State, w: f32) -> El {
             // Focus rests on the answer that lets nobody in.
             .child(button("approve-cancel", "Don’t let it in", |s, _| { s.cancel_join(); s.approve_pending = None; s.approve_code_edit = rune::TextEdit::new(""); s.account_note = None; }).autofocus())
             .child(main_button("approve-confirm", "Let it in", |s, _| s.approve_pair_confirm()))))]
-    } else if let Some((code, qr, _)) = &s.join_showing {
-        vec![code_and_steps(qr, code, "Scan or type this on the other device", "There, open Settings, then Account & devices. You’ll be asked here before it’s let in.",
+    } else if let Some((_, qr, _)) = &s.join_showing {
+        vec![code_and_steps(qr, "Scan this on the other device", "On its login screen, choose Scan its code instead. You’ll be asked here before it’s let in.",
             Some(row().child(button("join-cancel", "Cancel", |s, _| { s.cancel_join(); s.account_note = None; }))), w)]
     } else {
         let mut rows = Vec::new();
@@ -249,7 +232,7 @@ fn let_in(s: &State, w: f32) -> El {
             rows.push(setting("Scan the code it’s showing", None, main_button("approve-scan", "Scan", |s, _| s.start_qr_scan(false))));
         }
         rows.push(entry(text_field(&s.approve_code_edit, "approve-code", "Type its code", |s| &mut s.approve_code_edit), button("approve-check", "Continue", |s, _| s.approve_pair_check())));
-        rows.push(setting("Or show a code here", Some("For the other device to scan or type"), button("join-show", "Show code", |s, _| s.show_join_qr())));
+        rows.push(setting("Or show a code here", Some("For the other device to scan"), button("join-show", "Show code", |s, _| s.show_join_qr())));
         rows
     };
     section("Sign in another device", rows)

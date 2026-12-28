@@ -1,0 +1,41 @@
+diff --git a/crates/rune/src/platform/android/qrscan.rs b/crates/rune/src/platform/android/qrscan.rs
+--- a/crates/rune/src/platform/android/qrscan.rs
++++ b/crates/rune/src/platform/android/qrscan.rs
+@@ -188,11 +188,6 @@
+     fn AImage_delete(img: *mut AImage);
+ }
+ 
+-#[link(name = "android")]
+-unsafe extern "C" {
+-    fn ANativeWindow_release(w: *mut ANativeWindow);
+-}
+-
+ const ACAMERA_OK: c_int = 0;
+ const TAG_LENS_FACING: u32 = (8 << 16) + 5;
+ const TAG_SENSOR_ORIENTATION: u32 = (14 << 16) + 14;
+@@ -237,20 +232,19 @@
+             if !self.device.is_null() {
+                 ACameraDevice_close(self.device);
+             }
+-            if !self.reader.is_null() {
+-                AImageReader_delete(self.reader);
+-            }
+             // The session (closed above) held the outputs and window; release ours now, in
+             // container-then-output order so nothing dereferences a freed output. Without these,
+-            // every failed or finished scan leaked them (and the window reference) for the process.
++            // every failed or finished scan leaked them for the process.
+             if !self.container.is_null() {
+                 ACaptureSessionOutputContainer_free(self.container);
+             }
+             if !self.output.is_null() {
+                 ACaptureSessionOutput_free(self.output);
+             }
+-            if !self.window.is_null() {
+-                ANativeWindow_release(self.window);
++            // Last, since the outputs name its window. The window is the reader's own and goes with it: releasing it
++            // here as well took the app down whenever a scan ended.
++            if !self.reader.is_null() {
++                AImageReader_delete(self.reader);
+             }
+             if !self.manager.is_null() {
+                 ACameraManager_delete(self.manager);

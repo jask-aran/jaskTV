@@ -3350,15 +3350,6 @@ impl State {
         });
     }
 
-    /// Signed out: uses the code a signed-in device is showing, as scanning it does.
-    pub(crate) fn claim_typed(&mut self) {
-        let code: String = self.approve_code_edit.text.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_uppercase();
-        if code.len() != 8 { self.account_note = Some("That code isn’t 8 characters. Check the other device and try again.".into()); return; }
-        // Used up: left there, it would be checked as another device's once this one is in.
-        self.approve_code_edit = TextEdit::new("");
-        self.join_scan_claim(String::new(), code);
-    }
-
     pub fn open_sign_in(&mut self) {
         self.mark_welcomed();
         self.show_sign_in = true;
@@ -3813,7 +3804,7 @@ impl State {
             match r {
                 Ok(v) if v["error"].as_str().is_none() => {
                     let fp = s.account.as_ref().and_then(|a| a.pairing.as_ref().map(|p| p.fingerprint.clone())).unwrap_or_default();
-                    s.qr_note(format!("Now let this device in on the other one. It should show {fp}."));
+                    s.qr_note(format!("Now choose “Let it in” on the other device, if it shows {fp}."));
                 }
                 Ok(v) => s.qr_note(v["error"].as_str().unwrap_or("that invitation has expired or is already in use").to_string()),
                 Err(e) => s.qr_note(format!("Couldn't claim that invitation ({e})")),
@@ -4082,12 +4073,8 @@ impl State {
         self.check_account();
     }
 
-    /// Whether a page with this device's sign-in code is open: the sign-in page, or Settings' own.
-    fn shows_code(&self) -> bool {
-        let on_account = self.dest == Dest::Settings && self.open.is_empty() && self.settings_page.is_none_or(|p| p == ui::settings::Page::Account)
-            && (self.settings_page.is_some() || ui::settings::beside());
-        (self.show_sign_in || on_account) && !self.in_account()
-    }
+    /// Whether the sign-in page is open, with this device's own code on it.
+    fn shows_code(&self) -> bool { self.show_sign_in && !self.in_account() }
 
     /// Asks core whether it's in the account; once it joins, Home loads.
     fn check_account(&mut self) {

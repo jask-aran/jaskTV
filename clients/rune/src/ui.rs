@@ -1895,7 +1895,8 @@ fn ask_card(s: &State, w: f32) -> El {
     let words = |t: &str| label(t, if tv { 12.0 } else { 14.0 }, 400.0, c(0xB4B4B4)).wrap().max_w(inner).align(Align::Center);
     let title = |t: String| label(t, if tv { 15.5 } else { 18.0 }, 700.0, c(INK)).wrap().max_w(inner).align(Align::Center);
     let body = col().key("ask-card").w(inner + if tv { 48.0 } else { 56.0 }).padding(if tv { 24.0 } else { 28.0 }).gap(if tv { 14.0 } else { 16.0 }).radius(if tv { 19.0 } else { 22.0 }).items_center();
-    let panel = glass_sheet(body, 32.0, if tv { 0.6 } else { 0.48 }).role("dialog");
+    // A sheet's dark inside hides the frosting over a dark page, and this one is small enough to do without it.
+    let panel = if tv { glass_sheet(body, 32.0, 0.6) } else { crate::components::glass_sidebar(body, 32.0) }.role("dialog");
     let panel = match (&s.ask_note, s.asks.first()) {
         (Some(note), _) => panel.label("Signing in").modal(true, |s: &mut State| s.ask_note = None).child(title(note.clone()))
             .child(main_button("ask-done", "OK", |s, _| s.ask_note = None).tv_first()),
@@ -4969,6 +4970,11 @@ fn home_dest_page(s: &State, w: f32, _h: f32) -> El {
         let bare = s.playlists.as_ref().is_some_and(|p| p.is_empty()) && s.homes.iter().all(|h| h.as_ref().is_some_and(|h| h.shelves.is_empty() && h.all.is_empty()));
         let note = if s.library.is_none() { "Loading your viewing activity…" } else if bare { "Nothing to watch yet." } else { "Nothing to watch yet. Browse Movies or Shows to get started." };
         page = page.child(label(note, 15.0, 400.0, c(DIM)).wrap().max_w((w - page_start() - content_inset() - right_pad()).max(120.0)).pl(page_start() + content_inset()));
+        // Someone who left the welcome page without logging in finds the way back here.
+        if s.library.is_some() && s.account.is_some() && !s.in_account() {
+            page = page.child(row().pl(page_start() + content_inset()).child(pill("Log in or sign up", &PERSON, true).key("home-sign-in").tv()
+                .on_press(|s: &mut State, tx: &mut Tx| { s.open_sign_in(); if on_tv() { tx.focus_when_shown("signin-back", true); } })));
+        }
         if bare && s.library.is_some() {
             page = page.child(row().pl(page_start() + content_inset()).child(pill("Add a source", &icons::PLUS, true).key("home-add-source").tv()
                 .on_press(|s: &mut State, tx: &mut Tx| s.open_settings(settings::Page::Sources, tx))));
@@ -11187,7 +11193,8 @@ fn scan_overlay(s: &State, w: f32, h: f32) -> El {
             .child(col().w_full().min_h(h).items_center().justify_center().gap(18.0).py(16.0)
                 .child(label("Scan QR code", 17.0, 700.0, Color::WHITE))
                 .child(frame)
-                .child(label("Point the camera at the code", 13.0, 400.0, c(DIM)))
+                .child(label(if s.show_sign_in { "On the device that’s signed in, open Settings, then Account & devices, and choose Show code" } else { "Point the camera at the code" }, 13.0, 400.0, c(DIM))
+                    .wrap().max_w(280.0).align(Align::Center))
                 .child(button("qr-cancel", "Cancel", |s, _tx| s.stop_qr_scan()))
                 .child(el().h(24.0))))
 }

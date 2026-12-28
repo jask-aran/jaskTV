@@ -50,7 +50,7 @@ fn step(s: &State, w: f32) -> El {
 fn pick(s: &State, w: f32) -> El {
     let Some(p) = s.account.as_ref().and_then(|a| a.pairing.as_ref()).filter(|p| s.sign_codes != Some(false) && p.fingerprint.len() == 6) else { return el() };
     col().key("sign-pick").w(w).items_center().gap(if on_tv() { 3.0 } else { 6.0 }).child(words("Or open jaskTV where you’re signed in, and pick", w))
-        .child(label(format!("{} {}", &p.fingerprint[..3], &p.fingerprint[3..]), if on_tv() { 18.0 } else { 20.0 }, 700.0, Color::WHITE))
+        .child(label(format!("{} {}", &p.fingerprint[..3], &p.fingerprint[3..]), if on_tv() { 18.0 } else { 30.0 }, 700.0, Color::WHITE))
 }
 
 /// This device's own code, for a phone to scan. A TV also says where to type it.
@@ -80,8 +80,9 @@ pub(super) fn page(s: &State, w: f32, h: f32) -> El {
     } else if on_tv() {
         step(s, tw)
     } else if phone {
-        col().items_center().gap(18.0).child(step(s, tw)).child(pick(s, tw))
-            .child(link("sign-by-device", "Use a device that’s signed in", |s, tx| { s.show_sign_in = false; s.open_settings(settings::Page::Account, tx); }))
+        // The other device asks by itself. Where the two are on different networks, its code can be scanned here.
+        col().items_center().gap(30.0).child(step(s, tw)).child(pick(s, tw))
+            .children((cfg!(target_os = "android") && s.sign_codes == Some(true)).then(|| link("sign-by-scan", "Scan its code instead", |s, _| s.start_qr_scan(false))))
     } else {
         let scan = col().items_center().gap(14.0).child(label("Or use your phone", 17.0, 700.0, Color::WHITE)).child(own_code(s, 280.0, 200.0));
         let step = |s, w| col().items_center().gap(30.0).child(step(s, w)).child(pick(s, w));
