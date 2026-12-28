@@ -1,0 +1,38 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>jaskTV screen</title><link rel="icon" href="data:,">
+<style>html,body{margin:0;height:100%;background:#000;color:#fff;font:20px/1.45 system-ui,sans-serif}#box,video{width:100%;height:100%}video{display:block}
+#say{position:fixed;top:0;left:0;width:100%;height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;padding:24px;box-sizing:border-box;text-align:center;background:#0b1626;border:0;color:#fff;font:inherit;cursor:pointer}
+#say b{font-size:1.7em}#say span{opacity:.72;max-width:32em}</style>
+<div id="box"><video playsinline></video></div><button id="say"><b></b><span></span></button>
+<script src="shaka.js"></script><script>
+var v=document.querySelector('video'),say=document.getElementById('say'),box=document.getElementById('box');
+var me='';try{me=sessionStorage.me||''}catch(e){}
+if(!me){for(var i=0;i<24;i++)me+='abcdefghijklmnopqrstuvwxyz0123456789'[Math.floor(Math.random()*36)];try{sessionStorage.me=me}catch(e){}}
+var stuck=0,got=0,p=null,id=0,goal=0,began=false,failed='',loading=false,shown=false,ready=false;
+function show(t,s){say.style.display=t?'flex':'none';if(t){say.children[0].textContent=t;say.children[1].textContent=s||''}}
+function idle(){show(ready?'Ready':'Press to get this screen ready',ready?'In jaskTV, open a film, choose Play on, and pick this browser.':'')}
+function why(e){return e&&e.category?'Shaka '+e.category+'/'+e.code:String(e)}
+function fail(e){failed=why(e);show('This film can’t play here',failed)}
+function start(){var r=v.play();if(r)r.then(function(){if(id)show('')},function(){if(id)show('Press to play')})}
+function load(n){id=n.id;goal=n.goal;began=false;failed='';shown=false;loading=true;got=0;show('Opening…');
+  p.load(n.url,n.at).then(function(){loading=false;if(id===n.id)start()},function(e){loading=false;if(id===n.id)fail(e)})}
+function how(){if(!id)return'';if(failed)return'ERROR';if(loading)return'';if(v.ended)return'FINISHED';if(v.seeking||v.readyState<3){
+    // It has two parts and can show nothing of them: core sends it on past this place.
+    if(got>1&&!stuck)stuck=setTimeout(function(){stuck=0;if(id&&got>1)fail('stuck at '+v.currentTime.toFixed(1))},3000);return'BUFFERING'}
+  got=0;if(!v.paused)began=true;return v.paused?(began?'PAUSED':'BUFFERING'):'PLAYING'}
+function look(){var texts=p&&id&&!loading&&!failed?p.getTextTracks():[];
+  fetch('/now',{method:'POST',body:JSON.stringify({me:me,id:id,goal:goal,how:how(),at:v.currentTime,texts:texts.length,began:began,error:failed})}).then(function(r){return r.json()}).then(function(n){
+    if(n.id!==id){if(n.id)load(n);else{id=0;goal=0;failed='';p.unload();idle()}}
+    else if(id&&!loading&&!failed){v.volume=n.volume;
+      if(n.goal!==goal){goal=n.goal;got=0;v.currentTime=n.at}
+      if(began&&!v.ended&&n.paused!==v.paused){if(n.paused)v.pause();else start()}
+      if(n.words&&!shown&&texts.length){shown=true;p.selectTextTrack(texts[0]);p.setTextTrackVisibility(true)}}
+    else if(!id&&say.children[0].textContent.indexOf('jaskTV')===0)idle();
+    setTimeout(look,id?300:900)},function(){if(!id)show('jaskTV isn’t answering','Open it on your computer, and this screen carries on by itself.');setTimeout(look,2000)})}
+say.onclick=function(){ready=true;
+  // Sound needs a press first, in a browser. A silent moment now lets every later film start by itself.
+  if(id)start();else{v.muted=true;var r=v.play();if(r)r.catch(function(){});v.muted=false;idle()}
+  var d=document.documentElement;if(d.requestFullscreen&&!document.fullscreenElement)d.requestFullscreen().catch(function(){})};
+shaka.polyfill.installAll();
+if(!shaka.Player.isBrowserSupported())show('This browser can’t play films','Try another one, such as Chrome, Edge or Firefox.');
+else{p=new shaka.Player();p.attach(v).then(function(){p.setVideoContainer(box);p.addEventListener('segmentappended',function(e){if(e.contentType==='video')got++});p.addEventListener('error',function(e){if(id)fail(e.detail)});idle();look()})}
+</script></html>

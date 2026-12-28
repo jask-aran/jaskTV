@@ -7,11 +7,12 @@ mod door;
 mod film;
 mod mkv;
 mod mp4;
+mod screen;
 mod sound;
 
 use crate::Core;
 use bytes::{Bytes, Place};
-use castv2::{Line, CONNECTION, MEDIA, RECEIVER};
+use castv2::{Said, CONNECTION, MEDIA, RECEIVER};
 use door::Door;
 use film::{Choice, Film};
 use serde_json::{json, Value};
@@ -37,13 +38,34 @@ const ID: &str = "cast:";
 const PLAYER: &str = "CC1AD845";
 
 #[derive(Clone)]
-struct Found { name: String, model: String, at: SocketAddr }
+struct Found {
+    name: String,
+    model: String,
+    /// None: a browser that has this app's page open.
+    at: Option<SocketAddr>,
+}
+
+/// To a TV receiver, whichever kind it is.
+enum Line { Cast(castv2::Line), Screen(screen::Line) }
+
+impl Line {
+    fn here(&self) -> std::net::IpAddr {
+        match self { Line::Cast(l) => l.here, Line::Screen(l) => l.here }
+    }
+    fn say(&mut self, to: &str, about: &str, what: &Value) -> std::io::Result<()> {
+        match self { Line::Cast(l) => l.say(to, about, what), Line::Screen(l) => l.say(about, what) }
+    }
+    fn hear(&mut self, most: Duration) -> std::io::Result<Option<Said>> {
+        match self { Line::Cast(l) => l.hear(most), Line::Screen(l) => l.hear(most) }
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct Receivers {
     core: OnceLock<Weak<Core>>,
     found: Arc<Mutex<HashMap<String, Found>>>,
     looking: OnceLock<()>,
+    screens: Arc<screen::Screens>,
     /// The film on a TV: one at a time.
     now: Mutex<Option<Session>>,
 }
@@ -95,8 +117,25 @@ pub(crate) fn same_language(a: &str, b: &str) -> bool {
     short(a) == short(b)
 }
 
+static SCREENS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static PAGE: OnceLock<u16> = OnceLock::new();
+
+/// Said before core starts, by an app in which a browser on the home network may be a screen.
+pub fn offer_screens() {
+    SCREENS.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Where such a browser finds the page, if it is offered.
+pub fn screen_page() -> Option<String> {
+    PAGE.get().map(|port| format!("http://{}:{port}", crate::lan_ip()))
+}
+
 pub(crate) fn start(core: &Arc<Core>) {
     let _ = core.tv.core.set(Arc::downgrade(core));
+    if SCREENS.load(std::sync::atomic::Ordering::Relaxed) || cfg!(debug_assertions) && std::env::var_os("JASKTV_SCREENS").is_some() {
+        core.tv.screens.start();
+        if let Some(port) = core.tv.screens.port() { let _ = PAGE.set(port); }
+    }
 }
 
 impl Receivers {
@@ -118,7 +157,7 @@ impl Receivers {
                                 let (id, name) = (said("id"), said("fn"));
                                 let id = if id.is_empty() { info.get_fullname().to_string() } else { id };
                                 let name = if name.is_empty() { "TV".into() } else { name.chars().filter(|c| !c.is_control()).take(60).collect() };
-                                found.lock().unwrap().insert(id, Found { name, model: said("md"), at: SocketAddr::new(ip, info.get_port()) });
+                                found.lock().unwrap().insert(id, Found { name, model: said("md"), at: Some(SocketAddr::new(ip, info.get_port())) });
                             }
                         }
                         mdns_sd::ServiceEvent::ServiceRemoved(_, name) => found.lock().unwrap().retain(|id, _| !name.contains(id.as_str())),
@@ -129,22 +168,28 @@ impl Receivers {
         });
         // One for trials, at an address on this machine: nobody finds that by itself.
         if let Some(at) = std::env::var("JASKTV_TRY_RECEIVER").ok().and_then(|a| a.parse().ok()) {
-            self.found.lock().unwrap().insert("trial".into(), Found { name: "Trial TV".into(), model: "Chromecast".into(), at });
+            self.found.lock().unwrap().insert("trial".into(), Found { name: "Trial TV".into(), model: "Chromecast".into(), at: Some(at) });
         }
+    }
+
+    fn all(&self) -> Vec<(String, Found)> {
+        let mut all: Vec<_> = self.found.lock().unwrap().iter().map(|(id, f)| (id.clone(), f.clone())).collect();
+        all.extend(self.screens.found());
+        all
     }
 
     /// The TV receivers as rows of the devices list.
     pub fn rows(&self) -> Vec<Value> {
         self.look();
         let now = self.now.lock().unwrap().as_ref().map(|s| (s.id.clone(), s.state.lock().unwrap().clone()));
-        let mut rows: Vec<Value> = self.found.lock().unwrap().iter().map(|(id, f)| {
+        let mut rows: Vec<Value> = self.all().into_iter().map(|(id, f)| {
             let id = format!("{ID}{id}");
             let s = now.as_ref().filter(|n| n.0 == id).map(|n| &n.1);
             let presence = s.filter(|s| s.is_there()).map(|s| json!({
                 "title": s.title, "playing": s.how == "playing", "positionMs": s.ms_now(), "durationMs": s.length, "at": crate::link::now_ms(), "item": s.item, "key": s.key,
                 "detail": "", "starting": s.how == "loading",
             }));
-            json!({ "id": id, "name": f.name, "kind": "tv", "platform": if f.model.is_empty() { "Chromecast" } else { &f.model }, "receiver": true, "near": true,
+            json!({ "id": id, "name": f.name, "kind": "tv", "platform": if f.model.is_empty() { "Chromecast" } else { &f.model }, "browser": f.at.is_none(), "receiver": true, "near": true,
                 "presence": presence, "problem": s.filter(|s| s.how == "failed").map(|s| &s.why) })
         }).collect();
         rows.sort_by_key(|r| r["name"].as_str().map(str::to_lowercase));
@@ -177,14 +222,17 @@ impl Receivers {
 
     fn send(&self, id: &str, short: &str, c: &Value) -> Result<(), String> {
         self.look();
-        let tv = self.found.lock().unwrap().get(short).cloned().ok_or("That TV isn’t on this Wi-Fi any more.")?;
+        let tv = self.all().into_iter().find(|(id, _)| id == short).map(|(_, f)| f).ok_or("That TV isn’t on this Wi-Fi any more.")?;
         let item = &c["cast"];
         let key = c["key"].as_str().map(str::to_string).or_else(|| serde_json::from_value::<crate::CastItem>(item.clone()).ok()?.media_key()).ok_or("That can’t be played on a TV.")?;
         if key.starts_with("live|") || key.starts_with("past|") {
             return Err("Live TV can’t go to this TV yet.".into());
         }
         // Whether it is there at all is known at once. What it makes of the film comes later, in its row.
-        let line = Line::open(tv.at).map_err(|_| format!("{} doesn’t answer. Is it on?", tv.name))?;
+        let line = match tv.at {
+            Some(at) => castv2::Line::open(at).map(Line::Cast),
+            None => self.screens.open(short).map(Line::Screen),
+        }.map_err(|_| format!("{} doesn’t answer. Is it on?", tv.name))?;
         let number = |k: &str| c[k].as_u64().map(|n| n as usize);
         let choice = Choice { sound: number("sound"), language: c["language"].as_str().unwrap_or("").into(), words: number("words") };
         let state = Arc::new(Mutex::new(State { key: key.clone(), title: item["title"].as_str().unwrap_or("").into(), item: item.clone(), how: "loading", ms: item["positionMs"].as_i64().unwrap_or(0).max(0), length: item["durationMs"].as_i64().unwrap_or(0), ..State::default() }));
@@ -274,11 +322,12 @@ fn play(core: &Arc<Core>, mut line: Line, key: &str, choice: &Choice, state: &Mu
     let length = film.length_ns / 1_000_000;
     state.lock().unwrap().length = length;
     let door = Door::open(film.clone(), jasktv_engine::crypto::random_secret(16)).ok_or("This device couldn’t open a way in for the TV.")?;
-    let address = door.address(line.here);
+    let address = door.address(line.here());
     let (title, from) = { let s = state.lock().unwrap(); (s.title.clone(), s.ms.min(length - 5000).max(0)) };
     let load = |from: i64, request: i64| json!({ "type": "LOAD", "requestId": request, "autoplay": true, "currentTime": from as f64 / 1000.0,
         "media": { "contentId": address, "contentUrl": address, "contentType": "application/vnd.apple.mpegurl", "streamType": "BUFFERED", "duration": length as f64 / 1000.0,
             "hlsSegmentFormat": "fmp4", "hlsVideoSegmentFormat": "fmp4", "metadata": { "metadataType": 0, "title": title } } });
+    film.jumps();
     line.say(&app, MEDIA, &load(from, 3)).map_err(gone)?;
 
     let started = Instant::now();
@@ -320,6 +369,7 @@ fn play(core: &Arc<Core>, mut line: Line, key: &str, choice: &Choice, state: &Mu
                     let to = (if by { at.ms_now() + ms } else { ms }).clamp(0, (length - 1000).max(0));
                     let mut s = state.lock().unwrap();
                     (s.ms, s.at) = (to, crate::link::now_ms());
+                    film.jumps();
                     say(&app, MEDIA, json!({ "type": "SEEK", "mediaSessionId": m, "currentTime": to as f64 / 1000.0 }))
                 }
             };
@@ -379,6 +429,7 @@ fn play(core: &Arc<Core>, mut line: Line, key: &str, choice: &Choice, state: &Mu
                             skipped += 1;
                             request += 1;
                             { let mut s = state.lock().unwrap(); (s.how, s.ms) = ("loading", next); }
+                            film.jumps();
                             line.say(&app, MEDIA, &load(next, request)).map_err(gone)?;
                             media = None;
                             worded = false;

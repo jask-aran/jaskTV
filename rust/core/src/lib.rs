@@ -40,7 +40,7 @@ mod shared;
 mod skips;
 mod torrent;
 mod tv;
-pub use tv::{set_sound_maker, Maker as SoundMaker};
+pub use tv::{offer_screens, screen_page, set_sound_maker, Maker as SoundMaker};
 
 /// Recognise named intro and end-credit chapters from a player's already-open media.
 pub fn chapter_skips(

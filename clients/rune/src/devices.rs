@@ -976,7 +976,7 @@ pub fn sheet(s: &State, h: f32, w: f32) -> El {
     }
     // Not every title is one that other jaskTV devices can find by themselves.
     if to_tv && !can_cast && !remote && d.rows.as_ref().is_some_and(|r| !r.iter().any(|r| r["receiver"] == true)) {
-        list = list.child(label("This copy can only play on a TV with Chromecast, and none is on this Wi-Fi.", 13.0, 400.0, white(0.7)).wrap());
+        list = list.child(label("This copy can only play on a TV with Chromecast or in a browser, and none is on this Wi-Fi.", 13.0, 400.0, white(0.7)).wrap());
     }
     if count == 0 {
         let msg = if d.rows.is_none() {
@@ -987,6 +987,12 @@ pub fn sheet(s: &State, h: f32, w: f32) -> El {
             "Open jaskTV on another device on this Wi-Fi."
         };
         list = list.child(label(msg, 14.0, 400.0, white(0.7)));
+    }
+    #[cfg(windows)]
+    if let Some(page) = jasktv_core::screen_page().filter(|_| !remote) {
+        list = list.child(col().key("devices-page").w_full().gap(2.0).pt(4.0)
+            .child(label("To play on any other screen, open this in its browser:", 13.0, 400.0, white(0.7)).wrap())
+            .child(label(page, 15.0, 600.0, white(0.95)).wrap()));
     }
     // Shared live glass on desktop and phone (Compose sheet recipe: 16.7pt on phones, dark
     // .70 inner fill); TV and reduced transparency keep the cheap flat fallback. Phone gets

@@ -169,6 +169,11 @@ impl Film {
         out
     }
 
+    /// The TV is sent somewhere else: the next part it asks for begins anew, also when it is the one after the last.
+    pub fn jumps(&self) {
+        self.made.lock().unwrap().asked = None;
+    }
+
     /// Makes the part at `ms` ready, which also tells whether this device can.
     pub fn warm(&self, ms: i64) -> Result<(), Trouble> {
         let i = self.parts.iter().rposition(|p| p.from / 1_000_000 <= ms).unwrap_or(0);

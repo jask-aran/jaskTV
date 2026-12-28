@@ -283,7 +283,7 @@ pub fn start() {
                 eprintln!("jasktv: stage {st} diagnostic embedded launch (core stage {})", jasktv_core::stage());
             }
             #[cfg(windows)]
-            jasktv_core::set_sound_maker(crate::tv_sound::Library);
+            { jasktv_core::set_sound_maker(crate::tv_sound::Library); jasktv_core::offer_screens(); }
             match jasktv_core::embedded(dir.clone()) {
                 Ok(url) => {
                     #[cfg(engine)]
