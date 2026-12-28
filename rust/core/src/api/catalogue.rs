@@ -520,7 +520,7 @@ impl Index {
             let sql = format!("SELECT part, n, quality, added FROM (
                     SELECT 0 AS part, t.id AS n, {quality} AS quality, {added} AS added, t.lower AS lower, t.year AS year, t.rating AS rating FROM titles t WHERE {listed}
                     UNION ALL SELECT 1, m.slot, 0, m.added, m.lower, m.year, m.rating FROM mine m WHERE {mine})
-                ORDER BY {first} {last} LIMIT {} OFFSET {}", w.limit.min(1 << 40), w.offset.min(1 << 40));
+                ORDER BY {first} {last} LIMIT {} OFFSET {}", w.limit.min(i32::MAX as usize), w.offset.min(i32::MAX as usize));
             let rows: Vec<(bool, i64, i32, i64)> = db.prepare_cached(&sql)?.query_map(params_from_iter(&given), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<Result<_, _>>()?;
             let mut out = Vec::with_capacity(rows.len());
             let mut title = db.prepare_cached(&format!("SELECT {INFO}, EXISTS (SELECT 1 FROM pairs p WHERE p.show = titles.show AND p.id = titles.id) FROM titles WHERE show = ? AND id = ?"))?;

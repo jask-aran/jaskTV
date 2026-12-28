@@ -4134,7 +4134,9 @@ impl State {
                 s.load_library();
             }
             // A device being set up hears of its server at any moment.
-            s.server_due = tx.clock() + if s.syncing.settling && !matches!(&s.server, ServerState::Connected(_)) { 2.0 } else { 30.0 };
+            s.server_due = tx.clock() + if s.syncing.settling && !matches!(&s.server, ServerState::Connected(_)) { 2.0 }
+                // A device that plays from a server notices at once when there's one, as after the PC was started.
+                else if !matches!(&s.server, ServerState::Connected(_)) && !s.keeps_library() { 4.0 } else { 30.0 };
             tx.wake_at_key(rune::WakeKey::new(0x53525652), s.server_due);
         });
     }

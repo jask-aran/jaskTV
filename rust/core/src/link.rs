@@ -2247,7 +2247,7 @@ impl Link {
             urls.push(format!("http://{ip}:{port}"));
         }
         let record = json!({
-            "name": device_name(),
+            "name": if self.in_app() { self.name() } else { device_name() },
             "version": env!("CARGO_PKG_VERSION"),
             "addresses": if self.advertise.is_empty() { lan_addresses() } else { self.advertise.clone() },
             "role": self.role,
