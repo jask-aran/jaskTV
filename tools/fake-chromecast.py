@@ -230,7 +230,10 @@ if(location.hash==='#now')say.onclick();
 
 def main():
     d = os.environ.get('CERT') or tempfile.mkdtemp()  # CERT=<folder> keeps the key, k and c: Windows has no openssl
-    if not os.path.exists(d + '/c'): subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', d + '/k', '-out', d + '/c', '-days', '2', '-subj', '/CN=trial'], check=True, capture_output=True)
+    if not os.path.exists(d + '/c'):
+        # Of the first version, as some receivers have: many programs won't read one.
+        open(d + '/how', 'w').write('[req]\ndistinguished_name=d\nprompt=no\n[d]\nCN=trial\n')
+        subprocess.run(['openssl', 'req', '-x509', '-x509v1', '-config', d + '/how', '-newkey', 'rsa:2048', '-nodes', '-keyout', d + '/k', '-out', d + '/c', '-days', '2'], check=True, capture_output=True)
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); ctx.load_cert_chain(d + '/c', d + '/k')
     tv, server = TV(), socket.create_server(('127.0.0.1', PORT))
     tell('a Chromecast that isn’t there, on port', PORT)

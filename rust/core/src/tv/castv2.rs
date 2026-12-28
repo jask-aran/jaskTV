@@ -78,6 +78,8 @@ pub(crate) fn unseal(mut b: &[u8]) -> Option<Said> {
 }
 
 /// Any certificate will do: what matters is said in the open on the home network anyway, and there is nothing to check it by.
+/// Nor is the signature looked at, which would prove nothing about a certificate that anybody could have made: some
+/// receivers have ones of the first version, which can’t be read here.
 #[derive(Debug)]
 struct Anybody(Arc<rustls::crypto::CryptoProvider>);
 
@@ -85,11 +87,11 @@ impl ServerCertVerifier for Anybody {
     fn verify_server_cert(&self, _: &CertificateDer<'_>, _: &[CertificateDer<'_>], _: &ServerName<'_>, _: &[u8], _: UnixTime) -> Result<ServerCertVerified, rustls::Error> {
         Ok(ServerCertVerified::assertion())
     }
-    fn verify_tls12_signature(&self, m: &[u8], c: &CertificateDer<'_>, d: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(m, c, d, &self.0.signature_verification_algorithms)
+    fn verify_tls12_signature(&self, _: &[u8], _: &CertificateDer<'_>, _: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Ok(HandshakeSignatureValid::assertion())
     }
-    fn verify_tls13_signature(&self, m: &[u8], c: &CertificateDer<'_>, d: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(m, c, d, &self.0.signature_verification_algorithms)
+    fn verify_tls13_signature(&self, _: &[u8], _: &CertificateDer<'_>, _: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Ok(HandshakeSignatureValid::assertion())
     }
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
         self.0.signature_verification_algorithms.supported_schemes()
@@ -187,5 +189,17 @@ mod tests {
         assert_eq!(u32::from_be_bytes(b[..4].try_into().unwrap()) as usize, b.len() - 4);
         assert_eq!(unseal(&b[4..]).unwrap(), Said { from: "me".into(), about: MEDIA.into(), what: serde_json::json!({ "type": long }) });
         assert!(unseal(&b[4..40]).is_none(), "cut off");
+    }
+
+    /// Asks one how it is, and nothing more: JASKTV_TRY_RECEIVER=<ip>:8009.
+    #[test]
+    #[ignore = "needs a Chromecast"]
+    fn a_real_one_answers() {
+        let at = std::env::var("JASKTV_TRY_RECEIVER").unwrap().parse().unwrap();
+        let mut line = Line::open(at).unwrap();
+        line.say("receiver-0", CONNECTION, &serde_json::json!({ "type": "CONNECT" })).unwrap();
+        line.say("receiver-0", RECEIVER, &serde_json::json!({ "type": "GET_STATUS", "requestId": 1 })).unwrap();
+        let said = (0..10).find_map(|_| line.hear(Duration::from_millis(500)).unwrap().filter(|s| s.what["type"] == "RECEIVER_STATUS")).expect("an answer");
+        println!("{}", said.what["status"]["applications"][0]["displayName"]);
     }
 }
