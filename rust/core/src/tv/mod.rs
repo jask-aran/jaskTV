@@ -59,6 +59,7 @@ enum Order {
 #[derive(Clone, Default)]
 struct State {
     title: String,
+    key: String,
     item: Value,
     /// "loading", "playing", "paused", "ended", "stopped" or "failed".
     how: &'static str,
@@ -127,8 +128,7 @@ impl Receivers {
             });
         });
         // One for trials, at an address on this machine: nobody finds that by itself.
-        #[cfg(debug_assertions)]
-        if let Some(at) = std::env::var("JASKTV_TV").ok().and_then(|a| a.parse().ok()) {
+        if let Some(at) = std::env::var("JASKTV_TRY_RECEIVER").ok().and_then(|a| a.parse().ok()) {
             self.found.lock().unwrap().insert("trial".into(), Found { name: "Trial TV".into(), model: "Chromecast".into(), at });
         }
     }
@@ -141,8 +141,8 @@ impl Receivers {
             let id = format!("{ID}{id}");
             let s = now.as_ref().filter(|n| n.0 == id).map(|n| &n.1);
             let presence = s.filter(|s| s.is_there()).map(|s| json!({
-                "title": s.title, "playing": s.how == "playing", "positionMs": s.ms_now(), "durationMs": s.length, "at": crate::link::now_ms(), "item": s.item,
-                "detail": if s.how == "loading" { "Starting…" } else { "" },
+                "title": s.title, "playing": s.how == "playing", "positionMs": s.ms_now(), "durationMs": s.length, "at": crate::link::now_ms(), "item": s.item, "key": s.key,
+                "detail": "", "starting": s.how == "loading",
             }));
             json!({ "id": id, "name": f.name, "kind": "tv", "platform": if f.model.is_empty() { "Chromecast" } else { &f.model }, "receiver": true, "near": true,
                 "presence": presence, "problem": s.filter(|s| s.how == "failed").map(|s| &s.why) })
@@ -159,7 +159,7 @@ impl Receivers {
             "cast" => {
                 return Some(match self.send(id, short, c) {
                     Ok(()) => (200, json!({ "sent": true })),
-                    Err(why) => (409, json!({ "error": why })),
+                    Err(why) => (200, json!({ "sent": false, "error": why })),
                 })
             }
             "playPause" => Order::Toggle,
@@ -169,10 +169,10 @@ impl Receivers {
             "volume" => Order::Volume(if ms < 0 { -0.05 } else { 0.05 }),
             "stop" | "release" => Order::Stop,
             // It has no app of ours on it that arrows could move about in.
-            _ => return Some((409, json!({ "error": "a TV receiver only plays" }))),
+            _ => return Some((200, json!({ "sent": false, "error": "There’s no jaskTV on this TV for that." }))),
         };
         let sent = self.now.lock().unwrap().as_ref().is_some_and(|s| s.id == id && s.orders.send(order).is_ok());
-        Some(if sent { (200, json!({ "sent": true })) } else { (409, json!({ "error": "nothing plays there" })) })
+        Some(if sent { (200, json!({ "sent": true })) } else { (200, json!({ "sent": false, "error": "Nothing plays there." })) })
     }
 
     fn send(&self, id: &str, short: &str, c: &Value) -> Result<(), String> {
@@ -187,7 +187,7 @@ impl Receivers {
         let line = Line::open(tv.at).map_err(|_| format!("{} doesn’t answer. Is it on?", tv.name))?;
         let number = |k: &str| c[k].as_u64().map(|n| n as usize);
         let choice = Choice { sound: number("sound"), language: c["language"].as_str().unwrap_or("").into(), words: number("words") };
-        let state = Arc::new(Mutex::new(State { title: item["title"].as_str().unwrap_or("").into(), item: item.clone(), how: "loading", ms: item["positionMs"].as_i64().unwrap_or(0).max(0), length: item["durationMs"].as_i64().unwrap_or(0), ..State::default() }));
+        let state = Arc::new(Mutex::new(State { key: key.clone(), title: item["title"].as_str().unwrap_or("").into(), item: item.clone(), how: "loading", ms: item["positionMs"].as_i64().unwrap_or(0).max(0), length: item["durationMs"].as_i64().unwrap_or(0), ..State::default() }));
         let (orders, rx) = std::sync::mpsc::channel();
         let core = self.core.get().and_then(Weak::upgrade).ok_or("The app is closing.")?;
         let mut now = self.now.lock().unwrap();
@@ -217,22 +217,18 @@ const OPENS: Duration = Duration::from_secs(20);
 const BEGINS: Duration = Duration::from_secs(45);
 
 /// The film `key` on the TV, from beginning to end. How it ended, or why it didn't play.
-fn play(core: &Core, mut line: Line, key: &str, choice: &Choice, state: &Mutex<State>, orders: &Receiver<Order>) -> Result<&'static str, String> {
+fn play(core: &Arc<Core>, mut line: Line, key: &str, choice: &Choice, state: &Mutex<State>, orders: &Receiver<Order>) -> Result<&'static str, String> {
     let gone = |_| "The TV doesn’t answer any more.".to_string();
-    let (url, agent) = core.api.for_tv(core, key).ok_or("That title can’t be opened right now.")?;
-    let place = if url.starts_with("http") { Place::Web { url, agent } } else { Place::File(url.into()) };
-    let maker = MAKER.get().cloned().unwrap_or_else(|| Arc::new(sound::Program));
-    let film = Bytes::open(place).and_then(|b| Film::open(b, choice, maker)).map_err(|t| match t {
-        Trouble::Away => "The source didn’t answer.".to_string(),
-        Trouble::Format(why) => format!("This copy can’t go to a TV: {why}. Another one may."),
-        Trouble::Sound => "Its sound can’t be made ready for a TV here.".to_string(),
-    })?;
-    let film = Arc::new(film);
-    let length = film.length_ns / 1_000_000;
-    state.lock().unwrap().length = length;
-    let door = Door::open(film.clone(), jasktv_engine::crypto::random_secret(16)).ok_or("This device couldn’t open a way in for the TV.")?;
-    let address = door.address(line.here);
-
+    let _awake = Awake::new();
+    // The film is opened while the TV opens its player.
+    let (tx, opened) = std::sync::mpsc::channel();
+    {
+        let (core, key, choice, from) = (core.clone(), key.to_string(), choice.clone(), state.lock().unwrap().ms);
+        std::thread::spawn(move || {
+            let film = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| open(&core, &key, &choice, from)));
+            let _ = tx.send(film.unwrap_or_else(|_| Err("Something went wrong here.".into())));
+        });
+    }
     line.say("receiver-0", CONNECTION, &json!({ "type": "CONNECT" })).map_err(gone)?;
     line.say("receiver-0", RECEIVER, &json!({ "type": "GET_STATUS", "requestId": 1 })).map_err(gone)?;
     let (mut asked, until) = (false, Instant::now() + OPENS);
@@ -261,6 +257,24 @@ fn play(core: &Core, mut line: Line, key: &str, choice: &Choice, state: &Mutex<S
         }
     };
     line.say(&app, CONNECTION, &json!({ "type": "CONNECT" })).map_err(gone)?;
+    let film = loop {
+        let close = match opened.try_recv() {
+            Ok(Ok(film)) => break Arc::new(film),
+            Ok(Err(why)) => Err(why),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Err("Something went wrong here.".into()),
+            Err(std::sync::mpsc::TryRecvError::Empty) => match orders.try_iter().find(|o| matches!(o, Order::Stop | Order::Leave)) {
+                Some(Order::Leave) => return Ok("stopped"),
+                Some(_) => Ok("stopped"),
+                None => { line.hear(Duration::from_millis(100)).map_err(gone)?; continue }
+            },
+        };
+        let _ = line.say("receiver-0", RECEIVER, &json!({ "type": "STOP", "sessionId": session, "requestId": 9 }));
+        return close;
+    };
+    let length = film.length_ns / 1_000_000;
+    state.lock().unwrap().length = length;
+    let door = Door::open(film.clone(), jasktv_engine::crypto::random_secret(16)).ok_or("This device couldn’t open a way in for the TV.")?;
+    let address = door.address(line.here);
     let (title, from) = { let s = state.lock().unwrap(); (s.title.clone(), s.ms.min(length - 5000).max(0)) };
     let load = |from: i64, request: i64| json!({ "type": "LOAD", "requestId": request, "autoplay": true, "currentTime": from as f64 / 1000.0,
         "media": { "contentId": address, "contentUrl": address, "contentType": "application/vnd.apple.mpegurl", "streamType": "BUFFERED", "duration": length as f64 / 1000.0,
@@ -397,3 +411,52 @@ fn play(core: &Core, mut line: Line, key: &str, choice: &Choice, state: &Mutex<S
     }
 }
 
+/// The film `key`, ready to be cut. A playlist that allows one stream may still count the one that has just ended here, so
+/// a source that doesn't answer is asked again.
+fn open(core: &Core, key: &str, choice: &Choice, from: i64) -> Result<Film, String> {
+    let maker = MAKER.get().cloned().unwrap_or_else(|| Arc::new(sound::Program));
+    let mut trouble = Trouble::Away;
+    for wait in [0, 2, 4] {
+        std::thread::sleep(Duration::from_secs(wait));
+        let (url, agent) = core.api.for_tv(core, key).ok_or("That title can’t be opened right now.")?;
+        let place = if url.starts_with("http") { Place::Web { url, agent } } else { Place::File(url.into()) };
+        match Bytes::open(place).and_then(|b| Film::open(b, choice, maker.clone())).and_then(|f| f.warm(from).map(|_| f)) {
+            Ok(film) => return Ok(film),
+            Err(t) => trouble = t,
+        }
+        if trouble != Trouble::Away {
+            break;
+        }
+    }
+    Err(match trouble {
+        Trouble::Away => "The source didn’t answer.".into(),
+        Trouble::Format(why) => format!("This copy can’t go to a TV: {why}. Another one may."),
+        Trouble::Sound => "This device can’t make its sound ready for a TV. Another copy may work.".into(),
+    })
+}
+
+/// Keeps this computer from going to sleep while it feeds a TV. Its screen may go dark.
+struct Awake;
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn SetThreadExecutionState(how: u32) -> u32;
+}
+
+impl Awake {
+    fn new() -> Awake {
+        // SAFETY: it takes flags and no pointers, and holds for this thread: ES_CONTINUOUS and ES_SYSTEM_REQUIRED.
+        #[cfg(windows)]
+        unsafe { SetThreadExecutionState(0x8000_0001) };
+        Awake
+    }
+}
+
+impl Drop for Awake {
+    fn drop(&mut self) {
+        // SAFETY: as above; ES_CONTINUOUS alone ends it.
+        #[cfg(windows)]
+        unsafe { SetThreadExecutionState(0x8000_0000) };
+    }
+}

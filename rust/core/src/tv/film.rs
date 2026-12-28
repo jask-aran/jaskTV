@@ -169,6 +169,12 @@ impl Film {
         out
     }
 
+    /// Makes the part at `ms` ready, which also tells whether this device can.
+    pub fn warm(&self, ms: i64) -> Result<(), Trouble> {
+        let i = self.parts.iter().rposition(|p| p.from / 1_000_000 <= ms).unwrap_or(0);
+        self.part(i).map(|_| ())
+    }
+
     /// When the part after the one at `ms` begins, if there is one.
     pub fn next_part(&self, ms: i64) -> Option<i64> {
         self.parts.iter().map(|p| p.from / 1_000_000).find(|from| *from > ms)

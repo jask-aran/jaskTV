@@ -1,19 +1,24 @@
 #!/usr/bin/env python3
-"""A Chromecast that isn't there, on this machine alone, for trying what core does with one (rust/core/src/tv). A debug
-build of core finds it through JASKTV_TV=127.0.0.1:8009.
+"""A Chromecast that isn't there, on this machine alone, for trying what core does with one (rust/core/src/tv). A
+build of core or of the app finds it through JASKTV_TRY_RECEIVER=127.0.0.1:8009.
 
   fake-chromecast.py [port] [times=N] [trouble]
 
 It takes a film from whoever sends one, fetches its parts as a TV does, ahead of where it "plays", and prints what it saw.
 times=N lets the film pass N times faster. Troubles: launch-error (its player doesn't open), load-failed (it can't play the
 film), never-fetches (a firewall is in the way), never-begins (it takes the film and doesn't start), hangs-up (gone 3 s into
-the film), gives-up (an error 3 s into it, once), taken (somebody starts another app 3 s into it), busy (another app is on it, and it opens slowly)."""
-import json, os, re, socket, ssl, struct, subprocess, sys, tempfile, threading, time, urllib.request
+the film), gives-up (an error 3 s into it, once), taken (somebody starts another app 3 s into it), busy (another app is on it, and it opens slowly).
+
+screen=N shows the film for real, in a browser: any device on the network opens http://<this computer>:N and is the TV's screen. It
+plays with Shaka, the player inside a Chromecast (.local/tv-tests/shaka.js, or SHAKA=<file>), and gets the film from the
+sender itself (from Windows' own Python: WSL answers nobody else on the network). LAN=<address> is this computer's, for a sender that knows only 127.0.0.1."""
+import http.server, json, os, re, socket, ssl, struct, subprocess, sys, tempfile, threading, time, urllib.request
 from urllib.parse import urljoin
 
 ARGS = sys.argv[1:]
 PORT = next((int(a) for a in ARGS if a.isdigit()), 8009)
 TIMES = next((float(a[6:]) for a in ARGS if a.startswith('times=')), 1)
+SCREEN = next((int(a[7:]) for a in ARGS if a.startswith('screen=')), 0)
 HAS = set(ARGS).__contains__
 CC = 'urn:x-cast:com.google.cast.'
 T0 = time.time()
@@ -105,7 +110,7 @@ class TV:
             m = what['media']
             s.film = f = {'id': s.sessions, 'url': m['contentId'], 'at': what.get('currentTime', 0), 'long': m.get('duration'), 'how': 'IDLE', 'why': '', 'on': [], 'words': False, 'goal': 0, 'have': 0, 'app': dst, 'request': request, 'paused': False, 'began': 0}
             tell('the film', re.sub(r'/\w{8,}/', '/<secret>/', f['url']), f'from {f["at"]:.1f} s of', f['long'])
-            threading.Thread(target=s.play, args=(f,), daemon=True).start()
+            threading.Thread(target=s.show if SCREEN else s.play, args=(f,), daemon=True).start()
         elif s.film and kind in ('PLAY', 'PAUSE'):
             s.film['paused'] = kind == 'PAUSE'; s.film['how'] = 'PAUSED' if kind == 'PAUSE' else 'PLAYING'; s.all(dst, CC + 'media', s.media(request))
         elif s.film and kind == 'SEEK':
@@ -123,6 +128,33 @@ class TV:
         tell('gives up:', why)
         with s.lock:
             f.update(how='IDLE', why='ERROR'); s.all(f['app'], CC + 'media', {'type': 'LOAD_FAILED', 'requestId': f['request']})
+
+    # ---- A browser as the screen ----
+    def now(s):
+        f = s.film
+        if not f or f['how'] == 'IDLE' and f['why']: return {'id': 0}
+        url = f['url'].replace('//127.0.0.1:', f'//{os.environ.get("LAN") or socket.gethostbyname(socket.gethostname())}:')
+        return {'id': f['id'], 'url': url, 'at': f['at'], 'goal': f['goal'], 'paused': f['paused'], 'words': bool(f['on']), 'volume': s.volume}
+
+    def show(s, f):
+        time.sleep(20)
+        if s.film is f and not f['began'] and not f['why']: s.fail(f, 'no browser shows it')
+
+    def seen(s, what):
+        """What the page says of its player: how it is, and how far."""
+        with s.lock:
+            f = s.film
+            if not f or what.get('id') != f['id'] or f['why']: return
+            if what.get('error'): tell('the browser:', what['error']); return s.fail(f, 'the browser') if not f['began'] else (f.update(how='IDLE', why='ERROR'), s.all(f['app'], CC + 'media', s.media()))
+            if what.get('goal') != f['goal']: return
+            f['words'] = f['words'] or bool(what.get('texts')); f['long'] = what.get('long') or f['long']
+            how = what['how'] if what['how'] != 'PLAYING' or not f['paused'] else 'PAUSED'
+            if how == 'FINISHED': f.update(how='IDLE', why='FINISHED'); tell('the end'); return s.all(f['app'], CC + 'media', s.media())
+            if not f['began'] and how == 'BUFFERING': return
+            f['at'] = what['at']
+            if how != f['how']:
+                first = not f['began']; f['began'] = f['began'] or time.time(); f['how'] = how
+                tell(f'the browser: {how.lower()} at {f["at"]:.1f} s', what.get('picture', '')); s.all(f['app'], CC + 'media', s.media(f['request'] if first else 0))
 
     def play(s, f):
         if HAS('never-fetches'): time.sleep(8); return s.fail(f, 'nothing came')
@@ -174,12 +206,48 @@ class TV:
             time.sleep(.05)
 
 
+PAGE = """<!doctype html><meta name=viewport content="width=device-width"><title>Trial TV</title>
+<style>html,body{margin:0;height:100%;background:#000;color:#fff;font:20px system-ui}video{width:100%;height:100%;display:block}
+#say{position:fixed;inset:0;display:grid;place-items:center;text-align:center;background:#0b1626;border:0;color:#fff;font:inherit;width:100%}</style>
+<div id=box><video playsinline></video></div><button id=say>Press to make this screen the TV</button><script src=shaka.js></script><script>
+const v=document.querySelector('video'),say=document.getElementById('say'),show=t=>{say.textContent=t;say.style.display=t?'grid':'none'};
+let p,id=0,goal=0,busy=false,on=false;
+const tell=o=>fetch('/said',{method:'POST',body:JSON.stringify({id,goal,at:v.currentTime,...o})}).catch(()=>{});
+const why=e=>e&&e.category?`Shaka ${e.category}/${e.code} ${JSON.stringify(e.data||'').slice(0,200)}`:String(e);
+async function look(){ if(busy)return; busy=true; try{
+  const n=await (await fetch('/now')).json();
+  if(n.id!==id){ id=n.id; goal=n.goal||0; if(!id){await p.unload();show('Ready');} else { show('Opening…'); on=false;
+    try{ await p.load(n.url,n.at); await v.play().catch(()=>{}); show(''); }catch(e){ show(why(e)); await tell({error:why(e)}); } } }
+  else if(id){ v.volume=n.volume; if(n.goal!==goal){goal=n.goal;v.currentTime=n.at;} if(n.paused!==v.paused&&!v.ended) n.paused?v.pause():v.play().catch(()=>{});
+    if(n.words!==on&&p.getTextTracks().length){on=n.words;p.selectTextTrack(p.getTextTracks()[0]);p.setTextTrackVisibility(on);}
+    await tell({how:v.ended?'FINISHED':v.seeking||v.readyState<3?'BUFFERING':v.paused?'PAUSED':'PLAYING',long:v.duration||0,texts:p.getTextTracks().length,picture:v.videoWidth+'x'+v.videoHeight}); }
+ }catch(e){show('The computer went away')} busy=false; }
+say.onclick=async()=>{ say.onclick=null; shaka.polyfill.installAll(); if(!shaka.Player.isBrowserSupported())return show('This browser can’t play it');
+  p=new shaka.Player(); await p.attach(v); p.setVideoContainer(document.getElementById('box')); p.addEventListener('error',e=>{show(why(e.detail));tell({error:why(e.detail)})}); show('Ready'); setInterval(look,300); };
+if(location.hash==='#now')say.onclick();
+</script>"""
+
+
 def main():
-    d = tempfile.mkdtemp()
-    subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', d + '/k', '-out', d + '/c', '-days', '2', '-subj', '/CN=trial'], check=True, capture_output=True)
+    d = os.environ.get('CERT') or tempfile.mkdtemp()  # CERT=<folder> keeps the key, k and c: Windows has no openssl
+    if not os.path.exists(d + '/c'): subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', d + '/k', '-out', d + '/c', '-days', '2', '-subj', '/CN=trial'], check=True, capture_output=True)
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); ctx.load_cert_chain(d + '/c', d + '/k')
     tv, server = TV(), socket.create_server(('127.0.0.1', PORT))
     tell('a Chromecast that isn’t there, on port', PORT)
+
+    if SCREEN:
+        class Page(http.server.BaseHTTPRequestHandler):
+            def log_message(s, *a): pass
+            def give(s, body, kind='application/json'):
+                s.send_response(200); s.send_header('Content-Type', kind); s.send_header('Content-Length', str(len(body))); s.send_header('Cache-Control', 'no-store'); s.end_headers(); s.wfile.write(body)
+            def do_GET(s):
+                if s.path == '/now': return s.give(json.dumps(tv.now()).encode())
+                if s.path == '/shaka.js': return s.give(open(os.environ.get('SHAKA') or os.path.join(os.path.dirname(__file__), '../.local/tv-tests/shaka.js'), 'rb').read(), 'text/javascript')
+                tell('a screen:', s.headers.get('User-Agent', '')[:120]); s.give(PAGE.encode(), 'text/html; charset=utf-8')
+            def do_POST(s):
+                tv.seen(json.loads(s.rfile.read(int(s.headers['Content-Length'])))); s.give(b'{}')
+        web = http.server.ThreadingHTTPServer(('0.0.0.0', SCREEN), Page); web.daemon_threads = True
+        threading.Thread(target=web.serve_forever, daemon=True).start(); tell('its screen: port', SCREEN)
 
     def talk(c):
         try: c = ctx.wrap_socket(c, server_side=True)
