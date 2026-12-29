@@ -2171,7 +2171,38 @@ mod tests {
         for _ in 0..5 { rt.frame(1.0 / 60.0); }
         let chart = rt.presented("season-run").expect("its chart").0;
         assert!(rt.presented("season-track").is_some());
-        if crate::ui::on_tv() { return; } // nothing points at it there
+        // A remote on it goes along the rounds, from the last.
+        if crate::ui::on_tv() {
+            rt.hooks.on_key_capture = Some(crate::on_key);
+            rt.hooks.on_key_up_capture = Some(crate::on_key_up);
+            rt.update(|_, tx| tx.focus_when_shown("season-run", true));
+            for _ in 0..10 { rt.frame(1.0 / 60.0); }
+            let mut seen = vec![rt.state.live.run_at];
+            for key in [rune::Key::Left, rune::Key::Left, rune::Key::Left, rune::Key::Right] {
+                rt.key(rune::KeyEvent { key: key.clone(), mods: Default::default() });
+                rt.key_up(rune::KeyEvent { key, mods: Default::default() });
+                std::thread::sleep(Duration::from_millis(90)); // `tv_arrow_gate` goes by the wall clock
+                for _ in 0..10 { rt.frame(1.0 / 60.0); }
+                seen.push(rt.state.live.run_at);
+            }
+            assert_eq!(seen, [Some(2), Some(1), Some(0), Some(0), Some(1)]);
+            assert_eq!(rt.core().focused_key().as_deref(), Some("season-run"));
+            rt.update(|_, tx| tx.blur());
+            for _ in 0..5 { rt.frame(1.0 / 60.0); }
+            assert_eq!(rt.state.live.run_at, None);
+            return;
+        }
+        // A finger taps the round, and again to put it away.
+        if crate::ui::phone_layout() {
+            let (x, y) = (chart[0] + 38.0 + (chart[2] - 130.0) * 2.0 / 3.0, chart[1] + 60.0);
+            for want in [Some(1), None] {
+                rt.pointer_down(x, y);
+                rt.pointer_up(x, y);
+                for _ in 0..5 { rt.frame(1.0 / 60.0); }
+                assert_eq!(rt.state.live.run_at, want);
+            }
+            return;
+        }
         // The rounds are a third of the way each, between the points' names and the drivers'.
         rt.pointer_move(chart[0] + 38.0 + (chart[2] - 130.0) * 2.0 / 3.0, chart[1] + 60.0);
         rt.frame(1.0 / 60.0);
