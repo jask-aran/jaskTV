@@ -18,6 +18,9 @@ mod streams;
 mod whatson;
 
 use feed::*;
+
+/// "Sunday 26 Dec, 12:00 pm", here.
+pub(crate) fn when(t: i64) -> String { let day = day_of(t); format!("{} {}, {}", weekday(day), date_short(day), clock(t)) }
 pub(crate) use found::{found_channel, found_game, found_width, FoundChannel, FoundGame};
 // By name: the library has a Card too, and two globs with one name are neither.
 use feed::Card;

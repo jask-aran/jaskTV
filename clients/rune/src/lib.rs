@@ -1262,6 +1262,8 @@ pub struct State {
     pub watchlist_note: Option<String>,
     pub watching_note: Option<String>,
     pub imdb_scores: HashMap<String, Option<String>>,
+    /// What AniList adds to a title's page, once asked; None while it hasn't answered.
+    pub(crate) anime_pages: HashMap<(bool, i64), Option<ui::anime::Anime>>,
     /// By (show, TMDB id); none: it has no score. One that isn't here hasn't been answered yet.
     pub card_imdb_scores: HashMap<(bool, i64), Option<String>>,
     card_scores_asked: HashSet<(bool, i64)>,
@@ -5905,8 +5907,22 @@ impl State {
                 }
             }
             if show { s.fetch_guide(id, season); }
+            if page.details.as_ref().is_some_and(|d| d.genres.iter().any(|g| g == "Animation")) { s.fetch_anime(show, id); }
         });
         entry
+    }
+
+    /// Asked once the page is up, which never waits for it. What can't be had now is asked the next time the title opens.
+    fn fetch_anime(&mut self, show: bool, id: i64) {
+        if self.anime_pages.contains_key(&(show, id)) { return; }
+        self.anime_pages.insert((show, id), None);
+        net::get(&self.handle, &format!("/api/anime/{}/{id}", if show { "show" } else { "movie" }), move |s, r: Result<ui::anime::Anime, String>, tx| {
+            if s.open.is_empty() { tx.live_only(); }
+            match r {
+                Ok(a) if a.later.is_none() => { s.anime_pages.insert((show, id), Some(a)); }
+                _ => { s.anime_pages.remove(&(show, id)); }
+            }
+        });
     }
 
     pub fn open_card(&mut self, card: Card, tx: &mut Tx) {
@@ -9974,6 +9990,7 @@ fn first_state(handle: AppHandle<State>, prefs: prefs::Prefs, prefs_note: Option
         watchlist_note: None,
         watching_note: None,
         imdb_scores: HashMap::new(),
+        anime_pages: HashMap::new(),
         card_imdb_scores: HashMap::new(),
         card_scores_asked: HashSet::new(),
         card_artwork: HashMap::new(),
