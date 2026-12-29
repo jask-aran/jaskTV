@@ -211,12 +211,14 @@ fn copies_panel(s: &State, p: Page, d: &Detail) -> El {
         let (most, n) = (if g.more.contains("copies") { 60 } else { 5 }, d.streams.len().min(60));
         for (i, x) in d.streams.iter().take(most).enumerate() {
             let (offer, key, sharp) = (offer.clone(), x.key.clone(), streams::sharp(x));
+            let others: Vec<(String, String)> = d.streams.iter().filter(|o| o.key != key).map(|o| (cd.name.clone(), o.key.clone())).collect();
             let mut words = streams::about_stream(x);
             let title = if words.is_empty() { format!("Stream {}", i + 1) } else { words.remove(0) };
             let trouble = streams::trouble(x);
             if !trouble.is_empty() { words.push(trouble.into()); }
             b = b.child(line(Line { key: format!("copy-{i}"), title, sub: words.join(", "), note: Some(sharp).filter(|q| !q.is_empty()), first: false, play: true }).stop().on_press(move |s: &mut State| {
                 s.watch_keys(&offer.title, "", std::slice::from_ref(&key));
+                s.live.or_else(others.clone());
                 s.keep_offer(offer.clone());
             }));
         }

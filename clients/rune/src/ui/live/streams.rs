@@ -165,8 +165,7 @@ impl State {
         // A stream named for a game may have nothing on it: the game's other ways are next, without asking.
         let others = offer.game.as_ref().and_then(|id| self.live.event(id)).map(|e| sport::others(e, keys)).unwrap_or_default();
         self.watch_keys(&offer.title, name, keys);
-        self.live.spare.extend(others);
-        self.live.spare.truncate(MOST_TRIED);
+        self.live.or_else(others);
         self.keep_offer(offer.clone());
     }
 
@@ -197,14 +196,18 @@ impl State {
             if row.note == player::PLAYING { self.close_streams(tx); } else { self.go(to); }
             return;
         }
+        // One picked by hand is the first to be tried, not the only one: the rest of the list is next if it never starts.
+        let others = self.live.sheet.as_ref().map(|x| after(&x.rows, i)).unwrap_or_default();
         let Some(title) = self.play.as_ref().map(|p| p.item.title.clone()) else {
             self.watch_keys(&offer.title, &row.on, &row.keys);
+            self.live.or_else(others);
             self.keep_offer(offer);
             return;
         };
         // The one that's on: nothing to change.
         if row.keys.len() == 1 && self.live_key() == row.keys.first().map(String::as_str) && self.play.as_ref().is_some_and(|p| p.error.is_none()) { self.close_streams(tx); return; }
         self.switching(|s| s.watch_keys(&title, &row.on, &row.keys));
+        self.live.or_else(others);
         self.live.offer = Some(offer);
     }
 
@@ -227,6 +230,22 @@ impl State {
             Some(o) => { self.choose_stream(o, tx); true }
             None => self.open_tv_context_menu(),
         }
+    }
+}
+
+/// What a list has besides row `picked`: what to try when that one never starts, those that opened last time first.
+fn after(rows: &[Choice], picked: usize) -> Vec<(String, String)> {
+    let Some(tried) = rows.get(picked).map(|r| &r.keys) else { return Vec::new() };
+    let mut left: Vec<&Choice> = rows.iter().enumerate().filter(|(n, r)| *n != picked && r.go.is_none() && r.keys.len() == 1 && !tried.contains(&r.keys[0])).map(|(_, r)| r).collect();
+    left.sort_by_key(|r| !r.note.is_empty());
+    left.iter().map(|r| (r.on.clone(), r.keys[0].clone())).collect()
+}
+
+impl Guide {
+    /// More streams to go on to, after those the player already has to try.
+    pub(super) fn or_else(&mut self, others: Vec<(String, String)>) {
+        for o in others { if !self.spare.iter().any(|s| s.1 == o.1) { self.spare.push(o); } }
+        self.spare.truncate(MOST_TRIED);
     }
 }
 
@@ -301,6 +320,19 @@ mod tests {
     use super::*;
 
     fn known(v: serde_json::Value) -> Vec<Stream> { serde_json::from_value(v).unwrap() }
+
+    /// A stream picked by hand that never starts isn't the end of it: the others follow, those with trouble last.
+    #[test]
+    fn a_picked_stream_has_the_others_behind_it() {
+        let row = |keys: &[&str], note| Choice { keys: keys.iter().map(|k| k.to_string()).collect(), on: "Sky Sport 3".into(), note, ..Default::default() };
+        let rows = [row(&["p|1", "p|2"], ""), row(&["p|1"], ""), row(&["p|2"], "Didn’t open last time"), row(&["p|3"], "")];
+        let keys = |picked| after(&rows, picked).into_iter().map(|x| x.1).collect::<Vec<_>>();
+        assert_eq!(keys(1), ["p|3", "p|2"]);
+        assert_eq!(keys(0), ["p|3"], "the best row tries its own already");
+        let mut g = Guide { spare: vec![("Fox".into(), "p|3".into())], ..Default::default() };
+        g.or_else(after(&rows, 1));
+        assert_eq!(g.spare.iter().map(|x| x.1.as_str()).collect::<Vec<_>>(), ["p|3", "p|2"], "each once");
+    }
 
     /// A game's list is there at once, then says what each stream is: as it last played, else as it's named.
     #[test]
