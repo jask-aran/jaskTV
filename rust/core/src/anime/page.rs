@@ -43,6 +43,9 @@ impl Anime {
         answer(all, &seeds, &rows, title.as_ref(), now)
     }
 
+    /// Whether the list has it, so that nothing but numbers is asked about it.
+    pub fn listed(&self, show: bool, tmdb: i64) -> bool { self.list.rows(|r| r.show == show && r.tmdb == tmdb).is_some_and(|r| !r.is_empty()) }
+
     /// An anime the list hasn't: AniList's title of just that name and year.
     fn by_name(&self, show: bool, t: &Value) -> Result<Option<i64>, Later> {
         let drawn = t["genres"].as_array().is_some_and(|g| g.iter().any(|g| g["id"] == 16));

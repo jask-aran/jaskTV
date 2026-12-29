@@ -1,0 +1,230 @@
+//! What someone asked to be told about, and how a phone tells them. The reminders are the profile's and core keeps them
+//! (rust/core/src/reminders.rs), so they are the same on every device that is on it; every device shows them in the app
+//! while it's open, and a phone as notifications with the app closed too (android/src/Notices.kt).
+//!
+//! A tapped notification comes back as a link, `jasktv://open/<page>`: it opens that page, and never starts anything.
+use crate::prefs::Reminder;
+use crate::{net, ui, Card, Dest, State, Tx};
+use serde::Deserialize;
+use serde_json::json;
+
+/// The reminders of the profile this device is on.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub(crate) struct Asked {
+    pub reminders: Vec<Reminder>,
+    pub teams: Vec<String>,
+    /// When core is asked again: another device may have changed them.
+    #[serde(skip)]
+    pub at: f64,
+    /// Counts the changes made here, so that an answer from before one doesn't take it back.
+    #[serde(skip)]
+    pub change: u64,
+}
+
+const AGAIN: f64 = 300.0;
+
+pub(crate) fn asked(p: &crate::prefs::Prefs) -> Asked { Asked { reminders: p.reminders.clone(), teams: p.remind_teams.clone(), ..Default::default() } }
+
+/// Whether this is a phone, which is what tells people things.
+pub(crate) fn phone() -> bool {
+    #[cfg(target_os = "android")]
+    return !crate::android::television();
+    #[cfg(not(target_os = "android"))]
+    ui::phone_layout()
+}
+
+/// Whether Android lets the app show any.
+pub(crate) fn allowed() -> bool {
+    #[cfg(target_os = "android")]
+    return crate::android::may_notify();
+    #[cfg(not(target_os = "android"))]
+    true
+}
+
+/// What the phone's own side is to do (Notices.kt `hear`).
+fn tell(what: &'static str, text: String) {
+    #[cfg(target_os = "android")]
+    crate::android::notice(what, text);
+    #[cfg(not(target_os = "android"))]
+    let _ = (what, text);
+}
+
+/// Where a reminder is told, under its bell. `programme`: one, rather than a game.
+pub(crate) fn told_where(s: &State, programme: bool) -> &'static str {
+    let on = if programme { s.prefs.notify.programmes } else { s.prefs.notify.games };
+    if phone() { return if on && allowed() { "on this phone, even with jaskTV closed" } else { "while jaskTV is open" } }
+    if s.in_account() { "here while jaskTV is open, and on your phone" } else { "while jaskTV is open" }
+}
+
+impl State {
+    pub(crate) fn load_reminders(&mut self) {
+        self.asked.at = self.clock + AGAIN;
+        let change = self.asked.change;
+        // What this device kept by itself becomes the profile's, once.
+        let old = json!({ "reminders": self.prefs.reminders, "teams": self.prefs.remind_teams });
+        if self.prefs.reminders.is_empty() && self.prefs.remind_teams.is_empty() {
+            net::get(&self.handle, "/api/reminders", move |s: &mut State, r: Result<Asked, String>, tx| if let Ok(a) = r { s.take_reminders(a, change, tx); });
+        } else {
+            net::post_then(&self.handle, "/api/reminders", json!({ "adopt": old }).to_string(), move |s: &mut State, r, tx| {
+                let Some(a) = r.ok().filter(|v| v["teams"].is_array()).and_then(|v| serde_json::from_value(v).ok()) else { return };
+                s.prefs.reminders.clear();
+                s.prefs.remind_teams.clear();
+                s.prefs.save();
+                s.take_reminders(a, change, tx);
+            });
+        }
+    }
+
+    fn take_reminders(&mut self, a: Asked, change: u64, tx: &mut Tx) {
+        if self.asked.change != change { return; }
+        // A team followed on another device: its games are asked for now.
+        if a.teams != self.asked.teams { self.live.reread_sport(); }
+        let same = a.reminders == self.asked.reminders && a.teams == self.asked.teams;
+        self.asked = Asked { at: self.clock + AGAIN, change, ..a };
+        if !same { tx.instant(); }
+    }
+
+    /// Another profile: the last one's are gone from here at once.
+    pub(crate) fn forget_reminders(&mut self) {
+        self.asked = Asked { change: self.asked.change + 1, ..Default::default() };
+        self.load_reminders();
+    }
+
+    fn send_reminder(&mut self, body: serde_json::Value, on: bool) {
+        self.asked.change += 1;
+        let change = self.asked.change;
+        if on && phone() { tell("ask", String::new()); }
+        net::post_then(&self.handle, "/api/reminders", body.to_string(), move |s: &mut State, r, tx| {
+            if let Some(a) = r.ok().filter(|v| v["teams"].is_array()).and_then(|v| serde_json::from_value(v).ok()) { s.take_reminders(a, change, tx); }
+        });
+    }
+
+    pub(crate) fn reminded(&self, id: &str) -> bool { self.asked.reminders.iter().any(|r| r.id == id) }
+
+    pub(crate) fn toggle_reminder(&mut self, r: Reminder) {
+        if self.reminded(&r.id) {
+            self.asked.reminders.retain(|x| x.id != r.id);
+            self.send_reminder(json!({ "unset": r.id }), false);
+        } else {
+            self.asked.reminders.push(r.clone());
+            self.send_reminder(json!({ "set": r }), true);
+        }
+    }
+
+    pub(crate) fn toggle_team_reminder(&mut self, team: String) {
+        let on = !self.asked.teams.contains(&team);
+        if on { self.asked.teams.push(team.clone()); self.live.reread_sport(); } else { self.asked.teams.retain(|t| *t != team); }
+        self.send_reminder(json!({ "team": team, "on": on }), on);
+    }
+
+    /// Turns a kind of notification on or off on this phone.
+    pub(crate) fn set_notify(&mut self, change: impl FnOnce(&mut crate::prefs::Notify), tx: &mut Tx) {
+        let mut n = self.prefs.notify;
+        change(&mut n);
+        let more = [(n.games, self.prefs.notify.games), (n.programmes, self.prefs.notify.programmes), (n.episodes, self.prefs.notify.episodes),
+            (n.downloads, self.prefs.notify.downloads), (n.typing, self.prefs.notify.typing)].iter().any(|(new, old)| *new && !old);
+        self.set_prefs(|p| p.notify = n, tx);
+        apply(n);
+        if more { tell("ask", String::new()); }
+    }
+
+    /// The page a tapped notification is about. False when the link isn't one of ours.
+    pub(crate) fn open_notice(&mut self, url: &str, tx: &mut Tx) -> bool {
+        let Some(page) = url.strip_prefix("jasktv://open/") else { return false };
+        let parts: Vec<String> = page.split('/').map(plain).collect();
+        let at = |n: usize| parts.get(n).map_or("", String::as_str);
+        // It would be behind the player. The film keeps its place.
+        if self.play.is_some() && at(0) != "type" { self.stop(tx); }
+        match at(0) {
+            "game" if !at(1).is_empty() => {
+                self.select(Dest::Live, tx);
+                self.live_view(ui::live::View::Game(at(1).to_string()), tx);
+            }
+            // The channel's streams to choose from: nothing plays until one is.
+            "channel" => {
+                self.select(Dest::Live, tx);
+                self.live_view(ui::live::View::Tv, tx);
+                if !at(1).is_empty() { self.choose_stream(ui::live::Offer::of_stream(at(1), at(2)), tx); }
+            }
+            kind @ ("show" | "movie") => if let Some(id) = at(1).parse().ok().filter(|id| *id > 0) {
+                self.open_card(Card { key: format!("{kind}:{id}"), title: at(2).to_string(), tmdb: Some(id), show: kind == "show", ..Default::default() }, tx);
+            },
+            #[cfg(linked)]
+            "type" => crate::devices::type_for(self, at(1), tx),
+            "library" => self.select(Dest::Library, tx),
+            _ => self.select(Dest::Home, tx),
+        }
+        true
+    }
+}
+
+/// A part of a link as it was before `enc`.
+fn plain(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        match (b[i] == b'%').then(|| s.get(i + 1..i + 3).and_then(|h| u8::from_str_radix(h, 16).ok())).flatten() {
+            Some(c) => { out.push(c); i += 3; }
+            None => { out.push(b[i]); i += 1; }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Tells core and the phone's own side which kinds are on. Only a phone has any.
+pub(crate) fn apply(n: crate::prefs::Notify) {
+    #[cfg(target_os = "android")]
+    if phone() {
+        jasktv_core::notices::want(jasktv_core::notices::Wants { games: n.games, programmes: n.programmes, episodes: n.episodes });
+        for (is, on) in [(&TYPING, n.typing), (&DOWNLOADS, n.downloads)] { is.store(on, std::sync::atomic::Ordering::Relaxed); }
+        if !n.typing { tell("typing", String::new()); }
+        if !n.downloads { tell("saving", String::new()); }
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = n;
+}
+
+/// Before core starts, on a phone: has core say what there is to tell. A Fire TV never asks, so none of it runs there.
+#[cfg(target_os = "android")]
+pub(crate) fn listen(n: crate::prefs::Notify) {
+    if !phone() { return; }
+    use std::sync::atomic::Ordering::Relaxed;
+    jasktv_core::notices::on_plan(|| tell("plan", String::new()));
+    jasktv_core::typing::on_typing(|tv| {
+        // No longer wanted is said even when it's off: one may still be up.
+        let tv = tv.filter(|_| TYPING.load(Relaxed));
+        tell("typing", tv.map_or_else(String::new, |t| json!({ "name": t.name, "label": t.label, "open": format!("type/{}", crate::enc(&t.device)) }).to_string()));
+    });
+    jasktv_core::on_saving(|now, ended| {
+        if !DOWNLOADS.load(Relaxed) { return; }
+        if let Some(e) = ended { tell("saved", ended_words(&e).to_string()); }
+        use jasktv_core::Saving;
+        tell("saving", match now {
+            Saving::Running { title, percent, more } => json!({ "title": title, "percent": percent, "more": more }).to_string(),
+            Saving::Waiting { title, more } => json!({ "title": title, "waits": true, "more": more }).to_string(),
+            Saving::Nothing => String::new(),
+        });
+    });
+    apply(n);
+}
+
+#[cfg(target_os = "android")]
+static TYPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(target_os = "android")]
+static DOWNLOADS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A download that ended, as its notification says it: tapped, its title's page.
+#[cfg(target_os = "android")]
+fn ended_words(e: &jasktv_core::Saved) -> serde_json::Value {
+    let open = e.tmdb.map_or("library".to_string(), |id| format!("{}/{id}/{}", if e.show { "show" } else { "movie" }, crate::enc(&e.name)));
+    json!({ "id": e.id, "title": e.title, "done": e.done, "open": open })
+}
+
+/// For the buttons of the Notifications page: Android's question again, or its own page when it won't ask any more.
+pub(crate) fn allow() { tell("allow", String::new()) }
+
+#[cfg(test)]
+#[path = "notices_tests.rs"]
+mod tests;

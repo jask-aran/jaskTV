@@ -4,6 +4,7 @@
 pub(crate) mod live;
 pub(crate) mod settings;
 pub(crate) mod manage;
+pub(crate) mod shortcuts;
 #[cfg(test)]
 mod parity;
 pub(crate) mod anime;
@@ -1332,6 +1333,7 @@ fn hover(card: &std::rc::Rc<Card>) -> impl Fn(&mut State, bool, &mut Tx) + 'stat
     // dwell actually expires and the title is prewarmed).
     let card = card.clone();
     move |s, entered, tx| {
+        if entered { s.keys.lit = Some(card.clone()); } else if s.keys.lit.as_ref().is_some_and(|c| c.key == card.key) { s.keys.lit = None; }
         if entered && card.tmdb.is_some() {
             let due = tx.clock() + 0.15;
             s.hover = Some((due, card.clone()));
@@ -1382,7 +1384,10 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     if crate::trace::enabled() {
         crate::trace::note_visible_bytes(s.images.visible_bytes());
     }
-    view_inner(s, cx)
+    let root = view_inner(s, cx);
+    if !desktop_layout() { return root; }
+    let list = s.keys.list.then(|| shortcuts::sheet(s, cx.window_size().0));
+    root.children(list).on_any_press(|s: &mut State, button, _, tx| shortcuts::mouse(s, button, tx))
 }
 
 /// One piece of the app by itself, for a scene of the website's (demo.rs): "sources", the copies of the film it is on, or
@@ -2346,8 +2351,7 @@ fn desktop_header(s: &State, w: f32) -> El {
     if !s.open.is_empty() || searching || s.personal_collection.is_some() {
         title = title.child(glass_circle(&icons::BACK, "Back (Esc)", 36.0).key("header-back")
             .focusable(true).press_on_return().on_press(move |s: &mut State, tx: &mut Tx| {
-                if s.open.is_empty() && searching { s.query = rune::TextEdit::new(""); }
-                else { s.back(tx); }
+                shortcuts::step_back(s, tx);
             }));
     }
     let heading = if let Some(open) = s.open.last() { open.card.title.as_str() }
@@ -2372,7 +2376,7 @@ fn desktop_header(s: &State, w: f32) -> El {
     let mut tools = row().gap(10.0).items_center().child(el().w(search_width).shrink().child(search_field(s, search_width))).children(going_on);
     #[cfg(linked)]
     if crate::devices::linked() && crate::stage() == 'h' {
-        tools = tools.child(crate::components::glass_circle_around(icon(&icons::DEVICES, SEARCH_H * 0.48).color(c(0xF4F1ED)).live_opacity(&s.desktop_header_opacity), "Devices", SEARCH_H, true).key("nav-devices")
+        tools = tools.child(crate::components::glass_circle_around(icon(&icons::DEVICES, SEARCH_H * 0.48).color(c(0xF4F1ED)).live_opacity(&s.desktop_header_opacity), &shortcuts::hint("Devices", shortcuts::Do::Devices), SEARCH_H, true).label("Devices").key("nav-devices")
             .focusable(true).press_on_return().on_press(|s: &mut State| crate::devices::show(s, None))
             .children(devices_badge(s)));
     }
@@ -2439,7 +2443,7 @@ fn sidebar(s: &State, h: f32) -> El {
             .fill(if selected { white(0.15) } else { white(0.0) })
             .hover_fill(if greyed { white(0.0) } else if selected { white(0.17) } else { white(0.08) })
             .cursor(if greyed { Cursor::Default } else { Cursor::Pointer })
-            .help(if greyed { "No media server available".to_string() } else if mac() { format!("⌘{}", i + 1) } else { format!("Ctrl+{}", i + 1) })
+            .help(if greyed { "No media server available".to_string() } else { shortcuts::key_of(shortcuts::Do::Page(d)) })
             .child(icon(ic, 20.0).color(if greyed { white(0.35) } else if selected { Color::WHITE } else { c(0xB0B0B0) }))
             .child(label(d.label(), 14.0, if selected { 650.0 } else { 500.0 }, if greyed { white(0.4) } else if selected { Color::WHITE } else { c(0xC8C8C8) }).truncate().shrink());
         if !greyed {
@@ -2479,7 +2483,7 @@ fn sidebar(s: &State, h: f32) -> El {
     let on = s.dest == Dest::Settings && s.searched.is_empty() && s.open.is_empty();
     let settings_row = row().key("nav-settings").w_full().h(nav).radius(11.0).px(10.0).gap(10.0).items_center()
         .fill(if on { white(0.17) } else { white(0.0) }).hover_fill(if on { white(0.17) } else { white(0.08) }).cursor(Cursor::Pointer)
-        .help(if mac() { "⌘," } else { "Ctrl+," }).on_press(|s: &mut State, tx: &mut Tx| s.select(Dest::Settings, tx))
+        .help(shortcuts::key_of(shortcuts::Do::Page(Dest::Settings))).on_press(|s: &mut State, tx: &mut Tx| s.select(Dest::Settings, tx))
         .child(icon(&icons::GEAR, 20.0).color(if on { Color::WHITE } else { c(0xB0B0B0) }))
         .child(label("Settings", 14.0, if on { 600.0 } else { 500.0 }, if on { Color::WHITE } else { c(0xC8C8C8) }));
     bar.child(el().grow(1.0)).child(settings_row.tv())
@@ -2528,7 +2532,7 @@ fn account_button(s: &State, size: f32) -> El {
     };
     let (key, help) = if desktop_layout() { ("nav-account", "Profiles and account") } else { ("nav-settings", "Profiles and settings") };
     // A phone's help ghosted after a tap.
-    let button = crate::components::glass_circle_around(face.live_opacity(&s.desktop_header_opacity), if compact() { "" } else { help }, size, true).label(help).key(key)
+    let button = crate::components::glass_circle_around(face.live_opacity(&s.desktop_header_opacity), &if compact() { String::new() } else { shortcuts::hint(help, shortcuts::Do::Account) }, size, true).label(help).key(key)
         .on_press(|s: &mut State, tx: &mut Tx| { s.account_open = !s.account_open; s.profile_edit = None; if s.account_open { s.load_account_devices(); s.load_profiles(); } tx.instant(); });
     if s.premium() { button.border(2.0, c(PREMIUM)) } else { button }
 }
@@ -2568,6 +2572,10 @@ fn account_menu(s: &State) -> El {
     // A computer has it in its sidebar.
     if !desktop_layout() {
         out = out.child(plain("account-settings", &icons::GEAR, "Settings").on_press(|s: &mut State, tx: &mut Tx| { s.account_open = false; s.select(Dest::Settings, tx); }));
+    }
+    if desktop_layout() {
+        out = out.child(plain("account-shortcuts", &icons::MENU, "Keyboard shortcuts").on_press(|s: &mut State| { s.account_open = false; s.keys.list = true; })
+            .child(el().grow(1.0)).child(label(shortcuts::key_of(shortcuts::Do::List), 12.0, 400.0, c(DIM))));
     }
     let (head, sub) = if s.in_account() { (settings::email(s).unwrap_or("Signed in"), "Account and devices") } else { ("Log in or sign up", "Everything works without one") };
     out.child(line("account-page".into()).h(if tv { 48.0 } else { 54.0 }).on_press(to_page)
@@ -2626,14 +2634,14 @@ fn header_downloads(s: &State) -> El {
     let (running, failed) = (of("running"), of("failed").len());
     let pending = s.downloads.iter().any(|d| d.state != "done");
     if !pending {
-        return crate::components::glass_circle_around(icon(&icons::DOWNLOAD, SEARCH_H * 0.44).color(c(0xF4F1ED)).live_opacity(&s.desktop_header_opacity), "Downloads", SEARCH_H, true).key("nav-downloads")
+        return crate::components::glass_circle_around(icon(&icons::DOWNLOAD, SEARCH_H * 0.44).color(c(0xF4F1ED)).live_opacity(&s.desktop_header_opacity), &shortcuts::hint("Downloads", shortcuts::Do::Downloads), SEARCH_H, true).label("Downloads").key("nav-downloads")
             .focusable(true).press_on_return().on_press(|s: &mut State| s.toggle_downloads());
     }
     let (got, size) = running.iter().filter(|d| d.size > 0.0).fold((0.0, 0.0), |(g, z), d| (g + d.got, z + d.size));
     let word = if size > 0.0 { format!("{:.0}%", (got / size * 100.0).clamp(0.0, 100.0)) }
         else if !running.is_empty() { "Starting".into() } else if failed > 0 { format!("{failed} failed") } else if pending { "Waiting".into() } else { "Done".into() };
     glass_live(row().key("nav-downloads").h(SEARCH_H).px(14.0).gap(8.0).radius(SEARCH_H / 2.0).items_center(), 16.0, 0.55)
-        .hover_fill(white(0.2)).cursor(Cursor::Pointer).help("Downloads").focusable(true).press_on_return().tv().on_press(|s: &mut State| s.toggle_downloads())
+        .hover_fill(white(0.2)).cursor(Cursor::Pointer).help(shortcuts::hint("Downloads", shortcuts::Do::Downloads)).label("Downloads").focusable(true).press_on_return().tv().on_press(|s: &mut State| s.toggle_downloads())
         .child(icon(&icons::DOWNLOAD, 16.0).color(c(0xF4F1ED)).live_opacity(&s.desktop_header_opacity))
         .child(label(word, 13.0, 600.0, if running.is_empty() && failed > 0 { c(0xFF9A8A) } else { c(0xF4F1ED) }).live_opacity(&s.desktop_header_opacity))
 }
@@ -2972,7 +2980,7 @@ fn search_field(s: &State, wide: f32) -> El {
                 .child(icon(&icons::CLOSE, 14.0).color(c(0xD0D0D0))),
         );
     } else if wide >= 275.0 && !cfg!(target_os = "android") && !forced_phone() {
-        r = r.child(label(if mac() { "⌘F" } else { "Ctrl+F" }, 11.0, 400.0, c(0x8A8A8A)).live_opacity(&s.desktop_header_opacity));
+        r = r.child(label(shortcuts::key_of(shortcuts::Do::Search), 11.0, 400.0, c(0x8A8A8A)).live_opacity(&s.desktop_header_opacity));
     }
     r
 }
@@ -5684,13 +5692,10 @@ fn actions_room(s: &State, page: Option<&TitlePage>, width: f32) -> El {
     room.child(label(said, 14.0, 400.0, c(DIM)).wrap())
 }
 
-fn play_buttons(
-    s: &State,
-    page: &TitlePage,
-    card: &Card,
-    eps: &[(Episode, usize)],
-    width: f32,
-) -> El {
+/// What a title's Play button plays.
+struct ToPlay<'a> { item: Playing, pos: Option<&'a Position>, episode: Option<(i64, i64)>, count: usize }
+
+fn to_play<'a>(page: &'a TitlePage, card: &Card, eps: &'a [(Episode, usize)]) -> Option<ToPlay<'a>> {
     let count = page.own.len() + page.copies.len();
     let choice = page.continuation.as_ref().or(page.recommended.as_ref());
     let selected = choice
@@ -5720,7 +5725,24 @@ fn play_buttons(
         (playing(card, e), e.position.as_ref(), None, count)
     } else if let Some(cp) = page.copies.first() {
         (movie_copy(card, cp), cp.position.as_ref(), None, count)
-    } else {
+    } else { return None };
+    Some(ToPlay { item: choice.and_then(|c| c.play.clone()).unwrap_or(item), pos, episode, count })
+}
+
+/// Whether its Sources are of the whole show. Of a show only add-ons have, there is no whole to look over: they are asked
+/// about one episode.
+fn whole_show(page: &TitlePage, card: &Card) -> bool {
+    card.show && !(page.addons && page.own.is_empty() && page.episodes.iter().all(|e| e.media_key.starts_with("add|")))
+}
+
+fn play_buttons(
+    s: &State,
+    page: &TitlePage,
+    card: &Card,
+    eps: &[(Episode, usize)],
+    width: f32,
+) -> El {
+    let Some(ToPlay { item, pos, episode, count }) = to_play(page, card, eps) else {
         // Nothing playable: the note and the Watchlist pill share the one actions row (wrapping and
         // centring on a phone), instead of stacking as two loose rows.
         let mut actions = row().w(width).gap(10.0).items_center().flex_wrap();
@@ -5744,7 +5766,6 @@ fn play_buttons(
         }
         return actions;
     };
-    let item = choice.and_then(|c| c.play.clone()).unwrap_or(item);
     let resume = pos
         .filter(|p| !p.finished() && p.p > 5_000 && item.start.is_some_and(|start| start > 5_000));
     let caption = match episode {
@@ -5771,10 +5792,7 @@ fn play_buttons(
         if card.show { 156.0 } else { (width * 0.43).clamp(128.0, 150.0) }
     } else { 150.0 };
     // A show's top button opens the show-wide overview; a movie's opens its own sheet directly.
-    let show_card = card.show;
-    // Of a show only add-ons have, there is no whole to look over: they are asked about one episode.
-    let only_addons = page.addons && page.own.is_empty() && page.episodes.iter().all(|e| e.media_key.starts_with("add|"));
-    let show_card = show_card && !only_addons;
+    let show_card = whole_show(page, card);
     let sources_label = if show_card { "Show sources".to_string() } else if page.addons { "Sources".to_string() } else { format!("Sources · {count}") };
     let play_width = if card.tmdb.is_some() && phone { (width - source_width - 10.0).max(0.0) }
         else if phone { width } else if on_tv() { tv_metrics::TITLE_PLAY_W }
@@ -9100,6 +9118,27 @@ fn taken_card(s: &State, w: f32) -> Option<El> {
         .child(card.child(ok).role("dialog").label(t.words()).modal(true, |s: &mut State| s.taken = None).directional_focus()))
 }
 
+/// Skip intro / Skip credits / Next episode, where the server found them: the words, and where it goes. None: to what's next.
+fn skip_offer(p: &Play, t: f64) -> Option<(String, Option<f64>)> {
+    let in_range = |r: Option<[f64; 2]>| r.filter(|r| t >= r[0] && t < r[1] - 1.0);
+    if let Some(r) = in_range(p.item.intro) {
+        Some(("Skip intro".to_string(), Some(r[1])))
+    } else if p.in_credits(t)
+        && (p.item.credits.is_some() || !p.queue.is_empty() || p.item.subtitle.is_some())
+    {
+        Some((
+            if p.queue.is_empty() {
+                "Skip credits".to_string()
+            } else {
+                "Next episode".to_string()
+            },
+            None,
+        ))
+    } else {
+        None
+    }
+}
+
 fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> El {
     let (t, dur) = (p.time(), p.duration);
     // A phone turned sideways is short (about 360-430 pt tall): the desktop chrome at desktop sizes
@@ -9359,24 +9398,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
         }
         root
     };
-    // Skip intro / Skip credits / Next episode, where the server found them.
-    let in_range = |r: Option<[f64; 2]>| r.filter(|r| t >= r[0] && t < r[1] - 1.0);
-    let skip = if let Some(r) = in_range(p.item.intro) {
-        Some(("Skip intro".to_string(), Some(r[1])))
-    } else if p.in_credits(t)
-        && (p.item.credits.is_some() || !p.queue.is_empty() || p.item.subtitle.is_some())
-    {
-        Some((
-            if p.queue.is_empty() {
-                "Skip credits".to_string()
-            } else {
-                "Next episode".to_string()
-            },
-            None,
-        ))
-    } else {
-        None
-    };
+    let skip = skip_offer(p, t);
     let panels_any = s.player_sources
         || s.player_episodes
         || p.stats_open_active()
@@ -9741,7 +9763,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
     }
     if dense_plan.next && !p.queue.is_empty() {
         buttons = buttons.child(
-            player_circle(&icons::NEXT, "Next episode", btn)
+            player_circle(&icons::NEXT, &shortcuts::hint("Next episode", shortcuts::Do::Next), btn).label("Next episode")
                 .key("player-next").tv()
                 .on_press(|s: &mut State, tx: &mut Tx| s.next(tx)),
         );
@@ -9868,7 +9890,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
     #[cfg(linked)]
     if crate::devices::linked() && row_secondary && dense_plan.devices {
         buttons = buttons.child(
-            player_circle(&icons::DEVICES, "Play on another device", btn)
+            player_circle(&icons::DEVICES, &shortcuts::hint("Play on another device", shortcuts::Do::Devices), btn).label("Play on another device")
                 .key("player-devices")
                 .tv()
                 .on_press(|s: &mut State| { crate::devices::show(s, None); s.devices.over_button = true; }),
@@ -9880,7 +9902,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
         if dense_plan.tracks {
         // Icon-only when compact or via the overflow plan; labelled pill when there is room.
         let tracks = if !dense_plan.tracks_label {
-            player_circle(&icons::CAPTIONS, "Audio & subtitles", btn).key("player-tracks")
+            player_circle(&icons::CAPTIONS, &shortcuts::hint("Audio & subtitles", shortcuts::Do::Tracks), btn).label("Audio & subtitles").key("player-tracks")
         } else {
             row()
                 .key("player-tracks")
@@ -9925,7 +9947,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
         }
     }
     if p.is_live() && dense_plan.sources {
-        buttons = buttons.child(player_circle(&icons::LAYERS, "Streams", btn).key("player-streams").tv()
+        buttons = buttons.child(player_circle(&icons::LAYERS, &shortcuts::hint("Streams", shortcuts::Do::Streams), btn).label("Streams").key("player-streams").tv()
             .on_press(|s: &mut State, tx: &mut Tx| s.open_player_streams("player-streams", tx)));
     }
     if p.is_live() && dense_plan.episodes {
@@ -9936,7 +9958,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
     if p.item.tmdb.is_some() && !p.is_live() && row_secondary {
         if dense_plan.sources {
         buttons = buttons.child(
-            player_circle(&icons::LAYERS, "Sources", btn)
+            player_circle(&icons::LAYERS, &shortcuts::hint("Sources", shortcuts::Do::Copies), btn).label("Sources")
                 .key("player-sources")
                 .tv()
                 .on_press(|s: &mut State, tx: &mut Tx| {
@@ -9947,7 +9969,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
         }
         if p.item.show && dense_plan.episodes {
             buttons = buttons.child(
-                player_circle(&icons::LIBRARY, "Episodes", btn)
+                player_circle(&icons::LIBRARY, &shortcuts::hint("Episodes", shortcuts::Do::Episodes), btn).label("Episodes")
                     .key("player-episodes")
                     .tv()
                     .on_press(|s: &mut State, tx: &mut Tx| {
@@ -9999,7 +10021,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
     // (player_tv_worst_row's eleventh button, "aspect"), so showing it under Exo
     // again is exactly the row the density tests size for.
     if dense_plan.aspect {
-    let aspect = player_circle(&icons::ASPECT, if filled { "Fit" } else { "Fill" }, btn);
+    let aspect = player_circle(&icons::ASPECT, &shortcuts::hint(if filled { "Fit" } else { "Fill" }, shortcuts::Do::Fill), btn).label(if filled { "Fit" } else { "Fill" });
     // Lit while the picture fills the screen, like the running sleep timer.
     let aspect = if filled { aspect.fill(white(0.32)).border(1.0, white(0.3)) } else { aspect };
     buttons = buttons.child(

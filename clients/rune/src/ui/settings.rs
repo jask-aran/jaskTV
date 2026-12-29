@@ -4,13 +4,18 @@ use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Page { Account, Sources, Library, Playback, Look, Server, Parental, About }
+pub(crate) enum Page { Account, Sources, Library, Playback, Look, Server, Parental, About, Notifications }
 
 impl Page {
-    const EVERY: [Page; 8] = [Page::Account, Page::Sources, Page::Library, Page::Playback, Page::Look, Page::Server, Page::Parental, Page::About];
+    const EVERY: [Page; 9] = [Page::Account, Page::Sources, Page::Library, Page::Playback, Page::Look, Page::Server, Page::Parental, Page::About, Page::Notifications];
 
-    /// The ones this app has. Choosing folders isn't for a remote, and the website's preview has none.
-    fn all() -> impl Iterator<Item = Page> { Page::EVERY.into_iter().filter(|p| *p != Page::Library || !(on_tv() || cfg!(feature = "demo"))) }
+    /// The ones this app has, in the list's order. Choosing folders isn't for a remote, and the website's preview has none;
+    /// only a phone tells people things. (That one is the last of `EVERY`, whose places JASKTV_START goes by.)
+    fn all() -> impl Iterator<Item = Page> {
+        let phone = crate::notices::phone().then_some(Page::Notifications);
+        Page::EVERY.into_iter().filter(|p| *p != Page::Notifications && (*p != Page::Library || !(on_tv() || cfg!(feature = "demo"))))
+            .flat_map(move |p| [Some(p), phone.filter(|_| p == Page::Playback)]).flatten()
+    }
 
     fn name(self) -> &'static str {
         match self {
@@ -23,6 +28,7 @@ impl Page {
             Page::Server => if cfg!(windows) { "Server" } else { "Home server" },
             Page::Parental => "Parental controls",
             Page::About => "About",
+            Page::Notifications => "Notifications",
         }
     }
 
@@ -36,8 +42,12 @@ impl Page {
             Page::Server => &icons::SERVER,
             Page::Parental => &icons::LOCK,
             Page::About => &icons::INFO,
+            Page::Notifications => &icons::BELL,
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn has_notifications() -> bool { Page::all().any(|p| p == Page::Notifications) }
 
     pub(crate) fn nth(n: usize) -> Option<Page> { Page::EVERY.get(n).copied() }
 
@@ -126,6 +136,7 @@ fn now_line(s: &State, p: Page) -> Option<String> {
         Page::Server => server_labels(s).0.to_string(),
         Page::Parental => (if s.prefs.pin.is_empty() { "No PIN" } else { "PIN set" }).to_string(),
         Page::About => concat!("Version ", env!("CARGO_PKG_VERSION")).into(),
+        Page::Notifications => return Some(if crate::notices::allowed() { for_whom(s) } else { "Not allowed by Android".into() }),
     })
 }
 
@@ -145,6 +156,7 @@ fn cards(s: &State, p: Page, w: f32) -> Vec<El> {
         Page::Server => server(s),
         Page::Parental => vec![card(parental_rows(s))],
         Page::About => about(s),
+        Page::Notifications => notifications(s),
     });
     out
 }
@@ -447,6 +459,31 @@ fn playback(s: &State) -> Vec<El> {
     out
 }
 
+// ---- Notifications (a phone) -------------------------------------------------------------------------------------
+
+/// Whose they are: the profile this phone is on.
+fn for_whom(s: &State) -> String {
+    match s.profile().map(|p| p.name.trim()).filter(|n| !n.is_empty()) { Some(n) => format!("For {n}"), None => "On this phone".into() }
+}
+
+fn notifications(s: &State) -> Vec<El> {
+    let n = s.prefs.notify;
+    let mut out = Vec::new();
+    if !crate::notices::allowed() {
+        out.push(card(vec![setting("Android isn’t letting jaskTV notify you", None, main_button("notify-allow", "Allow", |_, _| crate::notices::allow()))]));
+    }
+    out.push(section(&for_whom(s), vec![
+        setting("Games", Some("When one you set a reminder for starts, or a team you follow plays"), toggle("notify-games", n.games, |s, tx| s.set_notify(|n| n.games = !n.games, tx))),
+        setting("Programmes", Some("When one you set a reminder for starts"), toggle("notify-programmes", n.programmes, |s, tx| s.set_notify(|n| n.programmes = !n.programmes, tx))),
+        setting("New episodes", Some("Of shows you’re watching or have on your watchlist. Never at night"), toggle("notify-episodes", n.episodes, |s, tx| s.set_notify(|n| n.episodes = !n.episodes, tx))),
+        setting("Typing for a TV", Some("When a TV you’re using needs text. No sound"), toggle("notify-typing", n.typing, |s, tx| s.set_notify(|n| n.typing = !n.typing, tx))),
+    ]));
+    out.push(section("From this phone", vec![
+        setting("Downloads", Some(if n.downloads { "While one runs, and when it’s done" } else { "Off, a download only goes on while jaskTV is open" }), toggle("notify-downloads", n.downloads, |s, tx| s.set_notify(|n| n.downloads = !n.downloads, tx))),
+    ]));
+    out
+}
+
 /// How much memory a film may take, from this device's sizes.
 #[cfg(engine)]
 fn memory_choice(p: &crate::prefs::Prefs, mobile: bool) -> El {
@@ -570,7 +607,10 @@ fn about(s: &State) -> Vec<El> {
     #[cfg(not(target_os = "android"))]
     let player = if cfg!(windows) { "FFmpeg 8.1, on the graphics card" } else { "The browser’s" };
     let mut rows = vec![setting("jaskTV", Some(concat!("Version ", env!("CARGO_PKG_VERSION"))), el()), setting("Player", Some(player), el())];
-    if desktop_layout() { rows.push(setting("Keys", Some("Space or K plays and pauses · ← → skip 10 s · ↑ ↓ volume · M mute · F full screen · Esc back"), el()).key("about-keys")); }
+    if desktop_layout() {
+        let keys = format!("{} anywhere, or ?", shortcuts::key_of(shortcuts::Do::List));
+        rows.push(setting("Keyboard shortcuts", Some(&keys), button("show-shortcuts", "Show", |s, _| s.keys.list = true)).key("about-keys"));
+    }
     if on_tv() { rows.push(setting("Remote", Some("Hold OK, or press Menu, for what else a film, episode or channel can do · In a film, ← → skip 10 s · In live TV, ↓ shows what else is on"), el()).key("about-remote")); }
     else if phone_layout() { rows.push(setting("Touch", Some("Hold a film, episode or channel for what else it can do · Tap twice at the left or right of a film to skip 10 s"), el()).key("about-touch")); }
     // TMDB asks for its sentence, the list for its licence.

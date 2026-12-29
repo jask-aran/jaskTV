@@ -25,6 +25,7 @@ mod update;
 pub use handoff::CastItem;
 mod lanpeer;
 mod nearby;
+pub mod notices;
 pub use home::set_device_state;
 pub use lanpeer::{on_remote_command, set_presence};
 mod link;
@@ -36,6 +37,7 @@ mod matcher;
 mod peers;
 mod provider;
 mod relay;
+mod reminders;
 mod search;
 /// How well a title fits what is typed: the app looks through what it already holds with the same rules.
 pub use jasktv_engine::search::Query as TitleQuery;
@@ -46,7 +48,9 @@ pub use share::{act, glance, share};
 mod skips;
 mod torrent;
 mod torrents;
+pub mod typing;
 mod tv;
+pub use library::{on_saving, Saved, Saving};
 pub use tv::{offer_screens, on_feeding, screen_page, set_sound_maker, stop_feeding, toggle_feeding, Feeding, Maker as SoundMaker};
 
 /// Recognise named intro and end-credit chapters from a player's already-open media.
@@ -1172,6 +1176,11 @@ fn serve(cfg: Config, server: Arc<Server>, port: u16, launch_token: Option<Strin
                 }
             }
         });
+    }
+    // What a phone tells of with the app closed.
+    if notices::wanted() {
+        let core = core.clone();
+        std::thread::spawn(move || api::coming::run(core));
     }
     // Commands from the control panel arrive as records; the live connection wakes core when any record changes.
     {

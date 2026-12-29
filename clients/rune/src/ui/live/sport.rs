@@ -1385,6 +1385,12 @@ fn ways(s: &State, e: Ev, lead: bool) -> Vec<El> {
 
 fn reminder(e: Ev) -> Reminder { Reminder { id: e.id.clone(), title: e.title.clone(), at: e.start, keys: e.best().map(|w| w.keys.clone()).unwrap_or_default() } }
 
+/// Where a game's reminder is told, as the bell's help says it.
+fn told_sentence(s: &State) -> String {
+    let t = crate::notices::told_where(s, false);
+    format!("{}{}", t[..1].to_uppercase(), &t[1..])
+}
+
 /// Remind me, and every game of a followed (else the home) side.
 fn reminders(s: &State, e: Ev) -> Vec<El> {
     if e.live || e.done || e.untimed || e.all_day { return vec![]; }
@@ -1399,11 +1405,11 @@ fn remind_line(s: &State, e: Ev, bells: bool) -> El {
     let (r, on) = (reminder(e), s.reminded(&e.id));
     let ink = if on && !on_tv() { Color::BLACK } else { Color::WHITE };
     let mut line = row().w_full().gap(6.0).items_center()
-        .child(look(row().key("remind").px(12.0).gap(7.0), on).help("While jaskTV is open").child(icon(if on { &icons::CHECK } else { &icons::BELL }, 15.0).color(ink).group_color(if on_tv() { Color::BLACK } else { ink })).child(lit_ink(label("Remind me", 13.0, 600.0, ink)))
+        .child(look(row().key("remind").px(12.0).gap(7.0), on).help(told_sentence(s)).child(icon(if on { &icons::CHECK } else { &icons::BELL }, 15.0).color(ink).group_color(if on_tv() { Color::BLACK } else { ink })).child(lit_ink(label("Remind me", 13.0, 600.0, ink)))
             .stop().on_press(move |s: &mut State| s.toggle_reminder(r.clone())));
     let teams = s.live.sport_info(&e.sport).is_some_and(|i| i.teams);
     for side in e.sides.iter().filter(|x| teams && !x.id.is_empty()) {
-        let (id, on) = (side.id.clone(), s.prefs.remind_teams.contains(&side.id));
+        let (id, on) = (side.id.clone(), s.asked.teams.contains(&side.id));
         line = line.child(look(row().key(format!("remind-{id}")).px(8.0).gap(4.0), on).help(format!("Remind me of every {} game", side.short))
             .children((on || bells).then(|| icon(if on { &icons::CHECK } else { &icons::BELL }, 12.0).color(if on && !on_tv() { Color::BLACK } else { white(0.75) }).group_color(if on_tv() || on { Color::BLACK } else { white(0.75) }))).child(crest(s, side, 19.0, 19.0))
             .stop().on_press(move |s: &mut State| s.toggle_team_reminder(id.clone())));
@@ -1422,9 +1428,9 @@ fn remind_pills(s: &State, e: Ev, teams: bool) -> El {
         .child(pill("remind".into(), lit_ink(icon(&icons::BELL, 15.0).color(Color::WHITE)), "This game".into(), s.reminded(&e.id)).stop().on_press(move |s: &mut State| s.toggle_reminder(r.clone())));
     for side in e.sides.iter().filter(|x| teams && !x.id.is_empty()) {
         let id = side.id.clone();
-        pills = pills.child(pill(format!("remind-{id}"), crest(s, side, 18.0, 18.0), format!("All {} games", side.short), s.prefs.remind_teams.contains(&side.id)).stop().on_press(move |s: &mut State| s.toggle_team_reminder(id.clone())));
+        pills = pills.child(pill(format!("remind-{id}"), crest(s, side, 18.0, 18.0), format!("All {} games", side.short), s.asked.teams.contains(&side.id)).stop().on_press(move |s: &mut State| s.toggle_team_reminder(id.clone())));
     }
-    col().w_full().gap(8.0).child(label("Remind me, while jaskTV is open", 12.0, 400.0, c(DIM))).child(pills)
+    col().w_full().gap(8.0).child(label(format!("Remind me, {}", crate::notices::told_where(s, false)), 12.0, 400.0, c(DIM)).wrap()).child(pills)
 }
 
 /// The two badges on their teams' colours, with the score between them.
