@@ -110,19 +110,21 @@ mod tests {
             s.account = account.map(|a| Account { account: a.into(), ..Default::default() });
         }).state.premium();
         assert_eq!([shows(true, None), shows(true, Some("signed_in")), shows(true, Some("standalone")), shows(false, Some("signed_in"))], [true, true, false, false]);
-        // Said in the account's menu on a computer, on the account's button on a phone.
         let rt = runtime(|s| (s.prefs.premium, s.account_open) = (true, true));
-        assert_eq!(rt.presented("premium-pill").is_some(), desktop_layout());
+        assert!(rt.presented("premium-pill").is_some());
     }
 
-    /// Who watches here, in the account menu on a computer, and one of them being named.
+    /// Who watches here, in the account menu, and one of them being named.
     #[test]
     fn the_account_menu_has_the_profiles() {
-        if !desktop_layout() { return; }
         let of = |id: &str, name: &str, active: bool| crate::model::Profile { id: id.into(), name: name.into(), colour: 1, active };
         let mut rt = runtime(|s| { s.account_open = true; s.profiles = vec![of("main", "", false), of("ab", "Sam", true)]; });
         for _ in 0..20 { rt.frame(1.0 / 60.0); }
         assert!(["profile-0", "profile-1", "profile-edit-1", "profile-new", "account-page"].iter().all(|k| rt.presented(k).is_some()));
+        // Where there is no sidebar, Settings is in it too, and on a TV the other devices.
+        assert_eq!(rt.presented("account-settings").is_some(), !desktop_layout());
+        #[cfg(linked)]
+        assert_eq!(rt.presented("account-devices").is_some(), on_tv() && crate::devices::linked());
         rt.update(|s, _| s.profile_edit = Some(crate::ProfileEdit::new(s.profiles.get(1), 0)));
         for _ in 0..20 { rt.frame(1.0 / 60.0); }
         assert!(["profile-name", "profile-colour-7", "profile-save", "profile-delete"].iter().all(|k| rt.presented(k).is_some()) && rt.presented("profile-new").is_none());

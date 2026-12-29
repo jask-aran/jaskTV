@@ -140,8 +140,7 @@ pub(super) fn tv_bars(s: &State, _w: f32, root: El) -> El {
         search = search.border(1.5, white(0.5));
     }
     let downloads = downloads_pill(s);
-    let mut settings = glass_circle(&icons::GEAR, "Settings", tv_metrics::TOPBAR_CIRCLE * u).key("nav-settings").tv()
-        .on_press(|s: &mut State, tx: &mut Tx| s.select(Dest::Settings, tx));
+    let mut settings = account_button(s, tv_metrics::TOPBAR_CIRCLE * u);
     if on(Dest::Settings) {
         settings = settings.border(2.0, white(0.7));
     }
@@ -222,6 +221,7 @@ pub(super) fn field_hint(s: &State, key: &str) -> &'static str {
         "jellyfin-password" => "Jellyfin password",
         "addon-address" => "https://…/manifest.json",
         "fix-name" => "Its name",
+        "profile-name" => "Name",
         "tmdb-key" => "Paste your TMDB key",
         "omdb-key" => "Paste your OMDB key",
         "pair-code" => "Pairing code",
@@ -288,6 +288,7 @@ fn key_button(id: String, caption: &str, wide: f32, size: f32, prominent: bool) 
 /// on a desktop `JASKTV_TV=1` build and the OS IME opens on Android TV.
 fn system_field(s: &State, hint: &str) -> El {
     let (edit, pick): (&rune::TextEdit, fn(&mut State) -> &mut rune::TextEdit) = match s.tv_field_key {
+        "profile-name" => (s.profile_edit.as_ref().map_or(&s.query, |e| &e.name), |s: &mut State| match &mut s.profile_edit { Some(e) => &mut e.name, None => &mut s.query }),
         "jellyfin-address" => (&s.jellyfin_address, |s: &mut State| &mut s.jellyfin_address),
         "jellyfin-user" => (&s.jellyfin_user, |s: &mut State| &mut s.jellyfin_user),
         "jellyfin-password" => (&s.jellyfin_password, |s: &mut State| &mut s.jellyfin_password),

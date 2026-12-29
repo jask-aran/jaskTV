@@ -5222,7 +5222,7 @@ impl State {
     fn up_hold_blocked(&self) -> bool {
         let blocked = self.play.is_some() || self.tv_keys || self.tv_keyboard_system
             || self.show_sign_in || self.welcome_shown() || self.scanning_qr
-            || self.pin_entry.is_some() || self.asking() || self.menu.is_some() || self.downloads_open || self.syncing_open || self.files_open() || self.tv_context.is_some()
+            || self.pin_entry.is_some() || self.asking() || self.menu.is_some() || self.downloads_open || self.syncing_open || self.account_open || self.files_open() || self.tv_context.is_some()
             || self.open.last().is_some_and(|o| o.sources.is_some())
             || self.show_sources_open || self.show_season_download_open;
         #[cfg(linked)]
@@ -5277,6 +5277,7 @@ impl State {
                 || self.results.is_some()
                 || self.downloads_open
                 || self.syncing_open
+                || self.account_open
                 || self.menu.is_some()
                 || self.tv_context.is_some()
                 || ui::is_tv_nav_focus(self.last_focus_key.as_deref());
@@ -5589,6 +5590,7 @@ impl State {
             "jellyfin-password" => &mut self.jellyfin_password,
             "addon-address" => &mut self.addon_edit,
             "fix-name" => &mut self.manage.name,
+            "profile-name" => &mut self.profile_edit.as_mut()?.name,
             "tmdb-key" => &mut self.tmdb_key_edit,
             "omdb-key" => &mut self.omdb_key_edit,
             "pair-code" => &mut self.pair_code_edit,
@@ -5612,6 +5614,7 @@ impl State {
             "jellyfin-password" => &self.jellyfin_password.text,
             "addon-address" => &self.addon_edit.text,
             "fix-name" => &self.manage.name.text,
+            "profile-name" => self.profile_edit.as_ref().map_or("", |e| &e.name.text),
             "tmdb-key" => &self.tmdb_key_edit.text,
             "omdb-key" => &self.omdb_key_edit.text,
             "pair-code" => &self.pair_code_edit.text,
@@ -8940,7 +8943,7 @@ fn on_key_inner(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             if !hold { play_tv_sound(s, sound::SELECT); }
         }
     }
-    if s.account_open && ev.key == Key::Enter && !tx.key_repeat() && tx.focused() == Some("profile-name") { s.save_profile(); return true; }
+    if s.account_open && !ui::on_tv() && ev.key == Key::Enter && !tx.key_repeat() && tx.focused() == Some("profile-name") { s.save_profile(); return true; }
     if s.play.is_some() {
         // Player popovers and secondary panels are modal focus traps on every build that can
         // show them: arrows/OK/space belong to the panel, and only transport media keys pass
@@ -9289,7 +9292,7 @@ fn on_key_inner(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     // menu and TV keyboard are all modals now, so Escape/Back dismisses (and restores focus)
     // there instead of exiting the page or, on Android, the app.
     if s.open.last().is_some_and(|o| o.sources.is_some()) || s.show_sources_open || s.show_season_download_open
-        || s.downloads_open || s.syncing_open || s.files_open() || s.menu.is_some() || s.tv_context.is_some() || s.tv_keys || s.pin_entry.is_some() || s.asking() { return false; }
+        || s.downloads_open || s.syncing_open || s.account_open || s.files_open() || s.menu.is_some() || s.tv_context.is_some() || s.tv_keys || s.pin_entry.is_some() || s.asking() { return false; }
     // Desktop inline search: Escape clears the query and drops focus in one press so arrows
     // leave the field instead of staying trapped in the text editor.
     if matches!(&ev.key, Key::Escape) && (tx.focused() == Some("search") || tx.focused_path().is_some_and(|p| p.split('/').any(|k| k == "search"))) {

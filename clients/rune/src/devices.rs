@@ -638,18 +638,19 @@ fn pad(id: &str, avail_w: f32, playing: bool, phone: bool) -> El {
             .child(kbtn("On now", "What else is on", Some(&icons::LIBRARY), 166, 2.0 * key_w + 8.0, 54.0, 16.0)))
 }
 
-/// The Devices list on a computer, under its button: this PC (or the home server) first, then the others.
-fn menu(s: &State) -> El {
+/// The Devices list, under its button (a TV has it in the menu under its last one): this PC or the home server first, then the others.
+fn menu(s: &State, w: f32) -> El {
     let d = &s.devices;
     let line = |key: String, glyph: &'static Icon, name: &str, about: String, lit: bool, dot: Option<u32>| row().key(key).w_full().h(54.0).px(10.0).gap(12.0).radius(12.0).items_center()
-        .cursor(Cursor::Pointer).hover_fill(white(0.08)).focusable(true).press_on_return().focus_fill(white(0.12))
+        .cursor(Cursor::Pointer).hover_fill(white(0.08)).tv().tv_inner_ring().focus_fill(white(0.12))
         .child(el().size(22.0, 22.0).child(icon(glyph, 20.0).color(white(if lit { 0.9 } else { 0.45 })))
             .children(dot.map(|hue| el().absolute(14.0, 13.0).size(10.0, 10.0).radius(5.0).fill(c(hue)).border(2.0, c(0x161514)))))
         .child(col().grow(1.0).shrink().min_w(0.0).gap(2.0).child(label(name, 14.0, 600.0, white(if lit { 1.0 } else { 0.6 })).truncate())
             .children((!about.is_empty()).then(|| label(about, 12.0, 400.0, white(if lit { 0.6 } else { 0.45 })).truncate())));
     let (name, about) = crate::ui::server_labels(s);
     let name = name.strip_prefix("jaskTV server on ").or_else(|| name.strip_prefix("jaskTV on ")).unwrap_or(name);
-    let mut list = col().w_full().child(line("device-server".into(), &icons::SERVER, name, about, true, crate::ui::server_dot(s).or(Some(0x8A8A8A))).help("Server settings").child(icon(&icons::GEAR, 16.0).color(white(0.55)))
+    let server = line("device-server".into(), &icons::SERVER, name, about, true, crate::ui::server_dot(s).or(Some(0x8A8A8A)));
+    let mut list = col().w_full().child(if crate::ui::on_tv() { server.autofocus() } else { server }.help("Server settings").child(icon(&icons::GEAR, 16.0).color(white(0.55)))
         .on_press(|s: &mut State, tx: &mut Tx| { close(s); s.open_settings(crate::ui::settings::Page::Server, tx); }));
     // Those here first, then the ones seen last.
     let mut rows: Vec<&Value> = d.rows.iter().flatten().filter(|x| x["id"].is_string()).collect();
@@ -670,7 +671,7 @@ fn menu(s: &State) -> El {
         let mut one = line(format!("device-{}", crate::enc(&id)), glyph, x["name"].as_str().unwrap_or("Device"), about, near, near.then_some(0x7BD88F)).help("Remote");
         if let Some(take) = watch_here(&id, x) {
             one = one.child(el().key(format!("watch-here-{}", crate::enc(&id))).h(30.0).px(12.0).radius(15.0).center().fill(white(0.12)).hover_fill(white(0.2)).cursor(Cursor::Pointer)
-                .focusable(true).press_on_return().on_press(move |s: &mut State| take(s)).child(label("Watch here", 12.5, 600.0, Color::WHITE)));
+                .tv().on_press(move |s: &mut State| take(s)).child(label("Watch here", 12.5, 600.0, Color::WHITE)));
         }
         list = list.child(one.on_press(move |s: &mut State| { s.devices.remote = Some(id.clone()); s.devices.text_draft = rune::TextEdit::new(""); }));
     }
@@ -693,7 +694,7 @@ fn menu(s: &State) -> El {
                 .child(icon(if copied { &icons::CHECK } else { &COPY }, 16.0).color(white(0.75))))
             .children(or.map(|or| label(or, 12.0, 400.0, white(0.45)).px(14.0).pb(4.0)))
     }));
-    crate::components::glass_menu(col().key("devices").anchored_fit("nav-devices", rune::Side::Bottom, rune::Align::End, 10.0).anchored_margin(12.0).w(340.0).padding(8.0).radius(18.0), 32.0, 0.55)
+    crate::components::glass_menu(col().key("devices").anchored_fit(if crate::ui::on_tv() { "nav-settings" } else { "nav-devices" }, rune::Side::Bottom, rune::Align::End, 10.0).anchored_margin(12.0).w((w - 24.0).min(340.0)).padding(8.0).radius(18.0).min_h(0.0).scroll(ScrollSpec::default()), 32.0, if crate::ui::on_tv() { 0.92 } else { 0.55 })
         .role("dialog").label("Devices").modal(true, close).directional_focus().on_background_press(|_: &mut State| {}).child(list)
 }
 
@@ -723,7 +724,8 @@ fn watch_here(id: &str, device: &Value) -> Option<impl Fn(&mut State) + 'static>
 
 pub fn sheet(s: &State, h: f32, w: f32) -> El {
     let d = &s.devices;
-    if crate::ui::desktop_layout() && d.remote.is_none() && d.choice.is_none() && !d.pending && s.play.is_none() { return menu(s); }
+    // A phone and a TV have the button it hangs from only while no title is open.
+    if (crate::ui::desktop_layout() || s.open.is_empty()) && d.remote.is_none() && d.choice.is_none() && !d.pending && s.play.is_none() { return menu(s, w); }
     // TV: a wider panel (476pt native, was 560pt at the preview scale) so the 41pt
     // remote-pad rows fit without wrapping. Phone: a centred sheet up to 520pt with
     // 16pt margins each side (380pt at 412dp, 328pt at 360dp); at 320dp the 280pt floor

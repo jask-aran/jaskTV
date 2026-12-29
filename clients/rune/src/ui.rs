@@ -1826,7 +1826,7 @@ fn browse(s: &State, w: f32, h: f32) -> El {
         root = root.child(el().key("syncing-catch").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).on_press(|s: &mut State| s.syncing_open = false))
             .child(syncing::panel(s));
     }
-    if s.account_open && desktop_layout() { root = root.child(account_menu(s)); }
+    if s.account_open && (desktop_layout() || s.open.is_empty()) { root = root.child(account_menu(s)); }
     if let Some(p) = manage::files_panel(s, w) { root = root.child(p); }
     if let Some(n) = manage::notice(s, w) { root = root.child(n); }
     // The show-wide Sources overview sits under the per-episode sheet: shown only while that sheet
@@ -2366,7 +2366,7 @@ fn desktop_header(s: &State, w: f32) -> El {
             .focusable(true).press_on_return().on_press(|s: &mut State| crate::devices::show(s, None))
             .children(server_dot(s).map(|hue| el().pin(None, Some(1.0), Some(1.0), None).size(10.0, 10.0).radius(5.0).fill(c(hue)).border(2.0, c(CANVAS)))));
     }
-    tools = tools.child(account_button(s));
+    tools = tools.child(account_button(s, SEARCH_H));
     // Scrolling down fades the destination title/back block fully to 0 (see
     // `sync_desktop_header`); search and the buttons beside it only dim, and of those only what is on the
     // glass: glass that is seen through a little has its blur seen through as well, and the page is sharp behind it.
@@ -2498,35 +2498,40 @@ fn profile_face(name: &str, colour: usize, size: f32) -> El {
     }
 }
 
-/// Who is watching, and the way to the account. Its gold ring is Premium's.
-fn account_button(s: &State) -> El {
+/// Who is watching, and the way to the account. Its gold ring is Premium's. On a phone and a TV it is the way to Settings
+/// too, in the place the gear had, and goes by its key.
+fn account_button(s: &State, size: f32) -> El {
     let face = match s.profile().filter(|p| !p.name.is_empty() || s.profiles.len() > 1) {
-        Some(p) => profile_face(&p.name, p.colour, SEARCH_H - 12.0),
-        None => icon(&PERSON, SEARCH_H * 0.5).color(c(0xF4F1ED)),
+        Some(p) => profile_face(&p.name, p.colour, size - 12.0),
+        None => icon(&PERSON, size * 0.5).color(c(0xF4F1ED)),
     };
-    let button = crate::components::glass_circle_around(face.live_opacity(&s.desktop_header_opacity), "Profiles and account", SEARCH_H, true).label("Profiles and account").key("nav-account").focusable(true).press_on_return()
+    let (key, help) = if desktop_layout() { ("nav-account", "Profiles and account") } else { ("nav-settings", "Profiles and settings") };
+    // A phone's help ghosted after a tap.
+    let button = crate::components::glass_circle_around(face.live_opacity(&s.desktop_header_opacity), if compact() { "" } else { help }, size, true).label(help).key(key)
         .on_press(|s: &mut State, tx: &mut Tx| { s.account_open = !s.account_open; s.profile_edit = None; if s.account_open { s.load_account_devices(); s.load_profiles(); } tx.instant(); });
     if s.premium() { button.border(2.0, c(PREMIUM)) } else { button }
 }
 
 /// What it opens: the profiles, one of them being changed, or the account they're in.
 fn account_menu(s: &State) -> El {
+    let (tv, anchor) = (on_tv(), if desktop_layout() { "nav-account" } else { "nav-settings" });
     let to_page = |s: &mut State, tx: &mut Tx| { s.account_open = false; s.open_settings(settings::Page::Account, tx); };
-    let menu = glass_menu(col().key("account-menu").anchored_fit("nav-account", Side::Bottom, Align::End, 10.0).anchored_margin(12.0).w(300.0).padding(8.0).gap(2.0).radius(18.0), 32.0, 0.55)
+    let menu = glass_menu(col().key("account-menu").anchored_fit(anchor, Side::Bottom, Align::End, 10.0).anchored_margin(12.0).w(300.0).padding(8.0).gap(2.0).radius(18.0).min_h(0.0).scroll(ScrollSpec::default()), 32.0, if tv { 0.92 } else { 0.55 })
         .role("dialog").label("Profiles and account").modal(true, |s: &mut State| if s.profile_edit.take().is_none() { s.account_open = false; }).directional_focus().on_background_press(|_: &mut State| {});
     if let Some(e) = &s.profile_edit { return menu.child(profile_form(s, e)); }
-    let line = |key: String| row().key(key).w_full().h(46.0).px(10.0).gap(12.0).radius(12.0).items_center().cursor(Cursor::Pointer).hover_fill(white(0.09)).focusable(true).press_on_return().focus_fill(white(0.09));
+    let line = |key: String| row().key(key).w_full().h(if tv { 40.0 } else { 46.0 }).px(10.0).gap(12.0).radius(12.0).items_center().cursor(Cursor::Pointer).hover_fill(white(0.09)).tv().tv_inner_ring().focus_fill(white(0.09));
     let mut out = menu;
     for (n, p) in s.profiles.iter().enumerate() {
         let (id, name, active) = (p.id.clone(), p.name.clone(), p.active);
         let nameless = name.is_empty();
         let edit = move |s: &mut State, tx: &mut Tx| { s.profile_edit = s.profiles.get(n).map(|p| ProfileEdit::new(Some(p), 0)); tx.focus_when_shown("profile-name", true); tx.instant(); };
-        out = out.child(line(format!("profile-{n}"))
+        let row = line(format!("profile-{n}"));
+        out = out.child(if tv && active { row.autofocus() } else { row }
             .on_press(move |s: &mut State, tx: &mut Tx| if active { if nameless { edit(s, tx) } else { s.account_open = false } } else { s.change_profile(serde_json::json!({ "use": id })) })
             .child(profile_face(&name, p.colour, 30.0))
             .child(label(if nameless { if s.profiles.len() > 1 { "First profile".to_string() } else { "Add your name".to_string() } } else { name }, 14.0, if active { 600.0 } else { 500.0 }, c(INK)).truncate().grow(1.0).shrink())
             .children(active.then(|| icon(&icons::CHECK, 16.0).color(c(INK))))
-            .child(el().key(format!("profile-edit-{n}")).size(30.0, 30.0).radius(15.0).center().cursor(Cursor::Pointer).hover_fill(white(0.14)).help("Change").focusable(true).press_on_return().focus_fill(white(0.14))
+            .child(el().key(format!("profile-edit-{n}")).size(30.0, 30.0).radius(15.0).center().cursor(Cursor::Pointer).hover_fill(white(0.14)).help("Change").tv().focus_fill(white(0.14))
                 .on_press(edit).child(icon(&icons::PENCIL, 15.0).color(c(0xA8A8A8)))));
     }
     if !s.profiles.is_empty() {
@@ -2537,23 +2542,33 @@ fn account_menu(s: &State) -> El {
             .child(label("New profile", 14.0, 500.0, c(INK))))
             .child(el().w_full().h(1.0).my(6.0).fill(white(0.09)));
     }
+    let plain = |key: &str, glyph: &'static rune::Icon, word: &str| line(key.into())
+        .child(el().size(30.0, 30.0).center().child(icon(glyph, 18.0).color(c(0xC8C8C8)))).child(label(word, 14.0, 500.0, c(INK)).truncate());
+    // A computer has these in its sidebar and header, a phone the second in its header.
+    #[cfg(linked)]
+    if tv && crate::devices::linked() {
+        out = out.child(plain("account-devices", &icons::TV, "Devices").on_press(|s: &mut State, tx: &mut Tx| { s.account_open = false; crate::devices::show(s, None); tx.instant(); }));
+    }
+    if !desktop_layout() {
+        out = out.child(plain("account-settings", &icons::GEAR, "Settings").on_press(|s: &mut State, tx: &mut Tx| { s.account_open = false; s.select(Dest::Settings, tx); }));
+    }
     let (head, sub) = if s.in_account() { (settings::email(s).unwrap_or("Signed in"), "Account and devices") } else { ("Log in or sign up", "Everything works without one") };
-    out.child(line("account-page".into()).h(54.0).on_press(to_page)
-        .child(el().size(30.0, 30.0).center().child(icon(&icons::GEAR, 18.0).color(c(0xC8C8C8))))
+    out.child(line("account-page".into()).h(if tv { 48.0 } else { 54.0 }).on_press(to_page)
+        .child(el().size(30.0, 30.0).center().child(icon(if desktop_layout() { &icons::GEAR } else { &PERSON }, 18.0).color(c(0xC8C8C8))))
         .child(col().grow(1.0).shrink().min_w(0.0).gap(2.0).items_start().child(label(head, 13.5, 500.0, c(INK)).truncate().w_full()).child(label(sub, 12.0, 400.0, c(DIM)).truncate()))
         .children(s.premium().then(|| premium_pill(10.0))))
 }
 
 fn profile_form(s: &State, e: &ProfileEdit) -> El {
     let button = |key: &str, text_: &str, main: bool| el().key(key.to_string()).h(34.0).px(15.0).radius(17.0).center().cursor(Cursor::Pointer).fill(if main { white(0.92) } else { white(0.12) }).hover_fill(if main { Color::WHITE } else { white(0.2) })
-        .focusable(true).press_on_return().child(label(text_, 13.0, 600.0, if main { c(0x111111) } else { Color::WHITE }));
+        .tv().focus_fill(if main { Color::WHITE } else { white(0.2) }).child(label(text_, 13.0, 600.0, if main { c(0x111111) } else { Color::WHITE }));
     let named = !e.name.text.trim().is_empty();
     let mut form = col().w_full().padding(10.0).gap(14.0).items_start()
         .child(row().w_full().gap(12.0).items_center().child(profile_face(&e.name.text, e.colour, 44.0))
             .child(text_field(&e.name, "profile-name", "Name", |s| match &mut s.profile_edit { Some(e) => &mut e.name, None => &mut s.query })))
         .child(row().w_full().justify_between().children((0..PROFILE_COLOURS.len()).map(|n| {
             let on = n == e.colour % PROFILE_COLOURS.len();
-            el().key(format!("profile-colour-{n}")).size(28.0, 28.0).radius(14.0).center().cursor(Cursor::Pointer).focusable(true).press_on_return().hover_fill(white(0.14))
+            el().key(format!("profile-colour-{n}")).size(28.0, 28.0).radius(14.0).center().cursor(Cursor::Pointer).tv().hover_fill(white(0.14))
                 .on_press(move |s: &mut State| if let Some(e) = &mut s.profile_edit { e.colour = n; })
                 .child(el().size(20.0, 20.0).radius(10.0).fill(c(PROFILE_COLOURS[n]))).border(2.0, if on { Color::WHITE } else { white(0.0) })
         })));
@@ -2675,7 +2690,8 @@ fn bars(s: &State, w: f32, root: El) -> El {
         // On a phone this is the cast/devices action (its own glyph, not the Shows tab's TV);
         // the wide header keeps the TV glyph it has always had.
         let devices_icon = if small { &icons::CAST } else { &icons::TV };
-        buttons = buttons.child(glass_circle(devices_icon, "Devices", size).help(if small { "" } else { "Devices" }).label("Devices").key("nav-devices").tv().on_press(|s: &mut State| crate::devices::show(s, None)));
+        buttons = buttons.child(glass_circle(devices_icon, "Devices", size).help(if small { "" } else { "Devices" }).label("Devices").key("nav-devices").tv().on_press(|s: &mut State| crate::devices::show(s, None))
+            .children(server_dot(s).map(|hue| el().pin(None, Some(1.0), Some(1.0), None).size(10.0, 10.0).radius(5.0).fill(c(hue)).border(2.0, c(CANVAS)))));
     }
     // Downloads toggles the reusable popover (anchored to `nav-downloads` in `browse`), not the Library page;
     // a border marks it while a copy is pending or the popover is open. `glass_circle` carries
@@ -2696,14 +2712,7 @@ fn bars(s: &State, w: f32, root: El) -> El {
     } else {
         downloads_button
     });
-    // The phone header's rightmost circle is the account action: a person glyph opening
-    // Settings, where the Account section (sign-in, pairing) and the server settings live.
-    // Same destination and same `nav-settings` key as the wide header's gear, so no
-    // navigation is lost by the glyph change; the wide header keeps its gear.
-    let settings_icon = if small { &PERSON } else { &icons::GEAR };
-    let settings = glass_circle(settings_icon, if small { "Account and settings" } else { "Settings" }, size).help(if small { "" } else { "Settings" }).label(if small { "Account and settings" } else { "Settings" }).key("nav-settings")
-        .tv().on_press(|s: &mut State, tx: &mut Tx| s.select(Dest::Settings, tx));
-    let settings = settings.children(premium_mark(s, 16.0));
+    let settings = account_button(s, size);
     buttons = buttons.child(if on(Dest::Settings) { settings.border(2.0, white(0.7)) } else { settings });
     // Search takes what's left across a narrow screen (a phone on its side), up to 260.
     let search_w = (w - 2.0 * inset - wordmark_w - tabs_w - buttons_w - 5.0 * 14.0).clamp(84.0, 260.0);
@@ -2753,12 +2762,6 @@ fn bars(s: &State, w: f32, root: El) -> El {
 }
 
 const PREMIUM: u32 = 0xF2C265;
-
-/// Premium's mark on the button that leads to the account: a gold star at its corner.
-fn premium_mark(s: &State, size: f32) -> Option<El> {
-    s.premium().then(|| el().key("premium-mark").pin(None, Some(0.0), Some(0.0), None).size(size, size).radius(size / 2.0).center().fill(c(PREMIUM)).border(1.5, c(CANVAS))
-        .child(icon(&icons::STAR_FILLED, size * 0.56).color(c(0x1A1406))))
-}
 
 /// The same in words, on the account's page and in its menu.
 fn premium_pill(text: f32) -> El {
