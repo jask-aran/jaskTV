@@ -24,11 +24,11 @@ pub(super) fn channel_logo(url: &str) -> String { fitted(crate::net::url(url), 7
 /// A channel's logo at its own shape within `w` by `h`, so what holds it can stand it at an edge or in the middle; its
 /// name where it has none.
 pub(super) fn mark(s: &State, logo: &Option<String>, name: &str, w: f32, h: f32, size: f32) -> El {
-    match logo.as_ref().map(|u| channel_logo(u)).and_then(|u| s.images.get(&s.handle, &u)) {
-        Some(img) => {
+    match logo.as_ref().map(|u| channel_logo(u)).and_then(|u| Some((s.images.get(&s.handle, &u)?, u))) {
+        Some((img, url)) => {
             let [iw, ih] = img.size().map_or([w, h], |[a, b]| [a.max(1) as f32, b.max(1) as f32]);
             let fit = (w / iw).min(h / ih);
-            super::parts::logo(el().size(iw * fit, ih * fit), logo.as_deref().unwrap_or(""), &img)
+            super::parts::logo(el().size(iw * fit, ih * fit), &url, &img)
         }
         None => label(name.to_string(), size, 700.0, c(INK)).wrap().max_lines(2).max_w(w),
     }

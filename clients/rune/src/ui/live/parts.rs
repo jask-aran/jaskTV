@@ -178,7 +178,7 @@ pub(super) fn see_all(key: String, n: usize) -> El {
 /// `url` for a picture drawn `size` points at its longest: a small one decoded to about that (`net::small`).
 pub(super) fn fitted(url: String, size: f32) -> String {
     let px = size * if on_tv() { 1.7 } else if cfg!(target_os = "android") { 3.75 } else { 2.0 };
-    match [64, 96, 128, 160, 224].into_iter().find(|e| px <= *e as f32) { Some(e) => net::small(&url, e), None => url }
+    match [64, 96, 128, 160, 224, LOGO_EDGE].into_iter().find(|e| px <= *e as f32) { Some(e) => net::small(&url, e), None => url }
 }
 
 /// A picture from core or a playlist, whole inside its box; empty until it arrives.
@@ -205,30 +205,58 @@ pub(super) enum LogoLook {
     Pale,
 }
 
-/// Draws a logo, its black parts in white where they'd be lost.
+/// Draws a logo, its black parts in white where they'd be lost. `url`: what its picture was asked for as.
 pub(super) fn logo(b: El, url: &str, img: &rune::Image) -> El {
-    match logo_look(url, img) { LogoLook::White(px) => b.pixels_fit(&px, SurfaceFit::Fit), _ => b.pixels_fit(img.pixels(), SurfaceFit::Fit) }
+    match logo_look(url) { LogoLook::White(px) => b.pixels_fit(&px, SurfaceFit::Fit), _ => b.pixels_fit(img.pixels(), SurfaceFit::Fit) }
 }
 
-/// Worked out once for each logo, from its pixels.
-pub(super) fn logo_look(url: &str, img: &rune::Image) -> LogoLook {
-    thread_local! { static KNOWN: std::cell::RefCell<std::collections::HashMap<String, LogoLook>> = Default::default(); }
-    if let Some(l) = KNOWN.with(|k| k.borrow().get(url).cloned()) { return l; }
-    let Some((w, h, mut px)) = img.to_rgba() else { return LogoLook::Plain };
-    let look = match dark_logo(&px) {
-        None => LogoLook::Plain,
-        Some(false) => LogoLook::Pale,
-        Some(true) => {
-            for p in px.chunks_exact_mut(4) {
-                // Greys at the edges turn over with the black; a colour stays.
-                let (hi, lo) = (p[0].max(p[1]).max(p[2]), p[0].min(p[1]).min(p[2]));
-                if hi - lo < 50 && hi < 128 { for x in &mut p[..3] { *x = 255 - *x; } }
-            }
-            LogoLook::White(rune::image::Pixels::from_rgba(w, h, px))
+/// The largest a logo is decoded for a page, in pixels.
+pub(crate) const LOGO_EDGE: u32 = 320;
+
+/// The dark logos that have come (`read_logo`) and aren't drawn yet: their pixels with the black parts in white, or none for one
+/// that needs a pale plate.
+static READ: std::sync::Mutex<std::collections::BTreeMap<String, Option<(u32, u32, Vec<u8>)>>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Looks at a logo as it comes, on the thread that fetched it: once it is on the graphics card its pixels can't be read
+/// any more, and before that they aren't decoded.
+pub(crate) fn read_logo(url: &str, edge: u32, bytes: &[u8]) {
+    // A photograph (JPEG) has nothing see-through, and core's own badges are made for dark pages.
+    if bytes.starts_with(&[0xFF, 0xD8]) || (url.starts_with(&net::url("/img/")) && !url.starts_with(&net::url("/img/web/"))) { return; }
+    let reader = || ::image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok();
+    // A playlist's logo can be any size: not one that would take tens of megabytes to look at.
+    if !reader().and_then(|r| r.into_dimensions().ok()).is_some_and(|(w, h)| w as u64 * h as u64 <= 4_000_000) { return; }
+    let Some(img) = reader().and_then(|r| r.decode().ok()) else { return };
+    let img = if img.width().max(img.height()) > edge { img.thumbnail(edge, edge) } else { img }.to_rgba8();
+    let (w, h) = img.dimensions();
+    let mut px = img.into_raw();
+    let Some(white) = dark_logo(&px) else { return };
+    if white { lighten(&mut px); }
+    READ.lock().unwrap().insert(url.to_string(), white.then_some((w, h, px)));
+}
+
+/// Black and dark grey turn over to white, the greys at their edges with them; a dark colour (navy) becomes a light one of
+/// the same hue. A colour that shows stays.
+pub(super) fn lighten(px: &mut [u8]) {
+    for p in px.chunks_exact_mut(4) {
+        let (hi, lo) = (p[0].max(p[1]).max(p[2]), p[0].min(p[1]).min(p[2]));
+        if hi - lo < 50 {
+            if hi < 128 { for x in &mut p[..3] { *x = 255 - *x; } }
+        } else if hi < 160 && luma(p) <= 60.0 {
+            for x in &mut p[..3] { *x = (*x as f32 * 255.0 / hi as f32 * 0.75 + 64.0).min(255.0) as u8; }
         }
-    };
-    KNOWN.with(|k| k.borrow_mut().insert(url.to_string(), look.clone()));
-    look
+    }
+}
+
+fn luma(p: &[u8]) -> f32 { 0.2126 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[2] as f32 }
+
+/// How the logo asked for as `url` shows, once it has come.
+pub(super) fn logo_look(url: &str) -> LogoLook {
+    thread_local! { static KNOWN: std::cell::RefCell<std::collections::HashMap<String, LogoLook>> = Default::default(); }
+    if let Some(read) = READ.lock().unwrap().remove(url) {
+        let look = read.map_or(LogoLook::Pale, |(w, h, px)| LogoLook::White(rune::image::Pixels::from_rgba(w, h, px)));
+        KNOWN.with(|k| k.borrow_mut().insert(url.to_string(), look));
+    }
+    KNOWN.with(|k| k.borrow().get(url).cloned()).unwrap_or(LogoLook::Plain)
 }
 
 /// Whether much of a logo is too dark for a dark page (none: it isn't), and whether white would do for those parts.
@@ -238,7 +266,7 @@ pub(super) fn dark_logo(px: &[u8]) -> Option<bool> {
         all += 1;
         if p[3] < 128 { continue; }
         seen += 1;
-        let luma = 0.2126 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[2] as f32;
+        let luma = luma(p);
         if luma <= 60.0 { dark += 1; }
         if luma >= 200.0 { light += 1; }
     }

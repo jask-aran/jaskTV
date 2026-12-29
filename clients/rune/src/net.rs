@@ -1265,16 +1265,22 @@ pub fn image_bytes(handle: &AppHandle<State>, target: String, _ahead: bool, appl
 /// the same preparation runs there, as it must.
 pub fn image_prepared(handle: &AppHandle<State>, target: String, priority: ImagePriority,
     apply: impl FnOnce(&mut State, Option<PreparedImage>) + Send + 'static) -> bool {
-    let edge = edge_of(&target);
+    let name = target.clone();
+    let prepare = move |b: Vec<u8>| {
+        let edge = edge_of(&name);
+        // Small enough to be a logo, which may be too dark for the page.
+        if let Some(edge) = edge.filter(|e| *e <= crate::ui::live::LOGO_EDGE) { crate::ui::live::read_logo(&name, edge, &b); }
+        PreparedImage { key: image_key(&b), bytes: std::sync::Arc::from(b), edge }
+    };
     #[cfg(not(target_arch = "wasm32"))]
-    { image_core(handle, target, priority, move |b| PreparedImage { key: image_key(&b), bytes: std::sync::Arc::from(b), edge }, apply) }
+    { image_core(handle, target, priority, prepare, apply) }
     #[cfg(target_arch = "wasm32")]
     {
         note_image_request();
         let handle = handle.clone();
         wasm_bindgen_futures::spawn_local(async move {
             let prepared = web::fetch_bytes(&target, None).await.ok().filter(|b| plausible_image(b))
-                .map(|b| PreparedImage { key: image_key(&b), bytes: std::sync::Arc::from(b), edge });
+                .map(prepare);
             if let Some(p) = &prepared { note_image_loaded(p.bytes.len()); }
             handle.update(move |s, _| { s.enter(); apply(s, prepared) });
         });

@@ -885,7 +885,7 @@ fn way_plate(s: &State, e: Ev, w: &Way, pw: f32, ph: f32) -> El {
     let sports = info.filter(|i| w.title == "Event stream" || w.title.split(' ').any(|x| x.eq_ignore_ascii_case(&i.label)));
     let logo = sports.and_then(|i| i.logo.as_ref()).or(w.logo.as_ref()).or(info.filter(|_| w.from == Evidence::Slot).and_then(|i| i.logo.as_ref())).map(|l| net::image(l, "w300"));
     let img = logo.as_ref().map(|u| super::whatson::channel_logo(u)).and_then(|u| { let i = s.images.get(&s.handle, &u)?; Some((u, i)) });
-    let pale = img.as_ref().is_some_and(|(u, i)| matches!(logo_look(u, i), LogoLook::Pale));
+    let pale = img.as_ref().is_some_and(|(u, _)| matches!(logo_look(u), LogoLook::Pale));
     el().size(pw, ph).radius(7.0).clip_rounded(7.0).center().fill(c(if pale { 0xEFECE6 } else { 0x131313 }))
         .child(super::whatson::mark(s, &logo, if w.title.len() > 9 { w.title.split(' ').next().unwrap_or("") } else { &w.title }, pw - 10.0, ph - 8.0, 9.0))
 }
