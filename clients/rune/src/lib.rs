@@ -10564,6 +10564,134 @@ mod tests {
         }
     }
 
+    /// What a show's page costs on a TV, in `view` and in the whole frame: the press, its files, TMDB's details, and moving
+    /// about it. For three shows: 24 episodes, 400 in twenty seasons, and 400 in one. Run it alone with
+    /// `JASKTV_TV=1 cargo test --release title_page_cost -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn title_page_cost() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static VIEW: AtomicU64 = AtomicU64::new(0);
+        fn view(s: &State, cx: &mut rune::Cx<State>) -> rune::El {
+            let t = rune::time::Instant::now();
+            let e = ui::view(s, cx);
+            VIEW.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            e
+        }
+        assert!(ui::on_tv(), "set JASKTV_TV=1");
+        let pictures = ImageCache::new(std::sync::Arc::new(|| {}));
+        for (seasons, each) in [(2, 12), (20, 20), (1, 400)] {
+            println!("\nSHOW of {seasons} seasons of {each}");
+            let app = App::new(AppSpec::without_init("t", (960.0, 540.0), ui::view));
+            let mut s = first_state(app.handle(), prefs::Prefs { welcomed: true, ..Default::default() }, None, true, true);
+            s.library = Some(Library::default());
+            let known = |s: &State, url: String| {
+                let image = pictures.rgba(8, 12, vec![(url.len() * 7) as u8; 8 * 12 * 4]);
+                s.images.slots.borrow_mut().insert(url, ImageSlot { image: Some(image), prev: None, used: 0, generation: 0, epoch: 0, retry_at: None, retries: 0, priority: net::ImagePriority::Visible, token: 0 });
+            };
+            let card = Card { key: "show:7".into(), title: "A Show".into(), tmdb: Some(7), show: true, year: Some(2001), overview: Some("Something happens to someone. ".repeat(8)), poster: Some("/p.jpg".into()), backdrop: Some("/b.jpg".into()), ..Default::default() };
+            let episodes: Vec<model::Episode> = (1..=seasons).flat_map(|n| (1..=each).map(move |e| model::Episode { season: n, episode: e, label: format!("S{n} E{e}"), name: Some(format!("What happened on day {e}")), overview: Some("They go somewhere, and it isn't what they thought. ".repeat(3)),
+                still: Some(format!("/s{n}-{e}.jpg")), media_key: format!("ep|p|9/{n}-{e}"), url: format!("http://p.example/series/u/p/{n}{e}.mkv"), ..Default::default() })).collect();
+            for e in &episodes { known(&s, net::image(e.still.as_deref().unwrap(), "w300")); }
+            for (u, size) in [("/p.jpg", "w185"), ("/p.jpg", "w342"), ("/b.jpg", "w1280")] { known(&s, net::image(u, size)); }
+            known(&s, ui::hero_url("/b.jpg", 960.0, false));
+            let cast: Vec<Person> = (0..20).map(|n| Person { id: n, name: format!("An Actor {n}"), role: Some("Somebody".into()), photo: Some(format!("/a{n}.jpg")) }).collect();
+            let recommendations: Vec<TitleRef> = (0..20).map(|n| TitleRef { tmdb: 100 + n, title: format!("Another Show {n}"), year: Some(2010), poster: Some(format!("/r{n}.jpg")), rating: Some(7.0), ..Default::default() }).collect();
+            for n in 0..20 { known(&s, net::image(&format!("/a{n}.jpg"), "w185")); known(&s, net::image(&format!("/r{n}.jpg"), "w342")); }
+            let details = Details { tagline: Some("It happens.".into()), runtime: Some(50), seasons: Some(seasons), status: Some("Ended".into()), genres: vec!["Drama".into()], tmdb_score: Some(8.0), cast, recommendations, ..Default::default() };
+            let mut rt = rune::Runtime::new(s, view, (960.0, 540.0), rune::Env::new(true, 2.0));
+            rt.hooks.on_key_capture = Some(on_key);
+            rt.hooks.on_key_up_capture = Some(on_key_up);
+            for _ in 0..30 { rt.frame(1.0 / 60.0); }
+            let timed = |rt: &mut rune::Runtime<State>| {
+                VIEW.store(0, Ordering::Relaxed);
+                let t = rune::time::Instant::now();
+                rt.frame(1.0 / 60.0);
+                (t.elapsed().as_secs_f64() * 1e6, VIEW.load(Ordering::Relaxed) as f64 / 1e3)
+            };
+            let median = |v: &mut Vec<f64>| { v.sort_by(f64::total_cmp); if v.is_empty() { 0.0 } else { v[v.len() / 2] } };
+            let page = TitlePage { card: card.clone(), episodes, ..Default::default() };
+            let steps: [(&str, Box<dyn Fn(&mut rune::Runtime<State>)>); 3] = [
+                ("the press", { let card = card.clone(); Box::new(move |rt| rt.update(|s, tx| { s.open.clear(); s.titles.clear(); s.open_card(card.clone(), tx); })) }),
+                ("its files", { let page = page.clone(); Box::new(move |rt| rt.update(|s, _| s.open[0].page = Some(TitlePage { coming: vec!["details".into()], ..page.clone() }))) }),
+                ("the details", Box::new(move |rt| rt.update(|s, _| s.open[0].page = Some(TitlePage { details: Some(details.clone()), ..page.clone() })))),
+            ];
+            let mut got = vec![(Vec::new(), Vec::new()); 3];
+            for _ in 0..9 {
+                for ((_, step), got) in steps.iter().zip(&mut got) {
+                    step(&mut rt);
+                    let (whole, view) = timed(&mut rt);
+                    got.0.push(whole);
+                    got.1.push(view);
+                    for _ in 0..12 { rt.frame(1.0 / 60.0); }
+                }
+            }
+            for ((what, _), (whole, view)) in steps.iter().zip(&mut got) { println!("OPEN {what}: first frame {:.0} us, view {:.0}", median(whole), median(view)); }
+            for _ in 0..90 { rt.frame(1.0 / 60.0); }
+            let (mut whole, mut views) = (Vec::new(), Vec::new());
+            for _ in 0..30 { rt.update(|_, _| {}); let (a, b) = timed(&mut rt); whole.push(a); views.push(b); }
+            println!("REBUILD unchanged: {:.0} us, view {:.0}; {} elements, {} shapes", median(&mut whole), median(&mut views), rt.core().tree.iter_nodes().count(), rt.instances.len());
+            rt.update(|_, tx| tx.focus_when_shown("play", true));
+            for _ in 0..30 { rt.frame(1.0 / 60.0); }
+            for (what, key, presses) in [("along the buttons", rune::Key::Right, 2), ("back along them", rune::Key::Left, 2), ("down into the seasons", rune::Key::Down, 1)] {
+                moves(&mut rt, what, key, presses, &timed);
+            }
+            for (what, stop, key) in [("down the episodes", "ep-play-1-1", rune::Key::Down), ("up the episodes", "ep-play-1-10", rune::Key::Up), ("along the cast", "cast-0", rune::Key::Right), ("along More like this", "rec-0", rune::Key::Right)] {
+                rt.update(move |_, tx| tx.focus_when_shown(stop, true));
+                for _ in 0..60 { rt.frame(1.0 / 60.0); }
+                moves(&mut rt, what, key, 8, &timed);
+            }
+        }
+        fn moves(rt: &mut rune::Runtime<State>, what: &str, key: rune::Key, presses: usize, timed: &dyn Fn(&mut rune::Runtime<State>) -> (f64, f64)) {
+            let (mut first, mut rest, mut press, mut built, mut path) = (Vec::new(), Vec::new(), Vec::new(), 0, Vec::new());
+            for _ in 0..presses {
+                std::thread::sleep(std::time::Duration::from_millis(90)); // `tv_arrow_gate` goes by the wall clock
+                let views = rt.core().commit.view_commits();
+                let t = rune::time::Instant::now();
+                rt.key(KeyEvent { key: key.clone(), mods: Default::default() });
+                press.push(t.elapsed().as_secs_f64() * 1e6);
+                rt.key_up(KeyEvent { key: key.clone(), mods: Default::default() });
+                for n in 0..18 { let (us, _) = timed(rt); if n == 0 { first.push(us) } else { rest.push(us) } }
+                built += rt.core().commit.view_commits() - views;
+                path.push(rt.core().focused_key().unwrap_or_default().to_string());
+            }
+            let most = rest.iter().copied().fold(0.0, f64::max);
+            let median = |v: &mut Vec<f64>| { v.sort_by(f64::total_cmp); v[v.len() / 2] };
+            println!("MOVE {what}: handling {:.0} us, first frame {:.0}, the rest {:.0} (most {most:.0}), built {built} times in {presses}; {}", median(&mut press), median(&mut first), median(&mut rest), path.join(" "));
+        }
+    }
+
+    /// What each of the Library's filters and sorts costs on a TV with 5,000 titles, the first time and again. Run it as
+    /// `title_page_cost`.
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn library_filter_cost() {
+        assert!(ui::on_tv(), "set JASKTV_TV=1");
+        let app = App::new(AppSpec::without_init("t", (960.0, 540.0), ui::view));
+        let mut s = first_state(app.handle(), prefs::Prefs { welcomed: true, ..Default::default() }, None, true, true);
+        let genres = ["Drama", "Comedy", "Animation", "Crime", "Horror", "Family"];
+        let cards: Vec<Card> = (0..5000i64).map(|i| Card { key: format!("t:{i}"), title: format!("Title {}", i * 7919 % 5000), tmdb: Some(i), show: i % 3 == 0, year: Some(1950 + i % 75), rating: Some((i % 100) as f64 / 10.0), overview: Some("Something happens to someone. ".repeat(6)),
+            poster: Some(format!("/p{i}.jpg")), genres: vec![genres[i as usize % 6].into(), genres[i as usize / 7 % 6].into()], original_language: Some(if i % 5 == 0 { "ja" } else { "en" }.into()), nsfw: i % 50 == 0, added: i, owned: true, ..Default::default() }).collect();
+        s.library = Some(Library { owned: cards, ..Default::default() });
+        s.dest = Dest::Library;
+        let mut rt = rune::Runtime::new(s, ui::view, (960.0, 540.0), rune::Env::new(true, 2.0));
+        for _ in 0..60 { rt.frame(1.0 / 60.0); }
+        let steps: [(&str, fn(&mut State)); 10] = [("nothing", |_| {}), ("movies", |s| s.lib_type = 1), ("shows", |s| s.lib_type = 2), ("all", |s| s.lib_type = 0), ("A-Z", |s| s.sorts[6] = 1), ("newest", |s| s.sorts[6] = 2),
+            ("top rated", |s| s.sorts[6] = 3), ("a genre", |s| s.genres[6] = vec!["Drama".into()]), ("no anime", |s| s.anime[6] = !s.anime[6]), ("nsfw", |s| s.nsfw[6] = !s.nsfw[6])];
+        for round in ["first", "again"] {
+            for (what, step) in &steps {
+                rt.update(|s, _| step(s));
+                let t = rune::time::Instant::now();
+                rt.frame(1.0 / 60.0);
+                let first = t.elapsed().as_secs_f64() * 1e6;
+                for _ in 0..30 { rt.frame(1.0 / 60.0); }
+                println!("LIB {round} {what}: {first:.0} us, {} titles, {} elements", rt.state.library_listing().1.len(), rt.core().tree.iter_nodes().count());
+            }
+            rt.update(|s, _| { s.genres[6].clear(); s.anime[6] = !s.anime[6]; s.nsfw[6] = !s.nsfw[6]; s.sorts[6] = 0; });
+            for _ in 0..30 { rt.frame(1.0 / 60.0); }
+        }
+    }
+
     /// Posters that arrive while the Library shows fill their cards in place: the page is not built again, and each ends
     /// up drawn and fully faded in, also after a later rebuild. Prints what a rebuild costs beside it.
     #[test]

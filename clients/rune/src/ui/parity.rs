@@ -239,6 +239,58 @@ fn nothing_moves_as_a_titles_page_fills() {
     }
 }
 
+/// A long season builds only the rows near the screen. It looks as a short one does, and every episode can be reached, from
+/// both ends.
+#[test]
+fn a_long_season_is_all_there() {
+    let show = |count: i64| runtime(move |s| {
+        let mut open = library_title(true);
+        let page = open.page.as_mut().unwrap();
+        page.own = (1..=count).map(|e| Episode { season: 1, episode: e, media_key: format!("own:{e}"), label: format!("S1 E{e}"), name: Some(if e % 5 == 0 { "A name that is long enough to need a second line in a tile as wide as this one is on a screen of any size at all".into() } else { format!("Day {e}") }),
+            overview: (e % 3 != 0).then(|| "They go somewhere, and it isn't what they thought. ".repeat(4)), ..Default::default() }).collect();
+        page.details = Some(Details { cast: (0..20).map(|id| crate::model::Person { id, name: format!("An Actor {id}"), ..Default::default() }).collect(), ..Default::default() });
+        open.season = 1;
+        s.open.push(open);
+    });
+    let last = EPISODES_AT_ONCE as i64 + 40;
+    let (mut short, mut long) = (show(EPISODES_AT_ONCE as i64), show(last));
+    let built = |rt: &Runtime<State>| (1..=last).filter(|e| rt.presented(&format!("ep-1-{e}")).is_some()).count();
+    assert_eq!(built(&short), EPISODES_AT_ONCE);
+    assert!(built(&long) < last as usize, "{} built", built(&long));
+    for e in 1..=8 {
+        let key = format!("ep-1-{e}");
+        assert_eq!(at(&short, &key).map(f32::round), at(&long, &key).map(f32::round), "{key}");
+    }
+    // A mark on an episode shows on a tile that is already there.
+    let marks = |rt: &Runtime<State>| rt.elements().iter().filter(|e| e.text.as_deref() == Some("Watched")).count();
+    let before = marks(&long);
+    for rt in [&mut short, &mut long] {
+        rt.update(|s, _| s.open[0].page.as_mut().unwrap().own[1].position = Some(crate::model::Position { p: 100, d: 100, t: 1, ..Default::default() }));
+        frames(rt, 5);
+    }
+    assert!(marks(&long) > before);
+    assert_eq!(marks(&long), marks(&short));
+    if !on_tv() { return; }
+    let press = |rt: &mut Runtime<State>, key: rune::Key| {
+        std::thread::sleep(std::time::Duration::from_millis(90)); // `tv_arrow_gate` goes by the wall clock
+        rt.key(rune::KeyEvent { key: key.clone(), mods: Default::default() });
+        rt.key_up(rune::KeyEvent { key, mods: Default::default() });
+        frames(rt, 20);
+        rt.core().focused_key().unwrap_or_default().to_string()
+    };
+    long.update(|_, tx| tx.focus_when_shown("ep-play-1-1", true));
+    frames(&mut long, 30);
+    for e in 2..=25 { assert_eq!(press(&mut long, rune::Key::Down), format!("ep-play-1-{e}")); }
+    let r = at(&long, "ep-1-25");
+    assert!(r[1] >= 0.0 && r[1] + r[3] <= size().1, "it is on screen: {r:?}");
+    long.update(|_, tx| tx.focus_when_shown("cast-0", true));
+    frames(&mut long, 60);
+    for e in [last, last - 1, last - 2, last - 3] { assert_eq!(press(&mut long, rune::Key::Up), format!("ep-play-1-{e}")); }
+    for e in [last - 2, last - 1, last] { assert_eq!(press(&mut long, rune::Key::Down), format!("ep-play-1-{e}")); }
+    let below = press(&mut long, rune::Key::Down);
+    assert!(below.starts_with("cast-"), "then the cast: {below}");
+}
+
 /// What core has at hand is shown, the rest is asked for once, and a page that could not be had is asked for again.
 #[test]
 fn a_titles_page_comes_in_two_answers() {

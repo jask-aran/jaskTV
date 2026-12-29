@@ -5916,6 +5916,88 @@ fn up_next_index<T>(items: &[T], position: impl Fn(&T) -> &Option<Position>, wat
     }
 }
 
+/// The most episodes of a season that are all built at once. A longer one builds the rows near the screen.
+const EPISODES_AT_ONCE: usize = 60;
+
+/// The chosen season's episodes, and what their tiles need besides.
+struct EpisodeTiles { card: std::rc::Rc<Card>, cell: f32, addons: bool, any_downloaded: bool, only_downloaded: bool, list: Vec<EpisodeTile> }
+
+struct EpisodeTile { episode: std::rc::Rc<Episode>, copies: usize, next: bool, downloaded: bool, downloading: bool }
+
+fn episode_tile(s: &State, tiles: &EpisodeTiles, t: &EpisodeTile) -> El {
+    let (card, e, copies, cell, addons) = (&*tiles.card, &*t.episode, t.copies, tiles.cell, tiles.addons);
+    let item = playing(card, e);
+    let episode = Some((e.season, e.episode));
+    let is_dl = t.downloaded;
+    let is_ing = t.downloading;
+    let has_dl = tiles.any_downloaded;
+    let dim = has_dl && !is_dl && !is_ing && !tiles.only_downloaded;
+    let progress = e.position.as_ref().filter(|p| p.d > 0 && !watched(e)).map(|p| p.p as f32 / p.d as f32).filter(|p| *p > 0.0);
+    // Leave room for the episode name beside the Sources button at high interface zoom.
+    let thumb = if on_tv() { if cell < 238.0 { 54.0 } else if cell < 281.0 { 77.0 } else { 116.0 } } else if cell < 280.0 { 64.0 } else if cell < 330.0 { 90.0 } else { 136.0 };
+    let mut still = art(s, e.still.as_deref(), "w300", el().w(thumb).h(thumb * 9.0 / 16.0).radius(if on_tv() { 5.0 } else { 6.0 }).clip_rounded(if on_tv() { 5.0 } else { 6.0 }).fill(c(0x1F2A3A)));
+    if e.still.is_none() { still = still.center().child(label(format!("E{}", e.episode), 13.0, 500.0, c(0x9E9E9E))); }
+    if let Some(p) = progress {
+        still = still.child(el().pin(Some(0.0), None, Some(0.0), Some(0.0)).h(3.0).fill(white(0.3)).child(el().h_full().w(thumb * p.clamp(0.0, 1.0)).fill(Color::WHITE)));
+    }
+    if dim {
+        still = still.child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(black(0.45)));
+    }
+    if watched(e) {
+        still = still.child(el().pin(None, Some(4.0), Some(4.0), None).size(18.0, 18.0).radius(9.0).fill(black(0.45)).center()
+            .child(icon(&icons::CHECK, 14.0).color(Color::WHITE)));
+    }
+    if is_dl {
+        still = still.child(el().pin(Some(4.0), Some(4.0), None, None).size(18.0, 18.0).radius(9.0).fill(Color::WHITE).center()
+            .child(icon(&icons::DOWNLOAD, 12.0).color(Color::BLACK)));
+    } else if is_ing {
+        still = still.child(el().pin(Some(4.0), Some(4.0), None, None).size(18.0, 18.0).radius(9.0).fill(black(0.55)).center()
+            .child(icon(&icons::DOWNLOAD, 12.0).color(Color::WHITE)));
+    }
+    let title = match e.name.as_deref().filter(|n| !n.trim().get(..7).is_some_and(|prefix| prefix.eq_ignore_ascii_case("episode"))) {
+        Some(n) => format!("{}. {n}", e.episode),
+        None => format!("Episode {}", e.episode),
+    };
+    let meta = if watched(e) { Some("Watched") } else if t.next { Some("Up next") } else { None };
+    let mut text = col().grow(1.0).shrink().gap(2.0)
+        .child(label(title, if on_tv() { tv_metrics::BODY } else { 14.0 }, 600.0, if dim { c(0x8E8E8E) } else { Color::WHITE }).wrap().max_lines(2));
+    if let Some(meta) = meta { text = text.child(label(meta, if on_tv() { tv_metrics::CAPTION } else { 12.0 }, 500.0, if dim { c(0x6F6F6F) } else { c(0xBDBDBD) })); }
+    if let Some(o) = e.overview.as_deref().filter(|o| !o.trim().is_empty()) { text = text.child(label(o, if on_tv() { tv_metrics::CAPTION } else { 12.0 }, 400.0, if dim { c(0x6F6F6F) } else { c(0xA8A8A8) }).wrap().max_lines(2)); }
+    let focus_key = format!("ep-{}-{}", e.season, e.episode);
+    // Shared by the focus, hold and secondary-press handlers, which copy it only when they run.
+    let ctx = (tiles.card.clone(), t.episode.clone());
+    let ctx_key = format!("ep-play-{}-{}", e.season, e.episode);
+    let (focus_ctx, held_ctx, held_key) = (ctx.clone(), ctx, ctx_key.clone());
+    let play = row().key(ctx_key.clone()).grow(1.0).shrink().px(if on_tv() { 9.0 } else { 10.0 }).py(if on_tv() { 9.0 } else { 10.0 }).gap(if on_tv() { 10.0 } else { 12.0 }).radius(if on_tv() { 10.0 } else { 12.0 }).cursor(Cursor::Pointer)
+        .hover(white(0.04)).press(white(0.10)).no_focus_ring().focus_fill(white(0.16)).focusable(true).press_on_return()
+        .tv().on_press(move |s: &mut State| play_title(s, &item, episode)).child(still).child(text)
+        // `tv_focus_ctx` is read at menu-open/event time, never by `view` (see
+        // `tv_context`), so on TV this needs no rebuild: a full title-page rebuild
+        // per episode focus gain is pure waste.
+        .chain_on_focus_change(move |s: &mut State, on, tx| {
+            if on { s.set_title_episode_context(&ctx_key, &focus_ctx.0, &focus_ctx.1); }
+            if on_tv() { tx.live_only(); }
+        });
+    let tile = row().key(focus_key).w(cell).radius(if on_tv() { 10.0 } else { 12.0 }).fill(white(0.03));
+    // Pointer context on every tile (also single-copy ones, whose only heap is this menu):
+    // Rune suppresses the normal press after a hold. The Sources button is a sibling so it
+    // can't also start Play. A hold (or right-click) opens the episode's context menu —
+    // Choose sources lives there — and the hold ring tracks the pointer while it is down,
+    // as on cards. Focus (no ring) is queued first so the modal restores to this tile.
+    let play = held_menu(play, &held_key, move |s, me| s.set_title_episode_context(me, &held_ctx.0, &held_ctx.1));
+    if (copies == 1 && !addons) || card.tmdb.is_none() { return tile.child(play); }
+    let choose = row().key(format!("ep-sources-{}-{}", e.season, e.episode)).self_center()
+        .h(if on_tv() { tv_metrics::EP_SOURCE_H } else if compact() { TOUCH } else { 36.0 }).px(if on_tv() { 10.0 } else { 9.0 }).gap(4.0).radius(if on_tv() { 19.0 } else if compact() { TOUCH / 2.0 } else { 18.0 }).items_center().fill(white(0.08)).hover_fill(white(0.18))
+        .border_gradient(1.0, white(0.25), white(0.16)).no_focus_ring().focus_fill(white(0.16)).cursor(Cursor::Pointer)
+        .label(if addons { format!("Sources for {}", e.label) } else { format!("{copies} sources for {}", e.label) })
+        .help(if addons { "Sources".to_string() } else { format!("Sources · {copies}") }).focusable(true).press_on_return()
+        .tv().on_press(move |s: &mut State| s.show_sources(episode))
+        .child(icon(&icons::LAYERS, if on_tv() { 14.0 } else { 16.0 }).color(Color::WHITE));
+    // How many there are isn't known before the add-ons are asked.
+    let choose = if addons { choose } else { choose.child(label(copies.to_string(), if on_tv() { tv_metrics::CAPTION } else { 12.0 }, 600.0, c(0xE8E8E8))) };
+    tile.pr(10.0).child(play).child(choose)
+}
+
 /// As the Android app on wide screens: the seasons in a column (poster, name, watched), the chosen season's episodes
 /// beside it in two columns of tiles (still with progress, number and title, up next or watched, two lines of plot).
 fn episodes(s: &State, eps: &[(Episode, usize)], season: i64, downloaded_only: bool, card: &Card, details: Option<&Details>, w: f32) -> El {
@@ -5990,79 +6072,26 @@ fn episodes(s: &State, eps: &[(Episode, usize)], season: i64, downloaded_only: b
     let cols = if usable > if on_tv() { 646.0 } else { 760.0 } { 2.0 } else { 1.0 };
     let cell_gap = if on_tv() { 10.0 } else { 12.0 };
     let cell = (usable - (cols - 1.0) * cell_gap) / cols;
-    let grid = (if phone { row().w_full() } else { row().grow(1.0).shrink() }).flex_wrap().gap(cell_gap).children(shown.iter().enumerate().filter(|(_, (e, _))| e.season == season).map(|(at, (e, copies))| {
-        let item = playing(card, e);
-        let episode = Some((e.season, e.episode));
-        let is_dl = is_downloaded(e);
-        let is_ing = is_downloading(e);
-        let has_dl = downloaded_count > 0;
-        let dim = has_dl && !is_dl && !is_ing && !only_dl;
-        let progress = e.position.as_ref().filter(|p| p.d > 0 && !watched(e)).map(|p| p.p as f32 / p.d as f32).filter(|p| *p > 0.0);
-        // Leave room for the episode name beside the Sources button at high interface zoom.
-        let thumb = if on_tv() { if cell < 238.0 { 54.0 } else if cell < 281.0 { 77.0 } else { 116.0 } } else if cell < 280.0 { 64.0 } else if cell < 330.0 { 90.0 } else { 136.0 };
-        let mut still = art(s, e.still.as_deref(), "w300", el().w(thumb).h(thumb * 9.0 / 16.0).radius(if on_tv() { 5.0 } else { 6.0 }).clip_rounded(if on_tv() { 5.0 } else { 6.0 }).fill(c(0x1F2A3A)));
-        if e.still.is_none() { still = still.center().child(label(format!("E{}", e.episode), 13.0, 500.0, c(0x9E9E9E))); }
-        if let Some(p) = progress {
-            still = still.child(el().pin(Some(0.0), None, Some(0.0), Some(0.0)).h(3.0).fill(white(0.3)).child(el().h_full().w(thumb * p.clamp(0.0, 1.0)).fill(Color::WHITE)));
-        }
-        if dim {
-            still = still.child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(black(0.45)));
-        }
-        if watched(e) {
-            still = still.child(el().pin(None, Some(4.0), Some(4.0), None).size(18.0, 18.0).radius(9.0).fill(black(0.45)).center()
-                .child(icon(&icons::CHECK, 14.0).color(Color::WHITE)));
-        }
-        if is_dl {
-            still = still.child(el().pin(Some(4.0), Some(4.0), None, None).size(18.0, 18.0).radius(9.0).fill(Color::WHITE).center()
-                .child(icon(&icons::DOWNLOAD, 12.0).color(Color::BLACK)));
-        } else if is_ing {
-            still = still.child(el().pin(Some(4.0), Some(4.0), None, None).size(18.0, 18.0).radius(9.0).fill(black(0.55)).center()
-                .child(icon(&icons::DOWNLOAD, 12.0).color(Color::WHITE)));
-        }
-        let title = match e.name.as_deref().filter(|n| !n.trim().get(..7).is_some_and(|prefix| prefix.eq_ignore_ascii_case("episode"))) {
-            Some(n) => format!("{}. {n}", e.episode),
-            None => format!("Episode {}", e.episode),
-        };
-        let meta = if watched(e) { Some("Watched") } else if at == next { Some("Up next") } else { None };
-        let mut text = col().grow(1.0).shrink().gap(2.0)
-            .child(label(title, if on_tv() { tv_metrics::BODY } else { 14.0 }, 600.0, if dim { c(0x8E8E8E) } else { Color::WHITE }).wrap().max_lines(2));
-        if let Some(meta) = meta { text = text.child(label(meta, if on_tv() { tv_metrics::CAPTION } else { 12.0 }, 500.0, if dim { c(0x6F6F6F) } else { c(0xBDBDBD) })); }
-        if let Some(o) = e.overview.as_deref().filter(|o| !o.trim().is_empty()) { text = text.child(label(o, if on_tv() { tv_metrics::CAPTION } else { 12.0 }, 400.0, if dim { c(0x6F6F6F) } else { c(0xA8A8A8) }).wrap().max_lines(2)); }
-        let focus_key = format!("ep-{}-{}", e.season, e.episode);
-        // One deep clone shared by the focus/hold/secondary closures (Rc bumps instead of a
-        // fresh Card+Episode clone per closure); lib copies the data at call time as before.
-        let ctx: std::rc::Rc<(Card, Episode)> = std::rc::Rc::new((card.clone(), (*e).clone()));
-        let ctx_key = format!("ep-play-{}-{}", e.season, e.episode);
-        let (focus_ctx, held_ctx, held_key) = (ctx.clone(), ctx, ctx_key.clone());
-        let play = row().key(ctx_key.clone()).grow(1.0).shrink().px(if on_tv() { 9.0 } else { 10.0 }).py(if on_tv() { 9.0 } else { 10.0 }).gap(if on_tv() { 10.0 } else { 12.0 }).radius(if on_tv() { 10.0 } else { 12.0 }).cursor(Cursor::Pointer)
-            .hover(white(0.04)).press(white(0.10)).no_focus_ring().focus_fill(white(0.16)).focusable(true).press_on_return()
-            .tv().on_press(move |s: &mut State| play_title(s, &item, episode)).child(still).child(text)
-            // `tv_focus_ctx` is read at menu-open/event time, never by `view` (see
-            // `tv_context`), so on TV this needs no rebuild: a full title-page rebuild
-            // per episode focus gain is pure waste.
-            .chain_on_focus_change(move |s: &mut State, on, tx| {
-                if on { s.set_title_episode_context(&ctx_key, &focus_ctx.0, &focus_ctx.1); }
-                if on_tv() { tx.live_only(); }
-            });
-        let tile = row().key(focus_key).w(cell).radius(if on_tv() { 10.0 } else { 12.0 }).fill(white(0.03));
-        // Pointer context on every tile (also single-copy ones, whose only heap is this menu):
-        // Rune suppresses the normal press after a hold. The Sources button is a sibling so it
-        // can't also start Play. A hold (or right-click) opens the episode's context menu —
-        // Choose sources lives there — and the hold ring tracks the pointer while it is down,
-        // as on cards. Focus (no ring) is queued first so the modal restores to this tile.
-        let play = held_menu(play, &held_key, move |s, me| s.set_title_episode_context(me, &held_ctx.0, &held_ctx.1));
-        if (*copies == 1 && !addons) || card.tmdb.is_none() { return tile.child(play); }
-        let choose = row().key(format!("ep-sources-{}-{}", e.season, e.episode)).self_center()
-            .h(if on_tv() { tv_metrics::EP_SOURCE_H } else if compact() { TOUCH } else { 36.0 }).px(if on_tv() { 10.0 } else { 9.0 }).gap(4.0).radius(if on_tv() { 19.0 } else if compact() { TOUCH / 2.0 } else { 18.0 }).items_center().fill(white(0.08)).hover_fill(white(0.18))
-            .border_gradient(1.0, white(0.25), white(0.16)).no_focus_ring().focus_fill(white(0.16)).cursor(Cursor::Pointer)
-            .label(if addons { format!("Sources for {}", e.label) } else { format!("{copies} sources for {}", e.label) })
-            .help(if addons { "Sources".to_string() } else { format!("Sources · {copies}") }).focusable(true).press_on_return()
-            .tv().on_press(move |s: &mut State| s.show_sources(episode))
-            .child(icon(&icons::LAYERS, if on_tv() { 14.0 } else { 16.0 }).color(Color::WHITE));
-        // How many there are isn't known before the add-ons are asked.
-        let choose = if addons { choose } else { choose.child(label(copies.to_string(), if on_tv() { tv_metrics::CAPTION } else { 12.0 }, 600.0, c(0xE8E8E8))) };
-        tile.pr(10.0).child(play).child(choose)
-    }));
+    let tiles = EpisodeTiles {
+        card: std::rc::Rc::new(card.clone()), cell, addons, any_downloaded: downloaded_count > 0, only_downloaded: only_dl,
+        list: shown.iter().enumerate().filter(|(_, (e, _))| e.season == season)
+            .map(|(at, (e, copies))| EpisodeTile { episode: std::rc::Rc::new(e.clone()), copies: *copies, next: at == next, downloaded: is_downloaded(e), downloading: is_downloading(e) }).collect(),
+    };
+    let across = |e: El| if phone { e.w_full() } else { e.grow(1.0).shrink() };
+    let grid = if tiles.list.len() <= EPISODES_AT_ONCE {
+        across(row()).flex_wrap().gap(cell_gap).children(tiles.list.iter().map(|t| episode_tile(s, &tiles, t)))
+    } else {
+        // Of a long season only the rows near the screen are built.
+        let (cols, count) = (cols as usize, tiles.list.len());
+        let rows = count.div_ceil(cols);
+        // Another season, or another number of episodes, is another list to Rune, which keeps the old one's heights.
+        let key = format!("episodes-{season}-{count}-{cols}");
+        let inner = key.clone();
+        across(col()).key(key).growth(GrowthSpec::default()).virtual_rows(rows, if on_tv() { 84.0 } else { 98.0 } + cell_gap,
+            move |_: &State, r| Cow::Owned(format!("{inner}-{r}")),
+            move |s: &State, r| row().w_full().gap(cell_gap).pb(if r + 1 < rows { cell_gap } else { 0.0 })
+                .children(tiles.list[r * cols..((r + 1) * cols).min(count)].iter().map(|t| episode_tile(s, &tiles, t))))
+    };
     if phone {
         let count = seasons.len();
         let season_cards = seasons.iter().map(|&n| {
