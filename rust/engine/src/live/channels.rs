@@ -46,7 +46,7 @@ pub struct LiveChannel {
     pub side_feed: Option<String>,
     /// IPTV-org's id, when the channel is known for certain.
     pub identity: Option<String>,
-    /// The guide ids its copies carry, and its identity (which is one too).
+    /// The guide ids its copies carry, its own country's first, and its identity (which is one too).
     pub guides: Vec<String>,
     /// The provider's category for the best copy.
     pub category: Arc<str>,
@@ -226,6 +226,9 @@ fn collapse(key: String, mut members: Vec<Member>, identities: Option<&Identitie
             guides.push(id.to_string());
         }
     }
+    // Providers give a channel another country's guide by its name ("DE: SKY SPORT MIX" the British Sky Sports Mix's): its
+    // own country's comes first.
+    guides.sort_by_key(|g| region.len() == 2 && guide_country(g).is_some_and(|c| c != region));
     // The provider's guide id names the real channel outright, if the copies agree on one of this country (or the
     // region isn't a country). "+1" and "West" feeds carry the main channel's id but aren't it.
     let identity = identities.and_then(|all| {
@@ -276,6 +279,13 @@ fn collapse(key: String, mut members: Vec<Member>, identities: Option<&Identitie
         region: region.into(),
         key,
     }
+}
+
+/// The country a guide's id ends in: "SkySports.uk", "KXAS-DT.us_locals1".
+fn guide_country(id: &str) -> Option<String> {
+    let end = id.rsplit_once('.')?.1;
+    let code: String = end.chars().take_while(char::is_ascii_alphabetic).collect::<String>().to_uppercase();
+    (code.len() == 2).then(|| if code == "UK" { "GB".into() } else { code })
 }
 
 /// Two spellings of one known channel ("C-SPAN", "C-SPAN 1") are one channel. Language feeds stay apart.
@@ -417,6 +427,14 @@ mod tests {
         assert_eq!(all.channels[0].genre, Genre::News);
         assert_eq!(all.channels[0].copies.len(), 3);
         assert_eq!(all.channels[1].identity, None, "a timeshifted feed isn't the main channel");
+    }
+
+    #[test]
+    fn a_channels_own_countrys_guide_comes_first() {
+        let guides = |category: &str| build(&[row("1", "EXAMPLE MIX", category, "ExampleMix.uk"), row("2", "EXAMPLE MIX HD", category, "examplemix.de")], &Identities::default()).channels[0].guides.clone();
+        assert_eq!(guides("DE| GENERAL"), ["examplemix.de", "ExampleMix.uk"]);
+        assert_eq!(guides("UK| GENERAL"), ["ExampleMix.uk", "examplemix.de"]);
+        assert_eq!((guide_country("A-DT.us_locals1").as_deref(), guide_country("A.uk").as_deref(), guide_country("A")), (Some("US"), Some("GB"), None));
     }
 
     #[test]
