@@ -4,7 +4,7 @@
 //! atomic-write path.
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{value::RawValue, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufWriter, Read, Write};
@@ -67,12 +67,19 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     atomic_write_with(path, |w| w.write_all(bytes))
 }
 
+/// A saved page as its file has it. The page is kept as the text it is: some are megabytes.
 #[derive(Serialize, Deserialize)]
-struct ViewEnvelope {
+struct ViewEnvelope<'a> {
     version: u32,
-    key: String,
+    #[serde(borrow)]
+    key: std::borrow::Cow<'a, str>,
     saved_at: i64,
-    body: Value,
+    #[serde(borrow)]
+    body: &'a RawValue,
+}
+
+fn envelope(key: &str, saved_at: i64, body: &str) -> serde_json::Result<Vec<u8>> {
+    serde_json::to_vec(&ViewEnvelope { version: VERSION, key: key.into(), saved_at, body: serde_json::from_str(body)? })
 }
 
 fn prune_views(dir: &Path) {
@@ -122,15 +129,22 @@ fn drop_old_windows(dir: &Path) {
 }
 
 fn read_view(dir: &Path, key: &str) -> Option<Value> {
-    let bytes = std::fs::read(view_path(dir, key)).ok()?;
-    let envelope: ViewEnvelope = serde_json::from_slice(&bytes).ok()?;
-    (envelope.version == VERSION && envelope.key == key && envelope.saved_at > 0)
-        .then_some(envelope.body)
+    serde_json::from_str(&read_view_json(dir, key)?).ok()
 }
 
 /// Read a saved first view as JSON text without starting core (used by the embedded client).
 pub fn read_view_json(dir: &Path, key: &str) -> Option<String> {
-    serde_json::to_string(&read_view(dir, key)?).ok()
+    let mut file = std::fs::File::open(view_path(dir, key)).ok()?;
+    // Whose it is comes first: Live's windows share a file of megabytes, which is only read when it's the one asked for.
+    let start = format!("{{\"version\":{VERSION},\"key\":{},", serde_json::to_string(key).ok()?);
+    let mut text = Vec::new();
+    (&mut file).take(start.len() as u64).read_to_end(&mut text).ok()?;
+    if text != start.as_bytes() {
+        return None;
+    }
+    file.read_to_end(&mut text).ok()?;
+    let envelope: ViewEnvelope = serde_json::from_slice(&text).ok()?;
+    (envelope.saved_at > 0).then(|| envelope.body.get().to_string())
 }
 
 /// Last successful response for each page's first query. A hit is one small file read and
@@ -138,13 +152,13 @@ pub fn read_view_json(dir: &Path, key: &str) -> Option<String> {
 pub struct ViewCache {
     dir: PathBuf,
     seen: Mutex<HashSet<String>>,
-    pending: Arc<(Mutex<HashMap<String, Value>>, Condvar)>,
+    pending: Arc<(Mutex<HashMap<String, String>>, Condvar)>,
 }
 
 impl ViewCache {
     pub fn new(dir: PathBuf) -> Self {
         let _ = std::fs::create_dir_all(&dir);
-        let pending: Arc<(Mutex<HashMap<String, Value>>, Condvar)> =
+        let pending: Arc<(Mutex<HashMap<String, String>>, Condvar)> =
             Arc::new((Mutex::new(HashMap::new()), Condvar::new()));
         {
             let pending = pending.clone();
@@ -170,19 +184,13 @@ impl ViewCache {
                             let hash = {
                                 use std::hash::{Hash, Hasher};
                                 let mut h = std::hash::DefaultHasher::new();
-                                (&key, body.to_string()).hash(&mut h);
+                                (&key, &body).hash(&mut h);
                                 h.finish()
                             };
                             if written.get(&path) == Some(&hash) {
                                 continue;
                             }
-                            let envelope = ViewEnvelope {
-                                version: VERSION,
-                                key: key.clone(),
-                                saved_at: now_ms(),
-                                body,
-                            };
-                            let Ok(bytes) = serde_json::to_vec(&envelope) else {
+                            let Ok(bytes) = envelope(&key, now_ms(), &body) else {
                                 continue;
                             };
                             if atomic_write(&path, &bytes).is_ok() {
@@ -215,9 +223,18 @@ impl ViewCache {
         read_view(&self.dir, key)
     }
 
+    pub fn get_text(&self, key: &str) -> Option<String> {
+        read_view_json(&self.dir, key)
+    }
+
     pub fn put(&self, key: &str, body: &Value) {
+        self.put_text(key, body.to_string());
+    }
+
+    /// [`Self::put`] for a page that is JSON text already.
+    pub fn put_text(&self, key: &str, body: String) {
         let (lock, ready) = &*self.pending;
-        lock.lock().unwrap().insert(key.to_string(), body.clone());
+        lock.lock().unwrap().insert(key.to_string(), body);
         ready.notify_one();
     }
 }
@@ -250,8 +267,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("jasktv-old-windows-{}-{}", std::process::id(), now_ms()));
         std::fs::create_dir_all(&dir).unwrap();
         let save = |path: PathBuf, key: &str| {
-            let v = ViewEnvelope { version: VERSION, key: key.into(), saved_at: 1, body: Value::Null };
-            std::fs::write(path, serde_json::to_vec(&v).unwrap()).unwrap();
+            std::fs::write(path, envelope(key, 1, "null").unwrap()).unwrap();
         };
         save(dir.join("old.json"), "live?from=1000");
         save(view_path(&dir, "live?from=2000"), "live?from=2000");
@@ -262,6 +278,25 @@ mod tests {
         for key in ["live?from=2000", "live/on", "home/movies"] {
             assert!(read_view(&dir, key).is_some(), "{key}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A page saved by an earlier version is read as it was, and one of another version, or for another question, isn't.
+    #[test]
+    fn a_saved_page_is_read_when_it_is_the_one_asked_for() {
+        let dir = std::env::temp_dir().join(format!("jasktv-saved-pages-{}-{}", std::process::id(), now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = "home/movies?a=\"b\"&c=\u{e9}";
+        let old = serde_json::json!({ "x": [1, "\u{e9}\n"], "y": null });
+        #[derive(Serialize)]
+        struct Before<'a> { version: u32, key: &'a str, saved_at: i64, body: &'a Value }
+        for (version, saved_at, found) in [(VERSION, 5, true), (VERSION + 1, 5, false), (VERSION, 0, false)] {
+            std::fs::write(view_path(&dir, key), serde_json::to_vec(&Before { version, key, saved_at, body: &old }).unwrap()).unwrap();
+            assert_eq!(read_view(&dir, key), found.then(|| old.clone()));
+        }
+        std::fs::write(view_path(&dir, "live?from=1"), envelope("live?from=1", 5, "{\"a\":1}").unwrap()).unwrap();
+        assert_eq!(read_view_json(&dir, "live?from=1").as_deref(), Some("{\"a\":1}"));
+        assert!(read_view_json(&dir, "live?from=11").is_none() && read_view_json(&dir, "live?from=2").is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

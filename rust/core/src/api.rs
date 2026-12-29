@@ -1165,9 +1165,6 @@ impl Api {
                 v["featured"].as_array().is_some_and(|a| a.is_empty())
                     && v["shelves"].as_array().is_some_and(|a| a.is_empty())
             }
-            Some("live") => {
-                v["channels"].as_array().is_some_and(|a| a.is_empty()) && v["guide_loading"] != true
-            }
             Some("library") => {
                 v["watching"].as_array().is_some_and(|a| a.is_empty())
                     && v["owned"].as_array().is_some_and(|a| a.is_empty())
@@ -1179,6 +1176,23 @@ impl Api {
             return;
         }
         self.views.put(key, body);
+    }
+
+    /// The guide's window (`/api/live`), as text: with a large playlist it is over ten megabytes. The first ask gets the last
+    /// one saved, as `handle`'s pages do.
+    pub fn live_window(&self, core: &Core, query: &HashMap<String, String>) -> String {
+        let key = view_cache_key(&["live"], query).map(|k| profiles::view_of(k, &core.link.profile())).unwrap_or_default();
+        if self.views.first_request(&key) {
+            if let Some(rest) = self.views.get_text(&key).as_deref().and_then(|v| v.strip_prefix('{')) {
+                return format!("{{\"cached\":true,{rest}");
+            }
+        }
+        let (text, empty) = self.live.window_text(core, query);
+        // Nothing, after something: the lists couldn't be read just now.
+        if !empty || self.views.get_text(&key).is_none() {
+            self.views.put_text(&key, text.clone());
+        }
+        text
     }
 
     /// Answers /api/…; None for a path it doesn't know.
@@ -1309,13 +1323,6 @@ impl Api {
                 out.insert("own".into(), Value::Array(files));
                 return Some((200, Value::Object(out)));
             }
-            ["live"] => {
-                let v = self.live.window(core, query);
-                if let Some(key) = view_key.as_deref() {
-                    self.remember_view(key, &v);
-                }
-                return Some((200, v));
-            }
             // The followed sports' events and where they are on (whats_on.rs).
             ["live", "on"] => {
                 let own = self.whats_on.get(core);
@@ -1443,15 +1450,7 @@ impl Api {
                 let category = if ready && query.contains_key("category") {
                     key.as_deref()
                         .and_then(|key| key.strip_prefix("live|"))
-                        .and_then(|key| {
-                            let guide = self.live.window(core, query);
-                            guide["channels"]
-                                .as_array()?
-                                .iter()
-                                .find(|channel| channel["key"].as_str() == Some(key))?["category"]
-                                .as_str()
-                                .map(str::to_owned)
-                        })
+                        .and_then(|key| self.live.category(core, key))
                 } else {
                     None
                 };

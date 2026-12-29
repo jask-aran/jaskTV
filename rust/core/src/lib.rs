@@ -1790,12 +1790,16 @@ impl Core {
                     );
                 }
                 let rest: Vec<&str> = rest.to_vec();
-                match self
-                    .api
-                    .handle(self, &rest, &query, (!body.is_empty()).then_some(&body[..]))
-                {
-                    Some((code, v)) => cors(json_response(v).with_status_code(code)),
-                    None => cors(Response::from_string("no such API").with_status_code(404)),
+                if body.is_empty() && matches!(rest[..], ["live"]) {
+                    cors(json_text(self.api.live_window(self, &query)))
+                } else {
+                    match self
+                        .api
+                        .handle(self, &rest, &query, (!body.is_empty()).then_some(&body[..]))
+                    {
+                        Some((code, v)) => cors(json_response(v).with_status_code(code)),
+                        None => cors(Response::from_string("no such API").with_status_code(404)),
+                    }
                 }
             }
             // The web client: static files from web/ beside the server (index.html, the app's wasm and scripts).
@@ -3204,8 +3208,10 @@ pub(crate) fn located(prefix: &str, target: &str) -> String {
     }
 }
 
-fn json_response(v: Value) -> Reply {
-    Response::from_string(v.to_string())
+fn json_response(v: Value) -> Reply { json_text(v.to_string()) }
+
+fn json_text(v: String) -> Reply {
+    Response::from_string(v)
         .with_header(header("Content-Type", "application/json; charset=utf-8"))
 }
 

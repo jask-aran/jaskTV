@@ -4,7 +4,7 @@ use super::*;
 use crate::guides::{attr, xmltv_ms};
 use jasktv_engine::live::{channels::Row, find::{self, Titles}, names};
 use quick_xml::events::Event;
-use std::io::{BufRead, BufReader, Read};
+use std::{borrow::Cow, io::{BufRead, BufReader, Read}};
 
 const LIVE: &str = "get_live_streams";
 const HOUR: i64 = 3_600_000;
@@ -15,6 +15,33 @@ pub(super) struct Guide {
     listings: Arc<Mutex<HashMap<String, Listing>>>,
     // Only one XMLTV parse at a time, even with multiple playlists.
     loading: Arc<AtomicBool>,
+}
+
+/// What `/api/live` answers.
+#[derive(serde::Serialize)]
+struct Window<'a> {
+    from: i64,
+    until: i64,
+    stale: bool,
+    preferred_regions: Vec<String>,
+    guide_loading: bool,
+    sorting: bool,
+    groups: Vec<(String, &'static str)>,
+    channels: Vec<Stream<'a>>,
+    schedules: Vec<Vec<&'a Programme>>,
+}
+
+#[derive(serde::Serialize)]
+struct Stream<'a> {
+    key: String,
+    name: Cow<'a, str>,
+    category: &'a str,
+    logo: Option<Cow<'a, str>>,
+    favourite: bool,
+    saved_order: Option<i64>,
+    schedule: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    group: Option<usize>,
 }
 
 #[derive(Default)]
@@ -431,7 +458,8 @@ impl Guide {
         true
     }
 
-    pub(super) fn window(&self, core: &Core, query: &HashMap<String, String>) -> Value {
+    /// The guide's window with every stream in it, for `take`: tens of thousands, so it's lent as it is held, not copied.
+    fn window<T>(&self, core: &Core, query: &HashMap<String, String>, take: impl FnOnce(&Window) -> T) -> T {
         let now = now_ms();
         let from = query
             .get("from")
@@ -487,6 +515,7 @@ impl Guide {
         let mut active = HashSet::new();
         let mut stale = false;
         let mut guide_loading = false;
+        let mut lists = Vec::new();
         for (uid, p) in playlists {
             if !matches!(p["kind"].as_str(), Some("XTREAM" | "M3U" | "STALKER"))
                 || p["enabled"] == false
@@ -504,19 +533,24 @@ impl Guide {
             listing.take_out(core, &source);
             guide_loading |= self.refresh_guide(core, &source, listing);
             stale |= core.provider.file(&source, LIVE).is_none() && !listing.stations.stations.is_empty();
+            lists.push((uid, p["kind"] == "XTREAM", source));
+        }
+        cache.retain(|k, _| active.contains(k));
+        for (uid, xtream, source) in &lists {
+            let Some(listing) = cache.get(source) else { continue };
             // Partial event-slot refreshes live in Deltas until the next full list.
-            let changes = renamed(core, &source);
+            let changes = renamed(core, source);
             let slots: HashMap<_, _> = changes.iter().map(|v| (text(&v["stream_id"]), v)).collect();
             let mut ids = HashMap::new();
             for station in &listing.stations.stations {
                 let word = |w: Word| listing.stations.word(w);
                 let id = word(station.id);
-                if !playable(id, p["kind"] == "XTREAM") {
+                if !playable(id, *xtream) {
                     continue;
                 }
                 let slot = slots.get(id);
                 // What the slot is called now, else what the list says.
-                let said = |field: &str, w: Word| slot.map_or_else(|| word(w).to_string(), |v| text(&v[field]));
+                let said = |field: &str, w: Word| slot.map_or_else(|| Cow::Borrowed(word(w)), |v| Cow::Owned(text(&v[field])));
                 let key = format!("{uid}|{id}");
                 let marks = channel_marks.get(&key).unwrap_or(&Value::Null);
                 if marks["h"] == true {
@@ -526,7 +560,7 @@ impl Guide {
                 let epg = said("epg_channel_id", station.epg);
                 let guide = listing
                     .schedules
-                    .get_key_value(&epg)
+                    .get_key_value(&*epg)
                     .or_else(|| {
                         listing
                             .schedules
@@ -540,34 +574,36 @@ impl Guide {
                 let schedule = guide.map(|(k, list)| {
                     *ids.entry(k).or_insert_with(|| {
                         let first = list.partition_point(|p| p.0 < from).saturating_sub(1);
-                        schedules.push(json!(list[first..]
-                            .iter()
-                            .take_while(|p| p.0 < until)
-                            .filter(|p| p.1 > from)
-                            .collect::<Vec<_>>()));
+                        schedules.push(list[first..].iter().take_while(|p| p.0 < until).filter(|p| p.1 > from).collect());
                         schedules.len() - 1
                     })
                 });
                 let category = listing
                     .categories
-                    .get(&said("category_id", station.category))
+                    .get(&*said("category_id", station.category))
                     .map(String::as_str)
                     .unwrap_or("Other");
                 let logo = Some(said("stream_icon", station.logo)).filter(|s| s.starts_with("https://") || s.starts_with("http://"));
                 let saved = saved_tv.get(&key);
-                channels.push(json!({"key":key,"name":marks["n"].as_str().or_else(|| saved.map(|(_, label)| label.as_str()).filter(|label| !label.is_empty())).unwrap_or(&name),"category":category,
-                    "logo":logo,"favourite":marks["f"]==true,"saved_order":saved.map(|(order, _)| order),"schedule":schedule}));
-                if let (Some(row), Some(of)) = (channels.last_mut(), of.get(key.as_str())) {
-                    row["group"] = json!(of);
-                }
+                let label = saved.map(|(_, label)| label.as_str()).filter(|label| !label.is_empty());
+                let name = marks["n"].as_str().or(label).map_or(name, |n| Cow::Owned(n.to_string()));
+                let group = of.get(key.as_str()).copied();
+                channels.push(Stream { name, category, logo, favourite: marks["f"] == true, saved_order: saved.map(|(order, _)| *order), schedule, group, key });
             }
         }
-        cache.retain(|k, _| active.contains(k));
+        let got = take(&Window { from, until, stale, preferred_regions, guide_loading, sorting, groups, channels, schedules });
         cache.values_mut().for_each(Listing::put_away);
-        let mut response = json!({"from":from,"until":until,"stale":stale,"preferred_regions":preferred_regions,"guide_loading":guide_loading,"sorting":sorting,"groups":groups});
-        response["channels"] = Value::Array(channels);
-        response["schedules"] = Value::Array(schedules);
-        response
+        got
+    }
+
+    /// The guide's window as the text it is sent as, and whether there is nothing in it.
+    pub(super) fn window_text(&self, core: &Core, query: &HashMap<String, String>) -> (String, bool) {
+        self.window(core, query, |w| (serde_json::to_string(w).unwrap_or_default(), w.channels.is_empty() && !w.guide_loading))
+    }
+
+    /// The category a stream is in, by its key.
+    pub(super) fn category(&self, core: &Core, key: &str) -> Option<String> {
+        self.window(core, &HashMap::new(), |w| w.channels.iter().find(|c| c.key == key).map(|c| c.category.to_string()))
     }
 }
 
