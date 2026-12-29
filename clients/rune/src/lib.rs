@@ -1226,6 +1226,8 @@ pub struct State {
     server_request: u64,
     /// How this PC stands (core's `glance`), as tray.rs last heard it, and its panel.
     pub pc: Option<serde_json::Value>,
+    /// The account's menu is open, on a computer.
+    pub account_open: bool,
     pub matching: Option<model::MatchingSummary>,
     pub open: Vec<Open>,
     hover: Option<(f64, std::rc::Rc<Card>)>,
@@ -8764,6 +8766,10 @@ fn on_key_inner(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.title_entry_at.is_some() { s.title_entry_touched = true; }
     #[cfg(linked)]
     if s.devices.open { return false; }
+    // Nothing chosen with the keyboard yet: the arrows move the row under the pointer.
+    if matches!(ev.key, Key::Left | Key::Right) && ev.mods == rune::Mods::default() && s.play.is_none() && ui::desktop_layout() && tx.focused().is_none() {
+        if let Some(row) = s.hover_row.clone() { components::slide_row(&row, if ev.key == Key::Left { -1.0 } else { 1.0 }, tx); return true; }
+    }
     // TV does not stir on every raw key (repeats and edge no-ops armed ~8 s of 58 fps
     // waves after every press): there the stir happens in poll when the focused element
     // actually changes, plus the existing stirs in `select`/`back`/open routes.
@@ -9651,7 +9657,7 @@ fn first_state(handle: AppHandle<State>, prefs: prefs::Prefs, prefs_note: Option
         card_artwork: HashMap::new(),
         removing_watching: false,
         watching: vec![],
-        server: ServerState::Checking, server_due: 0.0, server_request: 0, pc: None,
+        server: ServerState::Checking, server_due: 0.0, server_request: 0, pc: None, account_open: false,
         matching: None,
         open: vec![],
         hover: None,

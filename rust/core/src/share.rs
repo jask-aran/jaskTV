@@ -8,7 +8,8 @@ use crate::link::Link;
 use crate::Core;
 use serde_json::{json, Value};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
-use std::time::Duration;
+use std::net::IpAddr;
+use std::time::{Duration, Instant};
 use tiny_http::{Request, Server};
 
 static WANTED: Mutex<bool> = Mutex::new(false);
@@ -63,11 +64,37 @@ pub(crate) fn run(link: Arc<Link>, mut first: Option<(Server, u16)>, give: impl 
 }
 
 /// Answers on their way to other devices now: a film is one for as long as it plays.
-static SERVING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static SERVING: Mutex<Streams> = Mutex::new(Streams { open: Vec::new(), ended: Vec::new() });
+/// A player asks for a film in parts, and rests between them when it has enough.
+const BETWEEN: Duration = Duration::from_secs(15);
 
-pub(crate) struct Serving;
-impl Serving { pub(crate) fn new() -> Self { SERVING.fetch_add(1, std::sync::atomic::Ordering::Relaxed); Serving } }
-impl Drop for Serving { fn drop(&mut self) { SERVING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed); } }
+/// Who is being sent something to play, by address.
+struct Streams { open: Vec<IpAddr>, ended: Vec<(IpAddr, Instant)> }
+
+impl Streams {
+    fn end(&mut self, who: IpAddr, now: Instant) {
+        if let Some(n) = self.open.iter().position(|w| *w == who) { self.open.swap_remove(n); }
+        self.ended.retain(|(w, at)| *w != who && now.duration_since(*at) < BETWEEN);
+        self.ended.push((who, now));
+    }
+
+    fn who(&self, now: Instant) -> Vec<IpAddr> {
+        let mut all: Vec<IpAddr> = self.open.iter().copied().chain(self.ended.iter().filter(|(_, at)| now.duration_since(*at) < BETWEEN).map(|(w, _)| *w)).collect();
+        all.sort();
+        all.dedup();
+        all
+    }
+}
+
+pub(crate) struct Serving(IpAddr);
+impl Serving {
+    pub(crate) fn new(who: Option<IpAddr>) -> Self {
+        let who = who.unwrap_or(IpAddr::from([0, 0, 0, 0]));
+        SERVING.lock().unwrap().open.push(who);
+        Serving(who)
+    }
+}
+impl Drop for Serving { fn drop(&mut self) { SERVING.lock().unwrap().end(self.0, Instant::now()); } }
 
 static CORE: OnceLock<Weak<Core>> = OnceLock::new();
 
@@ -84,10 +111,17 @@ pub fn glance() -> Option<Value> {
     let playing: Vec<Value> = core.lan.devices().as_array().into_iter().flatten()
         .filter(|d| d["near"] == true && d["presence"]["title"].is_string())
         .map(|d| json!({ "title": d["presence"]["title"], "on": d["name"] })).collect();
+    // Whoever isn't one of the account's own is a browser, or a TV that was sent something.
+    let near = core.lan.devices();
+    let streaming: Vec<Value> = { let to = SERVING.lock().unwrap().who(Instant::now()); to }.into_iter().map(|ip| {
+        let d = core.lan.at(ip).and_then(|id| near.as_array()?.iter().find(|d| d["id"] == id.as_str()));
+        json!({ "on": d.map_or("Another device".into(), |d| d["name"].clone()), "title": d.map(|d| d["presence"]["title"].clone()) })
+    }).collect();
     Some(json!({
+        "streaming": streaming,
         "account": matches!(core.link.status(), crate::link::Status::SignedIn { .. }), "shared": core.link.in_app() && core.link.serves(),
         "devices": crate::api::manage::near(&core), "playing": playing, "files": media["files"], "titles": core.media.as_ref().map(|m| m.library_counts()),
-        "serving": SERVING.load(std::sync::atomic::Ordering::Relaxed),
+        "serving": SERVING.lock().unwrap().open.len(),
         "looking": if media["scanning"] == true { media["progress"].clone() } else { Value::Null },
         "fetched": lists.and_then(|l| l.values().filter_map(|v| v["fetched_at"].as_i64()).max()),
         "failed": lists.is_some_and(|l| l.values().any(|v| v["last_error"].is_string())),
@@ -98,5 +132,20 @@ pub fn glance() -> Option<Value> {
 pub fn act(what: &str) {
     if let Some(core) = CORE.get().and_then(Weak::upgrade) {
         if let Err(e) = core.admin_action(&[what], &Default::default()) { eprintln!("share: {what}: {e}"); }
+    }
+}
+
+#[cfg(test)]
+mod streams_tests {
+    use super::*;
+
+    #[test]
+    fn a_player_resting_between_two_parts_is_still_being_sent_to() {
+        let (tv, phone, t) = (IpAddr::from([192, 168, 1, 2]), IpAddr::from([192, 168, 1, 3]), Instant::now());
+        let mut s = Streams { open: vec![tv, tv, phone], ended: vec![] };
+        s.end(tv, t);
+        assert_eq!(s.who(t), [tv, phone], "one of its two is open");
+        s.end(tv, t);
+        assert_eq!((s.who(t + BETWEEN / 2), s.who(t + BETWEEN)), (vec![tv, phone], vec![phone]));
     }
 }

@@ -426,6 +426,11 @@ impl LanPeer {
 
     /// Your devices for a remote: each account device (phones, tablets, TVs; not cores or web) with whether it's
     /// linked to core over this network, and its latest presence (what it's playing, within the last 3 minutes).
+    /// Which of the account's devices is at that address.
+    pub(crate) fn at(&self, ip: std::net::IpAddr) -> Option<String> {
+        self.found.lock().unwrap().iter().find(|(_, a)| a.ip().to_canonical() == ip).map(|(id, _)| id.clone())
+    }
+
     pub fn devices(&self) -> Value {
         let (me, _) = self.link.mesh_identity().unzip();
         if me.is_none() {
@@ -464,6 +469,7 @@ impl LanPeer {
             );
         }
         drop(devices);
+        once_each(&mut out);
         let rtt = self.rtt.lock().unwrap();
         for d in &mut out {
             if let Some(ms) = d["id"].as_str().and_then(|id| rtt.get(id)) {
@@ -1061,6 +1067,16 @@ fn pieces(mut text: &str, most: usize) -> Vec<(&str, bool)> {
     out
 }
 
+/// Every sign-in adds a device to the account, and the one before it stays until it is signed out. Of those away, one that
+/// has the name of a newer one, or none at all, is such a leftover: nothing can be done with it here. Account & devices has all.
+fn once_each(rows: &mut Vec<Value>) {
+    let name = |d: &Value| d["name"].as_str().and_then(crate::device::clean).unwrap_or_default().to_lowercase();
+    let newest = |d: &Value| (d["near"] == true, d["lastSeen"].as_i64().unwrap_or(0));
+    let all = rows.clone();
+    rows.retain(|d| d["near"] == true || !name(d).is_empty() && d["kind"].as_str().is_some_and(|k| k != "unknown")
+        && !all.iter().any(|o| o["id"] != d["id"] && name(o) == name(d) && newest(o) > newest(d)));
+}
+
 #[cfg(test)]
 mod pieces_tests {
     #[test]
@@ -1114,5 +1130,18 @@ mod copies_tests {
         assert!(c.due("phone", "list", now + Copies::RETRY));
         assert!(c.due("tv", "list", now - 2 * day), "a clock put back doesn't lock it out");
         let _ = std::fs::remove_file(&path);
+    }
+}
+
+#[cfg(test)]
+mod once_each_tests {
+    use super::*;
+
+    #[test]
+    fn a_phone_that_signed_in_again_is_there_once() {
+        let d = |id: &str, name: &str, kind: &str, seen: i64, near: bool| json!({ "id": id, "name": name, "kind": kind, "lastSeen": seen, "near": near });
+        let left = |mut rows: Vec<Value>| { once_each(&mut rows); rows.iter().map(|d| d["id"].as_str().unwrap().to_string()).collect::<Vec<_>>() };
+        assert_eq!(left(vec![d("old", "Jo's S25", "phone", 1, false), d("new", "Jo's S25", "phone", 2, false), d("?", "jaskTV on this machine", "phone", 3, false), d("??", "Device", "phone", 3, false), d("tv", "TV", "tv", 1, false)]), ["new", "tv"]);
+        assert_eq!(left(vec![d("a", "Phone", "phone", 1, true), d("b", "Phone", "phone", 9, false), d("c", "Phone", "phone", 2, true)]), ["a", "c"], "two that are here are two");
     }
 }

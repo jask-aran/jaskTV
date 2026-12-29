@@ -1192,7 +1192,7 @@ impl Core {
             None => (decode(request.url()), HashMap::new()),
         };
         // What plays elsewhere from here, and not the questions that wait for news.
-        let _serving = (shared && ["/media/", "/api/direct", "/api/torrent", "/torrent", "/stream/"].iter().any(|p| raw_path.starts_with(p))).then(share::Serving::new);
+        let _serving = (shared && request_class(request.url()) == 3).then(|| share::Serving::new(request.remote_addr().map(|a| a.ip().to_canonical())));
         let host = request
             .headers()
             .iter()
@@ -1472,6 +1472,12 @@ impl Core {
                         .map(|account| self.lan.describe_account(account))
                         .unwrap_or_else(|e| json!({ "error": e })),
                 )
+            }
+            // The address that leads any screen in this home to this computer's page.
+            (["account", "screen"], _)
+                if authorised && *request.method() == tiny_http::Method::Get =>
+            {
+                json_response(self.link.screen_link().unwrap_or_else(|e| json!({ "error": e })))
             }
             // Signing one of them out: {id}.
             (["account", "device-remove"], _)

@@ -16,10 +16,23 @@ fn android(kind: &str, name: &str) -> Client {
     (kind, clean(name).unwrap_or_else(|| fallback.into()))
 }
 
+static INSTALL: OnceLock<String> = OnceLock::new();
+
+/// `install`: what Android knows this app on this device by, which stays when it is installed again. Only its hash is used.
 #[cfg(target_os = "android")]
-pub fn set_android_client(kind: &str, name: &str) {
+pub fn set_android_client(kind: &str, name: &str, install: &str) {
     let _ = CLIENT.set(android(kind, name));
+    if let Some(mark) = mark(install) { let _ = INSTALL.set(mark); }
 }
+
+#[cfg(any(target_os = "android", test))]
+fn mark(install: &str) -> Option<String> {
+    use sha2::Digest;
+    let hash = sha2::Sha256::digest(format!("jasktv install {}", install.trim()));
+    (install.trim().len() >= 8).then(|| hash.iter().take(16).map(|b| format!("{b:02x}")).collect())
+}
+
+pub(crate) fn install() -> Option<String> { INSTALL.get().cloned() }
 
 pub(crate) fn client() -> &'static Client {
     CLIENT.get_or_init(|| {
@@ -45,7 +58,7 @@ pub(crate) fn client() -> &'static Client {
     })
 }
 
-fn clean(name: &str) -> Option<String> {
+pub(crate) fn clean(name: &str) -> Option<String> {
     let name = name.trim();
     let name = name.strip_prefix("jaskTV on ").unwrap_or(name).trim();
     if matches!(name, "" | "this machine" | "Device") {
@@ -108,6 +121,7 @@ mod tests {
     #[test]
     fn android_uses_the_system_name_or_a_readable_fallback() {
         assert_eq!(android("tv", " Living room "), ("tv", "Living room".into()));
+        assert_eq!((mark(" "), mark("9774d56d682e549c").map(|m| m.len())), (None, Some(32)));
         assert_eq!(android("tablet", ""), ("tablet", "Android tablet".into()));
         assert_eq!(
             android("phone", "Samsung phone"),

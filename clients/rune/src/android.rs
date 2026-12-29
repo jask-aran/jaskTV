@@ -962,10 +962,11 @@ pub(crate) fn identify_client() {
         j.string_value(value)
     });
     if let Some((kind, name)) = identity.as_deref().ok().and_then(|s| s.split_once('\n')) {
-        jasktv_core::set_android_client(kind, name);
+        let (name, install) = name.split_once('\n').unwrap_or((name, ""));
+        jasktv_core::set_android_client(kind, name, install);
     } else {
         let kind = if characteristics_tv() { "tv" } else { "phone" };
-        jasktv_core::set_android_client(kind, &system_property("ro.product.model").unwrap_or_default());
+        jasktv_core::set_android_client(kind, &system_property("ro.product.model").unwrap_or_default(), "");
     }
 }
 

@@ -110,9 +110,23 @@ impl AccountClient {
         }
     }
 
-    /// Starts a sign-in as a new device of [kind]; the phone approves the returned code.
-    pub fn pair_start(&self, device_key: &str, name: &str, kind: &str) -> Result<PairStart, AccountError> {
-        self.call("POST", "/v1/pair/start", None, Some(json!({ "tvKey": device_key, "device": { "name": name, "kind": kind } })))
+    /// Starts a sign-in as a new device of [kind]; the phone approves the returned code. [install]: this device's own mark,
+    /// the same each time it signs in, so that it takes the place of the last time.
+    pub fn pair_start(&self, device_key: &str, name: &str, kind: &str, install: &str) -> Result<PairStart, AccountError> {
+        self.call("POST", "/v1/pair/start", None, Some(json!({ "tvKey": device_key, "device": { "name": name, "kind": kind, "install": install } })))
+    }
+
+    /// Tells the account server where this computer's page for other screens is ("192.168.1.5:5180"), and gives the address
+    /// that leads there from the same home. A screen may come to it by IPv4 or by IPv6, so it is told by both.
+    pub fn screen_here(&self, token: &str, address: &str) -> Result<String, AccountError> {
+        let by = |v6: bool| {
+            let http = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(5)).timeout(Duration::from_secs(10))
+                .resolver(move |to: &str| std::net::ToSocketAddrs::to_socket_addrs(to).map(|all| all.filter(|a| a.is_ipv6() == v6).collect::<Vec<_>>())).build();
+            AccountClient { base: self.base.clone(), http }.call::<serde_json::Value>("PUT", "/v1/screen", Some(token), Some(json!({ "address": address })))
+        };
+        let (four, six) = std::thread::scope(|s| { let six = s.spawn(|| by(true)); (by(false), six.join()) });
+        let said = four.or_else(|e| six.ok().and_then(|r| r.ok()).ok_or(e))?;
+        said["open"].as_str().map(str::to_owned).ok_or_else(|| AccountError { status: 0, code: "bad_response".into(), message: "The account server gave no address".into() })
     }
 
     /// Whether the phone has approved yet ("pending", "approved" with the result, or "expired").

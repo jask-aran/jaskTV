@@ -966,6 +966,19 @@ impl Link {
         done
     }
 
+    /// What this device calls itself however often it signs in: what the system knows it by, or else this install's own tag.
+    fn install(&self) -> String {
+        crate::device::install().unwrap_or_else(|| self.saved.lock().unwrap().tag.clone())
+    }
+
+    /// Where any other screen in this home opens this computer's page: at the account server's own address, which leads here.
+    pub fn screen_link(&self) -> Result<serde_json::Value, String> {
+        let page = crate::screen_page().ok_or("no page for other screens")?;
+        let (token, client) = self.approve_auth()?;
+        let open = client.screen_here(&token, page.trim_start_matches("http://")).map_err(|e| e.message)?;
+        Ok(serde_json::json!({ "open": open }))
+    }
+
     /// The account's address, its plan, and the devices signed in to it, this one marked.
     pub fn account_devices(&self) -> Result<serde_json::Value, String> {
         let (token, client) = self.approve_auth()?;
@@ -1303,7 +1316,7 @@ impl Link {
         let epoch = self.run_epoch.load(std::sync::atomic::Ordering::SeqCst);
         let key = PairKey::new();
         let public = key.public_text();
-        let start = match client.pair_start(&public, &self.name(), self.device_kind()) {
+        let start = match client.pair_start(&public, &self.name(), self.device_kind(), &self.install()) {
             Ok(s) => s,
             Err(e) => {
                 if self.woke_since(epoch) {

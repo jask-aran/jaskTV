@@ -65,6 +65,10 @@ pub(crate) struct Devices {
     /// A remote-text Send is in flight; further Send presses are ignored until it answers
     /// (or the sheet closes, which resets this in `close`).
     text_sending: bool,
+    /// The address for other screens was copied, since the list was opened.
+    copied: bool,
+    /// The short address that leads any screen in this home to this PC's page, once the account server has given it.
+    short: Option<String>,
 }
 
 fn now() -> i64 {
@@ -237,6 +241,7 @@ pub fn close(s: &mut State) {
     d.note = None;
     d.text_draft = rune::TextEdit::new("");
     d.text_sending = false;
+    d.copied = false;
     d.generation += 1;
 }
 
@@ -255,6 +260,11 @@ pub fn show(s: &mut State, choice: Option<Choice>) {
     s.devices.open = true;
     s.devices.choice = choice;
     s.devices.refresh = 0.0;
+    #[cfg(windows)]
+    if s.signed_in() && jasktv_core::screen_page().is_some() {
+        // Said again each time: the computer may be in another home by now, and is forgotten after two hours.
+        net::get(&s.handle, "/account/screen", |s: &mut State, r: Result<Value, String>, _| s.devices.short = r.ok().and_then(|v| v["open"].as_str().map(str::to_owned)));
+    }
 }
 
 fn send(s: &State, id: &str, command: Value, done: impl FnOnce(&mut State, &mut Tx, bool) + Send + 'static) {
@@ -631,14 +641,15 @@ fn pad(id: &str, avail_w: f32, playing: bool, phone: bool) -> El {
 /// The Devices list on a computer, under its button: this PC (or the home server) first, then the others.
 fn menu(s: &State) -> El {
     let d = &s.devices;
-    let line = |key: String, glyph: &'static Icon, name: &str, about: String, lit: bool| row().key(key).w_full().h(54.0).px(10.0).gap(12.0).radius(12.0).items_center()
+    let line = |key: String, glyph: &'static Icon, name: &str, about: String, lit: bool, dot: Option<u32>| row().key(key).w_full().h(54.0).px(10.0).gap(12.0).radius(12.0).items_center()
         .cursor(Cursor::Pointer).hover_fill(white(0.08)).focusable(true).press_on_return().focus_fill(white(0.12))
-        .child(icon(glyph, 20.0).color(white(if lit { 0.9 } else { 0.45 })))
+        .child(el().size(22.0, 22.0).child(icon(glyph, 20.0).color(white(if lit { 0.9 } else { 0.45 })))
+            .children(dot.map(|hue| el().absolute(14.0, 13.0).size(10.0, 10.0).radius(5.0).fill(c(hue)).border(2.0, c(0x161514)))))
         .child(col().grow(1.0).shrink().min_w(0.0).gap(2.0).child(label(name, 14.0, 600.0, white(if lit { 1.0 } else { 0.6 })).truncate())
             .children((!about.is_empty()).then(|| label(about, 12.0, 400.0, white(if lit { 0.6 } else { 0.45 })).truncate())));
     let (name, about) = crate::ui::server_labels(s);
     let name = name.strip_prefix("jaskTV server on ").or_else(|| name.strip_prefix("jaskTV on ")).unwrap_or(name);
-    let mut list = col().w_full().child(line("device-server".into(), &icons::SERVER, name, about, true).help("Server settings").child(icon(&icons::GEAR, 16.0).color(white(0.55)))
+    let mut list = col().w_full().child(line("device-server".into(), &icons::SERVER, name, about, true, crate::ui::server_dot(s).or(Some(0x8A8A8A))).help("Server settings").child(icon(&icons::GEAR, 16.0).color(white(0.55)))
         .on_press(|s: &mut State, tx: &mut Tx| { close(s); s.open_settings(crate::ui::settings::Page::Server, tx); }));
     // Those here first, then the ones seen last.
     let mut rows: Vec<&Value> = d.rows.iter().flatten().filter(|x| x["id"].is_string()).collect();
@@ -649,12 +660,14 @@ fn menu(s: &State) -> El {
     for x in &rows {
         let (id, near, p) = (x["id"].as_str().unwrap_or("").to_string(), x["near"] == true, &x["presence"]);
         let glyph = match x["kind"].as_str() { Some("tv") => &icons::TV, Some("tablet") => &icons::TABLET, Some("desktop" | "core") => &icons::SERVER, _ => &icons::PHONE };
+        let from_here = s.pc.as_ref().and_then(|pc| pc["streaming"].as_array()).is_some_and(|all| all.iter().any(|t| t["on"] == x["name"]));
         let about = match p["title"].as_str() {
-            Some(title) if near => format!("{} {title}", if p["playing"] == true { "Watching" } else { "Paused:" }),
+            Some(title) if near => format!("{} {title}{}", if p["playing"] == true { "Watching" } else { "Paused:" }, if from_here { ", from this PC" } else { "" }),
+            _ if from_here => "Playing from this PC".into(),
             _ if near => "On this Wi-Fi".into(),
             _ => match now().saturating_sub(x["lastSeen"].as_i64().unwrap_or_else(now)) / 60_000 { m if m < 60 => "Away".into(), m if m < 1440 => format!("Away for {}h", m / 60), m => format!("Away for {}d", m / 1440) },
         };
-        let mut one = line(format!("device-{}", crate::enc(&id)), glyph, x["name"].as_str().unwrap_or("Device"), about, near).help("Remote");
+        let mut one = line(format!("device-{}", crate::enc(&id)), glyph, x["name"].as_str().unwrap_or("Device"), about, near, near.then_some(0x7BD88F)).help("Remote");
         if let Some(take) = watch_here(&id, x) {
             one = one.child(el().key(format!("watch-here-{}", crate::enc(&id))).h(30.0).px(12.0).radius(15.0).center().fill(white(0.12)).hover_fill(white(0.2)).cursor(Cursor::Pointer)
                 .focusable(true).press_on_return().on_press(move |s: &mut State| take(s)).child(label("Watch here", 12.5, 600.0, Color::WHITE)));
@@ -664,11 +677,32 @@ fn menu(s: &State) -> El {
     let word = d.note.clone().or_else(|| rows.is_empty().then(|| if d.rows.is_none() { "Looking for devices…" } else if s.signed_in() { "Open jaskTV on your TV or phone, and it shows up here." } else { "Sign in to see your TV and phone here." }.to_string()));
     let list = list.children(word.map(|t| label(t, 13.0, 400.0, white(0.6)).wrap().px(10.0).py(8.0)));
     #[cfg(windows)]
-    let list = list.children(jasktv_core::screen_page().map(|page| col().key("devices-page").w_full().px(10.0).pt(10.0).pb(6.0).gap(2.0)
-        .child(label("Any other screen: open this in its browser", 12.0, 400.0, white(0.5)).truncate()).child(label(page, 13.0, 600.0, white(0.85)).truncate())));
+    let list = list.children(jasktv_core::screen_page().map(|page| {
+        let copied = d.copied;
+        let direct = page.trim_start_matches("http://").to_string();
+        let (shown, address, or) = match &d.short { Some(short) => (short.clone(), format!("https://{short}"), Some(format!("Or {direct}"))), None => (direct, page, None) };
+        col().key("devices-page").w_full().gap(10.0)
+            .child(el().mx(10.0).mt(6.0).h(1.0).fill(white(0.09)))
+            .child(col().w_full().px(10.0).gap(4.0).child(label("Watch on any other screen", 14.0, 600.0, white(0.9)))
+                .child(label("Open this address in the browser of a TV, laptop or tablet on the same Wi-Fi. It then shows up in this list, and you can play films on it from here.", 12.0, 400.0, white(0.55)).wrap()))
+            .child(row().key("devices-page-copy").w_full().h(42.0).pl(14.0).pr(12.0).gap(10.0).radius(12.0).items_center().fill(white(0.07)).hover_fill(white(0.13)).cursor(Cursor::Pointer)
+                .help(if copied { "" } else { "Copy" }).label("Copy the address").focusable(true).press_on_return().focus_fill(white(0.14))
+                .on_press(move |s: &mut State, tx: &mut Tx| { tx.copy(address.clone()); s.devices.copied = true; })
+                .child(label(shown, 14.0, 600.0, Color::WHITE).truncate().grow(1.0).shrink())
+                .children(copied.then(|| label("Copied", 12.0, 500.0, white(0.6))))
+                .child(icon(if copied { &icons::CHECK } else { &COPY }, 16.0).color(white(0.75))))
+            .children(or.map(|or| label(or, 12.0, 400.0, white(0.45)).px(14.0).pb(4.0)))
+    }));
     crate::components::glass_menu(col().key("devices").anchored_fit("nav-devices", rune::Side::Bottom, rune::Align::End, 10.0).anchored_margin(12.0).w(340.0).padding(8.0).radius(18.0), 32.0, 0.55)
         .role("dialog").label("Devices").modal(true, close).directional_focus().on_background_press(|_: &mut State| {}).child(list)
 }
+
+#[cfg(windows)]
+static COPY: Icon = Icon {
+    name: "jasktv-copy",
+    view: 24.0,
+    body: r#"<rect x="9" y="9" width="11" height="11" rx="2.5" stroke="currentColor" stroke-width="1.8" fill="none"/><path d="M5.5 15H5a1.5 1.5 0 0 1-1.5-1.5V5A1.5 1.5 0 0 1 5 3.500h8.500A1.500 1.500 0 0 1 15 5v.5" stroke="currentColor" stroke-width="1.8" fill="none" stroke-linecap="round"/>"#,
+};
 
 /// What plays on another device, to be gone on with here.
 fn watch_here(id: &str, device: &Value) -> Option<impl Fn(&mut State) + 'static> {

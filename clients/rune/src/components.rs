@@ -376,6 +376,8 @@ struct CarouselState {
     rail_spacer: RefCell<HashMap<String, Live<f32>>>,
     /// The cards each long shelf draws, as `lo..hi` (see `shelf_window`).
     windows: RefCell<HashMap<String, (usize, usize)>>,
+    /// The rows that go round, by key (see `carousel_round`).
+    rounds: RefCell<HashMap<String, Round>>,
     /// The width of the strips, for a shelf that has not been laid out yet: they all span the page.
     strip_w: Cell<f32>,
 }
@@ -388,6 +390,7 @@ impl CarouselState {
             rail_target: RefCell::new(HashMap::new()),
             rail_spacer: RefCell::new(HashMap::new()),
             windows: RefCell::new(HashMap::new()),
+            rounds: RefCell::new(HashMap::new()),
             strip_w: Cell::new(0.0),
         }
     }
@@ -422,7 +425,10 @@ fn note_scroll_offset(key: &str, pos: [f32; 3]) {
     });
 }
 
-/// A sideways row of cards. The mouse wheel scrolls it while the pointer is over it (at either end the wheel goes
+/// On a computer the wheel only ever scrolls the page: a row is dragged, or moved with its arrows or the arrow keys.
+pub(crate) fn wheel_turns_rows() -> bool { !crate::ui::desktop_layout() }
+
+/// A sideways row of cards. Off a computer the mouse wheel scrolls it while the pointer is over it (at either end the wheel goes
 /// on to the page), trackpads swipe it, a held mouse/pen drag pans it (Rune cancels the pressed card past click
 /// slop, so a plain click still opens the card and a drag never does), touch swipes it, and round arrows at its
 /// ends, shown on hover where there is more that way, glide it about a screen of cards.
@@ -758,7 +764,7 @@ fn rotating_carousel(s: &State, key: String, inset: f32, keys: Vec<String>, chil
     let strip_key = key.clone();
     let keys_cb = keys;
     let watch_key = key.clone();
-    let mut strip = row().key(key.clone()).w_full().scroll_x().scroll_x_wheel(true).scroll_mouse_drag(true).gap(rail_gap()).pl(inset).pr(shelf_end_padding(s)).py(2.0)
+    let mut strip = row().key(key.clone()).w_full().scroll_x().scroll_x_wheel(wheel_turns_rows()).scroll_mouse_drag(true).gap(rail_gap()).pl(inset).pr(shelf_end_padding(s)).py(2.0)
         .scroll_margin(shelf_scroll_margin(s))
         .motion(CAROUSEL_MOTION)
         .children(ordered)
@@ -844,7 +850,7 @@ fn carousel_at_impl(s: &State, key: String, inset: f32, children: Vec<El>, edges
     // Right padding reserves the widest card's growth overhang (see shelf_end_padding):
     // at scroll end a focused/hovered last card's grown paint extends width*extra past
     // its ungrown right edge, which the old flat 16pt clipped (up to ~54pt at 15%).
-    let mut strip = row().key(key.clone()).w_full().scroll_x().scroll_x_wheel(true).scroll_mouse_drag(true).gap(rail_gap()).pl(inset).pr(shelf_end_padding(s)).py(2.0)
+    let mut strip = row().key(key.clone()).w_full().scroll_x().scroll_x_wheel(wheel_turns_rows()).scroll_mouse_drag(true).gap(rail_gap()).pl(inset).pr(shelf_end_padding(s)).py(2.0)
         .children(children)
         // Leave enough reveal inset that a focused card's growth margin (see
         // shelf_scroll_margin: the widest card's half-growth, 27pt at 15%) is never
@@ -910,15 +916,99 @@ pub fn carousel_keys_virtual(s: &State, key: String, inset: f32, keys: Vec<Strin
     }))
 }
 
+/// A row that goes round: its `n` cards come again and again, `turns` times on either side of the first ones.
+#[derive(Clone, Copy, PartialEq)]
+struct Round {
+    n: usize, step: f32, turns: usize, lo: usize, hi: usize,
+    /// How far along it is. `waiting`: it is still to be put there, and what the strip says till then is not about this row
+    /// (nothing, as it is first laid out, or a place among cards of another size).
+    place: f32, waiting: bool,
+}
+
+impl Round {
+    fn new(n: usize, step: f32) -> Round { Round { n, step, turns: (400 / n.max(1)).clamp(3, 40), lo: 0, hi: 0, place: 0.0, waiting: true } }
+    fn slots(&self) -> usize { self.n * (2 * self.turns + 1) }
+    fn first(&self) -> usize { self.n * self.turns }
+    fn near(mut self, offset: f32, viewport: f32) -> Round {
+        let (lo, hi) = shelf_window(offset, viewport, self.step);
+        (self.lo, self.hi, self.place) = (lo.min(self.slots()), hi.min(self.slots()), offset);
+        self
+    }
+    /// The same place in this row as `old` was at, back in the middle turn.
+    fn again(&self, old: &Round) -> f32 { (self.first() as f32 + (old.place / old.step).rem_euclid(old.n as f32) % self.n as f32) * self.step }
+}
+
+/// Whether a row of `n` posters goes round: on a computer, when they don't all fit beside the sidebar.
+pub(crate) fn shelf_goes_round(s: &State, n: usize, card_w: f32, page_w: f32) -> bool {
+    crate::ui::desktop_layout() && !crate::ui::rotation_carousels_on(s) && n > 3 && n as f32 * (card_w + rail_gap()) > page_w - page_start()
+}
+
+/// A row of posters, which goes round where `shelf_goes_round`: after the last comes the first, and the last is just before
+/// the first, under the sidebar. For rows whose order says nothing much; one with a real start and end (Continue watching,
+/// episodes, the cast, a film's series, channels) uses the others. `build` gets the card's place and its key: the first
+/// turn has the keys given, and every other turn its own.
+pub fn carousel_round(s: &State, key: String, inset: f32, keys: Vec<String>, card_w: f32, page_w: f32, build: impl Fn(&State, usize, String) -> El + 'static) -> El {
+    if !shelf_goes_round(s, keys.len(), card_w, page_w) {
+        carousels(|s| s.rounds.borrow_mut().remove(&key));
+        let own = keys.clone();
+        return carousel_keys_virtual(s, key, inset, keys, card_w, move |s, n| build(s, n, own[n].clone()));
+    }
+    let fresh = Round::new(keys.len(), card_w + rail_gap());
+    let round = carousels(|s| {
+        let mut rounds = s.rounds.borrow_mut();
+        match rounds.get(&key) {
+            Some(r) if r.n == fresh.n && r.step == fresh.step => *r,
+            old => {
+                let round = fresh.near(old.map_or(fresh.first() as f32 * fresh.step, |old| fresh.again(old)), page_w);
+                rounds.insert(key.clone(), round);
+                round
+            }
+        }
+    });
+    let space = |name: &str, slots: usize| (slots > 0).then(|| el().key(format!("{key}-{name}")).w(slots as f32 * round.step - rail_gap()).h(1.0));
+    let mut cards: Vec<El> = space("before", round.lo).into_iter().collect();
+    cards.extend((round.lo..round.hi).map(|slot| {
+        let (n, turn) = (slot % round.n, slot / round.n);
+        build(s, n, if turn == round.turns { keys[n].clone() } else { format!("{}~{turn}", keys[n]) })
+    }));
+    cards.extend(space("after", round.slots() - round.hi));
+    let (watch, mounted, left) = (key.clone(), key.clone(), key.clone());
+    // It is put at its place as it is mounted, and again whenever it is another row than it was: other cards, or of another size.
+    let begin = el().key(format!("{key}-round-{}-{}", round.n, round.step)).size(0.0, 0.0)
+        .on_mount(move |_: &mut State, tx: &mut Tx| {
+            let to = carousels(|s| s.rounds.borrow_mut().get_mut(&mounted).map(|r| {
+                *r = Round { waiting: true, ..r.near(r.again(r), page_w) };
+                r.place
+            }));
+            if let Some(to) = to { tx.scroll_to_instant(mounted.clone(), to, 0.0); }
+        })
+        .on_unmount(move |_: &mut State, tx: &mut Tx| { carousels(|s| if let Some(r) = s.rounds.borrow_mut().get_mut(&left) { r.waiting = true; }); tx.live_only(); });
+    let strip = carousel_at_impl(s, key, inset, cards, None, move |strip| strip.on_scroll_offset_state(move |_: &mut State, p: ScrollPos, tx: &mut Tx| {
+        let moved = p.viewport[0] > 0.0 && carousels(|s| {
+            let mut rounds = s.rounds.borrow_mut();
+            let Some(r) = rounds.get_mut(&watch) else { return false };
+            if r.waiting && (p.offset[0] - r.place).abs() > 1.0 { return false; }
+            let was = std::mem::replace(r, Round { waiting: false, ..r.near(p.offset[0], p.viewport[0]) });
+            (was.lo, was.hi) != (r.lo, r.hi)
+        });
+        if !moved { tx.live_only(); }
+    }));
+    strip.child(begin.pin(Some(0.0), Some(0.0), None, None))
+}
+
+/// Moves a row about a screen of cards; one that goes round stops with a card beside the sidebar.
+pub(crate) fn slide_row(key: &str, way: f32, tx: &mut Tx) {
+    let [offset, max, viewport] = at(key);
+    let mut to = offset + way * (viewport - page_start() - if crate::ui::on_tv() { 102.0 } else { 120.0 }).max(240.0);
+    if let Some(step) = carousels(|s| s.rounds.borrow().get(key).map(|r| r.step)) { to = (to / step).round() * step; }
+    tx.scroll_to_glide(key.to_string(), to.clamp(0.0, max.min(1e7)), 0.0, ScrollGlide::new().spring(Spring::new(0.35, 0.0)));
+}
+
 fn arrow(key: &str, way: f32) -> El {
     let k = key.to_string();
     let (i, help) = if way < 0.0 { (&icons::CHEVRON_LEFT, "Back") } else { (&icons::CHEVRON_RIGHT, "More") };
     let button = glass_circle_in_page(i, help, if crate::ui::on_tv() { 37.0 } else { 44.0 }).key(format!("{key}-{}", if way < 0.0 { "prev" } else { "next" }))
-        .on_press(move |_: &mut State, tx: &mut Tx| {
-            let [offset, max, viewport] = at(&k);
-            let to = (offset + way * (viewport - page_start() - if crate::ui::on_tv() { 102.0 } else { 120.0 }).max(240.0)).clamp(0.0, max.min(1e7));
-            tx.scroll_to_glide(k.clone(), to, 0.0, ScrollGlide::new().spring(Spring::new(0.35, 0.0)));
-        });
+        .on_press(move |_: &mut State, tx: &mut Tx| slide_row(&k, way, tx));
     // Over the row's ends, centred on the cards (the left one clear of the sidebar).
     let side = col().pin(if way < 0.0 { Some(page_start() + 4.0) } else { None }, Some(0.0), if way < 0.0 { None } else { Some(12.0) }, Some(0.0))
         .center().child(button);
@@ -1302,5 +1392,101 @@ mod tests {
         assert!(!shelf_virtual_eligible_for(true, false, 12), "small shelf stays eager");
         assert!(!shelf_virtual_eligible_for(true, true, 13), "rotating rail needs every slot measured");
         assert!(!shelf_virtual_eligible_for(false, false, 100), "desktop slots widen on focus");
+    }
+}
+
+#[cfg(test)]
+mod round_tests {
+    use super::*;
+
+    #[test]
+    fn a_row_that_goes_round_starts_in_the_middle_and_keeps_its_place() {
+        let r = Round::new(20, 154.0);
+        assert_eq!((r.first() % 20, r.slots()), (0, r.first() * 2 + 20));
+        let start = r.first() as f32 * r.step;
+        // Two turns on is the same card.
+        let on = |cards: f32| r.near(start + cards * r.step, 1500.0);
+        assert!((r.again(&on(43.0)) - (start + 3.0 * r.step)).abs() < 0.1);
+        // A card fewer, and wider ones: the same card still.
+        let next = Round::new(19, 168.0);
+        assert!((next.again(&on(3.0)) - (next.first() as f32 + 3.0) * next.step).abs() < 0.1);
+        let near = r.near(start, 1500.0);
+        assert!(near.lo < r.first() && near.hi > r.first() + 10 && near.hi - near.lo < 40, "{} {}", near.lo, near.hi);
+        assert_eq!(r.near(1e9, 1500.0).hi, r.slots());
+    }
+
+    /// On a computer: the last poster is just before the first, the wheel leaves the row alone, and the arrows, the keys and
+    /// a drag move it, past its end as well. Posters too narrow for one line have two.
+    #[test]
+    fn posters_go_round_and_the_wheel_leaves_them() {
+        use crate::{Card, Home, Shelf};
+        let size = (1440.0, 900.0);
+        let app = rune::App::new(rune::AppSpec::without_init("t", size, crate::ui::view));
+        let mut s = crate::first_state(app.handle(), crate::prefs::Prefs { welcomed: true, ..Default::default() }, None, true, true);
+        let card = |i: usize| Card { key: format!("movie-{i}"), title: format!("Film {i}"), year: Some(2000), rating: Some(7.0), ..Default::default() };
+        let shelf = |n: usize, count: usize| Shelf { id: format!("s{n}"), title: format!("Shelf {n}"), items: (0..count).map(|i| card(n * 100 + i)).collect::<Vec<_>>().into(), ..Default::default() };
+        s.homes[0] = Some(Home { shelves: vec![shelf(0, 20), shelf(1, 4), shelf(2, 20), shelf(3, 20)], catalogue_ready: true, ..Default::default() });
+        s.dest = crate::Dest::Movies;
+        let mut rt = rune::Runtime::new(s, crate::ui::view, size, rune::Env::new(true, 1.0));
+        rt.hooks.on_key_capture = Some(crate::on_key);
+        let run = |rt: &mut rune::Runtime<State>| for _ in 0..90 { rt.frame(1.0 / 60.0); };
+        run(&mut rt);
+        let at = |rt: &rune::Runtime<State>, key: &str| rt.presented(key).map(|r| r.0);
+        let turns = Round::new(20, 1.0).turns;
+        let first = at(&rt, "s0-0").expect("the first poster");
+        let before = at(&rt, &format!("s0-19~{}", turns - 1)).expect("the last one, before it");
+        assert!(first[0] >= page_start() && before[0] + before[2] <= first[0] && first[0] - before[0] < first[2] * 1.3, "{before:?} {first:?}");
+        assert!(at(&rt, "s1-0").is_some() && at(&rt, &format!("s1-3~{}", turns - 1)).is_none(), "four that fit are four");
+        let (x, y) = (first[0] + 300.0, first[1] + 60.0);
+        rt.pointer_move(x, y);
+        rt.wheel(x, y, -40.0);
+        run(&mut rt);
+        let now = at(&rt, "s0-0").unwrap();
+        assert!((now[0] - first[0]).abs() < 0.5 && (now[1] - first[1]).abs() > 5.0, "the wheel turns the page: {first:?} {now:?}");
+        // Whichever way it moves, a poster stands where the first one did, and never an empty place.
+        let stands = |rt: &rune::Runtime<State>| (0..20).flat_map(|n| (0..=2 * turns).map(move |t| (n, if t == turns { format!("s0-{n}") } else { format!("s0-{n}~{t}") })))
+            .find(|(_, key)| at(rt, key).is_some_and(|r| (r[0] - first[0]).abs() < 1.0)).map(|(n, _)| n);
+        assert_eq!(stands(&rt), Some(0));
+        let mut seen = vec![0];
+        for _ in 0..8 {
+            rt.key(rune::KeyEvent { key: rune::Key::Right, mods: Default::default() });
+            run(&mut rt);
+            seen.push(stands(&rt).unwrap_or_else(|| panic!("nothing beside the sidebar after {seen:?}")));
+        }
+        assert!(seen.windows(2).any(|w| w[1] < w[0]) && seen[1] > 3, "it came round: {seen:?}");
+        let r = at(&rt, "shelf-0-s0-prev").expect("the arrow, under the pointer's row");
+        let (ax, ay) = (r[0] + r[2] / 2.0, r[1] + r[3] / 2.0);
+        rt.pointer_move(ax, ay);
+        rt.pointer_down(ax, ay);
+        rt.pointer_up(ax, ay);
+        run(&mut rt);
+        assert_eq!(stands(&rt), Some(seen[7]), "one back: {seen:?}");
+        let offset = super::at("shelf-0-s0")[0];
+        rt.pointer_move(x + 200.0, now[1] + 60.0);
+        rt.pointer_down(x + 200.0, now[1] + 60.0);
+        for i in 1..=10 { rt.pointer_move(x + 200.0 - 20.0 * i as f32, now[1] + 60.0); rt.frame(1.0 / 60.0); }
+        for _ in 0..12 { rt.frame(1.0 / 60.0); }
+        rt.pointer_up(x, now[1] + 60.0);
+        run(&mut rt);
+        assert!(super::at("shelf-0-s0")[0] - offset > 150.0 && rt.state.open.is_empty(), "a drag moves it and opens nothing");
+        // A row stays where it was when the window changes size, and when its page is left and come back to; one not moved, at its start.
+        rt.wheel(x, y, 1000.0);
+        run(&mut rt);
+        rt.key(rune::KeyEvent { key: rune::Key::Right, mods: Default::default() });
+        run(&mut rt);
+        let beside = |rt: &rune::Runtime<State>, shelf: usize| (0..20).flat_map(|n| (0..=2 * turns).map(move |t| (n, if t == turns { format!("s{shelf}-{n}") } else { format!("s{shelf}-{n}~{t}") })))
+            .filter_map(|(n, key)| at(rt, &key).filter(|r| r[0] >= page_start()).map(|r| (r[0] as i32, n))).min().map(|(_, n)| n);
+        let place = beside(&rt, 0);
+        assert!(place.is_some_and(|n| n != 0) && beside(&rt, 2).is_none_or(|n| n == 0), "{place:?}");
+        for size in [(1000.0, 900.0), (1800.0, 1400.0), (1440.0, 1400.0)] {
+            rt.set_viewport(size, 1.0);
+            run(&mut rt);
+            assert_eq!((beside(&rt, 0), beside(&rt, 2).unwrap_or(0)), (place, 0), "{size:?}");
+        }
+        for dest in [crate::Dest::Settings, crate::Dest::Movies] {
+            rt.update(|s, tx| { s.dest = dest; tx.instant(); });
+            run(&mut rt);
+        }
+        assert_eq!((beside(&rt, 0), beside(&rt, 2)), (place, Some(0)), "back again");
     }
 }

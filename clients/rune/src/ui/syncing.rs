@@ -15,7 +15,7 @@ pub(super) fn button(s: &State, size: f32) -> Option<El> {
     let busy = s.syncing.busy();
     if !busy && !s.syncing_open && !(on_tv() && s.last_focus_key.as_deref() == Some("nav-syncing")) { return None; }
     let face = if busy { ring(size * 0.46) } else { icon(&icons::CHECK, size * 0.42).color(c(0xF4F1ED)) };
-    Some(crate::components::glass_circle_around(face, "", size, true).label(if busy { "Syncing" } else { "Up to date" }).key("nav-syncing")
+    Some(crate::components::glass_circle_around(face.live_opacity(&s.desktop_header_opacity), "", size, true).label(if busy { "Syncing" } else { "Up to date" }).key("nav-syncing")
         .on_press(|s: &mut State, tx: &mut Tx| { s.syncing_open = !s.syncing_open; tx.instant(); }))
 }
 
@@ -110,7 +110,9 @@ mod tests {
             s.account = account.map(|a| Account { account: a.into(), ..Default::default() });
         }).state.premium();
         assert_eq!([shows(true, None), shows(true, Some("signed_in")), shows(true, Some("standalone")), shows(false, Some("signed_in"))], [true, true, false, false]);
-        assert!(runtime(|s| s.prefs.premium = true).presented("premium-mark").is_some());
+        // Said in the account's menu on a computer, on the account's button on a phone.
+        let rt = runtime(|s| (s.prefs.premium, s.account_open) = (true, true));
+        assert_eq!(rt.presented("premium-pill").is_some(), desktop_layout());
     }
 
     /// Someone signs in elsewhere: whoever is here gets three numbers, and any answer closes it. Never over a film.

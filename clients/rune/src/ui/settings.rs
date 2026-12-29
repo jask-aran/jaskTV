@@ -175,7 +175,7 @@ fn opener(form: &'static str, s: &State, name: &str) -> El {
 
 // ---- Account & devices -------------------------------------------------------------------------------------------
 
-fn email(s: &State) -> Option<&str> { s.account_devices.as_ref()?["email"].as_str() }
+pub(super) fn email(s: &State) -> Option<&str> { s.account_devices.as_ref()?["email"].as_str() }
 
 /// The account's plan and whether it has it, where the account server says.
 fn plan(s: &State) -> Option<(&str, bool)> { let p = &s.account_devices.as_ref()?["plan"]; Some((p["name"].as_str()?, p["active"] == true)) }

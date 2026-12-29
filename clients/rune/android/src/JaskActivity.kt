@@ -228,7 +228,9 @@ class JaskActivity : RuneActivity() {
                 Build.MODEL.startsWith(Build.MANUFACTURER, ignoreCase = true) -> Build.MODEL
                 else -> "${Build.MANUFACTURER.replaceFirstChar { it.uppercase() }} ${Build.MODEL}"
             }
-        clientIdentity = "$kind\n$name"
+        // The id Android gives this app on this device: installing it again keeps it, so signing in again is the same device.
+        val install = android.provider.Settings.Secure.getString(contentResolver, android.provider.Settings.Secure.ANDROID_ID).orEmpty()
+        clientIdentity = "$kind\n${name.replace('\n', ' ')}\n$install"
         super.onCreate(savedInstanceState)
         current = WeakReference(this)
         display()?.mode?.let { m -> runCatching { nativeDisplayLines(minOf(m.physicalWidth, m.physicalHeight)) } }

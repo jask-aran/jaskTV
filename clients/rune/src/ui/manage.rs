@@ -635,12 +635,15 @@ pub(super) fn pc_line(s: &State) -> String {
     let playing = p["playing"].as_array().map(Vec::as_slice).unwrap_or_default();
     let devices = p["devices"].as_array().map_or(0, Vec::len);
     if let Some(l) = p["looking"].as_str().filter(|l| !l.is_empty()) { return l.to_string(); }
+    let streaming = p["streaming"].as_array().map(Vec::as_slice).unwrap_or_default();
     match (playing, devices) {
+        _ if streaming.len() == 1 => format!("Streaming to {}", str_of(&streaming[0], "on")),
+        _ if !streaming.is_empty() => format!("Streaming to {} devices", streaming.len()),
         ([one], _) => format!("{} is watching", str_of(one, "on")),
         ([_, ..], _) => format!("{} devices are watching", playing.len()),
         _ if p["account"] != true => "Not signed in".into(),
         _ if p["shared"] != true => "Only for this PC".into(),
-        (_, 0) => "No devices connected".into(),
+        (_, 0) => "Ready for your TV and phone".into(),
         (_, 1) => "1 device connected".into(),
         (_, n) => format!("{n} devices connected"),
     }
