@@ -399,6 +399,8 @@ thread_local! { pub(crate) static HELD: std::cell::Cell<Option<(f64, f64)>> = co
 
 impl Play {
     fn is_live(&self) -> bool { self.item.media_key.starts_with("live|") }
+    /// It failed, and isn't asked for again by itself.
+    pub fn gave_up(&self) -> bool { self.error.is_some() && self.retry_at == 0.0 }
     /// A past programme from a channel's catch-up: it seeks like a film, but there's nothing to resume or save.
     pub fn is_past(&self) -> bool { self.item.media_key.starts_with("past|") }
 
@@ -6913,6 +6915,8 @@ impl State {
         p.error = None;
         p.in_use.again();
         p.opened = false;
+        // What was found of a live stream was then.
+        if p.is_live() { (p.stream_noted, p.nothing) = (false, ""); }
         p.offset = at;
         #[cfg(engine)]
         {
@@ -7174,6 +7178,33 @@ const NOTHING_ON: &str = "Nothing is on this stream right now";
 /// Whether a live stream this long (seconds; 0: no length, as a broadcast has none) is a clip the provider plays while a
 /// channel has nothing on: on 2026-12-26 a cricket match's was 15 s of black.
 fn stand_in_clip(duration: f64) -> bool { duration > 0.5 && duration <= 120.0 }
+
+/// What the player says when a live stream stays closed after it has played.
+pub(crate) const BROADCAST_ENDED: &str = "The live broadcast ended.";
+
+/// Whether what is being opened has: there is something to see. An engine that failed isn't loading either (ExoPlayer's
+/// says so), and counting that as open kept a live stream that wouldn't play from ever giving way to the next.
+#[cfg(any(engine, test))]
+fn has_opened(loading: bool, failed: bool) -> bool { !loading && !failed }
+
+/// What core found of a live stream it answered 404 for: `X-Why`, where the engine passes that on.
+#[cfg(any(engine, test))]
+fn core_found(why: &str) -> Option<&'static str> {
+    why.contains("404").then(|| ["clip", "gone"].into_iter().find(|w| why.ends_with(&format!(": {w}"))).unwrap_or("nothing"))
+}
+
+/// Whether a failure is the provider having no stream free just now, which says nothing of what was asked for.
+#[cfg(any(engine, test))]
+fn too_busy(why: &str) -> bool { why.contains("5XX") || why.contains("429") }
+
+/// Why a live stream is given up that had a picture and never played.
+#[cfg(any(engine, test))]
+const NEVER_PLAYED: &str = "it never began";
+
+/// Whether a live stream failed by its own doing, to be tried after others next time. Not when the provider was busy, slow
+/// or couldn't be reached: any other stream would have failed the same way.
+#[cfg(any(engine, test))]
+fn its_own_doing(why: &str) -> bool { !too_busy(why) && ["4XX", "HTTP 4", "401", "403", "404", "405", NEVER_PLAYED].iter().any(|w| why.contains(w)) }
 
 /// How many of an add-on's copies are tried by themselves before it's left to the viewer. Core tries several for each.
 const MOST_COPIES: u32 = 8;
@@ -8426,17 +8457,20 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     }
     s.poll_watching();
     if let Some(p) = s.play.as_mut().filter(|p| p.note.as_ref().is_some_and(|n| now >= n.1)) { p.note = None; changed = true; }
-    // A live stream that never opened: the channel's next copy, while there is one.
-    if s.play.as_ref().is_some_and(|p| p.is_live() && !p.opened && p.error.is_some() && p.retry_at == 0.0 && p.in_use.holder.is_none()) && s.next_copy() { return true; }
+    // A live stream that won't play: the next one there is of it, while there is. One the provider is only too busy for
+    // keeps its turn, unless the playlist's stream has been free all the while.
+    let given_up = |p: &Play| p.gave_up() || p.waits.as_ref().is_some_and(|w| w.only_this(now));
+    if s.play.as_ref().is_some_and(|p| p.is_live() && !p.opened && p.in_use.holder.is_none() && given_up(p)) && s.next_copy(tx) { return true; }
     // Play pressed in the error state, or a busy-provider error whose retry time came: reopen at the checkpoint.
     if s.play.as_ref().is_some_and(|p| p.retry_requested || (p.retry_at > 0.0 && now >= p.retry_at)) {
-        if let Some(p) = &mut s.play { p.retry_requested = false; p.retry_at = 0.0; }
-        s.retry_playback();
+        let mut asked = false;
+        if let Some(p) = &mut s.play { asked = std::mem::take(&mut p.retry_requested); p.retry_at = 0.0; }
+        if asked { s.play_again(); } else { s.retry_playback(); }
         tx.wake_after(std::time::Duration::from_millis(250));
         return true;
     }
     #[cfg(engine)]
-    let (waker, prefs) = (s.waker.clone(), s.prefs.clone());
+    let (waker, prefs, others) = (s.waker.clone(), s.prefs.clone(), s.live.more_to_try());
     if let Some(p) = &mut s.play {
         let previous = p.checkpoint;
         update_checkpoint(p);
@@ -8507,7 +8541,7 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 if !p.opened { p.lead = f64::NEG_INFINITY; } else if dry { p.lead = t - now; } else if v.playing() { p.lead = p.lead.max(t - now); }
             }
             // Drawn again then, even with the controls hidden: the ring and the black behind it have to go.
-            if !p.opened && !v.loading() { p.opened = true; changed = true; }
+            if !p.opened && has_opened(v.loading(), v.failed().is_some()) { p.opened = true; changed = true; }
             // Source attempts are preserved until this source is actually playing — a
             // first picture on a backend that then fails must not forget what was tried.
             if p.opened && v.playing() && p.error.is_none() { p.tried_sources.clear(); }
@@ -8523,16 +8557,17 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 p.pause_after_recovery = false;
             }
             // The provider's stand-in for a channel with nothing on it: the next copy, as after one that never opened.
-            // Or one that is only black, or core's word that there's nothing on it (404).
+            // Or one that is only black, or core's word that there's nothing on it (404), which it gives only when no other
+            // device is in the way.
             let nothing = if !p.is_live() || p.error.is_some() { "" }
-                else if !p.opened && !p.asking() && v.failed().is_some_and(|why| why.contains("404")) { "nothing" }
+                else if let Some(found) = v.failed().filter(|_| !p.opened).and_then(|why| core_found(&why)) { found }
                 else if v.loading() { "" } else if stand_in_clip(v.duration()) { "clip" } else if v.black() { "black" } else { "" };
             if !nothing.is_empty() {
                 eprintln!("jasktv: nothing on this live stream: {nothing}, {:.0} s long", v.duration());
                 p.error = Some(if nothing == "black" { "This stream is only a black picture. Try another one.".into() } else { format!("{NOTHING_ON}. Try another one.") });
                 p.nothing = nothing;
                 // It had a picture's record already if it was black for longer than that takes; core has counted its own.
-                p.stream_noted = nothing == "nothing";
+                p.stream_noted = v.failed().is_some();
                 p.opened = false;
                 flush_tap(p);
                 reset_tap(p);
@@ -8573,7 +8608,7 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             let why = v.failed().or_else(|| (v.open_timed_out() && now - p.refused_at > 20.0).then(|| "5XX: open timed out".to_string()));
             // Open, with a picture even, and still nothing plays: another one, or this one anew when it did before.
             let stuck = p.stuck_at.is_some_and(|at| now - at > if p.has_played { STUCK } else { NEVER_BEGAN });
-            let why = why.or_else(|| stuck.then(|| "it stopped coming".to_string()));
+            let why = why.or_else(|| stuck.then(|| if p.has_played { "it stopped coming" } else { NEVER_PLAYED }.to_string()));
             if stuck { (p.opened, p.stuck_at) = (p.has_played, None); p.has_played = false; }
             if why.as_deref().is_some_and(|why| p.in_use.refused(why)) { p.opened = false; tx.wake_after(std::time::Duration::from_millis(16)); return true; }
             if let Some(why) = why {
@@ -8586,6 +8621,7 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 if v.engine_unsupported() {
                     eprintln!("jasktv: player cannot play this ({why})");
                     p.error = Some(format!("Couldn't play this ({why})"));
+                    if p.is_live() { p.opened = false; }
                     p.offset = p.checkpoint;
                     flush_tap(p);
                     reset_tap(p);
@@ -8595,7 +8631,7 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                     return true;
                 }
                 let live = p.is_live();
-                let most = if live { 4 } else { 2 };
+                let most = if live && !others { 4 } else { 2 };
                 if (was_opened || p.recovery_tries > 0) && p.recovery_tries < most {
                     let at = if live { 0.0 } else { at };
                     p.recovery_tries += 1;
@@ -8617,7 +8653,9 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 // A timed-out open is a stalled provider connection, not a full one: retry it
                 // briefly, then let the fallback below switch source instead of spinning for minutes.
                 let busy_limit = if why.contains("timed out") { 5 } else { 10 };
-                if why.contains("5XX") && p.busy_tries < busy_limit {
+                // A live stream that has sent nothing in all that time has others to go to.
+                let busy = too_busy(&why) && !(live && others && why.contains("timed out"));
+                if busy && p.busy_tries < busy_limit {
                     p.busy_tries += 1;
                     eprintln!("jasktv: the provider is busy ({why}); trying again ({})", p.busy_tries);
                     let at = if p.is_live() { 0.0 } else { p.checkpoint };
@@ -8633,12 +8671,14 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 // FFmpeg plays anything a converted stream could, and the provider's limits are the same either
                 // way: say what went wrong instead of switching paths.
                 eprintln!("jasktv: FFmpeg couldn't play this ({why})");
-                let busy = why.contains("5XX");
                 p.error = Some(if busy { "The provider is busy: another stream is using your connection. Retrying automatically…".into() }
                     else { format!("Couldn't play this ({why})") });
                 // Busy is transient (the other stream ends, or core's idle work aborts): keep trying
                 // every 10 s after the fast retries above, for as long as the player stays open.
                 if busy { p.retry_at = now + 10.0; if p.item.tmdb.is_some() { p.fallback_requested = true; } }
+                // It may have played before: it's as good as never opened now, and the next one is tried. Remembered
+                // against it only when it is the stream's own doing.
+                if live { p.opened = false; p.stream_noted |= !its_own_doing(&why); }
                 p.offset = p.checkpoint;
                 flush_tap(p);
                 reset_tap(p);
@@ -8661,7 +8701,8 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                     p.video = Some(backend::open(p.address(), 0.0, waker.clone(), prefs.clone(), std::time::Duration::from_secs(p.recovery_tries.into())));
                     p.apply_volume();
                 } else if p.is_live() {
-                    p.error = Some("The live broadcast ended.".into());
+                    p.error = Some(BROADCAST_ENDED.into());
+                    (p.opened, p.stream_noted) = (false, true);
                     p.video = None;
                 } else if p.is_past() && s.live.return_to.is_some() { s.back_to_live(); } else if s.prefs.autoplay { s.next(tx); } else { v.set_playing(false); }
                 tx.wake_after(std::time::Duration::from_millis(250));
@@ -9204,7 +9245,7 @@ fn on_key_inner(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
                         return true;
                     }
                     // Under a live stream's controls is what else is on.
-                    Key::Down if live && !matches!(tx.focused(), Some("player-back" | "quality" | "stream-info" | "retry-playback" | "in-use-leave" | "in-use-take" | "error-streams" | "error-on-now")) => {
+                    Key::Down if live && !matches!(tx.focused(), Some("player-back" | "quality" | "stream-info" | "retry-playback" | "in-use-leave" | "in-use-take" | "error-streams" | "error-on-now" | "error-game")) => {
                         let from = tx.focused().unwrap_or("pause").to_string();
                         if !tx.key_repeat() { s.open_on_now(&from, tx); }
                         return true;
@@ -10011,6 +10052,23 @@ fn ink_tones(accent: [f32; 3]) -> [[f32; 4]; 4] {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
+
+    /// ExoPlayer that failed isn't loading: taken for open, a stream that isn't there was asked for four more times and the
+    /// others never were.
+    #[test]
+    fn a_failure_is_not_an_opening() {
+        assert!(has_opened(false, false) && !has_opened(false, true) && !has_opened(true, false));
+        let found = ["This stream was not found (404)", "Server returned 404 Not Found", "HTTP 404: clip", "HTTP 404: gone", "HTTP 404: nothing"].map(core_found);
+        assert_eq!(found, [Some("nothing"), Some("nothing"), Some("clip"), Some("gone"), Some("nothing")]);
+        assert_eq!(core_found("5XX: 509"), None);
+    }
+
+    /// Only what a stream did by itself is held against it.
+    #[test]
+    fn a_busy_or_unreachable_provider_is_not_the_streams_fault() {
+        for why in ["5XX: 509", "Server returned 5XX Server Error reply", "5XX: open timed out", "HTTP 429", "The stream timed out", "Couldn't reach the stream", "it stopped coming", "Connection refused"] { assert!(!its_own_doing(why), "{why}"); }
+        for why in ["The provider refused this stream (403)", "Server returned 403 Forbidden (access denied)", "Playback failed (HTTP 410)", NEVER_PLAYED] { assert!(its_own_doing(why), "{why}"); }
+    }
 
     /// How long one row of the phone's Library takes to build while it scrolls, on this computer: run it alone with
     /// `JASKTV_PHONE=1 cargo test -p jasktv --lib library_row_cost -- --ignored --nocapture`.

@@ -21,7 +21,7 @@ use feed::*;
 use feed::Card;
 use parts::*;
 pub(crate) use parts::{header_tabs, tabs};
-pub(crate) use player::{on_now_open, opening, player_strip, recorded, from_start, changes, player_title, ways_out};
+pub(crate) use player::{moving_on, on_now_open, opening, player_strip, recorded, from_start, changes, player_title, ways_out};
 pub(crate) use streams::Offer;
 pub(super) use streams::sheet;
 use streams::{holds, menu, open_menu, Choice, Sheet};
@@ -205,8 +205,16 @@ pub(crate) struct Guide {
     offer: Option<Offer>,
     /// What has been watched, latest last, to go back to from the player.
     been: Vec<Offer>,
-    /// How many of its streams wouldn't open before the one that's opening.
-    tried: usize,
+    /// The stream being played, after the name of its way, and those given up before it.
+    trying: (String, String),
+    given_up: Vec<GivenUp>,
+    /// There is none left, and the player says so.
+    gave_out: bool,
+    /// Till when it waits to hear of its channel's others before it says that. 0: it isn't waiting.
+    more_by: f64,
+    /// The streams of the channel that `heard_for` is one of, once core has listed them; none when it is of no channel.
+    streams: Vec<Stream>,
+    heard_for: String,
     /// What On now offers, once asked for, and when to ask again.
     now_feed: Option<Now>,
     now_pending: bool,
@@ -253,6 +261,13 @@ pub(crate) struct Guide {
     search: String,
     search_rows: Vec<usize>,
 }
+
+/// A stream that wouldn't play: the name of its way, its key, and whether it was found to have nothing on it.
+#[derive(Clone)]
+struct GivenUp { way: String, key: String, dead: bool }
+
+/// How many of the pressed way's own streams are tried before the other ways'.
+const FIRST: usize = 6;
 
 fn now() -> i64 {
     crate::net::wall_ms()
@@ -642,16 +657,10 @@ impl State {
     fn tune_channel(&mut self, ci: usize) {
         let Some(c) = self.live.data.channels.get(ci) else { return };
         if !self.prefs.hidden_unlocked && self.prefs.hidden.contains(&c.category) { return; }
-        self.live.spare.clear();
-        self.live.tried = 0;
-        self.live.offer = Some(Offer::stream(&c.key, &c.name));
-        let item = Playing {
-            title: c.name.clone(),
-            subtitle: Some(c.category.clone()),
-            media_key: format!("live|{}", c.key),
-            ..Default::default()
-        };
-        self.play(item, vec![]);
+        let (key, name, category) = (c.key.clone(), c.name.clone(), c.category.clone());
+        self.live.anew();
+        self.live.offer = Some(Offer::stream(&key, &name));
+        self.open_stream(&name, Some(category), &key);
     }
 }
 
@@ -1289,8 +1298,8 @@ impl State {
     /// Plays the first of a channel's or game's streams that opens. `sub`: the channel it's on, or what the stream is.
     pub(super) fn watch_keys(&mut self, title: &str, sub: &str, keys: &[String]) {
         let Some((first, rest)) = keys.split_first() else { return };
-        self.live.spare = rest.iter().take(5).map(|k| (sub.to_string(), k.clone())).collect();
-        self.live.tried = 0;
+        self.live.anew();
+        self.live.spare = rest.iter().take(FIRST - 1).map(|k| (sub.to_string(), k.clone())).collect();
         self.live.offer = Some(Offer { title: title.to_string(), ways: vec![(if sub.is_empty() { title } else { sub }.to_string(), keys.to_vec())], ..Default::default() });
         let opener = self.live.sheet.take().and_then(|_| self.live.came.pop()).map(|c| c.0);
         self.open_stream(title, Some(sub.to_string()).filter(|x| !x.is_empty() && x != title), first);
@@ -1309,29 +1318,90 @@ impl State {
         self.keep_offer(Offer::channel(key, &name, &keys));
     }
 
+    /// Plays a stream known only by its key, as another device had it on: the game it is named for, else its channel.
+    #[cfg(linked)]
+    pub(crate) fn watch_key(&mut self, title: &str, key: &str) {
+        let game = self.live.sport.events.iter().find(|e| e.title == title && e.ways.iter().any(|w| w.keys.iter().any(|k| k == key)));
+        let offer = game.map_or_else(|| Offer::stream(key, title), sport::offer);
+        self.watch_keys(title, "", &[key.to_string()]);
+        self.live.offer = Some(offer);
+    }
+
     fn open_stream(&mut self, title: &str, subtitle: Option<String>, key: &str) {
+        self.live.trying = (subtitle.clone().unwrap_or_default(), key.to_string());
+        (self.live.gave_out, self.live.more_by) = (false, 0.0);
         self.play(Playing { title: title.to_string(), subtitle, media_key: format!("live|{key}"), ..Default::default() }, vec![]);
     }
 
-    /// The next copy of what's playing, after one wouldn't open. False when there are no more.
-    pub(crate) fn next_copy(&mut self) -> bool {
+    /// The next stream of what's playing, after one wouldn't. False when there are no more, which the player then says.
+    pub(crate) fn next_copy(&mut self, tx: &mut Tx) -> bool {
+        let Some(key) = self.live_key().map(str::to_string) else { return false };
+        if self.live.gave_out { return false; }
+        let Some(p) = &mut self.play else { return false };
+        let (title, dead, gave_up, listing) = (p.item.title.clone(), !p.nothing.is_empty(), p.gave_up(), p.streams_open);
+        let ended = p.error.as_deref() == Some(crate::BROADCAST_ENDED);
         // Remembered, so the list of streams can say so.
-        if let Some(p) = self.play.as_mut().filter(|p| !p.stream_noted) {
-            p.stream_noted = true;
-            if let Some(key) = p.item.media_key.strip_prefix("live|") { net::post("/api/live/seen", serde_json::json!({ "key": key, "ok": false, "why": p.nothing }).to_string()); }
-        }
-        if self.live.spare.is_empty() {
-            // The words name one stream, and several were tried.
-            let (n, nothing) = (self.live.tried + 1, self.play.as_ref().is_some_and(|p| !p.nothing.is_empty()));
-            if let Some(e) = self.play.as_mut().and_then(|p| p.error.as_mut()).filter(|_| n > 1).filter(|_| nothing) { *e = format!("None of the {n} streams tried has anything on right now."); }
+        // A clip straight after another stream may be the provider still counting that one: no word on this one.
+        let noted = p.stream_noted || p.nothing == "clip" && !self.live.given_up.is_empty();
+        p.stream_noted |= gave_up;
+        if gave_up && !noted { net::post("/api/live/seen", serde_json::json!({ "key": key, "ok": false, "why": p.nothing }).to_string()); }
+        self.gather(&key);
+        let way = Some(&self.live.trying).filter(|t| t.1 == key).map(|t| t.0.clone()).unwrap_or_default();
+        // Its other streams have something else on once a game is over.
+        let over = ended && self.playing_game().is_some_and(|e| e.done);
+        if self.live.spare.is_empty() || over {
+            if gave_up && !self.live.gave_out { self.give_out(GivenUp { way, key, dead }, tx); }
             return false;
         }
-        let (from, key) = self.live.spare.remove(0);
-        self.live.tried += 1;
-        let Some(title) = self.play.as_ref().map(|p| p.item.title.clone()) else { return false };
+        let (from, next) = self.live.spare.remove(0);
+        self.live.given_up.push(GivenUp { way, key: key.clone(), dead });
         let sub = Some(from).filter(|x| !x.is_empty() && *x != title);
-        self.open_stream(&title, sub, &key);
+        self.switching(|s| s.open_stream(&title, sub, &next));
+        // A list that is open over the player stays: someone is choosing from it.
+        if let (true, Some(sheet), Some(p)) = (listing, &mut self.live.sheet, &mut self.play) {
+            p.streams_open = true;
+            self.play_focus_pending = false;
+            sheet.moved(&key, &next);
+        }
         true
+    }
+
+    /// Nothing is left to try: says so, and puts a remote on what helps.
+    fn give_out(&mut self, last: GivenUp, tx: &mut Tx) {
+        if self.live.heard_for != last.key {
+            // Its channel's other streams are on their way (`poll_watching`): a moment for them.
+            if self.live.more_by == 0.0 { self.live.more_by = self.clock + 3.0; }
+            if self.clock < self.live.more_by { tx.wake_after(Duration::from_millis(100)); return; }
+        }
+        self.live.given_up.push(last);
+        self.live.gave_out = true;
+        let words = player::last_words(self);
+        let Some(p) = &mut self.play else { return };
+        p.error = Some(words);
+        if !p.streams_open && (on_tv() || tx.focus_visible()) { tx.focus_when_shown(player::way_out(self), true); }
+        tx.instant();
+    }
+
+    /// What else is known of what's playing joins what is left to try: a game's streams as they are now, more of them named
+    /// since it was pressed, and its channel's.
+    fn gather(&mut self, key: &str) {
+        let tried = [key.to_string()];
+        let game = self.playing_game().map(|e| sport::others(e, &tried)).unwrap_or_default();
+        self.live.or_else(game);
+        if self.live.heard_for == key {
+            let name = self.live.watching.as_ref().map(|c| c.name.clone()).unwrap_or_default();
+            let channel = streams::same_channel(&self.live.streams, key).into_iter().map(|k| (name.clone(), k)).collect();
+            self.live.or_else(channel);
+        }
+    }
+
+    /// Asked to try again: from the first of them, once all have been tried.
+    pub(crate) fn play_again(&mut self) {
+        let title = self.play.as_ref().map(|p| p.item.title.clone()).unwrap_or_default();
+        if self.live_key().is_none() || !self.live.gave_out || self.live.given_up.is_empty() { return self.retry_playback(); }
+        let first = self.live.given_up.remove(0);
+        self.live.spare = std::mem::take(&mut self.live.given_up).into_iter().map(|x| (x.way, x.key)).collect();
+        self.switching(|s| s.open_stream(&title, Some(first.way).filter(|x| !x.is_empty()), &first.key));
     }
 
     /// Plays a programme that has been on, from its channel's catch-up.
@@ -1344,8 +1414,7 @@ impl State {
     fn play_past(&mut self, title: &str, channel: &str, key: &str, start: i64, end: i64, into: i64) {
         // Broadcasts run late, so a few minutes over.
         let minutes = (end.min(now()) - start) / MIN + 5;
-        self.live.spare.clear();
-        self.live.tried = 0;
+        self.live.anew();
         self.live.offer = None;
         self.play(Playing { title: title.to_string(), subtitle: Some(channel.to_string()), media_key: format!("past|{key}|{start}|{minutes}"), start: Some(into).filter(|ms| *ms > 0), ..Default::default() }, vec![]);
     }
@@ -1394,7 +1463,7 @@ impl State {
         let Some(r) = next else { return self.close_finish(tx) };
         self.live.reminded.insert(r.id.clone());
         // Its streams as they are now: they're often named only on the day.
-        let offer = self.live.event(&r.id).and_then(sport::best_offer).unwrap_or_else(|| Offer { title: r.title.clone(), ways: if r.keys.is_empty() { vec![] } else { vec![(r.title.clone(), r.keys)] }, ..Default::default() });
+        let offer = self.live.event(&r.id).and_then(sport::best_offer).unwrap_or_else(|| Offer { title: r.title.clone(), ways: if r.keys.is_empty() { vec![] } else { vec![(r.title.clone(), r.keys.clone())] }, channel: r.keys.first().map(|k| format!("stream={}", crate::enc(k))), ..Default::default() });
         self.live.banner = Some(Banner { title: r.title, note: "Starting now".into(), offer, until: self.clock + 45.0 });
         tx.animated();
         true
@@ -1528,6 +1597,110 @@ mod tests {
         assert!(rt.presented("way-1").is_some() && rt.presented("way-2").is_none(), "what isn't on is left out");
         assert!(rt.presented("ways-streams").is_some());
         assert!(open(None).presented("way-2").is_some(), "one nobody has looked at is still offered");
+    }
+
+    fn a_game(ways: Vec<Way>) -> Event { Event { id: "a".into(), sport: "nba".into(), title: "One at Two".into(), start: now() - MIN, days: 1, live: true, ways, ..Default::default() } }
+    fn a_way(title: &str, keys: &[&str]) -> Way { Way { title: title.into(), keys: keys.iter().map(|k| k.to_string()).collect(), count: keys.len(), ..Default::default() } }
+
+    /// Core has said which channel the stream is of (none, unless the test says), and it wouldn't play.
+    fn fails(rt: &mut rune::Runtime<State>, nothing: &'static str) {
+        rt.update(move |s, tx| {
+            s.live.heard_for = s.live_key().unwrap().to_string();
+            let p = s.play.as_mut().unwrap();
+            (p.error, p.nothing) = (Some("Couldn't play this (This stream was not found (404))".into()), nothing);
+            s.next_copy(tx);
+        });
+    }
+    fn on(rt: &rune::Runtime<State>) -> String { rt.state.live_key().unwrap().to_string() }
+
+    /// A game with one stream and nothing on it: the player says so, when the game began, and what else there is to do.
+    #[test]
+    fn a_game_whose_only_stream_has_nothing_on_says_so() {
+        for (w, h) in [(390.0, 780.0), (960.0, 540.0)] {
+            let mut rt = runtime(View::Sport, (w, h), |g| { g.sport.events = vec![a_game(vec![a_way("Event stream", &["p|1"])])]; g.sport_at = f64::MAX; });
+            rt.update(|s, _| { let offer = s.live.event("a").and_then(sport::best_offer).unwrap(); s.watch_offer(&offer); });
+            fails(&mut rt, "nothing");
+            for _ in 0..30 { rt.frame(1.0 / 60.0); }
+            let words = rt.state.play.as_ref().unwrap().error.clone().unwrap();
+            let start = rt.state.live.event("a").unwrap().start;
+            assert!(words.starts_with("This game’s stream has nothing on it right now."), "{words}");
+            assert!(words.ends_with(&format!("The game began at {}.", clock(start))) || day_of(start) != day_of(now()), "{words}");
+            for key in ["retry-playback", "error-on-now", "error-game"] {
+                let r = rt.presented(key).unwrap_or_else(|| panic!("{w}: {key}")).0;
+                assert!(r[0] >= 0.0 && r[0] + r[2] <= w, "{w} {key}: {r:?}");
+            }
+            assert!(rt.presented("error-streams").is_none(), "there is no other to choose");
+            assert_eq!(player::way_out(&rt.state), "error-on-now");
+            if on_tv() { assert_eq!(rt.core().focused_key().as_deref(), Some("error-on-now")); }
+        }
+    }
+
+    /// Each stream is tried once, the sound stays as it was, and Retry begins with the first again.
+    #[test]
+    fn a_game_goes_through_all_its_streams() {
+        let ways = vec![a_way("NBA", &["p|1", "p|2"]), a_way("TSN", &["p|3", "p|1"])];
+        let mut rt = runtime(View::Sport, (960.0, 540.0), |g| { g.sport.events = vec![a_game(ways)]; g.sport_at = f64::MAX; });
+        rt.update(|s, _| { let offer = s.live.event("a").and_then(sport::best_offer).unwrap(); s.watch_offer(&offer); s.play.as_mut().unwrap().muted = true; });
+        fails(&mut rt, "clip");
+        assert_eq!((on(&rt).as_str(), rt.state.live.given_up.len(), rt.state.live.spare.len()), ("p|2", 1, 1), "2 of 3");
+        // Named for the game only now.
+        rt.update(|s, _| s.live.sport.events[0].ways.push(a_way("Event stream", &["p|4"])));
+        fails(&mut rt, "nothing");
+        fails(&mut rt, "nothing");
+        assert_eq!(on(&rt), "p|4");
+        assert!(rt.state.play.as_ref().unwrap().muted);
+        fails(&mut rt, "nothing");
+        assert!(rt.state.live.gave_out);
+        assert!(rt.state.play.as_ref().unwrap().error.as_deref().unwrap().starts_with("None of the 4 streams tried has this game on right now."));
+        rt.update(|s, _| s.play_again());
+        assert_eq!((on(&rt).as_str(), rt.state.live.spare.len(), rt.state.live.gave_out), ("p|1", 3, false));
+    }
+
+    /// A channel pressed in the guide is one stream. Its others follow once core has listed them, and nothing is said before.
+    #[test]
+    fn a_guides_channel_has_its_other_streams_behind_it() {
+        let mut rt = runtime(View::Guide, (960.0, 540.0), |g| g.data.channels = vec![Channel { key: "p|1".into(), name: "One".into(), category: "News".into(), logo: None, favourite: false, schedule: None, saved_order: None, group: None }]);
+        rt.update(|s, tx| {
+            s.tune_channel(0);
+            s.live.heard_for.clear();
+            s.play.as_mut().unwrap().error = Some("Couldn't play this (HTTP 403)".into());
+            assert!(!s.next_copy(tx) && !s.live.gave_out && player::moving_on(s, s.play.as_ref().unwrap()));
+        });
+        let listed = || serde_json::from_value(serde_json::json!([{ "key": "p|1", "region": "GB" }, { "key": "p|2", "region": "GB", "seen": { "ok": false } }, { "key": "p|3", "region": "GB" }, { "key": "p|4", "region": "US" }])).unwrap();
+        for key in ["p|3", "p|2"] {
+            rt.update(move |s, _| s.live.streams = listed());
+            fails(&mut rt, "");
+            assert_eq!(on(&rt), key);
+        }
+        fails(&mut rt, "");
+        assert_eq!(rt.state.play.as_ref().unwrap().error.as_deref(), Some("None of the 3 streams tried would play."));
+        assert_eq!(player::way_out(&rt.state), "error-streams", "another country's is left to choose");
+    }
+
+    /// One the provider is too busy for keeps its turn, until it is plain that only this one isn't let through.
+    #[test]
+    fn a_busy_provider_uses_up_no_streams() {
+        let mut rt = runtime(View::Sport, (960.0, 540.0), |_| {});
+        rt.update(|s, _| s.watch_keys("One", "", &["p|1".into(), "p|2".into()]));
+        rt.update(|s, tx| {
+            let p = s.play.as_mut().unwrap();
+            (p.error, p.retry_at) = (Some("The provider is busy".into()), 10.0);
+            p.waits = Some(crate::in_use::Waiting::sample("free", None, 0.0));
+            assert!(!p.gave_up() && p.waits.as_ref().unwrap().only_this(31.0));
+            assert!(s.next_copy(tx) && s.live_key() == Some("p|2"));
+            // The one that is opening now isn't given up on.
+            assert!(!s.next_copy(tx) && !s.live.gave_out && s.live.given_up.len() == 1);
+        });
+    }
+
+    /// After a replay come its other replays, not the channels it was on.
+    #[test]
+    fn a_replay_is_followed_by_replays() {
+        let replay = |t: &str, keys: &[&str]| Way { replay: true, ..a_way(t, keys) };
+        let e = Event { done: true, live: false, ..a_game(vec![a_way("TSN", &["p|1"]), replay("Full game", &["p|2"]), replay("Again", &["p|3"])]) };
+        let keys = |tried: &str| sport::others(&e, &[tried.to_string()]).into_iter().map(|x| x.1).collect::<Vec<String>>();
+        assert_eq!(keys("p|2"), ["p|3"]);
+        assert!(keys("p|1").is_empty());
     }
 
     /// In a small window the player's row has no volume slider: its button opens one. In a wide one it mutes, as before.

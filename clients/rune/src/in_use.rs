@@ -208,6 +208,9 @@ impl Waiting {
     /// Whether another copy on the same playlist could do better: not while it is the playlist's stream that is missing.
     pub fn same_playlist_may_work(&self) -> bool { self.verdict == "free" }
 
+    /// It is this stream that doesn't open: core has said all this while that the playlist's stream is free.
+    pub fn only_this(&self, now: f64) -> bool { self.verdict == "free" && now - self.since >= LOOK_ELSEWHERE }
+
     #[cfg(any(test, not(target_arch = "wasm32")))]
     pub fn sample(verdict: &str, ended: Option<Ended>, now: f64) -> Waiting {
         Waiting { since: now, verdict: verdict.into(), ended, heard_at: now, again_at: f64::MAX, refused_at: now, looked: true }
@@ -307,7 +310,7 @@ impl State {
         let tried = false;
         let refused = refused.is_some_and(|t| t >= REFUSED_FOR) || p.retry_at > 0.0 || tried;
         let lately = refused || p.waits.as_ref().is_some_and(|w| now - w.refused_at < 8.0);
-        if p.in_use.holder.is_some() || !lately || !(p.loading() || p.stalled() || p.retry_at > 0.0) { return p.waits.take().is_some(); }
+        if p.in_use.holder.is_some() || p.gave_up() || !lately || !(p.loading() || p.stalled() || p.retry_at > 0.0) { return p.waits.take().is_some(); }
         let new = p.waits.is_none();
         let w = p.waits.get_or_insert_with(|| Waiting { since: now, ..Default::default() });
         if refused { w.refused_at = now; }
@@ -385,6 +388,8 @@ mod tests {
         // An older server says only who is in the way.
         assert_eq!(of(r#"{"holder":null}"#).words(10.0).0, "Your provider has no free stream yet");
         assert!(of(r#"{"verdict":"free"}"#).same_playlist_may_work() && !w.same_playlist_may_work());
+        // A channel whose own stream is refused gives way to the next in time; one that waits its turn never does.
+        assert!(of(r#"{"verdict":"free"}"#).only_this(31.0) && !of(r#"{"verdict":"free"}"#).only_this(5.0) && !w.only_this(900.0));
     }
 
     #[test]

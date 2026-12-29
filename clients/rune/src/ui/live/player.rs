@@ -66,7 +66,8 @@ impl State {
         net::get(&self.handle, &format!("/api/live/channel?stream={}", crate::enc(&key)), move |s, r: Result<Detail, String>, tx| {
             // An event's own stream is of no channel.
             if s.live.watching_for != key { return; }
-            if let Ok(d) = r { s.live.watching = Some(d.card); }
+            (s.live.heard_for, s.live.streams) = (key, vec![]);
+            if let Ok(d) = r { (s.live.watching, s.live.streams) = (Some(d.card), d.streams); }
             tx.instant();
         });
     }
@@ -125,6 +126,14 @@ impl State {
             }
             Go::Back(offer) => self.switching(|s| s.watch_offer(offer)),
         }
+    }
+
+    /// Out of the player, to the page of the game that wouldn't play.
+    fn leave_for_game(&mut self, id: &str, tx: &mut Tx) {
+        self.stop(tx);
+        if self.dest.is_live_page() && matches!(&self.live.view, View::Game(on) if on == id) { return; }
+        self.select(Dest::Live, tx);
+        self.live_view(View::Game(id.to_string()), tx);
     }
 
     /// What else is on, over the picture. `from`: the button, for the remote to go back to.
@@ -296,27 +305,86 @@ pub(crate) fn player_title(s: &State, p: &crate::Play) -> (Option<String>, Strin
     match around(&card.on, now()).0 { Some(x) => (Some(card.name.clone()), x.2.clone()), None => item }
 }
 
-/// While a live stream opens, under the ring: whose it is, and that others didn't open. `ring`: how wide that is.
+/// A live stream wouldn't play, and what comes next isn't known yet: the ring goes on turning.
+pub(crate) fn moving_on(s: &State, p: &crate::Play) -> bool {
+    // The website's app only ever says that it can't play it.
+    !cfg!(all(target_arch = "wasm32", feature = "demo")) && s.live_key().is_some() && p.gave_up() && !p.opened && p.in_use.holder.is_none() && !s.live.gave_out
+}
+
+/// While a live stream opens, under the ring: whose it is, and which one it is after others didn't play. `ring`: how wide that is.
 pub(crate) fn opening(s: &State, p: &crate::Play, ring: f32, k: f32) -> Option<El> {
     let key = s.live_key()?;
     let logo = s.playing_channel().and_then(|x| x.logo.clone())
         .or_else(|| s.playing_game()?.ways.iter().find(|w| w.keys.iter().any(|x| x == key) || w.stations.iter().any(|x| x.1 == key))?.logo.clone())
         .or_else(|| s.live.now_feed.iter().flat_map(|x| &x.cards).chain(&s.live.tv.cards).find(|x| x.keys.iter().any(|x| x == key))?.logo.clone());
     let name = p.item.subtitle.clone().unwrap_or_else(|| p.item.title.clone());
-    let again = (s.live.tried > 0).then(|| label("That stream didn’t open. Trying another…", 13.0 * k, 400.0, white(0.7)));
+    let n = s.live.given_up.len() + 1;
+    let again = (n > 1).then(|| label(format!("Trying another stream, {n} of {}", n + s.live.spare.len()), 13.0 * k, 400.0, white(0.7)));
     let words = col().items_center().gap(8.0 * k).children(logo.is_some().then(|| mark(s, &logo, &name, 96.0 * k, 44.0 * k, 14.0 * k)))
         .child(label(name, 15.0 * k, 600.0, white(0.9)).truncate().max_w(420.0)).children(again);
     // As far under the middle as the ring reaches, whatever the words' height: they hang from there.
     Some(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).inert().child(col().w_full().h_full().child(el().w_full().h_frac(0.5)).child(col().w_full().pt(ring / 2.0 + 18.0).items_center().child(words))))
 }
 
-/// Beside Retry when a live stream won't play: its other streams, and what else is on.
+/// What is said once every stream there is has been tried, or the one there is: what was found, and when the game is on.
+pub(super) fn last_words(s: &State) -> String {
+    let g = &s.live;
+    let why = s.play.as_ref().and_then(|p| p.error.as_deref()).unwrap_or("");
+    let tried = g.given_up.len();
+    if why == crate::BROADCAST_ENDED { return why.into(); }
+    if !g.given_up.iter().all(|x| x.dead) {
+        let says = |words: &[&str]| words.iter().any(|w| why.contains(w));
+        return if tried > 1 { format!("None of the {tried} streams tried would play.") }
+            else if says(&["401", "403", "405"]) { "Your provider refused this stream.".into() }
+            else if says(&["reach", "timed out"]) { "This stream couldn’t be reached.".into() }
+            else if says(&["on this device"]) { "This device can’t play this stream.".into() }
+            else { "This stream won’t play.".into() };
+    }
+    if tried == 1 && s.play.as_ref().is_some_and(|p| p.nothing == "gone") { return "This stream is no longer in your playlist.".into(); }
+    let several = |what: &str| format!("None of the {tried} streams tried has {what} on right now.");
+    let Some(e) = s.playing_game() else {
+        let channel = g.offer.as_ref().is_some_and(|o| o.channel.is_some());
+        return match (tried > 1, channel) {
+            (true, _) => several("anything"),
+            (_, true) => "This channel has nothing on right now.".into(),
+            _ => "Nothing is on this stream right now.".into(),
+        };
+    };
+    let found = if tried > 1 { several("this game") } else { "This game’s stream has nothing on it right now.".into() };
+    let (now, day) = (now(), day_of(e.start));
+    let timed = !e.untimed && !e.all_day;
+    let when: String = if e.done { " The game is over.".into() }
+        else if timed && e.start > now { format!(" The game begins {}at {}.", if day == day_of(now) { String::new() } else { format!("on {} ", weekday(day)) }, clock(e.start)) }
+        // A Test's later days began at a time nobody gave.
+        else if timed && e.live && day == day_of(now) { format!(" The game began at {}.", clock(e.start)) }
+        else { String::new() };
+    found + &when
+}
+
+/// Whether there is a stream of what's playing that hasn't been tried.
+fn untried(s: &State) -> bool {
+    let g = &s.live;
+    let mut known = g.offer.iter().flat_map(|o| &o.ways).flat_map(|w| &w.1).chain(g.streams.iter().filter(|_| s.live_key() == Some(g.heard_for.as_str())).map(|x| &x.key));
+    s.can_choose_stream() && known.any(|k| !g.given_up.iter().any(|x| x.key == *k))
+}
+
+/// The button a remote starts on once nothing plays: the streams left to choose from, else what else is on, unless this one
+/// may well play the next time it's asked for.
+pub(super) fn way_out(s: &State) -> &'static str {
+    if untried(s) { "error-streams" } else if s.live.given_up.iter().any(|x| x.dead) { "error-on-now" } else { "retry-playback" }
+}
+
+/// Beside Retry when a live stream won't play: its other streams, what else is on, and the game's page, which says where
+/// else it is shown.
 pub(crate) fn ways_out(s: &State) -> Vec<El> {
     if s.live_key().is_none() { return vec![]; }
     let button = |key: &str, name: &str| el().key(key.to_string()).h(40.0).px(20.0).radius(20.0).center().fill(white(0.15)).hover_fill(white(0.25)).cursor(Cursor::Pointer).tv().child(label(name.to_string(), 14.0, 600.0, Color::WHITE));
     let mut out = Vec::new();
-    if s.can_choose_stream() { out.push(button("error-streams", "Other streams").on_press(|s: &mut State, tx: &mut Tx| s.open_player_streams("error-streams", tx))); }
+    // Not a list with only this one in it.
+    let one = s.live.gave_out && s.live.given_up.len() < 2 && !untried(s);
+    if s.can_choose_stream() && !one { out.push(button("error-streams", "Other streams").on_press(|s: &mut State, tx: &mut Tx| s.open_player_streams("error-streams", tx))); }
     out.push(button("error-on-now", "On now").on_press(|s: &mut State, tx: &mut Tx| s.open_on_now("error-on-now", tx)));
+    if let Some(id) = s.playing_game().map(|e| e.id.clone()) { out.push(button("error-game", "About the game").on_press(move |s: &mut State, tx: &mut Tx| s.leave_for_game(&id, tx))); }
     out
 }
 
