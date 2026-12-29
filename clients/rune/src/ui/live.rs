@@ -402,6 +402,9 @@ impl Guide {
         if self.guide_shown() { GRID } else { "page" }
     }
 
+    /// A list of streams is open.
+    pub(crate) fn listing(&self) -> bool { self.sheet.is_some() }
+
     /// One step back inside Live TV; false on a tab.
     pub(crate) fn back(&mut self) -> bool {
         if self.sheet.take().is_some() { return true; }
@@ -1092,6 +1095,12 @@ impl State {
 
     /// One step back inside Live TV, with a remote back where it was; false on a tab.
     pub(crate) fn live_back(&mut self, tx: &mut Tx) -> bool {
+        // Over a search's results, which aren't a page of Live TV's, only the list goes.
+        if searching(self) && self.live.sheet.take().is_some() {
+            if let Some((key, _)) = self.live.came.pop() { land(tx, key); }
+            tx.instant();
+            return true;
+        }
         if self.live.view == View::Sport && self.close_round(tx) { return true; }
         // Back to the results it was found among.
         if let Some((words, dest)) = self.live.searched_from.take().filter(|_| matches!(self.live.view, View::Game(_))) {
@@ -1502,6 +1511,37 @@ mod tests {
         assert!(last.len() == 2 && last.iter().all(|r| r[3] >= TOUCH), "{last:?}");
         // "Now" has the arrow to later after it.
         assert!(last[1][0] + last[1][2] + 8.0 + TOUCH <= 360.0, "{last:?}");
+    }
+
+    /// A channel a search found lists its streams when it's held, as a channel does everywhere else.
+    #[test]
+    fn a_found_channel_lists_its_streams() {
+        let size = if on_tv() { (960.0, 540.0) } else if crate::ui::forced_phone() { (412.0, 900.0) } else { (1400.0, 900.0) };
+        let mut rt = runtime(View::Sport, size, |_| {});
+        rt.hooks.on_key_capture = Some(crate::on_key);
+        rt.hooks.on_key_up_capture = Some(crate::on_key_up);
+        rt.update(|s, _| { s.dest = Dest::Home; s.query = rune::TextEdit::new("espn"); found_things(s); s.search_type = 3; });
+        for _ in 0..30 { rt.frame(1.0 / 60.0); }
+        let at = rt.presented("found-channel-0").expect("it's there").0;
+        let (x, y) = (at[0] + at[2] / 2.0, at[1] + at[3] / 2.0);
+        if on_tv() {
+            rt.update(|_, tx| tx.focus_when_shown("found-channel-0", true));
+            for _ in 0..10 { rt.frame(1.0 / 60.0); }
+            rt.key(rune::KeyEvent { key: rune::Key::ContextMenu, mods: Default::default() });
+        } else {
+            rt.pointer_move(x, y);
+            rt.secondary_down(x, y);
+            rt.secondary_up(x, y);
+        }
+        for _ in 0..10 { rt.frame(1.0 / 60.0); }
+        assert!(rt.state.play.is_none() && rt.state.live.sheet.is_some());
+        assert!(rt.presented("sheet-row-0").is_some(), "over the search's results, where it was asked for");
+        // Back closes only the list.
+        for _ in 0..20 { rt.frame(1.0 / 60.0); }
+        rt.key(rune::KeyEvent { key: rune::Key::Escape, mods: Default::default() });
+        for _ in 0..10 { rt.frame(1.0 / 60.0); }
+        assert!(!rt.state.live.listing() && rt.state.query.text == "espn");
+        if on_tv() { assert_eq!(rt.core().focused_key().as_deref(), Some("found-channel-0")); }
     }
 
     fn found_things(s: &mut State) {

@@ -9436,6 +9436,8 @@ fn on_key_inner(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
     }
     if matches!(&ev.key, Key::Escape) && s.pin_entry.take().is_some() { return true; }
+    // A channel's streams, listed over a search's results or Live TV.
+    if matches!(&ev.key, Key::Escape) && s.live.listing() && s.play.is_none() && s.live_back(tx) { return true; }
     // From the results to the keys, and from the keys out of the search. A menu or panel over them closes first.
     if matches!(&ev.key, Key::Escape) && ui::tv_finding(s) && s.play.is_none() && s.tv_context.is_none() && s.menu.is_none() && !s.downloads_open && !s.syncing_open && !s.account_open && !s.files_open() && !s.asking() {
         if tx.focused().is_some_and(|k| !k.starts_with("kb-") && !k.starts_with("tv-kb") && !k.starts_with("nav-")) { tx.focus("kb-a", true); } else { s.leave_tv_search(tx); }

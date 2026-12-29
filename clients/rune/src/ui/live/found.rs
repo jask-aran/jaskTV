@@ -47,10 +47,11 @@ pub(crate) fn found_game(s: &State, g: &FoundGame, key: String, w: f32) -> El {
         .stop().on_press(move |s: &mut State, tx: &mut Tx| s.open_found_game(&id, tx))
 }
 
-/// A channel: its logo, name and country, and what is on. Pressed, it plays.
+/// A channel: its logo, name and country, and what is on. Pressed, it plays; held, its streams are listed.
 pub(crate) fn found_channel(s: &State, x: &FoundChannel, key: String, w: f32) -> El {
     let on = x.on.as_ref().filter(|p| p.1 > now());
     let words = on.map(|p| p.2.clone()).or_else(|| x.country.clone()).unwrap_or_default();
+    let (me, offer) = (key.clone(), Offer::channel(&x.key, &x.name, &x.keys));
     let mut b = card(key, w)
         .child(row().w_full().h(40.0).gap(11.0).items_center()
             .children(whatson::has_mark(s, &x.logo).then(|| el().size(52.0, 36.0).center().child(whatson::mark(s, &x.logo, &x.name, 52.0, 36.0, 13.0))))
@@ -59,7 +60,7 @@ pub(crate) fn found_channel(s: &State, x: &FoundChannel, key: String, w: f32) ->
         .child(el().grow(1.0)).child(label(words, 13.0, 400.0, c(DIM)).truncate());
     if let Some(p) = on { b = b.child(bar(done_bar(now(), p), 3.0)); }
     let x = x.clone();
-    b.stop().on_press(move |s: &mut State| s.watch_found(&x))
+    holds(b.stop().on_press(move |s: &mut State| s.watch_found(&x)), &me, offer)
 }
 
 impl State {

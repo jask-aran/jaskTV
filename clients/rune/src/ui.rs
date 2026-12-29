@@ -1861,7 +1861,8 @@ fn browse(s: &State, w: f32, h: f32) -> El {
     if s.tv_context.is_some() {
         root = root.child(if desktop_layout() { context_menu(s) } else { tv::tv_context_menu(s, w, h) });
     }
-    if s.dest.is_live_page() && s.open.is_empty() { root = root.children(live::sheet(s, w, clear_h)); }
+    // A channel among a search's results lists its streams too, whichever page it was asked from.
+    if (s.dest.is_live_page() || searching(s)) && s.open.is_empty() { root = root.children(live::sheet(s, w, clear_h)); }
     root = root.children(live::banner(s, w));
     root = root.children(taken_card(s, w));
     #[cfg(linked)]
