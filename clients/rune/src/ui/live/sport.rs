@@ -213,9 +213,9 @@ pub(super) const WEEKS: std::ops::RangeInclusive<i64> = -52..=51;
 
 /// The week before and the week after.
 fn turns(s: &State) -> El {
-    row().gap(6.0).children(to_today(s, 36.0)).children([("week-back", -1, &icons::CHEVRON_LEFT, "The week before"), ("week-on", 1, &icons::CHEVRON_RIGHT, "The week after")].map(|(key, by, face, name)| {
+    row().gap(6.0).children(to_today(s, tall(36.0))).children([("week-back", -1, &icons::CHEVRON_LEFT, "The week before"), ("week-on", 1, &icons::CHEVRON_RIGHT, "The week after")].map(|(key, by, face, name)| {
         let can = WEEKS.contains(&(s.live.week + by));
-        el().key(key).size(36.0, 36.0).radius(18.0).center().fill(white(0.08)).hover_fill(white(0.16)).press_fill(white(0.24)).opacity(if can { 1.0 } else { 0.35 }).cursor(Cursor::Pointer).label(name).help(if on_tv() { "" } else { name })
+        el().key(key).size(tall(36.0), tall(36.0)).radius(tall(36.0) / 2.0).center().fill(white(0.08)).hover_fill(white(0.16)).press_fill(white(0.24)).opacity(if can { 1.0 } else { 0.35 }).cursor(Cursor::Pointer).label(name).help(if on_tv() { "" } else { name })
             .child(icon(face, 16.0).color(Color::WHITE)).stop().on_press(move |s: &mut State, tx: &mut Tx| {
                 if !can { return; }
                 s.live.week += by;
@@ -1514,7 +1514,7 @@ pub(super) fn game_page(s: &State, id: &str, w: f32, _h: f32) -> El {
     if table { tabs.push(("Table", 2)); }
     let on = if tabs.iter().any(|t| t.1 == g.game_tab) { g.game_tab } else { tabs[0].1 };
     body = body.child(col().w_full().child(row().gap(24.0).children(tabs.into_iter().map(|(name, i)| {
-        col().key(format!("game-tab-{i}")).h(42.0).justify_center().cursor(Cursor::Pointer).child(label(name, 15.0, 600.0, if i == on { c(INK) } else { c(DIM) }))
+        col().key(format!("game-tab-{i}")).h(tall(42.0)).justify_center().cursor(Cursor::Pointer).child(label(name, 15.0, 600.0, if i == on { c(INK) } else { c(DIM) }))
             .child(el().pin(Some(0.0), None, Some(0.0), Some(0.0)).h(2.0).fill(white(if i == on { 1.0 } else { 0.0 })))
             .stop().on_press(move |s: &mut State, tx: &mut Tx| { s.live.game_tab = i; tx.instant(); })
     }))).child(el().w_full().h(1.0).fill(white(0.14))));

@@ -143,13 +143,19 @@ fn open_picker(s: &mut State, tx: &mut Tx) {
     s.live_view(View::Picker, tx);
 }
 
+/// Whose channels are shown, and the way to choose others.
+fn whose(g: &Guide) -> El {
+    let names = g.tv.regions.iter().map(|r| country(r)).collect::<Vec<_>>().join(", ");
+    pick("tv-regions".into(), if names.is_empty() { "Countries" } else { &names }, false).stop().on_press(|s: &mut State, tx: &mut Tx| sport::open_choose(s, tx))
+}
+
 // ---- wide ------------------------------------------------------------------------------------------------------------------
 
 const LEAD: f32 = 74.0;
 
 fn wide_page(s: &State, p: Page) -> El {
     let g = &s.live;
-    let end = row().gap(10.0).child(pick("tv-regions".into(), &g.tv.regions.iter().map(|r| country(r)).collect::<Vec<_>>().join(", "), false).stop().on_press(|s: &mut State, tx: &mut Tx| sport::open_choose(s, tx)))
+    let end = row().gap(10.0).child(whose(g))
         .child(pick("tv-all".into(), "All channels", false).stop().on_press(|s: &mut State, tx: &mut Tx| s.live_view(View::Channels, tx)));
     let top = if p.wide() || tabs_above() { ends(row().w(p.width).gap(24.0).items_center().children(switch(s)).child(chips(p, "tv-kinds", kinds(s)).grow(1.0)).child(end), "live-tab-0".into(), "tv-all".into()) }
         else { col().gap(14.0).child(row().w(p.width).items_center().children(switch(s)).child(el().grow(1.0)).child(end)).child(chips(p, "tv-kinds", kinds(s))) };
@@ -425,12 +431,13 @@ fn phone_page(s: &State, p: Page) -> El {
     let g = &s.live;
     let mut page = scroll_page(p, 14.0).children(switch(s)).child(chips(p, "tv-kinds", kinds(s)));
     for (n, (title, sub, list, mine)) in sections(g).into_iter().enumerate() {
-        if list.is_empty() { continue; }
+        if list.is_empty() && n > 0 { continue; }
         let key = format!("tv-rows-{title}");
         let most = if g.more.contains(&key) { usize::MAX } else if n == 0 { 6 } else { 4 };
         let mut head = heading(if mine { "On your channels" } else { &title }, sub).key(format!("tv-head-{n}")).w(p.width).child(el().grow(1.0));
-        if n == 0 && g.kind == 0 { head = head.child(pick("tv-edit".into(), if mine { "Edit" } else { "Choose yours" }, false).h(30.0).stop().on_press(|s: &mut State, tx: &mut Tx| open_picker(s, tx))); }
+        if n == 0 && g.kind == 0 { head = head.child(pick("tv-edit".into(), if mine { "Edit" } else { "Choose yours" }, false).stop().on_press(|s: &mut State, tx: &mut Tx| open_picker(s, tx))); }
         page = page.child(head);
+        if list.is_empty() { page = page.child(label("Nothing on your channels right now.", 14.0, 400.0, c(DIM)).wrap()); }
         for &card in list.iter().take(most) {
             let cd = &g.tv.cards[card];
             let now = g.showing(card);
@@ -445,7 +452,7 @@ fn phone_page(s: &State, p: Page) -> El {
             let options = { let (key, me) = (cd.key.clone(), me.clone()); move |s: &State| programme_menu(s, &key, start, &me) };
             let held = options.clone();
             // The same menu for a tap: nothing else says a hold has one.
-            let more = el().key(format!("phone-more-{}", cd.key)).size(40.0, 44.0).center().radius(12.0).cursor(Cursor::Pointer).press_fill(white(0.14)).help("Options").child(icon(&icons::MENU, 17.0).color(c(DIM)))
+            let more = el().key(format!("phone-more-{}", cd.key)).size(TOUCH, TOUCH).center().radius(12.0).cursor(Cursor::Pointer).press_fill(white(0.14)).help("Options").child(icon(&icons::MENU, 17.0).color(c(DIM)))
                 .stop().on_press(move |s: &mut State, tx: &mut Tx| { let ctx = options(&*s); open_menu(s, ctx, tx); });
             page = page.child(menu(row().key(me.clone()).w(p.width).gap(12.0).items_center().cursor(Cursor::Pointer).press_scale(0.98).child(face).child(words).child(more).stop().on_press(move |s: &mut State| watch_card(s, card)), held));
         }
@@ -458,5 +465,6 @@ fn phone_page(s: &State, p: Page) -> El {
         // Edge to edge: the page's own inset is the row's.
         page = page.child(heading(&x.title(g), None).pt(6.0)).child(cards_row(s, &format!("shelf-{}", x.key()), p.inset, keys, 168.0, 0.0, move |s, n| x.card(s, n, 168.0, 95.0, false)).w(p.width + 2.0 * p.inset).ml(-p.inset));
     }
-    page.child(row().pt(6.0).child(pick("tv-all".into(), "All channels", false).stop().on_press(|s: &mut State, tx: &mut Tx| s.live_view(View::Channels, tx))))
+    // Whose channels these are, and the rest of them: over the timeline on a wide page.
+    page.child(row().pt(6.0).gap(10.0).flex_wrap().child(whose(g)).child(pick("tv-all".into(), "All channels", false).stop().on_press(|s: &mut State, tx: &mut Tx| s.live_view(View::Channels, tx))))
 }

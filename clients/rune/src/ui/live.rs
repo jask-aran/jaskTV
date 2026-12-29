@@ -402,6 +402,9 @@ impl Guide {
         if self.guide_shown() { GRID } else { "page" }
     }
 
+    /// A list of streams is open.
+    pub(crate) fn listing(&self) -> bool { self.sheet.is_some() }
+
     /// One step back inside Live TV; false on a tab.
     pub(crate) fn back(&mut self) -> bool {
         if self.sheet.take().is_some() { return true; }
@@ -634,7 +637,7 @@ fn picker(g: &Guide, p: Page, h: f32) -> El {
         .growth(GrowthSpec::default())
         .virtual_rows(
             count,
-            38.0,
+            tall(38.0),
             move |_: &State, i| Cow::Owned(format!("choice-{group}-{i}")),
             move |s: &State, i| {
                 let name = if group {
@@ -645,7 +648,7 @@ fn picker(g: &Guide, p: Page, h: f32) -> El {
                 // The group shown, or the day the guide is scrolled to.
                 let on = if group { s.live.groups.get(i) == Some(&s.live.group) } else { i as i64 == s.live.day_shown() };
                 let choice = row().w_full()
-                    .h(38.0)
+                    .h(tall(38.0))
                     .px(12.0)
                     .gap(10.0)
                     .radius(8.0)
@@ -680,7 +683,7 @@ fn picker(g: &Guide, p: Page, h: f32) -> El {
                 .key(if group { "live-groups" } else { "live-days" })
                 .absolute(x, y)
                 .w((if group { 300.0f32 } else { 180.0 }).min(p.width))
-                .h((count as f32 * 38.0 + 16.0).min(h - y - 12.0))
+                .h((count as f32 * tall(38.0) + 16.0).min(h - y - 12.0))
                 .px(8.0)
                 .py(8.0)
                 .radius(15.0);
@@ -882,15 +885,16 @@ fn guide_page(s: &State, w: f32, h: f32) -> El {
     let height = (h - page_header() - foot() - 26.0 - above).max(160.0);
     let span = millis(width - side);
     let left = g.left();
+    let bar = tall(42.0);
     let mut controls = row()
         .w_full()
-        .h(42.0)
+        .h(bar)
         .gap(if p.phone() { 8.0 } else { 14.0 })
         .items_center()
         .children(switch(s).filter(|_| !p.phone()))
         .child(
             pick_with("guide-group".into(), &g.group.title(), &icons::CHEVRON_DOWN)
-                .max_w(218.0)
+                .max_w(218.0).shrink().min_w(0.0)
                 .stop()
                 .on_press(|s: &mut State, tx: &mut Tx| { s.live.picker = Some(Picker::Group); tx.instant(); }),
         )
@@ -933,7 +937,7 @@ fn guide_page(s: &State, w: f32, h: f32) -> El {
         .absolute(p.inset, page_header() + 8.0 + above)
         .size(width, height)
         // Under the rows, so it shows between them and never runs through a title.
-        .children(now_on.then(|| el().pin(Some(side + at - 0.75), Some(84.0), None, Some(0.0)).w(1.5).fill(c(0xD0393F))))
+        .children(now_on.then(|| el().pin(Some(side + at - 0.75), Some(bar + 42.0), None, Some(0.0)).w(1.5).fill(c(0xD0393F))))
         .child(controls)
         .child(header);
     let trouble = g.error.filter(|_| !g.rows.is_empty());
@@ -976,7 +980,7 @@ fn guide_page(s: &State, w: f32, h: f32) -> El {
             col()
                 .key(GRID)
                 .w_full()
-                .h(height - 88.0 - if trouble.is_some() { 24.0 } else { 0.0 })
+                .h(height - bar - 46.0 - if trouble.is_some() { 24.0 } else { 0.0 })
                 .scroll_xy()
                 .on_scroll_offset_state(|s: &mut State, pos, tx| {
                     if s.live.x == pos.offset[0] {
@@ -1091,6 +1095,12 @@ impl State {
 
     /// One step back inside Live TV, with a remote back where it was; false on a tab.
     pub(crate) fn live_back(&mut self, tx: &mut Tx) -> bool {
+        // Over a search's results, which aren't a page of Live TV's, only the list goes.
+        if searching(self) && self.live.sheet.take().is_some() {
+            if let Some((key, _)) = self.live.came.pop() { land(tx, key); }
+            tx.instant();
+            return true;
+        }
         if self.live.view == View::Sport && self.close_round(tx) { return true; }
         // Back to the results it was found among.
         if let Some((words, dest)) = self.live.searched_from.take().filter(|_| matches!(self.live.view, View::Game(_))) {
@@ -1466,6 +1476,72 @@ mod tests {
             rt.update(|s, tx| assert!(s.live_back(tx)));
             assert!(rt.state.dest == from && rt.state.query.text == "cav", "{from:?}: back to what was typed");
         }
+    }
+
+    /// The TV page says whose channels it shows and where to choose others, on a phone too, and one with none of its own
+    /// channels on still leads to choosing them.
+    #[test]
+    fn the_tv_page_leads_to_its_countries() {
+        let size = if on_tv() { (960.0, 540.0) } else if crate::ui::forced_phone() { (412.0, 900.0) } else { (1400.0, 900.0) };
+        let mut rt = runtime(View::Tv, size, |g| {
+            g.tv = serde_json::from_value(serde_json::json!({ "regions": ["GB", "US"], "mine": true, "cards": [{ "key": "GB:one", "name": "One", "keys": ["p|1"] }], "news": [0] })).unwrap();
+            (g.tv.loaded, g.tv_at) = (true, f64::MAX);
+        });
+        let edit = rt.presented("tv-edit").expect("choosing your own channels").0;
+        let whose = rt.presented("tv-regions").expect("whose channels").0;
+        if crate::ui::forced_phone() { assert!(edit[3] >= TOUCH && whose[3] >= TOUCH && whose[0] + whose[2] <= size.0, "{edit:?} {whose:?}"); }
+        let (x, y) = (whose[0] + whose[2] / 2.0, whose[1] + whose[3] / 2.0);
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        for _ in 0..20 { rt.frame(1.0 / 60.0); }
+        assert!(rt.state.live.view == View::Choose);
+    }
+
+    /// The guide's own controls fit across a narrow phone, whatever the list of channels is called.
+    #[test]
+    fn a_guides_controls_fit_a_phone() {
+        if !crate::ui::forced_phone() { return; }
+        let mut rt = runtime(View::Guide, (360.0, 780.0), |g| {
+            g.group = Group::Category("Entertainment and general interest channels".into());
+        });
+        rt.update(|_, tx| tx.instant());
+        for _ in 0..5 { rt.frame(1.0 / 60.0); }
+        let last = (0..).map_while(|n| rt.presented(["guide-group", "guide-0"].get(n)?).map(|r| r.0)).collect::<Vec<_>>();
+        assert!(last.len() == 2 && last.iter().all(|r| r[3] >= TOUCH), "{last:?}");
+        // "Now" has the arrow to later after it.
+        assert!(last[1][0] + last[1][2] + 8.0 + TOUCH <= 360.0, "{last:?}");
+    }
+
+    /// A channel a search found lists its streams when it's held, as a channel does everywhere else.
+    #[test]
+    fn a_found_channel_lists_its_streams() {
+        let size = if on_tv() { (960.0, 540.0) } else if crate::ui::forced_phone() { (412.0, 900.0) } else { (1400.0, 900.0) };
+        let mut rt = runtime(View::Sport, size, |_| {});
+        rt.hooks.on_key_capture = Some(crate::on_key);
+        rt.hooks.on_key_up_capture = Some(crate::on_key_up);
+        rt.update(|s, _| { s.dest = Dest::Home; s.query = rune::TextEdit::new("espn"); found_things(s); s.search_type = 3; });
+        for _ in 0..30 { rt.frame(1.0 / 60.0); }
+        let at = rt.presented("found-channel-0").expect("it's there").0;
+        let (x, y) = (at[0] + at[2] / 2.0, at[1] + at[3] / 2.0);
+        if on_tv() {
+            rt.update(|_, tx| tx.focus_when_shown("found-channel-0", true));
+            for _ in 0..10 { rt.frame(1.0 / 60.0); }
+            rt.key(rune::KeyEvent { key: rune::Key::ContextMenu, mods: Default::default() });
+        } else {
+            rt.pointer_move(x, y);
+            rt.secondary_down(x, y);
+            rt.secondary_up(x, y);
+        }
+        for _ in 0..10 { rt.frame(1.0 / 60.0); }
+        assert!(rt.state.play.is_none() && rt.state.live.sheet.is_some());
+        assert!(rt.presented("sheet-row-0").is_some(), "over the search's results, where it was asked for");
+        // Back closes only the list.
+        for _ in 0..20 { rt.frame(1.0 / 60.0); }
+        rt.key(rune::KeyEvent { key: rune::Key::Escape, mods: Default::default() });
+        for _ in 0..10 { rt.frame(1.0 / 60.0); }
+        assert!(!rt.state.live.listing() && rt.state.query.text == "espn");
+        if on_tv() { assert_eq!(rt.core().focused_key().as_deref(), Some("found-channel-0")); }
     }
 
     fn found_things(s: &mut State) {
@@ -2135,7 +2211,38 @@ mod tests {
         for _ in 0..5 { rt.frame(1.0 / 60.0); }
         let chart = rt.presented("season-run").expect("its chart").0;
         assert!(rt.presented("season-track").is_some());
-        if crate::ui::on_tv() { return; } // nothing points at it there
+        // A remote on it goes along the rounds, from the last.
+        if crate::ui::on_tv() {
+            rt.hooks.on_key_capture = Some(crate::on_key);
+            rt.hooks.on_key_up_capture = Some(crate::on_key_up);
+            rt.update(|_, tx| tx.focus_when_shown("season-run", true));
+            for _ in 0..10 { rt.frame(1.0 / 60.0); }
+            let mut seen = vec![rt.state.live.run_at];
+            for key in [rune::Key::Left, rune::Key::Left, rune::Key::Left, rune::Key::Right] {
+                rt.key(rune::KeyEvent { key: key.clone(), mods: Default::default() });
+                rt.key_up(rune::KeyEvent { key, mods: Default::default() });
+                std::thread::sleep(Duration::from_millis(90)); // `tv_arrow_gate` goes by the wall clock
+                for _ in 0..10 { rt.frame(1.0 / 60.0); }
+                seen.push(rt.state.live.run_at);
+            }
+            assert_eq!(seen, [Some(2), Some(1), Some(0), Some(0), Some(1)]);
+            assert_eq!(rt.core().focused_key().as_deref(), Some("season-run"));
+            rt.update(|_, tx| tx.blur());
+            for _ in 0..5 { rt.frame(1.0 / 60.0); }
+            assert_eq!(rt.state.live.run_at, None);
+            return;
+        }
+        // A finger taps the round, and again to put it away.
+        if crate::ui::phone_layout() {
+            let (x, y) = (chart[0] + 38.0 + (chart[2] - 130.0) * 2.0 / 3.0, chart[1] + 60.0);
+            for want in [Some(1), None] {
+                rt.pointer_down(x, y);
+                rt.pointer_up(x, y);
+                for _ in 0..5 { rt.frame(1.0 / 60.0); }
+                assert_eq!(rt.state.live.run_at, want);
+            }
+            return;
+        }
         // The rounds are a third of the way each, between the points' names and the drivers'.
         rt.pointer_move(chart[0] + 38.0 + (chart[2] - 130.0) * 2.0 / 3.0, chart[1] + 60.0);
         rt.frame(1.0 / 60.0);

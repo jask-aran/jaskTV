@@ -117,16 +117,21 @@ pub(crate) fn tabs(s: &State, size: f32, px: f32, h: f32) -> El {
 /// a tablet.
 pub(super) fn switch(s: &State) -> Option<El> { (!tabs_above()).then(|| tabs(s, 16.0, 13.0, 36.0).ml(-13.0)) }
 
+/// How high something to press is: `plain` for a pointer and a remote, and never less than a finger needs.
+pub(super) fn tall(plain: f32) -> f32 { if compact() { plain.max(TOUCH) } else { plain } }
+
 /// A filter chip: white when it's the one chosen.
 pub(super) fn pick(key: String, name: &str, on: bool) -> El {
-    lit(el().key(key).h(38.0).px(15.0).radius(19.0).center().cursor(Cursor::Pointer)
+    let h = tall(38.0);
+    lit(el().key(key).h(h).px(15.0).radius(h / 2.0).center().cursor(Cursor::Pointer)
         .fill(if on { Color::WHITE } else { white(0.1) }).hover_fill(if on { Color::WHITE } else { white(0.18) }).press_fill(if on { white(0.82) } else { white(0.26) })
         .child(lit_ink(label(name, 14.0, 600.0, on_ink(on)))), on)
 }
 
 /// [`pick`] with an arrow after its name, or alone.
 pub(super) fn pick_with(key: String, name: &str, arrow: &'static rune::Icon) -> El {
-    lit(row().key(key).h(38.0).px(if name.is_empty() { 11.0 } else { 15.0 }).gap(8.0).radius(19.0).items_center().justify_center().cursor(Cursor::Pointer)
+    let h = tall(38.0);
+    lit(row().key(key).h(h).px(if name.is_empty() { (h - 15.0) / 2.0 } else { 15.0 }).gap(8.0).radius(h / 2.0).items_center().justify_center().cursor(Cursor::Pointer)
         .fill(white(0.1)).hover_fill(white(0.18)).press_fill(white(0.26))
         .children((!name.is_empty()).then(|| lit_ink(label(name, 14.0, 600.0, c(INK)).truncate().shrink())))
         .child(lit_ink(icon(arrow, 15.0).color(c(INK)))), false)
@@ -171,7 +176,7 @@ pub(super) fn subheading(title: &str) -> El { label(title, 13.0, 500.0, white(0.
 
 /// What opens the rest of a list, beside its heading.
 pub(super) fn see_all(key: String, n: usize) -> El {
-    lit(el().key(format!("{key}-all")).h(30.0).px(8.0).radius(15.0).center().hover_fill(white(0.1)).press_fill(white(0.2)).cursor(Cursor::Pointer)
+    lit(el().key(format!("{key}-all")).h(tall(30.0)).px(8.0).radius(15.0).center().hover_fill(white(0.1)).press_fill(white(0.2)).cursor(Cursor::Pointer)
         .child(lit_ink(label(format!("See all {n}"), 14.0, 400.0, c(DIM)))), false)
 }
 

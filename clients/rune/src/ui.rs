@@ -4,6 +4,8 @@
 pub(crate) mod live;
 pub(crate) mod settings;
 pub(crate) mod manage;
+#[cfg(test)]
+mod parity;
 mod sign_in;
 mod syncing;
 pub(crate) mod tv_metrics;
@@ -53,6 +55,9 @@ fn tv_card_ring_offset() -> f32 { -TV_CARD_RING_W }
 /// Ring offset for the dark line just inside the white card band (its outer edge meets the
 /// white band's inner edge: offset + width == `tv_card_ring_offset()`).
 fn tv_card_dark_ring_offset() -> f32 { -(TV_CARD_RING_W + TV_CARD_RING_DARK_W) }
+
+/// The least a finger is given to press, on a phone.
+pub(crate) const TOUCH: f32 = 44.0;
 
 /// Window size threshold below which the player's controls stay hidden (picture in picture).
 const PLAYER_CONTROLS_MIN_W: f32 = 400.0;
@@ -266,40 +271,9 @@ impl Tv for El {
     /// is down the card's hold ring tracks the press progress (`tv_hold_ring`, drawn in `browse`).
     /// Pointer long-press suppresses the normal card press, as Rune does.
     fn tv_pointer_context(self, card: &std::rc::Rc<Card>, watching: Option<&Watching>, me: &str) -> El {
-        // One Rc share for both press handlers: this is built per card per rebuild, and the
-        // old triple `make()` deep-cloned the card/watching three times (one clone was
-        // thrown away just to borrow the key string). The pressing handler needs only the
-        // key, cloned as a bare String.
-        let shared = std::rc::Rc::new((card.clone(), watching.cloned(), me.to_string()));
-        let pressing_key = me.to_string();
-        let long_shared = shared.clone();
-        self.long_press_delay(std::time::Duration::from_millis(550))
-            .on_pressing_change(move |s: &mut State, pressing: bool, tx: &mut Tx| {
-                s.pointer_hold(&pressing_key, pressing, tx);
-            })
-            .on_long_press(move |s: &mut State, at: rune::PointerEvent, tx: &mut Tx| {
-                s.clear_pointer_hold();
-                // Queue focus on the held card (no ring for pointer) so the modal restores to it
-                // on dismiss even when the hold began on an unfocused card (touch/right-click).
-                let (c, w, m) = &*long_shared;
-                tx.focus_when_shown(m.clone(), false);
-                s.set_card_context(m, c, w.as_ref());
-                s.open_context_menu_at(at.window_x, at.window_y);
-                s.play_nav_sound(0);
-                tx.instant();
-            })
-            .on_secondary_press({
-                let shared = shared.clone();
-                move |s: &mut State, at: rune::PointerPress, tx: &mut Tx| {
-                    s.clear_pointer_hold();
-                    let (c, w, m) = &*shared;
-                    tx.focus_when_shown(m.clone(), false);
-                    s.set_card_context(m, c, w.as_ref());
-                    s.open_context_menu_at(at.x, at.y);
-                    s.play_nav_sound(0);
-                    tx.instant();
-                }
-            })
+        // One Rc share: this is built per card per rebuild.
+        let shared = std::rc::Rc::new((card.clone(), watching.cloned()));
+        held_menu(self, me, move |s, me| s.set_card_context(me, &shared.0, shared.1.as_ref()))
     }
     /// Down from a shelf heading / View all enters the shelf at the card it currently sits on:
     /// a rotating carousel keeps its remembered active card (already at the fixed slot, so the
@@ -328,6 +302,29 @@ impl Tv for El {
             true
         })
     }
+}
+
+/// Holding `e` (its key is `me`) with a mouse or a finger, or a right click, opens the menu that holding OK or Menu opens on a
+/// TV: `offer` says what is in it. While the pointer is down the hold ring follows it, and the press itself doesn't run.
+fn held_menu(e: El, me: &str, offer: impl Fn(&mut State, &str) + 'static) -> El {
+    let me: std::rc::Rc<str> = me.into();
+    let open = std::rc::Rc::new({
+        let me = me.clone();
+        move |s: &mut State, x: f32, y: f32, tx: &mut Tx| {
+            s.clear_pointer_hold();
+            // Focused first (no ring for a pointer), so closing the menu comes back here though it wasn't focused before.
+            tx.focus_when_shown(me.to_string(), false);
+            offer(s, &me);
+            s.open_context_menu_at(x, y);
+            s.play_nav_sound(0);
+            tx.instant();
+        }
+    });
+    let mouse = open.clone();
+    e.long_press_delay(std::time::Duration::from_millis(550))
+        .on_pressing_change(move |s: &mut State, pressing: bool, tx: &mut Tx| s.pointer_hold(&me, pressing, tx))
+        .on_long_press(move |s: &mut State, at: rune::PointerEvent, tx: &mut Tx| open(s, at.window_x, at.window_y, tx))
+        .on_secondary_press(move |s: &mut State, at: rune::PointerPress, tx: &mut Tx| mouse(s, at.x, at.y, tx))
 }
 
 /// The reveal selector for a Continue card's episode stop: `"{wk}-episode"` is a
@@ -1864,7 +1861,8 @@ fn browse(s: &State, w: f32, h: f32) -> El {
     if s.tv_context.is_some() {
         root = root.child(if desktop_layout() { context_menu(s) } else { tv::tv_context_menu(s, w, h) });
     }
-    if s.dest.is_live_page() && s.open.is_empty() { root = root.children(live::sheet(s, w, clear_h)); }
+    // A channel among a search's results lists its streams too, whichever page it was asked from.
+    if (s.dest.is_live_page() || searching(s)) && s.open.is_empty() { root = root.children(live::sheet(s, w, clear_h)); }
     root = root.children(live::banner(s, w));
     root = root.children(taken_card(s, w));
     #[cfg(linked)]
@@ -2243,7 +2241,7 @@ fn menu(s: &State, m: &'static str) -> El {
             // The genre this row toggles is its own label (options are built in genre-counts
             // order above); capture it instead of recomputing the genre counts on every press.
             let genre = l.clone();
-            let mut row_el = row().key(format!("opt-{m}-{i}")).w_full().h(if on_tv() { tv_metrics::MENU_ROW_H } else if compact() { 40.0 } else { 34.0 }).px(12.0).radius(if on_tv() { 10.0 } else { 9.0 }).items_center().gap(if on_tv() { 7.0 } else { 8.0 }).cursor(Cursor::Pointer)
+            let mut row_el = row().key(format!("opt-{m}-{i}")).w_full().h(if on_tv() { tv_metrics::MENU_ROW_H } else if compact() { TOUCH } else { 34.0 }).px(12.0).radius(if on_tv() { 10.0 } else { 9.0 }).items_center().gap(if on_tv() { 7.0 } else { 8.0 }).cursor(Cursor::Pointer)
                 .fill(if on { white(0.14) } else { white(0.0) }).hover_fill(white(0.1))
                 // Inner ring: the rows are flush-stacked inside the panel, like the
                 // player speed/tracks rows, so an outside ring would spill over
@@ -2314,7 +2312,7 @@ fn genre_button_label(s: &State) -> String {
 /// A chip that opens a dropdown. The sort chip carries the sort icon; the genre chip says it multi-selects.
 fn dropdown(s: &State, m: &'static str, text_: String) -> El {
     let open = s.menu == Some(m);
-    let mut btn = row().key(format!("dd-{m}")).h(if on_tv() { tv_metrics::DROPDOWN_H } else { 32.0 }).pl(if on_tv() { 15.0 } else { 14.0 }).pr(if on_tv() { 12.0 } else { 10.0 }).gap(if on_tv() { 4.0 } else { 5.0 }).radius(if on_tv() { 20.0 } else { 16.0 }).items_center().cursor(Cursor::Pointer)
+    let mut btn = row().key(format!("dd-{m}")).h(if on_tv() { tv_metrics::DROPDOWN_H } else if compact() { TOUCH } else { 32.0 }).pl(if on_tv() { 15.0 } else { 14.0 }).pr(if on_tv() { 12.0 } else { 10.0 }).gap(if on_tv() { 4.0 } else { 5.0 }).radius(if on_tv() { 20.0 } else if compact() { TOUCH / 2.0 } else { 16.0 }).items_center().cursor(Cursor::Pointer)
         .fill(if open { white(0.2) } else { white(0.1) }).hover_fill(white(0.18))
         .help(if m == "sort" { "Sort" } else { "Filter by genre (several selected)" })
         .tv().on_press(move |s: &mut State| s.menu = if s.menu == Some(m) { None } else { Some(m) });
@@ -3018,7 +3016,7 @@ fn keep_watching_row(s: &State, w: &Watching, i: usize, room: f32) -> El {
     let shared = std::rc::Rc::new(w.card.clone());
     let mut open = row().key(format!("kw-{i}")).grow(1.0).shrink().gap(8.0).items_center().cursor(Cursor::Pointer)
         .on_hover_change(hover(&shared)).tv_follow(&shared, None, &format!("kw-{i}"))
-        .tv_context(&shared, Some(w), &format!("kw-{i}"))
+        .tv_context(&shared, Some(w), &format!("kw-{i}")).tv_pointer_context(&shared, Some(w), &format!("kw-{i}"))
         .help("Open title")
         .tv().on_press(move |s: &mut State, tx: &mut Tx| {
             if item.card.tmdb.is_none() {
@@ -3822,7 +3820,7 @@ fn catalogue_grid(s: &State, cards: std::rc::Rc<[Card]>, w: f32, key: &str,
 fn personal_heading(title: &str, collection: PersonalCollection) -> El {
     row().w_full().pl(page_start() + content_inset()).pr(right_pad()).pt(2.0).items_center().gap(8.0)
         .child(section_title(title).shrink())
-        .child(row().key(format!("view-{collection:?}")).h(if on_tv() { tv_metrics::VIEW_ALL_H } else { 32.0 }).px(if on_tv() { 10.0 } else { 12.0 }).gap(if on_tv() { 4.0 } else { 5.0 }).radius(if on_tv() { 15.0 } else { 16.0 }).items_center()
+        .child(row().key(format!("view-{collection:?}")).h(if on_tv() { tv_metrics::VIEW_ALL_H } else if compact() { TOUCH } else { 32.0 }).px(if on_tv() { 10.0 } else { 12.0 }).gap(if on_tv() { 4.0 } else { 5.0 }).radius(if on_tv() { 15.0 } else if compact() { TOUCH / 2.0 } else { 16.0 }).items_center()
             .fill(white(0.06)).hover_fill(white(0.14)).cursor(Cursor::Pointer).focusable(true).press_on_return().tv()
             .on_press(move |s: &mut State, tx: &mut Tx| s.open_personal_collection(collection, tx))
             .child(label("View all", if on_tv() { tv_metrics::VIEW_ALL_LABEL } else { 12.0 }, 600.0, c(INK))).child(icon(&icons::CHEVRON_RIGHT, if on_tv() { 11.0 } else { 15.0 }).color(c(DIM))))
@@ -4527,7 +4525,7 @@ fn home_page(s: &State, i: usize, w: f32, h: f32) -> El {
         let mut shelf_head = row().w_full().items_center().pl(page_start() + content_inset()).pr(right_pad()).pt(10.0).gap(8.0)
             .child(section_title(&shelf.title).shrink());
         if shelf.id == "server-recent" {
-            shelf_head = shelf_head.child(el().key(format!("seeall-{i}-{}", shelf.id)).h(if on_tv() { tv_metrics::VIEW_ALL_H } else if compact() { 36.0 } else { 28.0 }).px(10.0).radius(if on_tv() { 15.0 } else { 14.0 }).center().cursor(Cursor::Pointer)
+            shelf_head = shelf_head.child(el().key(format!("seeall-{i}-{}", shelf.id)).h(if on_tv() { tv_metrics::VIEW_ALL_H } else if compact() { TOUCH } else { 28.0 }).px(10.0).radius(if on_tv() { 15.0 } else if compact() { TOUCH / 2.0 } else { 14.0 }).center().cursor(Cursor::Pointer)
                 .fill(white(0.08)).hover_fill(white(0.16)).tv()
                 .on_press(move |s: &mut State, tx: &mut Tx| {
                     tx.instant();
@@ -5043,7 +5041,7 @@ fn home_dest_page(s: &State, w: f32, _h: f32) -> El {
         let width = watchlist_width(w);
         let heading = row().w_full().pl(page_start() + content_inset()).pr(right_pad()).pt(8.0).items_center().gap(8.0)
             .child(section_title("Recently added").shrink())
-            .child(row().key("home-recent-all").h(if on_tv() { 37.0 } else { 32.0 }).px(if on_tv() { 14.0 } else { 12.0 }).gap(if on_tv() { 4.0 } else { 5.0 }).radius(if on_tv() { 19.0 } else { 16.0 }).items_center()
+            .child(row().key("home-recent-all").h(if on_tv() { 37.0 } else if compact() { TOUCH } else { 32.0 }).px(if on_tv() { 14.0 } else { 12.0 }).gap(if on_tv() { 4.0 } else { 5.0 }).radius(if on_tv() { 19.0 } else if compact() { TOUCH / 2.0 } else { 16.0 }).items_center()
                 .fill(white(0.06)).hover_fill(white(0.14)).cursor(Cursor::Pointer).tv()
                 .on_press(|s: &mut State, tx: &mut Tx| {
                     s.lib_type = 0; s.sorts[6] = 0; s.genres[6].clear(); s.anime[6] = true; s.nsfw[6] = false; s.page_scroll[6] = 0.0;
@@ -5142,12 +5140,12 @@ fn library_downloads(s: &State, w: f32) -> El {
         let remove_id = d.id.clone();
         let mut actions = row().gap(8.0).items_center();
         if failed {
-            actions = actions.child(row().key(format!("dl-retry-{}", d.id)).h(if phone { 40.0 } else { 36.0 }).px(12.0).gap(6.0).radius(18.0).items_center().cursor(Cursor::Pointer)
+            actions = actions.child(row().key(format!("dl-retry-{}", d.id)).h(if phone { TOUCH } else { 36.0 }).px(12.0).gap(6.0).radius(if phone { TOUCH / 2.0 } else { 18.0 }).items_center().cursor(Cursor::Pointer)
                 .fill(white(0.08)).hover_fill(white(0.18)).help("Download this again").focusable(true).press_on_return().tv()
                 .on_press(move |s: &mut State| s.retry_download(retry_id.clone()))
                 .child(icon(&icons::RETRY, 16.0).color(Color::WHITE)).child(label("Retry", 12.0, 600.0, Color::WHITE)));
         }
-        actions = actions.child(row().key(format!("dl-remove-{}", d.id)).h(if phone { 40.0 } else { 36.0 }).px(12.0).gap(6.0).radius(18.0).items_center().cursor(Cursor::Pointer)
+        actions = actions.child(row().key(format!("dl-remove-{}", d.id)).h(if phone { TOUCH } else { 36.0 }).px(12.0).gap(6.0).radius(if phone { TOUCH / 2.0 } else { 18.0 }).items_center().cursor(Cursor::Pointer)
             .fill(white(0.08)).hover_fill(white(0.18)).help("Cancel or remove this download").focusable(true).press_on_return().tv()
             .on_press(move |s: &mut State| s.remove_download(remove_id.clone()))
             .child(icon(&icons::TRASH, 16.0).color(Color::WHITE)).child(label("Remove", 12.0, 600.0, Color::WHITE)));
@@ -5220,7 +5218,7 @@ fn library_page(s: &State, w: f32) -> El {
     let (all_visible, movies_visible, shows_visible, anime_count, nsfw_count) =
         (counts[0], counts[1], counts[2], counts[3], counts[4]);
     let mut page = col().w_full().pt(page_header() + 8.0).pb(48.0).gap(14.0);
-    if cfg!(target_os = "android") || forced_phone() { page = page.child(el().pl(page_start() + content_inset()).pr(right_pad()).child(dest_heading(&icons::SERVER, Dest::Library.label()))); }
+    if (cfg!(target_os = "android") || forced_phone()) && !on_tv() { page = page.child(el().pl(page_start() + content_inset()).pr(right_pad()).child(dest_heading(&icons::SERVER, Dest::Library.label()))); }
     page = page.child(library_downloads(s, w));
     // A computer with nothing in it yet: here is where its folders are chosen.
     if lib.owned.is_empty() && s.keeps_library() && !matches!(&s.server, ServerState::Connected(x) if x.library.is_some_and(|(films, shows)| films + shows > 0)) {
@@ -5267,7 +5265,7 @@ fn apart(s: &State) -> Vec<El> {
 }
 
 fn chip(key: String, t: &str, on: bool) -> El {
-    el().key(key).h(if on_tv() { tv_metrics::CHIP_H } else if compact() { 40.0 } else { 32.0 }).px(if on_tv() { tv_metrics::CHIP_PX } else { 14.0 }).radius(if on_tv() { TV_CHIP_RADIUS } else { 16.0 }).center().cursor(Cursor::Pointer)
+    el().key(key).h(if on_tv() { tv_metrics::CHIP_H } else if compact() { TOUCH } else { 32.0 }).px(if on_tv() { tv_metrics::CHIP_PX } else { 14.0 }).radius(if on_tv() { TV_CHIP_RADIUS } else if compact() { TOUCH / 2.0 } else { 16.0 }).center().cursor(Cursor::Pointer)
         .fill(if on { Color::WHITE } else { white(0.1) }).hover_fill(if on { Color::WHITE } else { white(0.18) })
         .tv().focus_fill(if on { black(0.10) } else { white(0.16) })
         .child(label(t, if on_tv() { tv_metrics::CHIP_LABEL } else { 13.0 }, 600.0, if on { Color::BLACK } else { Color::WHITE }))
@@ -5276,7 +5274,7 @@ fn chip(key: String, t: &str, on: bool) -> El {
 /// A chip with a count beside its label (the count smaller and dimmer than the label, on either ground).
 fn chip_count(key: String, t: &str, count: usize, on: bool) -> El {
     let (fg, dim) = if on { (Color::BLACK, black(0.55)) } else { (Color::WHITE, white(0.55)) };
-    row().key(key).h(if on_tv() { tv_metrics::CHIP_H } else if compact() { 40.0 } else { 32.0 }).px(if on_tv() { tv_metrics::CHIP_PX } else { 14.0 }).radius(if on_tv() { TV_CHIP_RADIUS } else { 16.0 }).gap(if on_tv() { 4.0 } else { 5.0 }).items_center().cursor(Cursor::Pointer)
+    row().key(key).h(if on_tv() { tv_metrics::CHIP_H } else if compact() { TOUCH } else { 32.0 }).px(if on_tv() { tv_metrics::CHIP_PX } else { 14.0 }).radius(if on_tv() { TV_CHIP_RADIUS } else if compact() { TOUCH / 2.0 } else { 16.0 }).gap(if on_tv() { 4.0 } else { 5.0 }).items_center().cursor(Cursor::Pointer)
         .fill(if on { Color::WHITE } else { white(0.1) }).hover_fill(if on { Color::WHITE } else { white(0.18) })
         .tv().focus_fill(if on { black(0.10) } else { white(0.16) })
         .child(label(t.to_string(), if on_tv() { tv_metrics::CHIP_LABEL } else { 13.0 }, 600.0, fg))
@@ -5291,7 +5289,7 @@ fn chip_count(key: String, t: &str, count: usize, on: bool) -> El {
 fn filter_toggle(key: String, t: &str, count: usize, on: bool, help: &str) -> El {
     let (fg, dim) = if on { (Color::WHITE, white(0.62)) } else { (c(0xC8C4C0), white(0.42)) };
     let tv = on_tv();
-    row().key(key).h(if tv { tv_metrics::CHIP_H } else if compact() { 40.0 } else { 32.0 }).px(if tv { 7.0 } else { 4.0 }).radius(if tv { TV_CHIP_RADIUS } else if compact() { 20.0 } else { 16.0 }).gap(if tv { 5.0 } else { 6.0 }).items_center().cursor(Cursor::Pointer)
+    row().key(key).h(if tv { tv_metrics::CHIP_H } else if compact() { TOUCH } else { 32.0 }).px(if tv { 7.0 } else { 4.0 }).radius(if tv { TV_CHIP_RADIUS } else if compact() { TOUCH / 2.0 } else { 16.0 }).gap(if tv { 5.0 } else { 6.0 }).items_center().cursor(Cursor::Pointer)
         .tv()
         .help(help)
         .child(label(t.to_string(), if tv { tv_metrics::CHIP_LABEL } else { 13.0 }, 600.0, fg))
@@ -5438,11 +5436,6 @@ fn title_page(s: &State, open: &crate::Open, w: f32, h: f32) -> El {
                 });
         }
         body = body.child(about(d));
-    }
-    // A film of this PC's that was taken for another is noticed here.
-    if !desktop_layout() && page.is_some_and(of_this_library) {
-        let card = card.clone();
-        body = body.child(row().w_full().pl(page_start() + inset).pr(page_right(inset)).child(button("title-wrong", if card.tmdb.is_none() { "Choose what this is" } else if card.show { "Not the right show?" } else { "Not the right film?" }, move |s, _| s.open_files(&card, true))));
     }
     body
 }
@@ -5827,17 +5820,24 @@ fn play_buttons(
             title_action(s, "play-on", "Play on", &icons::DEVICES, false)
                 .on_press(move |s: &mut State| crate::devices::show(s, Some(item.clone())))));
     }
-    // A phone and a TV have it at the foot of the page.
-    if desktop_layout() && of_this_library(page) {
+    if !desktop_layout() && of_this_library(page) {
+        // With its name on it, where nothing points at it to be told.
+        let card = card.clone();
+        actions = actions.child(title_growth_slot(s, "title-files", 58.0 + MANAGE_FILES.chars().count() as f32 * 9.0,
+            title_action(s, "title-files", MANAGE_FILES, &icons::FOLDER, false).on_press(move |s: &mut State| s.open_files(&card))));
+    } else if of_this_library(page) {
         let card = card.clone();
         let (grow, side) = (card_grow_curve(), 48.0);
         actions = actions.child(title_growth_slot(s, "title-files", side,
             glass_live_art(el().key("title-files").size(side, side).radius(side / 2.0).center().cursor(Cursor::Pointer), side / 2.0).hover_fill(white(0.18))
-                .hover_scale(card_grow(s)).hover_motion(grow, grow).focusable(true).press_on_return().help("Manage files")
-                .on_press(move |s: &mut State| s.open_files(&card, false)).child(icon(&icons::FOLDER, 18.0).color(Color::WHITE))));
+                .hover_scale(card_grow(s)).hover_motion(grow, grow).focusable(true).press_on_return().help(MANAGE_FILES)
+                .on_press(move |s: &mut State| s.open_files(&card)).child(icon(&icons::FOLDER, 18.0).color(Color::WHITE))));
     }
     actions
 }
+
+/// What a library title's files are looked after with, in its menu and on its page.
+pub(crate) const MANAGE_FILES: &str = "Manage files";
 
 fn season_name(n: i64) -> String { if n == 0 { "Specials".into() } else { format!("Season {n}") } }
 
@@ -5984,13 +5984,8 @@ fn episodes(s: &State, eps: &[(Episode, usize)], season: i64, downloaded_only: b
         // fresh Card+Episode clone per closure); lib copies the data at call time as before.
         let ctx: std::rc::Rc<(Card, Episode)> = std::rc::Rc::new((card.clone(), (*e).clone()));
         let ctx_key = format!("ep-play-{}-{}", e.season, e.episode);
-        let focus_ctx = ctx.clone();
-        let hold_ctx = ctx.clone();
-        let sec_ctx = ctx;
-        let hold_key = ctx_key.clone();
-        let sec_key = ctx_key.clone();
-        let press_key = ctx_key.clone();
-        let mut play = row().key(ctx_key.clone()).grow(1.0).shrink().px(if on_tv() { 9.0 } else { 10.0 }).py(if on_tv() { 9.0 } else { 10.0 }).gap(if on_tv() { 10.0 } else { 12.0 }).radius(if on_tv() { 10.0 } else { 12.0 }).cursor(Cursor::Pointer)
+        let (focus_ctx, held_ctx, held_key) = (ctx.clone(), ctx, ctx_key.clone());
+        let play = row().key(ctx_key.clone()).grow(1.0).shrink().px(if on_tv() { 9.0 } else { 10.0 }).py(if on_tv() { 9.0 } else { 10.0 }).gap(if on_tv() { 10.0 } else { 12.0 }).radius(if on_tv() { 10.0 } else { 12.0 }).cursor(Cursor::Pointer)
             .hover(white(0.04)).press(white(0.10)).no_focus_ring().focus_fill(white(0.16)).focusable(true).press_on_return()
             .tv().on_press(move |s: &mut State| play_title(s, &item, episode)).child(still).child(text)
             // `tv_focus_ctx` is read at menu-open/event time, never by `view` (see
@@ -6006,29 +6001,10 @@ fn episodes(s: &State, eps: &[(Episode, usize)], season: i64, downloaded_only: b
         // can't also start Play. A hold (or right-click) opens the episode's context menu —
         // Choose sources lives there — and the hold ring tracks the pointer while it is down,
         // as on cards. Focus (no ring) is queued first so the modal restores to this tile.
-        play = play.long_press_delay(std::time::Duration::from_millis(550))
-            .on_pressing_change(move |s: &mut State, pressing: bool, tx: &mut Tx| {
-                s.pointer_hold(&press_key, pressing, tx);
-            })
-            .on_long_press(move |s: &mut State, at: rune::PointerEvent, tx: &mut Tx| {
-                s.clear_pointer_hold();
-                tx.focus_when_shown(hold_key.clone(), false);
-                s.set_title_episode_context(&hold_key, &hold_ctx.0, &hold_ctx.1);
-                s.open_context_menu_at(at.window_x, at.window_y);
-                s.play_nav_sound(0);
-                tx.instant();
-            })
-            .on_secondary_press(move |s: &mut State, at: rune::PointerPress, tx: &mut Tx| {
-                s.clear_pointer_hold();
-                tx.focus_when_shown(sec_key.clone(), false);
-                s.set_title_episode_context(&sec_key, &sec_ctx.0, &sec_ctx.1);
-                s.open_context_menu_at(at.x, at.y);
-                s.play_nav_sound(0);
-                tx.instant();
-            });
+        let play = held_menu(play, &held_key, move |s, me| s.set_title_episode_context(me, &held_ctx.0, &held_ctx.1));
         if (*copies == 1 && !addons) || card.tmdb.is_none() { return tile.child(play); }
         let choose = row().key(format!("ep-sources-{}-{}", e.season, e.episode)).self_center()
-            .h(if on_tv() { tv_metrics::EP_SOURCE_H } else if compact() { 40.0 } else { 36.0 }).px(if on_tv() { 10.0 } else { 9.0 }).gap(4.0).radius(if on_tv() { 19.0 } else { 18.0 }).items_center().fill(white(0.08)).hover_fill(white(0.18))
+            .h(if on_tv() { tv_metrics::EP_SOURCE_H } else if compact() { TOUCH } else { 36.0 }).px(if on_tv() { 10.0 } else { 9.0 }).gap(4.0).radius(if on_tv() { 19.0 } else if compact() { TOUCH / 2.0 } else { 18.0 }).items_center().fill(white(0.08)).hover_fill(white(0.18))
             .border_gradient(1.0, white(0.25), white(0.16)).no_focus_ring().focus_fill(white(0.16)).cursor(Cursor::Pointer)
             .label(if addons { format!("Sources for {}", e.label) } else { format!("{copies} sources for {}", e.label) })
             .help(if addons { "Sources".to_string() } else { format!("Sources · {copies}") }).focusable(true).press_on_return()
@@ -6722,7 +6698,7 @@ fn sources_sheet(
         let (name, n, _) = filters[i];
         let on = s.source_filter as usize == i;
         let show_counts = !(i == TORRENTS && searching);
-        let mut chip = el().key(format!("src-filter-{i}")).h(if on_tv() { tv_metrics::SHEET_CHIP_H } else if compact() { 36.0 } else { 28.0 }).px(if on_tv() { 14.0 } else { 12.0 }).radius(if on_tv() { 19.0 } else { 14.0 }).center().cursor(Cursor::Pointer)
+        let mut chip = el().key(format!("src-filter-{i}")).h(if on_tv() { tv_metrics::SHEET_CHIP_H } else if compact() { TOUCH } else { 28.0 }).px(if on_tv() { 14.0 } else { 12.0 }).radius(if on_tv() { 19.0 } else if compact() { TOUCH / 2.0 } else { 14.0 }).center().cursor(Cursor::Pointer)
             .fill(if on { Color::WHITE } else { white(0.1) }).hover_fill(if on { Color::WHITE } else { white(0.18) })
             .tv().focus_fill(if on { black(0.10) } else { white(0.16) })
             .on_press(move |s: &mut State| s.source_filter = i as u8);
@@ -6867,7 +6843,7 @@ fn sources_sheet(
                 if let Some((name, n, open)) = more {
                     let to = name.clone();
                     let words = if *open { "Show fewer".to_string() } else if *n == 1 { "1 more copy like this".into() } else { format!("{n} more copies like this") };
-                    body = body.child(row().pl(if short || panel_narrow { 10.0 } else { 84.0 }).child(row().key(format!("copies-{name}")).h(if on_tv() { tv_metrics::SHEET_CHIP_H } else if compact() { 40.0 } else { 30.0 }).px(12.0).radius(15.0).items_center()
+                    body = body.child(row().pl(if short || panel_narrow { 10.0 } else { 84.0 }).child(row().key(format!("copies-{name}")).h(if on_tv() { tv_metrics::SHEET_CHIP_H } else if compact() { TOUCH } else { 30.0 }).px(12.0).radius(if compact() { TOUCH / 2.0 } else { 15.0 }).items_center()
                         .cursor(Cursor::Pointer).fill(white(0.06)).hover_fill(white(0.14)).focusable(true).press_on_return().tv()
                         .on_press(move |s: &mut State| s.source_copies = if s.source_copies.as_deref() == Some(to.as_str()) { None } else { Some(to.clone()) })
                         .child(label(words, if on_tv() { tv_metrics::CAPTION } else { 12.0 }, 600.0, c(0xDADADA)))));
@@ -6951,7 +6927,7 @@ fn sources_sheet(
     }
     // The one on may be the wrong film, or have bad sound: nothing but the viewer can tell.
     if s.player_sources && s.play.as_ref().is_some_and(|p| p.from_addon()) {
-        head = head.child(row().px(if short { 16.0 } else { 20.0 }).pb(8.0).child(row().key("another-copy").h(if on_tv() { tv_metrics::SHEET_CHIP_H } else if compact() { 40.0 } else { 34.0 }).px(14.0).gap(7.0).radius(17.0).items_center()
+        head = head.child(row().px(if short { 16.0 } else { 20.0 }).pb(8.0).child(row().key("another-copy").h(if on_tv() { tv_metrics::SHEET_CHIP_H } else if compact() { TOUCH } else { 34.0 }).px(14.0).gap(7.0).radius(if compact() { TOUCH / 2.0 } else { 17.0 }).items_center()
             .cursor(Cursor::Pointer).fill(white(0.12)).hover_fill(white(0.2)).focusable(true).press_on_return().tv().help("Something wrong with this one? Plays the next best, from here")
             .on_press(|s: &mut State| s.another_copy("user"))
             .child(icon(&icons::RETRY, 15.0).color(Color::WHITE)).child(label("Try another copy", if on_tv() { tv_metrics::CAPTION } else { 13.0 }, 600.0, Color::WHITE))));
@@ -7143,7 +7119,7 @@ fn show_sources_dialog(s: &State, open: &crate::Open, w: f32, h: f32, left: f32)
                     let on = selected.is_some_and(|sel| sel.season == season.season);
                     let n = season.season;
                     let count = season.episodes.len();
-                    let mut chip_el = el().key(format!("show-src-season-{n}")).h(if on_tv() { tv_metrics::SHEET_CHIP_H } else if compact() { 36.0 } else { 28.0 }).px(if on_tv() { 14.0 } else { 12.0 }).radius(if on_tv() { 19.0 } else { 14.0 }).center().cursor(Cursor::Pointer)
+                    let mut chip_el = el().key(format!("show-src-season-{n}")).h(if on_tv() { tv_metrics::SHEET_CHIP_H } else if compact() { TOUCH } else { 28.0 }).px(if on_tv() { 14.0 } else { 12.0 }).radius(if on_tv() { 19.0 } else if compact() { TOUCH / 2.0 } else { 14.0 }).center().cursor(Cursor::Pointer)
                         .fill(if on { Color::WHITE } else { white(0.1) }).hover_fill(if on { Color::WHITE } else { white(0.18) })
                         .no_focus_ring().focus_fill(white(0.16)).focusable(true).press_on_return().tv().focus_fill(if on { black(0.10) } else { white(0.16) })
                         .on_press(move |s: &mut State| s.show_sources_season = n)
@@ -7158,7 +7134,7 @@ fn show_sources_dialog(s: &State, open: &crate::Open, w: f32, h: f32, left: f32)
                 if let Some(sel) = selected {
                     let n = sel.season;
                     chips = chips.child(el().grow(1.0)).child(
-                        row().key("show-src-download-season").h(if on_tv() { tv_metrics::SHEET_CHIP_H } else if compact() { 36.0 } else { 28.0 }).px(if on_tv() { 14.0 } else { 12.0 }).gap(6.0).radius(if on_tv() { 19.0 } else { 14.0 }).items_center().cursor(Cursor::Pointer)
+                        row().key("show-src-download-season").h(if on_tv() { tv_metrics::SHEET_CHIP_H } else if compact() { TOUCH } else { 28.0 }).px(if on_tv() { 14.0 } else { 12.0 }).gap(6.0).radius(if on_tv() { 19.0 } else if compact() { TOUCH / 2.0 } else { 14.0 }).items_center().cursor(Cursor::Pointer)
                             .fill(white(0.1)).hover_fill(white(0.18)).border(1.0, white(0.18))
                             .no_focus_ring().focus_fill(white(0.16)).focusable(true).press_on_return().tv()
                             .help("Download this season")
@@ -7260,7 +7236,7 @@ fn show_sources_dialog(s: &State, open: &crate::Open, w: f32, h: f32, left: f32)
                                     Some("failed") => {
                                         let full = download.map(download_status_text).unwrap_or_default();
                                         actions = actions.child(
-                                            row().key(format!("show-src-quick-{se}-{number}")).h(if on_tv() { tv_metrics::SHEET_CHIP_H } else if compact() { 40.0 } else { 36.0 }).px(12.0).gap(6.0).radius(if on_tv() { 19.0 } else { 18.0 }).items_center().cursor(Cursor::Pointer)
+                                            row().key(format!("show-src-quick-{se}-{number}")).h(if on_tv() { tv_metrics::SHEET_CHIP_H } else if compact() { TOUCH } else { 36.0 }).px(12.0).gap(6.0).radius(if on_tv() { 19.0 } else if compact() { TOUCH / 2.0 } else { 18.0 }).items_center().cursor(Cursor::Pointer)
                                                 .fill(white(0.08)).hover_fill(white(0.16)).border(1.0, c(0xFF9A8A).alpha(0.6))
                                                 .no_focus_ring().focus_fill(white(0.16)).focusable(true).press_on_return().tv()
                                                 .help(format!("{quick_help} · {full}"))
@@ -7281,7 +7257,7 @@ fn show_sources_dialog(s: &State, open: &crate::Open, w: f32, h: f32, left: f32)
                                             None => (String::new(), String::new()),
                                         };
                                         actions = actions.child(
-                                            row().key(format!("show-src-quick-{se}-{number}")).h(if on_tv() { tv_metrics::SHEET_CHIP_H } else if compact() { 40.0 } else { 36.0 }).px(12.0).gap(6.0).radius(if on_tv() { 19.0 } else { 18.0 }).items_center()
+                                            row().key(format!("show-src-quick-{se}-{number}")).h(if on_tv() { tv_metrics::SHEET_CHIP_H } else if compact() { TOUCH } else { 36.0 }).px(12.0).gap(6.0).radius(if on_tv() { 19.0 } else if compact() { TOUCH / 2.0 } else { 18.0 }).items_center()
                                                 .fill(white(0.06)).border(1.0, white(0.12))
                                                 .help(full)
                                                 .child(icon(&icons::DOWNLOAD, 15.0).color(white(0.45)))
@@ -7290,7 +7266,7 @@ fn show_sources_dialog(s: &State, open: &crate::Open, w: f32, h: f32, left: f32)
                                     }
                                     _ => {
                                         actions = actions.child(
-                                            el().key(format!("show-src-quick-{se}-{number}")).size(if on_tv() { tv_metrics::SHEET_CHIP_H } else if compact() { 40.0 } else { 36.0 }, if on_tv() { tv_metrics::SHEET_CHIP_H } else if compact() { 40.0 } else { 36.0 }).radius(if on_tv() { 19.0 } else { 18.0 }).center().cursor(Cursor::Pointer)
+                                            el().key(format!("show-src-quick-{se}-{number}")).size(if on_tv() { tv_metrics::SHEET_CHIP_H } else if compact() { TOUCH } else { 36.0 }, if on_tv() { tv_metrics::SHEET_CHIP_H } else if compact() { TOUCH } else { 36.0 }).radius(if on_tv() { 19.0 } else if compact() { TOUCH / 2.0 } else { 18.0 }).center().cursor(Cursor::Pointer)
                                                 .fill(white(0.10)).hover_fill(white(0.18)).border(1.0, white(0.18))
                                                 .no_focus_ring().focus_fill(white(0.16)).focusable(true).press_on_return().tv()
                                                 .help(quick_help)
@@ -7309,7 +7285,7 @@ fn show_sources_dialog(s: &State, open: &crate::Open, w: f32, h: f32, left: f32)
                         if ep.origins.playlist > 0 { origins.push(format!("Playlists {}", ep.origins.playlist)); }
                         if !origins.is_empty() { pill_help.push_str(&format!(" · {}", origins.join(" · "))); }
                         actions = actions.child(
-                            row().key(format!("show-src-open-{se}-{number}")).h(if on_tv() { tv_metrics::SHEET_CHIP_H } else if compact() { 40.0 } else { 36.0 }).px(12.0).gap(6.0).radius(if on_tv() { 19.0 } else { 18.0 }).items_center().cursor(Cursor::Pointer)
+                            row().key(format!("show-src-open-{se}-{number}")).h(if on_tv() { tv_metrics::SHEET_CHIP_H } else if compact() { TOUCH } else { 36.0 }).px(12.0).gap(6.0).radius(if on_tv() { 19.0 } else if compact() { TOUCH / 2.0 } else { 18.0 }).items_center().cursor(Cursor::Pointer)
                                 .fill(white(0.10)).hover_fill(white(0.18)).border(1.0, white(0.18))
                                 .no_focus_ring().focus_fill(white(0.16)).focusable(true).press_on_return().tv()
                                 .help(pill_help)
@@ -7321,9 +7297,9 @@ fn show_sources_dialog(s: &State, open: &crate::Open, w: f32, h: f32, left: f32)
                         // inside one another: Left/Right moves between main, quick-download and
                         // Sources rather than hiding the buttons inside the row's box.
                         let row_key = format!("show-src-ep-{se}-{number}");
-                        let ctx_key = row_key.clone();
-                        let ctx_card = card.clone();
-                        let ctx_ep = (*ep).clone();
+                        let (ctx_key, held_key) = (row_key.clone(), row_key.clone());
+                        let ctx = std::rc::Rc::new((card.clone(), (*ep).clone()));
+                        let held_ctx = ctx.clone();
                         let main = row().key(row_key).grow(1.0).shrink().min_w(0.0).gap(10.0).items_center()
                             .cursor(Cursor::Pointer).no_focus_ring().focus_fill(white(0.16))
                             .focusable(true).press_on_return().tv()
@@ -7331,10 +7307,11 @@ fn show_sources_dialog(s: &State, open: &crate::Open, w: f32, h: f32, left: f32)
                             // As the episode tile above: the context is event-time state
                             // `view` never reads, so TV focus gains stay live-only.
                             .chain_on_focus_change(move |s: &mut State, on, tx| {
-                                if on { s.set_show_episode_context(&ctx_key, &ctx_card, &ctx_ep); }
+                                if on { s.set_show_episode_context(&ctx_key, &ctx.0, &ctx.1); }
                                 if on_tv() { tx.live_only(); }
                             })
                             .child(thumb).child(text);
+                        let main = held_menu(main, &held_key, move |s, me| s.set_show_episode_context(me, &held_ctx.0, &held_ctx.1));
                         // On a compact panel the actions beside the 72pt thumb squeezed the
                         // title/overview to a sliver; stack them under the text instead.
                         list = if short {
@@ -7378,7 +7355,7 @@ fn show_sources_dialog(s: &State, open: &crate::Open, w: f32, h: f32, left: f32)
                 chip_row = chip_row.child(label(count.to_string(), if on_tv() { 9.0 } else { 10.5 }, 600.0, if on { black(0.55) } else { white(0.55) }));
             }
             chips = chips.child(
-                el().key(format!("show-src-season-{n}")).h(if on_tv() { tv_metrics::SHEET_CHIP_H } else if compact() { 36.0 } else { 28.0 }).px(if on_tv() { 14.0 } else { 12.0 }).radius(if on_tv() { 19.0 } else { 14.0 }).center().cursor(Cursor::Pointer)
+                el().key(format!("show-src-season-{n}")).h(if on_tv() { tv_metrics::SHEET_CHIP_H } else if compact() { TOUCH } else { 28.0 }).px(if on_tv() { 14.0 } else { 12.0 }).radius(if on_tv() { 19.0 } else if compact() { TOUCH / 2.0 } else { 14.0 }).center().cursor(Cursor::Pointer)
                     .fill(if on { Color::WHITE } else { white(0.1) }).hover_fill(if on { Color::WHITE } else { white(0.18) })
                     .no_focus_ring().focus_fill(white(0.16)).focusable(true).press_on_return().tv().focus_fill(if on { black(0.10) } else { white(0.16) })
                     .on_press(move |s: &mut State, tx: &mut Tx| {
@@ -7756,7 +7733,7 @@ fn season_download_parts(s: &State, open: &crate::Open, h: f32) -> (El, El, Opti
         format!("Download {} · {}", plural(sel_count, "episode", "episodes"), size)
     };
 
-    let mut select_all = row().key("season-select-all").h(if on_tv() { tv_metrics::SHEET_CHIP_H } else if compact() { 40.0 } else { 36.0 }).px(if on_tv() { 14.0 } else { 12.0 }).gap(6.0).radius(if on_tv() { 19.0 } else { 18.0 }).items_center().cursor(Cursor::Pointer)
+    let mut select_all = row().key("season-select-all").h(if on_tv() { tv_metrics::SHEET_CHIP_H } else if compact() { TOUCH } else { 36.0 }).px(if on_tv() { 14.0 } else { 12.0 }).gap(6.0).radius(if on_tv() { 19.0 } else if compact() { TOUCH / 2.0 } else { 18.0 }).items_center().cursor(Cursor::Pointer)
         .fill(white(0.08)).hover_fill(white(0.16)).border(1.0, white(0.18))
         .on_press(|s: &mut State| s.select_all_show_season_episodes())
         .child(label("Select all", 12.5, 600.0, Color::WHITE));
@@ -7941,7 +7918,7 @@ fn source_line(s: &State, card: &Card, src: &Source, is_default: bool, episode: 
             .or_else(|| previous.and_then(|p| p.start)).filter(|at| probe.as_ref().is_none_or(|p| p.duration <= 0.0 || *at < (p.duration * 1000.0) as i64)),
         ..Default::default() };
     let file = src.file.clone().unwrap_or_default();
-    let btn_h = if on_tv() { tv_metrics::SHEET_CHIP_H } else if compact() { 40.0 } else if narrow { 32.0 } else { 36.0 };
+    let btn_h = if on_tv() { tv_metrics::SHEET_CHIP_H } else if compact() { TOUCH } else if narrow { 32.0 } else { 36.0 };
     // This copy's download, in place of the Download button while core holds one: a finished copy
     // reads Downloaded, an unsettled one its share (its bar and words are on the row), and a failed
     // one offers Retry — asking for this same source again, which re-queues it on the server.
@@ -8257,7 +8234,7 @@ fn clock_text_width(text: &str, size: f32) -> f32 {
 }
 
 /// The phone player's sizes on the desktop's two rows: 44pt touch targets, 8pt apart.
-const PHONE_BTN: f32 = 44.0;
+const PHONE_BTN: f32 = TOUCH;
 const PHONE_BOTTOM_PAD: f32 = 12.0;
 const PHONE_ROW_GAP: f32 = 8.0;
 /// The TV row's labelled More pill.
@@ -9189,7 +9166,12 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
             }
         });
     let picture = move || {
-        el().key("video")
+        let e = el().key("video");
+        // Two quick ones: a computer's window fills the screen or leaves it, a phone skips ten seconds on the side tapped.
+        let e = if phone { e.on_double_press(move |s: &mut State, tx: &mut Tx| if let Some(at) = tx.press_point() { s.tapped_twice(at.window_x / w.max(1.0)); }) }
+            else if desktop_layout() { e.on_double_press(|s: &mut State, tx: &mut Tx| { tx.instant(); s.set_full_screen(!s.fullscreen, tx); }) }
+            else { e };
+        e
             .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
             .cursor(if shown {
                 Cursor::Default
@@ -9414,7 +9396,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
                         40.0
                     }),
                 )
-                .h(if phone { 40.0 } else if tv { 39.0 } else { 46.0 })
+                .h(if phone { TOUCH } else if tv { 39.0 } else { 46.0 })
                 .px(if phone { 16.0 } else if tv { 19.0 } else { 22.0 })
                 .radius(23.0)
                 .items_center()
@@ -11269,15 +11251,15 @@ fn segmented(
         .shrink()
         .padding(if tv { 0.0 } else { 3.0 })
         .gap(if tv { tv_metrics::SEG_CHIP_GAP } else { 2.0 })
-        .radius(if tv { 0.0 } else { 16.0 })
+        .radius(if tv { 0.0 } else if compact() { TOUCH / 2.0 + 3.0 } else { 16.0 })
         .fill(if tv { Color::TRANSPARENT } else { white(0.08) })
         .border(1.0, if tv { Color::TRANSPARENT } else { white(0.08) })
         .children(options.iter().enumerate().map(move |(i, o)| {
             let sel = i == on;
             let chip = el().key(format!("seg-{key}-{i}"))
-                .h(if tv { tv_metrics::SEG_CHIP_H } else if compact() { 36.0 } else { 26.0 })
+                .h(if tv { tv_metrics::SEG_CHIP_H } else if compact() { TOUCH } else { 26.0 })
                 .px(if tv { tv_metrics::SEG_CHIP_PX } else { 12.0 })
-                .radius(if tv { 17.0 } else { 13.0 })
+                .radius(if tv { 17.0 } else if compact() { TOUCH / 2.0 } else { 13.0 })
                 .center()
                 .cursor(Cursor::Pointer)
                 .fill(if sel { if tv { c(0xEDEDED) } else { white(0.92) } } else if tv { white(0.06) } else { white(0.0) })
@@ -11317,7 +11299,7 @@ fn button(key: impl Into<String>, text_: &str, press: impl Fn(&mut State, &mut T
 fn main_button(key: impl Into<String>, text_: &str, press: impl Fn(&mut State, &mut Tx) + 'static) -> El { button_of(key.into(), text_, true, press) }
 
 fn button_of(key: String, text_: &str, main: bool, press: impl Fn(&mut State, &mut Tx) + 'static) -> El {
-    el().key(key).h(if on_tv() { tv_metrics::SETTINGS_BUTTON_H } else if compact() { 38.0 } else { 32.0 }).px(if on_tv() { 15.0 } else { 14.0 }).radius(if on_tv() { 20.0 } else { 19.0 }).center().cursor(Cursor::Pointer)
+    el().key(key).h(if on_tv() { tv_metrics::SETTINGS_BUTTON_H } else if compact() { TOUCH } else { 32.0 }).px(if on_tv() { 15.0 } else { 14.0 }).radius(if on_tv() { 20.0 } else if compact() { TOUCH / 2.0 } else { 19.0 }).center().cursor(Cursor::Pointer)
         .fill(if main { white(0.92) } else { white(0.12) }).hover_fill(if main { Color::WHITE } else { white(0.2) })
         .tv().on_press(move |s: &mut State, tx: &mut Tx| press(s, tx))
         .child(label(text_, if on_tv() { tv_metrics::SETTINGS_BUTTON_LABEL } else { 13.0 }, 600.0, if main { c(0x111111) } else { Color::WHITE }))

@@ -316,7 +316,8 @@ fn order_panel(s: &State, p: Page, order: &[Mark], w: f32) -> El {
     if order.is_empty() { return b.child(label("Choose channels and they line up here.", 14.0, 400.0, c(DIM)).wrap()); }
     for (n, m) in order.iter().enumerate() {
         let key = &m.key;
-        let round = |id: String, i: &'static rune::Icon, help: &str| el().key(id).size(30.0, 30.0).radius(15.0).center().hover_fill(white(0.14)).cursor(Cursor::Pointer).help(help).child(icon(i, 15.0).color(white(0.75))).stop();
+        let size = tall(30.0);
+        let round = |id: String, i: &'static rune::Icon, help: &str| el().key(id).size(size, size).radius(size / 2.0).center().hover_fill(white(0.14)).cursor(Cursor::Pointer).help(help).child(icon(i, 15.0).color(white(0.75))).stop();
         let (up, down, off, drag) = (key.clone(), key.clone(), key.clone(), key.clone());
         let mut r = row().key(format!("order-{key}")).w_full().h(50.0).pl(12.0).pr(6.0).gap(8.0).radius(10.0).items_center().fill(c(ROW_FILL)).hover_fill(c(0x2B2B2B)).cursor(Cursor::Grab)
             .child(label((n + 1).to_string(), 13.0, 400.0, c(DIM)).w(20.0));

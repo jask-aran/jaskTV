@@ -5598,7 +5598,7 @@ impl State {
                 }
             }
             TvContextAction::TitleEpisodeSources { season, episode } => self.show_sources(Some((season, episode))),
-            TvContextAction::Files(card) => self.open_files(&card, false),
+            TvContextAction::Files(card) => self.open_files(&card),
             TvContextAction::LiveStreams(offer) => {
                 let from = self.tv_context_restore.take();
                 self.choose_stream_from((*offer).clone(), from, tx);
@@ -7065,6 +7065,18 @@ impl State {
         p.player = Some(player);
         p.offset = at;
         p.error = None;
+    }
+
+    /// Two quick taps on a phone's picture, `across` of the way over it: ten seconds back at the left, on at the right, and
+    /// nothing in the middle. The bar shows for a moment to say where that is; each tap turned the controls on or off.
+    pub(crate) fn tapped_twice(&mut self, across: f32) {
+        let step = if across < 0.35 { -10.0 } else if across > 0.65 { 10.0 } else { return };
+        let Some(p) = &mut self.play else { return };
+        if p.is_live() && p.live_span(self.clock).is_none() { return; }
+        p.tv_controls_hidden = false;
+        let to = p.time() + step;
+        self.seek_to(to);
+        if let Some(p) = &mut self.play { p.shown_until = self.clock + 1.5; }
     }
 
     /// To what is being sent now, and playing.
@@ -9464,6 +9476,8 @@ fn on_key_inner(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
     }
     if matches!(&ev.key, Key::Escape) && s.pin_entry.take().is_some() { return true; }
+    // A channel's streams, listed over a search's results or Live TV.
+    if matches!(&ev.key, Key::Escape) && s.live.listing() && s.play.is_none() && s.live_back(tx) { return true; }
     // From the results to the keys, and from the keys out of the search. A menu or panel over them closes first.
     if matches!(&ev.key, Key::Escape) && ui::tv_finding(s) && s.play.is_none() && s.tv_context.is_none() && s.menu.is_none() && !s.downloads_open && !s.syncing_open && !s.account_open && !s.files_open() && !s.asking() {
         if tx.focused().is_some_and(|k| !k.starts_with("kb-") && !k.starts_with("tv-kb") && !k.starts_with("nav-")) { tx.focus("kb-a", true); } else { s.leave_tv_search(tx); }

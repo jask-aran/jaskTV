@@ -570,7 +570,9 @@ fn about(s: &State) -> Vec<El> {
     #[cfg(not(target_os = "android"))]
     let player = if cfg!(windows) { "FFmpeg 8.1, on the graphics card" } else { "The browser’s" };
     let mut rows = vec![setting("jaskTV", Some(concat!("Version ", env!("CARGO_PKG_VERSION"))), el()), setting("Player", Some(player), el())];
-    if !cfg!(target_os = "android") { rows.push(setting("Keys", Some("Space or K plays and pauses · ← → skip 10 s · ↑ ↓ volume · M mute · F full screen · Esc back"), el())); }
+    if desktop_layout() { rows.push(setting("Keys", Some("Space or K plays and pauses · ← → skip 10 s · ↑ ↓ volume · M mute · F full screen · Esc back"), el()).key("about-keys")); }
+    if on_tv() { rows.push(setting("Remote", Some("Hold OK, or press Menu, for what else a film, episode or channel can do · In a film, ← → skip 10 s · In live TV, ↓ shows what else is on"), el()).key("about-remote")); }
+    else if phone_layout() { rows.push(setting("Touch", Some("Hold a film, episode or channel for what else it can do · Tap twice at the left or right of a film to skip 10 s"), el()).key("about-touch")); }
     let matching = s.matching.as_ref().map(|m| format!("{}\n{}", m.film_summary, m.show_summary));
     rows.push(setting("Playlist titles matched to TMDB", matching.as_deref(), button("refresh-matching", if matching.is_some() { "Refresh" } else { "Show" }, |s, _| s.load_matching())));
     vec![card(rows)]

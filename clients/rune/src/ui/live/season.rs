@@ -492,11 +492,29 @@ fn run_chart(s: &State, r: &Run, w: f32, h: f32) -> El {
             .children(then.into_iter().map(|(l, hue)| row().w_full().gap(8.0).items_center().child(dot(*hue, 8.0)).child(label(l.name.clone(), 13.0, 500.0, c(INK)).truncate().grow(1.0).shrink()).child(label(format!("{}", l.points[n]), 13.0, 700.0, c(INK)))))
     }));
     if on_tv() {
+        // A remote stands on it: Left and Right go along the rounds, from the last one.
         remote_row(s, "season-run".into(), vec!["season-run".into()], None, None);
-        return b.radius(10.0).stop();
+        if let Some(r) = s.nav_rows.borrow_mut().last_mut() { r.own_sideways = true; }
+        return b.radius(10.0).stop()
+            .chain_on_focus_change(move |s: &mut State, on, _: &mut Tx| s.live.run_at = on.then_some(last))
+            .on_key(move |s: &mut State, ev: &rune::KeyEvent, tx: &mut Tx| {
+                let at = s.live.run_at.unwrap_or(last);
+                s.live.run_at = Some(match ev.key { rune::Key::Left => at.saturating_sub(1), rune::Key::Right => (at + 1).min(last), _ => return false });
+                tx.instant();
+                true
+            });
+    }
+    let nearest = move |x: f32| ((x - left) / pw * (last + 1) as f32 - 1.0).round().clamp(0.0, last as f32) as usize;
+    // A finger points by tapping, and takes it away again on the same round.
+    if phone_layout() {
+        return b.on_press(move |s: &mut State, tx: &mut Tx| {
+            let n = tx.press_point().map(|e| nearest(e.x));
+            s.live.run_at = n.filter(|_| n != s.live.run_at);
+            tx.instant();
+        });
     }
     b.on_pointer_move_local(move |s: &mut State, e, _| {
-        let n = ((e.x - left) / pw * (last + 1) as f32 - 1.0).round().clamp(0.0, last as f32) as usize;
+        let n = nearest(e.x);
         if s.live.run_at != Some(n) { s.live.run_at = Some(n); }
     }).on_hover_change(|s: &mut State, on: bool, _: &mut Tx| if !on { s.live.run_at = None; })
 }
@@ -505,7 +523,7 @@ fn run_chart(s: &State, r: &Run, w: f32, h: f32) -> El {
 fn points(s: &State, x: &Season, on: usize, w: f32, top: usize) -> El {
     let t = &x.tables[on];
     let names = x.tables.iter().enumerate().map(|(n, t)| {
-        lit(el().key(format!("season-table-{n}")).h(30.0).px(12.0).radius(15.0).center().cursor(Cursor::Pointer).fill(white(if n == on { 0.18 } else { 0.0 })).hover_fill(white(0.22)).press_fill(white(0.3)).child(lit_ink(label(t.name.clone(), 13.5, 600.0, c(if n == on { INK } else { DIM })))), n == on)
+        lit(el().key(format!("season-table-{n}")).h(tall(30.0)).px(12.0).radius(15.0).center().cursor(Cursor::Pointer).fill(white(if n == on { 0.18 } else { 0.0 })).hover_fill(white(0.22)).press_fill(white(0.3)).child(lit_ink(label(t.name.clone(), 13.5, 600.0, c(if n == on { INK } else { DIM })))), n == on)
             .stop().on_press(move |s: &mut State, tx: &mut Tx| { s.live.season_table = n; s.live.run_at = None; tx.instant(); })
     });
     remote_row(s, "season-tables".into(), (0..x.tables.len()).map(|n| format!("season-table-{n}")).collect(), None, None);
