@@ -625,9 +625,14 @@ pub struct Addons {
     pub largest_gb: u64,
 }
 
-/// The key that plays another episode as `key` plays its own, from the same add-on in the same version. None for a key
-/// that isn't an add-on's episode.
+/// The key that plays another episode as `key` plays its own, from the same add-on in the same version or the same torrent.
+/// None for a key that is neither's.
 pub fn follow_addon(key: &str, season: i64, episode: i64) -> Option<String> {
+    // A torrent's: core looks whether the episode is in the same one (addons.rs).
+    if let Some((title, hash)) = key.strip_prefix("tor|").and_then(|k| k.split_once('|')) {
+        let tmdb = title.strip_prefix("show:")?.split(':').next()?;
+        return Some(format!("tor|show:{tmdb}:{season}:{episode}|after.{}", hash.trim_start_matches("after.")));
+    }
     let mut parts = key.strip_prefix("add|")?.split('|');
     let (addon, title, pick) = (parts.next()?, parts.next()?, parts.next()?);
     let tmdb = title.strip_prefix("show:")?.split(':').next()?;
@@ -669,6 +674,9 @@ mod tests {
     fn the_next_episode_stays_with_its_addon() {
         assert_eq!(follow_addon("add|ab|show:7:1:1|4.g.f", 1, 2).as_deref(), Some("add|ab|show:7:1:2|4.g."));
         assert_eq!(follow_addon("add|any|show:7:1:9|h1080", 2, 1).as_deref(), Some("add|any|show:7:2:1|h1080"));
+        assert_eq!(follow_addon("tor|show:7:1:1|aa11", 1, 2).as_deref(), Some("tor|show:7:1:2|after.aa11"));
+        assert_eq!(follow_addon("tor|show:7:1:2|after.aa11", 1, 3).as_deref(), Some("tor|show:7:1:3|after.aa11"));
+        assert!(follow_addon("tor|movie:7|aa11", 1, 2).is_none());
         assert!(follow_addon("ep|a|1/2", 1, 2).is_none() && follow_addon("add|ab|movie:7|4.g.f", 1, 2).is_none());
     }
 

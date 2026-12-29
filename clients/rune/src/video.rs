@@ -352,7 +352,8 @@ impl Video {
         let surface = NativeSurface::new();
         if let Some(w) = &waker { surface.set_waker(w.clone()); }
         let quit = Arc::new(AtomicBool::new(false));
-        let gain = Arc::new(AtomicU32::new(1.0f32.to_bits()));
+        // As loud as it was left, from the first sound.
+        let gain = Arc::new(AtomicU32::new(prefs.volume.to_bits()));
         let v = Video { gain: gain.clone(), quit: quit.clone(), shared: Arc::new(Mutex::new(None)), surface: surface.clone(), opening_error: Arc::new(Mutex::new(None)), start, opened_at: Instant::now() };
         let (slot, failed) = (Arc::downgrade(&v.shared), v.opening_error.clone());
         std::thread::spawn(move || {

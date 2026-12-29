@@ -117,6 +117,8 @@ pub struct Api {
     straight: Mutex<HashSet<String>>,
     /// The torrents the last searches found, by source key (sources.rs).
     torrents: Mutex<HashMap<String, sources::Torrent>>,
+    /// Those that were opened, by key, kept for the next start: what they were, for a list that hasn't searched.
+    opened_torrents: Mutex<HashMap<String, sources::Torrent>>,
     /// Torrents that didn't open lately, by hash.
     failed_torrents: Mutex<HashMap<String, Instant>>,
     /// Provider files' sizes in bytes, by media key (asked once: a one-byte range request).
@@ -850,6 +852,7 @@ impl Api {
             building: AtomicBool::new(false),
             index_wait: Mutex::new(()),
             index_cv: Condvar::new(),
+            opened_torrents: Mutex::new(sources::opened_torrents(&dir)),
             dir,
             views,
             own: Mutex::new(own),
@@ -1690,14 +1693,14 @@ impl Api {
             }
             return None;
         }
-        if key.starts_with("tor:") {
+        if key.starts_with("tor|") {
             return self.torrent_url(core, key, "127.0.0.1").map(|u| (u, None));
         }
         if key.starts_with("past|") {
             return live_pages::past(core, key);
         }
         if key.starts_with("add|") {
-            let (url, headers) = self.addons.link(core, key)?;
+            let Some((url, headers)) = self.addons.link(core, key) else { return self.torrent_instead(core, key, "127.0.0.1").map(|u| (u, None)) };
             // One that needs headers is read through core, which adds them.
             let own = || format!("{}/api/direct?k={}", core.link.local_url(), crate::search::enc(key));
             return Some((if headers.is_empty() { url } else { own() }, None));
@@ -2951,8 +2954,8 @@ impl Api {
             return Some(v);
         }
         let Ask::Look(wait) = ask else { return self.read_probe(core, ix, key, ask, by) };
-        // Opening an add-on's link can make a paid service fetch the file: not for a look.
-        if key.starts_with("add|") {
+        // Opening an add-on's link can make a paid service fetch the file, and a torrent's asks others for it: not for a look.
+        if addons::opens_for_play_only(key) {
             return None;
         }
         self.probe_loads.get(key.into(), || {
@@ -2983,7 +2986,7 @@ impl Api {
 
     /// A file's details for a linked device (home.rs).
     pub(crate) fn details_here(&self, core: &Core, key: &str) -> Option<Value> {
-        if key.starts_with("add|") {
+        if addons::opens_for_play_only(key) {
             return self.probes.lock().unwrap().get(key).cloned();
         }
         self.probe_here(core, &*self.index()?, key, Duration::from_secs(15))
@@ -3192,14 +3195,14 @@ impl Api {
             .map(|h| h.value.as_str().to_string())
             .unwrap_or_else(|| "127.0.0.1".into());
         let to = if key.starts_with("add|") {
-            added.map(|(url, _)| url)
+            added.map(|(url, _)| url).or_else(|| self.torrent_instead(core, key, &host))
         } else if key.starts_with("live|") {
             // Its list of parts says at once when there's nothing on it. That is what the player asks for first anyway, so it
             // takes no second connection; a stream that has none isn't looked at here.
             live::direct(core, key).filter(|url| !live_look::empty(core, &key["live|".len()..], url))
         } else if key.starts_with("past|") {
             live_pages::past(core, key).map(|p| p.0)
-        } else if key.starts_with("tor:") {
+        } else if key.starts_with("tor|") {
             self.torrent_url(core, key, &host)
         } else if let Some(id) = key.strip_prefix("own:") {
             core.media.as_ref().and_then(|m| m.file(id)).map(|p| {
@@ -3639,11 +3642,11 @@ impl Api {
                         "version": version_label(&c.name, quality_label(c.quality)).0, "probe": probes.get(&key) })
                 }).collect()
             };
-            if with_addons {
-                // An add-on isn't asked for a page, so its row stands for what it would play: when that is what was set or
-                // watched last, or there is nothing else.
-                let set = pref_value(core, false, id, None).and_then(|p| addons::Key::parse(&p));
-                let row = addons::film_copy(id, &positions, set.as_ref(), policy);
+            // Neither an add-on nor a search for torrents is asked for a page, so this row stands for what they would play:
+            // when that is what was set or watched last, or there is nothing else.
+            let set = pref_value(core, false, id, None).and_then(|p| addons::Key::parse(&p));
+            let row = addons::film_copy(id, &positions, set.as_ref(), policy);
+            if if row["origin"] == "torrent" { core.search.can_play() } else { with_addons } {
                 if set.is_some() || row["position"].is_object() || (own_files.is_empty() && copies.is_empty()) {
                     copies.push(row);
                 }
@@ -3710,8 +3713,8 @@ impl Api {
             }) {
                 episodes.extend(self.provider_episodes_cached(core, ix, c.login, &c.series, &positions));
             }
-            if with_addons {
-                let set = pref.as_deref().and_then(addons::Key::parse);
+            let set = pref.as_deref().and_then(addons::Key::parse);
+            if with_addons || set.is_some() || !addons::positions_of(&positions, true, id).is_empty() {
                 episodes = self.with_addon_episodes(core, id, &own_files, episodes, &positions, set, policy);
             }
             let probes = self.probes.lock().unwrap();
@@ -4274,7 +4277,7 @@ impl Api {
                         );
                     }
                 }
-                // Watched from an add-on: what comes next can be there too.
+                // Watched from an add-on or a torrent: what comes next can be there too.
                 if let Some(k) = addons::Key::parse(key) {
                     let set = pref_value(core, true, k.tmdb, None).and_then(|p| addons::Key::parse(&p));
                     episodes = self.with_addon_episodes(core, k.tmdb, &[], episodes, &positions, set, policy);
@@ -4335,8 +4338,8 @@ impl Api {
         out
     }
 
-    /// A show's episodes with an add-on's among them: those nothing else has, those watched from one, and all of them
-    /// when an add-on's version is the show's set source (`set`), which then come first.
+    /// A show's episodes with an add-on's or torrents among them: those nothing else has, those watched from one, and all of
+    /// them when such a version is the show's set source (`set`), which then come first.
     fn with_addon_episodes(
         &self,
         core: &Core,
@@ -4353,6 +4356,8 @@ impl Api {
         let last = || addons::positions_of(positions, true, id).into_values().max_by_key(|(_, p)| p["t"].as_i64()).map(|(k, _)| k);
         let follow = set.clone().or_else(last);
         let mut from = addons::episodes(core, id, positions, follow.as_ref(), policy);
+        let (with_addons, with_torrents) = (self.addons.has(core), core.search.can_play());
+        from.retain(|e| if e["origin"] == "torrent" { with_torrents } else { with_addons });
         if set.is_some() {
             for e in &mut from {
                 e["set"] = json!(true);
@@ -4372,6 +4377,10 @@ impl Api {
         positions: &serde_json::Map<String, Value>,
     ) -> Option<(Value, Vec<Value>, Value)> {
         if let Some(k) = addons::Key::parse(key) {
+            // A phone or TV without a server can't play one.
+            if k.torrent() && !core.search.can_play() {
+                return None;
+            }
             let info = ix.info(k.show, k.tmdb);
             let d = if info.is_none() { details(core, k.show, k.tmdb) } else { None };
             let card = title_card(info.as_ref(), d.as_ref(), k.show, k.tmdb);

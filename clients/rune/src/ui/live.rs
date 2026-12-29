@@ -1488,6 +1488,7 @@ mod tests {
             assert!(bar[2] <= 320.0 && bar[0] + bar[2] <= live[0] && live[0] + live[2] <= w, "{w}: {bar:?} {live:?}");
             assert!(at(&rt, "rewind").is_some() || w < 500.0);
             assert_eq!(rt.state.play.as_ref().unwrap().behind(0.0).map(f64::round), Some(60.0));
+            let opened = now();
             let mut rt = open(true);
             assert!(at(&rt, "seek").is_none(), "{w}: one bar, not two");
             let (bar, start) = (at(&rt, "programme-bar").expect("its programme"), at(&rt, "player-start").expect("From the start"));
@@ -1499,10 +1500,10 @@ mod tests {
             crate::HELD.set(None);
             rt.update(|s, _| s.go_live());
             assert_eq!(rt.state.play.as_ref().unwrap().item.media_key, "live|p|1");
-            // Half way along: twenty minutes less than an hour in.
+            // Ten minutes ago, half an hour in: and as much more as this window has been open, long on a busy computer.
             rt.update(|s, _| { s.live.watching_for = "p|1".into(); s.go_in_programme(now() - 10 * MIN); });
             let p = rt.state.play.as_ref().unwrap();
-            assert!(p.is_past() && p.item.start.is_some_and(|ms| (ms - 30 * MIN).abs() < 2000), "{:?}", p.item.start);
+            assert!(p.is_past() && p.item.start.is_some_and(|ms| (30 * MIN - 2000..=30 * MIN + 2000 + now() - opened).contains(&ms)), "{:?}", p.item.start);
         }
     }
 

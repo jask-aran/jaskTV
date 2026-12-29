@@ -26,8 +26,7 @@ pub(super) fn goes(size: Option<u64>, seconds: Option<f64>, pack: bool, height: 
 }
 
 fn hash(r: &Value) -> Option<String> {
-    if r["origin"] != "torrent" { return None; }
-    r["key"].as_str()?.strip_prefix("tor:")?.get(..40).filter(|h| h.bytes().all(|b| b.is_ascii_alphanumeric())).map(str::to_owned)
+    r["hash"].as_str().filter(|_| r["origin"] == "torrent").map(str::to_owned)
 }
 
 /// Asks the trackers how many have each torrent now. Sites say it too, and are often months behind.
@@ -92,7 +91,7 @@ mod tests {
 
     #[test]
     fn the_best_that_will_stream_is_picked() {
-        let row = |h: char, res: i64, gb: f64, s: u64| json!({ "origin": "torrent", "key": format!("tor:{}", h.to_string().repeat(40)), "resolution": res, "size": (gb * 1e9) as u64, "seeders": s, "counted": true });
+        let row = |h: char, res: i64, gb: f64, s: u64| json!({ "origin": "torrent", "hash": h.to_string().repeat(40), "resolution": res, "size": (gb * 1e9) as u64, "seeders": s, "counted": true });
         let mut rows = vec![row('0', 2160, 43.7, 8), row('g', 2160, 4.7, 120), row('h', 1080, 1.6, 400), json!({ "origin": "playlist", "key": "movie|a|1" })];
         judge(&mut rows, Some(5796.0), &HashMap::new(), &|r| (0, 0, -r["resolution"].as_i64().unwrap()));
         assert_eq!(rows.iter().map(|r| r["pick"] == true).collect::<Vec<_>>(), [false, true, false, false], "4K that streams, not the 4K that won't");

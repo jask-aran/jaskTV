@@ -5451,7 +5451,7 @@ fn play_title(s: &mut State, item: &Playing, episode: Option<(i64, i64)>) {
             .map(|(e, _)| {
                 let mut next = playing(&o.card, &e);
                 // Chosen from an add-on: the episodes after it are played the same way, if it was chosen for that.
-                if next.media_key.starts_with("add|") {
+                if next.media_key.starts_with("add|") || next.media_key.starts_with("tor|") {
                     if let Some(key) = crate::model::follow_addon(&item.media_key, e.season, e.episode) { next.media_key = key; }
                 }
                 next
@@ -7881,7 +7881,7 @@ fn source_line(s: &State, card: &Card, src: &Source, is_default: bool, episode: 
     };
     // Set this copy as the episode's source (persisted in core): Play/resume then default to it,
     // without starting playback now. Pressing again clears the preference.
-    let set_action: Option<El> = if src.origin != "torrent" {
+    let set_action: Option<El> = {
         let set_key = src.key.clone();
         let set_tmdb = card.tmdb;
         let set_show = card.show;
@@ -7898,7 +7898,7 @@ fn source_line(s: &State, card: &Card, src: &Source, is_default: bool, episode: 
                 });
             })
             .child(label(if preferred_now { "Preferred" } else { "Set" }, 12.0, 600.0, if preferred_now { Color::BLACK } else { Color::WHITE })))
-    } else { None };
+    };
     let switch_item = item.clone();
     let play = row().key(format!("play-{}", src.key)).h(btn_h).px(if on_tv() { 10.0 } else if narrow { 12.0 } else { 16.0 }).gap(if on_tv() { 5.0 } else { 6.0 }).radius(if on_tv() { 15.0 } else { 18.0 }).items_center().cursor(Cursor::Pointer)
         .fill(white(if emph { 0.92 } else { 0.16 })).hover_fill(white(if emph { 1.0 } else { 0.26 }))

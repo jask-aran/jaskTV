@@ -218,6 +218,27 @@ fn keys_read_back_and_know_their_version() {
 }
 
 #[test]
+fn a_torrent_goes_on_like_any_other_source() {
+    let (film, first) = ("tor|movie:45745|aa11", "tor|show:7:1:1|aa11");
+    assert_eq!((key(film).text(), key(first).text()), (film.to_string(), first.to_string()));
+    assert!(key(film).torrent() && !key("add|ab|movie:1|4.g.f").torrent());
+    // The one after: from the same torrent if it's a season's, and so on from there.
+    let next = key(first).follow(1, 2);
+    assert_eq!((next.text().as_str(), next.hash()), ("tor|show:7:1:2|after.aa11", ("aa11", true)));
+    assert_eq!(next.follow(1, 3).text(), "tor|show:7:1:3|after.aa11");
+    assert!(pref_matches(first, &next.text()) && !pref_matches(first, "tor|show:7:1:2|bb22") && !pref_matches(first, "add|ab|show:7:1:2|4.g.f"));
+    let season = json!({ "episodes": [{ "episode_number": 1, "air_date": "2020-01-01" }, { "episode_number": 2, "air_date": "2020-01-08" }] });
+    let mut positions = serde_json::Map::new();
+    positions.insert(first.into(), json!({ "p": 1000, "d": 2000, "t": 5 }));
+    let known = positions_of(&positions, true, 7);
+    let all = list_episodes(7, &[(1, &season)], &known, Some(&known[&Some((1, 1))].0), SourcePolicy::default(), "2026-12-29");
+    assert_eq!((all[0]["position"]["p"].as_i64(), all[0]["origin"].as_str(), all[1]["mediaKey"].as_str()), (Some(1000), Some("torrent"), Some("tor|show:7:1:2|after.aa11")));
+    positions.insert(film.into(), json!({ "p": 9, "d": 2000, "t": 5 }));
+    let row = film_copy(45745, &positions, None, SourcePolicy::default());
+    assert_eq!((row["mediaKey"].as_str(), row["position"]["p"].as_i64(), row["origin"].as_str()), (Some(film), Some(9), Some("torrent")));
+}
+
+#[test]
 fn episodes_that_were_on_can_be_played_and_go_on_where_they_were() {
     let season = json!({ "episodes": [{ "episode_number": 1, "air_date": "2020-01-01", "name": "One" }, { "episode_number": 2, "air_date": "2020-01-08" },
         { "episode_number": 3, "air_date": "2099-01-01" }, { "episode_number": 4, "air_date": null }] });

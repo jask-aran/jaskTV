@@ -144,6 +144,17 @@ pub(super) fn shown<'a>(streams: impl Iterator<Item = &'a Stream>, also: impl Fn
     }).collect()
 }
 
+/// A torrent's place in a key: `tor|<title>|<its hash>`, where an add-on's is `add|<add-on>|<title>|<its stream>`. Both say
+/// what is played from them, which is all that where you were in it, what comes next and a set source go by.
+const TORRENT: &str = "tor";
+/// A torrent's pick for the episode after one from that torrent: the same if it's in there, else the best there is.
+const AFTER: &str = "after.";
+
+/// Whether opening it takes something from others (a paid service's work, a search): not for a look.
+pub(super) fn opens_for_play_only(key: &str) -> bool {
+    key.starts_with("add|") || key.starts_with("tor|")
+}
+
 /// A media key's parts.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Key {
@@ -156,7 +167,7 @@ pub(super) struct Key {
 
 impl Key {
     pub fn parse(key: &str) -> Option<Key> {
-        let mut parts = key.strip_prefix("add|")?.split('|');
+        let mut parts = if key.starts_with("tor|") { key } else { key.strip_prefix("add|")? }.split('|');
         let (addon, title, pick) = (parts.next()?, parts.next()?, parts.next()?);
         if parts.next().is_some() || addon.is_empty() {
             return None;
@@ -177,10 +188,29 @@ impl Key {
     }
 
     pub fn text(&self) -> String {
+        let from = if self.torrent() { TORRENT.to_string() } else { format!("add|{}", self.addon) };
         match self.at {
-            Some((s, e)) => format!("add|{}|show:{}:{s}:{e}|{}", self.addon, self.tmdb, self.pick),
-            None => format!("add|{}|movie:{}|{}", self.addon, self.tmdb, self.pick),
+            Some((s, e)) => format!("{from}|show:{}:{s}:{e}|{}", self.tmdb, self.pick),
+            None => format!("{from}|movie:{}|{}", self.tmdb, self.pick),
         }
+    }
+
+    pub fn of_torrent(show: bool, tmdb: i64, at: Option<(i64, i64)>, hash: &str) -> Key {
+        Key { addon: TORRENT.into(), show, tmdb, at, pick: hash.into() }
+    }
+
+    pub fn torrent(&self) -> bool {
+        self.addon == TORRENT
+    }
+
+    /// Whichever torrent of the same title will stream best.
+    pub fn best_torrent(&self) -> Key {
+        Key { addon: TORRENT.into(), pick: AFTER.into(), ..self.clone() }
+    }
+
+    /// A torrent's hash, and whether the episode may not be in it.
+    pub fn hash(&self) -> (&str, bool) {
+        self.pick.strip_prefix(AFTER).map_or((&self.pick, false), |h| (h, true))
     }
 
     /// The best stream of any add-on.
@@ -193,6 +223,10 @@ impl Key {
         Key { addon: addon.id.clone(), pick: s.pick.clone(), ..self.clone() }.text()
     }
 
+    pub fn origin(&self) -> &'static str {
+        if self.torrent() { "torrent" } else { "addon" }
+    }
+
     /// Whether it names one file, which someone chose.
     fn exact(&self) -> bool {
         self.pick.split('.').nth(2).is_some_and(|f| !f.is_empty())
@@ -200,6 +234,9 @@ impl Key {
 
     /// Another episode, from the same add-on in the same version.
     pub fn follow(&self, s: i64, e: i64) -> Key {
+        if self.torrent() {
+            return Key { at: Some((s, e)), pick: format!("{AFTER}{}", self.hash().0), ..self.clone() };
+        }
         let mut parts = self.pick.split('.');
         let pick = match (parts.next(), parts.next(), parts.next()) {
             (Some(res), Some(group), Some(_)) => format!("{res}.{group}."),
@@ -213,12 +250,15 @@ impl Key {
         if (&self.addon, self.show, self.tmdb) != (&other.addon, other.show, other.tmdb) {
             return false;
         }
+        if self.torrent() {
+            return self.hash().0 == other.hash().0;
+        }
         let version = |k: &Key| k.pick.rsplit_once('.').map(|(v, _)| v.to_string());
         self.pick == other.pick || (self.show && self.at != other.at && version(self).is_some() && version(self) == version(other))
     }
 }
 
-fn short(text: &str) -> String {
+pub(super) fn short(text: &str) -> String {
     Sha256::digest(text.as_bytes()).iter().take(5).map(|b| format!("{b:02x}")).collect()
 }
 
@@ -800,10 +840,15 @@ impl Addons {
             Some(name) => format!("{name} couldn’t get into its service. Check your account there."),
             None if tried > 0 => "None of the copies would play.".into(),
             None if waiting => "No copy is ready. Choose one in Sources to have its service fetch it.".into(),
-            None if torrents => "This is only there as torrents. Choose one in Sources.".into(),
+            None if torrents => "This is only there as torrents, and none would start by itself. Choose one in Sources.".into(),
             None if !silent.is_empty() => format!("{} didn’t answer.", silent.join(" and ")),
             None => "Your add-ons have nothing for this that plays.".into(),
         })
+    }
+
+    /// Whether what they were last asked about is there as a torrent.
+    pub(super) fn has_torrents(&self, core: &Core, key: &Key) -> bool {
+        self.find(core, key.show, key.tmdb, key.at, false).streams.iter().any(|(_, s)| s.iter().any(|s| s.magnet.is_some()))
     }
 
     /// Which copy a key opened, for the player that has it on.
@@ -924,10 +969,10 @@ impl Addons {
     }
 }
 
-/// The positions of one title's add-on copies, the newest of each episode (or the film's), with its key.
+/// The positions of one title's add-on copies and torrents, the newest of each episode (or the film's), with its key.
 pub(super) fn positions_of(positions: &serde_json::Map<String, Value>, show: bool, tmdb: i64) -> HashMap<Option<(i64, i64)>, (Key, Value)> {
     let mut out: HashMap<Option<(i64, i64)>, (Key, Value)> = HashMap::new();
-    for (key, p) in positions.iter().filter(|(k, _)| k.starts_with("add|")) {
+    for (key, p) in positions.iter().filter(|(k, _)| opens_for_play_only(k)) {
         let Some(key) = Key::parse(key).filter(|k| k.show == show && k.tmdb == tmdb) else { continue };
         let newer = out.get(&key.at).is_none_or(|(_, old)| p["t"].as_i64() > old["t"].as_i64());
         if newer {
@@ -965,7 +1010,7 @@ fn list_episodes(tmdb: i64, seasons: &[(i64, &Value)], known: &HashMap<Option<(i
             }
             let had = known.get(&Some((*s, n)));
             let key = had.map(|(k, _)| k.clone()).or_else(|| follow.map(|k| k.follow(*s, n))).unwrap_or_else(|| Key::any(true, tmdb, Some((*s, n)), policy));
-            out.push(json!({ "season": s, "episode": n, "label": format!("S{s} E{n}"), "name": e["name"], "origin": "addon",
+            out.push(json!({ "season": s, "episode": n, "label": format!("S{s} E{n}"), "name": e["name"], "origin": key.origin(),
                 "overview": e["overview"].as_str().filter(|o| !o.trim().is_empty()), "still": img(e["still_path"].as_str(), "w300"),
                 "url": "", "mediaKey": key.text(), "position": had.map(|(_, p)| p) }));
         }
@@ -978,8 +1023,9 @@ pub(super) fn film_copy(tmdb: i64, positions: &serde_json::Map<String, Value>, s
     let had = positions_of(positions, false, tmdb).remove(&None);
     let key = set.cloned().or(had.as_ref().map(|(k, _)| k.clone())).unwrap_or_else(|| Key::any(false, tmdb, None, policy));
     let position = had.map(|(_, p)| p);
-    json!({ "label": "Add-on", "url": "", "mediaKey": key.text(), "quality": 0, "position": position, "name": "", "provider": "Add-ons",
-        "origin": "addon", "ext": "", "added": 0, "version": "" })
+    let (label, provider) = if key.torrent() { ("Torrent", "Torrents") } else { ("Add-on", "Add-ons") };
+    json!({ "label": label, "url": "", "mediaKey": key.text(), "quality": 0, "position": position, "name": "", "provider": provider,
+        "origin": key.origin(), "ext": "", "added": 0, "version": "" })
 }
 
 #[cfg(test)]

@@ -37,20 +37,40 @@ use std::collections::BTreeMap;
 /// whatever they are: named without core's token, which `Library::own_token` adds when it fetches.
 pub(super) fn saved_address(key: &str, source: String, core: &str) -> String {
     // An add-on's link stops working after a while, so core asks for a new one each time.
-    if key.starts_with("own:") || key.starts_with("add|") {
+    if key.starts_with("own:") || addons::opens_for_play_only(key) {
         format!("{core}/api/direct?k={}", crate::search::enc(key))
     } else {
         source
     }
 }
 
-/// A torrent the last search found, by its key ("tor:<hash or n>"): its link and name for TorrServer.
-#[derive(Clone)]
+/// A torrent that was found or opened, by its key ("tor|<title>|<hash>", addons.rs).
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub(super) struct Torrent {
     pub link: String,
     pub name: String,
-    pub season: u32,
-    pub episode: u32,
+    /// What it's known by, or made of its name where its site gives only a file.
+    pub hash: String,
+    pub from: String,
+    pub size: Option<u64>,
+    /// When it was opened, in milliseconds.
+    pub at: i64,
+}
+
+const OPENED: &str = "torrents-opened.json";
+const OPENED_KEPT: usize = 300;
+
+pub(super) fn opened_torrents(dir: &std::path::Path) -> HashMap<String, Torrent> {
+    std::fs::read(dir.join(OPENED)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+/// The key a title's torrent has: the one it was opened by, if it was, so that what is known of that goes with it.
+fn torrent_key(opened: &HashMap<String, Torrent>, title: &addons::Key) -> String {
+    let own = title.text();
+    if opened.contains_key(&own) { return own; }
+    let same = |k: &String| addons::Key::parse(k).is_some_and(|k| (k.show, k.tmdb, k.at) == (title.show, title.tmdb, title.at));
+    opened.iter().find(|(k, t)| t.hash == title.pick && same(k)).map_or(own, |(k, _)| k.clone())
 }
 
 /// "4K HDR" etc. from a release or file name, with its rank for sorting (4 = 4K … 1 = SD).
@@ -309,16 +329,16 @@ impl Api {
             // A bare torrent plays through this machine's TorrServer, as Prowlarr's do.
             let bare = addons::shown(streams.iter().filter(|s| s.magnet.is_some()), |_| false);
             if core.search.can_play() {
-                let mut known = self.torrents.lock().unwrap();
+                let (mut known, opened) = (self.torrents.lock().unwrap(), self.opened_torrents.lock().unwrap());
                 for s in bare {
-                    let key = at.map_or(format!("tor:{}", s.hash), |(se, ep)| format!("tor:{}:{se}:{ep}", s.hash));
+                    let key = torrent_key(&opened, &addons::Key::of_torrent(show, tmdb, at, &s.hash));
                     if out.iter().any(|r| r["key"] == key.as_str()) {
                         continue;
                     }
-                    let (se, ep) = at.map_or((0, 0), |(s, e)| (s.max(0) as u32, e.max(0) as u32));
-                    known.insert(key.clone(), Torrent { link: s.magnet.clone().unwrap_or_default(), name: s.file.clone(), season: se, episode: ep });
+                    known.insert(key.clone(), Torrent { link: s.magnet.clone().unwrap_or_default(), name: s.file.clone(), hash: s.hash.clone(), from: a.name.clone(), size: s.size, at: 0 });
                     let mut r = row(&key, "torrent", a.name.clone(), s.version.clone(), rank_quality(s.quality), s.size);
                     r["file"] = json!(s.file);
+                    r["hash"] = json!(s.hash);
                     r["seeders"] = json!(s.seeders);
                     out.push(r);
                 }
@@ -343,28 +363,26 @@ impl Api {
                     let found =
                         core.search
                             .releases(if show { "series" } else { "movie" }, &imdb, s, e, named);
-                    let mut known = self.torrents.lock().unwrap();
+                    let (mut known, opened) = (self.torrents.lock().unwrap(), self.opened_torrents.lock().unwrap());
                     if known.len() > 4000 {
                         known.clear();
                     }
-                    for (n, t) in found.iter().enumerate() {
+                    for t in &found {
                         let id = if t.hash.is_empty() {
-                            format!("{imdb}-{s}-{e}-{n}")
+                            addons::short(&t.name)
                         } else {
                             t.hash.clone()
                         };
-                        let key = if s > 0 {
-                            format!("tor:{id}:{s}:{e}")
-                        } else {
-                            format!("tor:{id}")
-                        };
+                        let key = torrent_key(&opened, &addons::Key::of_torrent(show, tmdb, at, &id));
                         known.insert(
                             key.clone(),
                             Torrent {
                                 link: t.link.clone(),
                                 name: t.name.clone(),
-                                season: s,
-                                episode: e,
+                                hash: id.clone(),
+                                from: t.indexer.clone(),
+                                size: (t.size > 0).then_some(t.size),
+                                at: 0,
                             },
                         );
                         // An add-on had it too.
@@ -381,12 +399,27 @@ impl Api {
                             (t.size > 0).then_some(t.size),
                         );
                         r["file"] = json!(t.name);
+                        r["hash"] = json!(id);
                         r["seeders"] = json!(t.seeders);
                         r["pack"] =
                             json!(s > 0 && !jasktv_engine::release::is_episode_file(&t.name, s, e));
                         out.push(r);
                     }
                 }
+            }
+        }
+
+        // Torrents you were in the middle of, or set: there without a search, as any other source is.
+        if core.search.can_play() {
+            let opened = self.opened_torrents.lock().unwrap();
+            for key in positions.keys().map(String::as_str).chain(pref.as_deref()) {
+                let Some(k) = addons::Key::parse(key).filter(|k| k.torrent() && (k.show, k.tmdb, k.at) == (show, tmdb, at)) else { continue };
+                let t = opened.get(key).cloned().unwrap_or_else(|| Torrent { hash: k.hash().0.into(), ..Default::default() });
+                if out.iter().any(|r| r["key"] == key || r["hash"] == t.hash.as_str()) { continue; }
+                let (res, label) = picture(&t.name);
+                let mut r = row(key, "torrent", t.from.clone(), if t.name.is_empty() { "Torrent".into() } else { label }, res, t.size);
+                (r["file"], r["hash"]) = (json!(t.name), json!(t.hash));
+                out.push(r);
             }
         }
 
@@ -416,7 +449,7 @@ impl Api {
                         || r["probe"]["height"].as_i64().is_some())
             );
         }
-        if out.iter().any(|r| r["origin"] == "torrent") {
+        if (torrents || addons) && out.iter().any(|r| r["origin"] == "torrent") {
             torrent_health::count(&mut out);
             let minutes = details(core, show, tmdb).and_then(|d| d["runtime"].as_f64()).filter(|m| *m > 4.0);
             let seconds = minutes.unwrap_or(if show { 45.0 } else { 110.0 }) * 60.0;
@@ -431,17 +464,14 @@ impl Api {
         // page's Play resumed the 4K one.
         let preferred = pref.as_ref().and_then(|p| {
             out.iter()
-                .find(|r| {
-                    r["origin"] != "torrent" && pref_matches(p, r["key"].as_str().unwrap_or(""))
-                })
+                .find(|r| pref_matches(p, r["key"].as_str().unwrap_or("")))
                 .and_then(|r| r["key"].as_str())
                 .map(str::to_owned)
         });
         let resumed = out
             .iter()
             .filter(|r| {
-                r["origin"] != "torrent"
-                    && meaningful(&r["position"])
+                meaningful(&r["position"])
                     && (show || !finished(&r["position"]))
             })
             .max_by_key(|r| r["position"]["t"].as_i64().unwrap_or(0))
@@ -939,31 +969,83 @@ impl Api {
 
     /// Where a torrent key's file streams from, through TorrServer on `host` (the address the asker reached this PC
     /// on; 127.0.0.1 for the server's own use).
+    ///
+    /// The key is enough by itself, so one can be gone on with after a start or on another computer: what was found or opened
+    /// under it, else its hash, which is all a torrent needs.
     pub(super) fn torrent_url(&self, core: &Core, key: &str, host: &str) -> Option<String> {
-        let t = self.torrents.lock().unwrap().get(key).cloned()?;
-        let mut q = HashMap::new();
-        q.insert("link".to_string(), t.link);
-        q.insert("name".to_string(), t.name);
-        if t.season > 0 {
-            q.insert("s".into(), t.season.to_string());
-            q.insert("e".into(), t.episode.to_string());
-        }
-        let to = core.search
-            .play(&q, host)
-            .map_err(|(_, e)| {
-                eprintln!("torrent {key}: {e}");
-                if let Some(hash) = key.strip_prefix("tor:").and_then(|k| k.get(..40)) { self.failed_torrents.lock().unwrap().insert(hash.to_string(), Instant::now()); }
-            })
-            .ok()?;
+        let title = addons::Key::parse(key).filter(addons::Key::torrent)?;
+        let (hash, after) = title.hash();
+        // One lock at a time: a list being made has both, the other way round.
+        let held = |key: &str| {
+            let opened = self.opened_torrents.lock().unwrap().get(key).cloned();
+            opened.or_else(|| self.torrents.lock().unwrap().get(key).cloned())
+        };
+        let by_hash = || (hash.len() >= 32).then(|| {
+            let link = self.opened_torrents.lock().unwrap().values().find(|t| t.hash == hash).cloned();
+            link.unwrap_or_else(|| Torrent { link: format!("magnet:?xt=urn:btih:{hash}"), hash: hash.into(), ..Default::default() })
+        });
+        let open = |t: &Torrent| {
+            let mut q = HashMap::from([("link".to_string(), t.link.clone()), ("name".to_string(), t.name.clone())]);
+            if let Some((s, e)) = title.at.filter(|(s, _)| *s > 0) {
+                q.insert("s".into(), s.to_string());
+                q.insert("e".into(), e.to_string());
+            }
+            core.search.play(&q, host).map_err(|(_, e)| eprintln!("torrent {key}: {e}"))
+        };
+        let found = |of: &dyn Fn(&Value) -> bool| {
+            let ix = self.index()?;
+            let list = self.sources(core, &ix, title.show, title.tmdb, title.at, true, true, SourcePolicy::default());
+            let key = list["sources"].as_array()?.iter().find(|r| of(r))?["key"].as_str()?.to_string();
+            held(&key)
+        };
+        let known = held(key);
+        let fails = |t: &Torrent| { self.failed_torrents.lock().unwrap().insert(t.hash.clone(), Instant::now()); };
+        let best = || found(&|r| r["pick"] == true);
+        let (t, to) = match known.or_else(by_hash).or_else(|| if hash.is_empty() { best() } else { found(&|r| r["hash"] == hash) }) {
+            Some(t) => match open(&t) {
+                Ok(to) => (t, to),
+                // Not a season's: another has this episode.
+                Err(()) if after => { if hash.is_empty() { fails(&t); } let t = best()?; let to = open(&t).map_err(|()| fails(&t)).ok()?; (t, to) }
+                Err(()) => { fails(&t); return None; }
+            },
+            None => return None,
+        };
+        self.opened_torrent(core, key, t);
         // Core's own use of it needs the whole address.
         Some(if host == "127.0.0.1" && to.starts_with('/') { format!("{}{to}", core.link.local_url()) } else { to })
+    }
+
+    /// For a title the add-ons have no link for but do have torrents of, or whose links wouldn't play: the best torrent, as Play
+    /// takes the best of any other source.
+    pub(super) fn torrent_instead(&self, core: &Core, key: &str, host: &str) -> Option<String> {
+        let title = addons::Key::parse(key)?;
+        if !core.search.can_play() || !self.addons.has_torrents(core, &title) { return None; }
+        self.torrent_url(core, &title.best_torrent().text(), host)
+    }
+
+    /// Keeps what was opened under a key.
+    fn opened_torrent(&self, core: &Core, key: &str, t: Torrent) {
+        let mut all = self.opened_torrents.lock().unwrap();
+        if all.get(key).is_some_and(|had| had.link == t.link && now_ms() - had.at < 60_000) { return; }
+        all.insert(key.to_string(), Torrent { at: now_ms(), ..t });
+        if all.len() > OPENED_KEPT {
+            let mut times: Vec<i64> = all.values().map(|t| t.at).collect();
+            times.sort_unstable();
+            let oldest = times[times.len() - OPENED_KEPT];
+            all.retain(|_, t| t.at >= oldest);
+        }
+        let file = core.api.dir.join(OPENED);
+        let tmp = file.with_extension("json.tmp");
+        if serde_json::to_vec(&*all).is_ok_and(|b| std::fs::write(&tmp, b).is_ok()) {
+            if let Err(e) = std::fs::rename(&tmp, &file) { eprintln!("torrents: not kept for the next start: {e}"); }
+        }
     }
 
     /// POST /api/save: the server fetches a source into its library. Returns the library item's id.
     pub(super) fn save(&self, core: &Core, ix: &Index, v: &Value) -> Result<String, String> {
         let library = core.library.as_ref().ok_or("this server has no library")?;
         let key = v["key"].as_str().ok_or("no key")?;
-        let url = if key.starts_with("tor:") {
+        let url = if key.starts_with("tor|") {
             let to = self.torrent_url(core, key, "127.0.0.1").ok_or("That torrent couldn't be opened")?;
             // Kept on disk, so without core's token, as a copy of your own is (saved_address).
             match to.strip_prefix(&core.link.local_url()) {
