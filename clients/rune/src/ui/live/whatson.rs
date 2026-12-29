@@ -4,12 +4,12 @@ use super::*;
 use crate::{prefs::Reminder, TvContextAction, TvFocusContext};
 use std::rc::Rc;
 
-const KINDS: [&str; 6] = ["Everything", "Films", "Shows", "News", "Documentary", "Kids"];
+const KINDS: [&str; 6] = ["Everything", "Movies", "Shows", "News", "Documentary", "Kids"];
 
-/// "1 h 40 min left, film", "11:05 am, film".
+/// "1 h 40 min left, movie", "11:05 am, movie".
 fn note(g: &Guide, x: &Prog, about: &About) -> String {
     let t = if x.1 <= g.now { return "Ended".into() } else if x.0 <= g.now { format!("{} left", length(x.1 - g.now)) } else { clock(x.0) };
-    if about.film { format!("{t}, film") } else { t }
+    if about.film { format!("{t}, movie") } else { t }
 }
 
 fn backdrop(a: &About) -> Option<String> { a.art.as_ref().and_then(|a| a.backdrop.clone().or(a.poster.clone())) }
@@ -120,13 +120,13 @@ fn sections(g: &Guide) -> Vec<(String, Option<String>, Vec<usize>, bool)> {
     let mut out = match g.kind {
         1 => {
             let film = |i: &usize| g.programmes(*i).iter().any(|x| x.1 > g.now && x.0 < g.now + 3 * HOUR && g.about(x).film);
-            vec![(title, None, lead.iter().copied().filter(film).collect(), mine), ("Good films on other channels".into(), Some("Rated 7 or higher".into()), g.good_films(), false)]
+            vec![(title, None, lead.iter().copied().filter(film).collect(), mine), ("Good movies on other channels".into(), Some("Rated 7 or higher".into()), g.good_films(), false)]
         }
         2 => vec![(title, None, lead.iter().copied().filter(|&i| g.programmes(i).iter().any(|x| x.1 > g.now && !g.about(x).film)).collect(), mine)],
         3 => vec![("News".into(), None, g.tv.news.clone(), false)],
         4 => vec![("Documentary".into(), None, g.tv.documentary.clone(), false)],
         5 => vec![("Kids".into(), None, g.tv.kids.clone(), false)],
-        _ => vec![(title, None, lead.clone(), mine), main(g.tv.main.clone()), ("Good films on other channels".into(), Some("Rated 7 or higher".into()), g.good_films().into_iter().take(2).collect(), false)],
+        _ => vec![(title, None, lead.clone(), mine), main(g.tv.main.clone()), ("Good movies on other channels".into(), Some("Rated 7 or higher".into()), g.good_films().into_iter().take(2).collect(), false)],
     };
     // The first stays even when it's empty: it's where channels are chosen.
     let mut n = 0;
@@ -282,7 +282,7 @@ fn programme(s: &State, p: Page, card: usize, x: &Prog, shown: &[usize]) -> El {
     let mut b = panel(p);
     if let Some(src) = backdrop(&about) { b = b.child(frame(s, Some(&src), wide, (wide * 0.5625).floor(), 10.0)); }
     let year = about.art.as_ref().and_then(|a| a.year).filter(|_| about.film);
-    let kind = match (about.film, year) { (true, Some(y)) => format!("Film, {y}. "), (true, None) => "Film. ".into(), _ => String::new() };
+    let kind = match (about.film, year) { (true, Some(y)) => format!("Movie, {y}. "), (true, None) => "Movie. ".into(), _ => String::new() };
     let on = if live { format!("{kind}On {} until {}", cd.name, clock(x.1)) } else { format!("{kind}On {} at {}", cd.name, clock(x.0)) };
     b = b.child(row().w_full().gap(12.0).items_center().child(label(x.2.clone(), 25.0, 700.0, c(INK)).wrap().max_lines(3).grow(1.0).shrink()).children(cd.logo.is_some().then(|| mark(s, &cd.logo, &cd.name, 48.0, 42.0, 13.0))))
         .child(label(on, 14.0, 400.0, c(DIM)).wrap());
@@ -309,7 +309,7 @@ fn programme(s: &State, p: Page, card: usize, x: &Prog, shown: &[usize]) -> El {
         b = add(b, "prog-remind", if set { "Reminder set".into() } else { "Remind me".into() }, format!("At {}, {}", clock(x.0), crate::notices::told_where(s, true)), Box::new(move |s, tx| { s.toggle_reminder(r.clone()); tx.instant(); }));
     }
     if let Some(open) = own_title(&about) {
-        let (title, sub) = if about.film { ("Play from Movies", "You have this film") } else { ("Open in Shows", "You have this show") };
+        let (title, sub) = if about.film { ("Play from Movies", "You have this movie") } else { ("Open in Shows", "You have this show") };
         b = add(b, "prog-have", title.into(), sub.into(), Box::new(move |s, tx| s.open_card(open.clone(), tx)));
     }
     if let Some(n) = g.programmes(card).iter().find(|n| n.0 >= x.1 - MIN) {

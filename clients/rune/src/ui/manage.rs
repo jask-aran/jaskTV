@@ -120,7 +120,7 @@ impl State {
         #[cfg(windows)]
         if !self.manage.server {
             let mut o = rune::FileDialogOptions::new().add_to_recent(false).confirm_label("Use this folder");
-            o.title = if kind == "shows" { "Which folder are your TV shows in?" } else { "Which folder are your films in?" }.into();
+            o.title = if kind == "shows" { "Which folder are your TV shows in?" } else { "Which folder are your movies in?" }.into();
             return _tx.open_folder(o, move |s: &mut State, r, _| match r {
                 Ok(Some(p)) => s.manage("folder", json!({ "path": p.display().to_string(), "kind": kind })),
                 Ok(None) => {}
@@ -252,7 +252,7 @@ pub(super) fn now_line(s: &State) -> Option<String> { s.manage.state().filter(|v
 
 fn counted(v: &Value) -> String {
     let (files, matched) = (v["files"].as_i64().unwrap_or(0), v["matched"].as_i64().unwrap_or(0));
-    match files { 0 => "No films or shows yet".into(), 1 => "1 file".into(), _ if matched == files => format!("{files} files, all identified"), _ => format!("{files} files, {matched} identified") }
+    match files { 0 => "No movies or shows yet".into(), 1 => "1 file".into(), _ if matched == files => format!("{files} files, all identified"), _ => format!("{files} files, {matched} identified") }
 }
 
 pub(super) fn page(s: &State) -> Vec<El> {
@@ -270,7 +270,7 @@ pub(super) fn page(s: &State) -> Vec<El> {
             .child(choice("library-here", "This PC", !m.server, false)).child(choice("library-server", name, m.server, true))));
     }
     if here["app"] == true && here["folders_here"] != true && server.is_none() {
-        out.push(card(vec![setting("Your own films and shows", Some("They live on a computer: open jaskTV there and add their folders, or connect a home server."),
+        out.push(card(vec![setting("Your own movies and shows", Some("They live on a computer: open jaskTV there and add their folders, or connect a home server."),
             button("library-to-server", "Home server", |s, tx| s.show_settings_page(Some(settings::Page::Server), tx)))]));
         return out;
     }
@@ -287,7 +287,7 @@ pub(super) fn page(s: &State) -> Vec<El> {
 pub(super) fn nameless(s: &State) -> Option<El> { s.manage.here.as_ref().filter(|v| v["tmdb"] == false && v["matched"].as_i64() < v["files"].as_i64()).map(|_| el().w_full().max_w(640.0).child(card(vec![needs_key()]))) }
 
 fn needs_key() -> El {
-    setting("Films and shows can’t be identified yet", Some("That needs a TMDB key, which is free"), button("library-tmdb", "Add a key", |s, tx| s.open_settings(settings::Page::Sources, tx)))
+    setting("Movies and shows can’t be identified yet", Some("That needs a TMDB key, which is free"), button("library-tmdb", "Add a key", |s, tx| s.open_settings(settings::Page::Sources, tx)))
 }
 
 /// What the look through the folders is at, while it goes on.
@@ -314,10 +314,10 @@ pub(super) fn begin(s: &State) -> El {
             .child(main_or_plain(have.is_empty(), key, if have.is_empty() { "Choose folder" } else { "Add another" }, move |s, tx| s.choose_folder(kind, tx)))
     };
     let mut out = col().key("library-begin").w_full().max_w(640.0).pt(28.0).gap(18.0)
-        .child(col().w_full().gap(6.0).child(label("Add your films and shows", 24.0, 700.0, c(INK)).wrap())
+        .child(col().w_full().gap(6.0).child(label("Add your movies and shows", 24.0, 700.0, c(INK)).wrap())
             .child(label("Choose the folders they’re in, and jaskTV works out what each one is.", 14.0, 400.0, c(DIM)).wrap()));
     if let Some(n) = &m.note { out = out.child(label(n.clone(), 13.0, 500.0, c(0xFF9A8A)).wrap()); }
-    let mut rows = vec![place("movies", &icons::MOVIE, "Films", "begin-films"), place("shows", &icons::TV, "TV shows", "begin-shows")];
+    let mut rows = vec![place("movies", &icons::MOVIE, "Movies", "begin-films"), place("shows", &icons::TV, "TV shows", "begin-shows")];
     if v["tmdb"] == false { rows.push(needs_key()); }
     if let Some(at) = &m.folder { rows.push(choosing(s, at)); }
     out = out.child(card(rows));
@@ -347,7 +347,7 @@ pub(super) fn this_pc(s: &State) -> Vec<El> {
     let mut rows: Vec<El> = Vec::new();
     for of in lists.chunk_by(|a, b| a["playlist"] == b["playlist"]) {
         let one = |what: &str| of.iter().find(|l| l["what"] == what);
-        let parts: Vec<String> = ["channels", "films", "shows"].iter().filter_map(|w| Some(format!("{} {w}", thousands(one(w)?["items"].as_i64().filter(|n| *n > 0)?)))).collect();
+        let parts: Vec<String> = [("channels", "channels"), ("films", "movies"), ("shows", "shows")].iter().filter_map(|(w, name)| Some(format!("{} {name}", thousands(one(w)?["items"].as_i64().filter(|n| *n > 0)?)))).collect();
         let last = of.iter().filter_map(|l| l["fetched"].as_i64()).max().unwrap_or(0);
         let mut says = if parts.is_empty() { "Nothing from it yet".to_string() } else { format!("{}. Updated {}.", parts.join(", "), since(last)) };
         if let Some(e) = of.iter().find_map(|l| l["error"].as_str()) { says = format!("{says} The last try didn’t work: {e}"); }
@@ -357,7 +357,7 @@ pub(super) fn this_pc(s: &State) -> Vec<El> {
         rows.push(setting("Get them again now", Some("They’re kept up to date on their own"), button("lists-now", "Refresh", |s, _| s.manage("refresh-lists", json!({})))));
         out.push(section("Playlists", rows));
     }
-    let known: Vec<El> = [("films", "Films"), ("shows", "TV shows")].iter().filter_map(|(k, name)| {
+    let known: Vec<El> = [("films", "Movies"), ("shows", "TV shows")].iter().filter_map(|(k, name)| {
         let p = &v[*k];
         let (all, matched) = (p["checked"].as_i64().filter(|n| *n > 0)?, p["matched"].as_i64()?);
         Some(setting(name, Some(&if p["now"]["active"] == true { "Looking at new ones now".to_string() } else { format!("{} of {} are known to TMDB", thousands(matched), thousands(all)) }), value(format!("{}%", matched * 100 / all))))
@@ -366,7 +366,7 @@ pub(super) fn this_pc(s: &State) -> Vec<El> {
     out.push(torrents(s, v));
     out.push(codes(s, v));
     let mut space: Vec<El> = v["space"].as_array().into_iter().flatten().filter_map(|x| {
-        let name = match str_of(x, "what") { "pictures" => "Posters and pictures", "details" => "Details of films and shows", "lists" => "Playlists and guides", "torrents" => "Torrents", _ => return None };
+        let name = match str_of(x, "what") { "pictures" => "Posters and pictures", "details" => "Details of movies and shows", "lists" => "Playlists and guides", "torrents" => "Torrents", _ => return None };
         Some(setting(name, None, value(bytes_text(x["bytes"].as_f64()?))))
     }).collect();
     if let Some(free) = v["free"].as_f64() { space.push(setting("Free on this disk", None, value(bytes_text(free)))); }
@@ -418,7 +418,7 @@ fn folders(s: &State, v: &Value) -> El {
     let m = &s.manage;
     let list = v["folders"].as_array().map(Vec::as_slice).unwrap_or_default();
     let mut rows: Vec<El> = list.iter().map(|f| {
-        let (path, kind) = (str_of(f, "path").to_string(), if f["kind"] == "shows" { "TV shows" } else { "Films" });
+        let (path, kind) = (str_of(f, "path").to_string(), if f["kind"] == "shows" { "TV shows" } else { "Movies" });
         let id = format!("folder:{path}");
         if s.settings_remove.as_deref() == Some(id.as_str()) {
             return setting(&format!("Stop using {path}?"), Some("Its files stay where they are"), row().gap(8.0)
@@ -434,10 +434,10 @@ fn folders(s: &State, v: &Value) -> El {
     }).collect();
     match &m.folder {
         Some(at) => rows.push(choosing(s, at)),
-        None if cfg!(windows) && !m.server => rows.push(setting(if list.is_empty() { "No folders yet" } else { "Another folder" }, list.is_empty().then_some("Films and shows in it join the rest of jaskTV"), row().gap(8.0)
-            .child(main_or_plain(list.is_empty(), "folder-add-films", "Add films", |s, tx| s.choose_folder("movies", tx)))
+        None if cfg!(windows) && !m.server => rows.push(setting(if list.is_empty() { "No folders yet" } else { "Another folder" }, list.is_empty().then_some("Movies and shows in it join the rest of jaskTV"), row().gap(8.0)
+            .child(main_or_plain(list.is_empty(), "folder-add-films", "Add movies", |s, tx| s.choose_folder("movies", tx)))
             .child(main_or_plain(list.is_empty(), "folder-add-shows", "Add TV shows", |s, tx| s.choose_folder("shows", tx))))),
-        None => rows.push(setting(if list.is_empty() { "No folders yet" } else { "Another folder" }, list.is_empty().then_some("Films and shows in it join the rest of jaskTV"),
+        None => rows.push(setting(if list.is_empty() { "No folders yet" } else { "Another folder" }, list.is_empty().then_some("Movies and shows in it join the rest of jaskTV"),
             main_or_plain(list.is_empty(), "folder-add", "Add a folder", |s, _| s.open_folder(String::new())))),
     }
     if !list.is_empty() {
@@ -472,7 +472,7 @@ fn choosing(s: &State, at: &Value) -> El {
     if at["more"] == true { list = list.child(small("There are more. Type the rest of the address above.").px(10.0).py(6.0)); }
     let tall = (inside.len() as f32 + 1.0) * if compact() { 45.0 } else { 35.0 };
     let mut out = col().w_full().gap(10.0)
-        .child(row().w_full().gap(10.0).items_center().child(text_field(&s.manage.path, "folder-path", if s.manage.server { "Folder on the server" } else { r"D:\Films or \\nas\films" }, |s| &mut s.manage.path))
+        .child(row().w_full().gap(10.0).items_center().child(text_field(&s.manage.path, "folder-path", if s.manage.server { "Folder on the server" } else { r"D:\Movies or \\nas\movies" }, |s| &mut s.manage.path))
             .child(button("folder-go", "Open", |s, _| { let p = s.manage.path.text.clone(); s.open_folder(p) })))
         .child(if tall > 260.0 { col().key("folder-list").w_full().h(260.0).scroll(ScrollSpec::default()).child(list) } else { list });
     let use_as = |key: &'static str, name: &str, kind: &'static str| { let path = path.clone();
@@ -482,7 +482,7 @@ fn choosing(s: &State, at: &Value) -> El {
         let n = at["videos"].as_i64().unwrap_or(0);
         let name = path.trim_end_matches(['\\', '/']).rsplit(['\\', '/']).next().unwrap_or(&path).to_string();
         out = out.child(small(match n { 0 => format!("What’s in {name}?"), 1 => format!("What’s in {name}? It has 1 video, not counting its folders."), n => format!("What’s in {name}? It has {n} videos, not counting its folders.") }));
-        end = end.child(use_as("folder-films", "Films", "movies")).child(use_as("folder-shows", "TV shows", "shows"));
+        end = end.child(use_as("folder-films", "Movies", "movies")).child(use_as("folder-shows", "TV shows", "shows"));
     }
     inset(out.child(end.child(button("folder-cancel", "Cancel", |s, _| { s.manage.folder = None; s.manage.note = None; }))))
 }
@@ -518,7 +518,7 @@ fn opened(s: &State, show: bool, known: bool, w: f32) -> El {
     if parts.is_empty() { return out.child(small("None of its files are in jaskTV’s own folders.")); }
     let here = cfg!(windows) && !m.server;
     let first = parts.first().and_then(|p| p["files"][0]["path"].as_str()).unwrap_or("").to_string();
-    let mut acts = row().w_full().flex_wrap().gap(8.0).child(button("title-fix", if !known { "Choose what it is" } else if show { "Not this show?" } else { "Not this film?" }, |s, _| s.fix_all()));
+    let mut acts = row().w_full().flex_wrap().gap(8.0).child(button("title-fix", if !known { "Choose what it is" } else if show { "Not this show?" } else { "Not this movie?" }, |s, _| s.fix_all()));
     if here { acts = acts.child(button("title-folder", "Show in folder", move |s, _| s.show_in_folder(&first, false))); }
     // Each copy of a film has its own, beside it.
     if show || parts.len() == 1 { out = out.child(acts); }
@@ -540,7 +540,7 @@ fn opened(s: &State, show: bool, known: bool, w: f32) -> El {
             if !show && parts.len() > 1 {
                 let (id, path) = (str_of(p, "id").to_string(), str_of(f, "path").to_string());
                 if here { line = line.child(button(format!("copy-folder-{id}"), "Show in folder", move |s, _| s.show_in_folder(&path, false))); }
-                line = line.py(4.0).child(button(format!("copy-fix-{id}"), "Not this film?", move |s, _| s.start_fix(Some(&id))));
+                line = line.py(4.0).child(button(format!("copy-fix-{id}"), "Not this movie?", move |s, _| s.start_fix(Some(&id))));
             }
             lines = lines.child(line);
         }
@@ -551,10 +551,10 @@ fn opened(s: &State, show: bool, known: bool, w: f32) -> El {
 
 /// Choosing what something is, from TMDB's films or shows by that name.
 fn fixing(s: &State, fix: &Fix, w: f32) -> El {
-    let mut top = row().w_full().gap(10.0).items_center().child(text_field(&s.manage.name, "fix-name", if fix.show { "Name of the show" } else { "Name of the film" }, |s| &mut s.manage.name))
+    let mut top = row().w_full().gap(10.0).items_center().child(text_field(&s.manage.name, "fix-name", if fix.show { "Name of the show" } else { "Name of the movie" }, |s| &mut s.manage.name))
         .child(button("fix-search", "Search", |s, _| s.find_match()));
     if w > 420.0 { top = top.child(button("fix-cancel", "Cancel", |s, _| s.manage.fix = None)); }
-    let mut out = col().w_full().gap(14.0).child(label(if fix.show { "Which show is it?" } else { "Which film is it?" }, 14.0, 600.0, c(INK))).child(top);
+    let mut out = col().w_full().gap(14.0).child(label(if fix.show { "Which show is it?" } else { "Which movie is it?" }, 14.0, 600.0, c(INK))).child(top);
     if fix.manual {
         let ids = fix.ids.clone();
         out = out.child(row().w_full().gap(12.0).items_center().child(small("You chose what it is now.").shrink()).child(button("fix-undo", "Let jaskTV choose", move |s, _| { s.manage.fix = None; s.manage("unmatch", json!({ "ids": ids })); })));

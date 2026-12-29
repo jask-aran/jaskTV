@@ -531,7 +531,7 @@ impl Library {
         // An error page sent as if it were the film.
         let kind = response.header("Content-Type").unwrap_or("").to_ascii_lowercase();
         if ["text/html", "application/json", "text/xml", "application/xml"].iter().any(|t| kind.starts_with(t)) {
-            return refused("The source answered with a page, not the film.".into());
+            return refused("The source answered with a page, not the movie.".into());
         }
         let length: u64 = response.header("Content-Length").and_then(|l| l.parse().ok()).unwrap_or(0);
         // The rest has to be of the same file, from where this one ends.
@@ -543,7 +543,7 @@ impl Library {
         // The whole of it again, from a source that doesn't send parts: what is here already is read past, not thrown away.
         let mut skip = if have > 0 && !resumed && length > have && length == item.size { have } else { 0 };
         if have > 0 && !resumed && skip == 0 && length <= have && response.header("Content-Length").is_some() {
-            return refused("The source didn't send the rest of the film.".into());
+            return refused("The source didn't send the rest of the movie.".into());
         }
         if name.is_empty() {
             name = file_name(

@@ -237,7 +237,7 @@ fn a_page_has_its_parts_in_order_with_tmdbs_seasons() {
     let a = r.anime(move |q| { count.fetch_add(1, Ordering::SeqCst); anilist(q) });
     let v = a.page(true, 95479, || tmdb("tv/95479", ""));
     let parts: Vec<_> = v["parts"].as_array().unwrap().iter().map(|p| (p["title"].as_str().unwrap(), p["kind"].as_str().unwrap(), p["here"] == true, p["season"]["from"].as_i64(), p["season"]["to"].as_i64())).collect();
-    assert_eq!(parts, [("JUJUTSU KAISEN", "Series", true, Some(1), Some(24)), ("JUJUTSU KAISEN 0", "Film", false, None, None), ("JUJUTSU KAISEN Season 2", "Series", true, Some(25), Some(47))]);
+    assert_eq!(parts, [("JUJUTSU KAISEN", "Series", true, Some(1), Some(24)), ("JUJUTSU KAISEN 0", "Movie", false, None, None), ("JUJUTSU KAISEN Season 2", "Series", true, Some(25), Some(47))]);
     assert_eq!((&v["before"], &v["after"], &v["studio"], &v["score"], &v["parts"][1]["tmdb"]), (&json!([131573]), &json!([]), &json!("A Studio"), &json!(84), &json!({ "show": false, "id": 810693 })));
     assert_eq!(v["next"], Value::Null);
     let asks = asked.load(Ordering::SeqCst);

@@ -196,7 +196,7 @@ fn answer(all: &[Value], seeds: &[i64], rows: &HashMap<i64, Row>, title: Option<
             None => Value::Null,
         };
         json!({ "id": id(m), "title": names::titles(m).first(), "names": names(m), "main": line.contains(&id(m)), "here": here(m),
-            "kind": match m["format"].as_str().unwrap_or("") { "TV" => "Series", "MOVIE" => "Film", "OVA" => "OVA", "ONA" => "ONA", "TV_SHORT" => "Shorts", _ => "Special" },
+            "kind": match m["format"].as_str().unwrap_or("") { "TV" => "Series", "MOVIE" => "Movie", "OVA" => "OVA", "ONA" => "ONA", "TV_SHORT" => "Shorts", _ => "Special" },
             "tmdb": rows.get(&id(m)).map(|r| json!({ "show": r.show, "id": r.tmdb })), "season": season,
             "episodes": m["episodes"], "minutes": m["duration"], "start": date(&m["startDate"]), "end": date(&m["endDate"]),
             "status": match m["status"].as_str().unwrap_or("") { "RELEASING" | "HIATUS" => "airing", "FINISHED" => "finished", _ => "upcoming" },

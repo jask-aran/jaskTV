@@ -152,7 +152,7 @@ fn menu(g: Option<&serde_json::Value>) -> (Vec<TrayItem>, String) {
         for p in g["playing"].as_array().into_iter().flatten() { items.push(line(format!("{} is playing {}", p["on"].as_str().unwrap_or("A device"), p["title"].as_str().unwrap_or("something")))); }
         items.push(line(match (g["looking"].as_str(), g["files"].as_i64().unwrap_or(0)) {
             (Some(l), _) if !l.is_empty() => l.to_string(),
-            (_, 0) => "No films or shows of your own".into(),
+            (_, 0) => "No movies or shows of your own".into(),
             (_, 1) => "1 file in your library".into(),
             (_, n) => format!("{n} files in your library"),
         }));

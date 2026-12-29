@@ -2870,7 +2870,7 @@ fn watchlist_card(s: &State, card: &Card, width: f32, key: String, line: Option<
 }
 
 /// What the search box says while it's empty: one search, the same from every page.
-const SEARCH_WORDS: &str = "Films, shows, channels, games";
+const SEARCH_WORDS: &str = "Movies, shows, channels, games";
 
 /// A search's results are up, whichever page it was asked from.
 pub(crate) fn searching(s: &State) -> bool { s.open.is_empty() && (s.results.is_some() || !s.searched.is_empty() || tv_finding(s)) }
@@ -3059,7 +3059,7 @@ pub(crate) fn server_labels(s: &State) -> (&str, String) {
         ServerState::Connected(server) => (&server.name, match server.library {
             Some((0, 0)) => "Empty library".into(),
             Some((films, shows)) => if films > 0 && shows > 0 { format!("{films}+{shows} titles") }
-                else { format!("{films} film{} · {shows} show{}", if films == 1 { "" } else { "s" }, if shows == 1 { "" } else { "s" }) },
+                else { format!("{films} movie{} · {shows} show{}", if films == 1 { "" } else { "s" }, if shows == 1 { "" } else { "s" }) },
             None => "Connected".into(),
         }),
     }
@@ -4975,7 +4975,7 @@ fn search_page(s: &State, w: f32) -> El {
     let has = |kind: u8| match kind { FIND_FILMS => results.iter().any(|x| !x.show), FIND_SHOWS => results.iter().any(|x| x.show), FIND_CHANNELS => channels > 0, FIND_GAMES => games > 0, FIND_PEOPLE => people > 0, _ => true };
     if results.is_empty() && games + channels + people == 0 { return page.child(words(format!("Nothing matches “{q}”"))); }
     // Only the kinds there are. One picked for the last words stays while these have none, so there is a way off it.
-    let kinds = [(FIND_ALL, "All"), (FIND_FILMS, "Films"), (FIND_SHOWS, "Shows"), (FIND_CHANNELS, "Channels"), (FIND_GAMES, "Games"), (FIND_PEOPLE, "People")];
+    let kinds = [(FIND_ALL, "All"), (FIND_FILMS, "Movies"), (FIND_SHOWS, "Shows"), (FIND_CHANNELS, "Channels"), (FIND_GAMES, "Games"), (FIND_PEOPLE, "People")];
     let mut chips = row().gap(8.0).items_center().scroll_x().pl(inset).pr(right_pad()).py(if on_tv() { TV_RING_ROW_PY } else { 0.0 })
         .children(kinds.into_iter().filter(|(k, _)| has(*k) || s.search_type == *k).map(|(k, name)| chip(format!("search-type-{k}"), name, s.search_type == k).tv().on_press(move |s: &mut State| s.search_type = k)));
     if s.search_type <= FIND_SHOWS && (s.search_scope == 1 || results.iter().any(|x| x.owned)) {
@@ -5014,9 +5014,9 @@ fn search_page(s: &State, w: f32) -> El {
                     let cards = going.iter().enumerate().map(|(n, item)| continue_card(s, item, each, watching_key(item, n), Some(line), false)).collect();
                     page = page.child(col().key(line).w_full().gap(8.0).child(el().pl(inset).pr(right_pad()).child(section_title("Continue watching"))).child(carousel_keys(s, "found-watching-row".into(), keys, cards)));
                 }
-                if !top.is_empty() { page = page.child(col().w_full().gap(8.0).child(el().pl(inset).pr(right_pad()).child(section_title("Films and shows"))).child(card_grid(s, top.clone(), w, "search"))); }
+                if !top.is_empty() { page = page.child(col().w_full().gap(8.0).child(el().pl(inset).pr(right_pad()).child(section_title("Movies and shows"))).child(card_grid(s, top.clone(), w, "search"))); }
             }
-            if !rest.is_empty() { page = page.child(col().w_full().gap(8.0).child(el().pl(inset).pr(right_pad()).child(section_title("More films and shows"))).child(card_grid(s, rest, w, "search-more"))); }
+            if !rest.is_empty() { page = page.child(col().w_full().gap(8.0).child(el().pl(inset).pr(right_pad()).child(section_title("More movies and shows"))).child(card_grid(s, rest, w, "search-more"))); }
             page
         }
         _ => {

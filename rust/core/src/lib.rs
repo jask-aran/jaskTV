@@ -2587,7 +2587,7 @@ impl Core {
         };
         for (label, part, scan, checked_key, matched_key) in [
             (
-                "Film",
+                "Movie",
                 "films",
                 "film_scan",
                 "films_checked",

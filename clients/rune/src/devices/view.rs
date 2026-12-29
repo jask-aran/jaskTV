@@ -146,7 +146,7 @@ fn screens(s: &State, short: bool) -> Option<El> {
     let page = d.screens["page"].as_str()?;
     let direct = page.trim_start_matches("http://").to_string();
     let (shown, address, or) = if d.screens["short"] == true { let short = format!("{}/tv", crate::net::SITE); (short.clone(), format!("https://{short}"), Some(format!("Or {direct}"))) } else { (direct, page.to_string(), None) };
-    let about = if short { "Open this address in its browser, on the same Wi-Fi." } else { "Open this address in the browser of a TV, laptop or tablet on the same Wi-Fi. It then shows up in this list, and you can play films on it from here." };
+    let about = if short { "Open this address in its browser, on the same Wi-Fi." } else { "Open this address in the browser of a TV, laptop or tablet on the same Wi-Fi. It then shows up in this list, and you can play movies on it from here." };
     let box_ = row().key("devices-page-copy").w_full().h(if phone { 50.0 } else { 44.0 }).pl(14.0).pr(6.0).gap(10.0).radius(if phone { 16.0 } else { 12.0 }).items_center().fill(white(0.07))
         .child(label(shown, if phone { 15.0 } else { 14.0 }, 600.0, Color::WHITE).truncate().grow(1.0).shrink());
     // A TV has nowhere to paste it.

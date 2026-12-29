@@ -72,7 +72,7 @@ mod tests {
     /// The ring is there while something goes on, opens a list of it, and Home says a new device is being set up.
     #[test]
     fn a_new_device_says_what_it_is_getting() {
-        let films = SyncJob { title: "Films".into(), from: "DESKTOP".into(), detail: "41 MB".into(), progress: Some(0.52), seconds: 65 };
+        let films = SyncJob { title: "Movies".into(), from: "DESKTOP".into(), detail: "41 MB".into(), progress: Some(0.52), seconds: 65 };
         assert_eq!(about(&films), "from DESKTOP · 41 MB · 52% · 1m 5s");
         let mut rt = runtime(|s| s.syncing = Syncing { jobs: vec![films], settling: true, ..Default::default() });
         assert!(rt.state.syncing.busy() && rt.presented("settling").is_some() && rt.presented("syncing-panel").is_none());

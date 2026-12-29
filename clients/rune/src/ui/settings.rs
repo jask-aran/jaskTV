@@ -293,7 +293,7 @@ fn devices(s: &State) -> Option<El> {
 // ---- Playlists & services ----------------------------------------------------------------------------------------
 
 fn sources(s: &State) -> Vec<El> {
-    vec![section("Playlists", playlists(s)), section("Jellyfin", jellyfin(s)), section("Stremio add-ons", addons(s)), section("Film and show details", keys(s))]
+    vec![section("Playlists", playlists(s)), section("Jellyfin", jellyfin(s)), section("Stremio add-ons", addons(s)), section("Movie and show details", keys(s))]
 }
 
 fn playlists(s: &State) -> Vec<El> {
@@ -358,10 +358,10 @@ fn addons(s: &State) -> Vec<El> {
     if !known.is_empty() {
         const SIZES: [u64; 5] = [0, 5, 15, 30, 60];
         let largest = s.addons.as_ref().map_or(0, |a| a.largest_gb);
-        rows.push(setting_choice("Largest film", Some("What Play picks by itself. Episodes: half of it"), segmented("addon-largest", &["Any", "5 GB", "15 GB", "30 GB", "60 GB"],
+        rows.push(setting_choice("Largest movie", Some("What Play picks by itself. Episodes: half of it"), segmented("addon-largest", &["Any", "5 GB", "15 GB", "30 GB", "60 GB"],
             SIZES.iter().rposition(|n| *n <= largest).unwrap_or(0), |s, i, _| s.addon_action("limit", serde_json::json!({ "gb": SIZES[i] })))));
     }
-    rows.push(setting(if known.is_empty() { "No add-ons yet" } else { "Another add-on" }, Some("Its streams are offered on each film and episode"), opener("addon", s, "Add")));
+    rows.push(setting(if known.is_empty() { "No add-ons yet" } else { "Another add-on" }, Some("Its streams are offered on each movie and episode"), opener("addon", s, "Add")));
     if s.settings_form == Some("addon") {
         rows.push(inset(col().w_full().gap(8.0)
             .child(row().w_full().child(text_field(&s.addon_edit, "addon-address", "https://…/manifest.json", |s| &mut s.addon_edit)))
@@ -387,7 +387,7 @@ fn jellyfin(s: &State) -> Vec<El> {
     let open = s.settings_form == Some("jellyfin");
     let mut add = row().gap(8.0);
     if !known.is_empty() && !open { add = add.child(button("jellyfin-refresh", "Refresh", |s, _| s.jellyfin_action("refresh"))); }
-    rows.push(setting(if known.is_empty() { "Your Jellyfin server" } else { "Another server" }, Some("Its films and shows join your library"), add.child(opener("jellyfin", s, "Connect"))));
+    rows.push(setting(if known.is_empty() { "Your Jellyfin server" } else { "Another server" }, Some("Its movies and shows join your library"), add.child(opener("jellyfin", s, "Connect"))));
     if let Some(code) = s.jellyfin_status.as_ref().and_then(|v| v["code"].as_str()) {
         rows.push(setting(&format!("Quick Connect code: {code}"), Some("Enter it in Jellyfin, where you’re signed in"), button("jellyfin-cancel", "Cancel", |s, _| s.jellyfin_action("quick-cancel"))));
     }
@@ -460,10 +460,10 @@ fn playback(s: &State) -> Vec<El> {
         ]));
         let phone = cfg!(target_os = "android") && !on_tv();
         #[allow(unused_mut)]
-        let mut kept = vec![setting_choice(if phone { "Memory for films on Wi-Fi" } else { "Memory for films" }, Some("More makes skipping instant further ahead and back. From the next film"), memory_choice(p, false))];
-        if phone { kept.push(setting_choice("Memory for films on mobile data", Some("Less uses less data when you stop early"), memory_choice(p, true))); }
+        let mut kept = vec![setting_choice(if phone { "Memory for movies on Wi-Fi" } else { "Memory for movies" }, Some("More makes skipping instant further ahead and back. From the next movie"), memory_choice(p, false))];
+        if phone { kept.push(setting_choice("Memory for movies on mobile data", Some("Less uses less data when you stop early"), memory_choice(p, true))); }
         #[cfg(windows)]
-        kept.push(setting("Disk cache", Some("Keeps what you stream on disk too, up to 4 GB a film"), toggle("disk-cache", p.disk_cache, |s, tx| s.set_prefs(|p| p.disk_cache = !p.disk_cache, tx))));
+        kept.push(setting("Disk cache", Some("Keeps what you stream on disk too, up to 4 GB a movie"), toggle("disk-cache", p.disk_cache, |s, tx| s.set_prefs(|p| p.disk_cache = !p.disk_cache, tx))));
         out.push(section("Loading ahead", kept));
     }
     out
@@ -584,7 +584,7 @@ fn server(s: &State) -> Vec<El> {
         #[allow(unused_mut)]
         let mut first = vec![manage::this_pc_line(s)];
         #[cfg(windows)]
-        first.push(setting("Share with your TV and phone", Some("They play this PC’s films and shows, and use it as their server"), toggle("share", s.prefs.share, |s, _| s.set_sharing(!s.prefs.share))));
+        first.push(setting("Share with your TV and phone", Some("They play this PC’s movies and shows, and use it as their server"), toggle("share", s.prefs.share, |s, _| s.set_sharing(!s.prefs.share))));
         out.push(card(first));
         #[cfg(windows)]
         out.push(when_closed(s));
@@ -621,8 +621,8 @@ fn about(s: &State) -> Vec<El> {
         let keys = format!("{} anywhere, or ?", shortcuts::key_of(shortcuts::Do::List));
         rows.push(setting("Keyboard shortcuts", Some(&keys), button("show-shortcuts", "Show", |s, _| s.keys.list = true)).key("about-keys"));
     }
-    if on_tv() { rows.push(setting("Remote", Some("Hold OK, or press Menu, for what else a film, episode or channel can do · In a film, ← → skip 10 s · In live TV, ↓ shows what else is on"), el()).key("about-remote")); }
-    else if phone_layout() { rows.push(setting("Touch", Some("Hold a film, episode or channel for what else it can do · Tap twice at the left or right of a film to skip 10 s"), el()).key("about-touch")); }
+    if on_tv() { rows.push(setting("Remote", Some("Hold OK, or press Menu, for what else a movie, episode or channel can do · In a movie, ← → skip 10 s · In live TV, ↓ shows what else is on"), el()).key("about-remote")); }
+    else if phone_layout() { rows.push(setting("Touch", Some("Hold a movie, episode or channel for what else it can do · Tap twice at the left or right of a movie to skip 10 s"), el()).key("about-touch")); }
     // TMDB asks for its sentence, the list for its licence.
     rows.push(setting("Titles and pictures", Some("TMDB. jaskTV uses the TMDB API but is not endorsed or certified by TMDB. More about anime: AniList, and anime-lists by Fribb (Open Database License)"), el()));
     let matching = s.matching.as_ref().map(|m| format!("{}\n{}", m.film_summary, m.show_summary));
