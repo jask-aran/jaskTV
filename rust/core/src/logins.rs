@@ -530,6 +530,19 @@ pub(crate) fn only_the_last(core: &Core, login: &str) -> bool {
     core.provider.last_count(login).0 == Some(1) && !LOGINS.state.lock().unwrap().just_ended(login, Instant::now()).is_empty()
 }
 
+/// Whether the provider can't be counting anything on `key`'s login, as far as is known: nobody is on it, and nothing of
+/// ours ended there lately. What it answers then is about the stream that was asked for.
+pub(crate) fn quiet(core: &Core, key: &str) -> bool {
+    let me = core.link.identity().map(|(id, _)| id).unwrap_or_default();
+    login_for(core, key).is_none_or(|(login, _)| nothing_counted(&login, &me))
+}
+
+fn nothing_counted(login: &Value, me: &str) -> bool {
+    let known = login["streams"] == 0 || (login["streams"].is_null() && login["new"] != true);
+    let others = login["ours"].as_array().is_some_and(|o| o.iter().any(|o| o["device"] != me));
+    known && !others && login["ended"].is_null() && login["justEnded"].as_u64().unwrap_or(0) == 0
+}
+
 /// How many players of ours are on `login` now, on any device.
 pub fn watching(login: &str) -> usize {
     let here = GATE.held().iter().filter(|h| h.login == login && h.kind.watched()).count();
@@ -1137,7 +1150,11 @@ mod tests {
         assert_eq!(says(json!(0), 0, &[]), "free");
         assert_eq!(says(json!(1), 0, &["tv"]), "ours");
         assert_eq!(says(Value::Null, 1, &[]), "unknown");
+        let quiet = |streams: Value, ended: u64, others: &[&str]| nothing_counted(&login(streams, ended, others), "me");
+        assert!(quiet(json!(0), 0, &[]) && quiet(Value::Null, 0, &[]));
+        assert!(!quiet(json!(1), 0, &[]) && !quiet(json!(0), 1, &[]) && !quiet(json!(0), 0, &["tv"]));
     }
+
     fn names(s: &State) -> Vec<String> {
         s.rows.get("a").into_iter().flatten().map(|r| format!("{} {:?} {}", r.device, r.open.kind, r.open.title)).collect()
     }

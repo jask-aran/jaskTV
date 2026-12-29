@@ -3200,12 +3200,17 @@ impl Api {
             .find(|h| h.field.equiv("Host"))
             .map(|h| h.value.as_str().to_string())
             .unwrap_or_else(|| "127.0.0.1".into());
+        // Why a live stream can't be played, for the player to say: "clip" or "nothing" is what's on it, "gone" when core has
+        // no address for it. A provider that is busy says so itself, to the player.
+        let mut why = "";
         let to = if key.starts_with("add|") {
             added.map(|(url, _)| url).or_else(|| self.torrent_instead(core, key, &host))
         } else if key.starts_with("live|") {
             // Its list of parts says at once when there's nothing on it. That is what the player asks for first anyway, so it
             // takes no second connection; a stream that has none isn't looked at here.
-            live::direct(core, key).filter(|url| !live_look::empty(core, &key["live|".len()..], url))
+            let url = live::direct(core, key);
+            why = url.as_ref().map_or(Some("gone"), |url| live_look::empty(core, &key["live|".len()..], url)).unwrap_or("");
+            url.filter(|_| why.is_empty())
         } else if key.starts_with("past|") {
             live_pages::past(core, key).map(|p| p.0)
         } else if key.starts_with("tor|") {
@@ -3235,7 +3240,13 @@ impl Api {
                 .with_header(
                     tiny_http::Header::from_bytes(&b"Cache-Control"[..], &b"no-store"[..]).unwrap(),
                 ),
-            None => tiny_http::Response::from_string("can't open that").with_status_code(404),
+            None => {
+                let reply = tiny_http::Response::from_string("can't open that").with_status_code(404);
+                match tiny_http::Header::from_bytes(&b"X-Why"[..], why.as_bytes()) {
+                    Ok(said) if !why.is_empty() => reply.with_header(said),
+                    _ => reply,
+                }
+            }
         };
         let _ = request.respond(reply);
     }
