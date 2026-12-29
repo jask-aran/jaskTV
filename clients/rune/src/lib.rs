@@ -7220,7 +7220,7 @@ struct OpenedCopy { copy: Option<String>, note: Option<String> }
 #[cfg(engine)]
 const STUCK: f64 = 25.0;
 #[cfg(engine)]
-const NEVER_BEGAN: f64 = 10.0;
+const NEVER_BEGAN: f64 = 6.0;
 
 fn update_checkpoint(p: &mut Play) {
     if p.is_live() || p.error.is_some() { return; }

@@ -66,10 +66,8 @@ pub fn media_key(url: &str) -> Option<&str> { url.split_once("k=").map(|(_, key)
 /// The address to play: where core's `/api/direct` leads, kept as it is when that says to play from it, and where the
 /// file is. The real address matters: its ending says whether it is a playlist of pieces. Asking takes no connection
 /// to the provider for longer than core needs to follow its redirect.
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
-pub fn resolve(url: &str) -> (String, Place) { find(url).unwrap_or_else(|_| (url.to_string(), Place::Internet)) }
-
-/// The same, but for a live stream core won't lead to, which an engine would only ask for again: "HTTP 409" while another
+///
+/// An error for a live stream core won't lead to, which an engine would only ask for again: "HTTP 409" while another
 /// device has the playlist's stream, or "HTTP 404" with nothing on it, and what core found ("HTTP 404: clip").
 pub fn find(url: &str) -> Result<(String, Place), String> {
     static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
@@ -91,7 +89,7 @@ pub fn find(url: &str) -> Result<(String, Place), String> {
     Ok((url.to_string(), match header("x-place") { Some("home") => Place::Home, Some("away") => Place::Away, _ => Place::Internet }))
 }
 
-/// `Location` acceptance for `resolve`: absolute http/https/rtsp kept (what the engines speak), root-relative resolved
+/// `Location` acceptance for `find`: absolute http/https/rtsp kept (what the engines speak), root-relative resolved
 /// against the server base, anything else (empty, other schemes) rejected in favour of the original address.
 fn normalize_redirect(original: &str, location: Option<&str>) -> String {
     let Some(loc) = location.filter(|l| !l.is_empty()) else { return original.to_string() };

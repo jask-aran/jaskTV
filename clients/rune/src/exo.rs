@@ -128,7 +128,7 @@ fn pretty_codec(raw: &str) -> String {
 /// strings sanitised of `|`/newlines by the host):
 /// `generation|posMs|durMs|bufMs|state|isPlaying|playWhenReady|firstFrame|videoW|videoH|hdr|rendered|
 /// dropped|fpsMilli|declaredFpsMilli|speedMilli|bytesLoaded|vBitrate|aBitrate|errorCode|
-/// errorText|videoCodec|audioCodec`
+/// errorText|videoCodec|audioCodec|ramBytes|ramLimit|black|heldFrom|heldTo|refusedWith`
 /// `state` is Media3 `Player.STATE_*` (1 idle, 2 buffering, 3 ready, 4 ended); `hdr` is
 /// 0 SDR, 1 HDR10/PQ, 2 HLG. `live` is false for the "waiting for my generation" default
 /// snapshot (the host still shows a previous item, or none, under this opener's generation).
@@ -166,6 +166,8 @@ struct Snapshot {
     /// Of a live stream in memory, from when to when it is held (ms, as `pos_ms`).
     held_from: i64,
     held_to: i64,
+    /// The status its last request was refused with, while it goes on asking by itself; 0 once one is answered.
+    refused: i32,
 }
 
 impl Default for Snapshot {
@@ -176,7 +178,7 @@ impl Default for Snapshot {
             video_w: 0, video_h: 0, hdr: 0, rendered: 0, dropped: 0,
             fps_milli: 0, declared_fps_milli: 0, speed_milli: 1000,
             bytes_loaded: 0, video_bitrate: 0, audio_bitrate: 0,
-            error_code: 0, error_text: String::new(), video_codec: String::new(), audio_codec: String::new(), ram: 0, ram_limit: 0, black: false, held_from: 0, held_to: 0,
+            error_code: 0, error_text: String::new(), video_codec: String::new(), audio_codec: String::new(), ram: 0, ram_limit: 0, black: false, held_from: 0, held_to: 0, refused: 0,
         }
     }
 }
@@ -217,6 +219,7 @@ impl Snapshot {
             black: flag(25),
             held_from: num(26),
             held_to: num(27),
+            refused: num(28) as i32,
             ..Default::default()
         };
         if !s.live {
@@ -287,12 +290,22 @@ fn snap_fps(f: f64) -> Option<f32> {
     ((best - f).abs() / best < 0.015).then_some(best as f32)
 }
 
+/// Whether a first picture has been waited for long enough, `open` seconds after it was asked for and `quiet` since
+/// anything came of it. A live stream has others to go to, and one that will play has mostly begun within three.
+fn too_slow(live: bool, open: f64, quiet: f64) -> bool { open > 20.0 || live && (open > 15.0 || open > 8.0 && quiet > 4.0) }
+
+/// A provider's word that its one connection is taken: waiting helps, and another of its streams doesn't.
+fn taken(status: i32) -> bool { matches!(status, 429 | 503 | 509) }
+
 pub struct Exo {
     /// Never pushed to (the picture lives in the host's SurfaceView); kept for the trait.
     surface: NativeSurface,
     generation: i32,
     start: f64,
     opened_at: Instant,
+    is_live: bool,
+    /// What had been read when that last changed (-1 before ExoPlayer has it).
+    came: Mutex<(i64, Instant)>,
     closed: Arc<AtomicBool>,
     want_playing: Arc<AtomicBool>,
     #[allow(dead_code)] // kept in step with mpv's volume atomic (the host applies it at open)
@@ -325,7 +338,9 @@ impl Exo {
             surface: NativeSurface::new(),
             generation,
             start,
-            opened_at: Instant::now(),
+            opened_at: Instant::now() + delay,
+            is_live: url_is_live(&url),
+            came: Mutex::new((-1, Instant::now() + delay)),
             closed: Arc::new(AtomicBool::new(false)),
             want_playing: Arc::new(AtomicBool::new(true)),
             volume: Arc::new(AtomicU32::new(prefs.volume.to_bits())),
@@ -351,9 +366,17 @@ impl Exo {
         std::thread::Builder::new().name("exo-open".into()).spawn(move || {
             std::thread::sleep(delay);
             if closed.load(Ordering::Acquire) { return; }
+            let is_live = url_is_live(&url);
+            let give_up = |why: String| {
+                matching.store(false, Ordering::Release);
+                *early.lock().unwrap() = Some(why);
+                if let Some(w) = &waker { w(); }
+            };
             // Find the real address first: HLS and DASH are told by its ending. is_live keys off the original. What was
             // kept of a film is enough to start on without, and leads to the rest by itself.
-            let (resolved, place) = if backend::kept(&url) { (url.clone(), Place::Internet) } else { backend::resolve(&url) };
+            let (resolved, place) = if backend::kept(&url) { (url.clone(), Place::Internet) } else {
+                match backend::find(&url) { Ok(found) => found, Err(why) => return give_up(why) }
+            };
             // The probe can take seconds: re-check closed/drop before opening anything, so a
             // user who already backed out never gets resurrected audio/overlay. (The Kotlin
             // tombstone covers the remaining race where close posts first anyway.)
@@ -365,15 +388,20 @@ impl Exo {
             // A live stream in pieces is kept as it comes, to go back in. Its list is asked for once either way; one that
             // can't be kept is ExoPlayer's to read, and to say what's wrong with.
             let mut address = resolved.clone();
-            if url_is_live(&url) && resolved.split('?').next().is_some_and(|p| p.ends_with(".m3u8")) {
+            let mut pieces = None;
+            if is_live && resolved.split('?').next().is_some_and(|p| p.ends_with(".m3u8")) {
                 let store = Arc::new(crate::live_store::LiveStore::open(&resolved, USER_AGENT, (u64::from(memory.0) << 20).saturating_sub(backend::QUEUES)));
                 *live.lock().unwrap() = Some(store.clone());
-                if store.ready(Duration::from_secs(12)) { address = crate::android::play_live(&store, memory); } else { *live.lock().unwrap() = None; }
+                let ready = store.ready(Duration::from_secs(8));
+                if ready { address = crate::android::play_live(&store, memory); } else { *live.lock().unwrap() = None; }
                 if closed.load(Ordering::Acquire) { *live.lock().unwrap() = None; crate::android::drop_films(); return; }
+                // Still being asked: ExoPlayer would ask over a second connection, which the provider may not allow.
+                if !ready && store.unanswered() { return give_up("5XX: open timed out".into()); }
+                if ready { pieces = Some(Arc::downgrade(&store)); }
             }
             let opened = crate::android::exo_open(
                 generation, &address, USER_AGENT, (start.max(0.0) * 1000.0) as i64,
-                url_is_live(&url), audio_lang, subs_mode, "", fill,
+                is_live, audio_lang, subs_mode, "", fill,
             );
             match opened {
                 Ok(()) => {
@@ -387,7 +415,7 @@ impl Exo {
                     let left = STOPPED_GEN.load(Ordering::Acquire) == generation;
                     crate::android::exo_set_playing(generation, want.load(Ordering::Acquire) && !held && !left);
                     if held {
-                        match_frame_rate(&Matching { generation, url: &url, live: url_is_live(&url), closed: &closed, want: &want, volume: &volume, begin_at: &begin_at });
+                        match_frame_rate(&Matching { generation, url: &url, live: is_live, pieces, closed: &closed, want: &want, volume: &volume, begin_at: &begin_at });
                         matching.store(false, Ordering::Release);
                         if !closed.load(Ordering::Acquire) && want.load(Ordering::Acquire) && STOPPED_GEN.load(Ordering::Acquire) != generation {
                             crate::android::exo_set_playing(generation, true);
@@ -416,6 +444,11 @@ impl Exo {
             if at.elapsed() < Duration::from_millis(100) { return s.clone(); }
         }
         let s = Snapshot::parse(&crate::android::exo_snapshot(), self.generation);
+        {
+            let mut came = self.came.lock().unwrap();
+            let now = if s.live { s.bytes_loaded } else { -1 };
+            if came.0 != now { *came = (now, Instant::now()); }
+        }
         if s.live {
             // Checkpoint follows the shown position, except while a seek is in flight: the host
             // still reports the pre-seek position until the seek lands, and overwriting the seek
@@ -488,6 +521,8 @@ impl Drop for Exo {
 /// What `match_frame_rate` needs of the item being opened.
 struct Matching<'a> {
     generation: i32, url: &'a str, live: bool,
+    /// A live stream's own pieces, as they come.
+    pieces: Option<std::sync::Weak<crate::live_store::LiveStore>>,
     closed: &'a AtomicBool, want: &'a AtomicBool, volume: &'a AtomicU32, begin_at: &'a AtomicU64,
 }
 
@@ -496,6 +531,8 @@ struct Matching<'a> {
 /// so the display changes while the first seconds are still buffering, and a display that suits already costs nothing.
 /// A stream that can't be read that way (HLS) plays unseen and silent for the two seconds measuring its frames takes,
 /// then starts again from where it began. Runs on the open thread; the caller starts playback after it.
+/// Live TV never does: its rate is read from the first piece as that comes, and without one it starts half a second after
+/// its first picture, whatever the display is at.
 fn match_frame_rate(m: &Matching) {
     let known = KNOWN_RATES.lock().unwrap().iter().find(|(u, _)| u == m.url).map(|(_, fps)| *fps);
     let mut measuring = false;
@@ -503,7 +540,8 @@ fn match_frame_rate(m: &Matching) {
         let mut ready = 0;
         loop {
             if m.closed.load(Ordering::Acquire) { return None; }
-            match rate_step(&Snapshot::parse(&crate::android::exo_snapshot(), m.generation), ready) {
+            if let Some(fps) = m.pieces.as_ref().and_then(|p| p.upgrade()).and_then(|p| p.frame_rate()) { return Some(fps); }
+            match rate_step(&Snapshot::parse(&crate::android::exo_snapshot(), m.generation), ready, m.live) {
                 RateStep::Known(fps) => return Some(fps),
                 RateStep::GiveUp => return None,
                 RateStep::Loading => ready = 0,
@@ -552,12 +590,16 @@ enum RateStep {
 }
 
 /// Where finding the file's rate has got to, `ready` steps after it was buffered enough to play.
-fn rate_step(s: &Snapshot, ready: u32) -> RateStep {
+fn rate_step(s: &Snapshot, ready: u32, live: bool) -> RateStep {
     if !s.error_text.is_empty() { return RateStep::GiveUp; }
     // The declared one is this file's own from the moment it is there; the measured one from its first picture.
     let milli = if s.declared_fps_milli > 0 { s.declared_fps_milli } else if s.first_frame { s.fps_milli } else { 0 };
     if milli > 0 { return snap_fps(milli as f64 / 1000.0).map_or(RateStep::GiveUp, RateStep::Known); }
     if s.state == 4 { return RateStep::GiveUp; }
+    // Whether it says it is ready or not: what keeps it from playing is for whoever watches it play to find out.
+    if live {
+        return if s.state != 3 && !s.first_frame { RateStep::Loading } else if ready >= 10 { RateStep::GiveUp } else { RateStep::Ready { play: false } };
+    }
     // Held paused, a stream whose Dolby sound goes to the TV as it is may never say that it is ready: a picture and three
     // seconds after it are enough. (Two that waited for each other showed a ring for good.)
     let enough = s.first_frame && s.buf_ms - s.pos_ms >= 3_000;
@@ -575,7 +617,10 @@ impl Backend for Exo {
     fn failed(&self) -> Option<String> {
         if let Some(e) = self.early.lock().unwrap().clone() { return Some(e); }
         let s = self.snap();
-        (!s.error_text.is_empty()).then(|| s.error_text.clone())
+        if !s.error_text.is_empty() { return Some(s.error_text.clone()); }
+        // It goes on being asked for, and nothing says so: that isn't a stream that doesn't answer.
+        let refused = self.live.lock().unwrap().as_ref().map(|l| i32::from(l.refused_with())).filter(|code| *code != 0).unwrap_or(s.refused);
+        (taken(refused) && self.open_timed_out()).then(|| format!("5XX: {refused}"))
     }
 
     fn engine_unsupported(&self) -> bool {
@@ -602,7 +647,7 @@ impl Backend for Exo {
     }
 
     fn open_timed_out(&self) -> bool {
-        self.awaiting_picture() && self.opened_at.elapsed() > Duration::from_secs(20)
+        self.awaiting_picture() && too_slow(self.is_live, self.opened_at.elapsed().as_secs_f64(), self.came.lock().unwrap().1.elapsed().as_secs_f64())
     }
 
     fn stalled(&self) -> bool {
@@ -795,31 +840,50 @@ impl Backend for Exo {
 
 #[cfg(test)]
 mod tests {
-    use super::{RateStep, Snapshot, rate_step, audio_only_loaded, clamp_seek, parse_tracks, pretty_codec, reading_fps, seek_resolved, url_is_live};
+    use super::{RateStep, Snapshot, rate_step, taken, too_slow, audio_only_loaded, clamp_seek, parse_tracks, pretty_codec, reading_fps, seek_resolved, url_is_live};
 
     #[test]
     fn the_rate_is_found_before_anything_shows() {
         let shot = |state, first_frame, fps_milli, declared_fps_milli| Snapshot { live: true, state, first_frame, fps_milli, declared_fps_milli, video_w: 3840, ..Snapshot::default() };
         // Still buffering, however long that takes, is not a reason to stop.
-        assert_eq!(rate_step(&shot(2, false, 0, 0), 0), RateStep::Loading);
+        assert_eq!(rate_step(&shot(2, false, 0, 0), 0, false), RateStep::Loading);
         // Read from the file as it loads: known before it is ready to play.
-        assert_eq!(rate_step(&shot(2, false, 0, 23_976), 0), RateStep::Known(23.976));
+        assert_eq!(rate_step(&shot(2, false, 0, 23_976), 0, false), RateStep::Known(23.976));
         // Ready without one: a moment more for loading, then play unseen to measure it, and in the end give up.
-        assert_eq!(rate_step(&shot(3, true, 0, 0), 0), RateStep::Ready { play: false });
-        assert_eq!(rate_step(&shot(3, true, 0, 0), 10), RateStep::Ready { play: true });
-        assert_eq!(rate_step(&shot(3, true, 25_010, 0), 40), RateStep::Known(25.0));
-        assert_eq!(rate_step(&shot(3, true, 0, 0), 90), RateStep::GiveUp);
+        assert_eq!(rate_step(&shot(3, true, 0, 0), 0, false), RateStep::Ready { play: false });
+        assert_eq!(rate_step(&shot(3, true, 0, 0), 10, false), RateStep::Ready { play: true });
+        assert_eq!(rate_step(&shot(3, true, 25_010, 0), 40, false), RateStep::Known(25.0));
+        assert_eq!(rate_step(&shot(3, true, 0, 0), 90, false), RateStep::GiveUp);
         // Never ready, though there is a picture and enough after it: as if it were.
         let held = |ahead: i64| Snapshot { pos_ms: 40_320, buf_ms: 40_320 + ahead, ..shot(2, true, 0, 0) };
-        assert_eq!(rate_step(&held(1_000), 0), RateStep::Loading);
-        assert_eq!(rate_step(&held(19_200), 0), RateStep::Ready { play: false });
-        assert_eq!(rate_step(&held(19_200), 10), RateStep::Ready { play: true });
-        assert_eq!(rate_step(&held(19_200), 90), RateStep::GiveUp);
+        assert_eq!(rate_step(&held(1_000), 0, false), RateStep::Loading);
+        assert_eq!(rate_step(&held(19_200), 0, false), RateStep::Ready { play: false });
+        assert_eq!(rate_step(&held(19_200), 10, false), RateStep::Ready { play: true });
+        assert_eq!(rate_step(&held(19_200), 90, false), RateStep::GiveUp);
         // Another file's measured rate, before this one's first picture.
-        assert_eq!(rate_step(&shot(2, false, 25_000, 0), 0), RateStep::Loading);
+        assert_eq!(rate_step(&shot(2, false, 25_000, 0), 0, false), RateStep::Loading);
         // Sound alone, and a file that failed.
-        assert_eq!(rate_step(&Snapshot { live: true, state: 3, ..Snapshot::default() }, 0), RateStep::GiveUp);
-        assert_eq!(rate_step(&Snapshot { error_text: "no".into(), ..shot(2, false, 0, 0) }, 0), RateStep::GiveUp);
+        assert_eq!(rate_step(&Snapshot { live: true, state: 3, ..Snapshot::default() }, 0, false), RateStep::GiveUp);
+        assert_eq!(rate_step(&Snapshot { error_text: "no".into(), ..shot(2, false, 0, 0) }, 0, false), RateStep::GiveUp);
+    }
+
+    /// Matching the display must not hold live TV up: never played unseen, and let go half a second after its first picture.
+    #[test]
+    fn a_live_stream_isnt_held_for_its_rate() {
+        let shot = |state, first_frame, fps_milli| Snapshot { live: true, state, first_frame, fps_milli, video_w: 1920, ..Snapshot::default() };
+        assert_eq!(rate_step(&shot(2, false, 0), 0, true), RateStep::Loading);
+        // Little after the picture, and never ready (2026-12-29): this one was held for good.
+        assert_eq!(rate_step(&shot(2, true, 0), 0, true), RateStep::Ready { play: false });
+        for state in [2, 3] { assert_eq!(rate_step(&shot(state, true, 0), 10, true), RateStep::GiveUp); }
+        assert_eq!(rate_step(&shot(3, true, 50_000), 0, true), RateStep::Known(50.0));
+    }
+
+    #[test]
+    fn a_live_stream_is_given_up_in_seconds() {
+        assert!(!too_slow(true, 7.0, 7.0) && too_slow(true, 8.5, 5.0), "nothing comes");
+        assert!(!too_slow(true, 14.0, 0.5) && too_slow(true, 15.5, 0.5), "much comes, and no picture of it");
+        assert!(!too_slow(false, 19.0, 19.0) && too_slow(false, 21.0, 0.0), "a film has the time it had");
+        assert!(taken(509) && taken(429) && !taken(403) && !taken(404) && !taken(0));
     }
 
     #[test]

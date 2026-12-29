@@ -29,7 +29,9 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
+import androidx.media3.exoplayer.ExoPlaybackException
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.MediaPeriod
 import androidx.media3.exoplayer.source.MediaSource
@@ -79,7 +81,8 @@ import java.util.concurrent.atomic.AtomicLong
  * headers Rust passes), IPTV load-error backoff (403/429/5xx retry 500 ms-8 s, max 5; 401/404
  * never), deep buffers (15 s/60 s, 2.5 s/5 s), live target offset 10 s, and up to 3 silent
  * restarts on player error before the error is published to Rust (whose poll then runs its
- * own recovery; there is no fallback engine). Buffers/player are kept across items (stop,
+ * own recovery; there is no fallback engine). A live stream that hasn't begun has others behind
+ * it, so its errors are published almost at once ([starting]). Buffers/player are kept across items (stop,
  * never release, between tunes) so channel changes reuse the codec.
  */
 @OptIn(UnstableApi::class)
@@ -161,6 +164,8 @@ class ExoHost(
     )
 
     private val bytesLoaded = AtomicLong()
+    // The status the last request was refused with; 0 once one is answered.
+    @Volatile private var refusedWith = 0
     private val held = HeldFilm()
     private val memory = PlayerMemory(context)
     @Volatile private var film = false // whether Rust holds the current item
@@ -178,7 +183,7 @@ class ExoHost(
         setDefaultRequestProperties(mapOf("User-Agent" to DEFAULT_USER_AGENT))
         setTransferListener(object : androidx.media3.datasource.TransferListener {
             override fun onTransferInitializing(source: androidx.media3.datasource.DataSource, dataSpec: androidx.media3.datasource.DataSpec, isNetwork: Boolean) = Unit
-            override fun onTransferStart(source: androidx.media3.datasource.DataSource, dataSpec: androidx.media3.datasource.DataSpec, isNetwork: Boolean) = Unit
+            override fun onTransferStart(source: androidx.media3.datasource.DataSource, dataSpec: androidx.media3.datasource.DataSpec, isNetwork: Boolean) { refusedWith = 0 }
             override fun onBytesTransferred(source: androidx.media3.datasource.DataSource, dataSpec: androidx.media3.datasource.DataSpec, isNetwork: Boolean, bytesTransferred: Int) {
                 bytesLoaded.addAndGet(bytesTransferred.toLong())
             }
@@ -201,8 +206,12 @@ class ExoHost(
             if (held.number(info.loadEventInfo.dataSpec.uri.toString()) != 0L) return C.TIME_UNSET
             val statusCode =
                 (info.exception as? HttpDataSource.InvalidResponseCodeException)?.responseCode
+            refusedWith = statusCode ?: 0
+            Log.i("jasktv-exo", "load failed http=$refusedWith ${info.exception.javaClass.simpleName} try=${info.errorCount}")
+            // What isn't a stream at all won't become one; what was refused has another behind it.
+            if (starting() && (statusCode == 403 || statusCode == 405 || super.getRetryDelayMsFor(info) == C.TIME_UNSET)) return C.TIME_UNSET
             return when (statusCode) {
-                401, 404, 410 -> C.TIME_UNSET
+                401, 404, 409, 410 -> C.TIME_UNSET
                 // Its one connection is still taken, often by the one a skip has just closed, which it can take it 20
                 // seconds to notice: ask again soon and often, so the picture is back as soon as it does.
                 429, 503, 509 -> if (info.errorCount > MAX_BUSY_RETRIES) C.TIME_UNSET else minOf(500L * info.errorCount, 2_000L)
@@ -216,7 +225,7 @@ class ExoHost(
         override fun getMinimumLoadableRetryCount(dataType: Int): Int = MAX_BUSY_RETRIES
 
         private fun backoffFor(errorCount: Int): Long =
-            if (errorCount > MAX_LOAD_RETRIES) C.TIME_UNSET
+            if (errorCount > (if (starting()) START_RETRIES else MAX_LOAD_RETRIES)) C.TIME_UNSET
             else minOf(INITIAL_BACKOFF_MILLIS * (1L shl (errorCount.coerceAtLeast(1) - 1)), MAX_BACKOFF_MILLIS)
     }
 
@@ -242,6 +251,53 @@ class ExoHost(
     private var highestGen = 0
     @Volatile private var currentRequest: Request? = null
     private var failures = 0
+
+    // Whether this item was ever ready to play, and since when it is since it was last set going (0: not yet).
+    @Volatile private var began = false
+    private var readyAt = 0L
+
+    /** A live stream being opened: there may be others to try, so nothing is waited for long. */
+    private fun starting() = currentRequest?.isLive == true && !began
+
+    // ExoPlayer plays only once every track it plays has something to give, and says nothing of which it waits for.
+    private var pictureReady = false
+    private var soundReady = false
+    private var soundless = false // played without its sound, which never came or can't be played
+    private var soundAwaited = 0
+
+    /**
+     * A live stream can have a sound track with nothing in it, or timed long before the picture: ExoPlayer waits for that
+     * for good, a picture up and a minute loaded (2026-12-29). After two seconds of it the picture plays without.
+     */
+    private fun watchForSound(p: ExoPlayer) {
+        val waits = currentRequest?.isLive == true && (readyAt == 0L || soundless) && firstFrame && pictureReady && !soundReady &&
+            p.playbackState == Player.STATE_BUFFERING && p.totalBufferedDuration >= SOUND_AHEAD_MILLIS &&
+            mediaTracks.isTypeSelected(C.TRACK_TYPE_AUDIO)
+        if (!waits) { soundAwaited = 0; return }
+        if (++soundAwaited * PUBLISH_MILLIS < SOUND_WAIT_MILLIS) return
+        soundAwaited = 0
+        Log.w("jasktv-exo", "its sound never came, played without: ${readiness(p)}")
+        soundless = true
+        applySound(p)
+    }
+
+    private fun applySound(p: ExoPlayer) {
+        p.trackSelectionParameters = p.trackSelectionParameters.buildUpon().setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, soundless).build()
+    }
+
+    /** What it waits for and has, for the log: parts of the sound read, handed on, and passed over as before the picture. */
+    private fun readiness(p: ExoPlayer): String {
+        val sound = p.audioDecoderCounters
+        return "picture=${if (pictureReady) "ready" else "waits"} sound=${if (soundless) "off" else if (soundReady) "ready" else "waits"}" +
+            " read=${sound?.queuedInputBufferCount ?: 0} out=${sound?.renderedOutputBufferCount ?: 0} skipped=${sound?.skippedOutputBufferCount ?: 0}" +
+            " ahead=${p.totalBufferedDuration} loading=${p.isLoading} refused=$refusedWith"
+    }
+
+    /** Whether it is the sound that can't be played. */
+    private fun isSound(error: PlaybackException): Boolean =
+        error is ExoPlaybackException && error.type == ExoPlaybackException.TYPE_RENDERER && error.rendererIndex != C.INDEX_UNSET &&
+            player?.getRendererType(error.rendererIndex) == C.TRACK_TYPE_AUDIO
+
     private var waitingSince = 0L
     private var firstFrame = false
 
@@ -329,10 +385,11 @@ class ExoHost(
         override fun run() {
             publishSnapshot()
             if (currentRequest != null) {
+                player?.let { watchForSound(it) }
                 if (++diagTicks % 25 == 0) {
                     // No URL/headers here: the snapshot line carries position/buffer/sizes/
                     // counters/codecs only, for correlating with device logcat (tag jasktv-exo).
-                    runCatching { Log.i("jasktv-exo", "snap $snapshot colorInfo=$diagColor") }
+                    runCatching { Log.i("jasktv-exo", "snap $snapshot colorInfo=$diagColor ${player?.let { readiness(it) }}") }
                 }
                 handler.postDelayed(this, PUBLISH_MILLIS)
             }
@@ -361,6 +418,8 @@ class ExoHost(
         // gen-tagged error snapshot below instead of leaving Rust waiting out its timeout.
         currentGen = gen
         failures = 0
+        began = false
+        soundless = false
         manualText = false
         wantPlaying = true
         firstFrame = false
@@ -595,6 +654,14 @@ class ExoHost(
                 }
             }
         }
+        p.addAnalyticsListener(object : AnalyticsListener {
+            override fun onRendererReadyChanged(eventTime: AnalyticsListener.EventTime, rendererIndex: Int, rendererTrackType: Int, isRendererReady: Boolean) {
+                when (rendererTrackType) {
+                    C.TRACK_TYPE_VIDEO -> pictureReady = isRendererReady
+                    C.TRACK_TYPE_AUDIO -> soundReady = isRendererReady
+                }
+            }
+        })
         p.addListener(object : Player.Listener {
             override fun onTracksChanged(tracks: Tracks) {
                 mediaTracks = tracks
@@ -614,7 +681,8 @@ class ExoHost(
             override fun onPlaybackStateChanged(playbackState: Int) {
                 if (playbackState == Player.STATE_BUFFERING && waitingSince == 0L) waitingSince = android.os.SystemClock.elapsedRealtime()
                 if (playbackState == Player.STATE_READY) {
-                    failures = 0
+                    began = true
+                    if (readyAt == 0L) readyAt = android.os.SystemClock.elapsedRealtime()
                     if (waitingSince != 0L) Log.i("jasktv-exo", "waited ${android.os.SystemClock.elapsedRealtime() - waitingSince} ms for the film")
                     waitingSince = 0L
                 }
@@ -659,6 +727,10 @@ class ExoHost(
         // A tune (initial or error restart) is a fresh first frame: Rust's loading() keys off it,
         // so without this reset a restart would look already-loaded while it rebuffers.
         firstFrame = false
+        readyAt = 0L
+        refusedWith = 0
+        soundAwaited = 0
+        applySound(p)
         watchForBlack()
         film = held.number(req.url) != 0L
         frameClock.reset() // or the last film's rate would be matched for this one
@@ -700,7 +772,14 @@ class ExoHost(
     }
 
     private fun onPlayerError(error: PlaybackException) {
+        // One that has played well since starts its count again. Not one that is only ready each time, and fails as it plays.
+        if (readyAt != 0L && android.os.SystemClock.elapsedRealtime() - readyAt > PLAYED_WELL_MILLIS) failures = 0
         failures++
+        val sound = currentRequest?.isLive == true && isSound(error)
+        Log.w("jasktv-exo", "error ${error.errorCodeName} http=${httpCode(error)} sound=$sound time=$failures began=$began ${player?.let { readiness(it) }}")
+        // Once may be the TV changing its display. Twice, and the picture is better without it than not at all.
+        if (sound && failures > 1) soundless = true
+        val behind = error.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW
         // The restart below opens at the request's position: where it was, not where the film was first opened.
         val at = player?.currentPosition ?: 0L
         if (at > 0) currentRequest = currentRequest?.let { if (it.isLive) it else it.copy(startMs = at) }
@@ -710,9 +789,15 @@ class ExoHost(
         // whose poll then runs recovery instead of spinning here forever.
         // Unsupported-class errors (container/manifest/decoder) skip the restarts entirely:
         // re-preparing the same item cannot fix them, so Rust fails the item directly on the
-        // published error code (see isUnsupported).
-        if (currentRequest != null && failures < MAX_AUTO_RESTARTS && !isUnsupported(error)) {
-            handler.postDelayed(restartRunnable, AUTO_RESTART_DELAY_MILLIS)
+        // published error code (see isUnsupported). A live stream that was playing is only damaged there, and goes on;
+        // one that hasn't begun gives way to the next.
+        val again = when {
+            sound || behind -> true
+            starting() -> false
+            else -> !isUnsupported(error) || currentRequest?.isLive == true && readyAt != 0L
+        }
+        if (currentRequest != null && failures < MAX_AUTO_RESTARTS && again) {
+            handler.postDelayed(restartRunnable, if (behind) 0L else AUTO_RESTART_DELAY_MILLIS)
         } else {
             // HTTP status when the cause carries one (Rust's busy detection reads the 5XX:
             // text); otherwise the PlaybackException code itself (see isUnsupported for the
@@ -843,6 +928,7 @@ class ExoHost(
             if (black) "1" else "0",
             (if (kept) liveFrom else 0L).toString(),
             (if (kept) liveFrom + dur else 0L).toString(),
+            refusedWith.toString(),
         ).joinToString("|")
     }
 
@@ -1034,6 +1120,10 @@ class ExoHost(
         const val INITIAL_BACKOFF_MILLIS = 500L
         const val MAX_BACKOFF_MILLIS = 8_000L
         const val MAX_LOAD_RETRIES = 5
+        const val START_RETRIES = 2 // a second and a half
+        const val PLAYED_WELL_MILLIS = 30_000L
+        const val SOUND_AHEAD_MILLIS = 3_000L
+        const val SOUND_WAIT_MILLIS = 2_000L
         const val MAX_BUSY_RETRIES = 16 // about 28 s
         const val SEEK_SETTLE_MILLIS = 300L
         const val MAX_AUTO_RESTARTS = 3
