@@ -147,12 +147,14 @@ struct Got {
     whole: bool,
     /// It's words, not a picture: a page or a message.
     words: bool,
+    /// How it begins.
+    head: Vec<u8>,
 }
 
 /// Reads up to `most` bytes, for a few seconds, and for as long as `go` says so.
 fn some_of(r: ureq::Response, most: usize, go: &dyn Fn() -> bool) -> Got {
     let (mut from, mut buf, end) = (r.into_reader(), [0u8; 16 * 1024], Instant::now() + Duration::from_secs(4));
-    let mut got = Got { bytes: 0, whole: false, words: false };
+    let mut got = Got { bytes: 0, whole: false, words: false, head: Vec::new() };
     while got.bytes < most && Instant::now() < end && go() {
         match std::io::Read::read(&mut from, &mut buf) {
             Ok(0) => {
@@ -163,6 +165,9 @@ fn some_of(r: ureq::Response, most: usize, go: &dyn Fn() -> bool) -> Got {
                 if got.bytes == 0 {
                     got.words = matches!(buf[..k].trim_ascii_start().first(), Some(b'<' | b'{'));
                 }
+                if got.bytes < 16 * 1024 {
+                    got.head.extend_from_slice(&buf[..k]);
+                }
                 got.bytes += k;
             }
             Err(_) => break,
@@ -172,8 +177,9 @@ fn some_of(r: ureq::Response, most: usize, go: &dyn Fn() -> bool) -> Got {
 }
 
 /// The whole look: whether the stream is sent, and whether its picture moves. `go`: whether it may still ask. Someone who
-/// presses play meanwhile isn't to find the provider's one stream taken by this.
-fn look(url: &str, agent: &str, go: &dyn Fn() -> bool) -> Found {
+/// presses play meanwhile isn't to find the provider's one stream taken by this. `made`: what it's made of, from the piece
+/// that is read of it anyway.
+fn look(url: &str, agent: &str, go: &dyn Fn() -> bool, made: &mut String) -> Found {
     let (part, long) = if is_list(url) {
         match glance(url, agent, None) {
             (Found::On(_), Some(p)) => p,
@@ -196,6 +202,7 @@ fn look(url: &str, agent: &str, go: &dyn Fn() -> bool) -> Found {
     if got.words {
         return Found::Unsure;
     }
+    *made = super::live_made::made(&got.head).unwrap_or_default();
     if got.bytes < 8 * 1024 {
         // One that is only slow to come may well have something on it.
         return if got.whole { Found::Nothing } else { Found::Unsure };
@@ -301,7 +308,8 @@ pub(super) fn tour(core: &Core, games: Vec<Vec<String>>) {
                     rest(&key);
                     continue;
                 };
-                let found = look(&url, &agent_of(&core, &key), &|| lease.ok());
+                let mut made = String::new();
+                let found = look(&url, &agent_of(&core, &key), &|| lease.ok(), &mut made);
                 // Someone pressed play meanwhile: whatever was seen may be the provider turning one of the two away.
                 if !lease.ok() {
                     break 'all;
@@ -311,10 +319,11 @@ pub(super) fn tour(core: &Core, games: Vec<Vec<String>>) {
                 if !keep.iter().any(|k| k.0 == key) {
                     rest(&key);
                 }
-                for (key, found) in keep {
-                    live_pages::found(&core, &key, found);
+                for (k, found) in keep {
+                    live_pages::found(&core, &k, found, if k == key { made.as_str() } else { "" });
                 }
-                if !found.dead() {
+                // On, and not to be played here: one that is may still be found.
+                if !found.dead() && live_pages::looked(&core, &key) != Some(false) {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(250));
@@ -406,7 +415,7 @@ mod tests {
                 let _ = r.respond(tiny_http::Response::from_data(body).with_chunked_threshold(whole).with_status_code(code));
             }
         });
-        let at = |p: &str| look(&format!("{base}{p}"), "", &|| true);
+        let at = |p: &str| look(&format!("{base}{p}"), "", &|| true, &mut String::new());
         assert!(matches!(at("/game.m3u8"), Found::On(_)));
         assert_eq!(at("/clip.m3u8"), Found::Clip);
         assert_eq!(at("/black.m3u8"), Found::Still(80));
@@ -416,7 +425,7 @@ mod tests {
         assert_eq!(at("/clip.mp4"), Found::Clip);
         assert_eq!((at("/words.ts"), at("/said.m3u8")), (Found::Unsure, Found::Unsure), "a message isn't a clip");
         assert!(matches!(at("/late.m3u8"), Found::On(_)), "it began when it was first asked for");
-        assert_eq!(look(&format!("{base}/game.m3u8"), "", &|| false), Found::Unsure, "someone pressed play");
+        assert_eq!(look(&format!("{base}/game.m3u8"), "", &|| false, &mut String::new()), Found::Unsure, "someone pressed play");
         assert_eq!(glance(&format!("{base}/clip.m3u8"), "", Some(Instant::now())).0, Found::Unsure, "out of time");
     }
 
@@ -431,7 +440,7 @@ mod tests {
             let _ = std::io::Write::write_all(&mut to, b"HTTP/1.1 200 OK\r\n\r\nG1234");
             std::thread::sleep(Duration::from_secs(6));
         });
-        assert_eq!(look(&url, "", &|| true), Found::Unsure);
+        assert_eq!(look(&url, "", &|| true, &mut String::new()), Found::Unsure);
     }
 
     #[test]

@@ -1344,7 +1344,7 @@ impl State {
         // A clip straight after another stream may be the provider still counting that one: no word on this one.
         let noted = p.stream_noted || p.nothing == "clip" && !self.live.given_up.is_empty();
         p.stream_noted |= gave_up;
-        if gave_up && !noted { net::post("/api/live/seen", serde_json::json!({ "key": key, "ok": false, "why": p.nothing }).to_string()); }
+        if gave_up && !noted { net::post("/api/live/seen", serde_json::json!({ "key": key, "ok": false, "why": if p.nothing.is_empty() && p.unplayable { "unplayable" } else { p.nothing } }).to_string()); }
         self.gather(&key);
         let way = Some(&self.live.trying).filter(|t| t.1 == key).map(|t| t.0.clone()).unwrap_or_default();
         // Its other streams have something else on once a game is over.
