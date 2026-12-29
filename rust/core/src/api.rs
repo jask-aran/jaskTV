@@ -12,6 +12,8 @@
 //!  - GET  /api/search?q=: films and shows by name. /api/search/all and /api/search/people: everything (find.rs).
 //!  - GET  /api/title/<movie|show>/<tmdb id>: TMDB's details (logo, cast, age rating, More like this) and what can be
 //!    played (provider copies, provider episodes, your own files), each with its saved position.
+//!  - GET  /api/anime/<movie|show>/<tmdb id>: what AniList adds to an anime's page: its parts in order, the next episode,
+//!    its names, studio and score (anime/page.rs). Asked for once the page is up.
 //!  - GET  /api/season/<tmdb id>/<n>: TMDB's episode guide for a show nothing can play.
 //!  - GET  /api/scores/<imdb id>: IMDb, Rotten Tomatoes and Metacritic.
 //!  - POST /api/position {"key", "p", "d"} (ms): where playback is. Provider titles go to the account (the "wp"
@@ -1232,6 +1234,11 @@ impl Api {
                     Ok(id) if id > 0 => (200, card_artwork(core, *kind == "show", id)),
                     _ => (400, json!({ "error": "bad id" })),
                 })
+            }
+            // What AniList adds to an anime's page (anime/page.rs); `{}` for what isn't one.
+            ["anime", kind @ ("movie" | "show"), id] => {
+                let (show, id) = (*kind == "show", id.parse::<i64>().unwrap_or(0));
+                return Some((200, if id >= MADE_UP { json!({}) } else { core.anime.page(show, id, || tmdb(core, &format!("{}/{id}", if show { "tv" } else { "movie" }), if show { SHOW_QUERY } else { FILM_QUERY })) }));
             }
             ["scores", "known"] => return Some((200, json!(*scores_known::all(&self.dir)))),
             ["scores", kind @ ("movie" | "show"), id] => {
@@ -5101,6 +5108,9 @@ fn same_media_file(a: &crate::media::MediaFile, b: &crate::media::MediaFile) -> 
         && same_opt_range(a.credits, b.credits)
         && same_opt_f64(a.duration, b.duration)
         && a.skips == b.skips
+        && a.anilist == b.anilist
+        && a.named == b.named
+        && a.unsure == b.unsure
 }
 
 fn same_media_files(a: &[crate::media::MediaFile], b: &[crate::media::MediaFile]) -> bool {
@@ -5334,6 +5344,8 @@ fn tmdb(core: &Core, path: &str, query: &str) -> Option<Value> {
 /// What is asked of TMDB about a show, the same everywhere so its answer is kept once.
 const SHOW_QUERY: &str = "append_to_response=aggregate_credits,images,content_ratings,recommendations,reviews,external_ids&include_image_language=en,null";
 
+const FILM_QUERY: &str = "append_to_response=credits,images,release_dates,recommendations,reviews&include_image_language=en,null";
+
 /// TMDB's details as the title page shows them (the app's `TitleMeta`, with the same requests so the cache is shared).
 fn details(core: &Core, show: bool, id: i64) -> Option<Value> {
     if id <= 0 || id >= MADE_UP {
@@ -5342,7 +5354,7 @@ fn details(core: &Core, show: bool, id: i64) -> Option<Value> {
     let o = if show {
         tmdb(core, &format!("tv/{id}"), SHOW_QUERY)?
     } else {
-        tmdb(core, &format!("movie/{id}"), "append_to_response=credits,images,release_dates,recommendations,reviews&include_image_language=en,null")?
+        tmdb(core, &format!("movie/{id}"), FILM_QUERY)?
     };
     let s = |v: &Value| {
         v.as_str()
