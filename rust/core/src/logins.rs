@@ -253,6 +253,13 @@ impl State {
         self.lags[usize::from(live)].iter().max().map_or(unmeasured, |d| (*d * 6 / 5).clamp(Duration::from_secs(30), GIVE_UP))
     }
 
+    /// How long the provider usually counts one after it closed: the middle of the last few times. None before any.
+    fn usual(&self, live: bool) -> Option<Duration> {
+        let mut lags = self.lags[usize::from(live)].clone();
+        lags.sort();
+        lags.get(lags.len() / 2).copied()
+    }
+
     fn measured(&mut self, live: bool, lag: Duration) {
         let lags = &mut self.lags[usize::from(live)];
         lags.push(lag);
@@ -918,11 +925,33 @@ const FRESH_FAR: u64 = 75;
 /// GET /api/logins/ask?k=<media key>: would playing this need a stream another of our devices is on? {"holder": null},
 /// or who to ask, as the app shows it. Answered in a moment whatever the server does, and only ever about devices
 /// known to be watching: a count alone, someone else's stream or a doubtful row never holds up a play.
+///
+/// With it, why the provider may refuse one all the same: `verdict`, and in `ended` what was the last to stop (`here`: on
+/// this device), how many seconds ago, and how many the provider usually goes on counting one.
 pub fn asked(core: &Core, key: &str) -> Value {
-    json!({ "holder": holder(core, key) })
+    let Some((login, holder)) = login_for(core, key) else { return json!({ "holder": null }) };
+    let me = core.link.identity().map(|(id, _)| id).unwrap_or_default();
+    let mut ended = login["ended"].clone();
+    if ended.is_object() {
+        ended["here"] = json!(ended["name"] == core.link.name().as_str());
+    }
+    json!({ "holder": holder, "verdict": verdict_without(&login, &me), "ended": ended })
+}
+
+/// What the provider's count means to `me`, which only waits for a stream though its row says that it plays.
+fn verdict_without(login: &Value, me: &str) -> &'static str {
+    let ours = login["ours"].as_array().map_or(0, |o| o.iter().filter(|o| o["device"] != me).count());
+    // A home server running an older version doesn't say how many ended.
+    let ended = login["justEnded"].as_u64().unwrap_or(u64::from(login["ended"].is_object())) as usize;
+    verdict(ours, ended, login["streams"].as_u64().map(|n| n as usize), login["new"] == true)
 }
 
 pub fn holder(core: &Core, key: &str) -> Option<Value> {
+    login_for(core, key)?.1
+}
+
+/// The login `key` is played on, as the home server or this core has it, and who is in the way there.
+fn login_for(core: &Core, key: &str) -> Option<(Value, Option<Value>)> {
     let playlist = key.split('|').nth(1)?.to_string();
     core.api.login_of_playlist(core, &playlist)?;
     let me = core.link.identity()?.0;
@@ -939,11 +968,11 @@ pub fn holder(core: &Core, key: &str) -> Option<Value> {
     let state = LOGINS.state.lock().unwrap();
     ours.retain(|o| !state.rows.values().flatten().any(|r| r.released && o["device"] == r.device));
     drop(state);
-    let mut holder = in_the_way(&login, &me)?;
+    let Some(mut holder) = in_the_way(&login, &me) else { return Some((login, None)) };
     // A home server running an older version can still supply the old fallback.
     holder["name"] = json!(crate::device::playback_name(holder["name"].as_str().unwrap_or_default(), holder["device"].as_str()?));
     holder["mine"] = json!(holder["who"]["id"] == core.link.profile().as_str());
-    Some(holder)
+    Some((login, Some(holder)))
 }
 
 /// Who has it now, for the device that is told to let go of its stream.
@@ -1079,7 +1108,8 @@ fn table(core: &Core) -> Value {
             let just_ended = state.just_ended(&login, now);
             json!({
                 "playlists": playlists, "name": name, "ours": ours, "allowed": allowed, "streams": streams, "asked": age,
-                "ended": just_ended.last().map(|e| json!({ "name": e.name, "seconds": now.saturating_duration_since(e.at).as_secs() })),
+                "ended": just_ended.last().map(|e| json!({ "name": e.name, "seconds": now.saturating_duration_since(e.at).as_secs(), "usual": state.usual(e.live).map(|d| d.as_secs()) })),
+                "justEnded": just_ended.len(), "new": new,
                 "verdict": verdict(ours.len(), just_ended.len(), streams, new),
             })
         })
@@ -1095,6 +1125,18 @@ mod tests {
 
     fn open(id: &str, kind: Use, title: &str) -> (String, Open) {
         ("a".into(), Open { id: id.into(), kind, playlist: "p".into(), title: title.into(), detail: String::new(), paused: None, live: false, who: Value::Null, art: Value::Null })
+    }
+    /// A device that waits plays nothing yet: a stream still counted is one that ended, or a stranger's.
+    #[test]
+    fn a_waiting_device_is_not_what_is_counted() {
+        let login = |streams: Value, ended: u64, others: &[&str]| json!({ "streams": streams, "justEnded": ended, "new": false,
+            "ours": std::iter::once(&"me").chain(others).map(|d| json!({ "device": d })).collect::<Vec<_>>() });
+        let says = |streams: Value, ended: u64, others: &[&str]| verdict_without(&login(streams, ended, others), "me");
+        assert_eq!(says(json!(1), 1, &[]), "ended");
+        assert_eq!(says(json!(1), 0, &[]), "others");
+        assert_eq!(says(json!(0), 0, &[]), "free");
+        assert_eq!(says(json!(1), 0, &["tv"]), "ours");
+        assert_eq!(says(Value::Null, 1, &[]), "unknown");
     }
     fn names(s: &State) -> Vec<String> {
         s.rows.get("a").into_iter().flatten().map(|r| format!("{} {:?} {}", r.device, r.open.kind, r.open.title)).collect()
@@ -1287,6 +1329,7 @@ mod tests {
         assert_eq!(s.linger(false), LINGER);
         s.measured(false, Duration::from_secs(100));
         s.measured(false, Duration::from_secs(50));
+        assert_eq!((s.usual(false), s.usual(true)), (Some(Duration::from_secs(100)), None));
         assert_eq!(s.linger(false), Duration::from_secs(120));
         for _ in 0..8 {
             s.measured(false, Duration::from_secs(1));

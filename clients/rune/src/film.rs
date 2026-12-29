@@ -50,6 +50,8 @@ struct State {
     coming: Range<u64>,
     from_disk: bool,
     failed: Option<Fail>,
+    /// Since when the provider has said it is busy.
+    busy: Option<Instant>,
     /// The status of the last answer that wasn't the film; none since anything of it came.
     said: Option<u16>,
     /// It can't be read this way at all.
@@ -173,12 +175,13 @@ impl Shared {
         if let Some(dir) = file.parent() { prune(dir); }
     }
 
-    fn fill(&self, url: String, delay: Duration) {
+    fn fill(&self, url: String, delay: Duration, patience: Duration) {
         let Some(mut remote) = Remote::new(&url, crate::remote::USER_AGENT) else {
             lock(&self.state).refused = true;
             self.moved.notify_all();
             return;
         };
+        remote.patience = patience;
         let mut buf = vec![0u8; 64 * 1024];
         let mut st = lock(&self.state);
         let until = Instant::now() + delay;
@@ -192,7 +195,7 @@ impl Shared {
             let room = (BLOCK - at % BLOCK).min(buf.len() as u64) as usize;
             let got = remote.read(at, &mut buf[..room]);
             st = lock(&self.state);
-            (st.connections, st.jumps_kept) = (remote.connections, remote.jumps_kept);
+            (st.connections, st.jumps_kept, st.busy) = (remote.connections, remote.jumps_kept, remote.busy_since);
             if let Some(size) = remote.size() && st.size != Some(size) {
                 let another = st.size.replace(size).is_some();
                 self.moved.notify_all();
@@ -231,7 +234,7 @@ impl Film {
     fn open_in(dir: Option<PathBuf>, key: &str, url: &str, limit: u64, delay: Duration) -> Film {
         let file = dir.map(|d| d.join(name(key)));
         let mut st = State { size: None, blocks: BTreeMap::new(), pins: BTreeSet::new(), want: 0, jumped: 0, marks: vec![], playing: false,
-            position: 0.0, duration: 0.0, limit: limit.max(8 * BLOCK), ahead: 300.0, coming: 0..0, from_disk: false, failed: None, said: None, refused: false,
+            position: 0.0, duration: 0.0, limit: limit.max(8 * BLOCK), ahead: 300.0, coming: 0..0, from_disk: false, failed: None, busy: None, said: None, refused: false,
             network: 0, connections: 0, jumps_kept: 0, quit: false };
         let rest = file.as_deref().and_then(|f| load(f, &mut st));
         let shared = Arc::new(Shared { file, state: Mutex::new(st), moved: Condvar::new() });
@@ -240,7 +243,10 @@ impl Film {
             std::thread::Builder::new().name("film-load".into()).spawn(move || load_rest(&s, from, blocks)).ok();
         }
         let (s, url) = (shared.clone(), url.to_string());
-        std::thread::Builder::new().name("film".into()).spawn(move || s.fill(url, delay)).ok();
+        // A playlist's one stream can stay taken for minutes after a film elsewhere has stopped (the player says so
+        // meanwhile). An add-on's copy that is busy has others to go to.
+        let patience = if ["movie%7C", "ep%7C", "past%7C"].iter().any(|kind| key.starts_with(kind)) { Duration::from_secs(3600) } else { crate::remote::BUSY_FOR };
+        std::thread::Builder::new().name("film".into()).spawn(move || s.fill(url, delay, patience)).ok();
         lock(&OPEN).push((key.to_string(), shared.clone()));
         Film(shared)
     }
@@ -344,6 +350,13 @@ pub fn stop_growing() {
         let mut st = lock(&s.state);
         st.limit = st.limit.min(st.loose().max(32 << 20));
     }
+}
+
+/// How long the provider has refused the film `key`, which is being played, because its stream is taken.
+pub fn busy(key: &str) -> Option<Duration> {
+    let film = lock(&OPEN).iter().rev().find(|(k, _)| k == key).map(|(_, s)| s.clone())?;
+    let since = lock(&film.state).busy?;
+    Some(since.elapsed())
 }
 
 /// Whether playing `key` can begin from disk, without knowing where the file is yet.
@@ -532,6 +545,24 @@ mod tests {
         pull(&f, 30 << 20, 15 << 20);
         pull(&f, 5 << 20, 2 << 20);
         assert_eq!((p.refused.load(SeqCst), f.history().0), (0, 1));
+    }
+
+    /// Its one stream is taken: the player can tell, and it is had as soon as the other is let go.
+    #[test]
+    fn a_taken_stream_is_waited_for() {
+        // It goes on counting a closed one for two seconds.
+        let p = serve(SIZE, Arc::new(|at, n| (at..at + n as u64).map(byte).collect()), true, Duration::from_secs(2), 60 << 20);
+        let url = format!("http://127.0.0.1:{}/real", p.port);
+        let first = Film::open_in(None, "k", &url, 24 << 20, Duration::ZERO);
+        pull(&first, 0, 100_000);
+        let key = "movie%7Ca%7Cwaits";
+        let f = Film::open_in(None, key, &url, 24 << 20, Duration::ZERO);
+        let t = Instant::now();
+        while busy(key).is_none() { assert!(t.elapsed() < Duration::from_secs(5)); std::thread::sleep(Duration::from_millis(10)); }
+        assert_eq!((f.read(0, &mut [0; 10]), busy("k")), (Ok(Got::Waiting), None));
+        drop(first);
+        pull(&f, 0, 100_000);
+        assert_eq!(busy(key), None);
     }
 
     #[test]

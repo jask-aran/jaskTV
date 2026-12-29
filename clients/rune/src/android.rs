@@ -527,6 +527,24 @@ pub(crate) fn set_playing(on: bool) {
     });
 }
 
+/// Keeps the screen on, or lets it go dark in its own time.
+pub(crate) fn keep_awake(on: bool) {
+    static ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static ONE: Mutex<()> = Mutex::new(());
+    ON.store(on, Ordering::Release);
+    std::thread::spawn(move || {
+        // Whichever thread is last says what is so by then.
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let on = ON.load(Ordering::Acquire);
+        let r = with_activity_env(|j, m| unsafe {
+            let class = m.class as Obj;
+            let id = j.static_method(class, c"keepAwake", c"(Z)V")?;
+            j.call_static_void_id(class, id, c"keepAwake", &[JValue { z: on as u8 }])
+        });
+        if let Err(e) = r { eprintln!("jasktv: the screen may go dark ({e})"); }
+    });
+}
+
 /// Tells the app (CastService.kt) that a film is on its way from here to a TV, so that it goes on with the screen off or
 /// another app in front; None when that is over.
 pub(crate) fn feeding(film: Option<jasktv_core::Feeding<'_>>) {

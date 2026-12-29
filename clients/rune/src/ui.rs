@@ -8967,6 +8967,23 @@ fn in_use_card(s: &State, p: &crate::Play, h: &crate::in_use::Holder, height: f3
         .child(text(h.words(), if low { 18.0 } else { 21.0 }, 600.0, Color::WHITE)).children(Some(h.place()).filter(|t| !t.is_empty()).map(|t| text(t, 14.5, 500.0, white(0.75)))).child(text(under, 13.5, 400.0, white(0.6))).child(el().h(if low { 2.0 } else { 8.0 })).child(buttons)
 }
 
+/// A ring turning, bright at one end and fading round to nothing.
+fn turning_ring(s: &State, size: f32) -> El {
+    el().key("opening").size(size, size).radius(size / 2.0).border_gradient(3.5, white(0.95), white(0.0)).rotate((s.clock as f32 * 1.4).fract() * std::f32::consts::TAU)
+}
+
+/// The provider refuses the stream for now: the ring goes on turning, over why and how long that usually takes.
+/// `over`: there's a picture under it.
+fn waiting(s: &State, wait: &crate::in_use::Waiting, ring: f32, over: bool) -> El {
+    let (title, under) = wait.words(s.clock);
+    let text = |t: String, size: f32, weight: f32, ink: Color| label(t, size, weight, ink).wrap().align(Align::Center).max_w(520.0);
+    // The words hang from the ring, which stays in the middle where it was before there were any.
+    col().key("waiting").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(black(if over { 0.6 } else { 1.0 })).inert()
+        .child(col().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center().child(turning_ring(s, ring)))
+        .child(el().w_full().h_frac(0.5)).child(col().w_full().pt(ring / 2.0 + 18.0).px(24.0).gap(6.0).items_center()
+            .child(text(title, 17.0, 600.0, Color::WHITE)).child(text(under, 14.0, 500.0, white(0.85))))
+}
+
 /// The stream went to another device while this one played: who has it. Someone else's stays until it is read.
 fn taken_card(s: &State, w: f32) -> Option<El> {
     let t = s.taken.as_ref()?;
@@ -9152,6 +9169,8 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
     }
     if let Some(holder) = &p.in_use.holder {
         root = root.child(in_use_card(s, p, holder, h));
+    } else if let Some(wait) = &p.waits {
+        root = root.child(waiting(s, wait, if centre { centre_play_size(phone) } else { 44.0 }, p.opened && p.error.is_none()));
     } else if let Some(e) = &p.error {
         root = root.child(
             col()
@@ -9179,8 +9198,6 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
                     .on_press(|s: &mut State| s.open_player_sources()).child(label("Sources", 14.0, 600.0, Color::WHITE)))).children(live::ways_out(s))),
         );
     } else if p.loading() || p.stalled() || p.finding {
-        // A ring turning, bright at one end and fading round to nothing, as the Android player's spinner.
-        let turn = (s.clock as f32 * 1.4).fract() * std::f32::consts::TAU;
         let ring = if centre { centre_play_size(phone) } else { 44.0 };
         root = root.child(
             col()
@@ -9188,13 +9205,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
                 .fill(if overlay_video && p.loading() { Color::BLACK } else { Color::TRANSPARENT })
                 .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
                 .center()
-                .child(
-                    el().key("opening")
-                        .size(ring, ring)
-                        .radius(ring / 2.0)
-                        .border_gradient(3.5, white(0.95), white(0.0))
-                        .rotate(turn),
-                ),
+                .child(turning_ring(s, ring)),
         );
         if p.loading() { root = root.children(live::opening(s, p, ring, if tv { 0.85 } else { 1.0 })); }
     }
@@ -9572,7 +9583,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
     // The simplified tier (phone + TV) uses the centre transport + bottom row, not the old
     // desktop dense row, so every control is one coherent touch/D-pad scope.
     // Where it can't play, why it can't is there instead.
-    if centre && !panels_any && p.error.is_none() {
+    if centre && !panels_any && p.error.is_none() && p.waits.is_none() {
         root = root.child(centre_transport(p, playing, phone, span.is_some()));
     }
     let mut buttons = if centre { buttons } else { buttons.child(

@@ -271,6 +271,10 @@ pub struct Play {
     pub opened: bool,
     /// Another of the account's devices has the stream.
     pub in_use: in_use::InUse,
+    /// The provider refuses it, and nobody of ours is why.
+    pub waits: Option<in_use::Waiting>,
+    /// When (poll clock) it last did.
+    pub refused_at: f64,
     pub player: Option<Player>,
     pub item: Playing,
     pub queue: Vec<Playing>,
@@ -1243,6 +1247,8 @@ pub struct State {
     pub pc: Option<serde_json::Value>,
     /// Another device took the stream this one played.
     pub taken: Option<in_use::Taken>,
+    /// The screen has been asked to stay on.
+    awake: bool,
     /// The account's menu is open, on a computer.
     pub account_open: bool,
     /// Who watches here, the first one first. Empty until core has said.
@@ -6678,6 +6684,17 @@ impl State {
         // jp_close (provider slot released) before connecting — see LAST_JP_CLOSE in video.rs.
     }
 
+    /// The screen stays on while something plays, or is about to: not while it is paused.
+    fn keep_awake(&mut self, now: f64, tx: &mut Tx) {
+        let on = self.play.as_ref().is_some_and(|p| match &p.waits { Some(w) => now - w.since < 900.0, None => p.error.is_none() && (p.playing() || p.loading() || p.stalled()) });
+        if self.awake == on { return; }
+        self.awake = on;
+        #[cfg(target_os = "android")]
+        { let _ = tx; android::keep_awake(on); }
+        #[cfg(not(target_os = "android"))]
+        tx.set_keep_awake(on);
+    }
+
     /// After a busy exhaustion fetched the sources: switch to the best untried non-torrent copy.
     /// Only for the exact play that asked (its media key); the pending state is cleared on
     /// every path out, so a failed or stale fallback never lingers into the next play.
@@ -6690,11 +6707,14 @@ impl State {
         }
         self.fallback_pending = false;
         self.fallback_for = None;
-        if p.error.is_none() || p.item.tmdb.is_none() { return; }
+        if p.error.is_none() && p.waits.is_none() || p.item.tmdb.is_none() { return; }
         let Some((_, list)) = &self.sources else { return };
         let current = p.item.media_key.clone();
+        // A playlist without a free stream has none for its other copies either.
+        let playlist = |key: &str| key.split_once('|').filter(|(kind, _)| matches!(*kind, "movie" | "ep")).and_then(|(_, rest)| rest.split('|').next()).map(str::to_owned);
+        let taken = playlist(&current).filter(|_| p.waits.as_ref().is_some_and(|w| !w.same_playlist_may_work()));
         let tried: Vec<String> = p.tried_sources.clone();
-        let Some(src) = list.sources.iter().find(|x| x.key != current && x.origin != "torrent" && !tried.contains(&x.key)
+        let Some(src) = list.sources.iter().find(|x| x.key != current && x.origin != "torrent" && !tried.contains(&x.key) && (taken.is_none() || playlist(&x.key) != taken)
             // Core has been through the add-ons' copies already, and never has one fetched unasked.
             && !(x.origin == "addon" && (current.starts_with("add|") || x.waiting || x.did.as_deref().is_some_and(|d| d != "played")))) else { return };
         let item = Playing { media_key: src.key.clone(), title: p.item.title.clone(), subtitle: p.item.subtitle.clone(),
@@ -6798,7 +6818,7 @@ impl State {
         #[cfg(engine)]
         let video = previewed.unwrap_or_else(|| backend::open(in_use::address(&item.media_key, false), start, self.waker.clone(), self.prefs.clone(), std::time::Duration::ZERO));
         self.play = Some(Play {
-            player: None, previous: None, opened: false, in_use: Default::default(), item, queue, offset: start, duration: 0.0,
+            player: None, previous: None, opened: false, in_use: Default::default(), waits: None, refused_at: 0.0, item, queue, offset: start, duration: 0.0,
             saved_at: self.clock, checkpoint: start, last_saved: None, was_playing: false,
             tap_gen: u32::MAX, tap_pts: -1.0, tap_from: 0, head_buf: SampleBuf::default(), head_from: 0.0, head32_from: 0.0, head_done: start >= 30.0, head_uploaded: false, head_sent: 0,
             tail_buf: SampleBuf::default(), tail_sent: 0, tail_from: 0.0, tail32_from: 0.0, tail_active: false, tail_done: false, skips_checked_at: 0.0, intro_provisional: false, credits_provisional: false,
@@ -8390,6 +8410,8 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         s.start_fallback();
     }
     s.poll_in_use(now);
+    changed |= s.poll_waiting(now);
+    s.keep_awake(now, tx);
     if let Some(t) = &s.taken {
         if s.play.is_some() || (t.mine && now >= t.since + in_use::TAKEN_FOR) { s.taken = None; } else if t.mine { tx.wake_after(std::time::Duration::from_secs(1)); }
     }
@@ -8537,7 +8559,7 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                     }
                 }
             }
-            let why = v.failed().or_else(|| v.open_timed_out().then(|| "5XX: open timed out".to_string()));
+            let why = v.failed().or_else(|| (v.open_timed_out() && now - p.refused_at > 20.0).then(|| "5XX: open timed out".to_string()));
             if why.as_deref().is_some_and(|why| p.in_use.refused(why)) { p.opened = false; tx.wake_after(std::time::Duration::from_millis(16)); return true; }
             if let Some(why) = why {
                 let at = p.checkpoint;
@@ -8645,7 +8667,7 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             else if let Some(pl) = &p.player { pl.pause(); }
         }
         // While it opens, the spinner turns smoothly; otherwise four checks a second are enough.
-        let opening = s.play.as_ref().is_some_and(|p| p.loading() || p.stalled());
+        let opening = s.play.as_ref().is_some_and(|p| p.loading() || p.stalled() || p.waits.is_some());
         // Exo overlay with the controls hidden and no panel open (the test the redraw
         // suppression below applies): nothing in the Rune layer changes between checks except
         // the skip pill, the end of the stream, the 5 s checkpoint saves and the 1 s stats
@@ -9696,15 +9718,20 @@ fn fill(s: &mut State) {
         }
         // profiles opens the account menu, profiles:new the form in it.
         if start.starts_with("profiles") { s.account_open = true; if start.ends_with(":new") { s.profile_edit = Some(ProfileEdit::new(None, 1)); } }
-        // devices:busy, devices:cast and devices:player show others watching; inuse:<theirs|mine> the player when they have the stream; taken:<..> when they took it.
+        // devices:busy, devices:cast and devices:player show others watching; inuse:<theirs|mine> the player when they have the stream; waits:<ended|others|free|unknown> when the provider refuses it; taken:<..> when they took it.
         #[cfg(linked)]
         if let Some(what) = start.strip_prefix("devices:") {
             if what == "player" { s.play(Playing { title: "Dune: Part Two".into(), media_key: "movie|none|1".into(), ..Default::default() }, vec![]); }
             devices::sample(s, what == "cast", what == "player");
         }
-        if let Some((what, whose)) = start.split_once(':').filter(|(w, _)| matches!(*w, "inuse" | "taken")) {
+        if let Some((what, whose)) = start.split_once(':').filter(|(w, _)| matches!(*w, "inuse" | "taken" | "waits")) {
             let who = serde_json::json!({ "id": "x", "name": "Mankaran", "colour": 3 });
-            if what == "taken" {
+            if what == "waits" {
+                s.play(Playing { title: "Dune: Part Two".into(), media_key: "movie|none|1".into(), ..Default::default() }, vec![]);
+                let ended = (whose == "ended").then(|| in_use::Ended { name: "DESKTOP".into(), here: false, seconds: 40.0, usual: Some(302.0) });
+                let now = s.clock;
+                if let Some(p) = &mut s.play { p.waits = Some(in_use::Waiting::sample(whose, ended, now)); #[cfg(engine)] { p.video = None; } }
+            } else if what == "taken" {
                 s.taken = Some(in_use::Taken { title: "Foundation".into(), mine: whose == "mine", since: s.clock + 60.0, ..in_use::Taken::new(&serde_json::json!({ "name": "Jask’s PC", "who": who }), None, 0.0) });
             } else {
                 s.play(Playing { title: "Dune: Part Two".into(), media_key: "movie|none|1".into(), ..Default::default() }, vec![]);
@@ -9836,7 +9863,7 @@ fn first_state(handle: AppHandle<State>, prefs: prefs::Prefs, prefs_note: Option
         card_grow_focus: None,
         hero_lit: rune::Live::new(0.0),
         card_grow_hover: None,
-        pin_entry: None, asks: Vec::new(), ask_note: None, taken: None,
+        pin_entry: None, asks: Vec::new(), ask_note: None, taken: None, awake: false,
         parental_ok: false,
         last_focus_key: None, tv_dpad_at: None,
         tv_bar_opacity: rune::Live::new(1.0),

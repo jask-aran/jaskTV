@@ -24,7 +24,7 @@ const PIECE_MAX: u64 = 16 * 1024 * 1024;
 const PIECE_JUMP: u64 = 8 * 1024 * 1024;
 const PIECE_SECONDS: f64 = 3.0;
 /// How long a busy provider is asked again before giving up: it can take twenty seconds to let go of a connection.
-const BUSY_FOR: Duration = Duration::from_secs(30);
+pub const BUSY_FOR: Duration = Duration::from_secs(30);
 /// Other failures in a row before giving up.
 const TRIES: u32 = 6;
 
@@ -169,7 +169,9 @@ pub struct Remote {
     piece: u64,
     /// Bytes a second, from the pieces so far.
     speed: f64,
-    busy_since: Option<Instant>,
+    /// Since when it has said it is busy, and how long that is waited for.
+    pub busy_since: Option<Instant>,
+    pub patience: Duration,
     failures: u32,
     not_before: Option<Instant>,
     jumped: Option<Instant>,
@@ -183,7 +185,7 @@ pub struct Remote {
 impl Remote {
     pub fn new(url: &str, agent: &str) -> Option<Remote> {
         Some(Remote { agent: agent.replace(['\r', '\n'], ""), url: Url::parse(url)?, found: None, hops: 0, conn: None, phase: Phase::Idle, size: None,
-            closes: false, piece: PIECE_MIN * 2, speed: 0.0, busy_since: None, failures: 0, not_before: None, jumped: None,
+            closes: false, piece: PIECE_MIN * 2, speed: 0.0, busy_since: None, patience: BUSY_FOR, failures: 0, not_before: None, jumped: None,
             heard: Instant::now(), connections: 0, jumps_kept: 0, asked_to: 0 })
     }
 
@@ -368,8 +370,9 @@ impl Remote {
                 self.note(&format!("busy, {status}"));
                 self.drop_connection();
                 let since = *self.busy_since.get_or_insert_with(Instant::now);
-                if since.elapsed() > BUSY_FOR { self.busy_since = None; return Err(Fail::Status(status)); }
-                let wait = (300 + since.elapsed().as_millis() as u64 / 4).min(1500);
+                if since.elapsed() > self.patience { self.busy_since = None; return Err(Fail::Status(status)); }
+                // It lets go within seconds or, of a film, after minutes: no need to ask as often then.
+                let wait = (300 + since.elapsed().as_millis() as u64 / 4).min(if since.elapsed() > BUSY_FOR { 3000 } else { 1500 });
                 self.not_before = Some(Instant::now() + Duration::from_millis(wait));
             }
             200 | 416 => { self.drop_connection(); return Err(Fail::Unsupported); }

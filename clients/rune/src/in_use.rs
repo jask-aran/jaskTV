@@ -158,7 +158,61 @@ pub struct InUse {
 const AGAIN: f64 = 5.0;
 
 #[derive(serde::Deserialize)]
-struct Asked { #[serde(default)] holder: Option<Holder> }
+struct Asked { #[serde(default)] holder: Option<Holder>, #[serde(default)] verdict: String, #[serde(default)] ended: Option<Ended> }
+
+/// The last of the account's own streams to stop, which the provider may go on counting for minutes.
+#[derive(serde::Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct Ended {
+    pub name: String,
+    pub here: bool,
+    /// Ago, when core was asked.
+    pub seconds: f64,
+    /// How many it usually counts one for.
+    pub usual: Option<f64>,
+}
+
+/// The provider refuses the stream though none of the account's devices is in the way: the player says so, and starts as
+/// soon as it is let.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Waiting {
+    pub since: f64,
+    /// Core's word on the playlist's streams: "ended", "others", "free", "ours" or "unknown"; empty before it has answered.
+    pub verdict: String,
+    pub ended: Option<Ended>,
+    heard_at: f64,
+    again_at: f64,
+    /// When it was last refused.
+    refused_at: f64,
+    /// Other copies have been looked for.
+    looked: bool,
+}
+
+/// Said only once it has lasted this long: a skip is often refused for a moment.
+const REFUSED_FOR: f64 = 3.0;
+/// After this long another copy is looked for.
+const LOOK_ELSEWHERE: f64 = 30.0;
+
+impl Waiting {
+    /// What it waits for, and what to expect. A line each, or they reach the seek bar on a phone.
+    pub fn words(&self, now: f64) -> (String, String) {
+        if self.verdict == "others" { return ("Something else is using your playlist".into(), "Not one of your jaskTV devices. This starts when it stops.".into()); }
+        if self.verdict == "free" { return ("This copy isn’t opening".into(), "Still trying. Another source may work.".into()); }
+        let Some(e) = &self.ended else { return ("Your provider has no free stream yet".into(), "This starts by itself.".into()) };
+        let what = if e.here { "your last stream".to_string() } else if e.name.is_empty() { "the stream on another device".into() } else { format!("the stream on {}", e.name) };
+        let left = e.usual.map(|u| u - e.seconds - (now - self.heard_at));
+        let when = match left { Some(l) if l > 90.0 => format!(", usually within {} minutes", (l / 60.0).ceil()), Some(l) if l > 0.0 => ", usually within a minute or two".into(), _ => String::new() };
+        (format!("Your provider still counts {what}"), format!("This starts by itself{when}."))
+    }
+
+    /// Whether another copy on the same playlist could do better: not while it is the playlist's stream that is missing.
+    pub fn same_playlist_may_work(&self) -> bool { self.verdict == "free" }
+
+    #[cfg(any(test, not(target_arch = "wasm32")))]
+    pub fn sample(verdict: &str, ended: Option<Ended>, now: f64) -> Waiting {
+        Waiting { since: now, verdict: verdict.into(), ended, heard_at: now, again_at: f64::MAX, refused_at: now, looked: true }
+    }
+}
 
 /// Where the player opens what it plays: refused while another device has the stream, unless that one was stopped.
 pub fn address(key: &str, take: bool) -> String { net::url(&format!("/api/direct?k={}{}", enc(key), if take { "" } else { "&ask=1" })) }
@@ -167,6 +221,13 @@ impl Play {
     pub fn address(&self) -> String { address(&self.item.media_key, self.in_use.take) }
     /// A failure isn't one yet: it may be that another device has the stream.
     pub fn asking(&self) -> bool { self.in_use.asking }
+    /// For how long the provider has refused it because its stream is taken.
+    pub fn refused(&self) -> Option<f64> {
+        #[cfg(not(target_arch = "wasm32"))]
+        return crate::film::busy(&enc(&self.item.media_key)).map(|t| t.as_secs_f64());
+        #[cfg(target_arch = "wasm32")]
+        None
+    }
 }
 
 impl InUse {
@@ -190,7 +251,7 @@ impl State {
     /// Asks core who is in the way of what has just been opened.
     pub fn ask_who_plays(&mut self) {
         let Some(p) = &mut self.play else { return };
-        if p.in_use.take || p.in_use.again_at == f64::MAX { return; }
+        if p.in_use.take && p.waits.is_none() || p.in_use.again_at == f64::MAX { return; }
         p.in_use.asking = true;
         let key = p.item.media_key.clone();
         net::get(&self.handle, &format!("/api/logins/ask?k={}", enc(&key)), move |s, r: Result<Asked, String>, tx| {
@@ -198,11 +259,15 @@ impl State {
             let Some(p) = s.play.as_mut().filter(|p| p.item.media_key == key && p.in_use.asking) else { return };
             p.in_use.asking = false;
             // An older server doesn't know the question; one that can't answer holds up nothing.
-            let holder = r.ok().and_then(|r| r.holder);
+            let holder = r.ok().and_then(|r| {
+                if let Some(w) = p.waits.as_mut().filter(|w| w.again_at != f64::MAX) { (w.verdict, w.ended, w.heard_at) = (r.verdict, r.ended, now); }
+                r.holder
+            });
             match holder {
-                Some(h) if !p.opened => {
+                Some(h) if !p.opened || p.waits.is_some() => {
                     let (first, button) = (p.in_use.holder.is_none(), h.first());
                     p.error = Some(h.words());
+                    p.waits = None;
                     p.retry_at = 0.0;
                     p.in_use.again_at = now + AGAIN;
                     p.in_use.holder = Some(h);
@@ -212,7 +277,7 @@ impl State {
                 }
                 // It has stopped there by itself.
                 None if p.in_use.holder.is_some() && !p.in_use.stopping => s.retry_playback(),
-                None if p.in_use.refused => { p.in_use.take = true; s.retry_playback(); }
+                None if p.in_use.refused && !p.in_use.take => { p.in_use.take = true; s.retry_playback(); }
                 _ => {}
             }
             tx.wake_after(std::time::Duration::from_millis(16));
@@ -227,6 +292,34 @@ impl State {
         if !again && !u.ask { return; }
         if let Some(p) = &mut self.play { p.in_use.ask = false; }
         self.ask_who_plays();
+    }
+
+    /// Whether the provider is refusing what is being played, and what is said of it meanwhile. True when that changed.
+    pub fn poll_waiting(&mut self, now: f64) -> bool {
+        let Some(p) = &mut self.play else { return false };
+        if p.waits.as_ref().is_some_and(|w| w.again_at == f64::MAX) { return false; }
+        let refused = p.refused();
+        if refused.is_some() { p.refused_at = now; }
+        // A live channel is opened anew each time, and between two refusals there's a moment without one.
+        #[cfg(engine)]
+        let tried = p.busy_tries > 1;
+        #[cfg(not(engine))]
+        let tried = false;
+        let refused = refused.is_some_and(|t| t >= REFUSED_FOR) || p.retry_at > 0.0 || tried;
+        let lately = refused || p.waits.as_ref().is_some_and(|w| now - w.refused_at < 8.0);
+        if p.in_use.holder.is_some() || !lately || !(p.loading() || p.stalled() || p.retry_at > 0.0) { return p.waits.take().is_some(); }
+        let new = p.waits.is_none();
+        let w = p.waits.get_or_insert_with(|| Waiting { since: now, ..Default::default() });
+        if refused { w.refused_at = now; }
+        if !w.looked && now - w.since >= LOOK_ELSEWHERE && !w.verdict.is_empty() {
+            w.looked = true;
+            p.fallback_requested = p.item.tmdb.is_some();
+        }
+        if now >= w.again_at && !p.in_use.asking {
+            w.again_at = now + 2.0 * AGAIN;
+            self.ask_who_plays();
+        }
+        new
     }
 
     /// Has the other device let go of the stream, then plays here.
@@ -277,6 +370,21 @@ mod tests {
         let mut u = InUse::default();
         assert!(!u.refused("5XX: 503") && u.refused("Playback failed (HTTP 409)") && !u.refused("409"), "asked about once");
         assert!(address("live|a|1", false).ends_with("/api/direct?k=live%7Ca%7C1&ask=1") && !address("live|a|1", true).contains("ask"));
+    }
+
+    #[test]
+    fn a_provider_that_refuses_is_explained() {
+        let of = |json: &str| { let a = serde_json::from_str::<Asked>(json).unwrap(); Waiting { verdict: a.verdict, ended: a.ended, heard_at: 10.0, ..Default::default() } };
+        let w = of(r#"{"holder":null,"verdict":"ended","ended":{"name":"Jask’s PC","here":false,"seconds":40,"usual":302}}"#);
+        assert_eq!(w.words(10.0), ("Your provider still counts the stream on Jask’s PC".into(), "This starts by itself, usually within 5 minutes.".into()));
+        assert_eq!(w.words(130.0).1, "This starts by itself, usually within 3 minutes.");
+        assert_eq!(w.words(250.0).1, "This starts by itself, usually within a minute or two.");
+        assert_eq!(w.words(900.0).1, "This starts by itself.", "past the usual, nothing is promised");
+        assert_eq!(of(r#"{"holder":null,"verdict":"ended","ended":{"name":"X","here":true,"seconds":1,"usual":null}}"#).words(10.0), ("Your provider still counts your last stream".into(), "This starts by itself.".into()));
+        assert_eq!(of(r#"{"holder":null,"verdict":"others","ended":null}"#).words(10.0).0, "Something else is using your playlist");
+        // An older server says only who is in the way.
+        assert_eq!(of(r#"{"holder":null}"#).words(10.0).0, "Your provider has no free stream yet");
+        assert!(of(r#"{"verdict":"free"}"#).same_playlist_may_work() && !w.same_playlist_may_work());
     }
 
     #[test]

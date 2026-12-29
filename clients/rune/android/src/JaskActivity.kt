@@ -29,6 +29,7 @@ import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.Window
+import android.view.WindowManager
 import android.widget.FrameLayout
 import dev.rune.RuneActivity
 import java.lang.ref.WeakReference
@@ -366,7 +367,13 @@ class JaskActivity : RuneActivity() {
         return b.build()
     }
 
+    private fun applyAwake() {
+        if (awake) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+    }
+
     private fun applyPlaying() {
+        applyAwake()
         if (pipSupported()) runCatching { setPictureInPictureParams(pipParams()) }
         // While the player is up the picture owns the screen: hide the status and navigation bars
         // (immersive, swipe to peek) and bring them back for browsing. In PiP the window is separate.
@@ -527,6 +534,7 @@ class JaskActivity : RuneActivity() {
 
         @Volatile private var current = WeakReference<JaskActivity>(null)
         @Volatile private var playing = false
+        @Volatile private var awake = false
         private val main = Handler(Looper.getMainLooper())
 
         /**
@@ -543,6 +551,13 @@ class JaskActivity : RuneActivity() {
         fun setPlaying(on: Boolean) {
             playing = on
             main.post { current.get()?.applyPlaying() }
+        }
+
+        /** Something plays, or is about to (android.rs `keep_awake`); any thread. */
+        @JvmStatic
+        fun keepAwake(on: Boolean) {
+            awake = on
+            main.post { current.get()?.applyAwake() }
         }
 
         /** A film goes from this device to a TV (android.rs `feeding`); any thread. */
