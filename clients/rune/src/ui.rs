@@ -733,16 +733,7 @@ pub(crate) fn tv_topbar_down_target(s: &State) -> Option<(String, bool)> {
     }
     if s.dest != Dest::Home { return None; }
     if let Some(t) = personal_shelf_target(s, None, false) { return Some(t); }
-    // Recently added, selected exactly as `home_dest_page` selects it.
-    let mut seen = std::collections::HashSet::new();
-    let mut top: Vec<&Card> = Vec::new();
-    for card in s.owned_cards(0).iter().chain(s.owned_cards(1)) {
-        if !seen.insert(card.key.as_str()) { continue; }
-        if top.len() == 24 && card.added <= top.last().map_or(0, |c| c.added) { continue; }
-        let pos = top.iter().position(|c| c.added < card.added).unwrap_or(top.len());
-        top.insert(pos, card);
-        top.truncate(24);
-    }
+    let top = newest_owned(s);
     if top.is_empty() { return None; }
     let keys: Vec<String> = top.iter().enumerate().map(|(n, card)| format!("recent-{}-{n}", card.key)).collect();
     Some((row_entry_target(s, &keys, Some("recently-added"), Some("home-recent")), true))
@@ -5035,25 +5026,30 @@ fn search_page(s: &State, w: f32) -> El {
     }
 }
 
+/// What Home shows as recently added: the 24 newest, newest first, and of those as old as each other the first come. Every
+/// build of Home goes through every title owned, so nothing is copied or sorted for the rest of them.
+fn newest_owned(s: &State) -> Vec<&Card> {
+    // Films and shows are mostly one list, gone through once.
+    let (films, shows) = (s.owned_cards(0), s.owned_cards(1));
+    let shows = if std::ptr::eq(films, shows) { &[] } else { shows };
+    let mut top: Vec<&Card> = Vec::new();
+    for card in films.iter().chain(shows) {
+        if top.len() == 24 && card.added <= top.last().map_or(0, |c| c.added) { continue; }
+        if top.iter().any(|c| c.key == card.key) { continue; }
+        let pos = top.iter().position(|c| c.added < card.added).unwrap_or(top.len());
+        top.insert(pos, card);
+        top.truncate(24);
+    }
+    top
+}
+
 /// Home joins the personal shelves across media types and links directly to the server catalogue.
 fn home_dest_page(s: &State, w: f32, _h: f32) -> El {
     let mut page = col().w_full().pt(page_header() + 8.0).pb(48.0).gap(12.0);
     if (cfg!(target_os = "android") || forced_phone()) && !on_tv() { page = page.child(el().pl(page_start() + content_inset()).pr(right_pad()).child(dest_heading(&icons::HOME, "Home"))); }
     page = page.children(syncing::settling(s).map(|b| row().w_full().pl(page_start() + content_inset()).pr(right_pad()).child(b)));
     page = personal_sections(s, None, page, w, None);
-    // Newest 24 without cloning or sorting the whole combined catalogue: keep a bounded,
-    // descending-by-added list of references (stable for equal timestamps, as the old full
-    // stable sort was), cloning only the 24 that display.
-    let mut seen = std::collections::HashSet::new();
-    let mut top: Vec<&Card> = Vec::new();
-    for card in s.owned_cards(0).iter().chain(s.owned_cards(1)) {
-        if !seen.insert(card.key.as_str()) { continue; }
-        if top.len() == 24 && card.added <= top.last().map_or(0, |c| c.added) { continue; }
-        let pos = top.iter().position(|c| c.added < card.added).unwrap_or(top.len());
-        top.insert(pos, card);
-        top.truncate(24);
-    }
-    let recent: Vec<Card> = top.into_iter().cloned().collect();
+    let recent: Vec<Card> = newest_owned(s).into_iter().cloned().collect();
     if !recent.is_empty() {
         let line = "home-recent";
         let width = watchlist_width(w);

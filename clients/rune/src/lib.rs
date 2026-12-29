@@ -4418,7 +4418,7 @@ impl State {
         let request = self.owned_request;
         net::get(&self.handle, "/api/owned", move |s: &mut State, result: Result<Vec<Card>, String>, _| {
             if s.owned_request == request {
-                if let Ok(cards) = result { s.server_owned = Some(cards); s.bump_listing_rev(); }
+                if let Ok(cards) = result { s.owned_came(cards); }
             }
         });
     }
@@ -4526,10 +4526,7 @@ impl State {
                                 handle.update(move |s: &mut State, tx| {
                                     if s.cached_preload_gen != preload_gen || s.library.is_some() { return; }
                                     s.stale_library = true;
-                                    s.watching = lib.watching.clone();
-                                    s.library = Some(lib);
-                                    s.refresh_title_lookups();
-                                    s.bump_listing_rev();
+                                    s.library_came(lib);
                                     let mut resumed = false;
                                     if let Some((item, paused)) = s.resume_on_start.take() {
                                         if s.play.is_none() {
@@ -4577,6 +4574,19 @@ impl State {
         });
     }
 
+    /// The Library, saved or live, in place of the one there was.
+    fn library_came(&mut self, lib: Library) {
+        self.watching = lib.watching.clone();
+        self.library = Some(lib);
+        self.refresh_title_lookups();
+        self.bump_listing_rev();
+    }
+
+    fn owned_came(&mut self, cards: Vec<Card>) {
+        self.server_owned = Some(cards);
+        self.bump_listing_rev();
+    }
+
     pub fn load_library(&mut self) {
         self.library_request += 1;
         let request = self.library_request;
@@ -4588,10 +4598,7 @@ impl State {
             if s.library_request != request { return; }
             if let Ok(l) = r {
                 s.stale_library = l.cached;
-                s.watching = l.watching.clone();
-                s.library = Some(l);
-                s.refresh_title_lookups();
-                s.bump_listing_rev();
+                s.library_came(l);
                 if let Some((item, paused)) = s.resume_on_start.take() {
                     if s.play.is_none() {
                         let queue = item.next.clone();
@@ -10707,6 +10714,53 @@ mod tests {
             let most = rest.iter().copied().fold(0.0, f64::max);
             let median = |v: &mut Vec<f64>| { v.sort_by(f64::total_cmp); v[v.len() / 2] };
             println!("MOVE {what}: handling {:.0} us, first frame {:.0}, the rest {:.0} (most {most:.0}), built {built} times in {presses}; {}", median(&mut press), median(&mut first), median(&mut rest), path.join(" "));
+        }
+    }
+
+    /// What opening on Home costs with a large library: the saved Library read and parsed off the UI's thread, then taken in
+    /// and drawn, and the live one after it. `JASKTV_LIBRARY=<core's folder> cargo test --release home_start_cost -- --ignored
+    /// --nocapture`, its `answers/` holding `library.json` and `owned.json`.
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn home_start_cost() {
+        let ms = |t: rune::time::Instant| t.elapsed().as_secs_f64() * 1e3;
+        let dir = std::path::PathBuf::from(std::env::var("JASKTV_LIBRARY").unwrap());
+        let key = jasktv_core::view_key(&["library"], &[("maxHeight", "1080"), ("language", "en")]);
+        let answer = |n: &str| std::fs::read(dir.join("answers").join(n)).unwrap();
+        let size = if ui::desktop_layout() { (1440.0, 900.0) } else { (960.0, 540.0) };
+        for round in ["first", "again"] {
+            let t = rune::time::Instant::now();
+            let text = jasktv_core::cached_view(&dir, &key).expect("a saved Library");
+            let read = ms(t);
+            let t = rune::time::Instant::now();
+            let lib: Library = serde_json::from_str(&text).unwrap();
+            println!("START {round}: {} titles, {:.1} MB saved, read in {read:.1} ms and parsed in {:.1}, off the UI's thread", lib.owned.len(), text.len() as f64 / 1e6, ms(t));
+            let app = App::new(AppSpec::without_init("t", size, ui::view));
+            let s = first_state(app.handle(), prefs::Prefs { welcomed: true, ..Default::default() }, None, true, true);
+            let mut rt = rune::Runtime::new(s, ui::view, size, rune::Env::new(true, 2.0));
+            let t = rune::time::Instant::now();
+            rt.frame(1.0 / 60.0);
+            println!("START {round}: Home with nothing in {:.1} ms", ms(t));
+            let mut step = |what: &str, f: Box<dyn FnOnce(&mut State)>| {
+                let f = std::cell::Cell::new(Some(f));
+                let t = rune::time::Instant::now();
+                rt.update(|s, _| f.take().unwrap()(s));
+                let taken = ms(t);
+                let t = rune::time::Instant::now();
+                rt.frame(1.0 / 60.0);
+                let first = ms(t);
+                for _ in 0..30 { rt.frame(1.0 / 60.0); }
+                println!("START {round}: {what}: taken in in {taken:.2} ms, drawn in {first:.2}; {} elements", rt.core().tree.iter_nodes().count());
+            };
+            step("the saved Library", Box::new(move |s| s.library_came(lib)));
+            step("nothing", Box::new(|_| {}));
+            let lib: Library = serde_json::from_slice(&answer("library.json")).unwrap();
+            step("the live Library", Box::new(move |s| s.library_came(lib)));
+            let own: Vec<Card> = serde_json::from_slice(&answer("owned.json")).unwrap();
+            let again = own.clone();
+            step("what is owned", Box::new(move |s| s.owned_came(own)));
+            step("what is owned, again", Box::new(move |s| s.owned_came(again)));
+            step("nothing", Box::new(|_| {}));
         }
     }
 

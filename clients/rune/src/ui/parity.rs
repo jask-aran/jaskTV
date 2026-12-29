@@ -44,6 +44,29 @@ fn film() -> Runtime<State> {
     rt
 }
 
+/// Recently added on Home: the newest 24 of everything owned, each once, whether films and shows are one list or two.
+#[test]
+fn home_shows_the_newest_titles_each_once() {
+    let app = rune::App::new(rune::AppSpec::without_init("t", (960.0, 540.0), super::view));
+    let mut s = crate::first_state(app.handle(), crate::prefs::Prefs::default(), None, true, true);
+    let card = |show: bool, n: i64, added: i64| Card { key: format!("own-{show}-{n}"), show, added, ..Default::default() };
+    let keys = |s: &State| super::newest_owned(s).iter().map(|c| c.key.clone()).collect::<Vec<_>>();
+    // Every pair was added together: of those, the first in the list comes first.
+    let owned: Vec<Card> = (0..100).map(|n| card(n % 3 == 0, n, n * 7 % 100 / 2)).collect();
+    let mut newest = owned.clone();
+    newest.sort_by_key(|c| -c.added);
+    let newest: Vec<String> = newest.into_iter().take(24).map(|c| c.key).collect();
+    s.library = Some(Library { owned: owned.clone(), ..Default::default() });
+    assert_eq!(keys(&s), newest);
+    s.server_owned = Some(owned);
+    assert_eq!(keys(&s), newest);
+    // Nothing owned but films in the Library: the shows are the Shows page's.
+    s.server_owned = None;
+    s.library = Some(Library { owned: vec![card(false, 1, 5), card(false, 2, 9)], ..Default::default() });
+    s.homes[1] = Some(crate::model::Home { owned: vec![card(true, 3, 7), card(false, 2, 9)], ..Default::default() });
+    assert_eq!(keys(&s), ["own-false-2", "own-true-3", "own-false-1"]);
+}
+
 /// Two quick presses on the picture: a computer's window fills the screen and leaves it again, a phone skips ten seconds on
 /// the side they were on. A remote has its arrows for both.
 #[test]
