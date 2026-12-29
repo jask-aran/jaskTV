@@ -53,6 +53,9 @@ struct Channel {
     /// Its country and kind: a place in `Window::groups`, once core has sorted the streams.
     #[serde(default)]
     group: Option<usize>,
+    /// It is a line between channels, not one of them (`is_header`).
+    #[serde(skip)]
+    header: bool,
 }
 
 /// Every stream and what's on it: the guide's. The other pages have small answers of their own (`feed`).
@@ -76,6 +79,23 @@ struct Window {
     sorting: bool,
     #[serde(default)]
     cached: bool,
+    /// Every category's name.
+    #[serde(skip)]
+    categories: std::collections::BTreeSet<String>,
+}
+
+/// The window as it comes, with what is worked out over every stream done where it is read, off the UI's thread.
+struct Whole(Window);
+
+impl<'de> Deserialize<'de> for Whole {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let mut w = Window::deserialize(d)?;
+        for c in &mut w.channels {
+            c.header = is_header(&c.name);
+            if !w.categories.contains(&c.category) { w.categories.insert(c.category.clone()); }
+        }
+        Ok(Self(w))
+    }
 }
 
 #[derive(Default, Clone, PartialEq)]
@@ -359,19 +379,19 @@ fn region_name(code: &str) -> &str {
 /// Desktop's header fades as the page under it scrolls.
 fn report_desktop_header_scroll(s: &mut State, y: f32) { if desktop_layout() { s.set_tv_scroll(y); } }
 
-fn is_header(c: &Channel) -> bool {
-    let n = c.name.trim();
+fn is_header(name: &str) -> bool {
+    let n = name.trim();
     n.contains("###") || n.starts_with("===") || n.starts_with("***") || n.starts_with("---") || n.starts_with("★★★")
 }
 fn my_tv(c: &Channel) -> bool { c.saved_order.is_some() || c.favourite }
 
 impl Guide {
-    fn set_groups(&mut self, names: std::collections::BTreeSet<String>) {
+    fn set_groups(&mut self) {
         self.groups = vec![Group::All, Group::MyTv, Group::Favourites, Group::Sports];
         self.groups.extend(Genre::ALL.into_iter().filter(|g| *g != Genre::Sports).map(Group::Genre));
         let regions: std::collections::BTreeSet<_> = self.data.groups.iter().filter(|g| !g.0.is_empty()).map(|g| g.0.clone()).collect();
         self.groups.extend(regions.into_iter().map(Group::Region));
-        self.groups.extend(names.into_iter().filter(|n| !self.hidden.contains(n)).map(Group::Category));
+        self.groups.extend(self.data.categories.iter().filter(|n| !self.hidden.contains(n)).cloned().map(Group::Category));
         if matches!(&self.group, Group::Category(n) if self.hidden.contains(n)) {
             self.group = Group::All;
         }
@@ -379,7 +399,7 @@ impl Guide {
 
     fn shown(&self, ci: usize) -> bool {
         let channel = &self.data.channels[ci];
-        !self.hidden.contains(&channel.category) && !is_header(channel)
+        !channel.header && !self.hidden.contains(&channel.category)
     }
 
     /// The tab this page belongs to.
@@ -486,7 +506,7 @@ impl Guide {
     }
 }
 
-fn apply_window(g: &mut Guide, clock: f64, data: Window, tx: &mut Tx) {
+fn apply_window(g: &mut Guide, clock: f64, Whole(data): Whole, tx: &mut Tx) {
     g.loaded = true;
     if data.cached {
         // The saved first view paints immediately; fetch the live window right after.
@@ -499,9 +519,13 @@ fn apply_window(g: &mut Guide, clock: f64, data: Window, tx: &mut Tx) {
         g.refresh = clock + 300.0;
     }
     g.error = None;
-    let names = data.channels.iter().map(|c| c.category.clone()).collect::<std::collections::BTreeSet<_>>();
-    g.data = data;
-    g.set_groups(names);
+    let old = std::mem::replace(&mut g.data, data);
+    // Letting go of tens of thousands of channels takes longer than a frame.
+    #[cfg(not(target_arch = "wasm32"))]
+    if old.channels.len() > 1000 { std::thread::spawn(move || drop(old)); }
+    #[cfg(target_arch = "wasm32")]
+    drop(old);
+    g.set_groups();
     g.filter();
     tx.instant();
 }
@@ -518,8 +542,7 @@ impl State {
         if hidden_changed {
             self.live.hidden = if self.prefs.hidden_unlocked { Vec::new() } else { self.prefs.hidden.clone() };
             (self.live.sport_at, self.live.tv_at) = (0.0, 0.0);
-            let names = self.live.data.channels.iter().map(|c| c.category.clone()).collect();
-            self.live.set_groups(names);
+            self.live.set_groups();
             self.live.filter();
         }
         let g = &mut self.live;
@@ -538,20 +561,11 @@ impl State {
         if wanted && !g.pending && !g.saving && (self.clock >= g.refresh || (outside && g.error.is_none())) {
             g.pending = true;
             let from = left - 60 * MIN;
-            // What was saved of it last time; a browser keeps nothing.
-            #[cfg(not(target_arch = "wasm32"))]
-            if !g.loaded {
-                let key = jasktv_core::view_key(&["live"], &[("from", &from.to_string())]);
-                if let Some(mut data) = crate::net::cached_view(&key).and_then(|t| serde_json::from_str::<Window>(&t).ok()) {
-                    data.cached = true;
-                    let clock = self.clock;
-                    apply_window(g, clock, data, tx);
-                }
-            }
+            // The first answer is what core saved of it last time.
             net::get(
                 &self.handle,
                 &format!("/api/live?from={from}"),
-                |s, result: Result<Window, String>, tx| {
+                |s, result: Result<Whole, String>, tx| {
                     if !s.signed_in() {
                         return;
                     }
@@ -962,12 +976,10 @@ fn guide_page(s: &State, w: f32, h: f32) -> El {
             .key("guide-rows")
             .w(width + px(3 * DAY))
             .growth(GrowthSpec::default())
-            .virtual_rows(
+            .virtual_rows_key_with(
                 g.rows.len(),
                 ROW,
-                |s: &State, i| {
-                    Cow::Owned(s.live.station(i).map(|c| c.key.clone()).unwrap_or_default())
-                },
+                |s: &State, i, emit: &mut dyn FnMut(&str)| emit(s.live.station(i).map_or("", |c| &c.key)),
                 move |s: &State, i| station_row(s, i, width, side),
             )
             .virtual_rows_version(g.version);
@@ -1780,7 +1792,7 @@ mod tests {
     /// A channel pressed in the guide is one stream. Its others follow once core has listed them, and nothing is said before.
     #[test]
     fn a_guides_channel_has_its_other_streams_behind_it() {
-        let mut rt = runtime(View::Guide, (960.0, 540.0), |g| g.data.channels = vec![Channel { key: "p|1".into(), name: "One".into(), category: "News".into(), logo: None, favourite: false, schedule: None, saved_order: None, group: None }]);
+        let mut rt = runtime(View::Guide, (960.0, 540.0), |g| g.data.channels = vec![Channel { key: "p|1".into(), name: "One".into(), category: "News".into(), logo: None, favourite: false, schedule: None, saved_order: None, group: None, header: false }]);
         rt.update(|s, tx| {
             s.tune_channel(0);
             s.live.heard_for.clear();
@@ -2603,6 +2615,69 @@ mod tests {
         for _ in 0..10 { rt.frame(1.0 / 60.0); }
         let home = size(&rt, "nav-3").unwrap();
         assert!(bar.iter().zip(home).all(|(a, b)| (a - b).abs() < 1.5), "the bar stays as it is: {bar:?} {home:?}");
+    }
+
+    /// What Live TV costs with a very large playlist: the guide's whole window (`live.json`) as it comes, its groups, and an
+    /// arrow held in it and on the pages. `JASKTV_ANSWERS` as for `live_page_cost`, with `JASKTV_TV=1`; `JASKTV_VIEWS=<core's
+    /// folder>` times what is saved there too.
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn live_big_cost() {
+        assert!(on_tv(), "set JASKTV_TV=1");
+        let ms = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1e3;
+        let bytes = std::fs::read(std::path::PathBuf::from(std::env::var("JASKTV_ANSWERS").unwrap()).join("live.json")).unwrap();
+        if let Ok(dir) = std::env::var("JASKTV_VIEWS") {
+            for (what, from) in [("that half hour", std::env::var("JASKTV_FROM").unwrap_or_default()), ("another half hour", "5".into())] {
+                let t = std::time::Instant::now();
+                let found = jasktv_core::cached_view(dir.as_ref(), &jasktv_core::view_key(&["live"], &[("from", &from)]));
+                let read = ms(t);
+                println!("BIG the saved window for {what}: read {read:.1} ms, found {}, and parsed {:.1}", found.is_some(), found.map_or(0.0, |x| { let t = std::time::Instant::now(); let _ = serde_json::from_str::<Whole>(&x).unwrap(); ms(t) }));
+            }
+        }
+        let read = || { let t = std::time::Instant::now(); let w: Whole = serde_json::from_slice(&bytes).unwrap(); (w, ms(t)) };
+        let mut rt = runtime(View::Guide, (960.0, 540.0), |g| { answered(g); g.refresh = f64::MAX; });
+        rt.hooks.on_key_capture = Some(crate::on_key);
+        rt.hooks.on_key_up_capture = Some(crate::on_key_up);
+        let then = |rt: &mut rune::Runtime<State>, what: &str, f: &dyn Fn(&mut State, &mut Tx)| {
+            let t = std::time::Instant::now();
+            rt.update(|s, tx| f(s, tx));
+            let handled = ms(t);
+            let t = std::time::Instant::now();
+            rt.frame(1.0 / 60.0);
+            let first = ms(t);
+            for _ in 0..40 { rt.frame(1.0 / 60.0); }
+            println!("BIG {what}: handled {handled:.1} ms, then a frame of {first:.1}; {} rows, {} elements", rt.state.live.rows.len(), rt.core().tree.iter_nodes().count());
+        };
+        for n in ["first", "again"] {
+            let (w, parsed) = read();
+            println!("BIG {n}: {} MB parsed off the UI's thread in {parsed:.1} ms", bytes.len() / 1_000_000);
+            let w = std::cell::RefCell::new(Some(w));
+            then(&mut rt, &format!("the window comes, {n}"), &|s, tx| { let clock = s.clock; apply_window(&mut s.live, clock, w.borrow_mut().take().unwrap(), tx); s.live.refresh = f64::MAX; });
+        }
+        then(&mut rt, "nothing changed", &|_, _| {});
+        let all = rt.state.live.groups.len();
+        println!("BIG {all} groups");
+        then(&mut rt, "the list of groups opens", &|s, _| s.live.picker = Some(Picker::Group));
+        crate::tests::held(&mut rt, "down the groups", rune::Key::Down, 3.0);
+        let place = |rt: &rune::Runtime<State>, f: fn(&Group) -> bool| rt.state.live.groups.iter().position(f).unwrap();
+        for (what, at) in [("a kind", place(&rt, |g| matches!(g, Group::Genre(Genre::News)))), ("a country", place(&rt, |g| matches!(g, Group::Region(_)))), ("a category", all - 1), ("all of them", 0)] {
+            then(&mut rt, &format!("group: {what}"), &|s, tx| select_group(s, at, tx));
+        }
+        let land_on = |rt: &mut rune::Runtime<State>, stop: String| { rt.update(|_, tx| tx.focus_when_shown(stop, true)); for _ in 0..40 { rt.frame(1.0 / 60.0); } };
+        then(&mut rt, "from the half hour it is", &|s, _| { let g = &mut s.live; g.origin = g.now - g.now % (30 * MIN); g.version += 1; });
+        let first = format!("now-{}", rt.state.live.station(0).unwrap().key);
+        land_on(&mut rt, first);
+        crate::tests::held(&mut rt, "down the guide", rune::Key::Down, 4.0);
+        crate::tests::held(&mut rt, "along the guide", rune::Key::Right, 3.0);
+        crate::tests::held(&mut rt, "back along it", rune::Key::Left, 3.0);
+        for (name, view, stop) in [("TV", View::Tv, "live-tab-1"), ("All channels", View::Channels, "kind-all"), ("Your channels", View::Picker, "pick-kind-Main channels"), ("Sport", View::Sport, "live-tab-0")] {
+            let mut rt = runtime(view.clone(), (960.0, 540.0), |g| { answered(g); g.more.insert("all-Entertainment".into()); g.more.insert("all-Main channels".into()); });
+            rt.hooks.on_key_capture = Some(crate::on_key);
+            rt.hooks.on_key_up_capture = Some(crate::on_key_up);
+            then(&mut rt, &format!("{name}, built again"), &|_, _| {});
+            land_on(&mut rt, stop.into());
+            crate::tests::held(&mut rt, &format!("down {name}"), rune::Key::Down, 3.0);
+        }
     }
 
     /// `JASKTV_ANSWERS=<folder of on, tv, gb and bbc .json> cargo test --release live_page_cost -- --ignored --nocapture`
