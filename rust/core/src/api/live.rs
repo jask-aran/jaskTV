@@ -260,6 +260,7 @@ impl Guide {
             .unwrap_or(now)
             .clamp(now - 24 * HOUR, now + 72 * HOUR);
         let until = from + 8 * HOUR;
+        let profile = core.link.profile();
         let (playlists, channel_marks, saved_tv, preferred_regions) = core.link.synced(|s| {
             let marks = s
                 .shared
@@ -268,12 +269,12 @@ impl Guide {
                 .map(|((_, key), value)| (key.clone(), value.clone()))
                 .collect::<HashMap<_, _>>();
             // My TV uses saved channel identities, independently of the old favourite mark.
-            // Rune currently uses the main profile, as it does for watch positions.
+            // Those of the profile this device is on.
             let saved = s
                 .shared
                 .iter()
                 .filter_map(|((kind, key), value)| {
-                    if kind != "tv" || !key.starts_with("main|") {
+                    if kind != "tv" || !key.strip_prefix(&profile).is_some_and(|r| r.starts_with('|')) {
                         return None;
                     }
                     let source = value["s"].as_str()?;

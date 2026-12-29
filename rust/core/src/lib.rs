@@ -121,7 +121,8 @@ pub fn view_key(parts: &[&str], query: &[(&str, &str)]) -> String {
 /// or a previous account's cache cannot paint a watchlist on a signed-out TV. The media-server
 /// `owned` list, which does not depend on the account, stays available for the first paint.
 pub fn cached_view(base_dir: &std::path::Path, key: &str) -> Option<String> {
-    let text = cache::read_view_json(&base_dir.join("cache").join("api").join("views"), key)?;
+    let whose = api::profiles::view_of(key.to_string(), &link::saved_profile(&base_dir.join("jasktv-core-state.json")));
+    let text = cache::read_view_json(&base_dir.join("cache").join("api").join("views"), &whose)?;
     if !key.starts_with("library")
         || link::saved_signed_in(&base_dir.join("jasktv-core-state.json"))
     {

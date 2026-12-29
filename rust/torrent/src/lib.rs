@@ -8,6 +8,7 @@
 pub mod bencode;
 mod engine;
 mod find;
+pub use find::{count, Count};
 pub mod meta;
 pub mod plan;
 pub mod store;

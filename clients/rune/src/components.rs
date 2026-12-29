@@ -996,11 +996,16 @@ pub fn carousel_round(s: &State, key: String, inset: f32, keys: Vec<String>, car
     strip.child(begin.pin(Some(0.0), Some(0.0), None, None))
 }
 
-/// Moves a row about a screen of cards; one that goes round stops with a card beside the sidebar.
+/// Moves a row by half of what shows, so what you were looking at stays in sight; one that goes round stops with a card
+/// beside the sidebar.
 pub(crate) fn slide_row(key: &str, way: f32, tx: &mut Tx) {
     let [offset, max, viewport] = at(key);
-    let mut to = offset + way * (viewport - page_start() - if crate::ui::on_tv() { 102.0 } else { 120.0 }).max(240.0);
-    if let Some(step) = carousels(|s| s.rounds.borrow().get(key).map(|r| r.step)) { to = (to / step).round() * step; }
+    let mut by = ((viewport - page_start()) * 0.5).max(240.0);
+    let mut to = offset + way * by;
+    if let Some(step) = carousels(|s| s.rounds.borrow().get(key).map(|r| r.step)) {
+        by = (by / step).floor().max(1.0) * step;
+        to = ((offset + way * by) / step).round() * step;
+    }
     tx.scroll_to_glide(key.to_string(), to.clamp(0.0, max.min(1e7)), 0.0, ScrollGlide::new().spring(Spring::new(0.35, 0.0)));
 }
 
@@ -1453,7 +1458,7 @@ mod round_tests {
             run(&mut rt);
             seen.push(stands(&rt).unwrap_or_else(|| panic!("nothing beside the sidebar after {seen:?}")));
         }
-        assert!(seen.windows(2).any(|w| w[1] < w[0]) && seen[1] > 3, "it came round: {seen:?}");
+        assert!(seen.windows(2).any(|w| w[1] < w[0]) && (2..=5).contains(&seen[1]), "it came round, some at a time: {seen:?}");
         let r = at(&rt, "shelf-0-s0-prev").expect("the arrow, under the pointer's row");
         let (ax, ay) = (r[0] + r[2] / 2.0, r[1] + r[3] / 2.0);
         rt.pointer_move(ax, ay);

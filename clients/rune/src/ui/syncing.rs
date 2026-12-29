@@ -115,6 +115,23 @@ mod tests {
         assert_eq!(rt.presented("premium-pill").is_some(), desktop_layout());
     }
 
+    /// Who watches here, in the account menu on a computer, and one of them being named.
+    #[test]
+    fn the_account_menu_has_the_profiles() {
+        if !desktop_layout() { return; }
+        let of = |id: &str, name: &str, active: bool| crate::model::Profile { id: id.into(), name: name.into(), colour: 1, active };
+        let mut rt = runtime(|s| { s.account_open = true; s.profiles = vec![of("main", "", false), of("ab", "Sam", true)]; });
+        for _ in 0..20 { rt.frame(1.0 / 60.0); }
+        assert!(["profile-0", "profile-1", "profile-edit-1", "profile-new", "account-page"].iter().all(|k| rt.presented(k).is_some()));
+        rt.update(|s, _| s.profile_edit = Some(crate::ProfileEdit::new(s.profiles.get(1), 0)));
+        for _ in 0..20 { rt.frame(1.0 / 60.0); }
+        assert!(["profile-name", "profile-colour-7", "profile-save", "profile-delete"].iter().all(|k| rt.presented(k).is_some()) && rt.presented("profile-new").is_none());
+        // The first one can be named but not deleted.
+        rt.update(|s, _| s.profile_edit = Some(crate::ProfileEdit::new(s.profiles.first(), 0)));
+        for _ in 0..20 { rt.frame(1.0 / 60.0); }
+        assert!(rt.presented("profile-save").is_some() && rt.presented("profile-delete").is_none());
+    }
+
     /// Someone signs in elsewhere: whoever is here gets three numbers, and any answer closes it. Never over a film.
     #[test]
     fn someone_signing_in_elsewhere_is_asked_about_here() {

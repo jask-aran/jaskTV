@@ -1189,6 +1189,7 @@ dependencies = [
  "base64",
  "flate2",
  "jasktv-engine",
+ "jasktv-torrent",
  "md5",
  "mdns-sd",
  "qrcode",
@@ -1230,6 +1231,15 @@ name = "jasktv-server"
 version = "0.3.0"
 dependencies = [
  "jasktv-core",
+]
+
+[[package]]
+name = "jasktv-torrent"
+version = "0.1.0"
+dependencies = [
+ "mio",
+ "sha1",
+ "ureq",
 ]
 
 [[package]]

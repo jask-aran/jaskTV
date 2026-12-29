@@ -416,6 +416,13 @@ impl Api {
                         || r["probe"]["height"].as_i64().is_some())
             );
         }
+        if out.iter().any(|r| r["origin"] == "torrent") {
+            torrent_health::count(&mut out);
+            let minutes = details(core, show, tmdb).and_then(|d| d["runtime"].as_f64()).filter(|m| *m > 4.0);
+            let seconds = minutes.unwrap_or(if show { 45.0 } else { 110.0 }) * 60.0;
+            let failed = self.failed_torrents.lock().unwrap().clone();
+            torrent_health::judge(&mut out, Some(seconds), &failed, &|r| { let (lang, tier, distance, ..) = policy.rank_row(r); (lang, tier, distance) });
+        }
         // Recommended is the copy Play would actually pick for this episode: the user's set
         // source if there is one, else the one carrying the most recent meaningful position (the
         // resume copy, finished or not: finished positions are meaningful, and the copy an episode
@@ -446,6 +453,8 @@ impl Api {
             out.iter()
                 .filter(|r| r["origin"] != "torrent" && !(others && r["origin"] == "addon"))
                 .min_by_key(|r| policy.rank_row(r))
+                // With nothing else, the torrent most likely to stream.
+                .or_else(|| out.iter().find(|r| r["pick"] == true))
                 .and_then(|r| r["key"].as_str())
                 .map(str::to_owned)
         });
@@ -461,7 +470,9 @@ impl Api {
                     Some("addon") => 2,
                     _ => 3,
                 },
+                torrent_health::place(r),
                 policy.rank_row(r),
+                -r["seeders"].as_i64().unwrap_or(0),
             )
         });
         json!({ "sources": out, "torrents": searched, "saving": saving, "targetHeight": policy.height,
@@ -939,7 +950,10 @@ impl Api {
         }
         let to = core.search
             .play(&q, host)
-            .map_err(|(_, e)| eprintln!("torrent {key}: {e}"))
+            .map_err(|(_, e)| {
+                eprintln!("torrent {key}: {e}");
+                if let Some(hash) = key.strip_prefix("tor:").and_then(|k| k.get(..40)) { self.failed_torrents.lock().unwrap().insert(hash.to_string(), Instant::now()); }
+            })
             .ok()?;
         // Core's own use of it needs the whole address.
         Some(if host == "127.0.0.1" && to.starts_with('/') { format!("{}{to}", core.link.local_url()) } else { to })

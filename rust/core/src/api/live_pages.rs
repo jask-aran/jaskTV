@@ -1006,7 +1006,7 @@ pub(super) fn past(core: &Core, key: &str) -> Option<(String, Option<String>)> {
 
 // ---- The viewer's own channels -----------------------------------------------------------------------------------
 
-/// A channel the viewer keeps (the app's `tv` records, for its main profile).
+/// A channel the viewer keeps (the app's `tv` records, for the profile this device is on).
 struct Saved {
     record: String,
     value: Value,
@@ -1015,8 +1015,9 @@ struct Saved {
 }
 
 fn saved(core: &Core) -> Vec<Saved> {
+    let profile = core.link.profile();
     core.link.synced(|s| {
-        let mine = s.shared.iter().filter(|((kind, key), _)| kind == "tv" && key.starts_with("main|"));
+        let mine = s.shared.iter().filter(|((kind, key), _)| kind == "tv" && key.strip_prefix(&profile).is_some_and(|r| r.starts_with('|')));
         mine.map(|((_, key), v)| Saved {
             record: key.clone(),
             value: v.clone(),
@@ -1118,7 +1119,7 @@ pub(super) fn set_mytv(core: &Core, body: Option<&[u8]>) -> (u16, Value) {
         let copy = c.copies.iter().zip(&c.qualities).find(|(_, q)| **q <= 300).map(|(k, _)| k).or(c.copies.first());
         let Some((uid, id)) = copy.and_then(|k| k.split_once('|')) else { continue };
         let record = json!({ "l": c.name, "s": uid, "id": id, "i": i });
-        result = result.and(core.link.put_record("tv", &format!("main|{card}"), record));
+        result = result.and(core.link.put_record("tv", &format!("{}|{card}", core.link.profile()), record));
     }
     match result {
         Ok(()) => (200, json!({ "ok": true })),

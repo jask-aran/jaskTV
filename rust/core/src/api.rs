@@ -42,6 +42,8 @@ mod remote_media;
 mod servers;
 mod source_policy;
 mod sources;
+pub(crate) mod profiles;
+mod torrent_health;
 use gate::{Kind, Lease, Leave, GATE};
 use source_policy::SourcePolicy;
 use catalogue::{Entry, Index, Keeper, List, Wanted};
@@ -115,6 +117,8 @@ pub struct Api {
     straight: Mutex<HashSet<String>>,
     /// The torrents the last searches found, by source key (sources.rs).
     torrents: Mutex<HashMap<String, sources::Torrent>>,
+    /// Torrents that didn't open lately, by hash.
+    failed_torrents: Mutex<HashMap<String, Instant>>,
     /// Provider files' sizes in bytes, by media key (asked once: a one-byte range request).
     sizes: Mutex<HashMap<String, u64>>,
     /// The derived owned catalogue (see owned_snapshot), keyed by the source revisions it was built
@@ -867,6 +871,7 @@ impl Api {
             redirects: Mutex::new(HashMap::new()),
             straight: Mutex::new(HashSet::new()),
             torrents: Mutex::new(HashMap::new()),
+            failed_torrents: Mutex::new(HashMap::new()),
             sizes: Mutex::new(HashMap::new()),
             owned_cache: Mutex::new(None),
             owned_build: Mutex::new(()),
@@ -1057,7 +1062,7 @@ impl Api {
         }
         let parts: Vec<&str> = page.split('/').collect();
         let query = HashMap::from([("compact".to_string(), "1".to_string())]);
-        self.handle(core, &parts, &query, None).filter(|(code, _)| *code == 200).map(|(_, v)| lent(v))
+        self.handle(core, &parts, &query, None).filter(|(code, _)| *code == 200).map(|(_, v)| lent(v, &core.link.profile()))
     }
 
     /// Rebuilds, and notes whether everything was here to build with.
@@ -1074,17 +1079,17 @@ impl Api {
     /// The home server's own answer while this device is settling, or with no server another device's: they have the same
     /// account, worked out already.
     fn from_server(core: &Core, parts: &[&str], query: &HashMap<String, String>) -> Option<Value> {
-        if !matches!(parts, ["home", "movies" | "shows"] | ["library"] | ["watching"] | ["title", ..] | ["season", ..]) {
+        if !matches!(parts, ["home", "movies" | "shows"] | ["library"] | ["title", ..] | ["season", ..]) {
             return None;
         }
         let asked: Vec<String> = query.iter().map(|(k, v)| format!("{}={}", crate::search::enc(k), crate::search::enc(v))).collect();
         let got = crate::logins::fetch(core, &format!("/api/{}?{}", parts.join("/"), asked.join("&")), Duration::from_secs(6))?;
-        serde_json::from_slice(&got.body).ok().map(lent)
+        serde_json::from_slice(&got.body).ok().map(|v| lent(v, &core.link.profile()))
     }
 
     fn from_device(core: &Core, parts: &[&str]) -> Option<Value> {
         let got = crate::home::page_of_another(core, &parts.join("/"), Duration::from_secs(4))?;
-        serde_json::from_slice(&got.body).ok().map(lent)
+        serde_json::from_slice(&got.body).ok().map(|v| lent(v, &core.link.profile()))
     }
 
     fn index(&self) -> Option<Arc<Index>> {
@@ -1169,7 +1174,7 @@ impl Api {
         body: Option<&[u8]>,
     ) -> Option<(u16, Value)> {
         let view_key = if body.is_none() {
-            view_cache_key(parts, query)
+            view_cache_key(parts, query).map(|k| profiles::view_of(k, &core.link.profile()))
         } else {
             None
         };
@@ -1189,6 +1194,14 @@ impl Api {
         }
         // Your other devices and their remote (lanpeer.rs): answered before the catalogue is ready.
         match parts {
+            ["profiles"] => {
+                let Some(b) = body else { return Some((200, self.profiles(core))) };
+                return Some(match serde_json::from_slice::<Value>(b).map_err(|e| e.to_string()).and_then(|v| self.set_profile(core, &v)) {
+                    Ok(v) => (200, v),
+                    // Said in so many words, which the page shows: a refusal's own words don't reach it.
+                    Err(e) => (200, json!({ "error": e })),
+                });
+            }
             ["jellyfin", "discover"] => return Some(jellyfin::discover()),
             ["jellyfin"] => return Some((200, self.jellyfin.status(core))),
             ["addons"] => return Some((200, self.addons.status(core))),
@@ -1498,6 +1511,7 @@ impl Api {
                     out.insert("watching".into(), Value::Array(watching));
                     out.insert("owned".into(), Value::Array(cards));
                     out.insert("watchlist".into(), Value::Array(watchlist));
+                    out.insert("profile".into(), json!(core.link.profile()));
                     (200, Value::Object(out))
                 }
             }
@@ -1625,6 +1639,10 @@ impl Api {
             },
             _ => return None,
         };
+        // Whose watching is in it, for a device that borrows the page.
+        if matches!(parts, ["title", ..] | ["season", ..]) && response.1.is_object() {
+            response.1["profile"] = json!(core.link.profile());
+        }
         if let Some(key) = view_key {
             if response.0 == 200 && self.settling(core) && !self.late.load(Ordering::SeqCst) {
                 // Not much of an answer yet, and neither the app nor the next start should take it for one.
@@ -3603,7 +3621,7 @@ impl Api {
             }
         }
         let with_addons = self.addons.has(core);
-        let mut out = json!({ "card": card, "details": d, "own": own_files, "addons": with_addons });
+        let mut out = json!({ "card": card, "details": d, "own": own_files, "addons": with_addons, "torrents": core.search.can_search() && core.search.can_play() });
         if !show {
             let mut copies: Vec<Value> = {
                 let mut cs = ix.films(id);
@@ -3905,12 +3923,15 @@ impl Api {
 
     // ---- positions and Keep watching ---------------------------------------------------------------------------
 
-    /// Every saved position for the main profile: own files ("own:<id>") and the account's ("movie|…", "ep|…").
+    /// Every saved position of the profile this device is on: own files ("own:<id>") and the account's ("movie|…", "ep|…").
     fn positions(&self, core: &Core) -> serde_json::Map<String, Value> {
-        let mut out = self.own.lock().unwrap().clone();
+        let profile = core.link.profile();
+        let main = profile == "main";
+        // What this device kept before the account did, and Jellyfin's own, are the first profile's.
+        let mut out = if main { self.own.lock().unwrap().clone() } else { Default::default() };
         core.link.synced(|s| {
             for (k, v) in &s.positions {
-                let Some(rest) = k.strip_prefix("main|") else { continue };
+                let Some(rest) = k.strip_prefix(&profile).and_then(|r| r.strip_prefix('|')) else { continue };
                 // positions.json is from when these stayed on the device that played them.
                 let at = |p: &Value| p["t"].as_i64().unwrap_or(0);
                 if out.get(rest).is_none_or(|kept| at(kept) <= at(v)) {
@@ -3918,7 +3939,7 @@ impl Api {
                 }
             }
         });
-        for (key, value) in self.jellyfin.positions(core) {
+        for (key, value) in if main { self.jellyfin.positions(core) } else { Default::default() } {
             if out.get(&key).and_then(|p| p["t"].as_i64()).unwrap_or(0)
                 < value["t"].as_i64().unwrap_or(0)
             {
@@ -3954,6 +3975,7 @@ impl Api {
 
     fn save_position(&self, core: &Core, ix: &Index, v: &Value) -> Result<(), String> {
         let key = v["key"].as_str().ok_or("no key")?;
+        let profile = core.link.profile();
         let (p, d) = (v["p"].as_i64().ok_or("no p")?, v["d"].as_i64().unwrap_or(0));
         let record = json!({ "p": p, "d": d, "t": now_ms() });
         if v["final"] != true {
@@ -3966,9 +3988,11 @@ impl Api {
             if !self.jellyfin.contains(core, &format!("jf-{id}")) {
                 return Err("unknown Jellyfin item".into());
             }
-            self.jellyfin
-                .report(core, &format!("jf-{id}"), p, v["final"] == true);
-            let full = format!("main|{key}");
+            if profile == "main" {
+                self.jellyfin
+                    .report(core, &format!("jf-{id}"), p, v["final"] == true);
+            }
+            let full = format!("{profile}|{key}");
             core.link.remember_position(&full, record.clone());
             let urgent = v["final"].as_bool().unwrap_or(false);
             let link = core.link.clone();
@@ -3985,7 +4009,7 @@ impl Api {
         if !provider && !key.starts_with("own:") && addons::Key::parse(key).is_none() {
             return Err("unknown key".into());
         }
-        let full = format!("main|{key}");
+        let full = format!("{profile}|{key}");
         core.link.remember_position(&full, record.clone());
         // A client saves every few seconds while playing. Every account write reaches every signed-in device, so
         // the account gets one at most once a minute, and at once when playback pauses or stops ("final").
@@ -4004,12 +4028,16 @@ impl Api {
     fn watchlist(&self, core: &Core, ix: &Index, activity: &[Value]) -> Vec<Value> {
         let mine = owned_snapshot(core);
         let mut cards = Vec::new();
+        // In no playlist and not on this computer: an add-on has it, or it's something to get.
+        let mut elsewhere: Vec<(bool, i64)> = Vec::new();
         let mut seen = HashSet::new();
+        let profile = core.link.profile();
         core.link.synced(|synced| {
             for ((collection, key), _) in &synced.shared {
                 if collection != "fv" {
                     continue;
                 }
+                let Some(key) = profiles::listed(key, &profile) else { continue };
                 let mut parts = key.splitn(3, '|');
                 let (Some(kind), Some(uid), Some(id)) = (parts.next(), parts.next(), parts.next())
                 else {
@@ -4045,9 +4073,18 @@ impl Api {
                     cards.push(c);
                 } else if let Some(o) = mine.iter().find(|o| o.show == show && o.tmdb == Some(id)) {
                     cards.push(o.card.clone());
+                } else {
+                    elsewhere.push((show, id));
                 }
             }
         });
+        // TMDB says what those are, a few at a time; its answers are kept.
+        for some in elsewhere.chunks(6) {
+            cards.extend(std::thread::scope(|s| {
+                let asked: Vec<_> = some.iter().map(|&(show, id)| s.spawn(move || details(core, show, id).map(|d| title_card(None, Some(&d), show, id)))).collect();
+                asked.into_iter().filter_map(|a| a.join().ok().flatten()).collect::<Vec<_>>()
+            }));
+        }
         let by_title: HashMap<_, _> = activity
             .iter()
             .filter_map(|row| Some((row["identity"].as_str()?, row)))
@@ -4080,8 +4117,11 @@ impl Api {
         let saved = value["saved"].as_bool().ok_or("missing saved state")?;
         let kind = if show { "show" } else { "movie" };
         let canonical = format!("{kind}|tmdb|{id}");
+        let profile = core.link.profile();
         let mut keys = vec![canonical];
-        if show {
+        if profile != "main" {
+            keys[0] = format!("p:{profile}|{}", keys[0]);
+        } else if show {
             keys.extend(ix.shows(id).iter().map(|c| format!("{kind}|{}|{}", ix.logins[c.login].uid, c.series)));
         } else {
             keys.extend(ix.films(id).iter().map(|c| format!("{kind}|{}|{}", ix.logins[c.login].uid, c.stream)));
@@ -4139,6 +4179,7 @@ impl Api {
     }
 
     fn visible_watching(&self, core: &Core, activity: &[Value]) -> Vec<Value> {
+        let profile = core.link.profile();
         core.link.synced(|synced| {
             activity
                 .iter()
@@ -4146,7 +4187,7 @@ impl Api {
                     if row["completed"] == true {
                         return false;
                     }
-                    let key = format!("main|{}", row["identity"].as_str().unwrap_or(""));
+                    let key = format!("{profile}|{}", row["identity"].as_str().unwrap_or(""));
                     let cutoff = synced
                         .shared
                         .get(&("cw".into(), key))
@@ -4171,7 +4212,7 @@ impl Api {
             .find(|row| row["identity"] == identity)
             .ok_or("title has no activity")?;
         let at = at.min(latest["updated_at"].as_i64().unwrap_or(at));
-        let key = format!("main|{identity}");
+        let key = format!("{}|{identity}", core.link.profile());
         let previous = core
             .link
             .shared("cw", &key)
@@ -4534,7 +4575,19 @@ fn at_the_server(core: &Core, what: &str) -> Option<Value> {
 
 /// The home server's answer as this device's: without the files on the server itself, which come by another way
 /// (remote_media.rs).
-fn lent(mut v: Value) -> Value {
+fn lent(mut v: Value, profile: &str) -> Value {
+    // Another device can be on another profile: what someone else watches isn't shown.
+    if v.is_object() && v["profile"].as_str().unwrap_or("main") != profile {
+        for list in ["watching", "watchlist"] {
+            if v[list].is_array() { v[list] = json!([]); }
+        }
+        if v.get("continuation").is_some() { v["continuation"] = Value::Null; }
+        for list in ["episodes", "own", "copies"] {
+            for row in v.get_mut(list).and_then(Value::as_array_mut).into_iter().flatten() {
+                if row.get("position").is_some() { row["position"] = Value::Null; }
+            }
+        }
+    }
     let own = |key: &Value| key.as_str().is_some_and(|k| k.starts_with("own:"));
     let theirs = |row: &Value| own(&row["key"]) || own(&row["mediaKey"]) || own(&row["play"]["mediaKey"]);
     if let Some(rows) = v.as_array_mut() {
@@ -5710,11 +5763,11 @@ mod browse_tests {
     #[test]
     fn a_lent_answer_leaves_out_the_servers_own_files() {
         let row = |key: &str, plays: &str| json!({"key": key, "play": {"mediaKey": plays}});
-        let library = super::lent(json!({"watching": [row("ep|a|1/2", "ep|a|1/2"), row("own:1", "own:1"), row("ep|a|1/3", "own:2")], "owned": [1, 2], "watchlist": [3]}));
+        let library = super::lent(json!({"watching": [row("ep|a|1/2", "ep|a|1/2"), row("own:1", "own:1"), row("ep|a|1/3", "own:2")], "owned": [1, 2], "watchlist": [3]}), "main");
         assert_eq!(library, json!({"watching": [row("ep|a|1/2", "ep|a|1/2")], "owned": [], "watchlist": [3]}));
-        let title = super::lent(json!({"episodes": [{"mediaKey": "own:1"}, {"mediaKey": "ep|a|1/2"}], "own": [1], "continuation": row("x", "own:1")}));
+        let title = super::lent(json!({"episodes": [{"mediaKey": "own:1"}, {"mediaKey": "ep|a|1/2"}], "own": [1], "continuation": row("x", "own:1")}), "main");
         assert_eq!(title, json!({"episodes": [{"mediaKey": "ep|a|1/2"}], "own": [], "continuation": null}));
-        assert_eq!(super::lent(json!([row("own:1", "own:1")])), json!([]));
+        assert_eq!(super::lent(json!([row("own:1", "own:1")]), "main"), json!([]));
     }
 
     #[test]

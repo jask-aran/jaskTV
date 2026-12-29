@@ -317,6 +317,8 @@ pub struct Link {
     share_port: std::sync::atomic::AtomicU16,
     /// When each position last went to the account (see [POSITION_EVERY]).
     positions_sent: Mutex<std::collections::HashMap<String, Instant>>,
+    /// The profile this device is on (api/profiles.rs).
+    profile: Mutex<String>,
     /// The live pairing code, if one is showing (in memory only: a restart forgets it, by design).
     pairing: Mutex<Option<PairingCode>>,
     /// Who is signing in to the account and could be let in from here: { code, name, choices }, for the app to show.
@@ -407,6 +409,7 @@ impl Link {
             saved.tag = crypto::random_secret(6);
         } // 6 bytes → 8 base64url characters
         let clock = StampClock::new(&saved.tag);
+        let profile = saved_profile(&path);
         let link = Arc::new(Link {
             path,
             saved: Mutex::new(saved),
@@ -423,6 +426,7 @@ impl Link {
             launch_token: Default::default(),
             share_port: Default::default(),
             positions_sent: Mutex::new(Default::default()),
+            profile: Mutex::new(profile),
             position_flusher: std::sync::Once::new(),
             pairing: Mutex::new(None),
             asks: Mutex::new(Vec::new()),
@@ -458,7 +462,8 @@ impl Link {
         // instead of re-reading and re-decrypting every account record from zero. Trusted
         // only for the sign-in this state file still holds: a wiped or signed-out load
         // keeps 0 (a full pull), so another account's sequence can never skip its records.
-        if signed_in {
+        // A file from before profiles were read has let them go by: everything is read once more.
+        if signed_in && v["profiles"] == true {
             s.seq = v["seq"].as_i64().unwrap_or(0);
         }
         let map = |k: &str| {
@@ -521,7 +526,7 @@ impl Link {
                 // Only local watch state whose signed-out write is queued in pending survives.
                 // Account-shared server records (and every other account-only collection) must not
                 // leak into a signed-out core from a stale synced.json.
-                if !matches!(c, "fv" | "cw" | "cm" | "tv" | "srcpref") {
+                if !matches!(c, "fv" | "cw" | "cm" | "tv" | "pr" | "srcpref") {
                     continue;
                 }
                 if !pending_live(c, k) {
@@ -537,7 +542,7 @@ impl Link {
         let _write = self.cache_write.lock().unwrap();
         let v = {
             let s = self.synced.lock().unwrap();
-            json!({ "seq": s.seq, "pl": s.playlists, "st": s.settings, "wp": s.positions, "pendingWp": s.pending_positions,
+            json!({ "seq": s.seq, "profiles": true, "pl": s.playlists, "st": s.settings, "wp": s.positions, "pendingWp": s.pending_positions,
                 "pending": s.pending.iter().map(|((c, k), v)| json!([c, k, v])).collect::<Vec<_>>(),
                 "shared": s.shared.iter().map(|((c, k), v)| json!([c, k, v])).collect::<Vec<_>>() })
         };
@@ -1788,7 +1793,7 @@ impl Link {
                     synced.pending_positions.remove(key);
                 }
             },
-            "fv" | "cw" | "cm" | "tv" | "srcpref" => match value {
+            "fv" | "cw" | "cm" | "tv" | "pr" | "srcpref" => match value {
                 Some(v) => {
                     synced.shared.insert((coll.into(), key.into()), v.clone());
                 }
@@ -1842,6 +1847,7 @@ impl Link {
             return;
         }
         self.adopt_local_playlists();
+        self.adopt_local_profiles();
         let pending: Vec<((String, String), Option<serde_json::Value>)> = self.synced(|s| {
             s.pending
                 .iter()
@@ -1884,6 +1890,53 @@ impl Link {
             }
         }
         self.retry_positions();
+    }
+
+    /// The profile this device is on: "main" unless another was chosen and is still there.
+    pub fn profile(&self) -> String {
+        let p = self.profile.lock().unwrap().clone();
+        if p == "main" || self.synced.lock().unwrap().shared.contains_key(&("pr".to_string(), p.clone())) { p } else { "main".into() }
+    }
+
+    pub fn set_profile(&self, id: &str) {
+        *self.profile.lock().unwrap() = id.to_string();
+        let at = profile_path(&self.path);
+        let done = if id == "main" { std::fs::remove_file(&at).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) }) } else { std::fs::write(&at, id) };
+        if let Err(e) = done { eprintln!("profiles: not kept for the next start: {e}"); }
+    }
+
+    /// Drops everything a deleted profile had, here at once and then in the account.
+    pub fn forget_profile(self: &Arc<Self>, id: &str) {
+        let of = |coll: &str, key: &str| match coll {
+            "fv" => key.strip_prefix("p:").and_then(|k| k.strip_prefix(id)),
+            "wp" | "cw" | "tv" => key.strip_prefix(id),
+            _ => None,
+        }.is_some_and(|rest| rest.starts_with('|'));
+        let gone: Vec<(String, String)> = {
+            let mut s = self.synced.lock().unwrap();
+            let mut gone: Vec<(String, String)> = s.positions.keys().filter(|k| of("wp", k)).map(|k| ("wp".to_string(), k.clone())).collect();
+            gone.extend(s.shared.keys().filter(|(c, k)| c != "wp" && of(c, k)).cloned());
+            s.positions.retain(|k, _| !of("wp", k));
+            s.pending_positions.retain(|k, _| !of("wp", k));
+            gone
+        };
+        self.save_synced();
+        let me = self.clone();
+        std::thread::spawn(move || for (coll, key) in gone {
+            if let Err(e) = me.remove_and_share(&coll, &key, |_| {}) { eprintln!("profiles: a record of the deleted one stays in the account: {e}"); }
+        });
+    }
+
+    /// A profile made here before signing in that the account has one of the same name for is that one.
+    fn adopt_local_profiles(&self) {
+        let moved = {
+            let mut s = self.synced.lock().unwrap();
+            adopt_profiles(&mut s)
+        };
+        if moved.is_empty() { return; }
+        let on = self.profile.lock().unwrap().clone();
+        if let Some((_, to)) = moved.iter().find(|(from, _)| *from == on) { self.set_profile(to); }
+        self.save_synced();
     }
 
     /// A playlist entered while signed out that the account already has (it was added from a phone) adopts
@@ -2057,7 +2110,7 @@ impl Link {
             // Signed out: the record is local — applied at once and queued to seed the account on sign-in
             // (see flush_pending). No sealing or LAN sharing without the account key. Core-internal account
             // records (leases, snapshots, commands) mean nothing locally and are dropped.
-            if matches!(coll, "pl" | "st" | "wp" | "fv" | "cw" | "cm" | "tv" | "srcpref") {
+            if matches!(coll, "pl" | "st" | "wp" | "fv" | "cw" | "cm" | "tv" | "pr" | "srcpref") {
                 let mut synced = self.synced.lock().unwrap();
                 Self::apply_local(&mut synced, coll, key, &value);
                 synced.pending.insert((coll.into(), key.into()), value);
@@ -2139,7 +2192,7 @@ impl Link {
                         .stamps
                         .insert((coll.to_string(), key.to_string()), stamp);
                 }
-                if matches!(coll, "lease" | "snap" | "core" | "cm" | "tv") {
+                if matches!(coll, "lease" | "snap" | "core" | "cm" | "tv" | "pr") {
                     match value {
                         Some(value) => synced.shared.insert((coll.to_string(), key.to_string()), value),
                         None => synced.shared.remove(&(coll.to_string(), key.to_string())),
@@ -2166,7 +2219,7 @@ impl Link {
                 synced
                     .stamps
                     .insert((r.coll.clone(), r.key.clone()), r.stamp.clone());
-                if matches!(r.coll.as_str(), "lease" | "snap" | "core" | "cm" | "tv") {
+                if matches!(r.coll.as_str(), "lease" | "snap" | "core" | "cm" | "tv" | "pr") {
                     match r.value {
                         Some(v) => {
                             synced.shared.insert((r.coll, r.key), v);
@@ -2178,7 +2231,7 @@ impl Link {
                 }
             }
         }
-        if matches!(coll, "wp" | "fv" | "cw" | "srcpref" | "pl" | "st" | "sk" | "cm" | "tv") {
+        if matches!(coll, "wp" | "fv" | "cw" | "srcpref" | "pl" | "st" | "sk" | "cm" | "tv" | "pr") {
             self.save_synced();
         }
         Ok(())
@@ -2594,7 +2647,7 @@ impl Link {
                 synced.core_record = r.value.clone();
                 continue;
             }
-            if matches!(r.coll.as_str(), "lease" | "snap" | "core" | "cm" | "tv") {
+            if matches!(r.coll.as_str(), "lease" | "snap" | "core" | "cm" | "tv" | "pr") {
                 match r.value {
                     Some(v) => {
                         synced.shared.insert((r.coll, r.key), v);
@@ -2692,6 +2745,53 @@ pub(crate) fn merge_skips_values(
         "introSrc": intro_src, "creditsSrc": credits_src,
         "src": src,
     })
+}
+
+/// Where the profile a device is on is kept, beside its state.
+fn profile_path(state: &std::path::Path) -> PathBuf { state.with_file_name("profile") }
+
+/// The profile the device was last on, before there is a core to ask.
+pub(crate) fn saved_profile(state: &std::path::Path) -> String {
+    std::fs::read_to_string(profile_path(state)).ok().map(|p| p.trim().to_string()).filter(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_alphanumeric())).unwrap_or_else(|| "main".into())
+}
+
+/// Moves what the profiles made here have to the account's of the same names. Which went where.
+fn adopt_profiles(s: &mut Synced) -> Vec<(String, String)> {
+    let name = |v: &serde_json::Value| v["name"].as_str().unwrap_or("").trim().to_lowercase();
+    let here: Vec<(String, String)> = s.pending.iter().filter(|((c, k), v)| c == "pr" && k != "main" && v.is_some()).map(|((_, k), v)| (k.clone(), name(v.as_ref().unwrap()))).collect();
+    let mut moved = Vec::new();
+    for (from, called) in here {
+        let there = s.shared.iter().find(|((c, k), v)| c == "pr" && *k != from && !s.pending.contains_key(&(c.clone(), k.clone())) && name(v) == called).map(|((_, k), _)| k.clone());
+        let Some(to) = there else { continue };
+        let key = |coll: &str, key: &str| -> Option<String> {
+            let after = |k: &str| k.strip_prefix(from.as_str()).filter(|r| r.starts_with('|')).map(str::to_owned);
+            match coll {
+                "wp" | "cw" | "tv" => after(key).map(|r| format!("{to}{r}")),
+                "fv" => key.strip_prefix("p:").and_then(after).map(|r| if to == "main" { r[1..].to_string() } else { format!("p:{to}{r}") }),
+                _ => None,
+            }
+        };
+        for ((coll, k), v) in std::mem::take(&mut s.pending) {
+            if coll == "pr" && k == from { continue; }
+            let k = key(&coll, &k).unwrap_or(k);
+            s.pending.insert((coll, k), v);
+        }
+        for ((coll, k), v) in std::mem::take(&mut s.shared) {
+            if coll == "pr" && k == from { continue; }
+            match key(&coll, &k) {
+                // The account's own is left for the upload to weigh against this one.
+                Some(k) => { s.shared.entry((coll, k)).or_insert(v); }
+                None => { s.shared.insert((coll, k), v); }
+            }
+        }
+        for map in [&mut s.positions, &mut s.pending_positions] {
+            for (k, v) in std::mem::take(map) {
+                match key("wp", &k) { Some(k) => { map.entry(k).or_insert(v); } None => { map.insert(k, v); } }
+            }
+        }
+        moved.push((from, to));
+    }
+    moved
 }
 
 /// A record key with playlist uid `from` replaced by `to`, or None if the key doesn't name that playlist.
@@ -3330,7 +3430,10 @@ mod tests {
         let dir = test_dir("synced-seq");
         let path = dir.join("jasktv-core-state.json");
         std::fs::write(&path, serde_json::to_string(&complete_saved()).unwrap()).unwrap();
+        // One from before profiles were read passed them by: that start reads everything once more.
         std::fs::write(dir.join("synced.json"), serde_json::json!({ "seq": 42, "pl": {}, "st": {}, "wp": {}, "pendingWp": {}, "pending": [], "shared": [] }).to_string()).unwrap();
+        assert_eq!(Link::load(path.clone(), "https://example.invalid", 7000, "full", vec![]).synced(|s| s.seq), 0);
+        std::fs::write(dir.join("synced.json"), serde_json::json!({ "seq": 42, "profiles": true, "pl": {}, "st": {}, "wp": {}, "pendingWp": {}, "pending": [], "shared": [] }).to_string()).unwrap();
         let link = Link::load(
             path.clone(),
             "https://example.invalid",
@@ -3356,7 +3459,7 @@ mod tests {
         let dir = test_dir("synced-seq-signed-out");
         let path = dir.join("jasktv-core-state.json");
         std::fs::write(&path, serde_json::to_string(&Saved::default()).unwrap()).unwrap();
-        std::fs::write(dir.join("synced.json"), serde_json::json!({ "seq": 42, "pl": {}, "st": {}, "wp": {}, "pendingWp": {}, "pending": [], "shared": [] }).to_string()).unwrap();
+        std::fs::write(dir.join("synced.json"), serde_json::json!({ "seq": 42, "profiles": true, "pl": {}, "st": {}, "wp": {}, "pendingWp": {}, "pending": [], "shared": [] }).to_string()).unwrap();
         let link = Link::load(path, "https://example.invalid", 7000, "full", vec![]);
         assert_eq!(link.synced(|s| s.seq), 0, "signed out: catch up from zero");
         let _ = std::fs::remove_dir_all(&dir);
@@ -3658,5 +3761,35 @@ mod tests {
             .message(),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod profile_tests {
+    use super::*;
+
+    #[test]
+    fn a_profile_made_before_signing_in_joins_its_namesake() {
+        let mut s = Synced::default();
+        let of = |c: &str, k: &str| (c.to_string(), k.to_string());
+        for (k, v) in [("here1", json!({"name": "Sam"})), ("here2", json!({"name": "Alex"}))] {
+            s.shared.insert(of("pr", k), v.clone());
+            s.pending.insert(of("pr", k), Some(v));
+        }
+        s.shared.insert(of("pr", "there"), json!({"name": "sam "}));
+        s.shared.insert(of("fv", "p:there|movie|tmdb|1"), json!(true));
+        for (c, k) in [("fv", "p:here1|movie|tmdb|2"), ("tv", "here1|abc"), ("tv", "here2|abc")] {
+            s.shared.insert(of(c, k), json!(true));
+            s.pending.insert(of(c, k), Some(json!(true)));
+        }
+        s.positions.insert("here1|movie|a|1".into(), json!({"p": 5, "t": 9}));
+        s.positions.insert("there|movie|a|1".into(), json!({"p": 1, "t": 2}));
+        s.pending.insert(of("wp", "here1|movie|a|1"), Some(json!({"p": 5, "t": 9})));
+        assert_eq!(adopt_profiles(&mut s), [("here1".to_string(), "there".to_string())]);
+        let has = |c: &str, k: &str| s.shared.contains_key(&of(c, k));
+        assert!(has("fv", "p:there|movie|tmdb|1") && has("fv", "p:there|movie|tmdb|2") && has("tv", "there|abc") && has("tv", "here2|abc") && has("pr", "here2"));
+        assert!(!has("pr", "here1") && !has("tv", "here1|abc") && !s.pending.contains_key(&of("pr", "here1")));
+        assert_eq!(s.positions["there|movie|a|1"]["p"], 1, "the account's stays until the newer one is sent");
+        assert_eq!(s.pending[&of("wp", "there|movie|a|1")].as_ref().unwrap()["p"], 5);
     }
 }

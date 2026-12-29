@@ -1,4 +1,4 @@
-//! watch <magnet> [folder]: opens a torrent among real people, and says how long its start and some jumps take.
+//! watch <magnet> [folder]: opens a torrent among real people, and says how long its start and some jumps take and how fast it goes.
 use std::io::Read;
 use std::time::Instant;
 
@@ -23,5 +23,14 @@ fn main() {
         }
         std::thread::sleep(std::time::Duration::from_millis(1500));
     }
+    // Straight on for a while: what a film of any size could count on.
+    let (mut r, from, mut got) = (t.read(f.index, f.len / 4).unwrap(), Instant::now(), 0u64);
+    let mut slowest = f64::MAX;
+    for _ in 0..5 {
+        let (part, had) = (Instant::now(), got);
+        while part.elapsed().as_secs() < 5 { match r.read(&mut b) { Ok(n) if n > 0 => got += n as u64, _ => break } }
+        slowest = slowest.min((got - had) as f64 * 8.0 / 1e6 / part.elapsed().as_secs_f64());
+    }
+    println!("straight on: {:.0} Mbit/s, {slowest:.0} in the slowest 5 s, {:?}", got as f64 * 8.0 / 1e6 / from.elapsed().as_secs_f64(), t.stats());
     e.stop();
 }

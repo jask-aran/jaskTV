@@ -22,6 +22,7 @@ use crate::components::{
     carousel_round, shelf_goes_round, shelf_virtual_eligible, GLASS, GLASS_REDUCED_TRANSPARENCY,
 };
 use crate::icons;
+use crate::ProfileEdit;
 use crate::model::Copy as MovieCopy;
 use crate::model::*;
 use crate::net;
@@ -2475,27 +2476,90 @@ pub(crate) fn server_dot(s: &State) -> Option<u32> {
     }
 }
 
-/// Who is signed in, at the header's right end as on a phone: their letter, in gold with Premium.
-#[cfg(not(target_os = "android"))]
+/// Colours a profile can have. White reads on all of them.
+const PROFILE_COLOURS: [u32; 8] = [0xB4533E, 0x3F6BB0, 0x3E7D5A, 0x7A57B4, 0xA3742A, 0x2C7D88, 0xAE4973, 0x5F6672];
+
+/// A profile's mark: the first letter of its name on its colour.
+fn profile_face(name: &str, colour: usize, size: f32) -> El {
+    let face = el().size(size, size).radius(size / 2.0).center().fill(c(PROFILE_COLOURS[colour % PROFILE_COLOURS.len()]));
+    match name.trim().chars().next() {
+        Some(l) => face.child(label(l.to_uppercase().to_string(), size * 0.46, 700.0, Color::WHITE)),
+        None => face.child(icon(&PERSON, size * 0.56).color(Color::WHITE)),
+    }
+}
+
+/// Who is watching, and the way to the account. Its gold ring is Premium's.
 fn account_button(s: &State) -> El {
-    let letter = settings::email(s).filter(|_| s.in_account()).and_then(|e| e.chars().next()).map(|l| l.to_uppercase().to_string());
-    let face = letter.map_or_else(|| icon(&PERSON, SEARCH_H * 0.5).color(c(0xF4F1ED)), |l| label(l, 16.0, 700.0, c(0xF4F1ED)));
-    let button = crate::components::glass_circle_around(face.live_opacity(&s.desktop_header_opacity), "Account", SEARCH_H, true).label("Account").key("nav-account").focusable(true).press_on_return()
-        .on_press(|s: &mut State, tx: &mut Tx| { s.account_open = !s.account_open; if s.account_open { s.load_account_devices(); } tx.instant(); });
+    let face = match s.profile().filter(|p| !p.name.is_empty() || s.profiles.len() > 1) {
+        Some(p) => profile_face(&p.name, p.colour, SEARCH_H - 12.0),
+        None => icon(&PERSON, SEARCH_H * 0.5).color(c(0xF4F1ED)),
+    };
+    let button = crate::components::glass_circle_around(face.live_opacity(&s.desktop_header_opacity), "Profiles and account", SEARCH_H, true).label("Profiles and account").key("nav-account").focusable(true).press_on_return()
+        .on_press(|s: &mut State, tx: &mut Tx| { s.account_open = !s.account_open; s.profile_edit = None; if s.account_open { s.load_account_devices(); s.load_profiles(); } tx.instant(); });
     if s.premium() { button.border(2.0, c(PREMIUM)) } else { button }
 }
 
-/// What it opens: whose account this is, and the way to its page.
+/// What it opens: the profiles, one of them being changed, or the account they're in.
 fn account_menu(s: &State) -> El {
     let to_page = |s: &mut State, tx: &mut Tx| { s.account_open = false; s.open_settings(settings::Page::Account, tx); };
-    let (head, sub, word) = if s.in_account() { (settings::email(s).unwrap_or("Signed in").to_string(), None, "Account and devices") }
-        else { ("Not signed in".to_string(), Some("Everything here works without an account."), "Log in or sign up") };
-    glass_menu(col().key("account-menu").anchored_fit("nav-account", Side::Bottom, Align::End, 10.0).anchored_margin(12.0).w(280.0).padding(8.0).gap(6.0).radius(18.0), 32.0, 0.55)
-        .role("dialog").label("Account").modal(true, |s: &mut State| s.account_open = false).directional_focus().on_background_press(|_: &mut State| {})
-        .child(col().w_full().px(10.0).pt(8.0).pb(4.0).gap(8.0).items_start().child(label(head, 14.0, 600.0, c(INK)).truncate().w_full())
-            .children(sub.map(|t| label(t, 12.5, 400.0, c(DIM)).wrap())).children(s.premium().then(|| premium_pill(11.0))))
-        .child(row().key("account-page").w_full().h(40.0).px(10.0).gap(12.0).radius(12.0).items_center().cursor(Cursor::Pointer).hover_fill(white(0.09)).focusable(true).press_on_return().focus_fill(white(0.12))
-            .on_press(to_page).child(icon(&PERSON, 18.0).color(c(0xC8C8C8))).child(label(word, 13.5, 500.0, c(INK)).truncate()))
+    let menu = glass_menu(col().key("account-menu").anchored_fit("nav-account", Side::Bottom, Align::End, 10.0).anchored_margin(12.0).w(300.0).padding(8.0).gap(2.0).radius(18.0), 32.0, 0.55)
+        .role("dialog").label("Profiles and account").modal(true, |s: &mut State| if s.profile_edit.take().is_none() { s.account_open = false; }).directional_focus().on_background_press(|_: &mut State| {});
+    if let Some(e) = &s.profile_edit { return menu.child(profile_form(s, e)); }
+    let line = |key: String| row().key(key).w_full().h(46.0).px(10.0).gap(12.0).radius(12.0).items_center().cursor(Cursor::Pointer).hover_fill(white(0.09)).focusable(true).press_on_return().focus_fill(white(0.09));
+    let mut out = menu;
+    for (n, p) in s.profiles.iter().enumerate() {
+        let (id, name, active) = (p.id.clone(), p.name.clone(), p.active);
+        let nameless = name.is_empty();
+        let edit = move |s: &mut State, tx: &mut Tx| { s.profile_edit = s.profiles.get(n).map(|p| ProfileEdit::new(Some(p), 0)); tx.focus_when_shown("profile-name", true); tx.instant(); };
+        out = out.child(line(format!("profile-{n}"))
+            .on_press(move |s: &mut State, tx: &mut Tx| if active { if nameless { edit(s, tx) } else { s.account_open = false } } else { s.change_profile(serde_json::json!({ "use": id })) })
+            .child(profile_face(&name, p.colour, 30.0))
+            .child(label(if nameless { if s.profiles.len() > 1 { "First profile".to_string() } else { "Add your name".to_string() } } else { name }, 14.0, if active { 600.0 } else { 500.0 }, c(INK)).truncate().grow(1.0).shrink())
+            .children(active.then(|| icon(&icons::CHECK, 16.0).color(c(INK))))
+            .child(el().key(format!("profile-edit-{n}")).size(30.0, 30.0).radius(15.0).center().cursor(Cursor::Pointer).hover_fill(white(0.14)).help("Change").focusable(true).press_on_return().focus_fill(white(0.14))
+                .on_press(edit).child(icon(&icons::PENCIL, 15.0).color(c(0xA8A8A8)))));
+    }
+    if !s.profiles.is_empty() {
+        let next = s.profiles.len();
+        out = out.child(line("profile-new".into())
+            .on_press(move |s: &mut State, tx: &mut Tx| { s.profile_edit = Some(ProfileEdit::new(None, next)); tx.focus_when_shown("profile-name", true); tx.instant(); })
+            .child(el().size(30.0, 30.0).radius(15.0).center().fill(white(0.1)).child(icon(&icons::PLUS, 15.0).color(c(INK))))
+            .child(label("New profile", 14.0, 500.0, c(INK))))
+            .child(el().w_full().h(1.0).my(6.0).fill(white(0.09)));
+    }
+    let (head, sub) = if s.in_account() { (settings::email(s).unwrap_or("Signed in"), "Account and devices") } else { ("Log in or sign up", "Everything works without one") };
+    out.child(line("account-page".into()).h(54.0).on_press(to_page)
+        .child(el().size(30.0, 30.0).center().child(icon(&icons::GEAR, 18.0).color(c(0xC8C8C8))))
+        .child(col().grow(1.0).shrink().min_w(0.0).gap(2.0).items_start().child(label(head, 13.5, 500.0, c(INK)).truncate().w_full()).child(label(sub, 12.0, 400.0, c(DIM)).truncate()))
+        .children(s.premium().then(|| premium_pill(10.0))))
+}
+
+fn profile_form(s: &State, e: &ProfileEdit) -> El {
+    let button = |key: &str, text_: &str, main: bool| el().key(key.to_string()).h(34.0).px(15.0).radius(17.0).center().cursor(Cursor::Pointer).fill(if main { white(0.92) } else { white(0.12) }).hover_fill(if main { Color::WHITE } else { white(0.2) })
+        .focusable(true).press_on_return().child(label(text_, 13.0, 600.0, if main { c(0x111111) } else { Color::WHITE }));
+    let named = !e.name.text.trim().is_empty();
+    let mut form = col().w_full().padding(10.0).gap(14.0).items_start()
+        .child(row().w_full().gap(12.0).items_center().child(profile_face(&e.name.text, e.colour, 44.0))
+            .child(text_field(&e.name, "profile-name", "Name", |s| match &mut s.profile_edit { Some(e) => &mut e.name, None => &mut s.query })))
+        .child(row().w_full().justify_between().children((0..PROFILE_COLOURS.len()).map(|n| {
+            let on = n == e.colour % PROFILE_COLOURS.len();
+            el().key(format!("profile-colour-{n}")).size(28.0, 28.0).radius(14.0).center().cursor(Cursor::Pointer).focusable(true).press_on_return().hover_fill(white(0.14))
+                .on_press(move |s: &mut State| if let Some(e) = &mut s.profile_edit { e.colour = n; })
+                .child(el().size(20.0, 20.0).radius(10.0).fill(c(PROFILE_COLOURS[n]))).border(2.0, if on { Color::WHITE } else { white(0.0) })
+        })));
+    if let Some(id) = e.id.clone().filter(|_| e.sure) {
+        return form.child(label(format!("Delete {}? What they watched and their watchlist go too, on all your devices.", e.name.text.trim()), 13.0, 400.0, c(0xDADADA)).wrap())
+            .children(e.note.as_ref().map(|n| label(n.clone(), 12.5, 500.0, c(0xFF9A8A)).wrap()))
+            .child(row().gap(8.0).child(button("profile-keep", "Keep", true).on_press(|s: &mut State| if let Some(e) = &mut s.profile_edit { e.sure = false; }))
+                .child(button("profile-delete-sure", "Delete", false).on_press(move |s: &mut State| s.change_profile(serde_json::json!({ "remove": id })))));
+    }
+    if e.id.is_none() { form = form.child(label("With its own history, watchlist and My TV", 12.5, 400.0, c(DIM)).wrap()); }
+    form.children(e.note.as_ref().map(|n| label(n.clone(), 12.5, 500.0, c(0xFF9A8A)).wrap()))
+        .child(row().w_full().gap(8.0).items_center()
+            .child(button("profile-save", if e.id.is_none() { "Create" } else { "Save" }, true).opacity(if named && !e.busy { 1.0 } else { 0.45 }).on_press(|s: &mut State| s.save_profile()))
+            .child(button("profile-cancel", "Cancel", false).on_press(|s: &mut State| s.profile_edit = None))
+            .child(el().grow(1.0))
+            .children(e.id.as_ref().filter(|id| *id != "main" && s.profiles.len() > 1).map(|_| button("profile-delete", "Delete", false).on_press(|s: &mut State| if let Some(e) = &mut s.profile_edit { e.sure = true; }))))
 }
 
 /// While this PC sends something to another device: which, in the header. It opens Devices, which says what.
@@ -5538,6 +5602,14 @@ fn play_buttons(
             500.0,
             c(DIM),
         ).truncate().shrink());
+        // Torrents of a film are looked for when they're asked for; a show's episodes have their own Sources.
+        if page.torrents && !card.show && card.tmdb.is_some() {
+            actions = actions.child(row().key("sources").h(if on_tv() { tv_metrics::TITLE_PILL_H } else { 48.0 }).px(18.0).gap(8.0).radius(if on_tv() { tv_metrics::TITLE_PILL_RADIUS } else { 24.0 }).items_center()
+                .fill(Color::WHITE).hover_fill(white(0.88)).tv().focus_fill(black(0.12)).cursor(Cursor::Pointer).focusable(true).press_on_return()
+                .on_press(|s: &mut State| s.show_sources(None))
+                .child(icon(&icons::LAYERS, if on_tv() { 15.0 } else { 18.0 }).color(Color::BLACK))
+                .child(label("Find a torrent", if on_tv() { tv_metrics::BODY } else { 14.0 }, 700.0, Color::BLACK).truncate()));
+        }
         if card.tmdb.is_some() {
             actions = actions.child(watchlist_action(s, card));
         }
@@ -5946,8 +6018,15 @@ fn name_tech(name: &str) -> Vec<&'static str> {
 }
 
 /// How a torrent is likely to go, from its seeders (the Android app's torrentHealth).
-fn health(seeders: i64) -> &'static str {
+fn health(seeders: i64, goes: Option<&str>) -> &'static str {
+    match goes { Some("great") => return "Streams well", Some("good") => return "Should stream", Some("slow") => return "May stop and start", Some("poor") => return "Too slow to stream", Some("dead") => return "Nobody has all of it", _ => {} }
     match seeders { s if s >= 50 => "Fast", s if s >= 10 => "Good", s if s >= 3 => "Slow", _ => "May not finish" }
+}
+
+/// "90 seeders, 10 leechers"
+fn sharing(seeders: i64, leechers: Option<i64>) -> String {
+    let some = |n: i64, what: &str| format!("{n} {what}{}", if n == 1 { "" } else { "s" });
+    match leechers { Some(l) => format!("{}, {}", some(seeders, "seeder"), some(l, "leecher")), None => some(seeders, "seeder") }
 }
 
 /// A download copied's share of its file, 0 if its size isn't known yet.
@@ -6183,7 +6262,7 @@ fn source_details(
         origin.push_str(&format!(" · {}", src.from.trim()));
     }
     facts.push(("Source", origin));
-    if let Some(n) = src.seeders { facts.push(("Health", format!("{} · {n} seeders", health(n)))); }
+    if let Some(n) = src.seeders { facts.push(("Health", format!("{} · {}", health(n, src.goes.as_deref()), sharing(n, src.leechers)))); }
     let checked = if probe.is_some_and(|p| p.metadata_origin.as_deref() == Some("provider")) { "Provider stream metadata" }
         else if measured || src.verified { "Verified by the server" } else { "Inferred from the source name" };
     facts.push(("Checked", checked.to_string()));
@@ -7669,6 +7748,8 @@ fn source_line(s: &State, card: &Card, src: &Source, is_default: bool, episode: 
         name = name.child(marker("Preferred · Default", true));
     } else if src.preferred {
         name = name.child(marker("Preferred", true));
+    } else if src.pick {
+        name = name.child(marker("Best torrent", is_default));
     } else if is_default {
         name = name.child(marker("Default", true));
     }
@@ -7677,6 +7758,8 @@ fn source_line(s: &State, card: &Card, src: &Source, is_default: bool, episode: 
     // The probe says most of it where the server has read the file; else the file's (and version's)
     // own name says what it can, and size falls back to the probe's bitrate over its duration.
     let mut bits: Vec<String> = Vec::new();
+    // A torrent's first question is whether it will play at all.
+    if let Some(n) = src.seeders { bits.push(health(n, src.goes.as_deref()).into()); bits.push(sharing(n, src.leechers)); }
     match &probe {
         Some(p) => {
             if let Some(v) = p.video.as_deref() {
@@ -7693,7 +7776,7 @@ fn source_line(s: &State, card: &Card, src: &Source, is_default: bool, episode: 
         }
         None => {
             bits.extend(src.file.as_deref().map(name_tech).unwrap_or_default().into_iter().map(String::from));
-            let hay = format!("{} {}", src.file.clone().unwrap_or_default(), src.version).to_ascii_lowercase();
+            let hay = format!("{} {}", src.file.clone().unwrap_or_default(), src.version).to_ascii_lowercase().replace("hdrip", "");
             let hdr = if hay.contains("dolby vision") { Some("DV") } else if hay.contains("hdr10+") { Some("HDR10+") }
                 else if hay.contains("hdr10") { Some("HDR10") } else if hay.contains("hdr") { Some("HDR") }
                 else if hay.contains("hlg") { Some("HLG") } else { None };
@@ -7722,7 +7805,6 @@ fn source_line(s: &State, card: &Card, src: &Source, is_default: bool, episode: 
         _ => {}
     }
     if (matches!(src.origin.as_str(), "torrent" | "addon") || show_from) && !src.from.trim().is_empty() { bits.push(src.from.clone()); }
-    if let Some(n) = src.seeders { bits.push(health(n).into()); bits.push(format!("{n} seeders")); }
     if let Some(p) = src.position.as_ref().and_then(|p| if p.d > 0 && p.p as f64 / p.d as f64 > 0.95 { Some("Watched".into()) } else { time_left(p) }) { bits.push(p); }
     let mut words = col().grow(1.0).shrink().min_w(0.0).gap(3.0).child(name);
     if !bits.is_empty() {

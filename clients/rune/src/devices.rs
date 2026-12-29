@@ -263,7 +263,7 @@ pub fn show(s: &mut State, choice: Option<Choice>) {
     #[cfg(windows)]
     if s.signed_in() && jasktv_core::screen_page().is_some() {
         // Said again each time: the computer may be in another home by now, and is forgotten after two hours.
-        net::get(&s.handle, "/account/screen", |s: &mut State, r: Result<Value, String>, _| s.devices.short = r.ok().and_then(|v| v["open"].as_str().map(str::to_owned)));
+        net::get(&s.handle, "/account/screen", |s: &mut State, r: Result<Value, String>, _| s.devices.short = r.ok().filter(|v| v["open"].is_string()).map(|_| format!("{}/tv", crate::net::SITE)));
     }
 }
 

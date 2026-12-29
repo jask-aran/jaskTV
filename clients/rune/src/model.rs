@@ -374,6 +374,11 @@ pub struct Source {
     pub preferred: bool,
     pub size: Option<f64>,
     pub seeders: Option<i64>,
+    pub leechers: Option<i64>,
+    /// A torrent: how it will stream ("great", "good", "slow", "poor", "dead"), by those who have it against what it needs a second.
+    pub goes: Option<String>,
+    /// The torrent to take, when one will do.
+    pub pick: bool,
     pub file: Option<String>,
     pub container: Option<String>,
     /// A torrent of a whole season or show, from which the server takes this episode.
@@ -597,7 +602,14 @@ pub struct TitlePage {
     pub recommended: Option<Watching>,
     /// There are Stremio add-ons, so there can be more sources than the copies here.
     pub addons: bool,
+    /// Torrents can be looked for, and played.
+    pub torrents: bool,
 }
+
+/// Someone who watches here (/api/profiles). The first one has no name until it's given.
+#[derive(Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct Profile { pub id: String, pub name: String, pub colour: usize, pub active: bool }
 
 /// One of the user's Stremio add-ons (/api/addons). Its address stays in core: it often holds keys.
 #[derive(Deserialize, Clone, Debug, Default, PartialEq)]

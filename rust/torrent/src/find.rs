@@ -17,7 +17,71 @@ type Tell = Arc<dyn Fn(Vec<SocketAddr>) + Send + Sync>;
 /// They take connections from nobody, so the port says nothing; trackers want one all the same.
 const PORT: u16 = 6881;
 
-pub fn look(ask: Ask, tell: Tell) {
+/// Trackers anyone may use, which between them know most torrents. A magnet often names none, and the DHT alone is slower to
+/// find people and finds fewer.
+const OPEN: [&str; 7] = ["tracker.opentrackr.org:1337", "open.demonii.com:1337", "open.stealth.si:80", "tracker.torrent.eu.org:451", "exodus.desync.com:6969", "tracker.qu.ax:6969", "explodie.org:6969"];
+
+/// How many have all of a torrent, and how many are still getting it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Count { pub seeders: u32, pub leechers: u32 }
+
+/// Asks the open trackers how many each of these torrents has now (BEP 15's scrape: a packet for 70 of them). The most any
+/// of them says is taken, as none knows everyone; one that none has heard of is left out. Never longer than `wait`.
+pub fn count(hashes: &[Hash], wait: Duration) -> HashMap<Hash, Count> {
+    let mut found: HashMap<Hash, Count> = HashMap::new();
+    let Ok(s) = UdpSocket::bind("0.0.0.0:0") else { return found };
+    if hashes.is_empty() || s.set_read_timeout(Some(Duration::from_millis(40))).is_err() { return found; }
+    let (tx, names) = std::sync::mpsc::channel();
+    for t in OPEN { let tx = tx.clone(); let _ = std::thread::Builder::new().stack_size(256 << 10).spawn(move || { let _ = tx.send(t.to_socket_addrs().ok().and_then(|mut l| l.find(SocketAddr::is_ipv4))); }); }
+    drop(tx);
+    let parts: Vec<&[Hash]> = hashes.chunks(70).collect();
+    let (mut n, end, mut buf) = (u32::from_be_bytes(random::<4>()), Instant::now() + wait, [0u8; 2048]);
+    // By the number each question has: where it went, and the part it asked about (None: the hello).
+    let mut out: HashMap<u32, (SocketAddr, Option<usize>)> = HashMap::new();
+    let mut naming = OPEN.len();
+    while Instant::now() < end && (naming > 0 || !out.is_empty()) {
+        while let Ok(at) = names.try_recv() {
+            naming -= 1;
+            let Some(at) = at else { continue };
+            n = n.wrapping_add(1);
+            let mut o = 0x41727101980u64.to_be_bytes().to_vec();
+            o.extend(0u32.to_be_bytes()); o.extend(n.to_be_bytes());
+            if s.send_to(&o, at).is_ok() { out.insert(n, (at, None)); }
+        }
+        let Ok((len, from)) = s.recv_from(&mut buf) else { continue };
+        let word = |i: usize| buf.get(i..i + 4).map_or(0, |b| u32::from_be_bytes(b.try_into().unwrap()));
+        if len < 8 { continue; }
+        let Some((at, part)) = out.get(&word(4)).copied().filter(|o| o.0 == from) else { continue };
+        out.remove(&word(4));
+        match part {
+            None if len >= 16 && word(0) == 0 => for (i, part) in parts.iter().enumerate() {
+                n = n.wrapping_add(1);
+                let mut o = buf[8..16].to_vec();
+                o.extend(2u32.to_be_bytes()); o.extend(n.to_be_bytes());
+                for h in *part { o.extend(h); }
+                if s.send_to(&o, at).is_ok() { out.insert(n, (at, Some(i))); }
+            },
+            Some(i) if word(0) == 2 => add(&mut found, parts[i], &buf[8..len]),
+            _ => {}
+        }
+    }
+    found
+}
+
+/// A tracker's answer: seeders, times fetched and leechers for each torrent asked about, in turn.
+fn add(found: &mut HashMap<Hash, Count>, part: &[Hash], said: &[u8]) {
+    for (h, c) in part.iter().zip(said.chunks_exact(12)) {
+        let n = |i: usize| u32::from_be_bytes(c[i..i + 4].try_into().unwrap());
+        // No swarm is this large: a tracker making it up.
+        let (seeders, leechers) = (n(0), n(8));
+        if seeders + n(4).min(1) + leechers == 0 || seeders > 200_000 || leechers > 200_000 { continue; }
+        let c = found.entry(*h).or_default();
+        *c = Count { seeders: c.seeders.max(seeders), leechers: c.leechers.max(leechers) };
+    }
+}
+
+pub fn look(mut ask: Ask, tell: Tell) {
+    if !ask.private { for t in OPEN { let t = format!("udp://{t}/announce"); if !ask.trackers.iter().any(|a| a.starts_with(t.trim_end_matches("/announce"))) { ask.trackers.push(t); } } }
     let start = |name: &str, f: Box<dyn FnOnce() + Send>| { let _ = std::thread::Builder::new().name(name.into()).stack_size(256 << 10).spawn(f); };
     let (udp, web): (Vec<String>, Vec<String>) = ask.trackers.iter().filter(|t| t.starts_with("udp://") || t.starts_with("http")).cloned().partition(|t| t.starts_with("udp://"));
     for t in web.into_iter().take(12) {
@@ -139,3 +203,28 @@ pub fn random<const N: usize>() -> [u8; N] {
     out
 }
 
+#[cfg(test)]
+mod count_tests {
+    use super::*;
+
+    #[test]
+    fn the_most_any_tracker_knows_counts() {
+        let (a, b, c) = ([1u8; 20], [2u8; 20], [3u8; 20]);
+        let says = |v: &[[u32; 3]]| v.iter().flatten().flat_map(|n| n.to_be_bytes()).collect::<Vec<u8>>();
+        let mut found = HashMap::new();
+        add(&mut found, &[a, b, c], &says(&[[8, 100, 3], [0, 0, 0], [4_000_000_000, 1, 1]]));
+        add(&mut found, &[a, b, c], &says(&[[5, 1, 9], [0, 7, 0]]));
+        assert_eq!(found.get(&a), Some(&Count { seeders: 8, leechers: 9 }));
+        assert_eq!(found.get(&b), Some(&Count::default()), "known, and nobody there");
+        assert_eq!(found.get(&c), None);
+    }
+
+    /// `cargo test -p jasktv-torrent asks_trackers -- --ignored`: Sintel's, over the internet.
+    #[test]
+    #[ignore = "asks real trackers"]
+    fn asks_trackers() {
+        let h: Hash = std::array::from_fn(|i| u8::from_str_radix(&"08ada5a7a6183aae1e09d831df6748d566095a10"[i * 2..i * 2 + 2], 16).unwrap());
+        let at = Instant::now();
+        println!("{:?} in {:?}", count(&[h], Duration::from_millis(1500)), at.elapsed());
+    }
+}

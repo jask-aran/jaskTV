@@ -764,6 +764,15 @@ fn account_identity_changed(previous: Option<&str>, current: &str) -> bool {
 /// Clear Homes completed or asked under the previous account scope, plus their in-flight
 /// tokens and stale flags, so old-scope content is not left visible and late callbacks can
 /// neither block nor clear replacements.
+/// A profile being made (no `id`) or changed.
+pub struct ProfileEdit { pub id: Option<String>, pub name: rune::TextEdit, pub colour: usize, pub note: Option<String>, pub busy: bool, /// Deleting it has been pressed once.
+    pub sure: bool }
+impl ProfileEdit {
+    pub fn new(of: Option<&model::Profile>, colour: usize) -> Self {
+        ProfileEdit { id: of.map(|p| p.id.clone()), name: rune::TextEdit::new(of.map_or("", |p| &p.name)), colour: of.map_or(colour, |p| p.colour), note: None, busy: false, sure: false }
+    }
+}
+
 fn invalidate_home_scope<T>(
     in_flight: &mut [Option<HomeAsk>; 2],
     homes: &mut [Option<T>; 2],
@@ -1228,6 +1237,10 @@ pub struct State {
     pub pc: Option<serde_json::Value>,
     /// The account's menu is open, on a computer.
     pub account_open: bool,
+    /// Who watches here, the first one first. Empty until core has said.
+    pub profiles: Vec<model::Profile>,
+    /// The profile being made or changed in the account menu.
+    pub profile_edit: Option<ProfileEdit>,
     pub matching: Option<model::MatchingSummary>,
     pub open: Vec<Open>,
     hover: Option<(f64, std::rc::Rc<Card>)>,
@@ -3420,6 +3433,53 @@ impl State {
         });
     }
 
+    pub fn profile(&self) -> Option<&model::Profile> { self.profiles.iter().find(|p| p.active) }
+
+    pub fn load_profiles(&mut self) {
+        net::get(&self.handle, "/api/profiles", |s: &mut State, r: Result<serde_json::Value, String>, tx| if let Ok(v) = r { s.take_profiles(v, tx); });
+    }
+
+    /// Core's list. On another profile than before, what's about the last one goes and is asked for again.
+    fn take_profiles(&mut self, v: serde_json::Value, tx: &mut Tx) {
+        let Ok(new) = serde_json::from_value::<Vec<model::Profile>>(v["profiles"].clone()) else { return };
+        let on = |l: &[model::Profile]| l.iter().find(|p| p.active).map(|p| p.id.clone());
+        let moved = !self.profiles.is_empty() && on(&self.profiles) != on(&new);
+        self.profiles = new;
+        if !moved { return; }
+        self.cached_preload_gen = self.cached_preload_gen.wrapping_add(1);
+        invalidate_home_scope(&mut self.home_in_flight, &mut self.homes, &mut self.stale_homes);
+        self.library = None;
+        self.watching = vec![];
+        self.open.clear();
+        self.live = Default::default();
+        self.refresh_title_lookups();
+        self.bump_listing_rev();
+        self.load_home(0, tx.clock());
+        self.load_home(1, tx.clock());
+        self.load_library();
+    }
+
+    /// {use}, {remove}, or {id, name, colour} (api/profiles.rs).
+    pub(crate) fn change_profile(&mut self, body: serde_json::Value) {
+        if let Some(e) = &mut self.profile_edit { if e.busy { return; } e.busy = true; }
+        // Gone to: chosen, or just made.
+        let closes = body.get("use").is_some() || body.get("name").is_some() && body.get("id").is_none();
+        net::post_then(&self.handle, "/api/profiles", body.to_string(), move |s: &mut State, r, tx| {
+            match r {
+                Ok(v) if v["error"].is_null() => { s.take_profiles(v, tx); s.profile_edit = None; if closes { s.account_open = false; } }
+                r => if let Some(e) = &mut s.profile_edit { (e.busy, e.note) = (false, r.ok().and_then(|v| v["error"].as_str().map(str::to_owned)).or(Some("That didn’t work. Try again.".into()))); }
+            }
+            tx.instant();
+        });
+    }
+
+    pub(crate) fn save_profile(&mut self) {
+        let Some(e) = self.profile_edit.as_ref().filter(|e| !e.name.text.trim().is_empty()) else { return };
+        let mut body = serde_json::json!({ "name": e.name.text.trim(), "colour": e.colour });
+        if let Some(id) = &e.id { body["id"] = serde_json::json!(id); }
+        self.change_profile(body);
+    }
+
     pub fn load_addons(&mut self) {
         net::get(&self.handle, "/api/addons", |s: &mut State, r: Result<model::Addons, String>, _| {
             if let Ok(a) = r { s.addons = Some(a); }
@@ -4430,6 +4490,7 @@ impl State {
         self.library_request += 1;
         let request = self.library_request;
         self.load_downloads();
+        self.load_profiles();
         net::get(&self.handle, &format!("/api/library?{}", self.source_query()), move |s: &mut State, r: Result<Library, String>, _| {
             if s.library_request != request { return; }
             if let Ok(l) = r {
@@ -8855,6 +8916,7 @@ fn on_key_inner(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             if !hold { play_tv_sound(s, sound::SELECT); }
         }
     }
+    if s.account_open && ev.key == Key::Enter && !tx.key_repeat() && tx.focused() == Some("profile-name") { s.save_profile(); return true; }
     if s.play.is_some() {
         // Player popovers and secondary panels are modal focus traps on every build that can
         // show them: arrows/OK/space belong to the panel, and only transport media keys pass
@@ -9573,6 +9635,8 @@ fn fill(s: &mut State) {
                 s.play(Playing { media_key: key.to_string(), title: "Test".into(), start: ms, ..Default::default() }, vec![]);
             }
         }
+        // profiles opens the account menu, profiles:new the form in it.
+        if start.starts_with("profiles") { s.account_open = true; if start.ends_with(":new") { s.profile_edit = Some(ProfileEdit::new(None, 1)); } }
         // asking shows someone signing in elsewhere.
         if start == "asking" { s.prefs.welcomed = true; s.asks = vec![Ask { code: "ABCD2345".into(), name: "Chrome on Windows".into(), choices: vec!["482913".into(), "105577".into(), "930264".into()], until: net::wall_ms() as f64 + 600_000.0 }]; }
         // live:<page> opens Live TV on one of its pages ("sport", "tv", "guide", "channels", "choose", "picker", "month:<ahead>:<day>").
@@ -9657,7 +9721,7 @@ fn first_state(handle: AppHandle<State>, prefs: prefs::Prefs, prefs_note: Option
         card_artwork: HashMap::new(),
         removing_watching: false,
         watching: vec![],
-        server: ServerState::Checking, server_due: 0.0, server_request: 0, pc: None, account_open: false,
+        server: ServerState::Checking, server_due: 0.0, server_request: 0, pc: None, account_open: false, profiles: vec![], profile_edit: None,
         matching: None,
         open: vec![],
         hover: None,
