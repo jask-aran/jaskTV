@@ -90,6 +90,10 @@
             android:name="app.jasktv.rune.CastService"
             android:exported="false"
             android:foregroundServiceType="mediaPlayback" />
+        <service
+            android:name="app.jasktv.rune.PlayerService"
+            android:exported="false"
+            android:foregroundServiceType="mediaPlayback" />
         <provider
             android:name="dev.rune.RuneClipboardProvider"
             android:authorities="app.jasktv.rune.rune.clipboard"

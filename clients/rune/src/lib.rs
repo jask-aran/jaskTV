@@ -31,6 +31,7 @@ mod exo;
 #[cfg(target_os = "android")]
 pub mod android;
 mod ui;
+mod outside;
 mod smtc;
 #[cfg(windows)]
 mod tray;
@@ -511,6 +512,17 @@ impl Play {
         #[cfg(engine)]
         if let Some(v) = &self.video { return v.playing(); }
         self.player.as_ref().is_some_and(|p| p.is_playing())
+    }
+    pub fn speed_now(&self) -> f64 {
+        #[cfg(engine)]
+        if let Some(v) = &self.video { return v.speed(); }
+        1.0
+    }
+    /// It plays, or is about to go on by itself.
+    pub fn going(&self) -> bool {
+        #[cfg(engine)]
+        if let Some(v) = &self.video { return v.going(); }
+        self.playing()
     }
     pub fn toggle(&mut self) {
         // In the error state there is no engine to toggle: Play means retry (poll acts on it).
@@ -7958,6 +7970,8 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     }
     // Publish playback to the Windows media session (no-op elsewhere / with nothing playing).
     smtc::sync(s);
+    #[cfg(target_os = "android")]
+    outside::polled(s);
     // Persist volume changes (slider, keys), coalesced to at most once a second while they move:
     // a drag fires this every poll, and writing the whole prefs file at that rate is UI-thread
     // disk I/O. `flush_volume` (play/stop/quit) writes a still-pending value immediately.

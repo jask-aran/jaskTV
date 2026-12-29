@@ -90,23 +90,22 @@ fn find_window() -> Option<HWND> {
     (!state.1.0.is_null()).then_some(state.1)
 }
 
-/// SMTC button numbers are SystemMediaTransportControlsButton's values; the actions mirror
-/// `on_key`'s Key::Media handling exactly (On now over a live stream, queue next, restart-if-past-15s).
+/// SMTC button numbers are SystemMediaTransportControlsButton's values; each does what its key on a keyboard does.
 #[cfg(windows)]
 fn command(s: &mut State, tx: &mut Tx, button: i32) {
-    let Some(p) = s.play.as_ref() else { return };
-    let (playing, live, queued, t) = (p.playing(), p.is_live(), !p.queue.is_empty(), p.time());
-    match button {
-        0 => if !playing { if let Some(p) = &mut s.play { p.toggle(); } }
-        1 => if playing { if let Some(p) = &mut s.play { p.toggle(); } }
-        2 => s.stop(tx),
-        4 => s.seek_to(t + 10.0),
-        5 => s.seek_to(t - 10.0),
-        6 => if live { s.open_on_now("pause", tx); } else if queued { s.next(tx); }
-        7 => if live { s.open_on_now("pause", tx); } else if t > 15.0 { s.seek_to(0.0); }
-        8 | 9 => if live { s.open_on_now("pause", tx); }
-        _ => {}
-    }
+    use rune::MediaKey;
+    let key = match button {
+        0 => MediaKey::Play,
+        1 => MediaKey::Pause,
+        2 => MediaKey::Stop,
+        4 => MediaKey::FastForward,
+        5 => MediaKey::Rewind,
+        6 => MediaKey::Next,
+        7 => MediaKey::Previous,
+        8 | 9 if s.play.as_ref().is_some_and(crate::Play::is_live) => MediaKey::Next,
+        _ => return,
+    };
+    crate::media_key_action(s, &key, tx);
 }
 
 #[cfg(windows)]
@@ -184,20 +183,9 @@ pub fn window_gone() {
 
 #[cfg(windows)]
 pub fn sync(s: &State) {
-    let snap = s.play.as_ref().map(|p| {
-        (
-            p.item.title.clone(),
-            p.item.subtitle.clone().unwrap_or_default(),
-            p.playing() && p.error.is_none(),
-            p.is_live(),
-            !p.queue.is_empty(),
-            p.time(),
-            p.duration,
-        )
-    });
     let mut slot = SMTC.lock().unwrap();
     // Nothing playing: relinquish the session if we have one, and don't create one at all.
-    if snap.is_none() {
+    let Some(crate::outside::Now { title, detail: artist, going: playing, live, next: queued, at: t, length: duration, .. }) = crate::outside::Now::of(s) else {
         if let Some(m) = slot.as_mut() {
             if m.status != MediaPlaybackStatus::Closed.0 {
                 let _ = m.controls.SetPlaybackStatus(MediaPlaybackStatus::Closed);
@@ -205,7 +193,7 @@ pub fn sync(s: &State) {
             }
         }
         return;
-    }
+    };
     if slot.is_none() {
         let due = LAST_CREATE.lock().map(|t| t.map_or(true, |t| t.elapsed() >= Duration::from_secs(5))).unwrap_or(true);
         if due {
@@ -214,7 +202,6 @@ pub fn sync(s: &State) {
         }
     }
     let Some(m) = slot.as_mut() else { return };
-    let (title, artist, playing, live, queued, t, duration) = snap.unwrap();
 
     let status = if playing { MediaPlaybackStatus::Playing } else { MediaPlaybackStatus::Paused };
     if m.status != status.0 {

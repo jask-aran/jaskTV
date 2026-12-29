@@ -53,7 +53,7 @@ static STOPPED_GEN: AtomicI32 = AtomicI32::new(0);
 static KNOWN_RATES: Mutex<Vec<(String, f32)>> = Mutex::new(Vec::new());
 
 /// Pauses whatever exo is playing (the app stopped: home, screen off, PiP closed). No-op when
-/// exo was never opened. Called from android.rs `nativeStopped`.
+/// exo was never opened. Called from outside.rs `gone`.
 pub(crate) fn pause_now() {
     let generation = CURRENT_GEN.load(Ordering::Acquire);
     if generation != 0 {
@@ -406,7 +406,7 @@ impl Exo {
             match opened {
                 Ok(()) => {
                     crate::android::exo_set_volume(generation, f32::from_bits(volume.load(Ordering::Relaxed)).clamp(0.0, 1.0));
-                    // A pause issued while the probe/open was in flight (UI toggle, nativeStopped
+                    // A pause issued while the probe/open was in flight (UI toggle, `pause_now`
                     // on backgrounding) predates the host's playWhenReady=true: replay the stored
                     // intent (true on a fresh open) so it is honored rather than discarded.
                     // While the display is matched it only loads.
@@ -492,6 +492,8 @@ impl Exo {
     fn awaiting_picture(&self) -> bool {
         let s = self.snap();
         if !s.error_text.is_empty() || s.first_frame { return false; }
+        // Heard with the app out of sight there is nowhere to draw one, and there won't be until it is back.
+        if s.state == 3 && crate::outside::away() { return false; }
         // Audio-only items never render a first frame: READY and playing with audio (and no
         // video track/size) is loaded, or poll would spin to the 20 s open timeout and
         // busy-retry a stream that has been playing all along.
@@ -661,6 +663,13 @@ impl Backend for Exo {
     fn ended(&self) -> bool { self.snap().state == 4 }
 
     fn playing(&self) -> bool { self.snap().is_playing }
+
+    fn going(&self) -> bool {
+        let s = self.snap();
+        // Ready and still not playing though it was asked to: a phone call or the like has the sound for now.
+        s.is_playing || (s.error_text.is_empty() && STOPPED_GEN.load(Ordering::Acquire) != self.generation
+            && if s.state == 2 { s.play_when_ready } else { s.state < 2 && self.want_playing.load(Ordering::Acquire) })
+    }
 
     fn time(&self) -> f64 {
         if let Some(at) = self.beginning() { return at; }

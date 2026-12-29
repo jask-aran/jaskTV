@@ -9116,7 +9116,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
     let direct_video = false;
     let direct_tracks = direct_video;
     let direct_speed = direct_video;
-    let direct_pip = cfg!(target_os = "android") && !tv && playing;
+    let direct_pip = cfg!(target_os = "android") && !tv && playing && crate::outside::picture_allowed();
     #[cfg(linked)]
     let direct_cast = crate::devices::linked();
     #[cfg(not(linked))]
@@ -10465,7 +10465,7 @@ fn player_more_sheet(s: &State, p: &Play, w: f32, h: f32, pad_t: f32, pad_b: f32
     // Real Android picture-in-picture, phone/tablet only (non-TV) and only while playing:
     // hiding it paused keeps the row honest (JaskActivity also requires playing).
     #[cfg(target_os = "android")]
-    if !tv && p.playing() {
+    if !tv && p.playing() && crate::outside::picture_allowed() {
         body = body.child(
             row_btn("more-pip", &icons::PIP, "Picture in picture", None, "Picture in picture")
                 .on_press(|s: &mut State| {

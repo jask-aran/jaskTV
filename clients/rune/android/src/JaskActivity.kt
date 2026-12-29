@@ -38,9 +38,6 @@ import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 import kotlin.math.round
 
-/** Pauses the player (in libjasktv_rune.so) when the app stops. */
-private external fun nativeStopped()
-
 /** The lines of the display mode in use, for the "Match display" source setting (android.rs). */
 private external fun nativeDisplayLines(lines: Int)
 
@@ -285,11 +282,14 @@ class JaskActivity : RuneActivity() {
 
     override fun onStart() {
         super.onStart()
+        started = true
+        PlayerService.back(this)
         diagLine("onStart")
     }
 
     override fun onResume() {
         super.onResume()
+        leftPicture = false
         diagLine("onResume inPip=$isInPictureInPictureMode inMultiWindow=$isInMultiWindowMode playing=$playing")
     }
 
@@ -363,8 +363,14 @@ class JaskActivity : RuneActivity() {
 
     private fun pipParams(): PictureInPictureParams {
         val b = PictureInPictureParams.Builder().setAspectRatio(Rational(16, 9))
-        if (Build.VERSION.SDK_INT >= 31) b.setAutoEnterEnabled(playing).setSeamlessResizeEnabled(true)
+        PlayerService.shape(this, b)
+        if (Build.VERSION.SDK_INT >= 31) b.setAutoEnterEnabled(playing && PlayerService.shrinks()).setSeamlessResizeEnabled(true)
         return b.build()
+    }
+
+    /** The little window's shape and buttons, and whether leaving the app opens it. */
+    fun applyPicture() {
+        if (pipSupported()) runCatching { setPictureInPictureParams(pipParams()) }
     }
 
     private fun applyAwake() {
@@ -374,7 +380,7 @@ class JaskActivity : RuneActivity() {
 
     private fun applyPlaying() {
         applyAwake()
-        if (pipSupported()) runCatching { setPictureInPictureParams(pipParams()) }
+        applyPicture()
         // While the player is up the picture owns the screen: hide the status and navigation bars
         // (immersive, swipe to peek) and bring them back for browsing. In PiP the window is separate.
         applySystemBars(hidden = playing && !isInPictureInPictureMode)
@@ -460,17 +466,23 @@ class JaskActivity : RuneActivity() {
     // Android 12 and later enter picture in picture by themselves (setAutoEnterEnabled); older ones do it here.
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
-        if (playing && Build.VERSION.SDK_INT < 31 && pipSupported()) runCatching { enterPictureInPictureMode(pipParams()) }
+        if (playing && PlayerService.shrinks() && Build.VERSION.SDK_INT < 31 && pipSupported()) runCatching { enterPictureInPictureMode(pipParams()) }
     }
 
     // Rune stops drawing when the activity pauses, but a picture-in-picture window is still on screen.
     // The Exo SurfaceView (when an item is open) rides the same window into PiP and keeps
-    // presenting underneath the translucent RuneView; closing PiP stops the activity, whose
-    // nativeStopped pauses the player (android.rs).
+    // presenting underneath the translucent RuneView. Closing the window stops the activity and then
+    // says it is out of PiP (some versions the other way round); opening it out never stops it.
+    private var started = false
+    private var leftPicture = false
+
     override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: Configuration) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
         if (isInPictureInPictureMode) runeView.onResume()
-        else applySystemBars(hidden = playing)
+        else {
+            applySystemBars(hidden = playing)
+            if (started) leftPicture = true else PlayerService.gone(isTv(), closed = true)
+        }
     }
 
     override fun onPause() {
@@ -481,7 +493,9 @@ class JaskActivity : RuneActivity() {
 
     override fun onStop() {
         diagLine("onStop changingConfigurations=$isChangingConfigurations")
-        if (!isChangingConfigurations) runCatching { nativeStopped() }
+        started = false
+        if (!isChangingConfigurations) PlayerService.gone(isTv(), closed = leftPicture)
+        leftPicture = false
         super.onStop()
     }
 
@@ -567,11 +581,19 @@ class JaskActivity : RuneActivity() {
                 val a = current.get()
                 a?.askToNotify()
                 CastService.casting(a?.applicationContext, title, tv, playing)
+                PlayerService.show(a, shown = false)
             }
         }
 
         @JvmStatic
-        fun castEnded() { main.post { CastService.ended() } }
+        fun castEnded() { main.post { CastService.ended { PlayerService.show(current.get(), shown = false) } } }
+
+        /** What plays, for the phone's media controls (outside.rs `sync`, android.rs `now_playing`); any thread. */
+        @JvmStatic
+        fun nowPlaying(text: String) { main.post { current.get()?.takeUnless { it.isTv() }?.let { PlayerService.nowPlaying(it, text) } } }
+
+        @JvmStatic
+        fun nowPicture(bytes: ByteArray) { PlayerService.nowPicture(current.get(), bytes) }
 
         /** Whether this run of the app has asked to show notifications. */
         private var askedToNotify = false
