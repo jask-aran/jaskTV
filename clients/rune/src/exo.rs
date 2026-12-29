@@ -618,8 +618,9 @@ impl Backend for Exo {
         if let Some(e) = self.early.lock().unwrap().clone() { return Some(e); }
         let s = self.snap();
         if !s.error_text.is_empty() { return Some(s.error_text.clone()); }
-        // ExoPlayer goes on asking by itself, and says nothing of it: that isn't a stream that doesn't answer.
-        (taken(s.refused) && self.open_timed_out()).then(|| format!("5XX: {}", s.refused))
+        // It goes on being asked for, and nothing says so: that isn't a stream that doesn't answer.
+        let refused = self.live.lock().unwrap().as_ref().map(|l| i32::from(l.refused_with())).filter(|code| *code != 0).unwrap_or(s.refused);
+        (taken(refused) && self.open_timed_out()).then(|| format!("5XX: {refused}"))
     }
 
     fn engine_unsupported(&self) -> bool {

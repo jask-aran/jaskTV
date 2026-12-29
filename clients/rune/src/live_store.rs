@@ -49,6 +49,8 @@ struct State {
     ready: bool,
     refused: bool,
     failed: Option<Fail>,
+    /// What the last piece asked for was refused with; 0 once one comes.
+    refused_with: u16,
     quit: bool,
 }
 
@@ -237,6 +239,7 @@ impl Shared {
             match self.fetch(&get, n, &url) {
                 Ok(()) => {
                     (heard, failing) = (Instant::now(), None);
+                    lock(&self.state).refused_with = 0;
                     if !std::mem::replace(&mut any, true) {
                         if let Some(p) = lock(&self.state).piece(n) { eprintln!("jasktv: live stream's first piece, {:.1} s: {}", p.seconds, told(&p.bytes)); }
                     }
@@ -253,6 +256,7 @@ impl Shared {
                     // The list may go on coming all the while.
                     let since = failing.get_or_insert_with(Instant::now).elapsed();
                     let refused = matches!(why, Fail::Status(code) if !matches!(code, 429 | 503 | 509));
+                    if let Fail::Status(code) = why { st.refused_with = code; }
                     if since > LOST || !any && refused && since > REFUSED { st.failed = Some(why); }
                     drop(self.wait(st, Duration::from_millis(if cfg!(test) { 70 } else { 700 })));
                 }
@@ -306,6 +310,9 @@ impl LiveStore {
 
     /// Not a word from the provider yet: it isn't to be asked over a second connection meanwhile.
     pub fn unanswered(&self) -> bool { let st = lock(&self.0.state); !st.ready && !st.refused && st.failed.is_none() }
+
+    /// The status the provider refuses its pieces with, while they are asked for again; 0 when it doesn't.
+    pub fn refused_with(&self) -> u16 { lock(&self.0.state).refused_with }
 
     /// The picture's frame rate, as soon as enough of the first piece is here.
     pub fn frame_rate(&self) -> Option<f32> {
@@ -510,7 +517,7 @@ mod tests {
         assert!(s.ready(Duration::from_secs(5)) && !s.unanswered());
         let t = Instant::now();
         let why = loop { match s.size(0) { Err(why) => break why, Ok(_) => assert!(t.elapsed() < Duration::from_secs(5), "never said") } };
-        assert_eq!(why, Fail::Status(403));
+        assert_eq!((why, s.refused_with()), (Fail::Status(403), 403));
     }
 
     #[test]
