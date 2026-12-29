@@ -8222,9 +8222,6 @@ fn player_time_width(text: &str, size: f32) -> f32 {
     ((em * size + 6.0) * 2.0).ceil() / 2.0
 }
 
-/// Widest TV Play/Pause pill in the row: the "Pause" label at the TV pill tokens
-/// (22pt icon, 6pt gap, 13.5pt label, 12/17pt side padding, border) measures 97pt.
-const PLAYER_TV_PAUSE_W: f32 = 97.0;
 /// What the Play/Pause pill says. Where it failed, pressing it tries again (`Play::toggle`), and while the ring turns there
 /// is nothing to play yet.
 fn pause_face(failed: bool, playing: bool, waiting: bool) -> (Option<&'static rune::Icon>, &'static str) {
@@ -8232,6 +8229,9 @@ fn pause_face(failed: bool, playing: bool, waiting: bool) -> (Option<&'static ru
     else if waiting { (None, "Loading") } else { (Some(&icons::PLAY), "Play") }
 }
 
+/// Widest TV Play/Pause pill in the row: the "Pause" label at the TV pill tokens
+/// (22pt icon, 6pt gap, 13.5pt label, 12/17pt side padding, border) measures 97pt.
+const PLAYER_TV_PAUSE_W: f32 = 97.0;
 /// Extra width of the labelled sleep pill ("90 min" worst case) over its 41pt circle.
 const PLAYER_TV_SLEEP_EXTRA_W: f32 = 44.0;
 /// Worst-case TV transport row at the native tokens: the Play pill, eleven 41pt
@@ -8825,15 +8825,15 @@ fn aspect_box_shows_all_or_covers() {
 mod tv_player_row_tests {
     use super::{desktop_dense_plan, desktop_dense_plan_width, player_row_density, player_time_width, tv_metrics};
 
-    /// A TV's row is the desktop's, less the volume slider, at every length a film or episode comes in.
-    #[test]
-    fn a_tv_has_every_desktop_control_but_the_volume_slider() {
     #[test]
     fn the_pause_pill_says_what_it_does() {
         let says = |failed, playing, waiting| super::pause_face(failed, playing, waiting).1;
         assert_eq!([says(true, false, true), says(false, true, true), says(false, false, true), says(false, false, false)], ["Retry", "Pause", "Loading", "Play"]);
     }
 
+    /// A TV's row is the desktop's, less the volume slider, at every length a film or episode comes in.
+    #[test]
+    fn a_tv_has_every_desktop_control_but_the_volume_slider() {
         let bar_w = 960.0 - 2.0 * tv_metrics::PLAYER_PAD_X;
         for time in ["14:50 / 46:33", "1:14:50 / 2:46:33"] {
             for (show, sleeping) in [(false, false), (true, false), (true, true)] {
@@ -9602,10 +9602,10 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
     if centre && !panels_any && p.error.is_none() && p.waits.is_none() {
         root = root.child(centre_transport(p, playing, phone, span.is_some()));
     }
+    let (face, word) = pause_face(p.error.is_some(), playing, p.waits.is_some() || p.loading() || p.stalled() || p.finding);
     let mut buttons = if centre { buttons } else { buttons.child(
         row()
             .key("pause")
-    let (face, word) = pause_face(p.error.is_some(), playing, p.waits.is_some() || p.loading() || p.stalled() || p.finding);
             .h(if phone || tv { btn } else { 48.0 })
             .pl(if phone { 12.0 } else if tv { 12.0 } else { 14.0 })
             .pr(if phone { 16.0 } else if tv { 17.0 } else { 20.0 })
@@ -9627,9 +9627,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
                     p.shown_until = s.clock + 3.0;
                 }
             })
-            .child(
-                icon(if playing { &icons::PAUSE } else { &icons::PLAY }, if phone { 20.0 } else if tv { tv_metrics::PLAYER_PILL_ICON } else { 26.0 }).color(Color::WHITE),
-            )
+            .children(face.map(|face| icon(face, if phone { 20.0 } else if tv { tv_metrics::PLAYER_PILL_ICON } else { 26.0 }).color(Color::WHITE)))
             .child(label(
                 word,
                 if phone { 14.0 } else if tv { tv_metrics::PLAYER_PILL_LABEL } else { 15.0 },
