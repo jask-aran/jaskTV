@@ -80,7 +80,7 @@ pub struct Prefs {
     pub hidden: Vec<String>,
     /// Show hidden categories anyway (set from the parental controls, behind the PIN).
     pub hidden_unlocked: bool,
-    /// Games and programmes to be told about when they start, and teams to be told about every time. This device only.
+    /// Reminders from when they were this device's own. Core has them now, the profile's (notices.rs): these go to it once.
     pub reminders: Vec<Reminder>,
     pub remind_teams: Vec<String>,
     /// A game opened in the week shows its numbers and table too, not just its score and streams.
@@ -100,6 +100,18 @@ pub struct Prefs {
     /// Empty address: the embedded core (or JASKTV_SERVER) as before.
     pub server_base: String,
     pub server_secret: String,
+    /// A phone: what it tells of with the app closed.
+    pub notify: Notify,
+}
+
+/// The kinds of notification, each on or off for this phone. Episodes wait until they're asked for: nobody set anything
+/// for them. A TV's text box is silent, and only its own person's phone has it.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Notify { pub games: bool, pub programmes: bool, pub episodes: bool, pub downloads: bool, pub typing: bool }
+
+impl Default for Notify {
+    fn default() -> Self { Notify { games: true, programmes: true, episodes: false, downloads: true, typing: true } }
 }
 
 /// `at`: when it starts (ms). `keys`: the channels to open, best first.
@@ -565,7 +577,7 @@ fn temp_path(dir: &Path) -> PathBuf {
 }
 
 impl Default for Prefs {
-    fn default() -> Self { Prefs { size: 0, glass: 1, background: 0, background_chosen: false, reduce_motion: false, show_card_titles: None, card_grow: None, nav_sounds: true, rotate_carousels: false, autoplay: true, audio_language: 0, source_height: 0, subtitles: 0, match_frame_rate: true, leaving: 0, fill: false, fill_chosen: false, memory: 0, memory_mobile: 0, disk_cache: false, volume: 1.0, tmdb_key: String::new(), omdb_key: String::new(), genre_match_all: false, anime_default: true, nsfw_default: false, continue_pair: false, pin: String::new(), hidden: Vec::new(), hidden_unlocked: false, reminders: Vec::new(), remind_teams: Vec::new(), game_detail: false, hide_scores: false, welcomed: false, stay: true, with_windows: true, share: true, premium: false, server_base: String::new(), server_secret: String::new() } }
+    fn default() -> Self { Prefs { size: 0, glass: 1, background: 0, background_chosen: false, reduce_motion: false, show_card_titles: None, card_grow: None, nav_sounds: true, rotate_carousels: false, autoplay: true, audio_language: 0, source_height: 0, subtitles: 0, match_frame_rate: true, leaving: 0, fill: false, fill_chosen: false, memory: 0, memory_mobile: 0, disk_cache: false, volume: 1.0, tmdb_key: String::new(), omdb_key: String::new(), genre_match_all: false, anime_default: true, nsfw_default: false, continue_pair: false, pin: String::new(), hidden: Vec::new(), hidden_unlocked: false, reminders: Vec::new(), remind_teams: Vec::new(), game_detail: false, hide_scores: false, welcomed: false, stay: true, with_windows: true, share: true, premium: false, server_base: String::new(), server_secret: String::new(), notify: Notify::default() } }
 }
 
 #[cfg(test)]

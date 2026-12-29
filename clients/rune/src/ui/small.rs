@@ -6,7 +6,7 @@ use super::*;
 const TARGET: f32 = 36.0;
 
 fn button(key: &'static str, glyph: &'static rune::Icon, help: &str, size: f32) -> El {
-    el().key(key).size(size, size).radius(size / 2.0).center().fill(black(0.55)).hover_fill(black(0.8)).cursor(Cursor::Pointer).help(help).tv()
+    el().key(key).size(size, size).radius(size / 2.0).center().fill(black(0.55)).hover_fill(black(0.8)).cursor(Cursor::Pointer).help(help).label(help.split(" (").next().unwrap_or(help)).tv()
         .child(icon(glyph, size * 0.5).color(Color::WHITE))
 }
 
@@ -43,11 +43,11 @@ pub(super) fn player(s: &State, p: &Play, w: f32, h: f32) -> El {
     let going = p.playing();
     if !nothing {
         root = root.child(col().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center()
-            .child(button("pause", if going { &icons::PAUSE } else { &icons::PLAY }, if going { "Pause (Space)" } else { "Play (Space)" }, 52.0)
+            .child(button("pause", if going { &icons::PAUSE } else { &icons::PLAY }, &shortcuts::hint(if going { "Pause" } else { "Play" }, shortcuts::Do::Pause), 52.0)
                 .on_press(move |s: &mut State| { if let Some(p) = &mut s.play { p.toggle(); } stir(s); })));
     }
     let part = if p.is_live() || p.duration <= 0.0 { 0.0 } else { (p.time() / p.duration).clamp(0.0, 1.0) as f32 };
-    root.child(el().pin(Some(10.0), Some(10.0), None, None).child(button("small-full", &icons::FULLSCREEN, "Back to the full player", TARGET)
+    root.child(el().pin(Some(10.0), Some(10.0), None, None).child(button("small-full", &icons::FULLSCREEN, &shortcuts::hint("Back to the full player", shortcuts::Do::Small), TARGET)
             .on_press(|s: &mut State, tx: &mut Tx| s.set_small(false, tx))))
         .child(el().pin(None, Some(10.0), Some(10.0), None).child(button("small-close", &icons::CLOSE, "Close", TARGET)
             .on_press(|s: &mut State, tx: &mut Tx| s.stop(tx))))

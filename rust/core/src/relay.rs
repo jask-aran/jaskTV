@@ -4,7 +4,8 @@
 //!
 //! Sent when something starts, stops or pauses, and once a minute while it plays; nothing while nothing does. A device
 //! that has just connected asks the others. Only what is watched goes this way, and "stop it there": that names
-//! the play it means, so one that comes late or twice can't end a later play.
+//! the play it means, so one that comes late or twice can't end a later play. And a TV's box to type in: that one is
+//! open and what it's for, said when it opens, is typed in or closes, and back to it the text, for that box only.
 
 use crate::handoff::CastItem;
 use crate::Core;
@@ -27,6 +28,9 @@ struct Far {
     play: String,
     at: i64,
     heard: Instant,
+    /// The box it has open to type in, and what the device is called.
+    text: Option<Value>,
+    name: String,
 }
 
 #[derive(Default)]
@@ -36,6 +40,9 @@ struct State {
     /// What was last sent: play, title, paused.
     said: Option<(String, String, bool)>,
     said_at: Option<Instant>,
+    /// The box to type in that was last sent, and when by this device's clock.
+    said_text: Option<Value>,
+    text_at: i64,
     /// Another device asked, or this one has just connected: say it (again) now.
     ask: bool,
     /// When to ask a second time: at its start an app doesn't know its account's devices and playlists yet.
@@ -69,10 +76,17 @@ fn playing(presence: &Value) -> Option<(CastItem, String, String, bool)> {
 
 /// Whether the player moved on to something the other networks are told of: it says where it is every second.
 pub fn differs(was: &Value, now: &Value) -> bool {
-    ["item/id", "item/playlist", "item/kind", "title", "playing"].iter().any(|k| {
+    ["item/id", "item/playlist", "item/kind", "title", "playing", "textEntry/field", "textEntry/typed"].iter().any(|k| {
         let at = |v: &Value| v.pointer(&format!("/{k}")).cloned();
         at(was) != at(now)
     })
+}
+
+/// The box this TV has open to type in, without what is in it.
+fn text_entry(presence: &Value) -> Option<Value> {
+    let te = &presence["textEntry"];
+    let text = |k: &str| clip(te[k].as_str().unwrap_or(""), 80);
+    te.is_object().then(|| json!({ "title": text("title"), "label": text("label"), "field": text("field"), "secure": te["secure"] == true, "typed": te["typed"] == true }))
 }
 
 impl State {
@@ -88,8 +102,12 @@ impl State {
         let play = self.play.as_ref().map(|(_, id)| id.clone());
         let say = play.clone().zip(now.as_ref()).map(|(id, (_, title, _, paused))| (id, title.clone(), *paused));
         let due = say.is_some() && self.said_at.is_none_or(|at| at.elapsed() >= AGAIN);
-        let answer = std::mem::take(&mut self.again) && say.is_some();
-        if say == self.said && !due && !answer && !self.ask {
+        let asked_again = std::mem::take(&mut self.again);
+        let answer = asked_again && say.is_some();
+        let text = text_entry(presence);
+        // Told on asking too: a phone that has just connected hasn't heard of it.
+        let answer = answer || (asked_again && text.is_some());
+        if say == self.said && text == self.said_text && !due && !answer && !self.ask {
             return None;
         }
         let mut p = json!({ "device": me.0, "name": clip(me.1, 60), "at": clock });
@@ -102,10 +120,21 @@ impl State {
             for k in ["who", "art"] { if !presence[k].is_null() { p[k] = presence[k].clone(); } }
             p["play"] = json!(id);
         }
+        if let Some(t) = &text {
+            (p["textEntry"], p["deviceKind"], p["who"], self.text_at) = (t.clone(), json!("tv"), presence["who"].clone(), clock);
+        }
+        self.said_text = text;
         // The shape the older app sends and reads (Announce): it shows these in its device list.
         let sealed = crypto::seal(key, "presence", me.0, &json!({ "now": p, "ask": std::mem::take(&mut self.ask) }).to_string());
         (self.said, self.said_at) = (say, Some(Instant::now()));
         Some(json!({ "t": "presence", "sealed": sealed }).to_string()).filter(|m| m.len() <= MOST)
+    }
+
+    /// Whether `text` is for the box that is open here now: the same one its sender heard of, not long ago.
+    fn typed_here(&self, text: &Value, me: &str, from: &str, clock: i64) -> bool {
+        let open = self.said_text.as_ref().is_some_and(|t| t["field"] == text["field"]);
+        let heard = text["seen"].as_i64().is_some_and(|t| t <= self.text_at && clock - t < crate::typing::LONGEST.as_millis() as i64);
+        open && heard && text["to"] == me && text["from"] == from && text["text"].is_string()
     }
 
     /// Whether a stop that names `play`, and when we last said we play it, is meant for what plays here now.
@@ -134,7 +163,7 @@ pub fn outgoing(core: &Core) -> Vec<String> {
 
 /// The live connection is there (again): what plays elsewhere is asked for, and what plays here is said.
 pub fn connected() {
-    with(|s| (s.ask, s.ask_later, s.said, s.said_at) = (true, Some(Instant::now() + SETTLED), None, None));
+    with(|s| (s.ask, s.ask_later, s.said, s.said_at, s.said_text) = (true, Some(Instant::now() + SETTLED), None, None, None));
 }
 
 /// Asks the other devices now what they play.
@@ -162,6 +191,11 @@ pub fn received(core: &Core, text: &str) {
     // Sealed for its sender's id: one that another device sent doesn't open.
     let open = |k: &str, kind: &str| crypto::open(&key, kind, from, m[k].as_str()?).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok());
     if let Some(stop) = open("stop", "stop") {
+        // An older app finds no play it names in one of these.
+        if core.link.in_app() && with(|s| s.typed_here(&stop, &me, from, crate::link::now_ms())) {
+            crate::lanpeer::receive(json!({ "type": "text", "from": from, "field": stop["field"], "text": stop["text"] }));
+            return;
+        }
         if core.link.in_app() && with(|s| s.means_this(&stop, &me, from, crate::link::now_ms())) {
             crate::lanpeer::receive(json!({ "type": "release", "from": from, "by": stop["by"] }));
         }
@@ -192,10 +226,11 @@ pub fn received(core: &Core, text: &str) {
             return false;
         }
         let play = p["play"].as_str().unwrap_or("").to_string();
-        s.far.insert(from.to_string(), Far { play, at, heard: Instant::now() });
+        s.far.insert(from.to_string(), Far { play, at, heard: Instant::now(), text: text_entry(p), name: clip(p["name"].as_str().unwrap_or(""), 60) });
         true
     });
     if news {
+        crate::typing::heard(&core.link.profile(), from, p);
         crate::logins::heard_far(core, from, p);
     }
 }
@@ -203,6 +238,28 @@ pub fn received(core: &Core, text: &str) {
 /// Whether what `device` plays can be stopped from here, over the account server.
 pub fn can_stop(device: &str) -> bool {
     with(|s| s.far.get(device).is_some_and(|f| !f.play.is_empty() && f.heard.elapsed() < AGAIN * 2))
+}
+
+/// The boxes to type in that are open on devices away from here: the device, its name, and the box.
+pub fn texts() -> Vec<(String, String, Value)> {
+    with(|s| s.far.iter().filter(|(_, f)| f.heard.elapsed() < crate::typing::LONGEST).filter_map(|(id, f)| Some((id.clone(), f.name.clone(), f.text.clone()?))).collect())
+}
+
+/// The longest text a box takes from away.
+const TEXT: usize = 1000;
+
+/// Sends `device` what was typed here for the box it said it has open. False: it has none, or another by now.
+pub fn send_text(core: &Core, device: &str, command: &Value) -> bool {
+    let (Some((me, key)), Some(text)) = (core.link.identity(), command["text"].as_str().filter(|t| t.chars().count() <= TEXT)) else { return false };
+    let sent = with(|s| {
+        let Some((at, open)) = s.far.get(device).filter(|f| f.heard.elapsed() < crate::typing::LONGEST).and_then(|f| Some((f.at, f.text.as_ref()?))) else { return false };
+        if open["field"] != command["field"] { return false; }
+        let typed = json!({ "from": me, "to": device, "seen": at, "field": command["field"], "text": text });
+        s.stops.push(json!({ "t": "presence", "stop": crypto::seal(&key, "stop", &me, &typed.to_string()) }).to_string());
+        true
+    });
+    if sent { wake(); }
+    sent
 }
 
 /// Has `device` let go of what it last said it plays. False: it said nothing lately.
@@ -333,6 +390,28 @@ mod tests {
         assert!(!differs(&film("1", true), &later) && !differs(&json!({}), &json!({ "remote": true })));
         assert!(differs(&film("1", true), &film("1", false)) && differs(&film("1", true), &film("2", true)));
         assert!(differs(&Value::Null, &film("1", true)) && differs(&film("1", true), &Value::Null));
+    }
+
+    #[test]
+    fn a_box_to_type_in_is_told_without_what_is_in_it_and_takes_text_for_itself_only() {
+        let mut s = State::default();
+        let tv = |field: &str, typed: bool| json!({ "who": { "id": "sam" }, "textEntry": { "title": "Edit field", "label": "Password", "field": field, "secure": true, "typed": typed, "text": "hunter2" } });
+        let sent = s.next(&tv("pl-pass", false), ("tv", "TV"), &KEY, 1_000).unwrap();
+        assert!(!sent.contains("Password"), "sealed");
+        let said = read(&sent);
+        assert_eq!((&said["now"]["textEntry"]["label"], &said["now"]["who"]["id"], &said["now"]["deviceKind"]), (&"Password".into(), &"sam".into(), &"tv".into()));
+        assert!(!said.to_string().contains("hunter2"));
+        assert_eq!(s.next(&tv("pl-pass", false), ("tv", "TV"), &KEY, 1_500), None);
+        let text = |field: &str, from: &str, seen: i64| json!({ "from": from, "to": "tv", "seen": seen, "field": field, "text": "abc" });
+        assert!(s.typed_here(&text("pl-pass", "phone", 1_000), "tv", "phone", 60_000));
+        assert!(!s.typed_here(&text("pl-user", "phone", 1_000), "tv", "phone", 60_000), "another box");
+        assert!(!s.typed_here(&text("pl-pass", "tablet", 1_000), "tv", "phone", 60_000), "another sender");
+        assert!(!s.typed_here(&text("pl-pass", "phone", 1_000), "tv", "phone", 1_000 + 601_000), "kept back");
+        assert!(!s.means_this(&text("pl-pass", "phone", 1_000), "tv", "phone", 1_000), "and it stops nothing");
+        assert!(differs(&tv("pl-pass", false), &tv("pl-pass", true)) && differs(&tv("pl-pass", true), &json!({})) && !differs(&tv("a", true), &tv("a", true)));
+        assert_eq!(read(&s.next(&tv("pl-pass", true), ("tv", "TV"), &KEY, 2_000).unwrap())["now"]["textEntry"]["typed"], true);
+        assert!(read(&s.next(&json!({}), ("tv", "TV"), &KEY, 3_000).unwrap())["now"]["textEntry"].is_null(), "closed");
+        assert!(!s.typed_here(&text("pl-pass", "phone", 2_000), "tv", "phone", 4_000));
     }
 
     #[test]

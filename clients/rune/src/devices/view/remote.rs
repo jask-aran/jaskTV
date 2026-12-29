@@ -243,12 +243,13 @@ pub(super) fn remote(s: &State, device: &Value, w: f32, h: f32) -> El {
     let name = device["name"].as_str().unwrap_or("Device");
     let on = On::of(p);
     let status = match &on { Some(On { mine: false, name: Some(n), .. }) => format!("{n} is on it"), _ => idle_words(device) };
-    let word = if let Some(why) = device["problem"].as_str() { Some(why.to_string()) } else if !near { Some("It’s away. The remote works when both are on the same Wi-Fi.".into()) }
+    let word = if let Some(why) = device["problem"].as_str() { Some(why.to_string()) } else if !near && !p["textEntry"].is_object() { Some("It’s away. The remote works when both are on the same Wi-Fi.".into()) }
         else if p["remote"] != true && !receiver { Some(format!("Open jaskTV on {name} to use the arrows.")) } else if on.is_none() && receiver { Some("Nothing is playing on it.".into()) } else { None };
 
     let (over, under) = if phone { (crate::ui::status_bar(), nav_bar()) } else { (0.0, 0.0) };
-    // What stands over the ring, near enough: what is on, a line of words and the box to type in.
-    let typed = near && p["textEntry"].is_object();
+    // What stands over the ring, near enough: what is on, a line of words and the box to type in. A TV that is away says of a
+    // box only when it takes text from away.
+    let typed = p["textEntry"].is_object();
     let about_h = if on.is_some() { 90.0 } else { 0.0 } + if word.is_some() { 46.0 } else { 0.0 } + if typed { 92.0 } else { 0.0 };
     let side = if phone { 44.0 } else { 34.0 };
     let high = if receiver { 1.0 + UNDER_RING + ROUND } else { HIGH };
@@ -275,7 +276,7 @@ pub(super) fn remote(s: &State, device: &Value, w: f32, h: f32) -> El {
     let head = row().w(wide).h(side.max(46.0)).gap(10.0).items_center().child(round("devices-back", &icons::DEVICES, "Devices").on_press(|s: &mut State| s.devices.remote = None))
         .child(title).child(round("devices-close", &icons::CLOSE, "Close").on_press(|s: &mut State| close(s)));
     let about = (on.is_some() || word.is_some() || typed).then(|| col().w(wide).gap(12.0).items_center().children(on.as_ref().map(|on| playing_there(s, device, on, if phone && !beside { wide.min(d.max(300.0)) } else { wide })))
-        .children(word.map(|t| label(t, 13.0, 400.0, white(0.68)).wrap().align(rune::Align::Center).max_w(wide))).children(near.then(|| typing(s, id, p)).flatten()));
+        .children(word.map(|t| label(t, 13.0, 400.0, white(0.68)).wrap().align(rune::Align::Center).max_w(wide))).children(typing(s, id, p)));
 
     if phone && beside {
         let (ring, keys) = controls.map_or((None, None), |(a, b)| (Some(a), Some(b)));

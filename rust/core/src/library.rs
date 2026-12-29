@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// How often waiting copies are looked at again.
@@ -127,6 +127,7 @@ pub struct Library {
     pub own_token: Mutex<Option<Box<dyn Fn(&str) -> Option<String> + Send>>>,
     /// Asked before each fetch; without it everything may go.
     pub may: Mutex<Option<Box<dyn Fn(&Item) -> May + Send>>>,
+    said: Mutex<Option<Saving>>,
 }
 
 fn now_ms() -> i64 {
@@ -167,7 +168,50 @@ fn extension(url: &str, content_type: Option<&str>) -> String {
     }
 }
 
+/// What is being saved, for the app to show outside its own window.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Saving {
+    /// `percent`: none while its size isn't known. `more`: how many wait behind it.
+    Running { title: String, percent: Option<u8>, more: usize },
+    /// One is to come, and can't now: its playlist's stream is in use, or it was refused.
+    Waiting { title: String, more: usize },
+    Nothing,
+}
+
+/// One that has ended, for good or in failure.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Saved { pub id: String, pub title: String, pub done: bool, pub tmdb: Option<i64>, pub show: bool, pub name: String }
+
+type Tell = Box<dyn Fn(Saving, Option<Saved>) + Send + Sync>;
+static TELL: OnceLock<Tell> = OnceLock::new();
+
+/// `tell` hears what is being saved, each time that changes by a percent or more, and with it the one that has just ended.
+pub fn on_saving(tell: impl Fn(Saving, Option<Saved>) + Send + Sync + 'static) { let _ = TELL.set(Box::new(tell)); }
+
+/// "A Show S1 E2", or a film's title.
+fn called(i: &Item) -> String {
+    match (i.season, i.episode) { (Some(s), Some(e)) => format!("{} S{s} E{e}", i.title), _ => i.title.clone() }
+}
+
+fn saving(items: &[Item]) -> Saving {
+    let queued: Vec<&Item> = items.iter().filter(|i| i.state == "queued").collect();
+    if let Some(i) = items.iter().find(|i| i.state == "running") {
+        return Saving::Running { title: called(i), percent: (i.size > 0).then(|| (i.got.min(i.size) * 100 / i.size) as u8), more: queued.len() };
+    }
+    queued.first().map_or(Saving::Nothing, |i| Saving::Waiting { title: called(i), more: queued.len() - 1 })
+}
+
 impl Library {
+    /// Tells the app how things stand, if that isn't what it was last told.
+    fn say(&self, ended: Option<Saved>) {
+        let Some(tell) = TELL.get() else { return };
+        let now = saving(&self.items.lock().unwrap());
+        let mut said = self.said.lock().unwrap();
+        if ended.is_none() && said.as_ref() == Some(&now) { return; }
+        *said = Some(now.clone());
+        tell(now, ended);
+    }
+
     pub fn new(dir: PathBuf) -> Self {
         let _ = std::fs::create_dir_all(&dir);
         let mut items: Vec<Item> = crate::link::read_kept(&dir.join("library.json")).unwrap_or_default();
@@ -190,6 +234,7 @@ impl Library {
             on_done: Mutex::new(None),
             own_token: Mutex::new(None),
             may: Mutex::new(None),
+            said: Mutex::new(None),
         }
     }
 
@@ -304,6 +349,8 @@ impl Library {
         });
         self.save(&items);
         self.wake.notify_all();
+        drop(items);
+        self.say(None);
         Ok(id)
     }
 
@@ -321,6 +368,7 @@ impl Library {
         self.save(&items);
         drop(items);
         self.invalidate_free();
+        self.say(None);
         true
     }
 
@@ -385,6 +433,7 @@ impl Library {
         let mut refused: HashMap<String, (u32, Instant)> = HashMap::new();
         loop {
             let (next, permit) = self.next(&refused);
+            self.say(None);
             let result = self.fetch(&next, permit.as_ref());
             // The connection is closed by now: whoever waits for the login may have it.
             drop(permit);
@@ -425,9 +474,12 @@ impl Library {
                     }
                 }
             }
+            let ended = items.iter().find(|i| i.id == next.id && matches!(i.state.as_str(), "done" | "failed"))
+                .map(|i| Saved { id: i.id.clone(), title: called(i), done: i.state == "done", tmdb: i.tmdb, show: i.kind == "episode", name: i.title.clone() });
             self.save(&items);
             drop(items);
             self.invalidate_free();
+            self.say(ended);
         }
     }
 
@@ -574,6 +626,7 @@ impl Library {
                     let _ = std::fs::remove_file(part(&name));
                     return Err("removed".into());
                 }
+                self.say(None);
             }
         }
         // On the disk before it counts as saved.
@@ -845,6 +898,15 @@ mod tests {
         let l = lib.clone();
         std::thread::spawn(move || l.run());
         lib
+    }
+
+    #[test]
+    fn what_is_being_saved_is_told_in_words() {
+        let item = |state: &str, got: u64, size: u64| Item { title: "A Show".into(), kind: "episode".into(), season: Some(1), episode: Some(2), state: state.into(), got, size, ..Default::default() };
+        assert_eq!(saving(&[item("done", 9, 9), item("failed", 1, 9)]), Saving::Nothing);
+        assert_eq!(saving(&[item("queued", 0, 0), item("running", 50, 200), item("queued", 0, 0)]), Saving::Running { title: "A Show S1 E2".into(), percent: Some(25), more: 2 });
+        assert_eq!(saving(&[item("running", 50, 0)]), Saving::Running { title: "A Show S1 E2".into(), percent: None, more: 0 });
+        assert_eq!(saving(&[item("queued", 0, 0)]), Saving::Waiting { title: "A Show S1 E2".into(), more: 0 });
     }
 
     #[test]

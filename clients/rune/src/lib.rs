@@ -5,6 +5,7 @@
 mod icons;
 mod model;
 mod nav_grid;
+mod notices;
 mod held;
 mod in_use;
 mod net;
@@ -1169,6 +1170,8 @@ pub struct State {
     pub account_note: Option<String>,
     /// The Settings page that's open: None is a phone's list, and the first page where the list is beside it.
     pub(crate) settings_page: Option<ui::settings::Page>,
+    /// What the profile this device is on asked to be told of.
+    pub(crate) asked: notices::Asked,
     /// Settings' Library page.
     pub(crate) manage: ui::manage::Manage,
     /// The form or question open on a Settings page, one at a time.
@@ -1306,6 +1309,8 @@ pub struct State {
     pub matching: Option<model::MatchingSummary>,
     pub open: Vec<Open>,
     hover: Option<(f64, std::rc::Rc<Card>)>,
+    /// What the shortcuts keep between two presses.
+    pub(crate) keys: ui::shortcuts::Keys,
     // A missing page here means the request is in flight. Positions expire with the entry.
     titles: std::collections::VecDeque<(f64, Open)>,
     pub hero: [usize; 2],
@@ -3311,6 +3316,7 @@ impl State {
     /// the same screen as the in-app "Scan TV QR code" flow. Ignored for any foreign link.
     pub fn accept_open_url(&mut self, url: &str, tx: &mut Tx) {
         let trimmed = url.trim();
+        if self.open_notice(trimmed, tx) { return; }
         if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) { return; }
         // A code to approve, or one a signed-in device is showing for this one to use.
         if !trimmed.contains("/pair") || !(trimmed.contains("c=") || trimmed.contains("#invite=")) { return; }
@@ -3530,6 +3536,7 @@ impl State {
         self.watching = vec![];
         self.open.clear();
         self.live = Default::default();
+        self.forget_reminders();
         self.refresh_title_lookups();
         self.bump_listing_rev();
         self.load_home(0, tx.clock());
@@ -4569,6 +4576,7 @@ impl State {
         let request = self.library_request;
         self.load_downloads();
         self.load_profiles();
+        self.load_reminders();
         self.load_known_scores();
         net::get(&self.handle, &format!("/api/library?{}", self.source_query()), move |s: &mut State, r: Result<Library, String>, _| {
             if s.library_request != request { return; }
@@ -4994,6 +5002,7 @@ impl State {
     }
 
     pub fn select(&mut self, d: Dest, tx: &mut Tx) {
+        ui::shortcuts::leaving(self, d);
         self.stir(tx);
         tx.instant();
         let was_text_focused = tx.text_focused();
@@ -5073,7 +5082,7 @@ impl State {
             if tx.focused() != Some(key.as_str()) {
                 tx.focus_when_shown(key, true);
             }
-        } else if tx.focused().is_none() || was_text_focused {
+        } else if !ui::desktop_layout() && (tx.focused().is_none() || was_text_focused) {
             tx.focus_when_shown(key, true);
         }
         // Whoever watches the website's screens sees each page opened for the first time, every time round.
@@ -5967,7 +5976,7 @@ impl State {
         // the same card at the shelf's fixed slot (cleared only by `select` on dest change).
         self.stir(tx);
         tx.instant();
-        self.hover = None;
+        (self.hover, self.keys.lit) = (None, None);
         self.images.on_route_change();
         let entry = self.title(card);
         self.open.push(entry);
@@ -6012,7 +6021,7 @@ impl State {
         self.clear_card_grow();
         self.stir(tx);
         tx.instant();
-        self.hover = None;
+        (self.hover, self.keys.lit) = (None, None);
         self.images.on_route_change();
         let id = p.id;
         let card = Card { key: format!("person:{id}"), title: p.name.clone(), poster: p.photo.clone(), ..Default::default() };
@@ -7064,6 +7073,8 @@ impl State {
             let Some((from, edge)) = p.live_span(self.clock) else { return };
             #[cfg(engine)]
             if let Some(v) = &p.video { v.seek(if at > edge - 3.0 { edge } else { at.max(from) }); }
+            #[cfg(all(test, not(engine)))]
+            { p.offset = if at > edge - 3.0 { edge } else { at.max(from) }; }
             let _ = (from, edge);
             p.shown_until = self.clock + 3.0;
             return;
@@ -8591,6 +8602,7 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         }
     }
     changed |= poll_search(s, now, tx);
+    changed |= ui::shortcuts::poll(s, now, tx);
     // A page whose request failed (core still reading the playlists, say) said "Loading…" for good.
     if let Some(at) = s.page_retry {
         if now >= at {
@@ -9093,6 +9105,7 @@ fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     s.enter();
     // Astra P0 trace wrap (inert unless enabled): handler duration + input stamp on guard drop.
     let _trace_guard = crate::trace::Guard::key(tx.input_time(), false);
+    if ui::desktop_layout() { if let Some(done) = ui::shortcuts::press(s, ev, tx) { return done; } }
     on_key_inner(s, ev, tx)
 }
 
@@ -9560,15 +9573,8 @@ fn on_key_inner(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         tx.blur();
         return true;
     }
-    // A shortcut comes as a command of its own, not as the letter with Ctrl held.
-    if let (Key::Command(ch), false) = (&ev.key, tx.key_repeat()) {
-        match ch.to_ascii_lowercase() {
-            'f' => { if ui::tv_layout() { s.open_tv_search(tx); } else { s.phone_search |= ui::phone_layout(); tx.focus_when_shown("search", true); } return true; }
-            ',' => { s.select(Dest::Settings, tx); return true; }
-            n @ '1'..='5' => { if let Some(d) = Dest::ALL.get(n as usize - '1' as usize).copied() { s.select(d, tx); } return true; }
-            _ => {}
-        }
-    }
+    // A computer's were looked for before all this (`on_key`).
+    if !ui::desktop_layout() { if let Some(done) = ui::shortcuts::press(s, ev, tx) { return done; } }
     match &ev.key {
         // Remote Guide (F9 carrier, see REMOTE_GUIDE_FUNCTION): works from any browse page;
         // modals above already returned false, so an open sheet/keyboard keeps its keys.
@@ -9730,6 +9736,8 @@ pub(crate) fn launch() {
     // properties to the env vars Rune/wgpu read (`setprop` before launch; inert when unset).
     #[cfg(target_os = "android")]
     crate::android::forward_diag_env();
+    #[cfg(target_os = "android")]
+    crate::android::hear_others();
     if stage() != 'h' { eprintln!("jasktv: stage {} diagnostic launch", stage()); }
     // The blur behind glass is compiled on the phone, and Rune only readies its shader compiler when it meets an
     // app's own shader. Unless that is on the first page, the blur fails to compile and glass stays black.
@@ -9885,7 +9893,8 @@ pub(crate) fn launch() {
                 Dest::Settings => "nav-settings".to_string(),
                 _ => format!("nav-{}", Dest::ALL.iter().position(|&x| x == s.dest).unwrap_or(0)),
             };
-            if !s.welcome_shown() && !s.show_sign_in { tx.focus_when_shown(key, true); }
+            // On a computer the arrows begin on the page instead (ui/shortcuts.rs).
+            if !s.welcome_shown() && !s.show_sign_in && !ui::desktop_layout() { tx.focus_when_shown(key, true); }
         })
     });
     #[cfg(all(target_arch = "wasm32", feature = "demo"))]
@@ -10015,6 +10024,7 @@ fn fill(s: &mut State) {
 /// The app as it opens: nothing loaded, on Home.
 fn first_state(handle: AppHandle<State>, prefs: prefs::Prefs, prefs_note: Option<String>, anime_default: bool, nsfw_default: bool) -> State {
         State {
+        asked: notices::asked(&prefs),
         #[cfg(linked)]
         devices: Default::default(),
         handle,
@@ -10061,6 +10071,7 @@ fn first_state(handle: AppHandle<State>, prefs: prefs::Prefs, prefs_note: Option
         matching: None,
         open: vec![],
         hover: None,
+        keys: Default::default(),
         titles: Default::default(),
         hero: [0, 0],
         hero_at: 0.0,

@@ -326,8 +326,67 @@ pub(crate) fn trace_log(line: &str) {
 pub unsafe extern "system" fn JNI_OnLoad(vm: *mut c_void, _reserved: *mut c_void) -> i32 {
     JAVA_VM.store(vm, Ordering::Release);
     // SAFETY: Android calls JNI_OnLoad on a thread attached to `vm`.
-    if let Err(e) = unsafe { multicast_lock(vm) } { eprintln!("jasktv: no multicast lock ({e}); other devices may not be found"); }
+    // Loaded only to read the schedules again (Notices.kt's job): it has nobody to hear, and the lock costs battery for as long
+    // as Android keeps the process. `hear_others` takes it if the app is opened after all.
+    if std::env::var_os("JASKTV_JOB").is_none() { hear_others(); }
     unsafe { rune::__android::jni_on_load(vm, crate::start) }
+}
+
+/// Takes the multicast lock, once.
+pub(crate) fn hear_others() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        // SAFETY: the thread is attached by then, and `java_vm` is the one JNI_OnLoad was given.
+        if let Err(e) = thread_env().and_then(|_| unsafe { multicast_lock(java_vm()) }) { eprintln!("jasktv: no multicast lock ({e}); other devices may not be found"); }
+    });
+}
+
+// ---- What a phone tells its owner (notices.rs, Notices.kt) --------------------------------------------------------
+
+/// Whether this is a TV, which tells nobody anything.
+pub(crate) fn television() -> bool {
+    static TV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *TV.get_or_init(characteristics_tv)
+}
+
+/// Java takes a character outside the basic plane (an emoji in a title) only in pairs, which this isn't.
+fn java_text(s: &str) -> CString { CString::new(s.chars().filter(|c| *c != '\0' && (*c as u32) < 0x10000).collect::<String>()).unwrap_or_default() }
+
+/// Hands Notices.kt something to do. It returns at once: the work is on Android's main thread.
+pub(crate) fn notice(what: &str, text: String) {
+    let r = with_activity_env(|j, m| unsafe {
+        let class = m.class as Obj;
+        let id = j.static_method(class, c"notice", c"(Ljava/lang/String;Ljava/lang/String;)V")?;
+        let (what, text) = (j.string(&java_text(what)), j.string(&java_text(&text)));
+        let r = j.call_static_void_id(class, id, c"notice", &[JValue { l: what }, JValue { l: text }]);
+        for o in [what, text] { j.drop_local(o); }
+        r
+    });
+    if let Err(e) = r { eprintln!("jasktv: a notification wasn't handed on ({e})"); }
+}
+
+/// Whether Android lets this app show notifications. Asked again after a few seconds: it's a question to another process, and
+/// pages ask it as they're drawn.
+pub(crate) fn may_notify() -> bool {
+    static KNOWN: Mutex<Option<(std::time::Instant, bool)>> = Mutex::new(None);
+    let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, yes)) = *known { if at.elapsed() < std::time::Duration::from_secs(3) { return yes; } }
+    let yes = with_activity_env(|j, m| unsafe {
+        let class = m.class as Obj;
+        let id = j.static_method(class, c"mayNotify", c"()Z")?;
+        j.call_static_bool_id(class, id, c"mayNotify", &[])
+    }).unwrap_or(false);
+    *known = Some((std::time::Instant::now(), yes));
+    yes
+}
+
+/// Reads the sports schedules again for what is to be told, with the app closed (Notices.kt's job). `dir` is core's folder.
+/// Core isn't started, and nothing but the sports sources is asked.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_app_jasktv_rune_NoticesKt_noticesRefresh(env: *mut c_void, _class: *mut c_void, dir: *mut c_void) -> u8 {
+    // SAFETY: Android calls this with its thread's own environment and a string.
+    let Ok(dir) = (unsafe { Jni(env as Env).string_value(dir as Obj) }) else { return 0 };
+    std::panic::catch_unwind(|| jasktv_core::notices::refresh(std::path::Path::new(&dir))).is_ok_and(|changed| changed) as u8
 }
 
 // JNI by function-table slot (jni.h, JNI 1.6): JNIEnv is a pointer to the table of function pointers.

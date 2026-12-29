@@ -590,10 +590,24 @@ class JaskActivity : RuneActivity() {
 
         /** What plays, for the phone's media controls (outside.rs `sync`, android.rs `now_playing`); any thread. */
         @JvmStatic
-        fun nowPlaying(text: String) { main.post { current.get()?.takeUnless { it.isTv() }?.let { PlayerService.nowPlaying(it, text) } } }
+        fun nowPlaying(text: String) { main.post { val a = current.get(); if (a?.isTv() != true) PlayerService.nowPlaying(a, text) } }
 
         @JvmStatic
         fun nowPicture(bytes: ByteArray) { PlayerService.nowPicture(current.get(), bytes) }
+
+        /** Something for a phone's notifications (Notices.kt), from android.rs `notice`; any thread. */
+        @JvmStatic
+        fun notice(what: String, text: String) {
+            val a = current.get()
+            a?.applicationContext?.let { app = it }
+            Notices.hear(app, a, what, text)
+        }
+
+        @JvmStatic
+        fun mayNotify(): Boolean = (current.get() ?: app)?.let(Notices::allowed) ?: false
+
+        /** For after the activity is gone: the process, and what it downloads, may outlive it. */
+        @Volatile private var app: android.content.Context? = null
 
         /** Whether this run of the app has asked to show notifications. */
         private var askedToNotify = false
