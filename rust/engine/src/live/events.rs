@@ -220,8 +220,36 @@ impl SportEvent {
         if self.all_day {
             return;
         }
-        let end = self.end.unwrap_or(i64::MAX).min(self.start + PLAY_WINDOW);
+        // A Test's day is as long as it says; anything else's end may only be a guess.
+        let most = if self.days > 1 { i64::MAX } else { self.start + PLAY_WINDOW };
+        let end = self.end.unwrap_or(i64::MAX).min(most);
         self.finished |= !self.live && now >= end;
+    }
+
+    /// What was said of it is from a while ago: whether it's on goes by the clock, and how one that has ended since
+    /// went isn't known.
+    pub fn doubt(&mut self, now: i64) {
+        if self.finished {
+            return;
+        }
+        (self.live, self.close) = (false, false);
+        if let (Some(first), Some(end), true) = (self.first_day, self.end, self.days > 1 && !self.all_day) {
+            // A Test: the day's play that is on or next. It's over after the last one.
+            let (long, last) = (end - self.start, i64::from(self.days) - 1);
+            let day = (0..last).find(|d| now < first + d * DAY + long).unwrap_or(last);
+            // Stumps may already have made it the next day's.
+            self.start = self.start.max(first + day * DAY);
+            self.end = Some(self.start + long);
+        }
+        self.settle(now);
+        if self.finished {
+            self.stage = None;
+            self.leaders.clear();
+            for s in &mut self.sides {
+                s.score = None;
+                s.periods.clear();
+            }
+        }
     }
 
     /// On air (call [`Self::settle`] first): from ten minutes before the start.
@@ -657,5 +685,34 @@ mod tests {
         e.live = false;
         e.settle(e.start + 6 * HOUR);
         assert!(e.finished);
+    }
+
+    #[test]
+    fn a_game_last_heard_of_long_ago_isnt_still_on() {
+        let mut e = SportEvent { live: true, close: true, stage: Some("3rd, 5:20".into()), days: 1, ..game("2026-11-18T01:00:00Z") };
+        e.sides[0].score = Some("70".into());
+        let after = |hours: i64| {
+            let mut e = e.clone();
+            e.doubt(e.start + hours * HOUR);
+            e
+        };
+        let soon = after(1);
+        assert!(soon.on(soon.start + HOUR) && soon.sides[0].score.is_some());
+        let later = after(35);
+        assert!(later.finished && !later.live && !later.on(later.start + 35 * HOUR));
+        assert_eq!((later.stage.as_deref(), later.sides[0].score.as_deref()), (None, None), "that was no final score");
+        // One known to be over keeps how it ended.
+        let mut over = SportEvent { live: false, finished: true, stage: Some("Final".into()), ..e.clone() };
+        over.doubt(e.start + 35 * HOUR);
+        assert_eq!((over.stage.as_deref(), over.sides[0].score.as_deref()), (Some("Final"), Some("70")));
+        // A Test goes on the next day, and is over after its last.
+        let test = SportEvent { days: 5, first_day: Some(e.start), end: Some(e.start + 9 * HOUR), ..e.clone() };
+        let at = |hours: i64| {
+            let (mut t, now) = (test.clone(), e.start + hours * HOUR);
+            t.doubt(now);
+            t.settle(now);
+            ((t.start - e.start) / DAY, t.on(now), t.finished)
+        };
+        assert_eq!([at(2), at(8), at(12), at(25), at(24 * 4 + 1), at(24 * 4 + 10)], [(0, true, false), (0, true, false), (1, false, false), (1, true, false), (4, true, false), (4, false, true)]);
     }
 }

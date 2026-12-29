@@ -26,6 +26,9 @@ const FRESH: Duration = Duration::from_secs(30);
 const REREAD: Duration = Duration::from_secs(5 * 60);
 const REST: Duration = Duration::from_secs(10 * 60);
 const CATALOGUE_DAYS: u64 = 7;
+/// An answer or a schedule older than this no longer says what is being played: longer than a page goes without asking,
+/// and than a schedule goes unread while its source answers.
+const OLD: Duration = Duration::from_secs(30 * 60);
 
 pub(super) struct WhatsOn {
     dir: PathBuf,
@@ -170,7 +173,12 @@ impl WhatsOn {
         let choices = choices(core);
         let current = self.keep(core, &choices);
         let held = self.answer.lock().unwrap().as_ref().map(|a| a.2.clone());
-        let held = held.or_else(|| core.api.views.get(VIEW).map(Arc::new));
+        let held = held.or_else(|| core.api.views.get(VIEW).map(Arc::new)).map(|mut v| {
+            if is_old(&v, now_ms()) {
+                as_of(Arc::make_mut(&mut v), now_ms());
+            }
+            v
+        });
         let teams = followed_teams(core);
         let mut games: Vec<Value> = held.as_ref().and_then(|v| v["listings"].as_array()).map_or_else(Vec::new, |all| playing(all, &choices.sports, &teams));
         super::live_pages::follow(core);
@@ -195,6 +203,7 @@ impl WhatsOn {
             Some((_, _, v)) => still_wanted((*v).clone(), &choices.sports),
             None => core.api.views.get(VIEW).unwrap_or_else(|| json!({"listings": []})),
         };
+        as_of(&mut v, now_ms());
         super::live_pages::follow(core);
         let learnt = super::live_pages::learnt(core);
         v["listings"].as_array_mut().into_iter().flatten().for_each(|g| learnt.order(g));
@@ -326,11 +335,12 @@ impl WhatsOn {
                 let Some(copy) = modified(&self.path(&feed)) else { continue };
                 if !work.read.get(&feed.name).is_some_and(|r| r.copy == copy && r.at.elapsed() < READ) {
                     let Some(text) = self.copy(&feed) else { continue };
-                    let Some(events) = schedule::parse(sport, &text, now) else {
+                    let Some(mut events) = schedule::parse(sport, &text, now) else {
                         eprintln!("live: the {} schedule can't be read", feed.name);
                         work.read.remove(&feed.name);
                         continue;
                     };
+                    doubt_old(&mut events, copy, now);
                     let next = schedule::next(sport, &text, now + schedule::DAYS * DAY);
                     work.read.insert(feed.name.clone(), ReadFeed { copy, at: Instant::now(), events, next });
                 }
@@ -485,7 +495,12 @@ impl WhatsOn {
                 let copy = |name: &str| self.copy(&Feed { name: name.into(), url: String::new(), fresh_minutes: 0 });
                 season::race_days(sport, events::date(first).0, &copy, now)
             } else {
-                feeds.iter().filter_map(|f| schedule::parse(sport, &self.copy(f)?, now)).flatten().collect()
+                let read = |f: &Feed| {
+                    let mut events = schedule::parse(sport, &self.copy(f)?, now)?;
+                    doubt_old(&mut events, modified(&self.path(f))?, now);
+                    Some(events)
+                };
+                feeds.iter().filter_map(read).flatten().collect()
             };
             for mut e in read.into_iter().filter(|e| !e.minor) {
                 e.settle(now);
@@ -1029,6 +1044,40 @@ fn codes(v: Option<&Value>) -> Vec<String> {
     }
 }
 
+/// Events read from a copy made at `copy`: from an old one, as when their source has stopped answering, none is taken to
+/// be still going.
+fn doubt_old(events: &mut [SportEvent], copy: SystemTime, now: i64) {
+    if copy.elapsed().is_ok_and(|age| age > OLD) {
+        events.iter_mut().for_each(|e| e.doubt(now));
+    }
+}
+
+fn is_old(v: &Value, now: i64) -> bool {
+    v["at"].as_i64().is_some_and(|at| now - at > OLD.as_millis() as i64)
+}
+
+/// An old answer as it stands now. It's shown until there's a new one, and its games on then would be on still: those of
+/// the day before yesterday, when that is when someone last looked.
+fn as_of(v: &mut Value, now: i64) {
+    if !is_old(v, now) {
+        return;
+    }
+    for l in v["listings"].as_array_mut().into_iter().flatten() {
+        // One that only a stream is named for says nothing of when it ends.
+        let Ok(mut e) = serde_json::from_value::<SportEvent>(l["event"].clone()) else {
+            l["on"] = json!(false);
+            continue;
+        };
+        e.doubt(now);
+        (l["on"], l["finished"]) = (json!(e.on(now)), json!(e.finished));
+        (l["start"], l["end"]) = (json!(e.start), json!(e.end));
+        if let Some(ways) = l["ways"].as_array_mut().filter(|_| e.finished) {
+            ways.retain(|w| w["when"] == "replay");
+        }
+        l["event"] = json!(e);
+    }
+}
+
 /// An answer made for other choices, with only the sports now followed.
 fn still_wanted(mut v: Value, sports: &[String]) -> Value {
     let wanted = |x: &Value| x["sport"].as_str().is_some_and(|s| sports.iter().any(|w| w == s));
@@ -1112,6 +1161,38 @@ mod tests {
         for l in SPORTS.iter().filter_map(|s| s.logo?.strip_prefix("drawn/")) {
             assert!(jasktv_engine::live::events::drawn(l).is_some_and(|b| b.starts_with(b"\x89PNG")), "{l}");
         }
+    }
+
+    /// The app opened a day and a half after someone last looked: that day's games aren't live, and today's is.
+    #[test]
+    fn an_old_answer_has_no_games_still_on() {
+        const HOUR: i64 = 3_600_000;
+        let now = 1_800_000_000_000;
+        let game = |id: &str, start: i64, live: bool| {
+            let e = SportEvent { id: id.into(), sport: "nba".into(), start, live, days: 1, stage: live.then(|| "3rd, 5:20".into()), ..Default::default() };
+            json!({"id": id, "sport": "nba", "start": start, "end": null, "on": live, "finished": false, "ways": [{"when": "now"}, {"when": "replay"}], "event": e})
+        };
+        let answer = |at: i64| json!({"at": at, "listings": [game("then", now - 35 * HOUR, true), game("today", now - HOUR, false), game("next", now + 9 * HOUR, false),
+            {"id": "slot", "sport": "nba", "start": null, "on": true, "finished": false, "event": null, "ways": []}]});
+        let shown = |at: i64| {
+            let mut v = answer(at);
+            as_of(&mut v, now);
+            v["listings"].as_array().unwrap().iter().map(|l| (l["on"] == true, l["finished"] == true, l["ways"].as_array().unwrap().len())).collect::<Vec<_>>()
+        };
+        assert_eq!(shown(now - 34 * HOUR), [(false, true, 1), (true, false, 2), (false, false, 2), (false, false, 0)]);
+        assert_eq!(shown(now - 60_000), [(true, false, 2), (false, false, 2), (false, false, 2), (true, false, 0)], "a new one is as it was made");
+    }
+
+    /// Its source stopped answering while a game was on: the last copy says "live" for ever.
+    #[test]
+    fn a_schedule_that_isnt_renewed_ends_its_games() {
+        let now = now_ms();
+        let read = |age: u64| {
+            let mut all = [SportEvent { start: now - 8 * 3_600_000, live: true, days: 1, ..Default::default() }];
+            doubt_old(&mut all, SystemTime::now() - Duration::from_secs(age), now);
+            all[0].on(now)
+        };
+        assert!(read(60) && !read(7 * 3600));
     }
 
     #[test]
