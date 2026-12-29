@@ -1538,7 +1538,8 @@ impl Api {
             ),
             ["browse"] => (200, self.browse(core, &ix, query)),
             ["library"] | ["watching"] => {
-                let activity = self.activity(core, &ix, policy);
+                let listed = if parts[0] == "watching" { Vec::new() } else { self.watchlisted(core, &ix) };
+                let activity = self.activity_of(core, &ix, policy, Some(&listed));
                 let watching = self.visible_watching(core, &activity);
                 self.warm.observe(&watching, true);
                 if parts[0] == "watching" {
@@ -4059,11 +4060,9 @@ impl Api {
         Ok(())
     }
 
-    fn watchlist(&self, core: &Core, ix: &Index, activity: &[Value]) -> Vec<Value> {
-        let mine = owned_snapshot(core);
-        let mut cards = Vec::new();
-        // In no playlist and not on this computer: an add-on has it, or it's something to get.
-        let mut elsewhere: Vec<(bool, i64)> = Vec::new();
+    /// The titles on this profile's watchlist.
+    fn watchlisted(&self, core: &Core, ix: &Index) -> Vec<(bool, i64)> {
+        let mut out = Vec::new();
         let mut seen = HashSet::new();
         let profile = core.link.profile();
         core.link.synced(|synced| {
@@ -4095,25 +4094,39 @@ impl Api {
                             }
                         })
                 };
-                let Some(id) = tmdb else { continue };
-                if !seen.insert((show, id)) {
-                    continue;
-                }
-                if let Some(info) = ix.info(show, id) {
-                    // Best copy quality and the owned mark, as the home shelves carry them: the
-                    // watchlist poster's badges draw from the same fields everywhere else.
-                    let mut c = info_card(&info, show, ix.best(show, id));
-                    c["owned"] = json!(mine.iter().any(|o| o.show == show && o.tmdb == Some(id)));
-                    // Whether there is one to play at all: the app finds these by name itself (its held.rs), as search does.
-                    c["playlists"] = json!(ix.listed(show, id).is_some());
-                    cards.push(c);
-                } else if let Some(o) = mine.iter().find(|o| o.show == show && o.tmdb == Some(id)) {
-                    cards.push(o.card.clone());
-                } else {
-                    elsewhere.push((show, id));
+                if let Some(id) = tmdb.filter(|id| seen.insert((show, *id))) {
+                    out.push((show, id));
                 }
             }
         });
+        out
+    }
+
+    /// Their cards, with where they were left off: what was watched last first.
+    fn watchlist(&self, core: &Core, ix: &Index, activity: &[Value]) -> Vec<Value> {
+        let mine = owned_snapshot(core);
+        let mut own: HashMap<(bool, i64), &Owned> = HashMap::new();
+        for o in mine.iter() {
+            if let Some(id) = o.tmdb { own.entry((o.show, id)).or_insert(o); }
+        }
+        let mut cards = Vec::new();
+        // In no playlist and not on this computer: an add-on has it, or it's something to get.
+        let mut elsewhere: Vec<(bool, i64)> = Vec::new();
+        for (show, id) in self.watchlisted(core, ix) {
+            if let Some(info) = ix.info(show, id) {
+                // Best copy quality and the owned mark, as the home shelves carry them: the
+                // watchlist poster's badges draw from the same fields everywhere else.
+                let mut c = info_card(&info, show, ix.best(show, id));
+                c["owned"] = json!(own.contains_key(&(show, id)));
+                // Whether there is one to play at all: the app finds these by name itself (its held.rs), as search does.
+                c["playlists"] = json!(ix.listed(show, id).is_some());
+                cards.push(c);
+            } else if let Some(o) = own.get(&(show, id)) {
+                cards.push(o.card.clone());
+            } else {
+                elsewhere.push((show, id));
+            }
+        }
         // TMDB says what those are, a few at a time; its answers are kept.
         for some in elsewhere.chunks(6) {
             cards.extend(std::thread::scope(|s| {
@@ -4216,24 +4229,7 @@ impl Api {
 
     fn visible_watching(&self, core: &Core, activity: &[Value]) -> Vec<Value> {
         let profile = core.link.profile();
-        core.link.synced(|synced| {
-            activity
-                .iter()
-                .filter(|row| {
-                    if row["completed"] == true {
-                        return false;
-                    }
-                    let key = format!("{profile}|{}", row["identity"].as_str().unwrap_or(""));
-                    let cutoff = synced
-                        .shared
-                        .get(&("cw".into(), key))
-                        .and_then(|v| v["t"].as_i64());
-                    cutoff.is_none_or(|t| row["updated_at"].as_i64().unwrap_or(0) > t)
-                })
-                .take(24)
-                .cloned()
-                .collect()
-        })
+        core.link.synced(|synced| activity.iter().filter(|row| still_watching(synced, &profile, row)).take(WATCHING_SHOWN).cloned().collect())
     }
 
     fn dismiss_watching(&self, core: &Core, ix: &Index, value: &Value) -> Result<(), String> {
@@ -4261,6 +4257,15 @@ impl Api {
     }
 
     fn activity(&self, core: &Core, ix: &Index, policy: SourcePolicy) -> Vec<Value> {
+        self.activity_of(core, ix, policy, None)
+    }
+
+    /// With `only`, no more than a page needs, which with years of watching is a small part: as many as Continue watching
+    /// shows, and after those just these titles.
+    fn activity_of(&self, core: &Core, ix: &Index, policy: SourcePolicy, only: Option<&[(bool, i64)]>) -> Vec<Value> {
+        let only: Option<HashSet<String>> = only.map(|o| o.iter().map(|&(show, id)| title_identity(&json!({ "show": show, "tmdb": id }))).collect());
+        let profile = core.link.profile();
+        let mut shown = 0;
         let positions = self.positions(core);
         let mut rows: Vec<_> = positions.iter().filter(|(_, v)| meaningful(v)).collect();
         rows.sort_by_key(|(_, v)| -v["t"].as_i64().unwrap_or(0));
@@ -4268,9 +4273,17 @@ impl Api {
         let index = OwnedIndex::new(&mine);
         let mut out = Vec::new();
         let mut seen_titles = HashSet::new();
+        let mut seen_series = HashSet::new();
         for (key, pos) in rows {
+            let mut own = None;
             let candidate = if let Some(id) = key.strip_prefix("own:") {
-                index.file(id).map(|(oi, i)| {
+                // Told before its files are copied: every episode seen of a show comes by here, and only the newest counts.
+                let found = index.file(id);
+                if found.is_some_and(|(oi, _)| seen_titles.contains(&title_identity(&mine[oi].card))) {
+                    continue;
+                }
+                own = found.map(|(oi, _)| oi);
+                found.map(|(oi, i)| {
                     let o = &mine[oi];
                     let item = json!({"card": o.card, "key": key, "name": o.card["title"], "art": o.card["backdrop"]});
                     let files = o.files.iter().cloned().map(|mut f| {
@@ -4281,6 +4294,10 @@ impl Api {
                     (item, if o.show { files } else { vec![] }, play)
                 })
             } else {
+                // The same for a playlist's: "ep|playlist|series/episode".
+                if key.starts_with("ep|") && key.split_once('/').is_some_and(|(series, _)| !seen_series.insert(series)) {
+                    continue;
+                }
                 self.provider_watching(core, ix, key, &positions)
             };
             let Some((mut item, mut episodes, play)) = candidate else {
@@ -4292,9 +4309,13 @@ impl Api {
             if !seen_titles.insert(identity.clone()) {
                 continue;
             }
+            if shown >= WATCHING_SHOWN && only.as_ref().is_some_and(|o| !o.contains(&identity)) {
+                continue;
+            }
             if show {
                 if let Some(id) = card["tmdb"].as_i64() {
-                    for &oi in index.show_titles(id) {
+                    // Its own files are in already.
+                    for &oi in index.show_titles(id).iter().filter(|&&oi| own != Some(oi)) {
                         let o = &mine[oi];
                         for mut f in o.files.iter().cloned() {
                             f["position"] = positions
@@ -4366,6 +4387,7 @@ impl Api {
             } else {
                 "in_progress"
             });
+            shown += usize::from(core.link.synced(|s| still_watching(s, &profile, &item)));
             out.push(item);
         }
         out
@@ -4646,6 +4668,19 @@ fn lent(mut v: Value, profile: &str) -> Value {
         }
     }
     v
+}
+
+/// How many Continue watching shows.
+const WATCHING_SHOWN: usize = 24;
+
+/// Whether Continue watching has this row: neither finished nor taken off since it was last watched.
+fn still_watching(synced: &crate::link::Synced, profile: &str, row: &Value) -> bool {
+    if row["completed"] == true {
+        return false;
+    }
+    let key = format!("{profile}|{}", row["identity"].as_str().unwrap_or(""));
+    let cutoff = synced.shared.get(&("cw".into(), key)).and_then(|v| v["t"].as_i64());
+    cutoff.is_none_or(|t| row["updated_at"].as_i64().unwrap_or(0) > t)
 }
 
 fn title_identity(card: &Value) -> String {
