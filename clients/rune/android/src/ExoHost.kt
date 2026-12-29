@@ -1,6 +1,7 @@
 package app.jasktv.rune
 
 import android.content.Context
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.os.Handler
@@ -639,6 +640,8 @@ class ExoHost(
                 .build(),
             true,
         )
+        // Headphones pulled out: the room doesn't get to hear it. A TV's sound goes another way.
+        if ((resources.configuration.uiMode and Configuration.UI_MODE_TYPE_MASK) != Configuration.UI_MODE_TYPE_TELEVISION) p.setHandleAudioBecomingNoisy(true)
         p.setVideoSurfaceView(surfaceView)
         p.setVideoFrameMetadataListener { presentationTimeUs, _, _, outputFormat ->
             frameClock.frame(presentationTimeUs)

@@ -99,6 +99,10 @@
             android:exported="false"
             android:foregroundServiceType="mediaPlayback" />
         <service
+            android:name="app.jasktv.rune.PlayerService"
+            android:exported="false"
+            android:foregroundServiceType="mediaPlayback" />
+        <service
             android:name="app.jasktv.rune.DownloadService"
             android:exported="false"
             android:foregroundServiceType="dataSync" />

@@ -406,6 +406,8 @@ const CALL_STATIC_VOID_METHOD_A: usize = 143;
 const NEW_STRING_UTF: usize = 167;
 const GET_STRING_UTF_CHARS: usize = 169;
 const RELEASE_STRING_UTF_CHARS: usize = 170;
+const NEW_BYTE_ARRAY: usize = 176;
+const SET_BYTE_ARRAY_REGION: usize = 208;
 const EXCEPTION_CHECK: usize = 228;
 const GET_DIRECT_BUFFER_ADDRESS: usize = 230;
 const GET_DIRECT_BUFFER_CAPACITY: usize = 231;
@@ -623,6 +625,49 @@ pub(crate) fn feeding(film: Option<jasktv_core::Feeding<'_>>) {
     });
     if let Err(e) = r { eprintln!("jasktv: casting only goes on while the app is open ({e})"); }
 }
+
+/// Tells the phone's media controls (PlayerService.kt) what plays, as `outside::sync` puts it; empty when nothing does.
+pub(crate) fn now_playing(text: &str) {
+    let r = with_activity_env(|j, m| unsafe {
+        let class = m.class as Obj;
+        let id = j.static_method(class, c"nowPlaying", c"(Ljava/lang/String;)V")?;
+        let text = CString::new(text.chars().filter(|c| *c != '\0' && (*c as u32) < 0x10000).collect::<String>()).unwrap_or_default();
+        let text = j.string(&text);
+        let r = j.call_static_void_id(class, id, c"nowPlaying", &[JValue { l: text }]);
+        j.drop_local(text);
+        r
+    });
+    if let Err(e) = r { eprintln!("jasktv: no media controls ({e})"); }
+}
+
+/// Its picture, as it came; empty for none.
+pub(crate) fn now_picture(bytes: &[u8]) {
+    let r = with_activity_env(|j, m| unsafe {
+        let class = m.class as Obj;
+        let id = j.static_method(class, c"nowPicture", c"([B)V")?;
+        let new: unsafe extern "C" fn(Env, c_int) -> Obj = j.slot(NEW_BYTE_ARRAY);
+        let fill: unsafe extern "C" fn(Env, Obj, c_int, c_int, *const i8) = j.slot(SET_BYTE_ARRAY_REGION);
+        let array = new(j.0, bytes.len() as c_int);
+        j.check("NewByteArray")?;
+        fill(j.0, array, 0, bytes.len() as c_int, bytes.as_ptr().cast());
+        let r = j.check("SetByteArrayRegion").and_then(|_| j.call_static_void_id(class, id, c"nowPicture", &[JValue { l: array }]));
+        j.drop_local(array);
+        r
+    });
+    if let Err(e) = r { eprintln!("jasktv: no picture in the media controls ({e})"); }
+}
+
+/// PlayerService.kt: a button of the media controls or of the little window (`at` in ms, for the seek bar).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_jasktv_rune_PlayerServiceKt_playerButton(_env: *mut c_void, _class: *mut c_void, button: i32, at: i64) { crate::outside::press(button, at); }
+/// The app is out of sight; whether what plays goes on. `closed`: the little window was closed.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_jasktv_rune_PlayerServiceKt_playerGone(_env: *mut c_void, _class: *mut c_void, closed: u8) -> u8 { crate::outside::gone(closed != 0) as u8 }
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_jasktv_rune_PlayerServiceKt_playerBack(_env: *mut c_void, _class: *mut c_void, picture: u8) { crate::outside::back(picture != 0); }
+/// Every second while it is out of sight.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_jasktv_rune_PlayerServiceKt_playerTick(_env: *mut c_void, _class: *mut c_void) { crate::outside::tick(); }
 
 /// The buttons of the notification that is there meanwhile.
 #[unsafe(no_mangle)]
@@ -887,12 +932,6 @@ pub extern "system" fn Java_app_jasktv_rune_ProviderKt_providerMark(_env: Env, _
 pub extern "system" fn Java_app_jasktv_rune_ProviderKt_providerTrim(_env: Env, _class: *mut c_void) {
     crate::film::stop_growing();
     if let Some(s) = LIVE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|l| l.store.upgrade()) { s.stop_growing(); }
-}
-
-/// Called by JaskActivity when it stops (home, screen off, picture in picture closed): pauses the player.
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_app_jasktv_rune_JaskActivityKt_nativeStopped(_env: *mut c_void, _class: *mut c_void) {
-    crate::exo::pause_now();
 }
 
 unsafe fn vm_slot<T>(vm: Vm, slot: usize) -> T {

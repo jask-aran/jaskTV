@@ -440,6 +440,16 @@ fn playback(s: &State) -> Vec<El> {
     if on_tv() {
         watching.push(setting("Match frame rate", Some("The screen changes its refresh rate to suit what’s playing"), toggle("match-fps", p.match_frame_rate, |s, tx| s.set_prefs(|p| p.match_frame_rate = !p.match_frame_rate, tx))));
     }
+    if (cfg!(target_os = "android") || crate::ui::phone_layout()) && !on_tv() {
+        use crate::outside::{Leaving, picture_allowed};
+        let hint = match Leaving::of(p.leaving) {
+            Leaving::Picture if !picture_allowed() => "Picture in picture is off for jaskTV in Android’s settings, so what’s playing pauses",
+            Leaving::Picture => "What’s playing shrinks to a small window. Locking the phone pauses it",
+            Leaving::Sound => "You go on hearing what’s playing, with the phone locked too",
+            Leaving::Pause => "What’s playing pauses, with the phone locked too",
+        };
+        watching.push(setting_choice("When you leave the app", Some(hint), segmented("leaving", &Leaving::NAMES, p.leaving as usize, |s, i, tx| s.set_prefs(|p| p.leaving = i as u8, tx))));
+    }
     #[allow(unused_mut)]
     let mut out = vec![card(watching)];
     #[cfg(engine)]
