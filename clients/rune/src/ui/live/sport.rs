@@ -1307,10 +1307,14 @@ fn to_choose<'a>(e: Ev<'a>) -> impl Iterator<Item = &'a Way> {
 }
 
 /// A game's streams besides `tried`, each with the name of its way, the best first and a few of each. Not a network's
-/// local stations: which of those is the viewer's to say.
+/// local stations: which of those is the viewer's to say. After a replay, its other replays: the channels it was on have
+/// something else on by then.
 pub(super) fn others(e: Ev, tried: &[String]) -> Vec<(String, String)> {
-    to_choose(e).filter(|w| w.stations.is_empty() && !w.replay)
-        .flat_map(|w| w.keys.iter().filter(|k| !tried.contains(k)).take(3).map(|k| (way_name(w), k.clone()))).collect()
+    let replay = e.ways.iter().any(|w| w.replay && w.keys.iter().any(|k| tried.contains(k)));
+    let best = e.best().filter(|_| !replay);
+    let ways: Vec<&Way> = best.into_iter().chain(e.ways.iter().filter(|w| w.replay == replay && best.is_none_or(|b| !std::ptr::eq(b, *w)))).filter(|w| w.stations.is_empty()).collect();
+    let of = |w: &Way, from: usize, most: usize| w.keys.iter().filter(|k| !tried.contains(k)).skip(from).take(most).map(|k| (way_name(w), k.clone())).collect::<Vec<_>>();
+    ways.iter().flat_map(|&w| of(w, 0, 3)).chain(ways.iter().flat_map(|&w| of(w, 3, usize::MAX))).collect()
 }
 
 /// Every stream of a game.

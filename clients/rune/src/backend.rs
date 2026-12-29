@@ -66,20 +66,29 @@ pub fn media_key(url: &str) -> Option<&str> { url.split_once("k=").map(|(_, key)
 /// The address to play: where core's `/api/direct` leads, kept as it is when that says to play from it, and where the
 /// file is. The real address matters: its ending says whether it is a playlist of pieces. Asking takes no connection
 /// to the provider for longer than core needs to follow its redirect.
-pub fn resolve(url: &str) -> (String, Place) {
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub fn resolve(url: &str) -> (String, Place) { find(url).unwrap_or_else(|_| (url.to_string(), Place::Internet)) }
+
+/// The same, but for a live stream core won't lead to, which an engine would only ask for again: "HTTP 409" while another
+/// device has the playlist's stream, or "HTTP 404" with nothing on it, and what core found ("HTTP 404: clip").
+pub fn find(url: &str) -> Result<(String, Place), String> {
     static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
     let agent = AGENT.get_or_init(|| ureq::Agent::config_builder().max_redirects(0).http_status_as_error(false)
         .timeout_global(Some(Duration::from_secs(if cfg!(target_os = "android") { 5 } else { 10 }))).build().into());
     // Anything else is the file already, and asking for it would take the provider's one connection.
-    if !url.contains("/api/direct?") { return (url.to_string(), Place::Internet); }
-    let Ok(r) = agent.get(&format!("{url}&resolve=1")).call() else { return (url.to_string(), Place::Internet) };
+    if !url.contains("/api/direct?") { return Ok((url.to_string(), Place::Internet)); }
+    let Ok(r) = agent.get(&format!("{url}&resolve=1")).call() else { return Ok((url.to_string(), Place::Internet)) };
     let header = |name: &str| r.headers().get(name).and_then(|v| v.to_str().ok()).map(str::trim);
+    let status = r.status().as_u16();
+    if matches!(status, 404 | 409) && media_key(url).is_some_and(|k| k.starts_with("live%7C")) {
+        return Err(header("x-why").map_or_else(|| format!("HTTP {status}"), |why| format!("HTTP {status}: {why}")));
+    }
     if r.status().is_redirection() {
         let to = normalize_redirect(url, header("location"));
         let here = to.strip_prefix(crate::net::base().as_str()).is_some_and(|rest| rest.starts_with("/media/"));
-        return (to, if here { Place::Here } else { Place::Internet });
+        return Ok((to, if here { Place::Here } else { Place::Internet }));
     }
-    (url.to_string(), match header("x-place") { Some("home") => Place::Home, Some("away") => Place::Away, _ => Place::Internet })
+    Ok((url.to_string(), match header("x-place") { Some("home") => Place::Home, Some("away") => Place::Away, _ => Place::Internet }))
 }
 
 /// `Location` acceptance for `resolve`: absolute http/https/rtsp kept (what the engines speak), root-relative resolved

@@ -9171,18 +9171,20 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
         root = root.child(in_use_card(s, p, holder, h));
     } else if let Some(wait) = &p.waits {
         root = root.child(waiting(s, wait, if centre { centre_play_size(phone) } else { 44.0 }, p.opened && p.error.is_none()));
-    } else if let Some(e) = &p.error {
+    } else if let Some(e) = p.error.as_ref().filter(|_| !live::moving_on(s, p)) {
         root = root.child(
             col()
                 .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
                 .center()
                 .gap(10.0)
+                .px(24.0)
                 .child(
                     label(e.clone(), 15.0, 500.0, white(0.85))
                         .wrap()
+                        .align(Align::Center)
                         .max_w(640.0),
                 )
-                .child(row().gap(10.0).items_center().child(
+                .child(row().gap(10.0).items_center().justify_center().flex_wrap().child(
                     el().key("retry-playback")
                         .h(40.0)
                         .px(20.0)
@@ -9192,7 +9194,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
                         .hover_fill(white(0.25))
                         .cursor(Cursor::Pointer)
                         .tv()
-                        .on_press(|s: &mut State| s.retry_playback())
+                        .on_press(|s: &mut State| s.play_again())
                         .child(label("Retry playback", 14.0, 600.0, Color::WHITE)),
                 ).children(p.from_addon().then(|| el().key("error-sources").h(40.0).px(20.0).radius(20.0).center().fill(white(0.15)).hover_fill(white(0.25)).cursor(Cursor::Pointer).tv()
                     .on_press(|s: &mut State| s.open_player_sources()).child(label("Sources", 14.0, 600.0, Color::WHITE)))).children(live::ways_out(s))),

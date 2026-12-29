@@ -645,7 +645,7 @@ fn start_playing(url: &str, start: f64, surface: NativeSurface, waker: Option<Wa
         if quit.load(Ordering::Acquire) { return Err("closed".into()); }
         std::thread::sleep(cooldown().min(Duration::from_millis(100)));
     }
-    let (resolved, place) = if kept { (url.to_string(), Place::Internet) } else { backend::resolve(url) };
+    let (resolved, place) = if kept { (url.to_string(), Place::Internet) } else { backend::find(url)? };
     let path = resolved.split('?').next().unwrap_or("").to_ascii_lowercase();
     // The disk cache is off unless asked for, and never for your own server's files (own:): a copy buys nothing there.
     let cacheable = prefs.disk_cache && vod && resolved.starts_with("http") && !path.ends_with(".m3u8");
