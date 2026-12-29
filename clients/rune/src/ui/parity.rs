@@ -157,3 +157,13 @@ fn a_finger_has_room() {
     frames(&mut rt, 20);
     tall(&rt, &["seg-glass-0", "seg-size-4"]);
 }
+
+/// About says how this kind of device is used, each its own way.
+#[test]
+fn about_says_how_it_is_used() {
+    let mut rt = runtime(|_| {});
+    rt.update(|s, tx| s.open_settings(settings::Page::About, tx));
+    frames(&mut rt, 20);
+    let there = ["about-keys", "about-touch", "about-remote"].map(|k| rt.presented(k).is_some());
+    assert_eq!(there, [desktop_layout(), forced_phone(), on_tv()]);
+}
