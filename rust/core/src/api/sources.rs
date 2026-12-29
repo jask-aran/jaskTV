@@ -29,6 +29,7 @@
 //!  - POST /api/saves/<id>/retry: requeues a failed download.
 
 use super::*;
+use crate::search::Named;
 use jasktv_engine::release::Release;
 use std::collections::BTreeMap;
 
@@ -125,6 +126,7 @@ impl Api {
     ) -> Value {
         let positions = self.positions(core);
         self.recall(ix, show, tmdb);
+        let policy = policy.of(ix, show, tmdb);
         let probes = self.probes.lock().unwrap().clone();
         let mut out: Vec<Value> = Vec::new();
         let row = |key: &str,
@@ -331,15 +333,16 @@ impl Api {
             searched = "not asked";
             if torrents {
                 searched = "done";
-                let imdb =
-                    details(core, show, tmdb).and_then(|d| d["imdb"].as_str().map(String::from));
+                let about = details(core, show, tmdb);
+                let named = about.as_ref().and_then(Named::from_details);
+                let imdb = about.as_ref().and_then(|d| d["imdb"].as_str().map(String::from));
                 if let Some(imdb) = imdb {
                     let (s, e) = at
                         .map(|(s, e)| (s.max(0) as u32, e.max(0) as u32))
                         .unwrap_or((0, 0));
                     let found =
                         core.search
-                            .releases(if show { "series" } else { "movie" }, &imdb, s, e);
+                            .releases(if show { "series" } else { "movie" }, &imdb, s, e, named);
                     let mut known = self.torrents.lock().unwrap();
                     if known.len() > 4000 {
                         known.clear();
@@ -498,6 +501,7 @@ impl Api {
         }
         let positions = self.positions(core);
         self.recall(ix, true, tmdb);
+        let policy = SourcePolicy::default().of(ix, true, tmdb);
         let probes = self.probes.lock().unwrap().clone();
         let sizes = self.sizes.lock().unwrap().clone();
         // Specials (season 0) last, then season, then episode: BTreeMap key order is the output order.
@@ -601,7 +605,7 @@ impl Api {
         }
         copies.sort_by_key(|(c, name, _)| {
             (
-                SourcePolicy::default().rank(name, c.quality as i64, None),
+                SourcePolicy::default().of(ix, true, tmdb).rank(name, c.quality as i64, None),
                 -c.added,
             )
         });
@@ -670,7 +674,7 @@ impl Api {
                     .or_else(|| {
                         ep.cands
                             .iter()
-                            .min_by_key(|c| SourcePolicy::default().rank_row(&c.row))
+                            .min_by_key(|c| policy.rank_row(&c.row))
                     })
             };
             let default = chosen.map(|c| json!({ "key": c.key.clone(), "version": c.version.clone(), "origin": c.origin, "from": c.from.clone(),
@@ -802,7 +806,7 @@ impl Api {
         }
         copies.sort_by_key(|(c, name, _)| {
             (
-                SourcePolicy::default().rank(name, c.quality as i64, None),
+                SourcePolicy::default().of(ix, true, tmdb).rank(name, c.quality as i64, None),
                 -c.added,
             )
         });

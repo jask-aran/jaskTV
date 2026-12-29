@@ -50,6 +50,29 @@ pub struct Search {
     engine: Option<crate::torrents::Engine>,
 }
 
+/// What a title is called, to search sites that don't know IMDb ids.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Named {
+    pub names: Vec<String>,
+    /// 0: not known.
+    pub year: u32,
+}
+
+impl Named {
+    /// From TMDB's details (api.rs): its English name, and the one it was made under where that can be searched for.
+    pub fn from_details(d: &Value) -> Option<Self> {
+        let mut names: Vec<String> = Vec::new();
+        for name in [&d["title"], &d["originalTitle"]].into_iter().filter_map(Value::as_str) {
+            // Release names are in Latin letters, and only those are compared.
+            let latin = name.chars().filter(|c| c.is_alphabetic()).all(|c| (c as u32) < 0x250) && name.chars().any(|c| c.is_ascii_alphanumeric());
+            if latin && !names.iter().any(|n| n.eq_ignore_ascii_case(name)) {
+                names.push(name.to_string());
+            }
+        }
+        (!names.is_empty()).then(|| Named { names, year: d["year"].as_u64().unwrap_or(0) as u32 })
+    }
+}
+
 impl Search {
     pub fn new(cfg: Config, services: std::sync::Arc<crate::services::Services>) -> Self {
         // Redirects are for the player to follow, never core.
@@ -137,7 +160,7 @@ impl Search {
             return empty;
         }
 
-        let releases = self.releases(kind, imdb, season, episode);
+        let releases = self.releases(kind, imdb, season, episode, None);
         let streams: Vec<Value> = releases.iter().map(|r| {
             let mut q = format!("link={}&name={}", enc(&r.link), enc(&r.name));
             if season > 0 { q.push_str(&format!("&s={season}&e={episode}")); }
@@ -153,12 +176,12 @@ impl Search {
     }
 
     /// The ranked releases of a film ("movie", episode 0) or an episode ("series"), kept 15 minutes (a miss 2).
-    pub fn releases(&self, kind: &str, imdb: &str, season: u32, episode: u32) -> Vec<Release> {
+    pub fn releases(&self, kind: &str, imdb: &str, season: u32, episode: u32, named: Option<Named>) -> Vec<Release> {
         let key = format!("releases|{imdb}|{season}|{episode}");
         if let Some(Cached::Releases(r)) = self.cache.get(&key) {
             return r;
         }
-        let ranked = rank(self.find(kind, imdb, season, episode), self.cfg.max_results);
+        let ranked = rank(self.find(kind, imdb, season, episode, named), self.cfg.max_results);
         // A miss is kept briefly (indexers can be down); a hit for longer.
         let ttl = if ranked.is_empty() { 120 } else { 900 };
         self.cache.set(
@@ -192,8 +215,9 @@ impl Search {
         self.has_engine() || self.can_search() || self.services.manages(crate::services::Kind::TorrServer) || !self.torrserver_is_here()
     }
 
-    /// Prowlarr by IMDb id first (exact); by title too when that finds little.
-    fn find(&self, kind: &str, imdb: &str, season: u32, episode: u32) -> Vec<Release> {
+    /// Prowlarr by IMDb id, which few sites know, and by name at the same time. `named`: what TMDB calls it; without
+    /// that, Cinemeta's name and year, which can be another country's (2004 for City of God, of 2002).
+    fn find(&self, kind: &str, imdb: &str, season: u32, episode: u32, named: Option<Named>) -> Vec<Release> {
         if self.prowlarr_url().is_empty() || self.prowlarr_key().is_empty() {
             return Vec::new();
         }
@@ -203,51 +227,32 @@ impl Search {
         } else {
             ("2000", "movie")
         };
-        let mut query = format!("{{ImdbId:{imdb}}}");
+        let mut by_id = format!("{{ImdbId:{imdb}}}");
         if series {
-            query.push_str(&format!("{{Season:{season}}}{{Episode:{episode}}}"));
+            by_id.push_str(&format!("{{Season:{season}}}{{Episode:{episode}}}"));
         }
-        let mut found = self.prowlarr(&query, search_type, categories);
-        if found.len() < 5 {
-            // Many indexers can't search by IMDb id: the title too, from Stremio's public metadata.
-            if let Some((name, year)) = self.meta(kind, imdb) {
-                let mut queries = vec![if series {
-                    format!("{name} S{season:02}E{episode:02}")
-                } else if year > 0 {
-                    format!("{name} {year}")
-                } else {
-                    name.clone()
-                }];
-                if series {
-                    queries.push(format!("{name} S{season:02}"));
-                } // season packs
-                let results: Vec<Vec<Release>> = std::thread::scope(|s| {
-                    let handles: Vec<_> = queries
-                        .iter()
-                        .map(|q| s.spawn(|| self.prowlarr(q, "search", categories)))
-                        .collect();
-                    handles
-                        .into_iter()
-                        .map(|h| h.join().unwrap_or_default())
-                        .collect()
-                });
-                let years: Vec<String> = if year > 0 {
-                    vec![
-                        year.to_string(),
-                        (year - 1).to_string(),
-                        (year + 1).to_string(),
-                    ]
-                } else {
-                    vec![]
-                };
-                found.extend(results.into_iter().flatten().filter(|r| {
-                    names_title(&r.name, &name)
-                        && (series
-                            || years.is_empty()
-                            || years.iter().any(|y| r.name.contains(y.as_str())))
-                }));
+        let named = named.or_else(|| self.meta(kind, imdb).map(|(name, year)| Named { names: vec![name], year }));
+        let (names, year) = named.map_or((vec![], 0), |n| (n.names, n.year));
+        let queries: Vec<String> = names.iter().flat_map(|name| {
+            if series {
+                // The episode, and the packs of its season.
+                vec![format!("{name} S{season:02}E{episode:02}"), format!("{name} S{season:02}")]
+            } else if year > 0 {
+                vec![format!("{name} {year}")]
+            } else {
+                vec![name.clone()]
             }
-        }
+        }).collect();
+        let (mut found, by_name) = std::thread::scope(|s| {
+            let id = s.spawn(|| self.prowlarr(&by_id, search_type, categories));
+            let all: Vec<_> = queries.iter().map(|q| s.spawn(|| self.prowlarr(q, "search", categories))).collect();
+            let by_name: Vec<Release> = all.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect();
+            (id.join().unwrap_or_default(), by_name)
+        });
+        let years: Vec<String> = if year > 0 && !series { (year - 1..=year + 1).map(|y| y.to_string()).collect() } else { vec![] };
+        found.extend(by_name.into_iter().filter(|r| {
+            names.iter().any(|n| names_title(&r.name, n)) && (years.is_empty() || years.iter().any(|y| r.name.contains(y.as_str())))
+        }));
         if series {
             found.retain(|r| covers_episode(&r.name, season, episode));
         }
@@ -521,4 +526,18 @@ pub fn enc(s: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod named_tests {
+    use super::*;
+
+    #[test]
+    fn a_title_is_searched_for_by_the_names_releases_use() {
+        let named = |title: &str, original: &str| Named::from_details(&json!({ "title": title, "originalTitle": original, "year": 2002 })).unwrap();
+        assert_eq!(named("City of God", "Cidade de Deus"), Named { names: vec!["City of God".into(), "Cidade de Deus".into()], year: 2002 });
+        assert_eq!(named("Spirited Away", "千と千尋の神隠し").names, ["Spirited Away"], "nothing would be compared, and everything would do");
+        assert_eq!(named("Heat", "HEAT").names, ["Heat"]);
+        assert_eq!(Named::from_details(&json!({ "title": null })), None);
+    }
 }

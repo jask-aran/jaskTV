@@ -1754,11 +1754,6 @@ fn browse(s: &State, w: f32, h: f32) -> El {
     } else {
         root
     };
-    if s.server_hover && !s.syncing_open {
-        if let ServerState::Connected(server) = &s.server {
-            root = root.child(server_panel(server, w));
-        }
-    }
     if s.open.is_empty() {
         if let Some(note) = &s.watchlist_note {
             let bottom = 24.0 + foot();
@@ -1806,7 +1801,7 @@ fn browse(s: &State, w: f32, h: f32) -> El {
             let (anchor, side, align) = if small_layout {
                 ("nav-downloads", Side::Bottom, Align::End)
             } else {
-                ("sidebar-download", Side::Right, Align::End)
+                ("nav-downloads", Side::Bottom, Align::End)
             };
             let width = if on_tv() { tv_metrics::DOWNLOADS_W } else if small_layout { (w - 32.0).clamp(260.0, 380.0) } else { 360.0 };
             root = root
@@ -1819,9 +1814,6 @@ fn browse(s: &State, w: f32, h: f32) -> El {
     if s.syncing_open && (desktop_layout() || s.open.is_empty()) {
         root = root.child(el().key("syncing-catch").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).on_press(|s: &mut State| s.syncing_open = false))
             .child(syncing::panel(s));
-    }
-    if s.pc_open && desktop_layout() {
-        root = root.child(el().key("pc-catch").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).on_press(|s: &mut State| s.pc_open = false)).child(manage::pc_panel(s));
     }
     if let Some(p) = manage::files_panel(s, w) { root = root.child(p); }
     if let Some(n) = manage::notice(s, w) { root = root.child(n); }
@@ -2322,10 +2314,6 @@ pub(crate) const LIVE_TABS_SLIDE: f32 = LIVE_TITLE + 16.0;
 /// Whether the header has Live TV's tabs now.
 pub(crate) fn live_header_tabs(s: &State) -> bool { live::header_tabs(s) }
 const WATCH_H: f32 = 58.0;
-const SERVER_H: f32 = 52.0;
-/// The sidebar downloads indicator's height (see `sidebar_download_indicator`).
-#[cfg(not(target_os = "android"))]
-const DOWNLOAD_H: f32 = 58.0;
 
 #[cfg(not(target_os = "android"))]
 fn desktop_header(s: &State, w: f32) -> El {
@@ -2355,12 +2343,17 @@ fn desktop_header(s: &State, w: f32) -> El {
     }
     let available = (w - page_start() - 32.0).max(0.0);
     let search_width = (available * 0.43).clamp(110.0, 400.0);
-    let mut tools = row().gap(10.0).items_center().child(el().w(search_width).shrink().child(search_field(s)));
+    // The sidebar has the places to go to; here is what can be done anywhere, and what is going on.
+    let going_on: Vec<El> = [syncing::button(s, SEARCH_H), header_downloads(s)].into_iter().flatten().map(|b| b.live_opacity(&s.desktop_header_opacity)).collect();
+    let buttons_w = 52.0 + going_on.len() as f32 * 90.0;
+    let mut tools = row().gap(10.0).items_center().child(el().w(search_width).shrink().child(search_field(s))).children(going_on);
     #[cfg(linked)]
     if crate::devices::linked() && crate::stage() == 'h' {
         tools = tools.child(glass_circle(&icons::TV, "Devices", SEARCH_H).key("nav-devices")
             .live_opacity(&s.desktop_header_opacity)
-            .focusable(true).press_on_return().on_press(|s: &mut State| crate::devices::show(s, None)));
+            .focusable(true).press_on_return().on_press(|s: &mut State| crate::devices::show(s, None))
+            // The home server turned this computer away: the list says so.
+            .children(matches!(s.server, ServerState::Refused(_)).then(|| el().pin(None, Some(1.0), Some(1.0), None).size(9.0, 9.0).radius(4.5).fill(c(0xF2A65A)))));
     }
     // Scrolling down fades the destination title/back block fully to 0 (see
     // `sync_desktop_header`); search and the right-side circle only dim, each by its own opacity: on the
@@ -2370,7 +2363,7 @@ fn desktop_header(s: &State, w: f32) -> El {
     // The sidebar stays opaque glass, and `window_drag` on the row still moves the window.
     // Live TV's tabs are beside the title, and take its place as it goes (`sync_header_opacity`), or where a small window
     // has no room for both. They dim with search, except under the pointer.
-    let titled = !tabs || available - search_width - 52.0 >= LIVE_TITLE + 16.0 + 210.0 + 16.0;
+    let titled = !tabs || available - search_width - buttons_w >= LIVE_TITLE + 16.0 + 210.0 + 16.0;
     let tabs = tabs.then(|| {
         let t = live::tabs(s, 17.0, 12.0, SEARCH_H).live_opacity(&s.live_tabs_opacity)
             .on_hover_change(|s: &mut State, on: bool, tx: &mut Tx| { s.live.tabs_over = on; s.sync_desktop_header(); tx.live_only(); });
@@ -2398,18 +2391,11 @@ fn sidebar(s: &State, h: f32) -> El {
     let brand_h = if mac() { 52.0 } else { 64.0 };
     let top = if mac() && !s.fullscreen { MAC_BUTTONS } else { GAP };
     let available = (h - top - GAP - brand_h - SPACE).max(0.0);
-    // The downloads indicator sits in the footer above Settings; reserve its height (when shown) so the
-    // nav rows and Keep watching still fit above it.
-    let downloads_pending = s.downloads.iter().any(|d| d.state != "done");
-    let downloads_shown = downloads_pending || s.downloads_open;
-    let downloads_h = if downloads_shown { DOWNLOAD_H + SPACE } else { 0.0 };
-    // Fit algebra (available already excludes the brand block): the five nav rows, the
-    // footer Settings row (same `nav` height) and the server/downloads rows are core and
-    // must always fit; the Keep watching heading/rows take only what is left, and the
-    // vertical padding shrinks with the slack instead of being spent twice. `core` is
-    // every non-nav row height: 6 list spacers, the footer's gap, server and downloads.
-    // (Hand-checks: h=600 -> nav 44, pad 14, 1 row; h=800 -> 4 rows, no overflow.)
-    let core = SPACE * 6.0 + SPACE + SERVER_H + downloads_h;
+    // Fit algebra (available already excludes the brand block): the five nav rows and the
+    // footer Settings row (same `nav` height) are core and must always fit; the Keep watching
+    // heading/rows take only what is left, and the vertical padding shrinks with the slack
+    // instead of being spent twice. `core` is every other height: 6 list spacers and the footer's gap.
+    let core = SPACE * 6.0 + SPACE;
     let nav = ((available - core - 16.0) / 7.0).clamp(20.0, 44.0);
     let fixed = 7.0 * nav + core;
     let pad = ((available - fixed) / 4.0).clamp(0.0, 14.0);
@@ -2464,124 +2450,31 @@ fn sidebar(s: &State, h: f32) -> El {
         }
     }
     let on = s.dest == Dest::Settings && s.searched.is_empty() && s.open.is_empty();
-    // Footer anchored at the bottom (the grow spacer above it): downloads indicator (when a copy is
-    // pending), then Settings, then the server row.
-    let mut footer = col().key("sidebar-footer").w_full().h(nav + SPACE + SERVER_H + downloads_h).gap(SPACE);
-    if downloads_shown {
-        footer = footer.child(sidebar_download_indicator(s));
-    }
     let settings_row = row().key("nav-settings").w_full().h(nav).radius(11.0).px(10.0).gap(10.0).items_center()
         .fill(if on { white(0.17) } else { white(0.0) }).hover_fill(if on { white(0.17) } else { white(0.08) }).cursor(Cursor::Pointer)
         .help(if mac() { "⌘," } else { "Ctrl+," }).on_press(|s: &mut State, tx: &mut Tx| s.select(Dest::Settings, tx))
-        .child(icon(&icons::GEAR, 22.0).color(if on { Color::WHITE } else { c(0xB0B0B0) }))
-        .child(label("Settings", 14.0, if on { 600.0 } else { 500.0 }, if on { Color::WHITE } else { c(0xC8C8C8) }))
-        .children(s.premium().then(|| row().grow(1.0).justify_end().child(premium_pill(10.5))));
-    footer = footer
-        .child(settings_row.tv())
-        .child(row().w_full().h(SERVER_H).child(server_row(s)));
-    bar.child(el().grow(1.0)).child(footer)
+        // The star is on the gear here as in a phone's and a TV's header.
+        .child(el().size(20.0, 20.0).child(icon(&icons::GEAR, 20.0).color(if on { Color::WHITE } else { c(0xB0B0B0) }))
+            .children(s.premium().then(|| el().absolute(11.0, -4.0).size(13.0, 13.0).children(premium_mark(s, 13.0)))))
+        .child(label("Settings", 14.0, if on { 600.0 } else { 500.0 }, if on { Color::WHITE } else { c(0xC8C8C8) }));
+    bar.child(el().grow(1.0)).child(settings_row.tv())
 }
 
-/// The sidebar footer's live downloads block, above Settings: shown only while a copy is running, queued or
-/// failed (`/api/saves` state != "done"). Pressing it toggles the reusable downloads popover anchored to
-/// `sidebar-download` (see `browse`).
+/// The header's downloads on a computer: there while something is being copied, or its list is open. On a phone and a TV
+/// the button is always there, as the only way to the list.
 #[cfg(not(target_os = "android"))]
-fn sidebar_download_indicator(s: &State) -> El {
-    let pending: Vec<&DownloadItem> = s.downloads.iter().filter(|d| d.state != "done").collect();
-    if pending.is_empty() {
-        // Keep the trigger key mounted while its popover is open (the last copy may have just
-        // finished or been cancelled): the popover then shows its empty state instead of losing
-        // its anchor. Once closed with nothing pending, the indicator hides again.
-        return row().key("sidebar-download").w_full().h(DOWNLOAD_H).radius(11.0).px(10.0).gap(10.0).items_center()
-            .fill(if s.downloads_open { white(0.15) } else { white(0.0) })
-            .hover_fill(if s.downloads_open { white(0.18) } else { white(0.08) })
-            .cursor(Cursor::Pointer).help("Downloads").focusable(true).press_on_return().tv()
-            .on_press(|s: &mut State| s.toggle_downloads())
-            .child(icon(&icons::DOWNLOAD, 20.0).color(white(0.55)))
-            .child(col().grow(1.0).shrink().min_w(0.0).gap(2.0)
-                .child(label("Downloads", 13.0, 600.0, Color::WHITE).truncate())
-                .child(label("Nothing downloading", 11.0, 400.0, white(0.55)).truncate()));
-    }
-    let running: Vec<&DownloadItem> = pending.iter().filter(|d| d.state == "running").copied().collect();
-    let queued = pending.iter().filter(|d| d.state == "queued").count();
-    let failed = pending.iter().filter(|d| d.state == "failed").count();
-    let item_title = |d: &DownloadItem| -> String {
-        let mut title = if !d.title.trim().is_empty() {
-            d.title.clone()
-        } else if !d.label.trim().is_empty() {
-            d.label.clone()
-        } else {
-            String::new()
-        };
-        if d.kind == "episode" {
-            if let (Some(se), Some(ep)) = (d.season, d.episode) {
-                title = if title.is_empty() { format!("S{se} E{ep}") } else { format!("{title} S{se} E{ep}") };
-            }
-        }
-        title
-    };
-    let title = if running.len() > 1 {
-        format!("Downloading {} items", running.len())
-    } else if running.is_empty() && failed == 0 && queued > 1 {
-        format!("{queued} items queued")
-    } else if running.is_empty() && queued == 0 && failed > 1 {
-        format!("{failed} downloads failed")
-    } else if running.is_empty() && queued > 0 && failed > 0 {
-        format!("{} items pending", pending.len())
-    } else {
-        let item = running.first().copied().unwrap_or(pending[0]);
-        let named = item_title(item);
-        if !named.is_empty() {
-            named
-        } else if !running.is_empty() {
-            "Downloading".into()
-        } else if failed > 0 {
-            "Download failed".into()
-        } else {
-            "Waiting to download".into()
-        }
-    };
-    let status = if !running.is_empty() {
-        let speed: u64 = running.iter().map(|d| d.speed).fold(0u64, |a, b| a.saturating_add(b));
-        let (mut got, mut size) = (0.0f64, 0.0f64);
-        for d in &running {
-            if d.size > 0.0 { got += d.got; size += d.size; }
-        }
-        let mut parts: Vec<String> = Vec::new();
-        if speed > 0 { parts.push(speed_text(speed)); }
-        if size > 0.0 { parts.push(format!("{:.0}%", (got / size * 100.0).clamp(0.0, 100.0))); }
-        if parts.is_empty() { parts.push("Downloading".into()); }
-        parts.join(" · ")
-    } else if failed > 0 {
-        "Download failed".into()
-    } else {
-        "Waiting to download".into()
-    };
-    let icon_color = if !running.is_empty() {
-        c(0x7FB3FF)
-    } else if failed > 0 {
-        c(0xFF9A8A)
-    } else {
-        white(0.55)
-    };
-    let status_color = if running.is_empty() && failed > 0 { c(0xFF9A8A) } else { white(0.6) };
-    let mut text = col().grow(1.0).shrink().min_w(0.0).gap(2.0)
-        .child(label(title, 13.0, 600.0, Color::WHITE).truncate())
-        .child(label(status, 11.0, 400.0, status_color).truncate());
-    if !running.is_empty() {
-        text = text.child(download_speed_bars(s, 12.0));
-    }
-    row().key("sidebar-download").w_full().h(DOWNLOAD_H).radius(11.0).px(10.0).gap(10.0).items_center()
-        .fill(if s.downloads_open { white(0.15) } else { white(0.0) })
-        .hover_fill(if s.downloads_open { white(0.18) } else { white(0.08) })
-        .cursor(Cursor::Pointer)
-        .help("Downloads")
-        .focusable(true)
-        .press_on_return()
-        .tv()
-        .on_press(|s: &mut State| s.toggle_downloads())
-        .child(icon(&icons::DOWNLOAD, 20.0).color(icon_color))
-        .child(text)
+fn header_downloads(s: &State) -> Option<El> {
+    let of = |state: &str| s.downloads.iter().filter(|d| d.state == state).collect::<Vec<_>>();
+    let (running, failed) = (of("running"), of("failed").len());
+    let pending = s.downloads.iter().any(|d| d.state != "done");
+    if !pending && !s.downloads_open { return None; }
+    let (got, size) = running.iter().filter(|d| d.size > 0.0).fold((0.0, 0.0), |(g, z), d| (g + d.got, z + d.size));
+    let word = if size > 0.0 { format!("{:.0}%", (got / size * 100.0).clamp(0.0, 100.0)) }
+        else if !running.is_empty() { "Starting".into() } else if failed > 0 { format!("{failed} failed") } else if pending { "Waiting".into() } else { "Done".into() };
+    Some(glass_live(row().key("nav-downloads").h(SEARCH_H).px(14.0).gap(8.0).radius(SEARCH_H / 2.0).items_center(), 16.0, 0.55)
+        .hover_fill(white(0.2)).cursor(Cursor::Pointer).help("Downloads").focusable(true).press_on_return().tv().on_press(|s: &mut State| s.toggle_downloads())
+        .child(icon(&icons::DOWNLOAD, 16.0).color(c(0xF4F1ED)))
+        .child(label(word, 13.0, 600.0, if running.is_empty() && failed > 0 { c(0xFF9A8A) } else { c(0xF4F1ED) })))
 }
 
 /// The last 24 aggregate download-speed samples (MB/s, `State::download_hist`) as tiny bars, most recent at
@@ -2741,7 +2634,7 @@ fn premium_mark(s: &State, size: f32) -> Option<El> {
         .child(icon(&icons::STAR_FILLED, size * 0.56).color(c(0x1A1406))))
 }
 
-/// The same in words, where there's room for them.
+/// The same in words, in Settings.
 fn premium_pill(text: f32) -> El {
     row().key("premium-pill").h(text + 9.0).px(text * 0.75).gap(text * 0.35).radius((text + 9.0) / 2.0).items_center().fill(c(PREMIUM))
         .child(icon(&icons::STAR_FILLED, text * 0.95).color(c(0x1A1406))).child(label("Premium", text, 700.0, c(0x1A1406)))
@@ -2971,7 +2864,7 @@ fn keep_watching_row(s: &State, w: &Watching, i: usize, room: f32) -> El {
     row
 }
 
-fn server_labels(s: &State) -> (&str, String) {
+pub(crate) fn server_labels(s: &State) -> (&str, String) {
     let own = s.keeps_library();
     match &s.server {
         ServerState::Unavailable => ("Your server", "Status unavailable".into()),
@@ -2987,89 +2880,6 @@ fn server_labels(s: &State) -> (&str, String) {
             None => "Connected".into(),
         }),
     }
-}
-
-fn server_panel(server: &ServerStatus, w: f32) -> El {
-    let service = |up| match up {
-        Some(true) => "Online",
-        Some(false) => "Unavailable",
-        None => "Unknown",
-    };
-    let route = match server.public {
-        Some(false) => "Home network",
-        Some(true) => "Public URL",
-        None => "Connected",
-    };
-    let lists = match (server.lists, server.failed) {
-        (0, _) => "None yet".into(),
-        (n, 0) => format!("{n} cached"),
-        (n, failed) => format!("{n} lists · {failed} failed to refresh"),
-    };
-    let mut panel = glass_menu(
-        col()
-            .key("server-panel")
-            .pin(Some(page_start() + 10.0), None, None, Some(GAP + 16.0))
-            .w((w - page_start() - 32.0).clamp(200.0, 420.0))
-            .px(20.0)
-            .py(16.0)
-            .gap(10.0)
-            .radius(18.0),
-        32.0,
-        if on_tv() { 0.6 } else { 0.48 },
-    )
-        .child(label(&server.name, 17.0, 700.0, Color::WHITE).truncate());
-    for (name, value) in [
-        ("Connection", route),
-        ("Prowlarr", service(server.prowlarr)),
-        ("TorrServer", service(server.torrserver)),
-        ("Provider lists", lists.as_str()),
-    ] {
-        panel = panel.child(
-            row()
-                .w_full()
-                .gap(10.0)
-                .child(label(name, 13.0, 500.0, white(0.6)).grow(1.0).shrink())
-                .child(label(value, 13.0, 500.0, Color::WHITE).truncate().shrink()),
-        );
-    }
-    if server.matching.film_summary.is_empty() && server.matching.show_summary.is_empty() {
-        return panel;
-    }
-    panel = panel.child(label("TMDB matching", 13.0, 600.0, white(0.6)));
-    for summary in [&server.matching.film_summary, &server.matching.show_summary] {
-        if !summary.is_empty() {
-            panel = panel.child(label(summary, 13.0, 500.0, Color::WHITE).w_full().wrap());
-        }
-    }
-    panel
-}
-
-fn server_row(s: &State) -> El {
-    let (name, sub) = server_labels(s);
-    // The full device name ("jaskTV server on DESKTOP") truncates in the footer; the host is the useful part.
-    let name = name.strip_prefix("jaskTV server on ").or_else(|| name.strip_prefix("jaskTV on ")).unwrap_or(&name).to_string();
-    let dot = if matches!(s.server, ServerState::Connected(_)) || s.keeps_library() && matches!(s.server, ServerState::Offline | ServerState::Checking) { c(0x7BD88F) } else { c(0x8A8A8A) };
-    // While something goes on, the row says what, and opens the list of it.
-    let busy = s.syncing.busy();
-    let sub = if busy { syncing::now(s) } else { sub };
-    // A device being set up may not have heard of it yet.
-    let name = if s.syncing.settling && matches!(s.server, ServerState::Offline) { "Your server".to_string() } else { name };
-    let row = row().key("server").grow(1.0).min_w(0.0).h(SERVER_H).radius(14.0).px(6.0).gap(8.0).items_center().hover_fill(white(0.08))
-        .help(if s.keeps_library() { "This PC" } else { "Server" }).focusable(true).press_on_return().no_focus_ring().focus_fill(white(0.16)).tv()
-        .on_hover_change(|s: &mut State, over, _| s.server_hover = over)
-        .on_focus_change(|s: &mut State, on, _| s.server_hover = on)
-        .child(el().size(28.0, 28.0)
-            .child(el().size(28.0, 28.0).radius(9.0).center().fill(white(0.08)).child(if busy { syncing::ring(17.0) } else { icon(&icons::SERVER, 15.0).color(c(0xD0D0D0)) }))
-            .child(el().absolute(20.0, 20.0).size(11.0, 11.0).radius(5.5).fill(c(0x151517)).center().child(el().size(7.0, 7.0).radius(3.5).fill(dot))))
-        .child(col().grow(1.0).shrink().gap(2.0)
-            .child(label(name, 13.0, 500.0, c(0xF0F0F0)).truncate())
-            .children((!sub.is_empty()).then(|| label(sub, 11.0, 400.0, white(0.55)).truncate())));
-    let own = s.keeps_library();
-    row.cursor(Cursor::Pointer).fill(white(if s.pc_open || s.syncing_open { 0.12 } else { 0.0 })).on_press(move |s: &mut State, tx: &mut Tx| {
-        if busy || s.syncing_open { s.syncing_open = !s.syncing_open; tx.instant(); }
-        else if own { s.pc_open = !s.pc_open; tx.instant(); }
-        else { s.server_hover = false; s.open_settings(settings::Page::Server, tx); }
-    })
 }
 
 // ---- cards ----------------------------------------------------------------------------------------------------

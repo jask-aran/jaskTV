@@ -3562,6 +3562,7 @@ impl Api {
 
     fn title(&self, core: &Core, ix: &Index, show: bool, id: i64, policy: SourcePolicy) -> Value {
         self.recall(ix, show, id);
+        let policy = policy.of(ix, show, id);
         let d = details(core, show, id);
         let info = ix.info(show, id);
         let mut card = title_card(info.as_ref(), d.as_ref(), show, id);
@@ -5491,6 +5492,7 @@ fn details(core: &Core, show: bool, id: i64) -> Option<Value> {
         "tmdbScore": o["vote_average"].as_f64().filter(|v| *v > 0.0), "votes": o["vote_count"], "ratedBy": o["rated_by"],
         "genres": o["genres"].as_array().into_iter().flatten().filter_map(|g| s(&g["name"])).collect::<Vec<_>>(),
         "originalLanguage": o["original_language"].as_str().filter(|x| !x.trim().is_empty()), "nsfw": o["adult"].as_bool().unwrap_or(false),
+        "originalTitle": s(&o[if show { "original_name" } else { "original_title" }]),
         "cast": cast, "crew": crew,
         "imdb": if show { s(&o["external_ids"]["imdb_id"]) } else { s(&o["imdb_id"]) }.filter(|i| i.starts_with("tt")),
         "collectionName": collection_name, "collection": collection, "recommendations": recommendations, "review": review,

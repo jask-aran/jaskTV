@@ -628,8 +628,68 @@ fn pad(id: &str, avail_w: f32, playing: bool, phone: bool) -> El {
             .child(kbtn("On now", "What else is on", Some(&icons::LIBRARY), 166, 2.0 * key_w + 8.0, 54.0, 16.0)))
 }
 
+/// The Devices list on a computer, under its button: this PC (or the home server) first, then the others.
+fn menu(s: &State) -> El {
+    let d = &s.devices;
+    let line = |key: String, glyph: &'static Icon, name: &str, about: String, lit: bool| row().key(key).w_full().h(54.0).px(10.0).gap(12.0).radius(12.0).items_center()
+        .cursor(Cursor::Pointer).hover_fill(white(0.08)).focusable(true).press_on_return().focus_fill(white(0.12))
+        .child(icon(glyph, 20.0).color(white(if lit { 0.9 } else { 0.45 })))
+        .child(col().grow(1.0).shrink().min_w(0.0).gap(2.0).child(label(name, 14.0, 600.0, white(if lit { 1.0 } else { 0.6 })).truncate())
+            .children((!about.is_empty()).then(|| label(about, 12.0, 400.0, white(if lit { 0.6 } else { 0.45 })).truncate())));
+    let (name, about) = crate::ui::server_labels(s);
+    let name = name.strip_prefix("jaskTV server on ").or_else(|| name.strip_prefix("jaskTV on ")).unwrap_or(name);
+    let mut list = col().w_full().child(line("device-server".into(), &icons::SERVER, name, about, true).help("Server settings").child(icon(&icons::GEAR, 16.0).color(white(0.55)))
+        .on_press(|s: &mut State, tx: &mut Tx| { close(s); s.open_settings(crate::ui::settings::Page::Server, tx); }));
+    // Those here first, then the ones seen last.
+    let mut rows: Vec<&Value> = d.rows.iter().flatten().filter(|x| x["id"].is_string()).collect();
+    rows.sort_by_key(|x| (x["near"] != true, -x["lastSeen"].as_i64().unwrap_or(0)));
+    let away = rows.iter().position(|x| x["near"] != true).unwrap_or(rows.len());
+    rows.truncate(away + 3);
+    if !rows.is_empty() { list = list.child(el().mx(10.0).my(6.0).h(1.0).fill(white(0.09))); }
+    for x in &rows {
+        let (id, near, p) = (x["id"].as_str().unwrap_or("").to_string(), x["near"] == true, &x["presence"]);
+        let glyph = match x["kind"].as_str() { Some("tv") => &icons::TV, Some("tablet") => &icons::TABLET, Some("desktop" | "core") => &icons::SERVER, _ => &icons::PHONE };
+        let about = match p["title"].as_str() {
+            Some(title) if near => format!("{} {title}", if p["playing"] == true { "Watching" } else { "Paused:" }),
+            _ if near => "On this Wi-Fi".into(),
+            _ => match now().saturating_sub(x["lastSeen"].as_i64().unwrap_or_else(now)) / 60_000 { m if m < 60 => "Away".into(), m if m < 1440 => format!("Away for {}h", m / 60), m => format!("Away for {}d", m / 1440) },
+        };
+        let mut one = line(format!("device-{}", crate::enc(&id)), glyph, x["name"].as_str().unwrap_or("Device"), about, near).help("Remote");
+        if let Some(take) = watch_here(&id, x) {
+            one = one.child(el().key(format!("watch-here-{}", crate::enc(&id))).h(30.0).px(12.0).radius(15.0).center().fill(white(0.12)).hover_fill(white(0.2)).cursor(Cursor::Pointer)
+                .focusable(true).press_on_return().on_press(move |s: &mut State| take(s)).child(label("Watch here", 12.5, 600.0, Color::WHITE)));
+        }
+        list = list.child(one.on_press(move |s: &mut State| { s.devices.remote = Some(id.clone()); s.devices.text_draft = rune::TextEdit::new(""); }));
+    }
+    let word = d.note.clone().or_else(|| rows.is_empty().then(|| if d.rows.is_none() { "Looking for devices…" } else if s.signed_in() { "Open jaskTV on your TV or phone, and it shows up here." } else { "Sign in to see your TV and phone here." }.to_string()));
+    let list = list.children(word.map(|t| label(t, 13.0, 400.0, white(0.6)).wrap().px(10.0).py(8.0)));
+    #[cfg(windows)]
+    let list = list.children(jasktv_core::screen_page().map(|page| col().key("devices-page").w_full().px(10.0).pt(10.0).pb(6.0).gap(2.0)
+        .child(label("Any other screen: open this in its browser", 12.0, 400.0, white(0.5)).truncate()).child(label(page, 13.0, 600.0, white(0.85)).truncate())));
+    crate::components::glass_menu(col().key("devices").anchored_fit("nav-devices", rune::Side::Bottom, rune::Align::End, 10.0).anchored_margin(12.0).w(340.0).padding(8.0).radius(18.0), 32.0, 0.55)
+        .role("dialog").label("Devices").modal(true, close).directional_focus().on_background_press(|_: &mut State| {}).child(list)
+}
+
+/// What plays on another device, to be gone on with here.
+fn watch_here(id: &str, device: &Value) -> Option<impl Fn(&mut State) + 'static> {
+    let p = &device["presence"];
+    let (target, at) = (id.to_string(), p["positionMs"].as_i64().unwrap_or(0));
+    // A TV without jaskTV only has what was sent to it.
+    let sent = p["key"].as_str().filter(|_| device["receiver"] == true).map(|key| (key.to_string(), p["title"].as_str().unwrap_or("").to_string()));
+    let item = (device["near"] == true && device["receiver"] != true).then(|| serde_json::from_value::<CastItem>(p["item"].clone()).ok()).flatten().map(|mut item| {
+        item.position_ms = p["positionMs"].as_i64().unwrap_or(item.position_ms);
+        (item, if p["playing"] == true { p["at"].as_i64().unwrap_or(0) } else { 0 })
+    });
+    (sent.is_some() || item.is_some()).then(|| move |s: &mut State| match (&sent, &item) {
+        (Some((key, title)), _) => take_back(s, &target, key.clone(), title.clone(), at),
+        (_, Some((item, since))) => take_over(s, item.clone(), Some((target.clone(), *since))),
+        _ => {}
+    })
+}
+
 pub fn sheet(s: &State, h: f32, w: f32) -> El {
     let d = &s.devices;
+    if crate::ui::desktop_layout() && d.remote.is_none() && d.choice.is_none() && !d.pending && s.play.is_none() { return menu(s); }
     // TV: a wider panel (476pt native, was 560pt at the preview scale) so the 41pt
     // remote-pad rows fit without wrapping. Phone: a centred sheet up to 520pt with
     // 16pt margins each side (380pt at 412dp, 328pt at 360dp); at 320dp the 280pt floor
@@ -780,10 +840,9 @@ pub fn sheet(s: &State, h: f32, w: f32) -> El {
             .py(14.0)
             .gap(9.0)
             .radius(if phone { 20.0 } else { 16.0 })
-            .fill(c(0x7FA3CF).alpha(0.13))
-            .gradient(white(0.1), black(0.16))
-            .border_gradient(1.0, white(0.28), c(0x9DBFEF).alpha(0.12))
-            .child(head_row);
+            .fill(c(0x7FA3CF).alpha(0.13));
+        card = if crate::ui::desktop_layout() { card.fill(white(0.06)) } else { card.gradient(white(0.1), black(0.16)).border_gradient(1.0, white(0.28), c(0x9DBFEF).alpha(0.12)) };
+        card = card.child(head_row);
         if let Some(t) = p["title"].as_str() {
             let state = if p["starting"] == true {
                 "Starting…"
@@ -963,30 +1022,13 @@ pub fn sheet(s: &State, h: f32, w: f32) -> El {
                 let target = id.to_string();
                 actions = actions.child(chip("Play on", move |s| cast_to_tv(s, &target)).key(format!("play-on-{key_id}")));
             }
-            if let Some(key) = p["key"].as_str().filter(|_| receiver) {
-                let (target, key, title, at) = (id.to_string(), key.to_string(), p["title"].as_str().unwrap_or("").to_string(), p["positionMs"].as_i64().unwrap_or(0));
-                actions = actions.child(chip("Watch here", move |s| take_back(s, &target, key.clone(), title.clone(), at)).key(format!("watch-here-{key_id}")));
-            }
             // Remote opens for every device (away shows its warning detail); the LAN-only
             // transfers stay near-only, so Play on / Watch here never offer a dead path.
             if near && can_cast && !receiver {
                 let target = id.to_string();
                 actions = actions.child(chip("Play on", move |s| cast(s, &target)).key(format!("play-on-{key_id}")));
             }
-            if near && !receiver {
-                if let Ok(mut item) = serde_json::from_value::<CastItem>(p["item"].clone()) {
-                    let target = id.to_string();
-                    let at = if p["playing"] == true {
-                        p["at"].as_i64().unwrap_or(0)
-                    } else {
-                        0
-                    };
-                    item.position_ms = p["positionMs"].as_i64().unwrap_or(item.position_ms);
-                    actions = actions.child(chip("Watch here", move |s| {
-                        take_over(s, item.clone(), Some((target.clone(), at)))
-                    }).key(format!("watch-here-{key_id}")));
-                }
-            }
+            if let Some(take) = watch_here(id, device) { actions = actions.child(chip("Watch here", take).key(format!("watch-here-{key_id}"))); }
             card = card.child(actions);
         }
         list = list.child(card);

@@ -1224,10 +1224,8 @@ pub struct State {
     pub server: ServerState,
     server_due: f64,
     server_request: u64,
-    pub server_hover: bool,
     /// How this PC stands (core's `glance`), as tray.rs last heard it, and its panel.
     pub pc: Option<serde_json::Value>,
-    pub pc_open: bool,
     pub matching: Option<model::MatchingSummary>,
     pub open: Vec<Open>,
     hover: Option<(f64, std::rc::Rc<Card>)>,
@@ -4070,7 +4068,6 @@ impl State {
             if !s.signed_in() {
                 s.server_request += 1;
                 s.server = ServerState::Checking;
-                s.server_hover = false;
             }
             if !s.signed_in() { s.live = Default::default(); }
             // The transition into the account also covers states `joined` misses
@@ -5723,7 +5720,7 @@ impl State {
                 if o.page.is_none() { o.season = season; }
                 o.page = Some(page.clone());
             }
-            s.read_copies(vec![]);
+            s.read_copies(vec![], false);
             if let Some(id) = page.details.as_ref().and_then(|d| d.imdb.clone()) {
                 if !s.imdb_scores.contains_key(&id) {
                     s.imdb_scores.insert(id.clone(), None);
@@ -5771,7 +5768,7 @@ impl State {
         self.images.on_route_change();
         let entry = self.title(card);
         self.open.push(entry);
-        self.read_copies(vec![]);
+        self.read_copies(vec![], false);
         self.downloads_open = false;
         self.menu = None;
         self.dismiss_show_sources();
@@ -6022,19 +6019,33 @@ impl State {
     /// Reads what the open film's copies in the playlists are, one after another, so its Sources say so when they're
     /// opened. Core keeps what it learns: a film is read once. It stops when the page is left or something plays, and once
     /// three couldn't be read (`missed`): one can be gone, more means the playlist's one stream is in use.
-    fn read_copies(&mut self, mut missed: Vec<String>) {
+    fn read_copies(&mut self, mut missed: Vec<String>, mut learned: bool) {
         if self.play.is_some() || stage_static_client() { return; }
         let Some(page) = self.open.last().filter(|o| !o.card.show && o.person.is_none()).and_then(|o| o.page.as_ref()) else { return };
         let unread = |c: &&model::Copy| c.media_key.starts_with("movie|") && c.probe.is_none() && !self.probes.contains_key(&c.media_key) && !missed.contains(&c.media_key);
-        let Some(key) = page.copies.iter().take(12).find(unread).map(|c| c.media_key.clone()) else { return };
+        let Some(key) = page.copies.iter().take(12).find(unread).map(|c| c.media_key.clone()).filter(|_| missed.len() < 3) else {
+            if learned { self.choose_copy_again(); }
+            return;
+        };
         self.probes.insert(key.clone(), None);
         net::get(&self.handle, &format!("/api/probe?k={}", enc(&key)), move |s: &mut State, r: Result<model::Probe, String>, tx| {
             if s.sources.is_none() { tx.live_only(); }
             match r {
-                Ok(p) => { s.probes.insert(key, Some(p)); }
+                Ok(p) => { s.probes.insert(key, Some(p)); learned = true; }
                 Err(_) => { s.probes.remove(&key); missed.push(key); }
             }
-            if missed.len() < 3 { s.read_copies(missed); }
+            s.read_copies(missed, learned);
+        });
+    }
+
+    /// What the open film's copies are is known now: the one Play takes may be another.
+    fn choose_copy_again(&mut self) {
+        let Some(id) = self.open.last().filter(|o| !o.card.show && o.person.is_none()).and_then(|o| o.card.tmdb) else { return };
+        net::get(&self.handle, &format!("/api/title/movie/{id}?{}", self.source_query()), move |s: &mut State, r: Result<TitlePage, String>, _| {
+            let Ok(new) = r else { return };
+            for o in s.open.iter_mut().chain(s.titles.iter_mut().map(|(_, o)| o)).filter(|o| !o.card.show && o.card.tmdb == Some(id)) {
+                if let Some(page) = &mut o.page { (page.copies, page.recommended) = (new.copies.clone(), new.recommended.clone()); }
+            }
         });
     }
 
@@ -9640,7 +9651,7 @@ fn first_state(handle: AppHandle<State>, prefs: prefs::Prefs, prefs_note: Option
         card_artwork: HashMap::new(),
         removing_watching: false,
         watching: vec![],
-        server: ServerState::Checking, server_due: 0.0, server_request: 0, server_hover: false, pc: None, pc_open: false,
+        server: ServerState::Checking, server_due: 0.0, server_request: 0, pc: None,
         matching: None,
         open: vec![],
         hover: None,

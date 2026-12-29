@@ -645,33 +645,3 @@ pub(super) fn pc_line(s: &State) -> String {
         (_, n) => format!("{n} devices connected"),
     }
 }
-
-/// What the sidebar's This PC opens: who uses it, what's in it, and the few things done from here.
-pub(super) fn pc_panel(s: &State) -> El {
-    let none = Value::Null;
-    let p = s.pc.as_ref().unwrap_or(&none);
-    let playing = p["playing"].as_array().map(Vec::as_slice).unwrap_or_default();
-    let mut who = col().w_full().gap(10.0);
-    let devices: Vec<&str> = p["devices"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-    for d in &devices {
-        let what = playing.iter().find(|x| x["on"] == *d).map_or("Connected".to_string(), |x| format!("Watching {}", str_of(x, "title")));
-        who = who.child(row().w_full().gap(10.0).items_center().child(el().size(8.0, 8.0).radius(4.0).fill(c(0x7BD88F)))
-            .child(col().grow(1.0).shrink().min_w(0.0).gap(1.0).child(label(*d, 13.5, 600.0, c(INK)).truncate()).child(label(what, 12.0, 400.0, c(DIM)).truncate())));
-    }
-    if devices.is_empty() {
-        who = who.child(label(if p["account"] != true { "Sign in, and your TV and phone can play what’s on this PC." } else if p["shared"] != true { "Your TV and phone can’t use this PC: sharing is off." }
-            else { "Open jaskTV on your TV or phone, and it finds this PC." }, 13.0, 400.0, c(DIM)).wrap());
-    }
-    let (films, shows) = (p["titles"]["films"].as_i64().unwrap_or(0), p["titles"]["shows"].as_i64().unwrap_or(0));
-    let has = match (films, shows) { (0, 0) => "No films or shows of your own yet".into(), _ => format!("{films} film{} and {shows} show{}", if films == 1 { "" } else { "s" }, if shows == 1 { "" } else { "s" }) };
-    let act = |key: &'static str, face: &'static rune::Icon, name: &str, go: fn(&mut State, &mut Tx)| row().key(key).w_full().h(38.0).radius(10.0).px(10.0).gap(12.0).items_center().cursor(Cursor::Pointer).hover_fill(white(0.09)).focusable(true).press_on_return().focus_fill(white(0.12))
-        .on_press(move |s: &mut State, tx: &mut Tx| { s.pc_open = false; go(s, tx) }).child(icon(face, 17.0).color(c(0xC8C8C8))).child(label(name, 13.5, 500.0, c(INK)).truncate());
-    glass_menu(col().key("pc-panel").anchored_fit("server", Side::Right, Align::End, 18.0).anchored_margin(12.0).w(300.0).padding(10.0).gap(8.0).radius(18.0), 32.0, 0.55)
-        .role("dialog").label("This PC").modal(true, |s: &mut State| s.pc_open = false).on_background_press(|_: &mut State| {})
-        .child(col().w_full().px(10.0).pt(8.0).pb(6.0).gap(14.0).child(label("This PC", 16.0, 700.0, Color::WHITE)).child(who))
-        .child(el().mx(10.0).h(1.0).fill(white(0.09)))
-        .child(col().w_full().px(10.0).pt(4.0).gap(8.0).child(label(p["looking"].as_str().filter(|l| !l.is_empty()).map_or(has, str::to_string), 13.0, 400.0, c(DIM)).truncate()))
-        .child(col().w_full().child(act("pc-scan", &icons::SEARCH, "Look for new files", |s, _| s.manage("scan", json!({}))))
-            .child(act("pc-library", &icons::SERVER, "Your library", |s, tx| s.select(Dest::Library, tx)))
-            .child(act("pc-server", &icons::GEAR, "Server settings", |s, tx| s.open_settings(settings::Page::Server, tx))))
-}
