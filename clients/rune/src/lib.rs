@@ -1406,6 +1406,8 @@ pub struct State {
     /// Include anime per slot (default true) and show NSFW per slot (default false: hidden).
     pub anime: [bool; 7],
     pub nsfw: [bool; 7],
+    /// The Library leaves out what was seen to the end.
+    pub unwatched: bool,
     /// Saved page scroll per filter slot, plus a separate Home slot at 7. Restored when returning.
     pub page_scroll: [f32; 8],
     prev_open_len: usize,
@@ -3116,15 +3118,15 @@ struct ListingPayload {
     cards: std::rc::Rc<[Card]>,
     idx: std::rc::Rc<[u32]>,
     genre_counts: std::rc::Rc<[(String, usize)]>,
-    lib_counts: [usize; 5],
+    lib_counts: [usize; 6],
 }
 
 impl ListingPayload {
     fn cards(cards: std::rc::Rc<[Card]>) -> Self {
-        ListingPayload { cards, idx: Vec::new().into(), genre_counts: Vec::new().into(), lib_counts: [0; 5] }
+        ListingPayload { cards, idx: Vec::new().into(), genre_counts: Vec::new().into(), lib_counts: [0; 6] }
     }
     fn indexes(idx: Vec<u32>) -> Self {
-        ListingPayload { cards: Vec::new().into(), idx: idx.into(), genre_counts: Vec::new().into(), lib_counts: [0; 5] }
+        ListingPayload { cards: Vec::new().into(), idx: idx.into(), genre_counts: Vec::new().into(), lib_counts: [0; 6] }
     }
 }
 
@@ -3135,7 +3137,7 @@ struct ListingEntry {
     cards: std::rc::Rc<[Card]>,
     idx: std::rc::Rc<[u32]>,
     genre_counts: std::rc::Rc<[(String, usize)]>,
-    lib_counts: [usize; 5],
+    lib_counts: [usize; 6],
 }
 
 /// Bounded MRU listing cache (front = most recently used). Small on purpose: the payloads
@@ -3180,7 +3182,12 @@ impl ListingCache {
 struct FilterableData {
     idx: Vec<u32>,
     genre_counts: Vec<(String, usize)>,
-    lib_counts: [usize; 5],
+    lib_counts: [usize; 6],
+}
+
+/// Whether the Library's chosen chip keeps a title: 1 films, 2 shows, 3 not identified, 4 more than one copy.
+fn type_kept(chip: u8, c: &Card) -> bool {
+    match chip { 1 => !c.show, 2 => c.show, 3 => c.tmdb.is_none(), 4 => c.spare > 0, _ => true }
 }
 
 /// The one-walk filterable pass over a card source, exactly as the old `filterable_refs` +
@@ -3189,21 +3196,24 @@ struct FilterableData {
 /// indexes, genre counts over them (most common first, ties in first-seen order — the old
 /// stable sort over a first-seen list), and the Library chip counts (all/movies/shows
 /// visible under the toggles ignoring the type chip; each toggle's count ignoring its own
-/// toggle but honouring the type chip and the other toggle).
-fn compute_filterable(cards: &[Card], type_filter: u8, show_anime: bool, show_nsfw: bool) -> FilterableData {
+/// toggle but honouring the type chip and the other toggles). `unwatched` leaves out what was seen to the end.
+fn compute_filterable(cards: &[Card], type_filter: u8, show_anime: bool, show_nsfw: bool, unwatched: bool) -> FilterableData {
     let mut idx: Vec<u32> = Vec::new();
     let mut genre_counts: Vec<(String, usize)> = Vec::new();
     let (mut all_visible, mut movies_visible, mut shows_visible, mut anime_count, mut nsfw_count) =
         (0usize, 0usize, 0usize, 0usize, 0usize);
+    let mut unwatched_count = 0;
     for (i, c) in cards.iter().enumerate() {
         let is_anime = c.anime();
-        let visible = (show_anime || !is_anime) && (show_nsfw || !c.nsfw);
+        let shown = (show_anime || !is_anime) && (show_nsfw || !c.nsfw);
+        if shown && !c.watched && type_kept(type_filter, c) { unwatched_count += 1; }
+        if unwatched && c.watched { continue; }
+        let visible = shown;
         if visible {
             all_visible += 1;
             if c.show { shows_visible += 1; } else { movies_visible += 1; }
         }
-        let type_ok = match type_filter { 1 => !c.show, 2 => c.show, 3 => c.tmdb.is_none(), 4 => c.spare > 0, _ => true };
-        if type_ok {
+        if type_kept(type_filter, c) {
             if (show_nsfw || !c.nsfw) && is_anime { anime_count += 1; }
             if (show_anime || !is_anime) && c.nsfw { nsfw_count += 1; }
             if visible {
@@ -3221,7 +3231,7 @@ fn compute_filterable(cards: &[Card], type_filter: u8, show_anime: bool, show_ns
     FilterableData {
         idx,
         genre_counts,
-        lib_counts: [all_visible, movies_visible, shows_visible, anime_count, nsfw_count],
+        lib_counts: [all_visible, movies_visible, shows_visible, anime_count, nsfw_count, unwatched_count],
     }
 }
 
@@ -4780,17 +4790,19 @@ impl State {
     pub(crate) fn genre_menu(&self) -> (usize, std::rc::Rc<[(String, usize)]>) {
         let (source, type_filter, slot) = self.filterable_source();
         let (show_anime, show_nsfw) = (self.anime[slot], self.nsfw[slot]);
+        // The Library's own filter: a home's "On your server" has no such switch.
+        let unwatched = self.unwatched && slot == 6;
         let key = ListingKey {
             rev: self.listing_rev,
             src: (source.as_ptr() as usize, source.len()),
             kind: LIST_FILTERABLE,
-            a: type_filter, b: 0, c: 0,
+            a: type_filter, b: u8::from(unwatched), c: 0,
             show_anime, show_nsfw,
             match_all: false,
             genres: Vec::new(),
         };
         let entry = self.listing(key, || {
-            let d = compute_filterable(source, type_filter, show_anime, show_nsfw);
+            let d = compute_filterable(source, type_filter, show_anime, show_nsfw, unwatched);
             ListingPayload {
                 cards: Vec::new().into(),
                 idx: d.idx.into(),
@@ -4801,23 +4813,24 @@ impl State {
         (entry.idx.len(), entry.genre_counts)
     }
 
-    /// The Library page's listing: chip counts `[all, movies, shows, anime, nsfw]` and the
+    /// The Library page's listing: chip counts `[all, movies, shows, anime, nsfw, unwatched]` and the
     /// filtered + genre-filtered + sorted cards, both from the cached passes over the
     /// Library's owned list under slot 6's toggles/genres/sort. The returned `Rc` is the
     /// cached payload itself — no per-rebuild clone of the catalogue.
-    pub(crate) fn library_listing(&self) -> ([usize; 5], std::rc::Rc<[Card]>) {
+    pub(crate) fn library_listing(&self) -> ([usize; 6], std::rc::Rc<[Card]>) {
         let source: &[Card] = self.library.as_ref().map_or(&[], |l| l.owned.as_slice());
         let slot = 6usize;
         let (type_filter, show_anime, show_nsfw, sort, match_all) =
             (self.lib_type, self.anime[slot], self.nsfw[slot], self.sorts[slot], self.prefs.genre_match_all);
+        let unwatched = self.unwatched;
         let rev = self.listing_rev;
         let src = (source.as_ptr() as usize, source.len());
         let fkey = ListingKey {
-            rev, src, kind: LIST_FILTERABLE, a: type_filter, b: 0, c: 0,
+            rev, src, kind: LIST_FILTERABLE, a: type_filter, b: u8::from(unwatched), c: 0,
             show_anime, show_nsfw, match_all: false, genres: Vec::new(),
         };
         let filterable = self.listing(fkey, || {
-            let d = compute_filterable(source, type_filter, show_anime, show_nsfw);
+            let d = compute_filterable(source, type_filter, show_anime, show_nsfw, unwatched);
             ListingPayload {
                 cards: Vec::new().into(),
                 idx: d.idx.into(),
@@ -4827,7 +4840,7 @@ impl State {
         });
         let genres = self.genres[slot].clone();
         let skey = ListingKey {
-            rev, src, kind: LIST_SORTED, a: type_filter, b: 0, c: sort,
+            rev, src, kind: LIST_SORTED, a: type_filter, b: u8::from(unwatched), c: sort,
             show_anime, show_nsfw, match_all, genres: genres.clone(),
         };
         let idx = filterable.idx.clone();
@@ -10137,7 +10150,7 @@ fn first_state(handle: AppHandle<State>, prefs: prefs::Prefs, prefs_note: Option
         film_on: false,
         sleep: None,
         lib_type: 0,
-        sorts: [0; 7], genres: std::array::from_fn(|_| Vec::new()), anime: [anime_default; 7], nsfw: [nsfw_default; 7], page_scroll: [0.0; 8], prev_open_len: 0,
+        sorts: [0; 7], genres: std::array::from_fn(|_| Vec::new()), anime: [anime_default; 7], nsfw: [nsfw_default; 7], unwatched: false, page_scroll: [0.0; 8], prev_open_len: 0,
         scope: [0, 0],
         menu: None,
         art: None,
@@ -11018,15 +11031,30 @@ mod tests {
         for type_filter in 0..4u8 {
             for show_anime in [false, true] {
                 for show_nsfw in [false, true] {
-                    let d = compute_filterable(&cards, type_filter, show_anime, show_nsfw);
+                    let d = compute_filterable(&cards, type_filter, show_anime, show_nsfw, false);
                     let (titles, counts, genres) = ref_filterable(&cards, type_filter, show_anime, show_nsfw);
                     let ctx = format!("type {type_filter} anime {show_anime} nsfw {show_nsfw}");
                     assert_eq!(d.idx.iter().map(|&i| cards[i as usize].title.clone()).collect::<Vec<_>>(), titles, "{ctx}");
-                    assert_eq!(d.lib_counts, counts, "{ctx}");
+                    assert_eq!(d.lib_counts[..5], counts, "{ctx}");
                     assert_eq!(d.genre_counts, genres, "{ctx}");
                 }
             }
         }
+    }
+
+    #[test]
+    fn unwatched_leaves_out_what_was_seen_to_the_end() {
+        let mut cards = listing_cards();
+        let films = cards.iter().filter(|c| !c.show).count();
+        let shows = cards.len() - films;
+        cards.iter_mut().find(|c| !c.show).unwrap().watched = true;
+        let of = |chip: u8, on: bool| compute_filterable(&cards, chip, true, true, on);
+        assert_eq!((of(0, false).idx.len(), of(0, false).lib_counts[5]), (cards.len(), cards.len() - 1), "off, the switch says how many it would leave");
+        let on = of(0, true);
+        assert!(on.idx.iter().all(|&i| !cards[i as usize].watched));
+        assert_eq!(on.lib_counts[..3], [cards.len() - 1, films - 1, shows], "the chips count what is left");
+        assert_eq!((of(1, true).idx.len(), of(1, true).lib_counts[5]), (films - 1, films - 1));
+        assert_eq!(of(2, true).idx.len(), shows);
     }
 
     #[test]
@@ -11042,7 +11070,7 @@ mod tests {
         for sort in 0..4u8 {
             for genres in &genre_sets {
                 for match_all in [false, true] {
-                    let f = compute_filterable(&cards, 0, true, true);
+                    let f = compute_filterable(&cards, 0, true, true, false);
                     let got: Vec<String> = compute_sorted_owned(&cards, &f.idx, genres, match_all, sort)
                         .iter().map(|&i| cards[i as usize].title.clone()).collect();
                     let want = ref_sorted(&cards, 0, true, true, genres, match_all, sort);
@@ -11051,7 +11079,7 @@ mod tests {
             }
         }
         // …and over a filtered (shows-only, toggles-off) input.
-        let f = compute_filterable(&cards, 2, false, false);
+        let f = compute_filterable(&cards, 2, false, false, false);
         let genres = vec!["Drama".to_string()];
         let got: Vec<String> = compute_sorted_owned(&cards, &f.idx, &genres, false, 1)
             .iter().map(|&i| cards[i as usize].title.clone()).collect();
@@ -11142,7 +11170,7 @@ mod tests {
             cards: Vec::new().into(),
             idx: Vec::new().into(),
             genre_counts: Vec::new().into(),
-            lib_counts: [0; 5],
+            lib_counts: [0; 6],
         }
     }
 

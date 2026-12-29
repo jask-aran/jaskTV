@@ -203,7 +203,7 @@ fn an_animes_parts_are_in_order_on_its_page() {
             "names": { "english": "A title", "romaji": "Taitoru", "native": "\u{30bf}" }, "studio": "A Studio", "score": 90, "next": { "at": 1806840000, "season": 2, "number": 4, "episode": 4 },
             "parts": [
                 { "id": 1, "title": "A title", "kind": "Series", "main": true, "here": true, "season": { "number": 1, "from": 1, "to": 12 }, "episodes": 12, "start": "2020-01-01", "status": "finished" },
-                { "id": 2, "title": "A title: the film", "kind": "Film", "main": true, "here": false, "tmdb": { "show": false, "id": 99 }, "season": null, "start": "2021", "status": "finished" },
+                { "id": 2, "title": "A title: the film", "kind": "Movie", "main": true, "here": false, "tmdb": { "show": false, "id": 99 }, "season": null, "start": "2021", "status": "finished" },
                 { "id": 3, "title": "A title, again", "kind": "Series", "main": true, "here": true, "season": { "number": 2, "from": null, "to": null }, "start": null, "status": "airing" },
                 { "id": 4, "title": "A recap", "kind": "Special", "main": false, "here": false }]
         })).unwrap()));
@@ -225,6 +225,49 @@ fn an_animes_parts_are_in_order_on_its_page() {
     press(&mut rt, "part-2");
     assert_eq!(rt.state.open.last().and_then(|o| o.card.tmdb), Some(99));
     assert!(!rt.state.open.last().unwrap().card.show);
+}
+
+/// The row is above the episodes, and they stay where they are when AniList answers.
+#[test]
+fn an_animes_row_doesnt_push_its_episodes_down() {
+    let mut rt = runtime(|s| {
+        let mut open = library_title(true);
+        let page = open.page.as_mut().unwrap();
+        page.card.genres = vec!["Animation".into()];
+        page.card.original_language = Some("ja".into());
+        page.details = Some(Details::default());
+        s.anime_pages.insert((true, 7), None);
+        s.open.push(open);
+    });
+    frames(&mut rt, 20);
+    let height = |rt: &Runtime<State>, key: &str| at(rt, key)[3];
+    let kept = height(&rt, "part-none");
+    let below = at(&rt, "part-none")[1] + kept;
+    rt.update(|s, _| {
+        let part = |id: i64| serde_json::json!({ "id": id, "title": "A title", "kind": "Series", "main": true, "here": true, "season": { "number": id, "from": 1, "to": 12 }, "status": "finished" });
+        s.anime_pages.insert((true, 7), Some(serde_json::from_value(serde_json::json!({ "names": {}, "score": 90, "parts": [part(1), part(2)] })).unwrap()));
+    });
+    frames(&mut rt, 20);
+    assert!(rt.presented("part-none").is_none());
+    assert_eq!(height(&rt, "part-1"), kept);
+    assert!((at(&rt, "part-1")[1] + kept - below).abs() < 1.0);
+}
+
+/// The Library's Unwatched switch leaves out what was seen to the end.
+#[test]
+fn unwatched_is_a_switch_in_the_library() {
+    let mut rt = runtime(|s| {
+        let owned = (0..4).map(|n| Card { key: format!("own-{n}"), title: format!("Title {n}"), owned: true, mine: true, watched: n == 0, ..Default::default() }).collect();
+        s.library = Some(Library { owned, ..Default::default() });
+        s.dest = Dest::Library;
+    });
+    frames(&mut rt, 20);
+    assert!(rt.presented("lib-unwatched").is_some());
+    assert_eq!(rt.state.library_listing().0[0], 4);
+    rt.update(|s, _| s.unwatched = true);
+    frames(&mut rt, 20);
+    assert_eq!(rt.state.library_listing().0[0], 3);
+    assert!(rt.presented("lib-unwatched").is_some());
 }
 
 fn ui_facts(s: &State) -> Vec<(String, String)> { anime::facts(anime::of(s, &s.open[0].card).unwrap()) }

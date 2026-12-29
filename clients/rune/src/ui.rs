@@ -5224,13 +5224,12 @@ fn library_page(s: &State, w: f32) -> El {
     // toggle's own count ignores that toggle (so it stays put when clicked) but honours the other.
     let show_anime = s.anime[6];
     let show_nsfw = s.nsfw[6];
-    // The cached Library listing (lib.rs): all five chip counts plus the filtered/sorted
+    // The cached Library listing (lib.rs): all six chip counts plus the filtered/sorted
     // grid cards come from one filterable pass on a cache miss (the old inline pass, with
     // each toggle's count ignoring its own toggle), and from the cache on every rebuild
     // after — the catalogue is not re-walked and its cards not re-cloned per rebuild.
     let (counts, mine) = s.library_listing();
-    let (all_visible, movies_visible, shows_visible, anime_count, nsfw_count) =
-        (counts[0], counts[1], counts[2], counts[3], counts[4]);
+    let [all_visible, movies_visible, shows_visible, anime_count, nsfw_count, unwatched_count] = counts;
     let mut page = col().w_full().pt(page_header() + 8.0).pb(48.0).gap(14.0);
     if (cfg!(target_os = "android") || forced_phone()) && !on_tv() { page = page.child(el().pl(page_start() + content_inset()).pr(right_pad()).child(dest_heading(&icons::SERVER, Dest::Library.label()))); }
     page = page.child(library_downloads(s, w));
@@ -5260,6 +5259,7 @@ fn library_page(s: &State, w: f32) -> El {
             .child(chip_count("type-1".into(), "Movies", movies_visible, s.lib_type == 1).tv().on_press(|s: &mut State| { s.lib_type = 1; s.genres[6].clear(); }))
             .child(chip_count("type-2".into(), "TV shows", shows_visible, s.lib_type == 2).tv().on_press(|s: &mut State| { s.lib_type = 2; s.genres[6].clear(); }))
             .children(apart(s))
+            .child(filter_toggle("lib-unwatched".into(), "Unwatched", unwatched_count, s.unwatched, "Leave out what you’ve finished").tv().on_press(|s: &mut State| s.unwatched = !s.unwatched))
             .child(filter_toggle("lib-anime".into(), "Anime", anime_count, show_anime, "Include anime in the library").tv().on_press(|s: &mut State| s.anime[6] = !s.anime[6]))
             .child(filter_toggle("lib-nsfw".into(), "NSFW", nsfw_count, show_nsfw, "Show NSFW titles").tv().on_press(|s: &mut State| s.nsfw[6] = !s.nsfw[6]))
             .child(dropdown(s, "genre", genre_button_label(s)))
@@ -5436,11 +5436,12 @@ fn title_page(s: &State, open: &crate::Open, w: f32, h: f32) -> El {
     };
     // The episodes come above the rest of the page, so that waits with them.
     if files_known.is_none() { return body; }
+    // Above the episodes: under a long season nobody would find it, and it is a way to the right one.
+    body = body.children(anime::order(s, open, inset).or_else(|| anime::order_room(s, open, inset)));
     if card.show && page.is_some() {
         if !eps.is_empty() { body = body.child(episodes(s, &eps, open.season, open.downloaded_only, card, d, w)); }
         else if !open.guide.is_empty() { body = body.child(guide(s, open, d, w)); }
     }
-    body = body.children(anime::order(s, open, inset));
     if let Some(d) = d {
         if !d.cast.is_empty() {
             body = body.child(section_title("Cast").pl(page_start() + inset).pr(page_right(inset)).pt(10.0))
@@ -5531,6 +5532,12 @@ fn title_badges(s: &State, card: &Card, page: Option<&TitlePage>, d: Option<&Det
     }
     if let Some(imdb) = d.filter(|d| d.rated_by.is_none()).and_then(|d| d.imdb.as_ref()).and_then(|id| s.imdb_scores.get(id)).and_then(|score| score.as_ref()) {
         line = line.child(rating_pill("IMDb", c(0xF5C518), imdb.clone()));
+    }
+    if let Some(score) = anime::of(s, card).and_then(|a| a.score) {
+        line = line.child(rating_pill("AniList", c(0x02A9FF), format!("{score}%")).key("anilist-score"));
+    } else if anime::waits(s, card, page) {
+        // Its room, so that a line it starts doesn't push the page down.
+        line = line.child(rating_pill("AniList", c(0x02A9FF), "00%".into()).key("anilist-score").opacity(0.0));
     }
     line
 }

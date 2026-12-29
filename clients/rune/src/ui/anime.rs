@@ -67,7 +67,6 @@ pub(super) fn facts(a: &Anime) -> Vec<(String, String)> {
         rows.push(("Next episode".to_string(), [which, live::when(n.at * 1000)].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" · ")));
     }
     if let Some(x) = &a.studio { rows.push(("Studio".into(), x.clone())); }
-    if let Some(x) = a.score { rows.push(("AniList".into(), format!("{x} of 100"))); }
     let mut names: Vec<&str> = [&a.names.english, &a.names.romaji, &a.names.native].into_iter().filter_map(|n| n.as_deref()).collect();
     names.dedup();
     if names.len() > 1 { rows.push(("Also known as".into(), names[1..].join(" · "))); }
@@ -84,8 +83,9 @@ pub(super) fn order(s: &State, open: &crate::Open, inset: f32) -> Option<El> {
         let elsewhere = p.tmdb.as_ref().filter(|_| !p.here).map(|t| TitleRef { tmdb: t.id, movie: !t.show, title: p.title.clone(), year: p.year(), ..Default::default() });
         let on = season.is_some() && season == Some(open.season);
         let (wide, size) = if on_tv() { (188.0, tv_metrics::CONTROL_LABEL_SM) } else if compact() { (190.0, 13.5) } else { (214.0, 14.0) };
+        let high = part_height();
         let leads = season.is_some() || elsewhere.is_some();
-        let b = col().key(key.clone()).w(wide).h(if on_tv() { 88.0 } else { 98.0 }).padding(12.0).gap(3.0).radius(12.0).fill(white(if on { 0.16 } else { 0.07 })).focusable(true).press_on_return()
+        let b = col().key(key.clone()).w(wide).h(high).padding(12.0).gap(3.0).radius(12.0).fill(white(if on { 0.16 } else { 0.07 })).focusable(true).press_on_return()
             .child(label(p.place(), size - 2.0, 600.0, if on { Color::WHITE } else { white(0.62) }).truncate())
             .child(label(p.title.clone(), size, 600.0, if leads { c(INK) } else { white(0.7) }).wrap().max_lines(2))
             .child(el().grow(1.0))
@@ -99,7 +99,26 @@ pub(super) fn order(s: &State, open: &crate::Open, inset: f32) -> Option<El> {
             if !compact() { tx.focus_when_shown(format!("season-{n}"), on_tv()); }
         })
     }).collect();
-    Some(col().w_full().gap(8.0)
-        .child(section_title("In order").pl(page_start() + inset).pr(page_right(inset)).pt(10.0))
-        .child(carousel_at_keys(s, "parts".into(), page_start() + inset, keys, cards)))
+    Some(row_of(s, "In order", inset, keys, cards))
+}
+
+fn part_height() -> f32 { if on_tv() { 88.0 } else { 98.0 } }
+
+fn row_of(s: &State, title: &str, inset: f32, keys: Vec<String>, cards: Vec<El>) -> El {
+    col().w_full().gap(8.0)
+        .child(section_title(title).pl(page_start() + inset).pr(page_right(inset)).pt(10.0))
+        .child(carousel_at_keys(s, "parts".into(), page_start() + inset, keys, cards))
+}
+
+/// Whether AniList is still to answer about the title on this page.
+pub(super) fn waits(s: &State, card: &Card, page: Option<&crate::TitlePage>) -> bool {
+    let Some((page, id)) = page.zip(card.tmdb) else { return false };
+    let asked = matches!(s.anime_pages.get(&(card.show, id)), Some(None));
+    (asked || page.waits_for("details")) && [card, &page.card].iter().any(|c| c.anime())
+}
+
+/// Its room while AniList hasn't answered yet, so the episodes under it don't jump. Most anime have more than one part; for
+/// one that doesn't, the room closes.
+pub(super) fn order_room(s: &State, open: &crate::Open, inset: f32) -> Option<El> {
+    waits(s, &open.card, open.page.as_ref()).then(|| row_of(s, "\u{a0}", inset, vec!["part-none".into()], vec![el().key("part-none").h(part_height()).w(1.0)]))
 }

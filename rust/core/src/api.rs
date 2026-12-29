@@ -67,6 +67,7 @@ pub struct Api {
     addons: addons::Addons,
     jellyfin: jellyfin::Jellyfin,
     remote_media: remote_media::RemoteMedia,
+    watched: Mutex<Option<Watched>>,
     warm: warm::Warmer,
     /// Whether the index was built with everything it's made from: false while a device that just signed in gets it.
     whole: AtomicBool,
@@ -854,6 +855,7 @@ impl Api {
             addons: addons::Addons::at(&dir),
             jellyfin: jellyfin::Jellyfin::new(dir.clone()),
             remote_media: remote_media::RemoteMedia::new(dir.join("remote-media.cache")),
+            watched: Mutex::new(None),
             warm: warm::Warmer::default(),
             whole: AtomicBool::new(false),
             late: AtomicBool::new(false),
@@ -1545,9 +1547,16 @@ impl Api {
                 if parts[0] == "watching" {
                     (200, Value::Array(watching))
                 } else {
-                    let cards = owned_snapshot(core)
+                    let mine = owned_snapshot(core);
+                    let watched = self.watched_of(core, &ix, &mine);
+                    let cards = mine
                         .iter()
-                        .map(|o| o.card.clone())
+                        .zip(watched.iter())
+                        .map(|(o, watched)| {
+                            let mut card = o.card.clone();
+                            if *watched { card["watched"] = json!(true); }
+                            card
+                        })
                         .collect::<Vec<_>>();
                     self.warm.observe(&cards, false);
                     let watchlist = self.watchlist(core, &ix, &activity);
@@ -4256,6 +4265,46 @@ impl Api {
             })
     }
 
+    /// Which of the library's titles this profile has seen to the end, whatever copy of them it was. Worked out again only
+    /// when something was finished, or the library or the catalogue changed: the app asks for the library twice a minute.
+    fn watched_of(&self, core: &Core, ix: &Arc<Index>, mine: &Arc<Vec<Owned>>) -> Arc<Vec<bool>> {
+        let positions = self.positions(core);
+        let done: HashSet<&str> = positions.iter().filter(|(_, p)| finished(p)).map(|(k, _)| k.as_str()).collect();
+        // The same whatever order they come in: a map's keys are in one order.
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        for (k, _) in positions.iter().filter(|(_, p)| finished(p)) { std::hash::Hash::hash(k, &mut h); }
+        let of = std::hash::Hasher::finish(&h);
+        let mut held = self.watched.lock().unwrap();
+        if let Some(w) = held.as_ref().filter(|w| w.of == of && Arc::ptr_eq(&w.index, ix) && Arc::ptr_eq(&w.mine, mine)) {
+            return w.titles.clone();
+        }
+        // A playlist's or an add-on's copies count for the title they are of.
+        let (mut films, mut episodes) = (HashSet::new(), HashSet::new());
+        let own_shows: HashSet<i64> = mine.iter().filter(|o| o.show).filter_map(|o| o.tmdb).collect();
+        let mut series = HashSet::new();
+        for key in &done {
+            if let Some(k) = addons::Key::parse(key) {
+                match k.at { Some((s, e)) => { episodes.insert((k.tmdb, s, e)); } None => { films.insert(k.tmdb); } }
+                continue;
+            }
+            let mut parts = key.splitn(3, '|');
+            let (Some(kind), Some(uid), Some(id)) = (parts.next(), parts.next(), parts.next()) else { continue };
+            let Some(login) = ix.logins.iter().position(|l| l.uid == uid) else { continue };
+            match (kind, id.split_once('/')) {
+                ("movie", _) => films.extend(ix.film_of(login, id)),
+                ("ep", Some((of, _))) if series.insert((login, of)) => {
+                    let Some(tmdb) = ix.show_of(login, of).and_then(|s| s.0).filter(|t| own_shows.contains(t)) else { continue };
+                    let all = self.provider_episodes_cached(core, ix, login, of, &positions);
+                    episodes.extend(all.iter().filter(|e| finished(&e["position"])).filter_map(|e| Some((tmdb, e["season"].as_i64()?, e["episode"].as_i64()?))));
+                }
+                _ => {}
+            }
+        }
+        let titles = Arc::new(watched_titles(mine, &done, films, episodes));
+        *held = Some(Watched { of, index: ix.clone(), mine: mine.clone(), titles: titles.clone() });
+        titles
+    }
+
     fn activity(&self, core: &Core, ix: &Index, policy: SourcePolicy) -> Vec<Value> {
         self.activity_of(core, ix, policy, None)
     }
@@ -4668,6 +4717,29 @@ fn lent(mut v: Value, profile: &str) -> Value {
         }
     }
     v
+}
+
+/// [`Api::watched_of`]'s last answer, and what it was made from.
+struct Watched { of: u64, index: Arc<Index>, mine: Arc<Vec<Owned>>, titles: Arc<Vec<bool>> }
+
+/// For each title whether it was seen to the end: a film in any copy, a show when none of the episodes that are here is left.
+/// Specials don't hold a show back, unless they are all there is. `films` and `episodes` are those finished elsewhere.
+fn watched_titles(mine: &[Owned], done: &HashSet<&str>, mut films: HashSet<i64>, mut episodes: HashSet<(i64, i64, i64)>) -> Vec<bool> {
+    let seen = |f: &Value| f["mediaKey"].as_str().is_some_and(|k| done.contains(k));
+    let at = |f: &Value| (f["season"].as_i64().unwrap_or(0), f["episode"].as_i64().unwrap_or(0));
+    for o in mine {
+        let Some(id) = o.tmdb else { continue };
+        for f in o.files.iter().filter(|f| seen(f)) {
+            if o.show { let (s, e) = at(f); episodes.insert((id, s, e)); } else { films.insert(id); }
+        }
+    }
+    mine.iter().map(|o| {
+        if !o.show { return o.tmdb.is_some_and(|id| films.contains(&id)) || o.files.iter().any(seen); }
+        let regular = o.files.iter().any(|f| at(f).0 > 0);
+        let here: HashSet<(i64, i64)> = o.files.iter().filter(|f| seen(f)).map(at).collect();
+        !o.files.is_empty() && o.files.iter().map(at).filter(|(s, _)| *s > 0 || !regular)
+            .all(|(s, e)| here.contains(&(s, e)) || o.tmdb.is_some_and(|id| episodes.contains(&(id, s, e))))
+    }).collect()
 }
 
 /// How many Continue watching shows.
@@ -6144,6 +6216,30 @@ mod owned_index_tests {
             title_lower: title.to_lowercase(),
             files: files.iter().map(|id| json!({ "id": id })).collect(),
         }
+    }
+
+    #[test]
+    fn a_show_is_watched_when_no_episode_that_is_here_is_left() {
+        let show = |tmdb: Option<i64>, eps: &[(i64, i64, &str)]| Owned {
+            files: eps.iter().map(|(s, e, k)| json!({ "season": s, "episode": e, "mediaKey": k })).collect(),
+            ..owned("Show", true, tmdb, &[])
+        };
+        let film = |tmdb: Option<i64>, key: &str| Owned { files: vec![json!({ "mediaKey": key })], ..owned("Film", false, tmdb, &[]) };
+        let mine = vec![
+            film(Some(1), "own:a"), film(Some(1), "own:a4k"), film(None, "own:b"), film(Some(2), "own:c"), film(Some(3), "own:d"),
+            // Two copies of the second episode, a special nobody watched.
+            show(Some(10), &[(1, 1, "own:e1"), (1, 2, "own:e2"), (1, 2, "own:e2b"), (0, 1, "own:s")]),
+            show(Some(11), &[(1, 1, "own:f1"), (1, 2, "own:f2")]),
+            show(Some(12), &[(0, 1, "own:g")]),
+            show(None, &[(1, 1, "own:h")]),
+            show(Some(13), &[]),
+        ];
+        let done: HashSet<&str> = ["own:a", "own:b", "own:e1", "own:e2b", "own:f1", "own:h"].into();
+        let got = |films: &[i64], eps: &[(i64, i64, i64)]| watched_titles(&mine, &done, films.iter().copied().collect(), eps.iter().copied().collect());
+        assert_eq!(got(&[], &[]), [true, true, true, false, false, true, false, false, true, false]);
+        // The film and the last episode seen from a playlist.
+        assert_eq!(got(&[2], &[(11, 1, 2), (99, 0, 1)]), [true, true, true, true, false, true, true, false, true, false]);
+        assert_eq!(got(&[], &[(12, 0, 1)])[7], true, "specials count where there is nothing else");
     }
 
     #[test]
