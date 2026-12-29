@@ -21,6 +21,10 @@ const PEOPLE: usize = 12;
 /// A slip counts for less than any name that has the word: a game or channel isn't guessed at where one was found.
 const GUESS: i32 = 40;
 
+/// What `order` gives films and shows over a channel whose name fits as well, and from where no channel's fits better.
+const FIRST: i32 = 12;
+const SURELY: i32 = 90 - FIRST;
+
 /// How well any of the names fits.
 fn best<'a>(q: &Query, names: impl IntoIterator<Item = &'a str>, close: bool) -> Option<i32> {
     names.into_iter().filter_map(|n| if close { q.close(n, None) } else { q.score(n, None) }).max()
@@ -45,7 +49,8 @@ pub(super) fn titles(core: &Core, ix: &super::Index, typed: &str) -> Value {
     // Where nothing fits as written the others are guessed at as well, which takes them longer: `all` says.
     let order = written.map_or_else(Vec::new, |fit| {
         let held = core.api.whats_on.held(core);
-        order(fit, games(&q, false, on_offer(&held)).1, live_pages::fit(core, &q))
+        // No channel goes over a film or show of that very name, so there they needn't be looked at.
+        order(fit, games(&q, false, on_offer(&held)).1, if fit >= SURELY { 0 } else { live_pages::fit(core, &q) })
     });
     json!({"titles": titles, "weights": weights, "order": order, "guessed": written.is_none()})
 }
@@ -66,7 +71,7 @@ pub(super) fn all(core: &Core, titles: Value, typed: &str) -> Value {
 
 /// Films and shows first, unless a game's or channel's name is clearly what was typed.
 fn order(titles: i32, games: i32, channels: i32) -> Vec<&'static str> {
-    let mut all = [(titles + 12, "titles"), (games + 6, "games"), (channels, "channels")];
+    let mut all = [(titles + FIRST, "titles"), (games + 6, "games"), (channels, "channels")];
     all.sort_by_key(|(fit, _)| std::cmp::Reverse(*fit));
     all.map(|(_, k)| k).to_vec()
 }
@@ -195,6 +200,7 @@ mod tests {
         assert_eq!(order(90, 90, 90)[0], "titles");
         assert_eq!(order(61, 0, 90), ["channels", "titles", "games"]);
         assert_eq!(order(0, 90, 0)[0], "games");
+        assert_eq!(order(SURELY, 0, 90)[0], "titles", "however well a channel's name fits");
     }
 
     #[test]

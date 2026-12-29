@@ -48,14 +48,21 @@ impl Marks {
 /// many names to search ([`Query::fits`]), so that none is taken apart again for every letter typed.
 pub fn line(name: &str) -> String { words(name).join(" ") }
 
-/// Which of a to z are in it. None with anything beyond ASCII, which may stand for other letters.
-fn letters(text: &str) -> Option<u32> {
-    let mut has = 0;
+/// The same of a name as it's written, of a to z alone: perhaps more than its words begin with, never less. None with
+/// anything beyond ASCII, which may stand for other letters.
+fn letters(text: &str) -> Option<Marks> {
+    let mut m = Marks::default();
+    let mut inside = false;
     for b in text.bytes() {
         if b >= 0x80 { return None; }
-        if b.is_ascii_alphabetic() { has |= 1 << (b.to_ascii_lowercase() - b'a'); }
+        if b.is_ascii_alphabetic() {
+            let bit = 1 << (b.to_ascii_lowercase() - b'a');
+            m.has |= bit;
+            if !inside { m.begins |= bit; }
+        } else if b == b'&' { m.begins |= mark(b'a'); }
+        inside = b.is_ascii_alphanumeric();
     }
-    Some(has)
+    Some(m)
 }
 
 /// Words, with what they are together. One can be used for name after name.
@@ -140,17 +147,21 @@ impl Query {
     }
 
     /// Whether the name can't fit, by its letters alone.
-    fn ruled_out(&self, name: &str, spare: u32) -> bool { letters(name).is_some_and(|has| (self.needs & A_TO_Z & !has).count_ones() > spare) }
+    fn ruled_out(&self, name: &str, close: bool) -> bool {
+        // A number may be written as letters ("II"), so only letters say anything here.
+        let begins = !close && self.begins & !A_TO_Z == 0;
+        letters(name).is_some_and(|m| (self.needs & A_TO_Z & !m.has).count_ones() > if close { self.spare } else { 0 } || begins && self.begins & m.begins == 0)
+    }
 
     /// How well a name fits as it's written. None: it doesn't.
     pub fn score(&self, name: &str, year: Option<i64>) -> Option<i32> {
-        if self.ruled_out(name, 0) { return None; }
+        if self.ruled_out(name, false) { return None; }
         self.held(&Name::of(&line(name)), year, written)
     }
 
     /// How well a name fits allowing for slips, and for the middle of a word.
     pub fn close(&self, name: &str, year: Option<i64>) -> Option<i32> {
-        if self.ruled_out(name, self.spare) { return None; }
+        if self.ruled_out(name, true) { return None; }
         self.held(&Name::of(&line(name)), year, slipped)
     }
 
@@ -323,8 +334,8 @@ mod tests {
     /// The quick look at a name's letters never rules out one that fits.
     #[test]
     fn letters_rule_out_only_what_cannot_fit() {
-        let names = ["The Lord of the Rings: The Two Towers", "Rocky II", "Spider-Man", "WALL·E", "Amélie", "Fast & Furious", "E.T.", "Game of Thrones", "The The", "Se7en", "Breaking Bad", "Up", "Oppenheimer", "Spiderman", "進撃の巨人", "24", "Rocky IV", "Man on Fire", ""];
-        for q in ["lotr", "rocky 2", "spidrman", "wal e", "ameile", "fast and furious", "et", "got", "the", "fast furios", "breakign bda", "up", "seven", "oppenhiemer", "lord of teh rings", "gmae of thornes", "the of", "spider man", "進撃", "24", "2", "s", "of the rings", "rings lord", "seven 1995", "man of the"] {
+        let names = ["The Lord of the Rings: The Two Towers", "Rocky II", "Spider-Man", "WALL·E", "Amélie", "Fast & Furious", "E.T.", "Game of Thrones", "The The", "Se7en", "Breaking Bad", "Up", "Oppenheimer", "Spiderman", "進撃の巨人", "24", "Rocky IV", "Man on Fire", "", "Palme d'Or", "R&B Hits", "2 Fast 2 Furious", "X-Men"];
+        for q in ["lotr", "rocky 2", "spidrman", "wal e", "ameile", "fast and furious", "et", "got", "the", "fast furios", "breakign bda", "up", "seven", "oppenhiemer", "lord of teh rings", "gmae of thornes", "the of", "spider man", "進撃", "24", "2", "s", "of the rings", "rings lord", "seven 1995", "man of the", "and furious", "or", "dor", "e", "rocky ii", "2 fast"] {
             let q = Query::new(q).unwrap();
             for name in names {
                 let said = Name::of(&line(name));

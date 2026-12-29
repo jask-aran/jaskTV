@@ -780,7 +780,7 @@ pub(super) fn fit(core: &Core, q: &jasktv_engine::search::Query) -> i32 {
 fn best_name(all: &Channels, q: &jasktv_engine::search::Query) -> i32 {
     all.channels.iter().enumerate().filter(|(_, c)| c.side_feed.is_none()).filter_map(|(i, c)| {
         let shown = match all.lineup.place(i) { Some((_, _, false)) => return None, Some((_, e, true)) => e.name, None => &c.name };
-        q.score(shown, None).max(q.score(&c.name, None))
+        q.score(shown, None).max(if *shown == *c.name { None } else { q.score(&c.name, None) })
     }).max().unwrap_or(0)
 }
 
@@ -790,7 +790,11 @@ pub(super) fn find(core: &Core, q: &jasktv_engine::search::Query, guess: bool, m
     let (stations, _) = core.api.live.stations(core);
     let Some(all) = core.api.whats_on.channels() else { return (Vec::new(), 0) };
     let shown = Shown { all: &all, stations: &stations, now: now_ms(), learnt: known(core) };
-    let homes = homes(core, &all);
+    find_in(&shown, &homes(core, &all), q, guess, most)
+}
+
+fn find_in(shown: &Shown, homes: &[String], q: &jasktv_engine::search::Query, guess: bool, most: usize) -> (Vec<Value>, i32) {
+    let all = shown.all;
     let look = |close: bool| -> Vec<(i32, i32, usize)> {
         (0..all.channels.len()).filter(|&i| !shown.version(i) && all.channels[i].side_feed.is_none()).filter_map(|i| {
             let c = &all.channels[i];
@@ -1374,6 +1378,25 @@ mod tests {
         let fit = |typed: &str| best_name(&all, &jasktv_engine::search::Query::new(typed).unwrap());
         assert_eq!((fit("espn"), fit("bbc one"), fit("the bear")), (90, 90, 0));
         assert!(fit("esp") > 0 && fit("esp") < 75);
+    }
+
+    /// How long a search takes among real channels: JASKTV_LIVE as in live.rs's `whats_on_in_real_lists`, JASKTV_FIND the words.
+    #[test]
+    #[ignore = "needs a real provider's files"]
+    fn finds_in_real_channels() {
+        let given = std::env::var("JASKTV_LIVE").expect("JASKTV_LIVE");
+        let (all, stations) = live::tests::real(&given);
+        let shown = Shown { all: &all, stations: &stations, now: now_ms(), learnt: Learnt::default() };
+        println!("{} channels, {} with a guide on now", all.channels.len(), (0..all.channels.len()).filter(|i| shown.showing(*i).is_some()).count());
+        for typed in std::env::var("JASKTV_FIND").unwrap().split('|') {
+            let q = jasktv_engine::search::Query::new(typed).unwrap();
+            let middle = |f: &dyn Fn()| { let mut t: Vec<f64> = (0..9).map(|_| { let t = std::time::Instant::now(); f(); t.elapsed().as_secs_f64() * 1000.0 }).collect(); t.sort_by(f64::total_cmp); t[4] };
+            let names = middle(&|| { std::hint::black_box(best_name(&all, &q)); });
+            let whole = middle(&|| { std::hint::black_box(find_in(&shown, &["GB".into(), "AU".into()], &q, true, 24)); });
+            let (found, fit) = find_in(&shown, &["GB".into(), "AU".into()], &q, true, 24);
+            if fit > 44 { assert_eq!(fit, best_name(&all, &q), "{typed}"); }
+            println!("{typed:20} names {names:6.1} ms, all of it {whole:6.1} ms, {} found, {fit}", found.len());
+        }
     }
 
     /// An evening's NBA: PASS had a clip of nothing on two streams, and the other group the game.

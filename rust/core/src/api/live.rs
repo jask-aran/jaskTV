@@ -754,8 +754,9 @@ pub(super) fn favourite(core: &Core, body: Option<&[u8]>) -> (u16, Value) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+    use jasktv_engine::live::channels;
 
     #[test]
     fn hidden_categories_match_as_either_app_saves_them() {
@@ -808,6 +809,18 @@ mod tests {
         assert_eq!(titles, ["Live Test Cricket", "Premier League", "Cricket Highlights", "The News", "Live Cricket"]);
         let told: Vec<_> = (0..5).map(|h| said(&l.about, "a.uk", (hour + h) * HOUR)).collect();
         assert_eq!(told, [Some(" day four | between alpha co and beta "), Some(" alpha v beta "), None, None, None]);
+    }
+
+    /// The channels and guides of a real provider's files, from JASKTV_LIVE (below).
+    pub(in crate::api) fn real(given: &str) -> (channels::Channels, Vec<Stations>) {
+        let [dir, guide, known] = given.split(':').map(PathBuf::from).collect::<Vec<_>>().try_into().unwrap();
+        let categories = rows(Some(dir.join("get_live_categories.json"))).iter().map(|v| (text(&v["category_id"]), text(&v["category_name"]))).collect();
+        let mut l = Listing { stations: List::read(Some(dir.join("get_live_streams.json"))), categories, ..Default::default() };
+        l.read_guides(&[(guide, SystemTime::now())]);
+        let mut list = Vec::new();
+        l.rows("p", true, &HashMap::new(), &[], &mut list);
+        let known = jasktv_engine::live::identity::Identities::new(serde_json::from_slice(&std::fs::read(known).unwrap()).unwrap());
+        (channels::build(&list, &known), vec![Stations { versions: Default::default(), schedules: l.schedules, about: l.about, renamed: Default::default() }])
     }
 
     /// `JASKTV_LIVE=<provider folder>:<guide.xml.gz>:<catalogue.json> cargo test --release -- --ignored whats_on`:

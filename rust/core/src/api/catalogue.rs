@@ -741,7 +741,8 @@ mod tests {
     fn film(db: &Connection, id: i64, title: &str) { db.execute("INSERT OR REPLACE INTO canonical_movies VALUES (?, ?, ?, 2001, 'en', '/p', NULL, 'About it', 'Drama, Sci-Fi', 7.5, 100, 1)", params![id, title, title]).unwrap(); }
     fn is(db: &Connection, item: &str, id: Option<i64>) { db.execute("INSERT OR REPLACE INTO movie_identity_matches VALUES ('pl', ?, 'e', ?, 1.0, 'p', '', 1)", params![item, id]).unwrap(); }
 
-    /// What a real catalogue answers, and how long the first and the middle one of nine times took: JASKTV_CATALOGUE is a
+    /// What a real catalogue answers, and how long it took: the first time, the middle one of nine,
+    /// and that with its answer written. JASKTV_CATALOGUE is a
     /// folder with a copy of one, JASKTV_FIND the words, split by "|". JASKTV_ANSWERS: a file for all that was found, to
     /// hold two ways of looking against each other.
     #[test]
@@ -767,7 +768,15 @@ mod tests {
             took.sort_by(f64::total_cmp);
             let found = ix.find(&own, q, 120);
             let names: Vec<String> = found.iter().map(|(show, e)| match e { Entry::Listed { info, .. } => format!("{}{} {}", info.title, if *show { " (show)" } else { "" }, info.year.unwrap_or(0)), Entry::Owned(n) => format!("own {n}") }).collect();
-            println!("{q:20} {:4} {first:6.1} {:6.1} ms  {}", found.len(), took[4], names[..names.len().min(6)].join(" · "));
+            // With the cards made of them and written, as they are sent.
+            let mut sent: Vec<(f64, usize)> = (0..9).map(|_| {
+                let t = std::time::Instant::now();
+                let cards: Vec<_> = ix.find(&own, q, 120).into_iter().filter_map(|(show, e)| super::super::entry_card(&own, show, e)).collect();
+                let bytes = serde_json::to_vec(&cards).unwrap().len();
+                (t.elapsed().as_secs_f64() * 1000.0, bytes >> 10)
+            }).collect();
+            sent.sort_by(|a, b| a.0.total_cmp(&b.0));
+            println!("{q:20} {:4} {first:6.1} {:6.1} {:6.1} ms {:4} KB  {}", found.len(), took[4], sent[4].0, sent[4].1, names[..names.len().min(6)].join(" · "));
             all += &format!("{q}: {}\n", names.join(" · "));
         }
         if let Ok(file) = std::env::var("JASKTV_ANSWERS") { std::fs::write(file, all).unwrap(); }
