@@ -35,7 +35,7 @@ pub struct LiveChannel {
     pub region: Arc<str>,
     pub service: Option<&'static str>,
     pub genre: Genre,
-    /// Its streams, best quality first.
+    /// Its streams, in the order of [`sharpness`].
     pub copies: Vec<String>,
     /// Each copy's [`names::Normalized::quality`], in the same order.
     pub qualities: Vec<u32>,
@@ -60,7 +60,23 @@ fn share(word: &mut Arc<str>, words: &mut HashSet<Arc<str>>) {
     }
 }
 
+/// Where a copy comes among its channel's, by what its name says ([`names::Normalized::quality`]): the sharpest first. 8K
+/// last, which few screens show and which is often only a package's name ("8K: SPORTS 1 SD"). One that says nothing is
+/// seldom a small picture, or it would say so: before SD.
+pub fn sharpness(quality: u32) -> (bool, std::cmp::Reverse<u32>) {
+    (quality > 400, std::cmp::Reverse(if quality == 0 { 150 } else { quality }))
+}
+
 impl LiveChannel {
+    fn best_first(&mut self) {
+        if self.qualities.windows(2).all(|q| sharpness(q[0]) <= sharpness(q[1])) {
+            return;
+        }
+        let mut both: Vec<(u32, String)> = std::mem::take(&mut self.qualities).into_iter().zip(std::mem::take(&mut self.copies)).collect();
+        both.sort_by_key(|b| sharpness(b.0)); // stable: the provider's order within a quality
+        (self.qualities, self.copies) = both.into_iter().unzip();
+    }
+
     fn fit(&mut self, words: &mut HashSet<Arc<str>>) {
         let LiveChannel { key, name, region, copies, qualities, guides, category, .. } = self;
         share(region, words);
@@ -172,6 +188,8 @@ pub fn build(rows: &[Row], identities: &Identities) -> Channels {
     // Kept for as long as the app runs: without the room they were put together in.
     let mut words = HashSet::new();
     for list in [&mut channels, &mut loops, &mut radio] {
+        // Only now: the copy first until here is the one that names the channel.
+        list.iter_mut().for_each(LiveChannel::best_first);
         list.iter_mut().for_each(|c| c.fit(&mut words));
         list.shrink_to_fit();
     }
@@ -384,6 +402,25 @@ mod tests {
         );
         let keys: Vec<_> = all.channels.iter().map(|c| (c.key.as_str(), c.copies.join(","))).collect();
         assert_eq!(keys, [("GB:example1", "2,1".into()), ("US:example1", "3".into())]);
+    }
+
+    /// Its games start with the first copy too, not only its page.
+    #[test]
+    fn a_channels_first_copy_is_one_to_play() {
+        let ids = Identities::new(vec![known("Example.uk", "Example Sports", "GB", &["Example Sports Two"], "sports")]);
+        let all = build(
+            &[
+                row("sd", "UK: EXAMPLE SPORTS SD", "UK| SPORT", ""),
+                row("8k", "UK: EXAMPLE SPORTS 8K", "UK| SPORT", ""),
+                row("raw", "UK: EXAMPLE SPORTS ᴿᴬᵂ", "UK| SPORT", ""),
+                row("hd", "UK: EXAMPLE SPORTS HD", "UK| SPORT", ""),
+                // Another spelling, which joins the others only once it's known to be the same channel.
+                row("4k", "UK: EXAMPLE SPORTS TWO 4K", "UK| SPORT", ""),
+            ],
+            &ids,
+        );
+        assert_eq!(all.channels.len(), 1, "{:?}", all.channels);
+        assert_eq!((all.channels[0].copies.join(","), &all.channels[0].qualities[..]), ("4k,hd,raw,sd,8k".into(), &[400, 200, 0, 100, 500][..]));
     }
 
     #[test]
