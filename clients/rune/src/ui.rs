@@ -3099,13 +3099,14 @@ fn network_quality_pill(s: &State, card: &Card, overhang: f32, owner: &str) -> O
     Some(pill)
 }
 
-/// A card's marks over its art box: owned ✓ bottom-left,
+/// A card's marks over its art box: owned ✓ and the like up its right side, over the watchlist's `star` if it has one,
 /// rank circle top-left and the quality/network pill top-right (the top two overhanging by
 /// `adorn.overhang`), plus the resume-progress bar along the foot. The one place badges are drawn.
-fn adorn_img(s: &State, card: &Card, mut img: El, width: f32, radius: f32, adorn: &Adorn, status: Option<&str>, owner: &str) -> El {
+fn adorn_img(s: &State, card: &Card, mut img: El, width: f32, radius: f32, adorn: &Adorn, star: bool, status: Option<&str>, owner: &str) -> El {
     let tv = on_tv();
     let o = adorn.overhang;
-    // What it is to you, along its foot: in your library, on this device, being watched.
+    // What it is to you: in your library, on this device, being watched. One over the other on the right, so that a title
+    // written along the foot of a poster can be read from its start.
     let tick = || label("✓", if tv { 10.0 } else { 12.0 }, 800.0, c(INK));
     let marks = [
         (adorn.owned && (card.owned || card.mine), "In your library", tick()),
@@ -3113,8 +3114,9 @@ fn adorn_img(s: &State, card: &Card, mut img: El, width: f32, radius: f32, adorn
         (adorn.watching, "You're watching this", icon(&icons::PLAY, if tv { 9.0 } else { 11.0 }).color(c(INK))),
     ];
     for (n, (_, help, mark)) in marks.into_iter().filter(|m| m.0).enumerate() {
-        let (first, step, size) = if tv { (5.0, 20.0, tv_metrics::BADGE_CIRCLE) } else { (6.0, 24.0, 20.0) };
-        img = img.child(frost_mark(el().pin(Some(first + step * n as f32), None, None, Some(if tv { 7.0 } else { 8.0 })).size(size, size).radius(size / 2.0).center())
+        let (side, step, size) = if tv { (5.0, 20.0, tv_metrics::BADGE_CIRCLE) } else { (6.0, 24.0, 20.0) };
+        let up = if tv { 7.0 } else { 8.0 } + step * (n + usize::from(star)) as f32;
+        img = img.child(frost_mark(el().pin(None, None, Some(side), Some(up)).size(size, size).radius(size / 2.0).center())
             .help(help).child(mark));
     }
     if adorn.downloading {
@@ -3159,7 +3161,7 @@ fn card_watchlist_action(s: &State, card: &std::rc::Rc<Card>, key: &str) -> El {
         .help(if s.watchlist_pending { "Saving…" } else if s.library.is_none() { "Loading watchlist…" } else if saved { "Remove from Watchlist" } else { "Add to Watchlist" })
         .on_press(move |s: &mut State| s.toggle_watchlist((*target).clone()))
         .child(if saved { icon(&icons::STAR_FILLED, if on_tv() { 14.5 } else { 18.0 }).color(c(SAVED)) }
-            else { icon(&icons::STAR_FILLED, if on_tv() { 14.5 } else { 18.0 }).color(c(0x9A9691)).group_color(c(0xD0CBC5)) })
+            else { icon(&icons::STAR, if on_tv() { 14.5 } else { 18.0 }).color(c(0xBDB8B2)).group_color(c(0xE4E0DB)) })
 }
 
 /// The scores under a card ("TMDB 7.4  IMDb 7.9") as one text: a row of cards is built while the page scrolls, and
@@ -3368,7 +3370,7 @@ fn media_card(s: &State, card: &Card, width: f32, key: String, line: Option<&str
         adorn.downloaded = s.downloaded_title(card.show, card.tmdb);
         adorn.downloading = s.downloading_title(card.show, card.tmdb);
     }
-    img = adorn_img(s, card, img, width, radius, &adorn, None, &key);
+    img = adorn_img(s, card, img, width, radius, &adorn, can_save, None, &key);
     // Shared like `target`, for the press handler.
     let playback = watching.map(|w| std::rc::Rc::new((*w).clone()));
     // The one zoom for the whole card (art, badges, captions): `group_scale` lights when the
@@ -3473,8 +3475,11 @@ fn media_card(s: &State, card: &Card, width: f32, key: String, line: Option<&str
         }
         if let Some(id) = card.tmdb {
             let title = (card.show, id);
-            if let Some(Some(score)) = s.card_imdb_scores.get(&title) {
-                scores.push(("IMDb", score.clone(), c(0xF5C518)));
+            match s.card_imdb_scores.get(&title) {
+                Some(Some(score)) => scores.push(("IMDb", score.clone(), c(0xF5C518))),
+                Some(None) => {}
+                // Not known yet: on the one line, against its right end, the first would move over for the second. Both come together.
+                None => if one_line { scores.clear(); }
             }
             details = details.on_shown(move |s: &mut State, visible, _| {
                 if visible {
@@ -3486,7 +3491,7 @@ fn media_card(s: &State, card: &Card, width: f32, key: String, line: Option<&str
         let above = if tv { 2.5 } else { 3.0 };
         details = details.child(if one_line {
             let line = row().w_full().h(facts_size * 1.35).mt(6.0).items_center().child(facts.shrink_by(if midway { 1.0 } else { 0.0 }));
-            if midway || scores.is_empty() { line } else { line.child(el().grow(1.0)).child(ratings_text(&scores).pl(4.0)) }
+            if midway || scores.is_empty() { line } else { line.child(el().grow(1.0)).child(ratings_text(&scores).pl(4.0).key("scores").transition(rune::Transition::opacity())) }
         } else if scores.is_empty() { el().h(above) } else { card_ratings(&scores).pt(above) });
     }
     // Fast ease-out so rapid Left/Right taps land on an already-grown card; the surface's
@@ -3511,7 +3516,7 @@ fn media_card(s: &State, card: &Card, width: f32, key: String, line: Option<&str
     // The buttons over it, which are no part of the card's own press area.
     let mut buttons = Vec::new();
     if can_save {
-        // Its middle level with the marks' on the other side, and as far in.
+        // Under the marks (`adorn_img`), its middle in line with theirs.
         let (star, middle, side) = if tv { (tv_metrics::CARD_STAR, 7.0 + tv_metrics::BADGE_CIRCLE / 2.0, 5.0 + tv_metrics::BADGE_CIRCLE / 2.0) } else { (26.0, 18.0, 16.0) };
         buttons.push(card_watchlist_action(s, &target, &key).pin(None, Some(top + height - middle - star / 2.0), Some(side - star / 2.0), None));
     }

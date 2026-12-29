@@ -34,6 +34,8 @@ mod ui;
 mod smtc;
 #[cfg(windows)]
 mod tray;
+#[cfg(all(not(target_os = "android"), not(target_arch = "wasm32")))]
+mod place;
 mod components;
 mod trace;
 #[cfg(all(target_arch = "wasm32", feature = "demo"))]
@@ -1227,7 +1229,9 @@ pub struct State {
     pub watchlist_note: Option<String>,
     pub watching_note: Option<String>,
     pub imdb_scores: HashMap<String, Option<String>>,
+    /// By (show, TMDB id); none: it has no score. One that isn't here hasn't been answered yet.
     pub card_imdb_scores: HashMap<(bool, i64), Option<String>>,
+    card_scores_asked: HashSet<(bool, i64)>,
     pub card_artwork: HashMap<(bool, i64), Option<CardArtwork>>,
     pub removing_watching: bool,
     pub server: ServerState,
@@ -3443,6 +3447,17 @@ impl State {
     }
 
     /// Core's list. On another profile than before, what's about the last one goes and is asked for again.
+    /// Every score core has read before, so that a card has its own from the first time it is drawn.
+    fn load_known_scores(&self) {
+        net::get(&self.handle, "/api/scores/known", |s: &mut State, r: Result<HashMap<String, String>, String>, tx| {
+            for (title, score) in r.unwrap_or_default() {
+                let Some((kind, Ok(id))) = title.split_once(':').map(|(k, id)| (k, id.parse::<i64>())) else { continue };
+                s.card_imdb_scores.entry((kind == "show", id)).or_insert(Some(score).filter(|s| !s.is_empty()));
+            }
+            s.images.redraw_soon(tx);
+        });
+    }
+
     fn take_profiles(&mut self, v: serde_json::Value, tx: &mut Tx) {
         let Ok(new) = serde_json::from_value::<Vec<model::Profile>>(v["profiles"].clone()) else { return };
         let on = |l: &[model::Profile]| l.iter().find(|p| p.active).map(|p| p.id.clone());
@@ -4494,6 +4509,7 @@ impl State {
         let request = self.library_request;
         self.load_downloads();
         self.load_profiles();
+        self.load_known_scores();
         net::get(&self.handle, &format!("/api/library?{}", self.source_query()), move |s: &mut State, r: Result<Library, String>, _| {
             if s.library_request != request { return; }
             if let Ok(l) = r {
@@ -5674,16 +5690,20 @@ impl State {
     }
 
     pub fn load_card_imdb_score(&mut self, title: (bool, i64)) {
-        if self.card_imdb_scores.contains_key(&title) { return; }
-        self.card_imdb_scores.insert(title, None);
+        // Once a session, those known from before too: a score changes in its first weeks.
+        if !self.card_scores_asked.insert(title) { return; }
         let (show, id) = title;
         let kind = if show { "show" } else { "movie" };
         net::get(&self.handle, &format!("/api/scores/{kind}/{id}"), move |s, result: Result<serde_json::Value, String>, tx| {
+            let known = s.card_imdb_scores.get(&title);
+            let score = match result {
+                Ok(v) => v["imdb"].as_str().map(str::to_owned),
+                Err(_) => { s.card_scores_asked.remove(&title); None }
+            };
+            // What was known stays when there is no answer.
+            if known == Some(&score) || known.is_some() && score.is_none() { tx.live_only(); return; }
+            s.card_imdb_scores.insert(title, score);
             s.images.redraw_soon(tx);
-            match result {
-                Ok(v) => { s.card_imdb_scores.insert(title, v["imdb"].as_str().map(str::to_owned)); }
-                Err(_) => { s.card_imdb_scores.remove(&title); }
-            }
         });
     }
 
@@ -9554,6 +9574,8 @@ pub(crate) fn launch() {
     rune::set_app_icon_resource(1);
     #[cfg(windows)]
     let app = tray::attach(app);
+    #[cfg(all(not(target_os = "android"), not(target_arch = "wasm32")))]
+    let app = { let app = app.on_placement(place::moved); if let Some(last) = place::last() { app.window_placement(last) } else { app } };
     let handle = app.handle();
     let ready = handle.clone();
     #[cfg(all(target_arch = "wasm32", feature = "demo"))]
@@ -9740,6 +9762,7 @@ fn first_state(handle: AppHandle<State>, prefs: prefs::Prefs, prefs_note: Option
         watching_note: None,
         imdb_scores: HashMap::new(),
         card_imdb_scores: HashMap::new(),
+        card_scores_asked: HashSet::new(),
         card_artwork: HashMap::new(),
         removing_watching: false,
         watching: vec![],

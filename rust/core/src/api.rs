@@ -39,6 +39,7 @@ mod live_look;
 mod live_pages;
 pub(crate) mod manage;
 mod remote_media;
+mod scores_known;
 mod servers;
 mod source_policy;
 mod sources;
@@ -1224,6 +1225,7 @@ impl Api {
                     _ => (400, json!({ "error": "bad id" })),
                 })
             }
+            ["scores", "known"] => return Some((200, json!(*scores_known::all(&self.dir)))),
             ["scores", kind @ ("movie" | "show"), id] => {
                 return Some(match id.parse::<i64>() {
                     Ok(id) if id > 0 => (200, card_scores(core, *kind == "show", id)),
@@ -5632,7 +5634,10 @@ fn card_scores(core: &Core, show: bool, id: i64) -> Value {
     let Some(imdb) = ids["imdb_id"].as_str() else {
         return Value::Null;
     };
-    scores(core, imdb)
+    let scores = scores(core, imdb);
+    // No answer at all isn't one to remember.
+    if !scores.is_null() { scores_known::keep(&core.api.dir, show, id, scores["imdb"].as_str().unwrap_or("")); }
+    scores
 }
 
 fn scores(core: &Core, imdb: &str) -> Value {
