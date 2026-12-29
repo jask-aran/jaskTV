@@ -5928,7 +5928,8 @@ const EPISODES_AT_ONCE: usize = 60;
 /// The chosen season's episodes, and what their tiles need besides.
 struct EpisodeTiles { card: std::rc::Rc<Card>, cell: f32, addons: bool, any_downloaded: bool, only_downloaded: bool, list: Vec<EpisodeTile> }
 
-struct EpisodeTile { episode: std::rc::Rc<Episode>, copies: usize, next: bool, downloaded: bool, downloading: bool }
+/// `last`: nothing is to the right of it.
+struct EpisodeTile { episode: std::rc::Rc<Episode>, copies: usize, next: bool, downloaded: bool, downloading: bool, last: bool }
 
 fn episode_tile(s: &State, tiles: &EpisodeTiles, t: &EpisodeTile) -> El {
     let (card, e, copies, cell, addons) = (&*tiles.card, &*t.episode, t.copies, tiles.cell, tiles.addons);
@@ -5991,7 +5992,16 @@ fn episode_tile(s: &State, tiles: &EpisodeTiles, t: &EpisodeTile) -> El {
     // Choose sources lives there — and the hold ring tracks the pointer while it is down,
     // as on cards. Focus (no ring) is queued first so the modal restores to this tile.
     let play = held_menu(play, &held_key, move |s, me| s.set_title_episode_context(me, &held_ctx.0, &held_ctx.1));
-    if (copies == 1 && !addons) || card.tmdb.is_none() { return tile.child(play); }
+    let sources = (copies > 1 || addons) && card.tmdb.is_some();
+    // Nothing is to the right of the last tile in a line: without this a remote's Right went to the cast, far below.
+    let tile = if on_tv() && t.last {
+        tile.on_key(move |_: &mut State, ev: &rune::KeyEvent, tx: &mut Tx| {
+            let end = ev.key == rune::Key::Right && !(sources && tx.focused().is_some_and(|k| k.starts_with("ep-play-")));
+            if end { tx.live_only(); }
+            end
+        })
+    } else { tile };
+    if !sources { return tile.child(play); }
     let choose = row().key(format!("ep-sources-{}-{}", e.season, e.episode)).self_center()
         .h(if on_tv() { tv_metrics::EP_SOURCE_H } else if compact() { TOUCH } else { 36.0 }).px(if on_tv() { 10.0 } else { 9.0 }).gap(4.0).radius(if on_tv() { 19.0 } else if compact() { TOUCH / 2.0 } else { 18.0 }).items_center().fill(white(0.08)).hover_fill(white(0.18))
         .border_gradient(1.0, white(0.25), white(0.16)).no_focus_ring().focus_fill(white(0.16)).cursor(Cursor::Pointer)
@@ -6078,10 +6088,11 @@ fn episodes(s: &State, eps: &[(Episode, usize)], season: i64, downloaded_only: b
     let cols = if usable > if on_tv() { 646.0 } else { 760.0 } { 2.0 } else { 1.0 };
     let cell_gap = if on_tv() { 10.0 } else { 12.0 };
     let cell = (usable - (cols - 1.0) * cell_gap) / cols;
+    let in_season = summaries.get(&season).map_or(0, |x| x.0);
     let tiles = EpisodeTiles {
         card: std::rc::Rc::new(card.clone()), cell, addons, any_downloaded: downloaded_count > 0, only_downloaded: only_dl,
-        list: shown.iter().enumerate().filter(|(_, (e, _))| e.season == season)
-            .map(|(at, (e, copies))| EpisodeTile { episode: std::rc::Rc::new(e.clone()), copies: *copies, next: at == next, downloaded: is_downloaded(e), downloading: is_downloading(e) }).collect(),
+        list: shown.iter().enumerate().filter(|(_, (e, _))| e.season == season).enumerate()
+            .map(|(n, (at, (e, copies)))| EpisodeTile { last: (n + 1) % cols as usize == 0 || n + 1 == in_season, episode: std::rc::Rc::new(e.clone()), copies: *copies, next: at == next, downloaded: is_downloaded(e), downloading: is_downloading(e) }).collect(),
     };
     let across = |e: El| if phone { e.w_full() } else { e.grow(1.0).shrink() };
     let grid = if tiles.list.len() <= EPISODES_AT_ONCE {
@@ -6456,6 +6467,107 @@ fn source_details(
         }))
 }
 
+/// One of the player's episodes: its picture, name, and how far it was watched or what happens in it. `take_focus`: a panel
+/// that opens with it lands on it.
+fn episode_line(s: &State, card: &Card, ep: &Episode, current: bool, take_focus: bool, short: bool) -> El {
+    let status = if watched(ep) {
+        "Watched".to_string()
+    } else if let Some(pos) = &ep.position {
+        let pct = if pos.d > 0 {
+            ((pos.p as f64 / pos.d as f64) * 100.0).round() as i64
+        } else {
+            0
+        };
+        if pct > 0 {
+            format!("{pct}%")
+        } else {
+            String::new()
+        }
+    } else {
+        String::new()
+    };
+    let name = ep
+        .name
+        .clone()
+        .filter(|n| !n.trim().is_empty())
+        .unwrap_or_else(|| ep.label.clone());
+    let sub = if !status.is_empty() {
+        status
+    } else {
+        ep.overview.clone().unwrap_or_default()
+    };
+    let item = playing(card, ep);
+    let ep_key = (ep.season, ep.episode);
+    let mut row = row()
+        .key(format!("ep-{}-{}", ep.season, ep.episode))
+        .w_full()
+        .px(if on_tv() { 7.0 } else { 8.0 })
+        .py(if on_tv() { 5.0 } else if short { 4.0 } else { 6.0 })
+        .gap(if on_tv() { 10.0 } else { 12.0 })
+        .radius(if on_tv() { 10.0 } else { 12.0 })
+        .items_center()
+        .fill(white(if current { 0.12 } else { 0.0 }))
+        .hover(white(0.06))
+        .cursor(Cursor::Pointer)
+        .focusable(true)
+        .press_on_return()
+        .help(format!("{} · {name}", ep.label))
+        // The queue behind the chosen episode is built on the press, not captured per
+        // row here: capturing it made every render O(n²) in Playing clones.
+        // Inner ring: rows pack at a 2pt gap, narrower than the outside
+        // ring's extent, so the ring stays inside the row box.
+        .tv().tv_inner_ring()
+        .on_press(move |s: &mut State| {
+            let queue = s.player_title.as_ref().map_or_else(Vec::new, |page| {
+                page.merged()
+                    .into_iter()
+                    .skip_while(|(e, _)| (e.season, e.episode) != ep_key)
+                    .skip(1)
+                    .map(|(e, _)| playing(&page.card, &e))
+                    .collect()
+            });
+            s.switch_episode(item.clone(), queue);
+        })
+        .child(art(
+            s,
+            ep.still.as_deref(),
+            "w300",
+            el().w(if on_tv() { if short { 65.0 } else { 88.0 } } else if short { 76.0 } else { 104.0 })
+                .h(if on_tv() { if short { 37.0 } else { 50.0 } } else if short { 43.0 } else { 59.0 })
+                .radius(if on_tv() { 7.0 } else { 8.0 })
+                .clip_rounded(if on_tv() { 7.0 } else { 8.0 })
+                .fill(c(0x1B2635)),
+        ))
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .gap(2.0)
+                .child(
+                    label(
+                        name,
+                        if on_tv() { tv_metrics::BODY } else { 14.0 },
+                        600.0,
+                        if current { Color::WHITE } else { c(0xEDEDED) },
+                    )
+                    .truncate(),
+                )
+                .child(label(sub, if on_tv() { tv_metrics::CAPTION } else { 12.0 }, 500.0, c(0x8E8E8E)).truncate()),
+        );
+    if take_focus { row = row.autofocus(); }
+    if current {
+        row = row.child(
+            el().h(if on_tv() { 17.0 } else { 20.0 })
+                .px(if on_tv() { 7.0 } else { 8.0 })
+                .radius(if on_tv() { 8.5 } else { 10.0 })
+                .center()
+                .fill(white(0.9))
+                .child(label("Playing", if on_tv() { 8.5 } else { 10.0 }, 700.0, Color::BLACK)),
+        );
+    }
+    row
+}
+
 /// Sources, as a desktop dialog: every copy of the film (or the episode), from your server, your playlists and
 /// Prowlarr, as one list (the server's /api/sources). Each line says what it is (version, picture, codec, HDR,
 /// sound, size, seeders) and where it's from, and has Play and Download. Filters across the top.
@@ -6510,114 +6622,23 @@ fn episode_sheet(s: &State, p: &Play, w: f32, h: f32) -> El {
                     .on_press(move |s: &mut State| s.player_episode_season = Some(season)),
                 );
             }
-            let mut first_row = true;
-            for (ep, _count) in &merged {
-                let Some(selected) = selected else { break };
-                if ep.season != selected {
-                    continue;
-                }
-                let ep = ep.clone();
-                let current =
-                    p.item.season == Some(ep.season) && p.item.episode == Some(ep.episode);
+            let now = p.item.season.zip(p.item.episode);
+            let list: Vec<Episode> = merged.iter().filter(|(ep, _)| Some(ep.season) == selected).map(|(ep, _)| ep.clone()).collect();
+            if list.len() <= EPISODES_AT_ONCE {
                 // Opening the sheet lands focus on the playing episode's row, else the first row.
-                let take_focus = current || first_row;
-                first_row = false;
-                let status = if watched(&ep) {
-                    "Watched".to_string()
-                } else if let Some(pos) = &ep.position {
-                    let pct = if pos.d > 0 {
-                        ((pos.p as f64 / pos.d as f64) * 100.0).round() as i64
-                    } else {
-                        0
-                    };
-                    if pct > 0 {
-                        format!("{pct}%")
-                    } else {
-                        String::new()
-                    }
-                } else {
-                    String::new()
-                };
-                let name = ep
-                    .name
-                    .clone()
-                    .filter(|n| !n.trim().is_empty())
-                    .unwrap_or_else(|| ep.label.clone());
-                let sub = if !status.is_empty() {
-                    status
-                } else {
-                    ep.overview.clone().unwrap_or_default()
-                };
-                let item = playing(&page.card, &ep);
-                let ep_key = (ep.season, ep.episode);
-                let mut row = row()
-                    .key(format!("ep-{}-{}", ep.season, ep.episode))
-                    .w_full()
-                    .px(if on_tv() { 7.0 } else { 8.0 })
-                    .py(if on_tv() { 5.0 } else if short { 4.0 } else { 6.0 })
-                    .gap(if on_tv() { 10.0 } else { 12.0 })
-                    .radius(if on_tv() { 10.0 } else { 12.0 })
-                    .items_center()
-                    .fill(white(if current { 0.12 } else { 0.0 }))
-                    .hover(white(0.06))
-                    .cursor(Cursor::Pointer)
-                    .focusable(true)
-                    .press_on_return()
-                    .help(format!("{} · {name}", ep.label))
-                    // The queue behind the chosen episode is built on the press, not captured per
-                    // row here: capturing it made every render O(n²) in Playing clones.
-                    // Inner ring: rows pack at a 2pt gap, narrower than the outside
-                    // ring's extent, so the ring stays inside the row box.
-                    .tv().tv_inner_ring()
-                    .on_press(move |s: &mut State| {
-                        let queue = s.player_title.as_ref().map_or_else(Vec::new, |page| {
-                            page.merged()
-                                .into_iter()
-                                .skip_while(|(e, _)| (e.season, e.episode) != ep_key)
-                                .skip(1)
-                                .map(|(e, _)| playing(&page.card, &e))
-                                .collect()
-                        });
-                        s.switch_episode(item.clone(), queue);
-                    })
-                    .child(art(
-                        s,
-                        ep.still.as_deref(),
-                        "w300",
-                        el().w(if on_tv() { if short { 65.0 } else { 88.0 } } else if short { 76.0 } else { 104.0 })
-                            .h(if on_tv() { if short { 37.0 } else { 50.0 } } else if short { 43.0 } else { 59.0 })
-                            .radius(if on_tv() { 7.0 } else { 8.0 })
-                            .clip_rounded(if on_tv() { 7.0 } else { 8.0 })
-                            .fill(c(0x1B2635)),
-                    ))
-                    .child(
-                        col()
-                            .grow(1.0)
-                            .shrink()
-                            .gap(2.0)
-                            .child(
-                                label(
-                                    name,
-                                    if on_tv() { tv_metrics::BODY } else { 14.0 },
-                                    600.0,
-                                    if current { Color::WHITE } else { c(0xEDEDED) },
-                                )
-                                .truncate(),
-                            )
-                            .child(label(sub, if on_tv() { tv_metrics::CAPTION } else { 12.0 }, 500.0, c(0x8E8E8E)).truncate()),
-                    );
-                if take_focus { row = row.autofocus(); }
-                if current {
-                    row = row.child(
-                        el().h(if on_tv() { 17.0 } else { 20.0 })
-                            .px(if on_tv() { 7.0 } else { 8.0 })
-                            .radius(if on_tv() { 8.5 } else { 10.0 })
-                            .center()
-                            .fill(white(0.9))
-                            .child(label("Playing", if on_tv() { 8.5 } else { 10.0 }, 700.0, Color::BLACK)),
-                    );
-                }
-                body = body.child(row);
+                body = body.children(list.iter().enumerate().map(|(n, ep)| {
+                    let current = now == Some((ep.season, ep.episode));
+                    episode_line(s, &page.card, ep, current, current || n == 0, short)
+                }));
+            } else {
+                // Of a long season only the rows near the screen are built (`episodes`); `take_player_title` goes to the playing one's.
+                let (list, card) = (std::rc::Rc::new(list), page.card.clone());
+                let keys = list.clone();
+                body = body.child(col().key(format!("episode-rows-{}-{}", list[0].season, list.len())).w_full().gap(2.0).growth(GrowthSpec::default())
+                    .virtual_fill(rune::VirtualFill::Eager)
+                    .virtual_rows(list.len(), if on_tv() { if short { 47.0 } else { 60.0 } } else if short { 51.0 } else { 71.0 },
+                        move |_: &State, n| Cow::Owned(format!("ep-{}-{}", keys[n].season, keys[n].episode)),
+                        move |s: &State, n| episode_line(s, &card, &list[n], now == Some((list[n].season, list[n].episode)), false, short)));
             }
             if merged.is_empty() {
                 body = body.child(

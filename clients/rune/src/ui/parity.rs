@@ -283,13 +283,14 @@ fn a_long_season_is_all_there() {
     for e in 2..=25 { assert_eq!(press(&mut long, rune::Key::Down), format!("ep-play-1-{e}")); }
     let r = at(&long, "ep-1-25");
     assert!(r[1] >= 0.0 && r[1] + r[3] <= size().1, "it is on screen: {r:?}");
-    // From the seasons beside them as in a short one. Right goes far down to the cast, and Up straight after it to the last one.
+    // From the seasons beside them as in a short one.
     for (rt, end) in [(&mut short, EPISODES_AT_ONCE as i64), (&mut long, last)] {
         rt.update(|_, tx| { tx.scroll_to_y("page", 0.0); tx.focus_when_shown("season-1", true); });
         frames(rt, 40);
         assert_eq!(press(rt, rune::Key::Down), "ep-play-1-2");
-        assert!(press(rt, rune::Key::Right).starts_with("cast-"));
-        assert_eq!(press(rt, rune::Key::Up), format!("ep-play-1-{end}"));
+        rt.update(|_, tx| { tx.scroll_into_view_in("page", "cast-0"); tx.focus_when_shown("cast-0", true); });
+        frames(rt, 1);
+        assert_eq!(press(rt, rune::Key::Up), format!("ep-play-1-{end}"), "straight after a long way down");
     }
     // Back from an actor's page (`State::back`): the page goes to the cast at once, past all the episodes.
     long.update(|_, tx| { tx.scroll_into_view_in("page", "cast-0"); tx.focus_when_shown("cast-0", true); });
@@ -298,6 +299,95 @@ fn a_long_season_is_all_there() {
     for e in [last - 2, last - 1, last] { assert_eq!(press(&mut long, rune::Key::Down), format!("ep-play-1-{e}")); }
     let below = press(&mut long, rune::Key::Down);
     assert!(below.starts_with("cast-"), "then the cast: {below}");
+}
+
+/// A remote's Right on an episode goes to its Sources, and past the end of the line nowhere: not to the cast, far below.
+#[test]
+fn right_stops_at_the_end_of_an_episode() {
+    if !on_tv() { return; }
+    let mut rt = runtime(|s| {
+        let mut open = library_title(true);
+        let page = open.page.as_mut().unwrap();
+        // The second episode has two copies.
+        page.own = [1, 2, 2, 3].iter().enumerate().map(|(n, &e)| Episode { season: 1, episode: e, media_key: format!("own:{n}"), label: format!("S1 E{e}"), ..Default::default() }).collect();
+        page.details = Some(Details { cast: (0..20).map(|id| crate::model::Person { id, name: format!("An Actor {id}"), ..Default::default() }).collect(), ..Default::default() });
+        s.open.push(open);
+    });
+    rt.update(|_, tx| tx.focus_when_shown("ep-play-1-1", true));
+    frames(&mut rt, 30);
+    let mut go = |key: rune::Key| {
+        std::thread::sleep(std::time::Duration::from_millis(90)); // `tv_arrow_gate` goes by the wall clock
+        rt.key(rune::KeyEvent { key: key.clone(), mods: Default::default() });
+        rt.key_up(rune::KeyEvent { key, mods: Default::default() });
+        frames(&mut rt, 20);
+        rt.core().focused_key().unwrap_or_default().to_string()
+    };
+    use rune::Key::{Down, Left, Right};
+    assert_eq!([Right, Down, Right, Right, Left, Down, Right].map(&mut go),
+        ["ep-play-1-1", "ep-play-1-2", "ep-sources-1-2", "ep-sources-1-2", "ep-play-1-2", "ep-play-1-3", "ep-play-1-3"]);
+    assert!(go(Down).starts_with("cast-"), "and Down still leaves them");
+}
+
+/// The player's episodes of a long season are built near the screen only. They look as a short season's do, a remote starts on
+/// the one that's playing, in sight, and gets to the others.
+#[test]
+fn the_players_episodes_of_a_long_season_are_all_there() {
+    let most = EPISODES_AT_ONCE as i64;
+    let built = |rt: &Runtime<State>| (1..=400).filter(|e| rt.presented(&format!("ep-1-{e}")).is_some()).count();
+    let (mut short, mut long) = (episodes_open(most, 3, false), episodes_open(400, 3, false));
+    for rt in [&mut short, &mut long] { frames(rt, 30); }
+    assert_eq!(built(&short), most as usize);
+    assert!(built(&long) < most as usize, "{} built", built(&long));
+    for e in 1..=4 { let key = format!("ep-1-{e}"); assert_eq!(at(&short, &key).map(f32::round), at(&long, &key).map(f32::round), "{key}"); }
+    assert_eq!(short.core().focused_key(), long.core().focused_key());
+    let press = |rt: &mut Runtime<State>, key: rune::Key| {
+        rt.key(rune::KeyEvent { key: key.clone(), mods: Default::default() });
+        rt.key_up(rune::KeyEvent { key, mods: Default::default() });
+        frames(rt, 12);
+        rt.core().focused_key().unwrap_or_default().to_string()
+    };
+    for (count, playing) in [(most, 50), (400, 390), (400, 3)] {
+        let mut rt = episodes_open(count, playing, true);
+        frames(&mut rt, 60);
+        let key = format!("ep-1-{playing}");
+        assert_eq!(rt.core().focused_key().as_deref(), Some(key.as_str()));
+        let (row, list) = (at(&rt, &key), at(&rt, "episode-list"));
+        assert!(row[1] >= list[1] - 1.0 && row[1] + row[3] <= list[1] + list[3] + 1.0, "{key} of {count} is in sight: {row:?} in {list:?}");
+        for e in [playing + 1, playing + 2, playing + 3] { assert_eq!(press(&mut rt, rune::Key::Down), format!("ep-1-{e}")); }
+        for e in [playing + 2, playing + 1, playing] { assert_eq!(press(&mut rt, rune::Key::Up), format!("ep-1-{e}")); }
+    }
+}
+
+/// A show of `count` episodes in one season, with number `at` playing and the player's episodes open.
+fn episodes_open(count: i64, at: i64, keyboard: bool) -> Runtime<State> {
+    let mut rt = runtime(|_| {});
+    rt.update(move |s, _| {
+        s.play(crate::Playing { media_key: format!("ep|p|{at}"), title: "A show".into(), tmdb: Some(7), show: true, season: Some(1), episode: Some(at), ..Default::default() }, vec![]);
+        (s.player_episodes, s.player_episode_season) = (true, Some(1));
+    });
+    frames(&mut rt, 10);
+    let mut page = library_title(true).page.unwrap();
+    page.own = (1..=count).map(|e| Episode { season: 1, episode: e, media_key: format!("own:{e}"), label: format!("S1 E{e}"), name: Some(format!("Day {e}")), overview: Some("They go somewhere, and it isn't what they thought. ".repeat(3)), ..Default::default() }).collect();
+    rt.update(move |s, tx| s.take_player_title(page, keyboard, tx));
+    rt
+}
+
+/// What the player's episodes cost with 24 of them and 400. Run it as `title_page_cost`.
+#[test]
+#[ignore = "a measurement, not a check"]
+fn episodes_panel_cost() {
+    for (count, at) in [(24, 5), (400, 5), (400, 390)] {
+        let mut rt = episodes_open(count, at, true);
+        let timed = |rt: &mut Runtime<State>| { let t = std::time::Instant::now(); rt.frame(FRAME as _); t.elapsed().as_secs_f64() * 1e3 };
+        let first = timed(&mut rt);
+        frames(&mut rt, 60);
+        let mut again: Vec<f64> = (0..20).map(|_| { rt.update(|_, _| {}); timed(&mut rt) }).collect();
+        again.sort_by(f64::total_cmp);
+        println!("PANEL {count} episodes, number {at} playing: opens in a frame of {first:.1} ms, built again {:.2}; {} elements; on {:?} at {:?}", again[10], rt.core().tree.iter_nodes().count(), rt.core().focused_key(), rt.presented(&format!("ep-1-{at}")).map(|r| r.0));
+        crate::tests::held(&mut rt, "down the panel", rune::Key::Down, 3.0);
+        let pointer = { let mut rt = episodes_open(count, at, false); frames(&mut rt, 60); (rt.core().focused_key(), rt.presented(&format!("ep-1-{at}")).map(|r| r.0)) };
+        println!("PANEL with a pointer: {pointer:?}");
+    }
 }
 
 /// What core has at hand is shown, the rest is asked for once, and a page that could not be had is asked for again.

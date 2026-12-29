@@ -6724,32 +6724,33 @@ impl State {
             if !s.play.as_ref().is_some_and(|p| p.item.tmdb == Some(tmdb) && p.item.show) { return; }
             let keyboard = ui::tv_layout() || tx.focus_visible();
             match r {
-                Ok(page) => {
-                    // Land on the playing episode's row (else the selected season's first
-                    // row), mirroring the sheet's autofocus rows; empty keeps Close mounted.
-                    let current = s.play.as_ref().and_then(|p| p.item.season.zip(p.item.episode));
-                    let merged = page.merged();
-                    let in_merged = |se: (i64, i64)| merged.iter().any(|(e, _)| (e.season, e.episode) == se);
-                    let target = current.filter(|se| in_merged(*se))
-                        .or_else(|| {
-                            let season = s.player_episode_season.or_else(|| current.map(|c| c.0))
-                                .or_else(|| merged.first().map(|(e, _)| e.season));
-                            season.and_then(|season| merged.iter().find(|(e, _)| e.season == season))
-                                .map(|(e, _)| (e.season, e.episode))
-                        });
-                    s.player_title = Some(page);
-                    if keyboard {
-                        match target {
-                            Some((season, episode)) => tx.focus_when_shown(format!("ep-{season}-{episode}"), true),
-                            None => tx.focus_when_shown("close-episodes", true),
-                        }
-                    }
-                }
+                Ok(page) => s.take_player_title(page, keyboard, tx),
                 Err(_) => {
                     if keyboard { tx.focus_when_shown("close-episodes", true); }
                 }
             }
         });
+    }
+
+    /// The player's episodes are there. A remote or keyboard lands on the playing one's row, else the first of the season shown.
+    fn take_player_title(&mut self, page: model::TitlePage, keyboard: bool, tx: &mut Tx) {
+        let current = self.play.as_ref().and_then(|p| p.item.season.zip(p.item.episode));
+        let merged = page.merged();
+        let target = current.filter(|se| merged.iter().any(|(e, _)| (e.season, e.episode) == *se)).or_else(|| {
+            let season = self.player_episode_season.or_else(|| current.map(|c| c.0)).or_else(|| merged.first().map(|(e, _)| e.season))?;
+            merged.iter().find(|(e, _)| e.season == season).map(|(e, _)| (e.season, e.episode))
+        });
+        self.player_title = Some(page);
+        if keyboard {
+            match target {
+                Some((season, episode)) => {
+                    let row = format!("ep-{season}-{episode}");
+                    tx.scroll_into_view_in("episode-list", row.clone());
+                    tx.focus_when_shown(row, true);
+                }
+                None => tx.focus_when_shown("close-episodes", true),
+            }
+        }
     }
 
     /// Switches playback to another episode of the show (its own saved position, queue rebuilt).
@@ -10586,6 +10587,27 @@ mod tests {
         }
     }
 
+    /// Holds an arrow for `secs` as a remote does (a repeat every 50 ms, frames at 60 a second by the clock) and says what
+    /// its frames cost.
+    pub(crate) fn held(rt: &mut rune::Runtime<State>, what: &str, key: rune::Key, secs: f64) {
+        let ev = || KeyEvent { key: key.clone(), mods: Default::default() };
+        let (from, views) = (rt.core().focused_key().unwrap_or_default().to_string(), rt.core().commit.view_commits());
+        let (start, mut next, mut cost) = (std::time::Instant::now(), 0.4, Vec::new());
+        rt.key(ev());
+        while start.elapsed().as_secs_f64() < secs {
+            let t = std::time::Instant::now();
+            if start.elapsed().as_secs_f64() >= next { rt.repeat_key(ev()); next += 0.05; }
+            rt.frame(1.0 / 60.0);
+            cost.push(t.elapsed().as_secs_f64() * 1e3);
+            std::thread::sleep(std::time::Duration::from_secs_f64(1.0 / 60.0).saturating_sub(t.elapsed()));
+        }
+        rt.key_up(ev());
+        for _ in 0..30 { rt.frame(1.0 / 60.0); }
+        cost.sort_by(f64::total_cmp);
+        println!("HELD {what}: frame {:.2} ms, one in twenty over {:.2}, worst {:.2}; built {} times in {} frames; {from} -> {}", cost[cost.len() / 2], cost[cost.len() * 19 / 20], cost[cost.len() - 1],
+            rt.core().commit.view_commits() - views, cost.len(), rt.core().focused_key().unwrap_or_default());
+    }
+
     /// What a show's page costs on a TV, in `view` and in the whole frame: the press, its files, TMDB's details, and moving
     /// about it. For three shows: 24 episodes, 400 in twenty seasons, and 400 in one. Run it alone with
     /// `JASKTV_TV=1 cargo test --release title_page_cost -- --ignored --nocapture`.
@@ -10658,6 +10680,11 @@ mod tests {
             for (what, key, presses) in [("along the buttons", rune::Key::Right, 2), ("back along them", rune::Key::Left, 2), ("down into the seasons", rune::Key::Down, 1)] {
                 moves(&mut rt, what, key, presses, &timed);
             }
+            rt.update(|_, tx| { tx.scroll_to_y("page", 0.0); tx.focus_when_shown("ep-play-1-1", true) });
+            for _ in 0..60 { rt.frame(1.0 / 60.0); }
+            held(&mut rt, "down the episodes", rune::Key::Down, 3.0);
+            rt.update(|_, tx| { tx.scroll_to_y("page", 0.0); tx.focus_when_shown("ep-play-1-1", true) });
+            for _ in 0..60 { rt.frame(1.0 / 60.0); }
             for (what, stop, key) in [("down the episodes", "ep-play-1-1", rune::Key::Down), ("up the episodes", "ep-play-1-10", rune::Key::Up), ("along the cast", "cast-0", rune::Key::Right), ("along More like this", "rec-0", rune::Key::Right)] {
                 rt.update(move |_, tx| tx.focus_when_shown(stop, true));
                 for _ in 0..60 { rt.frame(1.0 / 60.0); }
