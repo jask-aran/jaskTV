@@ -16,7 +16,7 @@ use rune::{
 use std::borrow::Cow;
 
 use crate::components::{
-    carousel, carousel_at, carousel_at_keys, carousel_keys, carousel_keys_virtual, downloads_popover, frost, held_strip, glass,
+    carousel, carousel_at, carousel_at_keys, carousel_keys, carousel_keys_virtual, downloads_popover, frost, frost_mark, held_strip, glass,
     glass_circle, glass_circle_in_page, glass_flat, glass_live, glass_live_art, glass_live_available,
     glass_menu, glass_sheet, grid, grid_columns, grid_row, hero_wash_with,
     carousel_round, shelf_goes_round, shelf_virtual_eligible, GLASS, GLASS_REDUCED_TRANSPARENCY,
@@ -759,6 +759,8 @@ pub(crate) fn rotation_carousels_on(s: &State) -> bool { on_tv() && s.prefs.rota
 pub(crate) const CANVAS: u32 = 0x000000;
 const INK: u32 = 0xF4F1ED;
 const DIM: u32 = 0xA6A29E;
+/// The star of what's on the watchlist: the gold of the scores under it.
+const SAVED: u32 = 0xF5C518;
 const SIDEBAR_W: f32 = 218.0;
 /// On a Mac the window's own buttons stand in the top left corner of the page, level with the header, so the sidebar begins
 /// under them, and is narrower with them. In full screen they're gone, and it has the corner. Nothing of the window's is over
@@ -3103,20 +3105,17 @@ fn network_quality_pill(s: &State, card: &Card, overhang: f32, owner: &str) -> O
 fn adorn_img(s: &State, card: &Card, mut img: El, width: f32, radius: f32, adorn: &Adorn, status: Option<&str>, owner: &str) -> El {
     let tv = on_tv();
     let o = adorn.overhang;
-    if adorn.owned && (card.owned || card.mine) {
-        img = img.child(el().pin(Some(if tv { 5.0 } else { 6.0 }), None, None, Some(if tv { 7.0 } else { 8.0 })).size(if tv { tv_metrics::BADGE_CIRCLE } else { 20.0 }, if tv { tv_metrics::BADGE_CIRCLE } else { 20.0 }).radius(if tv { tv_metrics::BADGE_CIRCLE } else { 20.0 } / 2.0).fill(Color::WHITE).center().help("In your library")
-            .child(label("✓", if tv { 10.0 } else { 12.0 }, 800.0, Color::BLACK)));
-    }
-    if adorn.downloaded {
-        let x = if adorn.owned && (card.owned || card.mine) { if tv { 25.0 } else { 30.0 } } else if tv { 5.0 } else { 6.0 };
-        img = img.child(el().pin(Some(x), None, None, Some(if tv { 7.0 } else { 8.0 })).size(if tv { tv_metrics::BADGE_CIRCLE } else { 20.0 }, if tv { tv_metrics::BADGE_CIRCLE } else { 20.0 }).radius(if tv { tv_metrics::BADGE_CIRCLE } else { 20.0 } / 2.0).fill(Color::WHITE).center().help("Downloaded on this device")
-            .child(icon(&icons::DOWNLOAD, if tv { 11.0 } else { 13.0 }).color(Color::BLACK)));
-    }
-    if adorn.watching {
-        let before = usize::from(adorn.owned && (card.owned || card.mine)) + usize::from(adorn.downloaded);
+    // What it is to you, along its foot: in your library, on this device, being watched.
+    let tick = || label("✓", if tv { 10.0 } else { 12.0 }, 800.0, c(INK));
+    let marks = [
+        (adorn.owned && (card.owned || card.mine), "In your library", tick()),
+        (adorn.downloaded, "Downloaded on this device", icon(&icons::DOWNLOAD, if tv { 11.0 } else { 13.0 }).color(c(INK))),
+        (adorn.watching, "You're watching this", icon(&icons::PLAY, if tv { 9.0 } else { 11.0 }).color(c(INK))),
+    ];
+    for (n, (_, help, mark)) in marks.into_iter().filter(|m| m.0).enumerate() {
         let (first, step, size) = if tv { (5.0, 20.0, tv_metrics::BADGE_CIRCLE) } else { (6.0, 24.0, 20.0) };
-        img = img.child(el().pin(Some(first + step * before as f32), None, None, Some(if tv { 7.0 } else { 8.0 })).size(size, size).radius(size / 2.0).center().fill(Color::WHITE)
-            .child(icon(&icons::PLAY, if tv { 9.0 } else { 11.0 }).color(Color::BLACK)));
+        img = img.child(frost_mark(el().pin(Some(first + step * n as f32), None, None, Some(if tv { 7.0 } else { 8.0 })).size(size, size).radius(size / 2.0).center())
+            .help(help).child(mark));
     }
     if adorn.downloading {
         img = img.child(frost(el().absolute(-o, -o).size(if tv { tv_metrics::BADGE_CIRCLE_DL } else { 22.0 }, if tv { tv_metrics::BADGE_CIRCLE_DL } else { 22.0 }).radius(if tv { tv_metrics::BADGE_CIRCLE_DL } else { 22.0 } / 2.0).center())
@@ -3154,15 +3153,13 @@ fn card_watchlist_action(s: &State, card: &std::rc::Rc<Card>, key: &str) -> El {
     // On TV the star is pointer-only: every focus stop must be its own non-nested target, and
     // Add/Remove Watchlist lives in the long-press context menu. Desktop keyboard keeps it.
     el().key(format!("{key}-watchlist-action")).size(if on_tv() { tv_metrics::CARD_STAR } else { 26.0 }, if on_tv() { tv_metrics::CARD_STAR } else { 26.0 }).radius(if on_tv() { tv_metrics::CARD_STAR } else { 26.0 } / 2.0).center()
-        .hover_fill(white(0.2))
         .no_focus_ring()
         .cursor(Cursor::Pointer).press_on_return().disabled(busy).tv()
         .focusable(!on_tv())
         .help(if s.watchlist_pending { "Saving…" } else if s.library.is_none() { "Loading watchlist…" } else if saved { "Remove from Watchlist" } else { "Add to Watchlist" })
         .on_press(move |s: &mut State| s.toggle_watchlist((*target).clone()))
-        // A larger dark star behind it keeps it readable on a bright poster, without a circle.
-        .child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center().child(icon(&icons::STAR_FILLED, if on_tv() { 18.0 } else { 22.0 }).color(black(0.55))))
-        .child(icon(if saved { &icons::STAR_FILLED } else { &icons::STAR }, if on_tv() { 14.5 } else { 18.0 }).color(c(INK)))
+        .child(if saved { icon(&icons::STAR_FILLED, if on_tv() { 14.5 } else { 18.0 }).color(c(SAVED)) }
+            else { icon(&icons::STAR_FILLED, if on_tv() { 14.5 } else { 18.0 }).color(c(0x9A9691)).group_color(c(0xD0CBC5)) })
 }
 
 /// The scores under a card ("TMDB 7.4  IMDb 7.9") as one text: a row of cards is built while the page scrolls, and
@@ -3388,7 +3385,8 @@ fn media_card(s: &State, card: &Card, width: f32, key: String, line: Option<&str
         CardKind::Watching(_) => (tv_metrics::PAIR_GAP, tv_metrics::CARD_GAP),
         _ => (tv_metrics::CARD_GAP, tv_metrics::CARD_GAP),
     };
-    let mut details = col().key(key.clone()).w(width).pt(top).cursor(Cursor::Pointer).group_scale(card_paint_grow_badged(s, width, shelf_rotating, badge_left, badge_right, gap_left, gap_right))
+    let grown = card_paint_grow_badged(s, width, shelf_rotating, badge_left, badge_right, gap_left, gap_right);
+    let mut details = col().key(key.clone()).w(width).pt(top).cursor(Cursor::Pointer).group_scale(grown)
         .help(watching.and_then(|item| item.episode_name.clone()).filter(|n| !n.trim().is_empty()).unwrap_or_else(|| card.title.clone()))
         .child(img);
     // A Continue card gets its two press areas below instead of this whole-card one.
@@ -3510,14 +3508,17 @@ fn media_card(s: &State, card: &Card, width: f32, key: String, line: Option<&str
             if still_slots() { tx.live_only(); }
         })
         .child(details);
+    // The buttons over it, which are no part of the card's own press area.
+    let mut buttons = Vec::new();
     if can_save {
-        surface = surface.child(card_watchlist_action(s, &target, &key)
-            .pin(None, Some(top + height - if tv { 29.0 } else { 34.0 }), Some(if tv { 5.0 } else { 6.0 }), None));
+        // Its middle level with the marks' on the other side, and as far in.
+        let (star, middle, side) = if tv { (tv_metrics::CARD_STAR, 7.0 + tv_metrics::BADGE_CIRCLE / 2.0, 5.0 + tv_metrics::BADGE_CIRCLE / 2.0) } else { (26.0, 18.0, 16.0) };
+        buttons.push(card_watchlist_action(s, &target, &key).pin(None, Some(top + height - middle - star / 2.0), Some(side - star / 2.0), None));
     }
     if let Some(item) = watching {
         if !item.identity.is_empty() {
             let target = std::rc::Rc::new((*item).clone());
-            surface = surface.child(el().key(format!("{key}-remove")).pin(None, None, Some(if tv { 10.0 } else { 12.0 }), Some(if tv { 10.0 } else { 12.0 })).size(if tv { 24.0 } else { 28.0 }, if tv { 24.0 } else { 28.0 }).radius(if tv { 12.0 } else { 14.0 })
+            buttons.push(el().key(format!("{key}-remove")).pin(None, None, Some(if tv { 10.0 } else { 12.0 }), Some(if tv { 10.0 } else { 12.0 })).size(if tv { 24.0 } else { 28.0 }, if tv { 24.0 } else { 28.0 }).radius(if tv { 12.0 } else { 14.0 })
                 .fill(black(0.46)).hover_fill(black(0.85)).center().cursor(Cursor::Pointer)
                 .no_focus_ring()
                 .help("Remove from Continue watching").press_on_return().tv().focusable(!on_tv())
@@ -3580,9 +3581,9 @@ fn media_card(s: &State, card: &Card, width: f32, key: String, line: Option<&str
         if !item.identity.is_empty() || downloaded || downloading {
             let mut tail = row().key(format!("{key}-tail")).pin(None, None, Some(if tv { 9.0 } else { 10.0 }), Some(if tv { 9.0 } else { 10.0 })).gap(if tv { 5.0 } else { 6.0 }).items_center();
             if downloaded || downloading {
-                tail = tail.child(el().size(if tv { 19.0 } else { 22.0 }, if tv { 19.0 } else { 22.0 }).radius(if tv { 9.5 } else { 11.0 }).fill(Color::WHITE).center()
+                tail = tail.child(frost_mark(el().size(if tv { 19.0 } else { 22.0 }, if tv { 19.0 } else { 22.0 }).radius(if tv { 9.5 } else { 11.0 })).center()
                     .help(if downloaded { "Downloaded on this device" } else { "Downloading" })
-                    .child(icon(&icons::DOWNLOAD, if tv { 11.0 } else { 13.0 }).color(Color::BLACK)));
+                    .child(icon(&icons::DOWNLOAD, if tv { 11.0 } else { 13.0 }).color(c(INK))));
             }
             if !item.identity.is_empty() {
                 let remove = std::rc::Rc::new((*item).clone());
@@ -3593,8 +3594,14 @@ fn media_card(s: &State, card: &Card, width: f32, key: String, line: Option<&str
                     .on_press(move |s: &mut State| s.remove_watching((*remove).clone()))
                     .child(icon(&icons::CLOSE, if tv { 12.0 } else { 14.0 }).color(Color::WHITE)));
             }
-            surface = surface.child(tail);
+            buttons.push(tail);
         }
+    }
+    // In a layer of the card's size that grows as it does, they stay where they are on the picture. Not on a TV or a phone,
+    // where a second thing that grows is a second layer for every card.
+    if still_slots() { surface = surface.children(buttons); }
+    else if !buttons.is_empty() {
+        surface = surface.child(el().key("over").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).group_scale(grown).children(buttons));
     }
     // Reserve the scaled card's margin in its own layout slot. Non-rotating off TV: the
     // horizontal padding appears only while focused/hovered, so neighbours slide aside

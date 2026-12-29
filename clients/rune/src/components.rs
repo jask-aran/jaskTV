@@ -341,6 +341,14 @@ pub fn frost(e: El) -> El {
     e.gradient(white(0.16), black(0.38)).border_gradient(1.0, white(0.45), white(0.12))
 }
 
+/// [`frost`] for the small round marks along a poster's foot: the picture blurred behind them, without the rim. Where a
+/// badge isn't blurred (a TV, a phone, plain glass) it is one flat shape, the cheapest there is.
+pub fn frost_mark(e: El) -> El {
+    let plain = reduced_transparency() || GLASS.load(std::sync::atomic::Ordering::Relaxed) == 2 || cfg!(target_os = "android")
+        || (crate::ui::on_tv() && !TV_ON_WEBSITE) || crate::ui::phone_layout();
+    if plain { e.fill(black(0.5)) } else { e.backdrop_blur(BackdropBlur::new(8.0).saturate(1.4).brightness(0.85)).fill(black(0.22)) }
+}
+
 /// The page's solid backing behind a hero, `height` tall, fading out over the 96 points below it: the dithered
 /// background shows only from the first line of content under the hero, never behind its art.
 pub fn hero_wash(height: f32) -> El { hero_wash_with(c(crate::ui::CANVAS), height) }
