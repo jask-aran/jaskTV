@@ -9194,7 +9194,12 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
             }
         });
     let picture = move || {
-        el().key("video")
+        let e = el().key("video");
+        // Two quick ones: a computer's window fills the screen or leaves it, a phone skips ten seconds on the side tapped.
+        let e = if phone { e.on_double_press(move |s: &mut State, tx: &mut Tx| if let Some(at) = tx.press_point() { s.tapped_twice(at.window_x / w.max(1.0)); }) }
+            else if desktop_layout() { e.on_double_press(|s: &mut State, tx: &mut Tx| { tx.instant(); s.set_full_screen(!s.fullscreen, tx); }) }
+            else { e };
+        e
             .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
             .cursor(if shown {
                 Cursor::Default

@@ -7061,6 +7061,18 @@ impl State {
         p.error = None;
     }
 
+    /// Two quick taps on a phone's picture, `across` of the way over it: ten seconds back at the left, on at the right, and
+    /// nothing in the middle. The bar shows for a moment to say where that is; each tap turned the controls on or off.
+    pub(crate) fn tapped_twice(&mut self, across: f32) {
+        let step = if across < 0.35 { -10.0 } else if across > 0.65 { 10.0 } else { return };
+        let Some(p) = &mut self.play else { return };
+        if p.is_live() && p.live_span(self.clock).is_none() { return; }
+        p.tv_controls_hidden = false;
+        let to = p.time() + step;
+        self.seek_to(to);
+        if let Some(p) = &mut self.play { p.shown_until = self.clock + 1.5; }
+    }
+
     /// To what is being sent now, and playing.
     pub fn go_live(&mut self) {
         if self.play.as_ref().is_some_and(Play::is_past) { return self.back_to_live(); }

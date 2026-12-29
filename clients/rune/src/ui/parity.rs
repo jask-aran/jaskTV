@@ -31,6 +31,47 @@ fn click(rt: &mut Runtime<State>, (x, y): (f32, f32)) {
     frames(rt, 2);
 }
 
+fn film() -> Runtime<State> {
+    let mut rt = runtime(|_| {});
+    rt.update(|s, _| {
+        s.play(crate::Playing { media_key: "movie|p|1".into(), title: "A film".into(), start: Some(600_000), ..Default::default() }, vec![]);
+        s.play.as_mut().unwrap().duration = 6000.0;
+        s.seek_to(600.0);
+    });
+    frames(&mut rt, 5);
+    rt
+}
+
+/// Two quick presses on the picture: a computer's window fills the screen and leaves it again, a phone skips ten seconds on
+/// the side they were on. A remote has its arrows for both.
+#[test]
+fn two_presses_on_the_picture() {
+    let (w, h) = size();
+    let mut rt = film();
+    let twice = |rt: &mut Runtime<State>, x: f32| { click(rt, (w * x, h * 0.3)); click(rt, (w * x, h * 0.3)); frames(rt, 40) };
+    let time = |rt: &Runtime<State>| rt.state.play.as_ref().unwrap().time().round();
+    if desktop_layout() {
+        let playing = rt.state.play.as_ref().unwrap().playing();
+        twice(&mut rt, 0.5);
+        assert!(rt.state.fullscreen);
+        assert_eq!(rt.state.play.as_ref().unwrap().playing(), playing, "paused and played on");
+        twice(&mut rt, 0.5);
+        assert!(!rt.state.fullscreen);
+        return;
+    }
+    if on_tv() { return; }
+    assert_eq!(time(&rt), 600.0);
+    twice(&mut rt, 0.9);
+    assert_eq!(time(&rt), 610.0, "on at the right");
+    assert!(rt.presented("seek").is_some(), "and the bar says where that is");
+    twice(&mut rt, 0.1);
+    twice(&mut rt, 0.1);
+    assert_eq!(time(&rt), 590.0, "back at the left");
+    twice(&mut rt, 0.5);
+    assert_eq!(time(&rt), 590.0, "nothing in the middle");
+    assert!(!rt.state.fullscreen);
+}
+
 /// Nothing a finger presses is lower than 44 points on the library's page, a menu of its and in Settings.
 #[test]
 fn a_finger_has_room() {
