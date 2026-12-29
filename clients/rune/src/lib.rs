@@ -4794,6 +4794,16 @@ impl State {
         (filterable.lib_counts, sorted.cards)
     }
 
+    /// What you're in the middle of, among the likeliest of the titles found: it is shown as what it is, with where you are,
+    /// and goes on from there.
+    pub(crate) fn search_going(&self) -> Vec<&Watching> {
+        /// Further down, it isn't what was looked for.
+        const LIKELY: usize = 12;
+        if self.search_type != ui::FIND_ALL || self.search_scope != 0 { return Vec::new(); }
+        let likely = self.results.iter().flatten().take(LIKELY);
+        likely.filter_map(|c| self.watching.iter().find(|w| w.card.show == c.show && (w.card.key == c.key || c.tmdb.is_some() && w.card.tmdb == c.tmdb))).collect()
+    }
+
     /// The search page's filtered titles (scope/type chips), cached per results revision and chip selection: the first
     /// `n`, or with `rest` those after them. Result order is preserved.
     pub(crate) fn search_listing(&self, n: usize, rest: bool) -> std::rc::Rc<[Card]> {
@@ -4806,7 +4816,10 @@ impl State {
             show_anime: false, show_nsfw: false, match_all: false, genres: Vec::new(),
         };
         self.listing(key, || {
-            let idx = compute_search(source, scope, ty);
+            let mut idx = compute_search(source, scope, ty);
+            // Those have a card of their own over these.
+            let going: Vec<(bool, Option<i64>, &str)> = self.search_going().iter().map(|w| (w.card.show, w.card.tmdb, w.card.key.as_str())).collect();
+            if !going.is_empty() { idx.retain(|&i| { let c = &source[i as usize]; !going.iter().any(|(show, tmdb, key)| *show == c.show && (*key == c.key || c.tmdb.is_some() && *tmdb == c.tmdb)) }); }
             let (skip, take) = if rest { (n, usize::MAX) } else { (0, n) };
             ListingPayload::cards(idx.iter().skip(skip).take(take).map(|&i| source[i as usize].clone()).collect())
         }).cards
@@ -9413,7 +9426,7 @@ fn on_key_inner(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if matches!(&ev.key, Key::Escape) && s.pin_entry.take().is_some() { return true; }
     // From the results to the keys, and from the keys out of the search. A menu or panel over them closes first.
     if matches!(&ev.key, Key::Escape) && ui::tv_finding(s) && s.play.is_none() && s.tv_context.is_none() && s.menu.is_none() && !s.downloads_open && !s.syncing_open && !s.account_open && !s.files_open() && !s.asking() {
-        if tx.focused().is_some_and(|k| k.starts_with("found-") || k.starts_with("search-") || k.starts_with("cast-")) { tx.focus("kb-a", true); } else { s.leave_tv_search(tx); }
+        if tx.focused().is_some_and(|k| !k.starts_with("kb-") && !k.starts_with("tv-kb") && !k.starts_with("nav-")) { tx.focus("kb-a", true); } else { s.leave_tv_search(tx); }
         return true;
     }
     if matches!(&ev.key, Key::Escape) && s.tv_typing() {

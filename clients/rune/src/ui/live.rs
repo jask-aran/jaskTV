@@ -1479,6 +1479,26 @@ mod tests {
         s.searched = s.query.text.clone();
     }
 
+    /// A show you're in the middle of is found as that, with its episode, and not a second time among the posters.
+    #[test]
+    fn a_search_finds_what_you_are_watching_as_that() {
+        let mut rt = runtime(View::Sport, if on_tv() { (960.0, 540.0) } else if compact() { (412.0, 900.0) } else { (1400.0, 900.0) }, |_| {});
+        rt.update(|s, _| {
+            s.dest = Dest::Home;
+            s.query = rune::TextEdit::new("film");
+            found_things(s);
+            let card = s.results.as_ref().unwrap()[2].clone();
+            // The same title under another key, as a file of your own is.
+            s.watching = vec![Watching { key: "w".into(), identity: "w".into(), card: crate::Card { key: "own:2".into(), ..card }, name: "Film 2".into(), detail: Some("S3 E5".into()), progress: 0.4, ..Default::default() }];
+        });
+        for _ in 0..30 { rt.frame(1.0 / 60.0); }
+        let key = watching_key(&rt.state.watching[0], 0);
+        let top = |k: &str| rt.presented(k).map(|r| r.0[1]);
+        let going = top(&format!("{key}-episode")).or_else(|| top(&format!("{key}-poster"))).or_else(|| top(&key)).expect("its own card");
+        assert!(going < top("search-0-movie:0").expect("the other films"), "over the others");
+        assert!(rt.presented("search-1-movie:1").is_some() && rt.presented("search-2-movie:2").is_none(), "and only there");
+    }
+
     /// Ctrl+F is the search box, from any page.
     #[test]
     fn ctrl_f_goes_to_the_search() {

@@ -2884,7 +2884,8 @@ fn first_found(s: &State) -> Option<String> {
         "people" if !s.found.people.is_empty() => Some("cast-0".to_string()),
         _ => None,
     };
-    let title = || s.search_listing(1, false).first().map(|x| format!("search-0-{}", x.key));
+    let title = || s.search_going().first().map(|w| format!("{}-episode", watching_key(w, 0)))
+        .or_else(|| s.search_listing(1, false).first().map(|x| format!("search-0-{}", x.key)));
     match s.search_type {
         FIND_CHANNELS => row("channels"), FIND_GAMES => row("games"), FIND_PEOPLE => row("people"),
         FIND_ALL if s.search_scope == 0 => s.found.order.iter().map(String::as_str).chain(["people"]).find_map(|k| if k == "titles" { title() } else { row(k) }).or_else(title),
@@ -4988,17 +4989,25 @@ fn search_page(s: &State, w: f32) -> El {
         _ => None,
     } };
     let grid_words = "Nothing matches these filters.";
+    let going = s.search_going();
     match s.search_type {
         FIND_CHANNELS => page.child(one("channels").unwrap_or_else(|| words(grid_words.into()))),
         FIND_GAMES => page.child(one("games").unwrap_or_else(|| words(grid_words.into()))),
         FIND_PEOPLE => page.child(one("people").unwrap_or_else(|| words(grid_words.into()))),
-        FIND_ALL if s.search_scope == 0 && games + channels + people > 0 => {
+        FIND_ALL if s.search_scope == 0 && games + channels + people + going.len() > 0 => {
             // Enough to see the likeliest without scrolling past them to the rest.
             let first = grid_columns(w - (right_pad() - content_inset())).0 * if on_tv() || desktop_layout() { 1 } else { 2 };
             let (top, rest) = (s.search_listing(first, false), s.search_listing(first, true));
             for kind in s.found.order.iter().map(String::as_str).chain(["people"]) {
-                if kind != "titles" { page = page.children(one(kind)); }
-                else if !top.is_empty() { page = page.child(col().w_full().gap(8.0).child(el().pl(inset).pr(right_pad()).child(section_title("Films and shows"))).child(card_grid(s, top.clone(), w, "search"))); }
+                if kind != "titles" { page = page.children(one(kind)); continue; }
+                if !going.is_empty() {
+                    let each = watch_width(w);
+                    let line = "found-watching";
+                    let keys = going.iter().enumerate().map(|(n, item)| format!("{}-poster", watching_key(item, n))).collect();
+                    let cards = going.iter().enumerate().map(|(n, item)| continue_card(s, item, each, watching_key(item, n), Some(line), false)).collect();
+                    page = page.child(col().key(line).w_full().gap(8.0).child(el().pl(inset).pr(right_pad()).child(section_title("Continue watching"))).child(carousel_keys(s, "found-watching-row".into(), keys, cards)));
+                }
+                if !top.is_empty() { page = page.child(col().w_full().gap(8.0).child(el().pl(inset).pr(right_pad()).child(section_title("Films and shows"))).child(card_grid(s, top.clone(), w, "search"))); }
             }
             if !rest.is_empty() { page = page.child(col().w_full().gap(8.0).child(el().pl(inset).pr(right_pad()).child(section_title("More films and shows"))).child(card_grid(s, rest, w, "search-more"))); }
             page
