@@ -5551,7 +5551,9 @@ fn title_growth_slot(s: &State, key: &str, est_width: f32, button: El) -> El {
     } else {
         0.0
     };
-    let slot = el().key(format!("{key}-slot")).pl(pad_x).pr(pad_x).pt(pad_y).pb(pad_y)
+    // The first one stands at the page's edge with the words over and under it: it grows into the margin, which has the room.
+    let pad_l = if on_tv() && key == "play" { 0.0 } else { pad_x };
+    let slot = el().key(format!("{key}-slot")).pl(pad_l).pr(pad_x).pt(pad_y).pb(pad_y)
         .motion(rune::Spring::new(0.08, 0.0)).frame_motion(grow_curve);
     let slot = if on_tv() { slot } else { slot.animate_layout() };
     slot.child(button)
