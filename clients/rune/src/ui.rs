@@ -5107,7 +5107,8 @@ fn library_downloads(s: &State, w: f32) -> El {
             poster: rep.and_then(|d| d.poster.clone()), tmdb: *tmdb, show: *show,
             year: rep.and_then(|d| d.year.map(|y| y as i64)), ..Default::default()
         };
-        let detail = if *show { format!("{finished} episode{} downloaded", if finished == 1 { "" } else { "s" }) } else { String::new() };
+        // Under "Downloads on this device": with the word again it took two lines on a TV and was cut short on a phone.
+        let detail = if *show { format!("{finished} episode{}", if finished == 1 { "" } else { "s" }) } else { String::new() };
         media_card(s, &card, width, format!("dl-done-{n}"), Some("library-downloads"), CardOpts {
             kind: CardKind::Poster,
             adorn: Adorn { rank: false, downloaded: true, ..Adorn::default() },
@@ -5551,7 +5552,9 @@ fn title_growth_slot(s: &State, key: &str, est_width: f32, button: El) -> El {
     } else {
         0.0
     };
-    let slot = el().key(format!("{key}-slot")).pl(pad_x).pr(pad_x).pt(pad_y).pb(pad_y)
+    // The first one stands at the page's edge with the words over and under it: it grows into the margin, which has the room.
+    let pad_l = if on_tv() && key == "play" { 0.0 } else { pad_x };
+    let slot = el().key(format!("{key}-slot")).pl(pad_l).pr(pad_x).pt(pad_y).pb(pad_y)
         .motion(rune::Spring::new(0.08, 0.0)).frame_motion(grow_curve);
     let slot = if on_tv() { slot } else { slot.animate_layout() };
     slot.child(button)
@@ -8219,6 +8222,13 @@ fn player_time_width(text: &str, size: f32) -> f32 {
     ((em * size + 6.0) * 2.0).ceil() / 2.0
 }
 
+/// What the Play/Pause pill says. Where it failed, pressing it tries again (`Play::toggle`), and while the ring turns there
+/// is nothing to play yet.
+fn pause_face(failed: bool, playing: bool, waiting: bool) -> (Option<&'static rune::Icon>, &'static str) {
+    if failed { (Some(&icons::RETRY), "Retry") } else if playing { (Some(&icons::PAUSE), "Pause") }
+    else if waiting { (None, "Loading") } else { (Some(&icons::PLAY), "Play") }
+}
+
 /// Widest TV Play/Pause pill in the row: the "Pause" label at the TV pill tokens
 /// (22pt icon, 6pt gap, 13.5pt label, 12/17pt side padding, border) measures 97pt.
 const PLAYER_TV_PAUSE_W: f32 = 97.0;
@@ -8814,6 +8824,12 @@ fn aspect_box_shows_all_or_covers() {
 #[cfg(test)]
 mod tv_player_row_tests {
     use super::{desktop_dense_plan, desktop_dense_plan_width, player_row_density, player_time_width, tv_metrics};
+
+    #[test]
+    fn the_pause_pill_says_what_it_does() {
+        let says = |failed, playing, waiting| super::pause_face(failed, playing, waiting).1;
+        assert_eq!([says(true, false, true), says(false, true, true), says(false, false, true), says(false, false, false)], ["Retry", "Pause", "Loading", "Play"]);
+    }
 
     /// A TV's row is the desktop's, less the volume slider, at every length a film or episode comes in.
     #[test]
@@ -9588,6 +9604,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
     if centre && !panels_any && p.error.is_none() && p.waits.is_none() {
         root = root.child(centre_transport(p, playing, phone, span.is_some()));
     }
+    let (face, word) = pause_face(p.error.is_some(), playing, p.waits.is_some() || p.loading() || p.stalled() || p.finding);
     let mut buttons = if centre { buttons } else { buttons.child(
         row()
             .key("pause")
@@ -9612,11 +9629,9 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
                     p.shown_until = s.clock + 3.0;
                 }
             })
-            .child(
-                icon(if playing { &icons::PAUSE } else { &icons::PLAY }, if phone { 20.0 } else if tv { tv_metrics::PLAYER_PILL_ICON } else { 26.0 }).color(Color::WHITE),
-            )
+            .children(face.map(|face| icon(face, if phone { 20.0 } else if tv { tv_metrics::PLAYER_PILL_ICON } else { 26.0 }).color(Color::WHITE)))
             .child(label(
-                if playing { "Pause" } else { "Play" },
+                word,
                 if phone { 14.0 } else if tv { tv_metrics::PLAYER_PILL_LABEL } else { 15.0 },
                 600.0,
                 Color::WHITE,
@@ -11255,7 +11270,7 @@ fn text_field(edit: &rune::TextEdit, key: &'static str, hint: &str, pick: fn(&mu
             .tv().on_press(move |s: &mut State| s.open_tv_keyboard(key))
             .child(label(shown, tv_metrics::CONTROL_LABEL, if edit.text.is_empty() { 400.0 } else { 500.0 }, if edit.text.is_empty() { c(0x8A8A8A) } else { Color::WHITE })
                 .truncate().grow(1.0).shrink())
-            .child(icon(&icons::GEAR, 14.5).color(white(0.55)));
+            .child(icon(&icons::PENCIL, 14.5).color(white(0.55)));
     }
     row().grow(1.0).shrink().min_w(0.0).h(44.0).radius(12.0).px(14.0).items_center()
         .fill(white(0.06)).border(1.0, white(0.12)).cursor(Cursor::Text)

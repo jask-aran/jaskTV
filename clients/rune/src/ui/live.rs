@@ -20,7 +20,7 @@ use feed::*;
 // By name: the library has a Card too, and two globs with one name are neither.
 use feed::Card;
 use parts::*;
-pub(crate) use parts::{header_tabs, tabs};
+pub(crate) use parts::{header_tabs, read_logo, tabs, LOGO_EDGE};
 pub(crate) use player::{moving_on, on_now_open, opening, player_strip, recorded, from_start, changes, player_title, ways_out};
 pub(crate) use streams::Offer;
 pub(super) use streams::sheet;
@@ -769,9 +769,9 @@ fn station_row(s: &State, i: usize, width: f32, side: f32) -> El {
         // Inside its edge: it and the star touch.
         .stop().focus_ring(2.0, -2.0, Color::WHITE).on_press(move |s: &mut State| s.tune(i));
     station = holds(station, &format!("station-{}", ch.key), Offer::stream(&ch.key, &ch.name));
-    if let Some(img) = ch.logo.as_ref().and_then(|url| s.images.get(&s.handle, &fitted(url.clone(), 48.0))) {
+    if let Some((img, url)) = ch.logo.as_ref().and_then(|url| { let url = fitted(url.clone(), 48.0); Some((s.images.get(&s.handle, &url)?, url)) }) {
         let logo = if small { 28.0 } else { 38.0 };
-        station = station.child(el().size(logo, logo).pixels_fit(img.pixels(), SurfaceFit::Fit));
+        station = station.child(parts::logo(el().size(logo, logo), &url, &img));
     }
     let station = station.child(
         label(&ch.name, if small { 11.5 } else { 13.0 }, 600.0, c(INK))
@@ -1123,8 +1123,8 @@ pub(super) fn now_pill(t: i64) -> El { el().w(50.0).h(21.0).radius(11.0).center(
 
 /// A channel's logo; a plain screen in its place where it has none.
 fn logo(s: &State, ch: &Channel, size: f32) -> El {
-    match ch.logo.as_ref().and_then(|url| s.images.get(&s.handle, &fitted(url.clone(), size))) {
-        Some(img) => el().size(size, size).pixels_fit(img.pixels(), SurfaceFit::Fit),
+    match ch.logo.as_ref().and_then(|url| { let url = fitted(url.clone(), size); Some((s.images.get(&s.handle, &url)?, url)) }) {
+        Some((img, url)) => parts::logo(el().size(size, size), &url, &img),
         None => el().size(size, size).center().child(icon(&icons::LIVE, size * 0.5).color(white(0.35))),
     }
 }
@@ -1846,6 +1846,36 @@ mod tests {
         assert_eq!(of(&[(black, 400), (white, 100), (clear, 500)]), Some(false));
         assert_eq!(of(&[(red, 500), (clear, 500)]), None);
         assert_eq!(of(&[(black, 900), (white, 100)]), None, "it has its own background");
+    }
+
+    /// The black turns white with its edges, navy a blue that shows, and a colour stays.
+    #[test]
+    fn a_dark_logo_is_lightened() {
+        let of = |p: [u8; 4]| { let mut p = p.to_vec(); lighten(&mut p); [p[0], p[1], p[2], p[3]] };
+        assert_eq!(of([0, 0, 0, 255]), [255, 255, 255, 255]);
+        assert_eq!(of([60, 60, 60, 90]), [195, 195, 195, 90], "its see-through edge");
+        assert_eq!(of([220, 20, 30, 255]), [220, 20, 30, 255]);
+        let navy = of([0, 32, 78, 255]);
+        assert!(navy[2] > 240 && navy[1] > 120 && navy[0] < navy[1], "{navy:?}");
+    }
+
+    /// Read from the file as it comes: a picture's pixels are gone once it is on the graphics card, and black logos stayed black.
+    #[test]
+    fn a_logo_is_read_as_it_comes() {
+        let png = |ink: [u8; 4]| {
+            let mut img = ::image::RgbaImage::from_pixel(40, 20, ::image::Rgba([0, 0, 0, 0]));
+            for x in 5..25 { for y in 5..15 { img.put_pixel(x, y, ::image::Rgba(ink)); } }
+            let mut out = Vec::new();
+            img.write_to(&mut std::io::Cursor::new(&mut out), ::image::ImageFormat::Png).unwrap();
+            out
+        };
+        let club = net::url("/img/espn/club.png#96");
+        read_logo("https://logos.example/black.png#96", 96, &png([0, 0, 0, 255]));
+        read_logo("https://logos.example/red.png#96", 96, &png([220, 20, 30, 255]));
+        read_logo(&club, 96, &png([0, 0, 0, 255]));
+        read_logo("https://logos.example/broken.png#96", 96, b"not a picture");
+        for _ in 0..2 { assert!(matches!(logo_look("https://logos.example/black.png#96"), LogoLook::White(_)), "and it's remembered"); }
+        for plain in ["https://logos.example/red.png#96", club.as_str(), "https://logos.example/broken.png#96"] { assert!(matches!(logo_look(plain), LogoLook::Plain), "{plain}"); }
     }
 
     /// The open game's card: its numbers and the whole table beside the score, and every stream under them.

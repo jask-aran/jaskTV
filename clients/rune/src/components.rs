@@ -95,6 +95,10 @@ fn unblurred_tint_alpha(tint: f32, clear: bool) -> f32 {
     (base + if clear { 0.34 } else { 0.30 }).clamp(0.0, 0.92)
 }
 
+/// The fill of a menu or sheet on a TV. With no blur under it, what it covers stays sharp: at the .85 the tint gave, the
+/// title page's buttons and text could be read through its Sources.
+const UNBLURRED_PANEL_ALPHA: f32 = 0.97;
+
 /// The fill opacity for the phone/flat reduced-transparency sheen/rim material (no TV). Without
 /// blur the fill hides bright art enough for white labels; reduced transparency is stronger
 /// still (0.42 lift, 0.94 cap) while Clear remains visibly lighter.
@@ -217,7 +221,9 @@ fn glass_material_with_fill(e: El, kind: GlassKind, sigma: f32, tint: f32, allow
     // TV (and Android pre-init) keeps its established styling exactly: old sheen/rim and old
     // lifted tint alpha. Phone flat and reduced transparency use the stronger fallback instead.
     if unblurred_glass() {
-        return sheen(e.fill(c(GLASS_TINT).alpha(unblurred_tint_alpha(tint, clear))));
+        // A panel has a fill of its own (`live_fill`) and words on it, over a page of words.
+        let words = live_fill.is_some_and(|(_, a)| a > 0.0);
+        return sheen(e.fill(c(GLASS_TINT).alpha(if words { UNBLURRED_PANEL_ALPHA } else { unblurred_tint_alpha(tint, clear) })));
     }
     if reduced {
         return flat_sheen(e.fill(c(GLASS_TINT).alpha(flat_tint_alpha_for(tint, clear, true))));
