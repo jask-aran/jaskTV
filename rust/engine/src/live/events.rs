@@ -256,8 +256,12 @@ pub struct Wanted {
     places: Vec<String>,
     /// What a guide shortens the sides to: "Sixers v Heat".
     nicknames: Vec<String>,
+    /// Or the rest of their names: "Hobart v Melbourne Stars".
+    towns: Vec<String>,
     /// And their league: "BBL".
     league: Option<String>,
+    /// Which match and day of a series it is, by their numbers: " 2nd test ", " day 4 ".
+    parts: Vec<String>,
     two_sided: bool,
     /// Which of a club's or country's sides it is, for the sports where they share a name. None: the sport has no such.
     squad: Option<Squad>,
@@ -283,7 +287,7 @@ impl Squad {
             under = under.or(years.and_then(|y| y.trim_end_matches('s').parse().ok()).filter(|y| (15..=23).contains(y)));
             last = w;
         }
-        Squad { women: any(&[" women ", " womens ", " ladies ", " w v ", " w vs "]), under }
+        Squad { women: any(&[" women ", " womens ", " ladies ", " w v ", " w vs ", " w t20 "]), under }
     }
 
     fn playing(event: &SportEvent) -> Option<Squad> {
@@ -320,9 +324,25 @@ impl Wanted {
         if nicknames.len() != event.sides.len() {
             nicknames.clear(); // one side is a country, or has no other name
         }
+        let mut towns: Vec<String> = event.sides.iter().filter_map(town).collect();
+        towns.dedup();
+        if nicknames.is_empty() || towns.len() != event.sides.len() {
+            towns.clear();
+        }
         let initials: String = event.league.split_whitespace().filter_map(|w| w.chars().next()).filter(|c| c.is_alphabetic()).collect();
         let league = (initials.chars().count() >= 3).then(|| names::words(&initials));
-        Wanted { groups, places, nicknames, league, two_sided, squad: Squad::playing(event) }
+        // "16th Match (N)" is any league's: only an international says which kind of match it is.
+        let part = |p: &str| names::words(p.split('(').next().unwrap_or(p)).replace(" t20i ", " t20 ");
+        let mut parts: Vec<String> = event.session.iter().flat_map(|s| s.split(" · ")).map(part).collect();
+        if !parts.first().is_some_and(|p| numbered_match().is_match(p)) {
+            parts.clear();
+        }
+        Wanted { groups, places, nicknames, towns, league, parts, two_sided, squad: Squad::playing(event) }
+    }
+
+    /// What a side is also called by a text that names the sport.
+    fn shorter(&self, side: usize) -> impl Iterator<Item = &String> {
+        [&self.places, &self.nicknames, &self.towns].into_iter().filter_map(move |all| all.get(side)).filter(|p| p.len() >= 5)
     }
 
     /// Whether the text says it is another of the sides that share these names: the women's, or an age group's.
@@ -341,6 +361,45 @@ impl Wanted {
         self.league.as_deref().is_some_and(|l| words.trim().trim_start_matches("live ").trim() == l.trim())
     }
 
+    /// Whether a programme that names no sides says it is this match of the series, and this day of it.
+    pub fn is_part(&self, title: &str, about: &str) -> bool {
+        let said = format!("{title}{about}").replace(" t20i ", " t20 ");
+        let women = self.squad.is_some_and(|s| s.women);
+        self.two_sided && !self.parts.is_empty() && self.parts.iter().all(|p| said.contains(p.as_str())) && !self.other_squad(&said) && Squad::of(&said).women == women
+    }
+
+    /// Whether what a guide says of a programme ([`about_words`]) names both sides, close together: "Alpha host Beta",
+    /// "between Alpha and Beta". Told of several games, it's about none of them.
+    pub fn told(&self, title: &str, about: &str, of_sport: bool) -> bool {
+        if !self.in_title(about, of_sport) || self.other_squad(title) {
+            return false;
+        }
+        let words: Vec<&str> = about.split_whitespace().collect();
+        // The side named from a word on, and where its name ends.
+        let side = |at: usize| {
+            let ends = self.groups.iter().enumerate().flat_map(|(i, g)| g.iter().chain(self.shorter(i).filter(|_| of_sport)).map(move |n| (i, n)));
+            let ends = ends.filter(|(_, n)| n.split_whitespace().enumerate().all(|(k, w)| words.get(at + k) == Some(&w)));
+            ends.map(|(i, n)| (at + n.split_whitespace().count(), i)).max()
+        };
+        let versus = |w: &&&str| matches!(**w, "v" | "vs");
+        let (mut found, mut marks, mut from) = (false, 0, 0);
+        for at in 0..words.len() {
+            // Past a name of two words: its second is no side again.
+            let Some((end, one)) = (at >= from).then(|| side(at)).flatten() else { continue };
+            from = end;
+            let next = (end..words.len().min(end + 5)).find_map(|n| side(n).map(|(_, other)| (n, other)));
+            let Some((n, _)) = next.filter(|(_, other)| *other != one) else { continue };
+            let gap = &words[end..n];
+            let between = || at > 0 && matches!(words[at - 1], "between" | "zwischen" | "entre" | "tra" | "mellem" | "mellan" | "mellom" | "tussen");
+            let list = gap.iter().any(|w| matches!(*w, "and" | "or" | "und" | "et" | "y" | "e" | "og" | "och" | "en"));
+            if !gap.contains(&"|") && (!list || between()) {
+                found = true;
+                marks += gap.iter().filter(versus).count();
+            }
+        }
+        found && words.iter().filter(versus).count() == marks
+    }
+
     /// Whether the text ([`names::words`]) names every side, or every word group.
     pub fn named_in(&self, text: &str) -> bool {
         !self.groups.is_empty() && self.groups.iter().all(|g| g.iter().any(|w| text.contains(w.as_str())))
@@ -351,10 +410,17 @@ impl Wanted {
     pub fn in_title(&self, words: &str, of_sport: bool) -> bool {
         let side = |(i, g): (usize, &Vec<String>)| {
             g.iter().any(|w| words.contains(w.as_str()))
-                || (of_sport && [&self.places, &self.nicknames].iter().any(|all| all.get(i).is_some_and(|p| p.len() >= 5 && words.contains(p.as_str()))))
+                || (of_sport && self.shorter(i).any(|p| words.contains(p.as_str())))
         };
         self.two_sided && !self.other_squad(words) && self.groups.iter().enumerate().all(side)
     }
+}
+
+/// A club's name without its last word: "Hobart Hurricanes" is "Hobart" too.
+fn town(side: &Side) -> Option<String> {
+    let name = side.names.iter().max_by_key(|n| n.len())?;
+    let (town, _) = name.strip_suffix(" Women").unwrap_or(name).rsplit_once(' ')?;
+    Some(names::words(town)).filter(|w| w.len() >= 5)
 }
 
 /// The last word of a club's name, where it isn't a country's: "Sydney Sixers" is "Sixers" to a guide.
@@ -368,9 +434,79 @@ fn nickname(side: &Side) -> Option<String> {
     (!common).then(|| names::words(last)).filter(|w| w.len() >= 5)
 }
 
-/// A guide title's words, with national teams' nicknames as their countries: "BLACKCAPS v India".
+rx!(numbered_match, r"^ \d+(st|nd|rd|th) (test|t20|odi) $");
+
+/// The most of a description that is kept: which game it is comes first.
+const ABOUT: usize = 200;
+
+/// What a guide says of a programme, as [`title_words`], with a "|" where a sentence or a part of one ends: names on
+/// either side of one don't belong together.
+pub fn about_words(text: &str) -> String {
+    let mut out = String::from(" ");
+    let mut from = 0;
+    for (i, c) in text.char_indices() {
+        let to = i + c.len_utf8();
+        let next = text[to..].chars().next();
+        // Not the stop of "St. Louis" or "vs.".
+        let short = || text[from..i].rsplit(' ').next().is_some_and(|w| w.chars().count() <= 2);
+        let ends = match c {
+            '.' | '!' | '?' => next.is_none_or(char::is_whitespace) && !(c == '.' && short()),
+            ',' | ';' | ':' => next.is_none_or(char::is_whitespace),
+            '(' | ')' | '\n' => true,
+            _ => false,
+        };
+        if ends || to == text.len() {
+            let part = title_words(&text[from..to]);
+            if !part.trim().is_empty() {
+                if out.len() > 1 {
+                    out.push_str("| ");
+                }
+                out.push_str(part.trim_start());
+            }
+            from = to;
+            if out.len() > ABOUT {
+                break;
+            }
+        }
+    }
+    if let Some(end) = (out.len() > ABOUT).then(|| out[..ABOUT].rfind(' ')).flatten() {
+        out.truncate(end + 1);
+    }
+    out
+}
+
+/// Whether what a guide says of a programme gives some game's sides.
+pub(super) fn names_a_game(about: &str) -> bool {
+    about.contains(" v ") || about.contains(" vs ")
+}
+
+/// The codes sport writes countries by.
+const CODES: &[(&str, &str)] = &[
+    ("afg", "afghanistan"), ("arg", "argentina"), ("aus", "australia"), ("ban", "bangladesh"), ("eng", "england"), ("fij", "fiji"),
+    ("fra", "france"), ("ind", "india"), ("ire", "ireland"), ("ita", "italy"), ("jpn", "japan"), ("nam", "namibia"), ("ned", "netherlands"),
+    ("nep", "nepal"), ("nz", "new zealand"), ("nzl", "new zealand"), ("pak", "pakistan"), ("rsa", "south africa"), ("sa", "south africa"),
+    ("sco", "scotland"), ("sl", "sri lanka"), ("uae", "united arab emirates"), ("wal", "wales"), ("wi", "west indies"), ("zim", "zimbabwe"),
+];
+
+/// "RSA v ENG" with the countries' names. Beside a "v" only: elsewhere these are words of their own.
+fn codes_out(text: String) -> String {
+    if !names_a_game(&text) {
+        return text;
+    }
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let versus = |w: Option<&&str>| w.is_some_and(|w| matches!(*w, "v" | "vs"));
+    let named = words.iter().enumerate().map(|(i, w)| {
+        // "SA W v IND W" too.
+        let after = i + 1 + usize::from(matches!(words.get(i + 1), Some(&"w" | &"women")));
+        let beside = versus(words.get(after)) || (i > 0 && versus(words.get(i - 1)));
+        CODES.iter().find(|(code, _)| beside && code == w).map_or(*w, |(_, country)| country)
+    });
+    format!(" {} ", named.collect::<Vec<_>>().join(" "))
+}
+
+/// A guide title's words, with national teams' nicknames and codes as their countries: "BLACKCAPS v India", "RSA v ENG".
 pub fn title_words(title: &str) -> String {
-    let mut text = names::words(title);
+    let mut text = if title.contains("(W)") { names::words(&title.replace("(W)", " women ")) } else { names::words(title) };
     for (nick, country) in [
         (" black caps ", " new zealand "), (" blackcaps ", " new zealand "), (" white ferns ", " new zealand women "),
         (" proteas ", " south africa "), (" windies ", " west indies "), (" southern stars ", " australia women "),
@@ -379,7 +515,7 @@ pub fn title_words(title: &str) -> String {
             text = text.replace(nick, country);
         }
     }
-    text
+    codes_out(text)
 }
 
 // ---- A slot's name -----------------------------------------------------------------------------------------------
@@ -588,6 +724,20 @@ mod tests {
         // Players have no such sides.
         let tennis = SportEvent { sport: "tennis".into(), ..of("Alpha", "Beta") };
         assert!(on("Women's Singles: Alpha vs Beta", &tennis));
+    }
+
+    #[test]
+    fn countries_go_by_codes_and_clubs_by_their_towns() {
+        assert_eq!(title_words("Int CRI (W) '26: RSA v IND 2nd T20"), " int cri women 26 south africa v india 2nd t20 ");
+        assert_eq!(title_words("SA W v ENG W"), " south africa w v england w ");
+        assert_eq!(title_words("Wi-Fi v Sl Ban"), " wi fi v sri lanka ban ");
+        assert_eq!(title_words("IND: Eng News"), " ind eng news ");
+        assert_eq!(about_words("Dr. No v St. Louis. Then more (live), at 7.15pm!"), " dr no v st louis | then more | live | at 7 15pm ");
+        let side = |name: &str| Side { names: vec![name.into()], place: Some("Australia".into()), ..Default::default() };
+        let of = |a: &str, b: &str| Wanted::new(&SportEvent { sport: "cricket".into(), sides: vec![side(a), side(b)], ..Default::default() });
+        let hobart = of("Hobart Hurricanes", "Melbourne Stars");
+        assert!(hobart.told(" bbl ", &about_words("Hobart v Melbourne Stars"), true) && !hobart.told(" news ", &about_words("Hobart v Melbourne Stars"), false));
+        assert!(!of("Melbourne Renegades", "Melbourne Stars").in_title(&title_words("BBL: Melbourne v Perth"), true));
     }
 
     #[test]

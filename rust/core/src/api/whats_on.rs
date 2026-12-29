@@ -282,7 +282,9 @@ impl WhatsOn {
 
         let now = now_ms();
         let guide = |id: &str| stations.iter().find_map(|s| s.schedules.get(id)).map(Vec::as_slice);
-        let finder = Finder::new(&channels, guide, &choices.regions, now, &mut work.titles);
+        // From the same playlist's guide as its programmes.
+        let about = |id: &str, start: i64| stations.iter().find(|s| s.schedules.contains_key(id)).and_then(|s| super::live::said(&s.about, id, start));
+        let finder = Finder::new(&channels, guide, about, &choices.regions, now, &mut work.titles);
         let mut listings = finder.sport(&work.events, &choices.sports);
         let feeds = choices.sports.iter().map(|s| (s, finder.side_feeds(s))).filter(|(_, f)| !f.is_empty());
         let side_feeds: serde_json::Map<String, Value> = feeds.map(|(s, f)| (s.clone(), json!(f))).collect();

@@ -2,7 +2,7 @@
 //! schedules across SD/HD variants. Channel keys use Android's playlist uid and stream id.
 use super::*;
 use crate::guides::{attr, xmltv_ms};
-use jasktv_engine::live::{channels::Row, names};
+use jasktv_engine::live::{channels::Row, find::{self, Titles}, names};
 use quick_xml::events::Event;
 use std::io::{BufRead, BufReader, Read};
 
@@ -27,8 +27,18 @@ struct Listing {
     put_away: bool,
     categories: HashMap<String, String>,
     schedules: Arc<HashMap<String, Vec<Programme>>>,
+    about: Arc<About>,
     aliases: HashMap<String, String>,
     normalized_aliases: HashMap<String, String>,
+}
+
+/// By guide id, what it says below the title of a programme that starts then, for the few that may be a game and don't
+/// name it in their title.
+pub(super) type About = HashMap<String, Vec<(i64, Arc<str>)>>;
+
+/// What a guide says of the programme that starts at `start`.
+pub(super) fn said<'a>(about: &'a About, id: &str, start: i64) -> Option<&'a str> {
+    about.get(id)?.iter().find(|a| a.0 == start).map(|a| &*a.1)
 }
 
 /// A playlist's channels, with all their words in one text. There are tens of thousands, of which a page shows a few: as JSON
@@ -132,6 +142,14 @@ fn rows(path: Option<PathBuf>) -> Vec<Value> {
         .unwrap_or_default()
 }
 
+/// The part of a guide being read.
+enum Field {
+    Name,
+    Title,
+    Subtitle,
+    Description,
+}
+
 fn versions(paths: &[Option<PathBuf>]) -> Vec<(PathBuf, SystemTime)> {
     paths
         .iter()
@@ -216,11 +234,16 @@ impl Listing {
         let mut schedules: HashMap<String, Vec<Programme>> = HashMap::new();
         // A title is on many times a week and on many channels: 320,000 programmes had 57,000.
         let mut titles: HashSet<Arc<str>> = HashSet::new();
+        let mut about = About::new();
         for (path, _) in paths {
             // Keep the provider's schedule when the supplementary guide has the same id.
             let mut programmes = HashMap::new();
-            if self.read_xml(path, &mut programmes, &mut titles).is_ok() {
+            let mut said = About::new();
+            if self.read_xml(path, &mut programmes, &mut said, &mut titles).is_ok() {
                 for (id, mut list) in programmes {
+                    if let Some(told) = said.remove(&id).filter(|_| !schedules.contains_key(&id)) {
+                        about.insert(id.clone(), told);
+                    }
                     list.sort_unstable();
                     list.dedup_by_key(|p| p.0);
                     list.shrink_to_fit();
@@ -229,12 +252,14 @@ impl Listing {
             }
         }
         self.schedules = Arc::new(schedules);
+        self.about = Arc::new(about);
     }
 
     fn read_xml(
         &mut self,
         path: &PathBuf,
         out: &mut HashMap<String, Vec<Programme>>,
+        about: &mut About,
         titles: &mut HashSet<Arc<str>>,
     ) -> Result<(), quick_xml::Error> {
         let mut file = BufReader::new(std::fs::File::open(path)?);
@@ -250,7 +275,15 @@ impl Listing {
         let mut programme = None;
         let mut field = None;
         let mut value = String::new();
+        // One whose title may be a game's without naming it, and what is said below that.
+        let mut read = Titles::default();
+        let mut unsaid: Option<(String, i64)> = None;
+        let (mut subtitle, mut description) = (String::new(), String::new());
         let now = now_ms();
+        let mut keep = |word: &str| match titles.get(word) {
+            Some(t) => t.clone(),
+            None => { let t: Arc<str> = word.into(); titles.insert(t.clone()); t }
+        };
         loop {
             match reader.read_event_into(&mut buf)? {
                 Event::Start(e) => match e.name().as_ref() {
@@ -266,11 +299,20 @@ impl Listing {
                         })()
                     }
                     b"display-name" if !channel.is_empty() => {
-                        field = Some(false);
+                        field = Some(Field::Name);
                         value.clear();
                     }
                     b"title" if programme.is_some() => {
-                        field = Some(true);
+                        field = Some(Field::Title);
+                        value.clear();
+                    }
+                    // The first of each: a guide in several languages repeats them.
+                    b"sub-title" if unsaid.is_some() && subtitle.is_empty() => {
+                        field = Some(Field::Subtitle);
+                        value.clear();
+                    }
+                    b"desc" if unsaid.is_some() && description.is_empty() => {
+                        field = Some(Field::Description);
                         value.clear();
                     }
                     _ => {}
@@ -281,18 +323,30 @@ impl Listing {
                 Event::CData(t) if field.is_some() => value.push_str(&String::from_utf8_lossy(&t)),
                 Event::End(e) => match e.name().as_ref() {
                     b"channel" => channel.clear(),
-                    b"programme" => programme = None,
-                    b"display-name" | b"title" => match field.take() {
-                        Some(true) if !value.is_empty() => {
-                            if let Some((id, start, end)) = programme.take() {
-                                let title = match titles.get(value.as_str()) {
-                                    Some(t) => t.clone(),
-                                    None => { let t: Arc<str> = value.as_str().into(); titles.insert(t.clone()); t }
-                                };
-                                out.entry(id).or_default().push((start, end, title));
+                    b"programme" => {
+                        programme = None;
+                        if let Some((id, start)) = unsaid.take() {
+                            let told = find::about(&subtitle, &description);
+                            if !told.trim().is_empty() {
+                                about.entry(id).or_default().push((start, keep(&told)));
                             }
                         }
-                        Some(false) if !value.is_empty() => {
+                        subtitle.clear();
+                        description.clear();
+                    }
+                    b"display-name" | b"title" | b"sub-title" | b"desc" => match field.take() {
+                        Some(Field::Title) if !value.is_empty() => {
+                            if let Some((id, start, end)) = programme.take() {
+                                // A game is told by the day it's on: the guide is read again before the day after next.
+                                if end > now - 12 * HOUR && start < now + 48 * HOUR && read.unsaid(&value) {
+                                    unsaid = Some((id.clone(), start));
+                                }
+                                out.entry(id).or_default().push((start, end, keep(&value)));
+                            }
+                        }
+                        Some(Field::Subtitle) => std::mem::swap(&mut subtitle, &mut value),
+                        Some(Field::Description) => std::mem::swap(&mut description, &mut value),
+                        Some(Field::Name) if !value.is_empty() => {
                             self.aliases
                                 .entry(value.to_lowercase())
                                 .and_modify(|id| {
@@ -332,7 +386,7 @@ impl Guide {
         let all = self.listings.lock().unwrap();
         json!(all.values().map(|l| json!({ "stations": l.stations.stations.len(), "stationBytes": l.stations.text.len() + l.stations.stations.len() * std::mem::size_of::<Station>(), "schedules": l.schedules.len(), "programmes": l.schedules.values().map(Vec::len).sum::<usize>(),
             "titleBytes": l.schedules.values().flatten().map(|p| p.2.len()).sum::<usize>(), "titles": l.schedules.values().flatten().map(|p| &*p.2).collect::<HashSet<_>>().len(),
-            "aliases": l.aliases.len(), "normalized": l.normalized_aliases.len() })).collect::<Vec<_>>())
+            "about": l.about.values().map(Vec::len).sum::<usize>(), "aliases": l.aliases.len(), "normalized": l.normalized_aliases.len() })).collect::<Vec<_>>())
     }
 
     /// Return station lists immediately while a large guide is parsed on a background thread.
@@ -363,6 +417,7 @@ impl Guide {
                         listing.aliases = parsed.aliases;
                         listing.normalized_aliases = parsed.normalized_aliases;
                         listing.schedules = parsed.schedules;
+                        listing.about = parsed.about;
                     }
                     listing.guides = paths;
                     listing.guide_pending = false;
@@ -559,6 +614,7 @@ pub(super) struct Stations {
     /// Which files it was read from: changes when the list or its guide does.
     pub versions: Vec<(PathBuf, SystemTime)>,
     pub schedules: Arc<HashMap<String, Vec<Programme>>>,
+    pub about: Arc<About>,
     /// Stream key to its slot's new name.
     pub renamed: HashMap<String, String>,
 }
@@ -578,6 +634,7 @@ impl Guide {
                 Stations {
                     versions: listing.lists.iter().chain(&listing.guides).cloned().collect(),
                     schedules: listing.schedules.clone(),
+                    about: listing.about.clone(),
                     renamed: renamed(core, &source)
                         .iter()
                         .map(|v| (format!("{uid}|{}", text(&v["stream_id"])), text(&v["name"])))
@@ -726,6 +783,33 @@ mod tests {
         assert_eq!(out.iter().map(|r| (r.id.as_str(), r.category.as_str(), r.archive_days)).collect::<Vec<_>>(), [("p|7", "UK| NEWS", 4), ("p|tvg:x", "", 0), ("p|p1", "", 0)]);
     }
 
+    #[test]
+    fn a_guide_keeps_what_is_said_of_a_game_its_title_doesnt_name() {
+        let hour = now_ms() / HOUR;
+        let time = |h: i64| {
+            let (y, m, d) = jasktv_engine::live::events::date((hour + h) / 24);
+            format!("{y:04}{m:02}{d:02}{:02}0000 +0000", (hour + h) % 24)
+        };
+        let show = |h: i64, title: &str, rest: &str| format!(r#"<programme channel="a.uk" start="{}" stop="{}"><title>{title}</title>{rest}</programme>"#, time(h), time(h + 1));
+        let guide = format!(
+            r#"<tv><channel id="a.uk"><display-name>A</display-name></channel>{}{}{}{}{}</tv>"#,
+            show(0, "Live Test Cricket", "<desc>Day four, between Alpha &amp; Co and Beta.</desc><desc>Le jour quatre.</desc>"),
+            show(1, "Premier League", "<sub-title>Alpha v Beta</sub-title><desc>Top-flight football.</desc>"),
+            show(2, "Cricket Highlights", "<desc>Alpha v Beta.</desc>"),
+            show(3, "The News", "<desc>Alpha v Beta.</desc>"),
+            show(4, "Live Cricket", ""),
+        );
+        let path = std::env::temp_dir().join(format!("jasktv-guide-{}.xml", std::process::id()));
+        std::fs::write(&path, guide).unwrap();
+        let mut l = Listing::default();
+        l.read_guides(&[(path.clone(), SystemTime::now())]);
+        let _ = std::fs::remove_file(path);
+        let titles: Vec<&str> = l.schedules["a.uk"].iter().map(|p| &*p.2).collect();
+        assert_eq!(titles, ["Live Test Cricket", "Premier League", "Cricket Highlights", "The News", "Live Cricket"]);
+        let told: Vec<_> = (0..5).map(|h| said(&l.about, "a.uk", (hour + h) * HOUR)).collect();
+        assert_eq!(told, [Some(" day four | between alpha co and beta "), Some(" alpha v beta "), None, None, None]);
+    }
+
     /// `JASKTV_LIVE=<provider folder>:<guide.xml.gz>:<catalogue.json> cargo test --release -- --ignored whats_on`:
     /// what is on now in real lists and guides, for regions the account needn't have picked.
     #[test]
@@ -770,7 +854,7 @@ mod tests {
             let listed = here.iter().filter(|c| c.guides.iter().any(|g| l.schedules.contains_key(g))).count();
             let regions = [region.to_string()];
             let t = std::time::Instant::now();
-            let find = Finder::new(&all, |g| l.schedules.get(g).map(Vec::as_slice), &regions, now_ms(), &mut titles);
+            let find = Finder::new(&all, |g| l.schedules.get(g).map(Vec::as_slice), |g, at| said(&l.about, g, at), &regions, now_ms(), &mut titles);
             println!("   finder made in {:?}", t.elapsed());
             let on = find.listings(&[], &[]);
             println!("{region}: {} channels, {listed} in a guide; {} listings in {:?}, {} on several channels, {} later games", here.len(), on.len(),
