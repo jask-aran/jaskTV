@@ -1578,6 +1578,18 @@ mod tests {
         assert!(rt.presented("search-1-movie:1").is_some() && rt.presented("search-2-movie:2").is_none(), "and only there");
     }
 
+    /// The films and shows are up first, and stay where they are when games, channels and people come after them.
+    #[test]
+    fn a_searchs_titles_stay_put_when_the_rest_comes() {
+        let mut rt = runtime(View::Sport, if on_tv() { (960.0, 540.0) } else if compact() { (412.0, 900.0) } else { (1400.0, 900.0) }, |_| {});
+        rt.update(|s, _| { s.dest = Dest::Home; s.query = rune::TextEdit::new("film"); found_things(s); s.found = Default::default(); });
+        for _ in 0..30 { rt.frame(1.0 / 60.0); }
+        let before = rt.presented("search-0-movie:0").expect("shown before core says which kind is first").0;
+        rt.update(|s, _| { found_things(s); s.bump_listing_rev(); });
+        for _ in 0..30 { rt.frame(1.0 / 60.0); }
+        assert_eq!(before, rt.presented("search-0-movie:0").unwrap().0);
+    }
+
     /// Ctrl+F is the search box, from any page.
     #[test]
     fn ctrl_f_goes_to_the_search() {

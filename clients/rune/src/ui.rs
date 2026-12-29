@@ -4993,11 +4993,14 @@ fn search_page(s: &State, w: f32) -> El {
         FIND_CHANNELS => page.child(one("channels").unwrap_or_else(|| words(grid_words.into()))),
         FIND_GAMES => page.child(one("games").unwrap_or_else(|| words(grid_words.into()))),
         FIND_PEOPLE => page.child(one("people").unwrap_or_else(|| words(grid_words.into()))),
-        FIND_ALL if s.search_scope == 0 && games + channels + people + going.len() > 0 => {
+        // With only films and shows too, so that they stay where they are when the others come.
+        FIND_ALL if s.search_scope == 0 => {
             // Enough to see the likeliest without scrolling past them to the rest.
             let first = grid_columns(w - (right_pad() - content_inset())).0 * if on_tv() || desktop_layout() { 1 } else { 2 };
             let (top, rest) = (s.search_listing(first, false), s.search_listing(first, true));
-            for kind in s.found.order.iter().map(String::as_str).chain(["people"]) {
+            // Core hasn't said yet which kind comes first.
+            let unsaid = !s.found.order.iter().any(|k| k == "titles");
+            for kind in unsaid.then_some("titles").into_iter().chain(s.found.order.iter().map(String::as_str)).chain(["people"]) {
                 if kind != "titles" { page = page.children(one(kind)); continue; }
                 if !going.is_empty() {
                     let each = watch_width(w);
