@@ -20,6 +20,8 @@ path = "src/main.rs"
 tooling = ["rune/tooling"]
 # Per-frame stage timings (RUNE_FRAME_LOG=FILE), for chasing frame pacing.
 frame-profile = ["rune/frame-profile"]
+# Who holds the app's memory on Windows (heapprof.rs).
+heapprof = []
 # The website's preview (site/, `tools/rune.sh demo`): the browser build takes its layout and first page from its address,
 # and the page around it can send it to another page. What it shows comes from that page, not from a server.
 demo = []

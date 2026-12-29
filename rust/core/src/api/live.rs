@@ -23,6 +23,8 @@ struct Listing {
     guides: Vec<(PathBuf, SystemTime)>,
     guide_pending: bool,
     stations: List,
+    /// `stations` was let go of, and is read from its file when it is wanted.
+    put_away: bool,
     categories: HashMap<String, String>,
     schedules: Arc<HashMap<String, Vec<Programme>>>,
     aliases: HashMap<String, String>,
@@ -154,10 +156,25 @@ impl Listing {
         if lists != self.lists {
             self.lists = lists;
             self.stations = List::read(paths[0].clone());
+            self.put_away = false;
             self.categories = rows(paths[1].clone())
                 .iter()
                 .map(|v| (text(&v["category_id"]), text(&v["category_name"])))
                 .collect();
+        }
+    }
+
+    /// Reads the list again when it was put away.
+    fn take_out(&mut self, core: &Core, source: &str) {
+        if std::mem::take(&mut self.put_away) { self.stations = List::read(core.provider.cached_file(source, LIVE)); }
+    }
+
+    /// Lets the list go until it is asked for: once sorted into channels only a list that says where its channels play
+    /// from is looked at again, and it is in a file.
+    fn put_away(&mut self) {
+        if !self.stations.stations.is_empty() && self.stations.stations.iter().all(|s| s.link.1 == 0) {
+            self.stations = List::default();
+            self.put_away = true;
         }
     }
 
@@ -429,6 +446,7 @@ impl Guide {
             active.insert(source.clone());
             let listing = cache.entry(source.clone()).or_default();
             listing.refresh_lists(core, &source);
+            listing.take_out(core, &source);
             guide_loading |= self.refresh_guide(core, &source, listing);
             stale |= core.provider.file(&source, LIVE).is_none() && !listing.stations.stations.is_empty();
             // Partial event-slot refreshes live in Deltas until the next full list.
@@ -490,6 +508,7 @@ impl Guide {
             }
         }
         cache.retain(|k, _| active.contains(k));
+        cache.values_mut().for_each(Listing::put_away);
         let mut response = json!({"from":from,"until":until,"stale":stale,"preferred_regions":preferred_regions,"guide_loading":guide_loading,"sorting":sorting,"groups":groups});
         response["channels"] = Value::Array(channels);
         response["schedules"] = Value::Array(schedules);
@@ -571,14 +590,16 @@ impl Guide {
 
     /// Every stream of every playlist, for sorting into channels.
     pub(super) fn rows(&self, core: &Core, marks: &HashMap<String, Value>, hidden: &[String]) -> Vec<Row> {
-        let cache = self.listings.lock().unwrap();
+        let mut cache = self.listings.lock().unwrap();
         let mut out = Vec::new();
         for (uid, source) in sources(core) {
-            if let Some(listing) = cache.get(&source) {
+            if let Some(listing) = cache.get_mut(&source) {
+                listing.take_out(core, &source);
                 let xtream = core.link.synced(|s| s.playlists.get(&uid).is_some_and(|p| p["kind"] == "XTREAM"));
                 listing.rows(&uid, xtream, marks, hidden, &mut out);
             }
         }
+        cache.values_mut().for_each(Listing::put_away);
         out
     }
 
@@ -745,7 +766,7 @@ mod tests {
         // The first reads the titles, the rest know them, as a refresh does.
         let mut titles = jasktv_engine::live::find::Titles::default();
         for region in ["AU", "GB", "US", "JP"] {
-            let here: Vec<_> = all.channels.iter().filter(|c| c.region == region).collect();
+            let here: Vec<_> = all.channels.iter().filter(|c| *c.region == *region).collect();
             let listed = here.iter().filter(|c| c.guides.iter().any(|g| l.schedules.contains_key(g))).count();
             let regions = [region.to_string()];
             let t = std::time::Instant::now();

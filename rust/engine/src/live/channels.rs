@@ -8,7 +8,8 @@ use super::identity::Identities;
 use super::lineup::{self, Lineup};
 use super::{names, rx};
 use crate::matching::fold_superscripts;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 /// One entry of a provider's live list.
 #[derive(Debug, Clone, Default)]
@@ -30,7 +31,8 @@ pub struct LiveChannel {
     pub key: String,
     pub name: String,
     pub logo: Option<String>,
-    pub region: String,
+    /// One text for all of a region, as `category` is for all of a category.
+    pub region: Arc<str>,
     pub service: Option<&'static str>,
     pub genre: Genre,
     /// Its streams, best quality first.
@@ -47,7 +49,27 @@ pub struct LiveChannel {
     /// The guide ids its copies carry, and its identity (which is one too).
     pub guides: Vec<String>,
     /// The provider's category for the best copy.
-    pub category: String,
+    pub category: Arc<str>,
+}
+
+/// Makes `word` the copy in `words` when it is there already.
+fn share(word: &mut Arc<str>, words: &mut HashSet<Arc<str>>) {
+    match words.get(word) {
+        Some(w) => *word = w.clone(),
+        None => { words.insert(word.clone()); }
+    }
+}
+
+impl LiveChannel {
+    fn fit(&mut self, words: &mut HashSet<Arc<str>>) {
+        let LiveChannel { key, name, region, copies, qualities, guides, category, .. } = self;
+        share(region, words);
+        share(category, words);
+        [key, name].into_iter().chain(copies.iter_mut()).chain(guides.iter_mut()).for_each(String::shrink_to_fit);
+        copies.shrink_to_fit();
+        qualities.shrink_to_fit();
+        guides.shrink_to_fit();
+    }
 }
 
 /// A stream the provider renames for each event. What its name says is worked out when it changes, not per search.
@@ -55,8 +77,8 @@ pub struct LiveChannel {
 pub struct EventSlot {
     pub id: String,
     pub name: String,
-    pub region: String,
-    pub category: String,
+    pub region: Arc<str>,
+    pub category: Arc<str>,
     pub logo: Option<String>,
     /// [`names::Normalized::quality`] of the name.
     pub quality: u32,
@@ -104,8 +126,8 @@ pub fn build(rows: &[Row], identities: &Identities) -> Channels {
                 let mut slot = EventSlot {
                     id: row.id.clone(),
                     name: row.name.clone(),
-                    region: class.region,
-                    category: row.category.clone(),
+                    region: class.region.into(),
+                    category: row.category.as_str().into(),
                     logo: row.logo.clone(),
                     quality: 0,
                     state: SlotState::Idle,
@@ -147,6 +169,18 @@ pub fn build(rows: &[Row], identities: &Identities) -> Channels {
         list.sort_by_cached_key(|c| (c.name.to_lowercase(), c.key.clone()));
     }
     let lineup = lineup::build(&mut channels, identities);
+    // Kept for as long as the app runs: without the room they were put together in.
+    let mut words = HashSet::new();
+    for list in [&mut channels, &mut loops, &mut radio] {
+        list.iter_mut().for_each(|c| c.fit(&mut words));
+        list.shrink_to_fit();
+    }
+    for s in &mut slots {
+        share(&mut s.region, &mut words);
+        share(&mut s.category, &mut words);
+        [&mut s.id, &mut s.name, &mut s.words].into_iter().for_each(String::shrink_to_fit);
+    }
+    slots.shrink_to_fit();
     Channels { channels, lineup, loops, radio, slots }
 }
 
@@ -230,7 +264,7 @@ fn collapse(key: String, mut members: Vec<Member>, identities: Option<&Identitie
         genre,
         identity: identity.map(|i| i.id.clone()),
         guides,
-        category: fold_superscripts(&best.row.category),
+        category: fold_superscripts(&best.row.category).into(),
         copies: members.iter().map(|m| m.row.id.clone()).collect(),
         qualities: members.iter().map(|m| m.quality).collect(),
         archive: members
@@ -239,7 +273,7 @@ fn collapse(key: String, mut members: Vec<Member>, identities: Option<&Identitie
             .min_by_key(|m| (m.quality > 300, std::cmp::Reverse(m.quality)))
             .map(|m| (m.row.id.clone(), m.row.archive_days)),
         side_feed: side_feed(&best.row.name).then(|| best.row.name.clone()),
-        region,
+        region: region.into(),
         key,
     }
 }
@@ -247,7 +281,7 @@ fn collapse(key: String, mut members: Vec<Member>, identities: Option<&Identitie
 /// Two spellings of one known channel ("C-SPAN", "C-SPAN 1") are one channel. Language feeds stay apart.
 fn merge_identified(mut channels: Vec<LiveChannel>) -> Vec<LiveChannel> {
     channels.sort_by(|a, b| a.key.cmp(&b.key));
-    let mut at: HashMap<(String, String, String), usize> = HashMap::new();
+    let mut at: HashMap<(Arc<str>, String, String), usize> = HashMap::new();
     let mut out: Vec<LiveChannel> = Vec::with_capacity(channels.len());
     for c in channels {
         let Some(id) = c.identity.clone() else {
@@ -307,7 +341,7 @@ impl Channels {
     pub fn regions(&self) -> HashMap<&str, usize> {
         let mut out = HashMap::new();
         for c in &self.channels {
-            *out.entry(c.region.as_str()).or_default() += 1;
+            *out.entry(&*c.region).or_default() += 1;
         }
         out
     }

@@ -77,6 +77,8 @@ fi
 features=""; name=jasktv-rune
 [ "${1:-}" = tooling ] && features="--features tooling" && name=jasktv-rune-tooling
 [ "${1:-}" = profile ] && features="--features frame-profile" && name=jasktv-rune-profile
+# `tools/rune.sh heapprof`: who holds the memory (clients/rune/src/heapprof.rs).
+[ "${1:-}" = heapprof ] && features="--features heapprof" && name=jasktv-rune-heapprof
 # `DECKARD=1 tools/rune.sh` also builds the player's second engine on Deckard's FFmpeg fork (built once with
 # tools/deckard-ffmpeg.ps1), and jpbench.exe, which times both engines on one file. The app still starts on the stock
 # FFmpeg; JASKTV_FFMPEG=deckard switches it.

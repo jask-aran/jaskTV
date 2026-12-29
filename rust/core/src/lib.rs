@@ -91,6 +91,11 @@ fn keep_memory_small() {
     }
 }
 
+/// The app has stood still for some seconds: what was freed since goes back to the system.
+pub fn at_rest() {
+    let _ = std::thread::Builder::new().name("jasktv-give-back".into()).spawn(give_back_memory);
+}
+
 /// Gives the system back what was freed: an allocator keeps it for later otherwise, and core is mostly idle.
 pub(crate) fn give_back_memory() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -104,9 +109,16 @@ pub(crate) fn give_back_memory() {
         extern "system" {
             fn GetProcessHeap() -> *mut std::ffi::c_void;
             fn HeapCompact(heap: *mut std::ffi::c_void, flags: u32) -> usize;
+            fn HeapSetInformation(heap: *mut std::ffi::c_void, class: i32, info: *const u32, len: usize) -> i32;
         }
-        // SAFETY: the process's own heap, which is there for as long as it is.
-        unsafe { HeapCompact(GetProcessHeap(), 0) };
+        const OPTIMIZE_RESOURCES: i32 = 3;
+        // Its version, and no flags.
+        let info = [1u32, 0];
+        // SAFETY: the process's own heap, which is there for as long as it is; no heap named means every one that can.
+        unsafe {
+            HeapSetInformation(std::ptr::null_mut(), OPTIMIZE_RESOURCES, info.as_ptr(), 8);
+            HeapCompact(GetProcessHeap(), 0);
+        }
     }
 }
 
@@ -118,6 +130,7 @@ pub(crate) fn heap_in_use() -> Value {
     struct Entry { data: *mut std::ffi::c_void, size: u32, overhead: u8, region: u8, flags: u16, more: [usize; 4] }
     extern "system" {
         fn GetProcessHeap() -> *mut std::ffi::c_void;
+        fn GetProcessHeaps(most: u32, heaps: *mut *mut std::ffi::c_void) -> u32;
         fn HeapLock(heap: *mut std::ffi::c_void) -> i32;
         fn HeapUnlock(heap: *mut std::ffi::c_void) -> i32;
         fn HeapWalk(heap: *mut std::ffi::c_void, entry: *mut Entry) -> i32;
@@ -143,9 +156,24 @@ pub(crate) fn heap_in_use() -> Value {
         }
         HeapUnlock(heap);
     }
+    // The other heaps, which are libraries' own: the graphics driver's and Windows'.
+    let mut others = [(0u64, 0u64); 64];
+    // SAFETY: each is locked for its walk; one that can't be is left out.
+    unsafe {
+        let mut heaps = [std::ptr::null_mut(); 64];
+        let n = GetProcessHeaps(64, heaps.as_mut_ptr()).min(64) as usize;
+        for (heap, sum) in heaps[..n].iter().zip(&mut others) {
+            if *heap == GetProcessHeap() || HeapLock(*heap) == 0 { continue; }
+            let mut e: Entry = std::mem::zeroed();
+            while HeapWalk(*heap, &mut e) != 0 {
+                if e.flags & 4 != 0 { sum.0 += u64::from(e.size) + u64::from(e.overhead); } else if e.flags & 3 == 0 { sum.1 += u64::from(e.size); }
+            }
+            HeapUnlock(*heap);
+        }
+    }
     large.sort_by_key(|l| std::cmp::Reverse(u64::from(l.0) * u64::from(l.1)));
     let mb = |b: u64| (b as f64 / 104_857.6).round() / 10.0;
-    json!({ "usedMb": mb(busy.iter().map(|b| b.1).sum()), "freeMb": mb(free), "givenBackMb": mb(gaps), "large": large[..24].iter().filter(|l| l.0 > 0).collect::<Vec<_>>(),
+    json!({ "others": others.iter().filter(|o| o.0 + o.1 > 100_000).map(|o| (mb(o.0), mb(o.1))).collect::<Vec<_>>(), "usedMb": mb(busy.iter().map(|b| b.1).sum()), "freeMb": mb(free), "givenBackMb": mb(gaps), "large": large[..24].iter().filter(|l| l.0 > 0).collect::<Vec<_>>(),
         "sizes": STEPS.iter().zip(busy).map(|(s, (n, b))| json!([s, n, mb(b)])).collect::<Vec<_>>() })
 }
 #[cfg(not(windows))]

@@ -263,7 +263,7 @@ pub fn build(channels: &mut [LiveChannel], identities: &Identities) -> Lineup {
             }
         }
         let mut found: Vec<Vec<(usize, bool)>> = vec![Vec::new(); country.names.len()];
-        for (i, c) in channels.iter().enumerate().filter(|(_, c)| c.region == country.code) {
+        for (i, c) in channels.iter().enumerate().filter(|(_, c)| &*c.region == country.code) {
             // An hour behind isn't the channel itself.
             if timeshift().is_match(&c.name) || c.side_feed.is_some() {
                 continue;

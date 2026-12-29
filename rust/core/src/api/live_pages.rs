@@ -177,7 +177,7 @@ pub(super) fn learnt(core: &Core) -> Learnt {
         return l;
     }
     if let Some(all) = core.api.whats_on.channels() {
-        l.learn(all.slots.iter().map(|s| (s.id.as_str(), s.category.as_str())));
+        l.learn(all.slots.iter().map(|s| (s.id.as_str(), &*s.category)));
     }
     l
 }
@@ -560,7 +560,7 @@ pub(super) fn channels(core: &Core, region: Option<&String>) -> Value {
     let homes = homes(core, &all);
     let region = region.cloned().or_else(|| homes.first().cloned()).unwrap_or_default();
     let mut list: Vec<_> = (0..all.channels.len())
-        .filter(|&i| all.channels[i].region == region && !shown.version(i) && all.channels[i].side_feed.is_none())
+        .filter(|&i| *all.channels[i].region == *region && !shown.version(i) && all.channels[i].side_feed.is_none())
         .map(|i| (shown.rank(i), i))
         .collect();
     list.sort();
@@ -606,8 +606,8 @@ pub(super) fn channel(core: &Core, key: Option<&String>, stream: Option<&String>
         .filter(|&i| i != at && all.channels[i].region != all.channels[at].region && !shown.version(i))
         .filter(|&i| shown.name(i).eq_ignore_ascii_case(name))
         .collect();
-    abroad.sort_by_key(|&i| homes.iter().position(|r| *r == all.channels[i].region).unwrap_or(homes.len()));
-    let mut places: HashSet<&str> = abroad.iter().map(|&i| all.channels[i].region.as_str()).collect();
+    abroad.sort_by_key(|&i| homes.iter().position(|r| **r == *all.channels[i].region).unwrap_or(homes.len()));
+    let mut places: HashSet<&str> = abroad.iter().map(|&i| &*all.channels[i].region).collect();
     places.insert(&all.channels[at].region);
     let streams: Vec<Value> = std::iter::once(&at)
         .chain(versions)
@@ -799,7 +799,7 @@ fn same_channels(a: &Value, b: &Value) -> bool {
 
 fn tv_page(shown: &Shown, homes: &[String], mine: &[(usize, String)], index: Option<&Index>) -> Value {
     let (all, now) = (shown.all, shown.now);
-    let home = |i: usize| homes.iter().position(|r| *r == all.channels[i].region);
+    let home = |i: usize| homes.iter().position(|r| **r == *all.channels[i].region);
     // The viewer's channels, or the main ones of their first country.
     let main = || {
         let entries = all.lineup.entries.iter().filter(|e| e.main && homes.first().is_some_and(|h| h == e.region));
@@ -919,7 +919,7 @@ fn last_night<'a>(shown: &Shown<'a>, region: &'a String, lead: &[(usize, Option<
     let evening = midnight - 7 * HOUR..midnight + HOUR;
     let mut kept = 0;
     let mut out = Vec::new();
-    for (i, c) in shown.all.channels.iter().enumerate().filter(|(_, c)| c.region == *region) {
+    for (i, c) in shown.all.channels.iter().enumerate().filter(|(_, c)| *c.region == **region) {
         let Some((copy, days)) = &c.archive else { continue };
         let main = || shown.all.lineup.place(i).filter(|p| p.1.main && p.2).map(|p| p.0 + 1);
         let Some(rank) = lead.iter().any(|l| l.0 == i).then_some(0).or_else(main) else { continue };

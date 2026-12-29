@@ -27,7 +27,14 @@ fn main() {
     if os == "windows" || os == "android" || std::env::var_os("CARGO_FEATURE_DEMO").is_some() { println!("cargo:rustc-cfg=linked"); }
     if os != "windows" { return; }
     println!("cargo:rerun-if-changed=assets/jasktv.ico");
+    // Windows' newer heap, for programs that ask: the older one keeps what was freed in the gaps between what wasn't.
     winresource::WindowsResource::new().set_icon("assets/jasktv.ico")
+        .set_manifest(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings><heapType xmlns="http://schemas.microsoft.com/SMI/2020/WindowsSettings">SegmentHeap</heapType></windowsSettings>
+  </application>
+</assembly>"#)
         .compile_for("jasktv").expect("embed the jaskTV icon");
     let dir = std::env::var("FFMPEG_DIR").unwrap_or_else(|_| r"C:\Users\jaska\jaskTV-build\ffmpeg\ffmpeg-n8.1-latest-win64-gpl-shared-8.1".into());
     cc::Build::new().file("native/jp.c").file("native/sound.c").include(format!("{dir}/include")).opt_level(2).warnings(false).compile("jp");

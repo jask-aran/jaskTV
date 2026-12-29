@@ -34,6 +34,8 @@ mod ui;
 mod smtc;
 #[cfg(windows)]
 mod tray;
+#[cfg(all(windows, feature = "heapprof"))]
+mod heapprof;
 #[cfg(all(not(target_os = "android"), not(target_arch = "wasm32")))]
 mod place;
 mod components;
@@ -9459,6 +9461,8 @@ pub(crate) fn launch() {
     startup::begin();
     #[cfg(windows)]
     if !tray::first() { return; }
+    #[cfg(all(windows, feature = "heapprof"))]
+    heapprof::start();
     #[cfg(windows)]
     tray::keep_log();
     // Android diagnostics first, before `App::new`/any GPU init: forward `debug.jasktv.*` system
@@ -9574,6 +9578,8 @@ pub(crate) fn launch() {
     rune::set_app_icon_resource(1);
     #[cfg(windows)]
     let app = tray::attach(app);
+    #[cfg(windows)]
+    let app = app.on_rest(|_, _| { jasktv_core::at_rest(); false });
     #[cfg(all(not(target_os = "android"), not(target_arch = "wasm32")))]
     let app = { let app = app.on_placement(place::moved); if let Some(last) = place::last() { app.window_placement(last) } else { app } };
     let handle = app.handle();

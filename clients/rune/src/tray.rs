@@ -28,7 +28,7 @@ fn visiting() -> bool {
     static IS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *IS.get_or_init(|| {
         let name = std::env::current_exe().ok().and_then(|p| p.file_stem().map(|n| n.to_string_lossy().into_owned())).unwrap_or_default();
-        name.ends_with("-tooling") || name.ends_with("-profile") || std::env::vars_os().any(|(k, _)| k.to_string_lossy().starts_with("JASKTV_"))
+        name.ends_with("-tooling") || name.ends_with("-profile") || name.ends_with("-heapprof") || std::env::vars_os().any(|(k, _)| k.to_string_lossy().starts_with("JASKTV_"))
     })
 }
 

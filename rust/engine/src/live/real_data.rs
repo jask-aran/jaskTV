@@ -39,11 +39,11 @@ fn finds_what_is_on() {
     println!("{} streams in {:?}: {} channels ({} known), {} loops, {} radio, {} slots", rows.len(), t.elapsed(), all.channels.len(),
         all.channels.iter().filter(|c| c.identity.is_some()).count(), all.loops.len(), all.radio.len(), all.slots.len());
     let mut genres: BTreeMap<String, usize> = BTreeMap::new();
-    for c in all.channels.iter().filter(|c| ["AU", "US", "GB", "IN"].contains(&c.region.as_str())) {
+    for c in all.channels.iter().filter(|c| ["AU", "US", "GB", "IN"].contains(&&*c.region)) {
         *genres.entry(format!("{:?}", c.genre)).or_default() += 1;
     }
     println!("AU/US/GB/IN {genres:?}");
-    println!("AU news {:?}", all.channels.iter().filter(|c| c.region == "AU" && c.genre == classify::Genre::News).map(|c| &c.name).collect::<Vec<_>>());
+    println!("AU news {:?}", all.channels.iter().filter(|c| &*c.region == "AU" && c.genre == classify::Genre::News).map(|c| &c.name).collect::<Vec<_>>());
 
     let now = events::utc("2026-11-17T18:00:00Z").unwrap();
     let sample = |key: &str, file: &str| schedule::parse(events::sport_by_key(key).unwrap(), &read(&format!("sports-samples/{file}")), now).unwrap();

@@ -2359,7 +2359,7 @@ fn desktop_header(s: &State, w: f32) -> El {
     // The sidebar has the places to go to; here is what can be done anywhere, and what is going on.
     let going_on: Vec<El> = [syncing::button(s, SEARCH_H), header_streaming(s), header_downloads(s)].into_iter().flatten().collect();
     let buttons_w = 52.0 + SEARCH_H + 10.0 + going_on.len() as f32 * 90.0;
-    let mut tools = row().gap(10.0).items_center().child(el().w(search_width).shrink().child(search_field(s))).children(going_on);
+    let mut tools = row().gap(10.0).items_center().child(el().w(search_width).shrink().child(search_field(s, search_width))).children(going_on);
     #[cfg(linked)]
     if crate::devices::linked() && crate::stage() == 'h' {
         tools = tools.child(crate::components::glass_circle_around(icon(&icons::TV, SEARCH_H * 0.46).color(c(0xF4F1ED)).live_opacity(&s.desktop_header_opacity), "Devices", SEARCH_H, true).key("nav-devices")
@@ -2747,7 +2747,7 @@ fn bars(s: &State, w: f32, root: El) -> El {
     } else {
         root.child(row().key("header").pin(Some(inset), Some(status_bar()), Some(inset), None).h(header() - status_bar()).gap(14.0).items_center()
                 .child(wordmark).child(el().grow(1.0))
-                .child(tabs).child(el().w(search_w).shrink().child(search_field(s)))
+                .child(tabs).child(el().w(search_w).shrink().child(search_field(s, search_w)))
                 .child(el().grow(1.0)).child(buttons))
     }
 }
@@ -2855,7 +2855,8 @@ fn search_placeholder(dest: Dest) -> &'static str {
     }
 }
 
-fn search_field(s: &State) -> El {
+/// `wide`: how much room it has, in points. A field too narrow for its words would set them on several lines.
+fn search_field(s: &State, wide: f32) -> El {
     if on_tv() {
         let typed = if s.query.text.is_empty() {
             search_placeholder(s.dest).to_string()
@@ -2893,7 +2894,7 @@ fn search_field(s: &State) -> El {
             );
     }
     // The live destination drives the channel search from this box.
-    let placeholder = search_placeholder(s.dest);
+    let placeholder = if wide < 215.0 { "Search" } else { search_placeholder(s.dest) };
     let field = text_input(&s.query, TextStyle::new(14.0, 400.0))
         .key("search")
         .label(placeholder)
@@ -2931,7 +2932,7 @@ fn search_field(s: &State) -> El {
                 .on_press(|s: &mut State| s.query = rune::TextEdit::new(""))
                 .child(icon(&icons::CLOSE, 14.0).color(c(0xD0D0D0))),
         );
-    } else if !cfg!(target_os = "android") && !forced_phone() {
+    } else if wide >= 275.0 && !cfg!(target_os = "android") && !forced_phone() {
         r = r.child(label(if mac() { "⌘F" } else { "Ctrl+F" }, 11.0, 400.0, c(0x8A8A8A)).live_opacity(&s.desktop_header_opacity));
     }
     r

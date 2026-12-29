@@ -300,7 +300,7 @@ impl<'a> Finder<'a> {
             if off == nearest {
                 add(&mut ways, Way {
                     title: slot_family(slot, Some(&event.sport)),
-                    region: slot.region.clone(),
+                    region: slot.region.to_string(),
                     logo: slot.logo.clone(),
                     evidence: Evidence::Slot,
                     when,
@@ -330,7 +330,7 @@ impl<'a> Finder<'a> {
                 let of_sport = a.sport == Some(event.sport.as_str());
                 // "Live: NBA Basketball" on a local station of the network the schedule gives the game to.
                 let network = || {
-                    of_sport && !a.matchup && a.channel.region == "US" && (a.start - event.start).abs() <= 45 * MINUTE && {
+                    of_sport && !a.matchup && &*a.channel.region == "US" && (a.start - event.start).abs() <= 45 * MINUTE && {
                         let name = names::words(&a.channel.name);
                         networks.iter().any(|n| name.contains(n.as_str()))
                     }
@@ -416,7 +416,7 @@ impl<'a> Finder<'a> {
         let locals = network.into_iter().flat_map(|n| self.channels.channels.iter().filter(move |c| network_of(c) == Some(n)));
         keys.into_iter()
             .flat_map(|k| self.by_key.get(&k).into_iter().flatten().copied())
-            .filter(|c| c.region == "US")
+            .filter(|c| &*c.region == "US")
             .chain(locals)
     }
 
@@ -503,7 +503,7 @@ impl<'a> Finder<'a> {
             let on = slot.state == SlotState::Live;
             let way = Way {
                 title: slot_family(slot, Some(sport)),
-                region: slot.region.clone(),
+                region: slot.region.to_string(),
                 logo: slot.logo.clone(),
                 evidence: Evidence::Slot,
                 when: if on { When::Now } else { When::Later },
@@ -561,7 +561,7 @@ impl<'a> Finder<'a> {
             .channels
             .iter()
             .filter(|c| {
-                let theme = c.category.split_once('|').map_or(c.category.as_str(), |(_, t)| t);
+                let theme = c.category.split_once('|').map_or(&*c.category, |(_, t)| t);
                 (own.is_match(&c.name) || (own.is_match(theme) && !feed_category().is_match(theme)))
                     && !not_live().is_match(&c.name)
                     && c.side_feed.is_none()
@@ -589,7 +589,7 @@ const NETWORKS: &[&str] = &["TELEMUNDO", "UNIVISION", "ABC", "NBC", "CBS", "FOX"
 
 /// The network a local station (one known by its call sign) belongs to, by any of the names it goes by.
 pub(super) fn network_of(c: &LiveChannel) -> Option<&'static str> {
-    if c.region != "US" {
+    if &*c.region != "US" {
         return None;
     }
     // "ABC 22 Burlington": a station by its number.
@@ -637,7 +637,7 @@ fn channel_way(c: &LiveChannel, evidence: Evidence, when: When) -> Way {
     Way {
         title: network.map_or_else(|| station_name(&c.name), str::to_string),
         stations: network.and(c.copies.first()).map(|best| (c.name.clone(), best.clone())).into_iter().collect(),
-        region: c.region.clone(),
+        region: c.region.to_string(),
         logo: network.map_or_else(|| c.logo.clone(), network_logo),
         evidence,
         when,

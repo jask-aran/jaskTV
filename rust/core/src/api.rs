@@ -40,6 +40,7 @@ mod live_pages;
 pub(crate) mod manage;
 mod remote_media;
 mod scores_known;
+mod series;
 mod servers;
 mod source_policy;
 mod sources;
@@ -67,7 +68,7 @@ pub struct Api {
     late: AtomicBool,
     /// The sign-in that is getting it, and since when.
     begun: Mutex<(u64, Instant)>,
-    series_loads: crate::flight::Flights<Arc<Value>>,
+    series_loads: crate::flight::Flights<Arc<Vec<series::Episode>>>,
     /// Files whose details are being read for a page: whoever else asks meanwhile shares the answer.
     probe_loads: crate::flight::Flights<Value>,
     index: RwLock<Option<Arc<Index>>>,
@@ -83,7 +84,9 @@ pub struct Api {
     own: Mutex<serde_json::Map<String, Value>>,
     /// Fingerprint-detected intro/credits by media key ({"intro", "credits"}), from prints clients
     /// sent during playback; the ranges also sync as "sk" records when signed in.
-    skips: Mutex<HashMap<String, Value>>,
+    /// Each as text: they are mostly fingerprints, whose numbers take ten times as much parsed, and one is looked at when
+    /// something is played.
+    skips: Mutex<HashMap<String, Box<serde_json::value::RawValue>>>,
     /// An idle fingerprint pass is running (see idle_skips).
     skips_busy: AtomicBool,
     /// Until when the idle detection rests, and the last play it knew of (see `idle_skips`).
@@ -104,7 +107,7 @@ pub struct Api {
     /// Episodes the idle pass couldn't open, and when.
     idle_dead: Mutex<HashMap<String, Instant>>,
     rankings: Mutex<HashMap<&'static str, (Instant, Arc<Vec<(&'static str, Vec<i64>)>>)>>,
-    series: Mutex<HashMap<String, (Instant, Arc<Value>)>>,
+    series: Mutex<HashMap<String, (Instant, Arc<Vec<series::Episode>>)>>,
     series_refreshes: Arc<Mutex<HashMap<String, Instant>>>,
     /// What ffprobe said about a media key's file: {duration, video, audio, width, height}.
     probes: Mutex<HashMap<String, Value>>,
@@ -806,7 +809,7 @@ impl Api {
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
         let files_kept = files::Files::open(&dir);
-        let skips: HashMap<String, Value> = std::fs::read(dir.join("skips.json"))
+        let skips: HashMap<String, Box<serde_json::value::RawValue>> = std::fs::read(dir.join("skips.json"))
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
@@ -1730,20 +1733,8 @@ impl Api {
             }
             "ep" => {
                 let (series, id) = rest.split_once('/')?;
-                let info = self.series_info(core, ix, li, series, false)?;
-                let lists: Vec<&Value> = match &info["episodes"] {
-                    Value::Object(m) => m.values().collect(),
-                    Value::Array(a) => a.iter().collect(),
-                    _ => vec![],
-                };
-                let e = lists
-                    .into_iter()
-                    .filter_map(Value::as_array)
-                    .flatten()
-                    .find(|e| text(&e["id"]) == id)?;
-                let ext = Some(text(&e["container_extension"]))
-                    .filter(|x| !x.is_empty())
-                    .unwrap_or_else(|| "mkv".into());
+                let episodes = self.series_info(core, ix, li, series, false)?;
+                let ext = &episodes.iter().find(|e| &*e.id == id)?.ext;
                 Some((
                     format!("{}/series/{}/{}/{id}.{ext}", l.url, l.user, l.pass),
                     agent,
@@ -2230,7 +2221,7 @@ impl Api {
     }
 
     fn raw_ranges(&self, link: &crate::link::Link, key: &str) -> Option<Value> {
-        let local = self.skips.lock().unwrap().get(key).cloned();
+        let local = self.skips.lock().unwrap().get(key).and_then(|v| serde_json::from_str::<Value>(v.get()).ok());
         let remote = link.shared("sk", key);
         match (local, remote) {
             (Some(l), Some(r)) => Some(crate::link::merge_skips_values(
@@ -2841,11 +2832,12 @@ impl Api {
         let merged = {
             let mut m = self.skips.lock().unwrap();
             let remote = link.shared("sk", key);
-            let existing = match (m.get(key), remote.as_ref()) {
+            let local = m.get(key).and_then(|v| serde_json::from_str::<Value>(v.get()).ok());
+            let existing = match (local, remote.as_ref()) {
                 (Some(l), Some(r)) => {
-                    Some(crate::link::merge_skips_values(Some(l), Some("1"), r, "0"))
+                    Some(crate::link::merge_skips_values(Some(&l), Some("1"), r, "0"))
                 }
-                (Some(l), None) => Some(l.clone()),
+                (Some(l), None) => Some(l),
                 (None, Some(r)) => Some(r.clone()),
                 (None, None) => None,
             };
@@ -2854,13 +2846,10 @@ impl Api {
             if existing.as_ref() == Some(&merged) {
                 return;
             }
-            m.insert(key.to_string(), merged.clone());
+            if let Ok(text) = serde_json::value::to_raw_value(&merged) { m.insert(key.to_string(), text); }
             let tmp = self.dir.join("skips.json.tmp");
-            if std::fs::write(
-                &tmp,
-                Value::Object(m.iter().map(|(k, v)| (k.clone(), v.clone())).collect()).to_string(),
-            )
-            .is_ok()
+            if serde_json::to_vec(&*m)
+                .is_ok_and(|b| std::fs::write(&tmp, b).is_ok())
             {
                 let _ = std::fs::rename(&tmp, self.dir.join("skips.json"));
             }
@@ -3754,7 +3743,7 @@ impl Api {
         login: usize,
         series: &str,
         fresh: bool,
-    ) -> Option<Arc<Value>> {
+    ) -> Option<Arc<Vec<series::Episode>>> {
         let _ = core;
         let l = ix.logins.get(login)?;
         let key = format!("{}|{series}", l.uid);
@@ -3781,7 +3770,7 @@ impl Api {
             if fresh && age >= Duration::from_secs(6 * 3600) {
                 self.refresh_series_in_background(l, &key, &file, series);
             }
-            let v = Arc::new(v);
+            let v = Arc::new(series::read(&v));
             let at = Instant::now().checked_sub(age).unwrap_or_else(Instant::now);
             self.series.lock().unwrap().insert(key, (at, v.clone()));
             return Some(v);
@@ -3798,7 +3787,7 @@ impl Api {
             let _ = std::fs::create_dir_all(file.parent().unwrap());
             let tmp = file.with_extension(format!("part{}", std::process::id()));
             if std::fs::write(&tmp, v.to_string()).is_ok() { let _ = std::fs::rename(&tmp, &file); }
-            let v = Arc::new(v);
+            let v = Arc::new(series::read(&v));
             self.series.lock().unwrap().insert(key.clone(), (Instant::now(), v.clone()));
             Some(v)
         });
@@ -3855,73 +3844,29 @@ impl Api {
         series: &str,
         positions: &serde_json::Map<String, Value>,
     ) -> Vec<Value> {
-        let Some(info) = self.series_info(core, ix, login, series, true) else {
+        let Some(episodes) = self.series_info(core, ix, login, series, true) else {
             return vec![];
         };
-        Self::episodes_from_info(ix, login, series, positions, &info)
+        Self::episodes_as_shown(ix, login, series, positions, &episodes)
     }
 
-    fn episodes_from_info(
+    fn episodes_as_shown(
         ix: &Index,
         login: usize,
         series: &str,
         positions: &serde_json::Map<String, Value>,
-        info: &Value,
+        episodes: &[series::Episode],
     ) -> Vec<Value> {
         let l = &ix.logins[login];
         let source_name = ix.show_of(login, series).map_or(String::new(), |s| s.1);
         let source_name = source_name.as_str();
-        let mut out = Vec::new();
-        let seasons: Vec<(i64, &Value)> = match &info["episodes"] {
-            Value::Object(m) => m.iter().map(|(k, v)| (k.parse().unwrap_or(0), v)).collect(),
-            Value::Array(a) => a
-                .iter()
-                .enumerate()
-                .map(|(i, v)| (i as i64 + 1, v))
-                .collect(),
-            _ => vec![],
-        };
-        for (season, list) in seasons {
-            for e in list.as_array().into_iter().flatten() {
-                let id = text(&e["id"]);
-                if id.is_empty() {
-                    continue;
-                }
-                let n = num(&e["episode_num"]);
-                let s = if num(&e["season"]) > 0 {
-                    num(&e["season"])
-                } else {
-                    season
-                };
-                let ext = Some(text(&e["container_extension"]))
-                    .filter(|x| !x.is_empty())
-                    .unwrap_or_else(|| "mkv".into());
-                let key = format!("ep|{}|{series}/{id}", l.uid);
-                let name = episode_name(&text(&e["title"]));
-                let info = &e["info"];
-                let video = &info["video"];
-                let audio = &info["audio"];
-                let width = num(&video["width"]);
-                let height = num(&video["height"]);
-                // Xtream series info often includes stream metadata from the provider's own probe.
-                // Preserve its provenance; a successful local probe takes priority.
-                let advertised = (width > 0 && height > 0).then(|| json!({
-                    "width": width, "height": height, "video": video["codec_name"],
-                    "audio": audio["codec_name"], "channels": audio["channels"],
-                    "languages": audio["tags"]["language"].as_str().map(|l| vec![l]).unwrap_or_default(),
-                    "hdr": match video["color_transfer"].as_str() { Some("smpte2084") => Some("HDR10"), Some("arib-std-b67") => Some("HLG"), _ => None },
-                    "duration": num(&info["duration_secs"]), "bitrate": num(&info["bitrate"]) * 1000,
-                    "metadataOrigin": "provider"
-                }));
-                let added = num(&e["added"]);
-                out.push(json!({ "season": s, "episode": n, "name": name, "overview": e["info"]["plot"].as_str().filter(|p| !p.is_empty()),
-                    "still": e["info"]["movie_image"].as_str().filter(|p| p.starts_with("http")), "mediaKey": key,
-                    "url": format!("{}/series/{}/{}/{id}.{ext}", l.url, l.user, l.pass), "position": positions.get(&key),
-                    "quality": quality(source_name), "sourceName": source_name, "probe": advertised,
-                    "added": if added > 0 && added < 1_000_000_000_000 { added * 1000 } else { added },
-                    "label": format!("S{s} E{n}") }));
-            }
-        }
+        let mut out: Vec<Value> = episodes.iter().map(|e| {
+            let key = format!("ep|{}|{series}/{}", l.uid, e.id);
+            json!({ "season": e.season, "episode": e.n, "name": e.name, "overview": e.plot, "still": e.still, "mediaKey": key,
+                "url": format!("{}/series/{}/{}/{}.{}", l.url, l.user, l.pass, e.id, e.ext), "position": positions.get(&key),
+                "quality": quality(source_name), "sourceName": source_name, "probe": e.probe(), "added": e.added,
+                "label": format!("S{} E{}", e.season, e.n) })
+        }).collect();
         out.sort_by_key(|e| {
             (
                 e["season"].as_i64().unwrap_or(0),
@@ -4467,9 +4412,9 @@ impl Api {
             std::fs::read(file)
                 .ok()
                 .and_then(|b| serde_json::from_slice(&b).ok())
-                .map(Arc::new)
+                .map(|v| Arc::new(series::read(&v)))
         });
-        info.map(|v| Self::episodes_from_info(ix, login, series, positions, &v))
+        info.map(|v| Self::episodes_as_shown(ix, login, series, positions, &v))
             .unwrap_or_default()
     }
 }
