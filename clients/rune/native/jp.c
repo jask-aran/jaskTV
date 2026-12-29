@@ -1502,6 +1502,18 @@ decoder_ready:
 
     if (!j->vframe || !j->aframe) goto fail;
     memset(info, 0, sizeof *info);
+    // An MP4's length is only added up from its tracks by the look at its packets, which it is opened without.
+    if (j->ic->duration <= 0) {
+        int64_t longest = 0;
+        for (unsigned i = 0; i < j->ic->nb_streams; i++) {
+            AVStream *st = j->ic->streams[i];
+            if (st->codecpar->codec_type != AVMEDIA_TYPE_VIDEO && st->codecpar->codec_type != AVMEDIA_TYPE_AUDIO) continue;
+            if (st->disposition & AV_DISPOSITION_ATTACHED_PIC || st->duration <= 0) continue;
+            int64_t end = av_rescale_q(st->duration, st->time_base, AV_TIME_BASE_Q);
+            if (end > longest) longest = end;
+        }
+        if (longest > 0) j->ic->duration = longest;
+    }
     info->duration = j->ic->duration > 0 ? (double)j->ic->duration / AV_TIME_BASE : 0.0;
     info->width = vs->codecpar->width; info->height = vs->codecpar->height;
     info->transfer = vs->codecpar->color_trc; info->primaries = vs->codecpar->color_primaries;

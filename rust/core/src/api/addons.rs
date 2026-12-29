@@ -739,7 +739,7 @@ impl Addons {
         let until = Instant::now() + FIND;
         // Its own add-on first. The others when that one is gone, or has nothing that plays.
         let (own, others): (Vec<Addon>, Vec<Addon>) = addons.into_iter().partition(|a| a.id == key.addon);
-        let (mut tried, mut waiting, mut silent, mut shut) = (0, false, Vec::new(), None::<String>);
+        let (mut tried, mut waiting, mut torrents, mut silent, mut shut) = (0, false, false, Vec::new(), None::<String>);
         // The file someone chose, or the best there was: its resolution.
         let (mut asked, mut top) = (None::<u8>, 0);
         let mut chosen = self.did(&key.text());
@@ -750,6 +750,7 @@ impl Addons {
             let found = self.find_in(some, key.show, key.tmdb, key.at, true, imdb);
             silent.extend(found.silent);
             waiting |= found.streams.iter().flat_map(|(_, s)| s.iter()).any(|s| s.waiting);
+            torrents |= found.streams.iter().flat_map(|(_, s)| s.iter()).any(|s| s.magnet.is_some());
             if asked.is_none() && key.exact() {
                 asked = found.streams.iter().filter(|(a, _)| a.id == key.addon).flat_map(|(_, s)| s.iter()).find(|s| s.pick == key.pick).map(Stream::res)
                     .or_else(|| key.pick.split('.').next()?.parse().ok());
@@ -799,6 +800,7 @@ impl Addons {
             Some(name) => format!("{name} couldn’t get into its service. Check your account there."),
             None if tried > 0 => "None of the copies would play.".into(),
             None if waiting => "No copy is ready. Choose one in Sources to have its service fetch it.".into(),
+            None if torrents => "This is only there as torrents. Choose one in Sources.".into(),
             None if !silent.is_empty() => format!("{} didn’t answer.", silent.join(" and ")),
             None => "Your add-ons have nothing for this that plays.".into(),
         })

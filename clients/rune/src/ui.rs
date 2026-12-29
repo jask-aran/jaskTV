@@ -9185,7 +9185,8 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
     let at = p.scrub.unwrap_or(t);
     let fraction = if dur > 0.0 { (at / dur) as f32 } else { 0.0 };
     let bar_w = (w - pad_l - pad_r).max(1.0);
-    let mut title = col().gap(if phone { 2.0 } else { 3.0 }).grow(1.0).min_w(0.0).window_drag();
+    // One line or two, the title, the clock and the badge are each level with the button.
+    let mut title = col().h(btn).justify_center().gap(if phone { 2.0 } else { 3.0 }).grow(1.0).min_w(0.0).window_drag();
     let (series, name) = live::player_title(s, p);
     if let Some(series) = series {
         title = title.child(label(series, if phone { 11.0 } else if tv { tv_metrics::PLAYER_SERIES } else { 13.0 }, 500.0, white(0.7)).truncate());
@@ -9216,7 +9217,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
     let top = {
         // The clock shrinks/truncates against the title (grow + min_w 0 above) and the
         // quality badge instead of painting over them when the title is long.
-        let mut clock = col().items_end().gap(3.0).min_w(0.0).shrink().child(label(
+        let mut clock = col().h(btn).justify_center().items_end().gap(3.0).min_w(0.0).shrink().child(label(
             crate::backend::wall_time(0.0),
             if tv { tv_metrics::PLAYER_CLOCK } else { 18.0 },
             600.0,
@@ -9235,7 +9236,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
         if let Some(badge) = p.video.as_ref().and_then(|v| v.badge()) {
             top.child(
                 el().key("quality")
-                    .mt(if phone { 0.0 } else { 4.0 })
+                    .mt((btn - if phone || tv { 24.0 } else { 28.0 }) / 2.0)
                     .h(if phone || tv { 24.0 } else { 28.0 })
                     .px(if phone { 8.0 } else { 10.0 })
                     .center()
