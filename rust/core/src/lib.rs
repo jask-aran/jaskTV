@@ -1043,6 +1043,10 @@ fn serve(cfg: Config, server: Arc<Server>, port: u16, launch_token: Option<Strin
     let media = library
         .as_ref()
         .map(|l| Arc::new(media::Media::new(l.dir())));
+    // Read beside the rest: Home's pictures come through here, and don't wait for it.
+    if let Some(m) = media.clone() {
+        std::thread::spawn(move || m.open());
+    }
     let account_panel = if cfg.account_server.is_empty() {
         String::new()
     } else {

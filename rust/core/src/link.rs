@@ -454,7 +454,7 @@ impl Link {
     }
 
     fn load_synced(&self, signed_in: bool) {
-        let Some(v) = read_kept::<serde_json::Value>(&self.synced_path()) else {
+        let Some(mut v) = read_kept::<serde_json::Value>(&self.synced_path()) else {
             return;
         };
         let mut s = self.synced.lock().unwrap();
@@ -466,15 +466,12 @@ impl Link {
         if signed_in && v["profiles"] == true && v["reminders"] == true {
             s.seq = v["seq"].as_i64().unwrap_or(0);
         }
-        let map = |k: &str| {
-            v[k].as_object()
-                .map(|o| {
-                    o.iter()
-                        .map(|(a, b)| (a.clone(), b.clone()))
-                        .collect::<std::collections::BTreeMap<_, _>>()
-                })
-                .unwrap_or_default()
+        // Taken out, not copied: years of watching are thousands of records, and core answers nothing until they are in.
+        let mut map = |k: &str| match v[k].take() {
+            serde_json::Value::Object(o) => o.into_iter().collect::<std::collections::BTreeMap<_, _>>(),
+            _ => Default::default(),
         };
+        let (playlists, settings, pending_positions, positions) = (map("pl"), map("st"), map("pendingWp"), map("wp"));
         // Pending is parsed first: while signed out it is what marks an account-shaped record as a
         // local change (written signed out), so the stale account copies in an old synced.json are
         // not restored as if they were this device's. Account-synced records that are not queued
@@ -497,16 +494,15 @@ impl Link {
             .collect();
         let pending_live =
             |coll: &str, key: &str| live_pending.contains(&(coll.to_string(), key.to_string()));
-        s.playlists = map("pl")
+        s.playlists = playlists
             .into_iter()
             .filter(|(k, _)| signed_in || pending_live("pl", k))
             .collect();
-        s.settings = map("st")
+        s.settings = settings
             .into_iter()
             .filter(|(k, _)| signed_in || pending_live("st", k))
             .collect();
-        s.pending_positions = map("pendingWp");
-        let positions = map("wp");
+        s.pending_positions = pending_positions;
         let local_positions: std::collections::HashSet<String> = s
             .pending
             .iter()

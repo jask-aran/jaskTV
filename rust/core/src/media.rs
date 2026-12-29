@@ -170,7 +170,8 @@ pub struct Media {
     /// The folders that couldn't be read the last time they were looked through.
     away: Mutex<Vec<String>>,
     path: PathBuf,
-    state: Mutex<State>,
+    /// Read from its file by whoever asks first (`state()`): a large library's takes a while, and not everything needs it.
+    held: OnceLock<Mutex<State>>,
     /// Bumped on every files/metadata change, so derived snapshots (the API's owned catalogue) can
     /// tell "nothing changed" from a cheap counter read instead of cloning and comparing every file.
     revision: AtomicU64,
@@ -358,11 +359,9 @@ pub struct Folder {
 
 impl Media {
     pub fn new(dir: &Path) -> Self {
-        let path = dir.join("media.json");
-        let state = crate::link::read_kept(&path).unwrap_or_default();
         Media {
-            path,
-            state: Mutex::new(state),
+            path: dir.join("media.json"),
+            held: OnceLock::new(),
             revision: AtomicU64::new(0),
             scanning: AtomicBool::new(false),
             again: AtomicBool::new(false),
@@ -371,6 +370,16 @@ impl Media {
             detecting: AtomicBool::new(false),
             away: Mutex::default(),
         }
+    }
+
+    /// What it holds. The others who ask while the file is being read wait for it.
+    fn state(&self) -> std::sync::MutexGuard<'_, State> {
+        self.held.get_or_init(|| Mutex::new(crate::link::read_kept(&self.path).unwrap_or_default())).lock().unwrap()
+    }
+
+    /// Reads it, where nobody waits.
+    pub fn open(&self) {
+        drop(self.state());
     }
 
     /// The current revision: changes whenever the files or their metadata change (see bump call sites).
@@ -391,7 +400,7 @@ impl Media {
     }
 
     pub fn folders(&self) -> Vec<Folder> {
-        self.state.lock().unwrap().folders.clone()
+        self.state().folders.clone()
     }
 
     pub fn add_folder(&self, folder: &str, kind: &str) -> Result<(), String> {
@@ -409,7 +418,7 @@ impl Media {
             return Err(format!("{folder} isn't a folder this server can see"));
         }
         let kind = if kind == "shows" { "shows" } else { "movies" }.to_string();
-        let mut s = self.state.lock().unwrap();
+        let mut s = self.state();
         s.folders.retain(|f| f.path != folder);
         s.folders.push(Folder { path: folder, kind });
         self.save(&s);
@@ -419,7 +428,7 @@ impl Media {
 
     /// Stops watching a folder; its files leave the library (the files themselves are untouched).
     pub fn remove_folder(&self, folder: &str) {
-        let mut s = self.state.lock().unwrap();
+        let mut s = self.state();
         s.folders.retain(|f| f.path != folder);
         // By folder, not by letters: "D:\Films" isn't "D:\Films 4K".
         let s_ = &mut *s;
@@ -429,7 +438,7 @@ impl Media {
     }
 
     pub fn status(&self) -> Value {
-        let s = self.state.lock().unwrap();
+        let s = self.state();
         let matched = s.files.iter().filter(|f| f.tmdb.or(f.anilist).is_some()).count();
         let intros = s.files.iter().filter(|f| f.intro.is_some()).count();
         let credits = s.files.iter().filter(|f| f.credits.is_some()).count();
@@ -455,7 +464,7 @@ impl Media {
 
     /// Count titles as api::owned does, without copying files or constructing cards.
     pub fn library_counts(&self) -> Value {
-        let state = self.state.lock().unwrap();
+        let state = self.state();
         let mut films = std::collections::HashSet::new();
         let mut shows = std::collections::HashSet::new();
         for f in &state.files {
@@ -478,7 +487,7 @@ impl Media {
 
     /// Every file, for devices (paths left out: devices play by id).
     pub fn list(&self) -> Value {
-        let s = self.state.lock().unwrap();
+        let s = self.state();
         let files: Vec<Value> = s
             .files
             .iter()
@@ -500,7 +509,7 @@ impl Media {
     /// The films and shows whose name or file name has [`q`] in it, or, without one, those that weren't identified. A show
     /// is one row, whose match is set through its first file. At most [`most`] of them, and how many there are.
     pub fn titles(&self, q: Option<&str>, most: usize) -> (Vec<Value>, usize) {
-        let s = self.state.lock().unwrap();
+        let s = self.state();
         let q = q.map(str::to_lowercase);
         let mut rows: Vec<(&MediaFile, usize)> = Vec::new();
         let mut shows: HashMap<&str, usize> = HashMap::new();
@@ -528,7 +537,7 @@ impl Media {
     /// One film's or show's files. Those whose names say the same show are one part, as their match is set together; each
     /// copy of a film is a part of its own.
     pub fn holding(&self, key: &str) -> Value {
-        let s = self.state.lock().unwrap();
+        let s = self.state();
         let mut parts: Vec<(&MediaFile, Vec<&MediaFile>)> = Vec::new();
         for f in s.files.iter().filter(|f| title_key(f) == key) {
             match parts.iter_mut().find(|(p, _)| f.kind == "episode" && p.guess_title == f.guess_title) {
@@ -546,18 +555,16 @@ impl Media {
 
     /// The film or show a file is of now.
     pub fn key_of(&self, id: &str) -> Option<String> {
-        self.state.lock().unwrap().files.iter().find(|f| f.id == id).map(title_key)
+        self.state().files.iter().find(|f| f.id == id).map(title_key)
     }
 
     /// Every file with its path, for the server's own page.
     pub fn list_full(&self) -> Vec<MediaFile> {
-        self.state.lock().unwrap().files.clone()
+        self.state().files.clone()
     }
 
     pub fn file(&self, id: &str) -> Option<PathBuf> {
-        self.state
-            .lock()
-            .unwrap()
+        self.state()
             .files
             .iter()
             .find(|f| f.id == id)
@@ -605,9 +612,7 @@ impl Media {
             );
         }
         let known: HashMap<String, MediaFile> = self
-            .state
-            .lock()
-            .unwrap()
+            .state()
             .files
             .iter()
             .map(|f| (f.path.clone(), f.clone()))
@@ -729,7 +734,7 @@ impl Media {
         });
         if !asks.is_empty() { self.give(&mut files, &mut was); }
         details(&mut files, tmdb, &self.progress);
-        let mut s = self.state.lock().unwrap();
+        let mut s = self.state();
         // What was set by hand while this looked (it can take minutes), and the folders taken out, stand.
         let held: HashMap<&str, &MediaFile> = s.files.iter().map(|f| (f.path.as_str(), f)).collect();
         for f in &mut files {
@@ -806,7 +811,7 @@ impl Media {
                 }
             }
             details(&mut files, tmdb, &self.progress);
-            let mut s = self.state.lock().unwrap();
+            let mut s = self.state();
             for (mut f, was) in files.into_iter().zip(&jobs[n]) {
                 if let Some(held) = s.files.iter_mut().find(|h| h.id == f.id && !h.manual && h.tmdb == was.tmdb && h.unsure && h.guess_title == f.guess_title) {
                     f.take_skips(held);
@@ -822,7 +827,7 @@ impl Media {
     /// Puts what a scan has found so far in the library. `was` is what the library had of each file when it last looked:
     /// where that isn't so any more, someone has set it by hand, and the scan takes it over.
     fn give(&self, files: &mut [MediaFile], was: &mut Was) {
-        let mut s = self.state.lock().unwrap();
+        let mut s = self.state();
         let State { folders, files: held, .. } = &mut *s;
         let at: HashMap<String, usize> = held.iter().enumerate().map(|(i, f)| (f.path.clone(), i)).collect();
         for f in files.iter_mut() {
@@ -870,7 +875,7 @@ impl Media {
         };
         // Results land as each show (or film) finishes, so a long first pass is useful as it goes.
         let store = |found: Vec<(String, u64, Option<[f64; 2]>, Option<[f64; 2]>, Option<f64>)>| {
-            let mut s = self.state.lock().unwrap();
+            let mut s = self.state();
             for (id, size, intro, credits, duration) in found {
                 if let Some(f) = s.files.iter_mut().find(|f| f.id == id && f.size == size) {
                     (f.intro, f.credits, f.duration, f.skips) =
@@ -1006,7 +1011,7 @@ impl Media {
         let hit = tmdb(&path, "")
             .ok_or("TMDB doesn't know that id (or the server has no TMDB key yet)")?;
         // Worked out on copies: TMDB is asked once for every season, and everything that plays waits for this lock.
-        let s = self.state.lock().unwrap();
+        let s = self.state();
         let show = s
             .files
             .iter()
@@ -1027,7 +1032,7 @@ impl Media {
             changed += 1;
         }
         details(&mut files, tmdb, &self.progress);
-        let mut s = self.state.lock().unwrap();
+        let mut s = self.state();
         for mut f in files {
             if let Some(held) = s.files.iter_mut().find(|h| h.id == f.id) {
                 f.take_skips(held);
@@ -1052,7 +1057,7 @@ impl Media {
 
     /// Forgets a hand-set match so the next scan matches it again: of a show, every episode's, as [`Media::set_match`] set it.
     pub fn unmatch(&self, id: &str) {
-        let mut s = self.state.lock().unwrap();
+        let mut s = self.state();
         let show = s.files.iter().find(|f| f.id == id && f.kind == "episode").map(|f| f.guess_title.clone());
         for f in s.files.iter_mut().filter(|f| f.id == id || (f.kind == "episode" && show.as_ref() == Some(&f.guess_title))) {
             f.tmdb = None;
