@@ -487,12 +487,15 @@ pub fn used(core: &Core, body: Option<&[u8]>) -> (u16, Value) {
     let watching = told.open.iter().any(|o| o.kind.watched());
     let open = told.open.into_iter().filter_map(|o| Some((core.api.login_of_playlist(core, &o.playlist)?, tidy(o)))).collect();
     let now = Instant::now();
-    let watched = {
+    // This and the device's presence say the same, and either may come first.
+    let (watched, changed) = {
         let mut state = LOGINS.state.lock().unwrap();
+        let was = state.shown(&device);
         state.set(&device, &clip(&told.name, 60), open, |_| true, now);
         news();
-        state.watched(Some(&device), now)
+        (state.watched(Some(&device), now), was != state.shown(&device))
     };
+    if changed { say_who_watches(); }
     if watching {
         crate::skips::note_device();
     }
