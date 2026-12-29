@@ -275,7 +275,7 @@ fn a_long_season_is_all_there() {
         std::thread::sleep(std::time::Duration::from_millis(90)); // `tv_arrow_gate` goes by the wall clock
         rt.key(rune::KeyEvent { key: key.clone(), mods: Default::default() });
         rt.key_up(rune::KeyEvent { key, mods: Default::default() });
-        frames(rt, 20);
+        frames(rt, 5);
         rt.core().focused_key().unwrap_or_default().to_string()
     };
     long.update(|_, tx| tx.focus_when_shown("ep-play-1-1", true));
@@ -283,8 +283,17 @@ fn a_long_season_is_all_there() {
     for e in 2..=25 { assert_eq!(press(&mut long, rune::Key::Down), format!("ep-play-1-{e}")); }
     let r = at(&long, "ep-1-25");
     assert!(r[1] >= 0.0 && r[1] + r[3] <= size().1, "it is on screen: {r:?}");
-    long.update(|_, tx| tx.focus_when_shown("cast-0", true));
-    frames(&mut long, 60);
+    // From the seasons beside them as in a short one. Right goes far down to the cast, and Up straight after it to the last one.
+    for (rt, end) in [(&mut short, EPISODES_AT_ONCE as i64), (&mut long, last)] {
+        rt.update(|_, tx| { tx.scroll_to_y("page", 0.0); tx.focus_when_shown("season-1", true); });
+        frames(rt, 40);
+        assert_eq!(press(rt, rune::Key::Down), "ep-play-1-2");
+        assert!(press(rt, rune::Key::Right).starts_with("cast-"));
+        assert_eq!(press(rt, rune::Key::Up), format!("ep-play-1-{end}"));
+    }
+    // Back from an actor's page (`State::back`): the page goes to the cast at once, past all the episodes.
+    long.update(|_, tx| { tx.scroll_into_view_in("page", "cast-0"); tx.focus_when_shown("cast-0", true); });
+    frames(&mut long, 30);
     for e in [last, last - 1, last - 2, last - 3] { assert_eq!(press(&mut long, rune::Key::Up), format!("ep-play-1-{e}")); }
     for e in [last - 2, last - 1, last] { assert_eq!(press(&mut long, rune::Key::Down), format!("ep-play-1-{e}")); }
     let below = press(&mut long, rune::Key::Down);

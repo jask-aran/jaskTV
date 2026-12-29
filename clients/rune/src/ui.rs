@@ -6087,13 +6087,14 @@ fn episodes(s: &State, eps: &[(Episode, usize)], season: i64, downloaded_only: b
     let grid = if tiles.list.len() <= EPISODES_AT_ONCE {
         across(row()).flex_wrap().gap(cell_gap).children(tiles.list.iter().map(|t| episode_tile(s, &tiles, t)))
     } else {
-        // Of a long season only the rows near the screen are built.
+        // Of a long season only the rows near the screen are built. All of those at once (`Eager`): built a few at a time, an
+        // arrow pressed just after a long way down lands on whichever was there.
         let (cols, count) = (cols as usize, tiles.list.len());
         let rows = count.div_ceil(cols);
         // Another season, or another number of episodes, is another list to Rune, which keeps the old one's heights.
         let key = format!("episodes-{season}-{count}-{cols}");
         let inner = key.clone();
-        across(col()).key(key).growth(GrowthSpec::default()).virtual_rows(rows, if on_tv() { 84.0 } else { 98.0 } + cell_gap,
+        across(col()).key(key).growth(GrowthSpec::default()).virtual_fill(rune::VirtualFill::Eager).virtual_rows(rows, if on_tv() { 84.0 } else { 98.0 } + cell_gap,
             move |_: &State, r| Cow::Owned(format!("{inner}-{r}")),
             move |s: &State, r| row().w_full().gap(cell_gap).pb(if r + 1 < rows { cell_gap } else { 0.0 })
                 .children(tiles.list[r * cols..((r + 1) * cols).min(count)].iter().map(|t| episode_tile(s, &tiles, t))))
