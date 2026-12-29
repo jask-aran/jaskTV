@@ -1,13 +1,22 @@
-//! One device's remote. It is a remote: a solid body, a ring of arrows round OK, and round keys under it in three columns as
+//! One device's remote. It is a remote: a frosted body, a ring of arrows round OK, and round keys under it in three columns as
 //! wide as the ring. The same on every device; a phone becomes one, over its whole screen. Where there's
 //! little height (a phone on its side, a low window, a TV) the keys are beside the ring.
 use super::*;
 
+/// The body over a film, where glass would have to blur every frame of it.
 const BODY: u32 = 0x161618;
-const RING: u32 = 0x262629;
-const KEY: u32 = 0x2C2C30;
-const OVER: u32 = 0x3A3A3F;
-const DOWN: u32 = 0x4C4C53;
+/// Light on the glass rather than colours of their own, so the frost goes on under the keys. Of white, how much.
+const RING: f32 = 0.06;
+const KEY: f32 = 0.095;
+const OK: f32 = 0.12;
+const OVER: f32 = 0.17;
+const DOWN: f32 = 0.27;
+
+/// The body, of the same glass as the list of devices, on every device and a phone's whole screen too.
+fn body(s: &State, e: El) -> El {
+    if s.play.is_some() { return e.instant_entrances().fill(c(BODY)).gradient(white(0.05), black(0.2)).border_gradient(1.0, white(0.2), white(0.05)); }
+    crate::components::glass_sheet(e, 32.0, if on_tv() { 0.92 } else { 0.55 })
+}
 
 /// Of the ring's width: a key, the volume keys' height, and the gaps between the rows.
 const ROUND: f32 = 0.25;
@@ -36,7 +45,7 @@ impl Keys<'_> {
         let id = self.id.to_string();
         // A pointer rests on them; a thumb doesn't, and would leave the word behind.
         let e = if phone_layout() || on_tv() { e } else { e.help(name.to_string()) };
-        e.key(key).label(name.to_string()).cursor(Cursor::Pointer).focusable(true).press_on_return().tv_inner_ring().focus_fill(c(OVER)).hover_fill(c(OVER)).press_fill(c(DOWN))
+        e.key(key).label(name.to_string()).cursor(Cursor::Pointer).focusable(true).press_on_return().tv_inner_ring().focus_fill(white(OVER)).hover_fill(white(OVER)).press_fill(white(DOWN))
             .on_press(move |s: &mut State| {
                 let generation = s.devices.generation;
                 send(s, &id, command.clone(), move |s, _, sent| {
@@ -53,7 +62,7 @@ impl Keys<'_> {
         let size = self.d * ROUND;
         // No word in a key too small to read it in.
         let face = Face { word: if size < 48.0 { "" } else { face.word }, ..face };
-        let e = col().size(size, size).radius(size / 2.0).center().gap(size * 0.03).fill(c(KEY)).border_gradient(1.0, white(0.13), white(0.03))
+        let e = col().size(size, size).radius(size / 2.0).center().gap(size * 0.03).fill(white(KEY)).border_gradient(1.0, white(0.13), white(0.03))
             .children(face.glyph.map(|g| icon(g, size * if face.word.is_empty() { 0.42 } else { 0.34 }).color(self.ink())))
             .children((!face.word.is_empty()).then(|| label(face.word, (size * 0.165).max(9.5), 600.0, white(if self.works { 0.72 } else { 0.3 }))));
         self.sends(e, face.name, command)
@@ -66,15 +75,15 @@ impl Keys<'_> {
         let deep = (d - ok) / 2.0;
         let (across, far, mid) = (d * 0.44, d - deep, (d - d * 0.44) / 2.0);
         let at = [(mid, 0.0, across, deep), (0.0, mid, deep, across), (far, mid, deep, across), (mid, far, across, deep)];
-        let mut out = el().size(d, d).radius(d / 2.0).fill(c(RING)).gradient(white(0.05), black(0.12)).border_gradient(1.0, white(0.16), white(0.03)).clip_corners([d / 2.0; 4]);
+        let mut out = el().size(d, d).radius(d / 2.0).fill(white(RING)).border_gradient(1.0, white(0.16), white(0.03)).clip_corners([d / 2.0; 4]);
         for ((glyph, name, command), (x, y, w, h)) in ways.into_iter().zip(at) {
             let way = el().pin(Some(x), Some(y), None, None).size(w, h).radius(w.min(h) / 2.0).center().child(icon(glyph, d * 0.115).color(self.ink()));
             out = out.child(self.sends(way, name, command));
         }
         let (glyph, name, command) = middle;
-        let centre = el().pin(Some(deep), Some(deep), None, None).size(ok, ok).radius(ok / 2.0).center().fill(c(0x37373C)).border_gradient(1.0, white(0.2), white(0.05));
+        let centre = el().pin(Some(deep), Some(deep), None, None).size(ok, ok).radius(ok / 2.0).center().fill(white(OK)).border_gradient(1.0, white(0.2), white(0.05));
         let centre = match glyph { Some(g) => centre.child(icon(g, ok * 0.4).color(self.ink())), None => centre.child(label(name, ok * 0.22, 700.0, self.ink())) };
-        out.child(self.sends(centre, name, command).focus_fill(c(DOWN)).hover_fill(c(0x45454B)).autofocus())
+        out.child(self.sends(centre, name, command).focus_fill(white(DOWN)).hover_fill(white(OVER)).autofocus())
     }
 
     fn row(&self, keys: [El; 3]) -> El { row().w(self.d).justify_between().children(keys) }
@@ -88,7 +97,7 @@ impl Keys<'_> {
         };
         let line = |up: bool| el().size(h * 0.34, h * 0.34).child(el().pin(Some(0.0), Some(h * 0.17 - 1.0), Some(0.0), None).h(2.0).radius(1.0).fill(self.ink()))
             .children(up.then(|| el().pin(Some(h * 0.17 - 1.0), Some(0.0), None, Some(0.0)).w(2.0).radius(1.0).fill(self.ink())));
-        row().w(w).h(h).radius(h / 2.0).fill(c(KEY)).border_gradient(1.0, white(0.13), white(0.03))
+        row().w(w).h(h).radius(h / 2.0).fill(white(KEY)).border_gradient(1.0, white(0.13), white(0.03))
             .child(end(line(false), "Volume down", -1, true)).child(end(line(true), "Volume up", 1, false))
             .child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center().inert().child(icon(&SPEAKER, h * 0.46).color(white(if self.works { 0.6 } else { 0.3 }))))
     }
@@ -256,7 +265,7 @@ pub(super) fn remote(s: &State, device: &Value, w: f32, h: f32) -> El {
     let keys = Keys { id, d, playing: p["playing"] == true, works: near };
     let controls = (!receiver || on.is_some()).then(|| if receiver { keys.film() } else { keys.full() });
 
-    let round = |key: &'static str, glyph: &'static Icon, word: &'static str| el().key(key).size(side, side).radius(side / 2.0).center().fill(c(KEY)).hover_fill(c(OVER)).press_fill(c(DOWN)).cursor(Cursor::Pointer)
+    let round = |key: &'static str, glyph: &'static Icon, word: &'static str| el().key(key).size(side, side).radius(side / 2.0).center().fill(white(KEY)).hover_fill(white(OVER)).press_fill(white(DOWN)).cursor(Cursor::Pointer)
         .help(if phone { "" } else { word }).label(word).tv().tv_inner_ring().child(icon(glyph, side * 0.46).color(Color::WHITE));
     let wide = match (phone, beside) { (true, true) => (w - 96.0 - 2.0 * d).max(180.0), (true, false) => (w - 40.0).min(420.0), (false, true) => 2.0 * d + 24.0, (false, false) => d.max(224.0) };
     // What went wrong stands where the name was: a line of its own would move the keys from under a thumb.
@@ -270,18 +279,18 @@ pub(super) fn remote(s: &State, device: &Value, w: f32, h: f32) -> El {
 
     if phone && beside {
         let (ring, keys) = controls.map_or((None, None), |(a, b)| (Some(a), Some(b)));
-        let page = row().key("remote").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).instant_entrances().fill(c(BODY)).px(24.0).gap(24.0).items_center().justify_center()
+        let page = body(s, row().key("remote").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).border(0.0, white(0.0)).px(24.0).gap(24.0).items_center().justify_center()
             .child(col().w(wide).gap(20.0).child(head).children(about)).children(ring).children(keys);
         return dialog(page, "Remote");
     }
     let controls = controls.map(|(ring, keys)| if beside { row().gap(24.0) } else { col().gap(d * UNDER_RING) }.items_center().child(ring).child(keys));
     if phone {
         // The phone is the remote: its keys low, where a thumb is, and what is on over them.
-        let page = col().key("remote").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).instant_entrances().fill(c(BODY)).gradient(white(0.035), black(0.25)).pt(over + 8.0).pb(under + 20.0).items_center()
+        let page = body(s, col().key("remote").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).border(0.0, white(0.0)).pt(over + 8.0).pb(under + 20.0).items_center()
             .child(head).child(el().grow(1.0).min_h(10.0)).children(about).child(el().grow(1.0).min_h(12.0)).children(controls);
         return dialog(page, "Remote");
     }
-    let body = col().key("remote").padding(18.0).gap(16.0).radius(38.0).min_h(0.0).items_center().fill(c(BODY)).gradient(white(0.05), black(0.2)).border_gradient(1.0, white(0.2), white(0.05)).shadow(10.0, 34.0, black(0.6)).instant_entrances();
+    let body = body(s, col().key("remote").padding(18.0).gap(16.0).radius(38.0).min_h(0.0).items_center()).shadow(10.0, 34.0, black(0.6));
     let anchor = button(s);
     let body = if let Some((key, at)) = anchor { body.anchored_fit(key, at, rune::Align::End, if s.play.is_some() { PLAYER_GAP } else { 10.0 }).anchored_margin(12.0) } else { body.max_h(h - 24.0) };
     let body = dialog(body.scroll(ScrollSpec::default()).child(head).children(about).children(controls), "Remote");

@@ -3,6 +3,8 @@
 //!  - `GET /api/search/all?q=`: films and shows, games and channels, each the likeliest first, and in which order the kinds
 //!    are to be shown.
 //!  - `GET /api/search/people?q=`: people TMDB knows. Asked apart, as it's over the internet and the rest is here.
+//!  - `GET /api/search/named?q=`: films and shows by the other names they have ("shingeki no kyojin", "la casa de papel"),
+//!    which only TMDB knows. For when nothing here has the words as they were typed (`guessed`).
 //!
 //! Nothing here opens a stream or asks the playlist's provider anything: games are what Live TV last found.
 use super::live_pages;
@@ -39,7 +41,7 @@ pub(super) fn all(core: &Core, titles: Value, typed: &str) -> Value {
     let title_fit = written.or_else(|| first.and_then(|t| best(&q, [t], true))).unwrap_or(0);
     // The channels are sorted the first time anything asks for them, which takes a few seconds.
     let sorting = core.api.whats_on.made() == 0;
-    json!({"order": order(title_fit, game_fit, channel_fit), "titles": titles, "games": games, "channels": channels, "sorting": sorting})
+    json!({"order": order(title_fit, game_fit, channel_fit), "titles": titles, "games": games, "channels": channels, "sorting": sorting, "guessed": guess})
 }
 
 /// Films and shows first, unless a game's or channel's name is clearly what was typed.
@@ -88,6 +90,39 @@ fn games(q: &Query, guess: bool, listings: &[Value]) -> (Vec<Value>, i32) {
             "sides": sides, "ways": g["ways"].as_array().map_or(0, Vec::len)})
     }).collect();
     (cards, fit)
+}
+
+/// What there is to play of what TMDB finds under these words, the best known first.
+pub(super) fn named(core: &Core, ix: &super::Index, typed: &str) -> Value {
+    let typed = typed.trim();
+    if typed.chars().count() < 3 { return json!([]); }
+    let ask = format!("query={}&include_adult=false", crate::search::enc(typed));
+    let (films, shows) = std::thread::scope(|scope| {
+        let shows = scope.spawn(|| super::tmdb(core, "search/tv", &ask));
+        (super::tmdb(core, "search/movie", &ask), shows.join().ok().flatten())
+    });
+    let owned = super::owned_snapshot(core);
+    let cards = known_titles(&films, &shows).into_iter().filter_map(|(show, id)| {
+        let mine = owned.iter().position(|o| o.show == show && o.tmdb == Some(id));
+        let entry = match ix.listed(show, id) {
+            Some((info, quality)) => super::Entry::Listed { info, quality, added: 0, owned: mine.is_some() },
+            None => super::Entry::Owned(mine?),
+        };
+        super::entry_card(&owned, show, entry)
+    });
+    cards.take(12).collect()
+}
+
+/// TMDB's first finds of each kind, the more popular first: it puts a film of that very name nobody saw over the one
+/// everybody calls that.
+fn known_titles(films: &Option<Value>, shows: &Option<Value>) -> Vec<(bool, i64)> {
+    let rows = |v: &Option<Value>, show: bool| -> Vec<(f64, bool, i64)> {
+        v.as_ref().and_then(|v| v["results"].as_array()).into_iter().flatten().take(10).filter_map(|r| Some((r["popularity"].as_f64().unwrap_or(0.0), show, r["id"].as_i64()?))).collect()
+    };
+    let mut all = rows(films, false);
+    all.extend(rows(shows, true));
+    all.sort_by(|a, b| b.0.total_cmp(&a.0));
+    all.into_iter().map(|(_, show, id)| (show, id)).collect()
 }
 
 /// People by name, the best known first.
@@ -140,6 +175,13 @@ mod tests {
         assert_eq!(order(90, 90, 90)[0], "titles");
         assert_eq!(order(61, 0, 90), ["channels", "titles", "games"]);
         assert_eq!(order(0, 90, 0)[0], "games");
+    }
+
+    #[test]
+    fn other_names_give_the_best_known_first() {
+        let v = |rows: &[(i64, f64)]| Some(json!({"results": rows.iter().map(|(id, p)| json!({"id": id, "popularity": p})).collect::<Vec<_>>()}));
+        assert_eq!(known_titles(&v(&[(1, 2.0), (2, 9.0)]), &v(&[(7, 50.0)])), [(true, 7), (false, 2), (false, 1)]);
+        assert!(known_titles(&None, &Some(json!({"success": false}))).is_empty());
     }
 
     #[test]

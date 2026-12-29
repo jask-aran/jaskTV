@@ -74,6 +74,8 @@ pub struct Found {
     pub order: Vec<String>,
     /// Core hasn't sorted the channels yet, so there may be some.
     pub sorting: bool,
+    /// Nothing has the words as they were typed: `titles` are what nearly does, if anything.
+    pub guessed: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -7819,13 +7821,25 @@ fn poll_search(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 if s.search_generation != generation { return; }
                 // Not "nothing matches": it wasn't looked for. Again in a moment.
                 let Ok(mut found) = r else { s.search_due = Some(s.clock + 3.0); return };
-                s.results = Some(std::mem::take(&mut found.titles));
+                // Asked again only for the channels: the titles are here, and may have been added to.
+                let titles = std::mem::take(&mut found.titles);
+                if s.search_waits == 0 || s.results.is_none() { s.results = Some(titles); }
                 found.people = std::mem::take(&mut s.found.people);
                 s.found = found;
                 s.bump_listing_rev();
                 // Asked again until they're sorted, but not for ever: a list may not come.
                 if s.found.sorting && s.search_waits < 20 { s.search_waits += 1; s.search_due = Some(s.clock + 1.5); }
                 if s.search_waits > 1 { return; }
+                // It may go by another name, which core has to ask TMDB for. What has that name goes before the guesses.
+                if s.found.guessed {
+                    net::get(&s.handle, &format!("/api/search/named?q={}", enc(&s.searched)), move |s: &mut State, r: Result<Vec<Card>, String>, _| {
+                        let Some(mut named) = r.ok().filter(|n| s.search_generation == generation && !n.is_empty()) else { return };
+                        let guesses = s.results.take().unwrap_or_default();
+                        named.extend(guesses.into_iter().filter(|g| !named.iter().any(|n| n.key == g.key)).collect::<Vec<_>>());
+                        s.results = Some(named);
+                        s.bump_listing_rev();
+                    });
+                }
                 // Over the internet, so after what is here.
                 net::get(&s.handle, &format!("/api/search/people?q={}", enc(&s.searched)), move |s: &mut State, r: Result<Vec<Person>, String>, _| {
                     if s.search_generation == generation { s.found.people = r.unwrap_or_default(); }

@@ -13,6 +13,20 @@ pub struct Query {
     said: Said,
     /// The words without a year at the end, and that year.
     dated: Option<(Said, i64)>,
+    /// The letters a name must have, and how many of them slips could account for. Most names are ruled out by it
+    /// before anything is made of them: there are 80,000, and a TV's processor is slow.
+    needs: u32,
+    spare: u32,
+}
+
+/// Which of a to z are in it. None with anything beyond ASCII, which may stand for other letters.
+fn letters(text: &str) -> Option<u32> {
+    let mut has = 0;
+    for b in text.bytes() {
+        if b >= 0x80 { return None; }
+        if b.is_ascii_alphabetic() { has |= 1 << (b.to_ascii_lowercase() - b'a'); }
+    }
+    Some(has)
 }
 
 /// Words, with what they are together.
@@ -62,17 +76,27 @@ impl Query {
         if all.is_empty() { return None; }
         let year = all.last().filter(|w| all.len() > 1 && w.len() == 4).and_then(|w| w.parse::<i64>().ok()).filter(|y| (1900..2100).contains(y));
         let dated = year.map(|y| (Said::of(all[..all.len() - 1].to_vec()), y));
-        Some(Query { said: Said::of(all), dated })
+        // Words that may be left out ask for nothing, unless they're all there is; digits may be written as letters.
+        let asked = |small_too: bool| all.iter().filter(|w| small_too || !small(w)).map(|w| letters(w).unwrap_or(0)).fold(0, |a, b| a | b);
+        let needs = if all.iter().all(|w| small(w)) { asked(true) } else { asked(false) };
+        // As many as `slipped` could let through: by each word, or by the whole run together.
+        let spare = all.iter().map(|w| if w.chars().count() == 3 { 1 } else { allowed(w.chars().count()) }).sum::<usize>().max(2) as u32;
+        Some(Query { said: Said::of(all), dated, needs, spare })
     }
+
+    /// Whether the name can't fit, by its letters alone.
+    fn ruled_out(&self, name: &str, spare: u32) -> bool { letters(name).is_some_and(|has| (self.needs & !has).count_ones() > spare) }
 
     /// How well a name fits as it's written. None: it doesn't.
     pub fn score(&self, name: &str, year: Option<i64>) -> Option<i32> {
+        if self.ruled_out(name, 0) { return None; }
         let name = Said::of(words(name));
         written(&self.said, &name).max(self.dated.as_ref().filter(|(_, y)| year == Some(*y)).and_then(|(said, _)| written(said, &name)))
     }
 
     /// How well a name fits allowing for slips, and for the middle of a word.
     pub fn close(&self, name: &str, year: Option<i64>) -> Option<i32> {
+        if self.ruled_out(name, self.spare) { return None; }
         let name = Said::of(words(name));
         slipped(&self.said, &name).max(self.dated.as_ref().filter(|(_, y)| year == Some(*y)).and_then(|(said, _)| slipped(said, &name)))
     }
@@ -218,6 +242,19 @@ mod tests {
         order("bear", &["The Bear", "Bear Country", "Cocaine Bear", "The Bearded Man"]);
         order("dark kn", &["The Dark Knight", "Before the Dark Knight"]);
         order("alien", &["Alien", "Alien: Romulus", "Aliens Abroad"]);
+    }
+
+    /// The quick look at a name's letters never rules out one that fits.
+    #[test]
+    fn letters_rule_out_only_what_cannot_fit() {
+        let names = ["The Lord of the Rings: The Two Towers", "Rocky II", "Spider-Man", "WALL·E", "Amélie", "Fast & Furious", "E.T.", "Game of Thrones", "The The", "Se7en", "Breaking Bad", "Up", "Oppenheimer"];
+        for q in ["lotr", "rocky 2", "spidrman", "wal e", "ameile", "fast and furious", "et", "got", "the", "fast furios", "breakign bda", "up", "seven", "oppenhiemer", "lord of teh rings", "gmae of thornes"] {
+            let q = Query::new(q).unwrap();
+            for name in names {
+                let said = Said::of(words(name));
+                assert_eq!((q.score(name, None), q.close(name, None)), (written(&q.said, &said), slipped(&q.said, &said)), "{} in {name}", q.said.line);
+            }
+        }
     }
 
     #[test]

@@ -1552,6 +1552,7 @@ impl Api {
                 let q = query.get("q").map(String::as_str).unwrap_or("");
                 (200, find::all(core, search(core, &ix, q), q))
             }
+            ["search", "named"] => (200, find::named(core, &ix, query.get("q").map(String::as_str).unwrap_or(""))),
             ["title", kind @ ("movie" | "show"), id] => match id.parse::<i64>() {
                 Ok(id) => (200, self.title(core, &ix, *kind == "show", id, policy)),
                 Err(_) => (400, json!({ "error": "bad id" })),
