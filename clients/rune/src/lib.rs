@@ -5,6 +5,7 @@
 mod icons;
 mod model;
 mod nav_grid;
+mod notices;
 mod in_use;
 mod net;
 mod sound;
@@ -1153,6 +1154,8 @@ pub struct State {
     pub account_note: Option<String>,
     /// The Settings page that's open: None is a phone's list, and the first page where the list is beside it.
     pub(crate) settings_page: Option<ui::settings::Page>,
+    /// What the profile this device is on asked to be told of.
+    pub(crate) asked: notices::Asked,
     /// Settings' Library page.
     pub(crate) manage: ui::manage::Manage,
     /// The form or question open on a Settings page, one at a time.
@@ -3288,6 +3291,7 @@ impl State {
     /// the same screen as the in-app "Scan TV QR code" flow. Ignored for any foreign link.
     pub fn accept_open_url(&mut self, url: &str, tx: &mut Tx) {
         let trimmed = url.trim();
+        if self.open_notice(trimmed, tx) { return; }
         if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) { return; }
         // A code to approve, or one a signed-in device is showing for this one to use.
         if !trimmed.contains("/pair") || !(trimmed.contains("c=") || trimmed.contains("#invite=")) { return; }
@@ -3507,6 +3511,7 @@ impl State {
         self.watching = vec![];
         self.open.clear();
         self.live = Default::default();
+        self.forget_reminders();
         self.refresh_title_lookups();
         self.bump_listing_rev();
         self.load_home(0, tx.clock());
@@ -4546,6 +4551,7 @@ impl State {
         let request = self.library_request;
         self.load_downloads();
         self.load_profiles();
+        self.load_reminders();
         self.load_known_scores();
         net::get(&self.handle, &format!("/api/library?{}", self.source_query()), move |s: &mut State, r: Result<Library, String>, _| {
             if s.library_request != request { return; }
@@ -9653,6 +9659,8 @@ pub(crate) fn launch() {
     // properties to the env vars Rune/wgpu read (`setprop` before launch; inert when unset).
     #[cfg(target_os = "android")]
     crate::android::forward_diag_env();
+    #[cfg(target_os = "android")]
+    crate::android::hear_others();
     if stage() != 'h' { eprintln!("jasktv: stage {} diagnostic launch", stage()); }
     // The blur behind glass is compiled on the phone, and Rune only readies its shader compiler when it meets an
     // app's own shader. Unless that is on the first page, the blur fails to compile and glass stays black.
@@ -9938,6 +9946,7 @@ fn fill(s: &mut State) {
 /// The app as it opens: nothing loaded, on Home.
 fn first_state(handle: AppHandle<State>, prefs: prefs::Prefs, prefs_note: Option<String>, anime_default: bool, nsfw_default: bool) -> State {
         State {
+        asked: notices::asked(&prefs),
         #[cfg(linked)]
         devices: Default::default(),
         handle,

@@ -573,6 +573,20 @@ class JaskActivity : RuneActivity() {
         @JvmStatic
         fun castEnded() { main.post { CastService.ended() } }
 
+        /** Something for a phone's notifications (Notices.kt), from android.rs `notice`; any thread. */
+        @JvmStatic
+        fun notice(what: String, text: String) {
+            val a = current.get()
+            a?.applicationContext?.let { app = it }
+            Notices.hear(app, a, what, text)
+        }
+
+        @JvmStatic
+        fun mayNotify(): Boolean = (current.get() ?: app)?.let(Notices::allowed) ?: false
+
+        /** For after the activity is gone: the process, and what it downloads, may outlive it. */
+        @Volatile private var app: android.content.Context? = null
+
         /** Whether this run of the app has asked to show notifications. */
         private var askedToNotify = false
         private const val NOTIFY_REQUEST = 4712

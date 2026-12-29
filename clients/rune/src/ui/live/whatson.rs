@@ -306,7 +306,7 @@ fn programme(s: &State, p: Page, card: usize, x: &Prog, shown: &[usize]) -> El {
     } else {
         let r = film_reminder(g, card, x);
         let set = s.reminded(&r.id);
-        b = add(b, "prog-remind", if set { "Reminder set".into() } else { "Remind me".into() }, format!("At {}, if jaskTV is open", clock(x.0)), Box::new(move |s, tx| { s.toggle_reminder(r.clone()); tx.instant(); }));
+        b = add(b, "prog-remind", if set { "Reminder set".into() } else { "Remind me".into() }, format!("At {}, {}", clock(x.0), crate::notices::told_where(s, true)), Box::new(move |s, tx| { s.toggle_reminder(r.clone()); tx.instant(); }));
     }
     if let Some(open) = own_title(&about) {
         let (title, sub) = if about.film { ("Play from Movies", "You have this film") } else { ("Open in Shows", "You have this show") };

@@ -785,7 +785,7 @@ fn station_row(s: &State, i: usize, width: f32, side: f32) -> El {
                 .fill(c(if current { 0x2C2C2C } else { 0x181818 }))
                 .help(&format!("{title}, {info}"));
             let ahead = *start > g.now;
-            let set = ahead && !s.prefs.reminders.is_empty() && s.reminded(&reminder_id(&ch.key, *start));
+            let set = ahead && !s.asked.reminders.is_empty() && s.reminded(&reminder_id(&ch.key, *start));
             if w > 60.0 {
                 block = block
                     .px(10.0)
@@ -1066,6 +1066,12 @@ impl Guide {
         self.under = if matches!(self.view, View::Channels | View::Picker) { View::Tv } else { View::Sport };
     }
 
+    #[cfg(test)]
+    pub(crate) fn on_page(&self, v: &View) -> bool { self.view == *v }
+
+    /// Has the sports read again at once: a team is followed now that wasn't.
+    pub(crate) fn reread_sport(&mut self) { self.sport_at = 0.0; }
+
     /// Core is still working something out: ask again soon.
     fn settling(&self) -> bool { self.sport.loading || self.tv.loading || self.browse.loading || self.data.sorting }
 }
@@ -1326,13 +1332,6 @@ impl State {
 
     // ---- reminders ---------------------------------------------------------------------------------------------------
 
-    pub(super) fn reminded(&self, id: &str) -> bool { self.prefs.reminders.iter().any(|r| r.id == id) }
-
-    pub(crate) fn toggle_reminder(&mut self, r: crate::prefs::Reminder) {
-        if self.reminded(&r.id) { self.prefs.reminders.retain(|x| x.id != r.id); } else { self.prefs.reminders.push(r); }
-        self.prefs.save();
-    }
-
     /// Sets or takes back the reminder of a programme to come in the guide's row `i`.
     fn remind_programme(&mut self, i: usize, start: i64) {
         let g = &self.live;
@@ -1343,27 +1342,25 @@ impl State {
         self.toggle_reminder(r);
     }
 
-    pub(super) fn toggle_team_reminder(&mut self, team: String) {
-        if self.prefs.remind_teams.contains(&team) { self.prefs.remind_teams.retain(|t| *t != team); } else { self.prefs.remind_teams.push(team); self.live.sport_at = 0.0; }
-        self.prefs.save();
-    }
-
-    /// Shows a banner when something asked about starts, wherever in the app the user is. The app has to be open.
+    /// Shows a banner when something asked about starts, wherever in the app the user is. With the app closed a phone tells of it
+    /// itself (notices.rs).
     pub(crate) fn poll_reminders(&mut self, tx: &mut Tx) -> bool {
         if self.live.banner.as_ref().is_some_and(|b| self.clock > b.until) { self.live.banner = None; tx.animated(); return true; }
-        if self.prefs.reminders.is_empty() && self.prefs.remind_teams.is_empty() { return false; }
+        // Another device on this profile may have set one, or taken it back.
+        if self.clock >= self.asked.at { self.load_reminders(); }
+        if self.asked.reminders.is_empty() && self.asked.teams.is_empty() {
+            tx.wake_after_key(rune::WakeKey::new(0x52454d49), Duration::from_secs(310));
+            return false;
+        }
         // Teams' games are only known from the schedule, so it's read now and then when nothing else asks for it.
-        if !self.prefs.remind_teams.is_empty() && !self.live.sport_pending && self.clock >= self.live.sport_at {
+        if !self.asked.teams.is_empty() && !self.live.sport_pending && self.clock >= self.live.sport_at {
             self.load_sport();
         }
         let t = now();
         let due = |at: i64| (0..15 * MIN).contains(&(t - at));
-        let games = self.live.sport.events.iter().filter(|e| due(e.start) && !e.done && e.sides.iter().any(|x| self.prefs.remind_teams.contains(&x.id)))
+        let games = self.live.sport.events.iter().filter(|e| due(e.start) && !e.done && e.sides.iter().any(|x| self.asked.teams.contains(&x.id)))
             .map(|e| crate::prefs::Reminder { id: e.id.clone(), title: e.title.clone(), at: e.start, keys: e.best().map(|w| w.keys.clone()).unwrap_or_default() });
-        let next = self.prefs.reminders.iter().filter(|r| due(r.at)).cloned().chain(games).find(|r| !self.live.reminded.contains(&r.id));
-        let old = self.prefs.reminders.len();
-        self.prefs.reminders.retain(|r| t - r.at < 15 * MIN);
-        if self.prefs.reminders.len() != old { self.prefs.save(); }
+        let next = self.asked.reminders.iter().filter(|r| due(r.at)).cloned().chain(games).find(|r| !self.live.reminded.contains(&r.id));
         tx.wake_after_key(rune::WakeKey::new(0x52454d49), Duration::from_secs(20));
         let Some(r) = next else { return self.close_finish(tx) };
         self.live.reminded.insert(r.id.clone());
@@ -1380,7 +1377,7 @@ impl State {
         if self.live.banner.is_some() { return false; }
         let id = |e: &Event| format!("close|{}", e.id);
         let on = self.playing_game().map(|e| e.id.clone());
-        let found = self.live.sport.events.iter().find(|e| e.live && e.close && on.as_ref() != Some(&e.id) && !self.live.reminded.contains(&id(e)) && e.sides.iter().any(|x| self.prefs.remind_teams.contains(&x.id)));
+        let found = self.live.sport.events.iter().find(|e| e.live && e.close && on.as_ref() != Some(&e.id) && !self.live.reminded.contains(&id(e)) && e.sides.iter().any(|x| self.asked.teams.contains(&x.id)));
         let Some((told, banner)) = found.map(|e| (id(e), Banner {
             title: e.title.clone(), note: ["Close game".to_string()].into_iter().chain(e.score()).chain(e.detail.clone()).collect::<Vec<_>>().join(", "),
             offer: sport::best_offer(e).unwrap_or_default(), until: self.clock + 30.0,
