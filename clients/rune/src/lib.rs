@@ -5592,7 +5592,7 @@ impl State {
                 }
             }
             TvContextAction::TitleEpisodeSources { season, episode } => self.show_sources(Some((season, episode))),
-            TvContextAction::Files(card) => self.open_files(&card, false),
+            TvContextAction::Files(card) => self.open_files(&card),
             TvContextAction::LiveStreams(offer) => {
                 let from = self.tv_context_restore.take();
                 self.choose_stream_from((*offer).clone(), from, tx);

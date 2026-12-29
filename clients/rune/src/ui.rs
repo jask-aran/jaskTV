@@ -5436,11 +5436,6 @@ fn title_page(s: &State, open: &crate::Open, w: f32, h: f32) -> El {
         }
         body = body.child(about(d));
     }
-    // A film of this PC's that was taken for another is noticed here.
-    if !desktop_layout() && page.is_some_and(of_this_library) {
-        let card = card.clone();
-        body = body.child(row().w_full().pl(page_start() + inset).pr(page_right(inset)).child(button("title-wrong", if card.tmdb.is_none() { "Choose what this is" } else if card.show { "Not the right show?" } else { "Not the right film?" }, move |s, _| s.open_files(&card, true))));
-    }
     body
 }
 
@@ -5824,17 +5819,24 @@ fn play_buttons(
             title_action(s, "play-on", "Play on", &icons::DEVICES, false)
                 .on_press(move |s: &mut State| crate::devices::show(s, Some(item.clone())))));
     }
-    // A phone and a TV have it at the foot of the page.
-    if desktop_layout() && of_this_library(page) {
+    if !desktop_layout() && of_this_library(page) {
+        // With its name on it, where nothing points at it to be told.
+        let card = card.clone();
+        actions = actions.child(title_growth_slot(s, "title-files", 58.0 + MANAGE_FILES.chars().count() as f32 * 9.0,
+            title_action(s, "title-files", MANAGE_FILES, &icons::FOLDER, false).on_press(move |s: &mut State| s.open_files(&card))));
+    } else if of_this_library(page) {
         let card = card.clone();
         let (grow, side) = (card_grow_curve(), 48.0);
         actions = actions.child(title_growth_slot(s, "title-files", side,
             glass_live_art(el().key("title-files").size(side, side).radius(side / 2.0).center().cursor(Cursor::Pointer), side / 2.0).hover_fill(white(0.18))
-                .hover_scale(card_grow(s)).hover_motion(grow, grow).focusable(true).press_on_return().help("Manage files")
-                .on_press(move |s: &mut State| s.open_files(&card, false)).child(icon(&icons::FOLDER, 18.0).color(Color::WHITE))));
+                .hover_scale(card_grow(s)).hover_motion(grow, grow).focusable(true).press_on_return().help(MANAGE_FILES)
+                .on_press(move |s: &mut State| s.open_files(&card)).child(icon(&icons::FOLDER, 18.0).color(Color::WHITE))));
     }
     actions
 }
+
+/// What a library title's files are looked after with, in its menu and on its page.
+pub(crate) const MANAGE_FILES: &str = "Manage files";
 
 fn season_name(n: i64) -> String { if n == 0 { "Specials".into() } else { format!("Season {n}") } }
 

@@ -80,6 +80,22 @@ fn library_title(show: bool) -> crate::Open {
     crate::Open { page: Some(TitlePage { card: card.clone(), own: vec![own], ..Default::default() }), card, season: 1, downloaded_only: false, guide: vec![], sources: None, person: None }
 }
 
+/// A library title's files are behind the same words on its page and in its menu.
+#[test]
+fn a_titles_files_are_managed_everywhere() {
+    let mut rt = runtime(|s| s.open.push(library_title(false)));
+    let files = at(&rt, "title-files");
+    let (play, sources) = (at(&rt, "play"), at(&rt, "sources"));
+    assert!(files[1] >= play[1] && files[1] < play[1] + 140.0 && sources[1] >= play[1], "with the title's other buttons: {files:?} {play:?}");
+    assert!(files[0] >= 0.0 && files[0] + files[2] <= size().0, "{files:?}");
+    let mine = std::rc::Rc::new(Card { mine: true, ..rt.state.open[0].card.clone() });
+    assert_eq!(tv::context_action(&rt.state, &crate::TvContextAction::Files(mine)).1, MANAGE_FILES);
+    let p = middle(files);
+    click(&mut rt, p);
+    frames(&mut rt, 20);
+    assert!(rt.state.files_open() && rt.presented("files-panel").is_some());
+}
+
 /// An episode in Show sources has the menu the title page's has: a right click, a held finger, or OK held.
 #[test]
 fn an_episode_in_show_sources_has_its_menu() {

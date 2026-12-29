@@ -22,8 +22,6 @@ pub(crate) struct Manage {
     /// The folder being looked in, while one is chosen.
     folder: Option<Value>,
     path: TextEdit,
-    /// To be told what it is as soon as its files are there.
-    wrong: bool,
     /// The film or show whose files are open, by its key in the library, and those files.
     open: Option<(String, crate::model::Card)>,
     files: Option<Value>,
@@ -41,7 +39,7 @@ struct Fix { ids: Vec<String>, show: bool, manual: bool }
 impl Default for Manage {
     fn default() -> Self {
         Manage { server: false, here: None, there: None, asked: 0, due: 0.0, note: None, note_until: 0.0, busy: false, folder: None, path: TextEdit::new(""), 
-            open: None, files: None, fix: None, found: None, name: TextEdit::new(""), about: None, wrong: false }
+            open: None, files: None, fix: None, found: None, name: TextEdit::new(""), about: None }
     }
 }
 
@@ -91,16 +89,14 @@ impl State {
         net::get(&self.handle, &at, move |s: &mut State, r: Result<Value, String>, _| {
             if !s.manage.open.as_ref().is_some_and(|o| o.0 == key) { return; }
             s.manage.files = Some(r.ok().filter(|v| v["parts"].is_array()).unwrap_or_else(|| json!({ "parts": [] })));
-            if std::mem::take(&mut s.manage.wrong) { s.fix_all(); }
         });
     }
 
-    /// A library title's files, over whatever page it's on. `wrong`: to be told what it is at once.
-    pub(crate) fn open_files(&mut self, card: &crate::model::Card, wrong: bool) {
+    /// A library title's files, over whatever page it's on.
+    pub(crate) fn open_files(&mut self, card: &crate::model::Card) {
         let key = match card.key.strip_prefix("own-") { Some(k) => k.to_string(), None => match card.tmdb { Some(t) => format!("{}:{t}", if card.show { "show" } else { "own" }), None => return } };
         self.manage.opened();
         self.manage.server = !self.keeps_library();
-        self.manage.wrong = wrong;
         self.manage.open = Some((key, card.clone()));
         self.load_files();
     }
