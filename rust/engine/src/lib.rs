@@ -8,6 +8,7 @@
 //! - [`records`]: account sync v2, as the app's `SyncEngine` writes it.
 //! - [`xtream`]: reading a provider's film and series lists as the app does.
 //! - [`release`]: release names: resolution, HDR, episodes, ranking.
+//! - [`search`]: what someone types against a name, however it's spelt.
 
 pub mod account;
 pub mod crypto;
@@ -16,6 +17,7 @@ pub mod live;
 pub mod matching;
 pub mod records;
 pub mod release;
+pub mod search;
 pub mod xtream;
 
 /// [bytes] random bytes as lower-case hex.

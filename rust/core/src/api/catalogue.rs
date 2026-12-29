@@ -477,6 +477,55 @@ impl Index {
         Ok(())
     }
 
+    /// What someone typed, among every film and show of every source: the likeliest first, a title once. Every title is read
+    /// for it, a row at a time, and nothing is kept.
+    pub fn find(&self, owned: &Arc<Vec<Owned>>, typed: &str, limit: usize) -> Vec<(bool, Entry)> {
+        /// Of a very short word there are thousands. More than this aren't told apart by how many copies they have.
+        const WEIGHED: usize = 6000;
+        /// With nothing that fits at least this well as it's written, a word may have been a slip.
+        const SURE: f64 = 45.0;
+        let Some(q) = jasktv_engine::search::Query::new(typed) else { return Vec::new() };
+        struct Hit { score: f64, show: bool, own: bool, n: i64 }
+        self.ask(|db| {
+            self.pair(db, owned)?;
+            let read = |close: bool| -> rusqlite::Result<Vec<Hit>> {
+                let mut hits = Vec::new();
+                let mut st = db.prepare_cached("SELECT 0, show, id, lower, year, rating FROM titles INDEXED BY titles_shown WHERE show IN (0, 1) AND has = 1
+                    UNION ALL SELECT 1, show, slot, lower, year, rating FROM mine m WHERE NOT EXISTS (SELECT 1 FROM pairs p WHERE p.show = m.show AND p.slot = m.slot)")?;
+                let mut rows = st.query([])?;
+                while let Some(r) = rows.next()? {
+                    let name = r.get_ref(3)?.as_str().unwrap_or("");
+                    let year = r.get(4)?;
+                    let Some(fit) = (if close { q.close(name, year) } else { q.score(name, year) }) else { continue };
+                    // Between names that fit alike, the better liked. Without votes a rating says little, so it's little.
+                    let liked = r.get::<_, Option<f64>>(5)?.filter(|r| *r > 0.0).map_or(-2.0, |r| (r - 6.0).clamp(-3.0, 3.0));
+                    hits.push(Hit { score: f64::from(fit) + liked, own: r.get(0)?, show: r.get(1)?, n: r.get(2)? });
+                }
+                Ok(hits)
+            };
+            let mut hits = read(false)?;
+            if hits.iter().all(|h| h.score < SURE) {
+                let known: HashSet<(bool, bool, i64)> = hits.iter().map(|h| (h.show, h.own, h.n)).collect();
+                hits.extend(read(true)?.into_iter().filter(|h| !known.contains(&(h.show, h.own, h.n))));
+            }
+            let best = |hits: &mut Vec<Hit>| hits.sort_by(|a, b| b.score.total_cmp(&a.score).then((a.own, a.show, a.n).cmp(&(b.own, b.show, b.n))));
+            best(&mut hits);
+            hits.truncate(WEIGHED);
+            // Playlists carry many copies of what many people watch. Your own you chose to have.
+            let mut copies = db.prepare_cached("SELECT (SELECT count(*) FROM copies c WHERE c.show = ?1 AND c.id = ?2), EXISTS (SELECT 1 FROM pairs p WHERE p.show = ?1 AND p.id = ?2)")?;
+            for h in &mut hits {
+                let (many, mine) = if h.own { (0, true) } else { copies.query_row(params![h.show, h.n], |r| Ok((r.get::<_, i64>(0)?, r.get(1)?)))? };
+                h.score += 6.0 * (1.0 + many.min(40) as f64).log2() + if mine { 8.0 } else { 0.0 };
+            }
+            best(&mut hits);
+            hits.truncate(limit);
+            let mut title = db.prepare_cached(&format!("SELECT {INFO}, quality, added, EXISTS (SELECT 1 FROM pairs p WHERE p.show = titles.show AND p.id = titles.id) FROM titles WHERE show = ? AND id = ?"))?;
+            hits.into_iter().map(|h| Ok((h.show, if h.own { Entry::Owned(h.n as usize) } else {
+                title.query_row(params![h.show, h.n], |r| Ok(Entry::Listed { info: info_of(r)?, quality: r.get(13)?, added: r.get(14)?, owned: r.get(15)? }))?
+            }))).collect()
+        }).unwrap_or_default()
+    }
+
     /// A page of everything there is, every source's: a title once, however many have it. And how many there are in all.
     pub fn page(&self, owned: &Arc<Vec<Owned>>, w: &Wanted) -> (Vec<Entry>, usize) {
         let answer = self.ask(|db| {
@@ -575,6 +624,19 @@ mod tests {
     }
     fn film(db: &Connection, id: i64, title: &str) { db.execute("INSERT OR REPLACE INTO canonical_movies VALUES (?, ?, ?, 2001, 'en', '/p', NULL, 'About it', 'Drama, Sci-Fi', 7.5, 100, 1)", params![id, title, title]).unwrap(); }
     fn is(db: &Connection, item: &str, id: Option<i64>) { db.execute("INSERT OR REPLACE INTO movie_identity_matches VALUES ('pl', ?, 'e', ?, 1.0, 'p', '', 1)", params![item, id]).unwrap(); }
+
+    /// What a real catalogue answers: JASKTV_CATALOGUE is a folder with a copy of one, JASKTV_FIND the words, split by "|".
+    #[test]
+    #[ignore = "needs a real catalogue"]
+    fn finds_in_a_real_catalogue() {
+        let ix = Index::open(Path::new(&std::env::var("JASKTV_CATALOGUE").unwrap()), vec![]).unwrap();
+        for q in std::env::var("JASKTV_FIND").unwrap().split('|') {
+            let t = std::time::Instant::now();
+            let found = ix.find(&Arc::new(vec![]), q, 120);
+            let names: Vec<String> = found.iter().take(9).map(|(show, e)| match e { Entry::Listed { info, .. } => format!("{}{} {}", info.title, if *show { " (show)" } else { "" }, info.year.unwrap_or(0)), Entry::Owned(n) => format!("own {n}") }).collect();
+            println!("{q:20} {:4} {:4} ms  {}", found.len(), t.elapsed().as_millis(), names.join(" · "));
+        }
+    }
 
     #[test]
     fn only_what_changed_is_taken_over() {

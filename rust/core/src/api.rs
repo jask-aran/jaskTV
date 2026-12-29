@@ -733,9 +733,13 @@ pub fn clean_title(raw: &str) -> String {
 /// A page of everything there is as cards, in the shape browse, home and search have always had, and how many there are.
 fn catalogue_page(ix: &Index, owned: &Arc<Vec<Owned>>, wanted: &Wanted) -> (Vec<Value>, usize) {
     let (entries, total) = ix.page(owned, wanted);
-    let cards = entries.into_iter().filter_map(|e| Some(match e {
+    (entries.into_iter().filter_map(|e| entry_card(owned, wanted.shows, e)).collect(), total)
+}
+
+fn entry_card(owned: &[Owned], show: bool, e: Entry) -> Option<Value> {
+    Some(match e {
         Entry::Listed { info, quality, added, owned } => {
-            let mut card = info_card(&info, wanted.shows, quality);
+            let mut card = info_card(&info, show, quality);
             card["added"] = json!(added);
             card["playlists"] = json!(true);
             card["owned"] = json!(owned);
@@ -749,8 +753,7 @@ fn catalogue_page(ix: &Index, owned: &Arc<Vec<Owned>>, wanted: &Wanted) -> (Vec<
             }
             card
         }
-    }));
-    (cards.collect(), total)
+    })
 }
 
 fn own_key(title: &str, year: Option<i64>) -> String {
@@ -5274,37 +5277,17 @@ fn own_playing(o: &Owned, f: &Value) -> Value {
 // ---- search, details -------------------------------------------------------------------------------------------
 
 /// Search over the merged catalogue (both kinds), so server-only titles are found too and a title
-/// present in both sources is one hit, not two. Capped per kind as before.
+/// present in both sources is one hit, not two: the likeliest first (Index::find).
 fn search(core: &Core, ix: &Index, q: &str) -> Value {
-    let q = q.trim().to_lowercase();
+    let q = q.trim();
     if q.is_empty() {
         return json!([]);
     }
     let owned_list = owned_snapshot(core);
-    let mut hits: Vec<Value> = Vec::new();
-    for shows in [false, true] {
-        hits.extend(catalogue_page(ix, &owned_list, &Wanted { shows, q: &q, limit: 60, ..Default::default() }).0);
-    }
-    hits.sort_by(|a, b| {
-        let starts = |c: &Value| {
-            !c["title"]
-                .as_str()
-                .unwrap_or("")
-                .to_lowercase()
-                .starts_with(&q)
-        };
-        (
-            starts(a),
-            -(a["rating"].as_f64().unwrap_or(0.0) * 100.0) as i64,
-        )
-            .cmp(&(
-                starts(b),
-                -(b["rating"].as_f64().unwrap_or(0.0) * 100.0) as i64,
-            ))
-    });
+    let mut hits: Vec<Value> = ix.find(&owned_list, q, 120).into_iter().filter_map(|(show, e)| entry_card(&owned_list, show, e)).collect();
     // An add-on may have what no playlist has: TMDB's own finds after those.
     if core.api.addons.has(core) && q.chars().count() > 1 {
-        let ask = format!("query={}&include_adult=false", crate::search::enc(&q));
+        let ask = format!("query={}&include_adult=false", crate::search::enc(q));
         let (films, tv) = std::thread::scope(|scope| {
             let tv = scope.spawn(|| tmdb(core, "search/tv", &ask));
             (tmdb(core, "search/movie", &ask), tv.join().ok().flatten())
@@ -5838,6 +5821,20 @@ mod browse_tests {
         let none = Arc::new(Vec::new());
         assert_eq!(all(&ix, &none, None).len(), 3);
         assert!(all(&ix, &none, None).iter().all(|c| c["owned"] == false));
+    }
+
+    #[test]
+    fn everything_is_found_at_once_the_likeliest_first() {
+        let (ix, owned_list) = fixture();
+        let find = |q: &str| -> Vec<(String, bool)> {
+            ix.find(&owned_list, q, 10).into_iter().filter_map(|(show, e)| entry_card(&owned_list, show, e)).map(|c| (c["title"].as_str().unwrap().to_string(), c["owned"] == true)).collect()
+        };
+        // One in a playlist and among your files is there once, and is yours; one only among your files is there too.
+        assert_eq!(find("beta"), [("Beta".to_string(), true)]);
+        assert_eq!(find("DELTA"), [("Delta".to_string(), true)]);
+        assert_eq!(find("gama"), find("Gamma"), "a slip");
+        assert_eq!(find("gamma").len(), 1);
+        assert!(find("zeta").is_empty() && find("  ").is_empty());
     }
 
     fn media_file(
