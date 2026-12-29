@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # Draws app screens to PNG without a device or window:
 #   tools/shots.sh [filter,…]        Android (TV, phone, tablet) e.g. tools/shots.sh mytv-tv,browse
 #   tools/shots.sh desktop [filter]  Windows desktop app, with the data in jaskTV-build\desktop-home

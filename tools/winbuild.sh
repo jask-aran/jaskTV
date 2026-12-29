@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # Builds the Android app with Gradle on Windows instead of inside WSL, so a build can never exhaust WSL's
 # memory (WSL + emulator + Gradle together crashed it). Usage, from anywhere in WSL:
 #   tools/winbuild.sh :app:assembleDebug -PjaskPerf

@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # One step from an edit to looking at it on a device: builds the perf debug app (app.jasktv.debug,
 # -PjaskPerf), installs it, opens it on a destination and saves a screenshot.
 #   tools/ui.sh [phone|tv-emu|phone-emu|<serial>] [movies|shows|live|library]

@@ -7,43 +7,52 @@ Keep “ran it, output below” and “not run, expected X” apart. Quote failu
 Use the real code and design names. When the user describes a component, state its real name and code name once, then use those names. When a name does not exist or code and design disagree, say so and suggest one. Use plain words elsewhere.
 
 ## Working practice
-- Keep credentials, stream URLs and private provider data in ignored `.local/` (mode 700, secrets 600). Never put secrets in documentation, source, logs or commits, and never print them to the session.
-- Project Markdown is only README.md and AGENTS.md. Don't create others; keep this file short.
-- Open pages and mock-ups in Windows Chrome, never a WSLg window: `cd /mnt/c && "/mnt/c/Program Files/Google/Chrome/Application/chrome.exe" "<url>" &`. Checks out of sight use Windows Chrome too, with `--headless`.
+- Keep credentials, stream URLs and private provider data in ignored `.local/` (mode 700, secrets 600). Never put secrets in documentation, source, logs or commits, and never print them to the session. This repository is public: no device addresses or serials either.
+- Project Markdown is README.md, AGENTS.md and the ignored DETAILS.md (devices, secrets, how things work inside, state of the work). Don't create others; keep this file short. **Read DETAILS.md before the first build, install or test on a device.**
+- Work on `main` in focused local commits; push only when asked. No leftover branches, worktrees or untracked files.
+- The provider allows one stream and counts a closed one for about 5 minutes. Don't open, look at or test streams while someone may be watching. `/api/live/on`, a film's page and its Sources make core ask the provider too.
 
-## Builds
+## What is what
 
-- **Windows (preferred):** `tools/winbuild.sh <gradle args>` syncs the tree to `C:\Users\jaska\jaskTV-build\tree` and builds there with its JDK 21. Android Studio's JDK 25 fails with "25.0.3". It uses incremental Kotlin and copies `app/build/outputs/apk` back. A one-line change takes about 50 s; an unchanged rebuild takes about 9 s.
-  - Leftover Gradle daemons can lock lint jars ("being used by another process"). Stop them with that Gradle version's `--stop`. Never kill all `java.exe`.
-  - Defender exclusion for `jaskTV-build` and `.gradle` was still pending on 2026-11-18. It needs admin, and the user runs it.
-- **WSL:** `./gradlew :app:assembleDebug`. It is slower: `gradle.properties` uses in-process Kotlin to save memory, which disables incremental compilation. Run one heavy job at a time (Gradle plus an emulator once crashed WSL), and stop Gradle and the Kotlin daemon afterwards.
-- **`-PjaskPerf`:** same package, key and data as the debug build, but not debuggable, so ART optimises it. Use it for anything the user looks at or anything performance-related; debuggable builds overstate jank roughly 5×. `run-as` doesn't work on it.
-- **Release:** `tools/winbuild.sh :app:assembleRelease` signs with the release key. The key is `.local/release/jasktv-release.jks` (alias `jasktv`, SHA-256 `0d3d1a…c4f4`), with a copy plus `signing.bat` in `jaskTV-build\release`.
-  - Losing the key means installed apps can never update; keep it backed up.
-  - CI uses the GitHub secrets `KEYSTORE_BASE64`, `KEYSTORE_PASSWORD`, `KEY_ALIAS` and `KEY_PASSWORD`.
-  - Releases are tags `vX.Y.Z` on `jask-aran/jaskTV`; the app's updater reads `update.json` from the latest release (release builds only).
-- **Desktop (Windows):** `tools/winbuild.sh :desktop:createDistributable`, then run `C:\Users\jaska\jaskTV-build\run-desktop.bat` (data in `jaskTV-build\desktop-home`). It uses libmpv; `desktop/libs/mpv/windows-x64/libmpv-2.dll` is gitignored.
-- **Website (`site/`, https://jasktv.jask-aran.com):** `tools/rune.sh demo` builds the app preview into `site/app/` (ignored), `tools/site.sh` shows the site at localhost:8791, `tools/site.sh deploy` publishes it as the Worker `jasktv-site`. It has only `/` and `/site/*` of that name; the account server has the rest.
-- `app/src/main/baseline-prof.txt`: an ART profile generated on 2026-11-18. It showed no measurable gain on the emulator; the generator module was removed.
+| Path | What |
+|---|---|
+| `clients/rune/` | **The app** (Rust, on the Rune UI library): Windows, Android phone, Fire TV, browser preview |
+| `clients/rune/android/` | Its Android side (Kotlin, ExoPlayer/Media3 1.5.0) |
+| `clients/rune/native/` | The Windows player (`jp.c`, on FFmpeg) and our 53 patches to Rune |
+| `rust/core`, `rust/engine`, `rust/torrent` | What every app runs inside: its API, playlists, live TV, sync, home server; shared logic; torrent engine |
+| `rust/server`, `rust/tray` | The same core as a server without a screen |
+| `site/` | The website, with the app running in it |
+| `app/`, `shared/`, `player-core/`, `desktop/` | The first app (Kotlin, Compose). GitHub's releases (v1.2.0) are still this one |
+| `tools/`, `tools/dev/` | Builds; everyday scripts for building, testing, installing and photographing |
+
+Rune is pinned at `6e57ad774e94b3409cd24ba138678b43e7e9ff5a` (github.com/anomalyco/rune). Each build makes its own checkout, puts every patch on in name order and copies the app in as `examples/jasktv`. Never edit Rune in a checkout: change or add a patch.
+
+## Builds: Linux or Windows
+
+| What | Where | Command | Result |
+|---|---|---|---|
+| Core and engine tests | Linux | `cd rust && cargo +1.99.1 test -p jasktv-core -p jasktv-engine --lib` | |
+| The app's tests as PC, phone and TV | Linux | `tools/dev/rune-src.sh` once and after a patch changes, then `tools/dev/apptests.sh` | ends in `ALL DONE` |
+| Android app | Linux | `tools/rune-android.sh --abi arm64-v8a` (phone), `--abi armeabi-v7a` (Fire TV) | `.local/android/*.apk` |
+| Website's preview, the site | Linux | `tools/rune.sh demo`, then `tools/site.sh` (`deploy` publishes) | `site/app/` |
+| Server without a screen | Linux | `cd rust && ./build.sh` (its Windows half needs Windows) | `rust/dist/` |
+| All checks at once, Windows types included | the VPS | `tools/dev/vc.sh` (about 30 s) | `exit 0` three times |
+| Windows app, cross-built | the VPS (Linux, mingw) | `tools/dev/vps/vps-winapp.sh`, run there | `jasktv.exe`, `jasktv_rune.dll` |
+| Windows app, the usual build | **Windows** | `tools/dev/pc.sh` (`tools/rune.sh`) from WSL | `jaskTV-build\jasktv-rune.exe` + `.dll` |
+| Android app on Windows | **Windows** | `tools/dev/apk.sh <abi>` from WSL (`tools/rune-android-win.ps1`) | `.local/android/*.apk` |
+| Running, photographing or measuring the Windows app | **Windows** | `tools/dev/{looks,go,lay,relaunch}.sh` | |
+| First app (Kotlin) | either | `./gradlew :app:assembleDebug`; on Windows `tools/winbuild.sh <args>` | |
+
+- `tools/dev/env.sh` finds out whether Windows is there. On plain Linux `apk.sh` and `both.sh` use the Linux build and the system's `adb`; scripts that need Windows say so and stop.
+- `tools/dev/both.sh` builds and installs on the phone, then on the TV if it is asleep and plays nothing.
+- One heavy job at a time. Core is compiled into every app: a change in `rust/` needs every app built again.
+- `exo.rs` compiles only for Android, so `apptests.sh` skips its tests, and Kotlin is only checked by an Android build.
+- `QUICK=1` makes trial builds faster. A release goes without it.
+- `JASKTV_PHONE=1` or `JASKTV_TV=1` gives the PC app that layout; `JASKTV_START=<page>` opens a page, with made-up data for some (`devices:remote-tv`, `waits:ended`).
 
 ## Devices
 
-- **ADB from WSL:** use the Windows binary `/mnt/c/Users/jaska/AppData/Local/Android/Sdk/platform-tools/adb.exe`; Linux adb can't pair. Always pass `-s`. Find serials with `adb.exe devices -l` or `adb.exe mdns services`.
-  - If the server won't answer: `adb.exe kill-server; (adb.exe -a nodaemon server start &)`.
-  - Pass APK paths through `wslpath -w`. Screenshots finish writing about 2 s after `exec-out screencap` returns.
-- **Fire TV 4K Max (AFTKRT, Android 11):** it's on the LAN and in daily use.
-  - Don't send keys, play or cast to it. Install only when the user says it's free, and preferably while it's asleep.
-  - It outputs 4K at 59.94 Hz while the UI renders at 1080p. Debug and perf builds install as `app.jasktv.debug`, next to the release app `app.jasktv`.
-- **Phone:** Samsung SM-S936B, wireless debugging paired with Windows adb. On loss of pairing: Developer options → Wireless debugging → Pair with code, then `adb.exe pair` and `adb.exe connect`.
-- **Emulator (Windows, with a window you can drive):** AVD `jasktv_firetv` (Android 11 TV, 1080p, 2 GB, 4 cores, modelled on the stick; restored app data, not signed in). Start: `emulator.exe -avd jasktv_firetv -no-snapshot-save -gpu angle_indirect` (the default GPU mode flickered). Serial `emulator-5554`; if adb says "unauthorized", `adb.exe -s emulator-5554 reconnect`. `.local/w name [keycodes]` presses keys and screenshots to `.local/shots/`. It can't see the TV or phone (its own network), so LAN sync can't be tested on it. The WSL emulators were deleted on 2026-11-18 (disk full).
-- **Phone emulator (Windows):** AVD `jask_phone` (Android 34 `google_apis`, Pixel 7 profile 1080x2400, 3 GB, 4 cores; `adb root` works). Start: `emulator.exe -avd jask_phone -no-snapshot-save -no-boot-anim -gpu angle_indirect`; serial `emulator-5556` when the TV emulator is up. Its app data is a copy of the TV emulator's (copied with `run-as` from a debuggable build), so it likely shares that install's device identity. `.local/pe.sh name "tap x y" "hold x y" "up" "key N" "sleep N"` drives it (coordinates on the 540-wide screenshot) and saves to `.local/shots/`. The older `Pixel_10_Pro_XL` AVD is slow and starts an old Conduit build; don't use it.
-  - Emulator noise is large; use it for "does it work", not for small performance differences.
-- Package `app.jasktv.debug`, activity `app.opentv.MainActivity`. Don't install over other packages.
-
-## Local material (`.local/`, ignored)
-
-- `provider.json` holds provider credentials; read it in code and never print it.
-- `tmdb-api-key`.
-- Private provider samples and DB snapshots.
-- `release/`: the release key and its passwords.
-
+- Serials and addresses are in `.local/machine.env` and DETAILS.md. Always pass `-s` to adb. The app is `app.jasktv.rune`, activity `.JaskActivity`; don't install over other packages.
+- **Fire TV 4K Max (32-bit, `armeabi-v7a`):** in daily use. Send no keys, play and cast nothing. Install when it is asleep, or when the user says it is free.
+- **Phone (`arm64-v8a`):** free to test on while it is unlocked and not in use. Nothing audible; stop if another app is in front.
+- **PC:** never a window on the main screen, never take the cursor. The user's own app may be restarted while nothing plays (`tools/dev/relaunch.sh look`, then `go`).
