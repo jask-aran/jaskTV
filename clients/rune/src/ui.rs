@@ -11269,7 +11269,7 @@ fn text_field(edit: &rune::TextEdit, key: &'static str, hint: &str, pick: fn(&mu
             .tv().on_press(move |s: &mut State| s.open_tv_keyboard(key))
             .child(label(shown, tv_metrics::CONTROL_LABEL, if edit.text.is_empty() { 400.0 } else { 500.0 }, if edit.text.is_empty() { c(0x8A8A8A) } else { Color::WHITE })
                 .truncate().grow(1.0).shrink())
-            .child(icon(&icons::GEAR, 14.5).color(white(0.55)));
+            .child(icon(&icons::PENCIL, 14.5).color(white(0.55)));
     }
     row().grow(1.0).shrink().min_w(0.0).h(44.0).radius(12.0).px(14.0).items_center()
         .fill(white(0.06)).border(1.0, white(0.12)).cursor(Cursor::Text)

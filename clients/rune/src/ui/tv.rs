@@ -401,7 +401,7 @@ pub(super) fn tv_keyboard(s: &State, w: f32) -> El {
         };
         panel_col = panel_col.child(row().w_full().h(tv_metrics::KB_FIELD_H).px(14.0).gap(9.0).radius(12.0).items_center()
             .fill(c(0x141312).alpha(0.45)).gradient(white(0.07), black(0.14)).border_gradient(1.0, white(0.28), white(0.14))
-            .child(icon(if field_key == "search" { &icons::SEARCH } else { &icons::GEAR }, 17.0).color(white(0.6)))
+            .child(icon(if field_key == "search" { &icons::SEARCH } else { &icons::PENCIL }, 17.0).color(white(0.6)))
             .child(label(shown, tv_metrics::KB_KEY_LABEL, 500.0, if raw.is_empty() { white(0.5) } else { Color::WHITE }).truncate().grow(1.0).shrink()));
         let mut grid = col().gap(7.0);
         for line in ["abcdefghijkl", "mnopqrstuvwx", "yz1234567890", ".,:/-_@?=&%+"] {
