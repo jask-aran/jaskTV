@@ -29,18 +29,18 @@ pub(crate) const TOPBAR_TOP_PAD: f32 = 24.0;
 pub(crate) const TOPBAR_BAR_H: f32 = 102.0;
 /// Height of the bar's control row: total bar height less the top padding (78pt).
 pub(crate) const TOPBAR_ROW_H: f32 = TOPBAR_BAR_H - TOPBAR_TOP_PAD;
-pub(crate) const TOPBAR_WORDMARK_W: f32 = 120.0;
+pub(crate) const TOPBAR_WORDMARK_W: f32 = 108.0;
 pub(crate) const TOPBAR_TABS_H: f32 = 56.0;
 pub(crate) const TOPBAR_TABS_RADIUS: f32 = 28.0;
 pub(crate) const TOPBAR_TABS_PAD: f32 = 4.0;
 pub(crate) const TOPBAR_TAB_H: f32 = 48.0;
-pub(crate) const TOPBAR_TAB_PX: f32 = 11.0;
-pub(crate) const TOPBAR_TAB_GAP: f32 = 7.0;
+pub(crate) const TOPBAR_TAB_PX: f32 = 8.0;
+pub(crate) const TOPBAR_TAB_GAP: f32 = 6.0;
 pub(crate) const TOPBAR_TAB_RADIUS: f32 = 24.0;
 pub(crate) const TOPBAR_TAB_ICON: f32 = 20.0;
 pub(crate) const TOPBAR_TAB_LABEL: f32 = 16.0;
 pub(crate) const TOPBAR_CIRCLE: f32 = 52.0;
-pub(crate) const TOPBAR_BUTTON_GAP: f32 = 10.0;
+pub(crate) const TOPBAR_BUTTON_GAP: f32 = 8.0;
 pub(crate) const TOPBAR_BAR_GAP: f32 = 12.0;
 pub(crate) const TOPBAR_DL_LABEL: f32 = 12.5;
 pub(crate) const TOPBAR_TABS_GAP: f32 = 4.0;
@@ -448,7 +448,7 @@ mod tests {
     fn topbar_tokens_are_the_original_physical_sizes() {
         // The counter-scaled preview drew these exact sizes: at density 2 the
         // wordmark is 240px, the tabs pill 112px tall, circles 104px.
-        assert_eq!(TOPBAR_WORDMARK_W * PHYS_PER_PT, 240.0);
+        assert_eq!(TOPBAR_WORDMARK_W * PHYS_PER_PT, 216.0);
         assert_eq!(TOPBAR_TABS_H * PHYS_PER_PT, 112.0);
         assert_eq!(TOPBAR_TAB_LABEL * PHYS_PER_PT, 32.0);
         assert_eq!(TOPBAR_CIRCLE * PHYS_PER_PT, 104.0);

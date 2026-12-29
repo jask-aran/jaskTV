@@ -656,7 +656,7 @@ fn live_home_entry_focus(tab: Option<usize>, live_search_empty: bool) -> Option<
 /// hook in `browse` — keep the two lists in step (the desktop sidebar uses the same
 /// `nav-{i}` keys but is excluded by that hook's `on_tv()` gate).
 pub(crate) fn is_tv_nav_focus(key: Option<&str>) -> bool {
-    matches!(key, Some("nav-0" | "nav-1" | "nav-2" | "nav-3" | "nav-4" | "nav-search" | "nav-syncing" | "nav-downloads" | "nav-settings"))
+    matches!(key, Some("nav-0" | "nav-1" | "nav-2" | "nav-3" | "nav-4" | "nav-search" | "nav-syncing" | "nav-devices" | "nav-downloads" | "nav-settings"))
 }
 
 /// Whether focus leaving the page route for a TV nav stop should return the page
@@ -2356,19 +2356,20 @@ fn desktop_header(s: &State, w: f32) -> El {
         title = title.child(page_heading(heading).truncate().shrink());
     }
     let available = (w - page_start() - 32.0).max(0.0);
-    // Less the account button, which came later: in a small window search gives way to it, not the title.
-    let search_width = (available * 0.43 - SEARCH_H - 10.0).clamp(110.0, 400.0);
+    // Less the account and downloads buttons, which came later: in a small window search gives way to them, not the title.
+    let search_width = (available * 0.43 - 2.0 * (SEARCH_H + 10.0)).clamp(110.0, 400.0);
     // The sidebar has the places to go to; here is what can be done anywhere, and what is going on.
-    let going_on: Vec<El> = [syncing::button(s, SEARCH_H), header_streaming(s), header_downloads(s)].into_iter().flatten().collect();
-    let buttons_w = 52.0 + SEARCH_H + 10.0 + going_on.len() as f32 * 90.0;
+    // Devices, downloads and whoever watches are always there, in that order, as on a phone and a TV.
+    let going_on: Vec<El> = [syncing::button(s, SEARCH_H), header_streaming(s)].into_iter().flatten().collect();
+    let buttons_w = 52.0 + 2.0 * (SEARCH_H + 10.0) + going_on.len() as f32 * 90.0;
     let mut tools = row().gap(10.0).items_center().child(el().w(search_width).shrink().child(search_field(s, search_width))).children(going_on);
     #[cfg(linked)]
     if crate::devices::linked() && crate::stage() == 'h' {
-        tools = tools.child(crate::components::glass_circle_around(icon(&icons::TV, SEARCH_H * 0.46).color(c(0xF4F1ED)).live_opacity(&s.desktop_header_opacity), "Devices", SEARCH_H, true).key("nav-devices")
+        tools = tools.child(crate::components::glass_circle_around(icon(&icons::DEVICES, SEARCH_H * 0.48).color(c(0xF4F1ED)).live_opacity(&s.desktop_header_opacity), "Devices", SEARCH_H, true).key("nav-devices")
             .focusable(true).press_on_return().on_press(|s: &mut State| crate::devices::show(s, None))
             .children(devices_badge(s)));
     }
-    tools = tools.child(account_button(s, SEARCH_H));
+    tools = tools.child(header_downloads(s)).child(account_button(s, SEARCH_H));
     // Scrolling down fades the destination title/back block fully to 0 (see
     // `sync_desktop_header`); search and the buttons beside it only dim, and of those only what is on the
     // glass: glass that is seen through a little has its blur seen through as well, and the page is sharp behind it.
@@ -2490,7 +2491,7 @@ pub(crate) fn server_dot(s: &State) -> Option<u32> {
 
 /// What Devices' button wears: the face of whoever watches on another device, else how the server is.
 #[cfg(linked)]
-fn devices_badge(s: &State) -> Option<El> {
+pub(super) fn devices_badge(s: &State) -> Option<El> {
     if let Some(on) = crate::devices::elsewhere(s) {
         let me = s.profile().filter(|_| on.mine);
         return Some(el().key("devices-watching").pin(None, Some(-4.0), Some(-4.0), None).size(22.0, 22.0).radius(11.0).center().fill(c(CANVAS))
@@ -2557,12 +2558,7 @@ fn account_menu(s: &State) -> El {
     }
     let plain = |key: &str, glyph: &'static rune::Icon, word: &str| line(key.into())
         .child(el().size(30.0, 30.0).center().child(icon(glyph, 18.0).color(c(0xC8C8C8)))).child(label(word, 14.0, 500.0, c(INK)).truncate());
-    // A computer has these in its sidebar and header, a phone the second in its header.
-    #[cfg(linked)]
-    if tv && crate::devices::linked() {
-        let on = crate::devices::elsewhere(s).map(|on| label(match (on.mine, &on.name) { (false, Some(n)) => format!("{n} is watching"), _ => "In use".into() }, 12.5, 400.0, c(DIM)).truncate());
-        out = out.child(plain("account-devices", &icons::TV, "Devices").children(on).on_press(|s: &mut State, tx: &mut Tx| { s.account_open = false; crate::devices::show(s, None); tx.instant(); }));
-    }
+    // A computer has it in its sidebar.
     if !desktop_layout() {
         out = out.child(plain("account-settings", &icons::GEAR, "Settings").on_press(|s: &mut State, tx: &mut Tx| { s.account_open = false; s.select(Dest::Settings, tx); }));
     }
@@ -2611,25 +2607,28 @@ fn header_streaming(s: &State) -> Option<El> {
     let word = match to.as_slice() { [one] => one["on"].as_str().unwrap_or("Another device").split(" · ").next().unwrap_or("").to_string(), all => format!("{} devices", all.len()) };
     Some(glass_live(row().key("nav-streaming").h(SEARCH_H).max_w(190.0).px(14.0).gap(8.0).radius(SEARCH_H / 2.0).items_center(), 16.0, 0.55)
         .hover_fill(white(0.2)).cursor(Cursor::Pointer).help("Streaming from this PC").focusable(true).press_on_return().tv().on_press(|s: &mut State| crate::devices::show(s, None))
-        .child(icon(&icons::CAST, 16.0).color(c(0x7BD88F)).live_opacity(&s.desktop_header_opacity))
+        .child(icon(&icons::DEVICES, 17.0).color(c(0x7BD88F)).live_opacity(&s.desktop_header_opacity))
         .child(label(word, 13.0, 600.0, c(0xF4F1ED)).truncate().shrink().live_opacity(&s.desktop_header_opacity)))
 }
 
 /// The header's downloads on a computer: there while something is being copied, or its list is open. On a phone and a TV
 /// the button is always there, as the only way to the list.
 #[cfg(not(target_os = "android"))]
-fn header_downloads(s: &State) -> Option<El> {
+fn header_downloads(s: &State) -> El {
     let of = |state: &str| s.downloads.iter().filter(|d| d.state == state).collect::<Vec<_>>();
     let (running, failed) = (of("running"), of("failed").len());
     let pending = s.downloads.iter().any(|d| d.state != "done");
-    if !pending && !s.downloads_open { return None; }
+    if !pending {
+        return crate::components::glass_circle_around(icon(&icons::DOWNLOAD, SEARCH_H * 0.44).color(c(0xF4F1ED)).live_opacity(&s.desktop_header_opacity), "Downloads", SEARCH_H, true).key("nav-downloads")
+            .focusable(true).press_on_return().on_press(|s: &mut State| s.toggle_downloads());
+    }
     let (got, size) = running.iter().filter(|d| d.size > 0.0).fold((0.0, 0.0), |(g, z), d| (g + d.got, z + d.size));
     let word = if size > 0.0 { format!("{:.0}%", (got / size * 100.0).clamp(0.0, 100.0)) }
         else if !running.is_empty() { "Starting".into() } else if failed > 0 { format!("{failed} failed") } else if pending { "Waiting".into() } else { "Done".into() };
-    Some(glass_live(row().key("nav-downloads").h(SEARCH_H).px(14.0).gap(8.0).radius(SEARCH_H / 2.0).items_center(), 16.0, 0.55)
+    glass_live(row().key("nav-downloads").h(SEARCH_H).px(14.0).gap(8.0).radius(SEARCH_H / 2.0).items_center(), 16.0, 0.55)
         .hover_fill(white(0.2)).cursor(Cursor::Pointer).help("Downloads").focusable(true).press_on_return().tv().on_press(|s: &mut State| s.toggle_downloads())
         .child(icon(&icons::DOWNLOAD, 16.0).color(c(0xF4F1ED)).live_opacity(&s.desktop_header_opacity))
-        .child(label(word, 13.0, 600.0, if running.is_empty() && failed > 0 { c(0xFF9A8A) } else { c(0xF4F1ED) }).live_opacity(&s.desktop_header_opacity)))
+        .child(label(word, 13.0, 600.0, if running.is_empty() && failed > 0 { c(0xFF9A8A) } else { c(0xF4F1ED) }).live_opacity(&s.desktop_header_opacity))
 }
 
 /// The last 24 aggregate download-speed samples (MB/s, `State::download_hist`) as tiny bars, most recent at
@@ -2701,10 +2700,7 @@ fn bars(s: &State, w: f32, root: El) -> El {
     let mut buttons = row().gap(if small { 8.0 } else { 10.0 }).items_center().children(syncing::button(s, size).filter(|_| !(small && live::header_tabs(s))));
     #[cfg(linked)]
     if crate::devices::linked() {
-        // On a phone this is the cast/devices action (its own glyph, not the Shows tab's TV);
-        // the wide header keeps the TV glyph it has always had.
-        let devices_icon = if small { &icons::CAST } else { &icons::TV };
-        buttons = buttons.child(glass_circle(devices_icon, "Devices", size).help(if small { "" } else { "Devices" }).label("Devices").key("nav-devices").tv().on_press(|s: &mut State| crate::devices::show(s, None))
+        buttons = buttons.child(glass_circle(&icons::DEVICES, "Devices", size).help(if small { "" } else { "Devices" }).label("Devices").key("nav-devices").tv().on_press(|s: &mut State| crate::devices::show(s, None))
             .children(devices_badge(s)));
     }
     // Downloads toggles the reusable popover (anchored to `nav-downloads` in `browse`), not the Library page;
@@ -5748,7 +5744,7 @@ fn play_buttons(
     #[cfg(linked)]
     if let Some(item) = cast {
         actions = actions.child(title_growth_slot(s, "play-on", 58.0 + "Play on".chars().count() as f32 * 9.0,
-            title_action(s, "play-on", "Play on", &icons::CAST, false)
+            title_action(s, "play-on", "Play on", &icons::DEVICES, false)
                 .on_press(move |s: &mut State| crate::devices::show(s, Some(item.clone())))));
     }
     // A phone and a TV have it at the foot of the page.
@@ -8976,7 +8972,7 @@ fn taken_card(s: &State, w: f32) -> Option<El> {
     let ok = el().key("taken-ok").h(38.0).px(20.0).radius(19.0).center().fill(Color::WHITE).hover_fill(white(0.86)).cursor(Cursor::Pointer).tv().on_press(|s: &mut State| s.taken = None).child(label("OK", 14.0, 600.0, Color::BLACK));
     let wide = (w - 32.0).min(460.0);
     let card = glass_menu(row().key("taken").w(wide).gap(16.0).items_center().radius(22.0).pl(16.0).pr(14.0).py(14.0), 32.0, if on_tv() { 0.92 } else { 0.6 })
-        .child(watched_picture(s, &on, &icons::TV, 40.0))
+        .child(watched_picture(s, &on, &icons::DEVICES, 40.0))
         .child(col().grow(1.0).shrink().min_w(0.0).gap(3.0).child(label(t.words(), 15.0, 600.0, c(INK)).wrap()).child(label(under, 13.0, 400.0, white(0.62)).wrap().max_lines(2)));
     let foot = 28.0 + foot();
     if t.mine { return Some(col().pin(Some(page_start()), None, Some(0.0), Some(foot)).items_center().inert().child(card)); }
@@ -9752,7 +9748,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
     #[cfg(linked)]
     if crate::devices::linked() && row_secondary && dense_plan.devices {
         buttons = buttons.child(
-            player_circle(if phone { &icons::CAST } else { &icons::TV }, "Play on / Devices", btn)
+            player_circle(&icons::DEVICES, "Play on another device", btn)
                 .key("player-devices")
                 .tv()
                 .on_press(|s: &mut State| { crate::devices::show(s, None); s.devices.over_button = true; }),
@@ -10336,7 +10332,7 @@ fn player_more_sheet(s: &State, p: &Play, w: f32, h: f32, pad_t: f32, pad_b: f32
     #[cfg(linked)]
     if crate::devices::linked() {
         body = body.child(
-            row_btn("more-devices", &icons::CAST, "Cast / Devices", None, "Play on / Devices")
+            row_btn("more-devices", &icons::DEVICES, "Play on another device", None, "Play on another device")
                 .on_press(|s: &mut State| {
                     if let Some(p) = &mut s.play { p.close_panels(); p.shown_until = s.clock + 3.0; }
                     crate::devices::show(s, None);

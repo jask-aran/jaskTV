@@ -895,9 +895,9 @@ enum UpHoldRelease { Passthrough, Swallow }
 fn up_at_top_stop(key: Option<&str>) -> bool {
     // Exact TV bar stops (ui/tv.rs `STOPS`, mirrored by ui.rs `is_tv_nav_focus`),
     // plus the title page's Back stop. A `nav-` prefix match is wrong: `nav-sounds`
-    // is a Settings toggle, and `nav-devices`/`nav-search-close` are desktop/phone
-    // header buttons that are never mounted in the TV bar.
-    matches!(key, Some("nav-0" | "nav-1" | "nav-2" | "nav-3" | "nav-4" | "nav-search" | "nav-syncing" | "nav-downloads" | "nav-settings" | "title-back"))
+    // is a Settings toggle, and `nav-search-close` is a phone's header button, never
+    // mounted in the TV bar.
+    matches!(key, Some("nav-0" | "nav-1" | "nav-2" | "nav-3" | "nav-4" | "nav-search" | "nav-syncing" | "nav-devices" | "nav-downloads" | "nav-settings" | "title-back"))
 }
 
 /// How long a pending top-crossing intent stays attributable to the tap that created
@@ -11645,7 +11645,7 @@ mod tests {
         for key in ["nav-0", "nav-4", "nav-search", "nav-downloads", "nav-settings", "title-back"] {
             assert!(up_at_top_stop(Some(key)), "{key}");
         }
-        for key in ["nav-", "nav-x", "nav-sounds", "nav-devices", "nav-search-close", "card-1", "play"] {
+        for key in ["nav-", "nav-x", "nav-sounds", "nav-search-close", "card-1", "play"] {
             assert!(!up_at_top_stop(Some(key)), "{key}");
         }
         assert!(!up_at_top_stop(None));

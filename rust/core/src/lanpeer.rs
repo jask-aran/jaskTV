@@ -476,6 +476,7 @@ impl LanPeer {
         }
         drop(devices);
         once_each(&mut out);
+        not_itself(&mut out, &self.link.name());
         let rtt = self.rtt.lock().unwrap();
         for d in &mut out {
             if let Some(ms) = d["id"].as_str().and_then(|id| rtt.get(id)) {
@@ -1074,6 +1075,13 @@ fn pieces(mut text: &str, most: usize) -> Vec<(&str, bool)> {
     out
 }
 
+/// This device's own earlier registration (it was installed anew) isn't another device: one that is away under the same name.
+fn not_itself(rows: &mut Vec<Value>, own: &str) {
+    let name = |n: &str| crate::device::clean(n).unwrap_or_default().to_lowercase();
+    let own = name(own);
+    rows.retain(|d| d["near"] == true || own.is_empty() || name(d["name"].as_str().unwrap_or("")) != own);
+}
+
 /// Every sign-in adds a device to the account, and the one before it stays until it is signed out. Of those away, one that
 /// has the name of a newer one, or none at all, is such a leftover: nothing can be done with it here. Account & devices has all.
 fn once_each(rows: &mut Vec<Value>) {
@@ -1143,6 +1151,13 @@ mod copies_tests {
 #[cfg(test)]
 mod once_each_tests {
     use super::*;
+
+    #[test]
+    fn a_device_doesnt_list_its_own_earlier_self() {
+        let mut rows = vec![json!({ "id": "old", "name": "Sam's phone", "near": false }), json!({ "id": "twin", "name": "Sam's phone", "near": true }), json!({ "id": "pc", "name": "DESKTOP", "near": false }), json!({ "id": "x", "name": null, "near": false })];
+        super::not_itself(&mut rows, "Sam's Phone");
+        assert_eq!(rows.iter().map(|d| d["id"].as_str().unwrap()).collect::<Vec<_>>(), ["twin", "pc", "x"]);
+    }
 
     #[test]
     fn a_phone_that_signed_in_again_is_there_once() {

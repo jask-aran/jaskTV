@@ -38,6 +38,10 @@ icon!(CHEVRON_RIGHT, r#"<path d="M9 5l7 7-7 7" stroke="currentColor" stroke-widt
 icon!(STAR, r#"<path d="m12 2.5 2.9 6.1 6.7.9-4.8 4.8 1.2 6.7-6-3.2-6 3.2 1.2-6.7-4.8-4.8 6.7-.9Z" stroke="currentColor" stroke-width="1.7" fill="none" stroke-linejoin="round"/>"#);
 icon!(STAR_FILLED, r#"<path d="m12 2.5 2.9 6.1 6.7.9-4.8 4.8 1.2 6.7-6-3.2-6 3.2 1.2-6.7-4.8-4.8 6.7-.9Z" fill="currentColor"/>"#);
 icon!(CAST, r#"<path d="M3 4h18v14h-7M3 10a8 8 0 0 1 8 8M3 14a4 4 0 0 1 4 4" stroke="currentColor" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/><circle cx="3" cy="18" r="1" fill="currentColor"/>"#);
+// Every way to the other devices, on every platform: a screen with a phone before it.
+icon!(DEVICES, r#"<path d="M20.5 8V6.500A1.5 1.5 0 0 0 19 5H4.500A1.5 1.5 0 0 0 3 6.500V15.500M1.5 18.500H12" stroke="currentColor" stroke-width="1.8" fill="none" stroke-linecap="round"/><rect x="14.5" y="10.5" width="7" height="10.5" rx="1.6" stroke="currentColor" stroke-width="1.8" fill="none"/>"#);
+icon!(COMPUTER, r#"<rect x="3" y="4.5" width="18" height="12" rx="1.8" stroke="currentColor" stroke-width="1.7" fill="none"/><path d="M8.5 20h7M12 16.500V20" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>"#);
+icon!(REMOTE, r#"<rect x="7" y="2.5" width="10" height="19" rx="3" stroke="currentColor" stroke-width="1.7" fill="none"/><circle cx="12" cy="8" r="2.2" stroke="currentColor" stroke-width="1.7" fill="none"/><path d="M10.5 14h.01M13.5 14h.01M10.5 17.500h.01M13.5 17.500h.01" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>"#);
 icon!(BELL, r#"<path d="M6 16.5V11a6 6 0 0 1 12 0v5.5l1.5 2h-15zM10 21.5h4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#);
 icon!(CHECK, r#"<path d="M5 12.5l4.5 4.5L19 7.5" stroke="currentColor" stroke-width="2.4" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#);
 icon!(DOWNLOAD, r#"<path d="M12 3v10m0 0 4-4m-4 4-4-4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" stroke="currentColor" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#);

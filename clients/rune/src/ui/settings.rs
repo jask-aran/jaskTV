@@ -260,7 +260,7 @@ fn devices(s: &State) -> Option<El> {
             ago(d["lastSeen"].as_i64().unwrap_or(0) / 1000).map_or_else(|| "Signed in".into(), |t| format!("Last used {t}"))
         };
         let asked = s.settings_remove.as_deref() == Some(id.as_str());
-        let glyph = match kind { "phone" => &icons::PHONE, "tablet" => &icons::TABLET, "core" | "server" | "desktop" => &icons::SERVER, "tv" => &icons::TV, _ => &icons::PHONE };
+        let glyph = match kind { "phone" => &icons::PHONE, "tablet" => &icons::TABLET, "core" | "server" => &icons::SERVER, "desktop" => &icons::COMPUTER, "tv" => &icons::TV, _ => &icons::PHONE };
         let words = col().grow(1.0).shrink().min_w(0.0).gap(1.0)
             .child(label(name, if on_tv() { tv_metrics::SETTINGS_TITLE } else { 14.0 }, 600.0, c(INK)).truncate())
             .child(label(if asked { "Sign it out of your account?".to_string() } else { seen }, if on_tv() { tv_metrics::SETTINGS_SUB } else { 12.0 }, 400.0, white(0.55)).truncate());

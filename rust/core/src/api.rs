@@ -1444,9 +1444,12 @@ impl Api {
                 let mut rows = core.lan.devices();
                 if let Some(all) = rows.as_array_mut() {
                     all.extend(core.tv.rows());
+                    all.extend(crate::tv::of_the_server(core)["rows"].as_array().cloned().unwrap_or_default());
                 }
                 return Some((200, rows));
             }
+            // The address any other screen here can open, and the screens that did: this computer's, or its home server's.
+            ["screens"] => return Some((200, if core.link.in_app() && crate::screen_page().is_none() { crate::tv::of_the_server(core) } else { core.tv.shared() })),
             // Who is using each playlist, over every device of the account (logins.rs).
             ["logins"] => return Some((200, crate::logins::view(core))),
             ["logins", "use"] => return Some(crate::logins::used(core, body)),
@@ -1458,7 +1461,13 @@ impl Api {
                     match body.and_then(|b| serde_json::from_slice::<Value>(b).ok()) {
                         Some(mut c) if c["type"].is_string() => {
                             if c["type"] == "release" { c["by"] = crate::logins::by(core); }
-                            if let Some(answer) = core.tv.command(id, &c) {
+                            if let Some(theirs) = id.strip_prefix(crate::tv::VIA) {
+                                let path = format!("/api/devices/{}/command", crate::search::enc(theirs));
+                                match crate::logins::manage(core, &path, Some(&c), Duration::from_secs(12)) {
+                                    Some(v) => (200, v),
+                                    None => (200, json!({ "sent": false, "error": "The computer that shows it doesn’t answer." })),
+                                }
+                            } else if let Some(answer) = core.tv.command(id, &c) {
                                 answer
                             } else if core.lan.command(id, c) {
                                 (200, json!({ "sent": true }))

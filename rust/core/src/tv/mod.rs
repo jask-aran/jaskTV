@@ -130,11 +130,48 @@ pub fn screen_page() -> Option<String> {
     PAGE.get().map(|port| format!("http://{}:{port}", crate::lan_ip()))
 }
 
+/// Before the id of a screen that is the home server's: what is meant for it goes there.
+pub(crate) const VIA: &str = "via:";
+
+/// When the account server was last told of this computer's page: its short address leads here for two hours after.
+static ADDRESS: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Keeps the short address leading here, whoever wants to open it and whenever.
+fn keep_the_address(core: &Arc<Core>) {
+    let core = Arc::downgrade(core);
+    let _ = std::thread::Builder::new().name("core-screen-address".into()).spawn(move || loop {
+        let Some(core) = core.upgrade() else { return };
+        let told = core.link.has_account() && core.link.screen_link().is_ok();
+        if told { *ADDRESS.lock().unwrap() = Some(Instant::now()); }
+        drop(core);
+        std::thread::sleep(Duration::from_secs(if told { 3600 } else { 60 }));
+    });
+}
+
+/// The home server's page and the screens on it, for a device that has none of its own. As last heard: it is asked again
+/// in the background.
+pub(crate) fn of_the_server(core: &Core) -> Value {
+    static HEARD: Mutex<Option<(Instant, Value)>> = Mutex::new(None);
+    static ASKED: Mutex<Option<Instant>> = Mutex::new(None);
+    if !core.link.in_app() || screen_page().is_some() { return Value::Null; }
+    let due = { let mut at = ASKED.lock().unwrap(); let due = at.is_none_or(|t| t.elapsed() > Duration::from_secs(2)); if due { *at = Some(Instant::now()); } due };
+    if let Some(core) = core.tv.core.get().and_then(Weak::upgrade).filter(|core| due && crate::logins::reachable(core)) {
+        std::thread::spawn(move || {
+            let got = crate::logins::fetch(&core, "/api/screens", Duration::from_secs(4)).and_then(|g| serde_json::from_slice::<Value>(&g.body).ok());
+            if let Some(mut v) = got.filter(|v| v["page"].is_string()) {
+                for r in v["rows"].as_array_mut().into_iter().flatten() { r["id"] = json!(format!("{VIA}{}", r["id"].as_str().unwrap_or(""))); }
+                *HEARD.lock().unwrap() = Some((Instant::now(), v));
+            }
+        });
+    }
+    HEARD.lock().unwrap().as_ref().filter(|(at, _)| at.elapsed() < Duration::from_secs(30)).map_or(Value::Null, |(_, v)| v.clone())
+}
+
 pub(crate) fn start(core: &Arc<Core>) {
     let _ = core.tv.core.set(Arc::downgrade(core));
     if SCREENS.load(std::sync::atomic::Ordering::Relaxed) || cfg!(debug_assertions) && std::env::var_os("JASKTV_SCREENS").is_some() {
         core.tv.screens.start();
-        if let Some(port) = core.tv.screens.port() { let _ = PAGE.set(port); }
+        if let Some(port) = core.tv.screens.port() { let _ = PAGE.set(port); keep_the_address(core); }
     }
 }
 
@@ -176,6 +213,13 @@ impl Receivers {
         let mut all: Vec<_> = self.found.lock().unwrap().iter().map(|(id, f)| (id.clone(), f.clone())).collect();
         all.extend(self.screens.found());
         all
+    }
+
+    /// This computer's page, whether the short address leads to it, and the browsers that opened it.
+    pub fn shared(&self) -> Value {
+        let short = ADDRESS.lock().unwrap().is_some_and(|at| at.elapsed() < Duration::from_secs(2 * 3600));
+        let rows: Vec<Value> = self.rows().into_iter().filter(|r| r["browser"] == true).collect();
+        json!({ "page": screen_page(), "short": short, "rows": rows })
     }
 
     /// The TV receivers as rows of the devices list.

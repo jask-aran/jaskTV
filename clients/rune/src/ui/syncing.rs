@@ -121,10 +121,8 @@ mod tests {
         let mut rt = runtime(|s| { s.account_open = true; s.profiles = vec![of("main", "", false), of("ab", "Sam", true)]; });
         for _ in 0..20 { rt.frame(1.0 / 60.0); }
         assert!(["profile-0", "profile-1", "profile-edit-1", "profile-new", "account-page"].iter().all(|k| rt.presented(k).is_some()));
-        // Where there is no sidebar, Settings is in it too, and on a TV the other devices.
+        // Where there is no sidebar, Settings is in it too.
         assert_eq!(rt.presented("account-settings").is_some(), !desktop_layout());
-        #[cfg(linked)]
-        assert_eq!(rt.presented("account-devices").is_some(), on_tv() && crate::devices::linked());
         rt.update(|s, _| s.profile_edit = Some(crate::ProfileEdit::new(s.profiles.get(1), 0)));
         for _ in 0..20 { rt.frame(1.0 / 60.0); }
         assert!(["profile-name", "profile-colour-7", "profile-save", "profile-delete"].iter().all(|k| rt.presented(k).is_some()) && rt.presented("profile-new").is_none());

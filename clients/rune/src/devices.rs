@@ -77,8 +77,8 @@ pub(crate) struct Devices {
     sample: bool,
     /// The address for other screens was copied, since the list was opened.
     copied: bool,
-    /// The short address that leads any screen in this home to this PC's page, once the account server has given it.
-    short: Option<String>,
+    /// The address any other screen in this home can open, as core tells it: {page, short}. Null while there is none.
+    screens: Value,
 }
 
 fn now() -> i64 {
@@ -153,6 +153,7 @@ pub fn poll(s: &mut State, tx: &mut Tx) {
             net::get(&s.handle, "/api/devices", |s, result: Result<Vec<Value>, String>, _| {
                 s.devices.fetching = false;
                 s.devices.refresh = s.clock + if s.devices.open { 2.0 } else { 15.0 };
+                if s.devices.open && !s.devices.screens["page"].is_string() { look_for_screens(s); }
                 match result {
                     Ok(rows) => {
                         s.devices.rows = Some(rows);
@@ -300,17 +301,18 @@ pub(crate) fn sample(s: &mut State, cast: bool, player: bool) {
     ]);
 }
 
+/// The address other screens open. A device without a page of its own hears it from the computer it plays from, a moment later.
+fn look_for_screens(s: &State) {
+    net::get(&s.handle, "/api/screens", |s: &mut State, r: Result<Value, String>, _| if let Ok(v) = r { s.devices.screens = v; });
+}
+
 pub fn show(s: &mut State, choice: Option<Choice>) {
     close(s);
     s.menu = None;
     s.devices.open = true;
     s.devices.choice = choice;
     s.devices.refresh = 0.0;
-    #[cfg(windows)]
-    if s.signed_in() && jasktv_core::screen_page().is_some() {
-        // Said again each time: the computer may be in another home by now, and is forgotten after two hours.
-        net::get(&s.handle, "/account/screen", |s: &mut State, r: Result<Value, String>, _| s.devices.short = r.ok().filter(|v| v["open"].is_string()).map(|_| format!("{}/tv", crate::net::SITE)));
-    }
+    look_for_screens(s);
 }
 
 fn send(s: &State, id: &str, command: Value, done: impl FnOnce(&mut State, &mut Tx, bool) + Send + 'static) {

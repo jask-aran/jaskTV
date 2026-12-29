@@ -12,7 +12,7 @@ pub(crate) fn elsewhere(s: &State) -> Option<On> {
 }
 
 fn glyph_of(x: &Value) -> &'static Icon {
-    match x["kind"].as_str() { Some("tv") => &icons::TV, Some("tablet") => &icons::TABLET, Some("desktop" | "core") => &icons::SERVER, _ => &icons::PHONE }
+    match x["kind"].as_str() { Some("tv") => &icons::TV, Some("tablet") => &icons::TABLET, Some("desktop") => &icons::COMPUTER, Some("core") => &icons::SERVER, _ => &icons::PHONE }
 }
 
 /// How a device is when it has nothing on.
@@ -21,142 +21,147 @@ fn idle_words(x: &Value) -> String {
     match now().saturating_sub(x["lastSeen"].as_i64().unwrap_or_else(now)) / 60_000 { m if m < 60 => "Away".into(), m if m < 1440 => format!("Away for {}h", m / 60), m => format!("Away for {}d", m / 1440) }
 }
 
-fn pill(key: String, word: &str, strong: bool, press: impl Fn(&mut State, &mut Tx) + 'static) -> El {
-    let (tall, size) = if phone_layout() { (38.0, 13.5) } else { (32.0, 12.5) };
-    el().key(key).h(tall).px(if phone_layout() { 16.0 } else { 13.0 }).radius(tall / 2.0).center().fill(if strong { Color::WHITE } else { white(0.13) }).hover_fill(if strong { white(0.86) } else { white(0.22) })
-        .cursor(Cursor::Pointer).tv().tv_inner_ring().on_press(press).child(label(word, size, 600.0, if strong { Color::BLACK } else { Color::WHITE }))
+/// What a row does, in a word and a picture: a button of its own, or (`press` none) the mark of what pressing its row does.
+fn act(key: String, glyph: &'static Icon, word: &str, strong: bool, press: Option<Box<dyn Fn(&mut State, &mut Tx)>>) -> El {
+    let (tall, size) = if phone_layout() { (40.0, 14.0) } else { (36.0, 13.0) };
+    let (fill, over, ink) = if strong { (Color::WHITE, white(0.86), Color::BLACK) } else { (white(0.15), white(0.25), Color::WHITE) };
+    let b = row().key(key).h(tall).pl(12.0).pr(15.0).gap(7.0).radius(tall / 2.0).items_center().fill(fill)
+        .child(icon(glyph, size + 4.0).color(ink)).child(label(word, size, 600.0, ink));
+    match press { Some(press) => b.hover_fill(over).cursor(Cursor::Pointer).tv().tv_inner_ring().on_press(move |s: &mut State, tx: &mut Tx| press(s, tx)), None => b.inert() }
 }
 
 fn rule() -> El { el().mx(10.0).my(6.0).h(1.0).fill(white(0.09)) }
 
-/// A device: what it has on and who watches, or how it is.
-fn device_row(s: &State, x: &Value, to_send: Option<&Choice>) -> Option<El> {
-    let (phone, d) = (phone_layout(), &s.devices);
+fn side() -> f32 { if phone_layout() { 46.0 } else { 40.0 } }
+
+/// A row's picture where nothing is on: the device, and how it is as a dot.
+fn device_mark(glyph: &'static Icon, lit: bool, dot: Option<u32>) -> El {
+    let side = side();
+    el().size(side, side).radius(side / 2.0).center().fill(white(if lit { 0.11 } else { 0.05 })).child(icon(glyph, side * 0.54).color(white(if lit { 0.95 } else { 0.45 })))
+        .children(dot.map(|hue| el().pin(None, None, Some(-1.0), Some(-1.0)).size(12.0, 12.0).radius(6.0).fill(c(hue)).border(2.0, c(0x1A1918))))
+}
+
+fn words(head: &str, about: String, lit: bool) -> El {
+    let phone = phone_layout();
+    col().grow(1.0).shrink().min_w(0.0).gap(if phone { 3.0 } else { 2.0 })
+        .child(label(head, if phone { 15.0 } else { 14.0 }, 600.0, white(if lit { 1.0 } else { 0.55 })).truncate())
+        .children((!about.is_empty()).then(|| label(about, if phone { 13.0 } else { 12.0 }, 400.0, white(if lit { 0.62 } else { 0.42 })).truncate()))
+}
+
+fn line(key: String) -> El {
+    let phone = phone_layout();
+    row().key(key).w_full().min_h(if phone { 66.0 } else { 58.0 }).px(10.0).py(8.0).gap(if phone { 14.0 } else { 12.0 }).radius(if phone { 16.0 } else { 12.0 }).items_center()
+}
+
+fn pressed(e: El, press: impl Fn(&mut State, &mut Tx) + 'static) -> El {
+    e.cursor(Cursor::Pointer).hover_fill(white(0.08)).tv().tv_inner_ring().focus_fill(white(0.12)).on_press(press)
+}
+
+/// A device: what it has on and who watches, or how it is. With nothing on, pressing it anywhere does what its button says.
+fn device_row(s: &State, x: &Value, to_send: Option<&Choice>, serves: bool) -> Option<El> {
+    let d = &s.devices;
     let id = x["id"].as_str()?.to_string();
     let (near, receiver, name) = (x["near"] == true, x["receiver"] == true, x["name"].as_str().unwrap_or("Device"));
     let sends = to_send.map(|c| if receiver { c.goes_to_a_tv() } else { near && c.item().is_some() });
     if sends == Some(false) { return None; }
-    let on = On::of(&x["presence"]);
-    let from_here = s.pc.as_ref().and_then(|pc| pc["streaming"].as_array()).is_some_and(|all| all.iter().any(|t| t["on"] == x["name"]));
-    let lit = near || on.is_some();
-    let side = if phone { 40.0 } else { 34.0 };
-    let picture = match &on {
-        Some(on) => watched_picture(s, on, glyph_of(x), side),
-        None => el().size(side, side).radius(side / 2.0).center().fill(white(if lit { 0.09 } else { 0.05 })).child(icon(glyph_of(x), side * 0.5).color(white(if lit { 0.9 } else { 0.45 })))
-            .children(near.then(|| el().pin(None, None, Some(-1.0), Some(-1.0)).size(11.0, 11.0).radius(5.5).fill(c(0x7BD88F)).border(2.0, c(0x1A1918)))),
-    };
-    let (head, about) = match &on { Some(on) => (on.title.clone(), on.line(name)), None => (name.to_string(), if from_here { "Playing from this PC".into() } else { idle_words(x) }) };
-    let words = col().grow(1.0).shrink().min_w(0.0).gap(if phone { 3.0 } else { 2.0 })
-        .child(label(head, if phone { 15.0 } else { 14.0 }, 600.0, white(if lit { 1.0 } else { 0.55 })).truncate())
-        .child(label(about, if phone { 13.0 } else { 12.0 }, 400.0, white(if lit { 0.62 } else { 0.42 })).truncate())
-        .children(on.as_ref().and_then(|on| on.done).map(|done| el().w_full().h(3.0).mt(4.0).radius(1.5).fill(white(0.16)).child(el().h_full().w_frac(done).radius(1.5).fill(white(0.85)))));
     let key = crate::enc(&id);
-    let mut line = row().key(format!("device-{key}")).w_full().min_h(if phone { 64.0 } else { 54.0 }).px(10.0).py(8.0).gap(if phone { 14.0 } else { 12.0 }).radius(if phone { 16.0 } else { 12.0 }).items_center().child(picture).child(words);
-    // Someone else's film isn't stopped by one press.
-    let theirs = on.as_ref().is_some_and(|on| !on.mine && !receiver);
-    let ask = { let id = id.clone(); move |s: &mut State| s.devices.sure = Some(id.clone()) };
     let sending = { let id = id.clone(); move |s: &mut State| if receiver { cast_to_tv(s, &id) } else { cast(s, &id) } };
-    let take = watch_here(&id, x);
     let remote = { let id = id.clone(); move |s: &mut State| { s.devices.remote = Some(id.clone()); s.devices.text_draft = rune::TextEdit::new(""); } };
-    if sends.is_some() {
-        let (ask, sending) = (ask.clone(), sending.clone());
-        line = line.cursor(Cursor::Pointer).hover_fill(white(0.08)).tv().tv_inner_ring().focus_fill(white(0.12)).help(if phone { "" } else { "Play it there" }).on_press(move |s: &mut State| if theirs { ask(s) } else { sending(s) });
-        if near && !receiver {
-            line = line.child(el().key(format!("remote-{key}")).size(side, side).radius(side / 2.0).center().fill(white(0.1)).hover_fill(white(0.2)).cursor(Cursor::Pointer).help(if phone { "" } else { "Remote" }).label("Remote").tv().tv_inner_ring()
-                .on_press(remote).child(icon(&REMOTE, side * 0.5).color(white(0.85))));
-        }
+    let from_here = s.pc.as_ref().and_then(|pc| pc["streaming"].as_array()).is_some_and(|all| all.iter().any(|t| t["on"] == x["name"]));
+    let Some(on) = On::of(&x["presence"]) else {
+        let about = if let Some(why) = x["problem"].as_str() { why.to_string() } else if from_here { "Playing from this PC".into() } else if serves && near { "Your server, on this Wi-Fi".into() } else { idle_words(x) };
+        let one = line(format!("device-{key}")).child(device_mark(glyph_of(x), near, near.then_some(0x7BD88F))).child(words(name, about, near));
+        return Some(if sends.is_some() { pressed(one.child(act(format!("play-on-{key}"), &icons::PLAY, "Play", false, None)), move |s, _| sending(s)) }
+            else if near && !receiver { pressed(one.child(act(format!("remote-{key}"), &icons::REMOTE, "Remote", false, None)), move |s, _| remote(s)) } else { one });
+    };
+    let phone = phone_layout();
+    let what = words(&on.title, on.line(name), true)
+        .children(on.done.map(|done| el().w_full().h(3.0).mt(4.0).radius(1.5).fill(white(0.16)).child(el().h_full().w_frac(done).radius(1.5).fill(white(0.85)))));
+    // Someone else's film isn't stopped by one press.
+    let theirs = !on.mine && !receiver;
+    let sure = theirs && d.sure.as_deref() == Some(&id);
+    let take = watch_here(&id, x);
+    let mut under = row().gap(8.0).flex_wrap();
+    if sure {
+        let sends = sends.is_some();
+        under = under.child(act("sure-leave".into(), &icons::CHECK, "Leave it", true, Some(Box::new(|s, _| s.devices.sure = None))).autofocus())
+            .child(act("sure-stop".into(), &icons::STOP, "Stop it there", false, Some(Box::new(move |s, _| { s.devices.sure = None; if sends { sending(s) } else if let Some(take) = &take { take(s) } }))));
     } else {
-        if take.is_some() && d.sure.as_deref() != Some(&id) {
-            let ask = ask.clone();
-            let take = watch_here(&id, x);
-            line = line.child(pill(format!("watch-here-{key}"), "Watch here", false, move |s, _| if theirs { ask(s) } else if let Some(take) = &take { take(s) }));
-        }
-        if near {
-            line = line.cursor(Cursor::Pointer).hover_fill(white(0.08)).tv().tv_inner_ring().focus_fill(white(0.12)).help(if phone { "" } else { "Remote" }).on_press(remote);
-            if on.is_none() { line = line.child(icon(&REMOTE, if phone { 20.0 } else { 17.0 }).color(white(0.5))); }
+        let ask = id.clone();
+        if sends.is_some() {
+            under = under.child(act(format!("play-on-{key}"), &icons::PLAY, "Play there", false, Some(Box::new(move |s, _| if theirs { s.devices.sure = Some(ask.clone()) } else { sending(s) }))));
+        } else {
+            under = under.children(take.map(|take| act(format!("watch-here-{key}"), &icons::PLAY, "Watch here", false, Some(Box::new(move |s, _| if theirs { s.devices.sure = Some(ask.clone()) } else { take(s) })))))
+                .children(near.then(|| act(format!("remote-{key}"), &icons::REMOTE, "Remote", false, Some(Box::new(move |s, _| remote(s))))));
         }
     }
-    let sure = d.sure.as_deref() == Some(&id) && theirs;
-    Some(col().w_full().child(line).children(sure.then(|| {
-        let on = on.clone().unwrap_or_default();
-        let sends = sends.is_some();
-        col().key("device-sure").w_full().pl(side + 24.0).pr(10.0).pb(10.0).gap(10.0)
-            .child(label(format!("{} {}. Stop it there and {}?", on.somebody(), if on.paused { "has this paused" } else { "is still watching this" }, if sends { "play yours" } else { "go on here" }), if phone { 13.5 } else { 12.5 }, 400.0, white(0.8)).wrap())
-            .child(row().gap(8.0).flex_wrap().child(pill("sure-leave".into(), "Leave it", true, |s, _| s.devices.sure = None).autofocus())
-                .child(pill("sure-stop".into(), "Stop it there", false, move |s, _| { s.devices.sure = None; if sends { sending(s) } else if let Some(take) = &take { take(s) } })))
-    })))
+    let question = sure.then(|| {
+        let after = if sends.is_some() { "play yours" } else { "go on here" };
+        label(format!("{} {}. Stop it there and {after}?", on.somebody(), if on.paused { "has this paused" } else { "is still watching this" }), if phone { 13.5 } else { 12.5 }, 400.0, white(0.8)).wrap()
+    });
+    let does = near || sends.is_some() || sure;
+    Some(col().w_full().child(line(format!("device-{key}")).child(watched_picture(s, &on, glyph_of(x), side())).child(what))
+        .children(does.then(|| col().key(format!("device-does-{key}")).w_full().pl(side() + if phone { 24.0 } else { 22.0 }).pr(10.0).pb(10.0).gap(10.0).children(question).child(under))))
 }
 
 /// The devices, those in use first, then the ones here, then the few seen last.
 fn list(s: &State, to_send: Option<&Choice>) -> El {
-    let (d, phone) = (&s.devices, phone_layout());
+    let d = &s.devices;
     let mut out = col().w_full();
-    if to_send.is_none() {
-        let (name, about) = crate::ui::server_labels(s);
-        let name = name.strip_prefix("jaskTV server on ").or_else(|| name.strip_prefix("jaskTV on ")).unwrap_or(name);
-        let side = if phone { 40.0 } else { 34.0 };
-        let server = row().key("device-server").w_full().min_h(if phone { 64.0 } else { 54.0 }).px(10.0).py(8.0).gap(if phone { 14.0 } else { 12.0 }).radius(if phone { 16.0 } else { 12.0 }).items_center()
-            .cursor(Cursor::Pointer).hover_fill(white(0.08)).tv().tv_inner_ring().focus_fill(white(0.12)).help(if phone { "" } else { "Server settings" })
-            .on_press(|s: &mut State, tx: &mut Tx| { close(s); s.open_settings(crate::ui::settings::Page::Server, tx); })
-            .child(el().size(side, side).radius(side / 2.0).center().fill(white(0.09)).child(icon(&icons::SERVER, side * 0.5).color(white(0.9)))
-                .child(el().pin(None, None, Some(-1.0), Some(-1.0)).size(11.0, 11.0).radius(5.5).fill(c(crate::ui::server_dot(s).unwrap_or(0x8A8A8A))).border(2.0, c(0x1A1918))))
-            .child(col().grow(1.0).shrink().min_w(0.0).gap(if phone { 3.0 } else { 2.0 }).child(label(name, if phone { 15.0 } else { 14.0 }, 600.0, Color::WHITE).truncate())
-                .children((!about.is_empty()).then(|| label(about, if phone { 13.0 } else { 12.0 }, 400.0, white(0.62)).truncate())))
-            .child(icon(&icons::GEAR, 16.0).color(white(0.5)));
-        out = out.child(if on_tv() { server.autofocus() } else { server });
-    }
     let mut rows: Vec<&Value> = d.rows.iter().flatten().filter(|x| x["id"].is_string()).collect();
+    let (name, about) = crate::ui::server_labels(s);
+    let name = name.strip_prefix("jaskTV server on ").or_else(|| name.strip_prefix("jaskTV on ")).unwrap_or(name).to_string();
+    // The computer whose app is the home server is one of the devices: it has one row.
+    let serving = (!s.keeps_library()).then(|| rows.iter().find(|x| x["name"] == name.as_str() && matches!(x["kind"].as_str(), Some("desktop" | "core"))).and_then(|x| x["id"].as_str())).flatten();
+    let known = matches!(s.server, crate::model::ServerState::Connected(_) | crate::model::ServerState::Refused(_));
+    if to_send.is_none() && serving.is_none() && (s.keeps_library() || known) {
+        let glyph = if s.keeps_library() { &icons::COMPUTER } else { &icons::SERVER };
+        let server = pressed(line("device-server".into()), |s, tx| { close(s); s.open_settings(crate::ui::settings::Page::Server, tx); })
+            .child(device_mark(glyph, true, Some(crate::ui::server_dot(s).unwrap_or(0x8A8A8A)))).child(words(&name, about, true)).child(act("device-server-settings".into(), &icons::GEAR, "Settings", false, None));
+        out = out.child(server);
+        if !rows.is_empty() { out = out.child(rule()); }
+    }
     let on = |x: &Value| On::of(&x["presence"]).is_some();
     rows.sort_by_key(|x| (!on(x), x["near"] != true, -x["lastSeen"].as_i64().unwrap_or(0)));
     let away = rows.iter().position(|x| !on(x) && x["near"] != true).unwrap_or(rows.len());
     rows.truncate(away + 3);
-    let shown: Vec<El> = rows.iter().filter_map(|x| device_row(s, x, to_send)).collect();
+    let shown: Vec<El> = rows.iter().filter_map(|x| device_row(s, x, to_send, serving.is_some() && x["id"].as_str() == serving)).collect();
     let none = shown.is_empty();
-    if !none && to_send.is_none() { out = out.child(rule()); }
-    for (n, one) in shown.into_iter().enumerate() { out = out.child(if n == 0 && to_send.is_some() && on_tv() { el().w_full().autofocus().child(one) } else { one }); }
+    out = out.children(shown);
     let word = if d.pending { Some("Connecting…".to_string()) } else { d.note.clone().or_else(|| none.then(|| match (&d.rows, to_send) {
         (None, _) => "Looking for devices…",
         (_, Some(c)) if c.item().is_none() => "This copy can only play on a TV with Chromecast or in a browser, and none is on this Wi-Fi.",
         _ if !s.signed_in() => "Sign in to see your TV and phone here. A TV with Chromecast shows up without that.",
-        _ => "Open jaskTV on your TV or phone on this Wi-Fi, and it shows up here.",
+        _ => "Open jaskTV on another device on this Wi-Fi, and it shows up here.",
     }.to_string())) };
-    let out = out.children(word.map(|t| label(t, 13.0, 400.0, white(0.65)).wrap().px(10.0).py(8.0)));
-    #[cfg(windows)]
-    let out = if phone { out } else { out.children(screens(s, to_send.is_some())) };
-    out
+    out.children(word.map(|t| label(t, 13.0, 400.0, white(0.65)).wrap().px(10.0).py(8.0))).children(screens(s, to_send.is_some()))
 }
 
-/// The address any other screen in this home can open.
-#[cfg(windows)]
+/// The address any other screen in this home can open: this computer's, or that of the one this device plays from.
 fn screens(s: &State, short: bool) -> Option<El> {
-    let (d, page) = (&s.devices, jasktv_core::screen_page()?);
-    let copied = d.copied;
+    let (d, phone) = (&s.devices, phone_layout());
+    let page = d.screens["page"].as_str()?;
     let direct = page.trim_start_matches("http://").to_string();
-    let (shown, address, or) = match &d.short { Some(short) => (short.clone(), format!("https://{short}"), Some(format!("Or {direct}"))), None => (direct, page, None) };
+    let (shown, address, or) = if d.screens["short"] == true { let short = format!("{}/tv", crate::net::SITE); (short.clone(), format!("https://{short}"), Some(format!("Or {direct}"))) } else { (direct, page.to_string(), None) };
     let about = if short { "Open this address in its browser, on the same Wi-Fi." } else { "Open this address in the browser of a TV, laptop or tablet on the same Wi-Fi. It then shows up in this list, and you can play films on it from here." };
-    Some(col().key("devices-page").w_full().gap(10.0).child(rule())
-        .child(col().w_full().px(10.0).gap(4.0).child(label("Watch on any other screen", 14.0, 600.0, white(0.9))).child(label(about, 12.0, 400.0, white(0.55)).wrap()))
-        .child(row().key("devices-page-copy").w_full().h(42.0).pl(14.0).pr(12.0).gap(10.0).radius(12.0).items_center().fill(white(0.07)).hover_fill(white(0.13)).cursor(Cursor::Pointer)
-            .help(if copied { "" } else { "Copy" }).label("Copy the address").focusable(true).press_on_return().focus_fill(white(0.14))
+    let box_ = row().key("devices-page-copy").w_full().h(if phone { 50.0 } else { 44.0 }).pl(14.0).pr(6.0).gap(10.0).radius(if phone { 16.0 } else { 12.0 }).items_center().fill(white(0.07))
+        .child(label(shown, if phone { 15.0 } else { 14.0 }, 600.0, Color::WHITE).truncate().grow(1.0).shrink());
+    // A TV has nowhere to paste it.
+    let box_ = if on_tv() { box_ } else {
+        box_.hover_fill(white(0.13)).cursor(Cursor::Pointer).label("Copy the address").focusable(true).press_on_return().focus_fill(white(0.14))
             .on_press(move |s: &mut State, tx: &mut Tx| { tx.copy(address.clone()); s.devices.copied = true; })
-            .child(label(shown, 14.0, 600.0, Color::WHITE).truncate().grow(1.0).shrink())
-            .children(copied.then(|| label("Copied", 12.0, 500.0, white(0.6))))
-            .child(icon(if copied { &icons::CHECK } else { &COPY }, 16.0).color(white(0.75))))
-        .children(or.map(|or| label(or, 12.0, 400.0, white(0.45)).px(14.0).pb(4.0))))
+            .child(act("devices-page-does".into(), if d.copied { &icons::CHECK } else { &COPY }, if d.copied { "Copied" } else { "Copy" }, false, None))
+    };
+    Some(col().key("devices-page").w_full().gap(10.0).child(rule())
+        .child(col().w_full().px(10.0).gap(4.0).child(label("Watch on any other screen", if phone { 15.0 } else { 14.0 }, 600.0, white(0.9))).child(label(about, if phone { 13.0 } else { 12.0 }, 400.0, white(0.55)).wrap()))
+        .child(box_).children(or.map(|or| label(or, 12.0, 400.0, white(0.45)).px(14.0).pb(4.0))))
 }
 
-#[cfg(windows)]
 static COPY: Icon = Icon {
     name: "jasktv-copy",
     view: 24.0,
     body: r#"<rect x="9" y="9" width="11" height="11" rx="2.5" stroke="currentColor" stroke-width="1.8" fill="none"/><path d="M5.5 15H5a1.5 1.5 0 0 1-1.5-1.5V5A1.5 1.5 0 0 1 5 3.500h8.500A1.500 1.500 0 0 1 15 5v.5" stroke="currentColor" stroke-width="1.8" fill="none" stroke-linecap="round"/>"#,
 };
-static REMOTE: Icon = Icon {
-    name: "jasktv-remote",
-    view: 24.0,
-    body: r#"<rect x="7" y="2.500" width="10" height="19" rx="3" stroke="currentColor" stroke-width="1.7" fill="none"/><circle cx="12" cy="8" r="2.200" stroke="currentColor" stroke-width="1.700" fill="none"/><path d="M10.500 14h.01M13.500 14h.01M10.500 17.500h.01M13.500 17.500h.01" stroke="currentColor" stroke-width="1.900" stroke-linecap="round"/>"#,
-};
-
 /// What plays on another device, to be gone on with here.
 fn watch_here(id: &str, device: &Value) -> Option<impl Fn(&mut State) + 'static> {
     let p = &device["presence"];
@@ -182,7 +187,7 @@ const PLAYER_GAP: f32 = 44.0;
 fn framed(s: &State, w: f32, h: f32, title: Option<String>, head: Option<El>, body: El) -> El {
     let (tv, phone, playing) = (on_tv(), phone_layout(), s.play.is_some());
     let wide = if s.devices.remote.is_some() { 400.0 } else { 384.0 };
-    let anchor = if !playing && s.devices.choice.is_none() && (crate::ui::desktop_layout() || s.open.is_empty()) { Some((if tv { "nav-settings" } else { "nav-devices" }, rune::Side::Bottom)) }
+    let anchor = if !playing && s.devices.choice.is_none() && (crate::ui::desktop_layout() || s.open.is_empty()) { Some(("nav-devices", rune::Side::Bottom)) }
         else if s.devices.over_button && playing { Some(("player-devices", rune::Side::Top)) } else { None };
     let dialog = |e: El| e.role("dialog").label(if s.devices.remote.is_some() { "Remote" } else { "Devices" }).modal(true, close).directional_focus().on_background_press(|_: &mut State| {});
     let head = head.or_else(|| title.map(|t| label(t, if phone { 18.0 } else { 14.0 }, 600.0, Color::WHITE).truncate().px(10.0).pt(if phone { 6.0 } else { 8.0 }).pb(if phone { 8.0 } else { 6.0 })));
