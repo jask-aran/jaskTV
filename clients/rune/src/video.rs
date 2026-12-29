@@ -680,7 +680,7 @@ fn start_playing(url: &str, start: f64, surface: NativeSurface, waker: Option<Wa
         film = None;
         j = open(None);
     }
-    if j.is_null() { return Err(text(&err)); }
+    if j.is_null() { return Err(film.as_ref().and_then(|f| f.said()).unwrap_or_else(|| text(&err))); }
     let mib = i64::from(memory) << 20;
     // The film itself is in memory, or the packets read from it are, 3 parts ahead to 4 behind.
     unsafe {

@@ -50,6 +50,8 @@ struct State {
     coming: Range<u64>,
     from_disk: bool,
     failed: Option<Fail>,
+    /// The status of the last answer that wasn't the film; none since anything of it came.
+    said: Option<u16>,
     /// It can't be read this way at all.
     refused: bool,
     network: u64,
@@ -207,11 +209,11 @@ impl Shared {
                 }
             }
             match got {
-                Ok(Got::Bytes(n)) => { st.add(at, &buf[..n]); st.network += n as u64; self.moved.notify_all(); }
+                Ok(Got::Bytes(n)) => { st.said = None; st.add(at, &buf[..n]); st.network += n as u64; self.moved.notify_all(); }
                 Ok(Got::Waiting) => {}
                 Ok(Got::End) => { st.failed = Some(Fail::Network); self.moved.notify_all(); }
                 Err(Fail::Unsupported) => { st.refused = true; self.moved.notify_all(); }
-                Err(why) => { st.failed = Some(why); self.moved.notify_all(); }
+                Err(why) => { if let Fail::Status(code) = why { st.said = Some(code); } st.failed = Some(why); self.moved.notify_all(); }
             }
         }
     }
@@ -229,7 +231,7 @@ impl Film {
     fn open_in(dir: Option<PathBuf>, key: &str, url: &str, limit: u64, delay: Duration) -> Film {
         let file = dir.map(|d| d.join(name(key)));
         let mut st = State { size: None, blocks: BTreeMap::new(), pins: BTreeSet::new(), want: 0, jumped: 0, marks: vec![], playing: false,
-            position: 0.0, duration: 0.0, limit: limit.max(8 * BLOCK), ahead: 300.0, coming: 0..0, from_disk: false, failed: None, refused: false,
+            position: 0.0, duration: 0.0, limit: limit.max(8 * BLOCK), ahead: 300.0, coming: 0..0, from_disk: false, failed: None, said: None, refused: false,
             network: 0, connections: 0, jumps_kept: 0, quit: false };
         let rest = file.as_deref().and_then(|f| load(f, &mut st));
         let shared = Arc::new(Shared { file, state: Mutex::new(st), moved: Condvar::new() });
@@ -244,6 +246,11 @@ impl Film {
     }
 
     pub fn size(&self) -> Option<u64> { lock(&self.0.state).size }
+
+    /// The answer it last failed on, as the player's errors put it: "5XX" is a busy provider, asked again.
+    pub fn said(&self) -> Option<String> {
+        lock(&self.0.state).said.map(|code| if code == 429 || code >= 500 { format!("5XX: {code}") } else { format!("HTTP {code}") })
+    }
 
     /// Waits a moment for the film's size to be known; `Bytes(0)` once it is.
     pub fn head(&self) -> Result<Got, Fail> {

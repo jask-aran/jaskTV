@@ -200,6 +200,8 @@ struct CacheIO {
     AVDictionary *source_options;
     AVIOInterruptCB original_interrupt;
     int speculative, interrupted;
+    // Going to a place in the film, and a read for it was refused: see seek_keyframe.
+    int seeking, broke;
     // `source` reads through hooks.remote_read: jumping keeps the connection, and closing `source` does too.
     int remote;
     int64_t remote_at, remote_size;
@@ -517,7 +519,7 @@ static int cache_fetch(CacheIO *c, int64_t block, int64_t prefetch_end) {
     return n;
 }
 
-static int cache_read(void *opaque, uint8_t *buf, int size) {
+static int cache_give(void *opaque, uint8_t *buf, int size) {
     CacheIO *c = opaque;
     if (!c->enabled) {
         int n = avio_read(c->source, buf, size);
@@ -545,6 +547,14 @@ static int cache_read(void *opaque, uint8_t *buf, int size) {
     if (n > size) n = size;
     memcpy(buf, c->scratch + skip, n);
     c->position += n;
+    return n;
+}
+
+static int cache_read(void *opaque, uint8_t *buf, int size) {
+    CacheIO *c = opaque;
+    if (c->seeking && c->broke) return AVERROR(EIO);
+    int n = cache_give(opaque, buf, size);
+    if (n < 0 && n != AVERROR_EOF && n != AVERROR_EXIT && n != AVERROR(EAGAIN)) c->broke = 1;
     return n;
 }
 
@@ -1100,12 +1110,18 @@ static void timing(ULONGLONG start, const char *step) {
         fprintf(stderr, "jasktv ffmpeg %6llu ms  %s\n", GetTickCount64() - start, step);
 }
 
+// FFmpeg takes a read that was refused on the way for no index: it then reads the whole film to find the place, or
+// says it got there and goes on from the start, which was then saved as where the film was left. So a refused read ends
+// the jump here, and it has failed.
 static int seek_keyframe(Jp *j, double at, int forward) {
     ULONGLONG start = GetTickCount64();
     int64_t network_before = j->network_bytes;
     int64_t ts = (int64_t)((at + j->start) * AV_TIME_BASE);
+    CacheIO *c = j->cache;
+    if (c) { c->broke = 0; c->seeking = 1; }
     int r = avformat_seek_file(j->ic, -1, forward ? ts : INT64_MIN, ts, forward ? INT64_MAX : ts, 0);
     if (r < 0) r = avformat_seek_file(j->ic, -1, INT64_MIN, ts, INT64_MAX, 0);
+    if (c) { c->seeking = 0; if (c->broke) r = AVERROR(EIO); }
     timing(start, "keyframe seek");
     if (getenv("JASKTV_PLAYLOG"))
         fprintf(stderr, "jasktv seek target %.3f result %d network bytes %lld\n", at, r, (long long)(j->network_bytes - network_before));

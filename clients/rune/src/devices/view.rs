@@ -69,7 +69,7 @@ fn device_row(s: &State, x: &Value, to_send: Option<&Choice>, serves: bool) -> O
     let remote = { let id = id.clone(); move |s: &mut State| { s.devices.remote = Some(id.clone()); s.devices.text_draft = rune::TextEdit::new(""); } };
     let from_here = s.pc.as_ref().and_then(|pc| pc["streaming"].as_array()).is_some_and(|all| all.iter().any(|t| t["on"] == x["name"]));
     let Some(on) = On::of(&x["presence"]) else {
-        let about = if let Some(why) = x["problem"].as_str() { why.to_string() } else if from_here { "Playing from this PC".into() } else if serves && near { "Your server, on this Wi-Fi".into() } else { idle_words(x) };
+        let about = if let Some(why) = x["problem"].as_str() { why.to_string() } else if from_here { "Playing from this PC".into() } else if serves && near { "Your server".into() } else { idle_words(x) };
         let one = line(format!("device-{key}")).child(device_mark(glyph_of(x), near, near.then_some(0x7BD88F))).child(words(name, about, near));
         return Some(if sends.is_some() { pressed(one.child(act(format!("play-on-{key}"), &icons::PLAY, "Play", false, None)), move |s, _| sending(s)) }
             else if near && !receiver { pressed(one.child(act(format!("remote-{key}"), &icons::REMOTE, "Remote", false, None)), move |s, _| remote(s)) } else { one });
