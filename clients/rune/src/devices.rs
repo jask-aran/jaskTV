@@ -287,16 +287,18 @@ pub(crate) fn open_text_remote(s: &State, id: &str) {
 }
 
 /// Made-up devices with something on, to look at the list by: `cast`, with a film to send.
-pub(crate) fn sample(s: &mut State, cast: bool, player: bool) {
+/// `remote`: whose remote is open, if any.
+pub(crate) fn sample(s: &mut State, cast: bool, player: bool, remote: Option<&str>) {
     show(s, cast.then(|| Choice::new("movie|a|1", "Dune: Part Two", 0, 0)));
     let on = |title: &str, name: &str, colour: i64, mine: bool, art: &str, playing: bool| json!({ "title": title, "playing": playing, "mine": mine, "who": { "id": name, "name": name, "colour": colour }, "art": art,
         "positionMs": 2_400_000, "durationMs": 7_800_000, "at": now(), "remote": true, "item": { "kind": "movie", "playlist": "a", "id": "1", "title": title, "positionMs": 2_400_000, "durationMs": 7_800_000 } });
     let d = &mut s.devices;
-    (d.sample, d.over_button) = (true, player);
+    (d.sample, d.over_button, d.remote) = (true, player, remote.map(str::to_string));
     d.rows = Some(vec![
         json!({ "id": "tv", "name": "Living room TV", "kind": "tv", "near": true, "presence": on("Foundation", "Mankaran", 3, false, "/tg9I5pOY4M9CKj8U0cxVBTsm5eh.jpg", true) }),
         json!({ "id": "phone", "name": "Jas’s phone", "kind": "phone", "near": false, "lastSeen": now(), "presence": on("GoodFellas", "Jask", 1, true, "/9OkCLM73MIU2CrKZbqiT8Ln1wY2.jpg", false) }),
         json!({ "id": "tab", "name": "Tablet", "kind": "tablet", "near": true, "presence": { "remote": true } }),
+        json!({ "id": "film", "name": "Bedroom TV", "kind": "tv", "near": true, "receiver": true, "presence": on("Dune: Part Two", "", 0, true, "", true) }),
         json!({ "id": "old", "name": "Old phone", "kind": "phone", "near": false, "lastSeen": now() - 90_000_000 }),
     ]);
 }

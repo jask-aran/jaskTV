@@ -9718,11 +9718,11 @@ fn fill(s: &mut State) {
         }
         // profiles opens the account menu, profiles:new the form in it.
         if start.starts_with("profiles") { s.account_open = true; if start.ends_with(":new") { s.profile_edit = Some(ProfileEdit::new(None, 1)); } }
-        // devices:busy, devices:cast and devices:player show others watching; inuse:<theirs|mine> the player when they have the stream; waits:<ended|others|free|unknown> when the provider refuses it; taken:<..> when they took it.
+        // devices:busy, devices:cast and devices:player show others watching; devices:remote-<tv|tab|film|old> the remote for one; inuse:<theirs|mine> the player when they have the stream; waits:<ended|others|free|unknown> when the provider refuses it; taken:<..> when they took it.
         #[cfg(linked)]
         if let Some(what) = start.strip_prefix("devices:") {
             if what == "player" { s.play(Playing { title: "Dune: Part Two".into(), media_key: "movie|none|1".into(), ..Default::default() }, vec![]); }
-            devices::sample(s, what == "cast", what == "player");
+            devices::sample(s, what == "cast", what == "player", what.strip_prefix("remote-"));
         }
         if let Some((what, whose)) = start.split_once(':').filter(|(w, _)| matches!(*w, "inuse" | "taken" | "waits")) {
             let who = serde_json::json!({ "id": "x", "name": "Mankaran", "colour": 3 });
