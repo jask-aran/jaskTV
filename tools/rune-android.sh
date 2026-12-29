@@ -105,7 +105,7 @@ rm -rf "$out"; mkdir -p "$out/apk/lib/$abi" "$out/res" "$out/dex"
 "$ndk_bin/llvm-strip" --strip-debug -o "$out/apk/lib/$abi/libjasktv_rune.so" "$so"
 
 # Media3/ExoPlayer 1.5.0 (+ OkHttp data source) for the Kotlin ExoPlayer host. Same pinned set as
-# tools/rune-android-win.ps1: the media3 artifacts the Compose app uses (gradle/libs.versions.toml
+# tools/rune-android-win.ps1: the media3 artifacts the first app used (tag compose-final, gradle/libs.versions.toml
 # media3=1.5.0, app/build.gradle.kts) plus their POM runtime transitives at the versions Media3 1.5.0
 # asks for - not Gradle-upgraded versions. androidx.* is on Google Maven only (repo1.maven.org returns
 # 404 for androidx.media3); OkHttp/Okio/Guava come from Maven Central.

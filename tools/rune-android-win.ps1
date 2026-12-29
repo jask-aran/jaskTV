@@ -139,7 +139,7 @@ $cargoProfile = if ($Debug) { 'debug' } else { 'release' }   # not $profile (Pow
 $minApi = 26
 
 # --- JDK / Rust --------------------------------------------------------------
-Require-Path (Join-Path $Jdk 'bin\java.exe') 'JDK 21 java (Android Studio JDK 25 breaks this build; see tools/winbuild.sh)'
+Require-Path (Join-Path $Jdk 'bin\java.exe') 'JDK 21 java (Android Studio JDK 25 breaks this build)'
 $env:JAVA_HOME = $Jdk
 $cargo = Join-Path $env:USERPROFILE '.cargo\bin\cargo.exe'
 if (-not (Test-Path $cargo)) { $cargoCmd = Get-Command cargo -ErrorAction SilentlyContinue; if ($cargoCmd) { $cargo = $cargoCmd.Source } }
@@ -327,7 +327,7 @@ $zxingPath = Resolve-Artifact $ZxingJar @((Join-Path $Repo '.local\zxing-core-3.
 
 # --- Media3/ExoPlayer 1.5.0 + OkHttp data source -----------------------------------------------
 # Same pinned set as tools/rune-android.sh: the media3 artifacts the Compose app uses
-# (gradle/libs.versions.toml media3=1.5.0, app/build.gradle.kts) plus their POM runtime transitives at
+# (tag compose-final, gradle/libs.versions.toml media3=1.5.0, app/build.gradle.kts) plus their POM runtime transitives at
 # the versions Media3 1.5.0 asks for (not Gradle-upgraded): guava/annotation/collection/core/media/
 # recyclerview/customview/exifinterface/concurrent-futures, and OkHttp 4.12.0 + Okio 3.6.0 for
 # media3-datasource-okhttp. androidx.* is on Google Maven only (repo1.maven.org returns 404 for

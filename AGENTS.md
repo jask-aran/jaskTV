@@ -22,10 +22,11 @@ Use the real code and design names. When the user describes a component, state i
 | `rust/core`, `rust/engine`, `rust/torrent` | What every app runs inside: its API, playlists, live TV, sync, home server; shared logic; torrent engine |
 | `rust/server`, `rust/tray` | The same core as a server without a screen |
 | `site/` | The website, with the app running in it |
-| `app/`, `shared/`, `player-core/`, `desktop/` | The first app (Kotlin, Compose). GitHub's releases (v1.2.0) are still this one |
 | `tools/`, `tools/dev/` | Builds; everyday scripts for building, testing, installing and photographing |
 
 Rune is pinned at `6e57ad774e94b3409cd24ba138678b43e7e9ff5a` (github.com/anomalyco/rune). Each build makes its own checkout, puts every patch on in name order and copies the app in as `examples/jasktv`. Never edit Rune in a checkout: change or add a patch.
+
+The first app (Kotlin, Compose) was removed on 2026-12-30: `git show compose-final:app/...` reads it. GitHub's releases (v1.2.0) are still that app, and nothing on GitHub builds until the new app has a release.
 
 ## Builds: Linux or Windows
 
@@ -41,7 +42,6 @@ Rune is pinned at `6e57ad774e94b3409cd24ba138678b43e7e9ff5a` (github.com/anomaly
 | Windows app, the usual build | **Windows** | `tools/dev/pc.sh` (`tools/rune.sh`) from WSL | `jaskTV-build\jasktv-rune.exe` + `.dll` |
 | Android app on Windows | **Windows** | `tools/dev/apk.sh <abi>` from WSL (`tools/rune-android-win.ps1`) | `.local/android/*.apk` |
 | Running, photographing or measuring the Windows app | **Windows** | `tools/dev/{looks,go,lay,relaunch}.sh` | |
-| First app (Kotlin) | either | `./gradlew :app:assembleDebug`; on Windows `tools/winbuild.sh <args>` | |
 
 - `tools/dev/env.sh` finds out whether Windows is there. On plain Linux `apk.sh` and `both.sh` use the Linux build and the system's `adb`; scripts that need Windows say so and stop.
 - `tools/dev/both.sh` builds and installs on the phone, then on the TV if it is asleep and plays nothing.

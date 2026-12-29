@@ -30,17 +30,7 @@ tools/rune-android.sh --abi arm64-v8a     # Android app in .local/android/ (arme
 tools/rune.sh demo                        # the browser preview the website shows
 ```
 
-The releases above are still the first app, in Kotlin:
-
-```sh
-./gradlew :app:assembleDebug        # debug APK in app/build/outputs/apk/debug
-```
-
-It requires JDK 17. To enable accounts in a local build, add the account server to `local.properties`:
-
-```
-jasktv.accountServer=https://your-worker.example.workers.dev
-```
+The releases above are still the first app, in Kotlin. Its code is at the tag [`compose-final`](https://github.com/jask-aran/jaskTV/tree/compose-final).
 
 The account server is a separate project and isn't in this repository.
 
@@ -79,17 +69,13 @@ On a new Linux machine: copy `jasktv-core-linux-x86_64` (or the ARM64 build) and
 
 ## Releases
 
-Pushing a tag like `v1.2.3` builds a signed APK in GitHub Actions and publishes it with `update.json`, which installed apps check for updates. The version comes from the tag.
+None are built automatically until the new app has its first one. The workflow that built and signed the first app is at `compose-final`.
 
 ## Project layout
 
 | Path | What |
 |------|------|
-| `clients/rune/` | The new app (Rust): Windows, Android phones and Fire TV |
-| `app/` | The first Android app (Kotlin, Jetpack Compose) |
-| `shared/` | Data layer: Room database, models, settings |
-| `player-core/` | The player contract (Media3 / ExoPlayer) |
-| `desktop/` | Desktop build of the shared layer |
+| `clients/rune/` | The app (Rust): Windows, Android phones and Fire TV |
 | `site/` | The website, with the Rune app running in it on made-up data (`tools/rune.sh demo`, then `tools/site.sh`) |
 | `rust/` | `core` (inside every new app, and the optional home server), `engine` (shared logic), `torrent` |
 | `tools/` | Build scripts; `tools/dev/` has the everyday ones |

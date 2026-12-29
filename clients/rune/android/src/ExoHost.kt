@@ -76,7 +76,7 @@ import java.util.concurrent.atomic.AtomicLong
  * calls are generation-fenced ([currentGen]): a close from an opener a newer open replaced
  * is ignored, which is what makes Rust's reopen-before-drop recovery safe.
  *
- * Playback policy mirrors the Compose app's PlayerController (app/src/main/java/app/opentv/
+ * Playback policy mirrors the first app's PlayerController (tag compose-final) (app/src/main/java/app/opentv/
  * player/PlayerController.kt): OkHttp data source with a per-load User-Agent (plus any custom
  * headers Rust passes), IPTV load-error backoff (403/429/5xx retry 500 ms-8 s, max 5; 401/404
  * never), deep buffers (15 s/60 s, 2.5 s/5 s), live target offset 10 s, and up to 3 silent
