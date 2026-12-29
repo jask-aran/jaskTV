@@ -74,7 +74,7 @@ fn log(msg: &str) {
 /// LPARAM carries a (pid, found) pair: the callback compares HWND owners against the pid and
 /// stops at the first visible match.
 #[cfg(windows)]
-fn find_window() -> Option<HWND> {
+pub(crate) fn find_window() -> Option<HWND> {
     unsafe extern "system" fn collect(hwnd: HWND, lparam: LPARAM) -> windows::core::BOOL {
         let state = unsafe { &mut *(lparam.0 as *mut (u32, HWND)) };
         let mut pid = 0u32;
