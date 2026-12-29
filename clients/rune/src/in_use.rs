@@ -5,6 +5,54 @@
 //! opening itself carries `ask=1`: core then refuses it rather than cut the other device off.
 use super::*;
 
+/// What another device has on, as a row and the player's card show it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct On {
+    pub title: String,
+    pub paused: bool,
+    /// The profile's name and colour. No name: the first profile, before it was given one, or an older app, which doesn't say.
+    pub name: Option<String>,
+    pub colour: usize,
+    /// It is the profile this device is on.
+    pub mine: bool,
+    pub art: Option<String>,
+    /// How far through it is.
+    pub done: Option<f32>,
+}
+
+impl On {
+    /// `v`: a device's presence, or what core says of whoever has the stream.
+    pub fn of(v: &serde_json::Value) -> Option<On> {
+        let title = v["title"].as_str().filter(|t| !t.is_empty())?.to_string();
+        let now = || net::wall_ms() as i64;
+        let (paused, dur) = (v["playing"] == false || v["paused"] == true, v["durationMs"].as_i64().unwrap_or(0));
+        let since = if paused { 0 } else { now().saturating_sub(v["at"].as_i64().unwrap_or_else(now)).clamp(0, 180_000) };
+        let at = v["positionMs"].as_i64().unwrap_or(0) + since;
+        Some(On {
+            title, paused,
+            name: v["who"]["name"].as_str().map(str::trim).filter(|n| !n.is_empty()).map(str::to_string),
+            colour: v["who"]["colour"].as_i64().unwrap_or(0).max(0) as usize,
+            mine: v["mine"] == true,
+            art: v["art"].as_str().filter(|a| a.starts_with('/')).map(str::to_string),
+            done: (dur > 0).then(|| (at as f32 / dur as f32).clamp(0.0, 1.0)),
+        })
+    }
+
+    /// "Sam, on Living room TV".
+    pub fn line(&self, device: &str) -> String {
+        let on = if self.paused { "paused on" } else { "on" };
+        match (self.mine, &self.name) {
+            (true, _) => format!("You, {on} {device}"),
+            (_, Some(n)) => format!("{n}, {on} {device}"),
+            _ if self.paused => format!("Paused on {device}"),
+            _ => format!("On {device}"),
+        }
+    }
+
+    /// Whoever it is, where a sentence starts with them.
+    pub fn somebody(&self) -> String { self.name.clone().unwrap_or_else(|| "Someone".into()) }
+}
+
 /// The device in the way, as core tells it.
 #[derive(serde::Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(default, rename_all = "camelCase")]
@@ -15,18 +63,76 @@ pub struct Holder {
     pub detail: String,
     pub paused: bool,
     pub can_stop: bool,
+    /// Whose profile it plays for: {id, name, colour}. Null from an older app.
+    pub who: serde_json::Value,
+    /// That is the profile this device is on.
+    pub mine: bool,
+    pub art: Option<String>,
 }
 
 impl Holder {
-    /// "Living room TV is watching Dune".
+    fn device(&self) -> &str { if self.name.is_empty() { "another device" } else { &self.name } }
+
+    /// The profile's name, when it has one.
+    pub fn person(&self) -> Option<&str> { self.who["name"].as_str().map(str::trim).filter(|n| !n.is_empty()) }
+
+    pub fn on(&self) -> On {
+        On { title: self.title.clone(), paused: self.paused, name: self.person().map(str::to_string), colour: self.who["colour"].as_i64().unwrap_or(0).max(0) as usize,
+            mine: self.mine, art: self.art.clone().filter(|a| a.starts_with('/')), done: None }
+    }
+
+    /// "Sam is watching Dune".
     pub fn words(&self) -> String {
-        let name = if self.name.is_empty() { "Another device" } else { &self.name };
-        let what = [self.title.as_str(), self.detail.as_str()].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(", ");
-        match (what.is_empty(), self.paused) {
-            (true, false) => format!("{name} is using your playlist’s stream"),
-            (true, true) => format!("{name} has your playlist’s stream, paused"),
-            (false, false) => format!("{name} is watching {what}"),
-            (false, true) => format!("{name} has {what} paused"),
+        let mut device = self.device().to_string();
+        if let Some(first) = device.get(..1).map(str::to_uppercase) { device.replace_range(..1, &first); }
+        let (who, is) = if self.mine { ("You".to_string(), "’re") } else { (self.person().map_or(device, str::to_string), " is") };
+        match (self.title.is_empty(), self.paused) {
+            (true, false) => format!("{who}{is} using your playlist’s stream"),
+            (true, true) => format!("{who}{} your playlist’s stream, paused", if self.mine { " have" } else { " has" }),
+            (false, false) => format!("{who}{is} watching {}", self.title),
+            (false, true) => format!("{who}{} {} paused", if self.mine { " have" } else { " has" }, self.title),
+        }
+    }
+
+    /// Where, when the words above don't say.
+    pub fn place(&self) -> String {
+        let on = (self.mine || self.person().is_some()).then(|| format!("On {}", self.device()));
+        [on, Some(self.detail.clone()).filter(|d| !d.is_empty())].into_iter().flatten().collect::<Vec<_>>().join(", ")
+    }
+
+    /// The button the card starts on: another person's film isn't stopped by a press of OK.
+    pub fn first(&self) -> &'static str { if self.mine && self.can_stop { "in-use-take" } else { "in-use-leave" } }
+}
+
+/// This device was playing, and another took the stream: who, and where they are.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Taken {
+    pub title: String,
+    pub device: String,
+    pub person: Option<String>,
+    pub colour: usize,
+    /// By the profile that watched here: it went on somewhere else, and needs no more than a word.
+    pub mine: bool,
+    pub since: f64,
+}
+
+/// How long that word stays.
+pub const TAKEN_FOR: f64 = 7.0;
+
+impl Taken {
+    pub fn new(by: &serde_json::Value, me: Option<&str>, since: f64) -> Taken {
+        let text = |v: &serde_json::Value| v.as_str().map(str::trim).filter(|x| !x.is_empty()).map(str::to_string);
+        Taken {
+            title: String::new(), device: text(&by["name"]).unwrap_or_else(|| "another device".into()), person: text(&by["who"]["name"]),
+            colour: by["who"]["colour"].as_i64().unwrap_or(0).max(0) as usize, mine: me.is_some() && by["who"]["id"].as_str() == me, since,
+        }
+    }
+
+    pub fn words(&self) -> String {
+        match (self.mine, &self.person) {
+            (true, _) => format!("Now playing on {}", self.device),
+            (_, Some(p)) => format!("{p} is watching on {} now", self.device),
+            _ => format!("Your playlist’s stream is on {} now", self.device),
         }
     }
 }
@@ -73,6 +179,9 @@ impl InUse {
         true
     }
 
+    /// Someone made up, for looking at the card: nobody is asked about them.
+    pub fn sample(&mut self, h: Holder) { (self.holder, self.again_at, self.asking) = (Some(h), f64::MAX, false); }
+
     /// For another try at opening it.
     pub fn again(&mut self) { *self = InUse { take: self.take, refused: self.refused, ..Default::default() }; }
 }
@@ -81,7 +190,7 @@ impl State {
     /// Asks core who is in the way of what has just been opened.
     pub fn ask_who_plays(&mut self) {
         let Some(p) = &mut self.play else { return };
-        if p.in_use.take { return; }
+        if p.in_use.take || p.in_use.again_at == f64::MAX { return; }
         p.in_use.asking = true;
         let key = p.item.media_key.clone();
         net::get(&self.handle, &format!("/api/logins/ask?k={}", enc(&key)), move |s, r: Result<Asked, String>, tx| {
@@ -92,14 +201,14 @@ impl State {
             let holder = r.ok().and_then(|r| r.holder);
             match holder {
                 Some(h) if !p.opened => {
-                    let first = p.in_use.holder.is_none();
+                    let (first, button) = (p.in_use.holder.is_none(), h.first());
                     p.error = Some(h.words());
                     p.retry_at = 0.0;
                     p.in_use.again_at = now + AGAIN;
                     p.in_use.holder = Some(h);
                     #[cfg(engine)]
                     { flush_tap(p); reset_tap(p); p.video = None; }
-                    if first { tx.focus_when_shown("retry-playback", true); }
+                    if first { tx.focus_when_shown(button, true); }
                 }
                 // It has stopped there by itself.
                 None if p.in_use.holder.is_some() && !p.in_use.stopping => s.retry_playback(),
@@ -148,13 +257,22 @@ impl State {
 mod tests {
     use super::*;
 
+    fn asked(who: &str, more: &str) -> Holder {
+        serde_json::from_str::<Asked>(&format!(r#"{{"holder":{{"device":"d","name":"Living room TV","title":"Dune","detail":"2021","kind":"play","paused":false,"pausedFor":null,"canStop":true,"seconds":40,"heard":2,"blocks":true,"far":false,"who":{who},"art":null{more}}}}}"#)).unwrap().holder.unwrap()
+    }
+
     #[test]
-    fn the_device_in_the_way_is_named_with_what_it_plays() {
-        let h: Asked = serde_json::from_str(r#"{"holder":{"device":"d","name":"Living room TV","title":"Dune","detail":"2021","kind":"play","paused":false,"pausedFor":null,"canStop":true,"seconds":40,"heard":2,"blocks":true,"far":false}}"#).unwrap();
-        let h = h.holder.unwrap();
-        assert!(h.can_stop && h.words() == "Living room TV is watching Dune, 2021", "{}", h.words());
-        assert_eq!(Holder { paused: true, detail: String::new(), ..h.clone() }.words(), "Living room TV has Dune paused");
-        assert_eq!(Holder { title: String::new(), detail: String::new(), ..h }.words(), "Living room TV is using your playlist’s stream");
+    fn whoever_is_in_the_way_is_named_with_what_they_watch() {
+        // An older app doesn't say who.
+        let h = asked("null", "");
+        assert_eq!((h.words().as_str(), h.place().as_str(), h.first()), ("Living room TV is watching Dune", "2021", "in-use-leave"));
+        assert_eq!(Holder { title: String::new(), ..h.clone() }.words(), "Living room TV is using your playlist’s stream");
+        let sam = asked(r#"{"id":"ab","name":"Sam","colour":2}"#, r#","mine":false"#);
+        assert_eq!((sam.words().as_str(), sam.place().as_str(), sam.first()), ("Sam is watching Dune", "On Living room TV, 2021", "in-use-leave"));
+        assert_eq!(Holder { paused: true, ..sam }.words(), "Sam has Dune paused");
+        let me = asked(r#"{"id":"main","name":"","colour":0}"#, r#","mine":true"#);
+        assert_eq!((me.words().as_str(), me.first()), ("You’re watching Dune", "in-use-take"));
+        assert_eq!(Holder { can_stop: false, ..me }.first(), "in-use-leave");
         assert!(serde_json::from_str::<Asked>(r#"{"holder":null}"#).unwrap().holder.is_none());
         let mut u = InUse::default();
         assert!(!u.refused("5XX: 503") && u.refused("Playback failed (HTTP 409)") && !u.refused("409"), "asked about once");
@@ -162,21 +280,45 @@ mod tests {
     }
 
     #[test]
-    fn the_player_says_who_has_the_stream_and_ok_stops_it_there() {
-        let app = App::new(AppSpec::without_init("t", (960.0, 540.0), crate::ui::view));
+    fn who_took_the_stream_is_said() {
+        let by = serde_json::json!({ "name": "Jask’s PC", "who": { "id": "ab", "name": "Sam", "colour": 2 } });
+        let t = Taken::new(&by, Some("main"), 1.0);
+        assert!(!t.mine && t.words() == "Sam is watching on Jask’s PC now", "{}", t.words());
+        assert_eq!(Taken::new(&by, Some("ab"), 1.0).words(), "Now playing on Jask’s PC");
+        assert_eq!(Taken::new(&serde_json::Value::Null, Some("ab"), 1.0).words(), "Your playlist’s stream is on another device now", "from an older app");
+    }
+
+    fn card(h: Holder, size: (f32, f32)) -> rune::Runtime<State> {
+        let app = App::new(AppSpec::without_init("t", size, crate::ui::view));
         let mut s = first_state(app.handle(), prefs::Prefs { welcomed: true, ..Default::default() }, None, true, true);
         s.play(Playing { title: "Dune".into(), media_key: "movie|a|1".into(), ..Default::default() }, vec![]);
-        let h = Holder { device: "d".into(), name: "Living room TV".into(), title: "A very long programme name that has to take two lines on a small window".into(), can_stop: true, ..Default::default() };
-        let p = s.play.as_mut().unwrap();
+        let (p, first) = (s.play.as_mut().unwrap(), h.first());
         (p.error, p.in_use.holder) = (Some(h.words()), Some(h));
-        let mut rt = rune::Runtime::new(s, crate::ui::view, (960.0, 540.0), rune::Env::new(true, 1.0));
-        rt.update(|_, tx| tx.focus_when_shown("retry-playback", true));
+        let mut rt = rune::Runtime::new(s, crate::ui::view, size, rune::Env::new(true, 1.0));
+        rt.update(|_, tx| tx.focus_when_shown(first, true));
         for _ in 0..30 { rt.frame(1.0 / 60.0); }
-        let r = rt.presented("retry-playback").expect("the button is shown").0;
-        assert!(r[0] > 200.0 && r[0] + r[2] < 760.0 && r[1] > 200.0 && r[1] + r[3] < 480.0, "in the middle: {r:?}");
-        assert_eq!(rt.core().focused_key().as_deref(), Some("retry-playback"));
+        rt
+    }
+
+    #[test]
+    fn ok_leaves_someone_elses_film_alone_and_moves_your_own() {
+        let long = "A very long programme name that has to take two lines on a small window";
+        let h = |mine| Holder { device: "d".into(), name: "Living room TV".into(), title: long.into(), can_stop: true, mine, who: serde_json::json!({ "id": "ab", "name": "Sam", "colour": 2 }), ..Default::default() };
+        for size in [(960.0, 540.0), (390.0, 780.0), (780.0, 360.0)] {
+            let mut rt = card(h(false), size);
+            for key in ["in-use-leave", "in-use-take"] {
+                let r = rt.presented(key).expect("the button is shown").0;
+                assert!(r[0] >= 0.0 && r[0] + r[2] <= size.0 && r[1] > 0.0 && r[1] + r[3] <= size.1, "{size:?} {key}: {r:?}");
+            }
+            assert_eq!(rt.core().focused_key().as_deref(), Some("in-use-leave"));
+            rt.key(rune::KeyEvent { key: rune::Key::Enter, mods: Default::default() });
+            for _ in 0..5 { rt.frame(1.0 / 60.0); }
+            assert!(rt.state.play.is_none(), "Sam goes on watching");
+        }
+        let mut rt = card(h(true), (960.0, 540.0));
+        assert_eq!(rt.core().focused_key().as_deref(), Some("in-use-take"));
         rt.key(rune::KeyEvent { key: rune::Key::Enter, mods: Default::default() });
         for _ in 0..5 { rt.frame(1.0 / 60.0); }
-        assert!(rt.state.play.as_ref().unwrap().in_use.stopping, "OK stops it there");
+        assert!(rt.state.play.as_ref().unwrap().in_use.stopping, "OK moves it here");
     }
 }

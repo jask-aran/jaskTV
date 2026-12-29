@@ -1898,6 +1898,15 @@ impl Link {
         if p == "main" || self.synced.lock().unwrap().shared.contains_key(&("pr".to_string(), p.clone())) { p } else { "main".into() }
     }
 
+    /// Who watches on this device, as the account's other devices are told: {id, name, colour}.
+    pub(crate) fn who(&self) -> serde_json::Value {
+        let id = self.profile();
+        let v = self.shared("pr", &id).unwrap_or_default();
+        let name = v["name"].as_str().unwrap_or("").trim();
+        // What the older Android app calls the first one by itself is no name.
+        serde_json::json!({ "name": if id == "main" && name == "Me" { "" } else { name }, "colour": v["c"].as_i64().unwrap_or(0), "id": id })
+    }
+
     pub fn set_profile(&self, id: &str) {
         *self.profile.lock().unwrap() = id.to_string();
         let at = profile_path(&self.path);

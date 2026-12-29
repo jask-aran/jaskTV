@@ -383,7 +383,7 @@ fn player_focus_keeps_controls(key: Option<&str>) -> bool {
         "pause" | "rewind" | "forward" | "seek" | "volume-slider" | "speed" | "sleep"
         | "player-next" | "player-mute" | "player-live" | "player-start"
         | "player-back" | "player-devices" | "player-sources" | "player-streams" | "player-on-now" | "player-episodes"
-        | "player-tracks" | "player-pip" | "quality" | "retry-playback" | "stream-info" | "player-more" | "player-aspect"
+        | "player-tracks" | "player-pip" | "quality" | "retry-playback" | "in-use-leave" | "in-use-take" | "stream-info" | "player-more" | "player-aspect"
     ))
 }
 
@@ -1241,6 +1241,8 @@ pub struct State {
     server_request: u64,
     /// How this PC stands (core's `glance`), as tray.rs last heard it, and its panel.
     pub pc: Option<serde_json::Value>,
+    /// Another device took the stream this one played.
+    pub taken: Option<in_use::Taken>,
     /// The account's menu is open, on a computer.
     pub account_open: bool,
     /// Who watches here, the first one first. Empty until core has said.
@@ -5227,6 +5229,7 @@ impl State {
             || self.show_sources_open || self.show_season_download_open;
         #[cfg(linked)]
         let blocked = blocked || self.devices.open;
+        let blocked = blocked || self.taken.is_some();
         blocked
     }
 
@@ -8387,6 +8390,9 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         s.start_fallback();
     }
     s.poll_in_use(now);
+    if let Some(t) = &s.taken {
+        if s.play.is_some() || (t.mine && now >= t.since + in_use::TAKEN_FOR) { s.taken = None; } else if t.mine { tx.wake_after(std::time::Duration::from_secs(1)); }
+    }
     s.poll_watching();
     if let Some(p) = s.play.as_mut().filter(|p| p.note.as_ref().is_some_and(|n| now >= n.1)) { p.note = None; changed = true; }
     // A live stream that never opened: the channel's next copy, while there is one.
@@ -9160,7 +9166,7 @@ fn on_key_inner(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
                         return true;
                     }
                     // Under a live stream's controls is what else is on.
-                    Key::Down if live && !matches!(tx.focused(), Some("player-back" | "quality" | "stream-info" | "retry-playback" | "error-streams" | "error-on-now")) => {
+                    Key::Down if live && !matches!(tx.focused(), Some("player-back" | "quality" | "stream-info" | "retry-playback" | "in-use-leave" | "in-use-take" | "error-streams" | "error-on-now")) => {
                         let from = tx.focused().unwrap_or("pause").to_string();
                         if !tx.key_repeat() { s.open_on_now(&from, tx); }
                         return true;
@@ -9690,6 +9696,22 @@ fn fill(s: &mut State) {
         }
         // profiles opens the account menu, profiles:new the form in it.
         if start.starts_with("profiles") { s.account_open = true; if start.ends_with(":new") { s.profile_edit = Some(ProfileEdit::new(None, 1)); } }
+        // devices:busy, devices:cast and devices:player show others watching; inuse:<theirs|mine> the player when they have the stream; taken:<..> when they took it.
+        #[cfg(linked)]
+        if let Some(what) = start.strip_prefix("devices:") {
+            if what == "player" { s.play(Playing { title: "Dune: Part Two".into(), media_key: "movie|none|1".into(), ..Default::default() }, vec![]); }
+            devices::sample(s, what == "cast", what == "player");
+        }
+        if let Some((what, whose)) = start.split_once(':').filter(|(w, _)| matches!(*w, "inuse" | "taken")) {
+            let who = serde_json::json!({ "id": "x", "name": "Mankaran", "colour": 3 });
+            if what == "taken" {
+                s.taken = Some(in_use::Taken { title: "Foundation".into(), mine: whose == "mine", since: s.clock + 60.0, ..in_use::Taken::new(&serde_json::json!({ "name": "Jask’s PC", "who": who }), None, 0.0) });
+            } else {
+                s.play(Playing { title: "Dune: Part Two".into(), media_key: "movie|none|1".into(), ..Default::default() }, vec![]);
+                let h = in_use::Holder { device: "d".into(), name: "Living room TV".into(), title: "Foundation".into(), detail: "S3 E5".into(), can_stop: true, who, mine: whose == "mine", art: Some("/tg9I5pOY4M9CKj8U0cxVBTsm5eh.jpg".into()), ..Default::default() };
+                if let Some(p) = &mut s.play { p.error = Some(h.words()); p.in_use.sample(h); #[cfg(engine)] { p.video = None; } }
+            }
+        }
         // asking shows someone signing in elsewhere.
         if start == "asking" { s.prefs.welcomed = true; s.asks = vec![Ask { code: "ABCD2345".into(), name: "Chrome on Windows".into(), choices: vec!["482913".into(), "105577".into(), "930264".into()], until: net::wall_ms() as f64 + 600_000.0 }]; }
         // live:<page> opens Live TV on one of its pages ("sport", "tv", "guide", "channels", "choose", "picker", "month:<ahead>:<day>").
@@ -9814,7 +9836,7 @@ fn first_state(handle: AppHandle<State>, prefs: prefs::Prefs, prefs_note: Option
         card_grow_focus: None,
         hero_lit: rune::Live::new(0.0),
         card_grow_hover: None,
-        pin_entry: None, asks: Vec::new(), ask_note: None,
+        pin_entry: None, asks: Vec::new(), ask_note: None, taken: None,
         parental_ok: false,
         last_focus_key: None, tv_dpad_at: None,
         tv_bar_opacity: rune::Live::new(1.0),

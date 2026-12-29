@@ -22,6 +22,7 @@ use crate::components::{
     carousel_round, shelf_goes_round, shelf_virtual_eligible, GLASS, GLASS_REDUCED_TRANSPARENCY,
 };
 use crate::icons;
+use crate::in_use::On;
 use crate::ProfileEdit;
 use crate::model::Copy as MovieCopy;
 use crate::model::*;
@@ -1857,6 +1858,7 @@ fn browse(s: &State, w: f32, h: f32) -> El {
     }
     if s.dest.is_live_page() && s.open.is_empty() { root = root.children(live::sheet(s, w, clear_h)); }
     root = root.children(live::banner(s, w));
+    root = root.children(taken_card(s, w));
     #[cfg(linked)]
     if s.devices.open {
         return root.child(crate::devices::sheet(s, clear_h, w));
@@ -2364,7 +2366,7 @@ fn desktop_header(s: &State, w: f32) -> El {
     if crate::devices::linked() && crate::stage() == 'h' {
         tools = tools.child(crate::components::glass_circle_around(icon(&icons::TV, SEARCH_H * 0.46).color(c(0xF4F1ED)).live_opacity(&s.desktop_header_opacity), "Devices", SEARCH_H, true).key("nav-devices")
             .focusable(true).press_on_return().on_press(|s: &mut State| crate::devices::show(s, None))
-            .children(server_dot(s).map(|hue| el().pin(None, Some(1.0), Some(1.0), None).size(10.0, 10.0).radius(5.0).fill(c(hue)).border(2.0, c(CANVAS)))));
+            .children(devices_badge(s)));
     }
     tools = tools.child(account_button(s, SEARCH_H));
     // Scrolling down fades the destination title/back block fully to 0 (see
@@ -2486,11 +2488,22 @@ pub(crate) fn server_dot(s: &State) -> Option<u32> {
     }
 }
 
+/// What Devices' button wears: the face of whoever watches on another device, else how the server is.
+#[cfg(linked)]
+fn devices_badge(s: &State) -> Option<El> {
+    if let Some(on) = crate::devices::elsewhere(s) {
+        let me = s.profile().filter(|_| on.mine);
+        return Some(el().key("devices-watching").pin(None, Some(-4.0), Some(-4.0), None).size(22.0, 22.0).radius(11.0).center().fill(c(CANVAS))
+            .child(profile_face(me.map_or(on.name.as_deref().unwrap_or(""), |p| &p.name), me.map_or(on.colour, |p| p.colour), 18.0)));
+    }
+    server_dot(s).map(|hue| el().pin(None, Some(1.0), Some(1.0), None).size(10.0, 10.0).radius(5.0).fill(c(hue)).border(2.0, c(CANVAS)))
+}
+
 /// Colours a profile can have. White reads on all of them.
 const PROFILE_COLOURS: [u32; 8] = [0xB4533E, 0x3F6BB0, 0x3E7D5A, 0x7A57B4, 0xA3742A, 0x2C7D88, 0xAE4973, 0x5F6672];
 
 /// A profile's mark: the first letter of its name on its colour.
-fn profile_face(name: &str, colour: usize, size: f32) -> El {
+pub(crate) fn profile_face(name: &str, colour: usize, size: f32) -> El {
     let face = el().size(size, size).radius(size / 2.0).center().fill(c(PROFILE_COLOURS[colour % PROFILE_COLOURS.len()]));
     match name.trim().chars().next() {
         Some(l) => face.child(label(l.to_uppercase().to_string(), size * 0.46, 700.0, Color::WHITE)),
@@ -2547,7 +2560,8 @@ fn account_menu(s: &State) -> El {
     // A computer has these in its sidebar and header, a phone the second in its header.
     #[cfg(linked)]
     if tv && crate::devices::linked() {
-        out = out.child(plain("account-devices", &icons::TV, "Devices").on_press(|s: &mut State, tx: &mut Tx| { s.account_open = false; crate::devices::show(s, None); tx.instant(); }));
+        let on = crate::devices::elsewhere(s).map(|on| label(match (on.mine, &on.name) { (false, Some(n)) => format!("{n} is watching"), _ => "In use".into() }, 12.5, 400.0, c(DIM)).truncate());
+        out = out.child(plain("account-devices", &icons::TV, "Devices").children(on).on_press(|s: &mut State, tx: &mut Tx| { s.account_open = false; crate::devices::show(s, None); tx.instant(); }));
     }
     if !desktop_layout() {
         out = out.child(plain("account-settings", &icons::GEAR, "Settings").on_press(|s: &mut State, tx: &mut Tx| { s.account_open = false; s.select(Dest::Settings, tx); }));
@@ -2691,7 +2705,7 @@ fn bars(s: &State, w: f32, root: El) -> El {
         // the wide header keeps the TV glyph it has always had.
         let devices_icon = if small { &icons::CAST } else { &icons::TV };
         buttons = buttons.child(glass_circle(devices_icon, "Devices", size).help(if small { "" } else { "Devices" }).label("Devices").key("nav-devices").tv().on_press(|s: &mut State| crate::devices::show(s, None))
-            .children(server_dot(s).map(|hue| el().pin(None, Some(1.0), Some(1.0), None).size(10.0, 10.0).radius(5.0).fill(c(hue)).border(2.0, c(CANVAS)))));
+            .children(devices_badge(s)));
     }
     // Downloads toggles the reusable popover (anchored to `nav-downloads` in `browse`), not the Library page;
     // a border marks it while a copy is pending or the popover is open. `glass_circle` carries
@@ -8540,7 +8554,7 @@ fn player_glass(e: El) -> El { e.fill(white(0.20)).hover_fill(white(0.32)).borde
 /// The same material for the player's popovers and sheets: `player_glass` over a shade that keeps text readable,
 /// as one colour. Over a dark picture it is exactly the buttons' grey. (Android's picture is a surface under this
 /// app's own, so there is nothing here to blur.)
-fn player_panel(e: El) -> El { e.fill(c(0x404040).alpha(0.80)).border(1.0, white(0.18)) }
+pub(crate) fn player_panel(e: El) -> El { e.fill(c(0x404040).alpha(0.80)).border(1.0, white(0.18)) }
 
 /// A sheet other pages share: over a phone's picture the player's material, elsewhere the usual glass.
 pub(crate) fn sheet_glass(s: &State, e: El, sigma: f32, tint: f32) -> El {
@@ -8919,19 +8933,55 @@ fn aspect_box(w: f32, h: f32, aspect: f32, fill: bool) -> (f32, f32) {
     if (w / h > aspect) != fill { (h * aspect, h) } else { (w, w / aspect) }
 }
 
-/// Another device has the playlist's stream: whose, what they watch, and stopping it there (in_use.rs).
-fn in_use_card(p: &crate::Play, h: &crate::in_use::Holder) -> El {
-    let u = &p.in_use;
+/// A poster of what someone watches elsewhere with their profile's face at its foot, `w` wide; without one, the device.
+pub(crate) fn watched_picture(s: &State, on: &On, glyph: &'static rune::Icon, w: f32) -> El {
+    let face = (on.name.is_some() || on.mine).then(|| {
+        let (size, me) = ((w * 0.52).max(17.0), s.profile().filter(|_| on.mine));
+        el().pin(None, None, Some(-size * 0.28), Some(-size * 0.28)).size(size + 4.0, size + 4.0).radius(size / 2.0 + 2.0).center().fill(c(0x1A1918))
+            .child(profile_face(me.map_or(on.name.as_deref().unwrap_or(""), |p| &p.name), me.map_or(on.colour, |p| p.colour), size))
+    });
+    let base = match &on.art {
+        Some(src) => art(s, Some(src), "w185", el().size(w, w * 1.5).radius(w * 0.16).clip_rounded(w * 0.16).fill(white(0.08))),
+        None => el().size(w, w).radius(w / 2.0).center().fill(white(0.1)).child(icon(glyph, w * 0.5).color(white(0.9))),
+    };
+    el().size(w, if on.art.is_some() { w * 1.5 } else { w }).child(base).children(face)
+}
+
+/// Another device has the playlist's stream: who watches what there, and having it stopped (in_use.rs).
+fn in_use_card(s: &State, p: &crate::Play, h: &crate::in_use::Holder, height: f32) -> El {
+    let (u, tv, low) = (&p.in_use, on_tv(), height < 440.0);
+    let on = h.on();
+    let who = h.person().unwrap_or("that");
     let under = if u.stopping { "Stopping it there…".to_string() }
         else if let Some(why) = &u.failed { why.clone() }
-        else { "Your playlist has no other stream free. This plays as soon as that one stops.".into() };
-    let text = |t: String, size: f32, weight: f32, ink: Color| label(t, size, weight, ink).wrap().align(Align::Center).max_w(560.0);
-    let can = h.can_stop && !u.stopping;
-    let button = el().key("retry-playback").h(46.0).px(24.0).radius(23.0).center().fill(if can { Color::WHITE } else { white(0.15) }).hover_fill(if can { white(0.86) } else { white(0.25) }).cursor(Cursor::Pointer).tv()
-        .on_press(move |s: &mut State| if can { s.stop_it_there() } else if s.play.as_ref().is_some_and(|p| !p.in_use.stopping) { s.retry_playback() })
-        .child(label(if can { "Stop it there and play here" } else if u.stopping { "Stopping…" } else { "Try again" }, 15.0, 600.0, if can { Color::BLACK } else { Color::WHITE }));
-    col().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center().gap(12.0).px(24.0)
-        .child(text(h.words(), 20.0, 600.0, Color::WHITE)).child(text(under, 14.0, 400.0, white(0.7))).child(el().h(8.0)).child(button)
+        else if h.mine { "Your playlist has no other stream free.".into() }
+        else { format!("No other stream is free. Yours starts when {who} stops.") };
+    let text = |t: String, size: f32, weight: f32, ink: Color| label(t, size, weight, ink).wrap().align(Align::Center).max_w(520.0);
+    let button = |key: &'static str, word: &str, strong: bool| el().key(key).h(if tv { 40.0 } else { 44.0 }).px(22.0).radius(22.0).center().fill(if strong { Color::WHITE } else { white(0.15) }).hover_fill(if strong { white(0.86) } else { white(0.25) })
+        .cursor(Cursor::Pointer).tv().child(label(word, 14.5, 600.0, if strong { Color::BLACK } else { Color::WHITE }));
+    let leave = button("in-use-leave", &if h.mine { "Back".to_string() } else { h.person().map_or("Leave it playing".into(), |n| format!("Let {n} watch")) }, h.first() == "in-use-leave").on_press(|s: &mut State, tx: &mut Tx| s.stop(tx));
+    let take = h.can_stop.then(|| button("in-use-take", if u.stopping { "Stopping…" } else if h.mine { "Play here instead" } else { "Stop it and play here" }, h.first() == "in-use-take").on_press(|s: &mut State| s.stop_it_there()));
+    let buttons = row().gap(10.0).justify_center().flex_wrap();
+    let buttons = if h.mine { buttons.children(take).child(leave) } else { buttons.child(leave).children(take) };
+    col().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center().gap(if low { 8.0 } else { 10.0 }).px(24.0)
+        .children((!low).then(|| el().pb(12.0).child(watched_picture(s, &on, &icons::TV, if tv { 92.0 } else { 104.0 }))))
+        .child(text(h.words(), if low { 18.0 } else { 21.0 }, 600.0, Color::WHITE)).children(Some(h.place()).filter(|t| !t.is_empty()).map(|t| text(t, 14.5, 500.0, white(0.75)))).child(text(under, 13.5, 400.0, white(0.6))).child(el().h(if low { 2.0 } else { 8.0 })).child(buttons)
+}
+
+/// The stream went to another device while this one played: who has it. Someone else's stays until it is read.
+fn taken_card(s: &State, w: f32) -> Option<El> {
+    let t = s.taken.as_ref()?;
+    let on = On { title: t.title.clone(), name: t.person.clone(), colour: t.colour, mine: t.mine, ..Default::default() };
+    let under = if t.title.is_empty() { "Your place here is saved.".to_string() } else { format!("Your place in {} is saved.", t.title) };
+    let ok = el().key("taken-ok").h(38.0).px(20.0).radius(19.0).center().fill(Color::WHITE).hover_fill(white(0.86)).cursor(Cursor::Pointer).tv().on_press(|s: &mut State| s.taken = None).child(label("OK", 14.0, 600.0, Color::BLACK));
+    let wide = (w - 32.0).min(460.0);
+    let card = glass_menu(row().key("taken").w(wide).gap(16.0).items_center().radius(22.0).pl(16.0).pr(14.0).py(14.0), 32.0, if on_tv() { 0.92 } else { 0.6 })
+        .child(watched_picture(s, &on, &icons::TV, 40.0))
+        .child(col().grow(1.0).shrink().min_w(0.0).gap(3.0).child(label(t.words(), 15.0, 600.0, c(INK)).wrap()).child(label(under, 13.0, 400.0, white(0.62)).wrap().max_lines(2)));
+    let foot = 28.0 + foot();
+    if t.mine { return Some(col().pin(Some(page_start()), None, Some(0.0), Some(foot)).items_center().inert().child(card)); }
+    Some(col().key("taken-scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).instant_entrances().center().fill(black(0.45))
+        .child(card.child(ok).role("dialog").label(t.words()).modal(true, |s: &mut State| s.taken = None).directional_focus()))
 }
 
 fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> El {
@@ -9002,6 +9052,9 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
     // From the bottom edge to the top of the bottom chrome: the controls and the seek bar over them.
     let seek_bottom = pad_b + bar_bottom_pad + row_h + bar_gap + seek_h;
     let shown = p.controls_shown(s.clock, playing);
+    // The list of devices hangs over its button.
+    #[cfg(linked)]
+    let shown = shown || s.devices.over_button;
     let filled = p.filled(w, h);
     p.drawn_filled.set(filled);
     let fit = if filled {
@@ -9098,8 +9151,8 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
             );
         }
     }
-    if let Some(h) = &p.in_use.holder {
-        root = root.child(in_use_card(p, h));
+    if let Some(holder) = &p.in_use.holder {
+        root = root.child(in_use_card(s, p, holder, h));
     } else if let Some(e) = &p.error {
         root = root.child(
             col()
@@ -9519,7 +9572,8 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
     let buttons = row().gap(bar_gap).items_center();
     // The simplified tier (phone + TV) uses the centre transport + bottom row, not the old
     // desktop dense row, so every control is one coherent touch/D-pad scope.
-    if centre && !panels_any {
+    // Where it can't play, why it can't is there instead.
+    if centre && !panels_any && p.error.is_none() {
         root = root.child(centre_transport(p, playing, phone, span.is_some()));
     }
     let mut buttons = if centre { buttons } else { buttons.child(
@@ -9701,7 +9755,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
             player_circle(if phone { &icons::CAST } else { &icons::TV }, "Play on / Devices", btn)
                 .key("player-devices")
                 .tv()
-                .on_press(|s: &mut State| crate::devices::show(s, None)),
+                .on_press(|s: &mut State| { crate::devices::show(s, None); s.devices.over_button = true; }),
         );
     }
     #[cfg(engine)]
@@ -9911,7 +9965,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
         bottom.child(buttons.w(bar_w))
     };
     // On now takes the buttons' place.
-    root = mount_sheets(root.child(top).children((!live::on_now_open(s)).then_some(bottom)));
+    root = mount_sheets(root.child(top).children((!live::on_now_open(s) && p.in_use.holder.is_none()).then_some(bottom)));
     if windowed && !phone {
         root = root.child(
             el().key("player-drag")

@@ -1456,7 +1456,8 @@ impl Api {
             ["devices", id, "command"] => {
                 return Some(
                     match body.and_then(|b| serde_json::from_slice::<Value>(b).ok()) {
-                        Some(c) if c["type"].is_string() => {
+                        Some(mut c) if c["type"].is_string() => {
+                            if c["type"] == "release" { c["by"] = crate::logins::by(core); }
                             if let Some(answer) = core.tv.command(id, &c) {
                                 answer
                             } else if core.lan.command(id, c) {

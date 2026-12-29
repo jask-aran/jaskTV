@@ -71,6 +71,11 @@ pub struct Open {
     /// A live channel, not a file: the provider goes on counting them for a different time.
     #[serde(default)]
     pub live: bool,
+    /// Whose profile it plays for, as `Link::who` says it, and its poster.
+    #[serde(default)]
+    pub who: Value,
+    #[serde(default)]
+    pub art: Value,
 }
 
 #[derive(Clone)]
@@ -193,6 +198,12 @@ impl State {
             }
         }
         self.sweep(now);
+    }
+
+    /// What is shown of `device`'s player: when this is the same, there is no news.
+    fn shown(&self, device: &str) -> Option<(String, Value, bool)> {
+        let r = self.rows.values().flatten().find(|r| r.device == device && r.open.id == PLAYER)?;
+        Some((r.open.title.clone(), r.open.who["id"].clone(), r.paused.is_some()))
     }
 
     fn sweep(&mut self, now: Instant) {
@@ -372,6 +383,8 @@ fn player(p: &Value) -> Option<Open> {
         detail: text("detail"),
         live,
         paused: (p["playing"] == false).then_some(0),
+        who: p["who"].clone(),
+        art: p["art"].clone(),
     })
 }
 
@@ -386,9 +399,31 @@ fn playing_here() -> Option<(String, String)> {
 fn heard(core: &Core, device: &str, p: &Value) {
     let open = player(p).and_then(|o| Some((core.api.login_of_playlist(core, &o.playlist)?, tidy(o))));
     let name = clip(p["name"].as_str().unwrap_or("Device"), 60);
-    LOGINS.state.lock().unwrap().set(device, &name, open.into_iter().collect(), |id| id == PLAYER, Instant::now());
+    let changed = {
+        let mut state = LOGINS.state.lock().unwrap();
+        let was = state.shown(device);
+        state.set(device, &name, open.into_iter().collect(), |id| id == PLAYER, Instant::now());
+        was != state.shown(device)
+    };
     news();
+    if changed { say_who_watches(); }
     give_way();
+}
+
+/// The app around this core shows who watches elsewhere: it asks again now, not every few seconds.
+fn say_who_watches() {
+    crate::lanpeer::receive(json!({ "type": "watching" }));
+}
+
+/// What the account's devices that aren't on this network say they play, in the shape of a presence.
+pub(crate) fn far() -> Vec<(String, Value)> {
+    let now = Instant::now();
+    let mut state = LOGINS.state.lock().unwrap();
+    state.sweep(now);
+    state.rows.values().flatten().filter(|r| r.far && r.open.id == PLAYER && !r.released).map(|r| (r.device.clone(), json!({
+        "title": r.open.title, "detail": r.open.detail, "playing": r.paused.is_none(), "who": r.open.who, "art": r.open.art, "name": r.name,
+        "received": crate::link::now_ms() - now.saturating_duration_since(r.heard).as_millis() as i64,
+    }))).collect()
 }
 
 /// The link to `device` closed. It may have gone, or only left the network: what it played counts for a few seconds
@@ -401,6 +436,7 @@ pub(crate) fn link_closed(device: &str) {
             r.heard = gone.map_or(r.heard, |at| at.min(r.heard));
         }
     }
+    say_who_watches();
     crate::relay::ask();
 }
 
@@ -415,7 +451,10 @@ pub(crate) fn heard_far(core: &Core, device: &str, p: &Value) {
 }
 
 fn tidy(o: Open) -> Open {
-    Open { id: clip(&o.id, 40), title: clip(&o.title, 120), detail: clip(&o.detail, 120), ..o }
+    let who = o.who["id"].as_str().map_or(Value::Null, |id| json!({ "id": clip(id, 40), "name": clip(o.who["name"].as_str().unwrap_or(""), 24), "colour": o.who["colour"].as_i64().unwrap_or(0) }));
+    // A picture of the film database's only: this comes from another device, and is fetched here.
+    let art = o.art.as_str().filter(|a| a.len() < 80 && a.starts_with('/') && !a[1..].contains('/')).map_or(Value::Null, |a| json!(a));
+    Open { id: clip(&o.id, 40), title: clip(&o.title, 120), detail: clip(&o.detail, 120), who, art, ..o }
 }
 
 /// The server's own background work leaves the logins someone watches on.
@@ -524,7 +563,7 @@ pub fn claimed(core: &Core, body: Option<&[u8]>) -> (u16, Value) {
             return (200, json!({ "leave": false }));
         }
         // Put down first, checked second: the server's own work looks here after taking its place in the gate.
-        let open = Open { id: CLAIM.into(), kind: c.kind, playlist: c.playlist, title: String::new(), detail: String::new(), paused: None, live: false };
+        let open = Open { id: CLAIM.into(), kind: c.kind, playlist: c.playlist, title: String::new(), detail: String::new(), paused: None, live: false, who: Value::Null, art: Value::Null };
         let rows = state.rows.entry(login.clone()).or_default();
         // Its last file may have closed a moment ago, before it said so.
         let its_own = rows.iter().any(|r| r.device == device);
@@ -584,7 +623,8 @@ const ASKED: Duration = Duration::from_secs(30);
 fn here(core: &Core) -> Vec<(String, Open)> {
     let playing = core.link.in_app().then(|| player(&crate::lanpeer::local_presence())).flatten();
     let mut out: Vec<(String, Open)> = Vec::new();
-    if let Some(o) = playing {
+    if let Some(mut o) = playing {
+        o.who = core.link.who();
         if let Some(login) = core.api.login_of_playlist(core, &o.playlist) {
             out.push((login, tidy(o)));
         }
@@ -600,7 +640,7 @@ fn here(core: &Core) -> Vec<(String, Open)> {
         let Some(playlist) = core.api.playlist_of_login(core, &h.login) else { continue };
         // A live channel the player doesn't own up to is a preview.
         let kind = if core.link.in_app() && h.live && h.kind == Use::Play { Use::Preview } else { h.kind };
-        out.push((h.login, Open { id: format!("core-{}", h.id), kind, playlist, title: String::new(), detail: String::new(), paused: None, live: h.live }));
+        out.push((h.login, Open { id: format!("core-{}", h.id), kind, playlist, title: String::new(), detail: String::new(), paused: None, live: h.live, who: Value::Null, art: Value::Null }));
     }
     out
 }
@@ -899,7 +939,13 @@ pub fn holder(core: &Core, key: &str) -> Option<Value> {
     let mut holder = in_the_way(&login, &me)?;
     // A home server running an older version can still supply the old fallback.
     holder["name"] = json!(crate::device::playback_name(holder["name"].as_str().unwrap_or_default(), holder["device"].as_str()?));
+    holder["mine"] = json!(holder["who"]["id"] == core.link.profile().as_str());
     Some(holder)
+}
+
+/// Who has it now, for the device that is told to let go of its stream.
+pub(crate) fn by(core: &Core) -> Value {
+    json!({ "name": core.link.name(), "who": core.link.who() })
 }
 
 /// Whoever of `login`'s watchers must be asked before `me` plays: none while the account has a stream to spare. A
@@ -928,6 +974,9 @@ pub fn stop(core: &Core, body: Option<&[u8]>) -> (u16, Value) {
     let (Some(device), Some(playlist)) = (v["device"].as_str(), v["k"].as_str().and_then(|k| k.split('|').nth(1))) else {
         return (400, json!({ "error": "expected {k, device}" }));
     };
+    let mut v = v.clone();
+    // The home server passes on who asked it.
+    if !v["by"].is_object() { v["by"] = by(core); }
     let linked = core.lan.linked().iter().any(|d| d == device);
     if core.link.in_app() && !linked && !crate::relay::can_stop(device) {
         return match post(core, "stop", &v, LET_GO + Duration::from_secs(4)) {
@@ -946,7 +995,7 @@ pub fn stop(core: &Core, body: Option<&[u8]>) -> (u16, Value) {
         Some((crate::device::playback_name(&row.name, device), row.paused.is_some()))
     };
     let Some((name, was_paused)) = state_of() else { return (200, json!({ "ok": true })) };
-    if !core.lan.command(device, json!({ "type": "release" })) && (linked || !crate::relay::stop(core, device)) {
+    if !core.lan.command(device, json!({ "type": "release", "by": v["by"] })) && (linked || !crate::relay::stop(core, device, &v["by"])) {
         return failed(&format!("{name} can't be reached from here."));
     }
     let told = Instant::now();
@@ -1012,7 +1061,7 @@ fn table(core: &Core) -> Value {
         .map(|(login, name, playlists)| {
             let mut ours: Vec<Value> = Vec::new();
             for r in state.rows.get(&login).into_iter().flatten() {
-                ours.push(json!({ "device": r.device, "name": crate::device::playback_name(&r.name, &r.device), "kind": r.open.kind, "title": r.open.title, "detail": r.open.detail,
+                ours.push(json!({ "device": r.device, "name": crate::device::playback_name(&r.name, &r.device), "kind": r.open.kind, "title": r.open.title, "detail": r.open.detail, "who": r.open.who, "art": r.open.art,
                     "seconds": now.saturating_duration_since(r.since).as_secs(), "heard": now.saturating_duration_since(r.heard).as_secs(),
                     "paused": r.paused.is_some(), "pausedFor": r.paused.map(|at| now.saturating_duration_since(at).as_secs()),
                     "blocks": r.blocks(now), "far": r.far, "canStop": near.contains(&r.device) || (r.far && crate::relay::can_stop(&r.device)) }));
@@ -1020,7 +1069,7 @@ fn table(core: &Core) -> Value {
             for (_, o) in own.iter().filter(|(l, _)| *l == login) {
                 // A browser playing through this server isn't a device of the account.
                 let name = if o.kind.watched() && !core.link.in_app() { "A web player".into() } else { core.link.name() };
-                ours.push(json!({ "device": me, "name": name, "kind": o.kind, "title": o.title, "detail": o.detail, "seconds": 0, "heard": 0,
+                ours.push(json!({ "device": me, "name": name, "kind": o.kind, "title": o.title, "detail": o.detail, "who": o.who, "art": o.art, "seconds": 0, "heard": 0,
                     "paused": o.paused.is_some(), "pausedFor": o.paused, "blocks": o.kind.watched(), "canStop": false }));
             }
             let (streams, allowed, age) = core.provider.last_count(&login);
@@ -1042,7 +1091,7 @@ mod tests {
     use super::*;
 
     fn open(id: &str, kind: Use, title: &str) -> (String, Open) {
-        ("a".into(), Open { id: id.into(), kind, playlist: "p".into(), title: title.into(), detail: String::new(), paused: None, live: false })
+        ("a".into(), Open { id: id.into(), kind, playlist: "p".into(), title: title.into(), detail: String::new(), paused: None, live: false, who: Value::Null, art: Value::Null })
     }
     fn names(s: &State) -> Vec<String> {
         s.rows.get("a").into_iter().flatten().map(|r| format!("{} {:?} {}", r.device, r.open.kind, r.open.title)).collect()
@@ -1243,11 +1292,31 @@ mod tests {
     }
 
     #[test]
+    fn whose_profile_watches_comes_with_what_it_watches() {
+        let item = json!({ "kind": "movie", "playlist": "p1", "id": "7", "title": "X", "positionMs": 1, "durationMs": 2 });
+        let who = |id: &str| json!({ "id": id, "name": "Sam", "colour": 2 });
+        let said = |who: Value, art: &str| tidy(player(&json!({ "title": "X", "playing": true, "item": item, "who": who, "art": art })).unwrap());
+        let o = said(who("ab"), "/poster.jpg");
+        assert_eq!((&o.who["name"], &o.art), (&json!("Sam"), &json!("/poster.jpg")));
+        for bad in ["https://elsewhere.example/x.jpg", "//elsewhere.example/x.jpg", "/a/b.jpg", "x.jpg"] { assert!(said(who("ab"), bad).art.is_null(), "{bad}"); }
+        assert!(said(json!("Sam"), "").who.is_null());
+        // It goes to the home server and back whole, and what an older app tells it has neither.
+        assert_eq!(serde_json::from_value::<Open>(json!(o)).unwrap(), o);
+        assert!(serde_json::from_value::<Open>(json!({ "id": "player", "kind": "play", "playlist": "p1" })).unwrap().who.is_null());
+        // Another profile on the same title is news; the same again isn't.
+        let (mut s, t) = (State::default(), Instant::now());
+        let mut say = |who: Value| { s.set("tv", "TV", vec![("a".into(), said(who, ""))], |_| true, t); s.shown("tv") };
+        let sam = say(who("ab"));
+        assert!(sam == say(who("ab")) && sam != say(who("cd")));
+    }
+
+    #[test]
     fn older_apps_presence_is_understood() {
         let p = json!({ "device": "tv", "name": "Living room TV", "title": "X", "detail": "S1 · E2", "kind": "episode", "playing": true,
             "item": { "kind": "episode", "playlist": "p1", "id": "7", "series": "3", "title": "X", "positionMs": 1, "durationMs": 2 } });
         let o = player(&p).unwrap();
         assert_eq!((o.playlist.as_str(), o.title.as_str(), o.detail.as_str(), o.paused), ("p1", "X", "S1 · E2", None));
+        assert!(o.who.is_null() && o.art.is_null(), "it doesn't say who");
         assert!(player(&json!({ "device": "tv", "remote": true })).is_none(), "nothing playing");
         assert!(player(&json!({ "title": "A recording", "kind": "recording" })).is_none(), "not from a playlist");
     }

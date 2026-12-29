@@ -99,6 +99,7 @@ impl State {
             p["kind"] = json!(item.kind);
             p["playing"] = json!(!paused);
             p["item"] = json!(item);
+            for k in ["who", "art"] { if !presence[k].is_null() { p[k] = presence[k].clone(); } }
             p["play"] = json!(id);
         }
         // The shape the older app sends and reads (Announce): it shows these in its device list.
@@ -118,7 +119,8 @@ impl State {
 /// What the live connection has to send now.
 pub fn outgoing(core: &Core) -> Vec<String> {
     let Some((me, key)) = core.link.identity() else { return Vec::new() };
-    let presence = if core.link.in_app() { crate::lanpeer::local_presence() } else { Value::Null };
+    let mut presence = if core.link.in_app() { crate::lanpeer::local_presence() } else { Value::Null };
+    if presence.is_object() { presence["who"] = core.link.who(); }
     let name = core.link.name();
     with(|s| {
         if s.ask_later.is_some_and(|at| at <= Instant::now()) {
@@ -161,7 +163,7 @@ pub fn received(core: &Core, text: &str) {
     let open = |k: &str, kind: &str| crypto::open(&key, kind, from, m[k].as_str()?).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok());
     if let Some(stop) = open("stop", "stop") {
         if core.link.in_app() && with(|s| s.means_this(&stop, &me, from, crate::link::now_ms())) {
-            crate::lanpeer::receive(json!({ "type": "release", "from": from }));
+            crate::lanpeer::receive(json!({ "type": "release", "from": from, "by": stop["by"] }));
         }
         return;
     }
@@ -204,11 +206,11 @@ pub fn can_stop(device: &str) -> bool {
 }
 
 /// Has `device` let go of what it last said it plays. False: it said nothing lately.
-pub fn stop(core: &Core, device: &str) -> bool {
+pub fn stop(core: &Core, device: &str, by: &Value) -> bool {
     let Some((me, key)) = core.link.identity().filter(|_| can_stop(device)) else { return false };
     let sent = with(|s| {
         let Some(f) = s.far.get(device) else { return false };
-        let stop = json!({ "from": me, "to": device, "play": f.play, "seen": f.at });
+        let stop = json!({ "from": me, "to": device, "play": f.play, "seen": f.at, "by": by });
         s.stops.push(json!({ "t": "presence", "stop": crypto::seal(&key, "stop", &me, &stop.to_string()) }).to_string());
         true
     });
@@ -338,6 +340,14 @@ mod tests {
         let mut p = film("1", true);
         (p["title"], p["detail"]) = (json!("Ж".repeat(9000)), json!("Ж".repeat(9000)));
         assert!(State::default().next(&p, ("tv", &"n".repeat(500)), &KEY, 1).is_some());
+    }
+
+    #[test]
+    fn whose_profile_watches_is_told_too() {
+        let mut p = film("1", true);
+        (p["who"], p["art"]) = (json!({ "id": "ab", "name": "Sam", "colour": 2 }), json!("/poster.jpg"));
+        let said = read(&State::default().next(&p, ("tv", "TV"), &KEY, 1_000).unwrap());
+        assert_eq!((&said["now"]["who"], &said["now"]["art"]), (&p["who"], &p["art"]));
     }
 
     #[test]

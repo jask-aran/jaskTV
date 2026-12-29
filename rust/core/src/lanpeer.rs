@@ -440,7 +440,13 @@ impl LanPeer {
             self.refresh_devices(Duration::from_secs(60));
         }
         let linked = self.linked();
-        let presence = self.presence.lock().unwrap().clone();
+        let mut presence = self.presence.lock().unwrap().clone();
+        // One that isn't on this network has said it over the account server.
+        for (id, p) in crate::logins::far() {
+            if !linked.contains(&id) { presence.insert(id, p); }
+        }
+        let who = self.link.profile();
+        for p in presence.values_mut().filter(|p| p["who"].is_object()) { p["mine"] = json!(p["who"]["id"] == who.as_str()); }
         let fresh = |p: &Value| now() - p["received"].as_i64().unwrap_or(0) < 3 * 60_000;
         let mut out: Vec<Value> = self.devices.lock().unwrap().1.iter()
             .filter(|d| { let k = d["kind"].as_str().unwrap_or(""); k != "core" && k != "web" })
@@ -893,6 +899,7 @@ impl LanPeer {
                         p["deviceKind"] = json!(this.link.device_kind());
                         p["platform"] = json!(platform_name());
                         p["name"] = json!(name);
+                        p["who"] = this.link.who();
                         if p["at"].is_null() {
                             p["at"] = json!(t);
                         }
