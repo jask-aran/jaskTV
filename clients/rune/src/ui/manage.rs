@@ -266,11 +266,11 @@ pub(super) fn page(s: &State) -> Vec<El> {
     let server = here["server"].as_str();
     // Whose library it is, where there's a choice.
     if let (Some(name), true) = (server, here["folders_here"] == true) {
-        let choice = |key: &str, text: &str, on: bool, server: bool| el().key(key.to_string()).h(if compact() { 36.0 } else { 30.0 }).px(14.0).radius(15.0).center().shrink().cursor(Cursor::Pointer)
+        let choice = |key: &str, text: &str, on: bool, server: bool| el().key(key.to_string()).h(if compact() { TOUCH } else { 30.0 }).px(14.0).radius(TOUCH / 2.0).center().shrink().cursor(Cursor::Pointer)
             .fill(if on { white(0.92) } else { white(0.0) }).hover_fill(if on { white(0.92) } else { white(0.1) })
             .on_press(move |s: &mut State| if s.manage.server != server { s.show_library_of(server) })
             .child(label(text, 13.0, 600.0, if on { c(0x111111) } else { c(0xD8D8D8) }).truncate());
-        out.push(row().child(row().padding(3.0).gap(2.0).radius(18.0).fill(white(0.08)).border(1.0, white(0.08)).shrink()
+        out.push(row().child(row().padding(3.0).gap(2.0).radius(if compact() { TOUCH / 2.0 + 3.0 } else { 18.0 }).fill(white(0.08)).border(1.0, white(0.08)).shrink()
             .child(choice("library-here", "This PC", !m.server, false)).child(choice("library-server", name, m.server, true))));
     }
     if here["app"] == true && here["folders_here"] != true && server.is_none() {
@@ -504,7 +504,7 @@ pub(super) fn files_panel(s: &State, w: f32) -> Option<El> {
     if !what.is_empty() { name = name.child(label(format!("{what}, {}", bytes_text(size)), 13.0, 400.0, white(0.6))); }
     if card.tmdb.is_none() { name = name.child(label("Not identified yet", 13.0, 600.0, c(0xF2C265))); }
     let head = row().w_full().gap(16.0).items_center().child(art(s, card.poster.as_deref(), "w185", el().w(56.0).h(84.0).clip_rounded(8.0).fill(white(0.08)))).child(name)
-        .child(el().key("files-close").size(36.0, 36.0).radius(18.0).center().cursor(Cursor::Pointer).fill(white(0.08)).hover_fill(white(0.16)).help("Close").tv().on_press(|s: &mut State| s.close_files())
+        .child(el().key("files-close").size(if compact() { TOUCH } else { 36.0 }, if compact() { TOUCH } else { 36.0 }).radius(TOUCH / 2.0).center().cursor(Cursor::Pointer).fill(white(0.08)).hover_fill(white(0.16)).help("Close").tv().on_press(|s: &mut State| s.close_files())
             .child(icon(&icons::CLOSE, 14.0).color(Color::WHITE)));
     let body = col().key("files-panel").w(wide).padding(if compact() { 16.0 } else { 22.0 }).gap(18.0).radius(20.0).max_h_frac(0.86).min_h(0.0).shrink().scroll(ScrollSpec::default())
         .child(head).child(opened(s, card.show, card.tmdb.is_some(), wide - if compact() { 32.0 } else { 44.0 }));

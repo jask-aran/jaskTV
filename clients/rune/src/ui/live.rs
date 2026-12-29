@@ -634,7 +634,7 @@ fn picker(g: &Guide, p: Page, h: f32) -> El {
         .growth(GrowthSpec::default())
         .virtual_rows(
             count,
-            38.0,
+            tall(38.0),
             move |_: &State, i| Cow::Owned(format!("choice-{group}-{i}")),
             move |s: &State, i| {
                 let name = if group {
@@ -645,7 +645,7 @@ fn picker(g: &Guide, p: Page, h: f32) -> El {
                 // The group shown, or the day the guide is scrolled to.
                 let on = if group { s.live.groups.get(i) == Some(&s.live.group) } else { i as i64 == s.live.day_shown() };
                 let choice = row().w_full()
-                    .h(38.0)
+                    .h(tall(38.0))
                     .px(12.0)
                     .gap(10.0)
                     .radius(8.0)
@@ -680,7 +680,7 @@ fn picker(g: &Guide, p: Page, h: f32) -> El {
                 .key(if group { "live-groups" } else { "live-days" })
                 .absolute(x, y)
                 .w((if group { 300.0f32 } else { 180.0 }).min(p.width))
-                .h((count as f32 * 38.0 + 16.0).min(h - y - 12.0))
+                .h((count as f32 * tall(38.0) + 16.0).min(h - y - 12.0))
                 .px(8.0)
                 .py(8.0)
                 .radius(15.0);
@@ -882,15 +882,16 @@ fn guide_page(s: &State, w: f32, h: f32) -> El {
     let height = (h - page_header() - foot() - 26.0 - above).max(160.0);
     let span = millis(width - side);
     let left = g.left();
+    let bar = tall(42.0);
     let mut controls = row()
         .w_full()
-        .h(42.0)
+        .h(bar)
         .gap(if p.phone() { 8.0 } else { 14.0 })
         .items_center()
         .children(switch(s).filter(|_| !p.phone()))
         .child(
             pick_with("guide-group".into(), &g.group.title(), &icons::CHEVRON_DOWN)
-                .max_w(218.0)
+                .max_w(218.0).shrink().min_w(0.0)
                 .stop()
                 .on_press(|s: &mut State, tx: &mut Tx| { s.live.picker = Some(Picker::Group); tx.instant(); }),
         )
@@ -933,7 +934,7 @@ fn guide_page(s: &State, w: f32, h: f32) -> El {
         .absolute(p.inset, page_header() + 8.0 + above)
         .size(width, height)
         // Under the rows, so it shows between them and never runs through a title.
-        .children(now_on.then(|| el().pin(Some(side + at - 0.75), Some(84.0), None, Some(0.0)).w(1.5).fill(c(0xD0393F))))
+        .children(now_on.then(|| el().pin(Some(side + at - 0.75), Some(bar + 42.0), None, Some(0.0)).w(1.5).fill(c(0xD0393F))))
         .child(controls)
         .child(header);
     let trouble = g.error.filter(|_| !g.rows.is_empty());
@@ -976,7 +977,7 @@ fn guide_page(s: &State, w: f32, h: f32) -> El {
             col()
                 .key(GRID)
                 .w_full()
-                .h(height - 88.0 - if trouble.is_some() { 24.0 } else { 0.0 })
+                .h(height - bar - 46.0 - if trouble.is_some() { 24.0 } else { 0.0 })
                 .scroll_xy()
                 .on_scroll_offset_state(|s: &mut State, pos, tx| {
                     if s.live.x == pos.offset[0] {
@@ -1466,6 +1467,21 @@ mod tests {
             rt.update(|s, tx| assert!(s.live_back(tx)));
             assert!(rt.state.dest == from && rt.state.query.text == "cav", "{from:?}: back to what was typed");
         }
+    }
+
+    /// The guide's own controls fit across a narrow phone, whatever the list of channels is called.
+    #[test]
+    fn a_guides_controls_fit_a_phone() {
+        if !crate::ui::forced_phone() { return; }
+        let mut rt = runtime(View::Guide, (360.0, 780.0), |g| {
+            g.group = Group::Category("Entertainment and general interest channels".into());
+        });
+        rt.update(|_, tx| tx.instant());
+        for _ in 0..5 { rt.frame(1.0 / 60.0); }
+        let last = (0..).map_while(|n| rt.presented(["guide-group", "guide-0"].get(n)?).map(|r| r.0)).collect::<Vec<_>>();
+        assert!(last.len() == 2 && last.iter().all(|r| r[3] >= TOUCH), "{last:?}");
+        // "Now" has the arrow to later after it.
+        assert!(last[1][0] + last[1][2] + 8.0 + TOUCH <= 360.0, "{last:?}");
     }
 
     fn found_things(s: &mut State) {

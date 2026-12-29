@@ -26,7 +26,7 @@ fn idle_words(x: &Value) -> String {
 
 /// What a row does, in a word and a picture: a button of its own, or (`press` none) the mark of what pressing its row does.
 fn act(key: String, glyph: &'static Icon, word: &str, strong: bool, press: Option<Box<dyn Fn(&mut State, &mut Tx)>>) -> El {
-    let (tall, size) = if phone_layout() { (40.0, 14.0) } else { (36.0, 13.0) };
+    let (tall, size) = if phone_layout() { (crate::ui::TOUCH, 14.0) } else { (36.0, 13.0) };
     let (fill, over, ink) = if strong { (Color::WHITE, white(0.86), Color::BLACK) } else { (white(0.15), white(0.25), Color::WHITE) };
     let b = row().key(key).h(tall).pl(12.0).pr(15.0).gap(7.0).radius(tall / 2.0).items_center().fill(fill)
         .child(icon(glyph, size + 4.0).color(ink)).child(label(word, size, 600.0, ink));

@@ -505,7 +505,7 @@ fn run_chart(s: &State, r: &Run, w: f32, h: f32) -> El {
 fn points(s: &State, x: &Season, on: usize, w: f32, top: usize) -> El {
     let t = &x.tables[on];
     let names = x.tables.iter().enumerate().map(|(n, t)| {
-        lit(el().key(format!("season-table-{n}")).h(30.0).px(12.0).radius(15.0).center().cursor(Cursor::Pointer).fill(white(if n == on { 0.18 } else { 0.0 })).hover_fill(white(0.22)).press_fill(white(0.3)).child(lit_ink(label(t.name.clone(), 13.5, 600.0, c(if n == on { INK } else { DIM })))), n == on)
+        lit(el().key(format!("season-table-{n}")).h(tall(30.0)).px(12.0).radius(15.0).center().cursor(Cursor::Pointer).fill(white(if n == on { 0.18 } else { 0.0 })).hover_fill(white(0.22)).press_fill(white(0.3)).child(lit_ink(label(t.name.clone(), 13.5, 600.0, c(if n == on { INK } else { DIM })))), n == on)
             .stop().on_press(move |s: &mut State, tx: &mut Tx| { s.live.season_table = n; s.live.run_at = None; tx.instant(); })
     });
     remote_row(s, "season-tables".into(), (0..x.tables.len()).map(|n| format!("season-table-{n}")).collect(), None, None);

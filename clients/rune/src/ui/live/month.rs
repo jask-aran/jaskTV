@@ -30,10 +30,10 @@ pub(super) fn month_page(s: &State, p: Page) -> El {
     let (next, name) = (month_first(today, g.month + 1), month_name(first).0);
     let turn = |key: &'static str, by: i64, face: &'static rune::Icon| {
         let can = MONTHS.contains(&(g.month + by));
-        el().key(key).size(38.0, 38.0).radius(19.0).center().fill(white(0.1)).hover_fill(white(0.18)).press_fill(white(0.26)).opacity(if can { 1.0 } else { 0.35 }).cursor(Cursor::Pointer).child(icon(face, 17.0).color(Color::WHITE))
+        el().key(key).size(tall(38.0), tall(38.0)).radius(tall(38.0) / 2.0).center().fill(white(0.1)).hover_fill(white(0.18)).press_fill(white(0.26)).opacity(if can { 1.0 } else { 0.35 }).cursor(Cursor::Pointer).child(icon(face, 17.0).color(Color::WHITE))
             .stop().on_press(move |s: &mut State, tx: &mut Tx| if can { s.live.month += by; s.live.month_day = None; tx.instant(); })
     };
-    let head = row().w(p.width).gap(8.0).items_center().child(label(name, if p.phone() { 20.0 } else { 24.0 }, 700.0, c(INK))).child(el().grow(1.0)).children(to_today(s, 38.0))
+    let head = row().w(p.width).gap(8.0).items_center().child(label(name, if p.phone() { 20.0 } else { 24.0 }, 700.0, c(INK))).child(el().grow(1.0)).children(to_today(s, tall(38.0)))
         .child(turn("month-back", -1, &icons::CHEVRON_LEFT)).child(turn("month-on", 1, &icons::CHEVRON_RIGHT));
     let note = load_note(g.months.get(&first));
     let mut page = col().key(format!("month-page-{first}")).w(p.width).gap(12.0).children(p.phone().then(|| super::sport::phone_spans(s, p))).child(head);

@@ -429,7 +429,7 @@ fn phone_page(s: &State, p: Page) -> El {
         let key = format!("tv-rows-{title}");
         let most = if g.more.contains(&key) { usize::MAX } else if n == 0 { 6 } else { 4 };
         let mut head = heading(if mine { "On your channels" } else { &title }, sub).key(format!("tv-head-{n}")).w(p.width).child(el().grow(1.0));
-        if n == 0 && g.kind == 0 { head = head.child(pick("tv-edit".into(), if mine { "Edit" } else { "Choose yours" }, false).h(30.0).stop().on_press(|s: &mut State, tx: &mut Tx| open_picker(s, tx))); }
+        if n == 0 && g.kind == 0 { head = head.child(pick("tv-edit".into(), if mine { "Edit" } else { "Choose yours" }, false).stop().on_press(|s: &mut State, tx: &mut Tx| open_picker(s, tx))); }
         page = page.child(head);
         for &card in list.iter().take(most) {
             let cd = &g.tv.cards[card];
@@ -445,7 +445,7 @@ fn phone_page(s: &State, p: Page) -> El {
             let options = { let (key, me) = (cd.key.clone(), me.clone()); move |s: &State| programme_menu(s, &key, start, &me) };
             let held = options.clone();
             // The same menu for a tap: nothing else says a hold has one.
-            let more = el().key(format!("phone-more-{}", cd.key)).size(40.0, 44.0).center().radius(12.0).cursor(Cursor::Pointer).press_fill(white(0.14)).help("Options").child(icon(&icons::MENU, 17.0).color(c(DIM)))
+            let more = el().key(format!("phone-more-{}", cd.key)).size(TOUCH, TOUCH).center().radius(12.0).cursor(Cursor::Pointer).press_fill(white(0.14)).help("Options").child(icon(&icons::MENU, 17.0).color(c(DIM)))
                 .stop().on_press(move |s: &mut State, tx: &mut Tx| { let ctx = options(&*s); open_menu(s, ctx, tx); });
             page = page.child(menu(row().key(me.clone()).w(p.width).gap(12.0).items_center().cursor(Cursor::Pointer).press_scale(0.98).child(face).child(words).child(more).stop().on_press(move |s: &mut State| watch_card(s, card)), held));
         }
