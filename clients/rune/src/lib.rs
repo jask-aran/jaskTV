@@ -8534,7 +8534,7 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 eprintln!("jasktv: nothing on this live stream: {nothing}, {:.0} s long", v.duration());
                 p.error = Some(if nothing == "black" { "This stream is only a black picture. Try another one.".into() } else { format!("{NOTHING_ON}. Try another one.") });
                 p.nothing = nothing;
-                // It had a picture's record already if it was black for longer than that takes. Core counts its own word once.
+                // It had a picture's record already if it was black for longer than that takes. A 404 is kept as one that wouldn't open.
                 p.stream_noted = false;
                 p.opened = false;
                 flush_tap(p);
