@@ -189,6 +189,13 @@ fn check(what: Do, at: Place, chord: &Chord, nth: usize) {
         Do::Volume(by) => { hit(rt, chord); assert!((rt.state.play.as_ref().unwrap().volume - (0.5 + by as f32 * 0.05)).abs() < 0.001, "{why}"); }
         Do::Mute => { hit(rt, chord); assert!(rt.state.play.as_ref().unwrap().muted, "{why}"); }
         Do::FullScreen => toggles(rt, &|s| s.fullscreen),
+        Do::Small => {
+            toggles(rt, &|s| s.small);
+            // What it has no room for opens in the full window, never out of sight.
+            hit(rt, chord);
+            press(rt, "?");
+            assert!(!rt.state.small && rt.state.keys.list, "{why}: the list is in the full window");
+        }
         Do::Fill => toggles(rt, &|s| s.play.as_ref().unwrap().fill),
         Do::Subtitles => {
             hit(rt, chord);

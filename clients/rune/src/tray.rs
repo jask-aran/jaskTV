@@ -95,6 +95,7 @@ pub fn attach(app: App<State>) -> App<State> {
 }
 
 fn closed(s: &mut State, tx: &mut Tx) {
+    s.set_small(false, tx);
     if s.play.is_some() { s.stop(tx); }
     crate::smtc::window_gone();
     if !s.prefs.stay { return tx.quit(); }

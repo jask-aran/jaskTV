@@ -267,7 +267,7 @@ pub(crate) fn type_for(s: &mut State, id: &str, tx: &mut Tx) {
 }
 
 /// The poster of what plays here, by its name in the film database: the others show it.
-fn playing_art(s: &State) -> Option<String> {
+pub fn playing_art(s: &State) -> Option<String> {
     let p = s.play.as_ref()?;
     let open = s.open.last().map(|o| &o.card).filter(|c| p.item.tmdb.is_some() && c.tmdb == p.item.tmdb && c.show == p.item.show);
     let card = open.or_else(|| s.watching.iter().find(|w| w.play.as_ref().is_some_and(|x| x.media_key == p.item.media_key) || (p.item.tmdb.is_some() && w.card.tmdb == p.item.tmdb && w.card.show == p.item.show)).map(|w| &w.card))?;

@@ -48,6 +48,8 @@ pub struct Prefs {
     pub subtitles: u8,
     /// On a TV, switch the display's refresh rate to suit what's playing.
     pub match_frame_rate: bool,
+    /// What a playing film does when a phone leaves the app or is locked (`outside::Leaving`): picture in picture, sound only, pause.
+    pub leaving: u8,
     /// Player aspect: false = fit content (the whole picture, letterboxed), true = fill (cropped to the screen).
     pub fill: bool,
     /// Whether that was chosen. Until it is, a phone fills its screen with what loses only its edges (`Play::filled`).
@@ -339,6 +341,7 @@ impl Prefs {
         self.background = self.background.min(2);
         self.audio_language = self.audio_language.min(2);
         self.subtitles = self.subtitles.min(2);
+        if self.leaving > 2 { self.leaving = 0; }
         self.volume = if self.volume.is_finite() { self.volume.clamp(0.0, 2.0) } else { 1.0 };
     }
 
@@ -574,7 +577,7 @@ fn temp_path(dir: &Path) -> PathBuf {
 }
 
 impl Default for Prefs {
-    fn default() -> Self { Prefs { size: 0, glass: 1, background: 0, background_chosen: false, reduce_motion: false, show_card_titles: None, card_grow: None, nav_sounds: true, rotate_carousels: false, autoplay: true, audio_language: 0, source_height: 0, subtitles: 0, match_frame_rate: true, fill: false, fill_chosen: false, memory: 0, memory_mobile: 0, disk_cache: false, volume: 1.0, tmdb_key: String::new(), omdb_key: String::new(), genre_match_all: false, anime_default: true, nsfw_default: false, continue_pair: false, pin: String::new(), hidden: Vec::new(), hidden_unlocked: false, reminders: Vec::new(), remind_teams: Vec::new(), game_detail: false, hide_scores: false, welcomed: false, stay: true, with_windows: true, share: true, premium: false, server_base: String::new(), server_secret: String::new(), notify: Notify::default() } }
+    fn default() -> Self { Prefs { size: 0, glass: 1, background: 0, background_chosen: false, reduce_motion: false, show_card_titles: None, card_grow: None, nav_sounds: true, rotate_carousels: false, autoplay: true, audio_language: 0, source_height: 0, subtitles: 0, match_frame_rate: true, leaving: 0, fill: false, fill_chosen: false, memory: 0, memory_mobile: 0, disk_cache: false, volume: 1.0, tmdb_key: String::new(), omdb_key: String::new(), genre_match_all: false, anime_default: true, nsfw_default: false, continue_pair: false, pin: String::new(), hidden: Vec::new(), hidden_unlocked: false, reminders: Vec::new(), remind_teams: Vec::new(), game_detail: false, hide_scores: false, welcomed: false, stay: true, with_windows: true, share: true, premium: false, server_base: String::new(), server_secret: String::new(), notify: Notify::default() } }
 }
 
 #[cfg(test)]

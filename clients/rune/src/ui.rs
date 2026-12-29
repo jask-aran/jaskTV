@@ -3,6 +3,7 @@
 
 pub(crate) mod live;
 pub(crate) mod settings;
+mod small;
 pub(crate) mod manage;
 pub(crate) mod shortcuts;
 #[cfg(test)]
@@ -1415,7 +1416,7 @@ fn view_inner(s: &State, cx: &mut Cx<State>) -> El {
     if s.library.is_some() { crate::startup::mark("app.home.built"); }
     // Cached for `Play::controls_shown` (lib.rs), which can run outside a view build.
     let (w, h) = cx.window_size();
-    PLAYER_WINDOW_FITS.store(player_controls_fit(w, h), std::sync::atomic::Ordering::Relaxed);
+    PLAYER_WINDOW_FITS.store(s.small || player_controls_fit(w, h), std::sync::atomic::Ordering::Relaxed);
     // Automatic Interface size is 100% on Android (phone and TV alike) and in the phone/TV
     // layout previews, matching real Fire TV at its designed 960x540dp: any fit-to-width
     // upscale (screen width / 1500 can be ~1.28 there, and the old forced TV 1.25x) shrinks
@@ -1522,6 +1523,11 @@ fn view_inner(s: &State, cx: &mut Cx<State>) -> El {
         let (safe, touch) = (cx.safe_area(), cx.touch_controls());
         #[cfg(not(target_os = "android"))]
         let (safe, touch) = (stood_in_insets(w, h), forced_phone());
+        if s.small {
+            // Nothing of Windows' over so small a picture: it has its own way back and out.
+            cx.set_titlebar(rune::Titlebar::new(0.0).controls(false));
+            return small::player(s, p, w, h);
+        }
         let root = player(s, p, w, h, safe, touch).children(if p.streams_open { live::sheet(s, w, h) } else { None }).children(live::banner(s, w));
         #[cfg(linked)]
         if s.devices.open {
@@ -9217,7 +9223,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
     let direct_video = false;
     let direct_tracks = direct_video;
     let direct_speed = direct_video;
-    let direct_pip = cfg!(target_os = "android") && !tv && playing;
+    let direct_pip = cfg!(target_os = "android") && !tv && playing && crate::outside::picture_allowed() || !tv && !phone && crate::small::possible();
     #[cfg(linked)]
     let direct_cast = crate::devices::linked();
     #[cfg(not(linked))]
@@ -9915,6 +9921,11 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
                 }),
         );
     }
+    #[cfg(not(target_os = "android"))]
+    if dense_plan.pip {
+        buttons = buttons.child(player_circle(&icons::PIP, &shortcuts::hint("Small player, over your other windows", shortcuts::Do::Small), btn).label("Small player").key("player-small")
+            .on_press(|s: &mut State, tx: &mut Tx| s.set_small(true, tx)));
+    }
     // Play on / Devices lives with the other session controls, not up by the clock.
     #[cfg(linked)]
     if crate::devices::linked() && row_secondary && dense_plan.devices {
@@ -10546,10 +10557,15 @@ fn player_more_sheet(s: &State, p: &Play, w: f32, h: f32, pad_t: f32, pad_b: f32
             }),
         );
     }
+    #[cfg(not(target_os = "android"))]
+    if crate::small::possible() {
+        body = body.child(row_btn("more-small", &icons::PIP, "Small player", None, "Small player, over your other windows")
+            .on_press(|s: &mut State, tx: &mut Tx| s.set_small(true, tx)));
+    }
     // Real Android picture-in-picture, phone/tablet only (non-TV) and only while playing:
     // hiding it paused keeps the row honest (JaskActivity also requires playing).
     #[cfg(target_os = "android")]
-    if !tv && p.playing() {
+    if !tv && p.playing() && crate::outside::picture_allowed() {
         body = body.child(
             row_btn("more-pip", &icons::PIP, "Picture in picture", None, "Picture in picture")
                 .on_press(|s: &mut State| {

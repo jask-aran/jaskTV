@@ -26,7 +26,7 @@ pub(crate) use trail::leaving;
 pub(crate) enum Do {
     Page(Dest), Search, Back, Forward, Resume, Guide, Devices, Downloads, Account, List,
     Arrows, Open, Play, Watchlist, Sources, Options, Results, Close,
-    Pause, Seek(i64), Tenth, Volume(i8), Mute, FullScreen, Subtitles, Tracks, Speed(i8), Next, Skip, Episodes, Copies, Fill, Info,
+    Pause, Seek(i64), Tenth, Volume(i8), Mute, FullScreen, Small, Subtitles, Tracks, Speed(i8), Next, Skip, Episodes, Copies, Fill, Info,
     OnNow, Streams, GoLive, Leave, Out,
 }
 
@@ -118,6 +118,7 @@ pub(crate) static GROUPS: [(&str, &[Shortcut]); 3] = [
         on(PLAYER, Do::Volume(-1), "Quieter", "down").held(),
         on(PLAYER, Do::Mute, "Mute", "m"),
         on(PLAYER, Do::FullScreen, "Fullscreen", "f, f11"),
+        on(PLAYER, Do::Small, "Small player, or back to full", "p"),
         on(PLAYER, Do::Fill, "Fill or Fit", "z"),
         on(FILM, Do::Subtitles, "Subtitles on or off", "c"),
         on(FILM, Do::Tracks, "Audio & subtitles", "a"),
@@ -136,9 +137,10 @@ pub(crate) static GROUPS: [(&str, &[Shortcut]); 3] = [
     ]),
 ];
 
-/// The table with its keys read, once. An app that works with no other devices has no list of them.
+/// The table with its keys read, once. An app that works with no other devices has no list of them, and only Windows has the
+/// small player.
 static TABLE: LazyLock<Vec<(&'static Shortcut, Keybind)>> = LazyLock::new(|| {
-    GROUPS.iter().flat_map(|(_, all)| all.iter()).filter(|k| cfg!(linked) || k.does != Do::Devices).map(|k| (k, Keybind::new(k.keys))).collect()
+    GROUPS.iter().flat_map(|(_, all)| all.iter()).filter(|k| (cfg!(linked) || k.does != Do::Devices) && (cfg!(any(windows, test)) || k.does != Do::Small)).map(|k| (k, Keybind::new(k.keys))).collect()
 });
 
 /// How keys are written here: a Mac's window has its signs, whatever it runs on.
@@ -264,6 +266,8 @@ fn close(s: &mut State, what: Do, tx: &mut Tx) {
 
 fn act(s: &mut State, what: Do, nth: usize, ev: &KeyEvent, tx: &mut Tx) -> Option<bool> {
     let clock = s.clock;
+    // The small player has no room for any of these: they open in the full window.
+    if s.small && matches!(what, Do::List | Do::Devices | Do::Tracks | Do::Info | Do::Episodes | Do::Copies | Do::OnNow | Do::Streams) { s.set_small(false, tx); }
     match what {
         Do::Page(d) => {
             s.select(d, tx);
@@ -322,6 +326,7 @@ fn act(s: &mut State, what: Do, nth: usize, ev: &KeyEvent, tx: &mut Tx) -> Optio
             tx.focus_when_shown("close-sources", true);
         },
         Do::FullScreen => { tx.instant(); s.set_full_screen(!s.fullscreen, tx); }
+        Do::Small => { let on = !s.small; s.set_small(on, tx); }
         Do::Skip => {
             // Enter presses the button the keyboard is on. One that was clicked is no such button.
             if tx.focused().is_some() && tx.focus_visible() { return None; }

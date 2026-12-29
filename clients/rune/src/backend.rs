@@ -176,6 +176,8 @@ pub trait Backend {
     /// A live stream whose pictures have all been one colour since it opened, for long enough to say so.
     fn black(&self) -> bool { false }
     fn playing(&self) -> bool;
+    /// It plays, or would if it had something to play.
+    fn going(&self) -> bool { self.playing() }
     /// Seconds into the file, as shown (the picture on screen, not the read-ahead).
     fn time(&self) -> f64;
     /// The last reliable playback position, which may differ from a stalled playback clock.

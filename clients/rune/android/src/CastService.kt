@@ -109,13 +109,18 @@ class CastService : Service() {
         private val main = Handler(Looper.getMainLooper())
         private var running: CastService? = null
         private var on = false
+
+        /** This one's notification is up, or about to be: there is no other for what plays then ([PlayerService]). */
+        val shows get() = on || running != null
         private var title = ""
         private var tv = ""
         private var playing = true
+        private var ended: (() -> Unit)? = null
         private val end = Runnable {
             if (!on) {
                 running?.stopSelf()
                 running = null
+                ended?.invoke()
             }
         }
 
@@ -135,8 +140,10 @@ class CastService : Service() {
             }
         }
 
-        fun ended() {
+        /** [then] once the notification is gone. */
+        fun ended(then: () -> Unit) {
             on = false
+            ended = then
             main.removeCallbacks(end)
             main.postDelayed(end, LINGERS)
         }

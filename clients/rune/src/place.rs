@@ -36,8 +36,10 @@ pub fn last() -> Option<WindowPlacement> {
 /// The one to write, and whether something is about to: a window being dragged is heard of many times a second.
 static NEXT: Mutex<(Option<Kept>, bool)> = Mutex::new((None, false));
 
-pub fn moved(_: &mut State, p: WindowPlacement, tx: &mut Tx) -> bool {
+pub fn moved(s: &mut State, p: WindowPlacement, tx: &mut Tx) -> bool {
     tx.live_only();
+    // The small player's corner isn't where the app opens.
+    if s.small { return false; }
     let (Some(kept), Some(path)) = (Kept::of(&p), path()) else { return false };
     let mut next = NEXT.lock().unwrap();
     if next.0 == Some(kept) { return false; }

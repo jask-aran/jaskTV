@@ -33,6 +33,8 @@ mod exo;
 #[cfg(target_os = "android")]
 pub mod android;
 mod ui;
+mod outside;
+mod small;
 mod smtc;
 #[cfg(windows)]
 mod tray;
@@ -519,6 +521,17 @@ impl Play {
         #[cfg(engine)]
         if let Some(v) = &self.video { return v.playing(); }
         self.player.as_ref().is_some_and(|p| p.is_playing())
+    }
+    pub fn speed_now(&self) -> f64 {
+        #[cfg(engine)]
+        if let Some(v) = &self.video { return v.speed(); }
+        1.0
+    }
+    /// It plays, or is about to go on by itself.
+    pub fn going(&self) -> bool {
+        #[cfg(engine)]
+        if let Some(v) = &self.video { return v.going(); }
+        self.playing()
     }
     pub fn toggle(&mut self) {
         // In the error state there is no engine to toggle: Play means retry (poll acts on it).
@@ -1374,6 +1387,8 @@ pub struct State {
     volume_saved_at: f64,
     pub waker: Option<Waker>,
     pub fullscreen: bool,
+    /// The player is the small one in a corner of the screen (small.rs).
+    pub small: bool,
     /// Full screen came with the film, and goes with it.
     film_full: bool,
     /// Whether a film was on when that was last looked at.
@@ -7156,6 +7171,8 @@ impl State {
     }
 
     pub fn set_full_screen(&mut self, on: bool, tx: &mut Tx) {
+        // Out of the small player first: that is as full as it gets in one step.
+        if on && self.small { return self.set_small(false, tx); }
         self.fullscreen = on;
         self.film_full = false;
         #[cfg(all(target_arch = "wasm32", feature = "demo"))]
@@ -8058,6 +8075,8 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     }
     // Publish playback to the Windows media session (no-op elsewhere / with nothing playing).
     smtc::sync(s);
+    #[cfg(target_os = "android")]
+    outside::polled(s);
     // Persist volume changes (slider, keys), coalesced to at most once a second while they move:
     // a drag fires this every poll, and writing the whole prefs file at that rate is UI-thread
     // disk I/O. `flush_volume` (play/stop/quit) writes a still-pending value immediately.
@@ -8069,6 +8088,8 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         }
     }
     s.clock = now;
+    // What played is over, however it ended.
+    if s.small && s.play.is_none() { s.set_small(false, tx); }
     // A fresh play (or episode/source switch, which closed its sheet) lands keyboard focus
     // on the player's pause button, mounted for the initial shown grace period.
     if s.play_focus_pending && s.play.is_some() {
@@ -9490,7 +9511,7 @@ fn on_key_inner(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             Key::Text(k) if !ctrl && k.eq_ignore_ascii_case("m") => { p.adjust_volume(None); return true; }
             Key::Escape if s.player_sources || s.player_episodes => { s.dismiss_sources(); return true; }
             Key::Escape if p.panels_open() => { p.close_panels(); return true; }
-            Key::Escape => { if s.fullscreen { tx.instant(); s.set_full_screen(false, tx); } else { s.stop(tx); } return true; }
+            Key::Escape => { if s.small { s.set_small(false, tx); } else if s.fullscreen { tx.instant(); s.set_full_screen(false, tx); } else { s.stop(tx); } return true; }
             Key::Text(k) if !ctrl && !tx.key_repeat() && (k == " " || k.eq_ignore_ascii_case("k")) => { p.toggle(); return true; }
             Key::Text(k) if !ctrl && k.eq_ignore_ascii_case("f") => { tx.instant(); s.set_full_screen(!s.fullscreen, tx); return true; }
             Key::Text(k) if !ctrl && !tx.key_repeat() && k.eq_ignore_ascii_case("c") && p.is_live() => { s.open_on_now("player-on-now", tx); return true; }
@@ -9781,7 +9802,7 @@ pub(crate) fn launch() {
     } else {
         AppSpec::without_init("jaskTV", (1440.0, 900.0), ui::view)
     };
-    spec.min_size = Some(if phone_test { (320.0, 480.0) } else if tv_test { (960.0, 540.0) } else { (960.0, 600.0) });
+    spec.min_size = Some(if phone_test { (320.0, 480.0) } else if tv_test { (960.0, 540.0) } else { small::LEAST });
     spec.setup = Some(|s: &mut State, waker: Waker| {
         s.enter();
         // Rendering-relevant prefs for a Fire TV diagnostic launch (`debug.jasktv.diag=1`), no secrets
@@ -10103,6 +10124,7 @@ fn first_state(handle: AppHandle<State>, prefs: prefs::Prefs, prefs_note: Option
         clock: 0.0, volume_saved_at: -1.0,
         waker: None,
         fullscreen: false,
+        small: false,
         film_full: false,
         film_on: false,
         sleep: None,
