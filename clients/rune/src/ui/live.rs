@@ -1399,6 +1399,12 @@ impl Guide {
     fn view_is_sport(&self) -> bool { self.tab() == View::Sport }
 }
 
+/// A list has the keys: of days or groups, of streams, or of what's on.
+pub(super) fn list_open(s: &State) -> bool { s.live.picker.is_some() || s.live.sheet.is_some() }
+
+#[cfg(test)]
+pub(super) fn watch_these(s: &mut State, offer: Offer) { s.watch_offer(&offer); }
+
 /// "76ers at Lakers is starting", over any page and the player.
 pub(super) fn banner(s: &State, w: f32) -> Option<El> {
     let b = s.live.banner.as_ref()?;
